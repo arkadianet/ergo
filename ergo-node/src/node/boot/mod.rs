@@ -1088,22 +1088,20 @@ async fn run_inner_with_backend(
         reorg_history_projection: None,
     };
 
-    // Spawn the Step B anchor-map builder. Background task that
-    // periodically snapshots `rest_peer_urls` and queries
-    // `/blocks/at/{h}`. JoinHandle is stored in `RunHandle` and
-    // aborted on shutdown so the task doesn't outlive the action
-    // loop. Cancel is latched (`watch<bool>`); RunHandle owns the
-    // sender so both `shutdown()` and `Drop` can fire it.
+    // Spawn the optional anchor-map builder only when the operator enabled
+    // the scheduler that consumes its observations.
     let anchor_cancel_rx = state.anchor_builder_cancel_tx.subscribe();
     let anchor_cancel_tx_for_handle = state.anchor_builder_cancel_tx.clone();
-    let anchor_builder_handle = {
+    let anchor_builder_handle = if config.enable_anchor_scheduler {
         let map = state.anchor_map.clone();
         let urls = state.rest_peer_urls.clone();
         let tip_cursor = state.anchor_tip_cursor.clone();
         let allow_local = config.allow_local;
-        tokio::spawn(async move {
+        Some(tokio::spawn(async move {
             run_anchor_map_builder(map, urls, tip_cursor, anchor_cancel_rx, allow_local).await;
-        })
+        }))
+    } else {
+        None
     };
 
     // `node_ready` is the operator-facing "boot complete; serving"
@@ -1190,7 +1188,7 @@ async fn run_inner_with_backend(
         shadow_task_handle: sync.shadow_future.map(tokio::spawn),
         indexer_cancel: sync.indexer_cancel,
         indexer_task_handle: sync.indexer_task_handle,
-        anchor_builder_handle: Some(anchor_builder_handle),
+        anchor_builder_handle,
         anchor_builder_cancel_tx: anchor_cancel_tx_for_handle,
         mining_engine_handle: mining_engine.engine_handle,
         mining_worker_handle: mining_engine.worker_handle,
