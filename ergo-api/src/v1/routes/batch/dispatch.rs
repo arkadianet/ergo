@@ -11,9 +11,9 @@ use axum::{
     body::{to_bytes, Body},
     extract::State,
     http::{header::CONTENT_TYPE, HeaderValue, Method, Request, Uri},
-    response::{IntoResponse, Response},
+    response::Response,
     routing::post,
-    Json, Router,
+    Router,
 };
 use serde_json::Value;
 use tower::ServiceExt;
@@ -23,16 +23,13 @@ use super::{
     BatchItemRequest, BatchItemResult, BatchRequest, BatchResponse, MAX_BATCH_ITEMS,
     MAX_BATCH_WEIGHT,
 };
+use crate::resource_limits::{self, SharedApiResourceLimits};
 use crate::v1::client_ip;
 use crate::v1::error::{v1_error, Reason, V1Error};
 use crate::v1::governor::{Governor, RouteClass};
 use crate::v1::routes::V1State;
 
-/// Byte cap applied when buffering EITHER the inbound batch request body or a
-/// single sub-response body before re-embedding it (defends batch's own
-/// memory against a pathological body in either direction; every
-/// allow-listed handler's real replies are far below this in practice).
-const MAX_BUFFERED_BODY_BYTES: usize = 8 * 1024 * 1024;
+const BATCH_RESPONSE_PREFIX: &[u8] = b"{\"items\":";
 
 /// Shared "no resolvable peer" bucket key (mirrors [`super::super::governor`]).
 const UNKNOWN_IP: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
@@ -117,6 +114,7 @@ pub(crate) struct BatchState {
     dispatch: Router,
     table: Arc<[AllowedRoute]>,
     governor: Arc<Governor>,
+    resource_limits: SharedApiResourceLimits,
 }
 
 fn parse_method(raw: &str) -> Option<Method> {
@@ -131,7 +129,12 @@ fn parse_method(raw: &str) -> Option<Method> {
 /// translate its response into a [`BatchItemResult`]. `data` is exactly the
 /// standalone endpoint's own JSON body — no re-serialization, no parallel
 /// vocabulary.
-async fn dispatch_one(dispatch: &Router, id: String, item: BatchItemRequest) -> BatchItemResult {
+async fn dispatch_one(
+    dispatch: &Router,
+    id: String,
+    item: BatchItemRequest,
+    max_body_bytes: usize,
+) -> Result<BatchItemResult, ()> {
     // Classification (the caller) already proved `item.method` parses.
     let method = parse_method(&item.method).expect("classified items have a valid method");
 
@@ -143,12 +146,12 @@ async fn dispatch_one(dispatch: &Router, id: String, item: BatchItemRequest) -> 
     let uri: Uri = match uri_string.parse() {
         Ok(u) => u,
         Err(e) => {
-            return BatchItemResult::error(
+            return Ok(BatchItemResult::error(
                 id,
                 Reason::BadRequest,
                 "sub-request path/query is not a valid URI",
                 e.to_string(),
-            )
+            ));
         }
     };
 
@@ -163,12 +166,12 @@ async fn dispatch_one(dispatch: &Router, id: String, item: BatchItemRequest) -> 
     let request = match builder.body(Body::from(body_bytes)) {
         Ok(r) => r,
         Err(e) => {
-            return BatchItemResult::error(
+            return Ok(BatchItemResult::error(
                 id,
                 Reason::BadRequest,
                 "failed to build the sub-request",
                 e.to_string(),
-            )
+            ));
         }
     };
 
@@ -179,20 +182,13 @@ async fn dispatch_one(dispatch: &Router, id: String, item: BatchItemRequest) -> 
         Err(never) => match never {},
     };
     let status = response.status();
-    let bytes = match to_bytes(response.into_body(), MAX_BUFFERED_BODY_BYTES).await {
+    let bytes = match to_bytes(response.into_body(), max_body_bytes).await {
         Ok(b) => b,
-        Err(e) => {
-            return BatchItemResult::error(
-                id,
-                Reason::InternalError,
-                "failed to read the sub-response body",
-                e.to_string(),
-            )
-        }
+        Err(_) => return Err(()),
     };
     let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
 
-    if status.is_success() {
+    Ok(if status.is_success() {
         BatchItemResult::ok(id, value)
     } else if let Some(err) = value.get("error").cloned() {
         // Already the v1 `{reason,message,detail}` triple every allow-listed
@@ -212,7 +208,65 @@ async fn dispatch_one(dispatch: &Router, id: String, item: BatchItemRequest) -> 
             "sub-request failed without a v1 error envelope",
             format!("status {status}"),
         )
+    })
+}
+
+fn batch_budget_error(message: &str, detail: impl Into<String>) -> Response {
+    v1_error(Reason::BatchTooLarge, message, detail)
+}
+
+fn response_item_shell(
+    index: usize,
+    item: &BatchItemRequest,
+    class: Option<RouteClass>,
+) -> BatchItemResult {
+    let id = item.id.clone().unwrap_or_else(|| index.to_string());
+    match class {
+        Some(_) => BatchItemResult::ok(id, Value::Null),
+        None => BatchItemResult::error(
+            id,
+            Reason::ForbiddenTarget,
+            "method/path is not an allowed batch target",
+            format!("{} {}", item.method, item.path),
+        ),
     }
+}
+
+fn response_reserves(
+    requests: &[BatchItemRequest],
+    classes: &[Option<RouteClass>],
+    budget: usize,
+) -> Option<Vec<usize>> {
+    let mut total = serde_json::to_vec(&BatchResponse { items: Vec::new() })
+        .expect("empty batch response serializes")
+        .len();
+    let mut reserves = Vec::with_capacity(requests.len());
+    for (index, (item, class)) in requests.iter().zip(classes).enumerate() {
+        if index > 0 {
+            total = total.saturating_add(1);
+        }
+        let shell = response_item_shell(index, item, *class);
+        let shell_len = serde_json::to_vec(&shell)
+            .expect("batch item shell serializes")
+            .len();
+        total = total.saturating_add(shell_len);
+        if total > budget {
+            return None;
+        }
+        reserves.push(shell_len);
+    }
+    Some(reserves)
+}
+
+fn item_body_cap(
+    remaining: usize,
+    max_item_bytes: usize,
+    reserves: &[usize],
+    index: usize,
+) -> usize {
+    let shells = reserves[index..].iter().sum::<usize>();
+    let commas = reserves.len().saturating_sub(index + 1) + usize::from(index > 0);
+    max_item_bytes.min(remaining.saturating_sub(shells.saturating_add(commas)))
 }
 
 /// `POST /api/v1/batch` handler. Reads `api_key`-free (T0) — every entry on
@@ -221,24 +275,41 @@ async fn dispatch_one(dispatch: &Router, id: String, item: BatchItemRequest) -> 
     post, path = "/api/v1/batch", tag = "batch",
     request_body = BatchRequest,
     responses(
-        (status = 200, description = "Per-item results (partial-failure semantics — a structurally valid batch is always 200)", body = BatchResponse),
-        (status = 400, description = "Malformed/empty batch, or a target not on the allow-list (forbidden_target)", body = V1Error),
-        (status = 413, description = "Too many items, or summed weight/body size exceeds the batch cap", body = V1Error),
+        (status = 200, description = "Per-item results for an in-budget request (partial-failure semantics)", body = BatchResponse),
+        (status = 400, description = "Malformed or empty batch", body = V1Error),
+        (status = 413, description = "Item, cost, aggregate request-byte, or aggregate response-byte cap exceeded", body = V1Error),
         (status = 429, description = "Rate limit exceeded for this client", body = V1Error),
     ),
 )]
 pub(crate) async fn batch_handler(State(state): State<BatchState>, req: Request<Body>) -> Response {
+    let limits = resource_limits::snapshot(&state.resource_limits);
     let ip = client_ip(&req).unwrap_or(UNKNOWN_IP);
     let exempt = state.governor.exempt_loopback(&req);
 
+    if let Some(declared) = req
+        .headers()
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<usize>().ok())
+    {
+        if declared > limits.max_batch_request_bytes {
+            return batch_budget_error(
+                "batch exceeds the configured request-byte budget",
+                format!(
+                    "request bytes: {declared} (max {})",
+                    limits.max_batch_request_bytes
+                ),
+            );
+        }
+    }
+
     let (_parts, body) = req.into_parts();
-    let bytes = match to_bytes(body, MAX_BUFFERED_BODY_BYTES).await {
+    let bytes = match to_bytes(body, limits.max_batch_request_bytes).await {
         Ok(b) => b,
-        Err(e) => {
-            return v1_error(
-                Reason::BadRequest,
-                "failed to read the request body",
-                e.to_string(),
+        Err(_) => {
+            return batch_budget_error(
+                "batch exceeds the configured request-byte budget",
+                format!("max {}", limits.max_batch_request_bytes),
             )
         }
     };
@@ -290,6 +361,16 @@ pub(crate) async fn batch_handler(State(state): State<BatchState>, req: Request<
             format!("cost: {total_weight} (max {MAX_BATCH_WEIGHT})"),
         );
     }
+    let Some(response_reserves) = response_reserves(
+        &batch_req.requests,
+        &classes,
+        limits.max_batch_response_bytes,
+    ) else {
+        return batch_budget_error(
+            "batch exceeds the configured response-byte budget",
+            format!("max {}", limits.max_batch_response_bytes),
+        );
+    };
 
     if !exempt && total_weight > 0.0 {
         if let Err(retry_after_secs) = state.governor.try_charge(ip, total_weight) {
@@ -306,11 +387,36 @@ pub(crate) async fn batch_handler(State(state): State<BatchState>, req: Request<
         }
     }
 
-    let mut items = Vec::with_capacity(batch_req.requests.len());
+    let array_budget = limits
+        .max_batch_response_bytes
+        .saturating_sub(BATCH_RESPONSE_PREFIX.len() + 1);
+    let mut out = crate::batch_ids::BudgetedJsonArray::new(array_budget);
     for (idx, (item, class)) in batch_req.requests.into_iter().zip(classes).enumerate() {
         let id = item.id.clone().unwrap_or_else(|| idx.to_string());
         let result = match class {
-            Some(_) => dispatch_one(&state.dispatch, id, item).await,
+            Some(_) => {
+                let body_cap = item_body_cap(
+                    out.remaining(),
+                    limits.max_batch_item_response_bytes,
+                    &response_reserves,
+                    idx,
+                );
+                if body_cap == 0 {
+                    return batch_budget_error(
+                        "batch exceeds the configured response-byte budget",
+                        format!("max {}", limits.max_batch_response_bytes),
+                    );
+                }
+                match dispatch_one(&state.dispatch, id, item, body_cap).await {
+                    Ok(result) => result,
+                    Err(()) => {
+                        return batch_budget_error(
+                            "batch exceeds the configured response-byte budget",
+                            format!("max {}", limits.max_batch_response_bytes),
+                        )
+                    }
+                }
+            }
             None => BatchItemResult::error(
                 id,
                 Reason::ForbiddenTarget,
@@ -318,10 +424,28 @@ pub(crate) async fn batch_handler(State(state): State<BatchState>, req: Request<
                 format!("{} {}", item.method, item.path),
             ),
         };
-        items.push(result);
+        if out.push(&result).is_err() {
+            return batch_budget_error(
+                "batch exceeds the configured response-byte budget",
+                format!("max {}", limits.max_batch_response_bytes),
+            );
+        }
     }
 
-    Json(BatchResponse { items }).into_response()
+    let array = match out.finish() {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return batch_budget_error(
+                "batch exceeds the configured response-byte budget",
+                format!("max {}", limits.max_batch_response_bytes),
+            )
+        }
+    };
+    let mut bytes = Vec::with_capacity(BATCH_RESPONSE_PREFIX.len() + array.len() + 1);
+    bytes.extend_from_slice(BATCH_RESPONSE_PREFIX);
+    bytes.extend_from_slice(&array);
+    bytes.push(b'}');
+    crate::batch_ids::json_bytes_response(bytes)
 }
 
 /// Mount `/api/v1/batch`. `governor` is the
@@ -330,11 +454,13 @@ pub(crate) async fn batch_handler(State(state): State<BatchState>, req: Request<
 /// second rate limiter.
 pub fn batch_router(state: V1State, governor: Arc<Governor>) -> Router {
     let (inner, table) = allowed_routes();
+    let resource_limits = state.resource_limits.clone();
     let dispatch: Router = inner.with_state(state);
     let batch_state = BatchState {
         dispatch,
         table: Arc::from(table),
         governor,
+        resource_limits,
     };
     Router::new()
         .route("/api/v1/batch", post(batch_handler))
@@ -346,6 +472,15 @@ mod tests {
     use super::*;
 
     // ----- helpers -----
+
+    #[test]
+    fn item_body_cap_keeps_current_and_future_shell_reserves() {
+        let reserves = [20usize, 30, 40];
+        assert_eq!(item_body_cap(100, 1_000, &reserves, 0), 8);
+        assert_eq!(item_body_cap(100, 1_000, &reserves, 1), 28);
+        assert_eq!(item_body_cap(100, 1_000, &reserves, 2), 59);
+        assert_eq!(item_body_cap(91, 1_000, &reserves, 0), 0);
+    }
 
     fn route(method: Method, template: &'static str, class: RouteClass) -> AllowedRoute {
         AllowedRoute {

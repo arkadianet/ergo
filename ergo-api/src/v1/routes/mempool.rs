@@ -9,12 +9,10 @@
 //! mounts, no duplicated logic.
 //!
 //! Rich rows come from [`crate::traits::NodeReadState::mempool_transactions`]
-//! (the pre-projected snapshot list). The `by-*` views take the CONFIRMED
-//! filtering hooks on [`crate::compat::NodeChainQuery`]
-//! (`pool_txs_by_ergo_tree` / `_box_id` / `_token_id`) to learn *which* pooled
-//! txs match, then re-hydrate each match from the rich list so every collection
-//! shares the ONE `mempool_tx` shape and the keyset `(priority_weight, tx_id)`
-//! cursor.
+//! (the pre-projected snapshot list). The `by-*` views use a bounded pool-id
+//! scan to learn which txs match, then re-hydrate those ids from the rich list
+//! so every collection shares the ONE `mempool_tx` shape and the keyset
+//! `(priority_weight, tx_id)` cursor.
 
 use std::collections::HashSet;
 use utoipa::ToSchema;
@@ -37,6 +35,7 @@ use super::dto::{
 use super::extract::V1Query;
 use super::{parse_id32, V1State};
 use crate::blockchain::build_indexed_box_response;
+use crate::compat::traits::{PoolScanOutcome, PoolTxFilter};
 use crate::compat::NodeChainQuery;
 use crate::types::ApiMempoolTransaction;
 use crate::v1::blocking::ReadLane;
@@ -235,6 +234,38 @@ fn chain(state: &V1State) -> Result<&std::sync::Arc<dyn NodeChainQuery>, Box<Res
         .chain
         .as_ref()
         .ok_or_else(|| Box::new(mempool_view_disabled()))
+}
+
+fn matched_ids_bounded(
+    state: &V1State,
+    chain: &std::sync::Arc<dyn NodeChainQuery>,
+    filter: PoolTxFilter<'_>,
+) -> Result<HashSet<String>, Box<Response>> {
+    let limits = crate::resource_limits::snapshot(&state.resource_limits);
+    let mut matched = HashSet::new();
+    let outcome = chain.pool_tx_ids_bounded(
+        limits.max_mempool_result_items,
+        limits.max_mempool_scan_rows,
+        limits.max_mempool_scan_bytes,
+        Some(&filter),
+        &mut |id| {
+            matched.insert(id);
+            true
+        },
+    );
+    match outcome {
+        PoolScanOutcome::Complete => Ok(matched),
+        PoolScanOutcome::ItemLimit => Err(Box::new(v1_error(
+            Reason::QueryTooComplex,
+            "mempool filter exceeds the configured result budget",
+            "narrow the filter or increase the node's mempool result budget",
+        ))),
+        PoolScanOutcome::ScanLimit | PoolScanOutcome::Cancelled => Err(Box::new(v1_error(
+            Reason::QueryTooComplex,
+            "mempool filter exceeds the configured scan work budget",
+            "narrow the filter or increase the node's mempool scan budget",
+        ))),
+    }
 }
 
 // ----- GET /mempool/summary -----------------------------------------------
@@ -532,10 +563,6 @@ fn render_by(state: &V1State, matched: HashSet<String>, q: &ByQuery, scope: Stri
     render_mempool_page(rows, Order::Weight, limit, q.cursor.as_deref(), scope)
 }
 
-fn matched_ids(txs: Vec<crate::compat::types::ScalaUnconfirmedTransaction>) -> HashSet<String> {
-    txs.into_iter().map(|t| t.transaction.id).collect()
-}
-
 /// `GET /api/v1/mempool/by-address/{address}` — pooled txs paying a P2PK/P2S
 /// address (output side). The address decodes to its ergo_tree; P2S addresses
 /// map through the same ergo_tree path.
@@ -550,6 +577,7 @@ fn matched_ids(txs: Vec<crate::compat::types::ScalaUnconfirmedTransaction>) -> H
         (status = 200, description = "Pooled txs paying this address", body = Collection<V1MempoolTx>),
         (status = 400, description = "Invalid address/cursor", body = V1Error),
         (status = 409, description = "Mempool filtering not wired on this node", body = V1Error),
+        (status = 413, description = "Mempool filter scan or result budget exceeded", body = V1Error),
     ),
 )]
 pub async fn by_address(
@@ -571,7 +599,10 @@ pub async fn by_address(
             )
         }
     };
-    let matched = matched_ids(chain.pool_txs_by_ergo_tree(&tree_bytes));
+    let matched = match matched_ids_bounded(&state, chain, PoolTxFilter::ErgoTree(&tree_bytes)) {
+        Ok(matched) => matched,
+        Err(response) => return *response,
+    };
     render_by(&state, matched, &q, scope_tag("by-address", &address))
 }
 
@@ -588,6 +619,7 @@ pub async fn by_address(
         (status = 200, description = "Pooled txs paying this ErgoTree", body = Collection<V1MempoolTx>),
         (status = 400, description = "Invalid ergo_tree/cursor", body = V1Error),
         (status = 409, description = "Mempool filtering not wired on this node", body = V1Error),
+        (status = 413, description = "Mempool filter scan or result budget exceeded", body = V1Error),
     ),
 )]
 pub async fn by_ergo_tree(
@@ -609,7 +641,10 @@ pub async fn by_ergo_tree(
             )
         }
     };
-    let matched = matched_ids(chain.pool_txs_by_ergo_tree(&tree_bytes));
+    let matched = match matched_ids_bounded(&state, chain, PoolTxFilter::ErgoTree(&tree_bytes)) {
+        Ok(matched) => matched,
+        Err(response) => return *response,
+    };
     render_by(
         &state,
         matched,
@@ -631,6 +666,7 @@ pub async fn by_ergo_tree(
         (status = 200, description = "Pooled txs spending this box (0..n — double-spend candidates)", body = Collection<V1MempoolTx>),
         (status = 400, description = "Invalid box_id/cursor", body = V1Error),
         (status = 409, description = "Mempool filtering not wired on this node", body = V1Error),
+        (status = 413, description = "Mempool filter scan or result budget exceeded", body = V1Error),
     ),
 )]
 pub async fn by_box_id(
@@ -649,7 +685,10 @@ pub async fn by_box_id(
             "supply an unprefixed lowercase hex box id",
         );
     };
-    let matched = matched_ids(chain.pool_txs_by_box_id(&raw));
+    let matched = match matched_ids_bounded(&state, chain, PoolTxFilter::BoxId(&raw)) {
+        Ok(matched) => matched,
+        Err(response) => return *response,
+    };
     render_by(&state, matched, &q, scope_tag("by-box-id", &box_id))
 }
 
@@ -666,6 +705,7 @@ pub async fn by_box_id(
         (status = 200, description = "Pooled txs referencing this token", body = Collection<V1MempoolTx>),
         (status = 400, description = "Invalid token_id/cursor", body = V1Error),
         (status = 409, description = "Mempool filtering not wired on this node", body = V1Error),
+        (status = 413, description = "Mempool filter scan or result budget exceeded", body = V1Error),
     ),
 )]
 pub async fn by_token_id(
@@ -684,7 +724,10 @@ pub async fn by_token_id(
             "supply an unprefixed lowercase hex token id",
         );
     };
-    let matched = matched_ids(chain.pool_txs_by_token_id(&raw));
+    let matched = match matched_ids_bounded(&state, chain, PoolTxFilter::TokenId(&raw)) {
+        Ok(matched) => matched,
+        Err(response) => return *response,
+    };
     render_by(&state, matched, &q, scope_tag("by-token-id", &token_id))
 }
 

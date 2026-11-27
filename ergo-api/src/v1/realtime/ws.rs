@@ -21,9 +21,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State};
+use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use ergo_ser::address::NetworkPrefix;
 
+use crate::host_guard::HostAllowlist;
+use crate::resource_limits;
 use crate::traits::NodeReadState;
 use crate::v1::error::{v1_error, Reason, V1Error};
 use crate::v1::routes::V1State;
@@ -68,13 +71,30 @@ fn session_id() -> String {
         (status = 101, description = "Switching Protocols — WebSocket session established"),
         (status = 409, description = "Real-time subsystem disabled on this node", body = V1Error),
         (status = 429, description = "Connection cap reached", body = V1Error),
+        (status = 403, description = "Browser origin is not permitted", body = V1Error),
     ),
 )]
 pub async fn ws_handler(
     State(state): State<V1State>,
     ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
+    host_policy: Option<axum::Extension<Arc<HostAllowlist>>>,
     ws: WebSocketUpgrade,
 ) -> Response {
+    let limits = resource_limits::snapshot(&state.resource_limits);
+    if !resource_limits::websocket_origin_allowed(
+        &headers,
+        &limits,
+        host_policy
+            .as_ref()
+            .map(|axum::Extension(policy)| policy.as_ref()),
+    ) {
+        return v1_error(
+            Reason::OriginNotAllowed,
+            "browser origin is not permitted for this WebSocket endpoint",
+            "use a configured origin or connect from a non-browser client",
+        );
+    }
     let handle = match state.realtime.clone() {
         Some(h) => h,
         None => {

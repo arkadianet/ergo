@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::task::{AbortHandle, JoinHandle};
 
+use crate::resource_limits::{self, ApiResourceLimits, SharedApiResourceLimits};
 use crate::traits::NodeReadState;
 use crate::v1::webhooks::blocking::WebhookExecutor;
 use crate::v1::{
@@ -19,6 +20,9 @@ pub struct ApiServices {
     pub reads: crate::v1::BlockingReads,
     pub mempool_depth: Arc<MempoolDepthRing>,
     pub webhooks: Option<WebhooksHandle>,
+    /// Node-local HTTP resource budgets. Clone the shared handle into route
+    /// state; configure it before serving with [`Self::set_resource_limits`].
+    pub resource_limits: SharedApiResourceLimits,
     sink: Option<Arc<dyn WebhookSink>>,
     background: Arc<BackgroundControl>,
 }
@@ -107,9 +111,29 @@ impl ApiServices {
                 .expect("default read bounds are valid"),
             mempool_depth: Arc::new(MempoolDepthRing::new()),
             webhooks,
+            resource_limits: resource_limits::shared_defaults(),
             sink,
             background: Arc::new(BackgroundControl::default()),
         }
+    }
+
+    /// Read one consistent snapshot of this node's HTTP resource budgets.
+    pub fn resource_limits(&self) -> ApiResourceLimits {
+        resource_limits::snapshot(&self.resource_limits)
+    }
+
+    /// Validate and replace this node's HTTP resource budgets. Existing
+    /// requests keep their snapshot; subsequent requests observe the new set.
+    pub fn set_resource_limits(
+        &self,
+        limits: ApiResourceLimits,
+    ) -> Result<(), resource_limits::ApiResourceLimitsError> {
+        limits.validate()?;
+        *self
+            .resource_limits
+            .write()
+            .expect("API resource limits poisoned") = limits;
+        Ok(())
     }
 
     /// Close admission when an owner is dropped or node shutdown begins.
@@ -362,6 +386,26 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn resource_limits_are_validated_and_node_local() {
+        let first = ApiServices::new();
+        let second = ApiServices::new();
+        let limits = ApiResourceLimits {
+            max_batch_response_bytes: 1024,
+            ..Default::default()
+        };
+        first.set_resource_limits(limits.clone()).unwrap();
+        assert_eq!(first.resource_limits(), limits);
+        assert_eq!(second.resource_limits(), ApiResourceLimits::default());
+        assert!(first
+            .set_resource_limits(ApiResourceLimits {
+                max_filtered_scan_rows: 0,
+                ..Default::default()
+            })
+            .is_err());
+        assert_eq!(first.resource_limits(), limits);
     }
 
     #[test]

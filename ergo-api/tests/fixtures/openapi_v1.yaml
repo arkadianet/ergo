@@ -149,19 +149,19 @@ paths:
         required: true
       responses:
         '200':
-          description: Per-item results (partial-failure semantics — a structurally valid batch is always 200)
+          description: Per-item results for an in-budget request (partial-failure semantics)
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/BatchResponse'
         '400':
-          description: Malformed/empty batch, or a target not on the allow-list (forbidden_target)
+          description: Malformed or empty batch
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/V1Error'
         '413':
-          description: Too many items, or summed weight/body size exceeds the batch cap
+          description: Item, cost, aggregate request-byte, or aggregate response-byte cap exceeded
           content:
             application/json:
               schema:
@@ -2324,6 +2324,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/V1Error'
+        '413':
+          description: Mempool filter scan or result budget exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1Error'
   /api/v1/mempool/by-box-id/{box_id}:
     get:
       tags:
@@ -2368,6 +2374,12 @@ paths:
                 $ref: '#/components/schemas/V1Error'
         '409':
           description: Mempool filtering not wired on this node
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1Error'
+        '413':
+          description: Mempool filter scan or result budget exceeded
           content:
             application/json:
               schema:
@@ -2420,6 +2432,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/V1Error'
+        '413':
+          description: Mempool filter scan or result budget exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1Error'
   /api/v1/mempool/by-token-id/{token_id}:
     get:
       tags:
@@ -2464,6 +2482,12 @@ paths:
                 $ref: '#/components/schemas/V1Error'
         '409':
           description: Mempool filtering not wired on this node
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1Error'
+        '413':
+          description: Mempool filter scan or result budget exceeded
           content:
             application/json:
               schema:
@@ -5674,6 +5698,12 @@ paths:
       responses:
         '101':
           description: Switching Protocols — WebSocket session established
+        '403':
+          description: Browser origin is not permitted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1Error'
         '409':
           description: Real-time subsystem disabled on this node
           content:
@@ -10209,6 +10239,7 @@ components:
       - binary_unsupported
       - insecure_url
       - forbidden_target
+      - origin_not_allowed
       - deserialize
       - non_canonical
       - double_spend

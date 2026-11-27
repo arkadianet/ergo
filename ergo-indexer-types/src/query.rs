@@ -22,13 +22,28 @@ pub enum SortDir {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexerReadError {
     message: String,
+    scan_limit: bool,
 }
 
 impl IndexerReadError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            scan_limit: false,
         }
+    }
+
+    /// A bounded paged read reached its configured scan-work budget.
+    pub fn scan_limit_exceeded() -> Self {
+        Self {
+            message: "indexer pagination scan budget exceeded".to_string(),
+            scan_limit: true,
+        }
+    }
+
+    /// Whether this read stopped at a scan-work budget rather than a storage failure.
+    pub fn is_scan_limit(&self) -> bool {
+        self.scan_limit
     }
 }
 
@@ -127,6 +142,18 @@ pub trait IndexerQuery: Send + Sync + 'static {
         p: Page,
         dir: SortDir,
     ) -> Result<Vec<IndexedBoxDto>, IndexerReadError>;
+
+    /// Unspent page with a hard bound on history rows inspected. Implementations
+    /// that cannot enforce the bound retain the legacy paging behavior.
+    fn address_unspent_paged_with_budget(
+        &self,
+        tree_hash: &TreeHash,
+        p: Page,
+        dir: SortDir,
+        _max_scan_rows: u32,
+    ) -> Result<Vec<IndexedBoxDto>, IndexerReadError> {
+        self.address_unspent_paged(tree_hash, p, dir)
+    }
     fn address_total_txs(&self, tree_hash: &TreeHash) -> Result<u64, IndexerReadError>;
     fn address_total_boxes(&self, tree_hash: &TreeHash) -> Result<u64, IndexerReadError>;
 
@@ -141,6 +168,16 @@ pub trait IndexerQuery: Send + Sync + 'static {
         p: Page,
         dir: SortDir,
     ) -> Result<Vec<IndexedBoxDto>, IndexerReadError>;
+
+    fn template_unspent_paged_with_budget(
+        &self,
+        template_hash: &TemplateHash,
+        p: Page,
+        dir: SortDir,
+        _max_scan_rows: u32,
+    ) -> Result<Vec<IndexedBoxDto>, IndexerReadError> {
+        self.try_template_unspent_paged(template_hash, p, dir)
+    }
 
     fn try_template_unspent_paged(
         &self,
@@ -174,6 +211,16 @@ pub trait IndexerQuery: Send + Sync + 'static {
         p: Page,
         dir: SortDir,
     ) -> Result<Vec<IndexedBoxDto>, IndexerReadError>;
+
+    fn token_unspent_paged_with_budget(
+        &self,
+        token_id: &TokenId,
+        p: Page,
+        dir: SortDir,
+        _max_scan_rows: u32,
+    ) -> Result<Vec<IndexedBoxDto>, IndexerReadError> {
+        self.token_unspent_paged(token_id, p, dir)
+    }
     fn token_total_boxes(&self, token_id: &TokenId) -> Result<u64, IndexerReadError>;
 
     /// Paged scan of `unspent_by_creation_height` for boxes whose
@@ -507,6 +554,12 @@ mod tests {
     }
 
     // ----- happy path -----
+
+    #[test]
+    fn scan_limit_is_distinct_from_storage_read_errors() {
+        assert!(!IndexerReadError::new("store unavailable").is_scan_limit());
+        assert!(IndexerReadError::scan_limit_exceeded().is_scan_limit());
+    }
 
     #[test]
     fn fallible_aliases_delegate_to_query_methods() {

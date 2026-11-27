@@ -335,6 +335,7 @@ fn app_with_indexer(
         mempool_depth: Arc::new(ergo_api::v1::MempoolDepthRing::new()),
         emission: None,
         realtime: None,
+        resource_limits: Default::default(),
         network: NetworkPrefix::Mainnet,
     };
     v1_router(

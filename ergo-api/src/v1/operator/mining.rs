@@ -522,4 +522,18 @@ mod tests {
             (StatusCode::BAD_REQUEST, "stale_candidate".to_owned())
         );
     }
+
+    #[tokio::test]
+    async fn longpoll_capacity_uses_the_v1_candidate_unavailable_envelope() {
+        assert_eq!(
+            reason_of(MiningApiError::Unavailable(
+                "candidate long-poll capacity reached".into()
+            ))
+            .await,
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "candidate_unavailable".to_owned()
+            )
+        );
+    }
 }

@@ -317,10 +317,22 @@ pub fn serve_on_with_mempool_and_security_and_hosts_and_wallet_moved(
     let host_allowlist =
         bind_addr.map(|addr| Arc::new(crate::host_guard::HostAllowlist::new(addr, allowed_hosts)));
     let app = match &host_allowlist {
-        Some(allowlist) => app.layer(axum::middleware::from_fn_with_state(
-            allowlist.clone(),
-            crate::host_guard::require_allowed_host,
-        )),
+        Some(allowlist) => {
+            let origin_hosts = allowlist.clone();
+            app.layer(axum::middleware::from_fn(
+                move |mut req: axum::extract::Request, next: axum::middleware::Next| {
+                    let origin_hosts = origin_hosts.clone();
+                    async move {
+                        req.extensions_mut().insert(origin_hosts);
+                        next.run(req).await
+                    }
+                },
+            ))
+            .layer(axum::middleware::from_fn_with_state(
+                allowlist.clone(),
+                crate::host_guard::require_allowed_host,
+            ))
+        }
         None => app,
     };
     let actual = bind_addr
@@ -695,6 +707,8 @@ fn router_with_mempool_and_security_and_inventory_and_wallet_moved(
         script_config,
         block_batch,
     } = ctx;
+    let resource_limits = services.resource_limits.clone();
+    let mining = mining.map(crate::mining::bounded_mining_handle);
     // Native `/api/v1/*` product-API route group inputs (chain/* + transactions/*
     // reads). Cloned up front because the compat / submit handles are moved into
     // the Scala-compat match further down; the v1 group mounts unconditionally
@@ -942,6 +956,7 @@ fn router_with_mempool_and_security_and_inventory_and_wallet_moved(
         mempool_depth: v1_mempool_depth,
         emission: v1_emission,
         realtime: v1_realtime,
+        resource_limits: resource_limits.clone(),
         network,
     };
     let v1_governor = operator_governor.unwrap_or_else(|| {
@@ -1016,6 +1031,19 @@ fn router_with_mempool_and_security_and_inventory_and_wallet_moved(
                     .is_none()
                 {
                     req.extensions_mut().insert(block_batch);
+                }
+                next.run(req)
+            },
+        ))
+        .layer(from_fn(
+            move |mut req: axum::extract::Request, next: axum::middleware::Next| {
+                if req
+                    .extensions()
+                    .get::<crate::resource_limits::ApiResourceLimits>()
+                    .is_none()
+                {
+                    req.extensions_mut()
+                        .insert(crate::resource_limits::snapshot(&resource_limits));
                 }
                 next.run(req)
             },
