@@ -42,8 +42,9 @@ pub fn verify_section_modifier_id(
     let mut r = VlqReader::new(bytes);
     let candidates: Vec<[u8; 32]> = match type_id {
         TYPE_BLOCK_TRANSACTIONS => {
-            let bt = ergo_ser::block_transactions::read_block_transactions(&mut r)
-                .map_err(|e| format!("BlockTransactions parse: {e:?}"))?;
+            let (bt, block_version) =
+                ergo_ser::block_transactions::read_block_transactions_with_version(&mut r)
+                    .map_err(|e| format!("BlockTransactions parse: {e:?}"))?;
             if r.remaining() != 0 {
                 return Err(format!(
                     "trailing bytes after BlockTransactions ({} extra)",
@@ -57,36 +58,34 @@ pub fn verify_section_modifier_id(
                 .collect();
             let tx_ids = tx_ids.map_err(|e| format!("transaction_id: {e:?}"))?;
             let tx_refs: Vec<&[u8]> = tx_ids.iter().map(|id| id.as_slice()).collect();
-            // v1 (pre-Autolykos-v2, height < 417_792): merkle root over
-            // tx_ids only. v2+: root over `tx_ids ++ witness_ids`, where
-            // each witness_id is `blake2b256(concatenated_input_proofs)
-            // .drop(1)` per `ergo-validation/src/block.rs:472-488`. The
-            // parsed `BlockTransactions` struct doesn't expose the block
-            // version (the v2+ wire marker is consumed by the reader),
-            // so compute both candidate roots and accept whichever
-            // matches — the alternative would require re-parsing the
-            // version marker or threading the header version through
-            // the caller. Cost is one extra merkle round on canonical
-            // v1 sections, which haven't appeared since 2020.
-            let v1_root = ergo_crypto::merkle::transactions_root(&tx_refs, None);
-            let witness_data: Vec<Vec<u8>> = bt
-                .transactions
-                .iter()
-                .map(|tx| {
-                    let mut proofs = Vec::new();
-                    for input in &tx.inputs {
-                        proofs.extend_from_slice(&input.spending_proof.proof);
-                    }
-                    let h = ergo_crypto::autolykos::common::blake2b256(&proofs);
-                    h[1..].to_vec()
-                })
-                .collect();
-            let witness_refs: Vec<&[u8]> = witness_data.iter().map(|w| w.as_slice()).collect();
-            let v2_root = ergo_crypto::merkle::transactions_root(&tx_refs, Some(&witness_refs));
-            vec![
-                compute_section_id(TYPE_BLOCK_TRANSACTIONS, bt.header_id.as_bytes(), &v1_root),
-                compute_section_id(TYPE_BLOCK_TRANSACTIONS, bt.header_id.as_bytes(), &v2_root),
-            ]
+            // The reference selects the Merkle/proof recipe from the block
+            // version carried by the section marker: version one uses tx ids
+            // alone; every later version uses tx ids followed by witness ids.
+            let root = if block_version == 1 {
+                ergo_crypto::merkle::transactions_root(&tx_refs, None)
+            } else {
+                // Each witness_id is blake2b256(concatenated_input_proofs)
+                // with its first byte dropped, matching the block validator.
+                let witness_data: Vec<Vec<u8>> = bt
+                    .transactions
+                    .iter()
+                    .map(|tx| {
+                        let mut proofs = Vec::new();
+                        for input in &tx.inputs {
+                            proofs.extend_from_slice(&input.spending_proof.proof);
+                        }
+                        let h = ergo_crypto::autolykos::common::blake2b256(&proofs);
+                        h[1..].to_vec()
+                    })
+                    .collect();
+                let witness_refs: Vec<&[u8]> = witness_data.iter().map(|w| w.as_slice()).collect();
+                ergo_crypto::merkle::transactions_root(&tx_refs, Some(&witness_refs))
+            };
+            vec![compute_section_id(
+                TYPE_BLOCK_TRANSACTIONS,
+                bt.header_id.as_bytes(),
+                &root,
+            )]
         }
         TYPE_EXTENSION => {
             let ext = ergo_ser::extension::read_extension(&mut r)
@@ -142,5 +141,56 @@ pub fn verify_section_modifier_id(
             hex::encode(modifier_id),
             candidates.iter().map(hex::encode).collect::<Vec<_>>(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ergo_primitives::digest::ModifierId;
+    use ergo_primitives::writer::VlqWriter;
+    use ergo_ser::block_transactions::{write_block_transactions_with_version, BlockTransactions};
+    use ergo_ser::transaction::Transaction;
+
+    #[test]
+    fn block_transactions_root_follows_the_wire_version() {
+        let tx = Transaction {
+            inputs: Vec::new(),
+            data_inputs: Vec::new(),
+            output_candidates: Vec::new(),
+        };
+        let header_id = [0x42; 32];
+        let bt = BlockTransactions {
+            header_id: ModifierId::from_bytes(header_id),
+            transactions: vec![tx],
+        };
+        let tx_id = *ergo_ser::transaction::transaction_id(&bt.transactions[0])
+            .unwrap()
+            .as_bytes();
+        let tx_refs: [&[u8]; 1] = [tx_id.as_slice()];
+        let v1_root = ergo_crypto::merkle::transactions_root(&tx_refs, None);
+        let mut proofs = Vec::new();
+        for input in &bt.transactions[0].inputs {
+            proofs.extend_from_slice(&input.spending_proof.proof);
+        }
+        let witness_hash = ergo_crypto::autolykos::common::blake2b256(&proofs);
+        let witness_id = witness_hash[1..].to_vec();
+        let witness_refs: [&[u8]; 1] = [witness_id.as_slice()];
+        let v2_root = ergo_crypto::merkle::transactions_root(&tx_refs, Some(&witness_refs));
+        let v1_id = compute_section_id(TYPE_BLOCK_TRANSACTIONS, &header_id, &v1_root);
+        let v2_id = compute_section_id(TYPE_BLOCK_TRANSACTIONS, &header_id, &v2_root);
+
+        let encode = |version| {
+            let mut w = VlqWriter::new();
+            write_block_transactions_with_version(&mut w, &bt, version).unwrap();
+            w.result()
+        };
+        let v1_bytes = encode(1);
+        let v2_bytes = encode(2);
+
+        assert_eq!(verify_section_modifier_id(102, &v1_id, &v1_bytes), Ok(()));
+        assert_eq!(verify_section_modifier_id(102, &v2_id, &v2_bytes), Ok(()));
+        assert!(verify_section_modifier_id(102, &v1_id, &v2_bytes).is_err());
+        assert!(verify_section_modifier_id(102, &v2_id, &v1_bytes).is_err());
     }
 }

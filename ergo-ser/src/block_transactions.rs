@@ -111,8 +111,18 @@ pub const TESTNET_V7_TREE_IN_V4_BLOCK_HEADER_ID: [u8; 32] = [
 /// after this call, and a drained sideband is the safer post-condition — group
 /// elements from this section never leak into a subsequent unrelated read.
 pub fn read_block_transactions(r: &mut VlqReader) -> Result<BlockTransactions, ReadError> {
-    let (block_transactions, _group_elements) = read_block_transactions_with_group_elements(r)?;
+    let (block_transactions, _block_version, _group_elements) = read_block_transactions_inner(r)?;
     Ok(block_transactions)
+}
+
+/// Decode a block-transactions section and return the block version carried by
+/// its wire marker. Markerless sections have version one. Like
+/// [`read_block_transactions`], this drains the reader's group-element sideband.
+pub fn read_block_transactions_with_version(
+    r: &mut VlqReader,
+) -> Result<(BlockTransactions, u8), ReadError> {
+    let (block_transactions, block_version, _group_elements) = read_block_transactions_inner(r)?;
+    Ok((block_transactions, block_version))
 }
 
 /// Re-read a block-transactions section the node itself already accepted and
@@ -161,6 +171,13 @@ pub type PerTxGroupElements = Vec<Vec<[u8; 33]>>;
 pub fn read_block_transactions_with_group_elements(
     r: &mut VlqReader,
 ) -> Result<(BlockTransactions, PerTxGroupElements), ReadError> {
+    let (block_transactions, _block_version, group_elements) = read_block_transactions_inner(r)?;
+    Ok((block_transactions, group_elements))
+}
+
+fn read_block_transactions_inner(
+    r: &mut VlqReader,
+) -> Result<(BlockTransactions, u8, PerTxGroupElements), ReadError> {
     let header_id = ModifierId::from_bytes(r.get_array::<32>()?);
 
     // Scala serializer writes a version marker for blocks with version > 1:
@@ -230,8 +247,12 @@ pub fn read_block_transactions_with_group_elements(
     // transaction's points.
     let _ = r.take_group_elements();
 
-    let mut transactions = Vec::with_capacity(count.min(TRANSACTIONS_VEC_SOFT_CAP));
-    let mut per_tx_group_elements = Vec::with_capacity(count.min(TRANSACTIONS_VEC_SOFT_CAP));
+    let initial_capacity = count
+        .min(TRANSACTIONS_VEC_SOFT_CAP)
+        // Size the initial reservation from the bytes present as well.
+        .min(r.remaining());
+    let mut transactions = Vec::with_capacity(initial_capacity);
+    let mut per_tx_group_elements = Vec::with_capacity(initial_capacity);
     let parsed = (|| {
         for tx_idx in 0..count {
             let tx = read_transaction(r)
@@ -252,6 +273,7 @@ pub fn read_block_transactions_with_group_elements(
             header_id,
             transactions,
         },
+        block_version,
         per_tx_group_elements,
     ))
 }
@@ -450,9 +472,58 @@ mod tests {
             write_block_transactions_with_version(&mut w, &bt, v).unwrap();
             let data = w.result();
             let mut r = VlqReader::new(&data);
-            let decoded = read_block_transactions(&mut r).unwrap();
+            let (decoded, decoded_version) = read_block_transactions_with_version(&mut r).unwrap();
             assert!(r.is_empty(), "version {v}: leftover bytes");
+            assert_eq!(
+                decoded_version, v,
+                "version {v}: marker round-trip mismatch"
+            );
             assert_eq!(decoded, bt, "version {v}: roundtrip mismatch");
+        }
+    }
+
+    #[test]
+    fn markerless_v1_count_is_not_a_version_marker() {
+        let bytes = section_with_v5_tree_output(1);
+        let mut preamble = VlqReader::new(&bytes[32..]);
+        assert_eq!(
+            preamble.get_u32_exact().unwrap(),
+            1,
+            "v1 writes the transaction count directly, with no marker"
+        );
+
+        let mut reader = VlqReader::new(&bytes).with_activated_script_version(1);
+        let decoded = read_block_transactions(&mut reader).unwrap();
+        assert!(reader.is_empty());
+        assert_eq!(
+            decoded.transactions[0].output_candidates[0]
+                .ergo_tree()
+                .version,
+            5,
+            "markerless v1 keeps the ambient parse context"
+        );
+        assert_eq!(reader.activated_script_version(), Some(1));
+    }
+
+    #[test]
+    fn marked_versions_use_the_marker_delta() {
+        for version in [2u8, 3, 4] {
+            let bytes = section_with_v5_tree_output(version);
+            let mut preamble = VlqReader::new(&bytes[32..]);
+            assert_eq!(
+                preamble.get_u32_exact().unwrap(),
+                MAX_TRANSACTIONS_IN_BLOCK + version as u32
+            );
+            let mut reader = VlqReader::new(&bytes);
+            let result = read_block_transactions(&mut reader);
+            if version >= INTERPRETER_60_BLOCK_VERSION {
+                assert!(result.is_err(), "v4 marker must select activated 3");
+            } else {
+                assert!(
+                    result.is_ok(),
+                    "v{version} marker must keep ambient context"
+                );
+            }
         }
     }
 
