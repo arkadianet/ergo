@@ -300,6 +300,43 @@ mod tests {
     }
 
     #[test]
+    fn argon2id_known_vectors_are_stable() {
+        // Pins the version-2 keystore KDF so a dependency bump cannot change
+        // derived keys and lock users out of existing files. Values were
+        // computed with argon2 0.5.3 and are unchanged on 0.6.0.
+        let cases = [
+            (
+                64,
+                2,
+                1,
+                "81f0352c0d4ff35df287f11a3ce0457642a685e789ab370230aeb7a732bd4a2e",
+            ),
+            (
+                256,
+                3,
+                4,
+                "dbd5d83deb57b7fbbdafa025fe6181e078abde69fb7969726d7b88fdd8c2e429",
+            ),
+            (
+                8192,
+                1,
+                2,
+                "c9eea628dbecf8b9de5db4f05cdc7caada589398395fa8d644bcd2b0f4335319",
+            ),
+        ];
+        for (memory_kib, iterations, parallelism, expected_hex) in cases {
+            let params = Argon2idParams {
+                memory_kib,
+                iterations,
+                parallelism,
+            };
+            let key = derive_key_argon2id(b"ergo keystore password", b"0123456789abcdef", params)
+                .expect("valid Argon2id parameters");
+            assert_eq!(hex::encode(key.as_ref()), expected_hex, "{params:?}");
+        }
+    }
+
+    #[test]
     fn encrypt_decrypt_round_trips() {
         let password = b"correct horse battery staple";
         let plaintext = b"the quick brown fox jumps over the lazy dog";
