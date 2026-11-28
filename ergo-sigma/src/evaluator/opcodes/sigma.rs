@@ -709,7 +709,11 @@ pub(in crate::evaluator) fn eval_sigma_prop_bytes(
                 &SigmaValue::SigmaProp(sb),
             )
             .map_err(|_| EvalError::UnsupportedOpcode(0xD0))?;
-            Ok(Value::CollBytes(w.result()))
+            let bytes = w.result();
+            // The result is built with `Colls.fromArray`, which refuses more
+            // than MaxArrayLength items.
+            crate::evaluator::helpers::check_array_length(bytes.len())?;
+            Ok(Value::CollBytes(bytes))
         }
         _ => Err(EvalError::TypeError {
             expected: "SigmaProp for SigmaPropBytes",

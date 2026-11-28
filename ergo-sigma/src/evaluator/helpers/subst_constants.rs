@@ -82,6 +82,9 @@ pub(crate) fn subst_constants_versioned(
     // position is substituted. Its tree-version failure is a hard error.
     // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/serialization/ErgoTreeSerializer.scala#L245-L291
     r.set_activated_script_version(Some(activated_script_version));
+    // The template's constants are read at the evaluated tree's version: a
+    // constant type introduced in v3 (UnsignedBigInt) has no reading below it.
+    r.set_ergo_tree_version(Some(if is_v3_ergo_tree { 3 } else { 0 }));
     let header = r.get_u8().map_err(parse_err)?;
     let has_size = header & 0x08 != 0;
     // `deserializeHeaderAndSize` runs `CheckHeaderSizeBit` (rule 1012) on the
