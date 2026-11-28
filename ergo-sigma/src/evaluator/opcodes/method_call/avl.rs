@@ -140,7 +140,7 @@ pub(super) fn get(obj_val: Value, args: &[Expr], cx: &mut EvalCtx<'_>) -> Result
     cx.cost.add(lookup_cost.compute(avl_cost_height(avl))?)?;
     match verifier {
         Some(mut bv) => match bv.lookup(&key) {
-            Ok(Some(v)) => Ok(Value::Opt(Some(Box::new(Value::CollBytes(v))))),
+            Ok(Some(v)) => Ok(Value::Opt(Some(Box::new(Value::CollBytes(v.into()))))),
             Ok(None) => Ok(Value::Opt(None)),
             Err(_) => Err(EvalError::TypeError {
                 expected: "valid AVL proof for get",
@@ -183,7 +183,7 @@ pub(super) fn get_many(
         Value::CollGeneric(items, _) | Value::CollLegacyPair(items, _, _) => items
             .into_iter()
             .map(|item| match item {
-                Value::CollBytes(k) => Ok(k),
+                Value::CollBytes(k) => Ok(k.into_vec()),
                 other => Err(EvalError::TypeError {
                     expected: "Coll[Byte] in keys",
                     got: format!("{other:?}"),
@@ -238,7 +238,7 @@ pub(super) fn get_many(
             None => Err(()),
         };
         match looked {
-            Ok(Some(v)) => results.push(Value::Opt(Some(Box::new(Value::CollBytes(v))))),
+            Ok(Some(v)) => results.push(Value::Opt(Some(Box::new(Value::CollBytes(v.into()))))),
             Ok(None) => results.push(Value::Opt(None)),
             Err(_) => {
                 return Err(EvalError::TypeError {
@@ -509,7 +509,7 @@ pub(super) fn update_digest(
     cx.cost.add(JitCost::from_jit(COST_UPDATE_DIGEST))?; // updateDigest FixedCost
     match new_digest {
         Value::CollBytes(b) => {
-            updated.digest = b;
+            updated.digest = b.into_vec();
             Ok(Value::AvlTree(updated))
         }
         other => Ok(Value::AvlTreeAnyDigest(Box::new((updated, other)))),
@@ -601,7 +601,7 @@ fn require_byte_digest() -> EvalError {
 /// The proof's bytes, read when the verifier is built (`proof.toArray`).
 fn avl_proof_bytes(v: Value) -> Result<Vec<u8>, EvalError> {
     match v {
-        Value::CollBytes(p) => Ok(p),
+        Value::CollBytes(p) => Ok(p.into_vec()),
         other => Err(EvalError::TypeError {
             expected: "Coll[Byte] for AVL proof",
             got: format!("{other:?}"),
@@ -611,7 +611,7 @@ fn avl_proof_bytes(v: Value) -> Result<Vec<u8>, EvalError> {
 
 fn avl_key_bytes(v: Value) -> Result<Vec<u8>, EvalError> {
     match v {
-        Value::CollBytes(k) => Ok(k),
+        Value::CollBytes(k) => Ok(k.into_vec()),
         other => Err(EvalError::TypeError {
             expected: "Coll[Byte] in AVL keys",
             got: format!("{other:?}"),
@@ -642,7 +642,7 @@ fn avl_entry(item: Value) -> Result<(Vec<u8>, Vec<u8>), EvalError> {
                     })
                 }
             };
-            Ok((k, v))
+            Ok((k.into_vec(), v.into_vec()))
         }
         other => Err(EvalError::TypeError {
             expected: "(Coll[Byte], Coll[Byte]) AVL entry",

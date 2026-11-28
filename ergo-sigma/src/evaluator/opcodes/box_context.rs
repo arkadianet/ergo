@@ -18,6 +18,7 @@ use super::super::cost::add_cost;
 use super::super::eval_ctx::EvalCtx;
 use super::super::helpers::{resolve_box, sigma_to_value_versioned};
 use super::super::types::{EvalBox, EvalError, ReductionContext, Value};
+use crate::evaluator::PrimColl;
 
 // 0xC7 ExtractCreationInfo — (creationHeight, transactionId ++ Shorts.toByteArray(outputIndex))
 // 34 bytes total: 32-byte txId + 2-byte big-endian index.
@@ -28,9 +29,11 @@ pub(in crate::evaluator) fn eval_extract_creation_info(
     add_cost(cx.cost, 0xC7)?;
     let box_val = cx.eval_expr(input)?;
     match &box_val {
+        // The bytes reach the script through the tuple, built at an abstract
+        // element type.
         Value::SelfBox if cx.ctx.self_box.is_none() => Ok(Value::Tuple(vec![
             Value::Int(cx.ctx.self_creation_height as i32),
-            Value::CollBytes(vec![0u8; 34]),
+            Value::CollBytes(PrimColl::generic(vec![0u8; 34])),
         ])),
         _ => {
             let b = resolve_box(&box_val, cx.ctx)?;
@@ -39,7 +42,7 @@ pub(in crate::evaluator) fn eval_extract_creation_info(
             ref_bytes.extend_from_slice(&b.output_index.to_be_bytes());
             Ok(Value::Tuple(vec![
                 Value::Int(b.creation_height as i32),
-                Value::CollBytes(ref_bytes),
+                Value::CollBytes(PrimColl::generic(ref_bytes)),
             ]))
         }
     }
@@ -64,7 +67,7 @@ pub(in crate::evaluator) fn eval_extract_id(
     add_cost(cx.cost, 0xC5)?;
     let box_val = cx.eval_expr(input)?;
     let b = resolve_box(&box_val, cx.ctx)?;
-    Ok(Value::CollBytes(b.id.to_vec()))
+    Ok(Value::CollBytes(b.id.to_vec().into()))
 }
 
 // 0xC6 ExtractRegisterAs(box, reg_id, tpe) -> Option[T]
@@ -141,8 +144,10 @@ pub(in crate::evaluator) fn read_register_option(
         // R1: box.propositionBytes (Coll[Byte])
         1 => {
             check_requested_type(requested, &SigmaType::SColl(Box::new(SigmaType::SByte)), 1)?;
+            // A register read of R1 is `ByteArrayConstant(propositionBytes)`
+            // built with `toColl`, at an abstract element type.
             Ok(Value::Opt(Some(Box::new(Value::CollBytes(
-                b.script_bytes.clone(),
+                PrimColl::generic(b.script_bytes.clone()),
             )))))
         }
         // R2: box.tokens (Coll[(Coll[Byte], Long)])
@@ -172,9 +177,11 @@ pub(in crate::evaluator) fn read_register_option(
             let mut ref_bytes = Vec::with_capacity(34);
             ref_bytes.extend_from_slice(&b.transaction_id);
             ref_bytes.extend_from_slice(&b.output_index.to_be_bytes());
+            // Read as a register, the bytes are built at an abstract
+            // element type, like R1.
             Ok(Value::Opt(Some(Box::new(Value::Tuple(vec![
                 Value::Int(b.creation_height as i32),
-                Value::CollBytes(ref_bytes),
+                Value::CollBytes(PrimColl::generic(ref_bytes)),
             ])))))
         }
         // R4-R9: additional registers
@@ -212,7 +219,7 @@ pub(in crate::evaluator) fn eval_extract_script_bytes(
     add_cost(cx.cost, 0xC2)?;
     let box_val = cx.eval_expr(input)?;
     let b = resolve_box(&box_val, cx.ctx)?;
-    Ok(Value::CollBytes(b.script_bytes.clone()))
+    Ok(Value::CollBytes(b.script_bytes.clone().into()))
 }
 
 // 0xC3 ExtractBytes(box) — full serialized box bytes
@@ -223,7 +230,7 @@ pub(in crate::evaluator) fn eval_extract_bytes(
     add_cost(cx.cost, 0xC3)?;
     let box_val = cx.eval_expr(input)?;
     let b = resolve_box(&box_val, cx.ctx)?;
-    Ok(Value::CollBytes(b.raw_bytes.clone()))
+    Ok(Value::CollBytes(b.raw_bytes.clone().into()))
 }
 
 // 0xC4 ExtractBytesWithNoRef(box) — CANONICAL candidate bytes.
@@ -248,11 +255,11 @@ pub(in crate::evaluator) fn eval_extract_bytes_with_no_ref(
     let box_val = cx.eval_expr(input)?;
     let b = resolve_box(&box_val, cx.ctx)?;
     if let Some(bytes) = b.lazy_vals.bytes_without_ref.get() {
-        return Ok(Value::CollBytes(bytes.clone()));
+        return Ok(Value::CollBytes(bytes.clone().into()));
     }
     let bytes = box_candidate_bytes_versioned(b, cx.ctx.ergo_tree_version)?;
     let _ = b.lazy_vals.bytes_without_ref.set(bytes.clone());
-    Ok(Value::CollBytes(bytes))
+    Ok(Value::CollBytes(bytes.into()))
 }
 
 /// Canonical candidate serialization (`bytesWithNoRef`): value, script, height,

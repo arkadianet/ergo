@@ -79,7 +79,7 @@ fn flag_off_avl_insert_reads_no_entries() {
 fn update_digest_keeps_a_collection_of_any_class() {
     let updated = avl_method(avl_const_expr(vec![0; 33]), 15, vec![const_coll_int(vec![1, 2])]);
     let digest = avl_method(updated.clone(), 1, vec![]);
-    assert_eq!(run_eval(&digest), Value::CollInt(vec![1, 2]));
+    assert_eq!(run_eval(&digest), Value::CollInt(vec![1, 2].into()));
     let key_length = avl_method(updated, 3, vec![]);
     assert_eq!(run_eval(&key_length), Value::Int(32));
 }
@@ -265,4 +265,81 @@ fn a_method_call_on_an_any_typed_item_runs_on_its_value() {
     );
     let ctx = ReductionContext::minimal_v6(500_000, 0);
     assert_eq!(run_eval_ctx(&shifted, &ctx), Value::Int(2));
+}
+
+// ----- collection classes (specialised and generic) -----
+
+fn lit_coll(elem_type: SigmaType, items: Vec<Expr>) -> Expr {
+    op(0x83, Payload::ConcreteCollection { elem_type, items })
+}
+
+fn patch_size(receiver: Expr, patch: Expr) -> Expr {
+    op(
+        0xB1,
+        Payload::One(Box::new(coll_method(receiver, 19, vec![const_int(0), patch, const_int(0)]))),
+    )
+}
+
+#[test]
+fn a_specialised_byte_collection_refuses_a_patch_of_another_class() {
+    // A byte constant casts even an empty patch to its own class; a literal of
+    // the same bytes is the generic class and stores nothing.
+    let empty_bools = const_coll_bool(vec![]);
+    assert!(run_eval_err(&patch_size(const_bytes(vec![1]), empty_bools.clone()))
+        .to_string()
+        .contains("Byte"));
+    let literal = lit_coll(
+        SigmaType::SByte,
+        vec![Expr::Const {
+            tpe: SigmaType::SByte,
+            val: SigmaValue::Byte(1),
+        }],
+    );
+    assert_eq!(run_eval(&patch_size(literal, empty_bools.clone())), Value::Int(1));
+    // Other primitive collections are always the generic class.
+    assert_eq!(run_eval(&patch_size(const_coll_int(vec![1]), empty_bools)), Value::Int(1));
+}
+
+#[test]
+fn get_or_else_unboxes_the_default_on_a_specialised_receiver() {
+    let get_or_else = |coll: Expr| {
+        op(
+            0xB2,
+            Payload::ByIndex {
+                input: Box::new(coll),
+                index: Box::new(const_int(9)),
+                default: Some(Box::new(op(0x7F, Payload::Zero))),
+            },
+        )
+    };
+    assert!(run_eval_err(&get_or_else(const_bytes(vec![1]))).to_string().contains("Byte"));
+    assert_eq!(run_eval(&get_or_else(const_coll_int(vec![1]))), Value::Bool(true));
+}
+
+#[test]
+fn search_compares_integral_items_by_value() {
+    let starts = coll_method(const_coll_int(vec![1, 2]), 31, vec![const_bytes(vec![1])]);
+    assert_eq!(run_eval_ctx(&starts, &ReductionContext::minimal_v6(500_000, 0)), Value::Bool(true));
+    let index_of = coll_method(const_coll_long(vec![5, 1]), 26, vec![const_int(1), const_int(0)]);
+    assert_eq!(run_eval(&index_of), Value::Int(1));
+}
+
+#[test]
+fn append_copies_only_between_arrays_of_one_class() {
+    // Primitive arrays of different types never copy, even when empty.
+    let mixed = op(
+        0xB3,
+        Payload::Two(Box::new(const_coll_int(vec![1])), Box::new(const_coll_long(vec![]))),
+    );
+    assert!(run_eval_err(&mixed).to_string().contains("same class"));
+    // Collections copy into a collection array whatever their own items.
+    let nested = |inner: Expr| lit_coll(SigmaType::SColl(Box::new(SigmaType::SInt)), vec![inner]);
+    let colls = op(
+        0xB3,
+        Payload::Two(
+            Box::new(nested(const_coll_int(vec![1]))),
+            Box::new(nested(const_coll_int(vec![3]))),
+        ),
+    );
+    assert_eq!(run_eval(&op(0xB1, Payload::One(Box::new(colls)))), Value::Int(2));
 }

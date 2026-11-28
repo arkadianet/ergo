@@ -100,7 +100,7 @@ fn flatmap_flattens_coll_short_body() {
             type_args: vec![],
         },
     );
-    assert_eq!(run_eval(&expr), Value::CollShort(vec![9, 9, 9, 9]));
+    assert_eq!(run_eval(&expr), Value::CollShort(vec![9, 9, 9, 9].into()));
 }
 
 #[test]
@@ -131,7 +131,7 @@ fn flatmap_empty_receiver_recovers_output_type_from_const_body() {
             type_args: vec![],
         },
     );
-    assert_eq!(run_eval(&expr), Value::CollLong(vec![]));
+    assert_eq!(run_eval(&expr), Value::CollLong(vec![].into()));
 }
 
 #[test]
@@ -163,7 +163,7 @@ fn flatmap_empty_receiver_recovers_output_type_from_concrete_collection_body() {
             type_args: vec![],
         },
     );
-    assert_eq!(run_eval(&expr), Value::CollInt(vec![]));
+    assert_eq!(run_eval(&expr), Value::CollInt(vec![].into()));
 }
 
 // ── flatMap output: result carriers are copied, and charged before building ──
@@ -248,27 +248,27 @@ fn flatmap_copies_typed_results_without_boxing_their_elements() {
         (
             "Coll[Byte]",
             const_bytes(vec![7; n]),
-            Value::CollBytes(vec![7; 2 * n]),
+            Value::CollBytes(vec![7; 2 * n].into()),
         ),
         (
             "Coll[Short]",
             coll(SigmaType::SShort, vec![SigmaValue::Short(9); n]),
-            Value::CollShort(vec![9; 2 * n]),
+            Value::CollShort(vec![9; 2 * n].into()),
         ),
         (
             "Coll[Int]",
             const_coll_int(vec![5; n]),
-            Value::CollInt(vec![5; 2 * n]),
+            Value::CollInt(vec![5; 2 * n].into()),
         ),
         (
             "Coll[Long]",
             coll(SigmaType::SLong, vec![SigmaValue::Long(3); n]),
-            Value::CollLong(vec![3; 2 * n]),
+            Value::CollLong(vec![3; 2 * n].into()),
         ),
         (
             "Coll[Boolean]",
             const_coll_bool(vec![true; n]),
-            Value::CollBool(vec![true; 2 * n]),
+            Value::CollBool(vec![true; 2 * n].into()),
         ),
         (
             "Coll[SigmaProp]",
@@ -356,7 +356,7 @@ fn flatmap_result_type_errors_still_precede_the_output_cost() {
         flat_map_of(const_coll_int(vec![1, 2]), SigmaType::SInt, body)
     };
     let (built, total) = eval_flat_map(&flat_map(const_coll_int(vec![1])), &ctx, None);
-    assert_eq!(built.unwrap(), Value::CollInt(vec![1, 1]));
+    assert_eq!(built.unwrap(), Value::CollInt(vec![1, 1].into()));
     // A non-collection result already fails the lambda's
     // `Value.checkType(body, res)`: the If's static type is the Coll[Int] of
     // its first branch.
@@ -403,7 +403,7 @@ fn flatmap_mixed_carrier_fixture_results_are_flat() {
             _ => None,
         }
     }
-    let pair = |id: Vec<u8>, amount| Value::Tuple(vec![Value::CollBytes(id), Value::Long(amount)]);
+    let pair = |id: Vec<u8>, amount| Value::Tuple(vec![Value::CollBytes(id.into()), Value::Long(amount)]);
     let pairs = |items| {
         Value::CollGeneric(
             items,
@@ -505,7 +505,7 @@ fn avltree_update_digest_readback_returns_stored_bytes() {
     let readback = avl_method(updated, 1, vec![]); // (100,1) digest property
     assert_eq!(
         eval_to_value(&readback, &ctx, &[]).unwrap(),
-        Value::CollBytes(vec![1, 2, 3]),
+        Value::CollBytes(vec![1, 2, 3].into()),
     );
 }
 

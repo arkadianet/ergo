@@ -169,7 +169,7 @@ pub(in crate::evaluator) fn eval_calc_blake2b256(
     };
     add_cost_per_item(cx.cost, 0xCB, bytes.len() as u32)?;
     let hash = ergo_primitives::digest::blake2b256(&bytes);
-    Ok(Value::CollBytes(hash.as_bytes().to_vec()))
+    Ok(Value::CollBytes(hash.as_bytes().to_vec().into()))
 }
 
 // 0xCC CalcSha256 — the same runtime Array[Byte] requirement as blake2b256.
@@ -190,7 +190,7 @@ pub(in crate::evaluator) fn eval_calc_sha256(
     add_cost_per_item(cx.cost, 0xCC, bytes.len() as u32)?;
     use sha2::Digest;
     let hash = sha2::Sha256::digest(&bytes);
-    Ok(Value::CollBytes(hash.to_vec()))
+    Ok(Value::CollBytes(hash.to_vec().into()))
 }
 
 // 0x9F Exponentiate — `GroupElement ** BigInt` (EC scalar multiplication).
@@ -320,7 +320,7 @@ pub(in crate::evaluator) fn eval_xor(
             add_cost_per_item(cx.cost, 0x9B, n as u32)?;
             check_pre_jit_xor_lengths(a.len(), b.len(), cx)?;
             let out: Vec<u8> = a.iter().zip(b.iter()).map(|(x, y)| x ^ y).collect();
-            Ok(Value::CollBytes(out))
+            Ok(Value::CollBytes(out.into()))
         }
         (l, r) => Err(EvalError::TypeError {
             expected: "(Coll[Byte], Coll[Byte]) for Xor",
@@ -654,7 +654,7 @@ pub(in crate::evaluator) fn eval_subst_constants(
     add_cost_per_item(cx.cost, 0x74, n_template_constants as u32)?;
     // `Colls.fromArray(newBytes)` (MaxArrayLength).
     super::super::helpers::check_array_length(result.len())?;
-    Ok(Value::CollBytes(result))
+    Ok(Value::CollBytes(result.into()))
 }
 
 // Deserialize nodes remaining after substitution cannot be evaluated.
@@ -713,7 +713,7 @@ pub(in crate::evaluator) fn eval_sigma_prop_bytes(
             // The result is built with `Colls.fromArray`, which refuses more
             // than MaxArrayLength items.
             crate::evaluator::helpers::check_array_length(bytes.len())?;
-            Ok(Value::CollBytes(bytes))
+            Ok(Value::CollBytes(bytes.into()))
         }
         _ => Err(EvalError::TypeError {
             expected: "SigmaProp for SigmaPropBytes",

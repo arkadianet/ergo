@@ -674,6 +674,6 @@ fn methodcall_global_serialize_box_value_and_cost() {
     let mut acc = CostAccumulator::recording_only();
     let mut trace = None;
     let v = eval_expr(&ser, &cx, &[], &mut env, &mut depth, &mut acc, &mut trace).unwrap();
-    assert_eq!(v, Value::CollBytes(bytes));
+    assert_eq!(v, Value::CollBytes(bytes.into()));
     assert_eq!(acc.total().value(), 73);
 }

@@ -112,7 +112,7 @@ fn opcode_append_bytes() {
     let a = const_bytes(vec![1, 2]);
     let b = const_bytes(vec![3, 4]);
     let expr = op(0xB3, Payload::Two(Box::new(a), Box::new(b)));
-    assert_eq!(run_eval(&expr), Value::CollBytes(vec![1, 2, 3, 4]));
+    assert_eq!(run_eval(&expr), Value::CollBytes(vec![1, 2, 3, 4].into()));
 }
 
 #[test]
@@ -126,7 +126,7 @@ fn opcode_slice_bytes() {
             Box::new(const_int(4)),
         ),
     );
-    assert_eq!(run_eval(&expr), Value::CollBytes(vec![20, 30, 40]));
+    assert_eq!(run_eval(&expr), Value::CollBytes(vec![20, 30, 40].into()));
 }
 
 #[test]
@@ -146,7 +146,7 @@ fn opcode_map_int_collection() {
         },
     );
     let expr = op(0xAD, Payload::Two(Box::new(coll), Box::new(func)));
-    assert_eq!(run_eval(&expr), Value::CollInt(vec![11, 12, 13]));
+    assert_eq!(run_eval(&expr), Value::CollInt(vec![11, 12, 13].into()));
 }
 
 #[test]
@@ -166,7 +166,7 @@ fn opcode_filter_int_collection() {
         },
     );
     let expr = op(0xB5, Payload::Two(Box::new(coll), Box::new(pred)));
-    assert_eq!(run_eval(&expr), Value::CollInt(vec![3, 4]));
+    assert_eq!(run_eval(&expr), Value::CollInt(vec![3, 4].into()));
 }
 
 #[test]

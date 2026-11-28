@@ -428,7 +428,7 @@ fn eq_with_cost_matches_scala_deltas() {
 
     // Length mismatch: only MatchType(1) is charged, regardless of element type.
     assert_eq!(
-        eq_cost(&Value::CollBytes(vec![]), &Value::CollBytes(vec![1])).1,
+        eq_cost(&Value::CollBytes(vec![].into()), &Value::CollBytes(vec![1].into())).1,
         1
     );
     assert_eq!(
@@ -441,7 +441,7 @@ fn eq_with_cost_matches_scala_deltas() {
     // Descriptor colls, equal length: MatchType(1) + EQ_COA PerItem(full len).
     // Coll[Byte] n=2: 1 + (15 + 2*ceil(2/128)) = 1 + 17 = 18.
     assert_eq!(
-        eq_cost(&Value::CollBytes(vec![1, 2]), &Value::CollBytes(vec![1, 2])).1,
+        eq_cost(&Value::CollBytes(vec![1, 2].into()), &Value::CollBytes(vec![1, 2].into())).1,
         18
     );
     // Coll[GroupElement] n=0 (CollGeneric SGroupElement, cs1): 1 + (15 + 5*0) = 16.
@@ -470,7 +470,7 @@ fn eq_with_cost_matches_scala_deltas() {
     // + EQ_Coll(10,2,1) over k_eff.
     let cci = |inner: Vec<Vec<i32>>| {
         Value::CollGeneric(
-            inner.into_iter().map(Value::CollInt).collect(),
+            inner.into_iter().map(|v| Value::CollInt(v.into())).collect(),
             Box::new(SigmaType::SColl(Box::new(SigmaType::SInt))),
         )
     };
@@ -500,9 +500,9 @@ fn eq_with_cost_boolean_matches_values_equal() {
     let cases: Vec<(Value, Value)> = vec![
         (Value::Int(1), Value::Int(1)),
         (Value::Int(1), Value::Int(2)),
-        (Value::CollBytes(vec![1, 2]), Value::CollBytes(vec![1, 2])),
-        (Value::CollBytes(vec![1, 2]), Value::CollBytes(vec![1, 3])),
-        (Value::CollBytes(vec![1]), Value::CollBytes(vec![1, 2])),
+        (Value::CollBytes(vec![1, 2].into()), Value::CollBytes(vec![1, 2].into())),
+        (Value::CollBytes(vec![1, 2].into()), Value::CollBytes(vec![1, 3].into())),
+        (Value::CollBytes(vec![1].into()), Value::CollBytes(vec![1, 2].into())),
         (
             Value::CollGeneric(vec![ge(1)].into(), Box::new(SigmaType::SGroupElement)),
             Value::CollGeneric(vec![ge(1)].into(), Box::new(SigmaType::SGroupElement)),
@@ -526,11 +526,11 @@ fn eq_with_cost_boolean_matches_values_equal() {
         (Value::Opt(None), Value::Opt(Some(Box::new(Value::Int(5))))),
         (
             Value::CollGeneric(
-                vec![Value::CollInt(vec![1])].into(),
+                vec![Value::CollInt(vec![1].into())].into(),
                 Box::new(SigmaType::SColl(Box::new(SigmaType::SInt))),
             ),
             Value::CollGeneric(
-                vec![Value::CollInt(vec![1])].into(),
+                vec![Value::CollInt(vec![1].into())].into(),
                 Box::new(SigmaType::SColl(Box::new(SigmaType::SInt))),
             ),
         ),
@@ -840,12 +840,12 @@ fn every_value_variant_equals_itself() {
             Value::SigmaProp(SigmaBoolean::TrivialProp(true)),
         ),
         ("Tuple", Value::Tuple(vec![Value::Int(1), Value::Int(2)])),
-        ("CollBool", Value::CollBool(vec![true, false])),
-        ("CollBytes", Value::CollBytes(vec![1, 2, 3])),
+        ("CollBool", Value::CollBool(vec![true, false].into())),
+        ("CollBytes", Value::CollBytes(vec![1, 2, 3].into())),
         ("Tokens", Value::Tokens(vec![([0x42; 32], 100)])),
-        ("CollInt", Value::CollInt(vec![1, 2, 3])),
-        ("CollLong", Value::CollLong(vec![1, 2, 3])),
-        ("CollShort", Value::CollShort(vec![1, 2, 3])),
+        ("CollInt", Value::CollInt(vec![1, 2, 3].into())),
+        ("CollLong", Value::CollLong(vec![1, 2, 3].into())),
+        ("CollShort", Value::CollShort(vec![1, 2, 3].into())),
         (
             "CollSigmaProp",
             Value::CollSigmaProp(vec![SigmaBoolean::TrivialProp(true)]),

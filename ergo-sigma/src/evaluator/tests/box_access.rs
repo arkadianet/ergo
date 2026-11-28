@@ -26,7 +26,7 @@ fn opcode_extract_script_bytes() {
     let expr = op(0xC2, Payload::One(Box::new(op(0xA7, Payload::Zero))));
     assert_eq!(
         run_eval_ctx(&expr, &ctx),
-        Value::CollBytes(vec![0x00, 0x08, 0xCD])
+        Value::CollBytes(vec![0x00, 0x08, 0xCD].into())
     );
 }
 
@@ -37,7 +37,7 @@ fn opcode_extract_bytes() {
     let expr = op(0xC3, Payload::One(Box::new(op(0xA7, Payload::Zero))));
     assert_eq!(
         run_eval_ctx(&expr, &ctx),
-        Value::CollBytes(vec![0xDE, 0xAD, 0xBE, 0xEF])
+        Value::CollBytes(vec![0xDE, 0xAD, 0xBE, 0xEF].into())
     );
 }
 
@@ -63,7 +63,7 @@ fn opcode_extract_id() {
         id[31] = 0xBB;
         id.to_vec()
     };
-    assert_eq!(run_eval_ctx(&expr, &ctx), Value::CollBytes(expected));
+    assert_eq!(run_eval_ctx(&expr, &ctx), Value::CollBytes(expected.into()));
 }
 
 #[test]
@@ -412,5 +412,5 @@ fn opcode_miner_pubkey() {
     let b = make_test_box();
     let ctx = ctx_with_self_box(&b);
     let expr = op(0xAC, Payload::Zero);
-    assert_eq!(run_eval_ctx(&expr, &ctx), Value::CollBytes(vec![0x33; 33]));
+    assert_eq!(run_eval_ctx(&expr, &ctx), Value::CollBytes(vec![0x33; 33].into()));
 }

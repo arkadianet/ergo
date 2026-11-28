@@ -10,7 +10,7 @@ fn opcode_blake2b256_empty() {
             0x0e, 0x57, 0x51, 0xc0, 0x26, 0xe5, 0x43, 0xb2, 0xe8, 0xab, 0x2e, 0xb0, 0x60, 0x99,
             0xda, 0xa1, 0xd1, 0xe5, 0xdf, 0x47, 0x77, 0x8f, 0x77, 0x87, 0xfa, 0xab, 0x45, 0xcd,
             0xf1, 0x2f, 0xe3, 0xa8,
-        ])
+        ].into())
     );
 }
 
@@ -24,7 +24,7 @@ fn opcode_blake2b256_nonempty() {
             0x11, 0xc0, 0xe7, 0x9b, 0x71, 0xc3, 0x97, 0x6c, 0xcd, 0x0c, 0x02, 0xd1, 0x31, 0x0e,
             0x25, 0x16, 0xc0, 0x8e, 0xdc, 0x9d, 0x8b, 0x6f, 0x57, 0xcc, 0xd6, 0x80, 0xd6, 0x3a,
             0x4d, 0x8e, 0x72, 0xda,
-        ])
+        ].into())
     );
 }
 
@@ -38,7 +38,7 @@ fn opcode_sha256_empty() {
             0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f,
             0xb9, 0x24, 0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b,
             0x78, 0x52, 0xb8, 0x55,
-        ])
+        ].into())
     );
 }
 
@@ -47,7 +47,7 @@ fn opcode_long_to_byte_array() {
     let expr = op(0x7A, Payload::One(Box::new(const_long(256))));
     assert_eq!(
         run_eval(&expr),
-        Value::CollBytes(vec![0, 0, 0, 0, 0, 0, 1, 0])
+        Value::CollBytes(vec![0, 0, 0, 0, 0, 0, 1, 0].into())
     );
 }
 
@@ -789,7 +789,7 @@ fn zero_arg_v6_methods_resolve_via_property_call() {
     // SColl(12).reverse(30) preserves the typed carrier
     assert_eq!(
         run_eval(&prop(12, 30, const_coll_int(vec![1, 2, 3]))),
-        Value::CollInt(vec![3, 2, 1])
+        Value::CollInt(vec![3, 2, 1].into())
     );
 
     // The numeric v6 methods' user-defined invoke ignores surplus arguments
@@ -1079,8 +1079,8 @@ fn methodcall_global_xor_matches_inline_xor_opcode() {
         opcode: 0x9B,
         payload: Payload::Two(Box::new(const_bytes(a)), Box::new(const_bytes(b))),
     });
-    assert_eq!(run_eval(&via_method), Value::CollBytes(expected.clone()));
-    assert_eq!(run_eval(&via_inline), Value::CollBytes(expected));
+    assert_eq!(run_eval(&via_method), Value::CollBytes(expected.clone().into()));
+    assert_eq!(run_eval(&via_inline), Value::CollBytes(expected.into()));
 }
 
 /// EIP-50 v6 `SGlobal.serialize[T]` (MethodCall 106, 3) round-trips
@@ -1108,7 +1108,7 @@ fn methodcall_global_serialize_roundtrips_via_deserializeto() {
         (
             SigmaType::SColl(Box::new(SigmaType::SByte)),
             const_bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]),
-            Value::CollBytes(vec![0xDE, 0xAD, 0xBE, 0xEF]),
+            Value::CollBytes(vec![0xDE, 0xAD, 0xBE, 0xEF].into()),
         ),
         (
             SigmaType::SBigInt,
@@ -1132,7 +1132,7 @@ fn methodcall_global_serialize_roundtrips_via_deserializeto() {
                 tpe: SigmaType::SColl(Box::new(SigmaType::SBoolean)),
                 val: SigmaValue::Coll(ergo_ser::sigma_value::CollValue::BoolBits(bools.clone())),
             },
-            Value::CollBool(bools),
+            Value::CollBool(bools.into()),
         ),
         // STuple (real fixed-arity heterogeneous tuple) — exercises
         // the `Value::Tuple` serialize-back arm against the
@@ -1220,9 +1220,9 @@ fn methodcall_global_serialize_roundtrips_via_deserializeto() {
             },
             Value::CollGeneric(
                 vec![
-                    Value::Opt(Some(Box::new(Value::CollBytes(vec![0xAA; 4])))),
+                    Value::Opt(Some(Box::new(Value::CollBytes(vec![0xAA; 4].into())))),
                     Value::Opt(None),
-                    Value::Opt(Some(Box::new(Value::CollBytes(vec![0xBB; 4])))),
+                    Value::Opt(Some(Box::new(Value::CollBytes(vec![0xBB; 4].into())))),
                 ]
                 .into(),
                 Box::new(SigmaType::SOption(Box::new(SigmaType::SColl(Box::new(
@@ -1282,7 +1282,7 @@ fn methodcall_global_serialize_works_without_type_args_byte_goldens() {
     };
     assert_eq!(
         eval_to_value(&ser(const_bool(true)), &cx, &[]).unwrap(),
-        Value::CollBytes(vec![0x01]),
+        Value::CollBytes(vec![0x01].into()),
     );
     let byte_neg1 = Expr::Const {
         tpe: SigmaType::SByte,
@@ -1290,11 +1290,11 @@ fn methodcall_global_serialize_works_without_type_args_byte_goldens() {
     };
     assert_eq!(
         eval_to_value(&ser(byte_neg1), &cx, &[]).unwrap(),
-        Value::CollBytes(vec![0xFF]),
+        Value::CollBytes(vec![0xFF].into()),
     );
     assert_eq!(
         eval_to_value(&ser(const_bytes(vec![0xDE, 0xAD])), &cx, &[]).unwrap(),
-        Value::CollBytes(vec![0x02, 0xDE, 0xAD]),
+        Value::CollBytes(vec![0x02, 0xDE, 0xAD].into()),
     );
     // SString "ab": lowered to Coll(Bytes) at the value layer, serialized
     // byte-identically to Coll[Byte] (VLQ length 2 + bytes), so the static
@@ -1305,7 +1305,7 @@ fn methodcall_global_serialize_works_without_type_args_byte_goldens() {
     };
     assert_eq!(
         eval_to_value(&ser(str_ab), &cx, &[]).unwrap(),
-        Value::CollBytes(vec![0x02, 0x61, 0x62]),
+        Value::CollBytes(vec![0x02, 0x61, 0x62].into()),
     );
     // The carrier itself: an SString value stays Value::Str through eval
     // (NOT lowered to Coll[Byte]), which is what lets serialize cost it as

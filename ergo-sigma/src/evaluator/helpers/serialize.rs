@@ -71,7 +71,7 @@ pub(crate) fn value_to_typed_sigma(
         Value::Short(n) => Ok((SigmaType::SShort, SigmaValue::Short(*n))),
         Value::CollBytes(b) => Ok((
             SigmaType::SColl(Box::new(SigmaType::SByte)),
-            SigmaValue::Coll(CollValue::Bytes(b.clone())),
+            SigmaValue::Coll(CollValue::Bytes(b.clone().into_vec())),
         )),
         // Coll[Short] — generic CollValue::Values: ergo-ser only
         // special-cases Coll[Boolean] and Coll[Byte], so there is no
@@ -84,7 +84,7 @@ pub(crate) fn value_to_typed_sigma(
         )),
         Value::CollBool(b) => Ok((
             SigmaType::SColl(Box::new(SigmaType::SBoolean)),
-            SigmaValue::Coll(CollValue::BoolBits(b.clone())),
+            SigmaValue::Coll(CollValue::BoolBits(b.clone().into_vec())),
         )),
         Value::CollInt(v) => Ok((
             SigmaType::SColl(Box::new(SigmaType::SInt)),
@@ -386,10 +386,9 @@ pub fn sigma_to_value(tpe: &SigmaType, val: &SigmaValue) -> Result<Value, EvalEr
         // constant of the generator holds, and the JVM reduces the two
         // identically (oracle: `SELF.R4[GroupElement].get == groupGenerator`
         // costs 272 either way). The variants differ only in wire form.
-        // A `ConcreteCollection` node (0x83, or packed 0x85) lowers exactly like
-        // the collection it evaluates to: Scala's `EvaluatedCollection.value`
-        // is an ordinary `Coll` of the item values. The node form is a wire
-        // detail preserved for re-serialization, not a value difference.
+        // A `ConcreteCollection` node (0x83, or packed 0x85) lowers like the
+        // collection it evaluates to, in the generic collection class: a node
+        // builds its value at an abstract element type (`PrimColl::generic`).
         (SigmaType::SColl(inner), SigmaValue::ConcreteCollection { items, .. }) => {
             check_stored_rtype(inner)?;
             // Scala allocates a typed array for `.value`; a Tuple node returns
@@ -414,7 +413,7 @@ pub fn sigma_to_value(tpe: &SigmaType, val: &SigmaValue) -> Result<Value, EvalEr
             } else {
                 CollValue::Values(items.clone())
             };
-            sigma_to_value(tpe, &SigmaValue::Coll(coll))
+            sigma_to_value(tpe, &SigmaValue::Coll(coll)).map(Value::into_generic_array)
         }
         // A `Tuple` node (0x86) filed under its `STuple` type. Scala's
         // `Tuple.value = Colls.fromArray(items.map(_.value))` is a `Coll`, not
@@ -454,9 +453,9 @@ pub fn sigma_to_value(tpe: &SigmaType, val: &SigmaValue) -> Result<Value, EvalEr
         }
         (SigmaType::SColl(inner), SigmaValue::Coll(coll)) => {
             match (inner.as_ref(), coll) {
-                (SigmaType::SByte, CollValue::Bytes(b)) => Ok(Value::CollBytes(b.clone())),
+                (SigmaType::SByte, CollValue::Bytes(b)) => Ok(Value::CollBytes(b.clone().into())),
                 (SigmaType::SBoolean, CollValue::BoolBits(bits)) => {
-                    Ok(Value::CollBool(bits.clone()))
+                    Ok(Value::CollBool(bits.clone().into()))
                 }
                 (elem_type, CollValue::Values(vs)) => {
                     let items: Result<Vec<Value>, EvalError> =
@@ -475,7 +474,7 @@ pub fn sigma_to_value(tpe: &SigmaType, val: &SigmaValue) -> Result<Value, EvalEr
                                     }
                                 })
                                 .collect();
-                            Ok(Value::CollBytes(v))
+                            Ok(Value::CollBytes(v.into()))
                         }
                         SigmaType::SShort => {
                             let v: Vec<i16> = items
@@ -488,7 +487,7 @@ pub fn sigma_to_value(tpe: &SigmaType, val: &SigmaValue) -> Result<Value, EvalEr
                                     }
                                 })
                                 .collect();
-                            Ok(Value::CollShort(v))
+                            Ok(Value::CollShort(v.into()))
                         }
                         SigmaType::SInt => {
                             let v: Vec<i32> = items
@@ -501,7 +500,7 @@ pub fn sigma_to_value(tpe: &SigmaType, val: &SigmaValue) -> Result<Value, EvalEr
                                     }
                                 })
                                 .collect();
-                            Ok(Value::CollInt(v))
+                            Ok(Value::CollInt(v.into()))
                         }
                         SigmaType::SLong => {
                             let v: Vec<i64> = items
@@ -514,7 +513,7 @@ pub fn sigma_to_value(tpe: &SigmaType, val: &SigmaValue) -> Result<Value, EvalEr
                                     }
                                 })
                                 .collect();
-                            Ok(Value::CollLong(v))
+                            Ok(Value::CollLong(v.into()))
                         }
                         SigmaType::SBoolean => {
                             let v: Vec<bool> = items
@@ -527,7 +526,7 @@ pub fn sigma_to_value(tpe: &SigmaType, val: &SigmaValue) -> Result<Value, EvalEr
                                     }
                                 })
                                 .collect();
-                            Ok(Value::CollBool(v))
+                            Ok(Value::CollBool(v.into()))
                         }
                         SigmaType::SSigmaProp => {
                             let v: Vec<SigmaBoolean> = items

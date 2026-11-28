@@ -449,7 +449,7 @@ fn bool_coll_standalone_returns_coll_bool() {
         opcode: 0x85,
         payload: Payload::BoolCollection { bits: bits.clone() },
     });
-    assert_eq!(run_eval(&expr), Value::CollBool(bits));
+    assert_eq!(run_eval(&expr), Value::CollBool(bits.into()));
 }
 
 #[test]
@@ -458,7 +458,7 @@ fn bool_coll_standalone_empty() {
         opcode: 0x85,
         payload: Payload::BoolCollection { bits: vec![] },
     });
-    assert_eq!(run_eval(&expr), Value::CollBool(vec![]));
+    assert_eq!(run_eval(&expr), Value::CollBool(vec![].into()));
 }
 
 /// Parse→eval roundtrip for 0x85. The parser decodes the wire-format
@@ -483,7 +483,7 @@ fn bool_coll_standalone_parse_eval_roundtrip() {
     let bytes = w.result();
     let mut r = VlqReader::new(&bytes);
     let parsed = parse_expr(&mut r, 0, 0).expect("parse BoolColl");
-    assert_eq!(run_eval(&parsed), Value::CollBool(bits));
+    assert_eq!(run_eval(&parsed), Value::CollBool(bits.into()));
 }
 
 /// 0xB6 CreateAvlTree is not executable in Scala
@@ -815,7 +815,7 @@ fn methodcall_coll_reverse_v6_preserves_byte_carrier() {
             type_args: vec![],
         },
     });
-    assert_eq!(run_eval(&expr), Value::CollBytes(vec![4, 3, 2, 1]));
+    assert_eq!(run_eval(&expr), Value::CollBytes(vec![4, 3, 2, 1].into()));
 }
 
 /// EIP-50 v6 `SCollection.startsWith` (12, 31): prefix check.
@@ -985,7 +985,7 @@ fn methodcall_avltree_contains_matches_get() {
     );
     assert_eq!(
         eval_to_value(&mk(100, 10, key_present.to_vec()), &ctx, &[]).expect("get"),
-        Value::Opt(Some(Box::new(Value::CollBytes(value)))),
+        Value::Opt(Some(Box::new(Value::CollBytes(value.into())))),
     );
 }
 
@@ -1561,7 +1561,7 @@ fn xor_byte_array_same_length() {
     let a = const_bytes(vec![0xFF, 0x00, 0xAA, 0x55]);
     let b = const_bytes(vec![0x0F, 0xF0, 0x55, 0xAA]);
     let e = op(0x9B, Payload::Two(Box::new(a), Box::new(b)));
-    assert_eq!(run_eval(&e), Value::CollBytes(vec![0xF0, 0xF0, 0xFF, 0xFF]));
+    assert_eq!(run_eval(&e), Value::CollBytes(vec![0xF0, 0xF0, 0xFF, 0xFF].into()));
 }
 
 #[test]
@@ -1569,7 +1569,7 @@ fn xor_byte_array_empty() {
     let a = const_bytes(vec![]);
     let b = const_bytes(vec![]);
     let e = op(0x9B, Payload::Two(Box::new(a), Box::new(b)));
-    assert_eq!(run_eval(&e), Value::CollBytes(vec![]));
+    assert_eq!(run_eval(&e), Value::CollBytes(vec![].into()));
 }
 
 #[test]
@@ -1579,7 +1579,7 @@ fn xor_byte_array_truncates_to_shorter() {
     let a = const_bytes(vec![0xFF, 0x00, 0xAA, 0x55]);
     let b = const_bytes(vec![0x0F, 0xF0]); // shorter
     let e = op(0x9B, Payload::Two(Box::new(a), Box::new(b)));
-    assert_eq!(run_eval(&e), Value::CollBytes(vec![0xF0, 0xF0]));
+    assert_eq!(run_eval(&e), Value::CollBytes(vec![0xF0, 0xF0].into()));
 }
 
 #[test]
@@ -1630,7 +1630,7 @@ fn xor_parse_eval_roundtrip() {
     let bytes = w.result();
     let mut r = VlqReader::new(&bytes);
     let parsed = parse_expr(&mut r, 0, 0).expect("parse Xor");
-    assert_eq!(run_eval(&parsed), Value::CollBytes(vec![0xF0, 0xF0]));
+    assert_eq!(run_eval(&parsed), Value::CollBytes(vec![0xF0, 0xF0].into()));
 }
 
 // --- BitOp family reject-only ---
@@ -1856,7 +1856,7 @@ fn empty_map_over_byte_producing_body_infers_coll_byte() {
 
     assert_eq!(
         run_eval(&expr),
-        Value::CollBytes(vec![]),
+        Value::CollBytes(vec![].into()),
         "empty map with Byte-inferred body must produce empty Coll[Byte], not Tuple"
     );
 }
@@ -1917,7 +1917,7 @@ fn empty_map_over_bool_producing_body_infers_coll_bool() {
 
     assert_eq!(
         run_eval(&expr),
-        Value::CollBool(vec![]),
+        Value::CollBool(vec![].into()),
         "empty map with Bool-inferred body must produce empty Coll[Boolean]"
     );
 }

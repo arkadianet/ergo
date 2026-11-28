@@ -376,7 +376,7 @@ pub(super) fn xor(args: &[Expr], cx: &mut EvalCtx<'_>) -> Result<Value, EvalErro
     add_cost_per_item(cx.cost, 0x9B, n as u32)?;
     crate::evaluator::opcodes::sigma::check_pre_jit_xor_lengths(a.len(), b.len(), cx)?;
     let out: Vec<u8> = a.iter().zip(b.iter()).map(|(x, y)| x ^ y).collect();
-    Ok(Value::CollBytes(out))
+    Ok(Value::CollBytes(out.into()))
 }
 
 // SGlobal(106).serialize(3, value: T) -> Coll[Byte]
@@ -411,7 +411,7 @@ pub(super) fn serialize(args: &[Expr], cx: &mut EvalCtx<'_>) -> Result<Value, Ev
     let bytes = w.result();
     // `Colls.fromArray(bytes)` (MaxArrayLength).
     crate::evaluator::helpers::check_array_length(bytes.len())?;
-    Ok(Value::CollBytes(bytes))
+    Ok(Value::CollBytes(bytes.into()))
 }
 
 /// Walk runtime containers in write order. Converting a whole tuple first would

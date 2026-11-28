@@ -125,6 +125,14 @@ pub(super) fn get_or_else(
             got: format!("{index:?}"),
         });
     };
+    // A strict receiver unboxes the default to its element class.
+    if let Some(class) = crate::evaluator::helpers::strict_class(&obj_val) {
+        if !crate::evaluator::helpers::item_fits_strict(class, &default) {
+            return Err(EvalError::InvocationTargetException(
+                "Coll.getOrElse default class",
+            ));
+        }
+    }
     if crate::evaluator::helpers::fast_len(&obj_val).is_some() {
         return Ok(usize::try_from(index)
             .ok()
@@ -137,6 +145,23 @@ pub(super) fn get_or_else(
         .and_then(|i| items.get(i))
         .cloned()
         .unwrap_or(default))
+}
+
+/// Item equality of `indexOf`, `startsWith` and `endsWith` for two integral
+/// items of different widths: the reference compares boxed items with `==`,
+/// which compares numbers by value whatever their class. `None` for any other
+/// pair of items.
+fn numeric_items_equal(a: &Value, b: &Value) -> Option<bool> {
+    fn integral(v: &Value) -> Option<i64> {
+        match v {
+            Value::Byte(n) => Some(i64::from(*n)),
+            Value::Short(n) => Some(i64::from(*n)),
+            Value::Int(n) => Some(i64::from(*n)),
+            Value::Long(n) => Some(*n),
+            _ => None,
+        }
+    }
+    Some(integral(a)? == integral(b)?)
 }
 
 // SCollection(12).indexOf(26) -> Int
@@ -190,7 +215,8 @@ pub(super) fn index_of(
         // Scala `indexOf_eval` calls `DataValueComparer.equalDataValues`
         // per iteration, charging its cost (e.g. EQ_Prim(3) for a
         // primitive element) inside the addSeqCost loop body.
-        if eq_with_cost(&item, &elem, cx.ctx, cx.cost)? {
+        let equal = eq_with_cost(&item, &elem, cx.ctx, cx.cost)?;
+        if numeric_items_equal(&item, &elem).unwrap_or(equal) {
             result = i as i32;
             break;
         }
@@ -276,6 +302,15 @@ pub(super) fn starts_ends_with(
     let receiver_len = collection_len(&obj_val, cx.ctx) as u32;
     let cmp_cost = COST_STARTS_ENDS_WITH;
     cx.cost.add(cmp_cost.compute(receiver_len)?)?;
+    // A strict receiver casts the argument's array to its own class.
+    if let Some(class) = crate::evaluator::helpers::strict_class(&obj_val) {
+        if !crate::evaluator::helpers::coll_fits_strict(class, &prefix_val, true) {
+            return Err(crate::evaluator::helpers::strict_class_mismatch(
+                class,
+                &prefix_val,
+            ));
+        }
+    }
     let (_ka, a) = collection_to_values(obj_val, cx.ctx)?;
     let (_kb, b) = collection_to_values(prefix_val, cx.ctx)?;
     if b.len() > a.len() {
@@ -287,7 +322,8 @@ pub(super) fn starts_ends_with(
         a.len() - b.len()
     };
     for (i, item) in b.iter().enumerate() {
-        if !values_equal(&a[offset + i], item, cx.ctx)? {
+        let x = &a[offset + i];
+        if !numeric_items_equal(x, item).map_or_else(|| values_equal(x, item, cx.ctx), Ok)? {
             return Ok(Value::Bool(false));
         }
     }
@@ -384,11 +420,11 @@ fn is_certainly_not_collection(tpe: &SigmaType) -> bool {
 /// Empty collection `Value` in the carrier the evaluator uses for `elem`.
 fn empty_coll_for_elem(elem: &SigmaType) -> Value {
     match elem {
-        SigmaType::SByte => Value::CollBytes(Vec::new()),
-        SigmaType::SShort => Value::CollShort(Vec::new()),
-        SigmaType::SInt => Value::CollInt(Vec::new()),
-        SigmaType::SLong => Value::CollLong(Vec::new()),
-        SigmaType::SBoolean => Value::CollBool(Vec::new()),
+        SigmaType::SByte => Value::CollBytes(Vec::new().into()),
+        SigmaType::SShort => Value::CollShort(Vec::new().into()),
+        SigmaType::SInt => Value::CollInt(Vec::new().into()),
+        SigmaType::SLong => Value::CollLong(Vec::new().into()),
+        SigmaType::SBoolean => Value::CollBool(Vec::new().into()),
         SigmaType::SSigmaProp => Value::CollSigmaProp(Vec::new()),
         SigmaType::SBox => Value::CollBox(Vec::new()),
         SigmaType::SHeader => Value::CollHeader(Vec::new()),
@@ -459,11 +495,11 @@ pub(super) fn flat_map(
             // flatMap result preserves the original element
             // type instead of collapsing to `Coll[Byte]`.
             let first_shape: Option<Value> = inner_colls.first().map(|v| match v {
-                Value::CollBytes(_) => Value::CollBytes(vec![]),
-                Value::CollShort(_) => Value::CollShort(vec![]),
-                Value::CollInt(_) => Value::CollInt(vec![]),
-                Value::CollLong(_) => Value::CollLong(vec![]),
-                Value::CollBool(_) => Value::CollBool(vec![]),
+                Value::CollBytes(_) => Value::CollBytes(vec![].into()),
+                Value::CollShort(_) => Value::CollShort(vec![].into()),
+                Value::CollInt(_) => Value::CollInt(vec![].into()),
+                Value::CollLong(_) => Value::CollLong(vec![].into()),
+                Value::CollBool(_) => Value::CollBool(vec![].into()),
                 Value::CollSigmaProp(_) => Value::CollSigmaProp(vec![]),
                 Value::CollBox(_) | Value::BoxCollection(_) => Value::CollBox(vec![]),
                 Value::CollHeader(_) => Value::CollHeader(vec![]),
@@ -471,7 +507,7 @@ pub(super) fn flat_map(
                 Value::CollGeneric(_, elem) | Value::CollLegacyPair(_, elem, _) => {
                     Value::CollGeneric(Vec::new().into(), elem.clone())
                 }
-                _ => Value::CollBytes(vec![]),
+                _ => Value::CollBytes(vec![].into()),
             });
             inner_colls.retain(|v| !matches!(v, Value::CollGeneric(t, _) | Value::CollLegacyPair(t, _, _) if t.is_empty()));
             if inner_colls.is_empty() {
@@ -511,7 +547,7 @@ pub(super) fn flat_map(
                         flatmap_output_elem_type(&body, &bindings, cx.constants)
                             .map(|b| empty_coll_for_elem(&b))
                     })
-                    .unwrap_or_else(|| Value::CollBytes(Vec::new()));
+                    .unwrap_or_else(|| Value::CollBytes(Vec::new().into()));
                 // An empty output still pays compute(0) = 70 (chunks
                 // truncate to 1); see `flatten_flat_map_results`.
                 cx.cost.add(COST_FLAT_MAP.compute(0)?)?;
@@ -610,7 +646,7 @@ fn flatten_flat_map_results(
                     }
                 }
             }
-            Value::$carrier(out)
+            Value::$carrier(out.into())
         }};
     }
     Ok(match kind {
@@ -741,7 +777,17 @@ pub(super) fn patch(
     // and splice — rather than enumerating a few carriers (which reject-valid'd
     // `Coll[Short]` / `Coll[Boolean]` / tuple / box / header receivers). Mirrors
     // the generic path `updateMany` already uses.
-    // The receiver's `patch` casts the patch's array to its own array class.
+    // The receiver's `patch` casts the patch's whole array to its own array
+    // class before reading anything, so even an empty patch of another class
+    // fails.
+    // A strict receiver casts the patch's whole array to its own class.
+    if let Some(class) = crate::evaluator::helpers::strict_class(&obj_val) {
+        if !crate::evaluator::helpers::coll_fits_strict(class, &patch_val, false) {
+            return Err(crate::evaluator::helpers::strict_class_mismatch(
+                class, &patch_val,
+            ));
+        }
+    }
     if crate::evaluator::helpers::tuple_array_class_mismatch(&obj_val, &patch_val) {
         return Err(EvalError::TypeError {
             expected: "patch array of the receiver's class",
@@ -998,7 +1044,10 @@ pub(super) fn updated(
             let mut items: Vec<Value> = coll
                 .into_iter()
                 .map(|(id, amt)| {
-                    Value::Tuple(vec![Value::CollBytes(id.to_vec()), Value::Long(amt as i64)])
+                    Value::Tuple(vec![
+                        Value::CollBytes(id.to_vec().into()),
+                        Value::Long(amt as i64),
+                    ])
                 })
                 .collect();
             items[idx] = Value::Tuple(parts);

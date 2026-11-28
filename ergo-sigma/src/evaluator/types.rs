@@ -2,6 +2,8 @@ use ergo_primitives::cost::{CostError, JitCostError};
 use ergo_ser::opcode::Expr;
 use ergo_ser::register::RegisterValue;
 use ergo_ser::sigma_type::SigmaType;
+
+pub use super::prim_coll::PrimColl;
 use ergo_ser::sigma_value::{SigmaBoolean, MAX_SIGMA_TREE_DEPTH};
 use num_traits::Zero;
 use thiserror::Error;
@@ -545,15 +547,15 @@ pub enum Value {
     /// plus untruncated columns for PairOfCols. None denotes a mapped Tuple2
     /// array, whose nonempty append fails in concatArrays_v4.
     CollLegacyPair(CollItems, Box<SigmaType>, Option<Box<(Value, Value)>>),
-    CollBool(Vec<bool>),
-    CollBytes(Vec<u8>),
+    CollBool(PrimColl<bool>),
+    CollBytes(PrimColl<u8>),
     /// Token collection: Vec<(token_id_bytes, amount)> — opaque, only supports EQ
     Tokens(Vec<([u8; 32], u64)>),
-    CollInt(Vec<i32>),
-    CollLong(Vec<i64>),
+    CollInt(PrimColl<i32>),
+    CollLong(PrimColl<i64>),
     /// Typed `Coll[Short]` carrier. Previously `SColl(SShort)` fell through
     /// to `Value::Tuple`, losing element kind at runtime.
-    CollShort(Vec<i16>),
+    CollShort(PrimColl<i16>),
     CollSigmaProp(Vec<SigmaBoolean>),
     /// Typed Coll[Box] — preserves element type even when empty.
     /// Elements are BoxRef or SelfBox values.
@@ -615,6 +617,9 @@ pub struct CollItems {
     /// Set while the items are the pairs of two columns; `items` is then a
     /// cache. `None` means `items` is always initialized.
     zip: Option<ZipView>,
+    /// Pairs the reference holds in one array of `Tuple2` (the result of
+    /// `map`) rather than in two columns (`PairOfCols`).
+    one_array: bool,
 }
 
 /// Rows `from..from + len` of two collection columns (each a carrier
@@ -651,6 +656,7 @@ impl CollItems {
         Self {
             items: std::cell::OnceCell::from(items),
             zip: None,
+            one_array: false,
         }
     }
 
@@ -667,6 +673,7 @@ impl CollItems {
                 from: 0,
                 len,
             }),
+            one_array: false,
         }
     }
 
@@ -707,9 +714,24 @@ impl CollItems {
                     from: zip.from + from,
                     len: until - from,
                 }),
+                one_array: self.one_array,
             },
-            _ => Self::new(self[from..until].to_vec()),
+            _ => Self {
+                one_array: self.one_array,
+                ..Self::new(self[from..until].to_vec())
+            },
         }
+    }
+
+    /// The same items, held in one array of pairs.
+    pub(crate) fn in_one_array(mut self) -> Self {
+        self.one_array = true;
+        self
+    }
+
+    /// Whether the reference holds these pairs in one array.
+    pub(crate) fn is_one_array(&self) -> bool {
+        self.one_array
     }
 
     /// Whether the items exist as a vector (always, except for a zip that
@@ -763,8 +785,12 @@ impl Clone for CollItems {
             Some(zip) => Self {
                 items: std::cell::OnceCell::new(),
                 zip: Some(zip.clone()),
+                one_array: self.one_array,
             },
-            None => Self::new((**self).clone()),
+            None => Self {
+                one_array: self.one_array,
+                ..Self::new((**self).clone())
+            },
         }
     }
 }
@@ -806,6 +832,22 @@ impl<'a> IntoIterator for &'a CollItems {
     type IntoIter = std::slice::Iter<'a, Value>;
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
+    }
+}
+
+impl Value {
+    /// The same collection in the reference's generic collection class, as a
+    /// collection built at an abstract element type is
+    /// ([`PrimColl::generic`]). Other values are unchanged.
+    pub(crate) fn into_generic_array(self) -> Value {
+        match self {
+            Value::CollBytes(c) => Value::CollBytes(PrimColl::generic(c.into_vec())),
+            Value::CollShort(c) => Value::CollShort(PrimColl::generic(c.into_vec())),
+            Value::CollInt(c) => Value::CollInt(PrimColl::generic(c.into_vec())),
+            Value::CollLong(c) => Value::CollLong(PrimColl::generic(c.into_vec())),
+            Value::CollBool(c) => Value::CollBool(PrimColl::generic(c.into_vec())),
+            other => other,
+        }
     }
 }
 
@@ -869,7 +911,7 @@ impl PartialEq for Value {
                 tokens.len() == tuples.len()
                     && tokens.iter().zip(tuples.iter()).all(|((id, amt), t)| {
                         matches!(t, Value::Tuple(inner) if inner.len() == 2
-                        && inner[0] == Value::CollBytes(id.to_vec())
+                        && inner[0] == Value::CollBytes(id.to_vec().into())
                         && inner[1] == Value::Long(*amt as i64))
                     })
             }
@@ -886,7 +928,7 @@ impl PartialEq for Value {
             }
             (Value::AvlTree(a), Value::AvlTreeAnyDigest(b))
             | (Value::AvlTreeAnyDigest(b), Value::AvlTree(a)) => {
-                same_avl_fields(a, &b.0) && Value::CollBytes(a.digest.clone()) == b.1
+                same_avl_fields(a, &b.0) && Value::CollBytes(a.digest.clone().into()) == b.1
             }
             (Value::Header(a), Value::Header(b)) => a == b,
             (Value::CollHeader(a), Value::CollHeader(b)) => a == b,

@@ -129,8 +129,8 @@ fn eq_coll_bytes_vs_coll_int_is_strict() {
     // at Coll[Byte] element boundaries, map/filter over Coll[Byte]
     // does not silently become CollInt. Any remaining cross-type
     // compare is a legitimate type mismatch.
-    let bytes = Value::CollBytes(vec![10, 20, 78]);
-    let ints = Value::CollInt(vec![10, 20, 78]);
+    let bytes = Value::CollBytes(vec![10, 20, 78].into());
+    let ints = Value::CollInt(vec![10, 20, 78].into());
     assert!(
         bytes != ints,
         "CollBytes vs CollInt must be strict type mismatch"
@@ -140,15 +140,15 @@ fn eq_coll_bytes_vs_coll_int_is_strict() {
 
 #[test]
 fn eq_coll_bytes_vs_coll_int_different_is_also_strict() {
-    let bytes = Value::CollBytes(vec![10, 20]);
-    let ints = Value::CollInt(vec![10, 30]);
+    let bytes = Value::CollBytes(vec![10, 20].into());
+    let ints = Value::CollInt(vec![10, 30].into());
     assert!(bytes != ints);
 }
 
 #[test]
 fn eq_coll_bytes_vs_coll_int_different_len_is_also_strict() {
-    let bytes = Value::CollBytes(vec![10, 20]);
-    let ints = Value::CollInt(vec![10]);
+    let bytes = Value::CollBytes(vec![10, 20].into());
+    let ints = Value::CollInt(vec![10].into());
     assert!(bytes != ints);
 }
 

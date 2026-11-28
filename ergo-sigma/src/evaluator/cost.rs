@@ -552,7 +552,7 @@ fn token_tuple_values(tokens: &[([u8; 32], u64)]) -> Vec<Value> {
         .iter()
         .map(|(id, amount)| {
             Value::Tuple(vec![
-                Value::CollBytes(id.to_vec()),
+                Value::CollBytes(id.to_vec().into()),
                 Value::Long(*amount as i64),
             ])
         })
@@ -1028,7 +1028,7 @@ mod token_eq_tests {
         ]);
         let as_generic = Value::CollGeneric(
             vec![Value::Tuple(vec![
-                Value::CollBytes([0xAA; 32].to_vec()),
+                Value::CollBytes([0xAA; 32].to_vec().into()),
                 Value::Long(100),
             ])]
             .into(),

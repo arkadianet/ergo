@@ -578,7 +578,7 @@ mod tests {
     #[test]
     fn eq_cost_coll_bytes() {
         let mut acc = CostAccumulator::recording_only();
-        let val = Value::CollBytes(vec![0u8; 256]);
+        let val = Value::CollBytes(vec![0u8; 256].into());
         add_eq_cost(&mut acc, &val, true).unwrap();
         // 1×MATCH_TYPE(1) + PerItem(15, 2, 128).compute(256)
         // chunks = (256-1)/128 + 1 = 2

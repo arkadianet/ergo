@@ -502,9 +502,12 @@ fn eval_op(
         }
 
         // ConcreteCollection evaluation
+        // A literal builds its value at an abstract element type, so a
+        // primitive collection it makes is not the reference's specialised
+        // one (`PrimColl::generic`).
         (_, Payload::ConcreteCollection { elem_type, items }) if node.opcode == 0x83 => {
             add_cost(cost, 0x83)?;
-            match elem_type {
+            (|| match elem_type {
                 SigmaType::SBoolean => {
                     let mut bools = Vec::with_capacity(items.len());
                     for item in items {
@@ -518,7 +521,7 @@ fn eval_op(
                             }
                         }
                     }
-                    Ok(Value::CollBool(bools))
+                    Ok(Value::CollBool(bools.into()))
                 }
                 SigmaType::SSigmaProp => {
                     let mut props = Vec::with_capacity(items.len());
@@ -548,7 +551,7 @@ fn eval_op(
                             }
                         }
                     }
-                    Ok(Value::CollBytes(bytes))
+                    Ok(Value::CollBytes(bytes.into()))
                 }
                 SigmaType::SShort => {
                     let mut shorts = Vec::with_capacity(items.len());
@@ -563,7 +566,7 @@ fn eval_op(
                             }
                         }
                     }
-                    Ok(Value::CollShort(shorts))
+                    Ok(Value::CollShort(shorts.into()))
                 }
                 SigmaType::SInt => {
                     let mut ints = Vec::with_capacity(items.len());
@@ -578,7 +581,7 @@ fn eval_op(
                             }
                         }
                     }
-                    Ok(Value::CollInt(ints))
+                    Ok(Value::CollInt(ints.into()))
                 }
                 SigmaType::SLong => {
                     let mut longs = Vec::with_capacity(items.len());
@@ -593,7 +596,7 @@ fn eval_op(
                             }
                         }
                     }
-                    Ok(Value::CollLong(longs))
+                    Ok(Value::CollLong(longs.into()))
                 }
                 SigmaType::SBox => {
                     let mut boxes = Vec::with_capacity(items.len());
@@ -637,7 +640,8 @@ fn eval_op(
                     }
                     Ok(Value::CollGeneric(vals.into(), Box::new(elem_type.clone())))
                 }
-            }
+            })()
+            .map(Value::into_generic_array)
         }
 
         // ProveDlog(group_element) — create sigma proposition from point.
@@ -806,7 +810,7 @@ fn eval_op(
         // `Payload::BoolCollection`, so the arm only has to wire the
         // Vec<bool> to Value::CollBool and charge 20 + 5·n.
         (0x85, Payload::BoolCollection { bits }) => {
-            opcodes::constants::eval_bool_collection(bits, cost)
+            opcodes::constants::eval_bool_collection(bits, cost).map(Value::into_generic_array)
         }
 
         // Reject-only arms inherit Value.eval and throw without charging.

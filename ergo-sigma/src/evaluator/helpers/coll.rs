@@ -211,15 +211,23 @@ pub(crate) fn fast_slice(coll: &Value, from: usize, until: usize) -> Option<Valu
         ($v:expr) => {{
             let from = from.min($v.len());
             let until = until.min($v.len()).max(from);
-            $v[from..until].to_vec()
+            $v[from..until].to_vec().into()
+        }};
+    }
+    // A slice keeps its source's backing array class.
+    macro_rules! cut_prim {
+        ($v:expr) => {{
+            let from = from.min($v.len());
+            let until = until.min($v.len()).max(from);
+            $v.with_items($v[from..until].to_vec())
         }};
     }
     match coll {
-        Value::CollBytes(v) => Some(Value::CollBytes(cut!(v))),
-        Value::CollShort(v) => Some(Value::CollShort(cut!(v))),
-        Value::CollInt(v) => Some(Value::CollInt(cut!(v))),
-        Value::CollLong(v) => Some(Value::CollLong(cut!(v))),
-        Value::CollBool(v) => Some(Value::CollBool(cut!(v))),
+        Value::CollBytes(v) => Some(Value::CollBytes(cut_prim!(v))),
+        Value::CollShort(v) => Some(Value::CollShort(cut_prim!(v))),
+        Value::CollInt(v) => Some(Value::CollInt(cut_prim!(v))),
+        Value::CollLong(v) => Some(Value::CollLong(cut_prim!(v))),
+        Value::CollBool(v) => Some(Value::CollBool(cut_prim!(v))),
         Value::CollSigmaProp(v) => Some(Value::CollSigmaProp(cut!(v))),
         Value::CollGeneric(v, elem_type) => {
             Some(Value::CollGeneric(v.slice(from, until), elem_type.clone()))
@@ -260,7 +268,10 @@ pub(crate) fn collection_to_values(
             tokens
                 .into_iter()
                 .map(|(id, amt)| {
-                    Value::Tuple(vec![Value::CollBytes(id.to_vec()), Value::Long(amt as i64)])
+                    Value::Tuple(vec![
+                        Value::CollBytes(id.to_vec().into()),
+                        Value::Long(amt as i64),
+                    ])
                 })
                 .collect(),
         )),
@@ -363,7 +374,7 @@ pub(crate) fn values_to_collection(
                     }
                 }
             }
-            Ok(Value::CollInt(v))
+            Ok(Value::CollInt(v.into()))
         }
         CollKind::Long => {
             let mut v = Vec::with_capacity(items.len());
@@ -378,7 +389,7 @@ pub(crate) fn values_to_collection(
                     }
                 }
             }
-            Ok(Value::CollLong(v))
+            Ok(Value::CollLong(v.into()))
         }
         CollKind::Bool => {
             let mut v = Vec::with_capacity(items.len());
@@ -393,7 +404,7 @@ pub(crate) fn values_to_collection(
                     }
                 }
             }
-            Ok(Value::CollBool(v))
+            Ok(Value::CollBool(v.into()))
         }
         CollKind::SigmaProp => {
             let mut v = Vec::with_capacity(items.len());
@@ -423,7 +434,7 @@ pub(crate) fn values_to_collection(
                     }
                 }
             }
-            Ok(Value::CollBytes(v))
+            Ok(Value::CollBytes(v.into()))
         }
         CollKind::Short => {
             let mut v = Vec::with_capacity(items.len());
@@ -438,7 +449,7 @@ pub(crate) fn values_to_collection(
                     }
                 }
             }
-            Ok(Value::CollShort(v))
+            Ok(Value::CollShort(v.into()))
         }
         // Box: typed CollBox (preserves element type even when empty)
         CollKind::Box => Ok(Value::CollBox(items)),
@@ -511,11 +522,11 @@ pub(crate) fn infer_collection(
         let inferred = infer_expr_type(mapper_body, param_bindings, constants);
         let kind = inferred.as_ref().and_then(sigma_type_to_coll_kind);
         return match kind {
-            Some(CollKind::Byte) => Ok(Value::CollBytes(vec![])),
-            Some(CollKind::Short) => Ok(Value::CollShort(vec![])),
-            Some(CollKind::Int) => Ok(Value::CollInt(vec![])),
-            Some(CollKind::Long) => Ok(Value::CollLong(vec![])),
-            Some(CollKind::Bool) => Ok(Value::CollBool(vec![])),
+            Some(CollKind::Byte) => Ok(Value::CollBytes(vec![].into())),
+            Some(CollKind::Short) => Ok(Value::CollShort(vec![].into())),
+            Some(CollKind::Int) => Ok(Value::CollInt(vec![].into())),
+            Some(CollKind::Long) => Ok(Value::CollLong(vec![].into())),
+            Some(CollKind::Bool) => Ok(Value::CollBool(vec![].into())),
             Some(CollKind::SigmaProp) => Ok(Value::CollSigmaProp(vec![])),
             Some(CollKind::Box) => Ok(Value::CollBox(vec![])),
             Some(CollKind::Header) => Ok(Value::CollHeader(vec![])),

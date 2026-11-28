@@ -186,3 +186,172 @@ pub(crate) fn check_receiver(type_id: u8, method_id: u8, v: &Value) -> Result<()
         })
     }
 }
+
+/// A receiver whose array class constrains the collection or item handed to
+/// it. The reference's specialised collections of bytes and booleans cast the
+/// other array (or unbox the item) to their own element class, and a
+/// collection of pairs held as two columns (`PairOfCols`) splits the other
+/// side into columns; both throw on a mismatch, even an empty one. Every other
+/// collection only stores or compares items one at a time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StrictClass {
+    Byte,
+    Boolean,
+    Pair,
+}
+
+fn is_pair_type(t: &SigmaType) -> bool {
+    matches!(t, SigmaType::STuple(items) if items.len() == 2)
+}
+
+/// The strict class of a receiver, if it has one.
+pub(crate) fn strict_class(v: &Value) -> Option<StrictClass> {
+    match v {
+        Value::CollBytes(c) if !c.is_generic() => Some(StrictClass::Byte),
+        Value::CollBool(c) if !c.is_generic() => Some(StrictClass::Boolean),
+        Value::CollGeneric(items, t) | Value::CollLegacyPair(items, t, _)
+            if is_pair_type(t) && !items.is_one_array() =>
+        {
+            Some(StrictClass::Pair)
+        }
+        _ => None,
+    }
+}
+
+fn is_primitive_coll(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::CollBytes(_)
+            | Value::CollShort(_)
+            | Value::CollInt(_)
+            | Value::CollLong(_)
+            | Value::CollBool(_)
+    )
+}
+
+/// Whether a strict receiver of `class` accepts the collection `arg`: one of
+/// its own element class, or for pairs any collection of pairs (`Box.tokens`
+/// holds its pairs in one array). `startsWith` and `endsWith` over pairs also
+/// take a collection of any other reference class.
+pub(crate) fn coll_fits_strict(class: StrictClass, arg: &Value, any_reference: bool) -> bool {
+    match class {
+        StrictClass::Byte => matches!(arg, Value::CollBytes(_)),
+        StrictClass::Boolean => matches!(arg, Value::CollBool(_)),
+        StrictClass::Pair => match arg {
+            Value::Tokens(_) => true,
+            Value::CollGeneric(_, t) | Value::CollLegacyPair(_, t, _) if is_pair_type(t) => true,
+            other => any_reference && !is_primitive_coll(other),
+        },
+    }
+}
+
+/// Whether a strict receiver of `class` accepts `item` as an element (the
+/// default of `getOrElse`).
+pub(crate) fn item_fits_strict(class: StrictClass, item: &Value) -> bool {
+    match class {
+        StrictClass::Byte => matches!(item, Value::Byte(_)),
+        StrictClass::Boolean => matches!(item, Value::Bool(_)),
+        StrictClass::Pair => matches!(item, Value::Tuple(items) if items.len() == 2),
+    }
+}
+
+pub(crate) fn strict_class_mismatch(class: StrictClass, got: &Value) -> EvalError {
+    EvalError::TypeError {
+        expected: match class {
+            StrictClass::Byte => "a Byte collection or item (byte array receiver)",
+            StrictClass::Boolean => "a Boolean collection or item (boolean array receiver)",
+            StrictClass::Pair => "a collection or item of pairs (paired-column receiver)",
+        },
+        got: format!("{got:?}"),
+    }
+}
+
+/// The element class `append` copies with (`System.arraycopy` into an array of
+/// the receiver's class): a primitive type code, a pair held as two columns,
+/// or a reference element type.
+enum CopyClass {
+    Primitive(u8),
+    Pair(SigmaType, SigmaType),
+    Reference(SigmaType),
+}
+
+fn primitive_code(t: &SigmaType) -> Option<u8> {
+    match t {
+        SigmaType::SBoolean => Some(1),
+        SigmaType::SByte => Some(2),
+        SigmaType::SShort => Some(3),
+        SigmaType::SInt => Some(4),
+        SigmaType::SLong => Some(5),
+        _ => None,
+    }
+}
+
+fn copy_class(v: &Value) -> Option<CopyClass> {
+    let elem = super::coll_elem_type(v)?;
+    if let Some(code) = primitive_code(&elem) {
+        return Some(CopyClass::Primitive(code));
+    }
+    Some(match (v, elem) {
+        (
+            Value::CollGeneric(coll, _) | Value::CollLegacyPair(coll, _, _),
+            SigmaType::STuple(items),
+        ) if items.len() == 2 && !coll.is_one_array() => {
+            CopyClass::Pair(items[0].clone(), items[1].clone())
+        }
+        (_, elem) => CopyClass::Reference(elem),
+    })
+}
+
+/// The JVM class of an item of type `t`: a collection, an option or a pair
+/// whatever it holds.
+fn erased(t: &SigmaType) -> SigmaType {
+    match t {
+        SigmaType::SColl(_) => SigmaType::SColl(Box::new(SigmaType::SAny)),
+        SigmaType::SOption(_) => SigmaType::SOption(Box::new(SigmaType::SAny)),
+        SigmaType::STuple(items) if items.len() == 2 => {
+            SigmaType::STuple(vec![SigmaType::SAny, SigmaType::SAny])
+        }
+        other => other.clone(),
+    }
+}
+
+fn reference_fits(receiver: &SigmaType, arg: &SigmaType, arg_empty: bool) -> bool {
+    arg_empty || *receiver == SigmaType::SAny || erased(receiver) == erased(arg)
+}
+
+fn column_fits(receiver: &SigmaType, arg: &SigmaType, arg_empty: bool) -> bool {
+    match (primitive_code(receiver), primitive_code(arg)) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => reference_fits(receiver, arg, arg_empty),
+        _ => false,
+    }
+}
+
+/// Whether the reference's `append` of `arg` to the non-empty `receiver`
+/// copies without an `ArrayStoreException` or `ClassCastException`. A copy
+/// between primitive arrays needs the same type and one between a primitive
+/// and a reference array always fails, whatever the lengths; a copy between
+/// reference arrays checks the items it stores. A collection of pairs in
+/// two columns appends column by column.
+pub(crate) fn append_classes_fit(receiver: &Value, arg: &Value, arg_empty: bool) -> bool {
+    let (Some(r), Some(a)) = (copy_class(receiver), copy_class(arg)) else {
+        return true;
+    };
+    match (r, a) {
+        (CopyClass::Primitive(x), CopyClass::Primitive(y)) => x == y,
+        (CopyClass::Primitive(_), _) | (_, CopyClass::Primitive(_)) => false,
+        (CopyClass::Pair(rl, rr), CopyClass::Pair(al, ar)) => {
+            column_fits(&rl, &al, arg_empty) && column_fits(&rr, &ar, arg_empty)
+        }
+        (CopyClass::Pair(rl, rr), CopyClass::Reference(SigmaType::STuple(items)))
+            if items.len() == 2 =>
+        {
+            column_fits(&rl, &items[0], arg_empty) && column_fits(&rr, &items[1], arg_empty)
+        }
+        (CopyClass::Pair(..), CopyClass::Reference(_)) => false,
+        (CopyClass::Reference(r), CopyClass::Pair(al, ar)) => {
+            reference_fits(&r, &SigmaType::STuple(vec![al, ar]), arg_empty)
+        }
+        (CopyClass::Reference(r), CopyClass::Reference(a)) => reference_fits(&r, &a, arg_empty),
+    }
+}

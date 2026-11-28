@@ -515,7 +515,7 @@ pub(in crate::evaluator) fn eval_long_to_byte_array(
 ) -> Result<Value, EvalError> {
     add_cost(cx.cost, 0x7A)?;
     match cx.eval_expr(inner)? {
-        Value::Long(v) => Ok(Value::CollBytes(v.to_be_bytes().to_vec())),
+        Value::Long(v) => Ok(Value::CollBytes(v.to_be_bytes().to_vec().into())),
         other => Err(EvalError::TypeError {
             expected: "Long for LongToByteArray",
             got: format!("{other:?}"),
