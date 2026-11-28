@@ -60,6 +60,10 @@ pub(in crate::evaluator) fn eval_size_of(
         // fallback, etc.). A real `Value::Tuple` is not a collection
         // and falls through to the type-error arm.
         Value::CollGeneric(v, _) | Value::CollLegacyPair(v, _, _) => Ok(Value::Int(v.len() as i32)),
+        // A non-pair tuple is a `Coll[Any]` at run time.
+        Value::Tuple(v) if crate::evaluator::helpers::tuple_is_runtime_coll(&v) => {
+            Ok(Value::Int(v.len() as i32))
+        }
         _ => Err(EvalError::TypeError {
             expected: "Collection",
             got: format!("{val:?}"),
@@ -244,6 +248,20 @@ pub(in crate::evaluator) fn eval_by_index(
         Value::CollGeneric(ref items, _) | Value::CollLegacyPair(ref items, _, _) => {
             if let Some(item) = items.item(idx) {
                 Ok(item)
+            } else if let Some(d) = default {
+                take_default(d, &mut eager_default, cx)
+            } else {
+                Err(EvalError::TypeError {
+                    expected: "valid collection index",
+                    got: format!("index {idx} in {} items", items.len()),
+                })
+            }
+        }
+        // A non-pair tuple is a `Coll[Any]` at run time and is indexed like
+        // any boxed-element collection.
+        Value::Tuple(ref items) if crate::evaluator::helpers::tuple_is_runtime_coll(items) => {
+            if let Some(item) = items.get(idx) {
+                Ok(item.clone())
             } else if let Some(d) = default {
                 take_default(d, &mut eager_default, cx)
             } else {
@@ -683,6 +701,29 @@ fn append_values(left: Value, right: Value, cx: &EvalCtx<'_>) -> Result<Value, E
     let left_len = collection_len(&left, cx.ctx);
     if left_len > 0 {
         super::super::helpers::check_array_length(left_len + collection_len(&right, cx.ctx))?;
+    }
+    // A non-pair tuple is a `Coll[Any]` backed by an object array.
+    // `safeConcatArrays_v5` allocates the receiver's array class and
+    // `System.arraycopy`s both sides into it, which refuses to mix a primitive
+    // array with an object array; an empty receiver returns the argument.
+    let is_tuple = |v: &Value| matches!(v, Value::Tuple(items) if super::super::helpers::tuple_is_runtime_coll(items));
+    if is_tuple(&left) || is_tuple(&right) {
+        if left_len == 0 {
+            return Ok(right);
+        }
+        if super::super::helpers::tuple_array_class_mismatch(&left, &right)
+            || !(is_tuple(&left)
+                || matches!(&left, Value::CollGeneric(_, t) if **t == SigmaType::SAny))
+        {
+            return Err(EvalError::TypeError {
+                expected: "arrays of the same class for append",
+                got: format!("{left:?} ++ {right:?}"),
+            });
+        }
+        let (_, mut items) = collection_to_values(left, cx.ctx)?;
+        let (_, tail) = collection_to_values(right, cx.ctx)?;
+        items.extend(tail);
+        return Ok(Value::CollGeneric(items.into(), Box::new(SigmaType::SAny)));
     }
     // Same-kind primitive carriers concatenate in place (no per-element
     // conversion); everything else takes the unpacking path.

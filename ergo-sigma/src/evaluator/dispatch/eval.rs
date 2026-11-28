@@ -248,23 +248,54 @@ fn eval_op(
         (0x91, Payload::Two(left, right)) => opcodes::comparison::eval_gt(left, right, &mut cx),
 
         // Neq (!=)
-        (0x94, Payload::Two(left, right)) => opcodes::comparison::eval_neq(left, right, &mut cx),
+        (0x94, Payload::Two(left, right)) => {
+            if is_any_typed_tuple_item(left, cx.constants)
+                || is_any_typed_tuple_item(right, cx.constants)
+            {
+                return Err(any_typed_operand());
+            }
+            opcodes::comparison::eval_neq(left, right, &mut cx)
+        }
 
         // Minus (-)
-        (0x99, Payload::Two(left, right)) => opcodes::arithmetic::eval_minus(left, right, &mut cx),
+        (0x99, Payload::Two(left, right)) => {
+            if is_any_typed_tuple_item(left, cx.constants)
+                || is_any_typed_tuple_item(right, cx.constants)
+            {
+                return Err(any_typed_operand());
+            }
+            opcodes::arithmetic::eval_minus(left, right, &mut cx)
+        }
 
         // Multiply (*)
         (0x9C, Payload::Two(left, right)) => {
+            if is_any_typed_tuple_item(left, cx.constants)
+                || is_any_typed_tuple_item(right, cx.constants)
+            {
+                return Err(any_typed_operand());
+            }
             opcodes::arithmetic::eval_multiply(left, right, &mut cx)
         }
 
         // Division (/)
         (0x9D, Payload::Two(left, right)) => {
+            if is_any_typed_tuple_item(left, cx.constants)
+                || is_any_typed_tuple_item(right, cx.constants)
+            {
+                return Err(any_typed_operand());
+            }
             opcodes::arithmetic::eval_division(left, right, &mut cx)
         }
 
         // Modulo (%)
-        (0x9E, Payload::Two(left, right)) => opcodes::arithmetic::eval_modulo(left, right, &mut cx),
+        (0x9E, Payload::Two(left, right)) => {
+            if is_any_typed_tuple_item(left, cx.constants)
+                || is_any_typed_tuple_item(right, cx.constants)
+            {
+                return Err(any_typed_operand());
+            }
+            opcodes::arithmetic::eval_modulo(left, right, &mut cx)
+        }
 
         // Upcast — numeric type widening.
         (0x7E, Payload::NumericCast { input, tpe }) => {
@@ -361,6 +392,9 @@ fn eval_op(
                 type_args,
             },
         ) => {
+            if is_any_typed_tuple_item(obj, cx.constants) {
+                return Err(any_typed_operand());
+            }
             let v = opcodes::method_call::eval_method_call(
                 *type_id, *method_id, obj, args, type_args, &mut cx,
             )?;
@@ -393,7 +427,14 @@ fn eval_op(
         (0x92, Payload::Two(left, right)) => opcodes::comparison::eval_ge(left, right, &mut cx),
 
         // Plus (+)
-        (0x9A, Payload::Two(left, right)) => opcodes::arithmetic::eval_plus(left, right, &mut cx),
+        (0x9A, Payload::Two(left, right)) => {
+            if is_any_typed_tuple_item(left, cx.constants)
+                || is_any_typed_tuple_item(right, cx.constants)
+            {
+                return Err(any_typed_operand());
+            }
+            opcodes::arithmetic::eval_plus(left, right, &mut cx)
+        }
 
         // BoolToSigmaProp — pre-JIT pass-through for double-wrapped SigmaProp.
         (0xD1, Payload::One(inner)) => opcodes::boolean::eval_bool_to_sigma_prop(inner, &mut cx),
@@ -416,7 +457,14 @@ fn eval_op(
         }
 
         // EQ (==)
-        (0x93, Payload::Two(left, right)) => opcodes::comparison::eval_eq(left, right, &mut cx),
+        (0x93, Payload::Two(left, right)) => {
+            if is_any_typed_tuple_item(left, cx.constants)
+                || is_any_typed_tuple_item(right, cx.constants)
+            {
+                return Err(any_typed_operand());
+            }
+            opcodes::comparison::eval_eq(left, right, &mut cx)
+        }
 
         // AND (&&) — boolean reducer over Coll[Boolean] (not sigma)
         (0x96, Payload::One(inner)) => opcodes::boolean::eval_and_collection(inner, &mut cx),
@@ -615,10 +663,24 @@ fn eval_op(
         (0xEE, Payload::One(inner)) => opcodes::sigma::eval_decode_point(inner, &mut cx),
 
         // Min
-        (0xA1, Payload::Two(left, right)) => opcodes::arithmetic::eval_min(left, right, &mut cx),
+        (0xA1, Payload::Two(left, right)) => {
+            if is_any_typed_tuple_item(left, cx.constants)
+                || is_any_typed_tuple_item(right, cx.constants)
+            {
+                return Err(any_typed_operand());
+            }
+            opcodes::arithmetic::eval_min(left, right, &mut cx)
+        }
 
         // Max
-        (0xA2, Payload::Two(left, right)) => opcodes::arithmetic::eval_max(left, right, &mut cx),
+        (0xA2, Payload::Two(left, right)) => {
+            if is_any_typed_tuple_item(left, cx.constants)
+                || is_any_typed_tuple_item(right, cx.constants)
+            {
+                return Err(any_typed_operand());
+            }
+            opcodes::arithmetic::eval_max(left, right, &mut cx)
+        }
 
         // Negation (unary minus)
         (0xF0, Payload::One(inner)) => opcodes::arithmetic::eval_negation(inner, &mut cx),

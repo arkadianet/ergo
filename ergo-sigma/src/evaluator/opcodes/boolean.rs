@@ -8,7 +8,7 @@
 use ergo_ser::opcode::Expr;
 use ergo_ser::sigma_value::SigmaBoolean;
 
-use super::super::cost::{add_cost, add_cost_per_item, collection_len, is_empty_collection};
+use super::super::cost::{add_cost, add_cost_per_item};
 use super::super::dispatch::TraceEntry;
 use super::super::eval_ctx::EvalCtx;
 use super::super::helpers::trace_val;
@@ -152,6 +152,45 @@ pub(in crate::evaluator) fn eval_logical_not(
     }
 }
 
+/// Scala `AND.eval` / `OR.eval` over a collection that is not a
+/// `Coll[Boolean]` carrier: `while (i < len && res == and) res = item(i)`,
+/// each item unboxed to Boolean as it is read. Returns the number of items
+/// visited and the result. A value that is not a collection fails the
+/// reference's `evalTo[Coll[Boolean]]` cast.
+fn reduce_booleans(
+    coll: Value,
+    cx: &mut EvalCtx<'_>,
+    and: bool,
+    expected: &'static str,
+) -> Result<(usize, bool), EvalError> {
+    let shown = format!("{coll:?}");
+    let (_, items) =
+        crate::evaluator::helpers::collection_to_values(coll, cx.ctx).map_err(|_| {
+            EvalError::TypeError {
+                expected,
+                got: shown,
+            }
+        })?;
+    let mut res = and;
+    let mut visited = 0usize;
+    for item in &items {
+        if res != and {
+            break;
+        }
+        visited += 1;
+        match item {
+            Value::Bool(b) => res = *b,
+            other => {
+                return Err(EvalError::TypeError {
+                    expected: "Boolean collection item",
+                    got: format!("{other:?}"),
+                })
+            }
+        }
+    }
+    Ok((visited, res))
+}
+
 // 0x96 AND on Coll[Boolean] (NOT sigma — boolean reducer over a collection)
 pub(in crate::evaluator) fn eval_and_collection(
     inner: &Expr,
@@ -170,15 +209,13 @@ pub(in crate::evaluator) fn eval_and_collection(
             add_cost_per_item(cx.cost, 0x96, visited as u32)?;
             Ok(Value::Bool(first_false.is_none()))
         }
-        _ => {
-            add_cost_per_item(cx.cost, 0x96, collection_len(&val, cx.ctx) as u32)?;
-            if is_empty_collection(&val, cx.ctx) {
-                return Ok(Value::Bool(true));
-            }
-            Err(EvalError::TypeError {
-                expected: "Coll[Boolean]",
-                got: format!("{val:?}"),
-            })
+        // Any other collection (including a non-pair tuple, a `Coll[Any]` at
+        // run time): the reference casts each item to Boolean only as its
+        // loop reads it, so items after the first `false` are never checked.
+        other => {
+            let (visited, res) = reduce_booleans(other, cx, true, "Coll[Boolean]")?;
+            add_cost_per_item(cx.cost, 0x96, visited as u32)?;
+            Ok(Value::Bool(res))
         }
     }
 }
@@ -199,15 +236,12 @@ pub(in crate::evaluator) fn eval_or_collection(
             add_cost_per_item(cx.cost, 0x97, visited as u32)?;
             Ok(Value::Bool(first_true.is_some()))
         }
-        _ => {
-            add_cost_per_item(cx.cost, 0x97, collection_len(&val, cx.ctx) as u32)?;
-            if is_empty_collection(&val, cx.ctx) {
-                return Ok(Value::Bool(false));
-            }
-            Err(EvalError::TypeError {
-                expected: "Coll[Boolean] for OR",
-                got: format!("{val:?}"),
-            })
+        // As AND: items are cast as read, up to and including the first
+        // `true`.
+        other => {
+            let (visited, res) = reduce_booleans(other, cx, false, "Coll[Boolean] for OR")?;
+            add_cost_per_item(cx.cost, 0x97, visited as u32)?;
+            Ok(Value::Bool(res))
         }
     }
 }

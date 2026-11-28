@@ -53,6 +53,105 @@ pub(crate) fn check_array_length(len: usize) -> Result<(), EvalError> {
     }
 }
 
+/// Whether the reference represents a tuple as a collection at run time.
+/// Every tuple except a pair is a `Coll[Any]` there (`TupleData`), so the
+/// collection operations read its items one by one; a pair is a `Tuple2`
+/// and is not a collection.
+pub(crate) fn tuple_is_runtime_coll(items: &[Value]) -> bool {
+    items.len() != 2
+}
+
+/// Whether `expr` is a `ByIndex` over a non-pair tuple. The reference types
+/// such an item `SAny` (`STuple` is an `SCollection[SAny]`), and operations
+/// that pick their implementation from an operand's static type (`==`, the
+/// arithmetic nodes, method calls, `Global.serialize`) fail on it.
+pub(crate) fn is_any_typed_tuple_item(
+    expr: &ergo_ser::opcode::Expr,
+    constants: &[(SigmaType, ergo_ser::sigma_value::SigmaValue)],
+) -> bool {
+    let ergo_ser::opcode::Expr::Op(node) = expr else {
+        return false;
+    };
+    use ergo_ser::opcode::Payload;
+    let input = match (node.opcode, &node.payload) {
+        (0xB2, Payload::ByIndex { input, .. }) => input,
+        // `Coll.apply`, the method form of `ByIndex`.
+        (
+            0xDC,
+            Payload::MethodCall {
+                type_id: 12,
+                method_id: 10,
+                obj,
+                ..
+            },
+        ) => obj,
+        _ => return false,
+    };
+    matches!(
+        super::infer_expr_type(input, &std::collections::HashMap::new(), constants),
+        Some(SigmaType::STuple(items)) if items.len() != 2
+    )
+}
+
+/// [`is_any_typed_tuple_item`] for `expr` or any item of a tuple built by
+/// `expr` (`Global.serialize` writes a tuple's items by their static types).
+pub(crate) fn has_any_typed_tuple_item(
+    expr: &ergo_ser::opcode::Expr,
+    constants: &[(SigmaType, ergo_ser::sigma_value::SigmaValue)],
+) -> bool {
+    if is_any_typed_tuple_item(expr, constants) {
+        return true;
+    }
+    match expr {
+        ergo_ser::opcode::Expr::Op(node) => match (node.opcode, &node.payload) {
+            (0x86, ergo_ser::opcode::Payload::Tuple { items }) => {
+                items.iter().any(|i| has_any_typed_tuple_item(i, constants))
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+pub(crate) fn any_typed_operand() -> EvalError {
+    EvalError::RuntimeException("operation on an operand of static type Any")
+}
+
+fn is_runtime_coll_tuple(v: &Value) -> bool {
+    matches!(v, Value::Tuple(items) if tuple_is_runtime_coll(items))
+}
+
+fn is_primitive_array(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::CollBytes(_)
+            | Value::CollShort(_)
+            | Value::CollInt(_)
+            | Value::CollLong(_)
+            | Value::CollBool(_)
+    )
+}
+
+/// Whether copying `arg`'s backing array into an array of `receiver`'s class
+/// fails on the reference, when either side is a non-pair tuple (an object
+/// array there). `System.arraycopy` and the array casts in `append` and
+/// `patch` refuse to mix a primitive array with an object array, and an
+/// object array is only assignable to an object-array receiver. `false`
+/// when no tuple is involved: other array classes are checked elsewhere.
+pub(crate) fn tuple_array_class_mismatch(receiver: &Value, arg: &Value) -> bool {
+    let receiver_tuple = is_runtime_coll_tuple(receiver);
+    let arg_tuple = is_runtime_coll_tuple(arg);
+    if !receiver_tuple && !arg_tuple {
+        return false;
+    }
+    if is_primitive_array(receiver) || is_primitive_array(arg) {
+        return true;
+    }
+    arg_tuple
+        && !(receiver_tuple
+            || matches!(receiver, Value::CollGeneric(_, t) if **t == SigmaType::SAny))
+}
+
 pub(crate) fn not_a_collection(value: &Value) -> EvalError {
     EvalError::TypeError {
         expected: "collection for lambda operation",
@@ -75,6 +174,7 @@ pub(crate) fn fast_len(coll: &Value) -> Option<usize> {
         Value::CollSigmaProp(v) => Some(v.len()),
         Value::CollBox(v) => Some(v.len()),
         Value::CollGeneric(v, _) | Value::CollLegacyPair(v, _, _) => Some(v.len()),
+        Value::Tuple(v) if tuple_is_runtime_coll(v) => Some(v.len()),
         _ => None,
     }
 }
@@ -91,6 +191,7 @@ pub(crate) fn fast_element(coll: &Value, i: usize) -> Option<Value> {
         Value::CollSigmaProp(v) => v.get(i).cloned().map(Value::SigmaProp),
         Value::CollBox(v) => v.get(i).cloned(),
         Value::CollGeneric(v, _) | Value::CollLegacyPair(v, _, _) => v.item(i),
+        Value::Tuple(v) if tuple_is_runtime_coll(v) => v.get(i).cloned(),
         _ => None,
     }
 }
@@ -167,6 +268,9 @@ pub(crate) fn collection_to_values(
             Ok((CollKind::Tuple, items.into_vec()))
         }
         Value::CollBox(items) => Ok((CollKind::Box, items)),
+        // A non-pair tuple is a `Coll[Any]` at run time (see
+        // `tuple_is_runtime_coll`); its items are read as they are.
+        Value::Tuple(items) if tuple_is_runtime_coll(&items) => Ok((CollKind::Tuple, items)),
         Value::CollHeader(headers) => Ok((
             CollKind::Header,
             headers

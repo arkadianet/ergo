@@ -741,6 +741,13 @@ pub(super) fn patch(
     // and splice — rather than enumerating a few carriers (which reject-valid'd
     // `Coll[Short]` / `Coll[Boolean]` / tuple / box / header receivers). Mirrors
     // the generic path `updateMany` already uses.
+    // The receiver's `patch` casts the patch's array to its own array class.
+    if crate::evaluator::helpers::tuple_array_class_mismatch(&obj_val, &patch_val) {
+        return Err(EvalError::TypeError {
+            expected: "patch array of the receiver's class",
+            got: format!("{patch_val:?}"),
+        });
+    }
     let elem_type = coll_elem_type(&obj_val).ok_or_else(|| EvalError::TypeError {
         expected: "Coll for patch receiver",
         got: format!("{obj_val:?}"),

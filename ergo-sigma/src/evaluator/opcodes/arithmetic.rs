@@ -38,7 +38,7 @@
 use ergo_ser::opcode::Expr;
 use num_traits::{Signed, Zero};
 
-use super::super::cost::{add_arith_cost, add_cost, add_cost_per_item, is_empty_collection};
+use super::super::cost::{add_arith_cost, add_cost, add_cost_per_item};
 use super::super::eval_ctx::EvalCtx;
 use super::super::types::{EvalError, Value};
 use super::cast::apply_pre_v3_auto_upcast;
@@ -470,16 +470,41 @@ pub(in crate::evaluator) fn eval_xor_of(
             };
             Ok(Value::Bool(result))
         }
-        // Both the JIT fold and the historical distinct-count rule give false
-        // for an empty collection, whose elements are never cast.
-        other if is_empty_collection(&other, cx.ctx) => {
-            add_cost_per_item(cx.cost, 0xFF, 0)?;
-            Ok(Value::Bool(false))
+        // Any other collection, including a non-pair tuple (a `Coll[Any]` at
+        // run time). The JIT fold unboxes every item to Boolean; the
+        // historical rule (`toArray.distinct.length == 2`) never casts.
+        other => {
+            let shown = format!("{other:?}");
+            let (_, items) = crate::evaluator::helpers::collection_to_values(other, cx.ctx)
+                .map_err(|_| EvalError::TypeError {
+                    expected: "Coll[Boolean] for XorOf",
+                    got: shown,
+                })?;
+            add_cost_per_item(cx.cost, 0xFF, items.len() as u32)?;
+            if (cx.ctx.activated_script_version as i8) >= 2 {
+                let mut res = false;
+                for item in &items {
+                    match item {
+                        Value::Bool(b) => res ^= *b,
+                        other => {
+                            return Err(EvalError::TypeError {
+                                expected: "Boolean collection item for XorOf",
+                                got: format!("{other:?}"),
+                            })
+                        }
+                    }
+                }
+                Ok(Value::Bool(res))
+            } else {
+                let mut distinct: Vec<&Value> = Vec::new();
+                for item in &items {
+                    if !distinct.contains(&item) {
+                        distinct.push(item);
+                    }
+                }
+                Ok(Value::Bool(distinct.len() == 2))
+            }
         }
-        other => Err(EvalError::TypeError {
-            expected: "Coll[Boolean] for XorOf",
-            got: format!("{other:?}"),
-        }),
     }
 }
 

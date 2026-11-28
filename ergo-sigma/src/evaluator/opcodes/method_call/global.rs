@@ -396,6 +396,13 @@ pub(super) fn xor(args: &[Expr], cx: &mut EvalCtx<'_>) -> Result<Value, EvalErro
 // per-put costs `DataSerializer.serialize` emits (`serialize_put_cost`),
 // NOT a flat per-item over the output length.
 pub(super) fn serialize(args: &[Expr], cx: &mut EvalCtx<'_>) -> Result<Value, EvalError> {
+    // The writer is chosen by the argument's static type; Any has none.
+    if args
+        .first()
+        .is_some_and(|a| crate::evaluator::helpers::has_any_typed_tuple_item(a, cx.constants))
+    {
+        return Err(crate::evaluator::helpers::any_typed_operand());
+    }
     check_arity(args, 1)?;
     let v = cx.eval_expr(&args[0])?;
     add_method_cost(cx.cost, 10)?;

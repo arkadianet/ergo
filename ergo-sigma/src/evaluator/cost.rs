@@ -803,6 +803,7 @@ pub(crate) fn collection_len(coll: &Value, ctx: &ReductionContext) -> usize {
         // etc.); a real `Value::Tuple` is not a collection and falls
         // through to the `_ => 0` non-coll branch below.
         Value::CollGeneric(v, _) | Value::CollLegacyPair(v, _, _) => v.len(),
+        Value::Tuple(v) if super::helpers::tuple_is_runtime_coll(v) => v.len(),
         Value::BoxCollection(src) => match src {
             BoxSource::Outputs => ctx.outputs.len(),
             BoxSource::Inputs => ctx.inputs.len(),
@@ -810,27 +811,6 @@ pub(crate) fn collection_len(coll: &Value, ctx: &ReductionContext) -> usize {
         },
         _ => 0,
     }
-}
-
-/// An empty collection of any element type. The Boolean reducers (AND, OR,
-/// xorOf) cast elements to Boolean only as they read them, so the reference
-/// accepts an empty collection whatever its element type.
-pub(crate) fn is_empty_collection(coll: &Value, ctx: &ReductionContext) -> bool {
-    matches!(
-        coll,
-        Value::CollBytes(_)
-            | Value::CollShort(_)
-            | Value::CollInt(_)
-            | Value::CollLong(_)
-            | Value::CollBool(_)
-            | Value::CollSigmaProp(_)
-            | Value::CollBox(_)
-            | Value::CollHeader(_)
-            | Value::Tokens(_)
-            | Value::CollGeneric(..)
-            | Value::CollLegacyPair(..)
-            | Value::BoxCollection(_)
-    ) && collection_len(coll, ctx) == 0
 }
 
 #[cfg(test)]
