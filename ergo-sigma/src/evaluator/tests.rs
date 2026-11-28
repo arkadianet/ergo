@@ -850,3 +850,4 @@ include!("tests/numeric_and_method_costs.rs");
 include!("tests/serialization.rs");
 include!("tests/flatmap_and_avl.rs");
 include!("tests/tree_validation_and_box_identity.rs");
+include!("tests/runtime_collections.rs");

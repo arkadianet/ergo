@@ -291,6 +291,38 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn an_output_register_holding_a_function_type_is_refused() {
+        use ergo_ser::register::RegisterValue;
+        use ergo_ser::sigma_type::SigmaType;
+        use ergo_ser::sigma_value::{CollValue, SigmaValue};
+        let func = SigmaType::SFunc {
+            t_dom: vec![SigmaType::SInt],
+            t_range: Box::new(SigmaType::SInt),
+            tpe_params: vec![],
+        };
+        // An empty `Coll[Coll[Int => Int]]`: the type alone is unwritable.
+        let reg = RegisterValue {
+            tpe: SigmaType::SColl(Box::new(SigmaType::SColl(Box::new(func)))),
+            value: SigmaValue::Coll(CollValue::Values(vec![])),
+        };
+        let out = ErgoBoxCandidate::new(
+            1_000_000,
+            simple_tree(),
+            100,
+            vec![],
+            AdditionalRegisters {
+                registers: vec![reg],
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            serialized_box_size(&out, 0),
+            Err(ValidationError::OutputRegisterNotSerializable { index: 0 })
+        ));
+        assert!(serialized_box_size(&make_candidate(1_000_000), 0).is_ok());
+    }
+
     fn make_input(fill: u8) -> Input {
         Input {
             box_id: Digest32::from_bytes([fill; 32]),
