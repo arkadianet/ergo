@@ -22,7 +22,7 @@ pub(in crate::evaluator) fn eval_lt(
 ) -> Result<Value, EvalError> {
     let l = cx.eval_expr(left)?;
     let r = cx.eval_expr(right)?;
-    let (l, r) = apply_pre_v3_auto_upcast(l, r, cx)?;
+    let (l, r) = apply_pre_v3_auto_upcast(left, right, l, r, cx)?;
     add_cost(cx.cost, 0x8F)?;
     match (l, r) {
         (Value::Byte(a), Value::Byte(b)) => Ok(Value::Bool(a < b)),
@@ -46,7 +46,7 @@ pub(in crate::evaluator) fn eval_le(
 ) -> Result<Value, EvalError> {
     let l = cx.eval_expr(left)?;
     let r = cx.eval_expr(right)?;
-    let (l, r) = apply_pre_v3_auto_upcast(l, r, cx)?;
+    let (l, r) = apply_pre_v3_auto_upcast(left, right, l, r, cx)?;
     add_cost(cx.cost, 0x90)?;
     match (l, r) {
         (Value::Byte(a), Value::Byte(b)) => Ok(Value::Bool(a <= b)),
@@ -70,7 +70,7 @@ pub(in crate::evaluator) fn eval_gt(
 ) -> Result<Value, EvalError> {
     let l = cx.eval_expr(left)?;
     let r = cx.eval_expr(right)?;
-    let (l, r) = apply_pre_v3_auto_upcast(l, r, cx)?;
+    let (l, r) = apply_pre_v3_auto_upcast(left, right, l, r, cx)?;
     add_cost(cx.cost, 0x91)?;
     match (l, r) {
         (Value::Byte(a), Value::Byte(b)) => Ok(Value::Bool(a > b)),
@@ -94,7 +94,7 @@ pub(in crate::evaluator) fn eval_ge(
 ) -> Result<Value, EvalError> {
     let l = cx.eval_expr(left)?;
     let r = cx.eval_expr(right)?;
-    let (l, r) = apply_pre_v3_auto_upcast(l, r, cx)?;
+    let (l, r) = apply_pre_v3_auto_upcast(left, right, l, r, cx)?;
     add_cost(cx.cost, 0x92)?;
     match (l, r) {
         (Value::Byte(a), Value::Byte(b)) => Ok(Value::Bool(a >= b)),
@@ -162,7 +162,7 @@ pub(in crate::evaluator) fn eval_eq(
     let r = cx.eval_expr(right).and_then(reject_sstring)?;
     super::binding::check_expr_tuple_type(right, cx.constants, &r)?;
     crate::evaluator::static_types::check_node(right, &r, cx.ctx.is_v3_ergo_tree())?;
-    let (l, r) = apply_pre_v3_auto_upcast(l, r, cx)?;
+    let (l, r) = apply_pre_v3_auto_upcast(left, right, l, r, cx)?;
     reject_mixed_numeric_equality(&l, &r)?;
     require_comparable(&l, &r)?;
     Ok(Value::Bool(eq_with_cost(&l, &r, cx.ctx, cx.cost)?))
@@ -181,7 +181,7 @@ pub(in crate::evaluator) fn eval_neq(
     let r = cx.eval_expr(right).and_then(reject_sstring)?;
     super::binding::check_expr_tuple_type(right, cx.constants, &r)?;
     crate::evaluator::static_types::check_node(right, &r, cx.ctx.is_v3_ergo_tree())?;
-    let (l, r) = apply_pre_v3_auto_upcast(l, r, cx)?;
+    let (l, r) = apply_pre_v3_auto_upcast(left, right, l, r, cx)?;
     reject_mixed_numeric_equality(&l, &r)?;
     require_comparable(&l, &r)?;
     Ok(Value::Bool(!eq_with_cost(&l, &r, cx.ctx, cx.cost)?))

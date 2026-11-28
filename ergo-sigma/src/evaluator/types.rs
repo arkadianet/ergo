@@ -515,8 +515,9 @@ pub enum Value {
     Str(String),
     SigmaProp(SigmaBoolean),
     /// Real fixed-arity heterogeneous tuple from `STuple` types.
-    /// Mutations like `Coll.updated`/`patch`/`slice` are rejected on
-    /// this carrier — tuples are immutable in Scala-sigma.
+    /// A pair is a `Tuple2` in the reference and no collection; every
+    /// other arity is a `Coll[Any]` there, so collection operations
+    /// accept it (see `helpers::tuple_is_runtime_coll`).
     /// Constructed by `binding.rs` (`Tuple` opcode) and by
     /// `helpers.rs::sigma_to_value`'s `STuple` arm. NEVER use for
     /// "boxed-element `Coll[X]`"; use `CollGeneric` for that.
@@ -881,7 +882,7 @@ impl PartialEq for Value {
             (Value::InlineBox(a), Value::InlineBox(b)) => a.id == b.id,
             (Value::AvlTree(a), Value::AvlTree(b)) => a == b,
             (Value::AvlTreeAnyDigest(a), Value::AvlTreeAnyDigest(b)) => {
-                same_avl_fields(&a.0, &b.0) && a.1 == b.1
+                same_avl_fields(&a.0, &b.0) && same_digest(&a.1, &b.1)
             }
             (Value::AvlTree(a), Value::AvlTreeAnyDigest(b))
             | (Value::AvlTreeAnyDigest(b), Value::AvlTree(a)) => {
@@ -1089,6 +1090,22 @@ pub(crate) const MAX_EVAL_DEPTH: usize = 110;
 
 /// Variable environment for let-bindings (ValDef/ValUse).
 pub(crate) type Env = std::collections::HashMap<u32, Value>;
+
+/// Equality of two digests of any collection class. A non-pair tuple is the
+/// same `Coll[Any]` as a generic collection of its items (a slice of it, say).
+fn same_digest(a: &Value, b: &Value) -> bool {
+    fn any_items(v: &Value) -> Option<&[Value]> {
+        match v {
+            Value::Tuple(items) if items.len() != 2 => Some(items),
+            Value::CollGeneric(items, t) if **t == SigmaType::SAny => Some(items),
+            _ => None,
+        }
+    }
+    match (any_items(a), any_items(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => a == b,
+    }
+}
 
 /// AvlTree equality on every field except the digest.
 fn same_avl_fields(

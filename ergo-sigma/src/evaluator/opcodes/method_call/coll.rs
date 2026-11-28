@@ -764,7 +764,7 @@ pub(super) fn patch(
             expected: "patch element with recoverable SigmaType",
             got: format!("{p:?}"),
         })?;
-        if !sigma_type_compatible(&elem_type, &p_ty) {
+        if !item_fits(&elem_type, &p_ty) {
             return Err(EvalError::TypeError {
                 expected: "matching element type for patch",
                 got: format!("{elem_type:?} vs {p_ty:?}"),
@@ -805,6 +805,13 @@ pub(super) fn patch(
 // The Scala-source citation above is the rejection-parity oracle
 // (sigma-state delegates to Scala stdlib whose Scaladoc pins the
 // throw semantics).
+/// Whether an item of type `item` may be stored in a receiver of element type
+/// `elem`. An `Object[]` receiver (`Coll[Any]`, a non-pair tuple) holds an item
+/// of any class.
+fn item_fits(elem: &SigmaType, item: &SigmaType) -> bool {
+    *elem == SigmaType::SAny || sigma_type_compatible(elem, item)
+}
+
 pub(super) fn updated(
     obj_val: Value,
     args: &[Expr],
@@ -832,6 +839,13 @@ pub(super) fn updated(
     // = JitCost(1), chunkSize = 10)` charged over `coll.length`.
     // Prior fallback through `add_cost_per_item(cx.cost, 0xDC, n)`
     // resolved to `Fixed(4)` — under-charging vs. Scala.
+    // A non-pair tuple is a `Coll[Any]` at run time; update it as one.
+    let obj_val = match obj_val {
+        Value::Tuple(items) if crate::evaluator::helpers::tuple_is_runtime_coll(&items) => {
+            Value::CollGeneric(items.into(), Box::new(SigmaType::SAny))
+        }
+        other => other,
+    };
     let n = collection_len(&obj_val, cx.ctx);
     let updated_cost = COST_UPDATED;
     let updated_delta = updated_cost.compute(n as u32)?;
@@ -858,9 +872,9 @@ pub(super) fn updated(
     // carrier (BoxCollection — produced by INPUTS, OUTPUTS,
     // dataInputs).
     //
-    // `Value::Tuple` (real fixed-arity STuple) is permanently
-    // excluded — tuples are not collections in Scala-sigma,
-    // and STuple field replacement is not an EIP-50 method.
+    // A pair (`Value::Tuple` of two) is a `Tuple2` in the
+    // reference, not a collection, and is refused; other tuples
+    // were turned into `Coll[Any]` above.
     // `Value::CollGeneric` is the boxed-element coll carrier
     // (Coll[Tuple], Coll[Header], nested colls); accepted
     // here because Scala's `Coll[A].updated` is generic over
@@ -1018,7 +1032,7 @@ pub(super) fn updated(
             // surface its inner as `SAny`) flows through a
             // carrier tagged `SOption(concreteT)` — matching
             // Scala's `Coll[Option[T]].updated(i, None)`.
-            if !sigma_type_compatible(&elem_type, &elem_ty) {
+            if !item_fits(&elem_type, &elem_ty) {
                 return Err(EvalError::TypeError {
                     expected: "matching element type for Coll.updated",
                     got: format!("{elem_type:?} vs {elem_ty:?}"),
@@ -1122,7 +1136,7 @@ pub(super) fn update_many(
             expected: "element with recoverable SigmaType for updateMany",
             got: format!("{val:?}"),
         })?;
-        if !sigma_type_compatible(&elem_type, &val_ty) {
+        if !item_fits(&elem_type, &val_ty) {
             return Err(EvalError::TypeError {
                 expected: "matching element type for updateMany",
                 got: format!("{elem_type:?} vs {val_ty:?}"),

@@ -80,7 +80,7 @@ pub(in crate::evaluator) fn eval_minus(
 ) -> Result<Value, EvalError> {
     let l = cx.eval_expr(left)?;
     let r = cx.eval_expr(right)?;
-    let (l, r) = apply_pre_v3_auto_upcast(l, r, cx)?;
+    let (l, r) = apply_pre_v3_auto_upcast(left, right, l, r, cx)?;
     add_arith_cost(cx.cost, 0x99, matches!(&l, Value::BigInt(_)))?;
     match (l, r) {
         (Value::Byte(a), Value::Byte(b)) => a
@@ -134,7 +134,7 @@ pub(in crate::evaluator) fn eval_plus(
 ) -> Result<Value, EvalError> {
     let l = cx.eval_expr(left)?;
     let r = cx.eval_expr(right)?;
-    let (l, r) = apply_pre_v3_auto_upcast(l, r, cx)?;
+    let (l, r) = apply_pre_v3_auto_upcast(left, right, l, r, cx)?;
     add_arith_cost(cx.cost, 0x9A, matches!(&l, Value::BigInt(_)))?;
     match (l, r) {
         (Value::Byte(a), Value::Byte(b)) => a
@@ -188,7 +188,7 @@ pub(in crate::evaluator) fn eval_multiply(
 ) -> Result<Value, EvalError> {
     let l = cx.eval_expr(left)?;
     let r = cx.eval_expr(right)?;
-    let (l, r) = apply_pre_v3_auto_upcast(l, r, cx)?;
+    let (l, r) = apply_pre_v3_auto_upcast(left, right, l, r, cx)?;
     add_arith_cost(cx.cost, 0x9C, matches!(&l, Value::BigInt(_)))?;
     match (l, r) {
         (Value::Byte(a), Value::Byte(b)) => a
@@ -242,7 +242,7 @@ pub(in crate::evaluator) fn eval_division(
 ) -> Result<Value, EvalError> {
     let l = cx.eval_expr(left)?;
     let r = cx.eval_expr(right)?;
-    let (l, r) = apply_pre_v3_auto_upcast(l, r, cx)?;
+    let (l, r) = apply_pre_v3_auto_upcast(left, right, l, r, cx)?;
     add_arith_cost(cx.cost, 0x9D, matches!(&l, Value::BigInt(_)))?;
     match (l, r) {
         // Zero divisor is a runtime arithmetic error (Scala/Java throw
@@ -305,7 +305,7 @@ pub(in crate::evaluator) fn eval_modulo(
 ) -> Result<Value, EvalError> {
     let l = cx.eval_expr(left)?;
     let r = cx.eval_expr(right)?;
-    let (l, r) = apply_pre_v3_auto_upcast(l, r, cx)?;
+    let (l, r) = apply_pre_v3_auto_upcast(left, right, l, r, cx)?;
     add_arith_cost(cx.cost, 0x9E, matches!(&l, Value::BigInt(_)))?;
     match (l, r) {
         // Zero divisor is a runtime arithmetic error (Scala/Java throw
@@ -373,7 +373,7 @@ pub(in crate::evaluator) fn eval_min(
 ) -> Result<Value, EvalError> {
     let l = cx.eval_expr(left)?;
     let r = cx.eval_expr(right)?;
-    let (l, r) = apply_pre_v3_auto_upcast(l, r, cx)?;
+    let (l, r) = apply_pre_v3_auto_upcast(left, right, l, r, cx)?;
     add_arith_cost(cx.cost, 0xA1, matches!(&l, Value::BigInt(_)))?;
     match (l, r) {
         (Value::Byte(a), Value::Byte(b)) => Ok(Value::Byte(a.min(b))),
@@ -397,7 +397,7 @@ pub(in crate::evaluator) fn eval_max(
 ) -> Result<Value, EvalError> {
     let l = cx.eval_expr(left)?;
     let r = cx.eval_expr(right)?;
-    let (l, r) = apply_pre_v3_auto_upcast(l, r, cx)?;
+    let (l, r) = apply_pre_v3_auto_upcast(left, right, l, r, cx)?;
     add_arith_cost(cx.cost, 0xA2, matches!(&l, Value::BigInt(_)))?;
     match (l, r) {
         (Value::Byte(a), Value::Byte(b)) => Ok(Value::Byte(a.max(b))),

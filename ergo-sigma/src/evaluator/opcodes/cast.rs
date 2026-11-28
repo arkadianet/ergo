@@ -68,11 +68,20 @@ fn to_unsigned_bigint(n: num_bigint::BigInt) -> Result<Value, EvalError> {
 /// types during builder rewriting, while the kinds here are only known
 /// after both operands evaluate.
 pub(in crate::evaluator) fn apply_pre_v3_auto_upcast(
+    left: &Expr,
+    right: &Expr,
     l: Value,
     r: Value,
     cx: &mut EvalCtx<'_>,
 ) -> Result<(Value, Value), EvalError> {
     if cx.ctx.is_v3_ergo_tree() {
+        return Ok((l, r));
+    }
+    // The reference inserts the cast only between two operands of numeric
+    // static type; an operand typed `Any` keeps its runtime value as it is.
+    if crate::evaluator::helpers::is_any_typed_tuple_item(left, cx.constants)
+        || crate::evaluator::helpers::is_any_typed_tuple_item(right, cx.constants)
+    {
         return Ok((l, r));
     }
     // SNumericType ordering: SByte < SShort < SInt < SLong < SBigInt.

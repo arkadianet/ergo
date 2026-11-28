@@ -61,14 +61,20 @@ pub(crate) fn tuple_is_runtime_coll(items: &[Value]) -> bool {
     items.len() != 2
 }
 
-/// Whether `expr` is a `ByIndex` over a non-pair tuple. The reference types
-/// such an item `SAny` (`STuple` is an `SCollection[SAny]`), and operations
+/// Whether `expr` has static type `Any`, such as a `ByIndex` over a non-pair
+/// tuple. The reference types such an item `SAny` (`STuple` is an `SCollection[SAny]`), and operations
 /// that pick their implementation from an operand's static type (`==`, the
 /// arithmetic nodes, method calls, `Global.serialize`) fail on it.
 pub(crate) fn is_any_typed_tuple_item(
     expr: &ergo_ser::opcode::Expr,
     constants: &[(SigmaType, ergo_ser::sigma_value::SigmaValue)],
 ) -> bool {
+    // The recorded node types mirror the reference's `Value.tpe`, which also
+    // carries an item's `Any` through bindings and `If`; the syntactic test
+    // below covers evaluation without a recorded table.
+    if let Some(tpe) = crate::evaluator::static_types::node_type(expr) {
+        return tpe == SigmaType::SAny;
+    }
     let ergo_ser::opcode::Expr::Op(node) = expr else {
         return false;
     };
@@ -258,10 +264,8 @@ pub(crate) fn collection_to_values(
                 })
                 .collect(),
         )),
-        // CollGeneric is the boxed-element collection carrier. A
-        // real `Value::Tuple` (STuple) is NOT a collection and is
-        // intentionally not accepted here — accepting it would let
-        // `Coll.updated` etc. mutate tuples. The tagged `elem_type`
+        // CollGeneric is the boxed-element collection carrier. A pair
+        // is not a collection; other tuples are (arm below). The tagged `elem_type`
         // is discarded here; downstream callers that need it should
         // capture via `coll_elem_type` on the input value.
         Value::CollGeneric(items, _) | Value::CollLegacyPair(items, _, _) => {
@@ -327,6 +331,8 @@ pub(crate) fn coll_elem_type(v: &Value) -> Option<SigmaType> {
         Value::CollGeneric(_, elem_type) | Value::CollLegacyPair(_, elem_type, _) => {
             Some((**elem_type).clone())
         }
+        // A non-pair tuple is a `Coll[Any]` at run time.
+        Value::Tuple(items) if tuple_is_runtime_coll(items) => Some(SigmaType::SAny),
         _ => None,
     }
 }

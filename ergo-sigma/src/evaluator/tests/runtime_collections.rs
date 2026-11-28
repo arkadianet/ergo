@@ -155,3 +155,96 @@ fn a_mutation_that_reads_a_non_byte_digest_fails() {
     let insert = avl_method(updated, 12, vec![entries, const_bytes(vec![])]);
     assert!(run_eval_err(&insert).to_string().contains("digest"));
 }
+
+// ----- static type Any through other nodes -----
+
+fn tuple_item(index: i32) -> Expr {
+    op(
+        0xB2,
+        Payload::ByIndex {
+            input: Box::new(int_tuple_const(&[1, 2, 3])),
+            index: Box::new(const_int(index)),
+            default: None,
+        },
+    )
+}
+
+fn coll_method(obj: Expr, method_id: u8, args: Vec<Expr>) -> Expr {
+    op(
+        0xDC,
+        Payload::MethodCall {
+            type_id: 12,
+            method_id,
+            obj: Box::new(obj),
+            args,
+            type_args: vec![],
+        },
+    )
+}
+
+#[test]
+fn an_if_whose_branch_is_typed_any_fails() {
+    // `If` checks its branch's value against the branch's static type, and
+    // there is no runtime class for Any.
+    let e = op(
+        0x95,
+        Payload::Three(
+            Box::new(op(0x7F, Payload::Zero)),
+            Box::new(tuple_item(0)),
+            Box::new(const_int(0)),
+        ),
+    );
+    assert!(run_eval_err(&e).to_string().contains("type"));
+    let plus = op(0x9A, Payload::Two(Box::new(e), Box::new(const_int(1))));
+    assert!(run_eval_err(&plus).to_string().contains("type"));
+}
+
+#[test]
+fn arithmetic_takes_its_type_from_the_left_operand() {
+    let right_any = op(0x9A, Payload::Two(Box::new(const_int(1)), Box::new(tuple_item(0))));
+    assert_eq!(run_eval(&right_any), Value::Int(2));
+    let left_any = op(0x9A, Payload::Two(Box::new(tuple_item(0)), Box::new(const_int(1))));
+    assert!(run_eval_err(&left_any).to_string().contains("Any"));
+}
+
+#[test]
+fn patch_and_updated_treat_a_tuple_as_a_collection_of_any() {
+    let t = || int_tuple_const(&[1, 2, 3]);
+    let grown = coll_method(t(), 19, vec![const_int(0), t(), const_int(2)]);
+    assert_eq!(run_eval(&op(0xB1, Payload::One(Box::new(grown)))), Value::Int(4));
+    // Two items left: still a collection, not a pair.
+    let empty = op(
+        0xB4,
+        Payload::Three(Box::new(t()), Box::new(const_int(0)), Box::new(const_int(0))),
+    );
+    let shrunk = coll_method(t(), 19, vec![const_int(0), empty, const_int(1)]);
+    assert_eq!(run_eval(&op(0xB1, Payload::One(Box::new(shrunk)))), Value::Int(2));
+    let updated = coll_method(t(), 20, vec![const_int(1), const_int(9)]);
+    let read = op(
+        0xB2,
+        Payload::ByIndex {
+            input: Box::new(updated),
+            index: Box::new(const_int(1)),
+            default: None,
+        },
+    );
+    assert_eq!(run_eval(&read), Value::Int(9));
+}
+
+#[test]
+fn a_tuple_digest_equals_the_same_items_as_a_collection() {
+    let t = || int_tuple_const(&[1, 2, 3]);
+    let sliced = op(
+        0xB4,
+        Payload::Three(Box::new(t()), Box::new(const_int(0)), Box::new(const_int(3))),
+    );
+    let tree = || avl_const_expr(vec![0; 33]);
+    let eq = op(
+        0x93,
+        Payload::Two(
+            Box::new(avl_method(tree(), 15, vec![t()])),
+            Box::new(avl_method(tree(), 15, vec![sliced])),
+        ),
+    );
+    assert_eq!(run_eval(&eq), Value::Bool(true));
+}

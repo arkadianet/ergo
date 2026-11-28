@@ -257,11 +257,11 @@ fn eval_op(
             opcodes::comparison::eval_neq(left, right, &mut cx)
         }
 
-        // Minus (-)
+        // Minus (-). The arithmetic nodes take their implementation from the
+        // left operand's static type (`ArithOp.tpe`), so only an `Any` there
+        // fails.
         (0x99, Payload::Two(left, right)) => {
-            if is_any_typed_tuple_item(left, cx.constants)
-                || is_any_typed_tuple_item(right, cx.constants)
-            {
+            if is_any_typed_tuple_item(left, cx.constants) {
                 return Err(any_typed_operand());
             }
             opcodes::arithmetic::eval_minus(left, right, &mut cx)
@@ -269,9 +269,7 @@ fn eval_op(
 
         // Multiply (*)
         (0x9C, Payload::Two(left, right)) => {
-            if is_any_typed_tuple_item(left, cx.constants)
-                || is_any_typed_tuple_item(right, cx.constants)
-            {
+            if is_any_typed_tuple_item(left, cx.constants) {
                 return Err(any_typed_operand());
             }
             opcodes::arithmetic::eval_multiply(left, right, &mut cx)
@@ -279,9 +277,7 @@ fn eval_op(
 
         // Division (/)
         (0x9D, Payload::Two(left, right)) => {
-            if is_any_typed_tuple_item(left, cx.constants)
-                || is_any_typed_tuple_item(right, cx.constants)
-            {
+            if is_any_typed_tuple_item(left, cx.constants) {
                 return Err(any_typed_operand());
             }
             opcodes::arithmetic::eval_division(left, right, &mut cx)
@@ -289,9 +285,7 @@ fn eval_op(
 
         // Modulo (%)
         (0x9E, Payload::Two(left, right)) => {
-            if is_any_typed_tuple_item(left, cx.constants)
-                || is_any_typed_tuple_item(right, cx.constants)
-            {
+            if is_any_typed_tuple_item(left, cx.constants) {
                 return Err(any_typed_operand());
             }
             opcodes::arithmetic::eval_modulo(left, right, &mut cx)
@@ -428,9 +422,7 @@ fn eval_op(
 
         // Plus (+)
         (0x9A, Payload::Two(left, right)) => {
-            if is_any_typed_tuple_item(left, cx.constants)
-                || is_any_typed_tuple_item(right, cx.constants)
-            {
+            if is_any_typed_tuple_item(left, cx.constants) {
                 return Err(any_typed_operand());
             }
             opcodes::arithmetic::eval_plus(left, right, &mut cx)
@@ -664,9 +656,7 @@ fn eval_op(
 
         // Min
         (0xA1, Payload::Two(left, right)) => {
-            if is_any_typed_tuple_item(left, cx.constants)
-                || is_any_typed_tuple_item(right, cx.constants)
-            {
+            if is_any_typed_tuple_item(left, cx.constants) {
                 return Err(any_typed_operand());
             }
             opcodes::arithmetic::eval_min(left, right, &mut cx)
@@ -674,9 +664,7 @@ fn eval_op(
 
         // Max
         (0xA2, Payload::Two(left, right)) => {
-            if is_any_typed_tuple_item(left, cx.constants)
-                || is_any_typed_tuple_item(right, cx.constants)
-            {
+            if is_any_typed_tuple_item(left, cx.constants) {
                 return Err(any_typed_operand());
             }
             opcodes::arithmetic::eval_max(left, right, &mut cx)
