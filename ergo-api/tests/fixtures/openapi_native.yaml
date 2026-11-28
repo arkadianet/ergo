@@ -522,7 +522,6 @@ components:
           minimum: 0
         header_availability:
           oneOf:
-          - type: 'null'
           - $ref: '#/components/schemas/ApiHeaderAvailability'
             description: |-
               Header-chain availability mode as reported by the store —
@@ -535,6 +534,7 @@ components:
               utxo-bootstrapped / headers-only), this field is the on-disk
               header-section shape (dense from genesis vs sparse with a
               NiPoPoW dense-suffix anchor).
+          - type: 'null'
         manifest_id:
           type:
           - string
@@ -565,12 +565,12 @@ components:
           minimum: 0
         popow_phase:
           oneOf:
-          - type: 'null'
           - $ref: '#/components/schemas/ApiPopowPhase'
             description: |-
               NiPoPoW bootstrap phase, when enabled. Absent when NiPoPoW
               bootstrap is disabled (legacy Mode 2-only flow) or hasn't
               started.
+          - type: 'null'
         popow_providers:
           type:
           - integer
@@ -1496,9 +1496,9 @@ components:
             address (anonymous / not gossipable).
         details:
           oneOf:
-          - type: 'null'
           - $ref: '#/components/schemas/ApiPeerDetails'
             description: Additional local observations and peer-reported handshake metadata.
+          - type: 'null'
         direction:
           $ref: '#/components/schemas/ApiPeerDirection'
         last_seen_seconds:
@@ -1507,9 +1507,9 @@ components:
           minimum: 0
         network:
           oneOf:
-          - type: 'null'
           - $ref: '#/components/schemas/ApiPeerNetwork'
             description: IP metadata, resolved independently of the P2P/sync loop.
+          - type: 'null'
         node_name:
           type:
           - string
@@ -1602,8 +1602,8 @@ components:
           - 'null'
         mode:
           oneOf:
-          - type: 'null'
           - $ref: '#/components/schemas/ApiPeerMode'
+          - type: 'null'
         network_magic:
           type:
           - string
@@ -1814,9 +1814,9 @@ components:
             Pure observability — never affects validation.
         fee_observation:
           oneOf:
-          - type: 'null'
           - $ref: '#/components/schemas/ApiBlockFeeObservation'
             description: Confirmed fee observations from this canonical full block only.
+          - type: 'null'
         header_id:
           type: string
         height:
@@ -1905,9 +1905,9 @@ components:
       properties:
         diverged:
           oneOf:
-          - type: 'null'
           - $ref: '#/components/schemas/ApiShadowDivergence'
             description: The ACTIVE confirmed divergence, or `None` when the chains agree.
+          - type: 'null'
         divergence_total:
           type: integer
           format: int64
@@ -1988,7 +1988,6 @@ components:
           minimum: 0
         bootstrap:
           oneOf:
-          - type: 'null'
           - $ref: '#/components/schemas/ApiBootstrapStatus'
             description: |-
               Mode 2 bootstrap progress. Populated while a UTXO snapshot
@@ -1998,6 +1997,7 @@ components:
               transitions to normal block sync. Operators rendering the
               dashboard panel should treat `Some(_)` as "show the
               bootstrap card, hide the normal block-sync pipeline row".
+          - type: 'null'
         disk_free_bytes:
           type:
           - integer
@@ -2057,7 +2057,6 @@ components:
           minimum: 0
         last_block_apply_error:
           oneOf:
-          - type: 'null'
           - $ref: '#/components/schemas/ApiBlockApplyError'
             description: |-
               The most recent block this node REJECTED during apply — a consensus
@@ -2065,6 +2064,7 @@ components:
               accepted). `None` when no rejection has occurred this session. Retained
               after recovery for diagnosis: a known nonzero rejected height below
               `best_full_block_height` is historical, not an active rejection alarm.
+          - type: 'null'
         last_reorg_depth:
           type:
           - integer
@@ -2153,11 +2153,11 @@ components:
           minimum: 0
         shadow:
           oneOf:
-          - type: 'null'
           - $ref: '#/components/schemas/ApiShadowStatus'
             description: |-
               Shadow-validation status (`[shadow]` — live cross-check against a
               Scala reference node). Present only when the mode is enabled.
+          - type: 'null'
         snapshot_age_ms:
           type: integer
           format: int64
@@ -2224,7 +2224,6 @@ components:
           $ref: '#/components/schemas/SyncStateLabel'
         sync_wedged:
           oneOf:
-          - type: 'null'
           - $ref: '#/components/schemas/ApiSyncWedged'
             description: |-
               Terminal deep-fork wedge: the best-header chain forks below the
@@ -2232,6 +2231,7 @@ components:
               it and will not apply another block. A persistent `Some(_)` is an
               operator page — the only recovery is a resync (wipe the data dir
               and sync fresh). `None` in normal operation.
+          - type: 'null'
         uptime_seconds_live:
           type:
           - integer
