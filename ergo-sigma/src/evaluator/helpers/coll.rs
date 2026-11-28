@@ -597,6 +597,8 @@ pub(crate) fn unpack_collection(val: Value) -> Result<Vec<Value>, EvalError> {
         // substitution values). Yields Header elements so the
         // subst_constants header v3 gate + value_to_typed_sigma run.
         Value::CollHeader(v) => Ok(v.into_iter().map(|h| Value::Header(Box::new(h))).collect()),
+        // A non-pair tuple is a `Coll[Any]` at run time.
+        Value::Tuple(items) if tuple_is_runtime_coll(&items) => Ok(items),
         other => Err(EvalError::TypeError {
             expected: "collection for SubstConstants values",
             got: format!("{other:?}"),
