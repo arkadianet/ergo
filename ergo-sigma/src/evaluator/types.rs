@@ -576,6 +576,13 @@ pub enum Value {
     InlineBox(Box<EvalBox>),
     /// AvlTree constant — opaque data for register/constant storage.
     AvlTree(ergo_ser::sigma_value::AvlTreeData),
+    /// An AvlTree whose digest is not a `Coll[Byte]`. `updateDigest` stores
+    /// its argument unread (`CAvlTree.updateDigest`), so the reference's tree
+    /// can hold any collection there. The tree's other fields are read as
+    /// usual and `.digest` returns the stored collection; every operation that
+    /// needs the digest as bytes fails, as the reference's cast does. The
+    /// tree's own `digest` field is unused.
+    AvlTreeAnyDigest(Box<(ergo_ser::sigma_value::AvlTreeData, Value)>),
     /// SHeader — block header for CONTEXT.headers property access.
     Header(Box<EvalHeader>),
     /// `Coll[Header]` — typed collection of headers.
@@ -873,6 +880,13 @@ impl PartialEq for Value {
             (Value::Opt(a), Value::Opt(b)) => a == b,
             (Value::InlineBox(a), Value::InlineBox(b)) => a.id == b.id,
             (Value::AvlTree(a), Value::AvlTree(b)) => a == b,
+            (Value::AvlTreeAnyDigest(a), Value::AvlTreeAnyDigest(b)) => {
+                same_avl_fields(&a.0, &b.0) && a.1 == b.1
+            }
+            (Value::AvlTree(a), Value::AvlTreeAnyDigest(b))
+            | (Value::AvlTreeAnyDigest(b), Value::AvlTree(a)) => {
+                same_avl_fields(a, &b.0) && Value::CollBytes(a.digest.clone()) == b.1
+            }
             (Value::Header(a), Value::Header(b)) => a == b,
             (Value::CollHeader(a), Value::CollHeader(b)) => a == b,
             // Carrier types and functions: structural identity only
@@ -1075,3 +1089,15 @@ pub(crate) const MAX_EVAL_DEPTH: usize = 110;
 
 /// Variable environment for let-bindings (ValDef/ValUse).
 pub(crate) type Env = std::collections::HashMap<u32, Value>;
+
+/// AvlTree equality on every field except the digest.
+fn same_avl_fields(
+    a: &ergo_ser::sigma_value::AvlTreeData,
+    b: &ergo_ser::sigma_value::AvlTreeData,
+) -> bool {
+    a.insert_allowed == b.insert_allowed
+        && a.update_allowed == b.update_allowed
+        && a.remove_allowed == b.remove_allowed
+        && a.key_length == b.key_length
+        && a.value_length_opt == b.value_length_opt
+}

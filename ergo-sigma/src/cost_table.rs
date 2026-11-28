@@ -436,7 +436,7 @@ pub fn add_eq_cost(
         Value::BoxCollection(_) => cost.add(JitCost::from_jit(EQ_BOX)),
         Value::Global => cost.add(JitCost::from_jit(EQ_PRIM)),
 
-        Value::AvlTree(_) => cost.add(JitCost::from_jit(EQ_AVL_TREE)),
+        Value::AvlTree(_) | Value::AvlTreeAnyDigest(_) => cost.add(JitCost::from_jit(EQ_AVL_TREE)),
 
         // Header — single header comparison
         Value::Header(_) => cost.add(JitCost::from_jit(EQ_HEADER)),

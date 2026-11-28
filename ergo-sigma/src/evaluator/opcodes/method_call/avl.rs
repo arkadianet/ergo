@@ -274,6 +274,9 @@ pub(super) fn update(
     }
     let avl = match &obj_val {
         Value::AvlTree(a) => a.clone(),
+        // The flag is checked before the digest is read; see
+        // `require_byte_digest`.
+        Value::AvlTreeAnyDigest(a) => a.0.clone(),
         other => {
             return Err(EvalError::TypeError {
                 expected: "AvlTree for update",
@@ -291,7 +294,8 @@ pub(super) fn update(
     // Only the argument's class is checked here (the method is reached by
     // reflection); its items are read when the verifier is built.
     let proof = avl_coll_arg(cx.eval_expr(&args[1])?, "Coll[Byte] for AVL proof")?;
-    eval_avl_mutate(&avl, entries, proof, AvlMutOp::Update, cx)
+    let any_digest = matches!(obj_val, Value::AvlTreeAnyDigest(_));
+    eval_avl_mutate(&avl, any_digest, entries, proof, AvlMutOp::Update, cx)
 }
 
 // SAvlTree(100).insert(12) -> Option[AvlTree]
@@ -308,6 +312,9 @@ pub(super) fn insert(
     }
     let avl = match &obj_val {
         Value::AvlTree(a) => a.clone(),
+        // The flag is checked before the digest is read; see
+        // `require_byte_digest`.
+        Value::AvlTreeAnyDigest(a) => a.0.clone(),
         other => {
             return Err(EvalError::TypeError {
                 expected: "AvlTree for insert",
@@ -325,7 +332,8 @@ pub(super) fn insert(
     // Only the argument's class is checked here (the method is reached by
     // reflection); its items are read when the verifier is built.
     let proof = avl_coll_arg(cx.eval_expr(&args[1])?, "Coll[Byte] for AVL proof")?;
-    eval_avl_mutate(&avl, entries, proof, AvlMutOp::Insert, cx)
+    let any_digest = matches!(obj_val, Value::AvlTreeAnyDigest(_));
+    eval_avl_mutate(&avl, any_digest, entries, proof, AvlMutOp::Insert, cx)
 }
 
 // SAvlTree(100).insertOrUpdate(16) -> Option[AvlTree].
@@ -357,6 +365,9 @@ pub(super) fn insert_or_update(
     }
     let avl = match &obj_val {
         Value::AvlTree(a) => a.clone(),
+        // The flag is checked before the digest is read; see
+        // `require_byte_digest`.
+        Value::AvlTreeAnyDigest(a) => a.0.clone(),
         other => {
             return Err(EvalError::TypeError {
                 expected: "AvlTree for insertOrUpdate",
@@ -375,7 +386,15 @@ pub(super) fn insert_or_update(
     // Only the argument's class is checked here (the method is reached by
     // reflection); its items are read when the verifier is built.
     let proof = avl_coll_arg(cx.eval_expr(&args[1])?, "Coll[Byte] for AVL proof")?;
-    eval_avl_mutate(&avl, entries, proof, AvlMutOp::InsertOrUpdate, cx)
+    let any_digest = matches!(obj_val, Value::AvlTreeAnyDigest(_));
+    eval_avl_mutate(
+        &avl,
+        any_digest,
+        entries,
+        proof,
+        AvlMutOp::InsertOrUpdate,
+        cx,
+    )
 }
 
 // SAvlTree(100).remove(14) -> Option[AvlTree]
@@ -392,6 +411,9 @@ pub(super) fn remove(
     }
     let avl = match &obj_val {
         Value::AvlTree(a) => a.clone(),
+        // The flag is checked before the digest is read; see
+        // `require_byte_digest`.
+        Value::AvlTreeAnyDigest(a) => a.0.clone(),
         other => {
             return Err(EvalError::TypeError {
                 expected: "AvlTree for remove",
@@ -408,6 +430,9 @@ pub(super) fn remove(
     cx.cost.add(JitCost::from_jit(15))?; // isRemoveAllowed
     if !avl.remove_allowed {
         return Ok(Value::Opt(None));
+    }
+    if matches!(obj_val, Value::AvlTreeAnyDigest(_)) {
+        return Err(require_byte_digest());
     }
     let create_cost = CostKind::PerItem {
         base: JitCost::from_jit(110),
@@ -470,6 +495,7 @@ pub(super) fn update_digest(
     }
     let mut updated = match &obj_val {
         Value::AvlTree(a) => a.clone(),
+        Value::AvlTreeAnyDigest(a) => a.0.clone(),
         other => {
             return Err(EvalError::TypeError {
                 expected: "AvlTree for updateDigest",
@@ -477,18 +503,17 @@ pub(super) fn update_digest(
             })
         }
     };
-    let new_digest = match cx.eval_expr(&args[0])? {
-        Value::CollBytes(b) => b,
-        other => {
-            return Err(EvalError::TypeError {
-                expected: "Coll[Byte] for updateDigest",
-                got: format!("{other:?}"),
-            })
-        }
-    };
+    // Any collection is stored unread; only its class is checked, by the
+    // reflective call.
+    let new_digest = avl_coll_arg(cx.eval_expr(&args[0])?, "Coll[Byte] for updateDigest")?;
     cx.cost.add(JitCost::from_jit(COST_UPDATE_DIGEST))?; // updateDigest FixedCost
-    updated.digest = new_digest;
-    Ok(Value::AvlTree(updated))
+    match new_digest {
+        Value::CollBytes(b) => {
+            updated.digest = b;
+            Ok(Value::AvlTree(updated))
+        }
+        other => Ok(Value::AvlTreeAnyDigest(Box::new((updated, other)))),
+    }
 }
 
 // SAvlTree(100).updateOperations(8): SFunc(SAvlTree, SByte) -> SAvlTree.
@@ -507,8 +532,9 @@ pub(super) fn update_operations(
             got: args.len(),
         });
     }
-    let mut updated = match &obj_val {
-        Value::AvlTree(a) => a.clone(),
+    let (mut updated, any_digest) = match &obj_val {
+        Value::AvlTree(a) => (a.clone(), None),
+        Value::AvlTreeAnyDigest(a) => (a.0.clone(), Some(a.1.clone())),
         other => {
             return Err(EvalError::TypeError {
                 expected: "AvlTree for updateOperations",
@@ -529,9 +555,11 @@ pub(super) fn update_operations(
     updated.insert_allowed = flags & 0x01 != 0;
     updated.update_allowed = flags & 0x02 != 0;
     updated.remove_allowed = flags & 0x04 != 0;
-    Ok(Value::AvlTree(updated))
+    Ok(match any_digest {
+        Some(digest) => Value::AvlTreeAnyDigest(Box::new((updated, digest))),
+        None => Value::AvlTree(updated),
+    })
 }
-
 
 /// The three batch-mutating SAvlTree operations that take a
 /// `Coll[(Coll[Byte], Coll[Byte])]` of key/value entries.
@@ -558,6 +586,15 @@ fn avl_coll_arg(v: Value, expected: &'static str) -> Result<Value, EvalError> {
             expected,
             got: format!("{v:?}"),
         })
+    }
+}
+
+/// The verifier reads the tree's digest as bytes; a tree holding another
+/// collection there fails that cast.
+fn require_byte_digest() -> EvalError {
+    EvalError::TypeError {
+        expected: "Coll[Byte] AvlTree digest",
+        got: "a digest of another collection class".into(),
     }
 }
 
@@ -636,6 +673,7 @@ fn avl_entry(item: Value) -> Result<(Vec<u8>, Vec<u8>), EvalError> {
 /// forall-style short-circuit after the first failing entry.
 fn eval_avl_mutate(
     avl: &ergo_ser::sigma_value::AvlTreeData,
+    any_digest: bool,
     entries: Value,
     proof: Value,
     op: AvlMutOp,
@@ -662,6 +700,9 @@ fn eval_avl_mutate(
                 return Ok(Value::Opt(None));
             }
         }
+    }
+    if any_digest {
+        return Err(require_byte_digest());
     }
     let create_cost = CostKind::PerItem {
         base: JitCost::from_jit(110),

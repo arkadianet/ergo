@@ -504,6 +504,20 @@ pub(super) fn eval_no_arg_method(
     ctx: &ReductionContext<'_>,
     cost: &mut CostAccumulator,
 ) -> Result<Option<Value>, EvalError> {
+    // A tree holding a non-byte digest: `.digest` returns that collection,
+    // and every other property reads the tree's remaining fields.
+    let normalized;
+    let obj_val = match (type_id, obj_val) {
+        (100, Value::AvlTreeAnyDigest(t)) if method_id == 1 => {
+            add_method_cost(cost, COST_AVL_DIGEST)?;
+            return Ok(Some(t.1.clone()));
+        }
+        (100, Value::AvlTreeAnyDigest(t)) => {
+            normalized = Value::AvlTree(t.0.clone());
+            &normalized
+        }
+        (_, v) => v,
+    };
     match (type_id, method_id) {
         // Coll.size uses the SizeOf descriptor.
         (12, 1) => {

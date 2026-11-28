@@ -239,6 +239,7 @@ fn check_liftable(
         | Value::GroupElement(_)
         | Value::SigmaProp(_)
         | Value::AvlTree(_)
+        | Value::AvlTreeAnyDigest(_)
         | Value::CollGeneric(..)
         | Value::CollLegacyPair(..)
         | Value::CollBool(_)
