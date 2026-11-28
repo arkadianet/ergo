@@ -248,3 +248,21 @@ fn a_tuple_digest_equals_the_same_items_as_a_collection() {
     );
     assert_eq!(run_eval(&eq), Value::Bool(true));
 }
+
+#[test]
+fn a_method_call_on_an_any_typed_item_runs_on_its_value() {
+    // The reference keeps the unspecialized method and invokes it on the
+    // runtime value: `(1, 2, 3)(0).shiftLeft(1)` is 2.
+    let shifted = op(
+        0xDC,
+        Payload::MethodCall {
+            type_id: 4,
+            method_id: 12,
+            obj: Box::new(tuple_item(0)),
+            args: vec![const_int(1)],
+            type_args: vec![],
+        },
+    );
+    let ctx = ReductionContext::minimal_v6(500_000, 0);
+    assert_eq!(run_eval_ctx(&shifted, &ctx), Value::Int(2));
+}

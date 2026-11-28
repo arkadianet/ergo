@@ -386,9 +386,6 @@ fn eval_op(
                 type_args,
             },
         ) => {
-            if is_any_typed_tuple_item(obj, cx.constants) {
-                return Err(any_typed_operand());
-            }
             let v = opcodes::method_call::eval_method_call(
                 *type_id, *method_id, obj, args, type_args, &mut cx,
             )?;
