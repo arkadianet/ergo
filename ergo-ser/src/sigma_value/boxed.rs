@@ -295,19 +295,6 @@ fn read_opaque_box_inner(r: &mut VlqReader) -> Result<SigmaValue, ReadError> {
         }
         // additional registers
         let registers = crate::register::read_registers(r)?;
-        // A box value wraps each register with its type's runtime form, so a
-        // register of a type that has none makes the whole box unreadable,
-        // whichever register is asked for.
-        if let Some(register) = registers
-            .registers
-            .iter()
-            .find(|register| !super::has_runtime_type(&register.tpe))
-        {
-            return Err(ReadError::HardReject(format!(
-                "no runtime type for box register type {:?} (Scala RuntimeException)",
-                register.tpe
-            )));
-        }
         Ok::<_, ReadError>((
             tree_start,
             tree_end,

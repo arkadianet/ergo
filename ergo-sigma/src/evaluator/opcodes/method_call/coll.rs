@@ -147,28 +147,18 @@ pub(super) fn get_or_else(
         .unwrap_or(default))
 }
 
-/// Item equality of `indexOf`, `startsWith` and `endsWith` for two integral
-/// items of different widths: the reference compares boxed items with `==`,
-/// which compares numbers by value whatever their class, and an option or a
-/// pair compares its contents the same way. `None` for any other pair of
-/// items.
-fn numeric_items_equal(a: &Value, b: &Value) -> Option<bool> {
-    match (a, b) {
-        (Value::Opt(Some(x)), Value::Opt(Some(y))) => return numeric_items_equal(x, y),
-        (Value::Tuple(x), Value::Tuple(y)) if x.len() == 2 && y.len() == 2 => {
-            // Only when a component needs the by-value rule; equal classes
-            // keep the ordinary comparison.
-            let first = numeric_items_equal(&x[0], &y[0]);
-            let second = numeric_items_equal(&x[1], &y[1]);
-            return match (first, second) {
-                (None, None) => None,
-                (first, second) => Some(
-                    first.unwrap_or_else(|| x[0] == y[0]) && second.unwrap_or_else(|| x[1] == y[1]),
-                ),
-            };
-        }
-        _ => {}
-    }
+/// Item equality of `indexOf`, `startsWith` and `endsWith` where it differs
+/// from the ordinary comparison: the reference compares boxed items with
+/// `==`, which compares two integers by value whatever their widths, and an
+/// option or a pair compares its contents the same way. `None` when no such
+/// pair of integers is involved, so the ordinary comparison stands. The
+/// other components of a pair go through the contextual comparison, which
+/// resolves box references.
+fn numeric_items_equal(
+    a: &Value,
+    b: &Value,
+    ctx: &crate::evaluator::ReductionContext<'_>,
+) -> Result<Option<bool>, EvalError> {
     fn integral(v: &Value) -> Option<i64> {
         match v {
             Value::Byte(n) => Some(i64::from(*n)),
@@ -178,7 +168,27 @@ fn numeric_items_equal(a: &Value, b: &Value) -> Option<bool> {
             _ => None,
         }
     }
-    Some(integral(a)? == integral(b)?)
+    match (a, b) {
+        (Value::Opt(Some(x)), Value::Opt(Some(y))) => numeric_items_equal(x, y, ctx),
+        (Value::Tuple(x), Value::Tuple(y)) if x.len() == 2 && y.len() == 2 => {
+            let first = numeric_items_equal(&x[0], &y[0], ctx)?;
+            let second = numeric_items_equal(&x[1], &y[1], ctx)?;
+            if first.is_none() && second.is_none() {
+                return Ok(None);
+            }
+            let side = |own: Option<bool>, l: &Value, r: &Value| match own {
+                Some(equal) => Ok(equal),
+                None => values_equal(l, r, ctx),
+            };
+            Ok(Some(
+                side(first, &x[0], &y[0])? && side(second, &x[1], &y[1])?,
+            ))
+        }
+        _ => Ok(match (integral(a), integral(b)) {
+            (Some(x), Some(y)) => Some(x == y),
+            _ => None,
+        }),
+    }
 }
 
 // SCollection(12).indexOf(26) -> Int
@@ -233,7 +243,7 @@ pub(super) fn index_of(
         // per iteration, charging its cost (e.g. EQ_Prim(3) for a
         // primitive element) inside the addSeqCost loop body.
         let equal = eq_with_cost(&item, &elem, cx.ctx, cx.cost)?;
-        if numeric_items_equal(&item, &elem).unwrap_or(equal) {
+        if numeric_items_equal(&item, &elem, cx.ctx)?.unwrap_or(equal) {
             result = i as i32;
             break;
         }
@@ -348,7 +358,11 @@ pub(super) fn starts_ends_with(
     };
     for (i, item) in b.iter().enumerate() {
         let x = &a[offset + i];
-        if !numeric_items_equal(x, item).map_or_else(|| values_equal(x, item, cx.ctx), Ok)? {
+        let equal = match numeric_items_equal(x, item, cx.ctx)? {
+            Some(equal) => equal,
+            None => values_equal(x, item, cx.ctx)?,
+        };
+        if !equal {
             return Ok(Value::Bool(false));
         }
     }
@@ -625,6 +639,7 @@ pub(super) fn flat_map(
                         .iter()
                         .map(|part| collection_len(part, cx.ctx))
                         .sum();
+                    crate::evaluator::helpers::check_array_length(total)?;
                     let units = Value::CollGeneric(
                         vec![Value::Unit; total].into(),
                         Box::new(SigmaType::SUnit),

@@ -107,18 +107,44 @@ impl<T: std::fmt::Debug> std::fmt::Debug for PrimColl<T> {
 /// their storage, so a small tree can hold a value far larger than itself.
 pub(crate) const DEBUG_ITEMS: usize = 32;
 
-/// `items` as a list, cut after [`DEBUG_ITEMS`] with the total length.
+/// Items printed in all by one `Debug` rendering, through every level of
+/// nesting.
+pub(crate) const DEBUG_TOTAL_ITEMS: usize = 256;
+
+thread_local! {
+    /// Items the rendering in progress may still print; `None` outside one.
+    static DEBUG_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// `items` as a list, cut after [`DEBUG_ITEMS`] (or where the rendering's
+/// total runs out) with the collection's length.
 pub(crate) fn fmt_bounded<T: std::fmt::Debug>(
     items: &[T],
     f: &mut std::fmt::Formatter<'_>,
 ) -> std::fmt::Result {
-    if items.len() <= DEBUG_ITEMS {
-        return f.debug_list().entries(items).finish();
+    let outermost = DEBUG_BUDGET.with(|b| b.get().is_none());
+    if outermost {
+        DEBUG_BUDGET.with(|b| b.set(Some(DEBUG_TOTAL_ITEMS)));
     }
     let mut list = f.debug_list();
-    list.entries(&items[..DEBUG_ITEMS]);
-    list.entry(&format_args!("... {} items", items.len()));
-    list.finish()
+    let mut printed = 0usize;
+    for item in items.iter().take(DEBUG_ITEMS) {
+        let left = DEBUG_BUDGET.with(|b| b.get().unwrap_or(0));
+        if left == 0 {
+            break;
+        }
+        DEBUG_BUDGET.with(|b| b.set(Some(left - 1)));
+        list.entry(item);
+        printed += 1;
+    }
+    if printed < items.len() {
+        list.entry(&format_args!("... {} items", items.len()));
+    }
+    let result = list.finish();
+    if outermost {
+        DEBUG_BUDGET.with(|b| b.set(None));
+    }
+    result
 }
 
 impl<T> From<Vec<T>> for PrimColl<T> {
@@ -228,5 +254,30 @@ mod tests {
         let text = format!("{:?}", PrimColl::new((0..1000i32).collect::<Vec<_>>()));
         assert!(text.ends_with("... 1000 items]"), "{text}");
         assert!(text.len() < 400, "{}", text.len());
+    }
+
+    #[test]
+    fn debug_output_is_bounded_through_nesting() {
+        // 40 collections of 40 collections of 40 items: 64,000 leaves.
+        let leaf = PrimColl::new((0..40i32).collect::<Vec<_>>());
+        let middle: Vec<PrimColl<i32>> = vec![leaf; 40];
+        let outer: Vec<Vec<PrimColl<i32>>> = vec![middle; 40];
+        struct Nested<'a>(&'a [Vec<PrimColl<i32>>]);
+        impl std::fmt::Debug for Nested<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                struct Inner<'a>(&'a [PrimColl<i32>]);
+                impl std::fmt::Debug for Inner<'_> {
+                    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        fmt_bounded(self.0, f)
+                    }
+                }
+                let rows: Vec<Inner<'_>> = self.0.iter().map(|row| Inner(row)).collect();
+                fmt_bounded(&rows, f)
+            }
+        }
+        let text = format!("{:?}", Nested(&outer));
+        assert!(text.len() < 8 * DEBUG_TOTAL_ITEMS + 2_000, "{}", text.len());
+        // The budget is released when the rendering ends.
+        assert_eq!(format!("{:?}", PrimColl::new(vec![1u8, 2])), "[1, 2]");
     }
 }

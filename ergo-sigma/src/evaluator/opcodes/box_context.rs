@@ -134,6 +134,9 @@ pub(in crate::evaluator) fn read_register_option(
     let materialized = &b.lazy_vals.registers_materialized[usize::from(ctx.is_v3_ergo_tree())];
     if materialized.get().is_none() {
         for rv in b.registers.iter().flatten() {
+            // Each register is wrapped with its type's runtime form, so one
+            // whose type has none fails the read of any register.
+            crate::evaluator::helpers::check_rtype(&rv.tpe)?;
             sigma_to_value_versioned(&rv.tpe, &rv.value, ctx)?;
         }
         let _ = materialized.set(());
