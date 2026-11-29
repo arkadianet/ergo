@@ -248,23 +248,48 @@ fn eval_op(
         (0x91, Payload::Two(left, right)) => opcodes::comparison::eval_gt(left, right, &mut cx),
 
         // Neq (!=)
-        (0x94, Payload::Two(left, right)) => opcodes::comparison::eval_neq(left, right, &mut cx),
+        (0x94, Payload::Two(left, right)) => {
+            if is_any_typed_tuple_item(left, cx.constants)
+                || is_any_typed_tuple_item(right, cx.constants)
+            {
+                return Err(any_typed_operand());
+            }
+            opcodes::comparison::eval_neq(left, right, &mut cx)
+        }
 
-        // Minus (-)
-        (0x99, Payload::Two(left, right)) => opcodes::arithmetic::eval_minus(left, right, &mut cx),
+        // Minus (-). The arithmetic nodes take their implementation from the
+        // left operand's static type (`ArithOp.tpe`), so only an `Any` there
+        // fails.
+        (0x99, Payload::Two(left, right)) => {
+            if has_no_numeric_implementation(left, cx.constants) {
+                return Err(any_typed_operand());
+            }
+            opcodes::arithmetic::eval_minus(left, right, &mut cx)
+        }
 
         // Multiply (*)
         (0x9C, Payload::Two(left, right)) => {
+            if has_no_numeric_implementation(left, cx.constants) {
+                return Err(any_typed_operand());
+            }
             opcodes::arithmetic::eval_multiply(left, right, &mut cx)
         }
 
         // Division (/)
         (0x9D, Payload::Two(left, right)) => {
+            if has_no_numeric_implementation(left, cx.constants) {
+                return Err(any_typed_operand());
+            }
             opcodes::arithmetic::eval_division(left, right, &mut cx)
         }
 
         // Modulo (%)
-        (0x9E, Payload::Two(left, right)) => opcodes::arithmetic::eval_modulo(left, right, &mut cx),
+        (0x9E, Payload::Two(left, right)) => {
+            if has_no_numeric_implementation(left, cx.constants) {
+                return Err(any_typed_operand());
+            }
+            opcodes::arithmetic::eval_modulo(left, right, &mut cx)
+        }
 
         // Upcast — numeric type widening.
         (0x7E, Payload::NumericCast { input, tpe }) => {
@@ -380,9 +405,19 @@ fn eval_op(
                 type_id,
                 method_id,
                 obj,
+                type_args,
                 ..
             },
-        ) => opcodes::property_call::eval_property_call(*type_id, *method_id, obj, &mut cx),
+        ) => {
+            let v = opcodes::property_call::eval_property_call(*type_id, *method_id, obj, &mut cx)?;
+            // `Global.none[T]` resolves its type argument's runtime type.
+            if (*type_id, *method_id) == (106, 10) {
+                for tpe in type_args {
+                    crate::evaluator::helpers::check_rtype(tpe)?;
+                }
+            }
+            Ok(v)
+        }
 
         // SelectField(input, field_idx) — 1-indexed tuple field access.
         (0x8C, Payload::SelectField { input, field_idx }) => {
@@ -393,7 +428,12 @@ fn eval_op(
         (0x92, Payload::Two(left, right)) => opcodes::comparison::eval_ge(left, right, &mut cx),
 
         // Plus (+)
-        (0x9A, Payload::Two(left, right)) => opcodes::arithmetic::eval_plus(left, right, &mut cx),
+        (0x9A, Payload::Two(left, right)) => {
+            if has_no_numeric_implementation(left, cx.constants) {
+                return Err(any_typed_operand());
+            }
+            opcodes::arithmetic::eval_plus(left, right, &mut cx)
+        }
 
         // BoolToSigmaProp — pre-JIT pass-through for double-wrapped SigmaProp.
         (0xD1, Payload::One(inner)) => opcodes::boolean::eval_bool_to_sigma_prop(inner, &mut cx),
@@ -416,7 +456,14 @@ fn eval_op(
         }
 
         // EQ (==)
-        (0x93, Payload::Two(left, right)) => opcodes::comparison::eval_eq(left, right, &mut cx),
+        (0x93, Payload::Two(left, right)) => {
+            if is_any_typed_tuple_item(left, cx.constants)
+                || is_any_typed_tuple_item(right, cx.constants)
+            {
+                return Err(any_typed_operand());
+            }
+            opcodes::comparison::eval_eq(left, right, &mut cx)
+        }
 
         // AND (&&) — boolean reducer over Coll[Boolean] (not sigma)
         (0x96, Payload::One(inner)) => opcodes::boolean::eval_and_collection(inner, &mut cx),
@@ -465,9 +512,15 @@ fn eval_op(
         }
 
         // ConcreteCollection evaluation
+        // A literal builds its value at an abstract element type, so a
+        // primitive collection it makes is not the reference's specialised
+        // one (`PrimColl::generic`).
         (_, Payload::ConcreteCollection { elem_type, items }) if node.opcode == 0x83 => {
             add_cost(cost, 0x83)?;
-            match elem_type {
+            // The node resolves its item type's runtime type before it builds
+            // anything, an empty collection included.
+            crate::evaluator::helpers::check_rtype(elem_type)?;
+            (|| match elem_type {
                 SigmaType::SBoolean => {
                     let mut bools = Vec::with_capacity(items.len());
                     for item in items {
@@ -481,7 +534,7 @@ fn eval_op(
                             }
                         }
                     }
-                    Ok(Value::CollBool(bools))
+                    Ok(Value::CollBool(bools.into()))
                 }
                 SigmaType::SSigmaProp => {
                     let mut props = Vec::with_capacity(items.len());
@@ -511,7 +564,7 @@ fn eval_op(
                             }
                         }
                     }
-                    Ok(Value::CollBytes(bytes))
+                    Ok(Value::CollBytes(bytes.into()))
                 }
                 SigmaType::SShort => {
                     let mut shorts = Vec::with_capacity(items.len());
@@ -526,7 +579,7 @@ fn eval_op(
                             }
                         }
                     }
-                    Ok(Value::CollShort(shorts))
+                    Ok(Value::CollShort(shorts.into()))
                 }
                 SigmaType::SInt => {
                     let mut ints = Vec::with_capacity(items.len());
@@ -541,7 +594,7 @@ fn eval_op(
                             }
                         }
                     }
-                    Ok(Value::CollInt(ints))
+                    Ok(Value::CollInt(ints.into()))
                 }
                 SigmaType::SLong => {
                     let mut longs = Vec::with_capacity(items.len());
@@ -556,7 +609,7 @@ fn eval_op(
                             }
                         }
                     }
-                    Ok(Value::CollLong(longs))
+                    Ok(Value::CollLong(longs.into()))
                 }
                 SigmaType::SBox => {
                     let mut boxes = Vec::with_capacity(items.len());
@@ -600,7 +653,8 @@ fn eval_op(
                     }
                     Ok(Value::CollGeneric(vals.into(), Box::new(elem_type.clone())))
                 }
-            }
+            })()
+            .map(Value::into_generic_array)
         }
 
         // ProveDlog(group_element) — create sigma proposition from point.
@@ -615,10 +669,20 @@ fn eval_op(
         (0xEE, Payload::One(inner)) => opcodes::sigma::eval_decode_point(inner, &mut cx),
 
         // Min
-        (0xA1, Payload::Two(left, right)) => opcodes::arithmetic::eval_min(left, right, &mut cx),
+        (0xA1, Payload::Two(left, right)) => {
+            if has_no_numeric_implementation(left, cx.constants) {
+                return Err(any_typed_operand());
+            }
+            opcodes::arithmetic::eval_min(left, right, &mut cx)
+        }
 
         // Max
-        (0xA2, Payload::Two(left, right)) => opcodes::arithmetic::eval_max(left, right, &mut cx),
+        (0xA2, Payload::Two(left, right)) => {
+            if has_no_numeric_implementation(left, cx.constants) {
+                return Err(any_typed_operand());
+            }
+            opcodes::arithmetic::eval_max(left, right, &mut cx)
+        }
 
         // Negation (unary minus)
         (0xF0, Payload::One(inner)) => opcodes::arithmetic::eval_negation(inner, &mut cx),
@@ -700,6 +764,7 @@ fn eval_op(
                 crate::evaluator::static_types::node_type(mapper_expr)
             {
                 check_rtype(&t_range)?;
+                opcodes::method_call::check_map_result_class(&t_range, &v, cx.ctx)?;
             }
             Ok(v)
         }
@@ -759,7 +824,7 @@ fn eval_op(
         // `Payload::BoolCollection`, so the arm only has to wire the
         // Vec<bool> to Value::CollBool and charge 20 + 5·n.
         (0x85, Payload::BoolCollection { bits }) => {
-            opcodes::constants::eval_bool_collection(bits, cost)
+            opcodes::constants::eval_bool_collection(bits, cost).map(Value::into_generic_array)
         }
 
         // Reject-only arms inherit Value.eval and throw without charging.
@@ -781,6 +846,8 @@ fn eval_op(
         (0xE9, _) => opcodes::errors::eval_mod_q_e9(),
         (0xF1, _) => opcodes::errors::eval_bit_inversion(),
 
+        // A tagged variable has no evaluation: the reference throws on it.
+        (0x71, _) => Err(EvalError::NotExecutable(0x71, "TaggedVariable")),
         _ => Err(EvalError::UnsupportedOpcode(node.opcode)),
     }
 }

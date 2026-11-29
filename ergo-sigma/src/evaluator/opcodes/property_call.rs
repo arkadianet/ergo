@@ -27,6 +27,7 @@ use super::super::cost::{add_cost, add_method_cost, collection_len};
 use super::super::eval_ctx::EvalCtx;
 use super::super::helpers::{coll_elem_type, collection_to_values, resolve_box};
 use super::super::types::{BoxSource, EvalError, ReductionContext, Value, SECP256K1_GENERATOR};
+use crate::evaluator::PrimColl;
 
 /// No-argument method prices shared by charging sites and the L1 inventory.
 pub fn no_arg_cost_rows() -> Vec<((u8, u8), &'static str, CostKind)> {
@@ -504,6 +505,20 @@ pub(super) fn eval_no_arg_method(
     ctx: &ReductionContext<'_>,
     cost: &mut CostAccumulator,
 ) -> Result<Option<Value>, EvalError> {
+    // A tree holding a non-byte digest: `.digest` returns that collection,
+    // and every other property reads the tree's remaining fields.
+    let normalized;
+    let obj_val = match (type_id, obj_val) {
+        (100, Value::AvlTreeAnyDigest(t)) if method_id == 1 => {
+            add_method_cost(cost, COST_AVL_DIGEST)?;
+            return Ok(Some(t.1.clone()));
+        }
+        (100, Value::AvlTreeAnyDigest(t)) => {
+            normalized = Value::AvlTree(t.0.clone());
+            &normalized
+        }
+        (_, v) => v,
+    };
     match (type_id, method_id) {
         // Coll.size uses the SizeOf descriptor.
         (12, 1) => {
@@ -610,7 +625,7 @@ pub(super) fn eval_no_arg_method(
         // SContext(101).minerPubKey(10) -> Coll[Byte]         cost: 20
         (101, 10) => {
             add_method_cost(cost, COST_CONTEXT_MINER_PUB_KEY)?;
-            Ok(Some(Value::CollBytes(ctx.miner_pubkey.to_vec())))
+            Ok(Some(Value::CollBytes(ctx.miner_pubkey.to_vec().into())))
         }
         // SHeader(104) property methods 1-15                  cost: 10
         (104, mid @ 1..=15) => {
@@ -625,10 +640,10 @@ pub(super) fn eval_no_arg_method(
                 }
             };
             Ok(Some(match mid {
-                1 => Value::CollBytes(h.id.to_vec()),
+                1 => Value::CollBytes(h.id.to_vec().into()),
                 2 => Value::Byte(h.version as i8),
-                3 => Value::CollBytes(h.parent_id.to_vec()),
-                4 => Value::CollBytes(h.ad_proofs_root.to_vec()),
+                3 => Value::CollBytes(h.parent_id.to_vec().into()),
+                4 => Value::CollBytes(h.ad_proofs_root.to_vec().into()),
                 5 => {
                     // Scala CHeader.stateRoot =
                     // CAvlTree(AvlTreeData.avlTreeFromDigest(digest)):
@@ -645,11 +660,11 @@ pub(super) fn eval_no_arg_method(
                     };
                     Value::AvlTree(avl)
                 }
-                6 => Value::CollBytes(h.transactions_root.to_vec()),
+                6 => Value::CollBytes(h.transactions_root.to_vec().into()),
                 7 => Value::Long(h.timestamp as i64),
                 8 => Value::Long(h.n_bits as i64),
                 9 => Value::Int(h.height as i32),
-                10 => Value::CollBytes(h.extension_root.to_vec()),
+                10 => Value::CollBytes(h.extension_root.to_vec().into()),
                 // header.minerPk — canonicalize+validate the materialized GE
                 // (Scala returns a decoded EcPoint; a 0x00-lead encoding is the
                 // identity, an off-curve encoding errors), matching the GE
@@ -662,9 +677,9 @@ pub(super) fn eval_no_arg_method(
                 12 => {
                     Value::GroupElement(super::sigma::canonicalize_group_element(h.pow_onetime_pk)?)
                 }
-                13 => Value::CollBytes(h.pow_nonce.to_vec()),
+                13 => Value::CollBytes(h.pow_nonce.to_vec().into()),
                 14 => Value::BigInt(h.pow_distance.clone()),
-                15 => Value::CollBytes(h.votes.to_vec()),
+                15 => Value::CollBytes(h.votes.to_vec().into()),
                 _ => unreachable!(),
             }))
         }
@@ -710,7 +725,11 @@ pub(super) fn eval_no_arg_method(
         }
         (105, 2) => {
             add_method_cost(cost, COST_PRE_HEADER_PARENT_ID)?;
-            Ok(Some(Value::CollBytes(ctx.pre_header_parent_id.to_vec())))
+            // The node builds the pre-header's `parentId` and `votes` with
+            // `toColl`, at an abstract element type.
+            Ok(Some(Value::CollBytes(PrimColl::generic(
+                ctx.pre_header_parent_id.to_vec(),
+            ))))
         }
         (105, 3) => {
             add_method_cost(cost, COST_PRE_HEADER_TIMESTAMP)?;
@@ -730,9 +749,9 @@ pub(super) fn eval_no_arg_method(
         }
         (105, 7) => {
             add_method_cost(cost, COST_PRE_HEADER_VOTES)?;
-            Ok(Some(Value::CollBytes(
+            Ok(Some(Value::CollBytes(PrimColl::generic(
                 ctx.pre_header_votes.as_slice().to_vec(),
-            )))
+            ))))
         }
         // SGlobal(106).groupGenerator(1) -> GroupElement      cost: 10
         (106, 1) => {
@@ -767,27 +786,27 @@ pub(super) fn eval_no_arg_method(
         (99, 2) => {
             add_method_cost(cost, COST_BOX_PROPOSITION_BYTES)?;
             let b = resolve_box(obj_val, ctx)?;
-            Ok(Some(Value::CollBytes(b.script_bytes.clone())))
+            Ok(Some(Value::CollBytes(b.script_bytes.clone().into())))
         }
         // SBox(99).bytes(3) -> Coll[Byte] (retained)           cost: 12 (ExtractBytes)
         (99, 3) => {
             add_method_cost(cost, COST_BOX_BYTES)?;
             let b = resolve_box(obj_val, ctx)?;
-            Ok(Some(Value::CollBytes(b.raw_bytes.clone())))
+            Ok(Some(Value::CollBytes(b.raw_bytes.clone().into())))
         }
         // SBox(99).bytesWithoutRef(4) -> Coll[Byte] (canonical) cost: 12 (ExtractBytesWithNoRef)
         (99, 4) => {
             add_method_cost(cost, COST_BOX_BYTES_WITHOUT_REF)?;
             let b = resolve_box(obj_val, ctx)?;
             Ok(Some(Value::CollBytes(
-                super::box_context::box_candidate_bytes_canonical(b)?,
+                super::box_context::box_candidate_bytes_canonical(b)?.into(),
             )))
         }
         // SBox(99).id(5) -> Coll[Byte]                         cost: 12 (ExtractId)
         (99, 5) => {
             add_method_cost(cost, COST_BOX_ID)?;
             let b = resolve_box(obj_val, ctx)?;
-            Ok(Some(Value::CollBytes(b.id.to_vec())))
+            Ok(Some(Value::CollBytes(b.id.to_vec().into())))
         }
         // SBox(99).creationInfo(6) -> (Int, Coll[Byte])        cost: 16 (ExtractCreationInfo)
         // 34-byte ref = 32-byte txId ++ 2-byte big-endian output index.
@@ -797,9 +816,10 @@ pub(super) fn eval_no_arg_method(
             let mut ref_bytes = Vec::with_capacity(34);
             ref_bytes.extend_from_slice(&b.transaction_id);
             ref_bytes.extend_from_slice(&b.output_index.to_be_bytes());
+            // Built through the tuple, at an abstract element type.
             Ok(Some(Value::Tuple(vec![
                 Value::Int(b.creation_height as i32),
-                Value::CollBytes(ref_bytes),
+                Value::CollBytes(PrimColl::generic(ref_bytes)),
             ])))
         }
         // SBox(99).tokens(8) -> Coll[(Coll[Byte], Long)]      cost: 15
@@ -812,7 +832,7 @@ pub(super) fn eval_no_arg_method(
         (100, 1) => {
             add_method_cost(cost, COST_AVL_DIGEST)?;
             match obj_val {
-                Value::AvlTree(avl) => Ok(Some(Value::CollBytes(avl.digest.clone()))),
+                Value::AvlTree(avl) => Ok(Some(Value::CollBytes(avl.digest.clone().into()))),
                 other => Err(EvalError::TypeError {
                     expected: "AvlTree for digest",
                     got: format!("{other:?}"),
@@ -907,14 +927,17 @@ pub(super) fn eval_no_arg_method(
                 delta.value(),
                 cost.total().value(),
             );
-            Ok(Some(Value::CollInt((0..len as i32).collect())))
+            // `indices` builds its result in the specialised class.
+            Ok(Some(Value::CollInt(
+                crate::evaluator::types::PrimColl::specialised((0..len as i32).collect()),
+            )))
         }
         // SGroupElement(7).getEncoded(2) -> Coll[Byte]
         // Scala SGroupElement.GetEncodedMethod.costKind = FixedCost(JitCost(250)).
         (7, 2) => {
             add_method_cost(cost, COST_GROUP_ELEMENT_GET_ENCODED)?;
             match obj_val {
-                Value::GroupElement(bytes) => Ok(Some(Value::CollBytes(bytes.to_vec()))),
+                Value::GroupElement(bytes) => Ok(Some(Value::CollBytes(bytes.to_vec().into()))),
                 _ => Err(EvalError::TypeError {
                     expected: "GroupElement",
                     got: format!("{obj_val:?}"),
@@ -965,9 +988,19 @@ pub(super) fn eval_no_arg_method(
             add_method_cost(cost, COST_NUMERIC_TO_BYTES_TO_BITS)?;
             let bytes = numeric_big_endian_bytes(obj_val)?;
             Ok(Some(if method_id == 6 {
-                Value::CollBytes(bytes)
+                // The fixed-width numerics' `toBytes` builds a collection at an
+                // abstract element type; the big integers' is specialised.
+                let fixed_width = matches!(
+                    obj_val,
+                    Value::Byte(_) | Value::Short(_) | Value::Int(_) | Value::Long(_)
+                );
+                Value::CollBytes(if fixed_width {
+                    PrimColl::generic(bytes)
+                } else {
+                    bytes.into()
+                })
             } else {
-                Value::CollBool(bits_msb_first(&bytes))
+                Value::CollBool(bits_msb_first(&bytes).into())
             }))
         }
         // SNumericTypeMethods.bitwiseInverse(8) for Byte(2)/Short(3)/Int(4)/

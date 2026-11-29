@@ -36,6 +36,15 @@ pub(in crate::evaluator) fn eval_const_placeholder(
     if idx >= constants.len() {
         return Err(EvalError::ConstantOutOfBounds(index));
     }
+    // `ConstantPlaceholder.eval` runs `Value.checkType` on the constant, and
+    // `isValueOfType` has no case for a tuple of other than two items
+    // ("Unsupported tuple type"), so such a segregated constant cannot be
+    // read through a placeholder.
+    if matches!(&constants[idx].0, SigmaType::STuple(items) if items.len() != 2) {
+        return Err(EvalError::RuntimeException(
+            "segregated tuple constant of other than two items",
+        ));
+    }
     sigma_to_value(&constants[idx].0, &constants[idx].1).and_then(reject_sstring)
 }
 

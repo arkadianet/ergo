@@ -75,6 +75,10 @@ pub(super) fn get_reg(
     let idx_val = cx.eval_expr(&args[0])?;
     let idx = match idx_val {
         Value::Int(i) => i,
+        // The method is reached by reflection, which widens a narrower
+        // primitive argument to the declared `Int`.
+        Value::Byte(i) => i32::from(i),
+        Value::Short(i) => i32::from(i),
         other => {
             return Err(EvalError::TypeError {
                 expected: "Int register index for SBox.getReg",

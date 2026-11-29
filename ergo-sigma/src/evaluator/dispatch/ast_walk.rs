@@ -411,7 +411,7 @@ fn deserialize_value_bytes<'a>(
         // do not apply evaluator Header/Option version gates to a failed cast.
         let materialized = crate::evaluator::helpers::sigma_to_value(tpe, value)?;
         let bytes = match materialized {
-            crate::evaluator::Value::CollBytes(bytes) => Some(bytes),
+            crate::evaluator::Value::CollBytes(bytes) => Some(bytes.into_vec()),
             _ => None,
         };
         // A concurrent evaluation may have won initialization; both compute

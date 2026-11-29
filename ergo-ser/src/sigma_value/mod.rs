@@ -32,6 +32,7 @@ use bigint::{
     read_bigint_value, read_unsigned_bigint_value, write_bigint_value, write_unsigned_bigint_value,
 };
 use boxed::read_opaque_box;
+pub use coll::{has_runtime_type, is_zero_width};
 use coll::{read_coll, read_option, write_coll, write_option};
 use sigma_boolean::read_sigma_boolean_at_depth;
 

@@ -38,7 +38,7 @@
 use ergo_ser::opcode::Expr;
 use num_traits::{Signed, Zero};
 
-use super::super::cost::{add_arith_cost, add_cost, add_cost_per_item, is_empty_collection};
+use super::super::cost::{add_arith_cost, add_cost, add_cost_per_item};
 use super::super::eval_ctx::EvalCtx;
 use super::super::types::{EvalError, Value};
 use super::cast::apply_pre_v3_auto_upcast;
@@ -80,7 +80,7 @@ pub(in crate::evaluator) fn eval_minus(
 ) -> Result<Value, EvalError> {
     let l = cx.eval_expr(left)?;
     let r = cx.eval_expr(right)?;
-    let (l, r) = apply_pre_v3_auto_upcast(l, r, cx)?;
+    let (l, r) = apply_pre_v3_auto_upcast(left, right, l, r, cx)?;
     add_arith_cost(cx.cost, 0x99, matches!(&l, Value::BigInt(_)))?;
     match (l, r) {
         (Value::Byte(a), Value::Byte(b)) => a
@@ -134,7 +134,7 @@ pub(in crate::evaluator) fn eval_plus(
 ) -> Result<Value, EvalError> {
     let l = cx.eval_expr(left)?;
     let r = cx.eval_expr(right)?;
-    let (l, r) = apply_pre_v3_auto_upcast(l, r, cx)?;
+    let (l, r) = apply_pre_v3_auto_upcast(left, right, l, r, cx)?;
     add_arith_cost(cx.cost, 0x9A, matches!(&l, Value::BigInt(_)))?;
     match (l, r) {
         (Value::Byte(a), Value::Byte(b)) => a
@@ -188,7 +188,7 @@ pub(in crate::evaluator) fn eval_multiply(
 ) -> Result<Value, EvalError> {
     let l = cx.eval_expr(left)?;
     let r = cx.eval_expr(right)?;
-    let (l, r) = apply_pre_v3_auto_upcast(l, r, cx)?;
+    let (l, r) = apply_pre_v3_auto_upcast(left, right, l, r, cx)?;
     add_arith_cost(cx.cost, 0x9C, matches!(&l, Value::BigInt(_)))?;
     match (l, r) {
         (Value::Byte(a), Value::Byte(b)) => a
@@ -242,7 +242,7 @@ pub(in crate::evaluator) fn eval_division(
 ) -> Result<Value, EvalError> {
     let l = cx.eval_expr(left)?;
     let r = cx.eval_expr(right)?;
-    let (l, r) = apply_pre_v3_auto_upcast(l, r, cx)?;
+    let (l, r) = apply_pre_v3_auto_upcast(left, right, l, r, cx)?;
     add_arith_cost(cx.cost, 0x9D, matches!(&l, Value::BigInt(_)))?;
     match (l, r) {
         // Zero divisor is a runtime arithmetic error (Scala/Java throw
@@ -305,7 +305,7 @@ pub(in crate::evaluator) fn eval_modulo(
 ) -> Result<Value, EvalError> {
     let l = cx.eval_expr(left)?;
     let r = cx.eval_expr(right)?;
-    let (l, r) = apply_pre_v3_auto_upcast(l, r, cx)?;
+    let (l, r) = apply_pre_v3_auto_upcast(left, right, l, r, cx)?;
     add_arith_cost(cx.cost, 0x9E, matches!(&l, Value::BigInt(_)))?;
     match (l, r) {
         // Zero divisor is a runtime arithmetic error (Scala/Java throw
@@ -373,7 +373,7 @@ pub(in crate::evaluator) fn eval_min(
 ) -> Result<Value, EvalError> {
     let l = cx.eval_expr(left)?;
     let r = cx.eval_expr(right)?;
-    let (l, r) = apply_pre_v3_auto_upcast(l, r, cx)?;
+    let (l, r) = apply_pre_v3_auto_upcast(left, right, l, r, cx)?;
     add_arith_cost(cx.cost, 0xA1, matches!(&l, Value::BigInt(_)))?;
     match (l, r) {
         (Value::Byte(a), Value::Byte(b)) => Ok(Value::Byte(a.min(b))),
@@ -397,7 +397,7 @@ pub(in crate::evaluator) fn eval_max(
 ) -> Result<Value, EvalError> {
     let l = cx.eval_expr(left)?;
     let r = cx.eval_expr(right)?;
-    let (l, r) = apply_pre_v3_auto_upcast(l, r, cx)?;
+    let (l, r) = apply_pre_v3_auto_upcast(left, right, l, r, cx)?;
     add_arith_cost(cx.cost, 0xA2, matches!(&l, Value::BigInt(_)))?;
     match (l, r) {
         (Value::Byte(a), Value::Byte(b)) => Ok(Value::Byte(a.max(b))),
@@ -426,6 +426,7 @@ pub(in crate::evaluator) fn eval_negation(
 ) -> Result<Value, EvalError> {
     add_cost(cx.cost, 0xF0)?;
     let val = cx.eval_expr(inner)?;
+    super::cast::check_numeric_operand_class(inner, &val, cx.ctx.is_v3_ergo_tree())?;
     match val {
         Value::Byte(n) => Ok(Value::Byte(n.wrapping_neg())),
         Value::Short(n) => Ok(Value::Short(n.wrapping_neg())),
@@ -470,16 +471,45 @@ pub(in crate::evaluator) fn eval_xor_of(
             };
             Ok(Value::Bool(result))
         }
-        // Both the JIT fold and the historical distinct-count rule give false
-        // for an empty collection, whose elements are never cast.
-        other if is_empty_collection(&other, cx.ctx) => {
-            add_cost_per_item(cx.cost, 0xFF, 0)?;
-            Ok(Value::Bool(false))
+        // Any other collection, including a non-pair tuple (a `Coll[Any]` at
+        // run time). The JIT fold unboxes every item to Boolean; the
+        // historical rule (`toArray.distinct.length == 2`) never casts.
+        other => {
+            let shown = format!("{other:?}");
+            let (_, items) = crate::evaluator::helpers::collection_to_values(other, cx.ctx)
+                .map_err(|_| EvalError::TypeError {
+                    expected: "Coll[Boolean] for XorOf",
+                    got: shown,
+                })?;
+            add_cost_per_item(cx.cost, 0xFF, items.len() as u32)?;
+            if (cx.ctx.activated_script_version as i8) >= 2 {
+                let mut res = false;
+                for item in &items {
+                    match item {
+                        Value::Bool(b) => res ^= *b,
+                        other => {
+                            return Err(EvalError::TypeError {
+                                expected: "Boolean collection item for XorOf",
+                                got: format!("{other:?}"),
+                            })
+                        }
+                    }
+                }
+                Ok(Value::Bool(res))
+            } else {
+                let mut distinct: Vec<&Value> = Vec::new();
+                for item in &items {
+                    if !distinct.contains(&item) {
+                        distinct.push(item);
+                        // A third distinct value settles the answer.
+                        if distinct.len() > 2 {
+                            break;
+                        }
+                    }
+                }
+                Ok(Value::Bool(distinct.len() == 2))
+            }
         }
-        other => Err(EvalError::TypeError {
-            expected: "Coll[Boolean] for XorOf",
-            got: format!("{other:?}"),
-        }),
     }
 }
 
@@ -490,7 +520,7 @@ pub(in crate::evaluator) fn eval_long_to_byte_array(
 ) -> Result<Value, EvalError> {
     add_cost(cx.cost, 0x7A)?;
     match cx.eval_expr(inner)? {
-        Value::Long(v) => Ok(Value::CollBytes(v.to_be_bytes().to_vec())),
+        Value::Long(v) => Ok(Value::CollBytes(v.to_be_bytes().to_vec().into())),
         other => Err(EvalError::TypeError {
             expected: "Long for LongToByteArray",
             got: format!("{other:?}"),

@@ -297,7 +297,7 @@ fn coll_update_many_value_and_bounds() {
             &[],
         )
         .unwrap(),
-        Value::CollInt(vec![10, 2, 30]),
+        Value::CollInt(vec![10, 2, 30].into()),
     );
     // duplicate index, last write wins (in order): [1,2].updateMany([0,0],[7,9]) -> [9,2]
     assert_eq!(
@@ -311,7 +311,7 @@ fn coll_update_many_value_and_bounds() {
             &[],
         )
         .unwrap(),
-        Value::CollInt(vec![9, 2]),
+        Value::CollInt(vec![9, 2].into()),
     );
     // out-of-range index throws: [1].updateMany([5],[0])
     assert!(matches!(
@@ -410,7 +410,7 @@ fn coll_update_many_rejects_mismatched_value_type() {
             &[],
         )
         .unwrap(),
-        Value::CollInt(vec![1, 2]),
+        Value::CollInt(vec![1, 2].into()),
     );
     // A NON-empty non-Int indexes collection IS rejected — but only once an
     // index is actually read and cast to Int. The lengths must match first

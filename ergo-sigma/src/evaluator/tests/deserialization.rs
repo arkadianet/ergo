@@ -111,7 +111,7 @@ fn evaluation_parsers_check_box_versions_inside_nested_constant_shapes() {
             template_writer.put_u32(body.len() as u32);
             template_writer.put_bytes(&body);
             let template = template_writer.result();
-            let substituted = subst_constants_versioned(&template, &[], &[], true, 3);
+            let substituted = subst_constants_versioned(&template, &[], &[], true, 3, None);
             assert_eq!(
                 substituted.is_ok(),
                 version == 3,
@@ -381,7 +381,7 @@ fn sbox_constant_preserves_txid_and_index_in_creation_info() {
             expected_ref.extend_from_slice(&index.to_be_bytes());
             assert_eq!(
                 items[1],
-                Value::CollBytes(expected_ref),
+                Value::CollBytes(expected_ref.into()),
                 "R3 ref must be the real txid ++ 2-byte big-endian index",
             );
         }
@@ -665,9 +665,12 @@ fn pre_header_votes_are_three_bytes_or_empty() {
     );
     let mut ctx = ReductionContext::minimal(500_000, 0);
     ctx.pre_header_votes = [1, 2, 3].into();
-    assert_eq!(run_eval_ctx(&votes, &ctx), Value::CollBytes(vec![1, 2, 3]));
+    assert_eq!(
+        run_eval_ctx(&votes, &ctx),
+        Value::CollBytes(vec![1, 2, 3].into())
+    );
     ctx.pre_header_votes = PreHeaderVotes::Empty;
-    assert_eq!(run_eval_ctx(&votes, &ctx), Value::CollBytes(vec![]));
+    assert_eq!(run_eval_ctx(&votes, &ctx), Value::CollBytes(vec![].into()));
 }
 
 #[test]
@@ -793,7 +796,7 @@ fn opcode_sheader_properties() {
     );
     assert_eq!(
         run_eval_ctx(&id_expr, &ctx),
-        Value::CollBytes(vec![0xAA; 32])
+        Value::CollBytes(vec![0xAA; 32].into())
     );
 
     // .version (method 2)
@@ -849,7 +852,7 @@ fn opcode_sheader_properties() {
     );
     assert_eq!(
         run_eval_ctx(&votes_expr, &ctx),
-        Value::CollBytes(vec![1, 2, 3])
+        Value::CollBytes(vec![1, 2, 3].into())
     );
 
     // .stateRoot (method 5): Scala CHeader.stateRoot wraps the digest

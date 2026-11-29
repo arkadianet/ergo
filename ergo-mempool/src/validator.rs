@@ -284,6 +284,7 @@ fn map_validation_error(err: ValidationError) -> ValidationErr {
         | E::OutputSumTooHigh
         | E::TooManyTokens { .. }
         | E::BoxTooLarge { .. }
+        | E::OutputRegisterNotSerializable { .. }
         | E::PropositionTooLarge { .. }
         | E::OutputFromFuture { .. }
         | E::OutputCreationHeightBelowInputs { .. }

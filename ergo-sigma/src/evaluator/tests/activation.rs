@@ -84,7 +84,7 @@ fn methodcall_v5_global_xor_still_dispatches_at_pre_eip50() {
     pre_eip50.activated_script_version = 2;
     assert_eq!(
         eval_to_value(&expr, &pre_eip50, &[]).unwrap(),
-        Value::CollBytes(vec![0xFF ^ 0xAA, 0x0F ^ 0x33]),
+        Value::CollBytes(vec![0xFF ^ 0xAA, 0x0F ^ 0x33].into()),
     );
 }
 

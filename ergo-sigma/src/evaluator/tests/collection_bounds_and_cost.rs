@@ -480,7 +480,7 @@ fn coll_short_filter_returns_kept_items() {
     let result = run_eval(&filter);
     assert_eq!(
         result,
-        Value::CollShort(vec![-2, -1, 0, 1, 2]),
+        Value::CollShort(vec![-2, -1, 0, 1, 2].into()),
         "Filter Coll[Short] _ => true must preserve all items and \
          carrier kind",
     );

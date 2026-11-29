@@ -40,6 +40,7 @@ pub(crate) fn subst_constants(
         new_values,
         is_v3_ergo_tree,
         if is_v3_ergo_tree { 3 } else { 2 },
+        None,
     )
 }
 
@@ -49,6 +50,7 @@ pub(crate) fn subst_constants_versioned(
     new_values: &[Value],
     is_v3_ergo_tree: bool,
     activated_script_version: u8,
+    ctx: Option<&crate::evaluator::ReductionContext<'_>>,
 ) -> Result<(Vec<u8>, usize), EvalError> {
     use ergo_primitives::reader::VlqReader;
     use ergo_primitives::writer::VlqWriter;
@@ -82,6 +84,9 @@ pub(crate) fn subst_constants_versioned(
     // position is substituted. Its tree-version failure is a hard error.
     // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/serialization/ErgoTreeSerializer.scala#L245-L291
     r.set_activated_script_version(Some(activated_script_version));
+    // The template's constants are read at the evaluated tree's version: a
+    // constant type introduced in v3 (UnsignedBigInt) has no reading below it.
+    r.set_ergo_tree_version(Some(if is_v3_ergo_tree { 3 } else { 0 }));
     let header = r.get_u8().map_err(parse_err)?;
     let has_size = header & 0x08 != 0;
     // `deserializeHeaderAndSize` runs `CheckHeaderSizeBit` (rule 1012) on the
@@ -165,10 +170,17 @@ pub(crate) fn subst_constants_versioned(
     for (i, (template_type, original_value)) in constants.iter().enumerate() {
         if backref[i] >= 0 {
             let new_value = &new_values[backref[i] as usize];
-            // No ReductionContext on the SubstConstants path: a context-backed
-            // box as a substituted constant stays unsupported (pre-existing
-            // residual; SGlobal.serialize handles the box case with `Some`).
-            let (new_type, sv) = value_to_typed_sigma(new_value, None)?;
+            // A box of the context is written by its bytes, as
+            // `SGlobal.serialize` writes it.
+            let (new_type, sv) = value_to_typed_sigma(new_value, ctx)?;
+            // A tuple of other than two items lifts as a `Coll[Any]` constant,
+            // which no template constant's tuple type equals.
+            let new_type = match new_value {
+                Value::Tuple(items) if crate::evaluator::helpers::tuple_is_runtime_coll(items) => {
+                    SigmaType::SColl(Box::new(SigmaType::SAny))
+                }
+                _ => new_type,
+            };
             // Scala `require(c.tpe == newConst.tpe)`: a substitution cannot
             // change the constant's type. Liftable values carry their exact
             // type (an Option, whose None would surface as `SOption(SAny)`,
@@ -239,6 +251,7 @@ fn check_liftable(
         | Value::GroupElement(_)
         | Value::SigmaProp(_)
         | Value::AvlTree(_)
+        | Value::AvlTreeAnyDigest(_)
         | Value::CollGeneric(..)
         | Value::CollLegacyPair(..)
         | Value::CollBool(_)
@@ -254,12 +267,9 @@ fn check_liftable(
         Value::Header(_) | Value::PreHeader | Value::UnsignedBigInt(_) => is_v3_ergo_tree,
         Value::Str(_) => !is_v3_ergo_tree,
         Value::SelfBox | Value::BoxRef { .. } | Value::InlineBox(_) => is_jit_activated,
-        Value::Unit
-        | Value::Tuple(_)
-        | Value::Opt(_)
-        | Value::Global
-        | Value::Context
-        | Value::Func { .. } => false,
+        // A tuple of other than two items is a `Coll[Any]` and lifts as one.
+        Value::Tuple(items) => crate::evaluator::helpers::tuple_is_runtime_coll(items),
+        Value::Unit | Value::Opt(_) | Value::Global | Value::Context | Value::Func { .. } => false,
     };
     if liftable {
         Ok(())

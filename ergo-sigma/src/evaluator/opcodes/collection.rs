@@ -60,6 +60,10 @@ pub(in crate::evaluator) fn eval_size_of(
         // fallback, etc.). A real `Value::Tuple` is not a collection
         // and falls through to the type-error arm.
         Value::CollGeneric(v, _) | Value::CollLegacyPair(v, _, _) => Ok(Value::Int(v.len() as i32)),
+        // A non-pair tuple is a `Coll[Any]` at run time.
+        Value::Tuple(v) if crate::evaluator::helpers::tuple_is_runtime_coll(&v) => {
+            Ok(Value::Int(v.len() as i32))
+        }
         _ => Err(EvalError::TypeError {
             expected: "Collection",
             got: format!("{val:?}"),
@@ -102,6 +106,14 @@ pub(in crate::evaluator) fn eval_by_index(
     // pre-v3 eager default all evaluate BEFORE the ByIndex fixed charge;
     // the element access / lazy default come after it.
     add_cost(cx.cost, 0xB2)?;
+    // `getOrElse` on a strict receiver unboxes the default to its element
+    // class: always before v3, and only on the out-of-range path after.
+    let strict = super::super::helpers::strict_class(&coll);
+    if let (Some(class), Some(d)) = (strict, &eager_default) {
+        if !super::super::helpers::item_fits_strict(class, d) {
+            return Err(super::super::helpers::strict_class_mismatch(class, d));
+        }
+    }
     match coll {
         Value::BoxCollection(src) => {
             let len = match src {
@@ -115,7 +127,7 @@ pub(in crate::evaluator) fn eval_by_index(
                     index: idx,
                 })
             } else if let Some(d) = default {
-                take_default(d, &mut eager_default, cx)
+                take_default(d, &mut eager_default, strict, cx)
             } else {
                 Err(EvalError::TypeError {
                     expected: "valid box index",
@@ -127,11 +139,11 @@ pub(in crate::evaluator) fn eval_by_index(
             if idx < tokens.len() {
                 let (token_id, amount) = &tokens[idx];
                 Ok(Value::Tuple(vec![
-                    Value::CollBytes(token_id.to_vec()),
+                    Value::CollBytes(token_id.to_vec().into()),
                     Value::Long(*amount as i64),
                 ]))
             } else if let Some(d) = default {
-                take_default(d, &mut eager_default, cx)
+                take_default(d, &mut eager_default, strict, cx)
             } else {
                 Err(EvalError::TypeError {
                     expected: "valid token index",
@@ -145,7 +157,7 @@ pub(in crate::evaluator) fn eval_by_index(
                 // typed-carrier invariant pinned by the parity tests.
                 Ok(Value::Byte(bytes[idx] as i8))
             } else if let Some(d) = default {
-                take_default(d, &mut eager_default, cx)
+                take_default(d, &mut eager_default, strict, cx)
             } else {
                 Err(EvalError::TypeError {
                     expected: "valid byte index",
@@ -157,7 +169,7 @@ pub(in crate::evaluator) fn eval_by_index(
             if idx < ints.len() {
                 Ok(Value::Int(ints[idx]))
             } else if let Some(d) = default {
-                take_default(d, &mut eager_default, cx)
+                take_default(d, &mut eager_default, strict, cx)
             } else {
                 Err(EvalError::TypeError {
                     expected: "valid int index",
@@ -169,7 +181,7 @@ pub(in crate::evaluator) fn eval_by_index(
             if idx < longs.len() {
                 Ok(Value::Long(longs[idx]))
             } else if let Some(d) = default {
-                take_default(d, &mut eager_default, cx)
+                take_default(d, &mut eager_default, strict, cx)
             } else {
                 Err(EvalError::TypeError {
                     expected: "valid long index",
@@ -181,7 +193,7 @@ pub(in crate::evaluator) fn eval_by_index(
             if idx < shorts.len() {
                 Ok(Value::Short(shorts[idx]))
             } else if let Some(d) = default {
-                take_default(d, &mut eager_default, cx)
+                take_default(d, &mut eager_default, strict, cx)
             } else {
                 Err(EvalError::TypeError {
                     expected: "valid short index",
@@ -193,7 +205,7 @@ pub(in crate::evaluator) fn eval_by_index(
             if idx < props.len() {
                 Ok(Value::SigmaProp(props[idx].clone()))
             } else if let Some(d) = default {
-                take_default(d, &mut eager_default, cx)
+                take_default(d, &mut eager_default, strict, cx)
             } else {
                 Err(EvalError::TypeError {
                     expected: "valid sigmaprop index",
@@ -205,7 +217,7 @@ pub(in crate::evaluator) fn eval_by_index(
             if idx < bools.len() {
                 Ok(Value::Bool(bools[idx]))
             } else if let Some(d) = default {
-                take_default(d, &mut eager_default, cx)
+                take_default(d, &mut eager_default, strict, cx)
             } else {
                 Err(EvalError::TypeError {
                     expected: "valid bool index",
@@ -217,7 +229,7 @@ pub(in crate::evaluator) fn eval_by_index(
             if idx < items.len() {
                 Ok(items[idx].clone())
             } else if let Some(d) = default {
-                take_default(d, &mut eager_default, cx)
+                take_default(d, &mut eager_default, strict, cx)
             } else {
                 Err(EvalError::TypeError {
                     expected: "valid box index",
@@ -229,7 +241,7 @@ pub(in crate::evaluator) fn eval_by_index(
             if idx < headers.len() {
                 Ok(Value::Header(Box::new(headers[idx].clone())))
             } else if let Some(d) = default {
-                take_default(d, &mut eager_default, cx)
+                take_default(d, &mut eager_default, strict, cx)
             } else {
                 Err(EvalError::TypeError {
                     expected: "valid header index",
@@ -245,7 +257,21 @@ pub(in crate::evaluator) fn eval_by_index(
             if let Some(item) = items.item(idx) {
                 Ok(item)
             } else if let Some(d) = default {
-                take_default(d, &mut eager_default, cx)
+                take_default(d, &mut eager_default, strict, cx)
+            } else {
+                Err(EvalError::TypeError {
+                    expected: "valid collection index",
+                    got: format!("index {idx} in {} items", items.len()),
+                })
+            }
+        }
+        // A non-pair tuple is a `Coll[Any]` at run time and is indexed like
+        // any boxed-element collection.
+        Value::Tuple(ref items) if crate::evaluator::helpers::tuple_is_runtime_coll(items) => {
+            if let Some(item) = items.get(idx) {
+                Ok(item.clone())
+            } else if let Some(d) = default {
+                take_default(d, &mut eager_default, strict, cx)
             } else {
                 Err(EvalError::TypeError {
                     expected: "valid collection index",
@@ -265,6 +291,7 @@ pub(in crate::evaluator) fn eval_by_index(
 fn take_default(
     d: &Expr,
     eager: &mut Option<Value>,
+    strict: Option<super::super::helpers::StrictClass>,
     cx: &mut EvalCtx<'_>,
 ) -> Result<Value, EvalError> {
     match eager.take() {
@@ -273,6 +300,11 @@ fn take_default(
             let v = cx.eval_expr(d).and_then(reject_sstring)?;
             // Value.checkType(d, dV) (transformers.scala:268).
             crate::evaluator::static_types::check_node(d, &v, cx.ctx.is_v3_ergo_tree())?;
+            if let Some(class) = strict {
+                if !super::super::helpers::item_fits_strict(class, &v) {
+                    return Err(super::super::helpers::strict_class_mismatch(class, &v));
+                }
+            }
             Ok(v)
         }
     }
@@ -355,6 +387,8 @@ pub(in crate::evaluator) fn eval_filter(
     // `collection_to_values` consumes the carrier so the rebuild
     // step can re-tag the `CollGeneric` fallback with the right T.
     let elem_type = coll_elem_type(&coll).unwrap_or(SigmaType::SAny);
+    // Filter builds its result in the receiver's class.
+    let keep_class = super::super::helpers::receiver_class(&coll);
     let (coll_kind, items) = collection_to_values(coll, cx.ctx)?;
     match pred {
         Value::Func {
@@ -403,7 +437,7 @@ pub(in crate::evaluator) fn eval_filter(
                     }
                 }
             }
-            values_to_collection(coll_kind, result, elem_type)
+            values_to_collection(coll_kind, result, elem_type).map(|v| keep_class.apply(v))
         }
         _ => Err(EvalError::TypeError {
             expected: "Func for Filter",
@@ -567,7 +601,15 @@ pub(in crate::evaluator) fn map_values(
                     return Ok(Value::CollGeneric(items, elem_type));
                 }
             }
-            Ok(result)
+            // `map` builds its result at an abstract element type: a
+            // primitive result is not a specialised collection, and the pairs
+            // of a two-column receiver land in one array.
+            Ok(match result.into_generic_array() {
+                Value::CollGeneric(items, elem_type) if maps_pair_columns => {
+                    Value::CollGeneric(items.in_one_array(), elem_type)
+                }
+                other => other,
+            })
         }
         _ => Err(EvalError::TypeError {
             expected: "Func for MapCollection",
@@ -652,7 +694,13 @@ pub(in crate::evaluator) fn eval_append(
     let right = cx.eval_expr(right_expr)?;
     let total = collection_len(&left, cx.ctx) + collection_len(&right, cx.ctx);
     add_cost_per_item(cx.cost, 0xB3, total as u32)?;
-    append_values(left, right, cx)
+    // A non-empty receiver builds the result in its own class.
+    let class =
+        (collection_len(&left, cx.ctx) > 0).then(|| super::super::helpers::receiver_class(&left));
+    append_values(left, right, cx).map(|v| match &class {
+        Some(class) => class.apply(v),
+        None => v,
+    })
 }
 
 /// Append's single charge covers the recursive PairOfCols column appends.
@@ -683,6 +731,58 @@ fn append_values(left: Value, right: Value, cx: &EvalCtx<'_>) -> Result<Value, E
     let left_len = collection_len(&left, cx.ctx);
     if left_len > 0 {
         super::super::helpers::check_array_length(left_len + collection_len(&right, cx.ctx))?;
+    }
+    // A non-pair tuple is a `Coll[Any]` backed by an object array.
+    // `safeConcatArrays_v5` allocates the receiver's array class and
+    // `System.arraycopy`s both sides into it, which refuses to mix a primitive
+    // array with an object array; an empty receiver returns the argument.
+    let is_tuple = |v: &Value| matches!(v, Value::Tuple(items) if super::super::helpers::tuple_is_runtime_coll(items));
+    if is_tuple(&left) || is_tuple(&right) {
+        if left_len == 0 {
+            return Ok(right);
+        }
+        if super::super::helpers::tuple_array_class_mismatch(&left, &right)
+            || !(is_tuple(&left)
+                || matches!(&left, Value::CollGeneric(_, t) if **t == SigmaType::SAny))
+        {
+            return Err(EvalError::TypeError {
+                expected: "arrays of the same class for append",
+                got: format!("{left:?} ++ {right:?}"),
+            });
+        }
+        let (_, mut items) = collection_to_values(left, cx.ctx)?;
+        let (_, tail) = collection_to_values(right, cx.ctx)?;
+        items.extend(tail);
+        return Ok(Value::CollGeneric(items.into(), Box::new(SigmaType::SAny)));
+    }
+    // An empty receiver returns the argument as it is. One held as two
+    // columns unzips the argument first, which reads a non-empty argument's
+    // items as pairs.
+    if left_len == 0 {
+        use super::super::helpers::{coll_fits_strict, strict_class, StrictClass};
+        if strict_class(&left) == Some(StrictClass::Pair)
+            && collection_len(&right, cx.ctx) > 0
+            && !coll_fits_strict(StrictClass::Pair, &right, false)
+        {
+            return Err(EvalError::TypeError {
+                expected: "a collection of pairs for append",
+                got: format!("{right:?}"),
+            });
+        }
+        if !super::super::helpers::is_coll_value(&right) {
+            return Err(super::super::helpers::not_a_collection(&right));
+        }
+        return Ok(right);
+    }
+    // The receiver copies both sides into an array of its own class.
+    if left_len > 0 {
+        let right_empty = collection_len(&right, cx.ctx) == 0;
+        if !super::super::helpers::append_classes_fit(&left, &right, right_empty) {
+            return Err(EvalError::TypeError {
+                expected: "arrays of the same class for append",
+                got: format!("{left:?} ++ {right:?}"),
+            });
+        }
     }
     // Same-kind primitive carriers concatenate in place (no per-element
     // conversion); everything else takes the unpacking path.

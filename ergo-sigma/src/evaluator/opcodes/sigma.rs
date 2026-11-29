@@ -169,7 +169,7 @@ pub(in crate::evaluator) fn eval_calc_blake2b256(
     };
     add_cost_per_item(cx.cost, 0xCB, bytes.len() as u32)?;
     let hash = ergo_primitives::digest::blake2b256(&bytes);
-    Ok(Value::CollBytes(hash.as_bytes().to_vec()))
+    Ok(Value::CollBytes(hash.as_bytes().to_vec().into()))
 }
 
 // 0xCC CalcSha256 — the same runtime Array[Byte] requirement as blake2b256.
@@ -190,7 +190,7 @@ pub(in crate::evaluator) fn eval_calc_sha256(
     add_cost_per_item(cx.cost, 0xCC, bytes.len() as u32)?;
     use sha2::Digest;
     let hash = sha2::Sha256::digest(&bytes);
-    Ok(Value::CollBytes(hash.to_vec()))
+    Ok(Value::CollBytes(hash.to_vec().into()))
 }
 
 // 0x9F Exponentiate — `GroupElement ** BigInt` (EC scalar multiplication).
@@ -320,7 +320,45 @@ pub(in crate::evaluator) fn eval_xor(
             add_cost_per_item(cx.cost, 0x9B, n as u32)?;
             check_pre_jit_xor_lengths(a.len(), b.len(), cx)?;
             let out: Vec<u8> = a.iter().zip(b.iter()).map(|(x, y)| x ^ y).collect();
-            Ok(Value::CollBytes(out))
+            Ok(Value::CollBytes(out.into()))
+        }
+        // Any two collections are zipped; each pair of items the zip reaches
+        // is unboxed to Byte, and items past the shorter side are not read.
+        (l, r)
+            if crate::evaluator::helpers::is_coll_value(&l)
+                && crate::evaluator::helpers::is_coll_value(&r) =>
+        {
+            let (len_l, len_r) = (
+                super::super::cost::collection_len(&l, cx.ctx),
+                super::super::cost::collection_len(&r, cx.ctx),
+            );
+            let n = len_l.min(len_r);
+            add_cost_per_item(cx.cost, 0x9B, n as u32)?;
+            check_pre_jit_xor_lengths(len_l, len_r, cx)?;
+            // Only the items the zip reaches are unpacked.
+            let items = |v: Value| {
+                let v = crate::evaluator::helpers::fast_slice(&v, 0, n).unwrap_or(v);
+                match v {
+                    Value::Tuple(items) => Ok(items.iter().take(n).cloned().collect::<Vec<_>>()),
+                    other => {
+                        crate::evaluator::helpers::collection_to_values(other, cx.ctx).map(|c| c.1)
+                    }
+                }
+            };
+            let (a, b) = (items(l)?, items(r)?);
+            let mut out = Vec::with_capacity(n);
+            for pair in a.iter().zip(b.iter()) {
+                match pair {
+                    (Value::Byte(x), Value::Byte(y)) => out.push((x ^ y) as u8),
+                    (x, y) => {
+                        return Err(EvalError::TypeError {
+                            expected: "Byte items for Xor",
+                            got: format!("{x:?}, {y:?}"),
+                        })
+                    }
+                }
+            }
+            Ok(Value::CollBytes(out.into()))
         }
         (l, r) => Err(EvalError::TypeError {
             expected: "(Coll[Byte], Coll[Byte]) for Xor",
@@ -647,6 +685,7 @@ pub(in crate::evaluator) fn eval_subst_constants(
         &value_items,
         cx.ctx.is_v3_ergo_tree(),
         cx.ctx.activated_script_version,
+        Some(cx.ctx),
     )?;
     // Scala's ErgoTreeSerializer.substituteConstants returns nItems =
     // number of constants in the template ErgoTree. The evaluator
@@ -654,7 +693,7 @@ pub(in crate::evaluator) fn eval_subst_constants(
     add_cost_per_item(cx.cost, 0x74, n_template_constants as u32)?;
     // `Colls.fromArray(newBytes)` (MaxArrayLength).
     super::super::helpers::check_array_length(result.len())?;
-    Ok(Value::CollBytes(result))
+    Ok(Value::CollBytes(result.into()))
 }
 
 // Deserialize nodes remaining after substitution cannot be evaluated.
@@ -709,7 +748,11 @@ pub(in crate::evaluator) fn eval_sigma_prop_bytes(
                 &SigmaValue::SigmaProp(sb),
             )
             .map_err(|_| EvalError::UnsupportedOpcode(0xD0))?;
-            Ok(Value::CollBytes(w.result()))
+            let bytes = w.result();
+            // The result is built with `Colls.fromArray`, which refuses more
+            // than MaxArrayLength items.
+            crate::evaluator::helpers::check_array_length(bytes.len())?;
+            Ok(Value::CollBytes(bytes.into()))
         }
         _ => Err(EvalError::TypeError {
             expected: "SigmaProp for SigmaPropBytes",

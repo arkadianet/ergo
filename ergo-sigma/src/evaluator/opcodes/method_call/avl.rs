@@ -140,7 +140,7 @@ pub(super) fn get(obj_val: Value, args: &[Expr], cx: &mut EvalCtx<'_>) -> Result
     cx.cost.add(lookup_cost.compute(avl_cost_height(avl))?)?;
     match verifier {
         Some(mut bv) => match bv.lookup(&key) {
-            Ok(Some(v)) => Ok(Value::Opt(Some(Box::new(Value::CollBytes(v))))),
+            Ok(Some(v)) => Ok(Value::Opt(Some(Box::new(Value::CollBytes(v.into()))))),
             Ok(None) => Ok(Value::Opt(None)),
             Err(_) => Err(EvalError::TypeError {
                 expected: "valid AVL proof for get",
@@ -183,7 +183,7 @@ pub(super) fn get_many(
         Value::CollGeneric(items, _) | Value::CollLegacyPair(items, _, _) => items
             .into_iter()
             .map(|item| match item {
-                Value::CollBytes(k) => Ok(k),
+                Value::CollBytes(k) => Ok(k.into_vec()),
                 other => Err(EvalError::TypeError {
                     expected: "Coll[Byte] in keys",
                     got: format!("{other:?}"),
@@ -238,7 +238,7 @@ pub(super) fn get_many(
             None => Err(()),
         };
         match looked {
-            Ok(Some(v)) => results.push(Value::Opt(Some(Box::new(Value::CollBytes(v))))),
+            Ok(Some(v)) => results.push(Value::Opt(Some(Box::new(Value::CollBytes(v.into()))))),
             Ok(None) => results.push(Value::Opt(None)),
             Err(_) => {
                 return Err(EvalError::TypeError {
@@ -274,6 +274,9 @@ pub(super) fn update(
     }
     let avl = match &obj_val {
         Value::AvlTree(a) => a.clone(),
+        // The flag is checked before the digest is read; see
+        // `require_byte_digest`.
+        Value::AvlTreeAnyDigest(a) => a.0.clone(),
         other => {
             return Err(EvalError::TypeError {
                 expected: "AvlTree for update",
@@ -284,17 +287,15 @@ pub(super) fn update(
     // Args evaluated before the body (Scala evaluates a MethodCall's
     // args before the method runs), so the flag-deny path still pays
     // the entries+proof eval cost. Outcome/cost in eval_avl_mutate.
-    let entries = extract_avl_entries(cx.eval_expr(&args[0])?)?;
-    let proof = match cx.eval_expr(&args[1])? {
-        Value::CollBytes(p) => p,
-        other => {
-            return Err(EvalError::TypeError {
-                expected: "Coll[Byte] for AVL proof",
-                got: format!("{other:?}"),
-            })
-        }
-    };
-    eval_avl_mutate(&avl, entries, &proof, AvlMutOp::Update, cx)
+    let entries = avl_coll_arg(
+        cx.eval_expr(&args[0])?,
+        "Coll[(Coll[Byte], Coll[Byte])] AVL entries",
+    )?;
+    // Only the argument's class is checked here (the method is reached by
+    // reflection); its items are read when the verifier is built.
+    let proof = avl_coll_arg(cx.eval_expr(&args[1])?, "Coll[Byte] for AVL proof")?;
+    let any_digest = matches!(obj_val, Value::AvlTreeAnyDigest(_));
+    eval_avl_mutate(&avl, any_digest, entries, proof, AvlMutOp::Update, cx)
 }
 
 // SAvlTree(100).insert(12) -> Option[AvlTree]
@@ -311,6 +312,9 @@ pub(super) fn insert(
     }
     let avl = match &obj_val {
         Value::AvlTree(a) => a.clone(),
+        // The flag is checked before the digest is read; see
+        // `require_byte_digest`.
+        Value::AvlTreeAnyDigest(a) => a.0.clone(),
         other => {
             return Err(EvalError::TypeError {
                 expected: "AvlTree for insert",
@@ -321,17 +325,15 @@ pub(super) fn insert(
     // Args evaluated before the body (Scala order) so the flag-deny
     // path still pays the entries+proof eval cost. Outcome (incl. the
     // pre-v3 insert-failure throw) and cost in eval_avl_mutate.
-    let entries = extract_avl_entries(cx.eval_expr(&args[0])?)?;
-    let proof = match cx.eval_expr(&args[1])? {
-        Value::CollBytes(p) => p,
-        other => {
-            return Err(EvalError::TypeError {
-                expected: "Coll[Byte] for AVL proof",
-                got: format!("{other:?}"),
-            })
-        }
-    };
-    eval_avl_mutate(&avl, entries, &proof, AvlMutOp::Insert, cx)
+    let entries = avl_coll_arg(
+        cx.eval_expr(&args[0])?,
+        "Coll[(Coll[Byte], Coll[Byte])] AVL entries",
+    )?;
+    // Only the argument's class is checked here (the method is reached by
+    // reflection); its items are read when the verifier is built.
+    let proof = avl_coll_arg(cx.eval_expr(&args[1])?, "Coll[Byte] for AVL proof")?;
+    let any_digest = matches!(obj_val, Value::AvlTreeAnyDigest(_));
+    eval_avl_mutate(&avl, any_digest, entries, proof, AvlMutOp::Insert, cx)
 }
 
 // SAvlTree(100).insertOrUpdate(16) -> Option[AvlTree].
@@ -363,6 +365,9 @@ pub(super) fn insert_or_update(
     }
     let avl = match &obj_val {
         Value::AvlTree(a) => a.clone(),
+        // The flag is checked before the digest is read; see
+        // `require_byte_digest`.
+        Value::AvlTreeAnyDigest(a) => a.0.clone(),
         other => {
             return Err(EvalError::TypeError {
                 expected: "AvlTree for insertOrUpdate",
@@ -374,17 +379,22 @@ pub(super) fn insert_or_update(
     // path still pays the entries+proof eval cost. insertOrUpdate
     // charges BOTH flag costs and uses the Update cost kind for both
     // paths — handled in eval_avl_mutate.
-    let entries = extract_avl_entries(cx.eval_expr(&args[0])?)?;
-    let proof = match cx.eval_expr(&args[1])? {
-        Value::CollBytes(p) => p,
-        other => {
-            return Err(EvalError::TypeError {
-                expected: "Coll[Byte] for AVL proof",
-                got: format!("{other:?}"),
-            })
-        }
-    };
-    eval_avl_mutate(&avl, entries, &proof, AvlMutOp::InsertOrUpdate, cx)
+    let entries = avl_coll_arg(
+        cx.eval_expr(&args[0])?,
+        "Coll[(Coll[Byte], Coll[Byte])] AVL entries",
+    )?;
+    // Only the argument's class is checked here (the method is reached by
+    // reflection); its items are read when the verifier is built.
+    let proof = avl_coll_arg(cx.eval_expr(&args[1])?, "Coll[Byte] for AVL proof")?;
+    let any_digest = matches!(obj_val, Value::AvlTreeAnyDigest(_));
+    eval_avl_mutate(
+        &avl,
+        any_digest,
+        entries,
+        proof,
+        AvlMutOp::InsertOrUpdate,
+        cx,
+    )
 }
 
 // SAvlTree(100).remove(14) -> Option[AvlTree]
@@ -401,6 +411,9 @@ pub(super) fn remove(
     }
     let avl = match &obj_val {
         Value::AvlTree(a) => a.clone(),
+        // The flag is checked before the digest is read; see
+        // `require_byte_digest`.
+        Value::AvlTreeAnyDigest(a) => a.0.clone(),
         other => {
             return Err(EvalError::TypeError {
                 expected: "AvlTree for remove",
@@ -410,26 +423,25 @@ pub(super) fn remove(
     };
     // Args evaluated before the body (Scala order) so the flag-deny
     // path still pays the keys+proof eval cost.
-    let keys = extract_avl_keys(cx.eval_expr(&args[0])?)?;
-    let proof = match cx.eval_expr(&args[1])? {
-        Value::CollBytes(p) => p,
-        other => {
-            return Err(EvalError::TypeError {
-                expected: "Coll[Byte] for AVL proof",
-                got: format!("{other:?}"),
-            })
-        }
-    };
+    let keys = avl_coll_arg(cx.eval_expr(&args[0])?, "Coll[Coll[Byte]] AVL keys")?;
+    // Only the argument's class is checked here (the method is reached by
+    // reflection); its items are read when the verifier is built.
+    let proof = avl_coll_arg(cx.eval_expr(&args[1])?, "Coll[Byte] for AVL proof")?;
     cx.cost.add(JitCost::from_jit(15))?; // isRemoveAllowed
     if !avl.remove_allowed {
         return Ok(Value::Opt(None));
+    }
+    if matches!(obj_val, Value::AvlTreeAnyDigest(_)) {
+        return Err(require_byte_digest());
     }
     let create_cost = CostKind::PerItem {
         base: JitCost::from_jit(110),
         per_chunk: JitCost::from_jit(20),
         chunk_size: 64,
     };
-    cx.cost.add(create_cost.compute(proof.len() as u32)?)?;
+    cx.cost
+        .add(create_cost.compute(crate::evaluator::cost::collection_len(&proof, cx.ctx) as u32)?)?;
+    let proof = avl_proof_bytes(proof)?;
     let remove_cost = CostKind::PerItem {
         base: JitCost::from_jit(100),
         per_chunk: JitCost::from_jit(15),
@@ -441,10 +453,13 @@ pub(super) fn remove(
     // Scala remove_eval uses cfor (NOT forall): every key is charged
     // and attempted; per-op results are IGNORED — the outcome is
     // decided solely by the final bv.digest. Never throws.
-    for key in &keys {
+    let (_, keys) = crate::evaluator::helpers::collection_to_values(keys, cx.ctx)?;
+    for key in keys {
         cx.cost.add(remove_cost.compute(nitems)?)?;
+        // `operations(i).toArray` casts each key as the loop reaches it.
+        let key = avl_key_bytes(key)?;
         if let Some(bv) = bv_opt.as_mut() {
-            let _ = bv.remove(key);
+            let _ = bv.remove(&key);
         }
     }
     // remove uniquely charges digest_Info(15) UNCONDITIONALLY after
@@ -480,6 +495,7 @@ pub(super) fn update_digest(
     }
     let mut updated = match &obj_val {
         Value::AvlTree(a) => a.clone(),
+        Value::AvlTreeAnyDigest(a) => a.0.clone(),
         other => {
             return Err(EvalError::TypeError {
                 expected: "AvlTree for updateDigest",
@@ -487,18 +503,22 @@ pub(super) fn update_digest(
             })
         }
     };
-    let new_digest = match cx.eval_expr(&args[0])? {
-        Value::CollBytes(b) => b,
-        other => {
-            return Err(EvalError::TypeError {
-                expected: "Coll[Byte] for updateDigest",
-                got: format!("{other:?}"),
-            })
-        }
-    };
+    // Any collection is stored unread; only its class is checked, by the
+    // reflective call.
+    let new_digest = avl_coll_arg(cx.eval_expr(&args[0])?, "Coll[Byte] for updateDigest")?;
     cx.cost.add(JitCost::from_jit(COST_UPDATE_DIGEST))?; // updateDigest FixedCost
-    updated.digest = new_digest;
-    Ok(Value::AvlTree(updated))
+    match new_digest {
+        Value::CollBytes(b) => {
+            updated.digest = b.into_vec();
+            Ok(Value::AvlTree(updated))
+        }
+        // A tuple of other than two items is kept as the `Coll[Any]` it is.
+        Value::Tuple(items) => Ok(Value::AvlTreeAnyDigest(Box::new((
+            updated,
+            Value::CollGeneric(items.to_vec().into(), Box::new(SigmaType::SAny)),
+        )))),
+        other => Ok(Value::AvlTreeAnyDigest(Box::new((updated, other)))),
+    }
 }
 
 // SAvlTree(100).updateOperations(8): SFunc(SAvlTree, SByte) -> SAvlTree.
@@ -517,8 +537,9 @@ pub(super) fn update_operations(
             got: args.len(),
         });
     }
-    let mut updated = match &obj_val {
-        Value::AvlTree(a) => a.clone(),
+    let (mut updated, any_digest) = match &obj_val {
+        Value::AvlTree(a) => (a.clone(), None),
+        Value::AvlTreeAnyDigest(a) => (a.0.clone(), Some(a.1.clone())),
         other => {
             return Err(EvalError::TypeError {
                 expected: "AvlTree for updateOperations",
@@ -539,11 +560,11 @@ pub(super) fn update_operations(
     updated.insert_allowed = flags & 0x01 != 0;
     updated.update_allowed = flags & 0x02 != 0;
     updated.remove_allowed = flags & 0x04 != 0;
-    Ok(Value::AvlTree(updated))
+    Ok(match any_digest {
+        Some(digest) => Value::AvlTreeAnyDigest(Box::new((updated, digest))),
+        None => Value::AvlTree(updated),
+    })
 }
-
-/// Decoded `Coll[(Coll[Byte], Coll[Byte])]` AVL insert/update entries.
-type AvlEntries = Vec<(Vec<u8>, Vec<u8>)>;
 
 /// The three batch-mutating SAvlTree operations that take a
 /// `Coll[(Coll[Byte], Coll[Byte])]` of key/value entries.
@@ -554,64 +575,82 @@ enum AvlMutOp {
     InsertOrUpdate,
 }
 
-/// Extract `Coll[(Coll[Byte], Coll[Byte])]` entries from an evaluated value
-/// (the outer collection is the boxed-element `CollGeneric` carrier; each
-/// inner element is a real 2-tuple `Value::Tuple`).
-fn extract_avl_entries(v: Value) -> Result<AvlEntries, EvalError> {
+/// An AVL method argument: any collection, including a non-pair tuple. The
+/// reference reaches these methods by reflection, which checks only that the
+/// argument is a `Coll`; its items are cast where the method reads them.
+fn avl_coll_arg(v: Value, expected: &'static str) -> Result<Value, EvalError> {
+    let is_coll = crate::evaluator::helpers::fast_len(&v).is_some()
+        || matches!(
+            v,
+            Value::CollHeader(_) | Value::Tokens(_) | Value::BoxCollection(_)
+        );
+    if is_coll {
+        Ok(v)
+    } else {
+        Err(EvalError::TypeError {
+            expected,
+            got: format!("{v:?}"),
+        })
+    }
+}
+
+/// The verifier reads the tree's digest as bytes; a tree holding another
+/// collection there fails that cast.
+fn require_byte_digest() -> EvalError {
+    EvalError::TypeError {
+        expected: "Coll[Byte] AvlTree digest",
+        got: "a digest of another collection class".into(),
+    }
+}
+
+/// The proof's bytes, read when the verifier is built (`proof.toArray`).
+fn avl_proof_bytes(v: Value) -> Result<Vec<u8>, EvalError> {
     match v {
-        Value::CollGeneric(items, _) | Value::CollLegacyPair(items, _, _) => items
-            .into_iter()
-            .map(|item| match item {
-                Value::Tuple(pair) if pair.len() == 2 => {
-                    let mut it = pair.into_iter();
-                    let k = match it.next().unwrap() {
-                        Value::CollBytes(k) => k,
-                        other => {
-                            return Err(EvalError::TypeError {
-                                expected: "Coll[Byte] for AVL entry key",
-                                got: format!("{other:?}"),
-                            })
-                        }
-                    };
-                    let v = match it.next().unwrap() {
-                        Value::CollBytes(v) => v,
-                        other => {
-                            return Err(EvalError::TypeError {
-                                expected: "Coll[Byte] for AVL entry value",
-                                got: format!("{other:?}"),
-                            })
-                        }
-                    };
-                    Ok((k, v))
-                }
-                other => Err(EvalError::TypeError {
-                    expected: "(Coll[Byte], Coll[Byte]) AVL entry",
-                    got: format!("{other:?}"),
-                }),
-            })
-            .collect(),
+        Value::CollBytes(p) => Ok(p.into_vec()),
         other => Err(EvalError::TypeError {
-            expected: "Coll[(Coll[Byte], Coll[Byte])] AVL entries",
+            expected: "Coll[Byte] for AVL proof",
             got: format!("{other:?}"),
         }),
     }
 }
 
-/// Extract `Coll[Coll[Byte]]` keys from an evaluated value.
-fn extract_avl_keys(v: Value) -> Result<Vec<Vec<u8>>, EvalError> {
+fn avl_key_bytes(v: Value) -> Result<Vec<u8>, EvalError> {
     match v {
-        Value::CollGeneric(items, _) | Value::CollLegacyPair(items, _, _) => items
-            .into_iter()
-            .map(|item| match item {
-                Value::CollBytes(k) => Ok(k),
-                other => Err(EvalError::TypeError {
-                    expected: "Coll[Byte] in AVL keys",
-                    got: format!("{other:?}"),
-                }),
-            })
-            .collect(),
+        Value::CollBytes(k) => Ok(k.into_vec()),
         other => Err(EvalError::TypeError {
-            expected: "Coll[Coll[Byte]] AVL keys",
+            expected: "Coll[Byte] in AVL keys",
+            got: format!("{other:?}"),
+        }),
+    }
+}
+
+/// One `(key, value)` entry, destructured as the reference's loop reaches it.
+fn avl_entry(item: Value) -> Result<(Vec<u8>, Vec<u8>), EvalError> {
+    match item {
+        Value::Tuple(pair) if pair.len() == 2 => {
+            let mut it = pair.into_iter();
+            let k = match it.next().unwrap() {
+                Value::CollBytes(k) => k,
+                other => {
+                    return Err(EvalError::TypeError {
+                        expected: "Coll[Byte] for AVL entry key",
+                        got: format!("{other:?}"),
+                    })
+                }
+            };
+            let v = match it.next().unwrap() {
+                Value::CollBytes(v) => v,
+                other => {
+                    return Err(EvalError::TypeError {
+                        expected: "Coll[Byte] for AVL entry value",
+                        got: format!("{other:?}"),
+                    })
+                }
+            };
+            Ok((k.into_vec(), v.into_vec()))
+        }
+        other => Err(EvalError::TypeError {
+            expected: "(Coll[Byte], Coll[Byte]) AVL entry",
             got: format!("{other:?}"),
         }),
     }
@@ -639,8 +678,9 @@ fn extract_avl_keys(v: Value) -> Result<Vec<Vec<u8>>, EvalError> {
 /// forall-style short-circuit after the first failing entry.
 fn eval_avl_mutate(
     avl: &ergo_ser::sigma_value::AvlTreeData,
-    entries: AvlEntries,
-    proof: &[u8],
+    any_digest: bool,
+    entries: Value,
+    proof: Value,
     op: AvlMutOp,
     cx: &mut EvalCtx<'_>,
 ) -> Result<Value, EvalError> {
@@ -666,12 +706,17 @@ fn eval_avl_mutate(
             }
         }
     }
+    if any_digest {
+        return Err(require_byte_digest());
+    }
     let create_cost = CostKind::PerItem {
         base: JitCost::from_jit(110),
         per_chunk: JitCost::from_jit(20),
         chunk_size: 64,
     };
-    cx.cost.add(create_cost.compute(proof.len() as u32)?)?;
+    cx.cost
+        .add(create_cost.compute(crate::evaluator::cost::collection_len(&proof, cx.ctx) as u32)?)?;
+    let proof = avl_proof_bytes(proof)?;
     let op_cost = match op {
         AvlMutOp::Insert => CostKind::PerItem {
             base: JitCost::from_jit(40),
@@ -684,12 +729,17 @@ fn eval_avl_mutate(
             chunk_size: 1,
         },
     };
-    let mut bv_opt = try_make_avl_verifier(avl, proof)?;
+    let mut bv_opt = try_make_avl_verifier(avl, &proof)?;
     // nItems = max(treeHeight,1); treeHeight == the digest's height byte even
     // on a failed construction (rootNodeHeight is set before the proof parse).
     let nitems = avl_cost_height(avl).max(1);
     let mut all_ok = true;
-    for (key, value) in entries {
+    let (_, entries) = crate::evaluator::helpers::collection_to_values(entries, cx.ctx)?;
+    for entry in entries {
+        // `entries.forall { case (key, value) => ... }` destructures each
+        // item as the loop reaches it; items after the first failure are
+        // never read.
+        let (key, value) = avl_entry(entry)?;
         // Per-entry op cost charged before the validity check.
         cx.cost.add(op_cost.compute(nitems)?)?;
         let ok = match bv_opt.as_mut() {

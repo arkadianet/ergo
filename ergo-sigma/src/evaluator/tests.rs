@@ -511,7 +511,7 @@ fn run_patch_int(xs: Vec<i32>, from: i32, patch: Vec<i32>, replaced: i32) -> Vec
     match eval_to_value(&expr, &ReductionContext::minimal(500_000, 0), &[])
         .expect("Coll.patch must not throw for non-negative-throw inputs")
     {
-        Value::CollInt(c) => c,
+        Value::CollInt(c) => c.into_vec(),
         other => panic!("expected CollInt, got {other:?}"),
     }
 }
@@ -829,7 +829,7 @@ fn bytes_with_no_ref_for_register_block(register_bytes: Vec<u8>) -> Vec<u8> {
     let ctx = ctx_with_self_box(&b);
     let expr = op(0xC4, Payload::One(Box::new(op(0xA7, Payload::Zero))));
     match run_eval_ctx(&expr, &ctx) {
-        Value::CollBytes(v) => v,
+        Value::CollBytes(v) => v.into_vec(),
         other => panic!("expected CollBytes, got {other:?}"),
     }
 }
@@ -850,3 +850,4 @@ include!("tests/numeric_and_method_costs.rs");
 include!("tests/serialization.rs");
 include!("tests/flatmap_and_avl.rs");
 include!("tests/tree_validation_and_box_identity.rs");
+include!("tests/runtime_collections.rs");
