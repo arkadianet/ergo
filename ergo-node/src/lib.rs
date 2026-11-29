@@ -28,6 +28,7 @@ pub mod peer_details;
 pub mod peer_loop;
 pub mod realtime_indexer_bridge;
 pub mod realtime_mempool_bridge;
+pub mod revalidate;
 pub mod runtime_control;
 pub mod snapshot;
 

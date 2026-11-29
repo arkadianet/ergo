@@ -57,6 +57,22 @@ pub enum Command {
     Doctor { data_dir: PathBuf },
     /// Verify and report logical current-UTXO storage usage.
     UtxoStats { data_dir: PathBuf },
+    /// Validate a stopped node's stored blocks again with this binary; reads the extra index, writes no block.
+    Revalidate {
+        data_dir: PathBuf,
+        /// Network the data directory belongs to.
+        #[arg(long, default_value = "mainnet")]
+        network: String,
+        /// First height to check (default: the first block).
+        #[arg(long)]
+        from: Option<u32>,
+        /// Last height to check (default: the applied tip).
+        #[arg(long)]
+        to: Option<u32>,
+        /// Also apply the re-emission spending rules a mining node checks.
+        #[arg(long)]
+        check_reemission_rules: bool,
+    },
     /// Discover tracked wallet holdings from current UTXOs; no historical blocks required.
     WalletScanUtxo {
         data_dir: PathBuf,
