@@ -150,7 +150,7 @@ Read the [0.11 upgrade guide](CHANGELOG.md#upgrading-from-011) and [operating in
   [block policies](docs/miner-block-policy.md), and [private mining](docs/private-mining.md).
 - **Wallet CLI:** mnemonic generation/import, key derivation, addresses, and encrypted keystore export.
   Run `./ergo-wallet --help`; see [wallet usage](docs/overview.md#running) and [keystore export](docs/lithos.md#wallet-files).
-- **Offline recovery:** `doctor`, `utxo-stats`, `backup`, `verify-backup`, `restore`, and `wallet-scan-utxo`.
+- **Offline recovery:** `doctor`, `utxo-stats`, `revalidate`, `backup`, `verify-backup`, `restore`, and `wallet-scan-utxo`.
   Stop the node first and follow the [recovery guide](docs/operator-recovery.md).
 
 ## Status

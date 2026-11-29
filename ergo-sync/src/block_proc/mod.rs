@@ -16,7 +16,10 @@ use thiserror::Error;
 use crate::perf::BlockPerfCounters;
 
 mod digest;
+mod revalidate;
 mod utxo;
+
+pub use revalidate::{revalidate_block, RevalidatedBlock, RevalidationInputs};
 
 use digest::process_block_digest;
 use utxo::process_block_utxo;
