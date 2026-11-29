@@ -31,11 +31,11 @@ const FIXTURE_PATH: &str = concat!(
 fn openapi_v1_matches_snapshot() {
     let actual = v1_openapi_yaml();
 
-    // utoipa 5 emits OpenAPI 3.1 by default — pin the major.minor so a
+    // utoipa 6 emits OpenAPI 3.1 by default — pin the major.minor so a
     // dependency bump that changes the emitted version is caught here.
     assert!(
         actual.starts_with("openapi: 3.1."),
-        "expected utoipa 5 default OpenAPI 3.1 emission, got first line: {:?}",
+        "expected utoipa 6 default OpenAPI 3.1 emission, got first line: {:?}",
         actual.lines().next(),
     );
 

@@ -449,8 +449,8 @@ impl ergo_api::emission::EmissionSchedule for Emission {
         }
     }
 }
-async fn get(failure: Failure, uri: &str) -> (StatusCode, serde_json::Value) {
-    let app = router_with_mempool(
+fn app(failure: Failure) -> axum::Router {
+    router_with_mempool(
         ServerCtx {
             wallet_chain: None,
             read: Arc::new(StubRead),
@@ -471,15 +471,19 @@ async fn get(failure: Failure, uri: &str) -> (StatusCode, serde_json::Value) {
             block_batch: Default::default(),
         },
         None,
-    );
+    )
+}
+
+async fn get(failure: Failure, uri: &str) -> (StatusCode, serde_json::Value) {
     let mut req = Request::builder().uri(uri).body(Body::empty()).unwrap();
     req.extensions_mut()
         .insert(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>().unwrap()));
-    let res = app.oneshot(req).await.unwrap();
+    let res = app(failure).oneshot(req).await.unwrap();
     let status = res.status();
     let body = to_bytes(res.into_body(), usize::MAX).await.unwrap();
     (status, serde_json::from_slice(&body).unwrap())
 }
+
 async fn assert_error(failure: Failure, uri: &str, status: StatusCode, reason: &str) {
     let (actual, body) = get(failure, uri).await;
     assert_eq!(actual, status, "{uri}: {body}");
@@ -488,6 +492,56 @@ async fn assert_error(failure: Failure, uri: &str, status: StatusCode, reason: &
 }
 
 // ----- error paths -----
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn websocket_origin_policy_is_applied_before_upgrade() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::Error;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app(Failure::Range).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let url = format!("ws://{addr}/api/v1/ws");
+
+    let connect_status = |origin: Option<&str>| {
+        let url = url.clone();
+        let origin = origin.map(str::to_string);
+        async move {
+            let mut request = url.as_str().into_client_request().unwrap();
+            if let Some(origin) = origin {
+                request
+                    .headers_mut()
+                    .insert("origin", origin.parse().unwrap());
+            }
+            match tokio_tungstenite::connect_async(request).await {
+                Ok((socket, _)) => {
+                    drop(socket);
+                    StatusCode::SWITCHING_PROTOCOLS
+                }
+                Err(Error::Http(response)) => response.status(),
+                Err(error) => panic!("unexpected websocket error: {error}"),
+            }
+        }
+    };
+
+    assert_eq!(
+        connect_status(Some(&format!("http://{addr}"))).await,
+        StatusCode::SWITCHING_PROTOCOLS
+    );
+    assert_eq!(
+        connect_status(Some("https://other.example")).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(connect_status(None).await, StatusCode::SWITCHING_PROTOCOLS);
+    server.abort();
+}
+
 #[tokio::test]
 async fn voting_history_store_read_failure_is_503_not_empty() {
     assert_error(

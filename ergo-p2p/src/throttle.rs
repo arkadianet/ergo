@@ -51,12 +51,27 @@ pub struct ThroughputLimits {
 /// `RequestModifier`s: 200 MB per 10 s (20 MB/s), far above what an honest
 /// downloader pulls from a single peer. Requests past the budget are left
 /// unanswered; the requester's own delivery timeout moves it to another
-/// peer.
+/// peer. Node-wide work and byte caps below apply in addition to this per-peer
+/// budget.
 pub const SERVE_LIMITS: ThroughputLimits = ThroughputLimits {
     window: Duration::from_secs(10),
     max_msgs_per_window: u32::MAX,
     max_bytes_per_window: 200_000_000,
 };
+
+/// Aggregate outbound modifier bytes allowed across all peers in one window.
+/// This sits above the per-peer cap so one peer can still use its full budget
+/// without preventing every other peer from making progress.
+pub const MAX_AGGREGATE_SERVE_BYTES_PER_WINDOW: u64 = 4 * SERVE_LIMITS.max_bytes_per_window;
+
+/// Aggregate number of requested modifier IDs processed across all peers and
+/// `RequestModifier` messages in one window, counted per requested ID.
+pub const MAX_AGGREGATE_SERVE_WORK_PER_WINDOW: u32 = 100_000;
+
+/// Hard ceiling on retained aggregate-budget events. Production emits at most
+/// one work event and one byte event per admitted request; coalescing at the
+/// ceiling keeps the queue bounded even for direct library callers.
+const MAX_AGGREGATE_SERVE_EVENTS: usize = 2 * MAX_AGGREGATE_SERVE_WORK_PER_WINDOW as usize;
 
 impl Default for ThroughputLimits {
     fn default() -> Self {
@@ -84,6 +99,14 @@ pub enum LimiterVerdict {
 struct Event {
     at: Instant,
     bytes: u32,
+}
+
+/// One aggregate outbound-budget event. Work and bytes are recorded separately.
+#[derive(Debug, Clone, Copy)]
+struct ServeEvent {
+    at: Instant,
+    bytes: u64,
+    work: u32,
 }
 
 /// Per-peer sliding-window counters.
@@ -116,12 +139,55 @@ impl PeerState {
     }
 }
 
+/// Node-wide outbound counters. FIFO pruning is amortized O(1); the work cap
+/// bounds the number of retained events in a window.
+#[derive(Debug, Default)]
+struct AggregateServeState {
+    events: VecDeque<ServeEvent>,
+    bytes_in_window: u64,
+    work_in_window: u32,
+}
+
+impl AggregateServeState {
+    fn prune(&mut self, now: Instant, window: Duration) {
+        let Some(cutoff) = now.checked_sub(window) else {
+            return;
+        };
+        while let Some(front) = self.events.front().copied() {
+            if front.at >= cutoff {
+                break;
+            }
+            self.events.pop_front();
+            self.bytes_in_window = self.bytes_in_window.saturating_sub(front.bytes);
+            self.work_in_window = self.work_in_window.saturating_sub(front.work);
+        }
+    }
+
+    fn record(&mut self, at: Instant, bytes: u64, work: u32) {
+        self.bytes_in_window = self.bytes_in_window.saturating_add(bytes);
+        self.work_in_window = self.work_in_window.saturating_add(work);
+        if self.events.len() >= MAX_AGGREGATE_SERVE_EVENTS {
+            if let Some(last) = self.events.back_mut() {
+                // Retain the newer timestamp so coalescing never expires usage
+                // earlier than the events it replaces.
+                last.at = last.at.max(at);
+                last.bytes = last.bytes.saturating_add(bytes);
+                last.work = last.work.saturating_add(work);
+                return;
+            }
+        }
+        self.events.push_back(ServeEvent { at, bytes, work });
+    }
+}
+
 /// Central limiter. One instance per node; peer_loop consults it on
 /// every inbound frame. O(1) amortized per check thanks to FIFO
-/// pruning.
+/// pruning. The same instance also carries the aggregate outbound serve
+/// budget when the node answers `RequestModifier` messages.
 pub struct ThroughputLimiter {
     limits: ThroughputLimits,
     peers: HashMap<SocketAddr, PeerState>,
+    serve: AggregateServeState,
 }
 
 impl ThroughputLimiter {
@@ -129,6 +195,7 @@ impl ThroughputLimiter {
         Self {
             limits,
             peers: HashMap::new(),
+            serve: AggregateServeState::default(),
         }
     }
 
@@ -184,22 +251,51 @@ impl ThroughputLimiter {
         state.record(now, bytes);
     }
 
-    /// Bytes `peer` may still be charged in the current window before the
-    /// byte cap is reached. Only the byte axis is considered.
+    /// Bytes `peer` may still be charged in the current window before either
+    /// the per-peer byte cap or the aggregate outbound byte cap is reached.
+    /// Only the byte axis is considered.
     pub fn remaining_bytes(&mut self, peer: SocketAddr, now: Instant) -> u64 {
         let state = self.peers.entry(peer).or_default();
         state.prune(now, self.limits.window);
-        self.limits
+        self.serve.prune(now, self.limits.window);
+        let peer_remaining = self
+            .limits
             .max_bytes_per_window
-            .saturating_sub(state.bytes_in_window)
+            .saturating_sub(state.bytes_in_window);
+        let aggregate_remaining =
+            MAX_AGGREGATE_SERVE_BYTES_PER_WINDOW.saturating_sub(self.serve.bytes_in_window);
+        peer_remaining.min(aggregate_remaining)
+    }
+
+    /// Number of additional requested modifier IDs that may be processed across
+    /// all peers in the current outbound window.
+    pub fn remaining_serve_work(&mut self, now: Instant) -> u32 {
+        self.serve.prune(now, self.limits.window);
+        MAX_AGGREGATE_SERVE_WORK_PER_WINDOW.saturating_sub(self.serve.work_in_window)
+    }
+
+    /// Charge request-processing work before looking up the requested IDs.
+    /// Returns `false` without recording anything when the aggregate work cap
+    /// would be exceeded.
+    pub fn try_record_serve_work(&mut self, now: Instant, work: u32) -> bool {
+        self.serve.prune(now, self.limits.window);
+        if work > MAX_AGGREGATE_SERVE_WORK_PER_WINDOW.saturating_sub(self.serve.work_in_window) {
+            return false;
+        }
+        self.serve.record(now, 0, work);
+        true
     }
 
     /// Charge `bytes` to `peer` without a cap check (the caller already
-    /// sized the work with [`Self::remaining_bytes`]).
+    /// sized the work with [`Self::remaining_bytes`]). The bytes also count
+    /// against the node-wide outbound budget; disconnecting the peer does not
+    /// refund that aggregate usage.
     pub fn record(&mut self, peer: SocketAddr, now: Instant, bytes: u64) {
         let state = self.peers.entry(peer).or_default();
         state.prune(now, self.limits.window);
         state.record(now, u32::try_from(bytes).unwrap_or(u32::MAX));
+        self.serve.prune(now, self.limits.window);
+        self.serve.record(now, bytes, 0);
     }
 
     /// Drop per-peer state on disconnect. Frees the per-peer
@@ -358,6 +454,78 @@ mod tests {
         // New budget — full quota available again.
         assert_eq!(l.check_and_record(p, now, 50), LimiterVerdict::Ok);
         assert_eq!(l.msgs_in_window(&p), 1);
+    }
+
+    #[test]
+    fn aggregate_serve_bytes_are_shared_across_peers() {
+        let mut l = ThroughputLimiter::new(SERVE_LIMITS);
+        let now = Instant::now();
+        let per_peer = SERVE_LIMITS.max_bytes_per_window;
+
+        for port in 1..=4 {
+            l.record(peer(port), now, per_peer);
+            assert_eq!(l.remaining_bytes(peer(port), now), 0);
+        }
+        assert_eq!(l.remaining_bytes(peer(5), now), 0);
+
+        l.forget_peer(&peer(1));
+        assert_eq!(
+            l.remaining_bytes(peer(5), now),
+            0,
+            "peer cleanup must not refund the aggregate budget"
+        );
+
+        let later = now + SERVE_LIMITS.window + Duration::from_secs(1);
+        assert_eq!(
+            l.remaining_bytes(peer(5), later),
+            SERVE_LIMITS.max_bytes_per_window
+        );
+    }
+
+    #[test]
+    fn aggregate_serve_work_is_shared_across_peers_and_messages() {
+        let mut l = ThroughputLimiter::new(SERVE_LIMITS);
+        let now = Instant::now();
+        let batch = 400u32;
+
+        for _ in 0..MAX_AGGREGATE_SERVE_WORK_PER_WINDOW / batch {
+            assert!(l.try_record_serve_work(now, batch));
+        }
+        assert_eq!(l.remaining_serve_work(now), 0);
+        assert!(!l.try_record_serve_work(now, 1));
+        assert_eq!(l.remaining_serve_work(now), 0);
+
+        let later = now + SERVE_LIMITS.window + Duration::from_secs(1);
+        assert_eq!(
+            l.remaining_serve_work(later),
+            MAX_AGGREGATE_SERVE_WORK_PER_WINDOW
+        );
+        assert!(l.try_record_serve_work(later, batch));
+    }
+
+    #[test]
+    fn aggregate_serve_event_queue_is_bounded() {
+        let mut state = AggregateServeState::default();
+        let now = Instant::now();
+        for _ in 0..=MAX_AGGREGATE_SERVE_EVENTS {
+            state.record(now, 1, 1);
+        }
+        assert_eq!(state.events.len(), MAX_AGGREGATE_SERVE_EVENTS);
+        assert_eq!(state.bytes_in_window, MAX_AGGREGATE_SERVE_EVENTS as u64 + 1);
+        assert_eq!(state.work_in_window, MAX_AGGREGATE_SERVE_EVENTS as u32 + 1);
+    }
+
+    #[test]
+    fn one_peer_can_spend_its_full_budget_without_exhausting_aggregate() {
+        let mut l = ThroughputLimiter::new(SERVE_LIMITS);
+        let now = Instant::now();
+        l.record(peer(1), now, SERVE_LIMITS.max_bytes_per_window);
+
+        assert_eq!(l.remaining_bytes(peer(1), now), 0);
+        assert_eq!(
+            l.remaining_bytes(peer(2), now),
+            SERVE_LIMITS.max_bytes_per_window
+        );
     }
 
     #[test]

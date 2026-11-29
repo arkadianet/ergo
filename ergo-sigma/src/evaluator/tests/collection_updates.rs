@@ -536,12 +536,12 @@ fn coll_updated_collgeneric_accepts_option_element_via_eval() {
             // Index 0 was replaced with the new Some(CollBytes[CC; 32]).
             assert_eq!(
                 items[0],
-                Value::Opt(Some(Box::new(Value::CollBytes(vec![0xCC; 32]))))
+                Value::Opt(Some(Box::new(Value::CollBytes(vec![0xCC; 32].into()))))
             );
             // Index 1 untouched.
             assert_eq!(
                 items[1],
-                Value::Opt(Some(Box::new(Value::CollBytes(vec![0xBB; 32]))))
+                Value::Opt(Some(Box::new(Value::CollBytes(vec![0xBB; 32].into()))))
             );
         }
         other => panic!("expected CollGeneric carrier, got {other:?}"),
@@ -861,7 +861,7 @@ fn coll_updated_collgeneric_rejects_sany_declared_carrier() {
         vec![Value::Opt(None), Value::Opt(None)].into(),
         Box::new(SigmaType::SOption(Box::new(SigmaType::SAny))),
     );
-    let new_concrete = Value::Opt(Some(Box::new(Value::CollBytes(vec![0xAA; 32]))));
+    let new_concrete = Value::Opt(Some(Box::new(Value::CollBytes(vec![0xAA; 32].into()))));
     use super::helpers::sigma_type_compatible;
     let declared = match &coll {
         Value::CollGeneric(_, t) => (**t).clone(),

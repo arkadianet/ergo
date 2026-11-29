@@ -13,8 +13,7 @@ use std::sync::Arc;
 
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
-use ergo_api::compat::traits::NodeChainQuery;
-use ergo_api::compat::traits::UtxoBoxBytes;
+use ergo_api::compat::traits::{NodeChainQuery, PoolScanOutcome, PoolTxFilter, UtxoBoxBytes};
 use ergo_api::compat::types::{
     Parameters, ScalaAsset, ScalaBlacklistedPeers, ScalaBlockSection, ScalaBlockTransactions,
     ScalaFullBlock, ScalaHeader, ScalaInfo, ScalaMerkleProof, ScalaOutput, ScalaPeer,
@@ -335,6 +334,92 @@ impl NodeChainQuery for StubCompat {
 
     fn pool_size(&self) -> u32 {
         3
+    }
+
+    fn pool_tx_ids_bounded(
+        &self,
+        max_items: u32,
+        max_scan_rows: u32,
+        _max_scan_bytes: u64,
+        filter: Option<&PoolTxFilter<'_>>,
+        visit: &mut dyn FnMut(String) -> bool,
+    ) -> PoolScanOutcome {
+        let requested = match filter {
+            Some(PoolTxFilter::Ids(ids)) => Some(ids),
+            None => None,
+            _ => return PoolScanOutcome::Complete,
+        };
+        let mut emitted = 0u32;
+        for (index, id) in self.pool_tx_ids().into_iter().enumerate() {
+            if index as u32 >= max_scan_rows {
+                return PoolScanOutcome::ScanLimit;
+            }
+            if requested.is_some_and(|ids| !ids.contains(&id)) {
+                continue;
+            }
+            emitted += 1;
+            if !visit(id) {
+                return PoolScanOutcome::Cancelled;
+            }
+            if emitted >= max_items {
+                return PoolScanOutcome::ItemLimit;
+            }
+        }
+        PoolScanOutcome::Complete
+    }
+
+    fn pool_txs_bounded(
+        &self,
+        offset: u32,
+        max_items: u32,
+        max_scan_rows: u32,
+        max_scan_bytes: u64,
+        filter: Option<&PoolTxFilter<'_>>,
+        visit: &mut dyn FnMut(ScalaUnconfirmedTransaction) -> bool,
+    ) -> PoolScanOutcome {
+        let rows = match filter {
+            None => self.pool_txs_paged(0, u32::MAX),
+            Some(PoolTxFilter::ErgoTree(tree)) => self.pool_txs_by_ergo_tree(tree),
+            Some(PoolTxFilter::BoxId(id)) => self.pool_txs_by_box_id(id),
+            Some(PoolTxFilter::TokenId(id)) => self.pool_txs_by_token_id(id),
+            Some(PoolTxFilter::Registers(registers)) => {
+                let map = registers
+                    .iter()
+                    .map(|(name, bytes)| (name.clone(), hex::encode(bytes)))
+                    .collect();
+                self.pool_txs_by_registers(&map)
+            }
+            Some(PoolTxFilter::Ids(ids)) => self
+                .pool_txs_paged(0, u32::MAX)
+                .into_iter()
+                .filter(|tx| ids.contains(&tx.transaction.id))
+                .collect(),
+        };
+        let mut emitted = 0u32;
+        let mut scanned_bytes = 0u64;
+        for (index, row) in rows.into_iter().enumerate() {
+            if index as u32 >= max_scan_rows {
+                return PoolScanOutcome::ScanLimit;
+            }
+            scanned_bytes =
+                scanned_bytes.saturating_add(
+                    serde_json::to_vec(&row).expect("pool row serializes").len() as u64,
+                );
+            if scanned_bytes > max_scan_bytes {
+                return PoolScanOutcome::ScanLimit;
+            }
+            if index < offset as usize {
+                continue;
+            }
+            emitted += 1;
+            if !visit(row) {
+                return PoolScanOutcome::Cancelled;
+            }
+            if emitted >= max_items {
+                return PoolScanOutcome::ItemLimit;
+            }
+        }
+        PoolScanOutcome::Complete
     }
 
     fn pool_txs_by_ergo_tree(&self, tree_bytes: &[u8]) -> Vec<ScalaUnconfirmedTransaction> {
@@ -1360,6 +1445,62 @@ async fn pool_unconfirmed_paged_returns_full_txs() {
         assert!(entry.get("size").is_some());
         assert!(entry.get("cost").unwrap().is_null());
     }
+}
+
+#[tokio::test]
+async fn pool_collections_enforce_output_and_work_budgets() {
+    let limits = ergo_api::resource_limits::ApiResourceLimits {
+        max_mempool_response_bytes: 1,
+        ..Default::default()
+    };
+    let app = build_compat_app().layer(axum::Extension(limits));
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/transactions/unconfirmed")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["reason"], "response-too-large");
+
+    let limits = ergo_api::resource_limits::ApiResourceLimits {
+        max_mempool_scan_rows: 1,
+        max_mempool_scan_bytes: 1,
+        max_mempool_result_items: 10,
+        ..Default::default()
+    };
+    let app = build_compat_app().layer(axum::Extension(limits));
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/transactions/unconfirmed/byErgoTree")
+                .header("content-type", "application/json")
+                .body(Body::from(r#""abcd""#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["reason"], "scan-budget-exceeded");
+}
+
+#[tokio::test]
+async fn pool_unconfirmed_out_of_range_offset_returns_empty_promptly() {
+    let (s, v) = json_get(
+        build_compat_app(),
+        "/transactions/unconfirmed?offset=1000&limit=10",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(v.as_array().unwrap().is_empty());
 }
 
 #[tokio::test]

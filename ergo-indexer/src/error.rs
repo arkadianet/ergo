@@ -295,6 +295,9 @@ pub enum IndexerError {
     /// variant level is the right granularity.
     #[error("indexer segment topology violated: {detail}")]
     SegmentTopologyError { detail: String },
+    /// A paged read reached its history-inspection budget.
+    #[error("indexer pagination scan budget exceeded")]
+    ScanLimitExceeded,
     /// A box sign-flip found NO entry of either sign for the target
     /// `global_index` in a parent's segment (neither in the head nor any
     /// spill) — the entry was never appended (or was lost). Kept DISTINCT
@@ -421,6 +424,7 @@ impl IndexerError {
             | Self::TxMissing { .. }
             | Self::AddressBalanceMissing { .. }
             | Self::SegmentTopologyError { .. }
+            | Self::ScanLimitExceeded
             | Self::SegmentEntryMissing { .. }
             | Self::StorageRentDesync { .. }
             | Self::SpillMissingFromParent { .. }

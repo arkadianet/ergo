@@ -60,6 +60,37 @@ revalidation. `utxo-stats` reports live box count, serialized bytes, minimum and
 maximum box size, internal-node count/tree height, and total nanoERG as a decimal
 string. Dead arena nodes and redb page overhead are excluded.
 
+## Revalidating stored blocks
+
+```sh
+ergo-node revalidate /srv/ergo [--network <name>] [--from <height>] [--to <height>] \
+    [--check-reemission-rules]
+```
+
+`revalidate` reads every applied block in the range back from the chain store
+and validates it with the binary you run: transaction rules, scripts and their
+costs, and the block-level checks, under the voted parameters and rule settings
+stored for its height. A block that starts a voting epoch also has its
+extension validated against the epoch's vote tally. Use it before an upgrade to
+confirm that a new binary still accepts the chain the node already holds.
+
+- `--network` selects the voting constants and re-emission inputs and must match
+  the data directory's network. It defaults to `mainnet`; the command does not
+  detect a mismatch.
+- `--check-reemission-rules` applies the re-emission spending rules, which come
+  from the chain spec and are off by default. Pass it when the node runs with
+  them on, as a mining node always does.
+
+- It needs the extra index (`indexer.redb`) built to the end of the range,
+  because spent boxes are read from it. Each block is checked on its own, on
+  every core.
+- Nothing is applied and no block is written. The stores are opened as the
+  node opens them, which can convert an older on-disk format, so run it on a
+  copy of the data directory when the binary is newer than the node.
+- State roots are not recomputed. A block whose boxes the index cannot supply
+  is listed under `unchecked`, not as a failure.
+- The command prints a JSON report and exits non-zero when a block fails.
+
 Restore rolls external delivery and credential state back to the backup date.
 Webhook consumers should deduplicate event IDs; check revoked credentials and
 delivery cursors before restarting a restored node.

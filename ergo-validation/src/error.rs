@@ -102,6 +102,13 @@ pub enum ValidationError {
         /// Per-box token cap.
         max: u8,
     },
+    /// An output register holds a function type, which the reference's
+    /// writer cannot serialize when it computes the output's bytes.
+    #[error("output {index}: register holds a function type")]
+    OutputRegisterNotSerializable {
+        /// Output index inside the transaction.
+        index: usize,
+    },
     /// Serialized output box exceeds `ProtocolParams::max_box_size`.
     #[error("output {index}: box size {size} exceeds maximum {max}")]
     BoxTooLarge {

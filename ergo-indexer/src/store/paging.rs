@@ -47,6 +47,17 @@ impl PageReader {
         dir: SortDir,
         unspent: bool,
     ) -> Result<Option<Vec<i64>>, IndexerError> {
+        self.entries_with_budget(owner, page, dir, unspent, u32::MAX)
+    }
+
+    pub(crate) fn entries_with_budget(
+        &self,
+        owner: PageOwner,
+        page: Page,
+        dir: SortDir,
+        unspent: bool,
+        max_scan_rows: u32,
+    ) -> Result<Option<Vec<i64>>, IndexerError> {
         let (id, spill_parent, kind, head, tx_entries) = match owner {
             PageOwner::AddressBoxes(id) | PageOwner::AddressTxs(id) => {
                 let Some(rec) = address::read_address_in(&self.txn, &id)? else {
@@ -84,21 +95,29 @@ impl PageReader {
         } else {
             (&head.boxes, head.box_segment_count)
         };
-        collect_page(head_entries, count, page, dir, unspent, |seg_num| {
-            let seg_id = if tx_entries {
-                tx_segment_id(&spill_parent, seg_num)
-            } else {
-                box_segment_id(&spill_parent, seg_num)
-            };
-            let spill = segment::read_spill_in(&self.txn, &seg_id)?.ok_or_else(|| {
-                IndexerError::SpillMissingFromParent {
-                    parent_id: hex::encode(id.as_bytes()),
-                    seg_num,
-                    parent_kind: kind,
-                }
-            })?;
-            Ok(if tx_entries { spill.txs } else { spill.boxes })
-        })
+        collect_page_with_budget(
+            head_entries,
+            count,
+            page,
+            dir,
+            unspent,
+            max_scan_rows,
+            |seg_num| {
+                let seg_id = if tx_entries {
+                    tx_segment_id(&spill_parent, seg_num)
+                } else {
+                    box_segment_id(&spill_parent, seg_num)
+                };
+                let spill = segment::read_spill_in(&self.txn, &seg_id)?.ok_or_else(|| {
+                    IndexerError::SpillMissingFromParent {
+                        parent_id: hex::encode(id.as_bytes()),
+                        seg_num,
+                        parent_kind: kind,
+                    }
+                })?;
+                Ok(if tx_entries { spill.txs } else { spill.boxes })
+            },
+        )
         .map(Some)
     }
 
@@ -123,12 +142,25 @@ impl PageReader {
 /// directly to their starting segment. Unspent pages scan in the requested
 /// direction, filtering before offset/limit and stopping once the page is full.
 /// Only inspected rows are checked; this query is not a full history scrub.
+#[cfg(test)]
 fn collect_page(
     head: &[i64],
     count: i32,
     page: Page,
     dir: SortDir,
     unspent: bool,
+    read_spill: impl FnMut(i32) -> Result<Vec<i64>, IndexerError>,
+) -> Result<Vec<i64>, IndexerError> {
+    collect_page_with_budget(head, count, page, dir, unspent, u32::MAX, read_spill)
+}
+
+fn collect_page_with_budget(
+    head: &[i64],
+    count: i32,
+    page: Page,
+    dir: SortDir,
+    unspent: bool,
+    max_scan_rows: u32,
     mut read_spill: impl FnMut(i32) -> Result<Vec<i64>, IndexerError>,
 ) -> Result<Vec<i64>, IndexerError> {
     if count < 0 || head.len() > SEGMENT_THRESHOLD {
@@ -163,7 +195,11 @@ fn collect_page(
     // Grow only with matches; a large limit on a sparse unspent set must not
     // reserve memory proportional to the owner's complete history.
     let mut result = Vec::new();
+    let mut scanned = 0u32;
     while seg >= 0 && seg <= i64::from(count) {
+        if unspent && scanned >= max_scan_rows {
+            return Err(IndexerError::ScanLimitExceeded);
+        }
         let entries = if seg == i64::from(count) {
             Cow::Borrowed(head)
         } else {
@@ -184,6 +220,12 @@ fn collect_page(
                 SortDir::Desc => entries.len() - 1 - i,
             }];
             // Preserve the existing positive-only rule, including exclusion of 0.
+            if unspent {
+                if scanned >= max_scan_rows {
+                    return Err(IndexerError::ScanLimitExceeded);
+                }
+                scanned = scanned.saturating_add(1);
+            }
             if unspent && entry <= 0 {
                 continue;
             }
@@ -461,6 +503,58 @@ mod tests {
             );
             assert_eq!(reads, 1);
         }
+    }
+
+    #[test]
+    fn unspent_pages_enforce_scan_work_budget() {
+        let page = Page {
+            offset: 0,
+            limit: 10,
+        };
+        let err = collect_page_with_budget(&[], 1, page, SortDir::Asc, true, 5, |_| {
+            Ok(vec![-1; SEGMENT_THRESHOLD])
+        })
+        .unwrap_err();
+        assert!(matches!(err, IndexerError::ScanLimitExceeded));
+
+        let got = collect_page_with_budget(
+            &[],
+            1,
+            Page {
+                offset: 0,
+                limit: 5,
+            },
+            SortDir::Asc,
+            true,
+            5,
+            |_| {
+                let mut entries = vec![-1; SEGMENT_THRESHOLD];
+                entries[..5].copy_from_slice(&[1, 2, 3, 4, 5]);
+                Ok(entries)
+            },
+        )
+        .unwrap();
+        assert_eq!(got, vec![1, 2, 3, 4, 5]);
+
+        let mut reads = 0;
+        let got = collect_page_with_budget(
+            &[],
+            1,
+            Page {
+                offset: u32::MAX,
+                limit: 1,
+            },
+            SortDir::Asc,
+            true,
+            0,
+            |_| {
+                reads += 1;
+                Ok(vec![1; SEGMENT_THRESHOLD])
+            },
+        )
+        .unwrap();
+        assert!(got.is_empty());
+        assert_eq!(reads, 0);
     }
 
     #[test]

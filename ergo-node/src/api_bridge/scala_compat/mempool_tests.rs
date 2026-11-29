@@ -121,6 +121,73 @@ fn unconfirmed_cost_matches_all_views_and_unknown_is_null() {
         assert_eq!(json["size"], size);
         assert_eq!(json["id"], id_hex);
     }
+    let mut ids = Vec::new();
+    assert_eq!(
+        bridge.pool_tx_ids_bounded(10, 10, u64::MAX, None, &mut |id| {
+            ids.push(id);
+            true
+        }),
+        ergo_api::compat::PoolScanOutcome::Complete
+    );
+    assert_eq!(ids, vec![id_hex.clone()]);
+    let mut filtered_ids = Vec::new();
+    assert_eq!(
+        bridge.pool_tx_ids_bounded(
+            10,
+            10,
+            u64::MAX,
+            Some(&ergo_api::compat::PoolTxFilter::BoxId(&[1; 32])),
+            &mut |id| {
+                filtered_ids.push(id);
+                true
+            },
+        ),
+        ergo_api::compat::PoolScanOutcome::Complete
+    );
+    assert_eq!(filtered_ids, vec![id_hex.clone()]);
+    let mut page = Vec::new();
+    assert_eq!(
+        bridge.pool_txs_bounded(0, 10, 10, u64::MAX, None, &mut |tx| {
+            page.push(tx);
+            true
+        }),
+        ergo_api::compat::PoolScanOutcome::Complete
+    );
+    assert_eq!(page.len(), 1);
+    let mut past_end = 0;
+    assert_eq!(
+        bridge.pool_txs_bounded(1, 10, 10, u64::MAX, None, &mut |_| {
+            past_end += 1;
+            true
+        }),
+        ergo_api::compat::PoolScanOutcome::Complete
+    );
+    assert_eq!(past_end, 0);
+    let mut filtered = Vec::new();
+    assert_eq!(
+        bridge.pool_txs_bounded(
+            0,
+            10,
+            10,
+            u64::MAX,
+            Some(&ergo_api::compat::PoolTxFilter::BoxId(&[1; 32])),
+            &mut |tx| {
+                filtered.push(tx);
+                true
+            },
+        ),
+        ergo_api::compat::PoolScanOutcome::Complete
+    );
+    assert_eq!(filtered.len(), 1);
+    let mut no_work = 0;
+    assert_eq!(
+        bridge.pool_txs_bounded(0, 10, 10, u64::from(size - 1), None, &mut |_| {
+            no_work += 1;
+            true
+        },),
+        ergo_api::compat::PoolScanOutcome::ScanLimit
+    );
+    assert_eq!(no_work, 0);
     // Same bytes but no measured cost: never invent zero or omit the key.
     let empty =
         crate::snapshot::NodeSnapshot::empty(handle.load().info.clone(), ApiWeightFunction::Cost);
@@ -352,5 +419,38 @@ fn compat_histogram_uses_pool_residence_age_and_fee_factor() {
             bridge.pool_fee_histogram(u32::MAX, 60_000).len(),
             pool_fee_stats::MAX_HISTOGRAM_BINS + 1
         );
+        let empty_registers = Vec::new();
+        let mut capped = Vec::new();
+        assert_eq!(
+            bridge.pool_txs_bounded(
+                0,
+                2,
+                10,
+                u64::MAX,
+                Some(&ergo_api::compat::PoolTxFilter::Registers(&empty_registers)),
+                &mut |tx| {
+                    capped.push(tx);
+                    true
+                },
+            ),
+            ergo_api::compat::PoolScanOutcome::ItemLimit
+        );
+        assert_eq!(capped.len(), 2);
+        let mut work_capped = 0;
+        assert_eq!(
+            bridge.pool_txs_bounded(
+                0,
+                10,
+                2,
+                u64::MAX,
+                Some(&ergo_api::compat::PoolTxFilter::Registers(&empty_registers)),
+                &mut |_| {
+                    work_capped += 1;
+                    true
+                },
+            ),
+            ergo_api::compat::PoolScanOutcome::ScanLimit
+        );
+        assert_eq!(work_capped, 2);
     }
 }

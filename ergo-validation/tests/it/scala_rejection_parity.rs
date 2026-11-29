@@ -214,6 +214,7 @@ fn scala_sourced_rejection_parity() {
             | ValidationError::OutputValueTooLow { .. }
             | ValidationError::TooManyTokens { .. }
             | ValidationError::BoxTooLarge { .. }
+            | ValidationError::OutputRegisterNotSerializable { .. }
             | ValidationError::PropositionTooLarge { .. }
             | ValidationError::OutputFromFuture { .. }
             | ValidationError::OutputCreationHeightBelowInputs { .. }

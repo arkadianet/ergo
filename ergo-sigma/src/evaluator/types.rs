@@ -2,7 +2,9 @@ use ergo_primitives::cost::{CostError, JitCostError};
 use ergo_ser::opcode::Expr;
 use ergo_ser::register::RegisterValue;
 use ergo_ser::sigma_type::SigmaType;
-use ergo_ser::sigma_value::SigmaBoolean;
+
+pub use super::prim_coll::PrimColl;
+use ergo_ser::sigma_value::{SigmaBoolean, MAX_SIGMA_TREE_DEPTH};
 use num_traits::Zero;
 use thiserror::Error;
 
@@ -515,8 +517,9 @@ pub enum Value {
     Str(String),
     SigmaProp(SigmaBoolean),
     /// Real fixed-arity heterogeneous tuple from `STuple` types.
-    /// Mutations like `Coll.updated`/`patch`/`slice` are rejected on
-    /// this carrier — tuples are immutable in Scala-sigma.
+    /// A pair is a `Tuple2` in the reference and no collection; every
+    /// other arity is a `Coll[Any]` there, so collection operations
+    /// accept it (see `helpers::tuple_is_runtime_coll`).
     /// Constructed by `binding.rs` (`Tuple` opcode) and by
     /// `helpers.rs::sigma_to_value`'s `STuple` arm. NEVER use for
     /// "boxed-element `Coll[X]`"; use `CollGeneric` for that.
@@ -544,15 +547,15 @@ pub enum Value {
     /// plus untruncated columns for PairOfCols. None denotes a mapped Tuple2
     /// array, whose nonempty append fails in concatArrays_v4.
     CollLegacyPair(CollItems, Box<SigmaType>, Option<Box<(Value, Value)>>),
-    CollBool(Vec<bool>),
-    CollBytes(Vec<u8>),
+    CollBool(PrimColl<bool>),
+    CollBytes(PrimColl<u8>),
     /// Token collection: Vec<(token_id_bytes, amount)> — opaque, only supports EQ
     Tokens(Vec<([u8; 32], u64)>),
-    CollInt(Vec<i32>),
-    CollLong(Vec<i64>),
+    CollInt(PrimColl<i32>),
+    CollLong(PrimColl<i64>),
     /// Typed `Coll[Short]` carrier. Previously `SColl(SShort)` fell through
     /// to `Value::Tuple`, losing element kind at runtime.
-    CollShort(Vec<i16>),
+    CollShort(PrimColl<i16>),
     CollSigmaProp(Vec<SigmaBoolean>),
     /// Typed Coll[Box] — preserves element type even when empty.
     /// Elements are BoxRef or SelfBox values.
@@ -576,6 +579,13 @@ pub enum Value {
     InlineBox(Box<EvalBox>),
     /// AvlTree constant — opaque data for register/constant storage.
     AvlTree(ergo_ser::sigma_value::AvlTreeData),
+    /// An AvlTree whose digest is not a `Coll[Byte]`. `updateDigest` stores
+    /// its argument unread (`CAvlTree.updateDigest`), so the reference's tree
+    /// can hold any collection there. The tree's other fields are read as
+    /// usual and `.digest` returns the stored collection; every operation that
+    /// needs the digest as bytes fails, as the reference's cast does. The
+    /// tree's own `digest` field is unused.
+    AvlTreeAnyDigest(Box<(ergo_ser::sigma_value::AvlTreeData, Value)>),
     /// SHeader — block header for CONTEXT.headers property access.
     Header(Box<EvalHeader>),
     /// `Coll[Header]` — typed collection of headers.
@@ -603,10 +613,16 @@ pub enum Value {
 /// so element shapes and every result are unchanged; only the work done
 /// for a zip that is merely sized, indexed or sliced shrinks.
 pub struct CollItems {
-    items: std::cell::OnceCell<Vec<Value>>,
+    /// Shared, so a clone of a materialized collection costs a reference
+    /// count; a write through `DerefMut` copies the items first when they
+    /// are shared.
+    items: std::cell::OnceCell<std::rc::Rc<Vec<Value>>>,
     /// Set while the items are the pairs of two columns; `items` is then a
     /// cache. `None` means `items` is always initialized.
     zip: Option<ZipView>,
+    /// Pairs the reference holds in one array of `Tuple2` (the result of
+    /// `map`) rather than in two columns (`PairOfCols`).
+    one_array: bool,
 }
 
 /// Rows `from..from + len` of two collection columns (each a carrier
@@ -641,8 +657,9 @@ impl CollItems {
     /// Items held as a vector.
     pub fn new(items: Vec<Value>) -> Self {
         Self {
-            items: std::cell::OnceCell::from(items),
+            items: std::cell::OnceCell::from(std::rc::Rc::new(items)),
             zip: None,
+            one_array: false,
         }
     }
 
@@ -659,6 +676,7 @@ impl CollItems {
                 from: 0,
                 len,
             }),
+            one_array: false,
         }
     }
 
@@ -699,9 +717,30 @@ impl CollItems {
                     from: zip.from + from,
                     len: until - from,
                 }),
+                one_array: self.one_array,
             },
-            _ => Self::new(self[from..until].to_vec()),
+            _ => Self {
+                one_array: self.one_array,
+                ..Self::new(self[from..until].to_vec())
+            },
         }
+    }
+
+    /// The same items, held in one array of pairs.
+    pub(crate) fn in_one_array(mut self) -> Self {
+        self.one_array = true;
+        self
+    }
+
+    /// Whether the reference holds these pairs in one array.
+    pub(crate) fn is_one_array(&self) -> bool {
+        self.one_array
+    }
+
+    /// The two columns these pairs were zipped from, when they are still
+    /// held that way.
+    pub(crate) fn columns(&self) -> Option<(&Value, &Value)> {
+        self.zip.as_ref().map(|z| (&z.columns.0, &z.columns.1))
     }
 
     /// Whether the items exist as a vector (always, except for a zip that
@@ -715,7 +754,9 @@ impl CollItems {
     pub fn into_vec(mut self) -> Vec<Value> {
         let zip = self.zip.take();
         match self.items.take() {
-            Some(items) => items,
+            Some(items) => {
+                std::rc::Rc::try_unwrap(items).unwrap_or_else(|shared| (*shared).clone())
+            }
             None => zip
                 .expect("CollItems without items or columns")
                 .materialize(),
@@ -727,10 +768,12 @@ impl std::ops::Deref for CollItems {
     type Target = Vec<Value>;
     fn deref(&self) -> &Vec<Value> {
         self.items.get_or_init(|| {
-            self.zip
-                .as_ref()
-                .expect("CollItems without items or columns")
-                .materialize()
+            std::rc::Rc::new(
+                self.zip
+                    .as_ref()
+                    .expect("CollItems without items or columns")
+                    .materialize(),
+            )
         })
     }
 }
@@ -739,12 +782,14 @@ impl std::ops::DerefMut for CollItems {
     fn deref_mut(&mut self) -> &mut Vec<Value> {
         if let Some(zip) = self.zip.take() {
             if self.items.get().is_none() {
-                let _ = self.items.set(zip.materialize());
+                let _ = self.items.set(std::rc::Rc::new(zip.materialize()));
             }
         }
-        self.items
-            .get_mut()
-            .expect("CollItems without items or columns")
+        std::rc::Rc::make_mut(
+            self.items
+                .get_mut()
+                .expect("CollItems without items or columns"),
+        )
     }
 }
 
@@ -755,15 +800,21 @@ impl Clone for CollItems {
             Some(zip) => Self {
                 items: std::cell::OnceCell::new(),
                 zip: Some(zip.clone()),
+                one_array: self.one_array,
             },
-            None => Self::new((**self).clone()),
+            // Materialized items are shared with the clone.
+            None => Self {
+                items: self.items.clone(),
+                zip: None,
+                one_array: self.one_array,
+            },
         }
     }
 }
 
 impl std::fmt::Debug for CollItems {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        (**self).fmt(f)
+        super::prim_coll::fmt_bounded(self, f)
     }
 }
 
@@ -798,6 +849,22 @@ impl<'a> IntoIterator for &'a CollItems {
     type IntoIter = std::slice::Iter<'a, Value>;
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
+    }
+}
+
+impl Value {
+    /// The same collection in the reference's generic collection class, as a
+    /// collection built at an abstract element type is
+    /// ([`PrimColl::generic`]). Other values are unchanged.
+    pub(crate) fn into_generic_array(self) -> Value {
+        match self {
+            Value::CollBytes(c) => Value::CollBytes(PrimColl::generic(c.into_vec())),
+            Value::CollShort(c) => Value::CollShort(PrimColl::generic(c.into_vec())),
+            Value::CollInt(c) => Value::CollInt(PrimColl::generic(c.into_vec())),
+            Value::CollLong(c) => Value::CollLong(PrimColl::generic(c.into_vec())),
+            Value::CollBool(c) => Value::CollBool(PrimColl::generic(c.into_vec())),
+            other => other,
+        }
     }
 }
 
@@ -861,7 +928,7 @@ impl PartialEq for Value {
                 tokens.len() == tuples.len()
                     && tokens.iter().zip(tuples.iter()).all(|((id, amt), t)| {
                         matches!(t, Value::Tuple(inner) if inner.len() == 2
-                        && inner[0] == Value::CollBytes(id.to_vec())
+                        && inner[0] == Value::CollBytes(id.to_vec().into())
                         && inner[1] == Value::Long(*amt as i64))
                     })
             }
@@ -873,6 +940,13 @@ impl PartialEq for Value {
             (Value::Opt(a), Value::Opt(b)) => a == b,
             (Value::InlineBox(a), Value::InlineBox(b)) => a.id == b.id,
             (Value::AvlTree(a), Value::AvlTree(b)) => a == b,
+            (Value::AvlTreeAnyDigest(a), Value::AvlTreeAnyDigest(b)) => {
+                same_avl_fields(&a.0, &b.0) && same_digest(&a.1, &b.1)
+            }
+            (Value::AvlTree(a), Value::AvlTreeAnyDigest(b))
+            | (Value::AvlTreeAnyDigest(b), Value::AvlTree(a)) => {
+                same_avl_fields(a, &b.0) && Value::CollBytes(a.digest.clone().into()) == b.1
+            }
             (Value::Header(a), Value::Header(b)) => a == b,
             (Value::CollHeader(a), Value::CollHeader(b)) => a == b,
             // Carrier types and functions: structural identity only
@@ -1017,6 +1091,29 @@ pub enum EvalError {
         tree_version: u8,
         activated_script_version: i8,
     },
+    /// A RUNTIME-constructed `SigmaBoolean` grew past the consensus depth bound
+    /// (`MAX_SIGMA_TREE_DEPTH` = Scala `SigmaConstants.MaxTreeDepth` = 110).
+    /// Mirrors Scala's `SigmaTreeDepthExceeded`: a `Fold`/`And`/`Or` over a
+    /// long runtime collection can build a `CAND`/`COR` chain as deep as the
+    /// collection, unbounded by the parser limit that caps only PARSED trees.
+    /// Scala throws it from `CAND.normalized` / `COR.normalized` /
+    /// `AtLeast.reduce` / `fullReduction`; the exception is caught by the
+    /// interpreter's `Try` → an invalid input.
+    #[error("SigmaBoolean tree depth {depth} exceeds allowed maximum {max}")]
+    SigmaTreeDepthExceeded { depth: usize, max: usize },
+}
+
+/// Reject a runtime-constructed `SigmaBoolean` deeper than the consensus bound
+/// (`MAX_SIGMA_TREE_DEPTH`). Depth is cached on the shared children graph, so
+/// this is O(1) and stack-safe regardless of tree shape.
+pub fn check_sigma_tree_depth(sb: &SigmaBoolean) -> Result<(), EvalError> {
+    if sb.depth() > MAX_SIGMA_TREE_DEPTH {
+        return Err(EvalError::SigmaTreeDepthExceeded {
+            depth: sb.depth(),
+            max: MAX_SIGMA_TREE_DEPTH,
+        });
+    }
+    Ok(())
 }
 
 // `?` propagation for the cost API. Both impls preserve the typed
@@ -1052,3 +1149,31 @@ pub(crate) const MAX_EVAL_DEPTH: usize = 110;
 
 /// Variable environment for let-bindings (ValDef/ValUse).
 pub(crate) type Env = std::collections::HashMap<u32, Value>;
+
+/// Equality of two digests of any collection class. A non-pair tuple is the
+/// same `Coll[Any]` as a generic collection of its items (a slice of it, say).
+fn same_digest(a: &Value, b: &Value) -> bool {
+    fn any_items(v: &Value) -> Option<&[Value]> {
+        match v {
+            Value::Tuple(items) if items.len() != 2 => Some(items),
+            Value::CollGeneric(items, t) if **t == SigmaType::SAny => Some(items),
+            _ => None,
+        }
+    }
+    match (any_items(a), any_items(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+/// AvlTree equality on every field except the digest.
+fn same_avl_fields(
+    a: &ergo_ser::sigma_value::AvlTreeData,
+    b: &ergo_ser::sigma_value::AvlTreeData,
+) -> bool {
+    a.insert_allowed == b.insert_allowed
+        && a.update_allowed == b.update_allowed
+        && a.remove_allowed == b.remove_allowed
+        && a.key_length == b.key_length
+        && a.value_length_opt == b.value_length_opt
+}

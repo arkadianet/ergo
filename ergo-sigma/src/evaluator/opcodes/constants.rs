@@ -87,7 +87,7 @@ pub(in crate::evaluator) fn eval_miner_pubkey(
     cost: &mut CostAccumulator,
 ) -> Result<Value, EvalError> {
     add_cost(cost, 0xAC)?;
-    Ok(Value::CollBytes(ctx.miner_pubkey.to_vec()))
+    Ok(Value::CollBytes(ctx.miner_pubkey.to_vec().into()))
 }
 
 // 0xDD Global object — SGlobal singleton for method dispatch
@@ -124,5 +124,5 @@ pub(in crate::evaluator) fn eval_bool_collection(
     for &bit in bits {
         add_cost(cost, if bit { 0x7F } else { 0x80 })?;
     }
-    Ok(Value::CollBool(bits.to_vec()))
+    Ok(Value::CollBool(bits.to_vec().into()))
 }

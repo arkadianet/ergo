@@ -4,6 +4,7 @@ mod eval_ctx;
 mod helpers;
 mod memory_budget;
 mod opcodes;
+mod prim_coll;
 mod static_types;
 mod types;
 

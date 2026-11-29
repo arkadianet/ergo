@@ -88,6 +88,8 @@ pub struct V1State {
     /// connection limiter. `None` ⇒ the WS route answers `realtime_disabled`
     /// (never a bare 404), per the subsystem-off rule (§4.1).
     pub realtime: Option<crate::v1::realtime::RealtimeHandle>,
+    /// Node-local request, response, scan, and browser-origin budgets.
+    pub resource_limits: crate::resource_limits::SharedApiResourceLimits,
     /// Address-encoding network prefix.
     pub network: NetworkPrefix,
 }

@@ -14,6 +14,7 @@ ergo-ser        = { workspace = true }
 ergo-crypto     = { workspace = true }
 ergo-validation = { workspace = true }
 ergo-state      = { workspace = true }
+ergo-chain-spec = { workspace = true }
 ergo-p2p        = { workspace = true }
 hex             = { workspace = true }
 num-bigint      = { workspace = true }

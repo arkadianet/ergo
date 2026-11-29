@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use axum::body::{to_bytes, Body};
 use axum::http::{Method, Request, StatusCode};
 use axum::Router;
+use ergo_api::compat::traits::{PoolScanOutcome, PoolTxFilter};
 use ergo_api::compat::types::{ScalaFeeHistogramBin, ScalaInfo, ScalaMerkleProof};
 use ergo_api::compat::NodeChainQuery;
 use ergo_api::traits::{MempoolView, NodeReadState, NodeSubmit, NoopMempoolView, PoolTxDetail};
@@ -233,6 +234,43 @@ impl NodeChainQuery for StubChain {
     fn pool_txs_by_token_id(&self, _token_id: &[u8; 32]) -> Vec<ScalaUnconfirmedTransaction> {
         vec![scala_tx(id_a()).into()]
     }
+    fn pool_tx_ids_bounded(
+        &self,
+        max_items: u32,
+        max_scan_rows: u32,
+        max_scan_bytes: u64,
+        filter: Option<&PoolTxFilter<'_>>,
+        visit: &mut dyn FnMut(String) -> bool,
+    ) -> PoolScanOutcome {
+        let rows = match filter {
+            Some(PoolTxFilter::ErgoTree(_)) => self.pool_txs_by_ergo_tree(&[]),
+            Some(PoolTxFilter::BoxId(_)) => self.pool_txs_by_box_id(&[0; 32]),
+            Some(PoolTxFilter::TokenId(_)) => self.pool_txs_by_token_id(&[0; 32]),
+            _ => Vec::new(),
+        };
+        let mut emitted = 0u32;
+        let mut scanned_bytes = 0u64;
+        for (index, row) in rows.into_iter().enumerate() {
+            if index as u64 >= u64::from(max_scan_rows) {
+                return PoolScanOutcome::ScanLimit;
+            }
+            scanned_bytes =
+                scanned_bytes.saturating_add(
+                    serde_json::to_vec(&row).expect("pool row serializes").len() as u64,
+                );
+            if scanned_bytes > max_scan_bytes {
+                return PoolScanOutcome::ScanLimit;
+            }
+            emitted += 1;
+            if !visit(row.transaction.id) {
+                return PoolScanOutcome::Cancelled;
+            }
+            if emitted >= max_items {
+                return PoolScanOutcome::ItemLimit;
+            }
+        }
+        PoolScanOutcome::Complete
+    }
     fn pool_fee_estimate(
         &self,
         target_wait_ms: u64,
@@ -312,6 +350,7 @@ fn app_full(
         mempool_depth: ring,
         emission: None,
         realtime: None,
+        resource_limits: Default::default(),
         network: NetworkPrefix::Mainnet,
     };
     v1_router(
@@ -708,6 +747,7 @@ fn app_with_mempool(mempool: Arc<dyn MempoolView>) -> Router {
         mempool_depth: Arc::new(MempoolDepthRing::new()),
         emission: None,
         realtime: None,
+        resource_limits: Default::default(),
         network: NetworkPrefix::Mainnet,
     };
     v1_router(

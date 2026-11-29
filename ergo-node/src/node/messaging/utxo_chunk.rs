@@ -8,18 +8,18 @@ use ergo_sync::coordinator::Action;
 /// Mode 2 consume-side: process an inbound `UtxoSnapshotChunk`
 /// (code 81).
 ///
-/// Chunk authentication is by hash, not by peer ownership: any
-/// peer can serve any chunk; we accept whatever recomputes to a
-/// subtree_id we expect. The bytes' first prover-node yields the
-/// chunk's root structure; `recompute_chunk_root_label` produces
-/// the same `Digest32` the producer's `compute_node_label` would
-/// have. If that label isn't in the assembly's expected set, drop.
+/// Chunk authentication is by hash, not by a peer-supplied id: the bytes'
+/// first prover-node yields the chunk's root structure;
+/// `recompute_chunk_root_label` produces the same `Digest32` the producer's
+/// `compute_node_label` would. If that label isn't in the assembly's expected
+/// set, drop.
 ///
-/// Strict request ownership is enforced by the assembly's inflight
-/// map: `on_chunk_received` returns `WrongPeer` if a different
-/// peer than the one we asked tries to fulfill the slot. That
-/// case is logged (debug) and silently dropped — no penalty, since
-/// races between requests and responses are normal.
+/// A peer must own an outstanding chunk request before its bytes are parsed.
+/// After the label is derived, the assembly's inflight map checks exact
+/// subtree ownership: `on_chunk_received` returns `WrongPeer` if a different
+/// peer than the one we asked tries to fulfill the slot. That case is logged
+/// (debug) and silently dropped — no penalty, since races between requests
+/// and responses are normal.
 /// Malformed replies from request owners re-queue only their slots and exclude
 /// that supplier for this epoch; the verified manifest and received chunks survive.
 pub(super) fn handle_inbound_utxo_chunk(
@@ -34,6 +34,15 @@ pub(super) fn handle_inbound_utxo_chunk(
         // reconstruction completed.
         return Vec::new();
     };
+
+    // The chunk id is derived from the bytes, so exact ownership can only be
+    // checked after that derivation. Gate parsing on the peer owning at least
+    // one outstanding request first; `on_chunk_received` then checks the exact
+    // subtree id and owner before retaining the bytes.
+    if !assembly.has_requests_from(&peer) {
+        debug!(peer = %peer, "Mode 2: chunk from peer without an outstanding request");
+        return Vec::new();
+    }
 
     // Authenticate via recomputed root label.
     let subtree_id = match ergo_state::avl::snapshot_codec::recompute_chunk_root_label(&chunk_bytes)
@@ -148,5 +157,25 @@ mod tests {
             .snapshot_bootstrap
             .voters_for_selected_manifest()
             .contains(&chunk_server));
+    }
+
+    #[test]
+    fn inbound_chunk_without_peer_request_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = crate::node::tests::make_state(&dir.path().join("state.redb"));
+        let owner = ([10, 0, 0, 1], 2).into();
+        let other = ([10, 0, 0, 1], 3).into();
+        let chunk_id = Digest32::from_bytes([0xBB; 32]);
+        let mut assembly = ChunkAssembly::new(vec![chunk_id]);
+        assembly.mark_requested(chunk_id, owner, Instant::now());
+        state.chunk_assembly = Some(assembly);
+
+        let actions = handle_inbound_utxo_chunk(&mut state, other, vec![]);
+
+        assert!(actions.is_empty());
+        assert!(!state.snapshot_bootstrap.supplier_excluded(&other));
+        let assembly = state.chunk_assembly.as_ref().unwrap();
+        assert!(assembly.has_requests_from(&owner));
+        assert!(!assembly.has_requests_from(&other));
     }
 }

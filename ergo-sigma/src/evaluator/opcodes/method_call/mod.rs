@@ -31,6 +31,7 @@ mod unsigned_bigint;
 // the path `crate::evaluator::opcodes::method_call::serialize_put_cost`; keep
 // that path stable by re-exporting it from its new home in `global`. The
 // re-export is consumed only under `cfg(test)`.
+pub(in crate::evaluator) use coll::check_map_result_class;
 #[cfg(test)]
 pub(in crate::evaluator) use global::serialize_put_cost;
 
@@ -83,6 +84,16 @@ pub(in crate::evaluator) fn eval_method_call(
     } else {
         args
     };
+    // These methods resolve their type argument's runtime type before they
+    // read anything.
+    if matches!(
+        (type_id, method_id),
+        (99, 19) | (101, 12) | (106, 4) | (106, 9)
+    ) {
+        for tpe in type_args {
+            crate::evaluator::helpers::check_rtype(tpe)?;
+        }
+    }
     let result = match (type_id, method_id) {
         (12, 2) => coll::get_or_else(obj_val, args, cx),
         (12, 3) => coll::map(obj_val, args, cx),
@@ -115,9 +126,16 @@ pub(in crate::evaluator) fn eval_method_call(
         (100, 15) => avl::update_digest(obj_val, args, cx),
         (100, 8) => avl::update_operations(obj_val, args, cx),
         (12, 15) => coll::flat_map(obj_val, args, cx),
-        (12, 19) => coll::patch(obj_val, args, cx),
-        (12, 20) => coll::updated(obj_val, args, cx),
-        (12, 21) => coll::update_many(obj_val, args, cx),
+        (12, 19..=21) => {
+            // The result is built in the receiver's class.
+            let class = crate::evaluator::helpers::receiver_class(&obj_val);
+            let result = match method_id {
+                19 => coll::patch(obj_val, args, cx),
+                20 => coll::updated(obj_val, args, cx),
+                _ => coll::update_many(obj_val, args, cx),
+            }?;
+            Ok(class.apply(result))
+        }
         (36, 7) => option::map(obj_val, args, cx),
         (36, 8) => option::filter(obj_val, args, cx),
         (6, 15) => numeric::to_unsigned_mod(obj_val, args, cx),

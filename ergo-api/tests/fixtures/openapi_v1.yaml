@@ -149,19 +149,19 @@ paths:
         required: true
       responses:
         '200':
-          description: Per-item results (partial-failure semantics — a structurally valid batch is always 200)
+          description: Per-item results for an in-budget request (partial-failure semantics)
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/BatchResponse'
         '400':
-          description: Malformed/empty batch, or a target not on the allow-list (forbidden_target)
+          description: Malformed or empty batch
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/V1Error'
         '413':
-          description: Too many items, or summed weight/body size exceeds the batch cap
+          description: Item, cost, aggregate request-byte, or aggregate response-byte cap exceeded
           content:
             application/json:
               schema:
@@ -2324,6 +2324,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/V1Error'
+        '413':
+          description: Mempool filter scan or result budget exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1Error'
   /api/v1/mempool/by-box-id/{box_id}:
     get:
       tags:
@@ -2368,6 +2374,12 @@ paths:
                 $ref: '#/components/schemas/V1Error'
         '409':
           description: Mempool filtering not wired on this node
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1Error'
+        '413':
+          description: Mempool filter scan or result budget exceeded
           content:
             application/json:
               schema:
@@ -2420,6 +2432,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/V1Error'
+        '413':
+          description: Mempool filter scan or result budget exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1Error'
   /api/v1/mempool/by-token-id/{token_id}:
     get:
       tags:
@@ -2464,6 +2482,12 @@ paths:
                 $ref: '#/components/schemas/V1Error'
         '409':
           description: Mempool filtering not wired on this node
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1Error'
+        '413':
+          description: Mempool filter scan or result budget exceeded
           content:
             application/json:
               schema:
@@ -5674,6 +5698,12 @@ paths:
       responses:
         '101':
           description: Switching Protocols — WebSocket session established
+        '403':
+          description: Browser origin is not permitted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1Error'
         '409':
           description: Real-time subsystem disabled on this node
           content:
@@ -5763,7 +5793,6 @@ components:
           minimum: 0
         header_availability:
           oneOf:
-          - type: 'null'
           - $ref: '#/components/schemas/ApiHeaderAvailability'
             description: |-
               Header-chain availability mode as reported by the store —
@@ -5776,6 +5805,7 @@ components:
               utxo-bootstrapped / headers-only), this field is the on-disk
               header-section shape (dense from genesis vs sparse with a
               NiPoPoW dense-suffix anchor).
+          - type: 'null'
         manifest_id:
           type:
           - string
@@ -5806,12 +5836,12 @@ components:
           minimum: 0
         popow_phase:
           oneOf:
-          - type: 'null'
           - $ref: '#/components/schemas/ApiPopowPhase'
             description: |-
               NiPoPoW bootstrap phase, when enabled. Absent when NiPoPoW
               bootstrap is disabled (legacy Mode 2-only flow) or hasn't
               started.
+          - type: 'null'
         popow_providers:
           type:
           - integer
@@ -6441,9 +6471,9 @@ components:
             address (anonymous / not gossipable).
         details:
           oneOf:
-          - type: 'null'
           - $ref: '#/components/schemas/ApiPeerDetails'
             description: Additional local observations and peer-reported handshake metadata.
+          - type: 'null'
         direction:
           $ref: '#/components/schemas/ApiPeerDirection'
         last_seen_seconds:
@@ -6452,9 +6482,9 @@ components:
           minimum: 0
         network:
           oneOf:
-          - type: 'null'
           - $ref: '#/components/schemas/ApiPeerNetwork'
             description: IP metadata, resolved independently of the P2P/sync loop.
+          - type: 'null'
         node_name:
           type:
           - string
@@ -6547,8 +6577,8 @@ components:
           - 'null'
         mode:
           oneOf:
-          - type: 'null'
           - $ref: '#/components/schemas/ApiPeerMode'
+          - type: 'null'
         network_magic:
           type:
           - string
@@ -6842,9 +6872,9 @@ components:
       properties:
         diverged:
           oneOf:
-          - type: 'null'
           - $ref: '#/components/schemas/ApiShadowDivergence'
             description: The ACTIVE confirmed divergence, or `None` when the chains agree.
+          - type: 'null'
         divergence_total:
           type: integer
           format: int64
@@ -6925,7 +6955,6 @@ components:
           minimum: 0
         bootstrap:
           oneOf:
-          - type: 'null'
           - $ref: '#/components/schemas/ApiBootstrapStatus'
             description: |-
               Mode 2 bootstrap progress. Populated while a UTXO snapshot
@@ -6935,6 +6964,7 @@ components:
               transitions to normal block sync. Operators rendering the
               dashboard panel should treat `Some(_)` as "show the
               bootstrap card, hide the normal block-sync pipeline row".
+          - type: 'null'
         disk_free_bytes:
           type:
           - integer
@@ -6994,7 +7024,6 @@ components:
           minimum: 0
         last_block_apply_error:
           oneOf:
-          - type: 'null'
           - $ref: '#/components/schemas/ApiBlockApplyError'
             description: |-
               The most recent block this node REJECTED during apply — a consensus
@@ -7002,6 +7031,7 @@ components:
               accepted). `None` when no rejection has occurred this session. Retained
               after recovery for diagnosis: a known nonzero rejected height below
               `best_full_block_height` is historical, not an active rejection alarm.
+          - type: 'null'
         last_reorg_depth:
           type:
           - integer
@@ -7090,11 +7120,11 @@ components:
           minimum: 0
         shadow:
           oneOf:
-          - type: 'null'
           - $ref: '#/components/schemas/ApiShadowStatus'
             description: |-
               Shadow-validation status (`[shadow]` — live cross-check against a
               Scala reference node). Present only when the mode is enabled.
+          - type: 'null'
         snapshot_age_ms:
           type: integer
           format: int64
@@ -7161,7 +7191,6 @@ components:
           $ref: '#/components/schemas/SyncStateLabel'
         sync_wedged:
           oneOf:
-          - type: 'null'
           - $ref: '#/components/schemas/ApiSyncWedged'
             description: |-
               Terminal deep-fork wedge: the best-header chain forks below the
@@ -7169,6 +7198,7 @@ components:
               it and will not apply another block. A persistent `Some(_)` is an
               operator page — the only recovery is a resync (wipe the data dir
               and sync fresh). `None` in normal operation.
+          - type: 'null'
         uptime_seconds_live:
           type:
           - integer
@@ -7405,16 +7435,16 @@ components:
           type: string
         context:
           oneOf:
-          - type: 'null'
           - $ref: '#/components/schemas/ContextDto'
+          - type: 'null'
         data_inputs:
           oneOf:
-          - type: 'null'
           - $ref: '#/components/schemas/DataInputsDto'
+          - type: 'null'
         fee:
           oneOf:
-          - type: 'null'
           - $ref: '#/components/schemas/FeeDto'
+          - type: 'null'
         inputs:
           $ref: '#/components/schemas/InputsDto'
         outputs:
@@ -7751,9 +7781,9 @@ components:
                   address (anonymous / not gossipable).
               details:
                 oneOf:
-                - type: 'null'
                 - $ref: '#/components/schemas/ApiPeerDetails'
                   description: Additional local observations and peer-reported handshake metadata.
+                - type: 'null'
               direction:
                 $ref: '#/components/schemas/ApiPeerDirection'
               last_seen_seconds:
@@ -7762,9 +7792,9 @@ components:
                 minimum: 0
               network:
                 oneOf:
-                - type: 'null'
                 - $ref: '#/components/schemas/ApiPeerNetwork'
                   description: IP metadata, resolved independently of the P2P/sync loop.
+                - type: 'null'
               node_name:
                 type:
                 - string
@@ -8048,9 +8078,9 @@ components:
               properties:
                 ad_proofs:
                   oneOf:
-                  - type: 'null'
                   - $ref: '#/components/schemas/V1AdProofs'
                     description: '`null` in UTXO / pruned mode (block exists, section doesn''t).'
+                  - type: 'null'
                 extension:
                   $ref: '#/components/schemas/V1Extension'
                 size_bytes:
@@ -8458,8 +8488,8 @@ components:
           minimum: 0
         self:
           oneOf:
-          - type: 'null'
           - $ref: '#/components/schemas/SelfBoxDto'
+          - type: 'null'
       additionalProperties: false
     CostBreakdownEntry:
       type: object
@@ -8605,8 +8635,8 @@ components:
       properties:
         context:
           oneOf:
-          - type: 'null'
           - $ref: '#/components/schemas/ContextDto'
+          - type: 'null'
         env:
           type:
           - object
@@ -8645,8 +8675,8 @@ components:
           type: boolean
         divergence:
           oneOf:
-          - type: 'null'
           - $ref: '#/components/schemas/Divergence'
+          - type: 'null'
         rust:
           $ref: '#/components/schemas/DiffSide'
         scala:
@@ -8731,8 +8761,8 @@ components:
       properties:
         context:
           oneOf:
-          - type: 'null'
           - $ref: '#/components/schemas/ContextDto'
+          - type: 'null'
         env:
           type:
           - object
@@ -9734,8 +9764,8 @@ components:
       properties:
         price:
           oneOf:
-          - type: 'null'
           - $ref: '#/components/schemas/PriceValue'
+          - type: 'null'
         priced:
           type: boolean
         reason:
@@ -9744,8 +9774,8 @@ components:
           - 'null'
         source:
           oneOf:
-          - type: 'null'
           - $ref: '#/components/schemas/PriceSource'
+          - type: 'null'
         token_id:
           type: string
         warnings:
@@ -10209,6 +10239,7 @@ components:
       - binary_unsupported
       - insecure_url
       - forbidden_target
+      - origin_not_allowed
       - deserialize
       - non_canonical
       - double_spend
@@ -10422,11 +10453,11 @@ components:
           minimum: 0
         persistence:
           oneOf:
-          - type: 'null'
           - $ref: '#/components/schemas/JournalStatus'
             description: |-
               None means this node has no durable replay store. Live records above
               complete_through_seq are not covered by a contiguous durable acknowledgement.
+          - type: 'null'
     RewardAddress:
       type: object
       description: |-
@@ -10750,8 +10781,8 @@ components:
           format: int32
         pool:
           oneOf:
-          - type: 'null'
           - $ref: '#/components/schemas/PoolStatus'
+          - type: 'null'
         state:
           type: string
         tx_id:
@@ -11044,9 +11075,9 @@ components:
         properties:
           ad_proofs:
             oneOf:
-            - type: 'null'
             - $ref: '#/components/schemas/V1AdProofs'
               description: '`null` in UTXO / pruned mode (block exists, section doesn''t).'
+            - type: 'null'
           extension:
             $ref: '#/components/schemas/V1Extension'
           size_bytes:
@@ -12445,8 +12476,8 @@ components:
           type: boolean
         reemission:
           oneOf:
-          - type: 'null'
           - $ref: '#/components/schemas/WalletSpendingReemissionRules'
+          - type: 'null'
         tip:
           $ref: '#/components/schemas/WalletChainTip'
         validationSettings:
@@ -12637,8 +12668,8 @@ components:
           type: boolean
         emission:
           oneOf:
-          - type: 'null'
           - $ref: '#/components/schemas/WalletSpendingEmissionRules'
+          - type: 'null'
         payToReemissionTree:
           type: string
         reemissionTokenId:

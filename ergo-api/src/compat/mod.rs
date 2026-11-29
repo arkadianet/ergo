@@ -14,5 +14,5 @@ pub mod traits;
 pub mod transactions;
 pub mod types;
 
-pub use traits::{ChainReadError, NodeChainQuery};
+pub use traits::{ChainReadError, NodeChainQuery, PoolScanOutcome, PoolTxFilter};
 pub use types::{Parameters, ScalaInfo};

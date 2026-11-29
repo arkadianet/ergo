@@ -48,6 +48,7 @@ fn requires_interruption_cleanup(command: &crate::config::Command) -> bool {
         | Command::VerifyBackup { .. }
         | Command::Doctor { .. }
         | Command::UtxoStats { .. }
+        | Command::Revalidate { .. }
         | Command::WalletScanUtxo { .. }
         | Command::WalletLegacyPurge { .. } => false,
     }
@@ -217,6 +218,28 @@ pub fn run(command: &crate::config::Command) -> Result<String> {
             *keep_pending_work,
         )?)?,
         Command::Doctor { data_dir } => serde_json::to_value(doctor(data_dir)?)?,
+        Command::Revalidate {
+            data_dir,
+            network,
+            from,
+            to,
+            check_reemission_rules,
+        } => {
+            let report = crate::revalidate::revalidate(
+                &crate::revalidate::RevalidationRequest {
+                    data_dir,
+                    network: network.parse().map_err(|e: String| fail(e))?,
+                    from: *from,
+                    to: *to,
+                    check_reemission_rules: *check_reemission_rules,
+                },
+                &std::sync::atomic::AtomicBool::new(false),
+            )?;
+            if report.failed_blocks > 0 {
+                return Err(fail(serde_json::to_string_pretty(&report)?));
+            }
+            serde_json::to_value(report)?
+        }
         Command::UtxoStats { data_dir } => serde_json::to_value(
             doctor(data_dir)?
                 .utxo

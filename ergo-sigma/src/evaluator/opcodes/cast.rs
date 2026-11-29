@@ -67,12 +67,72 @@ fn to_unsigned_bigint(n: num_bigint::BigInt) -> Result<Value, EvalError> {
 /// unavailable at eval time: Scala picks the upcast operand from STATIC
 /// types during builder rewriting, while the kinds here are only known
 /// after both operands evaluate.
+/// A numeric node casts its operand to the class of the operand's static
+/// type, so a value of another numeric class (reached through an `If` whose
+/// branches differ) fails at every tree version.
+pub(in crate::evaluator) fn check_numeric_operand_class(
+    operand: &Expr,
+    value: &Value,
+    v3_tree: bool,
+) -> Result<(), EvalError> {
+    let declared = match crate::evaluator::static_types::node_type(operand) {
+        Some(
+            t @ (SigmaType::SByte
+            | SigmaType::SShort
+            | SigmaType::SInt
+            | SigmaType::SLong
+            | SigmaType::SBigInt
+            | SigmaType::SUnsignedBigInt),
+        ) => t,
+        _ => return Ok(()),
+    };
+    let own = match value {
+        Value::Byte(_) => SigmaType::SByte,
+        Value::Short(_) => SigmaType::SShort,
+        Value::Int(_) => SigmaType::SInt,
+        Value::Long(_) => SigmaType::SLong,
+        Value::BigInt(_) => SigmaType::SBigInt,
+        Value::UnsignedBigInt(_) => SigmaType::SUnsignedBigInt,
+        _ => return Ok(()),
+    };
+    // Below v3 the reader widens the narrower operand of an arithmetic node,
+    // which the recorded type (the left operand's) does not show, so a value
+    // wider than its recorded type is not judged there.
+    let rank = |t: &SigmaType| match t {
+        SigmaType::SByte => 1,
+        SigmaType::SShort => 2,
+        SigmaType::SInt => 3,
+        SigmaType::SLong => 4,
+        _ => 5,
+    };
+    if own == declared || (!v3_tree && rank(&own) > rank(&declared)) {
+        Ok(())
+    } else {
+        Err(EvalError::TypeError {
+            expected: "numeric operand of its static type's class",
+            got: format!("{declared:?} over {value:?}"),
+        })
+    }
+}
+
 pub(in crate::evaluator) fn apply_pre_v3_auto_upcast(
+    left: &Expr,
+    right: &Expr,
     l: Value,
     r: Value,
     cx: &mut EvalCtx<'_>,
 ) -> Result<(Value, Value), EvalError> {
+    let v3 = cx.ctx.is_v3_ergo_tree();
+    check_numeric_operand_class(left, &l, v3)?;
+    check_numeric_operand_class(right, &r, v3)?;
     if cx.ctx.is_v3_ergo_tree() {
+        return Ok((l, r));
+    }
+    // The reference inserts the cast only between two operands of numeric
+    // static type; an operand typed `Any` keeps its runtime value as it is.
+    if crate::evaluator::helpers::is_any_typed_tuple_item(left, cx.constants)
+        || crate::evaluator::helpers::is_any_typed_tuple_item(right, cx.constants)
+    {
         return Ok((l, r));
     }
     // SNumericType ordering: SByte < SShort < SInt < SLong < SBigInt.

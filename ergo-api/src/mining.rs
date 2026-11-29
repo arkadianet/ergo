@@ -18,6 +18,7 @@
 //! injection always requires a configured key.
 
 use std::sync::Arc;
+use tokio::sync::Semaphore;
 
 use async_trait::async_trait;
 use axum::extract::{Query, State};
@@ -173,6 +174,127 @@ pub trait NodeMining: Send + Sync {
     /// `GET /mining/rewardPublicKey`. Hex-encoded 33-byte compressed
     /// secp256k1 miner pubkey. Same fallibility as [`Self::reward_address`].
     async fn reward_pubkey(&self) -> Result<String, MiningApiError>;
+
+    /// Existing long-poll admission handle, when this facade already owns one.
+    /// Used to keep nested router assembly on a single shared permit pool.
+    #[doc(hidden)]
+    fn shared_candidate_waits(&self) -> Option<Arc<Semaphore>> {
+        None
+    }
+}
+
+/// Maximum concurrent candidate calls that may wait for a newer template.
+/// This is a fixed transport bound, independent of operator configuration.
+pub const MAX_CANDIDATE_LONGPOLL_WAITS: usize = 8;
+
+/// Node-mining facade shared by the legacy and native candidate routes. Only
+/// calls carrying `longpoll` consume a permit; ordinary candidate reads and all
+/// other mining operations remain unaffected.
+pub(crate) struct LongpollLimitedMining {
+    inner: Arc<dyn NodeMining>,
+    waits: Arc<Semaphore>,
+}
+
+/// Wrap one mining handle with the shared candidate long-poll admission bound.
+pub(crate) fn bounded_mining_handle(mining: Arc<dyn NodeMining>) -> Arc<dyn NodeMining> {
+    if mining.shared_candidate_waits().is_some() {
+        return mining;
+    }
+    Arc::new(LongpollLimitedMining {
+        inner: mining,
+        waits: Arc::new(Semaphore::new(MAX_CANDIDATE_LONGPOLL_WAITS)),
+    })
+}
+
+#[async_trait]
+impl NodeMining for LongpollLimitedMining {
+    async fn candidate(
+        &self,
+        longpoll: Option<String>,
+    ) -> Result<Option<WorkMessageJson>, MiningApiError> {
+        let _permit = if longpoll.is_some() {
+            Some(self.waits.try_acquire().map_err(|_| {
+                MiningApiError::Unavailable("candidate long-poll capacity reached".into())
+            })?)
+        } else {
+            None
+        };
+        self.inner.candidate(longpoll).await
+    }
+
+    fn shared_candidate_waits(&self) -> Option<Arc<Semaphore>> {
+        Some(self.waits.clone())
+    }
+
+    async fn candidate_with_txs(
+        &self,
+        txs: Vec<ScalaTransactionInput>,
+        miner_pk: Option<String>,
+    ) -> Result<Option<WorkMessageJson>, MiningApiError> {
+        self.inner.candidate_with_txs(txs, miner_pk).await
+    }
+
+    async fn candidate_details(
+        &self,
+        msg: Option<String>,
+        template_seq: Option<u64>,
+    ) -> Result<Option<CandidateDetailsJson>, MiningApiError> {
+        self.inner.candidate_details(msg, template_seq).await
+    }
+
+    async fn mining_history(&self) -> Result<MiningHistoryJson, MiningApiError> {
+        self.inner.mining_history().await
+    }
+
+    async fn mining_freshness(&self) -> Result<MiningFreshnessJson, MiningApiError> {
+        self.inner.mining_freshness().await
+    }
+
+    async fn rent_self_claim_state(&self) -> RentSelfClaimState {
+        self.inner.rent_self_claim_state().await
+    }
+
+    async fn block_policy(&self) -> Result<serde_json::Value, MiningApiError> {
+        self.inner.block_policy().await
+    }
+
+    async fn set_block_policy(
+        &self,
+        policy: serde_json::Value,
+    ) -> Result<serde_json::Value, MiningApiError> {
+        self.inner.set_block_policy(policy).await
+    }
+
+    async fn submit_solution(&self, solution: AutolykosSolutionJson) -> Result<(), MiningApiError> {
+        self.inner.submit_solution(solution).await
+    }
+
+    async fn reward_address(&self) -> Result<String, MiningApiError> {
+        self.inner.reward_address().await
+    }
+
+    async fn private_transactions(&self) -> Result<Vec<PrivateTransactionEntry>, MiningApiError> {
+        self.inner.private_transactions().await
+    }
+
+    async fn submit_private_transaction(
+        &self,
+        bytes: Vec<u8>,
+        options: PrivateTransactionOptions,
+    ) -> Result<PrivateTransactionEntry, MiningApiError> {
+        self.inner.submit_private_transaction(bytes, options).await
+    }
+
+    async fn cancel_private_transaction(
+        &self,
+        tx_id: String,
+    ) -> Result<PrivateTransactionEntry, MiningApiError> {
+        self.inner.cancel_private_transaction(tx_id).await
+    }
+
+    async fn reward_pubkey(&self) -> Result<String, MiningApiError> {
+        self.inner.reward_pubkey().await
+    }
 }
 
 /// Categorized errors the REST layer maps to HTTP status codes.
@@ -375,6 +497,7 @@ async fn reward_pubkey_handler(
 /// the main router via `.merge(mining_router(handle))` when mining is
 /// enabled.
 pub fn mining_router(mining: Arc<dyn NodeMining>) -> Router {
+    let mining = bounded_mining_handle(mining);
     legacy_mining_router(mining.clone()).merge(transaction_mining_router(mining))
 }
 
@@ -775,5 +898,178 @@ mod tests {
         let (status, body) = solution_reason(|| MiningApiError::StaleParent).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["reason"], "stale_candidate");
+    }
+
+    #[tokio::test]
+    async fn candidate_longpoll_limit_is_prompt_and_leaves_plain_reads_unaffected() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::{mpsc, Notify};
+        use tower::ServiceExt;
+
+        struct GatedCandidate {
+            started: mpsc::UnboundedSender<()>,
+            release: Arc<Notify>,
+            calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl NodeMining for GatedCandidate {
+            async fn candidate(
+                &self,
+                longpoll: Option<String>,
+            ) -> Result<Option<WorkMessageJson>, MiningApiError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if longpoll.is_some() {
+                    self.started.send(()).unwrap();
+                    self.release.notified().await;
+                }
+                Ok(Some(fixed_work()))
+            }
+            async fn submit_solution(
+                &self,
+                _: AutolykosSolutionJson,
+            ) -> Result<(), MiningApiError> {
+                Ok(())
+            }
+            async fn reward_address(&self) -> Result<String, MiningApiError> {
+                Ok(String::new())
+            }
+            async fn reward_pubkey(&self) -> Result<String, MiningApiError> {
+                Ok(String::new())
+            }
+        }
+
+        let (started, mut started_rx) = mpsc::unbounded_channel();
+        let release = Arc::new(Notify::new());
+        let inner = Arc::new(GatedCandidate {
+            started,
+            release: release.clone(),
+            calls: AtomicUsize::new(0),
+        });
+        let bounded = Arc::new(LongpollLimitedMining {
+            inner: inner.clone(),
+            waits: Arc::new(Semaphore::new(MAX_CANDIDATE_LONGPOLL_WAITS)),
+        });
+        let mining: Arc<dyn NodeMining> = bounded.clone();
+        let wrapped_twice = bounded_mining_handle(mining.clone());
+        assert!(Arc::ptr_eq(&mining, &wrapped_twice));
+        let mut waiting = Vec::new();
+        for _ in 0..MAX_CANDIDATE_LONGPOLL_WAITS {
+            let mining = mining.clone();
+            waiting.push(tokio::spawn(async move {
+                mining.candidate(Some("ab".into())).await
+            }));
+        }
+        for _ in 0..MAX_CANDIDATE_LONGPOLL_WAITS {
+            tokio::time::timeout(std::time::Duration::from_secs(1), started_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        let refused = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            mining.candidate(Some("ab".into())),
+        )
+        .await
+        .expect("over-cap longpoll must fail promptly");
+        assert!(matches!(refused, Err(MiningApiError::Unavailable(_))));
+        assert!(mining.candidate(None).await.is_ok());
+
+        release.notify_waiters();
+        for task in waiting {
+            assert!(task.await.unwrap().is_ok());
+        }
+        assert_eq!(
+            inner.calls.load(Ordering::SeqCst),
+            MAX_CANDIDATE_LONGPOLL_WAITS + 1
+        );
+
+        // The legacy router sees the same bounded facade.
+        let guards: Vec<_> = (0..MAX_CANDIDATE_LONGPOLL_WAITS)
+            .map(|_| bounded.waits.try_acquire().unwrap())
+            .collect();
+        let response = legacy_mining_router(mining.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/mining/candidate?longpoll=ab")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        struct UnusedRead;
+        impl crate::traits::NodeReadState for UnusedRead {
+            fn info(&self) -> crate::types::ApiInfo {
+                unreachable!()
+            }
+            fn status(&self) -> crate::types::ApiStatus {
+                unreachable!()
+            }
+            fn tip(&self) -> crate::types::ApiTip {
+                unreachable!()
+            }
+            fn sync(&self) -> crate::types::ApiSyncStatus {
+                unreachable!()
+            }
+            fn peers(&self) -> Vec<crate::types::ApiPeer> {
+                unreachable!()
+            }
+            fn mempool_summary(&self) -> crate::types::ApiMempoolSummary {
+                unreachable!()
+            }
+            fn mempool_transactions(&self) -> crate::types::ApiMempoolTransactions {
+                unreachable!()
+            }
+            fn mempool_transaction(&self, _: &str) -> Option<crate::types::ApiMempoolTransaction> {
+                unreachable!()
+            }
+            fn health(&self) -> crate::types::ApiHealth {
+                unreachable!()
+            }
+        }
+        let state = crate::v1::operator::OperatorState {
+            blocking: crate::v1::BlockingReads::new(Default::default()).unwrap(),
+            read: Arc::new(UnusedRead),
+            chain: None,
+            admin: None,
+            mining: Some(mining.clone()),
+            private_queue: None,
+            network: ergo_ser::address::NetworkPrefix::Mainnet,
+        };
+        let v1 = axum::Router::new()
+            .route(
+                "/api/v1/mining/candidate",
+                axum::routing::get(crate::v1::operator::mining::candidate),
+            )
+            .with_state(state);
+        let response = v1
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/v1/mining/candidate?longpoll=ab")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["reason"], "candidate_unavailable");
+        let response = v1
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/v1/mining/candidate")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        drop(guards);
     }
 }

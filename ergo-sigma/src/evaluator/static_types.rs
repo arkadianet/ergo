@@ -178,8 +178,10 @@ pub(crate) fn func_body(body: &Expr) -> Rc<Expr> {
     })
 }
 
-/// Scala `Value.checkType(node, value)`. A node whose type is unknown, or only
-/// known as the typer's `SAny` placeholder, is not checked.
+/// Scala `Value.checkType(node, value)`. A node whose type is unknown is not
+/// checked. The recorded table is the precise typer's, where `SAny` is the
+/// reference's own `Any` (an item of a non-pair tuple), and the reference's
+/// check throws for it whatever the value.
 pub(crate) fn check_node(expr: &Expr, value: &Value, v3_tree: bool) -> Result<(), EvalError> {
     check_typed(node_type(expr), value, v3_tree)
 }
@@ -191,7 +193,7 @@ pub(crate) fn check_op(node: &IrNode, value: &Value, v3_tree: bool) -> Result<()
 
 fn check_typed(tpe: Option<SigmaType>, value: &Value, v3_tree: bool) -> Result<(), EvalError> {
     match tpe {
-        Some(SigmaType::SAny) | None => Ok(()),
+        None => Ok(()),
         Some(tpe) => check_value_type(&tpe, value, v3_tree),
     }
 }

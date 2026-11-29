@@ -260,18 +260,55 @@ pub(crate) fn eq_with_cost(
 /// Untraced recursive core of [`eq_with_cost`]; see that function's docs. All
 /// internal recursion calls THIS (not the wrapper) so the wrapper records
 /// exactly one trace entry per top-level comparison.
+fn integral(v: &Value) -> Option<i64> {
+    match v {
+        Value::Byte(n) => Some(i64::from(*n)),
+        Value::Short(n) => Some(i64::from(*n)),
+        Value::Int(n) => Some(i64::from(*n)),
+        Value::Long(n) => Some(*n),
+        _ => None,
+    }
+}
+
 fn eq_with_cost_inner(
     left: &Value,
     right: &Value,
     ctx: &ReductionContext<'_>,
     cost: &mut CostAccumulator,
 ) -> Result<bool, EvalError> {
+    // A tuple of other than two items is a `Coll[Any]` and is compared as one.
+    // (An operand of such a static type has already failed the node's own
+    // type check; this is reached for tuples held inside other values.)
+    let as_coll = |v: &Value| match v {
+        Value::Tuple(items) if super::helpers::tuple_is_runtime_coll(items) => {
+            Some(Value::CollGeneric(
+                items.to_vec().into(),
+                Box::new(ergo_ser::sigma_type::SigmaType::SAny),
+            ))
+        }
+        _ => None,
+    };
+    match (as_coll(left), as_coll(right)) {
+        (None, None) => {}
+        (l, r) => {
+            return eq_with_cost_inner(
+                l.as_ref().unwrap_or(left),
+                r.as_ref().unwrap_or(right),
+                ctx,
+                cost,
+            )
+        }
+    }
     match left {
         // Deliberately preserve the reference's asymmetric dispatch: Context
         // has no left-value case, but may be unequal to a supported left value.
         // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/data/DataValueComparer.scala#L310-L414
         Value::Context => Err(EvalError::RuntimeException(
             "cannot compare a Context left value",
+        )),
+        // The comparer has no case for the Global object either.
+        Value::Global => Err(EvalError::RuntimeException(
+            "cannot compare a Global left value",
         )),
         // Tuple: EQ_Tuple, then pairwise `&&` short-circuit (Scala case 3).
         //
@@ -454,6 +491,16 @@ fn eq_with_cost_inner(
         }
         // Scalars / Box / AvlTree / Header / PreHeader / GroupElement / BigInt /
         // Global: fixed cost, no recursion.
+        // Two boxed integers of different widths (reached inside a pair or an
+        // option; an operand of the node itself has passed its own type
+        // check) compare by value, at the primitive's cost.
+        Value::Byte(_) | Value::Short(_) | Value::Int(_) | Value::Long(_)
+            if integral(right).is_some()
+                && std::mem::discriminant(left) != std::mem::discriminant(right) =>
+        {
+            cost_table::add_eq_cost(cost, left, true)?;
+            Ok(integral(left) == integral(right))
+        }
         _ => {
             cost_table::add_eq_cost(cost, left, true)?;
             Ok(super::helpers::values_equal(left, right, ctx)?)
@@ -552,7 +599,7 @@ fn token_tuple_values(tokens: &[([u8; 32], u64)]) -> Vec<Value> {
         .iter()
         .map(|(id, amount)| {
             Value::Tuple(vec![
-                Value::CollBytes(id.to_vec()),
+                Value::CollBytes(id.to_vec().into()),
                 Value::Long(*amount as i64),
             ])
         })
@@ -633,6 +680,14 @@ fn prim_coll_eq_fallback(
     right: &Value,
     ctx: &ReductionContext<'_>,
 ) -> Result<bool, EvalError> {
+    // The comparer returns after its lone `MatchType` when the other side is
+    // not a collection or holds another item type, before any item.
+    if !super::helpers::is_coll_value(right)
+        || super::helpers::coll_elem_type(left) != super::helpers::coll_elem_type(right)
+    {
+        cost.add(JitCost::from_jit(cost_table::MATCH_TYPE))?;
+        return Ok(false);
+    }
     let match_len = coll_len(left, ctx) == coll_len(right, ctx);
     cost_table::add_eq_cost(cost, left, match_len)?;
     super::helpers::values_equal(left, right, ctx)
@@ -803,6 +858,7 @@ pub(crate) fn collection_len(coll: &Value, ctx: &ReductionContext) -> usize {
         // etc.); a real `Value::Tuple` is not a collection and falls
         // through to the `_ => 0` non-coll branch below.
         Value::CollGeneric(v, _) | Value::CollLegacyPair(v, _, _) => v.len(),
+        Value::Tuple(v) if super::helpers::tuple_is_runtime_coll(v) => v.len(),
         Value::BoxCollection(src) => match src {
             BoxSource::Outputs => ctx.outputs.len(),
             BoxSource::Inputs => ctx.inputs.len(),
@@ -810,27 +866,6 @@ pub(crate) fn collection_len(coll: &Value, ctx: &ReductionContext) -> usize {
         },
         _ => 0,
     }
-}
-
-/// An empty collection of any element type. The Boolean reducers (AND, OR,
-/// xorOf) cast elements to Boolean only as they read them, so the reference
-/// accepts an empty collection whatever its element type.
-pub(crate) fn is_empty_collection(coll: &Value, ctx: &ReductionContext) -> bool {
-    matches!(
-        coll,
-        Value::CollBytes(_)
-            | Value::CollShort(_)
-            | Value::CollInt(_)
-            | Value::CollLong(_)
-            | Value::CollBool(_)
-            | Value::CollSigmaProp(_)
-            | Value::CollBox(_)
-            | Value::CollHeader(_)
-            | Value::Tokens(_)
-            | Value::CollGeneric(..)
-            | Value::CollLegacyPair(..)
-            | Value::BoxCollection(_)
-    ) && collection_len(coll, ctx) == 0
 }
 
 #[cfg(test)]
@@ -1048,7 +1083,7 @@ mod token_eq_tests {
         ]);
         let as_generic = Value::CollGeneric(
             vec![Value::Tuple(vec![
-                Value::CollBytes([0xAA; 32].to_vec()),
+                Value::CollBytes([0xAA; 32].to_vec().into()),
                 Value::Long(100),
             ])]
             .into(),

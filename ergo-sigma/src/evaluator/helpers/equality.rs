@@ -90,6 +90,7 @@ pub(crate) fn check_comparable(v: &Value) -> Result<(), EvalError> {
         | Value::BoxCollection(_)
         | Value::PreHeader
         | Value::AvlTree(_)
+        | Value::AvlTreeAnyDigest(_)
         | Value::Header(_)
         | Value::CollHeader(_) => Ok(()),
         // Global is a singleton — structural identity is fine

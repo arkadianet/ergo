@@ -97,16 +97,16 @@ mod tests {
 
     #[test]
     fn no_budget_never_charges() {
-        assert!(charge(&Value::CollBytes(vec![0; 1 << 20])).is_ok());
+        assert!(charge(&Value::CollBytes(vec![0; 1 << 20].into())).is_ok());
     }
 
     #[test]
     fn budget_rejects_once_cumulative_bytes_exceed_limit_and_restores_on_drop() {
         {
             let guard = EvalMemoryBudget::install(1000);
-            assert!(charge(&Value::CollBytes(vec![0; 600])).is_ok());
+            assert!(charge(&Value::CollBytes(vec![0; 600].into())).is_ok());
             assert_eq!(guard.used(), 600);
-            let err = charge(&Value::CollBytes(vec![0; 600])).unwrap_err();
+            let err = charge(&Value::CollBytes(vec![0; 600].into())).unwrap_err();
             assert!(matches!(
                 err,
                 EvalError::MemoryBudgetExceeded {
@@ -116,6 +116,6 @@ mod tests {
             ));
         }
         // Dropped: no budget left on this thread.
-        assert!(charge(&Value::CollBytes(vec![0; 1 << 20])).is_ok());
+        assert!(charge(&Value::CollBytes(vec![0; 1 << 20].into())).is_ok());
     }
 }

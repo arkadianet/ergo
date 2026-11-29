@@ -377,6 +377,7 @@ fn app(deps: Deps) -> Router {
         mempool_depth: Arc::new(MempoolDepthRing::new()),
         emission,
         realtime: None,
+        resource_limits: Default::default(),
         network: NetworkPrefix::Mainnet,
     };
     let governor =

@@ -19,6 +19,7 @@ infrastructure.
 ### Added
 
 - **Wallet message signing:** `ergo-walletd` serves `POST /api/v1/wallet/messages/sign` behind `[security] message_signing = true` (off by default). It signs a Kadia DEX maker-vault quote (`kadia-maker-quote-v1`) or a Rosen Intents quote (`rosen-intents-quote-v1`) with a key the wallet tracks, and nothing else: no raw bytes, no bare hashes. The wallet's first and change keys sign only with `allowSpendKey`. See [wallet message signing](docs/wallet-message-signing.md).
+- **`ergo-node revalidate`.** Validates a stopped node's stored blocks again with the running binary, reading spent boxes from the extra index, without applying or writing blocks. See `docs/operator-recovery.md`.
 
 ### Security
 
@@ -41,6 +42,8 @@ infrastructure.
   - Internal: new `ChainClientError::PageTooLarge`, `ChainClient::address_history` / `addresses_used` (default: no index), and wallet store methods for fresh-wallet anchoring, keep-history key inserts, block backfill and declared starts.
 
 ### Fixed
+
+- **Wallet `transaction/sign` with an unconfirmed input:** the compat route answered 500 ("input 0 box … not found in UTXO set") for a transaction spending an output still in the mempool: it ignored the request's `inputs` / `dataInputs` box bytes and resolved inputs from the committed UTXO set only. It now resolves from the pool, as the native `transactions/sign` does, and from supplied serialized boxes (Scala's `inputsRaw`), each of which must hash to an input of the transaction.
 
 - **Consensus: `DecodePoint` and the Schnorr and DH-tuple verifiers accepted a group element with SEC1 lead byte `0x05` (#683).** `k256`'s SEC1 parser reads `05‖x` as the even-y point, and the evaluator-side decoders used it without the lead check the wire reader already applies. A script applying `decodePoint` to such bytes produced a `GroupElement` (or a `ProveDlog` key) that the reference node cannot build: it throws `Invalid point encoding 0x5`. So a spend the reference node rejects could pass here. Every 33-byte decoder now accepts only `0x00` (identity), `0x02` and `0x03`, through one shared check (`ergo_primitives::group_element::is_decodable_lead`) and one decoder (`ergo_crypto::group_element::decode_point`). The wallet prover's decoders apply the same check. GroupElement constants, registers and extensions were already refused at parse.
 - **Diagnostics: a refused storage-rent input reported cost 0 (#668).** When `checkExpiredBox` fails, the reference node's per-input result is `(false, 50)`. Neither node adds the 50 to the block cost. The cost trace now records the input's 50 as `RentRefused:<index>` without charging it, and the difftest `verify` surface reports it. That surface now matches all ten JVM storage-rent branch cases. Block cost accounting is unchanged.
@@ -72,6 +75,8 @@ infrastructure.
   - A selection never holds more than 100 boxes. A payment the selector cannot cover within 100 boxes returns `400 bad_request` saying so; consolidate boxes or pass explicit `inputs`. A real shortfall is still `insufficient_funds`, now naming the missing token when a token is short.
   - `POST /wallet/boxes/collect` returns `insufficient_funds` or `bad_request` for a failed selection instead of `500 internal`.
   - walletd logs every 5xx it returns, with the error the response leaves out.
+- **P2P: the `SessionId` handshake feature (feature id 3) was written and read as a fixed 8-byte big-endian id; the reference node writes 4 magic bytes plus a 1–10-byte zigzag-VLQ id (`putLong`, variable-length).** Every Rust node therefore mis-decoded every peer's session id in both directions (and downgraded bodies shorter than 12 bytes to an unknown feature), silently breaking self-connection detection. The codec now writes and parses the variable-length form and preserves a non-canonical body verbatim as an unknown feature instead of mis-decoding it (handshake accepted, no ban). Pinned by golden wire vectors, the cross-generation test `ergo-p2p/tests/it/sid_cross_compat.rs` (evidence: `docs/evidence/old-vs-new-sid/`), and a 2,508-handshake mainnet capture replayed offline: 100 % parse-OK, 0 rejections.
+  - Interop with nodes running the pre-fix codec: they mis-decode this release's session id (or drop it to an unknown feature for short ids), so self-connection detection against this release is unreliable *on their side*; handshakes are still accepted in both directions and no peer is banned.
 
 ## [0.13.1] - 2026-10-19
 
