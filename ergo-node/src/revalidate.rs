@@ -127,7 +127,20 @@ pub fn revalidate(
         .committed_tip()?
         .ok_or("the chain store holds no applied block")?;
     let (index, _) = IndexerStore::open(&index_path)?;
-    let indexed = index.read_meta()?.indexed_height;
+    let meta = index.read_meta()?;
+    let indexed = meta.indexed_height;
+    // The index follows the chain store and can be left on another branch.
+    // Its boxes then carry that branch's spending heights.
+    if let (Some(index_tip), Ok(height)) = (meta.indexed_header_id, u32::try_from(indexed)) {
+        let applied = reader.applied_header_id_at_height(height)?;
+        if applied.as_ref() != Some(index_tip.as_bytes()) {
+            return Err(format!(
+                "the extra index stopped at height {indexed} on a block the chain store did not \
+                 apply; start the node so the index follows the applied chain, then stop it"
+            )
+            .into());
+        }
+    }
 
     let from = request.from.unwrap_or(1).max(1);
     let to = request.to.unwrap_or(tip).min(tip);
