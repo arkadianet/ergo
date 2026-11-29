@@ -13,6 +13,7 @@ mod mempool_tests;
 mod pool_fee_stats;
 
 use super::*;
+use ergo_api::compat::traits::{PoolScanOutcome, PoolTxFilter};
 use ergo_api::compat::ChainReadError;
 use ergo_ser::difficulty::decode_compact_bits;
 
@@ -679,6 +680,154 @@ impl NodeChainQuery for ScalaCompatBridge {
         self.handle.load().mempool_transactions.transactions.len() as u32
     }
 
+    fn pool_tx_ids_bounded(
+        &self,
+        max_items: u32,
+        max_scan_rows: u32,
+        max_scan_bytes: u64,
+        filter: Option<&PoolTxFilter<'_>>,
+        visit: &mut dyn FnMut(String) -> bool,
+    ) -> PoolScanOutcome {
+        if max_items == 0 {
+            return PoolScanOutcome::ItemLimit;
+        }
+        if max_scan_rows == 0 || max_scan_bytes == 0 {
+            return PoolScanOutcome::ScanLimit;
+        }
+        if let Some(filter) = filter {
+            if !matches!(filter, PoolTxFilter::Ids(_)) {
+                let snap = self.handle.load();
+                let mut emitted = 0u32;
+                let mut scanned = 0u32;
+                let mut scanned_bytes = 0u64;
+                for (id, bytes) in snap.pool_full_txs.iter() {
+                    if scanned >= max_scan_rows {
+                        return PoolScanOutcome::ScanLimit;
+                    }
+                    scanned = scanned.saturating_add(1);
+                    scanned_bytes = scanned_bytes.saturating_add(bytes.len() as u64);
+                    if scanned_bytes > max_scan_bytes {
+                        return PoolScanOutcome::ScanLimit;
+                    }
+                    let Some(tx) = parse_pool_tx(bytes) else {
+                        continue;
+                    };
+                    let id_hex = hex::encode(id.as_bytes());
+                    if !pool_tx_matches_filter(&tx, Some(filter), &id_hex) {
+                        continue;
+                    }
+                    emitted = emitted.saturating_add(1);
+                    if !visit(id_hex) {
+                        return PoolScanOutcome::Cancelled;
+                    }
+                    if emitted >= max_items {
+                        return PoolScanOutcome::ItemLimit;
+                    }
+                }
+                return PoolScanOutcome::Complete;
+            }
+        }
+        let snap = self.handle.load();
+        let mut emitted = 0u32;
+        let mut scanned_bytes = 0u64;
+        for (index, row) in snap.mempool_transactions.transactions.iter().enumerate() {
+            if index as u64 >= u64::from(max_scan_rows) {
+                return PoolScanOutcome::ScanLimit;
+            }
+            scanned_bytes = scanned_bytes.saturating_add(u64::from(row.size_bytes));
+            if scanned_bytes > max_scan_bytes {
+                return PoolScanOutcome::ScanLimit;
+            }
+            let matches = match filter {
+                None => true,
+                Some(PoolTxFilter::Ids(ids)) => ids.contains(&row.tx_id),
+                Some(_) => false,
+            };
+            if !matches {
+                continue;
+            }
+            emitted = emitted.saturating_add(1);
+            if !visit(row.tx_id.clone()) {
+                return PoolScanOutcome::Cancelled;
+            }
+            if emitted >= max_items {
+                return PoolScanOutcome::ItemLimit;
+            }
+        }
+        PoolScanOutcome::Complete
+    }
+
+    fn pool_txs_bounded(
+        &self,
+        offset: u32,
+        max_items: u32,
+        max_scan_rows: u32,
+        max_scan_bytes: u64,
+        filter: Option<&PoolTxFilter<'_>>,
+        visit: &mut dyn FnMut(ergo_api::compat::types::ScalaUnconfirmedTransaction) -> bool,
+    ) -> PoolScanOutcome {
+        if max_items == 0 {
+            return PoolScanOutcome::ItemLimit;
+        }
+        if max_scan_rows == 0 || max_scan_bytes == 0 {
+            return PoolScanOutcome::ScanLimit;
+        }
+        let snap = self.handle.load();
+        let start = match usize::try_from(offset) {
+            Ok(start) => start,
+            Err(_) => return PoolScanOutcome::Complete,
+        };
+        if start >= snap.pool_full_txs.len() {
+            return PoolScanOutcome::Complete;
+        }
+        let mut emitted = 0u32;
+        let mut scanned = 0u32;
+        let mut scanned_bytes = 0u64;
+        for (index, (id, bytes)) in snap.pool_full_txs.iter().enumerate().skip(start) {
+            if scanned >= max_scan_rows {
+                return PoolScanOutcome::ScanLimit;
+            }
+            scanned = scanned.saturating_add(1);
+            scanned_bytes = scanned_bytes.saturating_add(bytes.len() as u64);
+            if scanned_bytes > max_scan_bytes {
+                return PoolScanOutcome::ScanLimit;
+            }
+            let id_hex = hex::encode(id.as_bytes());
+            if matches!(filter, Some(PoolTxFilter::Ids(ids)) if !ids.contains(&id_hex)) {
+                continue;
+            }
+            let Some(tx) = parse_pool_tx(bytes) else {
+                continue;
+            };
+            if !pool_tx_matches_filter(&tx, filter, &id_hex) {
+                continue;
+            }
+            let Some(transaction) = crate::api_bridge::compat::encode_transaction(&tx).ok() else {
+                continue;
+            };
+            let cost = snap
+                .mempool_transactions
+                .transactions
+                .get(index)
+                .filter(|row| row.tx_id == id_hex)
+                .or_else(|| {
+                    snap.mempool_transactions
+                        .transactions
+                        .iter()
+                        .find(|row| row.tx_id == id_hex)
+                })
+                .map(|row| row.validation_cost_units);
+            emitted = emitted.saturating_add(1);
+            if !visit(ergo_api::compat::types::ScalaUnconfirmedTransaction { transaction, cost }) {
+                return PoolScanOutcome::Cancelled;
+            }
+            if emitted >= max_items {
+                return PoolScanOutcome::ItemLimit;
+            }
+        }
+        PoolScanOutcome::Complete
+    }
+
     fn pool_txs_paged(
         &self,
         offset: u32,
@@ -1160,6 +1309,47 @@ fn pool_bytes_to_scala_tx(
 fn parse_pool_tx(bytes: &[u8]) -> Option<ergo_ser::transaction::Transaction> {
     let mut r = ergo_primitives::reader::VlqReader::new(bytes);
     ergo_ser::transaction::read_transaction(&mut r).ok()
+}
+
+fn pool_tx_matches_filter(
+    tx: &ergo_ser::transaction::Transaction,
+    filter: Option<&PoolTxFilter<'_>>,
+    id_hex: &str,
+) -> bool {
+    match filter {
+        None => true,
+        Some(PoolTxFilter::Ids(ids)) => ids.contains(id_hex),
+        Some(PoolTxFilter::ErgoTree(expected)) => tx
+            .output_candidates
+            .iter()
+            .any(|out| out.ergo_tree_bytes() == *expected),
+        Some(PoolTxFilter::BoxId(expected)) => tx
+            .inputs
+            .iter()
+            .any(|input| input.box_id.as_bytes() == *expected),
+        Some(PoolTxFilter::TokenId(expected)) => tx.output_candidates.iter().any(|out| {
+            out.tokens
+                .iter()
+                .any(|token| token.token_id.as_bytes() == *expected)
+        }),
+        Some(PoolTxFilter::Registers(expected)) => tx.output_candidates.iter().any(|out| {
+            let Ok(slices) = ergo_ser::register::split_register_bytes(out.register_bytes()) else {
+                return false;
+            };
+            expected.iter().all(|(name, expected)| {
+                let index = match name.as_str() {
+                    "R4" => 0,
+                    "R5" => 1,
+                    "R6" => 2,
+                    "R7" => 3,
+                    "R8" => 4,
+                    "R9" => 5,
+                    _ => return false,
+                };
+                slices.get(index).is_some_and(|actual| *actual == *expected)
+            })
+        }),
+    }
 }
 
 fn project_scala_peer(p: &ergo_api::types::ApiPeer) -> ScalaPeer {

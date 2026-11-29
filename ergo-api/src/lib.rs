@@ -24,6 +24,7 @@ pub mod emission;
 pub mod host_guard;
 pub mod mining;
 pub mod operator_control;
+pub mod resource_limits;
 pub mod script;
 pub mod server;
 pub mod traits;

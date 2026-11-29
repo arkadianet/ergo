@@ -150,7 +150,9 @@ impl HostAllowlist {
 
     /// Does `host_header` (the raw `Host` header value, or an
     /// HTTP/2 `:authority`) match an entry in the allowlist?
-    fn permits(&self, host_header: &str) -> bool {
+    /// Whether a `Host`/`:authority` value is covered by this policy. Shared
+    /// with WebSocket Origin validation so both checks use one host list.
+    pub(crate) fn permits(&self, host_header: &str) -> bool {
         let (host, port) = split_host_port(host_header);
         self.allowed.iter().any(|(a_host, a_port)| {
             a_host.eq_ignore_ascii_case(&host) && matches_port(*a_port, port)
@@ -184,7 +186,7 @@ fn matches_port(allowed_port: Option<u16>, request_port: Option<u16>) -> bool {
 /// The host is returned verbatim (case preserved; callers compare
 /// case-insensitively) with IPv6 brackets stripped and exactly one
 /// trailing dot (if present) removed.
-fn split_host_port(raw: &str) -> (String, Option<u16>) {
+pub(crate) fn split_host_port(raw: &str) -> (String, Option<u16>) {
     let raw = raw.trim();
     let (host, port) = if let Some(rest) = raw.strip_prefix('[') {
         match rest.find(']') {

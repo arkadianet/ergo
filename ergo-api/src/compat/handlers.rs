@@ -7,7 +7,9 @@ use axum::http::StatusCode;
 use axum::{extract::State, response::IntoResponse, response::Response, Json};
 use serde::Deserialize;
 
-use crate::compat::traits::NodeChainQuery;
+use crate::compat::traits::{PoolScanOutcome, PoolTxFilter};
+use crate::compat::NodeChainQuery;
+use crate::resource_limits::ApiResourceLimits;
 use crate::types::ApiSubmitError;
 
 pub async fn info_handler(State(q): State<Arc<dyn NodeChainQuery>>) -> Response {
@@ -431,9 +433,86 @@ pub async fn peers_track_info_handler(State(q): State<Arc<dyn NodeChainQuery>>) 
     Json(q.peers_track_info()).into_response()
 }
 
+fn pool_budget_error(reason: &str, detail: String) -> Response {
+    (
+        StatusCode::PAYLOAD_TOO_LARGE,
+        Json(ApiSubmitError {
+            error: StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
+            reason: reason.to_string(),
+            detail: Some(detail),
+        }),
+    )
+        .into_response()
+}
+
+fn finish_pool_array(
+    out: crate::batch_ids::BudgetedJsonArray,
+    outcome: PoolScanOutcome,
+    budget: usize,
+    item_limit_is_error: bool,
+) -> Response {
+    match outcome {
+        PoolScanOutcome::Complete => match out.finish() {
+            Ok(bytes) => crate::batch_ids::json_bytes_response(bytes),
+            Err(_) => pool_budget_error(
+                "response-too-large",
+                format!("mempool response exceeds the configured {budget}-byte output budget"),
+            ),
+        },
+        PoolScanOutcome::ItemLimit if !item_limit_is_error => match out.finish() {
+            Ok(bytes) => crate::batch_ids::json_bytes_response(bytes),
+            Err(_) => pool_budget_error(
+                "response-too-large",
+                format!("mempool response exceeds the configured {budget}-byte output budget"),
+            ),
+        },
+        PoolScanOutcome::ItemLimit => pool_budget_error(
+            "result-limit-exceeded",
+            "mempool result exceeds the configured item budget".to_string(),
+        ),
+        PoolScanOutcome::Cancelled => pool_budget_error(
+            "response-too-large",
+            format!("mempool response exceeds the configured {budget}-byte output budget"),
+        ),
+        PoolScanOutcome::ScanLimit => pool_budget_error(
+            "scan-budget-exceeded",
+            "mempool scan exceeds the configured work budget".to_string(),
+        ),
+    }
+}
+
+fn render_pool_filtered(
+    chain: Arc<dyn NodeChainQuery>,
+    filter: PoolTxFilter<'_>,
+    limits: ApiResourceLimits,
+) -> Response {
+    let mut out = crate::batch_ids::BudgetedJsonArray::new(limits.max_mempool_response_bytes);
+    let outcome = chain.pool_txs_bounded(
+        0,
+        limits.max_mempool_result_items,
+        limits.max_mempool_scan_rows,
+        limits.max_mempool_scan_bytes,
+        Some(&filter),
+        &mut |tx| out.push(&tx).is_ok(),
+    );
+    finish_pool_array(out, outcome, limits.max_mempool_response_bytes, true)
+}
+
 /// `/transactions/unconfirmed/transactionIds` — array of pool tx ids.
-pub async fn pool_tx_ids_handler(State(q): State<Arc<dyn NodeChainQuery>>) -> Response {
-    Json(q.pool_tx_ids()).into_response()
+pub async fn pool_tx_ids_handler(
+    State(q): State<Arc<dyn NodeChainQuery>>,
+    limits: Option<axum::Extension<ApiResourceLimits>>,
+) -> Response {
+    let limits = ApiResourceLimits::from_extension(limits);
+    let mut out = crate::batch_ids::BudgetedJsonArray::new(limits.max_mempool_response_bytes);
+    let outcome = q.pool_tx_ids_bounded(
+        limits.max_mempool_result_items,
+        limits.max_mempool_scan_rows,
+        limits.max_mempool_scan_bytes,
+        None,
+        &mut |id| out.push(&id).is_ok(),
+    );
+    finish_pool_array(out, outcome, limits.max_mempool_response_bytes, true)
 }
 
 /// `HEAD /transactions/unconfirmed/{txId}` — 200 if pooled else 404,
@@ -470,17 +549,31 @@ pub async fn pool_contains_get_hint_handler(Path(_tx_id): Path<String>) -> Respo
 
 /// `GET /transactions/unconfirmed?offset=&limit=` — paged list of
 /// full unconfirmed transactions. Scala defaults: `offset=0,
-/// limit=50` with no upper-bound clamp. Caller-side load shedding
-/// is the bridge's responsibility, not the handler's — matches
-/// Scala's `TransactionsApiRoute.scala` which forwards `(offset,
-/// limit)` to the mempool reader unmodified.
+/// limit=50`. This transport applies the node's result, scan, and output
+/// budgets while preserving offset/limit ordering.
 pub async fn pool_txs_paged_handler(
     State(q): State<Arc<dyn NodeChainQuery>>,
+    limits: Option<axum::Extension<ApiResourceLimits>>,
     axum::extract::Query(p): axum::extract::Query<PoolPagingParams>,
 ) -> Response {
+    let limits = ApiResourceLimits::from_extension(limits);
     let offset = p.offset.unwrap_or(0);
     let limit = p.limit.unwrap_or(50);
-    Json(q.pool_txs_paged(offset, limit)).into_response()
+    if limit == 0 {
+        return Json(Vec::<crate::compat::types::ScalaUnconfirmedTransaction>::new())
+            .into_response();
+    }
+    let item_cap = limit.min(limits.max_mempool_result_items);
+    let mut out = crate::batch_ids::BudgetedJsonArray::new(limits.max_mempool_response_bytes);
+    let outcome = q.pool_txs_bounded(
+        offset,
+        item_cap,
+        limits.max_mempool_scan_rows,
+        limits.max_mempool_scan_bytes,
+        None,
+        &mut |tx| out.push(&tx).is_ok(),
+    );
+    finish_pool_array(out, outcome, limits.max_mempool_response_bytes, false)
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -494,10 +587,23 @@ pub struct PoolPagingParams {
 /// standard `ApiError` envelope.
 pub async fn pool_tx_by_id_handler(
     State(q): State<Arc<dyn NodeChainQuery>>,
+    limits: Option<axum::Extension<ApiResourceLimits>>,
     Path(tx_id): Path<String>,
 ) -> Response {
     match q.pool_tx_by_id(&tx_id) {
-        Some(tx) => Json(tx).into_response(),
+        Some(tx) => {
+            let limits = ApiResourceLimits::from_extension(limits);
+            match crate::batch_ids::budgeted_json_bytes(&tx, limits.max_mempool_response_bytes) {
+                Ok(bytes) => crate::batch_ids::json_bytes_response(bytes),
+                Err(_) => pool_budget_error(
+                    "response-too-large",
+                    format!(
+                        "mempool response exceeds the configured {}-byte output budget",
+                        limits.max_mempool_response_bytes
+                    ),
+                ),
+            }
+        }
         None => not_found("unconfirmed transaction not found"),
     }
 }
@@ -508,15 +614,22 @@ pub async fn pool_tx_by_id_handler(
 /// once, compared as exact strings.
 pub async fn pool_txs_by_ids_handler(
     State(q): State<Arc<dyn NodeChainQuery>>,
+    limits: Option<axum::Extension<ApiResourceLimits>>,
     Json(ids): Json<Vec<String>>,
 ) -> Response {
     let requested: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
-    let pooled: Vec<String> = q
-        .pool_tx_ids()
-        .into_iter()
-        .filter(|id| requested.contains(id.as_str()))
-        .collect();
-    Json(pooled).into_response()
+    let requested: std::collections::HashSet<String> =
+        requested.into_iter().map(str::to_string).collect();
+    let limits = ApiResourceLimits::from_extension(limits);
+    let mut out = crate::batch_ids::BudgetedJsonArray::new(limits.max_mempool_response_bytes);
+    let outcome = q.pool_tx_ids_bounded(
+        limits.max_mempool_result_items,
+        limits.max_mempool_scan_rows,
+        limits.max_mempool_scan_bytes,
+        Some(&PoolTxFilter::Ids(&requested)),
+        &mut |id| out.push(&id).is_ok(),
+    );
+    finish_pool_array(out, outcome, limits.max_mempool_response_bytes, true)
 }
 
 /// `GET /transactions/unconfirmed/size` — bare JSON integer.
@@ -628,13 +741,18 @@ fn api_error_400(reason: &str, detail: Option<String>) -> Response {
 /// `deserialize` before reaching the bridge.
 pub async fn pool_txs_by_ergo_tree_handler(
     State(q): State<Arc<dyn NodeChainQuery>>,
+    limits: Option<axum::Extension<ApiResourceLimits>>,
     body: Bytes,
 ) -> Response {
     let bytes = match parse_hex_body(&body, "ergoTree") {
         Ok(b) => b,
         Err(resp) => return *resp,
     };
-    Json(q.pool_txs_by_ergo_tree(&bytes)).into_response()
+    render_pool_filtered(
+        q,
+        PoolTxFilter::ErgoTree(&bytes),
+        ApiResourceLimits::from_extension(limits),
+    )
 }
 
 /// `POST /transactions/unconfirmed/byBoxId` — pool txs that spend
@@ -643,13 +761,18 @@ pub async fn pool_txs_by_ergo_tree_handler(
 /// a pending tx.
 pub async fn pool_txs_by_box_id_handler(
     State(q): State<Arc<dyn NodeChainQuery>>,
+    limits: Option<axum::Extension<ApiResourceLimits>>,
     body: Bytes,
 ) -> Response {
     let id = match parse_id_body(&body, "boxId") {
         Ok(b) => b,
         Err(resp) => return *resp,
     };
-    Json(q.pool_txs_by_box_id(&id)).into_response()
+    render_pool_filtered(
+        q,
+        PoolTxFilter::BoxId(&id),
+        ApiResourceLimits::from_extension(limits),
+    )
 }
 
 /// `POST /transactions/unconfirmed/byTokenId` — pool txs whose
@@ -658,13 +781,18 @@ pub async fn pool_txs_by_box_id_handler(
 /// this to track pending swaps for a specific token.
 pub async fn pool_txs_by_token_id_handler(
     State(q): State<Arc<dyn NodeChainQuery>>,
+    limits: Option<axum::Extension<ApiResourceLimits>>,
     body: Bytes,
 ) -> Response {
     let id = match parse_id_body(&body, "tokenId") {
         Ok(b) => b,
         Err(resp) => return *resp,
     };
-    Json(q.pool_txs_by_token_id(&id)).into_response()
+    render_pool_filtered(
+        q,
+        PoolTxFilter::TokenId(&id),
+        ApiResourceLimits::from_extension(limits),
+    )
 }
 
 /// `POST /transactions/unconfirmed/byRegisters` — pool txs with
@@ -675,6 +803,7 @@ pub async fn pool_txs_by_token_id_handler(
 /// (e.g. an oracle box update).
 pub async fn pool_txs_by_registers_handler(
     State(q): State<Arc<dyn NodeChainQuery>>,
+    limits: Option<axum::Extension<ApiResourceLimits>>,
     body: Bytes,
 ) -> Response {
     let registers: BTreeMap<String, String> = match serde_json::from_slice(&body) {
@@ -683,7 +812,15 @@ pub async fn pool_txs_by_registers_handler(
             return api_error_400("deserialize", Some(format!("invalid registers map: {e}")));
         }
     };
-    Json(q.pool_txs_by_registers(&registers)).into_response()
+    let Some(filter) = crate::compat::traits::parse_pool_register_filter(&registers) else {
+        return Json(Vec::<crate::compat::types::ScalaUnconfirmedTransaction>::new())
+            .into_response();
+    };
+    render_pool_filtered(
+        q,
+        PoolTxFilter::Registers(&filter),
+        ApiResourceLimits::from_extension(limits),
+    )
 }
 
 #[derive(Deserialize)]

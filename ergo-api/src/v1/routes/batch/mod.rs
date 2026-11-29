@@ -36,6 +36,11 @@
 //! The restricted dispatch router itself carries no per-route governor
 //! layer — that would double-charge every dispatched item.
 //!
+//! Aggregate request and response bytes use the node-local
+//! [`ApiResourceLimits`](crate::resource_limits::ApiResourceLimits). A minimal
+//! response shell is reserved before dispatch, and each sub-response is read
+//! and serialized against the remaining aggregate budget.
+//!
 //! **Mixed tiers (deferred, not forgotten).** Every entry on today's table is
 //! T0 — no v1 T1 read group (wallet/mining/scan) has landed on this stacked
 //! branch yet. A per-item-auth design (batch itself stays ungated, a T1/T2

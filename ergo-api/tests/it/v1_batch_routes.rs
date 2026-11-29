@@ -222,7 +222,7 @@ impl NodeChainQuery for StubChain {
 
 // ----- harness ---------------------------------------------------------------
 
-fn app() -> Router {
+fn app_with_limits(limits: ergo_api::resource_limits::ApiResourceLimits) -> Router {
     let read: Arc<dyn NodeReadState> = Arc::new(StubRead);
     let chain: Option<Arc<dyn NodeChainQuery>> = Some(Arc::new(StubChain));
     let mempool: Arc<dyn MempoolView> = Arc::new(NoopMempoolView::new());
@@ -238,6 +238,7 @@ fn app() -> Router {
         mempool_depth: Arc::new(MempoolDepthRing::new()),
         emission: None,
         realtime: None,
+        resource_limits: std::sync::Arc::new(std::sync::RwLock::new(limits)),
         network: NetworkPrefix::Mainnet,
     };
     let governor =
@@ -245,7 +246,14 @@ fn app() -> Router {
     batch_router(state, governor)
 }
 
-async fn post_batch(body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+fn app() -> Router {
+    app_with_limits(ergo_api::resource_limits::ApiResourceLimits::default())
+}
+
+async fn post_batch_with_limits(
+    body: serde_json::Value,
+    limits: ergo_api::resource_limits::ApiResourceLimits,
+) -> (StatusCode, serde_json::Value) {
     let mut request = Request::builder()
         .method(Method::POST)
         .uri("/api/v1/batch")
@@ -256,11 +264,19 @@ async fn post_batch(body: serde_json::Value) -> (StatusCode, serde_json::Value) 
     request
         .extensions_mut()
         .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40_000))));
-    let resp = app().oneshot(request).await.unwrap();
+    let resp = app_with_limits(limits).oneshot(request).await.unwrap();
     let status = resp.status();
     let bytes = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
     let value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
     (status, value)
+}
+
+async fn post_batch(body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+    post_batch_with_limits(
+        body,
+        ergo_api::resource_limits::ApiResourceLimits::default(),
+    )
+    .await
 }
 
 fn item_by_id<'a>(items: &'a serde_json::Value, id: &str) -> &'a serde_json::Value {
@@ -410,6 +426,58 @@ async fn over_item_cap_is_rejected_before_any_dispatch() {
     assert_eq!(body["error"]["reason"], "batch_too_large");
     // Whole-batch failure ⇒ no `items` array to inspect.
     assert!(body.get("items").is_none());
+}
+
+#[tokio::test]
+async fn request_byte_budget_is_rejected_before_dispatch() {
+    let limits = ergo_api::resource_limits::ApiResourceLimits {
+        max_batch_request_bytes: 16,
+        ..Default::default()
+    };
+    let (status, body) = post_batch_with_limits(
+        serde_json::json!({
+            "requests": [{ "method": "GET", "path": "/api/v1/chain/blocks" }]
+        }),
+        limits,
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(body["error"]["reason"], "batch_too_large");
+}
+
+#[tokio::test]
+async fn response_reserve_is_checked_before_dispatch() {
+    let limits = ergo_api::resource_limits::ApiResourceLimits {
+        max_batch_response_bytes: 1,
+        ..Default::default()
+    };
+    let (status, body) = post_batch_with_limits(
+        serde_json::json!({
+            "requests": [{ "method": "GET", "path": "/api/v1/chain/blocks" }]
+        }),
+        limits,
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(body["error"]["reason"], "batch_too_large");
+}
+
+#[tokio::test]
+async fn aggregate_response_budget_rejects_an_oversized_item() {
+    let limits = ergo_api::resource_limits::ApiResourceLimits {
+        max_batch_response_bytes: 256,
+        max_batch_item_response_bytes: 1024,
+        ..Default::default()
+    };
+    let (status, body) = post_batch_with_limits(
+        serde_json::json!({
+            "requests": [{ "id": "large", "method": "GET", "path": "/api/v1/diagnostics" }]
+        }),
+        limits,
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(body["error"]["reason"], "batch_too_large");
 }
 
 #[tokio::test]

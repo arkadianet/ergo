@@ -228,6 +228,18 @@ pub(in crate::node) fn handle_message(
         message::CODE_REQUEST_MODIFIER => match message::deserialize_inv(payload) {
             Ok(inv) => {
                 let type_id = inv.type_id;
+                let request_work = inv.ids.len() as u32;
+                if !state
+                    .serve_throttle
+                    .try_record_serve_work(now, request_work)
+                {
+                    debug!(
+                        peer = %peer,
+                        requested = request_work,
+                        "aggregate serve work budget spent; not answering RequestModifier"
+                    );
+                    return Vec::new();
+                }
                 let hits = collect_requested_modifiers(state, peer, inv, now);
                 if hits.is_empty() {
                     // Asking costs nothing; being served does. Only a
@@ -589,7 +601,9 @@ fn collect_requested_modifiers(
     let budget = state
         .serve_throttle
         .remaining_bytes(peer, now)
-        .min(message::MAX_MODIFIER_WITH_RESERVE as u64);
+        // The encoder reserves five bytes for the type and count before its
+        // per-entry accounting, so leave that prefix inside the reply cap.
+        .min((message::MAX_MODIFIER_WITH_RESERVE as u64).saturating_sub(5));
     if budget == 0 {
         debug!(peer = %peer, "serve budget spent; not answering RequestModifier");
         return Vec::new();
@@ -626,8 +640,8 @@ fn collect_requested_modifiers(
             continue;
         };
         // id + length prefix + payload, as the encoder accounts it.
-        let entry = 36 + bytes.len() as u64;
-        if collected + entry > budget && !hits.is_empty() {
+        let entry = 36u64.saturating_add(bytes.len() as u64);
+        if entry > budget || collected.saturating_add(entry) > budget {
             break;
         }
         collected += entry;
@@ -789,17 +803,31 @@ fn handle_modifier_batch(
         }
         return actions;
     }
-    let mod_count = mods.modifiers.len();
-    state.sections_received_total += mod_count as u64;
-    state
-        .coordinator
-        .note_modifier_response_n(peer, mod_count as u64);
-    // Collect all coordinator actions from the entire modifier
-    // batch, then execute_all once. This lets the executor's
-    // batch header path (rayon pre-validate + sequential
-    // finalize) process the full batch rather than one-at-a-time.
     let mut batch_actions = Vec::new();
+    let mut response_count = 0u64;
     for (mod_id, data) in mods.modifiers {
+        // Resolve request ownership from the outer type+id before the section
+        // body is parsed.
+        if matches!(type_id, 102 | 104 | 108) {
+            let decision = state
+                .coordinator
+                .delivery()
+                .on_received(type_id, &mod_id, &peer);
+            if !matches!(decision, ergo_p2p::delivery::DeliveryAction::Accept) {
+                // Reuse the coordinator's duplicate/spam handling so wrong-type
+                // answers keep their existing penalty classification and the
+                // legitimate typed request remains outstanding.
+                batch_actions.extend(state.coordinator.on_modifier_received(
+                    peer,
+                    type_id,
+                    mod_id,
+                    Vec::new(),
+                    now,
+                ));
+                continue;
+            }
+        }
+
         // Scala parity: at receive, verify the section
         // bytes actually re-hash to the claimed
         // modifier_id (`ErgoNodeViewSynchronizer
@@ -834,11 +862,18 @@ fn handle_modifier_batch(
                 continue;
             }
         }
+        response_count += 1;
         batch_actions.extend(
             state
                 .coordinator
                 .on_modifier_received(peer, type_id, mod_id, data, now),
         );
+    }
+    state.sections_received_total += response_count;
+    if response_count > 0 {
+        state
+            .coordinator
+            .note_modifier_response_n(peer, response_count);
     }
     // ValidateHeader is emitted only for a delivery accepted from its requested
     // peer, after the coordinator's type and claimed-ID checks.
@@ -1025,6 +1060,7 @@ fn claimed_tx_id_matches(mod_id: &[u8; 32], bytes: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     /// A minimal structurally-valid (zero inputs/outputs) transaction,
     /// serialized, plus its canonical id.
@@ -1059,5 +1095,228 @@ mod tests {
     fn claimed_tx_id_matches_rejects_unparseable_bytes() {
         let garbage = vec![0xFFu8; 4];
         assert!(!claimed_tx_id_matches(&[0u8; 32], &garbage));
+    }
+
+    fn block_transactions_with_count(count: u32) -> Vec<u8> {
+        let mut w = ergo_primitives::writer::VlqWriter::new();
+        w.put_bytes(&[0x11; 32]);
+        w.put_u32(count);
+        w.result()
+    }
+
+    fn modifier_payload(type_id: u8, modifier_id: [u8; 32], bytes: Vec<u8>) -> Vec<u8> {
+        message::serialize_modifiers(&ModifiersData {
+            type_id,
+            modifiers: vec![(modifier_id, bytes)],
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn block_transactions_without_a_request_skips_body_parse() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = crate::node::tests::make_state(&dir.path().join("state.redb"));
+        let peer = ([10, 0, 0, 1], 9030).into();
+        let modifier_id = [0xAA; 32];
+        let payload = modifier_payload(102, modifier_id, block_transactions_with_count(10_000_000));
+
+        let actions = handle_message(
+            &mut state,
+            peer,
+            message::CODE_MODIFIER,
+            &payload,
+            Instant::now(),
+        );
+
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Penalize {
+                peer: offender,
+                penalty: Penalty::Spam
+            }] if *offender == peer
+        ));
+        assert_eq!(state.sections_received_total, 0);
+        assert_eq!(
+            state.coordinator.delivery().status(102, &modifier_id),
+            ergo_p2p::delivery::ModifierStatus::Unknown
+        );
+    }
+
+    #[test]
+    fn repeated_block_transactions_skips_body_parse() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = crate::node::tests::make_state(&dir.path().join("state.redb"));
+        let peer = ([10, 0, 0, 1], 9030).into();
+        let modifier_id = [0xAA; 32];
+        state
+            .coordinator
+            .delivery_mut()
+            .mark_received(102, &modifier_id);
+        let payload = modifier_payload(102, modifier_id, block_transactions_with_count(10_000_000));
+
+        let actions = handle_message(
+            &mut state,
+            peer,
+            message::CODE_MODIFIER,
+            &payload,
+            Instant::now(),
+        );
+
+        assert!(actions.is_empty());
+        assert_eq!(state.sections_received_total, 0);
+    }
+
+    #[test]
+    fn wrong_type_block_transactions_keeps_the_requested_type_outstanding() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = crate::node::tests::make_state(&dir.path().join("state.redb"));
+        let peer = ([10, 0, 0, 1], 9030).into();
+        let modifier_id = [0xAA; 32];
+        let now = Instant::now();
+        assert_eq!(
+            state
+                .coordinator
+                .delivery_mut()
+                .request(peer, 2, &[modifier_id], now),
+            vec![modifier_id]
+        );
+        let payload = modifier_payload(102, modifier_id, block_transactions_with_count(10_000_000));
+
+        let actions = handle_message(&mut state, peer, message::CODE_MODIFIER, &payload, now);
+
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Penalize {
+                peer: offender,
+                penalty: Penalty::Misbehavior
+            }] if *offender == peer
+        ));
+        assert_eq!(
+            state.coordinator.delivery().status(2, &modifier_id),
+            ergo_p2p::delivery::ModifierStatus::Requested
+        );
+        assert_eq!(
+            state.coordinator.delivery().status(102, &modifier_id),
+            ergo_p2p::delivery::ModifierStatus::Unknown
+        );
+    }
+
+    #[test]
+    fn requested_block_transactions_still_reaches_body_parse() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = crate::node::tests::make_state(&dir.path().join("state.redb"));
+        let peer = ([10, 0, 0, 1], 9030).into();
+        let modifier_id = [0xAA; 32];
+        let now = Instant::now();
+        assert_eq!(
+            state
+                .coordinator
+                .delivery_mut()
+                .request(peer, 102, &[modifier_id], now),
+            vec![modifier_id]
+        );
+        let payload = modifier_payload(102, modifier_id, block_transactions_with_count(10_000_000));
+
+        let actions = handle_message(&mut state, peer, message::CODE_MODIFIER, &payload, now);
+
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Penalize {
+                peer: offender,
+                penalty: Penalty::Misbehavior
+            }] if *offender == peer
+        ));
+        assert_eq!(
+            state.coordinator.delivery().status(102, &modifier_id),
+            ergo_p2p::delivery::ModifierStatus::Requested
+        );
+    }
+
+    #[test]
+    fn requested_block_transactions_is_accepted_after_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = crate::node::tests::make_state(&dir.path().join("state.redb"));
+        let peer = ([10, 0, 0, 1], 9030).into();
+        let now = Instant::now();
+        let (tx_bytes, tx_id) = empty_tx_bytes_and_id();
+        let tx = ergo_ser::transaction::read_transaction(
+            &mut ergo_primitives::reader::VlqReader::new(&tx_bytes),
+        )
+        .unwrap();
+        let header_id = [0x42; 32];
+        let tx_refs: [&[u8]; 1] = [tx_id.as_slice()];
+        let root = ergo_crypto::merkle::transactions_root(&tx_refs, None);
+        let modifier_id = ergo_ser::modifier_id::compute_section_id(102, &header_id, &root);
+        let mut section = ergo_primitives::writer::VlqWriter::new();
+        ergo_ser::block_transactions::write_block_transactions(
+            &mut section,
+            &ergo_ser::block_transactions::BlockTransactions {
+                header_id: ergo_primitives::digest::ModifierId::from_bytes(header_id),
+                transactions: vec![tx],
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            state
+                .coordinator
+                .delivery_mut()
+                .request(peer, 102, &[modifier_id], now),
+            vec![modifier_id]
+        );
+        let payload = modifier_payload(102, modifier_id, section.result());
+
+        let actions = handle_message(&mut state, peer, message::CODE_MODIFIER, &payload, now);
+
+        assert!(!actions
+            .iter()
+            .any(|action| matches!(action, Action::Penalize { .. })));
+        assert_eq!(
+            state.coordinator.delivery().status(102, &modifier_id),
+            ergo_p2p::delivery::ModifierStatus::Received
+        );
+    }
+
+    #[test]
+    fn request_modifier_obeys_aggregate_serve_work_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = crate::node::tests::make_state(&dir.path().join("state.redb"));
+        let peer = ([10, 0, 0, 1], 9030).into();
+        let header_id = [0x55; 32];
+        state.store.store_header(&header_id, &[0xAA; 80]).unwrap();
+        let now = Instant::now();
+        let request = message::serialize_inv(&InvData {
+            type_id: ModifierTypeId::Header.as_byte(),
+            ids: vec![header_id],
+        })
+        .unwrap();
+
+        let work_batch = 400u32;
+        for _ in 0..ergo_p2p::throttle::MAX_AGGREGATE_SERVE_WORK_PER_WINDOW / work_batch {
+            assert!(state.serve_throttle.try_record_serve_work(now, work_batch));
+        }
+        let actions = handle_message(
+            &mut state,
+            peer,
+            message::CODE_REQUEST_MODIFIER,
+            &request,
+            now,
+        );
+        assert!(actions.is_empty());
+
+        let later = now + ergo_p2p::throttle::SERVE_LIMITS.window + Duration::from_secs(1);
+        let actions = handle_message(
+            &mut state,
+            peer,
+            message::CODE_REQUEST_MODIFIER,
+            &request,
+            later,
+        );
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::SendToPeer {
+                code: message::CODE_MODIFIER,
+                ..
+            }]
+        ));
     }
 }

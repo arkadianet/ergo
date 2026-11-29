@@ -52,6 +52,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(error) => return Err(error.into()),
             Ok(_) => {}
         }
+        // `git ls-files --others` can surface an entirely untracked directory
+        // as one entry instead of listing its contents. It is not a source file.
+        if path.is_dir() {
+            continue;
+        }
         // Symlink target text is source metadata, not permission to read a
         // target outside this owned source tree.
         let bytes = if path.is_symlink() {

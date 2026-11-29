@@ -489,6 +489,7 @@ fn app(indexer: Option<Arc<dyn IndexerQuery>>) -> Router {
         mempool_depth: Arc::new(ergo_api::v1::MempoolDepthRing::new()),
         emission: None,
         realtime: None,
+        resource_limits: Default::default(),
         network: NetworkPrefix::Mainnet,
     };
     let governor =

@@ -9,7 +9,7 @@
 use crate::compat::types::{
     ScalaBlacklistedPeers, ScalaBlockSection, ScalaBlockTransactions, ScalaFullBlock, ScalaHeader,
     ScalaInfo, ScalaMerkleProof, ScalaOutput, ScalaPeer, ScalaPeersStatus, ScalaSyncInfoEntry,
-    ScalaTrackInfo, ScalaUnconfirmedTransaction,
+    ScalaTrackInfo, ScalaTransaction, ScalaUnconfirmedTransaction,
 };
 use ergo_rest_json::types::{ScalaNipopowProof, ScalaPopowHeader};
 
@@ -22,6 +22,78 @@ pub enum ChainReadError {
     /// Stored record could not be decoded or encoded: v1 responds with 500.
     #[error("{0}")]
     Corrupt(String),
+}
+
+/// Number of pool rows requested per bounded compatibility scan step.
+pub const POOL_SCAN_BATCH_ROWS: u32 = 128;
+
+/// Why a bounded pool scan stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoolScanOutcome {
+    Complete,
+    ItemLimit,
+    ScanLimit,
+    Cancelled,
+}
+
+/// A predicate applied to projected pool transactions during a bounded scan.
+#[derive(Debug, Clone, Copy)]
+pub enum PoolTxFilter<'a> {
+    ErgoTree(&'a [u8]),
+    BoxId(&'a [u8; 32]),
+    TokenId(&'a [u8; 32]),
+    Registers(&'a [(String, Vec<u8>)]),
+    Ids(&'a std::collections::HashSet<String>),
+}
+
+impl PoolTxFilter<'_> {
+    pub(crate) fn matches(&self, tx: &ScalaTransaction) -> bool {
+        match self {
+            Self::ErgoTree(expected) => tx.outputs.iter().any(|output| {
+                hex::decode(output.ergo_tree.trim()).is_ok_and(|actual| actual == *expected)
+            }),
+            Self::BoxId(expected) => tx.inputs.iter().any(|input| {
+                hex::decode(&input.box_id)
+                    .ok()
+                    .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                    .is_some_and(|actual| &actual == *expected)
+            }),
+            Self::TokenId(expected) => tx.outputs.iter().any(|output| {
+                output.assets.iter().any(|asset| {
+                    hex::decode(&asset.token_id)
+                        .ok()
+                        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                        .is_some_and(|actual| &actual == *expected)
+                })
+            }),
+            Self::Registers(expected) => tx.outputs.iter().any(|output| {
+                expected.iter().all(|(name, expected)| {
+                    output
+                        .additional_registers
+                        .get(name)
+                        .and_then(|actual| hex::decode(actual).ok())
+                        .is_some_and(|actual| &actual == expected)
+                })
+            }),
+            Self::Ids(requested) => requested.contains(&tx.id),
+        }
+    }
+}
+
+/// Parse the compatibility register filter once. Invalid names or values mean
+/// no match, matching the existing bridge contract.
+pub(crate) fn parse_pool_register_filter(
+    registers: &std::collections::BTreeMap<String, String>,
+) -> Option<Vec<(String, Vec<u8>)>> {
+    registers
+        .iter()
+        .map(|(name, value)| {
+            if !matches!(name.as_str(), "R4" | "R5" | "R6" | "R7" | "R8" | "R9") {
+                return None;
+            }
+            Some((name.clone(), hex::decode(value).ok()?))
+        })
+        .collect()
 }
 
 pub trait NodeChainQuery: Send + Sync {
@@ -372,6 +444,99 @@ pub trait NodeChainQuery: Send + Sync {
         }
     }
 
+    /// Visit a bounded window of projected pool transactions. The default
+    /// scans `pool_txs_paged` in small steps so callers never need the whole
+    /// pool in memory. Implementations may override with a single-snapshot
+    /// visitor while preserving the same limits and outcome contract.
+    fn pool_txs_bounded(
+        &self,
+        offset: u32,
+        max_items: u32,
+        max_scan_rows: u32,
+        max_scan_bytes: u64,
+        filter: Option<&PoolTxFilter<'_>>,
+        visit: &mut dyn FnMut(ScalaUnconfirmedTransaction) -> bool,
+    ) -> PoolScanOutcome {
+        if max_items == 0 {
+            return PoolScanOutcome::ItemLimit;
+        }
+        if max_scan_rows == 0 {
+            return PoolScanOutcome::ScanLimit;
+        }
+        if max_scan_bytes == 0 {
+            return PoolScanOutcome::ScanLimit;
+        }
+        let mut skip = u64::from(offset);
+        let mut emitted = 0u32;
+        let mut scanned = 0u32;
+        let mut scanned_bytes = 0u64;
+        let mut read_off = 0u32;
+        loop {
+            let scan_remaining = max_scan_rows.saturating_sub(scanned);
+            if scan_remaining == 0 {
+                return PoolScanOutcome::ScanLimit;
+            }
+            let mut want = scan_remaining.min(POOL_SCAN_BATCH_ROWS);
+            if skip == 0 && filter.is_none() {
+                want = want.min(max_items.saturating_sub(emitted));
+            }
+            if want == 0 {
+                return PoolScanOutcome::ItemLimit;
+            }
+            let rows = self.pool_txs_paged(read_off, want);
+            if rows.is_empty() {
+                return PoolScanOutcome::Complete;
+            }
+            let got = rows.len() as u32;
+            scanned = scanned.saturating_add(got);
+            for row in rows {
+                let row_bytes = u64::from(row.transaction.size);
+                if scanned_bytes.saturating_add(row_bytes) > max_scan_bytes {
+                    return PoolScanOutcome::ScanLimit;
+                }
+                scanned_bytes = scanned_bytes.saturating_add(row_bytes);
+                if skip > 0 {
+                    skip -= 1;
+                    continue;
+                }
+                if filter.is_none_or(|filter| filter.matches(&row.transaction)) {
+                    emitted = emitted.saturating_add(1);
+                    if !visit(row) {
+                        return PoolScanOutcome::Cancelled;
+                    }
+                    if emitted >= max_items {
+                        return PoolScanOutcome::ItemLimit;
+                    }
+                }
+            }
+            read_off = read_off.saturating_add(got);
+            if got < want {
+                return PoolScanOutcome::Complete;
+            }
+        }
+    }
+
+    /// Visit a bounded list of pooled transaction ids without projecting full
+    /// transactions. The default delegates to the bounded transaction scan;
+    /// snapshot-backed bridges can serve ids directly.
+    fn pool_tx_ids_bounded(
+        &self,
+        max_items: u32,
+        max_scan_rows: u32,
+        max_scan_bytes: u64,
+        filter: Option<&PoolTxFilter<'_>>,
+        visit: &mut dyn FnMut(String) -> bool,
+    ) -> PoolScanOutcome {
+        self.pool_txs_bounded(
+            0,
+            max_items,
+            max_scan_rows,
+            max_scan_bytes,
+            filter,
+            &mut |row| visit(row.transaction.id),
+        )
+    }
+
     /// `/transactions/unconfirmed/transactionIds` — array of pooled tx
     /// id hex strings. Order is implementation-defined; Scala iterates
     /// the pool in priority order. `POST byTransactionIds` filters this
@@ -597,4 +762,87 @@ pub struct UtxoBoxBytes {
     #[serde(rename = "boxId")]
     pub box_id: String,
     pub bytes: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Pool(Vec<ScalaUnconfirmedTransaction>);
+
+    impl NodeChainQuery for Pool {
+        fn info(&self) -> ScalaInfo {
+            unreachable!()
+        }
+        fn header_ids_at_height(&self, _height: u32) -> Vec<String> {
+            Vec::new()
+        }
+        fn full_block_by_id(&self, _header_id_hex: &str) -> Option<ScalaFullBlock> {
+            None
+        }
+        fn pool_txs_paged(&self, offset: u32, limit: u32) -> Vec<ScalaUnconfirmedTransaction> {
+            self.0
+                .iter()
+                .skip(offset as usize)
+                .take(limit as usize)
+                .cloned()
+                .collect()
+        }
+    }
+
+    fn tx(id: u8) -> ScalaUnconfirmedTransaction {
+        ScalaTransaction {
+            id: format!("{id:02x}").repeat(32),
+            inputs: Vec::new(),
+            data_inputs: Vec::new(),
+            outputs: Vec::new(),
+            size: 100,
+        }
+        .into()
+    }
+
+    #[test]
+    fn bounded_pool_scan_honours_offset_item_and_work_limits() {
+        let pool = Pool((0..10).map(tx).collect());
+        let mut seen = Vec::new();
+        let outcome = pool.pool_txs_bounded(2, 3, 100, 100_000, None, &mut |row| {
+            seen.push(row.transaction.id);
+            true
+        });
+        assert_eq!(outcome, PoolScanOutcome::ItemLimit);
+        assert_eq!(seen.len(), 3);
+        assert!(seen[0].starts_with("02"));
+
+        let mut visits = 0;
+        let outcome = pool.pool_txs_bounded(0, 100, 4, 100_000, None, &mut |_| {
+            visits += 1;
+            true
+        });
+        assert_eq!(outcome, PoolScanOutcome::ScanLimit);
+        assert_eq!(visits, 4);
+    }
+
+    #[test]
+    fn bounded_pool_scan_stops_at_byte_budget() {
+        let pool = Pool((0..3).map(tx).collect());
+        let mut visits = 0;
+        let outcome = pool.pool_txs_bounded(0, 10, 10, 150, None, &mut |_| {
+            visits += 1;
+            true
+        });
+        assert_eq!(outcome, PoolScanOutcome::ScanLimit);
+        assert_eq!(visits, 1);
+    }
+
+    #[test]
+    fn bounded_pool_scan_stops_when_visitor_cancels() {
+        let pool = Pool((0..10).map(tx).collect());
+        let mut visits = 0;
+        let outcome = pool.pool_txs_bounded(0, 100, 100, 100_000, None, &mut |_| {
+            visits += 1;
+            visits < 2
+        });
+        assert_eq!(outcome, PoolScanOutcome::Cancelled);
+        assert_eq!(visits, 2);
+    }
 }

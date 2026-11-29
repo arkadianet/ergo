@@ -247,50 +247,85 @@ fn reject_asc_fixed_order(sort: Option<&str>) -> Result<(), Box<Response>> {
     }
 }
 
-/// Overfetch confirmed unspent boxes until `limit + 1` rows SURVIVE the `keep`
-/// filter (or the reader is exhausted). Each survivor is returned WITH the
-/// reader offset just past it, so the caller can mint the resume cursor from
-/// the last survivor it actually emits — not from rows that were fetched but
-/// truncated away (e.g. by the unconfirmed overlay re-capping the merged
-/// page). Filtering after a single overfetch would let `exclude_mempool_spent`
-/// underfill the window and mis-compute `has_more`; looping fills the page.
+#[derive(Debug)]
+enum SurvivorScanError {
+    Read(ergo_indexer_types::IndexerReadError),
+    WorkLimit,
+}
+
+/// Read at most the configured indexer work budget, then apply the pool-spend
+/// filter locally. A single bounded reader call avoids repeatedly rescanning a
+/// sparse unspent history at increasing offsets.
 fn confirmed_survivors<T>(
     start: u32,
     limit: u32,
     dir: SortDir,
-    fetch: impl Fn(IdxPage, SortDir) -> Result<Vec<T>, ergo_indexer_types::IndexerReadError>,
+    scan_budget: u32,
+    filter_active: bool,
+    fetch: impl Fn(IdxPage, SortDir, u32) -> Result<Vec<T>, ergo_indexer_types::IndexerReadError>
+        + Send
+        + 'static,
     keep: impl Fn(&T) -> bool,
-) -> Result<Vec<(T, u32)>, ergo_indexer_types::IndexerReadError> {
+) -> Result<Vec<(T, u32)>, SurvivorScanError> {
     let target = limit as usize + 1;
-    let mut survivors: Vec<(T, u32)> = Vec::with_capacity(target);
-    let mut read_off = start;
-    loop {
-        let batch = fetch(
+    if filter_active && scan_budget < target as u32 {
+        return Err(SurvivorScanError::WorkLimit);
+    }
+    // The reader charges every history entry it inspects, spent entries and
+    // those skipped for the offset included, so its work allowance is the
+    // scan budget whatever the number of rows asked for (and never less than
+    // the rows of one page).
+    let work = scan_budget.max(target as u32);
+    let read = |rows: u32| {
+        fetch(
             IdxPage {
-                offset: read_off,
-                limit: target as u32,
+                offset: start,
+                limit: rows,
             },
             dir,
-        )?;
-        let batch_len = batch.len() as u32;
-        if batch_len == 0 {
-            break;
-        }
-        for (i, b) in batch.into_iter().enumerate() {
-            if keep(&b) {
-                let off_after = read_off.saturating_add(i as u32).saturating_add(1);
-                survivors.push((b, off_after));
+            work,
+        )
+        .map_err(|error| {
+            if error.is_scan_limit() {
+                SurvivorScanError::WorkLimit
+            } else {
+                SurvivorScanError::Read(error)
+            }
+        })
+    };
+    if !filter_active {
+        let batch = read(target as u32)?;
+        return Ok(batch
+            .into_iter()
+            .enumerate()
+            .map(|(i, row)| (row, start.saturating_add(i as u32).saturating_add(1)))
+            .collect());
+    }
+    // With a filter, ask for no more rows than the page needs and widen the
+    // request only while survivors are missing, so a page whose first rows
+    // survive is not refused for the rows after them.
+    let mut rows = (target as u32).min(scan_budget);
+    loop {
+        let batch = read(rows)?;
+        let exhausted = batch.len() < rows as usize;
+        let mut survivors: Vec<(T, u32)> = Vec::with_capacity(target.min(batch.len()));
+        for (i, row) in batch.into_iter().enumerate() {
+            if keep(&row) {
+                let off_after = start.saturating_add(i as u32).saturating_add(1);
+                survivors.push((row, off_after));
                 if survivors.len() >= target {
                     return Ok(survivors);
                 }
             }
         }
-        read_off = read_off.saturating_add(batch_len);
-        if batch_len < target as u32 {
-            break; // reader exhausted
+        if exhausted {
+            return Ok(survivors);
         }
+        if rows >= scan_budget {
+            return Err(SurvivorScanError::WorkLimit);
+        }
+        rows = rows.saturating_mul(2).min(scan_budget);
     }
-    Ok(survivors)
 }
 
 /// The unspent variants: confirmed page (overfetched to fill past
@@ -304,7 +339,11 @@ fn confirmed_survivors<T>(
 async fn render_unspent_page(
     state: &V1State,
     q: &UnspentQuery,
-    fetch_confirmed: impl Fn(IdxPage, SortDir) -> Result<Vec<IndexedErgoBox>, ergo_indexer_types::IndexerReadError>
+    fetch_confirmed: impl Fn(
+            IdxPage,
+            SortDir,
+            u32,
+        ) -> Result<Vec<IndexedErgoBox>, ergo_indexer_types::IndexerReadError>
         + Send
         + 'static,
     pool: impl FnOnce(bool) -> Vec<IndexedErgoBox> + Send + 'static,
@@ -322,6 +361,15 @@ async fn render_unspent_page(
     let limit_us = limit as usize;
     let include_unconfirmed = q.include_unconfirmed.unwrap_or(false);
     let exclude_spent = q.exclude_mempool_spent.unwrap_or(false);
+    let scan_budget =
+        crate::resource_limits::snapshot(&state.resource_limits).max_filtered_scan_rows;
+    if exclude_spent && scan_budget < limit + 1 {
+        return v1_error(
+            Reason::QueryTooComplex,
+            "filtered page exceeds the configured scan work budget",
+            "reduce limit or increase the node's filtered scan budget",
+        );
+    }
 
     let decode = q.decode.unwrap_or(false);
     let state = state.clone();
@@ -329,18 +377,40 @@ async fn render_unspent_page(
         .blocking
         .clone()
         .run(ReadLane::Scan, move || {
-            let confirmed = match confirmed_survivors(c_start, limit, dir, fetch_confirmed, |b| {
-                match b.box_data.box_id() {
-                    // Short-circuits when `exclude_spent` is false: every row is kept
-                    // and `is_spent_by_pool` is never consulted.
-                    Ok(id) => !exclude_spent || !state.mempool.is_spent_by_pool(&id),
-                    // Keep an un-canonicalizable row so the downstream projection
-                    // surfaces the same 500 rather than silently dropping it.
-                    Err(_) => true,
-                }
-            }) {
+            let confirmed = match confirmed_survivors(
+                c_start,
+                limit,
+                dir,
+                scan_budget,
+                exclude_spent,
+                fetch_confirmed,
+                |b| {
+                    match b.box_data.box_id() {
+                        // Short-circuits when `exclude_spent` is false: every row is kept
+                        // and `is_spent_by_pool` is never consulted.
+                        Ok(id) => !exclude_spent || !state.mempool.is_spent_by_pool(&id),
+                        // Keep an un-canonicalizable row so the downstream projection
+                        // surfaces the same 500 rather than silently dropping it.
+                        Err(_) => true,
+                    }
+                },
+            ) {
                 Ok(confirmed) => confirmed,
-                Err(error) => return super::indexer_read_failed(error),
+                Err(SurvivorScanError::WorkLimit) => {
+                    return v1_error(
+                        Reason::QueryTooComplex,
+                        "filtered page exceeds the configured scan work budget",
+                        "reduce limit or increase the node's filtered scan budget",
+                    )
+                }
+                Err(SurvivorScanError::Read(error)) if error.is_scan_limit() => {
+                    return v1_error(
+                        Reason::QueryTooComplex,
+                        "filtered page exceeds the configured scan work budget",
+                        "reduce limit or increase the node's filtered scan budget",
+                    )
+                }
+                Err(SurvivorScanError::Read(error)) => return super::indexer_read_failed(error),
             };
             // The overlay resumes past the `p` rows earlier pages already emitted, so
             // an overlay bigger than one page pages THROUGH rather than repeating.
@@ -348,6 +418,7 @@ async fn render_unspent_page(
                 pool(exclude_spent)
                     .into_iter()
                     .skip(p_start as usize)
+                    .take(limit_us + 1)
                     .collect()
             } else {
                 Vec::new()
@@ -540,7 +611,9 @@ pub async fn boxes_unspent_by_address(
     render_unspent_page(
         &state,
         &q,
-        move |page, dir| idx.address_unspent_paged(&tree_hash, page, dir),
+        move |page, dir, budget| {
+            idx.address_unspent_paged_with_budget(&tree_hash, page, dir, budget)
+        },
         move |excl| pool_unspent_for_tree(mempool.as_ref(), &tree_hash, excl),
     )
     .await
@@ -629,7 +702,9 @@ pub async fn boxes_unspent_by_ergo_tree(
     render_unspent_page(
         &state,
         &q,
-        move |page, dir| idx.address_unspent_paged(&tree_hash, page, dir),
+        move |page, dir, budget| {
+            idx.address_unspent_paged_with_budget(&tree_hash, page, dir, budget)
+        },
         move |excl| pool_unspent_for_tree(mempool.as_ref(), &tree_hash, excl),
     )
     .await
@@ -724,7 +799,7 @@ pub async fn boxes_unspent_by_template(
     render_unspent_page(
         &state,
         &q,
-        move |page, dir| idx.try_template_unspent_paged(&th, page, dir),
+        move |page, dir, budget| idx.template_unspent_paged_with_budget(&th, page, dir, budget),
         move |excl| pool_unspent_for_template(mempool.as_ref(), &th, excl),
     )
     .await
@@ -817,7 +892,7 @@ pub async fn boxes_unspent_by_token(
     render_unspent_page(
         &state,
         &q,
-        move |page, dir| idx.token_unspent_paged(&tid, page, dir),
+        move |page, dir, budget| idx.token_unspent_paged_with_budget(&tid, page, dir, budget),
         move |excl| pool_unspent_for_token(mempool.as_ref(), &tid, excl),
     )
     .await
@@ -889,16 +964,84 @@ mod tests {
     // ----- helpers -----
 
     /// A `fetch` closure over a fixed backing slice `0..n`, honoring the page
-    /// window (ASC only — enough to exercise the overfetch loop).
+    /// window and scan budget (ASC only).
     fn windowed_reader(
         n: u32,
-    ) -> impl Fn(IdxPage, SortDir) -> Result<Vec<u32>, ergo_indexer_types::IndexerReadError> {
-        move |page: IdxPage, dir: SortDir| {
+    ) -> impl Fn(IdxPage, SortDir, u32) -> Result<Vec<u32>, ergo_indexer_types::IndexerReadError>
+    {
+        move |page: IdxPage, dir: SortDir, budget: u32| {
             assert_eq!(dir, SortDir::Asc);
+            assert!(page.limit <= budget);
             Ok((page.offset..n)
                 .take(page.limit as usize)
                 .collect::<Vec<u32>>())
         }
+    }
+
+    /// A `fetch` closure that charges work as the indexer does: every entry
+    /// it inspects counts, spent (non-positive) entries and those skipped for
+    /// the offset included, and the read fails once the allowance is used up.
+    fn charging_reader(
+        history: Vec<i64>,
+    ) -> impl Fn(IdxPage, SortDir, u32) -> Result<Vec<i64>, ergo_indexer_types::IndexerReadError>
+    {
+        move |page: IdxPage, _dir: SortDir, budget: u32| {
+            let mut skip = page.offset;
+            let mut rows = Vec::new();
+            for (inspected, entry) in history.iter().enumerate() {
+                if inspected as u32 >= budget {
+                    return Err(ergo_indexer_types::IndexerReadError::scan_limit_exceeded());
+                }
+                if *entry <= 0 {
+                    continue;
+                }
+                if skip > 0 {
+                    skip -= 1;
+                    continue;
+                }
+                rows.push(*entry);
+                if rows.len() as u32 == page.limit {
+                    break;
+                }
+            }
+            Ok(rows)
+        }
+    }
+
+    #[test]
+    fn a_filtered_page_stops_once_enough_rows_survive() {
+        // 21 unspent entries, then 80 spent ones: a page of 20 needs 21
+        // inspections, well inside a budget of 100.
+        let history: Vec<i64> = (1..=21).chain((22..=101).map(|n: i64| -n)).collect();
+        let rows = confirmed_survivors(
+            0,
+            20,
+            SortDir::Asc,
+            100,
+            true,
+            charging_reader(history),
+            |_| true,
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 21);
+    }
+
+    #[test]
+    fn an_unfiltered_second_page_reads_within_the_scan_budget() {
+        // The offset's 20 entries are inspected too, so the allowance cannot
+        // be the 21 rows asked for.
+        let rows = confirmed_survivors(
+            20,
+            20,
+            SortDir::Asc,
+            100,
+            false,
+            charging_reader((1..=100).collect()),
+            |_| true,
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 21);
+        assert_eq!(rows[0], (21, 21));
     }
 
     // ----- happy path -----
@@ -911,16 +1054,29 @@ mod tests {
     fn confirmed_survivors_no_filter_reads_one_overfetch_window() {
         // limit=3, no filter: exactly limit+1 survivors, each carrying the
         // reader offset just past it.
-        let rows = confirmed_survivors(0, 3, SortDir::Asc, windowed_reader(100), |_| true).unwrap();
+        let rows =
+            confirmed_survivors(0, 3, SortDir::Asc, 4, false, windowed_reader(100), |_| true)
+                .unwrap();
         assert_eq!(rows_of(&rows), vec![0, 1, 2, 3]);
         // The limit-th (3rd) survivor sat at reader offset 2 → resumes at 3.
         assert_eq!(rows[2].1, 3);
     }
 
     #[test]
+    fn confirmed_survivors_no_filter_ignores_filtered_scan_budget() {
+        let rows =
+            confirmed_survivors(0, 3, SortDir::Asc, 0, false, windowed_reader(100), |_| true)
+                .unwrap();
+        assert_eq!(rows_of(&rows), vec![0, 1, 2, 3]);
+    }
+
+    #[test]
     fn confirmed_survivors_start_offset_advances_by_limit() {
         let rows =
-            confirmed_survivors(10, 2, SortDir::Asc, windowed_reader(100), |_| true).unwrap();
+            confirmed_survivors(10, 2, SortDir::Asc, 12, false, windowed_reader(100), |_| {
+                true
+            })
+            .unwrap();
         assert_eq!(rows_of(&rows), vec![10, 11, 12]);
         assert_eq!(rows[1].1, 12);
     }
@@ -928,14 +1084,14 @@ mod tests {
     // ----- error paths / underfill regression -----
 
     #[test]
-    fn confirmed_survivors_filter_overfetches_until_page_fills() {
-        // Keep only evens (simulating exclude_mempool_spent dropping half). A
-        // single limit+1 fetch would underfill; the loop keeps reading until
-        // limit+1 survivors exist, each with the offset PAST the rows read to
-        // reach it (no dupes, no underfill).
+    fn confirmed_survivors_filter_fills_page_within_work_budget() {
+        // Keep only evens (simulating exclude_mempool_spent dropping half). The
+        // bounded reader window still yields limit+1 survivors, each with the
+        // offset past the rows read to reach it.
         let keep_even = |v: &u32| v.is_multiple_of(2);
         let rows =
-            confirmed_survivors(0, 3, SortDir::Asc, windowed_reader(100), keep_even).unwrap();
+            confirmed_survivors(0, 3, SortDir::Asc, 7, true, windowed_reader(100), keep_even)
+                .unwrap();
         // limit+1 = 4 survivors: 0,2,4,6.
         assert_eq!(rows_of(&rows), vec![0, 2, 4, 6]);
         // 3rd survivor (value 4) sat at reader offset 4 → resumes at offset 5.
@@ -951,8 +1107,17 @@ mod tests {
         // Only 3 evens in 0..5 — short of limit+1; every survivor still
         // carries its own resume offset.
         let keep_even = |v: &u32| v.is_multiple_of(2);
-        let rows = confirmed_survivors(0, 10, SortDir::Asc, windowed_reader(5), keep_even).unwrap();
+        let rows =
+            confirmed_survivors(0, 10, SortDir::Asc, 20, true, windowed_reader(5), keep_even)
+                .unwrap();
         assert_eq!(rows_of(&rows), vec![0, 2, 4]);
         assert_eq!(rows[2].1, 5);
+    }
+
+    #[test]
+    fn confirmed_survivors_rejects_work_beyond_budget() {
+        let err = confirmed_survivors(0, 3, SortDir::Asc, 5, true, windowed_reader(100), |_| false)
+            .unwrap_err();
+        assert!(matches!(err, SurvivorScanError::WorkLimit));
     }
 }

@@ -104,6 +104,8 @@ pub enum Reason {
     BinaryUnsupported,
     InsecureUrl,
     ForbiddenTarget,
+    /// Browser origin is not permitted for this endpoint.
+    OriginNotAllowed,
 
     // ----- tx/submit domain (frozen bare verbs — `map_submit_error`) -----
     Deserialize,
@@ -279,6 +281,9 @@ impl Reason {
             | UnresolvedInput
             | CostLimit
             | TooDeep => StatusCode::BAD_REQUEST,
+
+            // 403 — request origin is not permitted
+            OriginNotAllowed => StatusCode::FORBIDDEN,
 
             // 422 — well-formed but unsupported intent (additive path)
             UnsupportedIntent => StatusCode::UNPROCESSABLE_ENTITY,
@@ -486,6 +491,11 @@ mod tests {
             (BinaryUnsupported, "binary_unsupported", br),
             (InsecureUrl, "insecure_url", br),
             (ForbiddenTarget, "forbidden_target", br),
+            (
+                OriginNotAllowed,
+                "origin_not_allowed",
+                StatusCode::FORBIDDEN,
+            ),
             // unsupported intent (422)
             (
                 UnsupportedIntent,
@@ -629,11 +639,11 @@ mod tests {
     }
 
     #[test]
-    fn contract_covers_exactly_one_hundred_twenty_reasons_no_duplicates() {
+    fn contract_covers_exactly_one_hundred_twenty_one_reasons_no_duplicates() {
         use std::collections::BTreeSet;
         let rows = contract();
-        assert_eq!(rows.len(), 120, "expected 120 canonical reasons");
+        assert_eq!(rows.len(), 121, "expected 121 canonical reasons");
         let wires: BTreeSet<&str> = rows.iter().map(|(_, w, _)| *w).collect();
-        assert_eq!(wires.len(), 120, "wire strings must be unique");
+        assert_eq!(wires.len(), 121, "wire strings must be unique");
     }
 }

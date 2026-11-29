@@ -79,12 +79,14 @@ impl IndexerHandle {
         query: impl FnOnce() -> Result<T, IndexerReadError>,
     ) -> Result<T, IndexerReadError> {
         query().inspect_err(|error| {
-            tracing::warn!(%error, "indexer read failed");
-            *self
-                .inner
-                .read_error
-                .write()
-                .unwrap_or_else(|p| p.into_inner()) = Some(error.clone());
+            if !error.is_scan_limit() {
+                tracing::warn!(%error, "indexer read failed");
+                *self
+                    .inner
+                    .read_error
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner()) = Some(error.clone());
+            }
         })
     }
 
@@ -95,10 +97,21 @@ impl IndexerHandle {
         dir: SortDir,
         unspent: bool,
     ) -> Result<Vec<IndexedBoxDto>, IndexerReadError> {
+        self.box_page_with_budget(owner, page, dir, unspent, u32::MAX)
+    }
+
+    fn box_page_with_budget(
+        &self,
+        owner: PageOwner,
+        page: Page,
+        dir: SortDir,
+        unspent: bool,
+        max_scan_rows: u32,
+    ) -> Result<Vec<IndexedBoxDto>, IndexerReadError> {
         self.read(|| {
             let reader = self.query_store()?.page_reader().map_err(read_error)?;
             let entries = reader
-                .entries(owner, page, dir, unspent)
+                .entries_with_budget(owner, page, dir, unspent, max_scan_rows)
                 .map_err(read_error)?
                 .unwrap_or_default();
             entries
@@ -496,6 +509,22 @@ impl IndexerQuery for IndexerHandle {
         self.box_page(PageOwner::AddressBoxes(*hash), page, dir, true)
     }
 
+    fn address_unspent_paged_with_budget(
+        &self,
+        hash: &TreeHash,
+        page: Page,
+        dir: SortDir,
+        max_scan_rows: u32,
+    ) -> Result<Vec<IndexedBoxDto>, IndexerReadError> {
+        self.box_page_with_budget(
+            PageOwner::AddressBoxes(*hash),
+            page,
+            dir,
+            true,
+            max_scan_rows,
+        )
+    }
+
     fn address_total_txs(&self, hash: &TreeHash) -> Result<u64, IndexerReadError> {
         self.read(|| {
             Ok(self
@@ -533,6 +562,16 @@ impl IndexerQuery for IndexerHandle {
         dir: SortDir,
     ) -> Result<Vec<IndexedBoxDto>, IndexerReadError> {
         self.box_page(PageOwner::Template(*hash), page, dir, true)
+    }
+
+    fn template_unspent_paged_with_budget(
+        &self,
+        hash: &TemplateHash,
+        page: Page,
+        dir: SortDir,
+        max_scan_rows: u32,
+    ) -> Result<Vec<IndexedBoxDto>, IndexerReadError> {
+        self.box_page_with_budget(PageOwner::Template(*hash), page, dir, true, max_scan_rows)
     }
 
     fn template_total_boxes(&self, hash: &TemplateHash) -> Result<u64, IndexerReadError> {
@@ -580,6 +619,16 @@ impl IndexerQuery for IndexerHandle {
         dir: SortDir,
     ) -> Result<Vec<IndexedBoxDto>, IndexerReadError> {
         self.box_page(PageOwner::Token(*id), page, dir, true)
+    }
+
+    fn token_unspent_paged_with_budget(
+        &self,
+        id: &TokenId,
+        page: Page,
+        dir: SortDir,
+        max_scan_rows: u32,
+    ) -> Result<Vec<IndexedBoxDto>, IndexerReadError> {
+        self.box_page_with_budget(PageOwner::Token(*id), page, dir, true, max_scan_rows)
     }
 
     fn token_total_boxes(&self, id: &TokenId) -> Result<u64, IndexerReadError> {
@@ -670,7 +719,11 @@ fn slice_paged(entries: &[i64], page: Page, dir: SortDir) -> Vec<i64> {
 }
 
 fn read_error(error: IndexerError) -> IndexerReadError {
-    IndexerReadError::new(error.to_string())
+    if matches!(error, IndexerError::ScanLimitExceeded) {
+        IndexerReadError::scan_limit_exceeded()
+    } else {
+        IndexerReadError::new(error.to_string())
+    }
 }
 
 /// Resolve every referenced row. Missing rows inside a page are inconsistent

@@ -28,8 +28,10 @@
 //! When connect-info is absent the request is bucketed under a shared
 //! "unknown" key — bounded, never exempt.
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -170,6 +172,45 @@ impl GovernorConfig {
 struct Bucket {
     tokens: f64,
     last: Instant,
+    generation: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Score(f64);
+
+impl PartialEq for Score {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.total_cmp(&other.0) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for Score {}
+
+impl PartialOrd for Score {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Score {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct RankEntry {
+    score: Score,
+    generation: u64,
+    ip: IpAddr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct IdleEntry {
+    never: bool,
+    at: Instant,
+    generation: u64,
+    ip: IpAddr,
 }
 
 /// The shared, node-wide rate/cost governor. Construct once
@@ -177,8 +218,12 @@ struct Bucket {
 /// ([`Governor::state`]) for each mounted subtree.
 #[derive(Debug)]
 pub struct Governor {
+    epoch: Instant,
     config: std::sync::RwLock<GovernorConfig>,
     buckets: Mutex<HashMap<IpAddr, Bucket>>,
+    generation: AtomicU64,
+    rank: Mutex<BinaryHeap<RankEntry>>,
+    idle_full: Mutex<BinaryHeap<Reverse<IdleEntry>>>,
 }
 
 /// Outcome of a bucket charge: either allowed, or throttled with the
@@ -194,8 +239,12 @@ impl Governor {
     pub fn new(config: GovernorConfig) -> Result<Arc<Self>, GovernorConfigError> {
         config.validate()?;
         Ok(Arc::new(Self {
+            epoch: Instant::now(),
             config: std::sync::RwLock::new(config),
             buckets: Mutex::new(HashMap::new()),
+            generation: AtomicU64::new(1),
+            rank: Mutex::new(BinaryHeap::new()),
+            idle_full: Mutex::new(BinaryHeap::new()),
         }))
     }
 
@@ -211,24 +260,18 @@ impl Governor {
                 .min(current.burst)
                 .min(config.burst);
             bucket.last = now;
-        }
-        if buckets.len() > config.max_tracked_ips {
-            // A live cap reduction can remove many entries at once. Sort once
-            // instead of leaving repeated full-table scans to the next charge.
-            // As with normal cap eviction, retain the most depleted clients.
-            let mut candidates: Vec<_> = buckets
-                .iter()
-                .map(|(&ip, bucket)| (ip, bucket.tokens))
-                .collect();
-            candidates.sort_unstable_by(|a, b| {
-                b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
-            });
-            let remove_count = buckets.len() - config.max_tracked_ips;
-            for (ip, _) in candidates.into_iter().take(remove_count) {
-                buckets.remove(&ip);
-            }
+            bucket.generation = self.generation.fetch_add(1, Ordering::Relaxed);
         }
         *current = config;
+        self.rebuild_indexes(&buckets, &current);
+        let before = buckets.len();
+        self.enforce_cap(&mut buckets, &current, now);
+        if buckets.len() < before {
+            // A lowered cap evicted clients: drop the table's and the
+            // indexes' spare capacity so later scans follow the survivors.
+            buckets.shrink_to_fit();
+            self.rebuild_indexes(&buckets, &current);
+        }
         Ok(())
     }
 
@@ -253,6 +296,7 @@ impl Governor {
         let bucket = map.entry(ip).or_insert(Bucket {
             tokens: burst,
             last: now,
+            generation: 0,
         });
         let elapsed = now.saturating_duration_since(bucket.last).as_secs_f64();
         bucket.tokens = (bucket.tokens + elapsed * refill).min(burst);
@@ -272,52 +316,150 @@ impl Governor {
                 retry_after_secs: secs.max(1),
             }
         };
-
+        bucket.generation = self.generation.fetch_add(1, Ordering::Relaxed);
+        self.index_bucket(ip, bucket, &config);
         if map.len() > config.max_tracked_ips {
-            let cutoff = config.idle_prune_after;
-            // Virtual token count: stored tokens plus the refill accrued while
-            // idle (capped at burst) — the SAME recompute the live charge does.
-            // An idle bucket's stored `tokens` is stale, so the passes below must
-            // use this, never `b.tokens` directly.
-            let virtual_tokens = |b: &Bucket| {
-                let idle = now.saturating_duration_since(b.last).as_secs_f64();
-                (b.tokens + idle * refill).min(burst)
-            };
-            // Pass 1 (lossless): drop a bucket only once it is idle past the
-            // cutoff AND has virtually refilled to full — a fresh entry also
-            // starts at `burst`, so nothing is lost. A drained bucket keeps its
-            // outstanding deficit (dropping it would refund the penalty).
-            map.retain(|_, b| {
-                let idle = now.saturating_duration_since(b.last);
-                virtual_tokens(b) < burst || idle < cutoff
-            });
-            // Pass 2 (hard bound): pass 1 cannot shrink a table full of ACTIVE
-            // peers (all `idle < cutoff`), so on its own `max_tracked_ips` never
-            // bounds memory — a flood of distinct live IPs (trivial over IPv6)
-            // grows the map without limit (a memory-exhaustion DoS). Evict the
-            // LEAST-throttled buckets (highest virtual tokens) down to the cap: a
-            // near-full bucket sheds ~no enforcement when evicted (recreated at
-            // `burst`), while a drained/throttled bucket keeps its penalty.
-            // Losing perfect per-IP tracking for the least-penalized IPs is the
-            // correct trade against unbounded memory. Only a fresh insert can
-            // exceed the cap, so in steady state this evicts at most one bucket
-            // per charge.
-            while map.len() > config.max_tracked_ips {
-                let Some(victim) = map
-                    .iter()
-                    .max_by(|(_, a), (_, b)| {
-                        virtual_tokens(a)
-                            .partial_cmp(&virtual_tokens(b))
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    })
-                    .map(|(&ip, _)| ip)
-                else {
-                    break;
-                };
-                map.remove(&victim);
-            }
+            self.enforce_cap(&mut map, &config, now);
         }
+        self.maybe_rebuild_indexes(&map, &config);
         outcome
+    }
+
+    fn rank_score(&self, bucket: &Bucket, config: &GovernorConfig) -> f64 {
+        let age = bucket
+            .last
+            .saturating_duration_since(self.epoch)
+            .as_secs_f64();
+        bucket.tokens - age * config.refill_per_sec
+    }
+
+    fn index_bucket(&self, ip: IpAddr, bucket: &Bucket, config: &GovernorConfig) {
+        self.rank
+            .lock()
+            .expect("governor rank poisoned")
+            .push(RankEntry {
+                score: Score(self.rank_score(bucket, config)),
+                generation: bucket.generation,
+                ip,
+            });
+        let deficit = (config.burst - bucket.tokens).max(0.0);
+        let refill_delay = deficit / config.refill_per_sec;
+        let delay = config.idle_prune_after.as_secs_f64().max(refill_delay);
+        let duration =
+            std::time::Duration::try_from_secs_f64(delay).unwrap_or(std::time::Duration::MAX);
+        let at = bucket.last.checked_add(duration);
+        self.idle_full
+            .lock()
+            .expect("governor idle index poisoned")
+            .push(Reverse(IdleEntry {
+                never: at.is_none(),
+                at: at.unwrap_or(bucket.last),
+                generation: bucket.generation,
+                ip,
+            }));
+    }
+
+    fn rebuild_indexes(&self, map: &HashMap<IpAddr, Bucket>, config: &GovernorConfig) {
+        let mut rank = self.rank.lock().expect("governor rank poisoned");
+        let mut idle = self.idle_full.lock().expect("governor idle index poisoned");
+        rank.clear();
+        idle.clear();
+        // Keep room for the buckets about to be indexed and no more, so a
+        // table that shrank does not hold its old allocation.
+        rank.shrink_to(map.len());
+        idle.shrink_to(map.len());
+        for (&ip, bucket) in map {
+            rank.push(RankEntry {
+                score: Score(self.rank_score(bucket, config)),
+                generation: bucket.generation,
+                ip,
+            });
+            let deficit = (config.burst - bucket.tokens).max(0.0);
+            let delay = config
+                .idle_prune_after
+                .as_secs_f64()
+                .max(deficit / config.refill_per_sec);
+            let duration =
+                std::time::Duration::try_from_secs_f64(delay).unwrap_or(std::time::Duration::MAX);
+            let at = bucket.last.checked_add(duration);
+            idle.push(Reverse(IdleEntry {
+                never: at.is_none(),
+                at: at.unwrap_or(bucket.last),
+                generation: bucket.generation,
+                ip,
+            }));
+        }
+    }
+
+    fn maybe_rebuild_indexes(&self, map: &HashMap<IpAddr, Bucket>, config: &GovernorConfig) {
+        let indexed = self.rank.lock().expect("governor rank poisoned").len()
+            + self
+                .idle_full
+                .lock()
+                .expect("governor idle index poisoned")
+                .len();
+        // Each bucket has up to three live entries and every charge leaves
+        // stale ones behind. Allowing as many stale entries again as live ones
+        // keeps the heaps bounded while a rebuild, which walks every bucket,
+        // comes round only after a number of charges proportional to the map.
+        if indexed > map.len().saturating_mul(6).saturating_add(64) {
+            self.rebuild_indexes(map, config);
+        }
+    }
+
+    fn next_idle_full(&self, map: &HashMap<IpAddr, Bucket>, now: Instant) -> Option<IpAddr> {
+        let mut idle = self.idle_full.lock().expect("governor idle index poisoned");
+        while let Some(Reverse(entry)) = idle.peek() {
+            if map
+                .get(&entry.ip)
+                .is_none_or(|bucket| bucket.generation != entry.generation)
+            {
+                idle.pop();
+                continue;
+            }
+            if entry.never || entry.at > now {
+                return None;
+            }
+            let ip = entry.ip;
+            idle.pop();
+            return Some(ip);
+        }
+        None
+    }
+
+    fn next_rank_victim(&self, map: &HashMap<IpAddr, Bucket>) -> Option<IpAddr> {
+        let mut rank = self.rank.lock().expect("governor rank poisoned");
+        while let Some(entry) = rank.peek() {
+            if map
+                .get(&entry.ip)
+                .is_none_or(|bucket| bucket.generation != entry.generation)
+            {
+                rank.pop();
+                continue;
+            }
+            // A live head is the victim: a fully refilled bucket holds
+            // `burst` tokens, which no other bucket exceeds, and a partial
+            // one is the least throttled of those left.
+            return Some(entry.ip);
+        }
+        None
+    }
+
+    fn enforce_cap(
+        &self,
+        map: &mut HashMap<IpAddr, Bucket>,
+        config: &GovernorConfig,
+        now: Instant,
+    ) {
+        while map.len() > config.max_tracked_ips {
+            let victim = self
+                .next_idle_full(map, now)
+                .or_else(|| self.next_rank_victim(map));
+            let Some(ip) = victim else {
+                break;
+            };
+            map.remove(&ip);
+        }
     }
 
     /// Charge `cost` tokens to `ip`'s bucket now.
@@ -833,6 +975,55 @@ mod tests {
         assert!(map.contains_key(&ip(1)), "throttled bucket must survive");
         assert!(!map.contains_key(&ip(2)), "least-throttled bucket evicted");
         assert_eq!(map.len(), 1, "table held at the cap");
+    }
+
+    #[test]
+    fn hard_eviction_orders_by_refill_adjusted_virtual_tokens() {
+        let gov = Governor::new(GovernorConfig {
+            refill_per_sec: 1.0,
+            burst: 2000.0,
+            max_tracked_ips: 1,
+            idle_prune_after: Duration::from_secs(10_000),
+            ..Default::default()
+        })
+        .unwrap();
+        let older = Instant::now();
+        let now = older + Duration::from_secs(1000);
+        let mut map = HashMap::new();
+        map.insert(
+            ip(81),
+            Bucket {
+                tokens: 100.0,
+                last: older,
+                generation: 1,
+            },
+        );
+        map.insert(
+            ip(82),
+            Bucket {
+                tokens: 1000.0,
+                last: now,
+                generation: 2,
+            },
+        );
+        for (&ip, bucket) in &map {
+            gov.index_bucket(ip, bucket, &gov.config.read().unwrap());
+        }
+        gov.enforce_cap(&mut map, &gov.config.read().unwrap(), now);
+        assert!(!map.contains_key(&ip(81)));
+        assert!(map.contains_key(&ip(82)));
+    }
+
+    #[test]
+    fn repeated_charges_keep_lazy_indexes_bounded() {
+        let gov = tight_governor(1000.0);
+        let client = ip(77);
+        for _ in 0..10_000 {
+            let _ = gov.charge_at(client, 1.0, Instant::now());
+        }
+        let indexed = gov.rank.lock().unwrap().len() + gov.idle_full.lock().unwrap().len();
+        // The rebuild threshold: stale entries are allowed up to this bound.
+        assert!(indexed <= 6 * gov.buckets.lock().unwrap().len() + 64);
     }
 
     // ----- proxy loopback-trust withdrawal -----

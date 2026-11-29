@@ -87,6 +87,11 @@ impl BudgetedJsonArray {
         Ok(())
     }
 
+    /// Bytes still available for array entries, excluding the closing bracket.
+    pub fn remaining(&self) -> usize {
+        self.budget.saturating_sub(self.buf.len() + 1)
+    }
+
     /// Close the array and return the JSON bytes.
     pub fn finish(mut self) -> Result<Vec<u8>, OverBudget> {
         if self.buf.len() + 1 > self.budget {
@@ -116,6 +121,17 @@ impl Write for BudgetedJsonArray {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+/// Serialize one JSON value within an exact byte budget.
+pub fn budgeted_json_bytes<T: serde::Serialize>(
+    value: &T,
+    budget: usize,
+) -> Result<Vec<u8>, OverBudget> {
+    let mut array = BudgetedJsonArray::new(budget);
+    array.push(value)?;
+    let bytes = array.finish()?;
+    Ok(bytes[1..bytes.len() - 1].to_vec())
 }
 
 /// A `200 application/json` response carrying pre-serialized bytes.
@@ -191,6 +207,17 @@ mod tests {
         let pushed: Result<Vec<()>, OverBudget> = items.iter().map(|i| array.push(i)).collect();
         assert!(pushed.is_err() || array.finish().is_err());
         assert!(BudgetedJsonArray::new(0).finish().is_err());
+    }
+
+    #[test]
+    fn budgeted_json_value_matches_serde_and_enforces_exact_budget() {
+        let value = serde_json::json!({"a": 1});
+        let expected = serde_json::to_vec(&value).unwrap();
+        assert_eq!(
+            budgeted_json_bytes(&value, expected.len() + 2).unwrap(),
+            expected
+        );
+        assert!(budgeted_json_bytes(&value, expected.len() + 1).is_err());
     }
 
     #[test]
