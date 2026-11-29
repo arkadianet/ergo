@@ -328,16 +328,24 @@ pub(in crate::evaluator) fn eval_xor(
             if crate::evaluator::helpers::is_coll_value(&l)
                 && crate::evaluator::helpers::is_coll_value(&r) =>
         {
-            let items = |v: Value| match v {
-                Value::Tuple(items) => Ok(items.to_vec()),
-                other => {
-                    crate::evaluator::helpers::collection_to_values(other, cx.ctx).map(|c| c.1)
+            let (len_l, len_r) = (
+                super::super::cost::collection_len(&l, cx.ctx),
+                super::super::cost::collection_len(&r, cx.ctx),
+            );
+            let n = len_l.min(len_r);
+            add_cost_per_item(cx.cost, 0x9B, n as u32)?;
+            check_pre_jit_xor_lengths(len_l, len_r, cx)?;
+            // Only the items the zip reaches are unpacked.
+            let items = |v: Value| {
+                let v = crate::evaluator::helpers::fast_slice(&v, 0, n).unwrap_or(v);
+                match v {
+                    Value::Tuple(items) => Ok(items.iter().take(n).cloned().collect::<Vec<_>>()),
+                    other => {
+                        crate::evaluator::helpers::collection_to_values(other, cx.ctx).map(|c| c.1)
+                    }
                 }
             };
             let (a, b) = (items(l)?, items(r)?);
-            let n = a.len().min(b.len());
-            add_cost_per_item(cx.cost, 0x9B, n as u32)?;
-            check_pre_jit_xor_lengths(a.len(), b.len(), cx)?;
             let mut out = Vec::with_capacity(n);
             for pair in a.iter().zip(b.iter()) {
                 match pair {

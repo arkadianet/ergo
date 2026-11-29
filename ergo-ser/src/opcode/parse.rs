@@ -161,6 +161,7 @@ fn parse_typed_expr(
             }
         }
     }
+    let filtered_children = children.clone();
     let mut children = children.into_iter();
     let tpe = crate::ergo_tree::root_type::infer_node_type(
         &expr,
@@ -190,13 +191,18 @@ fn parse_typed_expr(
         // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/SigmaBuilder.scala#L686-L703
         // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/serialization/ConcreteCollectionSerializer.scala#L33-L39
         if let Expr::Op(node) = &expr {
-            let reads_all = matches!(
-                node.payload,
-                Payload::ValDef { .. }
-                    | Payload::FunDef { .. }
-                    | Payload::MethodCall { .. }
-                    | Payload::ConcreteCollection { .. }
-            ) || (0x8F..=0x94).contains(&node.opcode);
+            // A property call with explicit type arguments substitutes them
+            // into the method and never asks for its receiver's type.
+            let untyped_receiver = node.opcode == 0xDB
+                && matches!(&node.payload, Payload::MethodCall { type_args, .. } if !type_args.is_empty());
+            let reads_all = !untyped_receiver
+                && (matches!(
+                    node.payload,
+                    Payload::ValDef { .. }
+                        | Payload::FunDef { .. }
+                        | Payload::MethodCall { .. }
+                        | Payload::ConcreteCollection { .. }
+                ) || (0x8F..=0x94).contains(&node.opcode));
             if reads_all && check_type_reads {
                 for t in &children {
                     t.as_ref().map_err(|e| e.into_read_error())?;
@@ -211,7 +217,36 @@ fn parse_typed_expr(
         let tpe = constructors.node_type_with_constants(&expr, &children, types.constants);
         types.constructor_children.last_mut().unwrap().push(tpe);
     }
-    types.raw_children.push(tpe.clone());
+    // The unfiltered type of a parent whose own type was withheld only
+    // because a child's type holds a type variable: inferred again from the
+    // children's unfiltered types. Nodes that read or write bindings keep the
+    // type the first pass gave them.
+    let raw_tpe = match (&tpe, &expr) {
+        (None, Expr::Op(node))
+            if !matches!(
+                node.payload,
+                Payload::ValDef { .. } | Payload::FunDef { .. } | Payload::ValUse { .. }
+            ) && raw_children
+                .iter()
+                .zip(&filtered_children)
+                .any(|(raw, filtered)| raw.is_some() && filtered.is_none()) =>
+        {
+            let mut raw = raw_children.iter().cloned();
+            crate::ergo_tree::root_type::infer_node_type(
+                &expr,
+                &mut Default::default(),
+                types.constants,
+                true,
+                true,
+                &mut |child, _, _| match child {
+                    Expr::Const { tpe, .. } => raw.next().unwrap_or_else(|| Some(tpe.clone())),
+                    _ => raw.next().flatten(),
+                },
+            )
+        }
+        _ => tpe.clone(),
+    };
+    types.raw_children.push(raw_tpe);
     parent_types.push(tpe.filter(crate::ergo_tree::root_type::type_is_precise));
     // `ValDefSerializer` stores the binding once its rhs is parsed.
     if let Expr::Op(IrNode {

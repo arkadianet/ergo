@@ -512,6 +512,11 @@ pub(super) fn update_digest(
             updated.digest = b.into_vec();
             Ok(Value::AvlTree(updated))
         }
+        // A tuple of other than two items is kept as the `Coll[Any]` it is.
+        Value::Tuple(items) => Ok(Value::AvlTreeAnyDigest(Box::new((
+            updated,
+            Value::CollGeneric(items.to_vec().into(), Box::new(SigmaType::SAny)),
+        )))),
         other => Ok(Value::AvlTreeAnyDigest(Box::new((updated, other)))),
     }
 }

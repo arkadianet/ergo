@@ -86,7 +86,10 @@ pub(in crate::evaluator) fn eval_method_call(
     };
     // These methods resolve their type argument's runtime type before they
     // read anything.
-    if matches!((type_id, method_id), (99, 19) | (101, 12) | (106, 9)) {
+    if matches!(
+        (type_id, method_id),
+        (99, 19) | (101, 12) | (106, 4) | (106, 9)
+    ) {
         for tpe in type_args {
             crate::evaluator::helpers::check_rtype(tpe)?;
         }

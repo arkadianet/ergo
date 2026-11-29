@@ -393,9 +393,15 @@ pub fn sigma_to_value(tpe: &SigmaType, val: &SigmaValue) -> Result<Value, EvalEr
             check_stored_rtype(inner)?;
             // Scala allocates a typed array for `.value`; a Tuple node returns
             // Coll[Any], which cannot be stored in a Tuple2 array.
+            // An item type of other than two items is an object array there
+            // and takes each item's `Coll[Any]` as it is: the stored node's
+            // value is built without the in-script type check.
+            let object_items = matches!(&**inner, SigmaType::STuple(ts) if ts.len() != 2);
             for item in items {
                 let value = sigma_to_value(inner, item)?;
-                super::super::opcodes::binding::check_runtime_tuple_type(inner, &value)?;
+                if !object_items {
+                    super::super::opcodes::binding::check_runtime_tuple_type(inner, &value)?;
+                }
             }
             let coll = if matches!(inner.as_ref(), SigmaType::SBoolean) {
                 CollValue::BoolBits(
@@ -560,15 +566,31 @@ pub fn sigma_to_value(tpe: &SigmaType, val: &SigmaValue) -> Result<Value, EvalEr
                         // The data reader gives a collection of non-pair
                         // tuples the item type `Coll[Any]`, not the tuple
                         // type.
-                        _ => Ok(Value::CollGeneric(
-                            items.into(),
-                            Box::new(match elem_type {
-                                SigmaType::STuple(ts) if ts.len() != 2 => {
-                                    SigmaType::SColl(Box::new(SigmaType::SAny))
-                                }
-                                other => other.clone(),
-                            }),
-                        )),
+                        _ => {
+                            let tuple_items =
+                                matches!(elem_type, SigmaType::STuple(ts) if ts.len() != 2);
+                            if !tuple_items {
+                                return Ok(Value::CollGeneric(
+                                    items.into(),
+                                    Box::new(elem_type.clone()),
+                                ));
+                            }
+                            // Each item is itself read as a `Coll[Any]`.
+                            let any = || Box::new(SigmaType::SAny);
+                            let items: Vec<Value> = items
+                                .into_iter()
+                                .map(|item| match item {
+                                    Value::Tuple(parts) => {
+                                        Value::CollGeneric(parts.to_vec().into(), any())
+                                    }
+                                    other => other,
+                                })
+                                .collect();
+                            Ok(Value::CollGeneric(
+                                items.into(),
+                                Box::new(SigmaType::SColl(any())),
+                            ))
+                        }
                     }
                 }
                 // A `Bytes` payload is only consistent with element type
@@ -611,6 +633,10 @@ pub fn sigma_to_value(tpe: &SigmaType, val: &SigmaValue) -> Result<Value, EvalEr
         ) => {
             use ergo_ser::register::RegisterId;
             let mut r = ergo_primitives::reader::VlqReader::new(bytes);
+            // These bytes were accepted when the tree holding the constant
+            // was read, under that tree's version; this second read only
+            // rebuilds the box and applies no version gate of its own.
+            r.set_ergo_tree_version(Some(3));
             let ergo_box = ergo_ser::ergo_box::read_accepted_ergo_box(&mut r).map_err(|e| {
                 EvalError::TypeError {
                     expected: "valid SBox constant",

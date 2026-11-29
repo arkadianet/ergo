@@ -149,9 +149,26 @@ pub(super) fn get_or_else(
 
 /// Item equality of `indexOf`, `startsWith` and `endsWith` for two integral
 /// items of different widths: the reference compares boxed items with `==`,
-/// which compares numbers by value whatever their class. `None` for any other
-/// pair of items.
+/// which compares numbers by value whatever their class, and an option or a
+/// pair compares its contents the same way. `None` for any other pair of
+/// items.
 fn numeric_items_equal(a: &Value, b: &Value) -> Option<bool> {
+    match (a, b) {
+        (Value::Opt(Some(x)), Value::Opt(Some(y))) => return numeric_items_equal(x, y),
+        (Value::Tuple(x), Value::Tuple(y)) if x.len() == 2 && y.len() == 2 => {
+            // Only when a component needs the by-value rule; equal classes
+            // keep the ordinary comparison.
+            let first = numeric_items_equal(&x[0], &y[0]);
+            let second = numeric_items_equal(&x[1], &y[1]);
+            return match (first, second) {
+                (None, None) => None,
+                (first, second) => Some(
+                    first.unwrap_or_else(|| x[0] == y[0]) && second.unwrap_or_else(|| x[1] == y[1]),
+                ),
+            };
+        }
+        _ => {}
+    }
     fn integral(v: &Value) -> Option<i64> {
         match v {
             Value::Byte(n) => Some(i64::from(*n)),
@@ -305,6 +322,14 @@ pub(super) fn starts_ends_with(
     // A strict receiver casts the argument's array to its own class.
     if let Some(class) = crate::evaluator::helpers::strict_class(&obj_val) {
         if !crate::evaluator::helpers::coll_fits_strict(class, &prefix_val, true) {
+            return Err(crate::evaluator::helpers::strict_class_mismatch(
+                class,
+                &prefix_val,
+            ));
+        }
+        // A two-column receiver compares side by side, so a specialised
+        // column casts the argument's side.
+        if !crate::evaluator::helpers::pair_columns_fit(&obj_val, &prefix_val) {
             return Err(crate::evaluator::helpers::strict_class_mismatch(
                 class,
                 &prefix_val,
@@ -542,7 +567,14 @@ pub(super) fn flat_map(
                         }
                     }
                 }
-                let result = first_shape
+                // An empty result is a collection of the lambda's declared
+                // item type.
+                let declared = match crate::evaluator::static_types::node_type(&body) {
+                    Some(SigmaType::SColl(elem)) => Some(empty_coll_for_elem(&elem)),
+                    _ => None,
+                };
+                let result = declared
+                    .or(first_shape)
                     .or_else(|| {
                         flatmap_output_elem_type(&body, &bindings, cx.constants)
                             .map(|b| empty_coll_for_elem(&b))
@@ -567,8 +599,7 @@ pub(super) fn flat_map(
             // whatever class an empty first part has.
             let elem_type = match crate::evaluator::static_types::node_type(&body) {
                 Some(SigmaType::SColl(declared))
-                    if sigma_type_to_coll_kind(&declared).is_some()
-                        && collection_len(&inner_colls[0], cx.ctx) == 0 =>
+                    if collection_len(&inner_colls[0], cx.ctx) == 0 =>
                 {
                     *declared
                 }
@@ -588,6 +619,23 @@ pub(super) fn flat_map(
             if let Some(SigmaType::SColl(declared)) =
                 crate::evaluator::static_types::node_type(&body)
             {
+                // An array of `Unit` takes a count, not the items.
+                if *declared == SigmaType::SUnit {
+                    let total: usize = inner_colls
+                        .iter()
+                        .map(|part| collection_len(part, cx.ctx))
+                        .sum();
+                    let units = Value::CollGeneric(
+                        vec![Value::Unit; total].into(),
+                        Box::new(SigmaType::SUnit),
+                    );
+                    return flatten_flat_map_results(
+                        CollKind::Tuple,
+                        SigmaType::SUnit,
+                        vec![units],
+                        cx,
+                    );
+                }
                 for part in &inner_colls {
                     if !part_fits_item_class(&declared, part, cx.ctx)? {
                         return Err(EvalError::TypeError {
@@ -910,6 +958,13 @@ pub(super) fn patch(
     })?;
     let (kind, mut items) = collection_to_values(obj_val, cx.ctx)?;
     let (_patch_kind, patch_items) = collection_to_values(patch_val, cx.ctx)?;
+    // An array of `Unit` takes a count, not the items: whatever is appended
+    // becomes that many units.
+    let patch_items = if elem_type == SigmaType::SUnit {
+        vec![Value::Unit; patch_items.len()]
+    } else {
+        patch_items
+    };
     // Each patched-in element must be assignable to the receiver's element
     // type: Scala's `patch(_, patch: Coll[A], _)` is backed by `Array[A]`, so a
     // foreign element throws ArrayStoreException. An empty patch writes nothing
@@ -1222,7 +1277,11 @@ pub(super) fn updated(
             // surface its inner as `SAny`) flows through a
             // carrier tagged `SOption(concreteT)` — matching
             // Scala's `Coll[Option[T]].updated(i, None)`.
-            if !item_fits(&elem_type, &elem_ty, false) {
+            // Pairs held in one array take any pair.
+            let any_pair = coll.is_one_array()
+                && matches!(&elem_ty, SigmaType::STuple(ts) if ts.len() == 2)
+                && matches!(&*elem_type, SigmaType::STuple(ts) if ts.len() == 2);
+            if !any_pair && !item_fits(&elem_type, &elem_ty, false) {
                 return Err(EvalError::TypeError {
                     expected: "matching element type for Coll.updated",
                     got: format!("{elem_type:?} vs {elem_ty:?}"),

@@ -846,6 +846,8 @@ fn eval_op(
         (0xE9, _) => opcodes::errors::eval_mod_q_e9(),
         (0xF1, _) => opcodes::errors::eval_bit_inversion(),
 
+        // A tagged variable has no evaluation: the reference throws on it.
+        (0x71, _) => Err(EvalError::NotExecutable(0x71, "TaggedVariable")),
         _ => Err(EvalError::UnsupportedOpcode(node.opcode)),
     }
 }
