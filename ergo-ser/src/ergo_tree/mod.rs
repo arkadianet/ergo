@@ -27,7 +27,7 @@ mod read;
 pub(crate) mod root_type;
 #[cfg(test)]
 mod tests;
-mod type_infer;
+pub(crate) mod type_infer;
 
 pub(crate) use gates::check_tree_version_value_supported;
 pub use gates::{

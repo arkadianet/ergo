@@ -62,6 +62,9 @@ struct ParseTypes<'a> {
     constructors: Option<super::ConstructorTypes>,
     check_substitution_constructors: bool,
     constructor_children: Vec<Vec<super::ConstructorType>>,
+    /// The node types of the children parsed so far, before the precision
+    /// filter: a function type keeps its type variables here.
+    raw_children: Vec<Option<SigmaType>>,
 }
 
 impl Default for ParseTypes<'_> {
@@ -72,6 +75,7 @@ impl Default for ParseTypes<'_> {
             constructors: Some(Default::default()),
             constructor_children: vec![Vec::new()],
             check_substitution_constructors: false,
+            raw_children: Vec::new(),
         }
     }
 }
@@ -113,7 +117,50 @@ fn parse_typed_expr(
         types.constructor_children.push(Vec::new());
     }
     let mut children = Vec::new();
+    let raw_start = types.raw_children.len();
     let expr = parse_node(r, depth, version, types, &mut children)?;
+    let raw_children = types.raw_children.split_off(raw_start);
+    // `MethodCall.tpe` is computed when the node is built, so a substitution
+    // the reference cannot build fails the parse with a RuntimeException.
+    if let Expr::Op(node) = &expr {
+        if let Payload::MethodCall {
+            type_id,
+            method_id,
+            type_args,
+            ..
+        } = &node.payload
+        {
+            if !type_args.is_empty() {
+                // A child's type as the reference has it: a lambda over a
+                // generic function type keeps its variables.
+                let child = |i: usize| {
+                    children.get(i).cloned().flatten().or_else(|| {
+                        raw_children
+                            .get(i)
+                            .cloned()
+                            .flatten()
+                            .filter(|t| *t != SigmaType::SAny)
+                    })
+                };
+                let arg_types: Vec<_> = (1..children.len()).map(child).collect();
+                if crate::ergo_tree::type_infer::method_call_node_type(
+                    *type_id,
+                    *method_id,
+                    child(0),
+                    &arg_types,
+                    type_args,
+                )
+                .is_err()
+                {
+                    return Err(ReadError::HardReject(
+                        "MethodCall type substitution rebuilds a type parameter \
+                         (Scala RuntimeException)"
+                            .into(),
+                    ));
+                }
+            }
+        }
+    }
     let mut children = children.into_iter();
     let tpe = crate::ergo_tree::root_type::infer_node_type(
         &expr,
@@ -164,6 +211,7 @@ fn parse_typed_expr(
         let tpe = constructors.node_type_with_constants(&expr, &children, types.constants);
         types.constructor_children.last_mut().unwrap().push(tpe);
     }
+    types.raw_children.push(tpe.clone());
     parent_types.push(tpe.filter(crate::ergo_tree::root_type::type_is_precise));
     // `ValDefSerializer` stores the binding once its rhs is parsed.
     if let Expr::Op(IrNode {

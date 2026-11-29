@@ -114,57 +114,154 @@ pub(super) fn method_call_result_type(
     arg_types: &[Option<crate::sigma_type::SigmaType>],
     type_args: &[crate::sigma_type::SigmaType],
 ) -> Option<crate::sigma_type::SigmaType> {
+    method_call_node_type(type_id, method_id, obj_type, arg_types, type_args)
+        .ok()
+        .flatten()
+}
+
+/// A type substitution the reference cannot build: its generic rewriter
+/// replaced the variable of a nested function type's type parameter with a
+/// type that is not a variable, and rebuilding the parameter throws.
+#[derive(Debug)]
+pub(crate) struct TypeParamRebuild;
+
+/// The static type of a method call node, as the reference's parser computes
+/// it: the explicit type arguments are substituted into the method signature
+/// (`withConcreteTypes`), the signature is specialized against the receiver
+/// and argument types (`specializeFor`), and the node's type is the resulting
+/// range with the explicit substitution applied once more (`MethodCall.tpe`).
+/// `Ok(None)` when the method or an operand type is unknown.
+pub(crate) fn method_call_node_type(
+    type_id: u8,
+    method_id: u8,
+    obj_type: Option<crate::sigma_type::SigmaType>,
+    arg_types: &[Option<crate::sigma_type::SigmaType>],
+    type_args: &[crate::sigma_type::SigmaType],
+) -> Result<Option<crate::sigma_type::SigmaType>, TypeParamRebuild> {
     use crate::sigma_type::SigmaType;
-    let (signature, explicit) = method_registry::signature(type_id, method_id)?;
-    let mut subst = std::collections::HashMap::new();
+    let Some((signature, explicit)) = method_registry::signature(type_id, method_id) else {
+        return Ok(None);
+    };
+    let mut explicit_subst = TypeSubst::new();
     for (param, arg) in explicit.iter().zip(type_args) {
         if let SigmaType::STypeVar(name) = param {
-            subst.insert(name.clone(), arg.clone());
+            explicit_subst.insert(name.clone(), arg.clone());
         }
     }
-    let signature = apply_type_subst(&signature, &subst);
-    let SigmaType::SFunc { t_dom, t_range, .. } = signature else {
-        return None;
+    let signature = with_subst_types(&signature, &explicit_subst)?;
+    let SigmaType::SFunc { t_dom, .. } = &signature else {
+        return Ok(None);
     };
     let actual: Option<Vec<_>> = std::iter::once(obj_type)
         .chain(arg_types.iter().cloned())
         .collect();
-    let actual = actual?;
-    subst.clear();
-    if unify_type_lists(&t_dom, &actual, &mut subst) {
-        Some(apply_type_subst(&t_range, &subst))
-    } else {
-        Some(*t_range)
-    }
+    let mut subst = TypeSubst::new();
+    let signature = match actual {
+        Some(actual) if unify_type_lists(t_dom, &actual, &mut subst) => {
+            with_subst_types(&signature, &subst)?
+        }
+        Some(_) => signature,
+        None => {
+            // The operand types are unknown, so the specialization is too;
+            // the explicit substitution alone still has to be buildable.
+            let SigmaType::SFunc { t_range, .. } = &signature else {
+                return Ok(None);
+            };
+            with_subst_types(t_range, &explicit_subst)?;
+            return Ok(None);
+        }
+    };
+    let SigmaType::SFunc { t_range, .. } = signature else {
+        return Ok(None);
+    };
+    with_subst_types(&t_range, &explicit_subst).map(Some)
 }
 
 type TypeSubst = std::collections::HashMap<String, crate::sigma_type::SigmaType>;
 
+/// Scala `SType.withSubstTypes`: an empty substitution returns the type as is.
+fn with_subst_types(
+    t: &crate::sigma_type::SigmaType,
+    subst: &TypeSubst,
+) -> Result<crate::sigma_type::SigmaType, TypeParamRebuild> {
+    if subst.is_empty() {
+        Ok(t.clone())
+    } else {
+        apply_type_subst(t, subst)
+    }
+}
+
+/// Scala `applySubst`. A function type is rebuilt by hand, dropping the type
+/// parameters the substitution binds; any other type goes through the generic
+/// bottom-up rewriter ([`rewrite_type_vars`]).
 fn apply_type_subst(
     t: &crate::sigma_type::SigmaType,
     subst: &TypeSubst,
-) -> crate::sigma_type::SigmaType {
+) -> Result<crate::sigma_type::SigmaType, TypeParamRebuild> {
     use crate::sigma_type::SigmaType::*;
     match t {
-        STypeVar(name) => subst.get(name).cloned().unwrap_or_else(|| t.clone()),
-        SColl(e) => SColl(Box::new(apply_type_subst(e, subst))),
-        SOption(e) => SOption(Box::new(apply_type_subst(e, subst))),
-        STuple(items) => STuple(items.iter().map(|t| apply_type_subst(t, subst)).collect()),
         SFunc {
             t_dom,
             t_range,
             tpe_params,
-        } => SFunc {
-            t_dom: t_dom.iter().map(|t| apply_type_subst(t, subst)).collect(),
-            t_range: Box::new(apply_type_subst(t_range, subst)),
+        } => Ok(SFunc {
+            t_dom: t_dom
+                .iter()
+                .map(|t| apply_type_subst(t, subst))
+                .collect::<Result<_, _>>()?,
+            t_range: Box::new(apply_type_subst(t_range, subst)?),
             tpe_params: tpe_params
                 .iter()
                 .filter(|t| !matches!(t, STypeVar(n) if subst.contains_key(n)))
                 .cloned()
                 .collect(),
+        }),
+        _ => rewrite_type_vars(t, subst),
+    }
+}
+
+/// The reference's generic rewriter (`everywherebu`): every bound variable is
+/// replaced, including the variable held by a nested function type's type
+/// parameter, which can only hold a variable.
+fn rewrite_type_vars(
+    t: &crate::sigma_type::SigmaType,
+    subst: &TypeSubst,
+) -> Result<crate::sigma_type::SigmaType, TypeParamRebuild> {
+    use crate::sigma_type::SigmaType::*;
+    Ok(match t {
+        STypeVar(name) => subst.get(name).cloned().unwrap_or_else(|| t.clone()),
+        SColl(e) => SColl(Box::new(rewrite_type_vars(e, subst)?)),
+        SOption(e) => SOption(Box::new(rewrite_type_vars(e, subst)?)),
+        STuple(items) => STuple(
+            items
+                .iter()
+                .map(|t| rewrite_type_vars(t, subst))
+                .collect::<Result<_, _>>()?,
+        ),
+        SFunc {
+            t_dom,
+            t_range,
+            tpe_params,
+        } => SFunc {
+            t_dom: t_dom
+                .iter()
+                .map(|t| rewrite_type_vars(t, subst))
+                .collect::<Result<_, _>>()?,
+            t_range: Box::new(rewrite_type_vars(t_range, subst)?),
+            tpe_params: tpe_params
+                .iter()
+                .map(|p| match p {
+                    STypeVar(name) => match subst.get(name) {
+                        None => Ok(p.clone()),
+                        Some(v @ STypeVar(_)) => Ok(v.clone()),
+                        Some(_) => Err(TypeParamRebuild),
+                    },
+                    other => Ok(other.clone()),
+                })
+                .collect::<Result<_, _>>()?,
         },
         _ => t.clone(),
-    }
+    })
 }
 
 /// Scala zips domains without an arity check; nested tuples/functions check lengths.
@@ -557,5 +654,57 @@ mod tests {
                 tpe_params: vec![],
             })
         );
+    }
+}
+
+#[cfg(test)]
+mod method_call_type_tests {
+    use super::*;
+    use crate::sigma_type::SigmaType::{self, *};
+
+    fn generic_func(dom: SigmaType) -> SigmaType {
+        SFunc {
+            t_dom: vec![dom],
+            t_range: Box::new(SInt),
+            tpe_params: vec![STypeVar("T".into())],
+        }
+    }
+
+    // ----- happy path -----
+
+    #[test]
+    fn a_concrete_type_argument_lands_in_the_result() {
+        // Global.none[Int]: Option[Int].
+        let tpe = method_call_node_type(106, 10, Some(SGlobal), &[], &[SInt]).unwrap();
+        assert_eq!(tpe, Some(SOption(Box::new(SInt))));
+    }
+
+    #[test]
+    fn the_explicit_substitution_is_applied_to_the_result_twice() {
+        // Global.none[Coll[T]]: the argument names the method's own variable,
+        // so the second pass rewrites it again.
+        let arg = SColl(Box::new(STypeVar("T".into())));
+        let tpe =
+            method_call_node_type(106, 10, Some(SGlobal), &[], std::slice::from_ref(&arg)).unwrap();
+        assert_eq!(tpe, Some(SOption(Box::new(SColl(Box::new(arg))))));
+    }
+
+    // ----- error paths -----
+
+    #[test]
+    fn rewriting_a_nested_type_parameter_to_a_non_variable_fails() {
+        // Global.none[[T](Int) => Int]: the second pass reaches the function's
+        // own type parameter T and cannot rebuild it around a function type.
+        assert!(method_call_node_type(106, 10, Some(SGlobal), &[], &[generic_func(SInt)]).is_err());
+    }
+
+    #[test]
+    fn a_type_parameter_under_another_name_is_left_alone() {
+        let other = SFunc {
+            t_dom: vec![SInt],
+            t_range: Box::new(SInt),
+            tpe_params: vec![STypeVar("U".into())],
+        };
+        assert!(method_call_node_type(106, 10, Some(SGlobal), &[], &[other]).is_ok());
     }
 }

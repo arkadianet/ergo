@@ -14,7 +14,32 @@ use super::{read_value_at_depth, write_value_versioned, CollValue, SigmaValue};
 // Options are not zero-width: their tags consume bytes. Tuple forall also
 // treats an empty tuple as zero-width. Check data collections, not AST nodes.
 // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/core/shared/src/main/scala/sigma/serialization/CoreDataSerializer.scala#L157-L171
-fn is_zero_width(tpe: &SigmaType) -> bool {
+/// Scala `Evaluation.stypeToRType`: whether a type has a runtime descriptor.
+/// Type variables, functions of other than one argument or with type
+/// parameters, and the reserved codes have none.
+pub fn has_runtime_type(tpe: &SigmaType) -> bool {
+    match tpe {
+        SigmaType::STuple(items) => items.iter().all(has_runtime_type),
+        SigmaType::SColl(e) | SigmaType::SOption(e) => has_runtime_type(e),
+        SigmaType::SFunc {
+            t_dom,
+            t_range,
+            tpe_params,
+        } => {
+            t_dom.len() == 1
+                && tpe_params.is_empty()
+                && has_runtime_type(&t_dom[0])
+                && has_runtime_type(t_range)
+        }
+        SigmaType::STypeVar(_)
+        | SigmaType::NoType
+        | SigmaType::SReserved10
+        | SigmaType::SReserved11 => false,
+        _ => true,
+    }
+}
+
+pub fn is_zero_width(tpe: &SigmaType) -> bool {
     match tpe {
         SigmaType::SUnit => true,
         SigmaType::SColl(elem) => is_zero_width(elem),
@@ -104,6 +129,19 @@ pub(super) fn read_coll(
             Ok(CollValue::Bytes(bytes.to_vec()))
         }
         _ => {
+            // The reader resolves the item type's runtime type before it reads
+            // any item, so an empty collection fails too. A tuple of other
+            // than two items is read as `Any` and resolves nothing.
+            let resolves = match elem_type {
+                SigmaType::STuple(items) if items.len() != 2 => true,
+                other => has_runtime_type(other),
+            };
+            if !resolves {
+                return Err(ReadError::HardReject(format!(
+                    "no runtime type for collection item type {elem_type:?} \
+                     (Scala RuntimeException)"
+                )));
+            }
             // Reserve modestly until the untrusted count is backed by values.
             // This changes allocation only; valid large collections still grow.
             let mut vals = Vec::with_capacity(count.min(64));
@@ -330,5 +368,44 @@ mod tests {
         let bits = vec![true, false, true, true, false, false, true, false, true];
         write_bits(&mut w, &bits);
         assert_eq!(w.result(), [0x4D, 0x01]);
+    }
+}
+
+#[cfg(test)]
+mod runtime_type_tests {
+    use super::*;
+
+    #[test]
+    fn a_type_variable_and_a_generic_function_have_no_runtime_type() {
+        let var = SigmaType::STypeVar("T".into());
+        assert!(!has_runtime_type(&var));
+        assert!(!has_runtime_type(&SigmaType::SColl(Box::new(var.clone()))));
+        assert!(has_runtime_type(&SigmaType::SColl(Box::new(
+            SigmaType::SInt
+        ))));
+        let two_args = SigmaType::SFunc {
+            t_dom: vec![SigmaType::SInt, SigmaType::SInt],
+            t_range: Box::new(SigmaType::SInt),
+            tpe_params: vec![],
+        };
+        assert!(!has_runtime_type(&two_args));
+    }
+
+    #[test]
+    fn an_empty_collection_of_an_unresolvable_item_type_is_not_read() {
+        let elem = SigmaType::SColl(Box::new(SigmaType::STypeVar("T".into())));
+        let mut r = VlqReader::new(&[0x00, 0x00]);
+        assert!(matches!(
+            read_coll(&mut r, &elem, 0),
+            Err(ReadError::HardReject(_))
+        ));
+        // A tuple of three is read as `Any` and resolves nothing.
+        let triple = SigmaType::STuple(vec![
+            SigmaType::SInt,
+            SigmaType::STypeVar("T".into()),
+            SigmaType::SInt,
+        ]);
+        let mut r = VlqReader::new(&[0x00, 0x00]);
+        assert!(read_coll(&mut r, &triple, 0).is_ok());
     }
 }
