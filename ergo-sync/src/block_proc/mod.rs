@@ -49,6 +49,21 @@ fn branch_epoch_votes(
     height: u32,
     voting_length: u32,
 ) -> Result<Vec<(i8, i32)>, BlockProcessError> {
+    epoch_votes_from(&|id| store.get_header(id), parent_id, height, voting_length)
+}
+
+/// Reads a stored header's bytes by id.
+type HeaderLookup<'a> =
+    dyn Fn(&[u8; 32]) -> Result<Option<Vec<u8>>, ergo_state::store::StateError> + 'a;
+
+/// The vote tally of the epoch ending just before `height`, read through
+/// `get_header` along the parent links from `parent_id`.
+fn epoch_votes_from(
+    get_header: &HeaderLookup<'_>,
+    parent_id: [u8; 32],
+    height: u32,
+    voting_length: u32,
+) -> Result<Vec<(i8, i32)>, BlockProcessError> {
     struct EpochHeaders(std::collections::HashMap<u32, ergo_validation::HeaderView>);
     impl ergo_validation::ChainHeaderReader for EpochHeaders {
         fn header_at(
@@ -64,9 +79,7 @@ fn branch_epoch_votes(
     let mut headers = EpochHeaders(std::collections::HashMap::new());
     let mut id = parent_id;
     for ancestor_height in (height.saturating_sub(voting_length).max(1)..height).rev() {
-        let bytes = store
-            .get_header(&id)?
-            .ok_or(BlockProcessError::ParentNotFound { id })?;
+        let bytes = get_header(&id)?.ok_or(BlockProcessError::ParentNotFound { id })?;
         let header =
             ergo_ser::header::read_header(&mut ergo_primitives::reader::VlqReader::new(&bytes))
                 .map_err(|e| BlockProcessError::Deserialize(format!("epoch ancestor: {e:?}")))?;

@@ -63,14 +63,23 @@ string. Dead arena nodes and redb page overhead are excluded.
 ## Revalidating stored blocks
 
 ```sh
-ergo-node revalidate /srv/ergo [--from <height>] [--to <height>]
+ergo-node revalidate /srv/ergo [--network <name>] [--from <height>] [--to <height>] \
+    [--check-reemission-rules]
 ```
 
 `revalidate` reads every applied block in the range back from the chain store
 and validates it with the binary you run: transaction rules, scripts and their
 costs, and the block-level checks, under the voted parameters and rule settings
-stored for its height. Use it before an upgrade to confirm that a new binary
-still accepts the chain the node already holds.
+stored for its height. A block that starts a voting epoch also has its
+extension validated against the epoch's vote tally. Use it before an upgrade to
+confirm that a new binary still accepts the chain the node already holds.
+
+- `--network` selects the voting constants and re-emission inputs and must match
+  the data directory's network. It defaults to `mainnet`; the command does not
+  detect a mismatch.
+- `--check-reemission-rules` applies the re-emission spending rules, which come
+  from the chain spec and are off by default. Pass it when the node runs with
+  them on, as a mining node always does.
 
 - It needs the extra index (`indexer.redb`) built to the end of the range,
   because spent boxes are read from it. Each block is checked on its own, on

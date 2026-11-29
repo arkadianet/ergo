@@ -187,9 +187,23 @@ pub fn revalidate_block(
         })?;
     let settings = settings_at(rows, before);
     let voting = inputs.voting;
-    let voted_row = (height.is_multiple_of(voting.voting_length))
-        .then(|| rows.iter().find(|row| row.epoch_start_height == height))
-        .flatten();
+    // A block that starts a voting epoch carries the next parameters in its
+    // extension: tally the epoch's votes and validate the extension against
+    // them, as the sync path does, and take the row that produces.
+    let voted_row = if height.is_multiple_of(voting.voting_length) {
+        let votes = super::epoch_votes_from(
+            &|id| reader.get_header(id),
+            parent_id,
+            height,
+            voting.voting_length,
+        )?;
+        let outcome = ergo_validation::voting::validate_epoch_extension(
+            &extension, &header, active, &settings, &votes, voting, false,
+        )?;
+        Some(outcome.computed)
+    } else {
+        None
+    };
 
     let starting_height = active.soft_fork_starting_height();
     let votes_collected = active.soft_fork_votes_collected();
@@ -214,7 +228,7 @@ pub fn revalidate_block(
     ergo_validation::header::check_votes_number_active(&header, settings.is_rule_disabled(212))
         .map_err(ergo_validation::block::BlockValidationError::Header)?;
 
-    let params = ProtocolParams::for_block(active, voted_row, &settings);
+    let params = ProtocolParams::for_block(active, voted_row.as_ref(), &settings);
     let ctx = BlockValidationContext {
         parent,
         utxo: inputs.utxo,

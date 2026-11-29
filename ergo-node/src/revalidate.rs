@@ -34,8 +34,8 @@ const BATCH: u32 = 2_000;
 /// Failures kept in the report. The count is always complete.
 const MAX_REPORTED_FAILURES: usize = 100;
 
-/// The boxes a block at `height` may spend, read from the index: those
-/// created up to it and not spent before it.
+/// The boxes that were unspent just before the block at `height`, read from
+/// the index.
 struct BoxesBefore<'a> {
     index: &'a IndexerStore,
     height: i32,
@@ -44,12 +44,12 @@ struct BoxesBefore<'a> {
     unresolved: &'a AtomicBool,
 }
 
-/// Whether a box created at `created` and spent at `spent` can be spent by a
-/// block at `height`. A box created by an earlier transaction of the block is
-/// spendable in it, so the block's own outputs count; a box the block itself
-/// spends was unspent before it.
+/// Whether a box created at `created` and spent at `spent` was unspent just
+/// before the block at `height`. The block's own outputs are not part of
+/// that state: the validator supplies them to the transactions that follow
+/// their producer. A box the block itself spends was unspent before it.
 fn spendable_at(created: i32, spent: Option<i32>, height: i32) -> bool {
-    created <= height && spent.is_none_or(|spent| spent >= height)
+    created < height && spent.is_none_or(|spent| spent >= height)
 }
 
 impl UtxoView for BoxesBefore<'_> {
@@ -238,8 +238,8 @@ mod tests {
     // ----- happy path -----
 
     #[test]
-    fn a_box_is_spendable_from_its_block_until_the_block_that_spends_it() {
-        assert!(spendable_at(10, None, 10));
+    fn a_box_is_spendable_after_its_block_until_the_block_that_spends_it() {
+        assert!(spendable_at(10, None, 11));
         assert!(spendable_at(10, None, 500));
         assert!(spendable_at(10, Some(20), 15));
         assert!(spendable_at(10, Some(20), 20));
@@ -250,6 +250,8 @@ mod tests {
     #[test]
     fn a_box_is_not_spendable_before_it_exists_or_after_it_is_spent() {
         assert!(!spendable_at(10, None, 9));
+        // The block's own outputs come from the validator, in order.
+        assert!(!spendable_at(10, None, 10));
         assert!(!spendable_at(10, Some(20), 21));
     }
 
