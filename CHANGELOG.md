@@ -16,6 +16,10 @@ infrastructure.
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-11-30
+
+Two additions (`ergo-node revalidate`, wallet quote signing), script-evaluation and wire-format fixes, wallet daemon sync and signing fixes, and dependency updates. It also carries everything listed under 0.13.1, which was prepared but never tagged. Every stored mainnet block from 1 to 1,927,190 validates under this binary (`ergo-node revalidate --check-reemission-rules`). Upgrading changes no data: stop the node and `ergo-walletd`, replace the binaries and start them again.
+
 ### Added
 
 - **Wallet message signing:** `ergo-walletd` serves `POST /api/v1/wallet/messages/sign` behind `[security] message_signing = true` (off by default). It signs a Kadia DEX maker-vault quote (`kadia-maker-quote-v1`) or a Rosen Intents quote (`rosen-intents-quote-v1`) with a key the wallet tracks, and nothing else: no raw bytes, no bare hashes. The wallet's first and change keys sign only with `allowSpendKey`. See [wallet message signing](docs/wallet-message-signing.md).
@@ -42,6 +46,11 @@ infrastructure.
   - Internal: new `ChainClientError::PageTooLarge`, `ChainClient::address_history` / `addresses_used` (default: no index), and wallet store methods for fresh-wallet anchoring, keep-history key inserts, block backfill and declared starts.
 
 ### Fixed
+
+- **Script evaluation: collection and tuple run-time types (#729).** Collections now keep the element type and storage class their producing operation gives them (specialised or generic, pair columns or one array), and `map`, `flatMap`, `filter`, `append`, `patch`, `updated`, `updateMany`, `zip`, `indices`, equality and `Global.serialize` act on that. Method-call result types are substituted the way the reference interpreter substitutes them, register types are resolved when a register is first read, and a collection whose element type has no run-time form is refused when it is read. This changes the result or cost only of scripts that mix element types in these operations; no stored mainnet block contains one.
+- **Script evaluation: lower memory use on nested collections (#729).** Cloned collections share their storage, and error messages print a bounded part of a value.
+- **Script evaluation: `MaxTreeDepth` applies to sigma propositions built at run time (#718)**, not only to those read from bytes.
+- **API and P2P resource budgets (#730).** The batch, mempool and box routes have node-local budgets for request, response and scan size, and answer with an error when a request exceeds one. Candidate long-polls share one permit pool. The WebSocket endpoint follows the listener's origin rules. P2P serving has an aggregate budget next to the per-peer one, and optional peer queries run only when the feature that reads them is enabled. No change to which blocks or transactions are valid.
 
 - **Wallet `transaction/sign` with an unconfirmed input:** the compat route answered 500 ("input 0 box … not found in UTXO set") for a transaction spending an output still in the mempool: it ignored the request's `inputs` / `dataInputs` box bytes and resolved inputs from the committed UTXO set only. It now resolves from the pool, as the native `transactions/sign` does, and from supplied serialized boxes (Scala's `inputsRaw`), each of which must hash to an input of the transaction.
 
