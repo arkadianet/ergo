@@ -18,6 +18,7 @@ infrastructure.
 
 ### Added
 
+- **Wallet message signing:** `ergo-walletd` serves `POST /api/v1/wallet/messages/sign` behind `[security] message_signing = true` (off by default). It signs a Kadia DEX maker-vault quote (`kadia-maker-quote-v1`) or a Rosen Intents quote (`rosen-intents-quote-v1`) with a key the wallet tracks, and nothing else: no raw bytes, no bare hashes. The wallet's first and change keys sign only with `allowSpendKey`. See [wallet message signing](docs/wallet-message-signing.md).
 - **`ergo-node revalidate`.** Validates a stopped node's stored blocks again with the running binary, reading spent boxes from the extra index, without applying or writing blocks. See `docs/operator-recovery.md`.
 
 ### Security

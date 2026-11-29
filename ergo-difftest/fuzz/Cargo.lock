@@ -695,6 +695,7 @@ dependencies = [
  "aes-gcm",
  "async-trait",
  "bincode",
+ "blake2 0.10.6",
  "ergo-chain-spec",
  "ergo-primitives",
  "ergo-ser",
