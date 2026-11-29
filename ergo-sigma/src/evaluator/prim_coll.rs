@@ -19,7 +19,10 @@ use std::ops::{Deref, DerefMut};
 /// generic collection class. Equality compares the items only.
 #[derive(Clone, Default)]
 pub struct PrimColl<T> {
-    items: Vec<T>,
+    /// Shared, so a clone costs a reference count and a collection held by
+    /// many others is stored once. A write through `DerefMut` copies the
+    /// items first when they are shared.
+    items: std::rc::Rc<Vec<T>>,
     generic: bool,
     specialised: bool,
 }
@@ -28,7 +31,7 @@ impl<T> PrimColl<T> {
     /// Items in the specialised class, as most producers build them.
     pub fn new(items: Vec<T>) -> Self {
         Self {
-            items,
+            items: std::rc::Rc::new(items),
             generic: false,
             specialised: false,
         }
@@ -39,7 +42,7 @@ impl<T> PrimColl<T> {
     /// unless marked generic.
     pub fn specialised(items: Vec<T>) -> Self {
         Self {
-            items,
+            items: std::rc::Rc::new(items),
             generic: false,
             specialised: true,
         }
@@ -54,7 +57,7 @@ impl<T> PrimColl<T> {
     /// element type holds them.
     pub fn generic(items: Vec<T>) -> Self {
         Self {
-            items,
+            items: std::rc::Rc::new(items),
             generic: true,
             specialised: false,
         }
@@ -69,7 +72,7 @@ impl<T> PrimColl<T> {
     /// (`slice`).
     pub fn with_items(&self, items: Vec<T>) -> Self {
         Self {
-            items,
+            items: std::rc::Rc::new(items),
             generic: self.generic,
             specialised: self.specialised,
         }
@@ -84,16 +87,38 @@ impl<T> PrimColl<T> {
         }
     }
 
-    pub fn into_vec(self) -> Vec<T> {
-        self.items
+    pub fn into_vec(self) -> Vec<T>
+    where
+        T: Clone,
+    {
+        std::rc::Rc::try_unwrap(self.items).unwrap_or_else(|shared| (*shared).clone())
     }
 }
 
 /// Prints the items alone, as the plain vector did.
 impl<T: std::fmt::Debug> std::fmt::Debug for PrimColl<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.items.fmt(f)
+        fmt_bounded(&self.items, f)
     }
+}
+
+/// Items printed for a collection in a `Debug` rendering. An error that names
+/// a value must not cost what the value's items add up to: collections share
+/// their storage, so a small tree can hold a value far larger than itself.
+pub(crate) const DEBUG_ITEMS: usize = 32;
+
+/// `items` as a list, cut after [`DEBUG_ITEMS`] with the total length.
+pub(crate) fn fmt_bounded<T: std::fmt::Debug>(
+    items: &[T],
+    f: &mut std::fmt::Formatter<'_>,
+) -> std::fmt::Result {
+    if items.len() <= DEBUG_ITEMS {
+        return f.debug_list().entries(items).finish();
+    }
+    let mut list = f.debug_list();
+    list.entries(&items[..DEBUG_ITEMS]);
+    list.entry(&format_args!("... {} items", items.len()));
+    list.finish()
 }
 
 impl<T> From<Vec<T>> for PrimColl<T> {
@@ -102,9 +127,9 @@ impl<T> From<Vec<T>> for PrimColl<T> {
     }
 }
 
-impl<T> From<PrimColl<T>> for Vec<T> {
+impl<T: Clone> From<PrimColl<T>> for Vec<T> {
     fn from(c: PrimColl<T>) -> Self {
-        c.items
+        c.into_vec()
     }
 }
 
@@ -115,29 +140,29 @@ impl<T> Deref for PrimColl<T> {
     }
 }
 
-impl<T> DerefMut for PrimColl<T> {
+impl<T: Clone> DerefMut for PrimColl<T> {
     fn deref_mut(&mut self) -> &mut Vec<T> {
-        &mut self.items
+        std::rc::Rc::make_mut(&mut self.items)
     }
 }
 
 impl<T: PartialEq> PartialEq for PrimColl<T> {
     fn eq(&self, other: &Self) -> bool {
-        self.items == other.items
+        std::rc::Rc::ptr_eq(&self.items, &other.items) || *self.items == *other.items
     }
 }
 
 impl<T: PartialEq> PartialEq<Vec<T>> for PrimColl<T> {
     fn eq(&self, other: &Vec<T>) -> bool {
-        &self.items == other
+        &*self.items == other
     }
 }
 
-impl<T> IntoIterator for PrimColl<T> {
+impl<T: Clone> IntoIterator for PrimColl<T> {
     type Item = T;
     type IntoIter = std::vec::IntoIter<T>;
     fn into_iter(self) -> Self::IntoIter {
-        self.items.into_iter()
+        self.into_vec().into_iter()
     }
 }
 
@@ -157,12 +182,51 @@ impl<T> FromIterator<T> for PrimColl<T> {
 
 impl<T: PartialEq> PartialEq<PrimColl<T>> for Vec<T> {
     fn eq(&self, other: &PrimColl<T>) -> bool {
-        self == &other.items
+        self == &*other.items
     }
 }
 
 impl<T> AsRef<[T]> for PrimColl<T> {
     fn as_ref(&self) -> &[T] {
         &self.items
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ----- happy path -----
+
+    #[test]
+    fn a_clone_shares_its_items_until_one_side_writes() {
+        let original = PrimColl::new(vec![1u8, 2, 3]);
+        let mut copy = original.clone();
+        assert!(std::rc::Rc::ptr_eq(&original.items, &copy.items));
+        copy.push(4);
+        assert_eq!(*original, vec![1, 2, 3]);
+        assert_eq!(*copy, vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn a_clone_keeps_its_class() {
+        let generic = PrimColl::generic(vec![1u8]).clone();
+        assert!(generic.is_generic());
+        let specialised = PrimColl::specialised(vec![1i32]).clone();
+        assert!(specialised.is_specialised());
+    }
+
+    #[test]
+    fn debug_prints_a_short_collection_in_full() {
+        assert_eq!(format!("{:?}", PrimColl::new(vec![1u8, 2, 3])), "[1, 2, 3]");
+    }
+
+    // ----- error paths -----
+
+    #[test]
+    fn debug_cuts_a_long_collection_and_states_its_length() {
+        let text = format!("{:?}", PrimColl::new((0..1000i32).collect::<Vec<_>>()));
+        assert!(text.ends_with("... 1000 items]"), "{text}");
+        assert!(text.len() < 400, "{}", text.len());
     }
 }

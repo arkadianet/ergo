@@ -613,7 +613,10 @@ pub enum Value {
 /// so element shapes and every result are unchanged; only the work done
 /// for a zip that is merely sized, indexed or sliced shrinks.
 pub struct CollItems {
-    items: std::cell::OnceCell<Vec<Value>>,
+    /// Shared, so a clone of a materialized collection costs a reference
+    /// count; a write through `DerefMut` copies the items first when they
+    /// are shared.
+    items: std::cell::OnceCell<std::rc::Rc<Vec<Value>>>,
     /// Set while the items are the pairs of two columns; `items` is then a
     /// cache. `None` means `items` is always initialized.
     zip: Option<ZipView>,
@@ -654,7 +657,7 @@ impl CollItems {
     /// Items held as a vector.
     pub fn new(items: Vec<Value>) -> Self {
         Self {
-            items: std::cell::OnceCell::from(items),
+            items: std::cell::OnceCell::from(std::rc::Rc::new(items)),
             zip: None,
             one_array: false,
         }
@@ -751,7 +754,9 @@ impl CollItems {
     pub fn into_vec(mut self) -> Vec<Value> {
         let zip = self.zip.take();
         match self.items.take() {
-            Some(items) => items,
+            Some(items) => {
+                std::rc::Rc::try_unwrap(items).unwrap_or_else(|shared| (*shared).clone())
+            }
             None => zip
                 .expect("CollItems without items or columns")
                 .materialize(),
@@ -763,10 +768,12 @@ impl std::ops::Deref for CollItems {
     type Target = Vec<Value>;
     fn deref(&self) -> &Vec<Value> {
         self.items.get_or_init(|| {
-            self.zip
-                .as_ref()
-                .expect("CollItems without items or columns")
-                .materialize()
+            std::rc::Rc::new(
+                self.zip
+                    .as_ref()
+                    .expect("CollItems without items or columns")
+                    .materialize(),
+            )
         })
     }
 }
@@ -775,12 +782,14 @@ impl std::ops::DerefMut for CollItems {
     fn deref_mut(&mut self) -> &mut Vec<Value> {
         if let Some(zip) = self.zip.take() {
             if self.items.get().is_none() {
-                let _ = self.items.set(zip.materialize());
+                let _ = self.items.set(std::rc::Rc::new(zip.materialize()));
             }
         }
-        self.items
-            .get_mut()
-            .expect("CollItems without items or columns")
+        std::rc::Rc::make_mut(
+            self.items
+                .get_mut()
+                .expect("CollItems without items or columns"),
+        )
     }
 }
 
@@ -793,9 +802,11 @@ impl Clone for CollItems {
                 zip: Some(zip.clone()),
                 one_array: self.one_array,
             },
+            // Materialized items are shared with the clone.
             None => Self {
+                items: self.items.clone(),
+                zip: None,
                 one_array: self.one_array,
-                ..Self::new((**self).clone())
             },
         }
     }
@@ -803,7 +814,7 @@ impl Clone for CollItems {
 
 impl std::fmt::Debug for CollItems {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        (**self).fmt(f)
+        super::prim_coll::fmt_bounded(self, f)
     }
 }
 
