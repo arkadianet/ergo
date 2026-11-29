@@ -403,7 +403,8 @@ fn flatmap_mixed_carrier_fixture_results_are_flat() {
             _ => None,
         }
     }
-    let pair = |id: Vec<u8>, amount| Value::Tuple(vec![Value::CollBytes(id.into()), Value::Long(amount)]);
+    let pair =
+        |id: Vec<u8>, amount| Value::Tuple(vec![Value::CollBytes(id.into()), Value::Long(amount)]);
     let pairs = |items| {
         Value::CollGeneric(
             items,

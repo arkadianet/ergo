@@ -665,7 +665,10 @@ fn pre_header_votes_are_three_bytes_or_empty() {
     );
     let mut ctx = ReductionContext::minimal(500_000, 0);
     ctx.pre_header_votes = [1, 2, 3].into();
-    assert_eq!(run_eval_ctx(&votes, &ctx), Value::CollBytes(vec![1, 2, 3].into()));
+    assert_eq!(
+        run_eval_ctx(&votes, &ctx),
+        Value::CollBytes(vec![1, 2, 3].into())
+    );
     ctx.pre_header_votes = PreHeaderVotes::Empty;
     assert_eq!(run_eval_ctx(&votes, &ctx), Value::CollBytes(vec![].into()));
 }

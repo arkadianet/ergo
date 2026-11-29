@@ -31,19 +31,28 @@ fn int_item(v: i32) -> (SigmaType, SigmaValue) {
 #[test]
 fn and_reads_tuple_items_until_the_first_false() {
     let t = mixed_tuple(vec![bool_item(false), int_item(5), bool_item(true)]);
-    assert_eq!(run_eval(&op(0x96, Payload::One(Box::new(t)))), Value::Bool(false));
+    assert_eq!(
+        run_eval(&op(0x96, Payload::One(Box::new(t)))),
+        Value::Bool(false)
+    );
 }
 
 #[test]
 fn or_reads_tuple_items_until_the_first_true() {
     let t = mixed_tuple(vec![bool_item(true), int_item(5), bool_item(false)]);
-    assert_eq!(run_eval(&op(0x97, Payload::One(Box::new(t)))), Value::Bool(true));
+    assert_eq!(
+        run_eval(&op(0x97, Payload::One(Box::new(t)))),
+        Value::Bool(true)
+    );
 }
 
 #[test]
 fn size_and_index_read_a_non_pair_tuple() {
     let t = int_tuple_const(&[1, 2, 3]);
-    assert_eq!(run_eval(&op(0xB1, Payload::One(Box::new(t.clone())))), Value::Int(3));
+    assert_eq!(
+        run_eval(&op(0xB1, Payload::One(Box::new(t.clone())))),
+        Value::Int(3)
+    );
     let item = op(
         0xB2,
         Payload::ByIndex {
@@ -59,7 +68,10 @@ fn size_and_index_read_a_non_pair_tuple() {
 fn tuples_append_into_an_object_array() {
     let t = int_tuple_const(&[1, 2, 3]);
     let both = op(0xB3, Payload::Two(Box::new(t.clone()), Box::new(t)));
-    assert_eq!(run_eval(&op(0xB1, Payload::One(Box::new(both)))), Value::Int(6));
+    assert_eq!(
+        run_eval(&op(0xB1, Payload::One(Box::new(both)))),
+        Value::Int(6)
+    );
 }
 
 #[test]
@@ -71,13 +83,21 @@ fn flag_off_avl_insert_reads_no_entries() {
         val: SigmaValue::AvlTree(tree),
     };
     // Entries of another kind entirely: never bound, because the flag is off.
-    let insert = avl_method(obj, 12, vec![int_tuple_const(&[5, 5, 5]), const_bytes(vec![])]);
+    let insert = avl_method(
+        obj,
+        12,
+        vec![int_tuple_const(&[5, 5, 5]), const_bytes(vec![])],
+    );
     assert_eq!(run_eval(&insert), Value::Opt(None));
 }
 
 #[test]
 fn update_digest_keeps_a_collection_of_any_class() {
-    let updated = avl_method(avl_const_expr(vec![0; 33]), 15, vec![const_coll_int(vec![1, 2])]);
+    let updated = avl_method(
+        avl_const_expr(vec![0; 33]),
+        15,
+        vec![const_coll_int(vec![1, 2])],
+    );
     let digest = avl_method(updated.clone(), 1, vec![]);
     assert_eq!(run_eval(&digest), Value::CollInt(vec![1, 2].into()));
     let key_length = avl_method(updated, 3, vec![]);
@@ -103,8 +123,14 @@ fn a_pair_is_not_a_collection() {
 fn appending_a_primitive_array_to_a_tuple_fails() {
     let t = int_tuple_const(&[1, 2, 3]);
     for expr in [
-        op(0xB3, Payload::Two(Box::new(t.clone()), Box::new(const_coll_int(vec![5])))),
-        op(0xB3, Payload::Two(Box::new(const_coll_int(vec![5])), Box::new(t))),
+        op(
+            0xB3,
+            Payload::Two(Box::new(t.clone()), Box::new(const_coll_int(vec![5]))),
+        ),
+        op(
+            0xB3,
+            Payload::Two(Box::new(const_coll_int(vec![5])), Box::new(t)),
+        ),
     ] {
         assert!(run_eval_err(&expr).to_string().contains("append"));
     }
@@ -113,7 +139,11 @@ fn appending_a_primitive_array_to_a_tuple_fails() {
 #[test]
 fn a_non_pair_tuple_placeholder_fails() {
     let constants = [(
-        SigmaType::STuple(vec![SigmaType::SBoolean, SigmaType::SInt, SigmaType::SBoolean]),
+        SigmaType::STuple(vec![
+            SigmaType::SBoolean,
+            SigmaType::SInt,
+            SigmaType::SBoolean,
+        ]),
         SigmaValue::Tuple(vec![
             SigmaValue::Boolean(true),
             SigmaValue::Int(1),
@@ -144,7 +174,11 @@ fn equality_on_an_any_typed_tuple_item_fails() {
 #[test]
 fn a_mutation_that_reads_a_non_byte_digest_fails() {
     // Flags on: the verifier needs the digest as bytes.
-    let updated = avl_method(avl_const_expr(vec![0; 33]), 15, vec![const_coll_int(vec![1, 2])]);
+    let updated = avl_method(
+        avl_const_expr(vec![0; 33]),
+        15,
+        vec![const_coll_int(vec![1, 2])],
+    );
     let entries = Expr::Const {
         tpe: SigmaType::SColl(Box::new(SigmaType::STuple(vec![
             SigmaType::SColl(Box::new(SigmaType::SByte)),
@@ -201,9 +235,15 @@ fn an_if_whose_branch_is_typed_any_fails() {
 
 #[test]
 fn arithmetic_takes_its_type_from_the_left_operand() {
-    let right_any = op(0x9A, Payload::Two(Box::new(const_int(1)), Box::new(tuple_item(0))));
+    let right_any = op(
+        0x9A,
+        Payload::Two(Box::new(const_int(1)), Box::new(tuple_item(0))),
+    );
     assert_eq!(run_eval(&right_any), Value::Int(2));
-    let left_any = op(0x9A, Payload::Two(Box::new(tuple_item(0)), Box::new(const_int(1))));
+    let left_any = op(
+        0x9A,
+        Payload::Two(Box::new(tuple_item(0)), Box::new(const_int(1))),
+    );
     assert!(run_eval_err(&left_any).to_string().contains("Any"));
 }
 
@@ -211,14 +251,24 @@ fn arithmetic_takes_its_type_from_the_left_operand() {
 fn patch_and_updated_treat_a_tuple_as_a_collection_of_any() {
     let t = || int_tuple_const(&[1, 2, 3]);
     let grown = coll_method(t(), 19, vec![const_int(0), t(), const_int(2)]);
-    assert_eq!(run_eval(&op(0xB1, Payload::One(Box::new(grown)))), Value::Int(4));
+    assert_eq!(
+        run_eval(&op(0xB1, Payload::One(Box::new(grown)))),
+        Value::Int(4)
+    );
     // Two items left: still a collection, not a pair.
     let empty = op(
         0xB4,
-        Payload::Three(Box::new(t()), Box::new(const_int(0)), Box::new(const_int(0))),
+        Payload::Three(
+            Box::new(t()),
+            Box::new(const_int(0)),
+            Box::new(const_int(0)),
+        ),
     );
     let shrunk = coll_method(t(), 19, vec![const_int(0), empty, const_int(1)]);
-    assert_eq!(run_eval(&op(0xB1, Payload::One(Box::new(shrunk)))), Value::Int(2));
+    assert_eq!(
+        run_eval(&op(0xB1, Payload::One(Box::new(shrunk)))),
+        Value::Int(2)
+    );
     let updated = coll_method(t(), 20, vec![const_int(1), const_int(9)]);
     let read = op(
         0xB2,
@@ -236,7 +286,11 @@ fn a_tuple_digest_equals_the_same_items_as_a_collection() {
     let t = || int_tuple_const(&[1, 2, 3]);
     let sliced = op(
         0xB4,
-        Payload::Three(Box::new(t()), Box::new(const_int(0)), Box::new(const_int(3))),
+        Payload::Three(
+            Box::new(t()),
+            Box::new(const_int(0)),
+            Box::new(const_int(3)),
+        ),
     );
     let tree = || avl_const_expr(vec![0; 33]);
     let eq = op(
@@ -276,7 +330,11 @@ fn lit_coll(elem_type: SigmaType, items: Vec<Expr>) -> Expr {
 fn patch_size(receiver: Expr, patch: Expr) -> Expr {
     op(
         0xB1,
-        Payload::One(Box::new(coll_method(receiver, 19, vec![const_int(0), patch, const_int(0)]))),
+        Payload::One(Box::new(coll_method(
+            receiver,
+            19,
+            vec![const_int(0), patch, const_int(0)],
+        ))),
     )
 }
 
@@ -285,9 +343,11 @@ fn a_specialised_byte_collection_refuses_a_patch_of_another_class() {
     // A byte constant casts even an empty patch to its own class; a literal of
     // the same bytes is the generic class and stores nothing.
     let empty_bools = const_coll_bool(vec![]);
-    assert!(run_eval_err(&patch_size(const_bytes(vec![1]), empty_bools.clone()))
-        .to_string()
-        .contains("Byte"));
+    assert!(
+        run_eval_err(&patch_size(const_bytes(vec![1]), empty_bools.clone()))
+            .to_string()
+            .contains("Byte")
+    );
     let literal = lit_coll(
         SigmaType::SByte,
         vec![Expr::Const {
@@ -295,9 +355,15 @@ fn a_specialised_byte_collection_refuses_a_patch_of_another_class() {
             val: SigmaValue::Byte(1),
         }],
     );
-    assert_eq!(run_eval(&patch_size(literal, empty_bools.clone())), Value::Int(1));
+    assert_eq!(
+        run_eval(&patch_size(literal, empty_bools.clone())),
+        Value::Int(1)
+    );
     // Other primitive collections are always the generic class.
-    assert_eq!(run_eval(&patch_size(const_coll_int(vec![1]), empty_bools)), Value::Int(1));
+    assert_eq!(
+        run_eval(&patch_size(const_coll_int(vec![1]), empty_bools)),
+        Value::Int(1)
+    );
 }
 
 #[test]
@@ -312,15 +378,27 @@ fn get_or_else_unboxes_the_default_on_a_specialised_receiver() {
             },
         )
     };
-    assert!(run_eval_err(&get_or_else(const_bytes(vec![1]))).to_string().contains("Byte"));
-    assert_eq!(run_eval(&get_or_else(const_coll_int(vec![1]))), Value::Bool(true));
+    assert!(run_eval_err(&get_or_else(const_bytes(vec![1])))
+        .to_string()
+        .contains("Byte"));
+    assert_eq!(
+        run_eval(&get_or_else(const_coll_int(vec![1]))),
+        Value::Bool(true)
+    );
 }
 
 #[test]
 fn search_compares_integral_items_by_value() {
     let starts = coll_method(const_coll_int(vec![1, 2]), 31, vec![const_bytes(vec![1])]);
-    assert_eq!(run_eval_ctx(&starts, &ReductionContext::minimal_v6(500_000, 0)), Value::Bool(true));
-    let index_of = coll_method(const_coll_long(vec![5, 1]), 26, vec![const_int(1), const_int(0)]);
+    assert_eq!(
+        run_eval_ctx(&starts, &ReductionContext::minimal_v6(500_000, 0)),
+        Value::Bool(true)
+    );
+    let index_of = coll_method(
+        const_coll_long(vec![5, 1]),
+        26,
+        vec![const_int(1), const_int(0)],
+    );
     assert_eq!(run_eval(&index_of), Value::Int(1));
 }
 
@@ -329,7 +407,10 @@ fn append_copies_only_between_arrays_of_one_class() {
     // Primitive arrays of different types never copy, even when empty.
     let mixed = op(
         0xB3,
-        Payload::Two(Box::new(const_coll_int(vec![1])), Box::new(const_coll_long(vec![]))),
+        Payload::Two(
+            Box::new(const_coll_int(vec![1])),
+            Box::new(const_coll_long(vec![])),
+        ),
     );
     assert!(run_eval_err(&mixed).to_string().contains("same class"));
     // Collections copy into a collection array whatever their own items.
@@ -341,5 +422,8 @@ fn append_copies_only_between_arrays_of_one_class() {
             Box::new(nested(const_coll_int(vec![3]))),
         ),
     );
-    assert_eq!(run_eval(&op(0xB1, Payload::One(Box::new(colls)))), Value::Int(2));
+    assert_eq!(
+        run_eval(&op(0xB1, Payload::One(Box::new(colls)))),
+        Value::Int(2)
+    );
 }

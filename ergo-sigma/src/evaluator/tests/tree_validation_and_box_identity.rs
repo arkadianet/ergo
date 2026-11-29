@@ -502,12 +502,18 @@ fn sbox_accessor_method_forms() {
         run_eval_ctx(&pc(3), &ctx),
         Value::CollBytes(vec![0xDE, 0xAD, 0xBE, 0xEF].into())
     );
-    assert_eq!(run_eval_ctx(&pc(5), &ctx), Value::CollBytes(b.id.to_vec().into()));
+    assert_eq!(
+        run_eval_ctx(&pc(5), &ctx),
+        Value::CollBytes(b.id.to_vec().into())
+    );
     let mut ref_bytes = b.transaction_id.to_vec();
     ref_bytes.extend_from_slice(&b.output_index.to_be_bytes());
     assert_eq!(
         run_eval_ctx(&pc(6), &ctx),
-        Value::Tuple(vec![Value::Int(500_000), Value::CollBytes(ref_bytes.into())])
+        Value::Tuple(vec![
+            Value::Int(500_000),
+            Value::CollBytes(ref_bytes.into())
+        ])
     );
     // bytesWithoutRef: canonical re-serialization (own dedicated test covers
     // the GE normalization); here just assert it dispatches to CollBytes.

@@ -412,5 +412,8 @@ fn opcode_miner_pubkey() {
     let b = make_test_box();
     let ctx = ctx_with_self_box(&b);
     let expr = op(0xAC, Payload::Zero);
-    assert_eq!(run_eval_ctx(&expr, &ctx), Value::CollBytes(vec![0x33; 33].into()));
+    assert_eq!(
+        run_eval_ctx(&expr, &ctx),
+        Value::CollBytes(vec![0x33; 33].into())
+    );
 }

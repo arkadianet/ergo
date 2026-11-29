@@ -1561,7 +1561,10 @@ fn xor_byte_array_same_length() {
     let a = const_bytes(vec![0xFF, 0x00, 0xAA, 0x55]);
     let b = const_bytes(vec![0x0F, 0xF0, 0x55, 0xAA]);
     let e = op(0x9B, Payload::Two(Box::new(a), Box::new(b)));
-    assert_eq!(run_eval(&e), Value::CollBytes(vec![0xF0, 0xF0, 0xFF, 0xFF].into()));
+    assert_eq!(
+        run_eval(&e),
+        Value::CollBytes(vec![0xF0, 0xF0, 0xFF, 0xFF].into())
+    );
 }
 
 #[test]
