@@ -163,12 +163,14 @@ fn reduce_booleans(
     and: bool,
     expected: &'static str,
 ) -> Result<(usize, bool), EvalError> {
-    let shown = format!("{coll:?}");
+    // Only a value that is not a collection is reported, so only that one is
+    // formatted.
+    let shown = (!crate::evaluator::helpers::is_coll_value(&coll)).then(|| format!("{coll:?}"));
     let (_, items) =
-        crate::evaluator::helpers::collection_to_values(coll, cx.ctx).map_err(|_| {
+        crate::evaluator::helpers::collection_to_values(coll, cx.ctx).map_err(|e| {
             EvalError::TypeError {
                 expected,
-                got: shown,
+                got: shown.unwrap_or_else(|| format!("{e:?}")),
             }
         })?;
     let mut res = and;

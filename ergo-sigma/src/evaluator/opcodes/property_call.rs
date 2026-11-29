@@ -927,7 +927,10 @@ pub(super) fn eval_no_arg_method(
                 delta.value(),
                 cost.total().value(),
             );
-            Ok(Some(Value::CollInt((0..len as i32).collect())))
+            // `indices` builds its result in the specialised class.
+            Ok(Some(Value::CollInt(
+                crate::evaluator::types::PrimColl::specialised((0..len as i32).collect()),
+            )))
         }
         // SGroupElement(7).getEncoded(2) -> Coll[Byte]
         // Scala SGroupElement.GetEncodedMethod.costKind = FixedCost(JitCost(250)).

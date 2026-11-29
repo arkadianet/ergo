@@ -361,7 +361,10 @@ fn flatmap_result_type_errors_still_precede_the_output_cost() {
     // `Value.checkType(body, res)`: the If's static type is the Coll[Int] of
     // its first branch.
     for (other, error) in [
-        (const_bytes(vec![1]), "Int in collection"),
+        (
+            const_bytes(vec![1]),
+            "flatMap part holding items of the result's class",
+        ),
         (const_int(5), "value of the static type (Value.checkType)"),
     ] {
         // The flatMap charge is the well-typed twin's last one, so only that

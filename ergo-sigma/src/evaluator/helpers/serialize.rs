@@ -413,7 +413,17 @@ pub fn sigma_to_value(tpe: &SigmaType, val: &SigmaValue) -> Result<Value, EvalEr
             } else {
                 CollValue::Values(items.clone())
             };
-            sigma_to_value(tpe, &SigmaValue::Coll(coll)).map(Value::into_generic_array)
+            // A node keeps its declared item type, a tuple type included.
+            sigma_to_value(tpe, &SigmaValue::Coll(coll))
+                .map(Value::into_generic_array)
+                .map(|v| match (v, tpe) {
+                    (Value::CollGeneric(items, _), SigmaType::SColl(elem))
+                        if matches!(&**elem, SigmaType::STuple(ts) if ts.len() != 2) =>
+                    {
+                        Value::CollGeneric(items, elem.clone())
+                    }
+                    (v, _) => v,
+                })
         }
         // A `Tuple` node (0x86) filed under its `STuple` type. Scala's
         // `Tuple.value = Colls.fromArray(items.map(_.value))` is a `Coll`, not
@@ -547,9 +557,17 @@ pub fn sigma_to_value(tpe: &SigmaType, val: &SigmaValue) -> Result<Value, EvalEr
                         // type tag; carry it on the value so empty
                         // round-trips work and downstream
                         // `Coll.updated` knows the element shape.
+                        // The data reader gives a collection of non-pair
+                        // tuples the item type `Coll[Any]`, not the tuple
+                        // type.
                         _ => Ok(Value::CollGeneric(
                             items.into(),
-                            Box::new(elem_type.clone()),
+                            Box::new(match elem_type {
+                                SigmaType::STuple(ts) if ts.len() != 2 => {
+                                    SigmaType::SColl(Box::new(SigmaType::SAny))
+                                }
+                                other => other.clone(),
+                            }),
                         )),
                     }
                 }

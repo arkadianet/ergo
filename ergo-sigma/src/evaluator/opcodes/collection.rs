@@ -387,6 +387,8 @@ pub(in crate::evaluator) fn eval_filter(
     // `collection_to_values` consumes the carrier so the rebuild
     // step can re-tag the `CollGeneric` fallback with the right T.
     let elem_type = coll_elem_type(&coll).unwrap_or(SigmaType::SAny);
+    // Filter builds its result in the receiver's class.
+    let keep_class = super::super::helpers::receiver_class(&coll);
     let (coll_kind, items) = collection_to_values(coll, cx.ctx)?;
     match pred {
         Value::Func {
@@ -435,7 +437,7 @@ pub(in crate::evaluator) fn eval_filter(
                     }
                 }
             }
-            values_to_collection(coll_kind, result, elem_type)
+            values_to_collection(coll_kind, result, elem_type).map(|v| keep_class.apply(v))
         }
         _ => Err(EvalError::TypeError {
             expected: "Func for Filter",
@@ -692,7 +694,13 @@ pub(in crate::evaluator) fn eval_append(
     let right = cx.eval_expr(right_expr)?;
     let total = collection_len(&left, cx.ctx) + collection_len(&right, cx.ctx);
     add_cost_per_item(cx.cost, 0xB3, total as u32)?;
-    append_values(left, right, cx)
+    // A non-empty receiver builds the result in its own class.
+    let class =
+        (collection_len(&left, cx.ctx) > 0).then(|| super::super::helpers::receiver_class(&left));
+    append_values(left, right, cx).map(|v| match &class {
+        Some(class) => class.apply(v),
+        None => v,
+    })
 }
 
 /// Append's single charge covers the recursive PairOfCols column appends.
@@ -746,6 +754,25 @@ fn append_values(left: Value, right: Value, cx: &EvalCtx<'_>) -> Result<Value, E
         let (_, tail) = collection_to_values(right, cx.ctx)?;
         items.extend(tail);
         return Ok(Value::CollGeneric(items.into(), Box::new(SigmaType::SAny)));
+    }
+    // An empty receiver returns the argument as it is. One held as two
+    // columns unzips the argument first, which reads a non-empty argument's
+    // items as pairs.
+    if left_len == 0 {
+        use super::super::helpers::{coll_fits_strict, strict_class, StrictClass};
+        if strict_class(&left) == Some(StrictClass::Pair)
+            && collection_len(&right, cx.ctx) > 0
+            && !coll_fits_strict(StrictClass::Pair, &right, false)
+        {
+            return Err(EvalError::TypeError {
+                expected: "a collection of pairs for append",
+                got: format!("{right:?}"),
+            });
+        }
+        if !super::super::helpers::is_coll_value(&right) {
+            return Err(super::super::helpers::not_a_collection(&right));
+        }
+        return Ok(right);
     }
     // The receiver copies both sides into an array of its own class.
     if left_len > 0 {

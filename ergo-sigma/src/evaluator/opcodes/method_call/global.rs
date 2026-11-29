@@ -407,7 +407,12 @@ pub(super) fn serialize(args: &[Expr], cx: &mut EvalCtx<'_>) -> Result<Value, Ev
     let v = cx.eval_expr(&args[0])?;
     add_method_cost(cx.cost, 10)?;
     let mut w = ergo_primitives::writer::VlqWriter::new();
-    serialize_runtime_value(&v, &mut w, cx)?;
+    // `DataSerializer.serialize(value, mc.args(0).tpe, w)`: the writer follows
+    // the argument's static type and casts the value where it reads it.
+    match crate::evaluator::static_types::node_type(&args[0]) {
+        Some(tpe) => serialize_by_static_type(&v, &tpe, &mut w, cx)?,
+        None => serialize_runtime_value(&v, &mut w, cx)?,
+    }
     let bytes = w.result();
     // `Colls.fromArray(bytes)` (MaxArrayLength).
     crate::evaluator::helpers::check_array_length(bytes.len())?;
@@ -457,20 +462,138 @@ fn serialize_runtime_value(
                 serialize_runtime_value(value, writer, cx)?;
             }
         }
-        _ => {
-            let (tpe, sv) = crate::evaluator::helpers::value_to_typed_sigma(value, Some(cx.ctx))?;
-            visit_serialization_puts(&tpe, &sv, cx.ctx.ergo_tree_version, &mut |delta| {
-                add_method_cost(cx.cost, delta)
-            })?;
-            ergo_ser::sigma_value::write_value(writer, &tpe, &sv).map_err(|e| {
-                EvalError::TypeError {
-                    expected: "serializable value for SGlobal.serialize",
-                    got: format!("{e:?}"),
-                }
-            })?;
-        }
+        _ => serialize_leaf_value(value, writer, cx)?,
     }
     Ok(())
+}
+
+/// A value without items of its own, written by its own type.
+fn serialize_leaf_value(
+    value: &Value,
+    writer: &mut ergo_primitives::writer::VlqWriter,
+    cx: &mut EvalCtx<'_>,
+) -> Result<(), EvalError> {
+    let (tpe, sv) = crate::evaluator::helpers::value_to_typed_sigma(value, Some(cx.ctx))?;
+    visit_serialization_puts(&tpe, &sv, cx.ctx.ergo_tree_version, &mut |delta| {
+        add_method_cost(cx.cost, delta)
+    })?;
+    ergo_ser::sigma_value::write_value(writer, &tpe, &sv).map_err(|e| EvalError::TypeError {
+        expected: "serializable value for SGlobal.serialize",
+        got: format!("{e:?}"),
+    })
+}
+
+fn static_class_mismatch(tpe: &SigmaType, value: &Value) -> EvalError {
+    EvalError::TypeError {
+        expected: "value of the argument's static type for SGlobal.serialize",
+        got: format!("{tpe:?} over {value:?}"),
+    }
+}
+
+/// `DataSerializer.serialize(v, tpe, w)`: each arm casts the value to the
+/// class of the static type as it reaches it. `Unit` writes nothing and a
+/// `None` writes its flag alone, so neither casts what it holds; an empty
+/// collection of items casts no item, but a collection of bytes or booleans
+/// casts its whole array.
+fn serialize_by_static_type(
+    value: &Value,
+    tpe: &SigmaType,
+    writer: &mut ergo_primitives::writer::VlqWriter,
+    cx: &mut EvalCtx<'_>,
+) -> Result<(), EvalError> {
+    use crate::evaluator::helpers::{
+        coll_elem_type, collection_to_values, is_coll_value, value_to_sigma_type,
+    };
+    require_serialization_version(tpe, cx.ctx.ergo_tree_version)?;
+    match tpe {
+        SigmaType::SUnit => Ok(()),
+        SigmaType::SColl(elem) => {
+            if !is_coll_value(value) {
+                return Err(static_class_mismatch(tpe, value));
+            }
+            if matches!(**elem, SigmaType::SBoolean | SigmaType::SByte) {
+                // `coll.asInstanceOf[Coll[Byte]].toArray` casts the array.
+                return if coll_elem_type(value).as_ref() == Some(&**elem)
+                    && !matches!(value, Value::Tuple(_))
+                {
+                    serialize_leaf_value(value, writer, cx)
+                } else {
+                    Err(static_class_mismatch(tpe, value))
+                };
+            }
+            if ergo_ser::sigma_value::is_zero_width(elem) {
+                return Err(EvalError::TypeError {
+                    expected: "collection of a non-zero-width element type for SGlobal.serialize",
+                    got: format!("{tpe:?}"),
+                });
+            }
+            let items = match value {
+                Value::Tuple(items) => items.to_vec(),
+                other => collection_to_values(other.clone(), cx.ctx)?.1,
+            };
+            add_method_cost(cx.cost, 3)?;
+            let len = u16::try_from(items.len()).map_err(|_| EvalError::TypeError {
+                expected: "collection length <= 65535 for SGlobal.serialize",
+                got: items.len().to_string(),
+            })?;
+            writer.put_u16(len);
+            for item in &items {
+                serialize_by_static_type(item, elem, writer, cx)?;
+            }
+            Ok(())
+        }
+        SigmaType::STuple(types) => {
+            // `Evaluation.fromDslTuple`: a pair, or a `Coll[Any]`.
+            let items: &[Value] = match value {
+                Value::Tuple(items) => items,
+                Value::CollGeneric(items, elem) if **elem == SigmaType::SAny => items,
+                _ => return Err(static_class_mismatch(tpe, value)),
+            };
+            if items.len() != types.len() {
+                return Err(static_class_mismatch(tpe, value));
+            }
+            for (item, tpe) in items.iter().zip(types) {
+                serialize_by_static_type(item, tpe, writer, cx)?;
+            }
+            Ok(())
+        }
+        SigmaType::SOption(elem) => {
+            let Value::Opt(opt) = value else {
+                return Err(static_class_mismatch(tpe, value));
+            };
+            add_method_cost(cx.cost, 1)?;
+            writer.put_u8(u8::from(opt.is_some()));
+            match opt {
+                Some(inner) => serialize_by_static_type(inner, elem, writer, cx),
+                None => Ok(()),
+            }
+        }
+        SigmaType::SBoolean
+        | SigmaType::SByte
+        | SigmaType::SShort
+        | SigmaType::SInt
+        | SigmaType::SLong
+        | SigmaType::SString
+        | SigmaType::SBigInt
+        | SigmaType::SUnsignedBigInt
+        | SigmaType::SGroupElement
+        | SigmaType::SSigmaProp
+        | SigmaType::SAvlTree
+        | SigmaType::SBox
+        | SigmaType::SHeader => match value_to_sigma_type(value) {
+            Some(own) if own != *tpe => Err(static_class_mismatch(tpe, value)),
+            _ => serialize_leaf_value(value, writer, cx),
+        },
+        _ => {
+            // No writer arm for this type. A value with no data form of its
+            // own reports that first.
+            crate::evaluator::helpers::value_to_typed_sigma(value, Some(cx.ctx))?;
+            Err(EvalError::TypeError {
+                expected: "DataSerializer-serializable value for SGlobal.serialize",
+                got: format!("{tpe:?}"),
+            })
+        }
+    }
 }
 
 fn require_serialization_version(tpe: &SigmaType, version: u8) -> Result<(), EvalError> {

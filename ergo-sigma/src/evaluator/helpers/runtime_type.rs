@@ -198,6 +198,47 @@ pub(crate) enum StrictClass {
     Byte,
     Boolean,
     Pair,
+    /// A specialised collection of ints (`indices` and what keeps its class).
+    Int,
+}
+
+/// The class of a primitive receiver, for the operations that build their
+/// result in it (`filter`, `append`, `patch`, `updated`, `updateMany`): a
+/// generic receiver gives a generic result and a specialised one a
+/// specialised result.
+pub(crate) struct ReceiverClass(Option<crate::evaluator::types::PrimColl<()>>);
+
+pub(crate) fn receiver_class(v: &Value) -> ReceiverClass {
+    use crate::evaluator::types::PrimColl;
+    fn marker<T>(c: &PrimColl<T>) -> PrimColl<()> {
+        PrimColl::in_class_of(PrimColl::new(Vec::new()), c)
+    }
+    ReceiverClass(match v {
+        Value::CollBytes(c) => Some(marker(c)),
+        Value::CollBool(c) => Some(marker(c)),
+        Value::CollShort(c) => Some(marker(c)),
+        Value::CollInt(c) => Some(marker(c)),
+        Value::CollLong(c) => Some(marker(c)),
+        _ => None,
+    })
+}
+
+impl ReceiverClass {
+    /// `result` in the receiver's class, when both are primitive collections.
+    pub(crate) fn apply(&self, result: Value) -> Value {
+        use crate::evaluator::types::PrimColl;
+        let Some(class) = &self.0 else {
+            return result;
+        };
+        match result {
+            Value::CollBytes(c) => Value::CollBytes(PrimColl::in_class_of(c, class)),
+            Value::CollBool(c) => Value::CollBool(PrimColl::in_class_of(c, class)),
+            Value::CollShort(c) => Value::CollShort(PrimColl::in_class_of(c, class)),
+            Value::CollInt(c) => Value::CollInt(PrimColl::in_class_of(c, class)),
+            Value::CollLong(c) => Value::CollLong(PrimColl::in_class_of(c, class)),
+            other => other,
+        }
+    }
 }
 
 fn is_pair_type(t: &SigmaType) -> bool {
@@ -209,6 +250,7 @@ pub(crate) fn strict_class(v: &Value) -> Option<StrictClass> {
     match v {
         Value::CollBytes(c) if !c.is_generic() => Some(StrictClass::Byte),
         Value::CollBool(c) if !c.is_generic() => Some(StrictClass::Boolean),
+        Value::CollInt(c) if c.is_specialised() => Some(StrictClass::Int),
         Value::CollGeneric(items, t) | Value::CollLegacyPair(items, t, _)
             if is_pair_type(t) && !items.is_one_array() =>
         {
@@ -237,6 +279,7 @@ pub(crate) fn coll_fits_strict(class: StrictClass, arg: &Value, any_reference: b
     match class {
         StrictClass::Byte => matches!(arg, Value::CollBytes(_)),
         StrictClass::Boolean => matches!(arg, Value::CollBool(_)),
+        StrictClass::Int => matches!(arg, Value::CollInt(_)),
         StrictClass::Pair => match arg {
             Value::Tokens(_) => true,
             Value::CollGeneric(_, t) | Value::CollLegacyPair(_, t, _) if is_pair_type(t) => true,
@@ -245,12 +288,35 @@ pub(crate) fn coll_fits_strict(class: StrictClass, arg: &Value, any_reference: b
     }
 }
 
+/// Whether the columns of a two-column receiver accept the sides of `arg`.
+/// `patch` unzips its argument and patches side by side, so a specialised
+/// column casts the argument's side to its own array class.
+pub(crate) fn pair_columns_fit(receiver: &Value, arg: &Value) -> bool {
+    let (Value::CollGeneric(items, _) | Value::CollLegacyPair(items, _, _)) = receiver else {
+        return true;
+    };
+    let Some((left, right)) = items.columns() else {
+        return true;
+    };
+    let Some(SigmaType::STuple(sides)) = super::coll_elem_type(arg) else {
+        return true;
+    };
+    let fits = |column: &Value, side: Option<&SigmaType>| match (strict_class(column), side) {
+        (Some(StrictClass::Byte), Some(t)) => *t == SigmaType::SByte,
+        (Some(StrictClass::Boolean), Some(t)) => *t == SigmaType::SBoolean,
+        (Some(StrictClass::Int), Some(t)) => *t == SigmaType::SInt,
+        _ => true,
+    };
+    fits(left, sides.first()) && fits(right, sides.get(1))
+}
+
 /// Whether a strict receiver of `class` accepts `item` as an element (the
 /// default of `getOrElse`).
 pub(crate) fn item_fits_strict(class: StrictClass, item: &Value) -> bool {
     match class {
         StrictClass::Byte => matches!(item, Value::Byte(_)),
         StrictClass::Boolean => matches!(item, Value::Bool(_)),
+        StrictClass::Int => matches!(item, Value::Int(_)),
         StrictClass::Pair => matches!(item, Value::Tuple(items) if items.len() == 2),
     }
 }
@@ -260,6 +326,7 @@ pub(crate) fn strict_class_mismatch(class: StrictClass, got: &Value) -> EvalErro
         expected: match class {
             StrictClass::Byte => "a Byte collection or item (byte array receiver)",
             StrictClass::Boolean => "a Boolean collection or item (boolean array receiver)",
+            StrictClass::Int => "an Int collection or item (int array receiver)",
             StrictClass::Pair => "a collection or item of pairs (paired-column receiver)",
         },
         got: format!("{got:?}"),
@@ -307,12 +374,19 @@ fn copy_class(v: &Value) -> Option<CopyClass> {
 fn erased(t: &SigmaType) -> SigmaType {
     match t {
         SigmaType::SColl(_) => SigmaType::SColl(Box::new(SigmaType::SAny)),
+        // A tuple of other than two items is a collection too.
+        SigmaType::STuple(items) if items.len() != 2 => SigmaType::SColl(Box::new(SigmaType::SAny)),
         SigmaType::SOption(_) => SigmaType::SOption(Box::new(SigmaType::SAny)),
         SigmaType::STuple(items) if items.len() == 2 => {
             SigmaType::STuple(vec![SigmaType::SAny, SigmaType::SAny])
         }
         other => other.clone(),
     }
+}
+
+/// Whether two reference types share a JVM class.
+pub(crate) fn same_erased_class(a: &SigmaType, b: &SigmaType) -> bool {
+    primitive_code(a).is_none() && erased(a) == erased(b)
 }
 
 fn reference_fits(receiver: &SigmaType, arg: &SigmaType, arg_empty: bool) -> bool {

@@ -283,8 +283,8 @@ fn methodcall_box_getreg_v6_out_of_range_index_none() {
 
 #[test]
 fn methodcall_box_getreg_v6_non_int_index_errors() {
-    // The method signature takes SInt; a Byte index is a type error
-    // (Scala would fail the reflective invoke).
+    // The method signature takes SInt. The reflective invoke widens a
+    // narrower primitive, but does not narrow a Long.
     let b = make_test_box();
     let ctx = ctx_with_self_box(&b);
     let expr = Expr::Op(IrNode {
@@ -294,8 +294,8 @@ fn methodcall_box_getreg_v6_non_int_index_errors() {
             method_id: 19,
             obj: Box::new(op(0xA7, Payload::Zero)),
             args: vec![Expr::Const {
-                tpe: SigmaType::SByte,
-                val: SigmaValue::Byte(4),
+                tpe: SigmaType::SLong,
+                val: SigmaValue::Long(4),
             }],
             type_args: vec![SigmaType::SInt],
         },

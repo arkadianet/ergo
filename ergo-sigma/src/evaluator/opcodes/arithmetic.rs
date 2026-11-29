@@ -426,6 +426,7 @@ pub(in crate::evaluator) fn eval_negation(
 ) -> Result<Value, EvalError> {
     add_cost(cx.cost, 0xF0)?;
     let val = cx.eval_expr(inner)?;
+    super::cast::check_numeric_operand_class(inner, &val, cx.ctx.is_v3_ergo_tree())?;
     match val {
         Value::Byte(n) => Ok(Value::Byte(n.wrapping_neg())),
         Value::Short(n) => Ok(Value::Short(n.wrapping_neg())),
@@ -500,6 +501,10 @@ pub(in crate::evaluator) fn eval_xor_of(
                 for item in &items {
                     if !distinct.contains(&item) {
                         distinct.push(item);
+                        // A third distinct value settles the answer.
+                        if distinct.len() > 2 {
+                            break;
+                        }
                     }
                 }
                 Ok(Value::Bool(distinct.len() == 2))

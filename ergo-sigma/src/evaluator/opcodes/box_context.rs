@@ -81,6 +81,9 @@ pub(in crate::evaluator) fn eval_extract_register_as(
     add_cost(cx.cost, 0xC6)?;
     let box_val = cx.eval_expr(input)?;
     let b = resolve_box(&box_val, cx.ctx)?;
+    // The requested type's runtime type is resolved before the register is
+    // read, so an absent register does not skip it.
+    crate::evaluator::helpers::check_rtype(tpe)?;
     read_register_option(b, reg_id, 0xC6, Some(tpe), cx.ctx)
 }
 

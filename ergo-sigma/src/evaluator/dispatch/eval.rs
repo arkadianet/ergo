@@ -261,7 +261,7 @@ fn eval_op(
         // left operand's static type (`ArithOp.tpe`), so only an `Any` there
         // fails.
         (0x99, Payload::Two(left, right)) => {
-            if is_any_typed_tuple_item(left, cx.constants) {
+            if has_no_numeric_implementation(left, cx.constants) {
                 return Err(any_typed_operand());
             }
             opcodes::arithmetic::eval_minus(left, right, &mut cx)
@@ -269,7 +269,7 @@ fn eval_op(
 
         // Multiply (*)
         (0x9C, Payload::Two(left, right)) => {
-            if is_any_typed_tuple_item(left, cx.constants) {
+            if has_no_numeric_implementation(left, cx.constants) {
                 return Err(any_typed_operand());
             }
             opcodes::arithmetic::eval_multiply(left, right, &mut cx)
@@ -277,7 +277,7 @@ fn eval_op(
 
         // Division (/)
         (0x9D, Payload::Two(left, right)) => {
-            if is_any_typed_tuple_item(left, cx.constants) {
+            if has_no_numeric_implementation(left, cx.constants) {
                 return Err(any_typed_operand());
             }
             opcodes::arithmetic::eval_division(left, right, &mut cx)
@@ -285,7 +285,7 @@ fn eval_op(
 
         // Modulo (%)
         (0x9E, Payload::Two(left, right)) => {
-            if is_any_typed_tuple_item(left, cx.constants) {
+            if has_no_numeric_implementation(left, cx.constants) {
                 return Err(any_typed_operand());
             }
             opcodes::arithmetic::eval_modulo(left, right, &mut cx)
@@ -405,9 +405,19 @@ fn eval_op(
                 type_id,
                 method_id,
                 obj,
+                type_args,
                 ..
             },
-        ) => opcodes::property_call::eval_property_call(*type_id, *method_id, obj, &mut cx),
+        ) => {
+            let v = opcodes::property_call::eval_property_call(*type_id, *method_id, obj, &mut cx)?;
+            // `Global.none[T]` resolves its type argument's runtime type.
+            if (*type_id, *method_id) == (106, 10) {
+                for tpe in type_args {
+                    crate::evaluator::helpers::check_rtype(tpe)?;
+                }
+            }
+            Ok(v)
+        }
 
         // SelectField(input, field_idx) — 1-indexed tuple field access.
         (0x8C, Payload::SelectField { input, field_idx }) => {
@@ -419,7 +429,7 @@ fn eval_op(
 
         // Plus (+)
         (0x9A, Payload::Two(left, right)) => {
-            if is_any_typed_tuple_item(left, cx.constants) {
+            if has_no_numeric_implementation(left, cx.constants) {
                 return Err(any_typed_operand());
             }
             opcodes::arithmetic::eval_plus(left, right, &mut cx)
@@ -507,6 +517,9 @@ fn eval_op(
         // one (`PrimColl::generic`).
         (_, Payload::ConcreteCollection { elem_type, items }) if node.opcode == 0x83 => {
             add_cost(cost, 0x83)?;
+            // The node resolves its item type's runtime type before it builds
+            // anything, an empty collection included.
+            crate::evaluator::helpers::check_rtype(elem_type)?;
             (|| match elem_type {
                 SigmaType::SBoolean => {
                     let mut bools = Vec::with_capacity(items.len());
@@ -657,7 +670,7 @@ fn eval_op(
 
         // Min
         (0xA1, Payload::Two(left, right)) => {
-            if is_any_typed_tuple_item(left, cx.constants) {
+            if has_no_numeric_implementation(left, cx.constants) {
                 return Err(any_typed_operand());
             }
             opcodes::arithmetic::eval_min(left, right, &mut cx)
@@ -665,7 +678,7 @@ fn eval_op(
 
         // Max
         (0xA2, Payload::Two(left, right)) => {
-            if is_any_typed_tuple_item(left, cx.constants) {
+            if has_no_numeric_implementation(left, cx.constants) {
                 return Err(any_typed_operand());
             }
             opcodes::arithmetic::eval_max(left, right, &mut cx)
@@ -751,6 +764,7 @@ fn eval_op(
                 crate::evaluator::static_types::node_type(mapper_expr)
             {
                 check_rtype(&t_range)?;
+                opcodes::method_call::check_map_result_class(&t_range, &v, cx.ctx)?;
             }
             Ok(v)
         }

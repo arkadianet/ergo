@@ -734,6 +734,12 @@ impl CollItems {
         self.one_array
     }
 
+    /// The two columns these pairs were zipped from, when they are still
+    /// held that way.
+    pub(crate) fn columns(&self) -> Option<(&Value, &Value)> {
+        self.zip.as_ref().map(|z| (&z.columns.0, &z.columns.1))
+    }
+
     /// Whether the items exist as a vector (always, except for a zip that
     /// has not been read element by element).
     #[cfg(test)]

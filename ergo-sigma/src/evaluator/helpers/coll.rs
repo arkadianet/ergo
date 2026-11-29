@@ -99,6 +99,19 @@ pub(crate) fn is_any_typed_tuple_item(
     )
 }
 
+/// Whether an arithmetic node over this left operand has no implementation to
+/// pick: the operand's static type is `Any` or an unresolved type variable.
+pub(crate) fn has_no_numeric_implementation(
+    expr: &ergo_ser::opcode::Expr,
+    constants: &[(SigmaType, ergo_ser::sigma_value::SigmaValue)],
+) -> bool {
+    is_any_typed_tuple_item(expr, constants)
+        || matches!(
+            crate::evaluator::static_types::node_type(expr),
+            Some(SigmaType::STypeVar(_))
+        )
+}
+
 /// [`is_any_typed_tuple_item`] for `expr` or any item of a tuple built by
 /// `expr` (`Global.serialize` writes a tuple's items by their static types).
 pub(crate) fn has_any_typed_tuple_item(

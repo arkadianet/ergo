@@ -322,6 +322,36 @@ pub(in crate::evaluator) fn eval_xor(
             let out: Vec<u8> = a.iter().zip(b.iter()).map(|(x, y)| x ^ y).collect();
             Ok(Value::CollBytes(out.into()))
         }
+        // Any two collections are zipped; each pair of items the zip reaches
+        // is unboxed to Byte, and items past the shorter side are not read.
+        (l, r)
+            if crate::evaluator::helpers::is_coll_value(&l)
+                && crate::evaluator::helpers::is_coll_value(&r) =>
+        {
+            let items = |v: Value| match v {
+                Value::Tuple(items) => Ok(items.to_vec()),
+                other => {
+                    crate::evaluator::helpers::collection_to_values(other, cx.ctx).map(|c| c.1)
+                }
+            };
+            let (a, b) = (items(l)?, items(r)?);
+            let n = a.len().min(b.len());
+            add_cost_per_item(cx.cost, 0x9B, n as u32)?;
+            check_pre_jit_xor_lengths(a.len(), b.len(), cx)?;
+            let mut out = Vec::with_capacity(n);
+            for pair in a.iter().zip(b.iter()) {
+                match pair {
+                    (Value::Byte(x), Value::Byte(y)) => out.push((x ^ y) as u8),
+                    (x, y) => {
+                        return Err(EvalError::TypeError {
+                            expected: "Byte items for Xor",
+                            got: format!("{x:?}, {y:?}"),
+                        })
+                    }
+                }
+            }
+            Ok(Value::CollBytes(out.into()))
+        }
         (l, r) => Err(EvalError::TypeError {
             expected: "(Coll[Byte], Coll[Byte]) for Xor",
             got: format!("{l:?}, {r:?}"),
@@ -647,6 +677,7 @@ pub(in crate::evaluator) fn eval_subst_constants(
         &value_items,
         cx.ctx.is_v3_ergo_tree(),
         cx.ctx.activated_script_version,
+        Some(cx.ctx),
     )?;
     // Scala's ErgoTreeSerializer.substituteConstants returns nItems =
     // number of constants in the template ErgoTree. The evaluator

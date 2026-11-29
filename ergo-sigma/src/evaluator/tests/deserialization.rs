@@ -111,7 +111,7 @@ fn evaluation_parsers_check_box_versions_inside_nested_constant_shapes() {
             template_writer.put_u32(body.len() as u32);
             template_writer.put_bytes(&body);
             let template = template_writer.result();
-            let substituted = subst_constants_versioned(&template, &[], &[], true, 3);
+            let substituted = subst_constants_versioned(&template, &[], &[], true, 3, None);
             assert_eq!(
                 substituted.is_ok(),
                 version == 3,

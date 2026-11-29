@@ -563,6 +563,17 @@ pub(super) fn flat_map(
                     expected: "collection result from flatMap body",
                     got: format!("{:?}", inner_colls[0]),
                 })?;
+            // The result's array is of the lambda's declared item class,
+            // whatever class an empty first part has.
+            let elem_type = match crate::evaluator::static_types::node_type(&body) {
+                Some(SigmaType::SColl(declared))
+                    if sigma_type_to_coll_kind(&declared).is_some()
+                        && collection_len(&inner_colls[0], cx.ctx) == 0 =>
+                {
+                    *declared
+                }
+                _ => elem_type,
+            };
             let token_elem_type = SigmaType::STuple(vec![
                 SigmaType::SColl(Box::new(SigmaType::SByte)),
                 SigmaType::SLong,
@@ -572,6 +583,20 @@ pub(super) fn flat_map(
             } else {
                 sigma_type_to_coll_kind(&elem_type).unwrap_or(CollKind::Tuple)
             };
+            // Each part is stored into an array of the result's item class,
+            // the lambda's declared one, which refuses an item of another.
+            if let Some(SigmaType::SColl(declared)) =
+                crate::evaluator::static_types::node_type(&body)
+            {
+                for part in &inner_colls {
+                    if !part_fits_item_class(&declared, part, cx.ctx)? {
+                        return Err(EvalError::TypeError {
+                            expected: "flatMap part holding items of the result's class",
+                            got: format!("{declared:?} over {part:?}"),
+                        });
+                    }
+                }
+            }
             flatten_flat_map_results(kind, elem_type, inner_colls, cx)
         }
         _ => Err(EvalError::TypeError {
@@ -670,6 +695,92 @@ fn flatten_flat_map_results(
             values_to_collection(kind, items, elem_type)?
         }
     })
+}
+
+/// Whether every item of `part` can be stored in an array of item type `elem`.
+fn part_fits_item_class(
+    elem: &SigmaType,
+    part: &Value,
+    ctx: &crate::evaluator::ReductionContext<'_>,
+) -> Result<bool, EvalError> {
+    let same_carrier = matches!(
+        (elem, part),
+        (SigmaType::SByte, Value::CollBytes(_))
+            | (SigmaType::SBoolean, Value::CollBool(_))
+            | (SigmaType::SShort, Value::CollShort(_))
+            | (SigmaType::SInt, Value::CollInt(_))
+            | (SigmaType::SLong, Value::CollLong(_))
+    );
+    // A part tagged with the declared item type is not unpacked.
+    if same_carrier || coll_elem_type(part).as_ref() == Some(elem) || collection_len(part, ctx) == 0
+    {
+        return Ok(true);
+    }
+    let items = match part {
+        Value::Tuple(items) => items.to_vec(),
+        other => collection_to_values(other.clone(), ctx)?.1,
+    };
+    Ok(items.iter().all(|item| item_fits_array_class(elem, item)))
+}
+
+/// `map` stores each result into an array of the mapper's declared result
+/// class, one item at a time, so a result of another class fails (a `Unit`
+/// array included). Mapped from a two-column receiver, pairs land in one
+/// array that takes any pair; otherwise each component is stored too.
+pub(in crate::evaluator) fn check_map_result_class(
+    declared: &SigmaType,
+    result: &Value,
+    ctx: &crate::evaluator::ReductionContext<'_>,
+) -> Result<(), EvalError> {
+    if coll_elem_type(result).as_ref() == Some(declared) || collection_len(result, ctx) == 0 {
+        return Ok(());
+    }
+    let any_pair = matches!(
+        (declared, result),
+        (SigmaType::STuple(sides), Value::CollGeneric(items, _))
+            if sides.len() == 2 && items.is_one_array()
+    );
+    let items = match result {
+        Value::Tuple(items) => items.to_vec(),
+        other => collection_to_values(other.clone(), ctx)?.1,
+    };
+    let fits = |item: &Value| match (declared, item) {
+        (SigmaType::SUnit, v) => matches!(v, Value::Unit),
+        (_, Value::Tuple(pair)) if any_pair => pair.len() == 2,
+        _ => item_fits_array_class(declared, item),
+    };
+    match items.iter().find(|item| !fits(item)) {
+        None => Ok(()),
+        Some(item) => Err(EvalError::TypeError {
+            expected: "map result of the mapper's declared class",
+            got: format!("{declared:?} over {item:?}"),
+        }),
+    }
+}
+
+/// Whether `item` is of the JVM class an array of item type `elem` holds. A
+/// pair is stored side by side, so its components are checked too.
+fn item_fits_array_class(elem: &SigmaType, item: &Value) -> bool {
+    match (elem, item) {
+        (SigmaType::SByte, v) => matches!(v, Value::Byte(_)),
+        (SigmaType::SBoolean, v) => matches!(v, Value::Bool(_)),
+        (SigmaType::SShort, v) => matches!(v, Value::Short(_)),
+        (SigmaType::SInt, v) => matches!(v, Value::Int(_)),
+        (SigmaType::SLong, v) => matches!(v, Value::Long(_)),
+        (SigmaType::STuple(sides), Value::Tuple(items)) if sides.len() == 2 => {
+            items.len() == 2
+                && item_fits_array_class(&sides[0], &items[0])
+                && item_fits_array_class(&sides[1], &items[1])
+        }
+        (SigmaType::STuple(sides), _) if sides.len() == 2 => false,
+        (SigmaType::SColl(_), v) => crate::evaluator::helpers::is_coll_value(v),
+        (SigmaType::SOption(_), v) => matches!(v, Value::Opt(_)),
+        // A part is appended to a `Unit` array without a look at its items.
+        (SigmaType::SAny | SigmaType::SUnit | SigmaType::STuple(_) | SigmaType::STypeVar(_), _) => {
+            true
+        }
+        (elem, v) => value_to_sigma_type(v).is_none_or(|own| own == *elem),
+    }
 }
 
 /// Whether `coll` already uses the carrier of a flatMap output of `kind`.
@@ -787,12 +898,11 @@ pub(super) fn patch(
                 class, &patch_val,
             ));
         }
-    }
-    if crate::evaluator::helpers::tuple_array_class_mismatch(&obj_val, &patch_val) {
-        return Err(EvalError::TypeError {
-            expected: "patch array of the receiver's class",
-            got: format!("{patch_val:?}"),
-        });
+        if !crate::evaluator::helpers::pair_columns_fit(&obj_val, &patch_val) {
+            return Err(crate::evaluator::helpers::strict_class_mismatch(
+                class, &patch_val,
+            ));
+        }
     }
     let elem_type = coll_elem_type(&obj_val).ok_or_else(|| EvalError::TypeError {
         expected: "Coll for patch receiver",
@@ -810,7 +920,7 @@ pub(super) fn patch(
             expected: "patch element with recoverable SigmaType",
             got: format!("{p:?}"),
         })?;
-        if !item_fits(&elem_type, &p_ty) {
+        if !item_fits(&elem_type, &p_ty, true) {
             return Err(EvalError::TypeError {
                 expected: "matching element type for patch",
                 got: format!("{elem_type:?} vs {p_ty:?}"),
@@ -854,8 +964,27 @@ pub(super) fn patch(
 /// Whether an item of type `item` may be stored in a receiver of element type
 /// `elem`. An `Object[]` receiver (`Coll[Any]`, a non-pair tuple) holds an item
 /// of any class.
-fn item_fits(elem: &SigmaType, item: &SigmaType) -> bool {
-    *elem == SigmaType::SAny || sigma_type_compatible(elem, item)
+/// The store is checked by the item's class alone: a collection, an option or
+/// a pair fits whatever it holds.
+/// A pair is rebuilt side by side, so each component is stored into its own
+/// side's array.
+fn item_fits(elem: &SigmaType, item: &SigmaType, appended: bool) -> bool {
+    let fits = |elem: &SigmaType, item: &SigmaType| {
+        // `patch` appends to an array of `Unit` without a look at the items;
+        // `updated` and `updateMany` store into it and do look.
+        *elem == SigmaType::SAny
+            || (appended && *elem == SigmaType::SUnit)
+            || sigma_type_compatible(elem, item)
+            || crate::evaluator::helpers::same_erased_class(elem, item)
+    };
+    match (elem, item) {
+        (SigmaType::STuple(sides), SigmaType::STuple(items))
+            if sides.len() == 2 && items.len() == 2 =>
+        {
+            fits(&sides[0], &items[0]) && fits(&sides[1], &items[1])
+        }
+        _ => fits(elem, item),
+    }
 }
 
 pub(super) fn updated(
@@ -1037,6 +1166,18 @@ pub(super) fn updated(
         // compatible element-typed tuple; rejecting on
         // non-canonical shape would be stricter than Scala.
         (Value::Tokens(coll), Value::Tuple(parts)) => {
+            // The pair is rebuilt side by side: its first component is stored
+            // into an array of collections and its second into one of longs.
+            let fits = matches!(
+                parts.as_slice(),
+                [id, Value::Long(_)] if crate::evaluator::helpers::is_coll_value(id)
+            );
+            if !fits {
+                return Err(EvalError::TypeError {
+                    expected: "matching element type for Coll.updated",
+                    got: format!("(Coll[Byte], Long) vs {parts:?}"),
+                });
+            }
             // Re-materialize via collection_to_values so the
             // existing Tuple<->Tokens reconciliation logic
             // in values_to_collection drives the shape
@@ -1081,7 +1222,7 @@ pub(super) fn updated(
             // surface its inner as `SAny`) flows through a
             // carrier tagged `SOption(concreteT)` — matching
             // Scala's `Coll[Option[T]].updated(i, None)`.
-            if !item_fits(&elem_type, &elem_ty) {
+            if !item_fits(&elem_type, &elem_ty, false) {
                 return Err(EvalError::TypeError {
                     expected: "matching element type for Coll.updated",
                     got: format!("{elem_type:?} vs {elem_ty:?}"),
@@ -1185,7 +1326,7 @@ pub(super) fn update_many(
             expected: "element with recoverable SigmaType for updateMany",
             got: format!("{val:?}"),
         })?;
-        if !item_fits(&elem_type, &val_ty) {
+        if !item_fits(&elem_type, &val_ty, false) {
             return Err(EvalError::TypeError {
                 expected: "matching element type for updateMany",
                 got: format!("{elem_type:?} vs {val_ty:?}"),

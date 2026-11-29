@@ -21,6 +21,7 @@ use std::ops::{Deref, DerefMut};
 pub struct PrimColl<T> {
     items: Vec<T>,
     generic: bool,
+    specialised: bool,
 }
 
 impl<T> PrimColl<T> {
@@ -29,7 +30,24 @@ impl<T> PrimColl<T> {
         Self {
             items,
             generic: false,
+            specialised: false,
         }
+    }
+
+    /// Items of a wider primitive type in the specialised class, as `indices`
+    /// builds its result. Collections of bytes and booleans are specialised
+    /// unless marked generic.
+    pub fn specialised(items: Vec<T>) -> Self {
+        Self {
+            items,
+            generic: false,
+            specialised: true,
+        }
+    }
+
+    /// Whether these items were built by [`Self::specialised`].
+    pub fn is_specialised(&self) -> bool {
+        self.specialised
     }
 
     /// Items in the generic class, as a collection built at an abstract
@@ -38,6 +56,7 @@ impl<T> PrimColl<T> {
         Self {
             items,
             generic: true,
+            specialised: false,
         }
     }
 
@@ -52,6 +71,16 @@ impl<T> PrimColl<T> {
         Self {
             items,
             generic: self.generic,
+            specialised: self.specialised,
+        }
+    }
+
+    /// `other`'s items in this collection's class.
+    pub fn in_class_of<U>(other: PrimColl<T>, class: &PrimColl<U>) -> Self {
+        Self {
+            items: other.items,
+            generic: class.generic,
+            specialised: class.specialised,
         }
     }
 
