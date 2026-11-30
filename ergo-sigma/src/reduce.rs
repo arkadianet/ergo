@@ -310,7 +310,7 @@ fn reduce_ergo_tree_inner(
     // (activation >= 3) retains the charge; earlier activation discards it only
     // AFTER the limit check, even for deserialize nodes on dead branches.
     let mut soft_fork_cost = None;
-    if super::evaluator::expr_has_deserialize(&ergo_tree.body) {
+    if super::evaluator::reads_deserialize_node(&ergo_tree.body) {
         // Scala costs `ergoTree.bytes.length` — the ORIGINAL bytes the tree was
         // deserialized from (`ErgoTree.propositionBytes`, Interpreter.scala:246),
         // NOT a re-serialization. On the consensus spend path `self_box` is the

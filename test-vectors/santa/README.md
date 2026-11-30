@@ -17,6 +17,7 @@ Copyright (c) 2026 The SANTA Authors; its license is reproduced in
 | `transaction/v5/captured/` | `vectors/transaction/v5/captured/` at commit `a7a128bb` | `ergo-validation/tests/it/santa_tx.rs` |
 | `transaction/v6/authored/` | `vectors/transaction/v6/authored/` at commit `a7a128bb` | `ergo-validation/tests/it/santa_tx.rs` |
 | `transaction/v6/captured/` | `vectors/transaction/v6/captured/` at commit `a7a128bb` | `ergo-validation/tests/it/santa_tx.rs` |
+| `transaction/v6/authored/deserialize-substitution-cost.json` | `vectors/transaction/v6/authored/` at commit `99d1065` | `ergo-validation/tests/it/santa_tx.rs` |
 
 Wire vector files are copied byte-for-byte. Each one has a companion
 `<op>.jvm.tsv` holding our own JVM verdict for every entry, written by
