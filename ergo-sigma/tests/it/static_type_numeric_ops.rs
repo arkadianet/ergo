@@ -1,0 +1,75 @@
+//! Numeric operations evaluate with the implementation of the node's static
+//! type. Each tree is `sigmaProp(e == e)` over an operation whose operand is an
+//! `If` with branches of different numeric types, so its run-time class can
+//! differ from its static type. Verdicts and costs are sigma-state 6.0.7's.
+
+use ergo_primitives::{cost::CostAccumulator, reader::VlqReader};
+use ergo_ser::ergo_tree::read_ergo_tree;
+use ergo_ser::sigma_value::SigmaBoolean;
+use ergo_sigma::evaluator::{reduce_expr_with_cost, EvalBox, ReductionContext};
+
+#[derive(serde::Deserialize)]
+struct Fixture {
+    cases: Vec<Case>,
+}
+
+#[derive(serde::Deserialize)]
+struct Case {
+    id: String,
+    tree_hex: String,
+    tree_version: u8,
+    activated_version: u8,
+    accepted: bool,
+    expected_jit_cost: Option<u64>,
+}
+
+#[test]
+fn numeric_operations_follow_the_static_type_of_the_node() {
+    let fixture: Fixture = serde_json::from_str(include_str!(
+        "../../../test-vectors/ergo-sigma/static-type-ops/cases.json"
+    ))
+    .unwrap();
+    assert_eq!(fixture.cases.len(), 61);
+    let mut failures = Vec::new();
+    for case in fixture.cases {
+        let bytes = hex::decode(&case.tree_hex).unwrap();
+        let mut reader = VlqReader::new(&bytes);
+        // A comparison of two static types the builder does not accept fails
+        // when the tree is read.
+        let tree = match read_ergo_tree(&mut reader) {
+            Ok(tree) => tree,
+            Err(e) if !case.accepted => {
+                assert!(case.id.contains("@v3"), "{}: read failed: {e:?}", case.id);
+                continue;
+            }
+            Err(e) => panic!("{}: read failed: {e:?}", case.id),
+        };
+        assert_eq!(tree.version, case.tree_version, "{} version", case.id);
+        let self_box = EvalBox::simple(0, bytes.clone());
+        let inputs = [self_box.clone()];
+        let mut context = ReductionContext::minimal(0, 0);
+        context.self_box = Some(&self_box);
+        context.inputs = &inputs;
+        context.activated_script_version = case.activated_version;
+        context.ergo_tree_version = tree.version;
+        let mut cost = CostAccumulator::recording_only();
+        let reduced = reduce_expr_with_cost(&tree.body, &context, &tree.constants, &mut cost);
+        let ok = match (&reduced, case.accepted) {
+            (Ok(SigmaBoolean::TrivialProp(true)), true) => {
+                Some(cost.total().value()) == case.expected_jit_cost
+            }
+            (Err(_), false) => true,
+            _ => false,
+        };
+        if !ok {
+            failures.push(format!(
+                "{}: {reduced:?} at {} JIT, expected accepted={} at {:?}",
+                case.id,
+                cost.total().value(),
+                case.accepted,
+                case.expected_jit_cost
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

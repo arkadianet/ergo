@@ -41,7 +41,7 @@ use num_traits::{Signed, Zero};
 use super::super::cost::{add_arith_cost, add_cost, add_cost_per_item};
 use super::super::eval_ctx::EvalCtx;
 use super::super::types::{EvalError, Value};
-use super::cast::apply_pre_v3_auto_upcast;
+use super::cast::numeric_operation_operands;
 
 /// Scala `Extensions.fitsIn256Bits` = `bitLength() <= 255`, i.e. the value
 /// fits a signed 256-bit two's-complement representation: `x ∈ [-2^255,
@@ -80,8 +80,9 @@ pub(in crate::evaluator) fn eval_minus(
 ) -> Result<Value, EvalError> {
     let l = cx.eval_expr(left)?;
     let r = cx.eval_expr(right)?;
-    let (l, r) = apply_pre_v3_auto_upcast(left, right, l, r, cx)?;
-    add_arith_cost(cx.cost, 0x99, matches!(&l, Value::BigInt(_)))?;
+    let (l, r) = numeric_operation_operands(left, right, l, r, cx, |cost, big| {
+        add_arith_cost(cost, 0x99, big)
+    })?;
     match (l, r) {
         (Value::Byte(a), Value::Byte(b)) => a
             .checked_sub(b)
@@ -134,8 +135,9 @@ pub(in crate::evaluator) fn eval_plus(
 ) -> Result<Value, EvalError> {
     let l = cx.eval_expr(left)?;
     let r = cx.eval_expr(right)?;
-    let (l, r) = apply_pre_v3_auto_upcast(left, right, l, r, cx)?;
-    add_arith_cost(cx.cost, 0x9A, matches!(&l, Value::BigInt(_)))?;
+    let (l, r) = numeric_operation_operands(left, right, l, r, cx, |cost, big| {
+        add_arith_cost(cost, 0x9A, big)
+    })?;
     match (l, r) {
         (Value::Byte(a), Value::Byte(b)) => a
             .checked_add(b)
@@ -188,8 +190,9 @@ pub(in crate::evaluator) fn eval_multiply(
 ) -> Result<Value, EvalError> {
     let l = cx.eval_expr(left)?;
     let r = cx.eval_expr(right)?;
-    let (l, r) = apply_pre_v3_auto_upcast(left, right, l, r, cx)?;
-    add_arith_cost(cx.cost, 0x9C, matches!(&l, Value::BigInt(_)))?;
+    let (l, r) = numeric_operation_operands(left, right, l, r, cx, |cost, big| {
+        add_arith_cost(cost, 0x9C, big)
+    })?;
     match (l, r) {
         (Value::Byte(a), Value::Byte(b)) => a
             .checked_mul(b)
@@ -242,8 +245,9 @@ pub(in crate::evaluator) fn eval_division(
 ) -> Result<Value, EvalError> {
     let l = cx.eval_expr(left)?;
     let r = cx.eval_expr(right)?;
-    let (l, r) = apply_pre_v3_auto_upcast(left, right, l, r, cx)?;
-    add_arith_cost(cx.cost, 0x9D, matches!(&l, Value::BigInt(_)))?;
+    let (l, r) = numeric_operation_operands(left, right, l, r, cx, |cost, big| {
+        add_arith_cost(cost, 0x9D, big)
+    })?;
     match (l, r) {
         // Zero divisor is a runtime arithmetic error (Scala/Java throw
         // ArithmeticException), not a type error — surfaced as
@@ -305,8 +309,9 @@ pub(in crate::evaluator) fn eval_modulo(
 ) -> Result<Value, EvalError> {
     let l = cx.eval_expr(left)?;
     let r = cx.eval_expr(right)?;
-    let (l, r) = apply_pre_v3_auto_upcast(left, right, l, r, cx)?;
-    add_arith_cost(cx.cost, 0x9E, matches!(&l, Value::BigInt(_)))?;
+    let (l, r) = numeric_operation_operands(left, right, l, r, cx, |cost, big| {
+        add_arith_cost(cost, 0x9E, big)
+    })?;
     match (l, r) {
         // Zero divisor is a runtime arithmetic error (Scala/Java throw
         // ArithmeticException), not a type error. Handled explicitly so the
@@ -373,8 +378,9 @@ pub(in crate::evaluator) fn eval_min(
 ) -> Result<Value, EvalError> {
     let l = cx.eval_expr(left)?;
     let r = cx.eval_expr(right)?;
-    let (l, r) = apply_pre_v3_auto_upcast(left, right, l, r, cx)?;
-    add_arith_cost(cx.cost, 0xA1, matches!(&l, Value::BigInt(_)))?;
+    let (l, r) = numeric_operation_operands(left, right, l, r, cx, |cost, big| {
+        add_arith_cost(cost, 0xA1, big)
+    })?;
     match (l, r) {
         (Value::Byte(a), Value::Byte(b)) => Ok(Value::Byte(a.min(b))),
         (Value::Short(a), Value::Short(b)) => Ok(Value::Short(a.min(b))),
@@ -397,8 +403,9 @@ pub(in crate::evaluator) fn eval_max(
 ) -> Result<Value, EvalError> {
     let l = cx.eval_expr(left)?;
     let r = cx.eval_expr(right)?;
-    let (l, r) = apply_pre_v3_auto_upcast(left, right, l, r, cx)?;
-    add_arith_cost(cx.cost, 0xA2, matches!(&l, Value::BigInt(_)))?;
+    let (l, r) = numeric_operation_operands(left, right, l, r, cx, |cost, big| {
+        add_arith_cost(cost, 0xA2, big)
+    })?;
     match (l, r) {
         (Value::Byte(a), Value::Byte(b)) => Ok(Value::Byte(a.max(b))),
         (Value::Short(a), Value::Short(b)) => Ok(Value::Short(a.max(b))),
@@ -426,7 +433,7 @@ pub(in crate::evaluator) fn eval_negation(
 ) -> Result<Value, EvalError> {
     add_cost(cx.cost, 0xF0)?;
     let val = cx.eval_expr(inner)?;
-    super::cast::check_numeric_operand_class(inner, &val, cx.ctx.is_v3_ergo_tree())?;
+    super::cast::check_negation_operand(inner, &val, cx.ctx.is_v3_ergo_tree())?;
     match val {
         Value::Byte(n) => Ok(Value::Byte(n.wrapping_neg())),
         Value::Short(n) => Ok(Value::Short(n.wrapping_neg())),

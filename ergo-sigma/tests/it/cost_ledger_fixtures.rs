@@ -465,6 +465,12 @@ fn jvm_failure(
             expected: "matching numeric types for Plus",
             ..
         }) => Ok(("RejectScript", "java.lang.ClassCastException")),
+        // The implementation of a numeric node's static type casts each value
+        // to its class (trees.scala:733-737, :885-889, :1077).
+        VerifySpendingError::Eval(EvalError::TypeError {
+            expected: "numeric value of the operation's static type",
+            ..
+        }) => Ok(("RejectScript", "java.lang.ClassCastException")),
         VerifySpendingError::Eval(EvalError::TypeError {
             expected: "matching deserialized script type",
             ..

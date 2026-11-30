@@ -12,7 +12,7 @@ use super::super::cost::{add_cost, eq_with_cost};
 use super::super::eval_ctx::EvalCtx;
 use super::super::helpers::{reject_sstring, require_comparable};
 use super::super::types::{EvalError, Value};
-use super::cast::apply_pre_v3_auto_upcast;
+use super::cast::{apply_pre_v3_auto_upcast, numeric_operation_operands};
 
 // 0x8F LT (<)
 pub(in crate::evaluator) fn eval_lt(
@@ -22,8 +22,7 @@ pub(in crate::evaluator) fn eval_lt(
 ) -> Result<Value, EvalError> {
     let l = cx.eval_expr(left)?;
     let r = cx.eval_expr(right)?;
-    let (l, r) = apply_pre_v3_auto_upcast(left, right, l, r, cx)?;
-    add_cost(cx.cost, 0x8F)?;
+    let (l, r) = numeric_operation_operands(left, right, l, r, cx, |cost, _| add_cost(cost, 0x8F))?;
     match (l, r) {
         (Value::Byte(a), Value::Byte(b)) => Ok(Value::Bool(a < b)),
         (Value::Short(a), Value::Short(b)) => Ok(Value::Bool(a < b)),
@@ -46,8 +45,7 @@ pub(in crate::evaluator) fn eval_le(
 ) -> Result<Value, EvalError> {
     let l = cx.eval_expr(left)?;
     let r = cx.eval_expr(right)?;
-    let (l, r) = apply_pre_v3_auto_upcast(left, right, l, r, cx)?;
-    add_cost(cx.cost, 0x90)?;
+    let (l, r) = numeric_operation_operands(left, right, l, r, cx, |cost, _| add_cost(cost, 0x90))?;
     match (l, r) {
         (Value::Byte(a), Value::Byte(b)) => Ok(Value::Bool(a <= b)),
         (Value::Short(a), Value::Short(b)) => Ok(Value::Bool(a <= b)),
@@ -70,8 +68,7 @@ pub(in crate::evaluator) fn eval_gt(
 ) -> Result<Value, EvalError> {
     let l = cx.eval_expr(left)?;
     let r = cx.eval_expr(right)?;
-    let (l, r) = apply_pre_v3_auto_upcast(left, right, l, r, cx)?;
-    add_cost(cx.cost, 0x91)?;
+    let (l, r) = numeric_operation_operands(left, right, l, r, cx, |cost, _| add_cost(cost, 0x91))?;
     match (l, r) {
         (Value::Byte(a), Value::Byte(b)) => Ok(Value::Bool(a > b)),
         (Value::Short(a), Value::Short(b)) => Ok(Value::Bool(a > b)),
@@ -94,8 +91,7 @@ pub(in crate::evaluator) fn eval_ge(
 ) -> Result<Value, EvalError> {
     let l = cx.eval_expr(left)?;
     let r = cx.eval_expr(right)?;
-    let (l, r) = apply_pre_v3_auto_upcast(left, right, l, r, cx)?;
-    add_cost(cx.cost, 0x92)?;
+    let (l, r) = numeric_operation_operands(left, right, l, r, cx, |cost, _| add_cost(cost, 0x92))?;
     match (l, r) {
         (Value::Byte(a), Value::Byte(b)) => Ok(Value::Bool(a >= b)),
         (Value::Short(a), Value::Short(b)) => Ok(Value::Bool(a >= b)),
