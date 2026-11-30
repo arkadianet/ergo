@@ -600,6 +600,17 @@ pub(in crate::evaluator) fn map_values(
                 }
             }
             let result = infer_collection(result, &body, &param_bindings, cx.constants)?;
+            // The reference's result has the mapper's declared item type
+            // (`MapCollection.tpe`, transformers.scala:43), whatever the
+            // items turned out to be; an array of objects takes them all.
+            let result = match (result, crate::evaluator::static_types::node_type(&body)) {
+                (Value::CollGeneric(items, _), Some(declared))
+                    if crate::evaluator::helpers::is_exact_type(&declared) =>
+                {
+                    Value::CollGeneric(items, Box::new(declared))
+                }
+                (other, _) => other,
+            };
             // Only PairOfCols.map leaves a Tuple2 array for pre-JIT append.
             if (cx.ctx.activated_script_version as i8) < 2 && maps_pair_columns {
                 if let Value::CollGeneric(items, elem_type) = result {

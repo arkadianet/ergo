@@ -1,0 +1,197 @@
+{
+ "source": "sigma-state 6.0.7 (SANTA jvm-blesser); operands typed by an unresolved type variable, collections of Global, and map results compared with literals",
+ "cases": [
+  {
+   "id": "type_var.if_r6_get@v2",
+   "tree_hex": "0a1ad193950100db2403db630fa70401950100db2403db630fa70401",
+   "tree_version": 2,
+   "activated_version": 3,
+   "accepted": false,
+   "expected_jit_cost": null
+  },
+  {
+   "id": "type_var.if_r6_get@v3",
+   "tree_hex": "0b1ad193950100db2403db630fa70401950100db2403db630fa70401",
+   "tree_version": 3,
+   "activated_version": 3,
+   "accepted": false,
+   "expected_jit_cost": null
+  },
+  {
+   "id": "type_var.if_neg_r6_get@v2",
+   "tree_hex": "0a1cd193950100f0db2403db630fa70401950100f0db2403db630fa70401",
+   "tree_version": 2,
+   "activated_version": 3,
+   "accepted": false,
+   "expected_jit_cost": null
+  },
+  {
+   "id": "type_var.if_neg_r6_get@v3",
+   "tree_hex": "0b1cd193950100f0db2403db630fa70401950100f0db2403db630fa70401",
+   "tree_version": 3,
+   "activated_version": 3,
+   "accepted": false,
+   "expected_jit_cost": null
+  },
+  {
+   "id": "type_var.if_neg_ext_get@v2",
+   "tree_hex": "0a1cd193950100f0db2403c6a706040401950100f0db2403c6a706040401",
+   "tree_version": 2,
+   "activated_version": 3,
+   "accepted": true,
+   "expected_jit_cost": 58
+  },
+  {
+   "id": "type_var.if_neg_ext_get@v3",
+   "tree_hex": "0b1cd193950100f0db2403c6a706040401950100f0db2403c6a706040401",
+   "tree_version": 3,
+   "activated_version": 3,
+   "accepted": true,
+   "expected_jit_cost": 58
+  },
+  {
+   "id": "type_var.if_plus_r6_get@v2",
+   "tree_hex": "0a20d1939501009adb2403db630fa7040104019501009adb2403db630fa704010401",
+   "tree_version": 2,
+   "activated_version": 3,
+   "accepted": false,
+   "expected_jit_cost": null
+  },
+  {
+   "id": "type_var.if_plus_r6_get@v3",
+   "tree_hex": "0b20d1939501009adb2403db630fa7040104019501009adb2403db630fa704010401",
+   "tree_version": 3,
+   "activated_version": 3,
+   "accepted": false,
+   "expected_jit_cost": null
+  },
+  {
+   "id": "type_var.if_r6_isdefined@v2",
+   "tree_hex": "0a24d19395010095db2402db630fa704010401040195010095db2402db630fa7040104010401",
+   "tree_version": 2,
+   "activated_version": 3,
+   "accepted": true,
+   "expected_jit_cost": 58
+  },
+  {
+   "id": "type_var.if_r6_isdefined@v3",
+   "tree_hex": "0b24d19395010095db2402db630fa704010401040195010095db2402db630fa7040104010401",
+   "tree_version": 3,
+   "activated_version": 3,
+   "accepted": true,
+   "expected_jit_cost": 58
+  },
+  {
+   "id": "type_var.r6_isdefined@v2",
+   "tree_hex": "0a10d193db2402db630fa7db2402db630fa7",
+   "tree_version": 2,
+   "activated_version": 3,
+   "accepted": false,
+   "expected_jit_cost": null
+  },
+  {
+   "id": "type_var.r6_isdefined@v3",
+   "tree_hex": "0b10d193db2402db630fa7db2402db630fa7",
+   "tree_version": 3,
+   "activated_version": 3,
+   "accepted": false,
+   "expected_jit_cost": null
+  },
+  {
+   "id": "type_var.if_bitinv_r6_get@v2",
+   "tree_hex": "0a1cd193950100f1db2403db630fa70401950100f1db2403db630fa70401",
+   "tree_version": 2,
+   "activated_version": 3,
+   "accepted": false,
+   "expected_jit_cost": null
+  },
+  {
+   "id": "type_var.if_bitinv_r6_get@v3",
+   "tree_hex": "0b1cd193950100f1db2403db630fa70401950100f1db2403db630fa70401",
+   "tree_version": 3,
+   "activated_version": 3,
+   "accepted": false,
+   "expected_jit_cost": null
+  },
+  {
+   "id": "type_var.if_upcast_r6_get@v2",
+   "tree_hex": "0a1ed1939501007edb2403db630fa70505029501007edb2403db630fa7050502",
+   "tree_version": 2,
+   "activated_version": 3,
+   "accepted": false,
+   "expected_jit_cost": null
+  },
+  {
+   "id": "type_var.if_upcast_r6_get@v3",
+   "tree_hex": "0b1ed1939501007edb2403db630fa70505029501007edb2403db630fa7050502",
+   "tree_version": 3,
+   "activated_version": 3,
+   "accepted": false,
+   "expected_jit_cost": null
+  },
+  {
+   "id": "map_tag.eq_vs_lit_long@v0",
+   "tree_hex": "00d19393ad100102d901010495010083000283000595010083010e8300028301118300050100",
+   "tree_version": 0,
+   "activated_version": 3,
+   "accepted": true,
+   "expected_jit_cost": 150
+  },
+  {
+   "id": "map_tag.eq_vs_lit_long@v3",
+   "tree_hex": "0b25d19393ad100102d901010495010083000283000595010083010e8300028301118300050100",
+   "tree_version": 3,
+   "activated_version": 3,
+   "accepted": true,
+   "expected_jit_cost": 150
+  },
+  {
+   "id": "map_tag.eq_vs_lit_byte@v0",
+   "tree_hex": "00d19393ad100102d901010495010083000283000583010e8300020100",
+   "tree_version": 0,
+   "activated_version": 3,
+   "accepted": true,
+   "expected_jit_cost": 148
+  },
+  {
+   "id": "map_tag.eq_vs_lit_byte@v3",
+   "tree_hex": "0b1cd19393ad100102d901010495010083000283000583010e8300020100",
+   "tree_version": 3,
+   "activated_version": 3,
+   "accepted": true,
+   "expected_jit_cost": 148
+  },
+  {
+   "id": "map_tag.eq_vs_honest_map_byte@v0",
+   "tree_hex": "00d19393ad100102d9010104950100830002830005ad100102d90101048300020100",
+   "tree_version": 0,
+   "activated_version": 3,
+   "accepted": true,
+   "expected_jit_cost": 164
+  },
+  {
+   "id": "map_tag.eq_vs_honest_map_byte@v3",
+   "tree_hex": "0b21d19393ad100102d9010104950100830002830005ad100102d90101048300020100",
+   "tree_version": 3,
+   "activated_version": 3,
+   "accepted": true,
+   "expected_jit_cost": 164
+  },
+  {
+   "id": "global.fy2-20-1712",
+   "tree_hex": "0b8e01d193dc6a05dc0c02dc0c1583016add0210010083016add0295010004040201dd01dc0c15dc0c150e0301020302100100830102020302100100830102dc0c0a0e0301020301040406dc6a05dc0c02dc0c1583016add0210010083016add0295010004040201dd01dc0c15dc0c150e0301020302100100830102020302100100830102dc0c0a0e0301020301040406",
+   "tree_version": 3,
+   "activated_version": 3,
+   "accepted": true,
+   "expected_jit_cost": 640
+  },
+  {
+   "id": "global.fy2-22-766",
+   "tree_hex": "0a5ad193db6a01dc0c0ab383016addad8302406386020400a786020401a7d901014063dd01b210030204060400010404db6a01dc0c0ab383016addad8302406386020400a786020401a7d901014063dd01b210030204060400010404",
+   "tree_version": 2,
+   "activated_version": 3,
+   "accepted": true,
+   "expected_jit_cost": 719
+  }
+ ]
+}

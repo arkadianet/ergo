@@ -9,6 +9,9 @@
 //!   another class fails there.
 //! - An empty `map` result has the mapper's declared item type, and a
 //!   collection literal of pairs splits them into columns at its item type.
+//! - A numeric node refuses an operand typed by an unresolved type variable,
+//!   a collection of `Global` keeps its item type, and a `map` result has the
+//!   mapper's declared item type whatever its items are.
 
 use ergo_primitives::{cost::CostAccumulator, reader::VlqReader};
 use ergo_ser::ergo_tree::read_ergo_tree;
@@ -54,6 +57,14 @@ fn collections_are_built_at_their_declared_item_type() {
     );
 }
 
+#[test]
+fn operands_and_results_follow_their_declared_types() {
+    check_fixture(
+        include_str!("../../../test-vectors/ergo-sigma/operand-types/cases.json"),
+        24,
+    );
+}
+
 fn check_fixture(json: &str, count: usize) {
     let fixture: Fixture = serde_json::from_str(json).unwrap();
     assert_eq!(fixture.cases.len(), count);
@@ -61,14 +72,12 @@ fn check_fixture(json: &str, count: usize) {
     for case in fixture.cases {
         let bytes = hex::decode(&case.tree_hex).unwrap();
         let mut reader = VlqReader::new(&bytes);
-        // A comparison of two static types the builder does not accept fails
-        // when the tree is read.
+        // A tree the reference refuses to build (a comparison of two static
+        // types the builder does not accept, an operand of the wrong type)
+        // fails when it is read.
         let tree = match read_ergo_tree(&mut reader) {
             Ok(tree) => tree,
-            Err(e) if !case.accepted => {
-                assert!(case.id.contains("@v3"), "{}: read failed: {e:?}", case.id);
-                continue;
-            }
+            Err(_) if !case.accepted => continue,
             Err(e) => panic!("{}: read failed: {e:?}", case.id),
         };
         assert_eq!(tree.version, case.tree_version, "{} version", case.id);
