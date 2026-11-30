@@ -7,6 +7,8 @@
 //! - Pairs `map` left in one array are split into columns at the mapper's
 //!   declared pair type when an operation rebuilds them, so a component of
 //!   another class fails there.
+//! - An empty `map` result has the mapper's declared item type, and a
+//!   collection literal of pairs splits them into columns at its item type.
 
 use ergo_primitives::{cost::CostAccumulator, reader::VlqReader};
 use ergo_ser::ergo_tree::read_ergo_tree;
@@ -41,6 +43,14 @@ fn one_array_pairs_rebuild_at_their_declared_pair_type() {
     check_fixture(
         include_str!("../../../test-vectors/ergo-sigma/pair-rebuild/cases.json"),
         156,
+    );
+}
+
+#[test]
+fn collections_are_built_at_their_declared_item_type() {
+    check_fixture(
+        include_str!("../../../test-vectors/ergo-sigma/collection-build/cases.json"),
+        57,
     );
 }
 

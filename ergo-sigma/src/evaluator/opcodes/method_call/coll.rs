@@ -907,28 +907,13 @@ fn is_pair_columns(value: &Value) -> bool {
         if !items.is_one_array() && matches!(elem.as_ref(), SigmaType::STuple(ts) if ts.len() == 2))
 }
 
-/// Whether `tpe` is known exactly: no `Any` and no type variable in it.
-pub(in crate::evaluator) fn is_exact_type(tpe: &SigmaType) -> bool {
-    match tpe {
-        SigmaType::SAny | SigmaType::STypeVar(_) => false,
-        SigmaType::SColl(t) | SigmaType::SOption(t) => is_exact_type(t),
-        SigmaType::STuple(ts) => ts.iter().all(is_exact_type),
-        SigmaType::SFunc {
-            t_dom,
-            t_range,
-            tpe_params,
-        } => tpe_params.is_empty() && t_dom.iter().all(is_exact_type) && is_exact_type(t_range),
-        _ => true,
-    }
-}
-
 /// Record the mapper's declared result type on pairs `map` left in one array.
 pub(in crate::evaluator) fn with_declared_pair(value: Value, declared: &SigmaType) -> Value {
     match value {
         Value::CollGeneric(items, elem)
             if items.is_one_array()
                 && matches!(declared, SigmaType::STuple(ts) if ts.len() == 2)
-                && is_exact_type(declared) =>
+                && crate::evaluator::helpers::is_exact_type(declared) =>
         {
             Value::CollGeneric(items.with_declared_pair(declared.clone()), elem)
         }

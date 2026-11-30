@@ -658,7 +658,13 @@ fn eval_op(
                         opcodes::binding::check_runtime_tuple_type(elem_type, &value)?;
                         vals.push(value);
                     }
-                    Ok(Value::CollGeneric(vals.into(), Box::new(elem_type.clone())))
+                    let coll = Value::CollGeneric(vals.into(), Box::new(elem_type.clone()));
+                    // `Colls.fromArray` at a pair type splits the pairs into a
+                    // column per side (CollsOverArrays.scala:226-231).
+                    if matches!(elem_type, SigmaType::STuple(sides) if sides.len() == 2) {
+                        opcodes::method_call::check_rebuilt_pairs(elem_type, &coll, ctx)?;
+                    }
+                    Ok(coll)
                 }
             })()
             .map(Value::into_generic_array)
