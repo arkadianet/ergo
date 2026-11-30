@@ -374,7 +374,11 @@ fn parse_node_value(
                     }
                 }
             }
-            check_numeric_operands(first, &children[children.len() - 1..])?;
+            check_numeric_operands(
+                first,
+                &children[children.len() - 1..],
+                &types.raw_children[types.raw_children.len() - 1..],
+            )?;
             Payload::One(Box::new(a))
         }
 
@@ -404,7 +408,11 @@ fn parse_node_value(
                 }
             }
 
-            check_numeric_operands(first, &children[children.len() - 2..])?;
+            check_numeric_operands(
+                first,
+                &children[children.len() - 2..],
+                &types.raw_children[types.raw_children.len() - 2..],
+            )?;
             check_constructor_casts(first, &children[children.len() - 2..])?;
             Payload::Two(Box::new(a), Box::new(b))
         }
@@ -990,7 +998,11 @@ fn parse_node_value(
             // on an unknown type would refuse scripts the reference accepts —
             // the more dangerous direction. So an indeterminate input is left
             // alone, which stays at worst as permissive as before.
-            if let Some(Some(input_tpe)) = children.last() {
+            let input_judged = match (children.last(), types.raw_children.last()) {
+                (Some(precise), Some(raw)) => judged_type(precise, raw),
+                _ => None,
+            };
+            if let Some(input_tpe) = input_judged {
                 if !input_tpe.is_numeric() {
                     return Err(ReadError::HardReject(format!(
                         "numeric cast input type must be numeric, got {input_tpe:?} \
@@ -1152,13 +1164,23 @@ fn apply_upcast(
 /// `require` is an `IllegalArgumentException`, which `deserializeErgoTree`
 /// rethrows as a `SerializerException`: a hard reject, also in a sized tree.
 ///
-/// Only an operand whose type is known precisely is judged; an unknown type
-/// could be Scala's `NoType`, which passes.
-fn check_numeric_operands(opcode: u8, operands: &[Option<SigmaType>]) -> Result<(), ReadError> {
+/// Only an operand whose type is known is judged; an unknown type could be
+/// Scala's `NoType`, which passes. A type holding a type variable is known:
+/// Scala keeps the variable as the node's `tpe` (an unresolved
+/// `Box.getReg`'s `T`, say), and it is neither numeric nor `NoType`.
+fn check_numeric_operands(
+    opcode: u8,
+    operands: &[Option<SigmaType>],
+    raw: &[Option<SigmaType>],
+) -> Result<(), ReadError> {
     if !matches!(opcode, 0xF0..=0xF3 | 0xF5..=0xF8) {
         return Ok(());
     }
-    for tpe in operands.iter().flatten() {
+    for tpe in operands
+        .iter()
+        .zip(raw)
+        .filter_map(|(t, r)| judged_type(t, r))
+    {
         if !tpe.is_numeric() {
             return Err(ReadError::HardReject(format!(
                 "operand of opcode {opcode:#04x} must be numeric, got {tpe:?} \
@@ -1167,6 +1189,36 @@ fn check_numeric_operands(opcode: u8, operands: &[Option<SigmaType>]) -> Result<
         }
     }
     Ok(())
+}
+
+/// The type an operand is judged at: its precise type, or its unfiltered type
+/// when that was withheld only because it holds a type variable.
+fn judged_type<'a>(
+    precise: &'a Option<SigmaType>,
+    raw: &'a Option<SigmaType>,
+) -> Option<&'a SigmaType> {
+    match (precise, raw) {
+        (Some(t), _) => Some(t),
+        (None, Some(t))
+            if holds(t, &|t| matches!(t, SigmaType::STypeVar(_)))
+                && !holds(t, &|t| matches!(t, SigmaType::SAny)) =>
+        {
+            Some(t)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `t` or a type inside it satisfies `p`.
+fn holds(t: &SigmaType, p: &dyn Fn(&SigmaType) -> bool) -> bool {
+    p(t) || match t {
+        SigmaType::SColl(e) | SigmaType::SOption(e) => holds(e, p),
+        SigmaType::STuple(items) => items.iter().any(|i| holds(i, p)),
+        SigmaType::SFunc { t_dom, t_range, .. } => {
+            t_dom.iter().any(|i| holds(i, p)) || holds(t_range, p)
+        }
+        _ => false,
+    }
 }
 
 /// Nodes whose type is a strict `val` computed from an operand cast it when
