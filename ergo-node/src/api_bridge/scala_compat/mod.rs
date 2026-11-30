@@ -1217,49 +1217,71 @@ impl NodeChainQuery for ScalaCompatBridge {
         if let Some(out) = self.utxo_box_by_id(box_id_hex) {
             return Some(out);
         }
-        self.pool_output_by_box_id(&id)
+        self.pool_output_by_box_id(&id).ok().flatten()
     }
 
-    fn pool_output_by_box_id(&self, box_id: &[u8; 32]) -> Option<ScalaOutput> {
+    fn pool_output_by_box_id(
+        &self,
+        box_id: &[u8; 32],
+    ) -> Result<Option<ScalaOutput>, ChainReadError> {
         let snap = self.handle.load();
-        let pool_box = snap.pool_outputs.get(&Digest32::from_bytes(*box_id))?;
-        match encode_output(
+        let Some(pool_box) = snap.pool_outputs.get(&Digest32::from_bytes(*box_id)) else {
+            return Ok(None);
+        };
+        encode_output(
             &pool_box.candidate,
             hex::encode(box_id),
             hex::encode(pool_box.transaction_id.as_bytes()),
             pool_box.index,
-        ) {
-            Ok(out) => Some(out),
-            Err(e) => {
-                warn!(handler = "pool_output_by_box_id", box_id = %hex::encode(box_id), error = %e, "scala-compat encode failed");
-                None
-            }
-        }
+        )
+        .map(Some)
+        .map_err(|e| ChainReadError::Corrupt(format!("pool output encode: {e}")))
     }
 
     fn pool_input_by_box_id(
         &self,
         box_id: &[u8; 32],
-    ) -> Option<(ergo_api::compat::types::ScalaInput, ScalaOutput)> {
+    ) -> Result<Option<(ergo_api::compat::types::ScalaInput, ScalaOutput)>, ChainReadError> {
         let snap = self.handle.load();
-        let spender = snap.pool_inputs.get(&Digest32::from_bytes(*box_id))?;
-        let (_, bytes) = snap.pool_full_txs.iter().find(|(id, _)| id == spender)?;
-        let tx = parse_pool_tx(bytes)?;
-        let input = tx
+        let Some(spender) = snap.pool_inputs.get(&Digest32::from_bytes(*box_id)) else {
+            return Ok(None);
+        };
+        // The input and spender indexes come from the same pool snapshot, so
+        // a spender without its transaction bytes is a broken snapshot.
+        let Some((_, bytes)) = snap.pool_full_txs.iter().find(|(id, _)| id == spender) else {
+            return Err(ChainReadError::Corrupt(format!(
+                "pool transaction {} is indexed but absent",
+                hex::encode(spender.as_bytes())
+            )));
+        };
+        let tx = parse_pool_tx(bytes).ok_or_else(|| {
+            ChainReadError::Corrupt(format!(
+                "pool transaction {} does not parse",
+                hex::encode(spender.as_bytes())
+            ))
+        })?;
+        let Some(input) = tx
             .inputs
             .iter()
-            .find(|input| input.box_id.as_bytes() == box_id)?;
-        let input = match crate::api_bridge::compat::encode_input(input) {
-            Ok(input) => input,
-            Err(e) => {
-                warn!(handler = "pool_input_by_box_id", box_id = %hex::encode(box_id), error = %e, "scala-compat encode failed");
-                return None;
-            }
+            .find(|input| input.box_id.as_bytes() == box_id)
+        else {
+            return Err(ChainReadError::Corrupt(format!(
+                "pool transaction {} does not spend the indexed box",
+                hex::encode(spender.as_bytes())
+            )));
         };
+        let input = crate::api_bridge::compat::encode_input(input)
+            .map_err(|e| ChainReadError::Corrupt(format!("pool input encode: {e}")))?;
         // The spent box as the committed state holds it; a pool tx that
         // spends another pool tx's output has none.
-        let spent = self.utxo_box_by_id(&hex::encode(box_id))?;
-        Some((input, spent))
+        let raw = match self.store_reader.lookup_box(box_id) {
+            Ok(Some(raw)) => raw,
+            Ok(None) => return Ok(None),
+            Err(e) => return Err(ChainReadError::Unavailable(format!("utxo lookup: {e}"))),
+        };
+        let spent = encode_scala_output_from_raw(&raw, box_id)
+            .map_err(|e| ChainReadError::Corrupt(format!("utxo box decode: {e}")))?;
+        Ok(Some((input, spent)))
     }
 
     fn utxo_with_pool_box_bytes_by_id(

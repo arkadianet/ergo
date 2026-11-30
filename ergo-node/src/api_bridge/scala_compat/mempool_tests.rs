@@ -546,7 +546,7 @@ fn pool_box_lookups_answer_the_input_with_its_committed_box_and_the_output() {
     )]));
     let bridge = bridge_over(snap, &store);
 
-    let (input, spent) = bridge.pool_input_by_box_id(&committed_id).unwrap();
+    let (input, spent) = bridge.pool_input_by_box_id(&committed_id).unwrap().unwrap();
     assert_eq!(input.box_id, hex::encode(committed_id));
     assert_eq!(input.spending_proof.proof_bytes, "ab".repeat(56));
     assert_eq!(spent.box_id, hex::encode(committed_id));
@@ -558,13 +558,22 @@ fn pool_box_lookups_answer_the_input_with_its_committed_box_and_the_output() {
             .value
     );
     // A pool tx spending another pool tx's output: no committed box to show.
-    assert!(bridge.pool_input_by_box_id(&pool_parent_id).is_none());
+    assert!(bridge
+        .pool_input_by_box_id(&pool_parent_id)
+        .unwrap()
+        .is_none());
     // A box no pool tx spends.
-    assert!(bridge.pool_input_by_box_id(&genesis[1].0).is_none());
+    assert!(bridge
+        .pool_input_by_box_id(&genesis[1].0)
+        .unwrap()
+        .is_none());
 
-    let found = bridge.pool_output_by_box_id(&output_id).unwrap();
+    let found = bridge.pool_output_by_box_id(&output_id).unwrap().unwrap();
     assert_eq!(found.box_id, hex::encode(output_id));
     assert_eq!(found.transaction_id, hex::encode(id.as_bytes()));
     assert_eq!(found.index, 0);
-    assert!(bridge.pool_output_by_box_id(&committed_id).is_none());
+    assert!(bridge
+        .pool_output_by_box_id(&committed_id)
+        .unwrap()
+        .is_none());
 }

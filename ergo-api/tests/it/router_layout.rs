@@ -13,7 +13,9 @@ use std::sync::Arc;
 
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
-use ergo_api::compat::traits::{NodeChainQuery, PoolScanOutcome, PoolTxFilter, UtxoBoxBytes};
+use ergo_api::compat::traits::{
+    ChainReadError, NodeChainQuery, PoolScanOutcome, PoolTxFilter, UtxoBoxBytes,
+};
 use ergo_api::compat::types::{
     Parameters, ScalaAsset, ScalaBlacklistedPeers, ScalaBlockSection, ScalaBlockTransactions,
     ScalaFullBlock, ScalaHeader, ScalaInfo, ScalaMerkleProof, ScalaOutput, ScalaPeer,
@@ -662,10 +664,15 @@ impl NodeChainQuery for StubCompat {
     fn pool_input_by_box_id(
         &self,
         box_id: &[u8; 32],
-    ) -> Option<(ergo_api::compat::types::ScalaInput, ScalaOutput)> {
+    ) -> Result<Option<(ergo_api::compat::types::ScalaInput, ScalaOutput)>, ChainReadError> {
         let hex_id = hex::encode(box_id);
-        let spent = self.utxo_box_by_id(&hex_id)?;
-        Some((
+        if hex_id == "ee".repeat(32) {
+            return Err(ChainReadError::Unavailable("store offline".into()));
+        }
+        let Some(spent) = self.utxo_box_by_id(&hex_id) else {
+            return Ok(None);
+        };
+        Ok(Some((
             ergo_api::compat::types::ScalaInput {
                 box_id: hex_id,
                 spending_proof: ergo_api::compat::types::ScalaSpendingProof {
@@ -674,16 +681,22 @@ impl NodeChainQuery for StubCompat {
                 },
             },
             spent,
-        ))
+        )))
     }
 
-    /// The pool creates the box `aa..` only.
-    fn pool_output_by_box_id(&self, box_id: &[u8; 32]) -> Option<ScalaOutput> {
+    /// The pool creates the box `aa..` only; `ee..` cannot be encoded.
+    fn pool_output_by_box_id(
+        &self,
+        box_id: &[u8; 32],
+    ) -> Result<Option<ScalaOutput>, ChainReadError> {
         let hex_id = hex::encode(box_id);
+        if hex_id == "ee".repeat(32) {
+            return Err(ChainReadError::Corrupt("bad box".into()));
+        }
         if hex_id == "aa".repeat(32) {
-            self.utxo_with_pool_box_by_id(&hex_id)
+            Ok(self.utxo_with_pool_box_by_id(&hex_id))
         } else {
-            None
+            Ok(None)
         }
     }
 
@@ -2669,6 +2682,19 @@ async fn a_box_the_pool_does_not_touch_is_404_with_a_body() {
             serde_json::json!({"error": 404, "reason": "not-found", "detail": null}),
             "{path}"
         );
+    }
+}
+
+#[tokio::test]
+async fn a_read_failure_is_500_not_404() {
+    for route in ["inputs", "outputs"] {
+        let path = format!(
+            "/transactions/unconfirmed/{route}/byBoxId/{}",
+            "ee".repeat(32)
+        );
+        let (s, v) = json_get(build_compat_app(), &path).await;
+        assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{path}");
+        assert_eq!(v["error"], 500, "{path}");
     }
 }
 

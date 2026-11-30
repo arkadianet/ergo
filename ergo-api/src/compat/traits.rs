@@ -628,15 +628,24 @@ pub trait NodeChainQuery: Send + Sync {
     /// the box, or when the spent box is not a committed UTXO (a pool
     /// tx spending another pool tx's output): Scala resolves the box
     /// from its UTXO state only (`TransactionsApiRoute.scala:331-352`).
-    fn pool_input_by_box_id(&self, _box_id: &[u8; 32]) -> Option<(ScalaInput, ScalaOutput)> {
-        None
+    /// A store that cannot be read, or a record that cannot be decoded, is an
+    /// error, never `None`.
+    fn pool_input_by_box_id(
+        &self,
+        _box_id: &[u8; 32],
+    ) -> Result<Option<(ScalaInput, ScalaOutput)>, ChainReadError> {
+        Ok(None)
     }
 
     /// `GET /transactions/unconfirmed/outputs/byBoxId/{boxId}` — the
     /// pool output whose id is `box_id`, whether or not another pool tx
-    /// spends it (`TransactionsApiRoute.scala:355-360`).
-    fn pool_output_by_box_id(&self, _box_id: &[u8; 32]) -> Option<ScalaOutput> {
-        None
+    /// spends it (`TransactionsApiRoute.scala:355-360`). A pool box that
+    /// cannot be encoded is an error, never `None`.
+    fn pool_output_by_box_id(
+        &self,
+        _box_id: &[u8; 32],
+    ) -> Result<Option<ScalaOutput>, ChainReadError> {
+        Ok(None)
     }
 
     /// `POST /transactions/unconfirmed/byTokenId` — pool txs that

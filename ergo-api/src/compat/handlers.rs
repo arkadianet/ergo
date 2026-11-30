@@ -791,7 +791,7 @@ fn parse_path_box_id(value: &str) -> Result<[u8; 32], Box<Response>> {
 /// `GET /transactions/unconfirmed/inputs/byBoxId/{boxId}` — the pool input
 /// spending the box, its `boxId` and `spendingProof` followed by the spent
 /// box's fields. 404 when no pool transaction spends a committed box with
-/// that id.
+/// that id; 500 when the store or a stored record cannot be read.
 pub async fn pool_input_by_box_id_handler(
     State(q): State<Arc<dyn NodeChainQuery>>,
     Path(box_id): Path<String>,
@@ -801,11 +801,12 @@ pub async fn pool_input_by_box_id_handler(
         Err(response) => return *response,
     };
     match q.pool_input_by_box_id(&id) {
-        Some((input, spent)) => match input_with_box(&input, &spent) {
+        Ok(Some((input, spent))) => match input_with_box(&input, &spent) {
             Some(body) => Json(body).into_response(),
-            None => not_found_null(),
+            None => internal_error("pool input could not be encoded"),
         },
-        None => not_found_null(),
+        Ok(None) => not_found_null(),
+        Err(error) => internal_error(&format!("pool input could not be read: {error}")),
     }
 }
 
@@ -828,7 +829,8 @@ fn input_with_box(
 }
 
 /// `GET /transactions/unconfirmed/outputs/byBoxId/{boxId}` — the pool output
-/// with that id. 404 when no pool transaction creates it.
+/// with that id. 404 when no pool transaction creates it; 500 when the
+/// pool box cannot be encoded.
 pub async fn pool_output_by_box_id_handler(
     State(q): State<Arc<dyn NodeChainQuery>>,
     Path(box_id): Path<String>,
@@ -838,8 +840,9 @@ pub async fn pool_output_by_box_id_handler(
         Err(response) => return *response,
     };
     match q.pool_output_by_box_id(&id) {
-        Some(output) => Json(output).into_response(),
-        None => not_found_null(),
+        Ok(Some(output)) => Json(output).into_response(),
+        Ok(None) => not_found_null(),
+        Err(error) => internal_error(&format!("pool output could not be read: {error}")),
     }
 }
 
