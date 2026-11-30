@@ -623,6 +623,10 @@ pub struct CollItems {
     /// Pairs the reference holds in one array of `Tuple2` (the result of
     /// `map`) rather than in two columns (`PairOfCols`).
     one_array: bool,
+    /// The pair type such a collection was built at (the mapper's declared
+    /// result type), when it is known exactly. The reference checks each
+    /// component against it when it splits the pairs into two columns.
+    declared_pair: Option<std::rc::Rc<SigmaType>>,
 }
 
 /// Rows `from..from + len` of two collection columns (each a carrier
@@ -660,6 +664,7 @@ impl CollItems {
             items: std::cell::OnceCell::from(std::rc::Rc::new(items)),
             zip: None,
             one_array: false,
+            declared_pair: None,
         }
     }
 
@@ -677,6 +682,7 @@ impl CollItems {
                 len,
             }),
             one_array: false,
+            declared_pair: None,
         }
     }
 
@@ -718,9 +724,11 @@ impl CollItems {
                     len: until - from,
                 }),
                 one_array: self.one_array,
+                declared_pair: self.declared_pair.clone(),
             },
             _ => Self {
                 one_array: self.one_array,
+                declared_pair: self.declared_pair.clone(),
                 ..Self::new(self[from..until].to_vec())
             },
         }
@@ -735,6 +743,25 @@ impl CollItems {
     /// Whether the reference holds these pairs in one array.
     pub(crate) fn is_one_array(&self) -> bool {
         self.one_array
+    }
+
+    /// Record the pair type these one-array pairs were built at.
+    pub(crate) fn with_declared_pair(mut self, tpe: SigmaType) -> Self {
+        self.declared_pair = Some(std::rc::Rc::new(tpe));
+        self
+    }
+
+    /// The pair type these one-array pairs were built at, when known.
+    pub(crate) fn declared_pair(&self) -> Option<&SigmaType> {
+        self.declared_pair.as_deref().filter(|_| self.one_array)
+    }
+
+    /// The same items, held as two columns again (the reference's rebuild of
+    /// one-array pairs is a `PairOfCols`).
+    pub(crate) fn in_columns(mut self) -> Self {
+        self.one_array = false;
+        self.declared_pair = None;
+        self
     }
 
     /// The two columns these pairs were zipped from, when they are still
@@ -801,12 +828,14 @@ impl Clone for CollItems {
                 items: std::cell::OnceCell::new(),
                 zip: Some(zip.clone()),
                 one_array: self.one_array,
+                declared_pair: self.declared_pair.clone(),
             },
             // Materialized items are shared with the clone.
             None => Self {
                 items: self.items.clone(),
                 zip: None,
                 one_array: self.one_array,
+                declared_pair: self.declared_pair.clone(),
             },
         }
     }

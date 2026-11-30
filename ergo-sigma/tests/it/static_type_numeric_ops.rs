@@ -1,7 +1,12 @@
-//! Numeric operations evaluate with the implementation of the node's static
-//! type. Each tree is `sigmaProp(e == e)` over an operation whose operand is an
-//! `If` with branches of different numeric types, so its run-time class can
-//! differ from its static type. Verdicts and costs are sigma-state 6.0.7's.
+//! Evaluation cases with sigma-state 6.0.7 verdicts and costs. Each tree is
+//! `sigmaProp(e == e)`, so it reduces to `true` exactly when `e` evaluates.
+//!
+//! - Numeric operations evaluate with the implementation of the node's static
+//!   type. Their operand is an `If` with branches of different numeric types,
+//!   so its run-time class can differ from its static type.
+//! - Pairs `map` left in one array are split into columns at the mapper's
+//!   declared pair type when an operation rebuilds them, so a component of
+//!   another class fails there.
 
 use ergo_primitives::{cost::CostAccumulator, reader::VlqReader};
 use ergo_ser::ergo_tree::read_ergo_tree;
@@ -25,11 +30,23 @@ struct Case {
 
 #[test]
 fn numeric_operations_follow_the_static_type_of_the_node() {
-    let fixture: Fixture = serde_json::from_str(include_str!(
-        "../../../test-vectors/ergo-sigma/static-type-ops/cases.json"
-    ))
-    .unwrap();
-    assert_eq!(fixture.cases.len(), 61);
+    check_fixture(
+        include_str!("../../../test-vectors/ergo-sigma/static-type-ops/cases.json"),
+        61,
+    );
+}
+
+#[test]
+fn one_array_pairs_rebuild_at_their_declared_pair_type() {
+    check_fixture(
+        include_str!("../../../test-vectors/ergo-sigma/pair-rebuild/cases.json"),
+        156,
+    );
+}
+
+fn check_fixture(json: &str, count: usize) {
+    let fixture: Fixture = serde_json::from_str(json).unwrap();
+    assert_eq!(fixture.cases.len(), count);
     let mut failures = Vec::new();
     for case in fixture.cases {
         let bytes = hex::decode(&case.tree_hex).unwrap();

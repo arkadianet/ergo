@@ -31,7 +31,10 @@ mod unsigned_bigint;
 // the path `crate::evaluator::opcodes::method_call::serialize_put_cost`; keep
 // that path stable by re-exporting it from its new home in `global`. The
 // re-export is consumed only under `cfg(test)`.
-pub(in crate::evaluator) use coll::check_map_result_class;
+pub(in crate::evaluator) use coll::{
+    check_map_result_class, check_rebuilt_pairs, one_array_declared_pair, rebuilt_pairs,
+    with_declared_pair,
+};
 #[cfg(test)]
 pub(in crate::evaluator) use global::serialize_put_cost;
 

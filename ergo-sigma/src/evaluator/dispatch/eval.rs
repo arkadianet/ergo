@@ -394,6 +394,13 @@ fn eval_op(
             if matches!((*type_id, *method_id), (12, 3) | (12, 15)) {
                 check_coll_result_rtype(crate::evaluator::static_types::op_type(node))?;
             }
+            // `map` builds its result at that element type, as MapCollection.
+            if (*type_id, *method_id) == (12, 3) {
+                if let Some(SigmaType::SColl(elem)) = crate::evaluator::static_types::op_type(node)
+                {
+                    opcodes::method_call::check_map_result_class(&elem, &v, cx.ctx)?;
+                }
+            }
             Ok(v)
         }
 

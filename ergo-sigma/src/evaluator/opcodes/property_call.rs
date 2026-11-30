@@ -1112,10 +1112,17 @@ pub(super) fn eval_no_arg_method(
                     Value::CollSigmaProp(v)
                 }
                 other => {
+                    // One-array pairs rebuild at their declared pair type
+                    // (CollsOverArrays.scala:59-66).
+                    let declared = super::method_call::one_array_declared_pair(&other);
                     let elem_type = coll_elem_type(&other).unwrap_or(SigmaType::SAny);
                     let (_kind, mut items) = collection_to_values(other, ctx)?;
                     items.reverse();
-                    Value::CollGeneric(items.into(), Box::new(elem_type))
+                    let reversed = Value::CollGeneric(items.into(), Box::new(elem_type));
+                    if let Some(declared) = &declared {
+                        super::method_call::check_rebuilt_pairs(declared, &reversed, ctx)?;
+                    }
+                    reversed
                 }
             };
             Ok(Some(reversed))

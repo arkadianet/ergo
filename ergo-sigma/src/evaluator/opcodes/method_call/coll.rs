@@ -795,7 +795,13 @@ pub(in crate::evaluator) fn check_map_result_class(
     result: &Value,
     ctx: &crate::evaluator::ReductionContext<'_>,
 ) -> Result<(), EvalError> {
-    if coll_elem_type(result).as_ref() == Some(declared) || collection_len(result, ctx) == 0 {
+    // Pairs not left in one array are split into two columns at the declared
+    // pair type, which looks at every component whatever the tag says.
+    let split_pairs = matches!(declared, SigmaType::STuple(sides) if sides.len() == 2)
+        && !matches!(result, Value::CollGeneric(items, _) if items.is_one_array());
+    if (!split_pairs && coll_elem_type(result).as_ref() == Some(declared))
+        || collection_len(result, ctx) == 0
+    {
         return Ok(());
     }
     let any_pair = matches!(
@@ -843,6 +849,90 @@ fn item_fits_array_class(elem: &SigmaType, item: &Value) -> bool {
             true
         }
         (elem, v) => value_to_sigma_type(v).is_none_or(|own| own == *elem),
+    }
+}
+
+/// The pair type a collection held in one array of pairs was built at, when
+/// known (see [`crate::evaluator::types::CollItems::declared_pair`]).
+pub(in crate::evaluator) fn one_array_declared_pair(value: &Value) -> Option<SigmaType> {
+    match value {
+        Value::CollGeneric(items, _) => items.declared_pair().cloned(),
+        _ => None,
+    }
+}
+
+/// Pairs held in one array become two columns when the reference rebuilds the
+/// collection (`CollOverArrayBuilder.fromArray` at a pair type, through
+/// `fromBoxedPairs`) or unzips it (`unzip`), CollsOverArrays.scala:226-258.
+/// Each side is an array of its component's class, so every item of `result`
+/// must fit the pair type the collection was built at.
+pub(in crate::evaluator) fn check_rebuilt_pairs(
+    declared: &SigmaType,
+    result: &Value,
+    ctx: &crate::evaluator::ReductionContext<'_>,
+) -> Result<(), EvalError> {
+    let items = collection_to_values(result.clone(), ctx)?.1;
+    match items
+        .iter()
+        .find(|item| !item_fits_array_class(declared, item))
+    {
+        None => Ok(()),
+        Some(item) => Err(EvalError::TypeError {
+            expected: "pair components of the collection's declared item type",
+            got: format!("{declared:?} over {item:?}"),
+        }),
+    }
+}
+
+/// The result of rebuilding one-array pairs built at `declared`: checked as
+/// [`check_rebuilt_pairs`] does, and held as two columns from then on.
+pub(in crate::evaluator) fn rebuilt_pairs(
+    declared: Option<&SigmaType>,
+    result: Value,
+    ctx: &crate::evaluator::ReductionContext<'_>,
+) -> Result<Value, EvalError> {
+    let Some(declared) = declared else {
+        return Ok(result);
+    };
+    check_rebuilt_pairs(declared, &result, ctx)?;
+    Ok(match result {
+        Value::CollGeneric(items, elem) => Value::CollGeneric(items.in_columns(), elem),
+        other => other,
+    })
+}
+
+/// Whether `value` is pairs the reference holds in two columns (`PairOfCols`).
+fn is_pair_columns(value: &Value) -> bool {
+    matches!(value, Value::CollGeneric(items, elem)
+        if !items.is_one_array() && matches!(elem.as_ref(), SigmaType::STuple(ts) if ts.len() == 2))
+}
+
+/// Whether `tpe` is known exactly: no `Any` and no type variable in it.
+pub(in crate::evaluator) fn is_exact_type(tpe: &SigmaType) -> bool {
+    match tpe {
+        SigmaType::SAny | SigmaType::STypeVar(_) => false,
+        SigmaType::SColl(t) | SigmaType::SOption(t) => is_exact_type(t),
+        SigmaType::STuple(ts) => ts.iter().all(is_exact_type),
+        SigmaType::SFunc {
+            t_dom,
+            t_range,
+            tpe_params,
+        } => tpe_params.is_empty() && t_dom.iter().all(is_exact_type) && is_exact_type(t_range),
+        _ => true,
+    }
+}
+
+/// Record the mapper's declared result type on pairs `map` left in one array.
+pub(in crate::evaluator) fn with_declared_pair(value: Value, declared: &SigmaType) -> Value {
+    match value {
+        Value::CollGeneric(items, elem)
+            if items.is_one_array()
+                && matches!(declared, SigmaType::STuple(ts) if ts.len() == 2)
+                && is_exact_type(declared) =>
+        {
+            Value::CollGeneric(items.with_declared_pair(declared.clone()), elem)
+        }
+        other => other,
     }
 }
 
@@ -967,10 +1057,22 @@ pub(super) fn patch(
             ));
         }
     }
-    let elem_type = coll_elem_type(&obj_val).ok_or_else(|| EvalError::TypeError {
-        expected: "Coll for patch receiver",
-        got: format!("{obj_val:?}"),
-    })?;
+    // One-array pairs are a CollOverArray at their declared pair type; a
+    // two-column receiver unzips a one-array patch at the patch's
+    // (CollsOverArrays.scala:94-98, :423-428).
+    let declared = one_array_declared_pair(&obj_val);
+    if declared.is_none() && is_pair_columns(&obj_val) {
+        if let Some(patch_declared) = one_array_declared_pair(&patch_val) {
+            check_rebuilt_pairs(&patch_declared, &patch_val, cx.ctx)?;
+        }
+    }
+    let elem_type = match &declared {
+        Some(d) => d.clone(),
+        None => coll_elem_type(&obj_val).ok_or_else(|| EvalError::TypeError {
+            expected: "Coll for patch receiver",
+            got: format!("{obj_val:?}"),
+        })?,
+    };
     let (kind, mut items) = collection_to_values(obj_val, cx.ctx)?;
     let (_patch_kind, patch_items) = collection_to_values(patch_val, cx.ctx)?;
     // An array of `Unit` takes a count, not the items: whatever is appended
@@ -1006,7 +1108,8 @@ pub(super) fn patch(
     let start = from.min(items.len());
     crate::evaluator::helpers::check_array_length(items.len() - (end - start) + patch_items.len())?;
     items.splice(from.min(items.len())..end, patch_items);
-    values_to_collection(kind, items, elem_type)
+    let result = values_to_collection(kind, items, elem_type)?;
+    rebuilt_pairs(declared.as_ref(), result, cx.ctx)
 }
 
 // SColl(12).updated(20) -> Coll[T]
@@ -1062,6 +1165,14 @@ pub(super) fn updated(
     args: &[Expr],
     cx: &mut EvalCtx<'_>,
 ) -> Result<Value, EvalError> {
+    // One-array pairs take any pair, then rebuild at their declared pair type
+    // (CollsOverArrays.scala:100-104).
+    let declared = one_array_declared_pair(&obj_val);
+    let result = updated_items(obj_val, args, cx)?;
+    rebuilt_pairs(declared.as_ref(), result, cx.ctx)
+}
+
+fn updated_items(obj_val: Value, args: &[Expr], cx: &mut EvalCtx<'_>) -> Result<Value, EvalError> {
     if args.len() != 2 {
         return Err(EvalError::ArityMismatch {
             expected: 2,
@@ -1323,6 +1434,23 @@ pub(super) fn updated(
 // over the RECEIVER length (methods.scala UpdateManyMethod /
 // updateMany_eval `addSeqCost(costKind, coll.length)`).
 pub(super) fn update_many(
+    obj_val: Value,
+    args: &[Expr],
+    cx: &mut EvalCtx<'_>,
+) -> Result<Value, EvalError> {
+    // One-array pairs are a CollOverArray at their declared pair type: the
+    // values are written into its array of pairs, which is then rebuilt
+    // (CollsOverArrays.scala:106-116).
+    let declared = one_array_declared_pair(&obj_val);
+    let obj_val = match (obj_val, &declared) {
+        (Value::CollGeneric(items, _), Some(d)) => Value::CollGeneric(items, Box::new(d.clone())),
+        (other, _) => other,
+    };
+    let result = update_many_items(obj_val, args, cx)?;
+    rebuilt_pairs(declared.as_ref(), result, cx.ctx)
+}
+
+fn update_many_items(
     obj_val: Value,
     args: &[Expr],
     cx: &mut EvalCtx<'_>,

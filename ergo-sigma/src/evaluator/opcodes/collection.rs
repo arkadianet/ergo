@@ -389,6 +389,9 @@ pub(in crate::evaluator) fn eval_filter(
     let elem_type = coll_elem_type(&coll).unwrap_or(SigmaType::SAny);
     // Filter builds its result in the receiver's class.
     let keep_class = super::super::helpers::receiver_class(&coll);
+    // One-array pairs rebuild at their declared pair type
+    // (CollsOverArrays.scala:36).
+    let declared = super::method_call::one_array_declared_pair(&coll);
     let (coll_kind, items) = collection_to_values(coll, cx.ctx)?;
     match pred {
         Value::Func {
@@ -437,7 +440,9 @@ pub(in crate::evaluator) fn eval_filter(
                     }
                 }
             }
-            values_to_collection(coll_kind, result, elem_type).map(|v| keep_class.apply(v))
+            let kept =
+                values_to_collection(coll_kind, result, elem_type).map(|v| keep_class.apply(v))?;
+            super::method_call::rebuilt_pairs(declared.as_ref(), kept, cx.ctx)
         }
         _ => Err(EvalError::TypeError {
             expected: "Func for Filter",
@@ -537,9 +542,12 @@ pub(in crate::evaluator) fn map_values(
 ) -> Result<Value, EvalError> {
     // PairOfCols.map (CollsOverArrays.scala:317) returns CollOverArray,
     // whereas CollOverArray.map uses builder.fromArray, which unzips pairs.
+    // Pairs already held in one array are a CollOverArray: mapping them
+    // rebuilds through fromArray like any other.
     let maps_pair_columns = matches!(coll_elem_type(&coll),
         Some(SigmaType::STuple(ref types)) if types.len() == 2)
-        && !matches!(&coll, Value::CollLegacyPair(_, _, None));
+        && !matches!(&coll, Value::CollLegacyPair(_, _, None))
+        && !matches!(&coll, Value::CollGeneric(items, _) if items.is_one_array());
     let (_input_kind, items) = collection_to_values(coll, cx.ctx)?;
     match mapper {
         Value::Func {
@@ -606,7 +614,15 @@ pub(in crate::evaluator) fn map_values(
             // of a two-column receiver land in one array.
             Ok(match result.into_generic_array() {
                 Value::CollGeneric(items, elem_type) if maps_pair_columns => {
-                    Value::CollGeneric(items.in_one_array(), elem_type)
+                    let one_array = Value::CollGeneric(items.in_one_array(), elem_type);
+                    // The array is built at the mapper's declared result type
+                    // (`MapCollection.tpe`, transformers.scala:43).
+                    match crate::evaluator::static_types::node_type(&body) {
+                        Some(declared) => {
+                            super::method_call::with_declared_pair(one_array, &declared)
+                        }
+                        None => one_array,
+                    }
                 }
                 other => other,
             })
@@ -697,10 +713,29 @@ pub(in crate::evaluator) fn eval_append(
     // A non-empty receiver builds the result in its own class.
     let class =
         (collection_len(&left, cx.ctx) > 0).then(|| super::super::helpers::receiver_class(&left));
-    append_values(left, right, cx).map(|v| match &class {
+    // Non-empty one-array pairs rebuild the whole result at their declared
+    // pair type; two columns unzip one-array pairs appended to them at the
+    // appended pairs' (CollsOverArrays.scala:48-57, :379-382).
+    let left_declared = match collection_len(&left, cx.ctx) {
+        0 => None,
+        _ => super::method_call::one_array_declared_pair(&left),
+    };
+    if super::method_call::one_array_declared_pair(&left).is_none() && is_pair_columns(&left) {
+        if let Some(right_declared) = super::method_call::one_array_declared_pair(&right) {
+            super::method_call::check_rebuilt_pairs(&right_declared, &right, cx.ctx)?;
+        }
+    }
+    let appended = append_values(left, right, cx).map(|v| match &class {
         Some(class) => class.apply(v),
         None => v,
-    })
+    })?;
+    super::method_call::rebuilt_pairs(left_declared.as_ref(), appended, cx.ctx)
+}
+
+/// Whether `value` is pairs the reference holds in two columns (`PairOfCols`).
+fn is_pair_columns(value: &Value) -> bool {
+    matches!(value, Value::CollGeneric(items, elem)
+        if !items.is_one_array() && matches!(elem.as_ref(), SigmaType::STuple(ts) if ts.len() == 2))
 }
 
 /// Append's single charge covers the recursive PairOfCols column appends.
@@ -891,13 +926,16 @@ pub(in crate::evaluator) fn eval_slice(
             })
         }
     };
+    // One-array pairs rebuild at their declared pair type
+    // (CollsOverArrays.scala:40).
+    let declared = super::method_call::one_array_declared_pair(&coll);
     // Primitive carriers are sliced in place (the reference slices its array).
     if let Some(sliced) =
         super::super::helpers::fast_slice(&coll, from.max(0) as usize, until.max(0) as usize)
     {
         let cost_n = until.wrapping_sub(from).max(0) as u32;
         add_cost_per_item(cx.cost, 0xB4, cost_n)?;
-        return Ok(sliced);
+        return super::method_call::rebuilt_pairs(declared.as_ref(), sliced, cx.ctx);
     }
     let elem_type = coll_elem_type(&coll).unwrap_or(SigmaType::SAny);
     let (kind, items) = collection_to_values(coll, cx.ctx)?;
@@ -920,7 +958,8 @@ pub(in crate::evaluator) fn eval_slice(
     } else {
         Vec::new()
     };
-    values_to_collection(kind, sliced, elem_type)
+    let sliced = values_to_collection(kind, sliced, elem_type)?;
+    super::method_call::rebuilt_pairs(declared.as_ref(), sliced, cx.ctx)
 }
 
 #[cfg(test)]
