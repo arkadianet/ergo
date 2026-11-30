@@ -454,3 +454,117 @@ fn compat_histogram_uses_pool_residence_age_and_fee_factor() {
         assert_eq!(work_capped, 2);
     }
 }
+
+fn bridge_over(
+    snap: crate::snapshot::NodeSnapshot,
+    store: &ergo_state::store::StateStore,
+) -> ScalaCompatBridge {
+    ScalaCompatBridge::new(
+        Arc::new(arc_swap::ArcSwap::from_pointee(snap)),
+        ScalaCompatStatic {
+            name: "test".into(),
+            app_version: "test".into(),
+            network: "mainnet".into(),
+            state_type: crate::config::StateType::Utxo,
+            launch_time_unix_ms: 0,
+            voting_length: ergo_chain_spec::ChainSpec::mainnet().voting.voting_length,
+            rest_api_url: None,
+            min_relay_fee_nano_erg: 2_500_000,
+        },
+        store.reader_handle(),
+        ergo_chain_spec::DifficultyParams::mainnet(),
+    )
+}
+
+fn empty_snapshot() -> crate::snapshot::NodeSnapshot {
+    crate::snapshot::NodeSnapshot::empty(
+        ApiInfo {
+            agent_name: "test".into(),
+            node_name: "test".into(),
+            network: "mainnet".into(),
+            version: "test".into(),
+            started_at_unix_ms: 0,
+            uptime_seconds: 0,
+            target_block_interval_ms: 120_000,
+        },
+        ApiWeightFunction::Cost,
+    )
+}
+
+#[test]
+fn pool_box_lookups_answer_the_input_with_its_committed_box_and_the_output() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut store = ergo_state::store::StateStore::open(&tmp.path().join("state.redb")).unwrap();
+    let genesis = crate::genesis::mainnet_genesis_boxes();
+    store.initialize_genesis(&genesis).unwrap();
+    let committed_id = genesis[0].0;
+    let pool_parent_id = [7u8; 32];
+
+    let tree_bytes = [0, 8, 0xd3];
+    let tree = ergo_ser::ergo_tree::read_ergo_tree(&mut ergo_primitives::reader::VlqReader::new(
+        &tree_bytes,
+    ))
+    .unwrap();
+    let tx = Transaction {
+        inputs: vec![
+            Input {
+                box_id: Digest32::from_bytes(pool_parent_id),
+                spending_proof: SpendingProof::new(Vec::new(), ContextExtension::empty()).unwrap(),
+            },
+            Input {
+                box_id: Digest32::from_bytes(committed_id),
+                spending_proof: SpendingProof::new(vec![0xab; 56], ContextExtension::empty())
+                    .unwrap(),
+            },
+        ],
+        data_inputs: vec![],
+        output_candidates: vec![ErgoBoxCandidate::new(
+            1_000_000,
+            tree,
+            0,
+            vec![],
+            AdditionalRegisters::empty(),
+        )
+        .unwrap()],
+    };
+    let mut w = VlqWriter::new();
+    write_transaction(&mut w, &tx).unwrap();
+    let id = transaction_id(&tx).unwrap();
+    let tx_digest = Digest32::from_bytes(*id.as_bytes());
+    let output = ergo_ser::ergo_box::ErgoBox::new(tx.output_candidates[0].clone(), id, 0);
+    let output_id = *output.box_id().unwrap().as_bytes();
+
+    let mut snap = empty_snapshot();
+    snap.pool_full_txs = Arc::new(vec![(tx_digest, Arc::from(w.result()))]);
+    snap.pool_inputs = Arc::new(std::collections::HashMap::from([
+        (Digest32::from_bytes(committed_id), tx_digest),
+        (Digest32::from_bytes(pool_parent_id), tx_digest),
+    ]));
+    snap.pool_outputs = Arc::new(std::collections::HashMap::from([(
+        Digest32::from_bytes(output_id),
+        output,
+    )]));
+    let bridge = bridge_over(snap, &store);
+
+    let (input, spent) = bridge.pool_input_by_box_id(&committed_id).unwrap();
+    assert_eq!(input.box_id, hex::encode(committed_id));
+    assert_eq!(input.spending_proof.proof_bytes, "ab".repeat(56));
+    assert_eq!(spent.box_id, hex::encode(committed_id));
+    assert_eq!(
+        spent.value,
+        bridge
+            .utxo_box_by_id(&hex::encode(committed_id))
+            .unwrap()
+            .value
+    );
+    // A pool tx spending another pool tx's output: no committed box to show.
+    assert!(bridge.pool_input_by_box_id(&pool_parent_id).is_none());
+    // A box no pool tx spends.
+    assert!(bridge.pool_input_by_box_id(&genesis[1].0).is_none());
+
+    let found = bridge.pool_output_by_box_id(&output_id).unwrap();
+    assert_eq!(found.box_id, hex::encode(output_id));
+    assert_eq!(found.transaction_id, hex::encode(id.as_bytes()));
+    assert_eq!(found.index, 0);
+    assert!(bridge.pool_output_by_box_id(&committed_id).is_none());
+}

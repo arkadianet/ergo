@@ -450,6 +450,14 @@ pub(super) fn compat_read_router(
             post(crate::compat::handlers::pool_txs_by_box_id_handler),
         )
         .route(
+            "/transactions/unconfirmed/inputs/byBoxId/{box_id}",
+            get(crate::compat::handlers::pool_input_by_box_id_handler),
+        )
+        .route(
+            "/transactions/unconfirmed/outputs/byBoxId/{box_id}",
+            get(crate::compat::handlers::pool_output_by_box_id_handler),
+        )
+        .route(
             "/transactions/unconfirmed/byTokenId",
             post(crate::compat::handlers::pool_txs_by_token_id_handler),
         )

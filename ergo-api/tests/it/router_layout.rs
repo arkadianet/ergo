@@ -658,6 +658,35 @@ impl NodeChainQuery for StubCompat {
         ]
     }
 
+    /// A pool tx spends the committed box `cc..`; nothing else is spent.
+    fn pool_input_by_box_id(
+        &self,
+        box_id: &[u8; 32],
+    ) -> Option<(ergo_api::compat::types::ScalaInput, ScalaOutput)> {
+        let hex_id = hex::encode(box_id);
+        let spent = self.utxo_box_by_id(&hex_id)?;
+        Some((
+            ergo_api::compat::types::ScalaInput {
+                box_id: hex_id,
+                spending_proof: ergo_api::compat::types::ScalaSpendingProof {
+                    proof_bytes: "ab".repeat(56),
+                    extension: Default::default(),
+                },
+            },
+            spent,
+        ))
+    }
+
+    /// The pool creates the box `aa..` only.
+    fn pool_output_by_box_id(&self, box_id: &[u8; 32]) -> Option<ScalaOutput> {
+        let hex_id = hex::encode(box_id);
+        if hex_id == "aa".repeat(32) {
+            self.utxo_with_pool_box_by_id(&hex_id)
+        } else {
+            None
+        }
+    }
+
     /// Stub overlay: committed UTXO id is `cc..`, pool-only id is `aa..`.
     /// `cc..` falls through to `utxo_box_by_id` (committed wins), `aa..` is
     /// the pool-only hit. Anything else → None.
@@ -2595,5 +2624,84 @@ async fn served_openapi_yaml_has_no_duplicate_keys() {
         if let Err(error) = serde_norway::from_str::<serde_norway::Value>(&yaml) {
             panic!("{path} is not valid strict YAML: {error}");
         }
+    }
+}
+
+// ---- /transactions/unconfirmed/{inputs,outputs}/byBoxId (TransactionsApiRoute.scala:331-360) ----
+
+#[tokio::test]
+async fn pool_input_by_box_id_returns_the_input_and_the_spent_box() {
+    let path = format!(
+        "/transactions/unconfirmed/inputs/byBoxId/{}",
+        "cc".repeat(32)
+    );
+    let (s, v) = json_get(build_compat_app(), &path).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["boxId"], "cc".repeat(32));
+    assert_eq!(v["spendingProof"]["proofBytes"], "ab".repeat(56));
+    assert_eq!(v["value"], 1_000_000_000u64);
+    assert_eq!(v["transactionId"], "dd".repeat(32));
+}
+
+#[tokio::test]
+async fn pool_output_by_box_id_returns_the_pool_output() {
+    let path = format!(
+        "/transactions/unconfirmed/outputs/byBoxId/{}",
+        "aa".repeat(32)
+    );
+    let (s, v) = json_get(build_compat_app(), &path).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["boxId"], "aa".repeat(32));
+    assert_eq!(v["value"], 500_000_000u64);
+}
+
+#[tokio::test]
+async fn a_box_the_pool_does_not_touch_is_404_with_a_body() {
+    for route in ["inputs", "outputs"] {
+        let path = format!(
+            "/transactions/unconfirmed/{route}/byBoxId/{}",
+            "99".repeat(32)
+        );
+        let (s, v) = json_get(build_compat_app(), &path).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(
+            v,
+            serde_json::json!({"error": 404, "reason": "not-found", "detail": null}),
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_malformed_box_id_is_400() {
+    for route in ["inputs", "outputs"] {
+        for id in ["00", "zz", &"cc".repeat(33)] {
+            let path = format!("/transactions/unconfirmed/{route}/byBoxId/{id}");
+            let (s, v) = json_get(build_compat_app(), &path).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{path}");
+            assert_eq!(v["reason"], "bad-request", "{path}");
+            assert_eq!(
+                v["detail"],
+                format!("boxId {id} is invalid, it should be 64 chars long hex string"),
+                "{path}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_endpoint_is_404_with_a_body() {
+    for path in [
+        "/no/such/route",
+        "/transactions/unconfirmed/nothing/here/at/all",
+    ] {
+        let (s, v) = json_get(build_compat_app(), path).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(v["error"], 404, "{path}");
+        assert_eq!(v["reason"], "not-found", "{path}");
+        assert_eq!(
+            v["detail"], "The requested resource/endpoint could not be found.",
+            "{path}"
+        );
     }
 }

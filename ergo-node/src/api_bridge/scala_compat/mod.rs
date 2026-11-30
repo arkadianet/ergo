@@ -1217,21 +1217,49 @@ impl NodeChainQuery for ScalaCompatBridge {
         if let Some(out) = self.utxo_box_by_id(box_id_hex) {
             return Some(out);
         }
+        self.pool_output_by_box_id(&id)
+    }
+
+    fn pool_output_by_box_id(&self, box_id: &[u8; 32]) -> Option<ScalaOutput> {
         let snap = self.handle.load();
-        let id_digest = Digest32::from_bytes(id);
-        let pool_box = snap.pool_outputs.get(&id_digest)?;
+        let pool_box = snap.pool_outputs.get(&Digest32::from_bytes(*box_id))?;
         match encode_output(
             &pool_box.candidate,
-            hex::encode(id),
+            hex::encode(box_id),
             hex::encode(pool_box.transaction_id.as_bytes()),
             pool_box.index,
         ) {
             Ok(out) => Some(out),
             Err(e) => {
-                warn!(handler = "utxo_with_pool_box_by_id", box_id = %box_id_hex, error = %e, "scala-compat encode failed");
+                warn!(handler = "pool_output_by_box_id", box_id = %hex::encode(box_id), error = %e, "scala-compat encode failed");
                 None
             }
         }
+    }
+
+    fn pool_input_by_box_id(
+        &self,
+        box_id: &[u8; 32],
+    ) -> Option<(ergo_api::compat::types::ScalaInput, ScalaOutput)> {
+        let snap = self.handle.load();
+        let spender = snap.pool_inputs.get(&Digest32::from_bytes(*box_id))?;
+        let (_, bytes) = snap.pool_full_txs.iter().find(|(id, _)| id == spender)?;
+        let tx = parse_pool_tx(bytes)?;
+        let input = tx
+            .inputs
+            .iter()
+            .find(|input| input.box_id.as_bytes() == box_id)?;
+        let input = match crate::api_bridge::compat::encode_input(input) {
+            Ok(input) => input,
+            Err(e) => {
+                warn!(handler = "pool_input_by_box_id", box_id = %hex::encode(box_id), error = %e, "scala-compat encode failed");
+                return None;
+            }
+        };
+        // The spent box as the committed state holds it; a pool tx that
+        // spends another pool tx's output has none.
+        let spent = self.utxo_box_by_id(&hex::encode(box_id))?;
+        Some((input, spent))
     }
 
     fn utxo_with_pool_box_bytes_by_id(
