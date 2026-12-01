@@ -101,13 +101,13 @@ jobs:
           key: release-${{ matrix.target }}
 
       - name: Build release binaries
-        run: cargo build --locked --release --bin ergo-node --bin ergo-wallet --bin ergo-walletd --features ergo-wallet/cli --target ${{ matrix.target }}
+        run: cargo build --locked --profile dist --bin ergo-node --bin ergo-wallet --bin ergo-walletd --features ergo-wallet/cli --target ${{ matrix.target }}
 
       - name: Package combined archive and test all extracted binaries
         env:
           RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
           RELEASE_SHA: ${{ needs.resolve.outputs.sha }}
-        run: python scripts/release.py package --target ${{ matrix.target }} --binaries target/${{ matrix.target }}/release --output release-artifacts
+        run: python scripts/release.py package --target ${{ matrix.target }} --binaries target/${{ matrix.target }}/dist --output release-artifacts
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

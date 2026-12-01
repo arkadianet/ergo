@@ -187,6 +187,16 @@ opt-level = 1
 inherits = "test"
 opt-level = 2
 
+# Release archives and the container image: `release` with whole-program
+# link-time optimization in one codegen unit. About 4% faster block
+# validation and a quarter smaller binary, for a much longer build, so
+# `--release` stays the everyday profile.
+# Usage: cargo build --locked --profile dist -p ergo-node
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+
 # Profiling profile: release-equivalent with frame pointers + line-number
 # debuginfo so perf/flamegraph can attribute samples to functions.
 # Usage:

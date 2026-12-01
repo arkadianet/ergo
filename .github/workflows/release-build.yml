@@ -2,10 +2,10 @@ name: Release build check
 
 # Build and smoke-test the six release targets from a pull request that changes
 # how the binaries are built, publishing nothing. The steps are release.yml's
-# build job: the same cargo build and `release.py package`, which runs every
-# extracted binary. Build profiles live in the workspace Cargo.toml, which most
-# dependency changes also touch, so it is not among the paths: run this
-# workflow by hand after changing a profile.
+# build job: the same `dist`-profile cargo build and `release.py package`,
+# which runs every extracted binary. Build profiles live in the workspace
+# Cargo.toml, which most dependency changes also touch, so it is not among the
+# paths: run this workflow by hand after changing a profile.
 on:
   pull_request:
     paths:
@@ -65,7 +65,7 @@ jobs:
           key: release-check-${{ matrix.target }}
 
       - name: Build release binaries
-        run: cargo build --locked --release --bin ergo-node --bin ergo-wallet --bin ergo-walletd --features ergo-wallet/cli --target ${{ matrix.target }}
+        run: cargo build --locked --profile dist --bin ergo-node --bin ergo-wallet --bin ergo-walletd --features ergo-wallet/cli --target ${{ matrix.target }}
 
       - name: Package the archive and test all extracted binaries
-        run: python scripts/release.py package --target ${{ matrix.target }} --binaries target/${{ matrix.target }}/release --output release-artifacts
+        run: python scripts/release.py package --target ${{ matrix.target }} --binaries target/${{ matrix.target }}/dist --output release-artifacts

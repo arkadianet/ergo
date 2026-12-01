@@ -137,6 +137,9 @@ cargo build --release -p ergo-walletd
 Optional build profiles:
 
 ```bash
+# The release archives' build: release + fat LTO, one codegen unit.
+cargo build --profile dist -p ergo-node
+
 # Long-running oracle / CI runs (opt-level 2).
 cargo test --profile oracle --workspace
 
