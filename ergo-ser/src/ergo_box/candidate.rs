@@ -3,7 +3,6 @@
 use ergo_primitives::reader::{ReadError, VlqReader};
 use ergo_primitives::writer::VlqWriter;
 
-use crate::ergo_tree::read_ergo_tree;
 use crate::error::WriteError;
 use crate::register::read_registers;
 use crate::token::{Token, TokenId};
@@ -89,31 +88,9 @@ pub(super) fn read_ergo_box_candidate_parts(
     let box_limit = r.position_limit();
     r.set_position_limit(Some(r.position() + super::MAX_BOX_SIZE));
     let value = r.get_u64()?;
-    let tree_start = r.position();
-    let ergo_tree = read_ergo_tree(r)?;
-    // Box-script ACCEPTANCE gates. Skipped only when the reader is decoding a
-    // TRUSTED, already-validated source (`VlqReader::trusted` — set ONLY by the
-    // indexer when re-reading its own stored `INDEXED_BOX` rows). A legacy stored
-    // row can carry a high-version size-delimited (opaque) ErgoTree that a reader
-    // scoped to activated >= 2 hard-rejects; re-validating consensus while reading the node's own
-    // already-accepted data is wrong and makes the row (and the rebuild that
-    // scans it, and apply/rollback/API materialization) unreadable. The
-    // structural `read_ergo_tree` parse above already ran, so `ergo_tree_bytes` /
-    // template-hash derivation are identical either way. For untrusted block /
-    // transaction bytes the reader is NOT trusted, so these run exactly as
-    // before — the consensus path is byte-for-byte unchanged.
-    if !r.is_trusted() {
-        crate::ergo_tree::check_tree_version_supported(
-            &ergo_tree,
-            crate::ergo_tree::reader_activated_script_version(r),
-        )?;
-        crate::ergo_tree::check_header_size_bit(&ergo_tree)?;
-        crate::ergo_tree::check_resolvable_methods(&ergo_tree)?;
-        crate::ergo_tree::check_sigma_prop_root(&ergo_tree)?;
-    }
-    let tree_end = r.position();
-    let ergo_tree_bytes: std::sync::Arc<[u8]> = r.data_slice(tree_start, tree_end).into();
-    let canonical_tree_bytes = super::canonical_tree_bytes(&ergo_tree, &ergo_tree_bytes);
+    // The parse, the acceptance gates of an untrusted reader and the
+    // canonical bytes; see `script::read_box_script`.
+    let script = super::script::read_box_script(r)?;
     let creation_height = r.get_u32_exact()?;
     let token_count = r.get_u8()? as usize;
     let mut tokens = Vec::with_capacity(token_count);
@@ -167,9 +144,9 @@ pub(super) fn read_ergo_box_candidate_parts(
     r.set_position_limit(box_limit);
     Ok(ErgoBoxCandidate {
         value,
-        ergo_tree: std::sync::Arc::new(ergo_tree),
-        ergo_tree_bytes,
-        canonical_tree_bytes,
+        ergo_tree: script.tree,
+        ergo_tree_bytes: script.bytes,
+        canonical_tree_bytes: script.canonical_bytes,
         creation_height,
         tokens,
         additional_registers: std::sync::Arc::new(additional_registers),

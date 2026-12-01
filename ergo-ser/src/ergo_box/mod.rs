@@ -24,6 +24,7 @@ use crate::token::Token;
 
 mod candidate;
 mod candidate_indexed;
+mod script;
 mod whole;
 
 pub use candidate::{
@@ -32,6 +33,7 @@ pub use candidate::{
 };
 pub(crate) use candidate_indexed::write_ergo_box_candidate_indexed_for_wire_check;
 pub use candidate_indexed::{read_ergo_box_candidate_indexed, write_ergo_box_candidate_indexed};
+pub use script::{script_sharing_report, set_script_sharing, ScriptSharing, ScriptSharingReport};
 pub use whole::{
     box_id_with, parse_ergo_box_bytes, read_accepted_ergo_box, read_ergo_box, serialize_ergo_box,
     write_ergo_box,

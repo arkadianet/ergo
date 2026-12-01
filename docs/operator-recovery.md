@@ -64,7 +64,7 @@ string. Dead arena nodes and redb page overhead are excluded.
 
 ```sh
 ergo-node revalidate /srv/ergo [--network <name>] [--from <height>] [--to <height>] \
-    [--check-reemission-rules]
+    [--check-reemission-rules] [--script-sharing <on|off|verify>]
 ```
 
 `revalidate` reads every applied block in the range back from the chain store
@@ -80,6 +80,11 @@ confirm that a new binary still accepts the chain the node already holds.
 - `--check-reemission-rules` applies the re-emission spending rules, which come
   from the chain spec and are off by default. Pass it when the node runs with
   them on, as a mining node always does.
+- `--script-sharing` sets how box scripts are read. `on`, the default, shares one
+  parsed script between the boxes that carry it, as the node does. `off` parses
+  every script. `verify` parses every script and compares it with the shared
+  one; the report then gains a `script_sharing` section, and any difference
+  makes the command exit non-zero.
 
 - It needs the extra index (`indexer.redb`) built to the end of the range,
   because spent boxes are read from it. Each block is checked on its own, on

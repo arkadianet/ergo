@@ -2,6 +2,11 @@ use crate::vlq::{self, VlqError};
 use crate::zigzag;
 
 /// Deserialization reader consuming bytes using Scorex VLQ encoding.
+///
+/// The box readers share one parsed script between boxes whose readers agree
+/// on the fields a script parse depends on (`ergo-ser`, `ergo_box::script`).
+/// A new field that changes how a script parses, or that a parse changes,
+/// must be accounted for there.
 pub struct VlqReader<'a> {
     data: &'a [u8],
     pos: usize,
@@ -114,6 +119,34 @@ pub struct VlqReader<'a> {
     strict_method_resolution: bool,
     /// Opt-in header byte ranges for codec diagnostics; absent in node readers.
     header_spans: Option<Vec<(usize, usize)>>,
+    /// Trees kept unparsed (soft-fork wraps) so far on this reader, nested
+    /// ones included. A tree's body is parsed before it is given up, on
+    /// whatever bytes follow, so a parse during which this count moved may
+    /// have depended on bytes past the ones it consumed. See
+    /// [`degraded_trees`](Self::degraded_trees).
+    degraded_trees: usize,
+}
+
+/// A [`VlqReader`]'s whole state at one point of its input, to return to with
+/// [`VlqReader::rewind`].
+#[derive(Debug, Clone)]
+pub struct ReaderMark {
+    pos: usize,
+    position_limit: Option<usize>,
+    nesting_depth_base: usize,
+    group_elements: usize,
+    unresolved_method_checkpoint: Option<UnresolvedMethodCheckpoint>,
+    scala_level: usize,
+    leaked_levels: usize,
+    ergo_tree_version: Option<u8>,
+    constant_pool_len: Option<usize>,
+    val_bindings: Option<std::collections::BTreeSet<u32>>,
+    embeddable_activated_version: Option<u8>,
+    trusted: bool,
+    activated_script_version: Option<u8>,
+    strict_method_resolution: bool,
+    header_spans: Option<usize>,
+    degraded_trees: usize,
 }
 
 /// Errors produced while decoding a Scorex-style byte stream.
@@ -219,7 +252,112 @@ impl<'a> VlqReader<'a> {
             trusted: false,
             activated_script_version: None,
             strict_method_resolution: false,
+            degraded_trees: 0,
         }
+    }
+
+    /// The reader's state here, for [`rewind`](Self::rewind).
+    pub fn mark(&self) -> ReaderMark {
+        // Every field is named, so a new one cannot be left out.
+        let Self {
+            data: _,
+            pos,
+            position_limit,
+            nesting_depth_base,
+            group_elements,
+            unresolved_method_checkpoint,
+            scala_level,
+            leaked_levels,
+            ergo_tree_version,
+            constant_pool_len,
+            val_bindings,
+            embeddable_activated_version,
+            trusted,
+            activated_script_version,
+            strict_method_resolution,
+            header_spans,
+            degraded_trees,
+        } = self;
+        ReaderMark {
+            pos: *pos,
+            position_limit: *position_limit,
+            nesting_depth_base: *nesting_depth_base,
+            group_elements: group_elements.len(),
+            unresolved_method_checkpoint: *unresolved_method_checkpoint,
+            scala_level: *scala_level,
+            leaked_levels: *leaked_levels,
+            ergo_tree_version: *ergo_tree_version,
+            constant_pool_len: *constant_pool_len,
+            val_bindings: val_bindings.clone(),
+            embeddable_activated_version: *embeddable_activated_version,
+            trusted: *trusted,
+            activated_script_version: *activated_script_version,
+            strict_method_resolution: *strict_method_resolution,
+            header_spans: header_spans.as_ref().map(Vec::len),
+            degraded_trees: *degraded_trees,
+        }
+    }
+
+    /// Return to a [`mark`](Self::mark) taken earlier on this reader, undoing
+    /// every read since: the position, each setting, and what the reads
+    /// recorded (group elements, bindings, header spans, levels).
+    pub fn rewind(&mut self, mark: ReaderMark) {
+        let Self {
+            data: _,
+            pos,
+            position_limit,
+            nesting_depth_base,
+            group_elements,
+            unresolved_method_checkpoint,
+            scala_level,
+            leaked_levels,
+            ergo_tree_version,
+            constant_pool_len,
+            val_bindings,
+            embeddable_activated_version,
+            trusted,
+            activated_script_version,
+            strict_method_resolution,
+            header_spans,
+            degraded_trees,
+        } = self;
+        *pos = mark.pos;
+        *position_limit = mark.position_limit;
+        *nesting_depth_base = mark.nesting_depth_base;
+        group_elements.truncate(mark.group_elements);
+        *unresolved_method_checkpoint = mark.unresolved_method_checkpoint;
+        *scala_level = mark.scala_level;
+        *leaked_levels = mark.leaked_levels;
+        *ergo_tree_version = mark.ergo_tree_version;
+        *constant_pool_len = mark.constant_pool_len;
+        *val_bindings = mark.val_bindings;
+        *embeddable_activated_version = mark.embeddable_activated_version;
+        *trusted = mark.trusted;
+        *activated_script_version = mark.activated_script_version;
+        *strict_method_resolution = mark.strict_method_resolution;
+        match (header_spans.as_mut(), mark.header_spans) {
+            (Some(spans), Some(len)) => spans.truncate(len),
+            (_, None) => *header_spans = None,
+            (None, Some(_)) => {}
+        }
+        *degraded_trees = mark.degraded_trees;
+    }
+
+    /// Record a tree kept unparsed; see [`degraded_trees`](Self::degraded_trees).
+    pub fn note_degraded_tree(&mut self) {
+        self.degraded_trees += 1;
+    }
+
+    /// Carry over the trees a sub-reader standing for this one kept unparsed.
+    pub fn add_degraded_trees(&mut self, count: usize) {
+        self.degraded_trees += count;
+    }
+
+    /// Trees kept unparsed so far on this reader, nested ones included. Only
+    /// a difference of two readings is meaningful: zero means that every
+    /// tree read in between was parsed from exactly the bytes it consumed.
+    pub fn degraded_trees(&self) -> usize {
+        self.degraded_trees
     }
 
     /// Resolve embedded-expression methods eagerly, at Scala's serializer boundary.
@@ -1145,5 +1283,49 @@ mod tests {
         // get_u64 accepts and returns the original value.
         let mut r2 = VlqReader::new(&bytes);
         assert_eq!(r2.get_u64().unwrap(), 0x8000_0000);
+    }
+
+    #[test]
+    fn rewind_returns_a_reader_to_its_mark() {
+        let data = [7u8; 64];
+        let mut r = VlqReader::new(&data).with_activated_script_version(3);
+        r.track_val_bindings();
+        r.bind_val(1);
+        r.record_group_element([2; 33]);
+        r.get_u8().unwrap();
+        let mark = r.mark();
+
+        r.get_bytes(20).unwrap();
+        r.set_position_limit(Some(40));
+        r.set_nesting_depth_base(3);
+        r.record_group_element([3; 33]);
+        r.mark_unresolved_method_checkpoint(1, 2);
+        r.enter_level();
+        r.set_leaked_levels(2);
+        r.set_ergo_tree_version(Some(1));
+        r.set_constant_pool_len(Some(4));
+        r.bind_val(9);
+        r.set_embeddable_activated_version(Some(2));
+        r.set_trusted(true);
+        r.set_activated_script_version(None);
+        r.set_strict_method_resolution();
+        r.note_degraded_tree();
+
+        r.rewind(mark);
+        assert_eq!(r.position(), 1);
+        assert_eq!(r.position_limit(), None);
+        assert_eq!(r.nesting_depth_base(), 0);
+        assert_eq!(r.group_elements(), &[[2; 33]]);
+        assert!(r.unresolved_method_checkpoint().is_none());
+        assert_eq!(r.scala_level(), 0);
+        assert_eq!(r.leaked_levels(), 0);
+        assert_eq!(r.ergo_tree_version(), None);
+        assert_eq!(r.constant_pool_len(), None);
+        assert!(r.is_val_bound(1) && !r.is_val_bound(9));
+        assert_eq!(r.embeddable_activated_version(), None);
+        assert!(!r.is_trusted());
+        assert_eq!(r.activated_script_version(), Some(3));
+        assert!(!r.strict_method_resolution());
+        assert_eq!(r.degraded_trees(), 0);
     }
 }

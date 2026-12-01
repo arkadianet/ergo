@@ -4,7 +4,6 @@
 use ergo_primitives::reader::{ReadError, VlqReader};
 use ergo_primitives::writer::VlqWriter;
 
-use crate::ergo_tree::{read_ergo_tree, ErgoTree};
 use crate::error::WriteError;
 use crate::register::read_registers;
 use crate::token::{Token, TokenId};
@@ -105,35 +104,11 @@ pub fn read_ergo_box_candidate_indexed(
     let box_limit = r.position_limit();
     r.set_position_limit(Some(r.position() + super::MAX_BOX_SIZE));
     let value = r.get_u64()?;
-    let tree_start = r.position();
-    let ergo_tree = read_ergo_tree(r)?;
-    // Box-script ACCEPTANCE gates, skipped only when the reader is decoding a
-    // TRUSTED, already-validated source (`VlqReader::trusted`) — the node's own
-    // persisted block sections and indexer rows (#326): re-running consensus
-    // acceptance while re-reading data the node already accepted and persisted
-    // is wrong and makes such a block unreadable. The structural `read_ergo_tree`
-    // parse above still runs, so `ergo_tree_bytes` — and every identifier derived
-    // from them — is identical either way. Untrusted block / transaction bytes
-    // keep the reader untrusted, so the consensus path runs every gate; the
-    // tree-version gate is keyed to the activated script version the reader is
-    // scoped to (#327, `check_tree_version_supported`): mainnet block 545,684
-    // tx[1] output[0] holds the size-delimited `cd07021a8e6f59fd4a` (header
-    // version 5), accepted at a height whose activated version was below
-    // `VersionContext.JitActivationVersion`, where Scala's
-    // `require(ergoTreeVersion <= activatedVersion)` is inert.
-    if !r.is_trusted() {
-        crate::ergo_tree::check_tree_version_supported(
-            &ergo_tree,
-            crate::ergo_tree::reader_activated_script_version(r),
-        )?;
-        crate::ergo_tree::check_header_size_bit(&ergo_tree)?;
-        crate::ergo_tree::check_resolvable_methods(&ergo_tree)?;
-        crate::ergo_tree::check_sigma_prop_root(&ergo_tree)?;
-    }
-    let tree_end = r.position();
-    let ergo_tree_bytes: std::sync::Arc<[u8]> = r.data_slice(tree_start, tree_end).into();
+    // The parse, the acceptance gates of an untrusted reader and the
+    // canonical bytes; see `script::read_box_script`.
+    let script = super::script::read_box_script(r)?;
 
-    let candidate = read_box_tail(r, value, ergo_tree, ergo_tree_bytes, token_id_table)?;
+    let candidate = read_box_tail(r, value, script, token_id_table)?;
     r.set_position_limit(box_limit);
     Ok(candidate)
 }
@@ -142,8 +117,7 @@ pub fn read_ergo_box_candidate_indexed(
 fn read_box_tail(
     r: &mut VlqReader,
     value: u64,
-    ergo_tree: ErgoTree,
-    ergo_tree_bytes: std::sync::Arc<[u8]>,
+    script: super::script::BoxScript,
     token_id_table: &[TokenId],
 ) -> Result<ErgoBoxCandidate, ReadError> {
     let creation_height = r.get_u32_exact()?;
@@ -181,12 +155,11 @@ fn read_box_tail(
     )
     .map_err(|e| ReadError::InvalidData(format!("register re-serialize: {e}")))?;
     let register_bytes = rw.result();
-    let canonical_tree_bytes = super::canonical_tree_bytes(&ergo_tree, &ergo_tree_bytes);
     Ok(ErgoBoxCandidate {
         value,
-        ergo_tree: std::sync::Arc::new(ergo_tree),
-        ergo_tree_bytes,
-        canonical_tree_bytes,
+        ergo_tree: script.tree,
+        ergo_tree_bytes: script.bytes,
+        canonical_tree_bytes: script.canonical_bytes,
         creation_height,
         tokens,
         additional_registers: std::sync::Arc::new(additional_registers),
@@ -200,6 +173,7 @@ fn read_box_tail(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ergo_tree::ErgoTree;
     use crate::opcode::Expr;
     use crate::register::AdditionalRegisters;
     use crate::sigma_type::SigmaType;

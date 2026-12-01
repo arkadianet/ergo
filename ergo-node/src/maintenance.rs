@@ -224,7 +224,19 @@ pub fn run(command: &crate::config::Command) -> Result<String> {
             from,
             to,
             check_reemission_rules,
+            script_sharing,
         } => {
+            use ergo_ser::ergo_box::ScriptSharing;
+            let script_sharing = match script_sharing.as_str() {
+                "on" => ScriptSharing::On,
+                "off" => ScriptSharing::Off,
+                "verify" => ScriptSharing::Verify,
+                other => {
+                    return Err(fail(format!(
+                        "--script-sharing takes on, off or verify, not {other:?}"
+                    )))
+                }
+            };
             let report = crate::revalidate::revalidate(
                 &crate::revalidate::RevalidationRequest {
                     data_dir,
@@ -232,10 +244,15 @@ pub fn run(command: &crate::config::Command) -> Result<String> {
                     from: *from,
                     to: *to,
                     check_reemission_rules: *check_reemission_rules,
+                    script_sharing,
                 },
                 &std::sync::atomic::AtomicBool::new(false),
             )?;
-            if report.failed_blocks > 0 {
+            let sharing_differs = report
+                .script_sharing
+                .as_ref()
+                .is_some_and(|check| check.differences > 0);
+            if report.failed_blocks > 0 || sharing_differs {
                 return Err(fail(serde_json::to_string_pretty(&report)?));
             }
             serde_json::to_value(report)?
