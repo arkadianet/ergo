@@ -542,6 +542,150 @@ fn min_fee_floor_blocks_staging() {
     );
 }
 
+/// Scala v6.0.8 `MinDeclinedTxCost`: a peer's budget is charged at least
+/// 200,000 per declined transaction, so a peer can have at most 50 declined
+/// per block (10,000,000 budget); the shared pool keeps measured costs.
+#[test]
+fn declined_peer_transactions_are_charged_the_decline_floor() {
+    let mut mp = mempool();
+    let utxo = FakeUtxo::with(&[0x50]);
+    let tip = TestTip::new();
+    let low = mp.config().min_relay_fee_nano_erg - 1;
+    let v = PoolAwareProbe::new().plan(2, low, &[0x50], &[0xBB]);
+    let now = Instant::now();
+    let peer: crate::types::PeerId = "10.0.0.1:9030".parse().unwrap();
+    let other: crate::types::PeerId = "10.0.0.2:9030".parse().unwrap();
+
+    let (o, _) = mp.process(
+        &tx_bytes(2),
+        TxSource::Peer(peer),
+        now,
+        &tip.view(&utxo),
+        &v,
+    );
+    assert!(matches!(
+        o,
+        AdmissionOutcome::Rejected {
+            reason: RejectReason::BelowMinFee
+        }
+    ));
+    assert_eq!(
+        mp.budgets.peer_consumed(&peer),
+        crate::budget::MIN_DECLINED_TX_COST
+    );
+    assert_eq!(
+        mp.budgets.remote_consumed(),
+        0,
+        "shared pool keeps measured cost"
+    );
+
+    let per_peer = mp.config().per_peer_cost_budget / crate::budget::MIN_DECLINED_TX_COST;
+    for _ in 1..per_peer {
+        let (o, _) = mp.process(
+            &tx_bytes(2),
+            TxSource::Peer(peer),
+            now,
+            &tip.view(&utxo),
+            &v,
+        );
+        assert!(matches!(
+            o,
+            AdmissionOutcome::Rejected {
+                reason: RejectReason::BelowMinFee
+            }
+        ));
+    }
+    assert!(mp.peer_budget_spent(peer));
+    let (o, _) = mp.process(
+        &tx_bytes(2),
+        TxSource::Peer(peer),
+        now,
+        &tip.view(&utxo),
+        &v,
+    );
+    assert!(matches!(
+        o,
+        AdmissionOutcome::Rejected {
+            reason: RejectReason::PeerBudgetExhausted
+        }
+    ));
+    assert!(
+        !mp.peer_budget_spent(other),
+        "other peers keep their budget"
+    );
+
+    // Local submissions are not charged the floor.
+    let before = mp.budgets.global_consumed();
+    mp.process(&tx_bytes(2), TxSource::Api, now, &tip.view(&utxo), &v);
+    assert_eq!(mp.budgets.global_consumed(), before);
+}
+
+/// A staged orphan whose parent arrives while its source peer's budget is
+/// spent stays staged and is admitted once the budget has room again (budgets
+/// reset every block), instead of being dropped.
+#[test]
+fn budget_refused_orphan_stays_staged_and_is_retried_after_reset() {
+    let mut mp = mempool();
+    let utxo = FakeUtxo::with(&[0x50]);
+    let tip = TestTip::new();
+    let low = mp.config().min_relay_fee_nano_erg - 1;
+    let v = PoolAwareProbe::new()
+        .plan(1, 5_000_000, &[0x50], &[0xAA]) // parent
+        .plan(2, 5_000_000, &[0xAA], &[0xBB]) // child
+        .plan(3, low, &[0x50], &[0xCC]); // declined
+    let now = Instant::now();
+    let peer: crate::types::PeerId = "10.0.0.1:9030".parse().unwrap();
+
+    let (o, _) = mp.process(
+        &tx_bytes(2),
+        TxSource::Peer(peer),
+        now,
+        &tip.view(&utxo),
+        &v,
+    );
+    assert!(matches!(
+        o,
+        AdmissionOutcome::Rejected {
+            reason: RejectReason::UnresolvedInput
+        }
+    ));
+    assert_eq!(mp.staging_len(), 1, "child staged as an orphan");
+    for _ in 0..60 {
+        if mp.peer_budget_spent(peer) {
+            break;
+        }
+        mp.process(
+            &tx_bytes(3),
+            TxSource::Peer(peer),
+            now,
+            &tip.view(&utxo),
+            &v,
+        );
+    }
+    assert!(mp.peer_budget_spent(peer));
+
+    // The parent arrives; the child's admission meets the spent budget.
+    let (o, _) = mp.process(&tx_bytes(1), TxSource::Api, now, &tip.view(&utxo), &v);
+    assert!(matches!(o, AdmissionOutcome::Admitted { .. }));
+    assert!(!mp.contains(&d(2)));
+    assert_eq!(mp.staging_len(), 1, "budget-refused child kept staged");
+    assert!(mp.budget_deferred.contains(&d(2)));
+
+    // No retry while the budget is still spent.
+    mp.tick_revalidation(now, &tip.view(&utxo), &v);
+    assert!(!mp.contains(&d(2)));
+    assert_eq!(mp.staging_len(), 1);
+
+    // A block resets the budgets; the next tick admits the child.
+    mp.budgets.reset();
+    let actions = mp.tick_revalidation(now, &tip.view(&utxo), &v);
+    assert!(mp.contains(&d(2)), "child admitted after the reset");
+    assert_eq!(mp.staging_len(), 0);
+    assert!(mp.budget_deferred.is_empty());
+    assert!(broadcasts(&actions).contains(&d(2)), "child announced");
+    mp.pool().check_invariants();
+}
+
 // ----- block-advance pruning -----
 
 #[test]

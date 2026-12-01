@@ -3857,3 +3857,107 @@ fn on_inv_skips_sections_of_unknown_blocks_and_duplicate_ids() {
         assert!(coord.on_inv(p, &inv, &chain, now).is_empty());
     }
 }
+
+/// SyncInfo V2 = the 46 newest best-chain headers, then the headers 64, 128,
+/// 256 and 512 below the best header, so a peer finds a fork point up to
+/// 512 deep (Scala's full form reaches the same depth with 0/16/128/512).
+mod v2_sync_deep_headers {
+    use super::*;
+
+    /// A best chain of `tip` headers whose bytes are their height.
+    struct LinearChain {
+        tip: u32,
+    }
+
+    fn id(height: u32) -> [u8; 32] {
+        let mut id = [0u8; 32];
+        id[..4].copy_from_slice(&height.to_be_bytes());
+        id
+    }
+
+    fn bytes(height: u32) -> Vec<u8> {
+        height.to_be_bytes().to_vec()
+    }
+
+    impl ChainView for LinearChain {
+        fn best_header_id(&self) -> [u8; 32] {
+            id(self.tip)
+        }
+        fn best_header_height(&self) -> u32 {
+            self.tip
+        }
+        fn best_full_block_height(&self) -> u32 {
+            self.tip
+        }
+        fn is_on_best_chain(&self, _header_id: &[u8; 32]) -> bool {
+            true
+        }
+        fn has_header(&self, _header_id: &[u8; 32]) -> bool {
+            true
+        }
+        fn has_block_section(&self, _modifier_id: &[u8; 32]) -> bool {
+            false
+        }
+        fn is_invalid(&self, _header_id: &[u8; 32]) -> bool {
+            false
+        }
+        fn recent_header_ids(&self, count: usize) -> Vec<[u8; 32]> {
+            (0..count as u32)
+                .take_while(|depth| *depth < self.tip)
+                .map(|depth| id(self.tip - depth))
+                .collect()
+        }
+        fn recent_header_bytes(&self, count: usize) -> Vec<Vec<u8>> {
+            (0..count as u32)
+                .take_while(|depth| *depth < self.tip)
+                .map(|depth| bytes(self.tip - depth))
+                .collect()
+        }
+        fn header_bytes(&self, header_id: &[u8; 32]) -> Option<Vec<u8>> {
+            Some(header_id[..4].to_vec())
+        }
+        fn header_id_at_height(&self, height: u32) -> ergo_state::chain::HeightLookup {
+            if height >= 1 && height <= self.tip {
+                ergo_state::chain::HeightLookup::Dense(id(height))
+            } else {
+                ergo_state::chain::HeightLookup::AboveTip
+            }
+        }
+        fn header_height_for(&self, header_id: &[u8; 32]) -> Option<u32> {
+            Some(u32::from_be_bytes(header_id[..4].try_into().unwrap()))
+        }
+        fn best_header_score(&self) -> Vec<u8> {
+            vec![1]
+        }
+        fn header_score_for(&self, _header_id: &[u8; 32]) -> Option<Vec<u8>> {
+            None
+        }
+    }
+
+    fn sent_heights(tip: u32) -> Vec<u32> {
+        let payload = build_sync_info_payload(SyncVersion::V2, &LinearChain { tip }).unwrap();
+        let SyncInfo::V2 { headers } = message::deserialize_sync_info(&payload).unwrap() else {
+            panic!("expected V2");
+        };
+        headers
+            .iter()
+            .map(|h| u32::from_be_bytes(h[..4].try_into().unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn long_chain_carries_the_recent_window_then_the_deep_headers() {
+        let heights = sent_heights(10_000);
+        assert_eq!(heights.len(), 50, "MaxHeadersAllowed");
+        let recent: Vec<u32> = (0..46).map(|depth| 10_000 - depth).collect();
+        assert_eq!(&heights[..46], recent.as_slice());
+        assert_eq!(&heights[46..], [9_936, 9_872, 9_744, 9_488]);
+    }
+
+    #[test]
+    fn deep_headers_stop_where_the_chain_ends() {
+        assert_eq!(&sent_heights(300)[46..], [236, 172, 44]);
+        assert_eq!(sent_heights(64).len(), 46, "height 0 is not a header");
+        assert_eq!(sent_heights(30).len(), 30);
+    }
+}

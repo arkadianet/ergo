@@ -876,6 +876,38 @@ pub(crate) fn find_continuation_header(
     }
 }
 
+/// Depths below our best header of the best-chain headers that SyncInfo V2
+/// carries after its consecutive recent window. A peer answers from the
+/// first header it shares (Scala `ErgoHistoryReader.continuationIdsV2`,
+/// `commonPoint`), so a window alone leaves a node on a deeper fork with no
+/// continuation. Scala's full form carries depths 0, 16, 128 and 512
+/// (`FullV2SyncOffsets`); with these the deepest fork found is the same.
+/// <https://github.com/ergoplatform/ergo/blob/v6.0.8/src/main/scala/org/ergoplatform/nodeView/history/ErgoHistoryReader.scala#L408-L420>
+const V2_SYNC_DEEP_OFFSETS: [u32; 4] = [64, 128, 256, 512];
+
+/// Consecutive newest headers in SyncInfo V2: `ErgoSyncInfo.MaxHeadersAllowed`
+/// (50) less the deep headers.
+pub const V2_SYNC_RECENT_HEADERS: usize = 50 - V2_SYNC_DEEP_OFFSETS.len();
+
+/// Append our best-chain headers 64, 128, 256 and 512 below the best header
+/// to a SyncInfo V2 header list (newest first). Stops at the first depth the
+/// chain does not reach or whose header is not stored.
+pub fn append_deep_sync_headers(chain: &dyn ChainView, headers: &mut Vec<Vec<u8>>) {
+    let tip = chain.best_header_height();
+    for depth in V2_SYNC_DEEP_OFFSETS {
+        let Some(height) = tip.checked_sub(depth).filter(|height| *height >= 1) else {
+            break;
+        };
+        let ergo_state::chain::HeightLookup::Dense(id) = chain.header_id_at_height(height) else {
+            break;
+        };
+        let Some(bytes) = chain.header_bytes(&id) else {
+            break;
+        };
+        headers.push(bytes);
+    }
+}
+
 /// Build a SyncInfo payload appropriate for the peer's sync version.
 /// Uses ChainView to get actual recent headers from our best chain.
 pub fn build_sync_info_payload(
@@ -884,7 +916,8 @@ pub fn build_sync_info_payload(
 ) -> Result<Vec<u8>, message::MessageError> {
     match version {
         SyncVersion::V2 => {
-            let headers = chain.recent_header_bytes(50); // MaxHeadersAllowed = 50
+            let mut headers = chain.recent_header_bytes(V2_SYNC_RECENT_HEADERS);
+            append_deep_sync_headers(chain, &mut headers);
             message::serialize_sync_info(&SyncInfo::V2 { headers })
         }
         SyncVersion::V1 => {

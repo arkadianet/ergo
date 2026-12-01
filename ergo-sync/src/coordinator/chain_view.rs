@@ -104,6 +104,10 @@ impl ChainView for ergo_state::store::StateStore {
             .unwrap_or(ergo_state::chain::HeightLookup::AboveTip)
     }
 
+    fn header_bytes(&self, header_id: &[u8; 32]) -> Option<Vec<u8>> {
+        self.get_header(header_id).ok().flatten()
+    }
+
     fn header_height_for(&self, header_id: &[u8; 32]) -> Option<u32> {
         self.get_header_meta(header_id)
             .ok()
@@ -221,6 +225,11 @@ impl ChainView for ergo_state::DigestStateStore {
             .unwrap_or(ergo_state::chain::HeightLookup::AboveTip)
     }
 
+    fn header_bytes(&self, header_id: &[u8; 32]) -> Option<Vec<u8>> {
+        use ergo_state::HeaderSectionStore;
+        self.get_header(header_id).ok().flatten()
+    }
+
     fn header_height_for(&self, header_id: &[u8; 32]) -> Option<u32> {
         use ergo_state::HeaderSectionStore;
         self.get_header_meta(header_id)
@@ -323,6 +332,13 @@ impl ChainView for ergo_state::StateBackendKind {
         match self {
             ergo_state::StateBackendKind::Utxo(s) => s.header_id_at_height(height),
             ergo_state::StateBackendKind::Digest(d) => d.header_id_at_height(height),
+        }
+    }
+
+    fn header_bytes(&self, header_id: &[u8; 32]) -> Option<Vec<u8>> {
+        match self {
+            ergo_state::StateBackendKind::Utxo(s) => s.header_bytes(header_id),
+            ergo_state::StateBackendKind::Digest(d) => d.header_bytes(header_id),
         }
     }
 

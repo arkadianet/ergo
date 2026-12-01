@@ -929,6 +929,19 @@ pub fn decode_scala_full_block(b: &ScalaFullBlock) -> Result<DecodedFullBlock, D
             ),
         ));
     }
+    // The section's version marker is written from `blockVersion` and is not
+    // committed by the section id; Scala v6.0.8 admits a transactions section
+    // only with its header's version (`Header.isCorrespondingModifier`).
+    let header_version = header_bytes.first().copied();
+    if header_version != Some(b.block_transactions.block_version) {
+        return Err((
+            DESERIALIZE,
+            format!(
+                "blockTransactions.blockVersion {} does not match header version {:?}",
+                b.block_transactions.block_version, header_version
+            ),
+        ));
+    }
     if !eq_ci_hex(&b.extension.header_id, &header_id_hex) {
         return Err((
             DESERIALIZE,

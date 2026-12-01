@@ -125,6 +125,28 @@ pub fn read_block_transactions_with_version(
     Ok((block_transactions, block_version))
 }
 
+/// Block version a section's wire marker carries: `marker - 10_000_000`
+/// truncated to a byte (Scala `(verOrCount - MaxTransactionsInBlock).toByte`)
+/// when the first count exceeds `MAX_TRANSACTIONS_IN_BLOCK`, otherwise one.
+/// <https://github.com/ergoplatform/ergo/blob/v6.0.7/ergo-core/src/main/scala/org/ergoplatform/modifiers/history/BlockTransactions.scala#L176-L183>
+fn wire_block_version(ver_or_count: u32) -> u8 {
+    if ver_or_count > MAX_TRANSACTIONS_IN_BLOCK {
+        (ver_or_count - MAX_TRANSACTIONS_IN_BLOCK) as u8
+    } else {
+        1
+    }
+}
+
+/// Read only a block-transactions section's header id and the block version
+/// its wire marker carries, without parsing its transactions. Same marker rule
+/// as [`read_block_transactions_with_version`].
+pub fn read_block_transactions_preamble(bytes: &[u8]) -> Result<(ModifierId, u8), ReadError> {
+    let mut r = VlqReader::new(bytes);
+    let header_id = ModifierId::from_bytes(r.get_array::<32>()?);
+    let ver_or_count = r.get_u32_exact()?;
+    Ok((header_id, wire_block_version(ver_or_count)))
+}
+
 /// Re-read a block-transactions section the node itself already accepted and
 /// persisted.
 ///
@@ -196,10 +218,7 @@ fn read_block_transactions_inner(
                 "BlockTransactions v2 count {post_marker_count} > cap {MAX_TRANSACTIONS_IN_BLOCK}"
             )));
         }
-        (
-            (ver_or_count - MAX_TRANSACTIONS_IN_BLOCK) as u8,
-            post_marker_count as usize,
-        )
+        (wire_block_version(ver_or_count), post_marker_count as usize)
     } else {
         (1, ver_or_count as usize)
     };
@@ -241,6 +260,20 @@ fn read_block_transactions_inner(
     } else {
         None
     };
+    // An earlier block's transactions parse in the ambient context, which on the
+    // network and store paths is Scala's default `VersionContext`: activated 1,
+    // ErgoTree version 1. A reader with no context of its own takes that default
+    // for the section, so registers and context extensions meet the same type
+    // and data checks as the reference (no function types, the V5 embeddable
+    // table) and are re-encoded under the same version.
+    // https://github.com/ergoplatform/ergo/blob/v6.0.7/ergo-core/src/main/scala/org/ergoplatform/modifiers/history/BlockTransactions.scala#L184-L202
+    let ambient_default = previous_activated.is_none()
+        && r.activated_script_version().is_none()
+        && r.ergo_tree_version().is_none();
+    if ambient_default {
+        r.set_activated_script_version(Some(DEFAULT_ACTIVATED_SCRIPT_VERSION));
+        r.set_ergo_tree_version(Some(DEFAULT_ACTIVATED_SCRIPT_VERSION));
+    }
 
     // Discard any points read before the first transaction (header_id/count
     // carry none, but a reused reader could) so each per-tx Vec holds only that
@@ -266,6 +299,10 @@ fn read_block_transactions_inner(
     })();
     if let Some(previous) = previous_activated {
         r.set_activated_script_version(previous);
+    }
+    if ambient_default {
+        r.set_activated_script_version(None);
+        r.set_ergo_tree_version(None);
     }
     parsed?;
     Ok((
@@ -527,6 +564,49 @@ mod tests {
         }
     }
 
+    /// The preamble reader reports the same version as the full reader for
+    /// every marker shape, including the byte-truncated ones a relaying peer
+    /// can substitute without changing the section id (JVM-checked on
+    /// ergo-core 6.0.7: +260 reads as 4, +256 as 0, +128 and +384 as -128).
+    #[test]
+    fn preamble_version_matches_the_full_reader() {
+        let bt = BlockTransactions {
+            header_id: ModifierId::from_bytes([0x33; 32]),
+            transactions: vec![make_tx(0x01)],
+        };
+        let mut w = VlqWriter::new();
+        write_block_transactions_with_version(&mut w, &bt, 4).unwrap();
+        let honest = w.result();
+        let cases: [(Option<u32>, u8); 9] = [
+            (None, 1),
+            (Some(1), 1),
+            (Some(2), 2),
+            (Some(4), 4),
+            (Some(5), 5),
+            (Some(260), 4),
+            (Some(256), 0),
+            (Some(128), 0x80),
+            (Some(384), 0x80),
+        ];
+        for (delta, expected) in cases {
+            let mut w = VlqWriter::new();
+            w.put_bytes(&honest[..32]);
+            if let Some(delta) = delta {
+                w.put_u32(MAX_TRANSACTIONS_IN_BLOCK + delta);
+            }
+            w.put_u32(1);
+            // Skip the honest section's 4-byte marker and its 1-byte count.
+            w.put_bytes(&honest[37..]);
+            let bytes = w.result();
+            let (header_id, version) = read_block_transactions_preamble(&bytes).unwrap();
+            assert_eq!(header_id, bt.header_id, "{delta:?}");
+            assert_eq!(version, expected, "{delta:?}");
+            let (_, full) = read_block_transactions_with_version(&mut VlqReader::new(&bytes))
+                .unwrap_or_else(|error| panic!("{delta:?}: {error:?}"));
+            assert_eq!(full, version, "{delta:?}");
+        }
+    }
+
     // ----- error paths -----
 
     #[test]
@@ -657,6 +737,55 @@ mod tests {
             let mut r = VlqReader::new(&bytes).with_activated_script_version(1);
             let _ = read_block_transactions(&mut r);
             assert_eq!(r.activated_script_version(), Some(1));
+        }
+    }
+
+    /// SANTA `BlockTransactions.function_type_versions`: one transaction whose
+    /// output R4, or whose input's context extension, is the empty
+    /// `Coll[Int => Int]` (`0c 70 01 04 04 00 00`), in a version-4 section.
+    const REGISTER_FUNC_V4: &str = "6810028537e9a4d4d522bff80cf08fafb47b9b59ab80a43ac2ffd99901f38d3384ade204010100a19de1b5fa998df5a48630a611180690abad5270c33f23a79baba2f8840d710000000001c0843d0008d30100010c700104040000";
+    const EXTENSION_FUNC_V4: &str = "6810028537e9a4d4d522bff80cf08fafb47b9b59ab80a43ac2ffd99901f38d3384ade204010100a19de1b5fa998df5a48630a611180690abad5270c33f23a79baba2f8840d710001000c700104040000000001c0843d0008d3010000";
+
+    /// A section below block version 4 parses in the ambient context, which a
+    /// reader with none takes as Scala's default (activated 1, ErgoTree 1). A
+    /// function type in a register or a context extension is unknown there and
+    /// the section is rejected; a version-4 section reads it under (3, 3). A
+    /// caller's own context is kept, and a reader without one is left without
+    /// one. Verdicts from ergo-core 6.0.7's `BlockTransactionsSerializer`.
+    #[test]
+    fn sections_below_version_4_read_registers_and_extensions_in_the_default_context() {
+        for (place, v4_hex) in [
+            ("register", REGISTER_FUNC_V4),
+            ("extension", EXTENSION_FUNC_V4),
+        ] {
+            let v4 = hex::decode(v4_hex).unwrap();
+            let mut r = VlqReader::new(&v4);
+            let bt = read_block_transactions(&mut r)
+                .unwrap_or_else(|e| panic!("{place}: v4 section: {e}"));
+            let mut w = VlqWriter::new();
+            write_block_transactions_with_version(&mut w, &bt, 4).unwrap();
+            assert_eq!(w.result(), v4, "{place}: v4 round trip");
+
+            // The same section with marker 3 (MAX_TRANSACTIONS_IN_BLOCK + 3).
+            let mut v3 = v4.clone();
+            v3[32] = 0x83;
+            let mut r = VlqReader::new(&v3);
+            let err = read_block_transactions(&mut r).expect_err("v3 section under (1, 1)");
+            assert!(
+                format!("{err}").contains("SFunc type requires"),
+                "{place}: {err}"
+            );
+            assert_eq!(
+                r.activated_script_version(),
+                None,
+                "{place}: scope restored"
+            );
+            assert_eq!(r.ergo_tree_version(), None, "{place}: scope restored");
+
+            let mut r = VlqReader::new(&v3).with_activated_script_version(3);
+            read_block_transactions(&mut r)
+                .unwrap_or_else(|e| panic!("{place}: v3 section under the caller's (3, 3): {e}"));
+            assert_eq!(r.activated_script_version(), Some(3));
         }
     }
 
