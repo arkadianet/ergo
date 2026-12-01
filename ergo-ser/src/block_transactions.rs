@@ -241,6 +241,20 @@ fn read_block_transactions_inner(
     } else {
         None
     };
+    // An earlier block's transactions parse in the ambient context, which on the
+    // network and store paths is Scala's default `VersionContext`: activated 1,
+    // ErgoTree version 1. A reader with no context of its own takes that default
+    // for the section, so registers and context extensions meet the same type
+    // and data checks as the reference (no function types, the V5 embeddable
+    // table) and are re-encoded under the same version.
+    // https://github.com/ergoplatform/ergo/blob/v6.0.7/ergo-core/src/main/scala/org/ergoplatform/modifiers/history/BlockTransactions.scala#L184-L202
+    let ambient_default = previous_activated.is_none()
+        && r.activated_script_version().is_none()
+        && r.ergo_tree_version().is_none();
+    if ambient_default {
+        r.set_activated_script_version(Some(DEFAULT_ACTIVATED_SCRIPT_VERSION));
+        r.set_ergo_tree_version(Some(DEFAULT_ACTIVATED_SCRIPT_VERSION));
+    }
 
     // Discard any points read before the first transaction (header_id/count
     // carry none, but a reused reader could) so each per-tx Vec holds only that
@@ -266,6 +280,10 @@ fn read_block_transactions_inner(
     })();
     if let Some(previous) = previous_activated {
         r.set_activated_script_version(previous);
+    }
+    if ambient_default {
+        r.set_activated_script_version(None);
+        r.set_ergo_tree_version(None);
     }
     parsed?;
     Ok((
@@ -657,6 +675,55 @@ mod tests {
             let mut r = VlqReader::new(&bytes).with_activated_script_version(1);
             let _ = read_block_transactions(&mut r);
             assert_eq!(r.activated_script_version(), Some(1));
+        }
+    }
+
+    /// SANTA `BlockTransactions.function_type_versions`: one transaction whose
+    /// output R4, or whose input's context extension, is the empty
+    /// `Coll[Int => Int]` (`0c 70 01 04 04 00 00`), in a version-4 section.
+    const REGISTER_FUNC_V4: &str = "6810028537e9a4d4d522bff80cf08fafb47b9b59ab80a43ac2ffd99901f38d3384ade204010100a19de1b5fa998df5a48630a611180690abad5270c33f23a79baba2f8840d710000000001c0843d0008d30100010c700104040000";
+    const EXTENSION_FUNC_V4: &str = "6810028537e9a4d4d522bff80cf08fafb47b9b59ab80a43ac2ffd99901f38d3384ade204010100a19de1b5fa998df5a48630a611180690abad5270c33f23a79baba2f8840d710001000c700104040000000001c0843d0008d3010000";
+
+    /// A section below block version 4 parses in the ambient context, which a
+    /// reader with none takes as Scala's default (activated 1, ErgoTree 1). A
+    /// function type in a register or a context extension is unknown there and
+    /// the section is rejected; a version-4 section reads it under (3, 3). A
+    /// caller's own context is kept, and a reader without one is left without
+    /// one. Verdicts from ergo-core 6.0.7's `BlockTransactionsSerializer`.
+    #[test]
+    fn sections_below_version_4_read_registers_and_extensions_in_the_default_context() {
+        for (place, v4_hex) in [
+            ("register", REGISTER_FUNC_V4),
+            ("extension", EXTENSION_FUNC_V4),
+        ] {
+            let v4 = hex::decode(v4_hex).unwrap();
+            let mut r = VlqReader::new(&v4);
+            let bt = read_block_transactions(&mut r)
+                .unwrap_or_else(|e| panic!("{place}: v4 section: {e}"));
+            let mut w = VlqWriter::new();
+            write_block_transactions_with_version(&mut w, &bt, 4).unwrap();
+            assert_eq!(w.result(), v4, "{place}: v4 round trip");
+
+            // The same section with marker 3 (MAX_TRANSACTIONS_IN_BLOCK + 3).
+            let mut v3 = v4.clone();
+            v3[32] = 0x83;
+            let mut r = VlqReader::new(&v3);
+            let err = read_block_transactions(&mut r).expect_err("v3 section under (1, 1)");
+            assert!(
+                format!("{err}").contains("SFunc type requires"),
+                "{place}: {err}"
+            );
+            assert_eq!(
+                r.activated_script_version(),
+                None,
+                "{place}: scope restored"
+            );
+            assert_eq!(r.ergo_tree_version(), None, "{place}: scope restored");
+
+            let mut r = VlqReader::new(&v3).with_activated_script_version(3);
+            read_block_transactions(&mut r)
+                .unwrap_or_else(|e| panic!("{place}: v3 section under the caller's (3, 3): {e}"));
+            assert_eq!(r.activated_script_version(), Some(3));
         }
     }
 
