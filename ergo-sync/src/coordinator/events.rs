@@ -889,9 +889,9 @@ const V2_SYNC_DEEP_OFFSETS: [u32; 4] = [64, 128, 256, 512];
 /// (50) less the deep headers.
 pub const V2_SYNC_RECENT_HEADERS: usize = 50 - V2_SYNC_DEEP_OFFSETS.len();
 
-/// Append our best-chain headers at [`V2_SYNC_DEEP_OFFSETS`] below the best
-/// header to a SyncInfo V2 header list (newest first). Stops at the first
-/// depth the chain does not reach or whose header is not stored.
+/// Append our best-chain headers 64, 128, 256 and 512 below the best header
+/// to a SyncInfo V2 header list (newest first). Stops at the first depth the
+/// chain does not reach or whose header is not stored.
 pub fn append_deep_sync_headers(chain: &dyn ChainView, headers: &mut Vec<Vec<u8>>) {
     let tip = chain.best_header_height();
     for depth in V2_SYNC_DEEP_OFFSETS {
