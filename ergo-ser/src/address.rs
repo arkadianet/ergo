@@ -20,6 +20,9 @@
 //! - [`ErgoAddressEncoder.scala`](https://github.com/ergoplatform/ergo/blob/master/ergo-core/src/main/scala/org/ergoplatform/ErgoAddressEncoder.scala)
 //! - [`P2PKAddress` / `Pay2SAddress`](https://github.com/ergoplatform/sigma-rust/blob/develop/ergotree-ir/src/chain/address.rs)
 
+use std::hash::{BuildHasher, RandomState};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+
 use ergo_primitives::digest::blake2b256;
 use ergo_primitives::group_element::GroupElement;
 
@@ -97,13 +100,95 @@ fn encode_p2pk(network: NetworkPrefix, pubkey: &GroupElement) -> String {
 /// owns that. Useful for re-encoding already-validated tree bytes without a
 /// re-parse, and for tests that need a P2S address over a deliberately
 /// malformed script.
+///
+/// Base58 takes time quadratic in the length of its input, and a few hundred
+/// scripts account for nearly every box, so the addresses of the scripts
+/// encoded most recently are kept (`EncodedScripts`).
 pub fn encode_p2s(network: NetworkPrefix, ergo_tree_bytes: &[u8]) -> String {
+    if ergo_tree_bytes.len() < KEPT_SCRIPT_MIN_BYTES {
+        return encode_p2s_bytes(network, ergo_tree_bytes);
+    }
+    let encoded = EncodedScripts::shared();
+    if let Some(address) = encoded.get(network, ergo_tree_bytes) {
+        return address;
+    }
+    let address = encode_p2s_bytes(network, ergo_tree_bytes);
+    encoded.put(network, ergo_tree_bytes, &address);
+    address
+}
+
+/// The P2S address of `ergo_tree_bytes`, computed.
+fn encode_p2s_bytes(network: NetworkPrefix, ergo_tree_bytes: &[u8]) -> String {
     let header = network.as_byte() | TYPE_P2S;
     let mut buf = Vec::with_capacity(1 + ergo_tree_bytes.len() + CHECKSUM_LEN);
     buf.push(header);
     buf.extend_from_slice(ergo_tree_bytes);
     append_checksum(&mut buf);
     bs58::encode(&buf).into_string()
+}
+
+/// Scripts shorter than this encode in well under a microsecond and are not
+/// kept.
+const KEPT_SCRIPT_MIN_BYTES: usize = 48;
+
+/// Slots in [`EncodedScripts`]. A script is at most 4 KiB and its address
+/// about 1.4 times that, so the table holds about 5 MiB at the very most and
+/// a few hundred KiB with the scripts in common use.
+const KEPT_SCRIPTS: usize = 512;
+
+/// P2S addresses [`encode_p2s`] computed, by network and script bytes.
+///
+/// A fixed table with one slot per hash value: an address takes the slot its
+/// script hashes to and replaces what was there, so the table never grows.
+struct EncodedScripts {
+    /// Keyed per process, so no peer can choose scripts that share a slot.
+    hasher: RandomState,
+    slots: Box<[Mutex<Option<EncodedScript>>]>,
+}
+
+struct EncodedScript {
+    network: NetworkPrefix,
+    script: Box<[u8]>,
+    address: Box<str>,
+}
+
+impl EncodedScripts {
+    fn new(slots: usize) -> Self {
+        Self {
+            hasher: RandomState::new(),
+            slots: (0..slots).map(|_| Mutex::new(None)).collect(),
+        }
+    }
+
+    fn shared() -> &'static Self {
+        static ENCODED: OnceLock<EncodedScripts> = OnceLock::new();
+        ENCODED.get_or_init(|| Self::new(KEPT_SCRIPTS))
+    }
+
+    fn slot(&self, network: NetworkPrefix, script: &[u8]) -> MutexGuard<'_, Option<EncodedScript>> {
+        let at = self.hasher.hash_one((network.as_byte(), script)) as usize % self.slots.len();
+        // A slot holds a whole entry or none, so one a panic left is usable.
+        self.slots[at]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn get(&self, network: NetworkPrefix, script: &[u8]) -> Option<String> {
+        match &*self.slot(network, script) {
+            Some(kept) if kept.network == network && *kept.script == *script => {
+                Some(kept.address.as_ref().to_owned())
+            }
+            _ => None,
+        }
+    }
+
+    fn put(&self, network: NetworkPrefix, script: &[u8], address: &str) {
+        *self.slot(network, script) = Some(EncodedScript {
+            network,
+            script: script.into(),
+            address: address.into(),
+        });
+    }
 }
 
 /// P2SH content length: 24 bytes = 192 bits, Scala `ErgoAddressEncoder.hash192`
@@ -750,5 +835,53 @@ mod tests {
             encode_p2sh(NetworkPrefix::Testnet, &prop),
             "qT5wgrLU3mrxjSQ8FLdaxK3TYcHcHsSLizxPe4S"
         );
+    }
+
+    // ----- kept P2S addresses -----
+
+    #[test]
+    fn a_kept_p2s_address_is_the_computed_one() {
+        for len in [
+            KEPT_SCRIPT_MIN_BYTES - 1,
+            KEPT_SCRIPT_MIN_BYTES,
+            105,
+            1024,
+            4096,
+        ] {
+            let script: Vec<u8> = (0..len).map(|i| (i * 31 + len) as u8).collect();
+            for network in [NetworkPrefix::Mainnet, NetworkPrefix::Testnet] {
+                let computed = encode_p2s_bytes(network, &script);
+                assert_eq!(encode_p2s(network, &script), computed);
+                // Now from the table, where the script is long enough.
+                assert_eq!(encode_p2s(network, &script), computed);
+            }
+        }
+    }
+
+    #[test]
+    fn one_script_has_an_address_per_network() {
+        let encoded = EncodedScripts::new(1);
+        let script = [7u8; 64];
+        encoded.put(NetworkPrefix::Mainnet, &script, "mainnet");
+        assert_eq!(
+            encoded.get(NetworkPrefix::Mainnet, &script).as_deref(),
+            Some("mainnet")
+        );
+        assert_eq!(encoded.get(NetworkPrefix::Testnet, &script), None);
+    }
+
+    #[test]
+    fn a_script_is_encoded_again_after_another_took_its_slot() {
+        let encoded = EncodedScripts::new(1);
+        let (first, second) = ([1u8; 64], [2u8; 64]);
+        encoded.put(NetworkPrefix::Mainnet, &first, "first");
+        encoded.put(NetworkPrefix::Mainnet, &second, "second");
+        assert_eq!(encoded.get(NetworkPrefix::Mainnet, &first), None);
+        assert_eq!(
+            encoded.get(NetworkPrefix::Mainnet, &second).as_deref(),
+            Some("second")
+        );
+        // A prefix of a kept script is another script.
+        assert_eq!(encoded.get(NetworkPrefix::Mainnet, &second[..63]), None);
     }
 }
