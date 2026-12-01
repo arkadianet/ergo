@@ -70,6 +70,61 @@ pub(crate) fn expr_has_deserialize(expr: &Expr) -> bool {
     }
 }
 
+/// Scala's `ErgoTree.hasDeserialize` for a tree read from bytes: the reader's
+/// `wasDeserialize` flag once the body is read (ErgoTreeSerializer.scala:155-166).
+/// Every `DeserializeContext` or `DeserializeRegister` node read meanwhile sets
+/// it (DeserializeContextSerializer.scala:22, DeserializeRegisterSerializer.scala:31).
+/// Besides the body's own nodes, that includes nodes read inside a box constant
+/// of the body: the box's registers are read on the same reader, and a box's
+/// script saves and restores the flag around its body only, after its
+/// constants are read, so nodes in the registers of a box constant in that
+/// script's constants count too.
+pub(crate) fn reads_deserialize_node(body: &Expr) -> bool {
+    expr_has_deserialize(body) || constants_read_deserialize_node(body)
+}
+
+fn constants_read_deserialize_node(expr: &Expr) -> bool {
+    ergo_ser::opcode::preorder(expr).any(|(_, e)| match e {
+        Expr::Const { val, .. } => value_reads_deserialize_node(val),
+        _ => false,
+    })
+}
+
+fn value_reads_deserialize_node(value: &SigmaValue) -> bool {
+    use ergo_ser::sigma_value::CollValue;
+    match value {
+        SigmaValue::OpaqueBoxBytes(bytes) | SigmaValue::CanonicalBoxBytes { bytes, .. } => {
+            box_reads_deserialize_node(bytes)
+        }
+        SigmaValue::Coll(CollValue::Values(items))
+        | SigmaValue::Tuple(items)
+        | SigmaValue::ConcreteCollection { items, .. } => {
+            items.iter().any(value_reads_deserialize_node)
+        }
+        SigmaValue::Opt(Some(inner)) => value_reads_deserialize_node(inner),
+        SigmaValue::Unevaluated(expr) => reads_deserialize_node(expr),
+        _ => false,
+    }
+}
+
+fn box_reads_deserialize_node(bytes: &[u8]) -> bool {
+    let mut reader = ergo_primitives::reader::VlqReader::new(bytes);
+    let Ok(parsed) = ergo_ser::ergo_box::read_ergo_box(&mut reader) else {
+        return false;
+    };
+    let candidate = &parsed.candidate;
+    candidate
+        .ergo_tree()
+        .constants
+        .iter()
+        .any(|(_, v)| value_reads_deserialize_node(v))
+        || candidate
+            .additional_registers()
+            .registers
+            .iter()
+            .any(|r| value_reads_deserialize_node(&r.value))
+}
+
 /// Structural rebuild replacing every `ConstPlaceholder { index }` with
 /// the corresponding inline `Expr::Const` from the segregated constant
 /// table. Out-of-range indexes are left as placeholders — they error at

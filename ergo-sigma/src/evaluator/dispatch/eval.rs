@@ -394,6 +394,13 @@ fn eval_op(
             if matches!((*type_id, *method_id), (12, 3) | (12, 15)) {
                 check_coll_result_rtype(crate::evaluator::static_types::op_type(node))?;
             }
+            // `map` builds its result at that element type, as MapCollection.
+            if (*type_id, *method_id) == (12, 3) {
+                if let Some(SigmaType::SColl(elem)) = crate::evaluator::static_types::op_type(node)
+                {
+                    opcodes::method_call::check_map_result_class(&elem, &v, cx.ctx)?;
+                }
+            }
             Ok(v)
         }
 
@@ -651,7 +658,13 @@ fn eval_op(
                         opcodes::binding::check_runtime_tuple_type(elem_type, &value)?;
                         vals.push(value);
                     }
-                    Ok(Value::CollGeneric(vals.into(), Box::new(elem_type.clone())))
+                    let coll = Value::CollGeneric(vals.into(), Box::new(elem_type.clone()));
+                    // `Colls.fromArray` at a pair type splits the pairs into a
+                    // column per side (CollsOverArrays.scala:226-231).
+                    if matches!(elem_type, SigmaType::STuple(sides) if sides.len() == 2) {
+                        opcodes::method_call::check_rebuilt_pairs(elem_type, &coll, ctx)?;
+                    }
+                    Ok(coll)
                 }
             })()
             .map(Value::into_generic_array)

@@ -374,7 +374,11 @@ fn parse_node_value(
                     }
                 }
             }
-            check_numeric_operands(first, &children[children.len() - 1..])?;
+            check_numeric_operands(
+                first,
+                &children[children.len() - 1..],
+                &types.raw_children[types.raw_children.len() - 1..],
+            )?;
             Payload::One(Box::new(a))
         }
 
@@ -404,7 +408,11 @@ fn parse_node_value(
                 }
             }
 
-            check_numeric_operands(first, &children[children.len() - 2..])?;
+            check_numeric_operands(
+                first,
+                &children[children.len() - 2..],
+                &types.raw_children[types.raw_children.len() - 2..],
+            )?;
             check_constructor_casts(first, &children[children.len() - 2..])?;
             Payload::Two(Box::new(a), Box::new(b))
         }
@@ -984,13 +992,17 @@ fn parse_node_value(
                      (Scala asNumType ClassCastException)"
                 )));
             }
-            // The input's type is checked only when this parser could infer it
-            // precisely. Scala always has the parsed value's `tpe`; we may not
+            // The input's type is checked only when this parser has a type
+            // for it. Scala always has the parsed value's `tpe`; we may not
             // (a placeholder resolved later, an opaque subtree), and rejecting
             // on an unknown type would refuse scripts the reference accepts —
             // the more dangerous direction. So an indeterminate input is left
             // alone, which stays at worst as permissive as before.
-            if let Some(Some(input_tpe)) = children.last() {
+            let input_judged = match (children.last(), types.raw_children.last()) {
+                (Some(precise), Some(raw)) => judged_type(precise, raw),
+                _ => None,
+            };
+            if let Some(input_tpe) = input_judged {
                 if !input_tpe.is_numeric() {
                     return Err(ReadError::HardReject(format!(
                         "numeric cast input type must be numeric, got {input_tpe:?} \
@@ -1152,13 +1164,24 @@ fn apply_upcast(
 /// `require` is an `IllegalArgumentException`, which `deserializeErgoTree`
 /// rethrows as a `SerializerException`: a hard reject, also in a sized tree.
 ///
-/// Only an operand whose type is known precisely is judged; an unknown type
-/// could be Scala's `NoType`, which passes.
-fn check_numeric_operands(opcode: u8, operands: &[Option<SigmaType>]) -> Result<(), ReadError> {
+/// Only an operand whose type is known is judged; an unknown type could be
+/// Scala's `NoType`, which passes. A type the typer withholds as imprecise is
+/// still known ([`judged_type`]): Scala keeps a declared `Any` or a type
+/// variable as the node's `tpe` (`getVar[Any]`, an unresolved `Box.getReg`'s
+/// `T`), and neither is numeric or `NoType`.
+fn check_numeric_operands(
+    opcode: u8,
+    operands: &[Option<SigmaType>],
+    raw: &[Option<SigmaType>],
+) -> Result<(), ReadError> {
     if !matches!(opcode, 0xF0..=0xF3 | 0xF5..=0xF8) {
         return Ok(());
     }
-    for tpe in operands.iter().flatten() {
+    for tpe in operands
+        .iter()
+        .zip(raw)
+        .filter_map(|(t, r)| judged_type(t, r))
+    {
         if !tpe.is_numeric() {
             return Err(ReadError::HardReject(format!(
                 "operand of opcode {opcode:#04x} must be numeric, got {tpe:?} \
@@ -1167,6 +1190,17 @@ fn check_numeric_operands(opcode: u8, operands: &[Option<SigmaType>]) -> Result<
         }
     }
     Ok(())
+}
+
+/// The type an operand is judged at: its precise type, or else the type the
+/// typer withheld as imprecise. A declared `Any`, a type variable, or a tuple,
+/// collection, option or function type is neither numeric nor `NoType`,
+/// whatever it holds.
+fn judged_type<'a>(
+    precise: &'a Option<SigmaType>,
+    raw: &'a Option<SigmaType>,
+) -> Option<&'a SigmaType> {
+    precise.as_ref().or(raw.as_ref())
 }
 
 /// Nodes whose type is a strict `val` computed from an operand cast it when
@@ -1358,6 +1392,18 @@ mod tests {
     /// 00d193f004020402              Negation(Int)           ACCEPT
     /// 00d193f2040204020402          BitOr(Int, Int)         ACCEPT
     /// ```
+    ///
+    /// Operands whose declared type the typer withholds (sigma-state 6.0.7,
+    /// `deserializeErgoTree`; each REJECT is `requirement failed: invalid type`):
+    ///
+    /// ```text
+    /// 00d193f0e4e30004e4e30004                  Negation(getVar[Int](0).get)       ACCEPT
+    /// 00d193f0e4e300670154e4e300670154          Negation(getVar[T](0).get)         REJECT
+    /// 00d193f0e4e3003c67015461e4e3003c67015461  Negation(getVar[(T, Any)](0).get)  REJECT
+    /// 00d193f0e4e3000c61e4e3000c61              Negation(getVar[Coll[Any]](0).get) REJECT
+    /// 00d193f0e4e30061e4e30061                  Negation(getVar[Any](0).get)       REJECT
+    /// 00d193f1e4c6a70461e4c6a70461              BitInversion(SELF.R4[Any].get)     REJECT
+    /// ```
     #[test]
     fn bit_and_negation_operands_must_be_numeric() {
         for (body, accept) in [
@@ -1367,6 +1413,12 @@ mod tests {
             ("d193f604020402f60402040204", true),
             ("d193f004020402", true),
             ("d193f2040204020402", true),
+            ("d193f0e4e30004e4e30004", true),
+            ("d193f0e4e300670154e4e300670154", false),
+            ("d193f0e4e3003c67015461e4e3003c67015461", false),
+            ("d193f0e4e3000c61e4e3000c61", false),
+            ("d193f0e4e30061e4e30061", false),
+            ("d193f1e4c6a70461e4c6a70461", false),
         ] {
             let bytes = hex::decode(body).unwrap();
             let mut r = VlqReader::new(&bytes);

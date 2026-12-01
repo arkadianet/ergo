@@ -525,6 +525,21 @@ pub(crate) fn values_to_collection(
 /// Unlike values_to_collection, this doesn't have a predetermined kind —
 /// it infers from the first element. When empty, derives the output type from
 /// the mapper body using structural type inference on the IR.
+/// Whether `tpe` is known exactly: no `Any` and no type variable in it.
+pub(crate) fn is_exact_type(tpe: &SigmaType) -> bool {
+    match tpe {
+        SigmaType::SAny | SigmaType::STypeVar(_) => false,
+        SigmaType::SColl(t) | SigmaType::SOption(t) => is_exact_type(t),
+        SigmaType::STuple(ts) => ts.iter().all(is_exact_type),
+        SigmaType::SFunc {
+            t_dom,
+            t_range,
+            tpe_params,
+        } => tpe_params.is_empty() && t_dom.iter().all(is_exact_type) && is_exact_type(t_range),
+        _ => true,
+    }
+}
+
 pub(crate) fn infer_collection(
     items: Vec<Value>,
     mapper_body: &Expr,
@@ -532,7 +547,12 @@ pub(crate) fn infer_collection(
     constants: &[(SigmaType, SigmaValue)],
 ) -> Result<Value, EvalError> {
     if items.is_empty() {
-        let inferred = infer_expr_type(mapper_body, param_bindings, constants);
+        // The reference builds the result at the mapper's declared result
+        // type (`MapCollection.tpe`, transformers.scala:43), recorded for the
+        // body when it is exact.
+        let inferred = crate::evaluator::static_types::node_type(mapper_body)
+            .filter(is_exact_type)
+            .or_else(|| infer_expr_type(mapper_body, param_bindings, constants));
         let kind = inferred.as_ref().and_then(sigma_type_to_coll_kind);
         return match kind {
             Some(CollKind::Byte) => Ok(Value::CollBytes(vec![].into())),

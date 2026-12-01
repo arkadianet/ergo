@@ -677,3 +677,46 @@ fn methodcall_global_serialize_box_value_and_cost() {
     assert_eq!(v, Value::CollBytes(bytes.into()));
     assert_eq!(acc.total().value(), 73);
 }
+
+/// SANTA `Global.serialize_shared_nested_bounded` (G, 32768x32768) as a script:
+/// `sigmaProp(Global.serialize(v).size > 0)`, with `v` 32,768 references to one 32 KiB array, built by doubling. The
+/// written bytes become `Colls.fromArray`, which refuses more than 100,000 items, so the call can only fail. The write
+/// stops at the put that crosses that length (about 100 KiB written) instead of running on until the cost limit stops
+/// it (about 10 MiB at this limit, more under a block's remaining budget).
+#[test]
+fn serialize_stops_at_the_put_that_crosses_the_array_length() {
+    // b: 1 KiB, doubled five times to 32 KiB; v = Coll(b), doubled fifteen times.
+    let mut body = String::from("d816d6010e8008");
+    body.push_str(&"01".repeat(1024));
+    body.push_str(
+        "d602b372017201d603b372027202d604b372037203d605b372047204d606b372057205d60783010e7206d608b372077207\
+         d609b372087208d60ab372097209d60bb3720a720ad60cb3720b720bd60db3720c720cd60eb3720d720dd60fb3720e720e\
+         d610b3720f720fd611b372107210d612b372117211d613b372127212d614b372137213d615b372147214d616b372157215",
+    );
+    // sigmaProp(serialize(v).size > 0)
+    body.push_str("d191b1dc6a03dd0172160400");
+    let body = hex::decode(body).unwrap();
+    let mut w = ergo_primitives::writer::VlqWriter::new();
+    w.put_u8(0x0b); // version 3, sized
+    w.put_u32(body.len() as u32);
+    w.put_bytes(&body);
+    let bytes = w.result();
+    let mut reader =
+        ergo_primitives::reader::VlqReader::new(&bytes).with_activated_script_version(3);
+    let tree = ergo_ser::ergo_tree::read_ergo_tree(&mut reader).unwrap();
+    let cx = ReductionContext::minimal(1_000_000, 0);
+    let mut cost = CostAccumulator::new(ergo_primitives::cost::JitCost::from_jit(10_000_000));
+    let result = eval_expr(
+        &tree.body,
+        &cx,
+        &tree.constants,
+        &mut Env::new(),
+        &mut 0,
+        &mut cost,
+        &mut None,
+    );
+    assert!(
+        matches!(&result, Err(EvalError::RuntimeException(m)) if m.contains("100000-item")),
+        "{result:?}"
+    );
+}

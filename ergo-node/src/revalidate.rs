@@ -11,6 +11,7 @@
 //! The state root of each block is not recomputed: that needs the state tree
 //! as it stood at that height, which a synced node no longer has.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -38,6 +39,10 @@ const MAX_REPORTED_FAILURES: usize = 100;
 /// the index.
 struct BoxesBefore<'a> {
     index: &'a IndexerStore,
+    /// The network's genesis boxes. The index holds only boxes a transaction
+    /// created, as the reference's does, so a spend of a genesis box (the
+    /// foundation box at mainnet height 3,850) reads it from here.
+    genesis: &'a HashMap<[u8; 32], ErgoBox>,
     height: i32,
     /// Set when a lookup fails or finds nothing, so a block that then fails
     /// is reported as one the index could not supply, not as invalid.
@@ -61,6 +66,9 @@ impl UtxoView for BoxesBefore<'_> {
                 self.height,
             )
             .then_some(indexed.box_data),
+            Ok(None) if self.genesis.contains_key(box_id.as_bytes()) => {
+                self.genesis.get(box_id.as_bytes()).cloned()
+            }
             Ok(None) | Err(_) => {
                 self.unresolved.store(true, Ordering::Relaxed);
                 None
@@ -160,6 +168,13 @@ pub fn revalidate(
         request.check_reemission_rules,
     );
     let param_rows = reader.voted_params_history()?;
+    let genesis = crate::genesis::genesis_boxes_for(request.network)
+        .into_iter()
+        .map(|(id, bytes)| {
+            ergo_ser::ergo_box::read_ergo_box(&mut ergo_primitives::reader::VlqReader::new(&bytes))
+                .map(|parsed| (id, parsed))
+        })
+        .collect::<std::result::Result<HashMap<_, _>, _>>()?;
 
     let blocks = AtomicU64::new(0);
     let transactions = AtomicU64::new(0);
@@ -181,6 +196,7 @@ pub fn revalidate(
                 let unresolved = AtomicBool::new(false);
                 let boxes = BoxesBefore {
                     index: &index,
+                    genesis: &genesis,
                     height: height as i32,
                     unresolved: &unresolved,
                 };
@@ -249,6 +265,24 @@ mod tests {
     use super::*;
 
     // ----- happy path -----
+
+    #[test]
+    fn the_genesis_boxes_read_back_under_their_ids() {
+        for network in [
+            ergo_chain_spec::Network::Mainnet,
+            ergo_chain_spec::Network::Testnet,
+        ] {
+            let boxes = crate::genesis::genesis_boxes_for(network);
+            assert_eq!(boxes.len(), 3);
+            for (id, bytes) in boxes {
+                let parsed = ergo_ser::ergo_box::read_ergo_box(
+                    &mut ergo_primitives::reader::VlqReader::new(&bytes),
+                )
+                .unwrap();
+                assert_eq!(parsed.box_id().unwrap().as_bytes(), &id);
+            }
+        }
+    }
 
     #[test]
     fn a_box_is_spendable_after_its_block_until_the_block_that_spends_it() {

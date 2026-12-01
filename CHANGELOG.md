@@ -25,6 +25,18 @@ infrastructure.
 - **A path no route serves answers `404` with a JSON error body** (`{"error":404,"reason":"not-found","detail":"The requested resource/endpoint could not be found."}`) instead of an empty body, so a client can tell an endpoint the node does not have from one that found nothing.
 - **`ergo-walletd` signing: an input or data input found in no source is `400 bad_request`** naming the input and box, instead of `500 internal`. A chain tip that moves while the boxes are read is `409 stale_chain_tip`, which a client can retry.
 
+### Fixed
+
+- **Script evaluation: operand and collection types.**
+  - Arithmetic, order comparisons and negation run at the node's static type, which is the left operand's (widened below tree version 3), and each value must be of that class. When both operands' static types are known, the cost is charged before the class check.
+  - `Append` reads both operands as collections before it charges, so a pair or any other value that is not a collection at run time fails instead of returning the second operand.
+  - Collections are built at their declared item type: an empty `map` result has the mapper's item type, a `map` result keeps the mapper's declared item type, and a collection literal of pairs splits into one column per side. Collections of `Global` values can be appended to and updated.
+  - Pairs that `map` leaves in one array keep the pair type its mapper declares, and `filter`, `slice`, `append`, `reverse`, `patch`, `updated`, `updateMany` and `map` rebuild them at that type.
+- **Script evaluation: `Global.serialize` holds at most about 100,000 written bytes.** Its result becomes a collection, which holds at most 100,000 items, so the writer now stops at the put that takes its output past that length instead of writing on until the cost limit stops it. The outcome is the same failure; only the memory held on the way to it changes.
+- **Script reading: numeric operands typed by a type variable.** `Negation`, `BitInversion`, the bitwise operations and the numeric casts over an operand whose type is an unresolved type variable (a register read without a type argument, for example) are refused when the tree is read.
+- **Script cost: deserialize nodes inside box constants.** A tree whose box constants hold deserialize nodes in their registers is charged the per-byte substitution cost.
+- **`ergo-node revalidate` checks the block that spends a genesis box.** The extra index holds only boxes a transaction created, so the first spend of the foundation box (mainnet height 3,850) was reported as not checked. Genesis boxes are now read from the network's genesis set.
+
 ## [0.14.0] - 2026-11-30
 
 Two additions (`ergo-node revalidate`, wallet quote signing), script-evaluation and wire-format fixes, wallet daemon sync and signing fixes, and dependency updates. It also carries everything listed under 0.13.1, which was prepared but never tagged. Every stored mainnet block from 1 to 1,927,190 validates under this binary (`ergo-node revalidate --check-reemission-rules`). Upgrading changes no data: stop the node and `ergo-walletd`, replace the binaries and start them again.

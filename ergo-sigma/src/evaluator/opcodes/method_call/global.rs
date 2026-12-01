@@ -439,6 +439,7 @@ fn serialize_runtime_value(
                 got: items.len().to_string(),
             })?;
             writer.put_u16(len);
+            check_written_length(writer)?;
             for item in items {
                 if let Some(tpe) = crate::evaluator::helpers::value_to_sigma_type(item) {
                     if !crate::evaluator::helpers::sigma_type_compatible(elem_type, &tpe) {
@@ -458,6 +459,7 @@ fn serialize_runtime_value(
             )?;
             add_method_cost(cx.cost, 1)?;
             writer.put_u8(u8::from(value.is_some()));
+            check_written_length(writer)?;
             if let Some(value) = value {
                 serialize_runtime_value(value, writer, cx)?;
             }
@@ -480,7 +482,20 @@ fn serialize_leaf_value(
     ergo_ser::sigma_value::write_value(writer, &tpe, &sv).map_err(|e| EvalError::TypeError {
         expected: "serializable value for SGlobal.serialize",
         got: format!("{e:?}"),
-    })
+    })?;
+    check_written_length(writer)
+}
+
+/// The written bytes become `Colls.fromArray(w.toBytes)`, and a collection
+/// holds at most `MaxArrayLength` items, so once the writer holds more bytes
+/// than that the call can only fail: at that array check, or at the cost limit
+/// on a later put. The same check as at the end, made at each put, so the
+/// writer holds at most about that many bytes instead of as many as the cost
+/// limit allows.
+// https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/methods.scala#L1968-L1984
+// https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/core/shared/src/main/scala/sigma/data/CollsOverArrays.scala#L11-L14
+fn check_written_length(writer: &ergo_primitives::writer::VlqWriter) -> Result<(), EvalError> {
+    crate::evaluator::helpers::check_array_length(writer.len())
 }
 
 fn static_class_mismatch(tpe: &SigmaType, value: &Value) -> EvalError {
@@ -537,6 +552,7 @@ fn serialize_by_static_type(
                 got: items.len().to_string(),
             })?;
             writer.put_u16(len);
+            check_written_length(writer)?;
             for item in &items {
                 serialize_by_static_type(item, elem, writer, cx)?;
             }
@@ -563,6 +579,7 @@ fn serialize_by_static_type(
             };
             add_method_cost(cx.cost, 1)?;
             writer.put_u8(u8::from(opt.is_some()));
+            check_written_length(writer)?;
             match opt {
                 Some(inner) => serialize_by_static_type(inner, elem, writer, cx),
                 None => Ok(()),

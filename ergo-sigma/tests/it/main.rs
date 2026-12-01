@@ -16,6 +16,7 @@ mod schnorr_mainnet;
 mod shared_sigma_growth;
 mod sigma_composition;
 mod spending_proof_mainnet;
+mod static_type_numeric_ops;
 mod traced_untraced_parity;
 mod treasury_contract_mainnet;
 mod tuple_register_eval_divergence;

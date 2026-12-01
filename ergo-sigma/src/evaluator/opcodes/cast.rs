@@ -6,6 +6,8 @@
 use ergo_ser::opcode::Expr;
 use ergo_ser::sigma_type::SigmaType;
 
+use ergo_primitives::cost::CostAccumulator;
+
 use super::super::cost::add_method_cost;
 use super::super::eval_ctx::EvalCtx;
 use super::super::types::{EvalError, Value};
@@ -115,6 +117,122 @@ pub(in crate::evaluator) fn check_numeric_operand_class(
     }
 }
 
+/// The recorded static type of `expr` when it is numeric.
+fn numeric_static_type(expr: &Expr) -> Option<SigmaType> {
+    match crate::evaluator::static_types::node_type(expr) {
+        Some(
+            t @ (SigmaType::SByte
+            | SigmaType::SShort
+            | SigmaType::SInt
+            | SigmaType::SLong
+            | SigmaType::SBigInt
+            | SigmaType::SUnsignedBigInt),
+        ) => Some(t),
+        _ => None,
+    }
+}
+
+/// The numeric class of a value.
+fn numeric_class(value: &Value) -> Option<SigmaType> {
+    match value {
+        Value::Byte(_) => Some(SigmaType::SByte),
+        Value::Short(_) => Some(SigmaType::SShort),
+        Value::Int(_) => Some(SigmaType::SInt),
+        Value::Long(_) => Some(SigmaType::SLong),
+        Value::BigInt(_) => Some(SigmaType::SBigInt),
+        Value::UnsignedBigInt(_) => Some(SigmaType::SUnsignedBigInt),
+        _ => None,
+    }
+}
+
+fn numeric_rank(t: &SigmaType) -> u8 {
+    match t {
+        SigmaType::SByte => 1,
+        SigmaType::SShort => 2,
+        SigmaType::SInt => 3,
+        SigmaType::SLong => 4,
+        SigmaType::SBigInt => 5,
+        _ => 6,
+    }
+}
+
+fn require_class(value: &Value, tpe: &SigmaType) -> Result<(), EvalError> {
+    if numeric_class(value).as_ref() == Some(tpe) {
+        Ok(())
+    } else {
+        Err(EvalError::TypeError {
+            expected: "numeric value of the operation's static type",
+            got: format!("{tpe:?} over {value:?}"),
+        })
+    }
+}
+
+/// The operand of `Negation`. The reference negates with the implementation
+/// of the operand's static type (`ArithOp.impls(input.tpe.typeCode)`,
+/// trees.scala:885-889), which casts the value to that class. No reader
+/// upcast applies to a unary node, so this holds at every tree version.
+pub(in crate::evaluator) fn check_negation_operand(
+    operand: &Expr,
+    value: &Value,
+    v3_tree: bool,
+) -> Result<(), EvalError> {
+    match numeric_static_type(operand) {
+        Some(tpe) => require_class(value, &tpe),
+        None => check_numeric_operand_class(operand, value, v3_tree),
+    }
+}
+
+/// Operands of an arithmetic operation (`Minus` .. `Max`) or an order
+/// comparison (`LT` .. `GE`).
+///
+/// The reference evaluates both with the implementation of the node's static
+/// type, which is the left operand's (`ArithOp.tpe = left.tpe`,
+/// `Relation.opImpl = ArithOp.impls(left.tpe.typeCode)`, trees.scala:707,
+/// :1077), and that implementation casts both values to its class. Below
+/// tree v3 the reader first upcasts the operand of narrower static type to
+/// the wider one (SigmaBuilder.scala:674-684, :750-763). Our reader inserts
+/// that `Upcast` whenever it knows both types; an operand it could not type
+/// then is upcast here, charging the node's cost. Without both static types
+/// the run-time rule of [`apply_pre_v3_auto_upcast`] applies.
+///
+/// `charge` adds the operation's own cost, given whether its type is
+/// `BigInt`. The reference charges it before the implementation runs
+/// (trees.scala:733-737, :1095), so it lands before the class check.
+pub(in crate::evaluator) fn numeric_operation_operands(
+    left: &Expr,
+    right: &Expr,
+    l: Value,
+    r: Value,
+    cx: &mut EvalCtx<'_>,
+    charge: impl FnOnce(&mut CostAccumulator, bool) -> Result<(), EvalError>,
+) -> Result<(Value, Value), EvalError> {
+    let (Some(sl), Some(sr)) = (numeric_static_type(left), numeric_static_type(right)) else {
+        let (l, r) = apply_pre_v3_auto_upcast(left, right, l, r, cx)?;
+        charge(cx.cost, matches!(l, Value::BigInt(_)))?;
+        return Ok((l, r));
+    };
+    let v3 = cx.ctx.is_v3_ergo_tree();
+    let op_type = if !v3 && numeric_rank(&sr) > numeric_rank(&sl) {
+        sr.clone()
+    } else {
+        sl.clone()
+    };
+    let mut upcast = |value: Value, static_type: &SigmaType| {
+        if !v3 && *static_type != op_type {
+            add_method_cost(cx.cost, numeric_cast_cost(&op_type))?;
+            upcast_value(value, &op_type, v3)
+        } else {
+            Ok(value)
+        }
+    };
+    let l = upcast(l, &sl)?;
+    let r = upcast(r, &sr)?;
+    charge(cx.cost, op_type == SigmaType::SBigInt)?;
+    require_class(&l, &op_type)?;
+    require_class(&r, &op_type)?;
+    Ok((l, r))
+}
+
 pub(in crate::evaluator) fn apply_pre_v3_auto_upcast(
     left: &Expr,
     right: &Expr,
@@ -202,6 +320,12 @@ pub(in crate::evaluator) fn eval_upcast(
 ) -> Result<Value, EvalError> {
     add_method_cost(cx.cost, numeric_cast_cost(tpe))?;
     let val = cx.eval_expr(input)?;
+    upcast_value(val, tpe, cx.ctx.is_v3_ergo_tree())
+}
+
+/// `tpe.upcast(v)` (SType.scala:419-531): a value of the target's class or a
+/// narrower one widens; any other value fails.
+fn upcast_value(val: Value, tpe: &SigmaType, v3_tree: bool) -> Result<Value, EvalError> {
     match (val, tpe) {
         // Byte → {Byte, Short, Int, Long, BigInt}
         (Value::Byte(n), SigmaType::SByte) => Ok(Value::Byte(n)),
@@ -222,7 +346,7 @@ pub(in crate::evaluator) fn eval_upcast(
         (Value::Long(n), SigmaType::SLong) => Ok(Value::Long(n)),
         (Value::Long(n), SigmaType::SBigInt) => Ok(Value::BigInt(n.into())),
         // SType.scala:512: VersionContext.current.isV3OrLaterErgoTreeVersion.
-        (Value::BigInt(n), SigmaType::SBigInt) if cx.ctx.is_v3_ergo_tree() => Ok(Value::BigInt(n)),
+        (Value::BigInt(n), SigmaType::SBigInt) if v3_tree => Ok(Value::BigInt(n)),
         // {Byte, Short, Int, Long} → UnsignedBigInt (v6): a negative source
         // rejects (unsigned cannot represent it).
         (Value::Byte(n), SigmaType::SUnsignedBigInt) => to_unsigned_bigint(n.into()),
