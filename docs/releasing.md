@@ -14,6 +14,12 @@ use loopback, peer enrichment is disabled, and temporary credentials/state are
 removed afterward. Linux glibc, Linux musl, macOS and Windows run this check on
 their native runners. A smoke timeout fails the build and prevents upload.
 
+The same build and smoke check runs without publishing on pull requests that
+change how the binaries are built (`.cargo/`, `ergo-node`'s manifest or
+allocator, the toolchain, `scripts/release.py`, the release workflows):
+`.github/workflows/release-build.yml`. Run it by hand after changing a build
+profile in the workspace `Cargo.toml`.
+
 Each `ergo-<target>.tar.gz` archive (`.zip` on Windows) contains the node, wallet CLI and wallet daemon
 at its root, `config/ergo-node.toml`, the commented example, a binary quickstart,
 operator docs, `deploy/` examples and licenses. Internal `release-info.json`
