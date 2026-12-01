@@ -131,7 +131,7 @@ pub fn read_ergo_box_candidate_indexed(
         crate::ergo_tree::check_sigma_prop_root(&ergo_tree)?;
     }
     let tree_end = r.position();
-    let ergo_tree_bytes = r.data_slice(tree_start, tree_end).to_vec();
+    let ergo_tree_bytes: std::sync::Arc<[u8]> = r.data_slice(tree_start, tree_end).into();
 
     let candidate = read_box_tail(r, value, ergo_tree, ergo_tree_bytes, token_id_table)?;
     r.set_position_limit(box_limit);
@@ -143,7 +143,7 @@ fn read_box_tail(
     r: &mut VlqReader,
     value: u64,
     ergo_tree: ErgoTree,
-    ergo_tree_bytes: Vec<u8>,
+    ergo_tree_bytes: std::sync::Arc<[u8]>,
     token_id_table: &[TokenId],
 ) -> Result<ErgoBoxCandidate, ReadError> {
     let creation_height = r.get_u32_exact()?;
@@ -184,13 +184,13 @@ fn read_box_tail(
     let canonical_tree_bytes = super::canonical_tree_bytes(&ergo_tree, &ergo_tree_bytes);
     Ok(ErgoBoxCandidate {
         value,
-        ergo_tree,
+        ergo_tree: std::sync::Arc::new(ergo_tree),
         ergo_tree_bytes,
         canonical_tree_bytes,
         creation_height,
         tokens,
-        additional_registers,
-        register_bytes,
+        additional_registers: std::sync::Arc::new(additional_registers),
+        register_bytes: register_bytes.into(),
         register_serialization_error: None,
         box_serialization_version: 1,
         received_box_identity: None,

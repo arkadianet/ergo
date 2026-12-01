@@ -11,6 +11,8 @@
 //! * `whole.rs` — whole-`ErgoBox` codec, `box_id` helpers, and the
 //!   vector-assisted `parse_ergo_box_bytes`.
 
+use std::sync::Arc;
+
 use ergo_primitives::digest::{blake2b256, Digest32, ModifierId};
 use ergo_primitives::reader::VlqReader;
 use ergo_primitives::writer::VlqWriter;
@@ -58,8 +60,13 @@ pub use whole::{
 pub struct ErgoBoxCandidate {
     /// Box value in nanoErg.
     pub value: u64,
-    ergo_tree: ErgoTree,
-    ergo_tree_bytes: Vec<u8>,
+    // The parsed tree, its bytes and the register block sit behind shared
+    // pointers: a candidate is copied several times while its block is
+    // validated (sealed outputs, the in-block overlay, resolved inputs), and
+    // these parts never change after construction except through
+    // `replace_additional_registers`, which installs new ones.
+    ergo_tree: Arc<ErgoTree>,
+    ergo_tree_bytes: Arc<[u8]>,
     /// The canonical re-serialization of `ergo_tree`, kept only when it differs
     /// from `ergo_tree_bytes`. See [`ErgoBoxCandidate::serialized_ergo_tree_bytes`].
     canonical_tree_bytes: Result<Option<Vec<u8>>, WriteError>,
@@ -70,8 +77,8 @@ pub struct ErgoBoxCandidate {
     /// Tokens carried by the box, in their on-wire order.
     pub tokens: Vec<Token>,
     /// Non-mandatory registers R4-R9 (densely packed from R4 upward).
-    additional_registers: AdditionalRegisters,
-    register_bytes: Vec<u8>,
+    additional_registers: Arc<AdditionalRegisters>,
+    register_bytes: Arc<[u8]>,
     // A parsed whole box can retain received bytes even when its registers
     // cannot be written. Cache the failure rather than rejecting read-only use.
     register_serialization_error: Option<WriteError>,
@@ -185,13 +192,13 @@ impl ErgoBoxCandidate {
         let register_bytes = rw.result();
         Ok(Self {
             value,
-            ergo_tree,
-            ergo_tree_bytes,
+            ergo_tree: Arc::new(ergo_tree),
+            ergo_tree_bytes: ergo_tree_bytes.into(),
             canonical_tree_bytes: Ok(None),
             creation_height,
             tokens,
-            additional_registers,
-            register_bytes,
+            additional_registers: Arc::new(additional_registers),
+            register_bytes: register_bytes.into(),
             register_serialization_error: None,
             box_serialization_version: 1,
             received_box_identity: None,
@@ -228,13 +235,13 @@ impl ErgoBoxCandidate {
     ) -> Self {
         Self {
             value,
-            ergo_tree,
-            ergo_tree_bytes,
+            ergo_tree: Arc::new(ergo_tree),
+            ergo_tree_bytes: ergo_tree_bytes.into(),
             canonical_tree_bytes: Ok(None),
             creation_height,
             tokens,
-            additional_registers,
-            register_bytes,
+            additional_registers: Arc::new(additional_registers),
+            register_bytes: register_bytes.into(),
             register_serialization_error: None,
             box_serialization_version: 3,
             received_box_identity: None,
@@ -323,13 +330,13 @@ impl ErgoBoxCandidate {
         let register_bytes = writer.result();
         Ok(Self {
             value,
-            ergo_tree,
-            ergo_tree_bytes,
+            ergo_tree: Arc::new(ergo_tree),
+            ergo_tree_bytes: ergo_tree_bytes.into(),
             canonical_tree_bytes,
             creation_height,
             tokens,
-            additional_registers,
-            register_bytes,
+            additional_registers: Arc::new(additional_registers),
+            register_bytes: register_bytes.into(),
             register_serialization_error: None,
             box_serialization_version: 3,
             received_box_identity: None,
@@ -366,7 +373,7 @@ impl ErgoBoxCandidate {
             .as_ref()
             .ok()
             .and_then(|bytes| bytes.as_deref())
-            .unwrap_or(&self.ergo_tree_bytes)
+            .unwrap_or(&self.ergo_tree_bytes[..])
     }
 
     /// The stored canonical tree cache, exactly as kept: `Ok(None)` when the
@@ -412,8 +419,8 @@ impl ErgoBoxCandidate {
                 "replacement registers do not round-trip through the box register codec".into(),
             ));
         }
-        self.additional_registers = registers;
-        self.register_bytes = bytes;
+        self.additional_registers = Arc::new(registers);
+        self.register_bytes = bytes.into();
         self.register_serialization_error = None;
         self.received_box_identity = None;
         Ok(())
