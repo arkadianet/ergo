@@ -27,6 +27,13 @@ infrastructure.
 
 ### Fixed
 
+- **Script evaluation: operand and collection types.**
+  - Arithmetic, order comparisons and negation run at the node's static type, which is the left operand's (widened below tree version 3), and each value must be of that class. The cost is charged before the class check.
+  - `Append` reads both operands as collections before it charges, so a pair or any other value that is not a collection at run time fails instead of returning the second operand.
+  - Collections are built at their declared item type: an empty `map` result has the mapper's item type, a `map` result keeps the mapper's declared item type, and a collection literal of pairs splits into one column per side. Collections of `Global` values can be appended to and updated.
+  - Pairs held in one array are rebuilt at the mapper's declared pair type by `filter`, `slice`, `append`, `reverse`, `patch`, `updated`, `updateMany` and `map`.
+- **Script reading: numeric operands typed by a type variable.** `Negation`, `BitInversion`, the bitwise operations and the numeric casts over an operand whose type is an unresolved type variable (a register read without a type argument, for example) are refused when the tree is read.
+- **Script cost: deserialize nodes inside box constants.** A tree whose box constants hold deserialize nodes in their registers is charged the per-byte substitution cost.
 - **`ergo-node revalidate` checks the block that spends a genesis box.** The extra index holds only boxes a transaction created, so the first spend of the foundation box (mainnet height 3,850) was reported as not checked. Genesis boxes are now read from the network's genesis set.
 
 ## [0.14.0] - 2026-11-30
