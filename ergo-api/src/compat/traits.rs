@@ -8,8 +8,8 @@
 
 use crate::compat::types::{
     ScalaBlacklistedPeers, ScalaBlockSection, ScalaBlockTransactions, ScalaFullBlock, ScalaHeader,
-    ScalaInfo, ScalaMerkleProof, ScalaOutput, ScalaPeer, ScalaPeersStatus, ScalaSyncInfoEntry,
-    ScalaTrackInfo, ScalaTransaction, ScalaUnconfirmedTransaction,
+    ScalaInfo, ScalaInput, ScalaMerkleProof, ScalaOutput, ScalaPeer, ScalaPeersStatus,
+    ScalaSyncInfoEntry, ScalaTrackInfo, ScalaTransaction, ScalaUnconfirmedTransaction,
 };
 use ergo_rest_json::types::{ScalaNipopowProof, ScalaPopowHeader};
 
@@ -620,6 +620,32 @@ pub trait NodeChainQuery: Send + Sync {
     /// reader uses the same input-side scoping.
     fn pool_txs_by_box_id(&self, _box_id: &[u8; 32]) -> Vec<ScalaUnconfirmedTransaction> {
         Vec::new()
+    }
+
+    /// `GET /transactions/unconfirmed/inputs/byBoxId/{boxId}` — the
+    /// pool input that spends `box_id`, paired with the spent box as
+    /// the committed UTXO set holds it. `None` when no pool tx spends
+    /// the box, or when the spent box is not a committed UTXO (a pool
+    /// tx spending another pool tx's output): Scala resolves the box
+    /// from its UTXO state only (`TransactionsApiRoute.scala:331-352`).
+    /// A store that cannot be read, or a record that cannot be decoded, is an
+    /// error, never `None`.
+    fn pool_input_by_box_id(
+        &self,
+        _box_id: &[u8; 32],
+    ) -> Result<Option<(ScalaInput, ScalaOutput)>, ChainReadError> {
+        Ok(None)
+    }
+
+    /// `GET /transactions/unconfirmed/outputs/byBoxId/{boxId}` — the
+    /// pool output whose id is `box_id`, whether or not another pool tx
+    /// spends it (`TransactionsApiRoute.scala:355-360`). A pool box that
+    /// cannot be encoded is an error, never `None`.
+    fn pool_output_by_box_id(
+        &self,
+        _box_id: &[u8; 32],
+    ) -> Result<Option<ScalaOutput>, ChainReadError> {
+        Ok(None)
     }
 
     /// `POST /transactions/unconfirmed/byTokenId` — pool txs that

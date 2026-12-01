@@ -1021,6 +1021,7 @@ fn router_with_mempool_and_security_and_inventory_and_wallet_moved(
     // and contain neither query strings nor user-supplied path values.
     // Unmatched requests use a fixed label.
     let router = assembled
+        .fallback(unknown_endpoint)
         .layer(from_fn(
             move |mut req: axum::extract::Request, next: axum::middleware::Next| {
                 // An extension installed further out (an embedder wrapping
@@ -1068,6 +1069,22 @@ fn router_with_mempool_and_security_and_inventory_and_wallet_moved(
                 ),
         );
     (router, inventory)
+}
+
+/// A path no route serves. The JSON body lets a caller tell an endpoint this
+/// node does not have from one that answered "not found" for a value. The
+/// reference node answers this case with 400 and the same detail
+/// (`ApiRejectionHandler.scala:35`); the status here stays 404.
+async fn unknown_endpoint() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(serde_json::json!({
+            "error": 404,
+            "reason": "not-found",
+            "detail": "The requested resource/endpoint could not be found."
+        })),
+    )
+        .into_response()
 }
 
 /// Public `410 wallet_moved` routes for the retired `/wallet/ui*` paths: the

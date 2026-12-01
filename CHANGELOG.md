@@ -16,6 +16,15 @@ infrastructure.
 
 ## [Unreleased]
 
+### Added
+
+- **`GET /transactions/unconfirmed/inputs/byBoxId/{boxId}` and `GET /transactions/unconfirmed/outputs/byBoxId/{boxId}`.** The first answers the pool input that spends a box, followed by the spent box's fields; the second answers the pool output with that id. A box the pool does not touch is `404` with the `not-found` error body, and an id that is not 64 hex characters is `400`. The input route resolves the spent box from the committed UTXO set, so a pool transaction that spends another pool transaction's output answers `404` there.
+
+### Changed
+
+- **A path no route serves answers `404` with a JSON error body** (`{"error":404,"reason":"not-found","detail":"The requested resource/endpoint could not be found."}`) instead of an empty body, so a client can tell an endpoint the node does not have from one that found nothing.
+- **`ergo-walletd` signing: an input or data input found in no source is `400 bad_request`** naming the input and box, instead of `500 internal`. A chain tip that moves while the boxes are read is `409 stale_chain_tip`, which a client can retry.
+
 ## [0.14.0] - 2026-11-30
 
 Two additions (`ergo-node revalidate`, wallet quote signing), script-evaluation and wire-format fixes, wallet daemon sync and signing fixes, and dependency updates. It also carries everything listed under 0.13.1, which was prepared but never tagged. Every stored mainnet block from 1 to 1,927,190 validates under this binary (`ergo-node revalidate --check-reemission-rules`). Upgrading changes no data: stop the node and `ergo-walletd`, replace the binaries and start them again.

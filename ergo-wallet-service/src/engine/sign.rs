@@ -362,6 +362,36 @@ pub(crate) fn build_prover(
     ))
 }
 
+/// Reads one box at the signing view's tip.
+type BoxLookup<'a> = dyn Fn(&[u8; 32]) -> Result<Option<ergo_ser::ergo_box::ErgoBox>, super::chain::ChainAccessError>
+    + 'a;
+
+/// The boxes a transaction spends or reads, in order. A box found nowhere
+/// (committed set, pool, or the boxes the caller supplied) is the caller's
+/// error, 400 naming the input. A tip that moved during the request is the
+/// typed `stale_chain_tip` (409, retry); any other read failure is internal.
+fn resolve_boxes<'a>(
+    kind: &str,
+    ids: impl Iterator<Item = &'a [u8; 32]>,
+    lookup: &BoxLookup<'_>,
+) -> Result<Vec<ergo_ser::ergo_box::ErgoBox>, WalletAdminError> {
+    ids.enumerate()
+        .map(|(idx, box_id)| match lookup(box_id) {
+            Ok(Some(found)) => Ok(found),
+            Ok(None) => Err(WalletAdminError::BadRequest(format!(
+                "{kind} {idx} box {} not found in UTXO set",
+                hex::encode(box_id)
+            ))),
+            Err(error @ super::chain::ChainAccessError::StaleTip { .. }) => {
+                Err(super::chain::map_chain_error(error))
+            }
+            Err(other) => Err(WalletAdminError::Internal(format!(
+                "snapshot UTXO read: {other}"
+            ))),
+        })
+        .collect()
+}
+
 /// Sign an `UnsignedTransaction` using the wallet prover, performing
 /// mandatory self-verify before returning the signed bytes.
 ///
@@ -380,47 +410,23 @@ pub(crate) fn sign_unsigned_tx(
     let params = snapshot.signing_params();
     let prover = build_prover(storage, store, params, externals)?;
 
-    let boxes_to_spend: Vec<ergo_ser::ergo_box::ErgoBox> = unsigned_tx
-        .inputs
-        .iter()
-        .enumerate()
-        .map(|(idx, ui)| {
-            let box_id = ui.box_id.as_bytes();
-            snapshot
-                .lookup_utxo(box_id)
-                .map_err(|error| {
-                    WalletAdminError::Internal(format!("snapshot UTXO read: {error}"))
-                })?
-                .ok_or_else(|| {
-                    WalletAdminError::Internal(format!(
-                        "input {} box {} not found in UTXO set",
-                        idx,
-                        hex::encode(box_id)
-                    ))
-                })
-        })
-        .collect::<Result<_, _>>()?;
-
-    let data_boxes: Vec<ergo_ser::ergo_box::ErgoBox> = unsigned_tx
-        .data_inputs
-        .iter()
-        .enumerate()
-        .map(|(idx, di)| {
-            let box_id = di.box_id.as_bytes();
-            snapshot
-                .lookup_utxo(box_id)
-                .map_err(|error| {
-                    WalletAdminError::Internal(format!("snapshot UTXO read: {error}"))
-                })?
-                .ok_or_else(|| {
-                    WalletAdminError::Internal(format!(
-                        "data input {} box {} not found in UTXO set",
-                        idx,
-                        hex::encode(box_id)
-                    ))
-                })
-        })
-        .collect::<Result<_, _>>()?;
+    let lookup = |box_id: &[u8; 32]| snapshot.lookup_utxo(box_id);
+    let boxes_to_spend = resolve_boxes(
+        "input",
+        unsigned_tx
+            .inputs
+            .iter()
+            .map(|input| input.box_id.as_bytes()),
+        &lookup,
+    )?;
+    let data_boxes = resolve_boxes(
+        "data input",
+        unsigned_tx
+            .data_inputs
+            .iter()
+            .map(|input| input.box_id.as_bytes()),
+        &lookup,
+    )?;
 
     let intended = super::chain::intended_signing_context(snapshot)?;
     let signed_tx = match intended.as_ref() {
@@ -629,6 +635,48 @@ mod tests {
             map_sign_error(W::TxBuild("reduce: boom".into())),
             WalletAdminError::Internal(_)
         ));
+    }
+
+    /// A box no source holds is the caller's error and names the input; a
+    /// tip that moves mid-request is the retryable `stale_chain_tip`.
+    #[test]
+    fn resolving_boxes_types_a_missing_box_and_a_moved_tip() {
+        use super::super::chain::ChainAccessError;
+        use crate::chain::CommittedTip;
+        let missing = |_: &[u8; 32]| Ok(None);
+        let error = resolve_boxes("data input", [[3u8; 32]].iter(), &missing).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "bad request: data input 0 box {} not found in UTXO set",
+                "03".repeat(32)
+            )
+        );
+        assert_eq!(
+            ergo_wallet_protocol::error::WalletErrorSurface::scala(&error).status,
+            400
+        );
+        assert_eq!(
+            ergo_wallet_protocol::error::WalletErrorSurface::native_v1(&error).status,
+            400
+        );
+
+        let moved = |_: &[u8; 32]| {
+            Err(ChainAccessError::StaleTip {
+                expected: CommittedTip::new(1, [0xaa; 32]),
+                actual: CommittedTip::new(2, [0xbb; 32]),
+            })
+        };
+        let error = resolve_boxes("input", [[3u8; 32]].iter(), &moved).unwrap_err();
+        assert!(
+            matches!(error, WalletAdminError::StaleChainTip(_)),
+            "{error}"
+        );
+
+        let broken = |_: &[u8; 32]| Err(ChainAccessError::State("disk".into()));
+        let error = resolve_boxes("input", [[3u8; 32]].iter(), &broken).unwrap_err();
+        assert!(matches!(error, WalletAdminError::Internal(_)), "{error}");
+        assert_eq!(error.to_string(), "internal: snapshot UTXO read: disk");
     }
 
     /// A durable private queue failure is a server error, never a broadcast.

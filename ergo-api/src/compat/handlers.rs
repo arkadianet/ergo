@@ -775,6 +775,77 @@ pub async fn pool_txs_by_box_id_handler(
     )
 }
 
+/// A box id path segment: 64 hex characters. Anything else is 400 with
+/// the reference node's message (`TransactionsApiRoute.scala:39-46`).
+fn parse_path_box_id(value: &str) -> Result<[u8; 32], Box<Response>> {
+    hex::decode(value)
+        .ok()
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        .ok_or_else(|| {
+            Box::new(bad_request(&format!(
+                "boxId {value} is invalid, it should be 64 chars long hex string"
+            )))
+        })
+}
+
+/// `GET /transactions/unconfirmed/inputs/byBoxId/{boxId}` — the pool input
+/// spending the box, its `boxId` and `spendingProof` followed by the spent
+/// box's fields. 404 when no pool transaction spends a committed box with
+/// that id; 500 when the store or a stored record cannot be read.
+pub async fn pool_input_by_box_id_handler(
+    State(q): State<Arc<dyn NodeChainQuery>>,
+    Path(box_id): Path<String>,
+) -> Response {
+    let id = match parse_path_box_id(&box_id) {
+        Ok(id) => id,
+        Err(response) => return *response,
+    };
+    match q.pool_input_by_box_id(&id) {
+        Ok(Some((input, spent))) => match input_with_box(&input, &spent) {
+            Some(body) => Json(body).into_response(),
+            None => internal_error("pool input could not be encoded"),
+        },
+        Ok(None) => not_found_null(),
+        Err(error) => internal_error(&format!("pool input could not be read: {error}")),
+    }
+}
+
+/// The input's fields, then the box's (the box's value wins on a shared
+/// key, as circe's `deepMerge` does).
+fn input_with_box(
+    input: &crate::compat::types::ScalaInput,
+    spent: &crate::compat::types::ScalaOutput,
+) -> Option<serde_json::Value> {
+    let serde_json::Value::Object(mut merged) = serde_json::to_value(input).ok()? else {
+        return None;
+    };
+    let serde_json::Value::Object(fields) = serde_json::to_value(spent).ok()? else {
+        return None;
+    };
+    for (key, value) in fields {
+        merged.insert(key, value);
+    }
+    Some(serde_json::Value::Object(merged))
+}
+
+/// `GET /transactions/unconfirmed/outputs/byBoxId/{boxId}` — the pool output
+/// with that id. 404 when no pool transaction creates it; 500 when the
+/// pool box cannot be encoded.
+pub async fn pool_output_by_box_id_handler(
+    State(q): State<Arc<dyn NodeChainQuery>>,
+    Path(box_id): Path<String>,
+) -> Response {
+    let id = match parse_path_box_id(&box_id) {
+        Ok(id) => id,
+        Err(response) => return *response,
+    };
+    match q.pool_output_by_box_id(&id) {
+        Ok(Some(output)) => Json(output).into_response(),
+        Ok(None) => not_found_null(),
+        Err(error) => internal_error(&format!("pool output could not be read: {error}")),
+    }
+}
+
 /// `POST /transactions/unconfirmed/byTokenId` — pool txs whose
 /// outputs include the supplied 32-byte token id (either as a new
 /// asset entry or carried through from an input). DEX UIs use

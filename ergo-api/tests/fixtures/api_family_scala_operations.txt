@@ -71,6 +71,8 @@ get /transactions/unconfirmed
 post /transactions/unconfirmed/byErgoTree
 get /transactions/unconfirmed/byTransactionId/{txId}
 post /transactions/unconfirmed/byTransactionIds
+get /transactions/unconfirmed/inputs/byBoxId/{boxId}
+get /transactions/unconfirmed/outputs/byBoxId/{boxId}
 get /transactions/unconfirmed/transactionIds
 head /transactions/unconfirmed/{txId}
 get /transactions/waitTime
