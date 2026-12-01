@@ -85,6 +85,11 @@ pub struct Mempool {
     /// A side effect of `process` alone — `check` (`/check`) never touches
     /// it — and it never gossips. See [`crate::staging`].
     staging: StagingPool,
+    /// Staged orphans whose inputs are all present but whose admission was
+    /// refused only because a cost budget was spent. Budgets reset every
+    /// block, so `tick_revalidation` retries each once its source's budget
+    /// has room. Ids that leave staging are dropped on the next retry.
+    budget_deferred: HashSet<TxId>,
 }
 
 impl Mempool {
@@ -116,6 +121,7 @@ impl Mempool {
             revalidation,
             observer: None,
             staging,
+            budget_deferred: HashSet::new(),
         }
     }
 
@@ -608,16 +614,9 @@ impl Mempool {
         tip_ctx: &admission::TipContext<'_>,
         validator: &V,
     ) -> Vec<MempoolAction> {
-        let mut out_actions: Vec<MempoolAction> = Vec::new();
         if self.staging.is_empty() {
-            return out_actions;
+            return Vec::new();
         }
-        let cost_cap: u128 = u128::from(self.config.mempool_cleanup_cost_mult)
-            .saturating_mul(u128::from(tip_ctx.params.max_block_cost));
-        let max_tx_cost = self.config.max_tx_cost;
-        let max_reevals = self.config.staging_max_reevals;
-        let mut cost_acc: u128 = 0;
-
         // Seed the work-queue with the orphans waiting on the trigger outputs.
         let mut queued: HashSet<TxId> = HashSet::new();
         let mut work: VecDeque<TxId> = VecDeque::new();
@@ -628,6 +627,57 @@ impl Mempool {
                 }
             }
         }
+        self.resolve_staged(work, queued, now, tip_ctx, validator)
+    }
+
+    /// Retry the staged orphans a spent budget refused (`budget_deferred`)
+    /// whose source budget has room again; budgets reset every block. Ids that
+    /// have left staging are forgotten. Called from `tick_revalidation`.
+    fn retry_budget_deferred<V: Validator>(
+        &mut self,
+        now: std::time::Instant,
+        tip_ctx: &admission::TipContext<'_>,
+        validator: &V,
+    ) -> Vec<MempoolAction> {
+        let mut queued: HashSet<TxId> = HashSet::new();
+        let mut work: VecDeque<TxId> = VecDeque::new();
+        let deferred: Vec<TxId> = self.budget_deferred.iter().copied().collect();
+        for id in deferred {
+            let Some(source) = self.staging.get(&id).map(|staged| staged.source.clone()) else {
+                self.budget_deferred.remove(&id);
+                continue;
+            };
+            // Leaves the set when attempted, so ids a cost cap leaves
+            // unattempted are retried on a later tick.
+            if self.budgets.pre_admission_check(source.budget_source()) == BudgetVerdict::Ok
+                && queued.insert(id)
+            {
+                work.push_back(id);
+            }
+        }
+        if work.is_empty() {
+            return Vec::new();
+        }
+        self.resolve_staged(work, queued, now, tip_ctx, validator)
+    }
+
+    /// Admission work loop shared by [`Self::resolve_orphans`] and
+    /// [`Self::retry_budget_deferred`]: attempt each queued staged orphan,
+    /// cascading to orphans waiting on the outputs of those admitted.
+    fn resolve_staged<V: Validator>(
+        &mut self,
+        mut work: VecDeque<TxId>,
+        mut queued: HashSet<TxId>,
+        now: std::time::Instant,
+        tip_ctx: &admission::TipContext<'_>,
+        validator: &V,
+    ) -> Vec<MempoolAction> {
+        let mut out_actions: Vec<MempoolAction> = Vec::new();
+        let cost_cap: u128 = u128::from(self.config.mempool_cleanup_cost_mult)
+            .saturating_mul(u128::from(tip_ctx.params.max_block_cost));
+        let max_tx_cost = self.config.max_tx_cost;
+        let max_reevals = self.config.staging_max_reevals;
+        let mut cost_acc: u128 = 0;
 
         while let Some(child_id) = work.pop_front() {
             if cost_acc >= cost_cap {
@@ -649,6 +699,7 @@ impl Mempool {
             cost_acc = cost_acc.saturating_add(u128::from(max_tx_cost));
             let bytes = staged.bytes.clone();
             self.staging.remove(&child_id);
+            self.budget_deferred.remove(&child_id);
             // Lift the unresolved-cache suppression so the step-3 gate does
             // not short-circuit this re-validation as RecentlyUnresolved.
             self.unresolved.remove(&bytes);
@@ -697,15 +748,22 @@ impl Mempool {
                         }
                     }
                 }
-                AdmissionOutcome::Rejected { .. } => {
+                AdmissionOutcome::Rejected { reason } => {
                     let missing = self.missing_inputs(&staged.input_box_ids, tip_ctx.utxo);
                     let next_reeval = staged.reeval_count.saturating_add(1);
-                    if !missing.is_empty() && next_reeval < max_reevals {
-                        // Still an orphan (a deeper ancestor is missing) →
-                        // re-stage, bounded by the reeval cap. Preserve the
-                        // original `staged_at`/`staged_height` so TTL and the
-                        // block horizon do not renew on retry.
-                        let _ = self.staging.stage_orphan(
+                    // A spent budget is temporary: keep the child staged and
+                    // retry it once the budget has room again.
+                    let budget_refused = matches!(
+                        reason,
+                        RejectReason::PeerBudgetExhausted | RejectReason::GlobalBudgetExhausted
+                    );
+                    if (!missing.is_empty() || budget_refused) && next_reeval < max_reevals {
+                        let deferred = missing.is_empty();
+                        // Still an orphan (a deeper ancestor is missing), or
+                        // refused for budget → re-stage, bounded by the reeval
+                        // cap. Preserve the original `staged_at`/`staged_height`
+                        // so TTL and the block horizon do not renew on retry.
+                        let staged_again = self.staging.stage_orphan(
                             staged.tx_id,
                             bytes.clone(),
                             staged.input_box_ids.clone(),
@@ -722,6 +780,9 @@ impl Mempool {
                             },
                         );
                         self.staging.bump_reeval(&staged.tx_id, next_reeval);
+                        if deferred && staged_again.is_ok() {
+                            self.budget_deferred.insert(staged.tx_id);
+                        }
                     } else if let Some(hc) = held_out.take() {
                         // Fully resolvable now, but lost the fee/capacity or
                         // double-spend gate → convert to a HELD entry so its own
@@ -1534,10 +1595,14 @@ impl Mempool {
         validator: &V,
     ) -> Vec<MempoolAction> {
         let pending_before = self.revalidation.len();
-        // Quiet fast path when neither bounded maintenance queue has work.
-        if pending_before == 0 && self.orphan_eviction_pending() == 0 {
+        // Quiet fast path when no bounded maintenance queue has work.
+        if pending_before == 0
+            && self.orphan_eviction_pending() == 0
+            && self.budget_deferred.is_empty()
+        {
             return Vec::new();
         }
+        let deferred_actions = self.retry_budget_deferred(now, tip_ctx, validator);
 
         let bounds = FamilyBounds::new(
             self.config.max_family_depth,
@@ -1561,7 +1626,9 @@ impl Mempool {
         push_evictions(&mut actions, removed, EvictionReason::DependencyRemoved);
         if pending_before == 0 {
             emit_tracing_for_pool_actions(&actions, self.observer.as_deref(), self.tip);
-            return actions;
+            let mut all = deferred_actions;
+            all.extend(actions);
+            return all;
         }
 
         let t0 = std::time::Instant::now();
@@ -1610,7 +1677,11 @@ impl Mempool {
             duration_ms = t0.elapsed().as_millis() as u64,
             "mempool revalidation completed",
         );
-        actions
+        // Retried staged children traced themselves; they stay out of the
+        // revalidation counts above.
+        let mut all = deferred_actions;
+        all.extend(actions);
+        all
     }
 
     /// Proactive tip-revalidation (recheck-and-evict). Re-validates pooled txs
