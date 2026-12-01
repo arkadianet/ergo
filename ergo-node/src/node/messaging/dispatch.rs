@@ -663,6 +663,19 @@ fn handle_inv(state: &mut NodeState, peer: PeerId, inv: InvData, now: Instant) -
         if !state.mempool.config().enabled {
             return Vec::new();
         }
+        // Scala `processInv` asks for announced transactions only while the
+        // node is near its header tip and the budgets have room. Admission
+        // refuses both cases before reading the bytes, so fetching them would
+        // only spend bandwidth.
+        let chain = state.store.chain_state_meta();
+        let block_gap = chain
+            .best_header_height
+            .saturating_sub(chain.best_full_block_height);
+        if block_gap > state.mempool.config().ibd_gate_block_lag
+            || state.mempool.peer_budget_spent(peer)
+        {
+            return Vec::new();
+        }
         // Tx-typed Inv. Filter the advertised set
         // before asking the coordinator to register a
         // RequestModifier. `contains` / `is_invalidated`

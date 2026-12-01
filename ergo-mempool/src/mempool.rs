@@ -247,6 +247,16 @@ impl Mempool {
             .contains_for_peer(tx_id, peer, std::time::Instant::now())
     }
 
+    /// Would admission refuse a transaction from `peer` before reading it,
+    /// because that peer's or the shared budget is spent this block? Checked
+    /// before requesting announced transactions, as Scala `processInv` does,
+    /// so an exhausted peer's announcements are not fetched only to be refused.
+    pub fn peer_budget_spent(&self, peer: crate::types::PeerId) -> bool {
+        self.budgets
+            .pre_admission_check(crate::budget::BudgetSource::Peer(peer))
+            != BudgetVerdict::Ok
+    }
+
     /// Invalidate a transaction named by block validation using the same bounded
     /// descendant removal and revocation semantics as a failed pool recheck.
     pub fn invalidate(&mut self, id: TxId, now: std::time::Instant) -> Vec<MempoolAction> {
@@ -347,6 +357,14 @@ impl Mempool {
             );
             return (outcome, Vec::new());
         }
+        // A peer's charge before this admission, so a decline can be raised
+        // to the minimum (see `charge_peer_decline_floor`).
+        let decline_floor_peer = match source.budget_source() {
+            crate::budget::BudgetSource::Peer(peer) => {
+                Some((peer, self.budgets.peer_consumed(&peer)))
+            }
+            _ => None,
+        };
         let mut held_out: Option<admission::HeldCandidate> = None;
         let (mut outcome, mut actions) = {
             let mut cx = admission::AdmissionCtx {
@@ -471,6 +489,18 @@ impl Mempool {
                 self.observer.as_deref(),
                 self.tip,
             );
+        }
+        // Scala v6.0.8 charges a peer at least `MinDeclinedTxCost` per
+        // declined transaction, so one peer cannot have the node fetch and
+        // decline an unbounded number of transactions in a block. Applied to
+        // the final outcome, after staging may have admitted a package.
+        if let (Some((peer, before)), AdmissionOutcome::Rejected { reason }) =
+            (decline_floor_peer, &outcome)
+        {
+            if reason.is_decline() {
+                let charged = self.budgets.peer_consumed(&peer).saturating_sub(before);
+                self.budgets.charge_peer_decline_floor(peer, charged);
+            }
         }
         (outcome, actions)
     }

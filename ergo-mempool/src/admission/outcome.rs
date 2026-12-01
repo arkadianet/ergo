@@ -73,6 +73,27 @@ pub enum RejectReason {
     InsertCollision,
 }
 
+impl RejectReason {
+    /// The pool refused a transaction it did not find invalid, which may be
+    /// accepted later: Scala's `ProcessingOutcome.Declined` (fee below the
+    /// minimum, already pooled, inputs not in place, a relay policy, losing a
+    /// double-spend or the full pool's fee gate). Peers are charged at least
+    /// [`crate::budget::MIN_DECLINED_TX_COST`] for each.
+    pub fn is_decline(&self) -> bool {
+        matches!(
+            self,
+            RejectReason::BelowMinFee
+                | RejectReason::Duplicate
+                | RejectReason::StorageRentPolicy
+                | RejectReason::RecentlyUnresolved
+                | RejectReason::UnresolvedInput
+                | RejectReason::UnresolvedDataInput
+                | RejectReason::DoubleSpendLoser
+                | RejectReason::PoolFull
+        )
+    }
+}
+
 pub(crate) enum ReplacementDecision {
     NoConflict,
     Replace(Vec<TxId>),

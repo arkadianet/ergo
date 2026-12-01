@@ -138,6 +138,34 @@ fn tx_inv_increments_requested_counter_and_requests_unknown() {
     assert_eq!(*code, message::CODE_REQUEST_MODIFIER);
 }
 
+/// Scala `processInv` stops asking a peer for transactions once its per-block
+/// budget is spent; admission would refuse them before reading the bytes.
+#[test]
+fn tx_inv_from_a_peer_with_a_spent_budget_requests_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut state = make_state(&tmp.path().join("state.redb"));
+    let mut config = state.mempool.config().clone();
+    config.per_peer_cost_budget = 0;
+    state.mempool = ergo_mempool::Mempool::new(config, Box::new(ergo_mempool::ByCost));
+    assert!(state.mempool.peer_budget_spent(test_peer()));
+
+    let payload = message::serialize_inv(&InvData {
+        type_id: ModifierTypeId::Transaction.as_byte(),
+        ids: vec![mid(1), mid(2)],
+    })
+    .unwrap();
+    let actions = handle_message(
+        &mut state,
+        test_peer(),
+        message::CODE_INV,
+        &payload,
+        Instant::now(),
+    );
+
+    assert!(actions.is_empty(), "no RequestModifier: {actions:?}");
+    assert_eq!(state.mempool_tx_requested_total, 0);
+}
+
 /// P2 (accuracy): re-advertising tx ids that are ALREADY in-flight must not
 /// re-bump `mempool_tx_requested_total`. The coordinator dedupes the second
 /// Inv's ids against in-flight delivery state and emits no RequestModifier,

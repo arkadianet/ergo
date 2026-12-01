@@ -73,6 +73,13 @@ pub enum BudgetSource {
     PublicApi,
 }
 
+/// Least a peer's per-block budget is charged for a transaction the pool
+/// declines (refuses without finding it invalid), whatever its measured cost:
+/// a 10,000,000 per-peer budget allows at most 50 declines per block. Scala
+/// v6.0.8 `ErgoNodeViewSynchronizer.MinDeclinedTxCost`.
+/// <https://github.com/ergoplatform/ergo/blob/v6.0.8/src/main/scala/org/ergoplatform/network/ErgoNodeViewSynchronizer.scala#L1766-L1783>
+pub const MIN_DECLINED_TX_COST: u64 = 200_000;
+
 pub struct CostBudgets {
     global_cap: u64,
     per_peer_cap: u64,
@@ -114,6 +121,19 @@ impl CostBudgets {
 
     pub fn peer_consumed(&self, peer: &PeerId) -> u64 {
         self.per_peer_consumed.get(peer).copied().unwrap_or(0)
+    }
+
+    /// Raise `peer`'s charge for one declined transaction to
+    /// [`MIN_DECLINED_TX_COST`], given what it was already charged for it.
+    /// Only the per-peer slot takes the difference: the shared pool keeps
+    /// measured costs, as in Scala, so one peer's declines cannot shut the
+    /// node's intake for every other peer.
+    pub fn charge_peer_decline_floor(&mut self, peer: PeerId, already_charged: u64) {
+        let extra = MIN_DECLINED_TX_COST.saturating_sub(already_charged);
+        if extra > 0 {
+            let slot = self.per_peer_consumed.entry(peer).or_insert(0);
+            *slot = slot.saturating_add(extra);
+        }
     }
 
     /// How much of the SHARED pool has been spent: everything peers charged,
