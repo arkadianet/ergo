@@ -228,6 +228,13 @@ fn mined_sections_match_header(
         ergo_sync::coordinator::verify_section_modifier_id(kind, &section.id, &section.bytes)
             .map_err(|error| format!("section type {kind}: {error}"))?;
         if section.kind == ModifierTypeId::BlockTransactions {
+            // Peers admit a transactions section only with its header's
+            // version marker (Scala v6.0.8 `Header.isCorrespondingModifier`).
+            ergo_sync::coordinator::verify_transactions_section_version(
+                &section.bytes,
+                header_version,
+            )
+            .map_err(|error| format!("section type {kind}: {error}"))?;
             transactions_root_matches_version(header_version, section)?;
         }
     }

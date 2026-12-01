@@ -159,3 +159,25 @@ fn decode_scala_full_block_ad_proofs_absent_decodes_ok() {
     let decoded = decode_scala_full_block(&body).expect("ad_proofs absent must decode");
     assert!(decoded.ad_proofs_bytes.is_none());
 }
+
+/// The section id does not commit to the version marker written from
+/// `blockVersion`, so a submission must carry its header's version
+/// (Scala v6.0.8 `Header.isCorrespondingModifier`).
+#[test]
+fn decode_scala_full_block_rejects_block_version_other_than_the_header_version() {
+    for block_version in [0u8, 1, 3, 4, 0x80] {
+        let h = make_minimal_header();
+        let (_h_bytes, h_id) = ergo_rest_json::decode_scala_header(&h).unwrap();
+        let id_hex = hex::encode(h_id.as_bytes());
+        let mut body =
+            make_full_block_with_section_ids(h, id_hex.clone(), id_hex.clone(), Some(id_hex));
+        body.block_transactions.block_version = block_version;
+        let err = decode_scala_full_block(&body).unwrap_err();
+        assert_eq!(err.0, "deserialize", "{block_version}");
+        assert!(
+            err.1.contains("blockTransactions.blockVersion"),
+            "{block_version}: unexpected detail: {}",
+            err.1
+        );
+    }
+}

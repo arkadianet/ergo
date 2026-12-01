@@ -28,7 +28,7 @@ mod transactions;
 pub use events::build_sync_info_payload;
 #[cfg(test)]
 pub(crate) use events::find_continuation_header;
-pub use section_verify::verify_section_modifier_id;
+pub use section_verify::{verify_section_modifier_id, verify_transactions_section_version};
 
 // ---- Actions emitted by the coordinator ----
 

@@ -207,3 +207,123 @@ fn scala_section_storage_fixture_pins_received_wire_policy_and_rest_sizes() {
         }
     }
 }
+
+/// The transactions section id does not commit to the version marker, so a
+/// peer can answer a request with the right id and another block version.
+/// Only the copy whose marker carries the header's version is admitted (Scala
+/// v6.0.8 `Header.isCorrespondingModifier`); another copy is dropped, its
+/// sender penalized, and the request stays outstanding for another peer.
+#[test]
+fn transactions_section_with_another_version_marker_is_not_admitted() {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../test-vectors/scala/block_section_storage_6_0_7.json"
+    ))
+    .unwrap();
+    let case = fixture["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["label"] == "true_leaf_opcode_v4")
+        .unwrap();
+    let wire = hex::decode(case["wire_hex"].as_str().unwrap()).unwrap();
+    let header_bytes = hex::decode(case["header_hex"].as_str().unwrap()).unwrap();
+    let header =
+        ergo_ser::header::read_header(&mut ergo_primitives::reader::VlqReader::new(&header_bytes))
+            .unwrap();
+    assert_eq!(header.version, 4);
+    let header_id = *ergo_primitives::digest::blake2b256(&header_bytes).as_bytes();
+    let section_id: [u8; 32] = hex::decode(case["section_id"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let with_marker = |delta: u32| {
+        let mut w = ergo_primitives::writer::VlqWriter::new();
+        w.put_u32(10_000_000 + delta);
+        let marker = w.result();
+        assert_eq!(marker.len(), 4);
+        assert_eq!(&wire[32..36], [0x84, 0xad, 0xe2, 0x04]);
+        [&wire[..32], &marker[..], &wire[36..]].concat()
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut state = make_state(&directory.path().join("state.redb"));
+    state
+        .store
+        .store_validated_header(
+            &header_id,
+            &header_bytes,
+            &ergo_state::chain::HeaderMeta {
+                parent_id: *header.parent_id.as_bytes(),
+                height: header.height,
+                cumulative_score: vec![1],
+                pow_validity: 1,
+                timestamp: header.timestamp,
+            },
+            None,
+        )
+        .unwrap();
+    let peer = test_peer();
+    let _receiver = register_connected_peer(&mut state, peer);
+    let now = Instant::now();
+    state
+        .coordinator
+        .delivery_mut()
+        .request(peer, 102, &[section_id], now);
+
+    // +2, +3, +5: other versions; +256 reads as 0; +128 and +384 as -128.
+    for delta in [2u32, 3, 5, 256, 128, 384] {
+        let copy = with_marker(delta);
+        assert_eq!(
+            ergo_sync::coordinator::verify_section_modifier_id(102, &section_id, &copy),
+            Ok(()),
+            "+{delta} keeps the section id"
+        );
+        let payload = message::serialize_modifiers(&ergo_p2p::types::ModifiersData {
+            type_id: 102,
+            modifiers: vec![(section_id, copy)],
+        })
+        .unwrap();
+        let actions = handle_message(&mut state, peer, message::CODE_MODIFIER, &payload, now);
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::Penalize {
+                    peer: penalized,
+                    penalty: Penalty::Misbehavior,
+                } if *penalized == peer
+            )),
+            "+{delta}: sender penalized"
+        );
+        assert!(
+            state
+                .store
+                .get_block_section(&section_id)
+                .unwrap()
+                .is_none(),
+            "+{delta}: copy not stored"
+        );
+        assert_eq!(
+            state.coordinator.delivery().status(102, &section_id),
+            ergo_p2p::delivery::ModifierStatus::Requested,
+            "+{delta}: request stays outstanding"
+        );
+    }
+
+    let payload = message::serialize_modifiers(&ergo_p2p::types::ModifiersData {
+        type_id: 102,
+        modifiers: vec![(section_id, wire.clone())],
+    })
+    .unwrap();
+    let actions = handle_message(&mut state, peer, message::CODE_MODIFIER, &payload, now);
+    assert!(
+        !actions
+            .iter()
+            .any(|action| matches!(action, Action::Penalize { .. })),
+        "honest copy: no penalty"
+    );
+    assert_eq!(
+        state.store.get_block_section(&section_id).unwrap(),
+        Some(wire),
+        "honest copy stored as received"
+    );
+}

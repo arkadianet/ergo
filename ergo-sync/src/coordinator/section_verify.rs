@@ -144,6 +144,27 @@ pub fn verify_section_modifier_id(
     }
 }
 
+/// Check that a BlockTransactions section's wire marker carries its
+/// header's version. The section id does not commit to the marker, so a peer
+/// can send other marker bytes under the right id; those bytes change the
+/// version context the transactions are parsed in, and a node that keeps
+/// them serves them on. Scala binds the two at admission since v6.0.8
+/// (`Header.isCorrespondingModifier`, ergo a8cd17be5) and treats a mismatch
+/// as a bad copy from that peer: the id stays downloadable from others.
+/// <https://github.com/ergoplatform/ergo/blob/v6.0.8/ergo-core/src/main/scala/org/ergoplatform/modifiers/history/header/Header.scala#L101-L108>
+pub fn verify_transactions_section_version(bytes: &[u8], header_version: u8) -> Result<(), String> {
+    let (_, block_version) = ergo_ser::block_transactions::read_block_transactions_preamble(bytes)
+        .map_err(|e| format!("BlockTransactions preamble: {e:?}"))?;
+    if block_version == header_version {
+        Ok(())
+    } else {
+        Err(format!(
+            "BlockTransactions marker carries block version {} but its header has version {}",
+            block_version as i8, header_version as i8,
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,5 +213,36 @@ mod tests {
         assert_eq!(verify_section_modifier_id(102, &v2_id, &v2_bytes), Ok(()));
         assert!(verify_section_modifier_id(102, &v1_id, &v2_bytes).is_err());
         assert!(verify_section_modifier_id(102, &v2_id, &v1_bytes).is_err());
+    }
+
+    /// Markers 2, 3, 4 and 5 all give the same section id (the witness root
+    /// form); only the marker equal to the header's version is that block's
+    /// section.
+    #[test]
+    fn transactions_section_version_must_equal_the_header_version() {
+        let bt = BlockTransactions {
+            header_id: ModifierId::from_bytes([0x42; 32]),
+            transactions: vec![Transaction {
+                inputs: Vec::new(),
+                data_inputs: Vec::new(),
+                output_candidates: Vec::new(),
+            }],
+        };
+        let encode = |version| {
+            let mut w = VlqWriter::new();
+            write_block_transactions_with_version(&mut w, &bt, version).unwrap();
+            w.result()
+        };
+        for header_version in [1u8, 2, 3, 4] {
+            for marker in [1u8, 2, 3, 4, 5] {
+                let verdict = verify_transactions_section_version(&encode(marker), header_version);
+                assert_eq!(
+                    verdict.is_ok(),
+                    marker == header_version,
+                    "marker {marker}, header {header_version}: {verdict:?}"
+                );
+            }
+        }
+        assert!(verify_transactions_section_version(&[0u8; 10], 4).is_err());
     }
 }

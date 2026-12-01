@@ -862,6 +862,44 @@ fn handle_modifier_batch(
                 continue;
             }
         }
+        // The transactions section id does not commit to the version marker,
+        // so the right id can arrive with another block version. Admit only
+        // the copy whose marker carries its header's version (Scala v6.0.8
+        // `Header.isCorrespondingModifier`). A mismatch is a bad copy from
+        // this peer, not a bad block: drop it and leave the request
+        // outstanding so another peer supplies the section. The ordinary
+        // penalty, as in Scala's v6.0.8 release (ergo 3c8339743): a node that
+        // kept such a copy from an earlier version serves it honestly.
+        if type_id == 102 {
+            match transactions_section_version_check(state, &data) {
+                SectionVersionCheck::Matches => {}
+                SectionVersionCheck::Mismatch(reason) => {
+                    warn!(
+                        peer = %peer,
+                        modifier_id = %hex::encode(mod_id),
+                        reason = %reason,
+                        "transactions section version does not match its header; dropping this copy",
+                    );
+                    batch_actions.push(ergo_sync::coordinator::Action::Penalize {
+                        peer,
+                        penalty: Penalty::Misbehavior,
+                    });
+                    continue;
+                }
+                SectionVersionCheck::HeaderUnavailable(reason) => {
+                    // Sections are requested only for stored headers, so this
+                    // is a race with pruning or invalidation. Scala waits for
+                    // the header rather than cache an id it cannot check.
+                    debug!(
+                        peer = %peer,
+                        modifier_id = %hex::encode(mod_id),
+                        reason = %reason,
+                        "transactions section header not readable; dropping this copy",
+                    );
+                    continue;
+                }
+            }
+        }
         response_count += 1;
         batch_actions.extend(
             state
@@ -950,6 +988,35 @@ fn handle_modifier_batch(
     }
 
     all_actions
+}
+
+/// Outcome of comparing a delivered transactions section's version marker
+/// with its stored header's version.
+enum SectionVersionCheck {
+    Matches,
+    Mismatch(String),
+    HeaderUnavailable(String),
+}
+
+/// Compare the block version a delivered BlockTransactions section carries
+/// with the version byte (a header's first byte) of the header it names.
+fn transactions_section_version_check(state: &NodeState, bytes: &[u8]) -> SectionVersionCheck {
+    let header_id = match ergo_ser::block_transactions::read_block_transactions_preamble(bytes) {
+        Ok((header_id, _)) => header_id,
+        Err(error) => return SectionVersionCheck::Mismatch(format!("preamble: {error:?}")),
+    };
+    let header_version = match state.store.get_header(header_id.as_bytes()) {
+        Ok(Some(header)) => match header.first() {
+            Some(version) => *version,
+            None => return SectionVersionCheck::HeaderUnavailable("empty header".into()),
+        },
+        Ok(None) => return SectionVersionCheck::HeaderUnavailable("header not stored".into()),
+        Err(error) => return SectionVersionCheck::HeaderUnavailable(format!("{error}")),
+    };
+    match ergo_sync::coordinator::verify_transactions_section_version(bytes, header_version) {
+        Ok(()) => SectionVersionCheck::Matches,
+        Err(reason) => SectionVersionCheck::Mismatch(reason),
+    }
 }
 
 /// Handle a parsed `Peers` gossip response (message code 61): each
@@ -1265,6 +1332,22 @@ mod tests {
         );
         let payload = modifier_payload(102, modifier_id, section.result());
 
+        // Without its header the section's version cannot be checked: the
+        // copy is dropped without a penalty and the request stays open.
+        let actions = handle_message(&mut state, peer, message::CODE_MODIFIER, &payload, now);
+        assert!(!actions
+            .iter()
+            .any(|action| matches!(action, Action::Penalize { .. })));
+        assert_eq!(
+            state.coordinator.delivery().status(102, &modifier_id),
+            ergo_p2p::delivery::ModifierStatus::Requested
+        );
+
+        // The version check reads only the stored header's first byte: a
+        // version-one header matches this markerless section.
+        let mut header = vec![0xAA; 80];
+        header[0] = 1;
+        state.store.store_header(&header_id, &header).unwrap();
         let actions = handle_message(&mut state, peer, message::CODE_MODIFIER, &payload, now);
 
         assert!(!actions

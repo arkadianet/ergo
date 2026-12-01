@@ -125,6 +125,28 @@ pub fn read_block_transactions_with_version(
     Ok((block_transactions, block_version))
 }
 
+/// Block version a section's wire marker carries: `marker - 10_000_000`
+/// truncated to a byte (Scala `(verOrCount - MaxTransactionsInBlock).toByte`)
+/// when the first count exceeds `MAX_TRANSACTIONS_IN_BLOCK`, otherwise one.
+/// <https://github.com/ergoplatform/ergo/blob/v6.0.7/ergo-core/src/main/scala/org/ergoplatform/modifiers/history/BlockTransactions.scala#L176-L183>
+fn wire_block_version(ver_or_count: u32) -> u8 {
+    if ver_or_count > MAX_TRANSACTIONS_IN_BLOCK {
+        (ver_or_count - MAX_TRANSACTIONS_IN_BLOCK) as u8
+    } else {
+        1
+    }
+}
+
+/// Read only a block-transactions section's header id and the block version
+/// its wire marker carries, without parsing its transactions. Same marker rule
+/// as [`read_block_transactions_with_version`].
+pub fn read_block_transactions_preamble(bytes: &[u8]) -> Result<(ModifierId, u8), ReadError> {
+    let mut r = VlqReader::new(bytes);
+    let header_id = ModifierId::from_bytes(r.get_array::<32>()?);
+    let ver_or_count = r.get_u32_exact()?;
+    Ok((header_id, wire_block_version(ver_or_count)))
+}
+
 /// Re-read a block-transactions section the node itself already accepted and
 /// persisted.
 ///
@@ -196,10 +218,7 @@ fn read_block_transactions_inner(
                 "BlockTransactions v2 count {post_marker_count} > cap {MAX_TRANSACTIONS_IN_BLOCK}"
             )));
         }
-        (
-            (ver_or_count - MAX_TRANSACTIONS_IN_BLOCK) as u8,
-            post_marker_count as usize,
-        )
+        (wire_block_version(ver_or_count), post_marker_count as usize)
     } else {
         (1, ver_or_count as usize)
     };
@@ -542,6 +561,49 @@ mod tests {
                     "v{version} marker must keep ambient context"
                 );
             }
+        }
+    }
+
+    /// The preamble reader reports the same version as the full reader for
+    /// every marker shape, including the byte-truncated ones a relaying peer
+    /// can substitute without changing the section id (JVM-checked on
+    /// ergo-core 6.0.7: +260 reads as 4, +256 as 0, +128 and +384 as -128).
+    #[test]
+    fn preamble_version_matches_the_full_reader() {
+        let bt = BlockTransactions {
+            header_id: ModifierId::from_bytes([0x33; 32]),
+            transactions: vec![make_tx(0x01)],
+        };
+        let mut w = VlqWriter::new();
+        write_block_transactions_with_version(&mut w, &bt, 4).unwrap();
+        let honest = w.result();
+        let cases: [(Option<u32>, u8); 9] = [
+            (None, 1),
+            (Some(1), 1),
+            (Some(2), 2),
+            (Some(4), 4),
+            (Some(5), 5),
+            (Some(260), 4),
+            (Some(256), 0),
+            (Some(128), 0x80),
+            (Some(384), 0x80),
+        ];
+        for (delta, expected) in cases {
+            let mut w = VlqWriter::new();
+            w.put_bytes(&honest[..32]);
+            if let Some(delta) = delta {
+                w.put_u32(MAX_TRANSACTIONS_IN_BLOCK + delta);
+            }
+            w.put_u32(1);
+            // Skip the honest section's 4-byte marker and its 1-byte count.
+            w.put_bytes(&honest[37..]);
+            let bytes = w.result();
+            let (header_id, version) = read_block_transactions_preamble(&bytes).unwrap();
+            assert_eq!(header_id, bt.header_id, "{delta:?}");
+            assert_eq!(version, expected, "{delta:?}");
+            let (_, full) = read_block_transactions_with_version(&mut VlqReader::new(&bytes))
+                .unwrap_or_else(|error| panic!("{delta:?}: {error:?}"));
+            assert_eq!(full, version, "{delta:?}");
         }
     }
 
