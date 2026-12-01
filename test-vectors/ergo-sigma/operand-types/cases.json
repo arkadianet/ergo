@@ -1,5 +1,5 @@
 {
- "source": "sigma-state 6.0.7 (SANTA jvm-blesser); operands typed by an unresolved type variable, collections of Global, and map results compared with literals",
+ "source": "sigma-state 6.0.7 (SANTA jvm-blesser); operands typed by an unresolved type variable, collections of Global, and map results compared with literals; Append operands that are not collections at run time",
  "cases": [
   {
    "id": "type_var.if_r6_get@v2",
@@ -192,6 +192,182 @@
    "activated_version": 3,
    "accepted": true,
    "expected_jit_cost": 719
+  },
+  {
+   "id": "append.pair_left@v0",
+   "tree_hex": "00d193b1b35904061101040402",
+   "tree_version": 0,
+   "activated_version": 3,
+   "accepted": false,
+   "expected_jit_cost": null
+  },
+  {
+   "id": "append.pair_left@v3",
+   "tree_hex": "0b0cd193b1b35904061101040402",
+   "tree_version": 3,
+   "activated_version": 3,
+   "accepted": false,
+   "expected_jit_cost": null
+  },
+  {
+   "id": "append.pair_left_empty_right@v0",
+   "tree_hex": "00d193b1b359040611000400",
+   "tree_version": 0,
+   "activated_version": 3,
+   "accepted": false,
+   "expected_jit_cost": null
+  },
+  {
+   "id": "append.pair_left_empty_right@v3",
+   "tree_hex": "0b0bd193b1b359040611000400",
+   "tree_version": 3,
+   "activated_version": 3,
+   "accepted": false,
+   "expected_jit_cost": null
+  },
+  {
+   "id": "append.pair_node_left@v0",
+   "tree_hex": "00d193b1b38602050205041101040402",
+   "tree_version": 0,
+   "activated_version": 3,
+   "accepted": false,
+   "expected_jit_cost": null
+  },
+  {
+   "id": "append.pair_node_left@v3",
+   "tree_hex": "0b0fd193b1b38602050205041101040402",
+   "tree_version": 3,
+   "activated_version": 3,
+   "accepted": false,
+   "expected_jit_cost": null
+  },
+  {
+   "id": "append.liar_pair_left@v0",
+   "tree_hex": "00d193b1b395010011030204065904061101040402",
+   "tree_version": 0,
+   "activated_version": 3,
+   "accepted": false,
+   "expected_jit_cost": null
+  },
+  {
+   "id": "append.liar_pair_left@v3",
+   "tree_hex": "0b14d193b1b395010011030204065904061101040402",
+   "tree_version": 3,
+   "activated_version": 3,
+   "accepted": false,
+   "expected_jit_cost": null
+  },
+  {
+   "id": "append.liar_long_left@v0",
+   "tree_hex": "00d193b1b3950100110302040605041101040402",
+   "tree_version": 0,
+   "activated_version": 3,
+   "accepted": false,
+   "expected_jit_cost": null
+  },
+  {
+   "id": "append.liar_long_left@v3",
+   "tree_hex": "0b13d193b1b3950100110302040605041101040402",
+   "tree_version": 3,
+   "activated_version": 3,
+   "accepted": false,
+   "expected_jit_cost": null
+  },
+  {
+   "id": "append.liar_self_left@v0",
+   "tree_hex": "00d193b1b39501001103020406a71101040402",
+   "tree_version": 0,
+   "activated_version": 3,
+   "accepted": false,
+   "expected_jit_cost": null
+  },
+  {
+   "id": "append.liar_self_left@v3",
+   "tree_hex": "0b12d193b1b39501001103020406a71101040402",
+   "tree_version": 3,
+   "activated_version": 3,
+   "accepted": false,
+   "expected_jit_cost": null
+  },
+  {
+   "id": "append.liar_none_left@v0",
+   "tree_hex": "00d193b1b39501001103020406e363041101040402",
+   "tree_version": 0,
+   "activated_version": 3,
+   "accepted": false,
+   "expected_jit_cost": null
+  },
+  {
+   "id": "append.liar_none_left@v3",
+   "tree_hex": "0b14d193b1b39501001103020406e363041101040402",
+   "tree_version": 3,
+   "activated_version": 3,
+   "accepted": false,
+   "expected_jit_cost": null
+  },
+  {
+   "id": "append.liar_pair_right@v0",
+   "tree_hex": "00d193b1b311030204069501001101045904060406",
+   "tree_version": 0,
+   "activated_version": 3,
+   "accepted": false,
+   "expected_jit_cost": null
+  },
+  {
+   "id": "append.liar_pair_right@v3",
+   "tree_hex": "0b14d193b1b311030204069501001101045904060406",
+   "tree_version": 3,
+   "activated_version": 3,
+   "accepted": false,
+   "expected_jit_cost": null
+  },
+  {
+   "id": "append.colls@v0",
+   "tree_hex": "00d193b1b311030204061101040408",
+   "tree_version": 0,
+   "activated_version": 3,
+   "accepted": true,
+   "expected_jit_cost": 69
+  },
+  {
+   "id": "append.colls@v3",
+   "tree_hex": "0b0ed193b1b311030204061101040408",
+   "tree_version": 3,
+   "activated_version": 3,
+   "accepted": true,
+   "expected_jit_cost": 69
+  },
+  {
+   "id": "append.empty_left@v0",
+   "tree_hex": "00d193b1b311001101040402",
+   "tree_version": 0,
+   "activated_version": 3,
+   "accepted": true,
+   "expected_jit_cost": 69
+  },
+  {
+   "id": "append.empty_left@v3",
+   "tree_hex": "0b0bd193b1b311001101040402",
+   "tree_version": 3,
+   "activated_version": 3,
+   "accepted": true,
+   "expected_jit_cost": 69
+  },
+  {
+   "id": "append.triples@v0",
+   "tree_hex": "00d193b1b360030505050406086003050505040608040c",
+   "tree_version": 0,
+   "activated_version": 3,
+   "accepted": true,
+   "expected_jit_cost": 69
+  },
+  {
+   "id": "append.triples@v3",
+   "tree_hex": "0b16d193b1b360030505050406086003050505040608040c",
+   "tree_version": 3,
+   "activated_version": 3,
+   "accepted": true,
+   "expected_jit_cost": 69
   }
  ]
 }

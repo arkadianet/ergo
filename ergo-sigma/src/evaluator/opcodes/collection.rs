@@ -719,6 +719,18 @@ pub(in crate::evaluator) fn eval_append(
 ) -> Result<Value, EvalError> {
     let left = cx.eval_expr(left_expr)?;
     let right = cx.eval_expr(right_expr)?;
+    // Both operands are read as collections before the charge
+    // (`inputV.length + col2V.length`), so a pair or any other value that is
+    // not a collection at run time fails here, the receiver first.
+    // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/transformers.scala#L63-L68
+    for operand in [&left, &right] {
+        if !super::super::helpers::is_coll_value(operand) {
+            return Err(EvalError::TypeError {
+                expected: "a collection for append",
+                got: format!("{operand:?}"),
+            });
+        }
+    }
     let total = collection_len(&left, cx.ctx) + collection_len(&right, cx.ctx);
     add_cost_per_item(cx.cost, 0xB3, total as u32)?;
     // A non-empty receiver builds the result in its own class.
@@ -814,9 +826,6 @@ fn append_values(left: Value, right: Value, cx: &EvalCtx<'_>) -> Result<Value, E
                 expected: "a collection of pairs for append",
                 got: format!("{right:?}"),
             });
-        }
-        if !super::super::helpers::is_coll_value(&right) {
-            return Err(super::super::helpers::not_a_collection(&right));
         }
         return Ok(right);
     }

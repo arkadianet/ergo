@@ -61,7 +61,7 @@ fn collections_are_built_at_their_declared_item_type() {
 fn operands_and_results_follow_their_declared_types() {
     check_fixture(
         include_str!("../../../test-vectors/ergo-sigma/operand-types/cases.json"),
-        24,
+        46,
     );
 }
 
