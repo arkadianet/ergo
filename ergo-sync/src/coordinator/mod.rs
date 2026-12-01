@@ -25,9 +25,9 @@ mod scheduling;
 mod section_verify;
 mod transactions;
 
-pub use events::build_sync_info_payload;
 #[cfg(test)]
 pub(crate) use events::find_continuation_header;
+pub use events::{append_deep_sync_headers, build_sync_info_payload, V2_SYNC_RECENT_HEADERS};
 pub use section_verify::{verify_section_modifier_id, verify_transactions_section_version};
 
 // ---- Actions emitted by the coordinator ----
@@ -108,6 +108,12 @@ pub trait ChainView {
     fn recent_header_ids(&self, count: usize) -> Vec<[u8; 32]>;
     /// Recent serialized headers on the best chain (newest first, for SyncInfo V2).
     fn recent_header_bytes(&self, count: usize) -> Vec<Vec<u8>>;
+    /// Serialized header for a known id. The default has none, so test
+    /// chains need not implement it; SyncInfo V2 then carries only the
+    /// recent window.
+    fn header_bytes(&self, _header_id: &[u8; 32]) -> Option<Vec<u8>> {
+        None
+    }
     /// Header ID on the best chain at the given height, with sparse-
     /// mode awareness. Returns:
     /// * [`ergo_state::chain::HeightLookup::Dense`] when a row exists

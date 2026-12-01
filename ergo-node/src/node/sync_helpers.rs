@@ -185,7 +185,13 @@ pub(super) fn send_post_header_sync_info(
         if let Some(rt) = state.registry.peers.get(&peer) {
             let payload_res = match rt.sync_version {
                 SyncVersion::V2 => {
-                    let headers = state.executor.cached_header_bytes(50);
+                    // The full form, as Scala v6.0.8 sends after headers
+                    // (ergo eacb8cbf3): a recent window alone never tells a
+                    // peer where a deeper fork branches off.
+                    let mut headers = state
+                        .executor
+                        .cached_header_bytes(ergo_sync::coordinator::V2_SYNC_RECENT_HEADERS);
+                    ergo_sync::coordinator::append_deep_sync_headers(&state.store, &mut headers);
                     message::serialize_sync_info(&message::SyncInfo::V2 { headers })
                 }
                 SyncVersion::V1 => {
