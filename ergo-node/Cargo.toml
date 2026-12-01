@@ -70,6 +70,14 @@ ergo-sigma         = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["fs"] }
+# jemalloc replaces the system allocator in the node binary on Unix; the build
+# settings are in `.cargo/config.toml`.
+tikv-jemallocator = { workspace = true }
+
+# jemalloc's background purge thread exists only on glibc Linux. Elsewhere unused
+# pages are returned as the node allocates.
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+tikv-jemallocator = { workspace = true, features = ["background_threads"] }
 
 [dev-dependencies]
 axum = { workspace = true }

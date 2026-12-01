@@ -120,6 +120,9 @@ project:
 The workspace pins Rust 1.99.0 via
 [`../rust-toolchain.toml`](../rust-toolchain.toml); `rustup` installs it
 automatically on first build.
+On Linux and macOS `ergo-node` allocates with jemalloc, which is compiled
+from C: the build needs a C compiler and `make`. Its settings are in
+[`../.cargo/config.toml`](../.cargo/config.toml).
 
 ```bash
 # Compile-check the whole workspace.

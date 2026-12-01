@@ -177,7 +177,8 @@ exposure is limited. Read [compatibility](docs/compatibility.md) and
 ### Build and test
 
 Rust **1.99.0** is pinned in [rust-toolchain.toml](rust-toolchain.toml); `rustup` installs it on first build.
-From a source checkout:
+On Linux and macOS the node's allocator, jemalloc, is compiled from C, so the build also needs a C compiler
+and `make`. From a source checkout:
 
 ```bash
 cargo build --locked --release -p ergo-node

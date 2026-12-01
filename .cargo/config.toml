@@ -1,0 +1,13 @@
+# Build settings for jemalloc, the node binary's allocator on Unix. Its build
+# script (tikv-jemalloc-sys) reads these; a variable already set in the
+# environment takes precedence. At run time, `_RJEM_MALLOC_CONF` overrides
+# the options compiled in here.
+[env]
+# narenas: validation threads share 8 arenas, where the default of four per
+# core keeps far more freed memory idle on a many-core machine.
+# dirty_decay_ms: freed pages go back to the system after 1 s, not 10 s.
+JEMALLOC_SYS_WITH_MALLOC_CONF = "narenas:8,dirty_decay_ms:1000"
+# aarch64 Linux kernels run with 4K, 16K or 64K pages. jemalloc otherwise takes
+# the build machine's page size and refuses to start on a larger one.
+AARCH64_UNKNOWN_LINUX_GNU_JEMALLOC_SYS_WITH_LG_PAGE = "16"
+AARCH64_UNKNOWN_LINUX_MUSL_JEMALLOC_SYS_WITH_LG_PAGE = "16"
