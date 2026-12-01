@@ -992,8 +992,8 @@ fn parse_node_value(
                      (Scala asNumType ClassCastException)"
                 )));
             }
-            // The input's type is checked only when this parser could infer it
-            // precisely. Scala always has the parsed value's `tpe`; we may not
+            // The input's type is checked only when this parser has a type
+            // for it. Scala always has the parsed value's `tpe`; we may not
             // (a placeholder resolved later, an opaque subtree), and rejecting
             // on an unknown type would refuse scripts the reference accepts —
             // the more dangerous direction. So an indeterminate input is left
@@ -1165,9 +1165,10 @@ fn apply_upcast(
 /// rethrows as a `SerializerException`: a hard reject, also in a sized tree.
 ///
 /// Only an operand whose type is known is judged; an unknown type could be
-/// Scala's `NoType`, which passes. A type holding a type variable is known:
-/// Scala keeps the variable as the node's `tpe` (an unresolved
-/// `Box.getReg`'s `T`, say), and it is neither numeric nor `NoType`.
+/// Scala's `NoType`, which passes. A type the typer withholds as imprecise is
+/// still known ([`judged_type`]): Scala keeps a declared `Any` or a type
+/// variable as the node's `tpe` (`getVar[Any]`, an unresolved `Box.getReg`'s
+/// `T`), and neither is numeric or `NoType`.
 fn check_numeric_operands(
     opcode: u8,
     operands: &[Option<SigmaType>],
@@ -1191,34 +1192,15 @@ fn check_numeric_operands(
     Ok(())
 }
 
-/// The type an operand is judged at: its precise type, or its unfiltered type
-/// when that was withheld only because it holds a type variable.
+/// The type an operand is judged at: its precise type, or else the type the
+/// typer withheld as imprecise. A declared `Any`, a type variable, or a tuple,
+/// collection, option or function type is neither numeric nor `NoType`,
+/// whatever it holds.
 fn judged_type<'a>(
     precise: &'a Option<SigmaType>,
     raw: &'a Option<SigmaType>,
 ) -> Option<&'a SigmaType> {
-    match (precise, raw) {
-        (Some(t), _) => Some(t),
-        (None, Some(t))
-            if holds(t, &|t| matches!(t, SigmaType::STypeVar(_)))
-                && !holds(t, &|t| matches!(t, SigmaType::SAny)) =>
-        {
-            Some(t)
-        }
-        _ => None,
-    }
-}
-
-/// Whether `t` or a type inside it satisfies `p`.
-fn holds(t: &SigmaType, p: &dyn Fn(&SigmaType) -> bool) -> bool {
-    p(t) || match t {
-        SigmaType::SColl(e) | SigmaType::SOption(e) => holds(e, p),
-        SigmaType::STuple(items) => items.iter().any(|i| holds(i, p)),
-        SigmaType::SFunc { t_dom, t_range, .. } => {
-            t_dom.iter().any(|i| holds(i, p)) || holds(t_range, p)
-        }
-        _ => false,
-    }
+    precise.as_ref().or(raw.as_ref())
 }
 
 /// Nodes whose type is a strict `val` computed from an operand cast it when
@@ -1410,6 +1392,18 @@ mod tests {
     /// 00d193f004020402              Negation(Int)           ACCEPT
     /// 00d193f2040204020402          BitOr(Int, Int)         ACCEPT
     /// ```
+    ///
+    /// Operands whose declared type the typer withholds (sigma-state 6.0.7,
+    /// `deserializeErgoTree`; each REJECT is `requirement failed: invalid type`):
+    ///
+    /// ```text
+    /// 00d193f0e4e30004e4e30004                  Negation(getVar[Int](0).get)       ACCEPT
+    /// 00d193f0e4e300670154e4e300670154          Negation(getVar[T](0).get)         REJECT
+    /// 00d193f0e4e3003c67015461e4e3003c67015461  Negation(getVar[(T, Any)](0).get)  REJECT
+    /// 00d193f0e4e3000c61e4e3000c61              Negation(getVar[Coll[Any]](0).get) REJECT
+    /// 00d193f0e4e30061e4e30061                  Negation(getVar[Any](0).get)       REJECT
+    /// 00d193f1e4c6a70461e4c6a70461              BitInversion(SELF.R4[Any].get)     REJECT
+    /// ```
     #[test]
     fn bit_and_negation_operands_must_be_numeric() {
         for (body, accept) in [
@@ -1419,6 +1413,12 @@ mod tests {
             ("d193f604020402f60402040204", true),
             ("d193f004020402", true),
             ("d193f2040204020402", true),
+            ("d193f0e4e30004e4e30004", true),
+            ("d193f0e4e300670154e4e300670154", false),
+            ("d193f0e4e3003c67015461e4e3003c67015461", false),
+            ("d193f0e4e3000c61e4e3000c61", false),
+            ("d193f0e4e30061e4e30061", false),
+            ("d193f1e4c6a70461e4c6a70461", false),
         ] {
             let bytes = hex::decode(body).unwrap();
             let mut r = VlqReader::new(&bytes);
