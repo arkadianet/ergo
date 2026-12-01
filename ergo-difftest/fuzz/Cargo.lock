@@ -164,6 +164,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "blake2b_simd"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3560a7b1951efe814fcd721938313adc56753ca39f4b23847d7e9a2402f5dbff"
+dependencies = [
+ "arrayvec",
+ "constant_time_eq",
+]
+
+[[package]]
 name = "block-buffer"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -259,6 +269,12 @@ name = "const-oid"
 version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6ef517f0926dd24a1582492c791b6a4818a4d94e789a334894aa15b0d12f55c"
+
+[[package]]
+name = "constant_time_eq"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
 
 [[package]]
 name = "convert_case"
@@ -500,7 +516,7 @@ dependencies = [
 name = "ergo-crypto"
 version = "0.14.0"
 dependencies = [
- "blake2 0.10.6",
+ "blake2b_simd",
  "ergo-chain-spec",
  "ergo-primitives",
  "ergo-ser",
@@ -555,7 +571,7 @@ dependencies = [
 name = "ergo-primitives"
 version = "0.14.0"
 dependencies = [
- "blake2 0.10.6",
+ "blake2b_simd",
  "hex",
  "thiserror 2.0.21",
 ]

@@ -79,6 +79,9 @@ aes-gcm  = "0.11"
 # Memory-hard keystore key derivation (version-2 wallet files).
 argon2   = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 blake2   = "0.10"
+# Blake2b with SIMD back ends chosen at run time, and several inputs hashed
+# side by side; used for every Blake2b-256 digest and the proof-of-work check.
+blake2b_simd = "1.0.5"
 # Curve arithmetic only: no k256 ECDSA/Schnorr/pkcs8 API is used, and their
 # defaults would pull in sha2 0.11, signature 3 and ecdsa 0.17.
 k256     = { version = "0.14", default-features = false, features = ["arithmetic", "precomputed-tables", "std"] }

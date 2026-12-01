@@ -9,7 +9,7 @@ repository.workspace = true
 publish    = false
 
 [dependencies]
-blake2    = { workspace = true }
+blake2b_simd = { workspace = true }
 hex       = { workspace = true }
 thiserror = { workspace = true }
 

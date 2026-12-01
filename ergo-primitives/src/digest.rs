@@ -1,6 +1,3 @@
-use blake2::digest::consts::U32;
-use blake2::{Blake2b, Digest as Blake2Digest};
-
 /// 32-byte Blake2b-256 hash.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Digest32([u8; 32]);
@@ -130,11 +127,9 @@ impl std::fmt::Debug for ModifierId {
 
 /// Compute Blake2b-256 hash of data.
 pub fn blake2b256(data: &[u8]) -> Digest32 {
-    let mut hasher = Blake2b::<U32>::new();
-    hasher.update(data);
-    let result = hasher.finalize();
+    let hash = blake2b_simd::Params::new().hash_length(32).hash(data);
     let mut bytes = [0u8; 32];
-    bytes.copy_from_slice(&result);
+    bytes.copy_from_slice(hash.as_bytes());
     Digest32(bytes)
 }
 

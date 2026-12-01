@@ -52,9 +52,7 @@ pub fn hit_for_v2_pow(k: usize, msg: &[u8], nonce: &[u8], h: &[u8], n: u32) -> B
     // Steps 5-6: generate k indices and sum their elements
     let indexes = gen_indexes_k(&seed, k, n);
     let mut f2 = BigUint::ZERO;
-    for idx in indexes {
-        let idx_bytes = idx.to_be_bytes();
-        let elem_bytes = gen_element_hash(&idx_bytes, h);
+    for elem_bytes in gen_element_hashes(&indexes, h) {
         f2 += to_big_int(&elem_bytes);
     }
 
@@ -69,14 +67,40 @@ pub fn hit_for_v2_pow(k: usize, msg: &[u8], nonce: &[u8], h: &[u8], n: u32) -> B
 /// header height as 4-byte big-endian on the PoW-validation path, or the
 /// arbitrary `h` argument for `SGlobal.powHit`.
 fn gen_element_hash(index_bytes: &[u8; 4], h: &[u8]) -> [u8; 31] {
-    let mut input = Vec::with_capacity(4 + h.len() + M_BYTES.len());
-    input.extend_from_slice(index_bytes);
-    input.extend_from_slice(h);
-    input.extend_from_slice(&M_BYTES);
-    let hash = blake2b256(&input);
-    let mut result = [0u8; 31];
-    result.copy_from_slice(&hash[1..]); // drop(1) = takeRight(31)
-    result
+    let [element] = gen_element_hashes(&[u32::from_be_bytes(*index_bytes)], h)[..] else {
+        unreachable!("one index gives one element");
+    };
+    element
+}
+
+/// [`gen_element_hash`] of every index, in order.
+///
+/// Each element is the hash of a few bytes of its own and then the same
+/// 8 KiB constant `M`, which is nearly all of the work of a proof-of-work
+/// check. The hash states take `M` together, so the implementation runs as
+/// many of them side by side as the CPU allows (four with AVX2), and `M` is
+/// never copied.
+fn gen_element_hashes(indexes: &[u32], h: &[u8]) -> Vec<[u8; 31]> {
+    let mut params = blake2b_simd::Params::new();
+    params.hash_length(32);
+    let mut states: Vec<blake2b_simd::State> = indexes
+        .iter()
+        .map(|index| {
+            let mut state = params.to_state();
+            state.update(&index.to_be_bytes()).update(h);
+            state
+        })
+        .collect();
+    blake2b_simd::many::update_many(states.iter_mut().map(|state| (state, &M_BYTES)));
+    states
+        .iter_mut()
+        .map(|state| {
+            let mut element = [0u8; 31];
+            // drop(1) = takeRight(31)
+            element.copy_from_slice(&state.finalize().as_bytes()[1..]);
+            element
+        })
+        .collect()
 }
 
 /// Convert BigUint to 4-byte big-endian, matching Scala
