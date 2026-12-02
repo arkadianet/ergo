@@ -8,6 +8,14 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{fmt, EnvFilter, Layer, Registry};
 
+/// jemalloc in place of the system allocator. Block validation allocates and
+/// frees small objects on every core at once, which the system allocators
+/// serve slowly and with more retained memory. Windows keeps the system
+/// allocator: jemalloc does not build for MSVC.
+#[cfg(unix)]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 fn main() {
     let cli = Cli::parse();
     if let Some(ergo_node::config::Command::ApiKey { command }) = &cli.command {

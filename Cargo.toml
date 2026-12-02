@@ -122,6 +122,10 @@ rpassword  = "7"
 # Safe Unix-only socket creation mask used by the wallet daemon.
 rustix     = "1.1"
 
+# The node binary's allocator on Unix. Default features are off: the background
+# purge thread is switched on per target in `ergo-node/Cargo.toml`.
+tikv-jemallocator = { version = "0.7.0", default-features = false }
+
 # Storage / data structures
 redb              = { version = "4", features = ["cache_metrics"] }
 # Read-only source locking and copy-only v2-to-v3 migration.
@@ -185,6 +189,16 @@ opt-level = 1
 [profile.oracle]
 inherits = "test"
 opt-level = 2
+
+# Release archives and the container image: `release` with whole-program
+# link-time optimization in one codegen unit. About 4% faster block
+# validation and a quarter smaller binary, for a much longer build, so
+# `--release` stays the everyday profile.
+# Usage: cargo build --locked --profile dist -p ergo-node
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
 
 # Profiling profile: release-equivalent with frame pointers + line-number
 # debuginfo so perf/flamegraph can attribute samples to functions.

@@ -5,7 +5,8 @@ one commit and checks that its version matches `[workspace.package].version`.
 Reusable CI and the cost ledger validate that exact commit before any build or
 publication. Failed, cancelled or skipped prerequisite jobs block publication.
 
-Every platform builds with `--locked`, packages the binaries, configuration
+Every platform builds with `--locked` and the `dist` profile (`release` with fat
+link-time optimization and one codegen unit), packages the binaries, configuration
 templates and operating docs, then runs the extracted binaries' `--help` and
 `--version`. The node also boots a fresh temporary devnet database, serves
 `/info`, shuts down through its authenticated API, reopens the same database and
@@ -13,6 +14,12 @@ shuts down again. Devnet has no public seed peers; smoke peers and HTTP requests
 use loopback, peer enrichment is disabled, and temporary credentials/state are
 removed afterward. Linux glibc, Linux musl, macOS and Windows run this check on
 their native runners. A smoke timeout fails the build and prevents upload.
+
+The same build and smoke check runs without publishing on pull requests that
+change how the binaries are built (`.cargo/`, `ergo-node`'s manifest or
+allocator, the toolchain, `scripts/release.py`, the release workflows):
+`.github/workflows/release-build.yml`. Run it by hand after changing a build
+profile in the workspace `Cargo.toml`.
 
 Each `ergo-<target>.tar.gz` archive (`.zip` on Windows) contains the node, wallet CLI and wallet daemon
 at its root, `config/ergo-node.toml`, the commented example, a binary quickstart,
@@ -61,9 +68,9 @@ Local helper validation requires Python 3.11 or later:
 ```sh
 python3 scripts/ci-policy.py
 python3 -m unittest discover -s scripts -p 'test_release*.py'
-cargo build --locked --release --bin ergo-node --bin ergo-wallet --bin ergo-walletd --features ergo-wallet/cli
+cargo build --locked --profile dist --bin ergo-node --bin ergo-wallet --bin ergo-walletd --features ergo-wallet/cli
 python3 scripts/release.py package --target x86_64-unknown-linux-gnu \
-  --binaries target/release --output target/release-smoke
+  --binaries target/dist --output target/release-smoke
 python3 scripts/release.py aggregate --input target/release-smoke \
   --output target/release-public --tag "v$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')" \
   --sha "$(git rev-parse HEAD)" --test-target x86_64-unknown-linux-gnu
