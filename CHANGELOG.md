@@ -16,6 +16,10 @@ infrastructure.
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-02
+
+Block validation takes well under half the processor time and memory it did, two mempool lookup routes are added, and script evaluation, block-section checks, peer sync and the mempool's per-peer budget are fixed. Checking mainnet blocks 1,800,000 to 1,927,190 with `ergo-node revalidate --check-reemission-rules` on a 32-core machine takes 528 CPU-seconds with this release's binary, where 0.14.0's takes 1,347, and peaks at 3.2 GB of memory, where 0.14.0's peaks at 8.8 GB. `ergo-node` now allocates with jemalloc on Linux and macOS, so building it from source needs a C compiler and `make`. Every stored mainnet block from 1 to 1,927,190 validates under this binary (`ergo-node revalidate --check-reemission-rules`). Upgrading changes no data: stop the node and `ergo-walletd`, replace the binaries and start them again.
+
 ### Added
 
 - **`GET /transactions/unconfirmed/inputs/byBoxId/{boxId}` and `GET /transactions/unconfirmed/outputs/byBoxId/{boxId}`.** The first answers the pool input that spends a box, followed by the spent box's fields; the second answers the pool output with that id. A box the pool does not touch is `404` with the `not-found` error body, and an id that is not 64 hex characters is `400`. The input route resolves the spent box from the committed UTXO set, so a pool transaction that spends another pool transaction's output answers `404` there.
