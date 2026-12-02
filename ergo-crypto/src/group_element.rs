@@ -49,6 +49,9 @@
 //! Off-curve compressed points are rejected during reference decoding as well.
 //! See the D-T5 ledger note in `ergo-compiler/src/lib.rs`.
 
+use std::hash::{BuildHasher, RandomState};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+
 use ergo_primitives::group_element::is_decodable_lead;
 use k256::elliptic_curve::sec1::{FromSec1Point, ToSec1Point};
 use k256::{AffinePoint, ProjectivePoint, Sec1Point};
@@ -66,6 +69,11 @@ use k256::{AffinePoint, ProjectivePoint, Sec1Point};
 ///
 /// Every evaluator, verifier and prover decoder goes through here, so they
 /// all apply the wire reader's lead rule.
+///
+/// Decompressing a point costs a square root in the field, and the same keys
+/// are decoded again and again: once where a box naming a key is validated,
+/// once more where it is spent, and for every other box of that address. The
+/// points most recently decoded are kept by their encoding (`Decoded`).
 pub fn decode_point(bytes: &[u8; 33]) -> Option<ProjectivePoint> {
     if !is_decodable_lead(bytes[0]) {
         return None;
@@ -73,8 +81,70 @@ pub fn decode_point(bytes: &[u8; 33]) -> Option<ProjectivePoint> {
     if bytes[0] == 0x00 {
         return Some(ProjectivePoint::IDENTITY);
     }
+    let decoded = Decoded::shared();
+    if let Some(point) = decoded.get(bytes) {
+        return Some(point.into());
+    }
+    let point = decompress(bytes)?;
+    decoded.put(bytes, point);
+    Some(point.into())
+}
+
+/// The point a `0x02`/`0x03` encoding names, if its x is on the curve.
+fn decompress(bytes: &[u8; 33]) -> Option<AffinePoint> {
     let encoded = Sec1Point::from_bytes(bytes).ok()?;
-    Option::<AffinePoint>::from(AffinePoint::from_sec1_point(&encoded)).map(ProjectivePoint::from)
+    AffinePoint::from_sec1_point(&encoded).into()
+}
+
+/// Points [`decode_point`] decompressed, by their 33-byte encoding.
+///
+/// A fixed table with one slot per hash value: a point takes the slot its
+/// encoding hashes to and replaces what was there, so the table never grows
+/// and needs no bookkeeping. Only points on the curve are kept; an encoding
+/// that names none is decompressed, and refused, every time.
+struct Decoded {
+    /// Keyed per process, so no peer can choose keys that share a slot.
+    hasher: RandomState,
+    slots: Box<[Mutex<Slot>]>,
+}
+
+/// An encoding and the point it names, or nothing yet.
+type Slot = Option<([u8; 33], AffinePoint)>;
+
+/// Slots in [`Decoded`]; about a megabyte.
+const DECODED_POINTS: usize = 8192;
+
+impl Decoded {
+    fn new(slots: usize) -> Self {
+        Self {
+            hasher: RandomState::new(),
+            slots: (0..slots).map(|_| Mutex::new(None)).collect(),
+        }
+    }
+
+    fn shared() -> &'static Self {
+        static DECODED: OnceLock<Decoded> = OnceLock::new();
+        DECODED.get_or_init(|| Self::new(DECODED_POINTS))
+    }
+
+    fn slot(&self, bytes: &[u8; 33]) -> MutexGuard<'_, Slot> {
+        let at = self.hasher.hash_one(bytes) as usize % self.slots.len();
+        // A slot holds a whole value or none, so one a panic left is usable.
+        self.slots[at]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn get(&self, bytes: &[u8; 33]) -> Option<AffinePoint> {
+        match &*self.slot(bytes) {
+            Some((kept, point)) if kept == bytes => Some(*point),
+            _ => None,
+        }
+    }
+
+    fn put(&self, bytes: &[u8; 33], point: AffinePoint) {
+        *self.slot(bytes) = Some((*bytes, point));
+    }
 }
 
 /// Compile-time GroupElement literal validation failure.
@@ -331,5 +401,48 @@ mod tests {
         let err = decompress_to_affine_hex(&bytes).unwrap_err();
         assert_eq!(err, GroupElementError::Identity);
         assert!(!is_on_curve(&bytes));
+    }
+
+    // ----- kept points -----
+
+    #[test]
+    fn a_kept_point_is_the_point_its_encoding_decompresses_to() {
+        for bytes in [generator_bytes(), g3_bytes(), leading_zero_y_bytes()] {
+            let expected = ProjectivePoint::from(decompress(&bytes).unwrap());
+            assert_eq!(decode_point(&bytes), Some(expected));
+            // Now from the table.
+            assert_eq!(decode_point(&bytes), Some(expected));
+        }
+    }
+
+    #[test]
+    fn the_two_points_of_one_x_are_kept_apart() {
+        let even = generator_bytes();
+        let mut odd = even;
+        odd[0] = 0x03;
+        for _ in 0..2 {
+            let (even, odd) = (decode_point(&even).unwrap(), decode_point(&odd).unwrap());
+            assert_eq!(even, -odd);
+            assert_ne!(even, odd);
+        }
+    }
+
+    #[test]
+    fn a_point_decodes_after_another_took_its_slot() {
+        let decoded = Decoded::new(1);
+        let (first, second) = (generator_bytes(), g3_bytes());
+        decoded.put(&first, decompress(&first).unwrap());
+        assert_eq!(decoded.get(&first), decompress(&first));
+        decoded.put(&second, decompress(&second).unwrap());
+        assert_eq!(decoded.get(&first), None);
+        assert_eq!(decoded.get(&second), decompress(&second));
+    }
+
+    #[test]
+    fn an_encoding_off_the_curve_is_refused_each_time_and_not_kept() {
+        let bytes = off_curve_bytes();
+        assert!(decode_point(&bytes).is_none());
+        assert!(decode_point(&bytes).is_none());
+        assert_eq!(Decoded::shared().get(&bytes), None);
     }
 }

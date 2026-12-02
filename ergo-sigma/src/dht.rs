@@ -1,6 +1,7 @@
 // A 0x00 lead is the identity, 0x02/0x03 a compressed point; any other lead,
 // 0x05 included, is refused as by Scala's `GroupElementSerializer` (#683).
 use ergo_crypto::group_element::decode_point;
+use k256::elliptic_curve::ops::LinearCombination;
 use k256::elliptic_curve::PrimeField;
 use k256::{ProjectivePoint, Scalar};
 use num_bigint::BigUint;
@@ -75,9 +76,9 @@ pub fn verify_dht(
     let e_scalar = challenge_to_scalar(challenge);
 
     // a = g^z * u^(-e)
-    let commitment_a = g * z_scalar - u * e_scalar;
+    let commitment_a = dht_commitment(&g, &u, &e_scalar, &z_scalar);
     // b = h^z * v^(-e)
-    let commitment_b = h * z_scalar - v * e_scalar;
+    let commitment_b = dht_commitment(&h, &v, &e_scalar, &z_scalar);
 
     let a_bytes = point_to_bytes(&commitment_a);
     let b_bytes = point_to_bytes(&commitment_b);
@@ -121,13 +122,25 @@ pub(crate) fn compute_dht_commitment(
     let z_scalar = bytes_to_scalar(z_bytes).ok_or(DhtError::InvalidResponse)?;
     let e_scalar = challenge_to_scalar(challenge);
 
-    let a = g * z_scalar - u * e_scalar;
-    let b = h * z_scalar - v * e_scalar;
+    let a = dht_commitment(&g, &u, &e_scalar, &z_scalar);
+    let b = dht_commitment(&h, &v, &e_scalar, &z_scalar);
 
     let mut commitment = Vec::with_capacity(66);
     commitment.extend_from_slice(&point_to_bytes(&a));
     commitment.extend_from_slice(&point_to_bytes(&b));
     Ok(commitment)
+}
+
+/// `base^z * public^(-e)`: one of the two commitments a verifier recomputes
+/// for a Diffie-Hellman tuple. Every input is public, so this uses the
+/// curve's variable-time multiplication; see `schnorr::dlog_commitment`.
+fn dht_commitment(
+    base: &ProjectivePoint,
+    public: &ProjectivePoint,
+    e: &Scalar,
+    z: &Scalar,
+) -> ProjectivePoint {
+    ProjectivePoint::lincomb_vartime(&[(*base, *z), (*public, -*e)])
 }
 
 /// Build Fiat-Shamir leaf bytes for ProveDHTuple.
@@ -212,6 +225,49 @@ fn challenge_to_scalar(challenge: &[u8]) -> Scalar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The variable-time commitment is the point the constant-time
+    /// arithmetic gives, including where a term or the sum is the identity.
+    #[test]
+    fn the_variable_time_commitment_is_the_constant_time_point() {
+        let g = ProjectivePoint::GENERATOR;
+        let mut cases = vec![
+            (g, g, Scalar::ZERO, Scalar::ZERO),
+            (g, g, Scalar::from(7u64), Scalar::from(7u64)),
+            (
+                g,
+                ProjectivePoint::IDENTITY,
+                Scalar::from(5u64),
+                Scalar::from(9u64),
+            ),
+            (
+                ProjectivePoint::IDENTITY,
+                g,
+                Scalar::from(5u64),
+                Scalar::from(9u64),
+            ),
+            (g, -g, -Scalar::ONE, -Scalar::ONE),
+        ];
+        for i in 1..=100u64 {
+            let seed = blake2b256(&i.to_be_bytes());
+            let base = g * bytes_to_scalar(&seed[..]).unwrap();
+            let public = base * bytes_to_scalar(&blake2b256(&seed[..])[..]).unwrap();
+            let z = bytes_to_scalar(&blake2b256(&seed[1..])[..]).unwrap();
+            cases.push((
+                base,
+                public,
+                challenge_to_scalar(&seed[..SOUNDNESS_BYTES]),
+                z,
+            ));
+        }
+        for (base, public, e, z) in cases {
+            let expected = base * z - public * e;
+            assert_eq!(
+                point_to_bytes(&dht_commitment(&base, &public, &e, &z)),
+                point_to_bytes(&expected)
+            );
+        }
+    }
 
     /// Byte-shape pin for the `SigmaPropConstant(ProveDHTuple(g,h,u,v))`
     /// ErgoTree encoding. Uses a dummy `[0x02; 33]` point in every

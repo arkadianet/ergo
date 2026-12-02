@@ -1,8 +1,4 @@
-use blake2::digest::consts::U32;
-use blake2::{Blake2b, Digest};
 use num_bigint::BigUint;
-
-type Blake2b256 = Blake2b<U32>;
 
 /// Autolykos k parameter: number of elements in one solution.
 pub const AUTOLYKOS_K: usize = 32;
@@ -65,12 +61,7 @@ pub fn calc_n(version: u8, height: u32) -> u32 {
 
 /// Blake2b256 hash.
 pub fn blake2b256(input: &[u8]) -> [u8; 32] {
-    let mut hasher = Blake2b256::new();
-    hasher.update(input);
-    let result = hasher.finalize();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&result);
-    out
+    *ergo_primitives::digest::blake2b256(input).as_bytes()
 }
 
 /// Generate k=32 indices from a seed, each in [0, N).

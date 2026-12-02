@@ -2,6 +2,7 @@
 // 0x05 included, is refused as by Scala's `GroupElementSerializer` (#683).
 use ergo_crypto::group_element::decode_point;
 use k256::elliptic_curve::group::GroupEncoding;
+use k256::elliptic_curve::ops::MulByGeneratorVartime;
 use k256::elliptic_curve::PrimeField;
 use k256::{ProjectivePoint, Scalar};
 use num_bigint::BigUint;
@@ -65,9 +66,7 @@ pub fn verify_schnorr(
 
     // Step 2: Compute commitment a = g^z * h^(-e)
     let e_scalar = challenge_to_scalar(challenge);
-    let g_z = ProjectivePoint::mul_by_generator(&z_scalar);
-    let h_e = pk * e_scalar;
-    let commitment = g_z - h_e; // g^z * h^(-e) = g^z - h^e in additive notation
+    let commitment = dlog_commitment(&pk, &e_scalar, &z_scalar);
 
     // Step 3: Serialize Fiat-Shamir tree bytes
     let commitment_bytes = point_to_bytes(&commitment);
@@ -128,8 +127,18 @@ pub(crate) fn compute_dlog_commitment(
     let pk = decode_point(pk_bytes).ok_or(SchnorrError::InvalidPublicKey)?;
     let z_scalar = bytes_to_scalar(z_bytes).ok_or(SchnorrError::InvalidResponse)?;
     let e_scalar = challenge_to_scalar(challenge);
-    let commitment = ProjectivePoint::mul_by_generator(&z_scalar) - pk * e_scalar;
-    Ok(point_to_bytes(&commitment))
+    Ok(point_to_bytes(&dlog_commitment(&pk, &e_scalar, &z_scalar)))
+}
+
+/// `g^z * h^(-e)`: the commitment a verifier recomputes from the public key
+/// `h`, the challenge `e` and the response `z` of a proof.
+///
+/// All three are public, so this uses the curve's variable-time
+/// multiplication, which takes about a quarter less time than the
+/// constant-time one and gives the same point. A prover's secrets never
+/// come through here.
+pub(crate) fn dlog_commitment(h: &ProjectivePoint, e: &Scalar, z: &Scalar) -> ProjectivePoint {
+    ProjectivePoint::mul_by_generator_and_mul_add_vartime(z, &-*e, h)
 }
 
 /// Build ErgoTree bytes for ProveDlog(pk) with constant segregation.
@@ -209,6 +218,41 @@ fn biguint_to_32bytes(val: &BigUint) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The variable-time commitment is the point the constant-time
+    /// arithmetic gives, including where a term or the sum is the identity.
+    #[test]
+    fn the_variable_time_commitment_is_the_constant_time_point() {
+        let g = ProjectivePoint::GENERATOR;
+        let mut cases = vec![
+            (g, Scalar::ZERO, Scalar::ZERO),
+            (g, Scalar::ZERO, Scalar::from(7u64)),
+            (g, Scalar::from(7u64), Scalar::ZERO),
+            // z*G - e*G is the identity.
+            (g, Scalar::from(7u64), Scalar::from(7u64)),
+            (
+                ProjectivePoint::IDENTITY,
+                Scalar::from(5u64),
+                Scalar::from(9u64),
+            ),
+            (ProjectivePoint::IDENTITY, Scalar::ZERO, Scalar::ZERO),
+            (-g, -Scalar::ONE, -Scalar::ONE),
+            (g * Scalar::from(3u64), -Scalar::ONE, Scalar::ONE),
+        ];
+        for i in 1..=200u64 {
+            let seed = blake2b256(&i.to_be_bytes());
+            let h = ProjectivePoint::mul_by_generator(&bytes_to_scalar(&seed[..]).unwrap());
+            let z = bytes_to_scalar(&blake2b256(&seed[..])[..]).unwrap();
+            cases.push((h, challenge_to_scalar(&seed[..SOUNDNESS_BYTES]), z));
+        }
+        for (h, e, z) in cases {
+            let expected = ProjectivePoint::mul_by_generator(&z) - h * e;
+            assert_eq!(
+                point_to_bytes(&dlog_commitment(&h, &e, &z)),
+                point_to_bytes(&expected)
+            );
+        }
+    }
 
     /// Byte-shape pin for the `SigmaPropConstant(ProveDlog(pk))`
     /// ErgoTree encoding. Uses a dummy `[0x02; 33]` point — this is

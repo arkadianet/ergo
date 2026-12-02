@@ -12,7 +12,7 @@ publish    = false
 ergo-primitives = { workspace = true }
 ergo-ser        = { workspace = true }
 ergo-chain-spec = { workspace = true }
-blake2          = { workspace = true }
+blake2b_simd    = { workspace = true }
 k256            = { workspace = true, features = ["arithmetic"] }
 num-bigint      = { workspace = true }
 thiserror       = { workspace = true }
