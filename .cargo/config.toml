@@ -5,7 +5,9 @@
 [env]
 # narenas: validation threads share 8 arenas, where the default of four per
 # core keeps far more freed memory idle on a many-core machine.
-# dirty_decay_ms: freed pages go back to the system after 1 s, not 10 s.
+# dirty_decay_ms: a decay time of 1 s, not 10 s, so freed pages go back to the
+# system sooner. jemalloc purges them gradually over about that time, with no
+# deadline, and without a background thread only as the process allocates.
 JEMALLOC_SYS_WITH_MALLOC_CONF = "narenas:8,dirty_decay_ms:1000"
 # aarch64 Linux kernels run with 4K, 16K or 64K pages. jemalloc otherwise takes
 # the build machine's page size and refuses to start on a larger one.
