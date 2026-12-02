@@ -22,6 +22,7 @@ infrastructure.
 
 ### Changed
 
+- **A box's parsed script and registers are held once.** Copies of a box share its parsed script, the script bytes it was received as, and its parsed and serialized registers, where each copy used to carry its own, so validating a block no longer duplicates and frees them for every input, output and intermediate copy. The canonical re-encoding kept for a script received in a non-canonical form is still copied. Checking mainnet blocks 1,800,000 to 1,927,190 with `ergo-node revalidate` on a 32-core machine takes 18% less time (49.9 s, from 60.9 s) and 48% less peak memory (4.6 GB, from 8.7 GB).
 - **A path no route serves answers `404` with a JSON error body** (`{"error":404,"reason":"not-found","detail":"The requested resource/endpoint could not be found."}`) instead of an empty body, so a client can tell an endpoint the node does not have from one that found nothing.
 - **`ergo-walletd` signing: an input or data input found in no source is `400 bad_request`** naming the input and box, instead of `500 internal`. A chain tip that moves while the boxes are read is `409 stale_chain_tip`, which a client can retry.
 

@@ -174,13 +174,13 @@ pub fn parse_ergo_box_bytes(
     let mut parsed = ErgoBox {
         candidate: ErgoBoxCandidate {
             value,
-            ergo_tree,
-            ergo_tree_bytes: ergo_tree_bytes.to_vec(),
+            ergo_tree: std::sync::Arc::new(ergo_tree),
+            ergo_tree_bytes: ergo_tree_bytes.into(),
             canonical_tree_bytes,
             creation_height,
             tokens,
-            additional_registers,
-            register_bytes,
+            additional_registers: std::sync::Arc::new(additional_registers),
+            register_bytes: register_bytes.into(),
             register_serialization_error: None,
             box_serialization_version: crate::ergo_tree::DEFAULT_ACTIVATED_SCRIPT_VERSION,
             received_box_identity: None,

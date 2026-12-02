@@ -112,7 +112,7 @@ pub(super) fn read_ergo_box_candidate_parts(
         crate::ergo_tree::check_sigma_prop_root(&ergo_tree)?;
     }
     let tree_end = r.position();
-    let ergo_tree_bytes = r.data_slice(tree_start, tree_end).to_vec();
+    let ergo_tree_bytes: std::sync::Arc<[u8]> = r.data_slice(tree_start, tree_end).into();
     let canonical_tree_bytes = super::canonical_tree_bytes(&ergo_tree, &ergo_tree_bytes);
     let creation_height = r.get_u32_exact()?;
     let token_count = r.get_u8()? as usize;
@@ -167,13 +167,13 @@ pub(super) fn read_ergo_box_candidate_parts(
     r.set_position_limit(box_limit);
     Ok(ErgoBoxCandidate {
         value,
-        ergo_tree,
+        ergo_tree: std::sync::Arc::new(ergo_tree),
         ergo_tree_bytes,
         canonical_tree_bytes,
         creation_height,
         tokens,
-        additional_registers,
-        register_bytes,
+        additional_registers: std::sync::Arc::new(additional_registers),
+        register_bytes: register_bytes.into(),
         register_serialization_error,
         box_serialization_version: r.activated_script_version().unwrap_or(3),
         received_box_identity: None,
