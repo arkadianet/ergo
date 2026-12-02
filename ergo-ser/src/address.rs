@@ -105,7 +105,7 @@ fn encode_p2pk(network: NetworkPrefix, pubkey: &GroupElement) -> String {
 /// scripts account for nearly every box, so the addresses of the scripts
 /// encoded most recently are kept (`EncodedScripts`).
 pub fn encode_p2s(network: NetworkPrefix, ergo_tree_bytes: &[u8]) -> String {
-    if ergo_tree_bytes.len() < KEPT_SCRIPT_MIN_BYTES {
+    if !(KEPT_SCRIPT_MIN_BYTES..=KEPT_SCRIPT_MAX_BYTES).contains(&ergo_tree_bytes.len()) {
         return encode_p2s_bytes(network, ergo_tree_bytes);
     }
     let encoded = EncodedScripts::shared();
@@ -131,9 +131,15 @@ fn encode_p2s_bytes(network: NetworkPrefix, ergo_tree_bytes: &[u8]) -> String {
 /// kept.
 const KEPT_SCRIPT_MIN_BYTES: usize = 48;
 
-/// Slots in [`EncodedScripts`]. A script is at most 4 KiB and its address
-/// about 1.4 times that, so the table holds about 5 MiB at the very most and
-/// a few hundred KiB with the scripts in common use.
+/// Longest script [`encode_p2s`] keeps: a box script fits in a box of at most
+/// 4 KiB. Longer scripts, which only reach `encode_p2s` from requests such as
+/// the script routes and the compiler, are encoded each time.
+const KEPT_SCRIPT_MAX_BYTES: usize = 4096;
+
+/// Slots in [`EncodedScripts`]. A kept script is at most
+/// [`KEPT_SCRIPT_MAX_BYTES`] and its address about 1.4 times that, so the
+/// table holds about 5 MiB at the very most and a few hundred KiB with the
+/// scripts in common use.
 const KEPT_SCRIPTS: usize = 512;
 
 /// P2S addresses [`encode_p2s`] computed, by network and script bytes.
@@ -846,14 +852,21 @@ mod tests {
             KEPT_SCRIPT_MIN_BYTES,
             105,
             1024,
-            4096,
+            KEPT_SCRIPT_MAX_BYTES,
+            KEPT_SCRIPT_MAX_BYTES + 1,
         ] {
             let script: Vec<u8> = (0..len).map(|i| (i * 31 + len) as u8).collect();
             for network in [NetworkPrefix::Mainnet, NetworkPrefix::Testnet] {
                 let computed = encode_p2s_bytes(network, &script);
                 assert_eq!(encode_p2s(network, &script), computed);
-                // Now from the table, where the script is long enough.
+                // Now from the table, where the script is within its bounds.
                 assert_eq!(encode_p2s(network, &script), computed);
+                let kept = EncodedScripts::shared().get(network, &script).is_some();
+                assert_eq!(
+                    kept,
+                    (KEPT_SCRIPT_MIN_BYTES..=KEPT_SCRIPT_MAX_BYTES).contains(&len),
+                    "script of {len} bytes"
+                );
             }
         }
     }
