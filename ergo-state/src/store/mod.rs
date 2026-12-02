@@ -3018,11 +3018,14 @@ impl StateStore {
     /// current tip — the validator-side twin of [`Self::candidate_dry_run`].
     ///
     /// Uses the canonical operation stream with on-demand node reads.
-    /// The generated proof must verifier-replay
-    /// from the parent root to the claimed post-root. Returns
-    /// `(post_state_root, raw_proof_bytes)`; the caller hashes the proof
-    /// bytes and compares against the header's declared `adProofsRoot`
+    /// Returns `(post_state_root, raw_proof_bytes)`; the caller hashes the
+    /// proof bytes and compares against the header's declared `adProofsRoot`
     /// (Scala "Regenerated proofHash is not equal to the declared one").
+    ///
+    /// Unlike a candidate's, the proof is not replayed through the verifier:
+    /// a block's proof is accepted by that hash, as Scala's `UtxoState`
+    /// accepts it, and a proof whose hash matches is the bytes the block's
+    /// miner committed to. A replay here could only refuse such a block.
     ///
     /// Never mutates `self.tree`, the redb file, or `chain_state`.
     pub fn regenerate_ad_proofs(
@@ -3035,18 +3038,7 @@ impl StateStore {
             .iter()
             .flat_map(|t| t.data_inputs.iter().map(|d| *d.box_id.as_bytes()))
             .collect();
-        let parent_root = self.tree.root_digest();
-        let (new_root, proof_bytes) =
-            lazy_prover::prove(&self.tree, &to_lookup, &to_remove, &to_insert)?;
-        dry_run::self_check_candidate_proof(
-            &parent_root,
-            &to_lookup,
-            &to_remove,
-            &to_insert,
-            &proof_bytes,
-            &new_root,
-        )?;
-        Ok((new_root, proof_bytes))
+        lazy_prover::prove(&self.tree, &to_lookup, &to_remove, &to_insert)
     }
 
     /// Verify a block's SHIPPED ADProofs against its declared
