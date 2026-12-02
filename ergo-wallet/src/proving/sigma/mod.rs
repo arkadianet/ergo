@@ -49,7 +49,7 @@ mod hints;
 mod serialize;
 mod tree;
 
-use build::{build_tree, can_prove};
+use build::{build_tree, can_respond};
 use fiat_shamir::fiat_shamir_bytes;
 use finalize::complete_tree;
 use serialize::serialize_tree;
@@ -110,13 +110,14 @@ fn prove_sigma_inner(
         _ => {}
     }
 
-    // Without a secret or a hint for a leaf it must prove, the prover would
-    // simulate that leaf and the proof would fail the self-check below, as if
-    // the prover were wrong. The OR and threshold arms of `build_tree` already
-    // check their children; this covers a single leaf and AND. A partial proof
-    // skips the check: other parties sign the leaves it lacks.
+    // Without a secret or another party's response for a leaf it must prove,
+    // the prover would simulate that leaf, or leave its response zero, and the
+    // proof would fail the self-check below as if the prover were wrong. The
+    // OR and threshold arms of `build_tree` already check their children; this
+    // covers a single leaf and AND. A partial proof skips the check: other
+    // parties sign the leaves it lacks.
     let root = NodePosition::crypto_tree_prefix();
-    if self_verify && !can_prove(proposition, secrets, hints, &root) {
+    if self_verify && !can_respond(proposition, secrets, hints, &root) {
         return Err(WalletError::MissingSecret(unprovable(
             proposition,
             secrets,
@@ -157,7 +158,7 @@ fn prove_sigma_inner(
     }
 }
 
-/// What the prover lacks to prove `prop`, which [`can_prove`] refused at
+/// What the prover lacks to prove `prop`, which [`can_respond`] refused at
 /// `position`. Through AND, it names the first child that cannot be proved.
 fn unprovable(
     prop: &SigmaBoolean,
@@ -180,7 +181,7 @@ fn unprovable(
             .enumerate()
             .find_map(|(i, child)| {
                 let at = position.child(i as u32);
-                (!can_prove(child, secrets, hints, &at))
+                (!can_respond(child, secrets, hints, &at))
                     .then(|| unprovable(child, secrets, hints, &at))
             })
             .map_or_else(

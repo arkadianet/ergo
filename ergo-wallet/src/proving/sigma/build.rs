@@ -460,11 +460,38 @@ pub(super) fn build_tree(
 /// hint lookups use `(image, position)` keys — matching what `build_tree`
 /// consumes. Without position-awareness, duplicate leaves (same image, different
 /// position) would both be counted as provable when only one has a hint.
+///
+/// A leaf that another party committed to (`RealCommitment`) counts, as it
+/// does for a first-round partial proof; see [`can_respond`] for a complete
+/// proof.
 pub(super) fn can_prove(
     prop: &SigmaBoolean,
     secrets: &SecretRegistry,
     hints: &HintsBag,
     current_position: &NodePosition,
+) -> bool {
+    probe(prop, secrets, hints, current_position, true)
+}
+
+/// Like [`can_prove`], but a leaf counts only when this prover can give its
+/// response: from a registry secret or a `RealSecretProof`. `build_tree`
+/// leaves the response of a leaf known only by its `RealCommitment` zero, so a
+/// complete proof needing one fails verification.
+pub(super) fn can_respond(
+    prop: &SigmaBoolean,
+    secrets: &SecretRegistry,
+    hints: &HintsBag,
+    current_position: &NodePosition,
+) -> bool {
+    probe(prop, secrets, hints, current_position, false)
+}
+
+fn probe(
+    prop: &SigmaBoolean,
+    secrets: &SecretRegistry,
+    hints: &HintsBag,
+    current_position: &NodePosition,
+    commitments: bool,
 ) -> bool {
     match prop {
         SigmaBoolean::TrivialProp(b) => *b,
@@ -475,13 +502,14 @@ pub(super) fn can_prove(
                         h,
                         crate::proving::hints::Hint::RealSecretProof(rsp)
                             if &rsp.image == prop && &rsp.position == current_position
-                    ) || matches!(
-                        h,
-                        // Another party committed to it and will sign it:
-                        // real for the purpose of choosing branches.
-                        crate::proving::hints::Hint::RealCommitment(rc)
-                            if &rc.image == prop && &rc.position == current_position
-                    )
+                    ) || commitments
+                        && matches!(
+                            h,
+                            // Another party committed to it and will sign it:
+                            // real for the purpose of choosing branches.
+                            crate::proving::hints::Hint::RealCommitment(rc)
+                                if &rc.image == prop && &rc.position == current_position
+                        )
                 })
         }
         SigmaBoolean::ProveDHTuple { .. } => {
@@ -503,26 +531,45 @@ pub(super) fn can_prove(
                         h_hint,
                         crate::proving::hints::Hint::RealSecretProof(rsp)
                             if &rsp.image == prop && &rsp.position == current_position
-                    ) || matches!(
-                        h_hint,
-                        crate::proving::hints::Hint::RealCommitment(rc)
-                            if &rc.image == prop && &rc.position == current_position
-                    )
+                    ) || commitments
+                        && matches!(
+                            h_hint,
+                            crate::proving::hints::Hint::RealCommitment(rc)
+                                if &rc.image == prop && &rc.position == current_position
+                        )
                 })
         }
-        SigmaBoolean::Cand(children) => children
-            .iter()
-            .enumerate()
-            .all(|(i, c)| can_prove(c, secrets, hints, &current_position.child(i as u32))),
-        SigmaBoolean::Cor(children) => children
-            .iter()
-            .enumerate()
-            .any(|(i, c)| can_prove(c, secrets, hints, &current_position.child(i as u32))),
+        SigmaBoolean::Cand(children) => children.iter().enumerate().all(|(i, c)| {
+            probe(
+                c,
+                secrets,
+                hints,
+                &current_position.child(i as u32),
+                commitments,
+            )
+        }),
+        SigmaBoolean::Cor(children) => children.iter().enumerate().any(|(i, c)| {
+            probe(
+                c,
+                secrets,
+                hints,
+                &current_position.child(i as u32),
+                commitments,
+            )
+        }),
         SigmaBoolean::Cthreshold { k, children } => {
             children
                 .iter()
                 .enumerate()
-                .filter(|(i, c)| can_prove(c, secrets, hints, &current_position.child(*i as u32)))
+                .filter(|(i, c)| {
+                    probe(
+                        c,
+                        secrets,
+                        hints,
+                        &current_position.child(*i as u32),
+                        commitments,
+                    )
+                })
                 .count()
                 >= *k as usize
         }
