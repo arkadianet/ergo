@@ -49,7 +49,7 @@ mod hints;
 mod serialize;
 mod tree;
 
-use build::build_tree;
+use build::{build_tree, can_prove};
 use fiat_shamir::fiat_shamir_bytes;
 use finalize::complete_tree;
 use serialize::serialize_tree;
@@ -110,6 +110,21 @@ fn prove_sigma_inner(
         _ => {}
     }
 
+    // Without a secret or a hint for a leaf it must prove, the prover would
+    // simulate that leaf and the proof would fail the self-check below, as if
+    // the prover were wrong. The OR and threshold arms of `build_tree` already
+    // check their children; this covers a single leaf and AND. A partial proof
+    // skips the check: other parties sign the leaves it lacks.
+    let root = NodePosition::crypto_tree_prefix();
+    if self_verify && !can_prove(proposition, secrets, hints, &root) {
+        return Err(WalletError::MissingSecret(unprovable(
+            proposition,
+            secrets,
+            hints,
+            &root,
+        )));
+    }
+
     // Compound node: three-phase algorithm.
     let tree = build_tree(
         proposition,
@@ -139,5 +154,42 @@ fn prove_sigma_inner(
     match ergo_sigma::verify::verify_sigma_proof(proposition, &proof, message) {
         Ok(true) => Ok((proof, cost)),
         _ => Err(WalletError::SelfVerifyFailed),
+    }
+}
+
+/// What the prover lacks to prove `prop`, which [`can_prove`] refused at
+/// `position`. Through AND, it names the first child that cannot be proved.
+fn unprovable(
+    prop: &SigmaBoolean,
+    secrets: &SecretRegistry,
+    hints: &HintsBag,
+    position: &NodePosition,
+) -> String {
+    match prop {
+        SigmaBoolean::TrivialProp(_) => "TrivialProp(false) is always unprovable".into(),
+        SigmaBoolean::ProveDlog(ge) => {
+            format!("no secret for ProveDlog({})", hex::encode(ge.as_bytes()))
+        }
+        SigmaBoolean::ProveDHTuple { u, v, .. } => format!(
+            "no secret for ProveDHTuple(u = {}, v = {})",
+            hex::encode(u.as_bytes()),
+            hex::encode(v.as_bytes())
+        ),
+        SigmaBoolean::Cand(children) => children
+            .iter()
+            .enumerate()
+            .find_map(|(i, child)| {
+                let at = position.child(i as u32);
+                (!can_prove(child, secrets, hints, &at))
+                    .then(|| unprovable(child, secrets, hints, &at))
+            })
+            .map_or_else(
+                || "AND with empty children".into(),
+                |missing| format!("AND proposition: {missing}"),
+            ),
+        SigmaBoolean::Cor(_) => "OR proposition: no branch is provable".into(),
+        SigmaBoolean::Cthreshold { k, .. } => {
+            format!("threshold k-of-n: fewer than k={k} branches are provable")
+        }
     }
 }
