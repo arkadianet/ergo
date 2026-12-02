@@ -100,6 +100,22 @@ pub struct RevalidationReport {
     pub unchecked: Vec<RevalidationFailure>,
     pub interrupted: bool,
     pub elapsed_seconds: u64,
+    /// What `--script-sharing verify` found; absent in the other modes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub script_sharing: Option<ScriptSharingCheck>,
+}
+
+/// The comparison of every script parse with the parsed script the box
+/// readers would have shared in its place.
+#[derive(Debug, Clone, Serialize)]
+pub struct ScriptSharingCheck {
+    /// Parses compared with a shared script.
+    pub compared: u64,
+    /// Comparisons that differed. Any is a defect in the sharing.
+    pub differences: u64,
+    /// The first difference found.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_difference: Option<String>,
 }
 
 /// What to check.
@@ -111,6 +127,8 @@ pub struct RevalidationRequest<'a> {
     /// Last height to check; the default is the applied tip.
     pub to: Option<u32>,
     pub check_reemission_rules: bool,
+    /// How box scripts are read; the node itself shares them.
+    pub script_sharing: ergo_ser::ergo_box::ScriptSharing,
 }
 
 /// Revalidate the stored chain. `interrupted` is polled between batches.
@@ -119,6 +137,7 @@ pub fn revalidate(
     interrupted: &AtomicBool,
 ) -> Result<RevalidationReport> {
     let started = Instant::now();
+    ergo_ser::ergo_box::set_script_sharing(request.script_sharing);
     let state_path = request.data_dir.join("state.redb");
     let index_path = request.data_dir.join("indexer.redb");
     if !index_path.is_file() {
@@ -257,6 +276,16 @@ pub fn revalidate(
         unchecked,
         interrupted: was_interrupted,
         elapsed_seconds: started.elapsed().as_secs(),
+        script_sharing: (request.script_sharing == ergo_ser::ergo_box::ScriptSharing::Verify).then(
+            || {
+                let report = ergo_ser::ergo_box::script_sharing_report();
+                ScriptSharingCheck {
+                    compared: report.compared,
+                    differences: report.differences,
+                    first_difference: report.first_difference,
+                }
+            },
+        ),
     })
 }
 
@@ -311,6 +340,7 @@ mod tests {
             from: None,
             to: None,
             check_reemission_rules: false,
+            script_sharing: ergo_ser::ergo_box::ScriptSharing::On,
         };
         let error = revalidate(&request, &AtomicBool::new(false)).unwrap_err();
         assert!(error.to_string().contains("indexer.redb"), "{error}");

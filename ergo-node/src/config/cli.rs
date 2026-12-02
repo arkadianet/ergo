@@ -72,6 +72,12 @@ pub enum Command {
         /// Also apply the re-emission spending rules a mining node checks.
         #[arg(long)]
         check_reemission_rules: bool,
+        /// How box scripts are read: `on` parses each script once and shares
+        /// it between the boxes that carry it, as the node does; `off` parses
+        /// every script; `verify` parses every script and compares it with
+        /// the shared one, failing on any difference.
+        #[arg(long, default_value = "on")]
+        script_sharing: String,
     },
     /// Discover tracked wallet holdings from current UTXOs; no historical blocks required.
     WalletScanUtxo {

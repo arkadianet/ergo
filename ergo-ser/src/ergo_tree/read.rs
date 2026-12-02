@@ -133,6 +133,7 @@ pub(super) fn read_ergo_tree_tracking_template(
                 >= super::JIT_ACTIVATION_VERSION as i8
         {
             let full = take_unparsed_size_region(r, tree_start, body_start, declared_size)?;
+            r.note_degraded_tree();
             return Ok((
                 unparsed_soft_fork_tree(version, has_size, constant_segregation, full, None),
                 true,
@@ -207,6 +208,8 @@ pub(super) fn read_ergo_tree_tracking_template(
             inner.set_val_bindings(r.val_bindings().cloned());
             let parsed = parse_body(&mut inner, header, has_size, constant_segregation);
             r.set_val_bindings(inner.val_bindings().cloned());
+            // Trees nested in the body that were kept unparsed.
+            r.add_degraded_trees(inner.degraded_trees());
             (
                 parsed,
                 inner.unresolved_method_checkpoint(),
@@ -261,6 +264,7 @@ pub(super) fn read_ergo_tree_tracking_template(
                 checkpoint.leaked_levels,
             );
             let full = take_unparsed_size_region(r, tree_start, body_start, declared_size)?;
+            r.note_degraded_tree();
             return Ok((
                 unparsed_soft_fork_tree(
                     version,
@@ -296,6 +300,7 @@ pub(super) fn read_ergo_tree_tracking_template(
                     .is_some_and(|tpe| tpe != crate::sigma_type::SigmaType::SSigmaProp)
                 {
                     let full = take_unparsed_size_region(r, tree_start, body_start, declared_size)?;
+                    r.note_degraded_tree();
                     return Ok((
                         unparsed_soft_fork_tree(
                             version,
@@ -341,6 +346,7 @@ pub(super) fn read_ergo_tree_tracking_template(
                 ));
                 leave_levels_open(r, entry_level, level_after, leaked_after);
                 let full = take_unparsed_size_region(r, tree_start, body_start, declared_size)?;
+                r.note_degraded_tree();
                 Ok((
                     unparsed_soft_fork_tree(
                         version,

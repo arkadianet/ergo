@@ -1,0 +1,937 @@
+//! A box's script: parsed once, then shared by every box carrying the same
+//! bytes.
+//!
+//! A few hundred scripts guard nearly every box on the chain, so the box
+//! readers keep the scripts they parsed and hand the same parsed tree to the
+//! next box that starts with the same bytes under the same reader settings.
+//! A shared script skips the parse, the acceptance gates and the canonical
+//! re-serialization, and allocates nothing for the tree or its bytes.
+//!
+//! Sharing is exact. A script is kept only when its parse depended on
+//! nothing but its own bytes and the reader's settings, so that equal leading
+//! bytes under equal settings give an equal parse:
+//!
+//! - It was read at the top level of its reader (`Settings::of`).
+//! - It was parsed against no earlier variable bindings, so every variable it
+//!   uses is one it binds itself (`read_box_script_in`).
+//! - No tree was kept unparsed during the parse, neither the script nor one
+//!   nested in a box it holds (`Before::finish`). The parser reads forward
+//!   only, except there: a size-delimited tree's body is parsed on whatever
+//!   bytes follow before the tree is given up, so that parse can depend on
+//!   bytes past the ones the script consumes.
+//!
+//! What a parse leaves on the reader besides the position (the group elements
+//! it recorded and the variable ids it bound) is kept with the script and put
+//! back on the reader each time it is shared.
+
+use std::collections::HashMap;
+use std::hash::{BuildHasher, BuildHasherDefault, Hasher, RandomState};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+
+use ergo_primitives::reader::{ReadError, VlqReader};
+
+use crate::ergo_tree::ErgoTree;
+use crate::error::WriteError;
+
+/// A box's script as the box readers keep it.
+pub(super) struct BoxScript {
+    pub(super) tree: Arc<ErgoTree>,
+    /// The bytes the script was read from.
+    pub(super) bytes: Arc<[u8]>,
+    /// See [`super::canonical_tree_bytes`].
+    pub(super) canonical_bytes: Result<Option<Vec<u8>>, WriteError>,
+}
+
+/// How the box readers use the shared scripts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScriptSharing {
+    /// Share parsed scripts between boxes. The default.
+    On,
+    /// Parse every script.
+    Off,
+    /// Parse every script and compare each parse with the shared script the
+    /// reader would have used. Differences are counted in
+    /// [`script_sharing_report`]. For checking the sharing itself.
+    Verify,
+}
+
+/// The outcome of [`ScriptSharing::Verify`] so far.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScriptSharingReport {
+    /// Parses that were compared with a shared script.
+    pub compared: u64,
+    /// Comparisons that differed.
+    pub differences: u64,
+    /// The first difference found.
+    pub first_difference: Option<String>,
+}
+
+static MODE: AtomicU8 = AtomicU8::new(0);
+static COMPARED: AtomicU64 = AtomicU64::new(0);
+static DIFFERENCES: AtomicU64 = AtomicU64::new(0);
+static FIRST_DIFFERENCE: Mutex<Option<String>> = Mutex::new(None);
+
+/// Choose how the box readers of this process use shared scripts.
+pub fn set_script_sharing(mode: ScriptSharing) {
+    let value = match mode {
+        ScriptSharing::On => 0,
+        ScriptSharing::Off => 1,
+        ScriptSharing::Verify => 2,
+    };
+    MODE.store(value, Ordering::Relaxed);
+}
+
+fn script_sharing() -> ScriptSharing {
+    match MODE.load(Ordering::Relaxed) {
+        0 => ScriptSharing::On,
+        1 => ScriptSharing::Off,
+        _ => ScriptSharing::Verify,
+    }
+}
+
+/// What [`ScriptSharing::Verify`] has found in this process.
+pub fn script_sharing_report() -> ScriptSharingReport {
+    ScriptSharingReport {
+        compared: COMPARED.load(Ordering::Relaxed),
+        differences: DIFFERENCES.load(Ordering::Relaxed),
+        first_difference: FIRST_DIFFERENCE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone(),
+    }
+}
+
+/// Read the script of a box at the reader's position: the parse, the
+/// acceptance gates of an untrusted reader, and the canonical bytes.
+pub(super) fn read_box_script(r: &mut VlqReader) -> Result<BoxScript, ReadError> {
+    read_box_script_in(script_sharing(), kept(), r)
+}
+
+fn read_box_script_in(
+    mode: ScriptSharing,
+    kept: &Kept,
+    r: &mut VlqReader,
+) -> Result<BoxScript, ReadError> {
+    let settings = match mode {
+        ScriptSharing::Off => None,
+        ScriptSharing::On | ScriptSharing::Verify => Settings::of(r),
+    };
+    let Some(settings) = settings else {
+        return parse_box_script(r).map(|(script, _)| script);
+    };
+    let start = r.position();
+    let rest = r.data_slice(start, start + r.remaining());
+    if rest.starts_with(&P2PK_HEAD) {
+        // Never kept (see `is_p2pk`), so not looked up either.
+        return parse_box_script(r).map(|(script, _)| script);
+    }
+    let shared = kept.lookup(&settings, rest);
+    if mode == ScriptSharing::On {
+        if let Some(shared) = shared {
+            shared.put_on(r, start);
+            return Ok(shared.script());
+        }
+    }
+
+    let before = Before::of(r, mode == ScriptSharing::Verify);
+    // A reader that has bound variables reads the script against none: a
+    // script that parses so uses only variables it binds itself, and parses
+    // the same after any other script. The earlier bindings go back after it.
+    let earlier = r
+        .val_bindings()
+        .filter(|bound| !bound.is_empty())
+        .cloned()
+        .map(|bound| (r.mark(), bound));
+    if earlier.is_some() {
+        r.set_val_bindings(Some(Default::default()));
+    }
+    let (script, wrapped) = match (parse_box_script(r), earlier.as_ref()) {
+        (Ok(parsed), _) => parsed,
+        (Err(error), None) => {
+            // Only `Verify` parses a script it could have shared.
+            if let Some(shared) = shared {
+                COMPARED.fetch_add(1, Ordering::Relaxed);
+                differs(&shared, "the parse failed");
+            }
+            return Err(error);
+        }
+        (Err(_), Some((mark, _))) => {
+            // It may use a variable an earlier script bound: read it as the
+            // reader stood. Such a script is not kept.
+            if let Some(shared) = shared {
+                COMPARED.fetch_add(1, Ordering::Relaxed);
+                differs(&shared, "the parse failed against no earlier bindings");
+            }
+            r.rewind(mark.clone());
+            return parse_box_script(r).map(|(script, _)| script);
+        }
+    };
+    let parsed = before.finish(r, &script, wrapped);
+    if let Some((_, mut bound)) = earlier {
+        bound.extend(r.val_bindings().into_iter().flatten().copied());
+        r.set_val_bindings(Some(bound));
+    }
+    if let Some(shared) = shared {
+        compare(&shared, &script, &before, r, start);
+    } else if let Some(parsed) = parsed {
+        kept.keep(settings, parsed);
+    }
+    Ok(script)
+}
+
+/// The whole of a box script read, as every box reader did it before scripts
+/// were shared. Also reports whether the tree was kept unparsed.
+fn parse_box_script(r: &mut VlqReader) -> Result<(BoxScript, bool), ReadError> {
+    let start = r.position();
+    let (tree, wrapped) = crate::ergo_tree::read_ergo_tree_tracking_wrap(r)?;
+    // Box-script ACCEPTANCE gates. Skipped only when the reader is decoding a
+    // TRUSTED, already-validated source (`VlqReader::trusted`): the node's own
+    // persisted block sections and indexer rows. A stored row can carry a
+    // high-version size-delimited (opaque) ErgoTree that a reader scoped to
+    // activated >= 2 hard-rejects; re-running consensus acceptance on data the
+    // node already accepted makes that row, and the block or rebuild that
+    // reads it, unreadable. The structural parse above still runs, so the
+    // script bytes and every identifier derived from them are the same either
+    // way. Untrusted block and transaction bytes keep the reader untrusted and
+    // run every gate; the tree-version gate is keyed to the activated script
+    // version the reader is scoped to (`check_tree_version_supported`):
+    // mainnet block 545,684 tx[1] output[0] holds the size-delimited
+    // `cd07021a8e6f59fd4a` (header version 5), accepted at a height whose
+    // activated version was below `VersionContext.JitActivationVersion`,
+    // where Scala's `require(ergoTreeVersion <= activatedVersion)` is inert.
+    if !r.is_trusted() {
+        crate::ergo_tree::check_tree_version_supported(
+            &tree,
+            crate::ergo_tree::reader_activated_script_version(r),
+        )?;
+        crate::ergo_tree::check_header_size_bit(&tree)?;
+        crate::ergo_tree::check_resolvable_methods(&tree)?;
+        crate::ergo_tree::check_sigma_prop_root(&tree)?;
+    }
+    let bytes: Arc<[u8]> = r.data_slice(start, r.position()).into();
+    let canonical_bytes = super::canonical_tree_bytes(&tree, &bytes);
+    Ok((
+        BoxScript {
+            tree: Arc::new(tree),
+            bytes,
+            canonical_bytes,
+        },
+        wrapped,
+    ))
+}
+
+/// The reader settings a script parse depends on. A script is shared only
+/// between readers whose settings are equal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Settings {
+    activated_script_version: Option<u8>,
+    embeddable_activated_version: Option<u8>,
+    trusted: bool,
+    strict_method_resolution: bool,
+    /// Whether the reader tracks variable bindings. One that does rejects a
+    /// variable used without a binding; one that does not accepts it, so a
+    /// script it parsed is no evidence for a reader that tracks.
+    tracks_bindings: bool,
+}
+
+/// Shorter scripts are cheap to parse and are not shared.
+const PREFIX_BYTES: usize = 16;
+
+/// The reads a script parse makes under the window of its box, before it sets
+/// its own: the header byte and the declared size, both within this many
+/// bytes of the script's start.
+const HEADER_BYTES: usize = 8;
+
+impl Settings {
+    /// The reader's settings, where the script at its position may be shared.
+    ///
+    /// `None` where the parse can depend on more than the settings and the
+    /// script's own bytes: inside another script (a box held in a constant),
+    /// after a script on the same reader was kept unparsed and left reader
+    /// levels open, or with too little of the box window left for the
+    /// script's header.
+    fn of(r: &VlqReader) -> Option<Self> {
+        let top_level = r.nesting_depth_base() == 0
+            && r.leaked_levels() == 0
+            && r.unresolved_method_checkpoint().is_none()
+            && r.ergo_tree_version().is_none()
+            && r.constant_pool_len().is_none();
+        let header_fits = r
+            .position_limit()
+            .is_none_or(|limit| r.position().saturating_add(HEADER_BYTES) <= limit);
+        if !top_level || !header_fits || r.collects_header_spans() || r.remaining() < PREFIX_BYTES {
+            return None;
+        }
+        Some(Self {
+            activated_script_version: r.activated_script_version(),
+            embeddable_activated_version: r.embeddable_activated_version(),
+            trusted: r.is_trusted(),
+            strict_method_resolution: r.strict_method_resolution(),
+            tracks_bindings: r.tracks_val_bindings(),
+        })
+    }
+}
+
+/// A parsed script with what its parse left on the reader.
+struct Shared {
+    settings: Settings,
+    bytes: Arc<[u8]>,
+    tree: Arc<ErgoTree>,
+    canonical_bytes: Result<Option<Vec<u8>>, WriteError>,
+    /// Group elements the parse recorded, in order.
+    group_elements: Box<[[u8; 33]]>,
+    /// Variable ids the parse bound.
+    bound: Box<[u32]>,
+    /// Set by a use; cleared when the script is passed over for removal.
+    used: AtomicBool,
+}
+
+impl Shared {
+    fn script(&self) -> BoxScript {
+        BoxScript {
+            tree: Arc::clone(&self.tree),
+            bytes: Arc::clone(&self.bytes),
+            canonical_bytes: self.canonical_bytes.clone(),
+        }
+    }
+
+    /// Leave the reader as the parse of this script from `start` left it.
+    fn put_on(&self, r: &mut VlqReader, start: usize) {
+        r.set_position(start + self.bytes.len());
+        for element in self.group_elements.iter() {
+            r.record_group_element(*element);
+        }
+        for id in self.bound.iter() {
+            r.bind_val(*id);
+        }
+    }
+}
+
+/// The reader state a parse can change, taken before it.
+struct Before {
+    group_elements: usize,
+    level: usize,
+    /// Trees kept unparsed before the parse.
+    degraded: usize,
+    /// The ids bound before the parse; taken only to verify.
+    bound: Option<std::collections::BTreeSet<u32>>,
+}
+
+/// A parse that may be shared: it ran to the end of a parsed tree, kept no
+/// tree unparsed on the way, and left nothing on the reader but its group
+/// elements and bindings.
+struct Parsed {
+    bytes: Arc<[u8]>,
+    tree: Arc<ErgoTree>,
+    canonical_bytes: Result<Option<Vec<u8>>, WriteError>,
+    group_elements: Box<[[u8; 33]]>,
+    bound: Box<[u32]>,
+}
+
+impl Before {
+    fn of(r: &VlqReader, verify: bool) -> Self {
+        Self {
+            group_elements: r.group_elements().len(),
+            level: r.scala_level(),
+            degraded: r.degraded_trees(),
+            bound: verify.then(|| r.val_bindings().cloned().unwrap_or_default()),
+        }
+    }
+
+    /// The parse just made on `r` against no earlier bindings, if it may be
+    /// shared: every id the reader holds is then one the script bound.
+    fn finish(&self, r: &VlqReader, script: &BoxScript, wrapped: bool) -> Option<Parsed> {
+        let clean = !wrapped
+            && r.degraded_trees() == self.degraded
+            && r.leaked_levels() == 0
+            && r.scala_level() == self.level
+            && r.unresolved_method_checkpoint().is_none();
+        if !clean || script.bytes.len() < PREFIX_BYTES || is_p2pk(&script.bytes) {
+            return None;
+        }
+        Some(Parsed {
+            bytes: Arc::clone(&script.bytes),
+            tree: Arc::clone(&script.tree),
+            canonical_bytes: script.canonical_bytes.clone(),
+            group_elements: r.group_elements()[self.group_elements..].into(),
+            bound: r
+                .val_bindings()
+                .map(|bound| bound.iter().copied().collect())
+                .unwrap_or_default(),
+        })
+    }
+}
+
+/// How a pay-to-public-key script starts; a 33-byte key follows.
+const P2PK_HEAD: [u8; 3] = [0x00, 0x08, 0xcd];
+
+/// A pay-to-public-key script. There are as many as there are addresses, and
+/// each is cheap to parse.
+fn is_p2pk(bytes: &[u8]) -> bool {
+    bytes.len() == 36 && bytes.starts_with(&P2PK_HEAD)
+}
+
+/// Record what a verifying parse found where a shared script exists.
+fn compare(shared: &Shared, script: &BoxScript, before: &Before, r: &VlqReader, start: usize) {
+    COMPARED.fetch_add(1, Ordering::Relaxed);
+    let group_elements = &r.group_elements()[before.group_elements..];
+    // What the shared script would leave bound; nothing on a reader that
+    // tracks no bindings.
+    let expected_bound = r.tracks_val_bindings().then(|| {
+        let mut bound = before.bound.clone().unwrap_or_default();
+        bound.extend(shared.bound.iter().copied());
+        bound
+    });
+    let difference = if r.position() != start + shared.bytes.len() {
+        "the parse ended elsewhere"
+    } else if script.bytes != shared.bytes {
+        "the script bytes differ"
+    } else if script.tree != shared.tree {
+        "the parsed tree differs"
+    } else if script.canonical_bytes != shared.canonical_bytes {
+        "the canonical bytes differ"
+    } else if group_elements != &shared.group_elements[..] {
+        "the recorded group elements differ"
+    } else if r.val_bindings() != expected_bound.as_ref() {
+        "the bound variables differ"
+    } else if r.degraded_trees() != before.degraded
+        || r.leaked_levels() != 0
+        || r.scala_level() != before.level
+        || r.unresolved_method_checkpoint().is_some()
+    {
+        "the parse kept a tree unparsed or left reader levels behind"
+    } else {
+        return;
+    };
+    differs(shared, difference);
+}
+
+/// Count a difference between a parse and the shared script, and keep the
+/// first for the report.
+fn differs(shared: &Shared, difference: &str) {
+    DIFFERENCES.fetch_add(1, Ordering::Relaxed);
+    let mut first = FIRST_DIFFERENCE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if first.is_none() {
+        let script: String = shared.bytes.iter().map(|b| format!("{b:02x}")).collect();
+        *first = Some(format!(
+            "{difference}: script {script} under {:?}",
+            shared.settings
+        ));
+    }
+}
+
+// ----- the kept scripts -----
+
+/// Kept scripts are spread over this many independently locked parts.
+const PARTS: usize = 16;
+/// Scripts kept per part.
+const PART_SCRIPTS: usize = 64;
+/// Script bytes kept per part. With [`PART_SCRIPTS`] this bounds the memory
+/// of the parsed trees whatever scripts a peer sends.
+const PART_BYTES: usize = 64 * 1024;
+/// Scripts kept under one leading [`PREFIX_BYTES`]: the instances of one
+/// contract differ only in later constants and are told apart by a full
+/// comparison.
+const PREFIX_SCRIPTS: usize = 16;
+
+/// Passes a hash computed once through to the map.
+#[derive(Default)]
+struct HashPassThrough(u64);
+
+impl Hasher for HashPassThrough {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("only u64 hashes are stored");
+    }
+    fn write_u64(&mut self, hash: u64) {
+        self.0 = hash;
+    }
+}
+
+#[derive(Default)]
+struct Part {
+    /// Scripts by the hash of their settings and leading bytes.
+    by_prefix: HashMap<u64, Vec<Arc<Shared>>, BuildHasherDefault<HashPassThrough>>,
+    scripts: usize,
+    bytes: usize,
+}
+
+struct Kept {
+    /// Keyed per process, so no peer can choose scripts that collide.
+    hasher: RandomState,
+    parts: [RwLock<Part>; PARTS],
+}
+
+fn kept() -> &'static Kept {
+    static KEPT: OnceLock<Kept> = OnceLock::new();
+    KEPT.get_or_init(Kept::new)
+}
+
+impl Kept {
+    fn new() -> Self {
+        Self {
+            hasher: RandomState::new(),
+            parts: std::array::from_fn(|_| RwLock::new(Part::default())),
+        }
+    }
+
+    fn hash(&self, settings: &Settings, prefix: &[u8]) -> u64 {
+        self.hasher.hash_one((settings, prefix))
+    }
+
+    fn part(&self, hash: u64) -> &RwLock<Part> {
+        // The map uses the low bits.
+        &self.parts[(hash >> 48) as usize % PARTS]
+    }
+
+    /// The kept script that `rest` starts with, under these settings.
+    fn lookup(&self, settings: &Settings, rest: &[u8]) -> Option<Arc<Shared>> {
+        let prefix = rest.get(..PREFIX_BYTES)?;
+        let hash = self.hash(settings, prefix);
+        let part = self
+            .part(hash)
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let shared = part
+            .by_prefix
+            .get(&hash)?
+            .iter()
+            .find(|shared| shared.settings == *settings && rest.starts_with(&shared.bytes))?;
+        // Written only on the first use after a removal pass, so scripts in
+        // steady use are only read here.
+        if !shared.used.load(Ordering::Relaxed) {
+            shared.used.store(true, Ordering::Relaxed);
+        }
+        Some(Arc::clone(shared))
+    }
+
+    /// Keep a parsed script for the boxes that follow.
+    fn keep(&self, settings: Settings, parsed: Parsed) {
+        if parsed.bytes.len() > PART_BYTES {
+            return;
+        }
+        let hash = self.hash(&settings, &parsed.bytes[..PREFIX_BYTES]);
+        let mut part = self
+            .part(hash)
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let part = &mut *part;
+        let same_prefix = part.by_prefix.entry(hash).or_default();
+        if same_prefix
+            .iter()
+            .any(|shared| shared.settings == settings && shared.bytes == parsed.bytes)
+        {
+            return;
+        }
+        if same_prefix.len() >= PREFIX_SCRIPTS {
+            // The first not used since it was kept or last passed over; where
+            // all were used, the oldest, and the rest start over.
+            let unused = same_prefix
+                .iter()
+                .position(|shared| !shared.used.load(Ordering::Relaxed));
+            if unused.is_none() {
+                for shared in same_prefix.iter() {
+                    shared.used.store(false, Ordering::Relaxed);
+                }
+            }
+            let removed = same_prefix.remove(unused.unwrap_or(0));
+            part.scripts -= 1;
+            part.bytes -= removed.bytes.len();
+        }
+        part.scripts += 1;
+        part.bytes += parsed.bytes.len();
+        same_prefix.push(Arc::new(Shared {
+            settings,
+            bytes: parsed.bytes,
+            tree: parsed.tree,
+            canonical_bytes: parsed.canonical_bytes,
+            group_elements: parsed.group_elements,
+            bound: parsed.bound,
+            // Not until a box after this one shares it.
+            used: AtomicBool::new(false),
+        }));
+        // Make room: scripts not used since the last pass go first, and every
+        // script passed over loses its mark, so a second pass always finishes.
+        let newest = same_prefix.last().map(Arc::as_ptr);
+        for _ in 0..2 {
+            if part.scripts <= PART_SCRIPTS && part.bytes <= PART_BYTES {
+                break;
+            }
+            let (mut scripts, mut bytes) = (part.scripts, part.bytes);
+            part.by_prefix.retain(|_, same_prefix| {
+                same_prefix.retain(|shared| {
+                    let full = scripts > PART_SCRIPTS || bytes > PART_BYTES;
+                    if !full || Some(Arc::as_ptr(shared)) == newest {
+                        return true;
+                    }
+                    if shared.used.swap(false, Ordering::Relaxed) {
+                        return true;
+                    }
+                    scripts -= 1;
+                    bytes -= shared.bytes.len();
+                    false
+                });
+                !same_prefix.is_empty()
+            });
+            part.scripts = scripts;
+            part.bytes = bytes;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ----- helpers -----
+
+    /// `{ val v = <key>; v }` over a constant public key: a script that
+    /// records a group element and binds a variable. `tag` goes into a second,
+    /// unused constant so each test reads a script of its own.
+    fn binding_script(tag: u8) -> Vec<u8> {
+        let mut script = vec![0x10, 0x02, 0x08, 0xcd];
+        script.extend_from_slice(&KEY);
+        script.extend_from_slice(&[0x02, tag & 0x7f]); // SByte constant
+        script.extend_from_slice(&[0xd8, 0x01, 0xd6, 0x01, 0x73, 0x00, 0x72, 0x01]);
+        script
+    }
+
+    /// The secp256k1 generator.
+    const KEY: [u8; 33] = [
+        0x02, 0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce, 0x87,
+        0x0b, 0x07, 0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81, 0x5b, 0x16,
+        0xf8, 0x17, 0x98,
+    ];
+
+    /// A box candidate: value, script, creation height 0, no tokens, no registers.
+    fn candidate_bytes(value: u8, script: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![value & 0x7f];
+        bytes.extend_from_slice(script);
+        bytes.extend_from_slice(&[0x00, 0x00, 0x00]);
+        bytes
+    }
+
+    /// A reader at the script of `candidate`, tracking bindings as the box
+    /// readers do.
+    fn at_script(candidate: &[u8]) -> VlqReader<'_> {
+        let mut r = VlqReader::new(candidate);
+        r.track_val_bindings();
+        r.get_u8().unwrap();
+        r
+    }
+
+    fn read(mode: ScriptSharing, kept: &Kept, r: &mut VlqReader) -> BoxScript {
+        read_box_script_in(mode, kept, r).unwrap()
+    }
+
+    fn settings() -> Settings {
+        Settings {
+            activated_script_version: None,
+            embeddable_activated_version: None,
+            trusted: false,
+            strict_method_resolution: false,
+            tracks_bindings: true,
+        }
+    }
+
+    /// A parse to keep, without a parser: `bytes` stand for the script.
+    fn parsed(bytes: Vec<u8>) -> Parsed {
+        let tree = read_box_script_in(
+            ScriptSharing::Off,
+            &Kept::new(),
+            &mut at_script(&candidate_bytes(1, &binding_script(0))),
+        )
+        .unwrap()
+        .tree;
+        Parsed {
+            bytes: bytes.into(),
+            tree,
+            canonical_bytes: Ok(None),
+            group_elements: Box::new([]),
+            bound: Box::new([]),
+        }
+    }
+
+    // ----- happy path -----
+
+    #[test]
+    fn boxes_with_the_same_script_share_one_parsed_tree() {
+        let kept = Kept::new();
+        let script = binding_script(1);
+        let first = candidate_bytes(1, &script);
+        let second = candidate_bytes(2, &script);
+        let a = read(ScriptSharing::On, &kept, &mut at_script(&first));
+        let b = read(ScriptSharing::On, &kept, &mut at_script(&second));
+        assert!(Arc::ptr_eq(&a.tree, &b.tree));
+        assert!(Arc::ptr_eq(&a.bytes, &b.bytes));
+        assert_eq!(&a.bytes[..], &script[..]);
+        assert_eq!(a.canonical_bytes, Ok(None));
+    }
+
+    #[test]
+    fn a_shared_script_leaves_the_reader_as_its_parse_did() {
+        let kept = Kept::new();
+        let script = binding_script(2);
+        let candidate = candidate_bytes(1, &script);
+
+        let mut parsing = at_script(&candidate);
+        let unshared = read(ScriptSharing::Off, &kept, &mut parsing);
+        assert_eq!(parsing.group_elements(), &[KEY]);
+        assert!(parsing.is_val_bound(1));
+
+        read(ScriptSharing::On, &kept, &mut at_script(&candidate));
+        let mut sharing = at_script(&candidate);
+        let shared = read(ScriptSharing::On, &kept, &mut sharing);
+        assert!(!Arc::ptr_eq(&unshared.tree, &shared.tree));
+        assert_eq!(unshared.tree, shared.tree);
+        assert_eq!(sharing.position(), parsing.position());
+        assert_eq!(sharing.group_elements(), parsing.group_elements());
+        assert_eq!(sharing.val_bindings(), parsing.val_bindings());
+        assert_eq!(sharing.scala_level(), parsing.scala_level());
+        // The fields after the script read on.
+        assert_eq!(sharing.get_u32_exact().unwrap(), 0);
+    }
+
+    #[test]
+    fn a_script_is_shared_after_another_script_bound_variables() {
+        let kept = Kept::new();
+        let script = binding_script(3);
+        let candidate = candidate_bytes(1, &script);
+        let first = read(ScriptSharing::On, &kept, &mut at_script(&candidate));
+
+        let mut later = at_script(&candidate);
+        later.bind_val(7);
+        let shared = read(ScriptSharing::On, &kept, &mut later);
+        assert!(Arc::ptr_eq(&first.tree, &shared.tree));
+        assert!(later.is_val_bound(7) && later.is_val_bound(1));
+    }
+
+    #[test]
+    fn verify_parses_and_finds_no_difference_from_the_shared_script() {
+        let kept = Kept::new();
+        let script = binding_script(4);
+        let candidate = candidate_bytes(1, &script);
+        let first = read(ScriptSharing::Verify, &kept, &mut at_script(&candidate));
+        let compared = script_sharing_report().compared;
+
+        let mut later = at_script(&candidate);
+        later.bind_val(7);
+        let verified = read(ScriptSharing::Verify, &kept, &mut later);
+        assert!(!Arc::ptr_eq(&first.tree, &verified.tree));
+        let report = script_sharing_report();
+        assert!(report.compared > compared);
+        assert_eq!(report.differences, 0, "{:?}", report.first_difference);
+    }
+
+    #[test]
+    fn the_kept_scripts_stay_within_their_bounds() {
+        let kept = Kept::new();
+        for n in 0..5_000u32 {
+            let mut bytes = n.to_be_bytes().repeat(4);
+            bytes.resize(16 + (n as usize % 3_000), 0xaa);
+            kept.keep(settings(), parsed(bytes));
+        }
+        let mut scripts = 0;
+        for part in &kept.parts {
+            let part = part.read().unwrap();
+            let held: usize = part.by_prefix.values().map(Vec::len).sum();
+            let bytes: usize = part
+                .by_prefix
+                .values()
+                .flatten()
+                .map(|shared| shared.bytes.len())
+                .sum();
+            assert_eq!((held, bytes), (part.scripts, part.bytes));
+            assert!(held <= PART_SCRIPTS && bytes <= PART_BYTES);
+            scripts += held;
+        }
+        assert!(scripts > 0);
+        // The script kept last is still there.
+        let mut last = 4_999u32.to_be_bytes().repeat(4);
+        last.resize(16 + 4_999 % 3_000, 0xaa);
+        assert!(kept.lookup(&settings(), &last).is_some());
+    }
+
+    #[test]
+    fn a_script_in_use_outlasts_the_others_of_its_contract() {
+        let kept = Kept::new();
+        let instance = |n: u8| {
+            let mut bytes = vec![0x5a; PREFIX_BYTES];
+            bytes.push(n);
+            bytes
+        };
+        kept.keep(settings(), parsed(instance(0)));
+        for n in 1..=3 * PREFIX_SCRIPTS as u8 {
+            assert!(kept.lookup(&settings(), &instance(0)).is_some());
+            kept.keep(settings(), parsed(instance(n)));
+        }
+        assert!(kept.lookup(&settings(), &instance(0)).is_some());
+        assert!(kept.lookup(&settings(), &instance(1)).is_none());
+    }
+
+    // ----- error paths -----
+
+    #[test]
+    fn a_script_read_after_another_bound_variables_is_kept() {
+        let kept = Kept::new();
+        let script = binding_script(5);
+        let candidate = candidate_bytes(1, &script);
+        let mut later = at_script(&candidate);
+        later.bind_val(7);
+        read(ScriptSharing::On, &kept, &mut later);
+        assert!(later.is_val_bound(7) && later.is_val_bound(1));
+        // Kept with its own binding only.
+        let shared = kept.lookup(&settings(), &script).unwrap();
+        assert_eq!(&shared.bound[..], &[1]);
+    }
+
+    #[test]
+    fn a_script_using_an_earlier_scripts_variable_is_read_and_not_kept() {
+        let kept = Kept::new();
+        // `{ v1 }` over two unused constants: variable 1 is never bound here.
+        let mut script = vec![0x10, 0x02, 0x08, 0xcd];
+        script.extend_from_slice(&KEY);
+        script.extend_from_slice(&[0x02, 0x09, 0x72, 0x01]);
+        let candidate = candidate_bytes(1, &script);
+
+        let mut alone = at_script(&candidate);
+        assert!(read_box_script_in(ScriptSharing::On, &kept, &mut alone).is_err());
+
+        let mut unshared = at_script(&candidate);
+        unshared.bind_val(1);
+        let expected = read(ScriptSharing::Off, &kept, &mut unshared);
+        for _ in 0..2 {
+            let mut later = at_script(&candidate);
+            later.bind_val(1);
+            let read = read(ScriptSharing::On, &kept, &mut later);
+            assert_eq!(read.tree, expected.tree);
+            assert_eq!(later.position(), unshared.position());
+            assert_eq!(later.group_elements(), unshared.group_elements());
+            assert_eq!(later.val_bindings(), unshared.val_bindings());
+            assert_eq!(later.position_limit(), unshared.position_limit());
+            assert!(kept.lookup(&settings(), &script).is_none());
+        }
+    }
+
+    #[test]
+    fn a_script_holding_a_box_whose_script_is_kept_unparsed_is_not_kept() {
+        let kept = Kept::new();
+        // Constants: a box and a key; the body is the key. The box's script
+        // is size-delimited with a Long root, so it is kept as its bytes
+        // (rule 1001) after its body was parsed on the bytes that follow.
+        let mut script = vec![0x10, 0x02, 0x63];
+        script.push(0x01); // box value
+        script.extend_from_slice(&[0x08, 0x02, 0x05, 0x01]); // box script
+        script.extend_from_slice(&[0x00, 0x00, 0x00]); // height, tokens, registers
+        script.extend_from_slice(&[0x11; 32]); // transaction id
+        script.push(0x00); // output index
+        script.extend_from_slice(&[0x08, 0xcd]);
+        script.extend_from_slice(&KEY);
+        script.extend_from_slice(&[0x73, 0x01]);
+        let candidate = candidate_bytes(1, &script);
+        let mut r = at_script(&candidate);
+        let read = read(ScriptSharing::On, &kept, &mut r);
+        assert!(!matches!(read.tree.body, crate::opcode::Expr::Unparsed(_)));
+        assert_eq!(&read.bytes[..], &script[..]);
+        assert_eq!(r.degraded_trees(), 1);
+        assert!(kept.lookup(&settings(), &script).is_none());
+    }
+
+    #[test]
+    fn readers_with_other_settings_do_not_share() {
+        let kept = Kept::new();
+        let script = binding_script(6);
+        let candidate = candidate_bytes(1, &script);
+        let untrusted = read(ScriptSharing::On, &kept, &mut at_script(&candidate));
+        let mut trusted_reader = at_script(&candidate);
+        trusted_reader.set_trusted(true);
+        let trusted = read(ScriptSharing::On, &kept, &mut trusted_reader);
+        let mut activated_reader = at_script(&candidate);
+        activated_reader.set_activated_script_version(Some(3));
+        let activated = read(ScriptSharing::On, &kept, &mut activated_reader);
+        assert!(!Arc::ptr_eq(&untrusted.tree, &trusted.tree));
+        assert!(!Arc::ptr_eq(&untrusted.tree, &activated.tree));
+        assert!(!Arc::ptr_eq(&trusted.tree, &activated.tree));
+    }
+
+    #[test]
+    fn a_reader_that_tracks_no_bindings_shares_only_with_its_like() {
+        let kept = Kept::new();
+        // `{ v }`: a variable used and never bound. A reader that tracks
+        // bindings rejects it, one that does not reads it.
+        let mut script = vec![0x10, 0x02, 0x08, 0xcd];
+        script.extend_from_slice(&KEY);
+        script.extend_from_slice(&[0x02, 0x08, 0x72, 0x01]);
+        let candidate = candidate_bytes(1, &script);
+        let untracked = |candidate| {
+            let mut r = at_script(candidate);
+            r.set_val_bindings(None);
+            r
+        };
+        let first = read(ScriptSharing::On, &kept, &mut untracked(&candidate));
+        let mut again = untracked(&candidate);
+        let second = read(ScriptSharing::On, &kept, &mut again);
+        assert!(Arc::ptr_eq(&first.tree, &second.tree));
+        assert!(!again.tracks_val_bindings());
+        assert!(read_box_script_in(ScriptSharing::On, &kept, &mut at_script(&candidate)).is_err());
+    }
+
+    #[test]
+    fn public_key_scripts_and_short_scripts_are_not_kept() {
+        let kept = Kept::new();
+        let mut p2pk = vec![0x00, 0x08, 0xcd];
+        p2pk.extend_from_slice(&KEY);
+        let short = [0x00, 0x08, 0xd3];
+        for script in [&p2pk[..], &short[..]] {
+            // Padded so the reader has a full prefix after a short script.
+            let mut candidate = candidate_bytes(1, script);
+            candidate.resize(64, 0);
+            read(ScriptSharing::On, &kept, &mut at_script(&candidate));
+            assert!(kept.lookup(&settings(), &candidate[1..]).is_none());
+        }
+    }
+
+    #[test]
+    fn a_script_kept_unparsed_is_not_kept() {
+        let kept = Kept::new();
+        // Size-delimited, 20 bytes declared; the root `05 01` is a Long, so
+        // the tree is kept as its bytes (rule 1001).
+        let mut script = vec![0x08, 20, 0x05, 0x01];
+        script.resize(22, 0);
+        let candidate = candidate_bytes(1, &script);
+        let mut r = at_script(&candidate);
+        r.set_trusted(true);
+        let read = read(ScriptSharing::On, &kept, &mut r);
+        assert!(matches!(read.tree.body, crate::opcode::Expr::Unparsed(_)));
+        let trusted = Settings {
+            trusted: true,
+            ..settings()
+        };
+        assert!(kept.lookup(&trusted, &script).is_none());
+    }
+
+    #[test]
+    fn a_script_inside_another_is_not_shared() {
+        let kept = Kept::new();
+        let script = binding_script(7);
+        let candidate = candidate_bytes(1, &script);
+        read(ScriptSharing::On, &kept, &mut at_script(&candidate));
+        for nest in [
+            |r: &mut VlqReader| r.set_nesting_depth_base(1),
+            |r: &mut VlqReader| r.set_leaked_levels(1),
+            |r: &mut VlqReader| r.set_ergo_tree_version(Some(0)),
+            |r: &mut VlqReader| r.set_constant_pool_len(Some(0)),
+            |r: &mut VlqReader| r.set_position_limit(Some(2)),
+        ] {
+            let mut r = at_script(&candidate);
+            nest(&mut r);
+            assert!(Settings::of(&r).is_none());
+        }
+        assert!(Settings::of(&at_script(&candidate)).is_some());
+    }
+}
