@@ -14,7 +14,9 @@ use ergo_primitives::group_element::GroupElement;
 use ergo_ser::sigma_value::SigmaBoolean;
 use ergo_sigma::verify::verify_sigma_proof;
 use ergo_wallet::proving::dht::prove_dht;
-use ergo_wallet::proving::hints::{FirstProverMessage, Hint, HintsBag, OwnCommitment};
+use ergo_wallet::proving::hints::{
+    FirstProverMessage, Hint, HintsBag, OwnCommitment, RealCommitment,
+};
 use ergo_wallet::proving::node_position::NodePosition;
 use ergo_wallet::proving::randomness::{ProvingRng, Sha256DerivedRng};
 use ergo_wallet::proving::schnorr::prove_schnorr;
@@ -725,6 +727,138 @@ fn threshold_unprovable_fails() {
         matches!(result, Err(WalletError::MissingSecret(_))),
         "threshold(2-of-3) with only 1 secret must fail with MissingSecret, got {result:?}",
     );
+}
+
+/// Prove `prop` with `reg` and no hints, expecting `MissingSecret`; returns
+/// its message.
+fn assert_missing_secret(prop: &SigmaBoolean, reg: &SecretRegistry, label: &[u8]) -> String {
+    use ergo_wallet::WalletError;
+    let mut rng = deterministic_rng(label);
+    match prove_sigma(prop, reg, label, &HintsBag::empty(), &mut rng) {
+        Err(WalletError::MissingSecret(message)) => message,
+        other => panic!(
+            "{}: expected MissingSecret, got {other:?}",
+            String::from_utf8_lossy(label)
+        ),
+    }
+}
+
+#[test]
+fn single_dlog_without_secret_is_missing_secret() {
+    let foreign = pubkey_from_scalar(&test_scalar(0x51));
+    let message = assert_missing_secret(
+        &dlog_proposition(&foreign),
+        &SecretRegistry::empty(),
+        b"single-dlog-no-secret",
+    );
+    assert_eq!(
+        message,
+        format!("no secret for ProveDlog({})", hex::encode(foreign))
+    );
+    // A registry with other keys does not change that.
+    let own = test_scalar(0x52);
+    assert_missing_secret(
+        &dlog_proposition(&foreign),
+        &registry_with_dlog(&pubkey_from_scalar(&own), own),
+        b"single-dlog-other-secret",
+    );
+}
+
+#[test]
+fn single_dht_without_secret_is_missing_secret() {
+    let (prop, _) = dht_proposition(&test_scalar(0x53));
+    assert_missing_secret(&prop, &SecretRegistry::empty(), b"single-dht-no-secret");
+}
+
+#[test]
+fn and_with_a_foreign_key_is_missing_secret() {
+    let own = test_scalar(0x54);
+    let own_pk = pubkey_from_scalar(&own);
+    let foreign_pk = pubkey_from_scalar(&test_scalar(0x55));
+    let reg = registry_with_dlog(&own_pk, own);
+    let message = assert_missing_secret(
+        &cand(vec![
+            dlog_proposition(&own_pk),
+            dlog_proposition(&foreign_pk),
+        ]),
+        &reg,
+        b"and-foreign-second",
+    );
+    assert_eq!(
+        message,
+        format!(
+            "AND proposition: no secret for ProveDlog({})",
+            hex::encode(foreign_pk)
+        )
+    );
+    assert_missing_secret(
+        &cand(vec![
+            dlog_proposition(&foreign_pk),
+            dlog_proposition(&own_pk),
+        ]),
+        &reg,
+        b"and-foreign-first",
+    );
+    // Under an OR whose other branch is provable, the same AND is simulated
+    // and the proof succeeds.
+    let prop = cor(vec![
+        cand(vec![
+            dlog_proposition(&own_pk),
+            dlog_proposition(&foreign_pk),
+        ]),
+        dlog_proposition(&own_pk),
+    ]);
+    let message = b"or-of-unprovable-and";
+    let mut rng = deterministic_rng(message);
+    let (proof, _) = prove_sigma(&prop, &reg, message, &HintsBag::empty(), &mut rng)
+        .expect("the OR's second branch is provable");
+    assert!(verify_sigma_proof(&prop, &proof, message).expect("verify should not error"));
+}
+
+#[test]
+fn a_commitment_alone_is_missing_secret() {
+    // Another party committed to the foreign key but has not responded: a
+    // complete proof cannot be finished, though a first-round partial one can.
+    use ergo_wallet::proving::sigma::prove_sigma_partial;
+    use ergo_wallet::WalletError;
+    let own = test_scalar(0x56);
+    let own_pk = pubkey_from_scalar(&own);
+    let foreign_pk = pubkey_from_scalar(&test_scalar(0x57));
+    let committed = |position: NodePosition| {
+        let mut bag = HintsBag::empty();
+        bag.add(Hint::RealCommitment(RealCommitment {
+            image: dlog_proposition(&foreign_pk),
+            commitment: FirstProverMessage::Schnorr(pubkey_from_scalar(&test_scalar(0x58))),
+            position,
+        }));
+        bag
+    };
+    let root = NodePosition::crypto_tree_prefix();
+    let cases = [
+        (
+            dlog_proposition(&foreign_pk),
+            committed(root.clone()),
+            SecretRegistry::empty(),
+        ),
+        (
+            cand(vec![
+                dlog_proposition(&own_pk),
+                dlog_proposition(&foreign_pk),
+            ]),
+            committed(root.child(1)),
+            registry_with_dlog(&own_pk, own),
+        ),
+    ];
+    for (prop, bag, reg) in cases {
+        let message = b"commitment-alone";
+        let result = prove_sigma(&prop, &reg, message, &bag, &mut deterministic_rng(message));
+        assert!(
+            matches!(&result, Err(WalletError::MissingSecret(m)) if m.contains(&hex::encode(foreign_pk))),
+            "{prop:?}: expected MissingSecret, got {result:?}"
+        );
+        prove_sigma_partial(&prop, &reg, message, &bag, &mut deterministic_rng(message))
+            .expect("a partial proof leaves the committed leaf to its signer");
+    }
 }
 
 // ===== Group C.6 — Prover orchestrator tests =====
