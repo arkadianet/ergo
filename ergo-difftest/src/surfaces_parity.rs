@@ -43,8 +43,9 @@ pub(super) trait ParityNormalize {
         false
     }
 
-    /// A Boolean leaf becomes a constant whose data read adds one level.
-    fn has_depth_expanding_boolean(&self) -> bool {
+    /// A node at the deepest expression level reads one level deeper once
+    /// written: a Boolean leaf, or a pre-v3 constant under a builder Upcast.
+    fn has_depth_expanding_write(&self) -> bool {
         false
     }
 
@@ -148,8 +149,8 @@ impl<A: ParityNormalize, B: ParityNormalize> ParityNormalize for (A, B) {
     fn has_pending_upcast_strip(&self) -> bool {
         self.0.has_pending_upcast_strip() || self.1.has_pending_upcast_strip()
     }
-    fn has_depth_expanding_boolean(&self) -> bool {
-        self.0.has_depth_expanding_boolean() || self.1.has_depth_expanding_boolean()
+    fn has_depth_expanding_write(&self) -> bool {
+        self.0.has_depth_expanding_write() || self.1.has_depth_expanding_write()
     }
     fn retained_boxes(&self) -> Vec<RetainedBox<'_>> {
         let mut boxes = self.0.retained_boxes();
@@ -175,9 +176,8 @@ impl<T: ParityNormalize> ParityNormalize for Vec<T> {
     fn has_pending_upcast_strip(&self) -> bool {
         self.iter().any(ParityNormalize::has_pending_upcast_strip)
     }
-    fn has_depth_expanding_boolean(&self) -> bool {
-        self.iter()
-            .any(ParityNormalize::has_depth_expanding_boolean)
+    fn has_depth_expanding_write(&self) -> bool {
+        self.iter().any(ParityNormalize::has_depth_expanding_write)
     }
     fn parity_normalized(&self, after_write: bool) -> impl PartialEq {
         self.iter()
@@ -582,24 +582,33 @@ impl ParityNormalize for ErgoTree {
             if matches!(raw.validation_error, Some((1014, _))) && raw.bytes == bytes)
     }
 
-    fn has_depth_expanding_boolean(&self) -> bool {
-        let mut stack = vec![(&self.body, 0)];
-        while let Some((expr, depth)) = stack.pop() {
-            if depth == 109
-                && matches!(
-                    expr,
-                    Expr::Const {
-                        tpe: SigmaType::SBoolean,
-                        ..
-                    }
-                )
-            {
-                return true;
+    /// Both writers emit a node that the next read takes past the 110 limit:
+    /// - a Boolean leaf at depth 109, written as a constant whose data read
+    ///   adds a level;
+    /// - below tree v3, a node under an `Upcast` that does not read back at its
+    ///   own depth once written. The builder inserts such casts without reading
+    ///   them; written out, the cast is read as well. If every cast above the
+    ///   node had been read, the input itself would have failed, so at least
+    ///   one was inserted. sigma-state 6.0.6 writes the same bytes and rejects
+    ///   them (nightly_roundtrip_2026_12_04.tsv).
+    fn has_depth_expanding_write(&self) -> bool {
+        let mut stack = vec![(&self.body, 0, false)];
+        while let Some((expr, depth, under_cast)) = stack.pop() {
+            match expr {
+                Expr::Const {
+                    tpe: SigmaType::SBoolean,
+                    ..
+                } if depth == 109 => return true,
+                _ if self.version < 3 && under_cast && exceeds_depth(expr, depth, self.version) => {
+                    return true;
+                }
+                _ => {}
             }
+            let is_cast = matches!(expr, Expr::Op(IrNode { opcode: 0x7e, .. }));
             stack.extend(
                 ergo_ser::opcode::children(expr)
                     .into_iter()
-                    .map(|c| (c, depth + 1)),
+                    .map(|c| (c, depth + 1, under_cast || is_cast)),
             );
         }
         false
@@ -630,6 +639,22 @@ impl ParityNormalize for ErgoTree {
         }
         boxes
     }
+}
+
+/// Whether `expr`, written as this tree version writes it and read back as an
+/// expression at `depth`, fails the expression depth limit. The reader itself
+/// decides, so its per-node level rules are not copied here.
+fn exceeds_depth(expr: &Expr, depth: usize, tree_version: u8) -> bool {
+    let mut w = ergo_primitives::writer::VlqWriter::new();
+    if ergo_ser::opcode::write_expr_versioned(&mut w, expr, tree_version).is_err() {
+        return false;
+    }
+    let bytes = w.result();
+    let mut r = ergo_primitives::reader::VlqReader::new(&bytes).with_activated_script_version(3);
+    matches!(
+        ergo_ser::opcode::parse_expr(&mut r, depth, tree_version),
+        Err(ergo_primitives::reader::ReadError::DepthLimitExceeded { max: 110 })
+    )
 }
 
 // Explicit views preserve every other field, including private wire caches.
@@ -710,7 +735,7 @@ macro_rules! view {
                 let _ = $v;
                 $pending
             }
-            fn has_depth_expanding_boolean(&self) -> bool {
+            fn has_depth_expanding_write(&self) -> bool {
                 let $v = self;
                 let _ = $v;
                 $bools
@@ -851,7 +876,7 @@ view!(
     },
     v.ergo_tree().has_pending_upcast_strip(),
     Some(4096),
-    v.ergo_tree().has_depth_expanding_boolean(),
+    v.ergo_tree().has_depth_expanding_write(),
     v.ergo_tree().has_type_depth_expansion() || v.additional_registers().has_type_depth_expansion()
 );
 view!(
@@ -867,7 +892,7 @@ view!(
     v.candidate.retained_boxes(),
     v.candidate.has_pending_upcast_strip(),
     None,
-    v.candidate.has_depth_expanding_boolean(),
+    v.candidate.has_depth_expanding_write(),
     v.candidate.has_type_depth_expansion()
 );
 view!(
@@ -891,7 +916,7 @@ view!(
     },
     v.output_candidates.has_pending_upcast_strip(),
     None,
-    v.output_candidates.has_depth_expanding_boolean(),
+    v.output_candidates.has_depth_expanding_write(),
     v.inputs.has_type_depth_expansion() || v.output_candidates.has_type_depth_expansion()
 );
 view!(
@@ -915,7 +940,7 @@ view!(
     },
     v.output_candidates.has_pending_upcast_strip(),
     None,
-    v.output_candidates.has_depth_expanding_boolean(),
+    v.output_candidates.has_depth_expanding_write(),
     v.inputs.has_type_depth_expansion() || v.output_candidates.has_type_depth_expansion()
 );
 view!(
@@ -927,7 +952,7 @@ view!(
     v.transactions.retained_boxes(),
     v.transactions.has_pending_upcast_strip(),
     None,
-    v.transactions.has_depth_expanding_boolean(),
+    v.transactions.has_depth_expanding_write(),
     v.transactions.has_type_depth_expansion()
 );
 

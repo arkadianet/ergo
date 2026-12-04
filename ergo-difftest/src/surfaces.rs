@@ -37,8 +37,28 @@ const MAX_UPCAST_STRIP_ROUNDS: usize = 110;
 /// Mainnet's activated script version (protocol 6.0).
 const CURRENT_ACTIVATED_VERSION: u8 = 3;
 
-fn is_boolean_depth_limit_error(error: &ReadError) -> bool {
+fn is_expr_depth_limit_error(error: &ReadError) -> bool {
     is_depth_limit_error(error, 110)
+}
+
+/// A read that ran out of input: a fixed-width read, a VLQ, or the bytes a
+/// size-delimited tree's wrap takes (`take_unparsed_size_region` in
+/// ergo-ser/src/ergo_tree/read.rs reports a byte count past the buffer end as
+/// a non-negative count, and a negative one separately).
+fn is_out_of_input(error: &ReadError) -> bool {
+    match error {
+        ReadError::UnexpectedEnd { .. }
+        | ReadError::Vlq(ergo_primitives::vlq::VlqError::UnexpectedEnd) => true,
+        ReadError::InvalidData(message) => message
+            .strip_prefix("ErgoTree declared size ")
+            .and_then(|rest| {
+                rest.split_once(" yields an out-of-range UnparsedErgoTree byte count ")
+            })
+            .is_some_and(|(declared, count)| {
+                declared.parse::<i32>().is_ok() && count.parse::<u64>().is_ok()
+            }),
+        _ => false,
+    }
 }
 
 fn is_depth_limit_error(error: &ReadError, max: usize) -> bool {
@@ -108,10 +128,11 @@ where
     let v2 = match decode(&mut r2) {
         Ok(v) => v,
         Err(e) => {
-            // Scala writes TrueLeaf/FalseLeaf as Boolean constants. At the
-            // last expression level their added data-value read exceeds 110.
-            // Exempt only this AST shape and the matching depth failure.
-            if is_boolean_depth_limit_error(&e) && v1.has_depth_expanding_boolean() {
+            // A node at the last expression level can read one level deeper
+            // once written (a Boolean leaf, or a pre-v3 constant under a
+            // builder Upcast; see `has_depth_expanding_write`). Exempt only
+            // these AST shapes and the matching depth failure.
+            if is_expr_depth_limit_error(&e) && v1.has_depth_expanding_write() {
                 return Outcome::WriteRejected;
             }
             // 6.0.7 counts deserialize calls rather than constructed layers.
@@ -137,14 +158,16 @@ where
             // A size-delimited tree's body parse can read past the last byte the
             // value consumes. When the consumed prefix alone also runs out of
             // input, the verdict rested on trailing bytes no writer reproduces.
-            // Scala shares this: for the transaction seed in
-            // nightly_roundtrip_2026_10_31.tsv, sigma-state 6.0.6 accepts the
-            // input, writes exactly our bytes, and rejects both those and the
-            // consumed prefix.
-            if matches!(e, ReadError::UnexpectedEnd { .. }) && r1.position() < input.len() {
+            // The output can then fail in any way, because the writer also
+            // rewrites bytes inside the value that the look-ahead read (an
+            // overlong VLQ, a Boolean byte). Scala shares this: for the
+            // transaction and constant seeds in nightly_roundtrip_2026_10_31.tsv
+            // and nightly_roundtrip_2026_12_04.tsv, sigma-state 6.0.6 accepts
+            // the input, writes exactly our bytes, and rejects them.
+            if r1.position() < input.len() {
                 let mut prefix = VlqReader::new(&input[..r1.position()])
                     .with_activated_script_version(CURRENT_ACTIVATED_VERSION);
-                if matches!(decode(&mut prefix), Err(ReadError::UnexpectedEnd { .. })) {
+                if decode(&mut prefix).is_err_and(|e| is_out_of_input(&e)) {
                     return Outcome::WriteRejected;
                 }
             }
@@ -267,6 +290,12 @@ where
             // first (see the pending-strip case above): sigma-state 6.0.2
             // writes each pass identically and rejects the same pass.
             Err(ReadError::HardReject(_)) => return Outcome::WriteRejected,
+            // A cast the last read inserted is now written out, which can take
+            // a constant at depth 109 past the limit; sigma-state 6.0.6 writes
+            // and rejects the same bytes (nightly_roundtrip_2026_12_04.tsv).
+            Err(e) if is_expr_depth_limit_error(&e) && value.has_depth_expanding_write() => {
+                return Outcome::WriteRejected;
+            }
             Err(e) => {
                 return Outcome::bug(
                     format!("re-decode of own output failed: {e:?}"),
@@ -1651,7 +1680,7 @@ mod tests {
     /// verdict.
     ///
     /// #459 already pinned that verdict for the standalone `ergo_tree`
-    /// surface, but `has_depth_expanding_boolean` defaulted to false and
+    /// surface, but `has_depth_expanding_write` defaulted to false and
     /// `view!` never forwarded it, so the box surface could not reach it.
     #[test]
     fn box_boolean_depth_exemption_reaches_container_surfaces() {
@@ -1684,8 +1713,8 @@ mod tests {
         let mut reader = VlqReader::new(&bytes).with_activated_script_version(3);
         let candidate = ergo_ser::ergo_box::read_ergo_box_candidate(&mut reader).unwrap();
         // The exemption has to see THROUGH the box to the tree it carries.
-        assert!(candidate.ergo_tree().has_depth_expanding_boolean());
-        assert!(candidate.has_depth_expanding_boolean());
+        assert!(candidate.ergo_tree().has_depth_expanding_write());
+        assert!(candidate.has_depth_expanding_write());
 
         let mut writer = VlqWriter::new();
         ergo_ser::ergo_box::write_ergo_box_candidate(&mut writer, &candidate).unwrap();
@@ -1725,15 +1754,15 @@ mod tests {
         // The box itself sees it...
         let box_predicate = tx.output_candidates[0]
             .ergo_tree()
-            .has_depth_expanding_boolean();
+            .has_depth_expanding_write();
         assert!(
             box_predicate,
             "the output box carries the depth-109 Boolean"
         );
         // ...and so must the box, its Vec, and the transaction around it.
-        assert!(tx.output_candidates[0].has_depth_expanding_boolean());
-        assert!(tx.output_candidates.has_depth_expanding_boolean());
-        assert!(tx.has_depth_expanding_boolean());
+        assert!(tx.output_candidates[0].has_depth_expanding_write());
+        assert!(tx.output_candidates.has_depth_expanding_write());
+        assert!(tx.has_depth_expanding_write());
 
         assert_eq!(
             (registry(Some("transaction"))[0].run)(bytes),
@@ -1745,15 +1774,15 @@ mod tests {
     #[test]
     fn boolean_depth_limit_error_accepts_only_exact_forms() {
         let depth_error = ReadError::DepthLimitExceeded { max: 110 };
-        assert!(is_boolean_depth_limit_error(&depth_error));
+        assert!(is_expr_depth_limit_error(&depth_error));
         for index in [0, 1, usize::MAX] {
-            assert!(is_boolean_depth_limit_error(&ReadError::InvalidData(
-                format!("tx[{index}]: {depth_error}")
-            )));
+            assert!(is_expr_depth_limit_error(&ReadError::InvalidData(format!(
+                "tx[{index}]: {depth_error}"
+            ))));
         }
 
         let other_depth = ReadError::DepthLimitExceeded { max: 111 };
-        assert!(!is_boolean_depth_limit_error(&other_depth));
+        assert!(!is_expr_depth_limit_error(&other_depth));
         let other_error = ReadError::InvalidData("different inner error".into());
         for message in [
             format!("tx[0]: {other_error}"),
@@ -1771,7 +1800,7 @@ mod tests {
             depth_error.to_string(),
         ] {
             assert!(
-                !is_boolean_depth_limit_error(&ReadError::InvalidData(message.clone())),
+                !is_expr_depth_limit_error(&ReadError::InvalidData(message.clone())),
                 "unexpectedly accepted {message:?}"
             );
         }
@@ -1793,12 +1822,12 @@ mod tests {
             read_context_extension(&mut reader).unwrap(),
             ergo_ser::ergo_box::read_ergo_box_candidate(&mut reader).unwrap(),
         );
-        assert!(frame.1.has_depth_expanding_boolean());
+        assert!(frame.1.has_depth_expanding_write());
         assert_eq!(
             (registry(Some("ctx_expr"))[0].run)(&bytes),
             Outcome::WriteRejected
         );
-        assert!(frame.has_depth_expanding_boolean());
+        assert!(frame.has_depth_expanding_write());
     }
 
     /// Preserve the committed seed's leaf encoding for the initial input.
@@ -1877,12 +1906,12 @@ mod tests {
         let mut reader = VlqReader::new(&bytes).with_activated_script_version(3);
         let parsed = read_ergo_box(&mut reader).unwrap();
         assert!(reader.is_empty());
-        assert!(parsed.candidate.has_depth_expanding_boolean());
+        assert!(parsed.candidate.has_depth_expanding_write());
         assert_eq!(
             (registry(Some("ergo_box"))[0].run)(&bytes),
             Outcome::WriteRejected
         );
-        assert!(parsed.has_depth_expanding_boolean());
+        assert!(parsed.has_depth_expanding_write());
     }
 
     #[test]
@@ -1913,12 +1942,12 @@ mod tests {
         let mut reader = VlqReader::new(&bytes).with_activated_script_version(3);
         let parsed = read_unsigned_transaction(&mut reader).unwrap();
         assert!(reader.is_empty());
-        assert!(parsed.output_candidates.has_depth_expanding_boolean());
+        assert!(parsed.output_candidates.has_depth_expanding_write());
         assert_eq!(
             (registry(Some("unsigned_transaction"))[0].run)(&bytes),
             Outcome::WriteRejected
         );
-        assert!(parsed.has_depth_expanding_boolean());
+        assert!(parsed.has_depth_expanding_write());
     }
 
     #[test]
@@ -1937,8 +1966,8 @@ mod tests {
         let mut reader = VlqReader::new(&bytes).with_activated_script_version(3);
         let parsed = read_block_transactions(&mut reader).unwrap();
         assert!(reader.is_empty());
-        assert!(parsed.transactions.has_depth_expanding_boolean());
-        assert!(parsed.has_depth_expanding_boolean());
+        assert!(parsed.transactions.has_depth_expanding_write());
+        assert!(parsed.has_depth_expanding_write());
         assert_eq!(
             (registry(Some("block_transactions"))[0].run)(&bytes),
             Outcome::WriteRejected
@@ -1978,8 +2007,10 @@ mod tests {
         }
     }
 
-    /// Runs 36775308168 (sigma-state 6.0.6), 38036611491 (6.0.7) and
-    /// 41182640735 (6.0.6): every first serialization matches the reference's.
+    /// Runs 36775308168 (sigma-state 6.0.6), 38036611491 (6.0.7),
+    /// 41182640735 (6.0.6), 46249211945, 46405090334, 46716198839 and
+    /// 47254529615 (6.0.6): every first
+    /// serialization matches the reference's.
     #[test]
     fn nightly_crashes_match_scala_serialization_and_outcomes() {
         std::thread::Builder::new()
@@ -1989,6 +2020,7 @@ mod tests {
                     include_str!("../../test-vectors/scala/sigma/nightly_roundtrip_2026_10_01.tsv"),
                     include_str!("../../test-vectors/scala/sigma/nightly_roundtrip_2026_10_10.tsv"),
                     include_str!("../../test-vectors/scala/sigma/nightly_roundtrip_2026_10_31.tsv"),
+                    include_str!("../../test-vectors/scala/sigma/nightly_roundtrip_2026_12_04.tsv"),
                 ]
                 .iter()
                 .flat_map(|tsv| tsv.lines())
@@ -2053,6 +2085,61 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    /// Below tree v3, `Multiply(Long, Multiply(Byte, Byte))` gets a builder
+    /// Upcast around the inner product, so its constants sit one level deeper
+    /// than they are read. Written out, the cast is read too. sigma-state 6.0.6
+    /// gives the same three verdicts: it accepts its own rewrite with 103
+    /// `LogicalNot`s, rejects it with 104, and rejects the input with 105.
+    #[test]
+    fn upcast_constant_depth_expansion_has_exact_boundary() {
+        for (nots, expected) in [
+            (103, Outcome::Accepted),
+            (104, Outcome::WriteRejected),
+            (105, Outcome::Rejected),
+        ] {
+            // sigmaProp(!..!(1L * (6b * 6b) > 1L))
+            let mut bytes = vec![0, 0xd1]; // BoolToSigmaProp
+            bytes.extend(std::iter::repeat_n(0xef, nots));
+            bytes.extend([
+                0x91, 0x9c, 0x05, 0x02, 0x9c, 0x02, 0x06, 0x02, 0x06, 0x05, 0x02,
+            ]);
+            for surface in ["ergo_tree", "sigma_expr"] {
+                assert_eq!(
+                    (registry(Some(surface))[0].run)(&bytes),
+                    expected,
+                    "{surface} with {nots} nots"
+                );
+            }
+        }
+    }
+
+    /// Every form a read reports for running out of input, and nothing else.
+    #[test]
+    fn out_of_input_errors() {
+        assert!(is_out_of_input(&ReadError::UnexpectedEnd {
+            pos: 3,
+            needed: 32
+        }));
+        assert!(is_out_of_input(&ReadError::Vlq(
+            ergo_primitives::vlq::VlqError::UnexpectedEnd
+        )));
+        assert!(is_out_of_input(&ReadError::InvalidData(
+            "ErgoTree declared size 99 yields an out-of-range UnparsedErgoTree byte count 101"
+                .into()
+        )));
+        // A negative byte count is a different failure.
+        assert!(!is_out_of_input(&ReadError::InvalidData(
+            "ErgoTree declared size -9 yields an out-of-range UnparsedErgoTree byte count -7"
+                .into()
+        )));
+        assert!(!is_out_of_input(&ReadError::DepthLimitExceeded {
+            max: 110
+        }));
+        assert!(!is_out_of_input(&ReadError::HardReject(
+            "type prefix 0".into()
+        )));
     }
 
     /// Boolean leaves add a data-value level only when written as constants.
