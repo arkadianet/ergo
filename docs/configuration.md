@@ -217,8 +217,9 @@ where the defaults peaked at 0.9 GB. On a host limited to 4 GB of memory,
 because the caches left little of the limit for the operating system's file
 cache. At the tip, a mainnet node with
 the indexer and mining on, the default state caches and a 256 MiB indexer
-budget kept up and held about 0.95 GB after 21 hours. The node logs this
-suggestion at startup when it is syncing on caches no larger than the defaults.
+budget kept up and held about 0.95 GB after 21 hours. A UTXO node logs this
+suggestion at startup when its store is empty or more than 10,000 blocks behind
+its best header and neither cache is above its default.
 
 The indexer and peer budgets keep redb's 1 GiB default. Each redb budget covers
 its read/write page caches (approximately 90%/10%); it is neither a resident

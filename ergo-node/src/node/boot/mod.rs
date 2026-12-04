@@ -431,7 +431,10 @@ pub async fn run_inner(config: NodeConfig) -> Result<RunHandle, NodeError> {
         best_header_height = store.chain_state().best_header_height,
         "current chain state",
     );
+    // A headers-only node (Mode 6) opens the same store but never applies
+    // blocks, so its height stays 0; only a UTXO node gets the hint.
     if sync_cache_hint_due(
+        config.state_type == crate::config::StateType::Utxo,
         store.height(),
         store.chain_state().best_header_height,
         cache_bytes,
@@ -1216,17 +1219,19 @@ async fn run_inner_with_backend(
 /// syncing for [`sync_cache_hint_due`].
 const SYNC_CACHE_HINT_GAP: u32 = 10_000;
 
-/// Whether startup should suggest larger caches: the node is syncing (an
+/// Whether startup should suggest larger caches: a UTXO node is syncing (an
 /// empty store, or one far behind its best header) and neither state cache
 /// was raised above its default.
 fn sync_cache_hint_due(
+    utxo_state: bool,
     height: u32,
     best_header_height: u32,
     avl_cache_bytes: usize,
     state_redb_cache_bytes: usize,
 ) -> bool {
     let syncing = height == 0 || best_header_height.saturating_sub(height) > SYNC_CACHE_HINT_GAP;
-    syncing
+    utxo_state
+        && syncing
         && avl_cache_bytes <= StateStore::DEFAULT_CACHE_BYTES
         && state_redb_cache_bytes <= ergo_state::DEFAULT_STATE_REDB_CACHE_BYTES
 }
@@ -1272,9 +1277,10 @@ mod tests {
 
     #[test]
     fn sync_cache_hint_on_empty_or_far_behind_store_with_default_caches() {
-        assert!(sync_cache_hint_due(0, 0, AVL, REDB));
-        assert!(sync_cache_hint_due(1_050_000, 1_930_000, AVL, REDB));
+        assert!(sync_cache_hint_due(true, 0, 0, AVL, REDB));
+        assert!(sync_cache_hint_due(true, 1_050_000, 1_930_000, AVL, REDB));
         assert!(sync_cache_hint_due(
+            true,
             100,
             100 + SYNC_CACHE_HINT_GAP + 1,
             AVL / 2,
@@ -1284,20 +1290,27 @@ mod tests {
 
     #[test]
     fn sync_cache_hint_not_at_tip_or_short_gap() {
-        assert!(!sync_cache_hint_due(1_930_000, 1_930_000, AVL, REDB));
+        assert!(!sync_cache_hint_due(true, 1_930_000, 1_930_000, AVL, REDB));
         assert!(!sync_cache_hint_due(
+            true,
             100,
             100 + SYNC_CACHE_HINT_GAP,
             AVL,
             REDB
         ));
         // A best header behind the full-block height (not expected) is no gap.
-        assert!(!sync_cache_hint_due(1_930_000, 5, AVL, REDB));
+        assert!(!sync_cache_hint_due(true, 1_930_000, 5, AVL, REDB));
+    }
+
+    #[test]
+    fn sync_cache_hint_not_for_headers_only_node() {
+        assert!(!sync_cache_hint_due(false, 0, 0, AVL, REDB));
+        assert!(!sync_cache_hint_due(false, 0, 1_930_000, AVL, REDB));
     }
 
     #[test]
     fn sync_cache_hint_not_when_either_cache_was_raised() {
-        assert!(!sync_cache_hint_due(0, 0, AVL + 1, REDB));
-        assert!(!sync_cache_hint_due(0, 0, AVL, REDB + 1));
+        assert!(!sync_cache_hint_due(true, 0, 0, AVL + 1, REDB));
+        assert!(!sync_cache_hint_due(true, 0, 0, AVL, REDB + 1));
     }
 }
