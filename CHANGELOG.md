@@ -16,6 +16,10 @@ infrastructure.
 
 ## [Unreleased]
 
+### Changed
+
+- **The state caches are small by default: a 64 MiB AVL arena (`[store] cache_bytes`, was 1 GiB) and a 128 MiB `state.redb` page cache (`[store] state_redb_cache_bytes`, was 1 GiB).** To sync faster on a host with memory to spare, raise both, for example back to 1 GiB each, and lower them at the tip; a UTXO node logs this suggestion at startup when its store is empty or more than 10,000 blocks behind its best header and neither cache is above its default. Syncing 50,000 mainnet blocks from height 1,050,605 on a 32-core machine, the old defaults took 14% less time and 16% less CPU and peaked at 3.6 GB RSS, where the new ones peaked at 0.9 GB. On a host limited to 4 GB of memory the old defaults synced about three times slower than the new ones. A mainnet node with the indexer and mining on, the new state defaults and a 256 MiB indexer budget held about 0.95 GB at the tip after 21 hours, where on 1 to 2 GiB caches it passed 1.4 GB within 3 hours and was still climbing. A node that sets these keys keeps its values. The indexer and peer budgets are unchanged.
+
 ## [0.15.0] - 2026-12-02
 
 Block validation takes well under half the processor time and memory it did, two mempool lookup routes are added, and script evaluation, block-section checks, peer sync and the mempool's per-peer budget are fixed. Checking mainnet blocks 1,800,000 to 1,927,190 with `ergo-node revalidate --check-reemission-rules` on a 32-core machine takes 528 CPU-seconds with this release's binary, where 0.14.0's takes 1,347, and peaks at 3.2 GB of memory, where 0.14.0's peaks at 8.8 GB. `ergo-node` now allocates with jemalloc on Linux and macOS, so building it from source needs a C compiler and `make`. Every stored mainnet block from 1 to 1,927,190 validates under this binary (`ergo-node revalidate --check-reemission-rules`). Upgrading changes no data: stop the node and `ergo-walletd`, replace the binaries and start them again.

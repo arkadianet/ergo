@@ -431,6 +431,23 @@ pub async fn run_inner(config: NodeConfig) -> Result<RunHandle, NodeError> {
         best_header_height = store.chain_state().best_header_height,
         "current chain state",
     );
+    // A headers-only node (Mode 6) opens the same store but never applies
+    // blocks, so its height stays 0; only a UTXO node gets the hint.
+    if sync_cache_hint_due(
+        config.state_type == crate::config::StateType::Utxo,
+        store.height(),
+        store.chain_state().best_header_height,
+        cache_bytes,
+        config.redb_cache_budgets.state,
+    ) {
+        info!(
+            avl_arena_cache_mb = cache_bytes / (1024 * 1024),
+            state_redb_cache_mb = config.redb_cache_budgets.state / (1024 * 1024),
+            "syncing with small state caches; on a host with memory to spare, \
+             raise [store] cache_bytes and state_redb_cache_bytes (for example to \
+             1 GiB each) to sync faster, and lower them again at the tip",
+        );
+    }
 
     // Operator escape hatch: `ERGO_BAN_HEADERS` (comma-separated hex-32
     // header ids) pre-marks headers session-invalid so `header_proc`
@@ -1198,6 +1215,27 @@ async fn run_inner_with_backend(
     })
 }
 
+/// Blocks behind the best header at startup past which a node counts as
+/// syncing for [`sync_cache_hint_due`].
+const SYNC_CACHE_HINT_GAP: u32 = 10_000;
+
+/// Whether startup should suggest larger caches: a UTXO node is syncing (an
+/// empty store, or one far behind its best header) and neither state cache
+/// was raised above its default.
+fn sync_cache_hint_due(
+    utxo_state: bool,
+    height: u32,
+    best_header_height: u32,
+    avl_cache_bytes: usize,
+    state_redb_cache_bytes: usize,
+) -> bool {
+    let syncing = height == 0 || best_header_height.saturating_sub(height) > SYNC_CACHE_HINT_GAP;
+    utxo_state
+        && syncing
+        && avl_cache_bytes <= StateStore::DEFAULT_CACHE_BYTES
+        && state_redb_cache_bytes <= ergo_state::DEFAULT_STATE_REDB_CACHE_BYTES
+}
+
 /// API submissions share the public budget whenever a bind or declared
 /// reverse proxy exposes the API beyond trusted local tooling.
 fn api_publicly_bound(bind: Option<std::net::SocketAddr>, local_reverse_proxy: bool) -> bool {
@@ -1206,7 +1244,12 @@ fn api_publicly_bound(bind: Option<std::net::SocketAddr>, local_reverse_proxy: b
 
 #[cfg(test)]
 mod tests {
-    use super::api_publicly_bound;
+    use super::{api_publicly_bound, sync_cache_hint_due, SYNC_CACHE_HINT_GAP};
+    use ergo_state::store::StateStore;
+    use ergo_state::DEFAULT_STATE_REDB_CACHE_BYTES;
+
+    const AVL: usize = StateStore::DEFAULT_CACHE_BYTES;
+    const REDB: usize = DEFAULT_STATE_REDB_CACHE_BYTES;
 
     // ----- happy path -----
 
@@ -1230,5 +1273,44 @@ mod tests {
     fn api_publicly_bound_disabled_api_preserves_proxy_posture() {
         assert!(!api_publicly_bound(None, false));
         assert!(api_publicly_bound(None, true));
+    }
+
+    #[test]
+    fn sync_cache_hint_on_empty_or_far_behind_store_with_default_caches() {
+        assert!(sync_cache_hint_due(true, 0, 0, AVL, REDB));
+        assert!(sync_cache_hint_due(true, 1_050_000, 1_930_000, AVL, REDB));
+        assert!(sync_cache_hint_due(
+            true,
+            100,
+            100 + SYNC_CACHE_HINT_GAP + 1,
+            AVL / 2,
+            0
+        ));
+    }
+
+    #[test]
+    fn sync_cache_hint_not_at_tip_or_short_gap() {
+        assert!(!sync_cache_hint_due(true, 1_930_000, 1_930_000, AVL, REDB));
+        assert!(!sync_cache_hint_due(
+            true,
+            100,
+            100 + SYNC_CACHE_HINT_GAP,
+            AVL,
+            REDB
+        ));
+        // A best header behind the full-block height (not expected) is no gap.
+        assert!(!sync_cache_hint_due(true, 1_930_000, 5, AVL, REDB));
+    }
+
+    #[test]
+    fn sync_cache_hint_not_for_headers_only_node() {
+        assert!(!sync_cache_hint_due(false, 0, 0, AVL, REDB));
+        assert!(!sync_cache_hint_due(false, 0, 1_930_000, AVL, REDB));
+    }
+
+    #[test]
+    fn sync_cache_hint_not_when_either_cache_was_raised() {
+        assert!(!sync_cache_hint_due(true, 0, 0, AVL + 1, REDB));
+        assert!(!sync_cache_hint_due(true, 0, 0, AVL, REDB + 1));
     }
 }

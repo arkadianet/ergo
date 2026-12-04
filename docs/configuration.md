@@ -202,12 +202,26 @@ the fast clean-database boot path.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `cache_bytes` | usize | 1 GiB (`1073741824`) | AVL arena clean-node LRU budget, in bytes. CLI flag `--cache-bytes` overrides this. Dirty/pinned nodes and redb's per-database caches are separate; this is not a process RSS limit. |
-| `state_redb_cache_bytes` | usize | 1 GiB | redb page-cache budget for `state.redb`, including digest mode. Independent of `cache_bytes`; zero disables this cache. |
+| `cache_bytes` | usize | 64 MiB (`67108864`) | AVL arena clean-node LRU budget, in bytes. CLI flag `--cache-bytes` overrides this. Dirty/pinned nodes and redb's per-database caches are separate; this is not a process RSS limit. Raise it, with `state_redb_cache_bytes`, to sync faster (below). |
+| `state_redb_cache_bytes` | usize | 128 MiB (`134217728`) | redb page-cache budget for `state.redb`, including digest mode. Independent of `cache_bytes`; zero disables this cache. |
 | `indexer_redb_cache_bytes` | usize | 1 GiB | redb page-cache budget for the optional indexer database. Used on creation, resume and schema rebuild. |
 | `peers_redb_cache_bytes` | usize | 1 GiB | redb page-cache budget for `peers.redb`, including replacement after corruption. |
 
-Defaults preserve the previous per-database budgets. Each redb budget covers
+**To sync faster on a host with memory to spare, raise `cache_bytes` and
+`state_redb_cache_bytes`**, for example to 1 GiB (`1073741824`) each, and lower
+them again once the node reaches the tip. The defaults favour memory. Syncing
+50,000 mainnet blocks from height 1,050,605 on a 32-core machine, 1 GiB each
+took 14% less time and 16% less CPU than the defaults, and peaked at 3.6 GB RSS
+where the defaults peaked at 0.9 GB. On a host limited to 4 GB of memory,
+1 GiB each synced about three times slower than the defaults, most likely
+because the caches left little of the limit for the operating system's file
+cache. At the tip, a mainnet node with
+the indexer and mining on, the default state caches and a 256 MiB indexer
+budget kept up and held about 0.95 GB after 21 hours. A UTXO node logs this
+suggestion at startup when its store is empty or more than 10,000 blocks behind
+its best header and neither cache is above its default.
+
+The indexer and peer budgets keep redb's 1 GiB default. Each redb budget covers
 its read/write page caches (approximately 90%/10%); it is neither a resident
 memory measurement nor a process-wide hard limit. Startup logs report the
 requested budgets. `ERGO_MEM_CSV` samples append the effective per-database
@@ -220,12 +234,11 @@ For a constrained comparison, an AVL/state/indexer/peer cache allocation of
 the same owned snapshot and interval with identical validation and persistence
 settings, verifying final roots and reopen before comparing throughput and RSS.
 
-Start with the 1 GiB default for full-mainnet replay, then compare the same
-height interval and validation settings before changing it. The
-measured cache comparison found no material
-benefit from 16, 128 or 1024 MiB budgets on blocks 851..1000: that small AVL
-working set fit all three. This supports a smaller budget for that workload,
-but does not establish a full-mainnet minimum or optimal budget.
+Compare the same height interval and validation settings before changing a
+budget. A short replay can mislead: an earlier comparison found no benefit from
+16, 128 or 1024 MiB budgets on blocks 851..1000, whose small AVL working set fit
+all three, and 200-block replays near the tip with a warm file cache showed none
+from 128 MiB to 1 GiB, while the 50,000-block sync above did.
 
 Reserve memory for redb caches, dirty/pinned AVL nodes, download/persist queues
 and enabled indexer, wallet and mining work. A live full-validation archive

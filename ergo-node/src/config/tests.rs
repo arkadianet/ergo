@@ -2372,6 +2372,12 @@ fn storage_rent_relay_policy_network_defaults_and_overrides() {
 fn redb_cache_budgets_default_independently_of_avl_and_cli() {
     let cfg = NodeConfig::load(minimal_cli::<&std::path::Path>(None)).unwrap();
     assert_eq!(cfg.redb_cache_budgets, RedbCacheBudgets::default());
+    // Small state caches by default; larger ones are an opt-in for faster sync.
+    assert_eq!(cfg.cache_bytes, None);
+    assert_eq!(ergo_state::store::StateStore::DEFAULT_CACHE_BYTES, 64 << 20);
+    assert_eq!(cfg.redb_cache_budgets.state, 128 << 20);
+    assert_eq!(cfg.redb_cache_budgets.indexer, 1 << 30);
+    assert_eq!(cfg.redb_cache_budgets.peers, 1 << 30);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("cache.toml");
     std::fs::write(&path, "[store]\ncache_bytes = 2097152\nstate_redb_cache_bytes = 16777216\nindexer_redb_cache_bytes = 33554432\npeers_redb_cache_bytes = 1048576\n").unwrap();
@@ -2398,6 +2404,10 @@ fn redb_cache_budgets_allow_disabled_cache_and_reject_negative_sizes() {
     assert_eq!(cfg.redb_cache_budgets.state, 0);
     assert_eq!(
         cfg.redb_cache_budgets.peers,
+        ergo_state::DEFAULT_REDB_CACHE_BYTES
+    );
+    assert_eq!(
+        cfg.redb_cache_budgets.indexer,
         ergo_state::DEFAULT_REDB_CACHE_BYTES
     );
     for field in [

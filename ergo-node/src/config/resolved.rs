@@ -76,11 +76,10 @@ pub struct RedbCacheBudgets {
 
 impl Default for RedbCacheBudgets {
     fn default() -> Self {
-        let bytes = ergo_state::DEFAULT_REDB_CACHE_BYTES;
         Self {
-            state: bytes,
-            indexer: bytes,
-            peers: bytes,
+            state: ergo_state::DEFAULT_STATE_REDB_CACHE_BYTES,
+            indexer: ergo_state::DEFAULT_REDB_CACHE_BYTES,
+            peers: ergo_state::DEFAULT_REDB_CACHE_BYTES,
         }
     }
 }

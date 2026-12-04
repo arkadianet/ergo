@@ -82,7 +82,7 @@ impl DigestStateStore {
             launch_params,
             voting_settings,
             genesis_state_digest,
-            crate::DEFAULT_REDB_CACHE_BYTES,
+            crate::DEFAULT_STATE_REDB_CACHE_BYTES,
         )
     }
 
