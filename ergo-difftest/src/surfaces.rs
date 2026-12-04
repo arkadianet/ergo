@@ -106,6 +106,17 @@ where
         Ok(v) => v,
         Err(_) => return Outcome::Rejected, // rejecting malformed input is correct
     };
+    // The codec leaves the on-curve check to the caller: it records each point
+    // it reads, and the node checks them after the parse (`ergo-validation`'s
+    // tx::ge). Scala decodes every point while deserializing, so an input with
+    // a point off the curve is rejected, not a value to round-trip.
+    if r1
+        .group_elements()
+        .iter()
+        .any(|point| ergo_sigma::evaluator::validate_group_element(*point).is_err())
+    {
+        return Outcome::Rejected;
+    }
     if !parity::header_ids_match_wire(&v1, &r1) {
         return Outcome::bug(
             "header id does not have an unambiguous retained-wire hash".into(),
@@ -322,11 +333,38 @@ fn tree_is_unparsed(tree: &ergo_ser::ergo_tree::ErgoTree) -> bool {
     matches!(tree.body, ergo_ser::opcode::Expr::Unparsed(_))
 }
 
-/// Whether the box in `bytes` reads with a script whose body did not parse.
+/// Whether the retained box in `bytes` read, in place, with a script whose body
+/// did not parse. On its own it may read so, or run out of input: the box was
+/// accepted in place with exactly these bytes, so a read that needs more of
+/// them looked past the box, and only a wrapped script's failed parse rewinds
+/// the reader after doing that.
 fn box_script_is_opaque(bytes: &[u8]) -> bool {
     let mut r = VlqReader::new(bytes).with_activated_script_version(CURRENT_ACTIVATED_VERSION);
-    ergo_ser::ergo_box::read_ergo_box(&mut r)
-        .is_ok_and(|b| tree_is_unparsed(b.candidate.ergo_tree()))
+    match ergo_ser::ergo_box::read_ergo_box(&mut r) {
+        Ok(b) => tree_is_unparsed(b.candidate.ergo_tree()),
+        Err(e) => is_out_of_input(&e),
+    }
+}
+
+/// A constant read on its own, as Scala's `ConstantSerializer` reads one from a
+/// fresh reader. That reader's `valDefTypeStore` starts empty, so a `ValUse`
+/// with no definition in a nested box's script is rejected. `read_constant`
+/// leaves binding tracking to its caller, like every value read inside a
+/// container; the containers that start a fresh reader (transaction, box,
+/// tree, `Deserialize*` payloads) all start it.
+fn read_constant_fresh(
+    r: &mut VlqReader,
+) -> Result<
+    (
+        ergo_ser::sigma_type::SigmaType,
+        ergo_ser::sigma_value::SigmaValue,
+    ),
+    ReadError,
+> {
+    if r.position() == 0 && r.nesting_depth_base() == 0 {
+        r.track_val_bindings();
+    }
+    ergo_ser::sigma_value::read_constant(r)
 }
 
 fn box_candidate_is_unparsed(c: &ergo_ser::ergo_box::ErgoBoxCandidate) -> bool {
@@ -393,13 +431,13 @@ pub fn registry(only: Option<&str>) -> Vec<Surface> {
     use ergo_ser::{
         ad_proofs, autolykos, batch_merkle_proof, block_transactions, difficulty, ergo_box,
         ergo_tree, extension, header, input, popow_header, popow_proof, register, sigma_type,
-        sigma_value, token, transaction,
+        token, transaction,
     };
 
     let all: Vec<Surface> = vec![
         // ----- read + write fixed point -----
         rw!("sigma_type", sigma_type::read_type, sigma_type::write_type),
-        rw!("constant", sigma_value::read_constant, write_constant_pair),
+        rw!("constant", read_constant_fresh, write_constant_pair),
         rw!(
             "ergo_tree",
             read_ergo_tree_gated,
@@ -2007,9 +2045,47 @@ mod tests {
         }
     }
 
+    /// Two crash inputs from fuzz run 47341732472 that sigma-state 6.0.6
+    /// rejects as read, so neither has a first serialization to pin:
+    /// * a transaction whose output script holds a box whose script holds a
+    ///   point off the curve (`GroupElementSerializer` fails to decode it);
+    /// * a constant whose nested box script uses `ValUse 101` with no
+    ///   definition (`NoSuchElementException` from the empty type store).
+    #[test]
+    fn dispatch_inputs_rejected_as_read() {
+        let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/corpus");
+        let read =
+            |surface: &str, name: &str| std::fs::read(corpus.join(surface).join(name)).unwrap();
+
+        let tx = read("transaction", "dispatch-2026-12-04-off-curve-point");
+        let mut r = VlqReader::new(&tx).with_activated_script_version(3);
+        ergo_ser::transaction::read_transaction(&mut r).unwrap();
+        assert!(r
+            .group_elements()
+            .iter()
+            .any(|point| ergo_sigma::evaluator::validate_group_element(*point).is_err()));
+        assert_eq!(
+            (registry(Some("transaction"))[0].run)(&tx),
+            Outcome::Rejected
+        );
+
+        let constant = read("constant", "dispatch-2026-12-04-unbound-val-use");
+        let mut r = VlqReader::new(&constant).with_activated_script_version(3);
+        assert!(ergo_ser::sigma_value::read_constant(&mut r).is_ok());
+        let mut r = VlqReader::new(&constant).with_activated_script_version(3);
+        assert!(matches!(
+            read_constant_fresh(&mut r),
+            Err(ReadError::HardReject(msg)) if msg.starts_with("ValUse 101 has no preceding definition")
+        ));
+        assert_eq!(
+            (registry(Some("constant"))[0].run)(&constant),
+            Outcome::Rejected
+        );
+    }
+
     /// Runs 36775308168 (sigma-state 6.0.6), 38036611491 (6.0.7),
-    /// 41182640735 (6.0.6), 46249211945, 46405090334, 46716198839 and
-    /// 47254529615 (6.0.6): every first
+    /// 41182640735 (6.0.6), 46249211945, 46405090334, 46716198839,
+    /// 47254529615 and 47341732472 (6.0.6): every first
     /// serialization matches the reference's.
     #[test]
     fn nightly_crashes_match_scala_serialization_and_outcomes() {
