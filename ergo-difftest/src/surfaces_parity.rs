@@ -591,7 +591,17 @@ impl ParityNormalize for ErgoTree {
     ///   node had been read, the input itself would have failed, so at least
     ///   one was inserted. sigma-state 6.0.6 writes the same bytes and rejects
     ///   them (nightly_roundtrip_2026_12_04.tsv).
+    /// - a box held in a constant whose script, in the form this tree writes
+    ///   the box, no longer reads within the limit at the box's level.
     fn has_depth_expanding_write(&self) -> bool {
+        // Segregated constants are read before the body, at level 0.
+        if self
+            .constants
+            .iter()
+            .any(|(_, value)| box_write_exceeds_depth(value, 0, self.version))
+        {
+            return true;
+        }
         let mut stack = vec![(&self.body, 0, false)];
         while let Some((expr, depth, under_cast)) = stack.pop() {
             match expr {
@@ -599,6 +609,12 @@ impl ParityNormalize for ErgoTree {
                     tpe: SigmaType::SBoolean,
                     ..
                 } if depth == 109 => return true,
+                // A constant node's value is read one level below the node.
+                Expr::Const { val, .. }
+                    if box_write_exceeds_depth(val, depth + 1, self.version) =>
+                {
+                    return true;
+                }
                 _ if self.version < 3 && under_cast && exceeds_depth(expr, depth, self.version) => {
                     return true;
                 }
@@ -655,6 +671,50 @@ fn exceeds_depth(expr: &Expr, depth: usize, tree_version: u8) -> bool {
         ergo_ser::opcode::parse_expr(&mut r, depth, tree_version),
         Err(ergo_primitives::reader::ReadError::DepthLimitExceeded { max: 110 })
     )
+}
+
+/// Whether a box held in `value`, a data value read at reader level `level`,
+/// reads within the depth limit as received but not in the form a tree of
+/// `tree_version` writes it: its script, rewritten, is read deeper (a Boolean
+/// leaf written as a constant, as above, or a builder cast written out). The
+/// reader decides at the box's own level. sigma-state 6.0.6 writes the same bytes and
+/// rejects them (nightly_roundtrip_2026_12_04.tsv).
+fn box_write_exceeds_depth(value: &SigmaValue, level: usize, tree_version: u8) -> bool {
+    match value {
+        SigmaValue::CanonicalBoxBytes {
+            bytes,
+            canonical_bytes,
+            legacy_bytes,
+        } => {
+            let written = if tree_version < 3 {
+                legacy_bytes.as_ref().unwrap_or(canonical_bytes)
+            } else {
+                canonical_bytes
+            };
+            let Ok(written) = written else {
+                return false;
+            };
+            let read = |bytes: &[u8]| {
+                let mut r =
+                    ergo_primitives::reader::VlqReader::new(bytes).with_activated_script_version(3);
+                r.set_nesting_depth_base(level);
+                ergo_ser::sigma_value::read_value(&mut r, &SigmaType::SBox)
+            };
+            read(bytes).is_ok()
+                && matches!(
+                    read(written),
+                    Err(ergo_primitives::reader::ReadError::DepthLimitExceeded { max: 110 })
+                )
+        }
+        // Collection, tuple and option items are read one level deeper.
+        SigmaValue::Coll(CollValue::Values(items))
+        | SigmaValue::Tuple(items)
+        | SigmaValue::ConcreteCollection { items, .. } => items
+            .iter()
+            .any(|item| box_write_exceeds_depth(item, level + 1, tree_version)),
+        SigmaValue::Opt(Some(inner)) => box_write_exceeds_depth(inner, level + 1, tree_version),
+        _ => false,
+    }
 }
 
 // Explicit views preserve every other field, including private wire caches.
