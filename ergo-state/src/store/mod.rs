@@ -726,14 +726,14 @@ impl StateStore {
             reason: "applied block has no validated header metadata".to_owned(),
         })
     }
-    /// Default cache budget for the disk-backed AVL arena: 1 GB.
-    /// Profiling at h=505k showed 128 MB undersized for IBD: redb page-cache
-    /// reads + LRU evictions were ~3% of samples while DB had grown to 3.8 GB.
-    /// 1 GB keeps the working set resident through typical IBD batches and
-    /// shifts the bottleneck off cache misses. Configurable via
-    /// `[store] cache_bytes` TOML or `--cache-bytes` CLI for memory-limited
-    /// hosts; smaller test fixtures still call `open_with_cache` explicitly.
-    pub const DEFAULT_CACHE_BYTES: usize = 1024 * 1024 * 1024;
+    /// Default cache budget for the disk-backed AVL arena: 64 MiB.
+    /// Memory is the default; sync speed is the setting. Together with the
+    /// 128 MiB `state.redb` page cache ([`crate::DEFAULT_STATE_REDB_CACHE_BYTES`])
+    /// a node syncs in a fraction of the memory a 1 GiB arena and page cache
+    /// take, and somewhat slower: see that constant for the measurement.
+    /// Raise it with `[store] cache_bytes` or `--cache-bytes` on a host with
+    /// memory to spare; test fixtures still call `open_with_cache` explicitly.
+    pub const DEFAULT_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
     /// Reload `cached_active_params` from `voted_params` at the current
     /// `best_full_block_height`. Called after open's reconcile, after

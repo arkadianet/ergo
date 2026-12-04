@@ -91,11 +91,14 @@ download_window = 384
 # sync_interval_stable_secs = 15
 
 [store]
+# The state caches are small by default (64 MiB AVL arena, 128 MiB state.redb).
+# To sync faster on a host with memory to spare, raise both, for example to
+# 1 GiB each, and lower them again once the node reaches the tip.
 # AVL arena clean-node cache in bytes, independent of redb caches.
-# cache_bytes = 1073741824
-# Separate per-database redb page-cache budgets (defaults: 1 GiB each).
+# cache_bytes = 67108864
+# Separate per-database redb page-cache budgets (state 128 MiB, others 1 GiB).
 # These are cache limits, not process RSS limits. Zero disables that page cache.
-# state_redb_cache_bytes = 1073741824
+# state_redb_cache_bytes = 134217728
 # indexer_redb_cache_bytes = 1073741824 # used only when indexing is enabled
 # peers_redb_cache_bytes = 1073741824
 

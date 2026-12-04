@@ -70,8 +70,19 @@ pub(crate) fn test_durability(db: &Database, requested: redb::Durability) -> red
     }
 }
 
-/// Preserve redb 2.6.3's default per-database page-cache budget.
+/// Default page-cache budget for the indexer and peer databases: redb
+/// 2.6.3's own per-database default.
 pub const DEFAULT_REDB_CACHE_BYTES: usize = 1024 * 1024 * 1024;
+
+/// Default page-cache budget for `state.redb`: 128 MiB. A larger budget
+/// syncs faster on a host with memory to spare. Syncing 50,000 mainnet blocks
+/// from height 1,050,605, a 1 GiB budget with a 1 GiB AVL arena took 14% less
+/// time and 16% less CPU than this budget with the 64 MiB arena default, and
+/// peaked at 3.6 GB RSS instead of 0.9 GB. At the tip, a mainnet node with the
+/// indexer on, the small state budgets and a 256 MiB indexer budget kept up
+/// and held about 0.95 GB after 21 hours.
+/// `[store] state_redb_cache_bytes` raises it.
+pub const DEFAULT_STATE_REDB_CACHE_BYTES: usize = 128 * 1024 * 1024;
 
 /// Open (or create) a redb database at `path`, emitting structured
 /// `redb_repair_*` events whenever the post-unclean-shutdown repair

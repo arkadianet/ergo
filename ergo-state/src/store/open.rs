@@ -85,7 +85,7 @@ impl StateStore {
         Self::open_with_cache_budgets_launch_voting(
             path,
             cache_bytes,
-            crate::DEFAULT_REDB_CACHE_BYTES,
+            crate::DEFAULT_STATE_REDB_CACHE_BYTES,
             launch_params,
             voting_settings,
         )
@@ -119,7 +119,7 @@ impl StateStore {
         Self::open_with_cache_budgets_launch_voting_without_wallet(
             path,
             cache_bytes,
-            crate::DEFAULT_REDB_CACHE_BYTES,
+            crate::DEFAULT_STATE_REDB_CACHE_BYTES,
             launch_params,
             voting_settings,
         )

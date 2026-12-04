@@ -167,11 +167,9 @@ pub struct Cli {
     pub ibd_flush_interval: u32,
 
     /// AVL arena cache, in bytes (redb's internal cache is separate).
-    /// Larger cache → fewer disk
-    /// reads for AVL nodes during IBD on a multi-GB database. Default
-    /// matches `StateStore::DEFAULT_CACHE_BYTES`. Set lower on
-    /// memory-constrained hosts; higher won't hurt until the working
-    /// set fits.
+    /// Default matches `StateStore::DEFAULT_CACHE_BYTES` (64 MiB). A larger
+    /// cache, with a larger `[store] state_redb_cache_bytes`, syncs faster
+    /// on a host with memory to spare.
     #[arg(long)]
     pub cache_bytes: Option<usize>,
 
