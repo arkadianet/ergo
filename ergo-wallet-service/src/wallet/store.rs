@@ -2896,7 +2896,10 @@ mod tests {
     /// must make the check a point lookup. The test measures the indexed path
     /// against a local replica of the removed O(n)-per-block full scan over the
     /// same table, so reintroducing the scan fails the 10x margin instead of
-    /// silently making a full rescan quadratic again.
+    /// silently making a full rescan quadratic again. Each path is timed
+    /// several times and its fastest run counts: a single timing on a shared
+    /// CI runner can include page faults, cache misses and preemption, and the
+    /// first read of the transaction pays for opening its tables.
     #[test]
     fn standalone_duplicate_detection_is_index_backed_at_scale() {
         const BLOCKS: u32 = 4096;
@@ -2935,31 +2938,45 @@ mod tests {
                     .unwrap();
                 assert_eq!(index.get(&id_for(7)).unwrap().unwrap().value(), 7);
             }
-            let started = std::time::Instant::now();
-            // The same id at a different height is still a duplicate.
-            assert!(ensure_unique_applied_header(&txn, BLOCKS + 1, &id_for(7)).is_err());
-            // An unseen id is accepted for a fresh height.
-            ensure_unique_applied_header(&txn, BLOCKS + 1, &[0x5A; 32]).unwrap();
-            // Re-applying the same id at its own height is a no-op, not a dup.
-            ensure_unique_applied_header(&txn, 7, &id_for(7)).unwrap();
-            let indexed = started.elapsed();
+            const RUNS: usize = 5;
+            let indexed = (0..RUNS)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    // The same id at a different height is still a duplicate.
+                    assert!(ensure_unique_applied_header(&txn, BLOCKS + 1, &id_for(7)).is_err());
+                    // An unseen id is accepted for a fresh height.
+                    ensure_unique_applied_header(&txn, BLOCKS + 1, &[0x5A; 32]).unwrap();
+                    // Re-applying the same id at its own height is a no-op, not a dup.
+                    ensure_unique_applied_header(&txn, 7, &id_for(7)).unwrap();
+                    started.elapsed()
+                })
+                .min()
+                .unwrap();
 
             // Replica of the removed full-table duplicate scan.
-            let started = std::time::Instant::now();
-            let mut scanned_matches = 0usize;
-            {
-                let table = txn
-                    .open_table(crate::wallet::tables::WALLET_APPLIED_HEADERS)
-                    .unwrap();
-                for entry in table.iter().unwrap() {
-                    let (key, value) = entry.unwrap();
-                    if key.value() != (BLOCKS + 1) as u64 && value.value() == id_for(7).as_slice() {
-                        scanned_matches += 1;
+            let scanned = (0..RUNS)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    let mut scanned_matches = 0usize;
+                    {
+                        let table = txn
+                            .open_table(crate::wallet::tables::WALLET_APPLIED_HEADERS)
+                            .unwrap();
+                        for entry in table.iter().unwrap() {
+                            let (key, value) = entry.unwrap();
+                            if key.value() != (BLOCKS + 1) as u64
+                                && value.value() == id_for(7).as_slice()
+                            {
+                                scanned_matches += 1;
+                            }
+                        }
                     }
-                }
-            }
-            let scanned = started.elapsed();
-            assert_eq!(scanned_matches, 1);
+                    let elapsed = started.elapsed();
+                    assert_eq!(scanned_matches, 1);
+                    elapsed
+                })
+                .min()
+                .unwrap();
             assert!(
                 indexed * 10 < scanned,
                 "duplicate detection must not scan the applied-header table: \
