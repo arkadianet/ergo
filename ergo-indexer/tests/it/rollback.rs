@@ -698,7 +698,6 @@ fn unique_input(idx: u32) -> Input {
 #[test]
 fn rollback_undoes_box_spill_via_merge_back_clearing_segments_row() {
     use ergo_indexer::segment::SEGMENT_THRESHOLD;
-    use ergo_indexer::segment_id::box_segment_id;
 
     let (store, _tmp) = open_store();
     let n = SEGMENT_THRESHOLD + 1;
@@ -717,7 +716,7 @@ fn rollback_undoes_box_spill_via_merge_back_clearing_segments_row() {
 
     let th = tree_hash_of(&size_delimited_tree());
     assert!(store
-        .read_spill_segment(&box_segment_id(&th, 0))
+        .read_box_spill(ergo_indexer::error::SpillParentKind::Address, &th, 0)
         .unwrap()
         .is_some());
 
@@ -727,17 +726,16 @@ fn rollback_undoes_box_spill_via_merge_back_clearing_segments_row() {
     assert!(store.read_address(&th).unwrap().is_none());
     assert!(
         store
-            .read_spill_segment(&box_segment_id(&th, 0))
+            .read_box_spill(ergo_indexer::error::SpillParentKind::Address, &th, 0)
             .unwrap()
             .is_none(),
-        "spill 0 must be removed from SEGMENTS table on rollback"
+        "spill 0 must be removed from the address spill table on rollback"
     );
 }
 
 #[test]
 fn rollback_undoes_tx_segment_spill_via_merge_back() {
     use ergo_indexer::segment::SEGMENT_THRESHOLD;
-    use ergo_indexer::segment_id::{box_segment_id, tx_segment_id};
 
     let (store, _tmp) = open_store();
     let n = SEGMENT_THRESHOLD + 1;
@@ -756,24 +754,18 @@ fn rollback_undoes_tx_segment_spill_via_merge_back() {
     let meta1 = apply_block(&store, &IndexerMeta::empty(), &block).unwrap();
 
     let th = tree_hash_of(&size_delimited_tree());
+    assert!(store.read_tx_spill(&th, 0).unwrap().is_some());
     assert!(store
-        .read_spill_segment(&tx_segment_id(&th, 0))
-        .unwrap()
-        .is_some());
-    assert!(store
-        .read_spill_segment(&box_segment_id(&th, 0))
+        .read_box_spill(ergo_indexer::error::SpillParentKind::Address, &th, 0)
         .unwrap()
         .is_some());
 
     rollback_one_block(&store, &meta1, &block).unwrap();
 
     assert!(store.read_address(&th).unwrap().is_none());
+    assert!(store.read_tx_spill(&th, 0).unwrap().is_none());
     assert!(store
-        .read_spill_segment(&tx_segment_id(&th, 0))
-        .unwrap()
-        .is_none());
-    assert!(store
-        .read_spill_segment(&box_segment_id(&th, 0))
+        .read_box_spill(ergo_indexer::error::SpillParentKind::Address, &th, 0)
         .unwrap()
         .is_none());
 }
@@ -781,7 +773,6 @@ fn rollback_undoes_tx_segment_spill_via_merge_back() {
 #[test]
 fn rollback_undoes_sign_flip_in_spill_restoring_positive_global_index() {
     use ergo_indexer::segment::SEGMENT_THRESHOLD;
-    use ergo_indexer::segment_id::box_segment_id;
 
     let (store, _tmp) = open_store();
     let n = SEGMENT_THRESHOLD + 88;
@@ -816,7 +807,7 @@ fn rollback_undoes_sign_flip_in_spill_restoring_positive_global_index() {
 
     let th = tree_hash_of(&size_delimited_tree());
     let pre = store
-        .read_spill_segment(&box_segment_id(&th, 0))
+        .read_box_spill(ergo_indexer::error::SpillParentKind::Address, &th, 0)
         .unwrap()
         .unwrap();
     assert_eq!(pre.boxes[100], -100);
@@ -825,7 +816,7 @@ fn rollback_undoes_sign_flip_in_spill_restoring_positive_global_index() {
 
     // Block 1 stays applied; spill 0's flipped entry is unflipped.
     let post = store
-        .read_spill_segment(&box_segment_id(&th, 0))
+        .read_box_spill(ergo_indexer::error::SpillParentKind::Address, &th, 0)
         .unwrap()
         .unwrap();
     assert_eq!(post.boxes[100], 100);
@@ -836,7 +827,6 @@ fn rollback_undoes_sign_flip_in_spill_restoring_positive_global_index() {
 #[test]
 fn apply_rollback_reapply_with_spill_preserves_address_and_spill_byte_for_byte() {
     use ergo_indexer::segment::SEGMENT_THRESHOLD;
-    use ergo_indexer::segment_id::box_segment_id;
 
     let (store, _tmp) = open_store();
     let n = SEGMENT_THRESHOLD + 88;
@@ -855,7 +845,7 @@ fn apply_rollback_reapply_with_spill_preserves_address_and_spill_byte_for_byte()
     let th = tree_hash_of(&size_delimited_tree());
     let addr_before = store.read_address(&th).unwrap().unwrap();
     let spill_before = store
-        .read_spill_segment(&box_segment_id(&th, 0))
+        .read_box_spill(ergo_indexer::error::SpillParentKind::Address, &th, 0)
         .unwrap()
         .unwrap();
 
@@ -864,7 +854,7 @@ fn apply_rollback_reapply_with_spill_preserves_address_and_spill_byte_for_byte()
 
     let addr_after = store.read_address(&th).unwrap().unwrap();
     let spill_after = store
-        .read_spill_segment(&box_segment_id(&th, 0))
+        .read_box_spill(ergo_indexer::error::SpillParentKind::Address, &th, 0)
         .unwrap()
         .unwrap();
     assert_eq!(addr_before, addr_after);

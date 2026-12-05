@@ -3,8 +3,8 @@
 //! Owned by the indexer task and passed to `apply_block_with_scratch` by
 //! `&mut`. Two scopes:
 //!
-//! - **Per-block** collections (touched-* maps, staged_spills,
-//!   deleted_spills): cleared once at apply entry.
+//! - **Per-block** collections (touched-* maps, per-kind spill
+//!   staging): cleared once at apply entry.
 //! - **Per-tx** collections (tx_touched_*, input_tokens, input_nums,
 //!   output_nums, data_inputs): cleared once per tx loop iteration.
 //!
@@ -27,7 +27,7 @@ use ergo_primitives::writer::VlqWriter;
 
 use crate::address::IndexedAddress;
 use crate::apply::TemplateKey;
-use crate::segment_buffer::{DeletedSpills, StagedSpills};
+use crate::spill::SpillStaging;
 use crate::template::IndexedTemplate;
 use crate::token::IndexedToken;
 use crate::TokenId;
@@ -46,8 +46,7 @@ pub struct BlockApplyScratch {
     pub(crate) touched_addresses: HashMap<Digest32, IndexedAddress>,
     pub(crate) touched_templates: HashMap<Digest32, IndexedTemplate>,
     pub(crate) touched_tokens: HashMap<TokenId, IndexedToken>,
-    pub(crate) staged_spills: StagedSpills,
-    pub(crate) deleted_spills: DeletedSpills,
+    pub(crate) spills: SpillStaging,
 
     pub(crate) tx_touched_order: Vec<Digest32>,
     pub(crate) tx_touched_seen: HashSet<Digest32>,
@@ -73,8 +72,7 @@ impl BlockApplyScratch {
             touched_addresses: HashMap::new(),
             touched_templates: HashMap::new(),
             touched_tokens: HashMap::new(),
-            staged_spills: HashMap::new(),
-            deleted_spills: HashSet::new(),
+            spills: SpillStaging::default(),
             tx_touched_order: Vec::new(),
             tx_touched_seen: HashSet::new(),
             input_tokens: HashSet::new(),
@@ -131,8 +129,7 @@ impl BlockApplyScratch {
         self.touched_addresses.clear();
         self.touched_templates.clear();
         self.touched_tokens.clear();
-        self.staged_spills.clear();
-        self.deleted_spills.clear();
+        self.spills.clear();
         self.clear_tx();
     }
 
@@ -177,8 +174,8 @@ mod tests {
             .insert(d(0x02), IndexedTemplate::empty(d(0x02)));
         s.touched_tokens
             .insert(d(0x03), IndexedToken::empty(d(0x03)));
-        s.staged_spills.insert(d(0x04), Segment::empty());
-        s.deleted_spills.insert(d(0x05));
+        s.spills.address.rows.insert(d(0x04), Segment::empty());
+        s.spills.address.deleted.insert(d(0x05));
         s.tx_touched_order.push(d(0x06));
         s.tx_touched_seen.insert(d(0x07));
         s.input_tokens.insert(d(0x08));
@@ -196,8 +193,8 @@ mod tests {
         assert!(s.touched_addresses.is_empty());
         assert!(s.touched_templates.is_empty());
         assert!(s.touched_tokens.is_empty());
-        assert!(s.staged_spills.is_empty());
-        assert!(s.deleted_spills.is_empty());
+        assert!(s.spills.address.is_empty());
+        assert!(s.spills.address.deleted.is_empty());
         assert!(s.tx_touched_order.is_empty());
         assert!(s.tx_touched_seen.is_empty());
         assert!(s.input_tokens.is_empty());
@@ -215,8 +212,8 @@ mod tests {
         assert_eq!(s.touched_addresses.len(), 1);
         assert_eq!(s.touched_templates.len(), 1);
         assert_eq!(s.touched_tokens.len(), 1);
-        assert_eq!(s.staged_spills.len(), 1);
-        assert_eq!(s.deleted_spills.len(), 1);
+        assert_eq!(s.spills.address.rows.len(), 1);
+        assert_eq!(s.spills.address.deleted.len(), 1);
         // per-tx wiped
         assert!(s.tx_touched_order.is_empty());
         assert!(s.tx_touched_seen.is_empty());

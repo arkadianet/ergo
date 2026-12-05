@@ -7,6 +7,7 @@ pub(crate) mod boxes;
 pub(crate) mod meta;
 mod migration;
 mod migration_registry;
+mod migration_v4;
 pub(crate) mod numeric;
 pub(crate) mod paging;
 pub(crate) mod segment;
@@ -41,7 +42,7 @@ use redb::Database;
 
 type SchemaMigration = fn(&Database) -> Result<(), IndexerError>;
 
-use crate::error::IndexerError;
+use crate::error::{IndexerError, SpillParentKind};
 use ergo_indexer_types::IndexerHaltReason;
 
 /// Outcome of running the wipe/resume table on `IndexerStore::open`.
@@ -886,15 +887,54 @@ impl IndexerStore {
         Ok(total)
     }
 
-    /// Fetch a spill `Segment` keyed by its derived segment id (see
-    /// `crate::segment_id::box_segment_id` / `tx_segment_id`). `None`
-    /// means no spill has been produced yet under that id.
-    pub fn read_spill_segment(
+    #[cfg(test)]
+    pub(crate) fn db(&self) -> &Database {
+        &self.db
+    }
+
+    /// Fetch box spill page `n` of a parent: the tree hash of an address,
+    /// the template hash of a template, or the token id of a token. `None`
+    /// means that page has not been spilled.
+    pub fn read_box_spill(
         &self,
-        segment_id: &Digest32,
+        kind: SpillParentKind,
+        parent: &Digest32,
+        n: i32,
     ) -> Result<Option<Segment>, IndexerError> {
+        use crate::spill::{AddressSpills, SpillKind, TemplateSpills, TokenSpills};
+        if n < 0 {
+            return Ok(None);
+        }
         let read_txn = self.db.begin_read()?;
-        segment::read_spill_in(&read_txn, segment_id)
+        match kind {
+            SpillParentKind::Address => segment::read_spill_in::<AddressSpills>(
+                &read_txn,
+                &AddressSpills::box_key(parent, n),
+            ),
+            SpillParentKind::Template => segment::read_spill_in::<TemplateSpills>(
+                &read_txn,
+                &TemplateSpills::box_key(parent, n),
+            ),
+            SpillParentKind::Token => {
+                segment::read_spill_in::<TokenSpills>(&read_txn, &TokenSpills::box_key(parent, n))
+            }
+        }
+    }
+
+    /// Fetch tx spill page `n` of the address with tree hash `tree_hash`.
+    pub fn read_tx_spill(
+        &self,
+        tree_hash: &Digest32,
+        n: i32,
+    ) -> Result<Option<Segment>, IndexerError> {
+        if n < 0 {
+            return Ok(None);
+        }
+        let read_txn = self.db.begin_read()?;
+        segment::read_spill_in::<crate::spill::AddressSpills>(
+            &read_txn,
+            &crate::segment_id::tx_segment_id(tree_hash, n),
+        )
     }
 
     /// Begin a write transaction for a block, bounded batch or repair chunk.
@@ -983,8 +1023,8 @@ mod cache_budget_tests {
             assert!(matches!(
                 outcome,
                 OpenOutcome::Migrated {
-                    previous_version: 2
-                }
+                    previous_version
+                } if previous_version == INDEXER_SCHEMA_VERSION - 1
             ));
             assert_eq!(store.redb_cache_capacity_bytes(), 16384);
             let tx = ergo_state::begin_write_qr(&store.db).unwrap();
@@ -1137,17 +1177,28 @@ mod spill_topology_tests {
         };
         let write = store.begin_write().unwrap();
         {
-            let mut table = write.open_table(tables::SEGMENTS).unwrap();
-            // The address and template spills share this parent id.
-            for (seg_id, spill) in [
-                (box_segment_id(&id, 0), &boxes),
-                (tx_segment_id(&id, 0), &txs),
-                (box_segment_id(&token_unique_id(&id), 0), &boxes),
+            // Each kind's first spill row, in its own table.
+            let raw = crate::spill::RawSpillKey::new(&id, 0);
+            for (table, key, spill) in [
+                (
+                    tables::ADDRESS_SEGMENTS,
+                    box_segment_id(&id, 0).as_bytes().to_vec(),
+                    &boxes,
+                ),
+                (
+                    tables::ADDRESS_SEGMENTS,
+                    tx_segment_id(&id, 0).as_bytes().to_vec(),
+                    &txs,
+                ),
+                (tables::TEMPLATE_SEGMENTS, raw.as_bytes().to_vec(), &boxes),
+                (tables::TOKEN_SEGMENTS, raw.as_bytes().to_vec(), &boxes),
             ] {
                 let mut writer = VlqWriter::new();
                 write_segment(&mut writer, spill);
-                table
-                    .insert(seg_id.as_bytes().as_slice(), writer.as_slice())
+                write
+                    .open_table(table)
+                    .unwrap()
+                    .insert(key.as_slice(), writer.as_slice())
                     .unwrap();
             }
         }

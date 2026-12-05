@@ -1,20 +1,19 @@
 //! Schema 2 → 3 projection repair. One writer publishes all changes together.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use ergo_primitives::{digest::Digest32, reader::VlqReader, writer::VlqWriter};
 use ergo_ser::opcode::Expr;
 use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata};
 
-use super::tables::{
-    INDEXED_BOX, INDEXED_TEMPLATE, INDEXED_TOKEN, INDEXER_UNDO, NUMERIC_BOX, SEGMENTS,
-};
+use super::tables::{INDEXED_BOX, INDEXED_TEMPLATE, INDEXED_TOKEN, INDEXER_UNDO, NUMERIC_BOX};
 use super::{meta, segment::read_spill_in, template::read_template_in};
 use crate::error::IndexerError;
 use crate::rebuild::{read_box, read_box_id};
 use crate::segment_buffer::{append_box_entry, flip_box_segment_entry, flush_staged_spills};
 use crate::segment_id::box_segment_id;
+use crate::spill::{LegacyTemplate, LegacyTemplateSpills, SpillTable, Staged};
 use crate::template::{flush_templates, template_hash_for_box_bytes, IndexedTemplate};
 use crate::token::{
     decode_decimals_r6, decode_description_r5, decode_name_r4, read_indexed_token,
@@ -184,10 +183,11 @@ fn migrate_controlled(
     let template_start = Instant::now();
     {
         let mut templates = write.open_table(INDEXED_TEMPLATE)?;
-        let mut segments = write.open_table(SEGMENTS)?;
+        // Schema 3 keeps template spill rows in the shared table; the 3 → 4
+        // step moves them.
+        let mut segments = SpillTable::<LegacyTemplateSpills>::open(&write)?;
         let mut writer = VlqWriter::new();
-        let mut staged = HashMap::new();
-        let deleted = HashSet::new();
+        let mut staged = Staged::<LegacyTemplateSpills>::default();
         for (template_number, (hash, new_entries)) in additions.into_iter().enumerate() {
             let old =
                 read_template_in(&read, &hash)?.unwrap_or_else(|| IndexedTemplate::empty(hash));
@@ -205,7 +205,7 @@ fn migrate_controlled(
                 let entries = if spill == old.segment.box_segment_count {
                     old.segment.boxes.clone()
                 } else {
-                    read_spill_in(&read, &box_segment_id(&hash, spill))?
+                    read_spill_in::<LegacyTemplateSpills>(&read, &box_segment_id(&hash, spill))?
                         .ok_or_else(|| invalid("missing template spill"))?
                         .boxes
                 };
@@ -230,7 +230,7 @@ fn migrate_controlled(
                     }
                     append_signed(&mut rebuilt, entry, &mut staged, &segments)?;
                 }
-                flush_staged_spills(&mut segments, &mut writer, &staged, &deleted)?;
+                flush_staged_spills(&mut segments, &mut writer, &staged)?;
                 staged.clear();
                 if last_log.elapsed() >= Duration::from_secs(10) {
                     tracing::info!(
@@ -249,7 +249,7 @@ fn migrate_controlled(
                 check()?;
                 append_signed(&mut rebuilt, entry, &mut staged, &segments)?;
                 if !staged.is_empty() {
-                    flush_staged_spills(&mut segments, &mut writer, &staged, &deleted)?;
+                    flush_staged_spills(&mut segments, &mut writer, &staged)?;
                     staged.clear();
                 }
             }
@@ -447,26 +447,16 @@ fn scan_box_range(
 fn append_signed(
     template: &mut IndexedTemplate,
     entry: i64,
-    staged: &mut crate::segment_buffer::StagedSpills,
-    segments: &redb::Table<&[u8], &[u8]>,
+    staged: &mut Staged<LegacyTemplateSpills>,
+    segments: &SpillTable<LegacyTemplateSpills>,
 ) -> Result<(), IndexerError> {
     let index = entry
         .checked_abs()
         .ok_or_else(|| invalid("invalid signed box index"))?;
-    append_box_entry(
-        &template.template_hash,
-        &mut template.segment,
-        index,
-        staged,
-    )?;
+    let mut template = LegacyTemplate(template);
+    append_box_entry(&mut template, index, staged)?;
     if entry < 0 {
-        flip_box_segment_entry(
-            &template.template_hash,
-            &mut template.segment,
-            index,
-            staged,
-            segments,
-        )?;
+        flip_box_segment_entry(&mut template, index, staged, segments)?;
     }
     Ok(())
 }

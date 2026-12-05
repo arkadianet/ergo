@@ -52,7 +52,18 @@ handles indexes already using redb 4 and future schema bumps.
 
 ## Real-data copy harness
 
-For the existing 2 → 3 step, use an offline schema-2 index already converted to
+For the 3 → 4 step, use an offline schema-3 index:
+
+```sh
+ERGO_INDEXER_MIGRATION_SOURCE=/path/to/offline/indexer-schema3.redb \
+ERGO_INDEXER_MIGRATION_COPY_DIR=/path/with/room \
+  cargo test --locked --release -p ergo-indexer --lib schema_three_real_data_copy_benchmark -- --ignored --nocapture
+```
+
+The copy is as large as the source and is deleted afterwards unless
+`ERGO_INDEXER_MIGRATION_KEEP` is set.
+
+For the 2 → 3 step, use an offline schema-2 index already converted to
 redb 4. The ignored benchmark copies the source under the repository's `target/`,
 migrates only that copy and reports copy/open, token, parallel box scan/merge,
 template, undo and commit timings with final counts. It retains the migrated

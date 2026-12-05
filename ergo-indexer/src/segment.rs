@@ -3,7 +3,7 @@
 //!
 //! A `Segment` is the shared body shared by `IndexedErgoAddress`,
 //! `IndexedContractTemplate`, and `IndexedToken` parent records, plus
-//! every standalone spill-segment row stored under `SEGMENTS`. It
+//! every standalone spill-segment row in the spill tables. It
 //! holds two arrays of signed `i64` global indexes (one for txs, one
 //! for boxes) and two `i32` counters that track how many spill segments
 //! each list has produced so far.
@@ -21,8 +21,8 @@
 //! [box_segment_count: i32]
 //! [tx_segment_count:  i32]
 //! ```
-//! For spill segments (the rows under `SEGMENTS` keyed by the derived
-//! segment id) `box_segment_count` and `tx_segment_count` are always
+//! For spill segments (the rows in the spill tables; see `crate::spill`)
+//! `box_segment_count` and `tx_segment_count` are always
 //! `0` (spills don't recurse). For parent records (the head buffer)
 //! both arrays are bounded by `SEGMENT_THRESHOLD = 512` post-spill.
 

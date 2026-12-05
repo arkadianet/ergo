@@ -246,12 +246,14 @@ fn snapshot(store: &IndexerStore, tracked_trees: &[Digest32]) -> IndexerSnapshot
 
         for n in 0..=box_count {
             let sid = box_segment_id(th, n);
-            let seg = store.read_spill_segment(&sid).unwrap();
+            let seg = store
+                .read_box_spill(ergo_indexer::error::SpillParentKind::Address, th, n)
+                .unwrap();
             box_spills.push((sid, n, seg));
         }
         for n in 0..=tx_count {
             let sid = tx_segment_id(th, n);
-            let seg = store.read_spill_segment(&sid).unwrap();
+            let seg = store.read_tx_spill(th, n).unwrap();
             tx_spills.push((sid, n, seg));
         }
     }
@@ -341,7 +343,7 @@ fn run_fat_reorg(n_outputs: u32, expected_box_spills: i32) {
 /// exactly one spill: 512 entries move to spill[0] and the head
 /// retains a single entry. After rolling fork-A back the parent
 /// record's `box_segment_count` must return to 0 and
-/// `SEGMENTS[box_segment_id(_, 0)]` must be gone — proven by the
+/// the address's spill row 0 must be gone — proven by the
 /// extended snapshot's `==` against the pre-fork-A snapshot.
 #[test]
 fn reorg_with_single_spill_yields_state_identical_to_fresh_fork_b() {

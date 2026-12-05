@@ -42,18 +42,19 @@ use crate::apply::{candidate_token_deltas, flush_addresses, load_address_into_ma
 use crate::error::{BoxMissingContext, IndexerError};
 use crate::segment_buffer::{
     flush_staged_spills, pop_box_entry, pop_tx_entry, tolerate_secondary_drift,
-    unflip_box_segment_entry, DeletedSpills, StagedSpills,
+    unflip_box_segment_entry,
 };
-use crate::segment_id::{token_unique_id, tree_hash_from_bytes};
+use crate::segment_id::tree_hash_from_bytes;
 use crate::ser::boxes::{deserialize_indexed_box, serialize_indexed_box};
 use crate::ser::txs::deserialize_indexed_tx;
+use crate::spill::{AddressSpills, SpillStaging, SpillTable, TemplateSpills, TokenSpills};
 use crate::store::storage_rent::{
     insert_unspent as storage_rent_insert, remove_unspent as storage_rent_remove,
     UNSPENT_BY_CREATION_HEIGHT,
 };
 use crate::store::tables::{
     INDEXED_ADDRESS, INDEXED_BOX, INDEXED_TEMPLATE, INDEXED_TOKEN, INDEXED_TX, INDEXER_UNDO,
-    NUMERIC_BOX, NUMERIC_TX, SEGMENTS,
+    NUMERIC_BOX, NUMERIC_TX,
 };
 use crate::store::{meta as meta_io, undo::UndoEntry, IndexerMeta, IndexerStore};
 use crate::template::{
@@ -199,8 +200,7 @@ fn rollback_one_block_inner(
     // INDEXED_TOKEN — the mint that originally created the record was
     // in the rolled-back block. Built up across txs; consumed at flush.
     let mut mint_reversed_in_block: HashSet<TokenId> = HashSet::new();
-    let mut staged_spills: StagedSpills = HashMap::new();
-    let mut deleted_spills: DeletedSpills = HashSet::new();
+    let mut spills = SpillStaging::default();
 
     {
         let mut box_table = write_txn.open_table(INDEXED_BOX)?;
@@ -210,7 +210,9 @@ fn rollback_one_block_inner(
         let mut addr_table = write_txn.open_table(INDEXED_ADDRESS)?;
         let mut template_table = write_txn.open_table(INDEXED_TEMPLATE)?;
         let mut token_table = write_txn.open_table(INDEXED_TOKEN)?;
-        let mut segments_table = write_txn.open_table(SEGMENTS)?;
+        let mut address_spills = SpillTable::<AddressSpills>::open(&write_txn)?;
+        let mut template_spills = SpillTable::<TemplateSpills>::open(&write_txn)?;
+        let mut token_spills = SpillTable::<TokenSpills>::open(&write_txn)?;
         // Storage-rent eligibility index inverse: symmetric to apply —
         // deletes on output rollback (the output's row created during
         // apply is removed) and inserts on input rollback (the unspent
@@ -334,13 +336,7 @@ fn rollback_one_block_inner(
                         tree_hash: hex::encode(owner_tree_hash.as_bytes()),
                     })?
                     .subtract_box(value_delta, &token_deltas);
-                let popped = pop_box_entry(
-                    &addr.tree_hash,
-                    &mut addr.segment,
-                    &mut staged_spills,
-                    &mut deleted_spills,
-                    &segments_table,
-                )?;
+                let popped = pop_box_entry(addr, &mut spills.address, &address_spills)?;
                 if popped != global_index {
                     return Err(IndexerError::SegmentTopologyError {
                         detail: format!(
@@ -358,13 +354,8 @@ fn rollback_one_block_inner(
                         &mut touched_templates,
                         template_hash,
                     )?;
-                    let popped_template = pop_box_entry(
-                        &template.template_hash,
-                        &mut template.segment,
-                        &mut staged_spills,
-                        &mut deleted_spills,
-                        &segments_table,
-                    )?;
+                    let popped_template =
+                        pop_box_entry(template, &mut spills.template, &template_spills)?;
                     if popped_template != global_index {
                         return Err(IndexerError::SegmentTopologyError {
                             detail: format!(
@@ -386,14 +377,7 @@ fn rollback_one_block_inner(
                         &mut touched_tokens,
                         token.token_id,
                     )?;
-                    let parent_id = token_unique_id(&record.token_id);
-                    let popped_token = pop_box_entry(
-                        &parent_id,
-                        &mut record.segment,
-                        &mut staged_spills,
-                        &mut deleted_spills,
-                        &segments_table,
-                    )?;
+                    let popped_token = pop_box_entry(record, &mut spills.token, &token_spills)?;
                     if popped_token != global_index {
                         return Err(IndexerError::SegmentTopologyError {
                             detail: format!(
@@ -527,11 +511,10 @@ fn rollback_one_block_inner(
                         })?
                         .add_box(value_delta, &token_deltas);
                     unflip_box_segment_entry(
-                        &addr.tree_hash,
-                        &mut addr.segment,
+                        addr,
                         spent_global_index,
-                        &mut staged_spills,
-                        &segments_table,
+                        &mut spills.address,
+                        &address_spills,
                     )?;
 
                     if let Some(template_hash) =
@@ -547,15 +530,14 @@ fn rollback_one_block_inner(
                         // template's flip on a drift gap, the rollback unflip
                         // would otherwise halt here; tolerate it the same way.
                         let unflip = unflip_box_segment_entry(
-                            &template.template_hash,
-                            &mut template.segment,
+                            template,
                             spent_global_index,
-                            &mut staged_spills,
-                            &segments_table,
+                            &mut spills.template,
+                            &template_spills,
                         );
                         if tolerate_secondary_drift(
                             "template",
-                            &template.template_hash,
+                            &template_hash,
                             spent_global_index,
                             unflip,
                         )? {
@@ -573,18 +555,16 @@ fn rollback_one_block_inner(
                             &mut touched_tokens,
                             token.token_id,
                         )?;
-                        let parent_id = token_unique_id(&record.token_id);
                         // Secondary index — degrade-not-halt on drift.
                         let unflip = unflip_box_segment_entry(
-                            &parent_id,
-                            &mut record.segment,
+                            record,
                             spent_global_index,
-                            &mut staged_spills,
-                            &segments_table,
+                            &mut spills.token,
+                            &token_spills,
                         );
                         if tolerate_secondary_drift(
                             "token",
-                            &parent_id,
+                            &token.token_id,
                             spent_global_index,
                             unflip,
                         )? {
@@ -623,12 +603,7 @@ fn rollback_one_block_inner(
                         ),
                     }
                 })?;
-                let popped = pop_tx_entry(
-                    addr,
-                    &mut staged_spills,
-                    &mut deleted_spills,
-                    &segments_table,
-                )?;
+                let popped = pop_tx_entry(addr, &mut spills.address, &address_spills)?;
                 if popped != tx_global {
                     return Err(IndexerError::SegmentTopologyError {
                         detail: format!(
@@ -707,12 +682,9 @@ fn rollback_one_block_inner(
             &tokens_to_remove,
         )?;
 
-        flush_staged_spills(
-            &mut segments_table,
-            &mut writer,
-            &staged_spills,
-            &deleted_spills,
-        )?;
+        flush_staged_spills(&mut address_spills, &mut writer, &spills.address)?;
+        flush_staged_spills(&mut template_spills, &mut writer, &spills.template)?;
+        flush_staged_spills(&mut token_spills, &mut writer, &spills.token)?;
     }
 
     let next = IndexerMeta {

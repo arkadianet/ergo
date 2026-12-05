@@ -1,104 +1,78 @@
-//! `SEGMENTS` table I/O. One redb row per spill-segment id (see
-//! `crate::segment_id::box_segment_id` / `tx_segment_id`) carrying
-//! the serialized `Segment` body.
-//!
-//! Spill segments are flat — no per-type prefix, no `BalanceInfo`.
-//! All segments (address / template / token) share this single table
-//! because their derived ids are 32-byte hashes that collide only with
-//! astronomically-low probability.
+//! Spill-row table I/O. One redb row per spill page, in the table of its
+//! parent's kind (see [`crate::spill`]), carrying the serialized `Segment`
+//! body.
 
 use redb::ReadTransaction;
-use redb::Table;
 #[cfg(test)]
 use redb::WriteTransaction;
 
-use ergo_primitives::digest::Digest32;
-use ergo_primitives::reader::VlqReader;
 #[cfg(test)]
 use ergo_primitives::writer::VlqWriter;
 
 use crate::error::IndexerError;
 #[cfg(test)]
 use crate::segment::write_segment;
-use crate::segment::{read_persisted_segment, Segment};
-use crate::store::tables::SEGMENTS;
+use crate::segment::Segment;
+use crate::spill::{decode_spill, SpillKind};
 
-/// Test-only helper. Apply path writes `SEGMENTS` rows directly via the
-/// redb table API in `apply.rs`; this wrapper backs the inline
+/// Test-only helper. Apply path writes spill rows through
+/// `segment_buffer::flush_staged_spills`; this wrapper backs the inline
 /// roundtrip test and crate-level fixture builders in `handle.rs::tests`.
 #[cfg(test)]
-pub(crate) fn write_spill(
+pub(crate) fn write_spill<K: SpillKind>(
     write_txn: &WriteTransaction,
-    segment_id: &Digest32,
+    key: &K::Key,
     rec: &Segment,
 ) -> Result<(), IndexerError> {
     let mut w = VlqWriter::new();
     write_segment(&mut w, rec);
     let bytes = w.result();
-    let mut table = write_txn.open_table(SEGMENTS)?;
-    table.insert(segment_id.as_bytes().as_slice(), bytes.as_slice())?;
+    let mut table = write_txn.open_table(K::TABLE)?;
+    table.insert(K::key_bytes(key), bytes.as_slice())?;
     Ok(())
 }
 
-/// Remove a spill segment row from an already-open `SEGMENTS` table. Used by
-/// the secondary-index rebuild's Phase 0 wipe to drop a template/token parent's
-/// old box-segment spills (the shared address/tx spills are left untouched).
-/// Removing an absent row is a no-op, which keeps the wipe idempotent.
-pub(crate) fn remove_spill(
-    table: &mut Table<&[u8], &[u8]>,
-    segment_id: &Digest32,
-) -> Result<(), IndexerError> {
-    table.remove(segment_id.as_bytes().as_slice())?;
-    Ok(())
-}
-
-/// Test-only helper. Rollback merge-back removes `SEGMENTS` rows
-/// directly via the redb table API in `rollback.rs`; this wrapper backs
-/// the inline read-after-delete test.
+/// Test-only helper. Rollback merge-back removes spill rows through
+/// `segment_buffer::flush_staged_spills`; this wrapper backs the inline
+/// read-after-delete test.
 #[cfg(test)]
-pub(crate) fn delete_spill(
+pub(crate) fn delete_spill<K: SpillKind>(
     write_txn: &WriteTransaction,
-    segment_id: &Digest32,
+    key: &K::Key,
 ) -> Result<(), IndexerError> {
-    let mut table = write_txn.open_table(SEGMENTS)?;
-    table.remove(segment_id.as_bytes().as_slice())?;
+    let mut table = write_txn.open_table(K::TABLE)?;
+    table.remove(K::key_bytes(key))?;
     Ok(())
 }
 
-pub(crate) fn read_spill_in(
+/// Read one spill row of kind `K`. Rows with trailing bytes are rejected.
+pub(crate) fn read_spill_in<K: SpillKind>(
     read_txn: &ReadTransaction,
-    segment_id: &Digest32,
+    key: &K::Key,
 ) -> Result<Option<Segment>, IndexerError> {
-    let table = read_txn.open_table(SEGMENTS)?;
-    let Some(guard) = table.get(segment_id.as_bytes().as_slice())? else {
+    let table = read_txn.open_table(K::TABLE)?;
+    let Some(guard) = table.get(K::key_bytes(key))? else {
         return Ok(None);
     };
-    let bytes = guard.value();
-    let total = bytes.len();
-    let mut r = VlqReader::new(bytes);
-    let rec = read_persisted_segment(&mut r).map_err(|source| IndexerError::DbDecode {
-        context: "segment",
-        source,
-    })?;
-    if !r.is_empty() {
-        // Trailing-byte framing check: ergo-ser read_persisted_segment succeeded,
-        // but the row carries extra bytes. This is a length mismatch,
-        // not a decode failure inside ergo-ser.
-        return Err(IndexerError::DbRowLength {
-            context: "segment",
-            expected: total - r.remaining(),
-            got: total,
-        });
-    }
-    Ok(Some(rec))
+    decode_spill(guard.value()).map(Some)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::segment::read_persisted_segment;
     use crate::segment_id::{box_segment_id, tx_segment_id};
+    use crate::spill::AddressSpills;
     use crate::store::IndexerStore;
+    use ergo_primitives::digest::Digest32;
+    use ergo_primitives::reader::VlqReader;
+    use redb::ReadableDatabase;
     use tempfile::TempDir;
+
+    /// Read an address spill row by its derived id.
+    fn read_row(store: &IndexerStore, id: &Digest32) -> Result<Option<Segment>, IndexerError> {
+        read_spill_in::<AddressSpills>(&store.db.begin_read().unwrap(), id)
+    }
 
     fn open_store() -> (IndexerStore, TempDir) {
         let tmp = TempDir::new().unwrap();
@@ -139,10 +113,10 @@ mod tests {
         let rec = full_segment(0xAB);
 
         let write_txn = store.begin_write().unwrap();
-        write_spill(&write_txn, &seg_id, &rec).unwrap();
+        write_spill::<AddressSpills>(&write_txn, &seg_id, &rec).unwrap();
         write_txn.commit().unwrap();
 
-        let got = store.read_spill_segment(&seg_id).unwrap().expect("present");
+        let got = read_row(&store, &seg_id).unwrap().expect("present");
         assert_eq!(got, rec);
     }
 
@@ -158,20 +132,20 @@ mod tests {
         let tx_rec = full_segment(2);
 
         let write_txn = store.begin_write().unwrap();
-        write_spill(&write_txn, &box_id, &box_rec).unwrap();
-        write_spill(&write_txn, &tx_id, &tx_rec).unwrap();
+        write_spill::<AddressSpills>(&write_txn, &box_id, &box_rec).unwrap();
+        write_spill::<AddressSpills>(&write_txn, &tx_id, &tx_rec).unwrap();
         write_txn.commit().unwrap();
 
         // Each id resolves to its own segment, neither bled into the other.
-        assert_eq!(store.read_spill_segment(&box_id).unwrap().unwrap(), box_rec);
-        assert_eq!(store.read_spill_segment(&tx_id).unwrap().unwrap(), tx_rec);
+        assert_eq!(read_row(&store, &box_id).unwrap().unwrap(), box_rec);
+        assert_eq!(read_row(&store, &tx_id).unwrap().unwrap(), tx_rec);
     }
 
     #[test]
     fn read_missing_spill_returns_none() {
         let (store, _tmp) = open_store();
         let nonexistent = box_segment_id(&Digest32::ZERO, 999);
-        assert!(store.read_spill_segment(&nonexistent).unwrap().is_none());
+        assert!(read_row(&store, &nonexistent).unwrap().is_none());
     }
 
     #[test]
@@ -182,19 +156,19 @@ mod tests {
         let rec = full_segment(0xCC);
 
         let write_txn = store.begin_write().unwrap();
-        write_spill(&write_txn, &seg_id, &rec).unwrap();
+        write_spill::<AddressSpills>(&write_txn, &seg_id, &rec).unwrap();
         write_txn.commit().unwrap();
-        assert!(store.read_spill_segment(&seg_id).unwrap().is_some());
+        assert!(read_row(&store, &seg_id).unwrap().is_some());
 
         let write_txn = store.begin_write().unwrap();
-        delete_spill(&write_txn, &seg_id).unwrap();
+        delete_spill::<AddressSpills>(&write_txn, &seg_id).unwrap();
         write_txn.commit().unwrap();
-        assert!(store.read_spill_segment(&seg_id).unwrap().is_none());
+        assert!(read_row(&store, &seg_id).unwrap().is_none());
     }
 
     #[test]
     fn raw_byte_fixture_segment_roundtrip() {
-        // Pin canonical wire format for SEGMENTS rows: encode → decode →
+        // Pin canonical wire format for spill rows: encode → decode →
         // re-encode produces the same bytes. A stale-byte regression in
         // the shared writer used by spill flushes would show up here or
         // in the trailing-garbage test below.
@@ -225,7 +199,7 @@ mod tests {
 
     #[test]
     fn read_spill_in_rejects_trailing_garbage() {
-        // EOF guard: extra trailing bytes on a SEGMENTS row must be
+        // EOF guard: extra trailing bytes on a spill row must be
         // rejected — safety net for the shared-writer flush path
         // (`flush_staged_spills`).
         let (store, _tmp) = open_store();
@@ -245,14 +219,16 @@ mod tests {
 
         let write_txn = store.begin_write().unwrap();
         {
-            let mut table = write_txn.open_table(SEGMENTS).unwrap();
+            let mut table = write_txn
+                .open_table(crate::store::tables::ADDRESS_SEGMENTS)
+                .unwrap();
             table
                 .insert(seg_id.as_bytes().as_slice(), bytes.as_slice())
                 .unwrap();
         }
         write_txn.commit().unwrap();
 
-        let err = store.read_spill_segment(&seg_id).unwrap_err();
+        let err = read_row(&store, &seg_id).unwrap_err();
         match err {
             IndexerError::DbRowLength {
                 context,
@@ -283,16 +259,16 @@ mod tests {
 
         let write_txn = store.begin_write().unwrap();
         {
-            let mut table = write_txn.open_table(SEGMENTS).unwrap();
+            let mut table = write_txn
+                .open_table(crate::store::tables::ADDRESS_SEGMENTS)
+                .unwrap();
             table
                 .insert(seg_id.as_bytes().as_slice(), bytes.as_slice())
                 .unwrap();
         }
         write_txn.commit().unwrap();
 
-        store
-            .read_spill_segment(&seg_id)
-            .expect_err("single trailing 0xFF must be rejected");
+        read_row(&store, &seg_id).expect_err("single trailing 0xFF must be rejected");
     }
 
     #[test]
@@ -311,13 +287,13 @@ mod tests {
                 box_segment_count: 0,
                 tx_segment_count: 0,
             };
-            write_spill(&write_txn, &id, &rec).unwrap();
+            write_spill::<AddressSpills>(&write_txn, &id, &rec).unwrap();
         }
         write_txn.commit().unwrap();
 
         for n in 0..5 {
             let id = box_segment_id(&parent, n);
-            let got = store.read_spill_segment(&id).unwrap().unwrap();
+            let got = read_row(&store, &id).unwrap().unwrap();
             assert_eq!(got.boxes, vec![n as i64]);
         }
     }

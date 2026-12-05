@@ -12,8 +12,9 @@
 //! ```
 //!
 //! Spill segments under the same `treeHash` parent are stored as
-//! standalone `Segment` rows under `SEGMENTS`, keyed by the derived
-//! `box_segment_id` / `tx_segment_id` (see `crate::segment_id`). They
+//! standalone `Segment` rows in the address spill table, keyed by the
+//! derived `box_segment_id` / `tx_segment_id` (see `crate::segment_id`
+//! and `crate::spill`). They
 //! carry no per-type prefix and no `BalanceInfo` — only the segment
 //! body.
 //!

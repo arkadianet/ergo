@@ -18,7 +18,22 @@ pub(crate) const INDEXED_TOKEN: TableDefinition<&[u8], &[u8]> =
 pub(crate) const NUMERIC_BOX: TableDefinition<&[u8], &[u8]> = TableDefinition::new("numeric_box");
 pub(crate) const NUMERIC_TX: TableDefinition<&[u8], &[u8]> = TableDefinition::new("numeric_tx");
 
-pub(crate) const SEGMENTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("segments");
+/// Address box and tx spill rows, keyed by `box_segment_id` / `tx_segment_id`
+/// of the address's tree hash. Before schema 4 this table also held template
+/// and token spill rows; see [`LEGACY_SHARED_SEGMENTS`].
+pub(crate) const ADDRESS_SEGMENTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("segments");
+/// Template spill rows, keyed by `template_hash ‖ u32be(n)` (schema 4).
+pub(crate) const TEMPLATE_SEGMENTS: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("template_segments");
+/// Token spill rows, keyed by `token_id ‖ u32be(n)` (schema 4).
+pub(crate) const TOKEN_SEGMENTS: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("token_segments");
+/// The same physical table as [`ADDRESS_SEGMENTS`], under its schema 2-3
+/// layout, where template and token spill rows were also stored in it, keyed by
+/// `box_segment_id` of the template hash or token unique id. Only the schema
+/// migrations read it under this name.
+pub(crate) const LEGACY_SHARED_SEGMENTS: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("segments");
 
 pub(crate) const INDEXER_META: TableDefinition<&str, &[u8]> = TableDefinition::new("indexer_meta");
 pub(crate) const INDEXER_UNDO: TableDefinition<u64, &[u8]> = TableDefinition::new("indexer_undo");
@@ -50,7 +65,13 @@ pub(crate) fn create_all(write_txn: &redb::WriteTransaction) -> Result<(), Box<r
         .open_table(NUMERIC_TX)
         .map_err(|e| Box::new(e.into()))?;
     write_txn
-        .open_table(SEGMENTS)
+        .open_table(ADDRESS_SEGMENTS)
+        .map_err(|e| Box::new(e.into()))?;
+    write_txn
+        .open_table(TEMPLATE_SEGMENTS)
+        .map_err(|e| Box::new(e.into()))?;
+    write_txn
+        .open_table(TOKEN_SEGMENTS)
         .map_err(|e| Box::new(e.into()))?;
     write_txn
         .open_table(INDEXER_META)

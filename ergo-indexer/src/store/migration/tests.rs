@@ -12,7 +12,7 @@ use ergo_ser::sigma_value::{CollValue, SigmaValue};
 use ergo_ser::token::Token;
 use ergo_ser::transaction::{transaction_id, Transaction};
 use redb::{TableDefinition, TableHandle};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 // These are the pre-ccbb8f81 and pre-4a7823be derivations, used DURING
 // block apply so both output appends and subsequent input spends use v2.
@@ -165,6 +165,8 @@ fn build(path: &std::path::Path, blocks: &[Vec<Transaction>], legacy: bool) -> I
         };
     }
     if legacy {
+        // Schema 2 and 3 share one spill table.
+        super::super::migration_v4::to_schema_3_layout(&store.db).unwrap();
         let write = store.begin_write().unwrap();
         meta::write_schema_version(&write, 2).unwrap();
         write.commit().unwrap();
@@ -693,7 +695,12 @@ fn schema_two_copy_harness_never_changes_source() {
         "harness changed source bytes"
     );
     let (migrated, outcome) = IndexerStore::open(&copy.path().join("indexer.redb")).unwrap();
-    assert_eq!(outcome, OpenOutcome::Resumed);
+    assert_eq!(
+        outcome,
+        OpenOutcome::Migrated {
+            previous_version: 3
+        }
+    );
     assert_eq!(migrated.read_meta().unwrap().indexed_height, 3);
 }
 

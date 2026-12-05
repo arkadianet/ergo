@@ -224,6 +224,10 @@ pub enum IndexerError {
         #[source]
         source: Box<IndexerError>,
     },
+    /// The schema 3 → 4 migration found an address box list it could not
+    /// rebuild exactly from the address's transactions.
+    #[error("indexer migration cannot rebuild the box list of address {tree_hash}: {detail}")]
+    AddressRepairFailed { tree_hash: String, detail: String },
     /// Boot-time halt: the handle was called but no `IndexerStore`
     /// is attached. Reached when the API path queries a handle that
     /// failed open and was halted in place.
@@ -410,7 +414,9 @@ impl IndexerError {
         match self {
             Self::SchemaCorruption => IndexerHaltReason::SchemaCorruption,
             Self::SchemaNewer { .. } => IndexerHaltReason::SchemaNewer,
-            Self::MigrationFailed { .. } => IndexerHaltReason::MigrationFailed,
+            Self::MigrationFailed { .. } | Self::AddressRepairFailed { .. } => {
+                IndexerHaltReason::MigrationFailed
+            }
             Self::UndoMissing(_) => IndexerHaltReason::UndoMissing,
             Self::SectionMissing(_) => IndexerHaltReason::SectionMissing,
             Self::InputMissing { .. } => IndexerHaltReason::InputMissing,

@@ -14,8 +14,9 @@
 //! and flip the sign of the existing entry to negative. After all
 //! input/output work, the tx's `global_tx_index` is appended once per
 //! touched address to the address's tx-segment head. Spills cross
-//! `SEGMENT_THRESHOLD` (512) and are staged in-memory then flushed to
-//! `SEGMENTS` at the end of the inner scope.
+//! `SEGMENT_THRESHOLD` (512) and are staged in-memory per parent kind,
+//! then flushed to that kind's spill table (see `crate::spill`) at the end
+//! of the inner scope.
 //!
 //! Atomicity: meta + per-row writes + undo + prune all live in a
 //! single redb `WriteTransaction`. On any error we drop the txn (no
@@ -38,16 +39,17 @@ use crate::segment_buffer::{
     append_box_entry, append_tx_entry, flip_box_segment_entry, flush_staged_spills,
     tolerate_secondary_drift,
 };
-use crate::segment_id::{token_unique_id, tree_hash_from_bytes};
+use crate::segment_id::tree_hash_from_bytes;
 use crate::ser::boxes::{deserialize_indexed_box, write_indexed_box};
 use crate::ser::txs::write_indexed_tx_parts;
+use crate::spill::{AddressSpills, SpillTable, TemplateSpills, TokenSpills};
 use crate::store::storage_rent::{
     insert_unspent as storage_rent_insert, remove_unspent as storage_rent_remove,
     UNSPENT_BY_CREATION_HEIGHT,
 };
 use crate::store::tables::{
     INDEXED_ADDRESS, INDEXED_BOX, INDEXED_TEMPLATE, INDEXED_TOKEN, INDEXED_TX, NUMERIC_BOX,
-    NUMERIC_TX, SEGMENTS,
+    NUMERIC_TX,
 };
 use crate::store::{meta as meta_io, undo as undo_io, IndexerMeta, IndexerStore, UndoEntry};
 use crate::template::{flush_templates, load_template_into_map};
@@ -229,7 +231,9 @@ pub(crate) fn apply_block_with_derivation(
         let mut addr_table = write_txn.open_table(INDEXED_ADDRESS)?;
         let mut template_table = write_txn.open_table(INDEXED_TEMPLATE)?;
         let mut token_table = write_txn.open_table(INDEXED_TOKEN)?;
-        let mut segments_table = write_txn.open_table(SEGMENTS)?;
+        let mut address_spills = SpillTable::<AddressSpills>::open(write_txn)?;
+        let mut template_spills = SpillTable::<TemplateSpills>::open(write_txn)?;
+        let mut token_spills = SpillTable::<TokenSpills>::open(write_txn)?;
         // Storage-rent eligibility index. Lazy-created on first
         // open — `WriteTransaction::open_table` is create-or-open
         // in redb 2.x, so fresh and post-wipe DBs both end up with
@@ -340,11 +344,10 @@ pub(crate) fn apply_block_with_derivation(
                         })?
                         .subtract_box(value_delta, &token_deltas);
                     flip_box_segment_entry(
-                        &addr.tree_hash,
-                        &mut addr.segment,
+                        addr,
                         spent_global_index,
-                        &mut scratch.staged_spills,
-                        &segments_table,
+                        &mut scratch.spills.address,
+                        &address_spills,
                     )?;
 
                     if let Some(template_hash) = scratch.template_hash(
@@ -361,15 +364,14 @@ pub(crate) fn apply_block_with_derivation(
                         // (see `tolerate_secondary_drift`). All other errors
                         // still propagate.
                         let flip = flip_box_segment_entry(
-                            &template.template_hash,
-                            &mut template.segment,
+                            template,
                             spent_global_index,
-                            &mut scratch.staged_spills,
-                            &segments_table,
+                            &mut scratch.spills.template,
+                            &template_spills,
                         );
                         if tolerate_secondary_drift(
                             "template",
-                            &template.template_hash,
+                            &template_hash,
                             spent_global_index,
                             flip,
                         )? {
@@ -388,17 +390,19 @@ pub(crate) fn apply_block_with_derivation(
                             &mut scratch.touched_tokens,
                             token.token_id,
                         )?;
-                        let parent_id = token_unique_id(&record.token_id);
                         // Secondary index — degrade-not-halt on drift.
                         let flip = flip_box_segment_entry(
-                            &parent_id,
-                            &mut record.segment,
+                            record,
                             spent_global_index,
-                            &mut scratch.staged_spills,
-                            &segments_table,
+                            &mut scratch.spills.token,
+                            &token_spills,
                         );
-                        if tolerate_secondary_drift("token", &parent_id, spent_global_index, flip)?
-                        {
+                        if tolerate_secondary_drift(
+                            "token",
+                            &token.token_id,
+                            spent_global_index,
+                            flip,
+                        )? {
                             secondary_skipped = true;
                         }
                     }
@@ -497,12 +501,7 @@ pub(crate) fn apply_block_with_derivation(
                         tree_hash: hex::encode(owner_tree_hash.as_bytes()),
                     })?
                     .add_box(value_delta, &token_deltas);
-                append_box_entry(
-                    &addr.tree_hash,
-                    &mut addr.segment,
-                    global,
-                    &mut scratch.staged_spills,
-                )?;
+                append_box_entry(addr, global, &mut scratch.spills.address)?;
 
                 if let Some(template_hash) =
                     scratch.template_hash(candidate.ergo_tree_bytes(), template_key)?
@@ -512,12 +511,7 @@ pub(crate) fn apply_block_with_derivation(
                         &mut scratch.touched_templates,
                         template_hash,
                     )?;
-                    append_box_entry(
-                        &template.template_hash,
-                        &mut template.segment,
-                        global,
-                        &mut scratch.staged_spills,
-                    )?;
+                    append_box_entry(template, global, &mut scratch.spills.template)?;
                 }
 
                 // EIP-4 mint detection. For each token in
@@ -566,13 +560,7 @@ pub(crate) fn apply_block_with_derivation(
                         &mut scratch.touched_tokens,
                         token.token_id,
                     )?;
-                    let parent_id = token_unique_id(&record.token_id);
-                    append_box_entry(
-                        &parent_id,
-                        &mut record.segment,
-                        global,
-                        &mut scratch.staged_spills,
-                    )?;
+                    append_box_entry(record, global, &mut scratch.spills.token)?;
                 }
 
                 if scratch.tx_touched_seen.insert(owner_tree_hash) {
@@ -638,7 +626,7 @@ pub(crate) fn apply_block_with_derivation(
                             hex::encode(tree_hash.as_bytes()),
                         ),
                     })?;
-                append_tx_entry(addr, tx_global, &mut scratch.staged_spills)?;
+                append_tx_entry(addr, tx_global, &mut scratch.spills.address)?;
             }
         }
 
@@ -659,10 +647,19 @@ pub(crate) fn apply_block_with_derivation(
             &no_token_removals,
         )?;
         flush_staged_spills(
-            &mut segments_table,
+            &mut address_spills,
             &mut scratch.writer,
-            &scratch.staged_spills,
-            &scratch.deleted_spills,
+            &scratch.spills.address,
+        )?;
+        flush_staged_spills(
+            &mut template_spills,
+            &mut scratch.writer,
+            &scratch.spills.template,
+        )?;
+        flush_staged_spills(
+            &mut token_spills,
+            &mut scratch.writer,
+            &scratch.spills.token,
         )?;
     }
 

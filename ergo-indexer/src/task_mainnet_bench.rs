@@ -320,7 +320,8 @@ pub(super) fn assert_all_rows_equal(a: &redb::ReadTransaction, b: &redb::ReadTra
             "indexer_undo" => compare!(u64),
             "unspent_by_creation_height" => compare!((u32, i64)),
             "indexed_box" | "indexed_tx" | "indexed_address" | "indexed_template"
-            | "indexed_token" | "numeric_box" | "numeric_tx" | "segments" => compare!(&[u8]),
+            | "indexed_token" | "numeric_box" | "numeric_tx" | "segments" | "template_segments"
+            | "token_segments" => compare!(&[u8]),
             _ => panic!("unhandled index table: {name}"),
         }
     }

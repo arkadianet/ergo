@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use redb::{Database, ReadableDatabase};
 
-use super::{meta, migration, INDEXER_SCHEMA_VERSION};
+use super::{meta, migration, migration_v4, INDEXER_SCHEMA_VERSION};
 use crate::error::IndexerError;
 
 #[derive(Clone, Copy)]
@@ -18,12 +18,20 @@ pub(super) struct MigrationStep {
     pub apply: fn(&Database, &AtomicBool) -> Result<(), IndexerError>,
 }
 
-pub(super) const MIGRATIONS: &[MigrationStep] = &[MigrationStep {
-    from: 2,
-    to: 3,
-    name: "repair token metadata and wrapped-script templates",
-    apply: migration::migrate_cancellable,
-}];
+pub(super) const MIGRATIONS: &[MigrationStep] = &[
+    MigrationStep {
+        from: 2,
+        to: 3,
+        name: "repair token metadata and wrapped-script templates",
+        apply: migration::migrate_cancellable,
+    },
+    MigrationStep {
+        from: 3,
+        to: 4,
+        name: "move template and token spill rows to their own tables",
+        apply: migration_v4::migrate_cancellable,
+    },
+];
 
 fn valid_registry(steps: &[MigrationStep]) -> bool {
     !steps.is_empty()

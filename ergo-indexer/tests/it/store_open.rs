@@ -358,14 +358,15 @@ fn rollback_meta_helper_removes_undo_entry() {
 }
 
 #[test]
-fn schema_version_constant_is_three() {
+fn schema_version_constant_is_four() {
     // Bumped from 1 to 2 alongside the storage-rent eligibility index
-    // (spec `2026-05-01-storage-rent-eligibility.md` slice 1), and to 3
-    // when token text/decimals and wrapped-tree template keys changed.
+    // (spec `2026-05-01-storage-rent-eligibility.md` slice 1), to 3
+    // when token text/decimals and wrapped-tree template keys changed, and
+    // to 4 when template and token spill rows moved to their own tables.
     // Bump again whenever the on-disk format or a persisted derivation
     // changes so this canary forces a deliberate test update rather
     // than a silent migration.
-    assert_eq!(INDEXER_SCHEMA_VERSION, 3);
+    assert_eq!(INDEXER_SCHEMA_VERSION, 4);
 }
 
 /// The persisted schema version and checkpoint height, read without the

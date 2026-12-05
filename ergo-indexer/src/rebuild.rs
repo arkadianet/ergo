@@ -13,10 +13,10 @@
 //!
 //! Two phases, both crash-safe via a redb commit per chunk + a sticky
 //! `INDEXER_META` checkpoint:
-//!   * **Phase 0 (wipe)** — reset every template/token parent's box-segment and
-//!     delete its box-segment spill rows (preserving token metadata and, of
-//!     course, the uncorrupted ADDRESS segments, which share the `SEGMENTS`
-//!     table). Idempotent: re-running completes the wipe. Only after the wipe
+//!   * **Phase 0 (wipe)** — clear the template table and the template and
+//!     token spill tables, and reset every token parent's box-segment
+//!     (preserving token metadata). The address tables are never opened.
+//!     Idempotent: re-running completes the wipe. Only after the wipe
 //!     fully finishes is the Phase-1 checkpoint sentinel written, so a crash
 //!     mid-wipe re-wipes rather than corrupting partial rebuild progress.
 //!   * **Phase 1 (rebuild)** — scan `gi` in `0..global_box_index`, and for each
@@ -38,18 +38,16 @@ use tracing::{info, warn};
 
 use crate::error::IndexerError;
 use crate::segment::Segment;
-use crate::segment_buffer::{
-    append_box_entry, flip_box_segment_entry, flush_staged_spills, DeletedSpills, StagedSpills,
-};
-use crate::segment_id::{box_segment_id, token_unique_id};
+use crate::segment_buffer::{append_box_entry, flip_box_segment_entry, flush_staged_spills};
 use crate::ser::boxes::deserialize_indexed_box;
+use crate::spill::{SpillTable, Staged, TemplateSpills, TokenSpills};
 use crate::store::meta as meta_io;
-use crate::store::segment::remove_spill;
-use crate::store::tables::{INDEXED_BOX, INDEXED_TEMPLATE, INDEXED_TOKEN, NUMERIC_BOX, SEGMENTS};
+use crate::store::tables::{
+    INDEXED_BOX, INDEXED_TEMPLATE, INDEXED_TOKEN, NUMERIC_BOX, TEMPLATE_SEGMENTS, TOKEN_SEGMENTS,
+};
 use crate::store::IndexerStore;
 use crate::template::{
-    flush_templates, load_template_into_map, read_indexed_template, template_hash_for_box_bytes,
-    IndexedTemplate,
+    flush_templates, load_template_into_map, template_hash_for_box_bytes, IndexedTemplate,
 };
 use crate::token::{
     flush_tokens, load_required_token_into_map, read_indexed_token, write_indexed_token,
@@ -197,71 +195,37 @@ fn ensure_repair_marker_armed(store: &IndexerStore) -> Result<(), IndexerError> 
     Ok(())
 }
 
-/// Phase 0a — delete every `INDEXED_TEMPLATE` row and its box-segment spills.
+/// Phase 0a — delete every `INDEXED_TEMPLATE` row and every template spill row.
 /// Templates carry no metadata (row = `template_hash || segment`), so they are
-/// re-created from scratch in Phase 1. Idempotent + chunked. Checks `cancel`
-/// between batches so a shutdown drains promptly; the wipe is idempotent, so a
-/// resume re-runs it to completion.
+/// re-created from scratch in Phase 1. Both tables are dropped and recreated
+/// in one transaction: no row keys are derived, and no other table is touched.
+/// Idempotent.
 fn wipe_template_segments(store: &IndexerStore, cancel: &AtomicBool) -> Result<(), IndexerError> {
-    loop {
-        if cancel.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let write_txn = store.begin_write()?;
-        let mut wrote = 0usize;
-        {
-            // Collect a chunk of (template_hash, spill_count), then delete.
-            let victims: Vec<(Digest32, i32)> = {
-                let table = write_txn.open_table(INDEXED_TEMPLATE)?;
-                let mut v = Vec::new();
-                for row in table.iter()? {
-                    let (k, val) = row?;
-                    let hash = digest_from_key(k.value())?;
-                    let mut r = VlqReader::new(val.value());
-                    let t = read_indexed_template(&mut r).map_err(|e| IndexerError::DbDecode {
-                        context: "rebuild_wipe_template",
-                        source: e,
-                    })?;
-                    if !r.is_empty() {
-                        return Err(IndexerError::DbRowLength {
-                            context: "rebuild_wipe_template",
-                            expected: r.position(),
-                            got: val.value().len(),
-                        });
-                    }
-                    v.push((hash, t.segment.box_segment_count));
-                    if v.len() >= WIPE_PARENT_CHUNK {
-                        break;
-                    }
-                }
-                v
-            };
-            if victims.is_empty() {
-                break;
-            }
-            let mut tmpl_table = write_txn.open_table(INDEXED_TEMPLATE)?;
-            let mut seg_table = write_txn.open_table(SEGMENTS)?;
-            for (hash, count) in &victims {
-                for n in 0..*count {
-                    remove_spill(&mut seg_table, &box_segment_id(hash, n))?;
-                }
-                tmpl_table.remove(hash.as_bytes().as_slice())?;
-                wrote += 1;
-            }
-        }
-        write_txn.commit()?;
-        if wrote < WIPE_PARENT_CHUNK {
-            break;
-        }
+    if cancel.load(Ordering::Acquire) {
+        return Ok(());
     }
+    let write_txn = store.begin_write()?;
+    write_txn.delete_table(INDEXED_TEMPLATE)?;
+    write_txn.delete_table(TEMPLATE_SEGMENTS)?;
+    write_txn.open_table(INDEXED_TEMPLATE)?;
+    write_txn.open_table(TEMPLATE_SEGMENTS)?;
+    write_txn.commit()?;
     Ok(())
 }
 
-/// Phase 0b — reset every `INDEXED_TOKEN`'s box-segment to empty (PRESERVING the
-/// token metadata: `creating_box_id`, emission, name, description, decimals) and
-/// delete its box-segment spills. Idempotent + chunked. Checks `cancel` between
-/// batches so a shutdown drains promptly; the wipe is idempotent on resume.
+/// Phase 0b — drop and recreate the token spill table, then reset every
+/// `INDEXED_TOKEN`'s box-segment to empty (PRESERVING the token metadata:
+/// `creating_box_id`, emission, name, description, decimals). Idempotent +
+/// chunked. Checks `cancel` between batches so a shutdown drains promptly; the
+/// wipe is idempotent on resume.
 fn wipe_token_segments(store: &IndexerStore, cancel: &AtomicBool) -> Result<(), IndexerError> {
+    if cancel.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let write_txn = store.begin_write()?;
+    write_txn.delete_table(TOKEN_SEGMENTS)?;
+    write_txn.open_table(TOKEN_SEGMENTS)?;
+    write_txn.commit()?;
     let mut start_after: Option<Vec<u8>> = None;
     loop {
         if cancel.load(Ordering::Acquire) {
@@ -312,13 +276,8 @@ fn wipe_token_segments(store: &IndexerStore, cancel: &AtomicBool) -> Result<(), 
                 v
             };
             let mut tok_table = write_txn.open_table(INDEXED_TOKEN)?;
-            let mut seg_table = write_txn.open_table(SEGMENTS)?;
             let mut writer = VlqWriter::new();
             for (key, mut t) in to_reset {
-                let parent = token_unique_id(&t.token_id);
-                for n in 0..t.segment.box_segment_count {
-                    remove_spill(&mut seg_table, &box_segment_id(&parent, n))?;
-                }
                 t.segment = Segment::empty();
                 writer.clear();
                 write_indexed_token(&mut writer, &t);
@@ -351,12 +310,13 @@ fn rebuild_box_chunk(
         let box_table = write_txn.open_table(INDEXED_BOX)?;
         let mut template_table = write_txn.open_table(INDEXED_TEMPLATE)?;
         let mut token_table = write_txn.open_table(INDEXED_TOKEN)?;
-        let mut segments_table = write_txn.open_table(SEGMENTS)?;
+        let mut template_spills = SpillTable::<TemplateSpills>::open(&write_txn)?;
+        let mut token_spills = SpillTable::<TokenSpills>::open(&write_txn)?;
 
         let mut touched_templates: HashMap<Digest32, IndexedTemplate> = HashMap::new();
         let mut touched_tokens: HashMap<TokenId, IndexedToken> = HashMap::new();
-        let mut staged: StagedSpills = HashMap::new();
-        let deleted: DeletedSpills = HashSet::new();
+        let mut template_staged = Staged::<TemplateSpills>::default();
+        let mut token_staged = Staged::<TokenSpills>::default();
         let mut writer = VlqWriter::new();
 
         for gi in start_gi..end_gi {
@@ -393,15 +353,9 @@ fn rebuild_box_chunk(
             if let Some(template_hash) = template_hash_for_box_bytes(tree_bytes)? {
                 let t =
                     load_template_into_map(&template_table, &mut touched_templates, template_hash)?;
-                append_box_entry(&t.template_hash, &mut t.segment, gi_i64, &mut staged)?;
+                append_box_entry(t, gi_i64, &mut template_staged)?;
                 if spent {
-                    flip_box_segment_entry(
-                        &t.template_hash,
-                        &mut t.segment,
-                        gi_i64,
-                        &mut staged,
-                        &segments_table,
-                    )?;
+                    flip_box_segment_entry(t, gi_i64, &mut template_staged, &template_spills)?;
                 }
             }
 
@@ -413,16 +367,9 @@ fn rebuild_box_chunk(
                     &mut touched_tokens,
                     token.token_id,
                 )?;
-                let parent = token_unique_id(&rec_t.token_id);
-                append_box_entry(&parent, &mut rec_t.segment, gi_i64, &mut staged)?;
+                append_box_entry(rec_t, gi_i64, &mut token_staged)?;
                 if spent {
-                    flip_box_segment_entry(
-                        &parent,
-                        &mut rec_t.segment,
-                        gi_i64,
-                        &mut staged,
-                        &segments_table,
-                    )?;
+                    flip_box_segment_entry(rec_t, gi_i64, &mut token_staged, &token_spills)?;
                 }
             }
         }
@@ -430,7 +377,8 @@ fn rebuild_box_chunk(
         flush_templates(&mut template_table, &mut writer, &touched_templates)?;
         let no_removals: HashSet<TokenId> = HashSet::new();
         flush_tokens(&mut token_table, &mut writer, &touched_tokens, &no_removals)?;
-        flush_staged_spills(&mut segments_table, &mut writer, &staged, &deleted)?;
+        flush_staged_spills(&mut template_spills, &mut writer, &template_staged)?;
+        flush_staged_spills(&mut token_spills, &mut writer, &token_staged)?;
     }
     // Checkpoint atomically with this chunk's writes — the `next_gi` cursor AND
     // the running skipped-box total, so a crash + resume neither re-processes a
