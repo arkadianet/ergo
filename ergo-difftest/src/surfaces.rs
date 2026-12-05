@@ -2110,7 +2110,7 @@ mod tests {
 
     /// Runs 36775308168 (sigma-state 6.0.6), 38036611491 (6.0.7),
     /// 41182640735 (6.0.6), 46249211945, 46405090334, 46716198839,
-    /// 47254529615, 47341732472 and 47507828218 (6.0.6): every first
+    /// 47254529615, 47341732472, 47393881237 and 47507828218 (6.0.6): every first
     /// serialization matches the reference's.
     #[test]
     fn nightly_crashes_match_scala_serialization_and_outcomes() {

@@ -1,4 +1,5 @@
-# sigma-state 6.0.6; activatedVersion=3; nightly run 47507828218 (2026-12-05) and, for fundef-cast-depth, run 46716198839.
+# sigma-state 6.0.6; activatedVersion=3; nightly run 47507828218 (2026-12-05); fundef-cast-depth from run 46716198839,
+# upcast-any-tuple from run 47393881237.
 # surface corpus-seed expected-hermetic-outcome canonical-hex
 # Every row: sigma-state writes exactly the canonical bytes. For an Accepted row it accepts them and writes them back
 # unchanged; for a WriteRejected row it rejects them, as this node does.
@@ -9,6 +10,9 @@
 # box-script-depth: a box held in a tuple constant has a v0 script whose Boolean leaf (TrueLeaf) sits at the last
 # level; written as a Boolean constant, its data read adds a level and the script goes over the limit
 # (has_depth_expanding_write).
+# upcast-any-tuple: dispatched on #746. Below tree v3, x._1 of a lambda argument declared
+# (Long, Any) is a Long, so the Int operand of an arithmetic node gets the builder's Upcast (#747). The -min rows
+# are that input reduced to sigmaProp(f == f) for one such lambda f, as a tree and as a transaction's output script.
 sigma_expr nightly-2026-12-05-fundef-as-valdef Accepted 00cdd6cf6f4002acffffffffffffffff0104
 ergo_tree nightly-2026-12-05-fundef-as-valdef Accepted 00d1ffffffffffffffffffffff9cffffffffffffffffffffffffffffffd6ffff01ffffffffffffffffff9cffffffffffffffffffffffffffffffd6ffff01ffffffffffffffff020602c00205
 ergo_box_candidate nightly-2026-12-05-fundef-as-valdef Accepted 39c932cdda050505d6a75d1111ebeefdfd02b1b1b1b1c907cdda4102001a007c7c5b7c111111ebeefdfd0202020206020202020202020202020202020202020211111111111111113b1111fcfcfcfcfcfcfc02020202c0021a1a1a1a1a9e1a1a1a1a1a1a1a1a1a1a1a0000000000000000000000020202020202020202cd
@@ -16,3 +20,6 @@ transaction nightly-2026-12-05-fundef-as-valdef Accepted 00000001000b2c98fffffff
 ergo_tree mutation-2026-12-05-fundef-as-valdef Accepted 00d17ad6f17e0206
 ergo_tree nightly-2026-12-04-fundef-cast-depth WriteRejected 009dd64bd17a9d7e7e9c02dcd64bd17a9dffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7e9c02dcff0f0006020502030343ff0f00
 constant nightly-2026-12-05-box-script-depth WriteRejected 3f3d634001f42a00d1d1d1d1d1d6d1d17a7a7a7a7affffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff01011b0000000000000000000000007063104110d901d901416300023a131b0000000000005d
+sigma_expr dispatch-2026-12-05-upcast-any-tuple Accepted 1014040004000e208c27dd9d8a35aac1e3167d58858c0a8b4059b277da790552e37eba22df9b903504000400040204020101044205a0c21e040204080500040c040204a0c21e0402050a05c8010402d806d601b2a5730000d602b5db6501fed9010263ed93e4c67202050ec5a7938cb2db63087202730100017302d603b17202d604e4c6b272027303000605d605d90105049590720573047204e4c6b272029972057305000605d606b07202860273067307d901063c400163d803d6088c720601d6098c720801d60a8c72060286029a72097308ededed8c72080293c2b2a5720900d0cde4c6720a040792c1b2a5720900730992da720501997209730ae4c6720a0605ea02d1ededededededed93cbc27201e4c6a7060e927203730b93db63087201db6308a793e4c6720104059db07202730cd9010741619a8c7207017ee4c6731300040504057e72030593e4c67201050402d603b17202d604e4c6b272
+ergo_tree dispatch-2026-12-05-upcast-any-tuple-min Accepted 00d193d9010741619a8c7207017ee4c6a7000405d9010741619a8c7207017ee4c6a7000405
+transaction dispatch-2026-12-05-upcast-any-tuple-min Accepted 000000010100d193d9010741619a8c7207017ee4c6a7000405d9010741619a8c7207017ee4c6a7000405010000
