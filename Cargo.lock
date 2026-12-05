@@ -826,7 +826,7 @@ version = "0.15.0"
 dependencies = [
  "async-trait",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "blake2 0.10.6",
  "bs58",
  "ergo-compiler",
@@ -892,7 +892,7 @@ dependencies = [
 name = "ergo-compiler"
 version = "0.15.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "bs58",
  "ergo-crypto",
  "ergo-primitives",
@@ -1248,7 +1248,7 @@ dependencies = [
  "aes-gcm",
  "argon2",
  "assert_cmd",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bip39",
  "clap",
  "ergo-chain-spec",
@@ -1324,7 +1324,7 @@ version = "0.15.0"
 dependencies = [
  "async-trait",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bincode",
  "clap",
  "ergo-api",
