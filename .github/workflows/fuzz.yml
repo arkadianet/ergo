@@ -198,9 +198,12 @@ jobs:
           path: ~/.cargo/bin/cargo-fuzz
           key: cargo-fuzz-bin-${{ runner.os }}-${{ steps.rust.outputs.fuzz }}
 
+      # rust-cache restores ~/.cargo/bin too, so the binary can be present when
+      # this cache misses (after an eviction); --force installs the pinned
+      # version over it instead of failing.
       - name: install cargo-fuzz
         if: steps.cargo-fuzz-bin-cache.outputs.cache-hit != 'true'
-        run: cargo install cargo-fuzz --version ${{ steps.rust.outputs.fuzz }} --locked
+        run: cargo install cargo-fuzz --version ${{ steps.rust.outputs.fuzz }} --locked --force
 
       - name: capture initial fuzz authority and ordered seeds
         env:
