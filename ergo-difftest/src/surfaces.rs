@@ -2110,7 +2110,7 @@ mod tests {
 
     /// Runs 36775308168 (sigma-state 6.0.6), 38036611491 (6.0.7),
     /// 41182640735 (6.0.6), 46249211945, 46405090334, 46716198839,
-    /// 47254529615 and 47341732472 (6.0.6): every first
+    /// 47254529615, 47341732472, 47393881237 and 47507828218 (6.0.6): every first
     /// serialization matches the reference's.
     #[test]
     fn nightly_crashes_match_scala_serialization_and_outcomes() {
@@ -2122,6 +2122,7 @@ mod tests {
                     include_str!("../../test-vectors/scala/sigma/nightly_roundtrip_2026_10_10.tsv"),
                     include_str!("../../test-vectors/scala/sigma/nightly_roundtrip_2026_10_31.tsv"),
                     include_str!("../../test-vectors/scala/sigma/nightly_roundtrip_2026_12_04.tsv"),
+                    include_str!("../../test-vectors/scala/sigma/nightly_roundtrip_2026_12_05.tsv"),
                 ]
                 .iter()
                 .flat_map(|tsv| tsv.lines())

@@ -254,6 +254,12 @@ impl ParityNormalize for SigmaValue {
             _ => false,
         }
     }
+    /// A box in a standalone constant whose script, as the box is written,
+    /// no longer reads within the limit at the box's level (see
+    /// [`box_write_exceeds_depth`]). `write_constant` writes at version 3.
+    fn has_depth_expanding_write(&self) -> bool {
+        box_write_exceeds_depth(self, 0, 3)
+    }
     fn retained_boxes(&self) -> Vec<RetainedBox<'_>> {
         match self {
             SigmaValue::OpaqueBoxBytes(bytes) => vec![RetainedBox {
@@ -407,6 +413,18 @@ fn normalize_expr(expr: &mut Expr, version: u8, after_write: bool, types: &Opera
     // MethodCall.companion chooses PropertyCall for an empty argument list.
     if after_write && matches!(&node.payload, Payload::MethodCall { args, .. } if args.is_empty()) {
         node.opcode = 0xdb;
+    }
+    // ValDef.companion likewise chooses ValDef for a FunDef without type
+    // arguments, so the writer writes it as one (opcode 0xD6, no count byte).
+    if after_write
+        && matches!(&node.payload, Payload::FunDef { tpe_args, .. } if tpe_args.is_empty())
+    {
+        if let Payload::FunDef { id, tpe, rhs, .. } =
+            std::mem::replace(&mut node.payload, Payload::Zero)
+        {
+            node.opcode = 0xd6;
+            node.payload = Payload::ValDef { id, tpe, rhs };
+        }
     }
     // Relations (0x8F-0x94) and arithmetic (Minus, Plus, Multiply, Division,
     // Modulo, Min, Max) in trees below v3 reinsert the builder's Upcast on the
