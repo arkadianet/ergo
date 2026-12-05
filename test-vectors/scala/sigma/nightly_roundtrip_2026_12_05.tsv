@@ -1,0 +1,18 @@
+# sigma-state 6.0.6; activatedVersion=3; nightly run 47507828218 (2026-12-05) and, for fundef-cast-depth, run 46716198839.
+# surface corpus-seed expected-hermetic-outcome canonical-hex
+# Every row: sigma-state writes exactly the canonical bytes. For an Accepted row it accepts them and writes them back
+# unchanged; for a WriteRejected row it rejects them, as this node does.
+# fundef-as-valdef: the script has a FunDef without type arguments, which is written as a ValDef (ValDef.companion).
+# The mutation-* row was found by the corpus-mutation campaign (seed 1) in that run.
+# fundef-cast-depth: the same FunDef, in a tree whose second write goes over the depth limit (cast-depth in
+# nightly_roundtrip_2026_12_04.tsv).
+# box-script-depth: a box held in a tuple constant has a v0 script whose Boolean leaf (TrueLeaf) sits at the last
+# level; written as a Boolean constant, its data read adds a level and the script goes over the limit
+# (has_depth_expanding_write).
+sigma_expr nightly-2026-12-05-fundef-as-valdef Accepted 00cdd6cf6f4002acffffffffffffffff0104
+ergo_tree nightly-2026-12-05-fundef-as-valdef Accepted 00d1ffffffffffffffffffffff9cffffffffffffffffffffffffffffffd6ffff01ffffffffffffffffff9cffffffffffffffffffffffffffffffd6ffff01ffffffffffffffff020602c00205
+ergo_box_candidate nightly-2026-12-05-fundef-as-valdef Accepted 39c932cdda050505d6a75d1111ebeefdfd02b1b1b1b1c907cdda4102001a007c7c5b7c111111ebeefdfd0202020206020202020202020202020202020202020211111111111111113b1111fcfcfcfcfcfcfc02020202c0021a1a1a1a1a9e1a1a1a1a1a1a1a1a1a1a1a0000000000000000000000020202020202020202cd
+transaction nightly-2026-12-05-fundef-as-valdef Accepted 00000001000b2c98ffffffffffffffefffffffffffffffffffffffffffffffffffffffffffffffffff550101ffd6ff85391a00000000
+ergo_tree mutation-2026-12-05-fundef-as-valdef Accepted 00d17ad6f17e0206
+ergo_tree nightly-2026-12-04-fundef-cast-depth WriteRejected 009dd64bd17a9d7e7e9c02dcd64bd17a9dffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7e9c02dcff0f0006020502030343ff0f00
+constant nightly-2026-12-05-box-script-depth WriteRejected 3f3d634001f42a00d1d1d1d1d1d6d1d17a7a7a7a7affffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff01011b0000000000000000000000007063104110d901d901416300023a131b0000000000005d
