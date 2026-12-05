@@ -2173,3 +2173,120 @@ mod fundef_without_type_args {
         );
     }
 }
+
+/// Below tree v3, Scala's builder casts the narrower operand of an arithmetic
+/// node to the wider type (`applyUpcast`). It also does so when an operand's
+/// type comes from a tuple that holds `Any`: `x._1` of a lambda argument
+/// declared `(Long, Any)` is a Long. The written form keeps the cast, and
+/// transaction ids hash the written form. Expected bytes are sigma-state
+/// 6.0.6's serializations of the same inputs.
+mod upcast_through_any_tuple {
+    use super::*;
+
+    fn rewrite_tree(hex_in: &str) -> String {
+        let bytes = hex::decode(hex_in).unwrap();
+        let tree = read_ergo_tree(&mut VlqReader::new(&bytes)).unwrap();
+        let mut w = VlqWriter::new();
+        write_ergo_tree(&mut w, &tree).unwrap();
+        hex::encode(w.result())
+    }
+
+    /// `sigmaProp(f == f)` with `f = {(x: argtype) => body}`.
+    fn lambda_tree(argtype: &str, body: &str) -> String {
+        let f = format!("d90107{argtype}{body}");
+        format!("00d193{f}{f}")
+    }
+
+    const R0_INT: &str = "e4c6a70004"; // SELF.R0[Int].get
+    const R0_INT_AS_LONG: &str = "7ee4c6a7000405"; // Upcast(SELF.R0[Int].get, Long)
+    const X_1: &str = "8c720701"; // x._1
+    const LONG_ANY: &str = "4161"; // (Long, Any)
+
+    #[test]
+    fn every_arithmetic_op_casts_the_int_operand() {
+        for op in ["99", "9a", "9c", "9d", "9e", "a1", "a2"] {
+            assert_eq!(
+                rewrite_tree(&lambda_tree(LONG_ANY, &format!("{op}{X_1}{R0_INT}"))),
+                lambda_tree(LONG_ANY, &format!("{op}{X_1}{R0_INT_AS_LONG}")),
+                "opcode {op}"
+            );
+        }
+    }
+
+    #[test]
+    fn casts_either_side_and_nested_nodes() {
+        // R0[Int].get + x._1
+        assert_eq!(
+            rewrite_tree(&lambda_tree(LONG_ANY, &format!("9a{R0_INT}{X_1}"))),
+            lambda_tree(LONG_ANY, &format!("9a{R0_INT_AS_LONG}{X_1}"))
+        );
+        // (x._1 + R0[Int].get) + R0[Int].get: the inner sum is a Long too.
+        assert_eq!(
+            rewrite_tree(&lambda_tree(
+                LONG_ANY,
+                &format!("9a9a{X_1}{R0_INT}{R0_INT}")
+            )),
+            lambda_tree(
+                LONG_ANY,
+                &format!("9a9a{X_1}{R0_INT_AS_LONG}{R0_INT_AS_LONG}")
+            )
+        );
+        // A Byte operand is cast as well.
+        assert_eq!(
+            rewrite_tree(&lambda_tree(LONG_ANY, &format!("9a{X_1}e4c6a70002"))),
+            lambda_tree(LONG_ANY, &format!("9a{X_1}7ee4c6a7000205"))
+        );
+    }
+
+    #[test]
+    fn casts_tuples_from_get_var_and_val_bindings() {
+        // sigmaProp(getVar[(Long, Any)](1).get._1 + SELF.R0[Int].get == 0L)
+        assert_eq!(
+            rewrite_tree("00d1939a8ce4e301416101e4c6a700040500"),
+            "00d1939a8ce4e3014161017ee4c6a70004050500"
+        );
+        // { val t = (1L, getVar[Any](1).get); sigmaProp(t._1 + SELF.R0[Int].get == 0L) }
+        assert_eq!(
+            rewrite_tree("00d801d60186020502e4e30161d1939a8c720101e4c6a700040500"),
+            "00d801d60186020502e4e30161d1939a8c7201017ee4c6a70004050500"
+        );
+        // A relation was already cast: sigmaProp(getVar[(Long, Any)](1).get._1 > R0[Int].get)
+        assert_eq!(
+            rewrite_tree("00d1918ce4e301416101e4c6a70004"),
+            "00d1918ce4e3014161017ee4c6a7000405"
+        );
+    }
+
+    #[test]
+    fn leaves_any_operands_and_v3_trees_alone() {
+        // x._2 is an Any, which is not numeric: no cast.
+        let any_elem = lambda_tree(LONG_ANY, &format!("9a8c720702{R0_INT}"));
+        assert_eq!(rewrite_tree(&any_elem), any_elem);
+        // From tree v3 the builder casts nothing.
+        let body = &lambda_tree(LONG_ANY, &format!("9a{X_1}{R0_INT}"))[2..];
+        let v3 = format!("0b{:02x}{body}", body.len() / 2);
+        assert_eq!(rewrite_tree(&v3), v3);
+    }
+
+    #[test]
+    fn transaction_id_matches_the_cast_form() {
+        let f = format!("d90107{LONG_ANY}9a{X_1}{R0_INT}");
+        let cast = format!("d90107{LONG_ANY}9a{X_1}{R0_INT_AS_LONG}");
+        let read = |hex_in: &str| {
+            let bytes = hex::decode(hex_in).unwrap();
+            crate::transaction::read_transaction(&mut VlqReader::new(&bytes)).unwrap()
+        };
+        let tx = read(&format!("000000010100d193{f}{f}010000"));
+        let mut w = VlqWriter::new();
+        crate::transaction::write_transaction(&mut w, &tx).unwrap();
+        assert_eq!(
+            hex::encode(w.result()),
+            format!("000000010100d193{cast}{cast}010000")
+        );
+        let cast_tx = read(&format!("000000010100d193{cast}{cast}010000"));
+        assert_eq!(
+            crate::transaction::transaction_id(&tx).unwrap(),
+            crate::transaction::transaction_id(&cast_tx).unwrap()
+        );
+    }
+}
