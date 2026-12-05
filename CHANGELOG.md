@@ -23,6 +23,7 @@ infrastructure.
 ### Fixed
 
 - **A script's function definition without type arguments (opcode `0xD7` with a type-argument count of 0) is written back as a value definition (`0xD6`), as sigma-state writes it.** The node wrote it back as `0xD7` with the zero count. Transaction ids are computed from the written form of each output's script, so a transaction with such an output script got a different id on this node, and a block containing it would have failed validation here. No such transaction is in the mainnet chain to date. Found by the nightly fuzz run.
+- **In scripts below version 3, an arithmetic operation (`+`, `-`, `*`, `/`, `%`, `min`, `max`) casts its narrower operand to the wider type also when an operand's type comes from a tuple with an `Any` element, as sigma-state does.** In `{(x: (Long, Any)) => x._1 + SELF.R0[Int].get}`, the node did not insert the cast of the `Int` to `Long`, and wrote the script back without it. Transaction ids are computed from the written form of each output's script, so a transaction with such an output script got a different id on this node, and a block containing it would have failed validation here. No such transaction is in the mainnet chain to date. Found by the nightly fuzz run.
 
 ## [0.15.0] - 2026-12-02
 

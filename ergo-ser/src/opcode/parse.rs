@@ -399,9 +399,24 @@ fn parse_node_value(
                         tpe.as_ref().map_err(|e| e.into_read_error())?;
                     }
                 }
+                // An operand the precise typer leaves unknown can still have a
+                // known type in Scala: `x._1` of a lambda argument declared
+                // `(Long, Any)` is a Long, though the declared tuple holds `Any`.
+                // The cached constructor types keep real `Any`, so they type it.
                 let num_children = children.len();
-                let operand_types = &mut children[num_children - 2..];
-                if let Some(target) = apply_upcast(&mut a, &mut b, operand_types) {
+                let mut operand_types = [0, 1].map(|i| {
+                    let precise = children[num_children - 2 + i].clone();
+                    precise.or_else(|| {
+                        types.constructors.as_ref()?;
+                        let cached = types.constructor_children.last()?;
+                        cached[cached.len() - 2 + i].clone().ok().flatten()
+                    })
+                });
+                if let Some(target) = apply_upcast(&mut a, &mut b, &mut operand_types) {
+                    // Both operands now have the target type.
+                    for tpe in &mut children[num_children - 2..] {
+                        *tpe = Some(target.clone());
+                    }
                     if types.constructors.is_some() {
                         fill_upcast_types(types.constructor_children.last_mut().unwrap(), target);
                     }
