@@ -211,21 +211,149 @@ fn address_list_that_cannot_be_rebuilt_halts_and_keeps_schema_3() {
     assert_eq!(snapshot(&store), before);
 }
 
+/// The step is one transaction: stopped at any checkpoint, including the
+/// last one, after every move and repair is staged, it leaves the schema-3
+/// database as it was, and a later run gives exactly a fresh index.
 #[test]
-fn cancelled_migration_keeps_schema_3() {
+fn migration_stopped_partway_keeps_schema_3_and_reruns_cleanly() {
+    use std::cell::Cell;
     let dir = tempfile::tempdir().unwrap();
-    let chain = blocks(false);
-    let (_, path) = fresh_and_schema_3(dir.path(), &chain, TemplateKey::Current);
-    let (store, _) = IndexerStore::open_for_boot(&path, 1 << 20).unwrap();
+    let chain = blocks(true);
+    let (fresh, path) = fresh_and_schema_3(dir.path(), &chain, TemplateKey::Current);
+    // Make the step write a repair as well as moves.
+    remove_old_row(&path, &box_segment_id(&tree_id(TREE_A), 1));
+    let scratch = dir.path().join("count.redb");
+    std::fs::copy(&path, &scratch).unwrap();
+    let checkpoints = {
+        let (store, _) = IndexerStore::open_for_boot(&scratch, 1 << 20).unwrap();
+        let calls = Cell::new(0_u32);
+        migrate_controlled(store.db(), &|| {
+            calls.set(calls.get() + 1);
+            Ok(())
+        })
+        .unwrap();
+        calls.get()
+    };
+    assert!(checkpoints > 4);
+    let (store, outcome) = IndexerStore::open_for_boot(&path, 1 << 20).unwrap();
+    assert_eq!(outcome, OpenOutcome::MigrationPending);
     let before = snapshot(&store);
-    let result = migrate_cancellable(store.db(), &std::sync::atomic::AtomicBool::new(true));
-    assert!(matches!(result, Err(IndexerError::MigrationCancelled)));
-    assert_eq!(snapshot(&store), before);
-    migrate_schema_3_to_4(store.db()).unwrap();
-    assert_eq!(
-        meta::read_schema_version(&store.db().begin_read().unwrap()).unwrap(),
-        Some(4)
+    for stop in [checkpoints / 2, checkpoints] {
+        let calls = Cell::new(0_u32);
+        let result = migrate_controlled(store.db(), &|| {
+            calls.set(calls.get() + 1);
+            if calls.get() == stop {
+                Err(IndexerError::MigrationCancelled)
+            } else {
+                Ok(())
+            }
+        });
+        assert!(matches!(result, Err(IndexerError::MigrationCancelled)));
+        assert_eq!(snapshot(&store), before, "stopped at checkpoint {stop}");
+    }
+    migrate_cancellable(store.db(), &std::sync::atomic::AtomicBool::new(false)).unwrap();
+    assert_eq!(snapshot(&store), snapshot(&fresh));
+}
+
+fn rewrite_address(path: &std::path::Path, edit: impl FnOnce(&mut crate::address::IndexedAddress)) {
+    let (store, _) = IndexerStore::open_for_boot(path, 1 << 20).unwrap();
+    let write = store.begin_write().unwrap();
+    {
+        let mut addresses = write.open_table(INDEXED_ADDRESS).unwrap();
+        let id = tree_id(TREE_A);
+        let mut addr = decode_address(
+            addresses
+                .get(id.as_bytes().as_slice())
+                .unwrap()
+                .unwrap()
+                .value(),
+        )
+        .unwrap();
+        edit(&mut addr);
+        let mut w = VlqWriter::new();
+        crate::address::write_indexed_address(&mut w, &addr);
+        addresses
+            .insert(id.as_bytes().as_slice(), w.as_slice())
+            .unwrap();
+    }
+    write.commit().unwrap();
+}
+
+fn assert_halts_at_schema_3(path: &std::path::Path) {
+    let result = IndexerStore::open(path);
+    assert!(
+        matches!(&result, Err(IndexerError::MigrationFailed { .. })),
+        "{:?}",
+        result.err()
     );
+    let (_, outcome) = IndexerStore::open_for_boot(path, 1 << 20).unwrap();
+    assert_eq!(outcome, OpenOutcome::MigrationPending, "still schema 3");
+}
+
+/// An address head out of order cannot be matched by the rebuilt list.
+#[test]
+fn address_head_out_of_order_halts_and_keeps_schema_3() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, path) = fresh_and_schema_3(dir.path(), &blocks(false), TemplateKey::Current);
+    rewrite_address(&path, |addr| addr.segment.boxes.swap(0, 1));
+    assert_halts_at_schema_3(&path);
+}
+
+/// A box number that resolves to a box with another number stops the
+/// rebuild of an address list.
+#[test]
+fn box_number_resolving_to_another_box_halts_and_keeps_schema_3() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, path) = fresh_and_schema_3(dir.path(), &blocks(false), TemplateKey::Current);
+    remove_old_row(&path, &box_segment_id(&tree_id(TREE_A), 0));
+    {
+        let (store, _) = IndexerStore::open_for_boot(&path, 1 << 20).unwrap();
+        let write = store.begin_write().unwrap();
+        {
+            let mut numeric = write.open_table(NUMERIC_BOX).unwrap();
+            let id = |n: u64, t: &redb::Table<&[u8], &[u8]>| {
+                t.get(n.to_be_bytes().as_slice())
+                    .unwrap()
+                    .unwrap()
+                    .value()
+                    .to_vec()
+            };
+            let (one, two) = (id(1, &numeric), id(2, &numeric));
+            numeric
+                .insert(1_u64.to_be_bytes().as_slice(), two.as_slice())
+                .unwrap();
+            numeric
+                .insert(2_u64.to_be_bytes().as_slice(), one.as_slice())
+                .unwrap();
+        }
+        write.commit().unwrap();
+    }
+    assert_halts_at_schema_3(&path);
+}
+
+/// A parent row must sit under its own id.
+#[test]
+fn address_row_under_another_key_halts_and_keeps_schema_3() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, path) = fresh_and_schema_3(dir.path(), &blocks(false), TemplateKey::Current);
+    {
+        let (store, _) = IndexerStore::open_for_boot(&path, 1 << 20).unwrap();
+        let write = store.begin_write().unwrap();
+        {
+            let mut addresses = write.open_table(INDEXED_ADDRESS).unwrap();
+            let row = addresses
+                .get(tree_id(TREE_A).as_bytes().as_slice())
+                .unwrap()
+                .unwrap()
+                .value()
+                .to_vec();
+            addresses
+                .insert([0x42_u8; 32].as_slice(), row.as_slice())
+                .unwrap();
+        }
+        write.commit().unwrap();
+    }
+    assert_halts_at_schema_3(&path);
 }
 
 /// The rebuild clears only the template and token tables.
@@ -277,6 +405,12 @@ fn schema_three_real_data_copy_benchmark() {
     assert_eq!(
         outcome,
         OpenOutcome::MigrationPending,
+        "source must be schema 3"
+    );
+    // A schema-2 index is also pending; it needs the 2 -> 3 step first.
+    assert_eq!(
+        meta::read_schema_version(&store.db().begin_read().unwrap()).unwrap(),
+        Some(3),
         "source must be schema 3"
     );
     let before = store.read_meta().unwrap();

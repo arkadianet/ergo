@@ -10,11 +10,13 @@
 //! schema 3, and the step reruns from the start. It checks every row it relies
 //! on:
 //!
-//! - An address with spilled pages must have all its rows, each decoding to
-//!   512 entries that continue its list in order. An address whose rows fail
-//!   that check has its box list rebuilt from its own transactions. The
-//!   rebuilt list must end in exactly the stored head and have the stored
-//!   page count, or the migration fails and the database stays at schema 3.
+//! - Every address list must be in order: each spilled row present and
+//!   decoding to 512 entries that continue the list, and the head continuing
+//!   them. A list that fails that check is rebuilt from the address's own
+//!   transactions. The rebuilt list must be in order, every box must resolve
+//!   to its own number, and the list must end in exactly the stored head and
+//!   have the stored page count, or the migration fails and the database
+//!   stays at schema 3. Each parent row must sit under its own id.
 //! - Rows any address refers to are never moved or removed: the address
 //!   table keeps every row its addresses use.
 //! - Template and token rows are checked the same way as they move. If any
@@ -108,10 +110,17 @@ fn check_page(boxes: &[i64], prev_last: Option<u64>, order: Order) -> Option<u64
     Some(boxes[SEGMENT_THRESHOLD - 1].unsigned_abs())
 }
 
-/// The head continues the spilled pages.
-fn head_follows(head: &[i64], prev_last: Option<u64>, order: Order) -> bool {
+/// The head is in order and continues the spilled pages.
+fn head_ok(head: &[i64], prev_last: Option<u64>, order: Order) -> bool {
+    if head.contains(&i64::MIN)
+        || head
+            .windows(2)
+            .any(|pair| !order.ok(pair[0].unsigned_abs(), pair[1].unsigned_abs()))
+    {
+        return false;
+    }
     match (head.first(), prev_last) {
-        (Some(first), Some(prev)) => *first != i64::MIN && order.ok(prev, first.unsigned_abs()),
+        (Some(first), Some(prev)) => order.ok(prev, first.unsigned_abs()),
         _ => true,
     }
 }
@@ -154,7 +163,7 @@ fn address_rows_valid(old_rows: &Rows, addr: &IndexedAddress) -> Result<bool, In
             None => return Ok(false),
         }
     }
-    Ok(head_follows(&addr.segment.boxes, prev, Order::Strict))
+    Ok(head_ok(&addr.segment.boxes, prev, Order::Strict))
 }
 
 /// Read-only tables an address's box list is rebuilt from.
@@ -195,6 +204,7 @@ fn repair_address(
     let mut page_number = 0_i32;
     let mut tail: Vec<i64> = Vec::new();
     let mut derived = 0_u64;
+    let mut previous: Option<i64> = None;
     let mut rewritten = 0_u32;
 
     // The tx list: spilled pages first, then the head.
@@ -236,11 +246,25 @@ fn repair_address(
                 let box_id = read_box_id(&p.numeric_box, number)?
                     .ok_or_else(|| fail(format!("box {number} has no id")))?;
                 let indexed = read_box(&p.boxes, &box_id, number)?;
+                if indexed.global_index != output {
+                    return Err(fail(format!(
+                        "box number {output} resolves to a box numbered {}",
+                        indexed.global_index
+                    )));
+                }
                 if tree_hash_from_bytes(indexed.box_data.candidate.ergo_tree_bytes())
                     != addr.tree_hash
                 {
                     continue;
                 }
+                // Each box is listed once, in global order.
+                if previous.is_some_and(|prev| prev >= output) {
+                    return Err(fail(format!(
+                        "its transactions list box {output} after box {}",
+                        previous.unwrap_or_default()
+                    )));
+                }
+                previous = Some(output);
                 let entry = if indexed.is_spent() { -output } else { output };
                 derived += 1;
                 if page_number >= pages {
@@ -349,7 +373,7 @@ fn move_rows(
             None => valid = false,
         }
     }
-    Ok(valid && head_follows(head, prev, order))
+    Ok(valid && head_ok(head, prev, order))
 }
 
 fn migrate_controlled(
@@ -388,12 +412,15 @@ fn migrate_controlled(
     let mut scanned_addresses = 0_u64;
     for row in addresses.iter()? {
         check()?;
-        let (_, value) = row?;
+        let (key, value) = row?;
         let addr = decode_address(value.value())?;
+        if key_digest(key.value())? != addr.tree_hash {
+            return Err(invalid("address row key does not match its tree hash"));
+        }
         scanned_addresses += 1;
         address_rows += addr.segment.box_segment_count.max(0) as u64
             + addr.segment.tx_segment_count.max(0) as u64;
-        if addr.segment.box_segment_count > 0 && !address_rows_valid(&primary.old_rows, &addr)? {
+        if !address_rows_valid(&primary.old_rows, &addr)? {
             repair.push(addr.tree_hash);
         }
         address_keys.extend(
@@ -458,7 +485,11 @@ fn migrate_controlled(
                 context: "schema-3 migration template",
                 source,
             })?;
+            if t.template_hash != id {
+                return Err(invalid("template row key does not match its template hash"));
+            }
             if t.segment.box_segment_count == 0 {
+                secondary_damaged |= !head_ok(&t.segment.boxes, None, Order::Strict);
                 continue;
             }
             if !move_rows(
@@ -485,11 +516,12 @@ fn migrate_controlled(
                 context: "schema-3 migration token",
                 source,
             })?;
-            if t.segment.box_segment_count == 0 {
-                continue;
-            }
             if token_unique_id(&t.token_id) != id {
                 return Err(invalid("token row key does not match its token id"));
+            }
+            if t.segment.box_segment_count == 0 {
+                secondary_damaged |= !head_ok(&t.segment.boxes, None, Order::AllowEqual);
+                continue;
             }
             if !move_rows(
                 &mut old_table,
