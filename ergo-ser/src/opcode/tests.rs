@@ -372,22 +372,42 @@ fn roundtrip_fun_def_with_tpe_args() {
     roundtrip(&body, false);
 }
 
-/// A FunDef with an empty tpeArgs block still carries the count byte.
+/// A FunDef with an empty tpeArgs block is written as a ValDef, without the
+/// count byte (Scala `ValDef.companion`), and reads back as that ValDef.
 #[test]
-fn roundtrip_fun_def_empty_tpe_args() {
+fn fun_def_empty_tpe_args_writes_as_val_def() {
+    let height = || {
+        Box::new(Expr::Op(IrNode {
+            opcode: 0xA3,
+            payload: Payload::Zero,
+        }))
+    };
     let body = Expr::Op(IrNode {
         opcode: 0xD7,
         payload: Payload::FunDef {
             id: 1,
             tpe: None,
             tpe_args: vec![],
-            rhs: Box::new(Expr::Op(IrNode {
-                opcode: 0xA3,
-                payload: Payload::Zero,
-            })),
+            rhs: height(),
         },
     });
-    roundtrip(&body, false);
+    let mut w = VlqWriter::new();
+    write_body(&mut w, &body, false).unwrap();
+    let data = w.result();
+    assert_eq!(data, [0xD6, 0x01, 0xA3]);
+    let mut r = VlqReader::new(&data);
+    let decoded = parse_body(&mut r, 0).unwrap();
+    assert!(r.is_empty(), "leftover bytes after re-read");
+    assert!(matches!(
+        decoded,
+        Expr::Op(IrNode {
+            opcode: 0xD6,
+            payload: Payload::ValDef { id: 1, .. },
+        })
+    ));
+    let mut w2 = VlqWriter::new();
+    write_body(&mut w2, &decoded, false).unwrap();
+    assert_eq!(data, w2.result(), "reserialized bytes differ");
 }
 
 /// A non-STypeVar type in the FunDef tpeArgs position fails the parse

@@ -2120,3 +2120,56 @@ mod fuzz_size_delimited_hard_reject {
         }
     }
 }
+
+/// Scala's `ValDef.companion` is `FunDef` only when there are type arguments,
+/// so a FunDef read with none is written back as a ValDef. Transaction ids
+/// hash the written form, so a different write gives a different id. Expected
+/// bytes are sigma-state 6.0.6's serializations of the same inputs.
+mod fundef_without_type_args {
+    use super::*;
+
+    fn rewrite_tree(hex_in: &str) -> String {
+        let bytes = hex::decode(hex_in).unwrap();
+        let tree = read_ergo_tree(&mut VlqReader::new(&bytes)).unwrap();
+        let mut w = VlqWriter::new();
+        write_ergo_tree(&mut w, &tree).unwrap();
+        hex::encode(w.result())
+    }
+
+    #[test]
+    fn writes_as_valdef() {
+        // { fun x = true; sigmaProp(x) } with FunDef (0xD7) and no type args.
+        assert_eq!(rewrite_tree("00d801d701007fd17201"), "00d801d6010101d17201");
+        // The ValDef spelling writes the same bytes.
+        assert_eq!(rewrite_tree("00d801d6017fd17201"), "00d801d6010101d17201");
+    }
+
+    #[test]
+    fn keeps_fundef_with_type_args() {
+        // The same block with one type argument `T`.
+        assert_eq!(
+            rewrite_tree("00d801d701016701547fd17201"),
+            "00d801d701016701540101d17201"
+        );
+    }
+
+    #[test]
+    fn transaction_id_matches_the_valdef_form() {
+        let read = |hex_in: &str| {
+            let bytes = hex::decode(hex_in).unwrap();
+            crate::transaction::read_transaction(&mut VlqReader::new(&bytes)).unwrap()
+        };
+        let fundef = read("000000010100d801d701007fd17201010000");
+        let valdef = read("000000010100d801d6017fd17201010000");
+        let mut w = VlqWriter::new();
+        crate::transaction::write_transaction(&mut w, &fundef).unwrap();
+        assert_eq!(
+            hex::encode(w.result()),
+            "000000010100d801d6010101d17201010000"
+        );
+        assert_eq!(
+            crate::transaction::transaction_id(&fundef).unwrap(),
+            crate::transaction::transaction_id(&valdef).unwrap()
+        );
+    }
+}

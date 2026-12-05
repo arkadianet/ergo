@@ -281,8 +281,12 @@ fn write_expr_inner(
                 // Deliberately match MethodCall.companion, including accepted
                 // noncanonical wire nodes: empty args serialize as PropertyCall.
                 // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/values.scala#L1351
+                // ValDef.companion likewise: a FunDef read with no type arguments
+                // is a ValDef and serializes as one.
+                // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/values.scala#L951
                 let opcode = match &node.payload {
                     Payload::MethodCall { args, .. } if args.is_empty() => 0xDB,
+                    Payload::FunDef { tpe_args, .. } if tpe_args.is_empty() => 0xD6,
                     _ => node.opcode,
                 };
                 w.put_u8(opcode);
@@ -409,6 +413,15 @@ fn write_payload(
         Payload::ValDef { id, rhs, .. } => {
             w.put_u32(*id);
             // Type is never written (see parse comment above).
+            write_expr_inner(w, rhs, sink.as_deref_mut(), tree_version)?;
+        }
+
+        Payload::FunDef {
+            id, tpe_args, rhs, ..
+        } if opcode == 0xD6 => {
+            // A FunDef without type arguments, written as the ValDef it is.
+            debug_assert!(tpe_args.is_empty());
+            w.put_u32(*id);
             write_expr_inner(w, rhs, sink.as_deref_mut(), tree_version)?;
         }
 
