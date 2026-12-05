@@ -44,41 +44,66 @@ fn is_expr_depth_limit_error(error: &ReadError) -> bool {
 /// A read that ran out of input: a fixed-width read, a VLQ, or the bytes a
 /// size-delimited tree's wrap takes (`take_unparsed_size_region` in
 /// ergo-ser/src/ergo_tree/read.rs reports a byte count past the buffer end as
-/// a non-negative count, and a negative one separately).
+/// a non-negative count, and a negative one separately). A block's
+/// transaction read reports it inside the `tx[N]: ` wrapper.
 fn is_out_of_input(error: &ReadError) -> bool {
     match error {
         ReadError::UnexpectedEnd { .. }
         | ReadError::Vlq(ergo_primitives::vlq::VlqError::UnexpectedEnd) => true,
-        ReadError::InvalidData(message) => message
-            .strip_prefix("ErgoTree declared size ")
-            .and_then(|rest| {
-                rest.split_once(" yields an out-of-range UnparsedErgoTree byte count ")
-            })
-            .is_some_and(|(declared, count)| {
-                declared.parse::<i32>().is_ok() && count.parse::<u64>().is_ok()
-            }),
+        ReadError::InvalidData(message) => {
+            is_wrap_past_input(message)
+                || block_tx_error(message).is_some_and(is_out_of_input_message)
+        }
         _ => false,
     }
+}
+
+/// The wrap of a size-delimited tree whose byte count runs past the input.
+fn is_wrap_past_input(message: &str) -> bool {
+    message
+        .strip_prefix("ErgoTree declared size ")
+        .and_then(|rest| rest.split_once(" yields an out-of-range UnparsedErgoTree byte count "))
+        .is_some_and(|(declared, count)| {
+            declared.parse::<i32>().is_ok() && count.parse::<u64>().is_ok()
+        })
+}
+
+/// [`is_out_of_input`] for an error's message, as a wrapper carries it.
+fn is_out_of_input_message(message: &str) -> bool {
+    let vlq = ReadError::Vlq(ergo_primitives::vlq::VlqError::UnexpectedEnd);
+    let fixed = message
+        .strip_prefix("unexpected end of input at position ")
+        .and_then(|rest| rest.strip_suffix(" bytes"))
+        .and_then(|rest| rest.split_once(", needed "))
+        .and_then(|(pos, needed)| {
+            Some(ReadError::UnexpectedEnd {
+                pos: pos.parse().ok()?,
+                needed: needed.parse().ok()?,
+            })
+        });
+    message == vlq.to_string()
+        || fixed.is_some_and(|error| error.to_string() == message)
+        || message
+            .strip_prefix("invalid data: ")
+            .is_some_and(is_wrap_past_input)
+}
+
+/// The message of a transaction read error that `read_block_transactions`
+/// wrapped as `InvalidData(format!("tx[{tx_idx}]: {e}"))`, when the index is
+/// a canonical usize.
+fn block_tx_error(message: &str) -> Option<&str> {
+    let (index, inner) = message.strip_prefix("tx[")?.split_once("]: ")?;
+    index
+        .parse::<usize>()
+        .is_ok_and(|parsed| parsed.to_string() == index)
+        .then_some(inner)
 }
 
 fn is_depth_limit_error(error: &ReadError, max: usize) -> bool {
     match error {
         ReadError::DepthLimitExceeded { max: actual } => *actual == max,
-        // ergo-ser/src/block_transactions.rs:237-238 wraps transaction read
-        // errors as InvalidData(format!("tx[{tx_idx}]: {e}")). Match exactly
-        // that wrapper with a canonical usize index and this depth error.
-        ReadError::InvalidData(message) => {
-            let Some((index, inner)) = message
-                .strip_prefix("tx[")
-                .and_then(|rest| rest.split_once("]: "))
-            else {
-                return false;
-            };
-            index
-                .parse::<usize>()
-                .is_ok_and(|parsed| parsed.to_string() == index)
-                && inner == ReadError::DepthLimitExceeded { max }.to_string()
-        }
+        ReadError::InvalidData(message) => block_tx_error(message)
+            .is_some_and(|inner| inner == ReadError::DepthLimitExceeded { max }.to_string()),
         _ => false,
     }
 }
@@ -2216,6 +2241,70 @@ mod tests {
         assert!(!is_out_of_input(&ReadError::HardReject(
             "type prefix 0".into()
         )));
+
+        // The same errors from a block's transaction read, which
+        // `read_block_transactions` wraps as `tx[N]: <error>`.
+        let wrapped = |index: &str, inner: &ReadError| {
+            ReadError::InvalidData(format!("tx[{index}]: {inner}"))
+        };
+        let out_of_input = [
+            ReadError::UnexpectedEnd { pos: 3, needed: 32 },
+            ReadError::Vlq(ergo_primitives::vlq::VlqError::UnexpectedEnd),
+            ReadError::InvalidData(
+                "ErgoTree declared size 99 yields an out-of-range UnparsedErgoTree byte count 101"
+                    .into(),
+            ),
+        ];
+        for inner in out_of_input {
+            assert!(is_out_of_input(&wrapped("0", &inner)), "{inner}");
+            assert!(is_out_of_input(&wrapped("12", &inner)), "{inner}");
+            // Only a canonical index, as the reader writes it.
+            assert!(!is_out_of_input(&wrapped("01", &inner)), "{inner}");
+            assert!(!is_out_of_input(&wrapped("-1", &inner)), "{inner}");
+        }
+        for inner in [
+            ReadError::InvalidData(
+                "ErgoTree declared size -9 yields an out-of-range UnparsedErgoTree byte count -7"
+                    .into(),
+            ),
+            ReadError::DepthLimitExceeded { max: 110 },
+            ReadError::HardReject("type prefix 0".into()),
+        ] {
+            assert!(!is_out_of_input(&wrapped("0", &inner)), "{inner}");
+        }
+        // A wrapper around a wrapper is not what the reader produces.
+        assert!(!is_out_of_input(&wrapped(
+            "0",
+            &wrapped("0", &ReadError::UnexpectedEnd { pos: 3, needed: 32 })
+        )));
+    }
+
+    /// A transaction that read past its consumed bytes reads the same way
+    /// inside a block's transactions: the consumed prefix, read alone, runs
+    /// out of input, and the error comes inside the `tx[0]: ` wrapper.
+    #[test]
+    fn block_transactions_prefix_runs_out_of_input() {
+        let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/corpus");
+        let tx =
+            std::fs::read(corpus.join("transaction/nightly-2026-10-31-lookahead-past-consumed"))
+                .unwrap();
+        // Header id, one transaction, then the transaction's bytes.
+        let block = [&[0; 32][..], &[1], &tx].concat();
+        let mut r = VlqReader::new(&block).with_activated_script_version(CURRENT_ACTIVATED_VERSION);
+        ergo_ser::block_transactions::read_block_transactions(&mut r).unwrap();
+        assert!(r.position() < block.len());
+        let mut prefix = VlqReader::new(&block[..r.position()])
+            .with_activated_script_version(CURRENT_ACTIVATED_VERSION);
+        let error = ergo_ser::block_transactions::read_block_transactions(&mut prefix).unwrap_err();
+        assert!(
+            matches!(&error, ReadError::InvalidData(m) if m.starts_with("tx[0]: ")),
+            "{error:?}"
+        );
+        assert!(is_out_of_input(&error), "{error:?}");
+        assert_eq!(
+            (registry(Some("block_transactions"))[0].run)(&block),
+            Outcome::WriteRejected
+        );
     }
 
     /// Boolean leaves add a data-value level only when written as constants.
