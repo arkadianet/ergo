@@ -7,6 +7,7 @@ pub(crate) mod boxes;
 pub(crate) mod meta;
 mod migration;
 mod migration_registry;
+mod migration_v4;
 pub(crate) mod numeric;
 pub(crate) mod paging;
 pub(crate) mod segment;
@@ -41,7 +42,7 @@ use redb::Database;
 
 type SchemaMigration = fn(&Database) -> Result<(), IndexerError>;
 
-use crate::error::IndexerError;
+use crate::error::{IndexerError, SpillParentKind};
 use ergo_indexer_types::IndexerHaltReason;
 
 /// Outcome of running the wipe/resume table on `IndexerStore::open`.
@@ -140,8 +141,9 @@ impl IndexerStore {
     /// |---|---|
     /// | File absent | Create fresh, `schema_version = INDEXER_SCHEMA_VERSION`. |
     /// | File present, `schema_version` matches | Resume. |
-    /// | File present, registered migration path | Migrate each step atomically; rebuild on failure. |
-    /// | File present, other `schema_version` mismatches | Delete, recreate fresh. |
+    /// | File present, registered migration path | Migrate each step atomically; on failure return `MigrationFailed` (halt reason `migration-failed`), file left at its last committed schema. |
+    /// | File present, `schema_version` newer than this build | Return `SchemaNewer` (halt reason `schema-newer`), file untouched. |
+    /// | File present, other (older) `schema_version` mismatches | Delete, recreate fresh. |
     /// | File present, `schema_version` key missing | Halt `SchemaCorruption`. |
     /// | File present, redb open / table / decode failure | Halt `DbCorruption`. |
     pub fn open(path: &Path) -> Result<(Self, OpenOutcome), IndexerError> {
@@ -163,6 +165,43 @@ impl IndexerStore {
         migrate: SchemaMigration,
     ) -> Result<(Self, OpenOutcome), IndexerError> {
         Self::open_inner(path, cache_bytes, Some(migrate))
+    }
+
+    /// Open an existing index for a tool that reads only boxes, transactions
+    /// and the checkpoint (as `ergo-node revalidate` does). Never migrates,
+    /// wipes or creates the file. Accepts the current schema and any schema
+    /// with a registered migration path: the steps change only list tables,
+    /// so their box and transaction tables have the current layout. A newer
+    /// schema is `SchemaNewer`; an older one without a path is
+    /// `SchemaMismatch`.
+    pub fn open_existing_unmigrated(path: &Path, cache_bytes: usize) -> Result<Self, IndexerError> {
+        if !path.exists() {
+            return Err(IndexerError::BootStoreMissing);
+        }
+        let db = ergo_state::open_with_repair_logging_and_cache(path, "indexer", cache_bytes)?;
+        let version =
+            meta::read_schema_version(&db.begin_read()?)?.ok_or(IndexerError::SchemaCorruption)?;
+        if version > INDEXER_SCHEMA_VERSION {
+            return Err(IndexerError::SchemaNewer {
+                persisted: version,
+                code: INDEXER_SCHEMA_VERSION,
+            });
+        }
+        if version != INDEXER_SCHEMA_VERSION
+            && migration_registry::path_from(migration_registry::MIGRATIONS, version).is_none()
+        {
+            return Err(IndexerError::SchemaMismatch {
+                persisted: version,
+                code: INDEXER_SCHEMA_VERSION,
+            });
+        }
+        Ok(Self {
+            db: Arc::new(db),
+            repair_running: Arc::new(AtomicBool::new(false)),
+            path: path.to_path_buf(),
+            redb_cache_bytes: cache_bytes,
+            rollback_window: ROLLBACK_WINDOW,
+        })
     }
 
     pub(crate) fn open_for_boot(
@@ -233,6 +272,14 @@ impl IndexerStore {
                     OpenOutcome::Resumed,
                 ))
             }
+            Some(previous_version) if previous_version > INDEXER_SCHEMA_VERSION => {
+                // Written by a newer build. Deleting it would throw away an
+                // index that build can still use.
+                Err(IndexerError::SchemaNewer {
+                    persisted: previous_version,
+                    code: INDEXER_SCHEMA_VERSION,
+                })
+            }
             Some(previous_version) => {
                 drop(read_txn);
                 if migration_registry::path_from(registry, previous_version).is_some() {
@@ -261,11 +308,16 @@ impl IndexerStore {
                                 OpenOutcome::Migrated { previous_version },
                             ));
                         }
-                        Err(error) => tracing::warn!(
-                            event = "indexer_schema_migration_failed",
-                            %error,
-                            "schema migration aborted; rebuilding index from genesis",
-                        ),
+                        Err(error) => {
+                            tracing::error!(
+                                event = "indexer_schema_migration_failed",
+                                %error,
+                                "schema migration aborted; database left at its last committed schema version",
+                            );
+                            return Err(IndexerError::MigrationFailed {
+                                source: Box::new(error),
+                            });
+                        }
                     }
                 }
                 drop(db);
@@ -299,20 +351,11 @@ impl IndexerStore {
             Ok(()) => Ok(self),
             Err(error) if cancel.load(Ordering::Acquire) => Err(error),
             Err(error) => {
-                tracing::warn!(event = "indexer_schema_migration_failed", %error,
-                    "schema migration aborted; rebuilding index from genesis");
-                let path = self.path.clone();
-                let cache_bytes = self.redb_cache_bytes;
-                let rollback_window = self.rollback_window;
-                // Release the sole database owner before deleting/recreating it.
-                drop(self);
-                std::fs::remove_file(&path).map_err(|source| IndexerError::FsIo {
-                    context: "remove_file schema-wipe",
-                    source,
-                })?;
-                let mut store = Self::create_fresh(&path, cache_bytes)?;
-                store.set_rollback_window(rollback_window);
-                Ok(store)
+                tracing::error!(event = "indexer_schema_migration_failed", %error,
+                    "schema migration aborted; database left at its last committed schema version");
+                Err(IndexerError::MigrationFailed {
+                    source: Box::new(error),
+                })
             }
         }
     }
@@ -844,15 +887,54 @@ impl IndexerStore {
         Ok(total)
     }
 
-    /// Fetch a spill `Segment` keyed by its derived segment id (see
-    /// `crate::segment_id::box_segment_id` / `tx_segment_id`). `None`
-    /// means no spill has been produced yet under that id.
-    pub fn read_spill_segment(
+    #[cfg(test)]
+    pub(crate) fn db(&self) -> &Database {
+        &self.db
+    }
+
+    /// Fetch box spill page `n` of a parent: the tree hash of an address,
+    /// the template hash of a template, or the token id of a token. `None`
+    /// means that page has not been spilled.
+    pub fn read_box_spill(
         &self,
-        segment_id: &Digest32,
+        kind: SpillParentKind,
+        parent: &Digest32,
+        n: i32,
     ) -> Result<Option<Segment>, IndexerError> {
+        use crate::spill::{AddressSpills, SpillKind, TemplateSpills, TokenSpills};
+        if n < 0 {
+            return Ok(None);
+        }
         let read_txn = self.db.begin_read()?;
-        segment::read_spill_in(&read_txn, segment_id)
+        match kind {
+            SpillParentKind::Address => segment::read_spill_in::<AddressSpills>(
+                &read_txn,
+                &AddressSpills::box_key(parent, n),
+            ),
+            SpillParentKind::Template => segment::read_spill_in::<TemplateSpills>(
+                &read_txn,
+                &TemplateSpills::box_key(parent, n),
+            ),
+            SpillParentKind::Token => {
+                segment::read_spill_in::<TokenSpills>(&read_txn, &TokenSpills::box_key(parent, n))
+            }
+        }
+    }
+
+    /// Fetch tx spill page `n` of the address with tree hash `tree_hash`.
+    pub fn read_tx_spill(
+        &self,
+        tree_hash: &Digest32,
+        n: i32,
+    ) -> Result<Option<Segment>, IndexerError> {
+        if n < 0 {
+            return Ok(None);
+        }
+        let read_txn = self.db.begin_read()?;
+        segment::read_spill_in::<crate::spill::AddressSpills>(
+            &read_txn,
+            &crate::segment_id::tx_segment_id(tree_hash, n),
+        )
     }
 
     /// Begin a write transaction for a block, bounded batch or repair chunk.
@@ -941,8 +1023,8 @@ mod cache_budget_tests {
             assert!(matches!(
                 outcome,
                 OpenOutcome::Migrated {
-                    previous_version: 2
-                }
+                    previous_version
+                } if previous_version == INDEXER_SCHEMA_VERSION - 1
             ));
             assert_eq!(store.redb_cache_capacity_bytes(), 16384);
             let tx = ergo_state::begin_write_qr(&store.db).unwrap();
@@ -1095,17 +1177,28 @@ mod spill_topology_tests {
         };
         let write = store.begin_write().unwrap();
         {
-            let mut table = write.open_table(tables::SEGMENTS).unwrap();
-            // The address and template spills share this parent id.
-            for (seg_id, spill) in [
-                (box_segment_id(&id, 0), &boxes),
-                (tx_segment_id(&id, 0), &txs),
-                (box_segment_id(&token_unique_id(&id), 0), &boxes),
+            // Each kind's first spill row, in its own table.
+            let raw = crate::spill::RawSpillKey::new(&id, 0);
+            for (table, key, spill) in [
+                (
+                    tables::ADDRESS_SEGMENTS,
+                    box_segment_id(&id, 0).as_bytes().to_vec(),
+                    &boxes,
+                ),
+                (
+                    tables::ADDRESS_SEGMENTS,
+                    tx_segment_id(&id, 0).as_bytes().to_vec(),
+                    &txs,
+                ),
+                (tables::TEMPLATE_SEGMENTS, raw.as_bytes().to_vec(), &boxes),
+                (tables::TOKEN_SEGMENTS, raw.as_bytes().to_vec(), &boxes),
             ] {
                 let mut writer = VlqWriter::new();
                 write_segment(&mut writer, spill);
-                table
-                    .insert(seg_id.as_bytes().as_slice(), writer.as_slice())
+                write
+                    .open_table(table)
+                    .unwrap()
+                    .insert(key.as_slice(), writer.as_slice())
                     .unwrap();
             }
         }

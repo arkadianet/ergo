@@ -1,7 +1,7 @@
 //! `INDEXED_TEMPLATE` table I/O. One redb row per `template_hash`
 //! carrying the serialized `IndexedTemplate` parent record. Spill
-//! segments under the same parent live under `SEGMENTS` (see
-//! `store::segment`), keyed by `box_segment_id`.
+//! rows under the same parent live in the template spill table (see
+//! `crate::spill`), keyed by `template_hash ‖ u32be(n)`.
 //!
 //! Templates carry only a box-segment — no `BalanceInfo` and no
 //! tx-segment, so this module is leaner than `store::address`.
@@ -12,7 +12,7 @@ use ergo_primitives::digest::Digest32;
 use ergo_primitives::reader::VlqReader;
 
 use crate::error::{IndexerError, SpillParentKind};
-use crate::segment_id::box_segment_id;
+use crate::spill::{SpillKind, TemplateSpills};
 use crate::store::segment::read_spill_in;
 use crate::store::tables::INDEXED_TEMPLATE;
 use crate::template::{read_indexed_template, IndexedTemplate};
@@ -57,8 +57,8 @@ pub(crate) fn read_template_box_entries_in(
     // after each referenced row has been read and decoded.
     let mut entries = Vec::new();
     for seg_num in 0..t.segment.box_segment_count {
-        let seg_id = box_segment_id(template_hash, seg_num);
-        let spill = read_spill_in(read_txn, &seg_id)?.ok_or_else(|| {
+        let key = TemplateSpills::box_key(template_hash, seg_num);
+        let spill = read_spill_in::<TemplateSpills>(read_txn, &key)?.ok_or_else(|| {
             IndexerError::SpillMissingFromParent {
                 parent_id: hex::encode(template_hash.as_bytes()),
                 seg_num,

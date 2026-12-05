@@ -1,8 +1,8 @@
 //! `INDEXED_TOKEN` table I/O. One redb row per token, keyed by
 //! `token_unique_id(token_id) = blake2b256(utf8(hex(token_id)) ‖ utf8("token"))`
-//! (see [`crate::segment_id::token_unique_id`]). Spill segments under
-//! the same parent live under `SEGMENTS`, keyed by
-//! `box_segment_id(unique_id, n)`.
+//! (see [`crate::segment_id::token_unique_id`]). Spill rows under
+//! the same parent live in the token spill table (see `crate::spill`),
+//! keyed by `token_id ‖ u32be(n)`.
 //!
 //! Tokens carry only a box-segment — no `BalanceInfo` and no
 //! tx-segment — so this module mirrors `store::template` rather than
@@ -13,7 +13,8 @@ use redb::ReadTransaction;
 use ergo_primitives::reader::VlqReader;
 
 use crate::error::{IndexerError, SpillParentKind};
-use crate::segment_id::{box_segment_id, token_unique_id};
+use crate::segment_id::token_unique_id;
+use crate::spill::{SpillKind, TokenSpills};
 use crate::store::segment::read_spill_in;
 use crate::store::tables::INDEXED_TOKEN;
 use crate::token::{read_indexed_token, IndexedToken};
@@ -56,13 +57,12 @@ pub(crate) fn read_token_box_entries_in(
     let Some(t) = read_token_in(read_txn, token_id)? else {
         return Ok(None);
     };
-    let unique_id = token_unique_id(token_id);
     // A declared spill count does not prove any spill rows exist. Grow only
     // after each referenced row has been read and decoded.
     let mut entries = Vec::new();
     for seg_num in 0..t.segment.box_segment_count {
-        let seg_id = box_segment_id(&unique_id, seg_num);
-        let spill = read_spill_in(read_txn, &seg_id)?.ok_or_else(|| {
+        let key = TokenSpills::box_key(token_id, seg_num);
+        let spill = read_spill_in::<TokenSpills>(read_txn, &key)?.ok_or_else(|| {
             IndexerError::SpillMissingFromParent {
                 parent_id: hex::encode(token_id.as_bytes()),
                 seg_num,

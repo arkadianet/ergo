@@ -1302,7 +1302,7 @@ mod tests {
                     box_segment_count: 0,
                     tx_segment_count: 0,
                 };
-                write_spill(&write_txn, &seg_id, &spill).unwrap();
+                write_spill::<crate::spill::AddressSpills>(&write_txn, &seg_id, &spill).unwrap();
             }
             for (i, txs) in tx_spills.iter().enumerate() {
                 let seg_id = tx_segment_id(&tree_hash, i as i32);
@@ -1312,7 +1312,7 @@ mod tests {
                     box_segment_count: 0,
                     tx_segment_count: 0,
                 };
-                write_spill(&write_txn, &seg_id, &spill).unwrap();
+                write_spill::<crate::spill::AddressSpills>(&write_txn, &seg_id, &spill).unwrap();
             }
             write_txn.commit().unwrap();
         }

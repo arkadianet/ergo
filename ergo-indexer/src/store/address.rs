@@ -1,8 +1,8 @@
 //! `INDEXED_ADDRESS` table I/O. One redb row per `tree_hash` carrying
 //! the serialized `IndexedAddress` parent record.
 //!
-//! Spill segments under the same parent live under `SEGMENTS` (see
-//! `store::segment`), keyed by `box_segment_id` / `tx_segment_id`.
+//! Spill rows under the same parent live in the address spill table (see
+//! `crate::spill`), keyed by `box_segment_id` / `tx_segment_id`.
 
 use redb::ReadTransaction;
 #[cfg(test)]
@@ -18,6 +18,7 @@ use crate::address::write_indexed_address;
 use crate::address::{read_indexed_address, IndexedAddress};
 use crate::error::IndexerError;
 use crate::segment_id::{box_segment_id, tx_segment_id};
+use crate::spill::AddressSpills;
 use crate::store::segment::read_spill_in;
 use crate::store::tables::INDEXED_ADDRESS;
 
@@ -102,7 +103,7 @@ pub(crate) fn read_address_box_entries_in(
     let mut entries = Vec::new();
     for seg_num in 0..addr.segment.box_segment_count {
         let seg_id = box_segment_id(tree_hash, seg_num);
-        let spill = read_spill_in(read_txn, &seg_id)?.ok_or_else(|| {
+        let spill = read_spill_in::<AddressSpills>(read_txn, &seg_id)?.ok_or_else(|| {
             IndexerError::SpillMissingFromParent {
                 parent_id: hex::encode(tree_hash.as_bytes()),
                 seg_num,
@@ -130,7 +131,7 @@ pub(crate) fn read_address_tx_entries_in(
     let mut entries = Vec::new();
     for seg_num in 0..addr.segment.tx_segment_count {
         let seg_id = tx_segment_id(tree_hash, seg_num);
-        let spill = read_spill_in(read_txn, &seg_id)?.ok_or_else(|| {
+        let spill = read_spill_in::<AddressSpills>(read_txn, &seg_id)?.ok_or_else(|| {
             IndexerError::SpillMissingFromParent {
                 parent_id: hex::encode(tree_hash.as_bytes()),
                 seg_num,

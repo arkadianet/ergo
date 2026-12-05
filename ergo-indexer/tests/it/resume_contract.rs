@@ -18,7 +18,6 @@
 
 use ergo_indexer::address::IndexedAddress;
 use ergo_indexer::segment::Segment;
-use ergo_indexer::segment_id::{box_segment_id, token_unique_id};
 use ergo_indexer::template::IndexedTemplate;
 use ergo_indexer::token::IndexedToken;
 use ergo_indexer::{apply_block, IndexerBlock, IndexerMeta, IndexerStore, UndoEntry};
@@ -375,13 +374,13 @@ fn close_reopen_continue_matches_uninterrupted_apply() {
     );
 }
 
-/// Snapshot of every spill-backed read surface — the `SEGMENTS` redb
-/// table. Reaches them three ways:
+/// Snapshot of every spill-backed read surface — the per-kind spill
+/// tables. Reaches them three ways:
 ///   1. parent record (`segment_count` field) via `read_address`,
 ///      `read_template`, `read_token`,
 ///   2. concatenated entries via `read_*_box_entries` (which walks every
 ///      spill row plus the head),
-///   3. raw spill rows via `read_spill_segment(box_segment_id(parent, 0))`.
+///   3. raw spill rows via `read_box_spill(kind, parent, 0)`.
 ///
 /// All three must agree across reopen — diverging would mean either the
 /// parent's spill counter survived but the row didn't, or vice versa.
@@ -409,20 +408,21 @@ fn spill_snapshot(
         address: store.read_address(addr_hash).unwrap(),
         address_box_entries: store.read_address_box_entries(addr_hash).unwrap(),
         address_box_spill_0: store
-            .read_spill_segment(&box_segment_id(addr_hash, 0))
+            .read_box_spill(ergo_indexer::error::SpillParentKind::Address, addr_hash, 0)
             .unwrap(),
         template: store.read_template(template_hash).unwrap(),
         template_box_entries: store.read_template_box_entries(template_hash).unwrap(),
         template_box_spill_0: store
-            .read_spill_segment(&box_segment_id(template_hash, 0))
+            .read_box_spill(
+                ergo_indexer::error::SpillParentKind::Template,
+                template_hash,
+                0,
+            )
             .unwrap(),
         token: store.read_token(token_id).unwrap(),
         token_box_entries: store.read_token_box_entries(token_id).unwrap(),
-        // Token spills key under the derived `token_unique_id` (the same
-        // value the apply path uses at apply.rs:324 to build the parent
-        // id for the segment write).
         token_box_spill_0: store
-            .read_spill_segment(&box_segment_id(&token_unique_id(token_id), 0))
+            .read_box_spill(ergo_indexer::error::SpillParentKind::Token, token_id, 0)
             .unwrap(),
         storage_rent_count: store.read_storage_rent_entries().unwrap().len(),
     }
@@ -439,11 +439,11 @@ fn spill_snapshot(
 /// Path A applies in a single session; Path B applies, drops the store
 /// (releases the redb file handle), reopens at the same path, and
 /// re-snapshots. Every spill-backed surface — parent `segment_count`,
-/// concatenated entry vector, raw `SEGMENTS[box_segment_id(parent, 0)]`
-/// row — must match Path A.
+/// concatenated entry vector, raw spill row 0 of each parent — must match
+/// Path A.
 ///
 /// Address tx-segment spill is NOT exercised here (1 tx → 1 entry, well
-/// below 512). It shares the `SEGMENTS` redb table and the
+/// below 512). It shares the address spill table and the
 /// `flush_staged_spills` code path with the box-segment spills above
 /// (segment_buffer.rs), so the close/reopen contract for tx-segment
 /// spills is implied — the apply transaction does not distinguish row
@@ -538,6 +538,6 @@ fn close_reopen_preserves_spill_segments() {
 
     assert_eq!(
         snap_a, snap_b,
-        "post-reopen state must equal single-session state across spill-backed reads (parent segment_count, entry concatenation, raw SEGMENTS row)",
+        "post-reopen state must equal single-session state across spill-backed reads (parent segment_count, entry concatenation, raw spill row)",
     );
 }

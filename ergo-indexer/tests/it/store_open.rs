@@ -6,7 +6,7 @@ use ergo_indexer::store::{
 };
 use ergo_indexer::IndexerError;
 use ergo_primitives::digest::Digest32;
-use redb::{Database, TableDefinition};
+use redb::{Database, ReadableDatabase, TableDefinition};
 use tempfile::tempdir;
 
 const INDEXER_META: TableDefinition<&str, &[u8]> = TableDefinition::new("indexer_meta");
@@ -45,15 +45,15 @@ fn open_resumes_when_schema_matches() {
 }
 
 #[test]
-fn open_wipes_when_schema_version_mismatches() {
+fn open_halts_and_keeps_the_file_when_schema_version_is_newer() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("indexer.redb");
 
     {
         let (_, _) = IndexerStore::open(&path).unwrap();
     }
-    // Forcibly stomp schema_version with a future value to simulate a
-    // schema bump.
+    // Forcibly stomp schema_version with a future value, as a newer build
+    // would leave it.
     {
         let db = Database::open(&path).unwrap();
         let txn = ergo_state::begin_write_qr(&db).unwrap();
@@ -64,22 +64,52 @@ fn open_wipes_when_schema_version_mismatches() {
         }
         txn.commit().unwrap();
     }
-    let (_, outcome) = IndexerStore::open(&path).unwrap();
+    let result = IndexerStore::open(&path);
+    assert!(
+        matches!(
+            result,
+            Err(IndexerError::SchemaNewer {
+                persisted: 9999,
+                ..
+            })
+        ),
+        "{:?}",
+        result.err()
+    );
+    assert_eq!(stored_version_and_height(&path).0, 9999);
+}
+
+#[test]
+fn open_wipes_when_schema_version_is_older_without_a_migration() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("indexer.redb");
+    {
+        let (_, _) = IndexerStore::open(&path).unwrap();
+    }
+    {
+        let db = Database::open(&path).unwrap();
+        let txn = ergo_state::begin_write_qr(&db).unwrap();
+        {
+            let mut t = txn.open_table(INDEXER_META).unwrap();
+            t.insert("schema_version", 1u32.to_be_bytes().as_slice())
+                .unwrap();
+        }
+        txn.commit().unwrap();
+    }
+    let (store, outcome) = IndexerStore::open(&path).unwrap();
     assert_eq!(
         outcome,
         OpenOutcome::WipedAndRecreated {
-            previous_version: 9999
+            previous_version: 1
         }
     );
-    // After wipe, meta is empty again.
-    let (store, _) = IndexerStore::open(&path).unwrap();
     assert_eq!(store.read_meta().unwrap(), IndexerMeta::empty());
 }
 
 /// A schema-2 checkpoint claiming boxes absent from the primary tables cannot
-/// be migrated completely, so opening it must fall back to a rebuild.
+/// be migrated completely, so opening it halts and leaves the file unchanged.
 #[test]
-fn inconsistent_schema_two_index_is_rebuilt_on_open() {
+fn inconsistent_schema_two_index_halts_on_open() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("indexer.redb");
     {
@@ -107,15 +137,13 @@ fn inconsistent_schema_two_index_is_rebuilt_on_open() {
         }
         txn.commit().unwrap();
     }
-    let (store, outcome) = IndexerStore::open(&path).unwrap();
-    assert_eq!(
-        outcome,
-        OpenOutcome::WipedAndRecreated {
-            previous_version: 2
-        }
+    let result = IndexerStore::open(&path);
+    assert!(
+        matches!(result, Err(IndexerError::MigrationFailed { .. })),
+        "{:?}",
+        result.err()
     );
-    assert_eq!(store.read_meta().unwrap(), IndexerMeta::empty());
-    assert!(store.read_undo(1).unwrap().is_none());
+    assert_eq!(stored_version_and_height(&path), (2, 1));
 }
 
 #[test]
@@ -330,12 +358,35 @@ fn rollback_meta_helper_removes_undo_entry() {
 }
 
 #[test]
-fn schema_version_constant_is_three() {
+fn schema_version_constant_is_four() {
     // Bumped from 1 to 2 alongside the storage-rent eligibility index
-    // (spec `2026-05-01-storage-rent-eligibility.md` slice 1), and to 3
-    // when token text/decimals and wrapped-tree template keys changed.
+    // (spec `2026-05-01-storage-rent-eligibility.md` slice 1), to 3
+    // when token text/decimals and wrapped-tree template keys changed, and
+    // to 4 when template and token spill rows moved to their own tables.
     // Bump again whenever the on-disk format or a persisted derivation
     // changes so this canary forces a deliberate test update rather
     // than a silent migration.
-    assert_eq!(INDEXER_SCHEMA_VERSION, 3);
+    assert_eq!(INDEXER_SCHEMA_VERSION, 4);
+}
+
+/// The persisted schema version and checkpoint height, read without the
+/// indexer's open path.
+fn stored_version_and_height(path: &std::path::Path) -> (u32, u64) {
+    let db = Database::open(path).unwrap();
+    let read = db.begin_read().unwrap();
+    let t = read.open_table(INDEXER_META).unwrap();
+    let version = u32::from_be_bytes(
+        t.get("schema_version")
+            .unwrap()
+            .unwrap()
+            .value()
+            .try_into()
+            .unwrap(),
+    );
+    let height = t
+        .get("indexed_height")
+        .unwrap()
+        .map(|v| u64::from_be_bytes(v.value().try_into().unwrap()))
+        .unwrap_or(0);
+    (version, height)
 }

@@ -10,7 +10,7 @@ use ergo_indexer::{
     IndexerConfig, IndexerHaltReason, IndexerHandle, IndexerMeta, IndexerQuery, IndexerStatus,
 };
 use ergo_primitives::digest::Digest32;
-use redb::{Database, TableDefinition};
+use redb::{Database, ReadableDatabase, TableDefinition};
 use tempfile::tempdir;
 
 const INDEXER_META: TableDefinition<&str, &[u8]> = TableDefinition::new("indexer_meta");
@@ -126,10 +126,9 @@ fn boot_with_missing_meta_table_halts_db_corruption() {
 }
 
 #[test]
-fn schema_version_mismatch_wipes_and_returns_syncing() {
-    // Schema bump path: previous v=99 differs from code's v=1. The
-    // wipe/resume table row 3 deletes the file and recreates fresh.
-    // Boot must therefore return Syncing, not halted.
+fn schema_version_newer_halts_at_boot_and_keeps_the_file() {
+    // A newer build's database: boot halts in place rather than deleting an
+    // index that build can still use.
     let dir = tempdir().unwrap();
     let path = dir.path().join("indexer.redb");
     {
@@ -142,6 +141,46 @@ fn schema_version_mismatch_wipes_and_returns_syncing() {
             let mut t = txn.open_table(INDEXER_META).unwrap();
             let v = 9999u32.to_be_bytes();
             t.insert("schema_version", v.as_slice()).unwrap();
+        }
+        txn.commit().unwrap();
+    }
+
+    let h = IndexerHandle::boot(&cfg(true), dir.path()).expect("Some on enabled");
+    assert_eq!(
+        h.status(),
+        IndexerStatus::Halted(ergo_indexer_types::IndexerHaltReason::SchemaNewer)
+    );
+    assert!(h.store().is_none());
+    drop(h);
+    let db = Database::open(&path).unwrap();
+    let read = db.begin_read().unwrap();
+    let version = read
+        .open_table(INDEXER_META)
+        .unwrap()
+        .get("schema_version")
+        .unwrap()
+        .unwrap()
+        .value()
+        .to_vec();
+    assert_eq!(version, 9999u32.to_be_bytes());
+}
+
+#[test]
+fn schema_version_older_without_migration_wipes_and_returns_syncing() {
+    // An older schema with no migration path is deleted and recreated
+    // fresh, so boot returns Syncing, not halted.
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("indexer.redb");
+    {
+        let _ = IndexerStore::open(&path).unwrap();
+    }
+    {
+        let db = Database::open(&path).unwrap();
+        let txn = ergo_state::begin_write_qr(&db).unwrap();
+        {
+            let mut t = txn.open_table(INDEXER_META).unwrap();
+            t.insert("schema_version", 1u32.to_be_bytes().as_slice())
+                .unwrap();
         }
         txn.commit().unwrap();
     }

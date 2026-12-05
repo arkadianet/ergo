@@ -12,7 +12,8 @@ use redb::ReadTransaction;
 use super::{address, boxes, numeric, segment, template, token, txs, IndexerStore};
 use crate::error::{IndexerError, SpillParentKind};
 use crate::segment::SEGMENT_THRESHOLD;
-use crate::segment_id::{box_segment_id, token_unique_id, tx_segment_id};
+use crate::segment_id::tx_segment_id;
+use crate::spill::{AddressSpills, SpillKind, TemplateSpills, TokenSpills};
 use crate::{BoxId, TxId};
 
 #[derive(Clone, Copy)]
@@ -81,13 +82,7 @@ impl PageReader {
                 let Some(rec) = token::read_token_in(&self.txn, &id)? else {
                     return Ok(None);
                 };
-                (
-                    id,
-                    token_unique_id(&id),
-                    SpillParentKind::Token,
-                    rec.segment,
-                    false,
-                )
+                (id, id, SpillParentKind::Token, rec.segment, false)
             }
         };
         let (head_entries, count) = if tx_entries {
@@ -103,17 +98,30 @@ impl PageReader {
             unspent,
             max_scan_rows,
             |seg_num| {
-                let seg_id = if tx_entries {
-                    tx_segment_id(&spill_parent, seg_num)
-                } else {
-                    box_segment_id(&spill_parent, seg_num)
-                };
-                let spill = segment::read_spill_in(&self.txn, &seg_id)?.ok_or_else(|| {
-                    IndexerError::SpillMissingFromParent {
-                        parent_id: hex::encode(id.as_bytes()),
-                        seg_num,
-                        parent_kind: kind,
+                let spill = match kind {
+                    SpillParentKind::Address if tx_entries => {
+                        segment::read_spill_in::<AddressSpills>(
+                            &self.txn,
+                            &tx_segment_id(&spill_parent, seg_num),
+                        )?
                     }
+                    SpillParentKind::Address => segment::read_spill_in::<AddressSpills>(
+                        &self.txn,
+                        &AddressSpills::box_key(&spill_parent, seg_num),
+                    )?,
+                    SpillParentKind::Template => segment::read_spill_in::<TemplateSpills>(
+                        &self.txn,
+                        &TemplateSpills::box_key(&spill_parent, seg_num),
+                    )?,
+                    SpillParentKind::Token => segment::read_spill_in::<TokenSpills>(
+                        &self.txn,
+                        &TokenSpills::box_key(&spill_parent, seg_num),
+                    )?,
+                };
+                let spill = spill.ok_or_else(|| IndexerError::SpillMissingFromParent {
+                    parent_id: hex::encode(id.as_bytes()),
+                    seg_num,
+                    parent_kind: kind,
                 })?;
                 Ok(if tx_entries { spill.txs } else { spill.boxes })
             },
@@ -251,7 +259,8 @@ mod tests {
     use super::*;
     use crate::address::IndexedAddress;
     use crate::segment::Segment;
-    use crate::store::tables::{INDEXED_ADDRESS, INDEXED_TX, NUMERIC_TX, SEGMENTS};
+    use crate::segment_id::{box_segment_id, token_unique_id};
+    use crate::store::tables::{ADDRESS_SEGMENTS, INDEXED_ADDRESS, INDEXED_TX, NUMERIC_TX};
 
     #[test]
     fn all_owner_types_read_their_own_spills_and_preserve_page_order() {
@@ -305,18 +314,21 @@ mod tests {
                 w.as_slice(),
             )
             .unwrap();
-        for id in [addr_id, template_id, token_unique_id(&token_id)] {
-            segment::write_spill(
-                &write,
-                &box_segment_id(&id, 0),
-                &Segment {
-                    boxes: boxes.clone(),
-                    ..Segment::empty()
-                },
-            )
+        let spill = Segment {
+            boxes: boxes.clone(),
+            ..Segment::empty()
+        };
+        segment::write_spill::<AddressSpills>(&write, &box_segment_id(&addr_id, 0), &spill)
             .unwrap();
-        }
-        segment::write_spill(
+        segment::write_spill::<TemplateSpills>(
+            &write,
+            &TemplateSpills::box_key(&template_id, 0),
+            &spill,
+        )
+        .unwrap();
+        segment::write_spill::<TokenSpills>(&write, &TokenSpills::box_key(&token_id, 0), &spill)
+            .unwrap();
+        segment::write_spill::<AddressSpills>(
             &write,
             &tx_segment_id(&addr_id, 0),
             &Segment {
@@ -629,7 +641,7 @@ mod tests {
         );
         w.put_u8(0); // Valid body with corrupt trailing framing.
         write
-            .open_table(SEGMENTS)
+            .open_table(ADDRESS_SEGMENTS)
             .unwrap()
             .insert(box_segment_id(&id, 0).as_bytes().as_slice(), w.as_slice())
             .unwrap();

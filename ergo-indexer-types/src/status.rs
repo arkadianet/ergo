@@ -30,6 +30,11 @@ pub enum IndexerHaltReason {
     InputMissing,
     /// `schema_version` key missing from a populated DB.
     SchemaCorruption,
+    /// The database was written by a newer build; it is left unchanged.
+    SchemaNewer,
+    /// A schema migration step failed; the database is at its last
+    /// committed schema version.
+    MigrationFailed,
 }
 
 impl IndexerHaltReason {
@@ -47,6 +52,8 @@ impl IndexerHaltReason {
             Self::SectionMissing => "section-missing",
             Self::InputMissing => "input-missing",
             Self::SchemaCorruption => "schema-corruption",
+            Self::SchemaNewer => "schema-newer",
+            Self::MigrationFailed => "migration-failed",
         }
     }
 
@@ -60,6 +67,8 @@ impl IndexerHaltReason {
             Self::SectionMissing => "chain section missing for backfill",
             Self::InputMissing => "indexer/chain divergence on apply",
             Self::SchemaCorruption => "indexer schema_version key missing",
+            Self::SchemaNewer => "indexer database written by a newer build",
+            Self::MigrationFailed => "indexer schema migration failed",
         }
     }
 }

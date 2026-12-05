@@ -1,6 +1,8 @@
 //! Reproducible historical-spend microbenchmark; never opens node data.
 use super::*;
+use crate::segment_id::box_segment_id;
 use ergo_primitives::writer::VlqWriter;
+use redb::ReadableTable;
 
 thread_local! {
     static SPILL_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -24,7 +26,9 @@ fn history_with(
     let mut txn = ergo_state::begin_write_qr(&db).unwrap();
     txn.set_durability(redb::Durability::Immediate).unwrap();
     {
-        let mut table = txn.open_table(crate::store::tables::SEGMENTS).unwrap();
+        let mut table = txn
+            .open_table(crate::store::tables::ADDRESS_SEGMENTS)
+            .unwrap();
         let mut writer = VlqWriter::new();
         for number in 0..spills {
             let first = i64::from(number) * SEGMENT_THRESHOLD as i64 + 1;
@@ -51,16 +55,16 @@ fn history_with(
 fn old_box_lookup_is_bounded_by_segment_depth() {
     let (_dir, db, parent, mut head) = history(4096);
     let txn = ergo_state::begin_write_qr(&db).unwrap();
-    let table = txn.open_table(crate::store::tables::SEGMENTS).unwrap();
-    let mut staged = StagedSpills::new();
+    let table = SpillTable::<AddressSpills>::open(&txn).unwrap();
+    let mut staged = Staged::<AddressSpills>::default();
     SPILL_READS.with(|count| count.set(0));
-    flip_box_segment_entry(&parent, &mut head, 1, &mut staged, &table).unwrap();
+    flip_in(&parent, &mut head, 1, &mut staged, &table).unwrap();
     let reads = SPILL_READS.with(|count| count.get());
     assert!(
         reads <= 14,
         "4096 spills must take logarithmic reads, got {reads}"
     );
-    assert_eq!(staged.len(), 1);
+    assert_eq!(staged.rows.len(), 1);
 }
 
 #[test]
@@ -80,8 +84,8 @@ fn ordered_lookup_matches_linear_reference_across_duplicates_gaps_and_rollback()
         .collect();
     let mut txn = ergo_state::begin_write_qr(&db).unwrap();
     txn.set_durability(redb::Durability::Immediate).unwrap();
-    let mut table = txn.open_table(crate::store::tables::SEGMENTS).unwrap();
-    let mut staged = StagedSpills::new();
+    let mut table = SpillTable::<AddressSpills>::open(&txn).unwrap();
+    let mut staged = Staged::<AddressSpills>::default();
     let mut seed = 7u64;
     for target in [
         0,
@@ -116,9 +120,9 @@ fn ordered_lookup_matches_linear_reference_across_duplicates_gaps_and_rollback()
                 present |= entries.iter().any(|entry| entry.abs() == target);
             }
             let result = if apply {
-                flip_box_segment_entry(&parent, &mut head, target, &mut staged, &table)
+                flip_in(&parent, &mut head, target, &mut staged, &table)
             } else {
-                unflip_box_segment_entry(&parent, &mut head, target, &mut staged, &table)
+                unflip_in(&parent, &mut head, target, &mut staged, &table)
             };
             assert!(
                 match result {
@@ -131,13 +135,7 @@ fn ordered_lookup_matches_linear_reference_across_duplicates_gaps_and_rollback()
             );
             assert_eq!(head.boxes, expected_head);
         }
-        flush_staged_spills(
-            &mut table,
-            &mut VlqWriter::new(),
-            &staged,
-            &DeletedSpills::new(),
-        )
-        .unwrap();
+        flush_staged_spills(&mut table, &mut VlqWriter::new(), &staged).unwrap();
         staged.clear();
     }
     for (number, expected) in expected_spills.iter().enumerate() {
@@ -156,12 +154,12 @@ fn searched_spill_corruption_remains_fatal() {
     for corruption in ["missing", "empty", "unsorted", "minimum", "trailing"] {
         let (_dir, db, parent, mut head) = history(4);
         let txn = ergo_state::begin_write_qr(&db).unwrap();
-        let mut table = txn.open_table(crate::store::tables::SEGMENTS).unwrap();
+        let mut table = SpillTable::<AddressSpills>::open(&txn).unwrap();
         // Segment 2 is the first binary-search probe.
         let id = box_segment_id(&parent, 2);
         let mut spill = read_spill_from_table(&table, &id).unwrap().unwrap();
         if corruption == "missing" {
-            table.remove(id.as_bytes().as_slice()).unwrap();
+            table.raw_mut().remove(id.as_bytes().as_slice()).unwrap();
         } else {
             match corruption {
                 "empty" => spill.boxes.clear(),
@@ -175,11 +173,12 @@ fn searched_spill_corruption_remains_fatal() {
                 writer.put_u8(0);
             }
             table
+                .raw_mut()
                 .insert(id.as_bytes().as_slice(), writer.as_slice())
                 .unwrap();
         }
-        let mut staged = StagedSpills::new();
-        let result = flip_box_segment_entry(&parent, &mut head, 1, &mut staged, &table);
+        let mut staged = Staged::<AddressSpills>::default();
+        let result = flip_in(&parent, &mut head, 1, &mut staged, &table);
         assert!(
             matches!(
                 result,
@@ -195,11 +194,12 @@ fn searched_spill_corruption_remains_fatal() {
 fn spending_old_box_stages_only_changed_spill_and_preserves_other_rows() {
     let (_dir, db, parent, mut head) = history(64);
     let txn = ergo_state::begin_write_qr(&db).unwrap();
-    let mut staged = StagedSpills::new();
+    let mut staged = Staged::<AddressSpills>::default();
     let selected_id = box_segment_id(&parent, 0);
     {
-        let mut table = txn.open_table(crate::store::tables::SEGMENTS).unwrap();
+        let mut table = SpillTable::<AddressSpills>::open(&txn).unwrap();
         let before: Vec<_> = table
+            .raw_mut()
             .iter()
             .unwrap()
             .map(|row| {
@@ -207,35 +207,37 @@ fn spending_old_box_stages_only_changed_spill_and_preserves_other_rows() {
                 (key.value().to_vec(), value.value().to_vec())
             })
             .collect();
-        flip_box_segment_entry(&parent, &mut head, 1, &mut staged, &table).unwrap();
-        assert_eq!(staged.len(), 1);
-        assert_eq!(staged[&selected_id].boxes[0], -1);
+        flip_in(&parent, &mut head, 1, &mut staged, &table).unwrap();
+        assert_eq!(staged.rows.len(), 1);
+        assert_eq!(staged.rows[&selected_id].boxes[0], -1);
         // A second operation sees the staged version, not the old disk row.
         assert!(matches!(
-            flip_box_segment_entry(&parent, &mut head, 1, &mut staged, &table),
+            flip_in(&parent, &mut head, 1, &mut staged, &table),
             Err(IndexerError::SegmentTopologyError { .. })
         ));
-        flush_staged_spills(
-            &mut table,
-            &mut VlqWriter::new(),
-            &staged,
-            &DeletedSpills::new(),
-        )
-        .unwrap();
+        flush_staged_spills(&mut table, &mut VlqWriter::new(), &staged).unwrap();
         for (key, value) in before {
             if key.as_slice() != selected_id.as_bytes() {
-                assert_eq!(table.get(key.as_slice()).unwrap().unwrap().value(), value);
+                assert_eq!(
+                    table
+                        .raw_mut()
+                        .get(key.as_slice())
+                        .unwrap()
+                        .unwrap()
+                        .value(),
+                    value
+                );
             }
         }
     }
     txn.commit().unwrap();
     // Rollback reads the now-persisted negative entry and changes only it.
     let txn = ergo_state::begin_write_qr(&db).unwrap();
-    let table = txn.open_table(crate::store::tables::SEGMENTS).unwrap();
+    let table = SpillTable::<AddressSpills>::open(&txn).unwrap();
     staged.clear();
-    unflip_box_segment_entry(&parent, &mut head, 1, &mut staged, &table).unwrap();
-    assert_eq!(staged.len(), 1);
-    assert_eq!(staged[&selected_id].boxes[0], 1);
+    unflip_in(&parent, &mut head, 1, &mut staged, &table).unwrap();
+    assert_eq!(staged.rows.len(), 1);
+    assert_eq!(staged.rows[&selected_id].boxes[0], 1);
 }
 
 /// One warm-up plus five measured samples per case. Reports lookup and
@@ -260,28 +262,20 @@ fn historical_spend_benchmark() {
             let mut staged_rows = 0;
             for run in 0..6 {
                 let mut head = original.clone();
-                let mut staged = StagedSpills::new();
+                let mut staged = Staged::<AddressSpills>::default();
                 let mut txn = ergo_state::begin_write_qr(&db).unwrap();
                 txn.set_durability(redb::Durability::Immediate).unwrap();
                 let lookup_ms;
                 let flush_start;
                 {
-                    let mut table = txn.open_table(crate::store::tables::SEGMENTS).unwrap();
+                    let mut table = SpillTable::<AddressSpills>::open(&txn).unwrap();
                     let start = std::time::Instant::now();
-                    flip_box_segment_entry(&parent, &mut head, target, &mut staged, &table)
-                        .unwrap();
-                    unflip_box_segment_entry(&parent, &mut head, target, &mut staged, &table)
-                        .unwrap();
+                    flip_in(&parent, &mut head, target, &mut staged, &table).unwrap();
+                    unflip_in(&parent, &mut head, target, &mut staged, &table).unwrap();
                     lookup_ms = start.elapsed().as_secs_f64() * 1000.0;
-                    staged_rows = staged.len();
+                    staged_rows = staged.rows.len();
                     flush_start = std::time::Instant::now();
-                    flush_staged_spills(
-                        &mut table,
-                        &mut VlqWriter::new(),
-                        &staged,
-                        &DeletedSpills::new(),
-                    )
-                    .unwrap();
+                    flush_staged_spills(&mut table, &mut VlqWriter::new(), &staged).unwrap();
                 }
                 txn.commit().unwrap();
                 if run > 0 {

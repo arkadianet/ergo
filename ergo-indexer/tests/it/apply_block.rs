@@ -676,7 +676,6 @@ fn unique_input(idx: u32) -> Input {
 #[test]
 fn apply_block_with_513_outputs_to_one_tree_spills_box_segment_at_threshold() {
     use ergo_indexer::segment::SEGMENT_THRESHOLD;
-    use ergo_indexer::segment_id::box_segment_id;
 
     let (store, _tmp) = open_store();
     let n = SEGMENT_THRESHOLD + 1; // 513
@@ -701,7 +700,7 @@ fn apply_block_with_513_outputs_to_one_tree_spills_box_segment_at_threshold() {
     assert_eq!(addr.segment.box_segment_count, 1);
 
     let spill = store
-        .read_spill_segment(&box_segment_id(&th, 0))
+        .read_box_spill(ergo_indexer::error::SpillParentKind::Address, &th, 0)
         .unwrap()
         .expect("spill 0 must be on disk after apply commit");
     assert_eq!(spill.boxes.len(), SEGMENT_THRESHOLD);
@@ -715,7 +714,6 @@ fn apply_block_with_513_outputs_to_one_tree_spills_box_segment_at_threshold() {
 #[test]
 fn apply_block_spending_box_in_spill_negates_sign_in_spill_row() {
     use ergo_indexer::segment::SEGMENT_THRESHOLD;
-    use ergo_indexer::segment_id::box_segment_id;
 
     let (store, _tmp) = open_store();
     // Block 1: 600 outputs → spill 0 has 0..512, head has 88 entries [512..600).
@@ -752,7 +750,7 @@ fn apply_block_spending_box_in_spill_negates_sign_in_spill_row() {
 
     let th = tree_hash_of(&size_delimited_tree());
     let spill = store
-        .read_spill_segment(&box_segment_id(&th, 0))
+        .read_box_spill(ergo_indexer::error::SpillParentKind::Address, &th, 0)
         .unwrap()
         .expect("spill 0");
     assert_eq!(spill.boxes[100], -100, "spent entry sign-flipped");
@@ -763,7 +761,6 @@ fn apply_block_spending_box_in_spill_negates_sign_in_spill_row() {
 #[test]
 fn apply_block_with_513_single_output_txs_to_one_tree_spills_tx_segment() {
     use ergo_indexer::segment::SEGMENT_THRESHOLD;
-    use ergo_indexer::segment_id::tx_segment_id;
 
     let (store, _tmp) = open_store();
     let n = SEGMENT_THRESHOLD + 1;
@@ -791,10 +788,7 @@ fn apply_block_with_513_single_output_txs_to_one_tree_spills_tx_segment() {
     assert_eq!(addr.segment.boxes, vec![SEGMENT_THRESHOLD as i64]);
     assert_eq!(addr.segment.box_segment_count, 1);
 
-    let tx_spill = store
-        .read_spill_segment(&tx_segment_id(&th, 0))
-        .unwrap()
-        .expect("tx spill 0");
+    let tx_spill = store.read_tx_spill(&th, 0).unwrap().expect("tx spill 0");
     assert_eq!(tx_spill.txs.len(), SEGMENT_THRESHOLD);
     assert_eq!(tx_spill.txs[0], 0);
     assert_eq!(
@@ -806,7 +800,6 @@ fn apply_block_with_513_single_output_txs_to_one_tree_spills_tx_segment() {
 #[test]
 fn apply_two_blocks_can_spill_box_segment_across_block_boundary() {
     use ergo_indexer::segment::SEGMENT_THRESHOLD;
-    use ergo_indexer::segment_id::box_segment_id;
 
     let (store, _tmp) = open_store();
     // Block 1: 400 outputs (under threshold; head fills, no spill).
@@ -828,7 +821,7 @@ fn apply_two_blocks_can_spill_box_segment_across_block_boundary() {
     assert_eq!(addr1.segment.boxes.len(), 400);
     assert_eq!(addr1.segment.box_segment_count, 0);
     assert!(store
-        .read_spill_segment(&box_segment_id(&th, 0))
+        .read_box_spill(ergo_indexer::error::SpillParentKind::Address, &th, 0)
         .unwrap()
         .is_none());
 
@@ -860,7 +853,7 @@ fn apply_two_blocks_can_spill_box_segment_across_block_boundary() {
     assert_eq!(addr2.segment.boxes[head_len - 1], 599);
 
     let spill = store
-        .read_spill_segment(&box_segment_id(&th, 0))
+        .read_box_spill(ergo_indexer::error::SpillParentKind::Address, &th, 0)
         .unwrap()
         .expect("spill 0");
     assert_eq!(spill.boxes.len(), SEGMENT_THRESHOLD);

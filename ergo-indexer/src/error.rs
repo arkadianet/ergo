@@ -209,6 +209,25 @@ pub enum IndexerError {
         /// Schema version the running code expects.
         code: u32,
     },
+    /// The database was written by a newer build. It is left unchanged, so a
+    /// newer build can still use it.
+    #[error(
+        "indexer database schema {persisted} is newer than this build supports ({code}); \
+         the database was left unchanged. Use a build that supports it, or delete the \
+         indexer database to rebuild the index"
+    )]
+    SchemaNewer { persisted: u32, code: u32 },
+    /// A schema migration failed. The database is left at its last committed
+    /// schema version.
+    #[error("{}", migration_failed_message(source))]
+    MigrationFailed {
+        #[source]
+        source: Box<IndexerError>,
+    },
+    /// The schema 3 → 4 migration found an address box list it could not
+    /// rebuild exactly from the address's transactions.
+    #[error("indexer migration cannot rebuild the box list of address {tree_hash}: {detail}")]
+    AddressRepairFailed { tree_hash: String, detail: String },
     /// Boot-time halt: the handle was called but no `IndexerStore`
     /// is attached. Reached when the API path queries a handle that
     /// failed open and was halted in place.
@@ -394,6 +413,10 @@ impl IndexerError {
     pub fn halt_reason(&self) -> IndexerHaltReason {
         match self {
             Self::SchemaCorruption => IndexerHaltReason::SchemaCorruption,
+            Self::SchemaNewer { .. } => IndexerHaltReason::SchemaNewer,
+            Self::MigrationFailed { .. } | Self::AddressRepairFailed { .. } => {
+                IndexerHaltReason::MigrationFailed
+            }
             Self::UndoMissing(_) => IndexerHaltReason::UndoMissing,
             Self::SectionMissing(_) => IndexerHaltReason::SectionMissing,
             Self::InputMissing { .. } => IndexerHaltReason::InputMissing,
@@ -443,13 +466,90 @@ impl IndexerError {
     /// counting those too would make the storage-errors counter fire on
     /// bugs that have nothing to do with the underlying disk/database.
     pub fn is_storage_error(&self) -> bool {
-        matches!(self, Self::Db(_) | Self::DbCommit(_) | Self::FsIo { .. })
+        match self {
+            Self::Db(_) | Self::DbCommit(_) | Self::FsIo { .. } => true,
+            Self::MigrationFailed { source } => source.is_storage_error(),
+            _ => false,
+        }
+    }
+}
+
+impl IndexerError {
+    /// An I/O failure (a full disk, a failing device), which a retry can get
+    /// past once the cause is cleared. Other redb errors, such as a missing
+    /// table, fail the same way on every retry.
+    fn is_io_failure(&self) -> bool {
+        match self {
+            Self::Db(e) => matches!(**e, redb::Error::Io(_) | redb::Error::PreviousIo),
+            Self::DbCommit(e) => matches!(
+                **e,
+                redb::CommitError::Storage(
+                    redb::StorageError::Io(_) | redb::StorageError::PreviousIo
+                )
+            ),
+            Self::FsIo { .. } => true,
+            Self::MigrationFailed { source } => source.is_io_failure(),
+            _ => false,
+        }
+    }
+}
+
+/// A failed step leaves the database at its last committed schema version.
+/// An I/O failure can be retried after it is cleared; anything else needs the
+/// index rebuilt.
+fn migration_failed_message(source: &IndexerError) -> String {
+    if source.is_io_failure() {
+        format!(
+            "indexer schema migration failed on an I/O error; the database is at its last \
+             committed schema version. Free disk space or fix the storage and restart to \
+             retry: {source}"
+        )
+    } else {
+        format!(
+            "indexer schema migration failed; the database is at its last committed schema \
+             version. Delete the indexer database to rebuild the index: {source}"
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migration_failure_keeps_its_cause_storage_classification_and_halt_reason() {
+        let io = IndexerError::MigrationFailed {
+            source: Box::new(IndexerError::Db(Box::new(redb::Error::Io(
+                std::io::Error::other("no space left on device"),
+            )))),
+        };
+        assert!(io.is_storage_error());
+        assert!(io.to_string().contains("restart to retry"));
+        // A missing table fails the same way on every retry.
+        let missing_table = IndexerError::MigrationFailed {
+            source: Box::new(IndexerError::Db(Box::new(redb::Error::TableDoesNotExist(
+                "segments".into(),
+            )))),
+        };
+        assert!(missing_table.is_storage_error());
+        assert!(missing_table
+            .to_string()
+            .contains("Delete the indexer database"));
+        let logical = IndexerError::MigrationFailed {
+            source: Box::new(IndexerError::SchemaCorruption),
+        };
+        assert!(!logical.is_storage_error());
+        assert!(logical.to_string().contains("Delete the indexer database"));
+        for error in [io, missing_table, logical] {
+            assert_eq!(error.halt_reason(), IndexerHaltReason::MigrationFailed);
+        }
+        let newer = IndexerError::SchemaNewer {
+            persisted: 9,
+            code: 4,
+        };
+        assert_eq!(newer.halt_reason(), IndexerHaltReason::SchemaNewer);
+        assert!(!newer.is_storage_error());
+    }
 
     // ----- happy path -----
 

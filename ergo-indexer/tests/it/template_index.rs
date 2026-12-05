@@ -12,7 +12,7 @@
 //!     persisted template segment matching its pre-apply state;
 //!   - the box-segment spill mechanic works for templates exactly as
 //!     it does for addresses (>512 entries triggers a spill row under
-//!     `box_segment_id(template_hash, 0)`).
+//!     template page 0).
 
 use ergo_primitives::digest::Digest32;
 use ergo_primitives::reader::VlqReader;
@@ -344,7 +344,7 @@ fn apply_with_513_outputs_to_one_template_spills_box_segment() {
     // Mirrors the address-side spill test
     // (`apply_block_with_513_outputs_to_one_tree_spills_box_segment_at_threshold`).
     // Pushes 513 outputs to the same template and confirms one spill
-    // row appears under `box_segment_id(template_hash, 0)`.
+    // row appears as the template's page 0.
     use ergo_indexer::store::IndexerMeta as Meta;
     let (store, _tmp) = open_store();
     let tree = parseable_tree_true();
@@ -374,10 +374,9 @@ fn apply_with_513_outputs_to_one_template_spills_box_segment() {
     assert_eq!(entries[0], 0);
     assert_eq!(entries[512], 512);
 
-    // Spill row must exist under `box_segment_id(template_hash, 0)`.
-    let spill_id = ergo_indexer::segment_id::box_segment_id(&template, 0);
+    // Spill row must exist as the template's page 0.
     let spill = store
-        .read_spill_segment(&spill_id)
+        .read_box_spill(ergo_indexer::error::SpillParentKind::Template, &template, 0)
         .unwrap()
         .expect("spill row written for templates exactly like for addresses");
     assert_eq!(spill.boxes.len(), 512, "spill row carries the oldest 512");

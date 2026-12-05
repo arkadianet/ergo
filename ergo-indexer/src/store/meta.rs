@@ -15,8 +15,10 @@ use crate::store::tables::INDEXER_META;
 use crate::HeaderId;
 
 /// Current projection schema. Schema 2 is migrated atomically from retained
-/// issuing boxes and wrapped-tree outputs; unsupported schemas are rebuilt.
-pub const INDEXER_SCHEMA_VERSION: u32 = 3;
+/// issuing boxes and wrapped-tree outputs; schema 3 by moving template and
+/// token spill rows to their own tables. Older schemas are rebuilt; a newer
+/// schema halts the indexer and is left unchanged.
+pub const INDEXER_SCHEMA_VERSION: u32 = 4;
 
 pub(crate) const KEY_SCHEMA_VERSION: &str = "schema_version";
 pub(crate) const KEY_INDEXED_HEIGHT: &str = "indexed_height";
@@ -136,6 +138,16 @@ pub(crate) fn clear_secondary_repair_skipped(
 pub(crate) fn clear_secondary_repair(write_txn: &WriteTransaction) -> Result<(), IndexerError> {
     let mut table = write_txn.open_table(INDEXER_META)?;
     table.remove(KEY_SECONDARY_REPAIR_PENDING)?;
+    table.remove(KEY_SECONDARY_REPAIR_NEXT_GI)?;
+    Ok(())
+}
+
+/// Drop the rebuild's progress cursor, so a pending rebuild starts again at
+/// phase 0 (the wipe).
+pub(crate) fn clear_secondary_repair_next_gi(
+    write_txn: &WriteTransaction,
+) -> Result<(), IndexerError> {
+    let mut table = write_txn.open_table(INDEXER_META)?;
     table.remove(KEY_SECONDARY_REPAIR_NEXT_GI)?;
     Ok(())
 }

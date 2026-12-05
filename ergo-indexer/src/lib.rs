@@ -40,9 +40,12 @@ pub mod segment;
 pub(crate) mod segment_buffer;
 pub mod segment_id;
 pub mod ser;
+pub(crate) mod spill;
 pub mod store;
 pub mod task;
 pub mod template;
+#[cfg(test)]
+pub(crate) mod test_fixtures;
 pub mod token;
 
 pub use apply::{apply_block, apply_block_with_scratch, IndexerBlock};

@@ -20,7 +20,7 @@
 //!     entries that the segment still carries;
 //!   - the token-segment spill mechanic works exactly like the
 //!     template-segment spill (>512 entries triggers a spill row under
-//!     `box_segment_id(token_unique_id, 0)`).
+//!     token page 0).
 
 use ergo_primitives::digest::Digest32;
 use ergo_ser::ergo_box::{ErgoBox, ErgoBoxCandidate};
@@ -34,7 +34,7 @@ use ergo_ser::token::Token;
 use ergo_ser::transaction::{transaction_id, Transaction};
 use tempfile::TempDir;
 
-use ergo_indexer::segment_id::{box_segment_id, token_unique_id};
+use ergo_indexer::segment_id::token_unique_id;
 use ergo_indexer::TokenId;
 use ergo_indexer::{apply_block, rollback_one_block, IndexerBlock, IndexerMeta, IndexerStore};
 
@@ -583,7 +583,7 @@ fn apply_513_outputs_with_same_mint_token_spills_box_segment() {
     // token into 513 outputs (all hit the mint-detection path because
     // input_tokens never gets [0xAF]). Each output appends to the token
     // segment, so the segment crosses SEGMENT_THRESHOLD (512) and one
-    // spill row is produced under `box_segment_id(unique_id, 0)`.
+    // spill row is produced as the token's page 0.
     let (store, _tmp) = open_store();
     let (input, token_id) = mint_input_and_token_id(0xAF);
     let outputs: Vec<ErgoBoxCandidate> = (0..513u32)
@@ -616,10 +616,8 @@ fn apply_513_outputs_with_same_mint_token_spills_box_segment() {
     assert_eq!(entries[0], 0);
     assert_eq!(entries[512], 512);
 
-    let unique_id = token_unique_id(&token_id);
-    let spill_id = box_segment_id(&unique_id, 0);
     let spill = store
-        .read_spill_segment(&spill_id)
+        .read_box_spill(ergo_indexer::error::SpillParentKind::Token, &token_id, 0)
         .unwrap()
         .expect("spill row written for tokens exactly like for templates");
     assert_eq!(spill.boxes.len(), 512, "spill row carries the oldest 512");

@@ -3,7 +3,9 @@
 The ordered registry in `ergo-indexer/src/store/migration_registry.rs` applies to
 indexes already using redb 4. Boot reports `MigrationPending` when the persisted
 version has a complete path to `INDEXER_SCHEMA_VERSION`; the dedicated indexer
-worker runs those steps in order. Unsupported versions rebuild from genesis. Synchronous `IndexerStore::open` uses the same registry.
+worker runs those steps in order. Older versions without a path rebuild from genesis. A version newer than
+`INDEXER_SCHEMA_VERSION` halts the indexer and leaves the file unchanged, so a
+newer build can still use it. Synchronous `IndexerStore::open` uses the same registry.
 
 1. Bump `INDEXER_SCHEMA_VERSION` and append one named `MigrationStep` from the
    previous version to the new version. Keep existing steps and their fixed
@@ -13,8 +15,10 @@ worker runs those steps in order. Unsupported versions rebuild from genesis. Syn
    throughout long scans and immediately before commit. Write that step's
    fixed `to` version last, in the same transaction as its rows. A shutdown or
    crash leaves either the old version or the completed step; a subsequent
-   boot resumes from the last committed version. A step failure triggers the
-   background rebuild. The registry logs each step's name, versions and timing.
+   boot resumes from the last committed version. A step failure halts the
+   indexer with `MigrationFailed` and leaves the file at the last committed
+   version; the operator deletes the index file to rebuild from genesis. The
+   registry logs each step's name, versions and timing.
 3. Add a regression test proving equivalence with a from-scratch index over
    the same blocks: compare rows byte-for-byte in **every table**, including
    metadata and undo, then roll back both indexes and compare again. Include
@@ -36,8 +40,10 @@ schema migration path does not cause a stale redb 2.6 index to be converted.
 
 Indexes already using redb 4, including main builds between #491 and #571 and
 future schema bumps, migrate in place in the background when the registry has a
-complete path. Boot never waits for the schema migration. Unsupported versions
-and failed steps rebuild in the background.
+complete path. Boot never waits for the schema migration. Older versions
+without a path rebuild in the background. A failed step halts the indexer
+(`migration-failed`) with the file at its last committed version; a version newer
+than the build supports halts it (`schema-newer`) and leaves the file unchanged.
 
 File-format conversion hashes every typed row under both readers and requires
 an additional copy of the index. The 0.11 upgrade path rebuilds stale indexes
@@ -46,7 +52,18 @@ handles indexes already using redb 4 and future schema bumps.
 
 ## Real-data copy harness
 
-For the existing 2 → 3 step, use an offline schema-2 index already converted to
+For the 3 → 4 step, use an offline schema-3 index:
+
+```sh
+ERGO_INDEXER_MIGRATION_SOURCE=/path/to/offline/indexer-schema3.redb \
+ERGO_INDEXER_MIGRATION_COPY_DIR=/path/with/room \
+  cargo test --locked --release -p ergo-indexer --lib schema_three_real_data_copy_benchmark -- --ignored --nocapture
+```
+
+The copy is as large as the source and is deleted afterwards unless
+`ERGO_INDEXER_MIGRATION_KEEP` is set.
+
+For the 2 → 3 step, use an offline schema-2 index already converted to
 redb 4. The ignored benchmark copies the source under the repository's `target/`,
 migrates only that copy and reports copy/open, token, parallel box scan/merge,
 template, undo and commit timings with final counts. It retains the migrated
