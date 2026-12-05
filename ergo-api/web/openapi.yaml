@@ -7068,7 +7068,7 @@ paths:
                     description: runtime indexer status (see indexer design spec §4.2)
                   haltReason:
                     type: string
-                    enum: [db-corruption, undo-missing, section-missing, input-missing, schema-corruption]
+                    enum: [db-corruption, undo-missing, section-missing, input-missing, schema-corruption, schema-newer, migration-failed]
                     description: present iff status == halted (one of IndexerHaltReason variants)
 
   /blockchain/block/byHeaderId/{headerId}:

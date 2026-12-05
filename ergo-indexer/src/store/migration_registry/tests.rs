@@ -213,8 +213,8 @@ fn registry_interruption_preserves_first_step_and_reopen_resumes_second_only() {
 }
 
 #[test]
-fn registry_no_path_rebuilds_instead_of_running_a_partial_chain() {
-    for version in [0, 1, INDEXER_SCHEMA_VERSION + 1, u32::MAX] {
+fn registry_no_path_rebuilds_older_schemas_instead_of_running_a_partial_chain() {
+    for version in [0, 1] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("indexer.redb");
         legacy(&path, version);
@@ -232,7 +232,35 @@ fn registry_no_path_rebuilds_instead_of_running_a_partial_chain() {
 }
 
 #[test]
-fn registry_failed_second_step_falls_back_to_background_rebuild() {
+fn registry_newer_schema_halts_and_leaves_the_file_unchanged() {
+    for version in [INDEXER_SCHEMA_VERSION + 1, u32::MAX] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("indexer.redb");
+        legacy(&path, version);
+        let result = IndexerStore::open_with_registry(&path, 65536, None, MIGRATIONS);
+        assert!(
+            matches!(
+                result,
+                Err(IndexerError::SchemaNewer { persisted, code })
+                    if persisted == version && code == INDEXER_SCHEMA_VERSION
+            ),
+            "{:?}",
+            result.err()
+        );
+        // Neither wiped nor rewritten: the version and checkpoint remain.
+        let db = Database::open(&path).unwrap();
+        assert_version(&db, version);
+        assert_eq!(
+            meta::read_meta(&db.begin_read().unwrap())
+                .unwrap()
+                .indexed_height,
+            7
+        );
+    }
+}
+
+#[test]
+fn registry_failed_second_step_halts_after_the_committed_first_step() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("indexer.redb");
     legacy(&path, 1);
@@ -253,13 +281,17 @@ fn registry_failed_second_step_falls_back_to_background_rebuild() {
         let cancel = AtomicBool::new(false);
         store
             .finish_migration_with(&cancel, |db| run(db, &cancel, &steps))
+            .err()
             .unwrap()
     });
-    let rebuilt = worker.join().unwrap();
-    assert_version(&rebuilt.db, INDEXER_SCHEMA_VERSION);
-    assert_eq!(rebuilt.read_meta().unwrap(), IndexerMeta::empty());
-    assert!(matches!(
-        rebuilt.db.begin_read().unwrap().open_table(MARKERS),
-        Err(redb::TableError::TableDoesNotExist(_))
-    ));
+    let error = worker.join().unwrap();
+    assert!(
+        matches!(error, IndexerError::MigrationFailed { .. }),
+        "{error:?}"
+    );
+    // The database keeps the first step and its checkpoint.
+    let (store, outcome) = IndexerStore::open_with_registry(&path, 65536, None, TWO_STEPS).unwrap();
+    assert_eq!(outcome, OpenOutcome::MigrationPending);
+    assert_version(&store.db, 2);
+    assert_eq!(store.read_meta().unwrap().indexed_height, 7);
 }

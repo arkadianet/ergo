@@ -209,6 +209,21 @@ pub enum IndexerError {
         /// Schema version the running code expects.
         code: u32,
     },
+    /// The database was written by a newer build. It is left unchanged, so a
+    /// newer build can still use it.
+    #[error(
+        "indexer database schema {persisted} is newer than this build supports ({code}); \
+         the database was left unchanged. Use a build that supports it, or delete the \
+         indexer database to rebuild the index"
+    )]
+    SchemaNewer { persisted: u32, code: u32 },
+    /// A schema migration failed. The database is left at its last committed
+    /// schema version.
+    #[error("{}", migration_failed_message(source))]
+    MigrationFailed {
+        #[source]
+        source: Box<IndexerError>,
+    },
     /// Boot-time halt: the handle was called but no `IndexerStore`
     /// is attached. Reached when the API path queries a handle that
     /// failed open and was halted in place.
@@ -394,6 +409,8 @@ impl IndexerError {
     pub fn halt_reason(&self) -> IndexerHaltReason {
         match self {
             Self::SchemaCorruption => IndexerHaltReason::SchemaCorruption,
+            Self::SchemaNewer { .. } => IndexerHaltReason::SchemaNewer,
+            Self::MigrationFailed { .. } => IndexerHaltReason::MigrationFailed,
             Self::UndoMissing(_) => IndexerHaltReason::UndoMissing,
             Self::SectionMissing(_) => IndexerHaltReason::SectionMissing,
             Self::InputMissing { .. } => IndexerHaltReason::InputMissing,
@@ -443,13 +460,60 @@ impl IndexerError {
     /// counting those too would make the storage-errors counter fire on
     /// bugs that have nothing to do with the underlying disk/database.
     pub fn is_storage_error(&self) -> bool {
-        matches!(self, Self::Db(_) | Self::DbCommit(_) | Self::FsIo { .. })
+        match self {
+            Self::Db(_) | Self::DbCommit(_) | Self::FsIo { .. } => true,
+            Self::MigrationFailed { source } => source.is_storage_error(),
+            _ => false,
+        }
+    }
+}
+
+/// A failed step leaves the database at its last committed schema version.
+/// A storage failure (a full disk, say) can be retried after it is cleared;
+/// anything else needs the index rebuilt.
+fn migration_failed_message(source: &IndexerError) -> String {
+    if source.is_storage_error() {
+        format!(
+            "indexer schema migration failed on a storage error; the database is at its \
+             last committed schema version. Free disk space or fix the storage and restart \
+             to retry: {source}"
+        )
+    } else {
+        format!(
+            "indexer schema migration failed; the database is at its last committed schema \
+             version. Delete the indexer database to rebuild the index: {source}"
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migration_failure_keeps_its_cause_storage_classification_and_halt_reason() {
+        let storage = IndexerError::MigrationFailed {
+            source: Box::new(IndexerError::Db(Box::new(redb::Error::TableDoesNotExist(
+                "segments".into(),
+            )))),
+        };
+        assert!(storage.is_storage_error());
+        assert!(storage.to_string().contains("restart to retry"));
+        let logical = IndexerError::MigrationFailed {
+            source: Box::new(IndexerError::SchemaCorruption),
+        };
+        assert!(!logical.is_storage_error());
+        assert!(logical.to_string().contains("Delete the indexer database"));
+        for error in [storage, logical] {
+            assert_eq!(error.halt_reason(), IndexerHaltReason::MigrationFailed);
+        }
+        let newer = IndexerError::SchemaNewer {
+            persisted: 9,
+            code: 4,
+        };
+        assert_eq!(newer.halt_reason(), IndexerHaltReason::SchemaNewer);
+        assert!(!newer.is_storage_error());
+    }
 
     // ----- happy path -----
 

@@ -276,7 +276,7 @@ fn schema_two_rollback_matches_fresh_across_migrated_blocks() {
 }
 
 #[test]
-fn schema_two_migration_failure_is_atomic_and_open_rebuilds_corruption() {
+fn schema_two_migration_failure_is_atomic_and_open_halts_unchanged() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("legacy.redb");
     let store = build(&path, &blocks(), true);
@@ -300,27 +300,28 @@ fn schema_two_migration_failure_is_atomic_and_open_rebuilds_corruption() {
     #[cfg(not(windows))]
     assert_eq!(std::fs::read(&path).unwrap(), before_bytes);
     drop(store);
-    let (rebuilt, outcome) = IndexerStore::open_with_migration(&path, 1024 * 1024, |db| {
+    let result = IndexerStore::open_with_migration(&path, 1024 * 1024, |db| {
         migrate_observed(db, &mut || Err(invalid("injected open migration failure")))
-    })
-    .unwrap();
-    assert_eq!(
-        outcome,
-        OpenOutcome::WipedAndRecreated {
-            previous_version: 2
-        }
+    });
+    assert!(
+        matches!(result, Err(IndexerError::MigrationFailed { .. })),
+        "{:?}",
+        result.err()
     );
-    assert_eq!(rebuilt.read_meta().unwrap(), IndexerMeta::empty());
+    let (store, outcome) = IndexerStore::open_for_boot(&path, 1024 * 1024).unwrap();
+    assert_eq!(outcome, OpenOutcome::MigrationPending);
+    assert_eq!(snapshot(&store), before_rows);
 }
 
 #[test]
-fn schema_two_missing_or_undecodable_issuing_box_rebuilds() {
+fn schema_two_missing_or_undecodable_issuing_box_halts_unchanged() {
     for missing in [true, false] {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("legacy.redb");
         let store = build(&path, &blocks(), true);
-        // Make the migration persistently unserviceable: its issuing
-        // box cannot be decoded. Open must rebuild rather than publish schema 3.
+        // Make the migration persistently unserviceable: its issuing box
+        // cannot be decoded. Open must halt rather than publish schema 3,
+        // and leave the file for the operator.
         let issuing = store
             .read_token(&Digest32::from_bytes([2; 32]))
             .unwrap()
@@ -339,15 +340,16 @@ fn schema_two_missing_or_undecodable_issuing_box_rebuilds() {
             }
         }
         write.commit().unwrap();
+        let before = snapshot(&store);
         drop(store);
-        let (rebuilt, outcome) = IndexerStore::open(&path).unwrap();
-        assert_eq!(
-            outcome,
-            OpenOutcome::WipedAndRecreated {
-                previous_version: 2
-            }
+        let result = IndexerStore::open(&path);
+        assert!(
+            matches!(result, Err(IndexerError::MigrationFailed { .. })),
+            "{:?}",
+            result.err()
         );
-        assert_eq!(rebuilt.read_meta().unwrap(), IndexerMeta::empty());
+        let (store, _) = IndexerStore::open_for_boot(&path, 1024 * 1024).unwrap();
+        assert_eq!(snapshot(&store), before);
     }
 }
 
@@ -477,7 +479,7 @@ fn direct_step_finishes_a_pending_migration_before_polling() {
 }
 
 #[test]
-fn schema_two_boot_failure_rebuilds_on_worker_without_blocking_boot() {
+fn schema_two_boot_failure_halts_worker_without_blocking_boot() {
     use std::sync::{atomic::AtomicBool, Arc};
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("indexer.redb");
@@ -494,18 +496,25 @@ fn schema_two_boot_failure_rebuilds_on_worker_without_blocking_boot() {
     let worker = crate::IndexerTask::new(handle.clone(), Arc::new(MigrationChain))
         .spawn(Arc::new(AtomicBool::new(false)), Duration::from_millis(50))
         .unwrap();
-    wait_ready(&handle);
-    assert_eq!(
-        handle
-            .store()
-            .unwrap()
-            .read_meta()
-            .unwrap()
-            .global_box_index,
-        0,
-        "fallback rebuilt from genesis"
-    );
+    {
+        use ergo_indexer_types::{IndexerQuery, IndexerStatus};
+        let start = Instant::now();
+        while handle.status()
+            != IndexerStatus::Halted(ergo_indexer_types::IndexerHaltReason::MigrationFailed)
+        {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "worker did not halt: {:?}",
+                handle.status()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
     worker.join().unwrap();
+    drop(handle);
+    let (store, outcome) = IndexerStore::open_for_boot(&path, 1024 * 1024).unwrap();
+    assert_eq!(outcome, OpenOutcome::MigrationPending, "left at schema 2");
+    assert_ne!(store.read_meta().unwrap().global_box_index, 0);
 }
 
 #[test]

@@ -153,7 +153,10 @@ pub fn revalidate(
     let (tip, _) = reader
         .committed_tip()?
         .ok_or("the chain store holds no applied block")?;
-    let (index, _) = IndexerStore::open(&index_path)?;
+    // Read-only use: an index awaiting a schema migration is read as it is
+    // and left for the node to migrate.
+    let index =
+        IndexerStore::open_existing_unmigrated(&index_path, ergo_state::DEFAULT_REDB_CACHE_BYTES)?;
     let meta = index.read_meta()?;
     let indexed = meta.indexed_height;
     // The index follows the chain store and can be left on another branch.
