@@ -36,10 +36,16 @@ ergo-crypto, ergo-validation, ergo-state, ergo-mempool
   `voting_targets` through the Full build path.
 - `src/engine.rs` — off-loop candidate engine core: one committed snapshot,
   commit-visibility gate, `generate_candidate`, CAS-publish; forwards suspect
-  tx ids to `MiningHandle` on Full-mode publishes.
+  tx ids to `MiningHandle` on Full-mode publishes and, after every build that
+  uses the kept validation results, the failures that build recorded.
 - `src/handle.rs` — `MiningHandle`: bounded template-ring cache, tip CAS,
   serve/verify, longpoll notify, reward-key resolution, voting-targets slot,
-  suspect-id slot (`record_suspects` / `take_suspects`).
+  suspect-id slot (`record_suspects` merges / `take_suspects`), candidate
+  validation memory (`candidate_failures`, given the mempool's `max_tx_cost`
+  by `with_mempool_tx_cost_limit`), eviction queue
+  (`CandidateEvictionQueue`: `queue_candidate_evictions`, withdrawn by a pass
+  as it happens, drained under its lock by `evict_candidates`) and the count of
+  builds that left work for later (`builds_that_left_work`).
 - `src/config.rs` — `MiningConfig` (parsed `[mining]` TOML) + `validate`.
 - `src/error.rs` — `MiningError` taxonomy.
 - `src/state_view.rs` — `CandidateStateView` trait; impls for `StateStore`
@@ -56,7 +62,20 @@ ergo-crypto, ergo-validation, ergo-state, ergo-mempool
   (`SigmaAnd(GE(Height, creationHeight+720), proveDlog(pk))`).
 - `src/candidate_selection.rs` — `CandidateOverlay` (in-block UTXO overlay) +
   `Selected` (selection outcome: checked txs, fee/cost/size totals, suspect
-  ids) + `select_user_txs` (greedy priority-order mempool selection).
+  ids, work spent on validations that ended without including their
+  transaction) + `select_user_txs` (greedy priority-order mempool selection,
+  each validation limited to the remaining block cost; failed validations and
+  stops the admission cost did not predict share one block cost per
+  selection, stops it predicted have another) + `SelectionMemory` (the kept
+  results one selection uses).
+- `src/candidate_failures.rs` — `CandidateFailures`: results kept across
+  builds (per-parent skips; failures, stops the admission cost did not
+  predict and oversized stops tried last at the next height; eviction after
+  `CANDIDATE_FAILURE_EVICTION_HEIGHTS` failing heights, also counting stops the
+  admission cost did not predict when they come at a remaining cost of at least
+  the mempool's `max_tx_cost`; whether the latest selection left work for a later
+  build), and `CandidateEvictionQueue`, the eviction queue shared with the
+  handle.
 - `src/tx_selection.rs` — pure budget-tracking selection half
   (`select_by_budget`, `DEFAULT_COST_SAFETY_GAP`).
 - `src/extension_builder.rs` — candidate Extension fields: packed NIPoPoW

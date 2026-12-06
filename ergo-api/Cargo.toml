@@ -60,7 +60,7 @@ proptest        = { workspace = true }
 # lock; these are dev-only so the production build is untouched).
 tokio-tungstenite = { workspace = true }
 futures-util      = { workspace = true }
-tokio             = { workspace = true, features = ["rt", "macros", "net", "sync", "rt-multi-thread"] }
+tokio             = { workspace = true, features = ["rt", "macros", "net", "sync", "rt-multi-thread", "test-util"] }
 # Tests need IndexerHandle to fixture the trait surface — kept dev-only
 # so the production build of ergo-api never pulls in redb or ergo-state.
 ergo-indexer    = { workspace = true }

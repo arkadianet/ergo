@@ -294,6 +294,11 @@ pub(super) fn map_wallet_err(e: WalletAdminError) -> Response {
             "retry after the rate window".into(),
         ),
         E::BoxNotFound => (Reason::BoxNotFound, "the box was not found", String::new()),
+        E::BoxNotFoundIncompletePool => (
+            Reason::BoxNotFound,
+            "the box was not found",
+            ergo_wallet_protocol::error::INCOMPLETE_POOL_NOTE.to_string(),
+        ),
         E::UnsupportedScript => (
             Reason::UnsupportedIntent,
             "the input script is not supported for this operation",

@@ -17,6 +17,9 @@ use ergo_ser::ergo_box::ErgoBox;
 pub struct MempoolBoxSnapshot {
     pub outputs: Arc<HashMap<Digest32, ErgoBox>>,
     pub spent_box_ids: HashSet<Digest32>,
+    /// False when the pool this was taken from lists only part of the node's
+    /// pool, so a box absent here may still be a pool output.
+    pub complete: bool,
 }
 
 /// Read-only pool access supplied by the embedding process.
@@ -32,8 +35,16 @@ pub trait MempoolOverlay: Send + Sync {
     /// even if the pool is rebuilt mid-iteration.
     fn pool_outputs(&self) -> Arc<HashMap<Digest32, ErgoBox>>;
 
+    /// False when this overlay lists only part of the node's pool, so a pool
+    /// output or spend absent here may still exist. The default is a
+    /// complete pool.
+    fn pool_complete(&self) -> bool {
+        true
+    }
+
     /// Capture output and spend reads from one publication. Snapshot-backed
-    /// embedders override this; the default supports immutable test overlays.
+    /// embedders override this; the default supports immutable test overlays
+    /// and reports [`Self::pool_complete`].
     fn box_snapshot(&self, committed_ids: &[Digest32]) -> MempoolBoxSnapshot {
         let outputs = self.pool_outputs();
         let spent_box_ids = committed_ids
@@ -45,6 +56,7 @@ pub trait MempoolOverlay: Send + Sync {
         MempoolBoxSnapshot {
             outputs,
             spent_box_ids,
+            complete: self.pool_complete(),
         }
     }
 }
@@ -73,5 +85,36 @@ impl MempoolOverlay for NoopMempoolOverlay {
 
     fn pool_outputs(&self) -> Arc<HashMap<Digest32, ErgoBox>> {
         self.empty_outputs.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An empty pool read that lists only part of the node's pool.
+    struct PartialPool;
+
+    impl MempoolOverlay for PartialPool {
+        fn is_spent_by_pool(&self, _box_id: &Digest32) -> bool {
+            false
+        }
+        fn pool_spending_tx(&self, _box_id: &Digest32) -> Option<Digest32> {
+            None
+        }
+        fn pool_outputs(&self) -> Arc<HashMap<Digest32, ErgoBox>> {
+            Arc::default()
+        }
+        fn pool_complete(&self) -> bool {
+            false
+        }
+    }
+
+    /// The default snapshot carries the overlay's completeness, so a partial
+    /// pool is not reported as complete; a complete overlay stays complete.
+    #[test]
+    fn default_snapshot_reports_the_overlay_completeness() {
+        assert!(!PartialPool.box_snapshot(&[]).complete);
+        assert!(NoopMempoolOverlay::new().box_snapshot(&[]).complete);
     }
 }

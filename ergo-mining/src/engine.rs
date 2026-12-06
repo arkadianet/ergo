@@ -28,8 +28,9 @@ use ergo_state::reader::ChainStoreReader;
 use ergo_state::store::{BaseDisposition, CommittedSnapshot, DryRunBase};
 
 use crate::candidate::{
-    generate_candidate_with_transactions_cancellable, BuildMode, Candidate, PhaseTimings,
+    generate_candidate_with_failures_cancellable, BuildMode, Candidate, PhaseTimings,
 };
+use crate::candidate_failures::CandidateFailures;
 use crate::error::MiningError;
 use crate::handle::MiningHandle;
 use crate::state_view::{
@@ -549,6 +550,21 @@ fn build_and_publish_inner(
     // tip without a restart.
     let custom_extension_fields = handle.resolve_extension_fields()?;
     let mut suspects: Vec<Digest32> = Vec::new();
+    // Validation results kept across builds. Only a Full build runs mempool
+    // selection; the guard is held for this build and released before publish.
+    // A requested build under a reward key that is not this node's leaves the
+    // results alone: they count towards evicting transactions from this
+    // node's mempool, and they are keyed to this node's candidate context.
+    // A pass in this build, in mempool selection or in the requested prefix,
+    // withdraws an eviction still waiting in the queue at the moment it
+    // passes, so a drain while the build runs skips it.
+    let mut failures = (mode == BuildMode::Full
+        && (intent.reason != BuildReason::Requested || intent.operator_owned))
+        .then(|| {
+            let mut failures = handle.candidate_failures();
+            failures.watch_eviction_queue(handle.candidate_eviction_queue());
+            failures
+        });
     let engine_setup_time = setup_start.elapsed().saturating_sub(rent_resolve_time);
     let built = match base {
         Some(slot) => {
@@ -568,6 +584,7 @@ fn build_and_publish_inner(
                 &policy,
                 policy_revision,
                 &mut suspects,
+                failures.as_deref_mut(),
                 &should_cancel,
             );
             *disposition_out = view.last_disposition();
@@ -588,13 +605,38 @@ fn build_and_publish_inner(
             &policy,
             policy_revision,
             &mut suspects,
+            failures.as_deref_mut(),
             &should_cancel,
         ),
     };
+    // Evictions are decided per height, whatever happens to this candidate.
+    // This build's failures are reported now for the same reason: later
+    // builds on the parent skip them, so a build dropped below would
+    // otherwise never report them. The loop re-validates each suspect against
+    // the live tip. They are taken out of `suspects`, so a publish below does
+    // not report them a second time.
+    let mut left_work = false;
+    if let Some(mut failures) = failures.take() {
+        handle.queue_candidate_evictions(failures.take_evictions());
+        let build_failures = failures.take_build_failures();
+        if !build_failures.is_empty() {
+            let reported: std::collections::HashSet<Digest32> =
+                build_failures.iter().copied().collect();
+            suspects.retain(|id| !reported.contains(id));
+            handle.record_suspects(build_failures);
+        }
+        left_work = failures.take_left_work();
+    }
     let built = match built {
         Err(MiningError::BuildCancelled) => return Ok(BuildOutcome::DroppedStale),
         other => other?,
     };
+    // Selection spent a validation budget and left transactions
+    // for a later build that another build on this parent can reach: it skips
+    // the results remembered so far (see `CandidateFailures::take_left_work`).
+    if left_work && handle.best_tip().parent_id == intent.expected_parent {
+        handle.note_build_left_work();
+    }
     let Some((mut candidate, work, mut timings)) = built else {
         // `None` is either the generator's parent guard (the tip moved) or a
         // block with nothing in it (no coinbase and no transactions).
@@ -668,16 +710,20 @@ fn build_and_publish_inner(
         Some(identity) => {
             // Record the suspect ids alongside the published candidate so the
             // node loop can re-validate them against the live tip and evict the
-            // still-invalid ones. Only on publish: a DroppedStale build's
-            // suspects were computed against a parent the chain has moved off,
-            // and the next build for the live tip will recompute them.
+            // still-invalid ones. The other suspects (inputs nothing supplies,
+            // failures in builds that do not use the kept results) are recorded
+            // only on publish: a DroppedStale build's suspects were computed
+            // against a parent the chain has moved off, and the next build for
+            // the live tip will recompute them. Failures the kept results skip
+            // were already recorded after the build and are not sent again.
             //
             // ONLY a Full build (which ran mempool selection) carries meaningful
             // suspect information. A Minimal build (emission-only, no selection)
-            // produces an empty `suspects`; recording it would CLEAR a pending
-            // Full-build set the loop hasn't drained yet (latest-wins replace),
-            // silently dropping those suspects. So Minimal publishes leave the
-            // slot untouched.
+            // produces an empty `suspects` and leaves the slot untouched. A
+            // Full build merges into the slot: a candidate-context failure is
+            // reported by the first build on a parent only (later builds skip
+            // it through the kept results), so a later build must not replace
+            // that report before the loop drains it.
             if mode == BuildMode::Full {
                 handle.record_suspects(suspects);
             }
@@ -743,11 +789,12 @@ fn generate_from_view<V: CandidateStateView>(
     policy: &crate::policy::BlockPolicy,
     policy_revision: u64,
     suspects: &mut Vec<Digest32>,
+    failures: Option<&mut CandidateFailures>,
     should_cancel: &dyn Fn() -> bool,
 ) -> Result<Option<(Candidate, WorkMessage, PhaseTimings)>, MiningError> {
     macro_rules! generate {
         ($view:expr) => {
-            generate_candidate_with_transactions_cancellable(
+            generate_candidate_with_failures_cancellable(
                 $view,
                 handle.network(),
                 mode,
@@ -771,6 +818,7 @@ fn generate_from_view<V: CandidateStateView>(
                 policy,
                 policy_revision,
                 intent.operator_generation,
+                failures,
                 should_cancel,
             )
         };

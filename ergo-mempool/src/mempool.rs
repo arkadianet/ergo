@@ -296,6 +296,77 @@ impl Mempool {
         actions
     }
 
+    /// Evict transactions that failed validation in this node's block
+    /// candidates at several heights (decided by the candidate builder). Each
+    /// pooled id is removed with its descendants and recorded as an id-wide
+    /// invalidation, so relay does not fetch it again while the entry lives;
+    /// bytes submitted directly still go through admission. An id waiting in
+    /// the revalidation queue (after an epoch-boundary demotion, for example)
+    /// is removed from the queue and invalidated the same way, so the drain
+    /// does not admit it again; its queued descendants then fail to resolve
+    /// their inputs there. Each requested id that is removed, also as a
+    /// descendant of another requested id or as more than one queued copy, is
+    /// invalidated and reported once as `CandidateInvalid`. Removed
+    /// descendants that were not requested are reported as
+    /// `DependencyRemoved` and are not invalidated. Other ids are skipped.
+    pub fn evict_candidate_failures(
+        &mut self,
+        ids: &[TxId],
+        now: std::time::Instant,
+    ) -> Vec<MempoolAction> {
+        let bounds = FamilyBounds::new(
+            self.config.max_family_depth,
+            self.config.max_family_ops,
+            self.config.max_family_update_ms,
+        );
+        let mut roots = Vec::new();
+        let mut descendants = Vec::new();
+        let requested: HashSet<TxId> = ids.iter().copied().collect();
+        // Every removed id, so each is reported once.
+        let mut reported: HashSet<TxId> = HashSet::new();
+        for id in ids {
+            if !self.contains(id) {
+                continue;
+            }
+            let removed = self.remove_invalid_family(id, self.config.max_family_depth, bounds);
+            for entry in removed {
+                if !reported.insert(entry.tx_id) {
+                    continue;
+                }
+                // A requested id removed with an earlier requested parent is
+                // still one of the failures.
+                if requested.contains(&entry.tx_id) {
+                    self.invalidation.insert(
+                        entry.tx_id,
+                        crate::invalidation::InvalidationReason::ValidationFailed,
+                        now,
+                    );
+                    roots.push(entry.tx_id);
+                } else {
+                    descendants.push(entry.tx_id);
+                }
+            }
+        }
+        // A queued copy goes too, also of an id just removed from the pool (a
+        // direct submission can pool an id still waiting in the queue). The
+        // queue can hold more than one copy of an id.
+        for id in self.revalidation.remove_ids(&requested) {
+            self.invalidation.insert(
+                id,
+                crate::invalidation::InvalidationReason::ValidationFailed,
+                now,
+            );
+            if reported.insert(id) {
+                roots.push(id);
+            }
+        }
+        let mut actions = Vec::new();
+        push_evictions(&mut actions, roots, EvictionReason::CandidateInvalid);
+        push_evictions(&mut actions, descendants, EvictionReason::DependencyRemoved);
+        emit_tracing_for_pool_actions(&actions, self.observer.as_deref(), self.tip);
+        actions
+    }
+
     fn remove_invalid_family(
         &mut self,
         id: &TxId,

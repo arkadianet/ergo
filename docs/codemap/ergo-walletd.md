@@ -44,7 +44,7 @@ as described above.
   bounded admission and the shared sync writer gate.
 - `src/lifecycle_api.rs` — seed API authentication and local lifecycle status.
 - `src/full_api/` — native/Scala engine adapters and wallet UI assets.
-- `src/spending.rs` — bounded coherent node context, mempool and submission ports.
+- `src/spending.rs` — bounded coherent node context, mempool and submission ports. The refresh asks with `GET`; when the node answers `spending_context_over_budget` it names the wallet's unspent boxes and key trees, and its scan boxes and scan trees, in a `POST`, and the node lists the relevant part (`mempoolComplete: false`).
 - `src/engine_chain.rs` — `LifecycleChainAccess`: local cursor and bounded
   node-tip reads; no signing or engine rescan replay.
 - `src/ownership.rs` — durable `wallet-mode` marker and data-directory policy.

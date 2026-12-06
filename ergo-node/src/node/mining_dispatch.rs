@@ -96,6 +96,24 @@ pub(super) fn mempool_refresh_due(
     last_signal.is_none_or(|t| now.duration_since(t) >= debounce)
 }
 
+/// The revision the same-parent refresh follows: the mempool's own revision
+/// plus the number of Full builds that left transactions for a later build
+/// because a validation budget was spent
+/// ([`MiningHandle::builds_that_left_work`]). Both counters only grow, so the
+/// sum changes whenever either does: a build that left work schedules a
+/// refresh under the usual debounce, as a pool change does. Each such
+/// refresh skips the validation results the builder kept for the parent, so it
+/// reaches further down the order; once a build leaves nothing, the refreshes
+/// stop. A build that could keep none of its new results (the kept results for
+/// the parent are full even after dropping transactions no longer in the pool)
+/// does not count, since a refresh would validate the same transactions again.
+pub(super) fn mining_refresh_revision(state: &NodeState, handle: &MiningHandle) -> u64 {
+    state
+        .mempool
+        .revision()
+        .wrapping_add(handle.builds_that_left_work())
+}
+
 /// The action-loop producer's tracked state between iterations, as the
 /// signal decision consumes it: the last observed tip, the pool
 /// revision it built against, the timestamps that throttle the recovery

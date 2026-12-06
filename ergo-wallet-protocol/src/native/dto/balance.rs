@@ -38,6 +38,19 @@ pub struct UnconfirmedDeltaDto {
     pub incoming_nano_erg: String,
     pub outgoing_nano_erg: String,
     pub net_nano_erg: String,
+    /// Present and `false` only when the pool read lists part of the node's
+    /// pool, so pool payments to the wallet may be missing from
+    /// `incomingNanoErg`. Omitted when the whole pool was read.
+    #[serde(default = "mempool_complete_default", skip_serializing_if = "is_true")]
+    pub mempool_complete: bool,
+}
+
+fn mempool_complete_default() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

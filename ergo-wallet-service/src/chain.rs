@@ -332,6 +332,10 @@ pub enum ChainClientError {
     Conflict,
     #[error("chain endpoint unavailable: {0}")]
     Unavailable(String),
+    /// The spending context does not fit its wire budget. A request naming
+    /// what the caller tracks may still be answered.
+    #[error("spending context over its wire budget: {0}")]
+    SpendingContextOverBudget(String),
     #[error("chain transport failure: {0}")]
     Transport(String),
     #[error("chain protocol failure: {0}")]
@@ -494,6 +498,17 @@ pub trait ChainClient: Send + Sync {
         &self,
     ) -> Result<ergo_wallet_protocol::chain::SpendingContext, ChainClientError> {
         Err(ChainClientError::Unsupported)
+    }
+
+    /// The spending context, naming what the caller tracks. A node whose pool
+    /// does not fit the wire budget lists the relevant pool transactions and
+    /// marks the context incomplete. The default ignores the request and
+    /// answers [`Self::spending_context`].
+    fn spending_context_for(
+        &self,
+        _request: &ergo_wallet_protocol::chain::SpendingContextRequest,
+    ) -> Result<ergo_wallet_protocol::chain::SpendingContext, ChainClientError> {
+        self.spending_context()
     }
 
     /// Stop starting requests during shutdown. Blocking implementations may

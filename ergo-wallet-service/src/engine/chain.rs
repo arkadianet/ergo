@@ -101,6 +101,11 @@ pub trait SigningView: Send + Sync {
     fn reemission_rules(&self) -> Option<&ReemissionRuleInputs>;
     /// Look up an unspent box at this view's tip. `Ok(None)` means absent.
     fn lookup_utxo(&self, box_id: &[u8; 32]) -> Result<Option<ErgoBox>, ChainAccessError>;
+    /// False when the pool this view was taken with lists only part of the
+    /// node's pool, so a box absent here may still be a pool output.
+    fn pool_complete(&self) -> bool {
+        true
+    }
 }
 
 /// The block after a view's tip as the node's mempool admits against it
@@ -277,6 +282,9 @@ impl SigningView for PoolSigningView {
                 .get(&ergo_primitives::digest::Digest32::from_bytes(*box_id))
                 .cloned()),
         }
+    }
+    fn pool_complete(&self) -> bool {
+        self.inner.pool_complete()
     }
 }
 

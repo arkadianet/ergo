@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -23,6 +23,9 @@ pub const DEFAULT_BLOCKS_SINCE_LIMIT: u32 = 100;
 pub const MAX_BLOCKS_SINCE_LIMIT: u32 = 1024;
 pub const MAX_BLOCKS_PER_RESPONSE: u32 = MAX_BLOCKS_SINCE_LIMIT;
 pub const MAX_BLOCKS_PER_REQUEST: u32 = MAX_BLOCKS_PER_RESPONSE;
+/// How long the spending-context `POST` body may take to arrive once the
+/// request holds the single spending-context permit.
+const SPENDING_REQUEST_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Clone)]
 pub struct WalletChainState {
@@ -346,6 +349,11 @@ fn map_chain_error(error: WalletChainError) -> Response {
         WalletChainError::Overloaded(detail) => {
             v1_error(Reason::Overloaded, "the node is overloaded", detail)
         }
+        WalletChainError::SpendingContextOverBudget(detail) => v1_error(
+            Reason::SpendingContextOverBudget,
+            "the spending context does not fit its wire budget",
+            detail,
+        ),
         WalletChainError::ShuttingDown(detail) => {
             v1_error(Reason::ShuttingDown, "the node is shutting down", detail)
         }
@@ -630,7 +638,14 @@ pub fn wallet_chain_router(
     let reads: Router<WalletChainState> = Router::new()
         .route("/api/v1/chain/tip", get(tip))
         .route("/api/v1/chain/snapshot", get(snapshot))
-        .route("/api/v1/chain/spending-context", get(spending_context))
+        .route(
+            "/api/v1/chain/spending-context",
+            get(spending_context)
+                .post(spending_context_for)
+                .layer(DefaultBodyLimit::max(
+                    wire::MAX_SPENDING_CONTEXT_REQUEST_BYTES,
+                )),
+        )
         .route("/api/v1/chain/boxes/{id}", get(box_lookup))
         .route("/api/v1/chain/blocks-since", get(blocks_since))
         .route("/api/v1/chain/wallet-blocks/{height}", get(block_at))
@@ -656,36 +671,121 @@ pub fn wallet_chain_router(
 
 /// The owned signing view includes private input reservations and therefore
 /// shares the chain router's operator authentication and heavy-read budget.
+/// A context over the 8 MiB budget is refused with reason
+/// `spending_context_over_budget`; the `POST` form may then list the part of
+/// the pool that concerns the caller.
 #[utoipa::path(
     get, path = "/api/v1/chain/spending-context", tag = "chain", operation_id = "wallet_spending_context",
     responses(
         (status = 200, description = "Versioned owned signing and complete mempool context, bounded to 8 MiB", body = WalletSpendingContext),
-        (status = 503, description = "Context unavailable, too large, or another response in flight", body = V1Error),
+        (status = 503, description = "Context unavailable: over the 8 MiB budget (reason spending_context_over_budget), or another spending-context request in progress (reason overloaded)", body = V1Error),
         (status = 500, description = "Chain adapter failure", body = V1Error),
     ),
     security(("ApiKeyAuth" = [])),
 )]
 pub(crate) async fn spending_context(State(state): State<WalletChainState>) -> Response {
-    let chain = match state.chain() {
-        Ok(chain) => chain.clone(),
+    let (chain, permit) = match spending_admission(&state) {
+        Ok(admitted) => admitted,
         Err(response) => return *response,
     };
-    let permit = match state.spending_admission.clone().try_acquire_owned() {
-        Ok(permit) => permit,
+    serve_spending_context(chain, permit, |chain| chain.spending_context()).await
+}
+
+/// The same context, naming what the caller tracks. When the whole pool fits
+/// the wire budget it is listed and the response matches the `GET` form.
+/// Otherwise the pool transactions that spend a named box, create a named box
+/// or an output to a named tree, or spend an output of such a transaction are
+/// listed, and `mempoolComplete` is `false`. Every transaction spending a box
+/// in `relevantBoxIds`, or a pool output to a tree in `relevantTrees`, is
+/// listed with its relevant parents in the pool, or the context is
+/// unavailable. The others, including every match of the scan fields, follow
+/// in pool priority order: connected pool transactions relevant to the
+/// request are listed as a whole group, or left out together when the group
+/// does not fit. The body is limited to 4 MiB and must arrive within 10
+/// seconds.
+#[utoipa::path(
+    post, path = "/api/v1/chain/spending-context", tag = "chain", operation_id = "wallet_spending_context_for",
+    request_body = WalletSpendingContextRequest,
+    responses(
+        (status = 200, description = "Versioned owned signing context with the whole pool, or the relevant part of a pool over the 8 MiB budget", body = WalletSpendingContext),
+        (status = 400, description = "Invalid request", body = V1Error),
+        (status = 408, description = "The request body did not arrive within 10 seconds (reason idle_timeout)", body = V1Error),
+        (status = 503, description = "Context unavailable: the pool spends of the named boxes and trees do not fit (reason spending_context_over_budget), or another spending-context request in progress (reason overloaded)", body = V1Error),
+        (status = 500, description = "Chain adapter failure", body = V1Error),
+    ),
+    security(("ApiKeyAuth" = [])),
+)]
+pub(crate) async fn spending_context_for(
+    State(state): State<WalletChainState>,
+    request: axum::extract::Request,
+) -> Response {
+    // Admission comes before the body is read, so concurrent requests do not
+    // each hold a body of up to 4 MiB while waiting to be refused. The read
+    // has a deadline, so a body that stops arriving releases the permit.
+    let (chain, permit) = match spending_admission(&state) {
+        Ok(admitted) => admitted,
+        Err(response) => return *response,
+    };
+    let read = V1Json::<wire::SpendingContextRequest>::from_request(request, &());
+    let request = match tokio::time::timeout(SPENDING_REQUEST_READ_DEADLINE, read).await {
+        Ok(Ok(V1Json(request))) => request,
+        Ok(Err(response)) => return response,
         Err(_) => {
-            return map_chain_error(WalletChainError::Overloaded(
-                "a spending context response is already in flight".into(),
-            ))
+            return v1_error(
+                Reason::IdleTimeout,
+                "the spending context request body did not arrive in time",
+                format!(
+                    "the body must arrive within {} seconds",
+                    SPENDING_REQUEST_READ_DEADLINE.as_secs()
+                ),
+            )
         }
     };
+    if let Err(error) = request.validate() {
+        return invalid_params("spending context request is invalid", error);
+    }
+    serve_spending_context(chain, permit, move |chain| {
+        chain.spending_context_for(request)
+    })
+    .await
+}
+
+/// The chain and the single spending-context permit, or the response that
+/// refuses the request.
+fn spending_admission(
+    state: &WalletChainState,
+) -> Result<(Arc<dyn WalletChain>, tokio::sync::OwnedSemaphorePermit), Box<Response>> {
+    let chain = state.chain()?.clone();
+    let permit = state
+        .spending_admission
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            Box::new(map_chain_error(WalletChainError::Overloaded(
+                "another spending-context request is in progress".into(),
+            )))
+        })?;
+    Ok((chain, permit))
+}
+
+async fn serve_spending_context<F>(
+    chain: Arc<dyn WalletChain>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    capture: F,
+) -> Response
+where
+    F: FnOnce(&dyn WalletChain) -> Result<wire::SpendingContext, WalletChainError> + Send + 'static,
+{
     // Keep admission inside the blocking work and then attached to the bytes.
     // A disconnected caller cannot release it while capture still runs, and a
     // slow receiver cannot accumulate another full-pool allocation on this node.
     match tokio::task::spawn_blocking(move || {
-        let response = chain.spending_context()?;
+        let response = capture(chain.as_ref())?;
         let mut buffer = BoundedContextBuffer(Vec::new());
         serde_json::to_writer(&mut buffer, &response).map_err(|_| {
-            WalletChainError::Overloaded("spending context exceeds its wire budget".into())
+            WalletChainError::SpendingContextOverBudget(
+                "spending context exceeds its wire budget".into(),
+            )
         })?;
         Ok::<_, WalletChainError>(AdmittedContextBytes {
             bytes: buffer.0,

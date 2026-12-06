@@ -28,6 +28,7 @@ GET /mining/rewardPublicKey mining
 PATCH /api/v1/node/config admin
 PATCH /api/v1/webhooks/{webhook_id} operator
 POST /api/v1/chain/admission wallet
+POST /api/v1/chain/spending-context wallet
 POST /api/v1/chain/transactions wallet
 POST /api/v1/mining/candidate-with-txs mining
 POST /api/v1/mining/private-transactions operator
