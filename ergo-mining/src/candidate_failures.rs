@@ -33,7 +33,7 @@
 //!   below the maximum block cost.
 //!
 //! Selection tries some remembered transactions after all other work at the
-//! next height only ([`CandidateFailures::demoted`]), so they cannot keep
+//! next height only (`CandidateFailures::demoted`), so they cannot keep
 //! ordinary work out of the first candidate on that parent:
 //!
 //! - A transaction that failed validation at the previous height.
