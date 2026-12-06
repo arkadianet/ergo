@@ -70,10 +70,11 @@ fn trim_after_fee_tx_failure(user_txs: usize, prioritized: usize, trims_done: us
     user_txs > prioritized && trims_done < MAX_FEE_TX_TRIMS
 }
 
+use crate::candidate_failures::CandidateFailures;
 use crate::candidate_proof::upcoming_transactions_proof;
 use crate::candidate_selection::{
     rent_protection, select_requested_txs_cancellable, select_user_txs_with_policy_cancellable,
-    CandidateOverlay,
+    CandidateOverlay, SelectionMemory,
 };
 use crate::coinbase::{build_fee_tx, build_pre_eip27_emission_tx};
 use crate::emission_box::lookup_emission_box_from_parent;
@@ -422,6 +423,61 @@ pub fn generate_candidate_with_transactions_cancellable<V: CandidateStateView>(
     policy: &BlockPolicy,
     policy_revision: u64,
     operator_generation: u64,
+    should_cancel: &dyn Fn() -> bool,
+) -> Result<Option<(Candidate, WorkMessage, PhaseTimings)>, MiningError> {
+    generate_candidate_with_failures_cancellable(
+        view,
+        network,
+        mode,
+        mempool,
+        prioritized,
+        miner_pk,
+        monetary,
+        reemission,
+        reemission_rules,
+        chain_config,
+        eligible_rent_boxes,
+        voting_targets,
+        voting_settings,
+        custom_extension_fields,
+        suspects_out,
+        private_transactions,
+        policy,
+        policy_revision,
+        operator_generation,
+        None,
+        should_cancel,
+    )
+}
+
+/// [`generate_candidate_with_transactions_cancellable`] with validation
+/// results kept across builds: mempool selection reads and updates
+/// `failures` (see [`crate::candidate_failures`]). The prioritized
+/// (requested) transactions are validated without it; the mempool part of the
+/// build uses it. The results count towards evicting pooled transactions, so
+/// the caller passes `None` for a build whose reward key is not this node's.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_candidate_with_failures_cancellable<V: CandidateStateView>(
+    view: &V,
+    network: ergo_chain_spec::Network,
+    mode: BuildMode,
+    mempool: &MempoolReadSnapshot,
+    prioritized: &[Transaction],
+    miner_pk: &[u8; 33],
+    monetary: &MonetarySettings,
+    reemission: Option<&ReemissionSettings>,
+    reemission_rules: Option<&ReemissionRuleInputs>,
+    chain_config: &DifficultyParams,
+    eligible_rent_boxes: &[ErgoBox],
+    voting_targets: &BTreeMap<u8, i64>,
+    voting_settings: &VotingSettings,
+    custom_extension_fields: &[([u8; 2], Vec<u8>)],
+    suspects_out: &mut Vec<Digest32>,
+    private_transactions: &[Entry],
+    policy: &BlockPolicy,
+    policy_revision: u64,
+    operator_generation: u64,
+    failures: Option<&mut CandidateFailures>,
     should_cancel: &dyn Fn() -> bool,
 ) -> Result<Option<(Candidate, WorkMessage, PhaseTimings)>, MiningError> {
     check_build_cancelled(should_cancel)?;
@@ -970,6 +1026,10 @@ pub fn generate_candidate_with_transactions_cancellable<V: CandidateStateView>(
             reemission_rules,
             private_transactions,
             selection_policy,
+            failures.map(|failures| SelectionMemory {
+                failures,
+                whole_budget: priority.total_cost == 0 && rent_cost == 0,
+            }),
             should_cancel,
         )?;
 

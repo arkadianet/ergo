@@ -14,6 +14,7 @@
 //! freshness exception; ordinary network mining requires a current applied tip.
 
 pub mod candidate;
+pub mod candidate_failures;
 pub mod candidate_proof;
 pub mod candidate_selection;
 pub mod coinbase;

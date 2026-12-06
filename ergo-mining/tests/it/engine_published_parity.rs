@@ -338,8 +338,26 @@ fn synced_store_with_inputs(
     extra_boxes: &[ErgoBox],
     interlinks_fields: impl Fn(&[u8; 32]) -> Vec<(Vec<u8>, Vec<u8>)>,
 ) -> (tempfile::TempDir, StateStore, [u8; 32]) {
+    synced_store_with_launch(
+        regime,
+        extra_boxes,
+        ergo_validation::scala_launch(),
+        interlinks_fields,
+    )
+}
+
+/// `synced_store_with_inputs` under explicit launch parameters, which stay
+/// active at the parent height (the window has no epoch boundary).
+fn synced_store_with_launch(
+    regime: &Regime,
+    extra_boxes: &[ErgoBox],
+    launch: ergo_validation::ActiveProtocolParameters,
+    interlinks_fields: impl Fn(&[u8; 32]) -> Vec<(Vec<u8>, Vec<u8>)>,
+) -> (tempfile::TempDir, StateStore, [u8; 32]) {
     let dir = tempfile::tempdir().unwrap();
-    let mut store = StateStore::open(dir.path().join("state.redb").as_path()).unwrap();
+    let mut store =
+        StateStore::open_with_launch_params(dir.path().join("state.redb").as_path(), launch)
+            .unwrap();
 
     let em_tx = parent_emission_tx(regime);
     let em_box = emission_box_from(&em_tx);
@@ -1823,8 +1841,7 @@ fn minimal_build_equals_full_build_on_quiet_chain() {
 /// Component B regression: a Minimal publish must NOT clobber the suspect slot a
 /// prior Full build recorded but the loop hasn't drained. Only a Full build runs
 /// mempool selection and owns the suspect set; a Minimal build (emission-only)
-/// has none, so `build_and_publish` must skip `record_suspects` for it — else its
-/// empty set would clear the pending Full suspects via latest-wins.
+/// records nothing, so the pending Full suspects stay in the slot.
 #[test]
 fn minimal_publish_does_not_clobber_pending_full_suspects() {
     let regime = Regime::pre_eip27();
@@ -1862,11 +1879,11 @@ fn minimal_publish_does_not_clobber_pending_full_suspects() {
     );
 }
 
-/// Component B: a Full publish OWNS the suspect slot and replaces it (latest-
-/// wins) — even with an empty mempool (no suspects), so a stale set from an
-/// earlier build is cleared rather than lingering.
+/// Component B: a Full publish merges into the undrained suspect slot, even
+/// with an empty mempool (no suspects), so an earlier build's report is kept;
+/// the loop re-checks each id against the live tip.
 #[test]
-fn full_publish_replaces_suspect_slot() {
+fn full_publish_merges_into_the_suspect_slot() {
     let regime = Regime::pre_eip27();
     let (_dir, store, tip) = synced_store(&regime);
     let handle = handle(&regime);
@@ -1876,8 +1893,9 @@ fn full_publish_replaces_suspect_slot() {
         synced: true,
     });
 
-    // A stale suspect set from an earlier build.
-    handle.record_suspects(vec![Digest32::from_bytes([0x7Au8; 32])]);
+    // An undrained suspect set from an earlier build.
+    let earlier = Digest32::from_bytes([0x7Au8; 32]);
+    handle.record_suspects(vec![earlier]);
 
     let outcome = build_and_publish(
         &store.reader_handle(),
@@ -1894,9 +1912,10 @@ fn full_publish_replaces_suspect_slot() {
         matches!(outcome, BuildOutcome::Published { .. }),
         "full build must publish, got {outcome:?}",
     );
-    assert!(
-        handle.take_suspects().is_empty(),
-        "a Full publish with an empty mempool replaces the slot, clearing stale suspects",
+    assert_eq!(
+        handle.take_suspects(),
+        vec![earlier],
+        "a Full publish merges into the slot; the loop re-checks each id against the live tip",
     );
 }
 
@@ -2893,4 +2912,318 @@ fn same_parent_rebuild_with_unchanged_content_keeps_the_served_template() {
     // the history holds one job.
     assert_eq!(sequences, [sequences[0]; 3]);
     assert_eq!(handle.inspect_history().len(), 1);
+}
+
+/// An input guarded by `sigmaProp(CONTEXT.minerPubKey == G)`, and a pooled
+/// transaction spending it with id `id`. It passes under the mempool's
+/// predicted context (generator point as miner key) and fails under a
+/// candidate with any other key.
+fn miner_key_spend(id: Digest32) -> (ErgoBox, ergo_mempool::pool::Entry) {
+    miner_key_spend_from(id, 0xCE)
+}
+
+/// [`miner_key_spend`] with an input distinct for each `seed`.
+fn miner_key_spend_from(id: Digest32, seed: u8) -> (ErgoBox, ergo_mempool::pool::Entry) {
+    use ergo_mempool::{pool::Entry, types::TxSource};
+    use ergo_ser::{
+        ergo_tree::ErgoTree,
+        opcode::{Expr, IrNode, Payload},
+        sigma_type::SigmaType,
+        sigma_value::{CollValue, SigmaValue, SECP256K1_GENERATOR},
+    };
+    let tree = ErgoTree {
+        version: 0,
+        has_size: true,
+        constant_segregation: false,
+        reserved_header_bits: 0,
+        constants: vec![],
+        body: Expr::Op(IrNode {
+            opcode: 0xD1,
+            payload: Payload::One(Box::new(Expr::Op(IrNode {
+                opcode: 0x93,
+                payload: Payload::Two(
+                    Box::new(Expr::Op(IrNode {
+                        opcode: 0xAC,
+                        payload: Payload::Zero,
+                    })),
+                    Box::new(Expr::Const {
+                        tpe: SigmaType::SColl(Box::new(SigmaType::SByte)),
+                        val: SigmaValue::Coll(CollValue::Bytes(SECP256K1_GENERATOR.to_vec())),
+                    }),
+                ),
+            }))),
+        }),
+    };
+    let input = ErgoBox {
+        candidate: ErgoBoxCandidate::new(
+            100_000_000,
+            tree.clone(),
+            0,
+            vec![],
+            AdditionalRegisters::empty(),
+        )
+        .unwrap(),
+        transaction_id: ModifierId::from_bytes([seed; 32]),
+        index: 0,
+    };
+    let tx = Transaction {
+        inputs: vec![Input {
+            box_id: input.box_id().unwrap(),
+            spending_proof: SpendingProof::new(vec![], ContextExtension::empty()).unwrap(),
+        }],
+        data_inputs: vec![],
+        output_candidates: vec![ErgoBoxCandidate::new(
+            100_000_000,
+            tree,
+            PARENT_HEIGHT + 1,
+            vec![],
+            AdditionalRegisters::empty(),
+        )
+        .unwrap()],
+    };
+    let raw = serialize_txs(std::slice::from_ref(&tx)).pop().unwrap();
+    let entry = Entry {
+        tx_id: id,
+        size_bytes: raw.len() as u32,
+        bytes: Arc::from(raw.into_boxed_slice()),
+        inputs: vec![input.box_id().unwrap()],
+        outputs: vec![],
+        parents_in_pool: vec![],
+        output_boxes: vec![].into(),
+        fee: 0,
+        weight: 0,
+        cost: 1,
+        source: TxSource::Api,
+        created_at: std::time::Instant::now(),
+        last_checked_at: std::time::Instant::now(),
+    };
+    (input, entry)
+}
+
+/// A synced store at `parent_height` holding `input`, with the handle's tip
+/// moved to it, and a Full-build intent on it that sees `entry`.
+fn parent_with_pooled(
+    handle: &MiningHandle,
+    parent_height: u32,
+    input: &ErgoBox,
+    entry: &ergo_mempool::pool::Entry,
+) -> (tempfile::TempDir, StateStore, BuildIntent) {
+    let regime = Regime {
+        parent_height,
+        ..Regime::pre_eip27()
+    };
+    let (dir, store, tip) = synced_store_with_inputs(&regime, std::slice::from_ref(input), |tip| {
+        pack_interlinks(&[ModifierId::from_bytes(*tip)])
+    });
+    handle.set_best_tip(BestTip {
+        parent_id: tip,
+        chain_seq: u64::from(parent_height),
+        synced: true,
+    });
+    let mut intent = build_intent(tip, parent_height);
+    intent.mempool = Arc::new(MempoolReadSnapshot::from_entries(vec![entry.clone()]));
+    (dir, store, intent)
+}
+
+fn publish_full(store: &StateStore, handle: &MiningHandle, intent: &BuildIntent) {
+    let outcome = build_and_publish(
+        &store.reader_handle(),
+        handle,
+        intent,
+        BuildMode::Full,
+        None,
+        || BUILT_AT_MS,
+        |_, _| Vec::new(),
+        &mut None,
+    )
+    .unwrap();
+    assert!(
+        matches!(outcome, BuildOutcome::Published { .. }),
+        "{outcome:?}"
+    );
+}
+
+/// A pooled transaction that passes under the mempool's predicted context but
+/// fails under this node's candidate context is validated once per parent:
+/// the engine keeps the result on the handle, so a later Full build on the
+/// same parent skips it and does not report it again.
+#[test]
+fn full_builds_on_one_parent_validate_a_candidate_context_failure_once() {
+    let id = Digest32::from_bytes([0xDE; 32]);
+    let (input, entry) = miner_key_spend(id);
+    let handle = handle(&Regime::pre_eip27());
+    let (_dir, store, mut intent) = parent_with_pooled(&handle, PARENT_HEIGHT, &input, &entry);
+    for (reason, expected_suspects) in [
+        (BuildReason::Startup, vec![id]),
+        (BuildReason::MempoolRefresh, vec![]),
+    ] {
+        intent.reason = reason;
+        publish_full(&store, &handle, &intent);
+        assert_eq!(handle.take_suspects(), expected_suspects, "{reason:?}");
+    }
+    assert!(
+        handle.take_candidate_evictions().is_empty(),
+        "one parent is not enough"
+    );
+}
+
+/// Full builds on consecutive parents, each failing the transaction under the
+/// candidate context, queue its eviction on the handle at the third parent.
+#[test]
+fn full_builds_on_consecutive_parents_queue_the_eviction() {
+    use ergo_mining::candidate_failures::CANDIDATE_FAILURE_EVICTION_HEIGHTS;
+    let id = Digest32::from_bytes([0xDE; 32]);
+    let (input, entry) = miner_key_spend(id);
+    let handle = handle(&Regime::pre_eip27());
+    for step in 0..CANDIDATE_FAILURE_EVICTION_HEIGHTS {
+        assert!(handle.take_candidate_evictions().is_empty(), "step {step}");
+        let (_dir, store, intent) =
+            parent_with_pooled(&handle, PARENT_HEIGHT + step, &input, &entry);
+        publish_full(&store, &handle, &intent);
+        assert_eq!(handle.take_suspects(), vec![id], "step {step}");
+    }
+    assert_eq!(handle.take_candidate_evictions(), vec![id]);
+}
+
+/// A requested build under a reward key that is not this node's leaves the
+/// kept results alone. Here the requested key is the generator point, under
+/// which the transaction passes: it must neither reset the failure count nor
+/// clear the per-parent skip of the node's own builds.
+#[test]
+fn requested_builds_under_another_key_leave_the_kept_results_alone() {
+    use ergo_mining::candidate_failures::CANDIDATE_FAILURE_EVICTION_HEIGHTS;
+    let id = Digest32::from_bytes([0xDE; 32]);
+    let (input, entry) = miner_key_spend(id);
+    let handle = handle(&Regime::pre_eip27());
+    for step in 0..CANDIDATE_FAILURE_EVICTION_HEIGHTS {
+        assert!(handle.take_candidate_evictions().is_empty(), "step {step}");
+        let (_dir, store, mut intent) =
+            parent_with_pooled(&handle, PARENT_HEIGHT + step, &input, &entry);
+        publish_full(&store, &handle, &intent);
+        assert_eq!(handle.take_suspects(), vec![id], "step {step}");
+
+        let mut foreign = intent.clone();
+        foreign.reason = BuildReason::Requested;
+        foreign.operator_owned = false;
+        foreign.miner_pk = ergo_ser::sigma_value::SECP256K1_GENERATOR;
+        let outcome = ergo_mining::engine::build_requested_and_publish_cached(
+            &store.reader_handle(),
+            &handle,
+            &foreign,
+            &[],
+            &[],
+            &|| false,
+            None,
+            &mut ergo_mining::state_view::CandidateProofCache::default(),
+            || BUILT_AT_MS,
+            |_, _| vec![],
+            &mut None,
+        )
+        .unwrap();
+        let BuildOutcome::Published { template_seq, .. } = outcome else {
+            panic!("{outcome:?}")
+        };
+        let job = handle.inspect_template(None, Some(template_seq)).unwrap();
+        assert_eq!(
+            job.template.candidate.observation.transactions.len(),
+            2,
+            "the transaction passes under the requested key: step {step}"
+        );
+        assert!(handle.take_suspects().is_empty(), "step {step}");
+
+        // The node's own refresh on the same parent still skips it.
+        intent.reason = BuildReason::MempoolRefresh;
+        publish_full(&store, &handle, &intent);
+        assert!(handle.take_suspects().is_empty(), "step {step}");
+    }
+    assert_eq!(handle.take_candidate_evictions(), vec![id]);
+}
+
+/// A Full build whose selection spends its budget for failed validations and
+/// leaves transactions for a later build bumps the handle's count by one; the
+/// node treats that like a pool change and schedules a same-parent refresh.
+/// A build whose parent is no longer the live tip when it finishes does not
+/// count, nor does one cancelled because the tip moved during selection.
+#[test]
+fn a_full_build_that_left_work_is_counted_while_its_parent_is_live() {
+    use std::cell::Cell;
+    // A maximum block cost of 200,000 holds the emission transaction, and
+    // about sixteen failing validations spend the budget for them.
+    const FAILING: u8 = 24;
+    let mut launch = ergo_validation::scala_launch();
+    launch.max_block_cost = 200_000;
+    let spends: Vec<_> = (0..FAILING)
+        .map(|n| miner_key_spend_from(Digest32::from_bytes([0xD0 ^ n; 32]), 0x40 + n))
+        .collect();
+    let inputs: Vec<_> = spends.iter().map(|(input, _)| input.clone()).collect();
+    let entries: Vec<_> = spends.into_iter().map(|(_, entry)| entry).collect();
+
+    // Each run uses a fresh handle and store, so the runs see the same
+    // sequence of cancellation checks. `move_tip_at` moves the handle's tip
+    // to another parent during that check.
+    let run = |move_tip_at: Option<usize>| {
+        let regime = Regime::pre_eip27();
+        let (_dir, store, tip) =
+            synced_store_with_launch(&regime, &inputs, launch.clone(), |tip| {
+                pack_interlinks(&[ModifierId::from_bytes(*tip)])
+            });
+        let handle = handle(&regime);
+        handle.set_best_tip(BestTip {
+            parent_id: tip,
+            chain_seq: 1,
+            synced: true,
+        });
+        let mut intent = build_intent(tip, regime.parent_height);
+        intent.reason = BuildReason::MempoolRefresh;
+        intent.mempool = Arc::new(MempoolReadSnapshot::from_entries(entries.clone()));
+        let checks = Cell::new(0usize);
+        let cancelled = || {
+            checks.set(checks.get() + 1);
+            if Some(checks.get()) == move_tip_at {
+                handle.set_best_tip(BestTip {
+                    parent_id: [0xEE; 32],
+                    chain_seq: 2,
+                    synced: true,
+                });
+            }
+            false
+        };
+        let outcome = ergo_mining::engine::build_requested_and_publish_cached(
+            &store.reader_handle(),
+            &handle,
+            &intent,
+            &[],
+            &[],
+            &cancelled,
+            None,
+            &mut ergo_mining::state_view::CandidateProofCache::default(),
+            || BUILT_AT_MS,
+            |_, _| vec![],
+            &mut None,
+        )
+        .unwrap();
+        // Once the tip has moved, a check stops before calling `cancelled`.
+        (outcome, checks.get(), handle.builds_that_left_work())
+    };
+
+    let (outcome, checks, count) = run(None);
+    assert!(
+        matches!(outcome, BuildOutcome::Published { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(count, 1, "the build left work on the live parent");
+
+    // One check runs after the note, before publishing. The tip moves at the
+    // check before it, the last one during candidate generation: generation
+    // finishes, but the parent is no longer live when the build would note
+    // the left work, and the check before publishing drops the build.
+    let (outcome, _, count) = run(Some(checks - 1));
+    assert!(matches!(outcome, BuildOutcome::DroppedStale), "{outcome:?}");
+    assert_eq!(count, 0, "a build on a stale parent does not count");
+
+    // The tip moves one check earlier: the last check during generation
+    // cancels the build.
+    let (outcome, _, count) = run(Some(checks - 2));
+    assert!(matches!(outcome, BuildOutcome::DroppedStale), "{outcome:?}");
+    assert_eq!(count, 0, "a cancelled build does not count");
 }

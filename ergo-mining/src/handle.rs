@@ -113,6 +113,11 @@ use crate::work_message::{MinerSolution, WorkMessage};
 /// templates exceed it, the oldest go first even within this count, and only
 /// the newest template is always kept.
 pub const MAX_RETAINED_TEMPLATES: usize = 16;
+
+/// Upper bound a merge keeps in the undrained suspect slot
+/// ([`MiningHandle::record_suspects`]).
+pub const MAX_PENDING_SUSPECTS: usize = 4096;
+
 /// Default age for which an ordinary template stays solvable after a newer one
 /// replaced it: two of the reference node's 60 s candidate refresh periods,
 /// so a miner still hashing on an older job does not lose a found block.
@@ -516,14 +521,25 @@ pub struct MiningHandle {
     /// shares the one immutable config.
     custom_extension_fields: Arc<Vec<crate::config::ExtensionFieldSource>>,
     /// Ids of pooled txs whose consensus re-validation failed
-    /// during the most recent published Full build (suspected tip-invalid). The
+    /// during published Full builds not yet drained (suspected tip-invalid). The
     /// off-loop build worker records them here ([`MiningHandle::record_suspects`])
     /// and the action loop drains them ([`MiningHandle::take_suspects`]) to
     /// re-validate against the live tip and evict the still-invalid ones. A
     /// SEPARATE `Mutex` (not the serve `cache` `RwLock`) so this best-effort pool
     /// hint never contends with — or couples to — the consensus serve path.
-    /// Latest-wins: each published build replaces the slot.
+    /// Each published Full build merges into the slot (bounded, no duplicates).
     suspects: Arc<Mutex<Vec<Digest32>>>,
+    /// Candidate validation results kept across builds (see
+    /// [`crate::candidate_failures`]). Locked by the build worker for the
+    /// duration of a Full build; the action loop never takes this lock.
+    candidate_failures: Arc<Mutex<crate::candidate_failures::CandidateFailures>>,
+    /// Ids that failed candidate validation at enough heights to be evicted
+    /// from the mempool. Appended after each Full build and drained by the
+    /// action loop ([`MiningHandle::take_candidate_evictions`]).
+    candidate_evictions: Arc<Mutex<Vec<Digest32>>>,
+    /// Count of Full builds that left transactions for a later build (see
+    /// [`MiningHandle::builds_that_left_work`]).
+    builds_left_work: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl MiningHandle {
@@ -579,6 +595,15 @@ impl MiningHandle {
             custom_extension_fields: Arc::new(Vec::new()),
             voting_targets: Arc::new(RwLock::new(std::collections::BTreeMap::new())),
             suspects: Arc::new(Mutex::new(Vec::new())),
+            // The mempool's default per-transaction cost limit until the node
+            // passes its configured one (`with_mempool_tx_cost_limit`).
+            candidate_failures: Arc::new(Mutex::new(
+                crate::candidate_failures::CandidateFailures::with_tx_cost_limit(
+                    ergo_mempool::MempoolConfig::default().max_tx_cost,
+                ),
+            )),
+            candidate_evictions: Arc::new(Mutex::new(Vec::new())),
+            builds_left_work: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
@@ -946,13 +971,30 @@ impl MiningHandle {
         (journal.persistent(), journal.error())
     }
 
-    /// Record the suspect ids from a just-published Full build.
-    /// Latest-wins: replaces any undrained set, since the newest build's
-    /// suspects supersede an older build's against a now-stale tip. A poisoned
+    /// Record the suspect ids from a just-published Full build, merged into
+    /// any undrained set without duplicates. A candidate-context failure is
+    /// reported only by the first build on a parent (later builds skip it
+    /// through the kept validation results), so a later build must not
+    /// replace that report. Ids from an older tip are harmless: the loop
+    /// re-validates each against the live tip. A merge stops adding at
+    /// [`MAX_PENDING_SUSPECTS`]; an empty slot takes the whole set. A poisoned
     /// lock is ignored (best-effort hint; never panic the build worker).
     pub fn record_suspects(&self, suspects: Vec<Digest32>) {
-        if let Ok(mut slot) = self.suspects.lock() {
+        let Ok(mut slot) = self.suspects.lock() else {
+            return;
+        };
+        if slot.is_empty() {
             *slot = suspects;
+            return;
+        }
+        let mut known: std::collections::HashSet<Digest32> = slot.iter().copied().collect();
+        for id in suspects {
+            if slot.len() >= MAX_PENDING_SUSPECTS {
+                break;
+            }
+            if known.insert(id) {
+                slot.push(id);
+            }
         }
     }
 
@@ -960,6 +1002,80 @@ impl MiningHandle {
     /// re-validate against the live tip. Returns empty when nothing is pending.
     pub fn take_suspects(&self) -> Vec<Digest32> {
         match self.suspects.lock() {
+            Ok(mut slot) => std::mem::take(&mut *slot),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// The candidate validation results kept across builds, for one build.
+    /// A poisoned lock (a build panicked mid-update) starts over empty: the
+    /// results are an optimisation and an eviction signal, never consensus
+    /// state.
+    pub fn candidate_failures(
+        &self,
+    ) -> std::sync::MutexGuard<'_, crate::candidate_failures::CandidateFailures> {
+        self.candidate_failures.lock().unwrap_or_else(|poisoned| {
+            let mut guard = poisoned.into_inner();
+            guard.reset();
+            self.candidate_failures.clear_poison();
+            guard
+        })
+    }
+
+    /// Use the mempool's configured per-transaction cost limit
+    /// (`MempoolConfig::max_tx_cost`) for the kept validation results: a
+    /// transaction whose candidate validation stops at a remaining cost of at
+    /// least this limit, although its admission cost fit, counts towards
+    /// eviction (see [`crate::candidate_failures`]). Defaults to the mempool's
+    /// default limit. Builder-style, like [`Self::with_rent_config`].
+    pub fn with_mempool_tx_cost_limit(self, max_tx_cost: u64) -> Self {
+        *self.candidate_failures() =
+            crate::candidate_failures::CandidateFailures::with_tx_cost_limit(max_tx_cost);
+        self
+    }
+
+    /// Queue ids for mempool eviction after they failed candidate validation
+    /// at [`crate::candidate_failures::CANDIDATE_FAILURE_EVICTION_HEIGHTS`]
+    /// heights. Unlike suspects these accumulate until drained; the queue is
+    /// bounded and ignores duplicates.
+    pub fn queue_candidate_evictions(&self, ids: Vec<Digest32>) {
+        if ids.is_empty() {
+            return;
+        }
+        if let Ok(mut slot) = self.candidate_evictions.lock() {
+            for id in ids {
+                if slot.len() >= crate::candidate_failures::MAX_REMEMBERED_TRANSACTIONS {
+                    break;
+                }
+                if !slot.contains(&id) {
+                    slot.push(id);
+                }
+            }
+        }
+    }
+
+    /// A Full build on the live parent left transactions for a later build
+    /// (its budget for failed validations was spent). Bumps
+    /// [`Self::builds_that_left_work`].
+    pub fn note_build_left_work(&self) {
+        self.builds_left_work
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// How many Full builds on their live parent left transactions for a later
+    /// build. The action loop treats a change like a mempool change and
+    /// schedules a same-parent refresh under the usual debounce; each refresh
+    /// skips the results remembered so far, so it reaches further down the
+    /// order.
+    pub fn builds_that_left_work(&self) -> u64 {
+        self.builds_left_work
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Drain the ids queued by [`Self::queue_candidate_evictions`] for the
+    /// action loop to evict from the mempool.
+    pub fn take_candidate_evictions(&self) -> Vec<Digest32> {
+        match self.candidate_evictions.lock() {
             Ok(mut slot) => std::mem::take(&mut *slot),
             Err(_) => Vec::new(),
         }
@@ -1817,6 +1933,70 @@ mod tests {
             ergo_crypto::difficulty::DifficultyParams::mainnet(),
             ergo_validation::VotingSettings::mainnet(),
         )
+    }
+
+    // ----- candidate validation results -----
+
+    #[test]
+    fn candidate_evictions_accumulate_without_duplicates_until_taken() {
+        let handle = base_handle();
+        let id = |byte| Digest32::from_bytes([byte; 32]);
+        handle.queue_candidate_evictions(vec![id(1), id(2)]);
+        // A clone shares the queue, as the build worker and action loop do.
+        handle.clone().queue_candidate_evictions(vec![id(2), id(3)]);
+        assert_eq!(handle.take_candidate_evictions(), vec![id(1), id(2), id(3)]);
+        assert!(handle.take_candidate_evictions().is_empty());
+    }
+
+    #[test]
+    fn full_build_suspects_merge_until_drained() {
+        let handle = base_handle();
+        let id = |byte| Digest32::from_bytes([byte; 32]);
+        handle.record_suspects(vec![id(1), id(2)]);
+        // A later build that reports nothing new keeps the earlier report.
+        handle.record_suspects(Vec::new());
+        handle.record_suspects(vec![id(2), id(3)]);
+        assert_eq!(handle.take_suspects(), vec![id(1), id(2), id(3)]);
+        assert!(handle.take_suspects().is_empty());
+
+        // A merge stops at the bound.
+        handle.record_suspects(vec![id(1)]);
+        let many: Vec<_> = (0..MAX_PENDING_SUSPECTS as u32 + 10)
+            .map(|n| {
+                let mut bytes = [0xFFu8; 32];
+                bytes[..4].copy_from_slice(&n.to_be_bytes());
+                Digest32::from_bytes(bytes)
+            })
+            .collect();
+        handle.record_suspects(many);
+        assert_eq!(handle.take_suspects().len(), MAX_PENDING_SUSPECTS);
+    }
+
+    #[test]
+    fn builds_that_left_work_are_counted_across_clones() {
+        let handle = base_handle();
+        assert_eq!(handle.builds_that_left_work(), 0);
+        handle.clone().note_build_left_work();
+        handle.note_build_left_work();
+        assert_eq!(handle.builds_that_left_work(), 2);
+    }
+
+    #[test]
+    fn a_poisoned_candidate_memory_starts_over_with_the_configured_limit() {
+        assert_eq!(
+            base_handle().candidate_failures().tx_cost_limit(),
+            Some(ergo_mempool::MempoolConfig::default().max_tx_cost)
+        );
+        let handle = base_handle().with_mempool_tx_cost_limit(1_234);
+        let shared = handle.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = shared.candidate_failures();
+            panic!("build worker panicked while holding the memory");
+        })
+        .join();
+        let mut memory = handle.candidate_failures();
+        assert!(memory.take_evictions().is_empty());
+        assert_eq!(memory.tx_cost_limit(), Some(1_234));
     }
 
     /// Build a handle carrying one `value_file`-sourced field under `0xAE00`.

@@ -39,7 +39,11 @@ ergo-crypto, ergo-validation, ergo-state, ergo-mempool
   tx ids to `MiningHandle` on Full-mode publishes.
 - `src/handle.rs` — `MiningHandle`: bounded template-ring cache, tip CAS,
   serve/verify, longpoll notify, reward-key resolution, voting-targets slot,
-  suspect-id slot (`record_suspects` / `take_suspects`).
+  suspect-id slot (`record_suspects` merges / `take_suspects`), candidate
+  validation memory (`candidate_failures`, given the mempool's `max_tx_cost`
+  by `with_mempool_tx_cost_limit`), eviction queue
+  (`queue_candidate_evictions` / `take_candidate_evictions`) and the count of
+  builds that left work for later (`builds_that_left_work`).
 - `src/config.rs` — `MiningConfig` (parsed `[mining]` TOML) + `validate`.
 - `src/error.rs` — `MiningError` taxonomy.
 - `src/state_view.rs` — `CandidateStateView` trait; impls for `StateStore`
@@ -56,7 +60,19 @@ ergo-crypto, ergo-validation, ergo-state, ergo-mempool
   (`SigmaAnd(GE(Height, creationHeight+720), proveDlog(pk))`).
 - `src/candidate_selection.rs` — `CandidateOverlay` (in-block UTXO overlay) +
   `Selected` (selection outcome: checked txs, fee/cost/size totals, suspect
-  ids) + `select_user_txs` (greedy priority-order mempool selection).
+  ids, work spent on validations that ended without including their
+  transaction) + `select_user_txs` (greedy priority-order mempool selection,
+  each validation limited to the remaining block cost; failed validations and
+  stops the admission cost did not predict share one block cost per
+  selection, stops it predicted have another) + `SelectionMemory` (the kept
+  results one selection uses).
+- `src/candidate_failures.rs` — `CandidateFailures`: results kept across
+  builds (per-parent skips; failures, stops the admission cost did not
+  predict and oversized stops tried last at the next height; eviction after
+  `CANDIDATE_FAILURE_EVICTION_HEIGHTS` failing heights, also counting stops the
+  admission cost did not predict when they come at a remaining cost of at least
+  the mempool's `max_tx_cost`; whether the latest selection left work for a later
+  build).
 - `src/tx_selection.rs` — pure budget-tracking selection half
   (`select_by_budget`, `DEFAULT_COST_SAFETY_GAP`).
 - `src/extension_builder.rs` — candidate Extension fields: packed NIPoPoW

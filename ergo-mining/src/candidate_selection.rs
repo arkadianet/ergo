@@ -26,7 +26,41 @@
 //!   validated with its OWN fresh `CostAccumulator` (because `add` commits
 //!   before checking the limit, a shared accumulator would be polluted by
 //!   a rejected tx), and the per-tx `total_block_cost()` is folded into a
-//!   running total compared against the budget.
+//!   running total compared against the budget. The accumulator's limit is
+//!   the block cost the candidate can still accept (never more than the
+//!   maximum block cost), so an evaluation that cannot fit stops there. A
+//!   stop at that limit is a fit decision (`cost_budget`), not a consensus
+//!   failure. Exceeding the full maximum block cost is a consensus failure,
+//!   but only a selection whose cost budget is at least the maximum block
+//!   cost can reach it: a candidate's budget is the maximum block cost less a
+//!   safety gap and the pinned transactions, so in candidates every cost-limit
+//!   hit is a stop.
+//! - Mempool selection can keep [`CandidateFailures`] across builds. A
+//!   transaction that failed validation, or was stopped by the remaining cost,
+//!   is not validated again on the same parent and context while that result
+//!   still holds. At the next height some remembered transactions are tried
+//!   after all other work, and repeated failures queue an eviction; see
+//!   [`crate::candidate_failures`], which also says which stops count.
+//! - Validations that end without including their transaction are bounded by
+//!   two budgets of one maximum block cost per selection, each validation
+//!   charged at least the minimum transaction cost:
+//!   - Consensus failures and stops the admission cost did not predict (it fit
+//!     what remained) share the failed-work budget. Once it is spent,
+//!     transactions that would need script validation are left for later
+//!     builds (`failed_work_budget`), and the memory notes it so the engine
+//!     asks for another build on the same parent. Remembered results let each
+//!     later build reach further down the order, and remembered failures and
+//!     stops the admission cost did not predict come after ordinary work at
+//!     the next height, so the budget goes first to transactions not yet known
+//!     to fail. Transactions that keep failing are evicted after a few
+//!     heights, which ends the delay they cause.
+//!   - Stops the admission cost predicted (it exceeded what remained) have a
+//!     budget of their own, so a congested pool does not spend the failed-work
+//!     budget on transactions that were never expected to fit, and a smaller
+//!     transaction later in the order can still fill the candidate. Once it is
+//!     spent, transactions whose admission cost exceeds the remaining cost are
+//!     left out as `cost_budget` without validation; those whose admission
+//!     cost fits are still validated.
 
 use std::collections::{HashMap, HashSet};
 
@@ -40,9 +74,10 @@ use ergo_ser::transaction::{read_transaction, transaction_id, write_transaction,
 use ergo_validation::{
     validate_transaction_parsed, CheckedTransaction, CostAccumulator, JitCost, ProtocolParams,
     ReemissionRuleInputs, TransactionContext, TxValidationCtx, TxValidationRules, UtxoView,
-    INTERPRETER_INIT_COST,
+    ValidationError, INTERPRETER_INIT_COST,
 };
 
+use crate::candidate_failures::{CandidateFailures, CostStop, Remembered};
 use crate::error::{check_build_cancelled, MiningError};
 use crate::inspection::ExcludedTransaction;
 use crate::policy::BlockPolicy;
@@ -161,6 +196,17 @@ impl<'a> CandidateOverlay<'a> {
     }
 }
 
+/// Validation results kept across builds, as one mempool selection uses them.
+pub struct SelectionMemory<'a> {
+    /// Read and updated with this selection's results.
+    pub failures: &'a mut CandidateFailures,
+    /// The selection's cost budget is the whole user budget: no storage-rent
+    /// claim or prioritized transactions took a share. Only then does a stop
+    /// in an otherwise empty candidate show that the transaction needs more
+    /// than any candidate at this height can give.
+    pub whole_budget: bool,
+}
+
 /// Outcome of mempool selection.
 #[derive(Debug, Default)]
 pub struct Selected {
@@ -187,6 +233,12 @@ pub struct Selected {
     pub excluded: Vec<ExcludedTransaction>,
     /// Required IDs, including their available in-block ancestors.
     pub required: HashSet<Digest32>,
+    /// Block cost charged for consensus failures and stops the admission cost
+    /// did not predict, bounded by one maximum block cost plus one validation.
+    pub failed_work: u64,
+    /// Block cost charged for stops the admission cost predicted, bounded by
+    /// one maximum block cost plus one validation.
+    pub predicted_stop_work: u64,
 }
 
 impl Selected {
@@ -279,6 +331,7 @@ pub fn select_requested_txs_cancellable(
         SelectionPlan {
             ordered: entries.iter().collect(),
             required: HashSet::new(),
+            private_lane: HashSet::new(),
             excluded: HashSet::new(),
             unmet: Vec::new(),
         },
@@ -288,6 +341,7 @@ pub fn select_requested_txs_cancellable(
         cost_budget,
         size_budget,
         reemission_rules,
+        None,
         should_cancel,
     )?;
     if atomic && selected.checked.len() != transactions.len() {
@@ -366,6 +420,7 @@ pub fn select_user_txs_cancellable(
         reemission_rules,
         &[],
         &BlockPolicy::default(),
+        None,
         should_cancel,
     )
 }
@@ -375,6 +430,9 @@ pub fn select_user_txs_cancellable(
 /// frozen-context consensus validation. Requirements never bypass a limit,
 /// and an unmet requirement never withholds the candidate: it is recorded in
 /// [`Selected::excluded`] with a `required_` reason instead.
+///
+/// `memory`, when given, is read and updated with this selection's results
+/// (see [`crate::candidate_failures`]).
 #[allow(clippy::too_many_arguments)]
 pub fn select_user_txs_with_policy_cancellable(
     overlay: &mut CandidateOverlay,
@@ -387,6 +445,7 @@ pub fn select_user_txs_with_policy_cancellable(
     reemission_rules: Option<&ReemissionRuleInputs>,
     private_transactions: &[Entry],
     policy: &BlockPolicy,
+    memory: Option<SelectionMemory<'_>>,
     should_cancel: &dyn Fn() -> bool,
 ) -> Result<Selected, MiningError> {
     policy.validate()?;
@@ -409,6 +468,7 @@ pub fn select_user_txs_with_policy_cancellable(
         cost_budget,
         size_budget,
         reemission_rules,
+        memory,
         should_cancel,
     )
 }
@@ -423,14 +483,22 @@ fn select_ordered_entries_cancellable(
     cost_budget: u64,
     size_budget: u64,
     reemission_rules: Option<&ReemissionRuleInputs>,
+    memory: Option<SelectionMemory<'_>>,
     should_cancel: &dyn Fn() -> bool,
 ) -> Result<Selected, MiningError> {
+    let (mut failures, whole_budget) = match memory {
+        Some(memory) => (Some(memory.failures), memory.whole_budget),
+        None => (None, false),
+    };
     let mut sel = Selected {
         required: plan.required,
         excluded: plan.unmet,
         ..Default::default()
     };
     check_build_cancelled(should_cancel)?;
+    if let Some(memory) = failures.as_deref_mut() {
+        memory.begin(ctx);
+    }
     if cost_budget == 0 || size_budget == 0 {
         let reason = if cost_budget == 0 {
             "cost_budget"
@@ -465,7 +533,29 @@ fn select_ordered_entries_cancellable(
         .flat_map(|e| e.outputs.iter().copied())
         .collect();
 
-    for entry in plan.ordered {
+    // Transactions a remembered result puts after all other work (see
+    // `CandidateFailures::demoted`) go last; requirements and the private lane
+    // keep their place ahead of public work. A demoted parent's children then
+    // fail to resolve in this pass, which costs no validation. The partition
+    // is stable and runs only while such results are remembered.
+    let mut ordered = plan.ordered;
+    if let Some(memory) = failures.as_deref() {
+        if memory.has_demoted() {
+            let (front, back): (Vec<_>, Vec<_>) = ordered.into_iter().partition(|e| {
+                sel.required.contains(&e.tx_id)
+                    || plan.private_lane.contains(&e.tx_id)
+                    || !memory.demoted(&e.tx_id)
+            });
+            ordered = front;
+            ordered.extend(back);
+        }
+    }
+    // Budgets for validations that end without including their transaction
+    // (see the module docs).
+    let failed_work_budget = params.max_block_cost;
+    let predicted_stop_budget = params.max_block_cost;
+
+    for entry in ordered {
         check_build_cancelled(should_cancel)?;
         let remaining_cost = cost_budget.saturating_sub(sel.total_cost);
         if remaining_cost < minimum_tx_cost {
@@ -476,6 +566,26 @@ fn select_ordered_entries_cancellable(
         if sel.total_size.saturating_add(u64::from(entry.size_bytes)) > size_budget {
             sel.exclude(entry.tx_id, "size_budget");
             continue;
+        }
+
+        // A result remembered for this parent and context still holds: the
+        // transaction failed validation, or needs more cost than remains.
+        if let Some(remembered) = failures
+            .as_deref()
+            .filter(|memory| !memory.current_is_empty())
+            .and_then(|memory| memory.remembered(&entry.tx_id))
+        {
+            match remembered {
+                Remembered::Failed => {
+                    sel.exclude(entry.tx_id, "consensus_validation_failed");
+                    continue;
+                }
+                Remembered::NeedsMoreThan(cost) if remaining_cost <= cost => {
+                    sel.exclude(entry.tx_id, "cost_budget");
+                    continue;
+                }
+                Remembered::NeedsMoreThan(_) => {}
+            }
         }
 
         // Conflict / double-spend: cheap precheck on the precomputed input
@@ -550,10 +660,43 @@ fn select_ordered_entries_cancellable(
         };
         check_build_cancelled(should_cancel)?;
 
+        // The admission cost exceeds what remains, so a stop is predicted.
+        // Once the budget for such stops is spent, leave the transaction out
+        // without validating it: a later build would find the same remaining
+        // cost, so no build is asked for.
+        let predicted_stop = entry.cost > remaining_cost;
+        if predicted_stop && sel.predicted_stop_work >= predicted_stop_budget {
+            sel.exclude(entry.tx_id, "cost_budget");
+            continue;
+        }
+        // The budget for failed validations is spent: leave script validation
+        // of the rest of the order to later builds. The cheap checks above
+        // still report their reasons and suspects.
+        if sel.failed_work >= failed_work_budget {
+            if let Some(memory) = failures.as_deref_mut() {
+                memory.note_left_work();
+            }
+            sel.exclude(entry.tx_id, "failed_work_budget");
+            continue;
+        }
+
         // Revalidate against the candidate's frozen context with a FRESH
-        // accumulator (a shared one would be polluted by a rejected tx).
-        let mut cost = CostAccumulator::new(block_cap);
-        let checked = {
+        // accumulator (a shared one would be polluted by a rejected tx),
+        // limited to the cost the candidate can still accept.
+        let limit_cost = remaining_cost.min(params.max_block_cost);
+        let limit = if limit_cost == params.max_block_cost {
+            block_cap
+        } else {
+            // The largest JIT total whose block cost (JIT / 10) still fits.
+            JitCost::try_from_jit(limit_cost.saturating_mul(10).saturating_add(9)).map_err(|e| {
+                MiningError::IdComputation {
+                    op: "select_tx_cost_limit",
+                    reason: format!("{e:?}"),
+                }
+            })?
+        };
+        let mut cost = CostAccumulator::new(limit);
+        let validated = {
             let mut cx = TxValidationCtx {
                 ctx,
                 params,
@@ -565,32 +708,69 @@ fn select_ordered_entries_cancellable(
             };
             #[cfg(test)]
             tests::VALIDATION_CALLS.with(|calls| calls.set(calls.get() + 1));
-            match validate_transaction_parsed(
+            validate_transaction_parsed(
                 tx,
                 &entry.bytes,
                 resolved_inputs,
                 resolved_data_inputs,
                 false,
                 &mut cx,
-            ) {
-                Ok(c) => c,
-                Err(_) => {
-                    // Consensus re-validation failed against the candidate's
-                    // tip+1 context: this tx is (likely) invalid at the new tip.
-                    // Flag it as a suspect so the node re-validates it live and
-                    // evicts it if still invalid — instead of it lingering until
-                    // the next full recheck pass. (Only this skip class is
-                    // collected; see `Selected::suspects`.)
-                    sel.suspects.push(entry.tx_id);
-                    sel.exclude(entry.tx_id, "consensus_validation_failed");
+            )
+        };
+        let checked = match validated {
+            Ok(checked) => {
+                if let Some(memory) = failures.as_deref_mut() {
+                    memory.record_pass(&entry.tx_id);
+                }
+                checked
+            }
+            Err(error) => {
+                let spent = cost.total_block_cost().min(limit_cost).max(minimum_tx_cost);
+                if limit_cost < params.max_block_cost && stopped_by_cost_limit(&error, &cost, limit)
+                {
+                    // It needs more than the candidate can still accept: a fit
+                    // decision, never a consensus-invalid suspect. Each kind
+                    // of stop is charged to its own budget; the memory decides
+                    // what the stop means on later builds and parents.
+                    let stop = if !predicted_stop {
+                        sel.failed_work = sel.failed_work.saturating_add(spent);
+                        CostStop::Unpredicted
+                    } else {
+                        sel.predicted_stop_work = sel.predicted_stop_work.saturating_add(spent);
+                        if sel.total_cost == 0 && whole_budget {
+                            CostStop::Oversize
+                        } else {
+                            CostStop::Predicted
+                        }
+                    };
+                    if let Some(memory) = failures.as_deref_mut() {
+                        memory.record_cost_stop(entry.tx_id, remaining_cost, stop);
+                    }
+                    sel.exclude(entry.tx_id, "cost_budget");
                     continue;
                 }
+                sel.failed_work = sel.failed_work.saturating_add(spent);
+                // Consensus re-validation failed against the candidate's
+                // tip+1 context: this tx is (likely) invalid at the new tip.
+                // Flag it as a suspect so the node re-validates it live and
+                // evicts it if still invalid — instead of it lingering until
+                // the next full recheck pass. (Only this skip class is
+                // collected; see `Selected::suspects`.) The memory skips it
+                // for the rest of this parent and counts the failure.
+                sel.suspects.push(entry.tx_id);
+                sel.exclude(entry.tx_id, "consensus_validation_failed");
+                if let Some(memory) = failures.as_deref_mut() {
+                    memory.record_failure(entry.tx_id);
+                }
+                continue;
             }
         };
         check_build_cancelled(should_cancel)?;
 
         // Validation used a fresh accumulator and has not touched the overlay.
         // A budget skip is a fit decision, never a consensus-invalid suspect.
+        // The accumulator's limit already keeps a passing transaction within
+        // the remaining cost; this check stays as the explicit fit rule.
         let tx_cost = cost.total_block_cost();
         if sel.total_cost.saturating_add(tx_cost) > cost_budget {
             sel.exclude(entry.tx_id, "cost_budget");
@@ -610,6 +790,8 @@ fn select_ordered_entries_cancellable(
 struct SelectionPlan<'a> {
     ordered: Vec<&'a Entry>,
     required: HashSet<Digest32>,
+    /// Private transactions and the pooled ancestors planned with them.
+    private_lane: HashSet<Digest32>,
     excluded: HashSet<Digest32>,
     /// Requirements no selection could satisfy: absent from both pools, or
     /// depending on an excluded transaction.
@@ -682,6 +864,7 @@ fn selection_plan<'a>(
     let mut plan = SelectionPlan {
         ordered: Vec::with_capacity(graph.entries.len()),
         required: HashSet::new(),
+        private_lane: HashSet::new(),
         excluded: HashSet::new(),
         unmet: Vec::new(),
     };
@@ -710,13 +893,17 @@ fn selection_plan<'a>(
             }
         }
     }
-    for seed in private.iter().chain(snapshot.iter()) {
+    for (index, seed) in private.iter().chain(snapshot.iter()).enumerate() {
         // Ordinary walks skip missing and excluded transactions; they never fail.
         let walk = graph
             .ancestry(seed.tx_id, false, &done)?
             .unwrap_or_default();
+        let private_seed = index < private.len();
         for entry in walk {
             done.insert(entry.tx_id);
+            if private_seed {
+                plan.private_lane.insert(entry.tx_id);
+            }
             plan.ordered.push(entry);
         }
     }
@@ -800,6 +987,14 @@ impl<'a> PoolGraph<'a> {
         }
         Ok(Ok(walk))
     }
+}
+
+/// Whether a failed validation stopped because `cost` reached `limit`. The
+/// init and storage-rent charges report [`ValidationError::CostExceeded`]; a
+/// limit reached inside a script is reported as a script error, so the
+/// accumulator's highest checked total is what identifies it.
+fn stopped_by_cost_limit(error: &ValidationError, cost: &CostAccumulator, limit: JitCost) -> bool {
+    matches!(error, ValidationError::CostExceeded { .. }) || cost.checked_peak() > limit
 }
 
 fn parse_tx(bytes: &[u8], activated_script_version: u8) -> Result<Transaction, MiningError> {
@@ -2158,6 +2353,7 @@ mod tests {
             None,
             std::slice::from_ref(&private),
             &BlockPolicy::default(),
+            None,
             &|| false,
         )
         .unwrap();
@@ -2211,6 +2407,7 @@ mod tests {
             None,
             &[],
             &policy,
+            None,
             &|| false,
         )
         .unwrap();
@@ -2233,6 +2430,7 @@ mod tests {
             None,
             &[],
             &policy,
+            None,
             &|| false,
         )
         .unwrap();
@@ -2257,6 +2455,7 @@ mod tests {
             None,
             &[],
             &excluded_parent,
+            None,
             &|| false,
         )
         .unwrap();
@@ -2298,6 +2497,7 @@ mod tests {
                 None,
                 &[],
                 &policy,
+                None,
                 &|| false,
             )
             .unwrap();
@@ -2367,5 +2567,914 @@ mod tests {
         assert_eq!(protection.required_size, 300);
         assert!(protection.inputs.contains(&output(0x51)));
         assert!(!protection.inputs.contains(&output(0x53)));
+    }
+
+    // ----- candidate-context failures kept across builds -----
+
+    /// `sigmaProp(CONTEXT.minerPubKey == G)`: true under the mempool's
+    /// predicted context, which uses the generator point as miner key, and
+    /// false under a candidate with any other key.
+    fn miner_key_box(seed: u8) -> ErgoBox {
+        let mut b = box_at(1_000_000_000, HEIGHT, seed);
+        let mut tree = trivial_tree();
+        let miner_key_is_generator = Expr::Op(IrNode {
+            opcode: 0x93,
+            payload: Payload::Two(
+                Box::new(Expr::Op(IrNode {
+                    opcode: 0xAC,
+                    payload: Payload::Zero,
+                })),
+                Box::new(Expr::Const {
+                    tpe: SigmaType::SColl(Box::new(SigmaType::SByte)),
+                    val: SigmaValue::Coll(ergo_ser::sigma_value::CollValue::Bytes(
+                        ergo_ser::sigma_value::SECP256K1_GENERATOR.to_vec(),
+                    )),
+                }),
+            ),
+        });
+        tree.body = Expr::Op(IrNode {
+            opcode: 0xD1,
+            payload: Payload::One(Box::new(miner_key_is_generator)),
+        });
+        b.candidate = ErgoBoxCandidate::new(
+            1_000_000_000,
+            tree,
+            HEIGHT,
+            vec![],
+            AdditionalRegisters::empty(),
+        )
+        .unwrap();
+        b
+    }
+
+    /// The mempool's predicted next-block context.
+    fn mempool_ctx() -> TransactionContext {
+        let mut context = ctx();
+        context.miner_pubkey = ergo_ser::sigma_value::SECP256K1_GENERATOR;
+        context.pre_header_votes = ergo_ser::pre_header::PreHeaderVotes::Empty;
+        context
+    }
+
+    /// A candidate context on parent `parent` at `height`.
+    fn candidate_ctx(height: u32, parent: u8, timestamp: u64) -> TransactionContext {
+        let mut context = ctx();
+        context.height = height;
+        context.pre_header_parent_id = [parent; 32];
+        context.pre_header_timestamp = timestamp;
+        context
+    }
+
+    fn select_remembering(
+        memory: &mut CandidateFailures,
+        utxo: &MapUtxo,
+        snapshot: &MempoolReadSnapshot,
+        context: &TransactionContext,
+        params: &ProtocolParams,
+        cost_budget: u64,
+    ) -> Selected {
+        select_with_memory(memory, true, utxo, snapshot, context, params, cost_budget)
+    }
+
+    fn select_with_memory(
+        failures: &mut CandidateFailures,
+        whole_budget: bool,
+        utxo: &MapUtxo,
+        snapshot: &MempoolReadSnapshot,
+        context: &TransactionContext,
+        params: &ProtocolParams,
+        cost_budget: u64,
+    ) -> Selected {
+        select_user_txs_with_policy_cancellable(
+            &mut CandidateOverlay::new(utxo),
+            snapshot,
+            context,
+            params,
+            &[],
+            cost_budget,
+            u64::MAX,
+            None,
+            &[],
+            &BlockPolicy::default(),
+            Some(SelectionMemory {
+                failures,
+                whole_budget,
+            }),
+            &|| false,
+        )
+        .unwrap()
+    }
+
+    fn validations(run: impl FnOnce() -> Selected) -> (Selected, usize) {
+        VALIDATION_CALLS.with(|calls| calls.set(0));
+        let selected = run();
+        (selected, VALIDATION_CALLS.with(|calls| calls.get()))
+    }
+
+    /// `count` admitted miner-key transactions followed by one ordinary one.
+    fn failing_then_valid(count: u8) -> (MapUtxo, Vec<Entry>, Entry) {
+        let failing_boxes: Vec<_> = (1..=count).map(miner_key_box).collect();
+        let valid_box = box_at(1_000_000_000, HEIGHT, 0xF0);
+        let mut boxes = failing_boxes.clone();
+        boxes.push(valid_box.clone());
+        let utxo = MapUtxo::new(&boxes);
+        // Each passes admission under the mempool's predicted context.
+        let failing = failing_boxes
+            .iter()
+            .map(|b| admitted_entry(&spend_tx(b, 1_000_000_000, HEIGHT), &utxo, &mempool_ctx()))
+            .collect();
+        let valid = admitted_entry(
+            &spend_tx(&valid_box, 1_000_000_000, HEIGHT),
+            &utxo,
+            &mempool_ctx(),
+        );
+        (utxo, failing, valid)
+    }
+
+    #[test]
+    fn a_candidate_context_failure_is_not_validated_again_on_the_same_parent() {
+        let (utxo, failing, valid) = failing_then_valid(1);
+        let failing = failing[0].clone();
+        let snapshot = MempoolReadSnapshot::from_entries(vec![failing.clone(), valid.clone()]);
+        let params = ProtocolParams::mainnet_default();
+        let mut memory = CandidateFailures::default();
+
+        let (first, calls) = validations(|| {
+            select_remembering(
+                &mut memory,
+                &utxo,
+                &snapshot,
+                &candidate_ctx(HEIGHT, 1, 10),
+                &params,
+                u64::MAX,
+            )
+        });
+        assert_eq!(calls, 2);
+        assert_eq!(first.suspects, vec![failing.tx_id]);
+        assert_eq!(first.checked.len(), 1);
+
+        // A later build on the same parent, a moment later.
+        let (second, calls) = validations(|| {
+            select_remembering(
+                &mut memory,
+                &utxo,
+                &snapshot,
+                &candidate_ctx(HEIGHT, 1, 20),
+                &params,
+                u64::MAX,
+            )
+        });
+        assert_eq!(calls, 1, "only the ordinary transaction is validated again");
+        assert!(second.suspects.is_empty(), "reported once per parent");
+        assert_eq!(
+            reasons(&second, failing.tx_id),
+            ["consensus_validation_failed"]
+        );
+        assert_eq!(second.checked.len(), 1);
+        assert_eq!(second.checked[0].0.tx_id(), valid.tx_id.as_bytes());
+
+        // Another miner key on the same parent is a different context.
+        let mut other_key = candidate_ctx(HEIGHT, 1, 30);
+        other_key.miner_pubkey = [3u8; 33];
+        let (_, calls) = validations(|| {
+            select_remembering(&mut memory, &utxo, &snapshot, &other_key, &params, u64::MAX)
+        });
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn failures_at_enough_heights_queue_one_eviction_and_valid_work_continues() {
+        use crate::candidate_failures::CANDIDATE_FAILURE_EVICTION_HEIGHTS;
+        let (utxo, failing, valid) = failing_then_valid(1);
+        let failing = failing[0].clone();
+        let snapshot = MempoolReadSnapshot::from_entries(vec![failing.clone(), valid.clone()]);
+        let params = ProtocolParams::mainnet_default();
+        let mut memory = CandidateFailures::default();
+        for step in 0..CANDIDATE_FAILURE_EVICTION_HEIGHTS {
+            assert!(memory.take_evictions().is_empty(), "step {step}");
+            for timestamp in [10, 20] {
+                let selected = select_remembering(
+                    &mut memory,
+                    &utxo,
+                    &snapshot,
+                    &candidate_ctx(HEIGHT + step, step as u8 + 1, timestamp),
+                    &params,
+                    u64::MAX,
+                );
+                assert_eq!(
+                    selected.checked.len(),
+                    1,
+                    "the ordinary transaction is selected"
+                );
+                assert_eq!(
+                    reasons(&selected, failing.tx_id),
+                    ["consensus_validation_failed"]
+                );
+            }
+        }
+        assert_eq!(memory.take_evictions(), vec![failing.tx_id]);
+    }
+
+    #[test]
+    fn a_failure_is_evicted_even_when_every_candidate_is_full() {
+        use crate::candidate_failures::CANDIDATE_FAILURE_EVICTION_HEIGHTS;
+        let (utxo, failing, valid) = failing_then_valid(1);
+        let failing = failing[0].clone();
+        let params = ProtocolParams::mainnet_default();
+        let minimum = INTERPRETER_INIT_COST + params.input_cost + params.output_cost;
+        // The ordinary transaction fills the candidate, leaving less than any
+        // transaction needs once it is in.
+        let valid_cost = select_user_txs(
+            &mut CandidateOverlay::new(&utxo),
+            &MempoolReadSnapshot::from_entries(vec![valid.clone()]),
+            &candidate_ctx(HEIGHT, 1, 10),
+            &params,
+            &[],
+            u64::MAX,
+            u64::MAX,
+            None,
+        )
+        .unwrap()
+        .total_cost;
+        let budget = valid_cost + minimum - 1;
+        let snapshot = MempoolReadSnapshot::from_entries(vec![failing.clone(), valid.clone()]);
+        let mut memory = CandidateFailures::default();
+        // Usual place: validated and failing. Next height: tried last, so the
+        // full candidate never reaches it. It is validated every other height
+        // and reaches the eviction count after 2 * K - 1 heights.
+        let heights = 2 * CANDIDATE_FAILURE_EVICTION_HEIGHTS - 1;
+        for step in 0..heights {
+            assert!(memory.take_evictions().is_empty(), "step {step}");
+            let (selected, calls) = validations(|| {
+                select_remembering(
+                    &mut memory,
+                    &utxo,
+                    &snapshot,
+                    &candidate_ctx(HEIGHT + step, step as u8 + 1, 10),
+                    &params,
+                    budget,
+                )
+            });
+            assert_eq!(selected.checked.len(), 1, "step {step}");
+            assert_eq!(selected.checked[0].0.tx_id(), valid.tx_id.as_bytes());
+            let (expected_calls, expected_reason) = if step % 2 == 0 {
+                (2, "consensus_validation_failed")
+            } else {
+                (1, "cost_budget")
+            };
+            assert_eq!(calls, expected_calls, "step {step}");
+            assert_eq!(
+                reasons(&selected, failing.tx_id),
+                [expected_reason],
+                "step {step}"
+            );
+        }
+        assert_eq!(memory.take_evictions(), vec![failing.tx_id]);
+    }
+
+    #[test]
+    fn unavailable_inputs_and_budget_exclusions_do_not_count_towards_eviction() {
+        let (utxo, failing, _) = failing_then_valid(1);
+        let failing = failing[0].clone();
+        // The input is gone: nothing validates it.
+        let missing = MapUtxo::new(&[]);
+        let snapshot = MempoolReadSnapshot::from_entries(vec![failing.clone()]);
+        let params = ProtocolParams::mainnet_default();
+        let mut memory = CandidateFailures::default();
+        for step in 0..10 {
+            let context = candidate_ctx(HEIGHT + step, step as u8 + 1, 10);
+            select_remembering(
+                &mut memory,
+                &missing,
+                &snapshot,
+                &context,
+                &params,
+                u64::MAX,
+            );
+            // Too little cost left to try it.
+            select_remembering(&mut memory, &utxo, &snapshot, &context, &params, 1);
+        }
+        assert!(memory.take_evictions().is_empty());
+    }
+
+    #[test]
+    fn failed_validations_share_one_block_cost_and_known_failures_go_last() {
+        let (utxo, failing, valid) = failing_then_valid(8);
+        let mut entries = failing.clone();
+        entries.push(valid.clone());
+        let snapshot = MempoolReadSnapshot::from_entries(entries);
+        let params = ProtocolParams {
+            max_block_cost: 50_000,
+            ..ProtocolParams::mainnet_default()
+        };
+        let minimum = INTERPRETER_INIT_COST + params.input_cost + params.output_cost;
+        let mut memory = CandidateFailures::default();
+
+        // First build: the budget stops validation after five failures; the
+        // rest, including the ordinary transaction, wait for a later build.
+        let (first, calls) = validations(|| {
+            select_remembering(
+                &mut memory,
+                &utxo,
+                &snapshot,
+                &candidate_ctx(HEIGHT, 1, 10),
+                &params,
+                u64::MAX,
+            )
+        });
+        assert_eq!(calls, 5);
+        assert_eq!(first.suspects.len(), 5);
+        assert!(first.checked.is_empty());
+        assert!(first.failed_work >= params.max_block_cost);
+        assert!(first.failed_work < params.max_block_cost + 2 * minimum);
+        assert_eq!(reasons(&first, valid.tx_id), ["failed_work_budget"]);
+        for deferred in &failing[5..] {
+            assert_eq!(reasons(&first, deferred.tx_id), ["failed_work_budget"]);
+        }
+        assert!(memory.take_left_work(), "the engine asks for another build");
+
+        // Next build on the same parent skips the five known failures and
+        // reaches the ordinary transaction.
+        let (second, calls) = validations(|| {
+            select_remembering(
+                &mut memory,
+                &utxo,
+                &snapshot,
+                &candidate_ctx(HEIGHT, 1, 20),
+                &params,
+                u64::MAX,
+            )
+        });
+        assert_eq!(calls, 4);
+        assert_eq!(second.checked.len(), 1);
+        assert_eq!(second.checked[0].0.tx_id(), valid.tx_id.as_bytes());
+        assert!(!memory.take_left_work());
+
+        // On the next parent the earlier failures are tried after it, so the
+        // ordinary transaction is in the first build.
+        let (third, calls) = validations(|| {
+            select_remembering(
+                &mut memory,
+                &utxo,
+                &snapshot,
+                &candidate_ctx(HEIGHT + 1, 2, 30),
+                &params,
+                u64::MAX,
+            )
+        });
+        assert_eq!(calls, 6);
+        assert_eq!(third.checked.len(), 1);
+        assert_eq!(third.checked[0].0.tx_id(), valid.tx_id.as_bytes());
+        assert!(third.failed_work < params.max_block_cost + 2 * minimum);
+    }
+
+    #[test]
+    fn a_stop_at_the_remaining_cost_is_a_budget_exclusion_not_a_suspect() {
+        let b = context_cost_box(HEIGHT + 1);
+        let utxo = MapUtxo::new(std::slice::from_ref(&b));
+        let tx = spend_tx(&b, 1_000_000_000, HEIGHT);
+        let e = admitted_entry(&tx, &utxo, &ctx());
+        let cost = e.cost;
+        let snapshot = MempoolReadSnapshot::from_entries(vec![e.clone()]);
+
+        // Well within the maximum block cost, but not within what is left:
+        // the evaluation stops at the remaining cost instead of running to
+        // completion and failing the fit check afterwards.
+        let mainnet = ProtocolParams::mainnet_default();
+        assert!(cost < mainnet.max_block_cost);
+        let remaining = cost - 1;
+        let (selected, calls) = validations(|| {
+            select_remembering(
+                &mut CandidateFailures::default(),
+                &utxo,
+                &snapshot,
+                &ctx(),
+                &mainnet,
+                remaining,
+            )
+        });
+        assert_eq!(calls, 1);
+        assert!(selected.checked.is_empty());
+        assert!(selected.suspects.is_empty());
+        assert_eq!(reasons(&selected, e.tx_id), ["cost_budget"]);
+        assert_eq!(
+            selected.failed_work, 0,
+            "the admission cost predicted the stop: its own budget"
+        );
+        assert_eq!(selected.predicted_stop_work, remaining);
+
+        // The same stop when the admission cost said it fits: charged to the
+        // failed-work budget, at most the remaining cost, so the evaluation
+        // stopped there.
+        let mut unpredicted = e.clone();
+        unpredicted.cost = 1;
+        let selected = select_remembering(
+            &mut CandidateFailures::default(),
+            &utxo,
+            &MempoolReadSnapshot::from_entries(vec![unpredicted]),
+            &ctx(),
+            &mainnet,
+            remaining,
+        );
+        assert!(selected.suspects.is_empty());
+        assert_eq!(reasons(&selected, e.tx_id), ["cost_budget"]);
+        assert!(
+            selected.failed_work > 0 && selected.failed_work <= remaining,
+            "stopped and charged at most the remaining cost: {}",
+            selected.failed_work
+        );
+        assert_eq!(selected.predicted_stop_work, 0);
+
+        // More than the maximum block cost, with even less left in the candidate.
+        let params = ProtocolParams {
+            max_block_cost: cost - 1,
+            ..ProtocolParams::mainnet_default()
+        };
+        let mut memory = CandidateFailures::default();
+        let (selected, calls) = validations(|| {
+            select_remembering(&mut memory, &utxo, &snapshot, &ctx(), &params, cost - 2)
+        });
+        assert_eq!(calls, 1);
+        assert!(selected.checked.is_empty());
+        assert!(
+            selected.suspects.is_empty(),
+            "a fit decision is not a suspect"
+        );
+        assert_eq!(reasons(&selected, e.tx_id), ["cost_budget"]);
+        assert_eq!(selected.failed_work, 0, "predicted by the admission cost");
+
+        // While no more cost remains, later builds on the parent skip it.
+        let (again, calls) = validations(|| {
+            select_remembering(&mut memory, &utxo, &snapshot, &ctx(), &params, cost - 2)
+        });
+        assert_eq!(calls, 0);
+        assert_eq!(reasons(&again, e.tx_id), ["cost_budget"]);
+        assert!(memory.take_evictions().is_empty());
+
+        // Given the whole maximum block cost, exceeding it is a failure.
+        let unbounded = select_user_txs(
+            &mut CandidateOverlay::new(&utxo),
+            &snapshot,
+            &ctx(),
+            &params,
+            &[],
+            u64::MAX,
+            u64::MAX,
+            None,
+        )
+        .unwrap();
+        assert_eq!(unbounded.suspects, vec![e.tx_id]);
+        assert_eq!(
+            reasons(&unbounded, e.tx_id),
+            ["consensus_validation_failed"]
+        );
+    }
+
+    fn height_expr() -> Expr {
+        Expr::Op(IrNode {
+            opcode: 0xA3,
+            payload: Payload::Zero,
+        })
+    }
+
+    fn binary_expr(opcode: u8, left: Expr, right: Expr) -> Expr {
+        Expr::Op(IrNode {
+            opcode,
+            payload: Payload::Two(Box::new(left), Box::new(right)),
+        })
+    }
+
+    /// `HEIGHT == HEIGHT && ...` with `terms` comparisons: true, at a cost
+    /// that grows with `terms`.
+    fn slow_true(terms: usize) -> Expr {
+        let comparison = || binary_expr(0x93, height_expr(), height_expr());
+        (1..terms).fold(comparison(), |slow, _| {
+            binary_expr(0xED, comparison(), slow)
+        })
+    }
+
+    /// `CONTEXT.minerPubKey == G`
+    fn miner_key_is_generator() -> Expr {
+        binary_expr(
+            0x93,
+            Expr::Op(IrNode {
+                opcode: 0xAC,
+                payload: Payload::Zero,
+            }),
+            Expr::Const {
+                tpe: SigmaType::SColl(Box::new(SigmaType::SByte)),
+                val: SigmaValue::Coll(ergo_ser::sigma_value::CollValue::Bytes(
+                    ergo_ser::sigma_value::SECP256K1_GENERATOR.to_vec(),
+                )),
+            },
+        )
+    }
+
+    /// A box guarded by `sigmaProp(condition)`, distinct for each `seed`.
+    fn script_box(seed: u16, condition: Expr) -> ErgoBox {
+        let mut tree = trivial_tree();
+        tree.body = Expr::Op(IrNode {
+            opcode: 0xD1,
+            payload: Payload::One(Box::new(condition)),
+        });
+        let mut transaction_id = [0xA5u8; 32];
+        transaction_id[..2].copy_from_slice(&seed.to_be_bytes());
+        ErgoBox {
+            candidate: ErgoBoxCandidate::new(
+                1_000_000_000,
+                tree,
+                HEIGHT,
+                vec![],
+                AdditionalRegisters::empty(),
+            )
+            .unwrap(),
+            transaction_id: ModifierId::from_bytes(transaction_id),
+            index: 0,
+        }
+    }
+
+    fn spend_admitted(b: &ErgoBox, utxo: &MapUtxo) -> Entry {
+        admitted_entry(&spend_tx(b, 1_000_000_000, HEIGHT), utxo, &mempool_ctx())
+    }
+
+    fn selected_ids(selected: &Selected) -> Vec<Digest32> {
+        selected
+            .checked
+            .iter()
+            .map(|(checked, _)| Digest32::from_bytes(*checked.tx_id()))
+            .collect()
+    }
+
+    /// A small valid transaction S, then T1 and T2, cheap under the mempool's
+    /// predicted context (the generator point as miner key) but over the
+    /// remaining cost under the candidate context, then an ordinary V. Both
+    /// stops are charged to the failed-work budget, which V then finds spent,
+    /// so the build notes that it left work and one refresh on the same parent
+    /// reaches V. These are stops the admission cost did not predict, so at the
+    /// next height T1 and T2 go after other work and V is in the first build;
+    /// the candidate is then full before T1 and T2, so the height after puts
+    /// them back in their usual place and needs one refresh again.
+    #[test]
+    fn unpredicted_cost_stops_go_after_other_work_at_the_next_height() {
+        let s_box = script_box(1, binary_expr(0x93, height_expr(), height_expr()));
+        let t_boxes: Vec<_> = (2..=3)
+            .map(|seed| {
+                script_box(
+                    seed,
+                    binary_expr(0xEC, miner_key_is_generator(), slow_true(64)),
+                )
+            })
+            .collect();
+        let v_box = script_box(4, binary_expr(0x93, height_expr(), height_expr()));
+        let mut boxes = vec![s_box.clone(), v_box.clone()];
+        boxes.extend(t_boxes.iter().cloned());
+        let utxo = MapUtxo::new(&boxes);
+        let s = spend_admitted(&s_box, &utxo);
+        let t: Vec<_> = t_boxes.iter().map(|b| spend_admitted(b, &utxo)).collect();
+        let v = spend_admitted(&v_box, &utxo);
+        let snapshot = MempoolReadSnapshot::from_entries(vec![
+            s.clone(),
+            t[0].clone(),
+            t[1].clone(),
+            v.clone(),
+        ]);
+
+        // What remains after S is exactly T's admission cost: admission says
+        // each T fits, and V fits too.
+        let remaining = t[0].cost;
+        assert!(v.cost <= remaining);
+        // Two stops at the remaining cost spend the failed-work budget.
+        let params = ProtocolParams {
+            max_block_cost: remaining + 1,
+            ..ProtocolParams::mainnet_default()
+        };
+        let budget = s.cost + remaining;
+        let mut memory = CandidateFailures::default();
+        for step in 0..3 {
+            let context = |timestamp| candidate_ctx(HEIGHT + step, step as u8 + 1, timestamp);
+            let (first, calls) = validations(|| {
+                select_remembering(&mut memory, &utxo, &snapshot, &context(10), &params, budget)
+            });
+            assert!(first.suspects.is_empty(), "step {step}");
+            if step % 2 == 1 {
+                // T1 and T2 go last; the candidate is full before them.
+                assert_eq!(calls, 2, "step {step}");
+                assert_eq!(selected_ids(&first), vec![s.tx_id, v.tx_id], "step {step}");
+                assert!(!memory.take_left_work(), "step {step}");
+                continue;
+            }
+            // Usual place: the stops spend the budget before V.
+            assert_eq!(calls, 3, "step {step}");
+            assert_eq!(selected_ids(&first), vec![s.tx_id], "step {step}");
+            for stopped in &t {
+                assert_eq!(reasons(&first, stopped.tx_id), ["cost_budget"]);
+            }
+            assert_eq!(reasons(&first, v.tx_id), ["failed_work_budget"]);
+            assert!(memory.take_left_work(), "step {step}");
+
+            // The refresh skips the remembered stops and reaches V.
+            let (refresh, calls) = validations(|| {
+                select_remembering(&mut memory, &utxo, &snapshot, &context(20), &params, budget)
+            });
+            assert_eq!(calls, 2, "step {step}");
+            assert_eq!(
+                selected_ids(&refresh),
+                vec![s.tx_id, v.tx_id],
+                "step {step}"
+            );
+            for stopped in &t {
+                assert_eq!(reasons(&refresh, stopped.tx_id), ["cost_budget"]);
+            }
+            assert!(!memory.take_left_work(), "step {step}");
+        }
+        assert!(
+            memory.take_evictions().is_empty(),
+            "stops below the mempool's cost limit are never evicted"
+        );
+    }
+
+    /// A congested pool: the candidate is nearly full, many valid
+    /// transactions after it need more than remains (their admission cost
+    /// says so), and a small transaction at the end fits. Those stops do not
+    /// spend the failed-work budget. They have a budget of their own; once it
+    /// is spent the rest are left out without validation, while the small
+    /// transaction, whose admission cost fits, is still validated and
+    /// selected.
+    #[test]
+    fn predicted_cost_stops_have_their_own_budget() {
+        const LARGE: u16 = 40;
+        let filler_box = script_box(0, binary_expr(0x93, height_expr(), height_expr()));
+        let large_boxes: Vec<_> = (1..=LARGE)
+            .map(|seed| script_box(seed, slow_true(64)))
+            .collect();
+        let small_box = script_box(LARGE + 1, binary_expr(0x93, height_expr(), height_expr()));
+        let mut boxes = vec![filler_box.clone(), small_box.clone()];
+        boxes.extend(large_boxes.iter().cloned());
+        let utxo = MapUtxo::new(&boxes);
+        let filler = spend_admitted(&filler_box, &utxo);
+        let large: Vec<_> = large_boxes
+            .iter()
+            .map(|b| spend_admitted(b, &utxo))
+            .collect();
+        let small = spend_admitted(&small_box, &utxo);
+        let mut entries = vec![filler.clone()];
+        entries.extend(large.iter().cloned());
+        entries.push(small.clone());
+        let snapshot = MempoolReadSnapshot::from_entries(entries);
+
+        let remaining = small.cost;
+        assert!(large.iter().all(|e| e.cost > remaining));
+        // Each stop ends at the remaining cost, so ten of them spend the
+        // budget for predicted stops.
+        let stops = 10;
+        let params = ProtocolParams {
+            max_block_cost: stops * remaining,
+            ..ProtocolParams::mainnet_default()
+        };
+        let mut memory = CandidateFailures::default();
+        let (selected, calls) = validations(|| {
+            select_remembering(
+                &mut memory,
+                &utxo,
+                &snapshot,
+                &candidate_ctx(HEIGHT, 1, 10),
+                &params,
+                filler.cost + remaining,
+            )
+        });
+        assert_eq!(calls, 2 + stops as usize, "filler, small and the budget");
+        assert_eq!(selected_ids(&selected), vec![filler.tx_id, small.tx_id]);
+        assert_eq!(selected.failed_work, 0);
+        assert_eq!(selected.predicted_stop_work, params.max_block_cost);
+        for stopped in &large {
+            assert_eq!(reasons(&selected, stopped.tx_id), ["cost_budget"]);
+        }
+        assert!(selected.suspects.is_empty());
+        assert!(
+            !memory.take_left_work(),
+            "a later build would find the same remaining cost"
+        );
+    }
+
+    /// Production budgets: the candidate's cost budget is below the maximum
+    /// block cost, so every cost-limit hit is a stop. T is cheap under the
+    /// mempool's predicted context but needs more than any candidate under
+    /// the candidate context. Its stops are not predicted by its admission
+    /// cost and come at a remaining cost above the mempool's per-transaction
+    /// cost limit, so they count towards eviction without making it a
+    /// suspect; V is selected at every height.
+    #[test]
+    fn a_transaction_over_the_tx_cost_limit_in_candidates_is_evicted() {
+        use crate::candidate_failures::CANDIDATE_FAILURE_EVICTION_HEIGHTS;
+        fn balanced_true(depth: u32) -> Expr {
+            if depth == 0 {
+                binary_expr(0x93, height_expr(), height_expr())
+            } else {
+                binary_expr(0xED, balanced_true(depth - 1), balanced_true(depth - 1))
+            }
+        }
+        let t_box = script_box(
+            1,
+            binary_expr(0xEC, miner_key_is_generator(), balanced_true(12)),
+        );
+        let v_box = script_box(2, binary_expr(0x93, height_expr(), height_expr()));
+        let utxo = MapUtxo::new(&[t_box.clone(), v_box.clone()]);
+        let t = spend_admitted(&t_box, &utxo);
+        let v = spend_admitted(&v_box, &utxo);
+        let candidate_cost = select_user_txs(
+            &mut CandidateOverlay::new(&utxo),
+            &MempoolReadSnapshot::from_entries(vec![t.clone()]),
+            &candidate_ctx(HEIGHT, 1, 10),
+            &ProtocolParams::mainnet_default(),
+            &[],
+            u64::MAX,
+            u64::MAX,
+            None,
+        )
+        .unwrap()
+        .total_cost;
+
+        // Mainnet's shape: no candidate can hold T, the cost budget keeps a
+        // sixteenth of the maximum block cost back, and the mempool's limit
+        // is 49/80 of the maximum block cost (4.9M of 8.0M).
+        let params = ProtocolParams {
+            max_block_cost: candidate_cost - 1,
+            ..ProtocolParams::mainnet_default()
+        };
+        let cost_budget = params.max_block_cost - params.max_block_cost / 16;
+        let tx_cost_limit = params.max_block_cost * 49 / 80;
+        assert!(t.cost <= tx_cost_limit, "the mempool admitted T");
+        assert!(
+            cost_budget - v.cost >= tx_cost_limit,
+            "T still reaches the limit after V"
+        );
+        let snapshot = MempoolReadSnapshot::from_entries(vec![t.clone(), v.clone()]);
+        let mut memory = CandidateFailures::with_tx_cost_limit(tx_cost_limit);
+        for step in 0..CANDIDATE_FAILURE_EVICTION_HEIGHTS {
+            assert!(memory.take_evictions().is_empty(), "step {step}");
+            let selected = select_remembering(
+                &mut memory,
+                &utxo,
+                &snapshot,
+                &candidate_ctx(HEIGHT + step, step as u8 + 1, 10),
+                &params,
+                cost_budget,
+            );
+            assert_eq!(selected_ids(&selected), vec![v.tx_id], "step {step}");
+            assert_eq!(reasons(&selected, t.tx_id), ["cost_budget"], "step {step}");
+            assert!(selected.suspects.is_empty(), "not invalid at the tip");
+        }
+        assert_eq!(memory.take_evictions(), vec![t.tx_id]);
+
+        // Without a known limit the same stops never count.
+        let mut memory = CandidateFailures::default();
+        for step in 0..2 * CANDIDATE_FAILURE_EVICTION_HEIGHTS {
+            select_remembering(
+                &mut memory,
+                &utxo,
+                &snapshot,
+                &candidate_ctx(HEIGHT + step, step as u8 + 1, 10),
+                &params,
+                cost_budget,
+            );
+        }
+        assert!(memory.take_evictions().is_empty());
+    }
+
+    /// A private transaction, and a pooled ancestor planned with it, keep
+    /// their place ahead of public work when a remembered failure would put
+    /// them last, as requirements do.
+    #[test]
+    fn the_private_lane_keeps_its_place_when_demoted() {
+        let select = |memory: &mut CandidateFailures,
+                      utxo: &MapUtxo,
+                      public: Vec<Entry>,
+                      private: &[Entry]| {
+            select_user_txs_with_policy_cancellable(
+                &mut CandidateOverlay::new(utxo),
+                &MempoolReadSnapshot::from_entries(public),
+                &candidate_ctx(HEIGHT + 1, 2, 10),
+                &ProtocolParams::mainnet_default(),
+                &[],
+                u64::MAX,
+                u64::MAX,
+                None,
+                private,
+                &BlockPolicy::default(),
+                Some(SelectionMemory {
+                    failures: memory,
+                    whole_budget: true,
+                }),
+                &|| false,
+            )
+            .unwrap()
+        };
+        let failed_at_previous_height = |ids: &[Digest32]| {
+            let mut memory = CandidateFailures::default();
+            memory.begin(&candidate_ctx(HEIGHT, 1, 10));
+            for id in ids {
+                memory.record_failure(*id);
+            }
+            memory
+        };
+
+        // A private transaction and a public one with a higher fee spend the
+        // same box.
+        let input = box_at(1_000_000_000, HEIGHT, 0x11);
+        let utxo = MapUtxo::new(std::slice::from_ref(&input));
+        let private = spend_tx(&input, 1_000_000_000, HEIGHT);
+        let mut public = private.clone();
+        public.output_candidates[0].creation_height = HEIGHT - 1;
+        let private = policy_entry(&private, 0);
+        let public = policy_entry(&public, 1_000_000);
+        let mut memory = failed_at_previous_height(&[private.tx_id]);
+        let selected = select(
+            &mut memory,
+            &utxo,
+            vec![public.clone()],
+            std::slice::from_ref(&private),
+        );
+        assert_eq!(selected_ids(&selected), vec![private.tx_id]);
+        assert_eq!(reasons(&selected, public.tx_id), ["input_conflict"]);
+
+        // A private transaction spending the output of a pooled parent.
+        let input = box_at(1_000_000_000, HEIGHT, 0x12);
+        let utxo = MapUtxo::new(std::slice::from_ref(&input));
+        let parent_tx = spend_tx(&input, 1_000_000_000, HEIGHT);
+        let parent = policy_entry(&parent_tx, 0);
+        let parent_output = ErgoBox {
+            candidate: parent_tx.output_candidates[0].clone(),
+            transaction_id: ModifierId::from_bytes(*parent.tx_id.as_bytes()),
+            index: 0,
+        };
+        let child = policy_entry(&spend_tx(&parent_output, 1_000_000_000, HEIGHT), 0);
+        let mut memory = failed_at_previous_height(&[parent.tx_id]);
+        let selected = select(
+            &mut memory,
+            &utxo,
+            vec![parent.clone()],
+            std::slice::from_ref(&child),
+        );
+        assert_eq!(selected_ids(&selected), vec![parent.tx_id, child.tx_id]);
+    }
+
+    /// A transaction that does not fit an otherwise empty candidate goes after
+    /// other work at the next height only when the selection had the whole
+    /// user budget. When storage rent or prioritized transactions took a
+    /// share, it may fit the next candidate in its usual place.
+    #[test]
+    fn an_oversize_stop_goes_last_only_with_the_whole_user_budget() {
+        let large_box = script_box(1, slow_true(64));
+        let utxo = MapUtxo::new(std::slice::from_ref(&large_box));
+        let large = spend_admitted(&large_box, &utxo);
+        let snapshot = MempoolReadSnapshot::from_entries(vec![large.clone()]);
+        let params = ProtocolParams::mainnet_default();
+        for whole_budget in [false, true] {
+            let mut memory = CandidateFailures::default();
+            let selected = select_with_memory(
+                &mut memory,
+                whole_budget,
+                &utxo,
+                &snapshot,
+                &candidate_ctx(HEIGHT, 1, 10),
+                &params,
+                large.cost - 1,
+            );
+            assert_eq!(reasons(&selected, large.tx_id), ["cost_budget"]);
+            assert!(selected.suspects.is_empty());
+            assert_eq!(selected.failed_work, 0, "the admission cost predicted it");
+            assert!(selected.predicted_stop_work > 0);
+            memory.begin(&candidate_ctx(HEIGHT + 1, 2, 10));
+            assert_eq!(memory.demoted(&large.tx_id), whole_budget);
+        }
+    }
+
+    /// Once the failed-work budget is spent, only script validation is left
+    /// for later builds: a transaction whose input nothing can supply is still
+    /// reported as a suspect with its own reason.
+    #[test]
+    fn a_spent_failed_work_budget_still_reports_unavailable_inputs() {
+        let (utxo, failing, valid) = failing_then_valid(8);
+        let missing = box_at(1_000_000_000, HEIGHT, 0xEE);
+        let orphan = wire_entry(&spend_tx(&missing, 1_000_000_000, HEIGHT), 0, 0xEF);
+        let mut entries = failing;
+        entries.push(orphan.clone());
+        entries.push(valid.clone());
+        let snapshot = MempoolReadSnapshot::from_entries(entries);
+        let params = ProtocolParams {
+            max_block_cost: 50_000,
+            ..ProtocolParams::mainnet_default()
+        };
+        let selected = select_remembering(
+            &mut CandidateFailures::default(),
+            &utxo,
+            &snapshot,
+            &candidate_ctx(HEIGHT, 1, 10),
+            &params,
+            u64::MAX,
+        );
+        assert!(selected.failed_work >= params.max_block_cost);
+        assert_eq!(reasons(&selected, valid.tx_id), ["failed_work_budget"]);
+        assert_eq!(reasons(&selected, orphan.tx_id), ["input_unavailable"]);
+        assert!(selected.suspects.contains(&orphan.tx_id));
     }
 }
