@@ -142,6 +142,7 @@ impl InProcessChainClient {
             min_relay_fee_nano_erg,
             max_tx_size_bytes,
             private_queue,
+            encodings: Default::default(),
         });
         self
     }
@@ -629,6 +630,9 @@ fn map_service_error(error: ChainClientError) -> WalletChainError {
             WalletChainError::Failure(error.to_string())
         }
         ChainClientError::Overloaded(detail) => WalletChainError::Overloaded(detail),
+        ChainClientError::SpendingContextOverBudget(detail) => {
+            WalletChainError::SpendingContextOverBudget(detail)
+        }
         ChainClientError::ShuttingDown(detail) => WalletChainError::ShuttingDown(detail),
         ChainClientError::Timeout(detail) => WalletChainError::Timeout(detail),
         ChainClientError::StaleTip { expected, actual } => {
@@ -888,6 +892,14 @@ impl WalletChain for WalletChainAdapter {
     fn spending_context(&self) -> Result<wire::SpendingContext, WalletChainError> {
         self.client.spending_context().map_err(map_service_error)
     }
+    fn spending_context_for(
+        &self,
+        request: wire::SpendingContextRequest,
+    ) -> Result<wire::SpendingContext, WalletChainError> {
+        self.client
+            .spending_context_for(&request)
+            .map_err(map_service_error)
+    }
     fn tip(&self) -> Result<wire::ChainTip, WalletChainError> {
         wire_tip(self.client.committed_tip().map_err(map_service_error)?)
     }
@@ -1040,7 +1052,13 @@ impl ChainClient for InProcessChainClient {
         })
     }
     fn spending_context(&self) -> Result<wire::SpendingContext, ChainClientError> {
-        spending_context::capture(self)
+        spending_context::capture(self, None)
+    }
+    fn spending_context_for(
+        &self,
+        request: &wire::SpendingContextRequest,
+    ) -> Result<wire::SpendingContext, ChainClientError> {
+        spending_context::capture(self, Some(request))
     }
     fn committed_tip(&self) -> Result<CommittedTip, ChainClientError> {
         self.tip_from_state()

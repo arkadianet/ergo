@@ -180,6 +180,43 @@ impl ScanningPredicate {
     }
 }
 
+impl ScanningPredicate {
+    /// The ErgoTree bytes this rule names exactly: the `Coll[Byte]` values of
+    /// its `equals` predicates on `R1` (the box's script), anywhere in the
+    /// rule. A box the rule matches through another predicate, such as a token
+    /// test under an `or`, need not carry one of them.
+    pub fn exact_trees(&self) -> Vec<Vec<u8>> {
+        let mut trees = Vec::new();
+        self.collect_exact_trees(&mut trees);
+        trees
+    }
+
+    fn collect_exact_trees(&self, trees: &mut Vec<Vec<u8>>) {
+        match self {
+            ScanningPredicate::Equals {
+                register: ScanRegister::R1,
+                value,
+            } => {
+                if let Some((SigmaType::SColl(elem), SigmaValue::Coll(CollValue::Bytes(bytes)))) =
+                    parse_constant(value)
+                {
+                    if *elem == SigmaType::SByte {
+                        trees.push(bytes);
+                    }
+                }
+            }
+            ScanningPredicate::And { args } | ScanningPredicate::Or { args } => {
+                for arg in args {
+                    arg.collect_exact_trees(trees);
+                }
+            }
+            ScanningPredicate::Equals { .. }
+            | ScanningPredicate::Contains { .. }
+            | ScanningPredicate::ContainsAsset { .. } => {}
+        }
+    }
+}
+
 /// Mirror of Scala `EqualsScanningPredicate.filter`.
 ///
 /// Scala does NOT compare arbitrary evaluated values — it matches on the
@@ -539,6 +576,52 @@ mod tests {
             value: coll_byte_const(&[0xFE, 0xFF, 0xFE, 0xFF]),
         }
         .matches(&b));
+    }
+
+    #[test]
+    fn exact_trees_are_the_r1_byte_values_of_equals_predicates() {
+        let tree = box_with(vec![], AdditionalRegisters::empty())
+            .candidate
+            .ergo_tree_bytes()
+            .to_vec();
+        let rule = ScanningPredicate::Or {
+            args: vec![
+                ScanningPredicate::Equals {
+                    register: ScanRegister::R1,
+                    value: coll_byte_const(&tree),
+                },
+                ScanningPredicate::And {
+                    args: vec![
+                        ScanningPredicate::ContainsAsset {
+                            asset_id: [0x11; 32],
+                        },
+                        ScanningPredicate::Equals {
+                            register: ScanRegister::R1,
+                            value: coll_byte_const(&[0x10, 0x01]),
+                        },
+                    ],
+                },
+                // Not exact trees: another register, a slice, a non-byte value.
+                ScanningPredicate::Equals {
+                    register: ScanRegister::R4,
+                    value: coll_byte_const(&[0x20]),
+                },
+                ScanningPredicate::Contains {
+                    register: ScanRegister::R1,
+                    value: coll_byte_const(&tree[1..3]),
+                },
+                ScanningPredicate::Equals {
+                    register: ScanRegister::R1,
+                    value: const_bytes(&SigmaType::SInt, &SigmaValue::Int(1)),
+                },
+            ],
+        };
+        assert_eq!(rule.exact_trees(), vec![tree, vec![0x10, 0x01]]);
+        assert!(ScanningPredicate::ContainsAsset {
+            asset_id: [0x11; 32]
+        }
+        .exact_trees()
+        .is_empty());
     }
 
     #[test]

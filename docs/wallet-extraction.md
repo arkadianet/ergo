@@ -119,8 +119,55 @@ adopted validation settings, complete protocol and re-emission parameters,
 relay limits and pruning/history availability, a coherent immutable mempool
 publication, and private-queue reservations with their revision. Responses are
 bounded and validated before entering the engine; failures cannot become an
-empty pool or default consensus settings. UTXO lookups and admission retain the
-committed-tip guard. Node admission remains responsible for current conflicts;
+empty pool or default consensus settings.
+
+The node lists each pool transaction in its own encoding. The received
+encoding may differ from it while the transaction id, signed bytes and box ids
+are the same, and the daemon derives pool inputs, outputs and ids from the
+parsed transactions. The daemon asks with `GET /api/v1/chain/spending-context`,
+which lists the whole pool, or answers HTTP 503 with the reason
+`spending_context_over_budget` when the context is over the 8 MiB response
+budget. The daemon reads that reason for at most two seconds. Only on that
+reason does it read its hints from the store and ask with `POST` on the same
+path (at most 4 MiB of JSON, which must arrive within 10 seconds or the node
+answers HTTP 408 `idle_timeout`):
+
+- `relevantBoxIds`: the wallet's unspent box ids, confirmed or immature;
+- `relevantTrees`: the pay-to-public-key trees of its tracked keys, which its
+  unconfirmed outputs pay to;
+- `relevantScanBoxIds`: the unspent boxes tracked by scans and watch-only
+  accounts;
+- `relevantScanTrees`: the trees of exact-tree scan rules.
+
+The first two must fit, or the daemon does not ask; scan entries are added
+while they fit. A pool that fits the budget is listed whole, as with `GET`. A
+larger pool is listed as the transactions that spend a named box, create a
+named box or an output to a named tree, or spend an output of such a
+transaction, and the response carries `mempoolComplete: false`. Pool spends of
+the wallet's own boxes (confirmed, immature, and its unconfirmed outputs) are
+always listed, with their relevant parents in the pool; when they do not all
+fit, the context is unavailable, as it was before. Other pool outputs to its
+keys and scan matches follow in pool priority order, a child once its parents
+are decided (an always-listed parent counts as listed). Connected pool
+transactions relevant to the request are listed as a whole group: every
+unlisted relevant pool transaction connected to it through spent outputs, in
+either direction. When the group does not fit, they are left out together. Unrelated pool
+outputs are not listed, and a named input or signing input that is not found
+then says the pool listing is incomplete. The field is omitted from a
+complete context, so an older daemon reads it unchanged. A balance read with
+`includeUnconfirmed=true` marks its `unconfirmed` delta
+`mempoolComplete: false` while the daemon holds such a listing, since pool
+payments to the wallet may then be missing from `incomingNanoErg`; the field
+is omitted otherwise. The compat `GET /wallet/balances/withUnconfirmed` has
+no such field, so while the listing is partial it answers HTTP 503
+`node_unavailable` (`node signing context unavailable`), as it did for an
+over-budget context before partial listings. When the `POST` fails, the
+`GET` answer stands; the `POST` is not sent again for an hour after a `404` or
+`405`, or for five minutes after a `413` or a connection that fails or closes
+before the answer arrives (a timeout waiting for the answer, or a failure while
+reading its body, does not count), and a daemon restart clears both. UTXO
+lookups and admission retain the committed-tip guard. Node
+admission remains responsible for current conflicts;
 a context does not reserve inputs against concurrent external transactions.
 The preheader's provenance is explicit: a deterministic next-block estimate
 cannot promise the timestamp/miner fields of a future mined block.

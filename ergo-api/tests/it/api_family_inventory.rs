@@ -201,6 +201,7 @@ fn canonical_rust_openapi_is_the_union_of_both_fragments_and_known_aliases() {
         operation("/api/v1/chain/tip", "get"),
         operation("/api/v1/chain/snapshot", "get"),
         operation("/api/v1/chain/spending-context", "get"),
+        operation("/api/v1/chain/spending-context", "post"),
         operation("/api/v1/chain/boxes/{id}", "get"),
         operation("/api/v1/chain/blocks-since", "get"),
         operation("/api/v1/chain/wallet-blocks/{height}", "get"),
@@ -232,6 +233,11 @@ fn wallet_chain_operations_have_unique_ids_and_runtime_error_schemas() {
             "/api/v1/chain/spending-context",
             "get",
             "wallet_spending_context",
+        ),
+        (
+            "/api/v1/chain/spending-context",
+            "post",
+            "wallet_spending_context_for",
         ),
         (
             "/api/v1/chain/wallet-blocks/{height}",
@@ -314,11 +320,20 @@ fn wallet_chain_operations_have_unique_ids_and_runtime_error_schemas() {
         response_schema_ref(admission, "200"),
         "#/components/schemas/WalletChainAdmissionResponse"
     );
-    let spending = get_operation(&document, "/api/v1/chain/spending-context", "get");
-    assert_eq!(
-        response_schema_ref(spending, "200"),
-        "#/components/schemas/WalletSpendingContext"
-    );
+    for method in ["get", "post"] {
+        let spending = get_operation(&document, "/api/v1/chain/spending-context", method);
+        assert_eq!(
+            response_schema_ref(spending, "200"),
+            "#/components/schemas/WalletSpendingContext"
+        );
+    }
+    let context = &document["components"]["schemas"]["WalletSpendingContext"];
+    assert!(!context["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|field| field == "mempoolComplete"));
+    assert!(context["properties"]["mempoolComplete"].is_object());
 
     let reemission = &document["components"]["schemas"]["WalletChainReemissionInput"];
     let required = reemission["required"].as_array().unwrap();

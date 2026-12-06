@@ -165,6 +165,10 @@ pub enum Reason {
     /// `server::map_submit_error`.
     RouteUnavailable,
     PricingUnavailable,
+    /// The wallet spending context does not fit its wire budget (**503**, as
+    /// for any other unavailable context). A caller may ask again naming what
+    /// it tracks.
+    SpendingContextOverBudget,
     /// Upstream/handler timeout. Maps to **504 Gateway Timeout** to mirror
     /// the frozen `server::map_submit_error` mapping for the same reason.
     Timeout,
@@ -316,7 +320,8 @@ impl Reason {
             | Overloaded
             | ShuttingDown
             | RouteUnavailable
-            | PricingUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            | PricingUnavailable
+            | SpendingContextOverBudget => StatusCode::SERVICE_UNAVAILABLE,
 
             // 401 — authentication required / wrong credential
             Unauthorized | WrongPassword => StatusCode::UNAUTHORIZED,
@@ -556,6 +561,11 @@ mod tests {
             (ShuttingDown, "shutting_down", su),
             (RouteUnavailable, "route_unavailable", su),
             (PricingUnavailable, "pricing_unavailable", su),
+            (
+                SpendingContextOverBudget,
+                "spending_context_over_budget",
+                su,
+            ),
             (Timeout, "timeout", StatusCode::GATEWAY_TIMEOUT),
             // auth / tier
             (Unauthorized, "unauthorized", ua),
@@ -639,11 +649,20 @@ mod tests {
     }
 
     #[test]
-    fn contract_covers_exactly_one_hundred_twenty_one_reasons_no_duplicates() {
+    fn contract_covers_exactly_one_hundred_twenty_two_reasons_no_duplicates() {
         use std::collections::BTreeSet;
         let rows = contract();
-        assert_eq!(rows.len(), 121, "expected 121 canonical reasons");
+        assert_eq!(rows.len(), 122, "expected 122 canonical reasons");
         let wires: BTreeSet<&str> = rows.iter().map(|(_, w, _)| *w).collect();
-        assert_eq!(wires.len(), 121, "wire strings must be unique");
+        assert_eq!(wires.len(), 122, "wire strings must be unique");
+    }
+
+    /// The wallet daemon reads this reason by the protocol's name for it.
+    #[test]
+    fn spending_context_over_budget_matches_the_wallet_protocol() {
+        assert_eq!(
+            wire(Reason::SpendingContextOverBudget),
+            ergo_wallet_protocol::chain::SPENDING_CONTEXT_OVER_BUDGET_REASON
+        );
     }
 }

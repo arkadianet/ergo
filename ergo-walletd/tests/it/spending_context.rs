@@ -1,5 +1,6 @@
 //! Real node chain routes and the daemon's owned spending adapters.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -206,6 +207,7 @@ impl ergo_wallet_service::engine::MempoolOverlay for PoolOverlay {
         ergo_wallet_service::engine::mempool::MempoolBoxSnapshot {
             outputs: snapshot.outputs,
             spent_box_ids: snapshot.spent_box_ids,
+            complete: true,
         }
     }
 }
@@ -628,8 +630,26 @@ fn context_response_retains_its_admission_until_body_is_dropped() {
             rejected.status(),
             axum::http::StatusCode::SERVICE_UNAVAILABLE
         );
+        // The request form is refused before its body is read: a malformed
+        // body gets the in-flight 503, not the 400 that parsing gives.
+        let malformed = || {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/v1/chain/spending-context")
+                .header("api_key", std::str::from_utf8(NODE_API_KEY).unwrap())
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from("{"))
+                .unwrap()
+        };
+        let waiting = app.clone().oneshot(malformed()).await.unwrap();
+        assert_eq!(
+            waiting.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
         // Merely returning the Response does not release the full-pool budget.
         drop(first);
+        let parsed = app.clone().oneshot(malformed()).await.unwrap();
+        assert_eq!(parsed.status(), axum::http::StatusCode::BAD_REQUEST);
         let next = app.oneshot(request()).await.unwrap();
         assert_eq!(next.status(), axum::http::StatusCode::OK);
     });
@@ -1022,11 +1042,753 @@ fn node_refuses_oversized_spending_context_before_hex_encoding_pool() {
     .with_spending_context(pool, 1_000_000, 90_000, None);
     let error = provider.spending_context().unwrap_err();
     assert!(
-        matches!(error, ChainClientError::Unavailable(ref detail) if detail.contains("8 MiB wire budget"))
+        matches!(error, ChainClientError::SpendingContextOverBudget(ref detail) if detail.contains("8 MiB wire budget"))
     );
     let node = serve_node_client(Arc::new(provider));
     assert!(matches!(
         client(&node.url()).spending_context(),
-        Err(ChainClientError::Unavailable(_))
+        Err(ChainClientError::SpendingContextOverBudget(_))
+    ));
+}
+
+const GENERATOR_TREE: &str =
+    "0008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+
+fn spend(input: Digest32, tree: &[u8]) -> Transaction {
+    let tree = read_ergo_tree(&mut VlqReader::new(tree)).unwrap();
+    Transaction {
+        inputs: vec![Input {
+            box_id: input,
+            spending_proof: SpendingProof::new(Vec::new(), ContextExtension::empty()).unwrap(),
+        }],
+        data_inputs: Vec::new(),
+        output_candidates: vec![ErgoBoxCandidate::new(
+            10_000_000,
+            tree,
+            1,
+            Vec::new(),
+            AdditionalRegisters::empty(),
+        )
+        .unwrap()],
+    }
+}
+
+fn tx_id(tx: &Transaction) -> Digest32 {
+    Digest32::from_bytes(*transaction_id(tx).unwrap().as_bytes())
+}
+
+fn first_output(tx: &Transaction) -> ErgoBox {
+    ErgoBox::new(
+        tx.output_candidates[0].clone(),
+        ModifierId::from_bytes(*tx_id(tx).as_bytes()),
+        0,
+    )
+}
+
+fn output_id(tx: &Transaction) -> Digest32 {
+    Digest32::from_bytes(*first_output(tx).box_id().unwrap().as_bytes())
+}
+
+/// The same transaction in an encoding the node reads but does not write.
+fn received_encoding(tx: &Transaction) -> Vec<u8> {
+    let canonical = bytes(tx);
+    assert_eq!(canonical[0], 0x01);
+    let mut received = vec![0x81, 0x00];
+    received.extend_from_slice(&canonical[1..]);
+    received
+}
+
+/// A publication whose pool lists `entries` (transaction and received bytes)
+/// in order after an optional unreadable filler, with input and output
+/// overlays derived from the transactions as the mempool derives them.
+fn pool_publication(
+    store: &StateStore,
+    filler: Option<usize>,
+    entries: &[(&Transaction, Vec<u8>)],
+) -> SnapshotHandle {
+    let mut snapshot = publication(store, &transaction(), 1);
+    let mut full = Vec::new();
+    if let Some(len) = filler {
+        full.push((Digest32::from_bytes([0x7b; 32]), Arc::from(vec![0u8; len])));
+    }
+    let mut inputs = std::collections::HashMap::new();
+    let mut outputs = std::collections::HashMap::new();
+    for (tx, received) in entries {
+        full.push((tx_id(tx), Arc::from(received.clone())));
+        for input in &tx.inputs {
+            inputs.insert(input.box_id, tx_id(tx));
+        }
+        outputs.insert(output_id(tx), first_output(tx));
+    }
+    snapshot.pool_full_txs = Arc::new(full);
+    snapshot.pool_inputs = Arc::new(inputs);
+    snapshot.pool_outputs = Arc::new(outputs);
+    let publisher = SnapshotPublisher::new(
+        snapshot.info.clone(),
+        Instant::now(),
+        ApiWeightFunction::default(),
+    );
+    let handle = publisher.handle();
+    handle.store(Arc::new(snapshot));
+    handle
+}
+
+fn spending_node(store: &StateStore, pool: SnapshotHandle) -> InProcessChainClient {
+    InProcessChainClient::from_chain_reader(
+        store.reader_handle(),
+        None::<Arc<dyn ergo_api::NodeSubmit>>,
+        false,
+        None,
+    )
+    .with_spending_context(pool, 1_000_000, 90_000, None)
+}
+
+fn raw_context(url: &str, request: Option<&wire::SpendingContextRequest>) -> serde_json::Value {
+    let http = reqwest::blocking::Client::new();
+    let url = format!("{url}api/v1/chain/spending-context");
+    let builder = match request {
+        Some(request) => http.post(url).json(request),
+        None => http.get(url),
+    };
+    let response = builder
+        .header("api_key", std::str::from_utf8(NODE_API_KEY).unwrap())
+        .send()
+        .unwrap();
+    assert!(response.status().is_success(), "{}", response.status());
+    response.json().unwrap()
+}
+
+/// Spending-context requests a node received, by method.
+#[derive(Default)]
+struct MethodCounts {
+    gets: AtomicUsize,
+    posts: AtomicUsize,
+}
+
+impl MethodCounts {
+    fn seen(&self) -> (usize, usize) {
+        (
+            self.gets.load(Ordering::SeqCst),
+            self.posts.load(Ordering::SeqCst),
+        )
+    }
+}
+
+async fn count_spending_requests(
+    axum::extract::State(counts): axum::extract::State<Arc<MethodCounts>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if request.uri().path() == "/api/v1/chain/spending-context" {
+        let counter = match *request.method() {
+            axum::http::Method::GET => Some(&counts.gets),
+            axum::http::Method::POST => Some(&counts.posts),
+            _ => None,
+        };
+        if let Some(counter) = counter {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    next.run(request).await
+}
+
+fn counted(router: axum::Router) -> (super::node_api::NodeApi, Arc<MethodCounts>) {
+    let counts = Arc::new(MethodCounts::default());
+    let router = router.layer(axum::middleware::from_fn_with_state(
+        counts.clone(),
+        count_spending_requests,
+    ));
+    (super::node_api::serve_node_router(router), counts)
+}
+
+/// The real chain router over `chain_client`, counting the spending-context
+/// requests it receives.
+fn serve_counted_node(
+    chain_client: Arc<dyn ChainClient>,
+) -> (super::node_api::NodeApi, Arc<MethodCounts>) {
+    let keys = Arc::new(
+        ergo_api::auth::ApiSecurity::new(ergo_api::auth::ApiSecurity::hash_key(NODE_API_KEY))
+            .unwrap(),
+    );
+    let governor = ergo_api::v1::Governor::new(ergo_api::v1::GovernorConfig {
+        burst: 10_000.0,
+        refill_per_sec: 10_000.0,
+        ..Default::default()
+    })
+    .unwrap();
+    let chain = ergo_node::node::wallet_bridge::WalletChainAdapter::new(chain_client).into_dyn();
+    counted(ergo_api::v1::wallet_chain_router(
+        ergo_api::v1::WalletChainState::with_chain(chain),
+        governor,
+        ergo_api::v1::V1AuthConfig::new(Some(keys)).into_shared(),
+    ))
+}
+
+/// The node lists a pool transaction in its own encoding even when the pool
+/// holds it as received in another encoding; a daemon that compares each
+/// entry with its own writer accepts the context. Without the node's
+/// re-encoding the listed bytes are the received ones. A pool that fits is
+/// read with one `GET` and no `POST`.
+#[test]
+fn node_lists_pool_transactions_in_its_own_encoding() {
+    let dir = tempfile::tempdir().unwrap();
+    let wallet_dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(&dir.path().join("state.redb")).unwrap();
+    store.initialize_genesis(&[]).unwrap();
+    apply_empty_block(&mut store, 1, [0; 32]);
+    let tx = transaction();
+    let received = received_encoding(&tx);
+    assert_ne!(received, bytes(&tx));
+    let pool = pool_publication(&store, None, &[(&tx, received)]);
+    let provider = Arc::new(spending_node(&store, pool));
+    for _ in 0..2 {
+        // The second capture reuses the cached encoding.
+        let context = provider.spending_context().unwrap();
+        assert_eq!(context.mempool_transactions, vec![hex::encode(bytes(&tx))]);
+        assert!(context.mempool_complete);
+    }
+    let listed =
+        hex::decode(&provider.spending_context().unwrap().mempool_transactions[0]).unwrap();
+    let mut rewritten = VlqWriter::new();
+    ergo_ser::transaction::write_transaction_preserving_extension_encodings(
+        &mut rewritten,
+        &read_transaction(&mut VlqReader::new(&listed)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rewritten.result(), listed, "a strict daemon accepts it");
+
+    let (node, counts) = serve_counted_node(provider);
+    let wallet =
+        Arc::new(RedbWalletStore::open_standalone(wallet_dir.path().join("wallet.redb")).unwrap());
+    let remote = RemoteSpendingAccess::new(wallet, client(&node.url()), Network::Mainnet);
+    remote.refresh().unwrap();
+    assert_eq!(counts.seen(), (1, 0), "GET only");
+    assert_eq!(remote.mempool_complete(), Some(true));
+    assert!(remote.signing_view().unwrap().pool_complete());
+    assert!(MempoolOverlay::pool_complete(&remote));
+    assert_eq!(
+        remote.pool_spending_tx(&tx.inputs[0].box_id),
+        Some(tx_id(&tx))
+    );
+    assert!(remote.pool_outputs().contains_key(&output_id(&tx)));
+}
+
+const SCAN_TREE: &str = "0008cd02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
+
+/// A pool over the wire budget: `GET` stays unavailable as before, while a
+/// request naming the wallet's boxes and trees lists the transactions that
+/// spend a named box, pay a named tree, or spend their outputs, in pool order,
+/// marked incomplete. The daemon asks with `GET`, then sends its unspent
+/// boxes, tracked trees, scan boxes and exact scan trees.
+#[test]
+fn over_budget_pool_lists_the_transactions_relevant_to_the_request() {
+    use ergo_wallet_service::scan::{Scan, ScanRegister, ScanningPredicate, WalletInteraction};
+    use ergo_wallet_service::WalletStore;
+    let dir = tempfile::tempdir().unwrap();
+    let wallet_dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(&dir.path().join("state.redb")).unwrap();
+    store.initialize_genesis(&[]).unwrap();
+    let tip = apply_empty_block(&mut store, 1, [0; 32]);
+
+    let pk = phrase_key();
+    let wallet_tree = ergo_ser::address::build_p2pk_tree_bytes(&pk).unwrap();
+    let other_tree = hex::decode(GENERATOR_TREE).unwrap();
+    let scan_tree = hex::decode(SCAN_TREE).unwrap();
+    let wallet_box = first_output(&spend(Digest32::from_bytes([0x21; 32]), &wallet_tree));
+    let wallet_box_id = Digest32::from_bytes(*wallet_box.box_id().unwrap().as_bytes());
+    let scan_box_id = Digest32::from_bytes([0x61; 32]);
+
+    let spends_wallet_box = spend(wallet_box_id, &other_tree);
+    let spends_its_output = spend(output_id(&spends_wallet_box), &other_tree);
+    let pays_wallet = spend(Digest32::from_bytes([0x41; 32]), &wallet_tree);
+    let unrelated = spend(Digest32::from_bytes([0x51; 32]), &other_tree);
+    let pays_scan = spend(Digest32::from_bytes([0x71; 32]), &scan_tree);
+    let spends_scan_box = spend(scan_box_id, &other_tree);
+    let pool = pool_publication(
+        &store,
+        Some(wire::MAX_SPENDING_CONTEXT_BYTES / 2),
+        &[
+            (&unrelated, bytes(&unrelated)),
+            (&spends_wallet_box, received_encoding(&spends_wallet_box)),
+            (&pays_wallet, bytes(&pays_wallet)),
+            (&spends_its_output, bytes(&spends_its_output)),
+            (&pays_scan, bytes(&pays_scan)),
+            (&spends_scan_box, bytes(&spends_scan_box)),
+        ],
+    );
+    let provider = Arc::new(spending_node(&store, pool));
+    assert!(matches!(
+        provider.spending_context(),
+        Err(ChainClientError::SpendingContextOverBudget(ref detail)) if detail.contains("8 MiB wire budget")
+    ));
+    let request = wire::SpendingContextRequest {
+        relevant_box_ids: vec![hex::encode(wallet_box_id.as_bytes())],
+        relevant_trees: vec![hex::encode(&wallet_tree)],
+        ..Default::default()
+    };
+    let context = provider.spending_context_for(&request).unwrap();
+    assert!(!context.mempool_complete);
+    assert_eq!(
+        context.mempool_transactions,
+        [&spends_wallet_box, &pays_wallet, &spends_its_output]
+            .map(|tx| hex::encode(bytes(tx)))
+            .to_vec()
+    );
+    // Hints that match nothing still give a context, with no pool listed.
+    let none = provider
+        .spending_context_for(&wire::SpendingContextRequest::default())
+        .unwrap();
+    assert!(none.mempool_transactions.is_empty());
+    assert!(!none.mempool_complete);
+
+    let (node, counts) = serve_counted_node(provider);
+    assert!(matches!(
+        client(&node.url()).spending_context(),
+        Err(ChainClientError::SpendingContextOverBudget(_))
+    ));
+    // Older daemons see the same 503; the reason names the budget.
+    let refused = reqwest::blocking::Client::new()
+        .get(format!("{}api/v1/chain/spending-context", node.url()))
+        .header("api_key", std::str::from_utf8(NODE_API_KEY).unwrap())
+        .send()
+        .unwrap();
+    assert_eq!(refused.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    let refused: serde_json::Value = refused.json().unwrap();
+    assert_eq!(
+        refused["error"]["reason"],
+        wire::SPENDING_CONTEXT_OVER_BUDGET_REASON
+    );
+    let raw = raw_context(&node.url(), Some(&request));
+    assert_eq!(raw["mempoolComplete"], serde_json::json!(false));
+
+    let wallet: Arc<dyn WalletStore> =
+        Arc::new(RedbWalletStore::open_standalone(wallet_dir.path().join("wallet.redb")).unwrap());
+    let mut write = wallet.begin_write().unwrap();
+    write
+        .insert_tracked_pubkey_keep_history(
+            0,
+            pk,
+            &ergo_wallet_service::wallet::types::TrackedPubkeyMeta {
+                derivation_path: Vec::new(),
+                derivation_path_label: String::new(),
+                added_at_height: 0,
+            },
+        )
+        .unwrap();
+    write.set_scan_cursor(0, None).unwrap();
+    // A watch-style scan: `equals(R1, <tree>)`, tracking one unspent box.
+    let mut rule_value = vec![0x0e, scan_tree.len() as u8];
+    rule_value.extend_from_slice(&scan_tree);
+    let scan = Scan {
+        scan_id: 11,
+        scan_name: "watch".into(),
+        tracking_rule: ScanningPredicate::Equals {
+            register: ScanRegister::R1,
+            value: rule_value,
+        },
+        wallet_interaction: WalletInteraction::Off,
+        remove_offchain: true,
+    };
+    write
+        .put_scan(11, serde_json::to_vec(&scan).unwrap(), 11)
+        .unwrap();
+    write
+        .replace_scan_box(&[11], *scan_box_id.as_bytes(), 1, 0, vec![0; 8])
+        .unwrap();
+    write.commit().unwrap();
+    fund_wallet(wallet.as_ref(), &wallet_box, tip);
+    let before = counts.seen();
+    let remote = RemoteSpendingAccess::new(wallet, client(&node.url()), Network::Mainnet);
+    remote.refresh().unwrap();
+    assert_eq!(
+        counts.seen(),
+        (before.0 + 1, before.1 + 1),
+        "one GET, then one POST"
+    );
+    assert_eq!(remote.mempool_complete(), Some(false));
+    assert!(!remote.signing_view().unwrap().pool_complete());
+    // Balance reads see the partial listing through the pool overlay.
+    assert!(!MempoolOverlay::pool_complete(&remote));
+    assert_eq!(
+        remote.pool_spending_tx(&wallet_box_id),
+        Some(tx_id(&spends_wallet_box))
+    );
+    assert!(remote.is_spent_by_pool(&output_id(&spends_wallet_box)));
+    assert_eq!(
+        remote.pool_spending_tx(&scan_box_id),
+        Some(tx_id(&spends_scan_box))
+    );
+    let outputs = remote.pool_outputs();
+    assert_eq!(outputs.len(), 5);
+    assert!(outputs.contains_key(&output_id(&pays_wallet)));
+    assert!(outputs.contains_key(&output_id(&spends_its_output)));
+    assert!(outputs.contains_key(&output_id(&pays_scan)));
+    assert!(!outputs.contains_key(&output_id(&unrelated)));
+    assert!(!remote.is_spent_by_pool(&unrelated.inputs[0].box_id));
+}
+
+/// A complete context has the fields it always had, from either form, so a
+/// daemon that refuses unknown fields still reads it.
+#[test]
+fn complete_contexts_omit_the_completeness_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(&dir.path().join("state.redb")).unwrap();
+    store.initialize_genesis(&[]).unwrap();
+    apply_empty_block(&mut store, 1, [0; 32]);
+    let tx = transaction();
+    let pool = pool_publication(&store, None, &[(&tx, bytes(&tx))]);
+    let node = serve_node_client(Arc::new(spending_node(&store, pool)));
+    let get = raw_context(&node.url(), None);
+    let post = raw_context(
+        &node.url(),
+        Some(&wire::SpendingContextRequest {
+            relevant_box_ids: vec!["ab".repeat(32)],
+            ..Default::default()
+        }),
+    );
+    for context in [&get, &post] {
+        assert!(context.get("mempoolComplete").is_none(), "{context}");
+        assert_eq!(context["mempoolTransactions"].as_array().unwrap().len(), 1);
+    }
+    let keys = |value: &serde_json::Value| {
+        value
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(keys(&get), keys(&post));
+}
+
+/// A JSON request body naming `count` valid box ids, padded with whitespace
+/// to `len` bytes when given.
+fn box_id_body(count: usize, len: Option<usize>) -> String {
+    let ids = (0..count)
+        .map(|index| format!("\"{index:064x}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut body = format!(r#"{{"relevantBoxIds":[{ids}]"#);
+    if let Some(len) = len {
+        assert!(body.len() < len);
+        body.push_str(&" ".repeat(len - body.len() - 1));
+    }
+    body.push('}');
+    body
+}
+
+/// The request body limit is the protocol's 4 MiB, above the HTTP layer's
+/// 2 MB default: a valid body of about 3 MiB is served, one byte over the
+/// limit is refused, and so are malformed entries.
+#[test]
+fn node_reads_request_bodies_up_to_the_limit_and_refuses_malformed_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(&dir.path().join("state.redb")).unwrap();
+    store.initialize_genesis(&[]).unwrap();
+    apply_empty_block(&mut store, 1, [0; 32]);
+    let tx = transaction();
+    let pool = pool_publication(&store, None, &[(&tx, bytes(&tx))]);
+    let node = serve_node_client(Arc::new(spending_node(&store, pool)));
+    let http = reqwest::blocking::Client::new();
+    let url = format!("{}api/v1/chain/spending-context", node.url());
+    let key = std::str::from_utf8(NODE_API_KEY).unwrap();
+    let post = |body: String| {
+        http.post(&url)
+            .header("api_key", key)
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .unwrap()
+            .status()
+    };
+
+    let large = box_id_body(3 * 1024 * 1024 / 67, None);
+    assert!(large.len() > 3_000_000, "{}", large.len());
+    assert_eq!(post(large), reqwest::StatusCode::OK);
+    let entries = (wire::MAX_SPENDING_CONTEXT_REQUEST_BYTES - 32) / 67;
+    let over = box_id_body(entries, Some(wire::MAX_SPENDING_CONTEXT_REQUEST_BYTES + 1));
+    assert_eq!(over.len(), wire::MAX_SPENDING_CONTEXT_REQUEST_BYTES + 1);
+    assert_eq!(post(over), reqwest::StatusCode::BAD_REQUEST);
+    let at_limit = box_id_body(entries, Some(wire::MAX_SPENDING_CONTEXT_REQUEST_BYTES));
+    assert_eq!(post(at_limit), reqwest::StatusCode::OK);
+
+    for body in [
+        serde_json::json!({"relevantBoxIds": ["AB".repeat(32)]}).to_string(),
+        serde_json::json!({"relevantTrees": ["0"]}).to_string(),
+        serde_json::json!({"unknown": []}).to_string(),
+    ] {
+        assert_eq!(post(body), reqwest::StatusCode::BAD_REQUEST);
+    }
+    let unauthenticated = http
+        .post(&url)
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .unwrap();
+    assert_eq!(unauthenticated.status(), reqwest::StatusCode::UNAUTHORIZED);
+}
+
+const WALLET_SCOPED_KEY: &[u8] = b"walletd-spending-context-scoped-key";
+
+/// What the mock node's `GET` answers.
+#[derive(Clone, Copy)]
+enum GetAnswer {
+    /// `503` naming the over-budget reason.
+    OverBudget,
+    /// `503` naming another reason.
+    Overloaded,
+    /// `503` with no body.
+    Bare,
+}
+
+/// A node without the request form, as a daemon sees it: the `GET` route
+/// alone behind the chain router's auth gate (a `route_layer`, as
+/// `wallet_chain_router` mounts it), with a wallet-scoped credential, and a
+/// pool over the budget so the `GET` is refused. `post_status`, when set,
+/// is what a proxy in front answers every `POST` with.
+fn node_without_request_form(
+    ledger: &std::path::Path,
+    post_status: Option<axum::http::StatusCode>,
+) -> (super::node_api::NodeApi, Arc<MethodCounts>) {
+    node_with_get_answer(ledger, GetAnswer::OverBudget, post_status)
+}
+
+fn node_with_get_answer(
+    ledger: &std::path::Path,
+    get_answer: GetAnswer,
+    post_status: Option<axum::http::StatusCode>,
+) -> (super::node_api::NodeApi, Arc<MethodCounts>) {
+    use ergo_api::auth::{ApiSecurity, CredentialScope, ScopedCredentialConfig};
+    let keys = ApiSecurity::new(ApiSecurity::hash_key(NODE_API_KEY))
+        .unwrap()
+        .with_credentials(
+            vec![ScopedCredentialConfig {
+                id: "wallet".into(),
+                hash: ApiSecurity::hash_key(WALLET_SCOPED_KEY),
+                scopes: vec![CredentialScope::Wallet],
+                revoked: false,
+            }],
+            ledger.to_path_buf(),
+        )
+        .unwrap();
+    let auth = ergo_api::v1::V1AuthConfig::new(Some(Arc::new(keys))).into_shared();
+    let mut router = axum::Router::new()
+        .route(
+            "/api/v1/chain/spending-context",
+            axum::routing::get(move || async move {
+                use ergo_api::v1::{v1_error, Reason};
+                match get_answer {
+                    GetAnswer::OverBudget => v1_error(
+                        Reason::SpendingContextOverBudget,
+                        "the spending context does not fit its wire budget",
+                        "",
+                    ),
+                    GetAnswer::Overloaded => {
+                        v1_error(Reason::Overloaded, "the node is overloaded", "")
+                    }
+                    GetAnswer::Bare => axum::response::IntoResponse::into_response(
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    ),
+                }
+            }),
+        )
+        .route_layer(axum::middleware::from_fn_with_state(
+            auth.state(ergo_api::v1::Tier::Operator),
+            ergo_api::v1::auth::require_tier,
+        ));
+    if let Some(status) = post_status {
+        router = router.layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| async move {
+                if request.method() == axum::http::Method::POST {
+                    return axum::response::IntoResponse::into_response(status);
+                }
+                next.run(request).await
+            },
+        ));
+    }
+    counted(router)
+}
+
+fn scoped_client(url: &str) -> Arc<HttpChainClient> {
+    Arc::new(
+        HttpChainClient::new(
+            reqwest::Url::parse(url).unwrap(),
+            ApiKey::from_test(WALLET_SCOPED_KEY.to_vec()),
+        )
+        .unwrap(),
+    )
+}
+
+/// A node without the request form answers the `POST` with `405` before its
+/// auth gate, even for a wallet-scoped key (or a proxy answers `404`). The
+/// refresh keeps the `GET` answer, and the daemon does not send the request
+/// again while it remembers. A proxy's `413` also leaves the `GET` answer and
+/// pauses the request for a shorter time; any other `POST` failure leaves the
+/// `GET` answer and is tried again next time.
+#[test]
+fn daemon_keeps_the_get_answer_when_the_request_form_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let wallet_dir = tempfile::tempdir().unwrap();
+    for (case, post_status, remembered) in [
+        ("405", None, true),
+        ("404", Some(axum::http::StatusCode::NOT_FOUND), true),
+        ("413", Some(axum::http::StatusCode::PAYLOAD_TOO_LARGE), true),
+        (
+            "500",
+            Some(axum::http::StatusCode::INTERNAL_SERVER_ERROR),
+            false,
+        ),
+    ] {
+        let (node, counts) =
+            node_without_request_form(&dir.path().join(format!("ledger-{case}")), post_status);
+        let raw = reqwest::blocking::Client::new()
+            .post(format!("{}api/v1/chain/spending-context", node.url()))
+            .header("api_key", std::str::from_utf8(WALLET_SCOPED_KEY).unwrap())
+            .header("content-type", "application/json")
+            .body("{}")
+            .send()
+            .unwrap();
+        assert_eq!(
+            raw.status().as_u16(),
+            post_status.map_or(405, |status| status.as_u16()),
+            "{case}"
+        );
+        let before = counts.seen();
+
+        let http = scoped_client(&node.url());
+        let wallet = Arc::new(
+            RedbWalletStore::open_standalone(wallet_dir.path().join(format!("wallet-{case}.redb")))
+                .unwrap(),
+        );
+        let remote = RemoteSpendingAccess::new(wallet, http.clone(), Network::Mainnet);
+        for attempt in 1..=2 {
+            let error = remote.refresh().unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    ergo_wallet_protocol::WalletAdminError::NodeUnavailable(ref detail)
+                        if detail == "node signing context unavailable"
+                ),
+                "{case}: {error}"
+            );
+            let posts = if remembered { 1 } else { attempt };
+            assert_eq!(
+                counts.seen(),
+                (before.0 + attempt, before.1 + posts),
+                "{case} attempt {attempt}"
+            );
+        }
+        assert_eq!(http.spending_request_paused(), remembered, "{case}");
+    }
+}
+
+/// The daemon sends its hints only after the node names the over-budget
+/// reason. Any other `503`, such as a response already in flight or a pool
+/// not yet on the signing tip, keeps the `GET` answer and sends nothing.
+/// Without that check every refused `GET` is followed by a `POST`.
+#[test]
+fn daemon_posts_only_after_an_over_budget_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let wallet_dir = tempfile::tempdir().unwrap();
+    for (case, answer, posts) in [
+        ("over budget", GetAnswer::OverBudget, 1),
+        ("overloaded", GetAnswer::Overloaded, 0),
+        ("bare", GetAnswer::Bare, 0),
+    ] {
+        let (node, counts) = node_with_get_answer(
+            &dir.path().join(format!("ledger-{case}")),
+            answer,
+            Some(axum::http::StatusCode::SERVICE_UNAVAILABLE),
+        );
+        let http = scoped_client(&node.url());
+        let expected = match answer {
+            GetAnswer::OverBudget => "over budget",
+            _ => "unavailable",
+        };
+        let got = match http.spending_context() {
+            Err(ChainClientError::SpendingContextOverBudget(_)) => "over budget",
+            Err(ChainClientError::Unavailable(_)) => "unavailable",
+            other => panic!("{case}: {other:?}"),
+        };
+        assert_eq!(got, expected, "{case}");
+        let wallet = Arc::new(
+            RedbWalletStore::open_standalone(wallet_dir.path().join(format!("wallet-{case}.redb")))
+                .unwrap(),
+        );
+        let remote = RemoteSpendingAccess::new(wallet, http, Network::Mainnet);
+        let error = remote.refresh().unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ergo_wallet_protocol::WalletAdminError::NodeUnavailable(ref detail)
+                    if detail == "node signing context unavailable"
+            ),
+            "{case}: {error}"
+        );
+        assert_eq!(counts.seen(), (2, posts), "{case}");
+    }
+}
+
+/// A large request to a node without the form either gets the `405` or has
+/// its connection reset while the body is still being sent, depending on
+/// connection timing. Either answer pauses the request, and the refresh
+/// keeps the `GET` answer without sending the body again.
+#[test]
+fn a_large_request_to_a_node_without_the_form_keeps_the_get_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let wallet_dir = tempfile::tempdir().unwrap();
+    let (node, counts) = node_without_request_form(&dir.path().join("ledger"), None);
+    let request = wire::SpendingContextRequest {
+        relevant_box_ids: (0..16_000).map(|index| format!("{index:064x}")).collect(),
+        ..Default::default()
+    };
+    assert!(serde_json::to_vec(&request).unwrap().len() > 1024 * 1024);
+    let http = scoped_client(&node.url());
+    let answer = http.spending_context_for(&request);
+    assert!(
+        matches!(
+            answer,
+            Err(ChainClientError::Unsupported | ChainClientError::Transport(_))
+        ),
+        "{answer:?}"
+    );
+    assert!(http.spending_request_paused());
+
+    let wallet =
+        Arc::new(RedbWalletStore::open_standalone(wallet_dir.path().join("wallet.redb")).unwrap());
+    let remote = RemoteSpendingAccess::new(wallet, http, Network::Mainnet);
+    let before = counts.seen();
+    let error = remote.refresh().unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ergo_wallet_protocol::WalletAdminError::NodeUnavailable(ref detail)
+                if detail == "node signing context unavailable"
+        ),
+        "{error}"
+    );
+    assert_eq!(counts.seen(), (before.0 + 1, before.1), "GET only");
+}
+
+/// A request whose connection fails is paused for a few minutes, so the
+/// body is not sent on every command; while paused nothing is sent.
+#[test]
+fn a_request_whose_connection_fails_is_paused() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let http = client(&format!("http://127.0.0.1:{port}/"));
+    let request = wire::SpendingContextRequest::default();
+    assert!(!http.spending_request_paused());
+    assert!(matches!(
+        http.spending_context_for(&request),
+        Err(ChainClientError::Transport(_))
+    ));
+    assert!(http.spending_request_paused());
+    assert!(matches!(
+        http.spending_context_for(&request),
+        Err(ChainClientError::Unsupported)
     ));
 }

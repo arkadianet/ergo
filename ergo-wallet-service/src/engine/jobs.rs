@@ -1092,7 +1092,9 @@ pub async fn tick(ctx: &mut WalletEngine) -> Result<(), WalletAdminError> {
                 // A pinned input that is spent or held by another transaction
                 // ends the approval for good: signing it after that input comes
                 // back could repeat an operation the owner has since redone.
-                Err(WalletAdminError::BoxNotFound) => {
+                Err(
+                    WalletAdminError::BoxNotFound | WalletAdminError::BoxNotFoundIncompletePool,
+                ) => {
                     transition(
                         &mut record,
                         WalletJobState::Failed,

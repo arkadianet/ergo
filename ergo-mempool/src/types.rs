@@ -154,6 +154,10 @@ pub enum EvictionReason {
     /// Evicted by the proactive tip-revalidation pass: the tx (or a cascade
     /// descendant of one) is no longer valid at the new tip.
     TipInvalid,
+    /// Failed validation in this node's block candidates at several heights,
+    /// although it passes under the mempool's predicted context (for example a
+    /// script that reads the miner key, timestamp or votes).
+    CandidateInvalid,
 }
 
 /// Pointer to a committed-state tip. Carried by the notifier so

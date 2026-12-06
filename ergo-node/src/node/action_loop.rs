@@ -22,8 +22,9 @@ use super::admission::{admit_api_transaction, route_mempool_actions};
 use super::events::handle_event_batch;
 use super::memory_sampler::sample_memory;
 use super::mining_dispatch::{
-    decide_mining_signal, handle_mining_request, mining_signal_deadline, signal_mining_engine,
-    MiningProducerState, MiningSignalIntervals, MiningTipSnapshot, MiningWiring,
+    decide_mining_signal, handle_mining_request, mining_refresh_revision, mining_signal_deadline,
+    signal_mining_engine, MiningProducerState, MiningSignalIntervals, MiningTipSnapshot,
+    MiningWiring,
 };
 use super::peer_actions::{connect_to_address, flush_actions, try_dial_peers};
 use super::sync_tick::handle_sync_tick;
@@ -129,8 +130,11 @@ pub(super) async fn action_loop(
     // same-parent refresh is due only when the revision advanced AND the
     // debounce window (`refresh_debounce`) has elapsed, coalescing a burst of
     // pool mutations into one rebuild. Tip and recovery signals reset both so
-    // the fresh build's pool snapshot isn't immediately re-refreshed.
-    let mut mining_last_revision = state.mempool.revision();
+    // the fresh build's pool snapshot isn't immediately re-refreshed. A build
+    // that left work for later counts as a change (`mining_refresh_revision`).
+    let mut mining_last_revision = mining.as_ref().map_or(state.mempool.revision(), |wiring| {
+        mining_refresh_revision(&state, &wiring.handle)
+    });
     let mut mining_last_mempool_signal: Option<Instant> = None;
     // Set by the votes-changed arm; consumed in the post-arm mining block to
     // force a same-tip rebuild this iteration (so a vote change applies now).
@@ -321,7 +325,7 @@ pub(super) async fn action_loop(
             let operator_changed = generation_now != operator_generation;
             let now = tokio::time::Instant::now().into_std();
             let tip_now = MiningTipSnapshot::capture(&state);
-            let revision_now = state.mempool.revision();
+            let revision_now = mining_refresh_revision(&state, &wiring.handle);
             let has_cached = wiring.handle.cached_work_if_synced().is_some();
             // Tip preempts a requested rebuild, which preempts recovery, which
             // preempts refresh; recovery is throttled to `MINING_RECOVERY_RETRY`,
@@ -373,11 +377,14 @@ pub(super) async fn action_loop(
                     // the refresh trackers to "current" — don't immediately
                     // re-fire a same-parent refresh for the pool we just
                     // captured — and reset the recovery clock so the build gets
-                    // a full interval to publish before any retry.
+                    // a full interval to publish before any retry. The
+                    // revision is the one read before the signal: the build
+                    // may already have noted left work, which must still
+                    // schedule a refresh.
                     BuildReason::Tip
                     | BuildReason::WalletReady
                     | BuildReason::SolvedBlockFailed => {
-                        mining_last_revision = state.mempool.revision();
+                        mining_last_revision = revision_now;
                         mining_last_mempool_signal = Some(now);
                         mining_last_recovery = Some(now);
                     }
@@ -410,7 +417,7 @@ pub(super) async fn action_loop(
                 },
                 wiring.handle.best_tip().synced,
                 wiring.handle.cached_work_if_synced().is_some(),
-                state.mempool.revision(),
+                mining_refresh_revision(&state, &wiring.handle),
                 now,
                 MiningSignalIntervals {
                     recovery: MINING_RECOVERY_RETRY,
@@ -556,6 +563,22 @@ pub(super) fn handle_mempool_tick(state: &mut NodeState, mining_handle: Option<&
             return;
         }
     };
+
+    // Transactions the candidate builder could not include at several heights
+    // although they pass under the mempool's predicted context. The builder
+    // made the decision against real candidates, so no tip context is needed
+    // here and the eviction does not wait for the fully-synced gate below.
+    // The eviction runs under the queue's lock: an id that passes a build
+    // still running is withdrawn before it or passes after it.
+    if let Some(handle) = mining_handle {
+        let actions = handle
+            .evict_candidates(|ids| state.mempool.evict_candidate_failures(ids, Instant::now()))
+            .unwrap_or_default();
+        if !actions.is_empty() {
+            let routed = route_mempool_actions(state, actions);
+            flush_actions(state, routed);
+        }
+    }
 
     // Proactive mempool maintenance, all gated on FULLY SYNCED (header tip ==
     // full-block tip, same height AND id): during catch-up the applied tip lags
@@ -743,6 +766,91 @@ mod tests {
             TxSource::Api,
         );
         mempool.pool_mut().insert(entry).unwrap();
+    }
+
+    #[test]
+    fn mempool_tick_evicts_transactions_the_candidate_builder_queued() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = crate::node::tests::make_state(&tmp.path().join("state.redb"));
+        state
+            .store
+            .as_utxo_mut()
+            .unwrap()
+            .initialize_genesis(&[])
+            .unwrap();
+        seed(&mut state.mempool, 0x31);
+        seed(&mut state.mempool, 0x32);
+        let handle = MiningHandle::new(
+            [0x02; 33],
+            ergo_mining::emission_rules::MonetarySettings::mainnet(),
+            None,
+            ergo_crypto::difficulty::DifficultyParams::mainnet(),
+            ergo_validation::VotingSettings::mainnet(),
+        );
+        handle.queue_candidate_evictions(vec![dig(0x31)]);
+
+        handle_mempool_tick(&mut state, Some(&handle));
+
+        assert!(!state.mempool.contains(&dig(0x31)));
+        assert!(state.mempool.is_invalidated(&dig(0x31)));
+        assert!(state.mempool.contains(&dig(0x32)));
+        assert!(handle.take_candidate_evictions().is_empty(), "drained");
+    }
+
+    #[test]
+    fn a_build_that_left_work_schedules_a_same_parent_refresh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = crate::node::tests::make_state(&tmp.path().join("state.redb"));
+        let handle = MiningHandle::new(
+            [0x02; 33],
+            ergo_mining::emission_rules::MonetarySettings::mainnet(),
+            None,
+            ergo_crypto::difficulty::DifficultyParams::mainnet(),
+            ergo_validation::VotingSettings::mainnet(),
+        );
+        let base = Instant::now();
+        let tip = MiningTipSnapshot::for_test([1; 32], 100, [1; 32], 100);
+        let intervals = MiningSignalIntervals {
+            recovery: Duration::from_secs(1),
+            refresh_debounce: Duration::from_millis(250),
+        };
+        let prev = MiningProducerState {
+            last_tip: tip,
+            last_revision: mining_refresh_revision(&state, &handle),
+            last_recovery: Some(base),
+            last_mempool_signal: Some(base),
+            rebuild_requested: false,
+        };
+        let revision = mining_refresh_revision(&state, &handle);
+        assert_eq!(
+            mining_signal_deadline(&prev, true, true, revision, base, intervals),
+            None
+        );
+
+        // The pool is unchanged, but the latest build left work for later.
+        handle.note_build_left_work();
+        let revision = mining_refresh_revision(&state, &handle);
+        assert_eq!(
+            mining_signal_deadline(&prev, true, true, revision, base, intervals),
+            Some(base + intervals.refresh_debounce)
+        );
+        assert_eq!(
+            decide_mining_signal(&prev, tip, true, true, revision, base, intervals),
+            None,
+            "the usual debounce applies"
+        );
+        assert_eq!(
+            decide_mining_signal(
+                &prev,
+                tip,
+                true,
+                true,
+                revision,
+                base + intervals.refresh_debounce,
+                intervals
+            ),
+            Some(BuildReason::MempoolRefresh)
+        );
     }
 
     #[tokio::test(start_paused = true)]

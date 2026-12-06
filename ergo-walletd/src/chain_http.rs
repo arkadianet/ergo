@@ -35,7 +35,7 @@
 
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ergo_primitives::reader::VlqReader;
 use ergo_ser::ergo_box::{read_ergo_box, serialize_ergo_box};
@@ -64,6 +64,20 @@ pub const MAX_RESPONSE_BODY_BYTES: usize = 16 * 1024 * 1024;
 const INDEX_PAGE: usize = 50;
 /// Times an address listing is re-read when the index moves under it.
 const INDEX_READ_ATTEMPTS: usize = 3;
+const SPENDING_CONTEXT_PATH: &str = "api/v1/chain/spending-context";
+/// How long a node that answered the spending-context `POST` with `404` or
+/// `405` is assumed to still lack that form before it is asked again.
+pub const SPENDING_REQUEST_FORM_RETRY: Duration = Duration::from_secs(60 * 60);
+/// How long the spending-context `POST` is not sent again after it was not
+/// delivered: its connection failed, was reset while the request was sent, or
+/// did not open within the connect timeout, as when a node or proxy drops a
+/// large request body.
+pub const SPENDING_REQUEST_TRANSPORT_RETRY: Duration = Duration::from_secs(5 * 60);
+/// The most of a `503` spending-context error body read to find its reason.
+const SPENDING_ERROR_BODY_BYTES: usize = 16 * 1024;
+/// How long the body of a `503` spending-context answer is read to find its
+/// reason. A body that does not arrive by then leaves the answer unavailable.
+const SPENDING_ERROR_BODY_DEADLINE: Duration = Duration::from_secs(2);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -73,6 +87,13 @@ pub struct HttpChainClient {
     base_url: Url,
     api_key: ApiKey,
     max_response_body_bytes: usize,
+    /// Until when the spending-context `POST` is not sent: after the node
+    /// answered it with `404` or `405` ([`SPENDING_REQUEST_FORM_RETRY`]), or
+    /// its connection failed or did not open in time, or a proxy refused its
+    /// size with `413` ([`SPENDING_REQUEST_TRANSPORT_RETRY`]), so such a node
+    /// is not sent a request body on every command. Cleared on every
+    /// daemon start and by a `POST` that is answered.
+    spending_request_paused_until: parking_lot::Mutex<Option<Instant>>,
 }
 
 impl std::fmt::Debug for HttpChainClient {
@@ -214,7 +235,20 @@ impl HttpChainClient {
             base_url,
             api_key,
             max_response_body_bytes: MAX_RESPONSE_BODY_BYTES,
+            spending_request_paused_until: parking_lot::Mutex::new(None),
         })
+    }
+
+    /// Whether the spending-context `POST` recently found no such form or
+    /// failed to connect; the daemon then does not build or send the request.
+    pub fn spending_request_paused(&self) -> bool {
+        self.spending_request_paused_until
+            .lock()
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    fn pause_spending_request(&self, period: Duration) {
+        *self.spending_request_paused_until.lock() = Some(Instant::now() + period);
     }
 
     pub fn base_url(&self) -> &Url {
@@ -269,6 +303,29 @@ impl HttpChainClient {
     /// different *body* policy (see [`Self::page_bytes`]) can share the URL,
     /// header, and transport handling instead of duplicating it.
     fn send(&self, path: &str, deadline: Option<Duration>) -> Result<Response, ChainClientError> {
+        self.send_request(reqwest::Method::GET, path, None, deadline)
+    }
+
+    /// [`Self::send`] with any method and an optional JSON body.
+    fn send_request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        json_body: Option<Vec<u8>>,
+        deadline: Option<Duration>,
+    ) -> Result<Response, ChainClientError> {
+        self.send_request_with(method, path, json_body, deadline, map_transport_error)
+    }
+
+    /// [`Self::send_request`] with the caller's mapping of a failed send.
+    fn send_request_with(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        json_body: Option<Vec<u8>>,
+        deadline: Option<Duration>,
+        send_error: impl FnOnce(reqwest::Error) -> ChainClientError,
+    ) -> Result<Response, ChainClientError> {
         if self.cancelled.load(Ordering::SeqCst) {
             return Err(ChainClientError::ShuttingDown(
                 "wallet daemon shutdown".to_string(),
@@ -280,11 +337,19 @@ impl HttpChainClient {
             .map_err(|_| ChainClientError::Protocol("invalid chain endpoint URL".to_string()))?;
         let value = HeaderValue::from_bytes(self.api_key.expose())
             .map_err(|_| ChainClientError::Protocol("API key is not a valid header".to_string()))?;
-        let mut request = self.client.get(url).header(API_KEY_HEADER, value);
+        let mut request = self
+            .client
+            .request(method, url)
+            .header(API_KEY_HEADER, value);
         if let Some(deadline) = deadline {
             request = request.timeout(deadline);
         }
-        let response = request.send().map_err(map_transport_error)?;
+        if let Some(body) = json_body {
+            request = request
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body);
+        }
+        let response = request.send().map_err(send_error)?;
         if self.cancelled.load(Ordering::SeqCst) {
             return Err(ChainClientError::ShuttingDown(
                 "wallet daemon shutdown".to_string(),
@@ -663,8 +728,103 @@ impl ChainClient for HttpChainClient {
         }))
     }
 
+    /// The plain `GET`. A `503` whose bounded body names
+    /// [`wire::SPENDING_CONTEXT_OVER_BUDGET_REASON`] is
+    /// [`ChainClientError::SpendingContextOverBudget`]; any other `503`, or
+    /// one whose body does not arrive within two seconds, is unavailable, as
+    /// before.
     fn spending_context(&self) -> Result<wire::SpendingContext, ChainClientError> {
-        self.get_json("api/v1/chain/spending-context")
+        let body = self.outside_runtime(|| {
+            let response = self.send(SPENDING_CONTEXT_PATH, None)?;
+            let status = response.status();
+            if status.is_success() {
+                return read_body(response, self.max_response_body_bytes).map_err(Into::into);
+            }
+            if status == StatusCode::SERVICE_UNAVAILABLE {
+                return Err(
+                    match read_body_within(
+                        response,
+                        SPENDING_ERROR_BODY_BYTES,
+                        SPENDING_ERROR_BODY_DEADLINE,
+                    ) {
+                        Some(Ok(body)) if names_over_budget(&body) => {
+                            ChainClientError::SpendingContextOverBudget(
+                                "the node's pool does not fit the spending context budget".into(),
+                            )
+                        }
+                        _ => ChainClientError::Unavailable(format!("node returned HTTP {status}")),
+                    },
+                );
+            }
+            Err(self.status_error(response)?)
+        })?;
+        parse_json(&body)
+    }
+
+    /// `POST`s the request. A node that predates that form answers `404` or
+    /// `405`; that answer is [`ChainClientError::Unsupported`] and pauses the
+    /// request for [`SPENDING_REQUEST_FORM_RETRY`]. A request that is not
+    /// delivered, because its connection is refused, does not open within the
+    /// connect timeout, or is closed or reset while the request is sent, or a
+    /// `413` from a proxy that limits request bodies, pauses it for
+    /// [`SPENDING_REQUEST_TRANSPORT_RETRY`]. Once the request is sent, a
+    /// timeout waiting for the answer and a failure or timeout while reading
+    /// its body do not pause it. A node busy with another context answers
+    /// before reading the body, which can also arrive as a connection reset
+    /// while the request is sent and pause the request; the `GET` answer is
+    /// kept meanwhile. While paused the request is not sent and the answer is
+    /// `Unsupported`.
+    fn spending_context_for(
+        &self,
+        request: &wire::SpendingContextRequest,
+    ) -> Result<wire::SpendingContext, ChainClientError> {
+        if self.spending_request_paused() {
+            return Err(ChainClientError::Unsupported);
+        }
+        let body = serde_json::to_vec(request)
+            .map_err(|_| ChainClientError::Protocol("invalid spending context request".into()))?;
+        if body.len() > wire::MAX_SPENDING_CONTEXT_REQUEST_BYTES {
+            return Err(ChainClientError::Protocol(
+                "spending context request exceeds its body limit".into(),
+            ));
+        }
+        let answered = self.outside_runtime(|| {
+            let response = self.send_request_with(
+                reqwest::Method::POST,
+                SPENDING_CONTEXT_PATH,
+                Some(body),
+                None,
+                |error| {
+                    // The request was not delivered: its connection failed,
+                    // or did not open within the connect timeout (still
+                    // reported as a timeout). A timeout waiting for the
+                    // answer to a sent request does not pause it.
+                    if !error.is_timeout() || error.is_connect() {
+                        self.pause_spending_request(SPENDING_REQUEST_TRANSPORT_RETRY);
+                    }
+                    map_transport_error(error)
+                },
+            )?;
+            match response.status() {
+                status if status.is_success() => {
+                    read_body(response, self.max_response_body_bytes).map_err(Into::into)
+                }
+                StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => {
+                    self.pause_spending_request(SPENDING_REQUEST_FORM_RETRY);
+                    Err(ChainClientError::Unsupported)
+                }
+                StatusCode::PAYLOAD_TOO_LARGE => {
+                    self.pause_spending_request(SPENDING_REQUEST_TRANSPORT_RETRY);
+                    Err(ChainClientError::Unsupported)
+                }
+                _ => Err(self.status_error(response)?),
+            }
+        });
+        // A failure while reading the answer's body does not pause it: the
+        // node answered.
+        let body = answered?;
+        *self.spending_request_paused_until.lock() = None;
+        parse_json(&body)
     }
 
     fn block_at(&self, height: u32, tip: CommittedTip) -> Result<ChainBlock, ChainClientError> {
@@ -849,6 +1009,21 @@ impl ChainClient for HttpChainClient {
     }
 }
 
+/// Whether a V1 error body names the over-budget spending-context reason.
+/// Only the reason is compared; the body is never surfaced.
+fn names_over_budget(body: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Envelope {
+        error: Inner,
+    }
+    #[derive(serde::Deserialize)]
+    struct Inner {
+        reason: String,
+    }
+    serde_json::from_slice::<Envelope>(body)
+        .is_ok_and(|envelope| envelope.error.reason == wire::SPENDING_CONTEXT_OVER_BUDGET_REASON)
+}
+
 pub(crate) fn rpc_status_error(status: StatusCode) -> ChainClientError {
     match status {
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => ChainClientError::Unauthorized,
@@ -912,6 +1087,24 @@ fn read_body(response: Response, limit: usize) -> Result<Vec<u8>, BodyError> {
         return Err(BodyError::TooLarge { limit });
     }
     Ok(body)
+}
+
+/// [`read_body`] within `deadline`, or `None` when the body has not arrived
+/// by then. The read runs on its own thread; one that is still waiting ends
+/// with the request's own timeout or when the connection closes.
+fn read_body_within(
+    response: Response,
+    limit: usize,
+    deadline: Duration,
+) -> Option<Result<Vec<u8>, BodyError>> {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("wallet-chain-error-body".into())
+        .spawn(move || {
+            let _ = sender.send(read_body(response, limit));
+        })
+        .ok()?;
+    receiver.recv_timeout(deadline).ok()
 }
 
 /// Body fetch for one `blocks-since` page: the same ceiling as every other
@@ -2212,5 +2405,212 @@ mod tests {
             "the api key must be redacted: {debug}"
         );
         assert!(debug.contains("[REDACTED]"), "{debug}");
+    }
+
+    /// A node or proxy that sends the `503` headers of a spending-context
+    /// answer and then stalls on the body is unavailable after the short
+    /// reason deadline, not after the request timeout.
+    #[test]
+    fn stalled_spending_context_503_body_is_unavailable_at_the_reason_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut request = Vec::new();
+            while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                let mut buffer = [0; 1024];
+                let count = stream.read(&mut buffer).unwrap();
+                assert!(count > 0, "request must contain headers");
+                request.extend_from_slice(&buffer[..count]);
+            }
+            assert!(request.starts_with(b"GET /api/v1/chain/spending-context HTTP/1.1\r\n"));
+            stream
+                .write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 200\r\n\r\n{\"error\":",
+                )
+                .unwrap();
+            stream.flush().unwrap();
+            // Hold the connection open with the body unfinished.
+            let _ = wait.recv_timeout(Duration::from_secs(30));
+        });
+        let client = HttpChainClient::with_timeouts(
+            Url::parse(&format!("http://{address}/")).unwrap(),
+            ApiKey::from_test(b"secret".to_vec()),
+            Duration::from_secs(1),
+            Duration::from_secs(20),
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        let result = client.spending_context();
+        let elapsed = started.elapsed();
+        done.send(()).unwrap();
+        handle.join().unwrap();
+        assert!(
+            matches!(result, Err(ChainClientError::Unavailable(_))),
+            "{result:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "a stalled 503 body is given up after the reason deadline, took {elapsed:?}"
+        );
+    }
+
+    /// Read one request's headers from `stream`.
+    fn read_request_head(stream: &mut std::net::TcpStream) -> Vec<u8> {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut request = Vec::new();
+        while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+            let mut buffer = [0; 1024];
+            let count = stream.read(&mut buffer).unwrap();
+            assert!(count > 0, "request must contain headers");
+            request.extend_from_slice(&buffer[..count]);
+        }
+        request
+    }
+
+    /// A node that answers the spending-context `POST` with `200` headers and
+    /// then stalls on the body took the request: reading the body times out,
+    /// the error is returned, and the request is not paused.
+    #[test]
+    fn a_stalled_spending_request_answer_body_does_not_pause_the_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_request_head(&mut stream);
+            assert!(request.starts_with(b"POST /api/v1/chain/spending-context HTTP/1.1\r\n"));
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 200\r\n\r\n{\"tip\":",
+                )
+                .unwrap();
+            stream.flush().unwrap();
+            // Hold the connection open with the body unfinished.
+            let _ = wait.recv_timeout(Duration::from_secs(30));
+        });
+        let client = HttpChainClient::with_timeouts(
+            Url::parse(&format!("http://{address}/")).unwrap(),
+            ApiKey::from_test(b"secret".to_vec()),
+            Duration::from_secs(5),
+            Duration::from_millis(500),
+        )
+        .unwrap();
+        let answer = client.spending_context_for(&wire::SpendingContextRequest::default());
+        done.send(()).unwrap();
+        handle.join().unwrap();
+        assert!(answer.is_err(), "{answer:?}");
+        assert!(!client.spending_request_paused());
+    }
+
+    /// A node that closes the connection while a large request body is still
+    /// being sent, as an older node can, did not take the request: the
+    /// request is paused.
+    #[test]
+    fn a_connection_closed_while_the_spending_request_is_sent_pauses_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_request_head(&mut stream);
+            assert!(request.starts_with(b"POST /api/v1/chain/spending-context HTTP/1.1\r\n"));
+            // Close with most of the body unread and no answer.
+            drop(stream);
+        });
+        let request = wire::SpendingContextRequest {
+            relevant_box_ids: (0..16_000).map(|index| format!("{index:064x}")).collect(),
+            ..Default::default()
+        };
+        assert!(serde_json::to_vec(&request).unwrap().len() > 1024 * 1024);
+        let client = HttpChainClient::with_timeouts(
+            Url::parse(&format!("http://{address}/")).unwrap(),
+            ApiKey::from_test(b"secret".to_vec()),
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let answer = client.spending_context_for(&request);
+        handle.join().unwrap();
+        assert!(
+            matches!(answer, Err(ChainClientError::Transport(_))),
+            "{answer:?}"
+        );
+        assert!(client.spending_request_paused());
+    }
+
+    /// A loopback listener whose accept queue is full, with the connections
+    /// that fill it. The kernel drops further connection attempts, so a
+    /// client's connect does not complete.
+    #[cfg(target_os = "linux")]
+    fn listener_that_takes_no_connections() -> (TcpListener, Vec<std::net::TcpStream>) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        let listener = runtime.block_on(async {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            socket.listen(0).unwrap().into_std().unwrap()
+        });
+        let address = listener.local_addr().unwrap();
+        let mut held = Vec::new();
+        loop {
+            match std::net::TcpStream::connect_timeout(&address, Duration::from_millis(200)) {
+                Ok(stream) => held.push(stream),
+                Err(error) if error.kind() == std::io::ErrorKind::TimedOut => break,
+                Err(error) => panic!("filling the accept queue: {error}"),
+            }
+            assert!(held.len() < 16, "the accept queue did not fill");
+        }
+        (listener, held)
+    }
+
+    /// A spending-context `POST` whose connection does not open within the
+    /// connect timeout is still reported as a timeout, and pauses the request
+    /// as a failed connection does. A node that takes the request and does
+    /// not answer within the total timeout does not pause it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spending_request_pauses_after_a_connect_timeout_only() {
+        let request = wire::SpendingContextRequest::default();
+        let (unopened, _held) = listener_that_takes_no_connections();
+        let client = HttpChainClient::with_timeouts(
+            Url::parse(&format!("http://{}/", unopened.local_addr().unwrap())).unwrap(),
+            ApiKey::from_test(b"secret".to_vec()),
+            Duration::from_millis(200),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let answer = client.spending_context_for(&request);
+        assert!(
+            matches!(answer, Err(ChainClientError::Timeout(_))),
+            "{answer:?}"
+        );
+        assert!(client.spending_request_paused());
+        assert!(matches!(
+            client.spending_context_for(&request),
+            Err(ChainClientError::Unsupported)
+        ));
+
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = HttpChainClient::with_timeouts(
+            Url::parse(&format!("http://{}/", silent.local_addr().unwrap())).unwrap(),
+            ApiKey::from_test(b"secret".to_vec()),
+            Duration::from_secs(5),
+            Duration::from_millis(300),
+        )
+        .unwrap();
+        let answer = client.spending_context_for(&request);
+        assert!(
+            matches!(answer, Err(ChainClientError::Timeout(_))),
+            "{answer:?}"
+        );
+        assert!(!client.spending_request_paused());
     }
 }

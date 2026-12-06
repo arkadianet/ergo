@@ -29,6 +29,7 @@ const EXCLUSION_REASONS = {
   data_input_unavailable: 'a data input is not available',
   malformed_transaction: 'could not be decoded',
   consensus_validation_failed: 'failed validation for this block',
+  failed_work_budget: 'left for a later build: this build spent its budget for failed validations',
   final_fee_or_section_budget: 'trimmed so the fee transaction and block section fit',
 };
 const REQUIRED = 'required_';

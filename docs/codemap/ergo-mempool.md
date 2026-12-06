@@ -9,8 +9,9 @@ staging, and reorg maintenance. Consensus validation is delegated to
 ## Start here
 
 - `src/mempool.rs`: `Mempool`, its production drivers `process`, `check`,
-  `on_tip_change`, `tick_revalidation`, `recheck_and_evict`, `recheck_ids`, and
-  `invalidate`, plus read projections, peer cleanup, and epoch demotion.
+  `on_tip_change`, `tick_revalidation`, `recheck_and_evict`, `recheck_ids`,
+  `invalidate`, and `evict_candidate_failures`, plus read projections, peer
+  cleanup, and epoch demotion.
 - `src/admission/mod.rs`: the single-transaction decision and commit paths.
 - `src/pool.rs`: `OrderedPool`, `Entry`, reverse indexes, family weights, and
   the retained frontier for bounded descendant eviction.

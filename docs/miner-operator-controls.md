@@ -11,6 +11,54 @@ Exclusions name the transactions the build considered and left out, with the
 reason. A reason starting with `required_` marks a block-policy requirement
 that this template does not satisfy; the panel lists those first and work is
 published without them (see [miner-block-policy.md](miner-block-policy.md)).
+
+Mempool admission checks scripts against a predicted next block that uses the
+generator point as miner key, the tip timestamp plus one and no votes; a
+candidate uses this node's key, the clock and its votes. A transaction whose
+script reads those values can pass admission and fail every candidate. The
+builder remembers such a failure: later builds on the same parent leave the
+transaction out without validating it again (`consensus_validation_failed`),
+and at the next height it is tried after the other public transactions, with
+the public transactions that depend on it (required and private transactions
+keep their place). After it has failed at three heights with no pass in
+between, the node evicts it and its descendants from the mempool and does not
+fetch its ID from peers again while the invalidation cache holds it. A
+transaction submitted directly through the API still goes through admission.
+
+Each validation is limited to the cost the candidate can still accept; a
+transaction stopped by that limit is reported as `cost_budget` and is not a
+suspect. A stop the admission cost did not predict (the admission cost fit what
+remained) puts the transaction after the other public transactions at the next
+height, as does a stop in an otherwise empty candidate with no storage-rent
+claim or prioritized transactions in it. A stop the admission cost did not
+predict counts towards eviction like a failure when it comes at a remaining
+cost of at least `[mempool] max_tx_cost`: the transaction needs more under the
+candidate context than the mempool accepts for one transaction.
+
+Consensus failures and stops the admission cost did not predict share a budget
+of one maximum block cost per build. The budget is checked before each
+validation, so a build can go over it by at most one transaction's validation,
+which is limited to the cost the candidate can still accept. Once it is spent,
+the transactions that still need script validation are left for a later build
+(`failed_work_budget`),
+and the node schedules another build on the same parent under the usual
+candidate refresh interval. Later builds on the same parent skip the remembered
+results and reach further down the order. A build that could remember none of
+its new results (the memory holds 4,096 per parent, after dropping transactions
+that left the pool) does not schedule another build. Stops the admission cost
+predicted have a budget of their own of one maximum block cost, checked the
+same way; beyond it, transactions whose admission cost exceeds what remains are
+reported as
+`cost_budget` without validation, while those whose admission cost fits are
+still validated. The admission cost can be higher than the cost under the
+candidate context, so the node schedules another build for those too, on the
+same terms.
+Requested transactions are always validated. In a requested build under this
+node's reward key, a requested transaction that passes counts as a pass: its
+failure count is cleared and a queued eviction is withdrawn. Requested builds
+under a reward key other than this node's do not read or change the remembered
+results.
+
 Header votes and extension fields show the commitments actually present in that
 template. All ERG and token quantities in the inspection API are decimal strings;
 browser clients must keep them as strings or use `BigInt`.

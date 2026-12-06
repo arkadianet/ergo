@@ -132,6 +132,9 @@ pub(super) fn build_subsystem(
         config.mining_config.max_storage_rent_claims,
     )
     .with_template_retention_ms(config.mining_config.template_retention_ms)
+    // The mempool's own per-transaction cost limit: a transaction that needs
+    // more under the candidate context is evicted like a candidate failure.
+    .with_mempool_tx_cost_limit(config.mempool_config.max_tx_cost)
     // Same EIP-27 rules the block validator and mempool use, so a candidate
     // can never carry an EIP-27-invalid emission / fee / storage-rent /
     // selected tx that block validation would later reject.
