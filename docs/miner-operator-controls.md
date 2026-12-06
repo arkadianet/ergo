@@ -46,7 +46,9 @@ that left the pool) does not schedule another build. Stops the admission cost
 predicted have a budget of their own of one maximum block cost; beyond it,
 transactions whose admission cost exceeds what remains are reported as
 `cost_budget` without validation, while those whose admission cost fits are
-still validated.
+still validated. The admission cost can be higher than the cost under the
+candidate context, so the node schedules another build for those too, on the
+same terms.
 Requested builds under a reward key other than this node's do not read or
 change the remembered results.
 

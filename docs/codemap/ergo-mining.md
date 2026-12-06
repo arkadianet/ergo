@@ -43,8 +43,8 @@ ergo-crypto, ergo-validation, ergo-state, ergo-mempool
   suspect-id slot (`record_suspects` merges / `take_suspects`), candidate
   validation memory (`candidate_failures`, given the mempool's `max_tx_cost`
   by `with_mempool_tx_cost_limit`), eviction queue
-  (`queue_candidate_evictions` / `withdraw_candidate_evictions` /
-  `take_candidate_evictions`) and the count of
+  (`CandidateEvictionQueue`: `queue_candidate_evictions`, withdrawn by a pass
+  as it happens, drained under its lock by `evict_candidates`) and the count of
   builds that left work for later (`builds_that_left_work`).
 - `src/config.rs` — `MiningConfig` (parsed `[mining]` TOML) + `validate`.
 - `src/error.rs` — `MiningError` taxonomy.
@@ -74,7 +74,8 @@ ergo-crypto, ergo-validation, ergo-state, ergo-mempool
   `CANDIDATE_FAILURE_EVICTION_HEIGHTS` failing heights, also counting stops the
   admission cost did not predict when they come at a remaining cost of at least
   the mempool's `max_tx_cost`; whether the latest selection left work for a later
-  build).
+  build), and `CandidateEvictionQueue`, the eviction queue shared with the
+  handle.
 - `src/tx_selection.rs` — pure budget-tracking selection half
   (`select_by_budget`, `DEFAULT_COST_SAFETY_GAP`).
 - `src/extension_builder.rs` — candidate Extension fields: packed NIPoPoW

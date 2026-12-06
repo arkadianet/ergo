@@ -568,14 +568,15 @@ pub(super) fn handle_mempool_tick(state: &mut NodeState, mining_handle: Option<&
     // although they pass under the mempool's predicted context. The builder
     // made the decision against real candidates, so no tip context is needed
     // here and the eviction does not wait for the fully-synced gate below.
+    // The eviction runs under the queue's lock: an id that passes a build
+    // still running is withdrawn before it or passes after it.
     if let Some(handle) = mining_handle {
-        let ids = handle.take_candidate_evictions();
-        if !ids.is_empty() {
-            let actions = state.mempool.evict_candidate_failures(&ids, Instant::now());
-            if !actions.is_empty() {
-                let routed = route_mempool_actions(state, actions);
-                flush_actions(state, routed);
-            }
+        let actions = handle
+            .evict_candidates(|ids| state.mempool.evict_candidate_failures(ids, Instant::now()))
+            .unwrap_or_default();
+        if !actions.is_empty() {
+            let routed = route_mempool_actions(state, actions);
+            flush_actions(state, routed);
         }
     }
 

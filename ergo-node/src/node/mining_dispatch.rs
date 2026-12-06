@@ -98,7 +98,7 @@ pub(super) fn mempool_refresh_due(
 
 /// The revision the same-parent refresh follows: the mempool's own revision
 /// plus the number of Full builds that left transactions for a later build
-/// because their budget for failed validations was spent
+/// because a validation budget was spent
 /// ([`MiningHandle::builds_that_left_work`]). Both counters only grow, so the
 /// sum changes whenever either does: a build that left work schedules a
 /// refresh under the usual debounce, as a pool change does. Each such

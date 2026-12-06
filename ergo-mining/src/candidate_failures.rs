@@ -59,7 +59,7 @@
 //! Unavailable inputs and budget exclusions never count towards eviction.
 //!
 //! Selection also notes when it left transactions for a later build because
-//! its budget for failed validations was spent
+//! its budget for failed validations or for predicted cost stops was spent
 //! ([`CandidateFailures::take_left_work`]); the engine then asks for
 //! another build on the same parent, which skips the remembered results and
 //! reaches further down the order. A build that could remember none of its new
@@ -69,11 +69,14 @@
 //! The engine reports the transactions that failed in a build as suspects
 //! whatever happens to the build ([`CandidateFailures::take_build_failures`]),
 //! since later builds on the parent skip them. A transaction queued for
-//! eviction that passes a later build before the queue is drained is
-//! withdrawn from the queue
-//! ([`CandidateFailures::take_withdrawn_evictions`]).
+//! eviction that passes a later build is withdrawn from the shared
+//! [`CandidateEvictionQueue`] at the moment it passes
+//! ([`CandidateFailures::watch_eviction_queue`]). The node evicts under the
+//! queue's lock ([`CandidateEvictionQueue::evict_with`]), so a pass either
+//! withdraws the id before the eviction or comes after it.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 use ergo_primitives::digest::Digest32;
 use ergo_ser::pre_header::PreHeaderVotes;
@@ -209,10 +212,12 @@ pub struct CandidateFailures {
     remembered_new: bool,
     /// Ids that failed validation in the latest build, not yet taken.
     build_failures: Vec<Digest32>,
-    /// Ids waiting in the handle's eviction queue as the latest build began.
+    /// Ids waiting in the eviction queue as the latest build began. Only a
+    /// build adds to the queue, after selection, so a pass needs the queue's
+    /// lock only for these.
     queued_evictions: HashSet<Digest32>,
-    /// Ids from `queued_evictions` that passed validation, not yet taken.
-    withdrawn_evictions: Vec<Digest32>,
+    /// The handle's eviction queue, for passes to withdraw from.
+    eviction_queue: Option<CandidateEvictionQueue>,
     /// The mempool's per-transaction cost limit, when known (see the module
     /// docs). Kept when the memory starts over.
     tx_cost_limit: Option<u64>,
@@ -391,7 +396,7 @@ impl CandidateFailures {
     }
 
     /// The current selection left transactions for a later build because its
-    /// budget for failed validations was spent.
+    /// budget for failed validations or for predicted cost stops was spent.
     pub(crate) fn note_left_work(&mut self) {
         self.left_work = true;
     }
@@ -410,7 +415,8 @@ impl CandidateFailures {
     }
 
     /// `tx_id` passed validation under the current context. A pass withdraws
-    /// an eviction still waiting in the handle's queue.
+    /// an eviction still waiting in the watched queue at once (see
+    /// [`Self::watch_eviction_queue`]).
     pub(crate) fn record_pass(&mut self, tx_id: &Digest32) {
         if !self.records.is_empty() {
             self.records.remove(tx_id);
@@ -419,7 +425,9 @@ impl CandidateFailures {
             self.current.remove(tx_id);
         }
         if !self.queued_evictions.is_empty() && self.queued_evictions.remove(tx_id) {
-            self.withdrawn_evictions.push(*tx_id);
+            if let Some(queue) = &self.eviction_queue {
+                queue.withdraw(std::slice::from_ref(tx_id));
+            }
         }
     }
 
@@ -435,18 +443,13 @@ impl CandidateFailures {
         std::mem::take(&mut self.build_failures)
     }
 
-    /// Set the ids waiting in the handle's eviction queue before a build. A
-    /// pass in the build withdraws them ([`Self::take_withdrawn_evictions`]).
-    pub fn set_queued_evictions(&mut self, ids: impl IntoIterator<Item = Digest32>) {
+    /// Watch the handle's eviction queue for a build: a pass in the build
+    /// removes the id from `queue` at once, so a drain that runs while the
+    /// build is still going does not evict it.
+    pub fn watch_eviction_queue(&mut self, queue: CandidateEvictionQueue) {
         self.queued_evictions.clear();
-        self.queued_evictions.extend(ids);
-        self.withdrawn_evictions.clear();
-    }
-
-    /// Take the queued ids (see [`Self::set_queued_evictions`]) that passed
-    /// validation, for the engine to withdraw from the eviction queue.
-    pub fn take_withdrawn_evictions(&mut self) -> Vec<Digest32> {
-        std::mem::take(&mut self.withdrawn_evictions)
+        self.queued_evictions.extend(queue.snapshot());
+        self.eviction_queue = Some(queue);
     }
 
     fn remember(&mut self, tx_id: Digest32, cost: u64) {
@@ -461,6 +464,84 @@ impl CandidateFailures {
         } else {
             self.unremembered = true;
         }
+    }
+}
+
+/// Ids to evict from the mempool after failing candidate validation at
+/// [`CANDIDATE_FAILURE_EVICTION_HEIGHTS`] heights, shared by the build worker
+/// and the node's action loop. Bounded and without duplicates. A pass in a
+/// build withdraws its id under the same lock the node evicts under
+/// ([`Self::evict_with`]), so the node never evicts an id that passed before
+/// the eviction. A poisoned lock reads as an empty queue: the queue is an
+/// eviction signal, never consensus state.
+#[derive(Debug, Clone, Default)]
+pub struct CandidateEvictionQueue(Arc<Mutex<Vec<Digest32>>>);
+
+impl CandidateEvictionQueue {
+    /// Add `ids`, skipping those already queued, up to
+    /// [`MAX_REMEMBERED_TRANSACTIONS`].
+    pub fn queue(&self, ids: Vec<Digest32>) {
+        if ids.is_empty() {
+            return;
+        }
+        if let Ok(mut slot) = self.0.lock() {
+            for id in ids {
+                if slot.len() >= MAX_REMEMBERED_TRANSACTIONS {
+                    break;
+                }
+                if !slot.contains(&id) {
+                    slot.push(id);
+                }
+            }
+        }
+    }
+
+    /// The ids waiting in the queue.
+    pub fn snapshot(&self) -> Vec<Digest32> {
+        match self.0.lock() {
+            Ok(slot) => slot.clone(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Remove `ids`: they passed candidate validation after their eviction was
+    /// queued. Ids already taken are not affected.
+    pub fn withdraw(&self, ids: &[Digest32]) {
+        // Up to this many ids are looked up by a scan; more go into a set.
+        const SCANNED_IDS: usize = 8;
+        if ids.is_empty() {
+            return;
+        }
+        let Ok(mut slot) = self.0.lock() else {
+            return;
+        };
+        if ids.len() <= SCANNED_IDS {
+            slot.retain(|id| !ids.contains(id));
+        } else {
+            let ids: HashSet<&Digest32> = ids.iter().collect();
+            slot.retain(|id| !ids.contains(id));
+        }
+    }
+
+    /// Take every queued id.
+    pub fn take(&self) -> Vec<Digest32> {
+        match self.0.lock() {
+            Ok(mut slot) => std::mem::take(&mut *slot),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Take every queued id and run `evict` on them while holding the queue's
+    /// lock, so a pass recorded during a build cannot fall between taking an
+    /// id and evicting it. `None` when the queue is empty. `evict` must not
+    /// use the queue or the handle's validation memory.
+    pub fn evict_with<R>(&self, evict: impl FnOnce(&[Digest32]) -> R) -> Option<R> {
+        let mut slot = self.0.lock().ok()?;
+        if slot.is_empty() {
+            return None;
+        }
+        let ids = std::mem::take(&mut *slot);
+        Some(evict(&ids))
     }
 }
 
@@ -821,21 +902,58 @@ mod tests {
     }
 
     #[test]
-    fn a_pass_withdraws_a_queued_eviction() {
+    fn a_pass_withdraws_a_queued_eviction_at_once() {
+        let queue = CandidateEvictionQueue::default();
+        queue.queue(vec![id(1), id(2)]);
         let mut memory = CandidateFailures::default();
-        memory.set_queued_evictions([id(1), id(2)]);
+        memory.watch_eviction_queue(queue.clone());
         memory.begin(&ctx(10, 1));
         memory.record_pass(&id(1));
+        // Withdrawn while the build is still going: a drain now skips it.
+        assert_eq!(queue.snapshot(), vec![id(2)]);
         memory.record_pass(&id(1));
         memory.record_pass(&id(3));
         memory.record_failure(id(2));
-        assert_eq!(memory.take_withdrawn_evictions(), vec![id(1)]);
-        assert!(memory.take_withdrawn_evictions().is_empty());
+        assert_eq!(queue.evict_with(<[Digest32]>::to_vec), Some(vec![id(2)]));
+        assert_eq!(queue.evict_with(<[Digest32]>::to_vec), None);
         // The next build starts from the queue as it is then.
-        memory.set_queued_evictions([id(3)]);
+        queue.queue(vec![id(3)]);
+        memory.watch_eviction_queue(queue.clone());
         memory.record_pass(&id(2));
         memory.record_pass(&id(3));
-        assert_eq!(memory.take_withdrawn_evictions(), vec![id(3)]);
+        assert!(queue.take().is_empty());
+    }
+
+    #[test]
+    fn a_pass_during_an_eviction_waits_for_it() {
+        let queue = CandidateEvictionQueue::default();
+        queue.queue(vec![id(1)]);
+        let mut memory = CandidateFailures::default();
+        memory.watch_eviction_queue(queue.clone());
+        let (taken_tx, taken_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let node = {
+            let queue = queue.clone();
+            std::thread::spawn(move || {
+                queue.evict_with(|ids| {
+                    taken_tx.send(()).unwrap();
+                    go_rx.recv().unwrap();
+                    ids.to_vec()
+                })
+            })
+        };
+        taken_rx.recv().unwrap();
+        let build = std::thread::spawn(move || {
+            memory.record_pass(&id(1));
+            memory
+        });
+        // The pass blocks on the queue's lock until the eviction is done.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!build.is_finished());
+        go_tx.send(()).unwrap();
+        assert_eq!(node.join().unwrap(), Some(vec![id(1)]));
+        build.join().unwrap();
+        assert!(queue.snapshot().is_empty());
     }
 
     #[test]

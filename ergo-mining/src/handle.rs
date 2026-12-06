@@ -534,9 +534,10 @@ pub struct MiningHandle {
     /// duration of a Full build; the action loop never takes this lock.
     candidate_failures: Arc<Mutex<crate::candidate_failures::CandidateFailures>>,
     /// Ids that failed candidate validation at enough heights to be evicted
-    /// from the mempool. Appended after each Full build and drained by the
-    /// action loop ([`MiningHandle::take_candidate_evictions`]).
-    candidate_evictions: Arc<Mutex<Vec<Digest32>>>,
+    /// from the mempool. Appended after each Full build, withdrawn by a pass
+    /// in a build, and drained by the action loop
+    /// ([`MiningHandle::evict_candidates`]).
+    candidate_evictions: crate::candidate_failures::CandidateEvictionQueue,
     /// Count of Full builds that left transactions for a later build (see
     /// [`MiningHandle::builds_that_left_work`]).
     builds_left_work: Arc<std::sync::atomic::AtomicU64>,
@@ -602,7 +603,7 @@ impl MiningHandle {
                     ergo_mempool::MempoolConfig::default().max_tx_cost,
                 ),
             )),
-            candidate_evictions: Arc::new(Mutex::new(Vec::new())),
+            candidate_evictions: Default::default(),
             builds_left_work: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
@@ -1041,51 +1042,29 @@ impl MiningHandle {
     /// heights. Unlike suspects these accumulate until drained; the queue is
     /// bounded and ignores duplicates.
     pub fn queue_candidate_evictions(&self, ids: Vec<Digest32>) {
-        if ids.is_empty() {
-            return;
-        }
-        if let Ok(mut slot) = self.candidate_evictions.lock() {
-            for id in ids {
-                if slot.len() >= crate::candidate_failures::MAX_REMEMBERED_TRANSACTIONS {
-                    break;
-                }
-                if !slot.contains(&id) {
-                    slot.push(id);
-                }
-            }
-        }
+        self.candidate_evictions.queue(ids);
     }
 
-    /// The ids waiting in the eviction queue, for a build to withdraw those
-    /// that pass ([`Self::withdraw_candidate_evictions`]).
+    /// The ids waiting in the eviction queue.
     pub fn queued_candidate_evictions(&self) -> Vec<Digest32> {
-        match self.candidate_evictions.lock() {
-            Ok(slot) => slot.clone(),
-            Err(_) => Vec::new(),
-        }
+        self.candidate_evictions.snapshot()
+    }
+
+    /// The eviction queue itself, for a build's validation memory to withdraw
+    /// the ids that pass at the moment they pass
+    /// ([`CandidateFailures::watch_eviction_queue`](crate::candidate_failures::CandidateFailures::watch_eviction_queue)).
+    pub fn candidate_eviction_queue(&self) -> crate::candidate_failures::CandidateEvictionQueue {
+        self.candidate_evictions.clone()
     }
 
     /// Remove `ids` from the eviction queue: they passed candidate validation
     /// after their eviction was queued. Ids already drained are not affected.
     pub fn withdraw_candidate_evictions(&self, ids: &[Digest32]) {
-        // Up to this many ids are looked up by a scan; more go into a set.
-        const SCANNED_IDS: usize = 8;
-        if ids.is_empty() {
-            return;
-        }
-        let Ok(mut slot) = self.candidate_evictions.lock() else {
-            return;
-        };
-        if ids.len() <= SCANNED_IDS {
-            slot.retain(|id| !ids.contains(id));
-        } else {
-            let ids: std::collections::HashSet<&Digest32> = ids.iter().collect();
-            slot.retain(|id| !ids.contains(id));
-        }
+        self.candidate_evictions.withdraw(ids);
     }
 
     /// A Full build on the live parent left transactions for a later build
-    /// (its budget for failed validations was spent). Bumps
+    /// (a validation budget was spent). Bumps
     /// [`Self::builds_that_left_work`].
     pub fn note_build_left_work(&self) {
         self.builds_left_work
@@ -1104,13 +1083,19 @@ impl MiningHandle {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Drain the ids queued by [`Self::queue_candidate_evictions`] for the
-    /// action loop to evict from the mempool.
+    /// Drain the ids queued by [`Self::queue_candidate_evictions`].
     pub fn take_candidate_evictions(&self) -> Vec<Digest32> {
-        match self.candidate_evictions.lock() {
-            Ok(mut slot) => std::mem::take(&mut *slot),
-            Err(_) => Vec::new(),
-        }
+        self.candidate_evictions.take()
+    }
+
+    /// Drain the queued ids and evict them with `evict` while holding the
+    /// queue's lock, so an id that passes a build that is still running is
+    /// either withdrawn before this takes the queue or passes after `evict`
+    /// returns. `None` when nothing is queued. `evict` must not call back into
+    /// the eviction queue or [`Self::candidate_failures`] (a build holds that
+    /// lock and may wait on this one).
+    pub fn evict_candidates<R>(&self, evict: impl FnOnce(&[Digest32]) -> R) -> Option<R> {
+        self.candidate_evictions.evict_with(evict)
     }
 
     /// Enable (or disable) storage-rent self-claiming and set the per-block
@@ -2001,6 +1986,24 @@ mod tests {
             handle.take_candidate_evictions(),
             (1..=20).step_by(2).map(id).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn a_pass_during_a_build_is_not_evicted_by_a_drain_before_the_build_ends() {
+        let handle = base_handle();
+        let id = |byte| Digest32::from_bytes([byte; 32]);
+        handle.queue_candidate_evictions(vec![id(1), id(2)]);
+        // A build is running: it holds the validation memory.
+        let mut failures = handle.candidate_failures();
+        failures.watch_eviction_queue(handle.candidate_eviction_queue());
+        failures.record_pass(&id(1));
+        // The action loop drains before the build ends.
+        assert_eq!(
+            handle.evict_candidates(<[Digest32]>::to_vec),
+            Some(vec![id(2)])
+        );
+        drop(failures);
+        assert_eq!(handle.evict_candidates(<[Digest32]>::to_vec), None);
     }
 
     #[test]

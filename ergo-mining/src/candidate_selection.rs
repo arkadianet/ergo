@@ -62,7 +62,10 @@
 //!     transaction later in the order can still fill the candidate. Once it is
 //!     spent, transactions whose admission cost exceeds the remaining cost are
 //!     left out as `cost_budget` without validation; those whose admission
-//!     cost fits are still validated.
+//!     cost fits are still validated. The memory notes the skipped ones as
+//!     left work, so a later build on the same parent, which skips the stops
+//!     remembered so far, validates them (under the same rule about kept
+//!     results).
 
 use std::collections::{HashMap, HashSet};
 
@@ -673,10 +676,14 @@ fn select_ordered_entries_cancellable(
 
         // The admission cost exceeds what remains, so a stop is predicted.
         // Once the budget for such stops is spent, leave the transaction out
-        // without validating it: a later build would find the same remaining
-        // cost, so no build is asked for.
+        // without validating it. The admission cost is not a lower bound, so
+        // it may still fit: a later build on the same parent skips the stops
+        // remembered so far and spends its budget further down the order.
         let predicted_stop = entry.cost > remaining_cost;
         if predicted_stop && sel.predicted_stop_work >= predicted_stop_budget {
+            if let Some(memory) = failures.as_deref_mut() {
+                memory.note_left_work();
+            }
             sel.exclude(entry.tx_id, "cost_budget");
             continue;
         }
@@ -3311,9 +3318,69 @@ mod tests {
         }
         assert!(selected.suspects.is_empty());
         assert!(
-            !memory.take_left_work(),
-            "a later build would find the same remaining cost"
+            memory.take_left_work(),
+            "a later build skips the remembered stops and reaches the rest"
         );
+    }
+
+    /// The budget for predicted stops is spent by transactions that need more
+    /// than remains, and X after them has an admission cost over the
+    /// remaining cost too, so the build leaves it out without validating it.
+    /// Under the candidate context X takes a cheaper branch and fits. The
+    /// build notes the left work; the refresh on the same parent skips the
+    /// remembered stops and includes X.
+    #[test]
+    fn a_transaction_left_out_by_the_predicted_stop_budget_is_reached_by_a_refresh() {
+        const LARGE: u16 = 10;
+        let filler_box = script_box(0, binary_expr(0x93, height_expr(), height_expr()));
+        let large_boxes: Vec<_> = (1..=LARGE)
+            .map(|seed| script_box(seed, slow_true(64)))
+            .collect();
+        let x_box = context_cost_box(HEIGHT + 1);
+        let mut boxes = vec![filler_box.clone(), x_box.clone()];
+        boxes.extend(large_boxes.iter().cloned());
+        let utxo = MapUtxo::new(&boxes);
+        let filler = spend_admitted(&filler_box, &utxo);
+        let large: Vec<_> = large_boxes
+            .iter()
+            .map(|b| spend_admitted(b, &utxo))
+            .collect();
+        let x_tx = spend_tx(&x_box, 1_000_000_000, HEIGHT);
+        let x = admitted_entry(&x_tx, &utxo, &ctx());
+        let context = |timestamp| candidate_ctx(HEIGHT + 1, 1, timestamp);
+        let remaining = admitted_entry(&x_tx, &utxo, &context(10)).cost;
+        assert!(x.cost > remaining, "admission predicts a stop");
+        assert!(large.iter().all(|e| e.cost > remaining));
+        let mut entries = vec![filler.clone()];
+        entries.extend(large.iter().cloned());
+        entries.push(x.clone());
+        let snapshot = MempoolReadSnapshot::from_entries(entries);
+        // Each stop ends at the remaining cost, so the large ones spend the
+        // budget for predicted stops.
+        let params = ProtocolParams {
+            max_block_cost: u64::from(LARGE) * remaining,
+            ..ProtocolParams::mainnet_default()
+        };
+        let budget = filler.cost + remaining;
+        let mut memory = CandidateFailures::default();
+        let (first, calls) = validations(|| {
+            select_remembering(&mut memory, &utxo, &snapshot, &context(10), &params, budget)
+        });
+        assert_eq!(calls, 1 + usize::from(LARGE), "X is not validated");
+        assert_eq!(selected_ids(&first), vec![filler.tx_id]);
+        assert_eq!(first.predicted_stop_work, params.max_block_cost);
+        assert_eq!(reasons(&first, x.tx_id), ["cost_budget"]);
+        assert!(memory.take_left_work(), "the engine asks for a refresh");
+
+        let (refresh, calls) = validations(|| {
+            select_remembering(&mut memory, &utxo, &snapshot, &context(20), &params, budget)
+        });
+        assert_eq!(calls, 2, "the filler and X; the stops are remembered");
+        assert_eq!(selected_ids(&refresh), vec![filler.tx_id, x.tx_id]);
+        for stopped in &large {
+            assert_eq!(reasons(&refresh, stopped.tx_id), ["cost_budget"]);
+        }
+        assert!(!memory.take_left_work());
     }
 
     /// Production budgets: the candidate's cost budget is below the maximum

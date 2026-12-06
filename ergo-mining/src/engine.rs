@@ -555,12 +555,13 @@ fn build_and_publish_inner(
     // A requested build under a reward key that is not this node's leaves the
     // results alone: they count towards evicting transactions from this
     // node's mempool, and they are keyed to this node's candidate context.
-    // A pass in this build withdraws an eviction still waiting in the queue.
+    // A pass in this build withdraws an eviction still waiting in the queue
+    // at the moment it passes, so a drain while the build runs skips it.
     let mut failures = (mode == BuildMode::Full
         && (intent.reason != BuildReason::Requested || intent.operator_owned))
         .then(|| {
             let mut failures = handle.candidate_failures();
-            failures.set_queued_evictions(handle.queued_candidate_evictions());
+            failures.watch_eviction_queue(handle.candidate_eviction_queue());
             failures
         });
     let engine_setup_time = setup_start.elapsed().saturating_sub(rent_resolve_time);
@@ -615,7 +616,6 @@ fn build_and_publish_inner(
     // not report them a second time.
     let mut left_work = false;
     if let Some(mut failures) = failures.take() {
-        handle.withdraw_candidate_evictions(&failures.take_withdrawn_evictions());
         handle.queue_candidate_evictions(failures.take_evictions());
         let build_failures = failures.take_build_failures();
         if !build_failures.is_empty() {
@@ -630,7 +630,7 @@ fn build_and_publish_inner(
         Err(MiningError::BuildCancelled) => return Ok(BuildOutcome::DroppedStale),
         other => other?,
     };
-    // Selection spent its budget for failed validations and left transactions
+    // Selection spent a validation budget and left transactions
     // for a later build that another build on this parent can reach: it skips
     // the results remembered so far (see `CandidateFailures::take_left_work`).
     if left_work && handle.best_tip().parent_id == intent.expected_parent {
