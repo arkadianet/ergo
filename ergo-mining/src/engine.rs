@@ -611,12 +611,19 @@ fn build_and_publish_inner(
     // This build's failures are reported now for the same reason: later
     // builds on the parent skip them, so a build dropped below would
     // otherwise never report them. The loop re-validates each suspect against
-    // the live tip.
+    // the live tip. They are taken out of `suspects`, so a publish below does
+    // not report them a second time.
     let mut left_work = false;
     if let Some(mut failures) = failures.take() {
         handle.withdraw_candidate_evictions(&failures.take_withdrawn_evictions());
         handle.queue_candidate_evictions(failures.take_evictions());
-        handle.record_suspects(failures.take_build_failures());
+        let build_failures = failures.take_build_failures();
+        if !build_failures.is_empty() {
+            let reported: std::collections::HashSet<Digest32> =
+                build_failures.iter().copied().collect();
+            suspects.retain(|id| !reported.contains(id));
+            handle.record_suspects(build_failures);
+        }
         left_work = failures.take_left_work();
     }
     let built = match built {
@@ -707,7 +714,7 @@ fn build_and_publish_inner(
             // only on publish: a DroppedStale build's suspects were computed
             // against a parent the chain has moved off, and the next build for
             // the live tip will recompute them. Failures the kept results skip
-            // were already recorded after the build.
+            // were already recorded after the build and are not sent again.
             //
             // ONLY a Full build (which ran mempool selection) carries meaningful
             // suspect information. A Minimal build (emission-only, no selection)

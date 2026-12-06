@@ -49,12 +49,13 @@
 //!     transactions that would need script validation are left for later
 //!     builds (`failed_work_budget`), and the memory notes it so the engine
 //!     asks for another build on the same parent. Remembered results let each
-//!     later build reach further down the order (a selection whose results did
-//!     not all fit the memory does not ask), and remembered failures and
-//!     stops the admission cost did not predict come after ordinary work at
-//!     the next height, with their public dependents, so the budget goes first
-//!     to transactions not yet known to fail. Transactions that keep failing are evicted after a few
-//!     heights, which ends the delay they cause.
+//!     later build reach further down the order (a selection that could keep
+//!     none of its new results in the memory does not ask), and remembered
+//!     failures and stops the admission cost did not predict come after
+//!     ordinary work at the next height, with their public dependents, so the
+//!     budget goes first to transactions not yet known to fail. Transactions
+//!     that keep failing are evicted after a few heights, which ends the delay
+//!     they cause.
 //!   - Stops the admission cost predicted (it exceeded what remained) have a
 //!     budget of their own, so a congested pool does not spend the failed-work
 //!     budget on transactions that were never expected to fit, and a smaller
@@ -3579,10 +3580,61 @@ mod tests {
         assert!(selected.excluded.is_empty(), "{:?}", selected.excluded);
     }
 
+    /// A public transaction that only reads a demoted parent's output as a
+    /// data input also goes after other work with the parent, so both are in
+    /// the candidate, the parent first.
+    #[test]
+    fn a_demoted_parent_takes_its_public_data_input_readers_with_it() {
+        let input = box_at(1_000_000_000, HEIGHT, 0x15);
+        let reader_input = box_at(1_000_000_000, HEIGHT, 0x16);
+        let independent_input = box_at(1_000_000_000, HEIGHT, 0x17);
+        let utxo = MapUtxo::new(&[
+            input.clone(),
+            reader_input.clone(),
+            independent_input.clone(),
+        ]);
+        let parent_tx = spend_tx(&input, 1_000_000_000, HEIGHT);
+        let parent = policy_entry(&parent_tx, 0);
+        let parent_output = ErgoBox {
+            candidate: parent_tx.output_candidates[0].clone(),
+            transaction_id: ModifierId::from_bytes(*parent.tx_id.as_bytes()),
+            index: 0,
+        };
+        let reader = policy_entry(
+            &spend_tx_with_data_input(&reader_input, &parent_output, 1_000_000_000, HEIGHT),
+            0,
+        );
+        assert!(reader.parents_in_pool.is_empty());
+        assert!(!reader.inputs.iter().any(|id| parent.outputs.contains(id)));
+        let independent = policy_entry(&spend_tx(&independent_input, 1_000_000_000, HEIGHT), 0);
+        let snapshot = MempoolReadSnapshot::from_entries(vec![
+            parent.clone(),
+            reader.clone(),
+            independent.clone(),
+        ]);
+        let mut memory = CandidateFailures::default();
+        memory.begin(&candidate_ctx(HEIGHT, 1, 10));
+        memory.record_failure(parent.tx_id);
+
+        let selected = select_remembering(
+            &mut memory,
+            &utxo,
+            &snapshot,
+            &candidate_ctx(HEIGHT + 1, 2, 10),
+            &ProtocolParams::mainnet_default(),
+            u64::MAX,
+        );
+        assert_eq!(
+            selected_ids(&selected),
+            vec![independent.tx_id, parent.tx_id, reader.tx_id]
+        );
+        assert!(selected.excluded.is_empty(), "{:?}", selected.excluded);
+    }
+
     /// The per-parent memory is full of results for transactions that left
     /// the pool. The selection drops them, keeps its own results, and the
     /// next build on the parent reaches further down the order. A selection
-    /// with a result the memory cannot keep does not ask for another build
+    /// that could keep none of its new results does not ask for another build
     /// (see `CandidateFailures::take_left_work`).
     #[test]
     fn a_full_memory_makes_room_so_left_work_is_reached() {

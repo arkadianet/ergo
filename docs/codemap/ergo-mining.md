@@ -36,7 +36,8 @@ ergo-crypto, ergo-validation, ergo-state, ergo-mempool
   `voting_targets` through the Full build path.
 - `src/engine.rs` — off-loop candidate engine core: one committed snapshot,
   commit-visibility gate, `generate_candidate`, CAS-publish; forwards suspect
-  tx ids to `MiningHandle` on Full-mode publishes.
+  tx ids to `MiningHandle` on Full-mode publishes and, after every build that
+  uses the kept validation results, the failures that build recorded.
 - `src/handle.rs` — `MiningHandle`: bounded template-ring cache, tip CAS,
   serve/verify, longpoll notify, reward-key resolution, voting-targets slot,
   suspect-id slot (`record_suspects` merges / `take_suspects`), candidate

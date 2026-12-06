@@ -22,8 +22,8 @@ and at the next height it is tried after the other public transactions, with
 the public transactions that depend on it (required and private transactions
 keep their place). After it has failed at three heights with no pass in
 between, the node evicts it and its descendants from the mempool and does not
-fetch its ID from peers again while the invalidation cache holds it. A transaction submitted directly through the API
-still goes through admission.
+fetch its ID from peers again while the invalidation cache holds it. A
+transaction submitted directly through the API still goes through admission.
 
 Each validation is limited to the cost the candidate can still accept; a
 transaction stopped by that limit is reported as `cost_budget` and is not a
@@ -40,8 +40,8 @@ of one maximum block cost per build; once it is spent, the transactions that
 still need script validation are left for a later build (`failed_work_budget`),
 and the node schedules another build on the same parent under the usual
 candidate refresh interval. Later builds on the same parent skip the remembered
-results and reach further down the order. A build that could not remember all
-of its results (the memory holds 4,096 per parent, after dropping transactions
+results and reach further down the order. A build that could remember none of
+its new results (the memory holds 4,096 per parent, after dropping transactions
 that left the pool) does not schedule another build. Stops the admission cost
 predicted have a budget of their own of one maximum block cost; beyond it,
 transactions whose admission cost exceeds what remains are reported as

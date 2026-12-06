@@ -62,7 +62,7 @@
 //! its budget for failed validations was spent
 //! ([`CandidateFailures::take_left_work`]); the engine then asks for
 //! another build on the same parent, which skips the remembered results and
-//! reaches further down the order. A build that could not remember all of its
+//! reaches further down the order. A build that could remember none of its new
 //! results (the per-parent memory is full) does not ask: the next build would
 //! validate the same transactions again.
 //!
@@ -205,6 +205,8 @@ pub struct CandidateFailures {
     /// The latest selection had a result the per-parent memory had no room
     /// for.
     unremembered: bool,
+    /// The latest selection kept a new result in the per-parent memory.
+    remembered_new: bool,
     /// Ids that failed validation in the latest build, not yet taken.
     build_failures: Vec<Digest32>,
     /// Ids waiting in the handle's eviction queue as the latest build began.
@@ -247,6 +249,7 @@ impl CandidateFailures {
     pub(crate) fn begin(&mut self, ctx: &TransactionContext) {
         self.left_work = false;
         self.unremembered = false;
+        self.remembered_new = false;
         self.build_failures.clear();
         if ctx.height < self.height {
             self.current.clear();
@@ -397,11 +400,13 @@ impl CandidateFailures {
     /// the next build on the same parent can reach, clearing the note so a
     /// build that does not reach selection does not report it again. The
     /// next build skips the results remembered so far, so it reaches further
-    /// down the order. When the selection had a result the per-parent memory
-    /// had no room for, the next build would validate that transaction again
-    /// and spend its budget the same way, so this returns false.
+    /// down the order. When the per-parent memory had room for none of the
+    /// selection's new results, the next build would validate the same
+    /// transactions again and spend its budget the same way, so this returns
+    /// false. One kept result is enough: the next build skips it and reaches
+    /// further.
     pub fn take_left_work(&mut self) -> bool {
-        std::mem::take(&mut self.left_work) && !self.unremembered
+        std::mem::take(&mut self.left_work) && (!self.unremembered || self.remembered_new)
     }
 
     /// `tx_id` passed validation under the current context. A pass withdraws
@@ -446,9 +451,13 @@ impl CandidateFailures {
 
     fn remember(&mut self, tx_id: Digest32, cost: u64) {
         if let Some(known) = self.current.get_mut(&tx_id) {
-            *known = (*known).max(cost);
+            if cost > *known {
+                *known = cost;
+                self.remembered_new = true;
+            }
         } else if self.current.len() < MAX_REMEMBERED_TRANSACTIONS {
             self.current.insert(tx_id, cost);
+            self.remembered_new = true;
         } else {
             self.unremembered = true;
         }
@@ -742,8 +751,10 @@ mod tests {
         for id in &absent {
             memory.record_failure(*id);
         }
-        // A result the full memory cannot keep: the next build on this parent
-        // would validate it again, so asking for one makes no progress.
+        // A later build on the parent has a result the full memory cannot
+        // keep, and no other new one: the next build would validate it again,
+        // so asking for one makes no progress.
+        memory.begin(&ctx(10, 1));
         memory.record_failure(id(1));
         assert_eq!(memory.remembered(&id(1)), None);
         memory.note_left_work();
@@ -761,6 +772,38 @@ mod tests {
         // Below the bound, nothing is dropped.
         memory.make_room(|_| false);
         assert_eq!(memory.current.len(), 2);
+    }
+
+    #[test]
+    fn a_selection_that_kept_some_new_results_notes_left_work() {
+        let mut memory = CandidateFailures::default();
+        memory.begin(&ctx(10, 1));
+        for id in many_ids(MAX_REMEMBERED_TRANSACTIONS - 2, 0xAA) {
+            memory.record_failure(id);
+        }
+        memory.record_cost_stop(id(3), 1_000, CostStop::Predicted);
+        // One place is left. The memory keeps this build's first new result
+        // and has no room for the second; the next build skips the first, so
+        // it reaches further.
+        memory.begin(&ctx(10, 1));
+        memory.record_failure(id(1));
+        memory.record_failure(id(2));
+        assert_eq!(memory.remembered(&id(1)), Some(Remembered::Failed));
+        assert_eq!(memory.remembered(&id(2)), None);
+        memory.note_left_work();
+        assert!(memory.take_left_work());
+
+        // A stop at a larger remaining cost raises a kept result, which the
+        // next build at that remaining cost skips.
+        memory.begin(&ctx(10, 1));
+        memory.record_cost_stop(id(3), 2_000, CostStop::Predicted);
+        memory.record_failure(id(2));
+        assert_eq!(
+            memory.remembered(&id(3)),
+            Some(Remembered::NeedsMoreThan(2_000))
+        );
+        memory.note_left_work();
+        assert!(memory.take_left_work());
     }
 
     #[test]

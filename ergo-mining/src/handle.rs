@@ -1068,10 +1068,18 @@ impl MiningHandle {
     /// Remove `ids` from the eviction queue: they passed candidate validation
     /// after their eviction was queued. Ids already drained are not affected.
     pub fn withdraw_candidate_evictions(&self, ids: &[Digest32]) {
+        // Up to this many ids are looked up by a scan; more go into a set.
+        const SCANNED_IDS: usize = 8;
         if ids.is_empty() {
             return;
         }
-        if let Ok(mut slot) = self.candidate_evictions.lock() {
+        let Ok(mut slot) = self.candidate_evictions.lock() else {
+            return;
+        };
+        if ids.len() <= SCANNED_IDS {
+            slot.retain(|id| !ids.contains(id));
+        } else {
+            let ids: std::collections::HashSet<&Digest32> = ids.iter().collect();
             slot.retain(|id| !ids.contains(id));
         }
     }
@@ -1088,7 +1096,7 @@ impl MiningHandle {
     /// build. The action loop treats a change like a mempool change and
     /// schedules a same-parent refresh under the usual debounce; each refresh
     /// skips the results remembered so far, so it reaches further down the
-    /// order. A build that could not remember all of its results does not
+    /// order. A build that could remember none of its new results does not
     /// count (see
     /// [`CandidateFailures::take_left_work`](crate::candidate_failures::CandidateFailures::take_left_work)).
     pub fn builds_that_left_work(&self) -> u64 {
@@ -1984,6 +1992,15 @@ mod tests {
         handle.clone().withdraw_candidate_evictions(&[id(2), id(9)]);
         assert_eq!(handle.take_candidate_evictions(), vec![id(1), id(3)]);
         assert!(handle.queued_candidate_evictions().is_empty());
+
+        // A longer list of withdrawn ids.
+        handle.queue_candidate_evictions((1..=20).map(id).collect());
+        let withdrawn: Vec<_> = (2..=40).step_by(2).map(id).collect();
+        handle.withdraw_candidate_evictions(&withdrawn);
+        assert_eq!(
+            handle.take_candidate_evictions(),
+            (1..=20).step_by(2).map(id).collect::<Vec<_>>()
+        );
     }
 
     #[test]

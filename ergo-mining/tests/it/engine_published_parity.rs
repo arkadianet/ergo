@@ -3230,8 +3230,10 @@ fn a_full_build_that_left_work_is_counted_while_its_parent_is_live() {
 
 /// A build dropped after its selection still reports the failures the kept
 /// results make later builds on the parent skip, so the report is not lost
-/// with the build. Whichever cancellation check drops the build, the failure
-/// is reported once across the dropped build and its replacement.
+/// with the build: the failure is reported once across the dropped build and
+/// its replacement. The checks tried are the first one, the last one before
+/// publishing, and those a search tries to find the first check after the
+/// failure is recorded, which end with that check and the one before it.
 #[test]
 fn a_dropped_build_still_reports_the_failures_later_builds_skip() {
     use std::cell::Cell;
@@ -3279,21 +3281,100 @@ fn a_dropped_build_still_reports_the_failures_later_builds_skip() {
         assert_eq!(handle.take_suspects(), vec![id]);
         checks
     };
-    assert!(total > 1);
-    for cancel_from in 1..=total {
+    // Drop a build at check `cancel_from`, then build again on the parent.
+    // Returns whether the dropped build left the failure in the kept results:
+    // the replacement then skips the transaction and runs fewer checks.
+    let dropped_then_replaced = |cancel_from: usize| {
         let (handle, _dir, store, intent) = setup();
         let (outcome, _) = build(&handle, &store, &intent, Some(cancel_from));
         assert!(
             matches!(outcome, BuildOutcome::DroppedStale),
             "check {cancel_from}: {outcome:?}"
         );
-        let (outcome, _) = build(&handle, &store, &intent, None);
+        let (outcome, checks) = build(&handle, &store, &intent, None);
         assert!(
             matches!(outcome, BuildOutcome::Published { .. }),
             "check {cancel_from}: {outcome:?}"
         );
         assert_eq!(handle.take_suspects(), vec![id], "check {cancel_from}");
+        checks < total
+    };
+    // Search for the first check after the failure is recorded; every check
+    // tried is also a case. The search ends having tried both that check and
+    // the one before it.
+    assert!(!dropped_then_replaced(1));
+    assert!(dropped_then_replaced(total));
+    let (mut before, mut after) = (1, total);
+    while after - before > 1 {
+        let middle = before + (after - before) / 2;
+        if dropped_then_replaced(middle) {
+            after = middle;
+        } else {
+            before = middle;
+        }
     }
+    assert!(after < total, "the failure is recorded during generation");
+}
+
+/// A build reports a failure the kept results record right after selection,
+/// and the rest of its suspects with the published candidate; each failure is
+/// reported once. Here the node drains the suspects at every cancellation
+/// check, so a second report would show. The second build, a same-parent
+/// refresh with one new failing transaction, keeps the served template
+/// (the block content is unchanged) and also reports its failure once.
+#[test]
+fn each_candidate_failure_is_reported_once_per_build() {
+    use std::cell::RefCell;
+    let first = Digest32::from_bytes([0xDE; 32]);
+    let second = Digest32::from_bytes([0xDF; 32]);
+    let (first_input, first_entry) = miner_key_spend_from(first, 0x51);
+    let (second_input, second_entry) = miner_key_spend_from(second, 0x52);
+    let regime = Regime::pre_eip27();
+    let (_dir, store, tip) =
+        synced_store_with_inputs(&regime, &[first_input, second_input], |tip| {
+            pack_interlinks(&[ModifierId::from_bytes(*tip)])
+        });
+    let handle = handle(&regime);
+    handle.set_best_tip(BestTip {
+        parent_id: tip,
+        chain_seq: 1,
+        synced: true,
+    });
+    let mut intent = build_intent(tip, regime.parent_height);
+    intent.reason = BuildReason::MempoolRefresh;
+    let reported = RefCell::new(Vec::new());
+    let drain = || {
+        reported.borrow_mut().extend(handle.take_suspects());
+        false
+    };
+    let mut sequences = Vec::new();
+    for (pool, expected) in [
+        (vec![first_entry.clone()], vec![first]),
+        (vec![first_entry, second_entry], vec![second]),
+    ] {
+        intent.mempool = Arc::new(MempoolReadSnapshot::from_entries(pool));
+        let outcome = ergo_mining::engine::build_requested_and_publish_cached(
+            &store.reader_handle(),
+            &handle,
+            &intent,
+            &[],
+            &[],
+            &drain,
+            None,
+            &mut ergo_mining::state_view::CandidateProofCache::default(),
+            || BUILT_AT_MS,
+            |_, _| vec![],
+            &mut None,
+        )
+        .unwrap();
+        let BuildOutcome::Published { template_seq, .. } = outcome else {
+            panic!("{outcome:?}")
+        };
+        sequences.push(template_seq);
+        drain();
+        assert_eq!(reported.take(), expected);
+    }
+    assert_eq!(sequences[0], sequences[1], "the served template is kept");
 }
 
 /// A transaction whose eviction is queued and that passes a later build
