@@ -69,7 +69,8 @@ const SPENDING_CONTEXT_PATH: &str = "api/v1/chain/spending-context";
 /// `405` is assumed to still lack that form before it is asked again.
 pub const SPENDING_REQUEST_FORM_RETRY: Duration = Duration::from_secs(60 * 60);
 /// How long the spending-context `POST` is not sent again after its
-/// connection failed, as when a node or proxy drops a large request body.
+/// connection failed or did not open within the connect timeout, as when a
+/// node or proxy drops a large request body.
 pub const SPENDING_REQUEST_TRANSPORT_RETRY: Duration = Duration::from_secs(5 * 60);
 /// The most of a `503` spending-context error body read to find its reason.
 const SPENDING_ERROR_BODY_BYTES: usize = 16 * 1024;
@@ -87,9 +88,9 @@ pub struct HttpChainClient {
     max_response_body_bytes: usize,
     /// Until when the spending-context `POST` is not sent: after the node
     /// answered it with `404` or `405` ([`SPENDING_REQUEST_FORM_RETRY`]), or
-    /// its connection failed or a proxy refused its size with `413`
-    /// ([`SPENDING_REQUEST_TRANSPORT_RETRY`]), so such
-    /// a node is not sent a request body on every command. Cleared on every
+    /// its connection failed or did not open in time, or a proxy refused its
+    /// size with `413` ([`SPENDING_REQUEST_TRANSPORT_RETRY`]), so such a node
+    /// is not sent a request body on every command. Cleared on every
     /// daemon start and by a `POST` that is answered.
     spending_request_paused_until: parking_lot::Mutex<Option<Instant>>,
 }
@@ -312,6 +313,18 @@ impl HttpChainClient {
         json_body: Option<Vec<u8>>,
         deadline: Option<Duration>,
     ) -> Result<Response, ChainClientError> {
+        self.send_request_with(method, path, json_body, deadline, map_transport_error)
+    }
+
+    /// [`Self::send_request`] with the caller's mapping of a failed send.
+    fn send_request_with(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        json_body: Option<Vec<u8>>,
+        deadline: Option<Duration>,
+        send_error: impl FnOnce(reqwest::Error) -> ChainClientError,
+    ) -> Result<Response, ChainClientError> {
         if self.cancelled.load(Ordering::SeqCst) {
             return Err(ChainClientError::ShuttingDown(
                 "wallet daemon shutdown".to_string(),
@@ -335,7 +348,7 @@ impl HttpChainClient {
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .body(body);
         }
-        let response = request.send().map_err(map_transport_error)?;
+        let response = request.send().map_err(send_error)?;
         if self.cancelled.load(Ordering::SeqCst) {
             return Err(ChainClientError::ShuttingDown(
                 "wallet daemon shutdown".to_string(),
@@ -749,11 +762,13 @@ impl ChainClient for HttpChainClient {
 
     /// `POST`s the request. A node that predates that form answers `404` or
     /// `405`; that answer is [`ChainClientError::Unsupported`] and pauses the
-    /// request for [`SPENDING_REQUEST_FORM_RETRY`]. A connection that fails,
-    /// or a `413` from a proxy that limits request bodies, pauses it for
-    /// [`SPENDING_REQUEST_TRANSPORT_RETRY`]. A node busy with another context
-    /// answers before reading the body, which can also arrive as a failed
-    /// connection and pause the request; the `GET` answer is kept meanwhile.
+    /// request for [`SPENDING_REQUEST_FORM_RETRY`]. A connection that fails
+    /// or does not open within the connect timeout, or a `413` from a proxy
+    /// that limits request bodies, pauses it for
+    /// [`SPENDING_REQUEST_TRANSPORT_RETRY`]; a timeout waiting for the
+    /// answer does not. A node busy with another context answers before
+    /// reading the body, which can also arrive as a failed connection and
+    /// pause the request; the `GET` answer is kept meanwhile.
     /// While paused the request is not sent and the answer is `Unsupported`.
     fn spending_context_for(
         &self,
@@ -770,11 +785,19 @@ impl ChainClient for HttpChainClient {
             ));
         }
         let answered = self.outside_runtime(|| {
-            let response = self.send_request(
+            let response = self.send_request_with(
                 reqwest::Method::POST,
                 SPENDING_CONTEXT_PATH,
                 Some(body),
                 None,
+                |error| {
+                    // Still reported as a timeout, but the node was not
+                    // reached, as when the connection itself fails.
+                    if error.is_connect() && error.is_timeout() {
+                        self.pause_spending_request(SPENDING_REQUEST_TRANSPORT_RETRY);
+                    }
+                    map_transport_error(error)
+                },
             )?;
             match response.status() {
                 status if status.is_success() => {
@@ -2433,5 +2456,75 @@ mod tests {
             elapsed < Duration::from_secs(10),
             "a stalled 503 body is given up after the reason deadline, took {elapsed:?}"
         );
+    }
+
+    /// A loopback listener whose accept queue is full, with the connections
+    /// that fill it. The kernel drops further connection attempts, so a
+    /// client's connect does not complete.
+    #[cfg(target_os = "linux")]
+    fn listener_that_takes_no_connections() -> (TcpListener, Vec<std::net::TcpStream>) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        let listener = runtime.block_on(async {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            socket.listen(0).unwrap().into_std().unwrap()
+        });
+        let address = listener.local_addr().unwrap();
+        let mut held = Vec::new();
+        loop {
+            match std::net::TcpStream::connect_timeout(&address, Duration::from_millis(200)) {
+                Ok(stream) => held.push(stream),
+                Err(error) if error.kind() == std::io::ErrorKind::TimedOut => break,
+                Err(error) => panic!("filling the accept queue: {error}"),
+            }
+            assert!(held.len() < 16, "the accept queue did not fill");
+        }
+        (listener, held)
+    }
+
+    /// A spending-context `POST` whose connection does not open within the
+    /// connect timeout is still reported as a timeout, and pauses the request
+    /// as a failed connection does. A node that takes the request and does
+    /// not answer within the total timeout does not pause it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spending_request_pauses_after_a_connect_timeout_only() {
+        let request = wire::SpendingContextRequest::default();
+        let (unopened, _held) = listener_that_takes_no_connections();
+        let client = HttpChainClient::with_timeouts(
+            Url::parse(&format!("http://{}/", unopened.local_addr().unwrap())).unwrap(),
+            ApiKey::from_test(b"secret".to_vec()),
+            Duration::from_millis(200),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let answer = client.spending_context_for(&request);
+        assert!(
+            matches!(answer, Err(ChainClientError::Timeout(_))),
+            "{answer:?}"
+        );
+        assert!(client.spending_request_paused());
+        assert!(matches!(
+            client.spending_context_for(&request),
+            Err(ChainClientError::Unsupported)
+        ));
+
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = HttpChainClient::with_timeouts(
+            Url::parse(&format!("http://{}/", silent.local_addr().unwrap())).unwrap(),
+            ApiKey::from_test(b"secret".to_vec()),
+            Duration::from_secs(5),
+            Duration::from_millis(300),
+        )
+        .unwrap();
+        let answer = client.spending_context_for(&request);
+        assert!(
+            matches!(answer, Err(ChainClientError::Timeout(_))),
+            "{answer:?}"
+        );
+        assert!(!client.spending_request_paused());
     }
 }

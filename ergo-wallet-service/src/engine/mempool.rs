@@ -43,7 +43,8 @@ pub trait MempoolOverlay: Send + Sync {
     }
 
     /// Capture output and spend reads from one publication. Snapshot-backed
-    /// embedders override this; the default supports immutable test overlays.
+    /// embedders override this; the default supports immutable test overlays
+    /// and reports [`Self::pool_complete`].
     fn box_snapshot(&self, committed_ids: &[Digest32]) -> MempoolBoxSnapshot {
         let outputs = self.pool_outputs();
         let spent_box_ids = committed_ids
@@ -55,7 +56,7 @@ pub trait MempoolOverlay: Send + Sync {
         MempoolBoxSnapshot {
             outputs,
             spent_box_ids,
-            complete: true,
+            complete: self.pool_complete(),
         }
     }
 }
@@ -84,5 +85,36 @@ impl MempoolOverlay for NoopMempoolOverlay {
 
     fn pool_outputs(&self) -> Arc<HashMap<Digest32, ErgoBox>> {
         self.empty_outputs.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An empty pool read that lists only part of the node's pool.
+    struct PartialPool;
+
+    impl MempoolOverlay for PartialPool {
+        fn is_spent_by_pool(&self, _box_id: &Digest32) -> bool {
+            false
+        }
+        fn pool_spending_tx(&self, _box_id: &Digest32) -> Option<Digest32> {
+            None
+        }
+        fn pool_outputs(&self) -> Arc<HashMap<Digest32, ErgoBox>> {
+            Arc::default()
+        }
+        fn pool_complete(&self) -> bool {
+            false
+        }
+    }
+
+    /// The default snapshot carries the overlay's completeness, so a partial
+    /// pool is not reported as complete; a complete overlay stays complete.
+    #[test]
+    fn default_snapshot_reports_the_overlay_completeness() {
+        assert!(!PartialPool.box_snapshot(&[]).complete);
+        assert!(NoopMempoolOverlay::new().box_snapshot(&[]).complete);
     }
 }
