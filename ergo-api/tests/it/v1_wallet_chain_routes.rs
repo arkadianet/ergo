@@ -478,6 +478,11 @@ async fn wallet_chain_routes_require_the_v1_api_key() {
         (Method::GET, "/api/v1/chain/tip", Body::empty()),
         (Method::GET, "/api/v1/chain/snapshot", Body::empty()),
         (Method::GET, "/api/v1/chain/spending-context", Body::empty()),
+        (
+            Method::POST,
+            "/api/v1/chain/spending-context",
+            Body::from("{}"),
+        ),
         (Method::GET, "/api/v1/chain/wallet-blocks/1", Body::empty()),
         (
             Method::GET,

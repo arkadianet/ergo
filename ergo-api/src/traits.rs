@@ -128,6 +128,9 @@ pub enum WalletChainError {
     Unsupported,
     #[error("the wallet chain submission is overloaded: {0}")]
     Overloaded(String),
+    /// The spending context does not fit its wire budget.
+    #[error("the spending context exceeds its wire budget: {0}")]
+    SpendingContextOverBudget(String),
     #[error("the wallet chain submission is shutting down: {0}")]
     ShuttingDown(String),
     #[error("the wallet chain submission timed out: {0}")]
@@ -193,6 +196,16 @@ pub trait WalletChain: Send + Sync {
 
     fn spending_context(&self) -> Result<wallet_chain_wire::SpendingContext, WalletChainError> {
         Err(WalletChainError::Unsupported)
+    }
+
+    /// The spending context, naming what the caller tracks; see
+    /// [`wallet_chain_wire::SpendingContextRequest`]. The default ignores the
+    /// request and answers [`Self::spending_context`].
+    fn spending_context_for(
+        &self,
+        _request: wallet_chain_wire::SpendingContextRequest,
+    ) -> Result<wallet_chain_wire::SpendingContext, WalletChainError> {
+        self.spending_context()
     }
 
     fn tip(&self) -> Result<wallet_chain_wire::ChainTip, WalletChainError> {

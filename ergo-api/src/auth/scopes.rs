@@ -245,6 +245,11 @@ const SCOPES: &[(&str, &str, CredentialScope)] = &[
     ("POST", "/api/v1/chain/admission", CredentialScope::Wallet),
     (
         "POST",
+        "/api/v1/chain/spending-context",
+        CredentialScope::Wallet,
+    ),
+    (
+        "POST",
         "/api/v1/chain/transactions",
         CredentialScope::Wallet,
     ),

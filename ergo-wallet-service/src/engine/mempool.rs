@@ -17,6 +17,9 @@ use ergo_ser::ergo_box::ErgoBox;
 pub struct MempoolBoxSnapshot {
     pub outputs: Arc<HashMap<Digest32, ErgoBox>>,
     pub spent_box_ids: HashSet<Digest32>,
+    /// False when the pool this was taken from lists only part of the node's
+    /// pool, so a box absent here may still be a pool output.
+    pub complete: bool,
 }
 
 /// Read-only pool access supplied by the embedding process.
@@ -45,6 +48,7 @@ pub trait MempoolOverlay: Send + Sync {
         MempoolBoxSnapshot {
             outputs,
             spent_box_ids,
+            complete: true,
         }
     }
 }

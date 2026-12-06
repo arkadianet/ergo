@@ -23,6 +23,9 @@ pub enum WalletAdminError {
     AcknowledgementRequired,
     RateLimited,
     BoxNotFound,
+    /// [`Self::BoxNotFound`] while the node lists only part of its pool, so
+    /// the box may be a pool output that was left out. Same reason and status.
+    BoxNotFoundIncompletePool,
     UnsupportedScript,
     MissingSecret,
     UnsupportedIntent,
@@ -32,6 +35,10 @@ pub enum WalletAdminError {
     TokenBurnNotAllowed(String),
     TxNotFound,
 }
+
+/// Added to a not-found error while the node lists only part of its pool.
+pub const INCOMPLETE_POOL_NOTE: &str =
+    "the node pool listing is incomplete, so a pool output may be missing";
 
 pub type WalletError = WalletAdminError;
 pub type WalletAdminErrorKind = WalletAdminError;
@@ -82,7 +89,9 @@ impl WalletErrorSurface {
                 WalletAdminError::SensitiveOpDisabled => "sensitive_op_disabled",
                 WalletAdminError::AcknowledgementRequired => "acknowledgement_required",
                 WalletAdminError::RateLimited => "rate_limited",
-                WalletAdminError::BoxNotFound => "box_not_found",
+                WalletAdminError::BoxNotFound | WalletAdminError::BoxNotFoundIncompletePool => {
+                    "box_not_found"
+                }
                 WalletAdminError::UnsupportedScript => "unsupported_script",
                 WalletAdminError::MissingSecret => "missing_secret",
                 WalletAdminError::UnsupportedIntent => "unsupported_intent",
@@ -113,7 +122,9 @@ impl WalletErrorSurface {
                 WalletAdminError::SensitiveOpDisabled => "sensitive_op_disabled",
                 WalletAdminError::AcknowledgementRequired => "acknowledgement_required",
                 WalletAdminError::RateLimited => "rate_limited",
-                WalletAdminError::BoxNotFound => "box_not_found",
+                WalletAdminError::BoxNotFound | WalletAdminError::BoxNotFoundIncompletePool => {
+                    "box_not_found"
+                }
                 WalletAdminError::UnsupportedScript => "unsupported_script",
                 WalletAdminError::MissingSecret => "missing_secret",
                 WalletAdminError::UnsupportedIntent => "unsupported_intent",
@@ -138,6 +149,7 @@ impl WalletErrorSurface {
                 WalletAdminError::Forbidden(_) | WalletAdminError::SensitiveOpDisabled => 403,
                 WalletAdminError::AddressNotTracked
                 | WalletAdminError::BoxNotFound
+                | WalletAdminError::BoxNotFoundIncompletePool
                 | WalletAdminError::TxNotFound => 404,
                 WalletAdminError::RateLimited => 429,
                 WalletAdminError::UnsupportedScript
@@ -164,6 +176,7 @@ impl WalletErrorSurface {
                 WalletAdminError::Forbidden(_) | WalletAdminError::SensitiveOpDisabled => 403,
                 WalletAdminError::AddressNotTracked
                 | WalletAdminError::BoxNotFound
+                | WalletAdminError::BoxNotFoundIncompletePool
                 | WalletAdminError::TxNotFound => 404,
                 WalletAdminError::RateLimited => 429,
                 WalletAdminError::ChangeAddressUntracked
@@ -228,7 +241,7 @@ impl WalletAdminError {
             Self::SensitiveOpDisabled => "sensitive_op_disabled",
             Self::AcknowledgementRequired => "acknowledgement_required",
             Self::RateLimited => "rate_limited",
-            Self::BoxNotFound => "box_not_found",
+            Self::BoxNotFound | Self::BoxNotFoundIncompletePool => "box_not_found",
             Self::UnsupportedScript => "unsupported_script",
             Self::MissingSecret => "missing_secret",
             Self::UnsupportedIntent => "unsupported_intent",
@@ -243,6 +256,7 @@ impl WalletAdminError {
     pub fn detail(&self) -> Option<&str> {
         match self {
             Self::NodeUnavailable(_) => None,
+            Self::BoxNotFoundIncompletePool => Some(INCOMPLETE_POOL_NOTE),
             Self::ScanInvalidated => {
                 Some("wallet scan invalidated — run wallet-scan-utxo offline or a full rescan (fromHeight=0)")
             }
@@ -286,6 +300,9 @@ impl fmt::Display for WalletAdminError {
             Self::AcknowledgementRequired => f.write_str("acknowledgement required"),
             Self::RateLimited => f.write_str("rate limited"),
             Self::BoxNotFound => f.write_str("box not found"),
+            Self::BoxNotFoundIncompletePool => {
+                write!(f, "box not found; {INCOMPLETE_POOL_NOTE}")
+            }
             Self::UnsupportedScript => f.write_str("unsupported script"),
             Self::MissingSecret => f.write_str("missing secret"),
             Self::UnsupportedIntent => f.write_str("unsupported intent"),
@@ -318,6 +335,21 @@ mod tests {
             assert_eq!(mapped.reason, "node_unavailable");
             assert_eq!(mapped.detail, None);
         }
+    }
+
+    #[test]
+    fn a_box_missing_from_an_incomplete_pool_keeps_the_not_found_surface() {
+        for surface in [WalletErrorSurface::Scala, WalletErrorSurface::NativeV1] {
+            let plain = surface.map(&WalletAdminError::BoxNotFound);
+            let noted = surface.map(&WalletAdminError::BoxNotFoundIncompletePool);
+            assert_eq!((noted.status, noted.reason), (plain.status, plain.reason));
+            assert_eq!((plain.status, plain.detail), (404, None));
+            assert_eq!(noted.detail.as_deref(), Some(INCOMPLETE_POOL_NOTE));
+        }
+        assert_eq!(
+            WalletAdminError::BoxNotFoundIncompletePool.to_string(),
+            format!("box not found; {INCOMPLETE_POOL_NOTE}")
+        );
     }
 
     #[test]

@@ -368,18 +368,25 @@ type BoxLookup<'a> = dyn Fn(&[u8; 32]) -> Result<Option<ergo_ser::ergo_box::Ergo
 
 /// The boxes a transaction spends or reads, in order. A box found nowhere
 /// (committed set, pool, or the boxes the caller supplied) is the caller's
-/// error, 400 naming the input. A tip that moved during the request is the
-/// typed `stale_chain_tip` (409, retry); any other read failure is internal.
+/// error, 400 naming the input, and says so when the pool view was partial.
+/// A tip that moved during the request is the typed `stale_chain_tip` (409,
+/// retry); any other read failure is internal.
 fn resolve_boxes<'a>(
     kind: &str,
     ids: impl Iterator<Item = &'a [u8; 32]>,
     lookup: &BoxLookup<'_>,
+    pool_complete: bool,
 ) -> Result<Vec<ergo_ser::ergo_box::ErgoBox>, WalletAdminError> {
+    let partial_pool = if pool_complete {
+        String::new()
+    } else {
+        format!("; {}", ergo_wallet_protocol::error::INCOMPLETE_POOL_NOTE)
+    };
     ids.enumerate()
         .map(|(idx, box_id)| match lookup(box_id) {
             Ok(Some(found)) => Ok(found),
             Ok(None) => Err(WalletAdminError::BadRequest(format!(
-                "{kind} {idx} box {} not found in UTXO set",
+                "{kind} {idx} box {} not found in UTXO set{partial_pool}",
                 hex::encode(box_id)
             ))),
             Err(error @ super::chain::ChainAccessError::StaleTip { .. }) => {
@@ -418,6 +425,7 @@ pub(crate) fn sign_unsigned_tx(
             .iter()
             .map(|input| input.box_id.as_bytes()),
         &lookup,
+        snapshot.pool_complete(),
     )?;
     let data_boxes = resolve_boxes(
         "data input",
@@ -426,6 +434,7 @@ pub(crate) fn sign_unsigned_tx(
             .iter()
             .map(|input| input.box_id.as_bytes()),
         &lookup,
+        snapshot.pool_complete(),
     )?;
 
     let intended = super::chain::intended_signing_context(snapshot)?;
@@ -644,11 +653,21 @@ mod tests {
         use super::super::chain::ChainAccessError;
         use crate::chain::CommittedTip;
         let missing = |_: &[u8; 32]| Ok(None);
-        let error = resolve_boxes("data input", [[3u8; 32]].iter(), &missing).unwrap_err();
+        let error = resolve_boxes("data input", [[3u8; 32]].iter(), &missing, true).unwrap_err();
         assert_eq!(
             error.to_string(),
             format!(
                 "bad request: data input 0 box {} not found in UTXO set",
+                "03".repeat(32)
+            )
+        );
+        // A partial pool view says so.
+        let partial = resolve_boxes("input", [[3u8; 32]].iter(), &missing, false).unwrap_err();
+        assert!(matches!(partial, WalletAdminError::BadRequest(_)));
+        assert_eq!(
+            partial.to_string(),
+            format!(
+                "bad request: input 0 box {} not found in UTXO set; the node pool listing is incomplete, so a pool output may be missing",
                 "03".repeat(32)
             )
         );
@@ -667,14 +686,14 @@ mod tests {
                 actual: CommittedTip::new(2, [0xbb; 32]),
             })
         };
-        let error = resolve_boxes("input", [[3u8; 32]].iter(), &moved).unwrap_err();
+        let error = resolve_boxes("input", [[3u8; 32]].iter(), &moved, true).unwrap_err();
         assert!(
             matches!(error, WalletAdminError::StaleChainTip(_)),
             "{error}"
         );
 
         let broken = |_: &[u8; 32]| Err(ChainAccessError::State("disk".into()));
-        let error = resolve_boxes("input", [[3u8; 32]].iter(), &broken).unwrap_err();
+        let error = resolve_boxes("input", [[3u8; 32]].iter(), &broken, true).unwrap_err();
         assert!(matches!(error, WalletAdminError::Internal(_)), "{error}");
         assert_eq!(error.to_string(), "internal: snapshot UTXO read: disk");
     }

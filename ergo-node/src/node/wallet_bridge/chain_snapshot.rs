@@ -656,6 +656,7 @@ mod tests {
                     ergo_wallet_service::engine::mempool::MempoolBoxSnapshot {
                         outputs: Arc::new(HashMap::new()),
                         spent_box_ids: HashSet::new(),
+                        complete: true,
                     }
                 }
             }
@@ -761,6 +762,7 @@ mod tests {
             first: ergo_wallet_service::engine::mempool::MempoolBoxSnapshot {
                 outputs: Arc::new(HashMap::from([(pool_id, pool_parent)])),
                 spent_box_ids: HashSet::from([committed_id]),
+                complete: true,
             },
             captures: AtomicUsize::new(0),
             committed_id,
@@ -927,6 +929,7 @@ mod tests {
             ergo_wallet_service::engine::mempool::MempoolBoxSnapshot {
                 outputs: Arc::new(HashMap::from([(change_id, change)])),
                 spent_box_ids: HashSet::new(),
+                complete: true,
             },
         )));
         let submitter = Arc::new(RecordingSubmitter::default());
@@ -1068,6 +1071,7 @@ mod tests {
             ergo_wallet_service::engine::mempool::MempoolBoxSnapshot {
                 outputs: Arc::new(HashMap::new()),
                 spent_box_ids: HashSet::new(),
+                complete: true,
             },
         )));
         let engine = pool_test_engine(

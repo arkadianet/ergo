@@ -144,6 +144,16 @@ fn pool_input_refusal(
     None
 }
 
+/// The not-found error for a box absent from `pool` and the committed set:
+/// it says so when the pool lists only part of the node's pool.
+fn box_not_found(pool: &crate::engine::mempool::MempoolBoxSnapshot) -> WalletAdminError {
+    if pool.complete {
+        WalletAdminError::BoxNotFound
+    } else {
+        WalletAdminError::BoxNotFoundIncompletePool
+    }
+}
+
 /// A caller-named input: the committed UTXO set first (unchanged), then, only
 /// when the caller supplied a pool snapshot, an unconfirmed output of a
 /// pending transaction that pays a tracked tree and that no pending
@@ -161,7 +171,7 @@ fn resolve_explicit_input(
     let output = pool
         .outputs
         .get(&ergo_primitives::digest::Digest32::from_bytes(*id))
-        .ok_or(WalletAdminError::BoxNotFound)?;
+        .ok_or_else(|| box_not_found(pool))?;
     match pool_input_refusal(id, output, pool, state) {
         Some(refusal) => Err(refusal),
         None => Ok(output.clone()),
@@ -1056,14 +1066,24 @@ fn selection_candidates(
             );
         }
         drop(wallet);
-        if wanted.iter().any(|id| !summaries.contains_key(id)) {
-            return Err(WalletAdminError::BoxNotFound);
+        // A named box the store holds unspent was left out because a listed
+        // pool transaction spends it or a job reserves it: the pool listing
+        // being incomplete is not the reason, so the note is not added.
+        let not_found = |id: &[u8; 32]| {
+            if ids.iter().any(|known| known.as_bytes() == id) {
+                WalletAdminError::BoxNotFound
+            } else {
+                box_not_found(&overlay)
+            }
+        };
+        if let Some(id) = requested.iter().find(|id| !summaries.contains_key(*id)) {
+            return Err(not_found(id));
         }
         // Preserve explicit order: construction uses this same order, and an
         // issuance token ID is bound to the first input.
         let selected = requested
-            .into_iter()
-            .map(|id| summaries.remove(&id).ok_or(WalletAdminError::BoxNotFound))
+            .iter()
+            .map(|id| summaries.remove(id).ok_or_else(|| not_found(id)))
             .collect::<Result<_, _>>()?;
         return Ok((selected, overlay));
     }
@@ -2615,6 +2635,7 @@ mod tests {
                     ),
                 ])),
                 spent_box_ids: HashSet::from([Digest32::from_bytes(SPENT)]),
+                complete: true,
             };
             Fixture {
                 chain,
@@ -2700,6 +2721,84 @@ mod tests {
             ));
         }
 
+        /// A named input found nowhere says when the pool listing is
+        /// incomplete; confirmed and listed pool boxes resolve as before.
+        #[test]
+        fn a_missing_named_input_notes_an_incomplete_pool_listing() {
+            use ergo_wallet_protocol::native::dto::InputSource;
+            let f = fixture();
+            let mut partial = f.pool.clone();
+            partial.complete = false;
+            assert!(matches!(
+                build(&f, [0x99; 32], Some(partial.clone())),
+                Err(WalletAdminError::BoxNotFoundIncompletePool)
+            ));
+            assert_eq!(
+                input_ids(&build(&f, CHANGE, Some(partial.clone())).unwrap()),
+                vec![CHANGE]
+            );
+            assert_eq!(
+                input_ids(&build(&f, CONFIRMED, Some(partial.clone())).unwrap()),
+                vec![CONFIRMED]
+            );
+
+            let named = InputSource::BoxIds {
+                box_ids: vec![hex::encode([0x99; 32])],
+            };
+            for (pool, complete) in [(f.pool.clone(), true), (partial, false)] {
+                let error = selection_candidates(&named, &f.state, &f.db, &f.chain, &Pool(pool))
+                    .err()
+                    .unwrap();
+                if complete {
+                    assert!(matches!(error, WalletAdminError::BoxNotFound), "{error}");
+                } else {
+                    assert!(
+                        matches!(error, WalletAdminError::BoxNotFoundIncompletePool),
+                        "{error}"
+                    );
+                }
+            }
+
+            // A confirmed wallet box that a listed pool transaction spends is
+            // not found for that reason, not because the listing is partial.
+            {
+                use crate::wallet::types::{BoxProvenance, BoxStatus, WalletBox};
+                let write = f.db.begin_write().unwrap();
+                {
+                    let mut table = write
+                        .open_table(crate::wallet::tables::WALLET_BOXES)
+                        .unwrap();
+                    let row = WalletBox {
+                        box_id: CONFIRMED,
+                        creation_tx_id: [0xCD; 32],
+                        creation_output_index: 0,
+                        creation_height: 100,
+                        value: 50_000_000,
+                        assets: vec![],
+                        status: BoxStatus::Confirmed,
+                        provenance: BoxProvenance::Owned,
+                    };
+                    table
+                        .insert(CONFIRMED, bincode::serialize(&row).unwrap())
+                        .unwrap();
+                }
+                write.commit().unwrap();
+            }
+            let mut spends_confirmed = f.pool.clone();
+            spends_confirmed.complete = false;
+            spends_confirmed
+                .spent_box_ids
+                .insert(Digest32::from_bytes(CONFIRMED));
+            let named = InputSource::BoxIds {
+                box_ids: vec![hex::encode(CONFIRMED)],
+            };
+            let error =
+                selection_candidates(&named, &f.state, &f.db, &f.chain, &Pool(spends_confirmed))
+                    .err()
+                    .unwrap();
+            assert!(matches!(error, WalletAdminError::BoxNotFound), "{error}");
+        }
+
         struct Pool(MempoolBoxSnapshot);
         impl crate::engine::MempoolOverlay for Pool {
             fn is_spent_by_pool(&self, id: &Digest32) -> bool {
@@ -2710,6 +2809,9 @@ mod tests {
             }
             fn pool_outputs(&self) -> std::sync::Arc<HashMap<Digest32, ErgoBox>> {
                 self.0.outputs.clone()
+            }
+            fn box_snapshot(&self, _: &[Digest32]) -> MempoolBoxSnapshot {
+                self.0.clone()
             }
         }
 

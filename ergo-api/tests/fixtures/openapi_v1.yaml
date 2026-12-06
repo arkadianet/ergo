@@ -1768,6 +1768,9 @@ paths:
       summary: |-
         The owned signing view includes private input reservations and therefore
         shares the chain router's operator authentication and heavy-read budget.
+        A context over the 8 MiB budget is refused with reason
+        `spending_context_over_budget`; the `POST` form may then list the part of
+        the pool that concerns the caller.
       operationId: wallet_spending_context
       responses:
         '200':
@@ -1783,7 +1786,55 @@ paths:
               schema:
                 $ref: '#/components/schemas/V1Error'
         '503':
-          description: Context unavailable, too large, or another response in flight
+          description: Context unavailable, over the 8 MiB budget (reason spending_context_over_budget), or another response in flight
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1Error'
+      security:
+      - ApiKeyAuth: []
+    post:
+      tags:
+      - chain
+      summary: |-
+        The same context, naming what the caller tracks. When the whole pool fits
+        the wire budget it is listed and the response matches the `GET` form.
+        Otherwise the pool transactions that spend a named box, create a named box
+        or an output to a named tree, or spend an output of such a transaction are
+        listed, and `mempoolComplete` is `false`. Every transaction spending a box
+        in `relevantBoxIds`, or a pool output to a tree in `relevantTrees`, is
+        listed with its relevant parents in the pool, or the context is
+        unavailable. The others, including every match of the scan fields, follow
+        in pool priority order while they fit, and one left out takes its relevant
+        descendants with it.
+      operationId: wallet_spending_context_for
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WalletSpendingContextRequest'
+        required: true
+      responses:
+        '200':
+          description: Versioned owned signing context with the whole pool, or the relevant part of a pool over the 8 MiB budget
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WalletSpendingContext'
+        '400':
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1Error'
+        '500':
+          description: Chain adapter failure
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1Error'
+        '503':
+          description: Context unavailable, the pool spends of the named boxes and trees do not fit (reason spending_context_over_budget), or another response in flight
           content:
             application/json:
               schema:
@@ -10283,6 +10334,7 @@ components:
       - shutting_down
       - route_unavailable
       - pricing_unavailable
+      - spending_context_over_budget
       - timeout
       - unauthorized
       - wrong_password
@@ -12432,6 +12484,13 @@ components:
           type: integer
           format: int32
           minimum: 0
+        mempoolComplete:
+          type: boolean
+          description: |-
+            Present and `false` only when the pool did not fit the wire budget and
+            `mempoolTransactions` lists only the transactions relevant to a
+            `POST` request. Omitted when the whole pool is listed.
+          default: true
         mempoolSequence:
           type: integer
           format: int64
@@ -12440,6 +12499,7 @@ components:
           type: array
           items:
             type: string
+          description: Pool transactions in the node's own encoding, in pool priority order.
         minRelayFeeNanoErg:
           type: integer
           format: int64
@@ -12486,6 +12546,43 @@ components:
           type: integer
           format: int32
           minimum: 0
+    WalletSpendingContextRequest:
+      type: object
+      description: |-
+        What the caller tracks, so a node whose pool does not fit the wire budget
+        can list the pool transactions that concern it. The body is limited to
+        4 MiB. A pool that fits is listed whole whatever the request names.
+        Otherwise every pool spend of a box in `relevantBoxIds`, and of a pool
+        output to a tree in `relevantTrees`, is listed with its relevant parents in
+        the pool, or the context is unavailable; matches of the scan fields, and
+        other pool outputs to the trees, are listed while they fit.
+      properties:
+        relevantBoxIds:
+          type: array
+          items:
+            type: string
+          description: The caller's own unspent box ids, as 64 lowercase hex characters each.
+        relevantScanBoxIds:
+          type: array
+          items:
+            type: string
+          description: |-
+            Unspent box ids the caller's scans track, as 64 lowercase hex
+            characters each.
+        relevantScanTrees:
+          type: array
+          items:
+            type: string
+          description: |-
+            Serialized ErgoTree bytes the caller's scans match, as lowercase hex,
+            at most 4096 bytes each.
+        relevantTrees:
+          type: array
+          items:
+            type: string
+          description: |-
+            Serialized ErgoTree bytes the caller's own outputs pay to, as
+            lowercase hex, at most 4096 bytes each.
     WalletSpendingEmissionRules:
       type: object
       required:

@@ -54,6 +54,13 @@ struct OwnedContext {
     reemission: Option<ReemissionRuleInputs>,
     outputs: Arc<HashMap<Digest32, ErgoBox>>,
     inputs: HashMap<Digest32, Digest32>,
+    /// False when the node's pool was over the wire budget and it listed only
+    /// the transactions relevant to this wallet's hints. The overlay then
+    /// still has every pool spend of the wallet's own boxes (confirmed,
+    /// immature, and its unconfirmed outputs); other pool outputs to its keys
+    /// and scan matches only while they fit; unrelated pool outputs are
+    /// absent.
+    mempool_complete: bool,
     private_inputs: BTreeSet<[u8; 32]>,
     private_configured: bool,
     private_queue_available: bool,
@@ -89,6 +96,69 @@ impl RemoteSpendingAccess {
             .read()
             .clone()
             .ok_or(ChainAccessError::Unsupported)
+    }
+
+    /// Whether the current context lists the node's whole pool; `None` when
+    /// no context is held.
+    pub fn mempool_complete(&self) -> Option<bool> {
+        self.context
+            .read()
+            .as_ref()
+            .map(|context| context.mempool_complete)
+    }
+
+    /// What this wallet tracks, for a node whose pool is over the wire budget;
+    /// see [`spending_hints`]. `None` when the store cannot be read.
+    fn relevance_hints(&self) -> Option<wire::SpendingContextRequest> {
+        match tracked_for_hints(self.store.as_ref()) {
+            Ok(tracked) => spending_hints(tracked, wire::MAX_SPENDING_CONTEXT_REQUEST_BYTES),
+            Err(error) => {
+                tracing::warn!(%error, "spending context hints could not be read");
+                None
+            }
+        }
+    }
+
+    /// The node's spending context. The plain `GET` comes first and reads
+    /// nothing from the store. Only when the node answers that the context
+    /// is over its wire budget does the daemon build its hints and `POST`
+    /// them, unless that request is paused after the node showed it has no
+    /// such form or the connection failed. When the `POST` fails, the `GET`
+    /// answer stands.
+    fn fetch_context(&self) -> Result<wire::SpendingContext, ChainClientError> {
+        let over_budget = match self.chain.spending_context() {
+            Err(error @ ChainClientError::SpendingContextOverBudget(_)) => error,
+            answered => return answered,
+        };
+        if self.chain.spending_request_paused() {
+            return Err(over_budget);
+        }
+        let Some(request) = self.relevance_hints() else {
+            return Err(over_budget);
+        };
+        match self.chain.spending_context_for(&request) {
+            Ok(context) => Ok(context),
+            Err(error @ ChainClientError::ShuttingDown(_)) => Err(error),
+            Err(ChainClientError::Unsupported) => Err(over_budget),
+            Err(
+                error @ (ChainClientError::Unavailable(_)
+                | ChainClientError::Overloaded(_)
+                | ChainClientError::SpendingContextOverBudget(_)),
+            ) => {
+                tracing::debug!(
+                    %error,
+                    "spending context request naming this wallet's boxes was not answered"
+                );
+                Err(over_budget)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "spending context request naming this wallet's boxes failed"
+                );
+                Err(over_budget)
+            }
+        }
     }
 
     fn node_tip(&self) -> Result<CommittedTip, ChainAccessError> {
@@ -152,11 +222,17 @@ impl RemoteSpendingAccess {
 impl SpendingPreparation for RemoteSpendingAccess {
     fn refresh(&self) -> Result<WalletEngineConfig, WalletAdminError> {
         *self.context.write() = None;
-        let wire = self.chain.spending_context().map_err(preparation_error)?;
+        let wire = self.fetch_context().map_err(preparation_error)?;
         let context = Arc::new(
             decode_context(wire, self.network)
                 .map_err(|error| WalletAdminError::Internal(error.to_string()))?,
         );
+        if !context.mempool_complete {
+            tracing::info!(
+                listed_outputs = context.outputs.len(),
+                "the node's pool is over the spending context budget; it listed only the pool transactions relevant to this wallet"
+            );
+        }
         let config = WalletEngineConfig {
             network: self.network.prefix(),
             expose_private_keys: false,
@@ -191,6 +267,7 @@ fn preparation_error(error: ChainClientError) -> WalletAdminError {
             WalletAdminError::NodeUnavailable("node spending capability unavailable".into())
         }
         ChainClientError::Unavailable(_)
+        | ChainClientError::SpendingContextOverBudget(_)
         | ChainClientError::Overloaded(_)
         | ChainClientError::Transport(_)
         | ChainClientError::HistoryPruned { .. } => {
@@ -375,6 +452,9 @@ impl SigningView for RemoteSigningView {
             .map(|utxo| canonical_box(&utxo.bytes, "signing input").map_err(chain_error))
             .transpose()
     }
+    fn pool_complete(&self) -> bool {
+        self.context.mempool_complete
+    }
 }
 
 impl MempoolOverlay for RemoteSpendingAccess {
@@ -402,10 +482,12 @@ impl MempoolOverlay for RemoteSpendingAccess {
             Some(ctx) => MempoolBoxSnapshot {
                 outputs: ctx.outputs.clone(),
                 spent_box_ids: ctx.inputs.keys().copied().collect(),
+                complete: ctx.mempool_complete,
             },
             None => MempoolBoxSnapshot {
                 outputs: Arc::default(),
                 spent_box_ids: HashSet::new(),
+                complete: true,
             },
         }
     }
@@ -496,6 +578,135 @@ impl TxSubmitter for RemoteSpendingAccess {
         }
         Ok(())
     }
+}
+
+/// What a wallet tracks, as a spending context request names it.
+#[derive(Default)]
+struct TrackedForHints {
+    /// The wallet's unspent boxes, confirmed or immature.
+    wallet_boxes: Vec<[u8; 32]>,
+    /// Pay-to-public-key trees of tracked keys: the trees of the wallet's
+    /// own unconfirmed outputs.
+    key_trees: BTreeSet<Vec<u8>>,
+    /// The exact trees of scan rules, watch-only accounts included.
+    scan_trees: BTreeSet<Vec<u8>>,
+    /// Unspent boxes tracked by scans and watch-only accounts.
+    scan_boxes: Vec<[u8; 32]>,
+}
+
+fn tracked_for_hints(store: &dyn WalletStore) -> Result<TrackedForHints, String> {
+    use ergo_wallet_service::wallet::types::{BoxStatus, ScanBoxStatus};
+    let read = store.read().map_err(|error| error.to_string())?;
+    let mut tracked = TrackedForHints::default();
+    for record in read.all_boxes().map_err(|error| error.to_string())? {
+        if !matches!(record.status, BoxStatus::Spent { .. }) {
+            tracked.wallet_boxes.push(record.box_id);
+        }
+    }
+    for (_, pubkey, _) in read
+        .tracked_pubkeys_with_paths()
+        .map_err(|error| error.to_string())?
+    {
+        if let Ok(tree) = ergo_ser::address::build_p2pk_tree_bytes(&pubkey) {
+            tracked.key_trees.insert(tree);
+        }
+    }
+    let registry = read.scan_registry().map_err(|error| error.to_string())?;
+    for stored in registry.scans {
+        if let Ok(scan) = serde_json::from_slice::<ergo_wallet_service::scan::Scan>(&stored.json) {
+            tracked.scan_trees.extend(scan.tracking_rule.exact_trees());
+        }
+        for record in read
+            .scan_boxes(stored.id)
+            .map_err(|error| error.to_string())?
+        {
+            if record.status == ScanBoxStatus::Unspent {
+                tracked.scan_boxes.push(record.box_id);
+            }
+        }
+    }
+    Ok(tracked)
+}
+
+/// The request naming what the wallet tracks, within `limit` bytes of JSON.
+///
+/// The wallet's own unspent boxes and its key trees come first and must all
+/// fit: the node must list every pool spend of them, and a box or tree left
+/// out could have its pool spend go unlisted, so it would look unspent. When
+/// they do not fit there is no request, and the context stays unavailable as
+/// it was. Scan trees and scan boxes follow while they fit; the node lists
+/// their matches while they fit too.
+fn spending_hints(tracked: TrackedForHints, limit: usize) -> Option<wire::SpendingContextRequest> {
+    // JSON for the four field names and the object; each entry adds its
+    // quotes and a separator.
+    let mut remaining = limit.checked_sub(128)?;
+    let mut fits = |hex: &str| match remaining.checked_sub(hex.len() + 3) {
+        Some(rest) => {
+            remaining = rest;
+            true
+        }
+        None => false,
+    };
+    let usable =
+        |tree: &Vec<u8>| !tree.is_empty() && tree.len() <= wire::MAX_SPENDING_HINT_TREE_BYTES;
+    let mut request = wire::SpendingContextRequest::default();
+    let wallet_boxes = tracked.wallet_boxes.len();
+    let mut named = HashSet::with_capacity(wallet_boxes);
+    let own_boxes = tracked
+        .wallet_boxes
+        .into_iter()
+        .filter(|id| named.insert(*id))
+        .map(|id| (hex::encode(id), false));
+    let own_trees = tracked
+        .key_trees
+        .iter()
+        .filter(|tree| usable(tree))
+        .map(|tree| (hex::encode(tree), true));
+    for (entry, is_tree) in own_boxes.chain(own_trees) {
+        if !fits(&entry) {
+            tracing::warn!(
+                boxes = wallet_boxes,
+                keys = tracked.key_trees.len(),
+                "this wallet's unspent box ids and key trees do not fit the spending context request; the node's pool is listed only when it fits its wire budget"
+            );
+            return None;
+        }
+        if is_tree {
+            request.relevant_trees.push(entry);
+        } else {
+            request.relevant_box_ids.push(entry);
+        }
+    }
+    let mut omitted = 0usize;
+    for tree in &tracked.scan_trees {
+        if !usable(tree) || tracked.key_trees.contains(tree) {
+            continue;
+        }
+        let tree = hex::encode(tree);
+        if fits(&tree) {
+            request.relevant_scan_trees.push(tree);
+        } else {
+            omitted += 1;
+        }
+    }
+    for id in tracked.scan_boxes {
+        if !named.insert(id) {
+            continue;
+        }
+        let id = hex::encode(id);
+        if fits(&id) {
+            request.relevant_scan_box_ids.push(id);
+        } else {
+            omitted += 1;
+        }
+    }
+    if omitted > 0 {
+        tracing::warn!(
+            omitted,
+            "spending context request leaves out some scan boxes or trees; their pool matches are listed only when the node's pool fits its wire budget"
+        );
+    }
+    Some(request)
 }
 
 fn chain_error(error: ChainClientError) -> ChainAccessError {
@@ -711,12 +922,10 @@ fn decode_context(
         if !reader.is_empty() {
             return Err(protocol_error("pool transaction has trailing bytes"));
         }
-        let mut writer = VlqWriter::new();
-        write_transaction_preserving_extension_encodings(&mut writer, &tx)
-            .map_err(|_| protocol_error("pool transaction cannot be canonicalized"))?;
-        if writer.result() != bytes {
-            return Err(protocol_error("pool transaction is noncanonical"));
-        }
+        // The node admits a transaction whose encoding differs from its own
+        // writer's: ids and signatures commit to the signed bytes, not the
+        // wire form. Inputs, outputs and ids come from the parsed transaction,
+        // so the encoding the node sends does not change the overlay.
         let tx_id =
             transaction_id(&tx).map_err(|_| protocol_error("pool transaction id failed"))?;
         let digest = Digest32::from_bytes(*tx_id.as_bytes());
@@ -793,6 +1002,7 @@ fn decode_context(
         reemission,
         outputs: Arc::new(outputs),
         inputs,
+        mempool_complete: wire.mempool_complete,
         private_inputs,
         private_configured: wire.private_mining_configured,
         private_queue_available: wire.private_queue_revision.is_some(),
@@ -885,6 +1095,7 @@ mod tests {
             max_tx_size_bytes: 90_000,
             mempool_sequence: 1,
             mempool_transactions: Vec::new(),
+            mempool_complete: true,
             private_mining_configured: false,
             private_queue_revision: None,
             private_reserved_inputs: Vec::new(),
@@ -925,6 +1136,165 @@ mod tests {
             assert_eq!(context.header_ids, baseline.header_ids);
             assert_eq!(context.active, baseline.active);
         }
+    }
+
+    fn pool_transaction() -> ergo_ser::transaction::Transaction {
+        use ergo_ser::input::{ContextExtension, Input, SpendingProof};
+        let tree = ergo_ser::ergo_tree::read_ergo_tree(&mut VlqReader::new(
+            &hex::decode(
+                "0008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+        ergo_ser::transaction::Transaction {
+            inputs: vec![Input {
+                box_id: Digest32::from_bytes([0x31; 32]),
+                spending_proof: SpendingProof::new(Vec::new(), ContextExtension::empty()).unwrap(),
+            }],
+            data_inputs: Vec::new(),
+            output_candidates: vec![ergo_ser::ergo_box::ErgoBoxCandidate::new(
+                10_000_000,
+                tree,
+                1,
+                Vec::new(),
+                ergo_ser::register::AdditionalRegisters::empty(),
+            )
+            .unwrap()],
+        }
+    }
+
+    /// A pool entry whose encoding differs from walletd's writer is the same
+    /// transaction: same id, inputs and output boxes. It fails the context
+    /// without the parsed-transaction overlay.
+    #[test]
+    fn differently_encoded_pool_transaction_decodes_to_the_same_overlay() {
+        let tx = pool_transaction();
+        let mut writer = VlqWriter::new();
+        write_transaction_preserving_extension_encodings(&mut writer, &tx).unwrap();
+        let canonical = writer.result();
+        assert_eq!(canonical[0], 0x01, "one input");
+        let mut received = vec![0x81, 0x00];
+        received.extend_from_slice(&canonical[1..]);
+        let reread = read_transaction(&mut VlqReader::new(&received)).unwrap();
+        assert_eq!(
+            transaction_id(&reread).unwrap(),
+            transaction_id(&tx).unwrap()
+        );
+
+        let decode = |bytes: &[u8]| {
+            let mut wire = context_fixture();
+            wire.mempool_transactions = vec![hex::encode(bytes)];
+            decode_context(wire, Network::Mainnet).unwrap()
+        };
+        let expected = decode(&canonical);
+        let context = decode(&received);
+        assert_eq!(context.inputs, expected.inputs);
+        assert_eq!(context.outputs, expected.outputs);
+        let tx_id = Digest32::from_bytes(*transaction_id(&tx).unwrap().as_bytes());
+        assert_eq!(
+            context.inputs.get(&Digest32::from_bytes([0x31; 32])),
+            Some(&tx_id)
+        );
+        assert_eq!(context.outputs.len(), 1);
+        assert!(context.mempool_complete);
+
+        // Structural checks still hold for differently encoded entries.
+        let mut trailing = context_fixture();
+        let mut with_trailing = received.clone();
+        with_trailing.push(0);
+        trailing.mempool_transactions = vec![hex::encode(with_trailing)];
+        assert!(decode_context(trailing, Network::Mainnet).is_err());
+        let mut duplicate = context_fixture();
+        duplicate.mempool_transactions = vec![hex::encode(&canonical), hex::encode(&received)];
+        assert!(decode_context(duplicate, Network::Mainnet).is_err());
+    }
+
+    fn tracked(
+        wallet: &[u8],
+        key_trees: &[&[u8]],
+        scan_trees: &[&[u8]],
+        scans: &[u8],
+    ) -> TrackedForHints {
+        TrackedForHints {
+            wallet_boxes: wallet.iter().map(|byte| [*byte; 32]).collect(),
+            key_trees: key_trees.iter().map(|tree| tree.to_vec()).collect(),
+            scan_trees: scan_trees.iter().map(|tree| tree.to_vec()).collect(),
+            scan_boxes: scans.iter().map(|byte| [*byte; 32]).collect(),
+        }
+    }
+
+    /// JSON bytes the request takes for `ids` box ids and trees of the given
+    /// byte lengths, as [`spending_hints`] counts them.
+    fn hint_bytes(ids: usize, trees: &[usize]) -> usize {
+        128 + ids * 67 + trees.iter().map(|len| len * 2 + 3).sum::<usize>()
+    }
+
+    /// The wallet's boxes and key trees go in the fields the node must list
+    /// every pool spend of; scan trees and scan boxes go in the scan fields.
+    #[test]
+    fn hints_name_own_boxes_and_keys_then_scan_trees_and_boxes() {
+        let request = spending_hints(
+            tracked(
+                &[1, 2],
+                &[&[0x10, 0x01], &[]],
+                &[&[0x10, 0x01], &[0x20]],
+                &[2, 3],
+            ),
+            wire::MAX_SPENDING_CONTEXT_REQUEST_BYTES,
+        )
+        .unwrap();
+        // Empty trees are skipped; a scan box or tree the wallet already
+        // names as its own is named once, as its own.
+        assert_eq!(
+            request.relevant_box_ids,
+            ["01", "02"].map(|byte| byte.repeat(32)).to_vec()
+        );
+        assert_eq!(request.relevant_trees, vec!["1001".to_string()]);
+        assert_eq!(request.relevant_scan_trees, vec!["20".to_string()]);
+        assert_eq!(request.relevant_scan_box_ids, vec!["03".repeat(32)]);
+        assert!(request.validate().is_ok());
+        assert!(serde_json::to_vec(&request).unwrap().len() <= hint_bytes(3, &[2, 1]));
+
+        // A tree larger than a box can hold is never named.
+        let oversized = vec![0u8; wire::MAX_SPENDING_HINT_TREE_BYTES + 1];
+        let request = spending_hints(
+            tracked(&[], &[&oversized], &[&oversized], &[]),
+            wire::MAX_SPENDING_CONTEXT_REQUEST_BYTES,
+        )
+        .unwrap();
+        assert!(request.relevant_trees.is_empty());
+        assert!(request.relevant_scan_trees.is_empty());
+    }
+
+    /// Scan trees and boxes are left out when space runs out, but the
+    /// wallet's own boxes and key trees must all fit or there is no request.
+    #[test]
+    fn hints_need_every_own_entry_and_take_scan_entries_while_they_fit() {
+        let all = || tracked(&[1, 2], &[&[0x10]], &[&[0x20]], &[3, 4]);
+        let request = spending_hints(all(), hint_bytes(3, &[1, 1])).unwrap();
+        assert_eq!(request.relevant_box_ids.len(), 2);
+        assert_eq!(request.relevant_trees.len(), 1);
+        assert_eq!(request.relevant_scan_trees.len(), 1);
+        assert_eq!(request.relevant_scan_box_ids.len(), 1);
+        let request = spending_hints(all(), hint_bytes(2, &[1])).unwrap();
+        assert_eq!(request.relevant_box_ids.len(), 2);
+        assert_eq!(request.relevant_trees.len(), 1);
+        assert!(request.relevant_scan_trees.is_empty());
+        assert!(request.relevant_scan_box_ids.is_empty());
+        assert!(spending_hints(all(), hint_bytes(2, &[1]) - 1).is_none());
+        assert!(spending_hints(tracked(&[1, 2], &[], &[], &[]), hint_bytes(2, &[]) - 1).is_none());
+    }
+
+    #[test]
+    fn incomplete_pool_listing_is_recorded() {
+        let mut wire = context_fixture();
+        wire.mempool_complete = false;
+        assert!(
+            !decode_context(wire, Network::Mainnet)
+                .unwrap()
+                .mempool_complete
+        );
     }
 
     /// #684: walletd derives the node's mempool prediction from the headers

@@ -35,7 +35,7 @@
 
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ergo_primitives::reader::VlqReader;
 use ergo_ser::ergo_box::{read_ergo_box, serialize_ergo_box};
@@ -64,6 +64,15 @@ pub const MAX_RESPONSE_BODY_BYTES: usize = 16 * 1024 * 1024;
 const INDEX_PAGE: usize = 50;
 /// Times an address listing is re-read when the index moves under it.
 const INDEX_READ_ATTEMPTS: usize = 3;
+const SPENDING_CONTEXT_PATH: &str = "api/v1/chain/spending-context";
+/// How long a node that answered the spending-context `POST` with `404` or
+/// `405` is assumed to still lack that form before it is asked again.
+pub const SPENDING_REQUEST_FORM_RETRY: Duration = Duration::from_secs(60 * 60);
+/// How long the spending-context `POST` is not sent again after its
+/// connection failed, as when a node or proxy drops a large request body.
+pub const SPENDING_REQUEST_TRANSPORT_RETRY: Duration = Duration::from_secs(5 * 60);
+/// The most of a `503` spending-context error body read to find its reason.
+const SPENDING_ERROR_BODY_BYTES: usize = 16 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -73,6 +82,13 @@ pub struct HttpChainClient {
     base_url: Url,
     api_key: ApiKey,
     max_response_body_bytes: usize,
+    /// Until when the spending-context `POST` is not sent: after the node
+    /// answered it with `404` or `405` ([`SPENDING_REQUEST_FORM_RETRY`]), or
+    /// its connection failed or a proxy refused its size with `413`
+    /// ([`SPENDING_REQUEST_TRANSPORT_RETRY`]), so such
+    /// a node is not sent a request body on every command. Cleared on every
+    /// daemon start and by a `POST` that is answered.
+    spending_request_paused_until: parking_lot::Mutex<Option<Instant>>,
 }
 
 impl std::fmt::Debug for HttpChainClient {
@@ -214,7 +230,20 @@ impl HttpChainClient {
             base_url,
             api_key,
             max_response_body_bytes: MAX_RESPONSE_BODY_BYTES,
+            spending_request_paused_until: parking_lot::Mutex::new(None),
         })
+    }
+
+    /// Whether the spending-context `POST` recently found no such form or
+    /// failed to connect; the daemon then does not build or send the request.
+    pub fn spending_request_paused(&self) -> bool {
+        self.spending_request_paused_until
+            .lock()
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    fn pause_spending_request(&self, period: Duration) {
+        *self.spending_request_paused_until.lock() = Some(Instant::now() + period);
     }
 
     pub fn base_url(&self) -> &Url {
@@ -269,6 +298,17 @@ impl HttpChainClient {
     /// different *body* policy (see [`Self::page_bytes`]) can share the URL,
     /// header, and transport handling instead of duplicating it.
     fn send(&self, path: &str, deadline: Option<Duration>) -> Result<Response, ChainClientError> {
+        self.send_request(reqwest::Method::GET, path, None, deadline)
+    }
+
+    /// [`Self::send`] with any method and an optional JSON body.
+    fn send_request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        json_body: Option<Vec<u8>>,
+        deadline: Option<Duration>,
+    ) -> Result<Response, ChainClientError> {
         if self.cancelled.load(Ordering::SeqCst) {
             return Err(ChainClientError::ShuttingDown(
                 "wallet daemon shutdown".to_string(),
@@ -280,9 +320,17 @@ impl HttpChainClient {
             .map_err(|_| ChainClientError::Protocol("invalid chain endpoint URL".to_string()))?;
         let value = HeaderValue::from_bytes(self.api_key.expose())
             .map_err(|_| ChainClientError::Protocol("API key is not a valid header".to_string()))?;
-        let mut request = self.client.get(url).header(API_KEY_HEADER, value);
+        let mut request = self
+            .client
+            .request(method, url)
+            .header(API_KEY_HEADER, value);
         if let Some(deadline) = deadline {
             request = request.timeout(deadline);
+        }
+        if let Some(body) = json_body {
+            request = request
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body);
         }
         let response = request.send().map_err(map_transport_error)?;
         if self.cancelled.load(Ordering::SeqCst) {
@@ -663,8 +711,86 @@ impl ChainClient for HttpChainClient {
         }))
     }
 
+    /// The plain `GET`. A `503` whose bounded body names
+    /// [`wire::SPENDING_CONTEXT_OVER_BUDGET_REASON`] is
+    /// [`ChainClientError::SpendingContextOverBudget`]; any other `503` is
+    /// unavailable, as before.
     fn spending_context(&self) -> Result<wire::SpendingContext, ChainClientError> {
-        self.get_json("api/v1/chain/spending-context")
+        let body = self.outside_runtime(|| {
+            let response = self.send(SPENDING_CONTEXT_PATH, None)?;
+            let status = response.status();
+            if status.is_success() {
+                return read_body(response, self.max_response_body_bytes).map_err(Into::into);
+            }
+            if status == StatusCode::SERVICE_UNAVAILABLE {
+                return Err(match read_body(response, SPENDING_ERROR_BODY_BYTES) {
+                    Ok(body) if names_over_budget(&body) => {
+                        ChainClientError::SpendingContextOverBudget(
+                            "the node's pool does not fit the spending context budget".into(),
+                        )
+                    }
+                    _ => ChainClientError::Unavailable(format!("node returned HTTP {status}")),
+                });
+            }
+            Err(self.status_error(response)?)
+        })?;
+        parse_json(&body)
+    }
+
+    /// `POST`s the request. A node that predates that form answers `404` or
+    /// `405`; that answer is [`ChainClientError::Unsupported`] and pauses the
+    /// request for [`SPENDING_REQUEST_FORM_RETRY`]. A connection that fails,
+    /// or a `413` from a proxy that limits request bodies, pauses it for
+    /// [`SPENDING_REQUEST_TRANSPORT_RETRY`]. A node busy with another context
+    /// answers before reading the body, which can also arrive as a failed
+    /// connection and pause the request; the `GET` answer is kept meanwhile.
+    /// While paused the request is not sent and the answer is `Unsupported`.
+    fn spending_context_for(
+        &self,
+        request: &wire::SpendingContextRequest,
+    ) -> Result<wire::SpendingContext, ChainClientError> {
+        if self.spending_request_paused() {
+            return Err(ChainClientError::Unsupported);
+        }
+        let body = serde_json::to_vec(request)
+            .map_err(|_| ChainClientError::Protocol("invalid spending context request".into()))?;
+        if body.len() > wire::MAX_SPENDING_CONTEXT_REQUEST_BYTES {
+            return Err(ChainClientError::Protocol(
+                "spending context request exceeds its body limit".into(),
+            ));
+        }
+        let answered = self.outside_runtime(|| {
+            let response = self.send_request(
+                reqwest::Method::POST,
+                SPENDING_CONTEXT_PATH,
+                Some(body),
+                None,
+            )?;
+            match response.status() {
+                status if status.is_success() => {
+                    read_body(response, self.max_response_body_bytes).map_err(Into::into)
+                }
+                StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => {
+                    self.pause_spending_request(SPENDING_REQUEST_FORM_RETRY);
+                    Err(ChainClientError::Unsupported)
+                }
+                StatusCode::PAYLOAD_TOO_LARGE => {
+                    self.pause_spending_request(SPENDING_REQUEST_TRANSPORT_RETRY);
+                    Err(ChainClientError::Unsupported)
+                }
+                _ => Err(self.status_error(response)?),
+            }
+        });
+        let body = match answered {
+            Ok(body) => body,
+            Err(error @ ChainClientError::Transport(_)) => {
+                self.pause_spending_request(SPENDING_REQUEST_TRANSPORT_RETRY);
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
+        *self.spending_request_paused_until.lock() = None;
+        parse_json(&body)
     }
 
     fn block_at(&self, height: u32, tip: CommittedTip) -> Result<ChainBlock, ChainClientError> {
@@ -847,6 +973,21 @@ impl ChainClient for HttpChainClient {
             }),
         }
     }
+}
+
+/// Whether a V1 error body names the over-budget spending-context reason.
+/// Only the reason is compared; the body is never surfaced.
+fn names_over_budget(body: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Envelope {
+        error: Inner,
+    }
+    #[derive(serde::Deserialize)]
+    struct Inner {
+        reason: String,
+    }
+    serde_json::from_slice::<Envelope>(body)
+        .is_ok_and(|envelope| envelope.error.reason == wire::SPENDING_CONTEXT_OVER_BUDGET_REASON)
 }
 
 pub(crate) fn rpc_status_error(status: StatusCode) -> ChainClientError {

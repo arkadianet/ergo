@@ -114,8 +114,42 @@ pub struct WalletSpendingContext {
     pub min_relay_fee_nano_erg: u64,
     pub max_tx_size_bytes: u32,
     pub mempool_sequence: u64,
+    /// Pool transactions in the node's own encoding, in pool priority order.
     pub mempool_transactions: Vec<String>,
+    /// Present and `false` only when the pool did not fit the wire budget and
+    /// `mempoolTransactions` lists only the transactions relevant to a
+    /// `POST` request. Omitted when the whole pool is listed.
+    #[serde(default)]
+    #[schema(default = true)]
+    pub mempool_complete: bool,
     pub private_mining_configured: bool,
     pub private_queue_revision: Option<u64>,
     pub private_reserved_inputs: Vec<String>,
+}
+
+/// What the caller tracks, so a node whose pool does not fit the wire budget
+/// can list the pool transactions that concern it. The body is limited to
+/// 4 MiB. A pool that fits is listed whole whatever the request names.
+/// Otherwise every pool spend of a box in `relevantBoxIds`, and of a pool
+/// output to a tree in `relevantTrees`, is listed with its relevant parents in
+/// the pool, or the context is unavailable; matches of the scan fields, and
+/// other pool outputs to the trees, are listed while they fit.
+#[derive(ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WalletSpendingContextRequest {
+    /// The caller's own unspent box ids, as 64 lowercase hex characters each.
+    #[serde(default)]
+    pub relevant_box_ids: Vec<String>,
+    /// Serialized ErgoTree bytes the caller's own outputs pay to, as
+    /// lowercase hex, at most 4096 bytes each.
+    #[serde(default)]
+    pub relevant_trees: Vec<String>,
+    /// Unspent box ids the caller's scans track, as 64 lowercase hex
+    /// characters each.
+    #[serde(default)]
+    pub relevant_scan_box_ids: Vec<String>,
+    /// Serialized ErgoTree bytes the caller's scans match, as lowercase hex,
+    /// at most 4096 bytes each.
+    #[serde(default)]
+    pub relevant_scan_trees: Vec<String>,
 }
