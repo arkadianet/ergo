@@ -139,17 +139,21 @@ pub struct WalletSpendingContext {
 pub struct WalletSpendingContextRequest {
     /// The caller's own unspent box ids, as 64 lowercase hex characters each.
     #[serde(default)]
+    #[schema(pattern = "^[0-9a-f]{64}$", min_length = 64, max_length = 64)]
     pub relevant_box_ids: Vec<String>,
     /// Serialized ErgoTree bytes the caller's own outputs pay to, as
-    /// lowercase hex, at most 4096 bytes each.
+    /// lowercase hex, 1 to 4096 bytes each.
     #[serde(default)]
+    #[schema(pattern = "^([0-9a-f]{2})+$", min_length = 2, max_length = 8192)]
     pub relevant_trees: Vec<String>,
     /// Unspent box ids the caller's scans track, as 64 lowercase hex
     /// characters each.
     #[serde(default)]
+    #[schema(pattern = "^[0-9a-f]{64}$", min_length = 64, max_length = 64)]
     pub relevant_scan_box_ids: Vec<String>,
     /// Serialized ErgoTree bytes the caller's scans match, as lowercase hex,
-    /// at most 4096 bytes each.
+    /// 1 to 4096 bytes each.
     #[serde(default)]
+    #[schema(pattern = "^([0-9a-f]{2})+$", min_length = 2, max_length = 8192)]
     pub relevant_scan_trees: Vec<String>,
 }

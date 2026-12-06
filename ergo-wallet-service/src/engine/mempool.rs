@@ -35,6 +35,13 @@ pub trait MempoolOverlay: Send + Sync {
     /// even if the pool is rebuilt mid-iteration.
     fn pool_outputs(&self) -> Arc<HashMap<Digest32, ErgoBox>>;
 
+    /// False when this overlay lists only part of the node's pool, so a pool
+    /// output or spend absent here may still exist. The default is a
+    /// complete pool.
+    fn pool_complete(&self) -> bool {
+        true
+    }
+
     /// Capture output and spend reads from one publication. Snapshot-backed
     /// embedders override this; the default supports immutable test overlays.
     fn box_snapshot(&self, committed_ids: &[Digest32]) -> MempoolBoxSnapshot {

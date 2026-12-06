@@ -186,9 +186,13 @@ fn creator(output: &ergo_ser::ergo_box::ErgoBox) -> Digest32 {
 /// out would show the caller's box, or its unconfirmed output, as unspent.
 ///
 /// The other relevant transactions, scan matches included, follow in pool
-/// priority order, parents before children, while they fit. A transaction
-/// that does not fit is left out together with its relevant descendants, so
-/// no listed transaction spends an output of one that was left out.
+/// priority order, parents before children; a required parent counts as
+/// already listed. Each is listed only together with its relevant
+/// descendants and the parents those need, and only when all of them fit.
+/// Otherwise it is left out together with its relevant descendants. So no
+/// listed transaction spends an output of one that was left out, and an
+/// output of a listed optional transaction is not spent by an unlisted
+/// relevant one.
 fn partial_listing<'a>(
     pool: &PoolView<'a>,
     hints: &SpendingHints,
@@ -279,31 +283,47 @@ fn partial_listing<'a>(
         .fold(0usize, |total, tx| total.saturating_add(cost(tx)));
     let mut remaining = budget.checked_sub(required_cost)?;
 
-    // Pool priority order, parents first.
+    // Pool priority order, parents first. Required parents are already
+    // listed, so only the other relevant parents are waited for.
     let mut waiting: HashMap<Digest32, usize> = relevant
         .iter()
-        .map(|tx| (*tx, parents.get(tx).map_or(0, HashSet::len)))
+        .filter(|tx| !required.contains(*tx))
+        .map(|tx| {
+            let open = parents.get(tx).map_or(0, |parents| {
+                parents
+                    .iter()
+                    .filter(|parent| !required.contains(*parent))
+                    .count()
+            });
+            (*tx, open)
+        })
         .collect();
     let mut ready: std::collections::BinaryHeap<std::cmp::Reverse<usize>> = waiting
         .iter()
         .filter(|(_, count)| **count == 0)
         .map(|(tx, _)| std::cmp::Reverse(position[tx]))
         .collect();
-    let mut listed = required.clone();
+    let mut listed = required;
     let mut left_out = HashSet::new();
     while let Some(std::cmp::Reverse(index)) = ready.pop() {
         let tx = pool.transactions[index].0;
-        if !required.contains(&tx) {
-            let parent_left_out = parents
-                .get(&tx)
-                .is_some_and(|parents| parents.iter().any(|parent| left_out.contains(parent)));
-            match remaining.checked_sub(cost(&tx)) {
-                Some(rest) if !parent_left_out => {
-                    remaining = rest;
-                    listed.insert(tx);
+        if !listed.contains(&tx) && !left_out.contains(&tx) {
+            match listing_group(
+                tx, &parents, &children, &listed, &left_out, &cost, remaining,
+            ) {
+                Some((group, group_cost)) => {
+                    remaining -= group_cost;
+                    listed.extend(group);
                 }
-                _ => {
-                    left_out.insert(tx);
+                None => {
+                    // Left out with its relevant descendants. A descendant
+                    // already left out has its own descendants left out too.
+                    let mut pending = vec![tx];
+                    while let Some(next) = pending.pop() {
+                        if left_out.insert(next) {
+                            pending.extend(children.get(&next).into_iter().flatten().copied());
+                        }
+                    }
                 }
             }
         }
@@ -322,6 +342,42 @@ fn partial_listing<'a>(
             .filter(|(id, _)| listed.contains(id))
             .collect(),
     )
+}
+
+/// The transactions listed together with `tx`, and their cost, or `None`
+/// when they do not fit `remaining` or one of them must stay out.
+///
+/// The group is `tx` with its relevant descendants and, for each member, the
+/// relevant parents not yet listed, closed under both: every member's
+/// descendants and unlisted parents are members. Listed transactions keep
+/// all their relevant descendants listed, so the walk stops at them.
+fn listing_group(
+    tx: Digest32,
+    parents: &HashMap<Digest32, HashSet<Digest32>>,
+    children: &HashMap<Digest32, Vec<Digest32>>,
+    listed: &HashSet<Digest32>,
+    left_out: &HashSet<Digest32>,
+    cost: &impl Fn(&Digest32) -> usize,
+    remaining: usize,
+) -> Option<(HashSet<Digest32>, usize)> {
+    let mut group = HashSet::new();
+    let mut group_cost = 0usize;
+    let mut pending = vec![tx];
+    while let Some(next) = pending.pop() {
+        if listed.contains(&next) || !group.insert(next) {
+            continue;
+        }
+        if left_out.contains(&next) {
+            return None;
+        }
+        group_cost = group_cost.saturating_add(cost(&next));
+        if group_cost > remaining {
+            return None;
+        }
+        pending.extend(children.get(&next).into_iter().flatten().copied());
+        pending.extend(parents.get(&next).into_iter().flatten().copied());
+    }
+    Some((group, group_cost))
 }
 
 /// The pool transactions a context lists.
@@ -835,6 +891,72 @@ mod tests {
             pool.list(&hints, costs(2_000, 1) + costs(100, 3)),
             Some(vec![0x01, 0x02, 0x03, 0x04])
         );
+    }
+
+    /// A required parent counts as listed: its optional child competes with
+    /// other optional transactions by pool priority at once. Pool order is
+    /// B (0x01), C (0x02), A (0x03); A spends the wallet's box, B spends A's
+    /// output to another tree, C pays the wallet. With room for A and one
+    /// more, B is listed ahead of C. When B waits for A to be decided, C
+    /// takes the room instead.
+    #[test]
+    fn optional_children_of_required_transactions_compete_by_priority() {
+        let mut pool = TestPool::default();
+        pool.add(0x01, 100, &[0xc3], &[(0xc1, OTHER_TREE)]);
+        pool.add(0x02, 100, &[0xa2], &[(0xc2, WALLET_TREE)]);
+        pool.add(0x03, 100, &[0xb0], &[(0xc3, OTHER_TREE)]);
+        let hints = own(&[0xb0], &[WALLET_TREE]);
+        assert_eq!(pool.list(&hints, costs(100, 2)), Some(vec![0x01, 0x03]));
+        assert_eq!(
+            pool.list(&hints, costs(100, 3)),
+            Some(vec![0x01, 0x02, 0x03])
+        );
+        // A child of an optional parent that is left out still stays out,
+        // also when its other parent is required: 0x05 spends outputs of
+        // 0x03 and of 0x04, which spends a scan box and does not fit.
+        let mut both = TestPool::default();
+        both.add(0x05, 100, &[0xc3, 0xc4], &[(0xc5, OTHER_TREE)]);
+        both.add(0x03, 100, &[0xb0], &[(0xc3, OTHER_TREE)]);
+        both.add(0x04, 2_000, &[0xd4], &[(0xc4, OTHER_TREE)]);
+        let hints = SpendingHints {
+            box_ids: box_ids(&[0xb0]),
+            scan_box_ids: box_ids(&[0xd4]),
+            ..Default::default()
+        };
+        assert_eq!(both.list(&hints, costs(100, 2)), Some(vec![0x03]));
+    }
+
+    /// An optional transaction is listed only with all its relevant
+    /// descendants. P (0x01) pays the scan tree and C (0x02) spends P's
+    /// output: with room for P alone neither is listed, so P's output is not
+    /// shown unspent while C spends it. A shared descendant is counted once
+    /// and brings its other relevant parent into the group.
+    #[test]
+    fn optional_transactions_are_listed_with_their_relevant_descendants() {
+        let mut pool = TestPool::default();
+        pool.add(0x01, 100, &[0xa1], &[(0xc1, WALLET_TREE)]);
+        pool.add(0x02, 2_000, &[0xc1], &[(0xc2, OTHER_TREE)]);
+        // An independent payment to the scan tree.
+        pool.add(0x03, 100, &[0xa3], &[(0xc3, WALLET_TREE)]);
+        let hints = scans(&[], &[WALLET_TREE]);
+        assert_eq!(pool.list(&hints, costs(100, 1)), Some(vec![0x03]));
+        assert_eq!(
+            pool.list(&hints, costs(100, 1) + costs(2_000, 1)),
+            Some(vec![0x01, 0x02])
+        );
+
+        // 0x06 spends outputs of both 0x04 and 0x05, which pay the scan
+        // tree; 0x05 has the lowest priority.
+        let mut shared = TestPool::default();
+        shared.add(0x04, 100, &[0xa4], &[(0xc4, WALLET_TREE)]);
+        shared.add(0x06, 100, &[0xc4, 0xc5], &[(0xc6, OTHER_TREE)]);
+        shared.add(0x07, 100, &[0xa7], &[(0xc7, OTHER_TREE)]);
+        shared.add(0x05, 100, &[0xa5], &[(0xc5, WALLET_TREE)]);
+        assert_eq!(
+            shared.list(&hints, costs(100, 3)),
+            Some(vec![0x04, 0x06, 0x05])
+        );
+        assert_eq!(shared.list(&hints, costs(100, 2)), Some(Vec::new()));
     }
 
     /// A child placed before its parent in pool order is still decided after

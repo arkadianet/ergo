@@ -127,8 +127,10 @@ are the same, and the daemon derives pool inputs, outputs and ids from the
 parsed transactions. The daemon asks with `GET /api/v1/chain/spending-context`,
 which lists the whole pool, or answers HTTP 503 with the reason
 `spending_context_over_budget` when the context is over the 8 MiB response
-budget. Only on that reason does the daemon read its hints from the store and
-ask with `POST` on the same path (at most 4 MiB of JSON):
+budget. The daemon reads that reason for at most two seconds. Only on that
+reason does it read its hints from the store and ask with `POST` on the same
+path (at most 4 MiB of JSON, which must arrive within 10 seconds or the node
+answers HTTP 408 `idle_timeout`):
 
 - `relevantBoxIds`: the wallet's unspent box ids, confirmed or immature;
 - `relevantTrees`: the pay-to-public-key trees of its tracked keys, which its
@@ -145,11 +147,17 @@ transaction, and the response carries `mempoolComplete: false`. Pool spends of
 the wallet's own boxes (confirmed, immature, and its unconfirmed outputs) are
 always listed, with their relevant parents in the pool; when they do not all
 fit, the context is unavailable, as it was before. Other pool outputs to its
-keys and scan matches are listed in pool priority order while they fit, and
-one that is left out takes its relevant descendants with it. Unrelated pool
-outputs are not listed, and a named input or signing input that is not found
-then says the pool listing is incomplete. The field is omitted from a complete
-context, so an older daemon reads it unchanged. When the `POST` fails, the
+keys and scan matches follow in pool priority order, a child once its parents
+are decided (an always-listed parent counts as listed). Each is listed
+together with its relevant descendants in the pool, and the parents those
+need, while they all fit; otherwise it is left out with its relevant
+descendants. Unrelated pool outputs are not listed, and a named input or
+signing input that is not found then says the pool listing is incomplete. The
+field is omitted from a complete context, so an older daemon reads it
+unchanged. A balance read with `includeUnconfirmed=true` marks its
+`unconfirmed` delta `mempoolComplete: false` while the daemon holds such a
+listing, since pool payments to the wallet may then be missing from
+`incomingNanoErg`; the field is omitted otherwise. When the `POST` fails, the
 `GET` answer stands; the `POST` is not sent again for an hour after a `404` or
 `405`, or for five minutes after a failed connection or a `413`, and a daemon
 restart clears both. UTXO lookups and admission retain the committed-tip guard. Node

@@ -73,6 +73,9 @@ pub const SPENDING_REQUEST_FORM_RETRY: Duration = Duration::from_secs(60 * 60);
 pub const SPENDING_REQUEST_TRANSPORT_RETRY: Duration = Duration::from_secs(5 * 60);
 /// The most of a `503` spending-context error body read to find its reason.
 const SPENDING_ERROR_BODY_BYTES: usize = 16 * 1024;
+/// How long the body of a `503` spending-context answer is read to find its
+/// reason. A body that does not arrive by then leaves the answer unavailable.
+const SPENDING_ERROR_BODY_DEADLINE: Duration = Duration::from_secs(2);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -713,8 +716,9 @@ impl ChainClient for HttpChainClient {
 
     /// The plain `GET`. A `503` whose bounded body names
     /// [`wire::SPENDING_CONTEXT_OVER_BUDGET_REASON`] is
-    /// [`ChainClientError::SpendingContextOverBudget`]; any other `503` is
-    /// unavailable, as before.
+    /// [`ChainClientError::SpendingContextOverBudget`]; any other `503`, or
+    /// one whose body does not arrive within two seconds, is unavailable, as
+    /// before.
     fn spending_context(&self) -> Result<wire::SpendingContext, ChainClientError> {
         let body = self.outside_runtime(|| {
             let response = self.send(SPENDING_CONTEXT_PATH, None)?;
@@ -723,14 +727,20 @@ impl ChainClient for HttpChainClient {
                 return read_body(response, self.max_response_body_bytes).map_err(Into::into);
             }
             if status == StatusCode::SERVICE_UNAVAILABLE {
-                return Err(match read_body(response, SPENDING_ERROR_BODY_BYTES) {
-                    Ok(body) if names_over_budget(&body) => {
-                        ChainClientError::SpendingContextOverBudget(
-                            "the node's pool does not fit the spending context budget".into(),
-                        )
-                    }
-                    _ => ChainClientError::Unavailable(format!("node returned HTTP {status}")),
-                });
+                return Err(
+                    match read_body_within(
+                        response,
+                        SPENDING_ERROR_BODY_BYTES,
+                        SPENDING_ERROR_BODY_DEADLINE,
+                    ) {
+                        Some(Ok(body)) if names_over_budget(&body) => {
+                            ChainClientError::SpendingContextOverBudget(
+                                "the node's pool does not fit the spending context budget".into(),
+                            )
+                        }
+                        _ => ChainClientError::Unavailable(format!("node returned HTTP {status}")),
+                    },
+                );
             }
             Err(self.status_error(response)?)
         })?;
@@ -1053,6 +1063,24 @@ fn read_body(response: Response, limit: usize) -> Result<Vec<u8>, BodyError> {
         return Err(BodyError::TooLarge { limit });
     }
     Ok(body)
+}
+
+/// [`read_body`] within `deadline`, or `None` when the body has not arrived
+/// by then. The read runs on its own thread; one that is still waiting ends
+/// with the request's own timeout or when the connection closes.
+fn read_body_within(
+    response: Response,
+    limit: usize,
+    deadline: Duration,
+) -> Option<Result<Vec<u8>, BodyError>> {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("wallet-chain-error-body".into())
+        .spawn(move || {
+            let _ = sender.send(read_body(response, limit));
+        })
+        .ok()?;
+    receiver.recv_timeout(deadline).ok()
 }
 
 /// Body fetch for one `blocks-since` page: the same ceiling as every other
@@ -2353,5 +2381,57 @@ mod tests {
             "the api key must be redacted: {debug}"
         );
         assert!(debug.contains("[REDACTED]"), "{debug}");
+    }
+
+    /// A node or proxy that sends the `503` headers of a spending-context
+    /// answer and then stalls on the body is unavailable after the short
+    /// reason deadline, not after the request timeout.
+    #[test]
+    fn stalled_spending_context_503_body_is_unavailable_at_the_reason_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut request = Vec::new();
+            while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                let mut buffer = [0; 1024];
+                let count = stream.read(&mut buffer).unwrap();
+                assert!(count > 0, "request must contain headers");
+                request.extend_from_slice(&buffer[..count]);
+            }
+            assert!(request.starts_with(b"GET /api/v1/chain/spending-context HTTP/1.1\r\n"));
+            stream
+                .write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 200\r\n\r\n{\"error\":",
+                )
+                .unwrap();
+            stream.flush().unwrap();
+            // Hold the connection open with the body unfinished.
+            let _ = wait.recv_timeout(Duration::from_secs(30));
+        });
+        let client = HttpChainClient::with_timeouts(
+            Url::parse(&format!("http://{address}/")).unwrap(),
+            ApiKey::from_test(b"secret".to_vec()),
+            Duration::from_secs(1),
+            Duration::from_secs(20),
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        let result = client.spending_context();
+        let elapsed = started.elapsed();
+        done.send(()).unwrap();
+        handle.join().unwrap();
+        assert!(
+            matches!(result, Err(ChainClientError::Unavailable(_))),
+            "{result:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "a stalled 503 body is given up after the reason deadline, took {elapsed:?}"
+        );
     }
 }

@@ -477,6 +477,12 @@ impl MempoolOverlay for RemoteSpendingAccess {
             .map(|ctx| ctx.outputs.clone())
             .unwrap_or_default()
     }
+    fn pool_complete(&self) -> bool {
+        self.context
+            .read()
+            .as_ref()
+            .is_none_or(|ctx| ctx.mempool_complete)
+    }
     fn box_snapshot(&self, _ids: &[Digest32]) -> MempoolBoxSnapshot {
         match self.context.read().as_ref() {
             Some(ctx) => MempoolBoxSnapshot {

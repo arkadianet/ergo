@@ -1786,7 +1786,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/V1Error'
         '503':
-          description: Context unavailable, over the 8 MiB budget (reason spending_context_over_budget), or another response in flight
+          description: 'Context unavailable: over the 8 MiB budget (reason spending_context_over_budget), or another spending-context request in progress (reason overloaded)'
           content:
             application/json:
               schema:
@@ -1805,8 +1805,9 @@ paths:
         in `relevantBoxIds`, or a pool output to a tree in `relevantTrees`, is
         listed with its relevant parents in the pool, or the context is
         unavailable. The others, including every match of the scan fields, follow
-        in pool priority order while they fit, and one left out takes its relevant
-        descendants with it.
+        in pool priority order, each listed only together with its relevant
+        descendants in the pool and only while they all fit; one left out takes
+        its relevant descendants with it. The body must arrive within 10 seconds.
       operationId: wallet_spending_context_for
       requestBody:
         content:
@@ -1827,6 +1828,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/V1Error'
+        '408':
+          description: The request body did not arrive within 10 seconds (reason idle_timeout)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1Error'
         '500':
           description: Chain adapter failure
           content:
@@ -1834,7 +1841,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/V1Error'
         '503':
-          description: Context unavailable, the pool spends of the named boxes and trees do not fit (reason spending_context_over_budget), or another response in flight
+          description: 'Context unavailable: the pool spends of the named boxes and trees do not fit (reason spending_context_over_budget), or another spending-context request in progress (reason overloaded)'
           content:
             application/json:
               schema:
@@ -12561,11 +12568,17 @@ components:
           type: array
           items:
             type: string
+            maxLength: 64
+            minLength: 64
+            pattern: ^[0-9a-f]{64}$
           description: The caller's own unspent box ids, as 64 lowercase hex characters each.
         relevantScanBoxIds:
           type: array
           items:
             type: string
+            maxLength: 64
+            minLength: 64
+            pattern: ^[0-9a-f]{64}$
           description: |-
             Unspent box ids the caller's scans track, as 64 lowercase hex
             characters each.
@@ -12573,16 +12586,22 @@ components:
           type: array
           items:
             type: string
+            maxLength: 8192
+            minLength: 2
+            pattern: ^([0-9a-f]{2})+$
           description: |-
             Serialized ErgoTree bytes the caller's scans match, as lowercase hex,
-            at most 4096 bytes each.
+            1 to 4096 bytes each.
         relevantTrees:
           type: array
           items:
             type: string
+            maxLength: 8192
+            minLength: 2
+            pattern: ^([0-9a-f]{2})+$
           description: |-
             Serialized ErgoTree bytes the caller's own outputs pay to, as
-            lowercase hex, at most 4096 bytes each.
+            lowercase hex, 1 to 4096 bytes each.
     WalletSpendingEmissionRules:
       type: object
       required:

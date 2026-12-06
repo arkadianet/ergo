@@ -944,3 +944,43 @@ async fn production_router_returns_503_when_chain_port_is_absent() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body["error"]["reason"], "route_unavailable");
 }
+
+/// A spending-context `POST` whose body stops arriving after the headers
+/// holds the single spending-context permit only until the read deadline:
+/// meanwhile another request is refused as overloaded, then the `POST` is
+/// answered with `408 idle_timeout` and the next request is served. Without
+/// the deadline the `POST` waits for its body for as long as the connection
+/// stays open.
+#[tokio::test(start_paused = true)]
+async fn stalled_spending_context_body_releases_the_permit_at_the_read_deadline() {
+    let key = std::str::from_utf8(KEY).expect("utf8 key");
+    let (chain, _) = fake(Mode::Good);
+    let app = app(Some(chain));
+    let stalled = Body::from_stream(futures_util::stream::pending::<
+        Result<axum::body::Bytes, std::io::Error>,
+    >());
+    let post = tokio::spawn(send(
+        app.clone(),
+        Method::POST,
+        "/api/v1/chain/spending-context",
+        stalled,
+        Some(key),
+    ));
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let (status, body) = get(app.clone(), "/api/v1/chain/spending-context", Some(key)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["reason"], "overloaded");
+
+    let (status, body) = tokio::time::timeout(std::time::Duration::from_secs(60), post)
+        .await
+        .expect("a stalled body is answered at the read deadline")
+        .expect("request task");
+    assert_eq!(status, StatusCode::REQUEST_TIMEOUT, "{body}");
+    assert_eq!(body["error"]["reason"], "idle_timeout");
+
+    // The permit is free again: the next request reaches the chain adapter,
+    // which has no spending context here.
+    let (status, body) = get(app, "/api/v1/chain/spending-context", Some(key)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["reason"], "route_unavailable");
+}

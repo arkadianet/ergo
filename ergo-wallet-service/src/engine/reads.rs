@@ -267,6 +267,7 @@ impl WalletEngine {
                 incoming_nano_erg: incoming.to_string(),
                 outgoing_nano_erg: outgoing.to_string(),
                 net_nano_erg: net.to_string(),
+                mempool_complete: self.mempool.pool_complete(),
             })
         } else {
             None

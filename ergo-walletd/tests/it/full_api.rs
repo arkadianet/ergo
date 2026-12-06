@@ -8,7 +8,7 @@ use axum::{
 };
 use ergo_wallet_protocol::WalletAdminError;
 use ergo_wallet_service::engine::{
-    NoopMempoolOverlay, TxSubmitError, TxSubmitter, WalletEngineConfig,
+    MempoolOverlay, NoopMempoolOverlay, TxSubmitError, TxSubmitter, WalletEngineConfig,
 };
 use ergo_wallet_service::{ChainClient, CommittedTip, RedbWalletStore, WalletService, WalletStore};
 use ergo_walletd::{
@@ -230,6 +230,13 @@ fn app_with(
     dir: &tempfile::TempDir,
     message_signing: bool,
 ) -> (Router, Arc<SpendingSpy>, Arc<dyn WalletStore>) {
+    app_with_mempool(dir, message_signing, Arc::new(NoopMempoolOverlay::new()))
+}
+fn app_with_mempool(
+    dir: &tempfile::TempDir,
+    message_signing: bool,
+    mempool: Arc<dyn MempoolOverlay>,
+) -> (Router, Arc<SpendingSpy>, Arc<dyn WalletStore>) {
     let store: Arc<dyn WalletStore> = Arc::new(
         RedbWalletStore::open_standalone(dir.path().join("wallet.redb"))
             .unwrap()
@@ -245,7 +252,7 @@ fn app_with(
             chain: Arc::new(LifecycleChainAccess::new(store.clone(), chain)),
             preparation: spy.clone(),
             submitter: spy.clone(),
-            mempool: Arc::new(NoopMempoolOverlay::new()),
+            mempool,
         },
         dir.path(),
         Network::Testnet,
@@ -739,6 +746,82 @@ async fn status_and_confirmed_balance_reuse_the_first_node_refresh() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(spy.refreshes.load(Ordering::SeqCst), 2);
+}
+
+/// An empty pool read that lists only part of the node's pool.
+struct PartialPool;
+impl MempoolOverlay for PartialPool {
+    fn is_spent_by_pool(&self, _: &ergo_primitives::digest::Digest32) -> bool {
+        false
+    }
+    fn pool_spending_tx(
+        &self,
+        _: &ergo_primitives::digest::Digest32,
+    ) -> Option<ergo_primitives::digest::Digest32> {
+        None
+    }
+    fn pool_outputs(
+        &self,
+    ) -> Arc<
+        std::collections::HashMap<ergo_primitives::digest::Digest32, ergo_ser::ergo_box::ErgoBox>,
+    > {
+        Arc::default()
+    }
+    fn pool_complete(&self) -> bool {
+        false
+    }
+}
+
+/// The unconfirmed delta says when the pool read is partial, so an
+/// incoming amount of `"0"` is not taken as complete. A complete read and a
+/// confirmed-only balance are unchanged.
+#[tokio::test]
+async fn unconfirmed_balance_marks_a_partial_pool_read() {
+    for (complete, mempool) in [
+        (
+            true,
+            Arc::new(NoopMempoolOverlay::new()) as Arc<dyn MempoolOverlay>,
+        ),
+        (false, Arc::new(PartialPool) as Arc<dyn MempoolOverlay>),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _, store) = app_with_mempool(&dir, false, mempool);
+        let (status, _) = request(
+            &app,
+            "POST",
+            "/api/v1/wallet/restore",
+            Some(KEY),
+            &json!({"mnemonic":MNEMONIC,"pass":PASSWORD,"derivation":{"type":"eip3"}}).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        store.persist_scan_invalidation(false).unwrap();
+        let (status, body) = request(
+            &app,
+            "GET",
+            "/api/v1/wallet/balance?includeUnconfirmed=true",
+            Some(KEY),
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["unconfirmed"]["incomingNanoErg"], "0", "{body}");
+        if complete {
+            assert!(
+                body["unconfirmed"].get("mempoolComplete").is_none(),
+                "{body}"
+            );
+        } else {
+            assert_eq!(
+                body["unconfirmed"]["mempoolComplete"],
+                json!(false),
+                "{body}"
+            );
+        }
+        let (status, body) = request(&app, "GET", "/api/v1/wallet/balance", Some(KEY), "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["unconfirmed"], Value::Null, "{body}");
+    }
 }
 
 /// The Rosen Intents reference sample quote (testnet, 384 bytes).

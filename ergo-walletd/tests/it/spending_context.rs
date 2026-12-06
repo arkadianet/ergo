@@ -1265,6 +1265,7 @@ fn node_lists_pool_transactions_in_its_own_encoding() {
     assert_eq!(counts.seen(), (1, 0), "GET only");
     assert_eq!(remote.mempool_complete(), Some(true));
     assert!(remote.signing_view().unwrap().pool_complete());
+    assert!(MempoolOverlay::pool_complete(&remote));
     assert_eq!(
         remote.pool_spending_tx(&tx.inputs[0].box_id),
         Some(tx_id(&tx))
@@ -1406,6 +1407,8 @@ fn over_budget_pool_lists_the_transactions_relevant_to_the_request() {
     );
     assert_eq!(remote.mempool_complete(), Some(false));
     assert!(!remote.signing_view().unwrap().pool_complete());
+    // Balance reads see the partial listing through the pool overlay.
+    assert!(!MempoolOverlay::pool_complete(&remote));
     assert_eq!(
         remote.pool_spending_tx(&wallet_box_id),
         Some(tx_id(&spends_wallet_box))
