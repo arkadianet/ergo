@@ -555,8 +555,9 @@ fn build_and_publish_inner(
     // A requested build under a reward key that is not this node's leaves the
     // results alone: they count towards evicting transactions from this
     // node's mempool, and they are keyed to this node's candidate context.
-    // A pass in this build withdraws an eviction still waiting in the queue
-    // at the moment it passes, so a drain while the build runs skips it.
+    // A pass in this build, in mempool selection or in the requested prefix,
+    // withdraws an eviction still waiting in the queue at the moment it
+    // passes, so a drain while the build runs skips it.
     let mut failures = (mode == BuildMode::Full
         && (intent.reason != BuildReason::Requested || intent.operator_owned))
         .then(|| {

@@ -73,8 +73,8 @@ fn trim_after_fee_tx_failure(user_txs: usize, prioritized: usize, trims_done: us
 use crate::candidate_failures::CandidateFailures;
 use crate::candidate_proof::upcoming_transactions_proof;
 use crate::candidate_selection::{
-    rent_protection, select_requested_txs_cancellable, select_user_txs_with_policy_cancellable,
-    CandidateOverlay, SelectionMemory,
+    rent_protection, select_requested_txs_recording_passes,
+    select_user_txs_with_policy_cancellable, CandidateOverlay, SelectionMemory,
 };
 use crate::coinbase::{build_fee_tx, build_pre_eip27_emission_tx};
 use crate::emission_box::lookup_emission_box_from_parent;
@@ -453,9 +453,11 @@ pub fn generate_candidate_with_transactions_cancellable<V: CandidateStateView>(
 /// [`generate_candidate_with_transactions_cancellable`] with validation
 /// results kept across builds: mempool selection reads and updates
 /// `failures` (see [`crate::candidate_failures`]). The prioritized
-/// (requested) transactions are validated without it; the mempool part of the
-/// build uses it. The results count towards evicting pooled transactions, so
-/// the caller passes `None` for a build whose reward key is not this node's.
+/// (requested) transactions are all validated whatever it remembers, and only
+/// their passes are recorded, so a requested transaction that passes is not
+/// evicted for earlier failures. The results count towards evicting pooled
+/// transactions, so the caller passes `None` for a build whose reward key is
+/// not this node's.
 #[allow(clippy::too_many_arguments)]
 pub fn generate_candidate_with_failures_cancellable<V: CandidateStateView>(
     view: &V,
@@ -477,7 +479,7 @@ pub fn generate_candidate_with_failures_cancellable<V: CandidateStateView>(
     policy: &BlockPolicy,
     policy_revision: u64,
     operator_generation: u64,
-    failures: Option<&mut CandidateFailures>,
+    mut failures: Option<&mut CandidateFailures>,
     should_cancel: &dyn Fn() -> bool,
 ) -> Result<Option<(Candidate, WorkMessage, PhaseTimings)>, MiningError> {
     check_build_cancelled(should_cancel)?;
@@ -864,7 +866,7 @@ pub fn generate_candidate_with_failures_cancellable<V: CandidateStateView>(
         // Rule306 prices the serialized section against the parent row,
         // while target epoch parameters price the transaction scripts.
         let max_block_size = active_params.max_block_size as u64;
-        let priority = select_requested_txs_cancellable(
+        let priority = select_requested_txs_recording_passes(
             &mut overlay,
             prioritized,
             &ctx,
@@ -879,6 +881,7 @@ pub fn generate_candidate_with_failures_cancellable<V: CandidateStateView>(
             reemission_rules,
             policy,
             true,
+            failures.as_deref_mut(),
             should_cancel,
         )?;
         prioritized_count = priority.checked.len();
@@ -2953,6 +2956,116 @@ mod tests {
                 .status,
             "withdrawn"
         );
+    }
+
+    #[test]
+    fn a_requested_pass_under_the_operator_key_withdraws_its_queued_eviction() {
+        use crate::candidate_failures::CANDIDATE_FAILURE_EVICTION_HEIGHTS;
+        let mut header = crate::genesis::parent_header();
+        header.height = 1_100_005;
+        header.version = 4;
+        header.n_bits = 16_842_752;
+        let spendable = genesis_era_box(u16::MAX);
+        let view = RentView {
+            stub: ExhaustedView { header },
+            emission_id: None,
+            missing_core_parameters: 0,
+            utxo: std::collections::HashMap::from([(
+                spendable.box_id().unwrap(),
+                spendable.clone(),
+            )]),
+        };
+        let parent = Transaction {
+            inputs: vec![ergo_ser::input::Input {
+                box_id: spendable.box_id().unwrap(),
+                spending_proof: ergo_ser::input::SpendingProof::new(
+                    Vec::new(),
+                    ergo_ser::input::ContextExtension::empty(),
+                )
+                .unwrap(),
+            }],
+            data_inputs: vec![],
+            output_candidates: vec![spendable.candidate.clone()],
+        };
+        let parent_tx_id = ergo_ser::transaction::transaction_id(&parent).unwrap();
+        let mut child = parent.clone();
+        child.inputs[0].box_id = ErgoBox {
+            candidate: parent.output_candidates[0].clone(),
+            transaction_id: parent_tx_id,
+            index: 0,
+        }
+        .box_id()
+        .unwrap();
+        let id = |tx: &Transaction| {
+            Digest32::from_bytes(
+                *ergo_ser::transaction::transaction_id(tx)
+                    .unwrap()
+                    .as_bytes(),
+            )
+        };
+        let (parent_id, child_id) = (id(&parent), id(&child));
+        let context_at = |height| TransactionContext {
+            height,
+            miner_pubkey: RENT_MINER_PK,
+            pre_header_timestamp: 0,
+            activated_script_version: 3,
+            pre_header_version: 4,
+            pre_header_parent_id: [height as u8; 32],
+            pre_header_n_bits: 16_842_752,
+            pre_header_votes: [0u8; 3].into(),
+        };
+        // Earlier candidates failed the parent at enough heights to queue its
+        // eviction, and the child at one height fewer.
+        let mut failures = CandidateFailures::default();
+        let last_failed = 1_100_005;
+        for height in (last_failed + 1 - CANDIDATE_FAILURE_EVICTION_HEIGHTS)..=last_failed {
+            failures.begin(&context_at(height));
+            failures.record_failure(parent_id);
+            if height > last_failed + 1 - CANDIDATE_FAILURE_EVICTION_HEIGHTS {
+                failures.record_failure(child_id);
+            }
+        }
+        let handle = crate::handle::MiningHandle::mainnet(RENT_MINER_PK);
+        handle.queue_candidate_evictions(failures.take_evictions());
+        assert_eq!(handle.queued_candidate_evictions(), [parent_id]);
+
+        // The operator requests both at the next height under its own key;
+        // both pass in the requested prefix.
+        failures.watch_eviction_queue(handle.candidate_eviction_queue());
+        let (candidate, _, _) = generate_candidate_with_failures_cancellable(
+            &view,
+            ergo_chain_spec::Network::Mainnet,
+            BuildMode::Full,
+            &MempoolReadSnapshot::empty(),
+            &[parent.clone(), child.clone()],
+            &RENT_MINER_PK,
+            &MonetarySettings::mainnet(),
+            None,
+            None,
+            &DifficultyParams::mainnet(),
+            &[],
+            &BTreeMap::new(),
+            &VotingSettings::mainnet(),
+            &[],
+            &mut vec![],
+            &[],
+            &BlockPolicy::default(),
+            0,
+            0,
+            Some(&mut failures),
+            &|| false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(candidate.transactions[..2], [parent, child]);
+        // The pass withdrew the queued eviction, so a drain evicts nothing.
+        assert!(handle.queued_candidate_evictions().is_empty());
+        assert_eq!(handle.evict_candidates(<[Digest32]>::to_vec), None);
+        // The pass also cleared the child's failure count: one more failure
+        // is far from an eviction.
+        failures.begin(&context_at(last_failed + 2));
+        failures.record_failure(child_id);
+        assert!(failures.take_evictions().is_empty());
     }
 
     #[test]

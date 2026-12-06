@@ -36,21 +36,28 @@ cost of at least `[mempool] max_tx_cost`: the transaction needs more under the
 candidate context than the mempool accepts for one transaction.
 
 Consensus failures and stops the admission cost did not predict share a budget
-of one maximum block cost per build; once it is spent, the transactions that
-still need script validation are left for a later build (`failed_work_budget`),
+of one maximum block cost per build. The budget is checked before each
+validation, so a build can go over it by at most one transaction's validation,
+which is limited to the cost the candidate can still accept. Once it is spent,
+the transactions that still need script validation are left for a later build
+(`failed_work_budget`),
 and the node schedules another build on the same parent under the usual
 candidate refresh interval. Later builds on the same parent skip the remembered
 results and reach further down the order. A build that could remember none of
 its new results (the memory holds 4,096 per parent, after dropping transactions
 that left the pool) does not schedule another build. Stops the admission cost
-predicted have a budget of their own of one maximum block cost; beyond it,
-transactions whose admission cost exceeds what remains are reported as
+predicted have a budget of their own of one maximum block cost, checked the
+same way; beyond it, transactions whose admission cost exceeds what remains are
+reported as
 `cost_budget` without validation, while those whose admission cost fits are
 still validated. The admission cost can be higher than the cost under the
 candidate context, so the node schedules another build for those too, on the
 same terms.
-Requested builds under a reward key other than this node's do not read or
-change the remembered results.
+Requested transactions are always validated. In a requested build under this
+node's reward key, a requested transaction that passes counts as a pass: its
+failure count is cleared and a queued eviction is withdrawn. Requested builds
+under a reward key other than this node's do not read or change the remembered
+results.
 
 Header votes and extension fields show the commitments actually present in that
 template. All ERG and token quantities in the inspection API are decimal strings;

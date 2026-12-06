@@ -163,8 +163,10 @@ no such field, so while the listing is partial it answers HTTP 503
 `node_unavailable` (`node signing context unavailable`), as it did for an
 over-budget context before partial listings. When the `POST` fails, the
 `GET` answer stands; the `POST` is not sent again for an hour after a `404` or
-`405`, or for five minutes after a failed connection or a `413`, and a daemon
-restart clears both. UTXO lookups and admission retain the committed-tip guard. Node
+`405`, or for five minutes after a `413` or a connection that fails or closes
+before the answer arrives (a timeout waiting for the answer, or a failure while
+reading its body, does not count), and a daemon restart clears both. UTXO
+lookups and admission retain the committed-tip guard. Node
 admission remains responsible for current conflicts;
 a context does not reserve inputs against concurrent external transactions.
 The preheader's provenance is explicit: a deterministic next-block estimate

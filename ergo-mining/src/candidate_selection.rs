@@ -43,7 +43,9 @@
 //!   [`crate::candidate_failures`], which also says which stops count.
 //! - Validations that end without including their transaction are bounded by
 //!   two budgets of one maximum block cost per selection, each validation
-//!   charged at least the minimum transaction cost:
+//!   charged at least the minimum transaction cost. Each budget is checked
+//!   before a validation, so a selection can go over it by at most one
+//!   transaction's validation, which is limited to the remaining cost:
 //!   - Consensus failures and stops the admission cost did not predict (it fit
 //!     what remained) share the failed-work budget. Once it is spent,
 //!     transactions that would need script validation are left for later
@@ -239,10 +241,14 @@ pub struct Selected {
     /// Required IDs, including their available in-block ancestors.
     pub required: HashSet<Digest32>,
     /// Block cost charged for consensus failures and stops the admission cost
-    /// did not predict, bounded by one maximum block cost plus one validation.
+    /// did not predict. Its budget of one maximum block cost is checked before
+    /// each validation, so it can exceed the budget by at most one validation,
+    /// which is limited to the remaining cost.
     pub failed_work: u64,
-    /// Block cost charged for stops the admission cost predicted, bounded by
-    /// one maximum block cost plus one validation.
+    /// Block cost charged for stops the admission cost predicted. Its budget of
+    /// one maximum block cost is checked before each validation, so it can
+    /// exceed the budget by at most one validation, which is limited to the
+    /// remaining cost.
     pub predicted_stop_work: u64,
 }
 
@@ -299,6 +305,45 @@ pub fn select_requested_txs_cancellable(
     atomic: bool,
     should_cancel: &dyn Fn() -> bool,
 ) -> Result<Selected, MiningError> {
+    select_requested_txs_recording_passes(
+        overlay,
+        transactions,
+        ctx,
+        params,
+        last_headers,
+        cost_budget,
+        size_budget,
+        reemission_rules,
+        policy,
+        atomic,
+        None,
+        should_cancel,
+    )
+}
+
+/// [`select_requested_txs_cancellable`] that records each requested
+/// transaction that passes in `passes`, as a pass in mempool selection is
+/// recorded: its failure record is cleared and an eviction still waiting in
+/// the watched queue is withdrawn at once. Nothing else is read or recorded:
+/// the prefix validates every requested transaction, whatever the memory
+/// remembers, and a requested transaction that fails refuses the request
+/// instead of counting towards eviction. The caller passes `None` for a build
+/// whose reward key is not this node's.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select_requested_txs_recording_passes(
+    overlay: &mut CandidateOverlay,
+    transactions: &[Transaction],
+    ctx: &TransactionContext,
+    params: &ProtocolParams,
+    last_headers: &[Header],
+    cost_budget: u64,
+    size_budget: u64,
+    reemission_rules: Option<&ReemissionRuleInputs>,
+    policy: &BlockPolicy,
+    atomic: bool,
+    passes: Option<&mut CandidateFailures>,
+    should_cancel: &dyn Fn() -> bool,
+) -> Result<Selected, MiningError> {
     policy.validate()?;
     let excluded: HashSet<_> = policy.excluded_ids()?.into_iter().collect();
     let mut entries = Vec::with_capacity(transactions.len());
@@ -346,7 +391,7 @@ pub fn select_requested_txs_cancellable(
         cost_budget,
         size_budget,
         reemission_rules,
-        None,
+        passes.map(MemoryUse::PassesOnly),
         should_cancel,
     )?;
     if atomic && selected.checked.len() != transactions.len() {
@@ -473,9 +518,17 @@ pub fn select_user_txs_with_policy_cancellable(
         cost_budget,
         size_budget,
         reemission_rules,
-        memory,
+        memory.map(MemoryUse::Selection),
         should_cancel,
     )
+}
+
+/// How one selection uses the validation results kept across builds.
+enum MemoryUse<'a> {
+    /// Read and update them: mempool selection.
+    Selection(SelectionMemory<'a>),
+    /// Record passes only: a requested prefix.
+    PassesOnly(&'a mut CandidateFailures),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -488,12 +541,13 @@ fn select_ordered_entries_cancellable(
     cost_budget: u64,
     size_budget: u64,
     reemission_rules: Option<&ReemissionRuleInputs>,
-    memory: Option<SelectionMemory<'_>>,
+    memory: Option<MemoryUse<'_>>,
     should_cancel: &dyn Fn() -> bool,
 ) -> Result<Selected, MiningError> {
-    let (mut failures, whole_budget) = match memory {
-        Some(memory) => (Some(memory.failures), memory.whole_budget),
-        None => (None, false),
+    let (mut failures, whole_budget, mut passes) = match memory {
+        Some(MemoryUse::Selection(memory)) => (Some(memory.failures), memory.whole_budget, None),
+        Some(MemoryUse::PassesOnly(passes)) => (None, false, Some(passes)),
+        None => (None, false, None),
     };
     let mut sel = Selected {
         required: plan.required,
@@ -737,7 +791,7 @@ fn select_ordered_entries_cancellable(
         };
         let checked = match validated {
             Ok(checked) => {
-                if let Some(memory) = failures.as_deref_mut() {
+                if let Some(memory) = failures.as_deref_mut().or(passes.as_deref_mut()) {
                     memory.record_pass(&entry.tx_id);
                 }
                 checked

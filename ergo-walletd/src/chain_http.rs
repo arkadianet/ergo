@@ -68,9 +68,10 @@ const SPENDING_CONTEXT_PATH: &str = "api/v1/chain/spending-context";
 /// How long a node that answered the spending-context `POST` with `404` or
 /// `405` is assumed to still lack that form before it is asked again.
 pub const SPENDING_REQUEST_FORM_RETRY: Duration = Duration::from_secs(60 * 60);
-/// How long the spending-context `POST` is not sent again after its
-/// connection failed or did not open within the connect timeout, as when a
-/// node or proxy drops a large request body.
+/// How long the spending-context `POST` is not sent again after it was not
+/// delivered: its connection failed, was reset while the request was sent, or
+/// did not open within the connect timeout, as when a node or proxy drops a
+/// large request body.
 pub const SPENDING_REQUEST_TRANSPORT_RETRY: Duration = Duration::from_secs(5 * 60);
 /// The most of a `503` spending-context error body read to find its reason.
 const SPENDING_ERROR_BODY_BYTES: usize = 16 * 1024;
@@ -762,14 +763,17 @@ impl ChainClient for HttpChainClient {
 
     /// `POST`s the request. A node that predates that form answers `404` or
     /// `405`; that answer is [`ChainClientError::Unsupported`] and pauses the
-    /// request for [`SPENDING_REQUEST_FORM_RETRY`]. A connection that fails
-    /// or does not open within the connect timeout, or a `413` from a proxy
-    /// that limits request bodies, pauses it for
-    /// [`SPENDING_REQUEST_TRANSPORT_RETRY`]; a timeout waiting for the
-    /// answer does not. A node busy with another context answers before
-    /// reading the body, which can also arrive as a failed connection and
-    /// pause the request; the `GET` answer is kept meanwhile.
-    /// While paused the request is not sent and the answer is `Unsupported`.
+    /// request for [`SPENDING_REQUEST_FORM_RETRY`]. A request that is not
+    /// delivered, because its connection is refused, does not open within the
+    /// connect timeout, or is closed or reset while the request is sent, or a
+    /// `413` from a proxy that limits request bodies, pauses it for
+    /// [`SPENDING_REQUEST_TRANSPORT_RETRY`]. Once the request is sent, a
+    /// timeout waiting for the answer and a failure or timeout while reading
+    /// its body do not pause it. A node busy with another context answers
+    /// before reading the body, which can also arrive as a connection reset
+    /// while the request is sent and pause the request; the `GET` answer is
+    /// kept meanwhile. While paused the request is not sent and the answer is
+    /// `Unsupported`.
     fn spending_context_for(
         &self,
         request: &wire::SpendingContextRequest,
@@ -791,9 +795,11 @@ impl ChainClient for HttpChainClient {
                 Some(body),
                 None,
                 |error| {
-                    // Still reported as a timeout, but the node was not
-                    // reached, as when the connection itself fails.
-                    if error.is_connect() && error.is_timeout() {
+                    // The request was not delivered: its connection failed,
+                    // or did not open within the connect timeout (still
+                    // reported as a timeout). A timeout waiting for the
+                    // answer to a sent request does not pause it.
+                    if !error.is_timeout() || error.is_connect() {
                         self.pause_spending_request(SPENDING_REQUEST_TRANSPORT_RETRY);
                     }
                     map_transport_error(error)
@@ -814,14 +820,9 @@ impl ChainClient for HttpChainClient {
                 _ => Err(self.status_error(response)?),
             }
         });
-        let body = match answered {
-            Ok(body) => body,
-            Err(error @ ChainClientError::Transport(_)) => {
-                self.pause_spending_request(SPENDING_REQUEST_TRANSPORT_RETRY);
-                return Err(error);
-            }
-            Err(error) => return Err(error),
-        };
+        // A failure while reading the answer's body does not pause it: the
+        // node answered.
+        let body = answered?;
         *self.spending_request_paused_until.lock() = None;
         parse_json(&body)
     }
@@ -2456,6 +2457,91 @@ mod tests {
             elapsed < Duration::from_secs(10),
             "a stalled 503 body is given up after the reason deadline, took {elapsed:?}"
         );
+    }
+
+    /// Read one request's headers from `stream`.
+    fn read_request_head(stream: &mut std::net::TcpStream) -> Vec<u8> {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut request = Vec::new();
+        while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+            let mut buffer = [0; 1024];
+            let count = stream.read(&mut buffer).unwrap();
+            assert!(count > 0, "request must contain headers");
+            request.extend_from_slice(&buffer[..count]);
+        }
+        request
+    }
+
+    /// A node that answers the spending-context `POST` with `200` headers and
+    /// then stalls on the body took the request: reading the body times out,
+    /// the error is returned, and the request is not paused.
+    #[test]
+    fn a_stalled_spending_request_answer_body_does_not_pause_the_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_request_head(&mut stream);
+            assert!(request.starts_with(b"POST /api/v1/chain/spending-context HTTP/1.1\r\n"));
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 200\r\n\r\n{\"tip\":",
+                )
+                .unwrap();
+            stream.flush().unwrap();
+            // Hold the connection open with the body unfinished.
+            let _ = wait.recv_timeout(Duration::from_secs(30));
+        });
+        let client = HttpChainClient::with_timeouts(
+            Url::parse(&format!("http://{address}/")).unwrap(),
+            ApiKey::from_test(b"secret".to_vec()),
+            Duration::from_secs(5),
+            Duration::from_millis(500),
+        )
+        .unwrap();
+        let answer = client.spending_context_for(&wire::SpendingContextRequest::default());
+        done.send(()).unwrap();
+        handle.join().unwrap();
+        assert!(answer.is_err(), "{answer:?}");
+        assert!(!client.spending_request_paused());
+    }
+
+    /// A node that closes the connection while a large request body is still
+    /// being sent, as an older node can, did not take the request: the
+    /// request is paused.
+    #[test]
+    fn a_connection_closed_while_the_spending_request_is_sent_pauses_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_request_head(&mut stream);
+            assert!(request.starts_with(b"POST /api/v1/chain/spending-context HTTP/1.1\r\n"));
+            // Close with most of the body unread and no answer.
+            drop(stream);
+        });
+        let request = wire::SpendingContextRequest {
+            relevant_box_ids: (0..16_000).map(|index| format!("{index:064x}")).collect(),
+            ..Default::default()
+        };
+        assert!(serde_json::to_vec(&request).unwrap().len() > 1024 * 1024);
+        let client = HttpChainClient::with_timeouts(
+            Url::parse(&format!("http://{address}/")).unwrap(),
+            ApiKey::from_test(b"secret".to_vec()),
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let answer = client.spending_context_for(&request);
+        handle.join().unwrap();
+        assert!(
+            matches!(answer, Err(ChainClientError::Transport(_))),
+            "{answer:?}"
+        );
+        assert!(client.spending_request_paused());
     }
 
     /// A loopback listener whose accept queue is full, with the connections

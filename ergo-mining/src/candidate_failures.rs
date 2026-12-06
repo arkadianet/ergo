@@ -9,7 +9,10 @@
 //!
 //! [`CandidateFailures`] is owned by the long-lived
 //! [`MiningHandle`](crate::handle::MiningHandle) and updated by mempool
-//! selection ([`crate::candidate_selection`]). It keeps:
+//! selection ([`crate::candidate_selection`]). A requested prefix in a build
+//! under this node's reward key records only its passes: it validates every
+//! requested transaction, and a requested transaction that fails refuses the
+//! request. It keeps:
 //!
 //! - For the current parent and candidate context (everything except the
 //!   timestamp): the block cost each transaction is known to need more than.
@@ -69,7 +72,8 @@
 //! The engine reports the transactions that failed in a build as suspects
 //! whatever happens to the build ([`CandidateFailures::take_build_failures`]),
 //! since later builds on the parent skip them. A transaction queued for
-//! eviction that passes a later build is withdrawn from the shared
+//! eviction that passes a later build, in mempool selection or as a requested
+//! transaction, is withdrawn from the shared
 //! [`CandidateEvictionQueue`] at the moment it passes
 //! ([`CandidateFailures::watch_eviction_queue`]). The node evicts under the
 //! queue's lock ([`CandidateEvictionQueue::evict_with`]), so a pass either
