@@ -1805,9 +1805,10 @@ paths:
         in `relevantBoxIds`, or a pool output to a tree in `relevantTrees`, is
         listed with its relevant parents in the pool, or the context is
         unavailable. The others, including every match of the scan fields, follow
-        in pool priority order, each listed only together with its relevant
-        descendants in the pool and only while they all fit; one left out takes
-        its relevant descendants with it. The body must arrive within 10 seconds.
+        in pool priority order: connected pool transactions relevant to the
+        request are listed as a whole group, or left out together when the group
+        does not fit. The body is limited to 4 MiB and must arrive within 10
+        seconds.
       operationId: wallet_spending_context_for
       requestBody:
         content:
@@ -12558,11 +12559,14 @@ components:
       description: |-
         What the caller tracks, so a node whose pool does not fit the wire budget
         can list the pool transactions that concern it. The body is limited to
-        4 MiB. A pool that fits is listed whole whatever the request names.
-        Otherwise every pool spend of a box in `relevantBoxIds`, and of a pool
-        output to a tree in `relevantTrees`, is listed with its relevant parents in
-        the pool, or the context is unavailable; matches of the scan fields, and
-        other pool outputs to the trees, are listed while they fit.
+        4 MiB and must arrive within 10 seconds. A pool that fits is listed whole
+        whatever the request names. Otherwise every pool spend of a box in
+        `relevantBoxIds`, and of a pool output to a tree in `relevantTrees`, is
+        listed with its relevant parents in the pool, or the context is
+        unavailable. Matches of the scan fields, and other pool outputs to the
+        trees, follow in pool priority order: connected pool transactions relevant
+        to the request are listed as a whole group, or left out together when the
+        group does not fit.
       properties:
         relevantBoxIds:
           type: array

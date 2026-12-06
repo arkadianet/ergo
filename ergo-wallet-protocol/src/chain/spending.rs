@@ -29,7 +29,9 @@ pub const SPENDING_CONTEXT_OVER_BUDGET_REASON: &str = "spending_context_over_bud
 /// node lists every pool spend of a box in `relevant_box_ids` and of a pool
 /// output to a tree in `relevant_trees`, with their relevant parents in the
 /// pool, or answers that the context is unavailable. Matches of the scan
-/// fields, and other pool outputs to the trees, are listed while they fit.
+/// fields, and other pool outputs to the trees, follow in pool priority
+/// order: connected pool transactions relevant to the request are listed as
+/// a whole group, or left out together when the group does not fit.
 /// The daemon sends a request only after the plain `GET` answered with
 /// [`SPENDING_CONTEXT_OVER_BUDGET_REASON`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

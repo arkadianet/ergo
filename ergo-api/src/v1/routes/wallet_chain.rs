@@ -699,9 +699,10 @@ pub(crate) async fn spending_context(State(state): State<WalletChainState>) -> R
 /// in `relevantBoxIds`, or a pool output to a tree in `relevantTrees`, is
 /// listed with its relevant parents in the pool, or the context is
 /// unavailable. The others, including every match of the scan fields, follow
-/// in pool priority order, each listed only together with its relevant
-/// descendants in the pool and only while they all fit; one left out takes
-/// its relevant descendants with it. The body must arrive within 10 seconds.
+/// in pool priority order: connected pool transactions relevant to the
+/// request are listed as a whole group, or left out together when the group
+/// does not fit. The body is limited to 4 MiB and must arrive within 10
+/// seconds.
 #[utoipa::path(
     post, path = "/api/v1/chain/spending-context", tag = "chain", operation_id = "wallet_spending_context_for",
     request_body = WalletSpendingContextRequest,

@@ -824,6 +824,55 @@ async fn unconfirmed_balance_marks_a_partial_pool_read() {
     }
 }
 
+/// The compat unconfirmed balance has no field to mark a partial pool read,
+/// so it answers unavailable while the pool listing is partial, as it did
+/// when the node's context was over budget. A complete read and the
+/// confirmed balance are unchanged.
+#[tokio::test]
+async fn compat_unconfirmed_balance_is_unavailable_while_the_pool_read_is_partial() {
+    for (complete, mempool) in [
+        (
+            true,
+            Arc::new(NoopMempoolOverlay::new()) as Arc<dyn MempoolOverlay>,
+        ),
+        (false, Arc::new(PartialPool) as Arc<dyn MempoolOverlay>),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _, store) = app_with_mempool(&dir, false, mempool);
+        let (status, _) = request(
+            &app,
+            "POST",
+            "/api/v1/wallet/restore",
+            Some(KEY),
+            &json!({"mnemonic":MNEMONIC,"pass":PASSWORD,"derivation":{"type":"eip3"}}).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        store.persist_scan_invalidation(false).unwrap();
+        let (status, body) = request(
+            &app,
+            "GET",
+            "/wallet/balances/withUnconfirmed",
+            Some(KEY),
+            "",
+        )
+        .await;
+        if complete {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["balance"], json!(0), "{body}");
+        } else {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert_eq!(
+                body,
+                json!({"reason": "node_unavailable", "detail": null}),
+                "{body}"
+            );
+        }
+        let (status, body) = request(&app, "GET", "/wallet/balances", Some(KEY), "").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+}
+
 /// The Rosen Intents reference sample quote (testnet, 384 bytes).
 fn rosen_quote() -> Vec<u8> {
     let mut b = b"rosen-intents/quote".to_vec();

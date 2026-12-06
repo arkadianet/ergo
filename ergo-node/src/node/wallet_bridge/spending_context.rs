@@ -27,9 +27,11 @@ struct SpendingHints {
     /// Trees the caller's own outputs pay to: pool spends of pool outputs to
     /// them must be listed.
     trees: HashSet<Vec<u8>>,
-    /// Boxes the caller's scans track, listed while they fit.
+    /// Boxes the caller's scans track: their pool spends are listed when
+    /// their connected group fits.
     scan_box_ids: HashSet<Digest32>,
-    /// Trees the caller's scans match, listed while they fit.
+    /// Trees the caller's scans match: pool outputs to them are listed when
+    /// their connected group fits.
     scan_trees: HashSet<Vec<u8>>,
 }
 
@@ -187,9 +189,10 @@ fn creator(output: &ergo_ser::ergo_box::ErgoBox) -> Digest32 {
 ///
 /// The other relevant transactions, scan matches included, follow in pool
 /// priority order, parents before children; a required parent counts as
-/// already listed. Each is listed only together with its relevant
-/// descendants and the parents those need, and only when all of them fit.
-/// Otherwise it is left out together with its relevant descendants. So no
+/// already listed. Each is listed only together with its group: every
+/// unlisted relevant transaction connected to it through spent outputs, in
+/// either direction, and only when the whole group fits. Otherwise the group
+/// is left out together with its relevant descendants. So no
 /// listed transaction spends an output of one that was left out, and an
 /// output of a listed optional transaction is not spent by an unlisted
 /// relevant one.
@@ -311,14 +314,20 @@ fn partial_listing<'a>(
             match listing_group(
                 tx, &parents, &children, &listed, &left_out, &cost, remaining,
             ) {
-                Some((group, group_cost)) => {
+                Ok((group, group_cost)) => {
                     remaining -= group_cost;
                     listed.extend(group);
                 }
-                None => {
-                    // Left out with its relevant descendants. A descendant
-                    // already left out has its own descendants left out too.
-                    let mut pending = vec![tx];
+                Err(reached) => {
+                    // Every transaction the walk reached is connected to `tx`
+                    // through unlisted relevant transactions, so its own
+                    // group is the same one and cannot be listed later
+                    // either: the room only shrinks and the left-out set only
+                    // grows. They are left out now with their relevant
+                    // descendants, so the group is walked once. A
+                    // descendant already left out has its own descendants
+                    // left out too.
+                    let mut pending: Vec<Digest32> = reached.into_iter().collect();
                     while let Some(next) = pending.pop() {
                         if left_out.insert(next) {
                             pending.extend(children.get(&next).into_iter().flatten().copied());
@@ -344,13 +353,16 @@ fn partial_listing<'a>(
     )
 }
 
-/// The transactions listed together with `tx`, and their cost, or `None`
-/// when they do not fit `remaining` or one of them must stay out.
+/// The transactions listed together with `tx`, and their cost, or, when
+/// they do not fit `remaining` or one of them must stay out, the members the
+/// walk reached before it stopped.
 ///
 /// The group is `tx` with its relevant descendants and, for each member, the
 /// relevant parents not yet listed, closed under both: every member's
 /// descendants and unlisted parents are members. Listed transactions keep
-/// all their relevant descendants listed, so the walk stops at them.
+/// all their relevant descendants listed, so the walk stops at them, and the
+/// group is every unlisted relevant transaction connected to `tx` through
+/// unlisted relevant transactions.
 fn listing_group(
     tx: Digest32,
     parents: &HashMap<Digest32, HashSet<Digest32>>,
@@ -359,7 +371,7 @@ fn listing_group(
     left_out: &HashSet<Digest32>,
     cost: &impl Fn(&Digest32) -> usize,
     remaining: usize,
-) -> Option<(HashSet<Digest32>, usize)> {
+) -> Result<(HashSet<Digest32>, usize), HashSet<Digest32>> {
     let mut group = HashSet::new();
     let mut group_cost = 0usize;
     let mut pending = vec![tx];
@@ -367,17 +379,19 @@ fn listing_group(
         if listed.contains(&next) || !group.insert(next) {
             continue;
         }
+        #[cfg(test)]
+        tests::GROUP_VISITS.with(|visits| visits.set(visits.get() + 1));
         if left_out.contains(&next) {
-            return None;
+            return Err(group);
         }
         group_cost = group_cost.saturating_add(cost(&next));
         if group_cost > remaining {
-            return None;
+            return Err(group);
         }
         pending.extend(children.get(&next).into_iter().flatten().copied());
         pending.extend(parents.get(&next).into_iter().flatten().copied());
     }
-    Some((group, group_cost))
+    Ok((group, group_cost))
 }
 
 /// The pool transactions a context lists.
@@ -650,6 +664,11 @@ mod tests {
 
     use ergo_ser::ergo_box::{ErgoBox, ErgoBoxCandidate};
 
+    thread_local! {
+        /// Transactions [`listing_group`] walked on this thread.
+        pub(super) static GROUP_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     const WALLET_TREE: &str =
         "0008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
     const OTHER_TREE: &str =
@@ -739,9 +758,26 @@ mod tests {
         /// Adds transaction `tx` of `size` received bytes, spending `spends`
         /// and creating the boxes `creates` (box id byte and tree).
         fn add(&mut self, tx: u8, size: usize, spends: &[u8], creates: &[(u8, &str)]) {
-            self.transactions.push((id(tx), Arc::from(vec![0u8; size])));
+            let spends: Vec<Digest32> = spends.iter().map(|input| id(*input)).collect();
+            let creates: Vec<(Digest32, &str)> = creates
+                .iter()
+                .map(|(output, tree_hex)| (id(*output), *tree_hex))
+                .collect();
+            self.add_ids(id(tx), size, &spends, &creates);
+        }
+
+        /// [`Self::add`] with full ids, for pools of more than 256
+        /// transactions.
+        fn add_ids(
+            &mut self,
+            tx: Digest32,
+            size: usize,
+            spends: &[Digest32],
+            creates: &[(Digest32, &str)],
+        ) {
+            self.transactions.push((tx, Arc::from(vec![0u8; size])));
             for input in spends {
-                self.inputs.insert(id(*input), id(tx));
+                self.inputs.insert(*input, tx);
             }
             for (index, (output, tree_hex)) in creates.iter().enumerate() {
                 let candidate = ErgoBoxCandidate::new(
@@ -754,21 +790,26 @@ mod tests {
                 .unwrap();
                 let output_box = ErgoBox::new(
                     candidate,
-                    ergo_primitives::digest::ModifierId::from_bytes([tx; 32]),
+                    ergo_primitives::digest::ModifierId::from_bytes(*tx.as_bytes()),
                     index as u16,
                 );
-                self.outputs.insert(id(*output), output_box);
+                self.outputs.insert(*output, output_box);
             }
         }
 
         fn list(&self, hints: &SpendingHints, budget: usize) -> Option<Vec<u8>> {
+            self.list_ids(hints, budget)
+                .map(|listed| listed.iter().map(|tx| tx.as_bytes()[0]).collect())
+        }
+
+        fn list_ids(&self, hints: &SpendingHints, budget: usize) -> Option<Vec<Digest32>> {
             let view = PoolView {
                 transactions: &self.transactions,
                 inputs: &self.inputs,
                 outputs: &self.outputs,
             };
             partial_listing(&view, hints, budget)
-                .map(|listed| listed.iter().map(|(tx, _)| tx.as_bytes()[0]).collect())
+                .map(|listed| listed.iter().map(|(tx, _)| *tx).collect())
         }
     }
 
@@ -849,11 +890,11 @@ mod tests {
         );
     }
 
-    /// Scan boxes and scan trees are listed while they fit and never make
-    /// the listing unavailable; the same box named as the caller's own is
-    /// required.
+    /// Scan boxes and scan trees are listed when their group fits and never
+    /// make the listing unavailable; the same box named as the caller's own
+    /// is required.
     #[test]
-    fn scan_matches_are_listed_while_they_fit() {
+    fn scan_matches_are_listed_when_they_fit() {
         let mut pool = TestPool::default();
         // Pays the scan tree.
         pool.add(0x01, 100, &[0xa1], &[(0xc1, OTHER_TREE)]);
@@ -980,5 +1021,221 @@ mod tests {
             Some(vec![0x01, 0x02])
         );
         assert_eq!(pool.list(&own(&[0xc2], &[]), costs(100, 1)), None);
+    }
+
+    /// An id for pools of more than 256 transactions or boxes.
+    fn wide(tag: u8, n: usize) -> Digest32 {
+        let mut bytes = [0x77; 32];
+        bytes[0] = tag;
+        bytes[1..3].copy_from_slice(&u16::try_from(n).unwrap().to_be_bytes());
+        Digest32::from_bytes(bytes)
+    }
+
+    /// Group walks visited with `f` running on this thread.
+    fn group_visits<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        GROUP_VISITS.with(|visits| visits.set(0));
+        let result = f();
+        (result, GROUP_VISITS.with(|visits| visits.get()))
+    }
+
+    /// A group that does not fit is walked once, however many of its
+    /// members come up in pool order. Roots R1..Rn pay the scan tree and C1
+    /// spends R1's output; each later Cj spends Rj's output and C(j-1)'s.
+    /// The roots come first in pool order, Rn highest, then the Cs and a
+    /// small independent payment. All the Rs and Cs form one group, larger
+    /// than the room. Each root's walk goes down the C chain and stops for
+    /// size well before it meets a transaction already left out, so when
+    /// only the walked root and its descendants are left out, every root
+    /// walks about as many transactions as fit, n times over.
+    #[test]
+    fn a_group_that_does_not_fit_is_walked_once() {
+        const ROOTS: usize = 600;
+        const ROOM: usize = 100;
+        let mut pool = TestPool::default();
+        let root = |j: usize| wide(0x10, j);
+        let root_box = |j: usize| wide(0x20, j);
+        let chain = |j: usize| wide(0x30, j);
+        let chain_box = |j: usize| wide(0x40, j);
+        for j in (1..=ROOTS).rev() {
+            pool.add_ids(
+                root(j),
+                100,
+                &[wide(0x50, j)],
+                &[(root_box(j), WALLET_TREE)],
+            );
+        }
+        for j in 1..=ROOTS {
+            let mut spends = vec![root_box(j)];
+            if j > 1 {
+                spends.push(chain_box(j - 1));
+            }
+            pool.add_ids(chain(j), 100, &spends, &[(chain_box(j), OTHER_TREE)]);
+        }
+        let payment = wide(0x60, 0);
+        pool.add_ids(
+            payment,
+            100,
+            &[wide(0x50, 0)],
+            &[(wide(0x70, 0), WALLET_TREE)],
+        );
+        let hints = scans(&[], &[WALLET_TREE]);
+
+        let (listed, visits) = group_visits(|| pool.list_ids(&hints, costs(100, ROOM)));
+        assert_eq!(listed, Some(vec![payment]));
+        // A transaction is walked once before it is listed or left out, and
+        // each walk stops at most once at one already left out.
+        let transactions = pool.transactions.len();
+        assert!(
+            visits <= 2 * transactions,
+            "{visits} group visits for {transactions} transactions"
+        );
+
+        // With room for everything the whole group is listed.
+        let (listed, _) = group_visits(|| pool.list_ids(&hints, costs(100, transactions)));
+        assert_eq!(listed.map(|listed| listed.len()), Some(transactions));
+    }
+
+    /// The listing [`partial_listing`] documents, computed the slow way: in
+    /// pool priority order, parents first, each undecided transaction's
+    /// whole group is collected and listed when nothing in it is left out
+    /// and it fits; otherwise the transaction and its relevant descendants
+    /// are left out. Hints name scan trees only, so nothing is required.
+    fn reference_listing(pool: &TestPool, scan_tree: &[u8], budget: usize) -> Vec<Digest32> {
+        let creator_of = |box_id: &Digest32| pool.outputs.get(box_id).map(creator);
+        // Relevant: pays the scan tree or spends an output of a relevant
+        // transaction. Iterate to a fixed point.
+        let mut relevant: HashSet<Digest32> = pool
+            .outputs
+            .values()
+            .filter(|output| output.candidate.ergo_tree_bytes() == scan_tree)
+            .map(creator)
+            .collect();
+        loop {
+            let before = relevant.len();
+            for (box_id, spender) in &pool.inputs {
+                if creator_of(box_id).is_some_and(|parent| relevant.contains(&parent)) {
+                    relevant.insert(*spender);
+                }
+            }
+            if relevant.len() == before {
+                break;
+            }
+        }
+        let mut parents: HashMap<Digest32, HashSet<Digest32>> = HashMap::new();
+        let mut children: HashMap<Digest32, HashSet<Digest32>> = HashMap::new();
+        for (box_id, spender) in &pool.inputs {
+            if let Some(parent) = creator_of(box_id) {
+                if relevant.contains(&parent) && relevant.contains(spender) {
+                    parents.entry(*spender).or_default().insert(parent);
+                    children.entry(parent).or_default().insert(*spender);
+                }
+            }
+        }
+        let cost = |tx: &Digest32| {
+            let (_, bytes) = pool.transactions.iter().find(|(id, _)| id == tx).unwrap();
+            listed_cost(bytes)
+        };
+        let mut remaining = budget;
+        let mut listed = HashSet::new();
+        let mut left_out = HashSet::new();
+        let mut decided = HashSet::new();
+        while decided.len() < relevant.len() {
+            let (tx, _) = pool
+                .transactions
+                .iter()
+                .find(|(tx, _)| {
+                    relevant.contains(tx)
+                        && !decided.contains(tx)
+                        && parents
+                            .get(tx)
+                            .is_none_or(|parents| parents.iter().all(|p| decided.contains(p)))
+                })
+                .unwrap();
+            decided.insert(*tx);
+            if listed.contains(tx) || left_out.contains(tx) {
+                continue;
+            }
+            let mut group = HashSet::new();
+            let mut pending = vec![*tx];
+            while let Some(next) = pending.pop() {
+                if !listed.contains(&next) && group.insert(next) {
+                    pending.extend(children.get(&next).into_iter().flatten());
+                    pending.extend(parents.get(&next).into_iter().flatten());
+                }
+            }
+            let group_cost: usize = group.iter().map(cost).sum();
+            if group.iter().all(|member| !left_out.contains(member)) && group_cost <= remaining {
+                remaining -= group_cost;
+                listed.extend(group);
+            } else {
+                let mut pending = vec![*tx];
+                while let Some(next) = pending.pop() {
+                    if left_out.insert(next) {
+                        pending.extend(children.get(&next).into_iter().flatten());
+                    }
+                }
+            }
+        }
+        pool.transactions
+            .iter()
+            .filter(|(tx, _)| listed.contains(tx))
+            .map(|(tx, _)| *tx)
+            .collect()
+    }
+
+    /// Partial listings of random pools match [`reference_listing`].
+    #[test]
+    fn partial_listings_match_the_documented_choice() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % bound as u64) as usize
+        };
+        let scan_tree = hex::decode(WALLET_TREE).unwrap();
+        for case in 0..400 {
+            let count = 2 + next(14);
+            let mut unspent: Vec<Digest32> = Vec::new();
+            let mut added = Vec::new();
+            for tx in 0..count {
+                let mut spends = vec![wide(0x50, tx)];
+                for _ in 0..next(3) {
+                    if !unspent.is_empty() {
+                        spends.push(unspent.swap_remove(next(unspent.len())));
+                    }
+                }
+                let creates: Vec<(Digest32, &str)> = (0..2)
+                    .map(|index| {
+                        let tree = if next(3) == 0 {
+                            WALLET_TREE
+                        } else {
+                            OTHER_TREE
+                        };
+                        (wide(0x20, 2 * tx + index), tree)
+                    })
+                    .collect();
+                unspent.extend(creates.iter().map(|(box_id, _)| *box_id));
+                added.push((wide(0x10, tx), 50 + next(450), spends, creates));
+            }
+            // Pool priority order is unrelated to creation order.
+            let mut pool = TestPool::default();
+            while !added.is_empty() {
+                let (tx, size, spends, creates) = added.swap_remove(next(added.len()));
+                pool.add_ids(tx, size, &spends, &creates);
+            }
+            let total: usize = pool
+                .transactions
+                .iter()
+                .map(|(_, bytes)| listed_cost(bytes))
+                .sum();
+            let budget = next(total + 2);
+            let hints = scans(&[], &[WALLET_TREE]);
+            assert_eq!(
+                pool.list_ids(&hints, budget),
+                Some(reference_listing(&pool, &scan_tree, budget)),
+                "case {case}"
+            );
+        }
     }
 }

@@ -148,16 +148,20 @@ the wallet's own boxes (confirmed, immature, and its unconfirmed outputs) are
 always listed, with their relevant parents in the pool; when they do not all
 fit, the context is unavailable, as it was before. Other pool outputs to its
 keys and scan matches follow in pool priority order, a child once its parents
-are decided (an always-listed parent counts as listed). Each is listed
-together with its relevant descendants in the pool, and the parents those
-need, while they all fit; otherwise it is left out with its relevant
-descendants. Unrelated pool outputs are not listed, and a named input or
-signing input that is not found then says the pool listing is incomplete. The
-field is omitted from a complete context, so an older daemon reads it
-unchanged. A balance read with `includeUnconfirmed=true` marks its
-`unconfirmed` delta `mempoolComplete: false` while the daemon holds such a
-listing, since pool payments to the wallet may then be missing from
-`incomingNanoErg`; the field is omitted otherwise. When the `POST` fails, the
+are decided (an always-listed parent counts as listed). Connected pool
+transactions relevant to the request are listed as a whole group: every
+unlisted relevant pool transaction connected to it through spent outputs, in
+either direction. When the group does not fit, they are left out together. Unrelated pool
+outputs are not listed, and a named input or signing input that is not found
+then says the pool listing is incomplete. The field is omitted from a
+complete context, so an older daemon reads it unchanged. A balance read with
+`includeUnconfirmed=true` marks its `unconfirmed` delta
+`mempoolComplete: false` while the daemon holds such a listing, since pool
+payments to the wallet may then be missing from `incomingNanoErg`; the field
+is omitted otherwise. The compat `GET /wallet/balances/withUnconfirmed` has
+no such field, so while the listing is partial it answers HTTP 503
+`node_unavailable` (`node signing context unavailable`), as it did for an
+over-budget context before partial listings. When the `POST` fails, the
 `GET` answer stands; the `POST` is not sent again for an hour after a `404` or
 `405`, or for five minutes after a failed connection or a `413`, and a daemon
 restart clears both. UTXO lookups and admission retain the committed-tip guard. Node

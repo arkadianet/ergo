@@ -57,9 +57,10 @@ struct OwnedContext {
     /// False when the node's pool was over the wire budget and it listed only
     /// the transactions relevant to this wallet's hints. The overlay then
     /// still has every pool spend of the wallet's own boxes (confirmed,
-    /// immature, and its unconfirmed outputs); other pool outputs to its keys
-    /// and scan matches only while they fit; unrelated pool outputs are
-    /// absent.
+    /// immature, and its unconfirmed outputs). Other pool outputs to its keys
+    /// and scan matches come in connected groups of relevant pool
+    /// transactions, each listed as a whole or left out together when it did
+    /// not fit. Unrelated pool outputs are absent.
     mempool_complete: bool,
     private_inputs: BTreeSet<[u8; 32]>,
     private_configured: bool,
@@ -641,7 +642,8 @@ fn tracked_for_hints(store: &dyn WalletStore) -> Result<TrackedForHints, String>
 /// out could have its pool spend go unlisted, so it would look unspent. When
 /// they do not fit there is no request, and the context stays unavailable as
 /// it was. Scan trees and scan boxes follow while they fit; the node lists
-/// their matches while they fit too.
+/// the pool transactions they match in connected groups, each as a whole or
+/// left out together when it does not fit.
 fn spending_hints(tracked: TrackedForHints, limit: usize) -> Option<wire::SpendingContextRequest> {
     // JSON for the four field names and the object; each entry adds its
     // quotes and a separator.

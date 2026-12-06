@@ -66,9 +66,20 @@ impl WalletEngine {
     /// the additive `/blockchain/balance` overlay's scope. Full chained netting
     /// (a real OffChainRegistry tracking pool-created boxes as spendable inputs)
     /// is a tracked follow-up.
+    ///
+    /// The Scala-shaped answer has no field to say the pool read is partial,
+    /// so while the overlay lists only part of the node's pool this answers
+    /// `node signing context unavailable`, as it did for a pool over the
+    /// spending-context budget before partial listings existed.
     pub fn balances_with_unconfirmed(&self) -> Result<WalletBalances, WalletAdminError> {
-        self.require_valid_scan()?;
         use ergo_primitives::digest::Digest32;
+
+        self.require_valid_scan()?;
+        if !self.mempool.pool_complete() {
+            return Err(WalletAdminError::NodeUnavailable(
+                "node signing context unavailable".into(),
+            ));
+        }
 
         let read = self
             .store
