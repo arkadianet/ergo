@@ -42,7 +42,8 @@ ergo-crypto, ergo-validation, ergo-state, ergo-mempool
   suspect-id slot (`record_suspects` merges / `take_suspects`), candidate
   validation memory (`candidate_failures`, given the mempool's `max_tx_cost`
   by `with_mempool_tx_cost_limit`), eviction queue
-  (`queue_candidate_evictions` / `take_candidate_evictions`) and the count of
+  (`queue_candidate_evictions` / `withdraw_candidate_evictions` /
+  `take_candidate_evictions`) and the count of
   builds that left work for later (`builds_that_left_work`).
 - `src/config.rs` — `MiningConfig` (parsed `[mining]` TOML) + `validate`.
 - `src/error.rs` — `MiningError` taxonomy.

@@ -521,7 +521,7 @@ pub struct MiningHandle {
     /// shares the one immutable config.
     custom_extension_fields: Arc<Vec<crate::config::ExtensionFieldSource>>,
     /// Ids of pooled txs whose consensus re-validation failed
-    /// during published Full builds not yet drained (suspected tip-invalid). The
+    /// during Full builds not yet drained (suspected tip-invalid). The
     /// off-loop build worker records them here ([`MiningHandle::record_suspects`])
     /// and the action loop drains them ([`MiningHandle::take_suspects`]) to
     /// re-validate against the live tip and evict the still-invalid ones. A
@@ -971,8 +971,10 @@ impl MiningHandle {
         (journal.persistent(), journal.error())
     }
 
-    /// Record the suspect ids from a just-published Full build, merged into
-    /// any undrained set without duplicates. A candidate-context failure is
+    /// Record the suspect ids from a just-published Full build (or, for the
+    /// failures later builds skip through the kept validation results, from
+    /// any Full build that used them), merged into any undrained set without
+    /// duplicates. A candidate-context failure is
     /// reported only by the first build on a parent (later builds skip it
     /// through the kept validation results), so a later build must not
     /// replace that report. Ids from an older tip are harmless: the loop
@@ -1054,6 +1056,26 @@ impl MiningHandle {
         }
     }
 
+    /// The ids waiting in the eviction queue, for a build to withdraw those
+    /// that pass ([`Self::withdraw_candidate_evictions`]).
+    pub fn queued_candidate_evictions(&self) -> Vec<Digest32> {
+        match self.candidate_evictions.lock() {
+            Ok(slot) => slot.clone(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Remove `ids` from the eviction queue: they passed candidate validation
+    /// after their eviction was queued. Ids already drained are not affected.
+    pub fn withdraw_candidate_evictions(&self, ids: &[Digest32]) {
+        if ids.is_empty() {
+            return;
+        }
+        if let Ok(mut slot) = self.candidate_evictions.lock() {
+            slot.retain(|id| !ids.contains(id));
+        }
+    }
+
     /// A Full build on the live parent left transactions for a later build
     /// (its budget for failed validations was spent). Bumps
     /// [`Self::builds_that_left_work`].
@@ -1066,7 +1088,9 @@ impl MiningHandle {
     /// build. The action loop treats a change like a mempool change and
     /// schedules a same-parent refresh under the usual debounce; each refresh
     /// skips the results remembered so far, so it reaches further down the
-    /// order.
+    /// order. A build that could not remember all of its results does not
+    /// count (see
+    /// [`CandidateFailures::take_left_work`](crate::candidate_failures::CandidateFailures::take_left_work)).
     pub fn builds_that_left_work(&self) -> u64 {
         self.builds_left_work
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -1946,6 +1970,20 @@ mod tests {
         handle.clone().queue_candidate_evictions(vec![id(2), id(3)]);
         assert_eq!(handle.take_candidate_evictions(), vec![id(1), id(2), id(3)]);
         assert!(handle.take_candidate_evictions().is_empty());
+    }
+
+    #[test]
+    fn a_withdrawn_candidate_eviction_is_not_drained() {
+        let handle = base_handle();
+        let id = |byte| Digest32::from_bytes([byte; 32]);
+        handle.queue_candidate_evictions(vec![id(1), id(2), id(3)]);
+        assert_eq!(
+            handle.queued_candidate_evictions(),
+            vec![id(1), id(2), id(3)]
+        );
+        handle.clone().withdraw_candidate_evictions(&[id(2), id(9)]);
+        assert_eq!(handle.take_candidate_evictions(), vec![id(1), id(3)]);
+        assert!(handle.queued_candidate_evictions().is_empty());
     }
 
     #[test]

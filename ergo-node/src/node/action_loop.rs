@@ -377,11 +377,14 @@ pub(super) async fn action_loop(
                     // the refresh trackers to "current" — don't immediately
                     // re-fire a same-parent refresh for the pool we just
                     // captured — and reset the recovery clock so the build gets
-                    // a full interval to publish before any retry.
+                    // a full interval to publish before any retry. The
+                    // revision is the one read before the signal: the build
+                    // may already have noted left work, which must still
+                    // schedule a refresh.
                     BuildReason::Tip
                     | BuildReason::WalletReady
                     | BuildReason::SolvedBlockFailed => {
-                        mining_last_revision = mining_refresh_revision(&state, &wiring.handle);
+                        mining_last_revision = revision_now;
                         mining_last_mempool_signal = Some(now);
                         mining_last_recovery = Some(now);
                     }

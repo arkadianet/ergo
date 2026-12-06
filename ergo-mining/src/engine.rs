@@ -555,9 +555,14 @@ fn build_and_publish_inner(
     // A requested build under a reward key that is not this node's leaves the
     // results alone: they count towards evicting transactions from this
     // node's mempool, and they are keyed to this node's candidate context.
+    // A pass in this build withdraws an eviction still waiting in the queue.
     let mut failures = (mode == BuildMode::Full
         && (intent.reason != BuildReason::Requested || intent.operator_owned))
-        .then(|| handle.candidate_failures());
+        .then(|| {
+            let mut failures = handle.candidate_failures();
+            failures.set_queued_evictions(handle.queued_candidate_evictions());
+            failures
+        });
     let engine_setup_time = setup_start.elapsed().saturating_sub(rent_resolve_time);
     let built = match base {
         Some(slot) => {
@@ -603,9 +608,15 @@ fn build_and_publish_inner(
         ),
     };
     // Evictions are decided per height, whatever happens to this candidate.
+    // This build's failures are reported now for the same reason: later
+    // builds on the parent skip them, so a build dropped below would
+    // otherwise never report them. The loop re-validates each suspect against
+    // the live tip.
     let mut left_work = false;
     if let Some(mut failures) = failures.take() {
+        handle.withdraw_candidate_evictions(&failures.take_withdrawn_evictions());
         handle.queue_candidate_evictions(failures.take_evictions());
+        handle.record_suspects(failures.take_build_failures());
         left_work = failures.take_left_work();
     }
     let built = match built {
@@ -613,8 +624,8 @@ fn build_and_publish_inner(
         other => other?,
     };
     // Selection spent its budget for failed validations and left transactions
-    // for a later build. Another build on this parent skips the results
-    // remembered so far and reaches further down the order, so ask for one.
+    // for a later build that another build on this parent can reach: it skips
+    // the results remembered so far (see `CandidateFailures::take_left_work`).
     if left_work && handle.best_tip().parent_id == intent.expected_parent {
         handle.note_build_left_work();
     }
@@ -691,9 +702,12 @@ fn build_and_publish_inner(
         Some(identity) => {
             // Record the suspect ids alongside the published candidate so the
             // node loop can re-validate them against the live tip and evict the
-            // still-invalid ones. Only on publish: a DroppedStale build's
-            // suspects were computed against a parent the chain has moved off,
-            // and the next build for the live tip will recompute them.
+            // still-invalid ones. The other suspects (inputs nothing supplies,
+            // failures in builds that do not use the kept results) are recorded
+            // only on publish: a DroppedStale build's suspects were computed
+            // against a parent the chain has moved off, and the next build for
+            // the live tip will recompute them. Failures the kept results skip
+            // were already recorded after the build.
             //
             // ONLY a Full build (which ran mempool selection) carries meaningful
             // suspect information. A Minimal build (emission-only, no selection)

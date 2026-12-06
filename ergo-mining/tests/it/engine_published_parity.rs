@@ -3227,3 +3227,101 @@ fn a_full_build_that_left_work_is_counted_while_its_parent_is_live() {
     assert!(matches!(outcome, BuildOutcome::DroppedStale), "{outcome:?}");
     assert_eq!(count, 0, "a cancelled build does not count");
 }
+
+/// A build dropped after its selection still reports the failures the kept
+/// results make later builds on the parent skip, so the report is not lost
+/// with the build. Whichever cancellation check drops the build, the failure
+/// is reported once across the dropped build and its replacement.
+#[test]
+fn a_dropped_build_still_reports_the_failures_later_builds_skip() {
+    use std::cell::Cell;
+    let id = Digest32::from_bytes([0xDE; 32]);
+    let (input, entry) = miner_key_spend(id);
+    let build = |handle: &MiningHandle,
+                 store: &StateStore,
+                 intent: &BuildIntent,
+                 cancel_from: Option<usize>| {
+        let checks = Cell::new(0usize);
+        let cancelled = || {
+            checks.set(checks.get() + 1);
+            cancel_from.is_some_and(|from| checks.get() >= from)
+        };
+        let outcome = ergo_mining::engine::build_requested_and_publish_cached(
+            &store.reader_handle(),
+            handle,
+            intent,
+            &[],
+            &[],
+            &cancelled,
+            None,
+            &mut ergo_mining::state_view::CandidateProofCache::default(),
+            || BUILT_AT_MS,
+            |_, _| vec![],
+            &mut None,
+        )
+        .unwrap();
+        (outcome, checks.get())
+    };
+    let setup = || {
+        let handle = handle(&Regime::pre_eip27());
+        let (dir, store, mut intent) = parent_with_pooled(&handle, PARENT_HEIGHT, &input, &entry);
+        intent.reason = BuildReason::MempoolRefresh;
+        (handle, dir, store, intent)
+    };
+
+    let total = {
+        let (handle, _dir, store, intent) = setup();
+        let (outcome, checks) = build(&handle, &store, &intent, None);
+        assert!(
+            matches!(outcome, BuildOutcome::Published { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(handle.take_suspects(), vec![id]);
+        checks
+    };
+    assert!(total > 1);
+    for cancel_from in 1..=total {
+        let (handle, _dir, store, intent) = setup();
+        let (outcome, _) = build(&handle, &store, &intent, Some(cancel_from));
+        assert!(
+            matches!(outcome, BuildOutcome::DroppedStale),
+            "check {cancel_from}: {outcome:?}"
+        );
+        let (outcome, _) = build(&handle, &store, &intent, None);
+        assert!(
+            matches!(outcome, BuildOutcome::Published { .. }),
+            "check {cancel_from}: {outcome:?}"
+        );
+        assert_eq!(handle.take_suspects(), vec![id], "check {cancel_from}");
+    }
+}
+
+/// A transaction whose eviction is queued and that passes a later build
+/// before the node drains the queue is withdrawn from the queue. Here the
+/// reward key changes to one under which the transaction passes.
+#[test]
+fn a_pass_withdraws_a_queued_candidate_eviction() {
+    use ergo_mining::candidate_failures::CANDIDATE_FAILURE_EVICTION_HEIGHTS;
+    let id = Digest32::from_bytes([0xDE; 32]);
+    let (input, entry) = miner_key_spend(id);
+    let handle = handle(&Regime::pre_eip27());
+    let mut last = None;
+    for step in 0..CANDIDATE_FAILURE_EVICTION_HEIGHTS {
+        let (dir, store, intent) =
+            parent_with_pooled(&handle, PARENT_HEIGHT + step, &input, &entry);
+        publish_full(&store, &handle, &intent);
+        last = Some((dir, store, intent));
+    }
+    assert_eq!(handle.queued_candidate_evictions(), vec![id]);
+    let (_dir, store, mut intent) = last.unwrap();
+    intent.miner_pk = ergo_ser::sigma_value::SECP256K1_GENERATOR;
+    intent.reason = BuildReason::MempoolRefresh;
+    publish_full(&store, &handle, &intent);
+    assert!(handle.take_candidate_evictions().is_empty());
+    let job = handle.inspect_template(None, None).unwrap();
+    assert_eq!(
+        job.template.candidate.observation.transactions.len(),
+        2,
+        "the transaction is in the candidate"
+    );
+}

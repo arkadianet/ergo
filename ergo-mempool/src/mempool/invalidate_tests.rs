@@ -135,6 +135,58 @@ fn candidate_failure_eviction_reaches_ids_waiting_for_revalidation() {
     )));
 }
 
+#[test]
+fn candidate_failure_eviction_removes_a_pooled_id_and_its_queued_copy() {
+    let mut pool = pool();
+    let insert = |pool: &mut Mempool, byte: u8| {
+        pool.pool_mut()
+            .insert(Entry::new(
+                id(byte),
+                vec![byte].into(),
+                vec![],
+                vec![id(byte + 10)],
+                vec![],
+                1,
+                1,
+                1,
+                1,
+                TxSource::Api,
+            ))
+            .unwrap();
+    };
+    insert(&mut pool, 1);
+    insert(&mut pool, 2);
+    pool.demote_all_for_revalidation();
+    // A direct submission pools id(1) again while its copy is still queued.
+    insert(&mut pool, 1);
+    assert!(pool.contains(&id(1)));
+    assert_eq!(pool.revalidation_pending(), 2);
+
+    let actions = pool.evict_candidate_failures(&[id(1)], Instant::now());
+    assert!(!pool.contains(&id(1)));
+    assert_eq!(
+        pool.revalidation_pending(),
+        1,
+        "the queued copy goes too, so the drain does not admit it again"
+    );
+    assert!(pool.is_invalidated(&id(1)));
+    let reported: Vec<TxId> = actions
+        .iter()
+        .filter_map(|action| match action {
+            MempoolAction::Observe {
+                event:
+                    ObservedEvent::Evicted {
+                        tx_ids,
+                        reason: EvictionReason::CandidateInvalid,
+                    },
+            } => Some(tx_ids.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(reported, vec![id(1)], "reported once");
+}
+
 // ----- round-trips -----
 
 // ----- error paths -----

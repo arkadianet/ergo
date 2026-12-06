@@ -49,10 +49,11 @@
 //!     transactions that would need script validation are left for later
 //!     builds (`failed_work_budget`), and the memory notes it so the engine
 //!     asks for another build on the same parent. Remembered results let each
-//!     later build reach further down the order, and remembered failures and
+//!     later build reach further down the order (a selection whose results did
+//!     not all fit the memory does not ask), and remembered failures and
 //!     stops the admission cost did not predict come after ordinary work at
-//!     the next height, so the budget goes first to transactions not yet known
-//!     to fail. Transactions that keep failing are evicted after a few
+//!     the next height, with their public dependents, so the budget goes first
+//!     to transactions not yet known to fail. Transactions that keep failing are evicted after a few
 //!     heights, which ends the delay they cause.
 //!   - Stops the admission cost predicted (it exceeded what remained) have a
 //!     budget of their own, so a congested pool does not spend the failed-work
@@ -534,20 +535,29 @@ fn select_ordered_entries_cancellable(
         .collect();
 
     // Transactions a remembered result puts after all other work (see
-    // `CandidateFailures::demoted`) go last; requirements and the private lane
-    // keep their place ahead of public work. A demoted parent's children then
-    // fail to resolve in this pass, which costs no validation. The partition
-    // is stable and runs only while such results are remembered.
+    // `CandidateFailures::demoted`) go last, and the public transactions that
+    // depend on them go with them, so parents still come before children.
+    // Requirements and the private lane keep their place ahead of public work
+    // (their in-plan ancestors are in the same set). The partition is stable
+    // and runs only while such results are remembered.
     let mut ordered = plan.ordered;
+    if let Some(memory) = failures.as_deref_mut() {
+        // A full per-parent memory drops the results of transactions no longer
+        // in the pool, so this selection's results can be remembered.
+        if memory.current_is_full() {
+            let planned: HashSet<Digest32> = ordered.iter().map(|e| e.tx_id).collect();
+            memory.make_room(|tx_id| planned.contains(tx_id));
+        }
+    }
     if let Some(memory) = failures.as_deref() {
         if memory.has_demoted() {
-            let (front, back): (Vec<_>, Vec<_>) = ordered.into_iter().partition(|e| {
-                sel.required.contains(&e.tx_id)
-                    || plan.private_lane.contains(&e.tx_id)
-                    || !memory.demoted(&e.tx_id)
+            ordered = demote_with_dependents(ordered, |e| {
+                if sel.required.contains(&e.tx_id) || plan.private_lane.contains(&e.tx_id) {
+                    None
+                } else {
+                    Some(memory.demoted(&e.tx_id))
+                }
             });
-            ordered = front;
-            ordered.extend(back);
         }
     }
     // Budgets for validations that end without including their transaction
@@ -987,6 +997,56 @@ impl<'a> PoolGraph<'a> {
         }
         Ok(Ok(walk))
     }
+}
+
+/// Move the entries `demoted` marks (`Some(true)`) after the rest, keeping the
+/// order within each part. An entry `demoted` marks `Some(false)` follows a
+/// moved entry it depends on (through an input, a data input or
+/// `parents_in_pool`); `None` keeps an entry in front. `ordered` lists parents
+/// before children, so one pass finds every dependent.
+fn demote_with_dependents(
+    ordered: Vec<&Entry>,
+    demoted: impl Fn(&Entry) -> Option<bool>,
+) -> Vec<&Entry> {
+    let mut front = Vec::with_capacity(ordered.len());
+    let mut back = Vec::new();
+    let mut moved_ids: HashSet<Digest32> = HashSet::new();
+    let mut moved_outputs: HashSet<Digest32> = HashSet::new();
+    let depends_on_moved =
+        |entry: &Entry, moved_ids: &HashSet<Digest32>, moved_outputs: &HashSet<Digest32>| {
+            entry.inputs.iter().any(|id| moved_outputs.contains(id))
+                || entry
+                    .parents_in_pool
+                    .iter()
+                    .any(|id| moved_ids.contains(id))
+                || parse_tx(
+                    &entry.bytes,
+                    ergo_ser::ergo_tree::DEFAULT_ACTIVATED_SCRIPT_VERSION,
+                )
+                .is_ok_and(|tx| {
+                    tx.data_inputs
+                        .iter()
+                        .any(|input| moved_outputs.contains(&input.box_id))
+                })
+        };
+    for entry in ordered {
+        let moves = match demoted(entry) {
+            None => false,
+            Some(true) => true,
+            Some(false) => {
+                !moved_ids.is_empty() && depends_on_moved(entry, &moved_ids, &moved_outputs)
+            }
+        };
+        if moves {
+            moved_ids.insert(entry.tx_id);
+            moved_outputs.extend(entry.outputs.iter().copied());
+            back.push(entry);
+        } else {
+            front.push(entry);
+        }
+    }
+    front.extend(back);
+    front
 }
 
 /// Whether a failed validation stopped because `cost` reached `limit`. The
@@ -3476,5 +3536,99 @@ mod tests {
         assert_eq!(reasons(&selected, valid.tx_id), ["failed_work_budget"]);
         assert_eq!(reasons(&selected, orphan.tx_id), ["input_unavailable"]);
         assert!(selected.suspects.contains(&orphan.tx_id));
+    }
+
+    /// A public transaction whose pooled parent failed at the previous height
+    /// goes after other work with that parent, so when the parent now passes
+    /// both are in the candidate.
+    #[test]
+    fn a_demoted_parent_takes_its_public_children_with_it() {
+        let input = box_at(1_000_000_000, HEIGHT, 0x13);
+        let independent_input = box_at(1_000_000_000, HEIGHT, 0x14);
+        let utxo = MapUtxo::new(&[input.clone(), independent_input.clone()]);
+        let parent_tx = spend_tx(&input, 1_000_000_000, HEIGHT);
+        let parent = policy_entry(&parent_tx, 0);
+        let parent_output = ErgoBox {
+            candidate: parent_tx.output_candidates[0].clone(),
+            transaction_id: ModifierId::from_bytes(*parent.tx_id.as_bytes()),
+            index: 0,
+        };
+        let child = policy_entry(&spend_tx(&parent_output, 1_000_000_000, HEIGHT), 0);
+        let independent = policy_entry(&spend_tx(&independent_input, 1_000_000_000, HEIGHT), 0);
+        let snapshot = MempoolReadSnapshot::from_entries(vec![
+            parent.clone(),
+            child.clone(),
+            independent.clone(),
+        ]);
+        let mut memory = CandidateFailures::default();
+        memory.begin(&candidate_ctx(HEIGHT, 1, 10));
+        memory.record_failure(parent.tx_id);
+
+        let selected = select_remembering(
+            &mut memory,
+            &utxo,
+            &snapshot,
+            &candidate_ctx(HEIGHT + 1, 2, 10),
+            &ProtocolParams::mainnet_default(),
+            u64::MAX,
+        );
+        assert_eq!(
+            selected_ids(&selected),
+            vec![independent.tx_id, parent.tx_id, child.tx_id]
+        );
+        assert!(selected.excluded.is_empty(), "{:?}", selected.excluded);
+    }
+
+    /// The per-parent memory is full of results for transactions that left
+    /// the pool. The selection drops them, keeps its own results, and the
+    /// next build on the parent reaches further down the order. A selection
+    /// with a result the memory cannot keep does not ask for another build
+    /// (see `CandidateFailures::take_left_work`).
+    #[test]
+    fn a_full_memory_makes_room_so_left_work_is_reached() {
+        use crate::candidate_failures::MAX_REMEMBERED_TRANSACTIONS;
+        let (utxo, failing, valid) = failing_then_valid(8);
+        let mut entries = failing;
+        entries.push(valid.clone());
+        let snapshot = MempoolReadSnapshot::from_entries(entries);
+        let params = ProtocolParams {
+            max_block_cost: 50_000,
+            ..ProtocolParams::mainnet_default()
+        };
+        let mut memory = CandidateFailures::default();
+        memory.begin(&candidate_ctx(HEIGHT, 1, 10));
+        for n in 0..MAX_REMEMBERED_TRANSACTIONS as u32 {
+            let mut bytes = [0xAB; 32];
+            bytes[..4].copy_from_slice(&n.to_be_bytes());
+            memory.record_failure(Digest32::from_bytes(bytes));
+        }
+
+        let (first, calls) = validations(|| {
+            select_remembering(
+                &mut memory,
+                &utxo,
+                &snapshot,
+                &candidate_ctx(HEIGHT, 1, 20),
+                &params,
+                u64::MAX,
+            )
+        });
+        assert_eq!(calls, 5);
+        assert_eq!(reasons(&first, valid.tx_id), ["failed_work_budget"]);
+        assert!(memory.take_left_work(), "the next build can reach new work");
+
+        let (second, calls) = validations(|| {
+            select_remembering(
+                &mut memory,
+                &utxo,
+                &snapshot,
+                &candidate_ctx(HEIGHT, 1, 30),
+                &params,
+                u64::MAX,
+            )
+        });
+        assert_eq!(calls, 4);
+        assert_eq!(selected_ids(&second), vec![valid.tx_id]);
+        assert!(!memory.take_left_work());
     }
 }

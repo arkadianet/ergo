@@ -16,7 +16,9 @@
 //!   A transaction that failed validation needs more than any budget; one whose
 //!   validation was stopped by the remaining block cost needs more than that
 //!   remaining cost. Later builds on the same parent skip these without
-//!   validating them again.
+//!   validating them again. These results do not depend on the candidate
+//!   timestamp: a transaction skipped on this parent is validated again at
+//!   the next height, under a new timestamp.
 //! - Across parents: for each transaction that failed validation, the number
 //!   of distinct candidate heights at which it failed since it last passed.
 //!   At [`CANDIDATE_FAILURE_EVICTION_HEIGHTS`] the transaction is queued for
@@ -34,7 +36,8 @@
 //!
 //! Selection tries some remembered transactions after all other work at the
 //! next height only (`CandidateFailures::demoted`), so they cannot keep
-//! ordinary work out of the first candidate on that parent:
+//! ordinary work out of the first candidate on that parent. Public
+//! transactions that depend on one go with it, after it:
 //!
 //! - A transaction that failed validation at the previous height.
 //! - A transaction whose validation stopped at the remaining block cost at the
@@ -59,9 +62,18 @@
 //! its budget for failed validations was spent
 //! ([`CandidateFailures::take_left_work`]); the engine then asks for
 //! another build on the same parent, which skips the remembered results and
-//! reaches further down the order.
+//! reaches further down the order. A build that could not remember all of its
+//! results (the per-parent memory is full) does not ask: the next build would
+//! validate the same transactions again.
+//!
+//! The engine reports the transactions that failed in a build as suspects
+//! whatever happens to the build ([`CandidateFailures::take_build_failures`]),
+//! since later builds on the parent skip them. A transaction queued for
+//! eviction that passes a later build before the queue is drained is
+//! withdrawn from the queue
+//! ([`CandidateFailures::take_withdrawn_evictions`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use ergo_primitives::digest::Digest32;
 use ergo_ser::pre_header::PreHeaderVotes;
@@ -150,12 +162,21 @@ struct FailureRecord {
 }
 
 impl FailureRecord {
-    /// Whether the record still matters at `height`: a failure count within
-    /// the expiry window, or a stop that demotes it at this height.
-    fn live_at(&self, height: u32) -> bool {
-        (self.last_failure != 0
-            && self.last_failure.saturating_add(FAILURE_EXPIRY_HEIGHTS) >= height)
-            || (self.last_stop != 0 && self.last_stop.saturating_add(1) >= height)
+    /// Drop what no longer matters at `height`: a failure count past the
+    /// expiry window, and a stop older than the previous height. Each part
+    /// expires on its own, so a recent stop does not keep an expired count.
+    /// Returns whether anything is left.
+    fn expire(&mut self, height: u32) -> bool {
+        if self.last_failure != 0
+            && self.last_failure.saturating_add(FAILURE_EXPIRY_HEIGHTS) < height
+        {
+            self.failures = 0;
+            self.last_failure = 0;
+        }
+        if self.last_stop != 0 && self.last_stop.saturating_add(1) < height {
+            self.last_stop = 0;
+        }
+        self.last_failure != 0 || self.last_stop != 0
     }
 
     /// Whether selection at `height` tries the transaction after all other
@@ -181,6 +202,15 @@ pub struct CandidateFailures {
     evictions: Vec<Digest32>,
     /// The latest selection left transactions for a later build.
     left_work: bool,
+    /// The latest selection had a result the per-parent memory had no room
+    /// for.
+    unremembered: bool,
+    /// Ids that failed validation in the latest build, not yet taken.
+    build_failures: Vec<Digest32>,
+    /// Ids waiting in the handle's eviction queue as the latest build began.
+    queued_evictions: HashSet<Digest32>,
+    /// Ids from `queued_evictions` that passed validation, not yet taken.
+    withdrawn_evictions: Vec<Digest32>,
     /// The mempool's per-transaction cost limit, when known (see the module
     /// docs). Kept when the memory starts over.
     tx_cost_limit: Option<u64>,
@@ -216,6 +246,8 @@ impl CandidateFailures {
     /// the queued evictions.
     pub(crate) fn begin(&mut self, ctx: &TransactionContext) {
         self.left_work = false;
+        self.unremembered = false;
+        self.build_failures.clear();
         if ctx.height < self.height {
             self.current.clear();
             self.records.clear();
@@ -224,7 +256,7 @@ impl CandidateFailures {
         if ctx.height != self.height {
             self.height = ctx.height;
             let height = self.height;
-            self.records.retain(|_, r| r.live_at(height));
+            self.records.retain(|_, r| r.expire(height));
         }
         let key = ContextKey::of(ctx);
         if self.context != Some(key) {
@@ -236,6 +268,19 @@ impl CandidateFailures {
     /// True when nothing is remembered for the current parent and context.
     pub(crate) fn current_is_empty(&self) -> bool {
         self.current.is_empty()
+    }
+
+    /// True when the per-parent memory has no room for another transaction.
+    pub(crate) fn current_is_full(&self) -> bool {
+        self.current.len() >= MAX_REMEMBERED_TRANSACTIONS
+    }
+
+    /// When the per-parent memory is full, forget the results of transactions
+    /// `keep` rejects (those no longer in the pool), making room for new ones.
+    pub(crate) fn make_room(&mut self, keep: impl Fn(&Digest32) -> bool) {
+        if self.current_is_full() {
+            self.current.retain(|id, _| keep(id));
+        }
     }
 
     /// What `tx_id` is known to need on the current parent and context.
@@ -265,6 +310,9 @@ impl CandidateFailures {
     pub(crate) fn record_failure(&mut self, tx_id: Digest32) {
         self.remember(tx_id, FAILED);
         self.count_failure(tx_id);
+        if self.build_failures.len() < MAX_REMEMBERED_TRANSACTIONS {
+            self.build_failures.push(tx_id);
+        }
     }
 
     /// Count a failure of `tx_id` at the current height, at most once per
@@ -345,21 +393,28 @@ impl CandidateFailures {
         self.left_work = true;
     }
 
-    /// Whether the latest selection left transactions for a later build,
-    /// clearing the note so a build that does not reach selection does not
-    /// report it again. A later build on the same parent skips the results
-    /// remembered so far, so it reaches further down the order.
+    /// Whether the latest selection left transactions for a later build that
+    /// the next build on the same parent can reach, clearing the note so a
+    /// build that does not reach selection does not report it again. The
+    /// next build skips the results remembered so far, so it reaches further
+    /// down the order. When the selection had a result the per-parent memory
+    /// had no room for, the next build would validate that transaction again
+    /// and spend its budget the same way, so this returns false.
     pub fn take_left_work(&mut self) -> bool {
-        std::mem::take(&mut self.left_work)
+        std::mem::take(&mut self.left_work) && !self.unremembered
     }
 
-    /// `tx_id` passed validation under the current context.
+    /// `tx_id` passed validation under the current context. A pass withdraws
+    /// an eviction still waiting in the handle's queue.
     pub(crate) fn record_pass(&mut self, tx_id: &Digest32) {
         if !self.records.is_empty() {
             self.records.remove(tx_id);
         }
         if !self.current.is_empty() {
             self.current.remove(tx_id);
+        }
+        if !self.queued_evictions.is_empty() && self.queued_evictions.remove(tx_id) {
+            self.withdrawn_evictions.push(*tx_id);
         }
     }
 
@@ -368,11 +423,34 @@ impl CandidateFailures {
         std::mem::take(&mut self.evictions)
     }
 
+    /// Take the transactions that failed validation in the latest build. Later
+    /// builds on the same parent skip them, so the engine reports them as
+    /// suspects whatever happens to the build.
+    pub fn take_build_failures(&mut self) -> Vec<Digest32> {
+        std::mem::take(&mut self.build_failures)
+    }
+
+    /// Set the ids waiting in the handle's eviction queue before a build. A
+    /// pass in the build withdraws them ([`Self::take_withdrawn_evictions`]).
+    pub fn set_queued_evictions(&mut self, ids: impl IntoIterator<Item = Digest32>) {
+        self.queued_evictions.clear();
+        self.queued_evictions.extend(ids);
+        self.withdrawn_evictions.clear();
+    }
+
+    /// Take the queued ids (see [`Self::set_queued_evictions`]) that passed
+    /// validation, for the engine to withdraw from the eviction queue.
+    pub fn take_withdrawn_evictions(&mut self) -> Vec<Digest32> {
+        std::mem::take(&mut self.withdrawn_evictions)
+    }
+
     fn remember(&mut self, tx_id: Digest32, cost: u64) {
         if let Some(known) = self.current.get_mut(&tx_id) {
             *known = (*known).max(cost);
         } else if self.current.len() < MAX_REMEMBERED_TRANSACTIONS {
             self.current.insert(tx_id, cost);
+        } else {
+            self.unremembered = true;
         }
     }
 }
@@ -622,6 +700,99 @@ mod tests {
         memory.begin(&ctx(13, 4));
         assert!(memory.demoted(&id(1)));
         assert!(memory.take_evictions().is_empty());
+    }
+
+    #[test]
+    fn a_stop_does_not_keep_an_expired_failure_count() {
+        // The failure at 10 is out of the window at 17. The stop at 16 keeps
+        // the transaction last at 17, but not the failure count: the
+        // failures at 17 and 18 are the only two in the window.
+        assert_eq!(FAILURE_EXPIRY_HEIGHTS, 6);
+        let mut memory = CandidateFailures::default();
+        memory.begin(&ctx(10, 10));
+        memory.record_failure(id(1));
+        memory.begin(&ctx(16, 16));
+        memory.record_cost_stop(id(1), 1_000, CostStop::Unpredicted);
+        memory.begin(&ctx(17, 17));
+        assert!(memory.demoted(&id(1)), "the stop at 16 still demotes it");
+        memory.record_failure(id(1));
+        memory.begin(&ctx(18, 18));
+        memory.record_failure(id(1));
+        assert!(memory.take_evictions().is_empty());
+        memory.begin(&ctx(19, 19));
+        memory.record_failure(id(1));
+        assert_eq!(memory.take_evictions(), vec![id(1)]);
+    }
+
+    fn many_ids(count: usize, tag: u8) -> Vec<Digest32> {
+        (0..count as u32)
+            .map(|n| {
+                let mut bytes = [tag; 32];
+                bytes[..4].copy_from_slice(&n.to_be_bytes());
+                Digest32::from_bytes(bytes)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_full_per_parent_memory_does_not_note_left_work() {
+        let mut memory = CandidateFailures::default();
+        memory.begin(&ctx(10, 1));
+        let absent = many_ids(MAX_REMEMBERED_TRANSACTIONS, 0xAA);
+        for id in &absent {
+            memory.record_failure(*id);
+        }
+        // A result the full memory cannot keep: the next build on this parent
+        // would validate it again, so asking for one makes no progress.
+        memory.record_failure(id(1));
+        assert_eq!(memory.remembered(&id(1)), None);
+        memory.note_left_work();
+        assert!(!memory.take_left_work());
+
+        // The next build on this parent drops the results of transactions no
+        // longer in the pool, so its results are kept and the note counts.
+        memory.begin(&ctx(10, 1));
+        memory.make_room(|tx_id| *tx_id == id(1) || *tx_id == id(2));
+        assert!(memory.current.is_empty());
+        memory.record_failure(id(1));
+        memory.record_cost_stop(id(2), 1_000, CostStop::Predicted);
+        memory.note_left_work();
+        assert!(memory.take_left_work());
+        // Below the bound, nothing is dropped.
+        memory.make_room(|_| false);
+        assert_eq!(memory.current.len(), 2);
+    }
+
+    #[test]
+    fn build_failures_are_taken_per_build() {
+        let mut memory = CandidateFailures::default();
+        memory.begin(&ctx(10, 1));
+        memory.record_failure(id(1));
+        memory.record_cost_stop(id(2), 1_000, CostStop::Unpredicted);
+        memory.record_failure(id(3));
+        assert_eq!(memory.take_build_failures(), vec![id(1), id(3)]);
+        assert!(memory.take_build_failures().is_empty());
+        memory.record_failure(id(4));
+        memory.begin(&ctx(10, 1));
+        assert!(memory.take_build_failures().is_empty(), "a new build");
+    }
+
+    #[test]
+    fn a_pass_withdraws_a_queued_eviction() {
+        let mut memory = CandidateFailures::default();
+        memory.set_queued_evictions([id(1), id(2)]);
+        memory.begin(&ctx(10, 1));
+        memory.record_pass(&id(1));
+        memory.record_pass(&id(1));
+        memory.record_pass(&id(3));
+        memory.record_failure(id(2));
+        assert_eq!(memory.take_withdrawn_evictions(), vec![id(1)]);
+        assert!(memory.take_withdrawn_evictions().is_empty());
+        // The next build starts from the queue as it is then.
+        memory.set_queued_evictions([id(3)]);
+        memory.record_pass(&id(2));
+        memory.record_pass(&id(3));
+        assert_eq!(memory.take_withdrawn_evictions(), vec![id(3)]);
     }
 
     #[test]

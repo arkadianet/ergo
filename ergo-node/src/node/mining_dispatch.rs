@@ -104,8 +104,9 @@ pub(super) fn mempool_refresh_due(
 /// refresh under the usual debounce, as a pool change does. Each such
 /// refresh skips the validation results the builder kept for the parent, so it
 /// reaches further down the order; once a build leaves nothing, the refreshes
-/// stop. While the kept results are full they continue at the debounce rate,
-/// as under steady pool churn.
+/// stop. A build that could not keep all of its results (the kept results for
+/// the parent are full even after dropping transactions no longer in the pool)
+/// does not count, since a refresh would validate the same transactions again.
 pub(super) fn mining_refresh_revision(state: &NodeState, handle: &MiningHandle) -> u64 {
     state
         .mempool

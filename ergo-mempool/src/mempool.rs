@@ -304,7 +304,8 @@ impl Mempool {
     /// the revalidation queue (after an epoch-boundary demotion, for example)
     /// is removed from the queue and invalidated the same way, so the drain
     /// does not admit it again; its queued descendants then fail to resolve
-    /// their inputs there. Other ids are skipped. Roots are reported as
+    /// their inputs there. An id both pooled and queued is removed from both
+    /// and reported once. Other ids are skipped. Roots are reported as
     /// `CandidateInvalid`, removed descendants as `DependencyRemoved`.
     pub fn evict_candidate_failures(
         &mut self,
@@ -318,10 +319,9 @@ impl Mempool {
         );
         let mut roots = Vec::new();
         let mut descendants = Vec::new();
-        let mut not_pooled = HashSet::new();
+        let requested: HashSet<TxId> = ids.iter().copied().collect();
         for id in ids {
             if !self.contains(id) {
-                not_pooled.insert(*id);
                 continue;
             }
             let removed = self.remove_invalid_family(id, self.config.max_family_depth, bounds);
@@ -338,13 +338,21 @@ impl Mempool {
                 }
             }
         }
-        for id in self.revalidation.remove_ids(&not_pooled) {
-            self.invalidation.insert(
-                id,
-                crate::invalidation::InvalidationReason::ValidationFailed,
-                now,
-            );
-            roots.push(id);
+        // A queued copy goes too, also of an id just removed from the pool (a
+        // direct submission can pool an id still waiting in the queue).
+        let queued = self.revalidation.remove_ids(&requested);
+        if !queued.is_empty() {
+            let reported: HashSet<TxId> = roots.iter().chain(&descendants).copied().collect();
+            for id in queued {
+                self.invalidation.insert(
+                    id,
+                    crate::invalidation::InvalidationReason::ValidationFailed,
+                    now,
+                );
+                if !reported.contains(&id) {
+                    roots.push(id);
+                }
+            }
         }
         let mut actions = Vec::new();
         push_evictions(&mut actions, roots, EvictionReason::CandidateInvalid);
