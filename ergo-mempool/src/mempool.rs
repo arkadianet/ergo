@@ -296,6 +296,63 @@ impl Mempool {
         actions
     }
 
+    /// Evict transactions that failed validation in this node's block
+    /// candidates at several heights (decided by the candidate builder). Each
+    /// pooled id is removed with its descendants and recorded as an id-wide
+    /// invalidation, so relay does not fetch it again while the entry lives;
+    /// bytes submitted directly still go through admission. An id waiting in
+    /// the revalidation queue (after an epoch-boundary demotion, for example)
+    /// is removed from the queue and invalidated the same way, so the drain
+    /// does not admit it again; its queued descendants then fail to resolve
+    /// their inputs there. Other ids are skipped. Roots are reported as
+    /// `CandidateInvalid`, removed descendants as `DependencyRemoved`.
+    pub fn evict_candidate_failures(
+        &mut self,
+        ids: &[TxId],
+        now: std::time::Instant,
+    ) -> Vec<MempoolAction> {
+        let bounds = FamilyBounds::new(
+            self.config.max_family_depth,
+            self.config.max_family_ops,
+            self.config.max_family_update_ms,
+        );
+        let mut roots = Vec::new();
+        let mut descendants = Vec::new();
+        let mut not_pooled = HashSet::new();
+        for id in ids {
+            if !self.contains(id) {
+                not_pooled.insert(*id);
+                continue;
+            }
+            let removed = self.remove_invalid_family(id, self.config.max_family_depth, bounds);
+            self.invalidation.insert(
+                *id,
+                crate::invalidation::InvalidationReason::ValidationFailed,
+                now,
+            );
+            for entry in removed {
+                if entry.tx_id == *id {
+                    roots.push(entry.tx_id);
+                } else {
+                    descendants.push(entry.tx_id);
+                }
+            }
+        }
+        for id in self.revalidation.remove_ids(&not_pooled) {
+            self.invalidation.insert(
+                id,
+                crate::invalidation::InvalidationReason::ValidationFailed,
+                now,
+            );
+            roots.push(id);
+        }
+        let mut actions = Vec::new();
+        push_evictions(&mut actions, roots, EvictionReason::CandidateInvalid);
+        push_evictions(&mut actions, descendants, EvictionReason::DependencyRemoved);
+        emit_tracing_for_pool_actions(&actions, self.observer.as_deref(), self.tip);
+        actions
+    }
+
     fn remove_invalid_family(
         &mut self,
         id: &TxId,

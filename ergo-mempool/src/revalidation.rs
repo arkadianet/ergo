@@ -5,7 +5,7 @@
 //! pipeline with source `TxSource::DemotedFromBlock`. Bounded at
 //! `max_depth` to guard against pathological deep reorgs.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 use crate::types::{DemotedTx, TxId};
 
@@ -71,6 +71,23 @@ impl RevalidationQueue {
             dropped += 1;
         }
         dropped
+    }
+
+    /// Remove the queued txs whose ids are in `ids` in one pass, keeping the
+    /// order of the rest. Returns the removed ids in queue order.
+    pub fn remove_ids(&mut self, ids: &HashSet<TxId>) -> Vec<TxId> {
+        let mut removed = Vec::new();
+        if ids.is_empty() {
+            return removed;
+        }
+        self.queue.retain(|tx| {
+            let keep = !ids.contains(&tx.tx_id);
+            if !keep {
+                removed.push(tx.tx_id);
+            }
+            keep
+        });
+        removed
     }
 
     /// Pop up to `limit` entries from the head. Order preserved.
@@ -202,6 +219,20 @@ mod tests {
         let out = q.drain(100);
         assert_eq!(out.len(), 1);
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn remove_ids_takes_the_named_ids_and_keeps_order() {
+        let mut q = RevalidationQueue::new(10);
+        q.push_batch(vec![demoted(1), demoted(2), demoted(3), demoted(4)]);
+        let named: HashSet<_> = [demoted(4).tx_id, demoted(2).tx_id, demoted(9).tx_id].into();
+        assert_eq!(
+            q.remove_ids(&named),
+            vec![demoted(2).tx_id, demoted(4).tx_id]
+        );
+        assert!(q.remove_ids(&HashSet::new()).is_empty());
+        let ids: Vec<_> = q.drain(10).into_iter().map(|tx| tx.tx_id).collect();
+        assert_eq!(ids, vec![demoted(1).tx_id, demoted(3).tx_id]);
     }
 
     #[test]
