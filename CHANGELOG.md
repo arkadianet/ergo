@@ -14,7 +14,9 @@ Scala-produced fixtures and mainnet bytes — but verify its verdicts against
 the reference node before relying on it for funds or production
 infrastructure.
 
-## [Unreleased]
+## [0.16.0] - 2026-12-11
+
+This release lowers the memory a syncing node holds, makes wallet spending work against a pool that is large or holds a transaction in another encoding, teaches mining to remember pooled transactions that fail its candidates, and fixes two script re-encoding differences the nightly fuzz run found. The two state caches now default to 64 MiB and 128 MiB, from 1 GiB each: syncing 50,000 mainnet blocks from height 1,050,605 on a 32-core machine peaks at 0.9 GB of memory, where the old defaults peaked at 3.6 GB, and syncs about three times faster on a host limited to 4 GB, at 17% more wall time on a host with memory to spare. A node that sets the cache keys keeps its values. The indexer moves its template and token lists to their own tables (index schema 4), migrating in place in one cancellable background transaction on first start. Mining remembers a pooled transaction that fails in this node's candidates instead of revalidating it for every candidate build, and evicts one that fails at three heights. The two re-encoding fixes change transaction ids: a transaction whose output script held a FunDef without type arguments, or an arithmetic operand typed through a tuple with an `Any` element below tree version 3, got a different id on this node than on sigma-state, and a block containing it would have failed validation here; no such transaction is in the mainnet chain to date. Every stored mainnet block from 1 to 1,927,190 validates under this binary (`ergo-node revalidate --check-reemission-rules`). Upgrading changes no UTXO state and no wallet data: stop the node and `ergo-walletd`, replace the binaries and start them again; the first start migrates the indexer in the background, and an index migrated or created by this release does not open in an earlier release, which deletes it and re-indexes from genesis.
 
 ### Changed
 
