@@ -778,9 +778,9 @@ dependencies = [
 
 [[package]]
 name = "ecdsa"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
+checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 dependencies = [
  "der",
  "elliptic-curve",
@@ -822,7 +822,7 @@ checksum = "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f"
 
 [[package]]
 name = "ergo-api"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -867,7 +867,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-avltree"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "anyhow",
  "base16",
@@ -881,7 +881,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-chain-spec"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "ergo-primitives",
  "ergo-ser",
@@ -890,7 +890,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-compiler"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "base64 0.23.1",
  "bs58",
@@ -906,7 +906,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-crypto"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "blake2b_simd",
  "ergo-chain-spec",
@@ -923,7 +923,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-difftest"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -948,7 +948,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-indexer"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "ergo-indexer-types",
  "ergo-primitives",
@@ -967,7 +967,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-indexer-types"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "ergo-primitives",
  "ergo-ser",
@@ -976,7 +976,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-mempool"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "ergo-chain-spec",
  "ergo-mempool",
@@ -996,7 +996,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-mining"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "ergo-chain-spec",
  "ergo-crypto",
@@ -1019,7 +1019,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-node"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -1076,7 +1076,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-p2p"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "ergo-primitives",
  "ergo-ser",
@@ -1091,7 +1091,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-primitives"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "blake2b_simd",
  "hex",
@@ -1103,7 +1103,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-rest-json"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "ergo-crypto",
  "ergo-primitives",
@@ -1117,7 +1117,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-ser"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "bs58",
  "ergo-primitives",
@@ -1132,7 +1132,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-sigma"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1158,7 +1158,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-state"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "bincode",
  "blake2 0.10.6",
@@ -1192,7 +1192,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-sync"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "ergo-chain-spec",
  "ergo-crypto",
@@ -1216,7 +1216,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-validation"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "ergo-chain-spec",
  "ergo-crypto",
@@ -1243,7 +1243,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-wallet"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -1277,7 +1277,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-wallet-protocol"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "hex",
  "serde",
@@ -1286,7 +1286,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-wallet-service"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -1320,7 +1320,7 @@ dependencies = [
 
 [[package]]
 name = "ergo-walletd"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2835,9 +2835,9 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -2845,18 +2845,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2865,9 +2865,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "foldhash 0.2.0",
  "indexmap",
@@ -3148,7 +3148,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.2",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
