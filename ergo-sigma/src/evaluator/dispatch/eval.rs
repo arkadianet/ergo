@@ -387,7 +387,7 @@ fn eval_op(
             },
         ) => {
             let v = opcodes::method_call::eval_method_call(
-                *type_id, *method_id, obj, args, type_args, &mut cx,
+                node, *type_id, *method_id, obj, args, type_args, &mut cx,
             )?;
             // map_eval / flatMap_eval convert `mc.tpe`'s element type to an
             // RType (methods.scala:863, 1005).
