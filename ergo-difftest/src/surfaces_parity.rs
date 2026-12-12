@@ -303,6 +303,15 @@ impl ParityNormalize for SigmaValue {
             | SigmaValue::Tuple(items)
             | SigmaValue::ConcreteCollection { items, .. } => items.retained_boxes(),
             SigmaValue::Opt(Some(inner)) => inner.retained_boxes(),
+            // A tuple or collection item kept as an expression holds its
+            // constants as a tree body does.
+            SigmaValue::Unevaluated(expr) => ergo_ser::opcode::preorder(expr)
+                .filter_map(|(_, node)| match node {
+                    Expr::Const { val, .. } => Some(val.retained_boxes()),
+                    _ => None,
+                })
+                .flatten()
+                .collect(),
             _ => Vec::new(),
         }
     }
