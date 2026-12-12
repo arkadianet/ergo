@@ -25,6 +25,10 @@ pub(super) struct RetainedBox<'a> {
     pub(super) written: Vec<&'a [u8]>,
 }
 
+/// An SHeader value read from the wire: its fields, its id, and the received
+/// slice it keeps.
+pub(super) type HeaderValue<'a> = (&'a Header, [u8; 32], Option<&'a [u8]>);
+
 pub(super) trait ParityNormalize {
     fn parity_normalized(&self, after_write: bool) -> impl PartialEq;
 
@@ -54,7 +58,7 @@ pub(super) trait ParityNormalize {
         Vec::new()
     }
 
-    fn header_values(&self) -> Vec<(&Header, [u8; 32])> {
+    fn header_values(&self) -> Vec<HeaderValue<'_>> {
         Vec::new()
     }
 
@@ -232,7 +236,7 @@ impl<A: ParityNormalize, B: ParityNormalize> ParityNormalize for (A, B) {
             self.1.parity_normalized(after_write),
         )
     }
-    fn header_values(&self) -> Vec<(&Header, [u8; 32])> {
+    fn header_values(&self) -> Vec<HeaderValue<'_>> {
         let mut headers = self.0.header_values();
         headers.extend(self.1.header_values());
         headers
@@ -253,7 +257,7 @@ impl<T: ParityNormalize> ParityNormalize for Vec<T> {
             .map(|v| v.parity_normalized(after_write))
             .collect::<Vec<_>>()
     }
-    fn header_values(&self) -> Vec<(&Header, [u8; 32])> {
+    fn header_values(&self) -> Vec<HeaderValue<'_>> {
         self.iter()
             .flat_map(ParityNormalize::header_values)
             .collect()
@@ -369,9 +373,9 @@ impl ParityNormalize for SigmaValue {
         normalize_value(&mut value, 3, after_write);
         value
     }
-    fn header_values(&self) -> Vec<(&Header, [u8; 32])> {
+    fn header_values(&self) -> Vec<HeaderValue<'_>> {
         match self {
-            SigmaValue::Header(header, id, _) => vec![(header, *id)],
+            SigmaValue::Header(header, id, received) => vec![(header, *id, received.as_deref())],
             SigmaValue::Coll(CollValue::Values(items))
             | SigmaValue::Tuple(items)
             | SigmaValue::ConcreteCollection { items, .. } => items.header_values(),
@@ -734,7 +738,7 @@ impl ParityNormalize for ErgoTree {
     fn parity_normalized(&self, after_write: bool) -> impl PartialEq {
         normalized_tree(self, after_write)
     }
-    fn header_values(&self) -> Vec<(&Header, [u8; 32])> {
+    fn header_values(&self) -> Vec<HeaderValue<'_>> {
         let mut headers = self.constants.header_values();
         for (_, expr) in ergo_ser::opcode::preorder(&self.body) {
             if let Expr::Const { val, .. } = expr {
@@ -897,7 +901,7 @@ macro_rules! view {
                 let _ = $v;
                 $bools
             }
-            fn header_values(&self) -> Vec<(&Header, [u8; 32])> {
+            fn header_values(&self) -> Vec<HeaderValue<'_>> {
                 let $v = self;
                 $headers
             }
@@ -1159,7 +1163,14 @@ pub(super) fn header_ids_match_wire(
     // One span may back several values (a value cloned into a collection
     // and an option), so the cursor stays on the matched span.
     let mut group_cursor: Vec<(&Header, usize)> = Vec::new();
-    values.into_iter().all(|(header, id)| {
+    values.into_iter().all(|(header, id, received)| {
+        // A kept slice is the bytes the id hashes, so the span the id matches
+        // below is that slice.
+        if received
+            .is_some_and(|bytes| *ergo_primitives::digest::blake2b256(bytes).as_bytes() != id)
+        {
+            return false;
+        }
         let start = group_cursor
             .iter()
             .rev()
