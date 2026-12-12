@@ -65,7 +65,8 @@ fn pow_distance_magnitude(d: &[u8]) -> &[u8] {
 /// `AutolykosV1SolutionSerializer` calls it. That is the minimal
 /// big-endian magnitude, with zero written as one `0x00` byte: the
 /// BouncyCastle release the 6.0.x node bundles (1.85.1) keeps the single
-/// byte of zero's `toByteArray`.
+/// byte of zero's `toByteArray`, as 1.70 does. BouncyCastle 1.66 writes zero
+/// as an empty array; the 6.0.x jars are the reference here.
 ///
 /// ergo-core hashes these re-serialized bytes for the header id, so P2P
 /// header ids, stored header bytes and NiPoPoW proofs all use this form.

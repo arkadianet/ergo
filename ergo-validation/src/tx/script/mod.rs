@@ -106,6 +106,13 @@ pub(crate) fn validate_scripts_at_index(
     cx: &mut TxValidationCtx<'_>,
     only: Option<(usize, &ergo_ser::ergo_tree::ErgoTree)>,
 ) -> Result<(), ValidationError> {
+    // A context header's id is the hash of the node codec's bytes. sigma-state
+    // builds it with `Header.toSigma`, whose `CHeader` has no received bytes
+    // and no unparsed bytes, so its id hashes the script codec's bytes. The
+    // two differ only for a v1 header with `d = 0` (one `0x00` byte here, an
+    // empty field there), which a valid proof of work practically never has,
+    // and for a header that carries unparsed bytes.
+    // https://github.com/ergoplatform/ergo/blob/v6.0.7/ergo-core/src/main/scala/org/ergoplatform/modifiers/history/header/Header.scala#L158-L175
     let eval_headers: Vec<EvalHeader> = cx
         .last_headers
         .iter()
