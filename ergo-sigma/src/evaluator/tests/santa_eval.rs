@@ -245,7 +245,10 @@ fn global_some_with_an_unresolved_result_type_is_refused() {
             "03dc6a09dd01e4dc24079501000402dc6a09dd0104020401d90101040402670151",
         ),
         ("some[Coll[T]](1)", "03e6dc6a09dd0104020c670154"),
-        ("some[(Int, Int) => Int](1)", "03e6dc6a09dd010402700204040400"),
+        (
+            "some[(Int, Int) => Int](1)",
+            "03e6dc6a09dd010402700204040400",
+        ),
         (
             "If(false, 1, Global).some[Q](1)",
             "03dc6a099501000402dd010402670151",
