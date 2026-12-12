@@ -23,20 +23,6 @@ pub fn exact_type_of(
     infer_type(body, &mut ValDefTypeStore::default(), constants)
 }
 
-/// Record the static type of every node of `body` whose type this typer
-/// determines, keyed by the node's address. The walk is the parse-order
-/// replica of Scala's `valDefTypeStore` started empty, as Scala's reader does
-/// for a tree body, so a `ValUse` gets the type of the latest binding of its id
-/// before it in wire order (Scala's `ValUse.tpe`), not of its lexical binding.
-///
-/// `fresh_roots` holds the addresses of substituted runtime-deserialized
-/// expressions inside `body`. Scala parsed each of those on its own reader
-/// (empty binding and constant stores), so each is typed with a fresh store and
-/// its bindings do not reach the enclosing tree.
-///
-/// The evaluator uses these types for the reference's runtime
-/// `Value.checkType` calls; the addresses are only meaningful while `body` is
-/// alive and unmoved.
 /// The table key [`record_node_types`] uses for a node: the address of an
 /// operation node's [`crate::opcode::IrNode`], so an evaluator holding only the
 /// `IrNode` can look it up, and the `Expr`'s own address otherwise.
@@ -47,16 +33,67 @@ pub fn node_key(e: &crate::opcode::Expr) -> usize {
     }
 }
 
+/// Record the static type of every node of `body` whose type this typer
+/// determines, keyed by the node's address. The walk is the parse-order
+/// replica of Scala's `valDefTypeStore` started empty, as Scala's reader does
+/// for a tree body, so a `ValUse` gets the type of the latest binding of its id
+/// before it in wire order (Scala's `ValUse.tpe`), not of its lexical binding.
+/// After a box constant the bindings written before it are unknown, as the
+/// parser's own typer has them.
+///
+/// `fresh_roots` holds the addresses of substituted runtime-deserialized
+/// expressions inside `body`. Scala parsed each of those on its own reader
+/// (empty binding and constant stores), so each is typed with a fresh store and
+/// its bindings do not reach the enclosing tree.
+///
+/// The addresses are only meaningful while `body` is alive and unmoved.
 pub fn record_node_types(
     body: &crate::opcode::Expr,
     constants: &[(crate::sigma_type::SigmaType, crate::sigma_value::SigmaValue)],
     fresh_roots: &std::collections::HashSet<usize>,
     out: &mut std::collections::HashMap<usize, crate::sigma_type::SigmaType>,
 ) {
+    record_types(body, constants, fresh_roots, out, false);
+}
+
+/// [`record_node_types`] as Scala types a tree it evaluates. Scala parses a box
+/// constant's tree on the same reader as the enclosing tree, so a box whose
+/// parse writes no binding (`boxes_bind_nothing`, such as a pay-to-public-key
+/// box) leaves the bindings as they were; after any other box, the bindings
+/// written before it are unknown.
+///
+/// The evaluator uses these types for the reference's runtime
+/// `Value.checkType` calls and the runtime types of its results.
+pub fn record_evaluation_node_types(
+    body: &crate::opcode::Expr,
+    constants: &[(crate::sigma_type::SigmaType, crate::sigma_value::SigmaValue)],
+    fresh_roots: &std::collections::HashSet<usize>,
+    out: &mut std::collections::HashMap<usize, crate::sigma_type::SigmaType>,
+) {
+    record_types(body, constants, fresh_roots, out, true);
+}
+
+fn record_types(
+    body: &crate::opcode::Expr,
+    constants: &[(crate::sigma_type::SigmaType, crate::sigma_value::SigmaValue)],
+    fresh_roots: &std::collections::HashSet<usize>,
+    out: &mut std::collections::HashMap<usize, crate::sigma_type::SigmaType>,
+    keep_bindings_over_inert_boxes: bool,
+) {
     type Consts = [(crate::sigma_type::SigmaType, crate::sigma_value::SigmaValue)];
     struct Walk<'a> {
         fresh_roots: &'a std::collections::HashSet<usize>,
         out: &'a mut std::collections::HashMap<usize, crate::sigma_type::SigmaType>,
+        keep_bindings_over_inert_boxes: bool,
+    }
+    impl Walk<'_> {
+        fn store(&self) -> ValDefTypeStore {
+            if self.keep_bindings_over_inert_boxes {
+                ValDefTypeStore::keeping_bindings_over_inert_boxes()
+            } else {
+                ValDefTypeStore::default()
+            }
+        }
     }
     fn walk(
         e: &crate::opcode::Expr,
@@ -67,7 +104,7 @@ pub fn record_node_types(
         let addr = e as *const crate::opcode::Expr as usize;
         let key = node_key(e);
         let t = if w.fresh_roots.contains(&addr) {
-            let mut fresh = ValDefTypeStore::default();
+            let mut fresh = w.store();
             infer_with(e, &mut fresh, &[], w)
         } else {
             infer_with(e, store, constants, w)
@@ -87,8 +124,12 @@ pub fn record_node_types(
             walk(c, s, k, w)
         })
     }
-    let mut store = ValDefTypeStore::default();
-    let mut w = Walk { fresh_roots, out };
+    let mut w = Walk {
+        fresh_roots,
+        out,
+        keep_bindings_over_inert_boxes,
+    };
+    let mut store = w.store();
     walk(body, &mut store, constants, &mut w);
 }
 

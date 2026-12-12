@@ -89,7 +89,14 @@ pub(in crate::evaluator) fn eval_method_call(
         args
     };
     // These methods resolve their type argument's runtime type before they
-    // read anything.
+    // read anything. For (106, 4) `deserializeTo` sigma-state differs in
+    // order: its cost is per item, so `MethodCall.eval` takes the generic path
+    // and evaluates the bytes argument first, and `deserializeTo_eval` then
+    // converts `mc.tpe` (the wire `[T]` substituted into itself), not the wire
+    // `[T]`. The verdict is the same: a script that fails either conversion
+    // fails, and a type that fails here only in its wire form is a function,
+    // which `DataSerializer` cannot read.
+    // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/methods.scala#L1948-L1952
     if matches!((type_id, method_id), (99, 19) | (101, 12) | (106, 4)) {
         for tpe in type_args {
             crate::evaluator::helpers::check_rtype(tpe)?;
@@ -102,12 +109,16 @@ pub(in crate::evaluator) fn eval_method_call(
     // receiver and argument types (`SMethod.specializeFor`), so `some[Q](1)`
     // resolves `Q` to `Int`. `MethodCall.eval` then converts the specialized
     // result type (`extraDescriptors`) before it evaluates the argument, which
-    // fails while a type variable is left: an argument whose static type does
-    // not bind it, or a receiver whose static type is not `SGlobal`.
+    // fails when that type has no runtime type: a type variable is left (an
+    // argument whose static type does not bind it, or a receiver whose static
+    // type is not `SGlobal`), or a function of more than one argument.
     // The recorded static type of this node is that specialized type (with
     // the explicit substitution applied again, which binds no variable the
     // specialization left free). Where the typer could not determine it, the
-    // wire `[T]` is checked on its own.
+    // wire `[T]` is checked on its own, which refuses any type variable: so
+    // `some[Q](x)` is still refused here, where sigma-state accepts it, when
+    // the typer loses `x`'s binding, as it does after a box constant whose
+    // tree binds a value (see `record_evaluation_node_types`).
     // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/serialization/MethodCallSerializer.scala#L47-L97
     // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/values.scala#L1361-L1374
     if (type_id, method_id) == (106, 9) {

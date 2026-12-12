@@ -88,6 +88,92 @@ pub fn determinable_root_type_of(
 pub(crate) struct ValDefTypeStore {
     pub(crate) bindings: std::collections::HashMap<u32, Option<crate::sigma_type::SigmaType>>,
     constants_invalidated: bool,
+    /// Read each box constant again and keep the bindings when its nested
+    /// parse writes none ([`boxes_bind_nothing`]). Only the evaluator's node
+    /// types set this; the parse-time judgements keep invalidating every
+    /// binding at a box.
+    pub(crate) keep_bindings_over_inert_boxes: bool,
+}
+
+impl ValDefTypeStore {
+    /// A store whose box constants keep the bindings when their nested parse
+    /// writes none.
+    pub(crate) fn keeping_bindings_over_inert_boxes() -> Self {
+        Self {
+            keep_bindings_over_inert_boxes: true,
+            ..Self::default()
+        }
+    }
+}
+
+/// `true` when reading every box that `val` holds writes nothing to Scala's
+/// `valDefTypeStore`. Its only writers are `ValDefSerializer` (`ValDef` and
+/// `FunDef`) and `FuncValueSerializer`, so a box whose tree, constants and
+/// registers hold none of those nodes, and no box that does, leaves the store
+/// as it was.
+/// Each box is read again here as the evaluator reads an `SBox` constant; a
+/// box that does not read in full, or whose tree is kept unparsed (Scala may
+/// have written bindings before the failure it wraps), is `false`.
+/// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/serialization/ValDefSerializer.scala#L30-L50>
+/// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/serialization/FuncValueSerializer.scala#L30-L45>
+pub(crate) fn boxes_bind_nothing(val: &crate::sigma_value::SigmaValue) -> bool {
+    use crate::sigma_value::{CollValue, SigmaValue};
+    match val {
+        SigmaValue::OpaqueBoxBytes(bytes) | SigmaValue::CanonicalBoxBytes { bytes, .. } => {
+            box_binds_nothing(bytes)
+        }
+        SigmaValue::Coll(CollValue::Values(items))
+        | SigmaValue::Tuple(items)
+        | SigmaValue::ConcreteCollection { items, .. } => items.iter().all(boxes_bind_nothing),
+        SigmaValue::Opt(Some(inner)) => boxes_bind_nothing(inner),
+        SigmaValue::Unevaluated(expr) => expr_binds_nothing(expr),
+        SigmaValue::Unit
+        | SigmaValue::Boolean(_)
+        | SigmaValue::Byte(_)
+        | SigmaValue::Str(_)
+        | SigmaValue::Short(_)
+        | SigmaValue::Int(_)
+        | SigmaValue::Long(_)
+        | SigmaValue::BigInt(_)
+        | SigmaValue::GroupElement(_)
+        | SigmaValue::GroupGenerator
+        | SigmaValue::SigmaProp(_)
+        | SigmaValue::AvlTree(_)
+        | SigmaValue::Coll(CollValue::BoolBits(_) | CollValue::Bytes(_))
+        | SigmaValue::Opt(None)
+        | SigmaValue::Header(..) => true,
+    }
+}
+
+fn box_binds_nothing(bytes: &[u8]) -> bool {
+    let mut r = ergo_primitives::reader::VlqReader::new(bytes);
+    // As the evaluator reads an accepted `SBox` constant (`sigma_to_value`).
+    r.set_ergo_tree_version(Some(3));
+    let Ok(parsed) = crate::ergo_box::read_accepted_ergo_box(&mut r) else {
+        return false;
+    };
+    let tree = parsed.candidate.ergo_tree();
+    r.is_empty()
+        && expr_binds_nothing(&tree.body)
+        && tree.constants.iter().all(|(_, v)| boxes_bind_nothing(v))
+        && parsed
+            .candidate
+            .additional_registers()
+            .registers
+            .iter()
+            .all(|register| boxes_bind_nothing(&register.value))
+}
+
+fn expr_binds_nothing(expr: &crate::opcode::Expr) -> bool {
+    use crate::opcode::{Expr, Payload};
+    crate::opcode::preorder(expr).all(|(_, node)| match node {
+        Expr::Const { val, .. } => boxes_bind_nothing(val),
+        Expr::Unparsed(_) => false,
+        Expr::Op(op) => !matches!(
+            op.payload,
+            Payload::ValDef { .. } | Payload::FunDef { .. } | Payload::FuncValue { .. }
+        ),
+    })
 }
 
 /// `true` if `val` MATERIALIZES at least one box value (possibly nested in a
@@ -172,9 +258,12 @@ pub(crate) fn infer_node_type(
                 // Box pollution point: the nested script may have rebound any
                 // id — every entry written so far is now untrusted. (An id it
                 // may have FRESHLY bound stays absent here and resolves
-                // lenient, which is the same safe direction.)
-                for t in store.bindings.values_mut() {
-                    *t = None;
+                // lenient, which is the same safe direction.) The evaluator's
+                // node types keep them when the box's parse binds nothing.
+                if !(store.keep_bindings_over_inert_boxes && boxes_bind_nothing(val)) {
+                    for t in store.bindings.values_mut() {
+                        *t = None;
+                    }
                 }
                 // ErgoTreeSerializer restores constantStore only on a successful
                 // structural parse. A sized inner tree that wraps a validation

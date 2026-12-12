@@ -227,10 +227,12 @@ fn serialize_put_cost_header_v1_charges_the_written_d() {
 }
 
 /// `SGlobal.some[T](x)` trees the JVM refuses when `MethodCall.eval`
-/// converts the specialized result type, which still holds a type variable:
-/// the argument's static type is itself a type variable (`some[Q]` over an
-/// `OptionGet`), `Coll[T]` does not unify with the `Int` argument, a function
-/// type, and a receiver whose static type is `Int` rather than `SGlobal`.
+/// converts the specialized result type to a runtime type: the argument's
+/// static type is itself a type variable (`some[Q]` over an `OptionGet`),
+/// `Coll[T]` does not unify with the `Int` argument, a receiver whose static
+/// type is `Int` rather than `SGlobal` leaves `Q` unbound, and a function type
+/// of two arguments has no runtime type (`stypeToRType` converts functions of
+/// one argument only).
 #[test]
 fn global_some_with_an_unresolved_result_type_is_refused() {
     use ergo_primitives::reader::VlqReader;
@@ -243,7 +245,7 @@ fn global_some_with_an_unresolved_result_type_is_refused() {
             "03dc6a09dd01e4dc24079501000402dc6a09dd0104020401d90101040402670151",
         ),
         ("some[Coll[T]](1)", "03e6dc6a09dd0104020c670154"),
-        ("some[(Int) => Int](1)", "03e6dc6a09dd010402700204040400"),
+        ("some[(Int, Int) => Int](1)", "03e6dc6a09dd010402700204040400"),
         (
             "If(false, 1, Global).some[Q](1)",
             "03dc6a099501000402dd010402670151",
@@ -256,5 +258,80 @@ fn global_some_with_an_unresolved_result_type_is_refused() {
         .unwrap();
         let result = eval_to_value(&tree.body, &cx, &tree.constants);
         assert!(result.is_err(), "{name}: {result:?}");
+    }
+}
+
+/// `SGlobal.some[T](x)` trees sigma-state 6.0.7 accepts, blessed with SANTA's
+/// JVM blesser (`santa.blesser.Main`): the value and JIT cost of each. In the
+/// first five a pay-to-public-key box constant is read between the binding of
+/// the argument (or receiver) and the call. Scala parses that box's tree on
+/// the same reader, and it writes no binding, so `x` keeps its type `Int` and
+/// `Q` resolves to it. In the segregated tree, a `DeserializeContext` on a dead
+/// branch makes the node inline the box constant at its placeholder. The last
+/// is a one-argument function type, which has a runtime type.
+#[test]
+fn global_some_resolves_its_type_variable_past_a_box_that_binds_nothing() {
+    const BOX: &str = "63c0843d0008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000000000000000000000000000000000000000000000000000000000000000000000";
+    let some_one = Value::Opt(Some(Box::new(Value::Int(1))));
+    for (name, tree_hex, cost, expected) in [
+        (
+            "{val x = 1; val b = box; Global.some[Q](x)}",
+            format!("0b5ed802d6010402d602{BOX}dc6a09dd017201670151"),
+            41,
+            Some(&some_one),
+        ),
+        (
+            "{val g = Global; val b = box; g.some[Q](1)}",
+            format!("0b5ed802d601ddd602{BOX}dc6a097201010402670151"),
+            41,
+            Some(&some_one),
+        ),
+        (
+            "{val x = 1; Global.some[Q]((box, x))}",
+            format!("0b5ed801d6010402dc6a09dd018602{BOX}7201670151"),
+            51,
+            None,
+        ),
+        (
+            "{val x = 1; val f = (y: Int) => (box, y); Global.some[Q](x)}",
+            format!("0b66d802d6010402d602d90103048602{BOX}7203dc6a09dd017201670151"),
+            41,
+            Some(&some_one),
+        ),
+        (
+            "segregated [box]: If(true, {val x = 1; val b = placeholder 0; Global.some[Q](x)}, DeserializeContext(5))",
+            format!("1b6601{BOX}957fd802d6010402d6027300dc6a09dd017201670151d42805"),
+            56,
+            Some(&some_one),
+        ),
+        (
+            "Global.some[(Int) => Int](1).isDefined",
+            "0b0de6dc6a09dd0104027001040400".to_string(),
+            29,
+            Some(&Value::Bool(true)),
+        ),
+    ] {
+        let entry = serde_json::json!({
+            "tree_bytes_hex": tree_hex,
+            "version": {"activated": 3, "ergoTree": 3},
+            "input": {"kind": "Int", "value": 0},
+        });
+        let (result, got_cost) = run_santa_eval_entry(&entry);
+        let value = result.unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!(got_cost, cost, "{name}");
+        match expected {
+            Some(expected) => assert_eq!(&value, expected, "{name}"),
+            None => assert!(
+                matches!(
+                    &value,
+                    Value::Opt(Some(pair)) if matches!(
+                        &**pair,
+                        Value::Tuple(items)
+                            if matches!(items.as_slice(), [Value::InlineBox(_), Value::Int(1)])
+                    )
+                ),
+                "{name}: {value:?}"
+            ),
+        }
     }
 }
