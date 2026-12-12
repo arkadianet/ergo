@@ -81,15 +81,20 @@ fn is_wrap_past_input(message: &str) -> bool {
 const HARD_RELABEL_PREFIXES: [&str; 2] = ["SHeader value: ", "nested sizeless box script: "];
 
 /// A hard rejection that relabels a fixed-width read or a VLQ running out of
-/// input. Only those two inner messages, exactly: any other inner error (a
-/// bad public key, an oversized `SBigInt`, a validation rule, a wrap byte
-/// count) is a different failure.
+/// input, or, in a box script without a size field, the wrap of a nested
+/// size-delimited tree whose byte count runs past the input (sigma-state
+/// fails there with "Not enough bytes in the buffer"; see the
+/// sizeless-script-wrap-lookahead row in nightly_roundtrip_2026_12_13.tsv).
+/// Only those inner messages, exactly: any other inner error (a bad public
+/// key, an oversized `SBigInt`, a validation rule) is a different failure.
 fn is_relabeled_end_of_input(message: &str) -> bool {
     HARD_RELABEL_PREFIXES.iter().any(|prefix| {
         message
             .strip_prefix(prefix)
             .is_some_and(is_end_of_input_message)
-    })
+    }) || message
+        .strip_prefix("nested sizeless box script: invalid data: ")
+        .is_some_and(is_wrap_past_input)
 }
 
 /// The message of a fixed-width read or a VLQ that ran out of input.
@@ -3195,7 +3200,9 @@ mod tests {
 
     /// The two hard-rejection relabels count as running out of input only
     /// around an exact end-of-input message, bare or in a block's `tx[N]: `
-    /// wrapper. Any other inner error under the same prefix does not.
+    /// wrapper, and the box script relabel also around a wrap whose byte
+    /// count runs past the input. Any other inner error under the same
+    /// prefix does not.
     #[test]
     fn relabeled_out_of_input_errors_are_exact() {
         let ends = [
@@ -3223,13 +3230,29 @@ mod tests {
                     assert!(!is_out_of_input(&other), "{other}");
                 }
             }
+            let wrap = ReadError::InvalidData(
+                "ErgoTree declared size 99 yields an out-of-range UnparsedErgoTree byte count 101"
+                    .into(),
+            );
+            let relabeled = ReadError::HardReject(format!("{prefix}{wrap}"));
+            let box_script = prefix == "nested sizeless box script: ";
+            assert_eq!(is_out_of_input(&relabeled), box_script, "{relabeled}");
+            assert_eq!(is_out_of_input(&tx(&relabeled)), box_script, "{relabeled}");
+            for other in [
+                // Only as a hard rejection.
+                ReadError::InvalidData(format!("{prefix}{wrap}")),
+                // Exactly the wrap message.
+                ReadError::HardReject(format!("{prefix}{wrap} trailing text")),
+                ReadError::HardReject(format!(
+                    "{prefix}invalid data: ErgoTree declared size 99 yields an out-of-range \
+                     UnparsedErgoTree byte count -1"
+                )),
+            ] {
+                assert!(!is_out_of_input(&other), "{other}");
+            }
             for inner in [
                 // The constant's own error in run 48063239620 (box-field-lookahead).
                 ReadError::InvalidData("SBigInt value too long: 26833 bytes (max 32)".into()),
-                ReadError::InvalidData(
-                    "ErgoTree declared size 99 yields an out-of-range UnparsedErgoTree byte count 101"
-                        .into(),
-                ),
                 ReadError::InvalidData(
                     "sizeless ErgoTree root has type SBoolean, expected SigmaProp \
                      (CheckDeserializedScriptIsSigmaProp, rule 1001)"
@@ -4186,6 +4209,59 @@ mod tests {
             panic!("one retained box")
         };
         assert_eq!(bx.received, [1, 2]);
+    }
+
+    /// The mutation-2026-12-13-sizeless-script-wrap-lookahead seeds. The
+    /// transaction reads past the bytes it consumes, and the consumed prefix
+    /// alone fails where a box script without a size field wraps a nested
+    /// tree whose byte count runs past the end; the constant's written bytes
+    /// fail the same way. sigma-state rejects those bytes the same way.
+    #[test]
+    fn sizeless_script_wrap_past_the_input_runs_out() {
+        let input = corpus_seed(
+            "transaction",
+            "mutation-2026-12-13-sizeless-script-wrap-lookahead",
+        );
+        let mut reader = activated_reader(&input);
+        ergo_ser::transaction::read_transaction(&mut reader).unwrap();
+        let consumed = reader.position();
+        assert!(consumed < input.len());
+        let error =
+            ergo_ser::transaction::read_transaction(&mut activated_reader(&input[..consumed]))
+                .map(|_| ())
+                .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "hard deserialization rejection: nested sizeless box script: invalid data: \
+             ErgoTree declared size 74 yields an out-of-range UnparsedErgoTree byte count 76"
+        );
+        assert!(is_out_of_input(&error));
+        for surface in ["transaction", "unsigned_transaction"] {
+            assert_eq!(
+                (registry(Some(surface))[0].run)(&input),
+                Outcome::WriteRejected,
+                "{surface}"
+            );
+        }
+        // A constant whose written bytes fail that way.
+        let input = corpus_seed(
+            "constant",
+            "mutation-2026-12-13-sizeless-script-wrap-lookahead",
+        );
+        let value = read_constant_fresh(&mut activated_reader(&input)).unwrap();
+        let mut writer = VlqWriter::new();
+        write_constant_pair(&mut writer, &value).unwrap();
+        let error = read_constant_fresh(&mut activated_reader(&writer.result())).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "hard deserialization rejection: nested sizeless box script: invalid data: \
+             ErgoTree declared size 89 yields an out-of-range UnparsedErgoTree byte count 91"
+        );
+        assert!(is_out_of_input(&error));
+        assert_eq!(
+            (registry(Some("constant"))[0].run)(&input),
+            Outcome::WriteRejected
+        );
     }
 
     /// A tree read from the sigma_expr seed `name`, the bytes we write for
