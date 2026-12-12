@@ -58,7 +58,7 @@ fn runtime_key(tpe: &SigmaType, value: &SigmaValue) -> Result<RuntimeKey, Valida
         SigmaValue::Short(n) => RuntimeKey::Number(i64::from(*n)),
         SigmaValue::Int(n) => RuntimeKey::Number(i64::from(*n)),
         SigmaValue::Long(n) => RuntimeKey::Number(*n),
-        SigmaValue::Header(_, id) => RuntimeKey::Header(*id),
+        SigmaValue::Header(_, id, _) => RuntimeKey::Header(*id),
         SigmaValue::OpaqueBoxBytes(bytes) | SigmaValue::CanonicalBoxBytes { bytes, .. } => {
             // CBox equality/hash use the parsed ErgoBox id, not the input
             // encoding. Read an already-accepted nested box without resetting

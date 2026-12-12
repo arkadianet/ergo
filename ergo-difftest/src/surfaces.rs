@@ -1159,7 +1159,7 @@ mod tests {
         let bytes = hex::decode(CONSTANT_CRASH).unwrap();
         let before = ergo_ser::sigma_value::read_constant(&mut VlqReader::new(&bytes)).unwrap();
         let mut after = before.clone();
-        let ergo_ser::sigma_value::SigmaValue::Header(header, _) = &mut after.1 else {
+        let ergo_ser::sigma_value::SigmaValue::Header(header, ..) = &mut after.1 else {
             panic!("expected header");
         };
         header.timestamp += 1;
@@ -1336,7 +1336,7 @@ mod tests {
             &bytes,
             |r| {
                 let (tpe, mut value) = ergo_ser::sigma_value::read_constant(r)?;
-                let ergo_ser::sigma_value::SigmaValue::Header(_, id) = &mut value else {
+                let ergo_ser::sigma_value::SigmaValue::Header(_, id, _) = &mut value else {
                     unreachable!()
                 };
                 *id = [42; 32];
@@ -2426,7 +2426,7 @@ mod tests {
         reader.enable_header_spans();
         let (_, value) = ergo_ser::sigma_value::read_constant(&mut reader).unwrap();
         let mut other = value.clone();
-        let SigmaValue::Header(_, id) = &mut other else {
+        let SigmaValue::Header(_, id, _) = &mut other else {
             panic!("expected header");
         };
         *id = [42; 32];

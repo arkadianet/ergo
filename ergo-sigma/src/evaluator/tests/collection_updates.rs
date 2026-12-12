@@ -792,6 +792,7 @@ fn subst_constants_pre_v3_template_header_constant_rejected() {
     let header_val = SigmaValue::Header(
         Box::new(header),
         *ergo_primitives::digest::blake2b256(&hbytes).as_bytes(),
+        None,
     );
 
     let mut w = VlqWriter::new();

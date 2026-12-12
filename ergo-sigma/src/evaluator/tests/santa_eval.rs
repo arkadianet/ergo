@@ -7,8 +7,8 @@
 
 /// SANTA `SValue` JSON against an evaluated value, for the kinds these
 /// vectors return. A `Header` value is its retained input slice: the node's
-/// header must carry that slice's hash as its id and the fields the script
-/// codec reads from it.
+/// header must keep that slice, carry its hash as its id and the fields the
+/// script codec reads from it.
 fn santa_value_matches(expected: &serde_json::Value, got: &Value) -> bool {
     use ergo_primitives::reader::VlqReader;
     match (expected["kind"].as_str().unwrap(), got) {
@@ -45,7 +45,9 @@ fn santa_value_matches(expected: &serde_json::Value, got: &Value) -> bool {
             let mut r = VlqReader::new(&bytes);
             let header = ergo_ser::header::read_sigma_header(&mut r).unwrap();
             let id = *ergo_primitives::digest::blake2b256(&bytes).as_bytes();
-            r.is_empty() && **eh == EvalHeader::from_header(&header, id)
+            r.is_empty()
+                && **eh == EvalHeader::from_header(&header, id)
+                && eh.received_bytes() == Some(&bytes[..])
         }
         _ => false,
     }
@@ -213,7 +215,7 @@ fn serialize_put_cost_header_v1_charges_the_written_d() {
         }
         crate::evaluator::opcodes::method_call::serialize_put_cost(
             &T::SHeader,
-            &Sv::Header(Box::new(h), [0u8; 32]),
+            &Sv::Header(Box::new(h), [0u8; 32], None),
         )
         .unwrap()
     };

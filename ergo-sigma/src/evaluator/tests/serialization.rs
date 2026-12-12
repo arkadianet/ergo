@@ -3,19 +3,14 @@
 //      the SANTA vectors: AvlTree total 127 (= 79 framing + 10 + 38), Header
 //      specFixture total 333 (= 79 + 10 + 244). ----
 
-/// SANTA `Global.deserializeTo_Header_id_basis`: a header read by the data
-/// serializer keeps the Blake2b256 of the RETAINED input slice as its id
-/// (Scala `ErgoHeader.serializedId`; `ErgoHeader.scala:132-140,167-180`), so two
-/// headers that decode to the same fields but differ in a non-canonical pk
-/// encoding are NOT equal (`CHeader.equals`/`hashCode` are id-based) — hashing a
-/// canonical re-serialization would collapse them.
-#[test]
-fn sheader_constant_retains_input_slice_id() {
+/// A v2 header with an identity miner pk, its canonical bytes, and the same
+/// header with the pk written non-canonically (`00 aa..aa`), which the data
+/// reader accepts and canonicalizes to the identity point.
+fn identity_pk_header_encodings() -> (ergo_ser::header::Header, Vec<u8>, Vec<u8>) {
     use ergo_primitives::digest::{ADDigest, Digest32, ModifierId};
     use ergo_primitives::group_element::GroupElement;
     use ergo_ser::autolykos::AutolykosSolution;
     use ergo_ser::header::Header;
-    use ergo_ser::sigma_value::read_value;
 
     let h = Header {
         version: 2,
@@ -36,7 +31,7 @@ fn sheader_constant_retains_input_slice_id() {
             nonce: [0xAB; 8],
         },
     };
-    let (canonical, canonical_id) = ergo_ser::header::serialize_header(&h).unwrap();
+    let (canonical, _) = ergo_ser::header::serialize_header(&h).unwrap();
 
     // Locate the identity pk: 33 zero bytes immediately before the nonce.
     let nonce = [0xABu8; 8];
@@ -48,11 +43,26 @@ fn sheader_constant_retains_input_slice_id() {
     let mut ge_garbage = [0xaau8; 33];
     ge_garbage[0] = 0x00;
     garbage[pos..pos + 33].copy_from_slice(&ge_garbage);
+    (h, canonical, garbage)
+}
+
+/// SANTA `Global.deserializeTo_Header_id_basis`: a header read by the data
+/// serializer keeps the Blake2b256 of the RETAINED input slice as its id
+/// (Scala `ErgoHeader.serializedId`; `ErgoHeader.scala:132-140,167-180`), so two
+/// headers that decode to the same fields but differ in a non-canonical pk
+/// encoding are NOT equal (`CHeader.equals`/`hashCode` are id-based) — hashing a
+/// canonical re-serialization would collapse them.
+#[test]
+fn sheader_constant_retains_input_slice_id() {
+    use ergo_ser::sigma_value::read_value;
+
+    let (_, canonical, garbage) = identity_pk_header_encodings();
+    let canonical_id = ergo_primitives::digest::blake2b256(&canonical);
 
     let mut r = ergo_primitives::reader::VlqReader::new(&garbage);
     let val = read_value(&mut r, &SigmaType::SHeader).expect("garbage-encoded header parses");
     let retained_id = match &val {
-        SigmaValue::Header(_, id) => *id,
+        SigmaValue::Header(_, id, _) => *id,
         other => panic!("expected SigmaValue::Header, got {other:?}"),
     };
     assert_eq!(
@@ -72,6 +82,80 @@ fn sheader_constant_retains_input_slice_id() {
         Value::Header(eh) => assert_eq!(eh.id, retained_id),
         other => panic!("expected Value::Header, got {other:?}"),
     }
+}
+
+/// A header read as a data value keeps the slice it was read from (Scala
+/// `ErgoHeader.bytes`), alone and as a `Coll[Header]` item, and its id hashes
+/// that slice. Nothing else changes: equality still follows the id and the
+/// fields (a header built from fields, as a context header is, has no slice
+/// and equals the read one), `Global.serialize` still writes the fields, and
+/// the slice survives the value's trip through the serializer's carrier.
+#[test]
+fn sheader_value_keeps_its_received_bytes() {
+    use ergo_primitives::digest::blake2b256;
+    use ergo_primitives::reader::VlqReader;
+    use ergo_primitives::writer::VlqWriter;
+    use ergo_ser::sigma_value::{read_value, write_value};
+
+    let (h, canonical, garbage) = identity_pk_header_encodings();
+    let read_header = |bytes: &[u8]| -> EvalHeader {
+        let mut r = VlqReader::new(bytes);
+        let val = read_value(&mut r, &SigmaType::SHeader).unwrap();
+        assert!(r.is_empty());
+        let SigmaValue::Header(_, id, Some(received)) = &val else {
+            panic!("expected a header with its received bytes, got {val:?}");
+        };
+        assert_eq!(&received[..], bytes);
+        assert_eq!(*id, *blake2b256(bytes).as_bytes());
+        match sigma_to_value(&SigmaType::SHeader, &val).unwrap() {
+            Value::Header(eh) => *eh,
+            other => panic!("expected Value::Header, got {other:?}"),
+        }
+    };
+    let from_garbage = read_header(&garbage);
+    let from_canonical = read_header(&canonical);
+    assert_eq!(from_garbage.received_bytes(), Some(&garbage[..]));
+    assert_eq!(from_garbage.id, *blake2b256(&garbage).as_bytes());
+    assert_eq!(from_canonical.received_bytes(), Some(&canonical[..]));
+
+    // Equality: the same id and fields without a slice are equal; the same
+    // fields read from other bytes have another id and are not.
+    let built = EvalHeader::from_header(&h, from_garbage.id);
+    assert_eq!(built.received_bytes(), None);
+    assert_eq!(built, from_garbage);
+    assert_ne!(from_canonical, from_garbage);
+
+    // Global.serialize writes the fields (canonical), never the slice, and the
+    // serializer's carrier hands the slice back unchanged.
+    let (tpe, sv) =
+        value_to_typed_sigma(&Value::Header(Box::new(from_garbage.clone())), None).unwrap();
+    let mut w = VlqWriter::new();
+    write_value(&mut w, &tpe, &sv).unwrap();
+    assert_eq!(w.result(), canonical);
+    match sigma_to_value(&tpe, &sv).unwrap() {
+        Value::Header(eh) => assert_eq!(eh.received_bytes(), Some(&garbage[..])),
+        other => panic!("expected Value::Header, got {other:?}"),
+    }
+
+    // Each Coll[Header] item keeps its own slice.
+    let mut coll = vec![2u8];
+    coll.extend_from_slice(&garbage);
+    coll.extend_from_slice(&canonical);
+    let tpe = SigmaType::SColl(Box::new(SigmaType::SHeader));
+    let mut r = VlqReader::new(&coll);
+    let val = read_value(&mut r, &tpe).unwrap();
+    assert!(r.is_empty());
+    let Value::CollGeneric(items, _) = sigma_to_value(&tpe, &val).unwrap() else {
+        panic!("expected a Coll[Header] value");
+    };
+    let received: Vec<_> = items
+        .iter()
+        .map(|item| match item {
+            Value::Header(eh) => eh.received_bytes(),
+            other => panic!("expected Value::Header, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(received, [Some(&garbage[..]), Some(&canonical[..])]);
 }
 
 #[test]
@@ -105,7 +189,7 @@ fn serialize_put_cost_header_v2_is_244() {
     assert_eq!(
         crate::evaluator::opcodes::method_call::serialize_put_cost(
             &T::SHeader,
-            &Sv::Header(Box::new(h), [0u8; 32])
+            &Sv::Header(Box::new(h), [0u8; 32], None)
         )
         .unwrap(),
         244,
@@ -131,7 +215,7 @@ fn serialize_put_cost_header_v1_is_283() {
     assert_eq!(
         crate::evaluator::opcodes::method_call::serialize_put_cost(
             &T::SHeader,
-            &Sv::Header(Box::new(h), [0u8; 32])
+            &Sv::Header(Box::new(h), [0u8; 32], None)
         )
         .unwrap(),
         283,
@@ -182,7 +266,7 @@ fn serialize_avltree_and_header_eval_total_and_bytes() {
     let h = test_eval_header_v2().to_header();
     let (v, total) = eval_cost(&serialize_call(
         SigmaType::SHeader,
-        SigmaValue::Header(Box::new(h), [0u8; 32]),
+        SigmaValue::Header(Box::new(h), [0u8; 32], None),
     ));
     assert_eq!(total, 268, "serialize(Header) total");
     assert!(

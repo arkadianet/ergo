@@ -837,6 +837,7 @@ fn every_value_variant_equals_itself() {
         pow_distance: num_bigint::BigInt::from(0),
         votes: [0; 3],
         unparsed_bytes: Vec::new(),
+        received_bytes: None,
     };
     let avl = ergo_ser::sigma_value::AvlTreeData {
         digest: [0x11; 33].to_vec(),

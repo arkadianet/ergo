@@ -971,7 +971,7 @@ fn sheader_gate_is_value_based_not_type_based() {
             nonce: [0; 8],
         },
     };
-    let hv = SigmaValue::Header(Box::new(h), [0u8; 32]);
+    let hv = SigmaValue::Header(Box::new(h), [0u8; 32], None);
     assert!(
         crate::evaluator::helpers::sigma_to_value_versioned(&SigmaType::SHeader, &hv, &ctx_v2)
             .is_err(),

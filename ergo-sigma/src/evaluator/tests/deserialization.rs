@@ -714,6 +714,7 @@ fn opcode_context_headers() {
         pow_distance: num_bigint::BigInt::from(0),
         votes: [0, 0, 0],
         unparsed_bytes: Vec::new(),
+        received_bytes: None,
     };
     let b = make_test_box();
     let headers = vec![h.clone()];
@@ -758,6 +759,7 @@ fn opcode_sheader_properties() {
         pow_distance: num_bigint::BigInt::from(42),
         votes: [1, 2, 3],
         unparsed_bytes: Vec::new(),
+        received_bytes: None,
     };
     let b = make_test_box();
     let headers = vec![h.clone()];

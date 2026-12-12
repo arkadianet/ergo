@@ -267,13 +267,16 @@ impl<T: ParityNormalize> ParityNormalize for Vec<T> {
 
 fn normalize_value(value: &mut SigmaValue, version: u8, after_write: bool) {
     match value {
-        SigmaValue::Header(header, id) => {
+        SigmaValue::Header(header, id, received) => {
             **header = written_header(
                 header,
                 after_write,
                 ergo_ser::autolykos::sigma_pow_distance_bytes,
             );
+            // The id and the retained slice it hashes are checked against
+            // the wire separately (`header_ids_match_wire`).
             *id = [0; 32];
+            *received = None;
         }
         SigmaValue::CanonicalBoxBytes {
             bytes,
@@ -368,7 +371,7 @@ impl ParityNormalize for SigmaValue {
     }
     fn header_values(&self) -> Vec<(&Header, [u8; 32])> {
         match self {
-            SigmaValue::Header(header, id) => vec![(header, *id)],
+            SigmaValue::Header(header, id, _) => vec![(header, *id)],
             SigmaValue::Coll(CollValue::Values(items))
             | SigmaValue::Tuple(items)
             | SigmaValue::ConcreteCollection { items, .. } => items.header_values(),

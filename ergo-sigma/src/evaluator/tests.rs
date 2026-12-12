@@ -658,6 +658,7 @@ fn test_eval_header_v2() -> EvalHeader {
         pow_distance: num_bigint::BigInt::from(0),
         votes: [0, 0, 0],
         unparsed_bytes: Vec::new(),
+        received_bytes: None,
     }
 }
 
