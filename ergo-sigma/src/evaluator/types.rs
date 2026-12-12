@@ -154,7 +154,9 @@ pub struct EvalHeader {
     pub pow_onetime_pk: [u8; 33],
     /// 8-byte mining nonce.
     pub pow_nonce: [u8; 8],
-    /// PoW distance (Autolykos v1 `d`; v2 = 0).
+    /// PoW distance (Autolykos v1 `d`; v2 = 0). Never negative: `d` is an
+    /// unsigned magnitude on the wire (Scala `CHeader.powDistance` wraps the
+    /// non-negative `BigInteger` the serializers read).
     pub pow_distance: num_bigint::BigInt,
     /// Three-byte miner vote vector for protocol parameter changes.
     pub votes: [u8; 3],
@@ -175,7 +177,10 @@ impl EvalHeader {
             ergo_ser::autolykos::AutolykosSolution::V1 { w, d, .. } => {
                 let mut pk = [0u8; 33];
                 pk.copy_from_slice(w.as_bytes());
-                let dist = num_bigint::BigInt::from_signed_bytes_be(d);
+                // Both reference serializers read `d` as an unsigned
+                // magnitude (`BigIntegers.fromUnsignedByteArray`), so a `d`
+                // whose first byte is 0x80 or above stays positive.
+                let dist = num_bigint::BigInt::from_bytes_be(num_bigint::Sign::Plus, d);
                 (pk, dist)
             }
             ergo_ser::autolykos::AutolykosSolution::V2 { .. } => {
@@ -219,7 +224,12 @@ impl EvalHeader {
                 pk,
                 w: GroupElement::from_bytes(self.pow_onetime_pk),
                 nonce: self.pow_nonce,
-                d: self.pow_distance.to_signed_bytes_be(),
+                // The unsigned magnitude in sigma-state's form (zero is
+                // empty), the bytes `ErgoHeader.sigmaSerializer` writes.
+                d: ergo_ser::autolykos::sigma_pow_distance_bytes(
+                    &self.pow_distance.magnitude().to_bytes_be(),
+                )
+                .to_vec(),
             }
         } else {
             AutolykosSolution::V2 {

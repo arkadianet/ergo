@@ -119,7 +119,7 @@ fn serialize_put_cost_header_v1_is_283() {
     use ergo_ser::sigma_value::SigmaValue as Sv;
     // Version 1 header -> Autolykos V1 PoW (pk + w + nonce + d) and NO
     // unparsed-bytes block (version > 1 is false). pow_distance 0x010203 ->
-    // d = to_signed_bytes_be() = [1,2,3] (len 3). 283 = 1(version) + 35*3 +
+    // d = [1,2,3] (len 3). 283 = 1(version) + 35*3 +
     // 36(stateRoot) + 3(timestamp) + 35(extensionRoot) + 7(nBits) + 0(height)
     // + 6(votes) + [36(pk)+36(w)+11(nonce)+1(dLen)+6(chunk(3))]. Pins the V1
     // PoW path (also validated end-to-end by the Global.deserializeTo_header#1

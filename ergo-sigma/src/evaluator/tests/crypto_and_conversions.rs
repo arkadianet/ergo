@@ -1456,7 +1456,7 @@ fn methodcall_header_checkpow_v6_reconstructs_for_pow_verify() {
             pk: pk_ge,
             w: w_ge,
             nonce: eh.pow_nonce,
-            d: eh.pow_distance.to_signed_bytes_be(),
+            d: eh.pow_distance.magnitude().to_bytes_be(),
         }
     } else {
         ergo_ser::autolykos::AutolykosSolution::V2 {

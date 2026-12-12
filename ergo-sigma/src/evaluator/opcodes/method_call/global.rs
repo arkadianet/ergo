@@ -729,6 +729,9 @@ fn visit_serialization_puts(
                     charge(3 + w.as_bytes().len() as u64)?;
                     charge(3 + nonce.len() as u64)?;
                     charge(1)?;
+                    // The writer puts the canonical sigma-state bytes, not
+                    // the received ones (zero is an empty field).
+                    let d = ergo_ser::autolykos::sigma_pow_distance_bytes(d);
                     charge(3 + d.len() as u64)?;
                 }
             }
