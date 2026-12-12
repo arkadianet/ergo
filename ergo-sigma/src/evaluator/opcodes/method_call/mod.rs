@@ -87,14 +87,70 @@ pub(in crate::evaluator) fn eval_method_call(
     } else {
         args
     };
-    // These methods resolve their type argument's runtime type before they
-    // read anything.
+    // Type-argument RType gates. These methods resolve their type argument's
+    // runtime type before they read anything, so an unconvertible `[T]`
+    // (a bare type variable, or one left unresolved) must fail here with
+    // "Don't know how to convert SType to RType".
     if matches!(
         (type_id, method_id),
-        (99, 19) | (101, 12) | (106, 4) | (106, 9)
+        (99, 19) | (101, 12) | (106, 4)
     ) {
         for tpe in type_args {
             crate::evaluator::helpers::check_rtype(tpe)?;
+        }
+    } else if (type_id, method_id) == (106, 9) {
+        // `SGlobal.some[T](x)` is special: its type parameter `T` sits in the
+        // ARGUMENT position (`SFunc(Array(SGlobal, tT), SOption(tT), ...)`), so
+        // the reference specializes the wire `[T]` against `x`'s STATIC type at
+        // parse time — `MethodCallSerializer.parse` builds
+        // `{tT -> [T]}`, then `SMethod.specializeFor` runs `unifyTypeLists` of
+        // the declared domain against the receiver+argument types. The
+        // specialized result must then be RType-convertible
+        // (`extraDescriptors` -> `Evaluation.stypeToRType`, forced in
+        // `MethodCall.eval` before the arguments are even evaluated).
+        //
+        // So `some[Q](1)` unifies Q := SInt and ACCEPTS, while
+        // `some[Coll[T]](1)` (Coll[T] cannot unify with Int) and
+        // `some[Q](OptionGet(optMapR))` (argument type is itself a type var)
+        // leave variables unresolved and REJECT. Replicate exactly that:
+        // unify the wire `[T]` with the argument's static type, apply the
+        // substitution, and require the resolved argument to be RType-
+        // convertible. The argument's type is inferred statically (never from
+        // the evaluated value, which is type-erased and would wrongly accept
+        // `some[Q](OptionGet(...))`).
+        if let (Some(tau), Some(arg)) = (type_args.first(), args.first()) {
+            // `specializeFor` unifies the declared domain
+            // `Array(SGlobal, tT)` (method registry `(106, 9)`) against the
+            // receiver AND argument static types. A receiver whose static type
+            // is concretely incompatible with SGlobal — e.g.
+            // `If(false, 1, Global)`, whose type is its then-branch's `SInt` —
+            // fails that unification, leaving `T` unresolved so
+            // `extraDescriptors` rejects. An unknown receiver type (None) is
+            // not evidence of a mismatch, so it is not rejected here.
+            let recv_type = crate::evaluator::helpers::infer_expr_type(
+                obj,
+                &std::collections::HashMap::new(),
+                cx.constants,
+            );
+            let recv_ok = recv_type.as_ref().is_none_or(|r| {
+                crate::evaluator::helpers::unify_types(
+                    &ergo_ser::sigma_type::SigmaType::SGlobal,
+                    r,
+                )
+                .is_some()
+            });
+            let arg_type = if recv_ok {
+                crate::evaluator::helpers::infer_expr_type(
+                    arg,
+                    &std::collections::HashMap::new(),
+                    cx.constants,
+                )
+            } else {
+                None
+            };
+            let resolved =
+                crate::evaluator::helpers::resolve_some_type_arg(tau, arg_type.as_ref());
+            crate::evaluator::helpers::check_rtype(&resolved)?;
         }
     }
     let result = match (type_id, method_id) {

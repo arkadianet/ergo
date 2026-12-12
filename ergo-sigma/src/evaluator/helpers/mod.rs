@@ -9,12 +9,14 @@ mod runtime_type;
 pub(crate) mod serialize;
 mod subst_constants;
 mod type_infer;
+mod type_subst;
 
 pub(crate) use coll::*;
 pub(crate) use equality::*;
 pub(crate) use runtime_type::*;
 pub(crate) use subst_constants::*;
 pub(crate) use type_infer::*;
+pub(crate) use type_subst::*;
 
 pub use serialize::sigma_to_value;
 pub(crate) use serialize::{
