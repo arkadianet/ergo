@@ -85,7 +85,7 @@ blake2b_simd = "1.0.5"
 # Curve arithmetic only: no k256 ECDSA/Schnorr/pkcs8 API is used, and their
 # defaults would pull in sha2 0.11, signature 3 and ecdsa 0.17.
 k256     = { version = "0.14", default-features = false, features = ["arithmetic", "precomputed-tables", "std"] }
-md5      = "0.7"
+md5      = "0.8"
 pbkdf2   = "0.13"
 sha2     = "0.11"
 gf2_192  = "0.28"
