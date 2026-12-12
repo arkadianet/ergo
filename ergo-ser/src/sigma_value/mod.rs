@@ -214,7 +214,9 @@ pub enum SigmaValue {
     /// over the input bytes, not a re-serialization, so a header whose
     /// non-canonical field encoding canonicalizes on re-serialize still keeps
     /// the reference's identity basis (`CHeader.equals`/`hashCode` are
-    /// id-based). (De)serialized via `read_header`/`write_header`. Only
+    /// id-based). (De)serialized via `read_sigma_header`/`write_sigma_header`
+    /// (sigma-state's codec, which bounds and writes a v1 PoW distance
+    /// differently from the node's header codec). Only
     /// reachable on v6 (ErgoTree v3+) trees: Scala gates
     /// `DataSerializer.{de,}serialize(SHeader)` on `isV3OrLaterErgoTreeVersion`,
     /// enforced by the evaluator at the value-materialization boundary.
@@ -370,9 +372,10 @@ pub fn write_value_versioned(
         }
         // SHeader: full block-header data format (Scala DataSerializer ->
         // ErgoHeader.sigmaSerializer). The v3+ gate is enforced by the
-        // evaluator before this point.
+        // evaluator before this point. A v1 PoW distance of zero is written as
+        // an empty field here, where the node's header codec writes `0x00`.
         (SigmaType::SHeader, SigmaValue::Header(h, _)) => {
-            crate::header::write_header(w, h)?;
+            crate::header::write_sigma_header(w, h)?;
         }
         (SigmaType::SString, SigmaValue::Str(s)) => {
             w.put_u32(s.len() as u32);
@@ -586,7 +589,10 @@ fn read_value_in_frame(
         // never wrapped. SANTA wire/v6
         // `ErgoTree.sheader_constant_v3_malformed_pk_reject`: the JVM rejects
         // a v3 SHeader constant whose pk carries an invalid SEC1 prefix; we
-        // accepted while this surfaced as a wrap-able InvalidData.
+        // accepted while this surfaced as a wrap-able InvalidData. The same
+        // holds for a v1 PoW distance at or above 2^255: sigma-state's
+        // `toSignedBigIntValueExact` throws an ArithmeticException, which no
+        // catch on the tree path covers either.
         SigmaType::SHeader => {
             // Inside a pre-v3 tree `DataSerializer`'s `SHeader` case is gated
             // off (`DataSerializer.scala:39`) and the fallback's
@@ -599,7 +605,7 @@ fn read_value_in_frame(
                 ));
             }
             let start = r.position();
-            let h = crate::header::read_header(r)
+            let h = crate::header::read_sigma_header(r)
                 .map_err(|e| ReadError::HardReject(format!("SHeader value: {e}")))?;
             let end = r.position();
             // Scala `ErgoHeader.sigmaSerializer.parse` captures the exact input

@@ -124,12 +124,13 @@ fn sigma_value_json(v: &SigmaValue) -> Value {
         SigmaValue::OpaqueBoxBytes(bytes) | SigmaValue::CanonicalBoxBytes { bytes, .. } => {
             Value::String(hex::encode(bytes))
         }
-        // Canonical serialized header bytes — Debug output is not a stable
-        // wire shape. (Defensive: consensus rejects Header-typed register /
-        // context constants at every version, so real boxes never reach this.)
+        // Canonical serialized header bytes in the script data form — Debug
+        // output is not a stable wire shape. (Defensive: consensus rejects
+        // Header-typed register / context constants at every version, so real
+        // boxes never reach this.)
         SigmaValue::Header(h, _) => {
             let mut w = ergo_primitives::writer::VlqWriter::new();
-            match ergo_ser::header::write_header(&mut w, h) {
+            match ergo_ser::header::write_sigma_header(&mut w, h) {
                 Ok(()) => Value::String(hex::encode(w.result())),
                 Err(_) => Value::Null,
             }

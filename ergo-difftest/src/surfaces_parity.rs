@@ -72,17 +72,86 @@ macro_rules! unchanged {
         }
     )*};
 }
-unchanged!(
-    u8,
-    u32,
-    Header,
-    ADProofs,
-    Token,
-    AutolykosSolution,
-    Extension,
-    PoPowHeader,
-    NipopowProof
-);
+unchanged!(u8, u32, ADProofs, Token, Extension);
+
+/// The Autolykos v1 `d` a writer puts: the node writes BouncyCastle's form
+/// (zero as one `0x00` byte), the SHeader value writer sigma-state's (zero as
+/// an empty field), and both drop leading zero bytes. Received `d` bytes are
+/// kept as read, so a re-read of written bytes sees this form.
+fn written_solution(
+    solution: &AutolykosSolution,
+    after_write: bool,
+    form: fn(&[u8]) -> &[u8],
+) -> AutolykosSolution {
+    let mut solution = solution.clone();
+    if let (true, AutolykosSolution::V1 { d, .. }) = (after_write, &mut solution) {
+        *d = form(d).to_vec();
+    }
+    solution
+}
+
+fn written_header(header: &Header, after_write: bool, form: fn(&[u8]) -> &[u8]) -> Header {
+    Header {
+        solution: written_solution(&header.solution, after_write, form),
+        ..header.clone()
+    }
+}
+
+fn node_written_header(header: &Header, after_write: bool) -> Header {
+    written_header(
+        header,
+        after_write,
+        ergo_ser::autolykos::node_pow_distance_bytes,
+    )
+}
+
+fn node_written_popow_header(header: &PoPowHeader, after_write: bool) -> PoPowHeader {
+    PoPowHeader {
+        header: node_written_header(&header.header, after_write),
+        ..header.clone()
+    }
+}
+
+impl ParityNormalize for AutolykosSolution {
+    fn parity_normalized(&self, after_write: bool) -> impl PartialEq {
+        written_solution(
+            self,
+            after_write,
+            ergo_ser::autolykos::node_pow_distance_bytes,
+        )
+    }
+}
+
+impl ParityNormalize for Header {
+    fn parity_normalized(&self, after_write: bool) -> impl PartialEq {
+        node_written_header(self, after_write)
+    }
+}
+
+impl ParityNormalize for PoPowHeader {
+    fn parity_normalized(&self, after_write: bool) -> impl PartialEq {
+        node_written_popow_header(self, after_write)
+    }
+}
+
+impl ParityNormalize for NipopowProof {
+    fn parity_normalized(&self, after_write: bool) -> impl PartialEq {
+        NipopowProof {
+            prefix: self
+                .prefix
+                .iter()
+                .map(|h| node_written_popow_header(h, after_write))
+                .collect(),
+            suffix_head: node_written_popow_header(&self.suffix_head, after_write),
+            suffix_tail: self
+                .suffix_tail
+                .iter()
+                .map(|h| node_written_header(h, after_write))
+                .collect(),
+            ..self.clone()
+        }
+    }
+}
 
 // Diagnostics only: use the actual type writer and reader, so the exception
 // requires an existing parsed type whose canonical bytes exceed the JVM limit.
@@ -198,7 +267,14 @@ impl<T: ParityNormalize> ParityNormalize for Vec<T> {
 
 fn normalize_value(value: &mut SigmaValue, version: u8, after_write: bool) {
     match value {
-        SigmaValue::Header(_, id) => *id = [0; 32],
+        SigmaValue::Header(header, id) => {
+            **header = written_header(
+                header,
+                after_write,
+                ergo_ser::autolykos::sigma_pow_distance_bytes,
+            );
+            *id = [0; 32];
+        }
         SigmaValue::CanonicalBoxBytes {
             bytes,
             canonical_bytes,
