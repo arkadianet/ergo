@@ -45,11 +45,14 @@ fn is_expr_depth_limit_error(error: &ReadError) -> bool {
 /// size-delimited tree's wrap takes (`take_unparsed_size_region` in
 /// ergo-ser/src/ergo_tree/read.rs reports a byte count past the buffer end as
 /// a non-negative count, and a negative one separately). A block's
-/// transaction read reports it inside the `tx[N]: ` wrapper.
+/// transaction read reports it inside the `tx[N]: ` wrapper. A fixed-width
+/// read or a VLQ can also come relabeled as a hard rejection (see
+/// [`HARD_RELABEL_PREFIXES`]).
 fn is_out_of_input(error: &ReadError) -> bool {
     match error {
         ReadError::UnexpectedEnd { .. }
         | ReadError::Vlq(ergo_primitives::vlq::VlqError::UnexpectedEnd) => true,
+        ReadError::HardReject(message) => is_relabeled_end_of_input(message),
         ReadError::InvalidData(message) => {
             is_wrap_past_input(message)
                 || block_tx_error(message).is_some_and(is_out_of_input_message)
@@ -68,8 +71,29 @@ fn is_wrap_past_input(message: &str) -> bool {
         })
 }
 
-/// [`is_out_of_input`] for an error's message, as a wrapper carries it.
-fn is_out_of_input_message(message: &str) -> bool {
+/// The two places where ergo-ser re-raises a nested read error as a hard
+/// rejection, so that a size-delimited tree around it rejects instead of
+/// wrapping: an `SHeader` value's header read (the `SHeader` arm of
+/// `read_value` in ergo-ser/src/sigma_value/mod.rs) and the script of a box
+/// value without a size field (`harden_sizeless_inner_error` in
+/// ergo-ser/src/sigma_value/boxed.rs). The message is the prefix followed by
+/// the inner error's own message.
+const HARD_RELABEL_PREFIXES: [&str; 2] = ["SHeader value: ", "nested sizeless box script: "];
+
+/// A hard rejection that relabels a fixed-width read or a VLQ running out of
+/// input. Only those two inner messages, exactly: any other inner error (a
+/// bad public key, an oversized `SBigInt`, a validation rule, a wrap byte
+/// count) is a different failure.
+fn is_relabeled_end_of_input(message: &str) -> bool {
+    HARD_RELABEL_PREFIXES.iter().any(|prefix| {
+        message
+            .strip_prefix(prefix)
+            .is_some_and(is_end_of_input_message)
+    })
+}
+
+/// The message of a fixed-width read or a VLQ that ran out of input.
+fn is_end_of_input_message(message: &str) -> bool {
     let vlq = ReadError::Vlq(ergo_primitives::vlq::VlqError::UnexpectedEnd);
     let fixed = message
         .strip_prefix("unexpected end of input at position ")
@@ -81,11 +105,19 @@ fn is_out_of_input_message(message: &str) -> bool {
                 needed: needed.parse().ok()?,
             })
         });
-    message == vlq.to_string()
-        || fixed.is_some_and(|error| error.to_string() == message)
+    message == vlq.to_string() || fixed.is_some_and(|error| error.to_string() == message)
+}
+
+/// [`is_out_of_input`] for an error's message, as a wrapper carries it.
+fn is_out_of_input_message(message: &str) -> bool {
+    let hard = ReadError::HardReject(String::new()).to_string();
+    is_end_of_input_message(message)
         || message
             .strip_prefix("invalid data: ")
             .is_some_and(is_wrap_past_input)
+        || message
+            .strip_prefix(hard.as_str())
+            .is_some_and(is_relabeled_end_of_input)
 }
 
 /// The message of a transaction read error that `read_block_transactions`
@@ -199,7 +231,13 @@ where
             // overlong VLQ, a Boolean byte). Scala shares this: for the
             // transaction and constant seeds in nightly_roundtrip_2026_10_31.tsv
             // and nightly_roundtrip_2026_12_04.tsv, sigma-state 6.0.6 accepts
-            // the input, writes exactly our bytes, and rejects them.
+            // the input, writes exactly our bytes, and rejects them. The read
+            // can also run out inside an `SHeader` value or a box script
+            // without a size field, which ergo-ser reports as a hard rejection
+            // (see `is_out_of_input`); for the header-lookahead and
+            // sizeless-script-lookahead rows in nightly_roundtrip_2026_12_13.tsv
+            // sigma-state 6.0.6 rejects our bytes and the consumed prefix alone
+            // by running out of input too.
             if r1.position() < input.len() {
                 let mut prefix = VlqReader::new(&input[..r1.position()])
                     .with_activated_script_version(CURRENT_ACTIVATED_VERSION);
@@ -222,16 +260,38 @@ where
             // nightly_roundtrip_2026_10_31.tsv. A box may reappear in its
             // written form only when its script is opaque.
             let boxes = v1.retained_boxes();
-            let appears =
-                |bytes: &[u8]| !bytes.is_empty() && b1.windows(bytes.len()).any(|w| w == bytes);
             if !boxes.is_empty()
                 && b1 != input
                 && boxes.iter().all(|bx| {
-                    appears(bx.received)
+                    contains(&b1, bx.received)
                         || (box_script_is_opaque(bx.received)
-                            && bx.written.iter().any(|form| appears(form)))
+                            && bx.written.iter().any(|form| contains(&b1, form)))
                 })
             {
+                return Outcome::WriteRejected;
+            }
+            // The same look-ahead can run inside a box whose script did parse:
+            // a size-delimited tree nested in it (at any depth, also inside a
+            // script without a size field) reads past its declared size into
+            // the box's own later fields, and the box writer re-encodes those
+            // fields canonically (such as an overlong VLQ creation height, a
+            // Boolean byte or a tree's size field). The box is then neither
+            // verbatim nor opaque, and our bytes can fail in any way, so the
+            // error is not checked. Put each box's received bytes back in
+            // place of its written form: if that decodes, consumes every
+            // byte, models the same written value as the input, and writes
+            // exactly our bytes again, then the written boxes alone are what
+            // fails to read back. With a pending pre-v3 strip the spliced
+            // bytes are written once more; each such pass is spliced and
+            // checked the same way, to a byte fixed point. sigma-state 6.0.6
+            // shares this: for the box-field-lookahead rows in
+            // nightly_roundtrip_2026_12_13.tsv it accepts the input, writes
+            // exactly our bytes and rejects them, and it accepts the spliced
+            // bytes of every pass and writes exactly our bytes for them. A box
+            // found in neither form, or spliced bytes that fail to read, read
+            // as another value, or do not reach our bytes again, still report
+            // a Bug.
+            if b1 != input && reads_back_with_received_boxes(&v1, &b1, &decode, &encode) {
                 return Outcome::WriteRejected;
             }
             // Pre-v3, both writers strip `Upcast(Const)` to the bare constant,
@@ -332,6 +392,23 @@ where
             Err(e) if is_expr_depth_limit_error(&e) && value.has_depth_expanding_write() => {
                 return Outcome::WriteRejected;
             }
+            // A retained box's script can read past the box into the bytes
+            // after it (see the retained-box case above). Each strip pass
+            // removes one cast after the box, so those bytes get shorter
+            // until a later pass leaves the look-ahead too few of them.
+            // sigma-state 6.0.6 shares this: for the strip-lookahead rows in
+            // nightly_roundtrip_2026_12_13.tsv it writes exactly our bytes at
+            // every pass and runs out of input on the same pass. Exempt only
+            // that: a pending strip, an out-of-input error, every retained
+            // box verbatim in the new bytes, and at least one of them running
+            // out of input when read alone.
+            Err(e)
+                if is_out_of_input(&e)
+                    && value.has_pending_upcast_strip()
+                    && boxes_look_past_themselves(&value.retained_boxes(), &next_bytes) =>
+            {
+                return Outcome::WriteRejected;
+            }
             Err(e) => {
                 return Outcome::bug(
                     format!("re-decode of own output failed: {e:?}"),
@@ -369,6 +446,114 @@ fn box_script_is_opaque(bytes: &[u8]) -> bool {
         Ok(b) => tree_is_unparsed(b.candidate.ergo_tree()),
         Err(e) => is_out_of_input(&e),
     }
+}
+
+/// Whether `needle` occurs in `haystack`; an empty needle never does.
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    find(haystack, needle).is_some()
+}
+
+/// The offset of the first occurrence of `needle` in `haystack`.
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// The retained box in `bytes`, read alone, runs out of input: read in place,
+/// its script looked past the box's own bytes.
+fn box_runs_out_alone(bytes: &[u8]) -> bool {
+    let mut r = VlqReader::new(bytes).with_activated_script_version(CURRENT_ACTIVATED_VERSION);
+    ergo_ser::ergo_box::read_ergo_box(&mut r).is_err_and(|e| is_out_of_input(&e))
+}
+
+/// Every retained box reappears verbatim (not in a written form) in `bytes`,
+/// and at least one of them runs out of input when read alone.
+fn boxes_look_past_themselves(boxes: &[parity::RetainedBox<'_>], bytes: &[u8]) -> bool {
+    !boxes.is_empty()
+        && boxes.iter().all(|bx| contains(bytes, bx.received))
+        && boxes.iter().any(|bx| box_runs_out_alone(bx.received))
+}
+
+/// `written` with each retained box, in wire order, put back as its received
+/// bytes where the writer emitted one of its written forms. A box found
+/// verbatim stays. `None` when there is no box, or a box appears in neither
+/// form after the previous one.
+fn splice_received_boxes(written: &[u8], boxes: &[parity::RetainedBox<'_>]) -> Option<Vec<u8>> {
+    if boxes.is_empty() {
+        return None;
+    }
+    let mut spliced = Vec::with_capacity(written.len());
+    let mut cursor = 0;
+    for bx in boxes {
+        let rest = &written[cursor..];
+        // The earliest form wins; on a tie the received bytes (no change).
+        let (at, len) = std::iter::once(bx.received)
+            .chain(bx.written.iter().copied())
+            .filter_map(|form| find(rest, form).map(|at| (at, form.len())))
+            .min_by_key(|&(at, _)| at)?;
+        spliced.extend_from_slice(&rest[..at]);
+        spliced.extend_from_slice(bx.received);
+        cursor += at + len;
+    }
+    spliced.extend_from_slice(&written[cursor..]);
+    Some(spliced)
+}
+
+/// Whether `written`, the bytes written for `value`, reads back once every
+/// retained box the writer emitted in a written form gets its received bytes
+/// back (see [`splice_received_boxes`]). The spliced bytes must pass the same
+/// checks as any written bytes in [`rw_check`], with each box compared in its
+/// written form ([`parity::with_written_boxes`]): they decode, the read
+/// consumes all of them and is the value written before it, and writing it
+/// gives the same bytes again. Below tree v3 a write that strips a cast
+/// changes the bytes once more instead; each such pass is spliced and checked
+/// the same way, as the strip loop does, to a byte fixed point.
+fn reads_back_with_received_boxes<T, D, E>(
+    value: &T,
+    written: &[u8],
+    decode: &D,
+    encode: &E,
+) -> bool
+where
+    T: PartialEq + ParityNormalize,
+    D: Fn(&mut VlqReader) -> Result<T, ReadError>,
+    E: Fn(&mut VlqWriter, &T) -> Result<(), WriteError>,
+{
+    let mut previous: Option<T> = None;
+    let mut written = written.to_vec();
+    for _ in 0..=MAX_UPCAST_STRIP_ROUNDS {
+        let value = previous.as_ref().unwrap_or(value);
+        let Some(spliced) = splice_received_boxes(&written, &value.retained_boxes()) else {
+            return false;
+        };
+        let mut reader =
+            VlqReader::new(&spliced).with_activated_script_version(CURRENT_ACTIVATED_VERSION);
+        let Ok(read) = decode(&mut reader) else {
+            return false;
+        };
+        let mut writer = VlqWriter::new();
+        if reader.position() != spliced.len()
+            || value.parity_normalized(true)
+                != parity::with_written_boxes(|| read.parity_normalized(false))
+            || encode(&mut writer, &read).is_err()
+        {
+            return false;
+        }
+        let rewritten = writer.result();
+        if rewritten == written {
+            return true;
+        }
+        // New bytes need a pending strip, or a read the model changed (the
+        // same condition as in the strip loop).
+        if !read.has_pending_upcast_strip() && read == *value {
+            return false;
+        }
+        written = rewritten;
+        previous = Some(read);
+    }
+    false
 }
 
 /// A constant read on its own, as Scala's `ConstantSerializer` reads one from a
@@ -2110,8 +2295,9 @@ mod tests {
 
     /// Runs 36775308168 (sigma-state 6.0.6), 38036611491 (6.0.7),
     /// 41182640735 (6.0.6), 46249211945, 46405090334, 46716198839,
-    /// 47254529615, 47341732472, 47393881237 and 47507828218 (6.0.6): every first
-    /// serialization matches the reference's.
+    /// 47254529615, 47341732472, 47393881237, 47507828218, 47635283952,
+    /// 47805164818, 48063239620, 48321111535, 48591261421 and 48838017978
+    /// (6.0.6): every first serialization matches the reference's.
     #[test]
     fn nightly_crashes_match_scala_serialization_and_outcomes() {
         std::thread::Builder::new()
@@ -2123,6 +2309,7 @@ mod tests {
                     include_str!("../../test-vectors/scala/sigma/nightly_roundtrip_2026_10_31.tsv"),
                     include_str!("../../test-vectors/scala/sigma/nightly_roundtrip_2026_12_04.tsv"),
                     include_str!("../../test-vectors/scala/sigma/nightly_roundtrip_2026_12_05.tsv"),
+                    include_str!("../../test-vectors/scala/sigma/nightly_roundtrip_2026_12_13.tsv"),
                 ]
                 .iter()
                 .flat_map(|tsv| tsv.lines())
@@ -2521,5 +2708,720 @@ mod tests {
             structural_outcome((a.2, a.6), (b.2, b.6)),
             Outcome::Bug(_)
         ));
+    }
+
+    // ----- nightly runs 47635283952..48838017978 (2026-12-06..2026-12-11) -----
+
+    fn corpus_seed(surface: &str, name: &str) -> Vec<u8> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fuzz/corpus")
+            .join(surface)
+            .join(name);
+        std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    }
+
+    fn activated_reader(bytes: &[u8]) -> VlqReader<'_> {
+        VlqReader::new(bytes).with_activated_script_version(CURRENT_ACTIVATED_VERSION)
+    }
+
+    /// A valid box (`sigmaProp(true)` script) that reads alone.
+    fn whole_box_bytes() -> Vec<u8> {
+        let mut bytes = hex::decode("0100d17f000000").unwrap();
+        bytes.extend([0; 33]); // transaction id + index
+        let mut r = activated_reader(&bytes);
+        ergo_ser::ergo_box::read_ergo_box(&mut r).unwrap();
+        assert!(r.is_empty());
+        assert!(!box_script_is_opaque(&bytes));
+        assert!(!box_runs_out_alone(&bytes));
+        bytes
+    }
+
+    /// The two hard-rejection relabels count as running out of input only
+    /// around an exact end-of-input message, bare or in a block's `tx[N]: `
+    /// wrapper. Any other inner error under the same prefix does not.
+    #[test]
+    fn relabeled_out_of_input_errors_are_exact() {
+        let ends = [
+            ReadError::UnexpectedEnd { pos: 48, needed: 1 },
+            ReadError::Vlq(ergo_primitives::vlq::VlqError::UnexpectedEnd),
+        ];
+        let tx = |inner: &ReadError| ReadError::InvalidData(format!("tx[3]: {inner}"));
+        for prefix in HARD_RELABEL_PREFIXES {
+            for end in &ends {
+                let relabeled = ReadError::HardReject(format!("{prefix}{end}"));
+                assert!(is_out_of_input(&relabeled), "{relabeled}");
+                assert!(is_out_of_input(&tx(&relabeled)), "{relabeled}");
+                for other in [
+                    // Only as a hard rejection.
+                    ReadError::InvalidData(format!("{prefix}{end}")),
+                    // One relabel, exactly, with nothing around it.
+                    ReadError::HardReject(format!("{prefix}{prefix}{end}")),
+                    ReadError::HardReject(format!("{prefix}{relabeled}")),
+                    ReadError::HardReject(format!("{prefix}{end} trailing text")),
+                    ReadError::HardReject(format!("prefix {prefix}{end}")),
+                    ReadError::HardReject(end.to_string()),
+                    ReadError::InvalidData(format!("tx[03]: {relabeled}")),
+                    ReadError::InvalidData(format!("tx[3]: {}", tx(&relabeled))),
+                ] {
+                    assert!(!is_out_of_input(&other), "{other}");
+                }
+            }
+            for inner in [
+                // The constant's own error in run 48063239620 (box-field-lookahead).
+                ReadError::InvalidData("SBigInt value too long: 26833 bytes (max 32)".into()),
+                ReadError::InvalidData(
+                    "ErgoTree declared size 99 yields an out-of-range UnparsedErgoTree byte count 101"
+                        .into(),
+                ),
+                ReadError::InvalidData(
+                    "sizeless ErgoTree root has type SBoolean, expected SigmaProp \
+                     (CheckDeserializedScriptIsSigmaProp, rule 1001)"
+                        .into(),
+                ),
+                ReadError::SigmaValidation {
+                    rule_id: 1011,
+                    args: vec![99, 1],
+                    message: "unknown method 99:1".into(),
+                },
+                ReadError::InvalidData("invalid public key".into()),
+                ReadError::DepthLimitExceeded { max: 110 },
+            ] {
+                let relabeled = ReadError::HardReject(format!("{prefix}{inner}"));
+                assert!(!is_out_of_input(&relabeled), "{relabeled}");
+                assert!(!is_out_of_input(&tx(&relabeled)), "{relabeled}");
+            }
+        }
+        for message in [
+            "SHeader value requires ErgoTree version >= 3 (Scala SerializerException)",
+            "SHeader value requires ErgoTree version >= 3 (got 2)",
+            "type prefix 0 is not a valid type code (Scala InvalidTypePrefix)",
+        ] {
+            assert!(!is_out_of_input(&ReadError::HardReject(message.into())));
+        }
+    }
+
+    /// Runs 47635283952, 47805164818 and 48838017978: the parse of a nested
+    /// script reached an `SHeader` value, or a box script without a size
+    /// field, past the bytes the constant consumes. Our bytes and the
+    /// consumed prefix alone both run out of input behind the relabel, so the
+    /// consumed-prefix case applies; sigma-state 6.0.6 rejects both the same
+    /// way (nightly_roundtrip_2026_12_13.tsv). The splice does not apply.
+    #[test]
+    fn relabeled_lookahead_seeds_run_out_of_input_on_the_consumed_prefix() {
+        for (name, relabel) in [
+            ("nightly-2026-12-06-header-lookahead", "SHeader value: "),
+            ("nightly-2026-12-07-header-lookahead", "SHeader value: "),
+            (
+                "nightly-2026-12-11-sizeless-script-lookahead",
+                "nested sizeless box script: ",
+            ),
+        ] {
+            let input = corpus_seed("constant", name);
+            let mut reader = activated_reader(&input);
+            let value = read_constant_fresh(&mut reader).unwrap();
+            let consumed = reader.position();
+            assert!(consumed < input.len(), "{name}");
+            let mut writer = VlqWriter::new();
+            write_constant_pair(&mut writer, &value).unwrap();
+            let written = writer.result();
+            for bytes in [&written[..], &input[..consumed]] {
+                let error = read_constant_fresh(&mut activated_reader(bytes)).unwrap_err();
+                assert!(
+                    matches!(&error, ReadError::HardReject(m) if m.starts_with(relabel)),
+                    "{name}: {error:?}"
+                );
+                assert!(is_out_of_input(&error), "{name}: {error:?}");
+            }
+            assert!(
+                !reads_back_with_received_boxes(
+                    &value,
+                    &written,
+                    &read_constant_fresh,
+                    &write_constant_pair
+                ),
+                "{name}"
+            );
+            assert_eq!(
+                (registry(Some("constant"))[0].run)(&input),
+                Outcome::WriteRejected,
+                "{name}"
+            );
+        }
+    }
+
+    /// Checks one box-field-lookahead seed and returns the error our bytes
+    /// fail with: no retained box is written verbatim, one of them reads
+    /// alone with a parsed script (so the opaque-box case does not apply),
+    /// the consumed prefix does not run out of input, and the bytes read back
+    /// with each box's received bytes in place of its written form.
+    fn box_field_lookahead_error<T, D, E>(
+        name: &str,
+        input: &[u8],
+        decode: D,
+        encode: E,
+    ) -> ReadError
+    where
+        T: PartialEq + ParityNormalize + std::fmt::Debug,
+        D: Fn(&mut VlqReader) -> Result<T, ReadError>,
+        E: Fn(&mut VlqWriter, &T) -> Result<(), WriteError>,
+    {
+        let mut reader = activated_reader(input);
+        let value = decode(&mut reader).unwrap();
+        let consumed = reader.position();
+        assert!(!value.has_pending_upcast_strip(), "{name}");
+        let mut writer = VlqWriter::new();
+        encode(&mut writer, &value).unwrap();
+        let written = writer.result();
+        assert_ne!(written, input, "{name}");
+        let error = decode(&mut activated_reader(&written)).unwrap_err();
+        let boxes = value.retained_boxes();
+        assert!(!boxes.is_empty(), "{name}");
+        for bx in &boxes {
+            assert!(!contains(&written, bx.received), "{name}");
+            assert!(
+                bx.written.iter().any(|form| contains(&written, form)),
+                "{name}"
+            );
+        }
+        // At least one box read alone parses its script.
+        assert!(
+            boxes.iter().any(|bx| !box_script_is_opaque(bx.received)),
+            "{name}"
+        );
+        assert!(
+            !decode(&mut activated_reader(&input[..consumed])).is_err_and(|e| is_out_of_input(&e)),
+            "{name}"
+        );
+        assert!(
+            reads_back_with_received_boxes(&value, &written, &decode, &encode),
+            "{name}"
+        );
+        error
+    }
+
+    /// Runs 47635283952, 48063239620, 48321111535 and 48591261421: a
+    /// size-delimited tree nested in a retained box reads past its declared
+    /// size into the box's later fields, which the writer re-encodes, so the
+    /// written box no longer reads. Only the splice applies; sigma-state
+    /// 6.0.6 accepts the spliced bytes and writes exactly ours
+    /// (box-field-lookahead rows in nightly_roundtrip_2026_12_13.tsv).
+    #[test]
+    fn box_field_lookahead_seeds_read_back_with_received_boxes() {
+        use ergo_ser::{ergo_tree, transaction};
+        let constant = |name: &str| {
+            let input = corpus_seed("constant", name);
+            let error =
+                box_field_lookahead_error(name, &input, read_constant_fresh, write_constant_pair);
+            assert_eq!(
+                (registry(Some("constant"))[0].run)(&input),
+                Outcome::WriteRejected,
+                "{name}"
+            );
+            error
+        };
+        // The written bytes fail in different ways, not only by running out.
+        let error = constant("nightly-2026-12-08-box-field-lookahead");
+        assert_eq!(
+            error.to_string(),
+            "hard deserialization rejection: nested sizeless box script: \
+             invalid data: SBigInt value too long: 26833 bytes (max 32)"
+        );
+        assert!(!is_out_of_input(&error));
+        for name in [
+            "nightly-2026-12-09-box-field-lookahead",
+            "nightly-2026-12-10-box-field-lookahead",
+        ] {
+            assert!(matches!(
+                constant(name),
+                ReadError::HardReject(m) if m == "type prefix 0 is not a valid type code (Scala InvalidTypePrefix)"
+            ));
+        }
+
+        let name = "nightly-2026-12-08-box-field-lookahead";
+        let input = corpus_seed("sigma_expr", name);
+        let error = box_field_lookahead_error(
+            name,
+            &input,
+            read_ergo_tree_gated,
+            ergo_tree::write_ergo_tree,
+        );
+        assert!(matches!(
+            error,
+            ReadError::UnexpectedEnd {
+                pos: 166,
+                needed: 1798
+            }
+        ));
+        for surface in ["sigma_expr", "ergo_tree"] {
+            assert_eq!(
+                (registry(Some(surface))[0].run)(&input),
+                Outcome::WriteRejected
+            );
+        }
+
+        let name = "nightly-2026-12-06-box-field-lookahead";
+        let input = corpus_seed("transaction", name);
+        let error = box_field_lookahead_error(
+            name,
+            &input,
+            transaction::read_transaction,
+            transaction::write_transaction,
+        );
+        assert!(matches!(
+            error,
+            ReadError::UnexpectedEnd {
+                pos: 175,
+                needed: 32
+            }
+        ));
+        assert_eq!(
+            (registry(Some("transaction"))[0].run)(&input),
+            Outcome::WriteRejected
+        );
+    }
+
+    /// The splice is evidence only when our exact bytes read back. A real
+    /// seed whose written bytes are changed after the write still reports a
+    /// Bug: an extra trailing byte (the read does not consume it), a changed
+    /// value outside the box (it no longer reads as the value we wrote), or a
+    /// changed byte inside the written box (no form of the box is found).
+    #[test]
+    fn box_field_lookahead_needs_our_exact_bytes_to_read_back() {
+        let input = corpus_seed("constant", "nightly-2026-12-09-box-field-lookahead");
+        let outcome = |edit: fn(&mut Vec<u8>)| {
+            rw_check(
+                &input,
+                read_constant_fresh,
+                |w, value| {
+                    let mut inner = VlqWriter::new();
+                    write_constant_pair(&mut inner, value)?;
+                    let mut bytes = inner.result();
+                    edit(&mut bytes);
+                    w.put_bytes(&bytes);
+                    Ok(())
+                },
+                |_| false,
+            )
+        };
+        assert_eq!(outcome(|_| {}), Outcome::WriteRejected);
+        // (Short, (Boolean, Box)): type 3f3d63, Short 40, Boolean 01, then
+        // the 99-byte written box.
+        let mut reader = activated_reader(&input);
+        let value = read_constant_fresh(&mut reader).unwrap();
+        let mut writer = VlqWriter::new();
+        write_constant_pair(&mut writer, &value).unwrap();
+        let written = writer.result();
+        assert_eq!(written[..5], [0x3f, 0x3d, 0x63, 0x40, 0x01]);
+        let boxes = value.retained_boxes();
+        assert_eq!(boxes.len(), 1);
+        assert_eq!(boxes[0].written[0], &written[5..]);
+        for (what, edit) in [
+            ("trailing byte", (|b| b.push(0)) as fn(&mut Vec<u8>)),
+            ("Short value", |b| b[3] = 0x42),
+            ("written box", |b| {
+                let last = b.len() - 1;
+                b[last] ^= 0x01;
+            }),
+        ] {
+            assert!(
+                matches!(outcome(edit), Outcome::Bug(_)),
+                "{what}: {:?}",
+                outcome(edit)
+            );
+        }
+    }
+
+    #[test]
+    fn splice_puts_received_boxes_back_in_wire_order() {
+        let bx = |received: &'static [u8], written: &[&'static [u8]]| parity::RetainedBox {
+            received,
+            written: written.to_vec(),
+        };
+        // A written form (canonical or legacy) is replaced; a verbatim box stays.
+        assert_eq!(
+            splice_received_boxes(
+                &[0, 0xb1, 1, 0xa3, 2, 0xc4],
+                &[
+                    bx(&[0xa1, 0xa2], &[&[0xb1]]),
+                    bx(&[0xa3], &[&[0xb3]]),
+                    bx(&[0xa4], &[&[0xb4], &[0xc4]]),
+                ]
+            ),
+            Some(vec![0, 0xa1, 0xa2, 1, 0xa3, 2, 0xa4])
+        );
+        // No box, a box in neither form, or boxes out of wire order.
+        assert_eq!(splice_received_boxes(&[1], &[]), None);
+        assert_eq!(
+            splice_received_boxes(&[0, 0xc1, 1], &[bx(&[0xa1], &[&[0xb1]])]),
+            None
+        );
+        assert_eq!(
+            splice_received_boxes(
+                &[0xb2, 0xb1],
+                &[bx(&[0xa1], &[&[0xb1]]), bx(&[0xa2], &[&[0xb2]])]
+            ),
+            None
+        );
+        // Two boxes cannot share one occurrence.
+        assert_eq!(
+            splice_received_boxes(&[0xb1], &[bx(&[0xa1], &[&[0xb1]]), bx(&[0xa1], &[&[0xb1]])]),
+            None
+        );
+        // The earliest form wins; on a tie the received bytes.
+        assert_eq!(
+            splice_received_boxes(&[0xb1, 0xa1], &[bx(&[0xa1], &[&[0xb1]])]),
+            Some(vec![0xa1, 0xa1])
+        );
+        assert_eq!(
+            splice_received_boxes(&[0xa1, 0xb1], &[bx(&[0xa1], &[&[0xa1, 0xb1]])]),
+            Some(vec![0xa1, 0xb1])
+        );
+    }
+
+    /// The splice in `rw_check`, on a box retained as received bytes that
+    /// read alone (so the opaque-box case does not apply) and written as
+    /// `[0xb1]`. Our bytes always fail to read; the spliced bytes read when
+    /// they are one of `accepted`.
+    #[test]
+    fn box_field_lookahead_requires_a_changed_output_and_a_stable_write() {
+        use ergo_ser::sigma_value::SigmaValue;
+        let received = whole_box_bytes();
+        let value = SigmaValue::CanonicalBoxBytes {
+            bytes: received.clone(),
+            canonical_bytes: Ok(vec![0xb1]),
+            legacy_bytes: None,
+        };
+        let input = [&[0][..], &received].concat();
+        let written = vec![0, 0xb1];
+        for (outputs, accepted, expected_bug) in [
+            (vec![written.clone()], vec![input.clone()], false),
+            // The spliced bytes do not read.
+            (vec![written.clone()], vec![], true),
+            // The spliced bytes read, but write other bytes.
+            (
+                vec![written.clone(), vec![0, 0xb1, 0]],
+                vec![input.clone()],
+                true,
+            ),
+            // The same: with no cast to strip, the same value written to new
+            // bytes is no pass, even when those bytes would reach a fixed
+            // point once spliced.
+            (
+                vec![written.clone(), vec![0xb1, 0]],
+                vec![input.clone(), [&received[..], &[0]].concat()],
+                true,
+            ),
+            // No form of the box in our bytes.
+            (vec![vec![0, 0xc1]], vec![input.clone()], true),
+            // Our bytes are the input.
+            (vec![input.clone()], vec![input.clone()], true),
+        ] {
+            let decodes = std::cell::Cell::new(0);
+            let encodes = std::cell::Cell::new(0);
+            let outcome = rw_check(
+                &input,
+                |reader| {
+                    let call = decodes.get();
+                    decodes.set(call + 1);
+                    let bytes = reader.get_bytes(reader.remaining())?;
+                    if call == 0 || (call > 1 && accepted.iter().any(|a| a == bytes)) {
+                        Ok(value.clone())
+                    } else {
+                        Err(ReadError::InvalidData("injected re-decode failure".into()))
+                    }
+                },
+                |writer, _| {
+                    let call = encodes.get();
+                    encodes.set(call + 1);
+                    writer.put_bytes(&outputs[call.min(outputs.len() - 1)]);
+                    Ok(())
+                },
+                |_| false,
+            );
+            assert_eq!(
+                matches!(outcome, Outcome::Bug(_)),
+                expected_bug,
+                "{outputs:?}: {outcome:?}"
+            );
+        }
+    }
+
+    /// Runs 47635283952, 47805164818, 48321111535 and 48838017978: each
+    /// write strips one pre-v3 Upcast after a retained box whose script reads
+    /// past the box, until the pass in which that read runs out of input.
+    /// sigma-state 6.0.6 writes exactly these bytes at every pass and runs
+    /// out of input on the same pass (strip-lookahead rows in
+    /// nightly_roundtrip_2026_12_13.tsv).
+    #[test]
+    fn strip_lookahead_seeds_run_out_of_input_on_the_same_pass() {
+        for (name, lengths) in [
+            (
+                "nightly-2026-12-06-strip-lookahead",
+                &[217, 215, 213, 211, 209, 207, 205][..],
+            ),
+            ("nightly-2026-12-07-strip-lookahead", &[242, 240, 238][..]),
+            ("nightly-2026-12-09-strip-lookahead", &[237, 235, 233][..]),
+            (
+                "nightly-2026-12-11-strip-lookahead",
+                &[270, 268, 266, 264][..],
+            ),
+        ] {
+            let input = corpus_seed("sigma_expr", name);
+            let mut tree = read_ergo_tree_gated(&mut activated_reader(&input)).unwrap();
+            let mut written = Vec::new();
+            let error = loop {
+                assert!(tree.has_pending_upcast_strip(), "{name}");
+                let mut writer = VlqWriter::new();
+                ergo_ser::ergo_tree::write_ergo_tree(&mut writer, &tree).unwrap();
+                let bytes = writer.result();
+                written.push(bytes.len());
+                match read_ergo_tree_gated(&mut activated_reader(&bytes)) {
+                    Ok(next) => tree = next,
+                    Err(error) => {
+                        assert!(
+                            boxes_look_past_themselves(&tree.retained_boxes(), &bytes),
+                            "{name}"
+                        );
+                        break error;
+                    }
+                }
+                assert!(written.len() <= lengths.len(), "{name}");
+            };
+            assert_eq!(written, lengths, "{name}");
+            assert!(is_out_of_input(&error), "{name}: {error:?}");
+            for surface in ["sigma_expr", "ergo_tree"] {
+                assert_eq!(
+                    (registry(Some(surface))[0].run)(&input),
+                    Outcome::WriteRejected,
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    /// The strip-pass case in isolation, on a pre-v3 cast chain beside a
+    /// retained box: it applies only to an out-of-input error, after a write
+    /// that still had a cast to strip, with every retained box verbatim in the
+    /// new bytes and one of them running out of input when read alone.
+    #[test]
+    fn strip_lookahead_exemption_requires_its_evidence() {
+        use ergo_ser::sigma_value::SigmaValue;
+        let short_box = vec![0x80]; // the box value's VLQ runs out
+        assert!(box_runs_out_alone(&short_box));
+        let whole_box = whole_box_bytes();
+        let end = || ReadError::UnexpectedEnd { pos: 0, needed: 1 };
+        let vlq_end = || ReadError::Vlq(ergo_primitives::vlq::VlqError::UnexpectedEnd);
+        let other = || ReadError::InvalidData("injected re-decode failure".into());
+        // (levels read first, box, box in the new bytes, error, expected Bug)
+        for (levels, bx, box_written, error, expected_bug) in [
+            (3, &short_box, true, end as fn() -> ReadError, false),
+            (3, &short_box, true, vlq_end, false),
+            // The box is not in the new bytes.
+            (3, &short_box, false, end, true),
+            // Not out of input.
+            (3, &short_box, true, other, true),
+            // The box reads alone.
+            (3, &whole_box, true, end, true),
+            // The second write had no cast left to strip (the second read is
+            // the bare constant), so its bytes are not a strip pass.
+            (1, &short_box, true, end, true),
+        ] {
+            let decodes = std::cell::Cell::new(0);
+            let encodes = std::cell::Cell::new(0u8);
+            let outcome = rw_check(
+                &[0],
+                |_| {
+                    let call = decodes.get();
+                    decodes.set(call + 1);
+                    let tree = match call {
+                        0 => cast_chain(0, 0x7e, levels),
+                        1 if levels > 1 => cast_chain(0, 0x7e, levels - 1),
+                        1 => strip_cast(&cast_tree(0, 0x7e)),
+                        _ => return Err(error()),
+                    };
+                    Ok((tree, SigmaValue::OpaqueBoxBytes(bx.clone())))
+                },
+                |writer, _| {
+                    let call = encodes.get();
+                    encodes.set(call + 1);
+                    writer.put_u8(0x10 + call);
+                    if box_written || call == 0 {
+                        writer.put_bytes(bx);
+                    }
+                    Ok(())
+                },
+                |_| false,
+            );
+            assert_eq!(decodes.get(), 3);
+            assert_eq!(
+                matches!(outcome, Outcome::Bug(_)),
+                expected_bug,
+                "{levels} {bx:?} {box_written}: {outcome:?}"
+            );
+        }
+    }
+
+    /// The two mutation-*-box-field-lookahead-strip rows: the spliced bytes
+    /// strip one more pre-v3 cast when written, and spliced again they write
+    /// the same bytes. sigma-state 6.0.6 accepts both spliced forms and
+    /// writes exactly the bytes below (nightly_roundtrip_2026_12_13.tsv).
+    #[test]
+    fn box_field_lookahead_mutants_follow_the_strip_pass() {
+        use ergo_ser::ergo_tree::{write_ergo_tree, ErgoTree};
+        let write = |tree: &ErgoTree| {
+            let mut writer = VlqWriter::new();
+            write_ergo_tree(&mut writer, tree).unwrap();
+            writer.result()
+        };
+        for (name, passes) in [
+            (
+                "mutation-2026-12-13-box-field-lookahead-strip-1",
+                [(845, 841), (843, 841)],
+            ),
+            (
+                "mutation-2026-12-13-box-field-lookahead-strip-2",
+                [(852, 848), (850, 848)],
+            ),
+        ] {
+            let input = corpus_seed("sigma_expr", name);
+            let mut value = read_ergo_tree_gated(&mut activated_reader(&input)).unwrap();
+            let mut written = write(&value);
+            assert!(value.has_pending_upcast_strip(), "{name}");
+            assert!(read_ergo_tree_gated(&mut activated_reader(&written)).is_err());
+            for (index, (spliced_len, written_len)) in passes.into_iter().enumerate() {
+                let spliced = splice_received_boxes(&written, &value.retained_boxes()).unwrap();
+                assert_eq!(spliced.len(), spliced_len, "{name}");
+                let read = read_ergo_tree_gated(&mut activated_reader(&spliced)).unwrap();
+                let rewritten = write(&read);
+                assert_eq!(rewritten.len(), written_len, "{name}");
+                // The first pass strips a cast; the second is the fixed point.
+                assert_eq!(read.has_pending_upcast_strip(), index == 0, "{name}");
+                assert_eq!(rewritten == written, index == 1, "{name}");
+                assert!(read_ergo_tree_gated(&mut activated_reader(&rewritten)).is_err());
+                written = rewritten;
+                value = read;
+            }
+            let v1 = read_ergo_tree_gated(&mut activated_reader(&input)).unwrap();
+            assert!(reads_back_with_received_boxes(
+                &v1,
+                &write(&v1),
+                &read_ergo_tree_gated,
+                &write_ergo_tree
+            ));
+            for surface in ["sigma_expr", "ergo_tree"] {
+                assert_eq!(
+                    (registry(Some(surface))[0].run)(&input),
+                    Outcome::WriteRejected,
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    /// The strip passes of the splice in isolation. A pre-v3 cast chain of
+    /// `n` levels beside a box retained as received bytes that read alone,
+    /// written as `[n - 1, 0xb1]` (`0xb1` is the box's written form, which
+    /// never reads). The spliced bytes `[k, box]` read as a chain of `k`.
+    #[test]
+    fn box_field_lookahead_follows_strip_passes_only_as_modeled() {
+        use ergo_ser::opcode::{Expr, IrNode, Payload};
+        use ergo_ser::sigma_value::SigmaValue;
+        let received = whole_box_bytes();
+        let boxed = SigmaValue::CanonicalBoxBytes {
+            bytes: received.clone(),
+            canonical_bytes: Ok(vec![0xb1]),
+            legacy_bytes: None,
+        };
+        let chain = |version: u8, levels: u8| match levels {
+            0 => strip_cast(&cast_tree(version, 0x7e)),
+            _ => cast_chain(version, 0x7e, levels.into()),
+        };
+        let levels = |tree: &ergo_ser::ergo_tree::ErgoTree| {
+            let mut count = 0u8;
+            let mut expr = &tree.body;
+            while let Expr::Op(IrNode {
+                payload: Payload::NumericCast { input, .. },
+                ..
+            }) = expr
+            {
+                count += 1;
+                expr = input;
+            }
+            count
+        };
+        // (tree version, levels read at which the constant changes, writer
+        // strips casts, expected Bug)
+        for (version, changed_at, strips, expected_bug) in [
+            (0, None, true, false),
+            // A pass reads as another value than the one written before it.
+            (0, Some(1), true, true),
+            // A writer that does not strip the pending cast.
+            (0, None, false, true),
+            // Bytes that change with no pending strip (tree v3).
+            (3, None, true, true),
+        ] {
+            let decode = |reader: &mut VlqReader| {
+                let bytes = reader.get_bytes(reader.remaining())?;
+                match bytes.split_first() {
+                    Some((&count, rest)) if rest == received => {
+                        let mut tree = chain(version, count);
+                        if changed_at == Some(count) {
+                            let mut expr = &mut tree.body;
+                            while let Expr::Op(IrNode {
+                                payload: Payload::NumericCast { input, .. },
+                                ..
+                            }) = expr
+                            {
+                                expr = input;
+                            }
+                            *expr = Expr::Const {
+                                tpe: ergo_ser::sigma_type::SigmaType::SInt,
+                                val: SigmaValue::Int(2),
+                            };
+                        }
+                        Ok((tree, boxed.clone()))
+                    }
+                    _ => Err(ReadError::InvalidData("injected re-decode failure".into())),
+                }
+            };
+            let encode = |writer: &mut VlqWriter, value: &(_, SigmaValue)| {
+                let count = levels(&value.0);
+                writer.put_u8(if strips {
+                    count.saturating_sub(1)
+                } else {
+                    count
+                });
+                writer.put_u8(0xb1);
+                Ok(())
+            };
+            let input = [&[3][..], &received].concat();
+            let outcome = rw_check(&input, decode, encode, |_| false);
+            assert_eq!(
+                matches!(outcome, Outcome::Bug(_)),
+                expected_bug,
+                "version {version}, changed at {changed_at:?}, strips {strips}: {outcome:?}"
+            );
+        }
+    }
+
+    /// `with_written_boxes` compares a box in its written form only while it
+    /// runs, also when the closure panics.
+    #[test]
+    fn written_boxes_mode_is_scoped() {
+        use ergo_ser::sigma_value::SigmaValue;
+        let value = SigmaValue::CanonicalBoxBytes {
+            bytes: vec![1],
+            canonical_bytes: Ok(vec![2]),
+            legacy_bytes: None,
+        };
+        assert!(value.parity_normalized(false) != value.parity_normalized(true));
+        assert!(
+            parity::with_written_boxes(|| value.parity_normalized(false))
+                == value.parity_normalized(true)
+        );
+        assert!(
+            std::panic::catch_unwind(|| parity::with_written_boxes(|| panic!("inside"))).is_err()
+        );
+        assert!(value.parity_normalized(false) != value.parity_normalized(true));
     }
 }

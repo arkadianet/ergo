@@ -196,6 +196,27 @@ impl<T: ParityNormalize> ParityNormalize for Vec<T> {
     }
 }
 
+thread_local! {
+    /// Set while [`with_written_boxes`] runs.
+    static WRITTEN_BOXES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with every retained box that has a written form compared in that
+/// form, also when `after_write` is false. For a value read from written
+/// bytes into which each box's received bytes were put back: it then compares
+/// as the written value it was read from, with every other write effect
+/// (such as a stripped cast) still taken as read.
+pub(super) fn with_written_boxes<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            WRITTEN_BOXES.with(|flag| flag.set(self.0));
+        }
+    }
+    let _reset = Reset(WRITTEN_BOXES.with(|flag| flag.replace(true)));
+    f()
+}
+
 fn normalize_value(value: &mut SigmaValue, version: u8, after_write: bool) {
     match value {
         SigmaValue::Header(_, id) => *id = [0; 32],
@@ -212,7 +233,7 @@ fn normalize_value(value: &mut SigmaValue, version: u8, after_write: bool) {
             } else {
                 canonical_bytes
             };
-            let received = if after_write {
+            let received = if after_write || WRITTEN_BOXES.with(std::cell::Cell::get) {
                 canonical.as_ref().unwrap_or(bytes)
             } else {
                 bytes
@@ -930,8 +951,12 @@ view!(
         v.value,
         v.ergo_tree().parity_normalized(after_write),
         // Compare the first writer's cache with the second reader's retained
-        // bytes. Its new canonical cache may strip the NEXT cast level.
-        if after_write {
+        // bytes. Its new canonical cache may strip the NEXT cast level. A
+        // read whose boxes were put back as received holds those bytes in its
+        // tree bytes; under `with_written_boxes` compare its own cache
+        // instead, which writes them in their written form (and differs while
+        // a cast is still pending).
+        if after_write || WRITTEN_BOXES.with(std::cell::Cell::get) {
             v.serialized_ergo_tree_bytes()
         } else {
             v.ergo_tree_bytes()
