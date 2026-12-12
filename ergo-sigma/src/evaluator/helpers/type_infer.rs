@@ -171,7 +171,10 @@ pub(crate) fn infer_op_type(
         (
             0xDB | 0xDC,
             Payload::MethodCall {
-                type_id, method_id, ..
+                type_id,
+                method_id,
+                type_args,
+                ..
             },
         ) => {
             match (*type_id, *method_id) {
@@ -199,6 +202,13 @@ pub(crate) fn infer_op_type(
                 (104, 9) => Some(SigmaType::SInt),
                 // SHeader.timestamp (104, 7) → Long
                 (104, 7) => Some(SigmaType::SLong),
+                // SGlobal.none[T] (106, 10) → Option[T]. A PropertyCall that
+                // still carries its explicit `[T]` on the wire; inferring it
+                // lets the argument-aware `SGlobal.some[T]` gate resolve τ
+                // against `none[Int]`'s static type (blessed vector #9).
+                (106, 10) => type_args
+                    .first()
+                    .map(|t| SigmaType::SOption(Box::new(t.clone()))),
                 _ => None,
             }
         }

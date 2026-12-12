@@ -240,6 +240,243 @@ fn methodcall_global_some_wraps_value_at_v6() {
     );
 }
 
+/// Regression for the `check_rtype` type-argument gate: `SGlobal.some`
+/// (106, 9) must NOT resolve its type arguments to an RType. Its value
+/// layer is type-erased (`Value::Opt`), so the reference evaluates
+/// `some[Q](1)` with a type-variable `[Q]` to `Option(Int 1)` instead of
+/// throwing "Don't know how to convert SType to RType". Gating `some`
+/// made every type-var `[T]` fail — the blessed
+/// `MethodCall.type_var_in_explicit_arg` vectors (#6-#10, #31) are red
+/// against a gated node.
+#[test]
+fn methodcall_global_some_accepts_type_var_type_args() {
+    let mut cx = ReductionContext::minimal(0, 0);
+    cx.activated_script_version = 3;
+    for name in ["Q", "T"] {
+        let expr = Expr::Op(IrNode {
+            opcode: 0xDC,
+            payload: Payload::MethodCall {
+                type_id: 106,
+                method_id: 9,
+                obj: Box::new(op(0xDD, Payload::Zero)),
+                args: vec![Expr::Const {
+                    tpe: SigmaType::SInt,
+                    val: SigmaValue::Int(1),
+                }],
+                type_args: vec![SigmaType::STypeVar(name.into())],
+            },
+        });
+        assert_eq!(
+            eval_to_value(&expr, &cx, &[]).unwrap(),
+            Value::Opt(Some(Box::new(Value::Int(1)))),
+            "some[{name}](1) must evaluate with a type-var type arg",
+        );
+    }
+}
+
+/// The six blessed `MethodCall.type_var_in_explicit_arg` entries that a
+/// gated `some` turned red, evaluated end-to-end from their real wire
+/// trees (deserialization + evaluation), so the regression is pinned at
+/// the exact bytes the conformance suite feeds the node:
+///   #6  some[Q](1)            -> Option(Int 1)
+///   #7  some[T](1)            -> Option(Int 1)
+///   #8  serialize(some[Q](1)) -> Coll[Byte] [1, 2]
+///   #9  some[Option[Q]](none) -> Option(Option(None))
+///   #10 some[Coll[Q]](Coll[Int]()) -> Option(Coll[Int]())
+///   #31 some[Coll[T]](Coll[Int]()) -> Option(Coll[Int]())
+#[test]
+fn blessed_type_var_some_trees_evaluate() {
+    use ergo_primitives::reader::VlqReader;
+    use ergo_ser::ergo_tree::read_ergo_tree;
+
+    let mut cx = ReductionContext::minimal(0, 0);
+    cx.activated_script_version = 3;
+
+    let eval_tree = |tree_hex: &str| {
+        let mut bytes = hex::decode(tree_hex).unwrap();
+        // The eval entries' trees carry the size flag, and a size-delimited
+        // tree with a non-SigmaProp root is soft-fork-wrapped by
+        // `CheckDeserializedScriptIsSigmaProp` (rule 1001) — correct
+        // consensus behavior, but it would hide the eval path. The
+        // conformance adapter feeds eval trees size-stripped (its
+        // `lenient_tree_bytes`); mirror that so the root parses.
+        if bytes[0] & 0x08 != 0 {
+            bytes[0] &= !0x08;
+            let mut end = 1;
+            while end < bytes.len() && bytes[end] & 0x80 != 0 {
+                end += 1;
+            }
+            end += 1; // skip the size VLQ byte(s)
+            let mut out = Vec::with_capacity(bytes.len() - end + 1);
+            out.push(bytes[0]); // keep the (stripped) header byte
+            out.extend_from_slice(&bytes[end..]);
+            bytes = out;
+        }
+        let tree = read_ergo_tree(&mut VlqReader::new(&bytes)).unwrap();
+        eval_to_value(&tree.body, &cx, &tree.constants).unwrap()
+    };
+
+    // #6, #7 — some[Q](1) / some[T](1).
+    for tree_hex in ["0b0adc6a09dd010402670151", "0b0adc6a09dd010402670154"] {
+        assert_eq!(
+            eval_tree(tree_hex),
+            Value::Opt(Some(Box::new(Value::Int(1)))),
+            "tree {tree_hex}",
+        );
+    }
+
+    // #8 — serialize(some[Q](1)) -> Coll[Byte] [1, 2].
+    assert_eq!(
+        eval_tree("0b0fdc6a03dd01dc6a09dd010402670151"),
+        Value::CollBytes(PrimColl::new(vec![1, 2])),
+        "serialize(some[Q](1))",
+    );
+
+    // #9 — some[Option[Q]](none) -> Option(Option(None)).
+    assert_eq!(
+        eval_tree("0b0edc6a09dd01db6a0add0424670151"),
+        Value::Opt(Some(Box::new(Value::Opt(None)))),
+        "some[Option[Q]](none)",
+    );
+
+    // #10, #31 — some[Coll[Q/T]](Coll[Int]()) -> Option(Coll[Int]()).
+    for tree_hex in ["0b0bdc6a09dd0110000c670151", "0b0bdc6a09dd0110000c670154"] {
+        assert_eq!(
+            eval_tree(tree_hex),
+            Value::Opt(Some(Box::new(Value::CollInt(PrimColl::new(vec![]))))),
+            "tree {tree_hex}",
+        );
+    }
+}
+
+/// Reject-side regression for the argument-aware `some` gate. The blessed
+/// vectors whose wire `[T]` cannot be resolved against the argument's STATIC
+/// type must fail with "Don't know how to convert SType to RType". A
+/// value-based (or ungated) `some` would wrongly accept them; the gate
+/// unifies the wire type argument against the argument's static type and
+/// requires the resolved result to be RType-convertible. Pinned at the exact
+/// blessed wire trees (the reject side of the same files the accept-side test
+/// above pins):
+///   #11  some[Q](OptionGet(optMapR)) -> argument's static type is itself a
+///        type variable, so Q stays unresolved -> reject
+///   #48  some[Coll[T]](1)            -> Coll[T] cannot unify with Int -> reject
+///   #141 some[f2](1)                 -> function-type argument, unresolved -> reject
+#[test]
+fn blessed_reject_some_trees_error() {
+    use ergo_primitives::reader::VlqReader;
+    use ergo_ser::ergo_tree::read_ergo_tree;
+
+    let mut cx = ReductionContext::minimal(0, 0);
+    cx.activated_script_version = 3;
+
+    let eval_tree = |tree_hex: &str| {
+        let mut bytes = hex::decode(tree_hex).unwrap();
+        // Eval entries carry the size flag; the conformance adapter feeds eval
+        // trees size-stripped (`lenient_tree_bytes`); mirror that so the root
+        // parses.
+        if bytes[0] & 0x08 != 0 {
+            bytes[0] &= !0x08;
+            let mut end = 1;
+            while end < bytes.len() && bytes[end] & 0x80 != 0 {
+                end += 1;
+            }
+            end += 1;
+            let mut out = Vec::with_capacity(bytes.len() - end + 1);
+            out.push(bytes[0]);
+            out.extend_from_slice(&bytes[end..]);
+            bytes = out;
+        }
+        let tree = read_ergo_tree(&mut VlqReader::new(&bytes)).unwrap();
+        eval_to_value(&tree.body, &cx, &tree.constants)
+    };
+
+    for (name, tree_hex) in [
+        (
+            "#11 some[Q](OptionGet(optMapR))",
+            "0b20dc6a09dd01e4dc24079501000402dc6a09dd0104020401d90101040402670151",
+        ),
+        ("#48 some[Coll[T]](1)", "0b0ce6dc6a09dd0104020c670154"),
+        ("#141 some[f2](1)", "0b0ee6dc6a09dd010402700204040400"),
+        // #32: the RECEIVER is `If(false, 1, Global)`, whose static type is its
+        // then-branch's SInt. specializeFor unifies the domain
+        // Array(SGlobal, tT) against receiver+args, so the SInt receiver fails
+        // to unify with SGlobal and tT (Q) is left unresolved -> reject. A
+        // gate that only inspects the argument (SInt, same as the accepted #6)
+        // would wrongly accept.
+        (
+            "#32 If(false,1,Global).some[Q](1)",
+            "0b0fdc6a099501000402dd010402670151",
+        ),
+    ] {
+        let result = eval_tree(tree_hex);
+        assert!(
+            result.is_err(),
+            "{name} must be rejected by the some gate, got {result:?}"
+        );
+    }
+}
+
+/// Unit coverage for the `some` gate's type-unification helpers, pinning the
+/// `sigma.ast.package.unifyTypes` / `applySubst` semantics the JVM runs when it
+/// specializes a `MethodCall` at parse time:
+///   - Q ~ Int binds Q := Int (the non-empty substitution is applied);
+///   - Coll[T] ~ Int fails to unify (the #48 reject side);
+///   - Q ~ R, two different type variables, fails to unify (the #11 reject);
+///   - an unknown argument type (None) leaves the wire type argument as-is.
+#[test]
+fn type_subst_unify_and_resolve_semantics() {
+    use crate::evaluator::helpers::{resolve_some_type_arg, unify_types};
+
+    // Q ~ Int binds, so some[Q](1) resolves to Option(Int).
+    assert!(
+        unify_types(&SigmaType::STypeVar("Q".into()), &SigmaType::SInt).is_some(),
+        "Q ~ Int must unify"
+    );
+    assert_eq!(
+        resolve_some_type_arg(&SigmaType::STypeVar("Q".into()), Some(&SigmaType::SInt)),
+        SigmaType::SInt,
+        "Q must resolve to Int"
+    );
+
+    // Coll[T] ~ Int does NOT unify; Coll[T] stays unresolved so its T fails
+    // the later check_rtype.
+    let coll_t = SigmaType::SColl(Box::new(SigmaType::STypeVar("T".into())));
+    assert!(
+        unify_types(&coll_t, &SigmaType::SInt).is_none(),
+        "Coll[T] ~ Int must not unify"
+    );
+    assert_eq!(
+        resolve_some_type_arg(&coll_t, Some(&SigmaType::SInt)),
+        coll_t,
+        "Coll[T] must stay unresolved when it cannot unify with Int"
+    );
+
+    // Two different type variables do NOT unify.
+    assert!(
+        unify_types(
+            &SigmaType::STypeVar("Q".into()),
+            &SigmaType::STypeVar("R".into())
+        )
+        .is_none(),
+        "Q ~ R (different type variables) must not unify"
+    );
+    assert_eq!(
+        resolve_some_type_arg(
+            &SigmaType::STypeVar("Q".into()),
+            Some(&SigmaType::STypeVar("R".into()))
+        ),
+        SigmaType::STypeVar("Q".into()),
+        "Q must stay unresolved against a different type variable"
+    );
+
+    // An unknown argument type leaves the wire type argument untouched.
+    assert_eq!(
+        resolve_some_type_arg(&SigmaType::STypeVar("Q".into()), None),
+        SigmaType::STypeVar("Q".into()),
+        "unknown argument type must leave the type argument as-is"
+    );
+}
+
 /// EIP-50 v6 `SGlobal.none[T]` (PropertyCall 106, 10) yields an empty
 /// Option at activatedScriptVersion >= 3.
 #[test]
