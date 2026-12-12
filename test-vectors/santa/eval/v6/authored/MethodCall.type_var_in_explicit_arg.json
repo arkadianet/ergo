@@ -1,0 +1,724 @@
+{
+  "schema" : "santa-eval/v2",
+  "op" : "MethodCall.type_var_in_explicit_arg",
+  "blessed_by" : "jvm:sigma-state-6.0.7",
+  "source" : "santa:authored-methodcall-type-var-explicit-arg",
+  "entries" : [
+    {
+      "name" : "global_none_Q_isDefined-errored#0",
+      "script" : "[N1] sigmaProp(!Global.none[Q].isDefined): explicit type arg STypeVar(Q) fails in extraDescriptors / stypeToRType at eval. SEPARATING.",
+      "tree_bytes_hex" : "0b0ad1efe6db6a0add670151",
+      "input" : {
+        "kind" : "Int",
+        "value" : 0
+      },
+      "version" : {
+        "activated" : 3,
+        "ergoTree" : 3
+      },
+      "expected" : {
+        "value" : null,
+        "cost" : null,
+        "error" : "errored"
+      }
+    },
+    {
+      "name" : "global_none_Q-errored#1",
+      "script" : "[N2] Global.none[Q]: bare call fails in extraDescriptors / stypeToRType(Q). SEPARATING.",
+      "tree_bytes_hex" : "0b07db6a0add670151",
+      "input" : {
+        "kind" : "Int",
+        "value" : 0
+      },
+      "version" : {
+        "activated" : 3,
+        "ergoTree" : 3
+      },
+      "expected" : {
+        "value" : null,
+        "cost" : null,
+        "error" : "errored"
+      }
+    },
+    {
+      "name" : "global_none_Option_Q-errored#2",
+      "script" : "[N3] Global.none[Option[Q]]: nested type variable Q inside Option[Q] fails in stypeToRType. SEPARATING.",
+      "tree_bytes_hex" : "0b08db6a0add24670151",
+      "input" : {
+        "kind" : "Int",
+        "value" : 0
+      },
+      "version" : {
+        "activated" : 3,
+        "ergoTree" : 3
+      },
+      "expected" : {
+        "value" : null,
+        "cost" : null,
+        "error" : "errored"
+      }
+    },
+    {
+      "name" : "global_none_T-errored#3",
+      "script" : "[N4] Global.none[T]: self-named type variable T fails in extraDescriptors / stypeToRType(T). SEPARATING.",
+      "tree_bytes_hex" : "0b07db6a0add670154",
+      "input" : {
+        "kind" : "Int",
+        "value" : 0
+      },
+      "version" : {
+        "activated" : 3,
+        "ergoTree" : 3
+      },
+      "expected" : {
+        "value" : null,
+        "cost" : null,
+        "error" : "errored"
+      }
+    },
+    {
+      "name" : "global_none_Q_dead_branch-accept#4",
+      "script" : "[N5] if (true) true else Global.none[Q].isDefined: parses cleanly and returns true without calling extraDescriptors. CONTROL: proves refusal is at eval, not parse.",
+      "tree_bytes_hex" : "0b0d9501010101e6db6a0add670151",
+      "input" : {
+        "kind" : "Int",
+        "value" : 0
+      },
+      "version" : {
+        "activated" : 3,
+        "ergoTree" : 3
+      },
+      "expected" : {
+        "value" : {
+          "kind" : "Boolean",
+          "value" : true
+        },
+        "cost" : 20,
+        "error" : null
+      }
+    },
+    {
+      "name" : "global_none_Int_control-accept#5",
+      "script" : "[N6] Global.none[Int]: concrete type argument returns None. CONTROL.",
+      "tree_bytes_hex" : "0b05db6a0add04",
+      "input" : {
+        "kind" : "Int",
+        "value" : 0
+      },
+      "version" : {
+        "activated" : 3,
+        "ergoTree" : 3
+      },
+      "expected" : {
+        "value" : {
+          "kind" : "Option",
+          "value" : null
+        },
+        "cost" : 14,
+        "error" : null
+      }
+    },
+    {
+      "name" : "global_some_Q_int_arg-accept#6",
+      "script" : "[S1] Global.some[Q](1): MethodCallSerializer applies T -> Q then specializeFor unifies Q := SInt from IntConstant(1), so mtype.tRange is Option[SInt] and extraDescriptors succeeds (Some(1) @19). SEPARATING: catches evaluators that run stypeToRType on raw explicitTypeArgs[T] instead of specialized mtype.",
+      "tree_bytes_hex" : "0b0adc6a09dd010402670151",
+      "input" : {
+        "kind" : "Int",
+        "value" : 0
+      },
+      "version" : {
+        "activated" : 3,
+        "ergoTree" : 3
+      },
+      "expected" : {
+        "value" : {
+          "kind" : "Option",
+          "value" : {
+            "kind" : "Int",
+            "value" : 1
+          }
+        },
+        "cost" : 19,
+        "error" : null
+      }
+    },
+    {
+      "name" : "global_some_T_int_arg-accept#7",
+      "script" : "[S2] Global.some[T](1): T -> T then specializeFor unifies T := SInt from IntConstant(1) -> ACCEPTS (Some(1) @19). SEPARATING.",
+      "tree_bytes_hex" : "0b0adc6a09dd010402670154",
+      "input" : {
+        "kind" : "Int",
+        "value" : 0
+      },
+      "version" : {
+        "activated" : 3,
+        "ergoTree" : 3
+      },
+      "expected" : {
+        "value" : {
+          "kind" : "Option",
+          "value" : {
+            "kind" : "Int",
+            "value" : 1
+          }
+        },
+        "cost" : 19,
+        "error" : null
+      }
+    },
+    {
+      "name" : "serialize_global_some_Q_int_arg-accept#8",
+      "script" : "[S3] Global.serialize(Global.some[Q](1)): mc.tpe is Option[SInt], so serialization succeeds with Coll(1, 2) @42. SEPARATING.",
+      "tree_bytes_hex" : "0b0fdc6a03dd01dc6a09dd010402670151",
+      "input" : {
+        "kind" : "Int",
+        "value" : 0
+      },
+      "version" : {
+        "activated" : 3,
+        "ergoTree" : 3
+      },
+      "expected" : {
+        "value" : {
+          "kind" : "Coll",
+          "elem" : {
+            "tag" : "SByte"
+          },
+          "items" : [
+            {
+              "kind" : "Byte",
+              "value" : 1
+            },
+            {
+              "kind" : "Byte",
+              "value" : 2
+            }
+          ]
+        },
+        "cost" : 42,
+        "error" : null
+      }
+    },
+    {
+      "name" : "global_some_Option_Q_none_int-accept#9",
+      "script" : "[S4] Global.some[Option[Q]](Global.none[Int]): specializeFor unifies Option[Q] with Option[SInt] -> Q := SInt, so mtype.tRange is Option[Option[SInt]] -> ACCEPTS. SEPARATING.",
+      "tree_bytes_hex" : "0b0edc6a09dd01db6a0add0424670151",
+      "input" : {
+        "kind" : "Int",
+        "value" : 0
+      },
+      "version" : {
+        "activated" : 3,
+        "ergoTree" : 3
+      },
+      "expected" : {
+        "value" : {
+          "kind" : "Option",
+          "value" : {
+            "kind" : "Option",
+            "value" : null
+          }
+        },
+        "cost" : 28,
+        "error" : null
+      }
+    },
+    {
+      "name" : "global_some_Coll_Q_coll_int-accept#10",
+      "script" : "[S5] Global.some[Coll[Q]](Coll[Int]()): specializeFor unifies Coll[Q] with Coll[SInt] -> Q := SInt -> ACCEPTS. SEPARATING.",
+      "tree_bytes_hex" : "0b0bdc6a09dd0110000c670151",
+      "input" : {
+        "kind" : "Int",
+        "value" : 0
+      },
+      "version" : {
+        "activated" : 3,
+        "ergoTree" : 3
+      },
+      "expected" : {
+        "value" : {
+          "kind" : "Option",
+          "value" : {
+            "kind" : "Coll",
+            "elem" : {
+              "tag" : "SInt"
+            },
+            "items" : [
+            ]
+          }
+        },
+        "cost" : 19,
+        "error" : null
+      }
+    },
+    {
+      "name" : "global_some_Q_unspecialized_arg-errored#11",
+      "script" : "[S6] Global.some[Q](OptionGet(optMapR)): arg static type is STypeVar(R), so Q does not unify to a concrete type and extraDescriptors rejects (stypeToRType refuses Q). SEPARATING.",
+      "tree_bytes_hex" : "0b20dc6a09dd01e4dc24079501000402dc6a09dd0104020401d90101040402670151",
+      "input" : {
+        "kind" : "Int",
+        "value" : 0
+      },
+      "version" : {
+        "activated" : 3,
+        "ergoTree" : 3
+      },
+      "expected" : {
+        "value" : null,
+        "cost" : null,
+        "error" : "errored"
+      }
+    },
+    {
+      "name" : "global_some_Int_unspecialized_arg-accept#12",
+      "script" : "[S7] Global.some[Int](OptionGet(optMapR)): explicit T -> SInt makes mtype concrete before arg unification -> ACCEPTS (Some(1) @102). CONTROL.",
+      "tree_bytes_hex" : "0b1edc6a09dd01e4dc24079501000402dc6a09dd0104020401d9010104040204",
+      "input" : {
+        "kind" : "Int",
+        "value" : 0
+      },
+      "version" : {
+        "activated" : 3,
+        "ergoTree" : 3
+      },
+      "expected" : {
+        "value" : {
+          "kind" : "Option",
+          "value" : {
+            "kind" : "Int",
+            "value" : 1
+          }
+        },
+        "cost" : 102,
+        "error" : null
+      }
+    },
+    {
+      "name" : "global_some_Int_control-accept#13",
+      "script" : "[S8] Global.some[Int](1): concrete baseline returning Some(1) @19. CONTROL.",
+      "tree_bytes_hex" : "0b08dc6a09dd01040204",
+      "input" : {
+        "kind" : "Int",
+        "value" : 0
+      },
+      "version" : {
+        "activated" : 3,
+        "ergoTree" : 3
+      },
+      "expected" : {
+        "value" : {
+          "kind" : "Option",
+          "value" : {
+            "kind" : "Int",
+            "value" : 1
+          }
+        },
+        "cost" : 19,
+        "error" : null
+      }
+    },
+    {
+      "name" : "global_deserializeTo_Option_Q-errored#14",
+      "script" : "[D1] sigmaProp(!Global.deserializeTo[Option[Q]](Coll(0.toByte)).isDefined): fails in deserializeTo_eval stypeToRType(mc.tpe). SEPARATING.",
+      "tree_bytes_hex" : "0b0fd1efe6dc6a04dd010e010024670151",
+      "input" : {
+        "kind" : "Int",
+        "value" : 0
+      },
+      "version" : {
+        "activated" : 3,
+        "ergoTree" : 3
+      },
+      "expected" : {
+        "value" : null,
+        "cost" : null,
+        "error" : "errored"
+      }
+    },
+    {
+      "name" : "global_deserializeTo_Q-errored#15",
+      "script" : "[D2] Global.deserializeTo[Q](Coll(1.toByte)): bare STypeVar(Q) fails in stypeToRType. SEPARATING.",
+      "tree_bytes_hex" : "0b0bdc6a04dd010e0101670151",
+      "input" : {
+        "kind" : "Int",
+        "value" : 0
+      },
+      "version" : {
+        "activated" : 3,
+        "ergoTree" : 3
+      },
+      "expected" : {
+        "value" : null,
+        "cost" : null,
+        "error" : "errored"
+      }
+    },
+    {
+      "name" : "global_deserializeTo_T-errored#16",
+      "script" : "[D3] Global.deserializeTo[T](Coll(1.toByte)): self-named T leaves mc.tpe = T and fails in stypeToRType. SEPARATING.",
+      "tree_bytes_hex" : "0b0bdc6a04dd010e0101670154",
+      "input" : {
+        "kind" : "Int",
+        "value" : 0
+      },
+      "version" : {
+        "activated" : 3,
+        "ergoTree" : 3
+      },
+      "expected" : {
+        "value" : null,
+        "cost" : null,
+        "error" : "errored"
+      }
+    },
+    {
+      "name" : "global_deserializeTo_Coll_T-errored#17",
+      "script" : "[D4] Global.deserializeTo[Coll[T]](Coll(0.toByte)): double explicit substitution yields Coll[Coll[T]] and fails in stypeToRType. SEPARATING.",
+      "tree_bytes_hex" : "0b0cdc6a04dd010e01000c670154",
+      "input" : {
+        "kind" : "Int",
+        "value" : 0
+      },
+      "version" : {
+        "activated" : 3,
+        "ergoTree" : 3
+      },
+      "expected" : {
+        "value" : null,
+        "cost" : null,
+        "error" : "errored"
+      }
+    },
+    {
+      "name" : "global_deserializeTo_Option_Q_dead_branch-accept#18",
+      "script" : "[D5] if (true) true else Global.deserializeTo[Option[Q]](Coll(0.toByte)).isDefined: parses cleanly and returns true. CONTROL: proves refusal is at eval, not parse.",
+      "tree_bytes_hex" : "0b129501010101e6dc6a04dd010e010024670151",
+      "input" : {
+        "kind" : "Int",
+        "value" : 0
+      },
+      "version" : {
+        "activated" : 3,
+        "ergoTree" : 3
+      },
+      "expected" : {
+        "value" : {
+          "kind" : "Boolean",
+          "value" : true
+        },
+        "cost" : 20,
+        "error" : null
+      }
+    },
+    {
+      "name" : "global_deserializeTo_Int_control-accept#19",
+      "script" : "[D6] Global.deserializeTo[Int](Coll(2.toByte)): concrete baseline returning Int(1). CONTROL.",
+      "tree_bytes_hex" : "0b09dc6a04dd010e010204",
+      "input" : {
+        "kind" : "Int",
+        "value" : 0
+      },
+      "version" : {
+        "activated" : 3,
+        "ergoTree" : 3
+      },
+      "expected" : {
+        "value" : {
+          "kind" : "Int",
+          "value" : 1
+        },
+        "cost" : 146,
+        "error" : null
+      }
+    },
+    {
+      "name" : "global_fromBigEndianBytes_Q-errored#20",
+      "script" : "[F1] Global.fromBigEndianBytes[Q](Coll(1.toByte)): fails in extraDescriptors / stypeToRType(Q). SEPARATING.",
+      "tree_bytes_hex" : "0b0bdc6a05dd010e0101670151",
+      "input" : {
+        "kind" : "Int",
+        "value" : 0
+      },
+      "version" : {
+        "activated" : 3,
+        "ergoTree" : 3
+      },
+      "expected" : {
+        "value" : null,
+        "cost" : null,
+        "error" : "errored"
+      }
+    },
+    {
+      "name" : "global_fromBigEndianBytes_T-errored#21",
+      "script" : "[F2] Global.fromBigEndianBytes[T](Coll(1.toByte)): self-named T fails in stypeToRType(T). SEPARATING.",
+      "tree_bytes_hex" : "0b0bdc6a05dd010e0101670154",
+      "input" : {
+        "kind" : "Int",
+        "value" : 0
+      },
+      "version" : {
+        "activated" : 3,
+        "ergoTree" : 3
+      },
+      "expected" : {
+        "value" : null,
+        "cost" : null,
+        "error" : "errored"
+      }
+    },
+    {
+      "name" : "global_fromBigEndianBytes_Byte_control-accept#22",
+      "script" : "[F3] Global.fromBigEndianBytes[Byte](Coll(1.toByte)): concrete baseline returning Byte(1). CONTROL.",
+      "tree_bytes_hex" : "0b09dc6a05dd010e010102",
+      "input" : {
+        "kind" : "Int",
+        "value" : 0
+      },
+      "version" : {
+        "activated" : 3,
+        "ergoTree" : 3
+      },
+      "expected" : {
+        "value" : {
+          "kind" : "Byte",
+          "value" : 1
+        },
+        "cost" : 24,
+        "error" : null
+      }
+    },
+    {
+      "name" : "box_getReg_Q-errored#23",
+      "script" : "[B1] Box.getReg[Q](4): fails in extraDescriptors / stypeToRType(Q). SEPARATING.",
+      "tree_bytes_hex" : "0b55dc631363c0843d0008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000000000000000000000000000000000000000000000000000000000000000000000010408670151",
+      "input" : {
+        "kind" : "Int",
+        "value" : 0
+      },
+      "version" : {
+        "activated" : 3,
+        "ergoTree" : 3
+      },
+      "expected" : {
+        "value" : null,
+        "cost" : null,
+        "error" : "errored"
+      }
+    },
+    {
+      "name" : "box_getReg_Option_Q-errored#24",
+      "script" : "[B2] Box.getReg[Option[Q]](4): nested Q fails in extraDescriptors / stypeToRType. SEPARATING.",
+      "tree_bytes_hex" : "0b56dc631363c0843d0008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179800000000000000000000000000000000000000000000000000000000000000000000000001040824670151",
+      "input" : {
+        "kind" : "Int",
+        "value" : 0
+      },
+      "version" : {
+        "activated" : 3,
+        "ergoTree" : 3
+      },
+      "expected" : {
+        "value" : null,
+        "cost" : null,
+        "error" : "errored"
+      }
+    },
+    {
+      "name" : "box_getReg_T-errored#25",
+      "script" : "[B3] Box.getReg[T](4): self-named T fails in extraDescriptors / stypeToRType(T). SEPARATING.",
+      "tree_bytes_hex" : "0b55dc631363c0843d0008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000000000000000000000000000000000000000000000000000000000000000000000010408670154",
+      "input" : {
+        "kind" : "Int",
+        "value" : 0
+      },
+      "version" : {
+        "activated" : 3,
+        "ergoTree" : 3
+      },
+      "expected" : {
+        "value" : null,
+        "cost" : null,
+        "error" : "errored"
+      }
+    },
+    {
+      "name" : "box_getReg_Int_control-accept#26",
+      "script" : "[B4] Box.getReg[Int](4): concrete baseline returning None. CONTROL.",
+      "tree_bytes_hex" : "0b53dc631363c0843d0008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179800000000000000000000000000000000000000000000000000000000000000000000000001040804",
+      "input" : {
+        "kind" : "Int",
+        "value" : 0
+      },
+      "version" : {
+        "activated" : 3,
+        "ergoTree" : 3
+      },
+      "expected" : {
+        "value" : {
+          "kind" : "Option",
+          "value" : null
+        },
+        "cost" : 64,
+        "error" : null
+      }
+    },
+    {
+      "name" : "context_getVarFromInput_Q-errored#27",
+      "script" : "[C1] CONTEXT.getVarFromInput[Q](0, 1): fails in extraDescriptors / stypeToRType(Q). SEPARATING.",
+      "tree_bytes_hex" : "0b0cdc650cfe0203000201670151",
+      "input" : {
+        "kind" : "Int",
+        "value" : 0
+      },
+      "version" : {
+        "activated" : 3,
+        "ergoTree" : 3
+      },
+      "expected" : {
+        "value" : null,
+        "cost" : null,
+        "error" : "errored"
+      }
+    },
+    {
+      "name" : "context_getVarFromInput_Option_Q-errored#28",
+      "script" : "[C2] CONTEXT.getVarFromInput[Option[Q]](0, 1): nested Q fails in extraDescriptors / stypeToRType. SEPARATING.",
+      "tree_bytes_hex" : "0b0ddc650cfe020300020124670151",
+      "input" : {
+        "kind" : "Int",
+        "value" : 0
+      },
+      "version" : {
+        "activated" : 3,
+        "ergoTree" : 3
+      },
+      "expected" : {
+        "value" : null,
+        "cost" : null,
+        "error" : "errored"
+      }
+    },
+    {
+      "name" : "context_getVarFromInput_T-errored#29",
+      "script" : "[C3] CONTEXT.getVarFromInput[T](0, 1): self-named T fails in extraDescriptors / stypeToRType(T). SEPARATING.",
+      "tree_bytes_hex" : "0b0cdc650cfe0203000201670154",
+      "input" : {
+        "kind" : "Int",
+        "value" : 0
+      },
+      "version" : {
+        "activated" : 3,
+        "ergoTree" : 3
+      },
+      "expected" : {
+        "value" : null,
+        "cost" : null,
+        "error" : "errored"
+      }
+    },
+    {
+      "name" : "context_getVarFromInput_Int_control-accept#30",
+      "script" : "[C4] CONTEXT.getVarFromInput[Int](0, 1): concrete baseline returning None. CONTROL.",
+      "tree_bytes_hex" : "0b0adc650cfe020300020104",
+      "input" : {
+        "kind" : "Int",
+        "value" : 0
+      },
+      "version" : {
+        "activated" : 3,
+        "ergoTree" : 3
+      },
+      "expected" : {
+        "value" : {
+          "kind" : "Option",
+          "value" : null
+        },
+        "cost" : 25,
+        "error" : null
+      }
+    },
+    {
+      "name" : "global_some_Coll_T_coll_int-accept#31",
+      "script" : "[S9] Global.some[Coll[T]](Coll[Int]()): nested self-named T unifies T := SInt before second explicit substitution, so Option[Coll[SInt]] accepts cleanly. SEPARATING.",
+      "tree_bytes_hex" : "0b0bdc6a09dd0110000c670154",
+      "input" : {
+        "kind" : "Int",
+        "value" : 0
+      },
+      "version" : {
+        "activated" : 3,
+        "ergoTree" : 3
+      },
+      "expected" : {
+        "value" : {
+          "kind" : "Option",
+          "value" : {
+            "kind" : "Coll",
+            "elem" : {
+              "tag" : "SInt"
+            },
+            "items" : [
+            ]
+          }
+        },
+        "cost" : 19,
+        "error" : null
+      }
+    },
+    {
+      "name" : "if_non_global_recv_some_Q-errored#32",
+      "script" : "[S10] If(false, 1, Global).some[Q](1): receiver static type SInt mismatches SGlobal so specializeFor leaves Q unresolved and extraDescriptors rejects. SEPARATING.",
+      "tree_bytes_hex" : "0b0fdc6a099501000402dd010402670151",
+      "input" : {
+        "kind" : "Int",
+        "value" : 0
+      },
+      "version" : {
+        "activated" : 3,
+        "ergoTree" : 3
+      },
+      "expected" : {
+        "value" : null,
+        "cost" : null,
+        "error" : "errored"
+      }
+    },
+    {
+      "name" : "global_fromBigEndianBytes_poly_sfunc_T-errored#33",
+      "script" : "[F4] Global.fromBigEndianBytes[SFunc([Int], Int, [T])](Coll(1.toByte)): specMethod.stype.tRange keeps tpeParams = [T] before second substitution, so extraDescriptors fails stypeToRType before arg eval. REGRESSION PIN (coarse errored grading does not separate substitution orders here).",
+      "tree_bytes_hex" : "0b10dc6a05dd010e01017001040401670154",
+      "input" : {
+        "kind" : "Int",
+        "value" : 0
+      },
+      "version" : {
+        "activated" : 3,
+        "ergoTree" : 3
+      },
+      "expected" : {
+        "value" : null,
+        "cost" : null,
+        "error" : "errored"
+      }
+    },
+    {
+      "name" : "global_deserializeTo_poly_sfunc_T-errored#34",
+      "script" : "[D7] Global.deserializeTo[SFunc([Int], Int, [T])](Coll(0.toByte)): mc.tpe applies explicit substitution a second time, stripping T from root SFunc.tpeParams so stypeToRType passes and DataSerializer rejects. REGRESSION PIN (coarse errored grading does not separate substitution orders here).",
+      "tree_bytes_hex" : "0b10dc6a04dd010e01007001040401670154",
+      "input" : {
+        "kind" : "Int",
+        "value" : 0
+      },
+      "version" : {
+        "activated" : 3,
+        "ergoTree" : 3
+      },
+      "expected" : {
+        "value" : null,
+        "cost" : null,
+        "error" : "errored"
+      }
+    }
+  ]
+}

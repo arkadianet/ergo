@@ -37,6 +37,24 @@ use std::path::{Path, PathBuf};
 // Independently confirmed JVM/node differences. A fix must remove its entry.
 const KNOWN_DIVERGENCES: &[(&str, &str)] = &[];
 
+// SANTA re-serializes these size-flagged trees, whose root is not a
+// SigmaProp, from structure: its blesser reads them with sigma-state's
+// `deserializeErgoTree(checkType = false)`. Our JVM oracle and the node's
+// `read_ergo_tree` apply the root type check (rule 1001) and keep the tree
+// unparsed, so both echo the input. The JVM verdict is graded against that
+// production read; SANTA's expectation against a structural read of the tree
+// with its size field removed and restored on write, as vixen reads it.
+const STRUCTURAL_ROOT_READ: &[(&str, &str)] = &[
+    (
+        "v6/authored/ErgoTree.sheader_v1_pow_distance.json",
+        "v1_d_zero_len1_noncanon-accept#1",
+    ),
+    (
+        "v6/authored/ErgoTree.sheader_v1_pow_distance.json",
+        "v1_d_max_2p255_minus_1_lead0-accept#4",
+    ),
+];
+
 // SANTA still blesses these with 6.0.6. 6.0.7 unconditionally rejects their
 // excessive type recursion with DeserializeCallDepthExceeded. This list must
 // shrink if upstream SANTA ever adopts the current JVM expectations.
@@ -173,6 +191,24 @@ fn node_round_trip(kind: &str, bytes: &[u8], activated: u8) -> Result<Vec<u8>, S
     Ok(w.result())
 }
 
+/// Read a size-flagged tree structurally: drop its size field so the root type
+/// check does not keep it unparsed, then write it back with the size field.
+fn structural_tree_round_trip(bytes: &[u8], activated: u8) -> Result<Vec<u8>, String> {
+    let mut size = VlqReader::new(&bytes[1..]);
+    size.get_u32_exact().map_err(|e| format!("{e:?}"))?;
+    let mut sizeless = vec![bytes[0] & !0x08];
+    sizeless.extend_from_slice(&bytes[bytes.len() - size.remaining()..]);
+    let mut r = VlqReader::new(&sizeless).with_activated_script_version(activated);
+    let mut tree = read_ergo_tree(&mut r).map_err(|e| format!("{e:?}"))?;
+    if !r.is_empty() {
+        return Err(format!("{} trailing bytes", r.remaining()));
+    }
+    tree.has_size = true;
+    let mut w = VlqWriter::new();
+    write_ergo_tree(&mut w, &tree).map_err(|e| format!("{e:?}"))?;
+    Ok(w.result())
+}
+
 // ----- oracle parity -----
 
 #[test]
@@ -186,6 +222,7 @@ fn santa_wire_vectors_match_santa_the_jvm_and_the_node() {
     let mut graded = 0;
     let mut seen = BTreeSet::new();
     let mut superseded_seen = BTreeSet::new();
+    let mut structural_seen = BTreeSet::new();
     assert_eq!(
         SUPERSEDED_BY_607
             .iter()
@@ -235,6 +272,30 @@ fn santa_wire_vectors_match_santa_the_jvm_and_the_node() {
             };
             let key = (relative.as_str(), entry.name.as_str());
             let superseded = SUPERSEDED_BY_607.contains(&key);
+            if STRUCTURAL_ROOT_READ.contains(&key) {
+                structural_seen.insert((relative.clone(), entry.name.clone()));
+                let bytes = hex::decode(&entry.bytes_hex).unwrap();
+                let production =
+                    node_round_trip(&entry.kind, &bytes, entry.version.activated).map(hex::encode);
+                if jvm.get(&entry.name) != Some(&Verdict::Accept(entry.bytes_hex.clone()))
+                    || production.as_deref() != Ok(entry.bytes_hex.as_str())
+                {
+                    failures.push(format!(
+                        "{id}: JVM and node no longer keep the tree unparsed; \
+                         remove it from STRUCTURAL_ROOT_READ"
+                    ));
+                }
+                let structural = structural_tree_round_trip(&bytes, entry.version.activated)
+                    .map(|out| Verdict::Accept(hex::encode(out)))
+                    .unwrap_or(Verdict::Reject);
+                if structural != santa {
+                    failures.push(format!(
+                        "{id}: SANTA expects {santa:?}, structural read gives {structural:?}"
+                    ));
+                }
+                graded += 1;
+                continue;
+            }
             match jvm.get(&entry.name) {
                 Some(v) if superseded => {
                     superseded_seen.insert((relative.clone(), entry.name.clone()));
@@ -294,6 +355,11 @@ fn santa_wire_vectors_match_santa_the_jvm_and_the_node() {
         seen.len(),
         KNOWN_DIVERGENCES.len(),
         "stale known divergence: missing file/entry"
+    );
+    assert_eq!(
+        structural_seen.len(),
+        STRUCTURAL_ROOT_READ.len(),
+        "stale structural root read: missing file/entry"
     );
 }
 
