@@ -480,7 +480,7 @@ fn default_mode() -> String {
 /// in practice given random IVs make ciphertexts statistically
 /// unique).
 pub fn uuid_from_ciphertext(cipher_text: &[u8]) -> uuid::Uuid {
-    // md5 v0.7 exposes `md5::compute(&[u8]) -> md5::Digest` where
+    // `md5::compute(&[u8]) -> md5::Digest`, where
     // `Digest` derefs to `[u8; 16]`.
     let mut bytes: [u8; 16] = *md5::compute(cipher_text);
     // Java UUID.nameUUIDFromBytes post-processing:
