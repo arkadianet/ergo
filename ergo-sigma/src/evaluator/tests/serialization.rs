@@ -629,6 +629,476 @@ fn serialize_put_cost_box_with_concrete_collection_register() {
     assert_eq!(ser_box_cost(b), 49 + 13);
 }
 
+// ── SGlobal.serialize of register nodes other than constants ──
+// sigma-state writes a box register with `w.putValue(v)`: a tuple or
+// collection item that is not a constant is written back as the node read,
+// and every `SigmaByteWriter` put is charged. The node costs the expression
+// its writer emits, in write order. Totals as in the JVM rows of
+// test-vectors/scala/sigma/global_serialize_register_children.tsv.
+
+fn reg_child_charges(expr: &Expr, version: u8) -> Result<Vec<u64>, EvalError> {
+    crate::evaluator::opcodes::method_call::expr_put_charges(expr, version)
+}
+
+fn reg_child_cost(expr: &Expr) -> u64 {
+    reg_child_cost_at(expr, 3)
+}
+
+fn reg_child_cost_at(expr: &Expr, version: u8) -> u64 {
+    reg_child_charges(expr, version).unwrap().iter().sum()
+}
+
+fn reg_child_height() -> Expr {
+    op(0xA3, Payload::Zero)
+}
+
+fn reg_child_type_var(name: &str) -> SigmaType {
+    SigmaType::STypeVar(name.into())
+}
+
+/// `(1: tpe) => body`
+fn reg_child_func(tpe: SigmaType, body: Expr) -> Expr {
+    op(
+        0xD9,
+        Payload::FuncValue {
+            args: vec![(1, Some(tpe))],
+            body: Box::new(body),
+        },
+    )
+}
+
+fn reg_child_valuse() -> Expr {
+    op(0x72, Payload::ValUse { id: 1 })
+}
+
+fn reg_child_bool_cc(items: Vec<Expr>) -> Expr {
+    op(
+        0x83,
+        Payload::ConcreteCollection {
+            elem_type: SigmaType::SBoolean,
+            items,
+        },
+    )
+}
+
+#[test]
+fn register_child_put_costs_follow_each_serializer() {
+    let height = reg_child_height;
+    let placeholder = || op(0x73, Payload::ConstPlaceholder { index: 0 });
+    let int_func = || reg_child_func(SigmaType::SInt, reg_child_valuse());
+    let cases: Vec<(&str, Expr, u64)> = vec![
+        ("placeholder: putUInt(id, indexArg) 3", placeholder(), 4),
+        ("Height: the opcode alone", height(), 1),
+        ("GroupGenerator", op(0x82, Payload::Zero), 1),
+        (
+            "Upcast(Height, Long): kept from v3",
+            op(
+                0x7E,
+                Payload::NumericCast {
+                    input: Box::new(height()),
+                    tpe: SigmaType::SLong,
+                },
+            ),
+            3,
+        ),
+        (
+            "Plus(Height, 1)",
+            op(
+                0x9A,
+                Payload::Two(Box::new(height()), Box::new(const_int(1))),
+            ),
+            6,
+        ),
+        (
+            "(1: Int) => ValUse(1): the ValUse id is free",
+            int_func(),
+            9,
+        ),
+        (
+            "(1: T) => Height: a type variable costs 6",
+            reg_child_func(reg_child_type_var("T"), height()),
+            14,
+        ),
+        (
+            "FunDef(1, [T], Height)",
+            op(
+                0xD7,
+                Payload::FunDef {
+                    id: 1,
+                    tpe: None,
+                    tpe_args: vec![reg_child_type_var("T")],
+                    rhs: Box::new(height()),
+                },
+            ),
+            9,
+        ),
+        (
+            "{ val 1 = Height; ValUse(1) }: the ValDef id is free",
+            op(
+                0xD8,
+                Payload::BlockValue {
+                    items: vec![op(
+                        0xD6,
+                        Payload::ValDef {
+                            id: 1,
+                            tpe: None,
+                            rhs: Box::new(height()),
+                        },
+                    )],
+                    result: Box::new(reg_child_valuse()),
+                },
+            ),
+            7,
+        ),
+        (
+            "EQ(true, true): put(0x85), putBits(2)",
+            op(
+                0x93,
+                Payload::Two(Box::new(const_bool(true)), Box::new(const_bool(true))),
+            ),
+            7,
+        ),
+        (
+            "SELF.tokens",
+            op(
+                0xDB,
+                Payload::MethodCall {
+                    type_id: 99,
+                    method_id: 8,
+                    obj: Box::new(op(0xA7, Payload::Zero)),
+                    args: vec![],
+                    type_args: vec![],
+                },
+            ),
+            4,
+        ),
+        (
+            "SelectField(Tuple(Height, Height), 1)",
+            op(
+                0x8C,
+                Payload::SelectField {
+                    input: Box::new(op(
+                        0x86,
+                        Payload::Tuple {
+                            items: vec![height(), height()],
+                        },
+                    )),
+                    field_idx: 1,
+                },
+            ),
+            6,
+        ),
+        (
+            "ByIndex(Coll[Int](Height), 0, 0): option tag 1",
+            op(
+                0xB2,
+                Payload::ByIndex {
+                    input: Box::new(op(
+                        0x83,
+                        Payload::ConcreteCollection {
+                            elem_type: SigmaType::SInt,
+                            items: vec![height()],
+                        },
+                    )),
+                    index: Box::new(const_int(0)),
+                    default: Some(Box::new(const_int(0))),
+                },
+            ),
+            16,
+        ),
+        (
+            "Global.serialize(0): putValues count 3",
+            op(
+                0xDC,
+                Payload::MethodCall {
+                    type_id: 106,
+                    method_id: 3,
+                    obj: Box::new(op(0xDD, Payload::Zero)),
+                    args: vec![const_int(0)],
+                    type_args: vec![],
+                },
+            ),
+            11,
+        ),
+        (
+            "If(true, Height, Height)",
+            op(
+                0x95,
+                Payload::Three(
+                    Box::new(const_bool(true)),
+                    Box::new(height()),
+                    Box::new(height()),
+                ),
+            ),
+            5,
+        ),
+        (
+            "Apply((1: Int) => ValUse(1), 0)",
+            op(
+                0xDA,
+                Payload::FuncApply {
+                    func: Box::new(int_func()),
+                    args: vec![const_int(0)],
+                },
+            ),
+            17,
+        ),
+        (
+            "Tuple(placeholder, Height)",
+            op(
+                0x86,
+                Payload::Tuple {
+                    items: vec![placeholder(), height()],
+                },
+            ),
+            7,
+        ),
+        (
+            "packed Coll(true, true): putUShort, putBits(2)",
+            op(
+                0x85,
+                Payload::BoolCollection {
+                    bits: vec![true, true],
+                },
+            ),
+            9,
+        ),
+        (
+            "0x83 Coll(true, true), written as 0x85",
+            reg_child_bool_cc(vec![const_bool(true), const_bool(true)]),
+            9,
+        ),
+        (
+            "0x83 Coll(Height > 5, true) stays 0x83",
+            reg_child_bool_cc(vec![
+                op(
+                    0x91,
+                    Payload::Two(Box::new(height()), Box::new(const_int(5))),
+                ),
+                const_bool(true),
+            ]),
+            13,
+        ),
+        (
+            "TrueLeaf, written as a constant",
+            op(0x7F, Payload::Zero),
+            2,
+        ),
+        (
+            "SigmaAnd(ProveDlog(g), ProveDlog(g)): putValues count 3",
+            op(
+                0xEA,
+                Payload::SigmaCollection {
+                    items: vec![
+                        op(0xCD, Payload::One(Box::new(op(0x82, Payload::Zero)))),
+                        op(0xCD, Payload::One(Box::new(op(0x82, Payload::Zero)))),
+                    ],
+                },
+            ),
+            8,
+        ),
+        (
+            "DeserializeRegister(R4, Int, 5)",
+            op(
+                0xD5,
+                Payload::DeserializeRegister {
+                    reg_id: 4,
+                    tpe: SigmaType::SInt,
+                    default: Some(Box::new(const_int(5))),
+                },
+            ),
+            8,
+        ),
+    ];
+    for (name, expr, total) in cases {
+        assert_eq!(reg_child_cost(&expr), total, "{name}");
+    }
+}
+
+#[test]
+fn register_child_puts_are_charged_in_write_order() {
+    // Tuple(placeholder 0, Height, (1: T) => Height), put by put.
+    let tuple = op(
+        0x86,
+        Payload::Tuple {
+            items: vec![
+                op(0x73, Payload::ConstPlaceholder { index: 0 }),
+                reg_child_height(),
+                reg_child_func(reg_child_type_var("T"), reg_child_height()),
+            ],
+        },
+    );
+    assert_eq!(
+        reg_child_charges(&tuple, 3).unwrap(),
+        // 0x86, count, 0x73, index, Height, 0xD9, arg count, arg id,
+        // STypeVar code, name length, name chunk (3 + 1), Height.
+        vec![1, 1, 1, 3, 1, 1, 3, 3, 1, 1, 4, 1]
+    );
+    // At a limit of 19 the name chunk is the put that passes it: the charges
+    // stop there at 20, as sigma-state's do.
+    let mut cost = CostAccumulator::new(ergo_primitives::cost::JitCost::from_jit(19));
+    let result = crate::evaluator::opcodes::method_call::charge_expr_puts(&tuple, 3, &mut cost);
+    match result {
+        Err(EvalError::CostExceeded(message)) => {
+            assert!(message.starts_with("20 > 19"), "{message}")
+        }
+        other => panic!("expected CostExceeded, got {other:?}"),
+    }
+    let mut cost = CostAccumulator::new(ergo_primitives::cost::JitCost::from_jit(21));
+    crate::evaluator::opcodes::method_call::charge_expr_puts(&tuple, 3, &mut cost).unwrap();
+    assert_eq!(cost.total().value(), 21);
+}
+
+#[test]
+fn register_child_written_opcode_rewrites() {
+    // A method call without arguments is written as a PropertyCall: no
+    // argument count.
+    let method = op(
+        0xDC,
+        Payload::MethodCall {
+            type_id: 99,
+            method_id: 8,
+            obj: Box::new(op(0xA7, Payload::Zero)),
+            args: vec![],
+            type_args: vec![],
+        },
+    );
+    assert_eq!(reg_child_cost(&method), 4);
+    // A FunDef without type arguments is written as a ValDef: no count.
+    let fundef = op(
+        0xD7,
+        Payload::FunDef {
+            id: 1,
+            tpe: None,
+            tpe_args: vec![],
+            rhs: Box::new(reg_child_height()),
+        },
+    );
+    assert_eq!(reg_child_charges(&fundef, 3).unwrap(), vec![1, 1]);
+    // A property call with a type argument (Global.none[Int]) puts the type.
+    let none = op(
+        0xDB,
+        Payload::MethodCall {
+            type_id: 106,
+            method_id: 10,
+            obj: Box::new(op(0xDD, Payload::Zero)),
+            args: vec![],
+            type_args: vec![SigmaType::SInt],
+        },
+    );
+    assert_eq!(reg_child_charges(&none, 3).unwrap(), vec![1, 1, 1, 1, 1]);
+}
+
+#[test]
+fn register_child_constant_upcast_is_written_as_the_constant_before_v3() {
+    let upcast = |input: Expr| {
+        op(
+            0x7E,
+            Payload::NumericCast {
+                input: Box::new(input),
+                tpe: SigmaType::SLong,
+            },
+        )
+    };
+    // From v3 the cast is kept: opcode, constant (type, putInt), type.
+    assert_eq!(
+        reg_child_charges(&upcast(const_int(5)), 3).unwrap(),
+        vec![1, 1, 3, 1]
+    );
+    // Before v3 the constant is written in its place.
+    assert_eq!(
+        reg_child_charges(&upcast(const_int(5)), 2).unwrap(),
+        vec![1, 3]
+    );
+    // A cast of anything else keeps its own opcode at every version.
+    assert_eq!(reg_child_cost_at(&upcast(reg_child_height()), 0), 3);
+}
+
+#[test]
+fn register_child_relation2_over_a_generic_bool_collection_is_refused() {
+    // An all-constant 0x83 Coll[Boolean] as a direct operand of a Relation2
+    // is refused, as before this change.
+    let cc = || reg_child_bool_cc(vec![const_bool(true), const_bool(true)]);
+    let eq = op(0x93, Payload::Two(Box::new(cc()), Box::new(cc())));
+    assert!(matches!(
+        reg_child_charges(&eq, 3),
+        Err(EvalError::TypeError { .. })
+    ));
+    // Under another node the same collection is written as 0x85.
+    let size_of = op(0xB1, Payload::One(Box::new(cc())));
+    assert_eq!(reg_child_cost(&size_of), 1 + 9);
+}
+
+#[test]
+fn type_put_costs_charge_a_type_variable_name_as_a_chunk() {
+    use crate::evaluator::opcodes::method_call::type_put_charges;
+    let t = reg_child_type_var("T");
+    // put(code), putUByte(length), putBytes(name).
+    assert_eq!(type_put_charges(&t).unwrap(), vec![1, 1, 4]);
+    assert_eq!(
+        type_put_charges(&reg_child_type_var("Elem")).unwrap(),
+        vec![1, 1, 7]
+    );
+    assert_eq!(
+        type_put_charges(&SigmaType::SColl(Box::new(t.clone()))).unwrap(),
+        vec![1, 1, 1, 4]
+    );
+    // (Int, T): the Int is in the pair's code.
+    assert_eq!(
+        type_put_charges(&SigmaType::STuple(vec![SigmaType::SInt, t.clone()])).unwrap(),
+        vec![1, 1, 1, 4]
+    );
+    // [T] Int => Int: code, domain count, Int, Int, parameter count, T.
+    let func = SigmaType::SFunc {
+        t_dom: vec![SigmaType::SInt],
+        t_range: Box::new(SigmaType::SInt),
+        tpe_params: vec![t],
+    };
+    assert_eq!(
+        type_put_charges(&func).unwrap(),
+        vec![1, 1, 1, 1, 1, 1, 1, 4]
+    );
+}
+
+#[test]
+fn type_put_costs_without_type_variables_are_one_per_written_byte() {
+    use crate::evaluator::opcodes::method_call::type_put_charges;
+    use SigmaType as T;
+    let coll = |t: T| T::SColl(Box::new(t));
+    let opt = |t: T| T::SOption(Box::new(t));
+    let types = vec![
+        T::SInt,
+        T::SBox,
+        coll(T::SByte),
+        coll(coll(T::SLong)),
+        coll(coll(T::SBox)),
+        coll(T::SBox),
+        opt(T::SInt),
+        opt(coll(T::SInt)),
+        opt(coll(T::SBox)),
+        opt(opt(T::SInt)),
+        T::STuple(vec![T::SInt, T::SInt]),
+        T::STuple(vec![T::SInt, T::SLong]),
+        T::STuple(vec![T::SBox, T::SInt]),
+        T::STuple(vec![T::SBox, coll(T::SBox)]),
+        T::STuple(vec![T::SInt, T::SBox, T::SLong]),
+        T::STuple(vec![T::SInt, T::SBox, T::SLong, T::SAvlTree]),
+        T::STuple(vec![T::SInt; 5]),
+        T::SFunc {
+            t_dom: vec![T::SInt, coll(T::SBox)],
+            t_range: Box::new(opt(T::SLong)),
+            tpe_params: vec![],
+        },
+    ];
+    for tpe in types {
+        let mut w = ergo_primitives::writer::VlqWriter::new();
+        ergo_ser::sigma_type::write_type(&mut w, &tpe).unwrap();
+        let charges = type_put_charges(&tpe).unwrap();
+        assert!(charges.iter().all(|&c| c == 1), "{tpe:?}: {charges:?}");
+        assert_eq!(charges.len(), w.result().len(), "{tpe:?}");
+    }
+}
+
 #[test]
 fn value_to_typed_sigma_inline_box_surfaces_opaque_bytes() {
     // The InlineBox carrier (a decoded SBox) serializes back via its verbatim
