@@ -155,6 +155,15 @@ fn read_box_tail(
     )
     .map_err(|e| ReadError::InvalidData(format!("register re-serialize: {e}")))?;
     let register_bytes = rw.result();
+    // Likewise the script: `ErgoTransaction` computes `bytesToSign` while it
+    // is parsed, writing each parsed output script back from its tree, so a
+    // script that cannot be written (a box constant whose index is out of
+    // the unsigned short range) fails the transaction's parse there.
+    // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/org/ergoplatform/ErgoBoxCandidate.scala#L138-L142
+    script
+        .canonical_bytes
+        .as_ref()
+        .map_err(|e| ReadError::InvalidData(format!("script re-serialize: {e}")))?;
     Ok(ErgoBoxCandidate {
         value,
         ergo_tree: script.tree,
@@ -187,6 +196,7 @@ mod tests {
             has_size: true,
             constant_segregation: false,
             reserved_header_bits: 0,
+            has_deserialize: Default::default(),
             constants: vec![],
             // Root must be SSigmaProp: under `has_size`, a non-SigmaProp root
             // (e.g. `Const(SBoolean, true)`) fails Scala's

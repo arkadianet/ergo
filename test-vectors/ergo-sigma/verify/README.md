@@ -72,3 +72,20 @@ Responses correspond by line to the requests and case objects. Compare each
 parsed response to its case's `expected` object before updating any fixture;
 refresh the manifest hashes and run metadata after regeneration. The pinned
 re-injection request equals the first original case's request.
+
+`deserialize-flag-cases.json` adds twenty cases for `ErgoTree.hasDeserialize`,
+which decides whether verification charges two units per script byte and
+substitutes deserialize nodes. For a tree read from bytes it is the reader's
+`wasDeserialize` flag once the body is read, not the deserialize nodes the body
+holds: every `DeserializeContext` or `DeserializeRegister` read on the reader
+sets it, and a box script in the body saves and clears it but puts it back only
+when its body parses. A box script kept unparsed while reading its body (an
+unknown method) leaves the flag as that body left it, so a body with a
+deserialize node can end with the flag clear (the JVM then throws "Should be
+overriden" evaluating the node) and a body without one can end with it set.
+Rule 1001 is checked after the flag is put back. The cases cover those orders,
+the unknown method before and after a deserialize node, a `DeserializeRegister`
+default holding such a box, segregated constants, and a deserialize node in a
+register tuple of a box among a nested script's constants. Captured with the
+pinned 6.0.6 script (`deserialize-flag-requests.jsonl` in,
+`deserialize-flag-responses.jsonl` out); 6.0.7 gives identical records.

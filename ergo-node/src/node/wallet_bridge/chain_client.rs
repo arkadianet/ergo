@@ -1392,6 +1392,7 @@ mod tests {
             has_size: true,
             constant_segregation: true,
             reserved_header_bits: 0,
+            has_deserialize: Default::default(),
             constants: vec![(
                 ergo_ser::sigma_type::SigmaType::SBoolean,
                 ergo_ser::sigma_value::SigmaValue::Boolean(true),

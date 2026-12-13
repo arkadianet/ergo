@@ -476,9 +476,30 @@ fn serialize_leaf_value(
     cx: &mut EvalCtx<'_>,
 ) -> Result<(), EvalError> {
     let (tpe, sv) = crate::evaluator::helpers::value_to_typed_sigma(value, Some(cx.ctx))?;
-    visit_serialization_puts(&tpe, &sv, cx.ctx.ergo_tree_version, &mut |delta| {
-        add_method_cost(cx.cost, delta)
-    })?;
+    let ctx = cx.ctx;
+    let version = ctx.ergo_tree_version;
+    let mut charge = |delta| add_method_cost(cx.cost, delta);
+    match value {
+        // From the box as evaluated: its bytes, read again, would not give
+        // back a register that holds a box kept as parsed or an item typed
+        // by a constant store (`BoxReadStore`).
+        Value::InlineBox(_) | Value::SelfBox | Value::BoxRef { .. } => {
+            let b = crate::evaluator::helpers::resolve_box(value, ctx)?;
+            let script_len = match &b.lazy_vals.serialized_script {
+                Some(script) => script
+                    .as_ref()
+                    .map_err(|error| EvalError::TypeError {
+                        expected: "serializable box script",
+                        got: error.clone(),
+                    })?
+                    .len(),
+                None => b.script_bytes.len(),
+            };
+            let registers = b.registers.iter().flatten();
+            visit_box_puts(script_len, b.tokens.len(), registers, version, &mut charge)?;
+        }
+        _ => visit_serialization_puts(&tpe, &sv, version, &mut charge)?,
+    }
     ergo_ser::sigma_value::write_value(writer, &tpe, &sv).map_err(|e| EvalError::TypeError {
         expected: "serializable value for SGlobal.serialize",
         got: format!("{e:?}"),
@@ -642,6 +663,43 @@ pub(in crate::evaluator) fn serialize_put_cost(
     Ok(total)
 }
 
+/// The `ValueSerializer.serialize` callbacks of a register expression, in
+/// write order, for direct cost-model tests.
+#[cfg(test)]
+pub(in crate::evaluator) fn expr_put_charges(
+    expr: &Expr,
+    version: u8,
+) -> Result<Vec<u64>, EvalError> {
+    let mut charges = Vec::new();
+    visit_expr_puts(expr, version, &mut |delta| {
+        charges.push(delta);
+        Ok(())
+    })?;
+    Ok(charges)
+}
+
+/// Charge the callbacks of a register expression to `cost` as
+/// `SGlobal.serialize` does, stopping at the first charge past the limit.
+#[cfg(test)]
+pub(in crate::evaluator) fn charge_expr_puts(
+    expr: &Expr,
+    version: u8,
+    cost: &mut ergo_primitives::cost::CostAccumulator,
+) -> Result<(), EvalError> {
+    visit_expr_puts(expr, version, &mut |delta| add_method_cost(cost, delta))
+}
+
+/// The `TypeSerializer.serialize` callbacks of a type, in write order.
+#[cfg(test)]
+pub(in crate::evaluator) fn type_put_charges(tpe: &SigmaType) -> Result<Vec<u64>, EvalError> {
+    let mut charges = Vec::new();
+    visit_type_puts(tpe, &mut |delta| {
+        charges.push(delta);
+        Ok(())
+    })?;
+    Ok(charges)
+}
+
 /// Visit each SigmaByteWriter callback in serialization order. Returning at the
 /// first failed charge preserves the charged-to-failure cost at a tight limit.
 fn visit_serialization_puts(
@@ -737,39 +795,35 @@ fn visit_serialization_puts(
             }
         }
         (T::SBox, Sv::OpaqueBoxBytes(bytes) | Sv::CanonicalBoxBytes { bytes, .. }) => {
-            let mut r = ergo_primitives::reader::VlqReader::new(bytes);
-            let candidate =
-                ergo_ser::ergo_box::read_accepted_ergo_box_candidate(&mut r).map_err(|e| {
-                    EvalError::TypeError {
-                        expected: "parseable SBox bytes for SGlobal.serialize cost",
-                        got: format!("box parse error: {e}"),
+            let read_store = match sv {
+                Sv::CanonicalBoxBytes { read_store, .. } => Some(read_store),
+                _ => None,
+            };
+            let read_again;
+            let candidate = match read_store.and_then(|read| read.parsed_box()) {
+                // Reading the bytes alone could end differently; see
+                // `BoxReadStore`.
+                Some(parsed) => &parsed.candidate,
+                None => {
+                    let mut r = ergo_primitives::reader::VlqReader::new(bytes);
+                    if let Some(read_store) = read_store {
+                        r.replace_constant_store(read_store.store().cloned());
                     }
-                })?;
-            charge(3)?;
-            charge(3 + candidate.ergo_tree_bytes().len() as u64)?;
-            charge(1)?;
-            for _ in &candidate.tokens {
-                charge(35)?;
-                charge(3)?;
-            }
-            charge(1)?;
-            let registers = ergo_ser::register::split_register_bytes(candidate.register_bytes())
-                .map_err(|e| EvalError::TypeError {
-                    expected: "parseable SBox register bytes for SGlobal.serialize cost",
-                    got: format!("register split error: {e}"),
-                })?;
-            for bytes in registers {
-                let mut r = ergo_primitives::reader::VlqReader::new(&bytes);
-                let expr = ergo_ser::opcode::parse_expr(&mut r, 0, 0).map_err(|e| {
-                    EvalError::TypeError {
-                        expected: "parseable register value for SGlobal.serialize cost",
-                        got: format!("register parse error: {e}"),
-                    }
-                })?;
-                visit_expr_puts(&expr, version, charge)?;
-            }
-            charge(35)?;
-            charge(3)?;
+                    read_again = ergo_ser::ergo_box::read_accepted_ergo_box_candidate(&mut r)
+                        .map_err(|e| EvalError::TypeError {
+                            expected: "parseable SBox bytes for SGlobal.serialize cost",
+                            got: format!("box parse error: {e}"),
+                        })?;
+                    &read_again
+                }
+            };
+            visit_box_puts(
+                candidate.ergo_tree_bytes().len(),
+                candidate.tokens.len(),
+                &candidate.additional_registers().registers,
+                version,
+                charge,
+            )?;
         }
         _ => {
             return Err(EvalError::TypeError {
@@ -781,59 +835,351 @@ fn visit_serialization_puts(
     Ok(())
 }
 
-/// TypeSerializer emits one byte callback per encoded type byte.
+/// `TypeSerializer.serialize` callbacks in write order: a `put` for each type
+/// code and each count byte, and for a type variable `put` (code), `putUByte`
+/// (name length) and `putBytes` (name: 3 + its length).
+// https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/core/shared/src/main/scala/sigma/serialization/TypeSerializer.scala#L28-L128
 fn visit_type_puts(
     tpe: &SigmaType,
     charge: &mut impl FnMut(u64) -> Result<(), EvalError>,
 ) -> Result<(), EvalError> {
+    use SigmaType as T;
+    enum Put<'t> {
+        Type(&'t SigmaType),
+        Byte,
+    }
+    // The type writer decides what can be written (depth, counts, codes).
     let mut w = ergo_primitives::writer::VlqWriter::new();
     ergo_ser::sigma_type::write_type(&mut w, tpe).map_err(|_| {
         EvalError::RuntimeException("TypeSerializer.serialize: type too large for wire format")
     })?;
-    for _ in w.result() {
+    // `SEmbeddable`: written inside the code of the type that holds it.
+    let embeddable = |t: &SigmaType| {
+        matches!(
+            t,
+            T::SBoolean
+                | T::SByte
+                | T::SShort
+                | T::SInt
+                | T::SLong
+                | T::SBigInt
+                | T::SGroupElement
+                | T::SSigmaProp
+                | T::SUnsignedBigInt
+        )
+    };
+    let mut pending = vec![Put::Type(tpe)];
+    while let Some(put) = pending.pop() {
+        let Put::Type(t) = put else {
+            charge(1)?;
+            continue;
+        };
+        // Every form starts with one code byte.
         charge(1)?;
+        match t {
+            T::STypeVar(name) => {
+                charge(1)?;
+                charge(3 + name.len() as u64)?;
+            }
+            T::SColl(elem) | T::SOption(elem) => {
+                let in_code =
+                    embeddable(elem) || matches!(&**elem, T::SColl(inner) if embeddable(inner));
+                if !in_code {
+                    pending.push(Put::Type(elem));
+                }
+            }
+            T::STuple(items) if items.len() == 2 => {
+                let (first, second) = (&items[0], &items[1]);
+                if embeddable(first) {
+                    if first != second {
+                        pending.push(Put::Type(second));
+                    }
+                } else if embeddable(second) {
+                    pending.push(Put::Type(first));
+                } else {
+                    pending.push(Put::Type(second));
+                    pending.push(Put::Type(first));
+                }
+            }
+            T::STuple(items) => {
+                if items.len() > 4 {
+                    charge(1)?;
+                }
+                pending.extend(items.iter().rev().map(Put::Type));
+            }
+            T::SFunc {
+                t_dom,
+                t_range,
+                tpe_params,
+            } => {
+                charge(1)?;
+                pending.extend(tpe_params.iter().rev().map(Put::Type));
+                pending.push(Put::Byte);
+                pending.push(Put::Type(t_range));
+                pending.extend(t_dom.iter().rev().map(Put::Type));
+            }
+            _ => {}
+        }
     }
     Ok(())
 }
 
-/// Original register expressions preserve Constant versus CreateTuple encoding.
+/// `ErgoBox.sigmaSerializer`: value, script, creation height, tokens, the
+/// register block, then the transaction id and output index.
+fn visit_box_puts<'r>(
+    script_len: usize,
+    token_count: usize,
+    registers: impl IntoIterator<Item = &'r ergo_ser::register::RegisterValue>,
+    version: u8,
+    charge: &mut impl FnMut(u64) -> Result<(), EvalError>,
+) -> Result<(), EvalError> {
+    charge(3)?;
+    charge(3 + script_len as u64)?;
+    charge(1)?;
+    for _ in 0..token_count {
+        charge(35)?;
+        charge(3)?;
+    }
+    charge(1)?;
+    // The parsed values, as Scala writes them.
+    for register in registers {
+        let expr =
+            ergo_ser::register::register_expr(register).map_err(|e| EvalError::TypeError {
+                expected: "serializable register value for SGlobal.serialize cost",
+                got: e.to_string(),
+            })?;
+        visit_expr_puts(&expr, version, charge)?;
+    }
+    charge(35)?;
+    charge(3)?;
+    Ok(())
+}
+
+/// `ValueSerializer.serialize` callbacks in write order, for an expression as
+/// the node writes it (`write_expr_versioned`). A register is written with
+/// `w.putValue(v)`, so a tuple or collection item that is not a constant (a
+/// placeholder, `Height`, any stored node) is written back as the node read.
+/// Each node puts its opcode (1), then what its serializer puts: `put`,
+/// `putUByte` and an option tag 1; `putUShort` and `putUInt` with a
+/// `DataInfo` 3; `putUInt` without one (`ValUse` and `ValDef` ids) nothing;
+/// `putBits` 3 + the number of bits.
+// https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/org/ergoplatform/ErgoBoxCandidate.scala#L171-L175
+// https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/serialization/ValueSerializer.scala#L362-L393
+// https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/serialization/SigmaByteWriter.scala#L45-L178
 fn visit_expr_puts(
     expr: &Expr,
     version: u8,
     charge: &mut impl FnMut(u64) -> Result<(), EvalError>,
 ) -> Result<(), EvalError> {
-    use ergo_ser::opcode::{IrNode, Payload};
-    match expr {
+    use ergo_ser::opcode::{self as op, Payload};
+    let expr = op::serializable_expr(expr, version);
+    // `TrueLeaf` and `FalseLeaf` are constants and are written as constants.
+    let leaf;
+    let expr = match op::boolean_leaf(expr) {
+        Some(b) => {
+            leaf = Expr::Const {
+                tpe: SigmaType::SBoolean,
+                val: ergo_ser::sigma_value::SigmaValue::Boolean(b),
+            };
+            &leaf
+        }
+        None => expr,
+    };
+    let node = match expr {
+        // `ConstantSerializer`: the type, then the data.
         Expr::Const { tpe, val } => {
             visit_type_puts(tpe, charge)?;
-            visit_serialization_puts(tpe, val, version, charge)?;
+            return visit_serialization_puts(tpe, val, version, charge);
         }
-        Expr::Op(IrNode {
-            opcode: 0x86,
-            payload: Payload::Tuple { items },
-        }) => {
+        Expr::Op(node) => node,
+        Expr::Unparsed(_) => {
+            return Err(EvalError::TypeError {
+                expected: "register value expression for SGlobal.serialize",
+                got: "unparsed tree body".into(),
+            })
+        }
+    };
+    let missing_type = |what: &str| EvalError::TypeError {
+        expected: "register value expression with its types for SGlobal.serialize",
+        got: format!("{what} without a type"),
+    };
+    charge(1)?; // w.put(opCode)
+    if let Some(bits) = op::concrete_bool_collection(node) {
+        // `ConcreteCollectionBooleanConstantSerializer` (`0x85`): `putUShort`
+        // count, `putBits`.
+        charge(3)?;
+        return charge(3 + bits.len() as u64);
+    }
+    let opcode = op::written_opcode(node);
+    match &node.payload {
+        // `CaseObjectSerialization`: the opcode alone.
+        Payload::Zero => {}
+        Payload::One(a) => visit_expr_puts(a, version, charge)?,
+        Payload::Two(a, b) => {
+            if op::relation2_bool_pair(opcode, a, b).is_some() {
+                // `Relation2Serializer`: `put(0x85)`, `putBits` of the pair.
+                charge(1)?;
+                charge(3 + 2)?;
+            } else {
+                for operand in [a, b] {
+                    if op::is_relation2(opcode) && op::relation2_operand_kept_generic(operand) {
+                        // This writer keeps such an operand in the generic
+                        // `0x83` form (`write_relation2_operand`). The call
+                        // is refused for it, as before this change.
+                        return Err(EvalError::TypeError {
+                            expected:
+                                "Relation2 operand other than an all-constant 0x83 Coll[Boolean]",
+                            got: format!("{operand:?}"),
+                        });
+                    }
+                    visit_expr_puts(operand, version, charge)?;
+                }
+            }
+        }
+        Payload::Three(a, b, c) => {
+            for e in [a, b, c] {
+                visit_expr_puts(e, version, charge)?;
+            }
+        }
+        Payload::Four(a, b, c, d) => {
+            for e in [a, b, c, d] {
+                visit_expr_puts(e, version, charge)?;
+            }
+        }
+        // `putUInt(valId)`: no `DataInfo`, no cost.
+        Payload::ValUse { .. } => {}
+        // `putUInt(id, indexArg)`.
+        Payload::ConstPlaceholder { .. } => charge(3)?,
+        Payload::TaggedVar { tpe, .. } => {
             charge(1)?;
-            charge(1)?;
+            visit_type_puts(
+                tpe.as_ref().ok_or_else(|| missing_type("TaggedVar"))?,
+                charge,
+            )?;
+        }
+        // `putUInt(id)` (no cost), then the right-hand side.
+        Payload::ValDef { rhs, .. } => visit_expr_puts(rhs, version, charge)?,
+        Payload::FunDef { tpe_args, rhs, .. } => {
+            if opcode != 0xD6 {
+                // `put(len)`, then each type argument.
+                charge(1)?;
+                for t in tpe_args {
+                    visit_type_puts(t, charge)?;
+                }
+            }
+            visit_expr_puts(rhs, version, charge)?;
+        }
+        Payload::BlockValue { items, result } => {
+            charge(3)?;
             for item in items {
                 visit_expr_puts(item, version, charge)?;
             }
+            visit_expr_puts(result, version, charge)?;
         }
-        Expr::Op(IrNode {
-            opcode: 0x83,
-            payload: Payload::ConcreteCollection { elem_type, items },
-        }) => {
+        Payload::FuncValue { args, body } => {
+            charge(3)?;
+            for (_, tpe) in args {
+                charge(3)?;
+                visit_type_puts(
+                    tpe.as_ref()
+                        .ok_or_else(|| missing_type("FuncValue argument"))?,
+                    charge,
+                )?;
+            }
+            visit_expr_puts(body, version, charge)?;
+        }
+        Payload::MethodCall {
+            obj,
+            args,
+            type_args,
+            ..
+        } => {
+            // Type id and method id.
             charge(1)?;
+            charge(1)?;
+            visit_expr_puts(obj, version, charge)?;
+            if opcode != 0xDB {
+                charge(3)?;
+                for arg in args {
+                    visit_expr_puts(arg, version, charge)?;
+                }
+            }
+            for t in type_args {
+                visit_type_puts(t, charge)?;
+            }
+        }
+        Payload::ConcreteCollection { elem_type, items } => {
             charge(3)?;
             visit_type_puts(elem_type, charge)?;
             for item in items {
                 visit_expr_puts(item, version, charge)?;
             }
         }
-        _ => return Err(EvalError::TypeError {
-            expected:
-                "Constant, CreateTuple, or ConcreteCollection register value for SGlobal.serialize",
-            got: format!("{expr:?}"),
-        }),
+        Payload::BoolCollection { bits } => {
+            charge(3)?;
+            charge(3 + bits.len() as u64)?;
+        }
+        Payload::Tuple { items } => {
+            charge(1)?;
+            for item in items {
+                visit_expr_puts(item, version, charge)?;
+            }
+        }
+        Payload::SelectField { input, .. } => {
+            visit_expr_puts(input, version, charge)?;
+            charge(1)?;
+        }
+        Payload::ExtractRegisterAs { input, tpe, .. } => {
+            visit_expr_puts(input, version, charge)?;
+            charge(1)?;
+            visit_type_puts(tpe, charge)?;
+        }
+        Payload::GetVar { tpe, .. } => {
+            charge(1)?;
+            visit_type_puts(tpe, charge)?;
+        }
+        Payload::DeserializeContext { tpe, .. } => {
+            visit_type_puts(tpe, charge)?;
+            charge(1)?;
+        }
+        Payload::DeserializeRegister { tpe, default, .. } => {
+            charge(1)?;
+            visit_type_puts(tpe, charge)?;
+            charge(1)?;
+            if let Some(default) = default {
+                visit_expr_puts(default, version, charge)?;
+            }
+        }
+        Payload::SigmaCollection { items } => {
+            charge(3)?;
+            for item in items {
+                visit_expr_puts(item, version, charge)?;
+            }
+        }
+        Payload::NoneValue { tpe } => visit_type_puts(tpe, charge)?,
+        Payload::ByIndex {
+            input,
+            index,
+            default,
+        } => {
+            visit_expr_puts(input, version, charge)?;
+            visit_expr_puts(index, version, charge)?;
+            charge(1)?;
+            if let Some(default) = default {
+                visit_expr_puts(default, version, charge)?;
+            }
+        }
+        Payload::NumericCast { input, tpe } => {
+            visit_expr_puts(input, version, charge)?;
+            visit_type_puts(tpe, charge)?;
+        }
+        Payload::FuncApply { func, args } => {
+            visit_expr_puts(func, version, charge)?;
+            charge(3)?;
+            for arg in args {
+                visit_expr_puts(arg, version, charge)?;
+            }
+        }
     }
     Ok(())
 }

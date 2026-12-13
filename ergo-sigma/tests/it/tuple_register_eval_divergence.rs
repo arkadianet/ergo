@@ -77,9 +77,8 @@ fn register_block(entry: &[u8]) -> Vec<u8> {
     v
 }
 
-/// Build a SELF box whose R4 register is `entry` (verbatim wire), with matching
-/// parsed `registers` and `register_bytes` so the evaluator's node-provenance
-/// detection sees the real encoding.
+/// Build a SELF box whose R4 register is `entry` (verbatim wire), parsed as a
+/// wire box is, so the evaluator sees the node forms the encoding holds.
 fn self_box_with_r4(entry: &[u8]) -> EvalBox {
     let block = register_block(entry);
     let regs = read_registers(&mut VlqReader::new(&block)).expect("register block parses");
@@ -100,7 +99,6 @@ fn self_box_with_r4(entry: &[u8]) -> EvalBox {
     );
     let mut b = EvalBox::simple(431_358, vec![0x00]);
     b.registers[0] = Some(r4);
-    b.register_bytes = block;
     b
 }
 
@@ -112,7 +110,6 @@ fn self_box_with_r4_raw(entry: &[u8]) -> EvalBox {
     let r4 = regs.get(RegisterId::R4).expect("R4 present").clone();
     let mut b = EvalBox::simple(431_358, vec![0x00]);
     b.registers[0] = Some(r4);
-    b.register_bytes = block;
     b
 }
 

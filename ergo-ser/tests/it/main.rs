@@ -3,6 +3,7 @@ mod deserialization_607;
 mod ergotrees_roundtrip;
 mod headers_roundtrip;
 mod mainnet_deserialization_607;
+mod nested_tree_reader_state;
 mod nipopow_scala_oracle;
 mod reference_607_compact_bits;
 mod reference_serialization;

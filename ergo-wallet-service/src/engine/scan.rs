@@ -1195,6 +1195,7 @@ mod tests {
             has_size: true,
             constant_segregation: true,
             reserved_header_bits: 0,
+            has_deserialize: Default::default(),
             constants: vec![(SigmaType::SBoolean, SigmaValue::Boolean(true))],
             body: Expr::Const {
                 tpe: SigmaType::SBoolean,

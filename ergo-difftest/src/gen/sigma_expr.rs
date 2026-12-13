@@ -221,6 +221,7 @@ fn tree_bytes(body: Expr) -> Vec<u8> {
         has_size: false,
         constant_segregation: false,
         reserved_header_bits: 0,
+        has_deserialize: Default::default(),
         constants: vec![],
         body,
     };
@@ -971,7 +972,6 @@ mod tests {
             registers: [None, None, None, None, None, None],
             tokens: vec![],
             raw_bytes: vec![],
-            register_bytes: vec![0u8],
         };
         let inputs = [self_box];
         let ctx = ReductionContext {

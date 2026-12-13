@@ -32,8 +32,10 @@ pub use types::{
 };
 pub use walk::{children, node_opcode, preorder};
 pub use write::{
-    write_body, write_expr, write_expr_segregating, write_expr_versioned, ConstantSink,
+    boolean_leaf, concrete_bool_collection, is_relation2, relation2_bool_pair,
+    relation2_operand_kept_generic, serializable_expr, write_body, write_expr,
+    write_expr_segregating, write_expr_versioned, written_opcode, ConstantSink,
 };
 
-pub(crate) use parse::parse_body_with_constants;
+pub(crate) use parse::{parse_body_with_constants, parse_value_expr, ParsedRoot, ValueTypes};
 pub(crate) use types::{check_array_length, MAX_EXPR_DEPTH};

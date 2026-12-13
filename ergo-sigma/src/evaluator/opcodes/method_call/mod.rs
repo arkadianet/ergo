@@ -36,7 +36,9 @@ pub(in crate::evaluator) use coll::{
     with_declared_pair,
 };
 #[cfg(test)]
-pub(in crate::evaluator) use global::serialize_put_cost;
+pub(in crate::evaluator) use global::{
+    charge_expr_puts, expr_put_charges, serialize_put_cost, type_put_charges,
+};
 
 pub(in crate::evaluator) fn eval_method_call(
     node: &ergo_ser::opcode::IrNode,

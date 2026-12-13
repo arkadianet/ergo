@@ -277,19 +277,12 @@ pub(in crate::evaluator) fn eval_extract_bytes_with_no_ref(
 /// canonicalizes (`TrueLeaf` 0x7f / `FalseLeaf` 0x80 / a non-canonical Boolean
 /// payload -> `0101` / `0100`; a `0x00`-lead `GroupElement` -> 33 zeroes).
 ///
-/// `EvalBox.register_bytes` already holds exactly that encoding:
-/// `read_ergo_box_candidate` stores the canonical re-serialization of the
-/// parsed registers rather than the wire slice, and the parsed `RegisterValue`
-/// keeps each node's identity (a tuple `Constant` is `SigmaValue::Tuple`, a
-/// `CreateTuple` node is `SigmaValue::Coll`), while `read_group_element`
-/// normalizes identity encodings at parse. Reconstruct the stored nodes from
-/// that cache to apply the reader's ambient version before caching the result.
-/// Getting it wrong is the divergence class that stalled mainnet block
-/// 1808895.
-///
-/// Test-only boxes carry no `register_bytes`; they fall back to a structural
-/// re-encode from the parsed registers, which produces the same bytes for the
-/// same reason.
+/// The parsed `RegisterValue`s keep each node's identity (a tuple `Constant`
+/// is `SigmaValue::Tuple`, a `CreateTuple` node is `SigmaValue::Coll`), while
+/// `read_group_element` normalizes identity encodings at parse, so writing
+/// them under the reader's ambient version gives those bytes before the
+/// result is cached. Getting it wrong is the divergence class that stalled
+/// mainnet block 1808895.
 pub(in crate::evaluator) fn box_candidate_bytes_canonical(
     b: &EvalBox,
 ) -> Result<Vec<u8>, EvalError> {
@@ -319,18 +312,11 @@ fn box_candidate_bytes_versioned(b: &EvalBox, version: u8) -> Result<Vec<u8>, Ev
         w.put_bytes(id);
         w.put_u64(*amount);
     }
-    let registers = if b.register_bytes.is_empty() {
-        ergo_ser::register::AdditionalRegisters {
-            registers: b.registers.iter().flatten().cloned().collect(),
-        }
-    } else {
-        ergo_ser::register::read_registers(&mut ergo_primitives::reader::VlqReader::new(
-            &b.register_bytes,
-        ))
-        .map_err(|e| EvalError::TypeError {
-            expected: "valid cached box registers",
-            got: e.to_string(),
-        })?
+    // The parsed values, as Scala writes them. Reading the register bytes
+    // again would not give them back where a register holds a box kept as
+    // parsed or an item typed by a constant store (`BoxReadStore`).
+    let registers = ergo_ser::register::AdditionalRegisters {
+        registers: b.registers.iter().flatten().cloned().collect(),
     };
     ergo_ser::register::write_registers_versioned(&mut w, &registers, version).map_err(|e| {
         EvalError::TypeError {
@@ -351,11 +337,24 @@ fn box_candidate_bytes_versioned(b: &EvalBox, version: u8) -> Result<Vec<u8>, Ev
 /// deliberately independent of [`EvalBox::raw_bytes`], which is the *retained*
 /// wire slice for data-deserialized boxes (Scala `ErgoBox.bytes`) and may carry
 /// a non-canonical register encoding that must not leak into serialization.
+///
+/// An index of 32768 or more fails, as `putUShort` fails on the negative
+/// `Short` sigma-state keeps for it ([`ergo_ser::sigma_value::box_index_writable`]).
+/// Such a box can reach a script only as a value read from bytes
+/// (`Global.deserializeTo[Box]`, a box constant); its `bytes`, `id` and
+/// `creationInfo` come from the retained slice and the raw index and still
+/// evaluate.
 pub(in crate::evaluator) fn box_canonical_bytes(b: &EvalBox) -> Result<Vec<u8>, EvalError> {
+    let index = ergo_ser::sigma_value::box_index_writable(b.output_index).map_err(|e| {
+        EvalError::TypeError {
+            expected: "box index in unsigned short range",
+            got: e.to_string(),
+        }
+    })?;
     let mut w = ergo_primitives::writer::VlqWriter::new();
     w.put_bytes(&box_candidate_bytes_canonical(b)?);
     w.put_bytes(&b.transaction_id);
-    w.put_u16(b.output_index);
+    w.put_u16(index);
     Ok(w.result())
 }
 

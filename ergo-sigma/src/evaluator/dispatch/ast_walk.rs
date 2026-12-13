@@ -70,15 +70,16 @@ pub(crate) fn expr_has_deserialize(expr: &Expr) -> bool {
     }
 }
 
-/// Scala's `ErgoTree.hasDeserialize` for a tree read from bytes: the reader's
-/// `wasDeserialize` flag once the body is read (ErgoTreeSerializer.scala:155-166).
-/// Every `DeserializeContext` or `DeserializeRegister` node read meanwhile sets
-/// it (DeserializeContextSerializer.scala:22, DeserializeRegisterSerializer.scala:31).
-/// Besides the body's own nodes, that includes nodes read inside a box constant
-/// of the body: the box's registers are read on the same reader, and a box's
-/// script saves and restores the flag around its body only, after its
-/// constants are read, so nodes in the registers of a box constant in that
-/// script's constants count too.
+/// The reader's `wasDeserialize` flag once `body` is read, for a tree built in
+/// memory; a tree read from bytes carries the flag its read left
+/// (`ergo_ser::ergo_tree::HasDeserialize`). Every `DeserializeContext` or
+/// `DeserializeRegister` node read sets it (DeserializeContextSerializer.scala:22,
+/// DeserializeRegisterSerializer.scala:31). Besides the body's own nodes, that
+/// includes nodes read inside a box constant of the body: the box's registers
+/// are read on the same reader, and a box's script saves and restores the flag
+/// around its body only, after its constants are read, so nodes in the
+/// registers of a box constant in that script's constants count too. A box
+/// script kept unparsed is taken as having put the flag back.
 pub(crate) fn reads_deserialize_node(body: &Expr) -> bool {
     expr_has_deserialize(body) || constants_read_deserialize_node(body)
 }

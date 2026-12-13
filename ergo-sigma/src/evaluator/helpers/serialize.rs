@@ -636,23 +636,43 @@ pub fn sigma_to_value(tpe: &SigmaType, val: &SigmaValue) -> Result<Value, EvalEr
             SigmaValue::OpaqueBoxBytes(bytes) | SigmaValue::CanonicalBoxBytes { bytes, .. },
         ) => {
             use ergo_ser::register::RegisterId;
-            let mut r = ergo_primitives::reader::VlqReader::new(bytes);
-            // These bytes were accepted when the tree holding the constant
-            // was read, under that tree's version; this second read only
-            // rebuilds the box and applies no version gate of its own.
-            r.set_ergo_tree_version(Some(3));
-            let ergo_box = ergo_ser::ergo_box::read_accepted_ergo_box(&mut r).map_err(|e| {
-                EvalError::TypeError {
-                    expected: "valid SBox constant",
-                    got: format!("box deser error: {e}"),
+            let read_store = match val {
+                SigmaValue::CanonicalBoxBytes { read_store, .. } => Some(read_store),
+                _ => None,
+            };
+            let read_again;
+            let ergo_box = match read_store.and_then(|read| read.parsed_box()) {
+                // Reading the bytes alone could end differently; see
+                // `BoxReadStore`.
+                Some(parsed) => parsed,
+                None => {
+                    let mut r = ergo_primitives::reader::VlqReader::new(bytes);
+                    // A register placeholder typed by the store the box was
+                    // first read under is typed the same way here.
+                    if let Some(read_store) = read_store {
+                        r.replace_constant_store(read_store.store().cloned());
+                    }
+                    // These bytes were accepted when the tree holding the
+                    // constant was read, under that tree's version; this
+                    // second read only rebuilds the box and applies no
+                    // version gate of its own.
+                    r.set_ergo_tree_version(Some(3));
+                    read_again =
+                        ergo_ser::ergo_box::read_accepted_ergo_box(&mut r).map_err(|e| {
+                            EvalError::TypeError {
+                                expected: "valid SBox constant",
+                                got: format!("box deser error: {e}"),
+                            }
+                        })?;
+                    if !r.is_empty() {
+                        return Err(EvalError::TypeError {
+                            expected: "valid SBox constant",
+                            got: format!("box has {} trailing byte(s)", r.remaining()),
+                        });
+                    }
+                    &read_again
                 }
-            })?;
-            if !r.is_empty() {
-                return Err(EvalError::TypeError {
-                    expected: "valid SBox constant",
-                    got: format!("box has {} trailing byte(s)", r.remaining()),
-                });
-            }
+            };
             // Scala `ErgoBox.sigmaSerializer.parse` retains the exact input
             // slice as `_bytes`, and `bytes`/`id` derive from it
             // (`ErgoBox.scala:73,87-91,214-227`) — NOT from a re-serialization.
@@ -725,7 +745,6 @@ pub fn sigma_to_value(tpe: &SigmaType, val: &SigmaValue) -> Result<Value, EvalEr
                 // encoding survives, including a non-canonical identity
                 // GroupElement (`00 aa..aa`).
                 raw_bytes: bytes.clone(),
-                register_bytes: ergo_box.candidate.register_bytes().to_vec(),
             })))
         }
         (SigmaType::SAvlTree, SigmaValue::AvlTree(data)) => Ok(Value::AvlTree(data.clone())),

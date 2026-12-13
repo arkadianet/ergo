@@ -309,6 +309,7 @@ fn normalize_value(value: &mut SigmaValue, version: u8, after_write: bool) {
             bytes,
             canonical_bytes,
             legacy_bytes,
+            ..
         } => {
             // The JVM structured writer canonicalizes the nested box while
             // its received identity remains cached until the next read.
@@ -377,6 +378,7 @@ impl ParityNormalize for SigmaValue {
                 bytes,
                 canonical_bytes,
                 legacy_bytes,
+                ..
             } => vec![RetainedBox {
                 received: bytes,
                 written: [Some(canonical_bytes), legacy_bytes.as_ref()]
@@ -824,6 +826,7 @@ fn box_write_exceeds_depth(value: &SigmaValue, level: usize, tree_version: u8) -
             bytes,
             canonical_bytes,
             legacy_bytes,
+            ..
         } => {
             let written = if tree_version < 3 {
                 legacy_bytes.as_ref().unwrap_or(canonical_bytes)

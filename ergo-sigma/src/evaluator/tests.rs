@@ -127,7 +127,6 @@ fn make_test_box() -> EvalBox {
         ],
         tokens: vec![([0x11; 32], 100), ([0x22; 32], 200)],
         raw_bytes: vec![0xDE, 0xAD, 0xBE, 0xEF],
-        register_bytes: Vec::new(),
     }
 }
 
@@ -810,10 +809,19 @@ fn expr_wire_bytes(e: &Expr) -> Vec<u8> {
     w.result()
 }
 
-// Build a self_box carrying exactly `register_bytes` and return its
-// bytesWithoutRef (0xC4). Only the register block drives the 0xC4 register
-// tail, so the prefix fields and parsed `registers` are placeholders.
+// Build a self_box whose registers are those `register_bytes` reads as, as
+// for a box read from the wire, and return its bytesWithoutRef (0xC4). Only
+// the registers drive the 0xC4 register tail; the prefix fields are
+// placeholders.
 fn bytes_with_no_ref_for_register_block(register_bytes: Vec<u8>) -> Vec<u8> {
+    let parsed = ergo_ser::register::read_registers(&mut ergo_primitives::reader::VlqReader::new(
+        &register_bytes,
+    ))
+    .expect("register block parses");
+    let mut registers: [Option<ergo_ser::register::RegisterValue>; 6] = Default::default();
+    for (slot, register) in registers.iter_mut().zip(parsed.registers) {
+        *slot = Some(register);
+    }
     let b = EvalBox {
         lazy_vals: Default::default(),
         creation_height: 0,
@@ -822,10 +830,9 @@ fn bytes_with_no_ref_for_register_block(register_bytes: Vec<u8>) -> Vec<u8> {
         id: [0u8; 32],
         transaction_id: [0u8; 32],
         output_index: 0,
-        registers: [None, None, None, None, None, None],
+        registers,
         tokens: Vec::new(),
         raw_bytes: Vec::new(),
-        register_bytes,
     };
     let ctx = ctx_with_self_box(&b);
     let expr = op(0xC4, Payload::One(Box::new(op(0xA7, Payload::Zero))));

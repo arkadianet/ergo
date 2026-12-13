@@ -642,7 +642,6 @@ fn build_dummy_self_box(
         registers: [None, None, None, None, None, None],
         tokens: vec![],
         raw_bytes,
-        register_bytes,
     })
 }
 
@@ -825,7 +824,6 @@ fn reduce_ctx_verdict(bytes: &[u8]) -> (Verdict, usize) {
             .map(|t| (*t.token_id.as_bytes(), t.amount))
             .collect(),
         raw_bytes,
-        register_bytes: candidate.register_bytes().to_vec(),
     };
     let inputs = [self_box];
     let ctx = ReductionContext {
@@ -1179,6 +1177,7 @@ mod tests {
                 has_size,
                 constant_segregation: false,
                 reserved_header_bits: 0,
+                has_deserialize: Default::default(),
                 constants: vec![],
                 body,
             };
@@ -1435,6 +1434,7 @@ mod tests {
                 has_size: true,
                 constant_segregation: false,
                 reserved_header_bits: 0,
+                has_deserialize: Default::default(),
                 constants: vec![],
                 body,
             };

@@ -343,8 +343,13 @@ impl Preflight {
                 bytes,
                 canonical_bytes,
                 legacy_bytes,
+                read_store,
             } => {
                 self.charge(bytes.len())?;
+                // A box kept as parsed holds at least its bytes again.
+                if read_store.parsed_box().is_some() {
+                    self.charge(bytes.len())?;
+                }
                 for cache in std::iter::once(canonical_bytes).chain(legacy_bytes.iter()) {
                     match cache {
                         Ok(bytes) => self.charge(bytes.len())?,

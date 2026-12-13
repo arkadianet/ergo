@@ -571,6 +571,7 @@ fn candidate_metrics_describe_retained_transactions_and_collected_fees() {
         has_size: true,
         constant_segregation: false,
         reserved_header_bits: 0,
+        has_deserialize: Default::default(),
         constants: vec![],
         body: Expr::Const {
             tpe: SigmaType::SSigmaProp,
@@ -692,6 +693,7 @@ fn required_transaction_trimmed_for_the_fee_transaction_is_reported_not_fatal() 
         has_size: true,
         constant_segregation: false,
         reserved_header_bits: 0,
+        has_deserialize: Default::default(),
         constants: vec![],
         body: Expr::Const {
             tpe: SigmaType::SSigmaProp,
@@ -875,6 +877,7 @@ fn candidate_keeps_user_transactions_when_fee_tokens_exceed_one_box() {
         has_size: true,
         constant_segregation: false,
         reserved_header_bits: 0,
+        has_deserialize: Default::default(),
         constants: vec![],
         body: Expr::Const {
             tpe: SigmaType::SSigmaProp,
@@ -2356,6 +2359,7 @@ fn benchmark_same_parent_full_refresh_proof_reuse() {
         has_size: true,
         constant_segregation: false,
         reserved_header_bits: 0,
+        has_deserialize: Default::default(),
         constants: Vec::new(),
         body: Expr::Const {
             tpe: SigmaType::SSigmaProp,
@@ -2936,6 +2940,7 @@ fn miner_key_spend_from(id: Digest32, seed: u8) -> (ErgoBox, ergo_mempool::pool:
         has_size: true,
         constant_segregation: false,
         reserved_header_bits: 0,
+        has_deserialize: Default::default(),
         constants: vec![],
         body: Expr::Op(IrNode {
             opcode: 0xD1,
