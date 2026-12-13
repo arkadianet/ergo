@@ -209,12 +209,18 @@ pub(super) fn read_ergo_tree_tracking_template(
             // The body shares Scala's reader, and with it the binding store,
             // including bindings made before a failure that is then wrapped.
             inner.set_val_bindings(r.val_bindings().cloned());
+            // It also shares the constant store: until `parse_body` installs
+            // this tree's own, the store `r` holds is current, both for
+            // placeholders in this tree's segregated constants (a box register
+            // value) and for a failure before them, which leaves it in place.
+            inner.replace_constant_store(r.constant_store().cloned());
             let parsed = parse_body(&mut inner, header, has_size, constant_segregation);
             r.set_val_bindings(inner.val_bindings().cloned());
             // Trees nested in the body that were kept unparsed.
             r.add_degraded_trees(inner.degraded_trees());
             // The body shares Scala's reader. A parse that fails leaves the
-            // constant store installed at the throw there (see `parse_body`);
+            // constant store installed at the throw there (see `parse_body`),
+            // or the one `r` holds when it fails before installing its own;
             // one that succeeds restores the store `r` holds.
             if parsed.is_err() {
                 r.replace_constant_store(inner.replace_constant_store(None));

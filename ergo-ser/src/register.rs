@@ -1,4 +1,4 @@
-use ergo_primitives::reader::{ReadError, VlqReader};
+use ergo_primitives::reader::{ConstantStore, ReadError, VlqReader};
 use ergo_primitives::writer::VlqWriter;
 
 use crate::error::WriteError;
@@ -207,7 +207,21 @@ pub(crate) fn read_register_value(r: &mut VlqReader) -> Result<(SigmaType, Sigma
             .ergo_tree_version()
             .or(r.activated_script_version())
             .unwrap_or(1);
-        let expr = parse_expr(r, 0, version)?;
+        // Outside any tree, sigma-state's reader holds an empty constant store
+        // (`SigmaSerializer.startReader`, `ErgoTransactionSerializer.parse`),
+        // so a placeholder there throws ArrayIndexOutOfBoundsException. Model
+        // it as a store of no constants for this value only; a store a script
+        // kept unparsed inside the value leaves stays for the rest of the parse.
+        // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/serialization/SigmaSerializer.scala#L22-L34
+        let outside_tree = r.constant_store().is_none();
+        if outside_tree {
+            r.replace_constant_store(Some(ConstantStore::Own(0)));
+        }
+        let expr = parse_expr(r, 0, version);
+        if outside_tree && r.constant_store() == Some(&ConstantStore::Own(0)) {
+            r.replace_constant_store(None);
+        }
+        let expr = expr?;
         // A placeholder inside the value takes its type from the reader's
         // constant store (`ConstantPlaceholderSerializer.parse`), which is the
         // enclosing script's or one a script kept unparsed left behind.
