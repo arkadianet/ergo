@@ -91,6 +91,9 @@ fn value_size(value: &SigmaValue, seen: &mut Seen) -> usize {
         SigmaValue::Opt(Some(value)) => {
             size_of::<SigmaValue>().saturating_add(value_size(value, seen))
         }
+        // A tuple or collection item kept as an expression: its nodes and the
+        // constants they hold, which can hold boxes and the stores they keep.
+        SigmaValue::Unevaluated(expr) => size_of::<Expr>().saturating_add(expr_size(expr, seen)),
         SigmaValue::Str(value) => value.capacity(),
         SigmaValue::BigInt(value) => (value.bits().div_ceil(8) as usize).saturating_mul(2),
         SigmaValue::SigmaProp(value) => sigma_size(value),
@@ -102,9 +105,9 @@ fn value_size(value: &SigmaValue, seen: &mut Seen) -> usize {
     }
 }
 
-fn box_size(box_: &ErgoBoxCandidate, seen: &mut Seen) -> usize {
-    let tree = box_.ergo_tree();
-    let nodes = preorder(&tree.body)
+/// The nodes of an expression and the values its leaves hold.
+fn expr_size(expr: &Expr, seen: &mut Seen) -> usize {
+    preorder(expr)
         .map(|(_, node)| {
             // Count boxed nodes and spare vector capacity conservatively. The wire
             // margin also covers leaf data, type descriptors and allocator overhead.
@@ -118,7 +121,12 @@ fn box_size(box_: &ErgoBoxCandidate, seen: &mut Seen) -> usize {
             };
             (2 * size_of::<Expr>()).saturating_add(extra)
         })
-        .sum::<usize>();
+        .sum::<usize>()
+}
+
+fn box_size(box_: &ErgoBoxCandidate, seen: &mut Seen) -> usize {
+    let tree = box_.ergo_tree();
+    let nodes = expr_size(&tree.body, seen);
     let registers = box_.additional_registers();
     size_of::<ErgoBoxCandidate>()
         .saturating_add(vector_size(&box_.tokens))
@@ -306,5 +314,65 @@ mod tests {
         // the chain's bytes sum to about 40 * 40 / 2 boxes of ~40 bytes.
         let levels: usize = (1..=40).map(|level| level * 40).sum();
         assert!(size(true) >= size(false) + levels);
+    }
+
+    /// A box candidate whose R4 is `(box A.value, box B.value)`:
+    /// two items kept as expressions, each over a box constant. Box A's
+    /// size-delimited script, a `Coll[Coll[Byte]]` of `pool` empty items
+    /// returned as the root, is kept unparsed (rule 1001) and leaves its
+    /// constants on the reader. Box B's R4 is `(placeholder 0, true)` when
+    /// `kept`, so box B keeps that store, else `(true, true)`.
+    fn candidate_with_expression_items(pool: u32, kept: bool) -> ErgoBoxCandidate {
+        let box_value = |script: &[u8], registers: &[u8]| {
+            let mut b = vec![0x01];
+            b.extend_from_slice(script);
+            b.extend_from_slice(&[0x00, 0x00]);
+            b.extend_from_slice(registers);
+            b.extend_from_slice(&[0; 33]);
+            b
+        };
+        let mut body = VlqWriter::new();
+        body.put_bytes(&[0x01, 0x1a]);
+        body.put_u32(pool);
+        body.put_bytes(&vec![0; pool as usize]);
+        body.put_bytes(&[0x73, 0x00]);
+        let body = body.result();
+        let mut script = VlqWriter::new();
+        script.put_u8(0x18);
+        script.put_u32(body.len() as u32);
+        script.put_bytes(&body);
+        let box_a = box_value(&script.result(), &[0x00]);
+        let box_b = box_value(
+            &[0x00, 0xd1, 0x01, 0x01],
+            if kept {
+                &[0x01, 0x86, 0x02, 0x73, 0x00, 0x01, 0x01]
+            } else {
+                &[0x01, 0x86, 0x02, 0x01, 0x01, 0x01, 0x01]
+            },
+        );
+        let mut w = VlqWriter::new();
+        w.put_u64(1_000_000);
+        w.put_bytes(&[0x00, 0x08, 0xcd]);
+        w.put_bytes(&hex::decode(KEY).unwrap());
+        w.put_bytes(&[0x00, 0x00, 0x01, 0x86, 0x02, 0xc1, 0x63]);
+        w.put_bytes(&box_a);
+        w.put_bytes(&[0xc1, 0x63]);
+        w.put_bytes(&box_b);
+        let bytes = w.result();
+        ergo_ser::ergo_box::read_ergo_box_candidate(&mut VlqReader::new(&bytes)).unwrap()
+    }
+
+    #[test]
+    fn stores_kept_under_expression_items_are_counted() {
+        let pool = 3000;
+        let kept = candidate_with_expression_items(pool, true);
+        assert!(matches!(
+            &kept.additional_registers().registers[0].value,
+            SigmaValue::Coll(CollValue::Values(items))
+                if items.iter().all(|item| matches!(item, SigmaValue::Unevaluated(_)))
+        ));
+        let size = |c: &ErgoBoxCandidate| box_size(c, &mut Seen::new());
+        let plain = candidate_with_expression_items(pool, false);
+        assert!(size(&kept) >= size(&plain) + pool as usize * size_of::<SigmaValue>());
     }
 }

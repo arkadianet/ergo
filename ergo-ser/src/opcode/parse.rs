@@ -62,6 +62,10 @@ pub fn parse_expr(r: &mut VlqReader, depth: usize, _tree_version: u8) -> Result<
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ValueTypes {
     pub(crate) tpe: Option<SigmaType>,
+    /// Where `tpe` is `None`: the type sigma-state's node keeps, which can
+    /// hold type variables (an `Option.map` whose receiver is not an
+    /// `Option` keeps `Option[R]`). Rule 1019 judges that type as it is.
+    pub(crate) generic: Option<SigmaType>,
     /// One entry per item of a `0x86` or `0x83` node, in order; empty for
     /// any other node.
     pub(crate) items: Vec<ValueTypes>,
@@ -400,8 +404,17 @@ fn parse_typed_expr(
             }) => item_types,
             _ => Vec::new(),
         };
+        let generic = match &tpe {
+            Some(_) => None,
+            None => types
+                .constructor_children
+                .last()
+                .and_then(|siblings| siblings.last())
+                .and_then(|t| t.as_ref().ok().cloned().flatten()),
+        };
         stack.push(ValueTypes {
             tpe: tpe.clone(),
+            generic,
             items,
         });
     }

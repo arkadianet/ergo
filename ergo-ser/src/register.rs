@@ -502,9 +502,12 @@ fn stored_child_value(
     if let Ok(value) = expr_to_register_value(expr, parsed, constants) {
         return Ok(value);
     }
-    let tpe = match &parsed.tpe {
-        Some(tpe) => tpe.clone(),
-        None => crate::ergo_tree::determinable_root_type_of(expr, constants)
+    let tpe = match (&parsed.tpe, &parsed.generic) {
+        (Some(tpe), _) => tpe.clone(),
+        // sigma-state's `CheckV6Type` reads the node's own type, type
+        // variables and all, so an `Option[R]` item fails rule 1019.
+        (None, Some(generic)) if type_has_v6_only_type(generic) => generic.clone(),
+        (None, _) => crate::ergo_tree::determinable_root_type_of(expr, constants)
             .ok_or_else(|| ReadError::InvalidData("cannot determine stored child type".into()))?,
     };
     Ok((tpe, SigmaValue::Unevaluated(Box::new(expr.clone()))))
@@ -519,6 +522,7 @@ fn item_types(
 ) -> &crate::opcode::ValueTypes {
     static NONE: crate::opcode::ValueTypes = crate::opcode::ValueTypes {
         tpe: None,
+        generic: None,
         items: Vec::new(),
     };
     match parsed.items.get(i) {
