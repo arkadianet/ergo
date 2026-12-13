@@ -335,6 +335,29 @@ where
             if fails_in_script_reading_past_its_size(&v1.retained_boxes(), input, &b1, &e) {
                 return Outcome::WriteRejected;
             }
+            // The look-ahead of the strip passes (see `fails_in_box_reading_past_itself`
+            // in the strip loop below) can fail the first read too: a retained
+            // box reads past its own end, and the writer rewrites the bytes it
+            // reads there or the box itself (a stripped cast, the actual size of
+            // a size-delimited script that parsed in fewer bytes than it
+            // declared). sigma-state 6.0.6 and 6.0.7 share this: for the
+            // rewritten-box-lookahead row in nightly_roundtrip_2026_12_14.tsv
+            // they accept the input, write exactly our bytes and reject them
+            // with the same error (type prefix 0). Exempt it under the same
+            // check as the strip loop: a pending strip or a rewritten box, and
+            // an error that is exactly the error of a box that runs out of input
+            // when read alone, read in place where it appears in our bytes,
+            // verbatim or in the form the standalone box writer gives for it;
+            // every other box verbatim or in that form.
+            if (v1.has_pending_upcast_strip()
+                || v1
+                    .retained_boxes()
+                    .iter()
+                    .any(|bx| !contains(&b1, bx.received)))
+                && fails_in_box_reading_past_itself(&v1.retained_boxes(), input, &b1, &e)
+            {
+                return Outcome::WriteRejected;
+            }
             // Pre-v3, both writers strip `Upcast(Const)` to the bare constant,
             // so an operand keeps its pre-cast type on re-read and can fail a
             // type check the cast satisfied (a collection item's type, a
@@ -528,9 +551,10 @@ where
             // writes exactly our bytes at every pass and rejects the same
             // pass for the same reason. Exempt only that: a pending strip or a
             // rewritten box, and an error that is exactly the error of a box
-            // verbatim in the new bytes, read in place, that runs out of input
-            // when read alone; every other box verbatim, or in the written
-            // form the standalone box writer gives for it.
+            // that runs out of input when read alone, read in place where it
+            // appears in the new bytes, verbatim or in the written form the
+            // standalone box writer gives for it; every other box verbatim, or
+            // in that form.
             Err(e)
                 if (value.has_pending_upcast_strip()
                     || value
@@ -799,11 +823,13 @@ fn written_form_is_standalone(read_from: &[u8], received: &[u8], form: &[u8]) ->
     })
 }
 
-/// Whether `error`, the failure to read `bytes`, is the failure of a retained
-/// box that reads past itself: the box runs out of input when read alone,
-/// and read in place where it appears verbatim in `bytes` fails with `error`.
-/// Every other box appears verbatim, or in a written form that the standalone
-/// box writer gives for it as read from `read_from`.
+/// Whether `error`, the failure to read `bytes` (written from a value read
+/// from `read_from`), is the failure of a retained box that reads past
+/// itself: the box runs out of input when read alone, and read in place
+/// where it appears in `bytes` in one of its [`checked_forms`] (verbatim, or
+/// in the written form that the standalone box writer gives for it as read
+/// from `read_from`) fails with `error`. Every other box appears in one of
+/// its checked forms too.
 fn fails_in_box_reading_past_itself(
     boxes: &[parity::RetainedBox<'_>],
     read_from: &[u8],
@@ -816,14 +842,15 @@ fn fails_in_box_reading_past_itself(
         ergo_ser::ergo_box::read_accepted_ergo_box(&mut r)
             .is_err_and(|inner| format!("{inner:?}") == format!("{error:?}"))
     };
-    boxes.iter().all(|bx| {
-        contains(bytes, bx.received)
-            || bx.written.iter().any(|form| {
-                contains(bytes, form) && written_form_is_standalone(read_from, bx.received, form)
-            })
-    }) && boxes.iter().any(|bx| {
-        box_runs_out_alone(bx.received) && occurrences(bytes, bx.received).any(fails_in_place)
-    })
+    boxes
+        .iter()
+        .all(|bx| !checked_forms(bx, read_from, bytes).is_empty())
+        && boxes.iter().any(|bx| {
+            box_runs_out_alone(bx.received)
+                && checked_forms(bx, read_from, bytes)
+                    .into_iter()
+                    .any(|form| occurrences(bytes, form).any(fails_in_place))
+        })
 }
 
 /// The start of the script of the box whose bytes start at `at` in `bytes`,
@@ -3061,6 +3088,7 @@ mod tests {
                     include_str!("../../test-vectors/scala/sigma/nightly_roundtrip_2026_12_04.tsv"),
                     include_str!("../../test-vectors/scala/sigma/nightly_roundtrip_2026_12_05.tsv"),
                     include_str!("../../test-vectors/scala/sigma/nightly_roundtrip_2026_12_13.tsv"),
+                    include_str!("../../test-vectors/scala/sigma/nightly_roundtrip_2026_12_14.tsv"),
                 ]
                 .iter()
                 .flat_map(|tsv| tsv.lines())
@@ -4763,8 +4791,12 @@ mod tests {
                 fails_in_script_reading_past_its_size(&boxes, &input, &written, &error),
                 "{name}"
             );
-            assert!(
-                !fails_in_box_reading_past_itself(&boxes, &input, &written, &error),
+            // Past the box (also in the tree with a size field), the failing
+            // box also runs out of input when read alone, and its written form
+            // fails in place with the same error.
+            assert_eq!(
+                fails_in_box_reading_past_itself(&boxes, &input, &written, &error),
+                [SCRIPT_LOOKAHEAD_PAST_BOX, SCRIPT_LOOKAHEAD_SIZED_TREE].contains(&name),
                 "{name}"
             );
             for surface in ["sigma_expr", "ergo_tree"] {
@@ -4775,6 +4807,76 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A fuzzer-generated tree whose written bytes fail in a box that reads
+    /// past its own end and that the writer rewrote: its script, declared
+    /// longer than it parses, is written with its actual size and one cast
+    /// stripped. sigma-state 6.0.6 and 6.0.7 write the same bytes and reject
+    /// them with the same error (the rewritten-box-lookahead row in
+    /// nightly_roundtrip_2026_12_14.tsv).
+    #[test]
+    fn rewritten_box_lookahead_fails_in_the_box_in_its_written_form() {
+        let (input, tree, written, error) =
+            written_tree_error("mutation-2026-12-13-rewritten-box-lookahead");
+        assert_eq!(
+            format!("{error:?}"),
+            "HardReject(\"type prefix 0 is not a valid type code (Scala InvalidTypePrefix)\")"
+        );
+        let boxes = tree.retained_boxes();
+        // The other exemptions do not explain it: a box whose script parsed is
+        // rewritten, and the failing box's script parsed where it was received.
+        assert!(!boxes_reappear(&boxes, &input, &written));
+        assert!(!fails_in_script_reading_past_its_size(
+            &boxes, &input, &written, &error
+        ));
+        assert!(fails_in_box_reading_past_itself(
+            &boxes, &input, &written, &error
+        ));
+        // The failing box runs out alone, is only in its written form, and
+        // fails there.
+        let failing: Vec<_> = boxes
+            .iter()
+            .filter(|bx| box_runs_out_alone(bx.received))
+            .collect();
+        let [failing] = &failing[..] else {
+            panic!("one box runs out alone")
+        };
+        assert!(!contains(&written, failing.received));
+        let [form] = &checked_forms(failing, &input, &written)[..] else {
+            panic!("one checked form")
+        };
+        let at = find(&written, form).unwrap();
+        assert!(box_fails_in_place(&written, at, &error));
+        // Without a written form of the failing box, or with any other error,
+        // it is not exempt.
+        let unwritten: Vec<_> = boxes
+            .iter()
+            .map(|bx| parity::RetainedBox {
+                received: bx.received,
+                written: if std::ptr::eq(bx, *failing) {
+                    vec![]
+                } else {
+                    bx.written.clone()
+                },
+                in_unevaluated: bx.in_unevaluated,
+            })
+            .collect();
+        assert!(!fails_in_box_reading_past_itself(
+            &unwritten, &input, &written, &error
+        ));
+        let other = ReadError::HardReject("type prefix 1".into());
+        assert!(!fails_in_box_reading_past_itself(
+            &boxes, &input, &written, &other
+        ));
+        for surface in ["sigma_expr", "ergo_tree"] {
+            assert_eq!(
+                (registry(Some(surface))[0].run)(&input),
+                Outcome::WriteRejected,
+                "{surface}"
+            );
+        }
+        crate::fuzz::fuzz_one("sigma_expr", &input);
     }
 
     /// The declared region of a box's size-delimited script, and whether the
