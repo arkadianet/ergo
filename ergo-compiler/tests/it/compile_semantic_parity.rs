@@ -679,7 +679,6 @@ fn build_dummy_self_box(tree: &ErgoTree, script_bytes: Vec<u8>) -> Result<EvalBo
         registers: [None, None, None, None, None, None],
         tokens: vec![],
         raw_bytes,
-        register_bytes,
     })
 }
 

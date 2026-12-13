@@ -225,7 +225,6 @@ fn extract_bytes_with_no_ref_canonicalizes_register_ge() {
         ],
         tokens: Vec::new(),
         raw_bytes,
-        register_bytes: ergo_box.candidate.register_bytes().to_vec(),
     };
     let ctx = ctx_with_self_box(&b);
     let expr = op(0xC4, Payload::One(Box::new(op(0xA7, Payload::Zero))));

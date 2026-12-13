@@ -971,7 +971,6 @@ mod tests {
             registers: [None, None, None, None, None, None],
             tokens: vec![],
             raw_bytes: vec![],
-            register_bytes: vec![0u8],
         };
         let inputs = [self_box];
         let ctx = ReductionContext {

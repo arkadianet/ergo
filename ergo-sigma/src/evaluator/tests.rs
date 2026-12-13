@@ -127,7 +127,6 @@ fn make_test_box() -> EvalBox {
         ],
         tokens: vec![([0x11; 32], 100), ([0x22; 32], 200)],
         raw_bytes: vec![0xDE, 0xAD, 0xBE, 0xEF],
-        register_bytes: Vec::new(),
     }
 }
 
@@ -834,7 +833,6 @@ fn bytes_with_no_ref_for_register_block(register_bytes: Vec<u8>) -> Vec<u8> {
         registers,
         tokens: Vec::new(),
         raw_bytes: Vec::new(),
-        register_bytes,
     };
     let ctx = ctx_with_self_box(&b);
     let expr = op(0xC4, Payload::One(Box::new(op(0xA7, Payload::Zero))));

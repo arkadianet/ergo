@@ -1157,7 +1157,6 @@ mod evaluated_value_reduce_parity_tests {
         for (i, rv) in regs.registers.iter().enumerate() {
             self_box.registers[i] = Some(rv.clone());
         }
-        self_box.register_bytes = reg_bytes;
         let inputs = [self_box];
 
         let ctx = ReductionContext {
