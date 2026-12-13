@@ -356,8 +356,10 @@ where
             // check as the strip loop: a pending strip or a rewritten box, and
             // an error that is exactly the error of a box that runs out of input
             // when read alone, read in place where it appears in our bytes,
-            // verbatim or in the form the standalone box writer gives for it;
-            // every other box verbatim or in that form.
+            // verbatim or in the form the standalone box writer gives for it,
+            // and whose form reads to its end where the box was received; every
+            // other box verbatim or in that form, and read in place unless it
+            // reads past its own bytes (see `fails_in_box_reading_past_itself`).
             if (v1.has_pending_upcast_strip()
                 || v1
                     .retained_boxes()
@@ -564,8 +566,10 @@ where
             // rewritten box, and an error that is exactly the error of a box
             // that runs out of input when read alone, read in place where it
             // appears in the new bytes, verbatim or in the written form the
-            // standalone box writer gives for it; every other box verbatim, or
-            // in that form.
+            // standalone box writer gives for it, and whose form reads to its
+            // end where the box was received; every other box verbatim or in
+            // that form, and read in place unless it reads past its own bytes
+            // (see `fails_in_box_reading_past_itself`).
             Err(e)
                 if (value.has_pending_upcast_strip()
                     || value
@@ -834,13 +838,37 @@ fn written_form_is_standalone(read_from: &[u8], received: &[u8], form: &[u8]) ->
     })
 }
 
+/// Whether `form`, a form of the box received as `received` in `read_from`,
+/// put back in place of the received bytes there, reads to exactly its own
+/// end: the received bytes themselves, or a written form whose own bytes read
+/// as the received ones did, with the same bytes after them.
+fn form_reads_where_received(read_from: &[u8], received: &[u8], form: &[u8]) -> bool {
+    form == received
+        || occurrences(read_from, received).any(|at| {
+            let spliced = [&read_from[..at], form, &read_from[at + received.len()..]].concat();
+            read_box_in_place(&spliced, at, form.len()).is_some()
+        })
+}
+
 /// Whether `error`, the failure to read `bytes` (written from a value read
 /// from `read_from`), is the failure of a retained box that reads past
-/// itself: the box runs out of input when read alone, and read in place
-/// where it appears in `bytes` in one of its [`checked_forms`] (verbatim, or
-/// in the written form that the standalone box writer gives for it as read
-/// from `read_from`) fails with `error`. Every other box appears in one of
-/// its checked forms too.
+/// itself:
+/// - the box runs out of input when read alone, and read in place where it
+///   appears in `bytes` in one of its [`checked_forms`] (verbatim, or in the
+///   written form that the standalone box writer gives for it as read from
+///   `read_from`) fails with `error`;
+/// - that form is sound on its own: put back where the box was received in
+///   `read_from`, it reads there to exactly its own end, as the received
+///   bytes did. So the failure comes from the bytes the box reads past its
+///   end, not from its own;
+/// - every other box appears in one of its checked forms, and one that can
+///   read no further than its own bytes reads in place in `bytes` to exactly
+///   the end of such a form, so a fault the tree or register writer leaves in
+///   it still reports a Bug. A box can read further when, read in place where
+///   it was received, it reads to exactly its end and either runs out of
+///   input alone or kept a size-delimited tree unparsed (its script, or a
+///   tree nested in it that read past its declared size, the box-field
+///   look-ahead).
 fn fails_in_box_reading_past_itself(
     boxes: &[parity::RetainedBox<'_>],
     read_from: &[u8],
@@ -853,15 +881,31 @@ fn fails_in_box_reading_past_itself(
         ergo_ser::ergo_box::read_accepted_ergo_box(&mut r)
             .is_err_and(|inner| format!("{inner:?}") == format!("{error:?}"))
     };
-    boxes
-        .iter()
-        .all(|bx| !checked_forms(bx, read_from, bytes).is_empty())
-        && boxes.iter().any(|bx| {
-            box_runs_out_alone(bx.received)
-                && checked_forms(bx, read_from, bytes)
-                    .into_iter()
-                    .any(|form| occurrences(bytes, form).any(fails_in_place))
+    let reads_in_place = |form: &[u8]| {
+        occurrences(bytes, form).any(|at| read_box_in_place(bytes, at, form.len()).is_some())
+    };
+    let reads_further = |bx: &parity::RetainedBox<'_>| {
+        occurrences(read_from, bx.received).any(|at| {
+            read_box_in_place(read_from, at, bx.received.len())
+                .is_some_and(|read| read.degraded_trees > 0 || box_runs_out_alone(bx.received))
         })
+    };
+    boxes.iter().enumerate().any(|(failing_at, failing)| {
+        box_runs_out_alone(failing.received)
+            && checked_forms(failing, read_from, bytes)
+                .into_iter()
+                .any(|form| {
+                    form_reads_where_received(read_from, failing.received, form)
+                        && occurrences(bytes, form).any(fails_in_place)
+                })
+            && boxes.iter().enumerate().all(|(at, bx)| {
+                let forms = checked_forms(bx, read_from, bytes);
+                !forms.is_empty()
+                    && (at == failing_at
+                        || reads_further(bx)
+                        || forms.into_iter().any(reads_in_place))
+            })
+    })
 }
 
 /// The start of the script of the box whose bytes start at `at` in `bytes`,
@@ -4462,7 +4506,7 @@ mod tests {
         }
     }
 
-    /// Two retained boxes with the same received bytes: the failure is
+    /// A retained box whose received bytes appear twice: the failure is
     /// matched at any copy of them, here the second, which runs out of input
     /// where the first reads in place as a whole box.
     #[test]
@@ -4481,7 +4525,7 @@ mod tests {
         };
         assert!(read_at(1).is_ok());
         let error = read_at(second).unwrap_err();
-        let value = SigmaValue::Tuple(vec![SigmaValue::OpaqueBoxBytes(short_box.clone()); 2]);
+        let value = SigmaValue::Tuple(vec![SigmaValue::OpaqueBoxBytes(short_box.clone())]);
         let boxes = value.retained_boxes();
         assert!(fails_in_box_reading_past_itself(
             &boxes,
@@ -4933,6 +4977,18 @@ mod tests {
         };
         let at = find(&written, form).unwrap();
         assert!(box_fails_in_place(&written, at, &error));
+        // Its own bytes are sound: put back where it was received, the form
+        // reads to exactly its end. With its script's root written wrong
+        // (type prefix 0), it does not.
+        assert!(form_reads_where_received(&input, failing.received, form));
+        let mut broken = form.to_vec();
+        assert_eq!(broken[4], 0xd1);
+        broken[4] = 0;
+        assert!(!form_reads_where_received(
+            &input,
+            failing.received,
+            &broken
+        ));
         // Without a written form of the failing box, or with any other error,
         // it is not exempt.
         let unwritten: Vec<_> = boxes
@@ -5066,6 +5122,15 @@ mod tests {
         let mut with_short = copied(&boxes);
         with_short.push(short);
         assert!(!fails_in_script_reading_past_its_size(
+            &with_short,
+            &read_from,
+            &bytes,
+            &error
+        ));
+        // Nor is it the failure of a box reading past itself: the short box
+        // did not read where it was received either, so it is not excused
+        // from reading in place.
+        assert!(!fails_in_box_reading_past_itself(
             &with_short,
             &read_from,
             &bytes,
