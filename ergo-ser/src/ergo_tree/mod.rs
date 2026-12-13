@@ -48,7 +48,7 @@ pub use type_infer::{
 const VERSION_MASK: u8 = 0x07;
 const SIZE_FLAG: u8 = 0x08;
 const CONSTANT_SEGREGATION_FLAG: u8 = 0x10;
-const RESERVED_HEADER_MASK: u8 = 0xE0;
+pub(crate) const RESERVED_HEADER_MASK: u8 = 0xE0;
 
 /// Soft initial reservation cap for an ErgoTree's segregated constants.
 /// The reference count is `getUInt().toInt`: Rust reads its wrapped signed

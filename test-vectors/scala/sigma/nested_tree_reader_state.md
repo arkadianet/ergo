@@ -109,10 +109,18 @@ box candidate read from the wire), as `P:<reduced proposition>|<cost>`.
   at that point reduce; the box value is never read again by sigma-state. The
   node reads an `SBox` constant again when it evaluates it, under the store
   kept with the value for this purpose (`BoxReadStore`).
-- `body_box_script_kept_unparsed_by_position_limit`: the JVM reduces the tree.
-  The node's test skips this row: the box's script is kept unparsed because
-  its 4096-byte window runs past the end of the box, and the node's second
-  read of the box from its own bytes fails there. This predates the change.
+- `body_box_script_kept_unparsed_by_position_limit`, `kept_box_*`: a box
+  constant whose script (or a script in a box in its register, or in its own
+  script's constants) is read up to the script's 4096-byte window, past the
+  end of the box, and kept unparsed there. The input runs on past the tree to
+  supply those bytes. sigma-state keeps the box it parsed: its value, bytes,
+  id, `bytesWithoutRef`, `creationInfo`, registers and `Global.serialize`
+  evaluate. Read from its own bytes alone, the box would end inside the
+  script's window and fail to read, so the node keeps such a box as parsed
+  (`BoxReadStore::parsed_box`). `kept_box_in_script_constants_*` expect the
+  written form of `TrueLeaf` (`0101`), which differs from the received `7f`.
+- `box_script_kept_unparsed_in_box_serialize`: a box script kept unparsed by
+  rule 1001 within the box; `Global.serialize` of the box evaluates.
 - `body_nested_box_register_tuple_placeholder*`,
   `body_box_tuple_nested_box_register_tuple_placeholder`: the placeholder is in
   a box nested in a register of the box constant; the node keeps the store

@@ -368,6 +368,23 @@ fn expr_to_register_value(
     }
 }
 
+/// The expression a register value is written as: a constant, or the node
+/// `ValueSerializer` keeps for it (`CreateTuple`, `ConcreteCollection`,
+/// `GroupGenerator`, or a stored expression).
+pub fn register_expr(reg: &RegisterValue) -> Result<Expr, WriteError> {
+    match (&reg.tpe, &reg.value) {
+        (SigmaType::STuple(_), SigmaValue::Coll(CollValue::Values(_)))
+        | (SigmaType::SGroupElement, SigmaValue::GroupGenerator)
+        | (_, SigmaValue::ConcreteCollection { .. }) => {
+            register_value_to_expr(&reg.tpe, &reg.value)
+        }
+        _ => Ok(Expr::Const {
+            tpe: reg.tpe.clone(),
+            val: reg.value.clone(),
+        }),
+    }
+}
+
 /// Convert a typed register value back to an expression for serialization.
 fn register_value_to_expr(tpe: &SigmaType, val: &SigmaValue) -> Result<Expr, WriteError> {
     match (tpe, val) {

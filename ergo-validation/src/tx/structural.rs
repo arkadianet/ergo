@@ -236,6 +236,12 @@ fn value_has_func(v: &ergo_ser::sigma_value::SigmaValue) -> bool {
             type_has_func(elem_type) || items.iter().any(value_has_func)
         }
         SigmaValue::Opt(Some(inner)) => value_has_func(inner),
+        SigmaValue::CanonicalBoxBytes { read_store, .. } if read_store.parsed_box().is_some() => {
+            // Reading the bytes alone could end differently; see `BoxReadStore`.
+            read_store.parsed_box().is_some_and(|b| {
+                registers_hold_func_type(&b.candidate.additional_registers().registers)
+            })
+        }
         SigmaValue::OpaqueBoxBytes(bytes) | SigmaValue::CanonicalBoxBytes { bytes, .. } => {
             let mut r =
                 ergo_primitives::reader::VlqReader::new(bytes).with_activated_script_version(3);

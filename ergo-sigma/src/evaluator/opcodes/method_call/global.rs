@@ -476,9 +476,30 @@ fn serialize_leaf_value(
     cx: &mut EvalCtx<'_>,
 ) -> Result<(), EvalError> {
     let (tpe, sv) = crate::evaluator::helpers::value_to_typed_sigma(value, Some(cx.ctx))?;
-    visit_serialization_puts(&tpe, &sv, cx.ctx.ergo_tree_version, &mut |delta| {
-        add_method_cost(cx.cost, delta)
-    })?;
+    let ctx = cx.ctx;
+    let version = ctx.ergo_tree_version;
+    let mut charge = |delta| add_method_cost(cx.cost, delta);
+    match value {
+        // From the box as evaluated: its bytes, read again, would not give
+        // back a register that holds a box kept as parsed or an item typed
+        // by a constant store (`BoxReadStore`).
+        Value::InlineBox(_) | Value::SelfBox | Value::BoxRef { .. } => {
+            let b = crate::evaluator::helpers::resolve_box(value, ctx)?;
+            let script_len = match &b.lazy_vals.serialized_script {
+                Some(script) => script
+                    .as_ref()
+                    .map_err(|error| EvalError::TypeError {
+                        expected: "serializable box script",
+                        got: error.clone(),
+                    })?
+                    .len(),
+                None => b.script_bytes.len(),
+            };
+            let registers = b.registers.iter().flatten();
+            visit_box_puts(script_len, b.tokens.len(), registers, version, &mut charge)?;
+        }
+        _ => visit_serialization_puts(&tpe, &sv, version, &mut charge)?,
+    }
     ergo_ser::sigma_value::write_value(writer, &tpe, &sv).map_err(|e| EvalError::TypeError {
         expected: "serializable value for SGlobal.serialize",
         got: format!("{e:?}"),
@@ -737,39 +758,35 @@ fn visit_serialization_puts(
             }
         }
         (T::SBox, Sv::OpaqueBoxBytes(bytes) | Sv::CanonicalBoxBytes { bytes, .. }) => {
-            let mut r = ergo_primitives::reader::VlqReader::new(bytes);
-            let candidate =
-                ergo_ser::ergo_box::read_accepted_ergo_box_candidate(&mut r).map_err(|e| {
-                    EvalError::TypeError {
-                        expected: "parseable SBox bytes for SGlobal.serialize cost",
-                        got: format!("box parse error: {e}"),
+            let read_store = match sv {
+                Sv::CanonicalBoxBytes { read_store, .. } => Some(read_store),
+                _ => None,
+            };
+            let read_again;
+            let candidate = match read_store.and_then(|read| read.parsed_box()) {
+                // Reading the bytes alone could end differently; see
+                // `BoxReadStore`.
+                Some(parsed) => &parsed.candidate,
+                None => {
+                    let mut r = ergo_primitives::reader::VlqReader::new(bytes);
+                    if let Some(read_store) = read_store {
+                        r.replace_constant_store(read_store.store().cloned());
                     }
-                })?;
-            charge(3)?;
-            charge(3 + candidate.ergo_tree_bytes().len() as u64)?;
-            charge(1)?;
-            for _ in &candidate.tokens {
-                charge(35)?;
-                charge(3)?;
-            }
-            charge(1)?;
-            let registers = ergo_ser::register::split_register_bytes(candidate.register_bytes())
-                .map_err(|e| EvalError::TypeError {
-                    expected: "parseable SBox register bytes for SGlobal.serialize cost",
-                    got: format!("register split error: {e}"),
-                })?;
-            for bytes in registers {
-                let mut r = ergo_primitives::reader::VlqReader::new(&bytes);
-                let expr = ergo_ser::opcode::parse_expr(&mut r, 0, 0).map_err(|e| {
-                    EvalError::TypeError {
-                        expected: "parseable register value for SGlobal.serialize cost",
-                        got: format!("register parse error: {e}"),
-                    }
-                })?;
-                visit_expr_puts(&expr, version, charge)?;
-            }
-            charge(35)?;
-            charge(3)?;
+                    read_again = ergo_ser::ergo_box::read_accepted_ergo_box_candidate(&mut r)
+                        .map_err(|e| EvalError::TypeError {
+                            expected: "parseable SBox bytes for SGlobal.serialize cost",
+                            got: format!("box parse error: {e}"),
+                        })?;
+                    &read_again
+                }
+            };
+            visit_box_puts(
+                candidate.ergo_tree_bytes().len(),
+                candidate.tokens.len(),
+                &candidate.additional_registers().registers,
+                version,
+                charge,
+            )?;
         }
         _ => {
             return Err(EvalError::TypeError {
@@ -793,6 +810,37 @@ fn visit_type_puts(
     for _ in w.result() {
         charge(1)?;
     }
+    Ok(())
+}
+
+/// `ErgoBox.sigmaSerializer`: value, script, creation height, tokens, the
+/// register block, then the transaction id and output index.
+fn visit_box_puts<'r>(
+    script_len: usize,
+    token_count: usize,
+    registers: impl IntoIterator<Item = &'r ergo_ser::register::RegisterValue>,
+    version: u8,
+    charge: &mut impl FnMut(u64) -> Result<(), EvalError>,
+) -> Result<(), EvalError> {
+    charge(3)?;
+    charge(3 + script_len as u64)?;
+    charge(1)?;
+    for _ in 0..token_count {
+        charge(35)?;
+        charge(3)?;
+    }
+    charge(1)?;
+    // The parsed values, as Scala writes them.
+    for register in registers {
+        let expr =
+            ergo_ser::register::register_expr(register).map_err(|e| EvalError::TypeError {
+                expected: "serializable register value for SGlobal.serialize cost",
+                got: e.to_string(),
+            })?;
+        visit_expr_puts(&expr, version, charge)?;
+    }
+    charge(35)?;
+    charge(3)?;
     Ok(())
 }
 
