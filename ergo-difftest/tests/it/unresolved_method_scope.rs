@@ -46,5 +46,5 @@ fn unresolved_method_scope_matches_jvm() {
         }
         checked += 1;
     }
-    assert_eq!(checked, 86);
+    assert_eq!(checked, 150);
 }

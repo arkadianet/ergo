@@ -406,23 +406,16 @@ fn serde_json_preserves_context_extension_key_order() {
 /// tree carrying the v6 `SGlobal.deserializeTo` MethodCall with its
 /// trailing explicit type byte (oracle vector
 /// `test-vectors/scala/sigma/v6_methodcall_typeargs_v0_header/`).
-/// Header version 0 is within `MAX_SUPPORTED_TREE_VERSION`, so Submit
-/// must accept it and canonicalize to the input bytes — matching
-/// Scala's post-EIP-50 acceptance of its own compiler output.
-/// Pre-activation Scala submit-rejects via version-context method
-/// lookup; the Rust equivalent rejection is evaluation-time
-/// `require_method_version`, not the decode layer.
+/// The tree has no size field and its version 0 method registry does not
+/// have the method, so sigma-state 6.0.6 and 6.0.7 reject it at activated
+/// version 3, as a script, an output and in a transaction
+/// (`test-vectors/scala/sigma/unresolved_method_scope.tsv`, rows
+/// `v0_header_*`). Submit rejects it too.
 #[test]
-fn decode_ergo_tree_submit_accepts_v0_header_v6_typearg_tree() {
+fn decode_ergo_tree_submit_rejects_v0_header_v6_typearg_tree() {
     let hex_str = "1002040004c801d191db6809dc6a04dd01e4c6b2a4730000040e687301";
-    let (tree, canonical) =
+    let error =
         ergo_rest_json::decode_ergo_tree_canonicalize_with_mode(hex_str, DecodeMode::Submit)
-            .expect("Submit decode of a v0-header tree with a v6 type-arg method call");
-    assert_eq!(tree.version, 0, "header version");
-    assert!(!tree.has_size, "sizeless tree");
-    assert_eq!(
-        canonical,
-        hex::decode(hex_str).unwrap(),
-        "canonical bytes must be the input bytes",
-    );
+            .expect_err("Submit decode of a v0-header tree with a v6 type-arg method call");
+    assert!(error.1.contains("106:4"), "{error:?}");
 }
