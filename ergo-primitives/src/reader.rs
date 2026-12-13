@@ -82,6 +82,11 @@ pub struct VlqReader<'a> {
     /// means the reader may be partway through a Scala reader whose earlier
     /// bindings it never saw, so absence proves nothing.
     val_bindings: Option<std::collections::BTreeSet<u32>>,
+    /// The type each binding on this reader was given, as Scala's
+    /// `valDefTypeStore` holds it: the last write for each id wins. Kept
+    /// whether or not [`val_bindings`](Self::val_bindings) is tracked, and
+    /// held for the parser, which knows the type (see [`BindingTypes`]).
+    binding_types: Option<BindingTypes>,
     /// Low-level override for embeddable type-table membership. Ordinary trees
     /// select the table from their header; headerless typed-expression contexts
     /// may explicitly select another table. This does not certify whole-tree
@@ -159,6 +164,7 @@ pub struct ReaderMark {
     ergo_tree_version: Option<u8>,
     constant_store: Option<ConstantStore>,
     val_bindings: Option<std::collections::BTreeSet<u32>>,
+    binding_types: Option<BindingTypes>,
     embeddable_activated_version: Option<u8>,
     trusted: bool,
     activated_script_version: Option<u8>,
@@ -291,6 +297,25 @@ impl ConstantStore {
     }
 }
 
+/// The types of the bindings on a reader, held for the parser that knows
+/// the type ([`VlqReader::binding_types`]). Cloning shares them; a write
+/// through [`VlqReader::binding_types_mut`] copies them first if shared.
+#[derive(Clone)]
+pub struct BindingTypes(std::sync::Arc<dyn std::any::Any + Send + Sync>);
+
+impl BindingTypes {
+    /// The types, if they are held as a `T`.
+    pub fn get<T: std::any::Any>(&self) -> Option<&T> {
+        self.0.downcast_ref()
+    }
+}
+
+impl std::fmt::Debug for BindingTypes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BindingTypes")
+    }
+}
+
 /// The constants of a tree kept unparsed, as its parser left them. The reader
 /// crate does not know their type; the parser that stored them reads them
 /// back with [`UnrestoredConstantStore::get`].
@@ -352,6 +377,7 @@ impl<'a> VlqReader<'a> {
             ergo_tree_version: None,
             constant_store: None,
             val_bindings: None,
+            binding_types: None,
             embeddable_activated_version: None,
             trusted: false,
             activated_script_version: None,
@@ -378,6 +404,7 @@ impl<'a> VlqReader<'a> {
             ergo_tree_version,
             constant_store,
             val_bindings,
+            binding_types,
             embeddable_activated_version,
             trusted,
             activated_script_version,
@@ -399,6 +426,7 @@ impl<'a> VlqReader<'a> {
             ergo_tree_version: *ergo_tree_version,
             constant_store: constant_store.clone(),
             val_bindings: val_bindings.clone(),
+            binding_types: binding_types.clone(),
             embeddable_activated_version: *embeddable_activated_version,
             trusted: *trusted,
             activated_script_version: *activated_script_version,
@@ -427,6 +455,7 @@ impl<'a> VlqReader<'a> {
             ergo_tree_version,
             constant_store,
             val_bindings,
+            binding_types,
             embeddable_activated_version,
             trusted,
             activated_script_version,
@@ -447,6 +476,7 @@ impl<'a> VlqReader<'a> {
         *ergo_tree_version = mark.ergo_tree_version;
         *constant_store = mark.constant_store;
         *val_bindings = mark.val_bindings;
+        *binding_types = mark.binding_types;
         *embeddable_activated_version = mark.embeddable_activated_version;
         *trusted = mark.trusted;
         *activated_script_version = mark.activated_script_version;
@@ -720,6 +750,35 @@ impl<'a> VlqReader<'a> {
     /// Replace the tracked bindings (see [`Self::val_bindings`]).
     pub fn set_val_bindings(&mut self, bindings: Option<std::collections::BTreeSet<u32>>) {
         self.val_bindings = bindings;
+    }
+
+    /// The types of the bindings made on this reader, if any was recorded.
+    pub fn binding_types(&self) -> Option<&BindingTypes> {
+        self.binding_types.as_ref()
+    }
+
+    /// Replace the binding types, for carrying them into and out of a
+    /// sub-reader that Scala would read on the same reader.
+    pub fn set_binding_types(&mut self, types: Option<BindingTypes>) {
+        self.binding_types = types;
+    }
+
+    /// The binding types as a `T` to write to, created empty if there are
+    /// none (or they are held as another type). Copied first if a mark or a
+    /// sub-reader shares them.
+    pub fn binding_types_mut<T: std::any::Any + Clone + Default + Send + Sync>(
+        &mut self,
+    ) -> &mut T {
+        let types = self
+            .binding_types
+            .get_or_insert_with(|| BindingTypes(std::sync::Arc::new(T::default())));
+        if std::sync::Arc::get_mut(&mut types.0).is_none() || types.get::<T>().is_none() {
+            let own = types.get::<T>().cloned().unwrap_or_default();
+            types.0 = std::sync::Arc::new(own);
+        }
+        std::sync::Arc::get_mut(&mut types.0)
+            .and_then(|types| types.downcast_mut())
+            .expect("binding types were just made unshared and of this type")
     }
 
     /// The number of constants in the current constant store, absent outside
@@ -1505,6 +1564,26 @@ mod tests {
         r.replay_bindings(&[4], 2);
         assert_eq!(r.binding_writes(), 3);
         assert!(r.is_val_bound(4));
+    }
+
+    #[test]
+    fn binding_types_are_copied_before_a_write_and_rewound_with_a_mark() {
+        type Types = std::collections::HashMap<u32, u8>;
+        let mut r = VlqReader::new(&[]);
+        assert!(r.binding_types().is_none());
+        r.binding_types_mut::<Types>().insert(1, 10);
+        let mark = r.mark();
+        let shared = r.binding_types().cloned();
+        r.binding_types_mut::<Types>().insert(1, 11);
+        r.binding_types_mut::<Types>().insert(2, 20);
+        // The mark and the clone kept the types as they were.
+        assert_eq!(shared.unwrap().get::<Types>().unwrap().get(&1), Some(&10));
+        r.rewind(mark);
+        let types = r.binding_types().unwrap().get::<Types>().unwrap();
+        assert_eq!(types.get(&1), Some(&10));
+        assert_eq!(types.get(&2), None);
+        // Types held as another type are replaced by an empty store.
+        assert!(r.binding_types_mut::<Vec<u8>>().is_empty());
     }
 
     #[test]

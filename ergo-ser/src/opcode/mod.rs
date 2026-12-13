@@ -37,5 +37,7 @@ pub use write::{
     ConstantSink,
 };
 
-pub(crate) use parse::{parse_body_with_constants, parse_value_expr, ParsedRoot, ValueTypes};
+pub(crate) use parse::{
+    parse_body_with_constants, parse_value_expr, BoundTypes, ParsedRoot, ValueTypes,
+};
 pub(crate) use types::{check_array_length, MAX_EXPR_DEPTH};

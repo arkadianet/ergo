@@ -213,6 +213,7 @@ pub(super) fn read_ergo_tree_tracking_template(
             // The body shares Scala's reader, and with it the binding store,
             // including bindings made before a failure that is then wrapped.
             inner.set_val_bindings(r.val_bindings().cloned());
+            inner.set_binding_types(r.binding_types().cloned());
             // It also shares the constant store: until `parse_body` installs
             // this tree's own, the store `r` holds is current, both for
             // placeholders in this tree's segregated constants (a box register
@@ -222,6 +223,7 @@ pub(super) fn read_ergo_tree_tracking_template(
             inner.replace_was_deserialize(r.was_deserialize());
             let parsed = parse_body(&mut inner, header, has_size, constant_segregation);
             r.set_val_bindings(inner.val_bindings().cloned());
+            r.set_binding_types(inner.binding_types().cloned());
             r.add_binding_writes(inner.binding_writes());
             r.replace_was_deserialize(inner.was_deserialize());
             // Trees nested in the body that were kept unparsed.
@@ -453,13 +455,16 @@ pub(super) fn read_ergo_tree_tracking_template(
         r.set_defers_unresolved_methods(saved_defer);
         r.set_position_limit(saved_limit);
         r.set_ergo_tree_version(saved_v);
-        // Rule 1001 for a root whose placeholders follow a box value: only the
-        // parser knows which store typed them. Without a size bit the
+        // Rule 1001 for a root whose placeholders follow a box value, or that
+        // reads the type of a binding made before the tree or rebound by a
+        // box in it: only the parser knows those types. Without a size bit the
         // `ValidationException` is rethrown as a `SerializerException`.
         // Other roots are judged by the box-script gate
         // (`check_sigma_prop_root`).
         if let Ok((_, _, outcome)) = &parsed {
-            if outcome.root.placeholder_after_box && !r.is_trusted() {
+            if (outcome.root.placeholder_after_box || outcome.root.reads_reader_bindings)
+                && !r.is_trusted()
+            {
                 if let Some(tpe) = outcome.root.tpe.as_ref() {
                     if *tpe != crate::sigma_type::SigmaType::SSigmaProp {
                         return Err(ReadError::HardReject(format!(

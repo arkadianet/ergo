@@ -93,6 +93,28 @@ pub(crate) fn parse_value_expr(
     Ok((expr, value_types))
 }
 
+/// The types of the bindings made on a reader, as Scala's `valDefTypeStore`
+/// holds them: the last write for each id, `None` where the parser does not
+/// know the type precisely. Kept on the reader
+/// ([`VlqReader::binding_types`]), so every script and value read on it sees
+/// the bindings made before it, as in sigma-state.
+/// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/core/shared/src/main/scala/sigma/serialization/CoreByteReader.scala>
+pub(crate) type BoundTypes = std::collections::HashMap<u32, Option<SigmaType>>;
+
+/// Record a binding of `id` and its type, as `ValDefSerializer` (after the
+/// right-hand side) and `FuncValueSerializer` (before the body) write
+/// `valDefTypeStore`.
+pub(crate) fn bind_typed(r: &mut VlqReader, id: u32, tpe: Option<SigmaType>) {
+    r.bind_val(id);
+    r.binding_types_mut::<BoundTypes>().insert(id, tpe);
+}
+
+/// The type the latest binding of `id` on this reader was given; `None`
+/// where the reader recorded no binding of `id`.
+pub(crate) fn bound_type(r: &VlqReader, id: u32) -> Option<Option<SigmaType>> {
+    r.binding_types()?.get::<BoundTypes>()?.get(&id).cloned()
+}
+
 struct ParseTypes<'a> {
     bindings: crate::ergo_tree::root_type::ValDefTypeStore,
     constants: &'a [(SigmaType, SigmaValue)],
@@ -106,6 +128,9 @@ struct ParseTypes<'a> {
     box_read: bool,
     /// A placeholder was read after a box value in this body.
     placeholder_after_box: bool,
+    /// A binding's type came from the reader's store rather than from this
+    /// body (see [`ParsedRoot`]).
+    reads_reader_bindings: bool,
     /// An inline constant of this body holds a box value whose registers
     /// hold an item that is not an evaluated value (see [`ParsedRoot`]).
     box_with_unevaluated_register: bool,
@@ -131,6 +156,11 @@ pub(crate) struct ParsedRoot {
     /// store installed), so they stay lenient there and the rule-1001 check
     /// takes [`Self::tpe`] instead.
     pub(crate) placeholder_after_box: bool,
+    /// The body used the type of a binding made before it on the same
+    /// reader (an earlier script, register or context-extension value), or
+    /// one a box value in it rebound. Only the parser sees those types, so
+    /// the rule-1001 check takes [`Self::tpe`] here too.
+    pub(crate) reads_reader_bindings: bool,
     /// An inline constant of the body holds a box value whose registers hold
     /// an item that is not an evaluated value (a placeholder or a cast inside
     /// a tuple or collection, directly or in a nested box). When rule 1001
@@ -151,7 +181,7 @@ impl ParsedRoot {
         body: &Expr,
         constants: &[(SigmaType, SigmaValue)],
     ) -> Option<SigmaType> {
-        if self.placeholder_after_box {
+        if self.placeholder_after_box || self.reads_reader_bindings {
             if let Some(tpe) = &self.tpe {
                 return Some(tpe.clone());
             }
@@ -171,6 +201,7 @@ impl Default for ParseTypes<'_> {
             raw_children: Vec::new(),
             box_read: false,
             placeholder_after_box: false,
+            reads_reader_bindings: false,
             box_with_unevaluated_register: false,
             value_types: None,
             named_store: None,
@@ -205,6 +236,7 @@ pub(crate) fn parse_body_with_constants(
     let root = ParsedRoot {
         tpe: root_types.pop().flatten(),
         placeholder_after_box: types.placeholder_after_box,
+        reads_reader_bindings: types.reads_reader_bindings,
         box_with_unevaluated_register: types.box_with_unevaluated_register,
     };
     Ok((body, root))
@@ -292,9 +324,21 @@ fn parse_typed_expr(
             // so the store holds what it held before.
             if holds_box {
                 let inert = r.binding_writes() == binding_writes;
-                types.bindings.next_box_inert = Some(inert);
+                // A box whose scripts bound variables wrote them, with their
+                // types, to the reader's store, which then holds the latest
+                // type of each id this parse knows.
+                if !inert {
+                    for (id, tpe) in types.bindings.bindings.iter_mut() {
+                        *tpe = bound_type(r, *id).flatten();
+                    }
+                    types.reads_reader_bindings |= !types.bindings.bindings.is_empty();
+                    if let Some(constructors) = &mut types.constructors {
+                        constructors.refresh_bindings(|id| bound_type(r, id).flatten());
+                    }
+                }
+                types.bindings.next_box_inert = Some(true);
                 if let Some(constructors) = &mut types.constructors {
-                    constructors.set_next_box_inert(inert);
+                    constructors.set_next_box_inert(true);
                 }
             }
             if types.box_read && !types.box_with_unevaluated_register {
@@ -425,7 +469,8 @@ fn parse_typed_expr(
         ..
     }) = &expr
     {
-        r.bind_val(*id);
+        let tpe = types.bindings.bindings.get(id).cloned().flatten();
+        bind_typed(r, *id, tpe);
     }
     Ok(expr)
 }
@@ -646,6 +691,18 @@ fn parse_node_value(
                     "ValUse {id} has no preceding definition (Scala NoSuchElementException)"
                 )));
             }
+            // An id bound before this script or value began, on the same
+            // reader, has the type recorded there (`ValUseSerializer` reads
+            // `valDefTypeStore(id)`).
+            if !types.bindings.bindings.contains_key(&id) {
+                if let Some(tpe) = bound_type(r, id) {
+                    types.reads_reader_bindings = true;
+                    types.bindings.bindings.insert(id, tpe);
+                }
+            }
+            if let Some(constructors) = &mut types.constructors {
+                constructors.seed_binding(id, || bound_type(r, id));
+            }
             Payload::ValUse { id }
         }
 
@@ -775,7 +832,7 @@ fn parse_node_value(
                 // FuncValue always writes arg types (they define the function signature).
                 let tpe = Some(read_type(r)?);
                 types.bindings.bindings.insert(id, tpe.clone());
-                r.bind_val(id);
+                bind_typed(r, id, tpe.clone());
                 args.push((id, tpe));
             }
             if let Some(constructors) = &mut types.constructors {

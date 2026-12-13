@@ -252,9 +252,12 @@ pub(crate) fn with_fresh_binding_store<T>(
     read: impl FnOnce(&mut VlqReader) -> Result<T, ReadError>,
 ) -> Result<T, ReadError> {
     let saved = r.val_bindings().cloned();
+    let saved_types = r.binding_types().cloned();
     r.set_val_bindings(Some(Default::default()));
+    r.set_binding_types(None);
     let result = read(r);
     r.set_val_bindings(saved);
+    r.set_binding_types(saved_types);
     result
 }
 
