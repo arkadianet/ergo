@@ -189,11 +189,12 @@ impl BoxReadStore {
     }
 
     /// Bytes this read context allocates for itself (not counting the
-    /// constants it shares; see [`Self::kept_constants`]).
+    /// constants it shares, see [`Self::kept_constants`], or what the parsed
+    /// box holds, see [`Self::parsed_box`]).
     pub fn own_allocation(&self) -> usize {
-        self.0.as_ref().map_or(0, |_| {
-            std::mem::size_of::<Option<ergo_primitives::reader::ConstantStore>>()
-        })
+        self.0
+            .as_ref()
+            .map_or(0, |_| std::mem::size_of::<BoxRead>())
     }
 
     /// The constants of the kept store, with an id equal for every box that

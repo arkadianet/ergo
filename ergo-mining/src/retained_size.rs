@@ -67,12 +67,26 @@ fn value_size(value: &SigmaValue, seen: &mut Seen) -> usize {
                     ),
                 _ => 0,
             };
+            // A box kept as parsed: its tree, registers and byte buffers.
+            let parsed = read_store.parsed_box().map_or(0, |parsed| {
+                let candidate = &parsed.candidate;
+                let canonical = match candidate.canonical_tree_bytes() {
+                    Ok(Some(bytes)) => bytes.capacity(),
+                    _ => 0,
+                };
+                box_size(candidate, seen)
+                    .saturating_add(size_of::<ergo_ser::ergo_tree::ErgoTree>())
+                    .saturating_add(candidate.ergo_tree_bytes().len())
+                    .saturating_add(candidate.register_bytes().len())
+                    .saturating_add(canonical)
+            });
             bytes
                 .capacity()
                 .saturating_add(cached_size(canonical_bytes))
                 .saturating_add(legacy_bytes.as_ref().map_or(0, cached_size))
                 .saturating_add(read_store.own_allocation())
                 .saturating_add(kept)
+                .saturating_add(parsed)
         }
         SigmaValue::Opt(Some(value)) => {
             size_of::<SigmaValue>().saturating_add(value_size(value, seen))
@@ -250,5 +264,47 @@ mod tests {
         // Forty boxes share one store: counted once, not forty times.
         assert!(size(40, true) >= size(40, false) + pool);
         assert!(size(40, true) < size(40, false) + 2 * pool);
+    }
+
+    /// A box candidate whose R4 holds a chain of `depth` boxes, each holding
+    /// the next in R4; the innermost box's script is size-delimited and kept
+    /// unparsed (rule 1001) when `wrapped`, else `BoolToSigmaProp(true)`.
+    fn chain_candidate(depth: usize, wrapped: bool) -> ErgoBoxCandidate {
+        let inner_script: &[u8] = if wrapped {
+            &[0x18, 0x05, 0x01, 0x04, 0x00, 0x73, 0x00]
+        } else {
+            &[0x00, 0xd1, 0x01, 0x01]
+        };
+        let one = |script: &[u8], registers: &[u8]| {
+            let mut b = vec![0x01];
+            b.extend_from_slice(script);
+            b.extend_from_slice(&[0x00, 0x00]);
+            b.extend_from_slice(registers);
+            b.extend_from_slice(&[0; 33]);
+            b
+        };
+        let mut chain = one(inner_script, &[0x00]);
+        for _ in 0..depth {
+            let mut registers = vec![0x01, 0x63];
+            registers.extend_from_slice(&chain);
+            chain = one(&[0x00, 0xd1, 0x01, 0x01], &registers);
+        }
+        let mut w = VlqWriter::new();
+        w.put_u64(1_000_000);
+        w.put_bytes(&[0x00, 0x08, 0xcd]);
+        w.put_bytes(&hex::decode(KEY).unwrap());
+        w.put_bytes(&[0x00, 0x00, 0x01, 0x63]);
+        w.put_bytes(&chain);
+        let bytes = w.result();
+        ergo_ser::ergo_box::read_ergo_box_candidate(&mut VlqReader::new(&bytes)).unwrap()
+    }
+
+    #[test]
+    fn boxes_kept_as_parsed_count_at_every_level() {
+        let size = |wrapped| box_size(&chain_candidate(40, wrapped), &mut Seen::new());
+        // Every level keeps its box as parsed, holding the levels below it;
+        // the chain's bytes sum to about 40 * 40 / 2 boxes of ~40 bytes.
+        let levels: usize = (1..=40).map(|level| level * 40).sum();
+        assert!(size(true) >= size(false) + levels);
     }
 }
