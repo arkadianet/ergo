@@ -568,11 +568,17 @@ impl<'a> VlqReader<'a> {
         self.defers_unresolved_methods
     }
 
-    /// Whether an unresolved method fails the read where it is found: unless
-    /// the reader is strict, a trusted source (stored history), or inside a
-    /// size-delimited tree, which keeps the tree unparsed instead.
+    /// Whether an unresolved method fails the read where it is found: on a
+    /// reader that knows the activated script version it reads under, unless
+    /// it is a trusted source (stored history) or inside a size-delimited
+    /// tree, which keeps the tree unparsed instead; and always on a strict
+    /// reader. A reader without an activated version (a re-read for a
+    /// transaction id, a fee or an API view) does not know the registry a
+    /// register resolves against, so it only marks the method.
     pub fn rejects_unresolved_methods(&self) -> bool {
-        self.strict_method_resolution || !(self.defers_unresolved_methods || self.trusted)
+        self.strict_method_resolution
+            || (self.activated_script_version.is_some()
+                && !(self.defers_unresolved_methods || self.trusted))
     }
 
     /// Set the activated script version this reader parses under (see the
@@ -1605,6 +1611,22 @@ mod tests {
         assert_eq!(types.get(&2), None);
         // Types held as another type are replaced by an empty store.
         assert!(r.binding_types_mut::<Vec<u8>>().is_empty());
+    }
+
+    #[test]
+    fn unresolved_methods_fail_only_where_the_activated_version_is_known() {
+        let mut r = VlqReader::new(&[]);
+        assert!(!r.rejects_unresolved_methods());
+        r.set_activated_script_version(Some(3));
+        assert!(r.rejects_unresolved_methods());
+        let saved = r.set_defers_unresolved_methods(true);
+        assert!(!r.rejects_unresolved_methods());
+        r.set_defers_unresolved_methods(saved);
+        r.set_trusted(true);
+        assert!(!r.rejects_unresolved_methods());
+        let mut strict = VlqReader::new(&[]);
+        strict.set_strict_method_resolution();
+        assert!(strict.rejects_unresolved_methods());
     }
 
     #[test]

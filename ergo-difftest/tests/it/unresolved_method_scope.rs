@@ -46,5 +46,29 @@ fn unresolved_method_scope_matches_jvm() {
         }
         checked += 1;
     }
-    assert_eq!(checked, 150);
+    assert_eq!(checked, 152);
+}
+
+/// The node also reads transactions without an activated version: to check
+/// a relayed transaction's id, to peek at its fee, or for an API view. Such
+/// a reader does not know the registry a register resolves against, so a
+/// method it cannot place does not fail the read there; the read at the
+/// activated version decides (the rows above).
+#[test]
+fn unversioned_reads_do_not_fail_on_methods_they_cannot_place() {
+    let rows = include_str!("../../../test-vectors/scala/sigma/unresolved_method_scope.tsv");
+    let mut checked = 0;
+    for line in rows
+        .lines()
+        .filter(|l| l.starts_with("top_v6_tx_") || l.starts_with("top_reg_tuple_m1011_txout\t"))
+    {
+        let fields: Vec<_> = line.split('\t').collect();
+        let bytes = hex::decode(fields[4]).unwrap();
+        let mut r = ergo_primitives::reader::VlqReader::new(&bytes);
+        ergo_ser::transaction::read_transaction(&mut r)
+            .unwrap_or_else(|e| panic!("{}: {e:?}", fields[0]));
+        assert!(r.is_empty(), "{}", fields[0]);
+        checked += 1;
+    }
+    assert_eq!(checked, 3);
 }

@@ -584,14 +584,26 @@ mod tests {
     fn sbox_constant_sizeless_v6_tree_rejected() {
         let tree = hex::decode("1000d1efe6db6a0add04").unwrap();
         let box_bytes = sbox_constant_bytes(&tree);
-        let mut r = VlqReader::new(&box_bytes);
-        let err = read_value(&mut r, &SigmaType::SBox).expect_err(
-            "sizeless pre-v3 SBox constant carrying a v6 method must reject at deserialize",
-        );
-        assert!(
-            matches!(&err, ReadError::HardReject(m) if m.contains("unknown method 106:10")),
-            "got {err:?}",
-        );
+        // At the activated version the read fails at the method; without one
+        // the inner script's gate rejects it once read.
+        for (mut r, message) in [
+            (
+                VlqReader::new(&box_bytes).with_activated_script_version(3),
+                "unknown method 106:10",
+            ),
+            (
+                VlqReader::new(&box_bytes),
+                "does not resolve in the v5 registry",
+            ),
+        ] {
+            let err = read_value(&mut r, &SigmaType::SBox).expect_err(
+                "sizeless pre-v3 SBox constant carrying a v6 method must reject at deserialize",
+            );
+            assert!(
+                matches!(&err, ReadError::HardReject(m) if m.contains(message)),
+                "got {err:?}",
+            );
+        }
     }
 
     /// A sizeless v0 nested `SBox`-constant script carrying the v6-only embeddable

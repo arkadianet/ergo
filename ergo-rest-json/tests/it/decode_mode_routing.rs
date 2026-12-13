@@ -406,16 +406,23 @@ fn serde_json_preserves_context_extension_key_order() {
 /// tree carrying the v6 `SGlobal.deserializeTo` MethodCall with its
 /// trailing explicit type byte (oracle vector
 /// `test-vectors/scala/sigma/v6_methodcall_typeargs_v0_header/`).
-/// The tree has no size field and its version 0 method registry does not
-/// have the method, so sigma-state 6.0.6 and 6.0.7 reject it at activated
-/// version 3, as a script, an output and in a transaction
+/// The decode reads under no activated version, so it does not resolve the
+/// method and keeps the input bytes. A transaction creating a box with this
+/// script is refused where it is read at the activated version (the mempool
+/// and block validation), as sigma-state 6.0.6 and 6.0.7 refuse it
 /// (`test-vectors/scala/sigma/unresolved_method_scope.tsv`, rows
-/// `v0_header_*`). Submit rejects it too.
+/// `v0_header_*`).
 #[test]
-fn decode_ergo_tree_submit_rejects_v0_header_v6_typearg_tree() {
+fn decode_ergo_tree_submit_accepts_v0_header_v6_typearg_tree() {
     let hex_str = "1002040004c801d191db6809dc6a04dd01e4c6b2a4730000040e687301";
-    let error =
+    let (tree, canonical) =
         ergo_rest_json::decode_ergo_tree_canonicalize_with_mode(hex_str, DecodeMode::Submit)
-            .expect_err("Submit decode of a v0-header tree with a v6 type-arg method call");
-    assert!(error.1.contains("106:4"), "{error:?}");
+            .expect("Submit decode of a v0-header tree with a v6 type-arg method call");
+    assert_eq!(tree.version, 0, "header version");
+    assert!(!tree.has_size, "sizeless tree");
+    assert_eq!(
+        canonical,
+        hex::decode(hex_str).unwrap(),
+        "canonical bytes must be the input bytes",
+    );
 }

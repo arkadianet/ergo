@@ -232,10 +232,12 @@ fn v6_methodcall_typeargs_v0_header_trees_roundtrip() {
         );
 
         // Without a size bit, a v0 tree cannot hold a v6 method: sigma-state
-        // 6.0.6 and 6.0.7 reject each of these trees (the node that compiled
-        // them cannot read them back either, see the README). Stored history
-        // is read leniently, which still reads the explicit type args.
-        let consensus = read_ergo_tree(&mut VlqReader::new(&raw));
+        // 6.0.6 and 6.0.7 reject each of these trees at activated version 3
+        // (the node that compiled them cannot read them back either, see the
+        // README), and so does a read at the activated version. A read
+        // without one, or of stored history, still reads them, explicit type
+        // args included.
+        let consensus = read_ergo_tree(&mut VlqReader::new(&raw).with_activated_script_version(3));
         assert_eq!(
             consensus.is_err(),
             v.call != "ExtractRegisterAs",
