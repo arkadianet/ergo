@@ -262,6 +262,15 @@ pub struct UnresolvedMethodCheckpoint {
     /// [`VlqReader::was_deserialize`] at the throw, which Scala's reader
     /// keeps likewise.
     pub was_deserialize: bool,
+    /// The bindings at the throw ([`VlqReader::val_bindings`]), their types
+    /// ([`VlqReader::binding_types`]) and the bindings recorded so far
+    /// ([`VlqReader::binding_writes`]). Scala's `valDefTypeStore` keeps the
+    /// bindings made before the throw, and the parse makes none after it.
+    pub val_bindings: Option<std::collections::BTreeSet<u32>>,
+    /// See [`Self::val_bindings`].
+    pub binding_types: Option<BindingTypes>,
+    /// See [`Self::val_bindings`].
+    pub binding_writes: usize,
 }
 
 /// Scala's `SigmaByteReader.constantStore` as the ErgoTree reader tracks it.
@@ -309,6 +318,15 @@ impl BindingTypes {
         self.0.downcast_ref()
     }
 }
+
+/// The same types: shared, not copied since.
+impl PartialEq for BindingTypes {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for BindingTypes {}
 
 impl std::fmt::Debug for BindingTypes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -665,6 +683,9 @@ impl<'a> VlqReader<'a> {
                 leaked_levels: self.leaked_levels,
                 constant_store: self.constant_store.clone(),
                 was_deserialize: self.was_deserialize,
+                val_bindings: self.val_bindings.clone(),
+                binding_types: self.binding_types.clone(),
+                binding_writes: self.binding_writes,
             });
         }
     }
@@ -1584,6 +1605,23 @@ mod tests {
         assert_eq!(types.get(&2), None);
         // Types held as another type are replaced by an empty store.
         assert!(r.binding_types_mut::<Vec<u8>>().is_empty());
+    }
+
+    #[test]
+    fn unresolved_method_checkpoint_records_the_bindings() {
+        type Types = std::collections::HashMap<u32, u8>;
+        let mut r = VlqReader::new(&[]);
+        r.track_val_bindings();
+        r.bind_val(1);
+        r.binding_types_mut::<Types>().insert(1, 10);
+        r.mark_unresolved_method_checkpoint(4, 127);
+        r.bind_val(2);
+        r.binding_types_mut::<Types>().insert(1, 11);
+        let checkpoint = r.take_unresolved_method_checkpoint().unwrap();
+        assert_eq!(checkpoint.binding_writes, 1);
+        assert_eq!(checkpoint.val_bindings, Some([1].into()));
+        let types = checkpoint.binding_types.unwrap();
+        assert_eq!(types.get::<Types>().unwrap().get(&1), Some(&10));
     }
 
     #[test]

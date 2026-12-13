@@ -222,9 +222,23 @@ pub(super) fn read_ergo_tree_tracking_template(
             // And the `wasDeserialize` flag, which the body may leave set.
             inner.replace_was_deserialize(r.was_deserialize());
             let parsed = parse_body(&mut inner, header, has_size, constant_segregation);
-            r.set_val_bindings(inner.val_bindings().cloned());
-            r.set_binding_types(inner.binding_types().cloned());
-            r.add_binding_writes(inner.binding_writes());
+            // Past a method that does not resolve, Scala has thrown: the
+            // bindings the parse made after it are not on its reader.
+            let (bindings, types, writes) = match inner.unresolved_method_checkpoint() {
+                Some(checkpoint) => (
+                    checkpoint.val_bindings.clone(),
+                    checkpoint.binding_types.clone(),
+                    checkpoint.binding_writes,
+                ),
+                None => (
+                    inner.val_bindings().cloned(),
+                    inner.binding_types().cloned(),
+                    inner.binding_writes(),
+                ),
+            };
+            r.set_val_bindings(bindings);
+            r.set_binding_types(types);
+            r.add_binding_writes(writes);
             r.replace_was_deserialize(inner.was_deserialize());
             // Trees nested in the body that were kept unparsed.
             r.add_degraded_trees(inner.degraded_trees());

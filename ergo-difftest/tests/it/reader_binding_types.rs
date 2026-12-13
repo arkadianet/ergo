@@ -46,7 +46,7 @@ fn check_rows(rows: &str) -> usize {
 #[test]
 fn reader_binding_types_match_jvm() {
     let rows = include_str!("../../../test-vectors/scala/sigma/reader_binding_types.tsv");
-    assert_eq!(check_rows(rows), 123);
+    assert_eq!(check_rows(rows), 138);
 }
 
 #[test]
