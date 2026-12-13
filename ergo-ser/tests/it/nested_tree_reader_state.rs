@@ -90,7 +90,7 @@ fn nested_tree_reader_state_matches_jvm_verdicts() {
         }
         checked += 1;
     }
-    assert_eq!(checked, 112);
+    assert_eq!(checked, 175);
 }
 
 /// A box value whose index is 32768 or more parses; only writing it fails,
@@ -110,4 +110,29 @@ fn box_index_past_short_range_parses_but_does_not_write() {
         let written = sigma_value::write_constant(&mut w, &tpe, &val);
         assert_eq!(written.is_ok(), writes, "index {index}");
     }
+}
+
+/// A placeholder in a register tuple keeps the type of the constant store
+/// current where it is read, also when a box script kept unparsed later in
+/// the tuple leaves a store of other types installed
+/// (`ConstantPlaceholderSerializer.parse` stores `constant.tpe` in the node).
+/// Row `cand_b_long`: box A's script leaves `[Int]`, placeholder 0 follows,
+/// then box B's script leaves `[Long]`. Verdict and written bytes do not show
+/// the type, so it is checked here.
+#[test]
+fn register_tuple_placeholder_keeps_the_type_where_it_is_read() {
+    use ergo_ser::sigma_type::SigmaType;
+    let rows = include_str!("../../../test-vectors/scala/sigma/nested_tree_reader_state.tsv");
+    let input = rows
+        .lines()
+        .find_map(|l| l.strip_prefix("cand_b_long\tergo_box_candidate\tACCEPT\t"))
+        .and_then(|rest| rest.split('\t').nth(1))
+        .expect("row cand_b_long");
+    let bytes = hex::decode(input).unwrap();
+    let mut r = VlqReader::new(&bytes).with_activated_script_version(3);
+    let candidate = ergo_box::read_ergo_box_candidate(&mut r).unwrap();
+    assert_eq!(
+        candidate.additional_registers().registers[0].tpe,
+        SigmaType::STuple(vec![SigmaType::SBox, SigmaType::SInt, SigmaType::SBox])
+    );
 }

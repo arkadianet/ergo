@@ -56,6 +56,39 @@ pub fn parse_expr(r: &mut VlqReader, depth: usize, _tree_version: u8) -> Result<
     )
 }
 
+/// The type the parser gives a register or context-extension value and,
+/// through its `0x86` tuple and `0x83` collection nodes, each of their items.
+/// `None` where the type is not precise.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ValueTypes {
+    pub(crate) tpe: Option<SigmaType>,
+    /// One entry per item of a `0x86` or `0x83` node, in order; empty for
+    /// any other node.
+    pub(crate) items: Vec<ValueTypes>,
+}
+
+/// Parse a register or context-extension value and return the types the
+/// parser gave it. Each placeholder in it takes its type from the constant
+/// store current where it is read (`ConstantPlaceholderSerializer.parse`
+/// keeps `constant.tpe` in the node), so a box script kept unparsed later in
+/// the value, which can leave its own store installed, does not change it.
+/// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/serialization/ConstantPlaceholderSerializer.scala#L15-L25>
+pub(crate) fn parse_value_expr(
+    r: &mut VlqReader,
+    version: u8,
+) -> Result<(Expr, ValueTypes), ReadError> {
+    let mut types = ParseTypes {
+        value_types: Some(Vec::new()),
+        ..Default::default()
+    };
+    let expr = parse_typed_expr(r, 0, version, &mut types, &mut Vec::new())?;
+    let value_types = types
+        .value_types
+        .and_then(|mut stack| stack.pop())
+        .unwrap_or_default();
+    Ok((expr, value_types))
+}
+
 struct ParseTypes<'a> {
     bindings: crate::ergo_tree::root_type::ValDefTypeStore,
     constants: &'a [(SigmaType, SigmaValue)],
@@ -72,6 +105,10 @@ struct ParseTypes<'a> {
     /// An inline constant of this body holds a box value whose registers
     /// hold an item that is not an evaluated value (see [`ParsedRoot`]).
     box_with_unevaluated_register: bool,
+    /// Set for a register or extension value only (see [`parse_value_expr`]):
+    /// the [`ValueTypes`] of the nodes parsed so far whose parent is still
+    /// being parsed.
+    value_types: Option<Vec<ValueTypes>>,
 }
 
 /// What a tree body parse knows about its root besides the expression.
@@ -128,6 +165,7 @@ impl Default for ParseTypes<'_> {
             box_read: false,
             placeholder_after_box: false,
             box_with_unevaluated_register: false,
+            value_types: None,
         }
     }
 }
@@ -176,6 +214,7 @@ fn parse_typed_expr(
     }
     let mut children = Vec::new();
     let raw_start = types.raw_children.len();
+    let value_start = types.value_types.as_ref().map(Vec::len);
     let expr = parse_node(r, depth, version, types, &mut children)?;
     let raw_children = types.raw_children.split_off(raw_start);
     // `MethodCall.tpe` is computed when the node is built, so a substitution
@@ -337,7 +376,22 @@ fn parse_typed_expr(
         _ => tpe.clone(),
     };
     types.raw_children.push(raw_tpe);
-    parent_types.push(tpe.filter(crate::ergo_tree::root_type::type_is_precise));
+    let tpe = tpe.filter(crate::ergo_tree::root_type::type_is_precise);
+    if let (Some(stack), Some(start)) = (&mut types.value_types, value_start) {
+        let item_types = stack.split_off(start);
+        let items = match &expr {
+            Expr::Op(IrNode {
+                opcode: 0x86 | 0x83,
+                ..
+            }) => item_types,
+            _ => Vec::new(),
+        };
+        stack.push(ValueTypes {
+            tpe: tpe.clone(),
+            items,
+        });
+    }
+    parent_types.push(tpe);
     // `ValDefSerializer` stores the binding once its rhs is parsed.
     if let Expr::Op(IrNode {
         payload: Payload::ValDef { id, .. } | Payload::FunDef { id, .. },
