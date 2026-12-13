@@ -299,6 +299,12 @@ impl UnrestoredConstantStore {
     pub fn get<T: std::any::Any>(&self) -> Option<&T> {
         self.constants.downcast_ref()
     }
+
+    /// The same for every clone of this store, so a memory estimate can
+    /// count shared constants once.
+    pub fn allocation_id(&self) -> usize {
+        std::sync::Arc::as_ptr(&self.constants) as *const () as usize
+    }
 }
 
 impl std::fmt::Debug for UnrestoredConstantStore {

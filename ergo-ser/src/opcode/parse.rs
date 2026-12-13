@@ -56,6 +56,39 @@ pub fn parse_expr(r: &mut VlqReader, depth: usize, _tree_version: u8) -> Result<
     )
 }
 
+/// The type the parser gives a register or context-extension value and,
+/// through its `0x86` tuple and `0x83` collection nodes, each of their items.
+/// `None` where the type is not precise.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ValueTypes {
+    pub(crate) tpe: Option<SigmaType>,
+    /// One entry per item of a `0x86` or `0x83` node, in order; empty for
+    /// any other node.
+    pub(crate) items: Vec<ValueTypes>,
+}
+
+/// Parse a register or context-extension value and return the types the
+/// parser gave it. Each placeholder in it takes its type from the constant
+/// store current where it is read (`ConstantPlaceholderSerializer.parse`
+/// keeps `constant.tpe` in the node), so a box script kept unparsed later in
+/// the value, which can leave its own store installed, does not change it.
+/// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/serialization/ConstantPlaceholderSerializer.scala#L15-L25>
+pub(crate) fn parse_value_expr(
+    r: &mut VlqReader,
+    version: u8,
+) -> Result<(Expr, ValueTypes), ReadError> {
+    let mut types = ParseTypes {
+        value_types: Some(Vec::new()),
+        ..Default::default()
+    };
+    let expr = parse_typed_expr(r, 0, version, &mut types, &mut Vec::new())?;
+    let value_types = types
+        .value_types
+        .and_then(|mut stack| stack.pop())
+        .unwrap_or_default();
+    Ok((expr, value_types))
+}
+
 struct ParseTypes<'a> {
     bindings: crate::ergo_tree::root_type::ValDefTypeStore,
     constants: &'a [(SigmaType, SigmaValue)],
@@ -72,6 +105,13 @@ struct ParseTypes<'a> {
     /// An inline constant of this body holds a box value whose registers
     /// hold an item that is not an evaluated value (see [`ParsedRoot`]).
     box_with_unevaluated_register: bool,
+    /// Set for a register or extension value only (see [`parse_value_expr`]):
+    /// the [`ValueTypes`] of the nodes parsed so far whose parent is still
+    /// being parsed.
+    value_types: Option<Vec<ValueTypes>>,
+    /// This body's constants named as a store for the box values its inline
+    /// constants hold, made once per body and shared by every such constant.
+    named_store: Option<ergo_primitives::reader::ConstantStore>,
 }
 
 /// What a tree body parse knows about its root besides the expression.
@@ -128,6 +168,8 @@ impl Default for ParseTypes<'_> {
             box_read: false,
             placeholder_after_box: false,
             box_with_unevaluated_register: false,
+            value_types: None,
+            named_store: None,
         }
     }
 }
@@ -177,6 +219,7 @@ fn parse_typed_expr(
     let mut children = Vec::new();
     let raw_start = types.raw_children.len();
     let binding_writes = r.binding_writes();
+    let value_start = types.value_types.as_ref().map(Vec::len);
     let expr = parse_node(r, depth, version, types, &mut children)?;
     let raw_children = types.raw_children.split_off(raw_start);
     // `MethodCall.tpe` is computed when the node is built, so a substitution
@@ -347,7 +390,22 @@ fn parse_typed_expr(
         _ => tpe.clone(),
     };
     types.raw_children.push(raw_tpe);
-    parent_types.push(tpe.filter(crate::ergo_tree::root_type::type_is_precise));
+    let tpe = tpe.filter(crate::ergo_tree::root_type::type_is_precise);
+    if let (Some(stack), Some(start)) = (&mut types.value_types, value_start) {
+        let item_types = stack.split_off(start);
+        let items = match &expr {
+            Expr::Op(IrNode {
+                opcode: 0x86 | 0x83,
+                ..
+            }) => item_types,
+            _ => Vec::new(),
+        };
+        stack.push(ValueTypes {
+            tpe: tpe.clone(),
+            items,
+        });
+    }
+    parent_types.push(tpe);
     // `ValDefSerializer` stores the binding once its rhs is parsed.
     if let Expr::Op(IrNode {
         payload: Payload::ValDef { id, .. } | Payload::FunDef { id, .. },
@@ -410,7 +468,7 @@ fn parse_node_value(
     if first <= LAST_CONSTANT_CODE {
         // Inline constant: first byte is a type code
         let tpe = decode_type(r, first)?;
-        let named = name_own_store_for_boxes(r, &tpe, types.constants);
+        let named = name_own_store_for_boxes(r, &tpe, types.constants, &mut types.named_store);
         // Thread the current expression depth into the constant's value so a
         // nested SigmaProp continues the shared MaxTreeDepth budget (Scala's
         // single CoreByteReader.level across expr + value + SigmaBoolean).
@@ -1232,6 +1290,7 @@ fn name_own_store_for_boxes(
     r: &mut VlqReader,
     tpe: &SigmaType,
     constants: &[(SigmaType, SigmaValue)],
+    named_store: &mut Option<ergo_primitives::reader::ConstantStore>,
 ) -> Option<ergo_primitives::reader::ConstantStore> {
     fn holds_box(tpe: &SigmaType) -> bool {
         match tpe {
@@ -1248,12 +1307,18 @@ fn name_own_store_for_boxes(
     {
         return None;
     }
-    let named = ergo_primitives::reader::ConstantStore::Unrestored(
-        ergo_primitives::reader::UnrestoredConstantStore::new(
-            own,
-            std::sync::Arc::new(constants.to_vec()),
-        ),
-    );
+    // The constants do not change during the body parse: copy them once and
+    // share the copy, so a box keeping the store costs a pointer.
+    let named = named_store
+        .get_or_insert_with(|| {
+            ergo_primitives::reader::ConstantStore::Unrestored(
+                ergo_primitives::reader::UnrestoredConstantStore::new(
+                    own,
+                    std::sync::Arc::new(constants.to_vec()),
+                ),
+            )
+        })
+        .clone();
     r.replace_constant_store(Some(named.clone()));
     Some(named)
 }
@@ -1767,5 +1832,58 @@ mod tests {
                 other => panic!("unexpected JVM verdict {other}"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod named_store_tests {
+    use crate::opcode::{preorder, Expr};
+    use crate::sigma_value::SigmaValue;
+    use ergo_primitives::reader::VlqReader;
+    use ergo_primitives::writer::VlqWriter;
+
+    const KEY: &str = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+
+    /// A segregated v0 script: constant 0 a public key, constant 1 a
+    /// `Coll[Coll[Byte]]` of `pool` empty items; the body binds `boxes`
+    /// inline box constants whose R4 is `(placeholder 0, true)` and returns
+    /// constant 0.
+    fn script(boxes: u32, pool: u32) -> Vec<u8> {
+        let mut w = VlqWriter::new();
+        w.put_bytes(&[0x10, 0x02, 0x08, 0xcd]);
+        w.put_bytes(&hex::decode(KEY).unwrap());
+        w.put_u8(0x1a);
+        w.put_u32(pool);
+        w.put_bytes(&vec![0; pool as usize]);
+        w.put_u8(0xd8);
+        w.put_u32(boxes);
+        for id in 1..=boxes {
+            w.put_u8(0xd6);
+            w.put_u32(id);
+            w.put_bytes(&[0x63, 0x01, 0x00, 0xd1, 0x01, 0x01, 0x00, 0x00, 0x01]);
+            w.put_bytes(&[0x86, 0x02, 0x73, 0x00, 0x01, 0x01]);
+            w.put_bytes(&[0; 33]);
+        }
+        w.put_bytes(&[0x73, 0x00]);
+        w.result()
+    }
+
+    #[test]
+    fn inline_boxes_of_one_script_share_its_named_store() {
+        let bytes = script(3, 4);
+        let tree = crate::ergo_tree::read_ergo_tree(&mut VlqReader::new(&bytes)).unwrap();
+        let stores: Vec<_> = preorder(&tree.body)
+            .filter_map(|(_, node)| match node {
+                Expr::Const {
+                    val: SigmaValue::CanonicalBoxBytes { read_store, .. },
+                    ..
+                } => Some(read_store.store().cloned().expect("kept store")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stores.len(), 3);
+        // Unrestored stores compare by allocation: one copy for the script.
+        assert!(stores.windows(2).all(|pair| pair[0] == pair[1]));
+        assert_eq!(stores[0].len(), 2);
     }
 }
