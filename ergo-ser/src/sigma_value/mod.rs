@@ -31,6 +31,7 @@ use avl_tree::{read_avl_tree, write_avl_tree};
 use bigint::{
     read_bigint_value, read_unsigned_bigint_value, write_bigint_value, write_unsigned_bigint_value,
 };
+pub use boxed::box_index_writable;
 use boxed::read_opaque_box;
 pub use coll::{has_runtime_type, is_zero_width};
 use coll::{read_coll, read_option, write_coll, write_option};

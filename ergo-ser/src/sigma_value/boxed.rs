@@ -259,10 +259,12 @@ fn skip_ergo_tree(r: &mut VlqReader) -> Result<CanonicalTreeBytes, ReadError> {
 /// transaction that writes one (in a context extension, an output register,
 /// or a constant of a parsed output script) does not parse. A box value
 /// read from bytes that are never written again (inside a script kept
-/// unparsed) is unaffected. Checked against sigma-state 6.0.6 and 6.0.7
+/// unparsed) is unaffected. The evaluator applies the same rule where a script
+/// writes a box (`Global.serialize`). Checked against
+/// sigma-state 6.0.6 and 6.0.7
 /// (`test-vectors/scala/sigma/nested_tree_reader_state.tsv`).
 /// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/org/ergoplatform/ErgoBox.scala#L205-L225>
-fn box_index_writable(index: u16) -> Result<u16, WriteError> {
+pub fn box_index_writable(index: u16) -> Result<u16, WriteError> {
     if index > i16::MAX as u16 {
         return Err(WriteError::InvalidData(format!(
             "Value {} is out of unsigned short range",
