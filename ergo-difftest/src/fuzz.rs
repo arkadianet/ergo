@@ -84,6 +84,40 @@ mod tests {
         }
     }
 
+    /// libFuzzer runs every committed seed before it mutates any, so a seed
+    /// that reports a Bug fails each nightly run at startup. Run every seed
+    /// of the codec targets (`fuzz/fuzz_targets/<surface>.rs` each call
+    /// `fuzz_one` with their surface) as those targets do.
+    #[test]
+    fn fuzz_one_accepts_every_committed_codec_seed() {
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(|| {
+                let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/corpus");
+                for surface in [
+                    "constant",
+                    "ergo_box_candidate",
+                    "ergo_tree",
+                    "header",
+                    "sigma_expr",
+                    "transaction",
+                ] {
+                    let mut seeds = 0;
+                    for entry in std::fs::read_dir(corpus.join(surface)).unwrap() {
+                        let path = entry.unwrap().path();
+                        let bytes = std::fs::read(&path).unwrap();
+                        let result = std::panic::catch_unwind(|| fuzz_one(surface, &bytes));
+                        assert!(result.is_ok(), "{}", path.display());
+                        seeds += 1;
+                    }
+                    assert!(seeds > 0, "{surface}");
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     /// Empty input on any gen surface must not panic (always Rejected or similar,
     /// never Bug).
     #[test]
