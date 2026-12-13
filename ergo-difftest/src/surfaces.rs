@@ -642,16 +642,26 @@ fn box_script_is_opaque(bytes: &[u8]) -> bool {
 /// Whether every retained box of a value read from `input` reappears in
 /// `written`: verbatim, or, for a box whose script is opaque, in a written
 /// form that the standalone box writer gives for it as read from `input`.
-/// False when there is no box.
+/// A box held by a tuple or collection item kept as an expression counts
+/// towards the exemption only when it can have looked ahead: it runs out of
+/// input when read alone, or reappears only in such a written form. Such a
+/// box that reads alone and reappears verbatim reads the same way in
+/// `written`, so it cannot explain a failed read there, and an input whose
+/// only boxes are such boxes still reports a Bug. False when no box counts.
 fn boxes_reappear(boxes: &[parity::RetainedBox<'_>], input: &[u8], written: &[u8]) -> bool {
-    !boxes.is_empty()
-        && boxes.iter().all(|bx| {
-            contains(written, bx.received)
-                || (box_script_is_opaque(bx.received)
-                    && bx.written.iter().any(|form| {
-                        contains(written, form)
-                            && written_form_is_standalone(input, bx.received, form)
-                    }))
+    let in_written_form = |bx: &parity::RetainedBox<'_>| {
+        box_script_is_opaque(bx.received)
+            && bx.written.iter().any(|form| {
+                contains(written, form) && written_form_is_standalone(input, bx.received, form)
+            })
+    };
+    boxes
+        .iter()
+        .all(|bx| contains(written, bx.received) || in_written_form(bx))
+        && boxes.iter().any(|bx| {
+            !bx.in_unevaluated
+                || box_runs_out_alone(bx.received)
+                || (!contains(written, bx.received) && in_written_form(bx))
         })
 }
 
@@ -2147,6 +2157,133 @@ mod tests {
         }
     }
 
+    /// A box held by a tuple or collection item kept as an expression counts
+    /// towards the retained-box exemption only when it can have looked ahead:
+    /// alone, one that reads alone leaves an injected re-decode failure a Bug;
+    /// next to box `[1]` (which runs out of input alone) in such an item, or
+    /// next to a box held as a plain value, the failure stays exempt.
+    #[test]
+    fn boxes_in_unevaluated_items_count_only_when_they_look_ahead() {
+        use ergo_ser::opcode::Expr;
+        use ergo_ser::sigma_type::SigmaType;
+        use ergo_ser::sigma_value::SigmaValue;
+        let reads_alone = hex::decode(BOX_READS_ALONE).unwrap();
+        assert!(!box_runs_out_alone(&reads_alone));
+        assert!(box_runs_out_alone(&[1]));
+        let in_item = |bytes: &[u8]| {
+            SigmaValue::Unevaluated(Box::new(Expr::Const {
+                tpe: SigmaType::SBox,
+                val: SigmaValue::OpaqueBoxBytes(bytes.to_vec()),
+            }))
+        };
+        let plain = |bytes: &[u8]| SigmaValue::OpaqueBoxBytes(bytes.to_vec());
+        for (items, expected_bug) in [
+            (vec![in_item(&reads_alone)], true),
+            (vec![in_item(&reads_alone), in_item(&[1])], false),
+            (vec![plain(&reads_alone)], false),
+            (vec![plain(&reads_alone), in_item(&reads_alone)], false),
+        ] {
+            let output: Vec<u8> = items
+                .iter()
+                .flat_map(|item| match item {
+                    SigmaValue::OpaqueBoxBytes(bytes) => bytes.clone(),
+                    SigmaValue::Unevaluated(expr) => match &**expr {
+                        Expr::Const {
+                            val: SigmaValue::OpaqueBoxBytes(bytes),
+                            ..
+                        } => bytes.clone(),
+                        _ => unreachable!(),
+                    },
+                    _ => unreachable!(),
+                })
+                .collect();
+            let input = [&output[..], &[2]].concat();
+            let calls = std::cell::Cell::new(0);
+            let outcome = rw_check(
+                &input,
+                |reader| {
+                    calls.set(calls.get() + 1);
+                    reader.get_u8()?;
+                    if calls.get() > 1 {
+                        return Err(ReadError::InvalidData("injected re-decode failure".into()));
+                    }
+                    Ok(SigmaValue::Tuple(items.clone()))
+                },
+                |writer, _| {
+                    writer.put_bytes(&output);
+                    Ok(())
+                },
+                |_| false,
+            );
+            assert_eq!(
+                matches!(outcome, Outcome::Bug(_)),
+                expected_bug,
+                "{outcome:?}"
+            );
+        }
+    }
+
+    /// A box (value 1, a size-delimited v0 tree holding one SigmaProp
+    /// constant, no tokens or registers, a zero transaction id, index 0)
+    /// whose script parses on its own.
+    const BOX_READS_ALONE: &str = "0118260108cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f817987300000000000000000000000000000000000000000000000000000000000000000000000000";
+
+    /// A transaction writer fault that fails the re-read (one output more
+    /// than written) is a Bug on a transaction whose only box constant reads
+    /// alone and sits in a tuple item kept as an expression
+    /// (`ExtractScriptBytes(box)` in an extension value). sigma-state 6.0.6
+    /// and 6.0.7 accept the input and write it back byte for byte. The
+    /// mutation-2026-12-13-extension-box-lookahead seed, whose box in such
+    /// an item runs out of input alone, stays exempt under the same fault.
+    #[test]
+    fn writer_fault_beside_an_unevaluated_box_that_reads_alone_is_a_bug() {
+        let one_more_output = |w: &mut VlqWriter, tx: &ergo_ser::transaction::Transaction| {
+            let mut bytes = VlqWriter::new();
+            ergo_ser::transaction::write_transaction(&mut bytes, tx)?;
+            let mut bytes = bytes.result();
+            let without_outputs = ergo_ser::transaction::Transaction {
+                output_candidates: Vec::new(),
+                ..tx.clone()
+            };
+            let mut prefix = VlqWriter::new();
+            ergo_ser::transaction::write_transaction(&mut prefix, &without_outputs)?;
+            // Token-free, under 127 outputs: the count is the prefix's last byte.
+            bytes[prefix.result().len() - 1] += 1;
+            w.put_bytes(&bytes);
+            Ok(())
+        };
+        let input = hex::decode(format!(
+            "01{}0001018601c263{BOX_READS_ALONE}000001c0843d0008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000",
+            "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+        ))
+        .unwrap();
+        assert_eq!(
+            (registry(Some("transaction"))[0].run)(&input),
+            Outcome::Accepted
+        );
+        let read = ergo_ser::transaction::read_transaction(&mut activated_reader(&input)).unwrap();
+        let boxes = read.retained_boxes();
+        assert_eq!(boxes.len(), 1);
+        assert!(boxes[0].in_unevaluated);
+        let outcome = rw_check(
+            &input,
+            ergo_ser::transaction::read_transaction,
+            one_more_output,
+            tx_has_unparsed,
+        );
+        assert!(matches!(outcome, Outcome::Bug(_)), "{outcome:?}");
+        let seed = corpus_seed("transaction", "mutation-2026-12-13-extension-box-lookahead");
+        assert_eq!(
+            rw_check(
+                &seed,
+                ergo_ser::transaction::read_transaction,
+                one_more_output,
+                tx_has_unparsed,
+            ),
+            Outcome::WriteRejected
+        );
+    }
+
     #[test]
     fn nightly_20260929_crash_outcomes() {
         for line in
@@ -3634,6 +3771,7 @@ mod tests {
         let bx = |received: &'static [u8], written: &[&'static [u8]]| parity::RetainedBox {
             received,
             written: written.to_vec(),
+            in_unevaluated: false,
         };
         let splice_received_boxes = |written: &[u8], boxes: &[parity::RetainedBox<'static>]| {
             splice_received_boxes(written, boxes).map(|(spliced, put_back)| {
@@ -4277,6 +4415,7 @@ mod tests {
             .map(|bx| parity::RetainedBox {
                 received: bx.received,
                 written: bx.written.clone(),
+                in_unevaluated: bx.in_unevaluated,
             })
             .collect()
     }
@@ -4561,6 +4700,7 @@ mod tests {
         let unwritten = parity::RetainedBox {
             received: failing.received,
             written: vec![],
+            in_unevaluated: false,
         };
         assert!(checked_forms(&unwritten, &input, &written).is_empty());
         let mut with_unwritten = copied(&boxes);
@@ -4584,6 +4724,7 @@ mod tests {
         let short = parity::RetainedBox {
             received: &short_box,
             written: vec![],
+            in_unevaluated: false,
         };
         assert!(!script_unparsed_where_received(&short, &read_from));
         assert!(occurrences(&bytes, &short_box).all(|at| read_box_in_place(
@@ -4611,6 +4752,7 @@ mod tests {
         let as_written = parity::RetainedBox {
             received: &form,
             written: vec![],
+            in_unevaluated: false,
         };
         assert!(!script_unparsed_where_received(&as_written, &written));
         assert!(read_box_in_place(&bytes, written.len(), form.len())
@@ -5044,6 +5186,7 @@ mod tests {
         let unwritten = parity::RetainedBox {
             received: prev.received,
             written: vec![],
+            in_unevaluated: false,
         };
         assert!(!box_write_fails_after_lookahead(
             &[unwritten],
@@ -5076,10 +5219,12 @@ mod tests {
         let claimed = parity::RetainedBox {
             received: prev.received,
             written: vec![&other_form],
+            in_unevaluated: false,
         };
         let other_box = parity::RetainedBox {
             received: &other_form,
             written: vec![],
+            in_unevaluated: false,
         };
         assert!(!box_write_fails_after_lookahead(
             &[claimed],

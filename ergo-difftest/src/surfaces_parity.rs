@@ -23,6 +23,8 @@ pub(super) struct RetainedBox<'a> {
     pub(super) received: &'a [u8],
     /// The canonical and pre-v3 forms a writer emits instead, where computed.
     pub(super) written: Vec<&'a [u8]>,
+    /// Held by a tuple or collection item kept as an expression.
+    pub(super) in_unevaluated: bool,
 }
 
 /// An SHeader value read from the wire: its fields, its id, and the received
@@ -369,6 +371,7 @@ impl ParityNormalize for SigmaValue {
             SigmaValue::OpaqueBoxBytes(bytes) => vec![RetainedBox {
                 received: bytes,
                 written: Vec::new(),
+                in_unevaluated: false,
             }],
             SigmaValue::CanonicalBoxBytes {
                 bytes,
@@ -381,6 +384,7 @@ impl ParityNormalize for SigmaValue {
                     .flatten()
                     .filter_map(|form| form.as_deref().ok())
                     .collect(),
+                in_unevaluated: false,
             }],
             SigmaValue::Coll(CollValue::Values(items))
             | SigmaValue::Tuple(items)
@@ -394,6 +398,10 @@ impl ParityNormalize for SigmaValue {
                     _ => None,
                 })
                 .flatten()
+                .map(|bx| RetainedBox {
+                    in_unevaluated: true,
+                    ..bx
+                })
                 .collect(),
             _ => Vec::new(),
         }
