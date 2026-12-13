@@ -1,0 +1,88 @@
+{
+  "schema" : "santa-wire/v1",
+  "op" : "ErgoTree.sheader_v1_pow_distance",
+  "blessed_by" : "jvm:sigma-state-6.0.7",
+  "entries" : [
+    {
+      "name" : "v1_d_zero_len0-accept#0",
+      "kind" : "ErgoTree",
+      "source" : "santa:authored-sheader-v1-pow-distance",
+      "description" : "[A] v3 ErgoTree segregated SHeader constant with powDistance = 0 encoded as dLen = 0 (empty d bytes). sigma.crypto.BigIntegers.asUnsignedByteArray(ZERO) returns an empty array, so structural re-serialization round-trips byte-identically. SEPARATING.",
+      "bytes_hex" : "1b8402016801ac2101807f0000ca01ff0119db227f202201007f62000177a080005d440896d05d3f80dcff7f5e7f59007294c180808d0158d1ff6ba10000f901c7f0ef87dcfff17fffacb6ff7f7f1180d2ff7f1e24ffffe1ff937f807f0797b9ff6ebdae007e5c8c00b8403d3701557181c8df800001b6d5009e2201c6ff807d71808c00019780f087adb3fcdbc0b3441480887f80007f4b01cf7f013ff1ffff564a0000b9a54f00770e807f41ff88c00240000080c02500000003bedaee069ff4829500b3c07c4d5fe6b3ea3d3bf76c5c28c1d4dcdb1bed0ade0c03bedaee069ff4829500b3c07c4d5fe6b3ea3d3bf76c5c28c1d4dcdb1bed0ade0c0000000000003105000101",
+      "version" : {
+        "activated" : 3,
+        "ergoTree" : 3
+      }
+    },
+    {
+      "name" : "v1_d_zero_len1_noncanon-accept#1",
+      "kind" : "ErgoTree",
+      "source" : "santa:authored-sheader-v1-pow-distance",
+      "description" : "[B] v3 ErgoTree segregated SHeader constant with powDistance = 0 encoded as dLen = 1, [0x00]. Accepted at parse and canonicalized to dLen = 0 on structural re-serialization (shrinking the tree size VLQ by 1 byte; non-identity wire round-trip). SEPARATING.",
+      "bytes_hex" : "1b8502016801ac2101807f0000ca01ff0119db227f202201007f62000177a080005d440896d05d3f80dcff7f5e7f59007294c180808d0158d1ff6ba10000f901c7f0ef87dcfff17fffacb6ff7f7f1180d2ff7f1e24ffffe1ff937f807f0797b9ff6ebdae007e5c8c00b8403d3701557181c8df800001b6d5009e2201c6ff807d71808c00019780f087adb3fcdbc0b3441480887f80007f4b01cf7f013ff1ffff564a0000b9a54f00770e807f41ff88c00240000080c02500000003bedaee069ff4829500b3c07c4d5fe6b3ea3d3bf76c5c28c1d4dcdb1bed0ade0c03bedaee069ff4829500b3c07c4d5fe6b3ea3d3bf76c5c28c1d4dcdb1bed0ade0c000000000000310501000101",
+      "expected_bytes_hex" : "1b8402016801ac2101807f0000ca01ff0119db227f202201007f62000177a080005d440896d05d3f80dcff7f5e7f59007294c180808d0158d1ff6ba10000f901c7f0ef87dcfff17fffacb6ff7f7f1180d2ff7f1e24ffffe1ff937f807f0797b9ff6ebdae007e5c8c00b8403d3701557181c8df800001b6d5009e2201c6ff807d71808c00019780f087adb3fcdbc0b3441480887f80007f4b01cf7f013ff1ffff564a0000b9a54f00770e807f41ff88c00240000080c02500000003bedaee069ff4829500b3c07c4d5fe6b3ea3d3bf76c5c28c1d4dcdb1bed0ade0c03bedaee069ff4829500b3c07c4d5fe6b3ea3d3bf76c5c28c1d4dcdb1bed0ade0c0000000000003105000101",
+      "version" : {
+        "activated" : 3,
+        "ergoTree" : 3
+      }
+    },
+    {
+      "name" : "v1_d_one-accept#2",
+      "kind" : "ErgoTree",
+      "source" : "santa:authored-sheader-v1-pow-distance",
+      "description" : "[C] v3 ErgoTree segregated SHeader constant with powDistance = 1 (dLen = 1, [0x01]). Round-trips byte-identically. CONTROL.",
+      "bytes_hex" : "1b8502016801ac2101807f0000ca01ff0119db227f202201007f62000177a080005d440896d05d3f80dcff7f5e7f59007294c180808d0158d1ff6ba10000f901c7f0ef87dcfff17fffacb6ff7f7f1180d2ff7f1e24ffffe1ff937f807f0797b9ff6ebdae007e5c8c00b8403d3701557181c8df800001b6d5009e2201c6ff807d71808c00019780f087adb3fcdbc0b3441480887f80007f4b01cf7f013ff1ffff564a0000b9a54f00770e807f41ff88c00240000080c02500000003bedaee069ff4829500b3c07c4d5fe6b3ea3d3bf76c5c28c1d4dcdb1bed0ade0c03bedaee069ff4829500b3c07c4d5fe6b3ea3d3bf76c5c28c1d4dcdb1bed0ade0c000000000000310501010101",
+      "version" : {
+        "activated" : 3,
+        "ergoTree" : 3
+      }
+    },
+    {
+      "name" : "v1_d_max_2p255_minus_1-accept#3",
+      "kind" : "ErgoTree",
+      "source" : "santa:authored-sheader-v1-pow-distance",
+      "description" : "[D] v3 ErgoTree segregated SHeader constant with powDistance = 2^255 - 1 (32 bytes: 0x7f ff..ff). Exact upper accept boundary of toSignedBigIntValueExact. CONTROL.",
+      "bytes_hex" : "1ba402016801ac2101807f0000ca01ff0119db227f202201007f62000177a080005d440896d05d3f80dcff7f5e7f59007294c180808d0158d1ff6ba10000f901c7f0ef87dcfff17fffacb6ff7f7f1180d2ff7f1e24ffffe1ff937f807f0797b9ff6ebdae007e5c8c00b8403d3701557181c8df800001b6d5009e2201c6ff807d71808c00019780f087adb3fcdbc0b3441480887f80007f4b01cf7f013ff1ffff564a0000b9a54f00770e807f41ff88c00240000080c02500000003bedaee069ff4829500b3c07c4d5fe6b3ea3d3bf76c5c28c1d4dcdb1bed0ade0c03bedaee069ff4829500b3c07c4d5fe6b3ea3d3bf76c5c28c1d4dcdb1bed0ade0c0000000000003105207fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff0101",
+      "version" : {
+        "activated" : 3,
+        "ergoTree" : 3
+      }
+    },
+    {
+      "name" : "v1_d_max_2p255_minus_1_lead0-accept#4",
+      "kind" : "ErgoTree",
+      "source" : "santa:authored-sheader-v1-pow-distance",
+      "description" : "[E] v3 ErgoTree segregated SHeader constant with powDistance = 2^255 - 1 padded with one leading zero byte (dLen = 33: 0x00 7f ff..ff). Accepted at parse and stripped to dLen = 32 on structural re-serialization (non-identity wire round-trip). SEPARATING.",
+      "bytes_hex" : "1ba502016801ac2101807f0000ca01ff0119db227f202201007f62000177a080005d440896d05d3f80dcff7f5e7f59007294c180808d0158d1ff6ba10000f901c7f0ef87dcfff17fffacb6ff7f7f1180d2ff7f1e24ffffe1ff937f807f0797b9ff6ebdae007e5c8c00b8403d3701557181c8df800001b6d5009e2201c6ff807d71808c00019780f087adb3fcdbc0b3441480887f80007f4b01cf7f013ff1ffff564a0000b9a54f00770e807f41ff88c00240000080c02500000003bedaee069ff4829500b3c07c4d5fe6b3ea3d3bf76c5c28c1d4dcdb1bed0ade0c03bedaee069ff4829500b3c07c4d5fe6b3ea3d3bf76c5c28c1d4dcdb1bed0ade0c000000000000310521007fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff0101",
+      "expected_bytes_hex" : "1ba402016801ac2101807f0000ca01ff0119db227f202201007f62000177a080005d440896d05d3f80dcff7f5e7f59007294c180808d0158d1ff6ba10000f901c7f0ef87dcfff17fffacb6ff7f7f1180d2ff7f1e24ffffe1ff937f807f0797b9ff6ebdae007e5c8c00b8403d3701557181c8df800001b6d5009e2201c6ff807d71808c00019780f087adb3fcdbc0b3441480887f80007f4b01cf7f013ff1ffff564a0000b9a54f00770e807f41ff88c00240000080c02500000003bedaee069ff4829500b3c07c4d5fe6b3ea3d3bf76c5c28c1d4dcdb1bed0ade0c03bedaee069ff4829500b3c07c4d5fe6b3ea3d3bf76c5c28c1d4dcdb1bed0ade0c0000000000003105207fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff0101",
+      "version" : {
+        "activated" : 3,
+        "ergoTree" : 3
+      }
+    },
+    {
+      "name" : "v1_d_2p255_reject-errored#5",
+      "kind" : "ErgoTree",
+      "source" : "santa:authored-sheader-v1-pow-distance",
+      "description" : "[F] v3 size-flagged ErgoTree carrying a segregated SHeader constant with powDistance = 2^255 (0x80 00..00). REFUSED by ErgoHeader.sigmaSerializer (ArithmeticException: BigInteger out of 256 bit range): not a ValidationException, so the size flag does NOT soft-fork degrade it. SEPARATING: lower reject boundary.",
+      "bytes_hex" : "1ba402016801ac2101807f0000ca01ff0119db227f202201007f62000177a080005d440896d05d3f80dcff7f5e7f59007294c180808d0158d1ff6ba10000f901c7f0ef87dcfff17fffacb6ff7f7f1180d2ff7f1e24ffffe1ff937f807f0797b9ff6ebdae007e5c8c00b8403d3701557181c8df800001b6d5009e2201c6ff807d71808c00019780f087adb3fcdbc0b3441480887f80007f4b01cf7f013ff1ffff564a0000b9a54f00770e807f41ff88c00240000080c02500000003bedaee069ff4829500b3c07c4d5fe6b3ea3d3bf76c5c28c1d4dcdb1bed0ade0c03bedaee069ff4829500b3c07c4d5fe6b3ea3d3bf76c5c28c1d4dcdb1bed0ade0c00000000000031052080000000000000000000000000000000000000000000000000000000000000000101",
+      "error" : "errored",
+      "version" : {
+        "activated" : 3,
+        "ergoTree" : 3
+      }
+    },
+    {
+      "name" : "v1_d_2p256_reject-errored#6",
+      "kind" : "ErgoTree",
+      "source" : "santa:authored-sheader-v1-pow-distance",
+      "description" : "[G] v3 size-flagged ErgoTree carrying a segregated SHeader constant with powDistance = 2^256 (0x01 00..00). REFUSED by ErgoHeader.sigmaSerializer (ArithmeticException, not soft-fork degraded). SEPARATING.",
+      "bytes_hex" : "1ba502016801ac2101807f0000ca01ff0119db227f202201007f62000177a080005d440896d05d3f80dcff7f5e7f59007294c180808d0158d1ff6ba10000f901c7f0ef87dcfff17fffacb6ff7f7f1180d2ff7f1e24ffffe1ff937f807f0797b9ff6ebdae007e5c8c00b8403d3701557181c8df800001b6d5009e2201c6ff807d71808c00019780f087adb3fcdbc0b3441480887f80007f4b01cf7f013ff1ffff564a0000b9a54f00770e807f41ff88c00240000080c02500000003bedaee069ff4829500b3c07c4d5fe6b3ea3d3bf76c5c28c1d4dcdb1bed0ade0c03bedaee069ff4829500b3c07c4d5fe6b3ea3d3bf76c5c28c1d4dcdb1bed0ade0c0000000000003105210100000000000000000000000000000000000000000000000000000000000000000101",
+      "error" : "errored",
+      "version" : {
+        "activated" : 3,
+        "ergoTree" : 3
+      }
+    }
+  ]
+}

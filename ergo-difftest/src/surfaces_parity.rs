@@ -25,6 +25,10 @@ pub(super) struct RetainedBox<'a> {
     pub(super) written: Vec<&'a [u8]>,
 }
 
+/// An SHeader value read from the wire: its fields, its id, and the received
+/// slice it keeps.
+pub(super) type HeaderValue<'a> = (&'a Header, [u8; 32], Option<&'a [u8]>);
+
 pub(super) trait ParityNormalize {
     fn parity_normalized(&self, after_write: bool) -> impl PartialEq;
 
@@ -54,7 +58,7 @@ pub(super) trait ParityNormalize {
         Vec::new()
     }
 
-    fn header_values(&self) -> Vec<(&Header, [u8; 32])> {
+    fn header_values(&self) -> Vec<HeaderValue<'_>> {
         Vec::new()
     }
 
@@ -72,17 +76,86 @@ macro_rules! unchanged {
         }
     )*};
 }
-unchanged!(
-    u8,
-    u32,
-    Header,
-    ADProofs,
-    Token,
-    AutolykosSolution,
-    Extension,
-    PoPowHeader,
-    NipopowProof
-);
+unchanged!(u8, u32, ADProofs, Token, Extension);
+
+/// The Autolykos v1 `d` a writer puts: the node writes BouncyCastle's form
+/// (zero as one `0x00` byte), the SHeader value writer sigma-state's (zero as
+/// an empty field), and both drop leading zero bytes. Received `d` bytes are
+/// kept as read, so a re-read of written bytes sees this form.
+fn written_solution(
+    solution: &AutolykosSolution,
+    after_write: bool,
+    form: fn(&[u8]) -> &[u8],
+) -> AutolykosSolution {
+    let mut solution = solution.clone();
+    if let (true, AutolykosSolution::V1 { d, .. }) = (after_write, &mut solution) {
+        *d = form(d).to_vec();
+    }
+    solution
+}
+
+fn written_header(header: &Header, after_write: bool, form: fn(&[u8]) -> &[u8]) -> Header {
+    Header {
+        solution: written_solution(&header.solution, after_write, form),
+        ..header.clone()
+    }
+}
+
+fn node_written_header(header: &Header, after_write: bool) -> Header {
+    written_header(
+        header,
+        after_write,
+        ergo_ser::autolykos::node_pow_distance_bytes,
+    )
+}
+
+fn node_written_popow_header(header: &PoPowHeader, after_write: bool) -> PoPowHeader {
+    PoPowHeader {
+        header: node_written_header(&header.header, after_write),
+        ..header.clone()
+    }
+}
+
+impl ParityNormalize for AutolykosSolution {
+    fn parity_normalized(&self, after_write: bool) -> impl PartialEq {
+        written_solution(
+            self,
+            after_write,
+            ergo_ser::autolykos::node_pow_distance_bytes,
+        )
+    }
+}
+
+impl ParityNormalize for Header {
+    fn parity_normalized(&self, after_write: bool) -> impl PartialEq {
+        node_written_header(self, after_write)
+    }
+}
+
+impl ParityNormalize for PoPowHeader {
+    fn parity_normalized(&self, after_write: bool) -> impl PartialEq {
+        node_written_popow_header(self, after_write)
+    }
+}
+
+impl ParityNormalize for NipopowProof {
+    fn parity_normalized(&self, after_write: bool) -> impl PartialEq {
+        NipopowProof {
+            prefix: self
+                .prefix
+                .iter()
+                .map(|h| node_written_popow_header(h, after_write))
+                .collect(),
+            suffix_head: node_written_popow_header(&self.suffix_head, after_write),
+            suffix_tail: self
+                .suffix_tail
+                .iter()
+                .map(|h| node_written_header(h, after_write))
+                .collect(),
+            ..self.clone()
+        }
+    }
+}
 
 // Diagnostics only: use the actual type writer and reader, so the exception
 // requires an existing parsed type whose canonical bytes exceed the JVM limit.
@@ -163,7 +236,7 @@ impl<A: ParityNormalize, B: ParityNormalize> ParityNormalize for (A, B) {
             self.1.parity_normalized(after_write),
         )
     }
-    fn header_values(&self) -> Vec<(&Header, [u8; 32])> {
+    fn header_values(&self) -> Vec<HeaderValue<'_>> {
         let mut headers = self.0.header_values();
         headers.extend(self.1.header_values());
         headers
@@ -184,7 +257,7 @@ impl<T: ParityNormalize> ParityNormalize for Vec<T> {
             .map(|v| v.parity_normalized(after_write))
             .collect::<Vec<_>>()
     }
-    fn header_values(&self) -> Vec<(&Header, [u8; 32])> {
+    fn header_values(&self) -> Vec<HeaderValue<'_>> {
         self.iter()
             .flat_map(ParityNormalize::header_values)
             .collect()
@@ -198,7 +271,17 @@ impl<T: ParityNormalize> ParityNormalize for Vec<T> {
 
 fn normalize_value(value: &mut SigmaValue, version: u8, after_write: bool) {
     match value {
-        SigmaValue::Header(_, id) => *id = [0; 32],
+        SigmaValue::Header(header, id, received) => {
+            **header = written_header(
+                header,
+                after_write,
+                ergo_ser::autolykos::sigma_pow_distance_bytes,
+            );
+            // The id and the retained slice it hashes are checked against
+            // the wire separately (`header_ids_match_wire`).
+            *id = [0; 32];
+            *received = None;
+        }
         SigmaValue::CanonicalBoxBytes {
             bytes,
             canonical_bytes,
@@ -290,9 +373,9 @@ impl ParityNormalize for SigmaValue {
         normalize_value(&mut value, 3, after_write);
         value
     }
-    fn header_values(&self) -> Vec<(&Header, [u8; 32])> {
+    fn header_values(&self) -> Vec<HeaderValue<'_>> {
         match self {
-            SigmaValue::Header(header, id) => vec![(header, *id)],
+            SigmaValue::Header(header, id, received) => vec![(header, *id, received.as_deref())],
             SigmaValue::Coll(CollValue::Values(items))
             | SigmaValue::Tuple(items)
             | SigmaValue::ConcreteCollection { items, .. } => items.header_values(),
@@ -655,7 +738,7 @@ impl ParityNormalize for ErgoTree {
     fn parity_normalized(&self, after_write: bool) -> impl PartialEq {
         normalized_tree(self, after_write)
     }
-    fn header_values(&self) -> Vec<(&Header, [u8; 32])> {
+    fn header_values(&self) -> Vec<HeaderValue<'_>> {
         let mut headers = self.constants.header_values();
         for (_, expr) in ergo_ser::opcode::preorder(&self.body) {
             if let Expr::Const { val, .. } = expr {
@@ -818,7 +901,7 @@ macro_rules! view {
                 let _ = $v;
                 $bools
             }
-            fn header_values(&self) -> Vec<(&Header, [u8; 32])> {
+            fn header_values(&self) -> Vec<HeaderValue<'_>> {
                 let $v = self;
                 $headers
             }
@@ -1080,7 +1163,14 @@ pub(super) fn header_ids_match_wire(
     // One span may back several values (a value cloned into a collection
     // and an option), so the cursor stays on the matched span.
     let mut group_cursor: Vec<(&Header, usize)> = Vec::new();
-    values.into_iter().all(|(header, id)| {
+    values.into_iter().all(|(header, id, received)| {
+        // A kept slice is the bytes the id hashes, so the span the id matches
+        // below is that slice.
+        if received
+            .is_some_and(|bytes| *ergo_primitives::digest::blake2b256(bytes).as_bytes() != id)
+        {
+            return false;
+        }
         let start = group_cursor
             .iter()
             .rev()

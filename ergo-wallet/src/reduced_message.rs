@@ -354,7 +354,7 @@ impl Preflight {
                     }
                 }
             }
-            SigmaValue::Header(header, _) => {
+            SigmaValue::Header(header, ..) => {
                 self.charge(1024 + header.unparsed_bytes.len())?;
                 if let AutolykosSolution::V1 { d, .. } = &header.solution {
                     self.charge(d.len())?;

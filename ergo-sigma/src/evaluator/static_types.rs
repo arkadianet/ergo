@@ -7,7 +7,8 @@
 //! evaluated value's class with that type, failing the script on a mismatch.
 //! Our IR carries no per-node type, so the types are computed once per
 //! evaluated tree by the parse-order typer
-//! ([`ergo_ser::ergo_tree::record_node_types`]) and looked up by node address.
+//! ([`ergo_ser::ergo_tree::record_evaluation_node_types`]) and looked up by
+//! node address.
 //!
 //! The table lives for one script evaluation (a [`Scope`] at the evaluation
 //! root). Every tree it describes stays alive and unmoved for that time: the
@@ -127,7 +128,12 @@ pub(crate) fn annotate(expr: &Expr, constants: &[(SigmaType, SigmaValue)]) {
     TABLE.with(|t| {
         if let Some(table) = t.borrow_mut().as_mut() {
             let fresh = std::mem::take(&mut table.fresh_roots);
-            ergo_ser::ergo_tree::record_node_types(expr, constants, &fresh, &mut table.types);
+            ergo_ser::ergo_tree::record_evaluation_node_types(
+                expr,
+                constants,
+                &fresh,
+                &mut table.types,
+            );
         }
     });
 }

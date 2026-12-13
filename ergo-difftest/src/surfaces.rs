@@ -1159,7 +1159,7 @@ mod tests {
         let bytes = hex::decode(CONSTANT_CRASH).unwrap();
         let before = ergo_ser::sigma_value::read_constant(&mut VlqReader::new(&bytes)).unwrap();
         let mut after = before.clone();
-        let ergo_ser::sigma_value::SigmaValue::Header(header, _) = &mut after.1 else {
+        let ergo_ser::sigma_value::SigmaValue::Header(header, ..) = &mut after.1 else {
             panic!("expected header");
         };
         header.timestamp += 1;
@@ -1336,7 +1336,7 @@ mod tests {
             &bytes,
             |r| {
                 let (tpe, mut value) = ergo_ser::sigma_value::read_constant(r)?;
-                let ergo_ser::sigma_value::SigmaValue::Header(_, id) = &mut value else {
+                let ergo_ser::sigma_value::SigmaValue::Header(_, id, _) = &mut value else {
                     unreachable!()
                 };
                 *id = [42; 32];
@@ -2426,7 +2426,7 @@ mod tests {
         reader.enable_header_spans();
         let (_, value) = ergo_ser::sigma_value::read_constant(&mut reader).unwrap();
         let mut other = value.clone();
-        let SigmaValue::Header(_, id) = &mut other else {
+        let SigmaValue::Header(_, id, _) = &mut other else {
             panic!("expected header");
         };
         *id = [42; 32];
@@ -2521,5 +2521,78 @@ mod tests {
             structural_outcome((a.2, a.6), (b.2, b.6)),
             Outcome::Bug(_)
         ));
+    }
+
+    /// The node writes an Autolykos v1 `d` in BouncyCastle's canonical form
+    /// and the SHeader value writer in sigma-state's, so a `d` received as an
+    /// empty field, as one `0x00` byte or with a leading zero byte comes back
+    /// in that form: the round trip is accepted on every surface that carries
+    /// a v1 solution. Inputs come from SANTA's v1 PoW distance vectors.
+    #[test]
+    fn noncanonical_v1_pow_distance_round_trips_accepted() {
+        const CHAIN: &str =
+            include_str!("../../test-vectors/santa/NipopowProve.v1_pow_distance.json");
+        const CONSTANTS: &str = include_str!(
+            "../../test-vectors/santa/wire/v6/authored/Constant.sheader_v1_pow_distance.json"
+        );
+        let chain: serde_json::Value = serde_json::from_str(CHAIN).unwrap();
+        let header = |height: usize| {
+            hex::decode(chain["chain"][height - 1]["headerHex"].as_str().unwrap()).unwrap()
+        };
+        // h=1 carries `d` as an empty field, h=5 with a leading zero byte.
+        let (empty_d, lead_zero_d) = (header(1), header(5));
+        let popow = |h: &[u8]| {
+            let mut w = VlqWriter::new();
+            w.put_u32(h.len() as u32);
+            w.put_bytes(h);
+            w.put_u32(0);
+            w.put_u32(0);
+            w.result()
+        };
+        let nipopow = {
+            let mut w = VlqWriter::new();
+            w.put_u32(2);
+            w.put_u32(2);
+            w.put_u32(1);
+            let entry = popow(&empty_d);
+            w.put_u32(entry.len() as u32);
+            w.put_bytes(&entry);
+            let head = popow(&lead_zero_d);
+            w.put_u32(head.len() as u32);
+            w.put_bytes(&head);
+            w.put_u32(1);
+            w.put_u32(empty_d.len() as u32);
+            w.put_bytes(&empty_d);
+            w.put_u8(0);
+            w.result()
+        };
+        // An Autolykos v1 solution is the header's last 33 + 33 + 8 + 1 + |d| bytes.
+        let solution = |h: &[u8], d_len: usize| h[h.len() - (75 + d_len)..].to_vec();
+        let mut cases = vec![
+            ("header", empty_d.clone()),
+            ("header", lead_zero_d.clone()),
+            ("popow_header", popow(&empty_d)),
+            ("popow_header", popow(&lead_zero_d)),
+            ("nipopow_proof", nipopow),
+            ("autolykos_v1", solution(&empty_d, 0)),
+            ("autolykos_v1", solution(&lead_zero_d, 33)),
+        ];
+        let constants: serde_json::Value = serde_json::from_str(CONSTANTS).unwrap();
+        for entry in constants["entries"].as_array().unwrap() {
+            if entry["name"].as_str().unwrap().contains("-accept") {
+                cases.push((
+                    "constant",
+                    hex::decode(entry["bytes_hex"].as_str().unwrap()).unwrap(),
+                ));
+            }
+        }
+        for (surface, bytes) in cases {
+            assert_eq!(
+                (registry(Some(surface))[0].run)(&bytes),
+                Outcome::Accepted,
+                "{surface} {}",
+                hex::encode(&bytes)
+            );
+        }
     }
 }

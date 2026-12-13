@@ -130,3 +130,54 @@ fn header_roundtrip_broad() {
     let vectors = load_all_header_vectors();
     assert_header_roundtrip(&vectors, 10);
 }
+
+/// Real mainnet v1 headers keep their ids under the canonical `d` writers.
+/// The node writes the Autolykos v1 `d` in BouncyCastle's canonical form, so a
+/// header's id would change if it had arrived with a non-canonical `d`. Every
+/// v1 header here already carries the canonical form (no leading zero byte,
+/// never empty): the node and script codecs both write its bytes back
+/// unchanged, `header_id_from_bytes` gives its mainnet id, and the script
+/// codec's `2^255` bound accepts its `d`. About half of these `d` values have
+/// their top bit set, which the script view must read as positive.
+#[test]
+fn mainnet_v1_headers_keep_their_ids_under_canonical_pow_distance() {
+    use ergo_ser::autolykos::{
+        node_pow_distance_bytes, pow_distance_fits_sigma, sigma_pow_distance_bytes,
+        AutolykosSolution,
+    };
+    use ergo_ser::header::{header_id_from_bytes, read_sigma_header, write_sigma_header};
+
+    let mut vectors = load_header_file("headers_1_2000.json");
+    vectors.extend(load_header_file("headers_v1v2_parity_curated.json"));
+    let mut v1 = 0;
+    let mut top_bit = 0;
+    for v in &vectors {
+        let raw = hex::decode(&v.bytes).unwrap();
+        let header = read_header(&mut VlqReader::new(&raw)).unwrap();
+        let AutolykosSolution::V1 { d, .. } = &header.solution else {
+            continue;
+        };
+        v1 += 1;
+        top_bit += usize::from(d[0] >= 0x80);
+        assert_eq!(node_pow_distance_bytes(d), d.as_slice(), "h={}", v.height);
+        assert_eq!(sigma_pow_distance_bytes(d), d.as_slice(), "h={}", v.height);
+        assert!(pow_distance_fits_sigma(d), "h={}", v.height);
+        assert_eq!(
+            hex::encode(header_id_from_bytes(&raw).unwrap().as_bytes()),
+            v.id,
+            "h={}",
+            v.height
+        );
+        let mut w = VlqWriter::new();
+        write_header(&mut w, &header).unwrap();
+        assert_eq!(w.result(), raw, "node bytes at h={}", v.height);
+        let mut r = VlqReader::new(&raw);
+        let sigma = read_sigma_header(&mut r).unwrap();
+        assert!(r.is_empty());
+        let mut w = VlqWriter::new();
+        write_sigma_header(&mut w, &sigma).unwrap();
+        assert_eq!(w.result(), raw, "script bytes at h={}", v.height);
+    }
+    assert!(v1 >= 2000, "v1 headers checked: {v1}");
+    assert!(top_bit > 0, "no v1 d with its top bit set");
+}

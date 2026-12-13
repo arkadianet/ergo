@@ -126,7 +126,10 @@ pub const SECP256K1_GENERATOR: [u8; 33] = ergo_ser::sigma_value::SECP256K1_GENER
 /// Pre-extracted from `ergo_ser::header::Header` so the evaluator does not
 /// depend on serialization internals. V1/V2 solution differences are
 /// resolved at construction time.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// Equality compares the id and the fields, never the retained slice (see
+/// [`Self::received_bytes`]).
+#[derive(Debug, Clone)]
 pub struct EvalHeader {
     /// 32-byte header identifier.
     pub id: [u8; 32],
@@ -154,7 +157,9 @@ pub struct EvalHeader {
     pub pow_onetime_pk: [u8; 33],
     /// 8-byte mining nonce.
     pub pow_nonce: [u8; 8],
-    /// PoW distance (Autolykos v1 `d`; v2 = 0).
+    /// PoW distance (Autolykos v1 `d`; v2 = 0). Never negative: `d` is an
+    /// unsigned magnitude on the wire (Scala `CHeader.powDistance` wraps the
+    /// non-negative `BigInteger` the serializers read).
     pub pow_distance: num_bigint::BigInt,
     /// Three-byte miner vote vector for protocol parameter changes.
     pub votes: [u8; 3],
@@ -166,6 +171,54 @@ pub struct EvalHeader {
     /// PoW message hash, and dropping these bytes would diverge
     /// from Scala for any v5+ header.
     pub unparsed_bytes: Vec<u8>,
+    /// The slice an `SHeader` data value was read from; `None` for a header
+    /// built from fields, such as the chain headers of `CONTEXT.headers`.
+    /// Not public: only this crate's value reader sets it, from the same
+    /// `SHeader` value as `id`, so `id` always hashes it.
+    pub(crate) received_bytes: Option<std::sync::Arc<[u8]>>,
+}
+
+/// Scala's `CHeader.equals` compares ids. The node compares the fields too,
+/// but not the retained slice: its hash is the id, and a context header
+/// (which keeps no slice) equals the same header read from bytes.
+impl PartialEq for EvalHeader {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            id,
+            version,
+            parent_id,
+            ad_proofs_root,
+            state_root,
+            transactions_root,
+            timestamp,
+            n_bits,
+            height,
+            extension_root,
+            miner_pk,
+            pow_onetime_pk,
+            pow_nonce,
+            pow_distance,
+            votes,
+            unparsed_bytes,
+            received_bytes: _,
+        } = self;
+        *id == other.id
+            && *version == other.version
+            && *parent_id == other.parent_id
+            && *ad_proofs_root == other.ad_proofs_root
+            && *state_root == other.state_root
+            && *transactions_root == other.transactions_root
+            && *timestamp == other.timestamp
+            && *n_bits == other.n_bits
+            && *height == other.height
+            && *extension_root == other.extension_root
+            && *miner_pk == other.miner_pk
+            && *pow_onetime_pk == other.pow_onetime_pk
+            && *pow_nonce == other.pow_nonce
+            && *pow_distance == other.pow_distance
+            && *votes == other.votes
+            && *unparsed_bytes == other.unparsed_bytes
+    }
 }
 
 impl EvalHeader {
@@ -175,7 +228,10 @@ impl EvalHeader {
             ergo_ser::autolykos::AutolykosSolution::V1 { w, d, .. } => {
                 let mut pk = [0u8; 33];
                 pk.copy_from_slice(w.as_bytes());
-                let dist = num_bigint::BigInt::from_signed_bytes_be(d);
+                // Both reference serializers read `d` as an unsigned
+                // magnitude (`BigIntegers.fromUnsignedByteArray`), so a `d`
+                // whose first byte is 0x80 or above stays positive.
+                let dist = num_bigint::BigInt::from_bytes_be(num_bigint::Sign::Plus, d);
                 (pk, dist)
             }
             ergo_ser::autolykos::AutolykosSolution::V2 { .. } => {
@@ -202,7 +258,18 @@ impl EvalHeader {
             pow_distance,
             votes: h.votes,
             unparsed_bytes: h.unparsed_bytes.clone(),
+            received_bytes: None,
         }
+    }
+
+    /// The slice this header was read from as an `SHeader` data value
+    /// (constant, register, context variable, `deserializeTo[Header]` or a
+    /// `Coll[Header]` item): Scala's `ErgoHeader.bytes` for a parsed header,
+    /// whose Blake2b256 is [`Self::id`]. `None` for a header built from
+    /// fields. No verdict, cost or serialization reads it; `Global.serialize`
+    /// writes the fields, as Scala does.
+    pub fn received_bytes(&self) -> Option<&[u8]> {
+        self.received_bytes.as_deref()
     }
 
     /// Rebuild a serialization-layer [`ergo_ser::header::Header`] — the inverse
@@ -219,7 +286,12 @@ impl EvalHeader {
                 pk,
                 w: GroupElement::from_bytes(self.pow_onetime_pk),
                 nonce: self.pow_nonce,
-                d: self.pow_distance.to_signed_bytes_be(),
+                // The unsigned magnitude in sigma-state's form (zero is
+                // empty), the bytes `ErgoHeader.sigmaSerializer` writes.
+                d: ergo_ser::autolykos::sigma_pow_distance_bytes(
+                    &self.pow_distance.magnitude().to_bytes_be(),
+                )
+                .to_vec(),
             }
         } else {
             AutolykosSolution::V2 {

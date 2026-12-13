@@ -54,9 +54,9 @@ fn value_size(value: &SigmaValue) -> usize {
         SigmaValue::BigInt(value) => (value.bits().div_ceil(8) as usize).saturating_mul(2),
         SigmaValue::SigmaProp(value) => sigma_size(value),
         SigmaValue::AvlTree(value) => value.digest.capacity(),
-        SigmaValue::Header(header, _) => {
-            size_of::<ergo_ser::header::Header>() + header.unparsed_bytes.capacity()
-        }
+        SigmaValue::Header(header, _, received) => size_of::<ergo_ser::header::Header>()
+            .saturating_add(header.unparsed_bytes.capacity())
+            .saturating_add(received.as_ref().map_or(0, |bytes| bytes.len())),
         _ => 0,
     }
 }

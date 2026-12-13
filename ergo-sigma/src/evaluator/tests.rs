@@ -658,6 +658,7 @@ fn test_eval_header_v2() -> EvalHeader {
         pow_distance: num_bigint::BigInt::from(0),
         votes: [0, 0, 0],
         unparsed_bytes: Vec::new(),
+        received_bytes: None,
     }
 }
 
@@ -851,3 +852,4 @@ include!("tests/serialization.rs");
 include!("tests/flatmap_and_avl.rs");
 include!("tests/tree_validation_and_box_identity.rs");
 include!("tests/runtime_collections.rs");
+include!("tests/santa_eval.rs");

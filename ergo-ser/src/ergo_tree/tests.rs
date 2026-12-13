@@ -1014,6 +1014,65 @@ fn value_contains_box_keys_on_value_not_type() {
     assert!(!value_contains_box(&SigmaValue::Long(0)));
 }
 
+/// `boxes_bind_nothing` is `true` only when the box reads in full and neither
+/// its tree nor its registers, nor a box inside them, hold a `ValDef`, `FunDef`
+/// or `FuncValue`: the only parse steps that write Scala's `valDefTypeStore`.
+#[test]
+fn boxes_bind_nothing_only_for_boxes_whose_parse_writes_no_binding() {
+    use super::root_type::boxes_bind_nothing;
+    use crate::sigma_value::{CollValue, SigmaValue};
+    const PK: &str = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+    // value, tree, creation height, no tokens, registers, transaction id, index
+    let boxed = |tree: &str, registers: &str| {
+        hex::decode(format!("c0843d{tree}0000{registers}{}00", "00".repeat(32))).unwrap()
+    };
+    let opaque = |bytes: Vec<u8>| SigmaValue::OpaqueBoxBytes(bytes);
+    let p2pk = format!("0008cd{PK}");
+    // {val x = pk; x}
+    let val_def = format!("00d801d60108cd{PK}7201");
+    // {(x: Int) => pk}(1)
+    let func_value = format!("00dad901010408cd{PK}010402");
+    // Each box below reads in full, so a `false` is for what it holds.
+    let inner = hex::encode(boxed(&val_def, "00"));
+    for bytes in [
+        boxed(&p2pk, "00"),
+        boxed(&p2pk, "010402"),
+        boxed(&val_def, "00"),
+        boxed(&func_value, "00"),
+        boxed(&p2pk, &format!("0163{inner}")),
+    ] {
+        let mut r = VlqReader::new(&bytes);
+        r.set_ergo_tree_version(Some(3));
+        crate::ergo_box::read_accepted_ergo_box(&mut r).unwrap();
+        assert!(r.is_empty());
+    }
+
+    assert!(boxes_bind_nothing(&opaque(boxed(&p2pk, "00"))));
+    // R4 = 1: a constant register binds nothing.
+    assert!(boxes_bind_nothing(&opaque(boxed(&p2pk, "010402"))));
+    assert!(boxes_bind_nothing(&SigmaValue::Coll(CollValue::Values(
+        vec![opaque(boxed(&p2pk, "00")); 2]
+    ))));
+    assert!(!boxes_bind_nothing(&opaque(boxed(&val_def, "00"))));
+    assert!(!boxes_bind_nothing(&opaque(boxed(&func_value, "00"))));
+    // R4 holds a box whose tree has a ValDef.
+    assert!(!boxes_bind_nothing(&opaque(boxed(
+        &p2pk,
+        &format!("0163{inner}")
+    ))));
+    assert!(!boxes_bind_nothing(&SigmaValue::Tuple(vec![
+        SigmaValue::Int(1),
+        opaque(boxed(&val_def, "00")),
+    ])));
+    // A box that does not read in full tells nothing.
+    let mut truncated = boxed(&p2pk, "00");
+    truncated.pop();
+    assert!(!boxes_bind_nothing(&opaque(truncated)));
+    let mut trailing = boxed(&p2pk, "00");
+    trailing.push(0);
+    assert!(!boxes_bind_nothing(&opaque(trailing)));
+}
+
 /// Box-VALUE pollution of the shared `valDefTypeStore` is POSITIONAL: a box
 /// constant's nested script parses on the SAME reader (the store is shared and
 /// never restored), so it can rebind ids — but only at the box's parse
