@@ -130,6 +130,9 @@ pub struct VlqReader<'a> {
     /// Scala's `SigmaByteReader.wasDeserialize`; see
     /// [`was_deserialize`](Self::was_deserialize).
     was_deserialize: bool,
+    /// Bindings recorded so far on this reader; see
+    /// [`binding_writes`](Self::binding_writes).
+    binding_writes: usize,
 }
 
 /// A [`VlqReader`]'s whole state at one point of its input, to return to with
@@ -153,6 +156,7 @@ pub struct ReaderMark {
     header_spans: Option<usize>,
     degraded_trees: usize,
     was_deserialize: bool,
+    binding_writes: usize,
 }
 
 /// Errors produced while decoding a Scorex-style byte stream.
@@ -337,6 +341,7 @@ impl<'a> VlqReader<'a> {
             strict_method_resolution: false,
             degraded_trees: 0,
             was_deserialize: false,
+            binding_writes: 0,
         }
     }
 
@@ -362,6 +367,7 @@ impl<'a> VlqReader<'a> {
             header_spans,
             degraded_trees,
             was_deserialize,
+            binding_writes,
         } = self;
         ReaderMark {
             pos: *pos,
@@ -381,6 +387,7 @@ impl<'a> VlqReader<'a> {
             header_spans: header_spans.as_ref().map(Vec::len),
             degraded_trees: *degraded_trees,
             was_deserialize: *was_deserialize,
+            binding_writes: *binding_writes,
         }
     }
 
@@ -407,6 +414,7 @@ impl<'a> VlqReader<'a> {
             header_spans,
             degraded_trees,
             was_deserialize,
+            binding_writes,
         } = self;
         *pos = mark.pos;
         *position_limit = mark.position_limit;
@@ -429,6 +437,7 @@ impl<'a> VlqReader<'a> {
         }
         *degraded_trees = mark.degraded_trees;
         *was_deserialize = mark.was_deserialize;
+        *binding_writes = mark.binding_writes;
     }
 
     /// Record a tree kept unparsed; see [`degraded_trees`](Self::degraded_trees).
@@ -627,9 +636,32 @@ impl<'a> VlqReader<'a> {
 
     /// Record a `ValDef` / `FunDef` / `FuncValue` argument binding.
     pub fn bind_val(&mut self, id: u32) {
+        self.binding_writes += 1;
         if let Some(bindings) = &mut self.val_bindings {
             bindings.insert(id);
         }
+    }
+
+    /// Record the bindings a parse of the same bytes made elsewhere: the ids
+    /// it bound and how many bindings it recorded.
+    pub fn replay_bindings(&mut self, ids: &[u32], writes: usize) {
+        self.binding_writes += writes;
+        if let Some(bindings) = &mut self.val_bindings {
+            bindings.extend(ids.iter().copied());
+        }
+    }
+
+    /// Carry over the bindings a sub-reader standing for this one recorded.
+    pub fn add_binding_writes(&mut self, writes: usize) {
+        self.binding_writes += writes;
+    }
+
+    /// Bindings recorded so far on this reader, whether or not it tracks
+    /// their ids. Scala's `valDefTypeStore` is written by exactly these
+    /// nodes, so only a difference of two readings is meaningful: zero means
+    /// the parse in between left the store as it was.
+    pub fn binding_writes(&self) -> usize {
+        self.binding_writes
     }
 
     /// Whether `id` was bound earlier on this reader.
@@ -1413,6 +1445,26 @@ mod tests {
         // get_u64 accepts and returns the original value.
         let mut r2 = VlqReader::new(&bytes);
         assert_eq!(r2.get_u64().unwrap(), 0x8000_0000);
+    }
+
+    /// Every binding counts, tracked or not; a rewind takes the count back
+    /// and a replay adds the writes of the parse it stands for.
+    #[test]
+    fn binding_writes_count_every_binding() {
+        let mut r = VlqReader::new(&[]);
+        r.bind_val(1);
+        assert_eq!(r.binding_writes(), 1);
+        let mark = r.mark();
+        r.track_val_bindings();
+        r.bind_val(1);
+        r.bind_val(2);
+        assert_eq!(r.binding_writes(), 3);
+        r.rewind(mark);
+        assert_eq!(r.binding_writes(), 1);
+        r.track_val_bindings();
+        r.replay_bindings(&[4], 2);
+        assert_eq!(r.binding_writes(), 3);
+        assert!(r.is_val_bound(4));
     }
 
     #[test]

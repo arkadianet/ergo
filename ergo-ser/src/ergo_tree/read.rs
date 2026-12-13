@@ -218,6 +218,7 @@ pub(super) fn read_ergo_tree_tracking_template(
             inner.replace_was_deserialize(r.was_deserialize());
             let parsed = parse_body(&mut inner, header, has_size, constant_segregation);
             r.set_val_bindings(inner.val_bindings().cloned());
+            r.add_binding_writes(inner.binding_writes());
             r.replace_was_deserialize(inner.was_deserialize());
             // Trees nested in the body that were kept unparsed.
             r.add_degraded_trees(inner.degraded_trees());

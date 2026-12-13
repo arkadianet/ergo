@@ -41,6 +41,12 @@ pub struct ConstructorTypes {
 }
 
 impl ConstructorTypes {
+    /// Whether reading the inline constant typed next recorded no binding
+    /// (see `ValDefTypeStore::next_box_inert`).
+    pub(crate) fn set_next_box_inert(&mut self, inert: bool) {
+        self.store.next_box_inert = Some(inert);
+    }
+
     /// FuncValue arguments enter the flat parse-order store before its body.
     pub fn bind_args(&mut self, args: &[(u32, Option<SigmaType>)]) {
         for (id, tpe) in args {

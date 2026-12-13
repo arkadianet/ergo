@@ -283,6 +283,8 @@ struct Shared {
     group_elements: Box<[[u8; 33]]>,
     /// Variable ids the parse bound.
     bound: Box<[u32]>,
+    /// Bindings the parse recorded ([`VlqReader::binding_writes`]).
+    binding_writes: usize,
     /// Set by a use; cleared when the script is passed over for removal.
     used: AtomicBool,
 }
@@ -302,9 +304,7 @@ impl Shared {
         for element in self.group_elements.iter() {
             r.record_group_element(*element);
         }
-        for id in self.bound.iter() {
-            r.bind_val(*id);
-        }
+        r.replay_bindings(&self.bound, self.binding_writes);
     }
 }
 
@@ -316,6 +316,8 @@ struct Before {
     degraded: usize,
     /// The ids bound before the parse; taken only to verify.
     bound: Option<std::collections::BTreeSet<u32>>,
+    /// Bindings recorded before the parse.
+    binding_writes: usize,
 }
 
 /// A parse that may be shared: it ran to the end of a parsed tree, kept no
@@ -327,6 +329,7 @@ struct Parsed {
     canonical_bytes: Result<Option<Vec<u8>>, WriteError>,
     group_elements: Box<[[u8; 33]]>,
     bound: Box<[u32]>,
+    binding_writes: usize,
 }
 
 impl Before {
@@ -336,6 +339,7 @@ impl Before {
             level: r.scala_level(),
             degraded: r.degraded_trees(),
             bound: verify.then(|| r.val_bindings().cloned().unwrap_or_default()),
+            binding_writes: r.binding_writes(),
         }
     }
 
@@ -359,6 +363,7 @@ impl Before {
                 .val_bindings()
                 .map(|bound| bound.iter().copied().collect())
                 .unwrap_or_default(),
+            binding_writes: r.binding_writes() - self.binding_writes,
         })
     }
 }
@@ -395,6 +400,8 @@ fn compare(shared: &Shared, script: &BoxScript, before: &Before, r: &VlqReader, 
         "the recorded group elements differ"
     } else if r.val_bindings() != expected_bound.as_ref() {
         "the bound variables differ"
+    } else if r.binding_writes() - before.binding_writes != shared.binding_writes {
+        "the recorded bindings differ"
     } else if r.degraded_trees() != before.degraded
         || r.leaked_levels() != 0
         || r.scala_level() != before.level
@@ -552,6 +559,7 @@ impl Kept {
             canonical_bytes: parsed.canonical_bytes,
             group_elements: parsed.group_elements,
             bound: parsed.bound,
+            binding_writes: parsed.binding_writes,
             // Not until a box after this one shares it.
             used: AtomicBool::new(false),
         }));
@@ -654,6 +662,7 @@ mod tests {
             canonical_bytes: Ok(None),
             group_elements: Box::new([]),
             bound: Box::new([]),
+            binding_writes: 0,
         }
     }
 

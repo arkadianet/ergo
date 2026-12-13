@@ -83,9 +83,25 @@ the box constant take their type and index bound from that store.
   type), are kept unparsed.
 - `fuzz_*`: the fuzz inputs that found the divergence. `fuzz_rt303b` is
   rejected by the builder's SameType check on `EQ(box, ValDef(...))`, whose
-  function type needs a binding made before the box. The node test skips this
-  row: the node does not keep the type of a binding made before a box
-  constant, so it accepts the script.
+  function type needs a binding made before the box: the box's script binds
+  nothing, so `valDefTypeStore` still holds that binding's type after it.
+
+## Binding types over a box value
+
+`valDefTypeStore` maps each binding id to the type its `ValDef` (or
+`FuncValue` argument) gave it. It lives on the reader and is never reset, so
+the script of a box value in the body writes into the same store. A box whose
+read binds nothing leaves it as it was: a later `ValUse` keeps the type bound
+before the box, and the builder's `SameType` check on `EQ(ValUse, true)`
+throws `ConstraintFailed` for a `Long` binding (a hard reject, sized or not).
+
+- `binding_type_kept_over_box_binding_nothing*`: the box's script, and a box
+  in a register of the box, bind nothing; the `Long` binding is compared with
+  `true`. `_matching` binds a `Boolean` instead and parses.
+- `binding_type_over_box_rebinding_it`,
+  `binding_type_over_box_with_register_box_rebinding_it`: the box's script
+  (or one in its register) binds the same id as a `Boolean` first, so the
+  comparison parses.
 
 ## Box index of 32768 or more
 

@@ -90,9 +90,17 @@ pub(crate) struct ValDefTypeStore {
     constants_invalidated: bool,
     /// Read each box constant again and keep the bindings when its nested
     /// parse writes none ([`boxes_bind_nothing`]). Only the evaluator's node
-    /// types set this; the parse-time judgements keep invalidating every
+    /// types set this; the walks over a parsed tree keep invalidating every
     /// binding at a box.
     pub(crate) keep_bindings_over_inert_boxes: bool,
+    /// Set by the parser just before it types an inline constant holding a
+    /// box: whether reading that constant recorded no binding on the reader
+    /// ([`VlqReader::binding_writes`]). The parser saw the nested parse, so
+    /// this answers exactly what [`boxes_bind_nothing`] reads the box again
+    /// to approximate.
+    ///
+    /// [`VlqReader::binding_writes`]: ergo_primitives::reader::VlqReader::binding_writes
+    pub(crate) next_box_inert: Option<bool>,
 }
 
 impl ValDefTypeStore {
@@ -254,13 +262,18 @@ pub(crate) fn infer_node_type(
     use crate::sigma_type::SigmaType;
     match body {
         crate::opcode::Expr::Const { tpe, val } => {
+            let inert = store.next_box_inert.take();
             if value_contains_box(val) {
                 // Box pollution point: the nested script may have rebound any
                 // id — every entry written so far is now untrusted. (An id it
                 // may have FRESHLY bound stays absent here and resolves
-                // lenient, which is the same safe direction.) The evaluator's
-                // node types keep them when the box's parse binds nothing.
-                if !(store.keep_bindings_over_inert_boxes && boxes_bind_nothing(val)) {
+                // lenient, which is the same safe direction.) They are kept
+                // when the box's parse binds nothing: the parser knows; the
+                // evaluator's node types read the box again to find out.
+                let inert = inert.unwrap_or_else(|| {
+                    store.keep_bindings_over_inert_boxes && boxes_bind_nothing(val)
+                });
+                if !inert {
                     for t in store.bindings.values_mut() {
                         *t = None;
                     }
