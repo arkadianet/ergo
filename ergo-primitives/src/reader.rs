@@ -119,6 +119,16 @@ pub struct VlqReader<'a> {
     /// Scala's signed `VersionContext` byte, including synthetic negatives.
     activated_script_version: Option<u8>,
     strict_method_resolution: bool,
+    /// Whether an unresolved method only marks the
+    /// [`unresolved_method_checkpoint`](Self::unresolved_method_checkpoint)
+    /// rather than failing the read. Set only while the innermost tree being
+    /// read is size-delimited: Scala's `deserializeErgoTree` catches the
+    /// method-resolution `ValidationException` there and keeps the tree
+    /// unparsed. A tree without the size bit rethrows it as a
+    /// `SerializerException`, and outside any tree (a register or
+    /// context-extension value, a data value) nothing catches it.
+    /// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/serialization/ErgoTreeSerializer.scala#L194-L215>
+    defers_unresolved_methods: bool,
     /// Opt-in header byte ranges for codec diagnostics; absent in node readers.
     header_spans: Option<Vec<(usize, usize)>>,
     /// Trees kept unparsed (soft-fork wraps) so far on this reader, nested
@@ -153,6 +163,7 @@ pub struct ReaderMark {
     trusted: bool,
     activated_script_version: Option<u8>,
     strict_method_resolution: bool,
+    defers_unresolved_methods: bool,
     header_spans: Option<usize>,
     degraded_trees: usize,
     was_deserialize: bool,
@@ -345,6 +356,7 @@ impl<'a> VlqReader<'a> {
             trusted: false,
             activated_script_version: None,
             strict_method_resolution: false,
+            defers_unresolved_methods: false,
             degraded_trees: 0,
             was_deserialize: false,
             binding_writes: 0,
@@ -370,6 +382,7 @@ impl<'a> VlqReader<'a> {
             trusted,
             activated_script_version,
             strict_method_resolution,
+            defers_unresolved_methods,
             header_spans,
             degraded_trees,
             was_deserialize,
@@ -390,6 +403,7 @@ impl<'a> VlqReader<'a> {
             trusted: *trusted,
             activated_script_version: *activated_script_version,
             strict_method_resolution: *strict_method_resolution,
+            defers_unresolved_methods: *defers_unresolved_methods,
             header_spans: header_spans.as_ref().map(Vec::len),
             degraded_trees: *degraded_trees,
             was_deserialize: *was_deserialize,
@@ -417,6 +431,7 @@ impl<'a> VlqReader<'a> {
             trusted,
             activated_script_version,
             strict_method_resolution,
+            defers_unresolved_methods,
             header_spans,
             degraded_trees,
             was_deserialize,
@@ -436,6 +451,7 @@ impl<'a> VlqReader<'a> {
         *trusted = mark.trusted;
         *activated_script_version = mark.activated_script_version;
         *strict_method_resolution = mark.strict_method_resolution;
+        *defers_unresolved_methods = mark.defers_unresolved_methods;
         match (header_spans.as_mut(), mark.header_spans) {
             (Some(spans), Some(len)) => spans.truncate(len),
             (_, None) => *header_spans = None,
@@ -491,6 +507,24 @@ impl<'a> VlqReader<'a> {
     /// Whether unresolved methods must fail before parsing continues.
     pub fn strict_method_resolution(&self) -> bool {
         self.strict_method_resolution
+    }
+
+    /// Set whether an unresolved method only marks the checkpoint (see the
+    /// field), returning the previous value so a tree reader can scope it.
+    pub fn set_defers_unresolved_methods(&mut self, defers: bool) -> bool {
+        std::mem::replace(&mut self.defers_unresolved_methods, defers)
+    }
+
+    /// Whether the innermost tree being read is size-delimited (see the field).
+    pub fn defers_unresolved_methods(&self) -> bool {
+        self.defers_unresolved_methods
+    }
+
+    /// Whether an unresolved method fails the read where it is found: unless
+    /// the reader is strict, a trusted source (stored history), or inside a
+    /// size-delimited tree, which keeps the tree unparsed instead.
+    pub fn rejects_unresolved_methods(&self) -> bool {
+        self.strict_method_resolution || !(self.defers_unresolved_methods || self.trusted)
     }
 
     /// Set the activated script version this reader parses under (see the

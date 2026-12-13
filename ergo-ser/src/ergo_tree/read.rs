@@ -183,6 +183,10 @@ pub(super) fn read_ergo_tree_tracking_template(
             // the outer reader is decoding a trusted stored box. No effect on the
             // (default, untrusted) consensus path.
             inner.set_trusted(r.is_trusted());
+            // This tree catches a method-resolution failure in its body and
+            // constants, and anything nested in them that no tree in between
+            // catches first, and keeps itself unparsed.
+            inner.set_defers_unresolved_methods(true);
             // Likewise the activated-version scope: Scala's `VersionContext` is
             // ambient to the whole nested parse, so a nested box script inside
             // this body is gated against the same activated version as the
@@ -442,7 +446,11 @@ pub(super) fn read_ergo_tree_tracking_template(
         let saved_limit = r.position_limit();
         r.set_ergo_tree_version(Some(version));
         r.set_position_limit(Some(tree_start + MAX_PROPOSITION_BYTES));
+        // Without a size bit, a method-resolution failure anywhere in the tree
+        // rejects it, even inside an enclosing size-delimited tree.
+        let saved_defer = r.set_defers_unresolved_methods(false);
         let parsed = parse_body(r, header, has_size, constant_segregation);
+        r.set_defers_unresolved_methods(saved_defer);
         r.set_position_limit(saved_limit);
         r.set_ergo_tree_version(saved_v);
         // Rule 1001 for a root whose placeholders follow a box value: only the

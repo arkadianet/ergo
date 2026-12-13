@@ -800,23 +800,8 @@ fn parse_node_value(
             // tree-header version (v5 for pre-v3, v6 for v3+), so this catches both a
             // v6-only method in a pre-v3 tree and a genuinely unknown id at any version.
             if !is_known_method(type_id, method_id, _tree_version) {
-                if r.strict_method_resolution() {
-                    // MethodsContainer.methodsV5/V6 (methods.scala:146-172).
-                    // An unknown container raises rule 1010, not method rule 1011.
-                    if !(matches!(type_id, 1..=8 | 12 | 36 | 96..=102 | 104..=106)
-                        || type_id == 9 && _tree_version >= 3)
-                    {
-                        return Err(ReadError::SigmaValidation {
-                            rule_id: 1010,
-                            args: vec![type_id],
-                            message: format!("unknown method container {type_id}"),
-                        });
-                    }
-                    return Err(ReadError::SigmaValidation {
-                        rule_id: 1011,
-                        args: vec![type_id, method_id],
-                        message: format!("unknown method {type_id}:{method_id}"),
-                    });
+                if r.rejects_unresolved_methods() {
+                    return Err(unresolved_method_error(type_id, method_id, _tree_version));
                 }
                 r.mark_unresolved_method_checkpoint(type_id, method_id);
             }
@@ -865,23 +850,8 @@ fn parse_node_value(
             // pre-v3 tree AND a genuinely unknown/future `(type_id, method_id)` pair
             // at any version — both wrap under has_size with the same GE-ordering shape.
             if !is_known_method(type_id, method_id, _tree_version) {
-                if r.strict_method_resolution() {
-                    // MethodsContainer.methodsV5/V6 (methods.scala:146-172).
-                    // An unknown container raises rule 1010, not method rule 1011.
-                    if !(matches!(type_id, 1..=8 | 12 | 36 | 96..=102 | 104..=106)
-                        || type_id == 9 && _tree_version >= 3)
-                    {
-                        return Err(ReadError::SigmaValidation {
-                            rule_id: 1010,
-                            args: vec![type_id],
-                            message: format!("unknown method container {type_id}"),
-                        });
-                    }
-                    return Err(ReadError::SigmaValidation {
-                        rule_id: 1011,
-                        args: vec![type_id, method_id],
-                        message: format!("unknown method {type_id}:{method_id}"),
-                    });
+                if r.rejects_unresolved_methods() {
+                    return Err(unresolved_method_error(type_id, method_id, _tree_version));
                 }
                 r.mark_unresolved_method_checkpoint(type_id, method_id);
             }
@@ -1526,6 +1496,26 @@ fn check_relation_constraints(
         return fail(ta, tb);
     }
     Ok(())
+}
+
+/// The method-resolution `ValidationException` Scala throws for a method its
+/// registry does not have: rule 1010 for an unknown container, otherwise
+/// rule 1011 (MethodsContainer.methodsV5/V6, methods.scala:146-172).
+fn unresolved_method_error(type_id: u8, method_id: u8, tree_version: u8) -> ReadError {
+    if !(matches!(type_id, 1..=8 | 12 | 36 | 96..=102 | 104..=106)
+        || type_id == 9 && tree_version >= 3)
+    {
+        return ReadError::SigmaValidation {
+            rule_id: 1010,
+            args: vec![type_id],
+            message: format!("unknown method container {type_id}"),
+        };
+    }
+    ReadError::SigmaValidation {
+        rule_id: 1011,
+        args: vec![type_id, method_id],
+        message: format!("unknown method {type_id}:{method_id}"),
+    }
 }
 
 #[cfg(test)]

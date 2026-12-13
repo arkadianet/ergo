@@ -229,6 +229,7 @@ struct Settings {
     embeddable_activated_version: Option<u8>,
     trusted: bool,
     strict_method_resolution: bool,
+    defers_unresolved_methods: bool,
     /// Whether the reader tracks variable bindings. One that does rejects a
     /// variable used without a binding; one that does not accepts it, so a
     /// script it parsed is no evidence for a reader that tracks.
@@ -268,6 +269,7 @@ impl Settings {
             embeddable_activated_version: r.embeddable_activated_version(),
             trusted: r.is_trusted(),
             strict_method_resolution: r.strict_method_resolution(),
+            defers_unresolved_methods: r.defers_unresolved_methods(),
             tracks_bindings: r.tracks_val_bindings(),
         })
     }
@@ -643,6 +645,7 @@ mod tests {
             embeddable_activated_version: None,
             trusted: false,
             strict_method_resolution: false,
+            defers_unresolved_methods: false,
             tracks_bindings: true,
         }
     }

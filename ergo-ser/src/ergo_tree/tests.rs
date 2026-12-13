@@ -1378,7 +1378,14 @@ fn parse_tree(hex_str: &str) -> ErgoTree {
 /// because there is no size bit to soft-fork-wrap it.
 #[test]
 fn check_resolvable_methods_rejects_sizeless_pre_v3_v6() {
-    let tree = parse_tree("1000d1efe6db6a0add04");
+    let bytes = hex::decode("1000d1efe6db6a0add04").unwrap();
+    // The read itself fails at the method (rule 1011).
+    assert!(matches!(
+        read_ergo_tree(&mut VlqReader::new(&bytes)),
+        Err(ReadError::SigmaValidation { rule_id: 1011, .. })
+    ));
+    // Stored history is read leniently; the gate still rejects the tree.
+    let tree = read_ergo_tree(&mut VlqReader::new(&bytes).trusted()).expect("tree parses");
     assert_eq!(tree.version, 0);
     assert!(!tree.has_size);
     let err = check_resolvable_methods(&tree).expect_err("sizeless v0 + v6 method must reject");
@@ -1652,7 +1659,11 @@ fn unknown_method_size_flagged_wraps_and_drops_trailing_ge() {
 fn check_resolvable_methods_rejects_sizeless_unknown_method() {
     // header 00 (v0, sizeless) + PropertyCall(106, 42, Global): db 6a 2a dd.
     let bytes = hex::decode("00db6a2add").unwrap();
-    let tree = read_ergo_tree(&mut VlqReader::new(&bytes)).expect("parses leniently");
+    assert!(matches!(
+        read_ergo_tree(&mut VlqReader::new(&bytes)),
+        Err(ReadError::SigmaValidation { rule_id: 1011, .. })
+    ));
+    let tree = read_ergo_tree(&mut VlqReader::new(&bytes).trusted()).expect("parses leniently");
     assert_eq!(tree.version, 0);
     assert!(!tree.has_size);
     let err =

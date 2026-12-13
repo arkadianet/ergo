@@ -7,3 +7,4 @@ mod nightly_fuzz_regressions;
 mod relation2_coll_boolean_operand;
 mod selftest;
 mod smoke;
+mod unresolved_method_scope;
