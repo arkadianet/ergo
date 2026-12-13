@@ -31,6 +31,15 @@ pub(super) struct RetainedBox<'a> {
 /// slice it keeps.
 pub(super) type HeaderValue<'a> = (&'a Header, [u8; 32], Option<&'a [u8]>);
 
+/// What [`ParityNormalize::holds`] looks for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Probe {
+    /// See [`ParityNormalize::has_type_depth_expansion`].
+    TypeDepthExpansion,
+    /// See [`ParityNormalize::has_packed_first_relation2_operand`].
+    PackedFirstRelation2Operand,
+}
+
 pub(super) trait ParityNormalize {
     fn parity_normalized(&self, after_write: bool) -> impl PartialEq;
 
@@ -44,9 +53,24 @@ pub(super) trait ParityNormalize {
         false
     }
 
+    /// Whether a type or an expression this value holds, nested box scripts
+    /// and registers included, is what `probe` looks for.
+    fn holds(&self, _probe: Probe) -> bool {
+        false
+    }
+
     /// Compact type codes can expand past the independent 6.0.7 read bound.
     fn has_type_depth_expansion(&self) -> bool {
-        false
+        self.holds(Probe::TypeDepthExpansion)
+    }
+
+    /// A comparison whose first operand is an all-constant `Coll[Boolean]`
+    /// collection: both writers put it as `0x85`, and a read takes a leading
+    /// `0x85` there as the packed pair of two Boolean constants, so the
+    /// written bytes read back as another value or not at all
+    /// (relation2_coll_boolean_operand.tsv).
+    fn has_packed_first_relation2_operand(&self) -> bool {
+        self.holds(Probe::PackedFirstRelation2Operand)
     }
 
     /// A node at the deepest expression level reads one level deeper once
@@ -166,7 +190,10 @@ impl ParityNormalize for SigmaType {
     fn parity_normalized(&self, _after_write: bool) -> impl PartialEq {
         self.clone()
     }
-    fn has_type_depth_expansion(&self) -> bool {
+    fn holds(&self, probe: Probe) -> bool {
+        if probe != Probe::TypeDepthExpansion {
+            return false;
+        }
         let mut w = ergo_primitives::writer::VlqWriter::new();
         if ergo_ser::sigma_type::write_type(&mut w, self).is_err() {
             return false;
@@ -181,31 +208,38 @@ impl ParityNormalize for SigmaType {
     }
 }
 
-fn expr_has_type_depth_expansion(expr: &Expr) -> bool {
+fn expr_holds(probe: Probe, expr: &Expr) -> bool {
     for (_, node) in ergo_ser::opcode::preorder(expr) {
-        let found = match node {
-            Expr::Const { tpe, val } => {
-                tpe.has_type_depth_expansion() || val.has_type_depth_expansion()
+        if probe == Probe::PackedFirstRelation2Operand {
+            if let Expr::Op(IrNode {
+                opcode,
+                payload: Payload::Two(first, _),
+            }) = node
+            {
+                if ergo_ser::opcode::is_relation2(*opcode)
+                    && matches!(first.as_ref(), Expr::Op(operand)
+                        if ergo_ser::opcode::concrete_bool_collection(operand).is_some())
+                {
+                    return true;
+                }
             }
+        }
+        let found = match node {
+            Expr::Const { tpe, val } => tpe.holds(probe) || val.holds(probe),
             Expr::Op(IrNode { payload, .. }) => match payload {
-                Payload::TaggedVar { tpe, .. } => tpe
-                    .as_ref()
-                    .is_some_and(ParityNormalize::has_type_depth_expansion),
+                Payload::TaggedVar { tpe, .. } => tpe.as_ref().is_some_and(|x| x.holds(probe)),
                 Payload::ExtractRegisterAs { tpe, .. }
                 | Payload::GetVar { tpe, .. }
                 | Payload::DeserializeContext { tpe, .. }
                 | Payload::DeserializeRegister { tpe, .. }
                 | Payload::NoneValue { tpe }
-                | Payload::NumericCast { tpe, .. } => tpe.has_type_depth_expansion(),
-                Payload::ConcreteCollection { elem_type, .. } => {
-                    elem_type.has_type_depth_expansion()
-                }
-                Payload::MethodCall { type_args, .. } => type_args.has_type_depth_expansion(),
-                Payload::FuncValue { args, .. } => args.iter().any(|(_, t)| {
-                    t.as_ref()
-                        .is_some_and(ParityNormalize::has_type_depth_expansion)
-                }),
-                Payload::FunDef { tpe_args, .. } => tpe_args.has_type_depth_expansion(),
+                | Payload::NumericCast { tpe, .. } => tpe.holds(probe),
+                Payload::ConcreteCollection { elem_type, .. } => elem_type.holds(probe),
+                Payload::MethodCall { type_args, .. } => type_args.holds(probe),
+                Payload::FuncValue { args, .. } => args
+                    .iter()
+                    .any(|(_, t)| t.as_ref().is_some_and(|x| x.holds(probe))),
+                Payload::FunDef { tpe_args, .. } => tpe_args.holds(probe),
                 _ => false,
             },
             Expr::Unparsed(_) => false,
@@ -218,8 +252,8 @@ fn expr_has_type_depth_expansion(expr: &Expr) -> bool {
 }
 
 impl<A: ParityNormalize, B: ParityNormalize> ParityNormalize for (A, B) {
-    fn has_type_depth_expansion(&self) -> bool {
-        self.0.has_type_depth_expansion() || self.1.has_type_depth_expansion()
+    fn holds(&self, probe: Probe) -> bool {
+        self.0.holds(probe) || self.1.holds(probe)
     }
     fn has_pending_upcast_strip(&self) -> bool {
         self.0.has_pending_upcast_strip() || self.1.has_pending_upcast_strip()
@@ -245,8 +279,8 @@ impl<A: ParityNormalize, B: ParityNormalize> ParityNormalize for (A, B) {
     }
 }
 impl<T: ParityNormalize> ParityNormalize for Vec<T> {
-    fn has_type_depth_expansion(&self) -> bool {
-        self.iter().any(ParityNormalize::has_type_depth_expansion)
+    fn holds(&self, probe: Probe) -> bool {
+        self.iter().any(|x| x.holds(probe))
     }
     fn has_pending_upcast_strip(&self) -> bool {
         self.iter().any(ParityNormalize::has_pending_upcast_strip)
@@ -342,22 +376,21 @@ fn normalize_value(value: &mut SigmaValue, version: u8, after_write: bool) {
     }
 }
 impl ParityNormalize for SigmaValue {
-    fn has_type_depth_expansion(&self) -> bool {
+    fn holds(&self, probe: Probe) -> bool {
         match self {
             SigmaValue::OpaqueBoxBytes(bytes) | SigmaValue::CanonicalBoxBytes { bytes, .. } => {
                 let mut r =
                     ergo_primitives::reader::VlqReader::new(bytes).with_activated_script_version(3);
-                ergo_ser::ergo_box::read_ergo_box(&mut r)
-                    .is_ok_and(|b| b.has_type_depth_expansion())
+                ergo_ser::ergo_box::read_ergo_box(&mut r).is_ok_and(|b| b.holds(probe))
             }
             SigmaValue::Coll(CollValue::Values(items)) | SigmaValue::Tuple(items) => {
-                items.has_type_depth_expansion()
+                items.holds(probe)
             }
             SigmaValue::ConcreteCollection { elem_type, items } => {
-                elem_type.has_type_depth_expansion() || items.has_type_depth_expansion()
+                elem_type.holds(probe) || items.holds(probe)
             }
-            SigmaValue::Opt(Some(inner)) => inner.has_type_depth_expansion(),
-            SigmaValue::Unevaluated(expr) => expr_has_type_depth_expansion(expr),
+            SigmaValue::Opt(Some(inner)) => inner.holds(probe),
+            SigmaValue::Unevaluated(expr) => expr_holds(probe, expr),
             _ => false,
         }
     }
@@ -711,8 +744,8 @@ fn has_pending_strip(expr: &Expr) -> bool {
     children.into_iter().any(has_pending_strip)
 }
 impl ParityNormalize for ErgoTree {
-    fn has_type_depth_expansion(&self) -> bool {
-        self.constants.has_type_depth_expansion() || expr_has_type_depth_expansion(&self.body)
+    fn holds(&self, probe: Probe) -> bool {
+        self.constants.holds(probe) || expr_holds(probe, &self.body)
     }
     fn wire_position_limit(&self) -> Option<usize> {
         Some(4096)
@@ -915,14 +948,14 @@ macro_rules! view {
             $pending,
             $limit,
             $bools,
-            false
+            probe => false
         );
     };
-    ($ty:ty, $v:ident, $after_write:ident, $body:expr, $headers:expr, $boxes:expr, $pending:expr, $limit:expr, $bools:expr, $types:expr) => {
+    ($ty:ty, $v:ident, $after_write:ident, $body:expr, $headers:expr, $boxes:expr, $pending:expr, $limit:expr, $bools:expr, $probe:ident => $types:expr) => {
         impl ParityNormalize for $ty {
-            fn has_type_depth_expansion(&self) -> bool {
+            fn holds(&self, $probe: Probe) -> bool {
                 let $v = self;
-                let _ = $v;
+                let _ = ($v, $probe);
                 $types
             }
             fn wire_position_limit(&self) -> Option<usize> {
@@ -963,7 +996,7 @@ view!(
     false,
     None,
     false,
-    v.tpe.has_type_depth_expansion() || v.value.has_type_depth_expansion()
+    probe => v.tpe.holds(probe) || v.value.holds(probe)
 );
 view!(
     AdditionalRegisters,
@@ -975,7 +1008,7 @@ view!(
     false,
     None,
     false,
-    v.registers.has_type_depth_expansion()
+    probe => v.registers.holds(probe)
 );
 view!(
     ContextExtension,
@@ -1002,9 +1035,9 @@ view!(
     false,
     None,
     false,
-    v.values
+    probe => v.values
         .values()
-        .any(ParityNormalize::has_type_depth_expansion)
+        .any(|x| x.holds(probe))
 );
 view!(
     SpendingProof,
@@ -1020,7 +1053,7 @@ view!(
     false,
     None,
     false,
-    v.extension().has_type_depth_expansion()
+    probe => v.extension().holds(probe)
 );
 view!(
     Input,
@@ -1032,7 +1065,7 @@ view!(
     false,
     None,
     false,
-    v.spending_proof.has_type_depth_expansion()
+    probe => v.spending_proof.holds(probe)
 );
 view!(
     UnsignedInput,
@@ -1044,7 +1077,7 @@ view!(
     false,
     None,
     false,
-    v.extension.has_type_depth_expansion()
+    probe => v.extension.holds(probe)
 );
 view!(
     ErgoBoxCandidate,
@@ -1083,7 +1116,7 @@ view!(
     v.ergo_tree().has_pending_upcast_strip(),
     Some(4096),
     v.ergo_tree().has_depth_expanding_write(),
-    v.ergo_tree().has_type_depth_expansion() || v.additional_registers().has_type_depth_expansion()
+    probe => v.ergo_tree().holds(probe) || v.additional_registers().holds(probe)
 );
 view!(
     ErgoBox,
@@ -1099,7 +1132,7 @@ view!(
     v.candidate.has_pending_upcast_strip(),
     None,
     v.candidate.has_depth_expanding_write(),
-    v.candidate.has_type_depth_expansion()
+    probe => v.candidate.holds(probe)
 );
 view!(
     Transaction,
@@ -1123,7 +1156,7 @@ view!(
     v.output_candidates.has_pending_upcast_strip(),
     None,
     v.output_candidates.has_depth_expanding_write(),
-    v.inputs.has_type_depth_expansion() || v.output_candidates.has_type_depth_expansion()
+    probe => v.inputs.holds(probe) || v.output_candidates.holds(probe)
 );
 view!(
     UnsignedTransaction,
@@ -1147,7 +1180,7 @@ view!(
     v.output_candidates.has_pending_upcast_strip(),
     None,
     v.output_candidates.has_depth_expanding_write(),
-    v.inputs.has_type_depth_expansion() || v.output_candidates.has_type_depth_expansion()
+    probe => v.inputs.holds(probe) || v.output_candidates.holds(probe)
 );
 view!(
     BlockTransactions,
@@ -1159,7 +1192,7 @@ view!(
     v.transactions.has_pending_upcast_strip(),
     None,
     v.transactions.has_depth_expanding_write(),
-    v.transactions.has_type_depth_expansion()
+    probe => v.transactions.holds(probe)
 );
 
 pub(super) fn normalized_tree(tree: &ErgoTree, after_write: bool) -> ErgoTree {

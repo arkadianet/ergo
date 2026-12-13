@@ -198,8 +198,16 @@ where
     // We must be able to read back our own output.
     let mut r2 = VlqReader::new(&b1).with_activated_script_version(CURRENT_ACTIVATED_VERSION);
     r2.enable_header_spans();
+    // A comparison whose first operand is an all-constant `Coll[Boolean]` is
+    // written as `0x85`, which a read takes as the packed pair of two Boolean
+    // constants: the bytes after it read as other fields, or fail. sigma-state
+    // 6.0.6 and 6.0.7 write the same bytes and read them the same way
+    // (relation2_coll_boolean_operand.tsv), so neither a failed re-read nor a
+    // changed value is a writer fault here.
+    let packed_first_operand = v1.has_packed_first_relation2_operand();
     let v2 = match decode(&mut r2) {
         Ok(v) => v,
+        Err(_) if packed_first_operand => return Outcome::WriteRejected,
         Err(e) => {
             // A node at the last expression level can read one level deeper
             // once written (a Boolean leaf, or a pre-v3 constant under a
@@ -355,6 +363,9 @@ where
         );
     }
     if v1.parity_normalized(true) != v2.parity_normalized(false) {
+        if packed_first_operand {
+            return Outcome::WriteRejected;
+        }
         // A sized tree catches the same size expansion as a rule-1014 wrap
         // instead of returning an error. Require exact retained output bytes.
         if v1
@@ -1627,6 +1638,27 @@ mod tests {
         assert_eq!(
             rw_check(&[], decode_u8, encode_identity, |_| false),
             Outcome::Rejected
+        );
+    }
+
+    #[test]
+    fn a_packed_first_relation2_operand_is_not_a_writer_fault() {
+        // `Coll(true, true) == Coll(true, false)`: both operands are written
+        // as `0x85`, and the first reads back as a packed pair, in sigma-state
+        // too (relation2_coll_boolean_operand.tsv).
+        let run = |surface: &str, input: &str| {
+            (registry(Some(surface))[0].run)(&hex::decode(input).unwrap())
+        };
+        assert_eq!(
+            run("ergo_tree", "00d1938302017f7f8302017f80"),
+            Outcome::WriteRejected
+        );
+        let register = "010008d30000018602938302017f7f8302017f800400";
+        assert_eq!(run("ergo_box_candidate", register), Outcome::WriteRejected);
+        // Packed in the second operand only, the bytes read back.
+        assert_eq!(
+            run("ergo_tree", "00d1938302017f91a3040a8302017f80"),
+            Outcome::Accepted
         );
     }
 
