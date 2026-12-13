@@ -5,7 +5,7 @@ use ergo_primitives::digest::{blake2b256, Digest32, ModifierId};
 use ergo_primitives::reader::{ReadError, VlqReader};
 use ergo_primitives::writer::VlqWriter;
 
-use crate::ergo_tree::read_ergo_tree;
+use crate::ergo_tree::{read_ergo_tree, ErgoTree};
 use crate::error::WriteError;
 use crate::register::read_registers;
 use crate::token::{Token, TokenId};
@@ -56,6 +56,59 @@ pub fn read_ergo_box(r: &mut VlqReader) -> Result<ErgoBox, ReadError> {
 /// bindings.
 pub fn read_accepted_ergo_box(r: &mut VlqReader) -> Result<ErgoBox, ReadError> {
     read_ergo_box_parts(r)
+}
+
+/// The fields of a box that an enclosing reader read one by one, as it reads
+/// an `SBox` value, and the bytes they were read from.
+pub(crate) struct ReadBoxParts<'a> {
+    pub(crate) value: u64,
+    pub(crate) tree: ErgoTree,
+    pub(crate) tree_bytes: &'a [u8],
+    pub(crate) canonical_tree_bytes: Result<Option<Vec<u8>>, WriteError>,
+    pub(crate) creation_height: u32,
+    pub(crate) tokens: &'a [([u8; 32], u64)],
+    pub(crate) registers: crate::register::AdditionalRegisters,
+    /// The register block as read.
+    pub(crate) register_bytes: &'a [u8],
+    pub(crate) transaction_id: [u8; 32],
+    pub(crate) index: u16,
+    /// The whole box as read.
+    pub(crate) bytes: &'a [u8],
+}
+
+/// The box that [`read_accepted_ergo_box`] builds from `parts.bytes` on a
+/// reader with no activated script version (as the evaluator reads an `SBox`
+/// value), built from the fields the enclosing read found instead.
+pub(crate) fn accepted_box_from_parts(parts: ReadBoxParts<'_>) -> ErgoBox {
+    let script = super::script::BoxScript {
+        tree: std::sync::Arc::new(parts.tree),
+        bytes: parts.tree_bytes.into(),
+        canonical_bytes: parts.canonical_tree_bytes,
+    };
+    let tokens = parts
+        .tokens
+        .iter()
+        .map(|(id, amount)| Token {
+            token_id: TokenId::from_bytes(*id),
+            amount: *amount,
+        })
+        .collect();
+    let candidate = super::candidate::candidate_from_parts(
+        parts.value,
+        script,
+        parts.creation_height,
+        tokens,
+        parts.registers,
+        parts.register_bytes,
+        3,
+    );
+    let mut parsed = ErgoBox {
+        candidate,
+        transaction_id: ModifierId::from_bytes(parts.transaction_id),
+        index: parts.index,
+    };
+    parsed.remember_received_bytes(parts.bytes);
+    parsed
 }
 
 fn read_ergo_box_parts(r: &mut VlqReader) -> Result<ErgoBox, ReadError> {
@@ -209,6 +262,7 @@ mod tests {
             has_size: true,
             constant_segregation: false,
             reserved_header_bits: 0,
+            has_deserialize: Default::default(),
             constants: vec![],
             // Root must be SSigmaProp: under `has_size`, a non-SigmaProp root
             // (e.g. `Const(SBoolean, true)`) fails Scala's

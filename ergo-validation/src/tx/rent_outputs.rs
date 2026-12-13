@@ -59,6 +59,13 @@ fn runtime_key(tpe: &SigmaType, value: &SigmaValue) -> Result<RuntimeKey, Valida
         SigmaValue::Int(n) => RuntimeKey::Number(i64::from(*n)),
         SigmaValue::Long(n) => RuntimeKey::Number(*n),
         SigmaValue::Header(_, id, _) => RuntimeKey::Header(*id),
+        SigmaValue::CanonicalBoxBytes { read_store, .. } if read_store.parsed_box().is_some() => {
+            // Reading the bytes alone could end differently; see `BoxReadStore`.
+            let box_value = read_store
+                .parsed_box()
+                .ok_or(ValidationError::InternalInvariantViolated("kept box"))?;
+            RuntimeKey::Box(*box_value.box_id().map_err(fail)?.as_bytes())
+        }
         SigmaValue::OpaqueBoxBytes(bytes) | SigmaValue::CanonicalBoxBytes { bytes, .. } => {
             // CBox equality/hash use the parsed ErgoBox id, not the input
             // encoding. Read an already-accepted nested box without resetting
@@ -385,5 +392,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A box value whose script was kept unparsed after its body read past the
+    /// end of the box is compared by the id of the box as it was parsed: its
+    /// bytes alone no longer read.
+    #[test]
+    fn rent_distinct_compares_a_box_kept_as_parsed_by_its_id() {
+        // value 1, a sized v0 script whose `Coll[Int]` constant of 4300 items is
+        // read to the script's 4096-byte window, height 2, no tokens or
+        // registers, a zero transaction id and index 0.
+        let box_value = |value: u8| {
+            let mut bytes = vec![value];
+            bytes.extend_from_slice(&hex::decode("18040110cc21").unwrap());
+            bytes.extend_from_slice(&[2, 0, 0]);
+            bytes.extend_from_slice(&[0; 33]);
+            let box_len = bytes.len();
+            bytes.resize(box_len + 4096, 0);
+            let mut r = ergo_primitives::reader::VlqReader::new(&bytes);
+            let value = ergo_ser::sigma_value::read_value(&mut r, &SigmaType::SBox).unwrap();
+            assert_eq!(r.position(), box_len);
+            assert!(matches!(
+                &value,
+                SigmaValue::CanonicalBoxBytes { read_store, .. } if read_store.parsed_box().is_some()
+            ));
+            Some((SigmaType::SBox, value))
+        };
+        let height = DISTINCT_RENT_OUTPUTS_ACTIVATION_HEIGHT;
+        let tx = transaction(vec![box_value(1), box_value(1)], vec![]);
+        assert!(matches!(
+            validate_rent_output_indices(&tx, height),
+            Err(ValidationError::DuplicateStorageRentOutput { index: 1 })
+        ));
+        let tx = transaction(vec![box_value(1), box_value(2)], vec![]);
+        assert!(validate_rent_output_indices(&tx, height).is_ok());
     }
 }

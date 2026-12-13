@@ -222,6 +222,7 @@ fn parse_typed_expr(
     }
     let mut children = Vec::new();
     let raw_start = types.raw_children.len();
+    let binding_writes = r.binding_writes();
     let value_start = types.value_types.as_ref().map(Vec::len);
     let expr = parse_node(r, depth, version, types, &mut children)?;
     let raw_children = types.raw_children.split_off(raw_start);
@@ -284,8 +285,17 @@ fn parse_typed_expr(
             }
         }
         Expr::Const { val, .. } => {
-            if !types.box_read {
-                types.box_read = crate::ergo_tree::root_type::value_contains_box(val);
+            let holds_box = crate::ergo_tree::root_type::value_contains_box(val);
+            types.box_read |= holds_box;
+            // Scala's `valDefTypeStore` is shared with the scripts of the
+            // boxes this constant holds; reading them recorded no binding,
+            // so the store holds what it held before.
+            if holds_box {
+                let inert = r.binding_writes() == binding_writes;
+                types.bindings.next_box_inert = Some(inert);
+                if let Some(constructors) = &mut types.constructors {
+                    constructors.set_next_box_inert(inert);
+                }
             }
             if types.box_read && !types.box_with_unevaluated_register {
                 types.box_with_unevaluated_register = crate::sigma_value::holds_unevaluated(val);
@@ -1042,6 +1052,7 @@ fn parse_node_value(
             // Scala: type first, then id (DeserializeContextSerializer.scala:20-21)
             let tpe = read_type(r)?;
             let id = r.get_u8()?;
+            r.note_deserialize_node();
             Payload::DeserializeContext { id, tpe }
         }
 
@@ -1066,6 +1077,8 @@ fn parse_node_value(
             } else {
                 None
             };
+            // Set after the default is read (DeserializeRegisterSerializer.scala:31).
+            r.note_deserialize_node();
             Payload::DeserializeRegister {
                 reg_id,
                 tpe,

@@ -41,16 +41,6 @@ pub struct EvalBox {
     /// emits: `DataSerializer.serialize(SBox)` re-serializes from structure
     /// (`box_canonical_bytes`), never from `bytes`. Empty for test-only boxes.
     pub raw_bytes: Vec<u8>,
-    /// Cached register block (count byte + concatenated per-register entries).
-    /// Canonical on successful writes, received when a write failure is deferred.
-    /// Preserves each register's
-    /// node provenance — Constant vs `CreateTuple` (0x86) vs `ConcreteCollection`
-    /// (0x83), including stored expression children. `bytesWithNoRef`
-    /// (0xC4) re-serializes from these bytes to keep that provenance, matching
-    /// Scala's `ErgoBoxCandidate.serializer`. Populated from `ErgoBox` at
-    /// construction; empty for test-only boxes (which fall back to a structural
-    /// re-encode).
-    pub register_bytes: Vec<u8>,
     /// Scala's per-box lazy values. Clones share them across transaction inputs.
     pub lazy_vals: std::sync::Arc<EvalBoxLazyVals>,
 }
@@ -110,7 +100,6 @@ impl EvalBox {
             registers: [None, None, None, None, None, None],
             tokens: Vec::new(),
             raw_bytes: Vec::new(),
-            register_bytes: Vec::new(),
             lazy_vals: Default::default(),
         }
     }

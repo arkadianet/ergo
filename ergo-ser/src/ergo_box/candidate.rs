@@ -101,6 +101,31 @@ pub(super) fn read_ergo_box_candidate_parts(
     }
     let register_start = r.position();
     let additional_registers = read_registers(r)?;
+    let candidate = candidate_from_parts(
+        value,
+        script,
+        creation_height,
+        tokens,
+        additional_registers,
+        r.data_slice(register_start, r.position()),
+        r.activated_script_version().unwrap_or(3),
+    );
+    r.set_position_limit(box_limit);
+    Ok(candidate)
+}
+
+/// A candidate from the fields a reader found, with `received_register_bytes`
+/// the register block as read and `version` the activated script version it
+/// was read under.
+pub(super) fn candidate_from_parts(
+    value: u64,
+    script: super::script::BoxScript,
+    creation_height: u32,
+    tokens: Vec<Token>,
+    additional_registers: crate::register::AdditionalRegisters,
+    received_register_bytes: &[u8],
+    version: u8,
+) -> ErgoBoxCandidate {
     // On successful writes, the register block is the canonical
     // re-serialization of the parsed values.
     //
@@ -129,20 +154,15 @@ pub(super) fn read_ergo_box_candidate_parts(
     // reading the box's value or bytes. Deliberately delay the JVM exception
     // until a structured write, including nested SBox values in registers.
     // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/org/ergoplatform/ErgoBox.scala#L214-L227
-    let register_serialization_error = crate::register::write_registers_versioned(
-        &mut rw,
-        &additional_registers,
-        r.activated_script_version().unwrap_or(3),
-    )
-    .err();
+    let register_serialization_error =
+        crate::register::write_registers_versioned(&mut rw, &additional_registers, version).err();
     let register_bytes = if register_serialization_error.is_some() {
-        r.data_slice(register_start, r.position()).to_vec()
+        received_register_bytes.to_vec()
     } else {
         rw.result()
     };
 
-    r.set_position_limit(box_limit);
-    Ok(ErgoBoxCandidate {
+    ErgoBoxCandidate {
         value,
         ergo_tree: script.tree,
         ergo_tree_bytes: script.bytes,
@@ -152,9 +172,9 @@ pub(super) fn read_ergo_box_candidate_parts(
         additional_registers: std::sync::Arc::new(additional_registers),
         register_bytes: register_bytes.into(),
         register_serialization_error,
-        box_serialization_version: r.activated_script_version().unwrap_or(3),
+        box_serialization_version: version,
         received_box_identity: None,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -176,6 +196,7 @@ mod tests {
             has_size: true,
             constant_segregation: false,
             reserved_header_bits: 0,
+            has_deserialize: Default::default(),
             constants: vec![],
             // Root must be SSigmaProp: under `has_size`, a non-SigmaProp root
             // (e.g. `Const(SBoolean, true)`) fails Scala's

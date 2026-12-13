@@ -84,7 +84,6 @@ fn box_equality_self_vs_inputs_0() {
         registers: [None, None, None, None, None, None],
         tokens: Vec::new(),
         raw_bytes: Vec::new(),
-        register_bytes: Vec::new(),
     };
     let ctx = ReductionContext {
         validation_settings: Default::default(),
@@ -133,7 +132,6 @@ fn box_equality_in_tuple() {
         registers: [None, None, None, None, None, None],
         tokens: Vec::new(),
         raw_bytes: Vec::new(),
-        register_bytes: Vec::new(),
     };
     let ctx = ReductionContext {
         validation_settings: Default::default(),
@@ -181,7 +179,6 @@ fn box_equality_in_option() {
         registers: [None, None, None, None, None, None],
         tokens: Vec::new(),
         raw_bytes: Vec::new(),
-        register_bytes: Vec::new(),
     };
     let ctx = ReductionContext {
         validation_settings: Default::default(),
@@ -231,7 +228,6 @@ fn box_collection_vs_derived_tuple() {
         registers: [None, None, None, None, None, None],
         tokens: Vec::new(),
         raw_bytes: Vec::new(),
-        register_bytes: Vec::new(),
     };
     let box1 = EvalBox {
         lazy_vals: Default::default(),
@@ -244,7 +240,6 @@ fn box_collection_vs_derived_tuple() {
         registers: [None, None, None, None, None, None],
         tokens: Vec::new(),
         raw_bytes: Vec::new(),
-        register_bytes: Vec::new(),
     };
     let ctx = ReductionContext {
         validation_settings: Default::default(),
@@ -314,7 +309,6 @@ fn coll_box_eq_cost_uses_per_item() {
         output_index: 0,
         tokens: Vec::new(),
         raw_bytes: Vec::new(),
-        register_bytes: Vec::new(),
     };
     let box1 = EvalBox {
         lazy_vals: Default::default(),
@@ -327,7 +321,6 @@ fn coll_box_eq_cost_uses_per_item() {
         output_index: 0,
         tokens: Vec::new(),
         raw_bytes: Vec::new(),
-        register_bytes: Vec::new(),
     };
     let ctx = ReductionContext {
         validation_settings: Default::default(),

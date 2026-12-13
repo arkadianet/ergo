@@ -1,15 +1,16 @@
 //! Evaluation of scripts read with a constant store a nested script left
-//! behind, and of box values whose index is out of the unsigned short range,
+//! behind, of box values whose index is out of the unsigned short range, and
+//! of box values whose script was kept unparsed on bytes past the box,
 //! against JVM sigma-state 6.0.6 and 6.0.7 results and costs.
 //! Oracle: test-vectors/scala/sigma/nested_tree_reader_state_eval.tsv
 use ergo_difftest::oracle::{oracle_surfaces, Verdict};
 
-/// Rows whose JVM result depends on behaviour outside this change.
-/// `body_box_script_kept_unparsed_by_position_limit`: the box constant's
-/// script is kept unparsed because the 4096-byte window from its start runs
-/// past the end of the box. The evaluator reads the box again from its own
-/// bytes, where that window ends early and the script fails to read.
-const PENDING: &[&str] = &["body_box_script_kept_unparsed_by_position_limit"];
+/// Rows whose input runs on past the tree: a box script in it reads those
+/// bytes up to its 4096-byte window before it is kept unparsed. In a block
+/// they are the rest of the transaction.
+fn reads_past_the_tree(name: &str) -> bool {
+    name == "body_box_script_kept_unparsed_by_position_limit" || name.starts_with("kept_box_")
+}
 
 #[test]
 fn nested_tree_reader_state_eval_matches_jvm_results() {
@@ -24,9 +25,6 @@ fn nested_tree_reader_state_eval_matches_jvm_results() {
         else {
             panic!("malformed row: {line}");
         };
-        if PENDING.contains(&name) {
-            continue;
-        }
         let spec = surfaces
             .iter()
             .find(|spec| spec.name == surface)
@@ -36,7 +34,11 @@ fn nested_tree_reader_state_eval_matches_jvm_results() {
         match verdict {
             "ACCEPT" => {
                 assert_eq!(node, Verdict::Accept(detail.to_string()), "{name}");
-                assert_eq!(used, bytes.len(), "{name}: bytes read");
+                if reads_past_the_tree(name) {
+                    assert!(used < bytes.len(), "{name}: the tree ends before the input");
+                } else {
+                    assert_eq!(used, bytes.len(), "{name}: bytes read");
+                }
             }
             "REJECT" => assert!(
                 matches!(node, Verdict::Reject(_)),
@@ -46,5 +48,5 @@ fn nested_tree_reader_state_eval_matches_jvm_results() {
         }
         checked += 1;
     }
-    assert_eq!(checked, 69);
+    assert_eq!(checked, 83);
 }

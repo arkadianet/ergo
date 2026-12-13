@@ -128,6 +128,7 @@ pub(crate) fn build_tree(root: Expr, tree_version: u8) -> Result<ErgoTree, Write
             has_size,
             constant_segregation: false,
             reserved_header_bits: 0,
+            has_deserialize: Default::default(),
             constants: vec![],
             body: root,
         })
@@ -138,6 +139,7 @@ pub(crate) fn build_tree(root: Expr, tree_version: u8) -> Result<ErgoTree, Write
             has_size,
             constant_segregation: true,
             reserved_header_bits: 0,
+            has_deserialize: Default::default(),
             constants,
             body,
         })

@@ -1777,6 +1777,7 @@ mod tests {
         let tree = ErgoTree {
             version: 0,
             reserved_header_bits: 0,
+            has_deserialize: Default::default(),
             has_size: true,
             constant_segregation: true,
             constants: vec![(SigmaType::SBoolean, SigmaValue::Boolean(true))],
@@ -1899,6 +1900,7 @@ mod tests {
         let tree = ErgoTree {
             version: 0,
             reserved_header_bits: 0,
+            has_deserialize: Default::default(),
             has_size: true,
             constant_segregation: true,
             constants: vec![(SigmaType::SBoolean, SigmaValue::Boolean(true))],

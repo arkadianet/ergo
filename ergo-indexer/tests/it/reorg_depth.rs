@@ -39,6 +39,7 @@ fn size_delimited_tree() -> ErgoTree {
         has_size: true,
         constant_segregation: false,
         reserved_header_bits: 0,
+        has_deserialize: Default::default(),
         constants: vec![],
         body: Expr::Const {
             tpe: SigmaType::SBoolean,

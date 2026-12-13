@@ -91,9 +91,25 @@ the box constant take their type and index bound from that store.
   type), are kept unparsed.
 - `fuzz_*`: the fuzz inputs that found the divergence. `fuzz_rt303b` is
   rejected by the builder's SameType check on `EQ(box, ValDef(...))`, whose
-  function type needs a binding made before the box. The node test skips this
-  row: the node does not keep the type of a binding made before a box
-  constant, so it accepts the script.
+  function type needs a binding made before the box: the box's script binds
+  nothing, so `valDefTypeStore` still holds that binding's type after it.
+
+## Binding types over a box value
+
+`valDefTypeStore` maps each binding id to the type its `ValDef` (or
+`FuncValue` argument) gave it. It lives on the reader and is never reset, so
+the script of a box value in the body writes into the same store. A box whose
+read binds nothing leaves it as it was: a later `ValUse` keeps the type bound
+before the box, and the builder's `SameType` check on `EQ(ValUse, true)`
+throws `ConstraintFailed` for a `Long` binding (a hard reject, sized or not).
+
+- `binding_type_kept_over_box_binding_nothing*`: the box's script, and a box
+  in a register of the box, bind nothing; the `Long` binding is compared with
+  `true`. `_matching` binds a `Boolean` instead and parses.
+- `binding_type_over_box_rebinding_it`,
+  `binding_type_over_box_with_register_box_rebinding_it`: the box's script
+  (or one in its register) binds the same id as a `Boolean` first, so the
+  comparison parses.
 
 ## Register items typed where they are read
 
@@ -182,10 +198,18 @@ box candidate read from the wire), as `P:<reduced proposition>|<cost>`.
   at that point reduce; the box value is never read again by sigma-state. The
   node reads an `SBox` constant again when it evaluates it, under the store
   kept with the value for this purpose (`BoxReadStore`).
-- `body_box_script_kept_unparsed_by_position_limit`: the JVM reduces the tree.
-  The node's test skips this row: the box's script is kept unparsed because
-  its 4096-byte window runs past the end of the box, and the node's second
-  read of the box from its own bytes fails there. This predates the change.
+- `body_box_script_kept_unparsed_by_position_limit`, `kept_box_*`: a box
+  constant whose script (or a script in a box in its register, or in its own
+  script's constants) is read up to the script's 4096-byte window, past the
+  end of the box, and kept unparsed there. The input runs on past the tree to
+  supply those bytes. sigma-state keeps the box it parsed: its value, bytes,
+  id, `bytesWithoutRef`, `creationInfo`, registers and `Global.serialize`
+  evaluate. Read from its own bytes alone, the box would end inside the
+  script's window and fail to read, so the node keeps such a box as parsed
+  (`BoxReadStore::parsed_box`). `kept_box_in_script_constants_*` expect the
+  written form of `TrueLeaf` (`0101`), which differs from the received `7f`.
+- `box_script_kept_unparsed_in_box_serialize`: a box script kept unparsed by
+  rule 1001 within the box; `Global.serialize` of the box evaluates.
 - `body_nested_box_register_tuple_placeholder*`,
   `body_box_tuple_nested_box_register_tuple_placeholder`: the placeholder is in
   a box nested in a register of the box constant; the node keeps the store

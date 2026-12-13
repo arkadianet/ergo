@@ -1248,6 +1248,7 @@ fn serializer_upcast_versions_match_jvm() -> Result<()> {
             has_size: true,
             constant_segregation: false,
             reserved_header_bits: 0,
+            has_deserialize: Default::default(),
             constants: vec![],
             body: root.clone(),
         };

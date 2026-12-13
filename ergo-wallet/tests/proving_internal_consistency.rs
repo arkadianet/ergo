@@ -1018,7 +1018,6 @@ fn eval_box_from_ergo(b: &ErgoBox) -> ergo_sigma::evaluator::EvalBox {
         registers: [None, None, None, None, None, None],
         tokens: vec![],
         raw_bytes: vec![],
-        register_bytes: vec![],
     }
 }
 
@@ -1035,7 +1034,6 @@ fn eval_box_from_candidate(c: &ErgoBoxCandidate, index: usize) -> ergo_sigma::ev
         registers: [None, None, None, None, None, None],
         tokens: vec![],
         raw_bytes: vec![],
-        register_bytes: vec![],
     }
 }
 
@@ -1248,6 +1246,7 @@ fn non_p2pk_ergo_tree() -> ErgoTree {
         has_size: false,
         constant_segregation: false,
         reserved_header_bits: 0,
+        has_deserialize: Default::default(),
         constants: vec![],
         body: ergo_ser::opcode::Expr::Op(IrNode {
             opcode: 0x91, // HEIGHT opcode (Int, not SigmaProp) — non-trivially reducible

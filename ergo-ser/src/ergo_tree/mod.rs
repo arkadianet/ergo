@@ -48,7 +48,7 @@ pub use type_infer::{
 const VERSION_MASK: u8 = 0x07;
 const SIZE_FLAG: u8 = 0x08;
 const CONSTANT_SEGREGATION_FLAG: u8 = 0x10;
-const RESERVED_HEADER_MASK: u8 = 0xE0;
+pub(crate) const RESERVED_HEADER_MASK: u8 = 0xE0;
 
 /// Soft initial reservation cap for an ErgoTree's segregated constants.
 /// The reference count is `getUInt().toInt`: Rust reads its wrapped signed
@@ -103,10 +103,42 @@ pub struct ErgoTree {
     /// Header bits `0xE0`. They carry no meaning, but Scala keeps the whole
     /// header byte and writes it back, so they must round-trip.
     pub reserved_header_bits: u8,
+    /// Whether reading the tree met a deserialize node; see [`HasDeserialize`].
+    pub has_deserialize: HasDeserialize,
     /// Constants table — only populated when `constant_segregation` is set.
     pub constants: Vec<(SigmaType, SigmaValue)>,
     /// Root body expression.
     pub body: Body,
+}
+
+/// Scala's `ErgoTree.hasDeserialize` as the reader left it: the reader's
+/// `wasDeserialize` flag once the body was read. Every `DeserializeContext` or
+/// `DeserializeRegister` node read on the reader sets the flag, including one
+/// in the registers of a box value in the body, and a box script in the body
+/// that is kept unparsed does not put the flag back, so the flag can disagree
+/// with the nodes the body holds. Unknown (`None`) for a tree built in memory
+/// or kept unparsed, where Scala looks at the root instead. It is not part of
+/// the tree's value: trees compare equal whatever it holds.
+/// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/ErgoTree.scala#L136-L149>
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HasDeserialize(Option<bool>);
+
+impl HasDeserialize {
+    /// The flag a read of the tree left.
+    pub const fn read(value: bool) -> Self {
+        Self(Some(value))
+    }
+
+    /// The flag the read left, or `None` for a tree that was not read.
+    pub const fn get(self) -> Option<bool> {
+        self.0
+    }
+}
+
+impl PartialEq for HasDeserialize {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// Serialize an ErgoTree to bytes.

@@ -214,8 +214,12 @@ pub(super) fn read_ergo_tree_tracking_template(
             // placeholders in this tree's segregated constants (a box register
             // value) and for a failure before them, which leaves it in place.
             inner.replace_constant_store(r.constant_store().cloned());
+            // And the `wasDeserialize` flag, which the body may leave set.
+            inner.replace_was_deserialize(r.was_deserialize());
             let parsed = parse_body(&mut inner, header, has_size, constant_segregation);
             r.set_val_bindings(inner.val_bindings().cloned());
+            r.add_binding_writes(inner.binding_writes());
+            r.replace_was_deserialize(inner.was_deserialize());
             // Trees nested in the body that were kept unparsed.
             r.add_degraded_trees(inner.degraded_trees());
             // The body shares Scala's reader. A parse that fails leaves the
@@ -302,6 +306,7 @@ pub(super) fn read_ergo_tree_tracking_template(
                 checkpoint.constant_store.take(),
                 &mut parsed,
             ));
+            r.replace_was_deserialize(checkpoint.was_deserialize);
             let full = take_unparsed_size_region(r, tree_start, body_start, declared_size)?;
             r.note_degraded_tree();
             return Ok((
@@ -546,6 +551,7 @@ fn unparsed_soft_fork_tree(
         reserved_header_bits: full_tree_bytes
             .first()
             .map_or(0, |h| h & RESERVED_HEADER_MASK),
+        has_deserialize: Default::default(),
         constants: vec![],
         body: crate::opcode::Expr::Unparsed(crate::opcode::UnparsedErgoTree {
             bytes: full_tree_bytes,
@@ -646,6 +652,9 @@ fn parse_body(
     // store, so the store kept with it is not this tree's.
     let checkpoint_before_body = r.unresolved_method_checkpoint().is_some();
     let saved_store = r.replace_constant_store(Some(ConstantStore::Own(constants.len())));
+    // Scala saves and clears `wasDeserialize` here and puts it back only when
+    // the body parses: a failure leaves the flag as the body left it.
+    let saved_deserialize = r.replace_was_deserialize(false);
     let (body, root) = match opcode::parse_body_with_constants(r, version, &constants) {
         Ok(parsed) => parsed,
         Err(error) => {
@@ -674,6 +683,7 @@ fn parse_body(
         }
     };
     let store_at_end = r.replace_constant_store(saved_store);
+    let has_deserialize = r.replace_was_deserialize(saved_deserialize);
     let checkpoint_in_body = !checkpoint_before_body && r.unresolved_method_checkpoint().is_some();
 
     Ok((
@@ -682,6 +692,7 @@ fn parse_body(
             has_size,
             constant_segregation,
             reserved_header_bits: header & RESERVED_HEADER_MASK,
+            has_deserialize: super::HasDeserialize::read(has_deserialize),
             constants,
             body,
         },

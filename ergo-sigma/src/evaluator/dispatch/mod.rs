@@ -19,7 +19,7 @@ mod pre_checks;
 // `evaluator::*` via `pub use dispatch::*`). `eval_expr` is the depth-aware
 // router the opcode handlers recurse through; `expr_has_deserialize` and
 // `pre_reduction_checks` are consumed by `crate::reduce`.
-pub(crate) use ast_walk::reads_deserialize_node;
+use ast_walk::reads_deserialize_node;
 pub(in crate::evaluator) use eval::eval_expr;
 pub(crate) use pre_checks::pre_reduction_checks;
 pub use pre_checks::validate_group_element;
@@ -41,10 +41,40 @@ pub fn reduce_expr_with_cost(
     constants: &[(SigmaType, SigmaValue)],
     cost: &mut CostAccumulator,
 ) -> Result<SigmaBoolean, EvalError> {
+    reduce_script_with_cost(expr, ctx, constants, cost, None)
+}
+
+/// Scala's `ErgoTree.hasDeserialize`: the flag the reader left for a tree read
+/// from bytes, or, for a tree built in memory, whether reading its body would
+/// meet a deserialize node (see `reads_deserialize_node`).
+pub(crate) fn tree_has_deserialize(tree: &ergo_ser::ergo_tree::ErgoTree) -> bool {
+    tree.has_deserialize
+        .get()
+        .unwrap_or_else(|| reads_deserialize_node(&tree.body))
+}
+
+/// [`reduce_expr_with_cost`] for a script whose `hasDeserialize` is known
+/// (`Some`); `None` takes it from the deserialize nodes `expr` holds.
+pub(crate) fn reduce_script_with_cost(
+    expr: &Expr,
+    ctx: &ReductionContext<'_>,
+    constants: &[(SigmaType, SigmaValue)],
+    cost: &mut CostAccumulator,
+    has_deserialize: Option<bool>,
+) -> Result<SigmaBoolean, EvalError> {
     let mut env = Env::new();
     let mut depth = 0usize;
     let mut trace = None;
-    let val = eval::eval_script_expr(expr, ctx, constants, &mut env, &mut depth, cost, &mut trace)?;
+    let val = eval::eval_script_expr(
+        expr,
+        ctx,
+        constants,
+        &mut env,
+        &mut depth,
+        cost,
+        &mut trace,
+        has_deserialize,
+    )?;
     script_result(val)
 }
 
@@ -107,8 +137,9 @@ pub fn reduce_expr_traced_with_cost(
     let mut env = Env::new();
     let mut depth = 0usize;
     let mut trace = Some(Vec::new());
-    let result =
-        eval::eval_script_expr(expr, ctx, constants, &mut env, &mut depth, cost, &mut trace);
+    let result = eval::eval_script_expr(
+        expr, ctx, constants, &mut env, &mut depth, cost, &mut trace, None,
+    );
     let entries = trace.unwrap_or_default();
     let sb_result = result.and_then(script_result);
     (sb_result, entries)

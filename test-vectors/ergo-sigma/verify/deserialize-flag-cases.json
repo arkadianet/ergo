@@ -1,0 +1,702 @@
+[
+  {
+    "name": "deser_node_then_box_wrapped_in_root_parse",
+    "request": {
+      "tree_hex": "00d802d601d40801d60263010804db0c7f7f0000000000000000000000000000000000000000000000000000000000000000000000007201",
+      "ctx_ext_hex": "01010e2308cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "proof_hex": "",
+      "message_hex": "",
+      "cost_limit_block": 1000000,
+      "init_cost_block": 0,
+      "activated_version": 3,
+      "tree_version_expected": 0,
+      "self_box_hex": "c0843d00d802d601d40801d60263010804db0c7f7f0000000000000000000000000000000000000000000000000000000000000000000000007201000000000000000000000000000000000000000000000000000000000000000000000000",
+      "inputs_hex": [
+        "c0843d00d802d601d40801d60263010804db0c7f7f0000000000000000000000000000000000000000000000000000000000000000000000007201000000000000000000000000000000000000000000000000000000000000000000000000"
+      ],
+      "data_inputs_hex": [],
+      "outputs_hex": [],
+      "headers_hex": [],
+      "pre_header_hex": "04000000000000000000000000000000000000000000000000000000000000000000000000000000030000000000000000000000000279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000"
+    },
+    "expected": {
+      "wrapped_rule_id": null,
+      "wrapped_rule_args": null,
+      "verdict": "RejectScript",
+      "eval_block_cost": "unavailable",
+      "crypto_block_cost": "unavailable",
+      "rent_block_cost": 0,
+      "rent_path": false,
+      "total_block_cost": "unavailable",
+      "failure_class": "java.lang.RuntimeException",
+      "rejection_detail": "java.lang.RuntimeException: Should be overriden in class sigma.ast.DeserializeContext: DeserializeContext(1,SSigmaProp)",
+      "legacy": "unavailable",
+      "evaluator_failure_block_cost": "unavailable"
+    }
+  },
+  {
+    "name": "deser_node_then_box_wrapped_by_rule_1001",
+    "request": {
+      "tree_hex": "00d802d601d40801d6026301180501040073000000000000000000000000000000000000000000000000000000000000000000000000007201",
+      "ctx_ext_hex": "01010e2308cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "proof_hex": "",
+      "message_hex": "",
+      "cost_limit_block": 1000000,
+      "init_cost_block": 0,
+      "activated_version": 3,
+      "tree_version_expected": 0,
+      "self_box_hex": "c0843d00d802d601d40801d6026301180501040073000000000000000000000000000000000000000000000000000000000000000000000000007201000000000000000000000000000000000000000000000000000000000000000000000000",
+      "inputs_hex": [
+        "c0843d00d802d601d40801d6026301180501040073000000000000000000000000000000000000000000000000000000000000000000000000007201000000000000000000000000000000000000000000000000000000000000000000000000"
+      ],
+      "data_inputs_hex": [],
+      "outputs_hex": [],
+      "headers_hex": [],
+      "pre_header_hex": "04000000000000000000000000000000000000000000000000000000000000000000000000000000030000000000000000000000000279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000"
+    },
+    "expected": {
+      "wrapped_rule_id": null,
+      "wrapped_rule_args": null,
+      "verdict": "RejectScript",
+      "eval_block_cost": 186,
+      "crypto_block_cost": 398,
+      "rent_block_cost": 0,
+      "rent_path": false,
+      "total_block_cost": 584,
+      "failure_class": null,
+      "rejection_detail": "Script reduced to false or proof invalid",
+      "legacy": "unavailable",
+      "evaluator_failure_block_cost": "unavailable"
+    }
+  },
+  {
+    "name": "box_wrapped_after_deser_node_no_outer_deser",
+    "request": {
+      "tree_hex": "00d801d6016301080cd801d601d40401db0c7f720100000000000000000000000000000000000000000000000000000000000000000000000008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "ctx_ext_hex": "01010e2308cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "proof_hex": "",
+      "message_hex": "",
+      "cost_limit_block": 1000000,
+      "init_cost_block": 0,
+      "activated_version": 3,
+      "tree_version_expected": 0,
+      "self_box_hex": "c0843d00d801d6016301080cd801d601d40401db0c7f720100000000000000000000000000000000000000000000000000000000000000000000000008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000000000000000000000000000000000000000000000000000000000000000000000",
+      "inputs_hex": [
+        "c0843d00d801d6016301080cd801d601d40401db0c7f720100000000000000000000000000000000000000000000000000000000000000000000000008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000000000000000000000000000000000000000000000000000000000000000000000"
+      ],
+      "data_inputs_hex": [],
+      "outputs_hex": [],
+      "headers_hex": [],
+      "pre_header_hex": "04000000000000000000000000000000000000000000000000000000000000000000000000000000030000000000000000000000000279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000"
+    },
+    "expected": {
+      "wrapped_rule_id": null,
+      "wrapped_rule_args": null,
+      "verdict": "RejectScript",
+      "eval_block_cost": 185,
+      "crypto_block_cost": 398,
+      "rent_block_cost": 0,
+      "rent_path": false,
+      "total_block_cost": 583,
+      "failure_class": null,
+      "rejection_detail": "Script reduced to false or proof invalid",
+      "legacy": "P:cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798|17",
+      "evaluator_failure_block_cost": "unavailable"
+    }
+  },
+  {
+    "name": "box_wrapped_without_deser_node",
+    "request": {
+      "tree_hex": "00d801d60163010804db0c7f7f00000000000000000000000000000000000000000000000000000000000000000000000008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "ctx_ext_hex": "01010e2308cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "proof_hex": "",
+      "message_hex": "",
+      "cost_limit_block": 1000000,
+      "init_cost_block": 0,
+      "activated_version": 3,
+      "tree_version_expected": 0,
+      "self_box_hex": "c0843d00d801d60163010804db0c7f7f00000000000000000000000000000000000000000000000000000000000000000000000008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000000000000000000000000000000000000000000000000000000000000000000000",
+      "inputs_hex": [
+        "c0843d00d801d60163010804db0c7f7f00000000000000000000000000000000000000000000000000000000000000000000000008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000000000000000000000000000000000000000000000000000000000000000000000"
+      ],
+      "data_inputs_hex": [],
+      "outputs_hex": [],
+      "headers_hex": [],
+      "pre_header_hex": "04000000000000000000000000000000000000000000000000000000000000000000000000000000030000000000000000000000000279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000"
+    },
+    "expected": {
+      "wrapped_rule_id": null,
+      "wrapped_rule_args": null,
+      "verdict": "RejectScript",
+      "eval_block_cost": 1,
+      "crypto_block_cost": 398,
+      "rent_block_cost": 0,
+      "rent_path": false,
+      "total_block_cost": 399,
+      "failure_class": null,
+      "rejection_detail": "Script reduced to false or proof invalid",
+      "legacy": "P:cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798|17",
+      "evaluator_failure_block_cost": "unavailable"
+    }
+  },
+  {
+    "name": "deser_register_then_box_wrapped_in_root_parse",
+    "request": {
+      "tree_hex": "00d802d601d504080108cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798d60263010804db0c7f7f0000000000000000000000000000000000000000000000000000000000000000000000007201",
+      "ctx_ext_hex": "00",
+      "proof_hex": "",
+      "message_hex": "",
+      "cost_limit_block": 1000000,
+      "init_cost_block": 0,
+      "activated_version": 3,
+      "tree_version_expected": 0,
+      "self_box_hex": "c0843d00d802d601d504080108cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798d60263010804db0c7f7f0000000000000000000000000000000000000000000000000000000000000000000000007201000000000000000000000000000000000000000000000000000000000000000000000000",
+      "inputs_hex": [
+        "c0843d00d802d601d504080108cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798d60263010804db0c7f7f0000000000000000000000000000000000000000000000000000000000000000000000007201000000000000000000000000000000000000000000000000000000000000000000000000"
+      ],
+      "data_inputs_hex": [],
+      "outputs_hex": [],
+      "headers_hex": [],
+      "pre_header_hex": "04000000000000000000000000000000000000000000000000000000000000000000000000000000030000000000000000000000000279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000"
+    },
+    "expected": {
+      "wrapped_rule_id": null,
+      "wrapped_rule_args": null,
+      "verdict": "RejectScript",
+      "eval_block_cost": "unavailable",
+      "crypto_block_cost": "unavailable",
+      "rent_block_cost": 0,
+      "rent_path": false,
+      "total_block_cost": "unavailable",
+      "failure_class": "java.lang.RuntimeException",
+      "rejection_detail": "java.lang.RuntimeException: Should be overriden in class sigma.ast.DeserializeRegister: DeserializeRegister(R4,SSigmaProp,Some(ConstantNode(SigmaProp(ProveDlog(ECPoint(79be66,483ada,...))),SSigmaProp)))",
+      "legacy": "unavailable",
+      "evaluator_failure_block_cost": "unavailable"
+    }
+  },
+  {
+    "name": "deser_register_then_box_wrapped_by_rule_1001",
+    "request": {
+      "tree_hex": "00d802d601d504080108cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798d6026301180501040073000000000000000000000000000000000000000000000000000000000000000000000000007201",
+      "ctx_ext_hex": "00",
+      "proof_hex": "",
+      "message_hex": "",
+      "cost_limit_block": 1000000,
+      "init_cost_block": 0,
+      "activated_version": 3,
+      "tree_version_expected": 0,
+      "self_box_hex": "c0843d00d802d601d504080108cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798d6026301180501040073000000000000000000000000000000000000000000000000000000000000000000000000007201000000000000000000000000000000000000000000000000000000000000000000000000",
+      "inputs_hex": [
+        "c0843d00d802d601d504080108cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798d6026301180501040073000000000000000000000000000000000000000000000000000000000000000000000000007201000000000000000000000000000000000000000000000000000000000000000000000000"
+      ],
+      "data_inputs_hex": [],
+      "outputs_hex": [],
+      "headers_hex": [],
+      "pre_header_hex": "04000000000000000000000000000000000000000000000000000000000000000000000000000000030000000000000000000000000279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000"
+    },
+    "expected": {
+      "wrapped_rule_id": null,
+      "wrapped_rule_args": null,
+      "verdict": "RejectScript",
+      "eval_block_cost": 188,
+      "crypto_block_cost": 398,
+      "rent_block_cost": 0,
+      "rent_path": false,
+      "total_block_cost": 586,
+      "failure_class": null,
+      "rejection_detail": "Script reduced to false or proof invalid",
+      "legacy": "unavailable",
+      "evaluator_failure_block_cost": "unavailable"
+    }
+  },
+  {
+    "name": "deser_register_then_box_parsed",
+    "request": {
+      "tree_hex": "00d802d601d504080108cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798d602630118260108cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179873000000000000000000000000000000000000000000000000000000000000000000000000007201",
+      "ctx_ext_hex": "00",
+      "proof_hex": "",
+      "message_hex": "",
+      "cost_limit_block": 1000000,
+      "init_cost_block": 0,
+      "activated_version": 3,
+      "tree_version_expected": 0,
+      "self_box_hex": "c0843d00d802d601d504080108cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798d602630118260108cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179873000000000000000000000000000000000000000000000000000000000000000000000000007201000000000000000000000000000000000000000000000000000000000000000000000000",
+      "inputs_hex": [
+        "c0843d00d802d601d504080108cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798d602630118260108cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179873000000000000000000000000000000000000000000000000000000000000000000000000007201000000000000000000000000000000000000000000000000000000000000000000000000"
+      ],
+      "data_inputs_hex": [],
+      "outputs_hex": [],
+      "headers_hex": [],
+      "pre_header_hex": "04000000000000000000000000000000000000000000000000000000000000000000000000000000030000000000000000000000000279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000"
+    },
+    "expected": {
+      "wrapped_rule_id": null,
+      "wrapped_rule_args": null,
+      "verdict": "RejectScript",
+      "eval_block_cost": 254,
+      "crypto_block_cost": 398,
+      "rent_block_cost": 0,
+      "rent_path": false,
+      "total_block_cost": 652,
+      "failure_class": null,
+      "rejection_detail": "Script reduced to false or proof invalid",
+      "legacy": "unavailable",
+      "evaluator_failure_block_cost": "unavailable"
+    }
+  },
+  {
+    "name": "box_wrapped_after_deser_register",
+    "request": {
+      "tree_hex": "00d801d60163010830d801d601d504080108cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798db0c7f720100000000000000000000000000000000000000000000000000000000000000000000000008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "ctx_ext_hex": "00",
+      "proof_hex": "",
+      "message_hex": "",
+      "cost_limit_block": 1000000,
+      "init_cost_block": 0,
+      "activated_version": 3,
+      "tree_version_expected": 0,
+      "self_box_hex": "c0843d00d801d60163010830d801d601d504080108cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798db0c7f720100000000000000000000000000000000000000000000000000000000000000000000000008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000000000000000000000000000000000000000000000000000000000000000000000",
+      "inputs_hex": [
+        "c0843d00d801d60163010830d801d601d504080108cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798db0c7f720100000000000000000000000000000000000000000000000000000000000000000000000008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000000000000000000000000000000000000000000000000000000000000000000000"
+      ],
+      "data_inputs_hex": [],
+      "outputs_hex": [],
+      "headers_hex": [],
+      "pre_header_hex": "04000000000000000000000000000000000000000000000000000000000000000000000000000000030000000000000000000000000279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000"
+    },
+    "expected": {
+      "wrapped_rule_id": null,
+      "wrapped_rule_args": null,
+      "verdict": "RejectScript",
+      "eval_block_cost": 257,
+      "crypto_block_cost": 398,
+      "rent_block_cost": 0,
+      "rent_path": false,
+      "total_block_cost": 655,
+      "failure_class": null,
+      "rejection_detail": "Script reduced to false or proof invalid",
+      "legacy": "P:cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798|17",
+      "evaluator_failure_block_cost": "unavailable"
+    }
+  },
+  {
+    "name": "box_wrapped_without_deser_register",
+    "request": {
+      "tree_hex": "00d801d60163010804db0c7f7f00000000000000000000000000000000000000000000000000000000000000000000000008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "ctx_ext_hex": "00",
+      "proof_hex": "",
+      "message_hex": "",
+      "cost_limit_block": 1000000,
+      "init_cost_block": 0,
+      "activated_version": 3,
+      "tree_version_expected": 0,
+      "self_box_hex": "c0843d00d801d60163010804db0c7f7f00000000000000000000000000000000000000000000000000000000000000000000000008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000000000000000000000000000000000000000000000000000000000000000000000",
+      "inputs_hex": [
+        "c0843d00d801d60163010804db0c7f7f00000000000000000000000000000000000000000000000000000000000000000000000008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000000000000000000000000000000000000000000000000000000000000000000000"
+      ],
+      "data_inputs_hex": [],
+      "outputs_hex": [],
+      "headers_hex": [],
+      "pre_header_hex": "04000000000000000000000000000000000000000000000000000000000000000000000000000000030000000000000000000000000279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000"
+    },
+    "expected": {
+      "wrapped_rule_id": null,
+      "wrapped_rule_args": null,
+      "verdict": "RejectScript",
+      "eval_block_cost": 1,
+      "crypto_block_cost": 398,
+      "rent_block_cost": 0,
+      "rent_path": false,
+      "total_block_cost": 399,
+      "failure_class": null,
+      "rejection_detail": "Script reduced to false or proof invalid",
+      "legacy": "P:cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798|17",
+      "evaluator_failure_block_cost": "unavailable"
+    }
+  },
+  {
+    "name": "box_parsed_no_deser",
+    "request": {
+      "tree_hex": "00d801d601630118260108cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798730000000000000000000000000000000000000000000000000000000000000000000000000008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "ctx_ext_hex": "00",
+      "proof_hex": "",
+      "message_hex": "",
+      "cost_limit_block": 1000000,
+      "init_cost_block": 0,
+      "activated_version": 3,
+      "tree_version_expected": 0,
+      "self_box_hex": "c0843d00d801d601630118260108cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798730000000000000000000000000000000000000000000000000000000000000000000000000008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000000000000000000000000000000000000000000000000000000000000000000000",
+      "inputs_hex": [
+        "c0843d00d801d601630118260108cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798730000000000000000000000000000000000000000000000000000000000000000000000000008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000000000000000000000000000000000000000000000000000000000000000000000"
+      ],
+      "data_inputs_hex": [],
+      "outputs_hex": [],
+      "headers_hex": [],
+      "pre_header_hex": "04000000000000000000000000000000000000000000000000000000000000000000000000000000030000000000000000000000000279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000"
+    },
+    "expected": {
+      "wrapped_rule_id": null,
+      "wrapped_rule_args": null,
+      "verdict": "RejectScript",
+      "eval_block_cost": 1,
+      "crypto_block_cost": 398,
+      "rent_block_cost": 0,
+      "rent_path": false,
+      "total_block_cost": 399,
+      "failure_class": null,
+      "rejection_detail": "Script reduced to false or proof invalid",
+      "legacy": "P:cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798|17",
+      "evaluator_failure_block_cost": "unavailable"
+    }
+  },
+  {
+    "name": "unknown_method_then_deser_node_in_wrapped_box",
+    "request": {
+      "tree_hex": "00d801d60163010810d802d601db0c7f0400d602d40401720100000000000000000000000000000000000000000000000000000000000000000000000008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "ctx_ext_hex": "01010e2308cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "proof_hex": "",
+      "message_hex": "",
+      "cost_limit_block": 1000000,
+      "init_cost_block": 0,
+      "activated_version": 3,
+      "tree_version_expected": 0,
+      "self_box_hex": "c0843d00d801d60163010810d802d601db0c7f0400d602d40401720100000000000000000000000000000000000000000000000000000000000000000000000008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000000000000000000000000000000000000000000000000000000000000000000000",
+      "inputs_hex": [
+        "c0843d00d801d60163010810d802d601db0c7f0400d602d40401720100000000000000000000000000000000000000000000000000000000000000000000000008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000000000000000000000000000000000000000000000000000000000000000000000"
+      ],
+      "data_inputs_hex": [],
+      "outputs_hex": [],
+      "headers_hex": [],
+      "pre_header_hex": "04000000000000000000000000000000000000000000000000000000000000000000000000000000030000000000000000000000000279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000"
+    },
+    "expected": {
+      "wrapped_rule_id": null,
+      "wrapped_rule_args": null,
+      "verdict": "RejectScript",
+      "eval_block_cost": 1,
+      "crypto_block_cost": 398,
+      "rent_block_cost": 0,
+      "rent_path": false,
+      "total_block_cost": 399,
+      "failure_class": null,
+      "rejection_detail": "Script reduced to false or proof invalid",
+      "legacy": "P:cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798|17",
+      "evaluator_failure_block_cost": "unavailable"
+    }
+  },
+  {
+    "name": "deser_node_then_unknown_method_in_wrapped_box",
+    "request": {
+      "tree_hex": "00d801d60163010810d802d601d40401d602db0c7f7201720100000000000000000000000000000000000000000000000000000000000000000000000008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "ctx_ext_hex": "01010e2308cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "proof_hex": "",
+      "message_hex": "",
+      "cost_limit_block": 1000000,
+      "init_cost_block": 0,
+      "activated_version": 3,
+      "tree_version_expected": 0,
+      "self_box_hex": "c0843d00d801d60163010810d802d601d40401d602db0c7f7201720100000000000000000000000000000000000000000000000000000000000000000000000008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000000000000000000000000000000000000000000000000000000000000000000000",
+      "inputs_hex": [
+        "c0843d00d801d60163010810d802d601d40401d602db0c7f7201720100000000000000000000000000000000000000000000000000000000000000000000000008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000000000000000000000000000000000000000000000000000000000000000000000"
+      ],
+      "data_inputs_hex": [],
+      "outputs_hex": [],
+      "headers_hex": [],
+      "pre_header_hex": "04000000000000000000000000000000000000000000000000000000000000000000000000000000030000000000000000000000000279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000"
+    },
+    "expected": {
+      "wrapped_rule_id": null,
+      "wrapped_rule_args": null,
+      "verdict": "RejectScript",
+      "eval_block_cost": 193,
+      "crypto_block_cost": 398,
+      "rent_block_cost": 0,
+      "rent_path": false,
+      "total_block_cost": 591,
+      "failure_class": null,
+      "rejection_detail": "Script reduced to false or proof invalid",
+      "legacy": "P:cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798|17",
+      "evaluator_failure_block_cost": "unavailable"
+    }
+  },
+  {
+    "name": "deser_node_wrapped_box_deser_node_again",
+    "request": {
+      "tree_hex": "00d803d601d40801d60263010804db0c7f7f000000000000000000000000000000000000000000000000000000000000000000000000d603d408017203",
+      "ctx_ext_hex": "01010e2308cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "proof_hex": "",
+      "message_hex": "",
+      "cost_limit_block": 1000000,
+      "init_cost_block": 0,
+      "activated_version": 3,
+      "tree_version_expected": 0,
+      "self_box_hex": "c0843d00d803d601d40801d60263010804db0c7f7f000000000000000000000000000000000000000000000000000000000000000000000000d603d408017203000000000000000000000000000000000000000000000000000000000000000000000000",
+      "inputs_hex": [
+        "c0843d00d803d601d40801d60263010804db0c7f7f000000000000000000000000000000000000000000000000000000000000000000000000d603d408017203000000000000000000000000000000000000000000000000000000000000000000000000"
+      ],
+      "data_inputs_hex": [],
+      "outputs_hex": [],
+      "headers_hex": [],
+      "pre_header_hex": "04000000000000000000000000000000000000000000000000000000000000000000000000000000030000000000000000000000000279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000"
+    },
+    "expected": {
+      "wrapped_rule_id": null,
+      "wrapped_rule_args": null,
+      "verdict": "RejectScript",
+      "eval_block_cost": 265,
+      "crypto_block_cost": 398,
+      "rent_block_cost": 0,
+      "rent_path": false,
+      "total_block_cost": 663,
+      "failure_class": null,
+      "rejection_detail": "Script reduced to false or proof invalid",
+      "legacy": "unavailable",
+      "evaluator_failure_block_cost": "unavailable"
+    }
+  },
+  {
+    "name": "deser_register_default_box_wrapped",
+    "request": {
+      "tree_hex": "00d801d601d504630163010804db0c7f7f00000000000000000000000000000000000000000000000000000000000000000000000008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "ctx_ext_hex": "01010e2308cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "proof_hex": "",
+      "message_hex": "",
+      "cost_limit_block": 1000000,
+      "init_cost_block": 0,
+      "activated_version": 3,
+      "tree_version_expected": 0,
+      "self_box_hex": "c0843d00d801d601d504630163010804db0c7f7f00000000000000000000000000000000000000000000000000000000000000000000000008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000000000000000000000000000000000000000000000000000000000000000000000",
+      "inputs_hex": [
+        "c0843d00d801d601d504630163010804db0c7f7f00000000000000000000000000000000000000000000000000000000000000000000000008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000000000000000000000000000000000000000000000000000000000000000000000"
+      ],
+      "data_inputs_hex": [],
+      "outputs_hex": [],
+      "headers_hex": [],
+      "pre_header_hex": "04000000000000000000000000000000000000000000000000000000000000000000000000000000030000000000000000000000000279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000"
+    },
+    "expected": {
+      "wrapped_rule_id": null,
+      "wrapped_rule_args": null,
+      "verdict": "RejectScript",
+      "eval_block_cost": 177,
+      "crypto_block_cost": 398,
+      "rent_block_cost": 0,
+      "rent_path": false,
+      "total_block_cost": 575,
+      "failure_class": null,
+      "rejection_detail": "Script reduced to false or proof invalid",
+      "legacy": "unavailable",
+      "evaluator_failure_block_cost": "unavailable"
+    }
+  },
+  {
+    "name": "segregated_placeholder_then_box_leaving_flag",
+    "request": {
+      "tree_hex": "100108cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798d802d6017300d6026301080cd801d605d40401db0c7f72050000000000000000000000000000000000000000000000000000000000000000000000007201",
+      "ctx_ext_hex": "01010e2308cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "proof_hex": "",
+      "message_hex": "",
+      "cost_limit_block": 1000000,
+      "init_cost_block": 0,
+      "activated_version": 3,
+      "tree_version_expected": 0,
+      "self_box_hex": "c0843d100108cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798d802d6017300d6026301080cd801d605d40401db0c7f72050000000000000000000000000000000000000000000000000000000000000000000000007201000000000000000000000000000000000000000000000000000000000000000000000000",
+      "inputs_hex": [
+        "c0843d100108cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798d802d6017300d6026301080cd801d605d40401db0c7f72050000000000000000000000000000000000000000000000000000000000000000000000007201000000000000000000000000000000000000000000000000000000000000000000000000"
+      ],
+      "data_inputs_hex": [],
+      "outputs_hex": [],
+      "headers_hex": [],
+      "pre_header_hex": "04000000000000000000000000000000000000000000000000000000000000000000000000000000030000000000000000000000000279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000"
+    },
+    "expected": {
+      "wrapped_rule_id": null,
+      "wrapped_rule_args": null,
+      "verdict": "RejectScript",
+      "eval_block_cost": 200,
+      "crypto_block_cost": 398,
+      "rent_block_cost": 0,
+      "rent_path": false,
+      "total_block_cost": 598,
+      "failure_class": null,
+      "rejection_detail": "Script reduced to false or proof invalid",
+      "legacy": "P:cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798|27",
+      "evaluator_failure_block_cost": "unavailable"
+    }
+  },
+  {
+    "name": "segregated_placeholder_then_box_wrapped",
+    "request": {
+      "tree_hex": "100108cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798d802d6017300d60263010804db0c7f7f0000000000000000000000000000000000000000000000000000000000000000000000007201",
+      "ctx_ext_hex": "01010e2308cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "proof_hex": "",
+      "message_hex": "",
+      "cost_limit_block": 1000000,
+      "init_cost_block": 0,
+      "activated_version": 3,
+      "tree_version_expected": 0,
+      "self_box_hex": "c0843d100108cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798d802d6017300d60263010804db0c7f7f0000000000000000000000000000000000000000000000000000000000000000000000007201000000000000000000000000000000000000000000000000000000000000000000000000",
+      "inputs_hex": [
+        "c0843d100108cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798d802d6017300d60263010804db0c7f7f0000000000000000000000000000000000000000000000000000000000000000000000007201000000000000000000000000000000000000000000000000000000000000000000000000"
+      ],
+      "data_inputs_hex": [],
+      "outputs_hex": [],
+      "headers_hex": [],
+      "pre_header_hex": "04000000000000000000000000000000000000000000000000000000000000000000000000000000030000000000000000000000000279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000"
+    },
+    "expected": {
+      "wrapped_rule_id": null,
+      "wrapped_rule_args": null,
+      "verdict": "RejectScript",
+      "eval_block_cost": 2,
+      "crypto_block_cost": 398,
+      "rent_block_cost": 0,
+      "rent_path": false,
+      "total_block_cost": 400,
+      "failure_class": null,
+      "rejection_detail": "Script reduced to false or proof invalid",
+      "legacy": "P:cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798|23",
+      "evaluator_failure_block_cost": "unavailable"
+    }
+  },
+  {
+    "name": "segregated_placeholder_then_box_parsed",
+    "request": {
+      "tree_hex": "100108cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798d802d6017300d602630118260108cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179873000000000000000000000000000000000000000000000000000000000000000000000000007201",
+      "ctx_ext_hex": "01010e2308cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "proof_hex": "",
+      "message_hex": "",
+      "cost_limit_block": 1000000,
+      "init_cost_block": 0,
+      "activated_version": 3,
+      "tree_version_expected": 0,
+      "self_box_hex": "c0843d100108cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798d802d6017300d602630118260108cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179873000000000000000000000000000000000000000000000000000000000000000000000000007201000000000000000000000000000000000000000000000000000000000000000000000000",
+      "inputs_hex": [
+        "c0843d100108cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798d802d6017300d602630118260108cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179873000000000000000000000000000000000000000000000000000000000000000000000000007201000000000000000000000000000000000000000000000000000000000000000000000000"
+      ],
+      "data_inputs_hex": [],
+      "outputs_hex": [],
+      "headers_hex": [],
+      "pre_header_hex": "04000000000000000000000000000000000000000000000000000000000000000000000000000000030000000000000000000000000279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000"
+    },
+    "expected": {
+      "wrapped_rule_id": null,
+      "wrapped_rule_args": null,
+      "verdict": "RejectScript",
+      "eval_block_cost": 2,
+      "crypto_block_cost": 398,
+      "rent_block_cost": 0,
+      "rent_path": false,
+      "total_block_cost": 400,
+      "failure_class": null,
+      "rejection_detail": "Script reduced to false or proof invalid",
+      "legacy": "P:cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798|23",
+      "evaluator_failure_block_cost": "unavailable"
+    }
+  },
+  {
+    "name": "deser_node_in_register_tuple_of_box",
+    "request": {
+      "tree_hex": "00d801d601630118260108cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179873000000018602d40801040000000000000000000000000000000000000000000000000000000000000000000008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "ctx_ext_hex": "01010e2308cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "proof_hex": "",
+      "message_hex": "",
+      "cost_limit_block": 1000000,
+      "init_cost_block": 0,
+      "activated_version": 3,
+      "tree_version_expected": 0,
+      "self_box_hex": "c0843d00d801d601630118260108cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179873000000018602d40801040000000000000000000000000000000000000000000000000000000000000000000008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000000000000000000000000000000000000000000000000000000000000000000000",
+      "inputs_hex": [
+        "c0843d00d801d601630118260108cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179873000000018602d40801040000000000000000000000000000000000000000000000000000000000000000000008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000000000000000000000000000000000000000000000000000000000000000000000"
+      ],
+      "data_inputs_hex": [],
+      "outputs_hex": [],
+      "headers_hex": [],
+      "pre_header_hex": "04000000000000000000000000000000000000000000000000000000000000000000000000000000030000000000000000000000000279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000"
+    },
+    "expected": {
+      "wrapped_rule_id": null,
+      "wrapped_rule_args": null,
+      "verdict": "RejectScript",
+      "eval_block_cost": 251,
+      "crypto_block_cost": 398,
+      "rent_block_cost": 0,
+      "rent_path": false,
+      "total_block_cost": 649,
+      "failure_class": null,
+      "rejection_detail": "Script reduced to false or proof invalid",
+      "legacy": "P:cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798|17",
+      "evaluator_failure_block_cost": "unavailable"
+    }
+  },
+  {
+    "name": "register_deser_node_in_nested_constants_parsed",
+    "request": {
+      "tree_hex": "00d801d6016301187901630118260108cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179873000000018602d40801040000000000000000000000000000000000000000000000000000000000000000000008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179800000000000000000000000000000000000000000000000000000000000000000000000008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "ctx_ext_hex": "01010e2308cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "proof_hex": "",
+      "message_hex": "",
+      "cost_limit_block": 1000000,
+      "init_cost_block": 0,
+      "activated_version": 3,
+      "tree_version_expected": 0,
+      "self_box_hex": "c0843d00d801d6016301187901630118260108cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179873000000018602d40801040000000000000000000000000000000000000000000000000000000000000000000008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179800000000000000000000000000000000000000000000000000000000000000000000000008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000000000000000000000000000000000000000000000000000000000000000000000",
+      "inputs_hex": [
+        "c0843d00d801d6016301187901630118260108cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179873000000018602d40801040000000000000000000000000000000000000000000000000000000000000000000008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179800000000000000000000000000000000000000000000000000000000000000000000000008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000000000000000000000000000000000000000000000000000000000000000000000"
+      ],
+      "data_inputs_hex": [],
+      "outputs_hex": [],
+      "headers_hex": [],
+      "pre_header_hex": "04000000000000000000000000000000000000000000000000000000000000000000000000000000030000000000000000000000000279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000"
+    },
+    "expected": {
+      "wrapped_rule_id": null,
+      "wrapped_rule_args": null,
+      "verdict": "RejectScript",
+      "eval_block_cost": 403,
+      "crypto_block_cost": 398,
+      "rent_block_cost": 0,
+      "rent_path": false,
+      "total_block_cost": 801,
+      "failure_class": null,
+      "rejection_detail": "Script reduced to false or proof invalid",
+      "legacy": "P:cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798|17",
+      "evaluator_failure_block_cost": "unavailable"
+    }
+  },
+  {
+    "name": "register_deser_node_in_nested_constants_wrapped",
+    "request": {
+      "tree_hex": "00d801d6016301185a01630118260108cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179873000000018602d408010400000000000000000000000000000000000000000000000000000000000000000000db0c7f7f00000000000000000000000000000000000000000000000000000000000000000000000008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "ctx_ext_hex": "01010e2308cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+      "proof_hex": "",
+      "message_hex": "",
+      "cost_limit_block": 1000000,
+      "init_cost_block": 0,
+      "activated_version": 3,
+      "tree_version_expected": 0,
+      "self_box_hex": "c0843d00d801d6016301185a01630118260108cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179873000000018602d408010400000000000000000000000000000000000000000000000000000000000000000000db0c7f7f00000000000000000000000000000000000000000000000000000000000000000000000008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000000000000000000000000000000000000000000000000000000000000000000000",
+      "inputs_hex": [
+        "c0843d00d801d6016301185a01630118260108cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179873000000018602d408010400000000000000000000000000000000000000000000000000000000000000000000db0c7f7f00000000000000000000000000000000000000000000000000000000000000000000000008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000000000000000000000000000000000000000000000000000000000000000000000"
+      ],
+      "data_inputs_hex": [],
+      "outputs_hex": [],
+      "headers_hex": [],
+      "pre_header_hex": "04000000000000000000000000000000000000000000000000000000000000000000000000000000030000000000000000000000000279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000"
+    },
+    "expected": {
+      "wrapped_rule_id": null,
+      "wrapped_rule_args": null,
+      "verdict": "RejectScript",
+      "eval_block_cost": 1,
+      "crypto_block_cost": 398,
+      "rent_block_cost": 0,
+      "rent_path": false,
+      "total_block_cost": 399,
+      "failure_class": null,
+      "rejection_detail": "Script reduced to false or proof invalid",
+      "legacy": "P:cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798|17",
+      "evaluator_failure_block_cost": "unavailable"
+    }
+  }
+]

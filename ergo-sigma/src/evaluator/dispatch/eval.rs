@@ -39,11 +39,15 @@ pub(in crate::evaluator) fn eval_expr(
             trace,
         },
         false,
+        None,
     )
 }
 
 /// Interpreter reduction also normalizes the substituted root script type.
 /// Raw value evaluation keeps arbitrary result types for evaluator diagnostics.
+/// `has_deserialize` is the script tree's `hasDeserialize` where known;
+/// `None` takes it from the deserialize nodes `expr` holds.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn eval_script_expr(
     expr: &Expr,
     ctx: &ReductionContext<'_>,
@@ -52,6 +56,7 @@ pub(super) fn eval_script_expr(
     depth: &mut usize,
     cost: &mut CostAccumulator,
     trace: &mut Option<Vec<TraceEntry>>,
+    has_deserialize: Option<bool>,
 ) -> Result<Value, EvalError> {
     eval_expr_inner(
         expr,
@@ -64,10 +69,16 @@ pub(super) fn eval_script_expr(
             trace,
         },
         true,
+        has_deserialize,
     )
 }
 
-fn eval_expr_inner(expr: &Expr, cx: EvalCtx<'_>, script_root: bool) -> Result<Value, EvalError> {
+fn eval_expr_inner(
+    expr: &Expr,
+    cx: EvalCtx<'_>,
+    script_root: bool,
+    has_deserialize: Option<bool>,
+) -> Result<Value, EvalError> {
     let EvalCtx {
         ctx,
         constants,
@@ -91,7 +102,10 @@ fn eval_expr_inner(expr: &Expr, cx: EvalCtx<'_>, script_root: bool) -> Result<Va
     //
     // Root-gated at depth 0 at every evaluator entry. Substitution uses empty
     // constants and preserves evaluation depth; inserted deserialize nodes are
-    // not revisited by the bottom-up pass.
+    // not revisited by the bottom-up pass. The fork follows the tree's flag
+    // where the caller knows it: a tree whose flag is clear evaluates a
+    // deserialize node it holds as is, which fails like Scala's
+    // `DeserializeContext.eval` ("Should be overriden").
     // The static node types used by the reference's runtime type checks live
     // for this evaluation (see `static_types`).
     let _types_scope = (*depth == 0).then(crate::evaluator::static_types::Scope::enter);
@@ -113,7 +127,9 @@ fn eval_expr_inner(expr: &Expr, cx: EvalCtx<'_>, script_root: bool) -> Result<Va
             sigma_to_value_versioned(tpe, value, ctx)?;
         }
     }
-    let substituted = if *depth == 0 && expr_has_deserialize(expr) {
+    let substituted = if *depth == 0
+        && has_deserialize.unwrap_or_else(|| expr_has_deserialize(expr))
+    {
         let mut inlined = inline_placeholders(expr, constants);
         let root_type = substitute_deserialize(&mut inlined, ctx, cost)?
             .map_err(|_| EvalError::RuntimeException("substituted root type read failed"))?;

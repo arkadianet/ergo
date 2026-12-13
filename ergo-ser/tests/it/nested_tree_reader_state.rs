@@ -1,17 +1,10 @@
-//! Reader state a size-delimited script kept unparsed leaves behind, and box
-//! values whose index is out of the unsigned short range, against JVM
-//! sigma-state 6.0.6 and 6.0.7 verdicts.
+//! Reader state a size-delimited script kept unparsed leaves behind, binding
+//! types over a box value, and box values whose index is out of the unsigned
+//! short range, against JVM sigma-state 6.0.6 and 6.0.7 verdicts.
 //! Oracle: test-vectors/scala/sigma/nested_tree_reader_state.tsv
 use ergo_primitives::reader::VlqReader;
 use ergo_primitives::writer::VlqWriter;
 use ergo_ser::{ergo_box, ergo_tree, sigma_value, transaction};
-
-/// Rows whose JVM verdict depends on behaviour outside this change.
-/// `fuzz_rt303b`: the JVM rejects `EQ(box, ValDef(5, ...))` on the builder's
-/// SameType check; typing the function needs the `ValUse(4)` binding made
-/// before the box, which the parser keeps only once boxes that bind nothing
-/// leave bindings intact.
-const PENDING: &[&str] = &["fuzz_rt303b"];
 
 /// The node's verdict on one row: `Ok(Some(written))` when it accepts and
 /// writes, `Ok(None)` when it accepts and the write fails, `Err` when it
@@ -60,9 +53,6 @@ fn nested_tree_reader_state_matches_jvm_verdicts() {
         else {
             panic!("malformed row: {line}");
         };
-        if PENDING.contains(&name) {
-            continue;
-        }
         let bytes = hex::decode(input).unwrap();
         let node = node_verdict(surface, &bytes);
         match verdict {
@@ -90,7 +80,7 @@ fn nested_tree_reader_state_matches_jvm_verdicts() {
         }
         checked += 1;
     }
-    assert_eq!(checked, 245);
+    assert_eq!(checked, 252);
 }
 
 /// A box value whose index is 32768 or more parses; only writing it fails,
