@@ -113,6 +113,37 @@ pub struct AvlTreeData {
     pub value_length_opt: Option<i32>,
 }
 
+/// The constant store an `SBox` value was read under, kept only when its
+/// registers hold a placeholder typed by that store (a tuple or collection
+/// item of a register value).
+///
+/// sigma-state keeps the parsed box, so such a register is never read again.
+/// The evaluator rebuilds a box from its bytes, and a reader without this
+/// store would not type the placeholder the way the first read did. It is
+/// read context, not part of the value: two box values compare by their
+/// bytes, whatever stores they were read under.
+/// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/serialization/ConstantPlaceholderSerializer.scala#L15-L25>
+#[derive(Clone, Debug, Default)]
+pub struct BoxReadStore(Option<ergo_primitives::reader::ConstantStore>);
+
+impl BoxReadStore {
+    /// Keep `store` for a later read of the box.
+    pub fn new(store: Option<ergo_primitives::reader::ConstantStore>) -> Self {
+        Self(store)
+    }
+
+    /// The store to install on a reader that reads the box again.
+    pub fn store(&self) -> Option<&ergo_primitives::reader::ConstantStore> {
+        self.0.as_ref()
+    }
+}
+
+impl PartialEq for BoxReadStore {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 /// A typed sigma value — the runtime form of every constant the wire
 /// protocol can carry. The discriminant always matches a [`SigmaType`]
 /// variant (`SInt` ↔ `Int`, `SColl(_)` ↔ `Coll`, etc).
@@ -208,6 +239,9 @@ pub enum SigmaValue {
         canonical_bytes: Result<Vec<u8>, WriteError>,
         /// Pre-v3 writer form, only when it differs from the v3 form.
         legacy_bytes: Option<Result<Vec<u8>, WriteError>>,
+        /// The constant store the registers were read under, where it typed a
+        /// placeholder in them. See [`BoxReadStore`].
+        read_store: BoxReadStore,
     },
     /// Block header (`SHeader`) value — the full parsed header plus the
     /// Blake2b256 id of the RETAINED wire slice it was read from (Scala

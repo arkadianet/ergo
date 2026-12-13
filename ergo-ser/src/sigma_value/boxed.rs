@@ -3,7 +3,7 @@
 //! calls back into [`crate::ergo_tree`]) and capturing the box bytes
 //! opaquely for round-trip fidelity.
 
-use ergo_primitives::reader::{ReadError, VlqReader};
+use ergo_primitives::reader::{ConstantStore, ReadError, VlqReader};
 
 use super::{read_constant, SigmaValue};
 use crate::ergo_box::MAX_BOX_SIZE;
@@ -303,6 +303,9 @@ pub(super) fn read_opaque_box(r: &mut VlqReader, depth: usize) -> Result<SigmaVa
 
 fn read_opaque_box_inner(r: &mut VlqReader) -> Result<SigmaValue, ReadError> {
     let start = r.position();
+    // The store current where the box starts: a later read of the box from
+    // its bytes alone reproduces the registers' types only under it.
+    let start_store = r.constant_store().cloned();
 
     let previous_limit = r.position_limit();
     r.set_position_limit(Some(start + MAX_BOX_SIZE));
@@ -371,14 +374,44 @@ fn read_opaque_box_inner(r: &mut VlqReader) -> Result<SigmaValue, ReadError> {
     let canonical_bytes = encode(3);
     let legacy = encode(1);
     let legacy_bytes = (legacy != canonical_bytes).then_some(legacy);
-    if canonical_bytes.as_ref().is_ok_and(|bytes| bytes == &raw) && legacy_bytes.is_none() {
+    // A placeholder in a register took its type from a store left by a
+    // script kept unparsed or named by the enclosing script; keep it.
+    let read_store = match start_store {
+        Some(store @ ConstantStore::Unrestored(_))
+            if registers
+                .registers
+                .iter()
+                .any(|reg| holds_unevaluated(&reg.value)) =>
+        {
+            Some(store)
+        }
+        _ => None,
+    };
+    if canonical_bytes.as_ref().is_ok_and(|bytes| bytes == &raw)
+        && legacy_bytes.is_none()
+        && read_store.is_none()
+    {
         Ok(SigmaValue::OpaqueBoxBytes(raw))
     } else {
         Ok(SigmaValue::CanonicalBoxBytes {
             bytes: raw,
             canonical_bytes,
             legacy_bytes,
+            read_store: super::BoxReadStore::new(read_store),
         })
+    }
+}
+
+/// `true` when a register value keeps an item as an expression (a stored
+/// child the reader typed, such as a placeholder inside a tuple).
+fn holds_unevaluated(value: &SigmaValue) -> bool {
+    match value {
+        SigmaValue::Unevaluated(_) => true,
+        SigmaValue::Coll(crate::sigma_value::CollValue::Values(items))
+        | SigmaValue::Tuple(items)
+        | SigmaValue::ConcreteCollection { items, .. } => items.iter().any(holds_unevaluated),
+        SigmaValue::Opt(Some(inner)) => holds_unevaluated(inner),
+        _ => false,
     }
 }
 

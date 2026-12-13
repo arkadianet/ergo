@@ -39,6 +39,7 @@ fn value_size(value: &SigmaValue) -> usize {
             bytes,
             canonical_bytes,
             legacy_bytes,
+            ..
         } => {
             let cached_size = |cached: &Result<Vec<u8>, ergo_ser::error::WriteError>| match cached {
                 Ok(bytes) => bytes.capacity(),
