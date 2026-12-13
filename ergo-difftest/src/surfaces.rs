@@ -642,12 +642,20 @@ fn box_script_is_opaque(bytes: &[u8]) -> bool {
 /// Whether every retained box of a value read from `input` reappears in
 /// `written`: verbatim, or, for a box whose script is opaque, in a written
 /// form that the standalone box writer gives for it as read from `input`.
+///
 /// A box held by a tuple or collection item kept as an expression counts
-/// towards the exemption only when it can have looked ahead: it runs out of
-/// input when read alone, or reappears only in such a written form. Such a
-/// box that reads alone and reappears verbatim reads the same way in
-/// `written`, so it cannot explain a failed read there, and an input whose
-/// only boxes are such boxes still reports a Bug. False when no box counts.
+/// towards the exemption only when it can have read `written` differently
+/// from `input`:
+/// - it runs out of input when read alone, and the bytes it reads past its
+///   end in `input` do not follow it in `written`; or
+/// - it reappears only in such a written form, and its size-delimited script
+///   reads past its declared size where it was received.
+///
+/// Any other such box reads `written` as it read `input`, so it cannot
+/// explain a failed read there. A box held as a plain value counts whenever
+/// it reappears: requiring the same of it turns a round trip that
+/// sigma-state shares into a Bug (it accepts the input, writes these bytes
+/// and fails to read them back at the depth limit). False when no box counts.
 fn boxes_reappear(boxes: &[parity::RetainedBox<'_>], input: &[u8], written: &[u8]) -> bool {
     let in_written_form = |bx: &parity::RetainedBox<'_>| {
         box_script_is_opaque(bx.received)
@@ -655,14 +663,49 @@ fn boxes_reappear(boxes: &[parity::RetainedBox<'_>], input: &[u8], written: &[u8
                 contains(written, form) && written_form_is_standalone(input, bx.received, form)
             })
     };
+    let reads_ahead_differently = |bx: &parity::RetainedBox<'_>| {
+        box_runs_out_alone(bx.received)
+            && occurrences(input, bx.received).any(|at| {
+                let end = at + bx.received.len();
+                !contains(written, &input[at..end + look_ahead_len(input, at, end)])
+            })
+    };
+    let rewritten_reading_ahead = |bx: &parity::RetainedBox<'_>| {
+        !contains(written, bx.received)
+            && in_written_form(bx)
+            && occurrences(input, bx.received).any(|at| script_reads_past_its_size(input, at))
+    };
     boxes
         .iter()
         .all(|bx| contains(written, bx.received) || in_written_form(bx))
         && boxes.iter().any(|bx| {
-            !bx.in_unevaluated
-                || box_runs_out_alone(bx.received)
-                || (!contains(written, bx.received) && in_written_form(bx))
+            !bx.in_unevaluated || reads_ahead_differently(bx) || rewritten_reading_ahead(bx)
         })
+}
+
+/// How many bytes after `end` the box received at `at..end` in `bytes`
+/// reads there: the fewest with which a read of the box no longer runs out
+/// of input, or all of them when it always does. A read that does not run
+/// out with some bytes after the box reads the same with more of them.
+fn look_ahead_len(bytes: &[u8], at: usize, end: usize) -> usize {
+    let runs_out = |after: usize| {
+        let mut r = VlqReader::new(&bytes[at..end + after])
+            .with_activated_script_version(CURRENT_ACTIVATED_VERSION);
+        ergo_ser::ergo_box::read_ergo_box(&mut r).is_err_and(|e| is_out_of_input(&e))
+    };
+    let (mut low, mut high) = (0, bytes.len() - end);
+    if runs_out(high) {
+        return high;
+    }
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if runs_out(mid) {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    low
 }
 
 /// Whether `needle` occurs in `haystack`; an empty needle never does.
@@ -2235,28 +2278,52 @@ mod tests {
     /// and 6.0.7 accept the input and write it back byte for byte. The
     /// mutation-2026-12-13-extension-box-lookahead seed, whose box in such
     /// an item runs out of input alone, stays exempt under the same fault.
-    #[test]
-    fn writer_fault_beside_an_unevaluated_box_that_reads_alone_is_a_bug() {
-        let one_more_output = |w: &mut VlqWriter, tx: &ergo_ser::transaction::Transaction| {
-            let mut bytes = VlqWriter::new();
-            ergo_ser::transaction::write_transaction(&mut bytes, tx)?;
-            let mut bytes = bytes.result();
-            let without_outputs = ergo_ser::transaction::Transaction {
-                output_candidates: Vec::new(),
-                ..tx.clone()
-            };
-            let mut prefix = VlqWriter::new();
-            ergo_ser::transaction::write_transaction(&mut prefix, &without_outputs)?;
-            // Token-free, under 127 outputs: the count is the prefix's last byte.
-            bytes[prefix.result().len() - 1] += 1;
-            w.put_bytes(&bytes);
-            Ok(())
+    /// A transaction writer fault: one output more than written.
+    fn one_more_output(
+        w: &mut VlqWriter,
+        tx: &ergo_ser::transaction::Transaction,
+    ) -> Result<(), WriteError> {
+        let mut bytes = VlqWriter::new();
+        ergo_ser::transaction::write_transaction(&mut bytes, tx)?;
+        let mut bytes = bytes.result();
+        let without_outputs = ergo_ser::transaction::Transaction {
+            output_candidates: Vec::new(),
+            ..tx.clone()
         };
-        let input = hex::decode(format!(
-            "01{}0001018601c263{BOX_READS_ALONE}000001c0843d0008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000",
+        let mut prefix = VlqWriter::new();
+        ergo_ser::transaction::write_transaction(&mut prefix, &without_outputs)?;
+        // Token-free, under 127 outputs: the count is the prefix's last byte.
+        bytes[prefix.result().len() - 1] += 1;
+        w.put_bytes(&bytes);
+        Ok(())
+    }
+
+    /// A transaction writer fault: the last byte left out.
+    fn last_byte_dropped(
+        w: &mut VlqWriter,
+        tx: &ergo_ser::transaction::Transaction,
+    ) -> Result<(), WriteError> {
+        let mut bytes = VlqWriter::new();
+        ergo_ser::transaction::write_transaction(&mut bytes, tx)?;
+        let bytes = bytes.result();
+        w.put_bytes(&bytes[..bytes.len() - 1]);
+        Ok(())
+    }
+
+    /// A transaction with one input whose extension value 1 is
+    /// `(ExtractScriptBytes(box),)`, a tuple item kept as an expression over
+    /// the box constant `box_hex`, and one output.
+    fn tx_with_extension_box_item(box_hex: &str) -> Vec<u8> {
+        hex::decode(format!(
+            "01{}0001018601c263{box_hex}000001c0843d0008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000",
             "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
         ))
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn writer_fault_beside_an_unevaluated_box_that_reads_alone_is_a_bug() {
+        let input = tx_with_extension_box_item(BOX_READS_ALONE);
         assert_eq!(
             (registry(Some("transaction"))[0].run)(&input),
             Outcome::Accepted
@@ -2282,6 +2349,44 @@ mod tests {
             ),
             Outcome::WriteRejected
         );
+    }
+
+    /// Writer faults beside a box in a tuple item kept as an expression stay
+    /// Bugs when the box cannot explain them. sigma-state 6.0.6 and 6.0.7
+    /// accept both transactions; the node's clean round trip is accepted.
+    /// - The box's script, a `Coll[Byte]` of 38 bytes, reads one byte past
+    ///   the box (the data-input count), and the box runs out of input alone.
+    ///   That byte follows the box unchanged in the written bytes.
+    /// - The box's script ends at its declared size and fails rule 1001, so
+    ///   it is kept unparsed without reading past the box; its creation
+    ///   height `80 00` is written as `00`, so it reappears only in that
+    ///   written form.
+    #[test]
+    fn writer_faults_beside_expression_item_boxes_that_cannot_explain_them_are_bugs() {
+        let pad = "00".repeat(32);
+        for box_hex in [
+            format!("0108030e2600000000{pad}00"),
+            format!("0108020e0080000000{pad}00"),
+        ] {
+            let input = tx_with_extension_box_item(&box_hex);
+            assert_eq!(
+                (registry(Some("transaction"))[0].run)(&input),
+                Outcome::Accepted,
+                "{box_hex}"
+            );
+            let read =
+                ergo_ser::transaction::read_transaction(&mut activated_reader(&input)).unwrap();
+            assert!(read.retained_boxes().iter().all(|bx| bx.in_unevaluated));
+            for fault in [one_more_output, last_byte_dropped] {
+                let outcome = rw_check(
+                    &input,
+                    ergo_ser::transaction::read_transaction,
+                    fault,
+                    tx_has_unparsed,
+                );
+                assert!(matches!(outcome, Outcome::Bug(_)), "{box_hex}: {outcome:?}");
+            }
+        }
     }
 
     #[test]
