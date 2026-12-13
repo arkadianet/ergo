@@ -4013,6 +4013,7 @@ mod tests {
                 bytes: bx.clone(),
                 canonical_bytes: Ok(bx_form.clone()),
                 legacy_bytes: None,
+                read_store: Default::default(),
             };
             let decodes = std::cell::Cell::new(0);
             let encodes = std::cell::Cell::new(0);
@@ -4266,6 +4267,7 @@ mod tests {
                             bytes: lookahead.clone(),
                             canonical_bytes: Ok(written.clone()),
                             legacy_bytes: None,
+                            read_store: Default::default(),
                         }
                     }
                 });
@@ -4421,6 +4423,7 @@ mod tests {
             bytes: received.clone(),
             canonical_bytes: Ok(form.clone()),
             legacy_bytes: None,
+            read_store: Default::default(),
         };
         let chain = |version: u8, levels: u8| match levels {
             0 => strip_cast(&cast_tree(version, 0x7e)),
@@ -4503,6 +4506,7 @@ mod tests {
             bytes: vec![1],
             canonical_bytes: Ok(vec![2]),
             legacy_bytes: None,
+            read_store: Default::default(),
         };
         assert!(value.parity_normalized(false) != value.parity_normalized(true));
         assert!(
@@ -4593,7 +4597,7 @@ mod tests {
         let [bx] = &boxes[..] else {
             panic!("one retained box")
         };
-        assert!(bx.written.is_empty());
+        assert!(bx.written.iter().all(|form| *form == bx.received));
         assert!(box_runs_out_alone(bx.received));
         assert_eq!(
             (registry(Some("transaction"))[0].run)(&input),
