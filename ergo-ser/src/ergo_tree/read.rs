@@ -220,11 +220,13 @@ pub(super) fn read_ergo_tree_tracking_template(
             r.add_degraded_trees(inner.degraded_trees());
             // The body shares Scala's reader. A parse that fails leaves the
             // constant store installed at the throw there (see `parse_body`),
-            // or the one `r` holds when it fails before installing its own;
-            // one that succeeds restores the store `r` holds.
-            if parsed.is_err() {
-                r.replace_constant_store(inner.replace_constant_store(None));
-            }
+            // or the one `r` holds when it fails before installing its own.
+            // One that succeeds puts back the store current after its
+            // segregated constants were read (`previousConstantStore` is taken
+            // after `deserializeConstants`): the one `r` holds, or one a box
+            // script among those constants left when it was kept unparsed.
+            // The wrap paths below replace it with the store Scala keeps there.
+            r.replace_constant_store(inner.replace_constant_store(None));
             (
                 parsed,
                 inner.take_unresolved_method_checkpoint(),

@@ -63,6 +63,14 @@ the box constant take their type and index bound from that store.
   left. Placeholders read after it take their bound and type from that store;
   in a version 0 script an `Int` placeholder compared with a `Long` gets an
   `Upcast`, which changes the written transaction and its id.
+- `*_sized_script_constants_left_store`, `*_sizeless_script_constants_left_store`:
+  a script that parses puts back the store that was current after its
+  segregated constants were read (`previousConstantStore` is taken after
+  `deserializeConstants`). When a box script among those constants was kept
+  unparsed, that is the store it left, so it outlives the script and types
+  and bounds the placeholders read after it: in the registers of the same
+  box candidate or output, or in a box register later in the enclosing
+  script. Sized and sizeless scripts behave alike.
 - `fuzz_*`: the fuzz inputs that found the divergence. `fuzz_rt303b` is
   rejected by the builder's SameType check on `EQ(box, ValDef(...))`, whose
   function type needs a binding made before the box. The node test skips this
