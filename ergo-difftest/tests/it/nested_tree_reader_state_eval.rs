@@ -46,5 +46,5 @@ fn nested_tree_reader_state_eval_matches_jvm_results() {
         }
         checked += 1;
     }
-    assert_eq!(checked, 49);
+    assert_eq!(checked, 69);
 }

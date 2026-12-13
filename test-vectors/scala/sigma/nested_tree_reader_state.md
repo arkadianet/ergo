@@ -117,6 +117,41 @@ constant.
 - `*_coll_tuple_*`: the same inside a `Coll[(Box, T)]`; a collection item's
   type must equal the declared item type.
 
+## Register items kept as expressions
+
+Every item of such a `Tuple` or `ConcreteCollection` that is not an evaluated
+value keeps the type its node was built with, and rule 1019 judges the value
+by those types. That includes a type that keeps a type variable: `Option.map`,
+`Option.filter` or `Coll.get` on a receiver of another type is built with the
+type `Option[R]`.
+
+Prefixes: `item_type_cand_` a box candidate, `item_type_*_txout` and
+`item_type_*_txext` an output register and a context-extension value,
+`item_type_tree_v0u_`/`v0s_`/`v3u_`/`v3s_` a box constant in a version 0 or
+3 script without (`u`) or with (`s`) a size bit, `item_type_cc_` an `0x83`
+collection item.
+
+- `optmap`, `optfilter`, `gsome`, `gnone`, `getreg`, `getvar`, `ctxheaders`,
+  `tounsigned`, `collget`, `apply_opt`, `if_opt_then`, `valuse_opt`: an item
+  of type `Option`, `Header` or `UnsignedBigInt`, rejected by a validation
+  rule. With a size bit the script is kept unparsed instead, and spending it
+  fails (`item_type_reduce_*`).
+- `*_on_int`, `*_on_any`: the same calls on a receiver that is not an
+  `Option` or collection; rejected for the `Option[R]` type.
+- `apply_int`, `valuse_of_earlier_item`: a function application, and a use
+  of a binding from an earlier item of the same value; accepted.
+- `*_ctrl`, `optget`, `optgetorelse*`, `byindex_tuple`, `if_int_then_opt_else`:
+  controls of a type without those types; accepted.
+
+## Box values of one script share its constants
+
+`shared_store_*`: several box constants in one script body that keep the
+script's constants for their registers, with placeholders between them; a box
+whose script is kept unparsed and leaves another store between them
+(`a2`, `a2b`, `a9`); `Coll[Box]` and `(Box, Box)` constants; boxes nested in
+registers of boxes; and inner scripts, sized or not, with box constants of
+their own. Each row is read (`ergo_tree`) and reduced (`reduce`).
+
 ## Box index of 32768 or more
 
 `ErgoBox.sigmaSerializer.parse` reads the index with `getUShort` and keeps it
@@ -157,3 +192,5 @@ box candidate read from the wire), as `P:<reduced proposition>|<cost>`.
   value at evaluation; both sides fail there (sigma-state on the
   `ConstantPlaceholder` item, which is not an evaluated value), so the item
   type matters only to parsing.
+- `item_type_reduce_*`, `shared_store_*`: reductions of the register item
+  rows and the shared-store rows above, with the JVM's result and cost.
