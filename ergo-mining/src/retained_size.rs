@@ -1,5 +1,6 @@
 //! Parsed allocation charges in addition to retained wire bytes and their margin.
 
+use std::collections::HashSet;
 use std::mem::size_of;
 
 use ergo_ser::ergo_box::ErgoBoxCandidate;
@@ -24,12 +25,19 @@ fn sigma_size(value: &SigmaBoolean) -> usize {
     }
 }
 
-fn value_size(value: &SigmaValue) -> usize {
+/// Constant stores already counted for this candidate: boxes share them.
+type Seen = HashSet<usize>;
+
+fn values_size(values: &[SigmaValue], seen: &mut Seen) -> usize {
+    values.iter().map(|value| value_size(value, seen)).sum()
+}
+
+fn value_size(value: &SigmaValue, seen: &mut Seen) -> usize {
     match value {
         SigmaValue::Coll(CollValue::Values(items))
         | SigmaValue::Tuple(items)
         | SigmaValue::ConcreteCollection { items, .. } => {
-            vector_size(items).saturating_add(items.iter().map(value_size).sum::<usize>())
+            vector_size(items).saturating_add(values_size(items, seen))
         }
         SigmaValue::Coll(CollValue::BoolBits(bits)) => vector_size(bits),
         SigmaValue::Coll(CollValue::Bytes(bytes)) | SigmaValue::OpaqueBoxBytes(bytes) => {
@@ -39,18 +47,36 @@ fn value_size(value: &SigmaValue) -> usize {
             bytes,
             canonical_bytes,
             legacy_bytes,
-            ..
+            read_store,
         } => {
             let cached_size = |cached: &Result<Vec<u8>, ergo_ser::error::WriteError>| match cached {
                 Ok(bytes) => bytes.capacity(),
                 Err(ergo_ser::error::WriteError::InvalidData(message)) => message.capacity(),
             };
+            // The store a box read kept for its registers: shared by the boxes
+            // of one script, so counted once per candidate.
+            let kept = match read_store.kept_constants() {
+                Some((id, constants)) if seen.insert(id) => constants
+                    .len()
+                    .saturating_mul(size_of::<(ergo_ser::sigma_type::SigmaType, SigmaValue)>())
+                    .saturating_add(
+                        constants
+                            .iter()
+                            .map(|(_, value)| value_size(value, seen))
+                            .sum::<usize>(),
+                    ),
+                _ => 0,
+            };
             bytes
                 .capacity()
                 .saturating_add(cached_size(canonical_bytes))
                 .saturating_add(legacy_bytes.as_ref().map_or(0, cached_size))
+                .saturating_add(read_store.own_allocation())
+                .saturating_add(kept)
         }
-        SigmaValue::Opt(Some(value)) => size_of::<SigmaValue>().saturating_add(value_size(value)),
+        SigmaValue::Opt(Some(value)) => {
+            size_of::<SigmaValue>().saturating_add(value_size(value, seen))
+        }
         SigmaValue::Str(value) => value.capacity(),
         SigmaValue::BigInt(value) => (value.bits().div_ceil(8) as usize).saturating_mul(2),
         SigmaValue::SigmaProp(value) => sigma_size(value),
@@ -62,14 +88,14 @@ fn value_size(value: &SigmaValue) -> usize {
     }
 }
 
-fn box_size(box_: &ErgoBoxCandidate) -> usize {
+fn box_size(box_: &ErgoBoxCandidate, seen: &mut Seen) -> usize {
     let tree = box_.ergo_tree();
     let nodes = preorder(&tree.body)
         .map(|(_, node)| {
             // Count boxed nodes and spare vector capacity conservatively. The wire
             // margin also covers leaf data, type descriptors and allocator overhead.
             let extra = match node {
-                Expr::Const { val, .. } => value_size(val),
+                Expr::Const { val, .. } => value_size(val, seen),
                 Expr::Op(node) => match &node.payload {
                     Payload::BoolCollection { bits } => vector_size(bits),
                     _ => 0,
@@ -86,7 +112,7 @@ fn box_size(box_: &ErgoBoxCandidate) -> usize {
         .saturating_add(
             tree.constants
                 .iter()
-                .map(|(_, value)| value_size(value))
+                .map(|(_, value)| value_size(value, seen))
                 .sum::<usize>(),
         )
         .saturating_add(vector_size(&registers.registers))
@@ -94,13 +120,14 @@ fn box_size(box_: &ErgoBoxCandidate) -> usize {
             registers
                 .registers
                 .iter()
-                .map(|r| value_size(&r.value))
+                .map(|r| value_size(&r.value, seen))
                 .sum::<usize>(),
         )
         .saturating_add(nodes)
 }
 
 pub(crate) fn candidate_parsed_size(candidate: &Candidate) -> usize {
+    let seen = &mut Seen::new();
     let transactions = candidate
         .transactions
         .iter()
@@ -108,7 +135,12 @@ pub(crate) fn candidate_parsed_size(candidate: &Candidate) -> usize {
             vector_size(&tx.inputs)
                 .saturating_add(vector_size(&tx.data_inputs))
                 .saturating_add(vector_size(&tx.output_candidates))
-                .saturating_add(tx.output_candidates.iter().map(box_size).sum::<usize>())
+                .saturating_add(
+                    tx.output_candidates
+                        .iter()
+                        .map(|box_| box_size(box_, seen))
+                        .sum::<usize>(),
+                )
                 .saturating_add(
                     tx.inputs
                         .iter()
@@ -135,7 +167,7 @@ pub(crate) fn candidate_parsed_size(candidate: &Candidate) -> usize {
                                         .extension()
                                         .values
                                         .values()
-                                        .map(|(_, value)| value_size(value))
+                                        .map(|(_, value)| value_size(value, seen))
                                         .sum::<usize>(),
                                 )
                         })
@@ -151,7 +183,7 @@ pub(crate) fn candidate_parsed_size(candidate: &Candidate) -> usize {
             vector_size(&tx.resolved_inputs).saturating_add(
                 tx.resolved_inputs
                     .iter()
-                    .map(|box_| box_size(&box_.candidate))
+                    .map(|box_| box_size(&box_.candidate, seen))
                     .sum::<usize>(),
             )
         })
@@ -170,4 +202,53 @@ pub(crate) fn candidate_parsed_size(candidate: &Candidate) -> usize {
                 .map(|h| h.unparsed_bytes.capacity())
                 .sum::<usize>(),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ergo_primitives::reader::VlqReader;
+    use ergo_primitives::writer::VlqWriter;
+
+    const KEY: &str = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+
+    /// A box candidate whose segregated v0 script holds a public key and a
+    /// `Coll[Coll[Byte]]` of `pool` empty items, and binds `boxes` inline box
+    /// constants. Each box's R4 is `(placeholder 0, true)` when `kept`, so
+    /// the box keeps the script's constants for a later read, else `(true, true)`.
+    fn candidate(boxes: u32, pool: u32, kept: bool) -> ErgoBoxCandidate {
+        let mut w = VlqWriter::new();
+        w.put_u64(1_000_000);
+        w.put_bytes(&[0x10, 0x02, 0x08, 0xcd]);
+        w.put_bytes(&hex::decode(KEY).unwrap());
+        w.put_u8(0x1a);
+        w.put_u32(pool);
+        w.put_bytes(&vec![0; pool as usize]);
+        w.put_u8(0xd8);
+        w.put_u32(boxes);
+        for id in 1..=boxes {
+            w.put_u8(0xd6);
+            w.put_u32(id);
+            w.put_bytes(&[
+                0x63, 0x01, 0x00, 0xd1, 0x01, 0x01, 0x00, 0x00, 0x01, 0x86, 0x02,
+            ]);
+            w.put_bytes(if kept { &[0x73, 0x00] } else { &[0x01, 0x01] });
+            w.put_bytes(&[0x01, 0x01]);
+            w.put_bytes(&[0; 33]);
+        }
+        w.put_bytes(&[0x73, 0x00, 0x00, 0x00, 0x00]);
+        let bytes = w.result();
+        ergo_ser::ergo_box::read_ergo_box_candidate(&mut VlqReader::new(&bytes)).unwrap()
+    }
+
+    #[test]
+    fn kept_constant_store_counts_once_per_script() {
+        let size = |boxes, kept| box_size(&candidate(boxes, 2000, kept), &mut Seen::new());
+        let pool = 2000 * size_of::<SigmaValue>();
+        // The boxes keep the script's constants: counted.
+        assert!(size(1, true) >= size(1, false) + pool);
+        // Forty boxes share one store: counted once, not forty times.
+        assert!(size(40, true) >= size(40, false) + pool);
+        assert!(size(40, true) < size(40, false) + 2 * pool);
+    }
 }

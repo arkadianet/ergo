@@ -158,6 +158,26 @@ impl BoxReadStore {
     pub fn registers_hold_unevaluated(&self) -> bool {
         self.0.is_some()
     }
+
+    /// Bytes this read context allocates for itself (not counting the
+    /// constants it shares; see [`Self::kept_constants`]).
+    pub fn own_allocation(&self) -> usize {
+        self.0.as_ref().map_or(0, |_| {
+            std::mem::size_of::<Option<ergo_primitives::reader::ConstantStore>>()
+        })
+    }
+
+    /// The constants of the kept store, with an id equal for every box that
+    /// shares them, so a memory estimate can count them once.
+    pub fn kept_constants(&self) -> Option<(usize, &[(crate::sigma_type::SigmaType, SigmaValue)])> {
+        match self.store()? {
+            ergo_primitives::reader::ConstantStore::Unrestored(store) => Some((
+                store.allocation_id(),
+                crate::ergo_tree::stored_constants(self.store()),
+            )),
+            ergo_primitives::reader::ConstantStore::Own(_) => None,
+        }
+    }
 }
 
 impl PartialEq for BoxReadStore {
