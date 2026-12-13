@@ -180,7 +180,10 @@ fn read_box_script_in(
         }
     };
     let parsed = before.finish(r, &script, wrapped);
-    if let Some((_, mut bound, types)) = earlier {
+    if let Some((mark, mut bound, types)) = earlier {
+        // The mark shares the earlier types; written over below, they would
+        // be copied for it.
+        drop(mark);
         bound.extend(r.val_bindings().into_iter().flatten().copied());
         r.set_val_bindings(Some(bound));
         // The script's bindings are written over the earlier ones.
@@ -340,12 +343,28 @@ fn reader_types(r: &VlqReader) -> BoundTypes {
         .unwrap_or_default()
 }
 
-/// Write `types` over the reader's binding types.
+/// Write `types` over the reader's binding types. A reader without types of
+/// its own shares them (a later write copies them first), and the same types
+/// written over themselves leave them as they are.
 fn add_types(r: &mut VlqReader, types: Option<&BindingTypes>) {
-    if let Some(types) = types.and_then(BindingTypes::get::<BoundTypes>) {
-        let store = r.binding_types_mut::<BoundTypes>();
-        store.extend(types.iter().map(|(id, tpe)| (*id, tpe.clone())));
+    let Some((shared, added)) =
+        types.and_then(|shared| Some((shared, shared.get::<BoundTypes>()?)))
+    else {
+        return;
+    };
+    if added.is_empty() {
+        return;
     }
+    match r.binding_types() {
+        Some(own) if own == shared => return,
+        Some(own) if !own.get::<BoundTypes>().is_none_or(BoundTypes::is_empty) => {}
+        _ => {
+            r.set_binding_types(Some(shared.clone()));
+            return;
+        }
+    }
+    let store = r.binding_types_mut::<BoundTypes>();
+    store.extend(added.iter().map(|(id, tpe)| (*id, tpe.clone())));
 }
 
 /// The reader state a parse can change, taken before it.
