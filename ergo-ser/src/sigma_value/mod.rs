@@ -32,6 +32,7 @@ use bigint::{
     read_bigint_value, read_unsigned_bigint_value, write_bigint_value, write_unsigned_bigint_value,
 };
 pub use boxed::box_index_writable;
+pub(crate) use boxed::holds_unevaluated;
 use boxed::read_opaque_box;
 pub use coll::{has_runtime_type, is_zero_width};
 use coll::{read_coll, read_option, write_coll, write_option};
@@ -113,28 +114,49 @@ pub struct AvlTreeData {
     pub value_length_opt: Option<i32>,
 }
 
-/// The constant store an `SBox` value was read under, kept only when its
-/// registers hold a placeholder typed by that store (a tuple or collection
-/// item of a register value).
+/// What reading an `SBox` value found in its registers, kept only when a
+/// register holds an item that is not an evaluated value: a tuple or
+/// collection item kept as an expression (a placeholder, a cast, ...),
+/// directly or in a box value nested in a register.
 ///
-/// sigma-state keeps the parsed box, so such a register is never read again.
-/// The evaluator rebuilds a box from its bytes, and a reader without this
-/// store would not type the placeholder the way the first read did. It is
-/// read context, not part of the value: two box values compare by their
-/// bytes, whatever stores they were read under.
+/// Two places depend on it:
+/// - The constant store the box was read under, when a script kept unparsed
+///   left it or the enclosing script's store was current. sigma-state keeps
+///   the parsed box, so such a register is never read again. The evaluator
+///   rebuilds a box from its bytes, and a reader without this store would
+///   not type a placeholder the way the first read did.
+/// - Printing the box (`CBox.toString`) evaluates its registers, and
+///   `Tuple.value` / `ConcreteCollection.value` throw `AssertionError` on such
+///   an item. Rule 1001 prints the root it refuses, so a script whose root
+///   holds such a box is rejected rather than kept unparsed.
+///
+/// It is read context, not part of the value: two box values compare by
+/// their bytes, whatever was found reading them.
 /// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/serialization/ConstantPlaceholderSerializer.scala#L15-L25>
+/// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/data/CBox.scala#L77-L94>
 #[derive(Clone, Debug, Default)]
-pub struct BoxReadStore(Option<ergo_primitives::reader::ConstantStore>);
+pub struct BoxReadStore(Option<Box<Option<ergo_primitives::reader::ConstantStore>>>);
 
 impl BoxReadStore {
-    /// Keep `store` for a later read of the box.
-    pub fn new(store: Option<ergo_primitives::reader::ConstantStore>) -> Self {
-        Self(store)
+    /// What a box read found: whether its registers hold an item that is not
+    /// an evaluated value and, if so, the store to keep for a later read
+    /// (`None` where a fresh reader reproduces the first read).
+    pub fn new(
+        unevaluated_registers: bool,
+        store: Option<ergo_primitives::reader::ConstantStore>,
+    ) -> Self {
+        Self(unevaluated_registers.then(|| Box::new(store)))
     }
 
     /// The store to install on a reader that reads the box again.
     pub fn store(&self) -> Option<&ergo_primitives::reader::ConstantStore> {
-        self.0.as_ref()
+        self.0.as_deref().and_then(Option::as_ref)
+    }
+
+    /// Whether a register holds an item that is not an evaluated value,
+    /// directly or in a nested box value.
+    pub fn registers_hold_unevaluated(&self) -> bool {
+        self.0.is_some()
     }
 }
 
@@ -239,8 +261,8 @@ pub enum SigmaValue {
         canonical_bytes: Result<Vec<u8>, WriteError>,
         /// Pre-v3 writer form, only when it differs from the v3 form.
         legacy_bytes: Option<Result<Vec<u8>, WriteError>>,
-        /// The constant store the registers were read under, where it typed a
-        /// placeholder in them. See [`BoxReadStore`].
+        /// Whether the registers hold an item that is not an evaluated value,
+        /// and the constant store they were read under. See [`BoxReadStore`].
         read_store: BoxReadStore,
     },
     /// Block header (`SHeader`) value — the full parsed header plus the

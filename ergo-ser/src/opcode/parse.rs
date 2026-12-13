@@ -69,6 +69,9 @@ struct ParseTypes<'a> {
     box_read: bool,
     /// A placeholder was read after a box value in this body.
     placeholder_after_box: bool,
+    /// An inline constant of this body holds a box value whose registers
+    /// hold an item that is not an evaluated value (see [`ParsedRoot`]).
+    box_with_unevaluated_register: bool,
 }
 
 /// What a tree body parse knows about its root besides the expression.
@@ -84,6 +87,15 @@ pub(crate) struct ParsedRoot {
     /// store installed), so they stay lenient there and the rule-1001 check
     /// takes [`Self::tpe`] instead.
     pub(crate) placeholder_after_box: bool,
+    /// An inline constant of the body holds a box value whose registers hold
+    /// an item that is not an evaluated value (a placeholder or a cast inside
+    /// a tuple or collection, directly or in a nested box). When rule 1001
+    /// refuses the root, sigma-state prints it into the exception
+    /// (`Array[Any](root)`); printing the box evaluates its registers, which
+    /// throws `AssertionError` instead of the `ValidationException`, so the
+    /// script is rejected even when it is size-delimited.
+    /// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/org/ergoplatform/validation/ValidationRules.scala#L39-L52>
+    pub(crate) box_with_unevaluated_register: bool,
 }
 
 impl ParsedRoot {
@@ -115,6 +127,7 @@ impl Default for ParseTypes<'_> {
             raw_children: Vec::new(),
             box_read: false,
             placeholder_after_box: false,
+            box_with_unevaluated_register: false,
         }
     }
 }
@@ -146,6 +159,7 @@ pub(crate) fn parse_body_with_constants(
     let root = ParsedRoot {
         tpe: root_types.pop().flatten(),
         placeholder_after_box: types.placeholder_after_box,
+        box_with_unevaluated_register: types.box_with_unevaluated_register,
     };
     Ok((body, root))
 }
@@ -225,6 +239,9 @@ fn parse_typed_expr(
         Expr::Const { val, .. } => {
             if !types.box_read {
                 types.box_read = crate::ergo_tree::root_type::value_contains_box(val);
+            }
+            if types.box_read && !types.box_with_unevaluated_register {
+                types.box_with_unevaluated_register = crate::sigma_value::holds_unevaluated(val);
             }
             None
         }

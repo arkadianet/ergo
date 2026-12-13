@@ -71,6 +71,16 @@ the box constant take their type and index bound from that store.
   and bounds the placeholders read after it: in the registers of the same
   box candidate or output, or in a box register later in the enclosing
   script. Sized and sizeless scripts behave alike.
+- `rule1001_*`, `tx_rule1001_*`: rule 1001 prints the root it refuses into
+  the `ValidationException` (`Array[Any](root)`). Printing a box value
+  evaluates its registers (`CBox.regs`), and `Tuple.value` /
+  `ConcreteCollection.value` throw `AssertionError` on an item that is not an
+  evaluated value (a cast or a placeholder), also in a box nested in a
+  register. That error is not a `ValidationException`, so even a
+  size-delimited script is rejected instead of being kept unparsed. Controls:
+  a box whose registers hold only constants, and a root that refers to such a
+  box through a placeholder (`ConstantPlaceholder` prints only its index and
+  type), are kept unparsed.
 - `fuzz_*`: the fuzz inputs that found the divergence. `fuzz_rt303b` is
   rejected by the builder's SameType check on `EQ(box, ValDef(...))`, whose
   function type needs a binding made before the box. The node test skips this
@@ -103,6 +113,10 @@ box candidate read from the wire), as `P:<reduced proposition>|<cost>`.
   The node's test skips this row: the box's script is kept unparsed because
   its 4096-byte window runs past the end of the box, and the node's second
   read of the box from its own bytes fails there. This predates the change.
+- `body_nested_box_register_tuple_placeholder*`,
+  `body_box_tuple_nested_box_register_tuple_placeholder`: the placeholder is in
+  a box nested in a register of the box constant; the node keeps the store
+  with the outer box too, so its second read types the nested box the same way.
 - `deserialized_*_index_*`: `Global.deserializeTo[Box]` of a box whose index
   is 32767, 32768 or 65535. `id`, `bytes`, `bytesWithoutRef`, `creationInfo`,
   `R3` and `==` read the retained bytes or the negative `Short` and evaluate;

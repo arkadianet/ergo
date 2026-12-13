@@ -374,22 +374,21 @@ fn read_opaque_box_inner(r: &mut VlqReader) -> Result<SigmaValue, ReadError> {
     let canonical_bytes = encode(3);
     let legacy = encode(1);
     let legacy_bytes = (legacy != canonical_bytes).then_some(legacy);
-    // A placeholder in a register took its type from a store left by a
-    // script kept unparsed or named by the enclosing script; keep it.
+    // An item kept as an expression in a register (directly or in a nested
+    // box value) makes printing the box throw, and a placeholder among them
+    // took its type from a store left by a script kept unparsed or named by
+    // the enclosing script; keep that store for a later read.
+    let unevaluated = registers
+        .registers
+        .iter()
+        .any(|reg| holds_unevaluated(&reg.value));
     let read_store = match start_store {
-        Some(store @ ConstantStore::Unrestored(_))
-            if registers
-                .registers
-                .iter()
-                .any(|reg| holds_unevaluated(&reg.value)) =>
-        {
-            Some(store)
-        }
+        Some(store @ ConstantStore::Unrestored(_)) if unevaluated => Some(store),
         _ => None,
     };
     if canonical_bytes.as_ref().is_ok_and(|bytes| bytes == &raw)
         && legacy_bytes.is_none()
-        && read_store.is_none()
+        && !unevaluated
     {
         Ok(SigmaValue::OpaqueBoxBytes(raw))
     } else {
@@ -397,16 +396,21 @@ fn read_opaque_box_inner(r: &mut VlqReader) -> Result<SigmaValue, ReadError> {
             bytes: raw,
             canonical_bytes,
             legacy_bytes,
-            read_store: super::BoxReadStore::new(read_store),
+            read_store: super::BoxReadStore::new(unevaluated, read_store),
         })
     }
 }
 
-/// `true` when a register value keeps an item as an expression (a stored
-/// child the reader typed, such as a placeholder inside a tuple).
-fn holds_unevaluated(value: &SigmaValue) -> bool {
+/// `true` when a value holds an item kept as an expression (a stored child
+/// the register reader typed, such as a placeholder or a cast inside a tuple),
+/// directly or in the registers of a box value inside it. sigma-state's
+/// `Tuple.value` and `ConcreteCollection.value` throw `AssertionError` on such
+/// an item, and printing a box evaluates its registers.
+/// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/values.scala#L805-L825>
+pub(crate) fn holds_unevaluated(value: &SigmaValue) -> bool {
     match value {
         SigmaValue::Unevaluated(_) => true,
+        SigmaValue::CanonicalBoxBytes { read_store, .. } => read_store.registers_hold_unevaluated(),
         SigmaValue::Coll(crate::sigma_value::CollValue::Values(items))
         | SigmaValue::Tuple(items)
         | SigmaValue::ConcreteCollection { items, .. } => items.iter().any(holds_unevaluated),

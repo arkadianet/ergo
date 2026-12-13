@@ -337,6 +337,18 @@ pub(super) fn read_ergo_tree_tracking_template(
                     .rule_1001_type(&tree.body, &tree.constants)
                     .is_some_and(|tpe| tpe != crate::sigma_type::SigmaType::SSigmaProp)
                 {
+                    // Rule 1001 prints the root into its exception; a box in
+                    // it whose registers hold an item that is not an
+                    // evaluated value throws `AssertionError` there, which no
+                    // tree reader catches.
+                    if outcome.root.box_with_unevaluated_register && !r.is_trusted() {
+                        return Err(ReadError::HardReject(
+                            "ErgoTree root refused by rule 1001 holds a box whose register \
+                             holds an item that is not an evaluated value (AssertionError \
+                             printing the root)"
+                                .into(),
+                        ));
+                    }
                     // Rule 1001 throws before the previous store is put back.
                     let store = match outcome.store_at_end {
                         Some(ConstantStore::Own(len)) => {
