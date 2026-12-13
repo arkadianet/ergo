@@ -351,11 +351,24 @@ fn box_candidate_bytes_versioned(b: &EvalBox, version: u8) -> Result<Vec<u8>, Ev
 /// deliberately independent of [`EvalBox::raw_bytes`], which is the *retained*
 /// wire slice for data-deserialized boxes (Scala `ErgoBox.bytes`) and may carry
 /// a non-canonical register encoding that must not leak into serialization.
+///
+/// An index of 32768 or more fails, as `putUShort` fails on the negative
+/// `Short` sigma-state keeps for it ([`ergo_ser::sigma_value::box_index_writable`]).
+/// Such a box can reach a script only as a value read from bytes
+/// (`Global.deserializeTo[Box]`, a box constant); its `bytes`, `id` and
+/// `creationInfo` come from the retained slice and the raw index and still
+/// evaluate.
 pub(in crate::evaluator) fn box_canonical_bytes(b: &EvalBox) -> Result<Vec<u8>, EvalError> {
+    let index = ergo_ser::sigma_value::box_index_writable(b.output_index).map_err(|e| {
+        EvalError::TypeError {
+            expected: "box index in unsigned short range",
+            got: e.to_string(),
+        }
+    })?;
     let mut w = ergo_primitives::writer::VlqWriter::new();
     w.put_bytes(&box_candidate_bytes_canonical(b)?);
     w.put_bytes(&b.transaction_id);
-    w.put_u16(b.output_index);
+    w.put_u16(index);
     Ok(w.result())
 }
 

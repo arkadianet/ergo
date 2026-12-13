@@ -1,8 +1,8 @@
-use ergo_primitives::reader::{ReadError, VlqReader};
+use ergo_primitives::reader::{ConstantStore, ReadError, VlqReader};
 use ergo_primitives::writer::VlqWriter;
 
 use crate::error::WriteError;
-use crate::opcode::{parse_expr, write_expr_versioned, Expr, IrNode, Payload};
+use crate::opcode::{write_expr_versioned, Expr, IrNode, Payload};
 use crate::sigma_type::SigmaType;
 use crate::sigma_value::{write_constant_versioned, CollValue, SigmaValue};
 
@@ -207,8 +207,32 @@ pub(crate) fn read_register_value(r: &mut VlqReader) -> Result<(SigmaType, Sigma
             .ergo_tree_version()
             .or(r.activated_script_version())
             .unwrap_or(1);
-        let expr = parse_expr(r, 0, version)?;
-        expr_to_register_value(&expr)
+        // Outside any tree, sigma-state's reader holds an empty constant store
+        // (`SigmaSerializer.startReader`, `ErgoTransactionSerializer.parse`),
+        // so a placeholder there throws ArrayIndexOutOfBoundsException. Model
+        // it as a store of no constants for this value only; a store a script
+        // kept unparsed inside the value leaves stays for the rest of the parse.
+        // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/serialization/SigmaSerializer.scala#L22-L34
+        let outside_tree = r.constant_store().is_none();
+        if outside_tree {
+            r.replace_constant_store(Some(ConstantStore::Own(0)));
+        }
+        let parsed = crate::opcode::parse_value_expr(r, version);
+        if outside_tree && r.constant_store() == Some(&ConstantStore::Own(0)) {
+            r.replace_constant_store(None);
+        }
+        let (expr, value_types) = parsed?;
+        // A placeholder inside the value takes its type from the constant
+        // store current where it is read (`ConstantPlaceholderSerializer.parse`):
+        // the enclosing script's, or one a script kept unparsed earlier in the
+        // value left behind. The parser types it there; the store left at the
+        // end serves only an item the parser could not type precisely.
+        let store = r.constant_store().cloned();
+        expr_to_register_value(
+            &expr,
+            &value_types,
+            crate::ergo_tree::stored_constants(store.as_ref()),
+        )
     }
 }
 
@@ -241,7 +265,15 @@ pub fn split_register_bytes(register_bytes: &[u8]) -> Result<Vec<Vec<u8>>, ReadE
 ///
 /// The outer node must be an EvaluatedValue. Tuple and collection children
 /// retain their expressions; the reader does not force the node's lazy `.value`.
-fn expr_to_register_value(expr: &Expr) -> Result<(SigmaType, SigmaValue), ReadError> {
+///
+/// `parsed` holds the types the parser gave the value and its items
+/// ([`crate::opcode::ValueTypes`]); `constants` is the store left at the end
+/// of the value, used only for an item the parser could not type precisely.
+fn expr_to_register_value(
+    expr: &Expr,
+    parsed: &crate::opcode::ValueTypes,
+    constants: &[(SigmaType, SigmaValue)],
+) -> Result<(SigmaType, SigmaValue), ReadError> {
     match expr {
         Expr::Const { tpe, val } => Ok((tpe.clone(), val.clone())),
         // `Tuple` (0x86 CreateTuple). Type = STuple of the item types
@@ -262,8 +294,9 @@ fn expr_to_register_value(expr: &Expr) -> Result<(SigmaType, SigmaValue), ReadEr
         }) => {
             let mut types = Vec::with_capacity(items.len());
             let mut values = Vec::with_capacity(items.len());
-            for item in items {
-                let (t, v) = stored_child_value(item)?;
+            for (i, item) in items.iter().enumerate() {
+                let (t, v) =
+                    stored_child_value(item, item_types(parsed, items.len(), i), constants)?;
                 types.push(t);
                 values.push(v);
             }
@@ -281,8 +314,9 @@ fn expr_to_register_value(expr: &Expr) -> Result<(SigmaType, SigmaValue), ReadEr
             // `SigmaValue::Coll`) so the `0x83` wire form re-serializes
             // unchanged — the box id hashes these bytes.
             let mut values = Vec::with_capacity(items.len());
-            for item in items {
-                let (_, v) = stored_child_value(item)?;
+            for (i, item) in items.iter().enumerate() {
+                let (_, v) =
+                    stored_child_value(item, item_types(parsed, items.len(), i), constants)?;
                 values.push(v);
             }
             Ok((
@@ -439,13 +473,45 @@ fn register_value_to_expr(tpe: &SigmaType, val: &SigmaValue) -> Result<Expr, Wri
 /// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/values.scala#L805-L900>
 /// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/org/ergoplatform/ErgoBoxCandidate.scala#L229-L233>
 /// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/interpreter/ContextExtension.scala#L61-L63>
-fn stored_child_value(expr: &Expr) -> Result<(SigmaType, SigmaValue), ReadError> {
-    if let Ok(value) = expr_to_register_value(expr) {
+///
+/// A child's type is the one the parser gave it where precise, as sigma-state
+/// keeps each node's `tpe` from its parse; otherwise it is inferred again
+/// against `constants`.
+fn stored_child_value(
+    expr: &Expr,
+    parsed: &crate::opcode::ValueTypes,
+    constants: &[(SigmaType, SigmaValue)],
+) -> Result<(SigmaType, SigmaValue), ReadError> {
+    if let Ok(value) = expr_to_register_value(expr, parsed, constants) {
         return Ok(value);
     }
-    let tpe = crate::ergo_tree::determinable_root_type_of(expr, &[])
-        .ok_or_else(|| ReadError::InvalidData("cannot determine stored child type".into()))?;
+    let tpe = match (&parsed.tpe, &parsed.generic) {
+        (Some(tpe), _) => tpe.clone(),
+        // sigma-state's `CheckV6Type` reads the node's own type, type
+        // variables and all, so an `Option[R]` item fails rule 1019.
+        (None, Some(generic)) if type_has_v6_only_type(generic) => generic.clone(),
+        (None, _) => crate::ergo_tree::determinable_root_type_of(expr, constants)
+            .ok_or_else(|| ReadError::InvalidData("cannot determine stored child type".into()))?,
+    };
     Ok((tpe, SigmaValue::Unevaluated(Box::new(expr.clone()))))
+}
+
+/// The parser's types for item `i` of a node with `len` items: empty (no
+/// precise type) when the parse recorded none for it.
+fn item_types(
+    parsed: &crate::opcode::ValueTypes,
+    len: usize,
+    i: usize,
+) -> &crate::opcode::ValueTypes {
+    static NONE: crate::opcode::ValueTypes = crate::opcode::ValueTypes {
+        tpe: None,
+        generic: None,
+        items: Vec::new(),
+    };
+    match parsed.items.get(i) {
+        Some(item) if parsed.items.len() == len => item,
+        _ => &NONE,
+    }
 }
 
 #[cfg(test)]

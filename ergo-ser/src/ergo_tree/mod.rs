@@ -64,6 +64,24 @@ const CONSTANTS_VEC_SOFT_CAP: usize = 4096;
 /// byte count. So the body is structure-delimited up to this cap.
 const MAX_PROPOSITION_BYTES: usize = 4096;
 
+/// The segregated constants of a tree kept unparsed, as the parser leaves
+/// them on the reader ([`ergo_primitives::reader::UnrestoredConstantStore`]).
+pub(crate) type StoredConstants = Vec<(SigmaType, SigmaValue)>;
+
+/// The constants a reader's store holds where the parser can name them: a
+/// store a script left behind, or one the parser named while reading a box
+/// value inside a script body. Empty for no store or an unnamed own store.
+pub(crate) fn stored_constants(
+    store: Option<&ergo_primitives::reader::ConstantStore>,
+) -> &[(SigmaType, SigmaValue)] {
+    match store {
+        Some(ergo_primitives::reader::ConstantStore::Unrestored(store)) => {
+            store.get::<StoredConstants>().map_or(&[], Vec::as_slice)
+        }
+        _ => &[],
+    }
+}
+
 /// Parsed ErgoTree: header byte + optional constants table + parsed
 /// body expression.
 ///

@@ -343,6 +343,7 @@ impl Preflight {
                 bytes,
                 canonical_bytes,
                 legacy_bytes,
+                ..
             } => {
                 self.charge(bytes.len())?;
                 for cache in std::iter::once(canonical_bytes).chain(legacy_bytes.iter()) {

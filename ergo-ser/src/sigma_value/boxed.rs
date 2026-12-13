@@ -3,7 +3,7 @@
 //! calls back into [`crate::ergo_tree`]) and capturing the box bytes
 //! opaquely for round-trip fidelity.
 
-use ergo_primitives::reader::{ReadError, VlqReader};
+use ergo_primitives::reader::{ConstantStore, ReadError, VlqReader};
 
 use super::{read_constant, SigmaValue};
 use crate::ergo_box::MAX_BOX_SIZE;
@@ -44,7 +44,7 @@ fn parse_sizeless_inner_box_script(
     //    is hard-rejected here (Scala re-raises the sizeless `ValidationException` as a
     //    `SerializerException`), NOT folded into the enclosing size-delimited tree's
     //    wrap, so it must not mark the OUTER reader's checkpoint.
-    let saved_checkpoint = r.unresolved_method_checkpoint();
+    let saved_checkpoint = r.unresolved_method_checkpoint().cloned();
     let saved_version = r.ergo_tree_version();
     r.set_ergo_tree_version(Some(version));
     let result = parse_sizeless_inner_box_script_scoped(r, version, cseg);
@@ -79,11 +79,14 @@ fn parse_sizeless_inner_box_script_scoped(
     }
     // The inner tree's placeholders index its own constants, whatever pool the
     // enclosing parse has (`deserializeErgoTree` installs a fresh store).
-    let saved_pool_len = r.constant_pool_len();
-    r.set_constant_pool_len(Some(constants.len()));
+    // A failure here rejects the enclosing parse, so the store is put back
+    // either way.
+    let saved_store = r.replace_constant_store(Some(ergo_primitives::reader::ConstantStore::Own(
+        constants.len(),
+    )));
     let body = crate::opcode::parse_body_with_constants(r, version, &constants);
-    r.set_constant_pool_len(saved_pool_len);
-    let body = body?;
+    r.replace_constant_store(saved_store);
+    let (body, root) = body?;
     // Sizeless inner tree => version 0 (the caller ran rule 1012 first), so methods
     // resolve against the v5 registry; a v6-only OR genuinely-unknown id makes Scala
     // throw a method-resolution `ValidationException`, hardened by the caller.
@@ -98,7 +101,7 @@ fn parse_sizeless_inner_box_script_scoped(
     // resolving to one) is a sizeless `ValidationException` Scala re-raises as a
     // `SerializerException` — hardened by the caller. Mirrors the box-reader
     // `check_sigma_prop_root` gate for the top-level tree.
-    if let Some(tpe) = crate::ergo_tree::root_type::rule_1001_root_type_of(&body, &constants) {
+    if let Some(tpe) = root.rule_1001_type(&body, &constants) {
         if tpe != crate::sigma_type::SigmaType::SSigmaProp {
             return Err(ReadError::InvalidData(format!(
                 "nested box script: sizeless root has type {tpe:?}, expected SigmaProp (CheckDeserializedScriptIsSigmaProp, rule 1001)"
@@ -246,6 +249,31 @@ fn skip_ergo_tree(r: &mut VlqReader) -> Result<CanonicalTreeBytes, ReadError> {
     }
 }
 
+/// The index of a box value as `ErgoBox.sigmaSerializer` writes it back.
+///
+/// The parser reads the index with `getUShort` but keeps it as a `Short`
+/// (`index.toShort`), so an index of 32768 or more becomes negative, and the
+/// writer's `putUShort` then fails its range check ("Value -32768 is out of
+/// unsigned short range"). Every write of such a box value fails, among them
+/// `bytesToSign`, which `ErgoTransaction` computes while it is parsed: a
+/// transaction that writes one (in a context extension, an output register,
+/// or a constant of a parsed output script) does not parse. A box value
+/// read from bytes that are never written again (inside a script kept
+/// unparsed) is unaffected. The evaluator applies the same rule where a script
+/// writes a box (`Global.serialize`). Checked against
+/// sigma-state 6.0.6 and 6.0.7
+/// (`test-vectors/scala/sigma/nested_tree_reader_state.tsv`).
+/// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/org/ergoplatform/ErgoBox.scala#L205-L225>
+pub fn box_index_writable(index: u16) -> Result<u16, WriteError> {
+    if index > i16::MAX as u16 {
+        return Err(WriteError::InvalidData(format!(
+            "Value {} is out of unsigned short range",
+            index as i16
+        )));
+    }
+    Ok(index)
+}
+
 /// Read an inline SBox constant by structurally advancing through the box
 /// fields, then capturing the raw bytes as opaque data for roundtrip fidelity.
 ///
@@ -275,6 +303,9 @@ pub(super) fn read_opaque_box(r: &mut VlqReader, depth: usize) -> Result<SigmaVa
 
 fn read_opaque_box_inner(r: &mut VlqReader) -> Result<SigmaValue, ReadError> {
     let start = r.position();
+    // The store current where the box starts: a later read of the box from
+    // its bytes alone reproduces the registers' types only under it.
+    let start_store = r.constant_store().cloned();
 
     let previous_limit = r.position_limit();
     r.set_position_limit(Some(start + MAX_BOX_SIZE));
@@ -337,20 +368,54 @@ fn read_opaque_box_inner(r: &mut VlqReader) -> Result<SigmaValue, ReadError> {
         }
         crate::register::write_registers_versioned(&mut writer, &registers, version)?;
         writer.put_bytes(&transaction_id);
-        writer.put_u16(index);
+        writer.put_u16(box_index_writable(index)?);
         Ok::<_, crate::error::WriteError>(writer.result())
     };
     let canonical_bytes = encode(3);
     let legacy = encode(1);
     let legacy_bytes = (legacy != canonical_bytes).then_some(legacy);
-    if canonical_bytes.as_ref().is_ok_and(|bytes| bytes == &raw) && legacy_bytes.is_none() {
+    // An item kept as an expression in a register (directly or in a nested
+    // box value) makes printing the box throw, and a placeholder among them
+    // took its type from a store left by a script kept unparsed or named by
+    // the enclosing script; keep that store for a later read.
+    let unevaluated = registers
+        .registers
+        .iter()
+        .any(|reg| holds_unevaluated(&reg.value));
+    let read_store = match start_store {
+        Some(store @ ConstantStore::Unrestored(_)) if unevaluated => Some(store),
+        _ => None,
+    };
+    if canonical_bytes.as_ref().is_ok_and(|bytes| bytes == &raw)
+        && legacy_bytes.is_none()
+        && !unevaluated
+    {
         Ok(SigmaValue::OpaqueBoxBytes(raw))
     } else {
         Ok(SigmaValue::CanonicalBoxBytes {
             bytes: raw,
             canonical_bytes,
             legacy_bytes,
+            read_store: super::BoxReadStore::new(unevaluated, read_store),
         })
+    }
+}
+
+/// `true` when a value holds an item kept as an expression (a stored child
+/// the register reader typed, such as a placeholder or a cast inside a tuple),
+/// directly or in the registers of a box value inside it. sigma-state's
+/// `Tuple.value` and `ConcreteCollection.value` throw `AssertionError` on such
+/// an item, and printing a box evaluates its registers.
+/// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/values.scala#L805-L825>
+pub(crate) fn holds_unevaluated(value: &SigmaValue) -> bool {
+    match value {
+        SigmaValue::Unevaluated(_) => true,
+        SigmaValue::CanonicalBoxBytes { read_store, .. } => read_store.registers_hold_unevaluated(),
+        SigmaValue::Coll(crate::sigma_value::CollValue::Values(items))
+        | SigmaValue::Tuple(items)
+        | SigmaValue::ConcreteCollection { items, .. } => items.iter().any(holds_unevaluated),
+        SigmaValue::Opt(Some(inner)) => holds_unevaluated(inner),
+        _ => false,
     }
 }
 

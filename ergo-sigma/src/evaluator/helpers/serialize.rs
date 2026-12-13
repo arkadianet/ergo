@@ -637,6 +637,11 @@ pub fn sigma_to_value(tpe: &SigmaType, val: &SigmaValue) -> Result<Value, EvalEr
         ) => {
             use ergo_ser::register::RegisterId;
             let mut r = ergo_primitives::reader::VlqReader::new(bytes);
+            // A register placeholder typed by the store the box was first
+            // read under is typed the same way here.
+            if let SigmaValue::CanonicalBoxBytes { read_store, .. } = val {
+                r.replace_constant_store(read_store.store().cloned());
+            }
             // These bytes were accepted when the tree holding the constant
             // was read, under that tree's version; this second read only
             // rebuilds the box and applies no version gate of its own.
