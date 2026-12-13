@@ -253,12 +253,15 @@ pub(super) fn read_ergo_tree_tracking_template(
         let unresolved_method_wrap = unresolved_checkpoint.is_some();
         // The parse of a tree degraded below may have succeeded, and so put
         // back the store Scala keeps: the one installed where Scala threw.
-        // Name its own constants if that is this tree's own store.
+        // Name its own constants when the method was passed in its body; one
+        // passed in its segregated constants kept the store current there.
         let unrestored_store =
             |store: Option<ConstantStore>,
              parsed: &mut Result<(ErgoTree, usize, BodyOutcome), ReadError>| {
                 match (store, parsed) {
-                    (Some(ConstantStore::Own(len)), Ok((tree, _, _))) => {
+                    (Some(ConstantStore::Own(len)), Ok((tree, _, outcome)))
+                        if outcome.checkpoint_in_body =>
+                    {
                         Some(store_constants(len, std::mem::take(&mut tree.constants)))
                     }
                     (store, _) => store,
@@ -592,6 +595,11 @@ struct BodyOutcome {
     /// The constant store when the root was read, before the previous one
     /// was put back: what Scala keeps if rule 1001 then throws.
     store_at_end: Option<ConstantStore>,
+    /// The reader's first unresolved method was passed in this body, so the
+    /// store kept with it is this tree's own (or one a script in the body
+    /// left). One passed earlier, such as in a box register among this
+    /// tree's segregated constants, kept the store current there.
+    checkpoint_in_body: bool,
 }
 
 /// Name a tree's own constants as the store its failed parse leaves.
@@ -607,7 +615,8 @@ fn store_constants(len: usize, constants: super::StoredConstants) -> ConstantSto
 /// `deserializeErgoTree`, the tree's constant store is installed after its
 /// constants are read and the previous store put back only when the body
 /// parses; a failure leaves the store installed at the throw on `r` (and in
-/// the unresolved-method checkpoint), naming this tree's constants.
+/// an unresolved-method checkpoint set in the body), naming this tree's
+/// constants.
 fn parse_body(
     r: &mut VlqReader,
     header: u8,
@@ -639,6 +648,9 @@ fn parse_body(
     };
 
     let template_start = r.position();
+    // A method passed before this point threw before the tree installed its
+    // store, so the store kept with it is not this tree's.
+    let checkpoint_before_body = r.unresolved_method_checkpoint().is_some();
     let saved_store = r.replace_constant_store(Some(ConstantStore::Own(constants.len())));
     // Scala saves and clears `wasDeserialize` here and puts it back only when
     // the body parses: a failure leaves the flag as the body left it.
@@ -661,15 +673,18 @@ fn parse_body(
             };
             let store = name_own(r.replace_constant_store(None));
             r.replace_constant_store(store);
-            if let Some(mut checkpoint) = r.take_unresolved_method_checkpoint() {
-                checkpoint.constant_store = name_own(checkpoint.constant_store.take());
-                r.restore_unresolved_method_checkpoint(Some(checkpoint));
+            if !checkpoint_before_body {
+                if let Some(mut checkpoint) = r.take_unresolved_method_checkpoint() {
+                    checkpoint.constant_store = name_own(checkpoint.constant_store.take());
+                    r.restore_unresolved_method_checkpoint(Some(checkpoint));
+                }
             }
             return Err(error);
         }
     };
     let store_at_end = r.replace_constant_store(saved_store);
     let has_deserialize = r.replace_was_deserialize(saved_deserialize);
+    let checkpoint_in_body = !checkpoint_before_body && r.unresolved_method_checkpoint().is_some();
 
     Ok((
         ErgoTree {
@@ -682,7 +697,11 @@ fn parse_body(
             body,
         },
         template_start,
-        BodyOutcome { root, store_at_end },
+        BodyOutcome {
+            root,
+            store_at_end,
+            checkpoint_in_body,
+        },
     ))
 }
 

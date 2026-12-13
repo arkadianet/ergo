@@ -80,7 +80,7 @@ fn nested_tree_reader_state_matches_jvm_verdicts() {
         }
         checked += 1;
     }
-    assert_eq!(checked, 242);
+    assert_eq!(checked, 252);
 }
 
 /// A box value whose index is 32768 or more parses; only writing it fails,

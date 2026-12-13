@@ -63,6 +63,14 @@ the box constant take their type and index bound from that store.
   left. Placeholders read after it take their bound and type from that store;
   in a version 0 script an `Int` placeholder compared with a `Long` gets an
   `Upcast`, which changes the written transaction and its id.
+- `checkpoint_in_constants_*`, `tx_checkpoint_in_constants_*`: a method that
+  does not resolve, in a tuple of a box register among a size-delimited
+  script's segregated constants, throws before the script installs its own
+  store. The script is kept unparsed and leaves the store current before it,
+  whether or not the rest of the script would parse: the enclosing script's
+  own (its root placeholder keeps the type `SigmaProp`), or at the top of a
+  transaction an empty one (a placeholder in a later register value fails).
+  Controls: the same scripts with a method that resolves.
 - `*_sized_script_constants_left_store`, `*_sizeless_script_constants_left_store`:
   a script that parses puts back the store that was current after its
   segregated constants were read (`previousConstantStore` is taken after
