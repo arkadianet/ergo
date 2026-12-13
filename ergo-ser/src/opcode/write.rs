@@ -13,12 +13,15 @@ use super::types::{opcode_pattern, ArgPattern, Body, Expr, IrNode, Payload};
 /// byte-identical to the reference. A genuine `Coll[Boolean]` operand is an
 /// `Op(0x85, ..)`, not a bool `Const`, so it never matches here.
 ///
-/// `0x85` in a Relation2 operand position is reserved for this compact form
-/// (the reader in `opcode/parse.rs` treats a leading `0x85` there as the packed
-/// pair), so a *bare* `BoolCollection` first operand is a grammar edge that
-/// valid Scala-produced trees never emit — this writer is consistent with that
-/// reader. Relation2 opcodes are `0x8F`–`0x94` (Lt/Le/Gt/Ge/Eq/Neq), `0xEC`
-/// (BinOr), `0xED` (BinAnd) and `0xF4` (BinXor) — keyed via `opcode_pattern`.
+/// The reader (`opcode/parse.rs`) takes a leading `0x85` in the first operand
+/// position as this packed pair. An operand that is itself an all-constant
+/// `Coll[Boolean]` is still written as `0x85` (see
+/// [`concrete_bool_collection`]), as `Relation2Serializer` writes each operand
+/// with `putValue`; when it is the first operand, those bytes read back as a
+/// packed pair, in sigma-state as here. Relation2 opcodes are `0x8F`–`0x94`
+/// (Lt/Le/Gt/Ge/Eq/Neq), `0xEC` (BinOr), `0xED` (BinAnd) and `0xF4` (BinXor) —
+/// keyed via `opcode_pattern`.
+/// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/serialization/trees/Relation2Serializer.scala>
 #[inline]
 pub fn relation2_bool_pair(opcode: u8, a: &Expr, b: &Expr) -> Option<(bool, bool)> {
     if !is_relation2(opcode) {
@@ -99,15 +102,6 @@ pub fn boolean_leaf(expr: &Expr) -> Option<bool> {
 #[inline]
 pub fn is_relation2(opcode: u8) -> bool {
     matches!(opcode_pattern(opcode), Some(ArgPattern::Relation2))
-}
-
-/// Whether this writer keeps `expr`, as a direct operand of a `Relation2`
-/// node, in the generic `0x83` form: an all-boolean-constant
-/// `ConcreteCollection`, which [`write_expr_versioned`] writes as `0x85`
-/// anywhere else (see [`concrete_bool_collection`]).
-#[inline]
-pub fn relation2_operand_kept_generic(expr: &Expr) -> bool {
-    matches!(expr, Expr::Op(node) if node.opcode == 0x83 && concrete_bool_collection(node).is_some())
 }
 
 /// The opcode a node is written with. Like `MethodCall.companion`, a method
@@ -336,27 +330,6 @@ fn write_expr_inner(
     Ok(())
 }
 
-/// Write a DIRECT Relation2 operand, suppressing the top-level
-/// `ConcreteCollection[Boolean]` → `0x85` compaction that [`write_expr_inner`]
-/// would otherwise apply (a leading `0x85` here is the reserved packed-pair
-/// grammar — see the `Payload::Two` Relation2 arm). Only the operand's OWN node
-/// is exempt; nested bool collections (e.g. under a `SizeOf`) recurse through
-/// [`write_expr_inner`] normally and still compact where legal.
-fn write_relation2_operand(
-    w: &mut VlqWriter,
-    expr: &Expr,
-    sink: Option<&mut ConstantSink>,
-    tree_version: u8,
-) -> Result<(), WriteError> {
-    match expr {
-        Expr::Op(node) if relation2_operand_kept_generic(expr) => {
-            w.put_u8(0x83);
-            write_payload(w, 0x83, &node.payload, sink, tree_version)
-        }
-        _ => write_expr_inner(w, expr, sink, tree_version),
-    }
-}
-
 fn write_payload(
     w: &mut VlqWriter,
     opcode: u8,
@@ -379,18 +352,6 @@ fn write_payload(
                 // reader (opcode/parse.rs) decodes this back to the two Consts.
                 w.put_u8(0x85);
                 w.put_u8(u8::from(left) | (u8::from(right) << 1));
-            } else if is_relation2(opcode) {
-                // A Relation2 operand position reserves a leading `0x85` for the
-                // packed bool-PAIR form above (`Relation2Serializer.parse` reads
-                // it as `getBits(2)`), so a top-level `ConcreteCollection[Boolean]`
-                // operand must NOT be compacted to `0x85` here — it would be
-                // misread as two loose bools. Scala never reaches this shape (it
-                // lifts/folds an all-const bool `Coll` to a `Coll` Constant before
-                // a Relation2 sees it — `Coll(true,false) == Coll(true,false)`
-                // folds to `true`); our fold doesn't lift it yet (a D-C7 residual),
-                // so we keep the self-readable generic `0x83` form here.
-                write_relation2_operand(w, a, sink.as_deref_mut(), tree_version)?;
-                write_relation2_operand(w, b, sink.as_deref_mut(), tree_version)?;
             } else {
                 write_expr_inner(w, a, sink.as_deref_mut(), tree_version)?;
                 write_expr_inner(w, b, sink.as_deref_mut(), tree_version)?;

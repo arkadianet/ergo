@@ -1022,16 +1022,6 @@ fn visit_expr_puts(
                 charge(3 + 2)?;
             } else {
                 for operand in [a, b] {
-                    if op::is_relation2(opcode) && op::relation2_operand_kept_generic(operand) {
-                        // This writer keeps such an operand in the generic
-                        // `0x83` form (`write_relation2_operand`). The call
-                        // is refused for it, as before this change.
-                        return Err(EvalError::TypeError {
-                            expected:
-                                "Relation2 operand other than an all-constant 0x83 Coll[Boolean]",
-                            got: format!("{operand:?}"),
-                        });
-                    }
                     visit_expr_puts(operand, version, charge)?;
                 }
             }

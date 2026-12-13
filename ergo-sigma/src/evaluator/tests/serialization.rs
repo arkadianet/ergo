@@ -1015,16 +1015,14 @@ fn register_child_constant_upcast_is_written_as_the_constant_before_v3() {
 }
 
 #[test]
-fn register_child_relation2_over_a_generic_bool_collection_is_refused() {
-    // An all-constant 0x83 Coll[Boolean] as a direct operand of a Relation2
-    // is refused, as before this change.
+fn register_child_relation2_over_a_bool_collection_is_written_packed() {
+    // `Relation2Serializer` writes each operand with `putValue`, so an
+    // all-constant `Coll[Boolean]` operand is the packed `0x85` collection
+    // there as anywhere else: the opcode, then 9 for each operand. The JVM
+    // rows `serialize_child_rel_cc_*` check the bytes and costs.
     let cc = || reg_child_bool_cc(vec![const_bool(true), const_bool(true)]);
     let eq = op(0x93, Payload::Two(Box::new(cc()), Box::new(cc())));
-    assert!(matches!(
-        reg_child_charges(&eq, 3),
-        Err(EvalError::TypeError { .. })
-    ));
-    // Under another node the same collection is written as 0x85.
+    assert_eq!(reg_child_cost(&eq), 1 + 9 + 9);
     let size_of = op(0xB1, Payload::One(Box::new(cc())));
     assert_eq!(reg_child_cost(&size_of), 1 + 9);
 }
