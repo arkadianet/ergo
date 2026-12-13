@@ -58,5 +58,7 @@ writer gives back (`TrueLeaf` as `0101`, an all-constant `0x83`
   alone.
 - `ereg_child`, `getvar_child`: an `Option` typed item is rejected by rule
   1019 when the box is read.
+- `apply_child`, `getreg_get_child`: a function application and the value
+  of `SELF.getReg[Int](4)` as an item, typed from the parse of the register.
 - `cand_*`: the box candidates parse as outputs; the detail is the written
   candidate.
