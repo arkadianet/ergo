@@ -164,21 +164,10 @@ where
     // nested tree is wrapped rather than parsed; that is not today's rule.
     let mut r1 = VlqReader::new(input).with_activated_script_version(CURRENT_ACTIVATED_VERSION);
     r1.enable_header_spans();
-    let v1 = match decode(&mut r1) {
+    let v1 = match read_as_node(&decode, &mut r1) {
         Ok(v) => v,
         Err(_) => return Outcome::Rejected, // rejecting malformed input is correct
     };
-    // The codec leaves the on-curve check to the caller: it records each point
-    // it reads, and the node checks them after the parse (`ergo-validation`'s
-    // tx::ge). Scala decodes every point while deserializing, so an input with
-    // a point off the curve is rejected, not a value to round-trip.
-    if r1
-        .group_elements()
-        .iter()
-        .any(|point| ergo_sigma::evaluator::validate_group_element(*point).is_err())
-    {
-        return Outcome::Rejected;
-    }
     if !parity::header_ids_match_wire(&v1, &r1) {
         return Outcome::bug(
             "header id does not have an unambiguous retained-wire hash".into(),
@@ -209,7 +198,7 @@ where
     // (`reads_back_with_generic_operands`). A fault anywhere else in the
     // writer shows in that round trip too and still reports a Bug.
     let packed_first_operand = v1.has_packed_first_relation2_operand();
-    let v2 = match decode(&mut r2) {
+    let v2 = match read_as_node(&decode, &mut r2) {
         Ok(v) => v,
         Err(_)
             if packed_first_operand
@@ -528,7 +517,7 @@ where
         let mut next_reader =
             VlqReader::new(&next_bytes).with_activated_script_version(CURRENT_ACTIVATED_VERSION);
         next_reader.enable_header_spans();
-        let next = match decode(&mut next_reader) {
+        let next = match read_as_node(&decode, &mut next_reader) {
             Ok(next) => next,
             // A later strip pass can expose the same type failure as the
             // first (see the pending-strip case above): sigma-state 6.0.2
@@ -605,6 +594,29 @@ where
         written = std::mem::replace(&mut value, next);
     }
     Outcome::Accepted
+}
+
+/// Read with `decode` as the node reads. The codec leaves the on-curve check
+/// to the caller: it records each point it reads, and the node checks them
+/// after the parse (`ergo-validation`'s tx::ge). Scala decodes every point
+/// while deserializing. So a point off the curve fails the read here, of an
+/// input (rejected, not a value to round-trip) and of bytes written (they do
+/// not read back) alike.
+fn read_as_node<T, D>(decode: &D, reader: &mut VlqReader) -> Result<T, ReadError>
+where
+    D: Fn(&mut VlqReader) -> Result<T, ReadError>,
+{
+    let value = decode(reader)?;
+    if reader
+        .group_elements()
+        .iter()
+        .any(|point| ergo_sigma::evaluator::validate_group_element(*point).is_err())
+    {
+        return Err(ReadError::InvalidData(
+            "group element is not a point on the curve".into(),
+        ));
+    }
+    Ok(value)
 }
 
 /// Whether the read of `input` that stopped at `consumed`, before its end,
@@ -1151,7 +1163,7 @@ where
         }
         let mut reader =
             VlqReader::new(&spliced).with_activated_script_version(CURRENT_ACTIVATED_VERSION);
-        let Ok(read) = decode(&mut reader) else {
+        let Ok(read) = read_as_node(decode, &mut reader) else {
             return false;
         };
         let mut writer = VlqWriter::new();
@@ -1200,7 +1212,7 @@ where
     let Some(generic) = ergo_ser::opcode::with_generic_relation2_operands(|| {
         let mut reader =
             VlqReader::new(input).with_activated_script_version(CURRENT_ACTIVATED_VERSION);
-        let read = decode(&mut reader).ok()?;
+        let read = read_as_node(decode, &mut reader).ok()?;
         let mut writer = VlqWriter::new();
         encode(&mut writer, &read).ok()?;
         Some(writer.result())
@@ -1212,7 +1224,7 @@ where
     }
     let mut reader =
         VlqReader::new(&generic).with_activated_script_version(CURRENT_ACTIVATED_VERSION);
-    let Ok(read) = decode(&mut reader) else {
+    let Ok(read) = read_as_node(decode, &mut reader) else {
         return false;
     };
     let mut rewritten = VlqWriter::new();
@@ -4540,6 +4552,42 @@ mod tests {
             &bytes,
             &other
         ));
+    }
+
+    /// The lookahead-off-curve-point row in nightly_roundtrip_2026_12_14.tsv:
+    /// the codec reads our bytes, but the point check the node runs after the
+    /// parse fails, as sigma-state's read of them does. The input's read rests
+    /// on bytes past the ones it consumes, so the failure is exempt.
+    #[test]
+    fn written_bytes_fail_the_point_check_after_a_lookahead() {
+        let input = corpus_seed("constant", "mutation-2026-12-14-lookahead-off-curve-point");
+        let mut reader = activated_reader(&input);
+        let value = read_constant_fresh(&mut reader).unwrap();
+        let consumed = reader.position();
+        assert!(consumed < input.len());
+        assert!(consumed_prefix_runs_out(
+            input.as_slice(),
+            consumed,
+            &read_constant_fresh
+        ));
+        let mut writer = VlqWriter::new();
+        write_constant_pair(&mut writer, &value).unwrap();
+        let written = writer.result();
+        let mut reader = activated_reader(&written);
+        assert!(read_constant_fresh(&mut reader).is_ok());
+        assert!(matches!(
+            read_as_node(&read_constant_fresh, &mut activated_reader(&written)),
+            Err(ReadError::InvalidData(_))
+        ));
+        assert_eq!(
+            (registry(Some("constant"))[0].run)(&input),
+            Outcome::WriteRejected
+        );
+        // Our bytes as an input are rejected, as the reference rejects them.
+        assert_eq!(
+            (registry(Some("constant"))[0].run)(&written),
+            Outcome::Rejected
+        );
     }
 
     /// The two mutation-*-box-field-lookahead-strip rows: the spliced bytes
