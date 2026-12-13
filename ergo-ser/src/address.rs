@@ -488,6 +488,7 @@ pub fn build_p2pk_tree_bytes(pubkey: &[u8; 33]) -> Result<Vec<u8>, AddressDecode
         constant_segregation: false,
         reserved_header_bits: 0,
         has_deserialize: Default::default(),
+        read_types: Default::default(),
         constants: Vec::new(),
         body: Expr::Const {
             tpe: SigmaType::SSigmaProp,
@@ -552,6 +553,7 @@ mod tests {
             constant_segregation: false,
             reserved_header_bits: 0,
             has_deserialize: Default::default(),
+            read_types: Default::default(),
             constants: Vec::new(),
             body: Expr::Const {
                 tpe: SigmaType::SSigmaProp,
@@ -610,6 +612,7 @@ mod tests {
             constant_segregation: true,
             reserved_header_bits: 0,
             has_deserialize: Default::default(),
+            read_types: Default::default(),
             constants: vec![(
                 SigmaType::SSigmaProp,
                 SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(GroupElement::from_bytes(
@@ -715,6 +718,7 @@ mod tests {
             constant_segregation: true,
             reserved_header_bits: 0,
             has_deserialize: Default::default(),
+            read_types: Default::default(),
             constants: vec![(
                 SigmaType::SSigmaProp,
                 SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(GroupElement::from_bytes(

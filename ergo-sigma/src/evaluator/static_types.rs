@@ -37,6 +37,9 @@ struct Table {
     bodies: HashMap<usize, Rc<Expr>>,
     /// Addresses of substituted runtime-deserialized expressions.
     fresh_roots: HashSet<usize>,
+    /// Node key -> the type the read gave the node, where the typer cannot
+    /// derive it ([`ergo_ser::ergo_tree::ReadTypes`]).
+    read_types: HashMap<usize, SigmaType>,
     /// Nesting count of open scopes.
     depth: usize,
 }
@@ -63,8 +66,8 @@ pub(crate) fn take_fresh_root(expr: &Expr) -> bool {
     })
 }
 
-/// Move the fresh-root records of `original`'s descendants to the
-/// same nodes of its structural `copy` (the roots themselves are the
+/// Move the fresh-root records and read types of `original`'s descendants
+/// to the same nodes of its structural `copy` (the roots themselves are the
 /// caller's: a copy is usually moved into place afterwards).
 pub(crate) fn copy_fresh_roots(original: &Expr, copy: &Expr) {
     TABLE.with(|t| {
@@ -76,9 +79,107 @@ pub(crate) fn copy_fresh_roots(original: &Expr, copy: &Expr) {
                 if table.fresh_roots.remove(&addr(o)) {
                     table.fresh_roots.insert(addr(c));
                 }
+                if let Some(tpe) = table.read_types.remove(&ergo_ser::ergo_tree::node_key(o)) {
+                    table
+                        .read_types
+                        .insert(ergo_ser::ergo_tree::node_key(c), tpe);
+                }
             }
         }
     });
+}
+
+/// Record the types the read gave nodes of `body` ([`ReadTypes`]), for
+/// [`annotate`]. `body` must stay alive and unmoved while they are used.
+///
+/// [`ReadTypes`]: ergo_ser::ergo_tree::ReadTypes
+pub(crate) fn note_read_types(body: &Expr, read: &ergo_ser::ergo_tree::ReadTypes) {
+    let read = read.get();
+    if read.is_empty() {
+        return;
+    }
+    TABLE.with(|t| {
+        if let Some(table) = t.borrow_mut().as_mut() {
+            let mut read = read.iter().peekable();
+            for (id, node) in ergo_ser::opcode::preorder(body) {
+                let Some((_, tpe)) = read.next_if(|(read_id, _)| *read_id == id) else {
+                    continue;
+                };
+                table
+                    .read_types
+                    .insert(ergo_ser::ergo_tree::node_key(node), tpe.clone());
+                if read.peek().is_none() {
+                    break;
+                }
+            }
+        }
+    });
+}
+
+/// Give the nodes of `copy` the read types of the same nodes of `original`,
+/// where both are the same kind of node: a placeholder replaced by its
+/// constant is typed by the constant, as in sigma-state's substitution.
+pub(crate) fn copy_read_types(original: &Expr, copy: &Expr) {
+    TABLE.with(|t| {
+        if let Some(table) = t.borrow_mut().as_mut() {
+            if table.read_types.is_empty() {
+                return;
+            }
+            for ((_, o), (_, c)) in
+                ergo_ser::opcode::preorder(original).zip(ergo_ser::opcode::preorder(copy))
+            {
+                if ergo_ser::opcode::node_opcode(o) != ergo_ser::opcode::node_opcode(c) {
+                    continue;
+                }
+                if let Some(tpe) = table.read_types.get(&ergo_ser::ergo_tree::node_key(o)) {
+                    let tpe = tpe.clone();
+                    table
+                        .read_types
+                        .insert(ergo_ser::ergo_tree::node_key(c), tpe);
+                }
+            }
+        }
+    });
+}
+
+/// Remove the read types recorded for `expr` and its descendants, before it
+/// is dropped: a node allocated later at the same address is another node.
+pub(crate) fn forget_read_types(expr: &Expr) {
+    TABLE.with(|t| {
+        if let Some(table) = t.borrow_mut().as_mut() {
+            if table.read_types.is_empty() {
+                return;
+            }
+            for (_, e) in ergo_ser::opcode::preorder(expr) {
+                table.read_types.remove(&ergo_ser::ergo_tree::node_key(e));
+            }
+        }
+    });
+}
+
+/// Remove and return the read type recorded for `expr` itself, before it is
+/// moved (its descendants stay where they are).
+pub(crate) fn take_read_type(expr: &Expr) -> Option<SigmaType> {
+    TABLE.with(|t| {
+        t.borrow_mut()
+            .as_mut()?
+            .read_types
+            .remove(&ergo_ser::ergo_tree::node_key(expr))
+    })
+}
+
+/// Record `tpe` as the read type of `expr` (one moved into place after
+/// [`take_read_type`]).
+pub(crate) fn put_read_type(expr: &Expr, tpe: Option<SigmaType>) {
+    if let Some(tpe) = tpe {
+        TABLE.with(|t| {
+            if let Some(table) = t.borrow_mut().as_mut() {
+                table
+                    .read_types
+                    .insert(ergo_ser::ergo_tree::node_key(expr), tpe);
+            }
+        });
+    }
 }
 
 thread_local! {
@@ -132,6 +233,7 @@ pub(crate) fn annotate(expr: &Expr, constants: &[(SigmaType, SigmaValue)]) {
                 expr,
                 constants,
                 &fresh,
+                &table.read_types,
                 &mut table.types,
             );
         }

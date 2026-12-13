@@ -397,6 +397,7 @@ fn reduce_ergo_tree_inner(
                 &ergo_tree.constants,
                 cost,
                 Some(has_deserialize),
+                &ergo_tree.read_types,
             ) {
                 Ok(prop) => prop,
                 Err(super::evaluator::EvalError::SigmaValidation { rule_id, args })
@@ -484,6 +485,7 @@ mod tests {
             constant_segregation: false,
             reserved_header_bits: 0,
             has_deserialize: Default::default(),
+            read_types: Default::default(),
             constants: Vec::new(),
             body: Expr::Const { tpe, val },
         }
@@ -496,6 +498,7 @@ mod tests {
             constant_segregation: true,
             reserved_header_bits: 0,
             has_deserialize: Default::default(),
+            read_types: Default::default(),
             constants,
             body: Expr::Op(IrNode {
                 opcode: 0x73,
@@ -565,6 +568,7 @@ mod tests {
             constant_segregation: false,
             reserved_header_bits: 0,
             has_deserialize: Default::default(),
+            read_types: Default::default(),
             constants: Vec::new(),
             body: Expr::Op(IrNode {
                 opcode: 0xFF, // arbitrary non-placeholder opcode
@@ -663,6 +667,7 @@ mod tests {
             constant_segregation: true,
             reserved_header_bits: 0,
             has_deserialize: Default::default(),
+            read_types: Default::default(),
             constants: vec![
                 (SigmaType::SBoolean, SigmaValue::Boolean(true)),
                 (SigmaType::SBoolean, SigmaValue::Boolean(true)),
@@ -773,6 +778,7 @@ mod tests {
             constant_segregation: false,
             reserved_header_bits: 0,
             has_deserialize: Default::default(),
+            read_types: Default::default(),
             constants: vec![],
             body: Expr::Op(IrNode {
                 opcode: 0x95, // If
@@ -939,6 +945,7 @@ mod pre_reduction_check_tests {
             constant_segregation: false,
             reserved_header_bits: 0,
             has_deserialize: Default::default(),
+            read_types: Default::default(),
             constants: Vec::new(),
             body: Expr::Const {
                 tpe: SigmaType::SSigmaProp,
@@ -991,6 +998,7 @@ mod pre_reduction_check_tests {
             constant_segregation: true,
             reserved_header_bits: 0,
             has_deserialize: Default::default(),
+            read_types: Default::default(),
             constants: vec![
                 (SigmaType::SSigmaProp, p2pk_trivial()),
                 (
@@ -1843,6 +1851,7 @@ mod soft_fork_condition_tests {
             constant_segregation: false,
             reserved_header_bits: 0,
             has_deserialize: Default::default(),
+            read_types: Default::default(),
             constants: Vec::new(),
             body: Expr::Op(IrNode {
                 opcode: 0xB0, // Fold

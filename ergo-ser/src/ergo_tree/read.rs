@@ -565,6 +565,7 @@ fn unparsed_soft_fork_tree(
             .first()
             .map_or(0, |h| h & RESERVED_HEADER_MASK),
         has_deserialize: Default::default(),
+        read_types: Default::default(),
         constants: vec![],
         body: crate::opcode::Expr::Unparsed(crate::opcode::UnparsedErgoTree {
             bytes: full_tree_bytes,
@@ -668,7 +669,7 @@ fn parse_body(
     // Scala saves and clears `wasDeserialize` here and puts it back only when
     // the body parses: a failure leaves the flag as the body left it.
     let saved_deserialize = r.replace_was_deserialize(false);
-    let (body, root) = match opcode::parse_body_with_constants(r, version, &constants) {
+    let (body, mut root) = match opcode::parse_body_with_constants(r, version, &constants) {
         Ok(parsed) => parsed,
         Err(error) => {
             // Both stores may be this tree's own: name its constants once.
@@ -706,6 +707,7 @@ fn parse_body(
             constant_segregation,
             reserved_header_bits: header & RESERVED_HEADER_MASK,
             has_deserialize: super::HasDeserialize::read(has_deserialize),
+            read_types: std::mem::take(&mut root.read_types),
             constants,
             body,
         },

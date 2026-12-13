@@ -428,6 +428,7 @@ fn atomic_requested_prefix_reparses_outputs_with_the_candidate_script_version() 
         constant_segregation: false,
         reserved_header_bits: 0,
         has_deserialize: Default::default(),
+        read_types: Default::default(),
         constants: vec![],
         body: ergo_ser::opcode::Expr::Const {
             tpe: ergo_ser::sigma_type::SigmaType::SSigmaProp,

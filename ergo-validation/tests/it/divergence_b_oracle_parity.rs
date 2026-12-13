@@ -97,6 +97,7 @@ fn tree(version: u8, cseg: bool, constants: Vec<(SigmaType, SigmaValue)>, body: 
         constant_segregation: cseg,
         reserved_header_bits: 0,
         has_deserialize: Default::default(),
+        read_types: Default::default(),
         constants,
         body,
     }

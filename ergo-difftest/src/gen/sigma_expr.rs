@@ -222,6 +222,7 @@ fn tree_bytes(body: Expr) -> Vec<u8> {
         constant_segregation: false,
         reserved_header_bits: 0,
         has_deserialize: Default::default(),
+        read_types: Default::default(),
         constants: vec![],
         body,
     };

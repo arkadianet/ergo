@@ -509,6 +509,7 @@ mod tests {
                         constant_segregation: false,
                         reserved_header_bits: 0,
                         has_deserialize: Default::default(),
+                        read_types: Default::default(),
                         constants: Vec::new(),
                         body: Expr::Const {
                             tpe: SigmaType::SSigmaProp,

@@ -280,11 +280,11 @@ mod tests {
                     "{case}: {result:?}"
                 ),
                 ("TYPE_FAIL", "ClassCastException") => assert!(
-                    matches!(result, Ok((_, Err(ConstructorError::ClassCast)))),
+                    matches!(result, Ok((_, Err(ConstructorError::ClassCast), _))),
                     "{case}: {result:?}"
                 ),
                 ("TYPE", name) => {
-                    let (_, tpe) = result.unwrap();
+                    let (_, tpe, _) = result.unwrap();
                     let expected = match name {
                         "SAny" => SigmaType::SAny,
                         "SInt$" => SigmaType::SInt,
@@ -328,7 +328,7 @@ mod tests {
                         }
                         ("DECODE_FAIL", _) => matches!(got, Err(ReadError::HardReject(_))),
                         ("TYPE_FAIL", "ClassCastException") => {
-                            matches!(got, Ok((_, Err(ConstructorError::ClassCast))))
+                            matches!(got, Ok((_, Err(ConstructorError::ClassCast), _)))
                         }
                         ("TYPE", name) => {
                             let expected = match name {
@@ -338,7 +338,8 @@ mod tests {
                                 "SBoolean" => SigmaType::SBoolean,
                                 _ => panic!("unhandled oracle type: {name}"),
                             };
-                            matches!(&got, Ok((_, Ok(Some(t)))) if *t == expected) && r.is_empty()
+                            matches!(&got, Ok((_, Ok(Some(t)), _)) if *t == expected)
+                                && r.is_empty()
                         }
                         _ => panic!("unhandled oracle result: {row}"),
                     };

@@ -587,6 +587,7 @@ fn subst_constants_coll_of_none_preserves_template_option_type() {
         constant_segregation: true,
         reserved_header_bits: 0,
         has_deserialize: Default::default(),
+        read_types: Default::default(),
         constants: vec![(
             coll_ty.clone(),
             SigmaValue::Coll(CollValue::Values(vec![SigmaValue::Opt(Some(Box::new(

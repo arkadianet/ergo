@@ -13,6 +13,8 @@
 //!   (one continuous decision tree mirroring Scala's `deserializeErgoTree`).
 //! * `hash.rs` — indexer-facing tree-hash / template-hash utilities.
 
+use std::sync::Arc;
+
 use ergo_primitives::reader::VlqReader;
 use ergo_primitives::writer::VlqWriter;
 
@@ -105,6 +107,9 @@ pub struct ErgoTree {
     pub reserved_header_bits: u8,
     /// Whether reading the tree met a deserialize node; see [`HasDeserialize`].
     pub has_deserialize: HasDeserialize,
+    /// Types the read gave variables and placeholders of the body that the
+    /// body alone does not determine; see [`ReadTypes`].
+    pub read_types: ReadTypes,
     /// Constants table — only populated when `constant_segregation` is set.
     pub constants: Vec<(SigmaType, SigmaValue)>,
     /// Root body expression.
@@ -136,6 +141,42 @@ impl HasDeserialize {
 }
 
 impl PartialEq for HasDeserialize {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+/// The types a read of the tree gave the `ValUse` and `ConstantPlaceholder`
+/// nodes of its body where a typer over the parsed body cannot reproduce
+/// them, by the node's [`preorder`](crate::opcode::preorder) id. sigma-state
+/// keeps the type each such node was read with (`ValUse.tpe`,
+/// `ConstantPlaceholder.tpe`), and the type checks of evaluation use it:
+///
+/// - A placeholder read after a box value takes its type from the constants
+///   installed at that point, which a box script kept unparsed can leave
+///   installed in place of the tree's own.
+/// - A variable takes the type of the latest binding of its id on the
+///   reader, which a box value's scripts can rebind.
+///
+/// Empty for a tree built in memory, and where the read met neither case.
+/// Not part of the tree's value: trees compare equal whatever it holds.
+/// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/serialization/ConstantPlaceholderSerializer.scala#L15-L25>
+/// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/serialization/ValUseSerializer.scala#L14-L18>
+#[derive(Debug, Clone, Default)]
+pub struct ReadTypes(Option<Arc<[(u64, SigmaType)]>>);
+
+impl ReadTypes {
+    pub(crate) fn new(types: Vec<(u64, SigmaType)>) -> Self {
+        Self((!types.is_empty()).then(|| types.into()))
+    }
+
+    /// The recorded types, by ascending preorder id.
+    pub fn get(&self) -> &[(u64, SigmaType)] {
+        self.0.as_deref().unwrap_or_default()
+    }
+}
+
+impl PartialEq for ReadTypes {
     fn eq(&self, _: &Self) -> bool {
         true
     }

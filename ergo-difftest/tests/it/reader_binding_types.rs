@@ -1,13 +1,19 @@
-//! A variable typed by a binding made before it on the same reader (the
-//! box's own script, an earlier output, a context extension, a box value
-//! that rebinds it, a function argument), in registers, context-extension
-//! values and scripts, against JVM sigma-state 6.0.6 and 6.0.7.
-//! Oracle: test-vectors/scala/sigma/reader_binding_types.tsv
+//! Types a read gives variables and placeholders, against JVM sigma-state
+//! 6.0.6 and 6.0.7:
+//! - a variable typed by a binding made before it on the same reader (the
+//!   box's own script, an earlier output, a context extension, a box value
+//!   that rebinds it, a function argument), in registers, context-extension
+//!   values and scripts;
+//! - the evaluation type checks of variables and placeholders whose read
+//!   type the tree alone does not determine.
+//!
+//! Oracles: test-vectors/scala/sigma/reader_binding_types.tsv and
+//! test-vectors/scala/sigma/reader_evaluation_types.tsv
 use ergo_difftest::oracle::{oracle_surfaces, Verdict};
 
-#[test]
-fn reader_binding_types_match_jvm() {
-    let rows = include_str!("../../../test-vectors/scala/sigma/reader_binding_types.tsv");
+/// Check every row of an oracle TSV (`name surface verdict detail input`);
+/// returns the number of rows.
+fn check_rows(rows: &str) -> usize {
     let surfaces = oracle_surfaces();
     let mut checked = 0;
     for line in rows
@@ -34,5 +40,17 @@ fn reader_binding_types_match_jvm() {
         }
         checked += 1;
     }
-    assert_eq!(checked, 123);
+    checked
+}
+
+#[test]
+fn reader_binding_types_match_jvm() {
+    let rows = include_str!("../../../test-vectors/scala/sigma/reader_binding_types.tsv");
+    assert_eq!(check_rows(rows), 123);
+}
+
+#[test]
+fn reader_evaluation_types_match_jvm() {
+    let rows = include_str!("../../../test-vectors/scala/sigma/reader_evaluation_types.tsv");
+    assert_eq!(check_rows(rows), 53);
 }

@@ -9,6 +9,7 @@ fn spendable_box(seed: u8) -> ergo_ser::ergo_box::ErgoBox {
         constant_segregation: false,
         reserved_header_bits: 0,
         has_deserialize: Default::default(),
+        read_types: Default::default(),
         constants: vec![],
         body: ergo_ser::opcode::Expr::Const {
             tpe: ergo_ser::sigma_type::SigmaType::SSigmaProp,

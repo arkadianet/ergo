@@ -29,14 +29,15 @@ pub fn parse_body(r: &mut VlqReader, tree_version: u8) -> Result<Body, ReadError
 pub fn parse_body_for_substitution(
     r: &mut VlqReader,
     tree_version: u8,
-) -> Result<(Body, super::ConstructorType), ReadError> {
+) -> Result<(Body, super::ConstructorType, crate::ergo_tree::ReadTypes), ReadError> {
     let mut types = ParseTypes {
         check_substitution_constructors: true,
         ..Default::default()
     };
     let expr = parse_typed_expr(r, 0, tree_version, &mut types, &mut Vec::new())?;
     let tpe = types.constructor_children.pop().unwrap().pop().unwrap();
-    Ok((expr, tpe))
+    let read_types = types.read_types(&expr);
+    Ok((expr, tpe, read_types))
 }
 
 /// Parse a single expression from the byte stream.
@@ -141,6 +142,13 @@ struct ParseTypes<'a> {
     /// This body's constants named as a store for the box values its inline
     /// constants hold, made once per body and shared by every such constant.
     named_store: Option<ergo_primitives::reader::ConstantStore>,
+    /// `ValUse` and `ConstantPlaceholder` nodes parsed so far.
+    leaves: u64,
+    /// The read types of those that a typer over the parsed body cannot
+    /// reproduce, by their count in `leaves` (see [`ReadTypes`]).
+    ///
+    /// [`ReadTypes`]: crate::ergo_tree::ReadTypes
+    leaf_types: Vec<(u64, SigmaType)>,
 }
 
 /// What a tree body parse knows about its root besides the expression.
@@ -170,6 +178,8 @@ pub(crate) struct ParsedRoot {
     /// script is rejected even when it is size-delimited.
     /// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/org/ergoplatform/validation/ValidationRules.scala#L39-L52>
     pub(crate) box_with_unevaluated_register: bool,
+    /// See [`crate::ergo_tree::ReadTypes`].
+    pub(crate) read_types: crate::ergo_tree::ReadTypes,
 }
 
 impl ParsedRoot {
@@ -205,8 +215,45 @@ impl Default for ParseTypes<'_> {
             box_with_unevaluated_register: false,
             value_types: None,
             named_store: None,
+            leaves: 0,
+            leaf_types: Vec::new(),
         }
     }
+}
+
+impl ParseTypes<'_> {
+    /// The recorded leaf types of `body`, by preorder id.
+    fn read_types(&self, body: &Expr) -> crate::ergo_tree::ReadTypes {
+        if self.leaf_types.is_empty() {
+            return Default::default();
+        }
+        // Children are walked in field order, which is the order they are
+        // read in, so the n-th leaf read is the n-th leaf of the walk.
+        let leaf_ids: Vec<u64> = super::preorder(body)
+            .filter(|(_, e)| is_typed_leaf(e))
+            .map(|(id, _)| id)
+            .collect();
+        debug_assert_eq!(leaf_ids.len() as u64, self.leaves, "leaf count");
+        if leaf_ids.len() as u64 != self.leaves {
+            return Default::default();
+        }
+        crate::ergo_tree::ReadTypes::new(
+            self.leaf_types
+                .iter()
+                .map(|(n, tpe)| (leaf_ids[*n as usize], tpe.clone()))
+                .collect(),
+        )
+    }
+}
+
+fn is_typed_leaf(e: &Expr) -> bool {
+    matches!(
+        e,
+        Expr::Op(IrNode {
+            payload: Payload::ValUse { .. } | Payload::ConstPlaceholder { .. },
+            ..
+        })
+    )
 }
 
 pub(crate) fn parse_body_with_constants(
@@ -238,6 +285,7 @@ pub(crate) fn parse_body_with_constants(
         placeholder_after_box: types.placeholder_after_box,
         reads_reader_bindings: types.reads_reader_bindings,
         box_with_unevaluated_register: types.box_with_unevaluated_register,
+        read_types: types.read_types(&body),
     };
     Ok((body, root))
 }
@@ -439,6 +487,16 @@ fn parse_typed_expr(
     };
     types.raw_children.push(raw_tpe);
     let tpe = tpe.filter(crate::ergo_tree::root_type::type_is_precise);
+    if is_typed_leaf(&expr) {
+        // After a box value, or once a binding made outside this body typed a
+        // variable, the typers over the parsed body lose track of these types.
+        if types.box_read || types.reads_reader_bindings {
+            if let Some(tpe) = &tpe {
+                types.leaf_types.push((types.leaves, tpe.clone()));
+            }
+        }
+        types.leaves += 1;
+    }
     if let (Some(stack), Some(start)) = (&mut types.value_types, value_start) {
         let item_types = stack.split_off(start);
         let items = match &expr {

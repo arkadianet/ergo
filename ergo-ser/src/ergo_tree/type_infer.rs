@@ -53,7 +53,14 @@ pub fn record_node_types(
     fresh_roots: &std::collections::HashSet<usize>,
     out: &mut std::collections::HashMap<usize, crate::sigma_type::SigmaType>,
 ) {
-    record_types(body, constants, fresh_roots, out, false);
+    record_types(
+        body,
+        constants,
+        fresh_roots,
+        &Default::default(),
+        out,
+        false,
+    );
 }
 
 /// [`record_node_types`] as Scala types a tree it evaluates. Scala parses a box
@@ -62,27 +69,34 @@ pub fn record_node_types(
 /// box) leaves the bindings as they were; after any other box, the bindings
 /// written before it are unknown.
 ///
+/// `read_types` holds, by node address, the types the read gave nodes whose
+/// type this typer cannot derive ([`super::ReadTypes`]); they are taken as
+/// given, and the nodes above them are typed from them.
+///
 /// The evaluator uses these types for the reference's runtime
 /// `Value.checkType` calls and the runtime types of its results.
 pub fn record_evaluation_node_types(
     body: &crate::opcode::Expr,
     constants: &[(crate::sigma_type::SigmaType, crate::sigma_value::SigmaValue)],
     fresh_roots: &std::collections::HashSet<usize>,
+    read_types: &std::collections::HashMap<usize, crate::sigma_type::SigmaType>,
     out: &mut std::collections::HashMap<usize, crate::sigma_type::SigmaType>,
 ) {
-    record_types(body, constants, fresh_roots, out, true);
+    record_types(body, constants, fresh_roots, read_types, out, true);
 }
 
 fn record_types(
     body: &crate::opcode::Expr,
     constants: &[(crate::sigma_type::SigmaType, crate::sigma_value::SigmaValue)],
     fresh_roots: &std::collections::HashSet<usize>,
+    read_types: &std::collections::HashMap<usize, crate::sigma_type::SigmaType>,
     out: &mut std::collections::HashMap<usize, crate::sigma_type::SigmaType>,
     keep_bindings_over_inert_boxes: bool,
 ) {
     type Consts = [(crate::sigma_type::SigmaType, crate::sigma_value::SigmaValue)];
     struct Walk<'a> {
         fresh_roots: &'a std::collections::HashSet<usize>,
+        read_types: &'a std::collections::HashMap<usize, crate::sigma_type::SigmaType>,
         out: &'a mut std::collections::HashMap<usize, crate::sigma_type::SigmaType>,
         keep_bindings_over_inert_boxes: bool,
     }
@@ -109,6 +123,10 @@ fn record_types(
         } else {
             infer_with(e, store, constants, w)
         };
+        let t = match w.read_types.get(&key) {
+            Some(read) => Some(read.clone()),
+            None => t,
+        };
         if let Some(t) = &t {
             w.out.insert(key, t.clone());
         }
@@ -126,6 +144,7 @@ fn record_types(
     }
     let mut w = Walk {
         fresh_roots,
+        read_types,
         out,
         keep_bindings_over_inert_boxes,
     };

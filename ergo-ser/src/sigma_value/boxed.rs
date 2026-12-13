@@ -120,6 +120,7 @@ fn parse_sizeless_inner_box_script_scoped(
         constant_segregation: cseg,
         reserved_header_bits: 0,
         has_deserialize: Default::default(),
+        read_types: Default::default(),
         constants,
         body,
     };

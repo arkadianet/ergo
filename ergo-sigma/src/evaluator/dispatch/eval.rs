@@ -40,13 +40,16 @@ pub(in crate::evaluator) fn eval_expr(
         },
         false,
         None,
+        &Default::default(),
     )
 }
 
 /// Interpreter reduction also normalizes the substituted root script type.
 /// Raw value evaluation keeps arbitrary result types for evaluator diagnostics.
 /// `has_deserialize` is the script tree's `hasDeserialize` where known;
-/// `None` takes it from the deserialize nodes `expr` holds.
+/// `None` takes it from the deserialize nodes `expr` holds. `read_types` are
+/// the types the tree's read gave nodes of `expr`
+/// ([`ergo_ser::ergo_tree::ReadTypes`]).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn eval_script_expr(
     expr: &Expr,
@@ -57,6 +60,7 @@ pub(super) fn eval_script_expr(
     cost: &mut CostAccumulator,
     trace: &mut Option<Vec<TraceEntry>>,
     has_deserialize: Option<bool>,
+    read_types: &ergo_ser::ergo_tree::ReadTypes,
 ) -> Result<Value, EvalError> {
     eval_expr_inner(
         expr,
@@ -70,6 +74,7 @@ pub(super) fn eval_script_expr(
         },
         true,
         has_deserialize,
+        read_types,
     )
 }
 
@@ -78,6 +83,7 @@ fn eval_expr_inner(
     cx: EvalCtx<'_>,
     script_root: bool,
     has_deserialize: Option<bool>,
+    read_types: &ergo_ser::ergo_tree::ReadTypes,
 ) -> Result<Value, EvalError> {
     let EvalCtx {
         ctx,
@@ -109,6 +115,9 @@ fn eval_expr_inner(
     // The static node types used by the reference's runtime type checks live
     // for this evaluation (see `static_types`).
     let _types_scope = (*depth == 0).then(crate::evaluator::static_types::Scope::enter);
+    if _types_scope.is_some() {
+        crate::evaluator::static_types::note_read_types(expr, read_types);
+    }
     if *depth == 0 {
         // Whole-tree checks Scala performs at context/deserialize time, BEFORE
         // any bytecode runs — so they fire even when the live path never reaches
@@ -131,16 +140,26 @@ fn eval_expr_inner(
         && has_deserialize.unwrap_or_else(|| expr_has_deserialize(expr))
     {
         let mut inlined = inline_placeholders(expr, constants);
+        crate::evaluator::static_types::copy_read_types(expr, &inlined);
         let root_type = substitute_deserialize(&mut inlined, ctx, cost)?
             .map_err(|_| EvalError::RuntimeException("substituted root type read failed"))?;
         // Interpreter.toValidScriptTypeJITC wraps a substituted Boolean root.
         // Use the actual node so BoolToSigmaProp's normal 15-JIT charge applies.
         // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/interpreter/shared/src/main/scala/sigmastate/interpreter/Interpreter.scala#L598-L602
         if script_root && root_type == Some(SigmaType::SBoolean) {
+            // The root moves into the wrapper; its descendants stay put.
+            let root_read = crate::evaluator::static_types::take_read_type(&inlined);
             inlined = Expr::Op(IrNode {
                 opcode: 0xD1,
                 payload: Payload::One(Box::new(inlined)),
             });
+            if let Expr::Op(IrNode {
+                payload: Payload::One(root),
+                ..
+            }) = &inlined
+            {
+                crate::evaluator::static_types::put_read_type(root, root_read);
+            }
         } else if script_root && root_type.is_some() && root_type != Some(SigmaType::SSigmaProp) {
             return Err(EvalError::RuntimeException(
                 "substituted root must be Boolean or SigmaProp",

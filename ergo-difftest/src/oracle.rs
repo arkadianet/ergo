@@ -647,7 +647,7 @@ fn build_dummy_self_box(
 
 fn reduce_verdict(bytes: &[u8]) -> (Verdict, usize) {
     use ergo_primitives::cost::{CostAccumulator, JitCost};
-    use ergo_sigma::evaluator::{reduce_expr_with_cost, ReductionContext};
+    use ergo_sigma::evaluator::{reduce_tree_with_cost, ReductionContext};
 
     // Full-consensus surface: curve-check group elements (the node's
     // `ergo-validation` tx gate), matching the JVM's deserialize-time GE check.
@@ -697,7 +697,7 @@ fn reduce_verdict(bytes: &[u8]) -> (Verdict, usize) {
         Err(_) => return (Verdict::Reject("cost-limit".into()), consumed),
     };
     let mut cost = CostAccumulator::new(limit);
-    match reduce_expr_with_cost(&tree.body, &ctx, &tree.constants, &mut cost) {
+    match reduce_tree_with_cost(&tree, &ctx, &mut cost) {
         Ok(sb) => {
             let mut w = VlqWriter::new();
             if let Err(e) = ergo_ser::sigma_value::write_sigma_boolean(&mut w, &sb) {
@@ -749,7 +749,7 @@ fn reduce_ctx_verdict(bytes: &[u8]) -> (Verdict, usize) {
     use ergo_primitives::cost::{CostAccumulator, JitCost};
     use ergo_primitives::digest::ModifierId;
     use ergo_ser::ergo_box::{serialize_ergo_box, ErgoBox};
-    use ergo_sigma::evaluator::{reduce_expr_with_cost, EvalBox, ReductionContext};
+    use ergo_sigma::evaluator::{reduce_tree_with_cost, EvalBox, ReductionContext};
 
     let mut r = VlqReader::new(bytes).with_activated_script_version(ORACLE_ACTIVATED_VERSION);
     let extension = match ergo_ser::input::read_context_extension(&mut r) {
@@ -849,7 +849,7 @@ fn reduce_ctx_verdict(bytes: &[u8]) -> (Verdict, usize) {
         Err(_) => return (Verdict::Reject("cost-limit".into()), consumed),
     };
     let mut cost = CostAccumulator::new(limit);
-    match reduce_expr_with_cost(&tree.body, &ctx, &tree.constants, &mut cost) {
+    match reduce_tree_with_cost(&tree, &ctx, &mut cost) {
         Ok(sb) => {
             let mut w = VlqWriter::new();
             if let Err(e) = ergo_ser::sigma_value::write_sigma_boolean(&mut w, &sb) {
@@ -1178,6 +1178,7 @@ mod tests {
                 constant_segregation: false,
                 reserved_header_bits: 0,
                 has_deserialize: Default::default(),
+                read_types: Default::default(),
                 constants: vec![],
                 body,
             };
@@ -1435,6 +1436,7 @@ mod tests {
                 constant_segregation: false,
                 reserved_header_bits: 0,
                 has_deserialize: Default::default(),
+                read_types: Default::default(),
                 constants: vec![],
                 body,
             };
