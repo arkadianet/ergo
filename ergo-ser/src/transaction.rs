@@ -233,7 +233,11 @@ pub fn read_transaction(r: &mut VlqReader) -> Result<Transaction, ReadError> {
     // in an earlier transaction of the same block do not count here.
     let saved_leaked = r.leaked_levels();
     r.set_leaked_levels(0);
+    // Likewise its constant store: a store a script kept unparsed left in an
+    // earlier transaction is not on this one's reader.
+    let saved_store = r.replace_constant_store(None);
     let result = with_fresh_binding_store(r, read_transaction_parts);
+    r.replace_constant_store(saved_store);
     r.set_leaked_levels(saved_leaked);
     result
 }

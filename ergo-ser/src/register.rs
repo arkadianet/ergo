@@ -208,7 +208,11 @@ pub(crate) fn read_register_value(r: &mut VlqReader) -> Result<(SigmaType, Sigma
             .or(r.activated_script_version())
             .unwrap_or(1);
         let expr = parse_expr(r, 0, version)?;
-        expr_to_register_value(&expr)
+        // A placeholder inside the value takes its type from the reader's
+        // constant store (`ConstantPlaceholderSerializer.parse`), which is the
+        // enclosing script's or one a script kept unparsed left behind.
+        let store = r.constant_store().cloned();
+        expr_to_register_value(&expr, crate::ergo_tree::stored_constants(store.as_ref()))
     }
 }
 
@@ -241,7 +245,10 @@ pub fn split_register_bytes(register_bytes: &[u8]) -> Result<Vec<Vec<u8>>, ReadE
 ///
 /// The outer node must be an EvaluatedValue. Tuple and collection children
 /// retain their expressions; the reader does not force the node's lazy `.value`.
-fn expr_to_register_value(expr: &Expr) -> Result<(SigmaType, SigmaValue), ReadError> {
+fn expr_to_register_value(
+    expr: &Expr,
+    constants: &[(SigmaType, SigmaValue)],
+) -> Result<(SigmaType, SigmaValue), ReadError> {
     match expr {
         Expr::Const { tpe, val } => Ok((tpe.clone(), val.clone())),
         // `Tuple` (0x86 CreateTuple). Type = STuple of the item types
@@ -263,7 +270,7 @@ fn expr_to_register_value(expr: &Expr) -> Result<(SigmaType, SigmaValue), ReadEr
             let mut types = Vec::with_capacity(items.len());
             let mut values = Vec::with_capacity(items.len());
             for item in items {
-                let (t, v) = stored_child_value(item)?;
+                let (t, v) = stored_child_value(item, constants)?;
                 types.push(t);
                 values.push(v);
             }
@@ -282,7 +289,7 @@ fn expr_to_register_value(expr: &Expr) -> Result<(SigmaType, SigmaValue), ReadEr
             // unchanged — the box id hashes these bytes.
             let mut values = Vec::with_capacity(items.len());
             for item in items {
-                let (_, v) = stored_child_value(item)?;
+                let (_, v) = stored_child_value(item, constants)?;
                 values.push(v);
             }
             Ok((
@@ -439,11 +446,14 @@ fn register_value_to_expr(tpe: &SigmaType, val: &SigmaValue) -> Result<Expr, Wri
 /// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/values.scala#L805-L900>
 /// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/org/ergoplatform/ErgoBoxCandidate.scala#L229-L233>
 /// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/interpreter/ContextExtension.scala#L61-L63>
-fn stored_child_value(expr: &Expr) -> Result<(SigmaType, SigmaValue), ReadError> {
-    if let Ok(value) = expr_to_register_value(expr) {
+fn stored_child_value(
+    expr: &Expr,
+    constants: &[(SigmaType, SigmaValue)],
+) -> Result<(SigmaType, SigmaValue), ReadError> {
+    if let Ok(value) = expr_to_register_value(expr, constants) {
         return Ok(value);
     }
-    let tpe = crate::ergo_tree::determinable_root_type_of(expr, &[])
+    let tpe = crate::ergo_tree::determinable_root_type_of(expr, constants)
         .ok_or_else(|| ReadError::InvalidData("cannot determine stored child type".into()))?;
     Ok((tpe, SigmaValue::Unevaluated(Box::new(expr.clone()))))
 }

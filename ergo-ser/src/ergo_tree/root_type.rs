@@ -268,9 +268,12 @@ pub(crate) fn infer_node_type(
                 // ErgoTreeSerializer restores constantStore only on a successful
                 // structural parse. A sized inner tree that wraps a validation
                 // failure can leave its constants installed on Scala's reader.
-                // Our retained box bytes do not expose that store, so subsequent
+                // The parser tracks that store and types each placeholder from
+                // it; a walk over the parsed tree cannot see it, so subsequent
                 // placeholders must not be inferred from the outer constants.
-                store.constants_invalidated = true;
+                if !parse_time {
+                    store.constants_invalidated = true;
+                }
             }
             Some(tpe.clone())
         }

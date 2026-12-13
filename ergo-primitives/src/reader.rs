@@ -72,8 +72,10 @@ pub struct VlqReader<'a> {
     /// by `isV3OrLaterErgoTreeVersion`. Set by the ErgoTree body parser around the
     /// body (and segregated constants); `None` defaults to the v6/activated set.
     ergo_tree_version: Option<u8>,
-    /// Constant pool bound while parsing an ErgoTree body.
-    constant_pool_len: Option<usize>,
+    /// Scala's `SigmaByteReader.constantStore` while an ErgoTree body is
+    /// read: the store a `ConstantPlaceholder` takes its type and index bound
+    /// from. `None` outside any tree body. See [`ConstantStore`].
+    constant_store: Option<ConstantStore>,
     /// Variable ids bound so far on this logical reader, mirroring Scala's
     /// per-reader `valDefTypeStore`, which is never reset: a binding in one
     /// tree stays visible to every later tree on the same reader. `None`
@@ -139,7 +141,7 @@ pub struct ReaderMark {
     scala_level: usize,
     leaked_levels: usize,
     ergo_tree_version: Option<u8>,
-    constant_pool_len: Option<usize>,
+    constant_store: Option<ConstantStore>,
     val_bindings: Option<std::collections::BTreeSet<u32>>,
     embeddable_activated_version: Option<u8>,
     trusted: bool,
@@ -217,7 +219,7 @@ pub enum ReadError {
 /// resolve (after the method's receiver and value args): the point Scala's
 /// `MethodCallSerializer.parse` throws a method-resolution
 /// `ValidationException`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnresolvedMethodCheckpoint {
     /// Group elements recorded before the throw.
     pub group_elements: usize,
@@ -229,7 +231,81 @@ pub struct UnresolvedMethodCheckpoint {
     pub scala_level: usize,
     /// Levels already leaked at the throw ([`VlqReader::leaked_levels`]).
     pub leaked_levels: usize,
+    /// The constant store at the throw ([`VlqReader::constant_store`]), which
+    /// Scala's reader keeps when the tree is then kept unparsed.
+    pub constant_store: Option<ConstantStore>,
 }
+
+/// Scala's `SigmaByteReader.constantStore` as the ErgoTree reader tracks it.
+///
+/// `ErgoTreeSerializer.deserializeErgoTree` installs a store of the tree's
+/// segregated constants after reading them and puts the previous store back
+/// only when the tree parses. When a size-delimited tree is kept unparsed
+/// (`UnparsedErgoTree`) the store installed at the throw stays on the reader,
+/// and the placeholders the enclosing tree reads afterwards take their type
+/// and index bound from it.
+/// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/serialization/ErgoTreeSerializer.scala#L141-L214>
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConstantStore {
+    /// The segregated constants of the tree whose body is being read; the
+    /// tree's parser holds them. The value is their number.
+    Own(usize),
+    /// The constants of a tree that was kept unparsed, left on the reader.
+    Unrestored(UnrestoredConstantStore),
+}
+
+impl ConstantStore {
+    /// The number of constants in the store.
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Own(len) => *len,
+            Self::Unrestored(store) => store.len,
+        }
+    }
+
+    /// Whether the store holds no constants.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// The constants of a tree kept unparsed, as its parser left them. The reader
+/// crate does not know their type; the parser that stored them reads them
+/// back with [`UnrestoredConstantStore::get`].
+#[derive(Clone)]
+pub struct UnrestoredConstantStore {
+    len: usize,
+    constants: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+}
+
+impl UnrestoredConstantStore {
+    /// Keep `len` constants held in `constants`.
+    pub fn new<T: std::any::Any + Send + Sync>(len: usize, constants: std::sync::Arc<T>) -> Self {
+        Self { len, constants }
+    }
+
+    /// The constants, if they were stored as a `T`.
+    pub fn get<T: std::any::Any>(&self) -> Option<&T> {
+        self.constants.downcast_ref()
+    }
+}
+
+impl std::fmt::Debug for UnrestoredConstantStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnrestoredConstantStore")
+            .field("len", &self.len)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Two stores are equal when they are the same stored constants.
+impl PartialEq for UnrestoredConstantStore {
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len && std::sync::Arc::ptr_eq(&self.constants, &other.constants)
+    }
+}
+
+impl Eq for UnrestoredConstantStore {}
 
 impl<'a> VlqReader<'a> {
     /// Wrap a byte slice for sequential decoding. The reader borrows `data`
@@ -246,7 +322,7 @@ impl<'a> VlqReader<'a> {
             scala_level: 0,
             leaked_levels: 0,
             ergo_tree_version: None,
-            constant_pool_len: None,
+            constant_store: None,
             val_bindings: None,
             embeddable_activated_version: None,
             trusted: false,
@@ -269,7 +345,7 @@ impl<'a> VlqReader<'a> {
             scala_level,
             leaked_levels,
             ergo_tree_version,
-            constant_pool_len,
+            constant_store,
             val_bindings,
             embeddable_activated_version,
             trusted,
@@ -283,11 +359,11 @@ impl<'a> VlqReader<'a> {
             position_limit: *position_limit,
             nesting_depth_base: *nesting_depth_base,
             group_elements: group_elements.len(),
-            unresolved_method_checkpoint: *unresolved_method_checkpoint,
+            unresolved_method_checkpoint: unresolved_method_checkpoint.clone(),
             scala_level: *scala_level,
             leaked_levels: *leaked_levels,
             ergo_tree_version: *ergo_tree_version,
-            constant_pool_len: *constant_pool_len,
+            constant_store: constant_store.clone(),
             val_bindings: val_bindings.clone(),
             embeddable_activated_version: *embeddable_activated_version,
             trusted: *trusted,
@@ -312,7 +388,7 @@ impl<'a> VlqReader<'a> {
             scala_level,
             leaked_levels,
             ergo_tree_version,
-            constant_pool_len,
+            constant_store,
             val_bindings,
             embeddable_activated_version,
             trusted,
@@ -329,7 +405,7 @@ impl<'a> VlqReader<'a> {
         *scala_level = mark.scala_level;
         *leaked_levels = mark.leaked_levels;
         *ergo_tree_version = mark.ergo_tree_version;
-        *constant_pool_len = mark.constant_pool_len;
+        *constant_store = mark.constant_store;
         *val_bindings = mark.val_bindings;
         *embeddable_activated_version = mark.embeddable_activated_version;
         *trusted = mark.trusted;
@@ -476,14 +552,20 @@ impl<'a> VlqReader<'a> {
                 method_id,
                 scala_level: self.scala_level,
                 leaked_levels: self.leaked_levels,
+                constant_store: self.constant_store.clone(),
             });
         }
     }
 
     /// The reader's state at the first unresolved method, or `None` if every
     /// method in the body resolved.
-    pub fn unresolved_method_checkpoint(&self) -> Option<UnresolvedMethodCheckpoint> {
-        self.unresolved_method_checkpoint
+    pub fn unresolved_method_checkpoint(&self) -> Option<&UnresolvedMethodCheckpoint> {
+        self.unresolved_method_checkpoint.as_ref()
+    }
+
+    /// Take the unresolved-method checkpoint, leaving none.
+    pub fn take_unresolved_method_checkpoint(&mut self) -> Option<UnresolvedMethodCheckpoint> {
+        self.unresolved_method_checkpoint.take()
     }
 
     /// Restore the unresolved-method checkpoint to a previously saved value. Scopes
@@ -535,14 +617,29 @@ impl<'a> VlqReader<'a> {
         self.val_bindings = bindings;
     }
 
-    /// Constant pool bound for the current ErgoTree body, absent for raw expressions.
+    /// The number of constants in the current constant store, absent outside
+    /// any tree body.
     pub fn constant_pool_len(&self) -> Option<usize> {
-        self.constant_pool_len
+        self.constant_store.as_ref().map(ConstantStore::len)
     }
 
-    /// Scope the segregated constant pool bound to its tree body.
+    /// Install a store of `len` constants held by the tree's own parser, or
+    /// none. See [`ConstantStore`].
     pub fn set_constant_pool_len(&mut self, len: Option<usize>) {
-        self.constant_pool_len = len;
+        self.constant_store = len.map(ConstantStore::Own);
+    }
+
+    /// The current constant store. See [`ConstantStore`].
+    pub fn constant_store(&self) -> Option<&ConstantStore> {
+        self.constant_store.as_ref()
+    }
+
+    /// Replace the current constant store, returning the previous one.
+    pub fn replace_constant_store(
+        &mut self,
+        store: Option<ConstantStore>,
+    ) -> Option<ConstantStore> {
+        std::mem::replace(&mut self.constant_store, store)
     }
 
     /// The ErgoTree header version of the body being parsed (`None` = headerless
@@ -1283,6 +1380,29 @@ mod tests {
         // get_u64 accepts and returns the original value.
         let mut r2 = VlqReader::new(&bytes);
         assert_eq!(r2.get_u64().unwrap(), 0x8000_0000);
+    }
+
+    #[test]
+    fn unresolved_method_checkpoint_records_the_constant_store() {
+        let stored = std::sync::Arc::new(vec![1u8, 2, 3]);
+        let store = ConstantStore::Unrestored(UnrestoredConstantStore::new(3, stored.clone()));
+        let mut r = VlqReader::new(&[]);
+        r.set_constant_pool_len(Some(2));
+        let own = r.replace_constant_store(Some(store.clone()));
+        assert_eq!(own, Some(ConstantStore::Own(2)));
+        assert_eq!(r.constant_pool_len(), Some(3));
+        r.mark_unresolved_method_checkpoint(12, 127);
+        // Only the first unresolved method counts.
+        r.set_constant_pool_len(Some(9));
+        r.mark_unresolved_method_checkpoint(12, 126);
+        let checkpoint = r.take_unresolved_method_checkpoint().unwrap();
+        assert_eq!(checkpoint.constant_store, Some(store));
+        let Some(ConstantStore::Unrestored(kept)) = checkpoint.constant_store else {
+            unreachable!()
+        };
+        assert_eq!(kept.get::<Vec<u8>>(), Some(&vec![1, 2, 3]));
+        assert_eq!(kept.get::<Vec<u16>>(), None);
+        assert!(r.unresolved_method_checkpoint().is_none());
     }
 
     #[test]

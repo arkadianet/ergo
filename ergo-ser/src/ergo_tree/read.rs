@@ -3,12 +3,15 @@
 //! version scoping, and the shared depth/position budgets.
 //! Oracle: test-vectors/scala/const_placeholder_bounds.json
 
-use ergo_primitives::reader::{ReadError, UnresolvedMethodCheckpoint, VlqReader};
+use std::sync::Arc;
 
-use crate::opcode;
+use ergo_primitives::reader::{
+    ConstantStore, ReadError, UnresolvedMethodCheckpoint, UnrestoredConstantStore, VlqReader,
+};
+
+use crate::opcode::{self, ParsedRoot};
 use crate::sigma_value::read_constant;
 
-use super::root_type::determinable_root_type;
 use super::{
     ErgoTree, CONSTANTS_VEC_SOFT_CAP, CONSTANT_SEGREGATION_FLAG, MAX_PROPOSITION_BYTES,
     MAX_SUPPORTED_TREE_VERSION, RESERVED_HEADER_MASK, SIZE_FLAG, VERSION_MASK,
@@ -210,9 +213,15 @@ pub(super) fn read_ergo_tree_tracking_template(
             r.set_val_bindings(inner.val_bindings().cloned());
             // Trees nested in the body that were kept unparsed.
             r.add_degraded_trees(inner.degraded_trees());
+            // The body shares Scala's reader. A parse that fails leaves the
+            // constant store installed at the throw there (see `parse_body`);
+            // one that succeeds restores the store `r` holds.
+            if parsed.is_err() {
+                r.replace_constant_store(inner.replace_constant_store(None));
+            }
             (
                 parsed,
-                inner.unresolved_method_checkpoint(),
+                inner.take_unresolved_method_checkpoint(),
                 inner.position(),
                 inner.take_group_elements(),
                 inner.header_spans().to_vec(),
@@ -230,6 +239,20 @@ pub(super) fn read_ergo_tree_tracking_template(
         // group-element sideband length and the reader level at the exact throw
         // point (after the method's receiver + value args).
         let unresolved_method_wrap = unresolved_checkpoint.is_some();
+        // The parse of a tree degraded below may have succeeded, and so put
+        // back the store Scala keeps: the one installed where Scala threw.
+        // Name its own constants if that is this tree's own store.
+        let unrestored_store =
+            |store: Option<ConstantStore>,
+             parsed: &mut Result<(ErgoTree, usize, BodyOutcome), ReadError>| {
+                match (store, parsed) {
+                    (Some(ConstantStore::Own(len)), Ok((tree, _, _))) => {
+                        Some(store_constants(len, std::mem::take(&mut tree.constants)))
+                    }
+                    (store, _) => store,
+                }
+            };
+        let mut parsed = parsed;
 
         // Forward the group elements the inner parse collected onto `r` — EVEN when
         // about to wrap (Scala curve-checks them while deserializing, before
@@ -238,6 +261,7 @@ pub(super) fn read_ergo_tree_tracking_template(
         // it are never deserialized, hence never curve-checked.
         let forward_upto = if unresolved_method_wrap {
             unresolved_checkpoint
+                .as_ref()
                 .unwrap()
                 .group_elements
                 .min(inner_ges.len())
@@ -256,13 +280,17 @@ pub(super) fn read_ergo_tree_tracking_template(
         // outcome is a wrap REGARDLESS of whether the trailing bytes then parsed cleanly
         // OR hit a hard error (depth / overflow / nested HardReject) Scala never reaches.
         // Checked BEFORE the `parsed` match so such a later hard error cannot override it.
-        if let Some(checkpoint) = unresolved_checkpoint {
+        if let Some(mut checkpoint) = unresolved_checkpoint {
             leave_levels_open(
                 r,
                 entry_level,
                 checkpoint.scala_level,
                 checkpoint.leaked_levels,
             );
+            r.replace_constant_store(unrestored_store(
+                checkpoint.constant_store.take(),
+                &mut parsed,
+            ));
             let full = take_unparsed_size_region(r, tree_start, body_start, declared_size)?;
             r.note_degraded_tree();
             return Ok((
@@ -283,7 +311,7 @@ pub(super) fn read_ergo_tree_tracking_template(
         }
 
         match parsed {
-            Ok((tree, template_start)) => {
+            Ok((mut tree, template_start, outcome)) => {
                 // Every frame the body entered returned: only degrades nested
                 // in it (a size-delimited box script) left levels open.
                 debug_assert_eq!(level_after, entry_level, "unbalanced reader level");
@@ -296,9 +324,19 @@ pub(super) fn read_ergo_tree_tracking_template(
                 // MethodCall roots — and returns `None` (lenient, no wrap) only for a
                 // shape it cannot yet type. The wrap path advances to the
                 // declared-size end.
-                if determinable_root_type(&tree)
+                if outcome
+                    .root
+                    .rule_1001_type(&tree.body, &tree.constants)
                     .is_some_and(|tpe| tpe != crate::sigma_type::SigmaType::SSigmaProp)
                 {
+                    // Rule 1001 throws before the previous store is put back.
+                    let store = match outcome.store_at_end {
+                        Some(ConstantStore::Own(len)) => {
+                            Some(store_constants(len, std::mem::take(&mut tree.constants)))
+                        }
+                        store => store,
+                    };
+                    r.replace_constant_store(store);
                     let full = take_unparsed_size_region(r, tree_start, body_start, declared_size)?;
                     r.note_degraded_tree();
                     return Ok((
@@ -379,6 +417,23 @@ pub(super) fn read_ergo_tree_tracking_template(
         let parsed = parse_body(r, header, has_size, constant_segregation);
         r.set_position_limit(saved_limit);
         r.set_ergo_tree_version(saved_v);
+        // Rule 1001 for a root whose placeholders follow a box value: only the
+        // parser knows which store typed them. Without a size bit the
+        // `ValidationException` is rethrown as a `SerializerException`.
+        // Other roots are judged by the box-script gate
+        // (`check_sigma_prop_root`).
+        if let Ok((_, _, outcome)) = &parsed {
+            if outcome.root.placeholder_after_box && !r.is_trusted() {
+                if let Some(tpe) = outcome.root.tpe.as_ref() {
+                    if *tpe != crate::sigma_type::SigmaType::SSigmaProp {
+                        return Err(ReadError::HardReject(format!(
+                            "sizeless ErgoTree root has type {tpe:?}, expected SigmaProp \
+                             (CheckDeserializedScriptIsSigmaProp, rule 1001)"
+                        )));
+                    }
+                }
+            }
+        }
         // Rule 1020 is caught at this tree's boundary. A sizeless tree
         // rethrows it as SerializerException, so an enclosing sized tree must
         // not mistake it for its own soft-forkable ValidationException.
@@ -393,7 +448,7 @@ pub(super) fn read_ergo_tree_tracking_template(
                 } => ReadError::HardReject(message),
                 other => other,
             })
-            .map(|(tree, template_start)| (tree, false, Some(template_start..r.position())))
+            .map(|(tree, template_start, _)| (tree, false, Some(template_start..r.position())))
     }
 }
 
@@ -505,12 +560,34 @@ fn method_validation_rule(
     }
 }
 
+/// What a successful body parse leaves besides the tree.
+struct BodyOutcome {
+    root: ParsedRoot,
+    /// The constant store when the root was read, before the previous one
+    /// was put back: what Scala keeps if rule 1001 then throws.
+    store_at_end: Option<ConstantStore>,
+}
+
+/// Name a tree's own constants as the store its failed parse leaves.
+fn store_constants(len: usize, constants: super::StoredConstants) -> ConstantStore {
+    debug_assert_eq!(len, constants.len(), "own store of another tree");
+    ConstantStore::Unrestored(UnrestoredConstantStore::new(
+        constants.len(),
+        Arc::new(constants),
+    ))
+}
+
+/// Parse the segregated constants and the body. Like Scala's
+/// `deserializeErgoTree`, the tree's constant store is installed after its
+/// constants are read and the previous store put back only when the body
+/// parses; a failure leaves the store installed at the throw on `r` (and in
+/// the unresolved-method checkpoint), naming this tree's constants.
 fn parse_body(
     r: &mut VlqReader,
     header: u8,
     has_size: bool,
     constant_segregation: bool,
-) -> Result<(ErgoTree, usize), ReadError> {
+) -> Result<(ErgoTree, usize, BodyOutcome), ReadError> {
     let version = header & VERSION_MASK;
     let constants = if constant_segregation {
         // Scala `deserializeConstants` reads the count via `getUInt().toInt`
@@ -536,11 +613,33 @@ fn parse_body(
     };
 
     let template_start = r.position();
-    let saved_pool_len = r.constant_pool_len();
-    r.set_constant_pool_len(Some(constants.len()));
-    let body = opcode::parse_body_with_constants(r, version, &constants);
-    r.set_constant_pool_len(saved_pool_len);
-    let body = body?;
+    let saved_store = r.replace_constant_store(Some(ConstantStore::Own(constants.len())));
+    let (body, root) = match opcode::parse_body_with_constants(r, version, &constants) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            // Both stores may be this tree's own: name its constants once.
+            let own = constants.len();
+            let stored = Arc::new(constants);
+            let name_own = |store: Option<ConstantStore>| match store {
+                Some(ConstantStore::Own(len)) => {
+                    debug_assert_eq!(len, own, "own store of another tree");
+                    Some(ConstantStore::Unrestored(UnrestoredConstantStore::new(
+                        own,
+                        Arc::clone(&stored),
+                    )))
+                }
+                store => store,
+            };
+            let store = name_own(r.replace_constant_store(None));
+            r.replace_constant_store(store);
+            if let Some(mut checkpoint) = r.take_unresolved_method_checkpoint() {
+                checkpoint.constant_store = name_own(checkpoint.constant_store.take());
+                r.restore_unresolved_method_checkpoint(Some(checkpoint));
+            }
+            return Err(error);
+        }
+    };
+    let store_at_end = r.replace_constant_store(saved_store);
 
     Ok((
         ErgoTree {
@@ -552,6 +651,7 @@ fn parse_body(
             body,
         },
         template_start,
+        BodyOutcome { root, store_at_end },
     ))
 }
 
@@ -593,6 +693,75 @@ mod tests {
         }
     }
 
+    // ----- constant store kept on the reader -----
+
+    fn stored_types(r: &VlqReader) -> Option<Vec<crate::sigma_type::SigmaType>> {
+        match r.constant_store()? {
+            ConstantStore::Unrestored(store) => Some(
+                store
+                    .get::<super::super::StoredConstants>()?
+                    .iter()
+                    .map(|(tpe, _)| tpe.clone())
+                    .collect(),
+            ),
+            ConstantStore::Own(_) => None,
+        }
+    }
+
+    #[test]
+    fn parsed_tree_puts_the_previous_constant_store_back() {
+        // Sized and sizeless SigmaProp-rooted trees with one constant.
+        let pk = "08cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+        for hex_tree in [format!("1001{pk}7300"), format!("182601{pk}7300")] {
+            let bytes = hex::decode(&hex_tree).unwrap();
+            let mut r = VlqReader::new(&bytes).with_activated_script_version(3);
+            r.set_constant_pool_len(Some(7));
+            let tree = read_ergo_tree(&mut r).unwrap();
+            assert!(
+                !matches!(tree.body, opcode::Expr::Unparsed(_)),
+                "{hex_tree}"
+            );
+            assert_eq!(
+                r.constant_store(),
+                Some(&ConstantStore::Own(7)),
+                "{hex_tree}"
+            );
+        }
+    }
+
+    #[test]
+    fn wrapped_tree_leaves_its_constant_store() {
+        use crate::sigma_type::SigmaType;
+        // Rule 1001 (root Int) and an unknown method (container 12, method
+        // 127), each in a sized tree whose one constant is an Int.
+        for hex_tree in ["18050104007300", "1808010400db0c7f7300"] {
+            let bytes = hex::decode(hex_tree).unwrap();
+            let mut r = VlqReader::new(&bytes).with_activated_script_version(3);
+            r.set_constant_pool_len(Some(7));
+            let tree = read_ergo_tree(&mut r).unwrap();
+            assert!(matches!(tree.body, opcode::Expr::Unparsed(_)), "{hex_tree}");
+            assert!(r.is_empty(), "{hex_tree}");
+            assert_eq!(stored_types(&r), Some(vec![SigmaType::SInt]), "{hex_tree}");
+        }
+    }
+
+    #[test]
+    fn transaction_parse_keeps_its_constant_store_to_itself() {
+        // One input, no extension, one output with a sized script kept
+        // unparsed: the store it leaves stays inside the transaction parse.
+        let tx = format!("01{}00000000010118050104007300000000", "00".repeat(32));
+        let bytes = hex::decode(tx).unwrap();
+        let mut r = VlqReader::new(&bytes).with_activated_script_version(3);
+        r.set_constant_pool_len(Some(7));
+        let tx = crate::transaction::read_transaction(&mut r).unwrap();
+        assert!(matches!(
+            tx.output_candidates[0].ergo_tree().body,
+            opcode::Expr::Unparsed(_)
+        ));
+        assert!(r.is_empty());
+        assert_eq!(r.constant_store(), Some(&ConstantStore::Own(7)));
+    }
+
     // ledger: ORDER-constplaceholder
     #[test]
     fn constant_placeholder_bounds_jvm_verdicts_match() {
@@ -618,10 +787,11 @@ mod tests {
                         case["name"]
                     );
                     assert_eq!(reader.position(), bytes.len(), "{}", case["name"]);
+                    // A parsed tree puts the previous store back.
+                    assert_eq!(reader.constant_pool_len(), None);
                 }
                 verdict => panic!("unexpected JVM verdict {verdict}"),
             }
-            assert_eq!(reader.constant_pool_len(), None);
         }
     }
 }

@@ -44,7 +44,7 @@ fn parse_sizeless_inner_box_script(
     //    is hard-rejected here (Scala re-raises the sizeless `ValidationException` as a
     //    `SerializerException`), NOT folded into the enclosing size-delimited tree's
     //    wrap, so it must not mark the OUTER reader's checkpoint.
-    let saved_checkpoint = r.unresolved_method_checkpoint();
+    let saved_checkpoint = r.unresolved_method_checkpoint().cloned();
     let saved_version = r.ergo_tree_version();
     r.set_ergo_tree_version(Some(version));
     let result = parse_sizeless_inner_box_script_scoped(r, version, cseg);
@@ -79,11 +79,14 @@ fn parse_sizeless_inner_box_script_scoped(
     }
     // The inner tree's placeholders index its own constants, whatever pool the
     // enclosing parse has (`deserializeErgoTree` installs a fresh store).
-    let saved_pool_len = r.constant_pool_len();
-    r.set_constant_pool_len(Some(constants.len()));
+    // A failure here rejects the enclosing parse, so the store is put back
+    // either way.
+    let saved_store = r.replace_constant_store(Some(ergo_primitives::reader::ConstantStore::Own(
+        constants.len(),
+    )));
     let body = crate::opcode::parse_body_with_constants(r, version, &constants);
-    r.set_constant_pool_len(saved_pool_len);
-    let body = body?;
+    r.replace_constant_store(saved_store);
+    let (body, root) = body?;
     // Sizeless inner tree => version 0 (the caller ran rule 1012 first), so methods
     // resolve against the v5 registry; a v6-only OR genuinely-unknown id makes Scala
     // throw a method-resolution `ValidationException`, hardened by the caller.
@@ -98,7 +101,7 @@ fn parse_sizeless_inner_box_script_scoped(
     // resolving to one) is a sizeless `ValidationException` Scala re-raises as a
     // `SerializerException` — hardened by the caller. Mirrors the box-reader
     // `check_sigma_prop_root` gate for the top-level tree.
-    if let Some(tpe) = crate::ergo_tree::root_type::rule_1001_root_type_of(&body, &constants) {
+    if let Some(tpe) = root.rule_1001_type(&body, &constants) {
         if tpe != crate::sigma_type::SigmaType::SSigmaProp {
             return Err(ReadError::InvalidData(format!(
                 "nested box script: sizeless root has type {tpe:?}, expected SigmaProp (CheckDeserializedScriptIsSigmaProp, rule 1001)"
