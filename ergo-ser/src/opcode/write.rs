@@ -19,6 +19,7 @@ use super::types::{opcode_pattern, ArgPattern, Body, Expr, IrNode, Payload};
 /// valid Scala-produced trees never emit — this writer is consistent with that
 /// reader. Relation2 opcodes are `0x8F`–`0x94` (Lt/Le/Gt/Ge/Eq/Neq), `0xEC`
 /// (BinOr), `0xED` (BinAnd) and `0xF4` (BinXor) — keyed via `opcode_pattern`.
+#[inline]
 pub fn relation2_bool_pair(opcode: u8, a: &Expr, b: &Expr) -> Option<(bool, bool)> {
     if !is_relation2(opcode) {
         return None;
@@ -46,6 +47,7 @@ pub fn relation2_bool_pair(opcode: u8, a: &Expr, b: &Expr) -> Option<(bool, bool
 /// `HEIGHT > 5` element, a `ValUse`, a nested `Op` — returns `None`, so it stays
 /// the generic `0x83` `ConcreteCollection` whose items segregate individually
 /// (the `Coll[Int]` / mixed-`Coll[Boolean]` control paths).
+#[inline]
 pub fn concrete_bool_collection(node: &IrNode) -> Option<Vec<bool>> {
     if node.opcode != 0x83 {
         return None;
@@ -76,6 +78,7 @@ pub fn concrete_bool_collection(node: &IrNode) -> Option<Vec<bool>> {
 /// or the segregation store (`ValueSerializer.scala:362-370`), and a
 /// `Coll[Boolean]` of them counts as constants for the packed `0x85` form
 /// (`values.scala:871`). The writer never emits the opcode form.
+#[inline]
 pub fn boolean_leaf(expr: &Expr) -> Option<bool> {
     match expr {
         Expr::Op(IrNode {
@@ -93,6 +96,7 @@ pub fn boolean_leaf(expr: &Expr) -> Option<bool> {
 /// Whether `opcode` is written by `Relation2Serializer`: `Lt`/`Le`/`Gt`/`Ge`/
 /// `Eq`/`Neq` (`0x8F`–`0x94`), `BinOr` (`0xEC`), `BinAnd` (`0xED`) and
 /// `BinXor` (`0xF4`).
+#[inline]
 pub fn is_relation2(opcode: u8) -> bool {
     matches!(opcode_pattern(opcode), Some(ArgPattern::Relation2))
 }
@@ -101,6 +105,7 @@ pub fn is_relation2(opcode: u8) -> bool {
 /// node, in the generic `0x83` form: an all-boolean-constant
 /// `ConcreteCollection`, which [`write_expr_versioned`] writes as `0x85`
 /// anywhere else (see [`concrete_bool_collection`]).
+#[inline]
 pub fn relation2_operand_kept_generic(expr: &Expr) -> bool {
     matches!(expr, Expr::Op(node) if node.opcode == 0x83 && concrete_bool_collection(node).is_some())
 }
@@ -111,6 +116,7 @@ pub fn relation2_operand_kept_generic(expr: &Expr) -> bool {
 /// with no type arguments is a `ValDef` (`0xD6`) and is written as one.
 // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/values.scala#L1351
 // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/values.scala#L951
+#[inline]
 pub fn written_opcode(node: &IrNode) -> u8 {
     match &node.payload {
         Payload::MethodCall { args, .. } if args.is_empty() => 0xDB,
@@ -124,6 +130,7 @@ pub fn written_opcode(node: &IrNode) -> u8 {
 /// match only: a cast whose input is not a constant keeps its own opcode and
 /// serializer. The version is compared as a signed byte, as the JVM does.
 // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/serialization/ValueSerializer.scala#L157-L170
+#[inline]
 pub fn serializable_expr(expr: &Expr, tree_version: u8) -> &Expr {
     match expr {
         Expr::Op(IrNode {
