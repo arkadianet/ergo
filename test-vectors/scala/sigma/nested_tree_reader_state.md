@@ -103,6 +103,71 @@ throws `ConstraintFailed` for a `Long` binding (a hard reject, sized or not).
   (or one in its register) binds the same id as a `Boolean` first, so the
   comparison parses.
 
+## Register items typed where they are read
+
+A register or context-extension value is read with `r.getValue()` and cast
+to `EvaluatedValue` at its outer node only, so a `Tuple` (`0x86`) or
+`ConcreteCollection` (`0x83`) can hold a `ConstantPlaceholder`.
+`ConstantPlaceholderSerializer.parse` gives the placeholder the type of the
+constant store current where it is read, and `CheckV6Type` (rule 1019) checks
+the value's type from those item types. A box value later in the same tuple
+whose script is kept unparsed can leave its own store installed, but the
+placeholder's type stays the one it was read with.
+
+Each value is `Tuple(box A, placeholder 0, box B)` (or a variant), where box
+A's script is kept unparsed and leaves a one-entry store (`Int`, `Long` or
+`UnsignedBigInt`), and box B's script, also kept unparsed, leaves another
+(`b_empty`: no constants). Prefixes: `cand_` a box candidate, `txout_` an
+output register, `txext_` a context-extension value, `tree_body_box_` and
+`sized_tree_body_box_` a box constant in a script body, `const_box_` a box
+constant.
+
+- `*_b_empty`, `*_b_long`, `*_a_int2_ph1_b_long`, `*_plus_*`: accepted; the
+  placeholder keeps the type and index bound of box A's store.
+- `*_a_ubi_b_int`, `*_nested_a_ubi_*`: rejected by rule 1019 for the
+  `UnsignedBigInt` placeholder, also inside a nested tuple; `*_a_int_b_ubi`
+  is accepted. Under a size bit (`sized_tree_body_box_a_ubi_b_int`) the
+  script is kept unparsed, so spending it fails.
+- `*_ctrl`, `*_no_b_ctrl`: controls without box B, or with a box B whose
+  script parses.
+- `*_coll_tuple_*`: the same inside a `Coll[(Box, T)]`; a collection item's
+  type must equal the declared item type.
+
+## Register items kept as expressions
+
+Every item of such a `Tuple` or `ConcreteCollection` that is not an evaluated
+value keeps the type its node was built with, and rule 1019 judges the value
+by those types. That includes a type that keeps a type variable: `Option.map`,
+`Option.filter` or `Coll.get` on a receiver of another type is built with the
+type `Option[R]`.
+
+Prefixes: `item_type_cand_` a box candidate, `item_type_*_txout` and
+`item_type_*_txext` an output register and a context-extension value,
+`item_type_tree_v0u_`/`v0s_`/`v3u_`/`v3s_` a box constant in a version 0 or
+3 script without (`u`) or with (`s`) a size bit, `item_type_cc_` an `0x83`
+collection item.
+
+- `optmap`, `optfilter`, `gsome`, `gnone`, `getreg`, `getvar`, `ctxheaders`,
+  `tounsigned`, `collget`, `apply_opt`, `if_opt_then`, `valuse_opt`: an item
+  of type `Option`, `Header` or `UnsignedBigInt`, rejected by a validation
+  rule. With a size bit the script is kept unparsed instead, and spending it
+  fails (`item_type_reduce_*`).
+- `*_on_int`, `*_on_any`: the same calls on a receiver that is not an
+  `Option` or collection; rejected for the `Option[R]` type.
+- `apply_int`, `valuse_of_earlier_item`: a function application, and a use
+  of a binding from an earlier item of the same value; accepted.
+- `*_ctrl`, `optget`, `optgetorelse*`, `byindex_tuple`, `if_int_then_opt_else`:
+  controls of a type without those types; accepted.
+
+## Box values of one script share its constants
+
+`shared_store_*`: several box constants in one script body that keep the
+script's constants for their registers, with placeholders between them; a box
+whose script is kept unparsed and leaves another store between them
+(`a2`, `a2b`, `a9`); `Coll[Box]` and `(Box, Box)` constants; boxes nested in
+registers of boxes; and inner scripts, sized or not, with box constants of
+their own. Each row is read (`ergo_tree`) and reduced (`reduce`).
+
 ## Box index of 32768 or more
 
 `ErgoBox.sigmaSerializer.parse` reads the index with `getUShort` and keeps it
@@ -146,3 +211,10 @@ box candidate read from the wire), as `P:<reduced proposition>|<cost>`.
   `R3` and `==` read the retained bytes or the negative `Short` and evaluate;
   `Global.serialize` of the box, alone or in a collection, writes it and
   throws `IllegalArgumentException` for 32768 and 65535.
+- `sized_tree_body_box_*`, `ev_self_plain_*`: reductions of the register item
+  rows above. `ev_self_r4_*` and `ev_ext_*` read such a register or extension
+  value at evaluation; both sides fail there (sigma-state on the
+  `ConstantPlaceholder` item, which is not an evaluated value), so the item
+  type matters only to parsing.
+- `item_type_reduce_*`, `shared_store_*`: reductions of the register item
+  rows and the shared-store rows above, with the JVM's result and cost.

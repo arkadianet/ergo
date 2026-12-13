@@ -37,5 +37,5 @@ pub use write::{
     write_expr_segregating, write_expr_versioned, written_opcode, ConstantSink,
 };
 
-pub(crate) use parse::{parse_body_with_constants, ParsedRoot};
+pub(crate) use parse::{parse_body_with_constants, parse_value_expr, ParsedRoot, ValueTypes};
 pub(crate) use types::{check_array_length, MAX_EXPR_DEPTH};
