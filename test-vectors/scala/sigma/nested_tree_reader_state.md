@@ -45,6 +45,24 @@ the box constant take their type and index bound from that store.
   script body, one a script kept unparsed left behind, or none (an empty store,
   `ArrayIndexOutOfBoundsException`) at the top of a transaction or in a
   script's segregated constants.
+- `typed_*_no_store`, `*_no_store`: outside any script (a context extension or
+  register value, a box candidate, a standalone constant, or a box in a
+  script's segregated constants) the reader holds an empty store, so every
+  placeholder throws `ArrayIndexOutOfBoundsException`, also one under a typed
+  node (`Upcast`, `BoolToSigmaProp`, `SizeOf`) inside a tuple or collection.
+- `*_after_left_store`, `*_past_left_store`, `*_left_store`: a store left by a
+  script kept unparsed types and bounds the placeholders of later register
+  values, standalone or in a box candidate, and of box registers inside the
+  segregated constants of a later script, which are read before that script
+  installs its own store.
+- `failure_before_constants_*`, `*_kept_over_failure_before_constants`,
+  `*_kept_over_position_limit`, `upcast_after_failure_before_constants*`: a
+  size-delimited box script that throws before it installs its own store (an
+  `Option` constant in a version 0 script, or the 4096-byte position limit) is kept unparsed and leaves the store that was
+  current before it: the enclosing script's own, or one an earlier script
+  left. Placeholders read after it take their bound and type from that store;
+  in a version 0 script an `Int` placeholder compared with a `Long` gets an
+  `Upcast`, which changes the written transaction and its id.
 - `fuzz_*`: the fuzz inputs that found the divergence. `fuzz_rt303b` is
   rejected by the builder's SameType check on `EQ(box, ValDef(...))`, whose
   function type needs a binding made before the box. The node test skips this
@@ -61,3 +79,24 @@ parsed, which writes context extension values, output registers and parsed
 output scripts, so a transaction holding such a box value in any of those is
 rejected. A box inside a script kept unparsed is written verbatim and
 accepted; a standalone constant or box candidate parses (its write fails).
+
+## Evaluation (`nested_tree_reader_state_eval.tsv`)
+
+Results of the oracle's `reduce` surface (the tree reduced against a fixed
+dummy context) and `reduce_ctx` surface (a context extension and a `SELF`
+box candidate read from the wire), as `P:<reduced proposition>|<cost>`.
+
+- `body_box_register_tuple_placeholder*`, `box_script_register_tuple_placeholder_own`,
+  `upcast_after_*`: trees accepted with a placeholder typed by a store current
+  at that point reduce; the box value is never read again by sigma-state. The
+  node reads an `SBox` constant again when it evaluates it, under the store
+  kept with the value for this purpose (`BoxReadStore`).
+- `body_box_script_kept_unparsed_by_position_limit`: the JVM reduces the tree.
+  The node's test skips this row: the box's script is kept unparsed because
+  its 4096-byte window runs past the end of the box, and the node's second
+  read of the box from its own bytes fails there. This predates the change.
+- `deserialized_*_index_*`: `Global.deserializeTo[Box]` of a box whose index
+  is 32767, 32768 or 65535. `id`, `bytes`, `bytesWithoutRef`, `creationInfo`,
+  `R3` and `==` read the retained bytes or the negative `Short` and evaluate;
+  `Global.serialize` of the box, alone or in a collection, writes it and
+  throws `IllegalArgumentException` for 32768 and 65535.

@@ -26,6 +26,9 @@ fn node_verdict(surface: &str, bytes: &[u8]) -> Result<Option<String>, String> {
             ergo_tree::check_tree_version_supported(&tree, 3).map_err(|e| format!("{e:?}"))?;
             ergo_tree::check_resolvable_methods(&tree).map_err(|e| format!("{e:?}"))?;
             ergo_tree::check_sigma_prop_root(&tree).map_err(|e| format!("{e:?}"))?;
+            // Like the JVM surface (`deserializeErgoTree(bytes)`), this reads
+            // one tree from the front of the input; the written bytes below
+            // compare how far each side read it.
             ergo_tree::write_ergo_tree(&mut w, &tree)
         }
         "transaction" => {
@@ -75,15 +78,19 @@ fn nested_tree_reader_state_matches_jvm_verdicts() {
                 if matches!(surface, "ergo_tree" | "transaction") {
                     let expected = (detail != "-").then(|| detail.to_string());
                     assert_eq!(written, expected, "{name}: written bytes");
-                } else if detail == "-" {
-                    assert_eq!(written, None, "{name}: the JVM write fails");
+                } else {
+                    assert_eq!(
+                        written.is_some(),
+                        detail != "-",
+                        "{name}: the JVM write {detail}"
+                    );
                 }
             }
             other => panic!("{name}: unknown verdict {other}"),
         }
         checked += 1;
     }
-    assert_eq!(checked, 43);
+    assert_eq!(checked, 90);
 }
 
 /// A box value whose index is 32768 or more parses; only writing it fails,
