@@ -1177,6 +1177,7 @@ mod tests {
                 has_size,
                 constant_segregation: false,
                 reserved_header_bits: 0,
+                has_deserialize: Default::default(),
                 constants: vec![],
                 body,
             };
@@ -1433,6 +1434,7 @@ mod tests {
                 has_size: true,
                 constant_segregation: false,
                 reserved_header_bits: 0,
+                has_deserialize: Default::default(),
                 constants: vec![],
                 body,
             };

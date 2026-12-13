@@ -971,6 +971,7 @@ fn parse_node_value(
             // Scala: type first, then id (DeserializeContextSerializer.scala:20-21)
             let tpe = read_type(r)?;
             let id = r.get_u8()?;
+            r.note_deserialize_node();
             Payload::DeserializeContext { id, tpe }
         }
 
@@ -995,6 +996,8 @@ fn parse_node_value(
             } else {
                 None
             };
+            // Set after the default is read (DeserializeRegisterSerializer.scala:31).
+            r.note_deserialize_node();
             Payload::DeserializeRegister {
                 reg_id,
                 tpe,

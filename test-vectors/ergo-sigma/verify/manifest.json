@@ -70,7 +70,10 @@
     "test-vectors/ergo-sigma/verify/fix-responses.jsonl": "24f6cfaeb4b94cf907a2e1f3920a0a1a75c140d705b2c3785094187fb4d59648",
     "test-vectors/ergo-sigma/verify/rent-cases.json": "e531942119a3f65a64c8c79492db1da3ce1494701a678ea90debc1d834d141e3",
     "test-vectors/ergo-sigma/verify/rent-requests.jsonl": "dc9ce4bfb13882058678a78e65891154fa169198916d15802aca1cf7b8ceef72",
-    "test-vectors/ergo-sigma/verify/rent-responses.jsonl": "f5fc59c037900f934d6a1dc28b52597a7d0c0f073b90986a62b3a3e9bc01d3b8"
+    "test-vectors/ergo-sigma/verify/rent-responses.jsonl": "f5fc59c037900f934d6a1dc28b52597a7d0c0f073b90986a62b3a3e9bc01d3b8",
+    "test-vectors/ergo-sigma/verify/deserialize-flag-requests.jsonl": "cf64aa089cfb1743cfe7ce7ca57eadcfc1eb9e7a2699fb90e3c23b1fa291cb7e",
+    "test-vectors/ergo-sigma/verify/deserialize-flag-responses.jsonl": "f98619ce53c8d815f8f8c02fb49267857be7c3b9b99ad86eae5a1ab18b386952",
+    "test-vectors/ergo-sigma/verify/deserialize-flag-cases.json": "63e1ee5b557ccbe1fd84d8af23ab316466674480a27c973ef936fb658c000ec9"
   },
   "rent_run": {
     "files": [
@@ -90,5 +93,23 @@
     "skipped": 0,
     "failed": 0,
     "reproduction_check": "Re-captured at 6.0.6 from the checked-in requests; a same-setup 6.0.2 run reproduces every checked-in field of all 32 responses. 6.0.2 vs 6.0.6 differ only in fix-cases[5] (rent-enabled-storage-factor-string) failure_class/rejection_detail: circe 0.13.0 -> 0.14.15 renamed the request-decoding DecodingFailure class; verdict RejectOther unchanged. responses.jsonl/fix-responses.jsonl and cases.json/fix-cases.json keep their recorded 9-field schema; the script's additional wrapped_rule_id, wrapped_rule_args and evaluator_failure_block_cost fields are not recorded there."
+  },
+  "deserialize_flag_run": {
+    "files": [
+      "test-vectors/ergo-sigma/verify/deserialize-flag-requests.jsonl",
+      "test-vectors/ergo-sigma/verify/deserialize-flag-responses.jsonl",
+      "test-vectors/ergo-sigma/verify/deserialize-flag-cases.json"
+    ],
+    "command": "scala-cli run scripts/jvm_evaluated_value_oracle/EvaluatedValueOracle.scala --server=false -- verify < test-vectors/ergo-sigma/verify/deserialize-flag-requests.jsonl > test-vectors/ergo-sigma/verify/deserialize-flag-responses.jsonl",
+    "artifacts": "sigma-state 6.0.6 from Maven Central; ergo-core, ergo-wallet and avldb 6.0.6 published locally with sbt publishLocal (tag v6.0.6, ergo 23aabead88774d27f2c9190ace3c9abbc8f1d5cb)",
+    "script_sha256": "b16454cc77645aac499d9c06d8dbfd26a93dc99369368a9a96c9d8daf6770c93",
+    "scala_cli": "1.12.1",
+    "jvm": "OpenJDK 21.0.13.1 (21.0.13.1+2-1-24.04.1-Ubuntu)",
+    "timestamp_utc": "2026-12-13T05:31:09+00:00",
+    "selected": 20,
+    "executed": 20,
+    "skipped": 0,
+    "failed": 0,
+    "reproduction_check": "The same requests with sigma-state, ergo-core and ergo-wallet 6.0.7 (ergo-core and ergo-wallet published locally) give identical records on every field. deserialize-flag-cases.json pairs each request with its full 6.0.6 record."
   }
 }

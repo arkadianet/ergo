@@ -31,6 +31,7 @@ fn parseable_tree_true() -> ErgoTree {
         has_size: false,
         constant_segregation: false,
         reserved_header_bits: 0,
+        has_deserialize: Default::default(),
         constants: vec![],
         body: Expr::Const {
             tpe: SigmaType::SSigmaProp,
@@ -45,6 +46,7 @@ fn parseable_tree_false() -> ErgoTree {
         has_size: false,
         constant_segregation: false,
         reserved_header_bits: 0,
+        has_deserialize: Default::default(),
         constants: vec![],
         body: Expr::Const {
             tpe: SigmaType::SSigmaProp,

@@ -127,6 +127,9 @@ pub struct VlqReader<'a> {
     /// have depended on bytes past the ones it consumed. See
     /// [`degraded_trees`](Self::degraded_trees).
     degraded_trees: usize,
+    /// Scala's `SigmaByteReader.wasDeserialize`; see
+    /// [`was_deserialize`](Self::was_deserialize).
+    was_deserialize: bool,
 }
 
 /// A [`VlqReader`]'s whole state at one point of its input, to return to with
@@ -149,6 +152,7 @@ pub struct ReaderMark {
     strict_method_resolution: bool,
     header_spans: Option<usize>,
     degraded_trees: usize,
+    was_deserialize: bool,
 }
 
 /// Errors produced while decoding a Scorex-style byte stream.
@@ -234,6 +238,9 @@ pub struct UnresolvedMethodCheckpoint {
     /// The constant store at the throw ([`VlqReader::constant_store`]), which
     /// Scala's reader keeps when the tree is then kept unparsed.
     pub constant_store: Option<ConstantStore>,
+    /// [`VlqReader::was_deserialize`] at the throw, which Scala's reader
+    /// keeps likewise.
+    pub was_deserialize: bool,
 }
 
 /// Scala's `SigmaByteReader.constantStore` as the ErgoTree reader tracks it.
@@ -329,6 +336,7 @@ impl<'a> VlqReader<'a> {
             activated_script_version: None,
             strict_method_resolution: false,
             degraded_trees: 0,
+            was_deserialize: false,
         }
     }
 
@@ -353,6 +361,7 @@ impl<'a> VlqReader<'a> {
             strict_method_resolution,
             header_spans,
             degraded_trees,
+            was_deserialize,
         } = self;
         ReaderMark {
             pos: *pos,
@@ -371,6 +380,7 @@ impl<'a> VlqReader<'a> {
             strict_method_resolution: *strict_method_resolution,
             header_spans: header_spans.as_ref().map(Vec::len),
             degraded_trees: *degraded_trees,
+            was_deserialize: *was_deserialize,
         }
     }
 
@@ -396,6 +406,7 @@ impl<'a> VlqReader<'a> {
             strict_method_resolution,
             header_spans,
             degraded_trees,
+            was_deserialize,
         } = self;
         *pos = mark.pos;
         *position_limit = mark.position_limit;
@@ -417,6 +428,7 @@ impl<'a> VlqReader<'a> {
             (None, Some(_)) => {}
         }
         *degraded_trees = mark.degraded_trees;
+        *was_deserialize = mark.was_deserialize;
     }
 
     /// Record a tree kept unparsed; see [`degraded_trees`](Self::degraded_trees).
@@ -434,6 +446,26 @@ impl<'a> VlqReader<'a> {
     /// tree read in between was parsed from exactly the bytes it consumed.
     pub fn degraded_trees(&self) -> usize {
         self.degraded_trees
+    }
+
+    /// Scala's `SigmaByteReader.wasDeserialize`: set by every
+    /// `DeserializeContext` or `DeserializeRegister` node read, and taken by
+    /// the ErgoTree reader as the tree's `hasDeserialize`. The reader saves
+    /// and clears it before a tree's body and puts it back only when the body
+    /// parses, so a body given up leaves the flag as it was at the throw.
+    /// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/serialization/ErgoTreeSerializer.scala#L160-L168>
+    pub fn was_deserialize(&self) -> bool {
+        self.was_deserialize
+    }
+
+    /// Record a `DeserializeContext` or `DeserializeRegister` node read.
+    pub fn note_deserialize_node(&mut self) {
+        self.was_deserialize = true;
+    }
+
+    /// Set [`was_deserialize`](Self::was_deserialize), returning the old value.
+    pub fn replace_was_deserialize(&mut self, value: bool) -> bool {
+        std::mem::replace(&mut self.was_deserialize, value)
     }
 
     /// Resolve embedded-expression methods eagerly, at Scala's serializer boundary.
@@ -553,6 +585,7 @@ impl<'a> VlqReader<'a> {
                 scala_level: self.scala_level,
                 leaked_levels: self.leaked_levels,
                 constant_store: self.constant_store.clone(),
+                was_deserialize: self.was_deserialize,
             });
         }
     }

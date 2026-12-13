@@ -613,6 +613,28 @@ mod tests {
         assert_eq!(refused, 3);
     }
 
+    /// Scripts whose `hasDeserialize` is the reader's flag rather than the
+    /// deserialize nodes the body holds: a box script in the body that is
+    /// kept unparsed does not put the flag back. Six of the twenty records
+    /// differ from what the nodes alone give.
+    #[test]
+    fn verify_deserialize_flag_jvm_fixtures_match() {
+        let cases: Vec<Value> = serde_json::from_str(include_str!(
+            "../../../test-vectors/ergo-sigma/verify/deserialize-flag-cases.json"
+        ))
+        .unwrap();
+        assert_eq!(cases.len(), 20);
+        for case in &cases {
+            let result = actual(&case["request"]);
+            assert_eq!(
+                comparable(&result.to_string()),
+                comparable(&case["expected"].to_string()),
+                "{}",
+                case["name"]
+            );
+        }
+    }
+
     #[test]
     fn verify_rent_jvm_fixtures_block_costs_match() {
         for case in fixtures()

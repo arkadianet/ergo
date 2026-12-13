@@ -442,6 +442,7 @@ impl ContractTemplate {
             has_size: tree_version > 0,
             constant_segregation: true,
             reserved_header_bits: 0,
+            has_deserialize: Default::default(),
             constants,
             body: self.expression_tree.clone(),
         })

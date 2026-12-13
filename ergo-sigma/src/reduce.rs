@@ -309,8 +309,11 @@ fn reduce_ergo_tree_inner(
     // before choosing context1 or context. VersionContext.current.isV6Activated
     // (activation >= 3) retains the charge; earlier activation discards it only
     // AFTER the limit check, even for deserialize nodes on dead branches.
+    // Scala forks on `ErgoTree.hasDeserialize`, which for a tree read from
+    // bytes is the reader's flag rather than the nodes the body holds.
+    let has_deserialize = super::evaluator::tree_has_deserialize(ergo_tree);
     let mut soft_fork_cost = None;
-    if super::evaluator::reads_deserialize_node(&ergo_tree.body) {
+    if has_deserialize {
         // Scala costs `ergoTree.bytes.length` — the ORIGINAL bytes the tree was
         // deserialized from (`ErgoTree.propositionBytes`, Interpreter.scala:246),
         // NOT a re-serialization. On the consensus spend path `self_box` is the
@@ -388,11 +391,12 @@ fn reduce_ergo_tree_inner(
             // The evaluator substitutes deserialize nodes bottom-up before the first
             // expression charge, adding 2 BC per embedded script byte after the
             // whole-tree charge above. These aligned charges survive the eval snap.
-            match super::evaluator::reduce_expr_with_cost(
+            match super::evaluator::reduce_script_with_cost(
                 &ergo_tree.body,
                 ctx,
                 &ergo_tree.constants,
                 cost,
+                Some(has_deserialize),
             ) {
                 Ok(prop) => prop,
                 Err(super::evaluator::EvalError::SigmaValidation { rule_id, args })
@@ -479,6 +483,7 @@ mod tests {
             has_size: false,
             constant_segregation: false,
             reserved_header_bits: 0,
+            has_deserialize: Default::default(),
             constants: Vec::new(),
             body: Expr::Const { tpe, val },
         }
@@ -490,6 +495,7 @@ mod tests {
             has_size: false,
             constant_segregation: true,
             reserved_header_bits: 0,
+            has_deserialize: Default::default(),
             constants,
             body: Expr::Op(IrNode {
                 opcode: 0x73,
@@ -558,6 +564,7 @@ mod tests {
             has_size: false,
             constant_segregation: false,
             reserved_header_bits: 0,
+            has_deserialize: Default::default(),
             constants: Vec::new(),
             body: Expr::Op(IrNode {
                 opcode: 0xFF, // arbitrary non-placeholder opcode
@@ -655,6 +662,7 @@ mod tests {
             has_size: false,
             constant_segregation: true,
             reserved_header_bits: 0,
+            has_deserialize: Default::default(),
             constants: vec![
                 (SigmaType::SBoolean, SigmaValue::Boolean(true)),
                 (SigmaType::SBoolean, SigmaValue::Boolean(true)),
@@ -764,6 +772,7 @@ mod tests {
             has_size: false,
             constant_segregation: false,
             reserved_header_bits: 0,
+            has_deserialize: Default::default(),
             constants: vec![],
             body: Expr::Op(IrNode {
                 opcode: 0x95, // If
@@ -929,6 +938,7 @@ mod pre_reduction_check_tests {
             has_size: false,
             constant_segregation: false,
             reserved_header_bits: 0,
+            has_deserialize: Default::default(),
             constants: Vec::new(),
             body: Expr::Const {
                 tpe: SigmaType::SSigmaProp,
@@ -980,6 +990,7 @@ mod pre_reduction_check_tests {
             has_size: false,
             constant_segregation: true,
             reserved_header_bits: 0,
+            has_deserialize: Default::default(),
             constants: vec![
                 (SigmaType::SSigmaProp, p2pk_trivial()),
                 (
@@ -1831,6 +1842,7 @@ mod soft_fork_condition_tests {
             has_size: false,
             constant_segregation: false,
             reserved_header_bits: 0,
+            has_deserialize: Default::default(),
             constants: Vec::new(),
             body: Expr::Op(IrNode {
                 opcode: 0xB0, // Fold
