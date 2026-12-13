@@ -195,9 +195,11 @@ pub(crate) fn value_to_typed_sigma(
         // the v6 method gate on SGlobal.serialize). `to_header` rebuilds the
         // wire `Header` from the eval carrier; `write_header` emits the bytes
         // and `serialize_put_cost(SHeader)` charges the matching put costs.
+        // The retained slice rides along (the write ignores it), so a header
+        // that goes back to a `Value` keeps it.
         Value::Header(h) => Ok((
             SigmaType::SHeader,
-            SigmaValue::Header(Box::new(h.to_header()), h.id),
+            SigmaValue::Header(Box::new(h.to_header()), h.id, h.received_bytes.clone()),
         )),
         // Native `Coll[Header]` carrier (e.g. CONTEXT.headers) — the standard
         // runtime source of header collections. Convert each element to the
@@ -208,7 +210,9 @@ pub(crate) fn value_to_typed_sigma(
         Value::CollHeader(headers) => {
             let vals = headers
                 .iter()
-                .map(|h| SigmaValue::Header(Box::new(h.to_header()), h.id))
+                .map(|h| {
+                    SigmaValue::Header(Box::new(h.to_header()), h.id, h.received_bytes.clone())
+                })
                 .collect();
             Ok((
                 SigmaType::SColl(Box::new(SigmaType::SHeader)),
@@ -729,14 +733,17 @@ pub fn sigma_to_value(tpe: &SigmaType, val: &SigmaValue) -> Result<Value, EvalEr
         // SHeader value -> Value::Header. The id carried by the parsed
         // `SigmaValue::Header` is Blake2b256 over the RETAINED input slice
         // (Scala `ErgoHeader.serializedId`), so carry it through rather than
-        // re-hashing a canonical re-serialization. Version-agnostic: the v3+
+        // re-hashing a canonical re-serialization, together with the slice
+        // itself (`EvalHeader::received_bytes`). Version-agnostic: the v3+
         // (isV3OrLaterErgoTreeVersion) gate is enforced by the evaluator
         // callers that materialize an SHeader value (getVar / constant eval /
         // deserializeTo), which carry the ErgoTree version; this converter
         // does not.
-        (SigmaType::SHeader, SigmaValue::Header(h, id)) => Ok(Value::Header(Box::new(
-            crate::evaluator::types::EvalHeader::from_header(h, *id),
-        ))),
+        (SigmaType::SHeader, SigmaValue::Header(h, id, received)) => {
+            let mut header = crate::evaluator::types::EvalHeader::from_header(h, *id);
+            header.received_bytes = received.clone();
+            Ok(Value::Header(Box::new(header)))
+        }
         _ => Err(EvalError::UnsupportedConstant(tpe.clone())),
     }
 }

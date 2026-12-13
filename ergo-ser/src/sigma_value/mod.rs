@@ -214,11 +214,25 @@ pub enum SigmaValue {
     /// over the input bytes, not a re-serialization, so a header whose
     /// non-canonical field encoding canonicalizes on re-serialize still keeps
     /// the reference's identity basis (`CHeader.equals`/`hashCode` are
-    /// id-based). (De)serialized via `read_header`/`write_header`. Only
+    /// id-based). (De)serialized via `read_sigma_header`/`write_sigma_header`
+    /// (sigma-state's codec, which bounds and writes a v1 PoW distance
+    /// differently from the node's header codec). Only
     /// reachable on v6 (ErgoTree v3+) trees: Scala gates
     /// `DataSerializer.{de,}serialize(SHeader)` on `isV3OrLaterErgoTreeVersion`,
     /// enforced by the evaluator at the value-materialization boundary.
-    Header(Box<crate::header::Header>, [u8; 32]),
+    ///
+    /// The third field is the retained slice itself (Scala `ErgoHeader.bytes`
+    /// of a parsed header), `Some` for every header [`read_value`] returns and
+    /// `None` for one built from fields. No verdict, id, cost or write reads
+    /// it: writes emit the fields (`DataSerializer.serialize(SHeader)` does
+    /// too, so a non-canonical slice canonicalizes on write) and the id
+    /// already carries the slice's identity. It is kept for callers that need
+    /// the value as the reference holds it.
+    Header(
+        Box<crate::header::Header>,
+        [u8; 32],
+        Option<std::sync::Arc<[u8]>>,
+    ),
 }
 
 impl SigmaValue {
@@ -370,9 +384,10 @@ pub fn write_value_versioned(
         }
         // SHeader: full block-header data format (Scala DataSerializer ->
         // ErgoHeader.sigmaSerializer). The v3+ gate is enforced by the
-        // evaluator before this point.
-        (SigmaType::SHeader, SigmaValue::Header(h, _)) => {
-            crate::header::write_header(w, h)?;
+        // evaluator before this point. A v1 PoW distance of zero is written as
+        // an empty field here, where the node's header codec writes `0x00`.
+        (SigmaType::SHeader, SigmaValue::Header(h, ..)) => {
+            crate::header::write_sigma_header(w, h)?;
         }
         (SigmaType::SString, SigmaValue::Str(s)) => {
             w.put_u32(s.len() as u32);
@@ -586,7 +601,10 @@ fn read_value_in_frame(
         // never wrapped. SANTA wire/v6
         // `ErgoTree.sheader_constant_v3_malformed_pk_reject`: the JVM rejects
         // a v3 SHeader constant whose pk carries an invalid SEC1 prefix; we
-        // accepted while this surfaced as a wrap-able InvalidData.
+        // accepted while this surfaced as a wrap-able InvalidData. The same
+        // holds for a v1 PoW distance at or above 2^255: sigma-state's
+        // `toSignedBigIntValueExact` throws an ArithmeticException, which no
+        // catch on the tree path covers either.
         SigmaType::SHeader => {
             // Inside a pre-v3 tree `DataSerializer`'s `SHeader` case is gated
             // off (`DataSerializer.scala:39`) and the fallback's
@@ -599,7 +617,7 @@ fn read_value_in_frame(
                 ));
             }
             let start = r.position();
-            let h = crate::header::read_header(r)
+            let h = crate::header::read_sigma_header(r)
                 .map_err(|e| ReadError::HardReject(format!("SHeader value: {e}")))?;
             let end = r.position();
             // Scala `ErgoHeader.sigmaSerializer.parse` captures the exact input
@@ -608,9 +626,11 @@ fn read_value_in_frame(
             // are id-based. Hash the retained slice, not a re-serialization —
             // the two differ whenever a non-canonical field encoding
             // canonicalizes on write (e.g. a `0x00`-lead identity pk with
-            // garbage trailing bytes).
-            let id = *ergo_primitives::digest::blake2b256(r.data_slice(start, end)).as_bytes();
-            Ok(SigmaValue::Header(Box::new(h), id))
+            // garbage trailing bytes). The slice is kept as well, as Scala
+            // keeps it as `ErgoHeader.bytes`.
+            let slice = r.data_slice(start, end);
+            let id = *ergo_primitives::digest::blake2b256(slice).as_bytes();
+            Ok(SigmaValue::Header(Box::new(h), id, Some(slice.into())))
         }
         SigmaType::SFunc { .. } => Err(ReadError::SigmaValidation {
             rule_id: 1009,
@@ -867,5 +887,93 @@ mod tests {
         let mut w = VlqWriter::new();
         write_value(&mut w, &SigmaType::SByte, &SigmaValue::Byte(-1)).unwrap();
         assert_eq!(w.result(), [0xFF]); // -1 as u8
+    }
+
+    /// An `SHeader` value keeps the exact slice it was read from (Scala's
+    /// `ErgoHeader.bytes`), alone and as a `Coll[Header]` item, and its id is
+    /// that slice's Blake2b256. The write is unchanged: it emits the fields in
+    /// sigma-state's form, so a v1 `d` received as `01 00` (zero in one byte)
+    /// or with a leading zero byte comes back canonical.
+    #[test]
+    fn sheader_value_keeps_its_received_slice() {
+        use crate::autolykos::AutolykosSolution;
+        use crate::header::Header;
+        use ergo_primitives::digest::{blake2b256, ADDigest, Digest32, ModifierId};
+
+        let header = |d: Vec<u8>| Header {
+            version: 1,
+            parent_id: ModifierId::from_bytes([0x01; 32]),
+            ad_proofs_root: Digest32::from_bytes([0x02; 32]),
+            transactions_root: Digest32::from_bytes([0x03; 32]),
+            state_root: ADDigest::from_bytes([0x04; 33]),
+            timestamp: 1_672_531_200_000,
+            extension_root: Digest32::from_bytes([0x05; 32]),
+            n_bits: 0x1a01_7660,
+            height: 100_000,
+            votes: [0, 0, 0],
+            unparsed_bytes: Vec::new(),
+            solution: AutolykosSolution::V1 {
+                pk: GroupElement::from_bytes(SECP256K1_GENERATOR),
+                w: GroupElement::from_bytes(SECP256K1_GENERATOR),
+                nonce: [0xBB; 8],
+                d,
+            },
+        };
+        let write = |h: &Header| {
+            let mut w = VlqWriter::new();
+            write_value(
+                &mut w,
+                &SigmaType::SHeader,
+                &SigmaValue::Header(Box::new(h.clone()), [0; 32], None),
+            )
+            .unwrap();
+            w.result()
+        };
+        // Everything up to the d length byte, then the received d.
+        let with_d = |canonical: &[u8], d_len: usize, received_d: &[u8]| {
+            let mut bytes = canonical[..canonical.len() - 1 - d_len].to_vec();
+            bytes.push(received_d.len() as u8);
+            bytes.extend_from_slice(received_d);
+            bytes
+        };
+        let max = [&[0x7f][..], &[0xff; 31]].concat();
+        let zero = write(&header(Vec::new()));
+        let top = write(&header(max.clone()));
+        let cases = [
+            (zero.clone(), zero.clone()),
+            (with_d(&zero, 0, &[0x00]), zero.clone()),
+            (with_d(&top, 32, &[&[0x00][..], &max].concat()), top.clone()),
+        ];
+        for (received, canonical) in &cases {
+            let mut r = VlqReader::new(received);
+            let value = read_value(&mut r, &SigmaType::SHeader).unwrap();
+            assert!(r.is_empty());
+            let SigmaValue::Header(_, id, Some(slice)) = &value else {
+                panic!("expected a header with its slice, got {value:?}");
+            };
+            assert_eq!(&slice[..], &received[..]);
+            assert_eq!(*id, *blake2b256(received).as_bytes());
+            let mut w = VlqWriter::new();
+            write_value(&mut w, &SigmaType::SHeader, &value).unwrap();
+            assert_eq!(&w.result(), canonical);
+        }
+
+        let mut coll = vec![cases.len() as u8];
+        for (received, _) in &cases {
+            coll.extend_from_slice(received);
+        }
+        let mut r = VlqReader::new(&coll);
+        let value = read_value(&mut r, &SigmaType::SColl(Box::new(SigmaType::SHeader))).unwrap();
+        assert!(r.is_empty());
+        let SigmaValue::Coll(CollValue::Values(items)) = value else {
+            panic!("expected a Coll of values, got {value:?}");
+        };
+        assert_eq!(items.len(), cases.len());
+        for (item, (received, _)) in items.iter().zip(&cases) {
+            let SigmaValue::Header(_, _, Some(slice)) = item else {
+                panic!("expected a header with its slice, got {item:?}");
+            };
+            assert_eq!(&slice[..], &received[..]);
+        }
     }
 }

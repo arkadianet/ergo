@@ -18,6 +18,9 @@ Copyright (c) 2026 The SANTA Authors; its license is reproduced in
 | `transaction/v6/authored/` | `vectors/transaction/v6/authored/` at commit `a7a128bb` | `ergo-validation/tests/it/santa_tx.rs` |
 | `transaction/v6/captured/` | `vectors/transaction/v6/captured/` at commit `a7a128bb` | `ergo-validation/tests/it/santa_tx.rs` |
 | `transaction/v6/authored/deserialize-substitution-cost.json` | `vectors/transaction/v6/authored/` at commit `99d1065` | `ergo-validation/tests/it/santa_tx.rs` |
+| `NipopowProve.v1_pow_distance.json` | `vectors/nipopow/any/authored/` at commit `6421ce8` | `ergo-validation/tests/it/santa_nipopow_chain.rs` |
+| `wire/v6/authored/{Constant,ErgoTree}.sheader_v1_pow_distance.json` | `vectors/wire/v6/authored/` at commit `6421ce8` | `ergo-ser/tests/it/santa_wire.rs` |
+| `eval/v6/authored/` | `vectors/eval/v6/authored/` at commit `6421ce8` | `ergo-sigma/src/evaluator/tests/santa_eval.rs` |
 
 Wire vector files are copied byte-for-byte. Each one has a companion
 `<op>.jvm.tsv` holding our own JVM verdict for every entry, written by
@@ -35,6 +38,24 @@ To add a family: copy its `<op>.json` from SANTA, then write its verdicts:
 f=test-vectors/santa/wire/v6/authored/<op>.json
 scala-cli run -q scripts/santa_wire_oracle/SantaWireOracle.scala -- "$f" > "${f%.json}.jvm.tsv"
 ```
+
+The two `sheader_v1_pow_distance` families read an Autolykos v1 `d` through
+the SHeader value codec, which sigma-state bounds below `2^255` and writes
+with zero as an empty field. Our JVM verdicts for them come from sigma-state
+6.0.7. Two of the ErgoTree entries (`v1_d_zero_len1_noncanon-accept#1`,
+`v1_d_max_2p255_minus_1_lead0-accept#4`) are size-flagged trees whose root is
+not a SigmaProp: SANTA re-serializes them from structure (its blesser reads
+with `checkType = false`), while sigma-state's `deserializeErgoTree` and the
+node's `read_ergo_tree` keep them unparsed and echo the input. The test lists
+them in `STRUCTURAL_ROOT_READ`: it checks the JVM verdict and the production
+read against the echo, and SANTA's expectation against a structural read with
+the size field removed and restored on write.
+
+The eval vectors are graded in `santa_eval.rs` (verdict, JIT cost and value,
+under SANTA's lenient size-stripped tree read). `NipopowProve.v1_pow_distance`
+is blessed by ergo-core 6.0.8: the node reads every v1 `d`, with no range
+check, and hashes a header's BouncyCastle-canonical re-serialization for its
+id.
 
 The seven additional v6 wire families are `Box.register_evaluated_values`,
 `Transaction.register_evaluated_values`, `Transaction.extension_evaluated_values`,

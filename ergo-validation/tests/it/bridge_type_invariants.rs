@@ -60,8 +60,10 @@ fn eval_header_preserves_all_v1_fields() {
     match &header.solution {
         ergo_ser::autolykos::AutolykosSolution::V1 { w, d, .. } => {
             assert_eq!(&eval.pow_onetime_pk, w.as_bytes());
-            // Compare via signed big-endian bytes (avoids num_bigint dep)
-            assert_eq!(eval.pow_distance.to_signed_bytes_be(), *d);
+            // `d` is an unsigned magnitude: compare the value's magnitude
+            // bytes, and require the value to be non-negative.
+            assert_eq!(eval.pow_distance.magnitude().to_bytes_be(), *d);
+            assert!(eval.pow_distance.sign() != num_bigint::Sign::Minus);
         }
         _ => panic!("expected V1 solution"),
     }

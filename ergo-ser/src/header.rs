@@ -1,4 +1,6 @@
-use crate::autolykos::{read_solution, write_solution, AutolykosSolution};
+use crate::autolykos::{
+    read_sigma_solution, read_solution, write_sigma_solution, write_solution, AutolykosSolution,
+};
 use crate::difficulty::{read_nbits, write_nbits};
 use crate::error::WriteError;
 use ergo_primitives::digest::{blake2b256, ADDigest, Digest32, ModifierId};
@@ -95,10 +97,23 @@ fn check_header_bounds(h: &Header) -> Result<(), WriteError> {
     Ok(())
 }
 
-/// Serialize a full header (with PoW solution).
+/// Serialize a full header (with PoW solution) with the node codec
+/// (ergo-core `HeaderSerializer`): P2P messages, stored header bytes, header
+/// ids and NiPoPoW proofs. A v1 PoW distance is written in the form
+/// [`crate::autolykos::node_pow_distance_bytes`] gives.
 pub fn write_header(w: &mut VlqWriter, h: &Header) -> Result<(), WriteError> {
     write_header_without_pow(w, h)?;
     write_solution(w, &h.solution)?;
+    Ok(())
+}
+
+/// Serialize a full header with the script codec (sigma-state
+/// `ErgoHeader.sigmaSerializer`), used for `SHeader` data values. It differs
+/// from [`write_header`] only in a v1 PoW distance, which is written in the
+/// form [`crate::autolykos::sigma_pow_distance_bytes`] gives.
+pub fn write_sigma_header(w: &mut VlqWriter, h: &Header) -> Result<(), WriteError> {
+    write_header_without_pow(w, h)?;
+    write_sigma_solution(w, &h.solution)?;
     Ok(())
 }
 
@@ -133,13 +148,29 @@ pub fn serialize_header_without_pow(h: &Header) -> Result<Vec<u8>, WriteError> {
     Ok(w.result())
 }
 
-/// Decode a full header (with PoW solution) from `r`.
+/// Decode a full header (with PoW solution) from `r` with the node codec
+/// (ergo-core `HeaderSerializer`). A v1 PoW distance of any value is accepted.
 ///
 /// For versions 2-4 the size byte is read but no payload is consumed;
 /// the returned `Header.unparsed_bytes` is always empty.
 /// For v5+ (anything `> INTERPRETER_60_VERSION`) the bytes are
 /// preserved verbatim so unknown future fields round-trip.
 pub fn read_header(r: &mut VlqReader) -> Result<Header, ReadError> {
+    read_header_with(r, read_solution)
+}
+
+/// Decode a full header from `r` with the script codec (sigma-state
+/// `ErgoHeader.sigmaSerializer`), used for `SHeader` data values. Same
+/// layout as [`read_header`], but a v1 PoW distance at or above `2^255` is
+/// refused (see [`crate::autolykos::pow_distance_fits_sigma`]).
+pub fn read_sigma_header(r: &mut VlqReader) -> Result<Header, ReadError> {
+    read_header_with(r, read_sigma_solution)
+}
+
+fn read_header_with(
+    r: &mut VlqReader,
+    read_pow: fn(&mut VlqReader, u8) -> Result<AutolykosSolution, ReadError>,
+) -> Result<Header, ReadError> {
     let start = r.position();
     let version = r.get_u8()?;
     let parent_id = ModifierId::from_bytes(r.get_array::<32>()?);
@@ -168,7 +199,7 @@ pub fn read_header(r: &mut VlqReader) -> Result<Header, ReadError> {
         Vec::new()
     };
 
-    let solution = read_solution(r, version)?;
+    let solution = read_pow(r, version)?;
 
     r.record_header_span(start, r.position());
 
@@ -188,7 +219,7 @@ pub fn read_header(r: &mut VlqReader) -> Result<Header, ReadError> {
     })
 }
 
-/// Serialize a full header and compute its identifier
+/// Serialize a full header with the node codec and compute its identifier
 /// (`Blake2b256(serialized_bytes)`). Returns both, since callers usually
 /// want the bytes for transmission and the id for indexing.
 pub fn serialize_header(h: &Header) -> Result<(Vec<u8>, ModifierId), WriteError> {
@@ -201,7 +232,10 @@ pub fn serialize_header(h: &Header) -> Result<(Vec<u8>, ModifierId), WriteError>
 
 /// Compute a node header ID from its parsed, reserialized fields. Parsing a
 /// standalone modifier can leave trailing bytes, as the reference parseBytes
-/// does. SHeader values use their received slice for identity instead.
+/// does. A v1 PoW distance is re-serialized in its canonical node form, so a
+/// header that arrived with a non-canonical `d` (an empty field, or leading
+/// zero bytes) gets the id of its canonical bytes. SHeader values use their
+/// received slice for identity instead.
 /// <https://github.com/ergoplatform/ergo/blob/v6.0.7/ergo-core/src/main/scala/org/ergoplatform/modifiers/history/header/Header.scala#L62>
 pub fn header_id_from_bytes(bytes: &[u8]) -> Result<ModifierId, ReadError> {
     let header = read_header(&mut VlqReader::new(bytes))?;

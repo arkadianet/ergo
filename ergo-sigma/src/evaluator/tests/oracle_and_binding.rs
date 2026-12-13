@@ -28,6 +28,7 @@ fn property_call_and_method_call_parity_for_no_arg_methods() {
         pow_distance: num_bigint::BigInt::from(42),
         votes: [1, 2, 3],
         unparsed_bytes: Vec::new(),
+        received_bytes: None,
     };
     let b = make_test_box();
     let headers = vec![h];
