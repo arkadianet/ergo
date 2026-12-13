@@ -106,7 +106,17 @@ pub fn script_sharing_report() -> ScriptSharingReport {
 /// Read the script of a box at the reader's position: the parse, the
 /// acceptance gates of an untrusted reader, and the canonical bytes.
 pub(super) fn read_box_script(r: &mut VlqReader) -> Result<BoxScript, ReadError> {
-    read_box_script_in(script_sharing(), kept(), r)
+    // The round-trip harness's generic writer mode writes canonical bytes no
+    // other read may share.
+    #[cfg(feature = "difftest")]
+    let mode = if crate::opcode::generic_relation2_operands() {
+        ScriptSharing::Off
+    } else {
+        script_sharing()
+    };
+    #[cfg(not(feature = "difftest"))]
+    let mode = script_sharing();
+    read_box_script_in(mode, kept(), r)
 }
 
 fn read_box_script_in(

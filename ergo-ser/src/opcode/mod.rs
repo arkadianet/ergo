@@ -31,6 +31,10 @@ pub use types::{
     Payload, UnparsedErgoTree,
 };
 pub use walk::{children, node_opcode, preorder};
+#[cfg(feature = "difftest")]
+pub(crate) use write::generic_relation2_operands;
+#[cfg(feature = "difftest")]
+pub use write::with_generic_relation2_operands;
 pub use write::{
     boolean_leaf, concrete_bool_collection, is_relation2, relation2_bool_pair, serializable_expr,
     write_body, write_expr, write_expr_segregating, write_expr_versioned, written_opcode,

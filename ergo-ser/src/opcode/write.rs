@@ -330,6 +330,56 @@ fn write_expr_inner(
     Ok(())
 }
 
+#[cfg(feature = "difftest")]
+thread_local! {
+    static GENERIC_RELATION2_OPERANDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with every all-constant `Coll[Boolean]` operand of a comparison
+/// written in the generic `0x83` form instead of packed (`0x85`). Neither
+/// sigma-state nor the node writes this form; the round-trip harness
+/// (ergo-difftest) writes it to check that a packed first operand, which a
+/// read takes as a packed pair of Booleans, is the only change in bytes that
+/// do not read back. Box scripts read meanwhile are not shared with other
+/// reads, so no other read sees bytes written so.
+#[cfg(feature = "difftest")]
+pub fn with_generic_relation2_operands<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            GENERIC_RELATION2_OPERANDS.with(|generic| generic.set(self.0));
+        }
+    }
+    let _reset = Reset(GENERIC_RELATION2_OPERANDS.with(|generic| generic.replace(true)));
+    f()
+}
+
+/// Whether [`with_generic_relation2_operands`] is in force. Without the
+/// `difftest` feature none of this mode is compiled in.
+#[cfg(feature = "difftest")]
+pub(crate) fn generic_relation2_operands() -> bool {
+    GENERIC_RELATION2_OPERANDS.with(std::cell::Cell::get)
+}
+
+/// A comparison's operand under [`with_generic_relation2_operands`]: an
+/// all-constant `Coll[Boolean]` in the generic `0x83` form, anything else as
+/// usual.
+#[cfg(feature = "difftest")]
+fn write_generic_operand(
+    w: &mut VlqWriter,
+    expr: &Expr,
+    sink: Option<&mut ConstantSink>,
+    tree_version: u8,
+) -> Result<(), WriteError> {
+    match expr {
+        Expr::Op(node) if concrete_bool_collection(node).is_some() => {
+            w.put_u8(0x83);
+            write_payload(w, 0x83, &node.payload, sink, tree_version)
+        }
+        _ => write_expr_inner(w, expr, sink, tree_version),
+    }
+}
+
 fn write_payload(
     w: &mut VlqWriter,
     opcode: u8,
@@ -345,6 +395,15 @@ fn write_payload(
         }
 
         Payload::Two(a, b) => {
+            #[cfg(feature = "difftest")]
+            if generic_relation2_operands()
+                && is_relation2(opcode)
+                && relation2_bool_pair(opcode, a, b).is_none()
+            {
+                write_generic_operand(w, a, sink.as_deref_mut(), tree_version)?;
+                write_generic_operand(w, b, sink.as_deref_mut(), tree_version)?;
+                return Ok(());
+            }
             if let Some((left, right)) = relation2_bool_pair(opcode, a, b) {
                 // Compact Relation2 bool-constant pair (Scala
                 // Relation2Serializer): the 0x85 BoolCollection marker + one

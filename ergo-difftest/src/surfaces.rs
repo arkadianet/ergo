@@ -202,12 +202,21 @@ where
     // written as `0x85`, which a read takes as the packed pair of two Boolean
     // constants: the bytes after it read as other fields, or fail. sigma-state
     // 6.0.6 and 6.0.7 write the same bytes and read them the same way
-    // (relation2_coll_boolean_operand.tsv), so neither a failed re-read nor a
-    // changed value is a writer fault here.
+    // (relation2_coll_boolean_operand.tsv). Exempt a failed re-read or a
+    // changed value only when the packing is all that changed: written with
+    // those operands in the generic `0x83` form, the value reads back as
+    // itself and writes exactly our bytes again
+    // (`reads_back_with_generic_operands`). A fault anywhere else in the
+    // writer shows in that round trip too and still reports a Bug.
     let packed_first_operand = v1.has_packed_first_relation2_operand();
     let v2 = match decode(&mut r2) {
         Ok(v) => v,
-        Err(_) if packed_first_operand => return Outcome::WriteRejected,
+        Err(_)
+            if packed_first_operand
+                && reads_back_with_generic_operands(input, &v1, &b1, &decode, &encode) =>
+        {
+            return Outcome::WriteRejected
+        }
         Err(e) => {
             // A node at the last expression level can read one level deeper
             // once written (a Boolean leaf, or a pre-v3 constant under a
@@ -386,7 +395,9 @@ where
         );
     }
     if v1.parity_normalized(true) != v2.parity_normalized(false) {
-        if packed_first_operand {
+        if packed_first_operand
+            && reads_back_with_generic_operands(input, &v1, &b1, &decode, &encode)
+        {
             return Outcome::WriteRejected;
         }
         // A sized tree catches the same size expansion as a rule-1014 wrap
@@ -1122,6 +1133,51 @@ where
     false
 }
 
+/// Whether `value`, read from `input` and written as `written`, reads back
+/// as itself when each all-constant `Coll[Boolean]` operand of a comparison
+/// is written in the generic `0x83` form instead of packed: `input` read and
+/// written so gives bytes that read to their last byte as `value` and write
+/// exactly `written` again. Then the packed first operands, which a read
+/// takes as packed pairs of Booleans, are the only reason `written` does not
+/// read back. The input is read again in that mode because a box keeps the
+/// bytes of its registers as written when it was read.
+fn reads_back_with_generic_operands<T, D, E>(
+    input: &[u8],
+    value: &T,
+    written: &[u8],
+    decode: &D,
+    encode: &E,
+) -> bool
+where
+    T: PartialEq + ParityNormalize,
+    D: Fn(&mut VlqReader) -> Result<T, ReadError>,
+    E: Fn(&mut VlqWriter, &T) -> Result<(), WriteError>,
+{
+    let Some(generic) = ergo_ser::opcode::with_generic_relation2_operands(|| {
+        let mut reader =
+            VlqReader::new(input).with_activated_script_version(CURRENT_ACTIVATED_VERSION);
+        let read = decode(&mut reader).ok()?;
+        let mut writer = VlqWriter::new();
+        encode(&mut writer, &read).ok()?;
+        Some(writer.result())
+    }) else {
+        return false;
+    };
+    if generic == written {
+        return false;
+    }
+    let mut reader =
+        VlqReader::new(&generic).with_activated_script_version(CURRENT_ACTIVATED_VERSION);
+    let Ok(read) = decode(&mut reader) else {
+        return false;
+    };
+    let mut rewritten = VlqWriter::new();
+    reader.position() == generic.len()
+        && value.parity_normalized(true) == read.parity_normalized(false)
+        && encode(&mut rewritten, &read).is_ok()
+        && rewritten.result() == written
+}
+
 /// A constant read on its own, as Scala's `ConstantSerializer` reads one from a
 /// fresh reader. That reader's `valDefTypeStore` starts empty, so a `ValUse`
 /// with no definition in a nested box's script is rejected. `read_constant`
@@ -1688,6 +1744,35 @@ mod tests {
             run("ergo_tree", "00d1938302017f91a3040a8302017f80"),
             Outcome::Accepted
         );
+    }
+
+    /// The packed first operand is exempt only when it is the only change:
+    /// a writer that also changes another byte of the same tree, packed or
+    /// not, still reports a Bug.
+    #[test]
+    fn a_packed_first_relation2_operand_does_not_hide_another_fault() {
+        let input = hex::decode("00d1938302017f7f8302017f80").unwrap();
+        let read = |r: &mut VlqReader| read_ergo_tree_gated(r);
+        let write = |w: &mut VlqWriter, tree: &ergo_ser::ergo_tree::ErgoTree| {
+            ergo_ser::ergo_tree::write_ergo_tree(w, tree)
+        };
+        assert_eq!(
+            rw_check(&input, read, write, |_| false),
+            Outcome::WriteRejected
+        );
+        // The last byte, in the second operand, written wrong.
+        let faulty = |w: &mut VlqWriter, tree: &ergo_ser::ergo_tree::ErgoTree| {
+            let mut bytes = VlqWriter::new();
+            ergo_ser::ergo_tree::write_ergo_tree(&mut bytes, tree)?;
+            let mut bytes = bytes.result();
+            *bytes.last_mut().unwrap() ^= 0x01;
+            w.put_bytes(&bytes);
+            Ok(())
+        };
+        assert!(matches!(
+            rw_check(&input, read, faulty, |_| false),
+            Outcome::Bug(_)
+        ));
     }
 
     #[test]

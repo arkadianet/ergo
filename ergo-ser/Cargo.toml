@@ -21,6 +21,9 @@ indexmap        = { workspace = true }
 # carries #[ignore], so --all-features remains hermetic. The diagnostics
 # CI lane compiles it; operators select it explicitly with --ignored.
 diagnostics = []
+# Hooks for the round-trip harness in ergo-difftest: writer modes that
+# neither sigma-state nor the node uses. Off in every other build.
+difftest = []
 
 [dev-dependencies]
 hex        = { workspace = true }
