@@ -586,7 +586,11 @@ type OpaqueRef<'f, T> = &'f (dyn Fn(&T) -> bool + 'f);
 
 /// Whether `bytes`, taken as an input, pass [`rw_check`] with no exemption:
 /// they read, write, read back as the value written and reach a byte fixed
-/// point. Inside this check it does not apply again, so it is false there.
+/// point. Bytes that read as a value the writer refuses pass too, as
+/// [`rw_check`] allows that refusal for any input: sigma-state refuses to
+/// write a box whose index is 32768 or more, and reads one (the
+/// prefix-lookahead-refused-box row in nightly_roundtrip_2026_12_13.tsv).
+/// Inside this check it does not apply again, so it is false there.
 fn round_trips_as_input<T>(
     bytes: &[u8],
     decode: DecodeRef<'_, T>,
@@ -606,7 +610,16 @@ where
         return false;
     }
     let _running = Running;
-    matches!(rw_check(bytes, decode, encode, opaque), Outcome::Accepted)
+    match rw_check(bytes, decode, encode, opaque) {
+        Outcome::Accepted => true,
+        // The refusal of the value read, not an exemption after a write.
+        Outcome::WriteRejected => {
+            let mut reader =
+                VlqReader::new(bytes).with_activated_script_version(CURRENT_ACTIVATED_VERSION);
+            decode(&mut reader).is_ok_and(|value| encode(&mut VlqWriter::new(), &value).is_err())
+        }
+        _ => false,
+    }
 }
 
 fn tree_is_unparsed(tree: &ergo_ser::ergo_tree::ErgoTree) -> bool {
@@ -4904,6 +4917,35 @@ mod tests {
             &|_| false
         ));
         assert!(!ROUND_TRIP_AS_INPUT.with(std::cell::Cell::get));
+    }
+
+    /// Written bytes that read as a value the writer refuses pass as an
+    /// input: in the mutation-2026-12-13-prefix-lookahead-refused-box seed
+    /// that value holds a box whose index is 32768 or more. Here the writer
+    /// refuses the 51-byte value the reshape seed's written bytes read as.
+    #[test]
+    fn prefix_lookahead_reshape_to_a_refused_value_is_write_rejected() {
+        let input = corpus_seed("constant", PREFIX_LOOKAHEAD_RESHAPE);
+        let refusing = |writer: &mut VlqWriter, pair: &ConstantPair| {
+            let mut probe = VlqWriter::new();
+            write_constant_pair(&mut probe, pair)?;
+            if probe.result().len() == 50 {
+                return Err(WriteError::InvalidData("injected refusal".into()));
+            }
+            write_constant_pair(writer, pair)
+        };
+        assert_eq!(
+            rw_check(&input, read_constant_fresh, refusing, |_| false),
+            Outcome::WriteRejected
+        );
+        let seed = corpus_seed(
+            "constant",
+            "mutation-2026-12-13-prefix-lookahead-refused-box",
+        );
+        assert_eq!(
+            (registry(Some("constant"))[0].run)(&seed),
+            Outcome::WriteRejected
+        );
     }
 
     type ConstantPair = (
