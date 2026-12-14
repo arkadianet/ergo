@@ -124,7 +124,7 @@ rustix     = "1.1"
 
 # The node binary's allocator on Unix. Default features are off: the background
 # purge thread is switched on per target in `ergo-node/Cargo.toml`.
-tikv-jemallocator = { version = "0.7.0", default-features = false }
+tikv-jemallocator = { version = "0.8.0", default-features = false }
 
 # Storage / data structures
 redb              = { version = "4", features = ["cache_metrics"] }
