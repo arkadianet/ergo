@@ -252,6 +252,17 @@ where
             if consumed_prefix_runs_out(input, r1.position(), &decode) {
                 return Outcome::WriteRejected;
             }
+            // A script's look-ahead into bytes the writer re-encoded can also
+            // read a group element that is not a point on the curve, while
+            // the value itself reads back unchanged: only the node's point
+            // check fails. sigma-state 6.0.6 and 6.0.7 decode that point in
+            // the same look-ahead and reject our bytes (the off-curve-point
+            // rows in nightly_roundtrip_2026_12_14.tsv). Exempt only that
+            // (see `fails_only_the_point_check`): a point in the value written
+            // wrongly reads back as another value and still reports a Bug.
+            if fails_only_the_point_check(&e, &b1, &v1, &decode) {
+                return Outcome::WriteRejected;
+            }
             // A nested box's tree can read past the box's own bytes before a
             // validation failure rewinds the reader, so its verdict depends on
             // what follows the box: a dropped suffix, or a later field the
@@ -325,11 +336,15 @@ where
             // or in the form the standalone box writer gives for it, read in
             // place in our bytes fails with exactly this error after its script
             // read past its declared size. Every other box must be verbatim or
-            // in its standalone form, and read in place to its own end if its
-            // script parsed, so a fault in the tree or register writer that
-            // reaches such a box still reports a Bug. A fault in bytes after the
-            // failing box that no box carries is not seen on such an input;
-            // inputs without such a box still report it.
+            // in its standalone form, and read in place to its own end unless
+            // its read where it was received already depended on bytes past
+            // its own (it ran out of input alone or kept a size-delimited tree
+            // unparsed): such a box can fail in our bytes too, and sigma-state
+            // 6.0.6 and 6.0.7 share that (the two-box script-lookahead row in
+            // nightly_roundtrip_2026_12_14.tsv). A fault in the tree or
+            // register writer that reaches any other box still reports a Bug.
+            // A fault in bytes after the failing box that no box carries is not
+            // seen on such an input; inputs without such a box still report it.
             if fails_in_script_reading_past_its_size(&v1.retained_boxes(), input, &b1, &e) {
                 return Outcome::WriteRejected;
             }
@@ -574,6 +589,14 @@ where
             {
                 return Outcome::WriteRejected;
             }
+            // A later pass can fail only the node's point check, as the first
+            // read can (see `fails_only_the_point_check` there): sigma-state
+            // 6.0.6 and 6.0.7 write each pass exactly as we do and reject the
+            // same pass with an invalid point (the strip-pass-off-curve-point
+            // row in nightly_roundtrip_2026_12_14.tsv).
+            Err(e) if fails_only_the_point_check(&e, &next_bytes, &value, &decode) => {
+                return Outcome::WriteRejected;
+            }
             Err(e) => {
                 return Outcome::bug(
                     format!("re-decode of own output failed: {e:?}"),
@@ -612,11 +635,29 @@ where
         .iter()
         .any(|point| ergo_sigma::evaluator::validate_group_element(*point).is_err())
     {
-        return Err(ReadError::InvalidData(
-            "group element is not a point on the curve".into(),
-        ));
+        return Err(ReadError::InvalidData(OFF_CURVE_POINT.into()));
     }
     Ok(value)
+}
+
+/// The error [`read_as_node`] gives for a point off the curve.
+const OFF_CURVE_POINT: &str = "group element is not a point on the curve";
+
+/// Whether `error`, the failure to read `bytes` written from `value`, is only
+/// the node's point check: read as the codec reads them, the bytes give
+/// `value` again. Its own points were checked when it was read, so the point
+/// that fails is not one of them: a script's look-ahead read it, in bytes the
+/// writer re-encoded.
+fn fails_only_the_point_check<T, D>(error: &ReadError, bytes: &[u8], value: &T, decode: &D) -> bool
+where
+    T: ParityNormalize,
+    D: Fn(&mut VlqReader) -> Result<T, ReadError>,
+{
+    matches!(error, ReadError::InvalidData(message) if message == OFF_CURVE_POINT) && {
+        let mut r = VlqReader::new(bytes).with_activated_script_version(CURRENT_ACTIVATED_VERSION);
+        decode(&mut r)
+            .is_ok_and(|read| value.parity_normalized(true) == read.parity_normalized(false))
+    }
 }
 
 /// Whether the read of `input` that stopped at `consumed`, before its end,
@@ -876,11 +917,7 @@ fn form_reads_where_received(read_from: &[u8], received: &[u8], form: &[u8]) -> 
 /// - every other box appears in one of its checked forms, and one that can
 ///   read no further than its own bytes reads in place in `bytes` to exactly
 ///   the end of such a form, so a fault the tree or register writer leaves in
-///   it still reports a Bug. A box can read further when, read in place where
-///   it was received, it reads to exactly its end and either runs out of
-///   input alone or kept a size-delimited tree unparsed (its script, or a
-///   tree nested in it that read past its declared size, the box-field
-///   look-ahead).
+///   it still reports a Bug (see [`reads_further_where_received`]).
 fn fails_in_box_reading_past_itself(
     boxes: &[parity::RetainedBox<'_>],
     read_from: &[u8],
@@ -896,12 +933,6 @@ fn fails_in_box_reading_past_itself(
     let reads_in_place = |form: &[u8]| {
         occurrences(bytes, form).any(|at| read_box_in_place(bytes, at, form.len()).is_some())
     };
-    let reads_further = |bx: &parity::RetainedBox<'_>| {
-        occurrences(read_from, bx.received).any(|at| {
-            read_box_in_place(read_from, at, bx.received.len())
-                .is_some_and(|read| read.degraded_trees > 0 || box_runs_out_alone(bx.received))
-        })
-    };
     boxes.iter().enumerate().any(|(failing_at, failing)| {
         box_runs_out_alone(failing.received)
             && checked_forms(failing, read_from, bytes)
@@ -914,7 +945,7 @@ fn fails_in_box_reading_past_itself(
                 let forms = checked_forms(bx, read_from, bytes);
                 !forms.is_empty()
                     && (at == failing_at
-                        || reads_further(bx)
+                        || reads_further_where_received(bx, read_from)
                         || forms.into_iter().any(reads_in_place))
             })
     })
@@ -979,6 +1010,20 @@ fn script_unparsed_where_received(bx: &parity::RetainedBox<'_>, read_from: &[u8]
     })
 }
 
+/// Whether a retained box can read further than its own bytes: read in place
+/// where it was received in `read_from`, it reads to exactly its end and
+/// either runs out of input alone or kept a size-delimited tree unparsed (its
+/// script, or a tree nested in it that read past its declared size, the
+/// box-field look-ahead). Its read then depends on bytes the writer can
+/// change, so in the written bytes it can fail in place with no fault in the
+/// writer.
+fn reads_further_where_received(bx: &parity::RetainedBox<'_>, read_from: &[u8]) -> bool {
+    occurrences(read_from, bx.received).any(|at| {
+        read_box_in_place(read_from, at, bx.received.len())
+            .is_some_and(|read| read.degraded_trees > 0 || box_runs_out_alone(bx.received))
+    })
+}
+
 /// Whether `error`, the failure to read `bytes` (written from a value read
 /// from `read_from`), is the failure of a retained box whose size-delimited
 /// script reads past its declared size in `bytes`:
@@ -987,10 +1032,10 @@ fn script_unparsed_where_received(bx: &parity::RetainedBox<'_>, read_from: &[u8]
 /// - the box appears in `bytes` in one of its [`checked_forms`], and read in
 ///   place there it fails with exactly `error`, after its script read past
 ///   its declared size ([`script_reads_past_its_size`]);
-/// - every other box appears in one of its checked forms, and one whose
-///   script parsed where it was received reads in place in `bytes` to
-///   exactly the end of that form, so the tree and register writers' output
-///   for it reads back.
+/// - every other box appears in one of its checked forms, and one that can
+///   read no further than its own bytes ([`reads_further_where_received`])
+///   reads in place in `bytes` to exactly the end of that form, so the tree
+///   and register writers' output for it reads back.
 fn fails_in_script_reading_past_its_size(
     boxes: &[parity::RetainedBox<'_>],
     read_from: &[u8],
@@ -1009,7 +1054,7 @@ fn fails_in_script_reading_past_its_size(
     boxes.iter().all(|bx| {
         let forms = checked_forms(bx, read_from, bytes);
         !forms.is_empty()
-            && (script_unparsed_where_received(bx, read_from)
+            && (reads_further_where_received(bx, read_from)
                 || forms.into_iter().any(reads_in_place))
     }) && boxes.iter().any(|bx| {
         script_unparsed_where_received(bx, read_from)
@@ -4586,6 +4631,96 @@ mod tests {
         // Our bytes as an input are rejected, as the reference rejects them.
         assert_eq!(
             (registry(Some("constant"))[0].run)(&written),
+            Outcome::Rejected
+        );
+    }
+
+    fn written_tree(tree: &ergo_ser::ergo_tree::ErgoTree) -> Vec<u8> {
+        let mut writer = VlqWriter::new();
+        ergo_ser::ergo_tree::write_ergo_tree(&mut writer, tree).unwrap();
+        writer.result()
+    }
+
+    #[test]
+    fn a_later_pass_fails_only_the_point_check() {
+        let decode = read_ergo_tree_gated;
+        let input = corpus_seed(
+            "sigma_expr",
+            "mutation-2026-12-14-strip-pass-off-curve-point",
+        );
+        let first = corpus_seed(
+            "sigma_expr",
+            "mutation-2026-12-14-first-pass-off-curve-point",
+        );
+        let value = read_as_node(&decode, &mut activated_reader(&input)).unwrap();
+        assert_eq!(written_tree(&value), first);
+        let again = read_as_node(&decode, &mut activated_reader(&first)).unwrap();
+        let second = written_tree(&again);
+        assert_ne!(second, first);
+        let error = read_as_node(&decode, &mut activated_reader(&second)).unwrap_err();
+        assert!(fails_only_the_point_check(&error, &second, &again, &decode));
+        // Another error, or a value the bytes do not read back as, is not
+        // exempt.
+        let other = ReadError::InvalidData("another error".into());
+        assert!(!fails_only_the_point_check(
+            &other, &second, &again, &decode
+        ));
+        let unrelated = corpus_seed("sigma_expr", "mutation-2026-12-13-rewritten-box-lookahead");
+        let unrelated = read_as_node(&decode, &mut activated_reader(&unrelated)).unwrap();
+        assert!(!fails_only_the_point_check(
+            &error, &second, &unrelated, &decode
+        ));
+        for bytes in [&input, &first] {
+            assert_eq!(
+                (registry(Some("sigma_expr"))[0].run)(bytes),
+                Outcome::WriteRejected
+            );
+        }
+        // The second pass as an input is rejected, as the reference rejects it.
+        assert_eq!(
+            (registry(Some("sigma_expr"))[0].run)(&second),
+            Outcome::Rejected
+        );
+    }
+
+    #[test]
+    fn a_box_reading_further_does_not_block_the_script_lookahead_exemption() {
+        let decode = read_ergo_tree_gated;
+        let input = corpus_seed("sigma_expr", "mutation-2026-12-14-two-box-script-lookahead");
+        let value = read_as_node(&decode, &mut activated_reader(&input)).unwrap();
+        let written = written_tree(&value);
+        let error = read_as_node(&decode, &mut activated_reader(&written)).unwrap_err();
+        let boxes = value.retained_boxes();
+        let reads_in_place = |bx: &parity::RetainedBox<'_>| {
+            checked_forms(bx, &input, &written).into_iter().any(|form| {
+                occurrences(&written, form)
+                    .any(|at| read_box_in_place(&written, at, form.len()).is_some())
+            })
+        };
+        // One box's script reads past its declared size in our bytes ...
+        assert!(boxes.iter().any(|bx| {
+            script_unparsed_where_received(bx, &input)
+                && checked_forms(bx, &input, &written).into_iter().any(|form| {
+                    occurrences(&written, form).any(|at| script_reads_past_its_size(&written, at))
+                })
+        }));
+        // ... and another box, which ran out of input alone where received,
+        // does not read in place there either.
+        let further = boxes
+            .iter()
+            .find(|bx| box_runs_out_alone(bx.received) && !reads_in_place(bx))
+            .unwrap();
+        assert!(!script_unparsed_where_received(further, &input));
+        assert!(reads_further_where_received(further, &input));
+        assert!(fails_in_script_reading_past_its_size(
+            &boxes, &input, &written, &error
+        ));
+        assert_eq!(
+            (registry(Some("sigma_expr"))[0].run)(&input),
+            Outcome::WriteRejected
+        );
+        assert_eq!(
+            (registry(Some("sigma_expr"))[0].run)(&written),
             Outcome::Rejected
         );
     }
