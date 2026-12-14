@@ -1179,6 +1179,7 @@ fn advance_failure_drops_base_then_recovers() {
         constant_segregation: false,
         reserved_header_bits: 0,
         has_deserialize: Default::default(),
+        read_types: Default::default(),
         constants: vec![],
         body: Expr::Const {
             tpe: SigmaType::SBoolean,
@@ -1293,6 +1294,7 @@ fn advanced_base_non_empty_block_mutations_match_oracle() {
         constant_segregation: false,
         reserved_header_bits: 0,
         has_deserialize: Default::default(),
+        read_types: Default::default(),
         constants: vec![],
         body: Expr::Const {
             tpe: SigmaType::SBoolean,
@@ -1542,6 +1544,7 @@ fn advance_digest_mismatch_falls_back_to_rehydrate() {
         constant_segregation: false,
         reserved_header_bits: 0,
         has_deserialize: Default::default(),
+        read_types: Default::default(),
         constants: vec![],
         body: Expr::Const {
             tpe: SigmaType::SBoolean,
@@ -1703,6 +1706,7 @@ fn always_true_tree() -> ergo_ser::ergo_tree::ErgoTree {
         constant_segregation: false,
         reserved_header_bits: 0,
         has_deserialize: Default::default(),
+        read_types: Default::default(),
         constants: vec![],
         body: Expr::Const {
             tpe: SigmaType::SBoolean,

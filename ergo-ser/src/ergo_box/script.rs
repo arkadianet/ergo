@@ -29,10 +29,11 @@ use std::hash::{BuildHasher, BuildHasherDefault, Hasher, RandomState};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-use ergo_primitives::reader::{ReadError, VlqReader};
+use ergo_primitives::reader::{BindingTypes, ReadError, VlqReader};
 
 use crate::ergo_tree::ErgoTree;
 use crate::error::WriteError;
+use crate::opcode::BoundTypes;
 
 /// A box's script as the box readers keep it.
 pub(super) struct BoxScript {
@@ -105,7 +106,17 @@ pub fn script_sharing_report() -> ScriptSharingReport {
 /// Read the script of a box at the reader's position: the parse, the
 /// acceptance gates of an untrusted reader, and the canonical bytes.
 pub(super) fn read_box_script(r: &mut VlqReader) -> Result<BoxScript, ReadError> {
-    read_box_script_in(script_sharing(), kept(), r)
+    // The round-trip harness's generic writer mode writes canonical bytes no
+    // other read may share.
+    #[cfg(feature = "difftest")]
+    let mode = if crate::opcode::generic_relation2_operands() {
+        ScriptSharing::Off
+    } else {
+        script_sharing()
+    };
+    #[cfg(not(feature = "difftest"))]
+    let mode = script_sharing();
+    read_box_script_in(mode, kept(), r)
 }
 
 fn read_box_script_in(
@@ -142,9 +153,10 @@ fn read_box_script_in(
         .val_bindings()
         .filter(|bound| !bound.is_empty())
         .cloned()
-        .map(|bound| (r.mark(), bound));
+        .map(|bound| (r.mark(), bound, r.binding_types().cloned()));
     if earlier.is_some() {
         r.set_val_bindings(Some(Default::default()));
+        r.set_binding_types(None);
     }
     let (script, wrapped) = match (parse_box_script(r), earlier.as_ref()) {
         (Ok(parsed), _) => parsed,
@@ -156,7 +168,7 @@ fn read_box_script_in(
             }
             return Err(error);
         }
-        (Err(_), Some((mark, _))) => {
+        (Err(_), Some((mark, _, _))) => {
             // It may use a variable an earlier script bound: read it as the
             // reader stood. Such a script is not kept.
             if let Some(shared) = shared {
@@ -168,9 +180,16 @@ fn read_box_script_in(
         }
     };
     let parsed = before.finish(r, &script, wrapped);
-    if let Some((_, mut bound)) = earlier {
+    if let Some((mark, mut bound, types)) = earlier {
+        // The mark shares the earlier types; written over below, they would
+        // be copied for it.
+        drop(mark);
         bound.extend(r.val_bindings().into_iter().flatten().copied());
         r.set_val_bindings(Some(bound));
+        // The script's bindings are written over the earlier ones.
+        let written = r.binding_types().cloned();
+        r.set_binding_types(types);
+        add_types(r, written.as_ref());
     }
     if let Some(shared) = shared {
         compare(&shared, &script, &before, r, start);
@@ -229,6 +248,7 @@ struct Settings {
     embeddable_activated_version: Option<u8>,
     trusted: bool,
     strict_method_resolution: bool,
+    defers_unresolved_methods: bool,
     /// Whether the reader tracks variable bindings. One that does rejects a
     /// variable used without a binding; one that does not accepts it, so a
     /// script it parsed is no evidence for a reader that tracks.
@@ -256,7 +276,10 @@ impl Settings {
             && r.leaked_levels() == 0
             && r.unresolved_method_checkpoint().is_none()
             && r.ergo_tree_version().is_none()
-            && r.constant_pool_len().is_none();
+            && r.constant_pool_len().is_none()
+            // A reader that does not track its bindings cannot read a script
+            // against none of them; the types of earlier ones can shape it.
+            && (r.tracks_val_bindings() || r.binding_types().is_none());
         let header_fits = r
             .position_limit()
             .is_none_or(|limit| r.position().saturating_add(HEADER_BYTES) <= limit);
@@ -268,6 +291,7 @@ impl Settings {
             embeddable_activated_version: r.embeddable_activated_version(),
             trusted: r.is_trusted(),
             strict_method_resolution: r.strict_method_resolution(),
+            defers_unresolved_methods: r.defers_unresolved_methods(),
             tracks_bindings: r.tracks_val_bindings(),
         })
     }
@@ -283,6 +307,8 @@ struct Shared {
     group_elements: Box<[[u8; 33]]>,
     /// Variable ids the parse bound.
     bound: Box<[u32]>,
+    /// The types it gave them ([`VlqReader::binding_types`]).
+    bound_types: Option<BindingTypes>,
     /// Bindings the parse recorded ([`VlqReader::binding_writes`]).
     binding_writes: usize,
     /// Set by a use; cleared when the script is passed over for removal.
@@ -305,7 +331,40 @@ impl Shared {
             r.record_group_element(*element);
         }
         r.replay_bindings(&self.bound, self.binding_writes);
+        add_types(r, self.bound_types.as_ref());
     }
+}
+
+/// The reader's binding types, empty where it recorded none.
+fn reader_types(r: &VlqReader) -> BoundTypes {
+    r.binding_types()
+        .and_then(BindingTypes::get::<BoundTypes>)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Write `types` over the reader's binding types. A reader without types of
+/// its own shares them (a later write copies them first), and the same types
+/// written over themselves leave them as they are.
+fn add_types(r: &mut VlqReader, types: Option<&BindingTypes>) {
+    let Some((shared, added)) =
+        types.and_then(|shared| Some((shared, shared.get::<BoundTypes>()?)))
+    else {
+        return;
+    };
+    if added.is_empty() {
+        return;
+    }
+    match r.binding_types() {
+        Some(own) if own == shared => return,
+        Some(own) if !own.get::<BoundTypes>().is_none_or(BoundTypes::is_empty) => {}
+        _ => {
+            r.set_binding_types(Some(shared.clone()));
+            return;
+        }
+    }
+    let store = r.binding_types_mut::<BoundTypes>();
+    store.extend(added.iter().map(|(id, tpe)| (*id, tpe.clone())));
 }
 
 /// The reader state a parse can change, taken before it.
@@ -316,6 +375,8 @@ struct Before {
     degraded: usize,
     /// The ids bound before the parse; taken only to verify.
     bound: Option<std::collections::BTreeSet<u32>>,
+    /// Their types; taken only to verify.
+    bound_types: Option<BoundTypes>,
     /// Bindings recorded before the parse.
     binding_writes: usize,
 }
@@ -329,6 +390,7 @@ struct Parsed {
     canonical_bytes: Result<Option<Vec<u8>>, WriteError>,
     group_elements: Box<[[u8; 33]]>,
     bound: Box<[u32]>,
+    bound_types: Option<BindingTypes>,
     binding_writes: usize,
 }
 
@@ -339,6 +401,7 @@ impl Before {
             level: r.scala_level(),
             degraded: r.degraded_trees(),
             bound: verify.then(|| r.val_bindings().cloned().unwrap_or_default()),
+            bound_types: verify.then(|| reader_types(r)),
             binding_writes: r.binding_writes(),
         }
     }
@@ -363,6 +426,7 @@ impl Before {
                 .val_bindings()
                 .map(|bound| bound.iter().copied().collect())
                 .unwrap_or_default(),
+            bound_types: r.binding_types().cloned(),
             binding_writes: r.binding_writes() - self.binding_writes,
         })
     }
@@ -388,6 +452,14 @@ fn compare(shared: &Shared, script: &BoxScript, before: &Before, r: &VlqReader, 
         bound.extend(shared.bound.iter().copied());
         bound
     });
+    let mut expected_types = before.bound_types.clone().unwrap_or_default();
+    if let Some(types) = shared
+        .bound_types
+        .as_ref()
+        .and_then(BindingTypes::get::<BoundTypes>)
+    {
+        expected_types.extend(types.iter().map(|(id, tpe)| (*id, tpe.clone())));
+    }
     let difference = if r.position() != start + shared.bytes.len() {
         "the parse ended elsewhere"
     } else if script.bytes != shared.bytes {
@@ -400,6 +472,8 @@ fn compare(shared: &Shared, script: &BoxScript, before: &Before, r: &VlqReader, 
         "the recorded group elements differ"
     } else if r.val_bindings() != expected_bound.as_ref() {
         "the bound variables differ"
+    } else if reader_types(r) != expected_types {
+        "the binding types differ"
     } else if r.binding_writes() - before.binding_writes != shared.binding_writes {
         "the recorded bindings differ"
     } else if r.degraded_trees() != before.degraded
@@ -559,6 +633,7 @@ impl Kept {
             canonical_bytes: parsed.canonical_bytes,
             group_elements: parsed.group_elements,
             bound: parsed.bound,
+            bound_types: parsed.bound_types,
             binding_writes: parsed.binding_writes,
             // Not until a box after this one shares it.
             used: AtomicBool::new(false),
@@ -643,6 +718,7 @@ mod tests {
             embeddable_activated_version: None,
             trusted: false,
             strict_method_resolution: false,
+            defers_unresolved_methods: false,
             tracks_bindings: true,
         }
     }
@@ -662,6 +738,7 @@ mod tests {
             canonical_bytes: Ok(None),
             group_elements: Box::new([]),
             bound: Box::new([]),
+            bound_types: None,
             binding_writes: 0,
         }
     }

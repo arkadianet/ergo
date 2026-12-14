@@ -392,16 +392,18 @@ fn substitute_node(
     };
     if let Some(Some(bytes)) = source {
         let decoded = deserialize_measured(bytes, ctx, cost)?;
-        if let Some((script, actual)) = decoded {
+        if let Some((script, actual, read_types)) = decoded {
             // Decode succeeded and charged the WHOLE buffer before .tpe was read.
             // A deferred Filter type cast is swallowed with the charge retained.
             // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/interpreter/shared/src/main/scala/sigmastate/interpreter/Interpreter.scala#L97-L126
             match actual {
                 Err(ConstructorError::ClassCast) => return Ok((changed, original_type)),
                 Ok(actual) if actual.as_ref() == Some(tpe) => {
+                    crate::evaluator::static_types::forget_read_types(expr);
                     *expr = script;
                     // Scala typed the payload on its own reader.
                     crate::evaluator::static_types::mark_fresh_root(expr);
+                    crate::evaluator::static_types::note_read_types(expr, &read_types);
                     return Ok((true, Ok(actual)));
                 }
                 _ => {
@@ -427,10 +429,12 @@ fn substitute_node(
             let copy = default.clone();
             crate::evaluator::static_types::copy_fresh_roots(default, &copy);
             let fresh = crate::evaluator::static_types::take_fresh_root(default);
+            let root_read = crate::evaluator::static_types::take_read_type(default);
             *expr = copy;
             if fresh {
                 crate::evaluator::static_types::mark_fresh_root(expr);
             }
+            crate::evaluator::static_types::put_read_type(expr, root_read);
             return Ok((true, child_types.pop().unwrap_or(Ok(None))));
         }
     }
@@ -482,7 +486,14 @@ fn deserialize_measured(
     bytes: &[u8],
     ctx: &super::ReductionContext<'_>,
     cost: &mut ergo_primitives::cost::CostAccumulator,
-) -> Result<Option<(Expr, ergo_ser::opcode::ConstructorType)>, super::EvalError> {
+) -> Result<
+    Option<(
+        Expr,
+        ergo_ser::opcode::ConstructorType,
+        ergo_ser::ergo_tree::ReadTypes,
+    )>,
+    super::EvalError,
+> {
     use ergo_primitives::cost::{CostError, JitCost};
     let mut reader = ergo_primitives::reader::VlqReader::new(bytes);
     // The executing VersionContext also scopes nested SBox tree parsing.
@@ -580,7 +591,7 @@ mod tests {
         let type_cast = hex::decode("b5b2860204000400040000d90101040101").unwrap();
         assert!(matches!(
             deserialize_measured(&type_cast, &ctx, &mut cost).unwrap(),
-            Some((_, Err(ConstructorError::ClassCast)))
+            Some((_, Err(ConstructorError::ClassCast), _))
         ));
         assert_eq!(cost.total_block_cost(), 34);
         // The cost-limit exception happens before the deferred cast and must

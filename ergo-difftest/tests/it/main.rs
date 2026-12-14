@@ -4,5 +4,8 @@ mod global_serialize_register_children;
 mod minimize;
 mod nested_tree_reader_state_eval;
 mod nightly_fuzz_regressions;
+mod reader_binding_types;
+mod relation2_coll_boolean_operand;
 mod selftest;
 mod smoke;
+mod unresolved_method_scope;

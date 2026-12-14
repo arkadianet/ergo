@@ -29,14 +29,15 @@ pub fn parse_body(r: &mut VlqReader, tree_version: u8) -> Result<Body, ReadError
 pub fn parse_body_for_substitution(
     r: &mut VlqReader,
     tree_version: u8,
-) -> Result<(Body, super::ConstructorType), ReadError> {
+) -> Result<(Body, super::ConstructorType, crate::ergo_tree::ReadTypes), ReadError> {
     let mut types = ParseTypes {
         check_substitution_constructors: true,
         ..Default::default()
     };
     let expr = parse_typed_expr(r, 0, tree_version, &mut types, &mut Vec::new())?;
     let tpe = types.constructor_children.pop().unwrap().pop().unwrap();
-    Ok((expr, tpe))
+    let read_types = types.read_types(&expr);
+    Ok((expr, tpe, read_types))
 }
 
 /// Parse a single expression from the byte stream.
@@ -93,6 +94,28 @@ pub(crate) fn parse_value_expr(
     Ok((expr, value_types))
 }
 
+/// The types of the bindings made on a reader, as Scala's `valDefTypeStore`
+/// holds them: the last write for each id, `None` where the parser does not
+/// know the type precisely. Kept on the reader
+/// ([`VlqReader::binding_types`]), so every script and value read on it sees
+/// the bindings made before it, as in sigma-state.
+/// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/core/shared/src/main/scala/sigma/serialization/CoreByteReader.scala>
+pub(crate) type BoundTypes = std::collections::HashMap<u32, Option<SigmaType>>;
+
+/// Record a binding of `id` and its type, as `ValDefSerializer` (after the
+/// right-hand side) and `FuncValueSerializer` (before the body) write
+/// `valDefTypeStore`.
+pub(crate) fn bind_typed(r: &mut VlqReader, id: u32, tpe: Option<SigmaType>) {
+    r.bind_val(id);
+    r.binding_types_mut::<BoundTypes>().insert(id, tpe);
+}
+
+/// The type the latest binding of `id` on this reader was given; `None`
+/// where the reader recorded no binding of `id`.
+pub(crate) fn bound_type(r: &VlqReader, id: u32) -> Option<Option<SigmaType>> {
+    r.binding_types()?.get::<BoundTypes>()?.get(&id).cloned()
+}
+
 struct ParseTypes<'a> {
     bindings: crate::ergo_tree::root_type::ValDefTypeStore,
     constants: &'a [(SigmaType, SigmaValue)],
@@ -106,6 +129,9 @@ struct ParseTypes<'a> {
     box_read: bool,
     /// A placeholder was read after a box value in this body.
     placeholder_after_box: bool,
+    /// A binding's type came from the reader's store rather than from this
+    /// body (see [`ParsedRoot`]).
+    reads_reader_bindings: bool,
     /// An inline constant of this body holds a box value whose registers
     /// hold an item that is not an evaluated value (see [`ParsedRoot`]).
     box_with_unevaluated_register: bool,
@@ -116,6 +142,13 @@ struct ParseTypes<'a> {
     /// This body's constants named as a store for the box values its inline
     /// constants hold, made once per body and shared by every such constant.
     named_store: Option<ergo_primitives::reader::ConstantStore>,
+    /// `ValUse` and `ConstantPlaceholder` nodes parsed so far.
+    leaves: u64,
+    /// The read types of those that a typer over the parsed body cannot
+    /// reproduce, by their count in `leaves` (see [`ReadTypes`]).
+    ///
+    /// [`ReadTypes`]: crate::ergo_tree::ReadTypes
+    leaf_types: Vec<(u64, SigmaType)>,
 }
 
 /// What a tree body parse knows about its root besides the expression.
@@ -131,6 +164,11 @@ pub(crate) struct ParsedRoot {
     /// store installed), so they stay lenient there and the rule-1001 check
     /// takes [`Self::tpe`] instead.
     pub(crate) placeholder_after_box: bool,
+    /// The body used the type of a binding made before it on the same
+    /// reader (an earlier script, register or context-extension value), or
+    /// one a box value in it rebound. Only the parser sees those types, so
+    /// the rule-1001 check takes [`Self::tpe`] here too.
+    pub(crate) reads_reader_bindings: bool,
     /// An inline constant of the body holds a box value whose registers hold
     /// an item that is not an evaluated value (a placeholder or a cast inside
     /// a tuple or collection, directly or in a nested box). When rule 1001
@@ -140,6 +178,8 @@ pub(crate) struct ParsedRoot {
     /// script is rejected even when it is size-delimited.
     /// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/org/ergoplatform/validation/ValidationRules.scala#L39-L52>
     pub(crate) box_with_unevaluated_register: bool,
+    /// See [`crate::ergo_tree::ReadTypes`].
+    pub(crate) read_types: crate::ergo_tree::ReadTypes,
 }
 
 impl ParsedRoot {
@@ -151,7 +191,7 @@ impl ParsedRoot {
         body: &Expr,
         constants: &[(SigmaType, SigmaValue)],
     ) -> Option<SigmaType> {
-        if self.placeholder_after_box {
+        if self.placeholder_after_box || self.reads_reader_bindings {
             if let Some(tpe) = &self.tpe {
                 return Some(tpe.clone());
             }
@@ -171,11 +211,49 @@ impl Default for ParseTypes<'_> {
             raw_children: Vec::new(),
             box_read: false,
             placeholder_after_box: false,
+            reads_reader_bindings: false,
             box_with_unevaluated_register: false,
             value_types: None,
             named_store: None,
+            leaves: 0,
+            leaf_types: Vec::new(),
         }
     }
+}
+
+impl ParseTypes<'_> {
+    /// The recorded leaf types of `body`, by preorder id.
+    fn read_types(&self, body: &Expr) -> crate::ergo_tree::ReadTypes {
+        if self.leaf_types.is_empty() {
+            return Default::default();
+        }
+        // Children are walked in field order, which is the order they are
+        // read in, so the n-th leaf read is the n-th leaf of the walk.
+        let leaf_ids: Vec<u64> = super::preorder(body)
+            .filter(|(_, e)| is_typed_leaf(e))
+            .map(|(id, _)| id)
+            .collect();
+        debug_assert_eq!(leaf_ids.len() as u64, self.leaves, "leaf count");
+        if leaf_ids.len() as u64 != self.leaves {
+            return Default::default();
+        }
+        crate::ergo_tree::ReadTypes::new(
+            self.leaf_types
+                .iter()
+                .map(|(n, tpe)| (leaf_ids[*n as usize], tpe.clone()))
+                .collect(),
+        )
+    }
+}
+
+fn is_typed_leaf(e: &Expr) -> bool {
+    matches!(
+        e,
+        Expr::Op(IrNode {
+            payload: Payload::ValUse { .. } | Payload::ConstPlaceholder { .. },
+            ..
+        })
+    )
 }
 
 pub(crate) fn parse_body_with_constants(
@@ -205,7 +283,9 @@ pub(crate) fn parse_body_with_constants(
     let root = ParsedRoot {
         tpe: root_types.pop().flatten(),
         placeholder_after_box: types.placeholder_after_box,
+        reads_reader_bindings: types.reads_reader_bindings,
         box_with_unevaluated_register: types.box_with_unevaluated_register,
+        read_types: types.read_types(&body),
     };
     Ok((body, root))
 }
@@ -292,9 +372,21 @@ fn parse_typed_expr(
             // so the store holds what it held before.
             if holds_box {
                 let inert = r.binding_writes() == binding_writes;
-                types.bindings.next_box_inert = Some(inert);
+                // A box whose scripts bound variables wrote them, with their
+                // types, to the reader's store, which then holds the latest
+                // type of each id this parse knows.
+                if !inert {
+                    for (id, tpe) in types.bindings.bindings.iter_mut() {
+                        *tpe = bound_type(r, *id).flatten();
+                    }
+                    types.reads_reader_bindings |= !types.bindings.bindings.is_empty();
+                    if let Some(constructors) = &mut types.constructors {
+                        constructors.refresh_bindings(|id| bound_type(r, id).flatten());
+                    }
+                }
+                types.bindings.next_box_inert = Some(true);
                 if let Some(constructors) = &mut types.constructors {
-                    constructors.set_next_box_inert(inert);
+                    constructors.set_next_box_inert(true);
                 }
             }
             if types.box_read && !types.box_with_unevaluated_register {
@@ -395,6 +487,16 @@ fn parse_typed_expr(
     };
     types.raw_children.push(raw_tpe);
     let tpe = tpe.filter(crate::ergo_tree::root_type::type_is_precise);
+    if is_typed_leaf(&expr) {
+        // After a box value, or once a binding made outside this body typed a
+        // variable, the typers over the parsed body lose track of these types.
+        if types.box_read || types.reads_reader_bindings {
+            if let Some(tpe) = &tpe {
+                types.leaf_types.push((types.leaves, tpe.clone()));
+            }
+        }
+        types.leaves += 1;
+    }
     if let (Some(stack), Some(start)) = (&mut types.value_types, value_start) {
         let item_types = stack.split_off(start);
         let items = match &expr {
@@ -425,7 +527,8 @@ fn parse_typed_expr(
         ..
     }) = &expr
     {
-        r.bind_val(*id);
+        let tpe = types.bindings.bindings.get(id).cloned().flatten();
+        bind_typed(r, *id, tpe);
     }
     Ok(expr)
 }
@@ -646,6 +749,18 @@ fn parse_node_value(
                     "ValUse {id} has no preceding definition (Scala NoSuchElementException)"
                 )));
             }
+            // An id bound before this script or value began, on the same
+            // reader, has the type recorded there (`ValUseSerializer` reads
+            // `valDefTypeStore(id)`).
+            if !types.bindings.bindings.contains_key(&id) {
+                if let Some(tpe) = bound_type(r, id) {
+                    types.reads_reader_bindings = true;
+                    types.bindings.bindings.insert(id, tpe);
+                }
+            }
+            if let Some(constructors) = &mut types.constructors {
+                constructors.seed_binding(id, || bound_type(r, id));
+            }
             Payload::ValUse { id }
         }
 
@@ -775,7 +890,7 @@ fn parse_node_value(
                 // FuncValue always writes arg types (they define the function signature).
                 let tpe = Some(read_type(r)?);
                 types.bindings.bindings.insert(id, tpe.clone());
-                r.bind_val(id);
+                bind_typed(r, id, tpe.clone());
                 args.push((id, tpe));
             }
             if let Some(constructors) = &mut types.constructors {
@@ -800,23 +915,8 @@ fn parse_node_value(
             // tree-header version (v5 for pre-v3, v6 for v3+), so this catches both a
             // v6-only method in a pre-v3 tree and a genuinely unknown id at any version.
             if !is_known_method(type_id, method_id, _tree_version) {
-                if r.strict_method_resolution() {
-                    // MethodsContainer.methodsV5/V6 (methods.scala:146-172).
-                    // An unknown container raises rule 1010, not method rule 1011.
-                    if !(matches!(type_id, 1..=8 | 12 | 36 | 96..=102 | 104..=106)
-                        || type_id == 9 && _tree_version >= 3)
-                    {
-                        return Err(ReadError::SigmaValidation {
-                            rule_id: 1010,
-                            args: vec![type_id],
-                            message: format!("unknown method container {type_id}"),
-                        });
-                    }
-                    return Err(ReadError::SigmaValidation {
-                        rule_id: 1011,
-                        args: vec![type_id, method_id],
-                        message: format!("unknown method {type_id}:{method_id}"),
-                    });
+                if r.rejects_unresolved_methods() {
+                    return Err(unresolved_method_error(type_id, method_id, _tree_version));
                 }
                 r.mark_unresolved_method_checkpoint(type_id, method_id);
             }
@@ -865,23 +965,8 @@ fn parse_node_value(
             // pre-v3 tree AND a genuinely unknown/future `(type_id, method_id)` pair
             // at any version — both wrap under has_size with the same GE-ordering shape.
             if !is_known_method(type_id, method_id, _tree_version) {
-                if r.strict_method_resolution() {
-                    // MethodsContainer.methodsV5/V6 (methods.scala:146-172).
-                    // An unknown container raises rule 1010, not method rule 1011.
-                    if !(matches!(type_id, 1..=8 | 12 | 36 | 96..=102 | 104..=106)
-                        || type_id == 9 && _tree_version >= 3)
-                    {
-                        return Err(ReadError::SigmaValidation {
-                            rule_id: 1010,
-                            args: vec![type_id],
-                            message: format!("unknown method container {type_id}"),
-                        });
-                    }
-                    return Err(ReadError::SigmaValidation {
-                        rule_id: 1011,
-                        args: vec![type_id, method_id],
-                        message: format!("unknown method {type_id}:{method_id}"),
-                    });
+                if r.rejects_unresolved_methods() {
+                    return Err(unresolved_method_error(type_id, method_id, _tree_version));
                 }
                 r.mark_unresolved_method_checkpoint(type_id, method_id);
             }
@@ -1526,6 +1611,26 @@ fn check_relation_constraints(
         return fail(ta, tb);
     }
     Ok(())
+}
+
+/// The method-resolution `ValidationException` Scala throws for a method its
+/// registry does not have: rule 1010 for an unknown container, otherwise
+/// rule 1011 (MethodsContainer.methodsV5/V6, methods.scala:146-172).
+fn unresolved_method_error(type_id: u8, method_id: u8, tree_version: u8) -> ReadError {
+    if !(matches!(type_id, 1..=8 | 12 | 36 | 96..=102 | 104..=106)
+        || type_id == 9 && tree_version >= 3)
+    {
+        return ReadError::SigmaValidation {
+            rule_id: 1010,
+            args: vec![type_id],
+            message: format!("unknown method container {type_id}"),
+        };
+    }
+    ReadError::SigmaValidation {
+        rule_id: 1011,
+        args: vec![type_id, method_id],
+        message: format!("unknown method {type_id}:{method_id}"),
+    }
 }
 
 #[cfg(test)]

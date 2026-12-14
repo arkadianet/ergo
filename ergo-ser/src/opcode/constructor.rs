@@ -47,6 +47,28 @@ impl ConstructorTypes {
         self.store.next_box_inert = Some(inert);
     }
 
+    /// Give `id`, bound before this parse began on the same reader, the
+    /// type recorded there, unless this parse bound it.
+    pub(crate) fn seed_binding(
+        &mut self,
+        id: u32,
+        tpe: impl FnOnce() -> Option<Option<SigmaType>>,
+    ) {
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.store.bindings.entry(id) {
+            if let Some(tpe) = tpe() {
+                slot.insert(tpe);
+            }
+        }
+    }
+
+    /// After a box whose scripts bound variables: each id this parse knows
+    /// takes the latest type recorded on the reader.
+    pub(crate) fn refresh_bindings(&mut self, latest: impl Fn(u32) -> Option<SigmaType>) {
+        for (id, tpe) in self.store.bindings.iter_mut() {
+            *tpe = latest(*id);
+        }
+    }
+
     /// FuncValue arguments enter the flat parse-order store before its body.
     pub fn bind_args(&mut self, args: &[(u32, Option<SigmaType>)]) {
         for (id, tpe) in args {
@@ -258,11 +280,11 @@ mod tests {
                     "{case}: {result:?}"
                 ),
                 ("TYPE_FAIL", "ClassCastException") => assert!(
-                    matches!(result, Ok((_, Err(ConstructorError::ClassCast)))),
+                    matches!(result, Ok((_, Err(ConstructorError::ClassCast), _))),
                     "{case}: {result:?}"
                 ),
                 ("TYPE", name) => {
-                    let (_, tpe) = result.unwrap();
+                    let (_, tpe, _) = result.unwrap();
                     let expected = match name {
                         "SAny" => SigmaType::SAny,
                         "SInt$" => SigmaType::SInt,
@@ -306,7 +328,7 @@ mod tests {
                         }
                         ("DECODE_FAIL", _) => matches!(got, Err(ReadError::HardReject(_))),
                         ("TYPE_FAIL", "ClassCastException") => {
-                            matches!(got, Ok((_, Err(ConstructorError::ClassCast))))
+                            matches!(got, Ok((_, Err(ConstructorError::ClassCast), _)))
                         }
                         ("TYPE", name) => {
                             let expected = match name {
@@ -316,7 +338,8 @@ mod tests {
                                 "SBoolean" => SigmaType::SBoolean,
                                 _ => panic!("unhandled oracle type: {name}"),
                             };
-                            matches!(&got, Ok((_, Ok(Some(t)))) if *t == expected) && r.is_empty()
+                            matches!(&got, Ok((_, Ok(Some(t)), _)) if *t == expected)
+                                && r.is_empty()
                         }
                         _ => panic!("unhandled oracle result: {row}"),
                     };

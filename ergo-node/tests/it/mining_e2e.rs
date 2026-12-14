@@ -1584,6 +1584,7 @@ async fn requested_output_tree_versions_are_checked_against_the_v4_chain() {
             constant_segregation: false,
             reserved_header_bits: 0,
             has_deserialize: Default::default(),
+            read_types: Default::default(),
             constants: vec![],
             body: Expr::Const {
                 tpe: SigmaType::SSigmaProp,
@@ -1630,6 +1631,7 @@ async fn requested_output_tree_versions_are_checked_against_the_v4_chain() {
             constant_segregation: true,
             reserved_header_bits: 0,
             has_deserialize: Default::default(),
+            read_types: Default::default(),
             constants: vec![(
                 SigmaType::SBox,
                 SigmaValue::OpaqueBoxBytes(write_box_bytes(&nested_box)),

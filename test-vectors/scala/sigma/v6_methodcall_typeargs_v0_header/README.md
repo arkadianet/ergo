@@ -43,6 +43,12 @@ activated-version context, never on the tree-header version byte.
   Sigma 6.0.2 are covered: SBox.getReg `(99,19)`, SContext.getVarFromInput
   `(101,12)`, SGlobal.deserializeTo `(106,4)`, SGlobal.fromBigEndianBytes
   `(106,5)`, SGlobal.some `(106,9)`, SGlobal.none `(106,10)`.
+- Reading the trees: sigma-state 6.0.6 and 6.0.7 reject each tree that
+  holds a v6 method at activated version 3 too, as a sizeless tree whose
+  version 0 method registry does not have the method
+  (`../unresolved_method_scope.tsv`, rows `v0_header_*`); so does the node.
+  The round-trip test reads them as stored history, which keeps the method
+  and still reads its explicit type args.
 - Control vector: `SELF.getReg[Int](4)` with a *literal* register index
   folds to the legacy `ExtractRegisterAs` primitive (opcode `0xc6`) — no
   MethodCall, no type byte. The `(99,19)` MethodCall form is only emitted

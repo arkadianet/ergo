@@ -1782,6 +1782,7 @@ mod tests {
         let tree = ErgoTree {
             reserved_header_bits: 0,
             has_deserialize: Default::default(),
+            read_types: Default::default(),
             version: 0,
             has_size: true,
             constant_segregation: true,

@@ -38,5 +38,5 @@ fn global_serialize_register_children_matches_jvm_results() {
         }
         checked += 1;
     }
-    assert_eq!(checked, 164);
+    assert_eq!(checked, 196);
 }

@@ -45,10 +45,15 @@ fn parse_sizeless_inner_box_script(
     //    is hard-rejected here (Scala re-raises the sizeless `ValidationException` as a
     //    `SerializerException`), NOT folded into the enclosing size-delimited tree's
     //    wrap, so it must not mark the OUTER reader's checkpoint.
+    //  - whether an unresolved method is deferred: an unresolved method anywhere in
+    //    the inner tree, a box register among its constants included, fails the
+    //    read where it is found (a trusted reader still defers it).
     let saved_checkpoint = r.unresolved_method_checkpoint().cloned();
     let saved_version = r.ergo_tree_version();
     r.set_ergo_tree_version(Some(version));
+    let saved_defer = r.set_defers_unresolved_methods(false);
     let result = parse_sizeless_inner_box_script_scoped(r, version, cseg);
+    r.set_defers_unresolved_methods(saved_defer);
     r.set_ergo_tree_version(saved_version);
     r.restore_unresolved_method_checkpoint(saved_checkpoint);
     result
@@ -115,6 +120,7 @@ fn parse_sizeless_inner_box_script_scoped(
         constant_segregation: cseg,
         reserved_header_bits: 0,
         has_deserialize: Default::default(),
+        read_types: Default::default(),
         constants,
         body,
     };
@@ -578,14 +584,26 @@ mod tests {
     fn sbox_constant_sizeless_v6_tree_rejected() {
         let tree = hex::decode("1000d1efe6db6a0add04").unwrap();
         let box_bytes = sbox_constant_bytes(&tree);
-        let mut r = VlqReader::new(&box_bytes);
-        let err = read_value(&mut r, &SigmaType::SBox).expect_err(
-            "sizeless pre-v3 SBox constant carrying a v6 method must reject at deserialize",
-        );
-        assert!(
-            matches!(&err, ReadError::HardReject(m) if m.contains("does not resolve in the v5 registry")),
-            "got {err:?}",
-        );
+        // At the activated version the read fails at the method; without one
+        // the inner script's gate rejects it once read.
+        for (mut r, message) in [
+            (
+                VlqReader::new(&box_bytes).with_activated_script_version(3),
+                "unknown method 106:10",
+            ),
+            (
+                VlqReader::new(&box_bytes),
+                "does not resolve in the v5 registry",
+            ),
+        ] {
+            let err = read_value(&mut r, &SigmaType::SBox).expect_err(
+                "sizeless pre-v3 SBox constant carrying a v6 method must reject at deserialize",
+            );
+            assert!(
+                matches!(&err, ReadError::HardReject(m) if m.contains(message)),
+                "got {err:?}",
+            );
+        }
     }
 
     /// A sizeless v0 nested `SBox`-constant script carrying the v6-only embeddable

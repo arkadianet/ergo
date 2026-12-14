@@ -81,6 +81,7 @@ fn header_byte_version_only() {
         constant_segregation: false,
         reserved_header_bits: 0,
         has_deserialize: Default::default(),
+        read_types: Default::default(),
         constants: vec![],
         body: simple_body(),
     };
@@ -97,6 +98,7 @@ fn header_byte_all_flags() {
         constant_segregation: true,
         reserved_header_bits: 0,
         has_deserialize: Default::default(),
+        read_types: Default::default(),
         constants: vec![],
         body: sigma_prop_body(),
     };
@@ -114,6 +116,7 @@ fn header_byte_size_flag_only() {
         constant_segregation: false,
         reserved_header_bits: 0,
         has_deserialize: Default::default(),
+        read_types: Default::default(),
         constants: vec![],
         body: sigma_prop_body(),
     };
@@ -130,6 +133,7 @@ fn header_byte_cseg_flag_only() {
         constant_segregation: true,
         reserved_header_bits: 0,
         has_deserialize: Default::default(),
+        read_types: Default::default(),
         constants: vec![],
         body: simple_body(),
     };
@@ -146,6 +150,7 @@ fn no_constants_no_size() {
         constant_segregation: false,
         reserved_header_bits: 0,
         has_deserialize: Default::default(),
+        read_types: Default::default(),
         constants: vec![],
         body: simple_body(),
     };
@@ -160,6 +165,7 @@ fn cseg_no_constants_no_size() {
         constant_segregation: true,
         reserved_header_bits: 0,
         has_deserialize: Default::default(),
+        read_types: Default::default(),
         constants: vec![],
         body: simple_body(),
     };
@@ -174,6 +180,7 @@ fn cseg_with_constants_no_size() {
         constant_segregation: true,
         reserved_header_bits: 0,
         has_deserialize: Default::default(),
+        read_types: Default::default(),
         constants: vec![
             (SigmaType::SInt, SigmaValue::Int(42)),
             (SigmaType::SLong, SigmaValue::Long(1_000_000)),
@@ -196,6 +203,7 @@ fn cseg_with_constants_and_size() {
         constant_segregation: true,
         reserved_header_bits: 0,
         has_deserialize: Default::default(),
+        read_types: Default::default(),
         constants: vec![
             (
                 SigmaType::SSigmaProp,
@@ -257,6 +265,7 @@ fn size_delimited_no_cseg() {
         constant_segregation: false,
         reserved_header_bits: 0,
         has_deserialize: Default::default(),
+        read_types: Default::default(),
         constants: vec![],
         body: sigma_prop_body(),
     };
@@ -272,6 +281,7 @@ fn multiple_constants_roundtrip() {
         constant_segregation: true,
         reserved_header_bits: 0,
         has_deserialize: Default::default(),
+        read_types: Default::default(),
         constants: vec![
             (SigmaType::SInt, SigmaValue::Int(0)),
             (SigmaType::SLong, SigmaValue::Long(i64::MAX)),
@@ -558,6 +568,7 @@ fn valuse_id_overflow_roundtrips() {
         constant_segregation: false,
         reserved_header_bits: 0,
         has_deserialize: Default::default(),
+        read_types: Default::default(),
         constants: vec![],
         body: crate::opcode::Expr::Op(crate::opcode::IrNode {
             opcode: 0xd9,
@@ -583,6 +594,7 @@ fn funcvalue_arg_id_overflow_roundtrips() {
         constant_segregation: false,
         reserved_header_bits: 0,
         has_deserialize: Default::default(),
+        read_types: Default::default(),
         constants: vec![],
         body: crate::opcode::Expr::Op(crate::opcode::IrNode {
             opcode: 0xD9, // FuncValue
@@ -725,6 +737,7 @@ fn size_flagged_const_placeholder_non_sigmaprop_root_wraps_as_unparsed() {
         constant_segregation: true,
         reserved_header_bits: 0,
         has_deserialize: Default::default(),
+        read_types: Default::default(),
         constants: vec![(SigmaType::SInt, SigmaValue::Int(7))],
         body: placeholder_body(), // ConstPlaceholder(0) → SInt (non-SigmaProp)
     };
@@ -748,6 +761,7 @@ fn size_flagged_const_placeholder_non_sigmaprop_root_wraps_as_unparsed() {
         constant_segregation: true,
         reserved_header_bits: 0,
         has_deserialize: Default::default(),
+        read_types: Default::default(),
         constants: vec![(
             SigmaType::SSigmaProp,
             SigmaValue::SigmaProp(crate::sigma_value::SigmaBoolean::TrivialProp(true)),
@@ -1217,6 +1231,7 @@ fn template_bytes_excludes_header_for_simple_tree() {
         constant_segregation: false,
         reserved_header_bits: 0,
         has_deserialize: Default::default(),
+        read_types: Default::default(),
         constants: vec![],
         body: simple_body(),
     };
@@ -1243,6 +1258,7 @@ fn template_bytes_excludes_constants_table_for_segregated_tree() {
         constant_segregation: true,
         reserved_header_bits: 0,
         has_deserialize: Default::default(),
+        read_types: Default::default(),
         constants: vec![(SigmaType::SBoolean, SigmaValue::Boolean(true))],
         body: placeholder_body(),
     };
@@ -1264,6 +1280,7 @@ fn template_hash_is_blake2_of_template_bytes() {
         constant_segregation: false,
         reserved_header_bits: 0,
         has_deserialize: Default::default(),
+        read_types: Default::default(),
         constants: vec![],
         body: simple_body(),
     };
@@ -1378,7 +1395,18 @@ fn parse_tree(hex_str: &str) -> ErgoTree {
 /// because there is no size bit to soft-fork-wrap it.
 #[test]
 fn check_resolvable_methods_rejects_sizeless_pre_v3_v6() {
-    let tree = parse_tree("1000d1efe6db6a0add04");
+    let bytes = hex::decode("1000d1efe6db6a0add04").unwrap();
+    // Read at the activated version, the read itself fails at the method
+    // (rule 1011).
+    assert!(matches!(
+        read_ergo_tree(&mut VlqReader::new(&bytes).with_activated_script_version(3)),
+        Err(ReadError::SigmaValidation { rule_id: 1011, .. })
+    ));
+    // A read without an activated version reads it too; the gate still
+    // rejects the tree. So does stored history, read leniently.
+    let tree = read_ergo_tree(&mut VlqReader::new(&bytes)).expect("tree parses");
+    assert!(check_resolvable_methods(&tree).is_err());
+    let tree = read_ergo_tree(&mut VlqReader::new(&bytes).trusted()).expect("tree parses");
     assert_eq!(tree.version, 0);
     assert!(!tree.has_size);
     let err = check_resolvable_methods(&tree).expect_err("sizeless v0 + v6 method must reject");
@@ -1453,6 +1481,7 @@ fn pre_v3_v6_method_size_flagged_wraps_and_forwards_only_pre_method_ges() {
         constant_segregation: false,
         reserved_header_bits: 0,
         has_deserialize: Default::default(),
+        read_types: Default::default(),
         constants: vec![],
         body,
     };
@@ -1590,6 +1619,7 @@ fn unknown_method_size_flagged_wraps_and_drops_trailing_ge() {
             constant_segregation: false,
             reserved_header_bits: 0,
             has_deserialize: Default::default(),
+            read_types: Default::default(),
             constants: vec![],
             // Plus(unknown_method, off_curve_ge): the off-curve GE is decoded
             // AFTER the method, so Scala never reaches it.
@@ -1652,7 +1682,13 @@ fn unknown_method_size_flagged_wraps_and_drops_trailing_ge() {
 fn check_resolvable_methods_rejects_sizeless_unknown_method() {
     // header 00 (v0, sizeless) + PropertyCall(106, 42, Global): db 6a 2a dd.
     let bytes = hex::decode("00db6a2add").unwrap();
+    assert!(matches!(
+        read_ergo_tree(&mut VlqReader::new(&bytes).with_activated_script_version(3)),
+        Err(ReadError::SigmaValidation { rule_id: 1011, .. })
+    ));
     let tree = read_ergo_tree(&mut VlqReader::new(&bytes)).expect("parses leniently");
+    assert!(check_resolvable_methods(&tree).is_err());
+    let tree = read_ergo_tree(&mut VlqReader::new(&bytes).trusted()).expect("parses leniently");
     assert_eq!(tree.version, 0);
     assert!(!tree.has_size);
     let err =
@@ -1814,6 +1850,7 @@ fn nested_box_constant_v6_in_size_delimited_outer_hard_rejects() {
         constant_segregation: true,
         reserved_header_bits: 0,
         has_deserialize: Default::default(),
+        read_types: Default::default(),
         constants: vec![(SigmaType::SBox, SigmaValue::OpaqueBoxBytes(inner_box))],
         body: placeholder_body(),
     };
@@ -1852,6 +1889,7 @@ fn nested_box_constant_rule1012_in_size_delimited_outer_wraps() {
         constant_segregation: true,
         reserved_header_bits: 0,
         has_deserialize: Default::default(),
+        read_types: Default::default(),
         constants: vec![(SigmaType::SBox, SigmaValue::OpaqueBoxBytes(inner_box))],
         body: placeholder_body(),
     };
@@ -1933,6 +1971,7 @@ fn size_delimited_body_nested_high_version_sbox_trusted_vs_strict() {
         constant_segregation: false,
         reserved_header_bits: 0,
         has_deserialize: Default::default(),
+        read_types: Default::default(),
         constants: vec![],
         body: Expr::Const {
             tpe: crate::sigma_type::SigmaType::SBox,
@@ -2467,4 +2506,58 @@ fn reader_flag_is_put_back_after_a_tree_parses() {
         read_ergo_tree(&mut r).unwrap();
         assert_eq!(r.was_deserialize(), before);
     }
+}
+
+// ----- types the read gave variables and placeholders -----
+
+fn read_types(tree: &str) -> Vec<(u64, SigmaType)> {
+    let bytes = hex::decode(tree).unwrap();
+    let mut r = VlqReader::new(&bytes);
+    let tree = read_ergo_tree(&mut r).unwrap();
+    assert!(r.is_empty());
+    tree.read_types.get().to_vec()
+}
+
+/// A placeholder read after a box script kept unparsed takes its type from
+/// that script's constants; a variable read after a box whose script rebinds
+/// it takes the new binding's type. Ordinary trees record nothing. JVM
+/// evaluation results: test-vectors/scala/sigma/reader_evaluation_types.tsv.
+#[test]
+fn read_types_keep_the_types_the_tree_alone_does_not_determine() {
+    assert!(read_types(&format!("00{P2PK_ROOT}")).is_empty());
+    // { val v1 = pk; sigmaProp(v1 == v1) }
+    assert!(read_types(&format!("00d801d601{P2PK_ROOT}d19372017201")).is_empty());
+
+    // Segregated SigmaProp constant; { val v1 = <box>; val v2 =
+    // placeholder(0); sigmaProp(v2 == v2) }. Preorder ids: the placeholder
+    // is 4, the two uses of v2 are 7 and 8.
+    let tree = |script: &str| {
+        format!(
+            "1001{P2PK_ROOT}d802d601{}d6027300d19372027202",
+            box_constant(script)
+        )
+    };
+    // A box script kept unparsed leaves its Coll[Byte] constant installed.
+    let bytes = SigmaType::SColl(Box::new(SigmaType::SByte));
+    assert_eq!(
+        read_types(&tree("1805010e007300")),
+        vec![(4, bytes.clone()), (7, bytes.clone()), (8, bytes)]
+    );
+    // One that parses puts the tree's constants back.
+    let prop = SigmaType::SSigmaProp;
+    assert_eq!(
+        read_types(&tree(&format!("182501{P2PK_ROOT}7300"))),
+        vec![(4, prop.clone()), (7, prop.clone()), (8, prop)]
+    );
+
+    // { val v1 = pk; val v2 = <box whose script binds v1: Int>;
+    //   sigmaProp(v1 == v1) }: both uses (ids 7 and 8) read v1 as Int.
+    let rebound = format!(
+        "00d802d601{P2PK_ROOT}d602{}d19372017201",
+        box_constant("00d801d6010402d19372010402")
+    );
+    assert_eq!(
+        read_types(&rebound),
+        vec![(7, SigmaType::SInt), (8, SigmaType::SInt)]
+    );
 }

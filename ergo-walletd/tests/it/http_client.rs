@@ -24,6 +24,7 @@ fn sample_box(tx_id: [u8; 32]) -> (Vec<u8>, [u8; 32]) {
         version: 0,
         reserved_header_bits: 0,
         has_deserialize: Default::default(),
+        read_types: Default::default(),
         has_size: true,
         constant_segregation: true,
         constants: vec![(SigmaType::SBoolean, SigmaValue::Boolean(true))],

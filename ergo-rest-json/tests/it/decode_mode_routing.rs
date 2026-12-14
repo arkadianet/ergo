@@ -406,12 +406,12 @@ fn serde_json_preserves_context_extension_key_order() {
 /// tree carrying the v6 `SGlobal.deserializeTo` MethodCall with its
 /// trailing explicit type byte (oracle vector
 /// `test-vectors/scala/sigma/v6_methodcall_typeargs_v0_header/`).
-/// Header version 0 is within `MAX_SUPPORTED_TREE_VERSION`, so Submit
-/// must accept it and canonicalize to the input bytes — matching
-/// Scala's post-EIP-50 acceptance of its own compiler output.
-/// Pre-activation Scala submit-rejects via version-context method
-/// lookup; the Rust equivalent rejection is evaluation-time
-/// `require_method_version`, not the decode layer.
+/// The decode reads under no activated version, so it does not resolve the
+/// method and keeps the input bytes. A transaction creating a box with this
+/// script is refused where it is read at the activated version (the mempool
+/// and block validation), as sigma-state 6.0.6 and 6.0.7 refuse it
+/// (`test-vectors/scala/sigma/unresolved_method_scope.tsv`, rows
+/// `v0_header_*`).
 #[test]
 fn decode_ergo_tree_submit_accepts_v0_header_v6_typearg_tree() {
     let hex_str = "1002040004c801d191db6809dc6a04dd01e4c6b2a4730000040e687301";

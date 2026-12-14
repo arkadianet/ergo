@@ -82,6 +82,11 @@ pub struct VlqReader<'a> {
     /// means the reader may be partway through a Scala reader whose earlier
     /// bindings it never saw, so absence proves nothing.
     val_bindings: Option<std::collections::BTreeSet<u32>>,
+    /// The type each binding on this reader was given, as Scala's
+    /// `valDefTypeStore` holds it: the last write for each id wins. Kept
+    /// whether or not [`val_bindings`](Self::val_bindings) is tracked, and
+    /// held for the parser, which knows the type (see [`BindingTypes`]).
+    binding_types: Option<BindingTypes>,
     /// Low-level override for embeddable type-table membership. Ordinary trees
     /// select the table from their header; headerless typed-expression contexts
     /// may explicitly select another table. This does not certify whole-tree
@@ -119,6 +124,16 @@ pub struct VlqReader<'a> {
     /// Scala's signed `VersionContext` byte, including synthetic negatives.
     activated_script_version: Option<u8>,
     strict_method_resolution: bool,
+    /// Whether an unresolved method only marks the
+    /// [`unresolved_method_checkpoint`](Self::unresolved_method_checkpoint)
+    /// rather than failing the read. Set only while the innermost tree being
+    /// read is size-delimited: Scala's `deserializeErgoTree` catches the
+    /// method-resolution `ValidationException` there and keeps the tree
+    /// unparsed. A tree without the size bit rethrows it as a
+    /// `SerializerException`, and outside any tree (a register or
+    /// context-extension value, a data value) nothing catches it.
+    /// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/serialization/ErgoTreeSerializer.scala#L194-L215>
+    defers_unresolved_methods: bool,
     /// Opt-in header byte ranges for codec diagnostics; absent in node readers.
     header_spans: Option<Vec<(usize, usize)>>,
     /// Trees kept unparsed (soft-fork wraps) so far on this reader, nested
@@ -149,10 +164,12 @@ pub struct ReaderMark {
     ergo_tree_version: Option<u8>,
     constant_store: Option<ConstantStore>,
     val_bindings: Option<std::collections::BTreeSet<u32>>,
+    binding_types: Option<BindingTypes>,
     embeddable_activated_version: Option<u8>,
     trusted: bool,
     activated_script_version: Option<u8>,
     strict_method_resolution: bool,
+    defers_unresolved_methods: bool,
     header_spans: Option<usize>,
     degraded_trees: usize,
     was_deserialize: bool,
@@ -245,6 +262,15 @@ pub struct UnresolvedMethodCheckpoint {
     /// [`VlqReader::was_deserialize`] at the throw, which Scala's reader
     /// keeps likewise.
     pub was_deserialize: bool,
+    /// The bindings at the throw ([`VlqReader::val_bindings`]), their types
+    /// ([`VlqReader::binding_types`]) and the bindings recorded so far
+    /// ([`VlqReader::binding_writes`]). Scala's `valDefTypeStore` keeps the
+    /// bindings made before the throw, and the parse makes none after it.
+    pub val_bindings: Option<std::collections::BTreeSet<u32>>,
+    /// See [`Self::val_bindings`].
+    pub binding_types: Option<BindingTypes>,
+    /// See [`Self::val_bindings`].
+    pub binding_writes: usize,
 }
 
 /// Scala's `SigmaByteReader.constantStore` as the ErgoTree reader tracks it.
@@ -277,6 +303,34 @@ impl ConstantStore {
     /// Whether the store holds no constants.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+/// The types of the bindings on a reader, held for the parser that knows
+/// the type ([`VlqReader::binding_types`]). Cloning shares them; a write
+/// through [`VlqReader::binding_types_mut`] copies them first if shared.
+#[derive(Clone)]
+pub struct BindingTypes(std::sync::Arc<dyn std::any::Any + Send + Sync>);
+
+impl BindingTypes {
+    /// The types, if they are held as a `T`.
+    pub fn get<T: std::any::Any>(&self) -> Option<&T> {
+        self.0.downcast_ref()
+    }
+}
+
+/// The same types: shared, not copied since.
+impl PartialEq for BindingTypes {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for BindingTypes {}
+
+impl std::fmt::Debug for BindingTypes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BindingTypes")
     }
 }
 
@@ -341,10 +395,12 @@ impl<'a> VlqReader<'a> {
             ergo_tree_version: None,
             constant_store: None,
             val_bindings: None,
+            binding_types: None,
             embeddable_activated_version: None,
             trusted: false,
             activated_script_version: None,
             strict_method_resolution: false,
+            defers_unresolved_methods: false,
             degraded_trees: 0,
             was_deserialize: false,
             binding_writes: 0,
@@ -366,10 +422,12 @@ impl<'a> VlqReader<'a> {
             ergo_tree_version,
             constant_store,
             val_bindings,
+            binding_types,
             embeddable_activated_version,
             trusted,
             activated_script_version,
             strict_method_resolution,
+            defers_unresolved_methods,
             header_spans,
             degraded_trees,
             was_deserialize,
@@ -386,10 +444,12 @@ impl<'a> VlqReader<'a> {
             ergo_tree_version: *ergo_tree_version,
             constant_store: constant_store.clone(),
             val_bindings: val_bindings.clone(),
+            binding_types: binding_types.clone(),
             embeddable_activated_version: *embeddable_activated_version,
             trusted: *trusted,
             activated_script_version: *activated_script_version,
             strict_method_resolution: *strict_method_resolution,
+            defers_unresolved_methods: *defers_unresolved_methods,
             header_spans: header_spans.as_ref().map(Vec::len),
             degraded_trees: *degraded_trees,
             was_deserialize: *was_deserialize,
@@ -413,10 +473,12 @@ impl<'a> VlqReader<'a> {
             ergo_tree_version,
             constant_store,
             val_bindings,
+            binding_types,
             embeddable_activated_version,
             trusted,
             activated_script_version,
             strict_method_resolution,
+            defers_unresolved_methods,
             header_spans,
             degraded_trees,
             was_deserialize,
@@ -432,10 +494,12 @@ impl<'a> VlqReader<'a> {
         *ergo_tree_version = mark.ergo_tree_version;
         *constant_store = mark.constant_store;
         *val_bindings = mark.val_bindings;
+        *binding_types = mark.binding_types;
         *embeddable_activated_version = mark.embeddable_activated_version;
         *trusted = mark.trusted;
         *activated_script_version = mark.activated_script_version;
         *strict_method_resolution = mark.strict_method_resolution;
+        *defers_unresolved_methods = mark.defers_unresolved_methods;
         match (header_spans.as_mut(), mark.header_spans) {
             (Some(spans), Some(len)) => spans.truncate(len),
             (_, None) => *header_spans = None,
@@ -491,6 +555,30 @@ impl<'a> VlqReader<'a> {
     /// Whether unresolved methods must fail before parsing continues.
     pub fn strict_method_resolution(&self) -> bool {
         self.strict_method_resolution
+    }
+
+    /// Set whether an unresolved method only marks the checkpoint (see the
+    /// field), returning the previous value so a tree reader can scope it.
+    pub fn set_defers_unresolved_methods(&mut self, defers: bool) -> bool {
+        std::mem::replace(&mut self.defers_unresolved_methods, defers)
+    }
+
+    /// Whether the innermost tree being read is size-delimited (see the field).
+    pub fn defers_unresolved_methods(&self) -> bool {
+        self.defers_unresolved_methods
+    }
+
+    /// Whether an unresolved method fails the read where it is found: on a
+    /// reader that knows the activated script version it reads under, unless
+    /// it is a trusted source (stored history) or inside a size-delimited
+    /// tree, which keeps the tree unparsed instead; and always on a strict
+    /// reader. A reader without an activated version (a re-read for a
+    /// transaction id, a fee or an API view) does not know the registry a
+    /// register resolves against, so it only marks the method.
+    pub fn rejects_unresolved_methods(&self) -> bool {
+        self.strict_method_resolution
+            || (self.activated_script_version.is_some()
+                && !(self.defers_unresolved_methods || self.trusted))
     }
 
     /// Set the activated script version this reader parses under (see the
@@ -601,6 +689,9 @@ impl<'a> VlqReader<'a> {
                 leaked_levels: self.leaked_levels,
                 constant_store: self.constant_store.clone(),
                 was_deserialize: self.was_deserialize,
+                val_bindings: self.val_bindings.clone(),
+                binding_types: self.binding_types.clone(),
+                binding_writes: self.binding_writes,
             });
         }
     }
@@ -686,6 +777,35 @@ impl<'a> VlqReader<'a> {
     /// Replace the tracked bindings (see [`Self::val_bindings`]).
     pub fn set_val_bindings(&mut self, bindings: Option<std::collections::BTreeSet<u32>>) {
         self.val_bindings = bindings;
+    }
+
+    /// The types of the bindings made on this reader, if any was recorded.
+    pub fn binding_types(&self) -> Option<&BindingTypes> {
+        self.binding_types.as_ref()
+    }
+
+    /// Replace the binding types, for carrying them into and out of a
+    /// sub-reader that Scala would read on the same reader.
+    pub fn set_binding_types(&mut self, types: Option<BindingTypes>) {
+        self.binding_types = types;
+    }
+
+    /// The binding types as a `T` to write to, created empty if there are
+    /// none (or they are held as another type). Copied first if a mark or a
+    /// sub-reader shares them.
+    pub fn binding_types_mut<T: std::any::Any + Clone + Default + Send + Sync>(
+        &mut self,
+    ) -> &mut T {
+        let types = self
+            .binding_types
+            .get_or_insert_with(|| BindingTypes(std::sync::Arc::new(T::default())));
+        if std::sync::Arc::get_mut(&mut types.0).is_none() || types.get::<T>().is_none() {
+            let own = types.get::<T>().cloned().unwrap_or_default();
+            types.0 = std::sync::Arc::new(own);
+        }
+        std::sync::Arc::get_mut(&mut types.0)
+            .and_then(|types| types.downcast_mut())
+            .expect("binding types were just made unshared and of this type")
     }
 
     /// The number of constants in the current constant store, absent outside
@@ -1471,6 +1591,59 @@ mod tests {
         r.replay_bindings(&[4], 2);
         assert_eq!(r.binding_writes(), 3);
         assert!(r.is_val_bound(4));
+    }
+
+    #[test]
+    fn binding_types_are_copied_before_a_write_and_rewound_with_a_mark() {
+        type Types = std::collections::HashMap<u32, u8>;
+        let mut r = VlqReader::new(&[]);
+        assert!(r.binding_types().is_none());
+        r.binding_types_mut::<Types>().insert(1, 10);
+        let mark = r.mark();
+        let shared = r.binding_types().cloned();
+        r.binding_types_mut::<Types>().insert(1, 11);
+        r.binding_types_mut::<Types>().insert(2, 20);
+        // The mark and the clone kept the types as they were.
+        assert_eq!(shared.unwrap().get::<Types>().unwrap().get(&1), Some(&10));
+        r.rewind(mark);
+        let types = r.binding_types().unwrap().get::<Types>().unwrap();
+        assert_eq!(types.get(&1), Some(&10));
+        assert_eq!(types.get(&2), None);
+        // Types held as another type are replaced by an empty store.
+        assert!(r.binding_types_mut::<Vec<u8>>().is_empty());
+    }
+
+    #[test]
+    fn unresolved_methods_fail_only_where_the_activated_version_is_known() {
+        let mut r = VlqReader::new(&[]);
+        assert!(!r.rejects_unresolved_methods());
+        r.set_activated_script_version(Some(3));
+        assert!(r.rejects_unresolved_methods());
+        let saved = r.set_defers_unresolved_methods(true);
+        assert!(!r.rejects_unresolved_methods());
+        r.set_defers_unresolved_methods(saved);
+        r.set_trusted(true);
+        assert!(!r.rejects_unresolved_methods());
+        let mut strict = VlqReader::new(&[]);
+        strict.set_strict_method_resolution();
+        assert!(strict.rejects_unresolved_methods());
+    }
+
+    #[test]
+    fn unresolved_method_checkpoint_records_the_bindings() {
+        type Types = std::collections::HashMap<u32, u8>;
+        let mut r = VlqReader::new(&[]);
+        r.track_val_bindings();
+        r.bind_val(1);
+        r.binding_types_mut::<Types>().insert(1, 10);
+        r.mark_unresolved_method_checkpoint(4, 127);
+        r.bind_val(2);
+        r.binding_types_mut::<Types>().insert(1, 11);
+        let checkpoint = r.take_unresolved_method_checkpoint().unwrap();
+        assert_eq!(checkpoint.binding_writes, 1);
+        assert_eq!(checkpoint.val_bindings, Some([1].into()));
+        let types = checkpoint.binding_types.unwrap();
+        assert_eq!(types.get::<Types>().unwrap().get(&1), Some(&10));
     }
 
     #[test]

@@ -564,6 +564,7 @@ fn p2pk_tree_bytes(pubkey: [u8; 33]) -> Vec<u8> {
         constant_segregation: false,
         reserved_header_bits: 0,
         has_deserialize: Default::default(),
+        read_types: Default::default(),
         constants: Vec::new(),
         body: Expr::Const {
             tpe: SigmaType::SSigmaProp,

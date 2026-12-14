@@ -183,6 +183,10 @@ pub(super) fn read_ergo_tree_tracking_template(
             // the outer reader is decoding a trusted stored box. No effect on the
             // (default, untrusted) consensus path.
             inner.set_trusted(r.is_trusted());
+            // This tree catches a method-resolution failure in its body and
+            // constants, and anything nested in them that no tree in between
+            // catches first, and keeps itself unparsed.
+            inner.set_defers_unresolved_methods(true);
             // Likewise the activated-version scope: Scala's `VersionContext` is
             // ambient to the whole nested parse, so a nested box script inside
             // this body is gated against the same activated version as the
@@ -209,6 +213,7 @@ pub(super) fn read_ergo_tree_tracking_template(
             // The body shares Scala's reader, and with it the binding store,
             // including bindings made before a failure that is then wrapped.
             inner.set_val_bindings(r.val_bindings().cloned());
+            inner.set_binding_types(r.binding_types().cloned());
             // It also shares the constant store: until `parse_body` installs
             // this tree's own, the store `r` holds is current, both for
             // placeholders in this tree's segregated constants (a box register
@@ -217,8 +222,23 @@ pub(super) fn read_ergo_tree_tracking_template(
             // And the `wasDeserialize` flag, which the body may leave set.
             inner.replace_was_deserialize(r.was_deserialize());
             let parsed = parse_body(&mut inner, header, has_size, constant_segregation);
-            r.set_val_bindings(inner.val_bindings().cloned());
-            r.add_binding_writes(inner.binding_writes());
+            // Past a method that does not resolve, Scala has thrown: the
+            // bindings the parse made after it are not on its reader.
+            let (bindings, types, writes) = match inner.unresolved_method_checkpoint() {
+                Some(checkpoint) => (
+                    checkpoint.val_bindings.clone(),
+                    checkpoint.binding_types.clone(),
+                    checkpoint.binding_writes,
+                ),
+                None => (
+                    inner.val_bindings().cloned(),
+                    inner.binding_types().cloned(),
+                    inner.binding_writes(),
+                ),
+            };
+            r.set_val_bindings(bindings);
+            r.set_binding_types(types);
+            r.add_binding_writes(writes);
             r.replace_was_deserialize(inner.was_deserialize());
             // Trees nested in the body that were kept unparsed.
             r.add_degraded_trees(inner.degraded_trees());
@@ -442,16 +462,23 @@ pub(super) fn read_ergo_tree_tracking_template(
         let saved_limit = r.position_limit();
         r.set_ergo_tree_version(Some(version));
         r.set_position_limit(Some(tree_start + MAX_PROPOSITION_BYTES));
+        // Without a size bit, a method-resolution failure anywhere in the tree
+        // rejects it, even inside an enclosing size-delimited tree.
+        let saved_defer = r.set_defers_unresolved_methods(false);
         let parsed = parse_body(r, header, has_size, constant_segregation);
+        r.set_defers_unresolved_methods(saved_defer);
         r.set_position_limit(saved_limit);
         r.set_ergo_tree_version(saved_v);
-        // Rule 1001 for a root whose placeholders follow a box value: only the
-        // parser knows which store typed them. Without a size bit the
+        // Rule 1001 for a root whose placeholders follow a box value, or that
+        // reads the type of a binding made before the tree or rebound by a
+        // box in it: only the parser knows those types. Without a size bit the
         // `ValidationException` is rethrown as a `SerializerException`.
         // Other roots are judged by the box-script gate
         // (`check_sigma_prop_root`).
         if let Ok((_, _, outcome)) = &parsed {
-            if outcome.root.placeholder_after_box && !r.is_trusted() {
+            if (outcome.root.placeholder_after_box || outcome.root.reads_reader_bindings)
+                && !r.is_trusted()
+            {
                 if let Some(tpe) = outcome.root.tpe.as_ref() {
                     if *tpe != crate::sigma_type::SigmaType::SSigmaProp {
                         return Err(ReadError::HardReject(format!(
@@ -552,6 +579,7 @@ fn unparsed_soft_fork_tree(
             .first()
             .map_or(0, |h| h & RESERVED_HEADER_MASK),
         has_deserialize: Default::default(),
+        read_types: Default::default(),
         constants: vec![],
         body: crate::opcode::Expr::Unparsed(crate::opcode::UnparsedErgoTree {
             bytes: full_tree_bytes,
@@ -655,7 +683,7 @@ fn parse_body(
     // Scala saves and clears `wasDeserialize` here and puts it back only when
     // the body parses: a failure leaves the flag as the body left it.
     let saved_deserialize = r.replace_was_deserialize(false);
-    let (body, root) = match opcode::parse_body_with_constants(r, version, &constants) {
+    let (body, mut root) = match opcode::parse_body_with_constants(r, version, &constants) {
         Ok(parsed) => parsed,
         Err(error) => {
             // Both stores may be this tree's own: name its constants once.
@@ -693,6 +721,7 @@ fn parse_body(
             constant_segregation,
             reserved_header_bits: header & RESERVED_HEADER_MASK,
             has_deserialize: super::HasDeserialize::read(has_deserialize),
+            read_types: std::mem::take(&mut root.read_types),
             constants,
             body,
         },

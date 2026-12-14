@@ -56,6 +56,10 @@ writer gives back (`TrueLeaf` as `0101`, an all-constant `0x83`
   (`reduce_ctx`), so they are reachable from any output on chain.
 - `*_noref`: `bytesWithoutRef` of the same boxes, a check of the box writer
   alone.
+- `rel_cc_*`: a comparison whose operand is an all-constant `Coll[Boolean]`
+  item, written as `0x85` like any such collection (see
+  `relation2_coll_boolean_operand.md`), in the same four forms (`_bytes`,
+  `_size`, `_noref` and `self_*_size`).
 - `ereg_child`, `getvar_child`: an `Option` typed item is rejected by rule
   1019 when the box is read.
 - `apply_child`, `getreg_get_child`: a function application and the value

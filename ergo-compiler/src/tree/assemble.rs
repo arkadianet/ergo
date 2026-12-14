@@ -71,7 +71,10 @@ fn segregate(root: &Expr) -> Result<(Expr, Vec<(SigmaType, SigmaValue)>), WriteE
 
     let mut r = VlqReader::new(&bytes);
     // tree_version 0: the segregation re-read is version-independent (opcode-
-    // driven); a `0x73` byte parses as ConstPlaceholder regardless.
+    // driven); a `0x73` byte parses as ConstPlaceholder regardless. Methods
+    // are the compiler's to resolve, so the re-read keeps a call it does not
+    // know at version 0 instead of failing on it.
+    r.set_defers_unresolved_methods(true);
     let body = parse_expr(&mut r, 0, 0).map_err(|e| {
         WriteError::InvalidData(format!("constant-segregation re-read failed: {e:?}"))
     })?;
@@ -129,6 +132,7 @@ pub(crate) fn build_tree(root: Expr, tree_version: u8) -> Result<ErgoTree, Write
             constant_segregation: false,
             reserved_header_bits: 0,
             has_deserialize: Default::default(),
+            read_types: Default::default(),
             constants: vec![],
             body: root,
         })
@@ -140,6 +144,7 @@ pub(crate) fn build_tree(root: Expr, tree_version: u8) -> Result<ErgoTree, Write
             constant_segregation: true,
             reserved_header_bits: 0,
             has_deserialize: Default::default(),
+            read_types: Default::default(),
             constants,
             body,
         })
