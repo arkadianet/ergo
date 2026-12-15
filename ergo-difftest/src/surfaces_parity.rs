@@ -461,10 +461,12 @@ impl ParityNormalize for SigmaValue {
 /// What the Upcast reinsertion below needs to type an operand as the parser does.
 struct OperandTypes<'a> {
     constants: &'a [(SigmaType, SigmaValue)],
-    /// The parse-order typer over the body as read, keyed by
-    /// [`ergo_ser::ergo_tree::node_key`]: a `ValUse` has its latest binding's
-    /// type. Built only where the reinsertion is modelled; the keys hold while
-    /// the body is mutated in place.
+    /// The evaluation typer over the body as read, seeded with the types the
+    /// read recorded, keyed by [`ergo_ser::ergo_tree::node_key`]: a `ValUse`
+    /// has its latest binding's type, also one made before a box value whose
+    /// nested parse shares the reader's bindings. Built only where the
+    /// reinsertion is modelled; the keys hold while the body is mutated in
+    /// place.
     as_read: std::collections::HashMap<usize, SigmaType>,
 }
 
@@ -475,12 +477,33 @@ impl<'a> OperandTypes<'a> {
         version: u8,
         after_write: bool,
     ) -> Self {
+        Self::with_read_types(body, constants, version, after_write, &Default::default())
+    }
+
+    /// As [`Self::new`], taking the types the read gave the body's variables
+    /// and placeholders where a walk over the parsed body cannot derive them
+    /// (after a box value, whose nested parse shares the reader's bindings).
+    fn with_read_types(
+        body: &Expr,
+        constants: &'a [(SigmaType, SigmaValue)],
+        version: u8,
+        after_write: bool,
+        read: &ergo_ser::ergo_tree::ReadTypes,
+    ) -> Self {
         let mut as_read = std::collections::HashMap::new();
         if after_write && version < 3 {
-            ergo_ser::ergo_tree::record_node_types(
+            let mut read_types = std::collections::HashMap::new();
+            let mut ids = read.get().iter().peekable();
+            for (id, node) in ergo_ser::opcode::preorder(body) {
+                if let Some((_, tpe)) = ids.next_if(|(read_id, _)| *read_id == id) {
+                    read_types.insert(ergo_ser::ergo_tree::node_key(node), tpe.clone());
+                }
+            }
+            ergo_ser::ergo_tree::record_evaluation_node_types(
                 body,
                 constants,
                 &std::collections::HashSet::new(),
+                &read_types,
                 &mut as_read,
             );
         }
@@ -1200,7 +1223,13 @@ pub(super) fn normalized_tree(tree: &ErgoTree, after_write: bool) -> ErgoTree {
     for (_, value) in &mut tree.constants {
         normalize_value(value, tree.version, after_write);
     }
-    let types = OperandTypes::new(&tree.body, &tree.constants, tree.version, after_write);
+    let types = OperandTypes::with_read_types(
+        &tree.body,
+        &tree.constants,
+        tree.version,
+        after_write,
+        &tree.read_types,
+    );
     normalize_expr(&mut tree.body, tree.version, after_write, &types);
     tree
 }
