@@ -106,8 +106,19 @@ fn valuse_operand_after_box_keeps_its_reinserted_upcast() {
     // constant, the writer strips it, and the re-read inserts it again.
     // sigma-state 6.0.6 and 6.0.7 read the same tree and write each input
     // back byte for byte.
+    //
+    // The last two bind the variable to `Upcast(IntConstant -> Long)`, with
+    // and without a box value before its use. The writer strips that cast, so
+    // the re-read binds an Int and casts the `Minus` instead; sigma-state
+    // 6.0.7 writes and re-reads both the same way.
     for surface in ["sigma_expr", "ergo_tree"] {
         assert_outcome(surface, "00d801d6010502d193c1630100d101010100000000000000000000000000000000000000000000000000000000000000000000009904027201", Outcome::Accepted);
         assert_outcome(surface, "00d803d602db6501fed6040500d606b07202860204020101d9010663b413000101746359595959590001643d007473f84dcdcfefefefeffeffffffffffffff03838508cdefeeac9302020202020202020266666666666666660202020202020202c202020202020202020202020202020202595959323333333333340359ca590001643d00741005d8040004000e36100204a00b08cd0200595959ca59590001643d0074034d017900000000000000000002050205ffff020202020202025702022502020202020e0e0e0e0e0e0e0eb90e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0ed19904007204", Outcome::Accepted);
+        assert_outcome(surface, "00d801d6017e040205d193c1630100d101010100000000000000000000000000000000000000000000000000000000000000000000009904027201", Outcome::Accepted);
+        assert_outcome(
+            surface,
+            "00d801d6017e040205d19305029904027201",
+            Outcome::Accepted,
+        );
     }
 }
