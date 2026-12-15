@@ -369,7 +369,8 @@ fn normalize_value(value: &mut SigmaValue, version: u8, after_write: bool) {
         }
         SigmaValue::Opt(Some(inner)) => normalize_value(inner, version, after_write),
         SigmaValue::Unevaluated(expr) => {
-            let types = OperandTypes::new(expr, &[], version, after_write);
+            let types =
+                OperandTypes::strip_and_type(expr, &[], version, after_write, &Default::default());
             normalize_expr(expr, version, after_write, &types)
         }
         _ => {}
@@ -461,60 +462,125 @@ impl ParityNormalize for SigmaValue {
 /// What the Upcast reinsertion below needs to type an operand as the parser does.
 struct OperandTypes<'a> {
     constants: &'a [(SigmaType, SigmaValue)],
-    /// The parse-order typer over the body as read, keyed by
-    /// [`ergo_ser::ergo_tree::node_key`]: a `ValUse` has its latest binding's
-    /// type. Built only where the reinsertion is modelled; the keys hold while
-    /// the body is mutated in place.
-    as_read: std::collections::HashMap<usize, SigmaType>,
+    /// The types the re-read gives the body's nodes, keyed by
+    /// [`ergo_ser::ergo_tree::node_key`]: the evaluation typer over the body
+    /// with the writer's casts stripped, so a `ValUse` has the type of its
+    /// latest binding as written, also across a box value whose parse binds
+    /// nothing. Built only where the reinsertion is modelled; the keys hold
+    /// while the body is mutated in place.
+    after_strip: std::collections::HashMap<usize, SigmaType>,
 }
 
 impl<'a> OperandTypes<'a> {
-    fn new(
-        body: &Expr,
+    /// Strip from `body`, in place, each cast the writer strips (before v3,
+    /// after a write), and type the result as the re-read does.
+    ///
+    /// `read` holds the types the read gave variables and placeholders. One is
+    /// taken only where the walk cannot type the node (after a box value whose
+    /// nested parse may bind, as it shares the reader's bindings), and never
+    /// for a variable whose binding lost a cast in this write: the re-read
+    /// binds it to the type of what was written, not to the type it was read
+    /// with.
+    fn strip_and_type(
+        body: &mut Expr,
         constants: &'a [(SigmaType, SigmaValue)],
         version: u8,
         after_write: bool,
+        read: &ergo_ser::ergo_tree::ReadTypes,
     ) -> Self {
-        let mut as_read = std::collections::HashMap::new();
-        if after_write && version < 3 {
-            ergo_ser::ergo_tree::record_node_types(
-                body,
+        let mut after_strip = std::collections::HashMap::new();
+        if !(after_write && version < 3) {
+            return Self {
                 constants,
-                &std::collections::HashSet::new(),
-                &mut as_read,
-            );
+                after_strip,
+            };
         }
-        Self { constants, as_read }
+        // Map the read types to nodes while the body is as read: their ids
+        // count nodes in preorder, and the strip removes nodes. The nodes they
+        // type are leaves the strip never moves, so their keys hold.
+        let mut read_types = Vec::new();
+        let mut ids = read.get().iter().peekable();
+        for (id, node) in ergo_ser::opcode::preorder(body) {
+            if let Some((_, tpe)) = ids.next_if(|(read_id, _)| *read_id == id) {
+                let binding = match node {
+                    Expr::Op(IrNode {
+                        payload: Payload::ValUse { id, .. },
+                        ..
+                    }) => Some(*id),
+                    _ => None,
+                };
+                read_types.push((ergo_ser::ergo_tree::node_key(node), binding, tpe.clone()));
+            }
+        }
+        let mut rebound = std::collections::HashSet::new();
+        strip_written_casts(body, &mut rebound);
+        let no_fresh_roots = std::collections::HashSet::new();
+        let mut derived = std::collections::HashMap::new();
+        ergo_ser::ergo_tree::record_evaluation_node_types(
+            body,
+            constants,
+            &no_fresh_roots,
+            &std::collections::HashMap::new(),
+            &mut derived,
+        );
+        let seeds = read_types
+            .into_iter()
+            .filter(|(key, binding, _)| {
+                !derived.contains_key(key) && binding.is_none_or(|id| !rebound.contains(&id))
+            })
+            .map(|(key, _, tpe)| (key, tpe))
+            .collect();
+        ergo_ser::ergo_tree::record_evaluation_node_types(
+            body,
+            constants,
+            &no_fresh_roots,
+            &seeds,
+            &mut after_strip,
+        );
+        Self {
+            constants,
+            after_strip,
+        }
     }
 }
 
-fn normalize_expr(expr: &mut Expr, version: u8, after_write: bool, types: &OperandTypes) {
-    // Test the DIRECT input before descending: Scala strips one level per pass.
-    // Collapsing chains to their fixed point would hide lost cast targets or
-    // a writer that incorrectly removes multiple levels in a single pass.
-    if after_write && version < 3 {
-        if let Expr::Op(IrNode {
-            opcode: 0x7e,
-            payload: Payload::NumericCast { input, .. },
-        }) = expr
-        {
-            if matches!(input.as_ref(), Expr::Const { .. }) {
-                *expr = *input.clone();
-            }
+/// The writer's strip of a pre-v3 `Upcast` whose input is a constant, in
+/// place. Each node is tested before descending: Scala strips one level per
+/// pass, and collapsing chains to their fixed point would hide lost cast
+/// targets or a writer that removes several levels in one pass. Collects in
+/// `rebound` the ids of bindings whose right-hand side lost a cast; returns
+/// whether `expr` lost one.
+fn strip_written_casts(expr: &mut Expr, rebound: &mut std::collections::HashSet<u32>) -> bool {
+    let mut stripped = false;
+    if let Expr::Op(IrNode {
+        opcode: 0x7e,
+        payload: Payload::NumericCast { input, .. },
+    }) = expr
+    {
+        if matches!(input.as_ref(), Expr::Const { .. }) {
+            *expr = *input.clone();
+            stripped = true;
         }
     }
-    let node = match expr {
-        Expr::Const { val, .. } => {
-            normalize_value(val, version, after_write);
-            return;
-        }
-        Expr::Unparsed(opaque) => {
-            opaque.validation_error = None;
-            return;
-        }
-        Expr::Op(node) => node,
+    let Expr::Op(node) = expr else {
+        return stripped;
     };
-    let children: Vec<&mut Expr> = match &mut node.payload {
+    let binding = match &node.payload {
+        Payload::ValDef { id, .. } | Payload::FunDef { id, .. } => Some(*id),
+        _ => None,
+    };
+    let mut below = false;
+    for child in children_mut(node) {
+        below |= strip_written_casts(child, rebound);
+    }
+    if below {
+        rebound.extend(binding);
+    }
+    stripped || below
+}
+
+fn children_mut(node: &mut IrNode) -> Vec<&mut Expr> {
+    match &mut node.payload {
         Payload::One(a) => vec![a],
         Payload::Two(a, b) => vec![a, b],
         Payload::Three(a, b, c) => vec![a, b, c],
@@ -562,8 +628,24 @@ fn normalize_expr(expr: &mut Expr, version: u8, after_write: bool, types: &Opera
         | Payload::GetVar { .. }
         | Payload::DeserializeContext { .. }
         | Payload::NoneValue { .. } => vec![],
+    }
+}
+
+/// Normalize `expr` as the re-read gives it. Before v3 and after a write, the
+/// caller has stripped the writer's casts ([`OperandTypes::strip_and_type`]).
+fn normalize_expr(expr: &mut Expr, version: u8, after_write: bool, types: &OperandTypes) {
+    let node = match expr {
+        Expr::Const { val, .. } => {
+            normalize_value(val, version, after_write);
+            return;
+        }
+        Expr::Unparsed(opaque) => {
+            opaque.validation_error = None;
+            return;
+        }
+        Expr::Op(node) => node,
     };
-    for child in children {
+    for child in children_mut(node) {
         normalize_expr(child, version, after_write, types);
     }
     // MethodCall.companion chooses PropertyCall for an empty argument list.
@@ -622,7 +704,8 @@ fn normalize_expr(expr: &mut Expr, version: u8, after_write: bool, types: &Opera
 /// Numeric type of a binary-operator operand: explicit in the IR for a constant or a
 /// numeric cast, otherwise the parser's precise typer on the operand as
 /// normalized so far, whose own casts may have been stripped. An operand it
-/// cannot type alone (one reading an outer binding) takes its type as read.
+/// cannot type alone (one reading an outer binding) takes the type the re-read
+/// gives it ([`OperandTypes`]).
 /// The lenient root-type typer would leave e.g. `Negation` untyped and miss a
 /// reinsertion the parser makes. `None` when unknown.
 fn operand_numeric_type(expr: &Expr, types: &OperandTypes) -> Option<SigmaType> {
@@ -634,7 +717,7 @@ fn operand_numeric_type(expr: &Expr, types: &OperandTypes) -> Option<SigmaType> 
         }) => tpe.clone(),
         _ => ergo_ser::ergo_tree::exact_type_of(expr, types.constants).or_else(|| {
             types
-                .as_read
+                .after_strip
                 .get(&ergo_ser::ergo_tree::node_key(expr))
                 .cloned()
         })?,
@@ -1200,7 +1283,13 @@ pub(super) fn normalized_tree(tree: &ErgoTree, after_write: bool) -> ErgoTree {
     for (_, value) in &mut tree.constants {
         normalize_value(value, tree.version, after_write);
     }
-    let types = OperandTypes::new(&tree.body, &tree.constants, tree.version, after_write);
+    let types = OperandTypes::strip_and_type(
+        &mut tree.body,
+        &tree.constants,
+        tree.version,
+        after_write,
+        &tree.read_types,
+    );
     normalize_expr(&mut tree.body, tree.version, after_write, &types);
     tree
 }
