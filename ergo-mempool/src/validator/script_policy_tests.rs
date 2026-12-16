@@ -141,6 +141,60 @@ fn built_proposition_deeper_than_reader_bound_is_declined_without_peer_penalty()
     }
 }
 
+// A decline, not an invalid transaction: the peer's per-block budget is
+// charged the decline floor for each, so one peer can have only so many
+// declined per block.
+#[test]
+fn script_policy_declines_are_charged_the_decline_floor() {
+    let (boxes, bytes) = fixture("built-and-chain-111");
+    let ctx = ctx();
+    let params = params();
+    let config = MempoolConfig::default();
+    let declines = config.per_peer_cost_budget / crate::budget::MIN_DECLINED_TX_COST;
+    let mut pool = crate::Mempool::new(config, Box::new(crate::weight::ByCost));
+    let tip = TipContext {
+        tip: TipPointer {
+            height: 1_950_000,
+            header_id: Digest32::from_bytes([0; 32]),
+        },
+        best_header_height: 1_950_000,
+        best_full_block_height: 1_950_000,
+        utxo: &boxes,
+        tx_context: &ctx,
+        params: &params,
+        last_headers: &[],
+        reemission: None,
+    };
+    let peer = "127.0.0.1:1234".parse().unwrap();
+    let other = "127.0.0.2:1234".parse().unwrap();
+    for n in 0..declines {
+        assert!(!pool.peer_budget_spent(peer), "after {n} declines");
+        let (outcome, _) = pool.process(
+            &bytes,
+            TxSource::Peer(peer),
+            Instant::now(),
+            &tip,
+            &ErgoValidator,
+        );
+        assert!(
+            matches!(
+                outcome,
+                AdmissionOutcome::Rejected {
+                    reason: RejectReason::ValidationFailed {
+                        kind: ValidationErr::ScriptPolicy
+                    }
+                }
+            ),
+            "{outcome:?}"
+        );
+    }
+    assert!(pool.peer_budget_spent(peer));
+    assert!(
+        !pool.peer_budget_spent(other),
+        "other peers keep their budget"
+    );
+}
+
 // The decline is the pool's own: consensus validation of the same bytes, with
 // no policy in force, accepts them.
 #[test]
