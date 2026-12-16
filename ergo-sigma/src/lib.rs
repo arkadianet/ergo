@@ -17,6 +17,8 @@
 //!   logic. The largest module in the workspace; deliberately not
 //!   split per-opcode because opcode interdependencies make a flat
 //!   layout simpler than a partitioned one.
+//! * [`policy`] — node-local limits applied around evaluation for relay,
+//!   block assembly and signing; block validation runs without them.
 //! * [`reduce`] — fast trivial-reduction path: most P2PK / SigmaProp
 //!   constants don't need the full evaluator, just a constant lookup.
 //!   Provides [`reduce::verify_spending_proof_with_context`] — the
@@ -58,6 +60,7 @@ pub mod cost_trace;
 pub mod crypto_cost;
 pub mod dht;
 pub mod evaluator;
+pub mod policy;
 pub mod reduce;
 pub mod schnorr;
 #[cfg(feature = "value-trace")]

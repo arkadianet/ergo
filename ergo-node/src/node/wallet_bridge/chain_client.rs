@@ -538,6 +538,7 @@ impl InProcessChainClient {
             | "monetary_failed"
             | "cost_exceeded"
             | "reemission_policy"
+            | "script_policy"
             | "double_spend_loser"
             | "size_limit"
             | "recently_unresolved"
@@ -1632,6 +1633,7 @@ mod tests {
             ("monetary_failed", SubmitFailureClass::RejectedInvalid),
             ("cost_exceeded", SubmitFailureClass::RejectedInvalid),
             ("reemission_policy", SubmitFailureClass::RejectedInvalid),
+            ("script_policy", SubmitFailureClass::RejectedInvalid),
             ("below_min_fee", SubmitFailureClass::RejectedFee),
             ("pool_full", SubmitFailureClass::Overloaded),
             ("double_spend_loser", SubmitFailureClass::RejectedInvalid),

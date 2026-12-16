@@ -16,9 +16,9 @@
 //!
 //! - For the current parent and candidate context (everything except the
 //!   timestamp): the block cost each transaction is known to need more than.
-//!   A transaction that failed validation needs more than any budget; one whose
-//!   validation was stopped by the remaining block cost needs more than that
-//!   remaining cost. Later builds on the same parent skip these without
+//!   A transaction that failed validation, or that the local script policy
+//!   declined, needs more than any budget; one whose validation was stopped by
+//!   the remaining block cost needs more than that remaining cost. Later builds on the same parent skip these without
 //!   validating them again. These results do not depend on the candidate
 //!   timestamp: a transaction skipped on this parent is validated again at
 //!   the next height, under a new timestamp.
@@ -26,6 +26,10 @@
 //!   of distinct candidate heights at which it failed since it last passed.
 //!   At [`CANDIDATE_FAILURE_EVICTION_HEIGHTS`] the transaction is queued for
 //!   eviction from the mempool ([`CandidateFailures::take_evictions`]).
+//!
+//!   A transaction the local script policy declined counts like a failure:
+//!   the node will not include it. It is not reported as a suspect, since it
+//!   is valid at the tip.
 //!
 //!   A transaction stopped by the remaining block cost does not count, with
 //!   one exception: a stop the admission cost did not predict, at a remaining
@@ -42,7 +46,8 @@
 //! ordinary work out of the first candidate on that parent. Public
 //! transactions that depend on one go with it, after it:
 //!
-//! - A transaction that failed validation at the previous height.
+//! - A transaction that failed validation, or that the local script policy
+//!   declined, at the previous height.
 //! - A transaction whose validation stopped at the remaining block cost at the
 //!   previous height although its admission cost fit what remained: a stop
 //!   the admission cost did not predict. It needs more under the candidate
@@ -107,11 +112,18 @@ const FAILURE_EXPIRY_HEIGHTS: u32 = 2 * CANDIDATE_FAILURE_EVICTION_HEIGHTS;
 /// Remembered cost of a transaction that failed validation: no budget fits it.
 const FAILED: u64 = u64::MAX;
 
+/// Remembered cost of a transaction the local script policy declined: no
+/// budget fits it either. Below [`FAILED`], so a failure still wins; a block
+/// cost budget never comes near it.
+const DECLINED: u64 = u64::MAX - 1;
+
 /// What a remembered transaction needs on the current parent and context.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Remembered {
     /// It failed validation: skip it.
     Failed,
+    /// The local script policy declined it: skip it.
+    Declined,
     /// Validation stopped at this remaining block cost: skip it while the
     /// remaining cost is no larger.
     NeedsMoreThan(u64),
@@ -299,6 +311,7 @@ impl CandidateFailures {
     pub(crate) fn remembered(&self, tx_id: &Digest32) -> Option<Remembered> {
         self.current.get(tx_id).map(|&cost| match cost {
             FAILED => Remembered::Failed,
+            DECLINED => Remembered::Declined,
             cost => Remembered::NeedsMoreThan(cost),
         })
     }
@@ -325,6 +338,15 @@ impl CandidateFailures {
         if self.build_failures.len() < MAX_REMEMBERED_TRANSACTIONS {
             self.build_failures.push(tx_id);
         }
+    }
+
+    /// The local script policy declined `tx_id` under the current context.
+    /// Later builds on this parent skip it. It counts towards eviction like a
+    /// failure, since the node will not include it, but is not reported as a
+    /// suspect: it is valid at the tip.
+    pub(crate) fn record_policy_decline(&mut self, tx_id: Digest32) {
+        self.remember(tx_id, DECLINED);
+        self.count_failure(tx_id);
     }
 
     /// Count a failure of `tx_id` at the current height, at most once per
@@ -583,6 +605,29 @@ mod tests {
         assert_eq!(memory.take_evictions(), vec![id(1)]);
         assert!(memory.take_evictions().is_empty());
         assert!(!memory.demoted(&id(1)));
+    }
+
+    #[test]
+    fn policy_declines_count_towards_eviction_without_suspects() {
+        let mut memory = CandidateFailures::default();
+        for height in 10..10 + CANDIDATE_FAILURE_EVICTION_HEIGHTS {
+            assert!(memory.take_evictions().is_empty(), "height {height}");
+            memory.begin(&ctx(height, height as u8));
+            if height > 10 {
+                assert!(memory.demoted(&id(1)), "tried last after a decline");
+            }
+            memory.record_policy_decline(id(1));
+            assert_eq!(memory.remembered(&id(1)), Some(Remembered::Declined));
+            assert!(memory.take_build_failures().is_empty(), "not a suspect");
+        }
+        assert_eq!(memory.take_evictions(), vec![id(1)]);
+
+        // A failure on the same parent still wins over a decline.
+        memory.begin(&ctx(20, 20));
+        memory.record_policy_decline(id(2));
+        memory.record_failure(id(2));
+        assert_eq!(memory.remembered(&id(2)), Some(Remembered::Failed));
+        assert_eq!(memory.take_build_failures(), vec![id(2)]);
     }
 
     #[test]

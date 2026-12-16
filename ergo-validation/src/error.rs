@@ -282,6 +282,17 @@ pub enum ValidationError {
         /// Evaluator error message.
         reason: String,
     },
+    /// Script evaluation exceeded a limit of the local script policy (see
+    /// `ergo_sigma::policy`). Not a consensus verdict: block validation runs
+    /// without the policy and can accept the transaction. Mempool admission
+    /// and block assembly decline it without penalising the sender.
+    #[error("input {index}: script exceeds local policy: {reason}")]
+    ScriptPolicy {
+        /// Failing input index.
+        index: usize,
+        /// Policy error message.
+        reason: String,
+    },
     /// Input verification returned false: the script reduced but the proof
     /// did not verify, or a storage-rent claim failed `checkExpiredBox`
     /// (Scala `Success((false, _))`, rule 119).

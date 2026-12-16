@@ -1327,10 +1327,9 @@ fn generated_leaf_responses_are_canonical_scalars() {
 
 // ----- depth-boundary round-trip -----
 
-/// A CAND chain exactly at the consensus depth bound (leaves have depth 1;
-/// a compound node is its deepest child + 1) must still prove and verify:
-/// the bound admits trees at the limit, and the full round-trip holds on a
-/// limited thread stack as well.
+/// A CAND chain exactly at the reader depth bound, the deepest proposition
+/// signing reduces to (leaves have depth 1; a compound node is its deepest
+/// child + 1), must still prove and verify, also on a limited thread stack.
 #[test]
 fn cand_chain_at_max_depth_proves_and_verifies() {
     use ergo_ser::sigma_value::MAX_SIGMA_TREE_DEPTH;

@@ -10,7 +10,9 @@ use ergo_primitives::digest::{blake2b256, Digest32, ModifierId};
 use ergo_primitives::reader::VlqReader;
 use ergo_ser::ergo_box::ErgoBox;
 use ergo_ser::transaction::{bytes_to_sign, read_transaction, Transaction};
-use ergo_validation::{validate_transaction_parsed, UtxoView, ValidationError};
+use ergo_validation::{
+    validate_transaction_parsed, LocalScriptPolicy, ScriptPolicyScope, UtxoView, ValidationError,
+};
 
 use crate::admission::{PeekedStructure, PeekedTx, Validated, ValidationErr, Validator};
 
@@ -25,6 +27,14 @@ pub use ergo_validation::MAINNET_FEE_PROPOSITION_BYTES;
 /// Test-only re-export for the harness at `tests/m7_mainnet_corpus.rs`.
 #[doc(hidden)]
 pub const MAINNET_FEE_PROPOSITION_BYTES_FOR_TEST: &[u8] = MAINNET_FEE_PROPOSITION_BYTES;
+
+/// Script evaluation limits for transactions this pool admits.
+///
+/// Local policy, not consensus: block validation accepts transactions above
+/// these limits. No parsed proposition is deeper than the reader bound, so a
+/// script that builds a deeper one while it runs is declined; that keeps such
+/// transactions out of relay and out of locally assembled blocks.
+pub const MEMPOOL_SCRIPT_POLICY: LocalScriptPolicy = LocalScriptPolicy::STANDARD;
 
 /// Default production validator. Resolves regular inputs against
 /// `input_view` and data inputs against `data_input_view` (both the pool
@@ -172,7 +182,9 @@ impl Validator for ErgoValidator {
         // pool overlay; data inputs cannot reference pending state.
         let resolved_data_inputs = resolve_data_inputs(&tx, data_input_view)?;
 
-        // Delegate to the validation crate. Script evaluation runs here.
+        // Delegate to the validation crate. Script evaluation runs here,
+        // under the local script policy.
+        let _policy = ScriptPolicyScope::local(MEMPOOL_SCRIPT_POLICY);
         let checked = validate_transaction_parsed(
             tx.clone(),
             tx_bytes,
@@ -311,6 +323,7 @@ fn map_validation_error(err: ValidationError) -> ValidationErr {
         // monetary admission bucket.
         | E::ReemissionRulesViolated(_) => ValidationErr::MonetaryFailed,
         E::ScriptError { .. } | E::ProofFailed { .. } => ValidationErr::ScriptFailed,
+        E::ScriptPolicy { .. } => ValidationErr::ScriptPolicy,
         E::CostExceeded { .. } => ValidationErr::CostExceeded,
         // JitCost arithmetic overflow is structurally distinct from a
         // limit hit (see ValidationError::JitCostOverflow doc), but the
@@ -779,6 +792,9 @@ mod tests {
 
 #[cfg(test)]
 mod reemission_tests;
+
+#[cfg(test)]
+mod script_policy_tests;
 
 #[cfg(test)]
 mod sized_tree_tests;

@@ -146,7 +146,8 @@ pub(crate) fn classify(
                 None
             },
         ),
-        ValidationErr::ReemissionPolicy => {
+        // Local relay policies are not evidence of peer misbehaviour.
+        ValidationErr::ReemissionPolicy | ValidationErr::ScriptPolicy => {
             (RejectReason::ValidationFailed { kind: err.clone() }, None)
         }
         ValidationErr::Other(_) => (RejectReason::ValidationFailed { kind: err.clone() }, None),

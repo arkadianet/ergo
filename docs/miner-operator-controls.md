@@ -25,6 +25,14 @@ between, the node evicts it and its descendants from the mempool and does not
 fetch its ID from peers again while the invalidation cache holds it. A
 transaction submitted directly through the API still goes through admission.
 
+Block assembly applies the mempool's local script policy: a transaction whose
+script builds a sigma proposition deeper than 110 under the candidate context
+is left out as `script_policy`. It is valid in a block, so it is not a suspect;
+otherwise the builder treats it like a failure: later builds on the same parent
+leave it out without validating it again, it is tried after the other public
+transactions at the next height, and it counts towards the eviction after three
+heights.
+
 Each validation is limited to the cost the candidate can still accept; a
 transaction stopped by that limit is reported as `cost_budget` and is not a
 suspect. A stop the admission cost did not predict (the admission cost fit what

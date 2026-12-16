@@ -3,6 +3,7 @@ use ergo_primitives::cost::{CostAccumulator, JitCost};
 use ergo_ser::block_transactions::BlockTransactions;
 use ergo_ser::ergo_box::ErgoBox;
 use ergo_ser::extension::Extension;
+use ergo_sigma::policy::ScriptPolicyScope;
 use rayon::prelude::*;
 
 use crate::context::{TransactionContext, UtxoView};
@@ -116,6 +117,9 @@ fn validate_full_block_sequential_impl(
     extension: &Extension,
     ctx: &BlockValidationContext<'_>,
 ) -> Result<(CheckedBlock, Vec<(usize, u64)>), BlockValidationError> {
+    // Consensus evaluation: no local script policy, whatever this thread has
+    // entered further up.
+    let _consensus = ScriptPolicyScope::consensus();
     let mut costs = Vec::new();
     let header = checked_header.header();
     let header_id = checked_header.header_id();
@@ -675,6 +679,9 @@ fn validate_full_block_parallel_impl(
         let layer_results: Vec<TxLayerResult> = per_tx_inputs
             .into_par_iter()
             .map(|(i, tx_bytes, inputs, data_inputs)| {
+                // A rayon worker can run this while it waits inside other work
+                // on the same thread; evaluate under consensus rules alone.
+                let _consensus = ScriptPolicyScope::consensus();
                 let block_cap = match JitCost::from_block_cost(max_block_cost) {
                     Ok(c) => c,
                     Err(e) => return (i, Err(ValidationError::JitCostOverflow(e.to_string()))),
