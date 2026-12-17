@@ -65,6 +65,10 @@ use storage_rent_check::{
 /// `JitCostError` from `ergo_primitives::cost` — gets the structured
 /// route. See `EvalError::JitCostOverflow` doc for the unreachability
 /// argument from honest mainnet input.
+///
+/// A local script policy limit (`EvalError::SigmaTreeDepthPolicy`) maps to
+/// `ValidationError::ScriptPolicy`, so callers can tell a policy decline from
+/// an invalid script.
 pub(crate) fn classify_verify_error(
     err: VerifySpendingError,
     input_index: usize,
@@ -72,6 +76,12 @@ pub(crate) fn classify_verify_error(
     match err {
         VerifySpendingError::Eval(EvalError::JitCostOverflow(je)) => {
             ValidationError::JitCostOverflow(je.to_string())
+        }
+        VerifySpendingError::Eval(policy @ EvalError::SigmaTreeDepthPolicy { .. }) => {
+            ValidationError::ScriptPolicy {
+                index: input_index,
+                reason: policy.to_string(),
+            }
         }
         other => ValidationError::ScriptError {
             index: input_index,
@@ -379,25 +389,24 @@ mod tests {
     }
 
     #[test]
-    fn sigma_tree_depth_exceeded_routes_to_script_error() {
-        // The runtime-construction depth reject surfaces as the generic
-        // ScriptError envelope — an invalid-input verdict, not a distinct
-        // consensus category — and the reference-mirrored message survives
-        // the boundary.
-        let envelope = VerifySpendingError::Eval(EvalError::SigmaTreeDepthExceeded {
+    fn sigma_tree_depth_policy_routes_to_script_policy() {
+        // A local policy limit is not an invalid-script verdict: it gets its
+        // own category so admission can decline without a penalty.
+        let envelope = VerifySpendingError::Eval(EvalError::SigmaTreeDepthPolicy {
             depth: 111,
             max: 110,
         });
         match classify_verify_error(envelope, 5) {
-            ValidationError::ScriptError { index, reason } => {
+            ValidationError::ScriptPolicy { index, reason } => {
                 assert_eq!(index, 5);
                 assert!(
-                    reason.contains("SigmaBoolean tree depth 111 exceeds allowed maximum 110"),
-                    "the reference-mirrored depth message must survive the boundary, \
-                     reason was {reason}"
+                    reason.contains(
+                        "SigmaBoolean tree depth 111 exceeds the local policy maximum 110"
+                    ),
+                    "reason was {reason}"
                 );
             }
-            other => panic!("SigmaTreeDepthExceeded must stay ScriptError, got {other:?}"),
+            other => panic!("SigmaTreeDepthPolicy must map to ScriptPolicy, got {other:?}"),
         }
     }
 }

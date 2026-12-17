@@ -98,6 +98,10 @@ pub enum ValidationErr {
     /// Relay policy: an output carries the configured re-emission token.
     /// This is not a consensus-invalidity verdict.
     ReemissionPolicy,
+    /// Relay policy: script evaluation exceeds a limit of the local script
+    /// policy (see [`crate::validator::MEMPOOL_SCRIPT_POLICY`]). This is not a
+    /// consensus-invalidity verdict.
+    ScriptPolicy,
     /// Anything else validator-defined. Carries a human string for
     /// logs only; admission does not branch on the payload.
     Other(String),

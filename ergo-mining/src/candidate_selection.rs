@@ -79,9 +79,9 @@ use ergo_ser::ergo_box::ErgoBox;
 use ergo_ser::header::Header;
 use ergo_ser::transaction::{read_transaction, transaction_id, write_transaction, Transaction};
 use ergo_validation::{
-    validate_transaction_parsed, CheckedTransaction, CostAccumulator, JitCost, ProtocolParams,
-    ReemissionRuleInputs, TransactionContext, TxValidationCtx, TxValidationRules, UtxoView,
-    ValidationError, INTERPRETER_INIT_COST,
+    validate_transaction_parsed, CheckedTransaction, CostAccumulator, JitCost, LocalScriptPolicy,
+    ProtocolParams, ReemissionRuleInputs, ScriptPolicyScope, TransactionContext, TxValidationCtx,
+    TxValidationRules, UtxoView, ValidationError, INTERPRETER_INIT_COST,
 };
 
 use crate::candidate_failures::{CandidateFailures, CostStop, Remembered};
@@ -648,6 +648,10 @@ fn select_ordered_entries_cancellable(
                     sel.exclude(entry.tx_id, "consensus_validation_failed");
                     continue;
                 }
+                Remembered::Declined => {
+                    sel.exclude(entry.tx_id, "script_policy");
+                    continue;
+                }
                 Remembered::NeedsMoreThan(cost) if remaining_cost <= cost => {
                     sel.exclude(entry.tx_id, "cost_budget");
                     continue;
@@ -780,6 +784,9 @@ fn select_ordered_entries_cancellable(
             };
             #[cfg(test)]
             tests::VALIDATION_CALLS.with(|calls| calls.set(calls.get() + 1));
+            // Blocks this node assembles follow the same local script policy
+            // as its mempool.
+            let _policy = ScriptPolicyScope::local(LocalScriptPolicy::STANDARD);
             validate_transaction_parsed(
                 tx,
                 &entry.bytes,
@@ -822,6 +829,16 @@ fn select_ordered_entries_cancellable(
                     continue;
                 }
                 sel.failed_work = sel.failed_work.saturating_add(spent);
+                if matches!(error, ValidationError::ScriptPolicy { .. }) {
+                    // Declined by the local script policy: valid at the new
+                    // tip, so not a suspect. The memory skips it for the rest
+                    // of this parent and counts it towards eviction.
+                    sel.exclude(entry.tx_id, "script_policy");
+                    if let Some(memory) = failures.as_deref_mut() {
+                        memory.record_policy_decline(entry.tx_id);
+                    }
+                    continue;
+                }
                 // Consensus re-validation failed against the candidate's
                 // tip+1 context: this tx is (likely) invalid at the new tip.
                 // Flag it as a suspect so the node re-validates it live and
@@ -1566,6 +1583,100 @@ mod tests {
             vec![Digest32::from_bytes([0xA0; 32])],
             "a consensus-revalidation failure is recorded as a suspect",
         );
+    }
+
+    /// The fixture's `built-and-chain-111`: its script builds a proposition
+    /// deeper than the reader bound. It is valid in a block, but the local
+    /// script policy block assembly applies declines it. Returns the UTXO
+    /// set, its mempool entry (id `0xA1..`), and the context and parameters
+    /// the fixture was blessed under.
+    fn script_policy_fixture() -> (MapUtxo, Entry, TransactionContext, ProtocolParams) {
+        let doc: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(
+                "../test-vectors/ergo-validation/runtime_sigma_depth_txs.json",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let fixture = doc["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "built-and-chain-111")
+            .unwrap();
+        let box_bytes = hex::decode(fixture["input_boxes_hex"][0].as_str().unwrap()).unwrap();
+        let in_box = ergo_ser::ergo_box::read_ergo_box(&mut VlqReader::new(&box_bytes)).unwrap();
+        let tx_bytes = hex::decode(fixture["tx_bytes_hex"].as_str().unwrap()).unwrap();
+        let tx = read_transaction(&mut VlqReader::new(&tx_bytes)).unwrap();
+        let utxo = MapUtxo::new(std::slice::from_ref(&in_box));
+        let params = ProtocolParams {
+            block_version: 4,
+            ..ProtocolParams::mainnet_default()
+        };
+        // The fixture's outputs are created at this height.
+        let ctx = TransactionContext {
+            height: 1_950_000,
+            activated_script_version: 3,
+            pre_header_version: 4,
+            ..ctx()
+        };
+        (utxo, entry(&tx, 1_100_000, 253, 0xA1), ctx, params)
+    }
+
+    #[test]
+    fn script_policy_decline_is_excluded_without_suspect() {
+        let (utxo, declined, ctx, params) = script_policy_fixture();
+        let snap = MempoolReadSnapshot::from_entries(vec![declined]);
+        let mut overlay = CandidateOverlay::new(&utxo);
+        let sel = select_user_txs(
+            &mut overlay,
+            &snap,
+            &ctx,
+            &params,
+            &[],
+            u64::MAX,
+            u64::MAX,
+            None,
+        )
+        .unwrap();
+
+        assert!(sel.checked.is_empty());
+        assert!(sel.suspects.is_empty(), "a policy decline is not a suspect");
+        assert_eq!(
+            sel.excluded
+                .iter()
+                .map(|e| (e.tx_id, e.reason.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(Digest32::from_bytes([0xA1; 32]), "script_policy")],
+        );
+    }
+
+    #[test]
+    fn a_remembered_script_policy_decline_keeps_its_reason_and_is_no_suspect() {
+        let (utxo, declined, ctx, params) = script_policy_fixture();
+        let snapshot = MempoolReadSnapshot::from_entries(vec![declined.clone()]);
+        let mut memory = CandidateFailures::default();
+
+        let (first, calls) = validations(|| {
+            select_remembering(&mut memory, &utxo, &snapshot, &ctx, &params, u64::MAX)
+        });
+        assert_eq!(calls, 1);
+        assert!(first.suspects.is_empty());
+        assert_eq!(reasons(&first, declined.tx_id), ["script_policy"]);
+        assert!(
+            memory.take_build_failures().is_empty(),
+            "the engine reports no suspect"
+        );
+
+        // A later build on the same parent skips it with the same reason.
+        let (_, _, mut later, _) = script_policy_fixture();
+        later.pre_header_timestamp += 10;
+        let (second, calls) = validations(|| {
+            select_remembering(&mut memory, &utxo, &snapshot, &later, &params, u64::MAX)
+        });
+        assert_eq!(calls, 0, "not validated again on the same parent");
+        assert_eq!(reasons(&second, declined.tx_id), ["script_policy"]);
+        assert!(memory.take_build_failures().is_empty());
     }
 
     // ----- conflict exclusion (the rent-claim core) -----

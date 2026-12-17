@@ -87,8 +87,9 @@ pub(crate) enum FailureOrigin {
 /// * failures the input proofs cannot change (structural, monetary,
 ///   re-emission policy) → the invalidation cache for the canonical `tx_id`,
 ///   so the Inv path stops fetching the id from any peer;
-/// * proof-dependent failures (script, cost, and the validator's catch-all
-///   `Other`) of freshly delivered bytes → the invalidation cache for
+/// * proof-dependent failures (script, script policy, cost, and the
+///   validator's catch-all `Other`) of freshly delivered bytes → the
+///   invalidation cache for
 ///   `(tx_id, peer)` only: the id does not cover proofs, so another peer may
 ///   hold a valid copy. Without a delivering peer (API, wallet, rollback)
 ///   nothing is recorded. A pooled tx that fails its recheck already passed
@@ -117,22 +118,20 @@ pub(crate) fn record_failed_tx(
         | ValidationErr::ReemissionPolicy => {
             invalidated.insert(tx_id, InvalidationReason::ValidationFailed, now);
         }
-        ValidationErr::ScriptFailed | ValidationErr::CostExceeded | ValidationErr::Other(_) => {
-            match origin {
-                FailureOrigin::Recheck => {
-                    invalidated.insert(tx_id, InvalidationReason::ValidationFailed, now);
-                }
-                FailureOrigin::Delivered(Some(peer)) => {
-                    invalidated.insert_for_peer(
-                        tx_id,
-                        peer,
-                        InvalidationReason::ValidationFailed,
-                        now,
-                    );
-                }
-                FailureOrigin::Delivered(None) => {}
+        // Script policy is proof-dependent too: an input whose proof is empty
+        // may take the storage-rent path and skip its script.
+        ValidationErr::ScriptFailed
+        | ValidationErr::ScriptPolicy
+        | ValidationErr::CostExceeded
+        | ValidationErr::Other(_) => match origin {
+            FailureOrigin::Recheck => {
+                invalidated.insert(tx_id, InvalidationReason::ValidationFailed, now);
             }
-        }
+            FailureOrigin::Delivered(Some(peer)) => {
+                invalidated.insert_for_peer(tx_id, peer, InvalidationReason::ValidationFailed, now);
+            }
+            FailureOrigin::Delivered(None) => {}
+        },
     }
 }
 
@@ -206,6 +205,8 @@ pub(crate) fn is_recheck_evictable(err: &ValidationErr) -> bool {
     is_hard_invalid(err)
         || matches!(
             err,
-            ValidationErr::UnresolvedDataInput | ValidationErr::ReemissionPolicy
+            ValidationErr::UnresolvedDataInput
+                | ValidationErr::ReemissionPolicy
+                | ValidationErr::ScriptPolicy
         )
 }

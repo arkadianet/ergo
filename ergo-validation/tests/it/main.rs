@@ -40,6 +40,7 @@ mod reference_607_tx;
 mod reference_607_upcoming_context;
 mod reference_serialization;
 mod rejection_parity;
+mod runtime_sigma_depth;
 mod same_block_data_inputs;
 mod santa_nipopow_chain;
 mod santa_tx;

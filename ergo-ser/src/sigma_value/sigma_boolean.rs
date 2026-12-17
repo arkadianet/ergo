@@ -79,17 +79,16 @@ pub fn write_sigma_boolean(w: &mut VlqWriter, sb: &SigmaBoolean) -> Result<(), W
     Ok(())
 }
 
-/// Scala bounds nested value/`SigmaBoolean` deserialization at
-/// `SigmaConstants.MaxTreeDepth` (= 110) via the shared reader level
-/// (`CoreByteReader`); past it `DeserializeCallDepthExceeded` is thrown. Mirror
-/// that bound here so a deeply nested `Cand`/`Cor`/`Cthreshold` chain from peer
-/// data (a box register or context-extension `SigmaProp` constant) is rejected
-/// rather than overflowing the worker-thread stack.
+/// Deepest nesting of value and `SigmaBoolean` data the reader accepts (the
+/// protocol's `MaxTreeDepth`), counted on the reader level shared with nested
+/// values. Reading a deeper `Cand`/`Cor`/`Cthreshold` chain from peer data (a
+/// box register or context-extension `SigmaProp` constant) fails with a depth
+/// error.
 ///
-/// The evaluator enforces the same bound on RUNTIME-constructed trees: any
-/// `SigmaBoolean` whose depth exceeds it is rejected
-/// (`SigmaTreeDepthExceeded`), so a `Fold`-built `CAND`/`COR` chain cannot
-/// grow past 110. Mirrors Scala's `SigmaBoolean.MaxDepth`.
+/// It bounds parsed propositions only. A proposition a script builds while it
+/// runs (a `Fold`-built `CAND`/`COR` chain, say) has no consensus depth bound;
+/// relay, block assembly and signing apply this one to it as local policy
+/// (`ergo_sigma::policy`).
 pub const MAX_SIGMA_TREE_DEPTH: usize = 110;
 
 pub(super) fn read_sigma_boolean_at_depth(

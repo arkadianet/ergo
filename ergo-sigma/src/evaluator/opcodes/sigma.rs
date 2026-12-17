@@ -389,10 +389,9 @@ pub(in crate::evaluator) fn check_pre_jit_xor_lengths(
 /// itself. Shared by the SigmaOr collapse and the AtLeast reducer so trivial
 /// folding is identical everywhere a disjunction is normalized.
 ///
-/// A surviving composite is depth-checked before it is returned: Scala's
-/// `COR.normalized` runs `SigmaBoolean.checkDepth` on the `COR(res)` branch,
-/// so a runtime-built OR cannot grow past `MAX_SIGMA_TREE_DEPTH` without a
-/// typed reject.
+/// A surviving composite is checked against the local script policy's depth
+/// bound, when one is in force ([`check_sigma_tree_depth`]); consensus
+/// evaluation accepts any depth.
 fn cor_normalized(children: Vec<SigmaBoolean>) -> Result<SigmaBoolean, EvalError> {
     if children
         .iter()
@@ -459,10 +458,9 @@ const AT_LEAST_MAX_CHILDREN: usize = 255;
 /// per-item AtLeast cost is charged on the full pre-fold child count by the
 /// caller, before this runs.
 ///
-/// Depth-bounded like the Scala port: the COR / CAND collapses check inside
-/// their `normalized` ports, and the final direct `CTHRESHOLD` branch is
-/// checked here, mirroring `SigmaBoolean.checkDepth(th)` in Scala
-/// `AtLeast.reduce`.
+/// Under a local script policy, the COR / CAND collapses check depth inside
+/// their `normalized` ports and the direct `CTHRESHOLD` branch is checked
+/// here ([`check_sigma_tree_depth`]); consensus evaluation accepts any depth.
 fn at_least_reduce(bound: i32, children: Vec<SigmaBoolean>) -> Result<SigmaBoolean, EvalError> {
     let n_children = children.len();
     if bound <= 0 {
@@ -794,54 +792,85 @@ mod tests {
         Ok(res)
     }
 
-    fn expect_depth_exceeded(err: &EvalError, depth: usize) {
+    fn expect_depth_policy(err: &EvalError, depth: usize) {
         assert!(
             matches!(
                 err,
-                EvalError::SigmaTreeDepthExceeded {
+                EvalError::SigmaTreeDepthPolicy {
                     depth: d,
                     max
                 } if *d == depth && *max == MAX_SIGMA_TREE_DEPTH
             ),
-            "expected SigmaTreeDepthExceeded {{ depth: {depth}, max: {MAX_SIGMA_TREE_DEPTH} }}, got {err:?}"
+            "expected SigmaTreeDepthPolicy {{ depth: {depth}, max: {MAX_SIGMA_TREE_DEPTH} }}, got {err:?}"
         );
     }
 
-    // ----- construction-time depth bound (ports of the Scala spec) -----
+    fn standard_policy() -> crate::policy::ScriptPolicyScope {
+        crate::policy::ScriptPolicyScope::local(crate::policy::LocalScriptPolicy::STANDARD)
+    }
 
-    // "CAND/COR normalized allow trees up to MaxDepth and reject deeper ones".
+    // ----- consensus: no depth bound -----
+
     #[test]
-    fn normalized_chains_allow_depth_up_to_max_and_reject_deeper() {
+    fn normalized_chains_have_no_depth_bound_under_consensus() {
         let pk = test_pk();
+        let depth = 10 * MAX_SIGMA_TREE_DEPTH;
+        assert_eq!(and_chain(&pk, depth).unwrap().depth(), depth);
+        assert_eq!(or_chain(&pk, depth).unwrap().depth(), depth);
+    }
+
+    #[test]
+    fn at_least_reduce_has_no_depth_bound_under_consensus() {
+        let pk = test_pk();
+        let deep = and_chain(&pk, 10 * MAX_SIGMA_TREE_DEPTH).unwrap();
+        let th = at_least_reduce(2, vec![deep, pk.clone(), pk]).unwrap();
+        assert_eq!(th.depth(), 10 * MAX_SIGMA_TREE_DEPTH + 1);
+    }
+
+    #[test]
+    fn consensus_scope_lifts_an_outer_local_policy() {
+        let pk = test_pk();
+        let _local = standard_policy();
+        let _consensus = crate::policy::ScriptPolicyScope::consensus();
+        let depth = MAX_SIGMA_TREE_DEPTH + 1;
+        assert_eq!(and_chain(&pk, depth).unwrap().depth(), depth);
+    }
+
+    // ----- local policy: the reader bound -----
+
+    #[test]
+    fn normalized_chains_under_policy_allow_reader_bound_and_decline_deeper() {
+        let pk = test_pk();
+        let _policy = standard_policy();
         let and = and_chain(&pk, MAX_SIGMA_TREE_DEPTH).unwrap();
         assert_eq!(and.depth(), MAX_SIGMA_TREE_DEPTH);
         let or = or_chain(&pk, MAX_SIGMA_TREE_DEPTH).unwrap();
         assert_eq!(or.depth(), MAX_SIGMA_TREE_DEPTH);
-        expect_depth_exceeded(
+        expect_depth_policy(
             &and_chain(&pk, MAX_SIGMA_TREE_DEPTH + 1).unwrap_err(),
             MAX_SIGMA_TREE_DEPTH + 1,
         );
-        expect_depth_exceeded(
+        expect_depth_policy(
             &or_chain(&pk, MAX_SIGMA_TREE_DEPTH + 1).unwrap_err(),
             MAX_SIGMA_TREE_DEPTH + 1,
         );
     }
 
-    // Mirror of "AtLeast.reduce rejects trees deeper than MaxDepth":
-    // 1 < bound(2) < children(3) so the direct CTHRESHOLD branch is
-    // constructed and depth-checked.
+    // 1 < bound(2) < children(3), so the direct CTHRESHOLD branch is built
+    // and checked.
     #[test]
-    fn at_least_reduce_rejects_deeper_than_max() {
+    fn at_least_reduce_under_policy_declines_deeper_than_reader_bound() {
         let pk = test_pk();
         let deep = and_chain(&pk, MAX_SIGMA_TREE_DEPTH).unwrap();
+        let _policy = standard_policy();
         let err = at_least_reduce(2, vec![deep, pk.clone(), pk]).unwrap_err();
-        expect_depth_exceeded(&err, MAX_SIGMA_TREE_DEPTH + 1);
+        expect_depth_policy(&err, MAX_SIGMA_TREE_DEPTH + 1);
     }
 
-    // Boundary: a CTHRESHOLD at exactly MaxDepth is still constructible.
     #[test]
-    fn at_least_reduce_accepts_threshold_at_max_depth() {
+    fn at_least_reduce_under_policy_accepts_threshold_at_reader_bound() {
         let pk = test_pk();
+        let _policy = standard_policy();
         let deep = and_chain(&pk, MAX_SIGMA_TREE_DEPTH - 1).unwrap();
         let th = at_least_reduce(2, vec![deep, pk.clone(), pk]).unwrap();
         assert_eq!(th.depth(), MAX_SIGMA_TREE_DEPTH);

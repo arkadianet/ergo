@@ -265,6 +265,11 @@ pub fn verify_spending_proof_with_context_and_cost(
 /// A script accepted by verification without evaluation cannot be reduced for
 /// signing; this operation rejects all verifier-only soft-fork paths, including
 /// future versions, retained parser failures and validation failures during evaluation.
+///
+/// Reduction runs under [`LocalScriptPolicy::STANDARD`](crate::policy::LocalScriptPolicy::STANDARD)
+/// (or a tighter policy the caller entered): a reduced proposition is carried
+/// in the reader's format, which bounds its depth, so a deeper one is declined
+/// with [`EvalError::SigmaTreeDepthPolicy`](super::evaluator::EvalError::SigmaTreeDepthPolicy).
 pub fn reduce_ergo_tree_with_context_and_cost(
     ergo_tree: &ErgoTree,
     ctx: &super::evaluator::ReductionContext<'_>,
@@ -273,6 +278,8 @@ pub fn reduce_ergo_tree_with_context_and_cost(
     if check_soft_fork_condition(ergo_tree, ctx.activated_script_version)?.is_some() {
         return Err(unsupported_script_for_signing());
     }
+    let _policy =
+        crate::policy::ScriptPolicyScope::local(crate::policy::LocalScriptPolicy::STANDARD);
     reduce_ergo_tree_inner(ergo_tree, ctx, cost, ReductionPurpose::Signing)
 }
 
@@ -426,15 +433,11 @@ fn reduce_ergo_tree_inner(
         Err(e) => return Err(VerifySpendingError::Reduction(e)),
     };
 
-    // Bound the depth of the REDUCED proposition, mirroring
-    // `SigmaBoolean.checkDepth(res.value)` in Scala `Interpreter.fullReduction`.
-    // Parsed trees are already depth-bounded by the deserializer, but runtime
-    // construction (e.g. a `Fold` over a long context-extension collection
-    // building `acc && pk`) can produce a `CAND` chain as deep as the input.
-    // The construction-time checks in the evaluator (`CAND.normalized` /
-    // `COR.normalized` / `AtLeast.reduce` ports) reject most over-deep
-    // intermediates, but this final check is the consensus guarantee on the
-    // reduced value itself for BOTH verification and signing.
+    // Under a local script policy, bound the depth of the reduced proposition
+    // as well as the intermediates the evaluator checks while building it. A
+    // `Fold` over a long context-extension collection building `acc && pk`
+    // yields a `CAND` chain as deep as the input. Consensus evaluation has no
+    // such bound; signing always runs under the standard policy.
     super::evaluator::check_sigma_tree_depth(&proposition).map_err(VerifySpendingError::Eval)?;
 
     // Match Scala's per-input toBlockCost truncation: drop the JitCost
@@ -1811,13 +1814,14 @@ mod soft_fork_condition_tests {
         }
     }
 
-    // ----- runtime SigmaBoolean depth bound at the consensus entry points -----
+    // ----- depth of propositions built during evaluation -----
     //
-    // The full prover/verifier round-trip at this depth lives in ergo-wallet
-    // (proving_internal_consistency.rs); here the entries both sides share
-    // are pinned: `reduce_ergo_tree_with_context_and_cost` is the prover-side
-    // reduction and `verify_spending_proof_with_context_and_cost` the
-    // verifier-side.
+    // Verification has no bound; a local script policy and signing apply the
+    // reader bound. The full prover/verifier round-trip at the reader bound
+    // lives in ergo-wallet (proving_internal_consistency.rs); here the entries
+    // both sides share are pinned: `reduce_ergo_tree_with_context_and_cost` is
+    // the prover-side reduction and `verify_spending_proof_with_context_and_cost`
+    // the verifier-side.
 
     /// A `Fold` over a context-extension `Coll[Byte]` as an in-memory AST:
     /// each fold step appends the fixed `pk` to the accumulating `CAND`, so
@@ -1906,122 +1910,189 @@ mod soft_fork_condition_tests {
         ctx
     }
 
-    #[test]
-    fn fold_chain_at_max_depth_reduces_and_beyond_max_rejects() {
-        use ergo_ser::sigma_value::MAX_SIGMA_TREE_DEPTH;
+    /// The fold chain built and then dropped: the script's value is the second
+    /// field of `(chain, true)`, so it reduces to `true` at any chain depth.
+    fn discarded_fold_chain_tree(pk: &SigmaBoolean) -> ErgoTree {
+        let mut tree = fold_and_chain_tree(pk);
+        let chain = std::mem::replace(
+            &mut tree.body,
+            Expr::Const {
+                tpe: SigmaType::SBoolean,
+                val: SigmaValue::Boolean(false),
+            },
+        );
+        tree.body = Expr::Op(IrNode {
+            opcode: 0x8C, // SelectField
+            payload: Payload::SelectField {
+                input: Box::new(Expr::Op(IrNode {
+                    opcode: 0x86, // Tuple
+                    payload: Payload::Tuple {
+                        items: vec![
+                            chain,
+                            Expr::Const {
+                                tpe: SigmaType::SSigmaProp,
+                                val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true)),
+                            },
+                        ],
+                    },
+                })),
+                field_idx: 2,
+            },
+        });
+        tree
+    }
 
-        let pk = {
-            use k256::elliptic_curve::group::GroupEncoding;
-            let point = k256::ProjectivePoint::GENERATOR.to_affine().to_bytes();
-            SigmaBoolean::ProveDlog(ergo_primitives::group_element::GroupElement::from_bytes(
-                point.into(),
-            ))
-        };
+    fn generator_pk() -> SigmaBoolean {
+        use k256::elliptic_curve::group::GroupEncoding;
+        let point = k256::ProjectivePoint::GENERATOR.to_affine().to_bytes();
+        SigmaBoolean::ProveDlog(ergo_primitives::group_element::GroupElement::from_bytes(
+            point.into(),
+        ))
+    }
+
+    /// Reduce as spending validation does, returning the proposition.
+    fn reduce_for_verification(
+        tree: &ErgoTree,
+        ctx: &crate::evaluator::ReductionContext<'_>,
+    ) -> Result<SigmaBoolean, VerifySpendingError> {
+        reduce_ergo_tree_inner(
+            tree,
+            ctx,
+            &mut CostAccumulator::recording_only(),
+            ReductionPurpose::Verification,
+        )
+    }
+
+    fn assert_depth_policy(err: &VerifySpendingError, depth: usize) {
+        use ergo_ser::sigma_value::MAX_SIGMA_TREE_DEPTH;
+        assert!(
+            matches!(
+                err,
+                VerifySpendingError::Eval(EvalError::SigmaTreeDepthPolicy { depth: d, max })
+                    if *d == depth && *max == MAX_SIGMA_TREE_DEPTH
+            ),
+            "expected SigmaTreeDepthPolicy at depth {depth}, got {err:?}"
+        );
+    }
+
+    // ----- consensus: no depth bound on built propositions -----
+
+    #[test]
+    fn verification_accepts_built_propositions_of_any_depth() {
+        use ergo_ser::sigma_value::MAX_SIGMA_TREE_DEPTH;
+        let pk = generator_pk();
+
+        // Fold length N builds a chain of depth N + 1.
+        let ctx = fold_tree_context(MAX_SIGMA_TREE_DEPTH);
+        let reduced = reduce_for_verification(&fold_and_chain_tree(&pk), &ctx).unwrap();
+        assert_eq!(reduced.depth(), MAX_SIGMA_TREE_DEPTH + 1);
+
+        let ctx = fold_tree_context(2_000);
+        let verified = verify_spending_proof_with_context_and_cost(
+            &discarded_fold_chain_tree(&pk),
+            &[],
+            &[],
+            &ctx,
+            &mut CostAccumulator::recording_only(),
+        );
+        assert!(matches!(verified, Ok(true)), "got {verified:?}");
+    }
+
+    // Deep chains are built and dropped without recursion: a small stack is
+    // enough at any depth the cost limit allows.
+    #[test]
+    fn deep_built_propositions_verify_on_a_limited_stack() {
+        let pk = generator_pk();
+        let tree = discarded_fold_chain_tree(&pk);
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let ctx = fold_tree_context(60_000);
+                let verified = verify_spending_proof_with_context_and_cost(
+                    &tree,
+                    &[],
+                    &[],
+                    &ctx,
+                    &mut CostAccumulator::recording_only(),
+                );
+                assert!(matches!(verified, Ok(true)), "got {verified:?}");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    // ----- local policy: the reader bound -----
+
+    #[test]
+    fn local_policy_declines_built_propositions_deeper_than_reader_bound() {
+        use crate::policy::{LocalScriptPolicy, ScriptPolicyScope};
+        use ergo_ser::sigma_value::MAX_SIGMA_TREE_DEPTH;
+        let pk = generator_pk();
+        let _policy = ScriptPolicyScope::local(LocalScriptPolicy::STANDARD);
+
+        // At the bound: the reduced chain and the dropped one both pass.
+        let ctx = fold_tree_context(MAX_SIGMA_TREE_DEPTH - 1);
+        let reduced = reduce_for_verification(&fold_and_chain_tree(&pk), &ctx).unwrap();
+        assert_eq!(reduced.depth(), MAX_SIGMA_TREE_DEPTH);
+        let verified = verify_spending_proof_with_context_and_cost(
+            &discarded_fold_chain_tree(&pk),
+            &[],
+            &[],
+            &ctx,
+            &mut CostAccumulator::recording_only(),
+        );
+        assert!(matches!(verified, Ok(true)), "got {verified:?}");
+
+        // One deeper: declined while the chain is built, whether or not the
+        // script keeps it.
+        let ctx = fold_tree_context(MAX_SIGMA_TREE_DEPTH);
+        let err = reduce_for_verification(&fold_and_chain_tree(&pk), &ctx).unwrap_err();
+        assert_depth_policy(&err, MAX_SIGMA_TREE_DEPTH + 1);
+        let err = verify_spending_proof_with_context_and_cost(
+            &discarded_fold_chain_tree(&pk),
+            &[],
+            &[],
+            &ctx,
+            &mut CostAccumulator::recording_only(),
+        )
+        .unwrap_err();
+        assert_depth_policy(&err, MAX_SIGMA_TREE_DEPTH + 1);
+    }
+
+    #[test]
+    fn signing_reduction_applies_the_standard_policy() {
+        use ergo_ser::sigma_value::MAX_SIGMA_TREE_DEPTH;
+        let pk = generator_pk();
         let tree = fold_and_chain_tree(&pk);
 
-        // Extension length 109 → depth 110 = MaxDepth: the prover-side
-        // consensus entry reduces it, keeping trees legal at exactly the
-        // Scala limit.
         let ctx = fold_tree_context(MAX_SIGMA_TREE_DEPTH - 1);
         let reduced = reduce_ergo_tree_with_context_and_cost(
             &tree,
             &ctx,
             &mut CostAccumulator::recording_only(),
         )
-        .expect("depth 110 == MaxDepth must reduce");
+        .unwrap();
         assert_eq!(reduced.depth(), MAX_SIGMA_TREE_DEPTH);
 
-        // Extension length 110 → depth 111: rejected deterministically with
-        // the typed depth error, on BOTH the prover-side and verifier-side
-        // entries (the construction-time check in `CAND.normalized` fires
-        // during the fold).
         let ctx = fold_tree_context(MAX_SIGMA_TREE_DEPTH);
         let err = reduce_ergo_tree_with_context_and_cost(
             &tree,
             &ctx,
             &mut CostAccumulator::recording_only(),
         )
-        .expect_err("depth 111 > MaxDepth must be rejected");
-        assert!(
-            matches!(
-                &err,
-                VerifySpendingError::Eval(EvalError::SigmaTreeDepthExceeded {
-                    depth,
-                    max,
-                }) if *depth == MAX_SIGMA_TREE_DEPTH + 1 && *max == MAX_SIGMA_TREE_DEPTH
-            ),
-            "expected SigmaTreeDepthExceeded, got {err:?}"
-        );
-        let err = verify_spending_proof_with_context_and_cost(
-            &tree,
-            &[],
-            &[],
+        .unwrap_err();
+        assert_depth_policy(&err, MAX_SIGMA_TREE_DEPTH + 1);
+        let err = reduce_ergo_tree_with_context_and_cost(
+            &discarded_fold_chain_tree(&pk),
             &ctx,
             &mut CostAccumulator::recording_only(),
         )
-        .expect_err("depth 111 > MaxDepth must be rejected");
-        assert!(
-            matches!(
-                &err,
-                VerifySpendingError::Eval(EvalError::SigmaTreeDepthExceeded {
-                    depth,
-                    max,
-                }) if *depth == MAX_SIGMA_TREE_DEPTH + 1 && *max == MAX_SIGMA_TREE_DEPTH
-            ),
-            "expected SigmaTreeDepthExceeded, got {err:?}"
-        );
-    }
+        .unwrap_err();
+        assert_depth_policy(&err, MAX_SIGMA_TREE_DEPTH + 1);
 
-    // The verdicts hold on a limited thread stack: the reduced depth-110
-    // tree reduces fine and the depth-111 tree rejects with the typed error,
-    // even on a 256 KiB stack. Guards against a future recursive depth walk
-    // regressing the cached O(1) depth.
-    #[test]
-    fn fold_chain_depth_verdicts_hold_on_a_limited_stack() {
-        use ergo_ser::sigma_value::MAX_SIGMA_TREE_DEPTH;
-
-        let pk = {
-            use k256::elliptic_curve::group::GroupEncoding;
-            let point = k256::ProjectivePoint::GENERATOR.to_affine().to_bytes();
-            SigmaBoolean::ProveDlog(ergo_primitives::group_element::GroupElement::from_bytes(
-                point.into(),
-            ))
-        };
-        let tree = fold_and_chain_tree(&pk);
-
-        std::thread::Builder::new()
-            .stack_size(256 * 1024)
-            .spawn(move || {
-                let ctx = fold_tree_context(MAX_SIGMA_TREE_DEPTH - 1);
-                let reduced = reduce_ergo_tree_with_context_and_cost(
-                    &tree,
-                    &ctx,
-                    &mut CostAccumulator::recording_only(),
-                )
-                .expect("depth 110 must reduce on a small stack");
-                assert_eq!(reduced.depth(), MAX_SIGMA_TREE_DEPTH);
-
-                let ctx = fold_tree_context(MAX_SIGMA_TREE_DEPTH);
-                let err = reduce_ergo_tree_with_context_and_cost(
-                    &tree,
-                    &ctx,
-                    &mut CostAccumulator::recording_only(),
-                )
-                .expect_err("depth 111 must reject on a small stack");
-                assert!(
-                    matches!(
-                        &err,
-                        VerifySpendingError::Eval(EvalError::SigmaTreeDepthExceeded {
-                            depth: 111,
-                            max: 110,
-                        })
-                    ),
-                    "expected the typed depth reject, got {err:?}"
-                );
-            })
-            .unwrap()
-            .join()
-            .unwrap();
+        // The signing policy ends with the call.
+        assert_eq!(crate::policy::sigma_tree_depth_bound(), None);
     }
 }
 

@@ -226,6 +226,8 @@ fn scala_sourced_rejection_parity() {
             ValidationError::CostExceeded { .. } | ValidationError::JitCostOverflow(_) => "COST",
             ValidationError::Deserialization(_) | ValidationError::NonCanonical => "CANONICAL",
             ValidationError::InternalInvariantViolated(_) => "INTERNAL",
+            // Never a consensus verdict; this harness runs without a policy.
+            ValidationError::ScriptPolicy { .. } => "POLICY",
         };
 
         // Scala groups script eval failures and proof failures under one bucket

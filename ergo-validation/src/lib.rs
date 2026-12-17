@@ -54,6 +54,7 @@ pub use context::{
     LocalPolicy, ProtocolParams, TransactionContext, UtxoView, UPCOMING_LAST_HEADERS,
 };
 pub use cost::{CostAccumulator, CostError, JitCost};
+pub use ergo_sigma::policy::{LocalScriptPolicy, ScriptPolicyScope};
 pub use error::ValidationError;
 pub use fee::MAINNET_FEE_PROPOSITION_BYTES;
 pub use header::CheckedHeader;

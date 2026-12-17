@@ -321,6 +321,12 @@ pub(super) fn reject_to_submit_error(reason: RejectReason) -> SubmitError {
             ValidationErr::MonetaryFailed => ("monetary_failed", None),
             ValidationErr::CostExceeded => ("cost_exceeded", None),
             ValidationErr::ReemissionPolicy => ("reemission_policy", None),
+            ValidationErr::ScriptPolicy => (
+                "script_policy",
+                Some(
+                    "Mempool policy declines a script that exceeds a local evaluation limit".into(),
+                ),
+            ),
             ValidationErr::Other(s) => {
                 return SubmitError {
                     reason: "validation_failed".to_string(),

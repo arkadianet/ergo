@@ -76,9 +76,9 @@ pub enum RejectReason {
 impl RejectReason {
     /// The pool refused a transaction it did not find invalid, which may be
     /// accepted later: Scala's `ProcessingOutcome.Declined` (fee below the
-    /// minimum, already pooled, inputs not in place, a relay policy, losing a
-    /// double-spend or the full pool's fee gate). Peers are charged at least
-    /// [`crate::budget::MIN_DECLINED_TX_COST`] for each.
+    /// minimum, already pooled, inputs not in place, a relay or script policy,
+    /// losing a double-spend or the full pool's fee gate). Peers are charged
+    /// at least [`crate::budget::MIN_DECLINED_TX_COST`] for each.
     pub fn is_decline(&self) -> bool {
         matches!(
             self,
@@ -88,6 +88,9 @@ impl RejectReason {
                 | RejectReason::RecentlyUnresolved
                 | RejectReason::UnresolvedInput
                 | RejectReason::UnresolvedDataInput
+                | RejectReason::ValidationFailed {
+                    kind: ValidationErr::ScriptPolicy
+                }
                 | RejectReason::DoubleSpendLoser
                 | RejectReason::PoolFull
         )
@@ -146,7 +149,8 @@ pub(crate) fn classify(
                 None
             },
         ),
-        ValidationErr::ReemissionPolicy => {
+        // Local relay policies are not evidence of peer misbehaviour.
+        ValidationErr::ReemissionPolicy | ValidationErr::ScriptPolicy => {
             (RejectReason::ValidationFailed { kind: err.clone() }, None)
         }
         ValidationErr::Other(_) => (RejectReason::ValidationFailed { kind: err.clone() }, None),
