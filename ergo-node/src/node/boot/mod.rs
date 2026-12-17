@@ -686,6 +686,17 @@ pub async fn run_inner(config: NodeConfig) -> Result<RunHandle, NodeError> {
     .await
 }
 
+fn repair_hint(db: &redb::Database, dir: &std::path::Path) {
+    match ergo_state::maintenance::has_nearby_blocked_branch(db) {
+        Ok(true) => warn!(
+            "A heavier branch is blocked by validation marks. Stop the node and run ergo-node repair {}",
+            dir.display()
+        ),
+        Ok(false) => {}
+        Err(error) => tracing::debug!(%error, "Skipping validation mark check at startup"),
+    }
+}
+
 /// The backend-agnostic boot tail shared by the UTXO and digest-verifier
 /// arms: peer manager, address-book restore, coordinator + executor,
 /// hydration, handshake, channels, mempool, REST API, and the action-loop
@@ -704,6 +715,8 @@ async fn run_inner_with_backend(
     boot_sentinel: u32,
     data_directory_lock: std::sync::Arc<crate::data_upgrade::DataDirectoryLock>,
 ) -> Result<RunHandle, NodeError> {
+    repair_hint(&store.db_arc(), &config.data_dir);
+
     // Phase 1: peer manager + address book + known-peer seeding.
     let (session_id, peer_manager) = peers::setup(&config)?;
 
@@ -1252,6 +1265,48 @@ mod tests {
     const REDB: usize = DEFAULT_STATE_REDB_CACHE_BYTES;
 
     // ----- happy path -----
+
+    #[test]
+    fn repair_hint_is_bounded_and_warns_once() {
+        use ergo_state::test_helpers::{recovery_chain, recovery_header, SharedBuf};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.redb");
+        let mut store = StateStore::open(&path).unwrap();
+        let [_, _, _, _, mut tip] = recovery_chain(&mut store);
+        store.begin_header_batch();
+        for h in 6..=4096 {
+            tip = recovery_header(&mut store, tip, h, 256 + h as u16, true, true);
+        }
+        store.flush_header_batch().unwrap();
+        store.shutdown_cleanly().unwrap();
+        drop(store);
+        let start = std::time::Instant::now();
+        let mut store = StateStore::open(&path).unwrap();
+        let open = start.elapsed();
+        let db = store.db_arc();
+        let start = std::time::Instant::now();
+        assert!(!ergo_state::maintenance::has_nearby_blocked_branch(&db).unwrap());
+        let first = start.elapsed();
+        let start = std::time::Instant::now();
+        for _ in 0..100 {
+            assert!(!ergo_state::maintenance::has_nearby_blocked_branch(&db).unwrap());
+        }
+        eprintln!(
+            "4096 headers, store reopen {open:?}, first repair probe {first:?}, mean of 100 {:?}",
+            start.elapsed() / 100
+        );
+        store.invalidate_validation_branch(tip).unwrap();
+        let buf = SharedBuf::new();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buf.clone())
+            .without_time()
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || super::repair_hint(&db, dir.path()));
+        let log = String::from_utf8(buf.bytes()).unwrap();
+        assert_eq!(log.matches("ergo-node repair").count(), 1, "{log}");
+        assert!(log.contains(&dir.path().display().to_string()));
+    }
 
     #[test]
     fn api_publicly_bound_loopback_proxy_uses_public_budget() {

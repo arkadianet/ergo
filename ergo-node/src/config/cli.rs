@@ -79,6 +79,21 @@ pub enum Command {
         #[arg(long, default_value = "on")]
         script_sharing: String,
     },
+    /// Inspect heavier branches blocked by validation marks on a stopped node.
+    Repair {
+        data_dir: PathBuf,
+        /// Clear one eligible root. Inspection is read-only by default.
+        #[arg(long)]
+        apply: bool,
+        /// Select a specific rejected root by its full hex ID.
+        #[arg(long)]
+        header: Option<String>,
+        #[arg(long)]
+        json: bool,
+        /// Node TOML containing the rollback window for UTXO reorgs.
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
     /// Clear durable full-block-validation marks (pow_validity=3 -> 1) on a
     /// header and its marked descendants in a stopped node, recomputing the
     /// best-header pointer without touching UTXO state or applied blocks.

@@ -224,6 +224,7 @@ pub(super) fn check(
     }
     let (start, height) = plan.cleared[0];
     let fork = fork_point(tx, plan, start, height)?;
+    plan.fork_height = Some(fork);
     if tip.state_type.as_deref() == Some("digest") || tip.height == 0 || tip.state_root.is_none() {
         plan.report_only =
             Some("headers-only or incomplete bootstrap, application disabled".into());

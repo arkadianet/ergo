@@ -123,7 +123,42 @@ together; do not manually merge job journals. Existing quarantine files are pres
 filename suffix. Restore refuses conflicting quarantined job IDs rather than
 replacing them.
 
-## Clearing durable block-validation marks
+## Repairing a chain held back by validation marks
+
+After upgrading, use `repair` first if the node stays behind the expected tip.
+Stop the node cleanly and take a backup before applying a repair.
+
+```sh
+ergo-node repair /srv/ergo
+ergo-node repair /srv/ergo --json
+ergo-node repair /srv/ergo --apply
+ergo-node repair /srv/ergo --apply --header <hex-id> --config /etc/ergo/ergo-node.toml
+```
+
+Inspection is read-only. It lists rejection roots whose descendants could
+overtake the current best header by cumulative work, even on a shorter branch.
+A heavier branch can still be invalid. Upgrade to a binary containing the
+relevant fix before applying. Weaker branches and ties are informational.
+The `doctor` report includes the same inspection under `repair`.
+
+Use `--apply` only when the finding is understood. There is no prompt. The
+command can select a single eligible heavier root automatically. For multiple
+eligible roots pass the full rejected root ID with `--header`. Review the
+report again after restarting. Missing sections can be downloaded during
+normal validation. The same proof, ancestry and rollback checks described
+below apply to both commands. Supply `--config <path>` for an external
+configuration when rollback is needed.
+
+Exit status is `0` for a clean inspection, informational findings only or a
+successful application, `2` for heavier findings still needing action, and
+`1` for a command error. JSON separates `heavier` and `weaker` findings and
+includes eligibility, refusal reasons, the applied fork height, rollback
+depth and missing section count. The `applied` field describes a completed
+clear. An inspection covers all stored marks. The startup warning checks only
+near the best header, at most 33 heights and 128 IDs. A quiet startup can miss
+older forks. Startup never clears marks.
+
+## Expert recovery with clear-invalid
 
 ```sh
 ergo-node clear-invalid /srv/ergo --header <hex-id> [--dry-run] [--config <path>]
