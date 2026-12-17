@@ -100,9 +100,21 @@ async fn run(cli: Cli) {
     // file appender is wired, and rejected configs error out instead.
     if let Some(command) = &cli.command {
         match ergo_node::maintenance::run_interruptible(command).await {
-            Ok(report) => println!("{report}"),
+            Ok((report, status)) => {
+                println!("{report}");
+                if status != 0 {
+                    std::process::exit(status)
+                }
+            }
             Err(error) => {
-                eprintln!("operator command failed: {error}");
+                if matches!(
+                    command,
+                    ergo_node::config::Command::Repair { json: true, .. }
+                ) {
+                    println!("{}", serde_json::json!({"error":error.to_string()}));
+                } else {
+                    eprintln!("operator command failed: {error}");
+                }
                 std::process::exit(1);
             }
         }

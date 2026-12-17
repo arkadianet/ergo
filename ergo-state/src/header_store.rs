@@ -22,6 +22,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 mod preflight;
+pub(crate) mod repair;
 
 use crate::chain::{ChainStateMeta, HeaderAvailability, HeaderMeta};
 use crate::store::{
@@ -1010,6 +1011,9 @@ pub struct ClearInvalidReport {
 }
 
 struct ClearInvalidPlan {
+    // Highest-work header in the affected branch, even if it loses to the incumbent.
+    branch_tip: ([u8; 32], u32, Vec<u8>),
+    fork_height: Option<u32>,
     report_only: Option<String>,
     cs_before: ChainStateMeta,
     cleared: Vec<([u8; 32], u32)>,
@@ -1202,10 +1206,12 @@ fn plan_clear_invalid_in_read_txn(
                 cs_before.best_header_score.clone(),
             );
             return Ok(ClearInvalidPlan {
+                fork_height: None,
                 report_only: None,
                 cs_before,
                 cleared: Vec::new(),
                 skipped_pow_invalid: Vec::new(),
+                branch_tip: best.clone(),
                 new_best: best,
             });
         }
@@ -1294,12 +1300,22 @@ fn plan_clear_invalid_in_read_txn(
         &cleared_with_scores,
     )?;
 
+    // Iterate in reverse so equal scores retain the first candidate, just
+    // as in the upward selection above. The start header is always present.
+    let branch_tip = cleared_with_scores
+        .iter()
+        .rev()
+        .max_by_key(|(_, _, bytes)| BigUint::from_bytes_be(bytes))
+        .expect("nonempty clear includes start header")
+        .clone();
     let cleared = cleared_with_scores
         .into_iter()
         .map(|(id, height, _)| (id, height))
         .collect();
 
     Ok(ClearInvalidPlan {
+        branch_tip,
+        fork_height: None,
         report_only: None,
         cs_before,
         cleared,
@@ -1446,6 +1462,14 @@ pub(crate) fn clear_invalid_in_db(
         let read_txn = db.begin_read()?;
         checked_plan(&read_txn, header_id, keep_versions, dry_run)?
     };
+    commit_clear(write_txn, header_id, plan)
+}
+
+fn commit_clear(
+    write_txn: redb::WriteTransaction,
+    header_id: [u8; 32],
+    plan: ClearInvalidPlan,
+) -> Result<ClearInvalidOutcome, StateError> {
     if plan.cleared.is_empty() {
         write_txn.abort()?;
         return Ok(ClearInvalidOutcome {

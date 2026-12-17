@@ -18,6 +18,8 @@ infrastructure.
 
 ### Added
 
+- **`ergo-node repair <data_dir>`** reports heavier branches blocked by earlier validation marks. Inspect them with `repair` or `doctor`, then use `repair --apply` to clear one eligible root for normal validation. Startup warns about nearby blocked branches.
+
 - **`ergo-node clear-invalid <data_dir> --header <hex id> [--dry-run]`.** Offline maintenance command that clears durable full-block-validation marks (`pow_validity = 3` -> `1`) left by an older binary on a named header and its marked descendants, and recomputes the best-header pointer and header-chain indexes in the same write transaction without touching the full-block tip, UTXO state, or applied blocks. Refuses unknown headers, invalid parents, and PoW-invalid headers (`pow_validity = 2`), leaves PoW-invalid descendants and their subtrees marked, prints a JSON report, and is idempotent on repeated runs.
 
 ### Fixed

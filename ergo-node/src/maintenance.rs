@@ -49,6 +49,7 @@ fn requires_interruption_cleanup(command: &crate::config::Command) -> bool {
         | Command::Doctor { .. }
         | Command::UtxoStats { .. }
         | Command::Revalidate { .. }
+        | Command::Repair { .. }
         | Command::ClearInvalid { .. }
         | Command::WalletScanUtxo { .. }
         | Command::WalletLegacyPurge { .. } => false,
@@ -57,13 +58,13 @@ fn requires_interruption_cleanup(command: &crate::config::Command) -> bool {
 
 /// Backup/restore keep signal handling alive until the worker drops staging.
 /// Other commands retain the default signal action on every platform.
-pub async fn run_interruptible(command: &crate::config::Command) -> Result<String> {
+pub async fn run_interruptible(command: &crate::config::Command) -> Result<(String, i32)> {
     if !requires_interruption_cleanup(command) {
         let command = command.clone();
-        return tokio::task::spawn_blocking(move || run(&command)).await?;
+        return tokio::task::spawn_blocking(move || run_with_status(&command)).await?;
     }
     let command = command.clone();
-    run_cancellable(move |_| run(&command)).await
+    run_cancellable(move |_| run_with_status(&command)).await
 }
 
 /// Keep handlers installed until a blocking cleanup worker has released storage.
@@ -146,6 +147,10 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 const MANIFEST: &str = "ergo-backup.json";
 
 pub fn run(command: &crate::config::Command) -> Result<String> {
+    Ok(run_with_status(command)?.0)
+}
+
+fn run_with_status(command: &crate::config::Command) -> Result<(String, i32)> {
     use crate::config::Command;
     let value = match command {
         Command::Init(_) | Command::ApiKey { .. } => {
@@ -158,11 +163,14 @@ pub fn run(command: &crate::config::Command) -> Result<String> {
             destination,
         } => {
             let report = ergo_state::redb_migration::migrate_database(source, destination)?;
-            return Ok(format!(
-                "verified migration: {} -> {} ({} tables); original preserved",
-                source.display(),
-                destination.display(),
-                report.tables
+            return Ok((
+                format!(
+                    "verified migration: {} -> {} ({} tables); original preserved",
+                    source.display(),
+                    destination.display(),
+                    report.tables
+                ),
+                0,
             ));
         }
         Command::UpgradeData {
@@ -198,11 +206,14 @@ pub fn run(command: &crate::config::Command) -> Result<String> {
                 false,
                 &|| check_interrupted().is_err(),
             )?;
-            return Ok(if report.is_noop() {
-                "upgrade-data: no-op; no legacy databases or unfinished upgrades".into()
-            } else {
-                format!("upgrade-data: {} databases migrated, {} stale indexers handled, {} interrupted upgrades recovered, {} retained backups discarded", report.migrated, report.stale_indexers, report.recovered, report.discarded_existing_backups)
-            });
+            return Ok((
+                if report.is_noop() {
+                    "upgrade-data: no-op; no legacy databases or unfinished upgrades".into()
+                } else {
+                    format!("upgrade-data: {} databases migrated, {} stale indexers handled, {} interrupted upgrades recovered, {} retained backups discarded", report.migrated, report.stale_indexers, report.recovered, report.discarded_existing_backups)
+                },
+                0,
+            ));
         }
         Command::Backup {
             data_dir,
@@ -258,6 +269,21 @@ pub fn run(command: &crate::config::Command) -> Result<String> {
             }
             serde_json::to_value(report)?
         }
+        Command::Repair {
+            data_dir,
+            apply,
+            header,
+            json,
+            config,
+        } => {
+            return repair::run(
+                data_dir,
+                *apply,
+                header.as_deref(),
+                *json,
+                config.as_deref(),
+            )
+        }
         Command::ClearInvalid {
             config,
             data_dir,
@@ -270,7 +296,7 @@ pub fn run(command: &crate::config::Command) -> Result<String> {
             config.as_deref(),
         )?)?,
         Command::UtxoStats { data_dir } => serde_json::to_value(
-            doctor(data_dir)?
+            inspect_directory(data_dir, false)?
                 .utxo
                 .ok_or_else(|| fail("logical UTXO statistics require a UTXO backend"))?,
         )?,
@@ -311,7 +337,7 @@ pub fn run(command: &crate::config::Command) -> Result<String> {
             remove_keystore,
         } => serde_json::to_value(purge_legacy_wallet(data_dir, *remove_keystore)?)?,
     };
-    Ok(serde_json::to_string_pretty(&value)?)
+    Ok((serde_json::to_string_pretty(&value)?, 0))
 }
 
 #[derive(Debug, Serialize)]
@@ -437,13 +463,9 @@ fn recovery_window(dir: &Path, config: Option<&Path>, apply: bool) -> Result<Opt
     Ok((cfg.state_type == crate::config::StateType::Utxo).then_some(cfg.keep_versions))
 }
 
-fn clear_invalid(
-    data_dir: &Path,
-    header_hex: &str,
-    dry_run: bool,
-    config: Option<&Path>,
-) -> Result<ergo_state::maintenance::ClearInvalidReport> {
-    let header_id = parse_header_id_hex(header_hex)?;
+mod repair;
+
+fn recovery_path(data_dir: &Path) -> Result<PathBuf> {
     match fs::metadata(data_dir) {
         Ok(metadata) if metadata.is_dir() => {}
         Ok(_) => {
@@ -462,7 +484,7 @@ fn clear_invalid(
     match fs::symlink_metadata(data_dir.join(MANIFEST)) {
         Ok(_) => {
             return Err(fail(
-                "directory contains a backup manifest; restore it before running clear-invalid",
+                "directory contains a backup manifest; restore it before running recovery",
             ))
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -484,6 +506,33 @@ fn clear_invalid(
             )))
         }
     }
+    Ok(state_path)
+}
+
+fn open_recovery_database(state_path: &Path) -> Result<redb::Database> {
+    redb::Database::open(state_path).map_err(|error| match &error {
+        redb::DatabaseError::DatabaseAlreadyOpen => fail(format!(
+            "cannot lock state.redb; stop the node first: {error}"
+        )),
+        redb::DatabaseError::Storage(redb::StorageError::Io(io))
+            if cfg!(windows) && matches!(io.raw_os_error(), Some(5 | 32 | 33)) =>
+        {
+            fail(format!(
+                "cannot lock state.redb; stop the node first: {error}"
+            ))
+        }
+        _ => fail(format!("cannot open state.redb: {error}")),
+    })
+}
+
+fn clear_invalid(
+    data_dir: &Path,
+    header_hex: &str,
+    dry_run: bool,
+    config: Option<&Path>,
+) -> Result<ergo_state::maintenance::ClearInvalidReport> {
+    let header_id = parse_header_id_hex(header_hex)?;
+    let state_path = recovery_path(data_dir)?;
     // Inspect read-only first so dry-runs, refusals, and idempotent no-ops
     // never touch a single byte of `state.redb` (redb updates its file header
     // on writable open/close even without a write transaction), while still
@@ -507,19 +556,7 @@ fn clear_invalid(
         return Ok(noop);
     }
 
-    let database = redb::Database::open(&state_path).map_err(|error| match &error {
-        redb::DatabaseError::DatabaseAlreadyOpen => fail(format!(
-            "cannot lock state.redb; stop the node first: {error}"
-        )),
-        redb::DatabaseError::Storage(redb::StorageError::Io(io))
-            if cfg!(windows) && matches!(io.raw_os_error(), Some(5 | 32 | 33)) =>
-        {
-            fail(format!(
-                "cannot lock state.redb; stop the node first: {error}"
-            ))
-        }
-        _ => fail(format!("cannot open state.redb: {error}")),
-    })?;
+    let database = open_recovery_database(&state_path)?;
     Ok(ergo_state::maintenance::clear_invalid_in_database(
         &database, header_id, false, window,
     )?)
@@ -676,6 +713,7 @@ pub struct RestoreReport {
 
 #[derive(Debug, Serialize)]
 pub struct DoctorReport {
+    pub repair: Option<ergo_state::maintenance::RepairReport>,
     pub tip: MaintenanceTip,
     pub utxo: Option<UtxoStats>,
     pub databases: BTreeMap<String, BTreeMap<String, u64>>,
@@ -830,6 +868,7 @@ fn inspect(databases: &BTreeMap<String, ReadOnlyDatabase>) -> Result<DoctorRepor
         counts.insert(name.clone(), tables);
     }
     Ok(DoctorReport {
+        repair: None,
         tip,
         utxo,
         databases: counts,
@@ -837,9 +876,20 @@ fn inspect(databases: &BTreeMap<String, ReadOnlyDatabase>) -> Result<DoctorRepor
 }
 
 pub fn doctor(data_dir: &Path) -> Result<DoctorReport> {
+    inspect_directory(data_dir, true)
+}
+
+fn inspect_directory(data_dir: &Path, include_repair: bool) -> Result<DoctorReport> {
     let files = inventory(data_dir)?;
     let databases = lock_databases(data_dir, &files)?;
-    inspect(&databases)
+    let mut report = inspect(&databases)?;
+    if include_repair {
+        report.repair = Some(ergo_state::maintenance::inspect_repair(
+            &databases["state.redb"].begin_read()?,
+            recovery_window(data_dir, None, false)?,
+        )?);
+    }
+    Ok(report)
 }
 
 fn digest_file(path: &Path) -> Result<(u64, String)> {
@@ -1104,7 +1154,7 @@ fn restore_with_options(
             return Err(fail("backup changed after verification"));
         }
     }
-    let report = doctor(staging.path())?;
+    let report = inspect_directory(staging.path(), false)?;
     if report.tip != manifest.tip || report.utxo != manifest.utxo {
         return Err(fail("restored metadata verification failed"));
     }
