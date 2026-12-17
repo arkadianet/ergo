@@ -21,7 +21,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::chain::{ChainState, ChainStateMeta, HeaderAvailability, HeaderMeta};
+mod preflight;
+
+use crate::chain::{ChainStateMeta, HeaderAvailability, HeaderMeta};
 use crate::store::{
     append_orphan_to_height_index, parse_height_index_bytes, promote_to_height_index_slot_0,
     read_height_index_ids, rewrite_best_chain_into_index, rewrite_height_index_for_new_best,
@@ -505,6 +507,7 @@ impl HeaderSectionTables {
         &self,
         header_id: [u8; 32],
         dry_run: bool,
+        window: u32,
     ) -> Result<ClearInvalidOutcome, StateError> {
         // The plan reads redb only; headers buffered in an open batch would be
         // invisible to it, and the batch flush would then persist a stale best
@@ -514,7 +517,7 @@ impl HeaderSectionTables {
                 reason: "a header batch is active; flush it and retry".into(),
             });
         }
-        clear_invalid_in_db(&self.db, header_id, dry_run)
+        clear_invalid_in_db(&self.db, header_id, dry_run, Some(window))
     }
 
     /// Look up the header_id on the best-header chain at a given height.
@@ -999,6 +1002,7 @@ pub struct BestHeaderEntry {
 pub struct ClearInvalidReport {
     pub header_id: String,
     pub dry_run: bool,
+    pub report_only: Option<String>,
     pub cleared: Vec<ClearedHeaderEntry>,
     pub skipped_pow_invalid: Vec<ClearedHeaderEntry>,
     pub old_best_header: BestHeaderEntry,
@@ -1006,6 +1010,7 @@ pub struct ClearInvalidReport {
 }
 
 struct ClearInvalidPlan {
+    report_only: Option<String>,
     cs_before: ChainStateMeta,
     cleared: Vec<([u8; 32], u32)>,
     skipped_pow_invalid: Vec<([u8; 32], u32)>,
@@ -1027,6 +1032,7 @@ impl ClearInvalidPlan {
         ClearInvalidReport {
             header_id: hex::encode(header_id),
             dry_run,
+            report_only: self.report_only,
             cleared: self
                 .cleared
                 .into_iter()
@@ -1185,20 +1191,7 @@ fn plan_clear_invalid_in_read_txn(
         }
     })?;
 
-    let cs_before = match read_txn.open_table(CHAIN_STATE_META) {
-        Ok(table) => match table.get("chain_state")? {
-            Some(guard) => ChainStateMeta::deserialize(guard.value()).map_err(|e| {
-                StateError::DbCorruption {
-                    table: "chain_state_meta",
-                    key: "chain_state".into(),
-                    reason: e.to_string(),
-                }
-            })?,
-            None => ChainState::empty().to_persisted(),
-        },
-        Err(redb::TableError::TableDoesNotExist(_)) => ChainState::empty().to_persisted(),
-        Err(e) => return Err(e.into()),
-    };
+    let cs_before = preflight::chain_state(read_txn)?;
 
     match start_meta.pow_validity {
         1 => {
@@ -1209,6 +1202,7 @@ fn plan_clear_invalid_in_read_txn(
                 cs_before.best_header_score.clone(),
             );
             return Ok(ClearInvalidPlan {
+                report_only: None,
                 cs_before,
                 cleared: Vec::new(),
                 skipped_pow_invalid: Vec::new(),
@@ -1236,28 +1230,10 @@ fn plan_clear_invalid_in_read_txn(
         }
     }
 
-    if start_meta.parent_id != [0u8; 32] {
-        if let Some(parent_meta) = get_meta_from_table(&meta_table, &start_meta.parent_id)? {
-            if parent_meta.pow_validity != 1 {
-                return Err(StateError::ClearInvalidRefused {
-                    reason: format!(
-                        "parent header {} at height {} of {} is still invalid (pow_validity={}); \
-                         clear the invalid ancestor instead",
-                        hex::encode(start_meta.parent_id),
-                        parent_meta.height,
-                        hex::encode(header_id),
-                        parent_meta.pow_validity,
-                    ),
-                });
-            }
-        }
+    let height_idx = read_txn.open_table(HEADERS_BY_HEIGHT)?;
+    if !read_height_index_ids(&height_idx, start_meta.height)?.contains(&header_id) {
+        return Err(preflight::refused("missing start header in height index"));
     }
-
-    let height_idx = match read_txn.open_table(HEADERS_BY_HEIGHT) {
-        Ok(t) => Some(t),
-        Err(redb::TableError::TableDoesNotExist(_)) => None,
-        Err(e) => return Err(e.into()),
-    };
 
     // Walk forward from `header_id` height by height. Clear descendants marked
     // 3; skip descendants marked 2 (and stop descending into their subtrees so
@@ -1271,25 +1247,29 @@ fn plan_clear_invalid_in_read_txn(
     let mut skipped_set: HashSet<[u8; 32]> = HashSet::new();
     let mut skipped_pow_invalid: Vec<([u8; 32], u32)> = Vec::new();
 
-    if let Some(ref h_idx) = height_idx {
+    {
+        let mut parents = cleared_set.clone();
         let mut h = start_meta.height.checked_add(1);
         while let Some(height) = h {
-            let mut added_any = false;
-            for id in read_height_index_ids(h_idx, height)? {
+            let mut children = HashSet::new();
+            for id in read_height_index_ids(&height_idx, height)? {
                 if cleared_set.contains(&id) || skipped_set.contains(&id) {
                     continue;
                 }
                 let Some(meta) = get_meta_from_table(&meta_table, &id)? else {
                     continue;
                 };
-                if !cleared_set.contains(&meta.parent_id) {
+                if !parents.contains(&meta.parent_id) {
                     continue;
+                }
+                if meta.height != height {
+                    return Err(preflight::refused("inconsistent descendant height"));
                 }
                 match meta.pow_validity {
                     3 => {
                         cleared_set.insert(id);
                         cleared_with_scores.push((id, meta.height, meta.cumulative_score));
-                        added_any = true;
+                        children.insert(id);
                     }
                     2 => {
                         skipped_set.insert(id);
@@ -1298,16 +1278,17 @@ fn plan_clear_invalid_in_read_txn(
                     _ => {}
                 }
             }
-            if !added_any {
+            if children.is_empty() {
                 break;
             }
+            parents = children;
             h = height.checked_add(1);
         }
     }
 
     let new_best = select_best_header_up(
         &meta_table,
-        height_idx.as_ref(),
+        Some(&height_idx),
         &cs_before,
         &cleared_set,
         &cleared_with_scores,
@@ -1319,6 +1300,7 @@ fn plan_clear_invalid_in_read_txn(
         .collect();
 
     Ok(ClearInvalidPlan {
+        report_only: None,
         cs_before,
         cleared,
         skipped_pow_invalid,
@@ -1396,13 +1378,32 @@ fn repoint_best_header_indexes<'txn>(
     Ok(())
 }
 
+fn checked_plan(
+    tx: &ReadTransaction,
+    id: [u8; 32],
+    keep_versions: Option<u32>,
+    dry_run: bool,
+) -> Result<ClearInvalidPlan, StateError> {
+    let mut plan = plan_clear_invalid_in_read_txn(tx, id)?;
+    if !plan.cleared.is_empty() {
+        preflight::check(tx, &mut plan, keep_versions)?;
+        if !dry_run {
+            if let Some(reason) = plan.report_only {
+                return Err(preflight::refused(reason));
+            }
+        }
+    }
+    Ok(plan)
+}
+
 /// Preview clearing durable full-block-validation marks over a read-only
 /// transaction. Writes nothing.
 pub(crate) fn preview_clear_invalid_in_read_txn(
     read_txn: &ReadTransaction,
     header_id: [u8; 32],
+    keep_versions: Option<u32>,
 ) -> Result<ClearInvalidReport, StateError> {
-    let plan = plan_clear_invalid_in_read_txn(read_txn, header_id)?;
+    let plan = checked_plan(read_txn, header_id, keep_versions, true)?;
     Ok(plan.into_report(header_id, true))
 }
 
@@ -1422,10 +1423,11 @@ pub(crate) fn clear_invalid_in_db(
     db: &Database,
     header_id: [u8; 32],
     dry_run: bool,
+    keep_versions: Option<u32>,
 ) -> Result<ClearInvalidOutcome, StateError> {
     let plan = {
         let read_txn = db.begin_read()?;
-        plan_clear_invalid_in_read_txn(&read_txn, header_id)?
+        checked_plan(&read_txn, header_id, keep_versions, dry_run)?
     };
 
     if dry_run || plan.cleared.is_empty() {
@@ -1442,7 +1444,7 @@ pub(crate) fn clear_invalid_in_db(
     let write_txn = crate::begin_write_qr(db)?;
     let plan = {
         let read_txn = db.begin_read()?;
-        plan_clear_invalid_in_read_txn(&read_txn, header_id)?
+        checked_plan(&read_txn, header_id, keep_versions, dry_run)?
     };
     if plan.cleared.is_empty() {
         write_txn.abort()?;

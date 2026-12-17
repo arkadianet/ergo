@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
-/// Offline operator commands. These never start the node or load its config.
+/// Offline operator commands. These never start the node.
 #[derive(Subcommand, Debug, Clone)]
 pub enum Command {
     /// Create a new validated configuration and protected API credential.
@@ -83,6 +83,9 @@ pub enum Command {
     /// header and its marked descendants in a stopped node, recomputing the
     /// best-header pointer without touching UTXO state or applied blocks.
     ClearInvalid {
+        /// Node TOML containing the rollback window for UTXO reorgs.
+        #[arg(long)]
+        config: Option<PathBuf>,
         data_dir: PathBuf,
         /// Hex-encoded 32-byte header ID to clear.
         #[arg(long)]

@@ -23,57 +23,7 @@ fn meta(parent: [u8; 32], height: u32) -> HeaderMeta {
     meta_with_score(parent, height, vec![0x01, height as u8])
 }
 
-fn extend_with_score(
-    store: &mut StateStore,
-    id: [u8; 32],
-    parent: [u8; 32],
-    height: u32,
-    score: Vec<u8>,
-) {
-    let m = meta_with_score(parent, height, score.clone());
-    store
-        .store_validated_header(&id, &[0u8; 8], &m, Some((height, score)))
-        .unwrap();
-}
-
-fn extend(store: &mut StateStore, id: [u8; 32], parent: [u8; 32], height: u32) {
-    let m = meta(parent, height);
-    store
-        .store_validated_header(
-            &id,
-            &[0u8; 8],
-            &m,
-            Some((height, m.cumulative_score.clone())),
-        )
-        .unwrap();
-}
-
-fn extend_orphan_with_score(
-    store: &mut StateStore,
-    id: [u8; 32],
-    parent: [u8; 32],
-    height: u32,
-    score: Vec<u8>,
-) {
-    let m = meta_with_score(parent, height, score);
-    store
-        .store_validated_header(&id, &[0u8; 8], &m, None)
-        .unwrap();
-}
-
-fn linear_chain(store: &mut StateStore) -> [[u8; 32]; 5] {
-    let g = [0x01; 32];
-    let a1 = [0xA1; 32];
-    let a2 = [0xA2; 32];
-    let a3 = [0xA3; 32];
-    let a4 = [0xA4; 32];
-    extend(store, g, [0u8; 32], 1);
-    extend(store, a1, g, 2);
-    extend(store, a2, a1, 3);
-    extend(store, a3, a2, 4);
-    extend(store, a4, a3, 5);
-    [g, a1, a2, a3, a4]
-}
+use ergo_state::test_helpers::{recovery_chain as linear_chain, recovery_header};
 
 fn score_str(bytes: &[u8]) -> String {
     BigUint::from_bytes_be(bytes).to_string()
@@ -91,16 +41,6 @@ fn clear_restores_flags_best_header_and_preserves_full_tip() {
         let ids = linear_chain(&mut store);
         [g, a1, a2, a3, a4] = ids;
 
-        // Apply two real empty blocks so the AVL root and full-block tip sit at
-        // a1 (height 2), before the rejected a2.
-        store.initialize_genesis(&[]).unwrap();
-        let root = store.root_digest();
-        store
-            .apply_block_unchecked_for_test(1, &g, &root, &[])
-            .unwrap();
-        store
-            .apply_block_unchecked_for_test(2, &a1, &root, &[])
-            .unwrap();
         assert_eq!(store.chain_state().best_full_block_id, a1);
         assert_eq!(store.chain_state().best_full_block_height, 2);
 
@@ -193,25 +133,17 @@ fn clear_restores_flags_best_header_and_preserves_full_tip() {
 }
 
 #[test]
-fn clear_from_genesis_restores_best_header_from_zero() {
+fn clear_from_genesis_is_report_only_during_bootstrap() {
     let dir = TempDir::new().unwrap();
     let mut store = StateStore::open(&dir.path().join("db")).unwrap();
-    let [g, a1, a2, a3, a4] = linear_chain(&mut store);
-
+    store.initialize_genesis(&[]).unwrap();
+    let g = recovery_header(&mut store, [0; 32], 1, 1, true, true);
     store.invalidate_validation_branch(g).unwrap();
-    assert_eq!(store.chain_state().best_header_height, 0);
-    assert_eq!(store.chain_state().best_header_id, [0u8; 32]);
-
-    let report = store.clear_invalid_branch(g, false).unwrap();
-    assert_eq!(report.cleared.len(), 5);
-    assert_eq!(report.old_best_header.height, 0);
-    assert_eq!(report.new_best_header.height, 5);
-    assert_eq!(report.new_best_header.id, hex::encode(a4));
-    assert_eq!(store.chain_state().best_header_id, a4);
-    assert_eq!(store.chain_state().best_header_height, 5);
-    for (h, expected) in [(1, g), (2, a1), (3, a2), (4, a3), (5, a4)] {
-        assert_eq!(store.get_header_id_at_height(h).unwrap(), Some(expected));
-    }
+    let report = store.clear_invalid_branch(g, true).unwrap();
+    assert_eq!(report.new_best_header.height, 1);
+    assert!(report.report_only.is_some());
+    assert!(store.clear_invalid_branch(g, false).is_err());
+    assert!(store.is_durably_invalid(&g).unwrap());
 }
 
 #[test]
@@ -219,7 +151,6 @@ fn clear_dry_run_reports_changes_and_writes_nothing() {
     let dir = TempDir::new().unwrap();
     let mut store = StateStore::open(&dir.path().join("db")).unwrap();
     let [_g, a1, a2, a3, a4] = linear_chain(&mut store);
-    store.set_best_full_block_for_test(a1, 2).unwrap();
     store.invalidate_validation_branch(a2).unwrap();
 
     let report = store.clear_invalid_branch(a2, true).unwrap();
@@ -301,10 +232,8 @@ fn invalidation_keeps_an_earlier_pow_invalid_mark_and_the_clear_leaves_it() {
     let dir = TempDir::new().unwrap();
     let mut store = StateStore::open(&dir.path().join("db")).unwrap();
     let [_g, _a1, a2, _a3, _a4] = linear_chain(&mut store);
-    let b3 = [0xB3; 32];
-    let b4 = [0xB4; 32];
-    extend_orphan_with_score(&mut store, b3, a2, 4, vec![0x02, 0x04]);
-    extend_orphan_with_score(&mut store, b4, b3, 5, vec![0x02, 0x05]);
+    let b3 = recovery_header(&mut store, a2, 4, 0x0204, false, true);
+    let b4 = recovery_header(&mut store, b3, 5, 0x0205, false, true);
 
     // PoW mark first, then the validation invalidation of its ancestor.
     store.mark_pow_invalid(&b3).unwrap();
@@ -325,10 +254,8 @@ fn clear_skips_pow_invalid_descendant_and_its_descendants() {
 
     // Competing fork under a2 with higher cumulative score, whose root b3 is
     // marked PoW-invalid (2) and has a descendant b4 marked 3.
-    let b3 = [0xB3; 32];
-    let b4 = [0xB4; 32];
-    extend_orphan_with_score(&mut store, b3, a2, 4, vec![0x02, 0x04]);
-    extend_orphan_with_score(&mut store, b4, b3, 5, vec![0x02, 0x05]);
+    let b3 = recovery_header(&mut store, a2, 4, 0x0204, false, true);
+    let b4 = recovery_header(&mut store, b3, 5, 0x0205, false, true);
 
     store.invalidate_validation_branch(a2).unwrap();
     // Mark b3 PoW-invalid (2); b4 remains 3 beneath it.
@@ -401,27 +328,25 @@ fn clear_refuses_child_whose_parent_is_still_invalid() {
 fn clear_switches_best_header_back_from_weaker_competing_fork() {
     let dir = TempDir::new().unwrap();
     let mut store = StateStore::open(&dir.path().join("db")).unwrap();
+    store.initialize_genesis(&[]).unwrap();
     // Main branch A reaches height 5 with score [0x01, 0x50].
-    let g = [0x01; 32];
-    let a1 = [0xA1; 32];
-    let a2 = [0xA2; 32];
-    let a3 = [0xA3; 32];
-    let a4 = [0xA4; 32];
-    extend_with_score(&mut store, g, [0u8; 32], 1, vec![0x01, 0x10]);
-    extend_with_score(&mut store, a1, g, 2, vec![0x01, 0x20]);
-    extend_with_score(&mut store, a2, a1, 3, vec![0x01, 0x30]);
-    extend_with_score(&mut store, a3, a2, 4, vec![0x01, 0x40]);
-    extend_with_score(&mut store, a4, a3, 5, vec![0x01, 0x50]);
+    let g = recovery_header(&mut store, [0u8; 32], 1, 0x0110, true, true);
+    let a1 = recovery_header(&mut store, g, 2, 0x0120, true, true);
+    let a2 = recovery_header(&mut store, a1, 3, 0x0130, true, true);
+    let a3 = recovery_header(&mut store, a2, 4, 0x0140, true, true);
+    let a4 = recovery_header(&mut store, a3, 5, 0x0150, true, true);
 
+    let root = store.root_digest();
+    store
+        .apply_block_unchecked_for_test(1, &g, &root, &[])
+        .unwrap();
     store.invalidate_validation_branch(a2).unwrap();
     assert_eq!(store.chain_state().best_header_id, a1);
 
     // While A is invalid, a weaker fork B grows to height 4 (leaving stale
     // HEADER_CHAIN_INDEX row at height 5 from A).
-    let b2 = [0xB2; 32];
-    let b3 = [0xB3; 32];
-    extend_with_score(&mut store, b2, a1, 3, vec![0x01, 0x25]);
-    extend_with_score(&mut store, b3, b2, 4, vec![0x01, 0x35]);
+    let b2 = recovery_header(&mut store, a1, 3, 0x0125, true, true);
+    let b3 = recovery_header(&mut store, b2, 4, 0x0135, true, true);
     assert_eq!(store.chain_state().best_header_id, b3);
     assert_eq!(store.get_header_id_at_height(3).unwrap(), Some(b2));
     assert_eq!(store.get_header_id_at_height(4).unwrap(), Some(b3));
@@ -449,10 +374,8 @@ fn clear_keeps_stronger_competing_fork_as_best_header() {
     store.invalidate_validation_branch(a2).unwrap();
 
     // Competing fork B reaches higher score than a4 ([0x01, 0x05]).
-    let b2 = [0xB2; 32];
-    let b3 = [0xB3; 32];
-    extend_with_score(&mut store, b2, a1, 3, vec![0x02, 0x03]);
-    extend_with_score(&mut store, b3, b2, 4, vec![0x02, 0x04]);
+    let b2 = recovery_header(&mut store, a1, 3, 0x0203, true, true);
+    let b3 = recovery_header(&mut store, b2, 4, 0x0204, true, true);
 
     let report = store.clear_invalid_branch(a2, false).unwrap();
     assert_eq!(report.cleared.len(), 3);
@@ -494,4 +417,171 @@ fn clear_is_refused_while_a_header_batch_is_active() {
     store.flush_header_batch().unwrap();
     store.clear_invalid_branch(a2, false).unwrap();
     assert_eq!(store.get_header_meta(&a2).unwrap().unwrap().pow_validity, 1);
+}
+
+#[test]
+fn legacy_bad_pow_in_descendant_blocks_entire_clear_across_restart() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("db");
+    let mut store = StateStore::open(&path).unwrap();
+    let [_, anchor, root, _, tip] = linear_chain(&mut store);
+    let bad = recovery_header(&mut store, tip, 6, 300, true, false);
+    store.invalidate_validation_branch(root).unwrap();
+    for dry in [true, false] {
+        let error = store
+            .clear_invalid_branch(root, dry)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("PoW failed") && error.contains(&hex::encode(bad)),
+            "{error}"
+        );
+    }
+    store.shutdown_cleanly().unwrap();
+    drop(store);
+    let reopened = StateStore::open(&path).unwrap();
+    assert_eq!(reopened.chain_state().best_header_id, anchor);
+    for id in [root, tip, bad] {
+        assert!(reopened.is_durably_invalid(&id).unwrap())
+    }
+}
+
+#[test]
+fn missing_parent_or_chain_metadata_refuses_without_clearing() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("db");
+    let mut store = StateStore::open(&path).unwrap();
+    let [_, anchor, _, _, _] = linear_chain(&mut store);
+    let parent = recovery_header(&mut store, anchor, 3, 300, false, true);
+    let root = recovery_header(&mut store, parent, 4, 301, false, true);
+    store.invalidate_validation_branch(root).unwrap();
+    let tx = store.db_arc().begin_write().unwrap();
+    let meta: redb::TableDefinition<&[u8], &[u8]> = redb::TableDefinition::new("header_meta");
+    tx.open_table(meta)
+        .unwrap()
+        .remove(parent.as_slice())
+        .unwrap();
+    tx.commit().unwrap();
+    let err = store
+        .clear_invalid_branch(root, false)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("missing parent metadata"), "{err}");
+    store.shutdown_cleanly().unwrap();
+    drop(store);
+    let mut store = StateStore::open(&path).unwrap();
+    assert!(store.is_durably_invalid(&root).unwrap());
+    let tx = store.db_arc().begin_write().unwrap();
+    let table: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("chain_state_meta");
+    tx.open_table(table).unwrap().remove("chain_state").unwrap();
+    tx.commit().unwrap();
+    let err = store
+        .clear_invalid_branch(root, false)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("missing committed"), "{err}");
+    assert!(store.is_durably_invalid(&root).unwrap());
+}
+
+#[test]
+fn shorter_heavier_branch_requires_retained_undo_and_window() {
+    use ergo_state::maintenance::preview_clear_invalid;
+    use redb::ReadableDatabase;
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("db");
+    let mut store = StateStore::open(&path).unwrap();
+    let [g, _, third, _, tip] = linear_chain(&mut store);
+    let digest = store.root_digest();
+    store
+        .apply_block_unchecked_for_test(3, &third, &digest, &[])
+        .unwrap();
+    let root = recovery_header(&mut store, g, 2, 400, false, true);
+    store.invalidate_validation_branch(root).unwrap();
+    let db = store.db_arc();
+    let error = preview_clear_invalid(&db.begin_read().unwrap(), root, None)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("--config"), "{error}");
+    store.set_rollback_window(1);
+    let err = store
+        .clear_invalid_branch(root, false)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("keep_versions") && err.contains("resync"),
+        "{err}"
+    );
+    store.set_rollback_window(2);
+    assert_eq!(
+        store
+            .clear_invalid_branch(root, true)
+            .unwrap()
+            .new_best_header
+            .height,
+        2
+    );
+    let state: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("state_meta");
+    for floor in [3u32, 2] {
+        let tx = db.begin_write().unwrap();
+        tx.open_table(state)
+            .unwrap()
+            .insert(
+                "minimal_full_block_height_v1",
+                floor.to_le_bytes().as_slice(),
+            )
+            .unwrap();
+        tx.commit().unwrap();
+        if floor == 3 {
+            let err = store
+                .clear_invalid_branch(root, false)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("minimal_full_block_height"), "{err}");
+        } else {
+            store.clear_invalid_branch(root, true).unwrap();
+        }
+    }
+    let tx = db.begin_write().unwrap();
+    let undo: redb::TableDefinition<&[u8], &[u8]> = redb::TableDefinition::new("undo_log");
+    tx.open_table(undo).unwrap().retain(|_, _| false).unwrap();
+    tx.commit().unwrap();
+    let err = store
+        .clear_invalid_branch(root, false)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("undo log") && err.contains("resync"), "{err}");
+    drop(db);
+    store.shutdown_cleanly().unwrap();
+    drop(store);
+    let reopened = StateStore::open(&path).unwrap();
+    assert!(reopened.is_durably_invalid(&root).unwrap());
+    assert_eq!(reopened.chain_state().best_header_id, tip);
+    assert_eq!(reopened.chain_state().best_full_block_id, third);
+}
+
+#[test]
+fn sparse_gap_below_root_prevents_clear() {
+    use ergo_state::chain::HeaderAvailability;
+    let dir = TempDir::new().unwrap();
+    let mut store = StateStore::open(&dir.path().join("db")).unwrap();
+    let [_, _, root, _, _] = linear_chain(&mut store);
+    store.invalidate_validation_branch(root).unwrap();
+    let mut cs = store.chain_state().to_persisted();
+    cs.header_availability = HeaderAvailability::PoPowSparse {
+        dense_from_height: 3,
+        proof_suffix_height: 4,
+    };
+    let tx = store.db_arc().begin_write().unwrap();
+    let table: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("chain_state_meta");
+    tx.open_table(table)
+        .unwrap()
+        .insert("chain_state", cs.serialize().as_slice())
+        .unwrap();
+    tx.commit().unwrap();
+    let err = store
+        .clear_invalid_branch(root, false)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("sparse") && err.contains("resync"), "{err}");
+    assert!(store.is_durably_invalid(&root).unwrap());
 }

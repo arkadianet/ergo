@@ -26,8 +26,9 @@ pub use crate::header_store::{BestHeaderEntry, ClearInvalidReport, ClearedHeader
 pub fn preview_clear_invalid(
     txn: &ReadTransaction,
     header_id: [u8; 32],
+    keep_versions: Option<u32>,
 ) -> Result<ClearInvalidReport, StateError> {
-    crate::header_store::preview_clear_invalid_in_read_txn(txn, header_id)
+    crate::header_store::preview_clear_invalid_in_read_txn(txn, header_id, keep_versions)
 }
 
 /// Clear durable full-block-validation marks (`pow_validity == 3` -> `1`) on
@@ -38,8 +39,9 @@ pub fn clear_invalid_in_database(
     db: &redb::Database,
     header_id: [u8; 32],
     dry_run: bool,
+    keep_versions: Option<u32>,
 ) -> Result<ClearInvalidReport, StateError> {
-    Ok(crate::header_store::clear_invalid_in_db(db, header_id, dry_run)?.report)
+    Ok(crate::header_store::clear_invalid_in_db(db, header_id, dry_run, keep_versions)?.report)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

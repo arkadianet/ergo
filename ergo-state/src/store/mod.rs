@@ -514,7 +514,7 @@ pub(crate) use height_index::{
 };
 use meta::StateMeta;
 pub use snapshot::{BaseDisposition, CommittedSnapshot, DryRunBase};
-use undo::undo_log_key;
+pub(crate) use undo::undo_log_key;
 pub use undo::UndoEntry;
 use votes::compute_epoch_votes_via_txn;
 pub use wallet_tx_bridge::block_txs_for_wallet_at_height;
@@ -2864,7 +2864,9 @@ impl StateStore {
         dry_run: bool,
     ) -> Result<crate::maintenance::ClearInvalidReport, StateError> {
         self.flush_persist_pipeline()?;
-        let outcome = self.headers.clear_invalid_branch(header_id, dry_run)?;
+        let outcome =
+            self.headers
+                .clear_invalid_branch(header_id, dry_run, self.rollback_window)?;
         if !dry_run {
             for id in &outcome.cleared_ids {
                 self.chain_state.session_invalids.remove(id);
