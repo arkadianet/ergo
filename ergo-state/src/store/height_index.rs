@@ -28,28 +28,34 @@ use super::StateError;
 /// Generic over the redb table type so both read-only and write
 /// paths can share the parsing logic — `ReadableTable` covers
 /// `redb::Table<'txn, ...>` AND `redb::ReadOnlyTable<...>`.
+/// Parse a raw `HEADERS_BY_HEIGHT` row payload (concatenated 32-byte header
+/// ids) into a `Vec<[u8; 32]>`.
+pub(crate) fn parse_height_index_bytes(
+    height: u32,
+    bytes: &[u8],
+) -> Result<Vec<[u8; 32]>, StateError> {
+    if !bytes.len().is_multiple_of(32) {
+        return Err(StateError::DbCorruption {
+            table: "headers_by_height",
+            key: hex::encode((height as u64).to_be_bytes()),
+            reason: format!("row has len {} (must be a multiple of 32)", bytes.len()),
+        });
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 32);
+    for chunk in bytes.as_chunks::<32>().0 {
+        let mut id = [0u8; 32];
+        id.copy_from_slice(chunk);
+        out.push(id);
+    }
+    Ok(out)
+}
+
 pub(crate) fn read_height_index_ids<T>(idx: &T, height: u32) -> Result<Vec<[u8; 32]>, StateError>
 where
     T: redb::ReadableTable<u64, &'static [u8]>,
 {
     match idx.get(height as u64)? {
-        Some(guard) => {
-            let bytes = guard.value();
-            if !bytes.len().is_multiple_of(32) {
-                return Err(StateError::DbCorruption {
-                    table: "headers_by_height",
-                    key: hex::encode((height as u64).to_be_bytes()),
-                    reason: format!("row has len {} (must be a multiple of 32)", bytes.len()),
-                });
-            }
-            let mut out = Vec::with_capacity(bytes.len() / 32);
-            for chunk in bytes.as_chunks::<32>().0 {
-                let mut id = [0u8; 32];
-                id.copy_from_slice(chunk);
-                out.push(id);
-            }
-            Ok(out)
-        }
+        Some(guard) => parse_height_index_bytes(height, guard.value()),
         None => Ok(Vec::new()),
     }
 }

@@ -79,6 +79,18 @@ pub enum Command {
         #[arg(long, default_value = "on")]
         script_sharing: String,
     },
+    /// Clear durable full-block-validation marks (pow_validity=3 -> 1) on a
+    /// header and its marked descendants in a stopped node, recomputing the
+    /// best-header pointer without touching UTXO state or applied blocks.
+    ClearInvalid {
+        data_dir: PathBuf,
+        /// Hex-encoded 32-byte header ID to clear.
+        #[arg(long)]
+        header: String,
+        /// List what would change without writing to the database.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Discover tracked wallet holdings from current UTXOs; no historical blocks required.
     WalletScanUtxo {
         data_dir: PathBuf,

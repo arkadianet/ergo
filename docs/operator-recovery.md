@@ -123,6 +123,40 @@ together; do not manually merge job journals. Existing quarantine files are pres
 filename suffix. Restore refuses conflicting quarantined job IDs rather than
 replacing them.
 
+## Clearing durable block-validation marks
+
+```sh
+ergo-node clear-invalid /srv/ergo --header <hex-id> [--dry-run]
+```
+
+When an older binary rejects a block during full-block validation, it durably
+marks that header and every stored descendant header as failed full-block
+validation (`pow_validity = 3`) and moves the best-header pointer below it.
+After upgrading to a binary that fixes the validation failure, the node still
+refuses headers built on a durably invalid parent and stays below that block.
+`clear-invalid` lifts those durable block-validation marks so the node
+evaluates the cleared blocks again on its next start.
+
+- Stop the node cleanly and take a backup (`ergo-node backup`) before running
+  this command. It opens `state.redb` exclusively and refuses to run while the
+  node holds the store.
+- Run with `--dry-run` first to inspect the headers that would be cleared and
+  the recomputed best header without writing anything.
+- The command clears `pow_validity` from `3` to `1` on the named header and
+  every stored descendant marked `3`, and recomputes the best-header pointer
+  and header-chain indexes in the same write transaction. It never touches the
+  full-block tip, UTXO state, or applied blocks.
+- Unknown header IDs, headers whose parent is still invalid, and headers marked
+  PoW-invalid (`pow_validity = 2`) are refused with a non-zero exit status and
+  no writes. Descendants marked `2` stay marked `2` (and are listed under
+  `skipped_pow_invalid`), and their own descendants stay marked.
+- Running the command again on a header that is already valid is a no-op that
+  reports nothing to clear and writes nothing.
+- Clearing a mark does not force the node to accept the block. On next start,
+  the node downloads any missing sections and re-validates the cleared blocks
+  with the binary you run, so it marks them invalid again if they still fail
+  validation.
+
 ## Wallet discovery without historical blocks
 
 Seed restore in `ergo-walletd` is available against a pruned node and marks the

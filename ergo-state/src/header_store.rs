@@ -15,18 +15,19 @@
 //! best-header pointers; this component only persists the rows and the
 //! derived indexes.
 
-use redb::ReadableDatabase;
+use num_bigint::BigUint;
+use redb::{Database, ReadTransaction, ReadableDatabase, ReadableTable};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use redb::{Database, ReadableTable};
-
-use crate::chain::{ChainStateMeta, HeaderMeta};
+use crate::chain::{ChainState, ChainStateMeta, HeaderAvailability, HeaderMeta};
 use crate::store::{
-    append_orphan_to_height_index, read_height_index_ids, rewrite_best_chain_into_index,
-    rewrite_height_index_for_new_best, StateError, BLOCK_SECTIONS, CHAIN_STATE_META, HEADERS,
-    HEADERS_BY_HEIGHT, HEADER_CHAIN_INDEX, HEADER_META, MINIMAL_FULL_BLOCK_HEIGHT_KEY,
-    MODIFIER_TYPE_INDEX, SECTION_HEIGHT_INDEX, STATE_META,
+    append_orphan_to_height_index, parse_height_index_bytes, promote_to_height_index_slot_0,
+    read_height_index_ids, rewrite_best_chain_into_index, rewrite_height_index_for_new_best,
+    StateError, BLOCK_SECTIONS, CHAIN_STATE_META, HEADERS, HEADERS_BY_HEIGHT, HEADER_CHAIN_INDEX,
+    HEADER_META, MINIMAL_FULL_BLOCK_HEIGHT_KEY, MODIFIER_TYPE_INDEX, SECTION_HEIGHT_INDEX,
+    STATE_META,
 };
 
 /// Header writers own only the header fields. The foreground full-block
@@ -491,6 +492,18 @@ impl HeaderSectionTables {
         }
     }
 
+    /// Clear durable full-block-validation invalidity (`pow_validity == 3` ->
+    /// `1`) on `header_id` and every stored descendant marked `3`, recomputing
+    /// `best_header` upward in the same write transaction without touching the
+    /// full-block tip.
+    pub(crate) fn clear_invalid_branch(
+        &self,
+        header_id: [u8; 32],
+        dry_run: bool,
+    ) -> Result<ClearInvalidOutcome, StateError> {
+        clear_invalid_in_db(&self.db, header_id, dry_run)
+    }
+
     /// Look up the header_id on the best-header chain at a given height.
     pub(crate) fn get_header_id_at_height(
         &self,
@@ -949,6 +962,534 @@ fn insert_block_section_in_txn(
         idx.insert(modifier_id.as_slice(), section_type)?;
     }
     Ok(())
+}
+
+/// One header entry in a [`ClearInvalidReport`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClearedHeaderEntry {
+    pub id: String,
+    pub height: u32,
+}
+
+/// Best-header pointer summary before or after clearing invalid marks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BestHeaderEntry {
+    pub id: String,
+    pub height: u32,
+    /// Cumulative difficulty score formatted as a decimal string.
+    pub score: String,
+}
+
+/// JSON report produced by clearing durable full-block-validation marks
+/// (`pow_validity == 3` -> `1`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClearInvalidReport {
+    pub header_id: String,
+    pub dry_run: bool,
+    pub cleared: Vec<ClearedHeaderEntry>,
+    pub skipped_pow_invalid: Vec<ClearedHeaderEntry>,
+    pub old_best_header: BestHeaderEntry,
+    pub new_best_header: BestHeaderEntry,
+}
+
+struct ClearInvalidPlan {
+    cs_before: ChainStateMeta,
+    cleared: Vec<([u8; 32], u32)>,
+    skipped_pow_invalid: Vec<([u8; 32], u32)>,
+    new_best: ([u8; 32], u32, Vec<u8>),
+}
+
+impl ClearInvalidPlan {
+    fn into_report(self, header_id: [u8; 32], dry_run: bool) -> ClearInvalidReport {
+        let old_best_header = BestHeaderEntry {
+            id: hex::encode(self.cs_before.best_header_id),
+            height: self.cs_before.best_header_height,
+            score: BigUint::from_bytes_be(&self.cs_before.best_header_score).to_string(),
+        };
+        let new_best_header = BestHeaderEntry {
+            id: hex::encode(self.new_best.0),
+            height: self.new_best.1,
+            score: BigUint::from_bytes_be(&self.new_best.2).to_string(),
+        };
+        ClearInvalidReport {
+            header_id: hex::encode(header_id),
+            dry_run,
+            cleared: self
+                .cleared
+                .into_iter()
+                .map(|(id, height)| ClearedHeaderEntry {
+                    id: hex::encode(id),
+                    height,
+                })
+                .collect(),
+            skipped_pow_invalid: self
+                .skipped_pow_invalid
+                .into_iter()
+                .map(|(id, height)| ClearedHeaderEntry {
+                    id: hex::encode(id),
+                    height,
+                })
+                .collect(),
+            old_best_header,
+            new_best_header,
+        }
+    }
+}
+
+fn get_meta_from_table<T>(table: &T, id: &[u8; 32]) -> Result<Option<HeaderMeta>, StateError>
+where
+    T: ReadableTable<&'static [u8], &'static [u8]>,
+{
+    match table.get(id.as_slice())? {
+        Some(guard) => HeaderMeta::deserialize(guard.value())
+            .map(Some)
+            .map_err(|e| StateError::DbCorruption {
+                table: "header_meta",
+                key: hex::encode(id),
+                reason: e.to_string(),
+            }),
+        None => Ok(None),
+    }
+}
+
+/// Upward mirror of `loop_best_header_down`: pick the highest-score valid
+/// header after `cleared_set` transitions from `pow_validity = 3` to `1`.
+///
+/// Considers:
+/// 1. The current `best_header` in `cs_before`,
+/// 2. Every header in `cleared` (regardless of height, covering shorter
+///    higher-work branches), and
+/// 3. Any header in `HEADERS_BY_HEIGHT` above `cs_before.best_header_height`
+///    whose effective validity is `1` and whose ancestry chains back to valid
+///    headers without crossing any invalid (`2` or `3`) header.
+fn select_best_header_up<M, H>(
+    meta_table: &M,
+    height_idx: Option<&H>,
+    cs_before: &ChainStateMeta,
+    cleared_set: &HashSet<[u8; 32]>,
+    cleared: &[([u8; 32], u32, Vec<u8>)],
+) -> Result<([u8; 32], u32, Vec<u8>), StateError>
+where
+    M: ReadableTable<&'static [u8], &'static [u8]>,
+    H: ReadableTable<u64, &'static [u8]>,
+{
+    let mut best_id = cs_before.best_header_id;
+    let mut best_height = cs_before.best_header_height;
+    let mut best_score_bytes = if cs_before.best_header_score.is_empty() {
+        vec![0]
+    } else {
+        cs_before.best_header_score.clone()
+    };
+    let mut best_score = BigUint::from_bytes_be(&best_score_bytes);
+
+    for (id, height, score_bytes) in cleared {
+        let score = BigUint::from_bytes_be(score_bytes);
+        if score > best_score || (best_height == 0 && best_id == [0u8; 32]) {
+            best_id = *id;
+            best_height = *height;
+            best_score = score;
+            best_score_bytes = if score_bytes.is_empty() {
+                vec![0]
+            } else {
+                score_bytes.clone()
+            };
+        }
+    }
+
+    let base_height = cs_before.best_header_height;
+    if let Some(h_idx) = height_idx {
+        let mut prev_height: Option<u32> = None;
+        let mut valid_prev: HashSet<[u8; 32]> = HashSet::new();
+        for entry in h_idx.range((u64::from(base_height) + 1)..)? {
+            let (k, v) = entry?;
+            let h = u32::try_from(k.value()).map_err(|_| StateError::DbCorruption {
+                table: "headers_by_height",
+                key: hex::encode(k.value().to_be_bytes()),
+                reason: format!("height key {} overflows u32", k.value()),
+            })?;
+            let ids = parse_height_index_bytes(h, v.value())?;
+            let mut valid_cur: HashSet<[u8; 32]> = HashSet::new();
+            for id in ids {
+                let Some(meta) = get_meta_from_table(meta_table, &id)? else {
+                    continue;
+                };
+                let is_cleared = cleared_set.contains(&id);
+                if !is_cleared && meta.pow_validity != 1 {
+                    continue;
+                }
+                let parent_ok = if is_cleared || (meta.parent_id == [0u8; 32] && h == 1) {
+                    true
+                } else if h == base_height + 1 {
+                    cleared_set.contains(&meta.parent_id)
+                        || get_meta_from_table(meta_table, &meta.parent_id)?
+                            .is_some_and(|p| p.pow_validity == 1)
+                } else {
+                    prev_height == Some(h - 1) && valid_prev.contains(&meta.parent_id)
+                };
+                if !parent_ok {
+                    continue;
+                }
+                valid_cur.insert(id);
+                let score = BigUint::from_bytes_be(&meta.cumulative_score);
+                if score > best_score || (best_height == 0 && best_id == [0u8; 32]) {
+                    best_id = id;
+                    best_height = h;
+                    best_score = score;
+                    best_score_bytes = if meta.cumulative_score.is_empty() {
+                        vec![0]
+                    } else {
+                        meta.cumulative_score
+                    };
+                }
+            }
+            prev_height = Some(h);
+            valid_prev = valid_cur;
+        }
+    }
+
+    Ok((best_id, best_height, best_score_bytes))
+}
+
+/// Plan a clear-invalid operation over a single read transaction without
+/// writing anything.
+fn plan_clear_invalid_in_read_txn(
+    read_txn: &ReadTransaction,
+    header_id: [u8; 32],
+) -> Result<ClearInvalidPlan, StateError> {
+    let meta_table = match read_txn.open_table(HEADER_META) {
+        Ok(t) => t,
+        Err(redb::TableError::TableDoesNotExist(_)) => {
+            return Err(StateError::ClearInvalidRefused {
+                reason: format!("header {} is not stored", hex::encode(header_id)),
+            });
+        }
+        Err(e) => return Err(e.into()),
+    };
+
+    let start_meta = get_meta_from_table(&meta_table, &header_id)?.ok_or_else(|| {
+        StateError::ClearInvalidRefused {
+            reason: format!("header {} is not stored", hex::encode(header_id)),
+        }
+    })?;
+
+    let cs_before = match read_txn.open_table(CHAIN_STATE_META) {
+        Ok(table) => match table.get("chain_state")? {
+            Some(guard) => ChainStateMeta::deserialize(guard.value()).map_err(|e| {
+                StateError::DbCorruption {
+                    table: "chain_state_meta",
+                    key: "chain_state".into(),
+                    reason: e.to_string(),
+                }
+            })?,
+            None => ChainState::empty().to_persisted(),
+        },
+        Err(redb::TableError::TableDoesNotExist(_)) => ChainState::empty().to_persisted(),
+        Err(e) => return Err(e.into()),
+    };
+
+    match start_meta.pow_validity {
+        1 => {
+            // Already valid — idempotent no-op, nothing to clear and nothing written.
+            let best = (
+                cs_before.best_header_id,
+                cs_before.best_header_height,
+                cs_before.best_header_score.clone(),
+            );
+            return Ok(ClearInvalidPlan {
+                cs_before,
+                cleared: Vec::new(),
+                skipped_pow_invalid: Vec::new(),
+                new_best: best,
+            });
+        }
+        2 => {
+            return Err(StateError::ClearInvalidRefused {
+                reason: format!(
+                    "header {} at height {} is marked PoW-invalid (pow_validity=2) and cannot be cleared",
+                    hex::encode(header_id),
+                    start_meta.height,
+                ),
+            });
+        }
+        3 => {}
+        other => {
+            return Err(StateError::ClearInvalidRefused {
+                reason: format!(
+                    "header {} at height {} is not marked full-block invalid (pow_validity={other})",
+                    hex::encode(header_id),
+                    start_meta.height,
+                ),
+            });
+        }
+    }
+
+    if start_meta.parent_id != [0u8; 32] {
+        if let Some(parent_meta) = get_meta_from_table(&meta_table, &start_meta.parent_id)? {
+            if parent_meta.pow_validity != 1 {
+                return Err(StateError::ClearInvalidRefused {
+                    reason: format!(
+                        "parent header {} at height {} of {} is still invalid (pow_validity={}); \
+                         clear the invalid ancestor instead",
+                        hex::encode(start_meta.parent_id),
+                        parent_meta.height,
+                        hex::encode(header_id),
+                        parent_meta.pow_validity,
+                    ),
+                });
+            }
+        }
+    }
+
+    let height_idx = match read_txn.open_table(HEADERS_BY_HEIGHT) {
+        Ok(t) => Some(t),
+        Err(redb::TableError::TableDoesNotExist(_)) => None,
+        Err(e) => return Err(e.into()),
+    };
+
+    // Walk forward from `header_id` height by height. Clear descendants marked
+    // 3; skip descendants marked 2 (and stop descending into their subtrees so
+    // their own descendants remain marked).
+    let mut cleared_set: HashSet<[u8; 32]> = HashSet::from([header_id]);
+    let mut cleared_with_scores: Vec<([u8; 32], u32, Vec<u8>)> = vec![(
+        header_id,
+        start_meta.height,
+        start_meta.cumulative_score.clone(),
+    )];
+    let mut skipped_set: HashSet<[u8; 32]> = HashSet::new();
+    let mut skipped_pow_invalid: Vec<([u8; 32], u32)> = Vec::new();
+
+    if let Some(ref h_idx) = height_idx {
+        let mut h = start_meta.height.checked_add(1);
+        while let Some(height) = h {
+            let mut added_any = false;
+            for id in read_height_index_ids(h_idx, height)? {
+                if cleared_set.contains(&id) || skipped_set.contains(&id) {
+                    continue;
+                }
+                let Some(meta) = get_meta_from_table(&meta_table, &id)? else {
+                    continue;
+                };
+                if !cleared_set.contains(&meta.parent_id) {
+                    continue;
+                }
+                match meta.pow_validity {
+                    3 => {
+                        cleared_set.insert(id);
+                        cleared_with_scores.push((id, meta.height, meta.cumulative_score));
+                        added_any = true;
+                    }
+                    2 => {
+                        skipped_set.insert(id);
+                        skipped_pow_invalid.push((id, meta.height));
+                    }
+                    _ => {}
+                }
+            }
+            if !added_any {
+                break;
+            }
+            h = height.checked_add(1);
+        }
+    }
+
+    let new_best = select_best_header_up(
+        &meta_table,
+        height_idx.as_ref(),
+        &cs_before,
+        &cleared_set,
+        &cleared_with_scores,
+    )?;
+
+    let cleared = cleared_with_scores
+        .into_iter()
+        .map(|(id, height, _)| (id, height))
+        .collect();
+
+    Ok(ClearInvalidPlan {
+        cs_before,
+        cleared,
+        skipped_pow_invalid,
+        new_best,
+    })
+}
+
+/// Update `HEADER_CHAIN_INDEX` and `HEADERS_BY_HEIGHT` to point to the new
+/// best-header tip after clearing an invalidated branch.
+///
+/// Unlike `rewrite_best_chain_into_index` alone, callers first prune any stale
+/// `HEADER_CHAIN_INDEX` rows above `old_best_height` (left behind by
+/// `invalidate_validation_branch`) and promote every walked height in
+/// `HEADERS_BY_HEIGHT` so an intervening fork cannot trap the backward walk on
+/// a stale row above `old_best_height`.
+fn repoint_best_header_indexes<'txn>(
+    idx: &mut redb::Table<'txn, u64, &'static [u8]>,
+    height_idx: &mut redb::Table<'txn, u64, &'static [u8]>,
+    meta: &redb::Table<'txn, &'static [u8], &'static [u8]>,
+    new_best_id: [u8; 32],
+    new_best_height: u32,
+    old_best_height: u32,
+    dense_floor: u32,
+) -> Result<(), StateError> {
+    let mut walked: Vec<(u32, [u8; 32])> = Vec::new();
+    let mut cur_id = new_best_id;
+    let mut cur_height = new_best_height;
+    let fork_point: u32;
+
+    loop {
+        let current_meta =
+            get_meta_from_table(meta, &cur_id)?.ok_or_else(|| StateError::DbCorruption {
+                table: "header_meta",
+                key: hex::encode(cur_id),
+                reason: "repoint_best_header_indexes: row missing during walk".into(),
+            })?;
+        if current_meta.height != cur_height {
+            return Err(StateError::DbCorruption {
+                table: "header_meta",
+                key: hex::encode(cur_id),
+                reason: format!(
+                    "repoint_best_header_indexes: height mismatch (expected {cur_height}, \
+                     HEADER_META says {})",
+                    current_meta.height,
+                ),
+            });
+        }
+
+        let existing_matches = idx
+            .get(u64::from(cur_height))?
+            .is_some_and(|g| g.value() == cur_id.as_slice());
+        if existing_matches {
+            fork_point = cur_height;
+            break;
+        }
+
+        walked.push((cur_height, cur_id));
+        if cur_height <= dense_floor {
+            fork_point = dense_floor.saturating_sub(1);
+            break;
+        }
+
+        cur_id = current_meta.parent_id;
+        cur_height -= 1;
+    }
+
+    let upper = old_best_height.max(new_best_height);
+    for h in (fork_point + 1)..=upper {
+        idx.remove(u64::from(h))?;
+    }
+    for &(h, id) in walked.iter().rev() {
+        idx.insert(u64::from(h), id.as_slice())?;
+        promote_to_height_index_slot_0(height_idx, h, &id)?;
+    }
+    Ok(())
+}
+
+/// Preview clearing durable full-block-validation marks over a read-only
+/// transaction. Writes nothing.
+pub(crate) fn preview_clear_invalid_in_read_txn(
+    read_txn: &ReadTransaction,
+    header_id: [u8; 32],
+) -> Result<ClearInvalidReport, StateError> {
+    let plan = plan_clear_invalid_in_read_txn(read_txn, header_id)?;
+    Ok(plan.into_report(header_id, true))
+}
+
+/// Internal outcome of [`clear_invalid_in_db`] so `StateStore` can mirror a
+/// committed `best_header` update and drop cleared ids from `session_invalids`.
+pub(crate) struct ClearInvalidOutcome {
+    pub(crate) report: ClearInvalidReport,
+    pub(crate) committed_chain_state: Option<ChainStateMeta>,
+    pub(crate) cleared_ids: Vec<[u8; 32]>,
+}
+
+/// Clear durable full-block-validation marks (`pow_validity == 3` -> `1`) on
+/// `header_id` and its `3`-marked descendants, recomputing `best_header` in
+/// the same redb write transaction. Never touches `best_full_block_*`, UTXO
+/// state, or applied blocks.
+pub(crate) fn clear_invalid_in_db(
+    db: &Database,
+    header_id: [u8; 32],
+    dry_run: bool,
+) -> Result<ClearInvalidOutcome, StateError> {
+    let plan = {
+        let read_txn = db.begin_read()?;
+        plan_clear_invalid_in_read_txn(&read_txn, header_id)?
+    };
+
+    if dry_run || plan.cleared.is_empty() {
+        return Ok(ClearInvalidOutcome {
+            report: plan.into_report(header_id, dry_run),
+            committed_chain_state: None,
+            cleared_ids: Vec::new(),
+        });
+    }
+
+    let cleared_ids: Vec<[u8; 32]> = plan.cleared.iter().map(|&(id, _)| id).collect();
+    let (new_best_id, new_best_height, ref new_best_score) = plan.new_best;
+    let best_changed = new_best_id != plan.cs_before.best_header_id
+        || new_best_height != plan.cs_before.best_header_height
+        || *new_best_score != plan.cs_before.best_header_score;
+
+    let mut committed_cs = None;
+    let write_txn = crate::begin_write_qr(db)?;
+    {
+        let mut meta_table = write_txn.open_table(HEADER_META)?;
+        for &(id, _) in &plan.cleared {
+            let mut meta =
+                get_meta_from_table(&meta_table, &id)?.ok_or_else(|| StateError::DbCorruption {
+                    table: "header_meta",
+                    key: hex::encode(id),
+                    reason: "clear_invalid_branch: header disappeared inside transaction".into(),
+                })?;
+            meta.pow_validity = 1;
+            meta_table.insert(id.as_slice(), meta.serialize().as_slice())?;
+        }
+
+        if best_changed {
+            let mut cs_after = plan.cs_before.clone();
+            cs_after.best_header_id = new_best_id;
+            cs_after.best_header_height = new_best_height;
+            cs_after.best_header_score = new_best_score.clone();
+
+            let mut cs_table = write_txn.open_table(CHAIN_STATE_META)?;
+            persist_header_chain_state(&mut cs_table, &cs_after)?;
+
+            if new_best_height > 0 {
+                let mut idx_table = write_txn.open_table(HEADER_CHAIN_INDEX)?;
+                let mut height_idx = write_txn.open_table(HEADERS_BY_HEIGHT)?;
+                let stale_heights: Vec<u64> = idx_table
+                    .range((u64::from(plan.cs_before.best_header_height) + 1)..)?
+                    .map(|entry| entry.map(|(k, _)| k.value()))
+                    .collect::<Result<_, _>>()?;
+                for h in stale_heights {
+                    idx_table.remove(h)?;
+                }
+
+                let dense_floor = match plan.cs_before.header_availability {
+                    HeaderAvailability::Dense => 1,
+                    HeaderAvailability::PoPowSparse {
+                        dense_from_height, ..
+                    } => dense_from_height.max(1),
+                };
+                repoint_best_header_indexes(
+                    &mut idx_table,
+                    &mut height_idx,
+                    &meta_table,
+                    new_best_id,
+                    new_best_height,
+                    plan.cs_before.best_header_height,
+                    dense_floor,
+                )?;
+            }
+            committed_cs = Some(cs_after);
+        }
+    }
+    write_txn.commit()?;
+
+    Ok(ClearInvalidOutcome {
+        report: plan.into_report(header_id, false),
+        committed_chain_state: committed_cs,
+        cleared_ids,
+    })
 }
 
 #[cfg(test)]

@@ -10,6 +10,7 @@ mod branch_invalidation;
 mod cached_disk_arena;
 mod chain_storage_reorg;
 mod chain_validate_1_1000;
+mod clear_invalid;
 mod committed_snapshot_parity;
 mod cost_parity_oracle_voted_params;
 mod data_dir_state_type_sentinel;
