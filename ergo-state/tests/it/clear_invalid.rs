@@ -297,6 +297,27 @@ fn clear_refuses_unknown_header() {
 }
 
 #[test]
+fn invalidation_keeps_an_earlier_pow_invalid_mark_and_the_clear_leaves_it() {
+    let dir = TempDir::new().unwrap();
+    let mut store = StateStore::open(&dir.path().join("db")).unwrap();
+    let [_g, _a1, a2, _a3, _a4] = linear_chain(&mut store);
+    let b3 = [0xB3; 32];
+    let b4 = [0xB4; 32];
+    extend_orphan_with_score(&mut store, b3, a2, 4, vec![0x02, 0x04]);
+    extend_orphan_with_score(&mut store, b4, b3, 5, vec![0x02, 0x05]);
+
+    // PoW mark first, then the validation invalidation of its ancestor.
+    store.mark_pow_invalid(&b3).unwrap();
+    store.invalidate_validation_branch(a2).unwrap();
+    assert_eq!(store.get_header_meta(&b3).unwrap().unwrap().pow_validity, 2);
+
+    store.clear_invalid_branch(a2, false).unwrap();
+    assert_eq!(store.get_header_meta(&b3).unwrap().unwrap().pow_validity, 2);
+    assert_eq!(store.get_header_meta(&b4).unwrap().unwrap().pow_validity, 3);
+    assert_ne!(store.chain_state().best_header_id, b4);
+}
+
+#[test]
 fn clear_skips_pow_invalid_descendant_and_its_descendants() {
     let dir = TempDir::new().unwrap();
     let mut store = StateStore::open(&dir.path().join("db")).unwrap();

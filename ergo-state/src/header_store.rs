@@ -452,6 +452,11 @@ impl HeaderSectionTables {
                     None => None,
                 };
                 if let Some(mut meta) = existing {
+                    // A PoW-invalid mark (2) is stronger: keep it, so lifting
+                    // the validation marks later cannot make it valid.
+                    if meta.pow_validity == 2 {
+                        continue;
+                    }
                     meta.pow_validity = 3;
                     meta_table.insert(id.as_slice(), meta.serialize().as_slice())?;
                 }
@@ -1431,6 +1436,23 @@ pub(crate) fn clear_invalid_in_db(
         });
     }
 
+    // Plan again from a snapshot taken while holding the write transaction:
+    // redb admits one writer at a time, so no other commit can land between
+    // this plan and the write below.
+    let write_txn = crate::begin_write_qr(db)?;
+    let plan = {
+        let read_txn = db.begin_read()?;
+        plan_clear_invalid_in_read_txn(&read_txn, header_id)?
+    };
+    if plan.cleared.is_empty() {
+        write_txn.abort()?;
+        return Ok(ClearInvalidOutcome {
+            report: plan.into_report(header_id, false),
+            committed_chain_state: None,
+            cleared_ids: Vec::new(),
+        });
+    }
+
     let cleared_ids: Vec<[u8; 32]> = plan.cleared.iter().map(|&(id, _)| id).collect();
     let (new_best_id, new_best_height, ref new_best_score) = plan.new_best;
     let best_changed = new_best_id != plan.cs_before.best_header_id
@@ -1438,7 +1460,6 @@ pub(crate) fn clear_invalid_in_db(
         || *new_best_score != plan.cs_before.best_header_score;
 
     let mut committed_cs = None;
-    let write_txn = crate::begin_write_qr(db)?;
     {
         let mut meta_table = write_txn.open_table(HEADER_META)?;
         for &(id, _) in &plan.cleared {
