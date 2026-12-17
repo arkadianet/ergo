@@ -18,7 +18,7 @@ infrastructure.
 
 ## [0.17.0] - 2026-12-17
 
-This release removes a depth limit on sigma propositions that scripts build while they run, which made the node reject valid blocks; adds `ergo-node repair` and `ergo-node clear-invalid` for a node that an earlier version left stopped below a block it wrongly rejected; and fixes script reader differences the nightly fuzz run found. Upgrade note: a node that an earlier version stopped below a valid block stays there after the upgrade, because the rejection is stored. Stop the node and run `ergo-node repair <data_dir>`; if it reports a held-back branch, run it again with `--apply` and start the node.
+This release removes a depth limit on sigma propositions that scripts build while they run, which made the node reject valid blocks; adds `ergo-node repair` and `ergo-node clear-invalid` for a node that an earlier version left stopped below a block it wrongly rejected; and fixes script reader differences the nightly fuzz run found. Upgrade note: a node that an earlier version stopped below a valid block stays there after the upgrade, because the rejection is stored. Stop the node and run `ergo-node repair <data_dir>`, then follow its report: resolve any refusal it lists, run it again with `--apply` (adding `--header <id>` when the report asks you to choose between branches), and start the node.
 
 ### Added
 
