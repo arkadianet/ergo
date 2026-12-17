@@ -16,6 +16,10 @@ infrastructure.
 
 ## [Unreleased]
 
+### Added
+
+- **`ergo-node clear-invalid <data_dir> --header <hex id> [--dry-run]`.** Offline maintenance command that clears durable full-block-validation marks (`pow_validity = 3` -> `1`) left by an older binary on a named header and its marked descendants, and recomputes the best-header pointer and header-chain indexes in the same write transaction without touching the full-block tip, UTXO state, or applied blocks. Refuses unknown headers, invalid parents, and PoW-invalid headers (`pow_validity = 2`), leaves PoW-invalid descendants and their subtrees marked, prints a JSON report, and is idempotent on repeated runs.
+
 ### Fixed
 
 - **A script may build a proposition of any depth while it runs; relay, block assembly and signing decline one deeper than 110.** A `Fold` over a long collection can build a `CAND` or `COR` chain as deep as the collection, whether the script returns the chain or drops it. The depth bound of 110 applies to propositions the reader parses; one built during evaluation is limited only by the script's cost. Since 0.14.0 (#718) the node failed the input once such a chain grew deeper than 110, so a block containing such a transaction failed validation here. Block validation now accepts it. The node still declines such a transaction as local policy: the mempool rejects it with reason `script_policy` without penalising the peer that sent it, block assembly leaves it out, and signing fails with the depth error, since a reduced transaction carries each proposition in the reader's format. No such transaction is in the mainnet chain to date.

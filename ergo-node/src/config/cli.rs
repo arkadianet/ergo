@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
-/// Offline operator commands. These never start the node or load its config.
+/// Offline operator commands. These never start the node.
 #[derive(Subcommand, Debug, Clone)]
 pub enum Command {
     /// Create a new validated configuration and protected API credential.
@@ -78,6 +78,21 @@ pub enum Command {
         /// the shared one, failing on any difference.
         #[arg(long, default_value = "on")]
         script_sharing: String,
+    },
+    /// Clear durable full-block-validation marks (pow_validity=3 -> 1) on a
+    /// header and its marked descendants in a stopped node, recomputing the
+    /// best-header pointer without touching UTXO state or applied blocks.
+    ClearInvalid {
+        /// Node TOML containing the rollback window for UTXO reorgs.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        data_dir: PathBuf,
+        /// Hex-encoded 32-byte header ID to clear.
+        #[arg(long)]
+        header: String,
+        /// List what would change without writing to the database.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Discover tracked wallet holdings from current UTXOs; no historical blocks required.
     WalletScanUtxo {

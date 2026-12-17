@@ -103,6 +103,82 @@ pub mod test_helpers {
     use std::sync::{Arc, Mutex};
     use tracing_subscriber::fmt::MakeWriter;
 
+    /// Store a serialized low-difficulty header with a selectable fork score.
+    pub fn recovery_header(
+        store: &mut StateStore,
+        parent: [u8; 32],
+        height: u32,
+        score: u16,
+        best: bool,
+        valid_pow: bool,
+    ) -> [u8; 32] {
+        let digest = store.root_digest();
+        recovery_header_with_root(store, digest, parent, height, score, best, valid_pow)
+    }
+
+    pub fn recovery_header_with_root(
+        store: &mut impl crate::HeaderSectionStore,
+        state_root: ADDigest,
+        parent: [u8; 32],
+        height: u32,
+        score: u16,
+        best: bool,
+        valid_pow: bool,
+    ) -> [u8; 32] {
+        use ergo_primitives::digest::{Digest32, ModifierId};
+        use ergo_ser::header::{serialize_header, Header};
+        let header = Header {
+            version: 2,
+            parent_id: ModifierId::from_bytes(parent),
+            ad_proofs_root: Digest32::from_bytes([0; 32]),
+            transactions_root: Digest32::from_bytes([0; 32]),
+            state_root,
+            timestamp: 1_700_000_000 + u64::from(height),
+            extension_root: Digest32::from_bytes([0; 32]),
+            n_bits: if valid_pow { 0x01010000 } else { 0x1d00ffff },
+            height,
+            votes: [0; 3],
+            unparsed_bytes: Vec::new(),
+            solution: ergo_ser::autolykos::AutolykosSolution::V2 {
+                pk: ergo_primitives::group_element::GroupElement::from([2; 33]),
+                nonce: u64::from(score).to_be_bytes(),
+            },
+        };
+        let (bytes, id) = serialize_header(&header).unwrap();
+        let meta = crate::chain::HeaderMeta {
+            parent_id: parent,
+            height,
+            cumulative_score: score.to_be_bytes().to_vec(),
+            pow_validity: 1,
+            timestamp: header.timestamp,
+        };
+        store
+            .store_validated_header(
+                id.as_bytes(),
+                &bytes,
+                &meta,
+                best.then_some((height, meta.cumulative_score.clone())),
+            )
+            .unwrap();
+        *id.as_bytes()
+    }
+
+    pub fn recovery_chain(store: &mut StateStore) -> [[u8; 32]; 5] {
+        store.initialize_genesis(&[]).unwrap();
+        let mut parent = [0; 32];
+        let ids = std::array::from_fn(|i| {
+            parent = recovery_header(store, parent, i as u32 + 1, 257 + i as u16, true, true);
+            parent
+        });
+        let root = store.root_digest();
+        for (i, id) in ids.iter().take(2).enumerate() {
+            store
+                .apply_block_unchecked_for_test(i as u32 + 1, id, &root, &[])
+                .unwrap();
+        }
+        ids
+    }
+
     #[derive(Clone, Default)]
     pub struct SharedBuf(Arc<Mutex<Vec<u8>>>);
 

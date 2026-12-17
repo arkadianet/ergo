@@ -509,12 +509,12 @@ pub use ergo_wallet_service::wallet::{
 };
 pub use error::{PopowByIdLookup, PopowMissingAt, StateError, VotedParamsWriteError};
 pub(crate) use height_index::{
-    append_orphan_to_height_index, promote_to_height_index_slot_0, read_height_index_ids,
-    rewrite_best_chain_into_index, rewrite_height_index_for_new_best,
+    append_orphan_to_height_index, parse_height_index_bytes, promote_to_height_index_slot_0,
+    read_height_index_ids, rewrite_best_chain_into_index, rewrite_height_index_for_new_best,
 };
 use meta::StateMeta;
 pub use snapshot::{BaseDisposition, CommittedSnapshot, DryRunBase};
-use undo::undo_log_key;
+pub(crate) use undo::undo_log_key;
 pub use undo::UndoEntry;
 use votes::compute_epoch_votes_via_txn;
 pub use wallet_tx_bridge::block_txs_for_wallet_at_height;
@@ -2844,6 +2844,40 @@ impl StateStore {
         self.chain_state.best_header_height = cs_after.best_header_height;
         self.chain_state.best_header_score = cs_after.best_header_score;
         Ok(invalidated)
+    }
+
+    /// Clear durable full-block-validation invalidity (`pow_validity == 3` ->
+    /// `1`) on `header_id` and every stored descendant marked `3`, then
+    /// recompute `best_header` upward in the same write transaction without
+    /// touching the full-block tip or UTXO state.
+    ///
+    /// When `dry_run` is `true`, plans the operation over a read transaction
+    /// and writes nothing. When `header_id` is already valid
+    /// (`pow_validity == 1`), returns an empty no-op report and writes nothing.
+    /// Refuses unknown headers, PoW-invalid headers (`pow_validity == 2`),
+    /// non-validated headers, and headers whose parent is still invalid.
+    /// Descendants marked `2` (PoW-invalid) and their own descendants stay
+    /// marked.
+    pub fn clear_invalid_branch(
+        &mut self,
+        header_id: [u8; 32],
+        dry_run: bool,
+    ) -> Result<crate::maintenance::ClearInvalidReport, StateError> {
+        self.flush_persist_pipeline()?;
+        let outcome =
+            self.headers
+                .clear_invalid_branch(header_id, dry_run, self.rollback_window)?;
+        if !dry_run {
+            for id in &outcome.cleared_ids {
+                self.chain_state.session_invalids.remove(id);
+            }
+            if let Some(cs_after) = outcome.committed_chain_state {
+                self.chain_state.best_header_id = cs_after.best_header_id;
+                self.chain_state.best_header_height = cs_after.best_header_height;
+                self.chain_state.best_header_score = cs_after.best_header_score;
+            }
+        }
+        Ok(outcome.report)
     }
 
     /// Begin buffering header writes. Subsequent store_validated_header calls

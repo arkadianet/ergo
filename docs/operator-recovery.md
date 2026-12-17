@@ -123,6 +123,56 @@ together; do not manually merge job journals. Existing quarantine files are pres
 filename suffix. Restore refuses conflicting quarantined job IDs rather than
 replacing them.
 
+## Clearing durable block-validation marks
+
+```sh
+ergo-node clear-invalid /srv/ergo --header <hex-id> [--dry-run] [--config <path>]
+```
+
+When an older binary rejects a block during full-block validation, it durably
+marks that header and every stored descendant header as failed full-block
+validation (`pow_validity = 3`) and moves the best-header pointer below it.
+After upgrading to a binary that fixes the validation failure, the node still
+refuses headers built on a durably invalid parent and stays below that block.
+`clear-invalid` lifts those durable block-validation marks so the node
+evaluates the cleared blocks again on its next start.
+
+- Stop the node cleanly and take a backup (`ergo-node backup`) before running
+  this command. It opens `state.redb` exclusively and refuses to run while the
+  node holds the store.
+- Run with `--dry-run` first to inspect the headers that would be cleared and
+  the recomputed best header without writing anything.
+- The command clears `pow_validity` from `3` to `1` on the named header and
+  every stored descendant marked `3`, and recomputes the best-header pointer
+  and header-chain indexes in the same write transaction. It never touches the
+  full-block tip, UTXO state, or applied blocks.
+- Unknown header IDs, headers whose parent is still invalid, and headers marked
+  PoW-invalid (`pow_validity = 2`) are refused with a non-zero exit status and
+  no writes. Descendants marked `2` stay marked `2` (and are listed under
+  `skipped_pow_invalid`), and their own descendants stay marked.
+- The command checks each header it would clear against its stored bytes,
+  ID and metadata and verifies proof of work again. A single failure identifies
+  the offending header and cancels the entire operation. There is no override.
+- Missing chain state, missing parent metadata and ancestry that cannot be
+  traced to a valid applied anchor prevent recovery. A genesis header has no
+  parent. Headers-only stores and stores without an applied block are
+  report-only. Finish bootstrap before applying a change.
+- If the new best branch requires rollback, its fork must be reachable through
+  dense headers and the first block to undo must be at or above
+  `minimal_full_block_height`. A snapshot or sparse history can limit recovery.
+  UTXO rollback needs every undo entry and enough `[node] keep_versions`.
+  Supply the config used at restart via `--config` if it is outside
+  `<data_dir>/ergo-node.toml`. With no readable configuration the command
+  cannot authorize a UTXO rollback. Digest verification requires matching
+  digest and chain-state history at the fork and uses AD proofs on restart.
+  Resync if the required history is unavailable or the fork is too deep.
+- Running the command again on a header that is already valid is a no-op that
+  reports nothing to clear and writes nothing.
+- Clearing a mark does not force the node to accept the block. On next start,
+  the node downloads any missing sections and re-validates the cleared blocks
+  with the binary you run, so it marks them invalid again if they still fail
+  validation.
+
 ## Wallet discovery without historical blocks
 
 Seed restore in `ergo-walletd` is available against a pruned node and marks the

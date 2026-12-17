@@ -71,7 +71,7 @@ impl UndoEntry {
         buf
     }
 
-    pub(super) fn deserialize(data: &[u8]) -> Result<Self, StateError> {
+    pub(crate) fn deserialize(data: &[u8]) -> Result<Self, StateError> {
         // Length-checked cursor advance: returns the byte slice
         // [pos..pos+n] and bumps pos. Errors on overflow or truncation
         // so a corrupt undo row never panics in slice arithmetic.
@@ -192,7 +192,7 @@ impl UndoEntry {
 }
 
 /// Build the composite key for the undo_log table: height (4 bytes BE) + header_id (32 bytes).
-pub(super) fn undo_log_key(height: u32, header_id: &[u8; 32]) -> [u8; 36] {
+pub(crate) fn undo_log_key(height: u32, header_id: &[u8; 32]) -> [u8; 36] {
     let mut key = [0u8; 36];
     key[..4].copy_from_slice(&height.to_be_bytes());
     key[4..].copy_from_slice(header_id);

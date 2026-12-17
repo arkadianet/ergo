@@ -2115,3 +2115,69 @@ fn shorter_heavier_header_chain_survives_digest_restart_and_rollback() {
     assert_eq!(store.chain_state().best_header_id, branch_id);
     assert_eq!(store.chain_state().best_full_block_height, 1);
 }
+
+#[test]
+fn clear_invalid_checks_digest_rollback_history_and_reopens() {
+    use crate::maintenance::clear_invalid_in_database;
+    use crate::test_helpers::recovery_header_with_root;
+    use ergo_primitives::digest::ADDigest;
+    let dir = tempdir().unwrap();
+    let mut store = open_at(dir.path());
+    let mut ids = vec![[0; 32]];
+    for h in 1..=3 {
+        let root = synth_digest(h);
+        let id = recovery_header_with_root(
+            &mut store,
+            ADDigest::from_bytes(root),
+            *ids.last().unwrap(),
+            h,
+            h as u16,
+            true,
+            true,
+        );
+        let mut cs = store.chain_state().clone();
+        cs.best_full_block_height = h;
+        cs.best_full_block_id = id;
+        store.apply_block_digest(root, cs, None).unwrap();
+        ids.push(id);
+    }
+    let fork = recovery_header_with_root(
+        &mut store,
+        ADDigest::from_bytes(synth_digest(4)),
+        ids[1],
+        2,
+        9,
+        false,
+        true,
+    );
+    store.invalidate_validation_branch(fork).unwrap();
+    let db = store.db_arc();
+    for table in [DIGEST_HISTORY, CHAIN_STATE_HISTORY] {
+        let tx = db.begin_write().unwrap();
+        let bytes = tx
+            .open_table(table)
+            .unwrap()
+            .remove(1)
+            .unwrap()
+            .unwrap()
+            .value()
+            .to_vec();
+        tx.commit().unwrap();
+        let err = clear_invalid_in_database(&db, fork, false, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("history") && err.contains("resync"), "{err}");
+        let tx = db.begin_write().unwrap();
+        tx.open_table(table)
+            .unwrap()
+            .insert(1, bytes.as_slice())
+            .unwrap();
+        tx.commit().unwrap();
+    }
+    clear_invalid_in_database(&db, fork, false, None).unwrap();
+    drop(db);
+    drop(store);
+    let reopened = open_at(dir.path());
+    assert_eq!(reopened.chain_state().best_header_id, fork);
+    assert_eq!(reopened.chain_state().best_full_block_id, ids[3]);
+}

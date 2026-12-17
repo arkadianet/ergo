@@ -49,6 +49,7 @@ fn requires_interruption_cleanup(command: &crate::config::Command) -> bool {
         | Command::Doctor { .. }
         | Command::UtxoStats { .. }
         | Command::Revalidate { .. }
+        | Command::ClearInvalid { .. }
         | Command::WalletScanUtxo { .. }
         | Command::WalletLegacyPurge { .. } => false,
     }
@@ -257,6 +258,17 @@ pub fn run(command: &crate::config::Command) -> Result<String> {
             }
             serde_json::to_value(report)?
         }
+        Command::ClearInvalid {
+            config,
+            data_dir,
+            header,
+            dry_run,
+        } => serde_json::to_value(clear_invalid(
+            data_dir,
+            header,
+            *dry_run,
+            config.as_deref(),
+        )?)?,
         Command::UtxoStats { data_dir } => serde_json::to_value(
             doctor(data_dir)?
                 .utxo
@@ -397,6 +409,120 @@ fn purge_legacy_wallet(data_dir: &Path, remove_keystore: bool) -> Result<LegacyP
         tables_removed: names,
         keystore_removed,
     })
+}
+
+fn parse_header_id_hex(hex_id: &str) -> Result<[u8; 32]> {
+    let bytes = hex::decode(hex_id.trim())
+        .map_err(|error| fail(format!("invalid --header hex ID: {error}")))?;
+    let id: [u8; 32] = bytes.try_into().map_err(|bytes: Vec<u8>| {
+        fail(format!(
+            "--header must be 32 bytes (64 hex characters), got {} bytes",
+            bytes.len()
+        ))
+    })?;
+    Ok(id)
+}
+
+fn recovery_window(dir: &Path, config: Option<&Path>, apply: bool) -> Result<Option<u32>> {
+    let default = dir.join("ergo-node.toml");
+    let path = config.unwrap_or(&default);
+    let contents = match fs::read_to_string(path) {
+        Err(e) if config.is_none() && e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        other => other?,
+    };
+    let cfg = crate::config::NodeConfig::from_toml(&contents).map_err(fail)?;
+    if apply && !cfg.verify_transactions {
+        return Err(fail("headers-only configuration cannot apply blocks"));
+    }
+    Ok((cfg.state_type == crate::config::StateType::Utxo).then_some(cfg.keep_versions))
+}
+
+fn clear_invalid(
+    data_dir: &Path,
+    header_hex: &str,
+    dry_run: bool,
+    config: Option<&Path>,
+) -> Result<ergo_state::maintenance::ClearInvalidReport> {
+    let header_id = parse_header_id_hex(header_hex)?;
+    match fs::metadata(data_dir) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            return Err(fail(format!(
+                "data directory is not a directory: {}",
+                data_dir.display()
+            )))
+        }
+        Err(error) => {
+            return Err(fail(format!(
+                "cannot use data directory {}: {error}",
+                data_dir.display()
+            )))
+        }
+    }
+    match fs::symlink_metadata(data_dir.join(MANIFEST)) {
+        Ok(_) => {
+            return Err(fail(
+                "directory contains a backup manifest; restore it before running clear-invalid",
+            ))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let state_path = data_dir.join("state.redb");
+    match fs::symlink_metadata(&state_path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => {
+            return Err(fail(format!(
+                "state database path must be a regular file: {}",
+                state_path.display()
+            )))
+        }
+        Err(error) => {
+            return Err(fail(format!(
+                "cannot open state database {}: {error}",
+                state_path.display()
+            )))
+        }
+    }
+    // Inspect read-only first so dry-runs, refusals, and idempotent no-ops
+    // never touch a single byte of `state.redb` (redb updates its file header
+    // on writable open/close even without a write transaction), while still
+    // refusing a running node's exclusive lock or an uncleanly shut down DB.
+    let window = recovery_window(data_dir, config, !dry_run)?;
+    let preview = {
+        let ro = ReadOnlyDatabase::open(&state_path)
+            .map_err(|error| database_access_error("state.redb", error, cfg!(windows)))?;
+        let read_txn = ro.begin_read()?;
+        ergo_state::maintenance::preview_clear_invalid(&read_txn, header_id, window)?
+    };
+    if dry_run {
+        return Ok(preview);
+    }
+    if let Some(reason) = preview.report_only {
+        return Err(fail(reason));
+    }
+    if preview.cleared.is_empty() {
+        let mut noop = preview;
+        noop.dry_run = false;
+        return Ok(noop);
+    }
+
+    let database = redb::Database::open(&state_path).map_err(|error| match &error {
+        redb::DatabaseError::DatabaseAlreadyOpen => fail(format!(
+            "cannot lock state.redb; stop the node first: {error}"
+        )),
+        redb::DatabaseError::Storage(redb::StorageError::Io(io))
+            if cfg!(windows) && matches!(io.raw_os_error(), Some(5 | 32 | 33)) =>
+        {
+            fail(format!(
+                "cannot lock state.redb; stop the node first: {error}"
+            ))
+        }
+        _ => fail(format!("cannot open state.redb: {error}")),
+    })?;
+    Ok(ergo_state::maintenance::clear_invalid_in_database(
+        &database, header_id, false, window,
+    )?)
 }
 
 fn read_wallet_marker(directory: &Path, name: &str) -> Result<String> {
@@ -1073,6 +1199,16 @@ mod tests {
             (vec!["ergo-node", "restore", "/backup", "/restored"], true),
             (vec!["ergo-node", "doctor", "/data"], false),
             (vec!["ergo-node", "utxo-stats", "/data"], false),
+            (
+                vec![
+                    "ergo-node",
+                    "clear-invalid",
+                    "/data",
+                    "--header",
+                    "0101010101010101010101010101010101010101010101010101010101010101",
+                ],
+                false,
+            ),
             (
                 vec![
                     "ergo-node",
@@ -1901,6 +2037,21 @@ mod tests {
             vec!["ergo-node", "utxo-stats", "/data"],
             vec![
                 "ergo-node",
+                "clear-invalid",
+                "/data",
+                "--header",
+                "0101010101010101010101010101010101010101010101010101010101010101",
+            ],
+            vec![
+                "ergo-node",
+                "clear-invalid",
+                "/data",
+                "--header",
+                "0101010101010101010101010101010101010101010101010101010101010101",
+                "--dry-run",
+            ],
+            vec![
+                "ergo-node",
                 "wallet-scan-utxo",
                 "/data",
                 "--wallet-data-dir",
@@ -1947,5 +2098,162 @@ mod tests {
         }
         assert!(!parent.path().join("mistyped").exists());
         assert_eq!(fs::read(&file).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn clear_invalid_cli_parse_and_flags() {
+        use clap::Parser;
+        let hex_id = hex::encode([0xA2u8; 32]);
+        let cli = crate::config::Cli::try_parse_from([
+            "ergo-node",
+            "clear-invalid",
+            "/srv/ergo",
+            "--header",
+            &hex_id,
+            "--dry-run",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(crate::config::Command::ClearInvalid {
+                config: None,
+                data_dir,
+                header,
+                dry_run,
+            }) => {
+                assert_eq!(data_dir, PathBuf::from("/srv/ergo"));
+                assert_eq!(header, hex_id);
+                assert!(dry_run);
+            }
+            other => panic!("expected Command::ClearInvalid, got {other:?}"),
+        }
+
+        // Default dry_run is false.
+        let cli = crate::config::Cli::try_parse_from([
+            "ergo-node",
+            "clear-invalid",
+            "/srv/ergo",
+            "--header",
+            &hex_id,
+        ])
+        .unwrap();
+        match cli.command {
+            Some(crate::config::Command::ClearInvalid { dry_run, .. }) => assert!(!dry_run),
+            other => panic!("expected Command::ClearInvalid, got {other:?}"),
+        }
+
+        // Missing --header must fail CLI parsing.
+        assert!(
+            crate::config::Cli::try_parse_from(["ergo-node", "clear-invalid", "/srv/ergo"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn clear_invalid_loads_rollback_window_for_applied_fork() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.redb");
+        let mut store = ergo_state::store::StateStore::open(&path).unwrap();
+        let [g, _, _, _, _] = ergo_state::test_helpers::recovery_chain(&mut store);
+        let root = ergo_state::test_helpers::recovery_header(&mut store, g, 2, 400, false, true);
+        store.invalidate_validation_branch(root).unwrap();
+        store.shutdown_cleanly().unwrap();
+        drop(store);
+        let id = hex::encode(root);
+        let before = digest_file(&path).unwrap();
+        assert!(clear_invalid(dir.path(), &id, false, None)
+            .unwrap_err()
+            .to_string()
+            .contains("--config"));
+        assert_eq!(digest_file(&path).unwrap(), before);
+        let config = dir.path().join("custom.toml");
+        fs::write(&config, "[node]\nkeep_versions = 1\n").unwrap();
+        let report = clear_invalid(dir.path(), &id, false, Some(&config)).unwrap();
+        assert_eq!(report.new_best_header.id, id);
+    }
+
+    #[test]
+    fn clear_invalid_end_to_end_lock_dry_run_and_idempotency() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store =
+            ergo_state::store::StateStore::open(&dir.path().join("state.redb")).unwrap();
+        let [_, _, _, a2, a3] = ergo_state::test_helpers::recovery_chain(&mut store);
+        store.invalidate_validation_branch(a2).unwrap();
+
+        // While the store is open, both dry-run and real run must refuse.
+        let hex_a2 = hex::encode(a2);
+        for dry_run in [true, false] {
+            let err = run(&crate::config::Command::ClearInvalid {
+                config: None,
+                data_dir: dir.path().to_path_buf(),
+                header: hex_a2.clone(),
+                dry_run,
+            })
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("stop the node first"),
+                "expected lock refusal (dry_run={dry_run}), got: {err}"
+            );
+        }
+        store.shutdown_cleanly().unwrap();
+        drop(store);
+
+        // Malformed hex is refused before opening the store.
+        let bad_hex = run(&crate::config::Command::ClearInvalid {
+            config: None,
+            data_dir: dir.path().to_path_buf(),
+            header: "not-hex".into(),
+            dry_run: true,
+        })
+        .unwrap_err();
+        assert!(bad_hex.to_string().contains("hex"), "{bad_hex}");
+
+        // Dry-run returns JSON report and does not modify state.redb.
+        let before = digest_file(&dir.path().join("state.redb")).unwrap();
+        let dry_json = run(&crate::config::Command::ClearInvalid {
+            config: None,
+            data_dir: dir.path().to_path_buf(),
+            header: hex_a2.clone(),
+            dry_run: true,
+        })
+        .unwrap();
+        let dry_report: ergo_state::maintenance::ClearInvalidReport =
+            serde_json::from_str(&dry_json).unwrap();
+        assert!(dry_report.dry_run);
+        assert_eq!(dry_report.cleared.len(), 2);
+        assert_eq!(dry_report.old_best_header.height, 3);
+        assert_eq!(dry_report.new_best_header.height, 5);
+        assert_eq!(digest_file(&dir.path().join("state.redb")).unwrap(), before);
+
+        // Real run clears a2..=a3 and restores best_header to a3.
+        let json = run(&crate::config::Command::ClearInvalid {
+            config: None,
+            data_dir: dir.path().to_path_buf(),
+            header: hex_a2.clone(),
+            dry_run: false,
+        })
+        .unwrap();
+        let report: ergo_state::maintenance::ClearInvalidReport =
+            serde_json::from_str(&json).unwrap();
+        assert!(!report.dry_run);
+        assert_eq!(report.cleared.len(), 2);
+        assert_eq!(report.new_best_header.id, hex::encode(a3));
+
+        // Second run is an idempotent no-op.
+        let after_first = digest_file(&dir.path().join("state.redb")).unwrap();
+        let second_json = run(&crate::config::Command::ClearInvalid {
+            config: None,
+            data_dir: dir.path().to_path_buf(),
+            header: hex_a2,
+            dry_run: false,
+        })
+        .unwrap();
+        let second: ergo_state::maintenance::ClearInvalidReport =
+            serde_json::from_str(&second_json).unwrap();
+        assert!(second.cleared.is_empty());
+        assert_eq!(second.old_best_header, second.new_best_header);
+        assert_eq!(
+            digest_file(&dir.path().join("state.redb")).unwrap(),
+            after_first
+        );
     }
 }

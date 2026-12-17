@@ -19,6 +19,31 @@ use crate::store::{
     HEADERS, NODE_FORMAT_VERSION_KEY, STATE_META,
 };
 
+pub use crate::header_store::{BestHeaderEntry, ClearInvalidReport, ClearedHeaderEntry};
+
+/// Preview clearing durable full-block-validation marks (`pow_validity == 3`
+/// -> `1`) on `header_id` and its `3`-marked descendants without writing.
+pub fn preview_clear_invalid(
+    txn: &ReadTransaction,
+    header_id: [u8; 32],
+    keep_versions: Option<u32>,
+) -> Result<ClearInvalidReport, StateError> {
+    crate::header_store::preview_clear_invalid_in_read_txn(txn, header_id, keep_versions)
+}
+
+/// Clear durable full-block-validation marks (`pow_validity == 3` -> `1`) on
+/// `header_id` and its `3`-marked descendants in a single write transaction,
+/// recomputing the best-header pointer upward without modifying the full-block
+/// tip or UTXO state.
+pub fn clear_invalid_in_database(
+    db: &redb::Database,
+    header_id: [u8; 32],
+    dry_run: bool,
+    keep_versions: Option<u32>,
+) -> Result<ClearInvalidReport, StateError> {
+    Ok(crate::header_store::clear_invalid_in_db(db, header_id, dry_run, keep_versions)?.report)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MaintenanceTip {
     pub height: u32,
