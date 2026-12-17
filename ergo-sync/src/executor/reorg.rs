@@ -353,7 +353,20 @@ impl SyncExecutor {
             }
             return;
         }
-        match store.invalidate_validation_branch(header_id) {
+        // Diagnostic category only. The existing verdict gate above owns
+        // the decision to persist a mark.
+        use block_proc::BlockProcessError;
+        use ergo_state::RejectionReason;
+        let reason = match err {
+            BlockProcessError::TransactionValidation { .. }
+            | BlockProcessError::Validation(
+                ergo_validation::block::BlockValidationError::Transaction { .. },
+            ) => RejectionReason::TransactionValidation,
+            BlockProcessError::EpochExtension(_) => RejectionReason::EpochExtension,
+            BlockProcessError::AdProofsHashMismatch { .. } => RejectionReason::AdProofsHashMismatch,
+            _ => RejectionReason::BlockValidation,
+        };
+        match store.invalidate_validation_branch_with_reason(header_id, reason) {
             Ok(invalidated) => {
                 let invalid_ids: std::collections::HashSet<[u8; 32]> =
                     invalidated.iter().copied().collect();

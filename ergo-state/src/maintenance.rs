@@ -23,6 +23,7 @@ pub use crate::header_store::repair::{
     apply_repair, has_nearby_blocked_branch, inspect_repair, RepairFinding, RepairReport,
 };
 pub use crate::header_store::{BestHeaderEntry, ClearInvalidReport, ClearedHeaderEntry};
+pub use crate::rejections::validation_rejection;
 
 /// Preview clearing durable full-block-validation marks (`pow_validity == 3`
 /// -> `1`) on `header_id` and its `3`-marked descendants without writing.

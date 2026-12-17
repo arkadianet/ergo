@@ -74,6 +74,14 @@ fn human(
         for f in findings {
             writeln!(text, "\n{label}")?;
             writeln!(text, "Rejected root {}  {}", f.root.height, f.root.id)?;
+            match &f.provenance {
+                Some(r) => writeln!(
+                    text,
+                    "rejected by binary {} under rules epoch {}: {}",
+                    r.binary_version, r.rules_epoch, r.reason_code
+                )?,
+                None => writeln!(text, "Rejection provenance unknown")?,
+            }
             writeln!(
                 text,
                 "Blocked tip {}  {}  score {}",

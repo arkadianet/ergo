@@ -43,6 +43,13 @@ fn one_root_doctor_preview_apply_and_clean_restart() {
     let finding = &report["heavier"][0];
     assert_eq!(finding["root"]["id"], hex::encode(root));
     assert_eq!(finding["blocked_tip"]["id"], hex::encode(tip));
+    assert_eq!(
+        finding["provenance"],
+        serde_json::json!({
+            "height":3, "rules_epoch":ergo_state::VALIDATION_RULES_EPOCH,
+            "binary_version":env!("CARGO_PKG_VERSION"), "reason_code":"block_validation"
+        })
+    );
     assert_eq!(finding["affected"], 3);
     assert_eq!(finding["missing_sections"], 6);
     assert_eq!(finding["fork_height"], 2);
@@ -52,7 +59,11 @@ fn one_root_doctor_preview_apply_and_clean_restart() {
     assert_eq!(doctor["repair"], report);
     let text = invoke(&dir, "repair", &[], 2);
     assert!(
-        text.contains("Heavier branch")
+        text.contains(&format!(
+            "rejected by binary {} under rules epoch {}: block_validation",
+            env!("CARGO_PKG_VERSION"),
+            ergo_state::VALIDATION_RULES_EPOCH
+        )) && text.contains("Heavier branch")
             && text.contains("--apply")
             && text.contains(&hex::encode(root))
     );
@@ -178,4 +189,28 @@ fn repair_selects_only_eligible_root_and_rechecks_selection() {
     assert!(refused["refusal"].as_str().unwrap().contains("--config"));
     assert_eq!(refused["rollback_depth"], 1);
     assert!(open(&dir).is_durably_invalid(&other).unwrap());
+}
+
+#[test]
+fn repair_reports_unknown_provenance_for_legacy_marks_without_backfill() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open(&dir);
+    let [_, _, root, _, _] = recovery_chain(&mut store);
+    store.invalidate_validation_branch(root).unwrap();
+    let write = store.db_arc().begin_write().unwrap();
+    let table: redb::TableDefinition<&[u8], &[u8]> =
+        redb::TableDefinition::new("validation_rejections");
+    assert!(write.delete_table(table).unwrap());
+    write.commit().unwrap();
+    store.shutdown_cleanly().unwrap();
+    drop(store);
+    let path = dir.path().join("state.redb");
+    let before = std::fs::read(&path).unwrap();
+    let report = json(&dir, &[], 2);
+    assert!(report["heavier"][0]["provenance"].is_null());
+    assert_eq!(report["heavier"][0]["eligible"], true);
+    assert!(invoke(&dir, "repair", &[], 2).contains("provenance unknown"));
+    assert_eq!(before, std::fs::read(path).unwrap());
+    let store = open(&dir);
+    assert!(store.is_durably_invalid(&root).unwrap());
 }

@@ -141,6 +141,12 @@ A heavier branch can still be invalid. Upgrade to a binary containing the
 relevant fix before applying. Weaker branches and ties are informational.
 The `doctor` report includes the same inspection under `repair`.
 
+New rejections include the rejecting binary version, validation rules epoch,
+height and reason code in the root's `provenance` field. Descendants that
+only inherited a mark have no record of their own. Older marks show
+`unknown` in human output and `null` in JSON. A different version or rules
+epoch never triggers an automatic clear or changes eligibility.
+
 Use `--apply` only when the finding is understood. There is no prompt. The
 command can select a single eligible heavier root automatically. For multiple
 eligible roots pass the full rejected root ID with `--header`. Review the

@@ -247,9 +247,10 @@ impl crate::backend::HeaderSectionStore for DigestStateStore {
     fn mark_session_invalid(&mut self, header_id: [u8; 32]) {
         self.session_invalids.insert(header_id);
     }
-    fn invalidate_validation_branch(
+    fn invalidate_validation_branch_with_reason(
         &mut self,
         header_id: [u8; 32],
+        reason: crate::RejectionReason,
     ) -> Result<Vec<[u8; 32]>, StateError> {
         // Reached only for definitive consensus verdicts — `Validation`,
         // `HeaderMeta`, `EpochExtension`, `AdProofsHashMismatch` — which the
@@ -263,9 +264,9 @@ impl crate::backend::HeaderSectionStore for DigestStateStore {
         // The whole substrate is the shared header tables, so the walk, the
         // `pow_validity = 3` writes and the best-header re-anchor are the same
         // code the UTXO backend runs; only the chain-state mirroring differs.
-        let (invalidated, cs_after) = self
-            .headers
-            .invalidate_validation_branch(header_id, &self.chain_state)?;
+        let (invalidated, cs_after) =
+            self.headers
+                .invalidate_validation_branch(header_id, reason, &self.chain_state)?;
         self.chain_state = cs_after;
         Ok(invalidated)
     }
