@@ -1,7 +1,7 @@
 //! Tests for clearing durable full-block-validation marks
 //! (`StateStore::clear_invalid_branch` / `ergo_state::maintenance::clear_invalid_in_database`).
 
-use ergo_state::chain::HeaderMeta;
+use ergo_state::chain::{HeaderMeta, HeightLookup};
 use ergo_state::maintenance::{BestHeaderEntry, ClearedHeaderEntry};
 use ergo_state::store::{StateError, StateStore};
 use num_bigint::BigUint;
@@ -445,4 +445,32 @@ fn clear_keeps_stronger_competing_fork_as_best_header() {
     }
     assert_eq!(store.get_header_id_at_height(3).unwrap(), Some(b2));
     assert_eq!(store.get_header_id_at_height(4).unwrap(), Some(b3));
+    // A's row at height 5 is gone from the canonical index.
+    assert_eq!(store.get_header_id_at_height(5).unwrap(), None);
+    assert!(matches!(
+        store.lookup_header_at_height(5).unwrap(),
+        HeightLookup::AboveTip
+    ));
+}
+
+#[test]
+fn clear_is_refused_while_a_header_batch_is_active() {
+    let dir = TempDir::new().unwrap();
+    let mut store = StateStore::open(&dir.path().join("db")).unwrap();
+    let [_g, _a1, a2, _a3, _a4] = linear_chain(&mut store);
+    store.invalidate_validation_branch(a2).unwrap();
+
+    store.begin_header_batch();
+    for dry_run in [true, false] {
+        let err = store.clear_invalid_branch(a2, dry_run).unwrap_err();
+        assert!(
+            matches!(err, StateError::ClearInvalidRefused { .. }),
+            "{err:?}"
+        );
+    }
+    assert_eq!(store.get_header_meta(&a2).unwrap().unwrap().pow_validity, 3);
+
+    store.flush_header_batch().unwrap();
+    store.clear_invalid_branch(a2, false).unwrap();
+    assert_eq!(store.get_header_meta(&a2).unwrap().unwrap().pow_validity, 1);
 }

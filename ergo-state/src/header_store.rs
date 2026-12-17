@@ -501,6 +501,14 @@ impl HeaderSectionTables {
         header_id: [u8; 32],
         dry_run: bool,
     ) -> Result<ClearInvalidOutcome, StateError> {
+        // The plan reads redb only; headers buffered in an open batch would be
+        // invisible to it, and the batch flush would then persist a stale best
+        // header over the one chosen here.
+        if self.batching {
+            return Err(StateError::ClearInvalidRefused {
+                reason: "a header batch is active; flush it and retry".into(),
+            });
+        }
         clear_invalid_in_db(&self.db, header_id, dry_run)
     }
 
@@ -1481,6 +1489,18 @@ pub(crate) fn clear_invalid_in_db(
                 )?;
             }
             committed_cs = Some(cs_after);
+        } else {
+            // Best header unchanged: rows above it in the canonical index are
+            // left over from the invalidation and name no best-chain header.
+            // Orphan records in HEADERS_BY_HEIGHT stay.
+            let mut idx_table = write_txn.open_table(HEADER_CHAIN_INDEX)?;
+            let stale_heights: Vec<u64> = idx_table
+                .range((u64::from(new_best_height) + 1)..)?
+                .map(|entry| entry.map(|(k, _)| k.value()))
+                .collect::<Result<_, _>>()?;
+            for h in stale_heights {
+                idx_table.remove(h)?;
+            }
         }
     }
     write_txn.commit()?;

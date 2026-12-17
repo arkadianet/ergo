@@ -19,15 +19,6 @@ use super::StateError;
 /// new-chain entries.
 ///
 /// For a strict extension (new id's parent == previous best id, height +1),
-/// Read every header id stored at `height` in
-/// [`HEADERS_BY_HEIGHT`]. Returns `Ok(vec![])` when the row is
-/// absent. First entry is the best-chain id by invariant; subsequent
-/// entries are orphans (validated headers at this height that aren't
-/// on the current best chain).
-///
-/// Generic over the redb table type so both read-only and write
-/// paths can share the parsing logic — `ReadableTable` covers
-/// `redb::Table<'txn, ...>` AND `redb::ReadOnlyTable<...>`.
 /// Parse a raw `HEADERS_BY_HEIGHT` row payload (concatenated 32-byte header
 /// ids) into a `Vec<[u8; 32]>`.
 pub(crate) fn parse_height_index_bytes(
@@ -50,6 +41,15 @@ pub(crate) fn parse_height_index_bytes(
     Ok(out)
 }
 
+/// Read every header id stored at `height` in
+/// [`HEADERS_BY_HEIGHT`]. Returns `Ok(vec![])` when the row is
+/// absent. First entry is the best-chain id by invariant; subsequent
+/// entries are orphans (validated headers at this height that aren't
+/// on the current best chain).
+///
+/// Generic over the redb table type so both read-only and write
+/// paths can share the parsing logic — `ReadableTable` covers
+/// `redb::Table<'txn, ...>` AND `redb::ReadOnlyTable<...>`.
 pub(crate) fn read_height_index_ids<T>(idx: &T, height: u32) -> Result<Vec<[u8; 32]>, StateError>
 where
     T: redb::ReadableTable<u64, &'static [u8]>,
