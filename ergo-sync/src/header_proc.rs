@@ -1006,11 +1006,16 @@ mod tests {
         fn mark_session_invalid(&mut self, header_id: [u8; 32]) {
             ergo_state::store::StateStore::mark_session_invalid(&mut self.inner, header_id)
         }
-        fn invalidate_validation_branch(
+        fn invalidate_validation_branch_with_reason(
             &mut self,
             header_id: [u8; 32],
+            reason: ergo_state::RejectionReason,
         ) -> Result<Vec<[u8; 32]>, StateError> {
-            ergo_state::store::StateStore::invalidate_validation_branch(&mut self.inner, header_id)
+            ergo_state::HeaderSectionStore::invalidate_validation_branch_with_reason(
+                &mut self.inner,
+                header_id,
+                reason,
+            )
         }
         fn is_invalid(&self, header_id: &[u8; 32]) -> Result<bool, StateError> {
             ergo_state::store::StateStore::is_invalid(&self.inner, header_id)

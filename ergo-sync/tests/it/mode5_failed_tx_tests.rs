@@ -80,6 +80,13 @@ fn digest_valid_proofs_transaction_failure_queues_exact_id_and_durably_invalidat
     assert!(executor.take_failed_transactions().is_empty());
     // Read the persisted invalidity table, independently of session marks.
     assert!(backend.is_durably_invalid(&row.header_id).unwrap());
+    use redb::ReadableDatabase;
+    let read = backend.db_arc().begin_read().unwrap();
+    let rejection = ergo_state::maintenance::validation_rejection(&read, &row.header_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rejection.height, APPLY_LO);
+    assert_eq!(rejection.reason_code, "transaction_validation");
 }
 
 #[test]
@@ -124,6 +131,13 @@ fn digest_rejected_proofs_queues_nothing() {
     assert!(executor.take_failed_transactions().is_empty());
     assert!(backend.is_invalid(&row.header_id).unwrap());
     assert!(!backend.is_durably_invalid(&row.header_id).unwrap());
+    use redb::ReadableDatabase;
+    let read = backend.db_arc().begin_read().unwrap();
+    assert!(
+        ergo_state::maintenance::validation_rejection(&read, &row.header_id)
+            .unwrap()
+            .is_none()
+    );
 }
 
 // ----- oracle parity -----

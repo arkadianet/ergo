@@ -33,6 +33,7 @@ use std::path::Path;
 
 use crate::chain::{ChainStateMeta, HeaderMeta};
 use crate::store::StateError;
+use crate::RejectionReason;
 
 /// Committed chain-state reads. `chain_state_meta` returns an OWNED
 /// snapshot, not a borrow: neither backend keeps a mirrored
@@ -118,6 +119,14 @@ pub trait HeaderSectionStore {
     fn invalidate_validation_branch(
         &mut self,
         header_id: [u8; 32],
+    ) -> Result<Vec<[u8; 32]>, StateError> {
+        self.invalidate_validation_branch_with_reason(header_id, RejectionReason::BlockValidation)
+    }
+    /// Record the failure category in the same transaction as the durable mark.
+    fn invalidate_validation_branch_with_reason(
+        &mut self,
+        header_id: [u8; 32],
+        reason: RejectionReason,
     ) -> Result<Vec<[u8; 32]>, StateError>;
     fn is_invalid(&self, header_id: &[u8; 32]) -> Result<bool, StateError>;
     /// Durable-only invalidity: the persisted PoW (`pow_validity == 2`) or
@@ -262,11 +271,12 @@ impl HeaderSectionStore for StateStore {
     fn mark_session_invalid(&mut self, header_id: [u8; 32]) {
         StateStore::mark_session_invalid(self, header_id)
     }
-    fn invalidate_validation_branch(
+    fn invalidate_validation_branch_with_reason(
         &mut self,
         header_id: [u8; 32],
+        reason: RejectionReason,
     ) -> Result<Vec<[u8; 32]>, StateError> {
-        StateStore::invalidate_validation_branch(self, header_id)
+        StateStore::invalidate_validation_branch_with_reason(self, header_id, reason)
     }
     fn is_invalid(&self, header_id: &[u8; 32]) -> Result<bool, StateError> {
         StateStore::is_invalid(self, header_id)
@@ -562,13 +572,18 @@ impl HeaderSectionStore for StateBackendKind {
             StateBackendKind::Digest(d) => d.mark_session_invalid(header_id),
         }
     }
-    fn invalidate_validation_branch(
+    fn invalidate_validation_branch_with_reason(
         &mut self,
         header_id: [u8; 32],
+        reason: RejectionReason,
     ) -> Result<Vec<[u8; 32]>, StateError> {
         match self {
-            StateBackendKind::Utxo(s) => s.invalidate_validation_branch(header_id),
-            StateBackendKind::Digest(d) => d.invalidate_validation_branch(header_id),
+            StateBackendKind::Utxo(s) => {
+                s.invalidate_validation_branch_with_reason(header_id, reason)
+            }
+            StateBackendKind::Digest(d) => {
+                d.invalidate_validation_branch_with_reason(header_id, reason)
+            }
         }
     }
     fn is_invalid(&self, header_id: &[u8; 32]) -> Result<bool, StateError> {

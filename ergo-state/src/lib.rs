@@ -66,6 +66,8 @@ pub mod persist;
 pub mod reader;
 pub mod redb_migration;
 pub mod redb_util;
+mod rejections;
+pub use rejections::{RejectionReason, ValidationRejection, VALIDATION_RULES_EPOCH};
 pub mod storage_observability;
 pub mod store;
 pub mod wallet;

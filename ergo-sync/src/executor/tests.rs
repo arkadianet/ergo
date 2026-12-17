@@ -1421,6 +1421,15 @@ mod session_promotion {
                     computed_root: id(11),
                 },
             );
+            use redb::ReadableDatabase;
+            let read = store.db_arc().begin_read().unwrap();
+            let record = ergo_state::maintenance::validation_rejection(&read, &id(1))
+                .unwrap()
+                .unwrap();
+            assert_eq!(record.reason_code, "ad_proofs_hash_mismatch");
+            assert!(ergo_state::maintenance::validation_rejection(&read, &id(2))
+                .unwrap()
+                .is_none());
             if promote {
                 assert_eq!(store.chain_state_meta().best_header_id, id(4));
             } else {

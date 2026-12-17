@@ -379,6 +379,7 @@ impl HeaderSectionTables {
     pub(crate) fn invalidate_validation_branch(
         &self,
         header_id: [u8; 32],
+        reason: crate::RejectionReason,
         cs_before: &ChainStateMeta,
     ) -> Result<(Vec<[u8; 32]>, ChainStateMeta), StateError> {
         let start_meta = self.get_header_meta(&header_id)?.ok_or(
@@ -459,6 +460,11 @@ impl HeaderSectionTables {
                     // the validation marks later cannot make it valid.
                     if meta.pow_validity == 2 {
                         continue;
+                    }
+                    // Only the failed block gets a new record. Inherited marks
+                    // cannot overwrite an independent rejection of a descendant.
+                    if *id == header_id {
+                        crate::rejections::record(&write_txn, id, meta.height, reason)?;
                     }
                     meta.pow_validity = 3;
                     meta_table.insert(id.as_slice(), meta.serialize().as_slice())?;

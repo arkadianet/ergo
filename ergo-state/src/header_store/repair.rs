@@ -19,6 +19,7 @@ pub struct RepairReport {
 #[derive(Debug, Serialize)]
 pub struct RepairFinding {
     pub root: ClearedHeaderEntry,
+    pub provenance: Option<crate::ValidationRejection>,
     pub blocked_tip: BestHeaderEntry,
     pub affected: usize,
     pub pow_excluded: usize,
@@ -174,6 +175,7 @@ pub fn inspect_repair(
             Err(e) => return Err(e),
         };
         let finding = RepairFinding {
+            provenance: crate::rejections::validation_rejection(tx, &id)?,
             root: ClearedHeaderEntry {
                 id: hex::encode(id),
                 height: root.height,

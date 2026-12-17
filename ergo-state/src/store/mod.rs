@@ -2836,10 +2836,23 @@ impl StateStore {
         &mut self,
         header_id: [u8; 32],
     ) -> Result<Vec<[u8; 32]>, StateError> {
+        self.invalidate_validation_branch_with_reason(
+            header_id,
+            crate::RejectionReason::BlockValidation,
+        )
+    }
+
+    pub(crate) fn invalidate_validation_branch_with_reason(
+        &mut self,
+        header_id: [u8; 32],
+        reason: crate::RejectionReason,
+    ) -> Result<Vec<[u8; 32]>, StateError> {
         self.flush_persist_pipeline()?;
-        let (invalidated, cs_after) = self
-            .headers
-            .invalidate_validation_branch(header_id, &self.chain_state.to_persisted())?;
+        let (invalidated, cs_after) = self.headers.invalidate_validation_branch(
+            header_id,
+            reason,
+            &self.chain_state.to_persisted(),
+        )?;
         self.chain_state.best_header_id = cs_after.best_header_id;
         self.chain_state.best_header_height = cs_after.best_header_height;
         self.chain_state.best_header_score = cs_after.best_header_score;
