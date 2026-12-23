@@ -170,6 +170,7 @@ to bug reports — it is the fastest path to diagnosis.
 |---|---|
 | `heartbeat tick` | floored: ≥5 s during progress, 60 s idle |
 | `peer REST url rejected` | warn once per (peer, URL), repeats at debug |
+| `peer REST url not used (https)` | debug: a normal peer setting the anchor map does not dial |
 | `declared address differs from observed` | known-repeat candidate; accepted noise until gauges land (#259 follow-up) |
 | `chain progress` during IBD | kept at INFO — primary sync milestone |
 

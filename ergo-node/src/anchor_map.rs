@@ -269,6 +269,14 @@ pub struct ParsedUrl {
     pub path: String,
 }
 
+/// Whether `url` is refused by [`parse_rest_url`] only because its scheme is
+/// `https`: the rest of it would be accepted.
+pub fn is_unsupported_https_url(url: &str) -> bool {
+    url.trim()
+        .strip_prefix("https://")
+        .is_some_and(|rest| parse_rest_url(&format!("http://{rest}")).is_ok())
+}
+
 /// Strict URL parser for advertised REST endpoints.
 ///
 /// Accepts: `http://host[:port]/path[?query]`. The host is restricted
