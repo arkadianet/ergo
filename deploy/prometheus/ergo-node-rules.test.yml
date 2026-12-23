@@ -28,6 +28,30 @@ tests:
     promql_expr_test:
       - {expr: 'count(ALERTS) or vector(0)', eval_time: 90m, exp_samples: [{labels: '{}', value: 0}]}
       - {expr: 'count(ALERTS) or vector(0)', eval_time: 8h, exp_samples: [{labels: '{}', value: 0}]}
+  - name: first sync that has no full block yet
+    interval: 1m
+    input_series:
+      - {series: 'up{job="ergo-node", instance="new"}', values: '1x480'}
+      - {series: 'ergo_node_uptime_seconds{instance="new"}', values: '0+60x480'}
+      - {series: 'ergo_node_peer_count{instance="new"}', values: '60x480'}
+      - {series: 'ergo_node_best_header_height{instance="new"}', values: '0+4000x480'}
+      - {series: 'ergo_node_best_full_block_height{instance="new"}', values: '0x480'}
+      - {series: 'ergo_node_sync_gap{instance="new"}', values: '0+4000x480'}
+    promql_expr_test:
+      - {expr: 'count(ALERTS) or vector(0)', eval_time: 40m, exp_samples: [{labels: '{}', value: 0}]}
+      - {expr: 'count(ALERTS) or vector(0)', eval_time: 8h, exp_samples: [{labels: '{}', value: 0}]}
+  - name: headers-only node at the tip
+    interval: 1m
+    input_series:
+      - {series: 'up{job="ergo-node", instance="headers"}', values: '1x480'}
+      - {series: 'ergo_node_uptime_seconds{instance="headers"}', values: '0+60x480'}
+      - {series: 'ergo_node_peer_count{instance="headers"}', values: '60x480'}
+      - {series: 'ergo_node_best_header_height{instance="headers"}', values: '1900000+1x480'}
+      - {series: 'ergo_node_best_full_block_height{instance="headers"}', values: '0x480'}
+      - {series: 'ergo_node_sync_gap{instance="headers"}', values: '1900000+1x480'}
+    promql_expr_test:
+      - {expr: 'count(ALERTS) or vector(0)', eval_time: 40m, exp_samples: [{labels: '{}', value: 0}]}
+      - {expr: 'count(ALERTS) or vector(0)', eval_time: 8h, exp_samples: [{labels: '{}', value: 0}]}
   - name: ErgoNodeDown
     interval: 1m
     input_series:

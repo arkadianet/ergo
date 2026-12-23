@@ -22,9 +22,18 @@ Two files in `deploy/` build on these metrics:
   data source.
 
 The thresholds suit a mainnet node that is already synced. During a first sync,
-`ErgoNodeDiskFilling` can fire if the disk is too small for the chain. Metrics
-do not show an indexer that stopped for a reason other than a storage error;
-poll `GET /api/v1/indexer/status` for that.
+`ErgoNodeDiskFilling` can fire if the disk is too small for the chain.
+
+`ErgoNodeNotApplyingBlocks` starts after the first full block. A first sync
+collects all headers before it applies a block, which can take hours. In that
+time, `ErgoNodeNoNewHeaders` and the peer alerts watch the progress, and
+`ErgoNodeBlockRejected` and `ErgoNodeApplyWedged` report a block that fails or
+hangs. No alert reports a node that has all headers and never starts to apply
+blocks, so check that `ergo_node_best_full_block_height` rises above 0. On a
+headers-only node it stays 0.
+
+Metrics do not show an indexer that stopped for a reason other than a storage
+error; poll `GET /api/v1/indexer/status` for that.
 
 ## Reading the values
 

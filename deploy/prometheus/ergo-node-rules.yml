@@ -46,9 +46,10 @@ groups:
           summary: "{{ $labels.instance }} has seen no new header for an hour"
           description: Compare the height with an independent node or explorer, then check the peers.
 
-      # Quiet during a long first sync, because the full-block height still moves.
+      # Starts after the first full block. A first sync gets all headers before
+      # it applies blocks, and a headers-only node never applies one.
       - alert: ErgoNodeNotApplyingBlocks
-        expr: ergo_node_sync_gap > 3 and changes(ergo_node_best_full_block_height[30m]) == 0 and ergo_node_uptime_seconds > 1800
+        expr: ergo_node_sync_gap > 3 and changes(ergo_node_best_full_block_height[30m]) == 0 and ergo_node_best_full_block_height > 0 and ergo_node_uptime_seconds > 1800
         for: 5m
         labels: {severity: critical}
         annotations:
