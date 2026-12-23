@@ -171,7 +171,7 @@ export function mount(el_) {
   );
   const prompt = q('[data-wallet-prompt]');
   prompt.append(
-    el('span', { text: 'Authorize with the operator api_key to use the wallet.' }),
+    el('span', { text: 'Authorize with the wallet daemon’s wallet-api-key to use the wallet.' }),
     el('button', { class: 'btn btn--primary btn--sm', type: 'button', text: 'Authorize', onclick: promptAuthorize }),
   );
 }
@@ -228,7 +228,7 @@ function renderAuthGate(s) {
   if (key !== walletAccessKey) { scrubSecrets(); walletAccessKey = key; }
   const blocked = s === 'none' || s === 'invalid' || s === 'unconfigured';
   q('[data-wallet-prompt] span').textContent = s === 'unconfigured'
-    ? CONFIGURE_API_KEY : 'Authorize with the operator api_key to use the wallet.';
+    ? CONFIGURE_API_KEY : 'Authorize with the wallet daemon’s wallet-api-key to use the wallet.';
   q('[data-wallet-prompt]').hidden = !blocked;
   q('[data-wallet-preauth]').hidden = !blocked;
   q('[data-wallet-app]').hidden = blocked;

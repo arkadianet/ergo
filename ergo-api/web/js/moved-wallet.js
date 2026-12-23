@@ -1,10 +1,32 @@
 // Wallet page. The node hosts no wallet: the wallet daemon, `ergo-walletd`,
-// holds the keys and serves its own wallet page. The public `GET /wallet/ui`
-// answers `410 wallet_moved` with `[wallet] daemon_address`, which this page
-// turns into a link, beside the steps that move an earlier release's wallet.
-// The template is static; the address is assigned through the DOM.
+// holds the keys and serves its own wallet page. New users come first; moving a
+// wallet from an earlier release is a collapsed section. The public
+// `GET /wallet/ui` answers `410 wallet_moved` with `[wallet] daemon_address`.
+// This page cannot tell whether a daemon listens there (the content security
+// policy keeps it from asking), so it says so instead of implying one does.
+import { copyBtn } from './table.js';
 
 let root = null;
+
+const isLoopback = (host) => host === 'localhost' || host === '[::1]' || /^127\./.test(host);
+
+// What the reader should know before following the link, or '' for a plain one.
+export function daemonLinkNote(link, pageHost) {
+  if (!isLoopback(new URL(link).hostname)) return '';
+  return isLoopback(pageHost)
+    ? 'It opens once the daemon is running on this computer.'
+    : `That address means the computer this browser runs on, not the node at ${pageHost}. Open it on the node's machine, or forward the port over SSH.`;
+}
+
+// Commands with this node's own address filled in.
+export function walletCommands(nodeUrl) {
+  return {
+    init: `ergo-walletd init --config ~/ergo-walletd/walletd.toml \\\n  --data-dir ~/ergo-walletd/data \\\n  --node-url ${nodeUrl} \\\n  --tcp 127.0.0.1:3033`,
+    run: 'ergo-walletd --config ~/ergo-walletd/walletd.toml',
+    key: 'cat ~/ergo-walletd/wallet-api-key',
+    adopt: 'ergo-walletd adopt --handoff <node data_dir>/wallet-handoff \\\n  --data-dir ~/ergo-walletd/data',
+  };
+}
 
 // The daemon link, or null unless the node reported an http(s) address.
 export function daemonLink(body) {
@@ -19,28 +41,45 @@ export function daemonLink(body) {
 
 export function mount(el) {
   root = el;
+  // Static template; the only dynamic text, the commands, goes in as textContent.
   el.innerHTML = `
-    <section class="panel">
-      <div class="panel__head"><h2 class="panel__title">Wallet</h2><span class="pill">ergo-walletd</span></div>
-      <div class="panel__body w-preauth">
-        <p>This node hosts no wallet. Keys, balances and payments live in the wallet daemon,
-          <code>ergo-walletd</code>, which serves its own wallet page. Mining needs no wallet:
-          the node pays block rewards to <code>[mining] miner_reward_address</code>.</p>
-        <p data-wallet-daemon>Looking up the wallet daemon’s address…</p>
-        <p><b>Moving a wallet this node hosted in an earlier release</b></p>
-        <ol>
-          <li>Adopt the copy the node published:
-            <code>ergo-walletd adopt --handoff &lt;node data dir&gt;/wallet-handoff --data-dir &lt;wallet dir&gt;</code></li>
-          <li>Create the daemon’s config:
-            <code>ergo-walletd init --config &lt;dir&gt;/walletd.toml --data-dir &lt;wallet dir&gt; --node-url &lt;this node’s API URL&gt; --tcp 127.0.0.1:3033</code></li>
-          <li>Add the <code>[[api.security.keys]]</code> entry it prints to <code>ergo-node.toml</code>, then restart the node.</li>
-          <li>Start <code>ergo-walletd --config &lt;dir&gt;/walletd.toml</code> and open its page. Authorize with the
-            contents of <code>&lt;dir&gt;/wallet-api-key</code>, then unlock with the wallet password you used before.</li>
-        </ol>
-        <p>A new wallet needs only steps 2 to 4; create or restore it on the daemon’s page.
-          <code>docs/wallet-setup.md</code> has the details.</p>
+    <div class="pg-head">
+      <div>
+        <h1 class="pg-title">Wallet</h1>
+        <p class="pg-description">Keys, balances and payments live in a separate program, <code>ergo-walletd</code>, with its own page. The node never holds your keys, and mining works without a wallet.</p>
       </div>
-    </section>`;
+    </div>
+    <div class="wl-grid">
+      <section class="panel">
+        <div class="panel__head"><h2 class="panel__title">Set up a wallet</h2></div>
+        <div class="panel__body">
+          <ol class="steps">
+            <li><b>Create its configuration</b><p>Run this on the node's machine. <code>ergo-walletd</code> is in the same download as the node.</p><div data-command="init"></div></li>
+            <li><b>Let it read this node</b><p>The command prints an <code>[[api.security.keys]]</code> entry. Add it to <code>ergo-node.toml</code> and restart the node.</p></li>
+            <li><b>Start it</b><div data-command="run"></div></li>
+            <li><b>Open its page and create or restore your wallet</b><p>Choose <b>Authorize</b> there and paste the contents of <code>wallet-api-key</code>. This is a different key from the one this dashboard uses.</p><div data-command="key"></div></li>
+          </ol>
+          <details class="wl-move">
+            <summary>Move a wallet that an earlier node release hosted</summary>
+            <p>Run this first to take over the copy the node left behind, then follow the four steps above. Unlock with the wallet password you already use.</p>
+            <div data-command="adopt"></div>
+          </details>
+          <p><a class="ex-link" href="https://github.com/arkadianet/ergo/blob/main/docs/wallet-setup.md" target="_blank" rel="noopener noreferrer">Full wallet setup guide ↗</a></p>
+        </div>
+      </section>
+      <section class="panel">
+        <div class="panel__head"><h2 class="panel__title">Already set up?</h2></div>
+        <div class="panel__body" data-wallet-daemon><p>Looking up the wallet daemon's address…</p></div>
+      </section>
+    </div>`;
+  const commands = walletCommands(location.origin);
+  for (const slot of el.querySelectorAll('[data-command]')) {
+    const text = commands[slot.dataset.command];
+    const block = document.createElement('pre');
+    block.className = 'code-block';
+    block.append(Object.assign(document.createElement('code'), { textContent: text, tabIndex: 0 }), copyBtn(text));
+    slot.replaceChildren(block);
+  }
 }
 
 export async function onShow() {
@@ -53,14 +92,19 @@ export async function onShow() {
   } catch {
     /* shown as unknown below */
   }
+  const p = (text) => Object.assign(document.createElement('p'), { textContent: text });
   if (!link) {
-    target.textContent = 'The node reports no wallet daemon address. Set [wallet] daemon_address in ergo-node.toml to the daemon’s listener.';
+    target.replaceChildren(p('This node reports no address for a wallet daemon. Set daemon_address in the [wallet] table of ergo-node.toml to where the daemon listens.'));
     return;
   }
   const a = document.createElement('a');
   a.href = link;
   a.rel = 'noopener noreferrer';
-  a.className = 'btn btn--primary btn--sm';
-  a.textContent = `Open the wallet daemon at ${link}`;
-  target.replaceChildren(a, ' from ', Object.assign(document.createElement('code'), { textContent: '[wallet] daemon_address' }));
+  a.className = 'btn';
+  a.textContent = 'Open the wallet page';
+  const address = document.createElement('p');
+  address.append(Object.assign(document.createElement('code'), { textContent: link }));
+  const note = daemonLinkNote(link, location.hostname);
+  target.replaceChildren(address, ...(note ? [p(note)] : []), a,
+    p('The address comes from daemon_address in the [wallet] table of ergo-node.toml. This page cannot check whether a daemon is running there.'));
 }
