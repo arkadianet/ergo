@@ -560,7 +560,7 @@ Consequences:
   network.** Binding `0.0.0.0` with `public_bind = true` makes
   transaction submission and `/metrics` world-callable.
   For remote operator access, prefer binding loopback and fronting the
-  node with an authenticated reverse proxy. On a public bind, transaction
+  node with an authenticated reverse proxy ([example](reverse-proxy.md)). On a public bind, transaction
   submissions are automatically charged against the shared
   `global_cost_budget` (not `local_reserved_cost_budget`) so an
   unauthenticated flood on this surface cannot exhaust the reserve the

@@ -541,33 +541,8 @@ scrape_configs:
       - targets: ['127.0.0.1:9099']
 ```
 
-Exposed gauges:
-
-| Metric | Tracks |
-|---|---|
-| `ergo_node_uptime_seconds` | Seconds since node start |
-| `ergo_node_best_header_height` | Best header chain height |
-| `ergo_node_best_full_block_height` | Best fully-validated block height |
-| `ergo_node_sync_gap` | Headers ahead of full blocks (catch-up gap) |
-| `ergo_node_peer_count` | Connected (handshaked) peers |
-| `ergo_node_mempool_size` | Pooled transaction count |
-| `ergo_node_mempool_bytes` | Pooled-transaction byte total |
-| `ergo_node_mempool_capacity_count` | Configured pool capacity (count) |
-| `ergo_node_mempool_capacity_bytes` | Configured pool capacity (bytes) |
-| `ergo_node_mempool_revalidation_pending` | Demoted txs pending revalidation |
-| `ergo_node_snapshot_age_ms` | Age of the read snapshot (how stale the read view is) |
-
-Exposed counters (reset to zero on node restart):
-
-| Metric | Tracks |
-|---|---|
-| `ergo_node_block_apply_errors_total` | Block-apply rejections since node start |
-| `ergo_node_storage_errors_state_total` | Redb/persist failures surfaced from the state store since node start |
-| `ergo_node_storage_errors_indexer_total` | Redb/persist failures surfaced from the indexer store since node start |
-| `ergo_node_storage_errors_peers_total` | Redb/persist failures surfaced from the peer address book since node start |
-| `ergo_node_mempool_tx_requested_total` | Unconfirmed-tx ids requested from peers since node start |
-| `ergo_node_mempool_peer_tx_admitted_total` | Peer-sourced txs admitted to the mempool since node start |
-| `ergo_node_mempool_peer_tx_rejected_total` | Peer-sourced txs rejected by admission since node start |
+[Metrics, alerts and dashboard](metrics.md) lists every metric and describes the
+alert rules and the Grafana dashboard in `deploy/`.
 
 **Health.** `GET /api/v1/health` returns `503` when the node is stalled,
 disconnected, rejecting a block or wedged, and `200` otherwise, with a JSON body
@@ -865,7 +840,8 @@ Before exposing the API, put public endpoints behind a firewall or reverse proxy
 with per-client rate limits and expose only the endpoints you intend. For a
 proxy terminating on loopback, set `[api] local_reverse_proxy = true` so proxy
 traffic loses the trusted-loopback exemption. Forwarded client-IP headers are
-not trusted; clients share the proxy peer IP's limits. The dashboard is public,
+not trusted; clients share the proxy peer IP's limits. The
+[reverse proxy guide](reverse-proxy.md) has a tested nginx example. The dashboard is public,
 and its wallet calls still require the operator's credential.
 
 Compilation and reduction have bounded running/waiting pools and response
