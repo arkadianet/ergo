@@ -59,6 +59,7 @@ test('a block or two of lag is normal; only a real gap counts as behind', () => 
   const run = setup();
   const group = (height) => run('heightGroup(input, 1000)', { peer_height: height });
   assert.deepEqual([1001, 1000, 999, 996].map(group), ['near', 'near', 'near', 'near']);
-  assert.deepEqual([995, 10].map(group), ['behind', 'behind']);
+  assert.deepEqual([1005, 900000].map(group), ['ahead', 'ahead']);
+  assert.deepEqual([1004, 995, 10].map(group), ['near', 'behind', 'behind']);
   assert.equal(group(null), 'unknown');
 });

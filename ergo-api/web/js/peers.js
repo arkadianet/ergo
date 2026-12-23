@@ -126,7 +126,8 @@ function stateNode(p) {
 const BEHIND_BLOCKS = 5;
 function heightGroup(p, ours) {
   if (p.peer_height == null) return 'unknown';
-  return ours != null && ours - p.peer_height >= BEHIND_BLOCKS ? 'behind' : 'near';
+  const lead = ours == null ? 0 : p.peer_height - ours;
+  return lead <= -BEHIND_BLOCKS ? 'behind' : lead >= BEHIND_BLOCKS ? 'ahead' : 'near';
 }
 function heightNode(p) {
   if (p.peer_height == null) return span('—', 'var(--tx3)');
@@ -365,16 +366,18 @@ function renderComp(peers) {
   const count = (test) => peers.filter(test).length;
   const out = count((p) => p.direction === 'outbound');
   const handshaking = count((p) => p.state === 'handshaking');
+  const ahead = count((p) => heightGroup(p, ourHeight) === 'ahead');
   const near = count((p) => heightGroup(p, ourHeight) === 'near');
   const behind = count((p) => heightGroup(p, ourHeight) === 'behind');
-  const unknown = peers.length - near - behind;
+  const unknown = peers.length - ahead - near - behind;
   host.replaceChildren(
     compCell('Connections', splitCell(num(peers.length), [
       { frac: out / total, color: 'var(--blue)' }, { frac: (peers.length - out) / total, color: 'var(--purple)' },
     ], [[`${out} outbound`, 'var(--blue)'], [`${peers.length - out} inbound`, 'var(--purple)'], ...(handshaking ? [[`${handshaking} handshaking`, 'var(--yellow)']] : [])])),
-    compCell('Peers at our height or above', splitCell(num(near), [
+    compCell('Peers near our height', splitCell(num(near), [
+      { frac: ahead / total, color: 'var(--blue)' },
       { frac: near / total, color: 'var(--green)' }, { frac: behind / total, color: 'var(--yellow)' }, { frac: unknown / total, color: 'var(--tx4)' },
-    ], [[`${near} within ${BEHIND_BLOCKS - 1} blocks`, 'var(--green)'], [`${behind} behind`, 'var(--yellow)'], ...(unknown ? [[`${unknown} not reported`, 'var(--tx4)']] : [])])),
+    ], [...(ahead ? [[`${ahead} ahead`, 'var(--blue)']] : []), [`${near} within ${BEHIND_BLOCKS - 1} blocks`, 'var(--green)'], [`${behind} behind`, 'var(--yellow)'], ...(unknown ? [[`${unknown} not reported`, 'var(--tx4)']] : [])])),
     compCell('Clients', topList(peers, (p) => (p.agent || '').split('/').slice(0, 2).join('/'))),
     compCell('Countries', topList(peers, (p) => p.network?.country || p.network?.country_code)),
   );
