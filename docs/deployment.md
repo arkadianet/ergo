@@ -65,9 +65,12 @@ sudoedit /etc/ergo-node/node.toml
 sudo systemctl enable --now ergo-node
 ```
 
-The package starts nothing by itself. An upgrade keeps your configuration and
-leaves the old version running until you restart it, so read the changelog and
-back up before `sudo systemctl restart ergo-node`. If you installed by hand
+The package starts nothing by itself. An upgrade keeps your configuration, and
+the old version runs until you restart it. Read the changelog and back up, then
+run `sudo systemctl restart ergo-node`. On Ubuntu Server, `needrestart` normally
+restarts upgraded services during `apt install`; the package excludes its two
+services in `/etc/needrestart/conf.d/ergo-node.conf`. A reboot also starts the
+new version, so take the backup soon after the upgrade. If you installed by hand
 before, remove `/usr/local/bin/ergo-node` and the two units in
 `/etc/systemd/system`, because they take precedence over the package's files.
 

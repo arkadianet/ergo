@@ -74,7 +74,8 @@ class DebianPackage(unittest.TestCase):
         control = self.member(path, "control.tar.xz", "./control")[1]
         for line in ("Version: 1.2.3~rc.1", "Architecture: arm64", "Depends: libc6 (>= 2.34), libgcc-s1"):
             self.assertIn(line + "\n", control)
-        self.assertEqual(self.member(path, "control.tar.xz", "./conffiles")[1], "/etc/ergo-node/node.toml\n")
+        self.assertEqual(self.member(path, "control.tar.xz", "./conffiles")[1],
+                         "/etc/ergo-node/node.toml\n/etc/needrestart/conf.d/ergo-node.conf\n")
         for name in debian_package.UNITS:
             unit = self.member(path, "data.tar.xz", f"./usr/lib/systemd/system/{name}")[1]
             self.assertIn(f"ExecStart=/usr/bin/{name.removesuffix('.service')} ", unit)
