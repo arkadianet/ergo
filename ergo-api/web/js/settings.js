@@ -8,7 +8,10 @@ const PREFS = 'ergo.prefs'; // localStorage — theme/density
 // helper) was removed when the in-app Explorer section landed — a dead field
 // named identically to a real section was pure confusion. A stale `explorer`
 // key in stored prefs is harmless: defaults-merge just ignores it.
-const defaults = { theme: 'dark', density: 'normal' };
+const defaults = { theme: 'system', density: 'normal' };
+
+const moreContrast = globalThis.matchMedia?.('(prefers-contrast: more)');
+moreContrast?.addEventListener?.('change', () => applyPrefs());
 
 export function prefs() {
   try {
@@ -25,7 +28,10 @@ export function setPref(k, v) {
 }
 export function applyPrefs() {
   const p = prefs();
-  document.documentElement.className = `theme-${p.theme}`;
+  // "System" is resolved by CSS through color-scheme; only a request for more
+  // contrast needs a different class.
+  const theme = p.theme === 'system' && moreContrast?.matches ? 'hc' : p.theme;
+  document.documentElement.className = `theme-${['system', 'dark', 'light', 'hc'].includes(theme) ? theme : 'system'}`;
   document.body.classList.toggle('density-compact', p.density === 'compact');
 }
 
@@ -40,7 +46,7 @@ export function initSettings(dialog, openBtn) {
       <h2 class="panel__title">Workspace appearance</h2>
       <p class="settings-help">Choose the look and spacing that suit your screen.</p>
       <label>Theme
-        <select id="set-theme">${opts([['dark', 'Graphite'], ['light', 'Light'], ['hc', 'High contrast']])}</select></label>
+        <select id="set-theme">${opts([['system', 'Follow system'], ['dark', 'Graphite'], ['light', 'Light'], ['hc', 'High contrast']])}</select></label>
       <label>Density
         <select id="set-den" aria-describedby="density-help">${opts([['normal', 'Comfortable'], ['compact', 'Compact']])}</select></label>
       <p class="settings-help" id="density-help">Compact reduces spacing to show more data. Browser zoom remains under your control.</p>

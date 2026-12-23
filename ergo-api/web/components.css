@@ -1,11 +1,10 @@
 /* Shared components used by the dashboard and wallet panes. */
 
+/* Small label. Sentence case: it also carries messages and config keys. */
 .micro-label {
-  font-family: var(--mono);
-  font-size: var(--fs-micro);
+  font-family: var(--sans);
+  font-size: var(--fs-xs);
   color: var(--tx3);
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
 }
 
 .btn {
@@ -63,7 +62,7 @@
 .btn--sm {
   min-height: 28px;
   padding: var(--space-2) var(--space-4);
-  font-size: var(--fs-small);
+  font-size: var(--fs-sm);
 }
 .btn[disabled] {
   opacity: 0.48;
@@ -83,7 +82,7 @@
 .tab {
   min-height: 30px;
   font: inherit;
-  font-size: var(--fs-small);
+  font-size: var(--fs-sm);
   font-weight: 650;
   background: transparent;
   border: 1px solid transparent;
@@ -115,9 +114,9 @@
   align-items: center;
   min-height: 21px;
   font-family: var(--mono);
-  font-size: var(--fs-micro);
+  font-size: var(--fs-xs);
   border: 1px solid color-mix(in srgb, var(--tx2) 18%, transparent);
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   padding: 1px var(--space-4);
   background: color-mix(in srgb, var(--tx2) 10%, transparent);
   color: var(--tx2);
@@ -167,7 +166,7 @@
   gap: var(--space-3);
   margin: 0; /* explorer emits real <h2> headings — kill UA margins */
   font-family: var(--mono);
-  font-size: var(--fs-micro);
+  font-size: var(--fs-xs);
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.08em;
@@ -182,11 +181,11 @@
 .panel__title:focus-visible {
   outline: 2px solid var(--ring);
   outline-offset: 4px;
-  border-radius: 2px;
+  border-radius: var(--radius-sm);
 }
 .panel__right {
   font-family: var(--mono);
-  font-size: var(--fs-small);
+  font-size: var(--fs-sm);
   color: var(--tx2);
 }
 .panel__dot {
@@ -213,12 +212,12 @@
 .gauge {
   height: 8px;
   background: var(--s3);
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   overflow: hidden;
 }
 .gauge__fill {
   height: 100%;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: var(--accent);
 }
 .gauge--sub {
@@ -269,7 +268,7 @@
   backdrop-filter: blur(3px);
 }
 .dialog__body {
-  padding: var(--space-7);
+  padding: var(--space-8);
   display: flex;
   flex-direction: column;
   gap: var(--space-5);
@@ -282,7 +281,7 @@
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
-  font-size: var(--fs-small);
+  font-size: var(--fs-sm);
   color: var(--tx2);
 }
 .dialog__body input,
@@ -302,16 +301,19 @@
 }
 .dialog__note {
   margin: 0;
-  font-size: var(--fs-small);
+  font-size: var(--fs-sm);
   line-height: 1.55;
   color: var(--tx2);
 }
 
 code {
+  font-family: var(--mono);
+  font-size: 0.94em;
+  overflow-wrap: anywhere;
   background: var(--s2);
   border: 1px solid var(--bd2);
   border-radius: var(--radius-sm);
-  padding: 0 4px;
+  padding: 0 var(--space-2);
 }
 
 .dtable {
@@ -322,7 +324,7 @@ code {
   border: 1px solid var(--bd2);
   border-radius: var(--radius-lg);
   box-shadow: var(--edge), var(--shadow);
-  font-size: var(--fs-body);
+  font-size: var(--fs-md);
 }
 .dtable__head {
   display: flex;
@@ -339,7 +341,7 @@ code {
   text-align: left;
   font: inherit;
   font-family: var(--mono);
-  font-size: var(--fs-micro);
+  font-size: var(--fs-xs);
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.08em;
@@ -349,7 +351,7 @@ code {
 }
 .dtable__heading { min-width: 0; }
 .dtable__heading .dtable__th { width: 100%; }
-.dtable__th { font-family: var(--sans); font-size: 11px; letter-spacing: 0; text-transform: none; font-weight: 500; color: var(--tx2); min-height: 30px; }
+.dtable__th { font-family: var(--sans); font-size: var(--fs-xs); letter-spacing: 0; text-transform: none; font-weight: 500; color: var(--tx2); min-height: 30px; }
 .dtable__togglecell { flex: 0 0 26px; }
 .dtable__row { cursor: default; }
 .dtable__row--expandable { cursor: pointer; }
@@ -393,7 +395,7 @@ code {
   text-align: right;
   justify-content: flex-end;
   font-family: var(--mono);
-  font-size: var(--fs-small);
+  font-size: var(--fs-sm);
 }
 .dtable__toggle {
   flex: 0 0 26px;
@@ -433,9 +435,9 @@ code {
   padding: var(--space-5) var(--space-6) var(--space-6);
 }
 .dtable__empty {
-  padding: var(--space-7);
+  padding: var(--space-8);
   color: var(--tx3);
-  font-size: var(--fs-small);
+  font-size: var(--fs-sm);
   text-align: center;
 }
 
@@ -471,7 +473,7 @@ code {
   align-items: center;
   justify-content: space-between;
   gap: var(--space-5);
-  font-size: var(--fs-small);
+  font-size: var(--fs-sm);
   line-height: 1.5;
   border-radius: var(--radius-lg);
   padding: var(--space-4) var(--space-5);
@@ -505,7 +507,7 @@ code {
   display: grid;
   grid-template-columns: max-content minmax(0, 1fr);
   gap: var(--space-3) var(--space-6);
-  font-size: var(--fs-small);
+  font-size: var(--fs-sm);
 }
 .kv .k {
   color: var(--tx3);
@@ -537,12 +539,12 @@ code {
   border: 1px solid var(--bd2);
   border-radius: var(--radius-lg);
   box-shadow: var(--edge), var(--shadow);
-  font-size: var(--fs-body);
+  font-size: var(--fs-md);
 }
 .table th {
   text-align: left;
   font-family: var(--mono);
-  font-size: var(--fs-micro);
+  font-size: var(--fs-xs);
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.08em;
@@ -563,13 +565,13 @@ code {
 .table__num {
   text-align: right;
   font-family: var(--mono);
-  font-size: var(--fs-small);
+  font-size: var(--fs-sm);
   font-variant-numeric: tabular-nums;
 }
 
 .muted {
   color: var(--tx2);
-  font-size: var(--fs-small);
+  font-size: var(--fs-sm);
 }
 
 @media (max-width: 760px) {
@@ -603,7 +605,7 @@ code {
     flex: none;
     color: var(--tx3);
     font-family: var(--mono);
-    font-size: var(--fs-micro);
+    font-size: var(--fs-xs);
     text-transform: uppercase;
   }
   .banner {
@@ -617,8 +619,8 @@ code {
 
 .dtable-host { container-type: inline-size; }
 @container (max-width: 900px) {
-  .dtable__mobile-sort { display: flex; gap: 12px; align-items: flex-end; margin-bottom: 12px; }
-  .dtable__mobile-sort label { display: grid; gap: 6px; flex: 1; min-width: 0; color: var(--tx2); font-size: 12px; }
+  .dtable__mobile-sort { display: flex; gap: var(--space-5); align-items: flex-end; margin-bottom: var(--space-5); }
+  .dtable__mobile-sort label { display: grid; gap: var(--space-3); flex: 1; min-width: 0; color: var(--tx2); font-size: var(--fs-sm); }
   .dtable__mobile-sort :is(button, select) { min-height: 40px; }
   .dtable {
     border-radius: var(--radius-md);
@@ -639,11 +641,11 @@ code {
     flex-direction: column;
     align-items: flex-start;
     text-align: left;
-    gap: 5px;
+    gap: var(--space-2);
     white-space: normal;
     overflow: visible;
     text-overflow: clip;
-    padding-block: 6px;
+    padding-block: var(--space-3);
     overflow-wrap: anywhere;
   }
   .dtable__c > * { min-width: 0; overflow-wrap: anywhere; }
@@ -655,8 +657,23 @@ code {
     content: attr(data-label);
     color: var(--tx3);
     font-family: var(--mono);
-    font-size: var(--fs-micro);
+    font-size: var(--fs-xs);
     text-transform: uppercase;
   }
 
+}
+
+.dtable__pager { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4); margin-top: var(--space-5); font-size: var(--fs-sm); color: var(--tx2); }
+.dtable__pager > span { margin-right: auto; }
+/* A long table on a phone is a list of short cards; opening one shows the rest. */
+@container (max-width: 900px) {
+  .dtable--compact .dtable__row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 40px; align-items: start; }
+  .dtable--compact .dtable__c:first-child { grid-column: 1 / 3; }
+  .dtable--compact .dtable__togglecell { grid-column: 3; grid-row: 1; }
+  .dtable--compact .dtable__row:not(.dtable__row--open) .dtable__c--extra { display: none; }
+  .dtable--compact .dtable__c:first-child::before { display: none; }
+  .dtable:not(.dtable--compact) .dtable__row { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .dtable:not(.dtable--compact) .dtable__c:first-child { grid-column: auto; }
+  .dtable__c--wide { display: none; }
+  .dtable__c { justify-content: flex-start; }
 }
