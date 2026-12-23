@@ -32,7 +32,7 @@ function mountedPage() {
   const context = vm.createContext({
     Date, Promise, Number, Math, String, Array, Object, Node: Element,
     document: { createElement: () => new Element(), activeElement: null },
-    subscribe() {}, CONFIGURE_API_KEY: '', ENABLE_MINING: '',
+    subscribe() {}, CONFIGURE_API_KEY: '', miningGuide: { steps: [] }, copyBtn: () => new Element(), getApiKey: () => 'key', groupMiners: () => [],
     api: {
       identity: async () => ({ mining: node.mining }),
       tip: async () => null,
@@ -41,7 +41,7 @@ function mountedPage() {
       miningRewardAddress: async () => null,
     },
     makeTable: () => ({ update() {} }),
-    erg: String, num: String, bytes: String, dur: String, truncMiddle: String, blockTime: String,
+    erg: String, num: String, bytes: String, dur: String, truncMiddle: String, blockTime: String, ergText: String, difficultyText: String, hashrateText: String,
     minerNode: () => new Element(), poolLabel: () => '', fetchOwnPk() {}, ownPkHex: () => null,
     miningWork: () => new Element(), miningReward: () => new Element(),
     createMiningInspector: () => ({ refresh: async (candidate) => { refreshed.push(candidate); } }),

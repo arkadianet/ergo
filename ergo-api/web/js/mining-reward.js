@@ -1,4 +1,4 @@
-import { erg, num } from './format.js';
+import { ergText, num } from './format.js';
 
 // The emission API reports the miner share after the EIP-27 allocation.
 // Keep the two destinations explicit instead of presenting a combined payout.
@@ -15,7 +15,7 @@ export function miningReward(emission, context) {
     const term = document.createElement('dt');
     term.textContent = label;
     const detail = document.createElement('dd');
-    detail.textContent = `${erg(value).replace(/\.0$/, '')} ERG`;
+    detail.textContent = ergText(value);
     group.append(term, detail);
     amounts.append(group);
   };

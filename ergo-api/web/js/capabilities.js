@@ -43,8 +43,6 @@ export function indexStatusCopy(disabled, stale, indexer) {
   return `Search index: ${indexer.status || 'unknown'}.`;
 }
 
-export const ENABLE_MINING = 'This node does not serve mining work. Set enabled = true in the [mining] configuration table to hand out candidates to external miners.';
-
 // Shown on the Mining page while mining is off.
 export const miningGuide = {
   intro: 'To hand out work to miners, add this to ergo-node.toml with your own reward address, then restart the node.',

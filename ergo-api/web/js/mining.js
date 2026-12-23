@@ -3,12 +3,12 @@
 // "Your node" panel shows an explicit disabled state when identity.mining
 // is false. Network series follow the header tip; recently applied blocks
 // follow the local full-block tip independently while syncing.
-import { subscribe, CONFIGURE_API_KEY } from './auth.js';
+import { subscribe, getApiKey, CONFIGURE_API_KEY } from './auth.js';
 import { api } from './api-client.js';
-import { ENABLE_MINING } from './capabilities.js';
-import { makeTable } from './table.js';
-import { erg, num, bytes, dur, truncMiddle, blockTime } from './format.js';
-import { minerNode, poolLabel, fetchOwnPk, ownPkHex } from './miners.js';
+import { miningGuide } from './capabilities.js';
+import { makeTable, copyBtn } from './table.js';
+import { ergText, num, bytes, dur, truncMiddle, blockTime, difficultyText, hashrateText } from './format.js';
+import { minerNode, poolLabel, fetchOwnPk, ownPkHex, groupMiners } from './miners.js';
 import { miningWork } from './mining-work.js';
 import { miningReward } from './mining-reward.js';
 import { createMiningInspector } from './mining-inspector.js';
@@ -32,6 +32,12 @@ let recentRows = [];
 let lastFetchTip = 0;
 let lastRecentTip = 0;
 let distWindow = 720;
+const TOP_MINERS = 10;
+const MINER_PAGE = 25;
+let minerLimit = TOP_MINERS;
+let syncing = false;
+let policyPanel = null;
+let inspectorPanel = null;
 
 function el(tag, cls, text) {
   const e = document.createElement(tag);
@@ -52,16 +58,22 @@ function kvNode(label, value, color) {
   return r;
 }
 
-function hashrate(h) {
-  if (!Number.isFinite(h) || h <= 0) return '—';
-  const u = ['H/s', 'kH/s', 'MH/s', 'GH/s', 'TH/s', 'PH/s', 'EH/s'];
-  let i = 0;
-  let v = h;
-  while (v >= 1000 && i < u.length - 1) {
-    v /= 1000;
-    i++;
-  }
-  return `${v.toFixed(2)} ${u[i]}`;
+// Steps to turn mining on, with a block to paste and its copy button.
+function guideNode() {
+  const wrap = el('div', 'guide');
+  wrap.append(el('p', null, miningGuide.intro));
+  const code = el('pre', 'code-block');
+  const text = el('code', null, miningGuide.config);
+  text.tabIndex = 0;
+  code.append(text, copyBtn(miningGuide.config));
+  wrap.append(code);
+  const list = el('ul');
+  for (const step of miningGuide.steps) list.append(el('li', null, step));
+  wrap.append(list);
+  const link = el('a', 'ex-link', miningGuide.linkText);
+  link.href = miningGuide.link; link.target = '_blank'; link.rel = 'noopener noreferrer';
+  wrap.append(link);
+  return wrap;
 }
 
 export function mount(elRoot) {
@@ -83,7 +95,7 @@ export function mount(elRoot) {
         <div class="panel__head"><h2 class="panel__title">Network</h2></div>
         <div class="panel__body mn-network" data-net></div>
       </section>
-      <section class="panel mn-full">
+      <section class="panel mn-full" data-inspector-panel>
         <div class="panel__head"><h2 class="panel__title">Candidate contents</h2></div>
         <div class="panel__body" data-inspector></div>
       </section>
@@ -95,7 +107,7 @@ export function mount(elRoot) {
         <div class="panel__body" data-dist></div>
       </section>
       <section class="panel mn-full">
-        <div class="panel__head"><h2 class="panel__title">Recently applied blocks · local chain</h2></div>
+        <div class="panel__head"><h2 class="panel__title">Recently applied blocks</h2></div>
         <div class="panel__body" data-recent></div>
       </section>
     </div>`;
@@ -134,13 +146,14 @@ export function mount(elRoot) {
       { key: 'txs', label: 'Txs', width: 60, align: 'right', sort: (b) => b.txs },
       { key: 'size', label: 'Size', width: 80, align: 'right', render: (b) => bytes(b.size_bytes), sort: (b) => b.size_bytes },
       { key: 'miner', label: 'Miner', width: 150, render: (b) => minerNode(b.miner_address, b.miner_pk), sort: (b) => poolLabel(b.miner_address) || b.miner_address || '' },
-      { key: 'id', label: 'Block ID', render: (b) => blockLink(b, truncMiddle(b.header_id, 8, 8)), sort: (b) => b.header_id },
+      { key: 'id', label: 'Block ID', wideOnly: true, render: (b) => blockLink(b, truncMiddle(b.header_id, 8, 8)), sort: (b) => b.header_id },
     ],
-    { rowKey: (b) => b.header_id, initialSort: { key: 'height', dir: -1 } },
+    { rowKey: (b) => b.header_id, initialSort: { key: 'height', dir: -1 }, pageSize: 10, label: 'Recently applied blocks' },
   );
   inspector = createMiningInspector(elRoot.querySelector('[data-inspector]'));
-  fetchOwnPk();
-  elRoot.querySelector('.mn-grid').append(miningPolicy());
+  inspectorPanel = elRoot.querySelector('[data-inspector-panel]');
+  policyPanel = miningPolicy();
+  elRoot.querySelector('.mn-grid').append(policyPanel);
 }
 
 function blockLink(b, label) {
@@ -161,14 +174,19 @@ async function refetchStats() {
   }
 }
 
+export function onFast({ status }) {
+  if (status) syncing = status.sync_state !== 'at_tip';
+}
+
 export async function onSlow() {
   identity = await api.identity();
   const miningOn = !!identity?.mining;
+  if (miningOn) fetchOwnPk();
   const [tipNow, infoNow, cand, rew] = await Promise.all([
     api.tip(),
     info ? null : api.info(),
     miningOn ? api.miningCandidate() : null,
-    miningOn && !rewardAddr ? api.miningRewardAddress() : null,
+    miningOn && !rewardAddr && getApiKey() ? api.miningRewardAddress() : null,
   ]);
   if (tipNow) tip = tipNow;
   if (infoNow) info = infoNow;
@@ -219,28 +237,21 @@ function renderYourNode() {
   const workDetailsOpen = els.you.querySelector('.mining-work__details')?.open || false;
   els.you.replaceChildren();
   if (!identity || typeof identity.mining !== 'boolean') {
-    els.you.append(el('div', 'micro-label', 'Mining configuration unavailable. Retrying…'));
+    els.you.append(el('p', 'muted', 'Mining configuration unavailable. Retrying…'));
   } else if (!identity.mining) {
-    els.you.append(kvNode('mining', 'disabled', 'var(--tx3)'));
-    els.you.append(
-      el(
-        'div',
-        'micro-label',
-        ENABLE_MINING,
-      ),
-    );
+    els.you.append(kvNode('Mining', 'Off', 'var(--tx2)'), guideNode());
   } else {
-    els.you.append(kvNode('mining', 'enabled', 'var(--green)'));
+    els.you.append(kvNode('Mining', 'On', 'var(--green)'));
     els.you.append(miningWork(candidate, { observedAt: candidateSeqAt, detailsOpen: workDetailsOpen }));
     if (rewardAddr) {
       const a = el('a', 'ex-link', truncMiddle(rewardAddr, 10, 6));
       a.href = `#explorer/address/${rewardAddr}`;
-      els.you.append(kvNode('reward address', a));
+      els.you.append(kvNode('Reward address', a));
     }
     if (stats && ownPkHex()) {
       const mine = stats.miners.find((m) => m.pk === ownPkHex());
       els.you.append(
-        kvNode(`your blocks · last ${num(stats.blocks)}`, String(mine?.count || 0), 'var(--tx2)'),
+        kvNode(`Your blocks · last ${num(stats.blocks)}`, String(mine?.count || 0), 'var(--tx2)'),
       );
     }
     const foot = el('div', 'ov-foot');
@@ -249,29 +260,86 @@ function renderYourNode() {
   }
 }
 
+function minerRow(label, count, total, max) {
+  const row = el('li', 'mn-row');
+  const name = el('span', 'mn-row__label');
+  name.append(label);
+  const bar = el('div', 'mn-bar');
+  const fill = el('div', 'mn-bar__fill');
+  // Bars compare miners with each other; the share is the printed number.
+  fill.style.width = `${max ? 100 * count / max : 0}%`;
+  bar.append(fill);
+  row.append(name, bar, el('span', 'mn-row__count', `${num(count)} · ${(100 * count / total).toFixed(1)}%`));
+  return row;
+}
+
+function renderMiners() {
+  // A rebuild would drop keyboard focus out of the list.
+  if (els.dist.contains(document.activeElement)) return;
+  els.dist.replaceChildren();
+  const groups = groupMiners(stats?.miners);
+  if (!groups.length) { els.dist.append(el('p', 'muted', 'No miner data yet.')); return; }
+  const total = stats.blocks || groups.reduce((a, g) => a + g.count, 0);
+  const share = (list) => `${(100 * list.reduce((a, g) => a + g.count, 0) / total).toFixed(1)}%`;
+  const facts = el('dl', 'mn-facts');
+  for (const [label, value] of [
+    ['Largest share', share(groups.slice(0, 1))], ['Top 3 together', share(groups.slice(0, 3))],
+    ['Miners and pools', num(groups.length)], ['Found one block', num(groups.filter((g) => g.count === 1).length)],
+  ]) { const cell = el('div'); cell.append(el('dt', null, label), el('dd', null, value)); facts.append(cell); }
+  const shown = groups.slice(0, minerLimit);
+  const rest = groups.slice(minerLimit);
+  const restCount = rest.reduce((a, g) => a + g.count, 0);
+  const max = Math.max(groups[0].count, restCount);
+  const list = el('ol', 'mn-list');
+  for (const g of shown) {
+    const label = minerNode(g.address, g.pk, { head: 8, tail: 6 });
+    if (g.addresses > 1) label.append(el('span', 'mn-row__note', `${g.addresses} addresses`));
+    list.append(minerRow(label, g.count, total, max));
+  }
+  if (rest.length) {
+    const row = minerRow(`${num(rest.length)} other miners`, restCount, total, max);
+    row.classList.add('mn-row--rest');
+    list.append(row);
+  }
+  const pager = el('div', 'dtable__pager');
+  const button = (text, next) => {
+    const b = el('button', 'btn btn--ghost', text);
+    b.type = 'button';
+    b.onclick = () => { minerLimit = next; b.blur(); renderMiners(); els.dist.querySelector('.dtable__pager button')?.focus({ preventScroll: true }); };
+    pager.append(b);
+  };
+  if (rest.length) button(`Show ${Math.min(MINER_PAGE, rest.length)} more`, minerLimit + MINER_PAGE);
+  if (minerLimit > TOP_MINERS) button('Show the top 10', TOP_MINERS);
+  els.dist.append(facts, list, pager);
+}
+
 function render() {
   if (!els) return;
-  els.sub.textContent = stats
-    ? `${stats.miners.length} miners · ${num(stats.blocks)} headers through height ${num(stats.tip_height)}`
-    : '';
+  // While headers are still arriving these figures describe that past height.
+  const asOf = syncing && tip?.best_header?.timestamp_unix_ms
+    ? `Chain figures are as of block ${num(tip.best_header.height)}, ${blockTime(tip.best_header.timestamp_unix_ms)}, not today's network.` : '';
+  els.sub.textContent = asOf || (stats ? `${num(stats.blocks)} headers through height ${num(stats.tip_height)}` : '');
+  const off = identity?.mining === false;
+  if (inspectorPanel) inspectorPanel.hidden = off;
+  if (policyPanel) policyPanel.hidden = off;
   renderYourNode();
 
   // ---- Network ----
   els.net.replaceChildren();
   const diffStr = tip?.best_header?.difficulty;
-  // difficulty is a decimal string that can exceed 2^53 — show verbatim.
-  els.net.append(kvNode('difficulty', diffStr ?? '—'));
+  // The exact decimal string can exceed 2^53; it stays in the tooltip.
+  const difficulty = kvNode('Difficulty', difficultyText(diffStr));
+  if (diffStr != null) difficulty.title = `Exact difficulty: ${diffStr}`;
+  els.net.append(difficulty);
   const tgtS = Math.max(1, (info?.target_block_interval_ms ?? 120000) / 1000);
   if (diffStr != null) {
-    // Approximate parse is fine at display precision (chart.js precedent);
-    // the verbatim string is one row above.
-    els.net.append(kvNode('est. network hashrate', hashrate(Number(diffStr) / tgtS)));
+    els.net.append(kvNode('Estimated hashrate', hashrateText(Number(diffStr) / tgtS)));
   }
   const tipH = tip?.best_header?.height ?? 0;
   if (tipH) {
     const toGo = EPOCH - (tipH % EPOCH);
     els.net.append(kvNode('Header height', num(tipH)));
-    els.net.append(kvNode('Next difficulty epoch', `${num(toGo)} blocks · ${dur(Math.round(toGo * tgtS))} at target pace`));
+    els.net.append(kvNode('Next difficulty epoch', `${num(toGo)} ${toGo === 1 ? 'block' : 'blocks'} · about ${dur(Math.round(toGo * tgtS))}`));
   }
   if (emission) {
     els.net.append(miningReward(emission, 'header'));
@@ -280,32 +348,14 @@ function render() {
     if (issued > 0) {
       els.net.append(
         kvNode(
-          'supply issued',
-          `${erg(emission.totalCoinsIssued)} ERG · ${((100 * issued) / (issued + remain)).toFixed(2)}%`,
+          'Supply issued',
+          `${ergText(emission.totalCoinsIssued, 0)} · ${((100 * issued) / (issued + remain)).toFixed(2)}%`,
         ),
       );
     }
   }
 
-  // ---- Miner distribution ----
-  els.dist.replaceChildren();
-  if (!stats?.miners?.length) {
-    els.dist.append(el('div', 'micro-label', 'no data yet'));
-  } else {
-    const total = stats.blocks || stats.miners.reduce((a, m) => a + m.count, 0);
-    for (const m of stats.miners) {
-      const row = el('div', 'mn-row');
-      const label = el('span', 'mn-row__label');
-      label.append(minerNode(m.address, m.pk, { head: 8, tail: 6 }));
-      const bar = el('div', 'mn-bar');
-      const fill = el('div', 'mn-bar__fill');
-      const pct = total ? (100 * m.count) / total : 0;
-      fill.style.width = `${pct}%`;
-      bar.append(fill);
-      row.append(label, bar, el('span', 'mn-row__count', `${num(m.count)} · ${pct.toFixed(1)}%`));
-      els.dist.append(row);
-    }
-  }
+  renderMiners();
 
   // ---- Recent blocks ----
   recentTable.update(recentRows);
