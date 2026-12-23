@@ -32,7 +32,7 @@
      "uid": "${datasource}"
     },
     "query": {
-     "query": "label_values(ergo_node_uptime_seconds, job)",
+     "query": "label_values(up{job=~\".*ergo.*\"}, job)",
      "refId": "job"
     },
     "refresh": 2,
@@ -48,7 +48,7 @@
      "uid": "${datasource}"
     },
     "query": {
-     "query": "label_values(ergo_node_uptime_seconds{job=\"$job\"}, instance)",
+     "query": "label_values(up{job=\"$job\"}, instance)",
      "refId": "instance"
     },
     "refresh": 2,
@@ -121,6 +121,17 @@
          "index": 1
         }
        }
+      },
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "No data",
+         "color": "#808080",
+         "index": 2
+        }
+       }
       }
      ]
     },
@@ -178,7 +189,19 @@
        }
       ]
      },
-     "mappings": []
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "No data",
+         "color": "#808080",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -242,7 +265,19 @@
        }
       ]
      },
-     "mappings": [],
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "No data",
+         "color": "#808080",
+         "index": 0
+        }
+       }
+      }
+     ],
      "decimals": 0
     },
     "overrides": []
@@ -307,7 +342,19 @@
        }
       ]
      },
-     "mappings": [],
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "No data",
+         "color": "#808080",
+         "index": 0
+        }
+       }
+      }
+     ],
      "decimals": 0
     },
     "overrides": []
@@ -372,7 +419,19 @@
        }
       ]
      },
-     "mappings": []
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "No data",
+         "color": "#808080",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -428,7 +487,19 @@
        }
       ]
      },
-     "mappings": []
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "No data",
+         "color": "#808080",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -497,6 +568,17 @@
          "text": "Wedged",
          "color": "red",
          "index": 1
+        }
+       }
+      },
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "No data",
+         "color": "#808080",
+         "index": 2
         }
        }
       }
@@ -571,6 +653,17 @@
          "index": 1
         }
        }
+      },
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "No data",
+         "color": "#808080",
+         "index": 2
+        }
+       }
       }
      ]
     },
@@ -632,7 +725,19 @@
        }
       ]
      },
-     "mappings": []
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "No data",
+         "color": "#808080",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -692,7 +797,19 @@
        }
       ]
      },
-     "mappings": []
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "No data",
+         "color": "#808080",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -748,7 +865,19 @@
        }
       ]
      },
-     "mappings": []
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "No data",
+         "color": "#808080",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
@@ -808,7 +937,19 @@
        }
       ]
      },
-     "mappings": []
+     "mappings": [
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "No data",
+         "color": "#808080",
+         "index": 0
+        }
+       }
+      }
+     ]
     },
     "overrides": []
    },
