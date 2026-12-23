@@ -139,10 +139,23 @@ node checks and sends it.
      -H 'Content-Type: application/octet-stream' --data-binary @signed.bin
    ```
 
-   `200` returns the `tx_id`. `400` means the transaction was refused; `reason`
-   says why. After `503`, `504` or a lost connection the result is unknown:
-   check the status first, and send only the **same** bytes again.
-   `POST /api/v1/transactions/check` runs the same checks without sending.
+   `200` returns the `tx_id`. **No other answer proves that the payment failed.**
+   After any error or a lost connection, read the
+   [status](#track-it) of the `tx_id` before you do anything else:
+
+   - `pending` or `confirmed`: the payment is on its way. Do not pay again.
+   - `unknown`: fix the cause if you can, wait, and send the **same** bytes again.
+
+   A `400` needs the same care as a `503`. Sending a transaction that is already
+   in the mempool gives `400` with the reason `bad_request`. So do temporary
+   conditions: the node is still syncing, its mempool is full, or its
+   validation budget for this block is used up. `unresolved_input` is also the
+   answer for a transaction that has already confirmed, because its inputs are
+   spent. `detail` sometimes says more, and is often empty. Record the whole
+   answer.
+
+   `POST /api/v1/transactions/check` runs the same checks without sending, and
+   its `400` has the same limits.
 
 `POST /transactions` accepts signed transactions as JSON in the Scala form.
 
@@ -158,9 +171,15 @@ Build the next payment only from boxes that no pending payment uses.
 | `confirmed` | In a block. Has `inclusion_height`, `header_id` and `confirmations`. |
 | `unknown` | Neither. It may have been dropped, or never arrived. |
 
+`confirmed` needs the indexer. While the indexer is off or catching up, a
+confirmed transaction also shows as `unknown`, so first check that
+`/api/v1/indexer/status` says `caughtUp`. Without the indexer, look for the
+`tx_id` in the blocks that you follow.
+
 `unknown` does not mean that the payment failed. Another node may still have the
 transaction. Send the same signed bytes again. To pay with a new transaction,
-make it spend at least one of the same boxes, so that only one can confirm.
+whatever the last answer was, make it spend at least one of the same boxes, so
+that only one can confirm.
 
 A confirmed transaction can return to `pending` or `unknown` after a reorg.
 
