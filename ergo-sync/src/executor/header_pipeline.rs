@@ -908,9 +908,9 @@ impl SyncExecutor {
     /// headers whose parent is neither in our store nor the id of another
     /// buffered orphan. "Root" parents — the points where the orphan chain
     /// dangles into nothing. For a header whose parent is stored but whose
-    /// difficulty context is not, the request is for the missing ancestor. Groups by the peer that originally delivered
-    /// each orphan so we ask the peer that has the chain; deduplicates
-    /// per-peer parent sets.
+    /// difficulty context is not, the request is for the missing ancestor.
+    /// Groups by the peer that originally delivered each orphan so we ask the
+    /// peer that has the chain; deduplicates per-peer parent sets.
     fn request_orphan_root_parents(
         &self,
         store: &ergo_state::StateBackendKind,

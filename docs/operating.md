@@ -224,11 +224,11 @@ Operator notes:
   setting. Lower it for a faster but less-corroborated apply; raise it for
   stronger multi-peer confirmation at the cost of a longer wait. It must be
   at least `1`.
-- The NiPoPoW bootstrap is only safe to resume from a clean data directory
-  or from a store that has already completed bootstrap. If headers were
-  downloaded but no full block was applied (a partial header sync), the node
-  **refuses to boot** and asks you to clear the data directory or remove the
-  bootstrap flag. Start the combined bootstrap from an empty `data_dir`.
+- Start the combined bootstrap from an empty `data_dir`. After the proof has
+  been applied the node can be stopped and started again at any time; a
+  snapshot download that was not finished starts over. A directory that holds
+  headers from an ordinary header sync but no proof and no full block makes
+  the node **refuse to boot**: clear it or remove the bootstrap flag.
 - The Mode 2 trust caveat above still applies: cross-check the installed
   UTXO root before trusting the state.
 - This recipe cannot be combined with a `[chain] checkpoint` (R6, above) —
