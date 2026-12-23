@@ -39,6 +39,23 @@ const INFO_REFRESH_MS = 30_000;
 // Status heartbeat for conn-dot / peer+mempool counts (not tip or uptime).
 const STATUS_REFRESH_MS = 5_000;
 const SLOW_REFRESH_MS = 4_000;
+// After a while without input the page is only being glanced at. It still stays
+// inside the 15 seconds after which pages call their data stale.
+const IDLE_AFTER_MS = 180_000;
+const IDLE_STATUS_MS = 10_000;
+const IDLE_SLOW_MS = 12_000;
+let lastInputAt = Date.now();
+const idle = () => Date.now() - lastInputAt > IDLE_AFTER_MS;
+
+// Runs `task` on a cadence that follows attention. A hidden tab asks nothing.
+function poll(task, activeMs, idleMs) {
+  let last = Date.now();
+  setInterval(() => {
+    if (document.visibilityState === 'hidden' || Date.now() - last < (idle() ? idleMs : activeMs)) return;
+    last = Date.now();
+    task();
+  }, 1000);
+}
 let cachedInfo = null;
 let lastInfoAt = 0;
 // Holds the section name whose onSlow() is in flight, so a 4 s tick can't
@@ -214,8 +231,22 @@ function boot() {
     search();
   });
   fast();
-  setInterval(fast, STATUS_REFRESH_MS);
-  setInterval(slow, SLOW_REFRESH_MS);
+  poll(fast, STATUS_REFRESH_MS, IDLE_STATUS_MS);
+  poll(slow, SLOW_REFRESH_MS, IDLE_SLOW_MS);
+  const wake = () => {
+    const wasIdle = idle();
+    lastInputAt = Date.now();
+    if (wasIdle) { fast(); slow(); }
+  };
+  for (const type of ['pointerdown', 'pointermove', 'keydown', 'wheel', 'touchstart']) {
+    window.addEventListener(type, wake, { passive: true });
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') return;
+    lastInputAt = Date.now();
+    fast();
+    slow();
+  });
   setInterval(tickClock, 1000);
   tickClock();
 }

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { syncLayers } from '../js/sync-rings.js';
+import { syncLayers, networkHeight, syncPhase, ProgressMeter, timeLeft, percentText } from '../js/sync-rings.js';
 
 const ready = { reachable: true, status: { sync_state: 'at_tip', best_full_block_height: 100, best_header_height: 100 }, sync: { headers_chain_synced: true }, indexerHealth: { status: 'caughtUp' }, indexer: { status: 'caughtUp', indexedHeight: 100, fullHeight: 100 } };
 
@@ -50,4 +50,80 @@ test('a failed health read leaves the caught-up search ring unavailable', () => 
   const index = syncLayers({ ...ready, indexerHealth: null })[2];
   assert.equal(index.state, 'unknown');
   assert.equal(index.text, 'Unavailable');
+});
+
+const DAY = 86_400_000;
+const syncing = (over = {}) => ({ status: { sync_state: 'syncing', best_header_height: 943_245, best_full_block_height: 0 }, sync: { headers_chain_synced: false },
+  position: { median_peer_height: 1_944_459, peers_sampled: 36 }, identity: {}, ...over });
+
+test('the header target is the peer median, or block times when too few peers answer', () => {
+  const now = 1_700_000_000_000;
+  assert.deepEqual(networkHeight({ position: { median_peer_height: 500, peers_sampled: 3 }, best: 100 }, now), { height: 500, source: 'peers' });
+  const tip = { best_header: { height: 100, timestamp_unix_ms: now - DAY } };
+  // A median from two peers, or one that is not ahead of us, proves nothing.
+  for (const position of [{ median_peer_height: 500, peers_sampled: 2 }, { median_peer_height: 90, peers_sampled: 30 }, null]) {
+    assert.deepEqual(networkHeight({ position, tip, info: { target_block_interval_ms: 120_000 }, best: 100 }, now), { height: 820, source: 'time' });
+  }
+  assert.equal(networkHeight({ best: 100 }, now), null);
+});
+
+test('a genesis sync measures headers against the network, not blocks against local headers', () => {
+  const phase = syncPhase(syncing());
+  assert.equal(phase.id, 'headers');
+  assert.equal(phase.target, 1_944_459);
+  assert.equal(phase.remaining, 1_944_459 - 943_245);
+  assert.equal(Math.round(phase.percent), 49);
+  const layers = syncLayers({ ...syncing(), headerTarget: phase.network.height });
+  assert.equal(layers[0].text, '48.50%');
+  assert.equal(layers[1].text, 'Not started');
+});
+
+test('blocks follow headers, then the search index, then the tip', () => {
+  const status = { sync_state: 'syncing', best_header_height: 1000, best_full_block_height: 400 };
+  assert.deepEqual([syncPhase({ status, sync: { headers_chain_synced: true } })].map((p) => [p.id, p.target, p.percent]), [['blocks', 1000, 40]]);
+  const tip = { sync_state: 'at_tip', best_header_height: 1000, best_full_block_height: 1000 };
+  const index = { indexer: { status: 'syncing', indexedHeight: 600, fullHeight: 1000 }, indexerHealth: { status: 'syncing' } };
+  assert.equal(syncPhase({ status: tip, sync: { headers_chain_synced: true }, ...index }).id, 'index');
+  assert.equal(syncPhase({ status: tip, sync: { headers_chain_synced: true } }).id, 'tip');
+  // One block behind right after a new block is not a phase of its own.
+  const step = { indexer: { status: 'syncing', indexedHeight: 999, fullHeight: 1000 }, indexerHealth: { status: 'syncing', indexedHeight: 999 } };
+  assert.equal(syncPhase({ status: tip, sync: { headers_chain_synced: true }, ...step }).id, 'tip');
+  assert.equal(syncPhase({}), null);
+});
+
+test('snapshot sync counts chunks and has no percentage before the download', () => {
+  const boot = { phase: 'downloading_chunks', chunks_received: 4096, chunks_total: 16384, popow_phase: 'applied' };
+  const status = { sync_state: 'stalled', best_header_height: 1_932_288, best_full_block_height: 0, bootstrap: boot };
+  const phase = syncPhase({ status });
+  assert.deepEqual([phase.id, phase.unit, phase.percent, phase.remaining], ['snapshot', 'chunks', 25, 12288]);
+  assert.equal(syncPhase({ status: { ...status, bootstrap: { phase: 'discovery', chunks_received: 0, chunks_total: 0 } } }).percent, null);
+  assert.equal(syncPhase({ status: { ...status, bootstrap: { phase: 'discovery', popow_phase: 'requesting' } } }).id, 'proof');
+  assert.equal(syncPhase({ status: { ...status, bootstrap: { phase: 'post_install_catchup' } }, sync: { headers_chain_synced: true } }).id, 'blocks');
+});
+
+test('a rate needs ten seconds and never spans a restart, a phase change or a gap', () => {
+  const meter = new ProgressMeter();
+  meter.record('headers', 100, 0);
+  meter.record('headers', 300, 5_000);
+  assert.equal(meter.rate(5_000), null);
+  meter.record('headers', 500, 10_000);
+  assert.deepEqual(meter.rate(10_000), { perSecond: 40, seconds: 10 });
+  assert.equal(meter.advancing(10_000), true);
+  assert.equal(meter.advancing(80_000), false);
+  for (const [key, value, at] of [['headers', 50, 15_000], ['blocks', 5000, 15_000], ['headers', 9000, 200_000]]) {
+    const copy = Object.assign(new ProgressMeter(), { key: meter.key, samples: [...meter.samples], advancedAt: meter.advancedAt });
+    copy.record(key, value, at);
+    assert.equal(copy.samples.length, 1);
+    assert.equal(copy.rate(at), null);
+  }
+});
+
+test('time left is coarse and absent when nothing moves', () => {
+  assert.equal(timeLeft(1000, 0), null);
+  assert.equal(timeLeft(0, 10), null);
+  assert.equal(timeLeft(600, 10), 'about a minute');
+  assert.equal(timeLeft(24_000, 10), 'about 40 min');
+  assert.equal(timeLeft(114_000, 10), 'about 3 h 10 min');
+  assert.equal(timeLeft(3_456_000, 10), 'about 4 days');
+  assert.equal(percentText(99.9999), '99.99%');
 });

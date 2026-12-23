@@ -2,16 +2,17 @@
 // The summary is patched in place; detailed panels use the slow tick.
 import { api } from './api-client.js';
 import { lineChart, barChart } from './chart.js';
-import { num, bytes, dur } from './format.js';
-import { subscribe, promptAuthorize } from './auth.js';
+import { num, bytes, dur, difficultyText, hashrateText } from './format.js';
+import { subscribe, promptAuthorize, getApiKey } from './auth.js';
 import { fetchOwnPk, ownPkHex } from './miners.js';
 import { createChannelSub } from './ws-client.js';
 import { blockRejectionState, hasActiveNodeIssue, nodeGuidance } from './node-guidance.js';
 import { recentChain, nodeEvents } from './chain-activity.js';
-import { syncLayers } from './sync-rings.js';
+import { syncLayers, syncPhase, percentText, timeLeft, ProgressMeter } from './sync-rings.js';
+import { indexView } from './capabilities.js';
 import { miningWork } from './mining-work.js';
 import { miningReward } from './mining-reward.js';
-import { createRentSource, rentForecastView } from './storage-rent.js';
+import { createRentSource, rentAccess, rentForecastView } from './storage-rent.js';
 
 const rentSource = createRentSource(api);
 
@@ -27,7 +28,7 @@ const state = {
   httpHeight: null,
   httpHeightAt: 0,
   identity: null,
-  peerDist: null,
+  position: null,
   lastBlockMs: null,
   lastHeight: null,
   reachable: null,
@@ -35,24 +36,16 @@ const state = {
 let root = null;
 let viewMode = localStorage.getItem('ergo.ovview') || 'cockpit';
 let derivedTick = null;
-let progressSamples = [];
+const meter = new ProgressMeter();
 
-function recordProgress(height, now = Date.now()) {
-  if (!Number.isFinite(height) || state.reachable === false) return;
-  const last = progressSamples.at(-1);
-  // A reorg, restart, or long pause must not manufacture a throughput spike.
-  if (last && (height < last.height || now - last.time > 15000)) progressSamples = [];
-  if (!progressSamples.length || now - progressSamples.at(-1).time >= 1000) {
-    progressSamples.push({ height, time: now });
-    progressSamples = progressSamples.filter((p) => now - p.time <= 60000);
-  }
-}
-
-function recentPace(now = Date.now()) {
-  const first = progressSamples[0];
-  const last = progressSamples.at(-1);
-  if (!first || !last || now - last.time > 15000 || last.time - first.time < 10000) return null;
-  return { rate: (last.height - first.height) / ((last.time - first.time) / 1000), seconds: Math.round((last.time - first.time) / 1000) };
+// Which stage is running, from everything read so far. Heights pushed over the
+// WebSocket are newer than the last status response, so they win.
+function currentPhase() {
+  if (!state.status) return null;
+  const applied = displayHeight();
+  const status = applied == null ? state.status : { ...state.status, best_full_block_height: applied,
+    best_header_height: Math.max(state.status.best_header_height ?? 0, applied) };
+  return syncPhase({ ...state, ...state._slow, status });
 }
 
 function handleBlocksFrame(frame) {
@@ -64,7 +57,14 @@ function handleBlocksFrame(frame) {
   state.wsLastEventAt = Date.now();
   push(hist.height, h);
   onFast({ status: state.status, info: state.info });
+  // At the tip a block is worth an immediate refresh. During sync blocks arrive
+  // by the hundred and the regular tick is enough.
+  if (state.status?.sync_state === 'at_tip' && !blockRefresh) blockRefresh = setTimeout(() => {
+    blockRefresh = null;
+    if (document.visibilityState !== 'hidden' && derivedTick) onSlow();
+  }, 400);
 }
+let blockRefresh = null;
 
 const blocksWs = createChannelSub({
   id: 'overview-blocks',
@@ -87,13 +87,7 @@ function paintDerived() {
   if (started) {
     setText('[data-k="up"]', dur(Math.max(0, Math.floor((Date.now() - started) / 1000))));
   }
-  const pace = state.reachable === false ? null : recentPace();
-  const atTip = state.reachable !== false && state.status?.sync_state === 'at_tip';
-  setText('[data-pace-label]', atTip ? 'Chain activity' : 'Processing pace');
-  setText('[data-sync-pace]', state.reachable === false ? 'Unavailable' : atTip ? 'Following the chain' : pace ? `${pace.rate.toFixed(1)} blocks/s` : 'Measuring…');
-  setText('[data-sync-pace-note]', state.reachable === false ? 'Unavailable while disconnected' : atTip ? 'Idle time between blocks is normal' : pace ? `Observed over ${pace.seconds}s · not an ETA` : 'Requires 10 seconds of continuous data');
-  const duration = state.status?.last_apply_duration_ms;
-  setText('[data-apply-duration]', state.status?.last_applied_height > 0 && duration != null ? `${num(duration)} ms` : '—');
+  paintFacts();
 }
 
 function startDerivedTick() {
@@ -113,18 +107,6 @@ function parseDiff(s) {
   const n = Number(s);
   return Number.isFinite(n) && n > 0 ? n : null;
 }
-function fmtSI(d, units) {
-  if (d == null || !Number.isFinite(d) || d <= 0) return '—';
-  let i = 0;
-  let v = d;
-  while (v >= 1000 && i < units.length - 1) {
-    v /= 1000;
-    i++;
-  }
-  return v.toFixed(2) + units[i];
-}
-const fmtDiff = (d) => fmtSI(d, ['', 'K', 'M', 'G', 'T', 'P', 'E', 'Z', 'Y']);
-const fmtHr = (h) => fmtSI(h, ['H/s', 'KH/s', 'MH/s', 'GH/s', 'TH/s', 'PH/s', 'EH/s']);
 function deriveHr(diff, info) {
   const s = Math.max(1, (info?.target_block_interval_ms ?? 120000) / 1000);
   return diff / s;
@@ -172,9 +154,7 @@ export function mount(el) {
   el.innerHTML = `
     <div class="pg-head pg-head--flush ov-top">
       <div>
-        <div class="ov-eyebrow">NODE WORKSPACE</div>
         <h1 class="pg-title">Overview</h1>
-        <p class="ov-intro">Chain progress, service readiness and recent activity.</p>
         <div class="ov-ident" data-ident hidden>
           <span class="ov-ident__mode" data-ident-mode>—</span>
           <span class="ov-ident__chips" data-ident-chips></span>
@@ -185,36 +165,24 @@ export function mount(el) {
         <button class="tab" type="button" data-view="charts">Chain analytics</button>
       </div>
     </div>
-    <section class="ov-sync" aria-label="Synchronization status" data-sync-tone="loading">
+    <section class="ov-sync" aria-label="Synchronization status" data-sync-tone="loading" data-size="full">
+      <div class="ov-ring">
+        <svg viewBox="0 0 120 120" aria-hidden="true"><circle class="ov-ring__base" cx="60" cy="60" r="52"/><circle class="ov-ring__value" data-ring cx="60" cy="60" r="52" pathLength="100" stroke-dasharray="0 100"/><path class="ov-ring__check" d="m40 61 14 14 27-29"/></svg>
+        <strong data-sync-percent>—</strong>
+      </div>
       <div class="ov-sync__summary">
-      <div class="ov-sync__top">
-        <div>
-          <div class="ov-sync__status" role="status" data-sync-label>Connecting to your node</div>
-          <h2 data-sync-title>Waiting for sync status</h2>
-          <p data-sync-copy>Progress will appear when the node responds.</p>
-          <button class="btn btn--ghost ov-sync__action" type="button" data-guidance-action hidden></button>
-        </div>
-        <div class="ov-sync__percent">
-          <svg class="ov-orbit ov-orbit--layers" viewBox="0 0 220 220" role="img" aria-label="Waiting for sync stage data" data-sync-rings>
-            ${[['headers', 99], ['blocks', 90], ['index', 81]].map(([id, radius]) => `<circle class="ov-orbit__base" cx="110" cy="110" r="${radius}"/><circle class="ov-orbit__value" data-ring="${id}" data-state="unknown" cx="110" cy="110" r="${radius}" pathLength="100" stroke-dasharray="0 100"/>`).join('')}
-          </svg>
-          <div class="ov-orbit__label"><span class="ov-orbit__caption">BLOCKS</span><strong data-sync-percent>—</strong><span>of headers</span></div>
-        </div>
+        <div class="ov-sync__status" role="status" data-sync-label>Connecting to your node</div>
+        <h2 data-sync-title>Waiting for sync status</h2>
+        <p data-sync-copy>Progress will appear when the node responds.</p>
+        <button class="btn btn--ghost ov-sync__action" type="button" data-guidance-action hidden></button>
       </div>
-      <div class="ov-ring-legend" aria-label="Sync stages, outer to inner">
-        ${[['headers', 'Headers', 'Outer'], ['blocks', 'Blocks', 'Middle'], ['index', 'Search index', 'Inner']].map(([id, label, position]) => `<div data-ring-legend="${id}" data-state="unknown"><span class="ov-ring-legend__name">${label}<small>${position}</small></span><strong data-ring-state="${id}">Unavailable</strong></div>`).join('')}
+      <ol class="ov-stages" aria-label="Sync stages" data-stages></ol>
+      <div class="ov-sync__progress" data-sync-measure hidden>
+        <div class="ov-sync__counts"><strong data-k="value"></strong> <span data-sync-target></span></div>
+        <div class="gauge" role="progressbar" aria-label="Progress of the current step" aria-valuemin="0" aria-valuemax="100" data-sync-progress><div class="gauge__fill" data-sync-fill></div></div>
       </div>
-      <div class="gauge ov-sync__track" role="progressbar" aria-label="Blocks applied against known headers" aria-valuemin="0" aria-valuemax="100" data-sync-progress><div class="gauge__fill" data-sync-fill></div></div>
-      <div class="ov-sync__bottom">
-        <span><b data-k="height">—</b> <span class="muted">blocks applied /</span> <b data-sync-target>—</b></span>
-        <span data-sync-remaining>Waiting for data</span>
-      </div>
-      </div>
-      <div class="ov-sync__insights">
-        <div><span class="ov-insight-label" data-pace-label>Processing pace</span><strong data-sync-pace>Measuring…</strong><span data-sync-pace-note>Requires 10 seconds of continuous data</span></div>
-        <div><span class="ov-insight-label">Last block processing</span><strong data-apply-duration>—</strong><span>Time spent applying one block</span></div>
-        <div><span class="ov-insight-label">Search index</span><strong data-index-state>Checking…</strong><span data-index-note>Address, box and token lookup availability</span></div>
-      </div>
+      <dl class="ov-sync__facts" data-sync-facts></dl>
+      <p class="ov-sync__note" data-sync-note hidden></p>
     </section>
     <div class="ov-alerts" data-node-alerts role="status" hidden></div>
     <details class="ov-diagnostics" data-node-diagnostics hidden>
@@ -272,7 +240,7 @@ export function mount(el) {
   const prompt = root.querySelector('[data-auth-prompt]');
   if (prompt) {
     const txt = document.createElement('span');
-    txt.textContent = 'Read-only access · Authorize to manage voting.';
+    txt.textContent = 'Read-only access. Authorize to see logs and mining work, or to change votes.';
     const btn = document.createElement('button');
     btn.className = 'btn btn--ghost btn--sm';
     btn.type = 'button';
@@ -332,39 +300,40 @@ function renderIdentity() {
     return;
   }
   wrap.hidden = false;
-  modeEl.textContent = id.mode || '—';
+  const mode = id.mode || '—';
+  modeEl.textContent = bootstrapRunning() ? mode.split(' · ').filter((part) => !part.endsWith('-bootstrapped')).join(' · ') : mode;
   chips.replaceChildren();
-  chips.append(chip('mining', !!id.mining), chip('extra-index', !!id.extra_index_enabled));
+  chips.append(chip('Mining', !!id.mining), chip('Search index', !!id.extra_index_enabled));
   // verify-tx is the validation-core signal; flag it like the others.
   const vtx = document.createElement('span');
   vtx.className = `pill ${id.verify_transactions ? 'pill--ok' : 'pill--warn'}`;
-  vtx.textContent = id.verify_transactions ? 'verify-tx on' : 'verify-tx off';
+  vtx.textContent = id.verify_transactions ? 'Transaction checks on' : 'Transaction checks off';
   chips.append(vtx);
-  // Bootstrap provenance is only meaningful when a jump actually ran;
-  // surface a chip per active source rather than two perpetual "off"s.
-  if (id.utxo_bootstrap) {
+  // How the chain state was obtained, once it is there. While the bootstrap is
+  // still running the configuration alone proves nothing.
+  if (id.utxo_bootstrap || id.nipopow_bootstrap) {
     const b = document.createElement('span');
     b.className = 'pill';
-    b.textContent = 'utxo-bootstrapped';
+    b.textContent = bootstrapRunning() ? 'Snapshot sync running' : id.utxo_bootstrap ? 'Started from a state snapshot' : 'Started from a chain proof';
     chips.append(b);
   }
-  if (id.nipopow_bootstrap) {
-    const b = document.createElement('span');
-    b.className = 'pill';
-    b.textContent = 'popow-bootstrapped';
-    chips.append(b);
-  }
+}
+
+function bootstrapRunning() {
+  const phase = state.status?.bootstrap?.phase;
+  return !!phase && phase !== 'post_install_catchup';
 }
 
 // ---- KPI band (1 Hz) ----
 export function onFast({ status, info, reachable }) {
   if (reachable !== undefined) state.reachable = reachable;
   if (info?.started_at_unix_ms && state.info?.started_at_unix_ms && info.started_at_unix_ms !== state.info.started_at_unix_ms) {
-    progressSamples = [];
     state.wsHeight = null;
     state.httpHeight = null;
   }
+  const wasBootstrapping = bootstrapRunning();
   if (status) state.status = status;
+  if (bootstrapRunning() !== wasBootstrapping) renderIdentity();
   if (info) state.info = info;
   const s = state.status;
   const i = state.info;
@@ -372,19 +341,17 @@ export function onFast({ status, info, reachable }) {
 
   noteHttpHeight(s);
   const blkH = displayHeight();
-  const rawHdrH = s?.best_header_height ?? null;
-  const hdrH = rawHdrH != null ? Math.max(rawHdrH, blkH ?? 0) : null;
-  const idx = state._slow?.indexer;
-  const guidance = nodeGuidance({ reachable: state.reachable, status: s, indexer: idx, indexerHealth: state._slow?.indexerHealth, identity: state.identity });
-  setText('[data-k="height"]', num(blkH));
-  recordProgress(blkH);
-  paintSyncSummary(blkH, hdrH, guidance);
-  paintSyncRings();
+  const phase = currentPhase();
+  if (state.reachable !== false && phase) meter.record(phase.id, phase.value);
+  const progressing = state.reachable !== false && phase?.id !== 'tip' && meter.advancing();
+  const guidance = nodeGuidance({ reachable: state.reachable, status: s, indexer: state._slow?.indexer, indexerHealth: state._slow?.indexerHealth, identity: state.identity, progressing });
+  paintSync(phase, guidance, blkH);
   paintAlerts(guidance);
   paintDerived();
 
   setText('[data-k="peers"]', num(s?.peer_count));
-  if (state.peerDist) setText('[data-s="peers"]', `${state.peerDist.out} out · ${state.peerDist.in} in`);
+  const sampled = state.position?.peers_sampled;
+  setText('[data-s="peers"]', sampled ? `${num(sampled)} report a chain height` : 'Connected now');
 
   setText('[data-k="mp"]', num(s?.mempool_size));
   const mp = state._slow?.mempool;
@@ -397,14 +364,6 @@ export function onFast({ status, info, reachable }) {
     setText('[data-k="up"]', i ? dur(i.uptime_seconds) : '—');
   }
   setText('[data-s="up"]', 'Since last restart');
-  const idxState = state.reachable === false ? 'Last known data'
-    : idx?.status === 'caughtUp'
-      ? state._slow?.indexerHealth?.status === 'caughtUp' ? 'Available' : 'Unconfirmed'
-      : idx?.status === 'halted' ? 'Needs attention'
-        : idx ? 'Catching up'
-          : state.identity?.extra_index_enabled === false ? 'Disabled' : 'Unavailable';
-  setText('[data-index-state]', idxState);
-  setText('[data-index-note]', idx ? `Indexed ${num(idx.indexedHeight)} of ${num(idx.fullHeight ?? blkH)} applied blocks` : 'Address, box and token lookups need the index');
 }
 
 function paintAlerts(guidance) {
@@ -459,101 +418,193 @@ function paintAlerts(guidance) {
   setText('[data-rejection-reason]', error.reason || 'No reason returned. Check the node logs.');
 }
 
-function paintSyncSummary(blkH, hdrH, guidance = null) {
+let heroPhase = null; // what paintFacts() measures between status responses
+
+const TROUBLE = new Set(['unreachable', 'alarm', 'attention', 'stalled', 'disconnected']);
+
+function paintSync(phase, guidance, applied) {
   const s = state.status;
-  const kind = state.reachable === false ? 'unreachable' : hasActiveNodeIssue(s) ? 'alarm' : s?.bootstrap ? 'bootstrap' : s?.sync_state || 'loading';
-  const messages = {
-    loading: ['Connecting', 'Waiting for sync status', 'Progress will appear when the node responds.'],
-    unreachable: ['Connection lost', 'Your node is unreachable', 'Showing the last received data. Check that the node is running.'],
-    disconnected: ['No peers', 'Waiting for network peers', 'The API is reachable, but the node is not connected to peers.'],
-    syncing: ['Sync in progress', 'Catching up with the chain', 'Your node is applying historical blocks. Progress is measured against known headers.'],
-    at_tip: ['At chain tip', 'Your node is up to date', 'The node reports that its block chain is within sync tolerance.'],
-    stalled: ['Needs attention', 'Sync has stopped progressing', 'The node reports a stall. Check peer connectivity and node logs.'],
-    bootstrap: ['Snapshot bootstrap', 'Preparing your chain state', 'The node is bootstrapping from a snapshot before normal block sync.'],
-    alarm: ['Needs attention', 'Your node reports an issue', 'Review the diagnostic message below. API connectivity does not mean the node is healthy.'],
-  };
-  const [label, title, copy] = (Object.hasOwn(messages, kind) ? messages[kind] : null) || ['Status', 'Checking chain progress', 'Waiting for a recognized sync state from the node.'];
-  root.querySelector('.ov-sync').dataset.syncTone = kind;
+  const hero = root.querySelector('.ov-sync');
+  const needsAction = guidance && (guidance.tone === 'warn' || guidance.tone === 'error' || guidance.destination === 'diagnostics');
+  let tone = !s ? 'loading' : phase.id === 'tip' ? 'at_tip' : phase.id === 'index' ? 'indexing' : 'syncing';
+  let label = 'Connecting', title = 'Waiting for sync status', copy = 'Progress will appear when the node responds.';
+  if (phase) {
+    ({ title, copy } = phase);
+    label = phase.id === 'tip' ? 'At chain tip' : phase.id === 'index' ? 'Blocks at chain tip' : phase.id === 'snapshot' || phase.id === 'proof' ? 'Snapshot sync'
+      : phase.step ? `Sync step ${phase.step} of ${phase.steps}` : 'Catching up';
+  }
+  if (tone === 'at_tip') {
+    const index = indexView({ indexer: state._slow?.indexer, health: state._slow?.indexerHealth, identity: state.identity, applied });
+    copy = index.state === 'done' || index.state === 'progress' ? 'Blocks and search index are current.' : `Blocks are current. Search index: ${index.label.toLowerCase()}. ${index.note}`;
+  }
+  if (s?.bootstrap?.popow_phase === 'abandoned') copy = `The snapshot shortcut was abandoned: ${s.bootstrap.popow_abandon_reason || 'the chain proof could not be applied'}. Ordinary header sync continues.`;
+  if (state.reachable === false) {
+    [tone, label, title, copy] = ['unreachable', 'Connection lost', 'Your node is unreachable', s ? 'These are the last values it sent. Check that the node is running; this page reconnects by itself.' : 'Check that the node is running; this page reconnects by itself.'];
+  } else if (needsAction) {
+    [tone, label, title, copy] = [guidance.tone === 'error' ? 'alarm' : 'attention', 'Needs attention', guidance.title, guidance.detail];
+    if (s?.sync_state === 'stalled' && phase?.target) {
+      title = `${phase.unit === 'chunks' ? 'Snapshot download' : phase.id === 'headers' ? 'Header sync' : 'Block sync'} has stopped at ${num(phase.value)}`;
+      copy = `The network is at about ${num(phase.network?.height ?? phase.target)}. Check the peer connections, then the node logs for the reason.`;
+    }
+  }
+  const compact = tone === 'at_tip';
+  hero.dataset.syncTone = tone;
+  hero.dataset.size = compact ? 'compact' : 'full';
   setText('[data-sync-label]', label);
   setText('[data-sync-title]', title);
-  const popow = s?.bootstrap?.popow_phase;
-  if (state.reachable !== false && kind === 'bootstrap' && popow === 'abandoned') {
-    setText('[data-sync-label]', 'NiPoPoW abandoned');
-    setText('[data-sync-title]', 'Continuing with ordinary header sync');
-    setText('[data-sync-copy]', s.bootstrap.popow_abandon_reason || 'The bootstrap proof could not be applied.');
-  } else {
-    const idx = state._slow?.indexer;
-    const searchCopy = state.identity?.extra_index_enabled === false
-      ? 'Block sync is current. Address, box and token searches require the optional search index.'
-      : idx?.status === 'syncing'
-        ? 'Block sync is current. Address, box and token searches are still indexing.'
-        : idx?.status === 'caughtUp' && state._slow?.indexerHealth?.status === 'caughtUp'
-          ? 'Block sync and chain search are ready.'
-          : 'Block sync is current. Search index availability is not yet confirmed.';
-    setText('[data-sync-copy]', kind === 'at_tip' ? searchCopy : copy);
-  }
-  // Guidance shares the status summary. Routine progress needs no second
-  // headline or call to action; reported issues keep their concrete next step.
-  const needsAction = guidance && (guidance.tone === 'warn' || guidance.tone === 'error' || guidance.destination === 'diagnostics');
-  if (needsAction && kind !== 'unreachable') {
-    root.querySelector('.ov-sync').dataset.syncTone = guidance.tone === 'error' ? 'alarm' : 'attention';
-    setText('[data-sync-label]', 'Needs attention');
-    setText('[data-sync-title]', guidance.title);
-    setText('[data-sync-copy]', guidance.detail);
-  }
+  setText('[data-sync-copy]', copy);
   const action = root.querySelector('[data-guidance-action]');
-  action.hidden = !needsAction || !guidance.action;
+  action.hidden = !needsAction || !guidance.action || state.reachable === false;
   action.textContent = needsAction ? guidance.action || '' : '';
   action.dataset.destination = needsAction ? guidance.destination || '' : '';
-  const pct = blkH != null && hdrH > 0 ? Math.max(0, Math.min(100, blkH / hdrH * 100)) : null;
-  // Never round an incomplete chain up to 100%.
-  const displayPct = pct == null ? null : Math.floor(pct * 100) / 100;
-  setText('[data-sync-percent]', displayPct == null ? '—' : `${displayPct.toFixed(2)}%`);
-  setText('[data-sync-target]', num(hdrH));
-  setText('[data-sync-remaining]', blkH != null && hdrH != null ? `${num(Math.max(0, hdrH - blkH))} blocks remaining` : 'Waiting for data');
-  const progress = root.querySelector('[data-sync-progress]');
-  if (displayPct == null) progress.removeAttribute('aria-valuenow');
-  else progress.setAttribute('aria-valuenow', String(displayPct));
-  root.querySelector('[data-sync-fill]').style.width = `${pct ?? 0}%`;
-}
 
-function paintSyncRings() {
-  const layers = syncLayers({ ...state, ...state._slow });
-  for (const layer of layers) {
-    const ring = root.querySelector(`[data-ring="${layer.id}"]`);
-    ring.dataset.state = layer.state;
-    const unknown = layer.percent == null || layer.state === 'disabled' || layer.state === 'unknown';
-    ring.setAttribute('stroke-dasharray', unknown ? '1 3' : `${layer.percent} 100`);
-    root.querySelector(`[data-ring-legend="${layer.id}"]`).dataset.state = layer.state;
-    setText(`[data-ring-state="${layer.id}"]`, layer.text);
+  // In trouble at the tip a full ring would read as success.
+  const settled = !compact && phase?.id === 'tip';
+  const percent = settled ? null : phase?.percent ?? null;
+  const ring = root.querySelector('[data-ring]');
+  ring.dataset.state = settled ? 'settled' : percent == null ? 'unknown' : 'measured';
+  ring.setAttribute('stroke-dasharray', percent == null && !settled ? '1.5 3.5' : `${compact || settled ? 100 : percent} 100`);
+  setText('[data-sync-percent]', settled ? '!' : percent == null ? '—' : percentText(percent));
+  const measure = root.querySelector('[data-sync-measure]');
+  measure.hidden = compact || settled || phase?.value == null || !(phase.target > 0);
+  if (!measure.hidden) {
+    const about = phase.approximate ? 'about ' : '';
+    setText('[data-k="value"]', num(phase.value));
+    setText('[data-sync-target]', `of ${about}${num(phase.target)} ${phase.unit}`);
+    root.querySelector('[data-sync-progress]').setAttribute('aria-valuenow', (Math.floor(percent * 100) / 100).toFixed(2));
+    root.querySelector('[data-sync-fill]').style.width = `${percent}%`;
   }
-  root.querySelector('[data-sync-rings]').setAttribute('aria-label', layers.map((l) => `${l.label}, ${l.position} ring: ${l.text}`).join('. '));
+  paintStages(phase, compact || !s, applied);
+  heroPhase = { phase, compact, trouble: TROUBLE.has(tone) };
 }
 
-// ---- data + quadrant (4 s) ----
+function paintStages(phase, hidden, applied) {
+  const host = root.querySelector('[data-stages]');
+  host.hidden = hidden;
+  if (hidden) return;
+  const layers = syncLayers({ ...state, ...state._slow, status: { ...state.status, best_full_block_height: applied }, headerTarget: phase?.network?.height });
+  if (phase?.id === 'snapshot' || phase?.id === 'proof') {
+    layers.splice(1, 0, { id: 'snapshot', label: 'State snapshot', percent: phase.percent, state: 'progress', text: phase.percent == null ? 'Preparing' : percentText(phase.percent) });
+  }
+  // Patch in place: this runs with every status response.
+  if (host.children.length !== layers.length) {
+    host.replaceChildren(...layers.map(() => {
+      const row = document.createElement('li');
+      row.innerHTML = '<span class="ov-stages__name"></span><span class="ov-stages__height"></span><span class="ov-stages__state"></span><span class="gauge" aria-hidden="true"><span class="gauge__fill"></span></span>';
+      return row;
+    }));
+  }
+  layers.forEach((layer, i) => {
+    const row = host.children[i];
+    const [name, height, stateText, gauge] = row.children;
+    row.dataset.state = layer.state;
+    name.textContent = layer.label;
+    height.textContent = layer.height ? num(layer.height) : '';
+    stateText.textContent = layer.text;
+    gauge.firstChild.style.width = `${layer.state === 'disabled' ? 0 : layer.percent ?? 0}%`;
+  });
+}
+
+// Rate and time left also move between status responses, so they are painted by
+// the one-second tick.
+function paintFacts() {
+  const host = root?.querySelector('[data-sync-facts]');
+  if (!host || !heroPhase) return;
+  const { phase, compact, trouble } = heroPhase;
+  const s = state.status;
+  const facts = [];
+  let note = '';
+  if (compact) {
+    facts.push(['Block height', num(displayHeight())]);
+    if (s?.last_applied_height > 0 && s.last_apply_duration_ms != null) facts.push(['Last block took', `${num(s.last_apply_duration_ms)} ms`]);
+  } else if (phase) {
+    const pace = state.reachable === false ? null : meter.rate();
+    const singular = phase.unit === 'blocks indexed' ? 'blocks' : phase.unit;
+    if (phase.id === 'tip') facts.push(['Block height', num(displayHeight())]);
+    else if (phase.target > 0) {
+      const speed = !pace ? 'Measuring…' : pace.perSecond > 0 ? `${pace.perSecond >= 20 ? num(Math.round(pace.perSecond)) : pace.perSecond.toFixed(1)} ${singular}/s` : `None in ${dur(pace.seconds)}`;
+      facts.push(['Speed', state.reachable === false ? 'Unknown' : speed]);
+      if (!trouble) facts.push(['Time left', timeLeft(phase.remaining, pace?.perSecond) || (pace ? 'Unknown' : 'Measuring…')]);
+      facts.push(['Remaining', `${num(phase.remaining)} ${singular}`]);
+    }
+    if (phase.id === 'snapshot' && phase.boot) {
+      if (phase.boot.snapshot_height > 0) facts.push(['Snapshot height', num(phase.boot.snapshot_height)]);
+      if (phase.boot.voters > 0) facts.push(['Peers offering it', num(phase.boot.voters)]);
+      if (phase.boot.manifest_id) facts.push(['Matches block header', phase.boot.trust_check_passed ? 'Yes' : 'Not checked yet']);
+      note = 'The snapshot is checked against the state root in its block header. The node does not replay the blocks before it.';
+    }
+    const reached = phase.id === 'headers' ? state.tip?.best_header : phase.id === 'blocks' ? state.tip?.best_full_block : null;
+    if (reached?.timestamp_unix_ms > 0) facts.push(['Chain date reached', new Date(reached.timestamp_unix_ms).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })]);
+    if (phase.id === 'headers') note = `${phase.network?.source === 'peers' ? 'The target is the median height peers report' : 'The target is estimated from block times'}. Time left assumes the current speed and covers headers only; blocks take longer.`;
+    if (phase.id === 'blocks' && phase.remaining > 5000) note = 'Time left assumes the current speed. Later blocks are larger, so it can take longer.';
+  }
+  while (host.children.length > facts.length) host.lastChild.remove();
+  facts.forEach(([label, value], i) => {
+    let cell = host.children[i];
+    if (!cell) {
+      cell = document.createElement('div');
+      cell.append(document.createElement('dt'), document.createElement('dd'));
+      host.append(cell);
+    }
+    if (cell.firstChild.textContent !== label) cell.firstChild.textContent = label;
+    if (cell.lastChild.textContent !== value) cell.lastChild.textContent = value;
+  });
+  setText('[data-sync-note]', trouble ? '' : note);
+  root.querySelector('[data-sync-note]').hidden = trouble || !note;
+}
+
+// ---- data ----
+// Each read has its own pace: what changes with a block is read again when the
+// height changes, slow-moving host data rarely. A failed read is retried on the
+// next tick.
+const reads = new Map();
+async function every(name, ms, version, read) {
+  const last = reads.get(name);
+  const now = Date.now();
+  if (last?.value != null && last.version === version && now - last.at < ms) return last.value;
+  const value = await read();
+  reads.set(name, { value, version, at: now });
+  return value;
+}
+
+// The event feed is a bounded ring; after the first read only new entries are sent.
+async function readEvents() {
+  const known = state._slow?.events;
+  const fresh = await api.events(known?.latestSeq || 0);
+  if (!fresh || !known) return fresh;
+  if (fresh.latestSeq < known.latestSeq) return api.events();
+  return { ...fresh, events: [...known.events, ...(fresh.events || []).filter((e) => e.seq > known.latestSeq)].slice(-256) };
+}
+
+const RENT_REFRESH_MS = 600_000;
+function rentInView() {
+  const box = root?.querySelector('.ov-rent')?.getBoundingClientRect();
+  return !!box && box.height > 0 && box.top < innerHeight && box.bottom > 0;
+}
+
 export async function onSlow() {
-  // Identity is normally fetched once on mount — but a transient failure
-  // there would otherwise suppress identity-gated panels (mining) until a
-  // remount. Retry on the slow tick while it's still missing.
-  if (!state.identity) fetchIdentity();
-  // Mining reads only when identity says mining is on (identity may still
-  // be in flight the first tick — the calls start next tick).
+  if (!state.identity) await fetchIdentity();
+  // Operator-only mining reads wait for a key; without one they are only 403s.
   const miningOn = !!state.identity?.mining;
-  const [tip, sync, indexer, indexerHealth, mempool, peers, recent, host, events, candidate, rewardAddr] =
+  const authorized = !!getApiKey();
+  if (miningOn) fetchOwnPk();
+  const atTip = state.status?.sync_state === 'at_tip';
+  const height = displayHeight();
+  const [tip, position, sync, indexer, indexerHealth, mempool, recent, host, events, candidate, rewardAddr] =
     await Promise.all([
-      api.tip(),
+      every('tip', atTip ? 30_000 : 3_000, height, api.tip),
+      every('position', atTip ? 60_000 : 8_000, null, api.chainPosition),
       api.sync(),
       api.indexedHeight(),
       api.indexerStatus(),
-      api.mempoolSummary(),
-      api.peers(),
-      api.recentBlocks(10),
-      api.host(),
-      api.events(),
+      every('mempool', 8_000, state.status?.mempool_size, api.mempoolSummary),
+      every('recent', 60_000, atTip ? height : Math.floor(Date.now() / 8_000), () => api.recentBlocks(10)),
+      every('host', 20_000, null, api.host),
+      every('events', 8_000, null, readEvents),
       miningOn ? api.miningCandidate() : null,
-      // Reward address is static config — fetch once, then reuse.
-      miningOn && !state.miningReward ? api.miningRewardAddress() : null,
+      miningOn && authorized && !state.miningReward ? api.miningRewardAddress() : null,
     ]);
+  if (position) state.position = position;
   if (tip) state.tip = tip;
   if (rewardAddr?.rewardAddress) state.miningReward = rewardAddr.rewardAddress;
   if (miningOn) state.miningWork = candidate;
@@ -606,27 +657,25 @@ export async function onSlow() {
   const diff = parseDiff(tip?.best_header?.difficulty);
   if (diff != null) push(hist.difficulty, diff);
 
-  // peer distribution
-  if (Array.isArray(peers)) {
-    state.peerDist = {
-      out: peers.filter((p) => p.direction === 'outbound').length,
-      in: peers.filter((p) => p.direction === 'inbound').length,
-      handshaking: peers.filter((p) => p.state === 'handshaking').length,
-      total: peers.length,
-    };
-  }
-
-  state._slow = { sync, indexer, indexerHealth, mempool, recent, host, events };
-  rentSource.refresh({ tip: tip?.best_full_block, indexer: indexerHealth, identity: state.identity, reachable: state.reachable })
-    .then(() => renderBody());
+  // Lists keep their last answer through a failed read; the page already says
+  // when the connection is lost. Index health is never carried over.
+  const kept = state._slow || {};
+  state._slow = { sync, indexer, indexerHealth, mempool: mempool ?? kept.mempool, recent: recent ?? kept.recent, host: host ?? kept.host, events: events ?? kept.events };
   renderBody();
+  const rent = { tip: tip?.best_full_block, indexer: indexerHealth, identity: state.identity, reachable: state.reachable };
+  const forecast = rentSource.get();
+  // Reading the rent window costs about a megabyte, so it happens only while the
+  // panel is on screen, and then at most every ten minutes.
+  if (rentAccess(rent) || (rentInView() && (forecast.state !== 'ready' || Date.now() - forecast.asOf > RENT_REFRESH_MS))) {
+    rentSource.refresh(rent).then(() => renderBody());
+  }
   // Charts view: refresh the server-history series when the tip advanced.
   if (viewMode === 'charts') refreshChartData();
   // refresh KPI subs that depend on slow data
   if (state.status) onFast({ status: state.status, info: state.info });
 }
 
-function panel(title, openHash) {
+function panel(title, openHash, openLabel = 'View all ↗') {
   const p = document.createElement('section');
   p.className = 'panel ov-panel';
   const head = document.createElement('div');
@@ -639,7 +688,7 @@ function panel(title, openHash) {
     const a = document.createElement('a');
     a.className = 'ov-open';
     a.href = openHash;
-    a.textContent = 'View all ↗';
+    a.textContent = openLabel;
     head.append(a);
   }
   const body = document.createElement('div');
@@ -674,23 +723,6 @@ function pipeRow(label, valTxt, frac, color) {
   return row;
 }
 
-function stageRow(label, height, status, tone = 'neutral') {
-  const row = document.createElement('tr');
-  const name = document.createElement('th');
-  name.scope = 'row';
-  name.textContent = label;
-  const value = document.createElement('td');
-  value.className = 'ov-stages__height';
-  value.textContent = num(height);
-  const detail = document.createElement('td');
-  detail.className = 'ov-stages__state';
-  detail.dataset.tone = tone;
-  detail.textContent = state.reachable === false && height != null ? 'Last known' : status;
-  if (state.reachable === false) detail.dataset.tone = 'neutral';
-  row.append(name, value, detail);
-  return row;
-}
-
 function kv(label, value, color) {
   const r = document.createElement('div');
   r.className = 'ov-kv';
@@ -703,25 +735,13 @@ function kv(label, value, color) {
   return r;
 }
 
-// Footer link from the overview Mining panel into the full Mining section.
-function miningSectionFoot() {
-  const foot = document.createElement('div');
-  foot.className = 'ov-foot';
-  const a = document.createElement('a');
-  a.className = 'ex-link';
-  a.href = '#mining';
-  a.textContent = 'Mining section →';
-  foot.append(a);
-  return foot;
-}
-
 function networkContext() {
   const context = document.createElement('div');
   context.className = 'ov-chain-context ov-network-context';
   const diff = parseDiff(state.tip?.best_header?.difficulty);
   context.append(
-    kv('Header difficulty', fmtDiff(diff)),
-    kv('Est. network hashrate', diff != null ? fmtHr(deriveHr(diff, state.info)) : '—'),
+    kv('Header difficulty', difficultyText(diff)),
+    kv('Est. network hashrate', diff != null ? hashrateText(deriveHr(diff, state.info)) : '—'),
   );
   return context;
 }
@@ -743,162 +763,86 @@ function renderBody() {
     return;
   }
   const slow = state._slow || {};
-  const heading = document.createElement('div');
-  heading.className = 'ov-section-heading';
-  const headingTitle = document.createElement('h2');
-  headingTitle.textContent = 'Inside your node';
-  const headingNote = document.createElement('span');
-  headingNote.textContent = state.reachable === false ? 'Connection lost · data may be stale' : 'Applied blocks & operational state';
-  heading.append(headingTitle, headingNote);
-  host.append(heading);
+  const hasBlocks = (displayHeight() ?? 0) > 0;
   const grid = document.createElement('div');
-  grid.className = 'quad ov-workspace';
-  // Independent columns let short operational panels stay compact instead of
-  // inheriting the height of the neighboring block/activity lists.
-  const operations = document.createElement('div');
-  const activity = document.createElement('div');
-  operations.className = activity.className = 'ov-column';
-  grid.append(operations, activity);
+  grid.className = 'ov-workspace';
+  const column = () => {
+    const c = document.createElement('div');
+    c.className = 'ov-column';
+    grid.append(c);
+    return c;
+  };
+  const operations = column();
+  const activity = column();
+  host.append(grid);
 
-  // Sync
-  {
-    const { panel: p, body } = panel('Chain stages');
-    p.classList.add('ov-pipeline');
-    const sync = slow.sync;
-    const idx = slow.indexer;
-    const hdrH = sync?.best_header_height ?? null;
-    const blkH = sync?.best_full_block_height ?? null;
-    const blockGap = hdrH > 0 && blkH != null ? Math.max(0, hdrH - blkH) : null;
-    const indexTarget = idx?.fullHeight ?? blkH;
-    const indexGap = indexTarget != null && idx?.indexedHeight != null ? Math.max(0, indexTarget - idx.indexedHeight) : null;
-    const indexHalted = idx?.status === 'halted' || slow.indexerHealth?.status === 'halted';
-    const indexReady = idx?.status === 'caughtUp' && slow.indexerHealth?.status === 'caughtUp' && !indexHalted;
-    const indexStatus = indexHalted ? 'Halted' : indexReady ? 'Ready' : idx?.status === 'syncing' ? (indexGap > 0 ? `${num(indexGap)} behind` : 'Indexing') : state.identity?.extra_index_enabled === false ? 'Disabled' : 'Unavailable';
-    const stages = document.createElement('table');
-    stages.className = 'ov-stages';
-    stages.setAttribute('aria-label', 'Chain stage heights and status');
-    stages.innerHTML = '<thead><tr><th scope="col">Stage</th><th scope="col">Height</th><th scope="col">Status</th></tr></thead>';
-    const rows = document.createElement('tbody');
-    rows.append(
-      stageRow('Headers', hdrH, sync?.headers_chain_synced === true ? 'Synced' : sync?.headers_chain_synced === false ? 'Discovering' : 'Unavailable', sync?.headers_chain_synced === true ? 'ok' : 'neutral'),
-      stageRow('Blocks', blkH, blockGap == null ? 'Waiting for headers' : blockGap > 0 ? `${num(blockGap)} behind` : 'At headers', blockGap === 0 ? 'ok' : 'neutral'),
-      stageRow('Search index', idx?.indexedHeight ?? null, indexStatus, indexHalted ? 'error' : indexReady ? 'ok' : 'neutral'),
-    );
-    stages.append(rows);
-    body.append(stages);
-    // Extra-index health (self-repair markers from /api/v1/indexer/status).
-    // Silent when healthy: rows appear only when there is something an
-    // operator needs to see — a rebuild running, an honestly-incomplete
-    // repair, or a halt.
-    const ih = slow.indexerHealth;
-    if (ih?.status === 'halted') {
-      body.append(kv('index halted', ih.haltReason || 'unknown', 'var(--red)'));
-    }
-    if (ih?.repair?.pending) {
-      const denom = ih.totals?.boxes ?? 0;
-      const cur = ih.repair.nextGi;
-      if (cur != null && denom > 0) {
-        body.append(pipeRow('index repair', `${num(cur)} / ${num(denom)}`, cur / denom, 'var(--yellow)'));
-      } else {
-        body.append(kv('index repair', 'queued — wipe phase', 'var(--yellow)'));
-      }
-    } else if (ih?.repair?.skipped > 0) {
-      // The honest marker: the rebuild completed but had to omit
-      // undecodable boxes from the template/token indexes.
-      body.append(kv('index repair', `done · ${num(ih.repair.skipped)} box(es) skipped`, 'var(--yellow)'));
-    }
-    const foot = document.createElement('div');
-    foot.className = 'ov-foot';
-    foot.textContent = sync
-      ? `Download queue: ${num(sync.pending_blocks)} blocks · window ${num(sync.download_window)}`
-      : 'Download queue unavailable';
-    body.append(foot);
-    operations.append(p);
-  }
-  // Chain
-  {
-    const { panel: p, body } = panel('Recent chain activity', '#explorer');
+  if (hasBlocks) {
+    const { panel: p, body } = panel('Recent chain activity', '#explorer', 'Open explorer ↗');
     p.classList.add('ov-chain-panel');
     body.append(recentChain(slow.recent, state));
     activity.append(p);
   }
 
-  host.append(grid);
-
-  // Operational panels stack independently of chain activity. Mining routes
-  // are only queried on mining-enabled nodes; other nodes get a discovery link.
-  if (state.identity?.mining) {
-    const { panel: p, body } = panel('Mining & network');
-    // Middle-ellipsize long ids; short/odd strings render verbatim rather
-    // than as duplicated slices.
-    const midTrunc = (s, head, tail) => (s && s.length > head + tail + 1 ? `${s.slice(0, head)}…${s.slice(-tail)}` : s || '—');
-    body.append(miningWork(state.miningWork, { observedAt: state.miningSeqAt, detailsOpen: workDetailsOpen }));
-    if (state.miningReward) {
-      const r = document.createElement('div');
-      r.className = 'ov-kv';
-      const l = document.createElement('span');
-      l.textContent = 'reward address';
-      const a = document.createElement('a');
-      a.className = 'ex-link';
-      a.href = `#explorer/address/${state.miningReward}`;
-      a.textContent = midTrunc(state.miningReward, 10, 6);
-      const v = document.createElement('span');
-      v.append(a);
-      r.append(l, v);
-      body.append(r);
-    }
-    if (state.emission) {
-      body.append(miningReward(state.emission, 'local'));
-    }
-    if (state.minerStats && ownPkHex()) {
-      const mine = state.minerStats.miners.find((mm) => mm.pk === ownPkHex());
-      body.append(
-        kv(`your blocks · last ${num(state.minerStats.blocks)}`, String(mine?.count || 0), 'var(--tx2)'),
-      );
-    }
-    body.append(networkContext(), miningSectionFoot());
-    operations.append(p);
-  } else if (state.identity && !state.identity.mining) {
-    // Non-mining node: a one-line stub instead of hiding the panel — the
-    // Mining section (network landscape) is still worth discovering. No
-    // mining fetches happen in this state (see the miningOn gates above).
-    const { panel: p, body } = panel('Mining & network');
-    body.append(kv('mining', 'disabled', 'var(--tx3)'));
-    body.append(networkContext(), miningSectionFoot());
+  // Index maintenance: only when there is something an operator needs to see.
+  const ih = slow.indexerHealth;
+  if (ih?.status === 'halted' || ih?.repair?.pending || ih?.repair?.skipped > 0) {
+    const { panel: p, body } = panel('Search index maintenance');
+    if (ih.status === 'halted') body.append(kv('Halted', ih.haltReason || 'Unknown reason', 'var(--red)'));
+    if (ih.repair?.pending) {
+      const total = ih.totals?.boxes ?? 0;
+      const done = ih.repair.nextGi;
+      body.append(done != null && total > 0
+        ? pipeRow('Repair', `${num(done)} / ${num(total)}`, done / total, 'var(--yellow)')
+        : kv('Repair', 'Queued; clearing old entries', 'var(--yellow)'));
+    } else if (ih.repair?.skipped > 0) body.append(kv('Repair', `Finished; ${num(ih.repair.skipped)} boxes skipped`, 'var(--yellow)'));
     operations.append(p);
   }
 
-  // Block activity lives in the chain panel. Keep other retained events
-  // separate so a stream of blocks cannot bury peer, index and reorg details.
-  host.append(rentForecastView(rentSource.get(), rentDetailsOpen));
+  if (state.identity) {
+    const { panel: p, body } = panel('Mining & network', '#mining', 'Open mining ↗');
+    if (state.identity.mining) {
+      const midTrunc = (t, head, tail) => (t && t.length > head + tail + 1 ? `${t.slice(0, head)}…${t.slice(-tail)}` : t || '—');
+      body.append(miningWork(state.miningWork, { observedAt: state.miningSeqAt, detailsOpen: workDetailsOpen }));
+      if (state.miningReward) {
+        const a = document.createElement('a');
+        a.className = 'ex-link';
+        a.href = `#explorer/address/${state.miningReward}`;
+        a.textContent = midTrunc(state.miningReward, 10, 6);
+        const r = kv('Reward address', '');
+        r.lastChild.append(a);
+        body.append(r);
+      }
+      if (state.emission) body.append(miningReward(state.emission, 'local'));
+      if (state.minerStats && ownPkHex()) {
+        const mine = state.minerStats.miners.find((mm) => mm.pk === ownPkHex());
+        body.append(kv(`Your blocks · last ${num(state.minerStats.blocks)}`, String(mine?.count || 0), 'var(--tx2)'));
+      }
+    } else body.append(kv('Mining', 'Off', 'var(--tx2)'));
+    body.append(networkContext());
+    operations.append(p);
+  }
+
   {
-    const { panel: p, body } = panel('Node events');
-    p.classList.add('ov-event-panel');
-    body.append(nodeEvents(slow.events, state));
+    const { panel: p, body } = panel('Node resources');
+    const h = slow.host;
+    body.append(
+      kv('Memory in use', bytes(h?.rss_bytes)),
+      kv('Free disk space', bytes(h?.disk_free_bytes)),
+      kv('Chain database', bytes(h?.state_db_bytes)),
+      kv('Search index database', bytes(h?.index_db_bytes)),
+    );
+    if (slow.sync && state.status?.sync_state !== 'at_tip') body.append(kv('Blocks being downloaded', num(slow.sync.pending_blocks)));
+    p.classList.add('ov-resources');
     host.append(p);
   }
 
-  // sysbar
-  const sb = document.createElement('div');
-  sb.className = 'sysbar';
-  const h = slow.host;
-  const item = (label, val) => {
-    const s = document.createElement('span');
-    const l = document.createElement('span');
-    l.className = 'sysbar__l';
-    l.textContent = label + ' ';
-    const v = document.createElement('b');
-    v.textContent = val;
-    s.append(l, v);
-    return s;
-  };
-  sb.append(
-    item('Memory · RSS', bytes(h?.rss_bytes)),
-    item('disk free', bytes(h?.disk_free_bytes)),
-    item('Chain database', bytes(h?.state_db_bytes)),
-    item('Index database', bytes(h?.index_db_bytes)),
-  );
-  host.append(sb);
+  if (hasBlocks) activity.append(rentForecastView(rentSource.get(), rentDetailsOpen));
+  {
+    const { panel: p, body } = panel('Node events', '#activity', 'Open activity & logs ↗');
+    p.classList.add('ov-event-panel');
+    body.append(nodeEvents(slow.events, state));
+    (hasBlocks ? operations : activity).append(p);
+  }
 }
 
 // ---- charts view: real server-history charts (built once, updated in place
@@ -934,13 +878,13 @@ function buildCharts() {
   charts.diff = lineChart({
     color: 'var(--purple)',
     xFmt: (h) => num(h),
-    yFmt: fmtDiff,
+    yFmt: difficultyText,
     label: 'network difficulty',
   });
   charts.hr = lineChart({
     color: 'var(--orange)',
     xFmt: (h) => num(h),
-    yFmt: fmtHr,
+    yFmt: hashrateText,
     label: 'estimated hashrate',
   });
   charts.intervals = barChart({

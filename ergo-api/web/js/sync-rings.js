@@ -1,30 +1,148 @@
-// Header discovery has no trustworthy final height. Its ring is categorical;
-// blocks and the optional index have measurable, independently named targets.
+// Sync progress as the dashboard shows it: the three measured stages, the one
+// phase the node is working on now, and its rate and time left. Pure functions
+// over API responses; overview.js paints them.
 import { hasActiveNodeIssue } from './node-guidance.js';
+import { indexView } from './capabilities.js';
 
-export function syncLayers({ status, sync, indexer, indexerHealth, identity, reachable }) {
-  const percent = (value, target) => Number.isFinite(value) && value >= 0 && target > 0
-    ? Math.max(0, Math.min(100, value / target * 100)) : null;
+const percentOf = (value, target) => Number.isFinite(value) && value >= 0 && target > 0
+  ? Math.max(0, Math.min(100, value / target * 100)) : null;
+const positive = (n) => Number.isFinite(n) && n > 0 ? n : null;
+
+// Never round an incomplete stage up to 100%.
+export function percentText(percent, digits = 2) {
+  if (percent == null) return '—';
+  const scale = 10 ** digits;
+  return `${(Math.floor(percent * scale) / scale).toFixed(digits)}%`;
+}
+
+export function syncLayers({ status, sync, indexer, indexerHealth, identity, reachable, headerTarget }) {
   const height = status?.best_full_block_height ?? sync?.best_full_block_height;
-  const target = status?.best_header_height ?? sync?.best_header_height;
+  const headers = status?.best_header_height ?? sync?.best_header_height;
   const blocked = hasActiveNodeIssue(status);
-  const blockPercent = percent(height, target);
-  const indexPercent = percent(indexer?.indexedHeight, indexer?.fullHeight ?? height);
-  const halted = indexer?.status === 'halted' || indexerHealth?.status === 'halted';
-  const repair = indexerHealth?.repair?.pending || indexerHealth?.repair?.skipped > 0;
-  const healthUnavailable = indexer?.status === 'caughtUp' && indexerHealth?.status !== 'caughtUp';
+  const headersDone = sync?.headers_chain_synced === true;
+  // Until headers are complete, the network height is the honest block target.
+  const target = headersDone ? headers : Math.max(headers || 0, headerTarget || 0);
+  const blockPercent = percentOf(height, target);
+  const index = indexView({ indexer, health: indexerHealth, identity, applied: height });
   const layers = [
-    { id: 'headers', label: 'Headers', position: 'outer', percent: sync?.headers_chain_synced === true ? 100 : null,
-      state: sync?.headers_chain_synced === true ? 'done' : sync?.headers_chain_synced === false ? 'discovering' : 'unknown' },
-    { id: 'blocks', label: 'Blocks', position: 'middle', percent: blockPercent,
-      state: blocked ? 'error' : status?.sync_state === 'stalled' || status?.sync_state === 'disconnected' ? 'paused' : status?.sync_state === 'at_tip' && !status?.bootstrap && blockPercent === 100 ? 'done' : blockPercent == null ? 'unknown' : 'progress' },
-    { id: 'index', label: 'Search index', position: 'inner', percent: indexPercent,
-      state: halted ? 'error' : repair ? 'repair' : identity?.extra_index_enabled === false ? 'disabled' : healthUnavailable ? 'unknown' : indexer?.status === 'caughtUp' && indexPercent === 100 ? 'done' : indexPercent == null ? 'unknown' : 'progress' },
+    { id: 'headers', label: 'Headers', position: 'outer', height: headers, percent: headersDone ? 100 : percentOf(headers, headerTarget),
+      state: headersDone ? 'done' : sync?.headers_chain_synced === false ? (headerTarget ? 'progress' : 'discovering') : 'unknown' },
+    { id: 'blocks', label: 'Blocks', position: 'middle', height, percent: blockPercent,
+      state: blocked ? 'error' : status?.sync_state === 'stalled' || status?.sync_state === 'disconnected' ? 'paused' : status?.sync_state === 'at_tip' && !status?.bootstrap && blockPercent === 100 ? 'done' : blockPercent == null ? 'unknown' : height === 0 ? 'waiting' : 'progress' },
+    { id: 'index', label: 'Search index', position: 'inner', height: indexer?.indexedHeight, percent: index.percent, state: index.state },
   ];
-  const names = { done: 'Ready', discovering: 'Discovering', unknown: 'Unavailable', error: 'Needs attention', repair: 'Repair needed', disabled: 'Disabled', paused: 'Paused', stale: 'Last known' };
+  const names = { done: 'Ready', discovering: 'Discovering', unknown: 'Unavailable', error: 'Needs attention', repair: 'Repair needed', disabled: 'Disabled', paused: 'Paused', stale: 'Last known', waiting: 'Not started' };
   for (const layer of layers) {
-    if (reachable === false) layer.state = 'stale';
-    layer.text = names[layer.state] || `${(Math.floor(layer.percent * 100) / 100).toFixed(2)}%`;
+    if (layer.id === 'index' && layer.state === 'waiting') layer.text = 'Waiting for blocks';
+    if (reachable === false) { layer.state = 'stale'; layer.text = names.stale; }
+    layer.text ||= names[layer.state] || percentText(layer.percent);
   }
   return layers;
+}
+
+// Where the header chain should end. Peers report heights, so their median is
+// used once enough of them do. Otherwise the best header's own timestamp says
+// how many block intervals remain. Either way it is an estimate.
+export function networkHeight({ position, tip, info, best }, now = Date.now()) {
+  const local = positive(best) || 0;
+  const median = positive(position?.median_peer_height);
+  if (median && position.peers_sampled >= 3 && median > local) return { height: median, source: 'peers' };
+  const stamp = positive(tip?.best_header?.timestamp_unix_ms);
+  const at = positive(tip?.best_header?.height);
+  if (stamp && at) {
+    const interval = positive(info?.target_block_interval_ms) || 120000;
+    const height = at + Math.max(0, Math.floor((now - stamp) / interval));
+    return { height: Math.max(height, local), source: 'time' };
+  }
+  return null;
+}
+
+// Heights observed by this page. A decrease (reorg, restart), a different
+// subject or a long gap starts over, so none of them can fake a rate.
+export class ProgressMeter {
+  constructor({ windowMs = 180000, gapMs = 60000, minimumMs = 10000 } = {}) {
+    Object.assign(this, { windowMs, gapMs, minimumMs, key: null, samples: [], advancedAt: null });
+  }
+  record(key, value, now = Date.now()) {
+    const last = this.samples.at(-1);
+    if (key !== this.key || !Number.isFinite(value) || (last && (value < last.value || now - last.time > this.gapMs))) {
+      this.key = key; this.samples = []; this.advancedAt = null;
+      if (!Number.isFinite(value)) return;
+    } else if (last && value > last.value) this.advancedAt = now;
+    if (last && this.samples.length && now - last.time < 1000) return;
+    this.samples.push({ value, time: now });
+    this.samples = this.samples.filter((s) => now - s.time <= this.windowMs);
+  }
+  rate(now = Date.now()) {
+    const first = this.samples[0], last = this.samples.at(-1);
+    if (!first || now - last.time > this.gapMs || last.time - first.time < this.minimumMs) return null;
+    const seconds = (last.time - first.time) / 1000;
+    return { perSecond: (last.value - first.value) / seconds, seconds: Math.round(seconds) };
+  }
+  advancing(now = Date.now()) { return this.advancedAt != null && now - this.advancedAt <= this.gapMs; }
+}
+
+export function timeLeft(remaining, perSecond) {
+  if (!(remaining > 0) || !(perSecond > 0)) return null;
+  const seconds = remaining / perSecond;
+  if (seconds < 90) return 'about a minute';
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return `about ${minutes} min`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 10) return `about ${hours} h ${Math.floor(minutes % 60 / 5) * 5} min`;
+  if (hours < 48) return `about ${Math.round(minutes / 60)} h`;
+  return `about ${Math.round(minutes / 1440)} days`;
+}
+
+const PROOF_PHASES = {
+  requesting: ['Requesting a chain proof', 'Peers are asked for a compact proof of the header chain.'],
+  quorum_met: ['Checking the chain proof', 'Enough peers answered. The node is applying the proof it selected.'],
+};
+const SNAPSHOT_PHASES = {
+  halted: ['Snapshot sync has halted', 'The node stopped the snapshot sync. Check the node logs before restarting.'],
+  discovery: ['Looking for a snapshot', 'The node is asking peers which state snapshots they hold.'],
+  manifest_requested: ['Requesting the snapshot manifest', 'Peers agree on a snapshot. The node is fetching its list of chunks.'],
+  manifest_verified: ['Snapshot manifest checked', 'The manifest matches the block header. The chunk download starts next.'],
+  downloading_chunks: ['Downloading the state snapshot', 'The snapshot holds every unspent box at one height. Blocks start after it is installed.'],
+  reconstructing: ['Rebuilding the chain state', 'All chunks have arrived. The node is rebuilding the state tree from them.'],
+  installing: ['Installing the chain state', 'The rebuilt state is being written to the database.'],
+};
+
+// The one thing the node is working on. `unit` names what is counted; a phase
+// without a target has no percentage and says so instead of showing 0%.
+export function syncPhase({ status, sync, indexer, indexerHealth, identity, tip, position, info }, now = Date.now()) {
+  if (!status) return null;
+  const headers = status.best_header_height ?? 0, blocks = status.best_full_block_height ?? 0;
+  const network = networkHeight({ position, tip, info, best: headers }, now);
+  const phase = (id, title, copy, value, target, unit, extra = {}) => ({
+    id, title, copy, value, target, unit, percent: percentOf(value, target),
+    remaining: target != null && Number.isFinite(value) ? Math.max(0, target - value) : null, network, ...extra,
+  });
+  const boot = status.bootstrap;
+  if (boot && boot.phase !== 'post_install_catchup' && boot.popow_phase !== 'abandoned') {
+    const proof = PROOF_PHASES[boot.popow_phase];
+    if (proof && !(boot.chunks_received > 0)) return phase('proof', ...proof, null, null, null);
+    const [title, copy] = SNAPSHOT_PHASES[boot.phase] || ['Preparing the chain state', 'The node is syncing from a state snapshot.'];
+    const counted = boot.phase === 'downloading_chunks' && boot.chunks_total > 0;
+    return phase('snapshot', title, copy, counted ? boot.chunks_received : null, counted ? boot.chunks_total : null, 'chunks', { boot });
+  }
+  const headersMissing = network ? network.height - headers : 0;
+  // Close to the tip headers and blocks arrive together, so the header phase
+  // only counts as its own step while a real backlog remains.
+  if (sync?.headers_chain_synced === false && (headersMissing > 720 || headers === 0)) {
+    return phase('headers', headers ? 'Downloading block headers' : 'Looking for block headers', 'Headers come first. Blocks are downloaded and checked after them.',
+      headers, network?.height ?? null, 'headers', { step: 1, steps: 2, approximate: true });
+  }
+  if (status.sync_state !== 'at_tip' || blocks < headers - 2) {
+    return phase('blocks', 'Applying blocks', blocks ? 'The node is working through the chain in order.' : 'Headers are in place. The first blocks are on their way.',
+      blocks, sync?.headers_chain_synced === false && network ? network.height : headers, 'blocks',
+      boot ? {} : { step: 2, steps: 2 });
+  }
+  const index = indexView({ indexer, health: indexerHealth, identity, applied: blocks });
+  // Every new block leaves the index a step behind for a second or two.
+  if (index.state === 'progress' && (indexer.fullHeight ?? blocks) - indexer.indexedHeight > 3) {
+    return phase('index', 'Building the search index', 'Blocks are at the chain tip. Address, box and token searches stay incomplete until the index catches up.',
+      indexer.indexedHeight, indexer.fullHeight ?? blocks, 'blocks indexed');
+  }
+  return phase('tip', 'Your node is up to date', '', blocks, headers, 'blocks');
 }

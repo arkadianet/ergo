@@ -68,6 +68,37 @@ export function dur(s) {
   return `${Math.floor(s / 86400)}d ${Math.floor((s % 86400) / 3600)}h`;
 }
 
+// ERG for display: grouped, at most `places` decimals, truncated not rounded.
+export function ergText(nanoErg, places = 4) {
+  if (nanoErg == null) return '—';
+  const n = BigInt(nanoErg);
+  const whole = (n / NANO).toLocaleString('en-US');
+  const frac = (n % NANO).toString().padStart(9, '0').slice(0, places).replace(/0+$/, '');
+  return `${whole}${frac ? `.${frac}` : ''} ERG`;
+}
+
+function scaled(value, units) {
+  let v = Number(value);
+  if (value == null || !Number.isFinite(v) || v <= 0) return '—';
+  let i = 0;
+  while (v >= 1000 && i < units.length - 1) { v /= 1000; i++; }
+  return `${v.toFixed(2)} ${units[i]}`.trim();
+}
+// Approximate by design; callers put the exact decimal string in a tooltip.
+export const difficultyText = (d) => scaled(d, ['', 'K', 'M', 'G', 'T', 'P', 'E', 'Z', 'Y']);
+export const hashrateText = (h) => scaled(h, ['H/s', 'kH/s', 'MH/s', 'GH/s', 'TH/s', 'PH/s', 'EH/s']);
+
+// Elapsed time for people: "4m 10s ago", "12 days ago", "5.6 years ago".
+export function agoText(timestamp, now = Date.now()) {
+  if (!Number.isFinite(timestamp) || timestamp <= 0) return '—';
+  const seconds = Math.max(0, Math.floor((now - timestamp) / 1000));
+  const days = seconds / 86400;
+  if (days < 1) return `${dur(seconds)} ago`;
+  if (days < 60) { const n = Math.floor(days); return `${n} day${n === 1 ? '' : 's'} ago`; }
+  if (days < 730) return `${Math.floor(days / 30.44)} months ago`;
+  return `${(Math.floor(days / 36.525) / 10).toFixed(1)} years ago`;
+}
+
 if (new URLSearchParams(location.search).has('selftest')) {
   const eq = (a, b, m) => console.assert(a === b, `format ${m}: ${a} !== ${b}`);
   eq(erg(1_500_000_000n), '1.5', 'erg 1.5');

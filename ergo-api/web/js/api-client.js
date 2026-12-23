@@ -5,7 +5,7 @@
 // auth.report() lets the Authorize chip re-verify opportunistically: a 403
 // with an auth reason updates the state; a 2xx from a *gated* request confirms it
 // (a 2xx from a public read proves nothing — see auth.js).
-import { getApiKey, report } from './auth.js';
+import { getApiKey, report, authState } from './auth.js';
 
 // Entity lookups distinguish an authoritative 404 from a failed read. The
 // best-effort telemetry getter below retains its existing nullable interface.
@@ -61,6 +61,8 @@ async function getRentPage(fromHeight, toHeight, offset, limit) {
 // cannot masquerade as the node having no candidate (503).
 async function getMiningCandidate() {
   const key = getApiKey();
+  // Without a key the answer is known, so do not ask every few seconds.
+  if (!key) return { ok: false, status: 403, data: null, reason: authState() === 'unconfigured' ? 'api-key-not-configured' : 'invalid.api-key', detail: null };
   try {
     const r = await fetch('/mining/candidate', {
       cache: 'no-store', headers: key ? { api_key: key } : {}, signal: AbortSignal.timeout(12000),
@@ -140,6 +142,8 @@ export const api = {
   status: () => getJson('/api/v1/status'),
   info: () => getJson('/api/v1/info'),
   sync: () => getJson('/api/v1/sync'),
+  // Local heights against the heights peers report.
+  chainPosition: () => getJson('/api/v1/diagnostics/chain-position'),
   tip: () => getJson('/api/v1/tip'),
   identity: () => getJson('/api/v1/identity'),
   host: () => getJson('/api/v1/host'),

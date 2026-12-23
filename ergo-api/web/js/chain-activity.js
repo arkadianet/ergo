@@ -153,7 +153,8 @@ export function eventDescription(event) {
     }
     case 'peerConnected': return { title: 'Peer connected', detail: event.addr || 'Address unavailable', tone: 'neutral' };
     case 'peerDisconnected': return { title: 'Peer disconnected', detail: event.addr || 'Address unavailable', tone: 'neutral' };
-    case 'indexerStatus': return { title: 'Search index update', detail: event.detail || 'An index status change was recorded.', tone: 'neutral' };
+    case 'indexerStatus': return { title: 'Search index', tone: event.detail === 'halted' ? 'error' : 'neutral',
+      detail: ({ caughtUp: 'Caught up with the applied blocks', syncing: 'Indexing newly applied blocks', halted: 'Stopped. Review the index diagnostics.' })[event.detail] || event.detail || 'An index status change was recorded.' };
     case 'syncWedged': return { title: 'Chain sync blocked', detail: event.detail || 'Review the node logs and recovery procedure.', tone: 'error' };
     case 'shadowDivergence': return { title: 'Validation divergence', detail: event.detail || 'Shadow validation differs from the reference node.', tone: 'error' };
     default: return { title: event.kind || 'Node event', detail: event.detail || '', tone: 'neutral' };
@@ -162,11 +163,11 @@ export function eventDescription(event) {
 
 export function nodeEvents(feed, { reachable } = {}) {
   const host = element('div', 'ov-node-events');
-  const activityLink = element('a', 'ex-link', 'Open activity & logs ↗');
-  activityLink.href = '#activity';
-  host.append(activityLink);
   const known = Array.isArray(feed?.events);
-  const events = known ? feed.events.filter((e) => e.kind !== 'blockApplied').slice(-3).reverse() : [];
+  // The index reports "syncing" and "caught up" around every block; only its
+  // latest state is news.
+  const lastIndex = known ? feed.events.findLast((e) => e.kind === 'indexerStatus') : null;
+  const events = known ? feed.events.filter((e) => e.kind !== 'blockApplied' && (e.kind !== 'indexerStatus' || e === lastIndex)).slice(-6).reverse() : [];
   if (!events.length) {
     const title = !known ? 'Event history unavailable' : reachable === false ? 'Last known event history' : 'No other events in the retained history';
     host.append(element('p', 'ov-node-events__quiet', title),
@@ -184,7 +185,7 @@ export function nodeEvents(feed, { reachable } = {}) {
     if (event.kind === 'reorg' && event.headerId) row.append(blockLink({ header_id: event.headerId }, 'ex-link', 'Inspect new tip ↗'));
     host.append(row);
   }
-  const note = element('p', 'ov-node-events__note', `${reachable === false ? 'Last known data · ' : ''}Latest ${events.length} non-block events in retained history`);
+  const note = element('p', 'ov-node-events__note', `${reachable === false ? 'Last known data · ' : ''}Blocks are listed under recent chain activity.`);
   host.append(note);
   return host;
 }

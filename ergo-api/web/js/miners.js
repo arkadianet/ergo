@@ -12,6 +12,7 @@
 // verified against the last 720 mainnet blocks (~93% labeled). Curated
 // by hand — refresh when pools rotate keys.
 import { getJson } from './api-client.js';
+import { getApiKey } from './auth.js';
 import { truncMiddle } from './format.js';
 
 const POOL_LABELS = new Map([
@@ -52,8 +53,9 @@ export async function pkToAddress(pk) {
   return null;
 }
 
-// Own-node mining pk (what external miners mine to). /mining/* routes 404
-// on non-mining nodes — probed once per session, null when absent.
+// Own-node mining pk (what external miners mine to). The route needs the
+// operator key and 404s on non-mining nodes: asked once a key is set, then
+// remembered for the session, null when absent.
 let ownPk; // undefined = not probed yet; null = probed, none
 let ownPkInflight = null;
 export function ownPkHex() {
@@ -63,15 +65,36 @@ export function isOwnPk(pk) {
   return !!pk && !!ownPk && pk === ownPk;
 }
 export async function fetchOwnPk() {
-  if (ownPk !== undefined) return ownPkHex();
+  if (ownPk !== undefined || !getApiKey()) return ownPkHex();
   if (!ownPkInflight) {
     ownPkInflight = getJson('/mining/rewardPublicKey').then((r) => {
-      ownPk = r?.rewardPubkey || null;
+      ownPkInflight = null;
+      if (r) ownPk = r.rewardPubkey || null;
       return ownPk;
     });
   }
   await ownPkInflight;
   return ownPkHex();
+}
+
+// One entry per pool: addresses that share a label are the same operator.
+export function groupMiners(miners) {
+  const groups = new Map();
+  for (const m of miners || []) {
+    const label = poolLabel(m.address);
+    const id = label || m.address || m.pk;
+    const group = groups.get(id) || { label, address: m.address, pk: m.pk, count: 0, addresses: 0, best: 0 };
+    group.count += m.count;
+    group.addresses++;
+    if (m.count > group.best) {
+      group.best = m.count;
+      group.address = m.address;
+      if (!isOwnPk(group.pk)) group.pk = m.pk;
+    }
+    if (isOwnPk(m.pk)) group.pk = m.pk;
+    groups.set(id, group);
+  }
+  return [...groups.values()].sort((a, b) => b.count - a.count);
 }
 
 // Standard miner cell: pool label (title = full address) or truncated

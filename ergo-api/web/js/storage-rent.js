@@ -1,4 +1,4 @@
-import { erg, num } from './format.js';
+import { ergText, num } from './format.js';
 
 const STORAGE_PERIOD = 1_051_200;
 export const RENT_WINDOW = 720;
@@ -84,7 +84,7 @@ export async function loadRentForecast(api, tip) {
 // One bounded scan per full-block identity. Failed reads retry after a pause;
 // leaving a ready index invalidates in-flight work and previously shown totals.
 export function createRentSource(api) {
-  let value = { state: 'loading' }, key = null, pending = null, generation = 0, attemptedAt = 0;
+  let value = { state: 'idle' }, key = null, pending = null, generation = 0, attemptedAt = 0;
   return {
     get: () => value,
     refresh(context) {
@@ -113,6 +113,7 @@ export function createRentSource(api) {
 }
 
 const states = {
+  idle: ['Not read yet', 'Rent totals are read while this panel is on screen.'],
   loading: ['Calculating', 'Reading the upcoming rent window…'],
   syncing: ['Waiting for index', 'Rent and token totals will appear automatically when the search index catches up.'],
   disabled: ['Index required', 'Enable the extra index to calculate rent and token totals.'],
@@ -137,17 +138,17 @@ export function rentForecastView(forecast, detailsOpen = false) {
   const root = e('section', 'panel ov-rent');
   root.setAttribute('aria-label', 'Upcoming storage rent');
   const head = e('div', 'ov-rent__head');
-  head.append(e('h2', 'panel__title', 'Upcoming storage rent'), e('span', 'ov-rent__status', ready ? `As of block ${num(forecast.height)}` : states[forecast?.state]?.[0] || 'Unavailable'));
+  head.append(e('h2', 'panel__title', 'Upcoming storage rent'), e('span', 'ov-rent__status', ready ? `As of block ${num(forecast.height)} · refreshed every 10 min` : states[forecast?.state]?.[0] || 'Unavailable'));
   const metrics = e('div', 'ov-rent__metrics');
-  const amount = (nano) => `${erg(nano).replace(/\.0$/, '')} ERG`;
+  const amount = (nano) => ergText(nano);
   const metric = (label, value, detail) => {
     const cell = e('div', 'ov-rent__metric');
     cell.append(e('span', 'ov-rent__label', label), e('strong', 'ov-rent__value', value), e('span', 'ov-rent__detail', detail));
     metrics.append(cell);
   };
-  metric('Rent maturing · next block', ready ? amount(forecast.next.rent) : '—', ready ? `${num(forecast.next.boxes)} boxes · ${num(forecast.next.tokens)} distinct tokens · height ${num(forecast.fromHeight)}` : 'Newly eligible at the next local height');
-  metric('Rent maturing · next 720 blocks', ready ? amount(forecast.window.rent) : '—', ready ? `${num(forecast.window.boxes)} boxes · heights ${num(forecast.fromHeight)}–${num(forecast.toHeight)}` : 'Includes the next block');
-  metric('Distinct tokens · next 720 blocks', ready ? num(forecast.window.tokens) : '—', 'Unique token IDs held in those boxes');
+  metric(ready ? `Maturing at block ${num(forecast.fromHeight)}` : 'Maturing at the next block', ready ? amount(forecast.next.rent) : '—', ready ? `${num(forecast.next.boxes)} boxes · ${num(forecast.next.tokens)} distinct tokens` : 'Newly eligible at the next local height');
+  metric('Maturing within 720 blocks', ready ? amount(forecast.window.rent) : '—', ready ? `${num(forecast.window.boxes)} boxes · to block ${num(forecast.toHeight)}` : 'Includes the next block');
+  metric('Tokens in those boxes', ready ? num(forecast.window.tokens) : '—', 'Distinct token IDs within 720 blocks');
   root.append(head, metrics);
   if (!ready) root.append(e('p', 'ov-rent__notice', states[forecast?.state]?.[1] || states.unavailable[1]));
   const details = e('details', 'ov-rent__explanation');

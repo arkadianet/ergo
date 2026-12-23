@@ -83,3 +83,11 @@ test('a failed health read cannot inherit readiness from cached indexed height',
   assert.equal(guidance.title, 'Search availability is unconfirmed');
   assert.notEqual(guidance.tone, 'ok');
 });
+
+test('progress seen by the page outranks a stall label but not a reported issue', () => {
+  const stalled = { ...ready, status: { sync_state: 'stalled', peer_count: 4 } };
+  assert.equal(nodeGuidance(stalled).tone, 'warn');
+  assert.equal(nodeGuidance({ ...stalled, progressing: true }).tone, 'neutral');
+  assert.equal(nodeGuidance({ ...stalled, progressing: true, status: { ...stalled.status, apply_wedged: true } }).tone, 'error');
+  assert.equal(nodeGuidance({ ...ready, status: { sync_state: 'syncing', peer_count: 4, bootstrap: { phase: 'halted' } } }).tone, 'error');
+});
