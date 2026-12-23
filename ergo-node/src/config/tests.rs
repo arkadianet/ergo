@@ -2801,3 +2801,113 @@ fn external_wallet_mining_key_is_resolved_at_boot_and_addresses_decode() {
     let error = NodeConfig::load(minimal_cli(Some(&path))).unwrap_err();
     assert!(error.contains("different keys"), "{error}");
 }
+
+// ----- unknown keys and sections -----
+
+/// The parse error of a config that must not load.
+fn load_error(body: &str) -> String {
+    let file = temp_toml(body);
+    NodeConfig::load(minimal_cli(Some(&file))).expect_err("config must be refused")
+}
+
+#[test]
+fn misspelled_top_level_key_is_refused_by_name() {
+    let error = load_error("netwrk = \"testnet\"\n");
+    assert!(error.contains("unknown field `netwrk`"), "{error}");
+    assert!(error.contains("`network`"), "lists valid names: {error}");
+}
+
+#[test]
+fn misspelled_section_is_refused_by_name() {
+    for (body, name) in [
+        ("[minning]\nenabled = true\n", "minning"),
+        ("[nod]\nagent_name = \"x\"\n", "nod"),
+        // Valid only as a table under [api].
+        ("[limits]\nburst = 40.0\n", "limits"),
+    ] {
+        let error = load_error(body);
+        assert!(
+            error.contains(&format!("unknown field `{name}`")),
+            "{error}"
+        );
+    }
+}
+
+fn repo_file(path: &str) -> String {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join(path);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+#[test]
+fn shipped_node_configs_have_only_known_keys() {
+    for path in [
+        "ergo-node/ergo-node.toml",
+        "ergo-node/ergo-node.toml.example",
+        "deploy/ergo-node.container.toml",
+        "scripts/devnet-mixed/rust-node.toml",
+    ] {
+        let source = repo_file(path);
+        toml::from_str::<TomlConfig>(&source).unwrap_or_else(|e| panic!("{path}: {e}"));
+    }
+}
+
+/// The commented-out settings in the reference config are names an operator
+/// will uncomment, so they must be accepted too.
+#[test]
+fn reference_config_commented_settings_have_known_keys() {
+    let mut table = String::new();
+    let mut checked = 0;
+    for line in repo_file("ergo-node/ergo-node.toml.example").lines() {
+        let code = line.strip_prefix("# ").unwrap_or(line);
+        if code.starts_with('[') && code.trim_end().ends_with(']') {
+            table = code.trim_end().to_owned();
+            continue;
+        }
+        let Some((key, value)) = line.strip_prefix("# ").and_then(|s| s.split_once(" = ")) else {
+            continue;
+        };
+        let is_key = |c: char| c.is_ascii_lowercase() || matches!(c, '_' | '.');
+        if !key.trim_end().chars().all(is_key) {
+            continue;
+        }
+        let snippet = format!("{table}\n{key} = {value}\n");
+        // Prose that merely contains " = " is not TOML.
+        if toml::from_str::<toml::Table>(&snippet).is_err() {
+            continue;
+        }
+        toml::from_str::<TomlConfig>(&snippet).unwrap_or_else(|e| panic!("{snippet}: {e}"));
+        checked += 1;
+    }
+    assert!(checked > 30, "only {checked} commented settings found");
+}
+
+#[test]
+fn documented_node_config_snippets_have_only_known_keys() {
+    let mut checked = 0;
+    for path in [
+        "README.md",
+        "SECURITY.md",
+        "docs/configuration.md",
+        "docs/lithos.md",
+        "docs/logging.md",
+        "docs/operating.md",
+        "docs/operator-controls.md",
+        "docs/overview.md",
+        "docs/wallet-setup.md",
+    ] {
+        let source = repo_file(path);
+        for block in source.split("```toml\n").skip(1) {
+            let snippet = block.split("```").next().unwrap();
+            // The wallet daemon's watch-only key descriptor, not node config.
+            if snippet.starts_with("version = 1\n") {
+                continue;
+            }
+            toml::from_str::<TomlConfig>(snippet)
+                .unwrap_or_else(|e| panic!("{path}: {e}\n{snippet}"));
+            checked += 1;
+        }
+    }
+    assert!(checked >= 15, "only {checked} snippets found");
+}

@@ -2,14 +2,18 @@
 //! inside `config::load`, then translated into [`super::NodeConfig`] +
 //! its resolved sub-types. Defaults live next to the field that the
 //! resolver fills from; reject-on-typo behaviour comes from the
-//! per-section `#[serde(deny_unknown_fields)]` derives below.
+//! `#[serde(deny_unknown_fields)]` derives on the top level and on
+//! every section below.
 
 use std::time::Duration;
 
 // ---- TOML config ----
 
+/// The whole config file. `deny_unknown_fields` so a misspelled top-level key
+/// (`netwrk`) or section (`[minning]`) stops the load instead of leaving the
+/// default in force.
 #[derive(serde::Deserialize, Default, Debug)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub(super) struct TomlConfig {
     pub(super) network: Option<String>,
     pub(super) data_dir: Option<String>,
