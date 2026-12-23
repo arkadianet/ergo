@@ -1068,6 +1068,7 @@ fn router_with_mempool_and_security_and_inventory_and_wallet_moved(
             },
         ))
         .layer(from_fn(spa_security_headers))
+        .layer(from_fn(answer_panic))
         .layer(
             TraceLayer::new_for_http()
                 .make_span_with(make_http_span)
@@ -1087,6 +1088,42 @@ fn router_with_mempool_and_security_and_inventory_and_wallet_moved(
                 ),
         );
     (router, inventory)
+}
+
+/// Answer `500` when a handler panics, where the client would otherwise see its
+/// connection closed. The panic message goes to the log only.
+async fn answer_panic(req: Request, next: Next) -> Response {
+    use futures_util::FutureExt;
+    let v1 = req.uri().path().starts_with("/api/v1/");
+    let answered = std::panic::AssertUnwindSafe(next.run(req))
+        .catch_unwind()
+        .await;
+    let panic = match answered {
+        Ok(response) => return response,
+        Err(panic) => panic,
+    };
+    let message = panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or("no message");
+    tracing::error!(message, "API handler panicked");
+    if v1 {
+        return crate::v1::v1_error(
+            crate::v1::Reason::InternalError,
+            "the request could not be completed",
+            "an internal error occurred",
+        );
+    }
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({
+            "error": 500,
+            "reason": "internal-error",
+            "detail": "an internal error occurred"
+        })),
+    )
+        .into_response()
 }
 
 /// A path no route serves. The JSON body lets a caller tell an endpoint this

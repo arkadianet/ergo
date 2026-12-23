@@ -153,6 +153,26 @@ async fn compat_routes_share_a_budget_per_client_and_mining_has_none() {
 
 // ----- error paths -----
 
+/// Every read of `UnusedReadState` panics.
+#[tokio::test]
+async fn handler_panic_answers_500_without_its_message() {
+    for (path, v1) in [("/api/v1/status", true), ("/metrics", false)] {
+        let request = Request::builder().uri(path).body(Body::empty()).unwrap();
+        let response = app(false).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        if v1 {
+            assert_eq!(body["error"]["reason"], "internal_error");
+        } else {
+            assert_eq!(body["reason"], "internal-error");
+        }
+        assert!(!body.to_string().contains("unreachable"), "{body}");
+    }
+}
+
 #[tokio::test]
 async fn production_router_remote_peer_spoofing_loopback_is_rate_limited() {
     let peer = SocketAddr::from(([203, 0, 113, 7], 40_000));
