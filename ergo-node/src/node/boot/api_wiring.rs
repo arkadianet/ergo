@@ -189,9 +189,8 @@ fn build_wallet_chain(
 }
 
 /// Bind the REST API (if `[api] bind = Some(_)`): builds the Scala-compat
-/// bridge, assembles `ServerCtx`, and starts serving. REST bind failure is
-/// logged-and-degraded, not fatal — REST is an operator surface, not a
-/// prerequisite for sync/validation availability.
+/// bridge, assembles `ServerCtx`, and starts serving. An address that
+/// cannot be bound stops startup.
 ///
 /// The node hosts no wallet: wallet routes answer `410 wallet_moved` with the
 /// configured daemon address, and the chain API serves the wallet daemon.
@@ -292,26 +291,9 @@ pub(super) async fn bind(
     // Bind first so `rest_api_url` reflects the actual port (matters
     // for `:0` ephemeral binds in tests and embedders).
     //
-    // Bind failure is logged-and-degraded, not fatal: REST is an
-    // operator surface, not a prerequisite for sync / validation
-    // availability. A test or embedder that needs strict bind
-    // detection inspects the returned `RunHandle.api_addr` — `None`
-    // after configuring `api_bind = Some(..)` is the failure signal,
-    // distinguishable from "API disabled by config" (where
-    // `api_bind` itself is `None`).
-    let (actual, listener) = match ergo_api::bind(bind_addr).await {
-        Ok(pair) => pair,
-        Err(e) => {
-            tracing::warn!(addr = %bind_addr, error = %e, "api bind failed; node continuing without API");
-            drop(api_shutdown_rx);
-            return Ok(ApiBind {
-                api_addr: None,
-                api_handle: None,
-                api_shutdown_tx: None,
-                api_services: None,
-            });
-        }
-    };
+    // A configured address that cannot be bound is a startup error, so
+    // `RunHandle.api_addr` is `None` only when the API is disabled.
+    let (actual, listener) = super::listeners::bind_api(bind_addr).await?;
 
     let scala_static = ScalaCompatStatic {
         // Scala /info `name` = the configured `nodeName`

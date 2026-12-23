@@ -314,39 +314,56 @@ async fn drop_without_shutdown_releases_api_port() {
     );
 }
 
-/// API bind failure logs and degrades to running without an API —
-/// REST is an operator surface, not a prerequisite for sync /
-/// validation. The signal an embedder uses to detect
-/// the failure is `RunHandle.api_addr = None` even though the config
-/// requested `api_bind = Some(_)` — distinguishable from "API disabled
-/// by config" (where `api_bind` itself is `None`).
-///
-/// Without this test, a future "embedder-friendly" change might
-/// re-introduce bind-failure-fatal and silently change `run`'s
-/// behavior under operators whose port is already in use.
+/// Start a node that must refuse to run and return its error text.
+async fn startup_error(config: ergo_node::config::NodeConfig) -> String {
+    match ergo_node::run_inner(config).await {
+        Ok(handle) => {
+            handle.shutdown().await.expect("clean shutdown");
+            panic!("node started although a configured port was taken");
+        }
+        Err(error) => error.to_string(),
+    }
+}
+
+/// A configured listen address that cannot be bound stops startup with the
+/// address and its config key, before the node creates or opens a database.
 #[tokio::test]
-async fn api_bind_failure_degrades_to_no_api() {
+async fn taken_listen_port_stops_startup_before_any_database_is_opened() {
     let blocker = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind blocker");
-    let blocked = blocker.local_addr().expect("addr");
+    let taken = blocker.local_addr().expect("addr");
 
+    for key in ["[api] bind", "[peers] bind_addr"] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut config = make_test_config(tmp.path().to_path_buf());
+        if key == "[api] bind" {
+            config.api_bind = Some(taken);
+        } else {
+            config.bind_addr = Some(taken);
+        }
+        let error = startup_error(config).await;
+        assert!(
+            error.contains(&format!("cannot listen on {taken} ({key})")),
+            "{error}"
+        );
+        assert!(!tmp.path().join("state.redb").exists(), "{key}");
+    }
+}
+
+#[tokio::test]
+async fn one_address_for_both_listeners_stops_startup() {
+    let probe = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("probe bind");
+    let addr = probe.local_addr().expect("probe addr");
+    drop(probe);
     let tmp = tempfile::tempdir().expect("tempdir");
     let mut config = make_test_config(tmp.path().to_path_buf());
-    config.api_bind = Some(blocked);
-
-    let handle = spawn_node(config).await;
-    assert!(
-        handle.api_addr.is_none(),
-        "API bind failure must surface as api_addr=None (degraded), got {:?}. \
-         An embedder that needs strict bind detection compares this against \
-         their requested `config.api_bind` — `None` here despite a Some-config \
-         is the failure signal.",
-        handle.api_addr,
-    );
-
-    handle.shutdown().await.expect("clean shutdown");
-    drop(blocker);
+    config.api_bind = Some(addr);
+    config.bind_addr = Some(addr);
+    let error = startup_error(config).await;
+    assert!(error.contains("([api] bind)"), "{error}");
 }
 
 /// Shutdown ordering correctness: a submission that races with
