@@ -18,6 +18,14 @@ export function daemonLinkNote(link, pageHost) {
     : `That address means the computer this browser runs on, not the node at ${pageHost}. Open it on the node's machine, or forward the port over SSH.`;
 }
 
+// The address of this node for a program on the node's own machine, where the
+// commands run. ergo-walletd accepts plain http only to a loopback host, so a
+// page opened over http from elsewhere gets the loopback form of its port.
+export function commandNodeUrl({ protocol, hostname, origin, port }) {
+  if (protocol !== 'http:' || isLoopback(hostname)) return { url: origin, guessed: false };
+  return { url: `http://127.0.0.1${port ? `:${port}` : ''}`, guessed: true };
+}
+
 // Commands with this node's own address filled in.
 export function walletCommands(nodeUrl) {
   return {
@@ -54,7 +62,7 @@ export function mount(el) {
         <div class="panel__head"><h2 class="panel__title">Set up a wallet</h2></div>
         <div class="panel__body">
           <ol class="steps">
-            <li><b>Create its configuration</b><p>Run this on the node's machine. <code>ergo-walletd</code> is in the same download as the node.</p><div data-command="init"></div></li>
+            <li><b>Create its configuration</b><p>Run this on the node's machine. <code>ergo-walletd</code> is in the same download as the node.</p><div data-command="init"></div><p data-node-url-note hidden></p></li>
             <li><b>Let it read this node</b><p>The command prints an <code>[[api.security.keys]]</code> entry. Add it to <code>ergo-node.toml</code> and restart the node.</p></li>
             <li><b>Start it</b><div data-command="run"></div></li>
             <li><b>Open its page and create or restore your wallet</b><p>Choose <b>Authorize</b> there and paste the contents of <code>wallet-api-key</code>. This is a different key from the one this dashboard uses.</p><div data-command="key"></div></li>
@@ -72,7 +80,11 @@ export function mount(el) {
         <div class="panel__body" data-wallet-daemon><p>Looking up the wallet daemon's address…</p></div>
       </section>
     </div>`;
-  const commands = walletCommands(location.origin);
+  const node = commandNodeUrl(location);
+  const commands = walletCommands(node.url);
+  const note = el.querySelector('[data-node-url-note]');
+  note.hidden = !node.guessed;
+  if (node.guessed) note.textContent = `${node.url} is the node as seen from its own machine, assuming its API uses the same port there. Change it if the API listens on another address or port.`;
   for (const slot of el.querySelectorAll('[data-command]')) {
     const text = commands[slot.dataset.command];
     const block = document.createElement('pre');
