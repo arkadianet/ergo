@@ -3,7 +3,7 @@
 // "Your node" panel shows an explicit disabled state when identity.mining
 // is false. Network series follow the header tip; recently applied blocks
 // follow the local full-block tip independently while syncing.
-import { subscribe, getApiKey, CONFIGURE_API_KEY } from './auth.js';
+import { subscribe, CONFIGURE_API_KEY } from './auth.js';
 import { api } from './api-client.js';
 import { miningGuide } from './capabilities.js';
 import { makeTable, copyBtn } from './table.js';
@@ -181,12 +181,12 @@ export function onFast({ status }) {
 export async function onSlow() {
   identity = await api.identity();
   const miningOn = !!identity?.mining;
-  if (miningOn) fetchOwnPk();
+  if (miningOn) fetchOwnPk(true);
   const [tipNow, infoNow, cand, rew] = await Promise.all([
     api.tip(),
     info ? null : api.info(),
     miningOn ? api.miningCandidate() : null,
-    miningOn && !rewardAddr && getApiKey() ? api.miningRewardAddress() : null,
+    miningOn && !rewardAddr ? api.miningRewardAddress() : null,
   ]);
   if (tipNow) tip = tipNow;
   if (infoNow) info = infoNow;

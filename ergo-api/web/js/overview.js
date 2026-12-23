@@ -3,7 +3,7 @@
 import { api } from './api-client.js';
 import { lineChart, barChart } from './chart.js';
 import { num, bytes, dur, difficultyText, hashrateText } from './format.js';
-import { subscribe, promptAuthorize, getApiKey } from './auth.js';
+import { subscribe, promptAuthorize } from './auth.js';
 import { fetchOwnPk, ownPkHex } from './miners.js';
 import { createChannelSub } from './ws-client.js';
 import { blockRejectionState, hasActiveNodeIssue, nodeGuidance } from './node-guidance.js';
@@ -148,9 +148,6 @@ function displayHeight() {
 
 export function mount(el) {
   root = el;
-  // One-shot own-pk probe (404s cache null on non-mining nodes) so the
-  // recent-blocks mini-list can badge self-mined rows from first paint.
-  fetchOwnPk();
   el.innerHTML = `
     <div class="pg-head pg-head--flush ov-top">
       <div>
@@ -584,10 +581,8 @@ function rentInView() {
 
 export async function onSlow() {
   if (!state.identity) await fetchIdentity();
-  // Operator-only mining reads wait for a key; without one they are only 403s.
   const miningOn = !!state.identity?.mining;
-  const authorized = !!getApiKey();
-  if (miningOn) fetchOwnPk();
+  if (miningOn) fetchOwnPk(true);
   const atTip = state.status?.sync_state === 'at_tip';
   const height = displayHeight();
   const [tip, position, sync, indexer, indexerHealth, mempool, recent, host, events, candidate, rewardAddr] =
@@ -602,7 +597,7 @@ export async function onSlow() {
       every('host', 20_000, null, api.host),
       every('events', 8_000, null, readEvents),
       miningOn ? api.miningCandidate() : null,
-      miningOn && authorized && !state.miningReward ? api.miningRewardAddress() : null,
+      miningOn && !state.miningReward ? api.miningRewardAddress() : null,
     ]);
   if (position) state.position = position;
   if (tip) state.tip = tip;

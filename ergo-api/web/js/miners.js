@@ -11,7 +11,7 @@
 // (marker 0x08cd + 33 bytes) and re-encoded as P2PK. Seeded 2026-07-05,
 // verified against the last 720 mainnet blocks (~93% labeled). Curated
 // by hand — refresh when pools rotate keys.
-import { getJson } from './api-client.js';
+import { api, getJson } from './api-client.js';
 import { getApiKey } from './auth.js';
 import { truncMiddle } from './format.js';
 
@@ -53,9 +53,10 @@ export async function pkToAddress(pk) {
   return null;
 }
 
-// Own-node mining pk (what external miners mine to). The route needs the
-// operator key and 404s on non-mining nodes: asked once a key is set, then
-// remembered for the session, null when absent.
+// Own-node mining pk (what external miners mine to). The route 404s on
+// non-mining nodes and needs the operator key unless the node opens its mining
+// reads, so without a key it is asked only where mining is known to be on. The
+// answer is remembered for the session, null when absent.
 let ownPk; // undefined = not probed yet; null = probed, none
 let ownPkInflight = null;
 export function ownPkHex() {
@@ -64,10 +65,10 @@ export function ownPkHex() {
 export function isOwnPk(pk) {
   return !!pk && !!ownPk && pk === ownPk;
 }
-export async function fetchOwnPk() {
-  if (ownPk !== undefined || !getApiKey()) return ownPkHex();
+export async function fetchOwnPk(miningOn = false) {
+  if (ownPk !== undefined || (!miningOn && !getApiKey())) return ownPkHex();
   if (!ownPkInflight) {
-    ownPkInflight = getJson('/mining/rewardPublicKey').then((r) => {
+    ownPkInflight = api.miningRewardPublicKey().then((r) => {
       ownPkInflight = null;
       if (r) ownPk = r.rewardPubkey || null;
       return ownPk;

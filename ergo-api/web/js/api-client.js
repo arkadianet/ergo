@@ -5,7 +5,7 @@
 // auth.report() lets the Authorize chip re-verify opportunistically: a 403
 // with an auth reason updates the state; a 2xx from a *gated* request confirms it
 // (a 2xx from a public read proves nothing — see auth.js).
-import { getApiKey, report, authState } from './auth.js';
+import { getApiKey, report } from './auth.js';
 
 // Entity lookups distinguish an authoritative 404 from a failed read. The
 // best-effort telemetry getter below retains its existing nullable interface.
@@ -57,18 +57,41 @@ async function getRentPage(fromHeight, toHeight, offset, limit) {
   } catch { return { ok: false, status: 0, data: null, reason: 'request-failed' }; }
 }
 
-// Mining reads are operator-gated. Preserve the response envelope so a 403
-// cannot masquerade as the node having no candidate (503).
+// Mining reads need the operator key unless the node sets
+// allow_unauthenticated_legacy_mining. So without a key each route is asked, and
+// a refusal is remembered until a key has been used instead of being repeated.
+const refused = new Map();
+function knownRefusal(path, key) {
+  if (key) { refused.clear(); return null; }
+  return refused.get(path) || null;
+}
+function rememberRefusal(path, key, status, reason) {
+  if (!key && status === 403) refused.set(path, { ok: false, status, data: null, reason: reason ?? null, detail: null });
+}
+
+async function getMiningFact(path) {
+  const key = getApiKey();
+  if (knownRefusal(path, key)) return null;
+  try { return await lookupJson(path); }
+  catch (error) {
+    rememberRefusal(path, key, error.status, error.message);
+    return null;
+  }
+}
+
+// Preserve the response envelope so a 403 cannot masquerade as the node having
+// no candidate (503).
 async function getMiningCandidate() {
   const key = getApiKey();
-  // Without a key the answer is known, so do not ask every few seconds.
-  if (!key) return { ok: false, status: 403, data: null, reason: authState() === 'unconfigured' ? 'api-key-not-configured' : 'invalid.api-key', detail: null };
+  const known = knownRefusal('/mining/candidate', key);
+  if (known) return known;
   try {
     const r = await fetch('/mining/candidate', {
       cache: 'no-store', headers: key ? { api_key: key } : {}, signal: AbortSignal.timeout(12000),
     });
     const data = await r.json().catch(() => null);
     report(r.status, true, key, data?.reason);
+    rememberRefusal('/mining/candidate', key, r.status, data?.reason);
     // An in-flight response for an old key must not expose its work after
     // authorization is cleared or replaced in this tab.
     if (key !== getApiKey()) return null;
@@ -161,8 +184,8 @@ export const api = {
   miningCandidate: getMiningCandidate,
   miningCandidateDetails: (msg, sequence) => walletReq(`/api/v1/mining/candidate-details?msg=${encodeURIComponent(msg)}&template_seq=${encodeURIComponent(sequence)}`),
   miningHistory: () => walletReq('/api/v1/mining/history'),
-  miningRewardAddress: () => getJson('/mining/rewardAddress'),
-  miningRewardPublicKey: () => getJson('/mining/rewardPublicKey'),
+  miningRewardAddress: () => getMiningFact('/mining/rewardAddress'),
+  miningRewardPublicKey: () => getMiningFact('/mining/rewardPublicKey'),
   // Network mining landscape: last-`window` headers folded by miner pk,
   // addresses derived server-side. Rides the chain reader (404 = old node).
   minerStats: (window = 720) => getJson(`/api/v1/mining/minerStats?window=${window}`),
