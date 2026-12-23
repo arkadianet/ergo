@@ -24,11 +24,13 @@ mod events;
 mod scheduling;
 mod section_verify;
 mod transactions;
+mod tx_sources;
 
 #[cfg(test)]
 pub(crate) use events::find_continuation_header;
 pub use events::{append_deep_sync_headers, build_sync_info_payload, V2_SYNC_RECENT_HEADERS};
 pub use section_verify::{verify_section_modifier_id, verify_transactions_section_version};
+pub use tx_sources::TxDelivery;
 
 // ---- Actions emitted by the coordinator ----
 
@@ -267,6 +269,9 @@ pub struct SyncCoordinator {
     /// `ri.requestTime >= lastModifierGotTime`). `None` until the first
     /// accept — every timeout then penalizes.
     last_modifier_got_time: Option<std::time::Instant>,
+    /// Other peers a transaction can be fetched from, and transactions left
+    /// alone for a while.
+    tx_sources: tx_sources::TxSources,
 }
 
 impl SyncCoordinator {
@@ -303,6 +308,7 @@ impl SyncCoordinator {
             first_deliverers: Vec::new(),
             requires_proofs: false,
             last_modifier_got_time: None,
+            tx_sources: tx_sources::TxSources::default(),
         }
     }
 
@@ -335,6 +341,7 @@ impl SyncCoordinator {
             first_deliverers: Vec::new(),
             requires_proofs: false,
             last_modifier_got_time: None,
+            tx_sources: tx_sources::TxSources::default(),
         }
     }
 

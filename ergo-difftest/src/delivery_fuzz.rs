@@ -127,7 +127,19 @@ pub fn fuzz_delivery(data: &[u8]) {
                         );
                     }
                 }
-                if action == DeliveryAction::Accept {
+                if action == DeliveryAction::Accept && arg & 0x40 != 0 {
+                    // The answer did not complete the request: only this
+                    // peer's part ends, and its repeat is ignored.
+                    tracker.release_answered(key.0, &key.1, &peer, now);
+                    if owners.get(&key).is_some_and(|owner| owner.peer == peer) {
+                        owners.remove(&key);
+                    }
+                    assert!(tracker.answered_recently(key.0, &key.1, &peer));
+                    assert_eq!(
+                        tracker.on_received(key.0, &key.1, &peer),
+                        DeliveryAction::Ignore
+                    );
+                } else if action == DeliveryAction::Accept {
                     tracker.mark_received(key.0, &key.1);
                     owners.remove(&key);
                     received.insert(key);
@@ -289,6 +301,7 @@ mod tests {
             [5, 2, 1, 0, 0],
             [3, 1, 0, 0, 0],
             [3, 0, 0, 0, 0],
+            [3, 2, 1, 0, 0x40],
             [4, 0, 0, 0, 3],
             [0, 3, 1, 0, 1],
             [3, 0, 1, 0, 0],

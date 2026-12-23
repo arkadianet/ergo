@@ -49,7 +49,8 @@ use ergo_sync::coordinator::Action;
 use tracing::{debug, info, warn};
 
 use super::super::{
-    admit_transaction, hedge_request_modifiers, send_post_header_sync_info, send_to_peer, NodeState,
+    admit_delivered_transaction, hedge_request_modifiers, send_post_header_sync_info, send_to_peer,
+    NodeState,
 };
 use super::{manifest, popow, utxo_chunk};
 
@@ -653,6 +654,49 @@ fn collect_requested_modifiers(
     hits
 }
 
+/// Whether announced transactions are worth fetching now. Scala `processInv`
+/// asks for them only while the node is near its header tip and the budgets
+/// have room (the caller checks [`ergo_mempool::Mempool::peer_budget_spent`]).
+/// Admission refuses both cases before reading the bytes, so fetching them
+/// would only spend bandwidth.
+fn tx_fetch_open(state: &NodeState) -> bool {
+    let chain = state.store.chain_state_meta();
+    let block_gap = chain
+        .best_header_height
+        .saturating_sub(chain.best_full_block_height);
+    state.mempool.config().enabled && block_gap <= state.mempool.config().ibd_gate_block_lag
+}
+
+/// Whether to ask `peer` for a transaction it announced: not when it is
+/// pooled, reserved for private mining, or already known to fail.
+fn tx_wanted_from(mempool: &ergo_mempool::Mempool, peer: PeerId, id: &[u8; 32]) -> bool {
+    let tx_id = Digest32::from_bytes(*id);
+    !mempool.contains(&tx_id)
+        && !mempool.is_private_transaction(&tx_id)
+        && !mempool.is_invalidated_from(&tx_id, peer)
+}
+
+/// Ask the next announcer for every transaction whose request timed out, was
+/// cut off by a disconnect, or brought a copy that could not be taken. The
+/// same checks as for a fresh announcement apply.
+pub(in crate::node) fn refetch_transactions(state: &mut NodeState, now: Instant) -> Vec<Action> {
+    let open = tx_fetch_open(state);
+    let mempool = &state.mempool;
+    let (actions, requested) = state.coordinator.refetch_transactions(now, |peer, id| {
+        open && !mempool.peer_budget_spent(peer) && tx_wanted_from(mempool, peer, id)
+    });
+    if requested > 0 {
+        state.mempool_tx_requested_total = state
+            .mempool_tx_requested_total
+            .saturating_add(requested as u64);
+        debug!(
+            requested,
+            "requesting unconfirmed txs from other announcers"
+        );
+    }
+    actions
+}
+
 /// Handle a parsed `Inv` (message code 60): tx-typed advertisements are
 /// filtered against the pool + rejection cache before requesting, then
 /// dispatched via `request_transactions` (which does its own dedupe/cap
@@ -660,20 +704,7 @@ fn collect_requested_modifiers(
 /// `on_inv` + hedge-dispatch + executor path.
 fn handle_inv(state: &mut NodeState, peer: PeerId, inv: InvData, now: Instant) -> Vec<Action> {
     if inv.type_id == ModifierTypeId::Transaction.as_byte() {
-        if !state.mempool.config().enabled {
-            return Vec::new();
-        }
-        // Scala `processInv` asks for announced transactions only while the
-        // node is near its header tip and the budgets have room. Admission
-        // refuses both cases before reading the bytes, so fetching them would
-        // only spend bandwidth.
-        let chain = state.store.chain_state_meta();
-        let block_gap = chain
-            .best_header_height
-            .saturating_sub(chain.best_full_block_height);
-        if block_gap > state.mempool.config().ibd_gate_block_lag
-            || state.mempool.peer_budget_spent(peer)
-        {
+        if !tx_fetch_open(state) || state.mempool.peer_budget_spent(peer) {
             return Vec::new();
         }
         // Tx-typed Inv. Filter the advertised set
@@ -685,16 +716,8 @@ fn handle_inv(state: &mut NodeState, peer: PeerId, inv: InvData, now: Instant) -
         let unknown: Vec<[u8; 32]> = inv
             .ids
             .iter()
-            .filter_map(|id| {
-                let tx_id = Digest32::from_bytes(*id);
-                if state.mempool.contains(&tx_id) || state.mempool.is_private_transaction(&tx_id) {
-                    return None;
-                }
-                if state.mempool.is_invalidated_from(&tx_id, peer) {
-                    return None;
-                }
-                Some(*id)
-            })
+            .filter(|id| tx_wanted_from(&state.mempool, peer, id))
+            .copied()
             .collect();
         if unknown.is_empty() {
             Vec::new()
@@ -777,9 +800,9 @@ fn handle_modifier_batch(
             // either way, but the coordinator's delivery tracker trusts
             // `mod_id` as given — a peer substituting different bytes
             // under a requested id would otherwise poison that
-            // bookkeeping (clearing `late_acceptable` for the REAL
-            // awaited tx) while the substituted bytes ride through under
-            // a false identity. Mirrors the `verify_section_modifier_id`
+            // bookkeeping (ending the request for the REAL awaited tx)
+            // while the substituted bytes ride through under a false
+            // identity. Mirrors the `verify_section_modifier_id`
             // check already applied to section types below.
             if !claimed_tx_id_matches(&mod_id, &bytes) {
                 warn!(
@@ -802,8 +825,9 @@ fn handle_modifier_batch(
                     // touch the body-only download-failure
                     // streak — only block-body sections do
                     // (see coordinator::on_modifier_received).
-                    let mut admission_actions = admit_transaction(state, peer, &bytes, now);
-                    actions.append(&mut admission_actions);
+                    actions.extend(admit_delivered_transaction(
+                        state, peer, &mod_id, &bytes, now,
+                    ));
                 }
                 DA::Ignore => {}
                 DA::RejectSpam => {
@@ -814,6 +838,7 @@ fn handle_modifier_batch(
                 }
             }
         }
+        actions.extend(refetch_transactions(state, now));
         return actions;
     }
     let mut batch_actions = Vec::new();

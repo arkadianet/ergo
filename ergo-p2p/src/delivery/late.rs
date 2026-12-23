@@ -1,5 +1,6 @@
 //! Late-delivery allowances: which peers may still answer a request that has
-//! since timed out, been reassigned, or been hedged to them.
+//! since timed out, been reassigned, or been hedged to them, and which peers
+//! already answered without completing it.
 //!
 //! Every allowance comes from a request this node sent, but a peer decides how
 //! many of its announcements it leaves unanswered, so the record is bounded
@@ -30,9 +31,21 @@ pub(super) const MAX_LATE_PER_PEER: usize = 10 * MAX_IN_FLIGHT_PER_PEER;
 /// oldest ones first, so peers that answer keep theirs.
 pub(super) const MAX_LATE_TOTAL: usize = 8 * MAX_LATE_PER_PEER;
 
+/// What a peer we asked may still do for a modifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LateState {
+    /// Its answer is outstanding and will be accepted.
+    Pending,
+    /// It answered, and the answer did not complete the request. Another
+    /// answer is ignored rather than treated as unsolicited: a peer asked
+    /// twice for one id honestly answers twice.
+    Answered,
+}
+
 struct Grant {
     peer: PeerId,
     key: ModifierKey,
+    state: LateState,
     granted_at: Instant,
 }
 
@@ -49,6 +62,15 @@ pub(super) struct LateAllowances {
 impl LateAllowances {
     /// Allow `peer` to answer for `key`, restarting the TTL if it already may.
     pub(super) fn grant(&mut self, key: ModifierKey, peer: PeerId, now: Instant) {
+        self.record(key, peer, LateState::Pending, now);
+    }
+
+    /// Note that `peer` answered for `key` without completing the request.
+    pub(super) fn answered(&mut self, key: ModifierKey, peer: PeerId, now: Instant) {
+        self.record(key, peer, LateState::Answered, now);
+    }
+
+    fn record(&mut self, key: ModifierKey, peer: PeerId, state: LateState, now: Instant) {
         if let Some(seq) = self.seq_of(&key, &peer) {
             self.remove(seq);
         }
@@ -65,6 +87,7 @@ impl LateAllowances {
             Grant {
                 peer,
                 key,
+                state,
                 granted_at: now,
             },
         );
@@ -75,8 +98,9 @@ impl LateAllowances {
         self.by_peer.entry(peer).or_default().insert(seq);
     }
 
-    pub(super) fn allows(&self, key: &ModifierKey, peer: &PeerId) -> bool {
-        self.seq_of(key, peer).is_some()
+    pub(super) fn state(&self, key: &ModifierKey, peer: &PeerId) -> Option<LateState> {
+        let seq = self.seq_of(key, peer)?;
+        self.grants.get(&seq).map(|grant| grant.state)
     }
 
     /// Drop every peer's allowance for `key`.
@@ -101,7 +125,7 @@ impl LateAllowances {
         }
     }
 
-    /// Number of modifier ids with at least one allowance.
+    /// Number of modifier ids with at least one record.
     pub(super) fn ids(&self) -> usize {
         self.by_key.len()
     }

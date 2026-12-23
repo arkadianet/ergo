@@ -829,10 +829,10 @@ fn timeout_reassigns_to_different_peer() {
 
 #[test]
 fn timed_out_transaction_is_forgotten_without_penalty() {
-    // Scala parity (checkDelivery): a timed-out MEMPOOL TRANSACTION is just
-    // forgotten — a tx may legitimately have left the peer's mempool, so the
-    // peer is NOT penalized and the tx is NOT re-requested. The tracker must
-    // also stop tracking the forgotten id entirely.
+    // A timed-out MEMPOOL TRANSACTION may legitimately have left the peer's
+    // mempool, so the peer is NOT penalized (Scala checkDelivery) and the tx is
+    // NOT asked of a peer that never announced it. The tracker must also stop
+    // tracking the forgotten id entirely.
     let mut coord = SyncCoordinator::new(0);
     let now = Instant::now();
     let p1 = peer(9030);
@@ -868,6 +868,8 @@ fn timed_out_transaction_is_forgotten_without_penalty() {
             .any(|a| matches!(a, Action::SendToPeer { code: 22, .. })),
         "a timed-out tx must NOT be re-requested"
     );
+    let (refetched, count) = coord.refetch_transactions(later, |_, _| true);
+    assert!(refetched.is_empty() && count == 0, "p2 never announced it");
     assert!(
         !actions
             .iter()
@@ -3070,6 +3072,7 @@ fn on_transaction_received_ignores_duplicate_after_accept() {
     let now = Instant::now();
     let _ = coord.request_transactions(peer(1), &[mk(40)], now);
     let _ = coord.on_transaction_received(peer(1), &mk(40), now);
+    coord.on_transaction_outcome(peer(1), &mk(40), TxDelivery::Settled, now);
     let verdict = coord.on_transaction_received(peer(1), &mk(40), now);
     assert!(matches!(
         verdict,

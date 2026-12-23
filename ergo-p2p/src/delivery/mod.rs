@@ -29,7 +29,7 @@ use crate::peer::PeerId;
 
 mod late;
 
-use late::LateAllowances;
+use late::{LateAllowances, LateState};
 
 /// Identity of a tracked modifier: `(modifier type id, modifier id)`.
 ///
@@ -216,21 +216,17 @@ impl DeliveryTracker {
     ) -> DeliveryAction {
         let key = (modifier_type, *modifier_id);
         match self.inflight.get(&key) {
-            Some(req) if req.peer == *from_peer => DeliveryAction::Accept,
-            // Wrong current owner, but this peer is answering a request we
-            // previously sent before timeout/reassignment. Accept it: a late
-            // valid section is exactly what unblocks HOL stalls.
-            Some(_) if self.late_acceptable.allows(&key, from_peer) => DeliveryAction::Accept,
-            Some(_) => DeliveryAction::RejectSpam,
-            None => {
-                if self.received_set.contains(&key) {
-                    DeliveryAction::Ignore
-                } else if self.late_acceptable.allows(&key, from_peer) {
-                    DeliveryAction::Accept
-                } else {
-                    DeliveryAction::RejectSpam
-                }
-            }
+            Some(req) if req.peer == *from_peer => return DeliveryAction::Accept,
+            None if self.received_set.contains(&key) => return DeliveryAction::Ignore,
+            _ => {}
+        }
+        // Not the current owner, but this peer may be answering a request we
+        // sent before a timeout or reassignment. Accept it: a late valid
+        // section is exactly what unblocks HOL stalls.
+        match self.late_acceptable.state(&key, from_peer) {
+            Some(LateState::Pending) => DeliveryAction::Accept,
+            Some(LateState::Answered) => DeliveryAction::Ignore,
+            None => DeliveryAction::RejectSpam,
         }
     }
 
@@ -383,6 +379,51 @@ impl DeliveryTracker {
         removed
     }
 
+    /// `peer` answered a request, but the answer did not complete it (its copy
+    /// failed, or could not be used now). Ends that peer's part only: a
+    /// request in flight to another peer stays, and so do other peers' late
+    /// allowances. The modifier can be requested again.
+    pub fn release_answered(
+        &mut self,
+        modifier_type: u8,
+        modifier_id: &[u8; 32],
+        peer: &PeerId,
+        now: Instant,
+    ) {
+        let key = (modifier_type, *modifier_id);
+        if self.inflight.get(&key).is_some_and(|req| req.peer == *peer) {
+            self.inflight.remove(&key);
+            if let Some(count) = self.peer_inflight_count.get_mut(peer) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.peer_inflight_count.remove(peer);
+                }
+            }
+        }
+        self.late_acceptable.answered(key, *peer, now);
+    }
+
+    /// Whether `peer` answered for this modifier recently without completing
+    /// the request (see [`Self::release_answered`]).
+    pub fn answered_recently(
+        &self,
+        modifier_type: u8,
+        modifier_id: &[u8; 32],
+        peer: &PeerId,
+    ) -> bool {
+        self.late_acceptable
+            .state(&(modifier_type, *modifier_id), peer)
+            == Some(LateState::Answered)
+    }
+
+    /// Whether `peer` was asked for this modifier recently, including a
+    /// request still in flight to it.
+    pub fn asked_recently(&self, modifier_type: u8, modifier_id: &[u8; 32], peer: &PeerId) -> bool {
+        let key = (modifier_type, *modifier_id);
+        self.inflight.get(&key).is_some_and(|req| req.peer == *peer)
+            || self.late_acceptable.state(&key, peer).is_some()
+    }
+
     /// Fully forget a modifier that just timed out, dropping every
     /// residual tracking record so it is neither re-requested nor
     /// remembered.
@@ -400,11 +441,10 @@ impl DeliveryTracker {
     /// how block sections already behave; the entry is otherwise dropped
     /// on arrival, 60 s later, or when a cap is reached.)
     ///
-    /// Scala parity: `checkDelivery` forgets a timed-out mempool
-    /// transaction via `clearStatusForModifier(id, txTypeId, Requested)`
-    /// — a tx may legitimately have left the peer's mempool, so the
-    /// peer is not penalized and the tx is not re-requested
-    /// (ErgoNodeViewSynchronizer.scala, "no reason to penalize").
+    /// As in Scala's `checkDelivery`, a timed-out transaction costs the peer
+    /// nothing: it may legitimately have left that peer's mempool
+    /// (ErgoNodeViewSynchronizer.scala, "no reason to penalize"). The
+    /// coordinator then asks another peer that announced it, if any.
     pub fn forget_timed_out(&mut self, key: &ModifierKey) {
         self.recently_released.remove(key);
         self.retry_count.remove(key);
@@ -771,7 +811,7 @@ pub struct DeliveryGauges {
     pub peers_with_inflight: usize,
     /// Recently-received id FIFO (duplicate-suppression window).
     pub received_set: usize,
-    /// Late-acceptance allowances (the M-7 leak indicator).
+    /// Modifier ids with a late-delivery record (the M-7 leak indicator).
     pub late_acceptable: usize,
     /// Released-shadow TTL entries.
     pub recently_released: usize,

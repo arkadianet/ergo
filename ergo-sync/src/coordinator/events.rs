@@ -700,6 +700,7 @@ impl SyncCoordinator {
     /// re-request.
     pub fn check_timeouts(&mut self, now: Instant, eligible_peers: &[PeerId]) -> Vec<Action> {
         let mut actions = Vec::new();
+        self.tx_sources.release_held_off(now);
         let result = self
             .delivery
             .check_timeouts_gated(now, self.last_modifier_got_time);
@@ -708,19 +709,20 @@ impl SyncCoordinator {
         let mut all_retryable: Vec<ergo_p2p::delivery::ModifierKey> = Vec::new();
         let mut failed_peers: Vec<PeerId> = Vec::new();
         for (failed_peer, ids) in &result.retryable {
-            // Scala parity (checkDelivery, ErgoNodeViewSynchronizer.scala):
-            // a timed-out MEMPOOL TRANSACTION is just forgotten — it may
-            // legitimately have left the peer's mempool, so there is "no
-            // reason to penalize the peer" and no re-request. Block sections
-            // and headers keep the (conditionally) penalize + re-request path.
-            // Each timed-out entry carries the type it was requested as.
+            // A timed-out MEMPOOL TRANSACTION may legitimately have left the
+            // peer's mempool, so the peer is not penalized (Scala
+            // checkDelivery, "no reason to penalize"). It is queued for the
+            // next peer that announced it, and forgotten when there is none;
+            // unlike a block modifier it is never asked of a peer that did
+            // not announce it. Block sections and headers keep the
+            // (conditionally) penalize + re-request path. Each timed-out
+            // entry carries the type it was requested as.
             let (tx_ids, block_ids): (Vec<_>, Vec<_>) =
                 ids.iter().partition(|(t, _)| *t == tx_type);
             for tx_id in &tx_ids {
-                // Fully drop the forgotten tx so the tracker stops tracking
-                // it (no recently-released shadow, no retry count, no late
-                // allowance) and never re-requests it.
+                // The peer's late allowance stays: a slow answer is accepted.
                 self.delivery.forget_timed_out(tx_id);
+                self.tx_sources.queue_refetch(tx_id.1);
             }
             // If only txs timed out for this peer, there is nothing to
             // penalize or re-request — leave the peer untouched.
@@ -814,7 +816,20 @@ impl SyncCoordinator {
         // is gone its last-observed status is no longer relevant for
         // `/peers/syncInfo` (which lists current peers).
         self.peer_sync.remove(peer);
-        let result = self.delivery.cancel_peer(peer, now);
+        self.tx_sources.forget_peer(peer);
+        let mut result = self.delivery.cancel_peer(peer, now);
+        // Transactions move on to another peer that announced them, as on a
+        // timeout; only block modifiers are reassigned below.
+        let tx_type = ModifierTypeId::Transaction.as_byte();
+        for ids in [&mut result.retryable, &mut result.exhausted] {
+            ids.retain(|key| {
+                if key.0 == tx_type {
+                    self.delivery.forget_timed_out(key);
+                    self.tx_sources.queue_refetch(key.1);
+                }
+                key.0 != tx_type
+            });
+        }
         let mut actions = Vec::new();
         if !result.retryable.is_empty() {
             info!(peer = %peer, count = result.retryable.len(), "reassigning in-flight requests from disconnected peer");
