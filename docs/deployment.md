@@ -32,7 +32,11 @@ The service uses a dynamic unprivileged user and a persistent private
 `/var/lib/ergo-node` state directory. It allows five minutes for graceful
 shutdown. Configure networking, API authentication and database cache budgets
 in `/etc/ergo-node/node.toml` before starting production service. The shipped
-ordinary configuration keeps the API on loopback. Paths for logs and derived
+ordinary configuration keeps the API on loopback. The unit drops all
+capabilities, filters system calls (`SystemCallFilter=@system-service`), and
+raises the open-file limit to 65,536; `MemoryMax=` is there as a comment. A
+listen port below 1024 needs `CAP_NET_BIND_SERVICE` and `PrivateUsers=no` in a
+drop-in. Paths for logs and derived
 data must stay under the service's writable state directory.
 
 ## OCI image and Compose

@@ -145,6 +145,28 @@ class EngineeringPolicy(unittest.TestCase):
         self.assertIn('[api.security]\napi_key_hash = "hash"', result)
 
 
+class ServiceUnits(unittest.TestCase):
+    # Wallet-only directives: key material in memory, a loopback-only daemon,
+    # credentials, and /proc/sys, which the node's allocator reads.
+    WALLET_ONLY = {"LimitMEMLOCK", "MemorySwapMax", "LimitCORE", "IPAddressDeny", "IPAddressAllow",
+                   "ProcSubset", "LoadCredential", "RuntimeDirectory", "RuntimeDirectoryMode"}
+
+    @staticmethod
+    def service(name):
+        text = (release.ROOT / "deploy" / name).read_text(encoding="utf-8")
+        section = text.split("[Service]", 1)[1].split("[Install]", 1)[0]
+        return [line.split("=", 1) for line in section.splitlines() if line and not line.startswith("#")]
+
+    def test_node_unit_has_the_wallet_unit_hardening(self):
+        node = self.service("ergo-node.service")
+        own = {"User", "StateDirectory", "ConfigurationDirectory", "WorkingDirectory", "ExecStart", "TimeoutStopSec"}
+        for key, value in self.service("ergo-walletd.service"):
+            if key not in self.WALLET_ONLY | own:
+                with self.subTest(directive=key):
+                    self.assertIn([key, value], node)
+        self.assertIn(["LimitNOFILE", "65536"], node)
+
+
 class PackagedDocumentation(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

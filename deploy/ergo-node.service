@@ -29,6 +29,28 @@ ProtectControlGroups=yes
 RestrictSUIDSGID=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 LockPersonality=yes
+# Peer and API sockets plus database files; the usual soft limit is 1024.
+LimitNOFILE=65536
+# Cap the node's memory if the host runs other services, e.g.
+#MemoryMax=8G
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+# A blocked call returns an error instead of killing the node.
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+# ProcSubset=pid is left out: the allocator reads /proc/sys/vm.
+ProtectProc=invisible
+PrivateUsers=yes
+PrivateIPC=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+KeyringMode=private
 
 [Install]
 WantedBy=multi-user.target
