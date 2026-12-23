@@ -59,6 +59,7 @@ pub(super) fn cfg_with_mode(
         allow_unauthenticated_legacy_mining: false,
         api_allowed_hosts: Vec::new(),
         api_local_reverse_proxy: false,
+        api_http: Default::default(),
         api_script: Default::default(),
         api_block_batch: Default::default(),
         api_scoped_keys: Vec::new(),

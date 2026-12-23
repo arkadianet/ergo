@@ -223,6 +223,8 @@ pub struct NodeConfig {
     /// `[api] local_reverse_proxy` — withdraw loopback trust when a reverse
     /// proxy terminates on loopback. Default `false`.
     pub api_local_reverse_proxy: bool,
+    /// `[api.http]` — connection deadlines and caps of the API listener.
+    pub api_http: ergo_api::HttpLimits,
     /// Native script authentication and execution cost policy.
     pub api_script: ergo_api::v1::ScriptConfig,
     /// `[api] max_blocks_per_request` / `max_blocks_response_bytes`.

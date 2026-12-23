@@ -80,6 +80,7 @@ pub fn make_test_config(data_dir: PathBuf) -> NodeConfig {
         allow_unauthenticated_legacy_mining: false,
         api_allowed_hosts: Vec::new(),
         api_local_reverse_proxy: false,
+        api_http: Default::default(),
         api_script: Default::default(),
         api_block_batch: Default::default(),
         api_scoped_keys: Vec::new(),

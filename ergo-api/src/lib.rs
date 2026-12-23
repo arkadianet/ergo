@@ -43,7 +43,8 @@ pub use mining::{mining_router, MiningApiError, NodeMining, NoopNodeMining};
 pub use server::{
     bind, serve, serve_on, serve_on_with_mempool, serve_on_with_mempool_and_security,
     serve_on_with_mempool_and_security_and_hosts,
-    serve_on_with_mempool_and_security_and_hosts_and_wallet_moved, ApiServices, ServerCtx,
+    serve_on_with_mempool_and_security_and_hosts_and_wallet_moved, ApiServices, HttpLimits,
+    ServerCtx,
 };
 pub use traits::{
     ChainParamsView, DefaultWalletChain, MempoolView, NodeAdmin, NodeReadState, NodeSubmit,

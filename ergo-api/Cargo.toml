@@ -12,6 +12,10 @@ publish    = false
 axum               = { workspace = true, features = ["ws"] }
 tower-http         = { workspace = true, features = ["trace"] }
 tokio              = { workspace = true, features = ["rt", "macros", "net", "sync", "time"] }
+# The API listener's own connection loop (`server/http.rs`): `axum::serve`
+# offers no read, idle or write deadlines and no connection cap.
+hyper              = { workspace = true }
+hyper-util         = { workspace = true }
 serde              = { workspace = true, features = ["derive"] }
 serde_json         = { workspace = true }
 hex                = { workspace = true }

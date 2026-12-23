@@ -386,6 +386,7 @@ pub(super) async fn bind(
     // `tx_accepted`/`tx_dropped` on the `mempool` channel
     // directly from the admission hot path, bypassing the
     // coarse ring (which only carries block/reorg/peer events).
+    api_services.set_http_limits(config.api_http.clone())?;
     if api_services.realtime.bus.is_enabled() {
         mempool.set_observer(Some(Arc::new(
             crate::realtime_mempool_bridge::RealtimeMempoolObserver::new(

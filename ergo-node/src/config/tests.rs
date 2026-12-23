@@ -2479,6 +2479,35 @@ fn api_block_batch_limits_default_resolve_and_reject_out_of_range() {
 }
 
 #[test]
+fn api_http_limits_default_resolve_and_reject_invalid_values() {
+    let path = write_toml("[api]\n");
+    let config = NodeConfig::load(minimal_cli(Some(&path))).unwrap();
+    assert_eq!(config.api_http, ergo_api::HttpLimits::default());
+    let path = write_toml(
+        "[api.http]\nheader_read_timeout_secs = 5\nidle_timeout_secs = 300\nmax_connections = 64\n",
+    );
+    let http = NodeConfig::load(minimal_cli(Some(&path))).unwrap().api_http;
+    assert_eq!(http.header_read_timeout.as_secs(), 5);
+    assert_eq!(http.idle_timeout.as_secs(), 300);
+    assert_eq!(
+        (http.max_connections, http.max_connections_per_ip),
+        (64, 64)
+    );
+    for source in [
+        "[api.http]\nidle_timeout_secs = 0\n",
+        "[api.http]\nmax_connections = 0\n",
+        "[api.http]\nmax_connections = 10\nmax_connections_per_ip = 11\n",
+        "[api.http]\nidle_timeout = 60\n",
+    ] {
+        let path = write_toml(source);
+        assert!(
+            NodeConfig::load(minimal_cli(Some(&path))).is_err(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn legacy_mining_auth_requires_a_configured_key() {
     let file = temp_toml("[api.security]\nallow_unauthenticated_legacy_mining = true\n");
     let error = NodeConfig::load(minimal_cli(Some(file.path()))).unwrap_err();

@@ -273,6 +273,31 @@ beyond loopback.
 | `max_blocks_per_request` | integer | `1000` | Distinct header ids accepted per `POST /blocks/headerIds` or `POST /blockchain/block/byHeaderIds` request; accepts `1..=16384`. A larger request answers 400. |
 | `max_blocks_response_bytes` | integer | `67108864` | Serialized response budget, in bytes, for the same two routes (64 MiB); accepts `1048576..=4294967296`. Blocks are serialized one at a time and the request answers 400 as soon as the response would exceed the budget; no partial result is returned. |
 
+### `[api.http]`
+
+Deadlines and caps for connections to the API listener. The deadlines apply only
+while the node waits for the client. A request that is being answered has none of
+them, so mining long polls and WebSockets stay open, and a large download may take
+any time as long as the client keeps reading.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `header_read_timeout_secs` | integer | `15` | Time to receive the headers of a request, from its first byte or, on a new connection, from accept. |
+| `body_read_timeout_secs` | integer | `60` | Time to receive a whole request body. An incomplete body answers `400` and the connection is closed. |
+| `idle_timeout_secs` | integer | `75` | How long a kept-alive connection may wait for its next request. Raise it for a client that polls less often than this and does not reconnect. |
+| `write_stall_timeout_secs` | integer | `300` | How long a client may go without reading any of the response sent to it. Send buffers empty in large steps, so a download slower than about 5 kB/s can also reach it. |
+| `max_connections` | integer | `512` | Open API connections, WebSockets included; accepts `1..=65536`. One sixteenth of them (32 by default) is kept for loopback clients. |
+| `max_connections_per_ip` | integer | `128` | Open API connections of one non-loopback client (an IPv4 address or an IPv6 /64); accepts `1..=max_connections`, and defaults to `max_connections` when that is lower. |
+
+Timeouts accept `1..=86400` seconds. A connection above a cap is closed without an
+answer, and the node logs a warning at most once a minute.
+
+API connections, P2P connections and the databases share the process's limit on
+open files, so keep `max_connections` well below it (`ulimit -n`; often 1024 for a
+systemd service). The shipped `deploy/ergo-node.service` sets
+`LimitNOFILE=65536`. A reverse proxy on another host connects from one address:
+raise `max_connections_per_ip` if it opens more than 128 connections.
+
 ### Webhook state
 
 Operator webhook registrations, HMAC secrets, bounded delivery history and pending

@@ -815,6 +815,8 @@ impl NodeConfig {
             );
         }
 
+        let api_http = toml_cfg.api.http.resolve()?;
+
         // [mempool] — TOML overrides defaults; CLI flags override TOML.
         let def = MempoolConfig::default();
         let tm = &toml_cfg.mempool;
@@ -1293,6 +1295,7 @@ impl NodeConfig {
             api_readiness,
             api_allowed_hosts,
             api_local_reverse_proxy,
+            api_http,
             api_script,
             api_block_batch,
             allow_direct_block_submit: toml_cfg.api.allow_direct_block_submit.unwrap_or(false),

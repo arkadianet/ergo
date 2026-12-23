@@ -841,6 +841,8 @@ dependencies = [
  "hex",
  "hmac",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "k256",
  "num-bigint",
  "num-integer",

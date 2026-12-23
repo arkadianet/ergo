@@ -20,7 +20,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use tracing::{error, info};
+use tracing::info;
 
 use axum::{
     extract::{MatchedPath, Request, State},
@@ -60,12 +60,14 @@ use ergo_ser::address::NetworkPrefix;
 
 mod assets;
 mod handlers;
+mod http;
 mod openapi;
 mod route_registry;
 mod rust_api;
 mod scala_api;
 mod services;
 mod shared;
+pub use http::HttpLimits;
 pub use services::ApiServices;
 
 pub use openapi::{
@@ -353,20 +355,16 @@ pub fn serve_on_with_mempool_and_security_and_hosts_and_wallet_moved(
     }
     tokio::spawn(async move {
         let workers = services.start(worker_read);
-        // `into_make_service_with_connect_info` installs `ConnectInfo<SocketAddr>`
-        // so the v1 governor / auth tier can read the real peer IP for per-IP
-        // rate-bucketing and the loopback exemption (v1 `client_ip`). Absent it,
-        // the governor buckets every caller under one shared "unknown" key.
-        let make_service = app.into_make_service_with_connect_info::<SocketAddr>();
-        let server = axum::serve(listener, make_service).with_graceful_shutdown(async move {
+        // Each request carries `ConnectInfo<SocketAddr>`, so the governors and
+        // the auth tier see the real peer address for per-IP limits and the
+        // loopback exemption (v1 `client_ip`).
+        http::serve(listener, app, services.http_limits(), async move {
             // RecvError → caller dropped the sender, also a shutdown
             // signal. Either way, we exit the accept loop and let
             // in-flight handlers complete.
             let _ = shutdown_rx.await;
-        });
-        if let Err(e) = server.await {
-            error!(error = %e, "api server exited with error");
-        }
+        })
+        .await;
         services.shutdown_blocking().await;
         if let Some(workers) = workers {
             workers.shutdown().await;

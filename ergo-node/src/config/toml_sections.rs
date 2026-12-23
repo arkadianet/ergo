@@ -4,6 +4,8 @@
 //! resolver fills from; reject-on-typo behaviour comes from the
 //! per-section `#[serde(deny_unknown_fields)]` derives below.
 
+use std::time::Duration;
+
 // ---- TOML config ----
 
 #[derive(serde::Deserialize, Default, Debug)]
@@ -189,6 +191,7 @@ pub(super) struct TomlApi {
     /// Optional `[api.security]` subsection. Without a hash, privileged
     /// routes stay closed; supplied hashes are validated at load.
     pub(super) security: Option<TomlApiSecurity>,
+    pub(super) http: TomlApiHttp,
     pub(super) script: TomlApiScript,
     pub(super) limits: ergo_api::operator_control::ApiLimits,
     pub(super) readiness: ergo_api::operator_control::ProbePolicy,
@@ -208,6 +211,40 @@ pub(super) struct TomlApiSecurity {
     /// for supplied-transaction candidate building.
     pub(super) allow_unauthenticated_legacy_mining: bool,
     pub(super) keys: Vec<ergo_api::auth::ScopedCredentialConfig>,
+}
+
+/// `[api.http]`: connection deadlines and caps of the API listener. Omitted
+/// keys keep the `ergo_api::HttpLimits` defaults.
+#[derive(serde::Deserialize, Default, Debug)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct TomlApiHttp {
+    pub(super) header_read_timeout_secs: Option<u64>,
+    pub(super) body_read_timeout_secs: Option<u64>,
+    pub(super) idle_timeout_secs: Option<u64>,
+    pub(super) write_stall_timeout_secs: Option<u64>,
+    pub(super) max_connections: Option<usize>,
+    pub(super) max_connections_per_ip: Option<usize>,
+}
+
+impl TomlApiHttp {
+    pub(super) fn resolve(&self) -> Result<ergo_api::HttpLimits, String> {
+        let def = ergo_api::HttpLimits::default();
+        let secs = |value: Option<u64>, default| value.map_or(default, Duration::from_secs);
+        let max_connections = self.max_connections.unwrap_or(def.max_connections);
+        let limits = ergo_api::HttpLimits {
+            header_read_timeout: secs(self.header_read_timeout_secs, def.header_read_timeout),
+            body_read_timeout: secs(self.body_read_timeout_secs, def.body_read_timeout),
+            idle_timeout: secs(self.idle_timeout_secs, def.idle_timeout),
+            write_stall_timeout: secs(self.write_stall_timeout_secs, def.write_stall_timeout),
+            max_connections,
+            // Lowering only the total must not make the config invalid.
+            max_connections_per_ip: self
+                .max_connections_per_ip
+                .unwrap_or(def.max_connections_per_ip.min(max_connections)),
+        };
+        limits.validate().map_err(|e| format!("[api.http] {e}"))?;
+        Ok(limits)
+    }
 }
 
 /// Native script playground policy, validated before binding the API.

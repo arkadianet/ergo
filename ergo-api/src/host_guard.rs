@@ -23,15 +23,11 @@
 //! learn anything about the route table, not even "that path doesn't
 //! exist."
 //!
-//! **HTTP/2 note:** `axum::serve` (via hyper-util's auto builder) accepts
-//! h2c prior-knowledge connections, and HTTP/2 carries the request's
-//! host identity in the `:authority` pseudo-header rather than a
-//! synthesized `Host` header — `req.headers().get(HOST)` alone would
-//! see nothing and (incorrectly) treat every h2c request as the
-//! "missing Host, HTTP/1.0 client" case. [`require_allowed_host`] falls
-//! back to `req.uri().authority()` whenever the `Host` header is
-//! absent, and only allows the request through unconditionally when
-//! *both* are absent.
+//! **Authority form:** the listener speaks HTTP/1 only, but a request may
+//! still name its host in an absolute-form target instead of a `Host` header.
+//! [`require_allowed_host`] falls back to `req.uri().authority()` whenever the
+//! `Host` header is absent, and only allows the request through
+//! unconditionally when *both* are absent.
 //!
 //! Startup, liveness and readiness GET/HEAD probes bypass this guard; their
 //! reports disclose only availability and required dependency heights.
