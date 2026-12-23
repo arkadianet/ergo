@@ -19,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import ssl
@@ -104,6 +105,14 @@ def statuses(path, source, count):
     return [request(path, source)[0] for _ in range(count)]
 
 
+def privileged_routes():
+    """Every (method, path) that needs an API key, from the node's own scope table."""
+    table = (ROOT / "ergo-api/src/auth/scopes.rs").read_text(encoding="utf-8").split("const SCOPES")[1]
+    routes = re.findall(r'\(\s*"([A-Z]+)",\s*"(/[^"]+)",\s*CredentialScope::', table)
+    # Script routes are public unless the operator asks for a key.
+    return [(method, re.sub(r"\{\w+\}", "x", path)) for method, path in routes if "/api/v1/script/" not in path]
+
+
 def check_example():
     status, body = request("/info", "127.0.0.2", headers={"api_key": "secret", "X-Forwarded-For": "127.0.0.1"})
     check("a public read reaches the node", status, 200)
@@ -115,13 +124,25 @@ def check_example():
                  "/peers/connect", "/api/v1/wallet/addresses", "/api/v1/webhooks", "/api/v1/node/config",
                  "/api/v1/node/shutdown", "//metrics", "/x/../metrics", "/%6detrics"):
         check(f"{path} is refused", request(path, "127.0.0.3")[0], 403)
-    check("/api/v1/node/status stays public", request("/api/v1/node/status", "127.0.0.3")[0], 200)
+    for path in ("/api/v1/host", "/api/v1/node/host", "/api/v1/diagnostics", "/api/v1/diagnostics/reorgs"):
+        check(f"{path} is refused", request(path, "127.0.0.3")[0], 403)
+    routes = privileged_routes()
+    check("the scope table was read", len(routes) > 100, True)
+    reached = [route for route in routes if request(route[1], "127.0.0.3", method=route[0])[0] != 403]
+    check(f"all {len(routes)} routes that need a key are refused", reached, [])
+    for path in ("/api/v1/node/status", "/api/v1/node/tip", "/api/v1/votes", "/api/v1/network/peers", "/blocks",
+                 "/api/v1/chain/blocks", "/api/v1/transactions/x/status", "/api/v1/voting/votes"):
+        check(f"{path} stays public", request(path, "127.0.0.3")[0], 200)
+    check("a transaction can be sent", request("/api/v1/transactions/submit", "127.0.0.3", method="POST")[0], 200)
     check("another host name is dropped", request("/info", "127.0.0.4", host="other.example")[0], 0)
     check("a body over the limit is refused",
           request("/transactions", "127.0.0.4", method="POST", body=b"0" * (2 * 1024 * 1024 + 1))[0], 413)
 
     result = statuses("/blocks/lastHeaders/10", "127.0.0.5", 20)
     check("a heavy burst is limited", (result[0], 429 in result), (200, True))
+    for index, path in enumerate(("/api/v1/prices", "/api/v1/transactions/simulate", "/api/v1/chain/blocks",
+                                  "/api/v1/mempool/transactions", "/api/v1/batch")):
+        check(f"{path} is a heavy request", 429 in statuses(path, f"127.0.2.{index}", 10), True)
     check("the same client can still make light reads", request("/info", "127.0.0.5")[0], 200)
     check("another client is not limited", request("/blocks/lastHeaders/10", "127.0.0.6")[0], 200)
     check("a light burst is limited", 429 in statuses("/info", "127.0.0.7", 200), True)
@@ -155,6 +176,24 @@ def check_example():
     check("plain HTTP redirects", (response.status, response.getheader("Location")), (301, f"https://{HOST}/info"))
 
 
+def busy_client():
+    """One client repeats a heavy v1 read for ten seconds; another reads the tip."""
+    time.sleep(3)
+    stop = time.monotonic() + 10
+    with ThreadPoolExecutor(1) as pool:
+        def hammer():
+            while time.monotonic() < stop:
+                request("/api/v1/chain/blocks", "127.0.1.5")
+                time.sleep(0.1)
+        busy = pool.submit(hammer)
+        seen = []
+        while time.monotonic() < stop:
+            seen.append(request("/api/v1/node/tip", "127.0.1.6")[0])
+            time.sleep(0.5)
+        busy.result()
+    return set(seen) == {200}
+
+
 def check_node(binary, work):
     config = work / "node.toml"
     config.write_text(f'network = "devnet"\n[peers]\nknown = ["127.0.0.1:9"]\nbind_addr = ""\nallow_local = true\n'
@@ -172,6 +211,7 @@ def check_node(binary, work):
             check("real node: dashboard", request("/", "127.0.1.2")[0], 200)
             result = statuses("/blocks/lastHeaders/10", "127.0.1.3", 20)
             check("real node: heavy burst is limited", (result[0], 429 in result), (200, True))
+            check("real node: a busy client leaves budget for others", busy_client(), True)
             stream, status = websocket("127.0.1.4")
             check("real node: WebSocket upgrade", status, 101)
             stream.close()

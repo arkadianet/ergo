@@ -43,7 +43,10 @@ Block port 9099 in the firewall even though it listens only on loopback. Port
 | Limit | Value |
 |---|---|
 | Ordinary requests per client | 10 per second, bursts of 40 |
-| Heavy requests per client: header ranges, `/blockchain/*`, `/nipopow/*`, scripts, batches | 1 per second, bursts of 10 |
+| Heavy Scala-compatible requests per client: header ranges, `/blockchain/*`, `/nipopow/*`, `/script/*` | 1 per second, bursts of 10 |
+| `/api/v1` blocks, transactions, boxes, tokens, addresses, prices, statistics and mempool lists, per client | 1 per second, bursts of 5 |
+| `/api/v1` script runs and transaction building, per client | 1 per second, bursts of 2 |
+| `/api/v1/batch` per client | 10 per minute |
 | Parallel requests per client | 20 |
 | Parallel requests in total | 500 |
 | WebSockets per client, and in total | 2, and 12 |
@@ -52,20 +55,42 @@ Block port 9099 in the firewall even though it listens only on loopback. Port
 | Idle connection | 30 seconds |
 | Time to wait for the node | 60 seconds |
 
-A client over a limit gets `429`. A client is one IPv4 address or one IPv6 /64
+All heavy requests of a client count toward one limit of 1 per second. A client
+over a limit gets `429`. A client is one IPv4 address or one IPv6 /64
 network. Exchanges and other large users often share one address, so raise the
 limits for addresses you trust.
 
-The example refuses `/metrics`, `/mining`, `/node`, `/wallet`, `/scan` and the
-operator routes. It also removes the `api_key` header, so no privileged route
-works through the public name. Use SSH or a VPN for operator access.
+The example answers `403` to:
+
+- every route that needs the API key, such as `/wallet`, `/scan`, `/node`,
+  `/mining`, `/peers/connect`, webhooks, node configuration and peer control.
+  The test compares this with the node's own list. It also removes the
+  `api_key` header, so no privileged route works through the public name;
+- `/metrics`, `/api/v1/host`, `/api/v1/diagnostics` and all of
+  `/api/v1/mining`, which describe your machine and your mining.
+
+Use SSH or a VPN for operator access. These stay public:
+
+- chain, mempool, index and transaction routes, including sending a transaction;
+- node status, version, tip and votes;
+- the addresses of your peers, in `/peers/all`, `/peers/connected`,
+  `/api/v1/peers` and `/api/v1/network/*`;
+- script tools under `/api/v1/script`, unless you set `require_api_key` for them;
+- the dashboard at `/`, without its host and mining figures.
+
+To hide one of them, add a `location` that returns `403`.
 
 ## What it does not solve
 
 - **One shared budget for `/api/v1`.** The node cannot see who is behind the
   proxy, so all proxied clients share its own limit: 20 ordinary requests per
-  second, bursts of 40. Heavier routes use more of it. Clients that stay within
-  the proxy's limits can still get `429` from the node when many are active.
+  second, bursts of 40. A block list costs as much as 4 ordinary requests and a
+  script run as much as 10. The example's limits are set so that one client
+  repeating heavy requests leaves room for others. One client that uses every
+  limit at once, a large batch, or two busy clients can still use up the budget;
+  everyone then gets `429` from the node for a moment. For more clients, raise
+  `refill_per_sec` and `burst` under
+  [`[api.limits]`](operator-controls.md), as far as your machine allows.
 - **16 WebSockets in total.** The node counts sockets by address and sees only
   the proxy. The example stops at 12 so that local tools can still connect.
 - **Many clients at once.** Per-client limits do not stop a large distributed
