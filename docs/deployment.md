@@ -58,6 +58,16 @@ reach public HTTP routes. Configure authentication and network isolation for
 the intended deployment. No master key or named credential is embedded in the
 image. The default credential-free configuration closes privileged routes.
 
+With this port mapping the node normally sees requests from the host as coming
+from the Docker network's gateway, not from loopback. They are then not exempt
+from the request budgets, and all of them together count as one client: one
+budget for `/api/v1/*`, one for the Scala-compatible routes, and
+`max_connections_per_ip` (128) open connections. The same holds behind any other
+NAT. For an indexer, explorer or pool on the host, configure an API credential
+and send it as `api_key` (this lifts the budget of the Scala-compatible routes),
+or raise the values in `[api.limits]` and `[api.http]`; see
+[configuration](configuration.md#apilimits-and-apireadiness).
+
 The container health check uses **liveness**, allowing initial synchronization
 to proceed. Load balancers should call `/api/v1/node/readiness`. The startup, liveness and
 readiness GET/HEAD probes accept pod-IP and load-balancer Host headers without
