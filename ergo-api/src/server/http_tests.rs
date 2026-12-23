@@ -32,6 +32,10 @@ async fn start(limits: HttpLimits) -> Server {
     let calls = slow_calls.clone();
     let app = Router::new()
         .route("/quick", get(|| async { "ok" }))
+        .route(
+            "/blocks/at/{height}",
+            get(|axum::extract::Path(height): axum::extract::Path<String>| async { height }),
+        )
         .route("/echo", post(|body: String| async move { body }))
         .route(
             "/slow",
@@ -214,6 +218,39 @@ async fn shutdown_answers_the_request_in_flight_and_closes_idle_connections() {
         .await
         .expect("drained")
         .unwrap();
+}
+
+#[test]
+fn one_trailing_slash_is_dropped_on_compatible_routes_only() {
+    for (given, routed) in [
+        ("/blocks/at/1/", "/blocks/at/1"),
+        ("/info/?x=1", "/info?x=1"),
+        (
+            "http://node/blockchain/balance/",
+            "http://node/blockchain/balance",
+        ),
+        ("/blocks/at/1", "/blocks/at/1"),
+        ("/blocks//", "/blocks//"),
+        ("/", "/"),
+        ("/wallet/status/", "/wallet/status/"),
+        ("/api/v1/tip/", "/api/v1/tip/"),
+        ("/informal/", "/informal/"),
+    ] {
+        let mut uri: Uri = given.parse().unwrap();
+        drop_trailing_slash(&mut uri);
+        assert_eq!(uri.to_string(), routed, "{given}");
+    }
+}
+
+#[tokio::test]
+async fn trailing_slash_reaches_the_route() {
+    let server = start(HttpLimits::default()).await;
+    let mut stream = connect(&server).await;
+    stream
+        .write_all(b"GET /blocks/at/7/?x=1 HTTP/1.1\r\nhost: x\r\n\r\n")
+        .await
+        .unwrap();
+    assert_eq!(read_response(&mut stream).await, "7");
 }
 
 // ----- error paths -----

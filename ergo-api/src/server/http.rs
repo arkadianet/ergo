@@ -21,6 +21,7 @@ use std::time::Duration;
 
 use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::{ConnectInfo, Request};
+use axum::http::Uri;
 use axum::response::Response;
 use axum::Router;
 use hyper::body::{Frame, Incoming, SizeHint};
@@ -173,6 +174,7 @@ async fn serve_connection(
                 let mut request: Request =
                     request.map(|body| Body::new(DeadlineBody::new(body, body_timeout)));
                 request.extensions_mut().insert(ConnectInfo(peer));
+                drop_trailing_slash(request.uri_mut());
                 let response: Response = app.oneshot(request).await?;
                 Ok::<_, Infallible>(response.map(|body| AnsweredBody {
                     body,
@@ -205,6 +207,44 @@ async fn serve_connection(
                 connection.as_mut().graceful_shutdown();
             }
         }
+    }
+}
+
+/// Route families of the Scala-compatible surface that answer the same with
+/// one trailing slash. Generated clients such as ergo-appkit send it.
+const SLASH_TOLERANT: [&str; 11] = [
+    "/info",
+    "/blocks",
+    "/blockchain",
+    "/transactions",
+    "/utxo",
+    "/peers",
+    "/nipopow",
+    "/emission",
+    "/utils",
+    "/script",
+    "/mining",
+];
+
+fn drop_trailing_slash(uri: &mut Uri) {
+    let Some(path) = uri.path().strip_suffix('/') else {
+        return;
+    };
+    let known = SLASH_TOLERANT.iter().any(|family| {
+        path.strip_prefix(family)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    });
+    if !known || path.ends_with('/') {
+        return;
+    }
+    let target = match uri.query() {
+        Some(query) => format!("{path}?{query}"),
+        None => path.to_string(),
+    };
+    let mut parts = uri.clone().into_parts();
+    parts.path_and_query = target.parse().ok();
+    if let Ok(normalized) = Uri::from_parts(parts) {
+        *uri = normalized;
     }
 }
 

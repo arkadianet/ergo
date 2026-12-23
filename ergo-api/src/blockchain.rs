@@ -484,6 +484,26 @@ pub(super) fn resolve_page(q: PagedQuery, noun: &str) -> Result<Page, Box<Respon
     })
 }
 
+/// A request body holding one string, as the reference node reads it
+/// (`fromJsonOrPlain`): a JSON string, or the bare text, whatever the content
+/// type. JSON of any other type is a 400.
+pub struct JsonOrPlain(pub String);
+
+impl<S: Send + Sync> axum::extract::FromRequest<S> for JsonOrPlain {
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Response> {
+        let text = String::from_request(req, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(serde_json::Value::String(value)) => Ok(Self(value)),
+            Ok(_) => Err(bad_request("The request body must be a string")),
+            Err(_) => Ok(Self(text.trim().to_string())),
+        }
+    }
+}
+
 pub(super) fn bad_request(detail: &str) -> Response {
     let body = ErrorEnvelope {
         error: 400,

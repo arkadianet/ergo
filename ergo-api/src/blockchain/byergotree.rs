@@ -13,13 +13,12 @@
 use axum::extract::{Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use ergo_indexer_types::{SortDir, TreeHash};
 use ergo_ser::ergo_tree::{tree_hash_from_bytes, TreeHashError};
 
 use super::{
     build_indexed_box_response, page_response, render_unspent_for_tree, resolve_page,
-    BlockchainState, ErrorEnvelope, PagedQuery, UnspentByAddressQuery, UnspentPage,
+    BlockchainState, ErrorEnvelope, JsonOrPlain, PagedQuery, UnspentByAddressQuery, UnspentPage,
 };
 
 /// `POST /blockchain/box/byErgoTree`. Body is a JSON-string holding the
@@ -28,7 +27,7 @@ use super::{
 pub async fn boxes_by_ergo_tree_post_handler(
     State(state): State<BlockchainState>,
     Query(q): Query<PagedQuery>,
-    Json(tree_hex): Json<String>,
+    JsonOrPlain(tree_hex): JsonOrPlain,
 ) -> Response {
     let page = match resolve_page(q, "boxes") {
         Ok(p) => p,
@@ -71,7 +70,7 @@ pub async fn boxes_by_ergo_tree_post_handler(
 pub async fn boxes_unspent_by_ergo_tree_post_handler(
     State(state): State<BlockchainState>,
     Query(q): Query<UnspentByAddressQuery>,
-    Json(tree_hex): Json<String>,
+    JsonOrPlain(tree_hex): JsonOrPlain,
 ) -> Response {
     let page = match UnspentPage::parse(q) {
         Ok(page) => page,

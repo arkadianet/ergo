@@ -8,7 +8,6 @@
 
 use axum::extract::{Path, Query, State};
 use axum::response::Response;
-use axum::Json;
 use ergo_indexer_types::types::IndexedErgoBox;
 use ergo_indexer_types::{IndexerReadError, Page, SortDir, TreeHash};
 use ergo_ser::ergo_tree::tree_hash_from_bytes;
@@ -18,7 +17,7 @@ use crate::traits::MempoolView;
 
 use super::{
     address_to_tree_hash, build_indexed_box_response, index_read_failed, invalid_address,
-    page_response, parse_sort_direction, resolve_page, BlockchainState, PagedQuery,
+    page_response, parse_sort_direction, resolve_page, BlockchainState, JsonOrPlain, PagedQuery,
 };
 
 /// Query payload for routes #11/#12: paged + sortDirection + the two
@@ -44,7 +43,7 @@ pub struct UnspentByAddressQuery {
 pub async fn boxes_unspent_by_address_post_handler(
     State(state): State<BlockchainState>,
     Query(q): Query<UnspentByAddressQuery>,
-    Json(address): Json<String>,
+    JsonOrPlain(address): JsonOrPlain,
 ) -> Response {
     render_unspent_by_address(&state, &address, q)
 }

@@ -7,12 +7,11 @@
 
 use axum::extract::{Path, Query, State};
 use axum::response::Response;
-use axum::Json;
 use ergo_indexer_types::SortDir;
 
 use super::{
     address_to_tree_hash, build_indexed_box_response, build_indexed_tx_response, invalid_address,
-    page_response, resolve_page, BlockchainState, PagedQuery,
+    page_response, resolve_page, BlockchainState, JsonOrPlain, PagedQuery,
 };
 
 /// `POST /blockchain/transaction/byAddress`. Body is a bare JSON-string
@@ -20,7 +19,7 @@ use super::{
 pub async fn txs_by_address_post_handler(
     State(state): State<BlockchainState>,
     Query(q): Query<PagedQuery>,
-    Json(address): Json<String>,
+    JsonOrPlain(address): JsonOrPlain,
 ) -> Response {
     render_txs_by_address(&state, &address, q)
 }
@@ -38,7 +37,7 @@ pub async fn txs_by_address_get_handler(
 pub async fn boxes_by_address_post_handler(
     State(state): State<BlockchainState>,
     Query(q): Query<PagedQuery>,
-    Json(address): Json<String>,
+    JsonOrPlain(address): JsonOrPlain,
 ) -> Response {
     render_boxes_by_address(&state, &address, q)
 }

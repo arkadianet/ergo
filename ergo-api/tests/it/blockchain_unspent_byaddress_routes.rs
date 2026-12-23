@@ -60,6 +60,41 @@ use tower::ServiceExt;
 
 const SORT_DETAIL: &str = "Invalid parameter for sort direction, valid values are 'ASC' and 'DESC'";
 
+// ---------------- request body forms ----------------------------------------
+
+#[tokio::test]
+async fn post_body_may_be_a_json_string_or_the_bare_address() {
+    let app = build_app(Arc::new(StubIndexer::caught_up()));
+    let addr = p2pk_address();
+    let quoted = json_str(&addr);
+    for (content_type, body, expected) in [
+        (Some("application/json"), quoted.as_str(), StatusCode::OK),
+        (Some("application/json"), addr.as_str(), StatusCode::OK),
+        (
+            Some("text/plain; charset=UTF-8"),
+            addr.as_str(),
+            StatusCode::OK,
+        ),
+        (None, addr.as_str(), StatusCode::OK),
+        (Some("application/json"), "[1]", StatusCode::BAD_REQUEST),
+        (
+            Some("text/plain"),
+            "not-an-address",
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/blockchain/box/unspent/byAddress");
+        if let Some(content_type) = content_type {
+            request = request.header("content-type", content_type);
+        }
+        let request = request.body(Body::from(body.to_string())).unwrap();
+        let status = app.clone().oneshot(request).await.unwrap().status();
+        assert_eq!(status, expected, "{content_type:?} {body}");
+    }
+}
+
 // ---------------- work and response budgets ---------------------------------
 
 #[tokio::test]
