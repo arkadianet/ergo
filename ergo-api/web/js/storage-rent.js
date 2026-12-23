@@ -5,6 +5,8 @@ export const RENT_WINDOW = 720;
 const PAGE_SIZE = 1_024;
 const MAX_BOXES = 16_384;
 const RETRY_MS = 30_000;
+const REFRESH_MS = 600_000;
+const INDEX_LAG = 10;
 const idPattern = /^[0-9a-f]{64}$/i;
 const tipKey = (tip) => `${tip?.height}:${tip?.header_id}`;
 
@@ -81,30 +83,47 @@ export async function loadRentForecast(api, tip) {
   catch { return { state: 'unavailable' }; }
 }
 
-// One bounded scan per full-block identity. Failed reads retry after a pause;
-// leaving a ready index invalidates in-flight work and previously shown totals.
-export function createRentSource(api) {
+// The index is a block or so behind for a moment after every block, and single
+// reads can fail. Neither makes totals for an earlier block wrong.
+function passing(blocked, { tip, indexer }) {
+  if (blocked !== 'syncing' && blocked !== 'unavailable') return false;
+  return !Number.isSafeInteger(tip?.height) || !Number.isSafeInteger(indexer?.indexedHeight) ||
+    Math.abs(tip.height - indexer.indexedHeight) <= INDEX_LAG;
+}
+
+// A completed scan is good for `refreshMs`; the totals name their block. A
+// failed one retries after a pause. The last totals stay up through a refresh, a
+// failed read or a briefly lagging index, but not beyond three refresh periods,
+// and never once the index is halted, disabled, incomplete or unreachable.
+export function createRentSource(api, { refreshMs = REFRESH_MS } = {}) {
   let value = { state: 'idle' }, key = null, pending = null, generation = 0, attemptedAt = 0;
+  const keepable = () => value.state === 'ready' && Date.now() - value.asOf < 3 * refreshMs;
   return {
     get: () => value,
     refresh(context) {
       const blocked = rentAccess(context);
       if (blocked) {
+        if (keepable() && passing(blocked, context)) return Promise.resolve(value);
         generation++; key = null; pending = null;
         value = { state: blocked };
         return Promise.resolve(value);
       }
       const nextKey = tipKey(context.tip);
+      if (value.state === 'ready' && Date.now() - value.asOf < refreshMs) return Promise.resolve(value);
       if (key === nextKey) {
         if (pending) return pending;
-        if (value.state === 'ready' || Date.now() - attemptedAt < RETRY_MS) return Promise.resolve(value);
+        if (Date.now() - attemptedAt < RETRY_MS) return Promise.resolve(value);
       }
       key = nextKey;
       const request = ++generation;
       attemptedAt = Date.now();
-      value = { state: 'loading' };
+      if (!keepable()) value = { state: 'loading' };
       pending = loadRentForecast(api, context.tip).catch(() => ({ state: 'unavailable' })).then((result) => {
-        if (generation === request) { value = result; pending = null; }
+        if (generation === request) {
+          const transient = ['changed', 'busy', 'unavailable', 'syncing'].includes(result.state);
+          if (!(transient && keepable())) value = result;
+          pending = null;
+        }
         return value;
       });
       return pending;

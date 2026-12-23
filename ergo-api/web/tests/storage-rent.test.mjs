@@ -85,7 +85,7 @@ test('a reorg at the same height or newly incomplete index invalidates the compu
 test('success is cached per block identity and losing readiness invalidates an in-flight scan', async () => {
   let reads = 0;
   const api = client(async () => { reads++; return page([]); });
-  const source = createRentSource(api);
+  const source = createRentSource(api, { refreshMs: 0 });
   await source.refresh(context);
   await source.refresh(context);
   assert.equal(reads, 1);
@@ -93,8 +93,28 @@ test('success is cached per block identity and losing readiness invalidates an i
   let finish;
   api.storageRentMatures = () => new Promise((resolve) => { finish = resolve; });
   const pending = source.refresh({ ...context, tip: { ...tip, header_id: id(100) } });
-  await source.refresh({ ...context, indexer: { ...indexer, status: 'syncing' } });
+  await source.refresh({ ...context, indexer: { ...indexer, status: 'halted' } });
   finish(page([]));
   await pending;
-  assert.equal(source.get().state, 'syncing');
+  assert.equal(source.get().state, 'halted');
+});
+
+test('totals survive a briefly lagging index and new blocks without another read', async () => {
+  let reads = 0;
+  const source = createRentSource(client(async () => { reads++; return page([]); }));
+  const totals = await source.refresh(context);
+  assert.equal(totals.state, 'ready');
+  const next = { ...tip, height: height + 1, header_id: id(101) };
+  const lagging = { ...context, tip: next, indexer: { ...indexer, status: 'syncing', fullHeight: height + 1 } };
+  assert.equal(await source.refresh(lagging), totals);
+  assert.equal(await source.refresh({ ...context, tip: next, indexer: null }), totals);
+  assert.equal(await source.refresh({ ...context, tip: next, indexer: { ...indexer, indexedHeight: height + 1, fullHeight: height + 1 } }), totals);
+  assert.equal(reads, 1);
+  assert.equal((await source.refresh({ ...lagging, tip: { ...next, height: height + 500 } })).state, 'syncing');
+  await source.refresh(context);
+  assert.equal(reads, 2);
+  for (const [change, state] of [[{ indexer: { ...indexer, status: 'halted' } }, 'halted'], [{ reachable: false }, 'offline'], [{ identity: { extra_index_enabled: false } }, 'disabled']]) {
+    await source.refresh(context);
+    assert.equal((await source.refresh({ ...context, ...change })).state, state);
+  }
 });

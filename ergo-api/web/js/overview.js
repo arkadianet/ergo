@@ -573,7 +573,6 @@ async function readEvents() {
   return { ...fresh, events: [...known.events, ...(fresh.events || []).filter((e) => e.seq > known.latestSeq)].slice(-256) };
 }
 
-const RENT_REFRESH_MS = 600_000;
 function rentInView() {
   const box = root?.querySelector('.ov-rent')?.getBoundingClientRect();
   return !!box && box.height > 0 && box.top < innerHeight && box.bottom > 0;
@@ -660,9 +659,9 @@ export async function onSlow() {
   const rent = { tip: tip?.best_full_block, indexer: indexerHealth, identity: state.identity, reachable: state.reachable };
   const forecast = rentSource.get();
   // Reading the rent window costs about a megabyte, so it happens only while the
-  // panel is on screen, and then at most every ten minutes.
-  if (rentAccess(rent) || (rentInView() && (forecast.state !== 'ready' || Date.now() - forecast.asOf > RENT_REFRESH_MS))) {
-    rentSource.refresh(rent).then(() => renderBody());
+  // panel is on screen. The source itself limits how often.
+  if (rentAccess(rent) || rentInView()) {
+    rentSource.refresh(rent).then((next) => { if (next !== forecast) renderBody(); });
   }
   // Charts view: refresh the server-history series when the tip advanced.
   if (viewMode === 'charts') refreshChartData();
