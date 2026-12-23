@@ -185,7 +185,11 @@ pub struct SyncExecutor {
     orphan_headers: HashMap<[u8; 32], Vec<OrphanHeaderEntry>>,
     /// Buckets containing headers blocked on older epoch ancestors, rather
     /// than their immediate parent. Retry once on subsequent header progress.
-    context_retry_parents: HashSet<[u8; 32]>,
+    /// The value is the first ancestor the store does not hold, to request.
+    context_retry_parents: HashMap<[u8; 32], Option<[u8; 32]>>,
+    /// Last header reported as blocked on difficulty context, so retries of
+    /// the same header do not repeat the warning.
+    last_context_blocked: Option<[u8; 32]>,
     /// Total entries across all `orphan_headers` values — kept in
     /// sync on insert/remove so `cap_orphan_buffer` and the
     /// `mem_csv` reporter don't have to recount on every read.
@@ -275,7 +279,8 @@ impl SyncExecutor {
             full_candidate_height: None,
             recently_installed: HashSet::new(),
             orphan_headers: HashMap::new(),
-            context_retry_parents: HashSet::new(),
+            context_retry_parents: HashMap::new(),
+            last_context_blocked: None,
             orphan_headers_len: 0,
             header_index: BTreeMap::new(),
             recovery_done: false,

@@ -10,6 +10,7 @@ mod mode5_corpus_breadth;
 mod mode5_executor_replay;
 mod mode5_genesis_block;
 mod mode5_header_sync;
+mod popow_fast_sync;
 mod prune_e2e_activation;
 mod reference_headers;
 mod reference_sections;

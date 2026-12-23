@@ -132,6 +132,14 @@ fn reconstructed_to_avl(rec: &crate::avl::snapshot_codec::ReconstructedNode) -> 
 pub(crate) const MODIFIER_INDEX_BACKFILL_DONE_V1: &str = "modifier_index_backfill_done_v1";
 pub(crate) const MODIFIER_INDEX_BACKFILL_DONE_VAL: &[u8] = b"1";
 
+/// STATE_META key holding the NiPoPoW proof chain: 36-byte records of
+/// height (u32 BE) and header id, ascending, up to the proof's suffix head.
+/// Parent links stop at the heights the proof did not carry; this row says
+/// which header of the SAME chain stands at each height below such a stop.
+/// Written with the proof and never changed, so a fork stored later at one of
+/// these heights cannot take a proof header's place.
+pub(crate) const POPOW_CHAIN_KEY: &str = "popow_chain";
+
 /// Sentinel set in `STATE_META` after a successful
 /// `back_fill_headers_by_height_index` run. Same short-circuit
 /// semantics as `MODIFIER_INDEX_BACKFILL_DONE_V1`: once present, future
@@ -2577,6 +2585,12 @@ impl StateStore {
     /// Look up the header_id on the best-header chain at a given height.
     pub fn get_header_id_at_height(&self, height: u32) -> Result<Option<[u8; 32]>, StateError> {
         self.headers.get_header_id_at_height(height)
+    }
+
+    /// Id of the header the applied NiPoPoW proof carries at `height`, or
+    /// `None` when the store holds no proof or the proof skips that height.
+    pub fn popow_chain_id_at_height(&self, height: u32) -> Result<Option<[u8; 32]>, StateError> {
+        self.headers.popow_chain_id_at_height(height)
     }
 
     /// Header ID on the fully applied chain at `height`, as committed in
