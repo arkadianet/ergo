@@ -10,7 +10,7 @@ use ergo_ser::block_transactions::read_stored_block_transactions;
 use ergo_ser::header::{read_header, Header};
 use ergo_ser::modifier_id::ExpectedSections;
 use ergo_state::reader::ChainStoreReader;
-use ergo_state::{HeaderSectionStore, StateBackendKind};
+use ergo_state::{ChainStateRead, HeaderSectionStore, StateBackendKind};
 
 use crate::snapshot::RecentBlocksCache;
 
@@ -179,10 +179,19 @@ fn build_recent_blocks_reusing(
     if tip_height == 0 || store.as_utxo().is_none() {
         return out; // no full block applied yet, or a non-UTXO backend
     }
+    // Sections below the prune floor are evicted, or were never downloaded
+    // when the node started from a snapshot. Their absence is expected.
+    let floor = store.read_minimal_full_block_height().unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "recent_blocks: prune floor read failed");
+        1
+    });
     let sections = ChainStoreReader::new_from_db(store.db_arc());
     let mut id = tip_id;
     let mut height = tip_height;
     for _ in 0..RECENT_BLOCKS_CAP {
+        if height < floor {
+            break;
+        }
         // The header is the walk anchor: we need its `parent_id` to step
         // back, and an applied full block always retains its header. A
         // miss or parse fault here means we cannot continue the walk
@@ -626,6 +635,26 @@ mod tests {
             !ids.contains(&hex::encode(idf)),
             "fork header must not appear in the recent-blocks tail",
         );
+    }
+
+    #[test]
+    fn recent_blocks_stop_at_the_prune_floor() {
+        // A node started from a snapshot at height 2 holds the headers below
+        // it but only the sections of the blocks applied since.
+        let (_tmp, store) = open_store();
+        let mut parent = [0u8; 32];
+        for height in 1..=4 {
+            let (h, id, bytes) = header(height, parent, height as u8);
+            store_block(&store, &h, id, &bytes, true, Some(&[0xEE; 8]), None);
+            parent = id;
+        }
+        store.write_minimal_full_block_height(3).unwrap();
+        let store = StateBackendKind::Utxo(store);
+        let heights: Vec<u32> = build_recent_blocks(&store, parent, 4, NetworkPrefix::Mainnet)
+            .iter()
+            .map(|block| block.height)
+            .collect();
+        assert_eq!(heights, vec![4, 3]);
     }
 
     /// The walk is bounded to `RECENT_BLOCKS_CAP` headers even when more
