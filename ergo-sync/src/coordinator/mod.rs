@@ -272,6 +272,9 @@ pub struct SyncCoordinator {
     /// Other peers a transaction can be fetched from, and transactions left
     /// alone for a while.
     tx_sources: tx_sources::TxSources,
+    /// When each connected peer's SyncInfo tip was last checked for proof of
+    /// work, and the result.
+    tip_work_checks: std::collections::HashMap<PeerId, (std::time::Instant, bool)>,
 }
 
 impl SyncCoordinator {
@@ -309,6 +312,7 @@ impl SyncCoordinator {
             requires_proofs: false,
             last_modifier_got_time: None,
             tx_sources: tx_sources::TxSources::default(),
+            tip_work_checks: std::collections::HashMap::new(),
         }
     }
 
@@ -342,6 +346,7 @@ impl SyncCoordinator {
             requires_proofs: false,
             last_modifier_got_time: None,
             tx_sources: tx_sources::TxSources::default(),
+            tip_work_checks: std::collections::HashMap::new(),
         }
     }
 

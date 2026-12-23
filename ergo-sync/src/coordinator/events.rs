@@ -6,9 +6,9 @@
 //! header-validated and block-applied feedback, delivery timeouts and
 //! peer disconnects, plus the SyncInfo payload builders.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use ergo_p2p::delivery::DeliveryAction;
 use ergo_p2p::message::{self, SyncInfo};
@@ -19,6 +19,9 @@ use ergo_primitives::digest::blake2b256;
 use ergo_ser::modifier_id::ExpectedSections;
 
 use super::{Action, ChainView, PeerSyncSnapshot, SyncCoordinator};
+
+/// Least time between proof-of-work checks of one peer's SyncInfo tips.
+pub(super) const TIP_WORK_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 impl SyncCoordinator {
     /// Process an incoming SyncInfo message from a peer.
@@ -64,11 +67,30 @@ impl SyncCoordinator {
             SyncInfo::V2 { headers } => {
                 // V2 carries serialized headers (newest-first). Parsed header
                 // IDs commit to canonical fields, like Header.id in Scala.
-                let ids: Vec<[u8; 32]> = headers.iter().map(|h| received_header_id(h)).collect();
-                let tip_height = headers.first().and_then(|bytes| {
+                let tip = headers.first().and_then(|bytes| {
                     let mut r = ergo_primitives::reader::VlqReader::new(bytes);
-                    ergo_ser::header::read_header(&mut r).ok().map(|h| h.height)
+                    ergo_ser::header::read_header(&mut r).ok()
                 });
+                let ids: Vec<[u8; 32]> = headers
+                    .iter()
+                    .enumerate()
+                    .map(|(index, bytes)| match &tip {
+                        Some(tip) if index == 0 => parsed_header_id(tip, bytes),
+                        _ => received_header_id(bytes),
+                    })
+                    .collect();
+                let tip_height = tip
+                    .filter(|tip| {
+                        let valid = chain.has_header(&ids[0]) || self.tip_has_work(peer, tip, now);
+                        if !valid {
+                            debug!(
+                                height = tip.height,
+                                "ignoring SyncInfo: tip header fails proof of work",
+                            );
+                        }
+                        valid
+                    })
+                    .map(|tip| tip.height);
                 let status = if ids.is_empty() {
                     // Empty SyncInfoV2: the comparator's own empty-rule is
                     // Younger (Scala parity — a peer with no headers has
@@ -92,7 +114,8 @@ impl SyncCoordinator {
                             },
                             |id| chain.has_header(id),
                         ),
-                        // Corrupt / unparseable tip bytes on a non-empty
+                        // Corrupt / unparseable tip bytes, or a tip header
+                        // without valid proof of work, on a non-empty
                         // message: do not guess Equal/Younger/Older from
                         // tip-id heuristics.
                         None => PeerChainStatus::Unknown,
@@ -108,7 +131,7 @@ impl SyncCoordinator {
         // action dispatch below uses, so the API surface always
         // reflects the last classification the coordinator acted
         // on. V2 provides the parsed tip-header height. For V1 (and a
-        // V2 parse failure), infer height from the newest advertised ID
+        // V2 tip that is unparseable or lacks proof of work), infer height from the newest advertised ID
         // on our best chain. Keep the source of the actual observation.
         let inferred_peer_height: Option<u32> = match peer_height {
             Some(h) => Some(h),
@@ -251,6 +274,26 @@ impl SyncCoordinator {
         }
 
         actions
+    }
+
+    /// Whether a SyncInfo V2 tip header that we do not store satisfies its own
+    /// proof-of-work target. Whether that target is the right one needs the
+    /// header's ancestors and is checked when the header itself is validated.
+    ///
+    /// A version 1 solution takes milliseconds to verify, so at most one
+    /// header per peer is checked every [`TIP_WORK_CHECK_INTERVAL`]; until
+    /// then the peer's last result stands.
+    fn tip_has_work(&mut self, peer: PeerId, tip: &ergo_ser::header::Header, now: Instant) -> bool {
+        match self.tip_work_checks.get(&peer) {
+            Some((at, valid)) if now.saturating_duration_since(*at) < TIP_WORK_CHECK_INTERVAL => {
+                *valid
+            }
+            _ => {
+                let valid = ergo_crypto::pow::verify_pow_solution(tip).is_ok();
+                self.tip_work_checks.insert(peer, (now, valid));
+                valid
+            }
+        }
     }
 
     /// Process an incoming Inv message listing available modifiers.
@@ -816,6 +859,7 @@ impl SyncCoordinator {
         // is gone its last-observed status is no longer relevant for
         // `/peers/syncInfo` (which lists current peers).
         self.peer_sync.remove(peer);
+        self.tip_work_checks.remove(peer);
         self.tx_sources.forget_peer(peer);
         let mut result = self.delivery.cancel_peer(peer, now);
         // Transactions move on to another peer that announced them, as on a
@@ -849,6 +893,12 @@ impl SyncCoordinator {
         }
         actions
     }
+}
+
+fn parsed_header_id(header: &ergo_ser::header::Header, bytes: &[u8]) -> [u8; 32] {
+    ergo_ser::header::serialize_header(header)
+        .map(|(_, id)| *id.as_bytes())
+        .unwrap_or_else(|_| *blake2b256(bytes).as_bytes())
 }
 
 // Malformed sync-info bytes retain a stable comparison key; header validation
