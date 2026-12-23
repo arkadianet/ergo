@@ -264,25 +264,29 @@ pub(super) fn process_block_digest(
     //    `voted_params_row` flows into `apply_block_digest` so epoch-
     //    boundary parameters land on disk in lockstep with the digest.
     let voting_length = store.voting_settings().voting_length;
-    let voted_params_row: Option<ergo_validation::ActiveProtocolParameters> = if height > 0
-        && height.is_multiple_of(voting_length)
-    {
-        let epoch_votes =
-            super::branch_epoch_votes(store, *header.parent_id.as_bytes(), height, voting_length)?;
-        let outcome = validate_epoch_extension(
-            &extension,
-            &header,
-            store.active_params(),
-            store.validation_settings(),
-            &epoch_votes,
-            store.voting_settings(),
-            // No install-trust path in digest mode.
-            false,
-        )?;
-        Some(outcome.computed)
-    } else {
-        None
-    };
+    let voted_params_row: Option<ergo_validation::ActiveProtocolParameters> =
+        if height > 0 && height.is_multiple_of(voting_length) {
+            let epoch_votes = super::branch_epoch_votes(
+                store,
+                store.active_params(),
+                *header.parent_id.as_bytes(),
+                height,
+                voting_length,
+            )?;
+            let outcome = validate_epoch_extension(
+                &extension,
+                &header,
+                store.active_params(),
+                store.validation_settings(),
+                &epoch_votes,
+                store.voting_settings(),
+                // No install-trust path in digest mode.
+                false,
+            )?;
+            Some(outcome.computed)
+        } else {
+            None
+        };
 
     // 4. Linear-apply preflights, mirroring `DigestStateStore::apply_full_block`.
     //    Height must be tip+1 and the parent must BE the committed tip.
