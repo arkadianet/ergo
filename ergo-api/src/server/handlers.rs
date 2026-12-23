@@ -747,9 +747,9 @@ pub(super) async fn peers_connect_handler(
     path = "/api/v1/health",
     tag = "health",
     responses(
-        (status = 200, description = "Node is healthy (synced and connected)",
+        (status = 200, description = "Node is running: connected, and at the tip or still syncing toward it",
          body = ApiHealth, content_type = "application/json"),
-        (status = 503, description = "Node is stalled, disconnected, or rejecting blocks",
+        (status = 503, description = "Node is stalled, disconnected, rejecting blocks, or wedged",
          body = ApiHealth, content_type = "application/json"),
     ),
 )]

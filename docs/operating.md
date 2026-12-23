@@ -570,11 +570,14 @@ Exposed counters (reset to zero on node restart):
 | `ergo_node_mempool_peer_tx_admitted_total` | Peer-sourced txs admitted to the mempool since node start |
 | `ergo_node_mempool_peer_tx_rejected_total` | Peer-sourced txs rejected by admission since node start |
 
-**Health.** `GET /api/v1/health` returns `200` when the node is healthy
-(synced and connected) and `503` when it is stalled or disconnected, with a
-JSON body either way. This is the endpoint to poll for liveness/readiness
-checks and to confirm a shutdown has completed (the connection refuses once
-the process exits).
+**Health.** `GET /api/v1/health` returns `200` while the node has peers and
+makes progress, and `503` when it is stalled, disconnected, rejecting a block or
+wedged, with a JSON body either way. It also returns `200` during the initial
+sync, when the node serves an old tip or none; `behind` is the distance from its
+header tip to its full-block tip. Poll [`/api/v1/node/readiness`](operator-controls.md) to decide whether
+to send traffic to the node and `/api/v1/node/liveness` to decide whether to
+restart it. `health` also confirms that a shutdown has completed: the connection
+refuses once the process exits.
 
 **Sync progress (JSON).** For ad-hoc inspection, `GET /api/v1/sync`,
 `/api/v1/status`, `/api/v1/info`, and `/api/v1/tip` return JSON views of the
