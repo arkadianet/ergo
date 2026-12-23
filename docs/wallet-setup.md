@@ -52,11 +52,12 @@ the node only needs its hash, which `init` prints.
 
    ```sh
    ergo-walletd init --config ~/ergo-walletd/walletd.toml \
-     --data-dir ~/ergo-walletd/data --node-url http://127.0.0.1:9053 \
-     --tcp 127.0.0.1:3033
+     --data-dir ~/ergo-walletd/data --tcp 127.0.0.1:3033
    ```
 
-   `--node-url` is the node's API address. `--tcp` gives the daemon a
+   `--node-url` is the node's API address. It defaults to
+   `http://127.0.0.1:9099`, where `ergo-node` listens unless `[api] bind` says
+   otherwise. `--tcp` gives the daemon a
    loopback port for its browser page; `127.0.0.1:3033` is the address the
    node reports by default, and `init` prints the `[wallet] daemon_address`
    line when you choose another. Without `--tcp` the daemon listens only on a

@@ -9,7 +9,7 @@ Use the authenticated `GET /api/v1/mining/candidate-details` to inspect a retain
 ## Estimate fees from current observations
 
 ```sh
-curl --fail 'http://127.0.0.1:9053/api/v1/mempool/fee-estimate?target_wait_seconds=240&tx_size_bytes=1000&tx_cost_units=25000'
+curl --fail 'http://127.0.0.1:9099/api/v1/mempool/fee-estimate?target_wait_seconds=240&tx_size_bytes=1000&tx_cost_units=25000'
 ```
 
 `target_wait_seconds` defaults to 120 and accepts 1–86400. `tx_size_bytes` defaults to 1000 and accepts 1–1048576. Optional `tx_cost_units` supplies the transaction's measured validation cost; omitting it leaves that transaction's own cost unknown (0), while competing pooled transactions still contribute their observed admission costs.
