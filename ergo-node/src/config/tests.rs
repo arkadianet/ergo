@@ -2949,3 +2949,61 @@ fn documented_node_config_snippets_have_only_known_keys() {
     }
     assert!(checked >= 15, "only {checked} snippets found");
 }
+
+/// Every `ergo-node` command in the operator docs parses with the real
+/// command line, and every value the docs give an `init` choice is accepted.
+#[test]
+fn documented_ergo_node_commands_parse() {
+    use clap::Parser;
+    let mut commands = 0;
+    for path in [
+        "README.md",
+        "docs/configuration.md",
+        "docs/operating.md",
+        "docs/operator-recovery.md",
+        "docs/release-quickstart.md",
+        "docs/wallet-setup.md",
+    ] {
+        let source = repo_file(path);
+        for block in source.split("```sh\n").skip(1) {
+            let block = block.split("```").next().unwrap().replace("\\\n", " ");
+            for line in block.lines() {
+                let line = line.split(" #").next().unwrap().trim();
+                let Some(rest) = line
+                    .trim_start_matches("./target/release/")
+                    .trim_start_matches("./")
+                    .strip_prefix("ergo-node ")
+                else {
+                    continue;
+                };
+                // A synopsis with placeholders, not a command to run.
+                if rest.contains(['[', '<']) {
+                    continue;
+                }
+                let args = std::iter::once("ergo-node").chain(rest.split_whitespace());
+                if let Err(e) = Cli::try_parse_from(args) {
+                    use clap::error::ErrorKind::{DisplayHelp, DisplayVersion};
+                    assert!(
+                        matches!(e.kind(), DisplayHelp | DisplayVersion),
+                        "{path}: {line}\n{e}"
+                    );
+                }
+                commands += 1;
+            }
+        }
+        let words: Vec<&str> = source
+            .split(|c: char| c.is_whitespace() || matches!(c, '`' | ',' | ')' | '('))
+            .collect();
+        for pair in words.windows(2) {
+            let is_choice = matches!(pair[0], "--reward" | "--preset" | "--sync" | "--network");
+            if is_choice && pair[1].starts_with(|c: char| c.is_ascii_lowercase()) {
+                let value = pair[1].trim_end_matches(['.', ';']);
+                for value in value.split('|') {
+                    Cli::try_parse_from(["ergo-node", "init", pair[0], value])
+                        .unwrap_or_else(|e| panic!("{path}: {} {value}\n{e}", pair[0]));
+                }
+            }
+        }
+    }
+    assert!(commands >= 10, "only {commands} commands found");
+}

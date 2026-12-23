@@ -1,12 +1,12 @@
 # Deployment packages
 
 Each platform has one combined `ergo-<target>.tar.gz` archive (`.zip` on
-Windows), containing both `ergo-node` and `ergo-wallet` at the root, configuration
+Windows), containing `ergo-node`, `ergo-wallet` and `ergo-walletd` at the root, configuration
 examples, operator runbooks, licenses and the `deploy/` directory. Download it
 with `SHA256SUMS` and `release.json` from the same release tag and verify the
 selected archive and manifest before extracting; see the
 [binary quickstart](release-quickstart.md). `release-info.json` inside the archive
-records source identity and both executable hashes. Bare binaries and per-file
+records source identity and the hashes of all three executables. Bare binaries and per-file
 checksum sidecars are no longer published. Updaters must verify and extract the
 combined archive, then install the programs they need.
 

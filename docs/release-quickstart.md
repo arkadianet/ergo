@@ -57,9 +57,10 @@ Remove `--dry-run` to create the files. Genesis sync takes hours to days.
 `--accept-unanchored-bootstrap`: snapshot trust is provisional, so cross-check
 its UTXO root against an independently trusted node. `mining-fast` omits
 storage-rent claims; `mining-full` includes them and requires the indexer and
-genesis sync. Both mining presets require `--reward wallet` or
-`--reward public-key --miner-public-key HEX`. With wallet rewards, initialize
-and **unlock** the node wallet before it serves mining work. Connect miners
+genesis sync. Both mining presets need a reward key: `--reward address
+--miner-reward-address 9...` with a P2PK address from any wallet, or
+`--reward public-key --miner-public-key HEX`. The node hosts no wallet, so
+nothing has to be unlocked before it serves mining work. Connect miners
 through [ergo-solo](https://github.com/arkadianet/ergo-stratum-rs) or follow
 [the Lithos guide](lithos.md). Explorer and full mining also need time for
 historical index catch-up.
@@ -103,6 +104,10 @@ and contributor instructions live in the
 [repository](https://github.com/arkadianet/ergo).
 
 ## Standalone wallet
+
+The wallet runs in its own daemon beside the node. Follow
+[wallet setup](wallet-setup.md) to create one or to move a wallet from a node
+that hosted it.
 
 Use `./ergo-walletd --help` for the daemon and its offline migration command.
 The bundled `config/ergo-walletd.toml` selects public watch-only tracking;
