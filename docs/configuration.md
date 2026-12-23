@@ -114,22 +114,16 @@ Both templates enable the API on loopback with no credential. The dashboard,
 swagger and public REST work immediately; privileged routes stay closed until
 the operator configures their own key.
 
-### Unknown-key handling is per-section
+### Unknown keys stop the load
 
-Typo rejection (`deny_unknown_fields`) is applied per TOML section, not
-uniformly. An unknown key inside a strict section is a hard parse error;
-an unknown key inside a lenient section is silently ignored. This is
-worth knowing when a key seems to have no effect — check that its
-section rejects typos:
+Every key and section name is checked. A misspelled top-level key, section or
+key inside a section (`deny_unknown_fields`) is a hard parse error that names
+the unknown field and lists the valid ones, and the node does not start.
 
-| Strict (unknown key = error) | Lenient (unknown key ignored) |
-|---|---|
-| `[node]`, `[node.utxo]`, `[node.nipopow]`, `[mempool]`, `[indexer]`, `[wallet]`, `[voting]`, `[logging]`, `[logging.file]`, `[api]`, `[api.security]`, `[api.script]`, `[api.peer_details]` | top-level, `[peers]`, `[sync]`, `[store]`, `[chain]`, `[mining]` |
-
-**Upgrade:** Formerly ignored unknown keys in `[api]`, `[api.security]` and
-`[api.script]` now fail configuration loading and prevent startup. Remove
-unsupported keys or rename misspelled keys to their documented names in
-existing configs before upgrading.
+**Upgrade:** Releases up to 0.17.0 silently ignored unknown top-level keys and
+sections, and unknown keys in `[peers]`, `[sync]`, `[store]`, `[chain]` and
+`[mining]`. A config that carries one now fails to load. Remove the key or
+rename it to its documented name before upgrading.
 
 ## Top-level keys
 
