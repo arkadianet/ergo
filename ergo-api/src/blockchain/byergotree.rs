@@ -14,14 +14,12 @@ use axum::extract::{Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use ergo_indexer_types::types::IndexedErgoBox;
 use ergo_indexer_types::{SortDir, TreeHash};
 use ergo_ser::ergo_tree::{tree_hash_from_bytes, TreeHashError};
 
 use super::{
-    build_indexed_box_response, internal_error, parse_sort_direction, pool_unspent_for_tree,
-    resolve_page, BlockchainState, ErrorEnvelope, ItemsTotalResponse, PagedQuery,
-    UnspentByAddressQuery,
+    build_indexed_box_response, page_response, render_unspent_for_tree, resolve_page,
+    BlockchainState, ErrorEnvelope, PagedQuery, UnspentByAddressQuery, UnspentPage,
 };
 
 /// `POST /blockchain/box/byErgoTree`. Body is a JSON-string holding the
@@ -54,22 +52,17 @@ pub async fn boxes_by_ergo_tree_post_handler(
         Err(error) => {
             return crate::blockchain::internal_error(&format!("indexer read failed: {error}"))
         }
-    } as i64;
-    let items = match boxes
-        .iter()
-        .map(|b| build_indexed_box_response(state.network, b))
-        .collect::<Result<Vec<_>, _>>()
-    {
-        Ok(v) => v,
-        Err(detail) => return internal_error(&detail),
     };
     // Scala parity: `BlockchainApiRoute::getBoxesByErgoTree` fetches
     // the page in DESC order then `.reverse`s the resulting Seq
     // before responding, mirroring `getBoxesByAddress`. Same
     // semantics: page CONTENTS are the newest N for this tree, but
     // displayed oldest-first within the page.
-    let items: Vec<_> = items.into_iter().rev().collect();
-    Json(ItemsTotalResponse { items, total }).into_response()
+    let items = boxes
+        .iter()
+        .rev()
+        .map(|b| build_indexed_box_response(state.network, b));
+    page_response(&state, items, Some(total))
 }
 
 /// `POST /blockchain/box/unspent/byErgoTree`. Same dispatch as #24 but
@@ -80,59 +73,13 @@ pub async fn boxes_unspent_by_ergo_tree_post_handler(
     Query(q): Query<UnspentByAddressQuery>,
     Json(tree_hex): Json<String>,
 ) -> Response {
-    let page = match resolve_page(
-        PagedQuery {
-            offset: q.offset,
-            limit: q.limit,
-        },
-        "boxes",
-    ) {
-        Ok(p) => p,
+    let page = match UnspentPage::parse(q) {
+        Ok(page) => page,
         Err(resp) => return *resp,
     };
-    let dir = match parse_sort_direction(q.sort_direction.as_deref()) {
-        Ok(d) => d,
-        Err(resp) => return *resp,
-    };
-    let include_unconfirmed = q.include_unconfirmed.unwrap_or(false);
-    let exclude_mempool_spent = q.exclude_mempool_spent.unwrap_or(false);
-    let tree_hash = match decode_tree_hash(&tree_hex) {
-        Ok(h) => h,
-        Err(resp) => return *resp,
-    };
-    // The byErgoTree route dispatches into the same address-keyed reader
-    // and pool-output filter (`pool_unspent_for_tree`) that
-    // `render_unspent_by_address` uses — Scala wires this hash-then-
-    // dispatch path explicitly (`BlockchainApiRoute.scala` byErgoTree
-    // case), so the P5 overlay semantics are byte-identical to slice 4.
-    let mut confirmed = match state.indexer.address_unspent_paged(&tree_hash, page, dir) {
-        Ok(value) => value,
-        Err(error) => {
-            return crate::blockchain::internal_error(&format!("indexer read failed: {error}"))
-        }
-    };
-    if exclude_mempool_spent {
-        confirmed.retain(|b| match b.box_data.box_id() {
-            Ok(id) => !state.mempool.is_spent_by_pool(&id),
-            Err(_) => true,
-        });
-    }
-    let unconfirmed = if include_unconfirmed {
-        pool_unspent_for_tree(state.mempool.as_ref(), &tree_hash, exclude_mempool_spent)
-    } else {
-        Vec::new()
-    };
-    let merged: Vec<IndexedErgoBox> = match dir {
-        SortDir::Desc => unconfirmed.into_iter().chain(confirmed).collect(),
-        SortDir::Asc => confirmed.into_iter().chain(unconfirmed).collect(),
-    };
-    match merged
-        .iter()
-        .map(|b| build_indexed_box_response(state.network, b))
-        .collect::<Result<Vec<_>, _>>()
-    {
-        Ok(items) => Json(items).into_response(),
-        Err(detail) => internal_error(&detail),
+    match decode_tree_hash(&tree_hex) {
+        Ok(tree_hash) => render_unspent_for_tree(&state, &tree_hash, page),
+        Err(resp) => *resp,
     }
 }
 

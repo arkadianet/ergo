@@ -272,6 +272,9 @@ beyond loopback.
 | `allowed_hosts` | array of string | `[]` | Extra `Host` header values the DNS-rebinding guard accepts, beyond `localhost` / `127.0.0.1` / `::1` / the literal `bind` address (always accepted on a loopback bind). An entry may include a port (`"example.com:9099"`) to pin it, or omit one to match any port. On a non-loopback bind, the guard only activates when this list is non-empty — see the security note below. |
 | `max_blocks_per_request` | integer | `1000` | Distinct header ids accepted per `POST /blocks/headerIds` or `POST /blockchain/block/byHeaderIds` request; accepts `1..=16384`. A larger request answers 400. |
 | `max_blocks_response_bytes` | integer | `67108864` | Serialized response budget, in bytes, for the same two routes (64 MiB); accepts `1048576..=4294967296`. Blocks are serialized one at a time and the request answers 400 as soon as the response would exceed the budget; no partial result is returned. |
+| `max_index_scan_rows` | integer | `5000000` | Index entries one `/blockchain/box/unspent/*` page may examine. Finding the unspent boxes of an address, ErgoTree, template or token walks its history from the requested end until the page is full, spent boxes included. |
+| `max_storage_rent_rows` | integer | `1000000` | Unspent boxes the height range of one `/blockchain/storageRent/*` request may hold. The `total` counts all of them, so this applies whatever the `limit`. |
+| `max_index_response_bytes` | integer | `67108864` | Serialized response budget, in bytes, for one page of boxes or transactions from `/blockchain/*` (64 MiB). |
 
 ### `[api.http]`
 
@@ -497,6 +500,15 @@ These resource limits are code defaults rather than TOML keys.
 
 Scala-compatible P2S/P2SH compilation accepts at most 65536 bytes of `source`
 (the same cap as `/api/v1/script/compile`); a longer source answers 400.
+
+#### `/blockchain` pages
+
+A page that would go over `[api] max_index_scan_rows`, `max_storage_rent_rows` or
+`max_index_response_bytes` answers `400 bad-request` naming the limit, and no
+partial page. Ask for a smaller `limit`, or a narrower height range for storage
+rent. On mainnet at the end of 2026 the defaults refuse the unspent page of the
+miner fee contract (over eight million boxes), storage-rent ranges reaching more
+than about a year ahead, and pages of many thousand transactions.
 
 #### Batch-by-id routes
 

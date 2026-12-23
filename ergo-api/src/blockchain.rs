@@ -30,11 +30,15 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use ergo_indexer_types::{IndexerHaltReason, IndexerQuery, IndexerStatus, Page, SortDir};
+use ergo_indexer_types::{
+    IndexerHaltReason, IndexerQuery, IndexerReadError, IndexerStatus, Page, SortDir,
+};
 use ergo_ser::address::NetworkPrefix;
 use serde::Serialize;
 
+use crate::batch_ids::{json_bytes_response, BudgetedJsonArray};
 use crate::compat::traits::NodeChainQuery;
+use crate::resource_limits::{ApiResourceLimits, SharedApiResourceLimits};
 use crate::traits::{ChainParamsView, MempoolView, NodeReadState};
 
 mod balance;
@@ -94,6 +98,7 @@ pub use unspent_byaddress::{
     boxes_unspent_by_address_get_handler, boxes_unspent_by_address_post_handler,
     UnspentByAddressQuery,
 };
+use unspent_byaddress::{render_unspent, render_unspent_for_tree, UnspentPage};
 
 /// Combined router state for `/blockchain/*` handlers. Holds the chain
 /// reader (for `fullHeight`, etc.), the indexer reader (for indexed
@@ -124,6 +129,13 @@ pub struct BlockchainState {
     /// consensus-correct math. `None` ⇒ the storage-rent route is not
     /// mounted; every other `/blockchain/*` route is unaffected.
     pub chain_params: Option<Arc<dyn ChainParamsView>>,
+    pub resource_limits: SharedApiResourceLimits,
+}
+
+impl BlockchainState {
+    fn limits(&self) -> ApiResourceLimits {
+        crate::resource_limits::snapshot(&self.resource_limits)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -375,14 +387,56 @@ pub struct PagedQuery {
     pub limit: Option<i64>,
 }
 
-/// JSON wire shape `{items: [..], total: <int>}` shared by routes #6/7
-/// (transactions) and #9/10 (boxes). `total` is the address-wide count
-/// returned by `address_total_*`, not the per-page item count — matches
-/// `IndexedErgoAddressSerializer.scala`'s `txCount`/`boxCount` fields.
-#[derive(Debug, Serialize)]
-pub struct ItemsTotalResponse<T: Serialize> {
-    pub items: Vec<T>,
-    pub total: i64,
+/// Serialize `items` one at a time within the response budget: a bare array,
+/// or `{"items": [..], "total": <int>}` when a total is given. `total` is the
+/// owner-wide count, not the number of items on the page. Over budget the
+/// answer is a 400 and no partial page.
+pub(super) fn page_response<T: Serialize>(
+    state: &BlockchainState,
+    items: impl Iterator<Item = Result<T, String>>,
+    total: Option<u64>,
+) -> Response {
+    let budget = state.limits().max_index_response_bytes;
+    let too_large = || {
+        bad_request(&format!(
+            "Response for the requested page exceeds {budget} bytes, the limit set by [api] \
+             max_index_response_bytes; request a smaller limit"
+        ))
+    };
+    let mut out = BudgetedJsonArray::new(budget);
+    for item in items {
+        match item {
+            Ok(item) if out.push(&item).is_err() => return too_large(),
+            Ok(_) => {}
+            Err(detail) => return internal_error(&detail),
+        }
+    }
+    let Ok(mut items) = out.finish() else {
+        return too_large();
+    };
+    if let Some(total) = total {
+        const OPEN: &[u8] = b"{\"items\":";
+        items.reserve(OPEN.len() + 32);
+        items.splice(0..0, OPEN.iter().copied());
+        items.extend_from_slice(format!(",\"total\":{total}}}").as_bytes());
+    }
+    json_bytes_response(items)
+}
+
+/// A failed index read: a 400 when it stopped at the budget of the `setting`
+/// named in the detail, otherwise a 500.
+pub(super) fn index_read_failed(
+    error: &IndexerReadError,
+    what: &str,
+    setting: &str,
+    rows: u32,
+) -> Response {
+    if error.is_scan_limit() {
+        return bad_request(&format!(
+            "{what} covers more than {rows} index rows, the limit set by [api] {setting}"
+        ));
+    }
+    internal_error(&format!("indexer read failed: {error}"))
 }
 
 /// Validate the paged query and lower it to the trait `Page`. Mirrors

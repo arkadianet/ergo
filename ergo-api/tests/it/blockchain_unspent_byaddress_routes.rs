@@ -60,6 +60,58 @@ use tower::ServiceExt;
 
 const SORT_DETAIL: &str = "Invalid parameter for sort direction, valid values are 'ASC' and 'DESC'";
 
+// ---------------- work and response budgets ---------------------------------
+
+#[tokio::test]
+async fn unspent_page_is_refused_above_its_scan_or_response_budget() {
+    use ergo_api::resource_limits::ApiResourceLimits;
+
+    let pubkey = [0x02; 33];
+    let (addr, tree_hash) = p2pk_address_and_hash(pubkey);
+    let boxes = vec![
+        fixture_box(pubkey, 700_000, 1_000, 10),
+        fixture_box(pubkey, 700_001, 2_000, 20),
+    ];
+    let get = |limits: ApiResourceLimits| {
+        let indexer = StubIndexer::caught_up().with_unspent(tree_hash, boxes.clone());
+        let mempool = Arc::new(ergo_api::traits::NoopMempoolView::new());
+        let app = build_app_with_limits(Arc::new(indexer), mempool, limits);
+        let path = format!("/blockchain/box/unspent/byAddress/{addr}");
+        async move { json_get(app, &path).await }
+    };
+    let (status, page) = get(ApiResourceLimits::default()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page.as_array().unwrap().len(), 2);
+
+    // A page of exactly the budgets is answered, unchanged.
+    let bytes = serde_json::to_vec(&page).unwrap().len();
+    let exact = ApiResourceLimits {
+        max_index_scan_rows: 2,
+        max_index_response_bytes: bytes,
+        ..Default::default()
+    };
+    assert_eq!(get(exact.clone()).await, (StatusCode::OK, page));
+
+    let (status, body) = get(ApiResourceLimits {
+        max_index_scan_rows: 1,
+        ..exact.clone()
+    })
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["reason"], "bad-request");
+    assert!(body["detail"]
+        .as_str()
+        .unwrap()
+        .contains("max_index_scan_rows"));
+    let (status, body) = get(ApiResourceLimits {
+        max_index_response_bytes: bytes - 1,
+        ..exact
+    })
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["detail"].as_str().unwrap().contains("smaller limit"));
+}
+
 // ---------------- 503 status-gate ------------------------------------------
 
 #[tokio::test]
@@ -530,7 +582,17 @@ fn build_app_with_mempool(
     indexer: Arc<dyn IndexerQuery>,
     mempool: Arc<dyn MempoolView>,
 ) -> axum::Router {
+    build_app_with_limits(indexer, mempool, Default::default())
+}
+
+fn build_app_with_limits(
+    indexer: Arc<dyn IndexerQuery>,
+    mempool: Arc<dyn MempoolView>,
+    limits: ergo_api::resource_limits::ApiResourceLimits,
+) -> axum::Router {
     let read: Arc<dyn NodeReadState> = Arc::new(StubReadState { full_height: 1234 });
+    let services = ergo_api::ApiServices::new();
+    services.set_resource_limits(limits).unwrap();
     router_with_mempool(
         ergo_api::ServerCtx {
             read,
@@ -547,7 +609,7 @@ fn build_app_with_mempool(
             emission_scripts: None,
             utxo_reads_supported: true,
             local_reverse_proxy: false,
-            services: Arc::new(ergo_api::ApiServices::new()),
+            services: Arc::new(services),
             script_config: Default::default(),
             block_batch: Default::default(),
         },
@@ -723,6 +785,19 @@ impl IndexerQuery for StubIndexer {
         _: SortDir,
     ) -> Result<Vec<IndexedBoxDto>, IndexerReadError> {
         Ok(Vec::new())
+    }
+    fn address_unspent_paged_with_budget(
+        &self,
+        tree_hash: &TreeHash,
+        p: Page,
+        dir: SortDir,
+        max_scan_rows: u32,
+    ) -> Result<Vec<IndexedBoxDto>, IndexerReadError> {
+        let rows = self.unspent.as_ref().map_or(0, |(_, boxes)| boxes.len());
+        if rows > max_scan_rows as usize {
+            return Err(IndexerReadError::scan_limit_exceeded());
+        }
+        self.address_unspent_paged(tree_hash, p, dir)
     }
     fn address_unspent_paged(
         &self,

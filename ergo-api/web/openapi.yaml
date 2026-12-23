@@ -129,6 +129,17 @@ info:
       with the chain). Indexer-gated like the rest of
       `/blockchain/*`.
 
+    ## Request limits
+
+    Any route may answer `429` with `Retry-After` when a client address
+    is over its request budget; loopback clients and requests with a
+    configured `api_key` are exempt, and `/mining/*` has no budget. Header
+    ranges, block batches and `/blockchain/*` reads run in bounded read
+    lanes and answer `503` when those are full or `504` when a read takes
+    over thirty seconds. A `/blockchain/*` page above the node's scan or
+    response budget answers `400`. The budgets are set under `[api]` and
+    `[api.limits]`; see docs/configuration.md.
+
     ## Everything else
 
     Matches Scala 6.0.3RC1 wire shape per the live-node parity

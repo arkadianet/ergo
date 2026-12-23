@@ -874,6 +874,7 @@ fn router_with_mempool_and_security_and_inventory_and_wallet_moved(
             chain: compat.clone(),
             mempool: mempool.clone(),
             chain_params: chain_params.clone(),
+            resource_limits: resource_limits.clone(),
         };
         let operator = route_registry::merge_family_router(
             operator,

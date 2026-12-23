@@ -677,6 +677,21 @@ impl IndexerQuery for IndexerHandle {
         })
     }
 
+    fn storage_rent_page_with_budget(
+        &self,
+        lo: u32,
+        hi: u32,
+        page: Page,
+        dir: SortDir,
+        max_rows: u32,
+    ) -> Result<(Vec<StorageRentEligibleDto>, u64), IndexerReadError> {
+        self.read(|| {
+            self.query_store()?
+                .read_storage_rent_page(lo, hi, page, dir, max_rows)
+                .map_err(read_error)
+        })
+    }
+
     fn storage_rent_total_in_creation_range(
         &self,
         lo: u32,

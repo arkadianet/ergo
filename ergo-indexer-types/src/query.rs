@@ -276,6 +276,32 @@ pub trait IndexerQuery: Send + Sync + 'static {
         Ok(Vec::new())
     }
 
+    /// One page of the boxes with `creationHeight ∈ [height_lo, height_hi]` and
+    /// how many there are, as [`IndexerReadError::scan_limit_exceeded`] when
+    /// more than `max_rows` rows are in the range.
+    ///
+    /// Default impl reads the page and the total separately and does not
+    /// bound the work; production overrides with one bounded walk.
+    fn storage_rent_page_with_budget(
+        &self,
+        height_lo: u32,
+        height_hi: u32,
+        p: Page,
+        dir: SortDir,
+        _max_rows: u32,
+    ) -> Result<(Vec<StorageRentEligibleDto>, u64), IndexerReadError> {
+        if height_lo == 0 {
+            return Ok((
+                self.storage_rent_eligible_paged(height_hi, p, dir)?,
+                self.storage_rent_eligible_total(height_hi)?,
+            ));
+        }
+        Ok((
+            self.storage_rent_in_creation_range(height_lo, height_hi, p, dir)?,
+            self.storage_rent_total_in_creation_range(height_lo, height_hi)?,
+        ))
+    }
+
     /// Total count of rows whose `creationHeight ∈ [height_lo, height_hi]`.
     /// Drives the page envelope's `total` for `maturesAt` /
     /// `maturesInRange`.

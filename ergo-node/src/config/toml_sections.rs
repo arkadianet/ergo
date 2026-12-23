@@ -188,6 +188,11 @@ pub(super) struct TomlApi {
     /// Serialized response budget, in bytes, for those two routes; a larger
     /// response is refused with 400. Default 67108864 (64 MiB).
     pub(super) max_blocks_response_bytes: Option<usize>,
+    /// Work and response budgets of the `/blockchain` page routes; see
+    /// `ergo_api::resource_limits`.
+    pub(super) max_index_scan_rows: Option<u32>,
+    pub(super) max_storage_rent_rows: Option<u32>,
+    pub(super) max_index_response_bytes: Option<usize>,
     /// Optional `[api.security]` subsection. Without a hash, privileged
     /// routes stay closed; supplied hashes are validated at load.
     pub(super) security: Option<TomlApiSecurity>,

@@ -20,6 +20,13 @@ pub const DEFAULT_MAX_MEMPOOL_SCAN_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_MEMPOOL_RESULT_ITEMS: u32 = 1_000;
 /// Default number of indexer rows examined while filling a filtered page.
 pub const DEFAULT_MAX_FILTERED_SCAN_ROWS: u32 = 10_000;
+/// Default number of an owner's index entries examined for one unspent page of
+/// the `/blockchain` routes. About 0.1 s of work once the pages are cached.
+pub const DEFAULT_MAX_INDEX_SCAN_ROWS: u32 = 5_000_000;
+/// Default number of boxes in the height range of one storage-rent request.
+pub const DEFAULT_MAX_STORAGE_RENT_ROWS: u32 = 1_000_000;
+/// Default serialized-output budget for one `/blockchain` page.
+pub const DEFAULT_MAX_INDEX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 /// Default aggregate request-body budget for `POST /api/v1/batch`.
 pub const DEFAULT_MAX_BATCH_REQUEST_BYTES: usize = 1024 * 1024;
 /// Default aggregate serialized-output budget for `POST /api/v1/batch`.
@@ -40,6 +47,15 @@ pub struct ApiResourceLimits {
     pub max_mempool_result_items: u32,
     /// Maximum indexer rows examined while filling a filtered page.
     pub max_filtered_scan_rows: u32,
+    /// Maximum index entries examined for one unspent page of the
+    /// `/blockchain` routes (`[api] max_index_scan_rows`).
+    pub max_index_scan_rows: u32,
+    /// Maximum boxes in the height range of one storage-rent request
+    /// (`[api] max_storage_rent_rows`).
+    pub max_storage_rent_rows: u32,
+    /// Maximum serialized bytes of one `/blockchain` page
+    /// (`[api] max_index_response_bytes`).
+    pub max_index_response_bytes: usize,
     /// Maximum aggregate request-body bytes accepted by one batch call.
     pub max_batch_request_bytes: usize,
     /// Maximum aggregate serialized-response bytes returned by one batch call.
@@ -59,6 +75,9 @@ impl Default for ApiResourceLimits {
             max_mempool_scan_bytes: DEFAULT_MAX_MEMPOOL_SCAN_BYTES,
             max_mempool_result_items: DEFAULT_MAX_MEMPOOL_RESULT_ITEMS,
             max_filtered_scan_rows: DEFAULT_MAX_FILTERED_SCAN_ROWS,
+            max_index_scan_rows: DEFAULT_MAX_INDEX_SCAN_ROWS,
+            max_storage_rent_rows: DEFAULT_MAX_STORAGE_RENT_ROWS,
+            max_index_response_bytes: DEFAULT_MAX_INDEX_RESPONSE_BYTES,
             max_batch_request_bytes: DEFAULT_MAX_BATCH_REQUEST_BYTES,
             max_batch_response_bytes: DEFAULT_MAX_BATCH_RESPONSE_BYTES,
             max_batch_item_response_bytes: DEFAULT_MAX_BATCH_ITEM_RESPONSE_BYTES,
@@ -97,6 +116,9 @@ impl ApiResourceLimits {
                 "max_filtered_scan_rows",
                 self.max_filtered_scan_rows as usize,
             ),
+            ("max_index_scan_rows", self.max_index_scan_rows as usize),
+            ("max_storage_rent_rows", self.max_storage_rent_rows as usize),
+            ("max_index_response_bytes", self.max_index_response_bytes),
             ("max_batch_request_bytes", self.max_batch_request_bytes),
             ("max_batch_response_bytes", self.max_batch_response_bytes),
             (

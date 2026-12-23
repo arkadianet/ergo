@@ -225,6 +225,8 @@ pub struct NodeConfig {
     pub api_local_reverse_proxy: bool,
     /// `[api.http]` — connection deadlines and caps of the API listener.
     pub api_http: ergo_api::HttpLimits,
+    /// HTTP work and response budgets; `[api]` sets those of `/blockchain`.
+    pub api_resource_limits: ergo_api::resource_limits::ApiResourceLimits,
     /// Native script authentication and execution cost policy.
     pub api_script: ergo_api::v1::ScriptConfig,
     /// `[api] max_blocks_per_request` / `max_blocks_response_bytes`.

@@ -815,6 +815,25 @@ impl NodeConfig {
             );
         }
 
+        let def = ergo_api::resource_limits::ApiResourceLimits::default();
+        let api_resource_limits = ergo_api::resource_limits::ApiResourceLimits {
+            max_index_scan_rows: toml_cfg
+                .api
+                .max_index_scan_rows
+                .unwrap_or(def.max_index_scan_rows),
+            max_storage_rent_rows: toml_cfg
+                .api
+                .max_storage_rent_rows
+                .unwrap_or(def.max_storage_rent_rows),
+            max_index_response_bytes: toml_cfg
+                .api
+                .max_index_response_bytes
+                .unwrap_or(def.max_index_response_bytes),
+            ..def
+        };
+        api_resource_limits
+            .validate()
+            .map_err(|e| format!("[api] {e}"))?;
         let api_http = toml_cfg.api.http.resolve()?;
 
         // [mempool] — TOML overrides defaults; CLI flags override TOML.
@@ -1296,6 +1315,7 @@ impl NodeConfig {
             api_allowed_hosts,
             api_local_reverse_proxy,
             api_http,
+            api_resource_limits,
             api_script,
             api_block_batch,
             allow_direct_block_submit: toml_cfg.api.allow_direct_block_submit.unwrap_or(false),

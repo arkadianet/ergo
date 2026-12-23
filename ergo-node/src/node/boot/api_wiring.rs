@@ -387,6 +387,9 @@ pub(super) async fn bind(
     // directly from the admission hot path, bypassing the
     // coarse ring (which only carries block/reorg/peer events).
     api_services.set_http_limits(config.api_http.clone())?;
+    api_services
+        .set_resource_limits(config.api_resource_limits.clone())
+        .map_err(|e| e.to_string())?;
     if api_services.realtime.bus.is_enabled() {
         mempool.set_observer(Some(Arc::new(
             crate::realtime_mempool_bridge::RealtimeMempoolObserver::new(

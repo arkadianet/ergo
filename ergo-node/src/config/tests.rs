@@ -2479,6 +2479,24 @@ fn api_block_batch_limits_default_resolve_and_reject_out_of_range() {
 }
 
 #[test]
+fn api_index_budgets_default_resolve_and_reject_zero() {
+    let path = write_toml("[api]\n");
+    let config = NodeConfig::load(minimal_cli(Some(&path))).unwrap();
+    assert_eq!(config.api_resource_limits, Default::default());
+    let path = write_toml(
+        "[api]\nmax_index_scan_rows = 7\nmax_storage_rent_rows = 8\nmax_index_response_bytes = 9\n",
+    );
+    let limits = NodeConfig::load(minimal_cli(Some(&path)))
+        .unwrap()
+        .api_resource_limits;
+    assert_eq!(limits.max_index_scan_rows, 7);
+    assert_eq!(limits.max_storage_rent_rows, 8);
+    assert_eq!(limits.max_index_response_bytes, 9);
+    let path = write_toml("[api]\nmax_index_scan_rows = 0\n");
+    assert!(NodeConfig::load(minimal_cli(Some(&path))).is_err());
+}
+
+#[test]
 fn api_http_limits_default_resolve_and_reject_invalid_values() {
     let path = write_toml("[api]\n");
     let config = NodeConfig::load(minimal_cli(Some(&path))).unwrap();

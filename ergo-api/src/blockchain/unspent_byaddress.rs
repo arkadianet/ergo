@@ -7,18 +7,18 @@
 //! sortDirection → address parse → indexer read + mempool overlay merge.
 
 use axum::extract::{Path, Query, State};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use axum::Json;
 use ergo_indexer_types::types::IndexedErgoBox;
-use ergo_indexer_types::{SortDir, TreeHash};
+use ergo_indexer_types::{IndexerReadError, Page, SortDir, TreeHash};
 use ergo_ser::ergo_tree::tree_hash_from_bytes;
 use serde::Deserialize;
 
 use crate::traits::MempoolView;
 
 use super::{
-    address_to_tree_hash, build_indexed_box_response, internal_error, invalid_address,
-    parse_sort_direction, resolve_page, BlockchainState, PagedQuery,
+    address_to_tree_hash, build_indexed_box_response, index_read_failed, invalid_address,
+    page_response, parse_sort_direction, resolve_page, BlockchainState, PagedQuery,
 };
 
 /// Query payload for routes #11/#12: paged + sortDirection + the two
@@ -67,33 +67,78 @@ fn render_unspent_by_address(
     address: &str,
     q: UnspentByAddressQuery,
 ) -> Response {
-    let page = match resolve_page(
-        PagedQuery {
-            offset: q.offset,
-            limit: q.limit,
+    let page = match UnspentPage::parse(q) {
+        Ok(page) => page,
+        Err(resp) => return *resp,
+    };
+    match address_to_tree_hash(address, state.network) {
+        Ok(tree_hash) => render_unspent_for_tree(state, &tree_hash, page),
+        Err(e) => invalid_address(&e),
+    }
+}
+
+/// Unspent boxes under one ErgoTree, however the caller named it.
+pub(super) fn render_unspent_for_tree(
+    state: &BlockchainState,
+    tree_hash: &TreeHash,
+    page: UnspentPage,
+) -> Response {
+    render_unspent(
+        state,
+        page,
+        |page, dir, rows| {
+            state
+                .indexer
+                .address_unspent_paged_with_budget(tree_hash, page, dir, rows)
         },
-        "boxes",
-    ) {
-        Ok(p) => p,
-        Err(resp) => return *resp,
-    };
-    let dir = match parse_sort_direction(q.sort_direction.as_deref()) {
-        Ok(d) => d,
-        Err(resp) => return *resp,
-    };
-    let include_unconfirmed = q.include_unconfirmed.unwrap_or(false);
-    let exclude_mempool_spent = q.exclude_mempool_spent.unwrap_or(false);
-    let tree_hash = match address_to_tree_hash(address, state.network) {
-        Ok(h) => h,
-        Err(e) => return invalid_address(&e),
-    };
-    let mut confirmed = match state.indexer.address_unspent_paged(&tree_hash, page, dir) {
+        |exclude_spent| pool_unspent_for_tree(state.mempool.as_ref(), tree_hash, exclude_spent),
+    )
+}
+
+/// Validated query of the four `unspent/*` routes.
+pub(super) struct UnspentPage {
+    page: Page,
+    dir: SortDir,
+    include_unconfirmed: bool,
+    exclude_mempool_spent: bool,
+}
+
+impl UnspentPage {
+    pub(super) fn parse(q: UnspentByAddressQuery) -> Result<Self, Box<Response>> {
+        let page = resolve_page(
+            PagedQuery {
+                offset: q.offset,
+                limit: q.limit,
+            },
+            "boxes",
+        )?;
+        Ok(Self {
+            page,
+            dir: parse_sort_direction(q.sort_direction.as_deref())?,
+            include_unconfirmed: q.include_unconfirmed.unwrap_or(false),
+            exclude_mempool_spent: q.exclude_mempool_spent.unwrap_or(false),
+        })
+    }
+}
+
+/// The confirmed page of an `unspent/*` route merged with the mempool overlay.
+/// `fetch` reads the confirmed page within the given number of index rows;
+/// `pool` lists the matching pool outputs, without the ones already spent in
+/// the pool when its argument is `true`.
+pub(super) fn render_unspent(
+    state: &BlockchainState,
+    q: UnspentPage,
+    fetch: impl FnOnce(Page, SortDir, u32) -> Result<Vec<IndexedErgoBox>, IndexerReadError>,
+    pool: impl FnOnce(bool) -> Vec<IndexedErgoBox>,
+) -> Response {
+    let max_rows = state.limits().max_index_scan_rows;
+    let mut confirmed = match fetch(q.page, q.dir, max_rows) {
         Ok(value) => value,
         Err(error) => {
-            return crate::blockchain::internal_error(&format!("indexer read failed: {error}"))
+            return index_read_failed(&error, "This page", "max_index_scan_rows", max_rows)
         }
     };
-    if exclude_mempool_spent {
+    if q.exclude_mempool_spent {
         // `Segment.scala:265` filters confirmed unspent by
         // `spentBoxesIdsInMempool`. The same filter set is reused for
         // the unconfirmed extension below — flag is route-wide, not
@@ -107,8 +152,8 @@ fn render_unspent_by_address(
             Err(_) => true,
         });
     }
-    let unconfirmed = if include_unconfirmed {
-        pool_unspent_for_tree(state.mempool.as_ref(), &tree_hash, exclude_mempool_spent)
+    let unconfirmed = if q.include_unconfirmed {
+        pool(q.exclude_mempool_spent)
     } else {
         Vec::new()
     };
@@ -118,20 +163,17 @@ fn render_unspent_by_address(
     // Confirmed slicing already happened at the indexer above; the
     // unconfirmed extension is *not* re-paged, so the response can
     // exceed `limit` by `|pool_outputs|` — `[inherited]` Scala quirk.
-    let merged: Vec<IndexedErgoBox> = match dir {
-        SortDir::Desc => unconfirmed.into_iter().chain(confirmed).collect(),
-        SortDir::Asc => confirmed.into_iter().chain(unconfirmed).collect(),
+    let (first, second) = match q.dir {
+        SortDir::Desc => (unconfirmed, confirmed),
+        SortDir::Asc => (confirmed, unconfirmed),
     };
     // Wire shape is a bare JSON array (NOT `{items, total}`) — Scala emits
     // `[IndexedErgoBox]` for unspent/* routes per the openapi schema.
-    match merged
+    let items = first
         .iter()
-        .map(|b| build_indexed_box_response(state.network, b))
-        .collect::<Result<Vec<_>, _>>()
-    {
-        Ok(items) => Json(items).into_response(),
-        Err(detail) => internal_error(&detail),
-    }
+        .chain(&second)
+        .map(|b| build_indexed_box_response(state.network, b));
+    page_response(state, items, None)
 }
 
 /// Build the unconfirmed pool-output extension for `unspent/byAddress`.
