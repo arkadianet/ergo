@@ -331,12 +331,15 @@ pub(super) async fn bind(
         rest_api_url: Some(format!("http://{actual}")),
         min_relay_fee_nano_erg: config.mempool_config.min_relay_fee_nano_erg,
     };
-    let scala_compat_bridge_arc = Arc::new(ScalaCompatBridge::new(
-        snapshot_publisher.handle(),
-        scala_static,
-        store.reader_handle(),
-        config.chain_spec.difficulty.clone(),
-    ));
+    let scala_compat_bridge_arc = Arc::new(
+        ScalaCompatBridge::new(
+            snapshot_publisher.handle(),
+            scala_static,
+            store.reader_handle(),
+            config.chain_spec.difficulty.clone(),
+        )
+        .with_indexer(indexer_handle.clone()),
+    );
     let scala_compat: Arc<dyn ergo_api::NodeChainQuery> = scala_compat_bridge_arc.clone();
     // Submission HTTP routes are always mounted, matching
     // Scala's TransactionsApiRoute / BlocksApiRoute which
