@@ -5,7 +5,8 @@ name: Release build check
 # build job: the same `dist`-profile cargo build and `release.py package`,
 # which runs every extracted binary. Build profiles live in the workspace
 # Cargo.toml, which most dependency changes also touch, so it is not among the
-# paths: run this workflow by hand after changing a profile.
+# paths: run this workflow by hand after changing a profile. The packages job
+# then starts the container image, the Compose file and the .deb.
 on:
   pull_request:
     paths:
@@ -13,7 +14,14 @@ on:
       - 'ergo-node/Cargo.toml'
       - 'ergo-node/src/main.rs'
       - 'rust-toolchain.toml'
+      - '.dockerignore'
+      - 'Dockerfile'
+      - 'deploy/**'
       - 'scripts/release.py'
+      - 'scripts/debian_package.py'
+      - 'scripts/debian/**'
+      - 'scripts/smoke-packages.sh'
+      - 'scripts/test-reverse-proxy.py'
       - '.github/actions/rust/**'
       - '.github/workflows/release.yml'
       - '.github/workflows/release-build.yml'
@@ -69,3 +77,54 @@ jobs:
 
       - name: Package the archive and test all extracted binaries
         run: python scripts/release.py package --target ${{ matrix.target }} --binaries target/${{ matrix.target }}/dist --output release-artifacts
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: endsWith(matrix.target, '-linux-gnu')
+        with:
+          name: check-${{ matrix.target }}
+          path: release-artifacts/public/*
+          if-no-files-found: error
+          retention-days: 3
+
+  packages:
+    name: Start the packages (${{ matrix.target }})
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: check-${{ matrix.target }}
+      - name: Container image, Compose file and Debian package
+        run: sudo scripts/smoke-packages.sh "ergo-${{ matrix.target }}.tar.gz"
+      - name: Reverse proxy example
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends nginx-light
+          mkdir extracted && tar -xzf "ergo-${{ matrix.target }}.tar.gz" -C extracted
+          sudo python3 scripts/test-reverse-proxy.py --node "$PWD/extracted/ergo-node"
+      - name: Prometheus rules
+        run: >
+          docker run --rm --network none -v "$PWD/deploy/prometheus:/rules:ro" --entrypoint promtool
+          prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c
+          test rules /rules/ergo-node-rules.test.yml
+
+  source-image:
+    name: Build the image from source
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build -t ergo-node:source .
