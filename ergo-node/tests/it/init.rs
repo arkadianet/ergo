@@ -154,6 +154,41 @@ fn every_allowed_preset_sync_network_writes_loader_accepted_config() {
     }
 }
 
+/// Start a node from the generated config while its API port is taken: it must
+/// stop with exit code 1, say why on a redirected stderr without color codes,
+/// and have opened the rotating file log.
+#[test]
+fn generated_config_logs_to_file_and_a_taken_api_port_stops_startup() {
+    let root = tempfile::tempdir().unwrap();
+    let blocker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken = blocker.local_addr().unwrap();
+    let mut init = command(root.path(), "wallet", "genesis", "testnet");
+    init.arg("--api-bind").arg(taken.to_string());
+    success(&init.output().unwrap());
+
+    let data = root.path().join("data");
+    let out = Command::new(env!("CARGO_BIN_EXE_ergo-node"))
+        .arg("--config")
+        .arg(data.join("ergo-node.toml"))
+        .current_dir(root.path())
+        .env_remove("RUST_LOG")
+        .env_remove("NO_COLOR")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let text = combined(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains(&format!("cannot listen on {taken} ([api] bind)")),
+        "{text}"
+    );
+    assert!(text.contains("node starting"), "{text}");
+    assert!(!text.contains('\u{1b}'), "color codes in {text:?}");
+    assert!(!data.join("state.redb").exists());
+    let logs = fs::read_dir(data.join("logs")).unwrap().count();
+    assert_eq!(logs, 1);
+}
+
 #[test]
 fn disallowed_fast_presets_and_missing_consent_are_refused() {
     for preset in ["mining-full", "explorer", "archival"] {

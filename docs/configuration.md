@@ -37,7 +37,8 @@ reward address (when supplied), and next steps. No mode prints the secret.
 | `explorer` | on | off | off | genesis |
 | `archival` | off | off | off | genesis |
 
-All presets enable the mempool and write `[node] state_type = "utxo"`,
+All presets enable the mempool and the daily rotating log in `<data_dir>/logs`
+(`[logging.file]`, 14 files kept), and write `[node] state_type = "utxo"`,
 `verify_transactions = true`, and `blocks_to_keep = -1`. Fast sync writes
 `[node.utxo] utxo_bootstrap = true`, `[node.nipopow] nipopow_bootstrap = true`
 and `p2p_nipopows = 2`. It avoids historical replay, with download time depending
@@ -833,7 +834,7 @@ never opens wallet secrets; its former wallet routes return `410` with
 |---|---|---|---|
 | `default_level` | string | `"info"` | Tracing filter used when the `RUST_LOG` environment variable is unset. Validated as a filter expression; an invalid value is rejected. `RUST_LOG` takes precedence at runtime. |
 | `format` | string | `"text"` | Log output format: `"text"` (line-oriented) or `"json"` (one object per line). An unknown value is rejected. |
-| `file` | table | none | Presence of a `[logging.file]` table enables rolling-file output. Absent = stderr only. |
+| `file` | table | none | Presence of a `[logging.file]` table enables rolling-file output; `ergo-node init` writes one. Absent = stderr only. |
 
 ### `[logging.file]`
 
