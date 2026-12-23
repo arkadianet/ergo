@@ -3,7 +3,11 @@
 // nodes / textContent only (never innerHTML of caller/server data).
 //
 // columns: [{ key, label, width?, align?, render?(row)->Node|string, sort?(row)->any }]
-// opts: { rowKey(row)->string, renderDetail?(row)->Node, initialSort?:{key,dir} }
+// opts: { rowKey(row)->string, renderDetail?(row)->Node, initialSort?:{key,dir},
+//         pageSize?: rows shown before a "Show more" button }
+// A column with `primary: true` stays on a collapsed phone card; the others
+// appear when the row is opened. Without any primary column all are shown,
+// except those with `wideOnly: true`, whose content the card has elsewhere.
 let tableSeq = 0; // per-instance drawer-id namespace (see aria-controls below)
 
 export function makeTable(container, columns, opts = {}) {
@@ -13,9 +17,12 @@ export function makeTable(container, columns, opts = {}) {
   let sort = opts.initialSort || { key: columns[0].key, dir: -1 };
   let expanded = null;
   let pendingDraw = false;
+  const pageSize = opts.pageSize || Infinity;
+  let limit = pageSize;
+  const compact = !!opts.renderDetail && columns.some((c) => c.primary);
 
   const table = document.createElement('div');
-  table.className = 'dtable';
+  table.className = compact ? 'dtable dtable--compact' : 'dtable';
   table.setAttribute('role', 'table');
   table.setAttribute('aria-label', opts.label || 'Results');
   const mobileSort = document.createElement('div');
@@ -34,10 +41,29 @@ export function makeTable(container, columns, opts = {}) {
   const sortDirection = document.createElement('button');
   sortDirection.type = 'button';
   sortDirection.className = 'btn btn--ghost';
+  sortDirection.textContent = sort.dir < 0 ? 'Descending ↓' : 'Ascending ↑';
+  sortSelect.value = sort.key;
   mobileSort.append(sortLabel, sortDirection);
   sortSelect.onchange = () => { sort.key = sortSelect.value; draw(); };
   sortDirection.onclick = () => { sort.dir *= -1; draw(); };
-  container.replaceChildren(mobileSort, table);
+  const pager = document.createElement('div');
+  pager.className = 'dtable__pager';
+  pager.hidden = true;
+  const pagerNote = document.createElement('span');
+  pagerNote.setAttribute('role', 'status');
+  const pagerButton = (text, next) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'btn btn--ghost';
+    b.textContent = text;
+    b.onclick = () => { limit = next(); draw(); };
+    return b;
+  };
+  const showMore = pagerButton('Show more', () => limit + pageSize);
+  const showAll = pagerButton('Show all', () => Infinity);
+  const showLess = pagerButton('Show fewer', () => pageSize);
+  pager.append(pagerNote, showMore, showAll, showLess);
+  container.replaceChildren(mobileSort, table, pager);
   table.addEventListener('focusout', () => {
     setTimeout(() => {
       if (pendingDraw && !table.contains(document.activeElement)) draw();
@@ -46,7 +72,7 @@ export function makeTable(container, columns, opts = {}) {
 
   function cell(c, row) {
     const d = document.createElement('span');
-    d.className = 'dtable__c' + (c.align === 'right' ? ' dtable__c--r' : '');
+    d.className = 'dtable__c' + (c.align === 'right' ? ' dtable__c--r' : '') + (compact && !c.primary ? ' dtable__c--extra' : '') + (c.wideOnly ? ' dtable__c--wide' : '');
     d.setAttribute('role', 'cell');
     d.style.flex = c.width ? `0 1 ${c.width}px` : '1 1 140px';
     d.dataset.label = c.label; // mobile card label
@@ -105,7 +131,13 @@ export function makeTable(container, columns, opts = {}) {
     sortSelect.value = sort.key;
     sortDirection.textContent = sort.dir < 0 ? 'Descending ↓' : 'Ascending ↑';
     table.replaceChildren(header());
-    const nextRows = sortedRows();
+    const allRows = sortedRows();
+    const nextRows = allRows.slice(0, limit);
+    pager.hidden = allRows.length <= pageSize;
+    pagerNote.textContent = `Showing ${nextRows.length} of ${allRows.length}`;
+    showMore.hidden = showAll.hidden = nextRows.length >= allRows.length;
+    showMore.textContent = `Show ${Math.min(pageSize, allRows.length - nextRows.length)} more`;
+    showLess.hidden = limit <= pageSize;
     if (!nextRows.length) {
       const empty = document.createElement('div');
       empty.className = 'dtable__empty';

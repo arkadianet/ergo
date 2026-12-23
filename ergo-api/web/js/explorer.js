@@ -21,7 +21,7 @@
 import { api, lookupJson as getJson } from './api-client.js';
 import { loadTransaction } from './transaction-source.js';
 import { makeTable, copyBtn } from './table.js';
-import { erg, num, bytes, dur, truncMiddle, blockTime } from './format.js';
+import { erg, num, bytes, truncMiddle, blockTime, agoText } from './format.js';
 import { minerNode, pkToAddress, fetchOwnPk, poolLabel } from './miners.js';
 import { fetchTokenMeta, tokenName, tokenAmt, decimalize, amt, saneDecimals } from './token-meta.js';
 
@@ -102,7 +102,7 @@ function tsNode(unixMs) {
   const w = el('span');
   w.append(
     el('span', null, new Date(unixMs).toISOString().replace('T', ' ').replace(/\.\d+Z$/, ' UTC')),
-    el('span', 'muted', ` · ${dur(Math.max(0, Math.floor((Date.now() - unixMs) / 1000)))} ago`),
+    el('span', 'muted', ` · ${agoText(unixMs)}`),
   );
   return w;
 }
@@ -462,13 +462,13 @@ async function renderHome(mySeq) {
       {
         key: 'miner',
         label: 'Miner',
-        width: 130,
+        width: 190,
         render: (b) => minerNode(b.miner_address, b.miner_pk),
         sort: (b) => poolLabel(b.miner_address) || b.miner_address || '',
       },
-      { key: 'id', label: 'Block ID', render: (b) => hashNode(b.header_id, `block/${b.header_id}`), sort: (b) => b.header_id },
+      { key: 'id', label: 'Block ID', wideOnly: true, render: (b) => hashNode(b.header_id, `block/${b.header_id}`), sort: (b) => b.header_id },
     ],
-    { rowKey: (b) => b.header_id, initialSort: { key: 'height', dir: -1 } },
+    { rowKey: (b) => b.header_id, initialSort: { key: 'height', dir: -1 }, pageSize: 16, label: 'Recent blocks' },
   );
   homeTable.update(Array.isArray(recent) ? recent : []);
   body.append(p);
@@ -818,7 +818,7 @@ async function renderAddress(addr, mySeq) {
         [
           { key: 'id', label: 'TX ID', render: (t) => hashNode(t.id, `tx/${t.id}`), sort: (t) => t.id },
           { key: 'height', label: 'Height', width: 90, align: 'right', render: (t) => num(t.inclusionHeight), sort: (t) => t.inclusionHeight },
-          { key: 'time', label: 'Age', width: 90, align: 'right', render: (t) => dur(Math.max(0, Math.floor((Date.now() - t.timestamp) / 1000))), sort: (t) => -t.timestamp },
+          { key: 'time', label: 'Age', width: 90, align: 'right', render: (t) => blockTime(t.timestamp), sort: (t) => -t.timestamp },
           { key: 'size', label: 'Size', width: 80, align: 'right', render: (t) => bytes(t.size), sort: (t) => t.size },
         ],
         { rowKey: (t) => t.id, initialSort: { key: 'height', dir: -1 } },

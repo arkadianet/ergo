@@ -242,7 +242,7 @@ function buildRows(params, configured) {
       button.type = 'button';
       button.className = 'btn btn--ghost';
       button.textContent = label;
-      button.setAttribute('aria-label', direction === 0 ? `Clear ${displayName(r.name)} desired value` : `${direction > 0 ? 'Increase' : 'Decrease'} ${displayName(r.name)} by one step from current`);
+      button.setAttribute('aria-label', direction === 0 ? `${label}: clear the ${displayName(r.name)} desired value` : `${label}: ${direction > 0 ? 'increase' : 'decrease'} ${displayName(r.name)} from its current value`);
       if (direction) button.dataset.voteStep = String(direction);
       button.addEventListener('click', () => {
         const p = latestVotes?.votableParameters?.find(p => p.id === r.id);

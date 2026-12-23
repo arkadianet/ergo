@@ -11,7 +11,7 @@ let root = null;
 let table = null;
 let ourHeight = null;
 // Traffic counters and lookup completions need sampling even without peer churn.
-const HTTP_FALLBACK_MS = 5_000;
+const HTTP_FALLBACK_MS = 10_000;
 let lastFullAt = 0;
 let refreshTimer = null;
 let refreshing = false;
@@ -96,7 +96,8 @@ const peersWs = createChannelSub({
   onEvent(frame) {
     if (frame.type !== 'event' || frame.channel !== 'peers') return;
     if (frame.event !== 'peer_connected' && frame.event !== 'peer_disconnected') return;
-    scheduleRefresh(200);
+    // The list is about 90 KB, so a burst of connects shares one read.
+    scheduleRefresh(Math.max(200, 5_000 - (Date.now() - lastFullAt)));
   },
 });
 
@@ -120,20 +121,29 @@ function stateNode(p) {
   w.append(dot, document.createTextNode(p.state || '—'));
   return w;
 }
+// Peers report a new block a little after we apply it, so a block or two of
+// lag is normal. Only a real gap is worth a colour.
+const BEHIND_BLOCKS = 5;
+function heightGroup(p, ours) {
+  if (p.peer_height == null) return 'unknown';
+  return ours != null && ours - p.peer_height >= BEHIND_BLOCKS ? 'behind' : 'near';
+}
 function heightNode(p) {
   if (p.peer_height == null) return span('—', 'var(--tx3)');
-  if (ourHeight != null && p.peer_height < ourHeight) {
-    return span(`${num(p.peer_height)} · −${num(ourHeight - p.peer_height)}`, 'var(--yellow)');
-  }
-  return span(num(p.peer_height), 'var(--green)');
+  const group = heightGroup(p, ourHeight);
+  const node = document.createElement('span');
+  node.className = 'peer-stack';
+  node.append(span(num(p.peer_height)));
+  if (group === 'behind') node.append(span(`${num(ourHeight - p.peer_height)} behind`, 'var(--yellow)'));
+  return node;
 }
 
 const COLS = [
-  { key: 'addr', label: 'Address', width: 160, render: (r) => stacked(r.addr, r.network?.hostname), sort: (r) => r.addr },
-  { key: 'network', label: 'Network', width: 130, render: (r) => stacked(r.network?.country || r.network?.country_code, r.network?.organization || (r.network?.asn ? `AS${r.network.asn}` : null)), sort: (r) => r.network?.country || '' },
+  { key: 'addr', label: 'Address', width: 170, primary: true, render: (r) => stacked(r.addr, r.network?.hostname), sort: (r) => r.addr },
+  { key: 'network', label: 'Network', width: 130, primary: true, render: (r) => stacked(r.network?.country || r.network?.country_code, r.network?.organization || (r.network?.asn ? `AS${r.network.asn}` : null)), sort: (r) => r.network?.country || '' },
   { key: 'dir', label: 'Direction', width: 64, render: dirNode, sort: (r) => r.direction },
   { key: 'state', label: 'State', width: 78, render: stateNode, sort: (r) => r.state },
-  { key: 'height', label: 'Height', width: 84, align: 'right', render: heightNode, sort: (r) => r.peer_height ?? -1 },
+  { key: 'height', label: 'Height', width: 92, primary: true, align: 'right', render: heightNode, sort: (r) => r.peer_height ?? -1 },
   { key: 'in', label: 'Received', width: 80, align: 'right', render: (r) => stacked(bytes(r.bytes_in), rateText(r.rate_in)), sort: (r) => r.bytes_in ?? -1 },
   { key: 'out', label: 'Sent', width: 80, align: 'right', render: (r) => stacked(bytes(r.bytes_out), rateText(r.rate_out)), sort: (r) => r.bytes_out ?? -1 },
   { key: 'score', label: 'Penalty', width: 56, align: 'right', render: (r) => num(r.details?.effective_score ?? r.score), sort: (r) => r.details?.effective_score ?? r.score },
@@ -251,7 +261,7 @@ export function mount(el) {
     </div>
     <div class="banner banner--warn" data-error role="status" hidden></div>
     <p class="peer-note" data-lookup-note hidden></p>
-    <p class="peer-note" data-db-attribution hidden><a href="https://db-ip.com" target="_blank" rel="noopener noreferrer">IP Geolocation by DB-IP</a> · <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer">CC BY 4.0</a> · Locations are approximate.</p>
+    <p class="peer-note" data-db-attribution hidden><a class="ex-link" href="https://db-ip.com" target="_blank" rel="noopener noreferrer">IP Geolocation by DB-IP</a> · <a class="ex-link" href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer">CC BY 4.0</a> · Locations are approximate.</p>
     <div class="comp" data-comp></div>
     <div class="filter-bar">
       <label class="filter-bar__search">Find a peer<input class="input" type="search" data-search placeholder="Address, hostname, country, network, client or node name" autocomplete="off"></label>
@@ -264,6 +274,7 @@ export function mount(el) {
     rowKey: (r) => r.addr,
     renderDetail,
     initialSort: { key: 'conn', dir: -1 },
+    pageSize: 15,
     label: 'Network peers',
     emptyMessage: () => lastPeers.length ? 'No peers match these filters. Try another address or connection direction.' : 'No peer connections yet. The node will keep looking for peers.',
   });
@@ -312,81 +323,70 @@ function compCell(title, body) {
   return c;
 }
 
+function topList(peers, name, limit = 3) {
+  const counts = new Map();
+  for (const p of peers) { const key = name(p) || 'Unknown'; counts.set(key, (counts.get(key) || 0) + 1); }
+  const body = document.createElement('div');
+  body.className = 'comp__agents';
+  const ranked = [...counts].sort((a, b) => b[1] - a[1]);
+  const shown = ranked.slice(0, limit);
+  const rest = ranked.slice(limit).reduce((sum, [, n]) => sum + n, 0);
+  if (rest) shown.push([`Other (${ranked.length - limit})`, rest]);
+  for (const [label, count] of shown) {
+    const row = document.createElement('div');
+    row.className = 'comp__row';
+    row.append(span(label), span(num(count)), bar([{ frac: count / (peers.length || 1), color: 'var(--cyan)' }]));
+    body.append(row);
+  }
+  return body;
+}
+
+function splitCell(value, segments, legend) {
+  const body = document.createElement('div');
+  const head = document.createElement('div');
+  head.className = 'comp__value';
+  head.textContent = value;
+  const note = document.createElement('div');
+  note.className = 'comp__legend';
+  for (const [label, color] of legend) {
+    const item = span('');
+    const dot = span('', color);
+    dot.className = 'comp__dot';
+    item.append(dot, label);
+    note.append(item);
+  }
+  body.append(head, bar(segments), note);
+  return body;
+}
+
 function renderComp(peers) {
   const host = root.querySelector('[data-comp]');
-  host.replaceChildren();
   const total = peers.length || 1;
-  const out = peers.filter((p) => p.direction === 'outbound').length;
-  const inn = peers.filter((p) => p.direction === 'inbound').length;
-  const conn = peers.filter((p) => p.state === 'connected' || p.state === 'active').length;
-  const hs = peers.filter((p) => p.state === 'handshaking').length;
-  const other = peers.length - conn - hs;
-
-  // direction
-  const dirBody = document.createElement('div');
-  const outValue = document.createElement('div');
-  outValue.className = 'comp__value';
-  outValue.textContent = num(out);
-  dirBody.append(outValue);
-  dirBody.append(
-    bar([
-      { frac: out / total, color: 'var(--blue)' },
-      { frac: inn / total, color: 'var(--purple)' },
-    ]),
+  const count = (test) => peers.filter(test).length;
+  const out = count((p) => p.direction === 'outbound');
+  const handshaking = count((p) => p.state === 'handshaking');
+  const near = count((p) => heightGroup(p, ourHeight) === 'near');
+  const behind = count((p) => heightGroup(p, ourHeight) === 'behind');
+  const unknown = peers.length - near - behind;
+  host.replaceChildren(
+    compCell('Connections', splitCell(num(peers.length), [
+      { frac: out / total, color: 'var(--blue)' }, { frac: (peers.length - out) / total, color: 'var(--purple)' },
+    ], [[`${out} outbound`, 'var(--blue)'], [`${peers.length - out} inbound`, 'var(--purple)'], ...(handshaking ? [[`${handshaking} handshaking`, 'var(--yellow)']] : [])])),
+    compCell('Peers at our height or above', splitCell(num(near), [
+      { frac: near / total, color: 'var(--green)' }, { frac: behind / total, color: 'var(--yellow)' }, { frac: unknown / total, color: 'var(--tx4)' },
+    ], [[`${near} within ${BEHIND_BLOCKS - 1} blocks`, 'var(--green)'], [`${behind} behind`, 'var(--yellow)'], ...(unknown ? [[`${unknown} not reported`, 'var(--tx4)']] : [])])),
+    compCell('Clients', topList(peers, (p) => (p.agent || '').split('/').slice(0, 2).join('/'))),
+    compCell('Countries', topList(peers, (p) => p.network?.country || p.network?.country_code)),
   );
-  const dl = document.createElement('div');
-  dl.className = 'comp__legend';
-  dl.textContent = `out ${out} · in ${inn}`;
-  dirBody.append(dl);
-
-  // state
-  const stBody = document.createElement('div');
-  const activeValue = document.createElement('div');
-  activeValue.className = 'comp__value';
-  activeValue.textContent = num(conn);
-  stBody.append(activeValue);
-  stBody.append(
-    bar([
-      { frac: conn / total, color: 'var(--green)' },
-      { frac: hs / total, color: 'var(--yellow)' },
-      { frac: other / total, color: 'var(--tx3)' },
-    ]),
-  );
-  const sl = document.createElement('div');
-  sl.className = 'comp__legend';
-  sl.textContent = `connected ${conn} · handshaking ${hs}${other ? ` · other ${other}` : ''}`;
-  stBody.append(sl);
-
-  // agents
-  const counts = Object.create(null);
-  for (const p of peers) {
-    const a = (p.agent || 'unknown').split('/').slice(0, 2).join('/');
-    counts[a] = (counts[a] || 0) + 1;
-  }
-  const agBody = document.createElement('div');
-  agBody.className = 'comp__agents';
-  Object.entries(counts)
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 3)
-    .forEach(([a, n]) => {
-      const r = document.createElement('div');
-      r.className = 'ov-kv';
-      const l = document.createElement('span');
-      l.textContent = a;
-      const v = document.createElement('span');
-      v.textContent = String(n);
-      r.append(l, v);
-      agBody.append(r);
-    });
-
-  host.append(compCell('Outbound connections', dirBody), compCell('Active connections', stBody), compCell('Connected clients', agBody));
 }
 
 function scheduleRefresh(delayMs) {
   if (refreshTimer) clearTimeout(refreshTimer);
   refreshTimer = setTimeout(() => {
     refreshTimer = null;
-    fullRefresh();
+    // A hidden tab reads nothing; the next visible tick catches up.
+    if (document.visibilityState === 'hidden') lastFullAt = 0;
+    else fullRefresh();
   }, delayMs);
 }
 

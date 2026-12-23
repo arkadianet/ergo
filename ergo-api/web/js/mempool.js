@@ -77,15 +77,15 @@ function srcNode(t) {
 }
 
 const COLS = [
-  { key: 'tx_id', label: 'TX ID', render: txidNode, sort: (r) => r.tx_id },
+  { key: 'tx_id', label: 'Transaction', primary: true, render: txidNode, sort: (r) => r.tx_id },
   // v1 amounts are base-10 strings (§1.1) — erg() takes the string exactly
   // (BigInt); sorting/stats coerce with Number().
-  { key: 'fee', label: 'Fee ERG', width: 78, align: 'right', render: (r) => erg(r.fee), sort: (r) => Number(r.fee) },
-  { key: 'feeb', label: 'Fee/B', width: 54, align: 'right', render: (r) => num(Number(r.fee_per_byte)), sort: (r) => Number(r.fee_per_byte) },
-  { key: 'size', label: 'Size', width: 50, align: 'right', render: (r) => num(r.size_bytes), sort: (r) => r.size_bytes },
+  { key: 'fee', label: 'Fee, ERG', width: 84, primary: true, align: 'right', render: (r) => erg(r.fee), sort: (r) => Number(r.fee) },
+  { key: 'feeb', label: 'Fee per byte', width: 76, primary: true, align: 'right', render: (r) => num(Number(r.fee_per_byte)), sort: (r) => Number(r.fee_per_byte) },
+  { key: 'size', label: 'Size', width: 70, align: 'right', render: (r) => bytes(r.size_bytes), sort: (r) => r.size_bytes },
   { key: 'io', label: 'In/Out', width: 54, align: 'right', render: (r) => `${r.input_count}/${r.output_count}`, sort: (r) => r.input_count },
   { key: 'src', label: 'Source', width: 116, render: srcNode, sort: srcText },
-  { key: 'age', label: 'Age', width: 46, align: 'right', render: (r) => ageMs(r.first_seen_age_ms), sort: (r) => r.first_seen_age_ms },
+  { key: 'age', label: 'Age', width: 54, align: 'right', render: (r) => ageMs(r.first_seen_age_ms), sort: (r) => r.first_seen_age_ms },
 ];
 
 function ioRow(boxLike, withTokens) {
@@ -208,6 +208,7 @@ export function mount(el) {
     rowKey: (r) => r.tx_id,
     renderDetail,
     initialSort: { key: 'feeb', dir: -1 },
+    pageSize: 25,
     label: 'Pending transactions',
     emptyMessage: 'No transactions match this search. Clear the search to see all pending transactions.',
   });
@@ -244,7 +245,9 @@ function scheduleRefresh(delayMs) {
   if (refreshTimer) clearTimeout(refreshTimer);
   refreshTimer = setTimeout(() => {
     refreshTimer = null;
-    fullRefresh();
+    // A hidden tab reads nothing; the next visible tick catches up.
+    if (document.visibilityState === 'hidden') lastFullAt = 0;
+    else fullRefresh();
   }, delayMs);
 }
 
