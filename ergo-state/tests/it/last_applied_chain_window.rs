@@ -133,3 +133,41 @@ fn window_errors_when_tip_below_10() {
         other => panic!("expected EarlyIBD, got {other:?}"),
     }
 }
+
+#[test]
+fn window_is_available_right_after_a_snapshot_install() {
+    // Only the snapshot height gets an applied-chain index row at install;
+    // the nine headers below it are reached through parent ids.
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = StateStore::open(&dir.path().join("state.redb")).unwrap();
+    let mut parent = [0u8; 32];
+    for h in 1..=12u32 {
+        let (bytes, id) =
+            serialize_header(&synthetic_header(h, Digest32::from_bytes(parent).into())).unwrap();
+        let id = *id.as_bytes();
+        let meta = ergo_state::chain::HeaderMeta {
+            parent_id: parent,
+            height: h,
+            cumulative_score: vec![h as u8],
+            pow_validity: 1,
+            timestamp: 1_000_000 + u64::from(h),
+        };
+        store
+            .store_validated_header(&id, &bytes, &meta, Some((h, vec![h as u8])))
+            .unwrap();
+        parent = id;
+    }
+    let (tree, root) = ergo_state::test_helpers::reconstructed_snapshot_fixture(3, 12);
+    store
+        .install_snapshot_state(tree, 12, parent, &root)
+        .unwrap();
+
+    let expected: Vec<u32> = (3..=12).rev().collect();
+    let heights = |window: [Header; 10]| window.map(|h| h.height).to_vec();
+    assert_eq!(
+        heights(store.last_applied_chain_window_10().unwrap()),
+        expected
+    );
+    let snapshot = store.committed_snapshot().unwrap().unwrap();
+    assert_eq!(heights(snapshot.last_headers_window().unwrap()), expected);
+}

@@ -3154,9 +3154,10 @@ impl StateStore {
     }
 
     /// Last 10 applied headers, tip-first (index 0 = best-full-block tip,
-    /// index 9 = tip - 9). Reads `CHAIN_INDEX` (the applied chain) and
-    /// `HEADERS`. Used by the mining candidate generator to construct
-    /// `CONTEXT.headers` for script validation.
+    /// index 9 = tip - 9). Follows parent ids through `HEADERS`, so it also
+    /// works right after a UTXO snapshot install. Used by the mining
+    /// candidate generator to construct `CONTEXT.headers` for script
+    /// validation.
     ///
     /// Returns an error if fewer than 10 applied entries exist (only
     /// possible during early IBD). Mining is gated on synced(tip) so this
@@ -3173,50 +3174,11 @@ impl StateStore {
             });
         }
         let read_txn = self.db.begin_read()?;
-        let chain_table = read_txn.open_table(CHAIN_INDEX)?;
-        let headers_table = read_txn.open_table(HEADERS)?;
-
-        // Newest first.
-        let mut headers: Vec<ergo_ser::header::Header> = Vec::with_capacity(10);
-        for h in (tip_h - 9..=tip_h).rev() {
-            let id_guard = chain_table
-                .get(h as u64)?
-                .ok_or(StateError::AppliedChainGap { at_height: h })?;
-            let id_bytes = id_guard.value();
-            if id_bytes.len() != 32 {
-                return Err(StateError::DbCorruption {
-                    table: "chain_index",
-                    key: hex::encode((h as u64).to_be_bytes()),
-                    reason: format!("row has len {} (expected 32)", id_bytes.len()),
-                });
-            }
-            let hdr_guard =
-                headers_table
-                    .get(id_bytes)?
-                    .ok_or_else(|| StateError::DbCorruption {
-                        table: "headers",
-                        key: hex::encode(id_bytes),
-                        reason: format!("applied-chain header missing at h={h}"),
-                    })?;
-            let mut r = ergo_primitives::reader::VlqReader::new(hdr_guard.value());
-            // The id came from CHAIN_INDEX and HEADERS confirmed the
-            // row exists; a decode failure on that row is cross-table
-            // corruption rather than a codec-edge error.
-            let header =
-                ergo_ser::header::read_header(&mut r).map_err(|e| StateError::DbCorruption {
-                    table: "headers",
-                    key: hex::encode(id_bytes),
-                    reason: format!("last_applied_chain_window_10: header decode at h={h}: {e}"),
-                })?;
-            headers.push(header);
-        }
-        let arr: [ergo_ser::header::Header; 10] =
-            headers
-                .try_into()
-                .map_err(|_| StateError::InternalInvariant {
-                    what: "last_applied_chain_window_10: built window with size != 10",
-                })?;
-        Ok(arr)
+        snapshot::applied_header_window_10(
+            &read_txn.open_table(HEADERS)?,
+            self.chain_state.best_full_block_id,
+            tip_h,
+        )
     }
 
     /// If the hci_version sentinel is absent, rebuild HEADER_CHAIN_INDEX via
