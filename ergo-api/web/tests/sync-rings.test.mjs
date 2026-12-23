@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { syncLayers, networkHeight, syncPhase, ProgressMeter, timeLeft, percentText } from '../js/sync-rings.js';
+import { syncLayers, networkHeight, syncPhase, ProgressMeter, timeLeft, percentText, stallState } from '../js/sync-rings.js';
+import { nodeGuidance } from '../js/node-guidance.js';
 
 const ready = { reachable: true, status: { sync_state: 'at_tip', best_full_block_height: 100, best_header_height: 100 }, sync: { headers_chain_synced: true }, indexerHealth: { status: 'caughtUp' }, indexer: { status: 'caughtUp', indexedHeight: 100, fullHeight: 100 } };
 
@@ -116,6 +117,51 @@ test('a rate needs ten seconds and never spans a restart, a phase change or a ga
     assert.equal(copy.samples.length, 1);
     assert.equal(copy.rate(at), null);
   }
+});
+
+const stalledBoot = (phase) => ({ sync_state: 'stalled', best_header_height: 1_932_288, best_full_block_height: 0, bootstrap: { phase, popow_phase: 'applied', chunks_received: 700, chunks_total: 16384 } });
+
+test('a stall label is no alarm while the running step reports nothing to count', () => {
+  for (const name of ['discovery', 'manifest_requested', 'manifest_verified', 'reconstructing', 'installing']) {
+    const status = stalledBoot(name);
+    const stall = stallState({ phase: syncPhase({ status }), status, meter: new ProgressMeter() }, 600_000);
+    assert.equal(stall, 'uncounted');
+    assert.equal(nodeGuidance({ reachable: true, status: { ...status, peer_count: 4 }, stall }).tone, 'neutral');
+  }
+});
+
+test('a stop is reported only after this page has watched it', () => {
+  const status = stalledBoot('downloading_chunks');
+  const phase = syncPhase({ status });
+  const meter = new ProgressMeter();
+  const at = (now, value, s = status) => { meter.record(phase.id, value, now); return stallState({ phase, status: s, meter }, now); };
+  assert.equal(stallState({ phase, status, meter }, 0), 'checking');
+  assert.equal(at(0, 700), 'checking');
+  assert.equal(at(5_000, 700), 'checking');
+  assert.equal(at(10_000, 740), 'moving');
+  for (let now = 20_000; now <= 70_000; now += 10_000) assert.equal(at(now, 740), 'moving');
+  assert.equal(at(80_000, 740), 'stopped');
+  assert.equal(at(90_000, 741), 'moving');
+  // A hidden tab saw nothing in between, so it starts over.
+  assert.equal(stallState({ phase, status, meter }, 400_000), 'checking');
+  assert.equal(at(400_000, 741), 'checking');
+});
+
+test('headers that stop far below the network are reported without the label', () => {
+  const input = syncing({ status: { sync_state: 'syncing', best_header_height: 1_932_288, best_full_block_height: 1_932_287 } });
+  const run = (phase) => {
+    const meter = new ProgressMeter();
+    let last;
+    for (let now = 0; now <= 180_000; now += 10_000) {
+      if (now === 180_000) assert.equal(last, 'checking');
+      meter.record(phase.id, phase.value, now);
+      last = stallState({ phase, status: input.status, meter }, now);
+    }
+    return last;
+  };
+  assert.equal(run(syncPhase(input)), 'stopped');
+  // A few blocks short of the tip, three quiet minutes are ordinary.
+  assert.equal(run(syncPhase({ status: { sync_state: 'syncing', best_header_height: 1000, best_full_block_height: 995 }, sync: { headers_chain_synced: true } })), 'checking');
 });
 
 test('time left is coarse and absent when nothing moves', () => {

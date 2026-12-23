@@ -2,6 +2,7 @@ import { api } from './api-client.js';
 import { getApiKey, subscribe, promptAuthorize, CONFIGURE_API_KEY } from './auth.js';
 import { ActivityBuffer, currentIssues, groupRecords, filterRecords, exportEvidence } from './activity-model.js';
 import { blockRejectionState } from './node-guidance.js';
+import { syncPhase, syncMeter, stallState } from './sync-rings.js';
 import { readIndexerCapability, indexStatusCopy } from './capabilities.js';
 
 const buffer = new ActivityBuffer();
@@ -10,6 +11,8 @@ let root, active = false, inFlight = false, generation = 0, key = '', status = n
 let indexDisabled = false;
 let statusAt = 0, indexAt = 0, reachable = false, indexReachable = false, logAt = 0, error = '', authError = false;
 let paused = false, frozen = [], frozenMeta = null, frozenAt = 0, pending = 0, page = 0;
+// What the sync step depends on besides the status. Read only away from the tip.
+let syncContext = {}, syncContextAt = 0;
 const filters = { query: '', level: 'highlights', subsystem: '', minutes: '', routine: false };
 const $ = (selector) => root?.querySelector(selector);
 const text = (selector, value) => { const el = $(selector); if (el && el.textContent !== value) el.textContent = value; };
@@ -91,8 +94,31 @@ export function onShow() { active = true; renderCurrent(); renderHistory(); }
 export function onHide() { active = false; generation++; scrub(); renderHistory(); }
 export function onFast(data) {
   reachable = !!data.reachable;
-  if (data.status) { status = data.status; statusAt = Date.now(); }
+  if (data.info) syncContext.info = data.info;
+  if (data.status) {
+    status = data.status; statusAt = Date.now();
+    const phase = currentPhase();
+    if (phase) syncMeter.record(phase.id, phase.value);
+  }
   renderCurrent();
+}
+
+function currentPhase() {
+  // Without these reads the header step cannot be told from the block step.
+  if (!status || (!syncContext.sync && !status.bootstrap)) return null;
+  return syncPhase({ ...syncContext, status });
+}
+// The same decision the Overview makes. Until the context is read, a stall label
+// is unconfirmed rather than an alarm.
+function currentStall() {
+  const phase = currentPhase();
+  return phase ? stallState({ phase, status }) : 'checking';
+}
+async function readSyncContext() {
+  if (status?.sync_state === 'at_tip' || Date.now() - syncContextAt < 8000) return;
+  syncContextAt = Date.now();
+  const [sync, position, tip] = await Promise.all([api.sync(), api.chainPosition(), api.tip()]);
+  syncContext = { ...syncContext, sync: sync ?? syncContext.sync, position: position ?? syncContext.position, tip: tip ?? syncContext.tip };
 }
 
 export async function onSlow() {
@@ -100,7 +126,7 @@ export async function onSlow() {
   inFlight = true;
   const ticket = generation;
   try {
-    const capability = await readIndexerCapability(api, await api.identity());
+    const [capability] = await Promise.all([api.identity().then((identity) => readIndexerCapability(api, identity)), readSyncContext()]);
     const index = capability.index;
     if (!active || ticket !== generation) return;
     indexDisabled = capability.disabled;
@@ -153,8 +179,9 @@ function renderCurrent() {
   const indexStale = !indexReachable || !indexAt || Date.now() - indexAt > 15000;
   text('[data-health-freshness]', stale ? 'Status unconfirmed · last known conditions' : 'Live status');
   const host = $('[data-current]');
-  const issues = currentIssues(status, indexer);
-  const fingerprint = JSON.stringify([statusAt > 0, stale, indexStale, issues, blockRejectionState(status), status?.last_block_apply_error?.block_id, status?.best_full_block_height]);
+  const stall = currentStall();
+  const issues = currentIssues(status, indexer, stall);
+  const fingerprint = JSON.stringify([statusAt > 0, stale, indexStale, stall, issues, blockRejectionState(status), status?.last_block_apply_error?.block_id, status?.best_full_block_height]);
   if (host.dataset.fingerprint !== fingerprint) {
     const open = new Set([...host.querySelectorAll('details[open]')].map(el => el.dataset.issue));
     host.dataset.fingerprint = fingerprint; host.replaceChildren();
@@ -167,7 +194,7 @@ function renderCurrent() {
         const body = node('div', 'activity-issue-body'); body.append(node('p', '', issue.detail), node('p', 'activity-note', issue.action));
         card.append(summary, body); host.append(card);
       }
-    } else host.append(node('p', 'activity-clear', stale ? 'A fresh node status is needed before current conditions can be assessed.' : 'No active processing, storage or connectivity issue is reported.'));
+    } else host.append(node('p', 'activity-clear', stale ? 'A fresh node status is needed before current conditions can be assessed.' : status?.sync_state === 'stalled' && stall === 'checking' ? 'No block was applied recently. Checking whether sync is still moving.' : 'No active processing, storage or connectivity issue is reported.'));
     if (blockRejectionState(status) === 'historical') {
       const recovered = node('details', 'activity-issue'); recovered.dataset.tone = 'ok';
       recovered.dataset.issue = 'recovered'; recovered.open = open.has('recovered');

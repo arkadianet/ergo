@@ -84,10 +84,12 @@ test('a failed health read cannot inherit readiness from cached indexed height',
   assert.notEqual(guidance.tone, 'ok');
 });
 
-test('progress seen by the page outranks a stall label but not a reported issue', () => {
+test('what the page saw of the running step outranks a stall label but not a reported issue', () => {
   const stalled = { ...ready, status: { sync_state: 'stalled', peer_count: 4 } };
   assert.equal(nodeGuidance(stalled).tone, 'warn');
-  assert.equal(nodeGuidance({ ...stalled, progressing: true }).tone, 'neutral');
-  assert.equal(nodeGuidance({ ...stalled, progressing: true, status: { ...stalled.status, apply_wedged: true } }).tone, 'error');
+  for (const stall of ['moving', 'checking', 'uncounted']) assert.equal(nodeGuidance({ ...stalled, stall }).tone, 'neutral');
+  // Watched long enough, a stop is raised without waiting for the label.
+  assert.equal(nodeGuidance({ ...stalled, stall: 'stopped', status: { ...stalled.status, sync_state: 'syncing' } }).title, 'Investigate the sync stall');
+  assert.equal(nodeGuidance({ ...stalled, stall: 'moving', status: { ...stalled.status, apply_wedged: true } }).tone, 'error');
   assert.equal(nodeGuidance({ ...ready, status: { sync_state: 'syncing', peer_count: 4, bootstrap: { phase: 'halted' } } }).tone, 'error');
 });

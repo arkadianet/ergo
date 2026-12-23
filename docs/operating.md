@@ -595,7 +595,9 @@ up a new wallet or move an earlier release's wallet to the daemon.
 While the node syncs, the Overview names the step it is on (headers, state
 snapshot, blocks or search index) with its progress, speed and time left. The
 target of the header step is the median height that peers report, or an estimate
-from block times when fewer than three report one. A hidden tab makes no
+from block times when fewer than three report one. The page reports a stopped
+sync only after it has itself watched the step without progress: one minute when
+the node's `sync_state` is `stalled`, three minutes otherwise. A hidden tab makes no
 requests, and an untouched one polls less often. Notable endpoints
 the dashboard surfaces and operators can poll directly:
 `GET /api/v1/events` (the bounded node event ring, up to 512 buffered

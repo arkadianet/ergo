@@ -8,7 +8,7 @@ import { fetchOwnPk, ownPkHex } from './miners.js';
 import { createChannelSub } from './ws-client.js';
 import { blockRejectionState, hasActiveNodeIssue, nodeGuidance } from './node-guidance.js';
 import { recentChain, nodeEvents } from './chain-activity.js';
-import { syncLayers, syncPhase, percentText, timeLeft, ProgressMeter } from './sync-rings.js';
+import { syncLayers, syncPhase, percentText, timeLeft, stallState, syncMeter as meter } from './sync-rings.js';
 import { indexView } from './capabilities.js';
 import { miningWork } from './mining-work.js';
 import { miningReward } from './mining-reward.js';
@@ -36,7 +36,6 @@ const state = {
 let root = null;
 let viewMode = localStorage.getItem('ergo.ovview') || 'cockpit';
 let derivedTick = null;
-const meter = new ProgressMeter();
 
 // Which stage is running, from everything read so far. Heights pushed over the
 // WebSocket are newer than the last status response, so they win.
@@ -339,10 +338,11 @@ export function onFast({ status, info, reachable }) {
   noteHttpHeight(s);
   const blkH = displayHeight();
   const phase = currentPhase();
-  if (state.reachable !== false && phase) meter.record(phase.id, phase.value);
-  const progressing = state.reachable !== false && phase?.id !== 'tip' && meter.advancing();
-  const guidance = nodeGuidance({ reachable: state.reachable, status: s, indexer: state._slow?.indexer, indexerHealth: state._slow?.indexerHealth, identity: state.identity, progressing });
-  paintSync(phase, guidance, blkH);
+  // Before /sync has answered once, the header step looks like the block step.
+  if (state.reachable !== false && phase && (state._slow?.sync || s.bootstrap)) meter.record(phase.id, phase.value);
+  const stall = stallState({ phase, status: s });
+  const guidance = nodeGuidance({ reachable: state.reachable, status: s, indexer: state._slow?.indexer, indexerHealth: state._slow?.indexerHealth, identity: state.identity, stall });
+  paintSync(phase, guidance, blkH, stall);
   paintAlerts(guidance);
   paintDerived();
 
@@ -419,7 +419,7 @@ let heroPhase = null; // what paintFacts() measures between status responses
 
 const TROUBLE = new Set(['unreachable', 'alarm', 'attention', 'stalled', 'disconnected']);
 
-function paintSync(phase, guidance, applied) {
+function paintSync(phase, guidance, applied, stall) {
   const s = state.status;
   const hero = root.querySelector('.ov-sync');
   const needsAction = guidance && (guidance.tone === 'warn' || guidance.tone === 'error' || guidance.destination === 'diagnostics');
@@ -430,6 +430,7 @@ function paintSync(phase, guidance, applied) {
     label = phase.id === 'tip' ? 'At chain tip' : phase.id === 'index' ? 'Blocks at chain tip' : phase.id === 'snapshot' || phase.id === 'proof' ? 'Snapshot sync'
       : phase.step ? `Sync step ${phase.step} of ${phase.steps}` : 'Catching up';
   }
+  if (s?.sync_state === 'stalled' && stall === 'checking') label = 'Checking progress';
   if (tone === 'at_tip') {
     const index = indexView({ indexer: state._slow?.indexer, health: state._slow?.indexerHealth, identity: state.identity, applied });
     copy = index.state === 'done' || index.state === 'progress' ? 'Blocks and search index are current.' : `Blocks are current. Search index: ${index.label.toLowerCase()}. ${index.note}`;
@@ -439,9 +440,11 @@ function paintSync(phase, guidance, applied) {
     [tone, label, title, copy] = ['unreachable', 'Connection lost', 'Your node is unreachable', s ? 'These are the last values it sent. Check that the node is running; this page reconnects by itself.' : 'Check that the node is running; this page reconnects by itself.'];
   } else if (needsAction) {
     [tone, label, title, copy] = [guidance.tone === 'error' ? 'alarm' : 'attention', 'Needs attention', guidance.title, guidance.detail];
-    if (s?.sync_state === 'stalled' && phase?.target) {
-      title = `${phase.unit === 'chunks' ? 'Snapshot download' : phase.id === 'headers' ? 'Header sync' : 'Block sync'} has stopped at ${num(phase.value)}`;
-      copy = `The network is at about ${num(phase.network?.height ?? phase.target)}. Check the peer connections, then the node logs for the reason.`;
+    if (stall === 'stopped' && guidance.title === 'Investigate the sync stall' && phase?.target) {
+      title = `No new ${phase.unit} for ${dur(Math.floor((meter.quietMs() ?? 0) / 1000))}`;
+      const at = phase.unit === 'chunks' ? `The snapshot download is at ${num(phase.value)} of ${num(phase.target)} chunks`
+        : `${phase.id === 'headers' ? 'Header' : 'Block'} sync is at ${num(phase.value)} and the network at about ${num(phase.network?.height ?? phase.target)}`;
+      copy = `${at}. Check the peer connections, then Activity & logs for the reason.`;
     }
   }
   const compact = tone === 'at_tip';
@@ -524,6 +527,7 @@ function paintFacts() {
       if (!trouble) facts.push(['Time left', timeLeft(phase.remaining, pace?.perSecond) || (pace ? 'Unknown' : 'Measuring…')]);
       facts.push(['Remaining', `${num(phase.remaining)} ${singular}`]);
     }
+    if (phase.value == null && s?.bootstrap?.started_unix_ms > 0) facts.push(['Snapshot sync running for', dur(Math.max(0, Math.floor((Date.now() - s.bootstrap.started_unix_ms) / 1000)))]);
     if (phase.id === 'snapshot' && phase.boot) {
       if (phase.boot.snapshot_height > 0) facts.push(['Snapshot height', num(phase.boot.snapshot_height)]);
       if (phase.boot.voters > 0) facts.push(['Peers offering it', num(phase.boot.voters)]);
@@ -654,7 +658,8 @@ export async function onSlow() {
   // Lists keep their last answer through a failed read; the page already says
   // when the connection is lost. Index health is never carried over.
   const kept = state._slow || {};
-  state._slow = { sync, indexer, indexerHealth, mempool: mempool ?? kept.mempool, recent: recent ?? kept.recent, host: host ?? kept.host, events: events ?? kept.events };
+  // Without /sync the header step cannot be told from the block step.
+  state._slow = { sync: sync ?? kept.sync, indexer, indexerHealth, mempool: mempool ?? kept.mempool, recent: recent ?? kept.recent, host: host ?? kept.host, events: events ?? kept.events };
   renderBody();
   const rent = { tip: tip?.best_full_block, indexer: indexerHealth, identity: state.identity, reachable: state.reachable };
   const forecast = rentSource.get();

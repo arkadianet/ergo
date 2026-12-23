@@ -28,7 +28,7 @@ export function syncLayers({ status, sync, indexer, indexerHealth, identity, rea
     { id: 'headers', label: 'Headers', position: 'outer', height: headers, percent: headersDone ? 100 : percentOf(headers, headerTarget),
       state: headersDone ? 'done' : sync?.headers_chain_synced === false ? (headerTarget ? 'progress' : 'discovering') : 'unknown' },
     { id: 'blocks', label: 'Blocks', position: 'middle', height, percent: blockPercent,
-      state: blocked ? 'error' : status?.sync_state === 'stalled' || status?.sync_state === 'disconnected' ? 'paused' : status?.sync_state === 'at_tip' && !status?.bootstrap && blockPercent === 100 ? 'done' : blockPercent == null ? 'unknown' : height === 0 ? 'waiting' : 'progress' },
+      state: blocked ? 'error' : (status?.sync_state === 'stalled' && height !== 0) || status?.sync_state === 'disconnected' ? 'paused' : status?.sync_state === 'at_tip' && !status?.bootstrap && blockPercent === 100 ? 'done' : blockPercent == null ? 'unknown' : height === 0 ? 'waiting' : 'progress' },
     { id: 'index', label: 'Search index', position: 'inner', height: indexer?.indexedHeight, percent: index.percent, state: index.state },
   ];
   const names = { done: 'Ready', discovering: 'Discovering', unknown: 'Unavailable', error: 'Needs attention', repair: 'Repair needed', disabled: 'Disabled', paused: 'Paused', stale: 'Last known', waiting: 'Not started' };
@@ -61,12 +61,12 @@ export function networkHeight({ position, tip, info, best }, now = Date.now()) {
 // subject or a long gap starts over, so none of them can fake a rate.
 export class ProgressMeter {
   constructor({ windowMs = 180000, gapMs = 60000, minimumMs = 10000 } = {}) {
-    Object.assign(this, { windowMs, gapMs, minimumMs, key: null, samples: [], advancedAt: null });
+    Object.assign(this, { windowMs, gapMs, minimumMs, key: null, samples: [], advancedAt: null, since: null });
   }
   record(key, value, now = Date.now()) {
     const last = this.samples.at(-1);
     if (key !== this.key || !Number.isFinite(value) || (last && (value < last.value || now - last.time > this.gapMs))) {
-      this.key = key; this.samples = []; this.advancedAt = null;
+      this.key = key; this.samples = []; this.advancedAt = null; this.since = now;
       if (!Number.isFinite(value)) return;
     } else if (last && value > last.value) this.advancedAt = now;
     if (last && this.samples.length && now - last.time < 1000) return;
@@ -79,7 +79,40 @@ export class ProgressMeter {
     const seconds = (last.time - first.time) / 1000;
     return { perSecond: (last.value - first.value) / seconds, seconds: Math.round(seconds) };
   }
+  // How long this page has watched without seeing an advance, or null when its
+  // observation is missing or too old to say.
+  quietMs(now = Date.now()) {
+    const last = this.samples.at(-1);
+    return !last || now - last.time > this.gapMs ? null : now - (this.advancedAt ?? this.since);
+  }
   advancing(now = Date.now()) { return this.advancedAt != null && now - this.advancedAt <= this.gapMs; }
+}
+
+// One meter for every page, so opening another page does not start over.
+export const syncMeter = new ProgressMeter();
+
+const LABELLED_STALL_MS = 60000;
+const UNLABELLED_STALL_MS = 180000;
+const FAR_BEHIND = 720; // blocks, about a day
+
+// Whether the running step has stopped, judged by what this page has seen. The
+// node's 'stalled' label only means that no block was applied recently, which
+// is normal while headers or a snapshot arrive, so the label shortens the wait
+// but proves nothing by itself.
+//   none       nothing to watch
+//   uncounted  the step reports no number that could be seen moving
+//   moving     the number rose within the last minute
+//   checking   not watched for long enough
+//   stopped    watched, and it did not move
+export function stallState({ phase, status, meter = syncMeter }, now = Date.now()) {
+  if (!phase || phase.id === 'tip' || phase.id === 'index') return 'none';
+  if (phase.value == null) return 'uncounted';
+  if (meter.key !== phase.id) return 'checking';
+  if (meter.advancing(now)) return 'moving';
+  const quiet = meter.quietMs(now);
+  if (quiet == null) return 'checking';
+  if (status?.sync_state === 'stalled') return quiet >= LABELLED_STALL_MS ? 'stopped' : 'checking';
+  return quiet >= UNLABELLED_STALL_MS && (phase.unit === 'chunks' || phase.remaining > FAR_BEHIND) ? 'stopped' : 'checking';
 }
 
 export function timeLeft(remaining, perSecond) {

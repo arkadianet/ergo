@@ -128,7 +128,8 @@ export function filterRecords(records, filters, now = Date.now()) {
   });
 }
 
-export function currentIssues(status, indexer) {
+// `stall` is stallState() from sync-rings.js, so this page and the Overview agree.
+export function currentIssues(status, indexer, stall = status?.sync_state === 'stalled' ? 'stopped' : 'none') {
   status ||= {};
   const issues = [];
   const add = (id, title, detail, action, severity = 'error') => issues.push({ id, title, detail, action, severity });
@@ -138,7 +139,7 @@ export function currentIssues(status, indexer) {
   if (status.shadow?.diverged) add('shadow', 'Reference validation diverged', `${status.shadow.diverged.kind || 'Divergence'} at height ${status.shadow.diverged.height ?? 'unknown'}.`, 'Compare the full block IDs and reference-node evidence.');
   if (blockRejectionState(status) === 'unresolved') add('rejection', 'Block rejection needs review', status.last_block_apply_error.reason || 'The applied chain has not advanced beyond the rejected height.', 'Inspect the rejected block and its reason. Recovery requires applied blocks beyond the rejected height.');
   if (status.peer_count === 0 || status.sync_state === 'disconnected') add('network', 'No peer connections', 'The node cannot follow the network without connected peers.', 'Check the Peers page, network connectivity and configured peer addresses.', 'warn');
-  if (status.sync_state === 'stalled') add('sync', 'Chain sync has stalled', 'The node is reporting no recent chain progress.', 'Check peer connectivity and block-processing warnings.', 'warn');
+  if (stall === 'stopped') add('sync', 'Chain sync has stalled', 'No recent sync progress has been seen.', 'Check peer connectivity and block-processing warnings.', 'warn');
   if (indexer?.status === 'halted') add('index', 'Search indexing is halted', indexer.haltReason || 'Chain search may be incomplete.', 'Inspect index errors and repair state. Block sync and indexing recover separately.');
   if (indexer?.repair?.pending) add('repair', 'Search index repair is running', 'Indexed results may be incomplete while repair is pending.', 'Watch index progress and retain any repair errors.', 'warn');
   if (indexer?.repair?.skipped > 0) add('skipped', 'Index repair skipped entries', `${indexer.repair.skipped} boxes were skipped.`, 'Inspect index diagnostics before relying on complete search results.', 'warn');

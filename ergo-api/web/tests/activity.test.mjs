@@ -90,6 +90,12 @@ test('current faults are independent of historical error logs; recovery needs ap
   assert.ok(currentIssues(status).some(i => i.id === 'rejection'));
 });
 
+test('a stall label becomes a condition only once the page has seen the stop', () => {
+  const status = { peer_count: 5, sync_state: 'stalled', best_full_block_height: 0, best_header_height: 999 };
+  for (const stall of ['moving', 'checking', 'uncounted']) assert.deepEqual(currentIssues(status, null, stall), []);
+  assert.deepEqual(currentIssues({ ...status, sync_state: 'syncing' }, null, 'stopped').map(i => i.id), ['sync']);
+});
+
 test('evidence export round-trips hostile messages and includes scope metadata', () => {
   const records = [record(1, { message: '<img src=x onerror=alert(1)>\nnew line' })];
   const lines = exportEvidence(records, { sessionId: 'session', gap: true }).trim().split('\n').map(JSON.parse);
