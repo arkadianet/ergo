@@ -270,6 +270,9 @@ pub fn verify_spending_proof_with_context_and_cost(
 /// (or a tighter policy the caller entered): a reduced proposition is carried
 /// in the reader's format, which bounds its depth, so a deeper one is declined
 /// with [`EvalError::SigmaTreeDepthPolicy`](super::evaluator::EvalError::SigmaTreeDepthPolicy).
+/// The same policy declines a script that verifies an AVL proof taller than
+/// any real tree
+/// ([`EvalError::AvlProofHeightPolicy`](super::evaluator::EvalError::AvlProofHeightPolicy)).
 pub fn reduce_ergo_tree_with_context_and_cost(
     ergo_tree: &ErgoTree,
     ctx: &super::evaluator::ReductionContext<'_>,
@@ -2093,6 +2096,79 @@ mod soft_fork_condition_tests {
 
         // The signing policy ends with the call.
         assert_eq!(crate::policy::sigma_tree_depth_bound(), None);
+    }
+
+    #[test]
+    fn signing_reduction_declines_avl_proofs_taller_than_a_digest_can_describe() {
+        use ergo_ser::sigma_value::{AvlTreeData, CollValue};
+        // !avl.contains(Coll(1), getVar[Coll[Byte]](1).get), where no proof
+        // matches the digest, so any proof that can be verified gives true.
+        let bytes_type = || SigmaType::SColl(Box::new(SigmaType::SByte));
+        let op = |opcode, payload| Expr::Op(IrNode { opcode, payload });
+        let proof = op(
+            0xE4, // OptionGet
+            Payload::One(Box::new(op(
+                0xE3, // GetVar
+                Payload::GetVar {
+                    var_id: 1,
+                    tpe: bytes_type(),
+                },
+            ))),
+        );
+        let contains = op(
+            0xDC, // MethodCall
+            Payload::MethodCall {
+                type_id: 100,
+                method_id: 9,
+                obj: Box::new(Expr::Const {
+                    tpe: SigmaType::SAvlTree,
+                    val: SigmaValue::AvlTree(AvlTreeData {
+                        digest: vec![0; 33],
+                        insert_allowed: true,
+                        update_allowed: true,
+                        remove_allowed: true,
+                        key_length: 1,
+                        value_length_opt: Some(0),
+                    }),
+                }),
+                args: vec![
+                    Expr::Const {
+                        tpe: bytes_type(),
+                        val: SigmaValue::Coll(CollValue::Bytes(vec![1])),
+                    },
+                    proof,
+                ],
+                type_args: vec![],
+            },
+        );
+        let mut tree = fold_and_chain_tree(&generator_pk());
+        // BoolToSigmaProp(LogicalNot(contains))
+        tree.body = op(
+            0xD1,
+            Payload::One(Box::new(op(0xEF, Payload::One(Box::new(contains))))),
+        );
+        let reduce = |height: usize| {
+            // A left spine: leaf, `height` internal nodes, end of tree.
+            let mut proof = vec![2u8, 0, 1];
+            proof.extend([2, 1, 0].repeat(height));
+            proof.extend([4, 0]);
+            let mut ctx = fold_tree_context(0);
+            ctx.extension
+                .insert(1, (bytes_type(), SigmaValue::Coll(CollValue::Bytes(proof))));
+            reduce_ergo_tree_with_context_and_cost(
+                &tree,
+                &ctx,
+                &mut CostAccumulator::recording_only(),
+            )
+        };
+        assert_eq!(reduce(255).unwrap(), SigmaBoolean::TrivialProp(true));
+        assert!(matches!(
+            reduce(256).unwrap_err(),
+            VerifySpendingError::Eval(EvalError::AvlProofHeightPolicy {
+                height: 256,
+                max: 255
+            })
+        ));
     }
 }
 

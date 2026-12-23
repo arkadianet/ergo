@@ -32,7 +32,9 @@ pub const MAINNET_FEE_PROPOSITION_BYTES_FOR_TEST: &[u8] = MAINNET_FEE_PROPOSITIO
 ///
 /// Local policy, not consensus: block validation accepts transactions above
 /// these limits. No parsed proposition is deeper than the reader bound, so a
-/// script that builds a deeper one while it runs is declined; that keeps such
+/// script that builds a deeper one while it runs is declined; no AVL+ tree is
+/// taller than the one height byte of its digest can say, so a script that
+/// verifies a taller proof is declined too. That keeps such
 /// transactions out of relay and out of locally assembled blocks.
 pub const MEMPOOL_SCRIPT_POLICY: LocalScriptPolicy = LocalScriptPolicy::STANDARD;
 

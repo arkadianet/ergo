@@ -1591,18 +1591,22 @@ mod tests {
     /// set, its mempool entry (id `0xA1..`), and the context and parameters
     /// the fixture was blessed under.
     fn script_policy_fixture() -> (MapUtxo, Entry, TransactionContext, ProtocolParams) {
+        policy_fixture_in("runtime_sigma_depth_txs.json", "built-and-chain-111")
+    }
+
+    fn policy_fixture_in(
+        file: &str,
+        name: &str,
+    ) -> (MapUtxo, Entry, TransactionContext, ProtocolParams) {
         let doc: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(
-                "../test-vectors/ergo-validation/runtime_sigma_depth_txs.json",
-            )
-            .unwrap(),
+            &std::fs::read_to_string(format!("../test-vectors/ergo-validation/{file}")).unwrap(),
         )
         .unwrap();
         let fixture = doc["entries"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|e| e["name"] == "built-and-chain-111")
+            .find(|e| e["name"] == name)
             .unwrap();
         let box_bytes = hex::decode(fixture["input_boxes_hex"][0].as_str().unwrap()).unwrap();
         let in_box = ergo_ser::ergo_box::read_ergo_box(&mut VlqReader::new(&box_bytes)).unwrap();
@@ -1625,30 +1629,35 @@ mod tests {
 
     #[test]
     fn script_policy_decline_is_excluded_without_suspect() {
-        let (utxo, declined, ctx, params) = script_policy_fixture();
-        let snap = MempoolReadSnapshot::from_entries(vec![declined]);
-        let mut overlay = CandidateOverlay::new(&utxo);
-        let sel = select_user_txs(
-            &mut overlay,
-            &snap,
-            &ctx,
-            &params,
-            &[],
-            u64::MAX,
-            u64::MAX,
-            None,
-        )
-        .unwrap();
+        for (utxo, declined, ctx, params) in [
+            script_policy_fixture(),
+            // Verifies a 3,000-level AVL proof.
+            policy_fixture_in("avl_deep_proof_txs.json", "avl-deep-3000"),
+        ] {
+            let snap = MempoolReadSnapshot::from_entries(vec![declined]);
+            let mut overlay = CandidateOverlay::new(&utxo);
+            let sel = select_user_txs(
+                &mut overlay,
+                &snap,
+                &ctx,
+                &params,
+                &[],
+                u64::MAX,
+                u64::MAX,
+                None,
+            )
+            .unwrap();
 
-        assert!(sel.checked.is_empty());
-        assert!(sel.suspects.is_empty(), "a policy decline is not a suspect");
-        assert_eq!(
-            sel.excluded
-                .iter()
-                .map(|e| (e.tx_id, e.reason.as_str()))
-                .collect::<Vec<_>>(),
-            vec![(Digest32::from_bytes([0xA1; 32]), "script_policy")],
-        );
+            assert!(sel.checked.is_empty());
+            assert!(sel.suspects.is_empty(), "a policy decline is not a suspect");
+            assert_eq!(
+                sel.excluded
+                    .iter()
+                    .map(|e| (e.tx_id, e.reason.as_str()))
+                    .collect::<Vec<_>>(),
+                vec![(Digest32::from_bytes([0xA1; 32]), "script_policy")],
+            );
+        }
     }
 
     #[test]

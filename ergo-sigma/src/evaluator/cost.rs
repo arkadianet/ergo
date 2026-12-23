@@ -741,6 +741,9 @@ pub(crate) enum AvlConstructFailure {
     /// The proof's tree is taller than [`MAX_SCRIPT_AVL_PROOF_HEIGHT`]: the
     /// method call must fail.
     TooTall,
+    /// The tree is within the consensus bound but taller than the active
+    /// local script policy allows: the node declines the script.
+    AboveLocalPolicy { height: usize, max: usize },
     /// Any other failure (invalid metadata, malformed proof, digest
     /// mismatch): the method's own failed-verifier result applies.
     Rejected,
@@ -787,9 +790,14 @@ pub(crate) fn make_avl_verifier(
         // one here would reject proofs the reference accepts.
         None,
         None,
-        MAX_SCRIPT_AVL_PROOF_HEIGHT,
+        crate::policy::avl_proof_height_bound(),
     )
     .map_err(|e| match e {
+        crate::avl::AvlVerifierError::TooTall { height, bound }
+            if height <= MAX_SCRIPT_AVL_PROOF_HEIGHT =>
+        {
+            AvlConstructFailure::AboveLocalPolicy { height, max: bound }
+        }
         crate::avl::AvlVerifierError::TooTall { .. } => AvlConstructFailure::TooTall,
         crate::avl::AvlVerifierError::Rejected(_) => AvlConstructFailure::Rejected,
     })
@@ -821,9 +829,11 @@ pub(crate) fn make_avl_verifier(
 /// `Err`), so this `catch_unwind` is belt-and-suspenders; a rejected
 /// construction becomes `Ok(None)`, the fail-closed cost path.
 ///
-/// A proof taller than [`MAX_SCRIPT_AVL_PROOF_HEIGHT`] is the one failure that
-/// is NOT degraded: it returns `Err`, so the method call fails as a script
-/// error whatever the method (never `None`, so never `contains = false`).
+/// A proof taller than [`MAX_SCRIPT_AVL_PROOF_HEIGHT`] is a failure that is
+/// NOT degraded either: it returns `Err`, so the method call fails as a script
+/// error whatever the method (never `None`, so never `contains = false`). A
+/// proof above the active local script policy likewise returns `Err`, with its
+/// own error so that callers can tell a decline from an invalid script.
 pub(crate) fn try_make_avl_verifier(
     avl: &ergo_ser::sigma_value::AvlTreeData,
     proof: &[u8],
@@ -835,6 +845,9 @@ pub(crate) fn try_make_avl_verifier(
         Ok(Err(AvlConstructFailure::TooTall)) => Err(EvalError::RuntimeException(
             "AVL proof tree is taller than the script-level bound",
         )),
+        Ok(Err(AvlConstructFailure::AboveLocalPolicy { height, max })) => {
+            Err(EvalError::AvlProofHeightPolicy { height, max })
+        }
         Ok(Err(AvlConstructFailure::KeyTooLong)) => Err(EvalError::RuntimeException(
             "AVL key length exceeds the JVM array size limit",
         )),

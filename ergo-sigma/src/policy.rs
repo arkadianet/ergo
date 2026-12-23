@@ -4,12 +4,14 @@
 //! it runs: a `Fold` over a long collection can build a `CAND`/`COR` chain as
 //! deep as the collection, and block validation accepts it within the cost
 //! limit. Only parsed propositions are bounded, by the reader
-//! ([`MAX_SIGMA_TREE_DEPTH`]).
+//! ([`MAX_SIGMA_TREE_DEPTH`]). Consensus also lets a script verify an AVL+
+//! proof whose tree is far taller than any tree the proof could belong to
+//! (up to [`MAX_SCRIPT_AVL_PROOF_HEIGHT`]).
 //!
 //! Mempool admission, block assembly and signing evaluate scripts inside a
 //! [`ScriptPolicyScope::local`] scope, so the node declines to relay, include
 //! or sign a transaction that builds a deeper proposition than any parsed
-//! one. A transaction declined by policy can still be valid in a block, and
+//! one, or that uses a taller AVL proof than any real tree has. A transaction declined by policy can still be valid in a block, and
 //! the node accepts such blocks.
 //!
 //! The scope is per thread. Block validation evaluates every transaction
@@ -20,22 +22,35 @@ use std::cell::Cell;
 
 use ergo_ser::sigma_value::MAX_SIGMA_TREE_DEPTH;
 
+use crate::avl::MAX_SCRIPT_AVL_PROOF_HEIGHT;
+
+/// Tallest tree an AVL+ digest can describe: it records the height in one
+/// byte.
+const MAX_DIGEST_TREE_HEIGHT: usize = u8::MAX as usize;
+
 /// Limits a node applies to its own relay, block assembly and signing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LocalScriptPolicy {
     /// Deepest proposition a script may build while it runs.
     pub max_sigma_tree_depth: usize,
+    /// Tallest AVL+ proof tree a script may verify. Values above
+    /// [`MAX_SCRIPT_AVL_PROOF_HEIGHT`] have no effect: consensus fails taller
+    /// proofs.
+    pub max_avl_proof_height: usize,
 }
 
 impl LocalScriptPolicy {
-    /// The node's policy: no proposition deeper than a parsed one can be.
+    /// The node's policy: no proposition deeper than a parsed one can be, and
+    /// no AVL proof taller than a digest can describe.
     pub const STANDARD: Self = Self {
         max_sigma_tree_depth: MAX_SIGMA_TREE_DEPTH,
+        max_avl_proof_height: MAX_DIGEST_TREE_HEIGHT,
     };
 
     fn tightest(self, other: Self) -> Self {
         Self {
             max_sigma_tree_depth: self.max_sigma_tree_depth.min(other.max_sigma_tree_depth),
+            max_avl_proof_height: self.max_avl_proof_height.min(other.max_avl_proof_height),
         }
     }
 }
@@ -89,6 +104,14 @@ pub fn sigma_tree_depth_bound() -> Option<usize> {
     active().map(|p| p.max_sigma_tree_depth)
 }
 
+/// Height bound on the AVL+ proofs a script verifies on this thread: the
+/// consensus bound, tightened by an active local policy.
+pub fn avl_proof_height_bound() -> usize {
+    active().map_or(MAX_SCRIPT_AVL_PROOF_HEIGHT, |p| {
+        p.max_avl_proof_height.min(MAX_SCRIPT_AVL_PROOF_HEIGHT)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,6 +119,14 @@ mod tests {
     fn depth(max: usize) -> LocalScriptPolicy {
         LocalScriptPolicy {
             max_sigma_tree_depth: max,
+            ..LocalScriptPolicy::STANDARD
+        }
+    }
+
+    fn avl_height(max: usize) -> LocalScriptPolicy {
+        LocalScriptPolicy {
+            max_avl_proof_height: max,
+            ..LocalScriptPolicy::STANDARD
         }
     }
 
@@ -119,6 +150,27 @@ mod tests {
             assert_eq!(sigma_tree_depth_bound(), Some(MAX_SIGMA_TREE_DEPTH));
         }
         assert_eq!(sigma_tree_depth_bound(), None);
+    }
+
+    #[test]
+    fn avl_height_bound_tightens_and_returns_to_the_consensus_bound() {
+        assert_eq!(avl_proof_height_bound(), MAX_SCRIPT_AVL_PROOF_HEIGHT);
+        {
+            // A local limit never raises the consensus bound.
+            let _loose = ScriptPolicyScope::local(avl_height(usize::MAX));
+            assert_eq!(avl_proof_height_bound(), MAX_SCRIPT_AVL_PROOF_HEIGHT);
+            let _standard = ScriptPolicyScope::local(LocalScriptPolicy::STANDARD);
+            assert_eq!(avl_proof_height_bound(), 255);
+            {
+                let _tight = ScriptPolicyScope::local(avl_height(10));
+                assert_eq!(avl_proof_height_bound(), 10);
+                assert_eq!(sigma_tree_depth_bound(), Some(MAX_SIGMA_TREE_DEPTH));
+            }
+            assert_eq!(avl_proof_height_bound(), 255);
+            let _consensus = ScriptPolicyScope::consensus();
+            assert_eq!(avl_proof_height_bound(), MAX_SCRIPT_AVL_PROOF_HEIGHT);
+        }
+        assert_eq!(avl_proof_height_bound(), MAX_SCRIPT_AVL_PROOF_HEIGHT);
     }
 
     #[test]
