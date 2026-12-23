@@ -326,7 +326,7 @@ pub(super) struct TomlMempool {
 }
 
 #[derive(serde::Deserialize, Default, Debug)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub(super) struct TomlChain {
     /// Private devnet genesis cost cap; forbidden on public networks.
     pub(super) devnet_max_block_cost: Option<u32>,
@@ -370,7 +370,7 @@ pub(super) struct TomlHeaderCheckpoint {
 }
 
 #[derive(serde::Deserialize, Default, Debug)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub(super) struct TomlStore {
     pub(super) auto_upgrade_legacy: Option<bool>,
     pub(super) auto_upgrade_keep_stale_indexer: Option<bool>,
@@ -468,7 +468,7 @@ pub(super) struct TomlNodeNipopow {
 }
 
 #[derive(serde::Deserialize, Default, Debug)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub(super) struct TomlPeers {
     pub(super) known: Vec<String>,
     pub(super) max_connections: Option<usize>,
@@ -507,7 +507,7 @@ pub(super) struct TomlPeers {
 /// derives its per-bucket sizing from peer count — no runtime override
 /// is exercised anywhere.
 #[derive(serde::Deserialize, Default, Debug)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub(super) struct TomlSync {
     /// Blocks ahead of validated tip to keep pending download. See
     /// [`ergo_p2p::sync::DOWNLOAD_WINDOW`] for the default.

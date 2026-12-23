@@ -2833,6 +2833,44 @@ fn misspelled_section_is_refused_by_name() {
     }
 }
 
+#[test]
+fn misspelled_key_is_refused_in_every_section() {
+    for section in [
+        "node",
+        "node.utxo",
+        "node.nipopow",
+        "peers",
+        "sync",
+        "store",
+        "chain",
+        "api",
+        "api.security",
+        "api.script",
+        "api.limits",
+        "api.readiness",
+        "api.peer_details",
+        "mempool",
+        "indexer",
+        "logging",
+        "logging.file",
+        "wallet",
+        "mining",
+        "mining.block_policy",
+        "voting",
+        "shadow",
+    ] {
+        let error = load_error(&format!("[{section}]\nno_such_key = 1\n"));
+        assert!(
+            error.contains("unknown field `no_such_key`"),
+            "[{section}]: {error}"
+        );
+    }
+    let error = load_error(
+        "[[mining.extension_fields]]\nkey = \"ef01\"\nvalue = \"aa\"\nno_such_key = 1\n",
+    );
+    assert!(error.contains("unknown field `no_such_key`"), "{error}");
+}
+
 fn repo_file(path: &str) -> String {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
