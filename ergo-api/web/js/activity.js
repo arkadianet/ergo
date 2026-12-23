@@ -27,8 +27,8 @@ export function mount(el) {
   root = el;
   root.innerHTML = `
     <div class="pg-head pg-head--flush activity-head">
-      <div><div class="ov-eyebrow">NODE OPERATIONS</div><h1 class="pg-title">Activity &amp; logs</h1>
-      <p class="ov-intro">Current issues, recent events and the evidence behind them.</p></div>
+      <div><h1 class="pg-title">Activity &amp; logs</h1>
+      <p class="pg-description">Current issues, recent events and the evidence behind them.</p></div>
       <div class="activity-actions"><button class="btn" type="button" data-pause aria-pressed="false">Pause updates</button><button class="btn" type="button" data-export disabled>Download evidence</button></div>
     </div>
     <section class="activity-current" aria-labelledby="activity-current-title">
@@ -45,13 +45,13 @@ export function mount(el) {
         <label>Show<select class="input" name="level"><option value="highlights">Warnings &amp; recoveries</option><option value="">All severities</option><option value="attention">Warnings &amp; errors</option><option value="ERROR">Errors</option><option value="WARN">Warnings</option><option value="INFO">Information</option></select></label>
         <label>Subsystem<select class="input" name="subsystem"><option value="">All subsystems</option>${['Node', 'Network', 'Sync', 'Validation', 'Storage', 'Index', 'Mempool', 'Mining', 'Wallet', 'API'].map(s => `<option>${s}</option>`).join('')}</select></label>
         <label>Time window<select class="input" name="minutes"><option value="">All retained</option><option value="15">Last 15 minutes</option><option value="60">Last hour</option><option value="1440">Last 24 hours</option></select></label>
-        <label class="activity-check"><input type="checkbox" name="routine"> Include heartbeat &amp; progress</label><button type="button" class="btn btn--ghost" data-reset>Reset filters</button>
+        <label class="activity-check"><input type="checkbox" name="routine"> Include heartbeat, progress &amp; expected sync messages</label><button type="button" class="btn btn--ghost" data-reset>Reset filters</button>
       </form>
       <div class="activity-results-head"><span data-results role="status" aria-live="polite"></span><span data-pending></span></div>
       <div class="activity-list" data-list></div>
       <div class="activity-pagination"><button class="btn" type="button" data-prev>Previous</button><span data-page></span><button class="btn" type="button" data-next>Next</button></div>
       <p class="activity-note" data-retention></p>
-      <details class="activity-about"><summary>About this history</summary><p>This view retains up to 2,048 recent INFO, WARN and ERROR records (4 MiB) on the node for this process session. Restarting the node clears this buffer. Pausing freezes the history view; current conditions continue to refresh.</p><p>Grouping preserves each retained record. Timing and retry counters may differ within a group; peer addresses, block IDs and reasons remain distinct. Log severity alone does not establish an active incident or a recovery.</p><p>Full rotated logs and automatic incident snapshots remain in the node’s configured log and incident directories. This view shortens oversized fields and redacts named credential fields; exports can still contain peer addresses and operational details. DEBUG and TRACE output is available in the file logs when enabled.</p></details>
+      <details class="activity-about"><summary>About this history</summary><p>This view retains up to 2,048 recent INFO, WARN and ERROR records (4 MiB) on the node for this process session. Restarting the node clears this buffer. Pausing freezes the history view; current conditions continue to refresh.</p><p>Grouping preserves each retained record. Timing and retry counters may differ within a group; peer addresses, block IDs and reasons remain distinct. Messages expected during the first sync are grouped by message and counted as information. Log severity alone does not establish an active incident or a recovery.</p><p>Full rotated logs and automatic incident snapshots remain in the node’s configured log and incident directories. This view shortens oversized fields and redacts named credential fields; exports can still contain peer addresses and operational details. DEBUG and TRACE output is available in the file logs when enabled.</p></details>
     </section><p class="activity-feedback" role="status" aria-live="polite" data-feedback></p>`;
   $('form').onsubmit = e => e.preventDefault();
   $('form').addEventListener('input', e => {
@@ -226,7 +226,7 @@ function groupRow(group) {
   const row = node('details', 'activity-row'); row.dataset.level = group.level; row.dataset.state = group.state;
   const summary = node('summary');
   const severity = node('span', 'activity-severity', group.level === 'ERROR' ? 'Error' : group.level === 'WARN' ? 'Warning' : group.state === 'recovered' ? 'Recovered' : 'Info');
-  const content = node('span', 'activity-row-copy'); content.append(node('strong', '', group.title), node('span', 'activity-row-meta', [group.subsystem, group.code].filter(Boolean).join(' · ')));
+  const content = node('span', 'activity-row-copy'); content.append(node('strong', '', group.title)); if (group.detail) content.append(node('span', 'activity-row-detail', group.detail)); content.append(node('span', 'activity-row-meta', [group.subsystem, group.code].filter(Boolean).join(' · ')));
   const occurrences = node('span', 'activity-occurrences', group.records.length > 1 ? `×${count(group.records.length)}` : '1 event');
   occurrences.title = 'Occurrences among retained records';
   const time = node('time', '', utc(group.last).replace(/\.\d{3} UTC$/, ''));

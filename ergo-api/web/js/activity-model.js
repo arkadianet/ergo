@@ -56,9 +56,26 @@ const subsystems = [
   ['wallet', 'Wallet'], ['mining', 'Mining'], ['indexer', 'Index'], ['p2p', 'Network'],
   ['mempool', 'Mempool'], ['sync', 'Sync'], ['state', 'Storage'], ['api', 'API'], ['sigma', 'Validation'], ['validation', 'Validation'],
 ];
+// Messages a healthy first sync is expected to log. They name a different peer
+// and height each time, so they group by message and stay out of the warnings.
+const EXPECTED_DURING_SYNC = ['deferring far-ahead orphan header'];
+const isExpected = (record) => EXPECTED_DURING_SYNC.some((text) => record.message.toLowerCase().startsWith(text));
+
+// Height and reason, so a row explains itself before it is opened.
+function detailOf(record, fields) {
+  if (isExpected(record)) return 'Expected during the first sync. The header is fetched again when the chain reaches it.';
+  const parts = [];
+  if (Number.isFinite(fields.height)) parts.push(`Height ${fields.height}`);
+  const reason = fields.reason ?? fields.error ?? fields.err;
+  if (typeof reason === 'string' && reason) parts.push(reason);
+  return parts.join(' · ');
+}
+
 export function describeRecord(record) {
   const fields = record.fields || {};
-  const code = String(fields.code || fields.event || '');
+  // A bare number is an internal code that means nothing to a reader; it stays
+  // in the evidence.
+  const code = String(fields.code || fields.event || '').replace(/^\d+$/, '');
   const condition = fields.code === 'node_condition' ? fields.condition : null;
   const state = condition && ['active', 'recovered'].includes(fields.state) ? fields.state : 'recorded';
   const subsystem = condition === 'network' ? 'Network' : condition === 'sync' ? 'Sync' : condition === 'block_rejection' ? 'Validation'
@@ -67,14 +84,16 @@ export function describeRecord(record) {
   if (code.startsWith('storage_error')) title = 'Storage operation failed';
   else if (code === 'ad_proofs_mismatch') title = 'Block proof did not match';
   title = title.charAt(0).toUpperCase() + title.slice(1);
-  const routine = record.level === 'INFO' && ['heartbeat tick', 'node_gauges', 'chain progress'].includes(record.message);
-  return { title, subsystem, code, state, routine, level: record.level };
+  const expected = isExpected(record);
+  const routine = expected || record.level === 'INFO' && ['heartbeat tick', 'node_gauges', 'chain progress'].includes(record.message);
+  return { title, subsystem, code, state, routine, expected, detail: detailOf(record, fields), level: expected ? 'INFO' : record.level };
 }
 
 // Preserve identity and reason exactly. Only timing/counter mechanics are
 // ignored in the grouping key; their original values remain in every record.
 const volatile = new Set(['age_ms', 'elapsed_ms', 'duration_ms', 'latency_ms', 'attempt', 'retry_count', 'rel_ms']);
 function fingerprint(record) {
+  if (isExpected(record)) return JSON.stringify([record.target, record.message]);
   const fields = Object.entries(record.fields).filter(([k]) => !volatile.has(k)).sort(([a], [b]) => a.localeCompare(b));
   return JSON.stringify([record.target, record.level, record.message, fields]);
 }
@@ -101,7 +120,7 @@ export function filterRecords(records, filters, now = Date.now()) {
   const minutes = Number(filters.minutes) || 0;
   return records.filter(record => {
     const d = describeRecord(record);
-    return (!filters.level || (filters.level === 'highlights' ? record.level !== 'INFO' || d.state === 'recovered' : filters.level === 'attention' ? record.level !== 'INFO' : record.level === filters.level)) &&
+    return (!filters.level || (filters.level === 'highlights' ? d.level !== 'INFO' || d.state === 'recovered' : filters.level === 'attention' ? d.level !== 'INFO' : d.level === filters.level)) &&
       (!filters.subsystem || d.subsystem === filters.subsystem) &&
       (filters.routine || !d.routine) &&
       (!minutes || record.unixMs >= now - minutes * 60000) &&

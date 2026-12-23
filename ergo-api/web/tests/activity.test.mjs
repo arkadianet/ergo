@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ActivityBuffer, groupRecords, filterRecords, currentIssues, exportEvidence } from '../js/activity-model.js';
+import { ActivityBuffer, describeRecord, groupRecords, filterRecords, currentIssues, exportEvidence } from '../js/activity-model.js';
 
 const record = (seq, overrides = {}) => ({ seq: String(seq), unixMs: 1000000 + Number(seq) % 100000, level: 'WARN', target: 'ergo_p2p::delivery', message: 'request timed out', fields: { peer: '127.0.0.1:9030', code: 'timeout' }, truncated: false, ...overrides });
 const page = (records, overrides = {}) => ({ sessionId: 'a', nextSeq: records.at(-1)?.seq || '0', latestSeq: records.at(-1)?.seq || '0', oldestSeq: records[0]?.seq || '0', records, gap: false, reset: false, hasMore: false, droppedTotal: '0', retained: records.length, capacity: 2048, byteCapacity: 4194304, ...overrides });
@@ -96,4 +96,21 @@ test('evidence export round-trips hostile messages and includes scope metadata',
   assert.equal(lines.length, 2);
   assert.equal(lines[0].recordCount, 1); assert.equal(lines[0].gap, true);
   assert.equal(lines[1].message, records[0].message);
+});
+
+test('messages expected during the first sync form one informational group', () => {
+  const orphan = (seq) => record(seq, { target: 'ergo_sync::executor', message: 'deferring far-ahead orphan header; not parent-walking during IBD', fields: { peer: `192.0.2.${seq}:9030`, height: 900000 + seq, code: 33 } });
+  const records = [orphan(1), orphan(2), orphan(3)];
+  const groups = groupRecords(records);
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].level, 'INFO');
+  assert.equal(groups[0].code, '', 'a bare numeric code is not shown');
+  assert.deepEqual(groups[0].records.map(r => r.fields.height), [900001, 900002, 900003]);
+  assert.equal(filterRecords(records, { level: 'highlights' }).length, 0);
+  assert.equal(filterRecords(records, { routine: true }).length, 3);
+});
+
+test('a row names the height and reason it was logged with', () => {
+  const d = describeRecord(record(1, { message: 'header validation failed', fields: { height: 678913, reason: 'nBits mismatch' } }));
+  assert.equal(d.detail, 'Height 678913 · nBits mismatch');
 });
