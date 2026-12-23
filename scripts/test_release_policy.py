@@ -189,8 +189,8 @@ class PackagedDocumentation(unittest.TestCase):
         content = self.format("docs/operating.md")
         self.assertIn("](configuration.md#apiscript)", content)
         self.assertIn("](../config/ergo-node.toml.example)", content)
-        for path in ("docs/events.md", "docs/overview.md#running"):
-            self.assertIn(f"](https://github.com/arkadianet/ergo/blob/{self.sha}/{path})", content)
+        self.assertIn("](events.md)", content)
+        self.assertIn(f"](https://github.com/arkadianet/ergo/blob/{self.sha}/docs/overview.md#running)", content)
         self.assertIn(f"](https://github.com/arkadianet/ergo/tree/{self.sha}/ergo-node/src/config/)", content)
         self.assertNotIn("github.com/arkadianet/ergo/tree/main/", content)
         readme = self.format("README.md")
@@ -208,6 +208,20 @@ class PackagedDocumentation(unittest.TestCase):
                     continue
                 with self.subTest(document=name, link=link):
                     self.assertTrue((document.parent / path).exists())
+
+    def test_documents_named_by_the_binaries_are_in_the_archive(self):
+        named = set()
+        for crate in ("ergo-node", "ergo-api", "ergo-wallet", "ergo-walletd"):
+            files = [*(release.ROOT / crate / "src").rglob("*.rs"), *(release.ROOT / crate / "web").rglob("*.html"),
+                     *(release.ROOT / crate / "web").rglob("*.js")]
+            for file in files:
+                if "test" in file.stem or "tests" in file.parts:
+                    continue
+                for line in file.read_text(encoding="utf-8").splitlines():
+                    if not line.lstrip().startswith(("//", "*")):
+                        named.update(re.findall(r"(?<![\w/])docs/([\w-]+\.md)", line))
+        self.assertIn("wallet-setup.md", named)
+        self.assertEqual(named - set(release.DOCS), set())
 
     def test_code_examples_are_not_interpreted_as_document_links(self):
         content = '`getVar[T](expr)`\n```rust\ngetVar[T](expr)\n```\n'
