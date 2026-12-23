@@ -88,11 +88,15 @@ pub trait CandidateStateView: UtxoView {
 /// (`best`) supplies ancestors only while it still selects the applied tip,
 /// as Scala's `requiredDifficultyAfter` reads `bestHeaderAtHeight` only when
 /// `isInBestChain(parent)`. A header-only fork never supplies ancestry.
+/// On a store started from a NiPoPoW proof the best-header index begins at the
+/// proof's dense range; the proof's own chain (`proof`) supplies the ancestors
+/// below it, at the heights the proof carries.
 fn applied_ancestor_id(
     height: u32,
     tip: ([u8; 32], u32),
     applied: impl Fn(u32) -> Result<Option<[u8; 32]>, StateError>,
     best: impl Fn(u32) -> Result<Option<[u8; 32]>, StateError>,
+    proof: impl Fn(u32) -> Result<Option<[u8; 32]>, StateError>,
 ) -> Result<Option<[u8; 32]>, StateError> {
     if let Some(id) = applied(height)? {
         return Ok(Some(id));
@@ -101,7 +105,10 @@ fn applied_ancestor_id(
     if height >= tip_height || best(tip_height)? != Some(tip_id) {
         return Ok(None);
     }
-    best(height)
+    match best(height)? {
+        Some(id) => Ok(Some(id)),
+        None => proof(height),
+    }
 }
 
 // On-loop: resolve height lookups through `applied_ancestor_id` and delegate
@@ -128,6 +135,7 @@ impl CandidateStateView for StateStore {
             (tip.best_full_block_id, tip.best_full_block_height),
             |h| StateStore::get_applied_header_id_at_height(self, h),
             |h| StateStore::get_header_id_at_height(self, h),
+            |h| StateStore::popow_chain_id_at_height(self, h),
         )
     }
     fn block_section(&self, modifier_id: &[u8; 32]) -> Result<Option<Vec<u8>>, StateError> {
@@ -175,6 +183,7 @@ impl CandidateStateView for CommittedSnapshot {
             ),
             |h| CommittedSnapshot::applied_header_id_at_height(self, h),
             |h| CommittedSnapshot::header_id_at_height(self, h),
+            |h| CommittedSnapshot::popow_chain_id_at_height(self, h),
         )
     }
     fn block_section(&self, modifier_id: &[u8; 32]) -> Result<Option<Vec<u8>>, StateError> {
@@ -578,7 +587,11 @@ pub(crate) mod ancestry_tests {
         );
     }
 
-    fn store_best_header(store: &mut StateStore, header: &Header, score: u8) -> [u8; 32] {
+    pub(crate) fn store_best_header(
+        store: &mut StateStore,
+        header: &Header,
+        score: u8,
+    ) -> [u8; 32] {
         let (bytes, id) = serialize_header(header).unwrap();
         let id = *id.as_bytes();
         let meta = HeaderMeta {

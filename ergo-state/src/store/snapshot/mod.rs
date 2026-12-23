@@ -254,6 +254,12 @@ impl CommittedSnapshot {
         crate::reader::applied_header_id_in_txn(&self.txn, height)
     }
 
+    /// Id of the header the applied NiPoPoW proof carries at `height`, read in
+    /// the held transaction; mirrors `StateStore::popow_chain_id_at_height`.
+    pub fn popow_chain_id_at_height(&self, height: u32) -> Result<Option<[u8; 32]>, StateError> {
+        crate::header_store::popow_chain_id_in_txn(&self.txn, height)
+    }
+
     /// Serialized block-section bytes by modifier_id (extension /
     /// block-transactions / AD-proofs section), or `None` if absent.
     /// Reads `BLOCK_SECTIONS` in the held transaction; mirrors

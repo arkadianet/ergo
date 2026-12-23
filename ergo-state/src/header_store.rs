@@ -82,6 +82,38 @@ pub(crate) struct HeaderSectionTables {
 
 const POPOW_CHAIN_RECORD: usize = 36;
 
+/// The `POPOW_CHAIN_KEY` id at `height` as `txn` sees it.
+pub(crate) fn popow_chain_id_in_txn(
+    txn: &redb::ReadTransaction,
+    height: u32,
+) -> Result<Option<[u8; 32]>, StateError> {
+    let table = match txn.open_table(STATE_META) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let Some(row) = table.get(POPOW_CHAIN_KEY)? else {
+        return Ok(None);
+    };
+    let (records, rest) = row.value().as_chunks::<POPOW_CHAIN_RECORD>();
+    if !rest.is_empty() {
+        return Err(StateError::DbCorruption {
+            table: "state_meta",
+            key: hex::encode(POPOW_CHAIN_KEY),
+            reason: format!("length {} is not a multiple of 36", row.value().len()),
+        });
+    }
+    let key = height.to_be_bytes();
+    Ok(records
+        .binary_search_by(|record| record[..4].cmp(&key))
+        .ok()
+        .map(|at| {
+            let mut id = [0u8; 32];
+            id.copy_from_slice(&records[at][4..]);
+            id
+        }))
+}
+
 /// Encode ascending `(height, id)` pairs as the `POPOW_CHAIN_KEY` row.
 pub(crate) fn encode_popow_chain(chain: &[(u32, [u8; 32])]) -> Vec<u8> {
     let mut row = Vec::with_capacity(chain.len() * POPOW_CHAIN_RECORD);
@@ -368,32 +400,7 @@ impl HeaderSectionTables {
         &self,
         height: u32,
     ) -> Result<Option<[u8; 32]>, StateError> {
-        let read_txn = self.db.begin_read()?;
-        let table = match read_txn.open_table(STATE_META) {
-            Ok(table) => table,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-        let Some(row) = table.get(POPOW_CHAIN_KEY)? else {
-            return Ok(None);
-        };
-        let (records, rest) = row.value().as_chunks::<POPOW_CHAIN_RECORD>();
-        if !rest.is_empty() {
-            return Err(StateError::DbCorruption {
-                table: "state_meta",
-                key: hex::encode(POPOW_CHAIN_KEY),
-                reason: format!("length {} is not a multiple of 36", row.value().len()),
-            });
-        }
-        let key = height.to_be_bytes();
-        Ok(records
-            .binary_search_by(|record| record[..4].cmp(&key))
-            .ok()
-            .map(|at| {
-                let mut id = [0u8; 32];
-                id.copy_from_slice(&records[at][4..]);
-                id
-            }))
+        popow_chain_id_in_txn(&self.db.begin_read()?, height)
     }
 
     /// Every header id known at `height`, canonical plus fork orphans
