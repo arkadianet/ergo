@@ -59,6 +59,7 @@ use ergo_indexer_types::IndexerQuery;
 use ergo_ser::address::NetworkPrefix;
 
 mod assets;
+mod compat_limits;
 mod handlers;
 mod http;
 mod openapi;
@@ -731,6 +732,9 @@ fn router_with_mempool_and_security_and_inventory_and_wallet_moved(
     // the Scala-compat mounts further down; the group mounts unconditionally
     // and gates inside each handler on the honest `*_unavailable` reason.
     let operator_governor = admin.as_ref().and_then(|control| control.api_governor());
+    let compat_governor = admin
+        .as_ref()
+        .and_then(|control| control.compat_api_governor());
     let v1_op_read = read.clone();
     let v1_op_chain = compat.clone();
     let v1_op_admin = admin.clone();
@@ -851,6 +855,17 @@ fn router_with_mempool_and_security_and_inventory_and_wallet_moved(
         rust_api::admin_router(admin.clone(), security.clone()),
     );
 
+    let compat_limits = compat_limits::CompatLimits {
+        governor: compat_governor.unwrap_or_else(|| {
+            crate::v1::Governor::new(
+                crate::operator_control::ApiLimits::default()
+                    .compat_governor_config(local_reverse_proxy),
+            )
+            .expect("the default compat budget is valid")
+        }),
+        reads: services.compat_reads.clone(),
+        security: security.clone(),
+    };
     let operator = if let Some(indexer) = indexer.clone() {
         let state = BlockchainState {
             read: read.clone(),
@@ -863,12 +878,12 @@ fn router_with_mempool_and_security_and_inventory_and_wallet_moved(
         let operator = route_registry::merge_family_router(
             operator,
             &mut inventory,
-            scala_api::indexer_router(state.clone()),
+            compat_limits.apply(scala_api::indexer_router(state.clone())),
         );
         route_registry::merge_family_router(
             operator,
             &mut inventory,
-            rust_api::indexer_router(state),
+            compat_limits.apply(rust_api::indexer_router(state)),
         )
     } else {
         operator
@@ -884,16 +899,20 @@ fn router_with_mempool_and_security_and_inventory_and_wallet_moved(
             emission_scripts,
             security.clone(),
             services.compute.clone(),
+            &compat_limits,
         ),
     );
 
     let assembled = match compat {
         Some(chain) => {
-            let scala = scala_api::compat_read_router(chain, utxo_reads_supported);
+            let scala =
+                compat_limits.apply(scala_api::compat_read_router(chain, utxo_reads_supported));
             let scala = match submit {
-                Some(submit) => {
-                    scala.merge(scala_api::compat_write_router(submit, security.clone()))
-                }
+                Some(submit) => scala.merge(scala_api::compat_write_router(
+                    submit,
+                    security.clone(),
+                    &compat_limits,
+                )),
                 None => scala,
             };
             route_registry::merge_family_router(operator, &mut inventory, scala)

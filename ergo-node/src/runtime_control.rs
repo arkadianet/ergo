@@ -41,6 +41,7 @@ pub struct RuntimeControl {
     config: RwLock<LiveConfig>,
     dependencies: RwLock<Option<DependencyReader>>,
     governor: Arc<ergo_api::v1::Governor>,
+    compat_governor: Arc<ergo_api::v1::Governor>,
     boot: Value,
     boot_nonce: u128,
     behind_proxy: bool,
@@ -55,6 +56,12 @@ impl RuntimeControl {
             config
                 .api_limits
                 .governor_config(config.api_local_reverse_proxy),
+        )
+        .map_err(|e| e.to_string())?;
+        let compat_governor = ergo_api::v1::Governor::new(
+            config
+                .api_limits
+                .compat_governor_config(config.api_local_reverse_proxy),
         )
         .map_err(|e| e.to_string())?;
         // Deliberate allowlist: never serialize NodeConfig's Debug representation,
@@ -114,6 +121,7 @@ impl RuntimeControl {
             }),
             dependencies: RwLock::new(None),
             governor,
+            compat_governor,
             boot,
             boot_nonce: rand::random(),
             behind_proxy: config.api_local_reverse_proxy,
@@ -130,6 +138,10 @@ impl RuntimeControl {
 
     pub fn governor(&self) -> Arc<ergo_api::v1::Governor> {
         self.governor.clone()
+    }
+
+    pub fn compat_governor(&self) -> Arc<ergo_api::v1::Governor> {
+        self.compat_governor.clone()
     }
 
     pub(crate) fn beat(&self) {
@@ -185,10 +197,13 @@ impl RuntimeControl {
             .revision
             .checked_add(1)
             .ok_or_else(|| OperatorControlError::Conflict("runtime revision exhausted".into()))?;
-        // All members were validated before any live state changes. The governor
+        // All members were validated before any live state changes. Each governor
         // holds its own write lock and carries existing bucket debt forward.
         self.governor
             .reconfigure(limits.governor_config(self.behind_proxy))
+            .map_err(|e| OperatorControlError::Invalid(e.to_string()))?;
+        self.compat_governor
+            .reconfigure(limits.compat_governor_config(self.behind_proxy))
             .map_err(|e| OperatorControlError::Invalid(e.to_string()))?;
         *live = LiveConfig {
             revision,

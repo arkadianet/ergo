@@ -330,6 +330,8 @@ async fn config_patch_changes_the_live_http_rate_limiter() {
     settings.api_limits.refill_per_sec = 0.01;
     settings.api_limits.burst = 10.0;
     settings.api_limits.cheap_weight = 10.0;
+    settings.api_limits.compat_refill_per_sec = 0.01;
+    settings.api_limits.compat_burst = 10.0;
     let node = spawn_node(settings).await;
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let base = format!("http://{}", node.api_addr.unwrap());
@@ -342,10 +344,19 @@ async fn config_patch_changes_the_live_http_rate_limiter() {
         client.get(&info).send().await.unwrap().status(),
         StatusCode::TOO_MANY_REQUESTS
     );
+    // The Scala-compatible routes draw from their own budget.
+    let compat_info = format!("{base}/info");
+    for expected in [StatusCode::OK, StatusCode::TOO_MANY_REQUESTS] {
+        let response = client.get(&compat_info).send().await.unwrap();
+        assert_eq!(response.status(), expected);
+    }
     let response = client
         .patch(format!("{base}/api/v1/node/config"))
         .header("api_key", "hello")
-        .json(&json!({"api_limits":{"refill_per_sec":1000.0,"burst":100.0,"cheap_weight":1.0}}))
+        .json(
+            &json!({"api_limits":{"refill_per_sec":1000.0,"burst":100.0,"cheap_weight":1.0,
+            "compat_refill_per_sec":1000.0,"compat_burst":100.0}}),
+        )
         .send()
         .await
         .unwrap();
@@ -354,6 +365,10 @@ async fn config_patch_changes_the_live_http_rate_limiter() {
     for _ in 0..5 {
         assert_eq!(
             client.get(&info).send().await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client.get(&compat_info).send().await.unwrap().status(),
             StatusCode::OK
         );
     }

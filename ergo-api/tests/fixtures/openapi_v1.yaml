@@ -6392,6 +6392,16 @@ components:
           type: number
           format: double
           default: 1.0
+        compat_burst:
+          type: number
+          format: double
+          description: '`burst` of the Scala-compatible routes.'
+          default: 1000.0
+        compat_refill_per_sec:
+          type: number
+          format: double
+          description: '`refill_per_sec` of the Scala-compatible routes.'
+          default: 200.0
         compute_weight:
           type: number
           format: double

@@ -66,7 +66,7 @@ fn app(local_reverse_proxy: bool) -> axum::Router {
         mempool: Arc::new(NoopMempoolView::new()),
         network: NetworkPrefix::Mainnet,
         chain_params: None,
-        mining: None,
+        mining: Some(Arc::new(ergo_api::NoopNodeMining)),
         private_queue: None,
         emission: None,
         emission_scripts: None,
@@ -123,6 +123,32 @@ async fn production_router_local_reverse_proxy_limits_loopback() {
 
     let direct = statuses(app(false), peer, "203.0.113.7").await;
     assert!(!direct.contains(&StatusCode::TOO_MANY_REQUESTS));
+}
+
+#[tokio::test]
+async fn compat_routes_share_a_budget_per_client_and_mining_has_none() {
+    let peer = SocketAddr::from(([127, 0, 0, 1], 40_000));
+    let count_refused = |behind_proxy: bool, path: &'static str, key: Option<&'static str>| async move {
+        let app = app(behind_proxy);
+        let mut refused = 0;
+        // The burst is 1,000 tokens; this leaves room for refill on a slow runner.
+        for _ in 0..4_000 {
+            let mut request = Request::builder().uri(path).body(Body::empty()).unwrap();
+            request.extensions_mut().insert(ConnectInfo(peer));
+            if let Some(key) = key {
+                request
+                    .headers_mut()
+                    .insert("api_key", key.parse().unwrap());
+            }
+            let status = app.clone().oneshot(request).await.unwrap().status();
+            refused += usize::from(status == StatusCode::TOO_MANY_REQUESTS);
+        }
+        refused
+    };
+    assert!(count_refused(true, "/utils/seed", None).await > 0);
+    assert_eq!(count_refused(false, "/utils/seed", None).await, 0);
+    assert_eq!(count_refused(true, "/utils/seed", Some("hello")).await, 0);
+    assert_eq!(count_refused(true, "/mining/rewardAddress", None).await, 0);
 }
 
 // ----- error paths -----

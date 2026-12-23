@@ -124,7 +124,11 @@ Neither template ships a key.
 
 `local_reverse_proxy = true` withdraws loopback trust for rate limits, Admin
 posture and transaction budgets. It does **not** authenticate clients or unlock
-privileged routes. Configure authentication and per-client limits at the proxy.
+privileged routes. Configure authentication and per-client limits at the proxy:
+all its clients share the proxy address's request budgets (`[api.limits]`), one
+for `/api/v1/*` and one for the Scala-compatible routes. The key-gated routes,
+`/mining/*` included, `/metrics` and the dashboard's own `/api/v1` status reads
+have no request budget.
 The Host guard remains active on loopback: a DNS-rebinding browser can send an
 `api_key` header under its same-origin hostname, so header spelling alone is no
 defense. Keep the Host allowlist narrow and use a secret key.

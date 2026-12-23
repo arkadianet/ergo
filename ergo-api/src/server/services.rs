@@ -19,6 +19,8 @@ pub struct ApiServices {
     pub realtime: RealtimeHandle,
     pub compute: crate::v1::ComputePool,
     pub reads: crate::v1::BlockingReads,
+    /// Store reads of the Scala-compatible routes.
+    pub(super) compat_reads: crate::v1::BlockingReads,
     pub mempool_depth: Arc<MempoolDepthRing>,
     pub webhooks: Option<WebhooksHandle>,
     /// Node-local HTTP resource budgets. Clone the shared handle into route
@@ -111,6 +113,7 @@ impl ApiServices {
             compute: Default::default(),
             reads: crate::v1::BlockingReads::new(Default::default())
                 .expect("default read bounds are valid"),
+            compat_reads: crate::v1::BlockingReads::for_compat(),
             mempool_depth: Arc::new(MempoolDepthRing::new()),
             webhooks,
             resource_limits: resource_limits::shared_defaults(),
@@ -159,13 +162,18 @@ impl ApiServices {
     pub fn close_blocking(&self) {
         self.compute.close();
         self.reads.close();
+        self.compat_reads.close();
     }
 
     /// Explicit shutdown waits for accepted CPU work and store reads before closure.
     pub async fn shutdown_blocking(&self) {
         self.close_blocking();
         let shutdown = async {
-            tokio::join!(self.compute.shutdown(), self.reads.shutdown());
+            tokio::join!(
+                self.compute.shutdown(),
+                self.reads.shutdown(),
+                self.compat_reads.shutdown()
+            );
         };
         tokio::pin!(shutdown);
         tokio::select! {

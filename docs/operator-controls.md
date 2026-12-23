@@ -86,10 +86,14 @@ heavy_weight = 4.0
 compute_weight = 10.0
 max_tracked_ips = 65536
 idle_prune_after_secs = 600
+compat_refill_per_sec = 200.0
+compat_burst = 1000.0
 ```
 
-Rates and weights must be finite and positive, and burst must admit one request
-of every class. The IP table cap accepts 1..1,000,000; pruning age accepts
+Rates and weights must be finite and positive, and `burst` must admit one
+request of every class. The `compat_` pair sizes the separate budget of the
+Scala-compatible routes; see
+[`[api.limits]`](configuration.md#apilimits-and-apireadiness). The IP table cap accepts 1..1,000,000; pruning age accepts
 1..86,400 seconds. Reconfiguration retains client bucket debt and does not reset
 all clients to a full bucket. The same live governor is shared by native route
 groups and batch requests. Existing loopback/proxy trust rules remain in effect.

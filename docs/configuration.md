@@ -268,7 +268,7 @@ beyond loopback.
 | `bind` | string (socket addr) | `"127.0.0.1:9099"` | HTTP API bind address. Parsed at load; a malformed value is rejected. A non-loopback bind is rejected unless `public_bind = true`. |
 | `disabled` | bool | `false` | When `true`, the API server is not started. Both shipped templates use `false`. |
 | `public_bind` | bool | `false` | Permits binding a non-loopback address. A non-loopback `bind` without `public_bind = true` is rejected at load. See the security note below. |
-| `local_reverse_proxy` | bool | `false` | Declares a reverse proxy terminating on loopback in front of the API. When `true`, loopback peers lose the v1 rate-limit exemption, Admin requests use the remote warn-and-allow policy, and API transaction submissions use the public mempool budget. Proxied clients share limits by peer IP; see the security notes below. `X-Forwarded-For` is not trusted. |
+| `local_reverse_proxy` | bool | `false` | Declares a reverse proxy terminating on loopback in front of the API. When `true`, loopback peers lose the rate-limit exemption, Admin requests use the remote warn-and-allow policy, and API transaction submissions use the public mempool budget. Proxied clients share limits by peer IP; see the security notes below. `X-Forwarded-For` is not trusted. |
 | `allowed_hosts` | array of string | `[]` | Extra `Host` header values the DNS-rebinding guard accepts, beyond `localhost` / `127.0.0.1` / `::1` / the literal `bind` address (always accepted on a loopback bind). An entry may include a port (`"example.com:9099"`) to pin it, or omit one to match any port. On a non-loopback bind, the guard only activates when this list is non-empty — see the security note below. |
 | `max_blocks_per_request` | integer | `1000` | Distinct header ids accepted per `POST /blocks/headerIds` or `POST /blockchain/block/byHeaderIds` request; accepts `1..=16384`. A larger request answers 400. |
 | `max_blocks_response_bytes` | integer | `67108864` | Serialized response budget, in bytes, for the same two routes (64 MiB); accepts `1048576..=4294967296`. Blocks are serialized one at a time and the request answers 400 as soon as the response would exceed the budget; no partial result is returned. |
@@ -423,6 +423,13 @@ and `readiness`.
 
 ### `[api.limits]` and `[api.readiness]`
 
+Each client address has two token buckets. `refill_per_sec` and `burst` size the
+one of `/api/v1/*`; `compat_refill_per_sec` and `compat_burst` size the one of the
+Scala-compatible routes (`/info`, `/blocks*`, `/blockchain/*`, `/transactions*`,
+`/utxo/*`, `/peers/*`, `/nipopow/*`, `/script/*`, `/utils/*`, `/emission/*`,
+`GET /api/v1/indexer/status` and `GET /api/v1/transactions/{txId}/detail`). The
+weights apply to both. An empty bucket answers `429` with `Retry-After`.
+
 | Limit key | Default | Meaning |
 |---|---|---|
 | `refill_per_sec` | `20.0` | Tokens added per second. |
@@ -430,8 +437,23 @@ and `readiness`.
 | `cheap_weight` | `1.0` | Tokens per cheap read. |
 | `heavy_weight` | `4.0` | Tokens per heavy read. |
 | `compute_weight` | `10.0` | Tokens per compute request. |
+| `compat_refill_per_sec` | `200.0` | Tokens added per second for the Scala-compatible routes. |
+| `compat_burst` | `1000.0` | Maximum bucket size for those routes. |
 | `max_tracked_ips` | `65536` | Bucket table bound (`1..1000000`). |
 | `idle_prune_after_secs` | `600` | Idle bucket retention (`1..86400`). |
+
+On the Scala-compatible routes, lookups are cheap reads, paged and header-range
+reads are heavy reads, and transaction submission, checks and script compilation
+are compute. A read that returns many rows also pays one token per 64 rows it asks
+for: a header, box or token is one row, a resolved transaction eight, a full block
+64. A 16,384-header `/blocks/chainSlice` therefore costs 260 tokens. No request
+costs more than a full bucket.
+
+Not charged on those routes: direct loopback clients (unless
+`local_reverse_proxy = true`), and requests that send a configured API credential
+in the `api_key` header, whatever its scopes. Give a pool, wallet daemon or indexer
+on another host a credential, or raise the two `compat_` values. `/mining/*`,
+`POST /blocks` and the other key-gated routes have no request budget.
 
 | Readiness key | Default | Meaning |
 |---|---|---|
@@ -467,6 +489,10 @@ returns HTTP 503 with `Retry-After: 1`. A response timeout or disconnected clien
 does not stop an accepted blocking job: it retains its slot until execution
 finishes, and shutdown drains accepted jobs. Point and scan read lanes use
 sixteen/four running jobs and sixty-four/sixteen waiting jobs respectively.
+The Scala-compatible routes have their own lanes: sixteen indexer lookups and
+eight paged, header-range or full-block batch reads run at once, up to 1,024 of
+each wait at most ten seconds, and a read that takes over thirty seconds answers
+`504`.
 These resource limits are code defaults rather than TOML keys.
 
 Scala-compatible P2S/P2SH compilation accepts at most 65536 bytes of `source`
@@ -538,13 +564,13 @@ Consequences:
   loopback API bind.** This flag does not authenticate clients or unlock privileged
   routes; configure client authentication at the proxy separately. Client identity comes only from the real peer socket;
   the node never trusts `X-Forwarded-For`. All clients through the same proxy
-  peer IP (usually `127.0.0.1`, or `::1`) share **one v1 governor bucket**:
-  default burst 40 tokens, refill 20 tokens/second, Compute requests costing
-  10 tokens each. Direct local operator access also loses its loopback
-  exemption and shares that bucket when using the same peer IP. Apply
-  per-client rate limits at the proxy and size aggregate traffic for this
-  budget. Raising governor limits requires changing the server's
-  `GovernorConfig`; these limits are not currently exposed in TOML.
+  peer IP (usually `127.0.0.1`, or `::1`) share **one bucket for `/api/v1/*`**
+  (default burst 40 tokens, refill 20 tokens/second, Compute requests costing
+  10 tokens each) **and one for the Scala-compatible routes** (burst 1000,
+  refill 200 tokens/second). Direct local operator access also loses its
+  loopback exemption and shares those buckets when using the same peer IP. Apply
+  per-client rate limits at the proxy, size aggregate traffic for this budget,
+  and raise it in `[api.limits]` for a busy public node.
 - **Realtime connections also share the proxy's peer IP.** The fixed
   `MAX_SOCKETS_PER_IP = 16` cap applies across all proxied clients using that
   IP, including direct local connections from that IP. This socket cap uses
