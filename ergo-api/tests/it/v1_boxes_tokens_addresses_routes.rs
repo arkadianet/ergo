@@ -407,7 +407,7 @@ async fn addresses_unspent_is_dual_mount_of_boxes_unspent_by_address() {
 // ----- semantic decode / protocol registry (§4.3) -------------------------
 
 // SigmaUSD v2 identifying tokens (grounded vs mainnet token metadata).
-const SIGUSD_BANK_NFT: &str = "7d672d1def471720ca5b1dd6a56b48a83db78f5510c2a48800a5e2588f43c9e5";
+const SIGUSD_BANK_NFT: &str = "7d672d1def471720ca5782fd6473e47e796d9ac0c138d9911346f118b2f6d9d9";
 
 #[tokio::test]
 async fn protocols_list_advertises_registry_capabilities() {

@@ -106,8 +106,9 @@ pub struct ProtocolEntry {
 
 // ----- verified matcher keys (grounded 2026-07 vs mainnet token metadata) ----
 
-/// SigmaUSD v2 bank singleton NFT — the identifying token of the bank box.
-const SIGUSD_V2_BANK_NFT: &str = "7d672d1def471720ca5b1dd6a56b48a83db78f5510c2a48800a5e2588f43c9e5";
+/// SigmaUSD v2 bank singleton NFT ("SUSD Bank V2 NFT") — the identifying token
+/// of the bank box.
+const SIGUSD_V2_BANK_NFT: &str = "7d672d1def471720ca5782fd6473e47e796d9ac0c138d9911346f118b2f6d9d9";
 /// SigmaUSD v2 stablecoin (SigUSD) token id.
 pub const SIGUSD_V2_SC_TOKEN: &str =
     "03faf2cb329f2e90d6d23b58d91bbb6c046aa143261cc21f52fbe2824bfcbf04";
