@@ -285,8 +285,16 @@ pub async fn enforce_status_gate(
     req: Request,
     next: Next,
 ) -> Response {
-    match state.indexer.status() {
-        IndexerStatus::CaughtUp => next.run(req).await,
+    match not_caught_up(&state) {
+        None => next.run(req).await,
+        Some(refusal) => refusal,
+    }
+}
+
+/// The `503` for an index that is not caught up.
+pub(super) fn not_caught_up(state: &BlockchainState) -> Option<Response> {
+    Some(match state.indexer.status() {
+        IndexerStatus::CaughtUp => return None,
         IndexerStatus::Migrating => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(ErrorEnvelope {
@@ -296,9 +304,9 @@ pub async fn enforce_status_gate(
             }),
         )
             .into_response(),
-        IndexerStatus::Syncing => syncing_envelope(&state),
+        IndexerStatus::Syncing => syncing_envelope(state),
         IndexerStatus::Halted(reason) => halted_envelope(reason),
-    }
+    })
 }
 
 fn syncing_envelope(state: &BlockchainState) -> Response {

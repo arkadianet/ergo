@@ -22,14 +22,30 @@ pub enum SortDir {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexerReadError {
     message: String,
-    scan_limit: bool,
+    kind: ReadErrorKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadErrorKind {
+    Storage,
+    ScanLimit,
+    Unavailable,
 }
 
 impl IndexerReadError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
-            scan_limit: false,
+            kind: ReadErrorKind::Storage,
+        }
+    }
+
+    /// No store is open to read: it is migrating, or the indexer is halted.
+    /// Says nothing about the stored data.
+    pub fn store_unavailable() -> Self {
+        Self {
+            message: "indexer store is unavailable".to_string(),
+            kind: ReadErrorKind::Unavailable,
         }
     }
 
@@ -37,13 +53,18 @@ impl IndexerReadError {
     pub fn scan_limit_exceeded() -> Self {
         Self {
             message: "indexer pagination scan budget exceeded".to_string(),
-            scan_limit: true,
+            kind: ReadErrorKind::ScanLimit,
         }
     }
 
     /// Whether this read stopped at a scan-work budget rather than a storage failure.
     pub fn is_scan_limit(&self) -> bool {
-        self.scan_limit
+        self.kind == ReadErrorKind::ScanLimit
+    }
+
+    /// Whether there was no open store to read.
+    pub fn is_store_unavailable(&self) -> bool {
+        self.kind == ReadErrorKind::Unavailable
     }
 }
 
@@ -585,6 +606,8 @@ mod tests {
     fn scan_limit_is_distinct_from_storage_read_errors() {
         assert!(!IndexerReadError::new("store unavailable").is_scan_limit());
         assert!(IndexerReadError::scan_limit_exceeded().is_scan_limit());
+        assert!(IndexerReadError::store_unavailable().is_store_unavailable());
+        assert!(!IndexerReadError::scan_limit_exceeded().is_store_unavailable());
     }
 
     #[test]
