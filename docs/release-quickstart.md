@@ -4,7 +4,10 @@ One `ergo-<target>.tar.gz` archive per platform (or `.zip` on Windows) contains
 `ergo-node`, `ergo-wallet` and `ergo-walletd` (with `.exe` on Windows), licenses, the
 changelog, configuration templates, operating docs and `deploy/` examples.
 `release-info.json` records the tag, version, source commit, target and all
-executable SHA-256s. Release downloads also include `release.json` and
+executable SHA-256s. For Debian and Ubuntu there is also a `.deb`; see
+[deployment](deployment.md#debian-and-ubuntu-package). The Linux glibc files need
+glibc 2.34 or newer (Debian 12, Ubuntu 22.04); on older systems use the musl
+archive, which needs none. Release downloads also include `release.json` and
 `SHA256SUMS`; bare binaries and per-file checksum sidecars are no longer published.
 
 Before extracting, download the archive, `release.json` and `SHA256SUMS` from
@@ -20,6 +23,18 @@ on Windows compare SHA-256s using PowerShell `Get-FileHash -Algorithm SHA256`.
 Check that the selected `release.json` target entry agrees with `SHA256SUMS`
 on the archive name and hash; it also gives the byte size and executable hashes.
 Checksums detect corruption; they do not independently authenticate a release.
+
+Releases after 0.17.0 also carry build provenance: a signed statement that this
+repository's release workflow built the file from a given commit. Check it with
+the [GitHub CLI](https://cli.github.com/):
+
+```sh
+gh attestation verify ergo-x86_64-unknown-linux-gnu.tar.gz --repo arkadianet/ergo \
+  --signer-workflow arkadianet/ergo/.github/workflows/release.yml
+```
+
+Provenance shows where a file came from. It does not show that the code is free
+of defects.
 
 ## Status
 
@@ -97,6 +112,7 @@ secrets directory and key files. On Unix the wizard creates `secrets/` with
 mode `0700`, and both the wizard and `api-key generate` create key files with
 mode `0600`. The wizard installs no service.
 
+To build a service on the node's API, read [the integrator guide](integrators.md).
 For modes, monitoring, backups and graceful shutdown, read
 [operating the node](operating.md). Use `ergo-wallet --help` for wallet
 commands. Review [CHANGELOG.md](../CHANGELOG.md) before upgrades. Source build

@@ -1,0 +1,19 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = configure ]; then
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload || true
+    fi
+    if [ -z "$2" ]; then
+        echo "ergo-node: installed but not started. Review /etc/ergo-node/node.toml, then run:"
+        echo "ergo-node:   systemctl enable --now ergo-node"
+    else
+        for unit in ergo-node ergo-walletd; do
+            if [ -d /run/systemd/system ] && systemctl is-active --quiet "$unit"; then
+                echo "ergo-node: $unit still runs the previous version. Read the changelog, then run:"
+                echo "ergo-node:   systemctl restart $unit"
+            fi
+        done
+    fi
+fi

@@ -1,5 +1,9 @@
 # Deployment packages
 
+The API of every setup below stays on loopback. To open it to others, see
+[the reverse proxy guide](reverse-proxy.md). For monitoring, see
+[metrics](metrics.md).
+
 Each platform has one combined `ergo-<target>.tar.gz` archive (`.zip` on
 Windows), containing `ergo-node`, `ergo-wallet` and `ergo-walletd` at the root, configuration
 examples, operator runbooks, licenses and the `deploy/` directory. Download it
@@ -48,16 +52,70 @@ PrivateUsers=no
 Paths for logs and derived
 data must stay under the service's writable state directory.
 
-## OCI image and Compose
+## Debian and Ubuntu package
 
-The root Dockerfile builds from the pinned Rust version and installs node and
-wallet binaries into an unprivileged Debian runtime. From a source checkout:
+`ergo-node_<version>_amd64.deb` and `_arm64.deb` hold the same three programs as
+the Linux glibc archives, both systemd units and the documentation. They need
+glibc 2.34 or newer: Debian 12, Ubuntu 22.04 or later.
+[Verify the download](release-quickstart.md) first, then:
+
+```sh
+sudo apt install ./ergo-node_VERSION_amd64.deb
+sudoedit /etc/ergo-node/node.toml
+sudo systemctl enable --now ergo-node
+```
+
+The package starts nothing by itself. An upgrade keeps your configuration and
+leaves the old version running until you restart it, so read the changelog and
+back up before `sudo systemctl restart ergo-node`. If you installed by hand
+before, remove `/usr/local/bin/ergo-node` and the two units in
+`/etc/systemd/system`, because they take precedence over the package's files.
+
+`sudo apt remove ergo-node` stops the services and removes the programs.
+`sudo apt purge ergo-node` also removes `/etc/ergo-node/node.toml`. Neither one
+deletes data. The rest is yours to delete:
+
+| Directory | Contents |
+|---|---|
+| `/var/lib/ergo-node` | Chain data and logs. The node can rebuild the chain data. |
+| `/var/lib/ergo-walletd` | **Wallet data, which can hold the only copy of a seed.** |
+| `/etc/ergo-walletd` | Wallet configuration and credentials that you created. |
+
+On a systemd service with a dynamic user, the first two are links into
+`/var/lib/private`. Delete both the link and its target.
+
+## Container image and Compose
+
+`deploy/compose.yml` works from an extracted Linux release archive. The first
+start packages the archive's own programs into a local image. It compiles nothing:
+
+```sh
+docker compose -f deploy/compose.yml up -d
+docker compose -f deploy/compose.yml logs -f node
+```
+
+After you extract a newer archive, run the first command with `--build`.
+Set `ERGO_NODE_MEMORY` to change the 8 GB memory limit.
+
+To run a published image instead, name it with its digest:
+
+```sh
+export ERGO_NODE_IMAGE=REGISTRY/NAME:VERSION@sha256:DIGEST
+docker compose -f deploy/compose.yml up -d --no-build
+```
+
+No image has been published for 0.17.0 or earlier.
+
+From a source checkout, build the image from source first. This needs several
+gigabytes of memory and takes a while:
 
 ```sh
 docker build -t ergo-node:local .
-docker compose -f deploy/compose.yml up -d --build
-docker compose -f deploy/compose.yml logs -f node
+docker compose -f deploy/compose.yml up -d
 ```
+
+Both images contain `ergo-node`, `ergo-wallet` and `ergo-walletd`, and run as the
+unprivileged user 10001. The Compose file starts only the node.
 
 Compose keeps data in the `ergo-data` named volume, mounts
 `deploy/ergo-node.container.toml` read-only, publishes P2P port 9030, and binds
@@ -87,16 +145,8 @@ configuration which disables or moves HTTP must override the health check too.
 Compose requests a five-minute graceful stop and runs with dropped capabilities,
 a read-only root filesystem and a small writable temporary directory.
 
-On ARM64 Linux, Docker builds natively for ARM64. To create a multi-platform
-image with a configured Buildx builder:
-
-```sh
-docker buildx build --platform linux/amd64,linux/arm64 -t YOUR_REGISTRY/ergo-node:YOUR_TAG --push .
-```
-
-Publishing images is an operator action; the repository does not automatically
-push this image. Source builds under emulation may take substantially longer
-than native builds. A bind-mounted data directory must be writable by container
+The image runs on the platform of the archive or machine it was built from.
+A bind-mounted data directory must be writable by container
 UID/GID 10001; named volumes initialize ownership from the image automatically.
 Keep application data outside the build context. The `.dockerignore` excludes
 common data/secret artifacts, but a custom secret configuration file should

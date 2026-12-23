@@ -29,7 +29,7 @@ class ReleaseLayout(unittest.TestCase):
         cls.binaries = cls.base / "binaries"
         cls.binaries.mkdir()
         for name in ("ergo-node", "ergo-wallet", "ergo-walletd", "ergo-node.exe", "ergo-wallet.exe", "ergo-walletd.exe"):
-            (cls.binaries / name).write_bytes(f"fixture {name}\n".encode())
+            (cls.binaries / name).write_bytes(f"fixture {name} GLIBC_2.34\n".encode())
         cls.inputs = cls.base / "inputs"
         cls.inputs.mkdir()
         for target in release.TARGETS:
@@ -133,20 +133,23 @@ class ReleaseLayout(unittest.TestCase):
                     self.assertEqual(receipt["executables"][name]["sha256"], release.checksum(self.binaries / name))
                 self.assertEqual({p.name for p in self.archive(target).parent.iterdir()}, {release.archive_name(target)})
 
-    def test_manifest_and_checksums_agree_and_only_eight_assets_are_public(self):
+    def test_manifest_and_checksums_agree_and_only_ten_assets_are_public(self):
         self.aggregate()
         manifest = json.loads((self.output / "release.json").read_text())
         self.assertEqual(set(manifest["targets"]), set(release.TARGETS))
-        self.assertEqual(len(list(self.output.iterdir())), 8)
+        self.assertEqual({info["target"] for info in manifest["packages"].values()},
+                         {"x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"})
+        self.assertEqual(len(list(self.output.iterdir())), 10)
         rows = (self.output / "SHA256SUMS").read_bytes().decode("utf-8").splitlines()
-        self.assertEqual(len(rows), 7)
+        self.assertEqual(len(rows), 9)
         self.assertEqual([row[66:] for row in rows], sorted(row[66:] for row in rows))
         for row in rows:
             self.assertRegex(row, r"^[0-9a-f]{64}  [^ /\\\r\n]+$")
             digest, name = row.split("  ")
             self.assertEqual(digest, release.checksum(self.output / name))
             if name != "release.json":
-                info = next(info for info in manifest["targets"].values() if info["archive"] == name)
+                info = next(info for info in (*manifest["targets"].values(), *manifest["packages"].values())
+                            if name in (info.get("archive"), info.get("file")))
                 self.assertEqual(info["sha256"], digest)
                 self.assertEqual(info["size"], (self.output / name).stat().st_size)
         self.assertNotIn("SHA256SUMS", [row[66:] for row in rows])
@@ -181,7 +184,7 @@ class ReleaseLayout(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "release inputs"):
             self.aggregate()
         release.aggregate(self.input, self.output, self.tag, self.sha, test_target=self.target)
-        self.assertEqual(len(list(self.output.iterdir())), 3)
+        self.assertEqual(len(list(self.output.iterdir())), 4)
         release.verify_assets(self.output, self.tag, self.sha, test_target=self.target)
         with self.assertRaisesRegex(ValueError, "public assets"):
             release.verify_assets(self.output, self.tag, self.sha)

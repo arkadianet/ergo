@@ -25,6 +25,8 @@ import urllib.parse
 import urllib.request
 import zipfile
 
+import debian_package
+
 ROOT = Path(__file__).resolve().parents[1]
 TARGETS = (
     "x86_64-unknown-linux-gnu",
@@ -36,6 +38,7 @@ TARGETS = (
 )
 TAG_PATTERN = re.compile(r"v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?")
 DOCS = ("operating.md", "configuration.md", "compatibility.md", "logging.md", "operator-controls.md", "deployment.md", "operator-recovery.md", "wallet-extraction.md",
+        "metrics.md", "reverse-proxy.md", "integrators.md",
         # Named by messages the binaries print; test_release_policy.py checks them.
         "wallet-setup.md", "lithos.md", "events.md", "miner-operator-controls.md")
 
@@ -335,6 +338,8 @@ SUPPORT_FILES = (
     "config/ergo-node.toml", "config/ergo-node.toml.example",
     "config/ergo-walletd.toml", "config/ergo-walletd-seed.toml",
     "deploy/compose.yml", "deploy/ergo-node.service", "deploy/ergo-node.container.toml", "deploy/ergo-walletd.service",
+    "deploy/Dockerfile.release", "deploy/nginx/ergo-node.conf", "deploy/grafana/ergo-node.json",
+    "deploy/prometheus/ergo-node-rules.yml", "deploy/prometheus/ergo-node-rules.test.yml",
 )
 SMOKE_CHECKS = {"help": True, "versions": True, "devnet_boot_reopen_shutdown": True,
                 "walletd_seed_auth_reopen_shutdown": True}
@@ -557,6 +562,15 @@ def package(target, binaries, output, *, tag=None, sha=None, root=ROOT):
     print(f"packaged {target}: all versions/help, node and walletd offline boot/reopen/shutdown passed")
 
 
+def package_info(path, target):
+    """Manifest entry of one Debian package, read back from the finished file."""
+    return {"file": path.name, "target": target, "size": path.stat().st_size, "sha256": checksum(path)}
+
+
+def debian_targets(targets):
+    return {debian_package.ARCHITECTURES[target]: target for target in targets if target in debian_package.ARCHITECTURES}
+
+
 def transport_files(directory):
     files = {}
     for path in sorted(directory.rglob("*")):
@@ -603,8 +617,13 @@ def aggregate(input_dir, output, tag, sha, *, test_target=None):
     output.mkdir(parents=True, exist_ok=True)
     for target in targets:
         shutil.copyfile(files[archive_name(target)], output / archive_name(target))
+    # Packages repeat the executables of an archive that was just validated.
+    manifest["packages"] = {
+        architecture: package_info(debian_package.build(output / archive_name(target), output), target)
+        for architecture, target in sorted(debian_targets(targets).items())}
     write_json(output / "release.json", manifest)
     hashes = {info["archive"]: info["sha256"] for info in manifest["targets"].values()}
+    hashes.update({info["file"]: info["sha256"] for info in manifest["packages"].values()})
     hashes["release.json"] = checksum(output / "release.json")
     (output / "SHA256SUMS").write_text("".join(f"{hashes[name]}  {name}\n" for name in sorted(hashes)), encoding="utf-8", newline="\n")
     verify_assets(output, tag, sha, test_target=test_target)
@@ -614,7 +633,8 @@ def aggregate(input_dir, output, tag, sha, *, test_target=None):
 def verify_assets(directory, tag, sha, *, test_target=None):
     targets = (test_target,) if test_target is not None else TARGETS
     files = transport_files(directory)
-    expected = {archive_name(target) for target in targets} | {"release.json", "SHA256SUMS"}
+    packages = {architecture: debian_package.deb_name(tag[1:], architecture) for architecture in debian_targets(targets)}
+    expected = {archive_name(target) for target in targets} | set(packages.values()) | {"release.json", "SHA256SUMS"}
     if set(files) != expected:
         raise ValueError("unexpected or missing public assets")
     with files["release.json"].open(encoding="utf-8") as stream:
@@ -628,6 +648,15 @@ def verify_assets(directory, tag, sha, *, test_target=None):
         info = manifest["targets"][target]
         validate_archive(files[archive_name(target)], info, target, identity)
         hashes[info["archive"]] = info["sha256"]
+    if not isinstance(manifest.get("packages"), dict) or set(manifest["packages"]) != set(packages):
+        raise ValueError("manifest package mismatch")
+    for architecture, target in debian_targets(targets).items():
+        path = files[packages[architecture]]
+        if manifest["packages"][architecture] != package_info(path, target):
+            raise ValueError("Debian package size/sha256 mismatch")
+        if debian_package.packaged_executables(path) != manifest["targets"][target]["executables"]:
+            raise ValueError("Debian package executables differ from the archive")
+        hashes[path.name] = checksum(path)
     expected_sums = "".join(f"{hashes[name]}  {name}\n" for name in sorted(hashes)).encode("utf-8")
     if files["SHA256SUMS"].read_bytes() != expected_sums:
         raise ValueError("SHA256SUMS mismatch (hashes, duplicate names, ordering or format)")

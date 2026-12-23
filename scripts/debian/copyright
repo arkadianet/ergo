@@ -1,0 +1,8 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: ergo
+Source: https://github.com/arkadianet/ergo
+
+Files: *
+Copyright: 2026 Ergo Rust Node contributors
+License: Expat or Apache-2.0
+ The full texts are in LICENSE-MIT and LICENSE-APACHE in this directory.
