@@ -16,6 +16,30 @@ infrastructure.
 
 ## [Unreleased]
 
+A node started from a NiPoPoW proof and a UTXO snapshot now syncs through to the tip and can be restarted on the way. A transaction one peer fails to deliver is fetched from another.
+
+### Added
+
+- **A startup warning when `nipopow_bootstrap = true`.** It states where the header chain below the proof comes from, what the node checks about it and what it does not, and what to compare with a trusted node.
+
+### Changed
+
+- **Transactions whose scripts verify an AVL+ proof taller than 255 levels are declined by the mempool, block assembly and signing.** A digest cannot describe a taller tree. The reason is `script_policy`, and the sending peer is not penalized. Block validation still accepts them, up to its bound of 12,000.
+
+### Fixed
+
+- **A node started from a NiPoPoW proof syncs past the first 128-block difficulty boundary above it.** The difficulty calculation needs headers from up to 1,024 blocks back. The node looked for them only through parent links, which end where the proof skips a height, and headers stopped there. It now keeps the proof's own chain and reads the older headers from it. A header missing from both is requested from peers.
+- **The first block after a UTXO snapshot is accepted on a node started from a NiPoPoW proof.** That block starts a voting epoch, and the node stopped with "parent header not found" while counting votes in headers it does not hold. The count is not used for the first epoch start a node applies, so it is skipped there. Later epoch starts are counted as before.
+- **A fast sync can be stopped after the proof is applied and before the snapshot is installed.** The data directory then refused to open with a `HEADER_CHAIN_INDEX` coverage gap. An affected directory is corrected the next time it is opened. An unfinished snapshot download starts over.
+- **A snapshot download is no longer reported as a stalled sync, and a header chain stuck below the height peers report is.** The dashboard shows the download percentage and the install step.
+- **A fast-synced node no longer logs an error and up to 22 warnings every second** for data it is not expected to have, and `/info` reports the genesis id instead of zeros.
+- **Block candidates can be built right after a snapshot install**, instead of only after ten more blocks. On a node started from a NiPoPoW proof, candidates also failed at each 128-block difficulty boundary in the first 1,024 blocks or so after the proof, because the builder did not find the older headers the difficulty calculation needs. It now reads them from the proof's chain.
+- **The check of a NiPoPoW interlinks proof runs in a loop instead of recursively**, so the stack it uses no longer grows with the length of the proof.
+- **A transaction one peer fails to deliver is fetched from another peer that announced it.** When a request timed out, the peer left, or its copy failed for a reason the transaction id does not cover, the transaction was forgotten or marked received. Up to eight other announcers are now remembered. A transaction that cannot be taken yet (unknown input, full pool, lost double-spend) can be fetched again after 60 seconds.
+- **Transaction bytes that failed admission at the current height are not validated again** when another peer sends them, and that peer is not penalized. A repeated answer from a peer that was asked is ignored.
+- **The record of peers that may still answer a timed-out request is limited** to 12,000 entries per peer and 96,000 in total. It had no limit within its 60-second lifetime.
+- **A SyncInfo V2 message whose newest header fails its own proof of work no longer marks the peer as ahead.** It is treated like a message with an unreadable header, without a penalty.
+
 ## [0.17.0] - 2026-12-17
 
 This release removes a depth limit on sigma propositions that scripts build while they run, which made the node reject valid blocks; adds `ergo-node repair` and `ergo-node clear-invalid` for a node that an earlier version left stopped below a block it wrongly rejected; and fixes script reader differences the nightly fuzz run found. Upgrade note: a node that an earlier version stopped below a valid block stays there after the upgrade, because the rejection is stored. Stop the node and run `ergo-node repair <data_dir>`, then follow its report: resolve any refusal it lists, run it again with `--apply` (adding `--header <id>` when the report asks you to choose between branches), and start the node.
