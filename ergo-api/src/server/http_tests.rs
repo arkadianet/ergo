@@ -269,6 +269,22 @@ async fn silent_and_partial_header_connections_are_closed() {
 }
 
 #[tokio::test]
+async fn first_request_is_due_from_the_accept() {
+    let server = start(HttpLimits {
+        header_read_timeout: Duration::from_millis(800),
+        ..short_limits()
+    })
+    .await;
+    let accepted = Instant::now();
+    let mut stream = connect(&server).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    stream.write_all(b"G").await.unwrap();
+    assert_eq!(read_to_close(&mut stream).await, "");
+    // Counted from the first byte it would be 1.3 s.
+    assert!(accepted.elapsed() < Duration::from_millis(1_200));
+}
+
+#[tokio::test]
 async fn partial_header_after_a_long_answer_is_closed() {
     let server = start(short_limits()).await;
     let mut stream = connect(&server).await;

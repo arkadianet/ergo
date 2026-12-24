@@ -746,7 +746,10 @@ impl MempoolView for StubMempool {
     }
 }
 
-fn build_app_with_mempool(indexer: IndexerHandle, mempool: Arc<dyn MempoolView>) -> axum::Router {
+fn build_app_with_mempool(
+    indexer: impl IndexerQuery + 'static,
+    mempool: Arc<dyn MempoolView>,
+) -> axum::Router {
     // `router()` hardcodes a NoopMempoolView; the unconfirmed overlay needs a
     // real view, so build the `ServerCtx` directly and route through
     // `router_with_mempool`.
@@ -909,6 +912,24 @@ async fn tx_detail_without_an_open_index_answers_from_the_pool_and_keeps_health(
     let (status, body) = json_get(app, "/api/v1/indexer/status").await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
     assert_eq!(body["status"], "migrating");
+}
+
+#[tokio::test]
+async fn tx_detail_looks_again_when_the_index_opens_during_the_lookup() {
+    use crate::v1_chain_tx_routes::{confirmed_tx_fixture, StubIndexer};
+
+    let tx = confirmed_tx_fixture();
+    let path = format!(
+        "/api/v1/transactions/{}/detail",
+        hex::encode(tx.id.as_bytes())
+    );
+    let indexer = StubIndexer {
+        tx,
+        opening: true.into(),
+    };
+    let app = build_app_with_mempool(indexer, Arc::new(ergo_api::traits::NoopMempoolView::new()));
+    let (status, body) = json_get(app, &path).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }
 
 #[tokio::test]

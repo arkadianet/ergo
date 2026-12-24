@@ -411,7 +411,12 @@ pub(super) fn page_response<T: Serialize>(
              max_index_response_bytes; request a smaller limit"
         ))
     };
-    let mut out = BudgetedJsonArray::new(budget);
+    // What surrounds the array counts toward the budget too.
+    let (open, close) = match total {
+        Some(total) => ("{\"items\":", format!(",\"total\":{total}}}")),
+        None => ("", String::new()),
+    };
+    let mut out = BudgetedJsonArray::new(budget.saturating_sub(open.len() + close.len()));
     for item in items {
         match item {
             Ok(item) if out.push(&item).is_err() => return too_large(),
@@ -422,11 +427,10 @@ pub(super) fn page_response<T: Serialize>(
     let Ok(mut items) = out.finish() else {
         return too_large();
     };
-    if let Some(total) = total {
-        const OPEN: &[u8] = b"{\"items\":";
-        items.reserve(OPEN.len() + 32);
-        items.splice(0..0, OPEN.iter().copied());
-        items.extend_from_slice(format!(",\"total\":{total}}}").as_bytes());
+    if total.is_some() {
+        items.reserve(open.len() + close.len());
+        items.splice(0..0, open.bytes());
+        items.extend_from_slice(close.as_bytes());
     }
     json_bytes_response(items)
 }

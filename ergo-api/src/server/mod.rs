@@ -865,6 +865,10 @@ fn router_with_mempool_and_security_and_inventory_and_wallet_moved(
         }),
         reads: services.compat_reads.clone(),
         security: security.clone(),
+        header_tip: {
+            let read = read.clone();
+            Arc::new(move || read.tip().best_header.height)
+        },
     };
     let operator = if let Some(indexer) = indexer.clone() {
         let state = BlockchainState {

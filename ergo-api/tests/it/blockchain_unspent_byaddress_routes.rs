@@ -147,6 +147,26 @@ async fn unspent_page_is_refused_above_its_scan_or_response_budget() {
     assert!(body["detail"].as_str().unwrap().contains("smaller limit"));
 }
 
+#[tokio::test]
+async fn response_budget_covers_the_items_and_total_around_a_page() {
+    use ergo_api::resource_limits::ApiResourceLimits;
+
+    let (addr, _) = p2pk_address_and_hash([0x02; 33]);
+    for (bytes, expected) in [(22, StatusCode::OK), (21, StatusCode::BAD_REQUEST)] {
+        let app = build_app_with_limits(
+            Arc::new(StubIndexer::caught_up()),
+            Arc::new(ergo_api::traits::NoopMempoolView::new()),
+            ApiResourceLimits {
+                max_index_response_bytes: bytes,
+                ..Default::default()
+            },
+        );
+        // An empty page is the 22 bytes of `{"items":[],"total":0}`.
+        let (status, body) = json_get(app, &format!("/blockchain/box/byAddress/{addr}")).await;
+        assert_eq!(status, expected, "{body}");
+    }
+}
+
 // ---------------- 503 status-gate ------------------------------------------
 
 #[tokio::test]

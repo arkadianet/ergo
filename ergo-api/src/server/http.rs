@@ -329,14 +329,15 @@ impl Progress {
             ("response read", since, limits.write_stall_timeout)
         } else if state.answering {
             return None;
-        } else if let Some(since) = state.request_started {
-            ("request headers", since, limits.header_read_timeout)
         } else if !state.answered_any {
+            // The first request is due from the accept, whenever it starts.
             (
                 "request headers",
                 state.waiting_since,
                 limits.header_read_timeout,
             )
+        } else if let Some(since) = state.request_started {
+            ("request headers", since, limits.header_read_timeout)
         } else {
             // hyper lets go of a response body once it is buffered; the
             // client may still be downloading it.

@@ -210,17 +210,17 @@ pub async fn tx_detail_handler(
     };
     let tx_id = TxId::from_bytes(raw);
 
-    let (indexed_tx, index_open) = match state.indexer.tx_by_id(&tx_id) {
-        Ok(tx) => (tx, true),
-        Err(error) if error.is_store_unavailable() => (None, false),
-        Err(error) => return internal_error(&format!("indexer read failed: {error}")),
+    let confirmed = |tx: &IndexedErgoTransaction| match build_tx_detail_confirmed(&state, tx) {
+        Ok(d) => Json(d).into_response(),
+        Err(detail) => internal_error(&detail),
     };
-    if let Some(tx) = indexed_tx {
-        return match build_tx_detail_confirmed(&state, &tx) {
-            Ok(d) => Json(d).into_response(),
-            Err(detail) => internal_error(&detail),
-        };
-    }
+    let read_failed = |error| internal_error(&format!("indexer read failed: {error}"));
+    let index_open = match state.indexer.tx_by_id(&tx_id) {
+        Ok(Some(tx)) => return confirmed(&tx),
+        Ok(None) => true,
+        Err(error) if error.is_store_unavailable() => false,
+        Err(error) => return read_failed(error),
+    };
     if let Some((bytes, pool_outputs)) = state.mempool.pool_tx_detail(&tx_id) {
         return match build_tx_detail_unconfirmed(&state, &tx_id_hex, &bytes, &pool_outputs) {
             Ok(d) => Json(d).into_response(),
@@ -230,6 +230,12 @@ pub async fn tx_detail_handler(
     if !index_open {
         if let Some(refusal) = not_caught_up(&state) {
             return refusal;
+        }
+        // The store opened since the lookup above, so that one says nothing.
+        match state.indexer.tx_by_id(&tx_id) {
+            Ok(Some(tx)) => return confirmed(&tx),
+            Ok(None) => {}
+            Err(error) => return read_failed(error),
         }
     }
     not_found("transaction not found")

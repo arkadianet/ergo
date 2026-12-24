@@ -40,6 +40,8 @@ pub(super) struct CompatLimits {
     pub governor: Arc<Governor>,
     pub reads: BlockingReads,
     pub security: Option<Arc<ApiSecurity>>,
+    /// Height of the best header.
+    pub header_tip: Arc<dyn Fn() -> u32 + Send + Sync>,
 }
 
 impl CompatLimits {
@@ -68,7 +70,8 @@ struct Plan {
     lane: Option<ReadLane>,
 }
 
-fn plan(route: &str, params: &Params) -> Plan {
+/// `header_tip` is called only for a route whose cost depends on it.
+fn plan(route: &str, params: &Params, header_tip: impl FnOnce() -> u32) -> Plan {
     use RouteClass::{CheapRead, Compute, HeavyRead};
     let plan = |class, rows, lane| Plan {
         class,
@@ -87,10 +90,11 @@ fn plan(route: &str, params: &Params) -> Plan {
         "/blocks/lastHeaders/{count}" => scan(params.number("count").unwrap_or(0).max(0) as u64),
         "/blocks/chainSlice" => {
             let from = params.number("fromHeight").unwrap_or(1).max(0);
-            // A negative upper height reads down from the tip.
             let to = params.number("toHeight").unwrap_or(MAX_ROWS as i64);
-            let rows = if to < 0 { MAX_ROWS as i64 } else { to - from };
-            scan((rows.max(0) as u64 + 1).min(MAX_ROWS))
+            // An upper height without a header reads down from the tip.
+            let tip = i64::from(header_tip());
+            let top = if (1..=tip).contains(&to) { to } else { tip };
+            scan((top.saturating_sub(from).max(0) as u64 + 1).min(MAX_ROWS))
         }
         "/blocks/headerIds" | "/blockchain/block/byHeaderIds" => {
             by_ids(ROWS_PER_BLOCK, ReadLane::Scan)
@@ -170,7 +174,9 @@ impl Params {
 async fn limit(State(limits): State<CompatLimits>, mut req: Request, next: Next) -> Response {
     let params = Params::of(&mut req).await;
     let route = req.extensions().get::<MatchedPath>();
-    let plan = plan(route.map_or("", MatchedPath::as_str), &params);
+    let plan = plan(route.map_or("", MatchedPath::as_str), &params, || {
+        (limits.header_tip)()
+    });
     let payer = if limits.exempt(&req) {
         None
     } else {
@@ -280,7 +286,7 @@ mod tests {
 
     fn plan_for(route: &str, params: &[(&str, &str)]) -> Plan {
         let owned = params.iter().map(|(k, v)| (k.to_string(), v.to_string()));
-        plan(route, &Params(owned.collect()))
+        plan(route, &Params(owned.collect()), || 1_000_000)
     }
 
     #[test]
@@ -294,6 +300,17 @@ mod tests {
                 100,
             ),
             ("/blocks/chainSlice", vec![("toHeight", "-1")], 16_384),
+            (
+                "/blocks/chainSlice",
+                vec![("fromHeight", "0"), ("toHeight", "0")],
+                16_384,
+            ),
+            // Past the tip of 1,000,000 the slice ends at the tip.
+            (
+                "/blocks/chainSlice",
+                vec![("fromHeight", "999991"), ("toHeight", "1000100")],
+                10,
+            ),
             (
                 "/blocks/chainSlice",
                 vec![("toHeight", "9223372036854775807")],
@@ -351,6 +368,7 @@ mod tests {
             .unwrap(),
             reads: BlockingReads::for_compat(),
             security: security.map(Arc::new),
+            header_tip: Arc::new(|| 1_000_000),
         };
         let thread = || format!("{:?}", std::thread::current().id());
         let router = axum::Router::new()
@@ -528,6 +546,7 @@ mod tests {
             governor: Governor::new(Default::default()).unwrap(),
             reads: BlockingReads::for_compat(),
             security: None,
+            header_tip: Arc::new(|| 1_000_000),
         };
         limits.reads.close();
         let router = axum::Router::new().route(
