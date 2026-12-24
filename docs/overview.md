@@ -349,7 +349,7 @@ utxo_bootstrap = true
 nipopow_bootstrap = true
 ```
 
-End-to-end this has been measured at roughly 20 minutes on mainnet versus a
+End-to-end this has been measured at 27 minutes on mainnet versus a
 multi-hour full IBD. Operators should still cross-check the installed UTXO root
 against a known-good manifest before treating the state as authoritative — the
 Mode 2 trust anchor is provisional pending a Scala-oracle vector.

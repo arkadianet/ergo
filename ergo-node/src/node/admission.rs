@@ -12,7 +12,8 @@ use ergo_mempool::types::{MempoolAction, TxSource};
 use ergo_mempool::{AdmissionOutcome, CheckOutcome, ErgoValidator, RejectReason, ValidationErr};
 use ergo_p2p::peer::{PeerId, Penalty};
 use ergo_p2p::types::ModifierTypeId;
-use ergo_sync::coordinator::Action;
+use ergo_state::ChainStateRead;
+use ergo_sync::coordinator::{Action, TxDelivery};
 use tracing::{debug, warn};
 
 use super::tip_context::build_tip_context;
@@ -90,21 +91,133 @@ pub(super) fn route_mempool_actions(
     out
 }
 
+/// What a peer transaction's rejection means for fetching the id again.
+///
+/// The id does not cover input proofs. A reason the proofs cannot change
+/// settles the id; one that comes from this copy or this peer leaves another
+/// announcer to try; one that comes from the pool or chain as it is now holds
+/// for every copy, but may pass. The first two follow the scopes the
+/// invalidation cache records.
+fn delivery_after_rejection(reason: &RejectReason) -> TxDelivery {
+    match reason {
+        RejectReason::Duplicate
+        | RejectReason::KnownInvalid
+        | RejectReason::Structural
+        | RejectReason::BelowMinFee
+        | RejectReason::StorageRentPolicy => TxDelivery::Settled,
+        RejectReason::SizeLimit
+        | RejectReason::Deserialize
+        | RejectReason::NonCanonical
+        | RejectReason::IbdGated
+        | RejectReason::PeerBudgetExhausted
+        | RejectReason::GlobalBudgetExhausted => TxDelivery::TryAnotherPeer,
+        RejectReason::Disabled
+        | RejectReason::TipUnready
+        | RejectReason::RecentlyUnresolved
+        | RejectReason::UnresolvedInput
+        | RejectReason::UnresolvedDataInput
+        | RejectReason::DoubleSpendLoser
+        | RejectReason::PoolFull
+        | RejectReason::InsertCollision => TxDelivery::HoldOff,
+        RejectReason::ValidationFailed { kind } => match kind {
+            ValidationErr::Structural
+            | ValidationErr::MonetaryFailed
+            | ValidationErr::ReemissionPolicy => TxDelivery::Settled,
+            ValidationErr::Deserialize
+            | ValidationErr::NonCanonical
+            | ValidationErr::ScriptFailed
+            | ValidationErr::ScriptPolicy
+            | ValidationErr::CostExceeded
+            | ValidationErr::Other(_) => TxDelivery::TryAnotherPeer,
+            ValidationErr::UnresolvedInput | ValidationErr::UnresolvedDataInput => {
+                TxDelivery::HoldOff
+            }
+        },
+    }
+}
+
+/// Whether admission read the bytes before refusing them, so that the same
+/// bytes from another peer would fail the same way on this tip.
+fn is_verdict_on_the_copy(reason: &RejectReason) -> bool {
+    delivery_after_rejection(reason) == TxDelivery::TryAnotherPeer
+        && !matches!(
+            reason,
+            RejectReason::IbdGated
+                | RejectReason::PeerBudgetExhausted
+                | RejectReason::GlobalBudgetExhausted
+        )
+}
+
+/// Run a transaction delivered by `peer` through admission and record with the
+/// coordinator what that means for fetching `tx_id`.
+pub(super) fn admit_delivered_transaction(
+    state: &mut NodeState,
+    peer: PeerId,
+    tx_id: &[u8; 32],
+    tx_bytes: &[u8],
+    now: Instant,
+) -> Vec<Action> {
+    let tip = state.store.chain_state_meta().best_full_block_id;
+    let bytes_hash = *ergo_primitives::digest::blake2b256(tx_bytes).as_bytes();
+    let (reason, actions) = if state
+        .coordinator
+        .is_failed_transaction_copy(&bytes_hash, &tip)
+    {
+        debug!(
+            peer = %peer,
+            tx = %hex::encode(tx_id),
+            outcome = "already_failed",
+            "modifier received",
+        );
+        (None, Vec::new())
+    } else {
+        let (outcome, actions) = admit_transaction(state, peer, tx_bytes, now);
+        match outcome {
+            AdmissionOutcome::Admitted { .. } => {
+                state
+                    .coordinator
+                    .on_transaction_outcome(peer, tx_id, TxDelivery::Settled, now);
+                return actions;
+            }
+            AdmissionOutcome::Rejected { reason } => (Some(reason), actions),
+        }
+    };
+    let delivery = reason
+        .as_ref()
+        .map_or(TxDelivery::TryAnotherPeer, delivery_after_rejection);
+    if reason.as_ref().is_some_and(is_verdict_on_the_copy) {
+        state
+            .coordinator
+            .note_failed_transaction_copy(bytes_hash, tip);
+    }
+    state
+        .coordinator
+        .on_transaction_outcome(peer, tx_id, delivery, now);
+    actions
+}
+
 pub(super) fn admit_transaction(
     state: &mut NodeState,
     peer: PeerId,
     tx_bytes: &[u8],
     now: Instant,
-) -> Vec<Action> {
+) -> (AdmissionOutcome, Vec<Action>) {
     let owned = match build_tip_context(state) {
         Some(o) => o,
         // Too early in bootstrap to validate anything — mempool tick
         // will IBD-gate us anyway. Drop silently; peer gets no
         // penalty because this is our problem, not theirs.
-        None => return Vec::new(),
+        None => {
+            return (
+                AdmissionOutcome::Rejected {
+                    reason: RejectReason::TipUnready,
+                },
+                Vec::new(),
+            )
+        }
     };
     let size = tx_bytes.len();
-    let actions = {
+    let (outcome, actions) = {
         let tip_ctx = owned.as_mempool_ctx(
             state
                 .store
@@ -151,9 +264,9 @@ pub(super) fn admit_transaction(
                 );
             }
         }
-        actions
+        (outcome, actions)
     };
-    route_mempool_actions(state, actions)
+    (outcome, route_mempool_actions(state, actions))
 }
 
 /// Classify an incoming `POST /transactions*` / `/api/v1/mempool/*`

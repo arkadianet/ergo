@@ -829,10 +829,10 @@ fn timeout_reassigns_to_different_peer() {
 
 #[test]
 fn timed_out_transaction_is_forgotten_without_penalty() {
-    // Scala parity (checkDelivery): a timed-out MEMPOOL TRANSACTION is just
-    // forgotten — a tx may legitimately have left the peer's mempool, so the
-    // peer is NOT penalized and the tx is NOT re-requested. The tracker must
-    // also stop tracking the forgotten id entirely.
+    // A timed-out MEMPOOL TRANSACTION may legitimately have left the peer's
+    // mempool, so the peer is NOT penalized (Scala checkDelivery) and the tx is
+    // NOT asked of a peer that never announced it. The tracker must also stop
+    // tracking the forgotten id entirely.
     let mut coord = SyncCoordinator::new(0);
     let now = Instant::now();
     let p1 = peer(9030);
@@ -868,6 +868,8 @@ fn timed_out_transaction_is_forgotten_without_penalty() {
             .any(|a| matches!(a, Action::SendToPeer { code: 22, .. })),
         "a timed-out tx must NOT be re-requested"
     );
+    let (refetched, count) = coord.refetch_transactions(later, |_, _| super::TxSource::Ask);
+    assert!(refetched.is_empty() && count == 0, "p2 never announced it");
     assert!(
         !actions
             .iter()
@@ -2557,7 +2559,8 @@ fn parseable_header_at(height: u32, salt: u8) -> (Vec<u8>, [u8; 32]) {
         state_root: ADDigest::from_bytes(state_root_bytes),
         transactions_root: Digest32::from_bytes(root(0x77)),
         timestamp: 1_700_000_000_000 + u64::from(height),
-        n_bits: 0x1d00ffff,
+        // Difficulty 1, so the solution satisfies its own target.
+        n_bits: 0x0101_0000,
         height,
         extension_root: Digest32::from_bytes(root(0xEE)),
         votes: [0u8; 3],
@@ -3070,6 +3073,7 @@ fn on_transaction_received_ignores_duplicate_after_accept() {
     let now = Instant::now();
     let _ = coord.request_transactions(peer(1), &[mk(40)], now);
     let _ = coord.on_transaction_received(peer(1), &mk(40), now);
+    coord.on_transaction_outcome(peer(1), &mk(40), TxDelivery::Settled, now);
     let verdict = coord.on_transaction_received(peer(1), &mk(40), now);
     assert!(matches!(
         verdict,
@@ -3960,4 +3964,130 @@ mod v2_sync_deep_headers {
         assert_eq!(sent_heights(64).len(), 46, "height 0 is not a header");
         assert_eq!(sent_heights(30).len(), 30);
     }
+}
+
+// ----- SyncInfo V2 tip proof of work -----
+
+/// Captured mainnet headers around both Autolykos versions, as wire bytes.
+fn mainnet_headers() -> Vec<Vec<u8>> {
+    let data = std::fs::read_to_string("../test-vectors/mainnet/headers_v2_curated.json").unwrap();
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&data).unwrap();
+    rows.iter()
+        .map(|row| hex::decode(row["bytes"].as_str().unwrap()).unwrap())
+        .collect()
+}
+
+fn claim(chain: &MockChain, tip: Vec<u8>) -> (PeerSyncSnapshot, Vec<Action>) {
+    let mut coord = SyncCoordinator::new(0);
+    let actions = coord.on_sync_info(
+        peer(1),
+        SyncVersion::V2,
+        &SyncInfo::V2 { headers: vec![tip] },
+        chain,
+        Instant::now(),
+    );
+    (coord.peer_sync[&peer(1)].clone(), actions)
+}
+
+#[test]
+fn sync_claim_with_a_worked_tip_header_is_classified_by_its_height() {
+    let chain = MockChain::new(100, 100);
+    for bytes in mainnet_headers() {
+        let (snapshot, _) = claim(&chain, bytes);
+        assert_eq!(snapshot.status, ergo_p2p::sync::PeerChainStatus::Older);
+        assert!(snapshot.height_from_header);
+    }
+}
+
+#[test]
+fn sync_claim_whose_tip_header_lacks_work_is_handled_like_an_unparseable_one() {
+    let chain = MockChain::new(100, 100);
+    let describe = |actions: Vec<Action>| format!("{actions:?}");
+    let (_, malformed) = claim(&chain, vec![0xff, 0x00]);
+    let malformed = describe(malformed);
+    for mut bytes in mainnet_headers() {
+        // The timestamp is covered by the proof of work.
+        let mut header =
+            ergo_ser::header::read_header(&mut ergo_primitives::reader::VlqReader::new(&bytes))
+                .unwrap();
+        header.timestamp += 1;
+        bytes = ergo_ser::header::serialize_header(&header).unwrap().0;
+
+        let (snapshot, actions) = claim(&chain, bytes);
+        assert_eq!(snapshot.status, ergo_p2p::sync::PeerChainStatus::Unknown);
+        assert_eq!(snapshot.peer_height, None);
+        // No header is requested or validated, and nobody is penalized.
+        assert_eq!(describe(actions), malformed);
+    }
+}
+
+#[test]
+fn sync_claim_with_a_stored_tip_header_is_not_checked_again() {
+    let mut chain = MockChain::new(100, 100);
+    let mut header = ergo_ser::header::read_header(&mut ergo_primitives::reader::VlqReader::new(
+        &mainnet_headers()[0],
+    ))
+    .unwrap();
+    header.timestamp += 1;
+    let (bytes, id) = ergo_ser::header::serialize_header(&header).unwrap();
+    chain.add_best_chain_header(header.height, *id.as_bytes());
+    chain.best_header_id = *id.as_bytes();
+    chain.best_header_height = header.height;
+    let (snapshot, _) = claim(&chain, bytes);
+    assert_eq!(snapshot.status, ergo_p2p::sync::PeerChainStatus::Equal);
+}
+
+#[test]
+fn sync_tip_work_is_checked_at_most_once_per_interval_and_peer() {
+    let chain = MockChain::new(100, 100);
+    let mut coord = SyncCoordinator::new(0);
+    let worked = mainnet_headers().remove(1);
+    let mut header =
+        ergo_ser::header::read_header(&mut ergo_primitives::reader::VlqReader::new(&worked))
+            .unwrap();
+    header.timestamp += 1;
+    let unworked = ergo_ser::header::serialize_header(&header).unwrap().0;
+    let mut status = |port, tip: &[u8], now| {
+        coord.on_sync_info(
+            peer(port),
+            SyncVersion::V2,
+            &SyncInfo::V2 {
+                headers: vec![tip.to_vec()],
+            },
+            &chain,
+            now,
+        );
+        coord.peer_sync[&peer(port)].status
+    };
+    use ergo_p2p::sync::PeerChainStatus::{Older, Unknown};
+    let start = Instant::now();
+    assert_eq!(status(1, &unworked, start), Unknown);
+    let soon = start + Duration::from_secs(1);
+    assert_eq!(status(1, &worked, soon), Unknown, "not checked yet");
+    assert_eq!(
+        status(2, &worked, soon),
+        Older,
+        "other peers are unaffected"
+    );
+    // The same tip keeps its result; another one does not inherit it.
+    let next = soon + Duration::from_secs(1);
+    assert_eq!(status(2, &worked, next), Older);
+    assert_eq!(status(2, &unworked, next), Unknown);
+    assert_eq!(status(2, &worked, next), Older);
+    let later = start + Duration::from_secs(5);
+    assert_eq!(status(1, &worked, later), Older);
+
+    // A reconnected peer starts afresh.
+    assert_eq!(status(3, &unworked, later), Unknown);
+    coord.on_peer_disconnected(&peer(3), later, &[]);
+    coord.on_sync_info(
+        peer(3),
+        SyncVersion::V2,
+        &SyncInfo::V2 {
+            headers: vec![worked],
+        },
+        &chain,
+        later,
+    );
+    assert_eq!(coord.peer_sync[&peer(3)].status, Older);
 }

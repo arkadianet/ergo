@@ -132,6 +132,14 @@ fn reconstructed_to_avl(rec: &crate::avl::snapshot_codec::ReconstructedNode) -> 
 pub(crate) const MODIFIER_INDEX_BACKFILL_DONE_V1: &str = "modifier_index_backfill_done_v1";
 pub(crate) const MODIFIER_INDEX_BACKFILL_DONE_VAL: &[u8] = b"1";
 
+/// STATE_META key holding the NiPoPoW proof chain: 36-byte records of
+/// height (u32 BE) and header id, ascending, up to the proof's suffix head.
+/// Parent links stop at the heights the proof did not carry; this row says
+/// which header of the SAME chain stands at each height below such a stop.
+/// Written with the proof and never changed, so a fork stored later at one of
+/// these heights cannot take a proof header's place.
+pub(crate) const POPOW_CHAIN_KEY: &str = "popow_chain";
+
 /// Sentinel set in `STATE_META` after a successful
 /// `back_fill_headers_by_height_index` run. Same short-circuit
 /// semantics as `MODIFIER_INDEX_BACKFILL_DONE_V1`: once present, future
@@ -2579,6 +2587,12 @@ impl StateStore {
         self.headers.get_header_id_at_height(height)
     }
 
+    /// Id of the header the applied NiPoPoW proof carries at `height`, or
+    /// `None` when the store holds no proof or the proof skips that height.
+    pub fn popow_chain_id_at_height(&self, height: u32) -> Result<Option<[u8; 32]>, StateError> {
+        self.headers.popow_chain_id_at_height(height)
+    }
+
     /// Header ID on the fully applied chain at `height`, as committed in
     /// `CHAIN_INDEX`. Queued persistence is not visible until commit. Use a
     /// `CommittedSnapshot` when several reads must share one frozen view.
@@ -3154,9 +3168,10 @@ impl StateStore {
     }
 
     /// Last 10 applied headers, tip-first (index 0 = best-full-block tip,
-    /// index 9 = tip - 9). Reads `CHAIN_INDEX` (the applied chain) and
-    /// `HEADERS`. Used by the mining candidate generator to construct
-    /// `CONTEXT.headers` for script validation.
+    /// index 9 = tip - 9). Follows parent ids through `HEADERS`, so it also
+    /// works right after a UTXO snapshot install. Used by the mining
+    /// candidate generator to construct `CONTEXT.headers` for script
+    /// validation.
     ///
     /// Returns an error if fewer than 10 applied entries exist (only
     /// possible during early IBD). Mining is gated on synced(tip) so this
@@ -3173,50 +3188,11 @@ impl StateStore {
             });
         }
         let read_txn = self.db.begin_read()?;
-        let chain_table = read_txn.open_table(CHAIN_INDEX)?;
-        let headers_table = read_txn.open_table(HEADERS)?;
-
-        // Newest first.
-        let mut headers: Vec<ergo_ser::header::Header> = Vec::with_capacity(10);
-        for h in (tip_h - 9..=tip_h).rev() {
-            let id_guard = chain_table
-                .get(h as u64)?
-                .ok_or(StateError::AppliedChainGap { at_height: h })?;
-            let id_bytes = id_guard.value();
-            if id_bytes.len() != 32 {
-                return Err(StateError::DbCorruption {
-                    table: "chain_index",
-                    key: hex::encode((h as u64).to_be_bytes()),
-                    reason: format!("row has len {} (expected 32)", id_bytes.len()),
-                });
-            }
-            let hdr_guard =
-                headers_table
-                    .get(id_bytes)?
-                    .ok_or_else(|| StateError::DbCorruption {
-                        table: "headers",
-                        key: hex::encode(id_bytes),
-                        reason: format!("applied-chain header missing at h={h}"),
-                    })?;
-            let mut r = ergo_primitives::reader::VlqReader::new(hdr_guard.value());
-            // The id came from CHAIN_INDEX and HEADERS confirmed the
-            // row exists; a decode failure on that row is cross-table
-            // corruption rather than a codec-edge error.
-            let header =
-                ergo_ser::header::read_header(&mut r).map_err(|e| StateError::DbCorruption {
-                    table: "headers",
-                    key: hex::encode(id_bytes),
-                    reason: format!("last_applied_chain_window_10: header decode at h={h}: {e}"),
-                })?;
-            headers.push(header);
-        }
-        let arr: [ergo_ser::header::Header; 10] =
-            headers
-                .try_into()
-                .map_err(|_| StateError::InternalInvariant {
-                    what: "last_applied_chain_window_10: built window with size != 10",
-                })?;
-        Ok(arr)
+        snapshot::applied_header_window_10(
+            &read_txn.open_table(HEADERS)?,
+            self.chain_state.best_full_block_id,
+            tip_h,
+        )
     }
 
     /// If the hci_version sentinel is absent, rebuild HEADER_CHAIN_INDEX via

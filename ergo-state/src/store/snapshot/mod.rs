@@ -40,7 +40,7 @@ use redb::{Database, ReadTransaction, ReadableTable};
 
 use super::meta::StateMeta;
 use super::{
-    StateError, StateStore, AVL_NODES, BLOCK_SECTIONS, CHAIN_INDEX, CHAIN_STATE_META, HEADERS,
+    StateError, StateStore, AVL_NODES, BLOCK_SECTIONS, CHAIN_STATE_META, HEADERS,
     HEADER_CHAIN_INDEX, MODE2_TRUST_FIRST_EPOCH_KEY, STATE_META,
 };
 use crate::active_params;
@@ -254,6 +254,12 @@ impl CommittedSnapshot {
         crate::reader::applied_header_id_in_txn(&self.txn, height)
     }
 
+    /// Id of the header the applied NiPoPoW proof carries at `height`, read in
+    /// the held transaction; mirrors `StateStore::popow_chain_id_at_height`.
+    pub fn popow_chain_id_at_height(&self, height: u32) -> Result<Option<[u8; 32]>, StateError> {
+        crate::header_store::popow_chain_id_in_txn(&self.txn, height)
+    }
+
     /// Serialized block-section bytes by modifier_id (extension /
     /// block-transactions / AD-proofs section), or `None` if absent.
     /// Reads `BLOCK_SECTIONS` in the held transaction; mirrors
@@ -295,44 +301,11 @@ impl CommittedSnapshot {
                 observed: tip_h,
             });
         }
-        let chain_table = self.txn.open_table(CHAIN_INDEX)?;
-        let headers_table = self.txn.open_table(HEADERS)?;
-
-        let mut headers: Vec<Header> = Vec::with_capacity(10);
-        for h in (tip_h - 9..=tip_h).rev() {
-            let id_guard = chain_table
-                .get(h as u64)?
-                .ok_or(StateError::AppliedChainGap { at_height: h })?;
-            let id_bytes = id_guard.value();
-            if id_bytes.len() != 32 {
-                return Err(StateError::DbCorruption {
-                    table: "chain_index",
-                    key: hex::encode((h as u64).to_be_bytes()),
-                    reason: format!("row has len {} (expected 32)", id_bytes.len()),
-                });
-            }
-            let hdr_guard =
-                headers_table
-                    .get(id_bytes)?
-                    .ok_or_else(|| StateError::DbCorruption {
-                        table: "headers",
-                        key: hex::encode(id_bytes),
-                        reason: format!("applied-chain header missing at h={h}"),
-                    })?;
-            let mut r = VlqReader::new(hdr_guard.value());
-            let header =
-                ergo_ser::header::read_header(&mut r).map_err(|e| StateError::DbCorruption {
-                    table: "headers",
-                    key: hex::encode(id_bytes),
-                    reason: format!("last_headers_window: header decode at h={h}: {e}"),
-                })?;
-            headers.push(header);
-        }
-        headers
-            .try_into()
-            .map_err(|_| StateError::InternalInvariant {
-                what: "CommittedSnapshot::last_headers_window: built window with size != 10",
-            })
+        applied_header_window_10(
+            &self.txn.open_table(HEADERS)?,
+            self.chain_state.best_full_block_id,
+            tip_h,
+        )
     }
 
     pub fn last_ancestor_header_window_with_ids(
@@ -343,56 +316,12 @@ impl CommittedSnapshot {
         if count == 0 {
             return Ok(Vec::new());
         }
-        let first_height = tip_height + 1 - count as u32;
-        let headers_table = self.txn.open_table(HEADERS)?;
-        let mut current_id = self.chain_state.best_full_block_id;
-        let mut headers = Vec::with_capacity(count);
-        for expected_height in (first_height..=tip_height).rev() {
-            let bytes = headers_table.get(current_id.as_slice())?.ok_or_else(|| {
-                StateError::DbCorruption {
-                    table: "headers",
-                    key: hex::encode(current_id),
-                    reason: format!("missing ancestor header at h={expected_height}"),
-                }
-            })?;
-            let raw = bytes.value().to_vec();
-            let actual_id = *blake2b256(&raw).as_bytes();
-            if actual_id != current_id {
-                return Err(StateError::DbCorruption {
-                    table: "headers",
-                    key: hex::encode(current_id),
-                    reason: format!("header id does not match bytes at h={expected_height}"),
-                });
-            }
-            let mut reader = VlqReader::new(&raw);
-            let header = ergo_ser::header::read_header(&mut reader).map_err(|error| {
-                StateError::DbCorruption {
-                    table: "headers",
-                    key: hex::encode(current_id),
-                    reason: format!("header decode at h={expected_height}: {error}"),
-                }
-            })?;
-            if !reader.is_empty() {
-                return Err(StateError::DbCorruption {
-                    table: "headers",
-                    key: hex::encode(current_id),
-                    reason: format!("header has trailing bytes at h={expected_height}"),
-                });
-            }
-            if header.height != expected_height {
-                return Err(StateError::DbCorruption {
-                    table: "headers",
-                    key: hex::encode(current_id),
-                    reason: format!(
-                        "header height {} does not match expected {expected_height}",
-                        header.height
-                    ),
-                });
-            }
-            current_id = *header.parent_id.as_bytes();
-            headers.push((header, actual_id));
-        }
-        Ok(headers)
+        applied_headers_by_parent(
+            &self.txn.open_table(HEADERS)?,
+            self.chain_state.best_full_block_id,
+            tip_height,
+            count,
+        )
     }
 
     /// The last up-to-10 applied-chain headers walked by parent id, tip-first.
@@ -1088,6 +1017,84 @@ impl StateStore {
     pub fn committed_snapshot(&self) -> Result<Option<CommittedSnapshot>, StateError> {
         CommittedSnapshot::open(&self.db)
     }
+}
+
+/// The `count` applied-chain headers ending at the full-block tip, tip-first,
+/// with their ids. Follows parent ids through `HEADERS`, so the headers below
+/// an installed UTXO snapshot, which have no applied-chain index row, are
+/// found too.
+fn applied_headers_by_parent(
+    headers_table: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    tip_id: [u8; 32],
+    tip_height: u32,
+    count: usize,
+) -> Result<Vec<(Header, [u8; 32])>, StateError> {
+    let first_height = tip_height + 1 - count as u32;
+    let mut current_id = tip_id;
+    let mut headers = Vec::with_capacity(count);
+    for expected_height in (first_height..=tip_height).rev() {
+        let bytes =
+            headers_table
+                .get(current_id.as_slice())?
+                .ok_or_else(|| StateError::DbCorruption {
+                    table: "headers",
+                    key: hex::encode(current_id),
+                    reason: format!("missing ancestor header at h={expected_height}"),
+                })?;
+        let raw = bytes.value().to_vec();
+        let actual_id = *blake2b256(&raw).as_bytes();
+        if actual_id != current_id {
+            return Err(StateError::DbCorruption {
+                table: "headers",
+                key: hex::encode(current_id),
+                reason: format!("header id does not match bytes at h={expected_height}"),
+            });
+        }
+        let mut reader = VlqReader::new(&raw);
+        let header = ergo_ser::header::read_header(&mut reader).map_err(|error| {
+            StateError::DbCorruption {
+                table: "headers",
+                key: hex::encode(current_id),
+                reason: format!("header decode at h={expected_height}: {error}"),
+            }
+        })?;
+        if !reader.is_empty() {
+            return Err(StateError::DbCorruption {
+                table: "headers",
+                key: hex::encode(current_id),
+                reason: format!("header has trailing bytes at h={expected_height}"),
+            });
+        }
+        if header.height != expected_height {
+            return Err(StateError::DbCorruption {
+                table: "headers",
+                key: hex::encode(current_id),
+                reason: format!(
+                    "header height {} does not match expected {expected_height}",
+                    header.height
+                ),
+            });
+        }
+        current_id = *header.parent_id.as_bytes();
+        headers.push((header, actual_id));
+    }
+    Ok(headers)
+}
+
+/// The ten applied headers ending at the full-block tip (height at least 10).
+pub(super) fn applied_header_window_10(
+    headers_table: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    tip_id: [u8; 32],
+    tip_height: u32,
+) -> Result<[Header; 10], StateError> {
+    applied_headers_by_parent(headers_table, tip_id, tip_height, 10)?
+        .into_iter()
+        .map(|(header, _)| header)
+        .collect::<Vec<_>>()
+        .try_into()
+        .map_err(|_| StateError::InternalInvariant {
+            what: "applied_header_window_10: built window with size != 10",
+        })
 }
 
 #[cfg(test)]

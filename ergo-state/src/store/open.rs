@@ -418,6 +418,7 @@ impl StateStore {
             crate::wallet::migrate_schema(&store.db)?;
         }
         store.backfill_header_chain_index_if_needed()?;
+        store.repair_popow_sparse_layout_if_needed()?;
         store.reconcile_voted_params()?;
         store.migrate_voted_params_codec_v2_if_needed()?;
         store.refresh_cached_active_params()?;

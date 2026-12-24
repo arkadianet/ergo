@@ -284,32 +284,25 @@ impl SyncExecutor {
                 // peers ship us the missing parent for the fork-stitch case.
                 self.request_orphan_root_parents_throttled(store, coordinator, now)
             }
-            Err(HeaderProcessError::EpochContextIncomplete { height, .. }) => {
-                // Local context gap (older epoch ancestors missing for
-                // EIP-37 difficulty recalculation). Not peer
-                // misbehavior — buffer + retry once more ancestors
-                // arrive. Empirically unreachable on mainnet/testnet
-                // preset; matters for custom configs and partial-window
-                // recovery.
-                warn!(
-                    height,
-                    peer = %peer,
-                    "epoch context incomplete; buffering header for retry (no peer penalty)",
-                );
-                let context_parent = pre_for_buffer.parent_id();
-                let kept = self.buffer_or_defer_orphan_header(
+            Err(HeaderProcessError::EpochContextIncomplete {
+                height, missing_id, ..
+            }) => {
+                // An ancestor the difficulty recalculation reads is not
+                // stored. Not peer misbehavior: buffer the header, ask for
+                // the ancestor, retry once it arrives.
+                if self.buffer_context_blocked_header(
                     peer,
                     pre_for_buffer,
                     header_bytes.to_vec(),
-                    header_id,
-                    header_height,
+                    height,
+                    missing_id,
                     store,
                     coordinator,
-                );
-                if kept {
-                    self.context_retry_parents.insert(context_parent);
+                ) {
+                    self.request_orphan_root_parents_throttled(store, coordinator, now)
+                } else {
+                    Vec::new()
                 }
-                Vec::new()
             }
             Err(e) => {
                 report_header_failure(store, peer, "finalize_header", &e);
@@ -438,27 +431,22 @@ impl SyncExecutor {
                                 coordinator,
                             );
                         }
-                        Err(HeaderProcessError::EpochContextIncomplete { height, .. }) => {
-                            // Local context gap, not peer misbehavior —
-                            // see single-header path for rationale.
-                            warn!(
-                                height,
-                                peer = %peer,
-                                "epoch context incomplete; buffering header for retry (no peer penalty)",
-                            );
-                            let context_parent = pre_for_buffer.parent_id();
-                            let kept = self.buffer_or_defer_orphan_header(
+                        Err(HeaderProcessError::EpochContextIncomplete {
+                            height,
+                            missing_id,
+                            ..
+                        }) => {
+                            // Local context gap, not peer misbehavior; the
+                            // orphan drain below asks for the ancestor.
+                            self.buffer_context_blocked_header(
                                 peer,
                                 pre_for_buffer,
                                 bytes,
-                                header_id,
-                                header_height,
+                                height,
+                                missing_id,
                                 store,
                                 coordinator,
                             );
-                            if kept {
-                                self.context_retry_parents.insert(context_parent);
-                            }
                         }
                         Err(e) => {
                             report_header_failure(store, peer, "finalize_header_batch", &e);
@@ -636,29 +624,20 @@ impl SyncExecutor {
                         coordinator,
                     );
                 }
-                Err(HeaderProcessError::EpochContextIncomplete { .. }) => {
-                    // Drain-path equivalent of the single-header /
-                    // batch handlers: epoch context still missing on
-                    // retry, re-buffer rather than silently drop. Must
-                    // come BEFORE the `Err(_) => drop invalid` arm
-                    // below — without this match, an EIP-37 boundary
-                    // header that re-fails on drain would be
-                    // permanently lost. Empirically unreachable on
-                    // mainnet/testnet preset; matters for custom
-                    // configs and partial-window recovery.
-                    let context_parent = pre_for_buffer.parent_id();
-                    let kept = self.buffer_or_defer_orphan_header(
+                Err(HeaderProcessError::EpochContextIncomplete {
+                    height, missing_id, ..
+                }) => {
+                    // Still blocked on retry: keep it, or the boundary header
+                    // would be lost for good.
+                    self.buffer_context_blocked_header(
                         peer,
                         pre_for_buffer,
                         bytes,
-                        header_id,
-                        header_height,
+                        height,
+                        missing_id,
                         store,
                         coordinator,
                     );
-                    if kept {
-                        self.context_retry_parents.insert(context_parent);
-                    }
                 }
                 Err(
                     e @ (HeaderProcessError::CheckpointMismatch { .. }
@@ -730,9 +709,50 @@ impl SyncExecutor {
     ) -> HashSet<[u8; 32]> {
         let mut eligible = newly_installed.clone();
         if !newly_installed.is_empty() {
-            eligible.extend(std::mem::take(&mut self.context_retry_parents));
+            eligible.extend(std::mem::take(&mut self.context_retry_parents).into_keys());
         }
         eligible
+    }
+
+    /// Buffer a header whose difficulty context is not stored and remember
+    /// the ancestor to ask peers for. Warns once per header, not per retry.
+    /// Returns whether the header was kept.
+    #[allow(clippy::too_many_arguments)]
+    fn buffer_context_blocked_header(
+        &mut self,
+        peer: PeerId,
+        pre: header_proc::PreValidatedHeader,
+        bytes: Vec<u8>,
+        height: u32,
+        missing_id: Option<[u8; 32]>,
+        store: &ergo_state::StateBackendKind,
+        coordinator: &mut SyncCoordinator,
+    ) -> bool {
+        let header_id = *pre.header_id();
+        let parent_id = pre.parent_id();
+        if !self.buffer_or_defer_orphan_header(
+            peer,
+            pre,
+            bytes,
+            header_id,
+            height,
+            store,
+            coordinator,
+        ) {
+            return false;
+        }
+        self.context_retry_parents.insert(parent_id, missing_id);
+        if self.last_context_blocked.replace(header_id) != Some(header_id) {
+            warn!(
+                height,
+                header_id = %hex::encode(header_id),
+                missing_ancestor = %missing_id.map(hex::encode).unwrap_or_default(),
+                peer = %peer,
+                "header difficulty needs an ancestor this node has not stored; \
+                 requesting it and holding the header (no peer penalty)",
+            );
+        }
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -747,11 +767,14 @@ impl SyncExecutor {
         coordinator: &mut SyncCoordinator,
     ) -> bool {
         if self.should_buffer_orphan_header(height, store, coordinator) {
-            let parent_id = pre.parent_id();
-            self.orphan_headers
-                .entry(parent_id)
-                .or_default()
-                .push((peer, pre, bytes));
+            let siblings = self.orphan_headers.entry(pre.parent_id()).or_default();
+            if siblings
+                .iter()
+                .any(|(_, held, _)| *held.header_id() == header_id)
+            {
+                return true; // already waiting; a second copy adds nothing
+            }
+            siblings.push((peer, pre, bytes));
             self.orphan_headers_len = self.orphan_headers_len.saturating_add(1);
             // Enforce the hard cap on the insertion path too. The single-header
             // ParentNotFound / EpochContextIncomplete branches reach here
@@ -884,9 +907,10 @@ impl SyncExecutor {
     /// Emit `RequestModifier(Header, [parent_id])` per peer for orphan-buffer
     /// headers whose parent is neither in our store nor the id of another
     /// buffered orphan. "Root" parents — the points where the orphan chain
-    /// dangles into nothing. Groups by the peer that originally delivered
-    /// each orphan so we ask the peer that has the chain; deduplicates
-    /// per-peer parent sets.
+    /// dangles into nothing. For a header whose parent is stored but whose
+    /// difficulty context is not, the request is for the missing ancestor.
+    /// Groups by the peer that originally delivered each orphan so we ask the
+    /// peer that has the chain; deduplicates per-peer parent sets.
     fn request_orphan_root_parents(
         &self,
         store: &ergo_state::StateBackendKind,
@@ -910,12 +934,15 @@ impl SyncExecutor {
 
         let mut needed_per_peer: HashMap<PeerId, HashSet<[u8; 32]>> = HashMap::new();
         for (parent_id_key, children) in &self.orphan_headers {
-            let parent_id = *parent_id_key;
-            if orphan_ids.contains(&parent_id) {
-                continue; // parent is another orphan we already have buffered
+            let wanted = match self.context_retry_parents.get(parent_id_key) {
+                Some(Some(missing_id)) => *missing_id,
+                _ => *parent_id_key,
+            };
+            if orphan_ids.contains(&wanted) {
+                continue; // another orphan we already have buffered
             }
-            match store.get_header(&parent_id) {
-                Ok(Some(_)) => continue, // parent already in store; drain will retry
+            match store.get_header(&wanted) {
+                Ok(Some(_)) => continue, // already in store; drain will retry
                 Ok(None) => {}
                 Err(e) => {
                     super::report_sync_storage_failure(
@@ -933,7 +960,7 @@ impl SyncExecutor {
             // for the same parent_id needn't be re-asked: per-peer
             // sets dedupe and one parent fetch is enough.
             if let Some((peer, _, _)) = children.first() {
-                needed_per_peer.entry(*peer).or_default().insert(parent_id);
+                needed_per_peer.entry(*peer).or_default().insert(wanted);
             }
         }
 

@@ -6,7 +6,7 @@ import { num, bytes, dur } from './format.js';
 import { subscribe, promptAuthorize } from './auth.js';
 import { fetchOwnPk, ownPkHex } from './miners.js';
 import { createChannelSub } from './ws-client.js';
-import { blockRejectionState, hasActiveNodeIssue, nodeGuidance } from './node-guidance.js';
+import { blockRejectionState, bootstrapProgress, hasActiveNodeIssue, nodeGuidance } from './node-guidance.js';
 import { recentChain, nodeEvents } from './chain-activity.js';
 import { syncLayers } from './sync-rings.js';
 import { miningWork } from './mining-work.js';
@@ -345,13 +345,13 @@ function renderIdentity() {
   if (id.utxo_bootstrap) {
     const b = document.createElement('span');
     b.className = 'pill';
-    b.textContent = 'utxo-bootstrapped';
+    b.textContent = 'snapshot bootstrap';
     chips.append(b);
   }
   if (id.nipopow_bootstrap) {
     const b = document.createElement('span');
     b.className = 'pill';
-    b.textContent = 'popow-bootstrapped';
+    b.textContent = 'NiPoPoW bootstrap';
     chips.append(b);
   }
 }
@@ -469,9 +469,11 @@ function paintSyncSummary(blkH, hdrH, guidance = null) {
     syncing: ['Sync in progress', 'Catching up with the chain', 'Your node is applying historical blocks. Progress is measured against known headers.'],
     at_tip: ['At chain tip', 'Your node is up to date', 'The node reports that its block chain is within sync tolerance.'],
     stalled: ['Needs attention', 'Sync has stopped progressing', 'The node reports a stall. Check peer connectivity and node logs.'],
-    bootstrap: ['Snapshot bootstrap', 'Preparing your chain state', 'The node is bootstrapping from a snapshot before normal block sync.'],
+    bootstrap: ['Catching up', 'Applying blocks after the snapshot', 'The state snapshot is installed. The node is applying the blocks that follow it.'],
     alarm: ['Needs attention', 'Your node reports an issue', 'Review the diagnostic message below. API connectivity does not mean the node is healthy.'],
   };
+  const bootstrap = s?.bootstrap ? bootstrapProgress(s.bootstrap) : null;
+  if (bootstrap) messages.bootstrap = [bootstrap.label, bootstrap.title, bootstrap.copy];
   const [label, title, copy] = (Object.hasOwn(messages, kind) ? messages[kind] : null) || ['Status', 'Checking chain progress', 'Waiting for a recognized sync state from the node.'];
   root.querySelector('.ov-sync').dataset.syncTone = kind;
   setText('[data-sync-label]', label);
@@ -505,12 +507,12 @@ function paintSyncSummary(blkH, hdrH, guidance = null) {
   action.hidden = !needsAction || !guidance.action;
   action.textContent = needsAction ? guidance.action || '' : '';
   action.dataset.destination = needsAction ? guidance.destination || '' : '';
-  const pct = blkH != null && hdrH > 0 ? Math.max(0, Math.min(100, blkH / hdrH * 100)) : null;
+  const pct = bootstrap ? bootstrap.percent : blkH != null && hdrH > 0 ? Math.max(0, Math.min(100, blkH / hdrH * 100)) : null;
   // Never round an incomplete chain up to 100%.
   const displayPct = pct == null ? null : Math.floor(pct * 100) / 100;
   setText('[data-sync-percent]', displayPct == null ? '—' : `${displayPct.toFixed(2)}%`);
   setText('[data-sync-target]', num(hdrH));
-  setText('[data-sync-remaining]', blkH != null && hdrH != null ? `${num(Math.max(0, hdrH - blkH))} blocks remaining` : 'Waiting for data');
+  setText('[data-sync-remaining]', bootstrap ? bootstrap.remaining : blkH != null && hdrH != null ? `${num(Math.max(0, hdrH - blkH))} blocks remaining` : 'Waiting for data');
   const progress = root.querySelector('[data-sync-progress]');
   if (displayPct == null) progress.removeAttribute('aria-valuenow');
   else progress.setAttribute('aria-valuenow', String(displayPct));

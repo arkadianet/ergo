@@ -111,6 +111,10 @@ pub(super) fn handle_sync_tick_at(state: &mut NodeState, now: Instant) {
             .executor
             .check_timeouts(&mut state.coordinator, &state.peer_manager, now);
     flush_actions(state, timeout_actions);
+    // Transactions move on to the next peer that announced them, here for
+    // timeouts and for peers that disconnected since the last tick.
+    let refetch_actions = super::refetch_transactions(state, now);
+    flush_actions(state, refetch_actions);
 
     // 2. Evict stale peers
     let evicted = state.peer_manager.evict_timed_out(now);

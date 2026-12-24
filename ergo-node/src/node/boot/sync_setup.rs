@@ -41,6 +41,14 @@ fn report_sync_boot_failure(
     );
 }
 
+/// Logged once at every start with `nipopow_bootstrap = true`: a hand-written
+/// config never sees the caveat `ergo-node init` prints.
+const NIPOPOW_TRUST_NOTICE: &str = "NiPoPoW bootstrap is enabled: the header chain below the \
+     proof comes from a proof served by [node.nipopow] p2p_nipopows peers. This node checks the \
+     proof's structure and each included header's proof of work, not every header since \
+     genesis. Before relying on this node, compare its best header id and UTXO state root with \
+     a node you trust";
+
 fn check_configured_genesis(
     store: &ergo_state::StateBackendKind,
     genesis_id: Option<[u8; 32]>,
@@ -565,6 +573,7 @@ pub(super) fn setup(
                 resume_state = ?resume,
                 "NiPoPoW bootstrap: resume-state classification",
             );
+            tracing::warn!("{}", NIPOPOW_TRUST_NOTICE);
         }
         match resume {
             crate::node::identity::NipopowResumeState::Fresh => {

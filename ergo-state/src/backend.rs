@@ -77,6 +77,9 @@ pub trait HeaderSectionStore {
     fn get_header(&self, header_id: &[u8; 32]) -> Result<Option<Vec<u8>>, StateError>;
     fn get_header_meta(&self, header_id: &[u8; 32]) -> Result<Option<HeaderMeta>, StateError>;
     fn get_header_id_at_height(&self, height: u32) -> Result<Option<[u8; 32]>, StateError>;
+    /// Id of the header the applied NiPoPoW proof carries at `height`.
+    /// `None` when the store holds no proof or the proof skips that height.
+    fn popow_chain_id_at_height(&self, height: u32) -> Result<Option<[u8; 32]>, StateError>;
     fn get_block_section(&self, modifier_id: &[u8; 32]) -> Result<Option<Vec<u8>>, StateError>;
     fn get_section_height(&self, section_id: &[u8; 32]) -> Result<Option<u32>, StateError>;
     fn scan_header_chain_range(&self, lo: u32, hi: u32)
@@ -222,6 +225,9 @@ impl HeaderSectionStore for StateStore {
     }
     fn get_header_id_at_height(&self, height: u32) -> Result<Option<[u8; 32]>, StateError> {
         StateStore::get_header_id_at_height(self, height)
+    }
+    fn popow_chain_id_at_height(&self, height: u32) -> Result<Option<[u8; 32]>, StateError> {
+        StateStore::popow_chain_id_at_height(self, height)
     }
     fn get_block_section(&self, modifier_id: &[u8; 32]) -> Result<Option<Vec<u8>>, StateError> {
         StateStore::get_block_section(self, modifier_id)
@@ -484,6 +490,12 @@ impl HeaderSectionStore for StateBackendKind {
         match self {
             StateBackendKind::Utxo(s) => s.get_header_id_at_height(height),
             StateBackendKind::Digest(d) => d.get_header_id_at_height(height),
+        }
+    }
+    fn popow_chain_id_at_height(&self, height: u32) -> Result<Option<[u8; 32]>, StateError> {
+        match self {
+            StateBackendKind::Utxo(s) => s.popow_chain_id_at_height(height),
+            StateBackendKind::Digest(d) => d.popow_chain_id_at_height(height),
         }
     }
     fn get_block_section(&self, modifier_id: &[u8; 32]) -> Result<Option<Vec<u8>>, StateError> {

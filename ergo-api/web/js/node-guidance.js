@@ -16,13 +16,36 @@ export function hasActiveNodeIssue(status) {
     blockRejectionState(status) === 'unresolved' || status?.shadow?.diverged);
 }
 
+// What a fast-syncing node is doing, for the sync summary. `percent` is null
+// where the node reports nothing measurable.
+export function bootstrapProgress(bootstrap) {
+  const step = (label, title, copy, percent = null, remaining = '') => ({ label, title, copy, percent, remaining });
+  const received = bootstrap.chunks_received, total = bootstrap.chunks_total;
+  switch (bootstrap.phase) {
+    case 'halted': return step('Snapshot halted', 'Snapshot bootstrap has stopped', 'A local failure stopped the bootstrap. Check the node logs.');
+    case 'downloading_chunks': {
+      if (!(total > 0)) break;
+      const percent = Math.min(100, received / total * 100);
+      return step('Downloading snapshot', `Downloading the state snapshot: ${Math.floor(percent)}%`,
+        'Blocks start after the snapshot is installed. Restarting the node starts this download again.',
+        percent, `${(total - received).toLocaleString('en-US')} of ${total.toLocaleString('en-US')} parts remaining`);
+    }
+    case 'reconstructing':
+    case 'installing': return step('Installing snapshot', 'Installing the state snapshot', 'The download is complete. This can take a few minutes.');
+    case 'post_install_catchup': return null;
+    default:
+  }
+  return step('Snapshot bootstrap', 'Looking for a state snapshot', 'The node is asking peers for a header proof and a state snapshot.');
+}
+
 export function nodeGuidance({ reachable, status, indexer, indexerHealth, identity }) {
   const result = (tone, title, detail, action, destination) => ({ tone, title, detail, action, destination });
   if (reachable === false) return result('warn', 'Reconnect to your node', 'These values are from the last response. Check that the node is running and that its API is reachable. This page retries automatically.', null, null);
   if (!status) return result('neutral', 'Getting a live picture', 'Waiting for the first status response. No health assessment is available yet.', null, null);
   if (hasActiveNodeIssue(status)) return result('error', 'Review reported issues', 'The node has reported a processing, storage or validation issue. Check the diagnostic message and node logs before taking recovery action.', 'Review diagnostics', 'diagnostics');
   if (status.peer_count === 0 || status.sync_state === 'disconnected') return result('warn', 'Restore network connectivity', 'The API is responding, but the node has no peer connections. Inspect the peer list and your network configuration.', 'Inspect peers', 'peers');
-  if (status.sync_state === 'stalled') return result('warn', 'Investigate the sync stall', 'The node reports that sync has stopped progressing. Start with peer connectivity, then check the node logs.', 'Inspect peers', 'peers');
+  if (status.sync_state === 'stalled' && status.bootstrap?.phase === 'discovery') return result('warn', 'No state snapshot found yet', 'Fast sync needs three connected peers that offer the same state snapshot. The node keeps asking; if this lasts, sync from genesis in a new data directory instead.', 'Inspect peers', 'peers');
+  if (status.sync_state === 'stalled') return result('warn', 'Investigate the sync stall', 'The node reports that sync has stopped progressing. Check the node logs for rejected headers or blocks, then check peer connectivity.', 'Inspect peers', 'peers');
   if (indexer?.status === 'halted' || indexerHealth?.status === 'halted') return result('error', 'Search indexing is halted', 'Address, box and token lookups may be unavailable. Review the index diagnostics; block sync and indexing are separate processes.', 'Review index diagnostics', 'diagnostics');
   if (identity?.verify_transactions === false) return result('warn', 'Transaction verification is disabled', 'This node is configured without transaction verification. A completed sync does not establish that it has fully validated the chain. Review the node configuration.', null, null);
   if (status.bootstrap?.popow_phase === 'abandoned') return result('neutral', 'Ordinary header sync is continuing', 'The NiPoPoW bootstrap attempt was abandoned. Review the reported reason in the sync summary while ordinary header sync continues.', null, null);
