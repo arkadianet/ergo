@@ -260,14 +260,14 @@ function renderYourNode() {
   }
 }
 
-function minerRow(label, count, total, max) {
+function minerRow(label, count, total) {
   const row = el('li', 'mn-row');
   const name = el('span', 'mn-row__label');
   name.append(label);
   const bar = el('div', 'mn-bar');
   const fill = el('div', 'mn-bar__fill');
-  // Bars compare miners with each other; the share is the printed number.
-  fill.style.width = `${max ? 100 * count / max : 0}%`;
+  // A full bar is every block in the window, so its length is the printed share.
+  fill.style.width = `${total ? 100 * count / total : 0}%`;
   bar.append(fill);
   row.append(name, bar, el('span', 'mn-row__count', `${num(count)} · ${(100 * count / total).toFixed(1)}%`));
   return row;
@@ -289,15 +289,14 @@ function renderMiners() {
   const shown = groups.slice(0, minerLimit);
   const rest = groups.slice(minerLimit);
   const restCount = rest.reduce((a, g) => a + g.count, 0);
-  const max = Math.max(groups[0].count, restCount);
   const list = el('ol', 'mn-list');
   for (const g of shown) {
     const label = minerNode(g.address, g.pk, { head: 8, tail: 6 });
     if (g.addresses > 1) label.append(el('span', 'mn-row__note', `${g.addresses} addresses`));
-    list.append(minerRow(label, g.count, total, max));
+    list.append(minerRow(label, g.count, total));
   }
   if (rest.length) {
-    const row = minerRow(`${num(rest.length)} other miners`, restCount, total, max);
+    const row = minerRow(`${num(rest.length)} other miners`, restCount, total);
     row.classList.add('mn-row--rest');
     list.append(row);
   }
