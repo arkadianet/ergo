@@ -132,9 +132,8 @@ pub struct NodeSnapshot {
     pub reorgs: Arc<ergo_api::types::ApiReorgHistory>,
     /// Best network-known header height — `SyncState::best_known_header_height()`
     /// (our validated-header latch, initialized to the full-block tip and
-    /// advanced by peer sync info). Matches Scala's `maxPeerHeight` notion
-    /// (network best height), NOT a literal max over per-peer heights — the
-    /// literal max is derivable from `peer_sync` if ever needed.
+    /// advanced by accepted headers). NOT a max over the heights peers
+    /// report; those are in `peer_sync`.
     pub max_peer_height: u32,
     /// Whether mining is configured on (the candidate engine + wiring exist).
     /// Feeds `/info.isMining` — Scala parity: Scala reports its configured
@@ -397,8 +396,8 @@ pub struct SnapshotParts<'a> {
     pub events: Arc<ergo_api::types::ApiNodeEvents>,
     /// Postmortem reorg ring (64 / 7d).
     pub reorgs: Arc<ergo_api::types::ApiReorgHistory>,
-    /// `SyncState::best_known_header_height()` — the network-best-height
-    /// latch advanced by peer sync info. Feeds `/info.maxPeerHeight`.
+    /// `SyncState::best_known_header_height()` — the latch advanced by
+    /// accepted headers. Feeds `/info.maxPeerHeight`.
     pub max_peer_height: u32,
     /// Whether the mining engine + wiring are configured on this node.
     /// Feeds `/info.isMining`.

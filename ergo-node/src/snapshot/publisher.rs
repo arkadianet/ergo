@@ -27,7 +27,9 @@ pub struct SnapshotPublisher {
     /// fresh headers (the original `last_progress_at`-only behaviour
     /// failed to detect this).
     last_block_progress_at: Instant,
-    /// Last time the best-header height strictly advanced.
+    /// Last time the best-header height strictly advanced or the snapshot
+    /// bootstrap moved on: a node busy with its snapshot is not stalled on
+    /// headers.
     last_header_progress_at: Instant,
     /// Phase and received chunks of the snapshot bootstrap at the last
     /// publish; a change is progress.
@@ -119,15 +121,13 @@ impl SnapshotPublisher {
             .bootstrap
             .as_ref()
             .map(|b| (b.phase, b.chunks_received));
-        // Rebuilding and installing the state tree is local work with no
-        // counter to watch.
+        // Rebuilding the state tree is local work with no counter to watch.
+        // The install itself happens between two publishes, so a snapshot that
+        // stays in the installing phase is waiting, not progressing.
         let bootstrap_advanced = bootstrap_progress != self.bootstrap_progress
             || matches!(
                 bootstrap_progress,
-                Some((
-                    ApiBootstrapPhase::Reconstructing | ApiBootstrapPhase::Installing,
-                    _
-                ))
+                Some((ApiBootstrapPhase::Reconstructing, _))
             );
         self.bootstrap_progress = bootstrap_progress;
         if header_advanced || block_advanced || bootstrap_advanced {
@@ -136,8 +136,10 @@ impl SnapshotPublisher {
         if block_advanced {
             self.last_block_progress_at = now;
         }
-        if header_advanced {
+        if header_advanced || bootstrap_advanced {
             self.last_header_progress_at = now;
+        }
+        if header_advanced {
             self.last_header_height = parts.best_header_height;
         }
         if block_advanced {
@@ -444,6 +446,9 @@ mod tests {
         assert!(age_after(ApiBootstrapPhase::Reconstructing, 11) < 50);
         sleep(Duration::from_millis(80));
         assert!(age_after(ApiBootstrapPhase::Reconstructing, 11) < 50);
+        assert!(age_after(ApiBootstrapPhase::Installing, 11) < 50);
+        sleep(Duration::from_millis(80));
+        assert!(age_after(ApiBootstrapPhase::Installing, 11) >= 80);
     }
 
     /// Once at least one block has applied, the stall clock tracks
