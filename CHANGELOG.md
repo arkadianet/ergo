@@ -36,7 +36,7 @@ Upgrade notes:
 - **A configured API or P2P address that cannot be bound stops startup with exit code 1.** The node used to log a warning and run without its API, or with outbound connections only. The error names the address and its config key. Set `[api] disabled = true` to run without the API.
 - **Large reads run in bounded read lanes.** Header ranges, block batches, NiPoPoW proofs and `/blockchain/*` reads ran on the async workers or without a common bound. They now answer `503` when the lanes are full and `504` when a read takes over 30 seconds.
 - **`/info` reports `isExplorer: true` when the extra index is enabled and has not halted**, also while it is syncing. It was always `false`.
-- **The systemd unit for `ergo-node` is hardened.** It drops all capabilities, filters system calls, restricts namespaces and raises the open-file limit to 65,536. A listen port below 1024 now also needs `PrivateUsers=no` in a drop-in.
+- **The systemd unit for `ergo-node` is hardened.** It drops all capabilities, filters system calls, restricts namespaces and raises the open-file limit to 65,536. A listen port below 1024 now needs a drop-in, shown in the deployment guide.
 - **`ergo-node init` enables the daily rotating log** in `<data_dir>/logs`, 14 files kept. Existing configs are not affected.
 
 ### Fixed

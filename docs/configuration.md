@@ -284,7 +284,7 @@ any time as long as the client keeps reading.
 | `body_read_timeout_secs` | integer | `60` | Time to receive a whole request body. An incomplete body answers `400` and the connection is closed. |
 | `idle_timeout_secs` | integer | `75` | How long a kept-alive connection may wait for its next request. Raise it for a client that polls less often than this and does not reconnect. |
 | `write_stall_timeout_secs` | integer | `300` | How long a client may go without reading any of the response sent to it. Send buffers empty in large steps, so a download slower than about 5 kB/s can also reach it. |
-| `max_connections` | integer | `512` | Open API connections, WebSockets included; accepts `1..=65536`. One sixteenth of them (32 by default) is kept for loopback clients. |
+| `max_connections` | integer | `512` | Open API connections, WebSockets included; accepts `1..=65536`. One sixteenth of them (32 by default) is kept for loopback clients. A reverse proxy on the same host counts as one, so limit the connections it opens to the node (nginx: `max_conns`) to keep some free for local tools. |
 | `max_connections_per_ip` | integer | `128` | Open API connections of one non-loopback client (an IPv4 address or an IPv6 /64); accepts `1..=max_connections`, and defaults to `max_connections` when that is lower. |
 
 Timeouts accept `1..=86400` seconds. A connection above a cap is closed without an

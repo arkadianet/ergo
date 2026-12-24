@@ -570,9 +570,10 @@ Exposed counters (reset to zero on node restart):
 | `ergo_node_mempool_peer_tx_admitted_total` | Peer-sourced txs admitted to the mempool since node start |
 | `ergo_node_mempool_peer_tx_rejected_total` | Peer-sourced txs rejected by admission since node start |
 
-**Health.** `GET /api/v1/health` returns `200` while the node has peers and
-makes progress, and `503` when it is stalled, disconnected, rejecting a block or
-wedged, with a JSON body either way. It also returns `200` during the initial
+**Health.** `GET /api/v1/health` returns `503` when the node is stalled,
+disconnected, rejecting a block or wedged, and `200` otherwise, with a JSON body
+either way. `200` does not prove progress: a node whose blocks are within two of
+its header tip is not called stalled, however old that tip is. It also returns `200` during the initial
 sync, when the node serves an old tip or none; `behind` is the distance from its
 header tip to its full-block tip. Poll [`/api/v1/node/readiness`](operator-controls.md) to decide whether
 to send traffic to the node and `/api/v1/node/liveness` to decide whether to
