@@ -137,7 +137,7 @@ fn delivery_after_rejection(reason: &RejectReason) -> TxDelivery {
 }
 
 /// Whether admission read the bytes before refusing them, so that the same
-/// bytes from another peer would fail the same way at this height.
+/// bytes from another peer would fail the same way on this tip.
 fn is_verdict_on_the_copy(reason: &RejectReason) -> bool {
     delivery_after_rejection(reason) == TxDelivery::TryAnotherPeer
         && !matches!(
@@ -157,11 +157,11 @@ pub(super) fn admit_delivered_transaction(
     tx_bytes: &[u8],
     now: Instant,
 ) -> Vec<Action> {
-    let height = state.store.chain_state_meta().best_full_block_height;
+    let tip = state.store.chain_state_meta().best_full_block_id;
     let bytes_hash = *ergo_primitives::digest::blake2b256(tx_bytes).as_bytes();
     let (reason, actions) = if state
         .coordinator
-        .is_failed_transaction_copy(&bytes_hash, height)
+        .is_failed_transaction_copy(&bytes_hash, &tip)
     {
         debug!(
             peer = %peer,
@@ -188,7 +188,7 @@ pub(super) fn admit_delivered_transaction(
     if reason.as_ref().is_some_and(is_verdict_on_the_copy) {
         state
             .coordinator
-            .note_failed_transaction_copy(bytes_hash, height);
+            .note_failed_transaction_copy(bytes_hash, tip);
     }
     state
         .coordinator

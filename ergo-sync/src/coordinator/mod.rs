@@ -30,7 +30,7 @@ mod tx_sources;
 pub(crate) use events::find_continuation_header;
 pub use events::{append_deep_sync_headers, build_sync_info_payload, V2_SYNC_RECENT_HEADERS};
 pub use section_verify::{verify_section_modifier_id, verify_transactions_section_version};
-pub use tx_sources::TxDelivery;
+pub use tx_sources::{TxDelivery, TxSource};
 
 // ---- Actions emitted by the coordinator ----
 
@@ -272,9 +272,9 @@ pub struct SyncCoordinator {
     /// Other peers a transaction can be fetched from, and transactions left
     /// alone for a while.
     tx_sources: tx_sources::TxSources,
-    /// When each connected peer's SyncInfo tip was last checked for proof of
-    /// work, and the result.
-    tip_work_checks: std::collections::HashMap<PeerId, (std::time::Instant, bool)>,
+    /// The SyncInfo tip of each connected peer that was last checked for proof
+    /// of work: when, its id, and the result.
+    tip_work_checks: std::collections::HashMap<PeerId, (std::time::Instant, [u8; 32], bool)>,
 }
 
 impl SyncCoordinator {

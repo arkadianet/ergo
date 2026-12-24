@@ -45,7 +45,7 @@ use ergo_p2p::throttle::LimiterVerdict;
 use ergo_p2p::types::{InvData, ModifierTypeId, ModifiersData};
 use ergo_primitives::digest::Digest32;
 use ergo_state::{ChainStateRead, HeaderSectionStore};
-use ergo_sync::coordinator::Action;
+use ergo_sync::coordinator::{Action, TxSource};
 use tracing::{debug, info, warn};
 
 use super::super::{
@@ -680,10 +680,19 @@ fn tx_wanted_from(mempool: &ergo_mempool::Mempool, peer: PeerId, id: &[u8; 32]) 
 /// cut off by a disconnect, or brought a copy that could not be taken. The
 /// same checks as for a fresh announcement apply.
 pub(in crate::node) fn refetch_transactions(state: &mut NodeState, now: Instant) -> Vec<Action> {
-    let open = tx_fetch_open(state);
+    if !tx_fetch_open(state) {
+        // The queue and the remembered announcers wait until it opens.
+        return Vec::new();
+    }
     let mempool = &state.mempool;
     let (actions, requested) = state.coordinator.refetch_transactions(now, |peer, id| {
-        open && !mempool.peer_budget_spent(peer) && tx_wanted_from(mempool, peer, id)
+        if !tx_wanted_from(mempool, peer, id) {
+            TxSource::Drop
+        } else if mempool.peer_budget_spent(peer) {
+            TxSource::Later
+        } else {
+            TxSource::Ask
+        }
     });
     if requested > 0 {
         state.mempool_tx_requested_total = state

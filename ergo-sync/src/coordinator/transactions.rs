@@ -14,7 +14,7 @@ use ergo_p2p::peer::PeerId;
 use ergo_p2p::types::{InvData, ModifierTypeId};
 use tracing::warn;
 
-use super::tx_sources::TxDelivery;
+use super::tx_sources::{TxDelivery, TxSource};
 use super::{Action, SyncCoordinator};
 
 const TX_TYPE: u8 = ModifierTypeId::Transaction as u8;
@@ -134,13 +134,15 @@ impl SyncCoordinator {
     }
 
     /// Ask the next announcer for every transaction whose request ended
-    /// without a usable copy. `wanted` is asked once per candidate: an
-    /// announcer it declines is dropped, so a transaction pooled meanwhile is
-    /// not fetched. Returns the actions and the number of ids requested.
+    /// without a usable copy. `source` decides per candidate; an announcer
+    /// whose answer was refused within the last minute is dropped without
+    /// asking it. Announcers that have to wait, or have no request slot free,
+    /// are tried again from the next tick on. Returns the actions and the
+    /// number of ids requested.
     pub fn refetch_transactions(
         &mut self,
         now: Instant,
-        wanted: impl Fn(PeerId, &[u8; 32]) -> bool,
+        source: impl Fn(PeerId, &[u8; 32]) -> TxSource,
     ) -> (Vec<Action>, usize) {
         let mut by_peer: BTreeMap<PeerId, Vec<[u8; 32]>> = BTreeMap::new();
         for id in self.tx_sources.take_refetch() {
@@ -152,15 +154,30 @@ impl SyncCoordinator {
                 }
                 ModifierStatus::Unknown | ModifierStatus::Failed => {}
             }
-            let mut others = self.tx_sources.take_waiting(&id).into_iter();
-            let next = others.by_ref().find(|peer| {
-                wanted(*peer, &id) && !self.delivery.request(*peer, TX_TYPE, &[id], now).is_empty()
-            });
-            if let Some(peer) = next {
-                by_peer.entry(peer).or_default().push(id);
-                for other in others {
-                    self.tx_sources.add_waiting(id, other);
+            let mut asked = false;
+            let mut kept = false;
+            for peer in self.tx_sources.take_waiting(&id) {
+                if !asked {
+                    if self.delivery.answered_recently(TX_TYPE, &id, &peer) {
+                        continue;
+                    }
+                    match source(peer, &id) {
+                        TxSource::Drop => continue,
+                        TxSource::Later => {}
+                        TxSource::Ask => {
+                            asked = !self.delivery.request(peer, TX_TYPE, &[id], now).is_empty();
+                            if asked {
+                                by_peer.entry(peer).or_default().push(id);
+                                continue;
+                            }
+                        }
+                    }
                 }
+                self.tx_sources.add_waiting(id, peer);
+                kept = true;
+            }
+            if kept && !asked {
+                self.tx_sources.defer_refetch(id);
             }
         }
         let requested = by_peer.values().map(Vec::len).sum();
@@ -175,16 +192,16 @@ impl SyncCoordinator {
         (actions, requested)
     }
 
-    /// Whether these exact transaction bytes already failed admission at this
-    /// full-block height. Another peer relaying the same copy brings nothing
+    /// Whether these exact transaction bytes already failed admission on
+    /// this full-block tip. Another peer relaying the same copy brings nothing
     /// new, and is not blamed for it a second time.
-    pub fn is_failed_transaction_copy(&self, bytes_hash: &[u8; 32], height: u32) -> bool {
-        self.tx_sources.is_failed_copy(bytes_hash, height)
+    pub fn is_failed_transaction_copy(&self, bytes_hash: &[u8; 32], tip: &[u8; 32]) -> bool {
+        self.tx_sources.is_failed_copy(bytes_hash, tip)
     }
 
-    /// Remember transaction bytes that failed admission at `height`.
-    pub fn note_failed_transaction_copy(&mut self, bytes_hash: [u8; 32], height: u32) {
-        self.tx_sources.note_failed_copy(bytes_hash, height);
+    /// Remember transaction bytes that failed admission on `tip`.
+    pub fn note_failed_transaction_copy(&mut self, bytes_hash: [u8; 32], tip: [u8; 32]) {
+        self.tx_sources.note_failed_copy(bytes_hash, tip);
     }
 
     /// Gauge passthrough for the delivery tracker (see
@@ -239,7 +256,7 @@ mod tests {
     fn time_out(coord: &mut SyncCoordinator, now: &mut Instant) -> Vec<(PeerId, Vec<[u8; 32]>)> {
         *now += DELIVERY_TIMEOUT + Duration::from_millis(1);
         assert!(coord.check_timeouts(*now, &[]).is_empty());
-        let (actions, count) = coord.refetch_transactions(*now, |_, _| true);
+        let (actions, count) = coord.refetch_transactions(*now, |_, _| TxSource::Ask);
         let sent = requests(&actions);
         assert_eq!(count, sent.iter().map(|(_, ids)| ids.len()).sum::<usize>());
         sent
@@ -257,7 +274,7 @@ mod tests {
             DeliveryAction::Accept
         );
         coord.on_transaction_outcome(peer(n), &tx, outcome, now);
-        requests(&coord.refetch_transactions(now, |_, _| true).0)
+        requests(&coord.refetch_transactions(now, |_, _| TxSource::Ask).0)
     }
 
     #[test]
@@ -396,7 +413,7 @@ mod tests {
         assert!(coord
             .on_peer_disconnected(&peer(1), now, &[peer(9)])
             .is_empty());
-        let (actions, _) = coord.refetch_transactions(now, |_, _| true);
+        let (actions, _) = coord.refetch_transactions(now, |_, _| TxSource::Ask);
         assert_eq!(requests(&actions), [(peer(3), vec![tx])]);
 
         // Reconnected, peer 1 announces again and is a source like any other.
@@ -421,10 +438,17 @@ mod tests {
             MAX_IN_FLIGHT_PER_PEER
         );
         coord.on_peer_disconnected(&peer(1), now, &[]);
-        let (actions, count) = coord.refetch_transactions(now, |p, _| p != peer(2));
+        let (actions, count) = coord.refetch_transactions(now, |p, _| {
+            if p == peer(2) {
+                TxSource::Drop
+            } else {
+                TxSource::Ask
+            }
+        });
         assert_eq!(count, 1);
         assert_eq!(requests(&actions), [(peer(4), vec![tx])]);
-        assert!(coord.tx_sources.is_idle());
+        // Peer 3 may have room later; peer 2 is forgotten.
+        assert_eq!(coord.tx_sources.waiting_for(&tx), [peer(3)]);
     }
 
     #[test]
@@ -475,13 +499,65 @@ mod tests {
     }
 
     #[test]
-    fn failed_copies_are_remembered_for_one_height() {
+    fn an_announcer_that_has_to_wait_is_asked_at_a_later_tick() {
         let mut coord = SyncCoordinator::new(0);
-        coord.note_failed_transaction_copy([1; 32], 10);
-        assert!(coord.is_failed_transaction_copy(&[1; 32], 10));
-        assert!(!coord.is_failed_transaction_copy(&[2; 32], 10));
-        assert!(!coord.is_failed_transaction_copy(&[1; 32], 11));
-        coord.note_failed_transaction_copy([2; 32], 11);
-        assert!(!coord.is_failed_transaction_copy(&[1; 32], 11));
+        let mut now = Instant::now();
+        let tx = id(1);
+        for n in 1..=3 {
+            announce(&mut coord, n, tx, now);
+        }
+        // Peer 2 has to wait, so peer 3 is asked and peer 2 is kept.
+        now += DELIVERY_TIMEOUT + Duration::from_millis(1);
+        coord.check_timeouts(now, &[]);
+        let wait_for_2 = |p: PeerId, _: &[u8; 32]| {
+            if p == peer(2) {
+                TxSource::Later
+            } else {
+                TxSource::Ask
+            }
+        };
+        let (actions, _) = coord.refetch_transactions(now, wait_for_2);
+        assert_eq!(requests(&actions), vec![(peer(3), vec![tx])]);
+
+        // Only peer 2 is left; it is tried once per tick until it may be asked.
+        now += DELIVERY_TIMEOUT + Duration::from_millis(1);
+        coord.check_timeouts(now, &[]);
+        assert_eq!(coord.refetch_transactions(now, wait_for_2).1, 0);
+        assert_eq!(coord.refetch_transactions(now, |_, _| TxSource::Ask).1, 0);
+        coord.check_timeouts(now, &[]);
+        let (actions, _) = coord.refetch_transactions(now, |_, _| TxSource::Ask);
+        assert_eq!(requests(&actions), vec![(peer(2), vec![tx])]);
+        assert!(time_out(&mut coord, &mut now).is_empty());
+        assert!(coord.tx_sources.is_idle());
+    }
+
+    #[test]
+    fn a_peer_whose_copy_was_refused_is_passed_over_for_the_next() {
+        let mut coord = SyncCoordinator::new(0);
+        let now = Instant::now();
+        let tx = id(1);
+        for n in 1..=3 {
+            announce(&mut coord, n, tx, now);
+        }
+        // Peer 2 becomes the owner through a second announcement while it is
+        // also remembered as another source.
+        coord.on_peer_disconnected(&peer(1), now, &[]);
+        assert_eq!(announce(&mut coord, 2, tx, now), 1);
+        assert_eq!(
+            deliver(&mut coord, 2, tx, TxDelivery::TryAnotherPeer, now),
+            vec![(peer(3), vec![tx])]
+        );
+    }
+
+    #[test]
+    fn failed_copies_are_remembered_for_one_tip() {
+        let mut coord = SyncCoordinator::new(0);
+        let (tip, other) = ([10; 32], [11; 32]);
+        coord.note_failed_transaction_copy([1; 32], tip);
+        assert!(coord.is_failed_transaction_copy(&[1; 32], &tip));
+        assert!(!coord.is_failed_transaction_copy(&[2; 32], &tip));
+        assert!(!coord.is_failed_transaction_copy(&[1; 32], &other));
+        coord.note_failed_transaction_copy([2; 32], other);
+        assert!(!coord.is_failed_transaction_copy(&[1; 32], &other));
     }
 }

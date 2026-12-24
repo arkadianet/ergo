@@ -868,7 +868,7 @@ fn timed_out_transaction_is_forgotten_without_penalty() {
             .any(|a| matches!(a, Action::SendToPeer { code: 22, .. })),
         "a timed-out tx must NOT be re-requested"
     );
-    let (refetched, count) = coord.refetch_transactions(later, |_, _| true);
+    let (refetched, count) = coord.refetch_transactions(later, |_, _| super::TxSource::Ask);
     assert!(refetched.is_empty() && count == 0, "p2 never announced it");
     assert!(
         !actions
@@ -4063,14 +4063,17 @@ fn sync_tip_work_is_checked_at_most_once_per_interval_and_peer() {
     let start = Instant::now();
     assert_eq!(status(1, &unworked, start), Unknown);
     let soon = start + Duration::from_secs(1);
-    assert_eq!(status(1, &worked, soon), Unknown, "the last result stands");
+    assert_eq!(status(1, &worked, soon), Unknown, "not checked yet");
     assert_eq!(
         status(2, &worked, soon),
         Older,
         "other peers are unaffected"
     );
-    // An honest peer that announces a new tip with every message.
-    assert_eq!(status(2, &worked, soon + Duration::from_secs(1)), Older);
+    // The same tip keeps its result; another one does not inherit it.
+    let next = soon + Duration::from_secs(1);
+    assert_eq!(status(2, &worked, next), Older);
+    assert_eq!(status(2, &unworked, next), Unknown);
+    assert_eq!(status(2, &worked, next), Older);
     let later = start + Duration::from_secs(5);
     assert_eq!(status(1, &worked, later), Older);
 
