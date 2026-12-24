@@ -19,6 +19,10 @@ pub struct ApiLimits {
     pub compute_weight: f64,
     pub max_tracked_ips: usize,
     pub idle_prune_after_secs: u64,
+    /// `refill_per_sec` of the Scala-compatible routes.
+    pub compat_refill_per_sec: f64,
+    /// `burst` of the Scala-compatible routes.
+    pub compat_burst: f64,
 }
 
 impl Default for ApiLimits {
@@ -31,6 +35,8 @@ impl Default for ApiLimits {
             compute_weight: 10.0,
             max_tracked_ips: 65_536,
             idle_prune_after_secs: 600,
+            compat_refill_per_sec: 200.0,
+            compat_burst: 1_000.0,
         }
     }
 }
@@ -50,10 +56,23 @@ impl ApiLimits {
         }
     }
 
+    /// The budget of the Scala-compatible routes: the same weights, table
+    /// bounds and loopback rule with its own rate.
+    pub fn compat_governor_config(&self, charge_loopback: bool) -> crate::v1::GovernorConfig {
+        crate::v1::GovernorConfig {
+            refill_per_sec: self.compat_refill_per_sec,
+            burst: self.compat_burst,
+            ..self.governor_config(charge_loopback)
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         self.governor_config(false)
             .validate()
             .map_err(|e| e.to_string())?;
+        self.compat_governor_config(false)
+            .validate()
+            .map_err(|e| format!("compat {e}"))?;
         if !(1..=1_000_000).contains(&self.max_tracked_ips) {
             return Err("max_tracked_ips must be between 1 and 1000000".into());
         }

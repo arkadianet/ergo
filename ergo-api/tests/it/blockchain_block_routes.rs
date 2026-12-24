@@ -529,6 +529,11 @@ async fn json_post(
                 .method("POST")
                 .uri(path)
                 .header(header::CONTENT_TYPE, "application/json")
+                // A direct local client has no request budget.
+                .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                    [127, 0, 0, 1],
+                    4_000,
+                ))))
                 .body(Body::from(body))
                 .unwrap(),
         )

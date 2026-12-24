@@ -453,26 +453,30 @@ fn token_id() -> TokenId {
     TokenId::from_bytes([0xaa; 32])
 }
 
-/// Discovery's candidate cap (private to `ergo_api::v1::pricing`); it reads
-/// one entry past the cap so a saturated candidate set stays detectable.
-const CANDIDATE_LIMIT: u32 = 5_000;
+/// Discovery's page size and its cap on pools of one token (both private to
+/// `ergo_api::v1::pricing`).
+const CANDIDATE_PAGE: u32 = 5_000;
 
-/// The single bulk candidate read discovery performs per attempt.
+/// The candidate read discovery performs per attempt when one page suffices.
 fn bulk_read(result: Result<Vec<IndexedBoxDto>, IndexerReadError>) -> ScriptedPage {
     ScriptedPage {
         offset: 0,
-        limit: CANDIDATE_LIMIT + 1,
+        limit: CANDIDATE_PAGE,
         dir: SortDir::Asc,
         result,
     }
 }
 
-/// A candidate set one past the cap — the case discovery must reject.
+/// One more pool of the token than the cap — the case discovery must reject.
 fn over_limit_read(candidate: &IndexedBoxDto) -> Vec<ScriptedPage> {
-    vec![bulk_read(Ok(vec![
-        candidate.clone();
-        CANDIDATE_LIMIT as usize + 1
-    ]))]
+    let full = bulk_read(Ok(vec![candidate.clone(); CANDIDATE_PAGE as usize]));
+    let last = ScriptedPage {
+        // Repeats the last box of the page before.
+        offset: CANDIDATE_PAGE - 1,
+        limit: CANDIDATE_PAGE + 1,
+        ..bulk_read(Ok(vec![candidate.clone(); 2]))
+    };
+    vec![full, last]
 }
 
 fn app(indexer: Option<Arc<dyn IndexerQuery>>) -> Router {

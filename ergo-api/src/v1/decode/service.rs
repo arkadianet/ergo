@@ -147,7 +147,7 @@ mod tests {
     // ----- helpers -----
 
     const SIGUSD_V2_BANK_NFT: &str =
-        "7d672d1def471720ca5b1dd6a56b48a83db78f5510c2a48800a5e2588f43c9e5";
+        "7d672d1def471720ca5782fd6473e47e796d9ac0c138d9911346f118b2f6d9d9";
 
     /// A minimal non-protocol P2PK-ish tree hex (constant-segregated ProveDlog).
     /// Only used to prove an unrecognized box decodes to `contract: null`.
@@ -166,8 +166,8 @@ mod tests {
     }
 
     /// A synthetic SigmaUSD v2 bank box matching the documented AgeUSD layout.
-    /// SYNTHETIC (no live mainnet box was reachable at authoring time): the token
-    /// ids + register semantics are the verified layout; the numbers are chosen.
+    /// SYNTHETIC: the token ids + register semantics are the verified layout; the
+    /// numbers are chosen.
     fn synthetic_bank_box() -> (u64, Vec<(String, u64)>, BTreeMap<String, String>) {
         let value = 1_402_000_000_000_000u64; // reserve nanoERG
         let tokens = vec![
@@ -203,6 +203,41 @@ mod tests {
         assert_eq!(state["sigusd_in_bank"], "9000000000");
         assert_eq!(state["sigrsv_in_bank"], "8000000000");
         assert_eq!(state["oracle_derived_price_available"], false);
+    }
+
+    /// Mainnet box `5472342638be06d6d38d1aa38f7fa80870b1b0f34c4b84dab1d96f7fc54b8fc9`,
+    /// the bank box created at height 1,943,732, with its ids spelled out here
+    /// rather than taken from the registry.
+    #[test]
+    fn decode_box_recognizes_a_mainnet_bank_box() {
+        let tokens = vec![
+            (
+                "03faf2cb329f2e90d6d23b58d91bbb6c046aa143261cc21f52fbe2824bfcbf04".to_string(),
+                9_999_985_651_480,
+            ),
+            (
+                "003bd19d0187117f130b62e1bcab0939929ff5c7709f843c5c4dd158949285d0".to_string(),
+                9_994_221_945_255,
+            ),
+            (
+                "7d672d1def471720ca5782fd6473e47e796d9ac0c138d9911346f118b2f6d9d9".to_string(),
+                1,
+            ),
+        ];
+        let regs = BTreeMap::from([
+            ("R4".to_string(), "05d2c3d70d".to_string()),
+            ("R5".to_string(), "05b4f9b0862b".to_string()),
+        ]);
+        let decoded = decode_box(PLAIN_TREE_HEX, 1_585_054_299_574_703, &tokens, &regs);
+        let contract = &decoded["contract"];
+        assert_eq!(contract["protocol_id"], "sigmausd");
+        assert_eq!(contract["confidence"], "exact");
+        let state = &contract["state"];
+        assert_eq!(state["reserve_nanoerg"], "1585054299574703");
+        assert_eq!(state["circulating_sigusd"], "14348521");
+        assert_eq!(state["circulating_sigrsv"], "5778054746");
+        assert_eq!(state["sigusd_in_bank"], "9999985651480");
+        assert_eq!(state["sigrsv_in_bank"], "9994221945255");
     }
 
     #[test]

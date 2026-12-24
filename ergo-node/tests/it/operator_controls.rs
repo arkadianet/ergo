@@ -322,14 +322,38 @@ async fn controls_are_authenticated_atomic_and_survive_restart_where_promised() 
     assert!(book.load_all(false).unwrap().bans.is_empty());
 }
 
+/// The clients of a local proxy cannot be told apart, so one of them must not
+/// use up a budget the others need, as no budget existed before.
+#[tokio::test]
+async fn a_local_proxy_has_no_compat_budget_unless_asked_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = config(dir.path());
+    settings.api_local_reverse_proxy = true;
+    settings.api_limits.compat_refill_per_sec = 0.01;
+    settings.api_limits.compat_burst = 10.0;
+    let node = spawn_node(settings).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let info = format!("http://{}/info", node.api_addr.unwrap());
+    for _ in 0..30 {
+        assert_eq!(
+            client.get(&info).send().await.unwrap().status(),
+            StatusCode::OK
+        );
+    }
+    node.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn config_patch_changes_the_live_http_rate_limiter() {
     let dir = tempfile::tempdir().unwrap();
     let mut settings = config(dir.path());
     settings.api_local_reverse_proxy = true;
+    settings.api_proxy_compat_budget = true;
     settings.api_limits.refill_per_sec = 0.01;
     settings.api_limits.burst = 10.0;
     settings.api_limits.cheap_weight = 10.0;
+    settings.api_limits.compat_refill_per_sec = 0.01;
+    settings.api_limits.compat_burst = 10.0;
     let node = spawn_node(settings).await;
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let base = format!("http://{}", node.api_addr.unwrap());
@@ -342,10 +366,19 @@ async fn config_patch_changes_the_live_http_rate_limiter() {
         client.get(&info).send().await.unwrap().status(),
         StatusCode::TOO_MANY_REQUESTS
     );
+    // The Scala-compatible routes draw from their own budget.
+    let compat_info = format!("{base}/info");
+    for expected in [StatusCode::OK, StatusCode::TOO_MANY_REQUESTS] {
+        let response = client.get(&compat_info).send().await.unwrap();
+        assert_eq!(response.status(), expected);
+    }
     let response = client
         .patch(format!("{base}/api/v1/node/config"))
         .header("api_key", "hello")
-        .json(&json!({"api_limits":{"refill_per_sec":1000.0,"burst":100.0,"cheap_weight":1.0}}))
+        .json(
+            &json!({"api_limits":{"refill_per_sec":1000.0,"burst":100.0,"cheap_weight":1.0,
+            "compat_refill_per_sec":1000.0,"compat_burst":100.0}}),
+        )
         .send()
         .await
         .unwrap();
@@ -354,6 +387,10 @@ async fn config_patch_changes_the_live_http_rate_limiter() {
     for _ in 0..5 {
         assert_eq!(
             client.get(&info).send().await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client.get(&compat_info).send().await.unwrap().status(),
             StatusCode::OK
         );
     }

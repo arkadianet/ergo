@@ -12,6 +12,11 @@ publish    = false
 axum               = { workspace = true, features = ["ws"] }
 tower-http         = { workspace = true, features = ["trace"] }
 tokio              = { workspace = true, features = ["rt", "macros", "net", "sync", "time"] }
+# The API listener's own connection loop (`server/http.rs`): `axum::serve`
+# offers no read, idle or write deadlines and no connection cap.
+hyper              = { workspace = true }
+hyper-util         = { workspace = true }
+futures-util       = { workspace = true }
 serde              = { workspace = true, features = ["derive"] }
 serde_json         = { workspace = true }
 hex                = { workspace = true }
@@ -59,7 +64,6 @@ proptest        = { workspace = true }
 # upgrade (the axum `ws` feature already pulls tokio-tungstenite 0.24 into the
 # lock; these are dev-only so the production build is untouched).
 tokio-tungstenite = { workspace = true }
-futures-util      = { workspace = true }
 tokio             = { workspace = true, features = ["rt", "macros", "net", "sync", "rt-multi-thread", "test-util"] }
 # Tests need IndexerHandle to fixture the trait surface — kept dev-only
 # so the production build of ergo-api never pulls in redb or ergo-state.

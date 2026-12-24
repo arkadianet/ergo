@@ -27,7 +27,7 @@ use serde::Serialize;
 
 use crate::traits::MempoolView;
 
-use super::{BlockchainState, ErrorEnvelope};
+use super::{BlockchainState, ErrorEnvelope, JsonOrPlain};
 
 /// JSON wire shape for `/blockchain/balance` and the GET twin per
 /// `openapi.yaml`. `unconfirmed` is populated from the snapshot-backed
@@ -67,7 +67,7 @@ pub struct TokenAmountEntry {
 /// balance for an unindexed address.
 pub async fn balance_post_handler(
     State(state): State<BlockchainState>,
-    Json(address): Json<String>,
+    JsonOrPlain(address): JsonOrPlain,
 ) -> Response {
     render_balance(&state, &address)
 }

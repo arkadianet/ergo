@@ -46,6 +46,8 @@ pub struct ScalaCompatBridge {
     /// boot, mirroring `StateStore::set_difficulty_params`.
     difficulty_params: ergo_chain_spec::DifficultyParams,
     fee_ranking: std::sync::Mutex<Option<pool_fee_stats::PoolFeeRankingCache>>,
+    /// The extra index, when it is enabled.
+    indexer: Option<ergo_indexer::IndexerHandle>,
 }
 
 impl ScalaCompatBridge {
@@ -61,7 +63,14 @@ impl ScalaCompatBridge {
             store_reader,
             difficulty_params,
             fee_ranking: std::sync::Mutex::new(None),
+            indexer: None,
         }
+    }
+
+    /// Report the extra index in `/info` as `isExplorer`.
+    pub fn with_indexer(mut self, indexer: Option<ergo_indexer::IndexerHandle>) -> Self {
+        self.indexer = indexer;
+        self
     }
 
     fn ranked_pool(
@@ -230,7 +239,12 @@ impl NodeChainQuery for ScalaCompatBridge {
             // SyncState::best_known_header_height() via the snapshot — the network-best-height notion Scala's maxPeerHeight tracks.
             max_peer_height: snap.max_peer_height,
             launch_time: cfg.launch_time_unix_ms,
-            is_explorer: false,
+            // Clients call `/blockchain/*` only when this is set. True while
+            // the index syncs, when those routes say so; false once it halted.
+            is_explorer: self.indexer.as_ref().is_some_and(|indexer| {
+                use ergo_indexer::IndexerQuery;
+                !matches!(indexer.status(), ergo_indexer::IndexerStatus::Halted(_))
+            }),
             last_seen_message_time: snap.last_seen_message_unix_ms,
             eip27_supported: true,
             headers_score: score_to_u128(&snap.best_header_score),
@@ -1632,6 +1646,26 @@ mod votes_history_tests {
             spec.difficulty,
         );
         read(bridge)
+    }
+
+    #[test]
+    fn info_reports_an_enabled_index_that_has_not_halted() {
+        use ergo_indexer::{IndexerHaltReason, IndexerHandle};
+        for (indexer, expected) in [
+            (None, false),
+            (Some(IndexerHandle::syncing(5)), true),
+            (
+                Some(IndexerHandle::halted(IndexerHaltReason::DbCorruption)),
+                false,
+            ),
+        ] {
+            let info = bridge_value_for_network(
+                Network::Mainnet,
+                crate::config::StateType::Utxo,
+                |bridge| bridge.with_indexer(indexer).info(),
+            );
+            assert_eq!(info.is_explorer, expected);
+        }
     }
 
     #[test]

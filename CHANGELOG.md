@@ -16,6 +16,42 @@ infrastructure.
 
 ## [Unreleased]
 
+The REST API gets connection deadlines, a request budget on its Scala-compatible routes and size limits on `/blockchain` pages. Config keys that have no effect are named at startup.
+
+Upgrade notes:
+
+- A config that started 0.17.0 starts this version. Look for `unknown key in the config file` in the log: such a key never had an effect.
+- Clients on another host, on the host of the Docker Compose setup, or behind one NAT address share 200 request tokens per second (burst 1000) on the Scala-compatible routes and 128 connections. Give a busy client an `api_key`, or raise `compat_refill_per_sec` and `compat_burst` in `[api.limits]` and `max_connections_per_ip` in `[api.http]`. Loopback clients and a reverse proxy on the same host have no request budget there.
+- An API client that keeps a connection idle for more than 75 seconds has to reconnect, or `[api.http] idle_timeout_secs` has to be raised.
+
+### Added
+
+- **`[api.http]`: deadlines and caps for API connections.** The listener closes a connection that does not finish its headers in 15 s or its body in 60 s, does not start its next request in 75 s, or reads nothing of a response for 300 s. It holds at most 512 connections, 128 per client address other than loopback. Connections used to stay open as long as the client kept them, in any number. Requests being answered, WebSockets and downloads that make progress have no deadline.
+- **A request budget per client address on the Scala-compatible routes.** `/info`, `/blocks*`, `/blockchain/*`, `/transactions*`, `/utxo/*`, `/peers/*`, `/nipopow/*`, `/script/*`, `/utils/*` and `/emission/*` answer `429` with `Retry-After` above it, and a read that asks for many rows costs more. `[api.limits] compat_refill_per_sec` (200) and `compat_burst` (1000) set the size. Loopback clients, requests with a configured `api_key`, and the key-gated routes, `/mining/*` included, are not charged. `[api] local_reverse_proxy_compat_budget = true` charges the clients behind a local reverse proxy, as one.
+- **Work and size budgets for `/blockchain` pages.** `[api] max_index_scan_rows` (5,000,000) limits the index entries an unspent page examines, `max_storage_rent_rows` (1,000,000) the boxes in a storage-rent height range, and `max_index_response_bytes` (64 MiB) the size of a page. A request above one answers `400` naming the setting. On mainnet this refuses the unspent page of the miner fee contract and storage-rent ranges reaching more than about a year ahead.
+
+### Changed
+
+- **Unknown keys in `ergo-node.toml` are named in a startup warning.** A misspelled top-level key or section, or an unknown key in `[peers]`, `[sync]`, `[store]`, `[chain]` or `[mining]`, was ignored without a word, so `netwrk = "testnet"` started a mainnet node with nothing in the log. The other sections still refuse unknown keys.
+- **An API or P2P address that cannot be bound is logged as an error** that says what the node runs without. It was a warning.
+- **Large reads run in bounded read lanes.** Header ranges, block batches, NiPoPoW proofs and `/blockchain/*` reads ran on the async workers or without a common bound. They now answer `503` when the lanes are full and `504` when a read takes over 30 seconds.
+- **`/info` reports `isExplorer: true` when the extra index is enabled and has not halted**, also while it is syncing. It was always `false`.
+- **The systemd unit for `ergo-node` is hardened.** It drops all capabilities, filters system calls, restricts namespaces and raises the open-file limit to 65,536. A listen port below 1024 now needs a drop-in, shown in the deployment guide.
+- **`ergo-node init` enables the daily rotating log** in `<data_dir>/logs`, 14 files kept. Existing configs are not affected.
+
+### Fixed
+
+- **`/api/v1/indexer/status` no longer answers `500` until restart** after a read while the index was migrating. `/api/v1/transactions/{txId}/detail` answers from the mempool while the index store is not open.
+- **`/api/v1/prices` counts only well-formed pools of the requested token toward its limit**, not every box with the pool template.
+- **`/api/v1/protocols/sigmausd/state` finds the bank.** The decoder looked for a bank NFT id that does not exist.
+- **A panic in an API handler answers `500` and is logged.** The connection used to close without an answer.
+- **The Scala-compatible routes accept one trailing slash**, and the `/blockchain` routes that take an address or ErgoTree in the body accept bare text as well as a JSON string, whatever the content type.
+- **`ergo-walletd init` defaults `--node-url` to `http://127.0.0.1:9099`**, the address `ergo-node` listens on by default. It was port 9053. Existing daemon configs are not affected.
+- **`ergo-node` and `ergo-walletd` no longer write color codes into redirected output or the journal**, and they honor `NO_COLOR`.
+- **A peer that advertises an `https` REST URL is logged at debug** instead of raising a warning. Malformed URLs still warn once.
+- **The release archive contains the wallet setup, Lithos, events and miner operator control guides** that messages from the binaries refer to.
+- **Documentation:** README memory and disk figures, mode status (Modes 3, 4 and 5 are Partial) and the wallet description are updated. The release quickstart no longer shows `--reward wallet`, which `ergo-node init` rejects. `/api/v1/health` is described as `200` during the initial sync too; use `/api/v1/node/readiness` to decide whether to send traffic.
+
 ## [0.17.0] - 2026-12-17
 
 This release removes a depth limit on sigma propositions that scripts build while they run, which made the node reject valid blocks; adds `ergo-node repair` and `ergo-node clear-invalid` for a node that an earlier version left stopped below a block it wrongly rejected; and fixes script reader differences the nightly fuzz run found. Upgrade note: a node that an earlier version stopped below a valid block stays there after the upgrade, because the rejection is stored. Stop the node and run `ergo-node repair <data_dir>`, then follow its report: resolve any refusal it lists, run it again with `--apply` (adding `--header <id>` when the report asks you to choose between branches), and start the node.

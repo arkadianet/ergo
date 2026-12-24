@@ -43,15 +43,15 @@ pub struct ExtensionFieldSource {
 pub struct MiningConfig {
     /// `false` (default): mining subsystem is disabled and `/mining/*`
     /// endpoints return 503. `true`: subsystem is started; a reward key is
-    /// then required, taken from `miner_public_key_hex` if set or resolved
-    /// from the wallet's EIP-3 first-address key otherwise.
+    /// then required: `miner_public_key_hex` if set, otherwise the
+    /// first-address key of a wallet an earlier release left in `state.redb`.
     #[serde(default)]
     pub enabled: bool,
 
     /// Miner's reward public key, hex-encoded compressed secp256k1
     /// point (33 bytes → 66 hex chars). Optional: when set it is the pinned
-    /// reward key; when omitted the wallet's EIP-3 first-address key is
-    /// resolved at candidate time (the node must have a wallet). The reward
+    /// reward key; when omitted, boot takes the first-address key of a wallet
+    /// an earlier release left in `state.redb`, or fails. The reward
     /// output is constructed as
     /// `SigmaAnd(GE(Height, SELF.creationHeight + delta), proveDlog(pk))`
     /// where `delta = chain_config.miner_reward_delay`

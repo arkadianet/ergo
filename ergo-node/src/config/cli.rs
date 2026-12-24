@@ -232,10 +232,11 @@ pub struct Cli {
 
     /// Enable the external-miner subsystem and its `/mining/*` REST
     /// routes. Equivalent to `[mining] enabled = true` in the config
-    /// file. The reward key is taken from `--mining-public-key` /
-    /// `[mining] miner_public_key_hex` when set; otherwise it is
-    /// resolved from the wallet's EIP-3 first-address key, so the node
-    /// must have a wallet. CLI presence forces ON; absence defers to TOML.
+    /// file. Needs a reward key: `--mining-public-key`, or `[mining]
+    /// miner_reward_address` / `miner_public_key_hex` in the config.
+    /// Without one, the node uses the first-address key of a wallet an
+    /// earlier release left in the data directory, and fails to start if
+    /// there is none. CLI presence forces ON; absence defers to TOML.
     #[arg(long)]
     pub mining_enabled: bool,
 

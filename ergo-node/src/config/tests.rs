@@ -2479,6 +2479,53 @@ fn api_block_batch_limits_default_resolve_and_reject_out_of_range() {
 }
 
 #[test]
+fn api_index_budgets_default_resolve_and_reject_zero() {
+    let path = write_toml("[api]\n");
+    let config = NodeConfig::load(minimal_cli(Some(&path))).unwrap();
+    assert_eq!(config.api_resource_limits, Default::default());
+    let path = write_toml(
+        "[api]\nmax_index_scan_rows = 7\nmax_storage_rent_rows = 8\nmax_index_response_bytes = 9\n",
+    );
+    let limits = NodeConfig::load(minimal_cli(Some(&path)))
+        .unwrap()
+        .api_resource_limits;
+    assert_eq!(limits.max_index_scan_rows, 7);
+    assert_eq!(limits.max_storage_rent_rows, 8);
+    assert_eq!(limits.max_index_response_bytes, 9);
+    let path = write_toml("[api]\nmax_index_scan_rows = 0\n");
+    assert!(NodeConfig::load(minimal_cli(Some(&path))).is_err());
+}
+
+#[test]
+fn api_http_limits_default_resolve_and_reject_invalid_values() {
+    let path = write_toml("[api]\n");
+    let config = NodeConfig::load(minimal_cli(Some(&path))).unwrap();
+    assert_eq!(config.api_http, ergo_api::HttpLimits::default());
+    let path = write_toml(
+        "[api.http]\nheader_read_timeout_secs = 5\nidle_timeout_secs = 300\nmax_connections = 64\n",
+    );
+    let http = NodeConfig::load(minimal_cli(Some(&path))).unwrap().api_http;
+    assert_eq!(http.header_read_timeout.as_secs(), 5);
+    assert_eq!(http.idle_timeout.as_secs(), 300);
+    assert_eq!(
+        (http.max_connections, http.max_connections_per_ip),
+        (64, 64)
+    );
+    for source in [
+        "[api.http]\nidle_timeout_secs = 0\n",
+        "[api.http]\nmax_connections = 0\n",
+        "[api.http]\nmax_connections = 10\nmax_connections_per_ip = 11\n",
+        "[api.http]\nidle_timeout = 60\n",
+    ] {
+        let path = write_toml(source);
+        assert!(
+            NodeConfig::load(minimal_cli(Some(&path))).is_err(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn legacy_mining_auth_requires_a_configured_key() {
     let file = temp_toml("[api.security]\nallow_unauthenticated_legacy_mining = true\n");
     let error = NodeConfig::load(minimal_cli(Some(file.path()))).unwrap_err();
@@ -2753,4 +2800,215 @@ fn external_wallet_mining_key_is_resolved_at_boot_and_addresses_decode() {
     ));
     let error = NodeConfig::load(minimal_cli(Some(&path))).unwrap_err();
     assert!(error.contains("different keys"), "{error}");
+}
+
+// ----- unknown keys and sections -----
+
+/// The parse error of a config that must not load.
+fn load_error(body: &str) -> String {
+    let file = temp_toml(body);
+    NodeConfig::load(minimal_cli(Some(&file))).expect_err("config must be refused")
+}
+
+/// Parse config text that must not hold a key without effect.
+fn parse_known(source: &str) -> TomlConfig {
+    let (config, unknown) = super::load::parse(source).unwrap_or_else(|e| panic!("{e}\n{source}"));
+    assert_eq!(unknown, [""; 0], "{source}");
+    config
+}
+
+/// A config that started an earlier release starts this one, whatever is left
+/// over in it; the keys without effect are named.
+#[test]
+fn keys_earlier_releases_ignored_are_named_and_do_not_stop_the_load() {
+    let file = temp_toml(
+        "netwrk = \"testnet\"\n[observer]\nenabled = true\n[peers]\nknwon = []\n\
+         [sync]\nold = 1\n[store]\nold = 1\n[chain]\nold = 1\n\
+         [mining]\nold = 1\nblock_policy = {}\n[limits]\nburst = 40.0\n",
+    );
+    let config = NodeConfig::load(minimal_cli(Some(&file))).unwrap();
+    assert_eq!(config.network, Network::Mainnet);
+    let mut unknown = config.unknown_keys;
+    unknown.sort();
+    assert_eq!(
+        unknown,
+        [
+            "chain.old",
+            "limits",
+            "mining.old",
+            "netwrk",
+            "observer",
+            "peers.knwon",
+            "store.old",
+            "sync.old"
+        ]
+    );
+}
+
+#[test]
+fn misspelled_key_is_refused_in_the_strict_sections() {
+    for section in [
+        "node",
+        "node.utxo",
+        "node.nipopow",
+        "api",
+        "api.security",
+        "api.script",
+        "api.limits",
+        "api.readiness",
+        "api.peer_details",
+        "mempool",
+        "indexer",
+        "logging",
+        "logging.file",
+        "wallet",
+        "mining.block_policy",
+        "voting",
+        "shadow",
+    ] {
+        let error = load_error(&format!("[{section}]\nno_such_key = 1\n"));
+        assert!(
+            error.contains("unknown field `no_such_key`"),
+            "[{section}]: {error}"
+        );
+    }
+}
+
+fn repo_file(path: &str) -> String {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join(path);
+    // A Windows checkout may have CRLF line endings.
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        .replace("\r\n", "\n")
+}
+
+#[test]
+fn shipped_node_configs_have_only_known_keys() {
+    for path in [
+        "ergo-node/ergo-node.toml",
+        "ergo-node/ergo-node.toml.example",
+        "deploy/ergo-node.container.toml",
+        "scripts/devnet-mixed/rust-node.toml",
+    ] {
+        let source = repo_file(path);
+        parse_known(&source);
+    }
+}
+
+/// The commented-out settings in the reference config are names an operator
+/// will uncomment, so they must be accepted too.
+#[test]
+fn reference_config_commented_settings_have_known_keys() {
+    let mut table = String::new();
+    let mut checked = 0;
+    for line in repo_file("ergo-node/ergo-node.toml.example").lines() {
+        let code = line.strip_prefix("# ").unwrap_or(line);
+        if code.starts_with('[') && code.trim_end().ends_with(']') {
+            table = code.trim_end().to_owned();
+            continue;
+        }
+        let Some((key, value)) = line.strip_prefix("# ").and_then(|s| s.split_once(" = ")) else {
+            continue;
+        };
+        let is_key = |c: char| c.is_ascii_lowercase() || matches!(c, '_' | '.');
+        if !key.trim_end().chars().all(is_key) {
+            continue;
+        }
+        let snippet = format!("{table}\n{key} = {value}\n");
+        // Prose that merely contains " = " is not TOML.
+        if toml::from_str::<toml::Table>(&snippet).is_err() {
+            continue;
+        }
+        parse_known(&snippet);
+        checked += 1;
+    }
+    assert!(checked > 30, "only {checked} commented settings found");
+}
+
+#[test]
+fn documented_node_config_snippets_have_only_known_keys() {
+    let mut checked = 0;
+    for path in [
+        "README.md",
+        "SECURITY.md",
+        "docs/configuration.md",
+        "docs/lithos.md",
+        "docs/logging.md",
+        "docs/operating.md",
+        "docs/operator-controls.md",
+        "docs/overview.md",
+        "docs/wallet-setup.md",
+    ] {
+        let source = repo_file(path);
+        for block in source.split("```toml\n").skip(1) {
+            let snippet = block.split("```").next().unwrap();
+            // The wallet daemon's watch-only key descriptor, not node config.
+            if snippet.starts_with("version = 1\n") {
+                continue;
+            }
+            parse_known(snippet);
+            checked += 1;
+        }
+    }
+    assert!(checked >= 15, "only {checked} snippets found");
+}
+
+/// Every `ergo-node` command in the operator docs parses with the real
+/// command line, and every value the docs give an `init` choice is accepted.
+#[test]
+fn documented_ergo_node_commands_parse() {
+    use clap::Parser;
+    let mut commands = 0;
+    for path in [
+        "README.md",
+        "docs/configuration.md",
+        "docs/operating.md",
+        "docs/operator-recovery.md",
+        "docs/release-quickstart.md",
+        "docs/wallet-setup.md",
+    ] {
+        let source = repo_file(path);
+        for block in source.split("```sh\n").skip(1) {
+            let block = block.split("```").next().unwrap().replace("\\\n", " ");
+            for line in block.lines() {
+                let line = line.split(" #").next().unwrap().trim();
+                let Some(rest) = line
+                    .trim_start_matches("./target/release/")
+                    .trim_start_matches("./")
+                    .strip_prefix("ergo-node ")
+                else {
+                    continue;
+                };
+                // A synopsis with placeholders, not a command to run.
+                if rest.contains(['[', '<']) {
+                    continue;
+                }
+                let args = std::iter::once("ergo-node").chain(rest.split_whitespace());
+                if let Err(e) = Cli::try_parse_from(args) {
+                    use clap::error::ErrorKind::{DisplayHelp, DisplayVersion};
+                    assert!(
+                        matches!(e.kind(), DisplayHelp | DisplayVersion),
+                        "{path}: {line}\n{e}"
+                    );
+                }
+                commands += 1;
+            }
+        }
+        let words: Vec<&str> = source
+            .split(|c: char| c.is_whitespace() || matches!(c, '`' | ',' | ')' | '('))
+            .collect();
+        for pair in words.windows(2) {
+            let is_choice = matches!(pair[0], "--reward" | "--preset" | "--sync" | "--network");
+            if is_choice && pair[1].starts_with(|c: char| c.is_ascii_lowercase()) {
+                let value = pair[1].trim_end_matches(['.', ';']);
+                for value in value.split('|') {
+                    Cli::try_parse_from(["ergo-node", "init", pair[0], value])
+                        .unwrap_or_else(|e| panic!("{path}: {} {value}\n{e}", pair[0]));
+                }
+            }
+        }
+    }
+    assert!(commands >= 10, "only {commands} commands found");
 }

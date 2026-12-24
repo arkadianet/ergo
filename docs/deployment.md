@@ -1,12 +1,12 @@
 # Deployment packages
 
 Each platform has one combined `ergo-<target>.tar.gz` archive (`.zip` on
-Windows), containing both `ergo-node` and `ergo-wallet` at the root, configuration
+Windows), containing `ergo-node`, `ergo-wallet` and `ergo-walletd` at the root, configuration
 examples, operator runbooks, licenses and the `deploy/` directory. Download it
 with `SHA256SUMS` and `release.json` from the same release tag and verify the
 selected archive and manifest before extracting; see the
 [binary quickstart](release-quickstart.md). `release-info.json` inside the archive
-records source identity and both executable hashes. Bare binaries and per-file
+records source identity and the hashes of all three executables. Bare binaries and per-file
 checksum sidecars are no longer published. Updaters must verify and extract the
 combined archive, then install the programs they need.
 
@@ -32,7 +32,20 @@ The service uses a dynamic unprivileged user and a persistent private
 `/var/lib/ergo-node` state directory. It allows five minutes for graceful
 shutdown. Configure networking, API authentication and database cache budgets
 in `/etc/ergo-node/node.toml` before starting production service. The shipped
-ordinary configuration keeps the API on loopback. Paths for logs and derived
+ordinary configuration keeps the API on loopback. The unit drops all
+capabilities, filters system calls (`SystemCallFilter=@system-service`), and
+raises the open-file limit to 65,536; `MemoryMax=` is there as a comment. A
+listen port below 1024 needs a drop-in (`systemctl edit ergo-node`) that gives
+the capability back in both sets and leaves the user namespace:
+
+```ini
+[Service]
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+PrivateUsers=no
+```
+
+Paths for logs and derived
 data must stay under the service's writable state directory.
 
 ## OCI image and Compose
@@ -53,6 +66,16 @@ port forwarding works; requests from other containers on the same network can
 reach public HTTP routes. Configure authentication and network isolation for
 the intended deployment. No master key or named credential is embedded in the
 image. The default credential-free configuration closes privileged routes.
+
+With this port mapping the node normally sees requests from the host as coming
+from the Docker network's gateway, not from loopback. They are then not exempt
+from the request budgets, and all of them together count as one client: one
+budget for `/api/v1/*`, one for the Scala-compatible routes, and
+`max_connections_per_ip` (128) open connections. The same holds behind any other
+NAT. For an indexer, explorer or pool on the host, configure an API credential
+and send it as `api_key` (this lifts the budget of the Scala-compatible routes),
+or raise the values in `[api.limits]` and `[api.http]`; see
+[configuration](configuration.md#apilimits-and-apireadiness).
 
 The container health check uses **liveness**, allowing initial synchronization
 to proceed. Load balancers should call `/api/v1/node/readiness`. The startup, liveness and

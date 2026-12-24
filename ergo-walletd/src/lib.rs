@@ -603,10 +603,18 @@ async fn shutdown_signal() -> Result<(), DaemonError> {
     }
 }
 
+/// Log to stdout, with color codes only when it is a terminal and `NO_COLOR`
+/// is unset or empty.
 pub fn init_logging() {
+    use std::io::IsTerminal;
+    let color = std::io::stdout().is_terminal()
+        && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    let _ = tracing_subscriber::fmt()
+        .with_ansi(color)
+        .with_env_filter(filter)
+        .try_init();
 }
 
 #[cfg(all(test, unix))]

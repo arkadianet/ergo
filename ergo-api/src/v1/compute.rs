@@ -87,6 +87,11 @@ impl ComputePool {
         }
     }
 
+    pub(crate) fn with_queue(mut self, waiting: usize) -> Self {
+        self.queue = Arc::new(Semaphore::new(waiting));
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn available_permits(&self) -> usize {
         self.permits.available_permits()

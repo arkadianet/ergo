@@ -164,6 +164,7 @@ impl V1State {
             chain: self.chain.clone(),
             mempool: self.mempool.clone(),
             chain_params: None,
+            resource_limits: self.resource_limits.clone(),
         }
     }
 }

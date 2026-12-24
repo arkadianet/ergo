@@ -131,6 +131,16 @@ fn build_app_with_params(
     indexer: StubIndexer,
     chain_params: Arc<dyn ChainParamsView>,
 ) -> axum::Router {
+    build_app_with_limits(indexer, chain_params, Default::default())
+}
+
+fn build_app_with_limits(
+    indexer: StubIndexer,
+    chain_params: Arc<dyn ChainParamsView>,
+    limits: ergo_api::resource_limits::ApiResourceLimits,
+) -> axum::Router {
+    let services = ergo_api::ApiServices::new();
+    services.set_resource_limits(limits).unwrap();
     let ctx = ServerCtx {
         read: Arc::new(StubReadState),
         compat: None,
@@ -146,7 +156,7 @@ fn build_app_with_params(
         emission_scripts: None,
         utxo_reads_supported: true,
         local_reverse_proxy: false,
-        services: Arc::new(ergo_api::ApiServices::new()),
+        services: Arc::new(services),
         script_config: Default::default(),
         block_batch: Default::default(),
     };
@@ -244,6 +254,33 @@ async fn eligible_box_preserves_token_order() {
 }
 
 // ----- error paths -----
+
+#[tokio::test]
+async fn height_range_above_the_row_budget_is_refused_on_every_route() {
+    for path in [
+        format!("eligibleAt/{QUERY_HEIGHT}"),
+        format!("maturesAt/{QUERY_HEIGHT}"),
+        format!("maturesInRange?fromHeight={QUERY_HEIGHT}&toHeight={QUERY_HEIGHT}"),
+    ] {
+        for (max_storage_rent_rows, expected) in [(2, StatusCode::OK), (1, StatusCode::BAD_REQUEST)]
+        {
+            let rows = (0..2).map(|index| make_box_and_row(1_000_000, index, vec![]));
+            let app = build_app_with_limits(
+                StubIndexer::new(rows.collect()),
+                Arc::new(StubChainParams),
+                ergo_api::resource_limits::ApiResourceLimits {
+                    max_storage_rent_rows,
+                    ..Default::default()
+                },
+            );
+            let (status, body) = json_get(app, &format!("/blockchain/storageRent/{path}")).await;
+            assert_eq!(status, expected, "{path}: {body}");
+            if status == StatusCode::OK {
+                assert_eq!(body["total"], 2);
+            }
+        }
+    }
+}
 
 #[tokio::test]
 async fn eligible_row_missing_box_record_errors() {
@@ -477,6 +514,19 @@ impl IndexerQuery for StubIndexer {
     }
     fn storage_rent_eligible_total(&self, _: u32) -> Result<u64, IndexerReadError> {
         Ok(self.rows.len() as u64)
+    }
+    fn storage_rent_page_with_budget(
+        &self,
+        _: u32,
+        _: u32,
+        _: Page,
+        _: SortDir,
+        max_rows: u32,
+    ) -> Result<(Vec<StorageRentEligibleDto>, u64), IndexerReadError> {
+        if self.rows.len() > max_rows as usize {
+            return Err(IndexerReadError::scan_limit_exceeded());
+        }
+        Ok((self.rows.clone(), self.rows.len() as u64))
     }
     fn storage_rent_in_creation_range(
         &self,

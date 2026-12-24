@@ -19,7 +19,7 @@ use ergo_sync::coordinator::Action;
 use ergo_sync::header_proc::HeaderProcessError;
 use tracing::{debug, info, warn};
 
-use crate::anchor_map::parse_rest_url;
+use crate::anchor_map::{is_unsupported_https_url, parse_rest_url};
 use crate::peer_loop::{self, PeerEvent};
 
 use super::{
@@ -335,26 +335,8 @@ fn handle_event(state: &mut NodeState, event: PeerEvent) {
                                     }
                                 }
                                 Err(e) => {
-                                    // Warn once per (peer, url); repeats
-                                    // downgrade to debug — a misconfigured
-                                    // peer re-announcing the same bad URL
-                                    // must not flood the operator log
-                                    // (logging-audit triage).
-                                    if state.rest_url_reject_warned.should_warn(addr, url) {
-                                        warn!(
-                                            peer = %addr,
-                                            url = %url,
-                                            error = %e,
-                                            "peer REST url rejected",
-                                        );
-                                    } else {
-                                        debug!(
-                                            peer = %addr,
-                                            url = %url,
-                                            error = %e,
-                                            "peer REST url rejected (repeat)",
-                                        );
-                                    }
+                                    let warned = &mut state.rest_url_reject_warned;
+                                    log_rejected_rest_url(warned, addr, url, &e);
                                 }
                             }
                         }
@@ -830,6 +812,21 @@ fn inject_local_full_block(
 /// duplicate warn after wrap (logging-audit bound, review follow-up).
 pub(super) const REST_URL_WARN_CAP: usize = 1024;
 
+/// Log an advertised REST URL the anchor map cannot use. An `https` URL is an
+/// ordinary peer setting this node does not dial, so it is DEBUG only. Any
+/// other rejected URL warns once per (peer, url) and repeats at DEBUG: a
+/// misconfigured peer re-announcing the same bad URL must not flood the
+/// operator log.
+fn log_rejected_rest_url(warned: &mut RestUrlWarnSet, addr: PeerId, url: &str, error: &str) {
+    if is_unsupported_https_url(url) {
+        debug!(peer = %addr, url = %url, "peer REST url not used (https)");
+    } else if warned.should_warn(addr, url) {
+        warn!(peer = %addr, url = %url, error = %error, "peer REST url rejected");
+    } else {
+        debug!(peer = %addr, url = %url, error = %error, "peer REST url rejected (repeat)");
+    }
+}
+
 /// First-sight gate for `peer REST url rejected` warnings: true exactly
 /// once per (peer, url) pair per connection session; repeats return false
 /// so the event downgrades to debug. Entries for a disconnected peer are
@@ -869,7 +866,7 @@ impl RestUrlWarnSet {
 
 #[cfg(test)]
 mod rest_url_warn_tests {
-    use super::{RestUrlWarnSet, REST_URL_WARN_CAP};
+    use super::{log_rejected_rest_url, RestUrlWarnSet, REST_URL_WARN_CAP};
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
     fn addr(o: [u8; 4], port: u16) -> SocketAddr {
@@ -887,6 +884,47 @@ mod rest_url_warn_tests {
         // Different peer, same URL: also new.
         let q = addr([10, 0, 0, 2], 9030);
         assert!(seen.should_warn(q, "https://x.example"));
+    }
+
+    /// The level each URL is logged at, in order.
+    fn logged_levels(urls: &[&str]) -> Vec<String> {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let writer = file.reopen().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(move || writer.try_clone().unwrap())
+            .finish();
+        let mut seen = RestUrlWarnSet::default();
+        tracing::subscriber::with_default(subscriber, || {
+            for url in urls {
+                log_rejected_rest_url(&mut seen, addr([10, 0, 0, 1], 9030), url, "refused");
+            }
+        });
+        std::fs::read_to_string(file.path())
+            .unwrap()
+            .lines()
+            .map(|line| line.split_whitespace().next().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn https_url_is_debug_and_malformed_urls_still_warn() {
+        assert_eq!(
+            logged_levels(&["https://node.example.com", "https://node.example.com:9053/"]),
+            ["DEBUG", "DEBUG"]
+        );
+        assert_eq!(
+            logged_levels(&[
+                "https://user@node.example.com",
+                "https://node.example.com:0",
+                "http://user@node.example.com",
+                "ftp://node.example.com",
+                "http://user@node.example.com",
+            ]),
+            ["WARN", "WARN", "WARN", "WARN", "DEBUG"]
+        );
     }
 
     #[test]

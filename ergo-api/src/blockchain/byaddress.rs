@@ -6,13 +6,12 @@
 //! directive chain: paging → address parse → indexer read.
 
 use axum::extract::{Path, Query, State};
-use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::response::Response;
 use ergo_indexer_types::SortDir;
 
 use super::{
-    address_to_tree_hash, build_indexed_box_response, build_indexed_tx_response, internal_error,
-    invalid_address, resolve_page, BlockchainState, ItemsTotalResponse, PagedQuery,
+    address_to_tree_hash, build_indexed_box_response, build_indexed_tx_response, invalid_address,
+    page_response, resolve_page, BlockchainState, JsonOrPlain, PagedQuery,
 };
 
 /// `POST /blockchain/transaction/byAddress`. Body is a bare JSON-string
@@ -20,7 +19,7 @@ use super::{
 pub async fn txs_by_address_post_handler(
     State(state): State<BlockchainState>,
     Query(q): Query<PagedQuery>,
-    Json(address): Json<String>,
+    JsonOrPlain(address): JsonOrPlain,
 ) -> Response {
     render_txs_by_address(&state, &address, q)
 }
@@ -38,7 +37,7 @@ pub async fn txs_by_address_get_handler(
 pub async fn boxes_by_address_post_handler(
     State(state): State<BlockchainState>,
     Query(q): Query<PagedQuery>,
-    Json(address): Json<String>,
+    JsonOrPlain(address): JsonOrPlain,
 ) -> Response {
     render_boxes_by_address(&state, &address, q)
 }
@@ -75,16 +74,9 @@ fn render_txs_by_address(state: &BlockchainState, address: &str, q: PagedQuery) 
         Err(error) => {
             return crate::blockchain::internal_error(&format!("indexer read failed: {error}"))
         }
-    } as i64;
-    let items = match txs
-        .iter()
-        .map(|tx| build_indexed_tx_response(state, tx))
-        .collect::<Result<Vec<_>, _>>()
-    {
-        Ok(v) => v,
-        Err(detail) => return internal_error(&detail),
     };
-    Json(ItemsTotalResponse { items, total }).into_response()
+    let items = txs.iter().map(|tx| build_indexed_tx_response(state, tx));
+    page_response(state, items, Some(total))
 }
 
 fn render_boxes_by_address(state: &BlockchainState, address: &str, q: PagedQuery) -> Response {
@@ -110,14 +102,6 @@ fn render_boxes_by_address(state: &BlockchainState, address: &str, q: PagedQuery
         Err(error) => {
             return crate::blockchain::internal_error(&format!("indexer read failed: {error}"))
         }
-    } as i64;
-    let items = match boxes
-        .iter()
-        .map(|b| build_indexed_box_response(state.network, b))
-        .collect::<Result<Vec<_>, _>>()
-    {
-        Ok(v) => v,
-        Err(detail) => return internal_error(&detail),
     };
     // Scala parity: `BlockchainApiRoute.scala::getBoxesByAddress`
     // fetches the page in DESC order then calls `.reverse` on the
@@ -128,6 +112,9 @@ fn render_boxes_by_address(state: &BlockchainState, address: &str, q: PagedQuery
     // boxes globally); only the per-page item order is reversed.
     // `/transaction/byAddress` does NOT do this reverse in Scala
     // and is already byte-equal, so it stays untouched.
-    let items: Vec<_> = items.into_iter().rev().collect();
-    Json(ItemsTotalResponse { items, total }).into_response()
+    let items = boxes
+        .iter()
+        .rev()
+        .map(|b| build_indexed_box_response(state.network, b));
+    page_response(state, items, Some(total))
 }

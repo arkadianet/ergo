@@ -6,7 +6,7 @@ use super::compute::ComputePool;
 use axum::response::Response;
 
 /// Separate capacity for bounded point lookups and bulk scans.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadLane {
     Point,
     Scan,
@@ -75,6 +75,20 @@ impl BlockingReads {
         })
     }
 
+    /// Capacity of the Scala-compatible routes, apart from the product API's.
+    /// Their clients were not refused for concurrency before, so many requests
+    /// may wait: each holds one of a capped number of connections.
+    pub(crate) fn for_compat() -> Self {
+        let lane = |permits| {
+            ComputePool::for_reads(permits, Duration::from_secs(10), Duration::from_secs(30))
+                .with_queue(1_024)
+        };
+        Self {
+            point: lane(16),
+            scan: lane(8),
+        }
+    }
+
     pub fn close(&self) {
         self.point.close();
         self.scan.close();
@@ -90,9 +104,23 @@ impl BlockingReads {
     where
         F: FnOnce() -> Response + Send + 'static,
     {
+        self.try_run(lane, work)
+            .await
+            .unwrap_or_else(|response| *response)
+    }
+
+    /// As [`Self::run`], with a refusal kept apart from the work's response.
+    pub(crate) async fn try_run<F>(
+        &self,
+        lane: ReadLane,
+        work: F,
+    ) -> Result<Response, Box<Response>>
+    where
+        F: FnOnce() -> Response + Send + 'static,
+    {
         match lane {
-            ReadLane::Point => self.point.response(work).await,
-            ReadLane::Scan => self.scan.response(work).await,
+            ReadLane::Point => self.point.run(work).await,
+            ReadLane::Scan => self.scan.run(work).await,
         }
     }
 }

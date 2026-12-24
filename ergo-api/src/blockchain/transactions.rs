@@ -20,8 +20,8 @@ use ergo_ser::transaction::read_transaction;
 use serde::Serialize;
 
 use super::{
-    build_indexed_box_response, internal_error, not_found, parse_modifier_id, BlockchainState,
-    IndexedErgoBoxResponse,
+    build_indexed_box_response, internal_error, not_caught_up, not_found, parse_modifier_id,
+    BlockchainState, IndexedErgoBoxResponse,
 };
 use crate::types::{ApiAsset, ApiIoBox, ApiTxDetail};
 
@@ -199,7 +199,8 @@ fn dereference_box(
 /// A confirmed (extra-indexed) tx wins over an unconfirmed pool tx of the
 /// same id (turnover can briefly leave a tx in both). 404 when neither
 /// surface has it. Mounted ungated so the unconfirmed drawer works while
-/// the indexer is still syncing.
+/// the indexer is still syncing. While no index store is open, a pool tx is
+/// still answered and any other id gets the status gate's 503.
 pub async fn tx_detail_handler(
     State(state): State<BlockchainState>,
     Path(tx_id_hex): Path<String>,
@@ -209,21 +210,33 @@ pub async fn tx_detail_handler(
     };
     let tx_id = TxId::from_bytes(raw);
 
-    let indexed_tx = match state.indexer.tx_by_id(&tx_id) {
-        Ok(tx) => tx,
-        Err(error) => return internal_error(&format!("indexer read failed: {error}")),
+    let confirmed = |tx: &IndexedErgoTransaction| match build_tx_detail_confirmed(&state, tx) {
+        Ok(d) => Json(d).into_response(),
+        Err(detail) => internal_error(&detail),
     };
-    if let Some(tx) = indexed_tx {
-        return match build_tx_detail_confirmed(&state, &tx) {
-            Ok(d) => Json(d).into_response(),
-            Err(detail) => internal_error(&detail),
-        };
-    }
+    let read_failed = |error| internal_error(&format!("indexer read failed: {error}"));
+    let index_open = match state.indexer.tx_by_id(&tx_id) {
+        Ok(Some(tx)) => return confirmed(&tx),
+        Ok(None) => true,
+        Err(error) if error.is_store_unavailable() => false,
+        Err(error) => return read_failed(error),
+    };
     if let Some((bytes, pool_outputs)) = state.mempool.pool_tx_detail(&tx_id) {
         return match build_tx_detail_unconfirmed(&state, &tx_id_hex, &bytes, &pool_outputs) {
             Ok(d) => Json(d).into_response(),
             Err(detail) => internal_error(&detail),
         };
+    }
+    if !index_open {
+        if let Some(refusal) = not_caught_up(&state) {
+            return refusal;
+        }
+        // The store opened since the lookup above, so that one says nothing.
+        match state.indexer.tx_by_id(&tx_id) {
+            Ok(Some(tx)) => return confirmed(&tx),
+            Ok(None) => {}
+            Err(error) => return read_failed(error),
+        }
     }
     not_found("transaction not found")
 }
@@ -310,11 +323,11 @@ fn build_tx_detail_unconfirmed(
         .map(|input| -> Result<ApiIoBox, String> {
             let box_id_hex = hex::encode(input.box_id.as_bytes());
             Ok(
-                if let Some(b) = state
-                    .indexer
-                    .box_by_id(&input.box_id)
-                    .map_err(|error| error.to_string())?
-                {
+                if let Some(b) = match state.indexer.box_by_id(&input.box_id) {
+                    Ok(found) => found,
+                    Err(error) if error.is_store_unavailable() => None,
+                    Err(error) => return Err(error.to_string()),
+                } {
                     io_from_candidate(state.network, Some(box_id_hex), &b.box_data.candidate)
                 } else if let Some(eb) = pool_outputs.get(&input.box_id) {
                     io_from_candidate(state.network, Some(box_id_hex), &eb.candidate)

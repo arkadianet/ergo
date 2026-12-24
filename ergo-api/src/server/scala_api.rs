@@ -30,6 +30,7 @@ use crate::compat::handlers::{
 use crate::compat::NodeChainQuery;
 use crate::traits::{NodeAdmin, NodeSubmit};
 
+use super::compat_limits::CompatLimits;
 use super::handlers::{peers_connect_handler, shutdown_handler};
 use super::route_registry::FamilyRouter;
 
@@ -80,10 +81,10 @@ pub(super) fn auxiliary_router(
     emission_scripts: Option<Arc<crate::emission::EmissionScriptsJson>>,
     security: Option<Arc<crate::auth::ApiSecurity>>,
     compute: crate::v1::ComputePool,
+    limits: &CompatLimits,
 ) -> FamilyRouter {
     let documented = super::scala_openapi_operations();
-    let mut operations = std::collections::BTreeSet::new();
-    let mut router = Router::new();
+    let mut mining_routes = FamilyRouter::new(ApiFamily::Scala);
     if let Some(mining) = mining {
         // Existing mining routes default to the operator key gate. Operators
         // may explicitly allow Scala clients that omit a key on those routes;
@@ -103,14 +104,17 @@ pub(super) fn auxiliary_router(
         let transactions = crate::mining::transaction_mining_router(mining).route_layer(
             axum::middleware::from_fn_with_state(security.clone(), crate::auth::require_api_key),
         );
-        router = router.merge(legacy).merge(transactions);
-        operations.extend(
+        // Not behind `limits`: miners poll, and long-poll, these routes.
+        mining_routes = mining_routes.merge_documented(
+            legacy.merge(transactions),
             documented
                 .iter()
                 .filter(|operation| operation.path.starts_with("/mining/"))
                 .cloned(),
         );
     }
+    let mut operations = std::collections::BTreeSet::new();
+    let mut router = Router::new();
     if let Some(emission) = emission {
         router = router.merge(crate::emission::emission_router(emission));
         operations.extend(
@@ -189,11 +193,15 @@ pub(super) fn auxiliary_router(
             })
             .cloned(),
     );
-    FamilyRouter::new(ApiFamily::Scala).merge_documented(
-        router
-            .merge(utilities.with_state(network))
-            .merge(scripts.with_state((network, compute))),
-        operations,
+    mining_routes.merge(
+        limits.apply(
+            FamilyRouter::new(ApiFamily::Scala).merge_documented(
+                router
+                    .merge(utilities.with_state(network))
+                    .merge(scripts.with_state((network, compute))),
+                operations,
+            ),
+        ),
     )
 }
 
@@ -503,6 +511,7 @@ pub(super) fn compat_read_router(
 pub(super) fn compat_write_router(
     submit: Arc<dyn NodeSubmit>,
     security: Option<Arc<crate::auth::ApiSecurity>>,
+    limits: &CompatLimits,
 ) -> FamilyRouter {
     // Scala BlocksApiRoute.scala:127 requires withAuth for block submission.
     let blocks = FamilyRouter::new(ApiFamily::Scala)
@@ -517,7 +526,7 @@ pub(super) fn compat_write_router(
             security,
             crate::auth::require_api_key,
         ));
-    FamilyRouter::new(ApiFamily::Scala)
+    let transactions = FamilyRouter::new(ApiFamily::Scala)
         .route(
             "/transactions/bytes",
             "/transactions/bytes",
@@ -542,8 +551,8 @@ pub(super) fn compat_write_router(
             &["post"],
             post(crate::compat::transactions::check_handler),
         )
-        .with_state(submit)
-        .merge(blocks)
+        .with_state(submit);
+    limits.apply(transactions).merge(blocks)
 }
 
 /// The retired Scala-compatible `/wallet/*` and `/scan/*` paths, which answer
