@@ -110,18 +110,28 @@ fn discover_once<I: PricingIndex + ?Sized>(
     // Pages are large because the index finds each one by walking the
     // template's history from its start.
     let mut pools = Vec::new();
+    let mut last_seen: Option<BoxId> = None;
     for offset in (0..).step_by(CANDIDATE_PAGE as usize) {
         if offset >= CANDIDATE_LIMIT {
             return Err(DiscoveryError::LimitExceeded);
         }
-        let candidates = discovery.index.template_unspent_paged(
+        // Every page is a read of its own. A box spent in between moves the
+        // later ones up, so a page starts at the last box of the one before:
+        // if that box is not there, some were missed.
+        let overlap = u32::from(last_seen.is_some());
+        let page = discovery.index.template_unspent_paged(
             &discovery.template_hash,
             Page {
-                offset,
-                limit: CANDIDATE_PAGE,
+                offset: offset - overlap,
+                limit: CANDIDATE_PAGE + overlap,
             },
             SortDir::Asc,
         )?;
+        if last_seen.is_some() && page.first().map(box_id).transpose()? != last_seen {
+            return Err(DiscoveryError::UnstableIndex);
+        }
+        last_seen = page.last().map(box_id).transpose()?;
+        let candidates = &page[overlap as usize..];
         pools.extend(
             candidates
                 .iter()
@@ -142,6 +152,13 @@ fn discover_once<I: PricingIndex + ?Sized>(
         read_token_decimals(discovery.index, token_id)?
     };
     Ok((pools, token_decimals))
+}
+
+fn box_id(candidate: &IndexedBoxDto) -> Result<BoxId, DiscoveryError> {
+    candidate
+        .box_data
+        .box_id()
+        .map_err(|error| IndexerReadError::new(format!("indexed box id: {error}")).into())
 }
 
 fn read_token_decimals<I: PricingIndex + ?Sized>(
@@ -166,7 +183,10 @@ impl<I: PricingIndex + ?Sized> PoolDiscovery for IndexerPoolDiscovery<'_, I> {
     fn discover(&self, token_id: &TokenId) -> Result<DiscoverySnapshot, DiscoveryError> {
         for attempt in 0..2 {
             let before = self.index.indexed_height();
-            let (pools, token_decimals) = discover_once(self, token_id)?;
+            let (pools, token_decimals) = match discover_once(self, token_id) {
+                Err(DiscoveryError::UnstableIndex) if attempt == 0 => continue,
+                result => result?,
+            };
             let after = self.index.indexed_height();
             if before == after {
                 return Ok(DiscoverySnapshot {
@@ -224,6 +244,8 @@ mod tests {
         bulk_read: Result<Vec<IndexedBoxDto>, IndexerReadError>,
         /// This many copies of one box before the bulk-read candidates.
         repeated: Option<(IndexedBoxDto, usize)>,
+        /// The first candidate is spent after this many page reads.
+        spent_after: usize,
         token: Result<Option<IndexedTokenDto>, IndexerReadError>,
         boxes: Vec<(BoxId, Result<Option<IndexedBoxDto>, IndexerReadError>)>,
         reads: Mutex<Vec<Read>>,
@@ -239,6 +261,7 @@ mod tests {
                 height_samples: Mutex::new(Vec::new()),
                 bulk_read: Ok(Vec::new()),
                 repeated: None,
+                spent_after: usize::MAX,
                 token: Ok(None),
                 boxes: Vec::new(),
                 reads: Mutex::new(Vec::new()),
@@ -308,7 +331,11 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(Read::Page(page.offset, page.limit, dir));
-            self.hashes.lock().unwrap().push(*hash);
+            let spent = {
+                let mut hashes = self.hashes.lock().unwrap();
+                hashes.push(*hash);
+                usize::from(hashes.len() > self.spent_after)
+            };
 
             let rest = self.bulk_read.clone()?;
             let (candidate, copies) = match &self.repeated {
@@ -318,7 +345,7 @@ mod tests {
             Ok(std::iter::repeat_n(candidate, copies)
                 .map(|candidate| candidate.expect("repeated candidate"))
                 .chain(&rest)
-                .skip(page.offset as usize)
+                .skip(page.offset as usize + spent)
                 .take(page.limit as usize)
                 .cloned()
                 .collect())
@@ -445,7 +472,14 @@ mod tests {
     /// The first `count` page reads of one discovery.
     fn expected_page_reads(count: u32) -> Vec<(u32, u32, SortDir)> {
         (0..count)
-            .map(|page| (page * CANDIDATE_PAGE, CANDIDATE_PAGE, SortDir::Asc))
+            .map(|page| {
+                let overlap = u32::from(page > 0);
+                (
+                    page * CANDIDATE_PAGE - overlap,
+                    CANDIDATE_PAGE + overlap,
+                    SortDir::Asc,
+                )
+            })
             .collect()
     }
 
@@ -548,6 +582,19 @@ mod tests {
                 .unwrap();
             assert_eq!(snapshot.pools.len(), 1, "after {copies} other boxes");
         }
+    }
+
+    #[test]
+    fn a_box_spent_between_two_pages_does_not_hide_a_pool() {
+        // The pool starts the second page, then moves to the end of the first.
+        let mut index = StubIndex::new([700_000])
+            .with_repeated(invalid_pool_box(), CANDIDATE_PAGE as usize)
+            .with_candidates(vec![pool_box(3, 1)]);
+        index.spent_after = 1;
+        let snapshot = IndexerPoolDiscovery::new(&index)
+            .discover(&TokenId::from_bytes([3; 32]))
+            .unwrap();
+        assert_eq!(snapshot.pools.len(), 1);
     }
 
     #[test]

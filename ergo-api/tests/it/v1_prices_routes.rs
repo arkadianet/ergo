@@ -471,8 +471,10 @@ fn bulk_read(result: Result<Vec<IndexedBoxDto>, IndexerReadError>) -> ScriptedPa
 fn over_limit_read(candidate: &IndexedBoxDto) -> Vec<ScriptedPage> {
     let full = bulk_read(Ok(vec![candidate.clone(); CANDIDATE_PAGE as usize]));
     let last = ScriptedPage {
-        offset: CANDIDATE_PAGE,
-        ..bulk_read(Ok(vec![candidate.clone()]))
+        // Repeats the last box of the page before.
+        offset: CANDIDATE_PAGE - 1,
+        limit: CANDIDATE_PAGE + 1,
+        ..bulk_read(Ok(vec![candidate.clone(); 2]))
     };
     vec![full, last]
 }
