@@ -750,12 +750,20 @@ fn build_app_with_mempool(
     indexer: impl IndexerQuery + 'static,
     mempool: Arc<dyn MempoolView>,
 ) -> axum::Router {
+    build_app_with_mempool_and_chain(indexer, mempool, empty_chain())
+}
+
+fn build_app_with_mempool_and_chain(
+    indexer: impl IndexerQuery + 'static,
+    mempool: Arc<dyn MempoolView>,
+    chain: Arc<dyn NodeChainQuery>,
+) -> axum::Router {
     // `router()` hardcodes a NoopMempoolView; the unconfirmed overlay needs a
     // real view, so build the `ServerCtx` directly and route through
     // `router_with_mempool`.
     let ctx = ServerCtx {
         read: Arc::new(StubReadState { full_height: 1234 }),
-        compat: Some(empty_chain()),
+        compat: Some(chain),
         submit: None,
         wallet_chain: None,
         indexer: Some(Arc::new(indexer)),
@@ -923,11 +931,13 @@ async fn tx_detail_looks_again_when_the_index_opens_during_the_lookup() {
         "/api/v1/transactions/{}/detail",
         hex::encode(tx.id.as_bytes())
     );
+    let chain = stub_chain_at_height(tx.height as u32, HEX_64_AA, 0);
     let indexer = StubIndexer {
         tx,
         opening: true.into(),
     };
-    let app = build_app_with_mempool(indexer, Arc::new(ergo_api::traits::NoopMempoolView::new()));
+    let mempool = Arc::new(ergo_api::traits::NoopMempoolView::new());
+    let app = build_app_with_mempool_and_chain(indexer, mempool, chain);
     let (status, body) = json_get(app, &path).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
