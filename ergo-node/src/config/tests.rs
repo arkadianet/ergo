@@ -2810,39 +2810,47 @@ fn load_error(body: &str) -> String {
     NodeConfig::load(minimal_cli(Some(&file))).expect_err("config must be refused")
 }
 
+/// Parse config text that must not hold a key without effect.
+fn parse_known(source: &str) -> TomlConfig {
+    let (config, unknown) = super::load::parse(source).unwrap_or_else(|e| panic!("{e}\n{source}"));
+    assert_eq!(unknown, [""; 0], "{source}");
+    config
+}
+
+/// A config that started an earlier release starts this one, whatever is left
+/// over in it; the keys without effect are named.
 #[test]
-fn misspelled_top_level_key_is_refused_by_name() {
-    let error = load_error("netwrk = \"testnet\"\n");
-    assert!(error.contains("unknown field `netwrk`"), "{error}");
-    assert!(error.contains("`network`"), "lists valid names: {error}");
+fn keys_earlier_releases_ignored_are_named_and_do_not_stop_the_load() {
+    let file = temp_toml(
+        "netwrk = \"testnet\"\n[observer]\nenabled = true\n[peers]\nknwon = []\n\
+         [sync]\nold = 1\n[store]\nold = 1\n[chain]\nold = 1\n\
+         [mining]\nold = 1\nblock_policy = {}\n[limits]\nburst = 40.0\n",
+    );
+    let config = NodeConfig::load(minimal_cli(Some(&file))).unwrap();
+    assert_eq!(config.network, Network::Mainnet);
+    let mut unknown = config.unknown_keys;
+    unknown.sort();
+    assert_eq!(
+        unknown,
+        [
+            "chain.old",
+            "limits",
+            "mining.old",
+            "netwrk",
+            "observer",
+            "peers.knwon",
+            "store.old",
+            "sync.old"
+        ]
+    );
 }
 
 #[test]
-fn misspelled_section_is_refused_by_name() {
-    for (body, name) in [
-        ("[minning]\nenabled = true\n", "minning"),
-        ("[nod]\nagent_name = \"x\"\n", "nod"),
-        // Valid only as a table under [api].
-        ("[limits]\nburst = 40.0\n", "limits"),
-    ] {
-        let error = load_error(body);
-        assert!(
-            error.contains(&format!("unknown field `{name}`")),
-            "{error}"
-        );
-    }
-}
-
-#[test]
-fn misspelled_key_is_refused_in_every_section() {
+fn misspelled_key_is_refused_in_the_strict_sections() {
     for section in [
         "node",
         "node.utxo",
         "node.nipopow",
-        "peers",
-        "sync",
-        "store",
-        "chain",
         "api",
         "api.security",
         "api.script",
@@ -2854,7 +2862,6 @@ fn misspelled_key_is_refused_in_every_section() {
         "logging",
         "logging.file",
         "wallet",
-        "mining",
         "mining.block_policy",
         "voting",
         "shadow",
@@ -2865,10 +2872,6 @@ fn misspelled_key_is_refused_in_every_section() {
             "[{section}]: {error}"
         );
     }
-    let error = load_error(
-        "[[mining.extension_fields]]\nkey = \"ef01\"\nvalue = \"aa\"\nno_such_key = 1\n",
-    );
-    assert!(error.contains("unknown field `no_such_key`"), "{error}");
 }
 
 fn repo_file(path: &str) -> String {
@@ -2890,7 +2893,7 @@ fn shipped_node_configs_have_only_known_keys() {
         "scripts/devnet-mixed/rust-node.toml",
     ] {
         let source = repo_file(path);
-        toml::from_str::<TomlConfig>(&source).unwrap_or_else(|e| panic!("{path}: {e}"));
+        parse_known(&source);
     }
 }
 
@@ -2918,7 +2921,7 @@ fn reference_config_commented_settings_have_known_keys() {
         if toml::from_str::<toml::Table>(&snippet).is_err() {
             continue;
         }
-        toml::from_str::<TomlConfig>(&snippet).unwrap_or_else(|e| panic!("{snippet}: {e}"));
+        parse_known(&snippet);
         checked += 1;
     }
     assert!(checked > 30, "only {checked} commented settings found");
@@ -2945,8 +2948,7 @@ fn documented_node_config_snippets_have_only_known_keys() {
             if snippet.starts_with("version = 1\n") {
                 continue;
             }
-            toml::from_str::<TomlConfig>(snippet)
-                .unwrap_or_else(|e| panic!("{path}: {e}\n{snippet}"));
+            parse_known(snippet);
             checked += 1;
         }
     }

@@ -16,24 +16,24 @@ infrastructure.
 
 ## [Unreleased]
 
-The REST API gets connection deadlines, a request budget on its Scala-compatible routes and size limits on `/blockchain` pages. Startup refuses unknown config keys and listen addresses it cannot bind.
+The REST API gets connection deadlines, a request budget on its Scala-compatible routes and size limits on `/blockchain` pages. Config keys that have no effect are named at startup.
 
 Upgrade notes:
 
-- `ergo-node` refuses to start on a config with an unknown key, or when its API or P2P address is taken. Check the config for misspelled or leftover keys before upgrading.
-- With `[api] local_reverse_proxy = true`, all clients behind the proxy share one request budget on the Scala-compatible routes (200 tokens per second, burst 1000). On a busy public node, raise `compat_refill_per_sec` and `compat_burst` in `[api.limits]`. The same normally applies to clients on the host of the Docker Compose setup, and behind any NAT: the node sees them as one address that is not loopback, so they also share the 128 connections of `[api.http] max_connections_per_ip`.
+- A config that started 0.17.0 starts this version. Look for `unknown key in the config file` in the log: such a key never had an effect.
+- Clients on another host, on the host of the Docker Compose setup, or behind one NAT address share 200 request tokens per second (burst 1000) on the Scala-compatible routes and 128 connections. Give a busy client an `api_key`, or raise `compat_refill_per_sec` and `compat_burst` in `[api.limits]` and `max_connections_per_ip` in `[api.http]`. Loopback clients and a reverse proxy on the same host have no request budget there.
 - An API client that keeps a connection idle for more than 75 seconds has to reconnect, or `[api.http] idle_timeout_secs` has to be raised.
 
 ### Added
 
 - **`[api.http]`: deadlines and caps for API connections.** The listener closes a connection that does not finish its headers in 15 s or its body in 60 s, does not start its next request in 75 s, or reads nothing of a response for 300 s. It holds at most 512 connections, 128 per client address other than loopback. Connections used to stay open as long as the client kept them, in any number. Requests being answered, WebSockets and downloads that make progress have no deadline.
-- **A request budget per client address on the Scala-compatible routes.** `/info`, `/blocks*`, `/blockchain/*`, `/transactions*`, `/utxo/*`, `/peers/*`, `/nipopow/*`, `/script/*`, `/utils/*` and `/emission/*` answer `429` with `Retry-After` above it, and a read that asks for many rows costs more. `[api.limits] compat_refill_per_sec` (200) and `compat_burst` (1000) set the size. Loopback clients without `local_reverse_proxy`, requests with a configured `api_key`, and the key-gated routes, `/mining/*` included, are not charged.
+- **A request budget per client address on the Scala-compatible routes.** `/info`, `/blocks*`, `/blockchain/*`, `/transactions*`, `/utxo/*`, `/peers/*`, `/nipopow/*`, `/script/*`, `/utils/*` and `/emission/*` answer `429` with `Retry-After` above it, and a read that asks for many rows costs more. `[api.limits] compat_refill_per_sec` (200) and `compat_burst` (1000) set the size. Loopback clients, requests with a configured `api_key`, and the key-gated routes, `/mining/*` included, are not charged. `[api] local_reverse_proxy_compat_budget = true` charges the clients behind a local reverse proxy, as one.
 - **Work and size budgets for `/blockchain` pages.** `[api] max_index_scan_rows` (5,000,000) limits the index entries an unspent page examines, `max_storage_rent_rows` (1,000,000) the boxes in a storage-rent height range, and `max_index_response_bytes` (64 MiB) the size of a page. A request above one answers `400` naming the setting. On mainnet this refuses the unspent page of the miner fee contract and storage-rent ranges reaching more than about a year ahead.
 
 ### Changed
 
-- **Unknown keys in `ergo-node.toml` stop the load.** A misspelled top-level key or section, or an unknown key in `[peers]`, `[sync]`, `[store]`, `[chain]`, `[mining]` or `[[mining.extension_fields]]`, was ignored and the default stayed in force, so `netwrk = "testnet"` started a mainnet node. The error names the key and lists the valid ones.
-- **A configured API or P2P address that cannot be bound stops startup with exit code 1.** The node used to log a warning and run without its API, or with outbound connections only. The error names the address and its config key. Set `[api] disabled = true` to run without the API.
+- **Unknown keys in `ergo-node.toml` are named in a startup warning.** A misspelled top-level key or section, or an unknown key in `[peers]`, `[sync]`, `[store]`, `[chain]` or `[mining]`, was ignored without a word, so `netwrk = "testnet"` started a mainnet node with nothing in the log. The other sections still refuse unknown keys.
+- **An API or P2P address that cannot be bound is logged as an error** that says what the node runs without. It was a warning.
 - **Large reads run in bounded read lanes.** Header ranges, block batches, NiPoPoW proofs and `/blockchain/*` reads ran on the async workers or without a common bound. They now answer `503` when the lanes are full and `504` when a read takes over 30 seconds.
 - **`/info` reports `isExplorer: true` when the extra index is enabled and has not halted**, also while it is syncing. It was always `false`.
 - **The systemd unit for `ergo-node` is hardened.** It drops all capabilities, filters system calls, restricts namespaces and raises the open-file limit to 65,536. A listen port below 1024 now needs a drop-in, shown in the deployment guide.

@@ -223,6 +223,11 @@ pub struct NodeConfig {
     /// `[api] local_reverse_proxy` — withdraw loopback trust when a reverse
     /// proxy terminates on loopback. Default `false`.
     pub api_local_reverse_proxy: bool,
+    /// `[api] local_reverse_proxy_compat_budget` — charge the clients of that
+    /// proxy, together, for the Scala-compatible routes. Default `false`.
+    pub api_proxy_compat_budget: bool,
+    /// Keys of the config file that no setting reads, for a startup warning.
+    pub unknown_keys: Vec<String>,
     /// `[api.http]` — connection deadlines and caps of the API listener.
     pub api_http: ergo_api::HttpLimits,
     /// HTTP work and response budgets; `[api]` sets those of `/blockchain`.

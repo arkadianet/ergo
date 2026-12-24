@@ -115,16 +115,15 @@ Both templates enable the API on loopback with no credential. The dashboard,
 swagger and public REST work immediately; privileged routes stay closed until
 the operator configures their own key.
 
-### Unknown keys stop the load
+### Unknown keys
 
-Every key and section name is checked. A misspelled top-level key, section or
-key inside a section (`deny_unknown_fields`) is a hard parse error that names
-the unknown field and lists the valid ones, and the node does not start.
-
-**Upgrade:** Releases up to 0.17.0 silently ignored unknown top-level keys and
-sections, and unknown keys in `[peers]`, `[sync]`, `[store]`, `[chain]` and
-`[mining]`. A config that carries one now fails to load. Remove the key or
-rename it to its documented name before upgrading.
+Every key and section name is checked. An unknown top-level key or section, and
+an unknown key in `[peers]`, `[sync]`, `[store]`, `[chain]` or `[mining]`, has no
+effect: the default stays in force and the node logs one warning per key at
+startup, `unknown key in the config file has no effect`. Look for it after
+editing the file; `netwrk = "testnet"` starts a mainnet node. In every other
+section an unknown key is a parse error that names the key and lists the valid
+ones, and the node does not start.
 
 ## Top-level keys
 
@@ -180,7 +179,7 @@ the fast clean-database boot path.
 | `max_inbound` | usize | `256` | Maximum inbound connections accepted. Decoupled from `target_outbound`: a full outbound set never reduces inbound capacity. `0` = outbound-only. The hard ceiling `max_connections` still applies on top of this budget. |
 | `per_ip_limit` | usize | `1` | Maximum connections per peer IP. Must be at least 1. |
 | `per_subnet_limit` | usize | `3` | Maximum connections per IPv4 /16 or IPv6 /48 group, across inbound/outbound and pending handshakes. IPv4-mapped IPv6 shares IPv4 limits. Must be at least 1. |
-| `bind_addr` | string | none | Inbound TCP listen address. Absent or empty string = outbound-only (no inbound listener). Parsed as a socket address at load; a malformed value is rejected. If the address cannot be bound, startup fails. |
+| `bind_addr` | string | none | Inbound TCP listen address. Absent or empty string = outbound-only (no inbound listener). Parsed as a socket address at load; a malformed value is rejected. |
 | `declared_addr` | string | none | Address advertised in the handshake and peer gossip so others can dial this node. Independent of `bind_addr` (a NAT'd host binds privately and declares its public address). Absent or empty = the handshake omits it. |
 | `allow_local` | bool | `false` | Allow local-network addresses — loopback, RFC1918 / site-local, link-local, IPv6 unique-local, and carrier-grade NAT — to be learned from gossip, dialed, shared with peers, and kept in `peers.redb`. Off by default so a NAT'd peer advertising e.g. `10.0.0.8:9030` does not enter every other node's dial pool. Turn it on for a LAN devnet, where peers must find each other by gossip over private addresses. Mirrors Scala `scorex.network.allowLocal`. Entries in `known` are unaffected: an operator-configured address is always dialable, including `127.0.0.1:9020`. |
 
@@ -260,10 +259,11 @@ beyond loopback.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `bind` | string (socket addr) | `"127.0.0.1:9099"` | HTTP API bind address. Parsed at load; a malformed value is rejected. A non-loopback bind is rejected unless `public_bind = true`. If the address cannot be bound, startup fails; set `disabled = true` to run without the API. |
+| `bind` | string (socket addr) | `"127.0.0.1:9099"` | HTTP API bind address. Parsed at load; a malformed value is rejected. A non-loopback bind is rejected unless `public_bind = true`. |
 | `disabled` | bool | `false` | When `true`, the API server is not started. Both shipped templates use `false`. |
 | `public_bind` | bool | `false` | Permits binding a non-loopback address. A non-loopback `bind` without `public_bind = true` is rejected at load. See the security note below. |
 | `local_reverse_proxy` | bool | `false` | Declares a reverse proxy terminating on loopback in front of the API. When `true`, loopback peers lose the rate-limit exemption, Admin requests use the remote warn-and-allow policy, and API transaction submissions use the public mempool budget. Proxied clients share limits by peer IP; see the security notes below. `X-Forwarded-For` is not trusted. |
+| `local_reverse_proxy_compat_budget` | bool | `false` | With `local_reverse_proxy = true`, also charge the proxy's clients, as one address, for the Scala-compatible routes. Off by default: the proxy can limit each client, the node cannot tell them apart. |
 | `allowed_hosts` | array of string | `[]` | Extra `Host` header values the DNS-rebinding guard accepts, beyond `localhost` / `127.0.0.1` / `::1` / the literal `bind` address (always accepted on a loopback bind). An entry may include a port (`"example.com:9099"`) to pin it, or omit one to match any port. On a non-loopback bind, the guard only activates when this list is non-empty — see the security note below. |
 | `max_blocks_per_request` | integer | `1000` | Distinct header ids accepted per `POST /blocks/headerIds` or `POST /blockchain/block/byHeaderIds` request; accepts `1..=16384`. A larger request answers 400. |
 | `max_blocks_response_bytes` | integer | `67108864` | Serialized response budget, in bytes, for the same two routes (64 MiB); accepts `1048576..=4294967296`. Blocks are serialized one at a time and the request answers 400 as soon as the response would exceed the budget; no partial result is returned. |
@@ -447,8 +447,9 @@ for: a header, box or token is one row, a resolved transaction eight, a full blo
 64. A 16,384-header `/blocks/chainSlice` therefore costs 260 tokens. No request
 costs more than a full bucket.
 
-Not charged on those routes: direct loopback clients (unless
-`local_reverse_proxy = true`), and requests that send a configured API credential
+Not charged on those routes: loopback clients, a reverse proxy included (unless
+both `local_reverse_proxy` and
+`local_reverse_proxy_compat_budget = true`), and requests that send a configured API credential
 in the `api_key` header, whatever its scopes. Give a pool, wallet daemon or indexer
 on another host a credential, or raise the two `compat_` values. `/mining/*`,
 `POST /blocks` and the other key-gated routes have no request budget.
@@ -573,8 +574,9 @@ Consequences:
   the node never trusts `X-Forwarded-For`. All clients through the same proxy
   peer IP (usually `127.0.0.1`, or `::1`) share **one bucket for `/api/v1/*`**
   (default burst 40 tokens, refill 20 tokens/second, Compute requests costing
-  10 tokens each) **and one for the Scala-compatible routes** (burst 1000,
-  refill 200 tokens/second). Direct local operator access also loses its
+  10 tokens each). The Scala-compatible routes have no budget behind the proxy
+  unless `local_reverse_proxy_compat_budget = true`; then all its clients share
+  one there too (burst 1000, refill 200 tokens/second). Direct local operator access also loses its
   loopback exemption and shares those buckets when using the same peer IP. Apply
   per-client rate limits at the proxy, size aggregate traffic for this budget,
   and raise it in `[api.limits]` for a busy public node.

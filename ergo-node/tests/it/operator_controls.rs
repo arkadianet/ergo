@@ -322,11 +322,33 @@ async fn controls_are_authenticated_atomic_and_survive_restart_where_promised() 
     assert!(book.load_all(false).unwrap().bans.is_empty());
 }
 
+/// The clients of a local proxy cannot be told apart, so one of them must not
+/// use up a budget the others need, as no budget existed before.
+#[tokio::test]
+async fn a_local_proxy_has_no_compat_budget_unless_asked_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = config(dir.path());
+    settings.api_local_reverse_proxy = true;
+    settings.api_limits.compat_refill_per_sec = 0.01;
+    settings.api_limits.compat_burst = 10.0;
+    let node = spawn_node(settings).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let info = format!("http://{}/info", node.api_addr.unwrap());
+    for _ in 0..30 {
+        assert_eq!(
+            client.get(&info).send().await.unwrap().status(),
+            StatusCode::OK
+        );
+    }
+    node.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn config_patch_changes_the_live_http_rate_limiter() {
     let dir = tempfile::tempdir().unwrap();
     let mut settings = config(dir.path());
     settings.api_local_reverse_proxy = true;
+    settings.api_proxy_compat_budget = true;
     settings.api_limits.refill_per_sec = 0.01;
     settings.api_limits.burst = 10.0;
     settings.api_limits.cheap_weight = 10.0;

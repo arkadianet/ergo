@@ -31,7 +31,6 @@
 //! action-loop spawn) stays inline here as the orchestrating body.
 
 mod api_wiring;
-mod listeners;
 mod mining;
 mod peers;
 mod sync_setup;
@@ -227,7 +226,6 @@ pub async fn run_inner(config: NodeConfig) -> Result<RunHandle, NodeError> {
     // advertises a pruned mode the implementation doesn't yet honor.
     // Lift in the eviction follow-up commit.
     validate_runtime_mode_support(&config)?;
-    listeners::check(&config).await?;
     let db_path = config.data_dir.join("state.redb");
     let data_directory_lock = crate::data_upgrade::prepare_startup(&config).await?;
     crate::incidents::set_incident_dir(config.data_dir.join("incidents"));
@@ -951,18 +949,13 @@ async fn run_inner_with_backend(
     // the TCP-RST mid-request that `JoinHandle::abort()` produces.
     // Held alongside `api_handle` on `RunHandle` so `shutdown()` can
     // signal it before awaiting the loop.
+    // Constructed unconditionally; if the bind fails the receiver is
+    // simply dropped and never observed.
 
     // Shared notify fired by `POST /node/shutdown`. Created before
     // the API server so the admin handle can capture a clone; the
     // outer `run()` waits on this alongside Ctrl+C / SIGTERM.
     let shutdown_notify = Arc::new(tokio::sync::Notify::new());
-
-    // Inbound P2P listener (opt-in via `[peers] bind_addr`), bound before the
-    // API starts serving so a failure leaves nothing half-started.
-    let inbound_listener = match config.bind_addr {
-        Some(addr) => Some(listeners::bind_p2p(addr).await?),
-        None => None,
-    };
 
     // Phase 4: REST API bind.
     let api_bind = api_wiring::bind(
@@ -990,13 +983,14 @@ async fn run_inner_with_backend(
     let api_shutdown_tx = api_bind.api_shutdown_tx;
     let api_services = api_bind.api_services;
 
-    // Accept inbound peers. Without a listener the node runs outbound-only:
-    // peers we dialed feed us blocks/txs fine, but other nodes can't dial us
-    // back, so the inbound slots (`max_connections - target_outbound`) sit
-    // unused and we don't contribute upload bandwidth to the network.
-    let inbound_handle = if let Some(listener) = inbound_listener {
+    // Inbound P2P listener (opt-in via `[peers] bind_addr`). Without it
+    // the node runs outbound-only: peers we dialed feed us blocks/txs
+    // fine, but other nodes can't dial us back, so the inbound slots
+    // (`max_connections - target_outbound`) sit unused and we don't
+    // contribute upload bandwidth to the network.
+    let inbound_handle = if let Some(bind) = config.bind_addr {
         Some(tokio::spawn(peer_loop::inbound_listener_task(
-            listener,
+            bind,
             event_tx.clone(),
         )))
     } else {

@@ -189,8 +189,9 @@ fn build_wallet_chain(
 }
 
 /// Bind the REST API (if `[api] bind = Some(_)`): builds the Scala-compat
-/// bridge, assembles `ServerCtx`, and starts serving. An address that
-/// cannot be bound stops startup.
+/// bridge, assembles `ServerCtx`, and starts serving. REST bind failure is
+/// logged-and-degraded, not fatal — REST is an operator surface, not a
+/// prerequisite for sync/validation availability.
 ///
 /// The node hosts no wallet: wallet routes answer `410 wallet_moved` with the
 /// configured daemon address, and the chain API serves the wallet daemon.
@@ -291,9 +292,31 @@ pub(super) async fn bind(
     // Bind first so `rest_api_url` reflects the actual port (matters
     // for `:0` ephemeral binds in tests and embedders).
     //
-    // A configured address that cannot be bound is a startup error, so
-    // `RunHandle.api_addr` is `None` only when the API is disabled.
-    let (actual, listener) = super::listeners::bind_api(bind_addr).await?;
+    // Bind failure is logged-and-degraded, not fatal: REST is an
+    // operator surface, not a prerequisite for sync / validation
+    // availability. A test or embedder that needs strict bind
+    // detection inspects the returned `RunHandle.api_addr` — `None`
+    // after configuring `api_bind = Some(..)` is the failure signal,
+    // distinguishable from "API disabled by config" (where
+    // `api_bind` itself is `None`).
+    let (actual, listener) = match ergo_api::bind(bind_addr).await {
+        Ok(pair) => pair,
+        Err(e) => {
+            tracing::error!(
+                addr = %bind_addr,
+                error = %e,
+                "cannot listen on [api] bind; the node runs without its API, metrics and \
+                 dashboard until it is restarted with a free address",
+            );
+            drop(api_shutdown_rx);
+            return Ok(ApiBind {
+                api_addr: None,
+                api_handle: None,
+                api_shutdown_tx: None,
+                api_services: None,
+            });
+        }
+    };
 
     let scala_static = ScalaCompatStatic {
         // Scala /info `name` = the configured `nodeName`

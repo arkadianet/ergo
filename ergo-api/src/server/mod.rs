@@ -858,8 +858,7 @@ fn router_with_mempool_and_security_and_inventory_and_wallet_moved(
     let compat_limits = compat_limits::CompatLimits {
         governor: compat_governor.unwrap_or_else(|| {
             crate::v1::Governor::new(
-                crate::operator_control::ApiLimits::default()
-                    .compat_governor_config(local_reverse_proxy),
+                crate::operator_control::ApiLimits::default().compat_governor_config(false),
             )
             .expect("the default compat budget is valid")
         }),

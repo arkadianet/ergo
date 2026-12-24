@@ -131,6 +131,12 @@ async fn run(cli: Cli) {
     };
 
     let _file_guard = init_tracing(&config.logging);
+    for key in &config.unknown_keys {
+        tracing::warn!(
+            key,
+            "unknown key in the config file has no effect; check its spelling and section",
+        );
+    }
 
     // Route panics through tracing so a crash lands in the structured/file
     // (and JSON) sink with a wall-clock timestamp, not only on raw stderr.

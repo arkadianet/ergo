@@ -1,19 +1,18 @@
 //! `[section]` structs deserialized from `ergo-node.toml`. Held privately
 //! inside `config::load`, then translated into [`super::NodeConfig`] +
 //! its resolved sub-types. Defaults live next to the field that the
-//! resolver fills from; reject-on-typo behaviour comes from the
-//! `#[serde(deny_unknown_fields)]` derives on the top level and on
-//! every section below.
+//! resolver fills from. Unknown keys are refused where a section has
+//! `#[serde(deny_unknown_fields)]`; the others ignore them, and
+//! `config::load` collects their names for a startup warning.
 
 use std::time::Duration;
 
 // ---- TOML config ----
 
-/// The whole config file. `deny_unknown_fields` so a misspelled top-level key
-/// (`netwrk`) or section (`[minning]`) stops the load instead of leaving the
-/// default in force.
+/// The whole config file. Unknown top-level keys and sections are reported and
+/// ignored, not refused: a config that started an earlier release still starts.
 #[derive(serde::Deserialize, Default, Debug)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub(super) struct TomlConfig {
     pub(super) network: Option<String>,
     pub(super) data_dir: Option<String>,
@@ -186,6 +185,9 @@ pub(super) struct TomlApi {
     pub(super) allowed_hosts: Option<Vec<String>>,
     /// Declare a loopback reverse proxy in front of the API. Default `false`.
     pub(super) local_reverse_proxy: Option<bool>,
+    /// Charge the clients behind that proxy, as one, for the Scala-compatible
+    /// routes. Off: the proxy is where they can be told apart.
+    pub(super) local_reverse_proxy_compat_budget: bool,
     /// Distinct ids per `/blocks/headerIds` and
     /// `/blockchain/block/byHeaderIds` request. Default 1000.
     pub(super) max_blocks_per_request: Option<usize>,
@@ -326,7 +328,7 @@ pub(super) struct TomlMempool {
 }
 
 #[derive(serde::Deserialize, Default, Debug)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub(super) struct TomlChain {
     /// Private devnet genesis cost cap; forbidden on public networks.
     pub(super) devnet_max_block_cost: Option<u32>,
@@ -370,7 +372,7 @@ pub(super) struct TomlHeaderCheckpoint {
 }
 
 #[derive(serde::Deserialize, Default, Debug)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub(super) struct TomlStore {
     pub(super) auto_upgrade_legacy: Option<bool>,
     pub(super) auto_upgrade_keep_stale_indexer: Option<bool>,
@@ -468,7 +470,7 @@ pub(super) struct TomlNodeNipopow {
 }
 
 #[derive(serde::Deserialize, Default, Debug)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub(super) struct TomlPeers {
     pub(super) known: Vec<String>,
     pub(super) max_connections: Option<usize>,
@@ -507,7 +509,7 @@ pub(super) struct TomlPeers {
 /// derives its per-bucket sizing from peer count — no runtime override
 /// is exercised anywhere.
 #[derive(serde::Deserialize, Default, Debug)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub(super) struct TomlSync {
     /// Blocks ahead of validated tip to keep pending download. See
     /// [`ergo_p2p::sync::DOWNLOAD_WINDOW`] for the default.

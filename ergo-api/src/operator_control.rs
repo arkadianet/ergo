@@ -58,11 +58,11 @@ impl ApiLimits {
 
     /// The budget of the Scala-compatible routes: the same weights, table
     /// bounds and loopback rule with its own rate.
-    pub fn compat_governor_config(&self, behind_proxy: bool) -> crate::v1::GovernorConfig {
+    pub fn compat_governor_config(&self, charge_loopback: bool) -> crate::v1::GovernorConfig {
         crate::v1::GovernorConfig {
             refill_per_sec: self.compat_refill_per_sec,
             burst: self.compat_burst,
-            ..self.governor_config(behind_proxy)
+            ..self.governor_config(charge_loopback)
         }
     }
 

@@ -40,7 +40,6 @@ pub struct ExtensionFieldSource {
 /// (`ergo_mining::engine::MINING_SYNC_TOLERANCE`) plus a freshly applied block;
 /// `offline_generation` relaxes the second half for peerless / devnet nodes.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct MiningConfig {
     /// `false` (default): mining subsystem is disabled and `/mining/*`
     /// endpoints return 503. `true`: subsystem is started; a reward key is
@@ -169,7 +168,6 @@ pub struct MiningConfig {
 /// extension_fields = [{ key = "ae00", value_file = "/run/aegis/mm-commit.hex" }]
 /// ```
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct CustomExtensionField {
     /// 2-byte extension key as hex (4 hex chars), e.g. `"ae00"`.
     pub key: String,

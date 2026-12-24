@@ -127,8 +127,13 @@ async fn production_router_local_reverse_proxy_limits_loopback() {
 
 #[tokio::test]
 async fn compat_routes_share_a_budget_per_client_and_mining_has_none() {
-    let peer = SocketAddr::from(([127, 0, 0, 1], 40_000));
-    let count_refused = |behind_proxy: bool, path: &'static str, key: Option<&'static str>| async move {
+    const REMOTE: [u8; 4] = [203, 0, 113, 7];
+    const LOOPBACK: [u8; 4] = [127, 0, 0, 1];
+    let count_refused = |ip: [u8; 4],
+                         behind_proxy: bool,
+                         path: &'static str,
+                         key: Option<&'static str>| async move {
+        let peer = SocketAddr::from((ip, 40_000));
         let app = app(behind_proxy);
         let mut refused = 0;
         // The burst is 1,000 tokens; this leaves room for refill on a slow runner.
@@ -145,10 +150,16 @@ async fn compat_routes_share_a_budget_per_client_and_mining_has_none() {
         }
         refused
     };
-    assert!(count_refused(true, "/utils/seed", None).await > 0);
-    assert_eq!(count_refused(false, "/utils/seed", None).await, 0);
-    assert_eq!(count_refused(true, "/utils/seed", Some("hello")).await, 0);
-    assert_eq!(count_refused(true, "/mining/rewardAddress", None).await, 0);
+    let seed = "/utils/seed";
+    assert!(count_refused(REMOTE, false, seed, None).await > 0);
+    assert_eq!(count_refused(REMOTE, false, seed, Some("hello")).await, 0);
+    let mining = "/mining/rewardAddress";
+    assert_eq!(count_refused(REMOTE, false, mining, None).await, 0);
+    // The clients of a local proxy cannot be told apart, so they are not
+    // charged as one.
+    for behind_proxy in [false, true] {
+        assert_eq!(count_refused(LOOPBACK, behind_proxy, seed, None).await, 0);
+    }
 }
 
 // ----- error paths -----

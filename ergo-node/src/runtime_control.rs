@@ -45,6 +45,8 @@ pub struct RuntimeControl {
     boot: Value,
     boot_nonce: u128,
     behind_proxy: bool,
+    /// Whether that proxy's clients pay for the Scala-compatible routes.
+    charge_proxy_compat: bool,
     headers_only: bool,
 }
 
@@ -58,10 +60,11 @@ impl RuntimeControl {
                 .governor_config(config.api_local_reverse_proxy),
         )
         .map_err(|e| e.to_string())?;
+        let charge_proxy_compat = config.api_local_reverse_proxy && config.api_proxy_compat_budget;
         let compat_governor = ergo_api::v1::Governor::new(
             config
                 .api_limits
-                .compat_governor_config(config.api_local_reverse_proxy),
+                .compat_governor_config(charge_proxy_compat),
         )
         .map_err(|e| e.to_string())?;
         // Deliberate allowlist: never serialize NodeConfig's Debug representation,
@@ -125,6 +128,7 @@ impl RuntimeControl {
             boot,
             boot_nonce: rand::random(),
             behind_proxy: config.api_local_reverse_proxy,
+            charge_proxy_compat,
             headers_only: !config.verify_transactions,
         }))
     }
@@ -203,7 +207,7 @@ impl RuntimeControl {
             .reconfigure(limits.governor_config(self.behind_proxy))
             .map_err(|e| OperatorControlError::Invalid(e.to_string()))?;
         self.compat_governor
-            .reconfigure(limits.compat_governor_config(self.behind_proxy))
+            .reconfigure(limits.compat_governor_config(self.charge_proxy_compat))
             .map_err(|e| OperatorControlError::Invalid(e.to_string()))?;
         *live = LiveConfig {
             revision,

@@ -133,9 +133,9 @@ info:
 
     A route here may answer `429` with `Retry-After` when a client address
     is over its request budget. Requests with a configured `api_key` are
-    exempt, and so are loopback clients unless the node runs with
-    `local_reverse_proxy = true`: then the clients of the proxy share one
-    budget. `/mining/*` and the other key-gated routes have none. Header
+    exempt, and so are loopback clients, a reverse proxy on the same host
+    included, unless the node runs with `local_reverse_proxy_compat_budget`:
+    then the clients of the proxy share one budget. `/mining/*` and the other key-gated routes have none. Header
     ranges, block batches and `/blockchain/*` reads run in bounded read
     lanes and answer `503` when those are full or `504` when a read takes
     over thirty seconds. A `/blockchain/*` page above the node's scan or

@@ -125,8 +125,9 @@ Neither template ships a key.
 `local_reverse_proxy = true` withdraws loopback trust for rate limits, Admin
 posture and transaction budgets. It does **not** authenticate clients or unlock
 privileged routes. Configure authentication and per-client limits at the proxy:
-all its clients share the proxy address's request budgets (`[api.limits]`), one
-for `/api/v1/*` and one for the Scala-compatible routes. A configured `api_key`
+all its clients share the proxy address's request budget for `/api/v1/*`
+(`[api.limits]`), and have none for the Scala-compatible routes unless
+`local_reverse_proxy_compat_budget = true`. A configured `api_key`
 exempts a request from the second budget only. `/mining/*` and the other
 key-gated Scala-compatible routes, `/metrics` and the dashboard's own `/api/v1`
 status reads have no request budget; `/api/v1/script/*` has one also when it

@@ -327,9 +327,8 @@ Notes:
   pre-1.0 compatibility and readiness limits still apply;
   treat any pre-1.0 deployment as experimental.
 - Configuration is unstable until 1.0 — a minor-version upgrade may rename
-  or reshape config keys. The node validates the whole config at load and
-  refuses to start with a clear error if a key is wrong, so an upgrade that
-  changes the schema will fail fast rather than run with a stale config.
+  or reshape config keys. Check the log for `unknown key in the config file`
+  after an upgrade; such a key has no effect.
   Re-check your config against the updated
   [`../ergo-node/ergo-node.toml.example`](../ergo-node/ergo-node.toml.example)
   after a minor upgrade.

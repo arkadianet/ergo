@@ -320,17 +320,28 @@ async fn emit_handshake_outcome(
     }
 }
 
-/// Forward each stream accepted on `listener` to the action
+/// Bind a TcpListener and forward each accepted stream to the action
 /// loop as a `PeerEvent::InboundConnect`. The action loop owns the
 /// gating logic (peer_manager limits) and the stream, so this task
 /// stays a thin accept-and-forward loop.
 ///
-/// Boot binds the listener, so an address that cannot be bound stops
-/// startup before this task exists.
-pub async fn inbound_listener_task(listener: TcpListener, event_tx: mpsc::Sender<PeerEvent>) {
-    let bind_addr = listener
-        .local_addr()
-        .map_or_else(|_| "unknown".to_owned(), |addr| addr.to_string());
+/// On bind failure (port in use, permission denied, etc.) the task logs
+/// and exits. The rest of the node keeps running outbound-only — this
+/// matches Scala's behavior of treating bind failure as a startup error
+/// for the listener while not tearing down the network layer.
+pub async fn inbound_listener_task(bind_addr: SocketAddr, event_tx: mpsc::Sender<PeerEvent>) {
+    let listener = match TcpListener::bind(bind_addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::error!(
+                addr = %bind_addr,
+                error = %e,
+                "cannot listen on [peers] bind_addr; no inbound peers until the node is \
+                 restarted with a free address",
+            );
+            return;
+        }
+    };
     info!(addr = %bind_addr, "accepting inbound peers");
     loop {
         match listener.accept().await {
