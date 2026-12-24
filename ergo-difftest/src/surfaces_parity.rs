@@ -1004,6 +1004,14 @@ fn stored_leaf_at_depth_limit(value: &SigmaValue, depth: usize) -> bool {
                 {
                     return true;
                 }
+                // Packed as bits, so these leaves are not written one by one.
+                let packed = matches!(expr, Expr::Op(node)
+                    if ergo_ser::opcode::concrete_bool_collection(node).is_some()
+                        || matches!(&node.payload, Payload::Two(a, b)
+                            if ergo_ser::opcode::relation2_bool_pair(node.opcode, a, b).is_some()));
+                if packed {
+                    continue;
+                }
                 stack.extend(
                     ergo_ser::opcode::children(expr)
                         .into_iter()

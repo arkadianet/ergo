@@ -6202,6 +6202,28 @@ mod tests {
             |bytes| bytes.insert(4, 0xef),
         );
         assert!(matches!(outcome, Outcome::Bug(_)), "{outcome:?}");
+
+        // Leaves written as packed bits, `Coll(true)` under an xorOf and
+        // `true == true`, add no level, so a writer that adds one is a Bug.
+        for (nots, packed) in [
+            (106, &[0xff, 0x83, 1, 1, 0x7f][..]),
+            (107, &[0x93, 0x7f, 0x7f]),
+        ] {
+            let mut bytes = vec![1, 0, 0x86, 1];
+            bytes.extend(std::iter::repeat_n(0xef, nots));
+            bytes.extend(packed);
+            let outcome = |edit: fn(&mut Vec<u8>)| {
+                outcome_with(
+                    &bytes,
+                    read_context_extension,
+                    write_context_extension,
+                    edit,
+                )
+            };
+            assert_eq!(outcome(|_| {}), Outcome::Accepted, "{packed:x?}");
+            let added = outcome(|bytes| bytes.splice(4..4, [0xef; 2]).for_each(drop));
+            assert!(matches!(added, Outcome::Bug(_)), "{packed:x?}: {added:?}");
+        }
     }
 
     /// `(Box, ((Long, Long), Box))`. The first box's script holds a box whose
