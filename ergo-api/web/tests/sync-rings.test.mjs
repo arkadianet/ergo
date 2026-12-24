@@ -121,13 +121,19 @@ test('a rate needs ten seconds and never spans a restart, a phase change or a ga
 
 const stalledBoot = (phase) => ({ sync_state: 'stalled', best_header_height: 1_932_288, best_full_block_height: 0, bootstrap: { phase, popow_phase: 'applied', chunks_received: 700, chunks_total: 16384 } });
 
-test('a stall label is no alarm while the running step reports nothing to count', () => {
-  for (const name of ['discovery', 'manifest_requested', 'manifest_verified', 'reconstructing', 'installing']) {
-    const status = stalledBoot(name);
+test('a snapshot step with nothing to count follows the stall label', () => {
+  const judge = (name, sync_state) => {
+    const status = { ...stalledBoot(name), sync_state, peer_count: 4 };
     const stall = stallState({ phase: syncPhase({ status }), status, meter: new ProgressMeter() }, 600_000);
+    return [stall, nodeGuidance({ reachable: true, status, stall })];
+  };
+  for (const name of ['discovery', 'manifest_requested', 'manifest_verified', 'reconstructing', 'installing']) {
+    const [stall, guidance] = judge(name, 'syncing');
     assert.equal(stall, 'uncounted');
-    assert.equal(nodeGuidance({ reachable: true, status: { ...status, peer_count: 4 }, stall }).tone, 'neutral');
+    assert.equal(guidance.tone, 'neutral');
   }
+  assert.equal(judge('discovery', 'stalled')[1].title, 'No state snapshot found yet');
+  assert.equal(judge('manifest_requested', 'stalled')[1].title, 'Investigate the sync stall');
 });
 
 test('a stop is reported only after this page has watched it', () => {

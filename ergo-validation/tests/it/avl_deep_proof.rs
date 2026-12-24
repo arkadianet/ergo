@@ -13,8 +13,17 @@
 //! binary.
 
 use crate::santa_tx::{validate, NodeVerdict};
+use crate::synthetic_block::{validate_both, MapUtxo, HEIGHT, VALUE};
+use ergo_primitives::digest::ModifierId;
+use ergo_primitives::reader::VlqReader;
 use ergo_ser::decode_stack::DECODE_THREAD_STACK_BYTES;
+use ergo_ser::ergo_box::{read_ergo_box, ErgoBox, ErgoBoxCandidate};
+use ergo_ser::input::{ContextExtension, Input, SpendingProof};
+use ergo_ser::sigma_type::SigmaType;
+use ergo_ser::sigma_value::{CollValue, SigmaValue};
 use ergo_sigma::avl::MAX_SCRIPT_AVL_PROOF_HEIGHT;
+use ergo_validation::context::ProtocolParams;
+use ergo_validation::{LocalScriptPolicy, ScriptPolicyScope};
 use serde_json::Value as J;
 
 // ----- helpers -----
@@ -159,4 +168,92 @@ fn deep_avl_proof_fixture_fails_closed() {
         "avl_deep_proof::deep_avl_proof_fixture_fails_closed",
         || assert_rejected_as_too_tall(&fixture_entry("avl-deep-21800")),
     );
+}
+
+// ----- local policy -----
+
+#[test]
+fn local_policy_declines_proofs_taller_than_a_digest_can_describe() {
+    run_isolated(
+        "avl_deep_proof::local_policy_declines_proofs_taller_than_a_digest_can_describe",
+        || {
+            let _policy = ScriptPolicyScope::local(LocalScriptPolicy::STANDARD);
+            assert_accepted(&entry_with_depth(255));
+            for depth in [256, 3_000, MAX_SCRIPT_AVL_PROOF_HEIGHT] {
+                match validate(&entry_with_depth(depth)).expect("fixture setup") {
+                    NodeVerdict::Reject(reason) => assert!(
+                        reason.contains("script exceeds local policy")
+                            && reason.contains(&format!(
+                                "height {depth} exceeds the local policy maximum 255"
+                            )),
+                        "{depth}: {reason}"
+                    ),
+                    NodeVerdict::Accept(cost) => panic!("{depth}: accepted at cost {cost}"),
+                }
+            }
+            // Above the consensus bound the script is invalid, not declined.
+            assert_rejected_as_too_tall(&entry_with_depth(MAX_SCRIPT_AVL_PROOF_HEIGHT + 1));
+            // The consensus scope block validation enters lifts the policy.
+            let _consensus = ScriptPolicyScope::consensus();
+            assert_accepted(&entry_with_depth(3_000));
+        },
+    );
+}
+
+/// Block validation accepts a transaction the local policy declines, on both
+/// of its paths, even on a thread that has the policy entered.
+#[test]
+fn block_validation_accepts_a_proof_the_local_policy_declines() {
+    let bytes = hex::decode(
+        fixture_entry("avl-deep-3000")["input_boxes_hex"][0]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let captured = read_ergo_box(&mut VlqReader::new(&bytes))
+        .unwrap()
+        .candidate;
+    let input = ErgoBox::new(
+        ErgoBoxCandidate::new(
+            VALUE,
+            captured.ergo_tree().clone(),
+            HEIGHT - 10,
+            vec![],
+            captured.additional_registers().clone(),
+        )
+        .unwrap(),
+        ModifierId::from_bytes([7; 32]),
+        0,
+    );
+    let box_id = input.box_id().unwrap();
+    let mut extension = ContextExtension::empty();
+    extension.values.insert(
+        0,
+        (
+            SigmaType::SColl(Box::new(SigmaType::SByte)),
+            SigmaValue::Coll(CollValue::Bytes(spine_proof(3_000))),
+        ),
+    );
+    let mut spend = crate::synthetic_block::tx(vec![box_id], vec![], HEIGHT);
+    spend.inputs = vec![Input {
+        box_id,
+        spending_proof: SpendingProof::new(vec![], extension).unwrap(),
+    }];
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .stack_size(DECODE_THREAD_STACK_BYTES)
+        .build()
+        .unwrap();
+    let results = pool.install(|| {
+        let _local = ScriptPolicyScope::local(LocalScriptPolicy::STANDARD);
+        validate_both(
+            vec![spend],
+            &MapUtxo::of(&[&input]),
+            2,
+            &ProtocolParams::mainnet_default(),
+        )
+    });
+    for result in results {
+        assert!(result.is_ok(), "{result:?}");
+    }
 }

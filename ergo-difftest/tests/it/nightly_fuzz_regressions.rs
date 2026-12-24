@@ -122,3 +122,19 @@ fn valuse_operand_after_box_keeps_its_reinserted_upcast() {
         );
     }
 }
+
+#[test]
+fn valuse_of_a_byindex_binding_after_box_keeps_its_reinserted_upcast() {
+    // As above, with the binding read from `Coll(1L)(0)` under a Short index
+    // and a box value whose script stays unparsed. The writer strips the
+    // index's `Upcast(Short -> Int)`, which leaves the item type, and so the
+    // variable's, a Long. sigma-state 6.0.7 writes the input back byte for
+    // byte.
+    for surface in ["sigma_expr", "ergo_tree"] {
+        assert_outcome(
+            surface,
+            "00d801d601b2110102030000d193c163010a00840100000000000000000000000000000000000000000000000000000000000000000000009904027201",
+            Outcome::Accepted,
+        );
+    }
+}

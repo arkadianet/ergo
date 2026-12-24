@@ -1187,6 +1187,12 @@ pub enum EvalError {
     /// node declines to relay, include or sign the transaction.
     #[error("SigmaBoolean tree depth {depth} exceeds the local policy maximum {max}")]
     SigmaTreeDepthPolicy { depth: usize, max: usize },
+    /// An AVL+ proof a script verifies reconstructs a taller tree than the
+    /// local script policy allows (see [`crate::policy`]), though not taller
+    /// than consensus allows. Like [`Self::SigmaTreeDepthPolicy`] it never
+    /// arises in block validation.
+    #[error("AVL proof tree height {height} exceeds the local policy maximum {max}")]
+    AvlProofHeightPolicy { height: usize, max: usize },
 }
 
 /// Apply the local script policy's depth bound, if one is in force on this

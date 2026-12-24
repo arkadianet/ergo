@@ -17,8 +17,8 @@ export function hasActiveNodeIssue(status) {
 }
 
 // `stall` is stallState() from sync-rings.js: what this page has seen of the
-// running step. It outranks the node's stall label, which only means that no
-// block was applied recently. Without an observation the label stands.
+// running step. It outranks the node's stall label, which can mean only that
+// no block was applied recently. Without an observation the label stands.
 export function nodeGuidance({ reachable, status, indexer, indexerHealth, identity, stall = status?.sync_state === 'stalled' ? 'stopped' : 'none' }) {
   const result = (tone, title, detail, action, destination) => ({ tone, title, detail, action, destination });
   if (reachable === false) return result('warn', 'Reconnect to your node', 'These values are from the last response. Check that the node is running and that its API is reachable. This page retries automatically.', null, null);
@@ -26,7 +26,8 @@ export function nodeGuidance({ reachable, status, indexer, indexerHealth, identi
   if (hasActiveNodeIssue(status)) return result('error', 'Review reported issues', 'The node has reported a processing, storage or validation issue. Check the diagnostic message and node logs before taking recovery action.', 'Review diagnostics', 'diagnostics');
   if (status.peer_count === 0 || status.sync_state === 'disconnected') return result('warn', 'Restore network connectivity', 'The API is responding, but the node has no peer connections. Inspect the peer list and your network configuration.', 'Inspect peers', 'peers');
   if (status.bootstrap?.phase === 'halted') return result('error', 'Snapshot sync has halted', 'The node stopped the snapshot sync and needs attention. Check the node logs before restarting.', 'Open activity & logs', 'activity');
-  if (stall === 'stopped') return result('warn', 'Investigate the sync stall', 'Sync has stopped progressing. Start with peer connectivity, then check the node logs.', 'Inspect peers', 'peers');
+  if (stall === 'stopped' && status.bootstrap?.phase === 'discovery') return result('warn', 'No state snapshot found yet', 'Fast sync needs three connected peers that offer the same state snapshot. The node keeps asking; if this lasts, sync from genesis in a new data directory instead.', 'Inspect peers', 'peers');
+  if (stall === 'stopped') return result('warn', 'Investigate the sync stall', 'Sync has stopped progressing. Check the node logs for rejected headers or blocks, then check peer connectivity.', 'Inspect peers', 'peers');
   if (indexer?.status === 'halted' || indexerHealth?.status === 'halted') return result('error', 'Search indexing is halted', 'Address, box and token lookups may be unavailable. Review the index diagnostics; block sync and indexing are separate processes.', 'Review index diagnostics', 'diagnostics');
   if (identity?.verify_transactions === false) return result('warn', 'Transaction verification is disabled', 'This node is configured without transaction verification. A completed sync does not establish that it has fully validated the chain. Review the node configuration.', null, null);
   if (status.bootstrap?.popow_phase === 'abandoned') return result('neutral', 'Ordinary header sync is continuing', 'The NiPoPoW bootstrap attempt was abandoned. Review the reported reason in the sync summary while ordinary header sync continues.', null, null);

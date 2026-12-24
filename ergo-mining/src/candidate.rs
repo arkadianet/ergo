@@ -2227,6 +2227,70 @@ mod tests {
         assert!(candidate.is_none());
     }
 
+    /// The first difficulty recalculation above a NiPoPoW proof reads headers
+    /// from the proof's sparse prefix, in the live store and in a snapshot.
+    #[test]
+    fn epoch_headers_below_a_popow_proof_give_the_mainnet_difficulty() {
+        const ANCHOR: u32 = 1_821_900;
+        const BOUNDARY: u32 = 1_821_952;
+        let vectors = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../test-vectors/mainnet/nipopow"
+        );
+        let proof = std::fs::read(format!("{vectors}/proof_m6_k10.scala.bin")).unwrap();
+        let proof = ergo_ser::popow_proof::deserialize_nipopow_proof(&proof).unwrap();
+        let following = format!("{vectors}/headers_after_proof_1821899_1822085.hex");
+        let headers: Vec<Header> = std::fs::read_to_string(following)
+            .unwrap()
+            .lines()
+            .map(|line| read_header(&mut VlqReader::new(&hex::decode(line).unwrap())).unwrap())
+            .collect();
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store =
+            ergo_state::store::StateStore::open(&dir.path().join("state.redb")).unwrap();
+        store.apply_popow_proof(&proof).unwrap();
+        let (tree, root) = ergo_state::test_helpers::reconstructed_snapshot_fixture(3, 8);
+        let mut install = Some(tree);
+        for header in headers.iter().filter(|h| h.height <= BOUNDARY) {
+            let id = crate::state_view::ancestry_tests::store_best_header(&mut store, header, 1);
+            if header.height == ANCHOR {
+                let tree = install.take().unwrap();
+                store
+                    .install_snapshot_state(tree, ANCHOR, id, &root)
+                    .unwrap();
+            } else if header.height > ANCHOR {
+                store
+                    .apply_block_unchecked_for_test(header.height, &id, &root, &[])
+                    .unwrap();
+            }
+        }
+        let at = |height| headers.iter().find(|h| h.height == height).unwrap();
+        let parent = at(BOUNDARY);
+        let difficulty = DifficultyParams::mainnet();
+        let needed = previous_heights_for_recalculation(
+            BOUNDARY + 1,
+            epoch_length_for_height(BOUNDARY + 1, &difficulty),
+        );
+        assert!(needed[0] < proof.suffix_head.header.height - 900);
+
+        let snapshot = store.committed_snapshot().unwrap().unwrap();
+        for epoch in [
+            load_epoch_headers(&store, &needed, parent).unwrap(),
+            load_epoch_headers(&snapshot, &needed, parent).unwrap(),
+        ] {
+            let heights: Vec<u32> = epoch.iter().map(|h| h.height).collect();
+            assert_eq!(heights, needed);
+            assert_eq!(
+                next_n_bits(BOUNDARY + 1, &epoch, &difficulty).unwrap(),
+                at(BOUNDARY + 1).n_bits
+            );
+        }
+        // A height the proof skips stays unknown.
+        let skipped = CandidateStateView::header_id_at_height(&store, needed[0] + 1);
+        assert_eq!(skipped.unwrap(), None);
+    }
+
     // ----- operator work and the rent prefix -----
 
     /// The exhausted-emission stub at a height where genesis-era boxes are

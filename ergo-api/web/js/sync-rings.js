@@ -95,18 +95,20 @@ const LABELLED_STALL_MS = 60000;
 const UNLABELLED_STALL_MS = 180000;
 const FAR_BEHIND = 720; // blocks, about a day
 
-// Whether the running step has stopped, judged by what this page has seen. The
-// node's 'stalled' label only means that no block was applied recently, which
-// is normal while headers or a snapshot arrive, so the label shortens the wait
-// but proves nothing by itself.
+// Whether the running step has stopped, judged by what this page has seen. After
+// the first block the node's 'stalled' label can mean only that no block was
+// applied recently, which is normal while headers arrive, so where this page
+// has a number to watch the label just shortens the wait. A snapshot step with
+// no number is judged by the label, which allows for phase changes and local
+// work on the snapshot.
 //   none       nothing to watch
-//   uncounted  the step reports no number that could be seen moving
+//   uncounted  the step reports no number to watch, and the node no stall
 //   moving     the number rose within the last minute
 //   checking   not watched for long enough
 //   stopped    watched, and it did not move
 export function stallState({ phase, status, meter = syncMeter }, now = Date.now()) {
   if (!phase || phase.id === 'tip' || phase.id === 'index') return 'none';
-  if (phase.value == null) return 'uncounted';
+  if (phase.value == null) return status?.sync_state === 'stalled' ? 'stopped' : 'uncounted';
   if (meter.key !== phase.id) return 'checking';
   if (meter.advancing(now)) return 'moving';
   const quiet = meter.quietMs(now);
