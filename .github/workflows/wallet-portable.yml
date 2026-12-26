@@ -44,7 +44,7 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - uses: VirtusLab/scala-cli-setup@9d61091a7d9d19f69faa59b31cdbc6ef2537eccc
+      - uses: VirtusLab/scala-cli-setup@0b57d2d7e6e84c3210bdd617e0b4267a67b6c8a5
         with:
           scala-cli-version: ${{ steps.rust.outputs.scala_cli }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
