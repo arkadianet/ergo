@@ -9,7 +9,7 @@ import { createChannelSub } from './ws-client.js';
 import { blockRejectionState, hasActiveNodeIssue, nodeGuidance } from './node-guidance.js';
 import { recentChain, nodeEvents, createEventFeed } from './chain-activity.js';
 import { syncLayers, syncPhase, tipCopy, percentText, timeLeft, stallState, syncMeter as meter } from './sync-rings.js';
-import { miningWork } from './mining-work.js';
+import { miningWork, miningWorkState } from './mining-work.js';
 import { miningReward } from './mining-reward.js';
 import { createRentSource, rentAccess, rentForecastView } from './storage-rent.js';
 
@@ -755,8 +755,11 @@ function renderBody() {
   // Keyboard-safe rebuild: replacing the subtree while focus is inside it
   // dumps the user's focus to <body> on every 4s tick (the body now holds
   // links — recent blocks, mining reward, event heights). Defer the rebuild
-  // to the next tick instead; one stale tick loses to keyboard usability.
-  if (host.contains(document.activeElement) || host.querySelector('.ov-block-bar:hover')) return;
+  // until the focus has left; stale figures lose to keyboard usability. But the
+  // button that asks for the operator key goes once the key is accepted.
+  const focused = host.contains(document.activeElement) ? document.activeElement : null;
+  const answered = focused?.matches('.mining-work > button') && !miningWorkState(state.miningWork).authorize;
+  if (!answered && (focused || host.querySelector('.ov-block-bar:hover'))) return;
   const workDetailsOpen = host.querySelector('.mining-work__details')?.open || false;
   const rentDetailsOpen = host.querySelector('.ov-rent__explanation')?.open || false;
   host.replaceChildren();

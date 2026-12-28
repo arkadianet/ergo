@@ -100,4 +100,8 @@ test('focus keeps the panel as it is, but never work that is no longer served', 
   page.focus(refusal);
   await page.refresh();
   assert.equal(page.panel.children[1], refusal);
+  // The key was accepted, and there is no work yet.
+  page.node.candidate = { ok: false, status: 503 };
+  await page.refresh();
+  assert.notEqual(page.panel.children[1], refusal, 'the page does not go on asking for a key');
 });

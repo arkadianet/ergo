@@ -239,10 +239,10 @@ let drawn = null; // what "Your node" shows now
 
 function renderYourNode() {
   const view = typeof identity?.mining !== 'boolean' ? 'unknown'
-    : !identity.mining ? `guide ${info?.network}` : candidate?.ok ? 'work' : 'no work';
+    : !identity.mining ? `guide ${info?.network}` : candidate?.ok ? 'work' : `no work ${candidate?.status} ${candidate?.reason}`;
   // Keep what the reader is in stable during polling. A rebuild drops the focus,
   // and the guide never changes. Another view, such as work that is no longer
-  // served, replaces it at once.
+  // served or another reason for having none, replaces it at once.
   if (view === drawn && (!identity?.mining || els.you.contains(document.activeElement))) return;
   drawn = view;
   const workDetailsOpen = els.you.querySelector('.mining-work__details')?.open || false;

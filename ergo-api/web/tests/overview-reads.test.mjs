@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Element, loadPage } from './page-harness.mjs';
 
-function page({ asked = [], rent = [] } = {}) {
+function page({ asked = [], rent = [], ...globals } = {}) {
   const note = (name, value) => async () => { asked.push(name); return value; };
   return loadPage('overview.js', {
     createRentSource: () => ({ get: () => null, refresh: async (context) => { rent.push(context); return null; } }),
@@ -16,6 +16,7 @@ function page({ asked = [], rent = [] } = {}) {
       chainPosition: note('position', {}), sync: note('sync', {}), host: note('host', {}),
       indexedHeight: note('index', null), indexerStatus: note('health', null), mempoolSummary: note('mempool', {}),
     },
+    ...globals,
   });
 }
 
@@ -32,6 +33,28 @@ test('a reorg that leaves the height alone is read again', async () => {
   await run('onSlow()');
   assert.deepEqual([reads('tip'), reads('recent')], [2, 2]);
   assert.deepEqual(rent.map((context) => context.reorgs), [3, 3, 4]);
+});
+
+test('the focus holds the page still, but not a request for a key that was accepted', () => {
+  const document = { createElement: () => new Element(), activeElement: null };
+  const run = page({
+    document, nodeEvents: () => new Element(),
+    miningWorkState: (work) => (work.ok ? {} : { authorize: true }),
+  });
+  const host = new Element(), body = host.querySelector('.ov-body');
+  body.querySelector = () => null; // no bar under the pointer
+  const focus = (selector) => {
+    const button = Object.assign(new Element(), { matches: (one) => one === selector });
+    body.replaceChildren(button);
+    document.activeElement = button;
+    return () => { run('renderBody()'); return body.children.includes(button); };
+  };
+  run('root = host; state.miningWork = { ok: false }', { host });
+  const asking = focus('.mining-work > button');
+  assert.equal(asking(), true);
+  run('state.miningWork = { ok: true }');
+  assert.equal(asking(), false);
+  assert.equal(focus('.ov-block-bar')(), true);
 });
 
 test('a missing tip does not claim that the chain has no blocks', () => {
