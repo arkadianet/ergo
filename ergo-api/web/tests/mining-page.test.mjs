@@ -39,7 +39,7 @@ function mountedPage() {
       tip: async () => null,
       info: async () => node.network && { network: node.network },
       miningCandidate: async () => node.candidate,
-      miningRewardAddress: async () => ({ rewardAddress: node.reward }),
+      miningRewardAddress: async () => ({ rewardAddress: await node.reward }),
     },
     makeTable: () => ({ update() {} }),
     erg: String, num: String, bytes: String, dur: String, truncMiddle: String, blockTime: String, ergText: String, difficultyText: String, hashrateText: String,
@@ -107,9 +107,11 @@ test('focus keeps the panel as it is, but never work that is no longer served', 
   assert.notEqual(page.panel.children[1], refusal, 'the page does not go on asking for a key');
 });
 
+const shownReward = (page) => page.panel.children.map((child) => child.children.at(-1)?.children?.[0]?.href).find((href) => href?.startsWith('#explorer/address/'));
+
 test('the reward address is read again after a restart of the node', async () => {
   const page = mountedPage();
-  const shown = () => page.panel.children.map((child) => child.children.at(-1)?.children?.[0]?.href).find((href) => href?.startsWith('#explorer/address/'));
+  const shown = () => shownReward(page);
   page.node.reward = '9first';
   page.status({ started_at_unix_ms: 1000 });
   await page.refresh();
@@ -121,4 +123,32 @@ test('the reward address is read again after a restart of the node', async () =>
   page.status({ started_at_unix_ms: 2000 });
   await page.refresh();
   assert.equal(shown(), '#explorer/address/9second');
+});
+
+test('an answer that a restart overtook does not bring the old reward address back', async () => {
+  const page = mountedPage();
+  page.status({ started_at_unix_ms: 1000 });
+  let answer;
+  page.node.reward = new Promise((resolve) => { answer = resolve; });
+  const late = page.refresh();
+  await new Promise(setImmediate);
+  page.status({ started_at_unix_ms: 2000 });
+  answer('9first');
+  await late;
+  assert.equal(shownReward(page), undefined);
+  page.node.reward = '9second';
+  await page.refresh();
+  assert.equal(shownReward(page), '#explorer/address/9second');
+});
+
+test('the first answer about the process does not cost the reward address', async () => {
+  const page = mountedPage();
+  let answer;
+  page.node.reward = new Promise((resolve) => { answer = resolve; });
+  const first = page.refresh();
+  await new Promise(setImmediate);
+  page.status({ started_at_unix_ms: 1000 });
+  answer('9first');
+  await first;
+  assert.equal(shownReward(page), '#explorer/address/9first');
 });

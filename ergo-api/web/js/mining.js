@@ -24,6 +24,7 @@ let candidate = null;
 let candidateSeq = null;
 let candidateSeqAt = null;
 let rewardAddr = null;
+let restarts = 0; // of the node, seen by this page
 let info = null;
 let tip = null;
 let stats = null; // minerStats for the selected window
@@ -182,6 +183,7 @@ export function onFast({ status, info: node }) {
   if (status) syncing = status.sync_state !== 'at_tip';
   // A restarted node may mine to another address.
   if (node && node.started_at_unix_ms !== info?.started_at_unix_ms) {
+    if (info) restarts++;
     info = node;
     rewardAddr = null;
   }
@@ -191,6 +193,7 @@ export async function onSlow() {
   identity = await api.identity();
   const miningOn = !!identity?.mining;
   if (miningOn) fetchOwnPk(true);
+  const askedAt = restarts;
   const [tipNow, infoNow, cand, rew] = await Promise.all([
     api.tip(),
     info ? null : api.info(),
@@ -199,7 +202,7 @@ export async function onSlow() {
   ]);
   if (tipNow) tip = tipNow;
   if (infoNow) info = infoNow;
-  if (rew?.rewardAddress) rewardAddr = rew.rewardAddress;
+  if (rew?.rewardAddress && askedAt === restarts) rewardAddr = rew.rewardAddress;
   // Work fetched while mining was enabled is retired once it is disabled.
   candidate = miningOn ? cand : null;
   if (cand?.ok && cand.data) {
