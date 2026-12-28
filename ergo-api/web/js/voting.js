@@ -584,6 +584,8 @@ function renderHistoryExplorer(host, groups) {
     const ledger = historyEl('details','vh-ledger');
     ledger.append(historyEl('summary','',`Inspect all ${num(steps.length)} changes`));
     const scroll = historyEl('div','vh-ledger-scroll');
+    // Reachable by keyboard, so that the list can be scrolled with it.
+    scroll.tabIndex = 0; scroll.setAttribute('role', 'region'); scroll.setAttribute('aria-label', 'Recorded changes');
     const table = historyEl('table');
     table.setAttribute('aria-label', `${displayName(g.name)} recorded changes`);
     const head = document.createElement('thead');

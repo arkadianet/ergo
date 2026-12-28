@@ -179,7 +179,7 @@ function renderDetail(p) {
   };
   const section = (title, description, rows) => {
     const node = document.createElement('section');
-    const heading = document.createElement('h3');
+    const heading = document.createElement('h2');
     heading.className = 'micro-label';
     heading.textContent = title;
     const note = document.createElement('p');
