@@ -9,7 +9,7 @@ import { miningGuide } from './capabilities.js';
 import { makeTable, copyBtn } from './table.js';
 import { ergText, num, bytes, dur, truncMiddle, blockTime, difficultyText, hashrateText } from './format.js';
 import { minerNode, poolLabel, fetchOwnPk, ownPkHex, groupMiners } from './miners.js';
-import { miningWork } from './mining-work.js';
+import { miningWork, miningWorkState } from './mining-work.js';
 import { miningReward } from './mining-reward.js';
 import { createMiningInspector } from './mining-inspector.js';
 import { miningPolicy } from './mining-policy.js';
@@ -246,8 +246,9 @@ export async function onSlow() {
 let drawn = null; // what "Your node" shows now
 
 function renderYourNode() {
+  const work = miningWorkState(candidate);
   const view = typeof identity?.mining !== 'boolean' ? 'unknown'
-    : !identity.mining ? `guide ${info?.network}` : candidate?.ok ? 'work' : `no work ${candidate?.status} ${candidate?.reason}`;
+    : !identity.mining ? `guide ${info?.network}` : work.candidate ? 'work' : `no work ${work.label} ${work.detail}`;
   // Keep what the reader is in stable during polling. A rebuild drops the focus,
   // and the guide never changes. Another view, such as work that is no longer
   // served or another reason for having none, replaces it at once.
