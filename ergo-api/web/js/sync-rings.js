@@ -32,7 +32,7 @@ export function syncLayers({ status, sync, indexer, indexerHealth, identity, rea
   }
   const layers = [
     { id: 'headers', label: 'Headers', position: 'outer', height: headers, percent: headersDone ? 100 : percentOf(headers, headerTarget),
-      state: headersDone ? 'done' : sync?.headers_chain_synced === false ? (headerTarget ? 'progress' : 'discovering') : 'unknown' },
+      state: headersDone ? 'done' : sync?.headers_chain_synced === false || headers === 0 ? (headerTarget ? 'progress' : 'discovering') : 'unknown' },
     { id: 'blocks', label: 'Blocks', position: 'middle', height, percent: blockPercent,
       state: blocked ? 'error' : (status?.sync_state === 'stalled' && height !== 0) || (status?.sync_state === 'disconnected' && !isConnecting(status)) ? 'paused' : status?.sync_state === 'at_tip' && !status?.bootstrap && blockPercent === 100 ? 'done' : height === 0 ? 'waiting' : blockPercent == null ? 'unknown' : 'progress' },
     { id: 'index', label: 'Search index', position: 'inner', height: indexer?.indexedHeight, percent: index.percent, state: index.state },

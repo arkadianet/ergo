@@ -43,3 +43,11 @@ test('a failed status read rejects with its code', async () => {
   answer(500, { reason: 'internal-error' });
   await assert.rejects(api.status(), { status: 500 });
 });
+
+test('a node without a search index is not asked about it on every tick', async () => {
+  const asked = answer(404, { error: 404 });
+  assert.equal(await api.indexerStatus(), null);
+  assert.equal(await api.indexerStatus(), null);
+  assert.deepEqual(asked, ['/api/v1/indexer/status']);
+  assert.equal(requestsLimited(Date.now() + 60_000), false);
+});

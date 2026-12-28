@@ -146,8 +146,8 @@ function go(path) {
 // load can't flash the alarming unavailable-banner on a healthy node.
 let idxLoaded = false;
 
-async function refreshIndexerStatus() {
-  idx = await api.indexedHeight();
+async function refreshIndexerStatus(polled = false) {
+  idx = await api.indexedHeight(!polled);
   idxLoaded = true;
 }
 
@@ -1036,7 +1036,7 @@ export async function onSlow() {
   // seq twice) — without this, a slow tick could stale-paint old rows over a
   // fresh home render.
   const mySeq = seq;
-  await refreshIndexerStatus();
+  await refreshIndexerStatus(true);
   // Entity views are immutable snapshots — not auto-refreshed (a reload is one
   // hash click away). Only the home list ticks.
   if (tail || mySeq !== seq) return;

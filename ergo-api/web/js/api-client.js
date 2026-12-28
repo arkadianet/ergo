@@ -64,6 +64,20 @@ async function getJson(path) {
   catch { return null; }
 }
 
+// A node without the search index has no route for its status. That answer holds
+// until the node is restarted with one, so a polled read asks once a minute.
+const ABSENT_MS = 60_000;
+const absent = new Map();
+async function getIndexStatus(path, fresh) {
+  if (mustWait(path) || (!fresh && (absent.get(path) ?? 0) > Date.now())) return null;
+  try {
+    const status = await lookupJson(path);
+    if (status) absent.delete(path);
+    else absent.set(path, Date.now() + ABSENT_MS);
+    return status;
+  } catch { return null; }
+}
+
 // Public rent reads retain readiness errors instead of turning them into zero.
 async function getRentPage(fromHeight, toHeight, offset, limit) {
   const path = '/blockchain/storageRent/maturesInRange';
@@ -192,10 +206,10 @@ export const api = {
   tip: () => getJson('/api/v1/tip'),
   identity: () => getJson('/api/v1/identity'),
   host: () => getJson('/api/v1/host'),
-  indexedHeight: () => getJson('/blockchain/indexedHeight'),
+  indexedHeight: (fresh = false) => getIndexStatus('/blockchain/indexedHeight', fresh),
   // Operator health superset of indexedHeight (self-repair markers + totals).
   // 404s on indexer-less wiring — the UI reads null as "extra-index disabled".
-  indexerStatus: () => getJson('/api/v1/indexer/status'),
+  indexerStatus: () => getIndexStatus('/api/v1/indexer/status'),
   recentBlocks: (n = 10) => getJson(`/api/v1/blocks/recent?n=${n}`),
   // Operator event feed (bounded ring tail). `since` = last-seen seq.
   events: (since = 0) => getJson(`/api/v1/events${since ? `?since=${since}` : ''}`),

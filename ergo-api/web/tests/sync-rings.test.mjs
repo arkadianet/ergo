@@ -169,6 +169,8 @@ test('with every known block applied the missing headers are named', () => {
 test('before the first header the blocks have not started', () => {
   const layers = syncLayers({ status: { sync_state: 'syncing', best_header_height: 0, best_full_block_height: 0 }, sync: { headers_chain_synced: false } });
   assert.equal(layers[1].text, 'Not started');
+  // The first status can arrive before the first answer about headers.
+  assert.equal(syncLayers({ status: { best_header_height: 0, best_full_block_height: 0 } })[0].text, 'Discovering');
 });
 
 test('a stop is reported only after this page has watched it', () => {
