@@ -91,11 +91,17 @@ systemctl enable --now ergo-node
 wait_for curl -fsS "$liveness"
 touch /var/lib/ergo-node/marker
 deb="$(python3 "$scripts/debian_package.py" --archive "$archive" --output "$work/deb")"
+chmod 0750 /etc/ergo-node
 # Without a terminal, dpkg fails if it has to ask something.
 dpkg -i "$deb" < /dev/null
-dpkg -r ergo-node
-dpkg -i "$deb" < /dev/null
+dpkg -P ergo-node
 cmp "$work/node.toml" /etc/ergo-node/node.toml
+[ "$(running)" = /usr/local/bin/ergo-node ]
+mv /etc/ergo-node/node.toml "$work/other-name.toml"
+dpkg -i "$deb" < /dev/null
+[ "$(stat -c %a /etc/ergo-node)" = 750 ]
+chmod 0755 /etc/ergo-node
+mv "$work/other-name.toml" /etc/ergo-node/node.toml
 [ "$(running)" = /usr/local/bin/ergo-node ]
 rm /etc/systemd/system/ergo-node.service /usr/local/bin/ergo-node
 systemctl daemon-reload

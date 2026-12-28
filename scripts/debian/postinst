@@ -6,7 +6,8 @@ if [ "$1" = configure ]; then
     # about it on each upgrade and over a configuration installed by hand.
     config=/etc/ergo-node/node.toml
     if [ ! -e "$config" ] && [ ! -L "$config" ]; then
-        install -d -m 0755 /etc/ergo-node
+        # An existing directory keeps its mode.
+        [ -d /etc/ergo-node ] || install -d -m 0755 /etc/ergo-node
         install -m 0644 /usr/share/ergo-node/node.toml "$config"
     fi
     if [ -d /run/systemd/system ]; then

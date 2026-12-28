@@ -94,7 +94,8 @@ them, and delete `/usr/local/bin/ergo-wallet`.
 
 `sudo apt remove ergo-node` stops the packaged services and removes the programs.
 `sudo apt purge ergo-node` also removes `/etc/ergo-node/node.toml`, so copy it
-first if you still need it. Neither one deletes data. The rest is yours to delete:
+first if you still need it; it stays while a unit that you installed by hand is in
+`/etc/systemd/system`. Neither one deletes data. The rest is yours to delete:
 
 | Directory | Contents |
 |---|---|
