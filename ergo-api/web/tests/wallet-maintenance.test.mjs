@@ -78,3 +78,31 @@ test('boxes and addresses that failed to load are asked for again until they are
   assert.doesNotMatch(textOf(host), /unavailable/);
   assert.equal(unlocked(), false);
 });
+
+test('another page asked for during a retry still ends the failure note', async () => {
+  const { Element, textOf, loadPage } = await import('./page-harness.mjs');
+  const loaded = { ok: true, data: { items: [owned] } }, tracked = { ok: true, data: ['tracked'] };
+  const host = new Element(), waiting = [];
+  let answer = async () => ({ ok: false });
+  const run = loadPage('wallet-maintenance.js', {
+    host, decimal: String, refusalText: () => 'refused', retriedText: (res, fallback) => fallback,
+    api: { wallet: {
+      boxes: async () => loaded, addresses: () => answer(), miningJobs: async () => ({ ok: true, data: { items: [] } }),
+    } },
+  });
+  run('panel = createWalletMaintenance(host)', { panel: null });
+  const update = () => run('panel.update({ isUnlocked: true, walletHeight: 5 })');
+  update();
+  await run('panel.load()');
+  assert.match(textOf(host), /Receiving addresses unavailable/);
+  assert.equal(update(), true);
+  answer = () => new Promise((resolve) => waiting.push(resolve));
+  const retry = run('panel.load()');
+  assert.equal(update(), false, 'a slow retry is not started over by the next poll');
+  const next = run('panel.load()');
+  assert.match(textOf(host), /Receiving addresses unavailable/, 'nothing has answered yet');
+  for (const resolve of waiting) resolve(tracked);
+  await Promise.all([retry, next]);
+  assert.doesNotMatch(textOf(host), /unavailable/);
+  assert.equal(update(), false);
+});
