@@ -6,8 +6,7 @@ use alloc::vec::Vec;
 use anyhow::Result;
 use bytes::{BufMut, Bytes, BytesMut};
 use core::cmp::Ordering;
-use rand::prelude::*;
-use rand::RngCore;
+use rand::{Rng, RngExt};
 
 ///
 /// Implements the batch AVL prover from https://eprint.iacr.org/2016/994
@@ -248,9 +247,9 @@ impl BatchAVLProver {
     /// @param rand - source of randomness
     /// @return Random leaf from the tree that is not positive or negative infinity
     ////
-    pub fn random_walk(&self, rand: &mut dyn RngCore) -> Option<KeyValue> {
+    pub fn random_walk(&self, rand: &mut dyn Rng) -> Option<KeyValue> {
         let mut internal_node_fn = |r: &InternalNode, _dummy: ()| -> (NodeId, ()) {
-            if rand.gen::<bool>() {
+            if rand.random::<bool>() {
                 (r.right.clone(), ())
             } else {
                 (r.left.clone(), ())

@@ -6,7 +6,7 @@ use ergo_avltree::batch_node::*;
 use ergo_avltree::operation::*;
 use ergo_avltree::persistent_batch_avl_prover::*;
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -922,7 +922,7 @@ fn test_proof_generation() {
 fn test_random_walk() {
     let prover = generate_and_populate_prover(INITIAL_TREE_SIZE).0;
     for _ in 0..TEST_ITERATIONS {
-        let seed: u64 = rand::thread_rng().gen();
+        let seed: u64 = rand::rng().random();
         let e1 = prover.random_walk(&mut StdRng::seed_from_u64(seed));
         let e2 = prover.random_walk(&mut StdRng::seed_from_u64(seed));
         assert_eq!(e1, e2);
@@ -1118,7 +1118,7 @@ fn test_tree_varlen_key() {
     let mut digest = prover.digest().unwrap();
 
     for _ in 0..TEST_ITERATIONS {
-        let value_length = rand::thread_rng().gen_range(0..0x8000);
+        let value_length = rand::rng().random_range(0..0x8000);
         let key = random_key();
         let value = Bytes::from(vec![0u8; value_length]);
         let current_mods = [Operation::Insert(KeyValue { key, value })];
@@ -1457,7 +1457,7 @@ fn test_remove_single_random_element() {
     let mut generate_proof = true;
 
     for _ in 0..TEST_ITERATIONS {
-        let cnt = rand::thread_rng().gen_range(MIN_SET_SIZE..MAX_SET_SIZE);
+        let cnt = rand::rng().random_range(MIN_SET_SIZE..MAX_SET_SIZE);
         generate_proof = !generate_proof;
 
         let mut keys: Vec<ADKey> = Vec::new();
@@ -1476,7 +1476,7 @@ fn test_remove_single_random_element() {
             prover.generate_proof();
         }
 
-        let key_position = rand::thread_rng().gen_range(0..keys.len());
+        let key_position = rand::rng().random_range(0..keys.len());
         let rnd_key = keys[key_position].clone();
 
         assert!(prover.unauthenticated_lookup(&rnd_key).is_some());
@@ -1492,7 +1492,7 @@ fn test_remove_single_random_element() {
         keys.remove(0);
         keys.retain(|x| *x != rnd_key);
         for _ in 0..keys.len() {
-            let i = rand::thread_rng().gen_range(0..keys.len());
+            let i = rand::rng().random_range(0..keys.len());
             let _ = prover.perform_one_operation(&Operation::Remove(keys[i].clone()));
         }
     }
@@ -1513,20 +1513,20 @@ fn test_successful_modifications() {
     let mut _num_deletes = 0;
     let mut _num_non_deletes = 0;
     let mut _num_failures = 0;
-    let mut rnd = rand::thread_rng();
+    let mut rnd = rand::rng();
 
     while i < NUM_MODS {
         let digest = p.digest().unwrap();
-        let n = rnd.gen_range(0..100);
+        let n = rnd.random_range(0..100);
         let j = i + n;
         let mut num_current_deletes = 0;
         let mut current_mods: Vec<Operation> = Vec::new();
         while i < j {
-            if keys_and_vals.is_empty() || rnd.gen_range(0..2) == 0 {
+            if keys_and_vals.is_empty() || rnd.random_range(0..2) == 0 {
                 // with prob .5 insert a new one, with prob .5 update or delete an existing one
-                if !keys_and_vals.is_empty() && rnd.gen_range(0..10) == 0 {
+                if !keys_and_vals.is_empty() && rnd.random_range(0..10) == 0 {
                     // with probability 1/10 cause a fail by inserting already existing
-                    let index = rnd.gen_range(0..keys_and_vals.len());
+                    let index = rnd.random_range(0..keys_and_vals.len());
                     let key = keys_and_vals[index].key.clone();
                     let kv = KeyValue {
                         key: key.clone(),
@@ -1551,9 +1551,9 @@ fn test_successful_modifications() {
                 }
             } else {
                 // with probability .25 update, with .25 delete
-                if rnd.gen_range(0..2) == 0 {
+                if rnd.random_range(0..2) == 0 {
                     // update
-                    if rnd.gen_range(0..10) == 0 {
+                    if rnd.random_range(0..10) == 0 {
                         // with probability 1/10 cause a fail by modifying a non-existing key
                         let kv = random_kv();
                         let key = kv.key.clone();
@@ -1562,7 +1562,7 @@ fn test_successful_modifications() {
                         assert!(p.unauthenticated_lookup(&key).is_none()); // a nonexistent value appeared after an update
                         _num_failures += 1;
                     } else {
-                        let index = rnd.gen_range(0..keys_and_vals.len());
+                        let index = rnd.random_range(0..keys_and_vals.len());
                         let key = keys_and_vals[index].key.clone();
                         let kv = KeyValue {
                             key: key.clone(),
@@ -1577,7 +1577,7 @@ fn test_successful_modifications() {
                     }
                 } else {
                     // delete
-                    if rnd.gen_range(0..10) == 0 {
+                    if rnd.random_range(0..10) == 0 {
                         // with probability 1/10 remove a non-existing one but without failure -- shouldn't change the tree
                         let key = random_key();
                         let op = Operation::RemoveIfExists(key);
@@ -1589,7 +1589,7 @@ fn test_successful_modifications() {
                         _num_non_deletes += 1;
                     } else {
                         // remove an existing key
-                        let index = rnd.gen_range(0..keys_and_vals.len());
+                        let index = rnd.random_range(0..keys_and_vals.len());
                         let key = keys_and_vals[index].key.clone();
                         let op = Operation::Remove(key.clone());
                         current_mods.push(op.clone());
