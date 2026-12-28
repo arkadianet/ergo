@@ -48,7 +48,7 @@ static AUTH: LazyLock<String> = LazyLock::new(|| {
         .replace("r.status === 403 ? await r.json() : null", "(r.status === 403 || r.status === 401) ? await r.json() : null")
         .replace("else if (r.status === 403) report", "else if (r.status === 403 || r.status === 401) report")
         .replace("api_key rejected (403)", "api_key rejected")
-        .replace("features (logs, voting, wallet)", "wallet operations")
+        .replace("features (logs, mining, voting)", "wallet operations")
         .replace("The operator <code>api_key</code>", "The wallet daemon’s <code>api_key</code>")
         .replace(
             "This is not the wallet password.",

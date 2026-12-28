@@ -1,7 +1,7 @@
 // Pure interpretation of operator evidence. Log severity describes an occurrence,
 // not a current health verdict. Only status/coded lifecycle evidence establishes
 // recovery; neither silence nor a reconnect can do so.
-import { blockRejectionState } from './node-guidance.js';
+import { blockRejectionState, isConnecting } from './node-guidance.js';
 
 export const BUFFER_CAP = 2048;
 const BYTE_CAP = 4 * 1024 * 1024;
@@ -56,9 +56,22 @@ const subsystems = [
   ['wallet', 'Wallet'], ['mining', 'Mining'], ['indexer', 'Index'], ['p2p', 'Network'],
   ['mempool', 'Mempool'], ['sync', 'Sync'], ['state', 'Storage'], ['api', 'API'], ['sigma', 'Validation'], ['validation', 'Validation'],
 ];
+// Height, reason and peer, so a row explains itself before it is opened and rows
+// that differ only in the peer can be told apart.
+function detailOf(fields) {
+  const parts = [];
+  if (Number.isFinite(fields.height)) parts.push(`Height ${fields.height}`);
+  const reason = fields.reason ?? fields.error ?? fields.err;
+  if (typeof reason === 'string' && reason) parts.push(reason);
+  if (typeof fields.peer === 'string' && fields.peer) parts.push(`Peer ${fields.peer}`);
+  return parts.join(' · ');
+}
+
 export function describeRecord(record) {
   const fields = record.fields || {};
-  const code = String(fields.code || fields.event || '');
+  // A bare number is an internal code that means nothing to a reader; it stays
+  // in the evidence.
+  const code = String(fields.code || fields.event || '').replace(/^\d+$/, '');
   const condition = fields.code === 'node_condition' ? fields.condition : null;
   const state = condition && ['active', 'recovered'].includes(fields.state) ? fields.state : 'recorded';
   const subsystem = condition === 'network' ? 'Network' : condition === 'sync' ? 'Sync' : condition === 'block_rejection' ? 'Validation'
@@ -68,12 +81,12 @@ export function describeRecord(record) {
   else if (code === 'ad_proofs_mismatch') title = 'Block proof did not match';
   title = title.charAt(0).toUpperCase() + title.slice(1);
   const routine = record.level === 'INFO' && ['heartbeat tick', 'node_gauges', 'chain progress'].includes(record.message);
-  return { title, subsystem, code, state, routine, level: record.level };
+  return { title, subsystem, code, state, routine, detail: detailOf(fields), level: record.level };
 }
 
-// Preserve identity and reason exactly. Only timing/counter mechanics are
+// Preserve identity and reason exactly. Only timing, size and counter mechanics are
 // ignored in the grouping key; their original values remain in every record.
-const volatile = new Set(['age_ms', 'elapsed_ms', 'duration_ms', 'latency_ms', 'attempt', 'retry_count', 'rel_ms']);
+const volatile = new Set(['age_ms', 'elapsed_ms', 'duration_ms', 'latency_ms', 'attempt', 'retry_count', 'rel_ms', 'bytes', 'count']);
 function fingerprint(record) {
   const fields = Object.entries(record.fields).filter(([k]) => !volatile.has(k)).sort(([a], [b]) => a.localeCompare(b));
   return JSON.stringify([record.target, record.level, record.message, fields]);
@@ -101,7 +114,7 @@ export function filterRecords(records, filters, now = Date.now()) {
   const minutes = Number(filters.minutes) || 0;
   return records.filter(record => {
     const d = describeRecord(record);
-    return (!filters.level || (filters.level === 'highlights' ? record.level !== 'INFO' || d.state === 'recovered' : filters.level === 'attention' ? record.level !== 'INFO' : record.level === filters.level)) &&
+    return (!filters.level || (filters.level === 'highlights' ? d.level !== 'INFO' || d.state === 'recovered' : filters.level === 'attention' ? d.level !== 'INFO' : d.level === filters.level)) &&
       (!filters.subsystem || d.subsystem === filters.subsystem) &&
       (filters.routine || !d.routine) &&
       (!minutes || record.unixMs >= now - minutes * 60000) &&
@@ -109,7 +122,8 @@ export function filterRecords(records, filters, now = Date.now()) {
   });
 }
 
-export function currentIssues(status, indexer) {
+// `stall` is stallState() from sync-rings.js, so this page and the Overview agree.
+export function currentIssues(status, indexer, stall = status?.sync_state === 'stalled' ? 'stopped' : 'none') {
   status ||= {};
   const issues = [];
   const add = (id, title, detail, action, severity = 'error') => issues.push({ id, title, detail, action, severity });
@@ -118,8 +132,8 @@ export function currentIssues(status, indexer) {
   if (status.apply_wedged) add('apply', 'Block processing is taking too long', 'The live processing threshold has been exceeded.', 'Inspect processing and storage evidence; a responsive API does not establish chain progress.');
   if (status.shadow?.diverged) add('shadow', 'Reference validation diverged', `${status.shadow.diverged.kind || 'Divergence'} at height ${status.shadow.diverged.height ?? 'unknown'}.`, 'Compare the full block IDs and reference-node evidence.');
   if (blockRejectionState(status) === 'unresolved') add('rejection', 'Block rejection needs review', status.last_block_apply_error.reason || 'The applied chain has not advanced beyond the rejected height.', 'Inspect the rejected block and its reason. Recovery requires applied blocks beyond the rejected height.');
-  if (status.peer_count === 0 || status.sync_state === 'disconnected') add('network', 'No peer connections', 'The node cannot follow the network without connected peers.', 'Check the Peers page, network connectivity and configured peer addresses.', 'warn');
-  if (status.sync_state === 'stalled') add('sync', 'Chain sync has stalled', 'The node is reporting no recent chain progress.', 'Check peer connectivity and block-processing warnings.', 'warn');
+  if (!isConnecting(status) && (status.peer_count === 0 || status.sync_state === 'disconnected')) add('network', 'No peer connections', 'The node cannot follow the network without connected peers.', 'Check the Peers page, network connectivity and configured peer addresses.', 'warn');
+  if (stall === 'stopped') add('sync', 'Chain sync has stalled', 'No recent sync progress has been seen.', 'Check peer connectivity and block-processing warnings.', 'warn');
   if (indexer?.status === 'halted') add('index', 'Search indexing is halted', indexer.haltReason || 'Chain search may be incomplete.', 'Inspect index errors and repair state. Block sync and indexing recover separately.');
   if (indexer?.repair?.pending) add('repair', 'Search index repair is running', 'Indexed results may be incomplete while repair is pending.', 'Watch index progress and retain any repair errors.', 'warn');
   if (indexer?.repair?.skipped > 0) add('skipped', 'Index repair skipped entries', `${indexer.repair.skipped} boxes were skipped.`, 'Inspect index diagnostics before relying on complete search results.', 'warn');

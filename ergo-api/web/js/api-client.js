@@ -17,6 +17,22 @@ export class ReadError extends Error {
   }
 }
 
+// A node limits how much one client address may ask of some routes and answers
+// 429 above that. A polled read then waits as long as the node says instead of
+// adding to the load; a lookup the reader started is always sent.
+const waits = new Map(); // route -> time from which it may be asked again
+const LIMIT_SHOWN_MS = 15_000;
+const routeOf = (path) => path.split('?')[0];
+export function noteAnswer(path, response, now = Date.now()) {
+  for (const [route, until] of waits) if (until + LIMIT_SHOWN_MS < now) waits.delete(route);
+  if (response.status !== 429) { waits.delete(routeOf(path)); return; }
+  const seconds = Number(response.headers?.get('retry-after'));
+  waits.set(routeOf(path), now + 1000 * Math.min(300, Math.max(1, Number.isFinite(seconds) ? seconds : 5)));
+}
+const mustWait = (path, now = Date.now()) => (waits.get(routeOf(path)) ?? 0) > now;
+// Whether a read was refused for that reason and has not been answered since.
+export const requestsLimited = (now = Date.now()) => [...waits.values()].some((until) => until + LIMIT_SHOWN_MS > now);
+
 export async function lookupJson(path) {
   const headers = {};
   const key = getApiKey();
@@ -27,6 +43,7 @@ export async function lookupJson(path) {
   } catch {
     throw new ReadError(0, 'request failed');
   }
+  noteAnswer(path, r);
   // Failure envelopes carry the reason callers distinguish (auth, index gate).
   const error = r.ok || r.status === 404 ? null : await r.clone().json().catch(() => null);
   report(r.status, false, key, error?.reason);
@@ -42,31 +59,74 @@ export async function lookupJson(path) {
 }
 
 async function getJson(path) {
+  if (mustWait(path)) return null;
   try { return await lookupJson(path); }
   catch { return null; }
 }
 
+// A node without the search index has no route for its status. That answer holds
+// until the node is restarted with one, so a polled read asks once a minute.
+const ABSENT_MS = 60_000;
+const absent = new Map();
+async function getIndexStatus(path, fresh) {
+  if (mustWait(path) || (!fresh && (absent.get(path) ?? 0) > Date.now())) return null;
+  try {
+    const status = await lookupJson(path);
+    if (status) absent.delete(path);
+    else absent.set(path, Date.now() + ABSENT_MS);
+    return status;
+  } catch { return null; }
+}
+
 // Public rent reads retain readiness errors instead of turning them into zero.
 async function getRentPage(fromHeight, toHeight, offset, limit) {
+  const path = '/blockchain/storageRent/maturesInRange';
+  if (mustWait(path)) return { ok: false, status: 429, data: null, reason: 'rate-limited' };
   try {
-    const r = await fetch(`/blockchain/storageRent/maturesInRange?fromHeight=${fromHeight}&toHeight=${toHeight}&offset=${offset}&limit=${limit}&sortDirection=asc`, {
+    const r = await fetch(`${path}?fromHeight=${fromHeight}&toHeight=${toHeight}&offset=${offset}&limit=${limit}&sortDirection=asc`, {
       cache: 'no-store', signal: AbortSignal.timeout(12000),
     });
+    noteAnswer(path, r);
     const data = await r.json().catch(() => null);
     return { ok: r.ok, status: r.status, data, reason: data?.reason ?? null };
   } catch { return { ok: false, status: 0, data: null, reason: 'request-failed' }; }
 }
 
-// Mining reads are operator-gated. Preserve the response envelope so a 403
-// cannot masquerade as the node having no candidate (503).
+// Mining reads need the operator key unless the node sets
+// allow_unauthenticated_legacy_mining. So without a key each route is asked, and
+// a refusal is remembered until a key has been used instead of being repeated.
+const refused = new Map();
+function knownRefusal(path, key) {
+  if (key) { refused.clear(); return null; }
+  return refused.get(path) || null;
+}
+function rememberRefusal(path, key, status, reason) {
+  if (!key && status === 403) refused.set(path, { ok: false, status, data: null, reason: reason ?? null, detail: null });
+}
+
+async function getMiningFact(path) {
+  const key = getApiKey();
+  if (knownRefusal(path, key)) return null;
+  try { return await lookupJson(path); }
+  catch (error) {
+    rememberRefusal(path, key, error.status, error.message);
+    return null;
+  }
+}
+
+// Preserve the response envelope so a 403 cannot masquerade as the node having
+// no candidate (503).
 async function getMiningCandidate() {
   const key = getApiKey();
+  const known = knownRefusal('/mining/candidate', key);
+  if (known) return known;
   try {
     const r = await fetch('/mining/candidate', {
       cache: 'no-store', headers: key ? { api_key: key } : {}, signal: AbortSignal.timeout(12000),
     });
     const data = await r.json().catch(() => null);
     report(r.status, true, key, data?.reason);
+    rememberRefusal('/mining/candidate', key, r.status, data?.reason);
     // An in-flight response for an old key must not expose its work after
     // authorization is cleared or replaced in this tab.
     if (key !== getApiKey()) return null;
@@ -137,16 +197,19 @@ function walletPost(path, body) {
 }
 
 export const api = {
-  status: () => getJson('/api/v1/status'),
+  // Rejects with a ReadError, so an error answer is not taken for a lost node.
+  status: () => lookupJson('/api/v1/status'),
   info: () => getJson('/api/v1/info'),
   sync: () => getJson('/api/v1/sync'),
+  // Local heights against the heights peers report.
+  chainPosition: () => getJson('/api/v1/diagnostics/chain-position'),
   tip: () => getJson('/api/v1/tip'),
   identity: () => getJson('/api/v1/identity'),
   host: () => getJson('/api/v1/host'),
-  indexedHeight: () => getJson('/blockchain/indexedHeight'),
+  indexedHeight: (fresh = false) => getIndexStatus('/blockchain/indexedHeight', fresh),
   // Operator health superset of indexedHeight (self-repair markers + totals).
   // 404s on indexer-less wiring — the UI reads null as "extra-index disabled".
-  indexerStatus: () => getJson('/api/v1/indexer/status'),
+  indexerStatus: () => getIndexStatus('/api/v1/indexer/status'),
   recentBlocks: (n = 10) => getJson(`/api/v1/blocks/recent?n=${n}`),
   // Operator event feed (bounded ring tail). `since` = last-seen seq.
   events: (since = 0) => getJson(`/api/v1/events${since ? `?since=${since}` : ''}`),
@@ -157,8 +220,8 @@ export const api = {
   miningCandidate: getMiningCandidate,
   miningCandidateDetails: (msg, sequence) => walletReq(`/api/v1/mining/candidate-details?msg=${encodeURIComponent(msg)}&template_seq=${encodeURIComponent(sequence)}`),
   miningHistory: () => walletReq('/api/v1/mining/history'),
-  miningRewardAddress: () => getJson('/mining/rewardAddress'),
-  miningRewardPublicKey: () => getJson('/mining/rewardPublicKey'),
+  miningRewardAddress: () => getMiningFact('/mining/rewardAddress'),
+  miningRewardPublicKey: () => getMiningFact('/mining/rewardPublicKey'),
   // Network mining landscape: last-`window` headers folded by miner pk,
   // addresses derived server-side. Rides the chain reader (404 = old node).
   minerStats: (window = 720) => getJson(`/api/v1/mining/minerStats?window=${window}`),

@@ -1,10 +1,12 @@
-import { erg, num } from './format.js';
+import { ergText, num } from './format.js';
 
 const STORAGE_PERIOD = 1_051_200;
 export const RENT_WINDOW = 720;
 const PAGE_SIZE = 1_024;
 const MAX_BOXES = 16_384;
 const RETRY_MS = 30_000;
+const REFRESH_MS = 600_000;
+const INDEX_LAG = 10;
 const idPattern = /^[0-9a-f]{64}$/i;
 const tipKey = (tip) => `${tip?.height}:${tip?.header_id}`;
 
@@ -61,7 +63,7 @@ export async function loadRentForecast(api, tip) {
     const response = await api.storageRentMatures(tip.height + 1, tip.height + RENT_WINDOW, rows.length, PAGE_SIZE);
     if (!response?.ok) {
       const reason = response?.reason;
-      return { state: reason === 'indexer-syncing' ? 'syncing' : reason === 'indexer-halted' ? 'halted' : response?.status === 404 ? 'unsupported' : 'unavailable' };
+      return { state: reason === 'indexer-syncing' ? 'syncing' : reason === 'indexer-halted' ? 'halted' : response?.status === 404 ? 'unsupported' : response?.status === 429 ? 'limited' : 'unavailable' };
     }
     const page = response.data;
     if (!Array.isArray(page?.items) || !Number.isSafeInteger(page.total) || page.total < 0 ||
@@ -81,30 +83,47 @@ export async function loadRentForecast(api, tip) {
   catch { return { state: 'unavailable' }; }
 }
 
-// One bounded scan per full-block identity. Failed reads retry after a pause;
-// leaving a ready index invalidates in-flight work and previously shown totals.
-export function createRentSource(api) {
-  let value = { state: 'loading' }, key = null, pending = null, generation = 0, attemptedAt = 0;
+// The index is a block or so behind for a moment after every block, and single
+// reads can fail. Neither makes totals for an earlier block wrong.
+function passing(blocked, { tip, indexer }) {
+  if (blocked !== 'syncing' && blocked !== 'unavailable') return false;
+  return !Number.isSafeInteger(tip?.height) || !Number.isSafeInteger(indexer?.indexedHeight) ||
+    Math.abs(tip.height - indexer.indexedHeight) <= INDEX_LAG;
+}
+
+// A completed scan is good for `refreshMs`; the totals name their block. A
+// failed one retries after a pause. The last totals stay up through a refresh, a
+// failed read or a briefly lagging index, but not beyond three refresh periods,
+// and never once the index is halted, disabled, incomplete or unreachable.
+export function createRentSource(api, { refreshMs = REFRESH_MS } = {}) {
+  let value = { state: 'idle' }, key = null, pending = null, generation = 0, attemptedAt = 0;
+  const keepable = () => value.state === 'ready' && Date.now() - value.asOf < 3 * refreshMs;
   return {
     get: () => value,
     refresh(context) {
       const blocked = rentAccess(context);
       if (blocked) {
+        if (keepable() && passing(blocked, context)) return Promise.resolve(value);
         generation++; key = null; pending = null;
         value = { state: blocked };
         return Promise.resolve(value);
       }
       const nextKey = tipKey(context.tip);
+      if (value.state === 'ready' && Date.now() - value.asOf < refreshMs) return Promise.resolve(value);
       if (key === nextKey) {
         if (pending) return pending;
-        if (value.state === 'ready' || Date.now() - attemptedAt < RETRY_MS) return Promise.resolve(value);
+        if (Date.now() - attemptedAt < RETRY_MS) return Promise.resolve(value);
       }
       key = nextKey;
       const request = ++generation;
       attemptedAt = Date.now();
-      value = { state: 'loading' };
+      if (!keepable()) value = { state: 'loading' };
       pending = loadRentForecast(api, context.tip).catch(() => ({ state: 'unavailable' })).then((result) => {
-        if (generation === request) { value = result; pending = null; }
+        if (generation === request) {
+          const transient = ['changed', 'busy', 'unavailable', 'limited', 'syncing'].includes(result.state);
+          if (!(transient && keepable())) value = result;
+          pending = null;
+        }
         return value;
       });
       return pending;
@@ -113,6 +132,7 @@ export function createRentSource(api) {
 }
 
 const states = {
+  idle: ['Not read yet', 'Rent totals are read while this panel is on screen.'],
   loading: ['Calculating', 'Reading the upcoming rent window…'],
   syncing: ['Waiting for index', 'Rent and token totals will appear automatically when the search index catches up.'],
   disabled: ['Index required', 'Enable the extra index to calculate rent and token totals.'],
@@ -120,6 +140,7 @@ const states = {
   degraded: ['Index incomplete', 'Index repair or skipped entries prevent reliable rent totals.'],
   offline: ['Node offline', 'Reconnect to the node to calculate the upcoming rent window.'],
   unavailable: ['Unavailable', 'The node has not returned a complete, current rent window. Retrying automatically.'],
+  limited: ['Requests limited', 'The node limits requests from your address. Retrying automatically.'],
   unsupported: ['API unavailable', 'This node does not expose the rent-maturity API.'],
   changed: ['Chain changed', 'The chain changed during the read. Recalculating on the next refresh.'],
   busy: ['Calculation paused', 'This window took too long to read. Retrying automatically.'],
@@ -137,17 +158,17 @@ export function rentForecastView(forecast, detailsOpen = false) {
   const root = e('section', 'panel ov-rent');
   root.setAttribute('aria-label', 'Upcoming storage rent');
   const head = e('div', 'ov-rent__head');
-  head.append(e('h2', 'panel__title', 'Upcoming storage rent'), e('span', 'ov-rent__status', ready ? `As of block ${num(forecast.height)}` : states[forecast?.state]?.[0] || 'Unavailable'));
+  head.append(e('h2', 'panel__title', 'Upcoming storage rent'), e('span', 'ov-rent__status', ready ? `As of block ${num(forecast.height)} · refreshed every 10 min` : states[forecast?.state]?.[0] || 'Unavailable'));
   const metrics = e('div', 'ov-rent__metrics');
-  const amount = (nano) => `${erg(nano).replace(/\.0$/, '')} ERG`;
+  const amount = (nano) => ergText(nano);
   const metric = (label, value, detail) => {
     const cell = e('div', 'ov-rent__metric');
     cell.append(e('span', 'ov-rent__label', label), e('strong', 'ov-rent__value', value), e('span', 'ov-rent__detail', detail));
     metrics.append(cell);
   };
-  metric('Rent maturing · next block', ready ? amount(forecast.next.rent) : '—', ready ? `${num(forecast.next.boxes)} boxes · ${num(forecast.next.tokens)} distinct tokens · height ${num(forecast.fromHeight)}` : 'Newly eligible at the next local height');
-  metric('Rent maturing · next 720 blocks', ready ? amount(forecast.window.rent) : '—', ready ? `${num(forecast.window.boxes)} boxes · heights ${num(forecast.fromHeight)}–${num(forecast.toHeight)}` : 'Includes the next block');
-  metric('Distinct tokens · next 720 blocks', ready ? num(forecast.window.tokens) : '—', 'Unique token IDs held in those boxes');
+  metric(ready ? `Maturing at block ${num(forecast.fromHeight)}` : 'Maturing at the next block', ready ? amount(forecast.next.rent) : '—', ready ? `${num(forecast.next.boxes)} boxes · ${num(forecast.next.tokens)} distinct tokens` : 'Newly eligible at the next local height');
+  metric('Maturing within 720 blocks', ready ? amount(forecast.window.rent) : '—', ready ? `${num(forecast.window.boxes)} boxes · to block ${num(forecast.toHeight)}` : 'Includes the next block');
+  metric('Tokens in those boxes', ready ? num(forecast.window.tokens) : '—', 'Distinct token IDs within 720 blocks');
   root.append(head, metrics);
   if (!ready) root.append(e('p', 'ov-rent__notice', states[forecast?.state]?.[1] || states.unavailable[1]));
   const details = e('details', 'ov-rent__explanation');

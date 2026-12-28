@@ -56,7 +56,10 @@ function metricsView(metrics) {
   const list = element('dl', 'mining-work__metrics');
   const cell = (label, value, note, usage, limit) => {
     const wrap = element('div', 'mining-work__metric');
-    wrap.append(element('dt', '', label), element('dd', '', value), element('small', '', note));
+    // A dl group holds only dt and dd, so the note and the bar go inside the dd.
+    const fact = element('dd');
+    fact.append(element('strong', '', value), element('small', '', note));
+    wrap.append(element('dt', '', label), fact);
     if (usage != null && limit > 0) {
       const gauge = element('div', 'mining-work__gauge');
       gauge.title = `${num(usage)} / ${num(limit)} · ${(100 * usage / limit).toFixed(1)}%`;
@@ -64,7 +67,7 @@ function metricsView(metrics) {
       const fill = element('div');
       fill.style.width = `${Math.min(100, 100 * usage / limit)}%`;
       gauge.append(fill);
-      wrap.append(gauge);
+      fact.append(gauge);
     }
     list.append(wrap);
   };

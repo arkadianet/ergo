@@ -2,7 +2,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 globalThis.location = { search: '' };
-const { summarizeBlocks, eventDescription } = await import('../js/chain-activity.js');
+const { summarizeBlocks, eventDescription, nodeEvents } = await import('../js/chain-activity.js');
+const { groupMiners } = await import('../js/miners.js');
+const { ergText, difficultyText, hashrateText, agoText } = await import('../js/format.js');
 const block = (height, ts = height * 120000) => ({ height, ts_unix_ms: ts, txs: 2, size_bytes: 1000 });
 
 test('sample totals and intervals describe the applied blocks', () => {
@@ -44,4 +46,47 @@ test('reorg details retain their meaning and diagnostic events remain explicit',
   assert.doesNotMatch(eventDescription({ kind: 'reorg', height: 123 }).detail, /rolled back/);
   assert.equal(eventDescription({ kind: 'syncWedged' }).tone, 'error');
   assert.equal(eventDescription({ kind: 'shadowDivergence' }).tone, 'error');
+});
+
+test('index events are worded and unknown details pass through', () => {
+  assert.doesNotMatch(eventDescription({ kind: 'indexerStatus', detail: 'caughtUp' }).detail, /caughtUp/);
+  assert.equal(eventDescription({ kind: 'indexerStatus', detail: 'halted' }).tone, 'error');
+  assert.equal(eventDescription({ kind: 'indexerStatus', detail: 'repairing 5' }).detail, 'repairing 5');
+});
+
+test('addresses of one pool count as one miner', () => {
+  const groups = groupMiners([
+    { address: '9giun3ba4ZnPvxYdXpk89XvwWkmWqJNQpGxgTRz932PajDPjE2z', pk: 'b', count: 16 },
+    { address: '9unlabeled', pk: 'c', count: 40 },
+    { address: '9gLHUWsNSjEi957E23ChviPKGnD76DoMuNg5ykjrvrvTBZTo5qv', pk: 'a', count: 120 },
+    { address: null, pk: 'd', count: 1 }, { address: null, pk: 'e', count: 1 },
+  ]);
+  assert.deepEqual(groups.map((g) => [g.label, g.count, g.addresses]), [['HeroMiners', 136, 2], [null, 40, 1], [null, 1, 1], [null, 1, 1]]);
+  assert.equal(groups[0].pk, 'a');
+  assert.deepEqual(groupMiners(undefined), []);
+});
+
+test('amounts, difficulty and ages read as people write them', () => {
+  assert.equal(ergText('97096056000000000', 0), '97,096,056 ERG');
+  assert.equal(ergText('225862298456'), '225.8622 ERG');
+  assert.equal(ergText('3000000000'), '3 ERG');
+  assert.equal(difficultyText('54458440482816'), '54.46 T');
+  assert.equal(hashrateText(4.8e11), '480.00 GH/s');
+  const now = 1_800_000_000_000, day = 86_400_000;
+  assert.equal(agoText(now - 65_000, now), '1m 5s ago');
+  assert.equal(agoText(now - 12 * day, now), '12 days ago');
+  assert.equal(agoText(now - 2033 * day, now), '5.5 years ago');
+});
+
+test('the event panel points to the block list only where there is one', () => {
+  const element = () => ({ children: [], dataset: {}, textContent: '', append(...kids) { this.children.push(...kids); } });
+  globalThis.document = { createElement: element };
+  const text = (node) => [node.textContent, ...node.children.map(text)].join(' ');
+  const event = { kind: 'peerConnected', addr: '203.0.113.7:9030', unixMs: 1, seq: 1 };
+  for (const feed of [{ events: [] }, { events: [event] }]) {
+    assert.match(text(nodeEvents(feed, { hasBlocks: true })), /recent chain activity/);
+    assert.doesNotMatch(text(nodeEvents(feed, { hasBlocks: false })), /shown above|listed under/);
+  }
+  assert.match(text(nodeEvents({ events: [event] }, { reachable: false })), /Last known data/);
+  delete globalThis.document;
 });

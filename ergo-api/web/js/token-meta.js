@@ -7,14 +7,9 @@
 // metadata is immutable). Requires the extra index; a caller that tracks its
 // own indexer-availability signal should pass `enabled: false` while it's
 // down/syncing rather than spend a request that can only 503.
-import { num } from './format.js';
+import { num, plainText } from './format.js';
 
 const tokenMeta = new Map(); // tokenId → {name, decimals}
-
-// Unicode bidi/zero-width formatting controls: stripped from DISPLAY names so
-// a hostile mint can't reorder or invisibly pad the label. The raw name stays
-// reachable via the tokenId (always shown alongside, e.g. in a title attr).
-const BIDI_CONTROLS = /[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g;
 
 // EIP-4 decimals is attacker-controlled mint data decoded from a register —
 // a huge value would turn 10**d / padStart(d+1) into a RangeError or a giant
@@ -53,7 +48,7 @@ export async function fetchTokenMeta(ids, enabled = true) {
   for (const t of got) {
     if (t?.id) {
       tokenMeta.set(t.id, {
-        name: (t.name || '').replace(BIDI_CONTROLS, ''),
+        name: plainText(t.name || ''),
         decimals: saneDecimals(t.decimals),
       });
     }
@@ -75,7 +70,7 @@ export function tokenName(tid) {
   // Code-point-safe truncation: a bare String.slice counts UTF-16 units and
   // can bisect a surrogate pair (emoji / astral chars) into a lone "�".
   // Array.from splits by code points, so pairs stay intact; ZWJ-composed
-  // clusters can't be split either — BIDI_CONTROLS already strips ZWJ.
+  // clusters can't be split either — plainText() already strips ZWJ.
   return Array.from(m.name.trim()).slice(0, 32).join('');
 }
 

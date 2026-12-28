@@ -17,91 +17,134 @@
   font-style: normal;
 }
 
-:root,
-.theme-dark {
-  --bg: #0b0c0e;
-  --s1: #121316;
-  --s2: #181a1d;
-  --s3: #202328;
-  --s4: #2b2f35;
-  --bd: #3a3f46;
-  --bd2: #25292f;
-  --tx: #eef3f7;
-  --tx2: #a8b4bf;
-  --tx3: #8c99a6;
-  --tx4: #434951;
-  --green: #4fd17a;
-  --orange: #f2a154;
-  --red: #ff6b65;
-  --blue: #68b7ff;
-  --purple: #b79dff;
-  --yellow: #e1bd59;
-  --cyan: #55d1c4;
+/* Colour. Light and dark share one list through light-dark(): the root's
+   color-scheme picks the side, so "System" needs no script and native form
+   controls follow. High contrast is its own set. */
+:root {
+  color-scheme: light dark;
+  --bg: light-dark(#eaece9, #101214);
+  --s1: light-dark(#fafbf8, #191c1f);
+  --s2: light-dark(#e2e6e1, #22262a);
+  --s3: light-dark(#d9ded7, #2b3035);
+  --s4: light-dark(#c5ccc3, #3a4046);
+  --bd: light-dark(#b3bcb1, #3f464c);
+  --bd2: light-dark(#d3d9d1, #2c3136);
+  --tx: light-dark(#202723, #f2f2ed);
+  --tx2: light-dark(#4b564f, #b6bcbf);
+  --tx3: light-dark(#56615a, #a0a9ac);
+  --tx4: light-dark(#a9b2a8, #4c545b);
+  --green: light-dark(#0f6b3b, #4fd17a);
+  --orange: light-dark(#a64410, #ffad70);
+  --red: light-dark(#b3241f, #ff7f79);
+  --blue: light-dark(#0b5cad, #7cc0ff);
+  --purple: light-dark(#6545b8, #b79dff);
+  --yellow: light-dark(#795400, #e1bd59);
+  --cyan: light-dark(#066b65, #55d1c4);
   --accent: var(--orange);
-  /* Primary-button text + gradient stops. Dark ink on the bright dark-theme
-     accent clears 4.5:1; each theme picks its own compliant pairing. */
-  --accent-fg: #111820;
-  --accent-grad-hi: color-mix(in srgb, var(--accent) 90%, white);
-  --accent-grad-lo: var(--accent);
-  /* Layered elevation: tight contact shadow + soft ambient. --edge is the
-     1px top-light that makes a dark surface read as a raised plate. */
+  /* Text on an accent fill; each side clears 4.5:1. */
+  --accent-fg: light-dark(#ffffff, #111820);
+  --accent-grad-hi: light-dark(var(--accent), color-mix(in srgb, var(--accent) 90%, white));
+  --accent-grad-lo: light-dark(color-mix(in srgb, var(--accent) 88%, black), var(--accent));
   --shadow:
-    0 1px 2px rgba(0, 0, 0, 0.32),
-    0 12px 32px rgba(0, 0, 0, 0.26);
-  --edge: inset 0 1px 0 rgba(255, 255, 255, 0.045);
+    0 1px 2px light-dark(rgba(20, 32, 43, 0.08), rgba(0, 0, 0, 0.32)),
+    0 12px 32px light-dark(rgba(20, 32, 43, 0.1), rgba(0, 0, 0, 0.26));
+  /* 1px top light that makes a surface read as a raised plate. */
+  --edge: inset 0 1px 0 light-dark(rgba(255, 255, 255, 0.8), rgba(255, 255, 255, 0.045));
+
+  /* The cream canvas (sync hero, voting epoch, wallet balance) is part of the
+     identity and stays light in both schemes, with its own ink and accents. */
+  --hero-bg: #eeeede;
+  --hero-ink: #232b28;
+  --hero-ink2: #4d574f;
+  --hero-line: #d0d4c3;
+  --hero-hover: #e0e3d4;
+  --hero-accent: #a14312;
+  --hero-ok: #1b6e4f;
+  --hero-warn: #7a4a10;
+  --hero-err: #ab2d26;
+  --hero-info: #1d5f89;
 }
 
-.theme-light {
-  --bg: #f4f6f8;
-  --s1: #ffffff;
-  --s2: #eef2f5;
-  --s3: #e2e8ee;
-  --s4: #d5dde5;
-  --bd: #c4ced8;
-  --bd2: #dbe2e8;
-  --tx: #17212b;
-  --tx2: #52606d;
-  --tx3: #626f7b;
-  --tx4: #c8d0d8;
-  --green: #157f46;
-  --orange: #b85b00;
-  --red: #c92828;
-  --blue: #0969da;
-  --purple: #7252c7;
-  --yellow: #936800;
-  --cyan: #087f78;
-  --accent: var(--orange);
-  /* Light-theme accent (#b85b00) is too dark for dark ink at 13px (~3.9:1):
-     white text + a top-anchored darker gradient keeps every stop ≥ 4.5:1. */
-  --accent-fg: #ffffff;
-  --accent-grad-hi: var(--accent);
-  --accent-grad-lo: color-mix(in srgb, var(--accent) 88%, black);
-  --shadow:
-    0 1px 2px rgba(20, 32, 43, 0.08),
-    0 10px 28px rgba(20, 32, 43, 0.1);
-  --edge: inset 0 1px 0 rgba(255, 255, 255, 0.8);
+.theme-light { color-scheme: light; }
+.theme-dark { color-scheme: dark; }
+
+/* Browsers from before light-dark() (2024) get the dark set, and the light one
+   where it is chosen. The values repeat the pairs above; a test compares them. */
+@supports not (color: light-dark(#000, #fff)) {
+  :root {
+    color-scheme: dark;
+    --bg: #101214;
+    --s1: #191c1f;
+    --s2: #22262a;
+    --s3: #2b3035;
+    --s4: #3a4046;
+    --bd: #3f464c;
+    --bd2: #2c3136;
+    --tx: #f2f2ed;
+    --tx2: #b6bcbf;
+    --tx3: #a0a9ac;
+    --tx4: #4c545b;
+    --green: #4fd17a;
+    --orange: #ffad70;
+    --red: #ff7f79;
+    --blue: #7cc0ff;
+    --purple: #b79dff;
+    --yellow: #e1bd59;
+    --cyan: #55d1c4;
+    --accent-fg: #111820;
+    --accent-grad-hi: color-mix(in srgb, var(--accent) 90%, white);
+    --accent-grad-lo: var(--accent);
+    --shadow: 0 1px 2px rgba(0, 0, 0, 0.32), 0 12px 32px rgba(0, 0, 0, 0.26);
+    --edge: inset 0 1px 0 rgba(255, 255, 255, 0.045);
+  }
+  .theme-light {
+    color-scheme: light;
+    --bg: #eaece9;
+    --s1: #fafbf8;
+    --s2: #e2e6e1;
+    --s3: #d9ded7;
+    --s4: #c5ccc3;
+    --bd: #b3bcb1;
+    --bd2: #d3d9d1;
+    --tx: #202723;
+    --tx2: #4b564f;
+    --tx3: #56615a;
+    --tx4: #a9b2a8;
+    --green: #0f6b3b;
+    --orange: #a64410;
+    --red: #b3241f;
+    --blue: #0b5cad;
+    --purple: #6545b8;
+    --yellow: #795400;
+    --cyan: #066b65;
+    --accent-fg: #ffffff;
+    --accent-grad-hi: var(--accent);
+    --accent-grad-lo: color-mix(in srgb, var(--accent) 88%, black);
+    --shadow: 0 1px 2px rgba(20, 32, 43, 0.08), 0 12px 32px rgba(20, 32, 43, 0.1);
+    --edge: inset 0 1px 0 rgba(255, 255, 255, 0.8);
+  }
 }
 
 .theme-hc {
+  color-scheme: dark;
   --bg: #000000;
   --s1: #080b0f;
   --s2: #10161f;
   --s3: #182230;
-  --s4: #243143;
-  --bd: #8a949e;
-  --bd2: #4a5561;
+  --s4: #3a4a5e;
+  --bd: #a2acb6;
+  --bd2: #6b7783;
   --tx: #ffffff;
-  --tx2: #d6dde4;
-  --tx3: #aab4be;
-  --tx4: #56616d;
+  --tx2: #e2e8ee;
+  --tx3: #c3ccd4;
+  --tx4: #7d8894;
   --green: #56d364;
   --orange: #ffa657;
-  --red: #ff7b72;
-  --blue: #79c0ff;
+  --red: #ff9189;
+  --blue: #8ccbff;
   --purple: #d2a8ff;
-  --yellow: #e3b341;
+  --yellow: #ecc152;
   --cyan: #64e8d9;
-  --accent: var(--orange);
   --accent-fg: #111820;
   --accent-grad-hi: var(--accent);
   --accent-grad-lo: var(--accent);
@@ -109,26 +152,44 @@
      compose var(--edge), var(--shadow) stay valid in this theme. */
   --shadow: 0 0 rgba(0, 0, 0, 0);
   --edge: inset 0 0 rgba(0, 0, 0, 0);
+  --hero-bg: #ffffff;
+  --hero-ink: #000000;
+  --hero-ink2: #2b2b2b;
+  --hero-line: #767676;
+  --hero-hover: #e6e6e6;
+  --hero-accent: #8a3200;
+  --hero-ok: #00572f;
+  --hero-warn: #5f3800;
+  --hero-err: #8f1510;
+  --hero-info: #00436b;
 }
 
 :root {
+  /* Spacing scale. */
   --space-1: 2px;
   --space-2: 4px;
   --space-3: 6px;
   --space-4: 8px;
   --space-5: 12px;
   --space-6: 16px;
-  --space-7: 24px;
-  --space-8: 32px;
+  --space-7: 20px;
+  --space-8: 24px;
+  --space-9: 32px;
+  --space-10: 48px;
   --radius-sm: 4px;
   --radius-md: 6px;
   --radius-lg: 10px;
-  --fs-micro: 11px;
-  --fs-small: 12px;
-  --fs-body: 13px;
-  --fs-value: 20px;
-  --fs-lg: 24px;
-  --sidebar-w: 188px;
+  --radius-xl: 14px;
+  --radius-pill: 999px;
+  /* Type scale. 12px is the floor for every label and caption. */
+  --fs-xs: 12px;
+  --fs-sm: 13px;
+  --fs-md: 14px;
+  --fs-lg: 16px;
+  --fs-xl: 20px;
+  --fs-2xl: 26px;
+  --fs-3xl: 34px;
+  --sidebar-w: 196px;
   --sans: 'Inter', ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   --mono: 'JetBrains Mono', ui-monospace, 'SF Mono', Consolas, monospace;
   --dur: 0.14s;
@@ -141,7 +202,7 @@
 
 html {
   background: var(--bg);
-  font-size: var(--fs-body);
+  font-size: var(--fs-md);
 }
 
 body {
@@ -193,10 +254,20 @@ textarea {
 
 .density-compact {
   --space-5: 8px;
-  --space-6: 10px;
+  --space-6: 12px;
   --space-7: 14px;
-  --fs-body: 12px;
-  --fs-value: 17px;
+  --space-8: 16px;
+  --fs-md: 13px;
+  --fs-xl: 18px;
+  --fs-2xl: 22px;
+}
+
+/* Phones: the two display sizes step down so long numbers keep one line. */
+@media (max-width: 760px) {
+  :root {
+    --fs-2xl: 23px;
+    --fs-3xl: 28px;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -2,6 +2,8 @@ import { api } from './api-client.js';
 import { getApiKey, subscribe, promptAuthorize, CONFIGURE_API_KEY } from './auth.js';
 import { ActivityBuffer, currentIssues, groupRecords, filterRecords, exportEvidence } from './activity-model.js';
 import { blockRejectionState } from './node-guidance.js';
+import { plainText } from './format.js';
+import { syncPhase, syncMeter, stallState } from './sync-rings.js';
 import { readIndexerCapability, indexStatusCopy } from './capabilities.js';
 
 const buffer = new ActivityBuffer();
@@ -10,6 +12,8 @@ let root, active = false, inFlight = false, generation = 0, key = '', status = n
 let indexDisabled = false;
 let statusAt = 0, indexAt = 0, reachable = false, indexReachable = false, logAt = 0, error = '', authError = false;
 let paused = false, frozen = [], frozenMeta = null, frozenAt = 0, pending = 0, page = 0;
+// What the sync step depends on besides the status. Read only away from the tip.
+let syncContext = {}, syncContextAt = 0;
 const filters = { query: '', level: 'highlights', subsystem: '', minutes: '', routine: false };
 const $ = (selector) => root?.querySelector(selector);
 const text = (selector, value) => { const el = $(selector); if (el && el.textContent !== value) el.textContent = value; };
@@ -27,8 +31,8 @@ export function mount(el) {
   root = el;
   root.innerHTML = `
     <div class="pg-head pg-head--flush activity-head">
-      <div><div class="ov-eyebrow">NODE OPERATIONS</div><h1 class="pg-title">Activity &amp; logs</h1>
-      <p class="ov-intro">Current issues, recent events and the evidence behind them.</p></div>
+      <div><h1 class="pg-title">Activity &amp; logs</h1>
+      <p class="pg-description">Current issues, recent events and the evidence behind them.</p></div>
       <div class="activity-actions"><button class="btn" type="button" data-pause aria-pressed="false">Pause updates</button><button class="btn" type="button" data-export disabled>Download evidence</button></div>
     </div>
     <section class="activity-current" aria-labelledby="activity-current-title">
@@ -45,13 +49,13 @@ export function mount(el) {
         <label>Show<select class="input" name="level"><option value="highlights">Warnings &amp; recoveries</option><option value="">All severities</option><option value="attention">Warnings &amp; errors</option><option value="ERROR">Errors</option><option value="WARN">Warnings</option><option value="INFO">Information</option></select></label>
         <label>Subsystem<select class="input" name="subsystem"><option value="">All subsystems</option>${['Node', 'Network', 'Sync', 'Validation', 'Storage', 'Index', 'Mempool', 'Mining', 'Wallet', 'API'].map(s => `<option>${s}</option>`).join('')}</select></label>
         <label>Time window<select class="input" name="minutes"><option value="">All retained</option><option value="15">Last 15 minutes</option><option value="60">Last hour</option><option value="1440">Last 24 hours</option></select></label>
-        <label class="activity-check"><input type="checkbox" name="routine"> Include heartbeat &amp; progress</label><button type="button" class="btn btn--ghost" data-reset>Reset filters</button>
+        <label class="activity-check"><input type="checkbox" name="routine"> Include heartbeat &amp; progress messages</label><button type="button" class="btn btn--ghost" data-reset>Reset filters</button>
       </form>
       <div class="activity-results-head"><span data-results role="status" aria-live="polite"></span><span data-pending></span></div>
       <div class="activity-list" data-list></div>
       <div class="activity-pagination"><button class="btn" type="button" data-prev>Previous</button><span data-page></span><button class="btn" type="button" data-next>Next</button></div>
       <p class="activity-note" data-retention></p>
-      <details class="activity-about"><summary>About this history</summary><p>This view retains up to 2,048 recent INFO, WARN and ERROR records (4 MiB) on the node for this process session. Restarting the node clears this buffer. Pausing freezes the history view; current conditions continue to refresh.</p><p>Grouping preserves each retained record. Timing and retry counters may differ within a group; peer addresses, block IDs and reasons remain distinct. Log severity alone does not establish an active incident or a recovery.</p><p>Full rotated logs and automatic incident snapshots remain in the node’s configured log and incident directories. This view shortens oversized fields and redacts named credential fields; exports can still contain peer addresses and operational details. DEBUG and TRACE output is available in the file logs when enabled.</p></details>
+      <details class="activity-about"><summary>About this history</summary><p>This view retains up to 2,048 recent INFO, WARN and ERROR records (4 MiB) on the node for this process session. Restarting the node clears this buffer. Pausing freezes the history view; current conditions continue to refresh.</p><p>Grouping preserves each retained record. Times, sizes and counters may differ within a group; peer addresses, block IDs and reasons remain distinct. Log severity alone does not establish an active incident or a recovery.</p><p>Full rotated logs and automatic incident snapshots remain in the node’s configured log and incident directories. This view shortens oversized fields and redacts named credential fields; exports can still contain peer addresses and operational details. DEBUG and TRACE output is available in the file logs when enabled.</p></details>
     </section><p class="activity-feedback" role="status" aria-live="polite" data-feedback></p>`;
   $('form').onsubmit = e => e.preventDefault();
   $('form').addEventListener('input', e => {
@@ -91,8 +95,31 @@ export function onShow() { active = true; renderCurrent(); renderHistory(); }
 export function onHide() { active = false; generation++; scrub(); renderHistory(); }
 export function onFast(data) {
   reachable = !!data.reachable;
-  if (data.status) { status = data.status; statusAt = Date.now(); }
+  if (data.info) syncContext.info = data.info;
+  if (data.status) {
+    status = data.status; statusAt = Date.now();
+    const phase = currentPhase();
+    if (phase) syncMeter.record(phase.id, phase.value);
+  }
   renderCurrent();
+}
+
+function currentPhase() {
+  // Without these reads the header step cannot be told from the block step.
+  if (!status || (!syncContext.sync && !status.bootstrap)) return null;
+  return syncPhase({ ...syncContext, status });
+}
+// The same decision the Overview makes. Until the context is read, a stall label
+// is unconfirmed rather than an alarm.
+function currentStall() {
+  const phase = currentPhase();
+  return phase ? stallState({ phase, status }) : 'checking';
+}
+async function readSyncContext() {
+  if (status?.sync_state === 'at_tip' || Date.now() - syncContextAt < 8000) return;
+  syncContextAt = Date.now();
+  const [sync, position, tip] = await Promise.all([api.sync(), api.chainPosition(), api.tip()]);
+  syncContext = { ...syncContext, sync: sync ?? syncContext.sync, position: position ?? syncContext.position, tip: tip ?? syncContext.tip };
 }
 
 export async function onSlow() {
@@ -100,7 +127,7 @@ export async function onSlow() {
   inFlight = true;
   const ticket = generation;
   try {
-    const capability = await readIndexerCapability(api, await api.identity());
+    const [capability] = await Promise.all([api.identity().then((identity) => readIndexerCapability(api, identity)), readSyncContext()]);
     const index = capability.index;
     if (!active || ticket !== generation) return;
     indexDisabled = capability.disabled;
@@ -153,8 +180,9 @@ function renderCurrent() {
   const indexStale = !indexReachable || !indexAt || Date.now() - indexAt > 15000;
   text('[data-health-freshness]', stale ? 'Status unconfirmed · last known conditions' : 'Live status');
   const host = $('[data-current]');
-  const issues = currentIssues(status, indexer);
-  const fingerprint = JSON.stringify([statusAt > 0, stale, indexStale, issues, blockRejectionState(status), status?.last_block_apply_error?.block_id, status?.best_full_block_height]);
+  const stall = currentStall();
+  const issues = currentIssues(status, indexer, stall);
+  const fingerprint = JSON.stringify([statusAt > 0, stale, indexStale, stall, issues, blockRejectionState(status), status?.last_block_apply_error?.block_id, status?.best_full_block_height]);
   if (host.dataset.fingerprint !== fingerprint) {
     const open = new Set([...host.querySelectorAll('details[open]')].map(el => el.dataset.issue));
     host.dataset.fingerprint = fingerprint; host.replaceChildren();
@@ -167,7 +195,7 @@ function renderCurrent() {
         const body = node('div', 'activity-issue-body'); body.append(node('p', '', issue.detail), node('p', 'activity-note', issue.action));
         card.append(summary, body); host.append(card);
       }
-    } else host.append(node('p', 'activity-clear', stale ? 'A fresh node status is needed before current conditions can be assessed.' : 'No active processing, storage or connectivity issue is reported.'));
+    } else host.append(node('p', 'activity-clear', stale ? 'A fresh node status is needed before current conditions can be assessed.' : status?.sync_state === 'stalled' && stall === 'checking' ? 'No block was applied recently. Checking whether sync is still moving.' : 'No active processing, storage or connectivity issue is reported.'));
     if (blockRejectionState(status) === 'historical') {
       const recovered = node('details', 'activity-issue'); recovered.dataset.tone = 'ok';
       recovered.dataset.issue = 'recovered'; recovered.open = open.has('recovered');
@@ -226,7 +254,7 @@ function groupRow(group) {
   const row = node('details', 'activity-row'); row.dataset.level = group.level; row.dataset.state = group.state;
   const summary = node('summary');
   const severity = node('span', 'activity-severity', group.level === 'ERROR' ? 'Error' : group.level === 'WARN' ? 'Warning' : group.state === 'recovered' ? 'Recovered' : 'Info');
-  const content = node('span', 'activity-row-copy'); content.append(node('strong', '', group.title), node('span', 'activity-row-meta', [group.subsystem, group.code].filter(Boolean).join(' · ')));
+  const content = node('span', 'activity-row-copy'); content.append(node('strong', '', plainText(group.title))); if (group.detail) content.append(node('span', 'activity-row-detail', plainText(group.detail))); content.append(node('span', 'activity-row-meta', [group.subsystem, group.code].filter(Boolean).join(' · ')));
   const occurrences = node('span', 'activity-occurrences', group.records.length > 1 ? `×${count(group.records.length)}` : '1 event');
   occurrences.title = 'Occurrences among retained records';
   const time = node('time', '', utc(group.last).replace(/\.\d{3} UTC$/, ''));

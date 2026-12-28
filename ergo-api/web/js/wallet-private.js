@@ -1,5 +1,5 @@
 // Authenticated queue management. Signed imports never use public submission.
-import { decimal } from './wallet-transaction.js';
+import { decimal, refusalText } from './wallet-transaction.js';
 
 const node = (tag, text, attrs = {}) => {
   const result = document.createElement(tag);
@@ -35,7 +35,7 @@ export function createPrivateMiningQueue(host, { api, active = () => true }) {
     refresh, status, items, importForm);
 
   function error(response) {
-    return response?.data?.error?.detail || response?.data?.detail || response?.reason || 'Private queue request failed.';
+    return response?.data?.error?.detail || refusalText(response, 'Private queue request failed.');
   }
   async function load() {
     const current = ++version;

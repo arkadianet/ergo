@@ -1,17 +1,17 @@
 //! Security-header regression for the dashboard SPA static surface.
 //!
-//! The SPA at `/` renders operator data and once hosted the wallet section
-//! (now `ergo-walletd`'s UI), so the SPA document and its static assets carry
-//! a strict CSP plus `Cache-Control: no-store` (a bfcache mitigation) and
-//! `Referrer-Policy: no-referrer`. These headers must cover `/` and the
-//! CSS/JS assets, and must NOT leak onto the CDN-backed `/swagger*` pages
-//! (whose `default-src 'self'` would block Swagger-UI). The self-hosted
-//! fonts get CSP + Referrer-Policy but KEEP their immutable cache — they are
-//! inert public binaries (see `assert_font_headers`).
+//! The dashboard at `/` renders operator data and takes the API key, so the
+//! page and its files carry a strict CSP and `Referrer-Policy: no-referrer`.
+//! The page itself is not stored (`no-store`, a bfcache mitigation). Its
+//! scripts and stylesheets are the same for every reader: a browser keeps them
+//! and asks whether they changed. The self-hosted fonts keep their immutable
+//! cache. None of this may leak onto the CDN-backed `/swagger*` pages, whose
+//! scripts `default-src 'self'` would block.
 
+use std::io::Read;
 use std::sync::Arc;
 
-use axum::body::Body;
+use axum::body::{to_bytes, Body};
 use axum::http::{header, Request, StatusCode};
 use ergo_api::server::{router_with_mempool_and_security, ServerCtx};
 use ergo_api::traits::{NodeReadState, NoopMempoolView};
@@ -25,8 +25,7 @@ use tower::ServiceExt;
 // ----- helpers -----
 
 const EXPECTED_CSP: &str =
-    "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'";
-const EXPECTED_CACHE_CONTROL: &str = "no-store, no-cache, must-revalidate";
+    "default-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'";
 
 /// `NodeReadState` stub whose methods panic if reached. The routes this
 /// test exercises — the static SPA assets (`/`, CSS/JS, font) and
@@ -100,65 +99,111 @@ fn header_str(resp: &axum::response::Response, name: header::HeaderName) -> Opti
         .map(|s| s.to_owned())
 }
 
-async fn assert_spa_security_headers(path: &str) {
+async fn assert_security_headers(path: &str, cache_control: &str) {
     let resp = app().oneshot(get(path)).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK, "{path} should serve 200");
-    assert_eq!(
-        header_str(&resp, header::CONTENT_SECURITY_POLICY).as_deref(),
-        Some(EXPECTED_CSP),
-        "{path} CSP mismatch"
-    );
-    assert_eq!(
-        header_str(&resp, header::CACHE_CONTROL).as_deref(),
-        Some(EXPECTED_CACHE_CONTROL),
-        "{path} Cache-Control mismatch"
-    );
-    assert_eq!(
-        header_str(&resp, header::PRAGMA).as_deref(),
-        Some("no-cache"),
-        "{path} Pragma mismatch"
-    );
-    assert_eq!(
-        header_str(&resp, header::REFERRER_POLICY).as_deref(),
-        Some("no-referrer"),
-        "{path} Referrer-Policy mismatch"
-    );
+    for (name, expected) in [
+        (header::CONTENT_SECURITY_POLICY, EXPECTED_CSP),
+        (header::REFERRER_POLICY, "no-referrer"),
+        (header::CACHE_CONTROL, cache_control),
+    ] {
+        assert_eq!(
+            header_str(&resp, name.clone()).as_deref(),
+            Some(expected),
+            "{path} {name}"
+        );
+    }
+}
+
+fn get_with(path: &str, name: header::HeaderName, value: &str) -> Request<Body> {
+    Request::builder()
+        .uri(path)
+        .header(name, value)
+        .body(Body::empty())
+        .unwrap()
 }
 
 // ----- happy path -----
 
 #[tokio::test]
-async fn dashboard_root_carries_spa_security_headers() {
-    // `/` now hosts the wallet section (renders mnemonics), so the SPA
-    // document must carry the strict headers the legacy `/wallet/ui` did.
-    assert_spa_security_headers("/").await;
+async fn the_page_is_never_stored() {
+    for path in ["/", "/index.html"] {
+        assert_security_headers(path, "no-store, no-cache, must-revalidate").await;
+        let resp = app().oneshot(get(path)).await.unwrap();
+        assert_eq!(
+            header_str(&resp, header::PRAGMA).as_deref(),
+            Some("no-cache")
+        );
+        assert!(header_str(&resp, header::ETAG).is_none());
+    }
 }
 
 #[tokio::test]
-async fn index_html_alias_carries_spa_security_headers() {
-    assert_spa_security_headers("/index.html").await;
+async fn scripts_and_stylesheets_are_revalidated() {
+    for path in [
+        "/tokens.css",
+        "/js/app.js",
+        "/js/activity.js",
+        "/js/activity-model.js",
+        "/js/explorer.js",
+        "/js/chart.js",
+    ] {
+        assert_security_headers(path, "no-cache").await;
+        let resp = app().oneshot(get(path)).await.unwrap();
+        let tag = header_str(&resp, header::ETAG).expect("entity tag");
+
+        let same = app()
+            .oneshot(get_with(path, header::IF_NONE_MATCH, &tag))
+            .await
+            .unwrap();
+        assert_eq!(same.status(), StatusCode::NOT_MODIFIED, "{path}");
+        assert_eq!(header_str(&same, header::ETAG), Some(tag));
+        assert_eq!(
+            header_str(&same, header::VARY).as_deref(),
+            Some("accept-encoding")
+        );
+        assert_eq!(
+            header_str(&same, header::CONTENT_SECURITY_POLICY).as_deref(),
+            Some(EXPECTED_CSP)
+        );
+        assert!(to_bytes(same.into_body(), 1).await.unwrap().is_empty());
+
+        let old = app()
+            .oneshot(get_with(path, header::IF_NONE_MATCH, "W/\"0123\""))
+            .await
+            .unwrap();
+        assert_eq!(old.status(), StatusCode::OK, "{path}");
+    }
 }
 
 #[tokio::test]
-async fn spa_css_carries_spa_security_headers() {
-    assert_spa_security_headers("/tokens.css").await;
-}
+async fn files_are_compressed_only_for_a_client_that_asks() {
+    for path in ["/", "/js/overview.js", "/dashboard.css"] {
+        let plain = app().oneshot(get(path)).await.unwrap();
+        assert!(header_str(&plain, header::CONTENT_ENCODING).is_none());
+        assert_eq!(
+            header_str(&plain, header::VARY).as_deref(),
+            Some("accept-encoding")
+        );
+        let plain = to_bytes(plain.into_body(), usize::MAX).await.unwrap();
 
-#[tokio::test]
-async fn spa_js_carries_spa_security_headers() {
-    assert_spa_security_headers("/js/app.js").await;
-    assert_spa_security_headers("/js/activity.js").await;
-    assert_spa_security_headers("/js/activity-model.js").await;
-}
-
-#[tokio::test]
-async fn explorer_js_module_carries_spa_security_headers() {
-    assert_spa_security_headers("/js/explorer.js").await;
-}
-
-#[tokio::test]
-async fn chart_js_module_carries_spa_security_headers() {
-    assert_spa_security_headers("/js/chart.js").await;
+        let packed = app()
+            .oneshot(get_with(path, header::ACCEPT_ENCODING, "gzip, deflate"))
+            .await
+            .unwrap();
+        assert_eq!(
+            header_str(&packed, header::CONTENT_ENCODING).as_deref(),
+            Some("gzip"),
+            "{path}"
+        );
+        let packed = to_bytes(packed.into_body(), usize::MAX).await.unwrap();
+        assert!(packed.len() * 2 < plain.len(), "{path}");
+        let mut unpacked = Vec::new();
+        flate2::read::GzDecoder::new(&packed[..])
+            .read_to_end(&mut unpacked)
+            .unwrap();
+        assert_eq!(unpacked, plain, "{path}");
+    }
 }
 
 /// Fonts are inert public binaries: they carry the CSP + Referrer-Policy like

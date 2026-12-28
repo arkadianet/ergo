@@ -198,7 +198,7 @@ export function createWalletBuilder(host, { api, active, onBusy, onSent }) {
         dirty = false;
         review.replaceChildren(el('div', { class: 'wb-eyebrow', text: 'SUBMITTED TO YOUR NODE' }), el('h3', { text: 'Waiting for confirmation' }),
           note(privateSend ? 'Saved privately for this node’s miner. Manage it in the private mining queue.' : 'Accepted by the node. Inclusion in a block is still pending.'),
-          el('a', { class: 'wb-address', href: `#explorer/tx/${sent.txId}`, text: sent.txId }), button('New transaction', reset));
+          el('code', { class: 'wb-address', text: sent.txId }), button('New transaction', reset));
         fields.disabled = true; onSent();
       } catch (e) {
         if (disposed) return;

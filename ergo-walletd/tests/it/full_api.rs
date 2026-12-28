@@ -619,12 +619,18 @@ async fn wallet_shell_is_public_but_every_wallet_operation_is_private() {
             assert!(source.contains("status === 401 && reason === 'unauthorized'"));
             assert!(source.contains("local_api_key_file"));
             assert!(source.contains("ergo.walletd.apikey"));
-            assert!(!source.contains("features (logs, voting, wallet)"));
+            assert!(source.contains("wallet operations"));
+            assert!(!source.contains("features (logs"));
             assert!(source.contains("wallet-api-key</code> beside the config"));
             assert!(source.contains("not the node’s api_key"));
             assert!(source.contains("invalid: 'Invalid wallet-api-key'"));
             assert!(source.contains("paste the wallet daemon’s wallet-api-key"));
             assert!(!source.contains("This is not the wallet password."));
+        }
+        if path.starts_with("/js/wallet") {
+            // The explorer is a page of the node's dashboard, not of the daemon.
+            let source = std::str::from_utf8(&bytes).unwrap();
+            assert!(!source.contains("#explorer/"), "{path}");
         }
         if path == "/js/wallet.js" {
             let source = std::str::from_utf8(&bytes).unwrap();

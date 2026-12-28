@@ -567,8 +567,19 @@ serves the same RUST API page for compatibility. These pages are public; the
 dashboard reads the public `/api/v1/*` endpoints. The node hosts no wallet: the wallet UI
 is served by `ergo-walletd`. The dashboard's Wallet section links to the
 daemon at `[wallet] daemon_address`, which it reads from the public
-`/wallet/ui` route's `410 wallet_moved` answer, and lists the steps that move
-an earlier release's wallet to the daemon. Notable endpoints
+`/wallet/ui` route's `410 wallet_moved` answer, and lists the steps that set
+up a new wallet or move an earlier release's wallet to the daemon.
+
+While the node syncs, the Overview names the step it is on (headers, state
+snapshot, blocks or search index) with its progress, speed and time left. The
+target of the header step is the median height that peers report, or an estimate
+from block times when fewer than three report one. The page reports a stopped
+sync only after it has itself watched the step without progress: one minute when
+the node's `sync_state` is `stalled`, three minutes otherwise. A hidden tab makes no
+requests, and an untouched one polls less often. An answer with an error code is
+named as such, and a `429` as the request limit; neither counts as a lost
+connection. The dashboard's reads are compressed when the browser offers gzip, and
+its scripts and stylesheets are sent again only after an update. Notable endpoints
 the dashboard surfaces and operators can poll directly:
 `GET /api/v1/events` (the bounded node event ring, up to 512 buffered
 entries), `GET /api/v1/indexer/status` (indexer self-repair progress), and

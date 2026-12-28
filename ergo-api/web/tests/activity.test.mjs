@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ActivityBuffer, groupRecords, filterRecords, currentIssues, exportEvidence } from '../js/activity-model.js';
+import { ActivityBuffer, describeRecord, groupRecords, filterRecords, currentIssues, exportEvidence } from '../js/activity-model.js';
 
 const record = (seq, overrides = {}) => ({ seq: String(seq), unixMs: 1000000 + Number(seq) % 100000, level: 'WARN', target: 'ergo_p2p::delivery', message: 'request timed out', fields: { peer: '127.0.0.1:9030', code: 'timeout' }, truncated: false, ...overrides });
 const page = (records, overrides = {}) => ({ sessionId: 'a', nextSeq: records.at(-1)?.seq || '0', latestSeq: records.at(-1)?.seq || '0', oldestSeq: records[0]?.seq || '0', records, gap: false, reset: false, hasMore: false, droppedTotal: '0', retained: records.length, capacity: 2048, byteCapacity: 4194304, ...overrides });
@@ -90,10 +90,33 @@ test('current faults are independent of historical error logs; recovery needs ap
   assert.ok(currentIssues(status).some(i => i.id === 'rejection'));
 });
 
+test('a stall label becomes a condition only once the page has seen the stop', () => {
+  const status = { peer_count: 5, sync_state: 'stalled', best_full_block_height: 0, best_header_height: 999 };
+  for (const stall of ['moving', 'checking', 'uncounted']) assert.deepEqual(currentIssues(status, null, stall), []);
+  assert.deepEqual(currentIssues({ ...status, sync_state: 'syncing' }, null, 'stopped').map(i => i.id), ['sync']);
+});
+
 test('evidence export round-trips hostile messages and includes scope metadata', () => {
   const records = [record(1, { message: '<img src=x onerror=alert(1)>\nnew line' })];
   const lines = exportEvidence(records, { sessionId: 'session', gap: true }).trim().split('\n').map(JSON.parse);
   assert.equal(lines.length, 2);
   assert.equal(lines[0].recordCount, 1); assert.equal(lines[0].gap, true);
   assert.equal(lines[1].message, records[0].message);
+});
+
+test('a repeated message groups although its sizes and counts differ', () => {
+  const dropped = (seq, peer) => record(seq, { message: 'throttle exceeded; dropping frame', fields: { peer, code: 33, bytes: 2_000_000 + seq, count: seq } });
+  const groups = groupRecords([dropped(1, 'a'), dropped(2, 'a'), dropped(3, 'b')]);
+  assert.deepEqual(groups.map((g) => g.records.length).sort(), [1, 2]);
+});
+
+test('a bare numeric code is not shown', () => {
+  assert.equal(describeRecord(record(1, { fields: { code: 33 } })).code, '');
+});
+
+test('a row names the height and reason it was logged with', () => {
+  const d = describeRecord(record(1, { message: 'header validation failed', fields: { height: 678913, reason: 'nBits mismatch' } }));
+  assert.equal(d.detail, 'Height 678913 · nBits mismatch');
+  // Two rows of one message differ in the peer, so the peer is on the row.
+  assert.equal(describeRecord(record(2, { fields: { peer: '192.0.2.1:9030', code: 33 } })).detail, 'Peer 192.0.2.1:9030');
 });

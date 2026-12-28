@@ -83,8 +83,8 @@ being inspected. Current conditions continue refreshing. Resume to see new logs.
 
 Matching records within five minutes are grouped conservatively by target,
 severity, message and structured fields (including inherited span identity).
-Only timing and retry counters are excluded from the key; original values remain
-in every retained record. Distinct peers, blocks, reasons, lifecycle transitions,
+Only timings, sizes, counts and retry counters are excluded from the key; original
+values remain in every retained record. Distinct peers, blocks, reasons, lifecycle transitions,
 truncated records and backwards clock changes stay separate. Counts refer to
 the retained matching records, never lifetime incident totals. Copy/download
 exports newline-delimited JSON with all matching occurrences and their session,

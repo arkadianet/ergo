@@ -20,7 +20,8 @@ import { startRouter } from './router.js';
 import { initSettings, applyPrefs } from './settings.js';
 import { initWorkspaceSearch } from './workspace-search.js';
 import { initAuth } from './auth.js';
-import { api } from './api-client.js';
+import { api, requestsLimited } from './api-client.js';
+import { connectionText } from './node-guidance.js';
 import * as overview from './overview.js';
 import * as explorer from './explorer.js';
 import * as peers from './peers.js';
@@ -39,6 +40,23 @@ const INFO_REFRESH_MS = 30_000;
 // Status heartbeat for conn-dot / peer+mempool counts (not tip or uptime).
 const STATUS_REFRESH_MS = 5_000;
 const SLOW_REFRESH_MS = 4_000;
+// After a while without input the page is only being glanced at. It still stays
+// inside the 15 seconds after which pages call their data stale.
+const IDLE_AFTER_MS = 180_000;
+const IDLE_STATUS_MS = 10_000;
+const IDLE_SLOW_MS = 12_000;
+let lastInputAt = Date.now();
+const idle = () => Date.now() - lastInputAt > IDLE_AFTER_MS;
+
+// Runs `task` on a cadence that follows attention. A hidden tab asks nothing.
+function poll(task, activeMs, idleMs) {
+  let last = Date.now();
+  setInterval(() => {
+    if (document.visibilityState === 'hidden' || Date.now() - last < (idle() ? idleMs : activeMs)) return;
+    last = Date.now();
+    task();
+  }, 1000);
+}
 let cachedInfo = null;
 let lastInfoAt = 0;
 // Holds the section name whose onSlow() is in flight, so a 4 s tick can't
@@ -49,7 +67,10 @@ let fastInFlight = false;
 let lastStatusAt = 0;
 let pendingChainQuery = null;
 
-function setConn(ok) {
+let statusError = null;
+function setConn(error) {
+  statusError = error;
+  const ok = !error;
   const dot = document.getElementById('conn-dot');
   const state = document.getElementById('conn-state');
   if (dot) {
@@ -59,13 +80,23 @@ function setConn(ok) {
     dot.classList.toggle('is-live', ok);
   }
   if (ok) lastStatusAt = Date.now();
-  if (state) state.textContent = ok ? 'API connected' : 'API unreachable';
-  const banner = document.getElementById('connection-banner');
-  if (banner) banner.hidden = ok;
+  if (state) state.textContent = connectionText(error).state;
   tickClock();
 }
 
+function paintConnectionNote() {
+  const text = connectionText(statusError, requestsLimited());
+  const banner = document.getElementById('connection-banner');
+  if (banner) {
+    banner.classList.toggle('banner--err', !!statusError);
+    banner.classList.toggle('banner--warn', !statusError);
+    if (banner.textContent !== text.note) banner.textContent = text.note;
+    banner.hidden = !text.note;
+  }
+}
+
 function tickClock() {
+  paintConnectionNote();
   const el = document.getElementById('clock');
   if (el) el.textContent = lastStatusAt
     ? `Updated ${Math.max(0, Math.floor((Date.now() - lastStatusAt) / 1000))}s ago`
@@ -86,22 +117,21 @@ async function fast() {
         api.status(),
         needInfo ? api.info() : Promise.resolve(cachedInfo),
       ]);
-    } catch {
-      // getJson normally resolves null; keep cached info and mark unreachable.
-      setConn(false);
-      renderers[current]?.onFast?.({ status: null, info: cachedInfo, reachable: false });
+    } catch (error) {
+      setConn(error);
+      renderers[current]?.onFast?.({ status: null, info: cachedInfo, reachable: false, failure: error.status || 0 });
       return;
     }
     if (needInfo) {
       lastInfoAt = now;
       if (info) cachedInfo = info;
     }
-    setConn(!!status);
+    setConn(null);
     const net = document.getElementById('side-net');
     const infoForRender = cachedInfo || info;
     if (net && infoForRender) net.textContent = `${infoForRender.network ?? ''} · v${infoForRender.version ?? ''}`;
     const r = current && renderers[current];
-    if (r && r.onFast) r.onFast({ status, info: infoForRender, reachable: !!status });
+    if (r && r.onFast) r.onFast({ status, info: infoForRender, reachable: true });
   } finally {
     fastInFlight = false;
   }
@@ -214,8 +244,22 @@ function boot() {
     search();
   });
   fast();
-  setInterval(fast, STATUS_REFRESH_MS);
-  setInterval(slow, SLOW_REFRESH_MS);
+  poll(fast, STATUS_REFRESH_MS, IDLE_STATUS_MS);
+  poll(slow, SLOW_REFRESH_MS, IDLE_SLOW_MS);
+  const wake = () => {
+    const wasIdle = idle();
+    lastInputAt = Date.now();
+    if (wasIdle) { fast(); slow(); }
+  };
+  for (const type of ['pointerdown', 'pointermove', 'keydown', 'wheel', 'touchstart']) {
+    window.addEventListener(type, wake, { passive: true });
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') return;
+    lastInputAt = Date.now();
+    fast();
+    slow();
+  });
   setInterval(tickClock, 1000);
   tickClock();
 }

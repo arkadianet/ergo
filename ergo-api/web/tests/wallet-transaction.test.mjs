@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { amount, decimal, makeIntent, checkPlan, TransactionSession } from '../js/wallet-transaction.js';
+import { amount, decimal, makeIntent, checkPlan, TransactionSession, refusalText } from '../js/wallet-transaction.js';
 
 const address = '9' + 'a'.repeat(50), id = 'ab'.repeat(32), txId = 'cd'.repeat(32);
 const balance = { nanoErg: { available: '10000000000' }, assets: [{ tokenId: id, amount: '9007199254740993' }] };
@@ -154,4 +154,23 @@ test('wallet recovery banner recognizes persisted legacy invalidation', async ()
   }
   assert.equal(walletRecoveryMessage(''), null);
   assert.equal(walletRecoveryMessage(undefined), null);
+});
+
+test('a refusal is shown as a sentence, and a detail from the daemon wins', () => {
+  assert.match(refusalText({ reason: 'node_unavailable', data: { reason: 'node_unavailable' } }, 'x'), /syncing or restarting/);
+  assert.equal(refusalText({ reason: 'bad_request', data: { detail: 'fee too low' } }, 'x'), 'fee too low');
+  assert.equal(refusalText({ reason: 'new_code', data: {} }, 'x'), 'new_code');
+  assert.equal(refusalText({ reason: null, data: null }, 'unlock failed (500)'), 'unlock failed (500)');
+});
+
+test('a new wallet is not told to recover before its first pass over the chain', async () => {
+  const { lastingError } = await import('../js/wallet-transaction.js');
+  const shown = lastingError(15000);
+  assert.equal(shown('scan_invalidated', 0), '');
+  assert.equal(shown('scan_invalidated', 14999), '');
+  assert.equal(shown('scan_invalidated', 15000), 'scan_invalidated');
+  // Once cleared, a later mark waits again; other errors are never held back.
+  assert.equal(shown('', 16000), '');
+  assert.equal(shown('scan_invalidated', 17000), '');
+  assert.equal(shown('node_unavailable', 18000), 'node_unavailable');
 });

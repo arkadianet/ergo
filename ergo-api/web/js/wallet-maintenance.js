@@ -1,5 +1,5 @@
 import { api } from './api-client.js';
-import { decimal } from './wallet-transaction.js';
+import { decimal, refusalText } from './wallet-transaction.js';
 
 const terminal = new Set(['mined', 'cancelled', 'expired', 'failed']);
 // Conflicted private transactions can become eligible again after a rollback.
@@ -99,7 +99,7 @@ export function createWalletMaintenance(root, { onJobs } = {}) {
     if (!unlocked) return;
     const token = ++epoch; const [boxPage, addresses] = await Promise.all([api.wallet.boxes(offset, 100), api.wallet.addresses()]);
     if (disposed || token !== epoch || !unlocked) return;
-    if (!boxPage.ok) { note.textContent = boxPage.reason || 'Boxes unavailable.'; return; }
+    if (!boxPage.ok) { note.textContent = refusalText(boxPage, 'Boxes unavailable.'); return; }
     currentBoxes = boxPage.data.items || []; const oldDestination = destination.value;
     destination.replaceChildren(); for (const address of addresses.ok && Array.isArray(addresses.data) ? addresses.data : []) { const option = el('option', address); option.value = address; destination.append(option); }
     if ([...destination.options].some(option => option.value === oldDestination)) destination.value = oldDestination;
@@ -119,7 +119,7 @@ export function createWalletMaintenance(root, { onJobs } = {}) {
         if (busy || !request) return; busy = true; approve.disabled = true;
         const approved = structuredClone(request); const result = await api.wallet.createMiningJob(approved);
         busy = false; if (disposed) return;
-        note.textContent = result.ok ? `Job ${result.data.id} approved.` : result.reason || 'Operation was rejected.';
+        note.textContent = result.ok ? `Job ${result.data.id} approved.` : refusalText(result, 'Operation was rejected.');
         if (result.ok) { selected.clear(); invalidate(); renderBoxes(); await refresh(); } else approve.disabled = false;
       }); preview.append(approve); note.textContent = '';
     } catch (error) { note.textContent = error.message; }
@@ -127,7 +127,7 @@ export function createWalletMaintenance(root, { onJobs } = {}) {
   async function refresh() {
     const token = epoch; const result = await api.wallet.miningJobs(); if (disposed || token !== epoch) return;
     history.replaceChildren(el('h3', 'Approved operations'));
-    if (!result.ok) { history.append(el('p', result.reason || 'Jobs unavailable.', 'wb-note')); return; }
+    if (!result.ok) { history.append(el('p', refusalText(result, 'Jobs unavailable.'), 'wb-note')); return; }
     onJobs?.(result.data.items || []);
     for (const job of result.data.items || []) {
       const description = describeMaintenanceJob(job);
