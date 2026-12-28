@@ -56,7 +56,12 @@ export function makeTable(container, columns, opts = {}) {
     b.type = 'button';
     b.className = 'btn btn--ghost';
     b.textContent = text;
-    b.onclick = () => { limit = next(); draw(); };
+    b.onclick = () => {
+      limit = next();
+      draw();
+      // A button that has done its work disappears; keep the keyboard here.
+      if (b.hidden) [showMore, showAll, showLess].find((other) => !other.hidden)?.focus({ preventScroll: true });
+    };
     return b;
   };
   const showMore = pagerButton('Show more', () => limit + pageSize);
