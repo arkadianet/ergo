@@ -21,23 +21,24 @@ class Element {
   querySelectorAll() { return []; }
   append(...nodes) { this.children.push(...nodes); }
   replaceChildren(...nodes) { this.children = nodes; }
-  contains() { return false; }
+  contains(other) { return this === other || this.children.some((child) => child instanceof Element && child.contains(other)); }
   setAttribute() {}
   addEventListener() {}
 }
 
 function mountedPage() {
-  const node = { mining: true };
+  const node = { mining: true, candidate: { ok: true, data: { msg: 'aa', template_seq: 1 } }, network: 'mainnet' };
   const refreshed = [];
   const context = vm.createContext({
     Date, Promise, Number, Math, String, Array, Object, Node: Element,
     document: { createElement: () => new Element(), activeElement: null },
+    page: new Element(),
     subscribe() {}, CONFIGURE_API_KEY: '', miningGuide: () => ({ steps: [] }), copyBtn: () => new Element(), getApiKey: () => 'key', groupMiners: () => [],
     api: {
       identity: async () => ({ mining: node.mining }),
       tip: async () => null,
-      info: async () => null,
-      miningCandidate: async () => ({ ok: true, data: { msg: 'aa', template_seq: 1 } }),
+      info: async () => node.network && { network: node.network },
+      miningCandidate: async () => node.candidate,
       miningRewardAddress: async () => null,
     },
     makeTable: () => ({ update() {} }),
@@ -51,8 +52,9 @@ function mountedPage() {
     .replace(/^import [\s\S]*?;\r?\n/gm, '')
     .replace(/^export /gm, '');
   vm.runInContext(source, context, { filename: 'mining.js' });
-  vm.runInContext('mount(new Node())', context);
-  return { node, refreshed, refresh: () => vm.runInContext('onSlow()', context) };
+  vm.runInContext('mount(page)', context);
+  const panel = context.page.querySelector('[data-you]');
+  return { node, refreshed, panel, refresh: () => vm.runInContext('onSlow()', context), focus: (element) => { context.document.activeElement = element; } };
 }
 
 test('the inspector stops showing work once mining is disabled', async () => {
@@ -63,4 +65,39 @@ test('the inspector stops showing work once mining is disabled', async () => {
   page.node.mining = false;
   await page.refresh();
   assert.equal(page.refreshed.at(-1), null, 'retired work is not presented as current');
+});
+
+test('polling leaves the setup guide and the focus in it alone', async () => {
+  const page = mountedPage();
+  Object.assign(page.node, { mining: false, network: null });
+  await page.refresh();
+  const guide = page.panel.children[1];
+  page.focus(guide.children[1]);
+  await page.refresh();
+  assert.equal(page.panel.children[1], guide, 'the focused copy button is still there');
+  // Another network means another reward address in the guide.
+  page.node.network = 'testnet';
+  await page.refresh();
+  assert.notEqual(page.panel.children[1], guide);
+  // Mining was turned on: the guide goes.
+  page.node.mining = true;
+  await page.refresh();
+  assert.equal(page.panel.children.includes(guide), false);
+});
+
+test('focus keeps the panel as it is, but never work that is no longer served', async () => {
+  const page = mountedPage();
+  await page.refresh();
+  const work = page.panel.children[1];
+  page.focus(work);
+  await page.refresh();
+  assert.equal(page.panel.children[1], work);
+  page.node.candidate = { ok: false, status: 403 };
+  await page.refresh();
+  const refusal = page.panel.children[1];
+  assert.notEqual(refusal, work, 'retired work is cleared under the focus');
+  // The refusal holds the button that asks for the key.
+  page.focus(refusal);
+  await page.refresh();
+  assert.equal(page.panel.children[1], refusal);
 });

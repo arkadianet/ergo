@@ -235,12 +235,19 @@ export async function onSlow() {
   render();
 }
 
+let drawn = null; // what "Your node" shows now
+
 function renderYourNode() {
-  // Keep an inspected job stable during polling; failures clear stale work.
-  if (els.you.contains(document.activeElement) && candidate?.ok) return;
+  const view = typeof identity?.mining !== 'boolean' ? 'unknown'
+    : !identity.mining ? `guide ${info?.network}` : candidate?.ok ? 'work' : 'no work';
+  // Keep what the reader is in stable during polling. A rebuild drops the focus,
+  // and the guide never changes. Another view, such as work that is no longer
+  // served, replaces it at once.
+  if (view === drawn && (!identity?.mining || els.you.contains(document.activeElement))) return;
+  drawn = view;
   const workDetailsOpen = els.you.querySelector('.mining-work__details')?.open || false;
   els.you.replaceChildren();
-  if (!identity || typeof identity.mining !== 'boolean') {
+  if (view === 'unknown') {
     els.you.append(el('p', 'muted', 'Mining configuration unavailable. Retrying…'));
   } else if (!identity.mining) {
     els.you.append(kvNode('Mining', 'Off', 'var(--tx2)'), guideNode());
