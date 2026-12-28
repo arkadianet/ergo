@@ -29,8 +29,8 @@ use crate::store::{
     append_orphan_to_height_index, parse_height_index_bytes, promote_to_height_index_slot_0,
     read_height_index_ids, rewrite_best_chain_into_index, rewrite_height_index_for_new_best,
     StateError, BLOCK_SECTIONS, CHAIN_STATE_META, HEADERS, HEADERS_BY_HEIGHT, HEADER_CHAIN_INDEX,
-    HEADER_META, MINIMAL_FULL_BLOCK_HEIGHT_KEY, MODIFIER_TYPE_INDEX, SECTION_HEIGHT_INDEX,
-    STATE_META,
+    HEADER_META, MINIMAL_FULL_BLOCK_HEIGHT_KEY, MODIFIER_TYPE_INDEX, POPOW_CHAIN_KEY,
+    SECTION_HEIGHT_INDEX, STATE_META,
 };
 
 /// Header writers own only the header fields. The foreground full-block
@@ -78,6 +78,50 @@ pub(crate) struct HeaderSectionTables {
     /// this list.
     pub(crate) batch_insert_order: Vec<[u8; 32]>,
     pub(crate) batching: bool,
+}
+
+const POPOW_CHAIN_RECORD: usize = 36;
+
+/// The `POPOW_CHAIN_KEY` id at `height` as `txn` sees it.
+pub(crate) fn popow_chain_id_in_txn(
+    txn: &redb::ReadTransaction,
+    height: u32,
+) -> Result<Option<[u8; 32]>, StateError> {
+    let table = match txn.open_table(STATE_META) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let Some(row) = table.get(POPOW_CHAIN_KEY)? else {
+        return Ok(None);
+    };
+    let (records, rest) = row.value().as_chunks::<POPOW_CHAIN_RECORD>();
+    if !rest.is_empty() {
+        return Err(StateError::DbCorruption {
+            table: "state_meta",
+            key: hex::encode(POPOW_CHAIN_KEY),
+            reason: format!("length {} is not a multiple of 36", row.value().len()),
+        });
+    }
+    let key = height.to_be_bytes();
+    Ok(records
+        .binary_search_by(|record| record[..4].cmp(&key))
+        .ok()
+        .map(|at| {
+            let mut id = [0u8; 32];
+            id.copy_from_slice(&records[at][4..]);
+            id
+        }))
+}
+
+/// Encode ascending `(height, id)` pairs as the `POPOW_CHAIN_KEY` row.
+pub(crate) fn encode_popow_chain(chain: &[(u32, [u8; 32])]) -> Vec<u8> {
+    let mut row = Vec::with_capacity(chain.len() * POPOW_CHAIN_RECORD);
+    for (height, id) in chain {
+        row.extend_from_slice(&height.to_be_bytes());
+        row.extend_from_slice(id);
+    }
+    row
 }
 
 impl HeaderSectionTables {
@@ -338,6 +382,25 @@ impl HeaderSectionTables {
             Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Whether the NiPoPoW proof chain row exists.
+    pub(crate) fn has_popow_chain(&self) -> Result<bool, StateError> {
+        let read_txn = self.db.begin_read()?;
+        match read_txn.open_table(STATE_META) {
+            Ok(table) => Ok(table.get(POPOW_CHAIN_KEY)?.is_some()),
+            Err(redb::TableError::TableDoesNotExist(_)) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Id of the header the applied NiPoPoW proof carries at `height`, or
+    /// `None` when the store has no proof or the proof skips that height.
+    pub(crate) fn popow_chain_id_at_height(
+        &self,
+        height: u32,
+    ) -> Result<Option<[u8; 32]>, StateError> {
+        popow_chain_id_in_txn(&self.db.begin_read()?, height)
     }
 
     /// Every header id known at `height`, canonical plus fork orphans

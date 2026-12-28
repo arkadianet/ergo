@@ -696,7 +696,24 @@ impl StateStore {
         let k = proof.k;
         let suffix_head_height = proof.suffix_head.header.height;
         let suffix_tail_len = proof.suffix_tail.len() as u32;
-        let dense_from = suffix_head_height.saturating_sub(k.saturating_sub(1));
+        // The proof need not carry every header just below the suffix head,
+        // so the dense range starts at the lowest parent-linked header that
+        // reaches the suffix head without a hole, at most `k - 1` below it.
+        let mut dense_from = suffix_head_height;
+        let mut linked_parent = proof.suffix_head.header.parent_id;
+        let lowest_dense = suffix_head_height.saturating_sub(k.saturating_sub(1));
+        for header in headers.iter().rev() {
+            if header.height >= suffix_head_height {
+                continue;
+            }
+            let (_, id) =
+                serialize_header(header).map_err(|e| StateError::Serialization(e.to_string()))?;
+            if header.height < lowest_dense || id != linked_parent {
+                break;
+            }
+            dense_from = header.height;
+            linked_parent = header.parent_id;
+        }
         let dense_to = suffix_head_height.saturating_add(suffix_tail_len);
 
         // Per-header score map: for sparse prefix headers whose parent
@@ -708,6 +725,7 @@ impl StateStore {
             std::collections::HashMap::new();
 
         let suffix_tip_height = headers.last().unwrap().height;
+        let mut proof_chain: Vec<(u32, [u8; 32])> = Vec::with_capacity(headers.len());
 
         let write_txn = crate::begin_write_qr(&self.db)?;
         let new_cs;
@@ -741,6 +759,9 @@ impl StateStore {
                     .unwrap_or(num_bigint::BigUint::ZERO);
                 let cumulative_score = parent_score + difficulty;
                 score_map.insert(id, cumulative_score.clone());
+                if header.height <= suffix_head_height {
+                    proof_chain.push((header.height, id));
+                }
 
                 let meta = HeaderMeta {
                     parent_id: *header.parent_id.as_bytes(),
@@ -825,6 +846,10 @@ impl StateStore {
             // a dense backfill walk against the sparse store.
             let mut state_meta_table = write_txn.open_table(STATE_META)?;
             state_meta_table.insert("hci_version", [1u8].as_slice())?;
+            state_meta_table.insert(
+                POPOW_CHAIN_KEY,
+                crate::header_store::encode_popow_chain(&proof_chain).as_slice(),
+            )?;
         }
         // Mode 3: co-commit the prune low-water mark at
         // `dense_from_height` (the first dense-coverage height —
@@ -864,6 +889,93 @@ impl StateStore {
             "NiPoPoW proof applied → PoPowSparse mode",
         );
 
+        Ok(())
+    }
+
+    /// Bring a NiPoPoW-bootstrapped store written by 0.17.0 or older to the
+    /// current layout, in one transaction:
+    ///
+    /// * record the proof chain (see `POPOW_CHAIN_KEY`), taking the first id
+    ///   at every height at or below the proof's suffix head. A height the
+    ///   proof skipped can hold another branch's header, but no ancestor is
+    ///   looked up there: a proof is accepted only when it carries every
+    ///   header the next difficulty recalculation reads, and applying it puts
+    ///   its headers first at their heights;
+    /// * raise `dense_from_height` past the heights the proof did not carry.
+    ///   Older versions always recorded `suffix_head - (k - 1)`, and the
+    ///   strict header-index load then refused to start the node.
+    ///
+    /// A store that already has the proof chain, or is not sparse, is left
+    /// as it is.
+    pub(super) fn repair_popow_sparse_layout_if_needed(&mut self) -> Result<(), StateError> {
+        let cs = self.chain_state.to_persisted();
+        let HeaderAvailability::PoPowSparse {
+            dense_from_height,
+            proof_suffix_height,
+        } = cs.header_availability
+        else {
+            return Ok(());
+        };
+        if self.headers.has_popow_chain()? {
+            return Ok(());
+        }
+
+        let mut proof_chain: Vec<(u32, [u8; 32])> = Vec::new();
+        {
+            let read_txn = self.db.begin_read()?;
+            let by_height = read_txn.open_table(HEADERS_BY_HEIGHT)?;
+            for entry in by_height.range(1..=u64::from(proof_suffix_height))? {
+                let (key, value) = entry?;
+                let height =
+                    u32::try_from(key.value()).map_err(|_| StateError::InternalInvariant {
+                        what: "repair_popow_sparse_layout: height key above the u32 range",
+                    })?;
+                if let Some(id) = parse_height_index_bytes(height, value.value())?.first() {
+                    proof_chain.push((height, *id));
+                }
+            }
+        }
+
+        let indexed = self.scan_header_chain_range(dense_from_height, proof_suffix_height)?;
+        let mut dense_from = proof_suffix_height;
+        for (height, _) in indexed.iter().rev().skip(1) {
+            if height.checked_add(1) != Some(dense_from) {
+                break;
+            }
+            dense_from = *height;
+        }
+
+        let new_cs = ChainStateMeta {
+            header_availability: HeaderAvailability::PoPowSparse {
+                dense_from_height: dense_from,
+                proof_suffix_height,
+            },
+            ..cs
+        };
+        let write_txn = crate::begin_write_qr(&self.db)?;
+        {
+            let mut state_meta = write_txn.open_table(STATE_META)?;
+            state_meta.insert(
+                POPOW_CHAIN_KEY,
+                crate::header_store::encode_popow_chain(&proof_chain).as_slice(),
+            )?;
+            let mut chain_meta = write_txn.open_table(CHAIN_STATE_META)?;
+            chain_meta.insert("chain_state", new_cs.serialize().as_slice())?;
+            let mut index = write_txn.open_table(HEADER_CHAIN_INDEX)?;
+            for (height, _) in indexed.iter().filter(|(height, _)| *height < dense_from) {
+                index.remove(u64::from(*height))?;
+            }
+        }
+        StateStore::advance_minimal_full_block_height_in_txn(&write_txn, dense_from)?;
+        write_txn.commit()?;
+        self.chain_state.header_availability = new_cs.header_availability;
+        info!(
+            proof_headers = proof_chain.len(),
+            old_dense_from = dense_from_height,
+            dense_from,
+            proof_suffix_height,
+            "NiPoPoW-bootstrapped store updated to the current header layout",
+        );
         Ok(())
     }
 

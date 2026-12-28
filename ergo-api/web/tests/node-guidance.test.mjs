@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { blockRejectionState, hasActiveNodeIssue, nodeGuidance } from '../js/node-guidance.js';
+import { blockRejectionState, bootstrapProgress, hasActiveNodeIssue, nodeGuidance } from '../js/node-guidance.js';
 
 const ready = { reachable: true, status: { sync_state: 'at_tip', peer_count: 10 }, indexerHealth: { status: 'caughtUp' }, indexer: { status: 'caughtUp' }, identity: { extra_index_enabled: true } };
 
@@ -82,4 +82,22 @@ test('a failed health read cannot inherit readiness from cached indexed height',
   const guidance = nodeGuidance({ ...ready, indexerHealth: null });
   assert.equal(guidance.title, 'Search availability is unconfirmed');
   assert.notEqual(guidance.tone, 'ok');
+});
+
+test('a snapshot download reports its own progress, not remaining blocks', () => {
+  const download = bootstrapProgress({ phase: 'downloading_chunks', chunks_received: 4096, chunks_total: 16384 });
+  assert.equal(download.percent, 25);
+  assert.equal(download.title, 'Downloading the state snapshot: 25%');
+  assert.equal(download.remaining, '12,288 of 16,384 parts remaining');
+  assert.equal(bootstrapProgress({ phase: 'installing' }).percent, null);
+  assert.equal(bootstrapProgress({ phase: 'discovery' }).label, 'Snapshot bootstrap');
+  assert.equal(bootstrapProgress({ phase: 'downloading_chunks', chunks_received: 0, chunks_total: 0 }).percent, null);
+  // After the install the ordinary block progress applies again.
+  assert.equal(bootstrapProgress({ phase: 'post_install_catchup' }), null);
+});
+
+test('a stall names the missing snapshot only while looking for one', () => {
+  const stalled = (phase) => nodeGuidance({ ...ready, status: { sync_state: 'stalled', peer_count: 3, bootstrap: { phase } } }).title;
+  assert.equal(stalled('discovery'), 'No state snapshot found yet');
+  assert.equal(stalled('downloading_chunks'), 'Investigate the sync stall');
 });
