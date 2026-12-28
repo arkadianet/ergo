@@ -250,6 +250,7 @@ jobs:
     permissions:
       contents: read
       packages: write
+      attestations: read
     strategy:
       matrix:
         include:
@@ -262,6 +263,7 @@ jobs:
     env:
       IMAGE: ${{ vars.RELEASE_IMAGE }}
       VERSION: ${{ needs.resolve.outputs.version }}
+      TAG: ${{ needs.resolve.outputs.tag }}
       SHA: ${{ needs.resolve.outputs.sha }}
       ARCH: ${{ matrix.arch }}
     steps:
@@ -274,15 +276,23 @@ jobs:
           REGISTRY_TOKEN: ${{ github.token }}
         run: echo "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
       # A new build has another digest, even from the same programs. In a repeated
-      # run, the image of a published VERSION is therefore checked and kept.
+      # run, the image of a published VERSION is therefore checked and kept. It needs
+      # the provenance of this release: the next job must never sign a foreign image.
       - name: Package the released binaries
         shell: bash
         env:
           ARCHIVE: artifact/public/ergo-${{ matrix.target }}.tar.gz
+          GH_TOKEN: ${{ github.token }}
         run: |
           mkdir context
           tar -xzf "$ARCHIVE" -C context
           if published=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' 2> /dev/null); then
+            index=$(jq -er .digest <<< "$published")
+            if ! gh attestation verify "oci://$IMAGE@$index" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" --source-ref "refs/tags/$TAG"; then
+              echo "::error::$IMAGE:$VERSION is published, but nothing shows that this release made it. It stays. If GitHub did not answer, run this job again; otherwise see docs/releasing.md"
+              exit 1
+            fi
             digest=$(jq -er --arg arch "$ARCH" '.manifests[] | select(.platform.architecture == $arch) | .digest' <<< "$published")
             container=$(docker create "$IMAGE@$digest")
             docker cp "$container:/usr/local/bin" published
@@ -349,13 +359,16 @@ jobs:
             exit 1
           fi
           echo "digest=$(jq -er .digest <<< "$index")" >> "$GITHUB_OUTPUT"
-      # A repeated run ends here when VERSION already names this image. VERSION never
-      # changes to another one, also when the registry gives no clear answer.
+      # A repeated run ends here when VERSION already names this image and its provenance
+      # is there. Without provenance it goes on and signs: the image jobs of this run built
+      # these images, or found them signed. VERSION never changes to another image, also
+      # when the registry gives no clear answer.
       - name: Compare with the published version and the release tag
         id: published
         shell: bash
         env:
           DIGEST: ${{ steps.index.outputs.digest }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           # The commit of an annotated tag comes last.
           commit=$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "refs/tags/$TAG" "refs/tags/$TAG^{}" | tail -n 1 | cut -f 1)
@@ -369,7 +382,12 @@ jobs:
               echo "::error::$IMAGE:$VERSION is already published as $published. It stays; this run made $DIGEST"
               exit 1
             fi
-            echo "done=true" >> "$GITHUB_OUTPUT"
+            if gh attestation verify "oci://$IMAGE@$DIGEST" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" --source-ref "refs/tags/$TAG"; then
+              echo "done=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "::warning::$IMAGE:$VERSION names this image, but its provenance cannot be shown; signing it again"
+            fi
           elif ! grep -q ": not found$" error.txt; then
             cat error.txt
             echo "::error::cannot tell whether $IMAGE:$VERSION is published; run this job again"
