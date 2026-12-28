@@ -104,9 +104,18 @@ class DebianPackage(unittest.TestCase):
         self.assertEqual(debian_package.build(archive, self.root).read_bytes(), first)
 
     def test_programs_that_need_a_newer_glibc_than_documented_are_rejected(self):
-        self.assertEqual(debian_package.required_glibc([b"GLIBC_2.35", b"GLIBC_2.4"]), "2.35")
-        with self.assertRaisesRegex(ValueError, "newer than the documented"):
-            debian_package.required_glibc([b"GLIBC_2.34", b"GLIBC_2.38"])
+        self.assertEqual(debian_package.required_glibc([b"GLIBC_2.34", b"GLIBC_2.4"]), "2.34")
+        # The marker names no version; glibc has it since 2.36.
+        for newer in (b"GLIBC_2.35", b"GLIBC_2.38", b"GLIBC_ABI_DT_RELR"):
+            with self.subTest(newer=newer), self.assertRaisesRegex(ValueError, "newer than the documented 2.34"):
+                debian_package.required_glibc(iter([b"GLIBC_2.34", newer]))
+
+    def test_documents_name_the_glibc_that_the_packages_are_checked_for(self):
+        oldest = ".".join(map(str, debian_package.OLDEST_GLIBC))
+        for name in ("deployment.md", "release-quickstart.md", "releasing.md"):
+            with self.subTest(document=name):
+                text = " ".join((ROOT / "docs" / name).read_text(encoding="utf-8").split())
+                self.assertEqual(set(re.findall(r"glibc (?:newer than )?(\d+\.\d+)", text)), {oldest})
 
     def test_changed_executable_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "sha256 mismatch"):

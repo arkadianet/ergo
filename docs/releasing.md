@@ -60,7 +60,8 @@ unexpected assets require a new tag or a maintainer recovery procedure.
 
 `scripts/debian_package.py` writes each `.deb` from a validated archive and
 compiles nothing; the files in `scripts/debian/` go into the package. It refuses
-programs that need a newer glibc than Ubuntu 22.04 has. Before
+programs that need a glibc newer than 2.34, the version that the
+[deployment guide](deployment.md#debian-and-ubuntu-package) promises. Before
 publication, `scripts/smoke-packages.sh` starts the container image, the Compose
 file and the `.deb` on both Linux architectures.
 
