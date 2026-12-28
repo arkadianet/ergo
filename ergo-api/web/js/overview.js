@@ -494,7 +494,7 @@ function paintStages(phase, hidden, applied) {
   if (hidden) return;
   const layers = syncLayers({ ...state, ...state._slow, status: { ...state.status, best_full_block_height: applied }, headerTarget: phase?.network?.height });
   if (phase?.id === 'snapshot' || phase?.id === 'proof') {
-    layers.splice(1, 0, { id: 'snapshot', label: 'State snapshot', percent: phase.percent, state: 'progress', text: phase.percent == null ? 'Preparing' : percentText(phase.percent) });
+    layers.splice(1, 0, { id: 'snapshot', label: 'State snapshot', percent: phase.arrived ? 100 : phase.percent, state: 'progress', text: phase.arrived ? 'Installing' : phase.percent == null ? 'Preparing' : percentText(phase.percent) });
   }
   // Patch in place: this runs with every status response.
   if (host.children.length !== layers.length) {

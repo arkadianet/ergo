@@ -218,3 +218,20 @@ test('time left is coarse and absent when nothing moves', () => {
   assert.equal(timeLeft(3_456_000, 10), 'about 4 days');
   assert.equal(percentText(99.9999), '99.99%');
 });
+
+test('a node that installs a snapshot sends no status and is not called stopped', () => {
+  // As seen on mainnet: the last status before the install, 50 seconds later.
+  const last = { sync_state: 'syncing', peer_count: 45, best_header_height: 1_947_796, best_full_block_height: 0, snapshot_age_ms: 900,
+    bootstrap: { phase: 'downloading_chunks', chunks_received: 16_383, chunks_total: 16_384 } };
+  const sync = { headers_chain_synced: true };
+  assert.equal(syncPhase({ status: last, sync }).value, 16_383);
+  const status = { ...last, snapshot_age_ms: 51_658 };
+  const phase = syncPhase({ status, sync });
+  assert.equal(phase.title, 'Installing the chain state');
+  assert.equal(phase.percent, null);
+  assert.equal(phase.arrived, true);
+  assert.equal(stallState({ phase, status, meter: new ProgressMeter() }, 600_000), 'uncounted');
+  // An old status early in the download is not an install.
+  const early = syncPhase({ status: { ...status, bootstrap: { ...status.bootstrap, chunks_received: 5_000 } }, sync });
+  assert.equal(early.title, 'Downloading the state snapshot');
+});

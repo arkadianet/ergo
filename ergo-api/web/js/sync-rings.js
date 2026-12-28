@@ -151,6 +151,10 @@ const SNAPSHOT_PHASES = {
   reconstructing: ['Rebuilding the chain state', 'All chunks have arrived. The node is rebuilding the state tree from them.'],
   installing: ['Installing the chain state', 'The rebuilt state is being written to the database.'],
 };
+// The node publishes no status while it rebuilds and installs, so the last one
+// still counts chunks. That can last minutes and is not a download that stopped.
+const INSTALLING = ['Installing the chain state', 'The snapshot has arrived. The node is writing it to its database and sends no new figures until that is done, which can take minutes.'];
+const installsSilently = (status, boot) => status.snapshot_age_ms > 8000 && boot.chunks_received >= 0.98 * boot.chunks_total;
 
 // The one thing the node is working on. `unit` names what is counted; a phase
 // without a target has no percentage and says so instead of showing 0%.
@@ -167,10 +171,13 @@ export function syncPhase({ status, sync, indexer, indexerHealth, identity, tip,
   if (boot && boot.phase !== 'post_install_catchup' && boot.popow_phase !== 'abandoned') {
     const proof = PROOF_PHASES[boot.popow_phase];
     if (proof && !(boot.chunks_received > 0)) return phase('proof', ...proof, null, null, null);
-    const [title, copy] = SNAPSHOT_PHASES[boot.phase] || ['Preparing the chain state', 'The node is syncing from a state snapshot.'];
-    const counted = boot.phase === 'downloading_chunks' && boot.chunks_total > 0;
+    const downloading = boot.phase === 'downloading_chunks' && boot.chunks_total > 0;
+    const counted = downloading && !installsSilently(status, boot);
+    const [title, copy] = downloading && !counted ? INSTALLING
+      : SNAPSHOT_PHASES[boot.phase] || ['Preparing the chain state', 'The node is syncing from a state snapshot.'];
+    const arrived = (downloading && !counted) || ['reconstructing', 'installing'].includes(boot.phase);
     return phase('snapshot', title, copy, counted ? boot.chunks_received : null, counted ? boot.chunks_total : null, 'chunks',
-      { boot, searchingSince: boot.phase === 'discovery' && sync?.headers_chain_synced ? boot.started_unix_ms : 0 });
+      { boot, arrived, searchingSince: boot.phase === 'discovery' && sync?.headers_chain_synced ? boot.started_unix_ms : 0 });
   }
   const headersMissing = network ? network.height - headers : 0;
   // Close to the tip headers and blocks arrive together, so the header phase

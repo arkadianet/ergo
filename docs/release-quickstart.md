@@ -114,8 +114,8 @@ speed and time left:
   headers arrived in 9 minutes. Blocks take much longer, hours to days depending
   on the disk and CPU.
 - **Fast sync:** a chain proof, the headers after it, the state snapshot counted
-  in chunks, then the last blocks. Expect tens of
-  minutes on mainnet.
+  in chunks, then the last blocks. The figures stand still for a minute or more
+  while the snapshot is installed. Expect tens of minutes on mainnet.
 - **Done:** "Your node is up to date". With the search index enabled, address and
   token searches are complete once it reads "Ready".
 
