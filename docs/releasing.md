@@ -84,8 +84,8 @@ that image, and only then give it the tag `VERSION`. If a step fails, re-run the
 failed jobs; the release itself is not affected. An existing `VERSION` tag is never
 replaced, and there is no `latest` tag.
 
-The jobs log in with the workflow's own token, which works for `ghcr.io`; another
-registry needs its own login step. After the first image, open the package's page
+The jobs log in to `ghcr.io` with the workflow's own token; another registry
+needs its own login step. After the first image, open the package's page
 on GitHub and check under **Package settings** that it is public and connected to
 this repository. The last job warns when the image cannot be read without an
 account. Users verify an image with:

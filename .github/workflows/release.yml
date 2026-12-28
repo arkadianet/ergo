@@ -270,7 +270,7 @@ jobs:
       - name: Log in to the registry
         env:
           REGISTRY_TOKEN: ${{ github.token }}
-        run: echo "$REGISTRY_TOKEN" | docker login "${IMAGE%%/*}" --username "$GITHUB_ACTOR" --password-stdin
+        run: echo "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
       - name: Package the released binaries
         run: |
           if docker buildx imagetools inspect "$IMAGE:$VERSION" > /dev/null 2>&1; then
@@ -302,7 +302,7 @@ jobs:
       - name: Log in to the registry
         env:
           REGISTRY_TOKEN: ${{ github.token }}
-        run: echo "$REGISTRY_TOKEN" | docker login "${IMAGE%%/*}" --username "$GITHUB_ACTOR" --password-stdin
+        run: echo "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
       # VERSION is the tag that users pull. It appears only after the image it
       # names has been signed; a failed signing step leaves it unset.
       - name: Join both platforms
@@ -329,7 +329,7 @@ jobs:
             exit 1
           fi
           echo "Published \`$IMAGE:$VERSION@$DIGEST\`" >> "$GITHUB_STEP_SUMMARY"
-          docker logout "${IMAGE%%/*}"
+          docker logout ghcr.io
           if ! docker buildx imagetools inspect "$IMAGE:$VERSION" > /dev/null 2>&1; then
             echo "::warning::$IMAGE is not public yet. Change the package's visibility on GitHub; see docs/releasing.md."
           fi
