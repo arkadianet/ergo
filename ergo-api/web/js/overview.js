@@ -669,8 +669,9 @@ export async function onSlow() {
   const rent = { tip: tip?.best_full_block, reorgs: state.status?.reorgs_total, indexer: indexerHealth, identity: state.identity, reachable: state.reachable };
   const forecast = rentSource.get();
   // Reading the rent window costs about a megabyte, so it happens only while the
-  // panel is on screen. The source itself limits how often.
-  if (rentAccess(rent) || rentInView()) {
+  // panel is on screen, and only once the count of reorgs that the totals are
+  // kept by is known. The source itself limits how often.
+  if (rentAccess(rent) || (state.status && rentInView())) {
     rentSource.refresh(rent).then((next) => { if (next !== forecast) renderBody(); });
   }
   // Charts view: refresh the server-history series when the tip advanced.

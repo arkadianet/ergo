@@ -2,13 +2,13 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Element, loadPage } from './page-harness.mjs';
 
-function page({ asked = [], rent = [], ...globals } = {}) {
+function page({ asked = [], rent = [], rentBlocked = 'blocked', ...globals } = {}) {
   const note = (name, value) => async () => { asked.push(name); return value; };
   return loadPage('overview.js', {
     createRentSource: () => ({ get: () => null, refresh: async (context) => { rent.push(context); return null; } }),
     createEventFeed: () => note('events', { latestSeq: 0, events: [] }),
     createChannelSub: () => ({ start() {}, stop() {} }),
-    rentAccess: () => 'blocked',
+    rentAccess: () => rentBlocked,
     api: {
       identity: note('identity', { mining: false }),
       tip: note('tip', { best_full_block: { height: 10, header_id: 'aa' } }),
@@ -44,6 +44,17 @@ test('settings of the node are read again after a restart, and only then', async
     return asked.filter((one) => one === 'identity').length;
   };
   assert.deepEqual([await slow(1000), await slow(1000), await slow(2000), await slow(2000)], [1, 1, 2, 2]);
+});
+
+test('rent totals are not read before the count of reorgs they are kept by', async () => {
+  const rent = [];
+  const run = page({ rent, rentBlocked: null });
+  run('rentInView = () => true');
+  await run('onSlow()');
+  assert.equal(rent.length, 0);
+  run('onFast({ status: { best_full_block_height: 10, reorgs_total: 3 }, info: {} })');
+  await run('onSlow()');
+  assert.deepEqual(rent.map((context) => context.reorgs), [3]);
 });
 
 test('the focus holds the page still, but not a request for a key that was accepted', () => {
