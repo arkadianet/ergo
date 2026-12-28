@@ -23,7 +23,7 @@ The REST API gets connection deadlines, a request budget on its Scala-compatible
 Upgrade notes:
 
 - A config that started 0.17.0 starts this version. Look for `unknown key in the config file` in the log: such a key never had an effect.
-- Clients on another host, on the host of the Docker Compose setup, or behind one NAT address share 200 request tokens per second (burst 1000) on the Scala-compatible routes and 128 connections. For more requests, let a client send an `api_key` or raise `compat_refill_per_sec` and `compat_burst` in `[api.limits]`. For more connections, raise `max_connections_per_ip` in `[api.http]`, and `max_connections` (512) with it when it would be the smaller one; an `api_key` does not lift these caps. Loopback clients and a reverse proxy on the same host have no request budget there.
+- Clients on another host, on the host of the Docker Compose setup, or behind one NAT address share 200 request tokens per second (burst 1000) on the Scala-compatible routes and 128 connections. For more requests, let a client send an `api_key` or raise `compat_refill_per_sec` and `compat_burst` in `[api.limits]`. For more connections, raise `max_connections_per_ip` in `[api.http]`, and `max_connections` (512) with it when it would be the smaller one; an `api_key` does not lift these caps. Loopback clients, a reverse proxy on the same host included, have no request budget there, unless both `local_reverse_proxy` and `local_reverse_proxy_compat_budget` are set in `[api]`.
 - An API client that keeps a connection idle for more than 75 seconds has to reconnect, or `[api.http] idle_timeout_secs` has to be raised.
 
 ### Added
