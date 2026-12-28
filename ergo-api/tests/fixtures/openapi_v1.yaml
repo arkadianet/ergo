@@ -1163,8 +1163,9 @@ paths:
       tags:
       - chain
       summary: |-
-        `GET /api/v1/chain/blocks/at-height/{height}` — header ids at a height
-        (canonical chain only; single-page collection).
+        `GET /api/v1/chain/blocks/at-height/{height}` — every header id known at a
+        height, replaced forks included; the first is on the best header chain
+        (single-page collection).
       operationId: blocks_at_height
       parameters:
       - name: height
@@ -1478,8 +1479,9 @@ paths:
       tags:
       - chain
       summary: |-
-        `GET /api/v1/chain/headers/at-height/{height}` — full header objects at a
-        height (single-page collection).
+        `GET /api/v1/chain/headers/at-height/{height}` — every header known at a
+        height, replaced forks included; the first is on the best header chain
+        (single-page collection).
       operationId: headers_at_height
       parameters:
       - name: height
