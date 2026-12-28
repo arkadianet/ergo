@@ -46,7 +46,6 @@ Block port 9099 in the firewall even though it listens only on loopback. Port
 | Heavy Scala-compatible requests per client: header ranges, `/blockchain/*`, `/nipopow/*`, `/script/*` | 1 per second, bursts of 10 |
 | `/api/v1` blocks, transactions, boxes, tokens, addresses, prices, statistics and mempool lists, per client | 1 per second, bursts of 5 |
 | `/api/v1` script runs and transaction building, per client | 1 per second, bursts of 2 |
-| `/api/v1/batch` per client | 10 per minute |
 | Parallel requests per client | 20 |
 | Parallel requests in total | 400 |
 | WebSockets per client, and in total | 2, and 12 |
@@ -67,16 +66,19 @@ The example answers `403` to:
   The test compares this with the node's own list. It also removes the
   `api_key` header, so no privileged route works through the public name;
 - `/metrics`, `/api/v1/host`, `/api/v1/diagnostics` and all of
-  `/api/v1/mining`, which describe your machine and your mining.
+  `/api/v1/mining`, which describe your machine and your mining;
+- `/api/v1/batch`, which reads other routes in one request, `/api/v1/diagnostics`
+  included, and can use up the shared budget described below.
 
 Use SSH or a VPN for operator access. These stay public:
 
 - chain, mempool, index and transaction routes, including sending a transaction;
-- node status, version, tip and votes;
+- node status, identity, version, tip and votes. The status shows memory use, disk
+  space and database sizes, and the identity shows whether the node mines;
 - the addresses of your peers, in `/peers/all`, `/peers/connected`,
   `/api/v1/peers` and `/api/v1/network/*`;
 - script tools under `/api/v1/script`, unless you set `require_api_key` for them;
-- the dashboard at `/`, without its host and mining figures.
+- the dashboard at `/`, without the figures that come from refused routes.
 
 To hide one of them, add a `location` that returns `403`.
 
@@ -87,10 +89,10 @@ To hide one of them, add a `location` that returns `403`.
   second, bursts of 40. A block list costs as much as 4 ordinary requests and a
   script run as much as 10. The example's limits are set so that one client
   repeating heavy requests leaves room for others. One client that uses every
-  limit at once, a large batch, or two busy clients can still use up the budget;
-  everyone then gets `429` from the node for a moment. For more clients, raise
-  `refill_per_sec` and `burst` under
-  [`[api.limits]`](operator-controls.md), as far as your machine allows.
+  limit at once, or two busy clients, can still use up the budget; everyone then
+  gets `429` from the node for a moment. For more clients, raise `refill_per_sec`
+  and `burst` under [`[api.limits]`](operator-controls.md), as far as your
+  machine allows.
 - **No shared budget for the Scala-compatible routes.** Behind a local proxy the
   node does not limit them by itself, so the example's limits are the only ones.
   `local_reverse_proxy_compat_budget = true` under `[api]` adds one budget for all

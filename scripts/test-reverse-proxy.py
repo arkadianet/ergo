@@ -124,7 +124,7 @@ def check_example():
                  "/peers/connect", "/api/v1/wallet/addresses", "/api/v1/webhooks", "/api/v1/node/config",
                  "/api/v1/node/shutdown", "//metrics", "/x/../metrics", "/%6detrics"):
         check(f"{path} is refused", request(path, "127.0.0.3")[0], 403)
-    for path in ("/api/v1/host", "/api/v1/node/host", "/api/v1/diagnostics", "/api/v1/diagnostics/reorgs"):
+    for path in ("/api/v1/host", "/api/v1/node/host", "/api/v1/diagnostics", "/api/v1/diagnostics/reorgs", "/api/v1/batch"):
         check(f"{path} is refused", request(path, "127.0.0.3")[0], 403)
     routes = privileged_routes()
     check("the scope table was read", len(routes) > 100, True)
@@ -141,7 +141,7 @@ def check_example():
     result = statuses("/blocks/lastHeaders/10", "127.0.0.5", 20)
     check("a heavy burst is limited", (result[0], 429 in result), (200, True))
     for index, path in enumerate(("/api/v1/prices", "/api/v1/transactions/simulate", "/api/v1/chain/blocks",
-                                  "/api/v1/mempool/transactions", "/api/v1/batch")):
+                                  "/api/v1/mempool/transactions")):
         check(f"{path} is a heavy request", 429 in statuses(path, f"127.0.2.{index}", 10), True)
     check("the same client can still make light reads", request("/info", "127.0.0.5")[0], 200)
     check("another client is not limited", request("/blocks/lastHeaders/10", "127.0.0.6")[0], 200)
