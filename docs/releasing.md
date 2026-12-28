@@ -51,7 +51,8 @@ for checking only the platform files you downloaded.
 
 The publishing job uses the validated source commit and rejects a tag that
 has moved or disappeared from origin, including a final check immediately before
-publication. Do not retarget published release tags. Existing release downloads
+publication. Files are uploaded to a draft, which is published when it is
+complete; this also works with GitHub's immutable releases. Do not retarget published release tags. Existing release downloads
 are left intact; updaters using bare names must switch to the combined archive.
 Reruns compare existing asset names, sizes and downloaded hashes before upload;
 identical files are retained, missing files may be uploaded, and conflicting or
@@ -65,19 +66,27 @@ file and the `.deb` on both Linux architectures.
 ## Provenance
 
 The publishing job attests every asset with GitHub's build provenance before it
-creates the release. Only the publishing and image jobs can request the signing
-identity, and none of them runs a build script. Release builds use no shared
-cache. Users check a file as shown in the [binary quickstart](release-quickstart.md).
+creates the release, so nothing is published when signing fails. This needs no
+secret and no setting. Only the publishing job and the last image job can request
+the signing identity, and neither runs a build script or a third-party action.
+Release builds use no shared cache. Users check a file as shown in the [binary quickstart](release-quickstart.md).
 
 ## Container image
 
 Image jobs run after the GitHub release exists, and only when the repository
-variable `RELEASE_IMAGE` holds an image name such as `ghcr.io/OWNER/NAME`.
-They package the released Linux binaries with `deploy/Dockerfile.release`, push one tag
-for each architecture, join them under the version, and attest the result.
+variable `RELEASE_IMAGE` holds an image name in lower case, such as
+`ghcr.io/arkadianet/ergo-node`. Without it they are skipped and the release is
+complete. They package the released Linux binaries with `deploy/Dockerfile.release`
+and push `VERSION-amd64` and `VERSION-arm64`, join both as `VERSION-index`, attest
+that image, and only then give it the tag `VERSION`. If a step fails, re-run the
+failed jobs; the release itself is not affected. An existing `VERSION` tag is never
+replaced, and there is no `latest` tag.
+
 The jobs log in with the workflow's own token, which works for `ghcr.io`; another
-registry needs its own login step. An existing version tag is never replaced,
-and there is no `latest` tag. Users verify an image with:
+registry needs its own login step. After the first image, open the package's page
+on GitHub and check under **Package settings** that it is public and connected to
+this repository. The last job warns when the image cannot be read without an
+account. Users verify an image with:
 
 ```sh
 gh attestation verify oci://IMAGE@sha256:DIGEST --repo arkadianet/ergo
