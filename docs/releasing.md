@@ -110,6 +110,7 @@ Archives, packages and provenance need no setting. These are optional:
 
 `scripts/santa.sh` grades a commit against the SANTA vectors, and CI runs it on
 every pull request. The suite and its runner are pinned by commit in that script.
+The runner grades six of the suite's seven tiers; it has no transaction tier yet.
 To move a pin, change it, run the script, and commit the change alone.
 
 ## Cutting a release
