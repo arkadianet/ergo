@@ -6,6 +6,8 @@ use ergo_indexer_types::{
     TemplateHash, TokenId,
 };
 
+use std::time::{Duration, Instant};
+
 use super::types::token_decimals_from_r6;
 
 /// Pools of one token compared for one price.
@@ -18,6 +20,9 @@ const CANDIDATE_LIMIT: u32 = 100_000;
 /// Index entries examined per page; each page walks the template's history
 /// from its start.
 const MAX_SCAN_ROWS: u32 = 10_000_000;
+/// After this long no further page is read for one price and no second attempt
+/// is made.
+const MAX_READ_TIME: Duration = Duration::from_secs(10);
 
 pub(crate) trait PricingIndex: Send + Sync {
     fn indexed_height(&self) -> u64;
@@ -87,6 +92,7 @@ impl From<IndexerReadError> for DiscoveryError {
 pub struct IndexerPoolDiscovery<'a, I: ?Sized> {
     index: &'a I,
     template_hash: TemplateHash,
+    max_read_time: Duration,
 }
 
 impl<'a, I: ?Sized> IndexerPoolDiscovery<'a, I> {
@@ -99,20 +105,26 @@ impl<'a, I: ?Sized> IndexerPoolDiscovery<'a, I> {
         Self {
             index,
             template_hash,
+            max_read_time: MAX_READ_TIME,
         }
+    }
+
+    fn out_of_time(&self, started: Instant) -> bool {
+        started.elapsed() >= self.max_read_time
     }
 }
 
 fn discover_once<I: PricingIndex + ?Sized>(
     discovery: &IndexerPoolDiscovery<'_, I>,
     token_id: &TokenId,
+    started: Instant,
 ) -> Result<(Vec<SpectrumN2TPool>, Option<u32>), DiscoveryError> {
     // Pages are large because the index finds each one by walking the
     // template's history from its start.
     let mut pools = Vec::new();
     let mut last_seen: Option<BoxId> = None;
     for offset in (0..).step_by(CANDIDATE_PAGE as usize) {
-        if offset >= CANDIDATE_LIMIT {
+        if offset >= CANDIDATE_LIMIT || (offset > 0 && discovery.out_of_time(started)) {
             return Err(DiscoveryError::LimitExceeded);
         }
         // Every page is a read of its own. A box spent in between moves the
@@ -181,10 +193,15 @@ fn read_token_decimals<I: PricingIndex + ?Sized>(
 
 impl<I: PricingIndex + ?Sized> PoolDiscovery for IndexerPoolDiscovery<'_, I> {
     fn discover(&self, token_id: &TokenId) -> Result<DiscoverySnapshot, DiscoveryError> {
+        let started = Instant::now();
         for attempt in 0..2 {
             let before = self.index.indexed_height();
-            let (pools, token_decimals) = match discover_once(self, token_id) {
-                Err(DiscoveryError::UnstableIndex) if attempt == 0 => continue,
+            let (pools, token_decimals) = match discover_once(self, token_id, started) {
+                Err(DiscoveryError::UnstableIndex)
+                    if attempt == 0 && !self.out_of_time(started) =>
+                {
+                    continue
+                }
                 result => result?,
             };
             let after = self.index.indexed_height();
@@ -195,7 +212,7 @@ impl<I: PricingIndex + ?Sized> PoolDiscovery for IndexerPoolDiscovery<'_, I> {
                     token_decimals,
                 });
             }
-            if attempt == 1 {
+            if attempt == 1 || self.out_of_time(started) {
                 return Err(DiscoveryError::UnstableIndex);
             }
         }
@@ -469,6 +486,15 @@ mod tests {
         }
     }
 
+    /// Discovery without the time limit, for tests that read many pages on a
+    /// machine of unknown speed.
+    fn untimed(index: &StubIndex) -> IndexerPoolDiscovery<'_, StubIndex> {
+        IndexerPoolDiscovery {
+            max_read_time: Duration::MAX,
+            ..IndexerPoolDiscovery::new(index)
+        }
+    }
+
     /// The first `count` page reads of one discovery.
     fn expected_page_reads(count: u32) -> Vec<(u32, u32, SortDir)> {
         (0..count)
@@ -577,7 +603,7 @@ mod tests {
             let index = StubIndex::new([700_000, 700_000])
                 .with_repeated(other, copies)
                 .with_candidates(vec![pool_box(3, 1)]);
-            let snapshot = IndexerPoolDiscovery::new(&index)
+            let snapshot = untimed(&index)
                 .discover(&TokenId::from_bytes([3; 32]))
                 .unwrap();
             assert_eq!(snapshot.pools.len(), 1, "after {copies} other boxes");
@@ -595,6 +621,37 @@ mod tests {
             .discover(&TokenId::from_bytes([3; 32]))
             .unwrap();
         assert_eq!(snapshot.pools.len(), 1);
+    }
+
+    #[test]
+    fn no_further_page_is_read_after_the_time_limit() {
+        let token = TokenId::from_bytes([3; 32]);
+        let long = StubIndex::new([700_000])
+            .with_repeated(invalid_pool_box(), CANDIDATE_PAGE as usize)
+            .with_candidates(vec![pool_box(3, 1)]);
+        let mut discovery = IndexerPoolDiscovery::new(&long);
+        discovery.max_read_time = Duration::ZERO;
+        assert_eq!(
+            discovery.discover(&token),
+            Err(DiscoveryError::LimitExceeded)
+        );
+        assert_eq!(page_reads(&long), expected_page_reads(1));
+
+        // No second attempt either when the index moved on during the first.
+        let moved = StubIndex::new([700_000, 700_001]).with_candidates(vec![pool_box(3, 1)]);
+        let mut discovery = IndexerPoolDiscovery::new(&moved);
+        discovery.max_read_time = Duration::ZERO;
+        assert_eq!(
+            discovery.discover(&token),
+            Err(DiscoveryError::UnstableIndex)
+        );
+        assert_eq!(page_reads(&moved), expected_page_reads(1));
+
+        // One page is always read.
+        let short = StubIndex::new([700_000]).with_candidates(vec![pool_box(3, 1)]);
+        let mut discovery = IndexerPoolDiscovery::new(&short);
+        discovery.max_read_time = Duration::ZERO;
+        assert_eq!(discovery.discover(&token).unwrap().pools.len(), 1);
     }
 
     #[test]
@@ -766,7 +823,7 @@ mod tests {
             (invalid_pool_box(), CANDIDATE_LIMIT as usize + 1, 20),
         ] {
             let index = StubIndex::new([700_000]).with_repeated(candidate, copies);
-            let result = IndexerPoolDiscovery::new(&index).discover(&token_id);
+            let result = untimed(&index).discover(&token_id);
             assert_eq!(result, Err(DiscoveryError::LimitExceeded));
             assert_eq!(page_reads(&index), expected_page_reads(pages));
         }
