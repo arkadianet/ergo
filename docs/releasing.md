@@ -82,9 +82,23 @@ variable `RELEASE_IMAGE` holds an image name in lower case, such as
 `ghcr.io/arkadianet/ergo-node`. Without it they are skipped and the release is
 complete. They package the released Linux binaries with `deploy/Dockerfile.release`
 and push `VERSION-amd64` and `VERSION-arm64`, join both as `VERSION-index`, attest
-that image, and only then give it the tag `VERSION`. If a step fails, re-run the
-failed jobs; the release itself is not affected. An existing `VERSION` tag is never
-replaced, and there is no `latest` tag.
+that image, and only then give it the tag `VERSION`. There is no `latest` tag.
+
+If a step fails, re-run the failed jobs; the release itself is not affected. Each
+image job can be repeated, on its own or with the others:
+
+- The last job takes the two images by the digests that the image jobs of this run
+  recorded, not by their tags.
+- `VERSION` is not there yet: the job signs the joined image and publishes it.
+- `VERSION` already names the joined image: the job ends well and changes nothing.
+  Image jobs that run again check that the published image holds the programs of
+  this release and keep it, because a new build always has another digest.
+- `VERSION` names another image, holds other programs, or the registry gives no
+  clear answer: the job stops, and `VERSION` stays as it is.
+- The release tag no longer names the released commit: the job stops before it signs.
+
+The registry itself does not protect a tag. Whoever may write to the package can
+still change `VERSION` by hand, so users who need certainty pin the digest.
 
 The jobs log in to `ghcr.io` with the workflow's own token; another registry
 needs its own login step. After the first image, open the package's page
