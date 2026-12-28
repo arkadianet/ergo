@@ -50,9 +50,11 @@ must match the checksum rows. See the [binary quickstart](release-quickstart.md)
 for checking only the platform files you downloaded.
 
 The publishing job uses the validated source commit and rejects a tag that
-has moved or disappeared from origin, including a final check immediately before
-publication. Files are uploaded to a draft, which is published when it is
-complete; this also works with GitHub's immutable releases. Do not retarget published release tags. Existing release downloads
+has moved or disappeared from origin. Files are uploaded to a draft, which is
+published when it is complete; this also works with GitHub's immutable releases.
+The last look at the tag comes after signing and uploading, right before the draft
+becomes public. If the job stops there, the draft stays and nobody else sees it:
+delete it by hand. Existing release downloads
 are left intact; updaters using bare names must switch to the combined archive.
 Reruns compare existing asset names, sizes and downloaded hashes before upload;
 identical files are retained, missing files may be uploaded, and conflicting or
@@ -60,7 +62,8 @@ unexpected assets require a new tag or a maintainer recovery procedure.
 
 `scripts/debian_package.py` writes each `.deb` from a validated archive and
 compiles nothing; the files in `scripts/debian/` go into the package. It refuses
-programs that need a newer glibc than Ubuntu 22.04 has. Before
+programs that need a glibc newer than 2.34, the version that the
+[deployment guide](deployment.md#debian-and-ubuntu-package) promises. Before
 publication, `scripts/smoke-packages.sh` starts the container image, the Compose
 file and the `.deb` on both Linux architectures.
 
@@ -81,9 +84,23 @@ variable `RELEASE_IMAGE` holds an image name in lower case, such as
 `ghcr.io/arkadianet/ergo-node`. Without it they are skipped and the release is
 complete. They package the released Linux binaries with `deploy/Dockerfile.release`
 and push `VERSION-amd64` and `VERSION-arm64`, join both as `VERSION-index`, attest
-that image, and only then give it the tag `VERSION`. If a step fails, re-run the
-failed jobs; the release itself is not affected. An existing `VERSION` tag is never
-replaced, and there is no `latest` tag.
+that image, and only then give it the tag `VERSION`. There is no `latest` tag.
+
+If a step fails, re-run the failed jobs; the release itself is not affected. Each
+image job can be repeated, on its own or with the others:
+
+- The last job takes the two images by the digests that the image jobs of this run
+  recorded, not by their tags.
+- `VERSION` is not there yet: the job signs the joined image and publishes it.
+- `VERSION` already names the joined image: the job ends well and changes nothing.
+  Image jobs that run again check that the published image holds the programs of
+  this release and keep it, because a new build always has another digest.
+- `VERSION` names another image, holds other programs, or the registry gives no
+  clear answer: the job stops, and `VERSION` stays as it is.
+- The release tag no longer names the released commit: the job stops before it signs.
+
+The registry itself does not protect a tag. Whoever may write to the package can
+still change `VERSION` by hand, so users who need certainty pin the digest.
 
 The jobs log in to `ghcr.io` with the workflow's own token; another registry
 needs its own login step. After the first image, open the package's page
@@ -98,12 +115,24 @@ gh attestation verify oci://IMAGE@sha256:DIGEST --repo arkadianet/ergo \
 
 ## Repository settings
 
-Archives, packages and provenance need no setting. These are optional:
+Archives, packages and provenance need no setting.
+
+`arkadianet/ergo` has an active tag ruleset for `v*` (**Settings → Rules →
+Rulesets**, "Release Tags") that blocks updates, deletions and force pushes, with
+no exceptions. While it is active:
+
+- Nobody, administrators included, can move or delete a release tag. A release
+  and its provenance therefore keep naming the same commit.
+- A wrong tag cannot be corrected. Raise the version and push a new tag.
+- It does not limit who creates a tag. Everyone with write access can push a new
+  `v*` tag, which starts a release.
+
+The workflow's own checks of the tag stay, because an administrator can turn the
+ruleset off and forks do not have it. These settings are optional:
 
 | Setting on GitHub | Effect |
 |---|---|
 | **Settings → Secrets and variables → Actions → Variables**: `RELEASE_IMAGE` | Publishes the container image. |
-| **Settings → Rules → Rulesets**: a tag ruleset for `v*` with **Restrict updates** and **Restrict deletions** | Nobody can move or delete a release tag. |
 | **Settings → General → Releases**: **Enable release immutability** | The files of later releases cannot be changed. A release with a missing file then needs a new tag. |
 
 ## Conformance

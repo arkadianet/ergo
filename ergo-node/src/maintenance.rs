@@ -650,7 +650,9 @@ fn discover_external_wallet(
                         "wallet.redb is not encrypted yet; run without --wallet-key-stdin",
                     ))
                 }
-                Err(EncryptedDbError::Lock(error)) => return Err(locked(&error)),
+                Err(error @ (EncryptedDbError::InUse | EncryptedDbError::Lock(_))) => {
+                    return Err(locked(&error))
+                }
                 Err(error) => return Err(fail(error.to_string())),
             };
             redb::Builder::new()
@@ -1501,6 +1503,10 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+        let error = discover_external_wallet(data.path(), wallet.path(), Some(&key), false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("stop the wallet daemon"), "{error}");
         assert_eq!(
             DataKey::from_hex(&format!(" {}\n", hex::encode(key.expose())))
                 .unwrap()

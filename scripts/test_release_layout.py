@@ -406,10 +406,14 @@ class ReleaseLayout(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, "could not inspect"):
                         release.verify_published_assets(self.output, self.tag, "owner/repo")
 
-    def published(self, existing, *, notes=None, tag=None):
-        """Run `publish` against a release in the given state; return the gh commands that change it."""
+    def published(self, existing, *, notes=None, tag=None, calls=None, moved_after=None):
+        """Run `publish` against a release in the given state; return the commands in order.
+
+        A `tag?` entry is a look at the tag on GitHub, which fails once the
+        command named by `moved_after` has run.
+        """
         self.aggregate()
-        calls = []
+        calls = [] if calls is None else calls
         def run(command, **kwargs):
             if command[:3] == ["gh", "release", "view"]:
                 if existing is None:
@@ -417,9 +421,15 @@ class ReleaseLayout(unittest.TestCase):
                 return subprocess.CompletedProcess(command, 0, stdout=json.dumps(existing))
             calls.append(command[2:])
             return subprocess.CompletedProcess(command, 0)
+        def verify_remote(name, commit):
+            self.assertEqual((name, commit), (tag or self.tag, self.sha))
+            calls.append(["tag?"])
+            if moved_after in [call[0] for call in calls]:
+                raise ValueError("release tag moved")
         with mock.patch.object(release, "verify_published_assets") as verify, \
+             mock.patch.object(release, "verify_remote", side_effect=verify_remote), \
              mock.patch.object(release.subprocess, "run", side_effect=run):
-            release.publish(self.output, tag or self.tag, "owner/repo", notes)
+            release.publish(self.output, tag or self.tag, self.sha, "owner/repo", notes)
         verify.assert_called_once()
         return calls
 
@@ -427,22 +437,34 @@ class ReleaseLayout(unittest.TestCase):
         files = sorted(self.output / name for name in ("SHA256SUMS", "release.json"))
         for tag, notes, flags in ((self.tag, None, ["--notes", ""]), ("v1.2.3-rc.1", "n.md", ["--prerelease", "--notes-file", "n.md"])):
             with self.subTest(tag=tag):
-                (command,) = self.published(None, notes=notes, tag=tag)
+                command, look, publish = self.published(None, notes=notes, tag=tag)
                 shutil.rmtree(self.output)
-                self.assertEqual(command[:7], ["create", tag, "--repo", "owner/repo", "--verify-tag", "--title", tag])
-                self.assertEqual(command[7:-10], flags)
+                self.assertEqual(command[:8], ["create", tag, "--repo", "owner/repo", "--draft", "--verify-tag", "--title", tag])
+                self.assertEqual(command[8:-10], flags)
                 self.assertLessEqual({str(file) for file in files}, set(command[-10:]))
+                self.assertEqual((look, publish), (["tag?"], ["edit", tag, "--repo", "owner/repo", "--draft=false"]))
 
     def test_rerun_uploads_only_what_a_published_release_lacks(self):
         assets = [{"name": release.archive_name(target)} for target in release.TARGETS]
-        (upload,) = self.published({"assets": assets, "isDraft": False})
-        self.assertEqual((upload[0], len(upload)), ("upload", 4 + 4))
+        look, upload = self.published({"assets": assets, "isDraft": False})
+        self.assertEqual((look, upload[0], len(upload)), (["tag?"], "upload", 4 + 4))
         self.assertNotIn("--clobber", upload)
+
+    def test_nothing_becomes_public_once_the_tag_moved(self):
+        for existing, moved_after, done in ((None, "create", ["create", "tag?"]),
+                                            ({"assets": [], "isDraft": True}, "upload", ["upload", "tag?"]),
+                                            ({"assets": [], "isDraft": False}, "tag?", ["tag?"])):
+            with self.subTest(existing=existing):
+                calls = []
+                with self.assertRaisesRegex(ValueError, "moved"):
+                    self.published(existing, calls=calls, moved_after=moved_after)
+                shutil.rmtree(self.output)
+                self.assertEqual([call[0] for call in calls], done)
 
     def test_leftover_draft_is_replaced_completely_and_published(self):
         assets = [{"name": "release.json"}]
-        upload, publish = self.published({"assets": assets, "isDraft": True})
-        self.assertEqual((upload[4], len(upload)), ("--clobber", 5 + 10))
+        upload, look, publish = self.published({"assets": assets, "isDraft": True})
+        self.assertEqual((upload[4], len(upload), look), ("--clobber", 5 + 10, ["tag?"]))
         self.assertEqual(publish[-1], "--draft=false")
         shutil.rmtree(self.output)
         with self.assertRaisesRegex(ValueError, "unexpected files in the draft"):

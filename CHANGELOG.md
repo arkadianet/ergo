@@ -63,6 +63,7 @@ Upgrade notes:
 
 ### Fixed
 
+- **The extra index reports `syncing` while it still holds a replaced branch.** After a reorg to a branch with more work but fewer blocks, it reported `caughtUp` until the new branch reached the old height. In that time, a transaction of a replaced block was shown as `confirmed`, and its boxes counted in address balances.
 - **The systemd unit for `ergo-walletd` starts on systemd versions that show credential files with mode 0440**, such as the one in Ubuntu 24.04. The daemon refused its own key files there with "must not be accessible by group or other users". Files outside systemd's credential directory still have to be private to their owner.
 - **`docker build` from a source checkout works again.** It failed because `ergo-wallet` was built without the feature it needs.
 - **A node started from a NiPoPoW proof syncs past the first 128-block difficulty boundary above it.** The difficulty calculation needs headers from up to 1,024 blocks back. The node looked for them only through parent links, which end where the proof skips a height, and headers stopped there. It now keeps the proof's own chain and reads the older headers from it. A header missing from both is requested from peers.
@@ -81,6 +82,7 @@ Upgrade notes:
 - **`/api/v1/protocols/sigmausd/state` finds the bank.** The decoder looked for a bank NFT id that does not exist.
 - **A panic in an API handler answers `500` and is logged.** The connection used to close without an answer.
 - **The Scala-compatible routes accept one trailing slash**, and the `/blockchain` routes that take an address or ErgoTree in the body accept bare text as well as a JSON string, whatever the content type.
+- **A second process that opens a wallet database in use is refused before it reads the file.** `ergo-node wallet-scan-utxo` or `ergo-walletd` started beside a running daemon could cut off the end of an encrypted `wallet.redb` that was growing at that moment, and the message called the database corrupt. It now says that the database is open in another process.
 - **`ergo-walletd init` defaults `--node-url` to `http://127.0.0.1:9099`**, the address `ergo-node` listens on by default. It was port 9053. Existing daemon configs are not affected.
 - **`ergo-node` and `ergo-walletd` no longer write color codes into redirected output or the journal**, and they honor `NO_COLOR`.
 - **A peer that advertises an `https` REST URL is logged at debug** instead of raising a warning. Malformed URLs still warn once.

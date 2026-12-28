@@ -99,7 +99,7 @@ pub trait IndexerChainSource: Send + Sync {
 /// driver maps each variant to a sleep / retry / halt decision.
 #[derive(Debug)]
 pub enum IndexerPoll {
-    /// Caught up. Status was set to `CaughtUp`.
+    /// Nothing to do. Status is `CaughtUp`, or `Syncing` while the index is above both chains.
     Idle,
     /// Committed forward progress through this height.
     Applied(u64),
@@ -331,6 +331,9 @@ impl<C: IndexerChainSource> IndexerTask<C> {
             Err(e) => return IndexerPoll::Halted(e),
         }
 
+        // Neither chain has a block at the indexed height: a new branch with
+        // fewer blocks is not there yet, or the headers are read afresh.
+        let mut above_both_chains = false;
         if let Some(prev_id) = meta.indexed_header_id {
             let our_h = match u32::try_from(meta.indexed_height) {
                 Ok(h) => h,
@@ -349,7 +352,9 @@ impl<C: IndexerChainSource> IndexerTask<C> {
                 // best-header chain selects another block here, and otherwise
                 // wait for State to re-apply ours.
                 None => {
-                    chain_read!(self.chain.best_header_id_at(our_h)).is_some_and(|id| id != prev_id)
+                    let selected = chain_read!(self.chain.best_header_id_at(our_h));
+                    above_both_chains = selected.is_none();
+                    selected.is_some_and(|id| id != prev_id)
                 }
             };
             if diverged {
@@ -396,7 +401,12 @@ impl<C: IndexerChainSource> IndexerTask<C> {
 
         let next_height = meta.indexed_height + 1;
         if next_height > tip.height as u64 {
-            self.handle.set_status(IndexerStatus::CaughtUp);
+            // The index then still answers from the replaced branch.
+            self.handle.set_status(if above_both_chains {
+                IndexerStatus::Syncing
+            } else {
+                IndexerStatus::CaughtUp
+            });
             return IndexerPoll::Idle;
         }
 

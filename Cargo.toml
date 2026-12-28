@@ -121,7 +121,7 @@ thiserror   = "2"
 tokio       = "1"
 async-trait = "0.1.92"
 zeroize    = { version = "1", features = ["derive"] }
-rpassword  = "7"
+rpassword  = "8"
 # Safe Unix-only socket creation mask used by the wallet daemon.
 rustix     = "1.1"
 
@@ -174,7 +174,7 @@ tracing-appender   = "0.2"
 fs4 = { version = "1.1", default-features = false }
 sysinfo = { version = "0.32", default-features = false, features = ["system", "disk"] }
 # Optional local IP metadata and bounded background reverse DNS for peer details.
-maxminddb = "0.33"
+maxminddb = "0.34"
 dns-lookup = "4"
 
 # Test infrastructure

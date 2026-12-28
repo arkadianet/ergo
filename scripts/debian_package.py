@@ -25,9 +25,10 @@ UNITS = ("ergo-node.service", "ergo-walletd.service")
 TEMPLATE = "usr/share/ergo-node/node.toml"
 CONFFILE = "etc/needrestart/conf.d/ergo-node.conf"
 DOCS = f"usr/share/doc/{PACKAGE}"
-# Ubuntu 22.04, the oldest system that the documentation promises. The build
-# machines are newer, so nothing else notices when a program outgrows it.
-OLDEST_GLIBC = (2, 35)
+# The version that the documentation promises; Debian 12 and Ubuntu 22.04 have a
+# newer one. The build machines are newer still, so nothing else notices when a
+# program outgrows it.
+OLDEST_GLIBC = (2, 34)
 CONTROL = """\
 Package: {package}
 Version: {version}
@@ -59,13 +60,17 @@ def debian_version(version):
 
 def required_glibc(binaries):
     """The newest glibc symbol version that any executable names."""
-    versions = {tuple(map(int, match)) for data in binaries
-                for match in re.findall(rb"GLIBC_(\d+)\.(\d+)", data)}
+    data = b"\n".join(binaries)
+    versions = {tuple(map(int, match)) for match in re.findall(rb"GLIBC_(\d+)\.(\d+)", data)}
     if not versions:
         raise ValueError("executables name no glibc version")
-    if max(versions) > OLDEST_GLIBC:
-        raise ValueError(f"executables need glibc {max(versions)}, newer than the documented {OLDEST_GLIBC}")
-    return ".".join(map(str, max(versions)))
+    needed, oldest = (".".join(map(str, version)) for version in (max(versions), OLDEST_GLIBC))
+    # Markers such as GLIBC_ABI_DT_RELR carry no number; the first came with 2.36.
+    marker = re.search(rb"GLIBC_ABI_\w+", data)
+    if marker or max(versions) > OLDEST_GLIBC:
+        raise ValueError(f"executables need glibc {marker[0].decode() if marker else needed}, "
+                         f"newer than the documented {oldest}")
+    return needed
 
 
 def packaged_unit(text):

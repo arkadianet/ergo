@@ -707,11 +707,12 @@ def verify_published_assets(directory, tag, repository):
     print(f"verified {len(seen)} existing published assets match; missing assets may be uploaded")
 
 
-def publish(directory, tag, repository, notes=None):
+def publish(directory, tag, sha, repository, notes=None):
     """Create the release, or add missing files to one that verify-published accepted.
 
-    gh uploads to a draft and publishes it when every file is there, so a failed
-    upload leaves no partial release, and it works with immutable releases.
+    The files go to a draft. It becomes public when every file is there, so a
+    failed upload leaves no partial release, and it works with immutable releases.
+    Right before anything becomes public, the tag must still name the signed commit.
     """
     verify_published_assets(directory, tag, repository)
     files = transport_files(directory)
@@ -726,8 +727,10 @@ def publish(directory, tag, repository, notes=None):
         if "release not found" not in result.stderr:
             raise RuntimeError(f"could not inspect existing release: {result.stderr}")
         # Pre-1.0 releases are prereleases only when the tag has an -alpha, -beta or -rc suffix.
-        gh("create", "--verify-tag", "--title", tag, *(["--prerelease"] if "-" in tag else []),
+        gh("create", "--draft", "--verify-tag", "--title", tag, *(["--prerelease"] if "-" in tag else []),
            *(body or ["--notes", ""]), *(str(files[name]) for name in sorted(files)))
+        verify_remote(tag, sha)
+        gh("edit", "--draft=false")
         return
     existing = read_json(io.StringIO(result.stdout))
     present = {asset["name"] for asset in existing["assets"]}
@@ -738,10 +741,12 @@ def publish(directory, tag, repository, notes=None):
             raise ValueError(f"unexpected files in the draft release: {sorted(present - set(files))}")
         gh("upload", "--clobber", *(str(files[name]) for name in sorted(files)))
     elif set(files) - present:
+        verify_remote(tag, sha)
         gh("upload", *(str(files[name]) for name in sorted(set(files) - present)))
     if body:
         gh("edit", *body)
     if existing["isDraft"]:
+        verify_remote(tag, sha)
         gh("edit", "--draft=false")
 
 
@@ -774,6 +779,7 @@ def main():
         command_parser.add_argument("--tag", default=os.environ.get("RELEASE_TAG"), required="RELEASE_TAG" not in os.environ)
         command_parser.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY"), required="GITHUB_REPOSITORY" not in os.environ)
         if command == "publish":
+            command_parser.add_argument("--sha", default=os.environ.get("RELEASE_SHA"), required="RELEASE_SHA" not in os.environ)
             command_parser.add_argument("--notes", type=Path, help="release text for a release that has none")
     args = parser.parse_args()
     if args.command == "resolve":
@@ -796,7 +802,7 @@ def main():
     elif args.command == "verify-published":
         verify_published_assets(args.input, args.tag, args.repository)
     elif args.command == "publish":
-        publish(args.input, args.tag, args.repository, args.notes)
+        publish(args.input, args.tag, args.sha, args.repository, args.notes)
     else:
         verify_assets(args.input, args.tag, args.sha, test_target=args.test_target)
         print("public release assets verified")

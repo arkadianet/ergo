@@ -64,6 +64,7 @@ export function ownPkHex() {
 }
 export function forgetOwnPk() {
   ownPk = undefined;
+  ownPkInflight = null;
 }
 export function isOwnPk(pk) {
   return !!pk && !!ownPk && pk === ownPk;
@@ -71,11 +72,12 @@ export function isOwnPk(pk) {
 export async function fetchOwnPk(miningOn = false) {
   if (ownPk !== undefined || (!miningOn && !getApiKey())) return ownPkHex();
   if (!ownPkInflight) {
-    ownPkInflight = api.miningRewardPublicKey().then((r) => {
+    const read = api.miningRewardPublicKey().then((r) => {
+      if (ownPkInflight !== read) return; // the node restarted in the meantime
       ownPkInflight = null;
       if (r) ownPk = r.rewardPubkey || null;
-      return ownPk;
     });
+    ownPkInflight = read;
   }
   await ownPkInflight;
   return ownPkHex();

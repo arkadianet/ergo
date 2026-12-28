@@ -133,13 +133,10 @@ pub trait NodeChainQuery: Send + Sync {
 
     /// `/blocks/at/{height}` — header IDs at a given height.
     ///
-    /// Scala's `history.headerIdsAtHeight(h)` returns `Seq[ModifierId]`,
-    /// allowing more than one entry per height if forks were observed at
-    /// that height. Whether it includes long-discarded orphans is
-    /// unverified; in steady state on a synced node the array is
-    /// single-element. This implementation returns at most the canonical
-    /// chain header — fork tracking is not yet indexed. Returns an empty
-    /// vec if the height is past the tip or no chain has been written.
+    /// Like Scala's `history.headerIdsAtHeight(h)`: the header on the best
+    /// header chain comes first, then the headers of forks seen at that
+    /// height. After a reorg to a shorter branch, heights above the tip still
+    /// list the replaced headers. Empty when no header is known there.
     fn header_ids_at_height(&self, height: u32) -> Vec<String>;
 
     /// Fallible [`Self::header_ids_at_height`] for callers that must distinguish read failures from misses.
