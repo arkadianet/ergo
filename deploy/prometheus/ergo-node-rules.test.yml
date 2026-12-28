@@ -52,6 +52,20 @@ tests:
     promql_expr_test:
       - {expr: 'count(ALERTS) or vector(0)', eval_time: 40m, exp_samples: [{labels: '{}', value: 0}]}
       - {expr: 'count(ALERTS) or vector(0)', eval_time: 8h, exp_samples: [{labels: '{}', value: 0}]}
+  - name: Prometheus starts beside a running node, during a slow block
+    interval: 1m
+    input_series:
+      - {series: 'up{job="ergo-node", instance="old"}', values: '1x20'}
+      - {series: 'ergo_node_uptime_seconds{instance="old"}', values: '400000+60x90'}
+      - {series: 'ergo_node_peer_count{instance="old"}', values: '60x20'}
+      - {series: 'ergo_node_best_header_height{instance="old"}', values: '1000x20'}
+      - {series: 'ergo_node_best_full_block_height{instance="old"}', values: '900x20'}
+      - {series: 'ergo_node_sync_gap{instance="old"}', values: '100x20'}
+      - {series: 'ergo_disk_free_bytes{instance="old"}', values: '100e9-1e9x20 80e9x69'}
+      - {series: 'ergo_disk_total_bytes{instance="old"}', values: '1e12x90'}
+    promql_expr_test:
+      - {expr: 'count(ALERTS) or vector(0)', eval_time: 90m, exp_samples: [{labels: '{}', value: 0}]}
+      - {expr: 'count(ALERTS) or vector(0)', eval_time: 20m, exp_samples: [{labels: '{}', value: 0}]}
   - name: ErgoNodeDown
     interval: 1m
     input_series:
@@ -138,10 +152,10 @@ tests:
   - name: ErgoNodeDiskFilling
     interval: 1m
     input_series:
-      - {series: 'ergo_disk_free_bytes{instance="bad"}', values: '100e9-50e6x480'}
-      - {series: 'ergo_disk_total_bytes{instance="bad"}', values: '1e12x480'}
+      - {series: 'ergo_disk_free_bytes{instance="bad"}', values: '100e9-50e6x540'}
+      - {series: 'ergo_disk_total_bytes{instance="bad"}', values: '1e12x540'}
     promql_expr_test:
-      - {expr: 'count by (alertname) (ALERTS{alertstate="firing"})', eval_time: 7h, exp_samples: [{labels: '{alertname="ErgoNodeDiskFilling"}', value: 1}]}
+      - {expr: 'count by (alertname) (ALERTS{alertstate="firing"})', eval_time: 7h30m, exp_samples: [{labels: '{alertname="ErgoNodeDiskFilling"}', value: 1}]}
   - name: ErgoNodeShadowDiverged
     interval: 1m
     input_series:

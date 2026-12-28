@@ -23,6 +23,9 @@ Two files in `deploy/` build on these metrics:
 
 The thresholds suit a mainnet node that is already synced. During a first sync,
 `ErgoNodeDiskFilling` can fire if the disk is too small for the chain.
+`ErgoNodeNotApplyingBlocks`, `ErgoNodeNoNewHeaders` and `ErgoNodeDiskFilling`
+compare with earlier values, so they need 30 minutes, one hour and six hours of
+history before they can fire.
 
 `ErgoNodeNotApplyingBlocks` starts after the first full block. A first sync
 collects all headers before it applies a block, which can take hours. In that

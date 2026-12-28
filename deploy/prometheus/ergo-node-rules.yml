@@ -37,9 +37,10 @@ groups:
           description: A node with few peers can miss blocks. Check outbound connections on port 9030.
 
       # Blocks arrive about every two minutes, so an hour without a header is
-      # almost never chance.
+      # almost never chance. Comparing with the value an hour ago, instead of
+      # counting changes, keeps this quiet while Prometheus has less history.
       - alert: ErgoNodeNoNewHeaders
-        expr: changes(ergo_node_best_header_height[1h]) == 0 and ergo_node_uptime_seconds > 3600
+        expr: ergo_node_best_header_height <= ergo_node_best_header_height offset 1h and ergo_node_uptime_seconds > 3600
         for: 5m
         labels: {severity: critical}
         annotations:
@@ -49,7 +50,7 @@ groups:
       # Starts after the first full block. A first sync gets all headers before
       # it applies blocks, and a headers-only node never applies one.
       - alert: ErgoNodeNotApplyingBlocks
-        expr: ergo_node_sync_gap > 3 and changes(ergo_node_best_full_block_height[30m]) == 0 and ergo_node_best_full_block_height > 0 and ergo_node_uptime_seconds > 1800
+        expr: ergo_node_sync_gap > 3 and ergo_node_best_full_block_height > 0 and ergo_node_best_full_block_height <= ergo_node_best_full_block_height offset 30m and ergo_node_uptime_seconds > 1800
         for: 5m
         labels: {severity: critical}
         annotations:
@@ -110,9 +111,11 @@ groups:
           summary: "{{ $labels.instance }} has {{ $value | humanize1024 }}B of disk left"
           description: Free space now. Writes fail when the disk is full.
 
+      # A three-day forecast needs more than a few samples: wait for six hours of them.
       - alert: ErgoNodeDiskFilling
         expr: >-
           predict_linear(ergo_disk_free_bytes[6h], 3 * 86400) < 0
+          and ergo_disk_free_bytes offset 6h > 0
           and ergo_disk_free_bytes < 0.2 * ergo_disk_total_bytes
         for: 1h
         labels: {severity: warning}
