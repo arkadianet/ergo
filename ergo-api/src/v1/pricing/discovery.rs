@@ -20,7 +20,8 @@ const CANDIDATE_LIMIT: u32 = 100_000;
 /// Index entries examined per page; each page walks the template's history
 /// from its start.
 const MAX_SCAN_ROWS: u32 = 10_000_000;
-/// No further page is read for one price after this long, over both attempts.
+/// After this long no further page is read for one price and no second attempt
+/// is made.
 const MAX_READ_TIME: Duration = Duration::from_secs(10);
 
 pub(crate) trait PricingIndex: Send + Sync {
@@ -107,6 +108,10 @@ impl<'a, I: ?Sized> IndexerPoolDiscovery<'a, I> {
             max_read_time: MAX_READ_TIME,
         }
     }
+
+    fn out_of_time(&self, started: Instant) -> bool {
+        started.elapsed() >= self.max_read_time
+    }
 }
 
 fn discover_once<I: PricingIndex + ?Sized>(
@@ -119,8 +124,7 @@ fn discover_once<I: PricingIndex + ?Sized>(
     let mut pools = Vec::new();
     let mut last_seen: Option<BoxId> = None;
     for offset in (0..).step_by(CANDIDATE_PAGE as usize) {
-        if offset >= CANDIDATE_LIMIT || (offset > 0 && started.elapsed() >= discovery.max_read_time)
-        {
+        if offset >= CANDIDATE_LIMIT || (offset > 0 && discovery.out_of_time(started)) {
             return Err(DiscoveryError::LimitExceeded);
         }
         // Every page is a read of its own. A box spent in between moves the
@@ -193,7 +197,11 @@ impl<I: PricingIndex + ?Sized> PoolDiscovery for IndexerPoolDiscovery<'_, I> {
         for attempt in 0..2 {
             let before = self.index.indexed_height();
             let (pools, token_decimals) = match discover_once(self, token_id, started) {
-                Err(DiscoveryError::UnstableIndex) if attempt == 0 => continue,
+                Err(DiscoveryError::UnstableIndex)
+                    if attempt == 0 && !self.out_of_time(started) =>
+                {
+                    continue
+                }
                 result => result?,
             };
             let after = self.index.indexed_height();
@@ -204,7 +212,7 @@ impl<I: PricingIndex + ?Sized> PoolDiscovery for IndexerPoolDiscovery<'_, I> {
                     token_decimals,
                 });
             }
-            if attempt == 1 {
+            if attempt == 1 || self.out_of_time(started) {
                 return Err(DiscoveryError::UnstableIndex);
             }
         }
@@ -628,6 +636,16 @@ mod tests {
             Err(DiscoveryError::LimitExceeded)
         );
         assert_eq!(page_reads(&long), expected_page_reads(1));
+
+        // No second attempt either when the index moved on during the first.
+        let moved = StubIndex::new([700_000, 700_001]).with_candidates(vec![pool_box(3, 1)]);
+        let mut discovery = IndexerPoolDiscovery::new(&moved);
+        discovery.max_read_time = Duration::ZERO;
+        assert_eq!(
+            discovery.discover(&token),
+            Err(DiscoveryError::UnstableIndex)
+        );
+        assert_eq!(page_reads(&moved), expected_page_reads(1));
 
         // One page is always read.
         let short = StubIndex::new([700_000]).with_candidates(vec![pool_box(3, 1)]);
