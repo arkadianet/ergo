@@ -588,6 +588,7 @@ async fn wallet_shell_is_public_but_every_wallet_operation_is_private() {
         "/js/format.js",
         "/js/table.js",
         "/js/token-meta.js",
+        "/js/settings.js",
         "/js/wallet-builder.js",
         "/js/wallet-transaction.js",
         "/js/wallet-private.js",
@@ -614,6 +615,17 @@ async fn wallet_shell_is_public_but_every_wallet_operation_is_private() {
             .unwrap()
             .contains("frame-ancestors 'none'"));
         let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        if path.starts_with("/js/") {
+            // A script the daemon does not serve would leave the page blank.
+            let source = std::str::from_utf8(&bytes).unwrap();
+            for import in source.split("from './").skip(1) {
+                let name = import.split('\'').next().unwrap();
+                let uri = format!("/js/{name}");
+                let request = Request::builder().uri(&uri).body(Body::empty());
+                let imported = app.clone().oneshot(request.unwrap()).await.unwrap();
+                assert_eq!(imported.status(), StatusCode::OK, "{path} imports {uri}");
+            }
+        }
         if path == "/js/auth.js" {
             let source = std::str::from_utf8(&bytes).unwrap();
             assert!(source.contains("status === 401 && reason === 'unauthorized'"));
