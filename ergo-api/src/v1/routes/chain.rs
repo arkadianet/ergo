@@ -247,8 +247,8 @@ pub async fn block_transactions(State(state): State<V1State>, Path(id): Path<Str
 }
 
 /// `GET /api/v1/chain/blocks/at-height/{height}` — every header id known at a
-/// height, replaced forks included; the first is on the best header chain
-/// (single-page collection).
+/// height, replaced forks included. The first is on the best header chain,
+/// except above its tip (single-page collection).
 #[utoipa::path(
     get, path = "/api/v1/chain/blocks/at-height/{height}", tag = "chain",
     params(("height" = u32, Path, description = "Block height")),
@@ -438,8 +438,8 @@ pub async fn header_by_id(State(state): State<V1State>, Path(id): Path<String>) 
 }
 
 /// `GET /api/v1/chain/headers/at-height/{height}` — every header known at a
-/// height, replaced forks included; the first is on the best header chain
-/// (single-page collection).
+/// height, replaced forks included. The first is on the best header chain,
+/// except above its tip (single-page collection).
 #[utoipa::path(
     get, path = "/api/v1/chain/headers/at-height/{height}", tag = "chain",
     params(("height" = u32, Path, description = "Block height")),

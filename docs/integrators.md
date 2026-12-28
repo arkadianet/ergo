@@ -60,7 +60,8 @@ look back. A reorg can replace your newest block without adding a block above
 it, and the new tip can even be lower, so waiting for the next block is not enough.
 
 For the first row, choose a block below which you expect no reorg:
-`GET /api/v1/chain/blocks/at-height/{height}`, first entry of `items`.
+`GET /api/v1/chain/blocks/at-height/{height}`, first entry of `items`. The loop
+finds deposits in the blocks above it.
 
 Then repeat every few seconds:
 
@@ -113,8 +114,9 @@ Do not use these answers to decide whether a block is on the main chain:
 - `GET /api/v1/chain/blocks/{header_id}` also returns replaced blocks, and the
   `confirmations` of their outputs only compare heights.
 - `GET /api/v1/chain/blocks/at-height/{height}` lists every block id known at a
-  height, replaced ones included, also above the tip. The first one is on the
-  best header chain, whose newest blocks the node may not have checked yet.
+  height, replaced ones included. Above the tip, all of them can be replaced
+  blocks. Up to the tip, the first one is on the best header chain, whose newest
+  blocks the node may not have checked yet.
 
 Things to decide in your own code:
 

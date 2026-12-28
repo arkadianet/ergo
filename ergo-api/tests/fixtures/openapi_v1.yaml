@@ -1164,8 +1164,8 @@ paths:
       - chain
       summary: |-
         `GET /api/v1/chain/blocks/at-height/{height}` — every header id known at a
-        height, replaced forks included; the first is on the best header chain
-        (single-page collection).
+        height, replaced forks included. The first is on the best header chain,
+        except above its tip (single-page collection).
       operationId: blocks_at_height
       parameters:
       - name: height
@@ -1480,8 +1480,8 @@ paths:
       - chain
       summary: |-
         `GET /api/v1/chain/headers/at-height/{height}` — every header known at a
-        height, replaced forks included; the first is on the best header chain
-        (single-page collection).
+        height, replaced forks included. The first is on the best header chain,
+        except above its tip (single-page collection).
       operationId: headers_at_height
       parameters:
       - name: height
