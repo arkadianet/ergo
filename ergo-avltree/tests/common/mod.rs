@@ -9,7 +9,7 @@ use ergo_avltree::batch_avl_verifier::*;
 use ergo_avltree::batch_node::*;
 use ergo_avltree::operation::*;
 use ergo_avltree::versioned_avl_storage::*;
-use rand::prelude::*;
+use rand::RngExt;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
@@ -51,8 +51,8 @@ pub fn random_kv() -> KeyValue {
 }
 
 pub fn random_kv_list(max_size: usize) -> Vec<KeyValue> {
-    let mut rnd = rand::thread_rng();
-    let len: usize = rnd.gen_range(1..=max_size);
+    let mut rnd = rand::rng();
+    let len: usize = rnd.random_range(1..=max_size);
     let mut list = Vec::new();
     for _ in 0..len {
         list.push(random_kv());
