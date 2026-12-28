@@ -127,6 +127,8 @@ pub enum EncryptedDbError {
     WrongKey,
     #[error("wallet database is corrupt or was modified: {0}")]
     Corrupt(String),
+    #[error("wallet database is already open in another process")]
+    InUse,
     #[error("wallet database I/O failure: {0}")]
     Io(#[from] io::Error),
     #[error("wallet database lock failure: {0}")]
@@ -269,6 +271,16 @@ impl EncryptedBackend {
     /// Open an existing encrypted database file with `key`.
     pub fn open(path: &Path, key: &DataKey) -> Result<Self, EncryptedDbError> {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
+        // A process that has the database open may be growing it, so read
+        // nothing before it is known to be closed. redb takes its own lock
+        // later; this one covers bytes that it always includes.
+        let claim = FileBackend::new(file.try_clone()?)
+            .map_err(|error| EncryptedDbError::Lock(error.to_string()))?;
+        match claim.try_lock_range(Bound::Included(0), Bound::Excluded(HEADER_BYTES)) {
+            Ok(true) | Err(BackendError::Unsupported) => {}
+            Ok(false) => return Err(EncryptedDbError::InUse),
+            Err(error) => return Err(EncryptedDbError::Lock(error.to_string())),
+        }
         let length = file.metadata()?.len();
         let mut region = vec![0u8; HEADER_BYTES as usize];
         if length < HEADER_BYTES {
@@ -321,6 +333,7 @@ impl EncryptedBackend {
             file.set_len(expected)?;
             file.sync_data()?;
         }
+        claim.close()?;
         Self::assemble(file, key, file_id, header, slot)
     }
 
@@ -754,7 +767,10 @@ pub fn open_database(path: &Path, key: &DataKey) -> Result<redb::Database, Encry
     };
     redb::Builder::new()
         .create_with_backend(backend)
-        .map_err(|error| corrupt(error.to_string()))
+        .map_err(|error| match error {
+            redb::DatabaseError::DatabaseAlreadyOpen => EncryptedDbError::InUse,
+            error => corrupt(error.to_string()),
+        })
 }
 
 /// Encrypt the cleartext redb file at `source` into a new encrypted file at
@@ -972,6 +988,36 @@ mod tests {
         // The older slot is valid but records the previous length.
         let reopened = EncryptedBackend::open(&path, &key).unwrap();
         assert!(reopened.len().unwrap() <= 10_000);
+    }
+
+    /// A growing database is longer on disk than its header says, exactly like
+    /// one whose shrink was interrupted. Another process that opens it at that
+    /// moment must not cut the new sectors off.
+    #[cfg(unix)]
+    #[test]
+    fn a_database_open_elsewhere_is_refused_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let key = DataKey::generate();
+        let live = open_database(&path, &key).unwrap();
+        let recorded = std::fs::metadata(&path).unwrap().len();
+        let growing = recorded + PHYSICAL_SECTOR as u64;
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(growing).unwrap();
+
+        let refused = EncryptedBackend::open(&path, &key).err();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), growing);
+        assert!(
+            matches!(refused, Some(EncryptedDbError::InUse)),
+            "{refused:?}"
+        );
+        assert!(matches!(
+            open_database(&path, &key),
+            Err(EncryptedDbError::InUse)
+        ));
+
+        drop(live);
+        drop(open_database(&path, &key).unwrap());
     }
 
     #[test]
