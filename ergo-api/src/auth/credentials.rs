@@ -151,6 +151,20 @@ impl CredentialRegistry {
         allowed
     }
 
+    /// Whether `hash` is a configured credential that is not revoked.
+    pub(super) fn recognizes(&self, hash: &str) -> bool {
+        let revoked = self
+            .revoked
+            .read()
+            .expect("credential revocations poisoned");
+        self.keys.iter().fold(false, |known, key| {
+            known
+                | (bool::from(hash.as_bytes().ct_eq(key.hash.as_bytes()))
+                    && !key.revoked
+                    && !revoked.contains(&key.id))
+        })
+    }
+
     pub(super) fn list(&self) -> Vec<CredentialInfo> {
         let revoked = self
             .revoked
@@ -258,6 +272,8 @@ mod tests {
         assert!(security.authorize(b"pool-key", "GET", "/mining/candidate", false));
         assert!(security.authorize(b"pool-key", "GET", "/api/v1/mining/candidate", false));
         assert!(!security.authorize(b"pool-key", "GET", "/api/v1/mining/template", false));
+        assert!(security.recognizes(b"pool-key") && security.recognizes(b"master"));
+        assert!(!security.recognizes(b"other"));
         assert!(security.authorize(
             b"pool-key",
             "POST",

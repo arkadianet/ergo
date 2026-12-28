@@ -120,10 +120,13 @@ secret. See [API authentication](docs/configuration.md#apisecurity).
 - The API and dashboard bind to **127.0.0.1:9099** by default. Keep remote
   access behind an authenticated reverse proxy. See [API security](docs/configuration.md#security-notes-for-the-api).
 - The explorer index roughly doubles disk usage. For scale, one mainnet archival
-  node in October 2026 used about 44 GB for state, 45 GB for the index and about
-  3 GB of RAM. Memory includes a default 1 GiB tree cache plus separate 1 GiB
-  cache budgets for state, indexer, and peer databases; these do not limit total
-  memory use. See [resource planning](docs/operating.md#troubleshooting).
+  node in December 2026 used about 45 GB for state and 50 GB for the index.
+- At the tip, a mainnet node with the indexer and mining on held about 0.95 GB of
+  RAM after 21 hours, with the default state caches (a 64 MiB tree cache and
+  128 MiB for the state database) and a 256 MiB indexer cache. The default
+  indexer cache budget is 1 GiB, and larger caches that speed up a first sync use
+  more. The budgets do not limit total memory use; see
+  [store caches](docs/configuration.md#store).
 
 ### Run as a service
 
@@ -148,6 +151,8 @@ Read the [0.11 upgrade guide](CHANGELOG.md#upgrading-from-011) and [operating in
 - **Mining:** external-miner candidates and solutions, exact candidate inspection,
   fee estimates, block policies, and private transactions. See [mining](docs/operator-mining.md),
   [block policies](docs/miner-block-policy.md), and [private mining](docs/private-mining.md).
+- **Wallet daemon:** `ergo-walletd` holds the keys, tracks balances, builds, signs and sends.
+  It ships in every archive and runs beside the node, which hosts no wallet. See [wallet setup](docs/wallet-setup.md).
 - **Wallet CLI:** mnemonic generation/import, key derivation, addresses, and encrypted keystore export.
   Run `./ergo-wallet --help`; see [wallet usage](docs/overview.md#running) and [keystore export](docs/lithos.md#wallet-files).
 - **Offline recovery:** `doctor`, `utxo-stats`, `revalidate`, `backup`, `verify-backup`, `restore`, and `wallet-scan-utxo`.
@@ -163,9 +168,9 @@ exposure is limited. Read [compatibility](docs/compatibility.md) and
 |---|---|---|
 | Mode 1 — full archive | Supported | Long initial sync |
 | Mode 2 — UTXO snapshot, consume + serve | Supported | Provisional snapshot trust |
-| Mode 3 — pruned history | Supported | Fresh stores replay from genesis before pruning; retention campaigns open |
-| Mode 4 — pruned + snapshot | Supported | Live multi-peer soak outstanding |
-| Mode 5 — digest verifier | Supported | AD-proof parity pinned to one mainnet window; reorg re-anchor open |
+| Mode 3 — pruned history | Partial | Fresh stores replay from genesis before pruning; retention campaigns open |
+| Mode 4 — pruned + snapshot | Partial | Live multi-peer soak outstanding |
+| Mode 5 — digest verifier | Partial | AD-proof parity pinned to one mainnet window; reorg re-anchor open |
 | Mode 6 — headers only | Supported | No transaction validation or UTXO queries |
 | NiPoPoW, consume + serve | Supported | Bootstrap requires compatible settings |
 | Explorer index (`/blockchain/*`) | Supported | Full archive required |
@@ -228,18 +233,10 @@ Read [contribution rules](CONTRIBUTING.md#test-conventions) and [compatibility p
 - [Compatibility](docs/compatibility.md) · [Operating-mode evidence](docs/compatibility.md#operating-mode-status)
 - [Contributing](CONTRIBUTING.md) · [Releasing](docs/releasing.md) · [Code of conduct](CODE_OF_CONDUCT.md)
 
-The wallet extraction integration also provides `ergo-walletd`, a separate
-daemon built from source. Watch-only remains its default; completed Phase 3 adds
-opt-in seed hosting for lifecycle, key management, transaction construction,
-signing and sending, scans/rescans and private mining jobs through an authenticated
-local API. Offline migration and discovery, release packaging and deployment
-guidance are included.
-See the [extraction plan](docs/wallet-extraction.md#phase-3-daemon-engine-hosting),
-[daemon guide](docs/codemap/ergo-walletd.md) and
-[daemon configuration](docs/configuration.md#ergo-walletdtoml-the-standalone-wallet-daemon).
-The default wallet library core is portable, with optional CLI/keystore features
-and Android checks. EIP-19 reduced transactions and independently reviewed
-real-context contract signing are tracked in [#612](https://github.com/arkadianet/ergo/issues/612).
+**Wallet**
+
+- [Wallet setup](docs/wallet-setup.md) · [Daemon configuration](docs/configuration.md#ergo-walletdtoml-the-standalone-wallet-daemon)
+- [Daemon internals](docs/codemap/ergo-walletd.md) · [Wallet extraction](docs/wallet-extraction.md)
 
 ## Security
 

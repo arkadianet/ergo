@@ -22,14 +22,30 @@ pub enum SortDir {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexerReadError {
     message: String,
-    scan_limit: bool,
+    kind: ReadErrorKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadErrorKind {
+    Storage,
+    ScanLimit,
+    Unavailable,
 }
 
 impl IndexerReadError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
-            scan_limit: false,
+            kind: ReadErrorKind::Storage,
+        }
+    }
+
+    /// No store is open to read: it is migrating, or the indexer is halted.
+    /// Says nothing about the stored data.
+    pub fn store_unavailable() -> Self {
+        Self {
+            message: "indexer store is unavailable".to_string(),
+            kind: ReadErrorKind::Unavailable,
         }
     }
 
@@ -37,13 +53,18 @@ impl IndexerReadError {
     pub fn scan_limit_exceeded() -> Self {
         Self {
             message: "indexer pagination scan budget exceeded".to_string(),
-            scan_limit: true,
+            kind: ReadErrorKind::ScanLimit,
         }
     }
 
     /// Whether this read stopped at a scan-work budget rather than a storage failure.
     pub fn is_scan_limit(&self) -> bool {
-        self.scan_limit
+        self.kind == ReadErrorKind::ScanLimit
+    }
+
+    /// Whether there was no open store to read.
+    pub fn is_store_unavailable(&self) -> bool {
+        self.kind == ReadErrorKind::Unavailable
     }
 }
 
@@ -274,6 +295,32 @@ pub trait IndexerQuery: Send + Sync + 'static {
         _dir: SortDir,
     ) -> Result<Vec<StorageRentEligibleDto>, IndexerReadError> {
         Ok(Vec::new())
+    }
+
+    /// One page of the boxes with `creationHeight ∈ [height_lo, height_hi]` and
+    /// how many there are, as [`IndexerReadError::scan_limit_exceeded`] when
+    /// more than `max_rows` rows are in the range.
+    ///
+    /// Default impl reads the page and the total separately and does not
+    /// bound the work; production overrides with one bounded walk.
+    fn storage_rent_page_with_budget(
+        &self,
+        height_lo: u32,
+        height_hi: u32,
+        p: Page,
+        dir: SortDir,
+        _max_rows: u32,
+    ) -> Result<(Vec<StorageRentEligibleDto>, u64), IndexerReadError> {
+        if height_lo == 0 {
+            return Ok((
+                self.storage_rent_eligible_paged(height_hi, p, dir)?,
+                self.storage_rent_eligible_total(height_hi)?,
+            ));
+        }
+        Ok((
+            self.storage_rent_in_creation_range(height_lo, height_hi, p, dir)?,
+            self.storage_rent_total_in_creation_range(height_lo, height_hi)?,
+        ))
     }
 
     /// Total count of rows whose `creationHeight ∈ [height_lo, height_hi]`.
@@ -559,6 +606,8 @@ mod tests {
     fn scan_limit_is_distinct_from_storage_read_errors() {
         assert!(!IndexerReadError::new("store unavailable").is_scan_limit());
         assert!(IndexerReadError::scan_limit_exceeded().is_scan_limit());
+        assert!(IndexerReadError::store_unavailable().is_store_unavailable());
+        assert!(!IndexerReadError::scan_limit_exceeded().is_store_unavailable());
     }
 
     #[test]

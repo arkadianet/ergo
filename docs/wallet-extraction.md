@@ -4,15 +4,17 @@ Phase 2 extracts the shared wallet implementation and proves a standalone
 watch-only daemon against the embedded wallet. Phase 1 landed in main through
 [#381](https://github.com/arkadianet/ergo/pull/381). All seven Phase 2 items
 landed on `integration/wallet-extraction`; [#574](https://github.com/arkadianet/ergo/pull/574)
-completed their refresh and validation. The subsequent main merge carries the
+completed their refresh and validation. A later merge from main carried the
 0.13.0 node changes across the extracted boundaries in
-[#618](https://github.com/arkadianet/ergo/pull/618). Phase 3 is complete on the
-integration branch: [#619](https://github.com/arkadianet/ergo/pull/619) added
+[#618](https://github.com/arkadianet/ergo/pull/618). In Phase 3,
+[#619](https://github.com/arkadianet/ergo/pull/619) added
 the seed lifecycle host and [#620](https://github.com/arkadianet/ergo/pull/620)
 completed the daemon engine, migration, packaging and portable library work.
 Phase 4 removes the embedded wallet: the node hosts no wallet, and
 `ergo-walletd` is the only wallet host (see [Phase 4](#phase-4-the-node-hosts-no-wallet)).
-Promoting the integration branch to main is the remaining delivery step.
+The integration branch was merged to main in
+[#638](https://github.com/arkadianet/ergo/pull/638), and releases since 0.13.0
+ship the daemon. To install or upgrade, follow [Wallet setup](wallet-setup.md).
 
 ## Phase 2 milestones
 
@@ -284,8 +286,7 @@ transport rules and process hardening — are described in the
 
 ## Phase 4: the node hosts no wallet
 
-Phase 4 lands as PRs into `integration/wallet-extraction`. Upgrading is
-non-breaking; downgrading after the daemon upgrades its keystore copy, or after
+Upgrading is non-breaking; downgrading after the daemon upgrades its keystore copy, or after
 a purge, is not supported.
 
 | Change | PR |

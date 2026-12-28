@@ -30,11 +30,15 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use ergo_indexer_types::{IndexerHaltReason, IndexerQuery, IndexerStatus, Page, SortDir};
+use ergo_indexer_types::{
+    IndexerHaltReason, IndexerQuery, IndexerReadError, IndexerStatus, Page, SortDir,
+};
 use ergo_ser::address::NetworkPrefix;
 use serde::Serialize;
 
+use crate::batch_ids::{json_bytes_response, BudgetedJsonArray};
 use crate::compat::traits::NodeChainQuery;
+use crate::resource_limits::{ApiResourceLimits, SharedApiResourceLimits};
 use crate::traits::{ChainParamsView, MempoolView, NodeReadState};
 
 mod balance;
@@ -94,6 +98,7 @@ pub use unspent_byaddress::{
     boxes_unspent_by_address_get_handler, boxes_unspent_by_address_post_handler,
     UnspentByAddressQuery,
 };
+use unspent_byaddress::{render_unspent, render_unspent_for_tree, UnspentPage};
 
 /// Combined router state for `/blockchain/*` handlers. Holds the chain
 /// reader (for `fullHeight`, etc.), the indexer reader (for indexed
@@ -124,6 +129,13 @@ pub struct BlockchainState {
     /// consensus-correct math. `None` ⇒ the storage-rent route is not
     /// mounted; every other `/blockchain/*` route is unaffected.
     pub chain_params: Option<Arc<dyn ChainParamsView>>,
+    pub resource_limits: SharedApiResourceLimits,
+}
+
+impl BlockchainState {
+    fn limits(&self) -> ApiResourceLimits {
+        crate::resource_limits::snapshot(&self.resource_limits)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -273,8 +285,16 @@ pub async fn enforce_status_gate(
     req: Request,
     next: Next,
 ) -> Response {
-    match state.indexer.status() {
-        IndexerStatus::CaughtUp => next.run(req).await,
+    match not_caught_up(&state) {
+        None => next.run(req).await,
+        Some(refusal) => refusal,
+    }
+}
+
+/// The `503` for an index that is not caught up.
+pub(super) fn not_caught_up(state: &BlockchainState) -> Option<Response> {
+    Some(match state.indexer.status() {
+        IndexerStatus::CaughtUp => return None,
         IndexerStatus::Migrating => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(ErrorEnvelope {
@@ -284,9 +304,9 @@ pub async fn enforce_status_gate(
             }),
         )
             .into_response(),
-        IndexerStatus::Syncing => syncing_envelope(&state),
+        IndexerStatus::Syncing => syncing_envelope(state),
         IndexerStatus::Halted(reason) => halted_envelope(reason),
-    }
+    })
 }
 
 fn syncing_envelope(state: &BlockchainState) -> Response {
@@ -375,14 +395,60 @@ pub struct PagedQuery {
     pub limit: Option<i64>,
 }
 
-/// JSON wire shape `{items: [..], total: <int>}` shared by routes #6/7
-/// (transactions) and #9/10 (boxes). `total` is the address-wide count
-/// returned by `address_total_*`, not the per-page item count — matches
-/// `IndexedErgoAddressSerializer.scala`'s `txCount`/`boxCount` fields.
-#[derive(Debug, Serialize)]
-pub struct ItemsTotalResponse<T: Serialize> {
-    pub items: Vec<T>,
-    pub total: i64,
+/// Serialize `items` one at a time within the response budget: a bare array,
+/// or `{"items": [..], "total": <int>}` when a total is given. `total` is the
+/// owner-wide count, not the number of items on the page. Over budget the
+/// answer is a 400 and no partial page.
+pub(super) fn page_response<T: Serialize>(
+    state: &BlockchainState,
+    items: impl Iterator<Item = Result<T, String>>,
+    total: Option<u64>,
+) -> Response {
+    let budget = state.limits().max_index_response_bytes;
+    let too_large = || {
+        bad_request(&format!(
+            "Response for the requested page exceeds {budget} bytes, the limit set by [api] \
+             max_index_response_bytes; request a smaller limit"
+        ))
+    };
+    // What surrounds the array counts toward the budget too.
+    let (open, close) = match total {
+        Some(total) => ("{\"items\":", format!(",\"total\":{total}}}")),
+        None => ("", String::new()),
+    };
+    let mut out = BudgetedJsonArray::new(budget.saturating_sub(open.len() + close.len()));
+    for item in items {
+        match item {
+            Ok(item) if out.push(&item).is_err() => return too_large(),
+            Ok(_) => {}
+            Err(detail) => return internal_error(&detail),
+        }
+    }
+    let Ok(mut items) = out.finish() else {
+        return too_large();
+    };
+    if total.is_some() {
+        items.reserve(open.len() + close.len());
+        items.splice(0..0, open.bytes());
+        items.extend_from_slice(close.as_bytes());
+    }
+    json_bytes_response(items)
+}
+
+/// A failed index read: a 400 when it stopped at the budget of the `setting`
+/// named in the detail, otherwise a 500.
+pub(super) fn index_read_failed(
+    error: &IndexerReadError,
+    what: &str,
+    setting: &str,
+    rows: u32,
+) -> Response {
+    if error.is_scan_limit() {
+        return bad_request(&format!(
+            "{what} covers more than {rows} index rows, the limit set by [api] {setting}"
+        ));
+    }
+    internal_error(&format!("indexer read failed: {error}"))
 }
 
 /// Validate the paged query and lower it to the trait `Page`. Mirrors
@@ -420,6 +486,26 @@ pub(super) fn resolve_page(q: PagedQuery, noun: &str) -> Result<Page, Box<Respon
         offset: u32::try_from(offset).expect("validated nonnegative signed 32-bit offset"),
         limit: u32::try_from(limit).expect("validated nonnegative bounded limit"),
     })
+}
+
+/// A request body holding one string, as the reference node reads it
+/// (`fromJsonOrPlain`): a JSON string, or the bare text, whatever the content
+/// type. JSON of any other type is a 400.
+pub struct JsonOrPlain(pub String);
+
+impl<S: Send + Sync> axum::extract::FromRequest<S> for JsonOrPlain {
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Response> {
+        let text = String::from_request(req, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(serde_json::Value::String(value)) => Ok(Self(value)),
+            Ok(_) => Err(bad_request("The request body must be a string")),
+            Err(_) => Ok(Self(text.trim().to_string())),
+        }
+    }
 }
 
 pub(super) fn bad_request(detail: &str) -> Response {

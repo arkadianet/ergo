@@ -14,6 +14,15 @@ public_bind = true
 [api.security]
 # api_key_hash = "<64 lowercase hex chars of Blake2b256(random secret)>"
 
+# Requests from the Docker host usually arrive from the bridge gateway, so all
+# host clients share one request budget and one connection cap. Raise them for
+# an indexer, explorer or pool:
+# [api.limits]
+# compat_refill_per_sec = 200.0
+# compat_burst = 1000.0
+# [api.http]
+# max_connections_per_ip = 128
+
 [api.readiness]
 heartbeat_max_age_ms = 600000
 snapshot_max_age_ms = 30000

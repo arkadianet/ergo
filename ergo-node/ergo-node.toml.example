@@ -157,6 +157,7 @@ peer_details.reverse_dns = false
 # peer_details.geoip_db = "geoip/my-city.mmdb"
 # peer_details.asn_db = "geoip/my-asn.mmdb"
 # local_reverse_proxy = false  # set true when a proxy connects to this loopback API.
+# local_reverse_proxy_compat_budget = false  # charge that proxy's clients, as one, on the Scala-compatible routes.
 # All clients on the proxy peer IP (127.0.0.1 or ::1) share one v1 governor
 # bucket: burst 40, refill 20 tokens/s, Compute cost 10. Direct local operator
 # access also loses its exemption. Rate-limit per client at the proxy; raising

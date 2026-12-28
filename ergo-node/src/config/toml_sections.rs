@@ -1,11 +1,16 @@
 //! `[section]` structs deserialized from `ergo-node.toml`. Held privately
 //! inside `config::load`, then translated into [`super::NodeConfig`] +
 //! its resolved sub-types. Defaults live next to the field that the
-//! resolver fills from; reject-on-typo behaviour comes from the
-//! per-section `#[serde(deny_unknown_fields)]` derives below.
+//! resolver fills from. Unknown keys are refused where a section has
+//! `#[serde(deny_unknown_fields)]`; the others ignore them, and
+//! `config::load` collects their names for a startup warning.
+
+use std::time::Duration;
 
 // ---- TOML config ----
 
+/// The whole config file. Unknown top-level keys and sections are reported and
+/// ignored, not refused: a config that started an earlier release still starts.
 #[derive(serde::Deserialize, Default, Debug)]
 #[serde(default)]
 pub(super) struct TomlConfig {
@@ -180,15 +185,24 @@ pub(super) struct TomlApi {
     pub(super) allowed_hosts: Option<Vec<String>>,
     /// Declare a loopback reverse proxy in front of the API. Default `false`.
     pub(super) local_reverse_proxy: Option<bool>,
+    /// Charge the clients behind that proxy, as one, for the Scala-compatible
+    /// routes. Off: the proxy is where they can be told apart.
+    pub(super) local_reverse_proxy_compat_budget: bool,
     /// Distinct ids per `/blocks/headerIds` and
     /// `/blockchain/block/byHeaderIds` request. Default 1000.
     pub(super) max_blocks_per_request: Option<usize>,
     /// Serialized response budget, in bytes, for those two routes; a larger
     /// response is refused with 400. Default 67108864 (64 MiB).
     pub(super) max_blocks_response_bytes: Option<usize>,
+    /// Work and response budgets of the `/blockchain` page routes; see
+    /// `ergo_api::resource_limits`.
+    pub(super) max_index_scan_rows: Option<u32>,
+    pub(super) max_storage_rent_rows: Option<u32>,
+    pub(super) max_index_response_bytes: Option<usize>,
     /// Optional `[api.security]` subsection. Without a hash, privileged
     /// routes stay closed; supplied hashes are validated at load.
     pub(super) security: Option<TomlApiSecurity>,
+    pub(super) http: TomlApiHttp,
     pub(super) script: TomlApiScript,
     pub(super) limits: ergo_api::operator_control::ApiLimits,
     pub(super) readiness: ergo_api::operator_control::ProbePolicy,
@@ -208,6 +222,40 @@ pub(super) struct TomlApiSecurity {
     /// for supplied-transaction candidate building.
     pub(super) allow_unauthenticated_legacy_mining: bool,
     pub(super) keys: Vec<ergo_api::auth::ScopedCredentialConfig>,
+}
+
+/// `[api.http]`: connection deadlines and caps of the API listener. Omitted
+/// keys keep the `ergo_api::HttpLimits` defaults.
+#[derive(serde::Deserialize, Default, Debug)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct TomlApiHttp {
+    pub(super) header_read_timeout_secs: Option<u64>,
+    pub(super) body_read_timeout_secs: Option<u64>,
+    pub(super) idle_timeout_secs: Option<u64>,
+    pub(super) write_stall_timeout_secs: Option<u64>,
+    pub(super) max_connections: Option<usize>,
+    pub(super) max_connections_per_ip: Option<usize>,
+}
+
+impl TomlApiHttp {
+    pub(super) fn resolve(&self) -> Result<ergo_api::HttpLimits, String> {
+        let def = ergo_api::HttpLimits::default();
+        let secs = |value: Option<u64>, default| value.map_or(default, Duration::from_secs);
+        let max_connections = self.max_connections.unwrap_or(def.max_connections);
+        let limits = ergo_api::HttpLimits {
+            header_read_timeout: secs(self.header_read_timeout_secs, def.header_read_timeout),
+            body_read_timeout: secs(self.body_read_timeout_secs, def.body_read_timeout),
+            idle_timeout: secs(self.idle_timeout_secs, def.idle_timeout),
+            write_stall_timeout: secs(self.write_stall_timeout_secs, def.write_stall_timeout),
+            max_connections,
+            // Lowering only the total must not make the config invalid.
+            max_connections_per_ip: self
+                .max_connections_per_ip
+                .unwrap_or(def.max_connections_per_ip.min(max_connections)),
+        };
+        limits.validate().map_err(|e| format!("[api.http] {e}"))?;
+        Ok(limits)
+    }
 }
 
 /// Native script playground policy, validated before binding the API.

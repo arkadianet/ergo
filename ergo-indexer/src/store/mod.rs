@@ -860,6 +860,56 @@ impl IndexerStore {
         Ok(out)
     }
 
+    /// One page of the rows with `creationHeight ∈ [height_lo, height_hi]` and
+    /// their total count, from a single walk over the range. A range with more
+    /// than `max_rows` rows is [`IndexerError::ScanLimitExceeded`]; an offset
+    /// past the end is an empty page.
+    pub fn read_storage_rent_page(
+        &self,
+        height_lo: u32,
+        height_hi: u32,
+        page: ergo_indexer_types::Page,
+        dir: ergo_indexer_types::SortDir,
+        max_rows: u32,
+    ) -> Result<(Vec<ergo_indexer_types::StorageRentEligibleDto>, u64), IndexerError> {
+        use ergo_indexer_types::{SortDir, StorageRentEligibleDto};
+        if height_lo > height_hi {
+            return Ok((Vec::new(), 0));
+        }
+        let read_txn = self.db.begin_read()?;
+        let table = match read_txn.open_table(storage_rent::UNSPENT_BY_CREATION_HEIGHT) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok((Vec::new(), 0)),
+            Err(e) => return Err(e.into()),
+        };
+        let mut range = table.range((height_lo, i64::MIN)..=(height_hi, i64::MAX))?;
+        let wanted = u64::from(page.offset)..u64::from(page.offset) + u64::from(page.limit);
+        let mut rows = Vec::new();
+        let mut total = 0u64;
+        while let Some(entry) = match dir {
+            SortDir::Asc => range.next(),
+            SortDir::Desc => range.next_back(),
+        } {
+            if total == u64::from(max_rows) {
+                return Err(IndexerError::ScanLimitExceeded);
+            }
+            let (key, value) = entry?;
+            if wanted.contains(&total) {
+                let (creation_height, global_box_index) = key.value();
+                let (box_id, box_value, box_bytes_len) = storage_rent::decode_value(value.value())?;
+                rows.push(StorageRentEligibleDto {
+                    creation_height,
+                    global_box_index,
+                    box_id,
+                    box_value,
+                    box_bytes_len,
+                });
+            }
+            total += 1;
+        }
+        Ok((rows, total))
+    }
+
     /// Total count of rows with `creationHeight ∈ [height_lo, height_hi]`.
     /// Drives the `maturesAt` / `maturesInRange` page envelope `total`.
     pub fn read_storage_rent_total_in_creation_range(

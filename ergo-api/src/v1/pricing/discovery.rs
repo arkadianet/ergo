@@ -8,7 +8,16 @@ use ergo_indexer_types::{
 
 use super::types::token_decimals_from_r6;
 
-const CANDIDATE_LIMIT: u32 = 5_000;
+/// Pools of one token compared for one price.
+const POOL_LIMIT: usize = 5_000;
+/// Boxes read per index call. The mainnet pool set fits in one.
+const CANDIDATE_PAGE: u32 = 5_000;
+/// Boxes read for one price. Anyone can create a box with the pool template,
+/// so boxes that are not pools of the token count only here.
+const CANDIDATE_LIMIT: u32 = 100_000;
+/// Index entries examined per page; each page walks the template's history
+/// from its start.
+const MAX_SCAN_ROWS: u32 = 10_000_000;
 
 pub(crate) trait PricingIndex: Send + Sync {
     fn indexed_height(&self) -> u64;
@@ -36,7 +45,7 @@ impl<T: IndexerQuery + ?Sized> PricingIndex for T {
         page: Page,
         dir: SortDir,
     ) -> Result<Vec<IndexedBoxDto>, IndexerReadError> {
-        IndexerQuery::try_template_unspent_paged(self, hash, page, dir)
+        IndexerQuery::template_unspent_paged_with_budget(self, hash, page, dir, MAX_SCAN_ROWS)
     }
 
     fn token_by_id(&self, id: &TokenId) -> Result<Option<IndexedTokenDto>, IndexerReadError> {
@@ -68,6 +77,9 @@ pub enum DiscoveryError {
 
 impl From<IndexerReadError> for DiscoveryError {
     fn from(error: IndexerReadError) -> Self {
+        if error.is_scan_limit() {
+            return Self::LimitExceeded;
+        }
         Self::Read(error)
     }
 }
@@ -95,28 +107,44 @@ fn discover_once<I: PricingIndex + ?Sized>(
     discovery: &IndexerPoolDiscovery<'_, I>,
     token_id: &TokenId,
 ) -> Result<(Vec<SpectrumN2TPool>, Option<u32>), DiscoveryError> {
-    // One bulk read, then filter in memory. `template_unspent_paged` re-reads
-    // and re-filters the template's whole box-entry list on every call, so
-    // walking the candidate set page by page would rescan the template once
-    // per page. The read asks for `CANDIDATE_LIMIT + 1`: the extra entry is
-    // the over-limit probe, so a saturated candidate set is still rejected.
-    let candidates = discovery.index.template_unspent_paged(
-        &discovery.template_hash,
-        Page {
-            offset: 0,
-            limit: CANDIDATE_LIMIT.saturating_add(1),
-        },
-        SortDir::Asc,
-    )?;
-    if candidates.len() > CANDIDATE_LIMIT as usize {
-        return Err(DiscoveryError::LimitExceeded);
+    // Pages are large because the index finds each one by walking the
+    // template's history from its start.
+    let mut pools = Vec::new();
+    let mut last_seen: Option<BoxId> = None;
+    for offset in (0..).step_by(CANDIDATE_PAGE as usize) {
+        if offset >= CANDIDATE_LIMIT {
+            return Err(DiscoveryError::LimitExceeded);
+        }
+        // Every page is a read of its own. A box spent in between moves the
+        // later ones up, so a page starts at the last box of the one before:
+        // if that box is not there, some were missed.
+        let overlap = u32::from(last_seen.is_some());
+        let page = discovery.index.template_unspent_paged(
+            &discovery.template_hash,
+            Page {
+                offset: offset - overlap,
+                limit: CANDIDATE_PAGE + overlap,
+            },
+            SortDir::Asc,
+        )?;
+        if last_seen.is_some() && page.first().map(box_id).transpose()? != last_seen {
+            return Err(DiscoveryError::UnstableIndex);
+        }
+        last_seen = page.last().map(box_id).transpose()?;
+        let candidates = &page[overlap as usize..];
+        pools.extend(
+            candidates
+                .iter()
+                .filter_map(|candidate| decode_n2t_pool(candidate).ok())
+                .filter(|pool| pool.token_y == *token_id),
+        );
+        if pools.len() > POOL_LIMIT {
+            return Err(DiscoveryError::LimitExceeded);
+        }
+        if candidates.len() < CANDIDATE_PAGE as usize {
+            break;
+        }
     }
-
-    let pools: Vec<SpectrumN2TPool> = candidates
-        .iter()
-        .filter_map(|candidate| decode_n2t_pool(candidate).ok())
-        .filter(|pool| pool.token_y == *token_id)
-        .collect();
 
     let token_decimals = if pools.is_empty() {
         None
@@ -124,6 +152,13 @@ fn discover_once<I: PricingIndex + ?Sized>(
         read_token_decimals(discovery.index, token_id)?
     };
     Ok((pools, token_decimals))
+}
+
+fn box_id(candidate: &IndexedBoxDto) -> Result<BoxId, DiscoveryError> {
+    candidate
+        .box_data
+        .box_id()
+        .map_err(|error| IndexerReadError::new(format!("indexed box id: {error}")).into())
 }
 
 fn read_token_decimals<I: PricingIndex + ?Sized>(
@@ -148,7 +183,10 @@ impl<I: PricingIndex + ?Sized> PoolDiscovery for IndexerPoolDiscovery<'_, I> {
     fn discover(&self, token_id: &TokenId) -> Result<DiscoverySnapshot, DiscoveryError> {
         for attempt in 0..2 {
             let before = self.index.indexed_height();
-            let (pools, token_decimals) = discover_once(self, token_id)?;
+            let (pools, token_decimals) = match discover_once(self, token_id) {
+                Err(DiscoveryError::UnstableIndex) if attempt == 0 => continue,
+                result => result?,
+            };
             let after = self.index.indexed_height();
             if before == after {
                 return Ok(DiscoverySnapshot {
@@ -204,8 +242,10 @@ mod tests {
         heights: Mutex<HeightScript>,
         height_samples: Mutex<Vec<u64>>,
         bulk_read: Result<Vec<IndexedBoxDto>, IndexerReadError>,
-        saturating_candidate: Option<IndexedBoxDto>,
-        over_limit: bool,
+        /// This many copies of one box before the bulk-read candidates.
+        repeated: Option<(IndexedBoxDto, usize)>,
+        /// The first candidate is spent after this many page reads.
+        spent_after: usize,
         token: Result<Option<IndexedTokenDto>, IndexerReadError>,
         boxes: Vec<(BoxId, Result<Option<IndexedBoxDto>, IndexerReadError>)>,
         reads: Mutex<Vec<Read>>,
@@ -220,8 +260,8 @@ mod tests {
                 heights: Mutex::new(HeightScript { values, last }),
                 height_samples: Mutex::new(Vec::new()),
                 bulk_read: Ok(Vec::new()),
-                saturating_candidate: None,
-                over_limit: false,
+                repeated: None,
+                spent_after: usize::MAX,
                 token: Ok(None),
                 boxes: Vec::new(),
                 reads: Mutex::new(Vec::new()),
@@ -239,11 +279,8 @@ mod tests {
             self
         }
 
-        /// Fill the bulk read to exactly `CANDIDATE_LIMIT` candidates, or to
-        /// one past it when `over_limit` — the case discovery must reject.
-        fn with_saturated_candidates(mut self, candidate: IndexedBoxDto, over_limit: bool) -> Self {
-            self.saturating_candidate = Some(candidate);
-            self.over_limit = over_limit;
+        fn with_repeated(mut self, candidate: IndexedBoxDto, copies: usize) -> Self {
+            self.repeated = Some((candidate, copies));
             self
         }
 
@@ -294,16 +331,24 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(Read::Page(page.offset, page.limit, dir));
-            self.hashes.lock().unwrap().push(*hash);
+            let spent = {
+                let mut hashes = self.hashes.lock().unwrap();
+                hashes.push(*hash);
+                usize::from(hashes.len() > self.spent_after)
+            };
 
-            if let Some(candidate) = &self.saturating_candidate {
-                let filled = CANDIDATE_LIMIT as usize + usize::from(self.over_limit);
-                return Ok(vec![candidate.clone(); filled.min(page.limit as usize)]);
-            }
-            if page.offset == 0 {
-                return self.bulk_read.clone();
-            }
-            Ok(Vec::new())
+            let rest = self.bulk_read.clone()?;
+            let (candidate, copies) = match &self.repeated {
+                Some((candidate, copies)) => (Some(candidate), *copies),
+                None => (None, 0),
+            };
+            Ok(std::iter::repeat_n(candidate, copies)
+                .map(|candidate| candidate.expect("repeated candidate"))
+                .chain(&rest)
+                .skip(page.offset as usize + spent)
+                .take(page.limit as usize)
+                .cloned()
+                .collect())
         }
 
         fn token_by_id(&self, id: &TokenId) -> Result<Option<IndexedTokenDto>, IndexerReadError> {
@@ -424,10 +469,18 @@ mod tests {
         }
     }
 
-    /// Discovery reads the candidate set exactly once, asking for one entry
-    /// past `CANDIDATE_LIMIT` so a saturated set is still detectable.
-    fn expected_bulk_read() -> Vec<(u32, u32, SortDir)> {
-        vec![(0, CANDIDATE_LIMIT + 1, SortDir::Asc)]
+    /// The first `count` page reads of one discovery.
+    fn expected_page_reads(count: u32) -> Vec<(u32, u32, SortDir)> {
+        (0..count)
+            .map(|page| {
+                let overlap = u32::from(page > 0);
+                (
+                    page * CANDIDATE_PAGE - overlap,
+                    CANDIDATE_PAGE + overlap,
+                    SortDir::Asc,
+                )
+            })
+            .collect()
     }
 
     fn page_reads(index: &StubIndex) -> Vec<(u32, u32, SortDir)> {
@@ -484,10 +537,7 @@ mod tests {
             .unwrap();
 
         assert!(snapshot.pools.is_empty());
-        assert_eq!(
-            page_reads(&index),
-            vec![(0, CANDIDATE_LIMIT + 1, SortDir::Asc)]
-        );
+        assert_eq!(page_reads(&index), vec![(0, CANDIDATE_PAGE, SortDir::Asc)]);
         let expected_hash = TemplateHash::from_bytes(
             hex::decode(SPECTRUM_N2T_V1_TEMPLATE_HASH_HEX)
                 .unwrap()
@@ -518,17 +568,47 @@ mod tests {
     }
 
     #[test]
-    fn candidate_set_at_the_limit_is_complete() {
-        let index =
-            StubIndex::new([700_000, 700_000]).with_saturated_candidates(invalid_pool_box(), false);
+    fn boxes_that_are_not_pools_of_the_token_do_not_hide_its_pool() {
+        for (other, copies) in [
+            (invalid_pool_box(), 5_001),
+            (pool_box(4, 5), POOL_LIMIT + 1),
+            (invalid_pool_box(), CANDIDATE_LIMIT as usize - 2),
+        ] {
+            let index = StubIndex::new([700_000, 700_000])
+                .with_repeated(other, copies)
+                .with_candidates(vec![pool_box(3, 1)]);
+            let snapshot = IndexerPoolDiscovery::new(&index)
+                .discover(&TokenId::from_bytes([3; 32]))
+                .unwrap();
+            assert_eq!(snapshot.pools.len(), 1, "after {copies} other boxes");
+        }
+    }
+
+    #[test]
+    fn a_box_spent_between_two_pages_does_not_hide_a_pool() {
+        // The pool starts the second page, then moves to the end of the first.
+        let mut index = StubIndex::new([700_000])
+            .with_repeated(invalid_pool_box(), CANDIDATE_PAGE as usize)
+            .with_candidates(vec![pool_box(3, 1)]);
+        index.spent_after = 1;
+        let snapshot = IndexerPoolDiscovery::new(&index)
+            .discover(&TokenId::from_bytes([3; 32]))
+            .unwrap();
+        assert_eq!(snapshot.pools.len(), 1);
+    }
+
+    #[test]
+    fn pools_of_the_token_at_the_limit_are_complete() {
+        let index = StubIndex::new([700_000, 700_000]).with_repeated(pool_box(3, 1), POOL_LIMIT);
         let token_id = TokenId::from_bytes([3; 32]);
 
         let snapshot = IndexerPoolDiscovery::new(&index)
             .discover(&token_id)
             .unwrap();
 
-        assert!(snapshot.pools.is_empty());
-        assert_eq!(page_reads(&index), expected_bulk_read());
+        assert_eq!(snapshot.pools.len(), POOL_LIMIT);
+        // The first page is full, so a second one shows there are no more.
+        assert_eq!(page_reads(&index), expected_page_reads(2));
     }
 
     #[test]
@@ -545,7 +625,7 @@ mod tests {
         assert!(snapshot.pools.is_empty());
         assert_eq!(
             index.reads(),
-            vec![Read::Page(0, CANDIDATE_LIMIT + 1, SortDir::Asc)]
+            vec![Read::Page(0, CANDIDATE_PAGE, SortDir::Asc)]
         );
     }
 
@@ -569,7 +649,7 @@ mod tests {
         assert_eq!(
             index.reads(),
             vec![
-                Read::Page(0, CANDIDATE_LIMIT + 1, SortDir::Asc),
+                Read::Page(0, CANDIDATE_PAGE, SortDir::Asc),
                 Read::Token(token_id),
                 Read::Box(creation_box_id),
             ]
@@ -589,7 +669,7 @@ mod tests {
         assert_eq!(
             index.reads(),
             vec![
-                Read::Page(0, CANDIDATE_LIMIT + 1, SortDir::Asc),
+                Read::Page(0, CANDIDATE_PAGE, SortDir::Asc),
                 Read::Token(token_id)
             ]
         );
@@ -648,8 +728,8 @@ mod tests {
         assert_eq!(
             page_reads(&index),
             vec![
-                (0, CANDIDATE_LIMIT + 1, SortDir::Asc),
-                (0, CANDIDATE_LIMIT + 1, SortDir::Asc)
+                (0, CANDIDATE_PAGE, SortDir::Asc),
+                (0, CANDIDATE_PAGE, SortDir::Asc)
             ]
         );
         assert_eq!(
@@ -679,14 +759,17 @@ mod tests {
     // ----- error paths -----
 
     #[test]
-    fn candidate_set_past_the_limit_is_rejected() {
-        let index = StubIndex::new([700_000]).with_saturated_candidates(invalid_pool_box(), true);
+    fn pools_or_candidates_past_their_limit_are_rejected() {
         let token_id = TokenId::from_bytes([3; 32]);
-
-        let result = IndexerPoolDiscovery::new(&index).discover(&token_id);
-
-        assert_eq!(result, Err(DiscoveryError::LimitExceeded));
-        assert_eq!(page_reads(&index), expected_bulk_read());
+        for (candidate, copies, pages) in [
+            (pool_box(3, 1), POOL_LIMIT + 1, 2),
+            (invalid_pool_box(), CANDIDATE_LIMIT as usize + 1, 20),
+        ] {
+            let index = StubIndex::new([700_000]).with_repeated(candidate, copies);
+            let result = IndexerPoolDiscovery::new(&index).discover(&token_id);
+            assert_eq!(result, Err(DiscoveryError::LimitExceeded));
+            assert_eq!(page_reads(&index), expected_page_reads(pages));
+        }
     }
 
     #[test]

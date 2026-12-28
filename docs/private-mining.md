@@ -158,9 +158,12 @@ Native wallet delivery uses the same queue:
 }
 ```
 
-Send that request to `POST /api/v1/wallet/transactions/send`. `type: "intent"`
-can build and sign using the unlocked node wallet, with a normal native intent
+Send that request to `POST /api/v1/wallet/transactions/send` on the wallet
+daemon (`[wallet] daemon_address`), with its `wallet-api-key` in the `api_key`
+header; the node answers this path with `410 wallet_moved`. See
+[the wallet credentials](wallet-setup.md). `type: "intent"`
+can build and sign using the daemon's unlocked wallet, with a normal native intent
 and `fee: "0"`. Omitting `delivery` retains the existing `broadcast` behavior;
 `privateOptions` requires explicit `mine_private` delivery. Signed imports do
-not require the node wallet to be unlocked, since the external wallet already
+not require that wallet to be unlocked, since the external wallet already
 provided the signature.

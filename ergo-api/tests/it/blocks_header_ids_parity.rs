@@ -192,6 +192,11 @@ async fn json_post(
         .method("POST")
         .uri(path)
         .header("content-type", "application/json")
+        // A direct local client has no request budget.
+        .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            [127, 0, 0, 1],
+            4_000,
+        ))))
         .body(Body::from(serde_json::to_vec(&body).unwrap()))
         .unwrap();
     let resp = app.oneshot(req).await.unwrap();

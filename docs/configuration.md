@@ -37,7 +37,8 @@ reward address (when supplied), and next steps. No mode prints the secret.
 | `explorer` | on | off | off | genesis |
 | `archival` | off | off | off | genesis |
 
-All presets enable the mempool and write `[node] state_type = "utxo"`,
+All presets enable the mempool and the daily rotating log in `<data_dir>/logs`
+(`[logging.file]`, 14 files kept), and write `[node] state_type = "utxo"`,
 `verify_transactions = true`, and `blocks_to_keep = -1`. Fast sync writes
 `[node.utxo] utxo_bootstrap = true`, `[node.nipopow] nipopow_bootstrap = true`
 and `p2p_nipopows = 2`. It avoids historical replay, with download time depending
@@ -114,22 +115,15 @@ Both templates enable the API on loopback with no credential. The dashboard,
 swagger and public REST work immediately; privileged routes stay closed until
 the operator configures their own key.
 
-### Unknown-key handling is per-section
+### Unknown keys
 
-Typo rejection (`deny_unknown_fields`) is applied per TOML section, not
-uniformly. An unknown key inside a strict section is a hard parse error;
-an unknown key inside a lenient section is silently ignored. This is
-worth knowing when a key seems to have no effect — check that its
-section rejects typos:
-
-| Strict (unknown key = error) | Lenient (unknown key ignored) |
-|---|---|
-| `[node]`, `[node.utxo]`, `[node.nipopow]`, `[mempool]`, `[indexer]`, `[wallet]`, `[voting]`, `[logging]`, `[logging.file]`, `[api]`, `[api.security]`, `[api.script]`, `[api.peer_details]` | top-level, `[peers]`, `[sync]`, `[store]`, `[chain]`, `[mining]` |
-
-**Upgrade:** Formerly ignored unknown keys in `[api]`, `[api.security]` and
-`[api.script]` now fail configuration loading and prevent startup. Remove
-unsupported keys or rename misspelled keys to their documented names in
-existing configs before upgrading.
+Every key and section name is checked. An unknown top-level key or section, and
+an unknown key in `[peers]`, `[sync]`, `[store]`, `[chain]` or `[mining]`, has no
+effect: the default stays in force and the node logs one warning per key at
+startup, `unknown key in the config file has no effect`. Look for it after
+editing the file; `netwrk = "testnet"` starts a mainnet node. In every other
+section an unknown key is a parse error that names the key and lists the valid
+ones, and the node does not start.
 
 ## Top-level keys
 
@@ -268,10 +262,39 @@ beyond loopback.
 | `bind` | string (socket addr) | `"127.0.0.1:9099"` | HTTP API bind address. Parsed at load; a malformed value is rejected. A non-loopback bind is rejected unless `public_bind = true`. |
 | `disabled` | bool | `false` | When `true`, the API server is not started. Both shipped templates use `false`. |
 | `public_bind` | bool | `false` | Permits binding a non-loopback address. A non-loopback `bind` without `public_bind = true` is rejected at load. See the security note below. |
-| `local_reverse_proxy` | bool | `false` | Declares a reverse proxy terminating on loopback in front of the API. When `true`, loopback peers lose the v1 rate-limit exemption, Admin requests use the remote warn-and-allow policy, and API transaction submissions use the public mempool budget. Proxied clients share limits by peer IP; see the security notes below. `X-Forwarded-For` is not trusted. |
+| `local_reverse_proxy` | bool | `false` | Declares a reverse proxy terminating on loopback in front of the API. When `true`, loopback peers lose the rate-limit exemption, Admin requests use the remote warn-and-allow policy, and API transaction submissions use the public mempool budget. Proxied clients share limits by peer IP; see the security notes below. `X-Forwarded-For` is not trusted. |
+| `local_reverse_proxy_compat_budget` | bool | `false` | With `local_reverse_proxy = true`, also charge the proxy's clients, as one address, for the Scala-compatible routes. Off by default: the proxy can limit each client, the node cannot tell them apart. |
 | `allowed_hosts` | array of string | `[]` | Extra `Host` header values the DNS-rebinding guard accepts, beyond `localhost` / `127.0.0.1` / `::1` / the literal `bind` address (always accepted on a loopback bind). An entry may include a port (`"example.com:9099"`) to pin it, or omit one to match any port. On a non-loopback bind, the guard only activates when this list is non-empty — see the security note below. |
 | `max_blocks_per_request` | integer | `1000` | Distinct header ids accepted per `POST /blocks/headerIds` or `POST /blockchain/block/byHeaderIds` request; accepts `1..=16384`. A larger request answers 400. |
 | `max_blocks_response_bytes` | integer | `67108864` | Serialized response budget, in bytes, for the same two routes (64 MiB); accepts `1048576..=4294967296`. Blocks are serialized one at a time and the request answers 400 as soon as the response would exceed the budget; no partial result is returned. |
+| `max_index_scan_rows` | integer | `5000000` | Index entries one `/blockchain/box/unspent/*` page may examine. Finding the unspent boxes of an address, ErgoTree, template or token walks its history from the requested end until the page is full, spent boxes included. |
+| `max_storage_rent_rows` | integer | `1000000` | Unspent boxes the height range of one `/blockchain/storageRent/*` request may hold. The `total` counts all of them, so this applies whatever the `limit`. |
+| `max_index_response_bytes` | integer | `67108864` | Serialized response budget, in bytes, for one page of boxes or transactions from `/blockchain/*` (64 MiB). |
+
+### `[api.http]`
+
+Deadlines and caps for connections to the API listener. The deadlines apply only
+while the node waits for the client. A request that is being answered has none of
+them, so mining long polls and WebSockets stay open, and a large download may take
+any time as long as the client keeps reading.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `header_read_timeout_secs` | integer | `15` | Time to receive the headers of a request, from its first byte or, on a new connection, from accept. |
+| `body_read_timeout_secs` | integer | `60` | Time to receive a whole request body. An incomplete body answers `400` and the connection is closed. |
+| `idle_timeout_secs` | integer | `75` | How long a kept-alive connection may wait for its next request. Raise it for a client that polls less often than this and does not reconnect. |
+| `write_stall_timeout_secs` | integer | `300` | How long a client may go without reading any of the response sent to it. Send buffers empty in large steps, so a download slower than about 5 kB/s can also reach it. |
+| `max_connections` | integer | `512` | Open API connections, WebSockets included; accepts `1..=65536`. One sixteenth of them (32 by default) is kept for loopback clients. A reverse proxy on the same host counts as one, so limit the connections it opens to the node (nginx: `max_conns`) to keep some free for local tools. |
+| `max_connections_per_ip` | integer | `128` | Open API connections of one non-loopback client (an IPv4 address or an IPv6 /64); accepts `1..=max_connections`, and defaults to `max_connections` when that is lower. |
+
+Timeouts accept `1..=86400` seconds. A connection above a cap is closed without an
+answer, and the node logs a warning at most once a minute.
+
+API connections, P2P connections and the databases share the process's limit on
+open files, so keep `max_connections` well below it (`ulimit -n`; often 1024 for a
+systemd service). The shipped `deploy/ergo-node.service` sets
+`LimitNOFILE=65536`. A reverse proxy on another host connects from one address:
+raise `max_connections_per_ip` if it opens more than 128 connections.
 
 ### Webhook state
 
@@ -398,6 +421,13 @@ and `readiness`.
 
 ### `[api.limits]` and `[api.readiness]`
 
+Each client address has two token buckets. `refill_per_sec` and `burst` size the
+one of `/api/v1/*`; `compat_refill_per_sec` and `compat_burst` size the one of the
+Scala-compatible routes (`/info`, `/blocks*`, `/blockchain/*`, `/transactions*`,
+`/utxo/*`, `/peers/*`, `/nipopow/*`, `/script/*`, `/utils/*`, `/emission/*`,
+`GET /api/v1/indexer/status` and `GET /api/v1/transactions/{txId}/detail`). The
+weights apply to both. An empty bucket answers `429` with `Retry-After`.
+
 | Limit key | Default | Meaning |
 |---|---|---|
 | `refill_per_sec` | `20.0` | Tokens added per second. |
@@ -405,8 +435,24 @@ and `readiness`.
 | `cheap_weight` | `1.0` | Tokens per cheap read. |
 | `heavy_weight` | `4.0` | Tokens per heavy read. |
 | `compute_weight` | `10.0` | Tokens per compute request. |
+| `compat_refill_per_sec` | `200.0` | Tokens added per second for the Scala-compatible routes. |
+| `compat_burst` | `1000.0` | Maximum bucket size for those routes. |
 | `max_tracked_ips` | `65536` | Bucket table bound (`1..1000000`). |
 | `idle_prune_after_secs` | `600` | Idle bucket retention (`1..86400`). |
+
+On the Scala-compatible routes, lookups are cheap reads, paged and header-range
+reads are heavy reads, and transaction submission, checks and script compilation
+are compute. A read that returns many rows also pays one token per 64 rows it asks
+for: a header, box or token is one row, a resolved transaction eight, a full block
+64. A 16,384-header `/blocks/chainSlice` therefore costs 260 tokens. No request
+costs more than a full bucket.
+
+Not charged on those routes: loopback clients, a reverse proxy included (unless
+both `local_reverse_proxy` and
+`local_reverse_proxy_compat_budget = true`), and requests that send a configured API credential
+in the `api_key` header, whatever its scopes. Give a pool, wallet daemon or indexer
+on another host a credential, or raise the two `compat_` values. `/mining/*`,
+`POST /blocks` and the other key-gated routes have no request budget.
 
 | Readiness key | Default | Meaning |
 |---|---|---|
@@ -442,10 +488,23 @@ returns HTTP 503 with `Retry-After: 1`. A response timeout or disconnected clien
 does not stop an accepted blocking job: it retains its slot until execution
 finishes, and shutdown drains accepted jobs. Point and scan read lanes use
 sixteen/four running jobs and sixty-four/sixteen waiting jobs respectively.
+The Scala-compatible routes have their own lanes: sixteen indexer lookups and
+eight paged, header-range or full-block batch reads run at once, up to 1,024 of
+each wait at most ten seconds, and a read that takes over thirty seconds answers
+`504`.
 These resource limits are code defaults rather than TOML keys.
 
 Scala-compatible P2S/P2SH compilation accepts at most 65536 bytes of `source`
 (the same cap as `/api/v1/script/compile`); a longer source answers 400.
+
+#### `/blockchain` pages
+
+A page that would go over `[api] max_index_scan_rows`, `max_storage_rent_rows` or
+`max_index_response_bytes` answers `400 bad-request` naming the limit, and no
+partial page. Ask for a smaller `limit`, or a narrower height range for storage
+rent. On mainnet at the end of 2026 the defaults refuse the unspent page of the
+miner fee contract (over eight million boxes), storage-rent ranges reaching more
+than about a year ahead, and pages of many thousand transactions.
 
 #### Batch-by-id routes
 
@@ -513,13 +572,14 @@ Consequences:
   loopback API bind.** This flag does not authenticate clients or unlock privileged
   routes; configure client authentication at the proxy separately. Client identity comes only from the real peer socket;
   the node never trusts `X-Forwarded-For`. All clients through the same proxy
-  peer IP (usually `127.0.0.1`, or `::1`) share **one v1 governor bucket**:
-  default burst 40 tokens, refill 20 tokens/second, Compute requests costing
-  10 tokens each. Direct local operator access also loses its loopback
-  exemption and shares that bucket when using the same peer IP. Apply
-  per-client rate limits at the proxy and size aggregate traffic for this
-  budget. Raising governor limits requires changing the server's
-  `GovernorConfig`; these limits are not currently exposed in TOML.
+  peer IP (usually `127.0.0.1`, or `::1`) share **one bucket for `/api/v1/*`**
+  (default burst 40 tokens, refill 20 tokens/second, Compute requests costing
+  10 tokens each). The Scala-compatible routes have no budget behind the proxy
+  unless `local_reverse_proxy_compat_budget = true`; then all its clients share
+  one there too (burst 1000, refill 200 tokens/second). Direct local operator access also loses its
+  loopback exemption and shares those buckets when using the same peer IP. Apply
+  per-client rate limits at the proxy, size aggregate traffic for this budget,
+  and raise it in `[api.limits]` for a busy public node.
 - **Realtime connections also share the proxy's peer IP.** The fixed
   `MAX_SOCKETS_PER_IP = 16` cap applies across all proxied clients using that
   IP, including direct local connections from that IP. This socket cap uses
@@ -776,7 +836,7 @@ never opens wallet secrets; its former wallet routes return `410` with
 |---|---|---|---|
 | `default_level` | string | `"info"` | Tracing filter used when the `RUST_LOG` environment variable is unset. Validated as a filter expression; an invalid value is rejected. `RUST_LOG` takes precedence at runtime. |
 | `format` | string | `"text"` | Log output format: `"text"` (line-oriented) or `"json"` (one object per line). An unknown value is rejected. |
-| `file` | table | none | Presence of a `[logging.file]` table enables rolling-file output. Absent = stderr only. |
+| `file` | table | none | Presence of a `[logging.file]` table enables rolling-file output; `ergo-node init` writes one. Absent = stderr only. |
 
 ### `[logging.file]`
 
