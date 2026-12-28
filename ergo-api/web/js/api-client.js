@@ -196,9 +196,16 @@ function walletPost(path, body) {
   });
 }
 
+// Every node has a status, so "not found" is an error here and not an answer.
+// Rejects with a ReadError, so an error answer is not taken for a lost node.
+async function getStatus() {
+  const status = await lookupJson('/api/v1/status');
+  if (!status) throw new ReadError(404, 'not found');
+  return status;
+}
+
 export const api = {
-  // Rejects with a ReadError, so an error answer is not taken for a lost node.
-  status: () => lookupJson('/api/v1/status'),
+  status: getStatus,
   info: () => getJson('/api/v1/info'),
   sync: () => getJson('/api/v1/sync'),
   // Local heights against the heights peers report.

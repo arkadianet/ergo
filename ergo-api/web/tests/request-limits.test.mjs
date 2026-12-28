@@ -42,6 +42,9 @@ test('storage-rent pages report the limit instead of a failure', async () => {
 test('a failed status read rejects with its code', async () => {
   answer(500, { reason: 'internal-error' });
   await assert.rejects(api.status(), { status: 500 });
+  // A proxy or another program that has no such route is not a node.
+  answer(404, { reason: 'not-found' });
+  await assert.rejects(api.status(), { status: 404 });
 });
 
 test('a node without a search index is not asked about it on every tick', async () => {
