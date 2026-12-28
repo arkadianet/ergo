@@ -26,9 +26,10 @@ services:
       - /tmp:size=64m,mode=1777
     # No memory limit unless ERGO_NODE_MEMORY sets one, such as 8g. It is a hard
     # limit: the kernel kills the node when it needs more, so leave room above
-    # the [store] and [indexer] cache budgets.
+    # the [store] and [indexer] cache budgets. No process limit is set here:
+    # Compose would refuse to combine it with deploy.resources in your own
+    # override file.
     mem_limit: ${ERGO_NODE_MEMORY:-0}
-    pids_limit: 4096
     ulimits:
       nofile:
         soft: 65536

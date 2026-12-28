@@ -37,6 +37,10 @@ class ContainerFiles(unittest.TestCase):
         for sources in re.findall(r"(?m)^COPY --chmod=\d+ (.+) \S+$", (ROOT / "deploy/Dockerfile.release").read_text()):
             self.assertLessEqual(set(sources.split()), archive)
 
+    def test_compose_leaves_limits_to_an_override_file(self):
+        # Compose refuses a file that sets pids_limit when an override uses deploy.resources.
+        self.assertNotIn("\n    pids_limit:", (ROOT / "deploy/compose.yml").read_text())
+
     def test_archive_lists_every_deploy_file(self):
         files = {path.relative_to(ROOT).as_posix() for path in (ROOT / "deploy").rglob("*") if path.is_file()}
         # The archive holds deploy/Dockerfile.release as Dockerfile.

@@ -52,6 +52,15 @@ wait_for healthy ergo-node-smoke
 docker stop -t 60 ergo-node-smoke > /dev/null
 [ "$(docker inspect -f '{{.State.ExitCode}}' ergo-node-smoke)" = 0 ]
 
+echo "== Compose file with an operator's own limits"
+override="$work/compose.override.yml"
+accepts_override() { docker compose -f "$work/deploy/compose.yml" -f "$override" config -q; }
+printf 'services: {node: {deploy: {resources: {limits: {memory: 16g, pids: 2000}}}}}\n' > "$override"
+accepts_override
+printf 'services: {node: {mem_limit: 16g, pids_limit: 2000}}\n' > "$override"
+accepts_override
+rm "$override"
+
 echo "== Compose file from the archive"
 use_devnet "$work/deploy/ergo-node.container.toml"
 export ERGO_NODE_IMAGE=$image
