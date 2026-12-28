@@ -24,8 +24,13 @@ config templates and docs. These six platforms are built by the
 | macOS Intel | `ergo-x86_64-apple-darwin.tar.gz` |
 | Windows x86-64, MSVC | `ergo-x86_64-pc-windows-msvc.zip` |
 
-Verify it against the release's `SHA256SUMS`, for example
-`sha256sum --ignore-missing -c SHA256SUMS` on Linux.
+For Debian 12, Ubuntu 22.04 and later there is also a
+[`.deb` package](docs/deployment.md#debian-and-ubuntu-package), and for containers a
+[Compose file](docs/deployment.md#container-image-and-compose).
+
+Verify a download against the release's `SHA256SUMS`, for example with
+`sha256sum --ignore-missing -c SHA256SUMS` on Linux. Releases after 0.17.0 also carry
+signed [build provenance](docs/release-quickstart.md) that `gh attestation verify` checks.
 
 ### Run
 
@@ -130,7 +135,7 @@ secret. See [API authentication](docs/configuration.md#apisecurity).
 
 ### Run as a service
 
-Linux systemd and Docker Compose packages are included. Systemd uses an unprivileged user and persistent state.
+A Debian package, a systemd unit and a Docker Compose file are available. Systemd uses an unprivileged user and persistent state.
 Compose keeps data in a named volume and publishes the API on host loopback. Follow [deployment instructions](docs/deployment.md).
 
 ### Upgrading
@@ -223,6 +228,8 @@ Read [contribution rules](CONTRIBUTING.md#test-conventions) and [compatibility p
 
 - [Release quickstart](docs/release-quickstart.md) · [Configuration](docs/configuration.md)
 - [Operating and modes](docs/operating.md) · [Deployment](docs/deployment.md)
+- [Metrics, alerts and dashboard](docs/metrics.md) · [Public API behind a proxy](docs/reverse-proxy.md)
+- [Guide for exchanges and pools](docs/integrators.md)
 - [Offline recovery](docs/operator-recovery.md) · [Operator controls](docs/operator-controls.md)
 - [Mining](docs/operator-mining.md) · [Lithos](docs/lithos.md) · [Wallet mining jobs](docs/miner-wallet-jobs.md)
 - [Events and webhooks](docs/events.md) · [Logging](docs/logging.md) · [Release notes](CHANGELOG.md)

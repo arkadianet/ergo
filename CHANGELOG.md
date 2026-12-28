@@ -20,14 +20,23 @@ A node started from a NiPoPoW proof and a UTXO snapshot now syncs through to the
 
 The REST API gets connection deadlines, a request budget on its Scala-compatible routes and size limits on `/blockchain` pages. Config keys that have no effect are named at startup.
 
+Releases are signed with build provenance and come with `.deb` packages. Alert rules, a Grafana dashboard, an nginx example and a guide for exchanges and pools are new.
+
 Upgrade notes:
 
 - A config that started 0.17.0 starts this version. Look for `unknown key in the config file` in the log: such a key never had an effect.
 - Clients on another host, on the host of the Docker Compose setup, or behind one NAT address share 200 request tokens per second (burst 1000) on the Scala-compatible routes and 128 connections. Give a busy client an `api_key`, or raise `compat_refill_per_sec` and `compat_burst` in `[api.limits]` and `max_connections_per_ip` in `[api.http]`. Loopback clients and a reverse proxy on the same host have no request budget there.
+- Installing the `.deb` over a manual installation changes nothing about the running node until you remove the old unit and binary. The [deployment guide](docs/deployment.md#debian-and-ubuntu-package) lists the commands. Configuration and data stay where they are.
 - An API client that keeps a connection idle for more than 75 seconds has to reconnect, or `[api.http] idle_timeout_secs` has to be raised.
 
 ### Added
 
+- **Signed build provenance for every release file.** `gh attestation verify FILE --repo arkadianet/ergo` shows that this repository's release workflow built the file, and from which commit. Nothing is published when signing fails.
+- **Debian packages for amd64 and arm64**, for Debian 12, Ubuntu 22.04 and later. They install the three programs of the Linux archive with both systemd units, start nothing by themselves, keep an existing configuration, and never delete data.
+- **A container setup in the Linux release archives.** `docker compose -f deploy/compose.yml up -d --build` packages the archive's own programs. In 0.17.0 the Compose file worked only from a source checkout. Both images now contain `ergo-walletd`, and their base images are pinned by digest.
+- **Prometheus alert rules and a Grafana dashboard** in `deploy/`, and a [description of every metric](docs/metrics.md).
+- **An nginx example for a public API** with limits for each client, and [a guide](docs/reverse-proxy.md) to what it covers and what it does not.
+- **[A guide for exchanges, pools and other services](docs/integrators.md)**: following the chain, detecting deposits, sending payments and tracking them.
 - **A startup warning when `nipopow_bootstrap = true`.** It states where the header chain below the proof comes from, what the node checks about it and what it does not, and what to compare with a trusted node.
 - **`[api.http]`: deadlines and caps for API connections.** The listener closes a connection that does not finish its headers in 15 s or its body in 60 s, does not start its next request in 75 s, or reads nothing of a response for 300 s. It holds at most 512 connections, 128 per client address other than loopback. Connections used to stay open as long as the client kept them, in any number. Requests being answered, WebSockets and downloads that make progress have no deadline.
 - **A request budget per client address on the Scala-compatible routes.** `/info`, `/blocks*`, `/blockchain/*`, `/transactions*`, `/utxo/*`, `/peers/*`, `/nipopow/*`, `/script/*`, `/utils/*` and `/emission/*` answer `429` with `Retry-After` above it, and a read that asks for many rows costs more. `[api.limits] compat_refill_per_sec` (200) and `compat_burst` (1000) set the size. Loopback clients, requests with a configured `api_key`, and the key-gated routes, `/mining/*` included, are not charged. `[api] local_reverse_proxy_compat_budget = true` charges the clients behind a local reverse proxy, as one.
@@ -45,6 +54,7 @@ Upgrade notes:
 
 ### Fixed
 
+- **`docker build` from a source checkout works again.** It failed because `ergo-wallet` was built without the feature it needs.
 - **A node started from a NiPoPoW proof syncs past the first 128-block difficulty boundary above it.** The difficulty calculation needs headers from up to 1,024 blocks back. The node looked for them only through parent links, which end where the proof skips a height, and headers stopped there. It now keeps the proof's own chain and reads the older headers from it. A header missing from both is requested from peers.
 - **The first block after a UTXO snapshot is accepted on a node started from a NiPoPoW proof.** That block starts a voting epoch, and the node stopped with "parent header not found" while counting votes in headers it does not hold. The count is not used for the first epoch start a node applies, so it is skipped there. Later epoch starts are counted as before.
 - **A fast sync can be stopped after the proof is applied and before the snapshot is installed.** The data directory then refused to open with a `HEADER_CHAIN_INDEX` coverage gap. An affected directory is corrected the next time it is opened. An unfinished snapshot download starts over.
