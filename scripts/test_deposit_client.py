@@ -6,8 +6,10 @@ the same books each time.
 """
 
 from collections import Counter
+import contextlib
 import http.server
 import json
+import os
 from pathlib import Path
 import random
 import re
@@ -27,6 +29,7 @@ from deposit_client import Client, Node, Retry, Stop  # noqa: E402
 RECORDING = ROOT / "test-vectors/integrators/private-chain.json"
 GUIDE = ROOT / "docs/integrators.md"
 ERG, CONFIRMATIONS = 10**9, 5
+SEEDS = int(os.environ.get("SEEDS", 60))  # random chains per run
 # Addresses of the keys 2, 3 and 4 with the prefix that private chains share with testnet.
 ALICE = "3Wx7RBzPFfioa8pALGrSkr5XNp9z1NS7Cc2BGrwxFuDxZqPb34e3"
 BOB = "3WxVxK1CMJo8KbBYrwiip1gM2M8GGURrCshtvUmxmrcwDLVmyViV"
@@ -56,6 +59,9 @@ EXPECTED = {
     "second transaction sent": (15, -15, 0, 1, None),
     "the first one is in a block": (15, -15, 0, 1, None),
     "the second one is final": (15, -15, 0, 1, 2),
+    "a payment that will be cancelled": (10, -15, 0, 1, 2),
+    "cancelled, but not final": (10, -15, 0, 1, 2),
+    "the money is given back": (15, -15, 0, 1, 2),
     "the node was restarted": (15, -15, 0, 1, 2),
     "newest block before the pause": (15, -15, 0, 1, 2),
     "after a long pause": (17, -15, 0, 1, 2),
@@ -65,7 +71,7 @@ EXPECTED = {
 def check(moment, client):
     """The books of the client at a moment of the recording. The private-chain script uses it too."""
     balances, transactions = client.balances(), {}
-    for tx_id, payment in client.db.execute("SELECT tx_id, payment FROM transactions ORDER BY rowid"):
+    for tx_id, payment in client.db.execute("SELECT tx_id, payment FROM transactions ORDER BY attempt"):
         transactions.setdefault(payment, []).append(tx_id)
     final = [client.final(payment) and transactions[payment].index(client.final(payment)) + 1
              for payment in ("P1", "P2")]
@@ -214,7 +220,8 @@ class World(Node):
     def __init__(self, seed):
         self.random, self.blocks, self.calm = random.Random(seed), {"0" * 64: (0, None, [])}, False
         self.asked_tip, self.requests, self.synced = None, [], True
-        self.deposits, self.applied, self.on_request = {}, "0" * 64, lambda: None
+        self.payments, self.applied, self.on_request = {}, "0" * 64, lambda path: None
+        self.left, self.switching = [], []  # tips that were replaced; blocks still to apply in a switch
         for _ in range(20):
             self.extend()
 
@@ -228,47 +235,91 @@ class World(Node):
             header_id = self.blocks[header_id][1]
 
     def held(self, header_id=None):
-        """Transactions and the boxes they spend, in this block and its ancestors: id -> height."""
+        """Transactions in this block and its ancestors: id -> height."""
         return {tx: self.blocks[block][0] for block in self.chain(header_id) for tx in self.blocks[block][2]}
 
+    def new_id(self):
+        return f"{self.random.getrandbits(256):064x}"
+
+    def add(self, parent, transactions=()):
+        header_id = self.new_id()
+        self.blocks[header_id] = self.blocks[parent][0] + 1, parent, list(transactions)
+        return header_id
+
     def extend(self):
-        held = self.held()
-        spent = {box for tx in held for box in self.deposits[tx][0]}
-        chosen = []
-        for tx, (inputs, _) in self.deposits.items():
-            if tx not in held and not spent & set(inputs) and self.random.random() < 0.5:
+        held = set(self.held())
+        spent, chosen = {box for tx in held for box in self.payments[tx][0]}, []
+        for tx, (inputs, _, _) in self.payments.items():
+            known = all(":" not in box or box.split(":")[0] in held for box in inputs)
+            if tx not in held and known and not spent & set(inputs) and self.random.random() < 0.5:
                 chosen.append(tx)
+                held.add(tx)
                 spent |= set(inputs)
-        header_id = f"{self.random.getrandbits(256):064x}"
-        self.blocks[header_id] = self.blocks[self.applied][0] + 1, self.applied, chosen
-        self.applied = header_id
+        self.applied = self.add(self.applied, chosen)
 
     def back(self, count):
         for _ in range(min(count, self.blocks[self.applied][0] - 11)):
             self.applied = self.blocks[self.applied][1]
 
     def change(self):
-        what = self.random.random()
+        if self.switching:
+            self.applied = self.switching.pop()
+            return
+        what, before = self.random.random(), self.applied
         if what < 0.35:
             self.extend()
-        elif what < 0.65:  # another branch
+        elif what < 0.6:  # another branch, higher, as high or lower
             depth = self.random.choice((1, 1, 2, 3, 6, 9))
             self.back(depth)
-            for _ in range(depth + self.random.choice((0, 1, 1, 2))):
+            for _ in range(max(1, depth + self.random.choice((-2, 0, 1, 1, 2)))):
                 self.extend()
-        elif what < 0.7:  # restarted before the newest blocks were on disk, or in the middle of a switch
+        elif what < 0.7 and self.left:  # a branch comes back
+            self.applied = self.random.choice(self.left[-4:])
+        elif what < 0.75:  # restarted before the newest blocks were on disk
             self.back(self.random.choice((1, 2)))
-        elif what < 0.85:  # a customer pays; sometimes the same money is promised twice
-            boxes = [box for tx in self.deposits for box in self.deposits[tx][0]] or ["0"]
-            inputs = [self.random.choice(boxes) if self.random.random() < 0.3 else f"{self.random.getrandbits(256):x}"]
-            outputs = [(self.random.choice((ALICE, BOB, PAYEE)), self.random.randrange(1, 100))
-                       for _ in range(self.random.randrange(1, 4))]
-            self.deposits[f"{self.random.getrandbits(256):064x}"] = inputs, outputs
+        elif what < 0.9:
+            self.pay()
+        if self.applied != before and 0.35 <= what < 0.7:
+            self.left.append(before)
+            if self.random.random() < 0.5:  # the node shows every step of the switch
+                old, self.switching = set(self.chain(before)), []
+                for block in self.chain():
+                    self.switching.append(block)
+                    if block in old:
+                        break
+                self.applied = self.switching.pop()
+
+    def pay(self):
+        """A customer pays, sometimes the same money twice; or a miner charges rent; or you move a deposit."""
+        rent, others = {}, [(self.random.choice((ALICE, BOB, PAYEE)), self.random.randrange(1, 100))
+                            for _ in range(self.random.randrange(1, 4))]
+        kind, old = self.random.random(), list(self.payments)
+        if kind < 0.3 and old:
+            tx = self.random.choice(old)
+            _, outputs, _ = self.payments[tx]
+            index, again = self.random.randrange(len(outputs)), self.random.randrange(len(others))
+            inputs = [f"{tx}:{index}"]
+            if kind < 0.2:
+                others[again], rent = (outputs[index][0], max(1, outputs[index][1] - 1)), {0: again}
+            elif outputs[index][0] == PAYEE or index not in self.new_money(tx):
+                return
+        else:
+            boxes = [box for tx in old for box in self.payments[tx][0] if ":" not in box] or ["0"]
+            inputs = [self.random.choice(boxes) if self.random.random() < 0.3 else self.new_id()]
+        self.payments[self.new_id()] = inputs, others, rent
+
+    def new_money(self, tx):
+        """What a customer has to get for this transaction: output index -> address and value."""
+        inputs, outputs, rent = self.payments[tx]
+        if ":" in inputs[0] and not rent:
+            return {}
+        return {index: output for index, output in enumerate(outputs)
+                if output[0] != PAYEE and index not in rent.values()}
 
     # ---- the answers ----
 
     def call(self, path, body=None):
-        self.on_request()
+        self.on_request(path)
         if body is not None:
             return 200, 1, {}
         if not self.calm:
@@ -276,10 +327,12 @@ class World(Node):
                 self.change()
             if self.random.random() < 0.02:
                 raise Retry("no answer")
+            if self.random.random() < 0.05:
+                return self.random.choice((429, 503, 504)), 1, {}
         kind, header_id = path.split("/")[-1], path.split("/")[5:6]
         self.requests.append(kind)
         if kind == "readiness":
-            return (503 if not self.synced or not self.calm and self.random.random() < 0.05 else 200), 1, {}
+            return (200 if self.synced else 503), 1, {}
         if kind == "tip":
             self.asked_tip = self.applied
             return 200, 1, {"best_full_block": {"height": self.blocks[self.applied][0], "header_id": self.applied}}
@@ -289,33 +342,46 @@ class World(Node):
         return 200, 1, {"header_id": header_id[0], "height": height, "parent_id": parent}
 
     def transaction(self, tx_id):
-        inputs, outputs = self.deposits[tx_id]
-        return {"tx_id": tx_id, "inputs": [{"box_id": box} for box in inputs],
+        inputs, outputs, rent = self.payments[tx_id]
+        return {"tx_id": tx_id, "inputs": [spend(box, rent.get(position)) for position, box in enumerate(inputs)],
                 "outputs": [{"box_id": f"{tx_id}:{index}", "address": address, "value": str(value), "assets": []}
                             for index, (address, value) in enumerate(outputs)]}
+
+
+def spend(box_id, rent=None):
+    """An input as the node shows it. `rent`: it was charged for storage and is this output now."""
+    proof = {"proof_bytes": "ab", "extension": {}} if rent is None else {
+        "proof_bytes": "", "extension": {"127": bytes([3, 2 * rent]).hex()}}
+    return {"box_id": box_id, "spending_proof": proof}
 
 
 class Modelled(Case):
     """Random chains, with deaths of the client and changes of the chain at every point."""
 
-    def watch(self, world):
-        """At every request: what is in the database now must be allowed by the tip that the client has read."""
+    def watch(self, world, other):
+        """At every request: what changed in the database must be allowed by the tip that the client has read.
+
+        Sometimes the second copy does a whole round in between.
+        """
         reader = sqlite3.connect(self.path)
         self.addCleanup(reader.close)
-        checked, version = 0, None
+        checked, version, rows, busy = 0, None, [], False
 
         def look():
-            nonlocal checked, version
+            nonlocal checked, version, rows
             before, version = version, reader.execute("PRAGMA data_version").fetchone()
             if version == before:
                 return
-            rows = reader.execute("SELECT height, header_id FROM blocks ORDER BY height").fetchall()
+            old, rows = rows, reader.execute("SELECT height, header_id FROM blocks ORDER BY height").fetchall()
             for (_, below), (_, above) in zip(rows, rows[1:]):
                 self.assertEqual(world.blocks[above][1], below, "the rows are one chain")
+            if removed := {header_id for _, header_id in old} - {header_id for _, header_id in rows}:
+                self.assertFalse(removed & set(world.chain(world.asked_tip)), "these blocks were not replaced")
+                self.assertNotIn(world.asked_tip, [header_id for _, header_id in old], "a lower tip replaces nothing")
             for (reference, total, count) in reader.execute(
                     "SELECT reference, sum(amount), sum(amount > 0) - sum(amount < 0) FROM ledger GROUP BY reference"):
                 tx_id, index = reference.split(":")
-                self.assertIn((total, count), ((0, 0), (world.deposits[tx_id][1][int(index)][1], 1)))
+                self.assertIn((total, count), ((0, 0), (world.new_money(tx_id)[int(index)][1], 1)))
             entries = reader.execute("SELECT entry, reference FROM ledger WHERE amount > 0 AND entry > ?", (checked,))
             new = entries.fetchall()
             if new:
@@ -323,7 +389,23 @@ class Modelled(Case):
                 held, height = world.held(world.asked_tip), world.blocks[world.asked_tip][0]
                 for checked, reference in new:
                     self.assertGreaterEqual(height - held[reference.split(":")[0]] + 1, CONFIRMATIONS)
-        world.on_request = look
+
+        def interrupt(_):
+            nonlocal busy
+            look()
+            if not busy and not world.calm and world.random.random() < 0.05:
+                busy, mine = True, (world.asked_tip, world.requests)
+                world.requests = []
+                try:
+                    for _ in range(world.random.choice((1, 1, 2, 3))):
+                        with contextlib.suppress(Retry):
+                            other.start(10)
+                            other.round()
+                        look()
+                        world.change()
+                finally:
+                    busy, (world.asked_tip, world.requests) = False, mine
+        world.on_request = interrupt
 
     def rounds(self):
         for _ in range(200):
@@ -339,16 +421,22 @@ class Modelled(Case):
                 self.open(self.client.node)
         raise AssertionError("the client never finished a round")
 
+    def second_copy(self, world):
+        other = Client(world, self.path, CONFIRMATIONS, warn=self.warnings.append)
+        other.db.execute("PRAGMA synchronous = OFF")
+        self.addCleanup(other.db.close)
+        return other
+
     def test_random_chains(self):
         totals = Counter()
-        for seed in range(60):
+        for seed in range(SEEDS):
             with self.subTest(seed=seed):
                 self.path = self.directory / f"{seed}.db"
                 world = World(seed)
                 self.open(world)
                 self.client.add_address(ALICE, "alice")
                 self.client.add_address(BOB, "bob")
-                self.watch(world)
+                self.watch(world, self.second_copy(world))
                 for _ in range(12):
                     self.events, self.die_at = 0, world.random.choice((None, world.random.randrange(1, 60)))
                     self.rounds()
@@ -360,21 +448,20 @@ class Modelled(Case):
                     world.extend()
                 self.rounds()
                 self.rounds()  # the first one can end with a reversal to review
-                height, held, wanted = world.blocks[world.applied][0], world.held(), Counter()
-                for tx_id, included in held.items():
-                    if height - included + 1 >= CONFIRMATIONS and included > 10:
-                        for address, value in world.deposits[tx_id][1]:
-                            if address != PAYEE:
-                                wanted[{ALICE: "alice", BOB: "bob"}[address], "ERG"] += value
+                height, wanted = world.blocks[world.applied][0], Counter()
+                for tx_id, included in world.held().items():
+                    if height - included + 1 >= CONFIRMATIONS:
+                        for address, value in world.new_money(tx_id).values():
+                            wanted[{ALICE: "alice", BOB: "bob"}[address], "ERG"] += value
                 self.assertEqual(+self.client.balances(), +wanted)
-                totals.update(credits=len(wanted), **dict(self.client.db.connection.execute(
+                totals.update(dict(self.client.db.connection.execute(
                     "SELECT kind, count(*) FROM ledger GROUP BY kind").fetchall()))
         self.assertGreater(min(totals["deposit"], totals["reversal"]), 25, totals)
 
     def test_a_lower_tip_on_the_same_chain_replaces_nothing(self):
         world = World(1)
         world.calm = True
-        world.deposits["ab" * 32] = ["1"], [(ALICE, 50)]
+        world.payments["ab" * 32] = ["1"], [(ALICE, 50)], {}
         client = self.open(world)
         client.add_address(ALICE, "alice")
         client.start(15)
@@ -398,6 +485,35 @@ class Modelled(Case):
             client.round()
         self.assertEqual((world.requests, client.newest()[0]), (["readiness"], 15))
 
+    def test_a_block_that_the_node_no_longer_has_is_not_skipped(self):
+        world = World(1)
+        world.calm = True
+        client = self.open(world)
+        client.start(15)
+        pruned, call = world.blocks[world.blocks[world.applied][1]][1], world.call
+        with unittest.mock.patch.object(world, "call", lambda path, body=None: (
+                404, 1, {}) if path.endswith(f"{pruned}/transactions") else call(path, body)):
+            for _ in range(2):
+                with self.assertRaisesRegex(Retry, "404"):
+                    client.round()
+        self.assertLess(client.newest()[0], 18)
+        self.rounds()
+        self.assertEqual(client.newest()[1], world.applied)
+
+    def test_a_node_that_restarts_after_it_was_ready_does_not_stop_the_client(self):
+        world = World(1)
+        world.calm = True
+        client, call = self.open(world), world.call
+        client.start(15)
+        unborn = Client(world, self.directory / "new.db")
+        self.addCleanup(unborn.db.close)
+        with unittest.mock.patch.object(world, "call", lambda path, body=None: (200, 1, {
+                "best_full_block": {"height": 0, "header_id": ""}}) if path.endswith("/tip") else call(path, body)):
+            for step in unborn.start, client.round:
+                with self.assertRaisesRegex(Retry, "just started"):
+                    step()
+        self.assertTrue(client.round())
+
     def test_a_node_with_another_chain_stops_the_client(self):
         world = World(1)
         world.calm = True
@@ -408,7 +524,7 @@ class Modelled(Case):
         world.back(5)
         for _ in range(9):
             world.extend()
-        with self.assertRaisesRegex(Stop, "does not contain the first stored block"):
+        with self.assertRaisesRegex(Stop, "none of the newest 3 stored blocks"):
             client.round()
         self.assertEqual(client.newest(), before)
 
@@ -423,7 +539,7 @@ class Modelled(Case):
         before = client.newest()
         world.back(deposit_client.MAX_UNDO + 1)
         world.extend()
-        with self.assertRaisesRegex(Stop, "more than the node can follow"):
+        with self.assertRaisesRegex(Stop, "none of the newest 201 stored blocks"):
             client.round()
         self.assertEqual(client.newest(), before)
 
@@ -432,11 +548,9 @@ class Modelled(Case):
         world.calm = True
         client = self.open(world)
         client.start(15)
-        other = Client(world, self.path, CONFIRMATIONS, warn=self.warnings.append)
-        self.addCleanup(other.db.close)
-        reads = 0
+        other, reads = self.second_copy(world), 0
 
-        def interrupt():
+        def interrupt(_):
             nonlocal reads
             reads += 1
             if reads == 5:
@@ -444,8 +558,42 @@ class Modelled(Case):
         world.on_request = interrupt
         with self.assertRaisesRegex(Retry, "another copy"):
             client.round()
-        world.on_request = lambda: None
+        world.on_request = lambda path: None
         self.assertTrue(client.round())
+
+    def test_a_branch_that_comes_back_during_the_walk(self):
+        """A second copy removes rows and adds them again while the first one looks for them."""
+        world = World(1)
+        world.calm = True
+        world.payments["ab" * 32] = ["1"], [(ALICE, 50)], {}
+        client, common = self.open(world), world.applied
+        client.add_address(ALICE, "alice")
+        client.start(15)
+        first = kept = world.add(common, ["ab" * 32])
+        fork = common
+        for _ in range(CONFIRMATIONS):
+            kept, fork = world.add(kept), world.add(fork)
+        fork, newer, other = world.add(fork), world.add(kept), self.second_copy(world)
+
+        def follow(tip):
+            world.on_request, world.applied = lambda path: None, tip
+            for _ in range(2):  # the first round can end with a reversal to review
+                other.round()
+                other.reviewed(10**6)
+            world.on_request = switch
+
+        def switch(path):
+            if path.endswith(newer):
+                follow(fork)
+            elif path.endswith(first):
+                follow(kept)
+                world.applied = newer
+        follow(kept)
+        world.applied = newer
+        with contextlib.suppress(Retry):
+            client.round()
+        follow(newer)
+        self.assertEqual([amount for amount, in client.db.execute("SELECT amount FROM ledger")], [50, -50, 50])
 
 
 class Books(Case):
@@ -459,9 +607,9 @@ class Books(Case):
         self.client.start(15)
         self.client.round()
 
-    def record(self, address, box_id="b1", value="5", assets=(), inputs=("x",)):
+    def record(self, address, box_id="b1", value="5", assets=(), inputs=(spend("x"),)):
         with self.client.transaction() as db:
-            self.client.record(db, 20, {"tx_id": "tx " + box_id, "inputs": [{"box_id": box} for box in inputs], "outputs": [
+            self.client.record(db, 20, {"tx_id": "tx " + box_id, "inputs": inputs, "outputs": [
                 {"box_id": box_id, "address": address, "value": value,
                  "assets": [{"token_id": token, "amount": amount} for token, amount in assets]}]})
         return self.client.db.execute("SELECT box_id, asset, amount FROM deposits ORDER BY box_id, asset").fetchall()
@@ -474,8 +622,24 @@ class Books(Case):
     def test_moving_a_deposit_is_not_a_new_deposit(self):
         self.client.add_address(ALICE, "alice")
         self.record(ALICE)
-        self.assertEqual(self.record(ALICE, box_id="b2", inputs=("b1",)), [("b1", "ERG", 5)])
-        self.assertIn("not credited", self.warnings[0])
+        self.assertEqual(self.record(ALICE, box_id="b2", inputs=[spend("x"), spend("b1")]), [("b1", "ERG", 5)])
+        self.assertIn("your own transfer", self.warnings[0])
+
+    def test_storage_rent_is_not_a_new_deposit(self):
+        self.client.add_address(ALICE, "alice")
+        self.assertEqual(self.record(ALICE, inputs=[spend("a box from years ago", rent=0)]), [])
+        self.assertIn("storage rent", self.warnings[0])
+        # The miner pays the rent to a customer's address: that is new money, also when a deposit was charged.
+        self.record(ALICE, box_id="b2")
+        rows = self.record(ALICE, box_id="b3", inputs=[spend("b2", rent=1), spend("y", rent=100)])
+        self.assertEqual([row[0] for row in rows], ["b2", "b3"])
+
+    def test_how_an_input_names_the_output_after_rent(self):
+        for value, index in (("0300", 0), ("0302", 1), ("03ac02", 150), ("0301", None), ("0402", None), ("", None)):
+            proof = {"proof_bytes": "", "extension": {"127": value} if value else {}}
+            self.assertEqual(self.client.charged({"spending_proof": proof}), index, value)
+        proof = {"proof_bytes": "ab", "extension": {"127": "0302"}}
+        self.assertIsNone(self.client.charged({"spending_proof": proof}))
 
     def test_an_address_belongs_to_one_customer(self):
         self.client.add_address(ALICE, "alice")
@@ -489,17 +653,77 @@ class Books(Case):
         self.client.reviewed(1)
         self.assertEqual([reversal[0] for reversal in self.client.unreviewed()], [2])
 
-    def pay(self, payment, tx_id, *inputs, accepted=200):
+    def test_a_commit_survives_a_power_cut(self):
+        client = Client(self.world, self.directory / "new.db")
+        self.addCleanup(client.db.close)
+        self.assertEqual(client.db.execute("PRAGMA synchronous").fetchone(), (3,))  # EXTRA
+
+    def test_only_one_copy_at_a_time_can_read_and_write(self):
+        other = sqlite3.connect(self.path, timeout=0, isolation_level=None)
+        self.addCleanup(other.close)
+        with self.client.transaction():
+            with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                other.execute("BEGIN IMMEDIATE")
+
+    def pay(self, payment, tx_id, *inputs, accepted=200, **options):
         with unittest.mock.patch.object(self.world, "call", return_value=(accepted, 1, {"tx_id": tx_id})):
-            self.client.store_transaction(payment, tx_id, tx_id.encode(), list(inputs))
+            self.client.store_transaction(payment, tx_id, tx_id.encode(), list(inputs), **options)
+
+    def grow(self, count, *transactions):
+        """New blocks, the first one with these transactions, and the round after them."""
+        for tx in transactions:
+            self.world.payments[tx] = ["y"], [(PAYEE, 40)], {}
+        self.world.applied = self.world.add(self.world.applied, transactions)
+        for _ in range(count - 1):
+            self.world.applied = self.world.add(self.world.applied)
+        self.assertTrue(self.client.round())
+
+    def sent(self):
+        """What the next round sends."""
+        sent, call = [], self.world.call
+        with unittest.mock.patch.object(self.world, "call", lambda path, body=None: (
+                body and sent.append(body.decode()), call(path, body))[1]):
+            self.grow(1)
+        return sent
+
+    def test_a_cancelled_payment_is_given_back_once(self):
+        self.client.db.execute("INSERT INTO ledger VALUES (1, 'alice', 'ERG', 100, 'deposit', 'b', 1)")
+        self.client.request_payment("P1", "alice", PAYEE, "ERG", 40)
+        self.pay("P1", "paid", "a")
+        self.pay("P1", "cancelled", "a", "b", cancels=True)
+        self.assertEqual(self.sent(), ["cancelled"], "only the newest one")
+        fork = self.world.applied
+        self.grow(CONFIRMATIONS - 1, "cancelled")
+        self.assertEqual(self.client.balances()["alice", "ERG"], 60)
+        self.grow(1)
+        self.grow(1)
+        self.assertEqual((self.client.balances()["alice", "ERG"], self.sent()), (100, []))
+        # The block with it is replaced: the refund is taken back like a credit, and the payment goes on.
+        self.world.applied = fork
+        self.grow(CONFIRMATIONS + 5)
+        self.assertEqual([row[1:4] for row in self.client.unreviewed()], [("alice", "ERG", -40)])
+        self.client.reviewed(10**6)
+        self.assertEqual((self.client.balances()["alice", "ERG"], self.sent()), (60, ["cancelled"]))
+        self.grow(CONFIRMATIONS + 1, "paid")
+        self.assertEqual((self.client.balances()["alice", "ERG"], self.sent()), (60, []))
+        self.assertEqual(self.client.final("P1"), "paid")
+
+    def test_a_payment_that_a_person_gave_back_is_not_sent(self):
+        self.client.db.execute("INSERT INTO ledger VALUES (1, 'alice', 'ERG', 100, 'deposit', 'b', 1)")
+        self.client.request_payment("P1", "alice", PAYEE, "ERG", 40)
+        self.pay("P1", "t1", "a")
+        self.assertEqual(self.sent(), ["t1"])
+        self.client.db.execute("UPDATE payments SET refunded = 1")
+        self.assertEqual(self.sent(), [])
 
     def test_every_transaction_of_a_payment_spends_its_guard(self):
         self.client.db.execute("INSERT INTO ledger VALUES (1, 'alice', 'ERG', 100, 'deposit', 'b', 1)")
         for payment in ("P1", "P2", "P1"):
             self.client.request_payment(payment, "alice", PAYEE, "ERG", 40)
         self.assertEqual(self.client.balances()["alice", "ERG"], 20, "the repeated request takes nothing")
-        with self.assertRaisesRegex(ValueError, "is another one"):
-            self.client.request_payment("P1", "alice", PAYEE, "ERG", 41)
+        for other in ("alice", PAYEE, "ERG", 41), ("bob", PAYEE, "ERG", 40):
+            with self.assertRaisesRegex(ValueError, "is another one"):
+                self.client.request_payment("P1", *other)
         with self.assertRaisesRegex(ValueError, "too small"):
             self.client.request_payment("P3", "alice", PAYEE, "ERG", 21)
         with self.assertRaisesRegex(ValueError, "does not accept"):
@@ -521,7 +745,7 @@ class Http(unittest.TestCase):
     """The request code against a real socket."""
 
     def test_limits_and_broken_answers(self):
-        script = iter([(429, b"{}"), (200, b'{"a": 1}'), (200, b"cut off"), (200, b'{"a": 2}'), (200, b"late"),
+        script = iter([(429, b"{}"), (504, b"{}"), (503, b"{}"), (200, b'{"a": 1}'), (200, b"cut off"), (200, b'{"a": 2}'), (200, b"late"),
                        (200, b'{"a": 3}'), (404, b"{}")])
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -576,6 +800,7 @@ class Guide(unittest.TestCase):
     def test_numbers(self):
         for number in (deposit_client.FIRST_ROW_DEPTH, deposit_client.MAX_UNDO, deposit_client.WAITING_BLOCKS):
             self.assertRegex(self.guide, rf"\b{number} blocks")
+        self.assertIn(f"{deposit_client.MAX_UNDO + 1} rows", self.guide)
 
 
 if __name__ == "__main__":

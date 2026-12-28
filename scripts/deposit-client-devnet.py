@@ -468,6 +468,18 @@ class Scenario:
         self.d.mine(CONFIRMATIONS)
         self.d.give(a)
         moment("the second one is final")
+
+        # A cancelled payment: a transaction to yourself spends its guard, and the customer gets the money back.
+        do("request_payment", "P3", "alice", PAYEE, "ERG", 5 * ERG)
+        unwanted = sign((PAYEE, 5))
+        cancel = sign((self.wallet.api("/status")["changeAddress"], 5), inputs=unwanted[2])
+        do("store_transaction", "P3", *unwanted)
+        moment("a payment that will be cancelled")
+        do("store_transaction", "P3", *cancel, True)
+        moment("cancelled, but not final")
+        include(a, cancel)
+        a.mine(CONFIRMATIONS - 1)
+        moment("the money is given back")
         paid = [int(output["value"]) // ERG for block in self.chain(a, height) for tx in block["transactions"]
                 for output in tx["outputs"] if output["address"] == PAYEE]
         assert sorted(paid) == [1, 3, 40], paid
@@ -490,7 +502,7 @@ class Scenario:
         self.kill_the_client()
 
     def kill_the_client(self):
-        """Another copy reads the whole chain as a process that is killed again and again. The node is killed too."""
+        """Two copies on one database read the whole chain and are killed again and again. The node is killed too."""
         database, url = self.options.work / "killed.db", f"http://127.0.0.1:{self.a.port}"
         database.unlink(missing_ok=True)
         client = deposit_client.Client(deposit_client.Node(url), database, CONFIRMATIONS)
@@ -499,11 +511,13 @@ class Scenario:
         client.start(1)
         stops = []
         for attempt in range(30):
-            process = subprocess.Popen([sys.executable, deposit_client.__file__, database, "--node", url,
-                                        "--confirmations", str(CONFIRMATIONS), "run"], stderr=subprocess.DEVNULL)
-            time.sleep(random.uniform(0.1, 0.9))
-            process.kill()
-            process.wait()
+            processes = [subprocess.Popen([sys.executable, deposit_client.__file__, database, "--node", url,
+                                           "--confirmations", str(CONFIRMATIONS), "run"], stderr=subprocess.DEVNULL)
+                         for _ in range(2)]
+            for process in processes:
+                time.sleep(random.uniform(0.1, 0.5))
+                process.kill()
+                process.wait()
             stops.append(client.newest()[0])
             if attempt == 10:
                 self.a.stop(signal.SIGKILL)

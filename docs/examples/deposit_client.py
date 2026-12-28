@@ -4,8 +4,8 @@
 It needs only Python's standard library and keeps everything in one SQLite file. The step numbers
 are those of the guide. scripts/test_deposit_client.py runs it against recorded answers of a node.
 
-    deposit_client.py deposits.db run                      follow the chain; the first run chooses the first row
     deposit_client.py deposits.db address 9f... alice      save an address BEFORE a customer sees it
+    deposit_client.py deposits.db run                      follow the chain; the first run chooses the first row
     deposit_client.py deposits.db status                   balances, and what needs a person
     deposit_client.py deposits.db reviewed 17              a person has dealt with the reversals up to entry 17
 """
@@ -32,16 +32,19 @@ CREATE TABLE deposits (          -- only deposits in a block of the table above
   PRIMARY KEY (box_id, asset));
 CREATE TABLE ledger (            -- append only; a balance is the sum of its rows
   entry INTEGER PRIMARY KEY, customer TEXT NOT NULL, asset TEXT NOT NULL, amount INTEGER NOT NULL,
-  kind TEXT NOT NULL,                                    -- 'deposit', 'reversal' or 'payment'
+  kind TEXT NOT NULL,                                    -- 'deposit', 'reversal', 'payment' or 'refund'
   reference TEXT NOT NULL,                               -- box id or payment number
   reviewed INTEGER NOT NULL DEFAULT 1);                  -- 0: a reversal nobody has looked at
 CREATE TABLE payments (
-  payment TEXT PRIMARY KEY,                              -- your number for the customer's request
+  payment TEXT PRIMARY KEY, customer TEXT NOT NULL,      -- your number for the customer's request
   address TEXT NOT NULL, asset TEXT NOT NULL, amount INTEGER NOT NULL,
-  guard TEXT UNIQUE);                                    -- box that every transaction of it spends
+  guard TEXT UNIQUE,                                     -- box that every transaction of it spends
+  refunded INTEGER NOT NULL DEFAULT 0);                  -- 1: cancelled, and the money given back
 CREATE TABLE payment_inputs (box_id TEXT PRIMARY KEY, payment TEXT NOT NULL REFERENCES payments);
 CREATE TABLE transactions (
-  tx_id TEXT PRIMARY KEY, payment TEXT NOT NULL REFERENCES payments,
+  attempt INTEGER PRIMARY KEY,                           -- the highest one of a payment is sent
+  tx_id TEXT NOT NULL UNIQUE, payment TEXT NOT NULL REFERENCES payments,
+  cancels INTEGER NOT NULL,                              -- 1: pays yourself, to cancel the payment
   signed BLOB NOT NULL, stored_at INTEGER NOT NULL,      -- height of the newest row at that time
   height INTEGER REFERENCES blocks);                     -- NULL: not in a block of the table above
 """
@@ -61,7 +64,7 @@ class Stop(Exception):
 
 
 class Node:
-    """The few requests that the client makes. All answers about one block id never change."""
+    """The few requests that the client makes. What a block id stands for never changes."""
 
     def __init__(self, url="http://127.0.0.1:9099"):
         self.connection = http.client.HTTPConnection(urllib.parse.urlsplit(url).netloc, timeout=30)
@@ -87,7 +90,7 @@ class Node:
                 status, wait = 503, 1
             if status == 200:
                 return answer
-            if status not in (429, 503) or not left:
+            if not (status == 429 or status >= 500) or not left:
                 raise Retry(f"{path}: {status}")
             time.sleep(wait)
 
@@ -97,6 +100,8 @@ class Node:
     def tip(self):
         """The newest block that the node has checked and applied."""
         block = self.get("/api/v1/node/tip")["best_full_block"]
+        if not block["height"]:
+            raise Retry("the node has just started")
         return block["height"], block["header_id"]
 
     def parent(self, block):
@@ -115,6 +120,7 @@ class Client:
         self.node, self.confirmations, self.assets, self.warn = node, confirmations, set(assets), warn
         self.db = sqlite3.connect(database, isolation_level=None)
         self.db.execute("PRAGMA foreign_keys = ON")
+        self.db.execute("PRAGMA synchronous = EXTRA")  # a commit also survives a power cut
         if not self.db.execute("SELECT 1 FROM sqlite_master WHERE name = 'transactions'").fetchone():
             self.db.executescript("BEGIN;" + SCHEMA + "COMMIT;")
         self.deep_enough = 0  # height of the newest block with enough confirmations, set by each round
@@ -165,12 +171,15 @@ class Client:
             raise Retry("the node is not ready")
         # Step 2: the applied chain is this block and its ancestors, whatever the node does meanwhile.
         tip = self.node.tip()
-        # Step 3: walk from the tip through parent ids to a stored block.
-        first, newest = self.one("SELECT min(height) FROM blocks")[0], self.newest()
-        block, new = tip, []
-        while not self.one("SELECT 1 FROM blocks WHERE height = ? AND header_id = ?", *block):
-            if block[0] <= first:
-                raise Stop(f"the node's chain does not contain the first stored block, at height {first}")
+        # Step 3: walk from the tip through parent ids to a stored block. The rows are read once: another
+        # copy of the client can remove some and add them again meanwhile.
+        rows = self.db.execute("SELECT height, header_id FROM blocks ORDER BY height DESC LIMIT ?",
+                               (MAX_UNDO + 1,)).fetchall()
+        newest, oldest, block, new = rows[0], rows[-1], tip, []
+        while block not in rows:
+            if block[0] <= oldest[0]:
+                raise Stop(f"the node's chain holds none of the newest {len(rows)} stored blocks, "
+                           f"from height {oldest[0]} to {newest[0]}")
             new.append(block)
             block = self.node.parent(block)
         # Step 4: the rows above that block are replaced, but only when another block took their place.
@@ -195,46 +204,66 @@ class Client:
             self.warn("credits and payments wait until a person has reviewed the reversals")
             return True
         with self.transaction(newest) as db:
-            db.execute("INSERT INTO ledger (customer, asset, amount, kind, reference) SELECT customer, asset, "
-                       "amount, 'deposit', box_id FROM deposits WHERE NOT credited AND height <= ?", (self.deep_enough,))
-            db.execute("UPDATE deposits SET credited = 1 WHERE NOT credited AND height <= ?", (self.deep_enough,))
+            add, deep_enough = "INSERT INTO ledger (customer, asset, amount, kind, reference)", (self.deep_enough,)
+            db.execute(f"{add} SELECT customer, asset, amount, 'deposit', box_id FROM deposits "
+                       "WHERE NOT credited AND height <= ?", deep_enough)
+            db.execute("UPDATE deposits SET credited = 1 WHERE NOT credited AND height <= ?", deep_enough)
+            cancelled = "payment IN (SELECT payment FROM transactions WHERE cancels AND height <= ?)"
+            db.execute(f"{add} SELECT customer, asset, amount, 'refund', payment FROM payments "
+                       f"WHERE NOT refunded AND {cancelled}", deep_enough)
+            db.execute(f"UPDATE payments SET refunded = 1 WHERE NOT refunded AND {cancelled}", deep_enough)
         self.send(tip)
         return True
 
     def undo(self, newest, common):
         """Step 4: remove the rows above `common`, and take back what was credited for them."""
-        if newest[0] - common[0] > MAX_UNDO:
-            raise Stop(f"{newest[0] - common[0]} blocks would be undone, more than the node can follow")
+        take = "INSERT INTO ledger (customer, asset, amount, kind, reference, reviewed) SELECT customer, asset, -amount"
+        refunded = "refunded AND payment IN (SELECT payment FROM transactions WHERE height > ?)"
         with self.transaction(newest) as db:
-            reversed_credits = db.execute(
-                "INSERT INTO ledger (customer, asset, amount, kind, reference, reviewed) SELECT customer, asset, "
-                "-amount, 'reversal', box_id, 0 FROM deposits WHERE credited AND height > ?", common[:1]).rowcount
+            taken_back = db.execute(f"{take}, 'reversal', box_id, 0 FROM deposits WHERE credited AND height > ?",
+                                    common[:1]).rowcount
+            taken_back += db.execute(f"{take}, 'reversal', payment, 0 FROM payments WHERE {refunded}",
+                                     common[:1]).rowcount
+            db.execute(f"UPDATE payments SET refunded = 0 WHERE {refunded}", common[:1])
             db.execute("DELETE FROM deposits WHERE height > ?", common[:1])
             db.execute("UPDATE transactions SET height = NULL WHERE height > ?", common[:1])
             db.execute("DELETE FROM blocks WHERE height > ?", common[:1])
-        self.warn(f"{newest[0] - common[0]} blocks above {common[0]} were replaced; "
-                  f"{reversed_credits} credits taken back")
+        self.warn(f"{newest[0] - common[0]} blocks above {common[0]} were replaced; {taken_back} credits taken back")
 
     def record(self, db, height, transaction):
         """Step 5: the deposits and own payments of one transaction."""
         tx_id = transaction["tx_id"]
         db.execute("UPDATE transactions SET height = ? WHERE tx_id = ?", (height, tx_id))
-        for output in transaction["outputs"]:
-            customer = self.one("SELECT customer FROM addresses WHERE address = ?", output["address"])
-            if not customer:
+        found = [(index, output, *customer) for index, output in enumerate(transaction["outputs"])
+                 if (customer := self.one("SELECT customer FROM addresses WHERE address = ?", output["address"]))]
+        if not found:
+            return
+        # Not every output is new money: a box can be charged for storage, and only you can move a deposit.
+        charged = [self.charged(spent) for spent in transaction["inputs"]]
+        moved = any(index is None and self.one("SELECT 1 FROM deposits WHERE box_id = ?", spent["box_id"])
+                    for index, spent in zip(charged, transaction["inputs"]))
+        for index, output, customer in found:
+            if moved or index in charged:
+                reason = "your own transfer" if moved else "an old box after storage rent"
+                self.warn(f"not credited: output {index} of {tx_id} is {reason}")
                 continue
-            if any(self.one("SELECT 1 FROM deposits WHERE box_id = ?", spent["box_id"])
-                   for spent in transaction["inputs"]):
-                # Only you can spend a deposit, or a miner who collects storage rent: no new money.
-                self.warn(f"{tx_id} moves a deposit to a customer's address; not credited")
-                break
             amounts = Counter(ERG=int(output["value"]))
             for asset in output["assets"]:  # one output can list a token twice
                 amounts[asset["token_id"]] += int(asset["amount"])
             db.executemany("INSERT INTO deposits (box_id, asset, amount, customer, tx_id, height) "
                            "VALUES (?, ?, ?, ?, ?, ?)",
-                           [(output["box_id"], asset, amount, *customer, tx_id, height)
+                           [(output["box_id"], asset, amount, customer, tx_id, height)
                             for asset, amount in amounts.items() if asset in self.assets])
+
+    @staticmethod
+    def charged(spent):
+        """Storage rent: the output that a miner created in place of this input, or None for any other input."""
+        proof = spent["spending_proof"]
+        value = bytes.fromhex(proof["extension"].get("127", ""))
+        if proof["proof_bytes"] or value[:1] != b"\3":
+            return None
+        number = sum((byte & 127) << 7 * position for position, byte in enumerate(value[1:]))
+        return None if number & 1 else number >> 1
 
     def add_address(self, address, customer):
         """Save it before the customer sees it: blocks that are already read are not read again."""
@@ -247,14 +276,15 @@ class Client:
     def request_payment(self, payment, customer, address, asset, amount):
         """Take the money off the customer's balance. A repeated request with the same number does nothing."""
         with self.transaction() as db:
-            known = self.one("SELECT address, asset, amount FROM payments WHERE payment = ?", payment)
+            known = self.one("SELECT customer, address, asset, amount FROM payments WHERE payment = ?", payment)
             if known:
-                if known != (address, asset, amount):
+                if known != (customer, address, asset, amount):
                     raise ValueError(f"payment {payment} is another one: {known}")
                 return
             if amount <= 0 or self.balances()[customer, asset] < amount:
                 raise ValueError("the balance is too small")
-            db.execute("INSERT INTO payments VALUES (?, ?, ?, ?, NULL)", (payment, address, asset, amount))
+            db.execute("INSERT INTO payments (payment, customer, address, asset, amount) VALUES (?, ?, ?, ?, ?)",
+                       (payment, customer, address, asset, amount))
             db.execute("INSERT INTO ledger (customer, asset, amount, kind, reference) "
                        "VALUES (?, ?, ?, 'payment', ?)", (customer, asset, -amount, payment))
 
@@ -262,8 +292,11 @@ class Client:
         """Payments that have no transaction yet: number, address, asset, amount."""
         return self.db.execute("SELECT payment, address, asset, amount FROM payments WHERE guard IS NULL").fetchall()
 
-    def store_transaction(self, payment, tx_id, signed, inputs):
-        """Store a signed transaction before anyone else sees it. Only stored ones are ever sent."""
+    def store_transaction(self, payment, tx_id, signed, inputs, cancels=False):
+        """Store a signed transaction before anyone else sees it. Only stored ones are ever sent.
+
+        `cancels`: it pays yourself. When it is final, a round gives the customer the money back.
+        """
         if self.one("SELECT 1 FROM transactions WHERE tx_id = ?", tx_id):
             return
         status, _, answer = self.node.call("/api/v1/transactions/check", signed)
@@ -280,14 +313,15 @@ class Client:
                 if owner and owner != (payment,):
                     raise ValueError(f"{box_id} belongs to payment {owner[0]}")
                 db.execute("INSERT OR IGNORE INTO payment_inputs VALUES (?, ?)", (box_id, payment))
-            db.execute("INSERT INTO transactions VALUES (?, ?, ?, ?, NULL)",
-                       (tx_id, payment, signed, self.newest()[0]))
+            db.execute("INSERT INTO transactions (tx_id, payment, cancels, signed, stored_at) VALUES (?, ?, ?, ?, ?)",
+                       (tx_id, payment, cancels, signed, self.newest()[0]))
 
     def send(self, tip):
         """Step 7: once per tip, send again what is in no block. The answer never decides anything."""
         waiting = self.db.execute(
-            "SELECT payment, tx_id, signed, stored_at FROM transactions AS t WHERE NOT EXISTS (SELECT 1 FROM "
-            "transactions WHERE payment = t.payment AND (height IS NOT NULL OR rowid > t.rowid))").fetchall()
+            "SELECT payment, tx_id, signed, stored_at FROM transactions AS t JOIN payments USING (payment) WHERE NOT "
+            "refunded AND NOT EXISTS (SELECT 1 FROM transactions WHERE payment = t.payment AND (height IS NOT NULL "
+            "OR attempt > t.attempt))").fetchall()
         if self.sent == (tip, waiting):
             return
         self.sent = tip, waiting
