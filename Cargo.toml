@@ -25,6 +25,8 @@ members = [
     "ergo-rest-json",
     "ergo-difftest",
 ]
+# scripts/santa.sh checks out and builds a separate package here.
+exclude = ["target/santa"]
 
 [workspace.package]
 version    = "0.17.0"

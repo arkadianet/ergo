@@ -130,6 +130,12 @@ class SantaGate(unittest.TestCase):
                 "slices": {f"{tier}/v6/authored": {"files": ["one.json"], "red": [], "not_implemented": 0,
                                                     "panicked": 0, "exceeded": 0} for tier in gate.TIERS}}
 
+    def test_default_work_directory_is_outside_the_workspace(self):
+        # Cargo refuses to build the runner inside a workspace that does not list it.
+        self.assertIn('"${1:-$root/target/santa}"', (ROOT / "scripts/santa.sh").read_text())
+        workspace = release.tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]
+        self.assertIn("target/santa", workspace["exclude"])
+
     def test_clean_results_pass(self):
         self.assertEqual(gate.grade(self.results(), "a" * 40)[1], [])
 
