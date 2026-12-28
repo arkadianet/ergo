@@ -2,6 +2,7 @@ import { api } from './api-client.js';
 import { getApiKey, subscribe, promptAuthorize, CONFIGURE_API_KEY } from './auth.js';
 import { ActivityBuffer, currentIssues, groupRecords, filterRecords, exportEvidence } from './activity-model.js';
 import { blockRejectionState } from './node-guidance.js';
+import { plainText } from './format.js';
 import { syncPhase, syncMeter, stallState } from './sync-rings.js';
 import { readIndexerCapability, indexStatusCopy } from './capabilities.js';
 
@@ -253,7 +254,7 @@ function groupRow(group) {
   const row = node('details', 'activity-row'); row.dataset.level = group.level; row.dataset.state = group.state;
   const summary = node('summary');
   const severity = node('span', 'activity-severity', group.level === 'ERROR' ? 'Error' : group.level === 'WARN' ? 'Warning' : group.state === 'recovered' ? 'Recovered' : 'Info');
-  const content = node('span', 'activity-row-copy'); content.append(node('strong', '', group.title)); if (group.detail) content.append(node('span', 'activity-row-detail', group.detail)); content.append(node('span', 'activity-row-meta', [group.subsystem, group.code].filter(Boolean).join(' · ')));
+  const content = node('span', 'activity-row-copy'); content.append(node('strong', '', plainText(group.title))); if (group.detail) content.append(node('span', 'activity-row-detail', plainText(group.detail))); content.append(node('span', 'activity-row-meta', [group.subsystem, group.code].filter(Boolean).join(' · ')));
   const occurrences = node('span', 'activity-occurrences', group.records.length > 1 ? `×${count(group.records.length)}` : '1 event');
   occurrences.title = 'Occurrences among retained records';
   const time = node('time', '', utc(group.last).replace(/\.\d{3} UTC$/, ''));

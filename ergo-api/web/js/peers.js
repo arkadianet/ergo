@@ -171,8 +171,10 @@ function renderDetail(p) {
   grid.className = 'drawer-grid peer-detail';
   const copied = (value) => {
     if (!value) return 'Not advertised';
-    const node = span(plainText(value));
-    node.append(' ', copyBtn(value));
+    // The copy is as clean as what is shown: it may end up in a terminal.
+    const text = plainText(value);
+    const node = span(text);
+    node.append(' ', copyBtn(text));
     return node;
   };
   const section = (title, description, rows) => {

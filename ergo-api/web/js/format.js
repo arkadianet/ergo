@@ -10,8 +10,9 @@ export function erg(nanoErg) {
 }
 
 // Text somebody else chose (a peer's or a token's name) without the characters
-// that reorder or hide what stands next to it.
-const HIDDEN = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g;
+// that reorder or hide what stands next to it: controls, direction marks and
+// everything Unicode displays as nothing.
+const HIDDEN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/gu;
 export const plainText = (text) => (typeof text === 'string' ? text.replace(/[\t\n\r]+/g, ' ').replace(HIDDEN, '') : text);
 
 export function bytes(b) {
