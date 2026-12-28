@@ -92,6 +92,16 @@ account. Users verify an image with:
 gh attestation verify oci://IMAGE@sha256:DIGEST --repo arkadianet/ergo
 ```
 
+## Repository settings
+
+Archives, packages and provenance need no setting. These are optional:
+
+| Setting on GitHub | Effect |
+|---|---|
+| **Settings → Secrets and variables → Actions → Variables**: `RELEASE_IMAGE` | Publishes the container image. |
+| **Settings → Rules → Rulesets**: a tag ruleset for `v*` with **Restrict updates** and **Restrict deletions** | Nobody can move or delete a release tag. |
+| **Settings → General → Releases**: **Enable release immutability** | The files of later releases cannot be changed. A release with a missing file then needs a new tag. |
+
 ## Conformance
 
 `scripts/santa.sh` grades a commit against the SANTA vectors, and CI runs it on
