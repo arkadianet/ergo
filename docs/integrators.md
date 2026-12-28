@@ -54,22 +54,34 @@ The Scala-compatible routes have their own shapes and use JSON numbers for amoun
 
 ## Follow the chain and detect deposits
 
-Read blocks in order and keep the id of the last one you processed. This finds
-every deposit, works without the indexer, and makes reorgs visible.
+Keep a table of the blocks you processed, with height and id, and store the
+deposits you found together with their block. Always start at the node's tip and
+look back. A reorg can replace your newest block without adding a block above
+it, and the new tip can even be lower, so waiting for the next block is not enough.
 
-1. Read the tip height: `best_full_block.height` in `GET /api/v1/node/tip`.
-2. For the next height, get the id on the main chain:
-   `GET /api/v1/chain/blocks/at-height/{height}`. `items` holds that one id and
-   is empty above the tip.
-3. Get the block: `GET /api/v1/chain/blocks/{header_id}`.
-4. Compare its `parent_id` with the last id you processed.
-   - If they are equal, process the block and store its height and id together
-     with your changes.
-   - If they differ, the chain was reorganized. Undo your last block, step back
-     one height and compare again until the ids match.
-5. In each transaction, check `outputs[]`. Each output has `address`, `value`,
-   `assets`, `box_id` and `output_index`. Record a deposit by its `box_id`,
-   which is unique.
+For the first row, choose a block below which you expect no reorg:
+`GET /api/v1/chain/blocks/at-height/{height}`, first entry of `items`.
+
+Then repeat every few seconds:
+
+1. Check `readiness`. While it answers `503`, change nothing in this round. A
+   node that catches up can report an old tip.
+2. Read `best_full_block` in `GET /api/v1/node/tip`. This block and its
+   ancestors are the main chain.
+3. Find the newest row that is on the main chain. Begin with the tip's `height`
+   and `header_id`. If your table has this id at this height, you found it.
+   Otherwise read `GET /api/v1/chain/blocks/{header_id}`, keep the block for
+   step 5, and go on with its `parent_id`, one height lower.
+4. **Undo every row above the one you found**, also when step 3 kept no block:
+   delete the row and its deposits, and take back credits that you gave for them.
+5. Process the blocks from step 3, oldest first, and add a row for each. In each
+   transaction, check `outputs[]`: every output has `address`, `value`, `assets`,
+   `box_id` and `output_index`. Record a deposit by its `box_id`, which is unique.
+6. Your newest row is now the tip from step 2. Only now credit deposits that
+   have enough confirmations.
+
+Store the changes of steps 4 to 6 in one database transaction. If a request
+fails, drop the round and start again at step 1. A block looks like this:
 
 ```json
 {
@@ -84,6 +96,25 @@ every deposit, works without the indexer, and makes reorgs visible.
   }]
 }
 ```
+
+Notes on the loop:
+
+- A payment from a replaced block usually comes back in another block, with the
+  same `box_id`. Step 5 then records it again, and its confirmations start anew.
+- Keep at least the newest 1000 rows. The node itself follows a reorg of at most
+  [`keep_versions`](configuration.md#node) blocks, 200 by default. If step 3 reaches a
+  height below your oldest row, stop and find out why.
+- If you are far behind, step 3 collects too many blocks. Then use the first
+  entry of `at-height` for a height 500 above your newest row, and below the tip,
+  in place of the tip. Do steps 3 to 5 and skip step 6 in such a round.
+
+Do not use these answers to decide whether a block is on the main chain:
+
+- `GET /api/v1/chain/blocks/{header_id}` also returns replaced blocks, and the
+  `confirmations` of their outputs only compare heights.
+- `GET /api/v1/chain/blocks/at-height/{height}` lists every block id known at a
+  height, replaced ones included, also above the tip. The first one is on the
+  best header chain, whose newest blocks the node may not have checked yet.
 
 Things to decide in your own code:
 
@@ -101,11 +132,14 @@ Things to decide in your own code:
 ### Confirm that a transaction is in a block
 
 `GET /api/v1/light/membership-proof?header_id=…&tx_id=…` returns a Merkle proof
-that you can check against the header's `transactions_root`.
+that you can check against the header's `transactions_root`. It proves that the
+block contains the transaction, not that the block is on the main chain. Use a
+`header_id` from your table.
 
 ## Balances and history of an address
 
-These need the indexer.
+These need the indexer. Use them for display and checks, not to credit: the index
+follows a reorg a moment after the tip, and `status` says `caughtUp` until then.
 
 | Request | Returns |
 |---|---|
@@ -179,8 +213,12 @@ Build the next payment only from boxes that no pending payment uses.
 
 `confirmed` needs the indexer. While the indexer is off or catching up, a
 confirmed transaction also shows as `unknown`, so first check that
-`/api/v1/indexer/status` says `caughtUp`. Without the indexer, look for the
-`tx_id` in the blocks that you follow.
+`/api/v1/indexer/status` says `caughtUp` and that its `indexedHeight` and
+`fullHeight` are equal. Without the indexer, look for the `tx_id` in the blocks
+that you follow.
+
+Right after a reorg, `confirmed` can still name a replaced block. Treat a payment
+as final only when its `header_id` is in your table and has enough confirmations.
 
 `unknown` does not mean that the payment failed. Another node may still have the
 transaction. Send the same signed bytes again. To pay with a new transaction,
