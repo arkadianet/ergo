@@ -50,9 +50,11 @@ must match the checksum rows. See the [binary quickstart](release-quickstart.md)
 for checking only the platform files you downloaded.
 
 The publishing job uses the validated source commit and rejects a tag that
-has moved or disappeared from origin, including a final check immediately before
-publication. Files are uploaded to a draft, which is published when it is
-complete; this also works with GitHub's immutable releases. Do not retarget published release tags. Existing release downloads
+has moved or disappeared from origin. Files are uploaded to a draft, which is
+published when it is complete; this also works with GitHub's immutable releases.
+The last look at the tag comes after signing and uploading, right before the draft
+becomes public. If the job stops there, the draft stays and nobody else sees it:
+delete it by hand. Existing release downloads
 are left intact; updaters using bare names must switch to the combined archive.
 Reruns compare existing asset names, sizes and downloaded hashes before upload;
 identical files are retained, missing files may be uploaded, and conflicting or
@@ -113,12 +115,24 @@ gh attestation verify oci://IMAGE@sha256:DIGEST --repo arkadianet/ergo \
 
 ## Repository settings
 
-Archives, packages and provenance need no setting. These are optional:
+Archives, packages and provenance need no setting.
+
+`arkadianet/ergo` has an active tag ruleset for `v*` (**Settings → Rules →
+Rulesets**, "Release Tags") that blocks updates, deletions and force pushes, with
+no exceptions. While it is active:
+
+- Nobody, administrators included, can move or delete a release tag. A release
+  and its provenance therefore keep naming the same commit.
+- A wrong tag cannot be corrected. Raise the version and push a new tag.
+- It does not limit who creates a tag. Everyone with write access can push a new
+  `v*` tag, which starts a release.
+
+The workflow's own checks of the tag stay, because an administrator can turn the
+ruleset off and forks do not have it. These settings are optional:
 
 | Setting on GitHub | Effect |
 |---|---|
 | **Settings → Secrets and variables → Actions → Variables**: `RELEASE_IMAGE` | Publishes the container image. |
-| **Settings → Rules → Rulesets**: a tag ruleset for `v*` with **Restrict updates** and **Restrict deletions** | Nobody can move or delete a release tag. |
 | **Settings → General → Releases**: **Enable release immutability** | The files of later releases cannot be changed. A release with a missing file then needs a new tag. |
 
 ## Conformance
