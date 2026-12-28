@@ -41,9 +41,12 @@ pub struct RuntimeControl {
     config: RwLock<LiveConfig>,
     dependencies: RwLock<Option<DependencyReader>>,
     governor: Arc<ergo_api::v1::Governor>,
+    compat_governor: Arc<ergo_api::v1::Governor>,
     boot: Value,
     boot_nonce: u128,
     behind_proxy: bool,
+    /// Whether that proxy's clients pay for the Scala-compatible routes.
+    charge_proxy_compat: bool,
     headers_only: bool,
 }
 
@@ -55,6 +58,13 @@ impl RuntimeControl {
             config
                 .api_limits
                 .governor_config(config.api_local_reverse_proxy),
+        )
+        .map_err(|e| e.to_string())?;
+        let charge_proxy_compat = config.api_local_reverse_proxy && config.api_proxy_compat_budget;
+        let compat_governor = ergo_api::v1::Governor::new(
+            config
+                .api_limits
+                .compat_governor_config(charge_proxy_compat),
         )
         .map_err(|e| e.to_string())?;
         // Deliberate allowlist: never serialize NodeConfig's Debug representation,
@@ -114,9 +124,11 @@ impl RuntimeControl {
             }),
             dependencies: RwLock::new(None),
             governor,
+            compat_governor,
             boot,
             boot_nonce: rand::random(),
             behind_proxy: config.api_local_reverse_proxy,
+            charge_proxy_compat,
             headers_only: !config.verify_transactions,
         }))
     }
@@ -130,6 +142,10 @@ impl RuntimeControl {
 
     pub fn governor(&self) -> Arc<ergo_api::v1::Governor> {
         self.governor.clone()
+    }
+
+    pub fn compat_governor(&self) -> Arc<ergo_api::v1::Governor> {
+        self.compat_governor.clone()
     }
 
     pub(crate) fn beat(&self) {
@@ -185,10 +201,13 @@ impl RuntimeControl {
             .revision
             .checked_add(1)
             .ok_or_else(|| OperatorControlError::Conflict("runtime revision exhausted".into()))?;
-        // All members were validated before any live state changes. The governor
+        // All members were validated before any live state changes. Each governor
         // holds its own write lock and carries existing bucket debt forward.
         self.governor
             .reconfigure(limits.governor_config(self.behind_proxy))
+            .map_err(|e| OperatorControlError::Invalid(e.to_string()))?;
+        self.compat_governor
+            .reconfigure(limits.compat_governor_config(self.charge_proxy_compat))
             .map_err(|e| OperatorControlError::Invalid(e.to_string()))?;
         *live = LiveConfig {
             revision,

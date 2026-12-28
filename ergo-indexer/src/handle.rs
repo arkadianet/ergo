@@ -70,8 +70,7 @@ struct HandleInner {
 
 impl IndexerHandle {
     fn query_store(&self) -> Result<Arc<IndexerStore>, IndexerReadError> {
-        self.store()
-            .ok_or_else(|| IndexerReadError::new("indexer store is unavailable"))
+        self.store().ok_or_else(IndexerReadError::store_unavailable)
     }
 
     fn read<T>(
@@ -79,7 +78,9 @@ impl IndexerHandle {
         query: impl FnOnce() -> Result<T, IndexerReadError>,
     ) -> Result<T, IndexerReadError> {
         query().inspect_err(|error| {
-            if !error.is_scan_limit() {
+            // Neither is evidence of corruption, which is what `health` keeps
+            // reporting: a migrating store opens later.
+            if !error.is_scan_limit() && !error.is_store_unavailable() {
                 tracing::warn!(%error, "indexer read failed");
                 *self
                     .inner
@@ -673,6 +674,21 @@ impl IndexerQuery for IndexerHandle {
         self.read(|| {
             self.query_store()?
                 .read_storage_rent_in_creation_range_paged(lo, hi, page.offset, page.limit, dir)
+                .map_err(read_error)
+        })
+    }
+
+    fn storage_rent_page_with_budget(
+        &self,
+        lo: u32,
+        hi: u32,
+        page: Page,
+        dir: SortDir,
+        max_rows: u32,
+    ) -> Result<(Vec<StorageRentEligibleDto>, u64), IndexerReadError> {
+        self.read(|| {
+            self.query_store()?
+                .read_storage_rent_page(lo, hi, page, dir, max_rows)
                 .map_err(read_error)
         })
     }

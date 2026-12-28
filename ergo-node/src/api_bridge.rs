@@ -198,6 +198,12 @@ impl NodeAdmin for ShutdownAdmin {
             .map(|control| control.governor())
     }
 
+    fn compat_api_governor(&self) -> Option<Arc<ergo_api::v1::Governor>> {
+        self.runtime_control
+            .as_ref()
+            .map(|control| control.compat_governor())
+    }
+
     fn credentials(&self) -> Option<Vec<ergo_api::auth::CredentialInfo>> {
         self.api_security
             .as_ref()

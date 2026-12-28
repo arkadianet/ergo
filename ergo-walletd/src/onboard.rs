@@ -17,8 +17,8 @@ pub struct InitArgs {
     /// Data directory for the new seed wallet.
     #[arg(long)]
     pub data_dir: PathBuf,
-    /// The node's API base URL.
-    #[arg(long, default_value = "http://127.0.0.1:9053")]
+    /// The node's API base URL; the default is ergo-node's own default bind.
+    #[arg(long, default_value = "http://127.0.0.1:9099")]
     pub node_url: String,
     #[arg(long, default_value = "mainnet")]
     pub network: Network,
@@ -266,6 +266,31 @@ mod tests {
         assert_eq!(loaded.config.mode, crate::config::WalletMode::Seed);
         assert!(!bool::from(loaded.api_key.ct_eq(&loaded.local_api_key)));
         assert!(init(&args).is_err(), "never overwrites");
+    }
+
+    #[test]
+    fn init_without_a_node_url_points_at_the_default_node_api() {
+        #[derive(clap::Parser)]
+        struct Init {
+            #[command(flatten)]
+            args: InitArgs,
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("walletd.toml");
+        let data = dir.path().join("data");
+        let parsed = <Init as clap::Parser>::parse_from([
+            "init",
+            "--config",
+            config.to_str().unwrap(),
+            "--data-dir",
+            data.to_str().unwrap(),
+        ]);
+        init(&parsed.args).unwrap();
+        let written = fs::read_to_string(&config).unwrap();
+        assert!(
+            written.contains("node_url = \"http://127.0.0.1:9099\""),
+            "{written}"
+        );
     }
 
     #[test]

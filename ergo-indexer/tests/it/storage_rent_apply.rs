@@ -818,6 +818,59 @@ fn read_storage_rent_eligible_paged_offset_cursor_backfills_across_pages() {
 }
 
 #[test]
+fn storage_rent_page_counts_the_range_within_its_row_budget() {
+    use ergo_indexer::{Page, SortDir};
+
+    let (store, _tmp) = open_store();
+    // Heights 1, 1, 2, 3, 3 → global indices 0..=4.
+    let tx = Transaction {
+        inputs: vec![fake_input(0xAC)],
+        data_inputs: vec![],
+        output_candidates: [1, 1, 2, 3, 3]
+            .into_iter()
+            .map(|height| candidate(1_000_000, height))
+            .collect(),
+    };
+    let block = IndexerBlock {
+        height: 1,
+        header_id: Digest32::from_bytes([0x13; 32]),
+        transactions: std::slice::from_ref(&tx),
+    };
+    apply_block(&store, &IndexerMeta::empty(), &block).unwrap();
+
+    for (lo, hi) in [(0, 3), (0, 2), (2, 2), (2, 3), (4, 9), (3, 2)] {
+        for dir in [SortDir::Asc, SortDir::Desc] {
+            for (offset, limit) in [(0, 10), (0, 2), (1, 2), (9, 2), (0, 0), (u32::MAX, 5)] {
+                let page = Page { offset, limit };
+                let (rows, total) = store.read_storage_rent_page(lo, hi, page, dir, 5).unwrap();
+                let expected = store
+                    .read_storage_rent_in_creation_range_paged(lo, hi, offset, limit, dir)
+                    .unwrap();
+                assert_eq!(rows, expected, "{lo}..={hi} {dir:?} {offset}+{limit}");
+                assert_eq!(
+                    total,
+                    store
+                        .read_storage_rent_total_in_creation_range(lo, hi)
+                        .unwrap()
+                );
+            }
+        }
+    }
+    let first = Page {
+        offset: 0,
+        limit: 1,
+    };
+    // Five rows need a budget of five, however few the page shows.
+    assert!(matches!(
+        store.read_storage_rent_page(0, 3, first, SortDir::Asc, 4),
+        Err(ergo_indexer::IndexerError::ScanLimitExceeded)
+    ));
+    assert!(store
+        .read_storage_rent_page(0, 2, first, SortDir::Asc, 4)
+        .is_ok());
+}
+
+#[test]
 fn read_storage_rent_eligible_after_walks_by_key_without_gaps() {
     let (store, _tmp) = open_store();
     let tx = Transaction {

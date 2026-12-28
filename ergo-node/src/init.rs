@@ -555,6 +555,8 @@ fn config_contents(args: &InitArgs, data_dir: &Path, hash: &str) -> Result<Strin
     if let Some(key) = &args.miner_public_key {
         contents.push_str(&format!("miner_public_key_hex = {}\n", quote(key)));
     }
+    // Keep a rotating log in <data_dir>/logs, so history survives the terminal.
+    contents.push_str("\n[logging.file]\nrotation = \"daily\"\nmax_files = 14\n");
     if args.p2p_bind.is_some() || args.declared_addr.is_some() {
         contents.push_str("\n[peers]\n");
         if let Some(bind) = args.p2p_bind {

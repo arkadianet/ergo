@@ -145,6 +145,28 @@ class EngineeringPolicy(unittest.TestCase):
         self.assertIn('[api.security]\napi_key_hash = "hash"', result)
 
 
+class ServiceUnits(unittest.TestCase):
+    # Wallet-only directives: key material in memory, a loopback-only daemon,
+    # credentials, and /proc/sys, which the node's allocator reads.
+    WALLET_ONLY = {"LimitMEMLOCK", "MemorySwapMax", "LimitCORE", "IPAddressDeny", "IPAddressAllow",
+                   "ProcSubset", "LoadCredential", "RuntimeDirectory", "RuntimeDirectoryMode"}
+
+    @staticmethod
+    def service(name):
+        text = (release.ROOT / "deploy" / name).read_text(encoding="utf-8")
+        section = text.split("[Service]", 1)[1].split("[Install]", 1)[0]
+        return [line.split("=", 1) for line in section.splitlines() if line and not line.startswith("#")]
+
+    def test_node_unit_has_the_wallet_unit_hardening(self):
+        node = self.service("ergo-node.service")
+        own = {"User", "StateDirectory", "ConfigurationDirectory", "WorkingDirectory", "ExecStart", "TimeoutStopSec"}
+        for key, value in self.service("ergo-walletd.service"):
+            if key not in self.WALLET_ONLY | own:
+                with self.subTest(directive=key):
+                    self.assertIn([key, value], node)
+        self.assertIn(["LimitNOFILE", "65536"], node)
+
+
 class PackagedDocumentation(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -189,8 +211,8 @@ class PackagedDocumentation(unittest.TestCase):
         content = self.format("docs/operating.md")
         self.assertIn("](configuration.md#apiscript)", content)
         self.assertIn("](../config/ergo-node.toml.example)", content)
-        for path in ("docs/events.md", "docs/overview.md#running"):
-            self.assertIn(f"](https://github.com/arkadianet/ergo/blob/{self.sha}/{path})", content)
+        self.assertIn("](events.md)", content)
+        self.assertIn(f"](https://github.com/arkadianet/ergo/blob/{self.sha}/docs/overview.md#running)", content)
         self.assertIn(f"](https://github.com/arkadianet/ergo/tree/{self.sha}/ergo-node/src/config/)", content)
         self.assertNotIn("github.com/arkadianet/ergo/tree/main/", content)
         readme = self.format("README.md")
@@ -208,6 +230,20 @@ class PackagedDocumentation(unittest.TestCase):
                     continue
                 with self.subTest(document=name, link=link):
                     self.assertTrue((document.parent / path).exists())
+
+    def test_documents_named_by_the_binaries_are_in_the_archive(self):
+        named = set()
+        for crate in ("ergo-node", "ergo-api", "ergo-wallet", "ergo-walletd"):
+            files = [*(release.ROOT / crate / "src").rglob("*.rs"), *(release.ROOT / crate / "web").rglob("*.html"),
+                     *(release.ROOT / crate / "web").rglob("*.js")]
+            for file in files:
+                if "test" in file.stem or "tests" in file.parts:
+                    continue
+                for line in file.read_text(encoding="utf-8").splitlines():
+                    if not line.lstrip().startswith(("//", "*")):
+                        named.update(re.findall(r"(?<![\w/])docs/([\w-]+\.md)", line))
+        self.assertIn("wallet-setup.md", named)
+        self.assertEqual(named - set(release.DOCS), set())
 
     def test_code_examples_are_not_interpreted_as_document_links(self):
         content = '`getVar[T](expr)`\n```rust\ngetVar[T](expr)\n```\n'

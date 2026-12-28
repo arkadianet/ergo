@@ -478,6 +478,11 @@ impl Governor {
             .weight(class)
     }
 
+    /// The most tokens one bucket holds.
+    pub(crate) fn burst(&self) -> f64 {
+        self.config.read().expect("governor config poisoned").burst
+    }
+
     /// Charge `cost` tokens against `ip`'s bucket right now, returning the
     /// whole-second `Retry-After` hint (seconds) on throttle. The one
     /// non-middleware entry point into the SAME per-IP bucket
@@ -511,6 +516,11 @@ pub struct GovernorState {
     class: RouteClass,
 }
 
+/// The bucket a request draws from.
+pub(crate) fn client_key(req: &Request<Body>) -> IpAddr {
+    client_ip(req).unwrap_or(UNKNOWN_IP)
+}
+
 /// axum middleware enforcing the per-IP token bucket for its route class.
 /// Loopback is exempt when configured; a depleted bucket answers
 /// `429 rate_limited` (the standard error envelope) with a `Retry-After` header.
@@ -530,7 +540,7 @@ pub async fn governor_mw(
         return next.run(req).await;
     }
 
-    let key = client_ip(&req).unwrap_or(UNKNOWN_IP);
+    let key = client_key(&req);
     let cost = cfg.weight(state.class);
     match state.governor.try_charge(key, cost) {
         Ok(()) => next.run(req).await,

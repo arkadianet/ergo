@@ -50,7 +50,7 @@ default_level = "info"          # used when RUST_LOG is unset
 "ergo_p2p::delivery"  = "trace"
 "ergo_node::node::events" = "warn"
 
-[logging.file]
+[logging.file]                  # written by `ergo-node init`; omit for no file log
 dir       = "<data_dir>/logs"   # default
 prefix    = "ergo-node"
 rotation  = "daily"
@@ -59,7 +59,8 @@ format    = "json"              # default: machine-queryable archive
 ```
 
 - `RUST_LOG` **overrides everything** when set.
-- Console layer follows `[logging] format` (`text` default); the **file
+- Console layer follows `[logging] format` (`text` default). It writes color
+  codes only when stderr is a terminal and `NO_COLOR` is unset. The **file
   sink defaults to `json`** — one object per event, including span
   context. Point Loki/Splunk/`jq` at it.
 - The file sink is non-lossy by design: under pressure writers block
@@ -142,7 +143,7 @@ jq 'select(.fields.block == "7c7587…")' logs/ergo-node.$(date +%F).log
 jq 'select(.fields.peer == "1.2.3.4:9030")' logs/ergo-node.*.log
 
 # All rejections with reasons:
-jq 'select(.level=="WARN" or .level=="ERROR)' | jq -r '.fields.code // .message'
+jq -r 'select(.level=="WARN" or .level=="ERROR") | .fields.code // .fields.message' logs/ergo-node.*.log
 ```
 
 ## Spans (phase 2)
@@ -170,6 +171,7 @@ to bug reports — it is the fastest path to diagnosis.
 |---|---|
 | `heartbeat tick` | floored: ≥5 s during progress, 60 s idle |
 | `peer REST url rejected` | warn once per (peer, URL), repeats at debug |
+| `peer REST url not used (https)` | debug: a normal peer setting the anchor map does not dial |
 | `declared address differs from observed` | known-repeat candidate; accepted noise until gauges land (#259 follow-up) |
 | `chain progress` during IBD | kept at INFO — primary sync milestone |
 

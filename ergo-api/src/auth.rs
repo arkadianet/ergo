@@ -153,6 +153,16 @@ impl ApiSecurity {
         })
     }
 
+    /// Whether `presented_key` is the master key or an active scoped key,
+    /// whatever its scopes. Grants nothing by itself.
+    pub(crate) fn recognizes(&self, presented_key: &[u8]) -> bool {
+        self.verify(presented_key)
+            || self
+                .credentials
+                .as_ref()
+                .is_some_and(|keys| keys.recognizes(&Self::hash_key(presented_key)))
+    }
+
     pub fn credentials(&self) -> Vec<CredentialInfo> {
         self.credentials
             .as_ref()

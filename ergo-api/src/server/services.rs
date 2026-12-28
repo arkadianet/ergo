@@ -1,10 +1,11 @@
 //! Per-node API state and background-task ownership. Building a router is pure;
 //! only starting a listener starts workers, which stop with that listener.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use tokio::task::{AbortHandle, JoinHandle};
 
+use super::HttpLimits;
 use crate::resource_limits::{self, ApiResourceLimits, SharedApiResourceLimits};
 use crate::traits::NodeReadState;
 use crate::v1::webhooks::blocking::WebhookExecutor;
@@ -18,11 +19,14 @@ pub struct ApiServices {
     pub realtime: RealtimeHandle,
     pub compute: crate::v1::ComputePool,
     pub reads: crate::v1::BlockingReads,
+    /// Store reads of the Scala-compatible routes.
+    pub(super) compat_reads: crate::v1::BlockingReads,
     pub mempool_depth: Arc<MempoolDepthRing>,
     pub webhooks: Option<WebhooksHandle>,
     /// Node-local HTTP resource budgets. Clone the shared handle into route
     /// state; configure it before serving with [`Self::set_resource_limits`].
     pub resource_limits: SharedApiResourceLimits,
+    http_limits: RwLock<HttpLimits>,
     sink: Option<Arc<dyn WebhookSink>>,
     background: Arc<BackgroundControl>,
 }
@@ -109,9 +113,11 @@ impl ApiServices {
             compute: Default::default(),
             reads: crate::v1::BlockingReads::new(Default::default())
                 .expect("default read bounds are valid"),
+            compat_reads: crate::v1::BlockingReads::for_compat(),
             mempool_depth: Arc::new(MempoolDepthRing::new()),
             webhooks,
             resource_limits: resource_limits::shared_defaults(),
+            http_limits: RwLock::new(HttpLimits::default()),
             sink,
             background: Arc::new(BackgroundControl::default()),
         }
@@ -136,17 +142,38 @@ impl ApiServices {
         Ok(())
     }
 
+    /// Connection deadlines and caps of this node's API listener.
+    pub fn http_limits(&self) -> HttpLimits {
+        self.http_limits
+            .read()
+            .expect("API HTTP limits poisoned")
+            .clone()
+    }
+
+    /// Validate and replace the listener limits. A listener takes them when it
+    /// starts serving.
+    pub fn set_http_limits(&self, limits: HttpLimits) -> Result<(), String> {
+        limits.validate()?;
+        *self.http_limits.write().expect("API HTTP limits poisoned") = limits;
+        Ok(())
+    }
+
     /// Close admission when an owner is dropped or node shutdown begins.
     pub fn close_blocking(&self) {
         self.compute.close();
         self.reads.close();
+        self.compat_reads.close();
     }
 
     /// Explicit shutdown waits for accepted CPU work and store reads before closure.
     pub async fn shutdown_blocking(&self) {
         self.close_blocking();
         let shutdown = async {
-            tokio::join!(self.compute.shutdown(), self.reads.shutdown());
+            tokio::join!(
+                self.compute.shutdown(),
+                self.reads.shutdown(),
+                self.compat_reads.shutdown()
+            );
         };
         tokio::pin!(shutdown);
         tokio::select! {
