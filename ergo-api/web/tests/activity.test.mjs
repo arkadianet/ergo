@@ -117,4 +117,6 @@ test('a bare numeric code is not shown', () => {
 test('a row names the height and reason it was logged with', () => {
   const d = describeRecord(record(1, { message: 'header validation failed', fields: { height: 678913, reason: 'nBits mismatch' } }));
   assert.equal(d.detail, 'Height 678913 · nBits mismatch');
+  // Two rows of one message differ in the peer, so the peer is on the row.
+  assert.equal(describeRecord(record(2, { fields: { peer: '192.0.2.1:9030', code: 33 } })).detail, 'Peer 192.0.2.1:9030');
 });

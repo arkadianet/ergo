@@ -56,12 +56,14 @@ const subsystems = [
   ['wallet', 'Wallet'], ['mining', 'Mining'], ['indexer', 'Index'], ['p2p', 'Network'],
   ['mempool', 'Mempool'], ['sync', 'Sync'], ['state', 'Storage'], ['api', 'API'], ['sigma', 'Validation'], ['validation', 'Validation'],
 ];
-// Height and reason, so a row explains itself before it is opened.
+// Height, reason and peer, so a row explains itself before it is opened and rows
+// that differ only in the peer can be told apart.
 function detailOf(fields) {
   const parts = [];
   if (Number.isFinite(fields.height)) parts.push(`Height ${fields.height}`);
   const reason = fields.reason ?? fields.error ?? fields.err;
   if (typeof reason === 'string' && reason) parts.push(reason);
+  if (typeof fields.peer === 'string' && fields.peer) parts.push(`Peer ${fields.peer}`);
   return parts.join(' · ');
 }
 
