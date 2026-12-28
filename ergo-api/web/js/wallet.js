@@ -459,7 +459,7 @@ function renderAssets() {
     const send = el('button', { class: 'btn btn--sm', type: 'button', text: 'Send', 'aria-label': 'Send ' + (tokenName(a.tokenId) || a.tokenId), onclick: () => { selectTab('build'); builder?.addToken(a.tokenId); } });
     return el('div', { class: 'wallet-asset' },
       el('span', { class: 'wallet-asset__mark', 'aria-hidden': true, text: a.tokenId.slice(0, 2).toUpperCase() }),
-      el('div', { class: 'wallet-asset__identity' }, el('a', { href: '#explorer/token/' + a.tokenId, text: tokenName(a.tokenId) || 'Token · ' + a.tokenId.slice(0, 8) }),
+      el('div', { class: 'wallet-asset__identity' }, el('strong', { text: tokenName(a.tokenId) || 'Token · ' + a.tokenId.slice(0, 8) }),
         el('div', {}, el('code', { title: a.tokenId, text: truncMiddle(a.tokenId, 18, 12) }), copyBtn(a.tokenId))),
       el('div', { class: 'wallet-asset__amount' }, el('strong', { text: decimal(a.amount, meta?.decimals || 0) }), el('small', { text: meta ? (meta.decimals ? meta.decimals + ' decimals' : 'Whole units') : 'Raw units · metadata unavailable' })), send);
   });
@@ -480,11 +480,11 @@ async function refreshActivity(epoch = generation) {
   if (body.dataset.signature === signature && body.childElementCount) return;
   body.dataset.signature = signature;
   const rows = items.map(t => el('div', { class: 'wallet-activity-row' },
-    el('a', { class: 'wallet-activity-id', href: '#explorer/tx/' + t.txId, text: truncMiddle(t.txId, 18, 12), title: t.txId }),
+    el('span', { class: 'wallet-activity-id', text: truncMiddle(t.txId, 18, 12), title: t.txId }),
     el('span', { text: 'Block ' + num(t.blockHeight) }),
     el('span', { text: t.walletInputBoxIds.length + ' wallet inputs · ' + t.walletOutputBoxIds.length + ' wallet outputs' }),
-    el('a', { href: '#explorer/tx/' + t.txId, text: 'Details ↗' })));
-  body.replaceChildren(el('p', { class: 'wb-note', text: 'Confirmed transactions involving this wallet. Open details for inputs, outputs and fees; search indexing may still be catching up.' }),
+    copyBtn(t.txId)));
+  body.replaceChildren(el('p', { class: 'wb-note', text: 'Confirmed transactions involving this wallet. For inputs, outputs and fees, look the ID up on the Explorer page of your node’s dashboard.' }),
     ...rows, ...(rows.length ? [] : [el('div', { class: 'wallet-empty', text: 'No confirmed wallet transactions on this page.' })]),
     el('div', { class: 'wallet-pagination' }, el('span', { text: num(res.data.total) + ' transactions' }),
       el('button', { class: 'btn btn--sm', type: 'button', text: 'Previous', disabled: !page, onclick: () => { activityPage--; refreshActivity(); } }),
@@ -557,7 +557,7 @@ async function refreshAddresses(epoch = generation) {
     ...list.map((addr, i) => el('div', { class: 'wallet-receive-card' },
       el('div', { class: 'wb-heading' }, el('strong', { text: 'Address ' + (i + 1) }), el('span', { class: 'pill', text: addr === walletStatus?.changeAddress ? 'Current change address' : 'Tracked address' })),
       el('code', { class: 'wallet-receive-address', text: addr }),
-      el('div', { class: 'wb-actions' }, addressCopyButton(addr), el('a', { class: 'btn btn--sm', href: '#explorer/address/' + addr, text: 'View in explorer ↗' })))));
+      el('div', { class: 'wb-actions' }, addressCopyButton(addr)))));
   if (!list.length) body.append(el('p', { class: 'wb-note', text: 'No tracked addresses. Create one from Manage.' }));
 }
 

@@ -76,7 +76,7 @@ Upgrade notes:
 - **The release archive contains the wallet setup, Lithos, events and miner operator control guides** that messages from the binaries refer to.
 - **The dashboard reports a stopped sync only after watching the step stand still**, names error answers and the request limit instead of a lost connection, and shows one state for the search index everywhere.
 - **Dashboard text is readable in every theme**: contrast meets WCAG AA, nothing is smaller than 11 px, and peer details are no longer cut off. Characters that reorder or hide text are removed from peer names.
-- **The wallet daemon's page explains refusals** instead of showing codes such as `node_unavailable`, shows the locked wallet at once, and lists the receiving addresses again after the next unlock. A new wallet no longer starts with the steps for recovering one.
+- **The wallet daemon's page explains refusals** instead of showing codes such as `node_unavailable`, shows the locked wallet at once, and lists the receiving addresses again after the next unlock. A new wallet no longer starts with the steps for recovering one. Links to an explorer page that the daemon does not have are gone.
 - **Documentation:** README memory and disk figures, mode status (Modes 3, 4 and 5 are Partial) and the wallet description are updated. The release quickstart no longer shows `--reward wallet`, which `ergo-node init` rejects. `/api/v1/health` is described as `200` during the initial sync too; use `/api/v1/node/readiness` to decide whether to send traffic.
 
 ## [0.17.0] - 2026-12-17

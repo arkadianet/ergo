@@ -1884,7 +1884,7 @@ a.btn { text-decoration: none; }
 .wallet-asset { display: grid; grid-template-columns: 34px minmax(0, 1fr) minmax(100px, .65fr) auto; align-items: center; gap: var(--space-5); padding: var(--space-5) 0; border-bottom: 1px solid var(--bd2); }
 .wallet-asset__mark { display: grid; place-items: center; width: 32px; height: 32px; border: 1px solid var(--bd); border-radius: var(--radius-lg); font-family: var(--mono); font-size: var(--fs-xs); color: var(--accent); background: var(--s3); }
 .wallet-asset__identity { min-width: 0; }
-.wallet-asset__identity > a { color: var(--tx); font-weight: 550; font-size: var(--fs-md); overflow-wrap: anywhere; }
+.wallet-asset__identity > strong { color: var(--tx); font-weight: 550; font-size: var(--fs-md); overflow-wrap: anywhere; }
 .wallet-asset__identity > div { display: flex; align-items: center; gap: var(--space-2); margin-top: var(--space-1); color: var(--tx3); font-size: var(--fs-xs); }
 .wallet-asset__identity code { overflow-wrap: anywhere; }
 .wallet-asset__amount { display: grid; gap: var(--space-2); text-align: right; min-width: 0; }
