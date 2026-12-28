@@ -54,6 +54,7 @@ mod transactions;
 mod unspent_byaddress;
 pub(crate) use balance::address_to_tree_hash;
 use balance::invalid_address;
+pub(crate) use balance::script_key;
 pub(crate) use balance::unconfirmed_balance_for_tree;
 pub use balance::{
     balance_for_address_handler, balance_post_handler, BalanceInfoEntry, BalanceResponse,
@@ -276,7 +277,11 @@ pub(super) struct ErrorEnvelope {
 /// `enforce_status_gate` — axum middleware that fronts every gated
 /// `/blockchain/*` route. Reads `indexer.status()` and short-circuits
 /// to a `503 indexer-syncing` or `503 indexer-halted` envelope before
-/// invoking the inner handler unless the status is `CaughtUp`.
+/// invoking the inner handler unless the status is `CaughtUp`, or the index
+/// is only taking in the newest block.
+///
+/// While it does, "not found" is not an answer: what was asked for may be in
+/// that block. Such a `404` becomes the `503` as well.
 ///
 /// `/blockchain/indexedHeight` is mounted on a separate router that
 /// does not carry this layer — see [`crate::server::router`] in `server.rs`.
@@ -285,39 +290,75 @@ pub async fn enforce_status_gate(
     req: Request,
     next: Next,
 ) -> Response {
-    match not_caught_up(&state) {
-        None => next.run(req).await,
-        Some(refusal) => refusal,
+    if let Some(refusal) = not_caught_up(&state) {
+        return refusal;
     }
+    let behind = !state.indexer.is_caught_up();
+    let response = next.run(req).await;
+    if behind && response.status() == StatusCode::NOT_FOUND {
+        return syncing_envelope(&state);
+    }
+    response
 }
 
-/// The `503` for an index that is not caught up.
+/// The `503` for an index that cannot answer.
 pub(super) fn not_caught_up(state: &BlockchainState) -> Option<Response> {
     Some(match state.indexer.status() {
         IndexerStatus::CaughtUp => return None,
-        IndexerStatus::Migrating => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(ErrorEnvelope {
-                error: 503,
-                reason: "indexer-migrating",
-                detail: "indexer schema migration in progress".to_string(),
-            }),
-        )
-            .into_response(),
+        IndexerStatus::Syncing if indexing_the_tip(state.indexer.as_ref(), state.read.as_ref()) => {
+            return None
+        }
+        IndexerStatus::Migrating => unavailable(
+            "indexer-migrating",
+            "indexer schema migration in progress".to_string(),
+            MIGRATION_RETRY_SECS,
+        ),
         IndexerStatus::Syncing => syncing_envelope(state),
         IndexerStatus::Halted(reason) => halted_envelope(reason),
     })
 }
 
+/// How far the index may be from the applied tip, either way, and still
+/// answer: it takes in a new block, or follows a short reorganization, within
+/// a fraction of a second.
+const MAX_SERVED_LAG: u64 = 2;
+
+/// The index is `Syncing` only because a block has just arrived. Not so while
+/// it rebuilds its lists, which it does at any height.
+pub(crate) fn indexing_the_tip(
+    indexer: &dyn IndexerQuery,
+    read: &dyn crate::traits::NodeReadState,
+) -> bool {
+    let tip = u64::from(read.status().best_full_block_height);
+    indexer.indexed_height().abs_diff(tip) <= MAX_SERVED_LAG
+        && indexer.health().is_ok_and(|health| !health.repair_pending)
+}
+
+/// Seconds after which a refused read is worth another try.
+const SYNC_RETRY_SECS: u64 = 1;
+const MIGRATION_RETRY_SECS: u64 = 30;
+
+fn unavailable(reason: &'static str, detail: String, retry_after: u64) -> Response {
+    let body = ErrorEnvelope {
+        error: 503,
+        reason,
+        detail,
+    };
+    let mut response = (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response();
+    response
+        .headers_mut()
+        .insert(axum::http::header::RETRY_AFTER, retry_after.into());
+    response
+}
+
 fn syncing_envelope(state: &BlockchainState) -> Response {
     let n = state.indexer.indexed_height();
     let m = state.read.status().best_full_block_height;
-    let body = ErrorEnvelope {
-        error: 503,
-        reason: "indexer-syncing",
-        detail: format!("indexer at height {n}, target {m}"),
-    };
-    (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response()
+    unavailable(
+        "indexer-syncing",
+        format!("indexer at height {n}, target {m}"),
+        SYNC_RETRY_SECS,
+    )
 }
 
 fn halted_envelope(reason: IndexerHaltReason) -> Response {

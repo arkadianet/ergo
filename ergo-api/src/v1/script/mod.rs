@@ -40,9 +40,10 @@ use ergo_ser::ergo_tree::{read_ergo_tree, ErgoTree};
 use ergo_ser::sigma_type::SigmaType;
 use ergo_ser::sigma_value::{SigmaBoolean, SigmaValue};
 use ergo_sigma::evaluator::{
-    reduce_expr_traced_with_cost, reduce_expr_with_cost, EvalBox, EvalError, EvalMemoryBudget,
-    ReductionContext, TraceEntry,
+    reduce_expr_traced_with_cost, reduce_expr_with_cost, EvalBox, EvalError, ReductionContext,
+    TraceEntry,
 };
+use ergo_sigma::policy::{LocalScriptPolicy, ScriptPolicyScope};
 
 use crate::compat::NodeChainQuery;
 use crate::traits::NodeReadState;
@@ -64,9 +65,9 @@ pub const MAX_BLOCK_COST: u64 = 8_001_091;
 /// more can raise it up to [`MAX_BLOCK_COST`].
 pub const DEFAULT_MAX_COST: u64 = 1_000_000;
 
-/// Default budget, in bytes, for the collection values one reduction may
-/// materialise (`[api.script] max_eval_bytes`). See
-/// [`ergo_sigma::evaluator::EvalMemoryBudget`].
+/// Default limit, in bytes, on the values one reduction may hold at a time
+/// (`[api.script] max_eval_bytes`). See
+/// [`LocalScriptPolicy::max_live_bytes`].
 pub const DEFAULT_MAX_EVAL_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Hard cap on the hex length of an `ergo_tree` input (bytes on the wire are
@@ -386,8 +387,8 @@ pub(crate) struct ReduceOutput {
 /// ([`reduce_expr_with_cost`]), bounded by an ENFORCING [`CostAccumulator`] at
 /// `limit_block_cost` — the load-bearing anti-DoS control.
 /// A cost-over-limit is surfaced as [`EvalError::CostExceeded`], never a hang;
-/// evaluation depth is independently bounded by the interpreter's
-/// `MAX_EVAL_DEPTH`.
+/// depth is independently bounded by the script policy the node applies to its
+/// own relay ([`LocalScriptPolicy::STANDARD`]).
 ///
 /// `self_box` is optional (a bare-tree eval needs no `SELF`); `height` feeds
 /// `CONTEXT.HEIGHT`. Rich context (inputs/outputs/data-inputs/extension) is a
@@ -401,7 +402,7 @@ pub(crate) fn bounded_reduce(
     max_eval_bytes: u64,
 ) -> Result<ReduceOutput, EvalError> {
     let (mut cost, ctx) = reduction_env(tree, height, self_box, limit_block_cost);
-    let _budget = EvalMemoryBudget::install(max_eval_bytes);
+    let _policy = ScriptPolicyScope::local(request_policy(max_eval_bytes));
     let reduced_to = reduce_expr_with_cost(&tree.body, &ctx, &tree.constants, &mut cost)?;
     let result = match reduced_to {
         SigmaBoolean::TrivialProp(b) => Some(b),
@@ -425,8 +426,17 @@ pub(crate) fn bounded_reduce_traced(
     max_eval_bytes: u64,
 ) -> (Result<SigmaBoolean, EvalError>, Vec<TraceEntry>) {
     let (mut cost, ctx) = reduction_env(tree, height, self_box, limit_block_cost);
-    let _budget = EvalMemoryBudget::install(max_eval_bytes);
+    let _policy = ScriptPolicyScope::local(request_policy(max_eval_bytes));
     reduce_expr_traced_with_cost(&tree.body, &ctx, &tree.constants, &mut cost)
+}
+
+/// The node's script policy with the memory limit of the `[api.script]`
+/// section.
+fn request_policy(max_eval_bytes: u64) -> LocalScriptPolicy {
+    LocalScriptPolicy {
+        max_live_bytes: usize::try_from(max_eval_bytes).unwrap_or(usize::MAX),
+        ..LocalScriptPolicy::STANDARD
+    }
 }
 
 /// The one place the playground wires the cost accumulator + minimal
@@ -446,6 +456,24 @@ fn reduction_env<'a>(
     (CostAccumulator::new(limit), ctx)
 }
 
+/// Whether a reduction ended on a bound of this node rather than on the
+/// script: its cost, memory or depth. [`eval_error_response`] gives these their
+/// own reasons.
+pub(crate) fn is_resource_refusal(e: &EvalError) -> bool {
+    matches!(
+        e,
+        EvalError::CostExceeded(_)
+            | EvalError::JitCostOverflow(_)
+            | EvalError::DepthLimitExceeded(_)
+            | EvalError::EvalDepthPolicy { .. }
+            | EvalError::SigmaTreeDepthPolicy { .. }
+            | EvalError::AvlProofHeightPolicy { .. }
+            | EvalError::TypeSizePolicy { .. }
+            | EvalError::WorkPolicy { .. }
+            | EvalError::MemoryPolicy { .. }
+    )
+}
+
 /// Map an [`EvalError`] from the reduce path to the v1 envelope. Cost / depth
 /// refusals get DISTINCT reasons (`cost_limit` / `too_deep`) so a caller
 /// distinguishes a resource refusal from a genuine script error.
@@ -456,14 +484,27 @@ pub(crate) fn eval_error_response(e: &EvalError) -> Box<Response> {
             "script reduction exceeded the per-request cost bound",
             e.to_string(),
         ),
-        EvalError::MemoryBudgetExceeded { .. } => err(
+        EvalError::MemoryPolicy { .. } => err(
             Reason::CostLimit,
             "script reduction exceeded the per-request memory bound",
             e.to_string(),
         ),
-        EvalError::DepthLimitExceeded(_) => err(
+        EvalError::WorkPolicy { .. } => err(
+            Reason::CostLimit,
+            "script reduction exceeded the per-request work bound",
+            e.to_string(),
+        ),
+        EvalError::TypeSizePolicy { .. } => err(
+            Reason::CostLimit,
+            "the script's types exceed the node's script policy",
+            e.to_string(),
+        ),
+        EvalError::DepthLimitExceeded(_)
+        | EvalError::EvalDepthPolicy { .. }
+        | EvalError::SigmaTreeDepthPolicy { .. }
+        | EvalError::AvlProofHeightPolicy { .. } => err(
             Reason::TooDeep,
-            "script reduction exceeded the evaluation-depth bound",
+            "script reduction exceeded a depth bound",
             e.to_string(),
         ),
         _ => err(
@@ -548,14 +589,13 @@ mod tests {
         assert!(build_env(Some(&m)).is_err());
     }
 
-    /// A tree whose lambda returns a 2 KiB collection once per element of
-    /// that collection: cheap in cost, about 4 MiB of collection results.
+    /// A tree that holds about 8 MiB of collections at once.
     fn collection_fanout_tree() -> ErgoTree {
         let mut env = ScriptEnv::new();
         env.insert("big".to_string(), EnvValue::ByteArray(vec![1i8; 2048]));
         let compiled = ergo_compiler::compile(
             &env,
-            "{ sigmaProp(big.map({ (x: Byte) => big }).size > 0) }",
+            "{ sigmaProp(big.map({ (x: Byte) => big.append(big) }).size > 0) }",
             0,
             NetworkPrefix::Mainnet,
         )
@@ -569,18 +609,12 @@ mod tests {
         let err = bounded_reduce(&tree, 1, None, DEFAULT_MAX_COST, 1024 * 1024)
             .err()
             .expect("a 1 MiB budget stops the fan-out");
-        assert!(
-            matches!(err, EvalError::MemoryBudgetExceeded { .. }),
-            "{err:?}"
-        );
+        assert!(matches!(err, EvalError::MemoryPolicy { .. }), "{err:?}");
         let out = bounded_reduce(&tree, 1, None, DEFAULT_MAX_COST, DEFAULT_MAX_EVAL_BYTES)
             .expect("the default budget admits the same tree");
         assert_eq!(out.result, Some(true));
         let (traced, _) = bounded_reduce_traced(&tree, 1, None, DEFAULT_MAX_COST, 1024 * 1024);
-        assert!(matches!(
-            traced,
-            Err(EvalError::MemoryBudgetExceeded { .. })
-        ));
+        assert!(matches!(traced, Err(EvalError::MemoryPolicy { .. })));
     }
 
     #[test]

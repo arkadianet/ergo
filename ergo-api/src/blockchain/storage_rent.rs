@@ -364,7 +364,7 @@ fn render_rent_page(
     };
     let items = rows
         .into_iter()
-        .map(|row| build_item(row, factor, chain_params, &*state.indexer));
+        .filter_map(|row| build_item(row, factor, chain_params, &*state.indexer).transpose());
     page_response(state, items, Some(total))
 }
 
@@ -422,21 +422,29 @@ fn parse_sort_dir(raw: Option<&str>) -> Result<SortDir, Box<Response>> {
 /// read errored (`box_by_id` preserves the backend failure). All three
 /// are "stop, don't serve half-truths" conditions; this mirrors
 /// `remove_unspent`'s refusal to treat a missing key as a no-op.
+///
+/// `None`: the box is intact but does not read. No block can spend it, and the
+/// page goes on without it.
 fn build_item(
     row: StorageRentEligibleDto,
     factor: i32,
     chain_params: &dyn ChainParamsView,
     indexer: &dyn IndexerQuery,
-) -> Result<StorageRentEligibleEntry, String> {
-    let Some(b) = indexer
-        .box_by_id(&row.box_id)
-        .map_err(|error| error.to_string())?
-    else {
-        return Err(format!(
-            "storage-rent box {} unavailable: listed eligible but absent from the box \
-             store (index desync, concurrent rollback/prune, or backend read error)",
-            hex::encode(row.box_id.as_bytes()),
-        ));
+) -> Result<Option<StorageRentEligibleEntry>, String> {
+    let b = match indexer.box_by_id(&row.box_id) {
+        Ok(Some(b)) => b,
+        Ok(None) => {
+            return Err(format!(
+                "storage-rent box {} unavailable: listed eligible but absent from the box \
+                 store (index desync, concurrent rollback/prune, or backend read error)",
+                hex::encode(row.box_id.as_bytes()),
+            ))
+        }
+        Err(error) if error.is_unreadable_box() => {
+            tracing::warn!(%error, "box left out of a page");
+            return Ok(None);
+        }
+        Err(error) => return Err(error.to_string()),
     };
     let assets = b
         .box_data
@@ -448,7 +456,7 @@ fn build_item(
             amount: t.amount,
         })
         .collect();
-    Ok(build_entry(row, factor, chain_params, assets))
+    Ok(Some(build_entry(row, factor, chain_params, assets)))
 }
 
 fn build_entry(

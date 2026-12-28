@@ -156,7 +156,13 @@ fn sigma_value_json(v: &SigmaValue) -> Value {
 
 /// Render a typed constant `(SigmaType, SigmaValue)` into the shared
 /// `DecodedValue` node: `{ "type": "<grammar>", "value": <json> }`.
+///
+/// `value` is `null` where the value is not rendered; the serialized bytes shown
+/// beside it are complete.
 pub fn decode_value(tpe: &SigmaType, val: &SigmaValue) -> Value {
+    if val.dataless_items() > ergo_ser::ergo_box::MAX_RELAY_DATALESS_ITEMS {
+        return json!({ "type": sigma_type_name(tpe), "value": null });
+    }
     json!({
         "type": sigma_type_name(tpe),
         "value": sigma_value_json(val),

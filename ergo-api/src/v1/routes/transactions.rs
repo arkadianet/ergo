@@ -13,15 +13,14 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 
 use ergo_indexer_types::{IndexerQuery, IndexerStatus, TxId};
-use ergo_primitives::reader::VlqReader;
+use ergo_primitives::digest::ModifierId;
 use ergo_ser::address::encode_address;
 use ergo_ser::address::NetworkPrefix;
 use ergo_ser::ergo_box::{ErgoBox, ErgoBoxCandidate};
-use ergo_ser::register::split_register_bytes;
-use ergo_ser::transaction::{read_transaction, transaction_id};
 use serde_json::json;
 
 use super::dto::{confirmations, unix_ms_to_iso, V1Asset, V1Box, V1Tx};
+use super::mempool::read_pool_transaction;
 use super::{parse_id32, V1State};
 use crate::blockchain::{
     build_indexed_box_response, build_indexed_tx_response, IndexedErgoBoxResponse,
@@ -80,6 +79,7 @@ pub async fn tx_by_id(State(state): State<V1State>, Path(tx_id_hex): Path<String
     };
     match indexer.status() {
         IndexerStatus::CaughtUp => {}
+        IndexerStatus::Syncing if state.indexing_the_tip(indexer.as_ref()) => {}
         IndexerStatus::Migrating => {
             return v1_error(
                 Reason::IndexerSyncing,
@@ -129,13 +129,8 @@ pub async fn tx_by_id(State(state): State<V1State>, Path(tx_id_hex): Path<String
 
             // Unconfirmed path: coherent single-snapshot pool read.
             if let Some((bytes, pool_outputs)) = state.mempool.pool_tx_detail(&tx_id) {
-                return match unconfirmed_tx(
-                    &state,
-                    indexer.as_ref(),
-                    &tx_id_hex,
-                    &bytes,
-                    &pool_outputs,
-                ) {
+                return match unconfirmed_tx(&state, indexer.as_ref(), &tx_id, &bytes, &pool_outputs)
+                {
                     Ok(tx) => Json(tx).into_response(),
                     Err(detail) => v1_error(
                         Reason::InternalError,
@@ -145,6 +140,9 @@ pub async fn tx_by_id(State(state): State<V1State>, Path(tx_id_hex): Path<String
                 };
             }
 
+            if let Some(not_yet) = state.may_be_in_the_newest_block() {
+                return not_yet;
+            }
             v1_error(
                 Reason::TxNotFound,
                 "no transaction with that id, confirmed or pooled",
@@ -235,7 +233,8 @@ fn v1box_from_ergo_box(
 ) -> Result<V1Box, String> {
     let c = &b.candidate;
     let box_id = b.box_id().map_err(|e| format!("box_id: {e}"))?;
-    let registers = split_register_bytes(c.register_bytes())
+    let registers = c
+        .split_registers()
         .map_err(|e| format!("register split: {e}"))?
         .into_iter()
         .enumerate()
@@ -244,8 +243,12 @@ fn v1box_from_ergo_box(
     Ok(V1Box {
         box_id: hex::encode(box_id.as_bytes()),
         value: Some(c.value.to_string()),
-        ergo_tree: Some(hex::encode(c.ergo_tree_bytes())),
-        address: Some(encode_address(network, c.ergo_tree(), c.ergo_tree_bytes())),
+        ergo_tree: Some(hex::encode(c.serialized_ergo_tree_bytes())),
+        address: Some(encode_address(
+            network,
+            c.ergo_tree(),
+            c.serialized_ergo_tree_bytes(),
+        )),
         assets: Some(
             c.tokens
                 .iter()
@@ -295,19 +298,18 @@ fn v1box_unresolved(box_id_hex: String) -> V1Box {
 fn unconfirmed_tx(
     state: &V1State,
     indexer: &dyn IndexerQuery,
-    tx_id_hex: &str,
+    tx_id: &TxId,
     bytes: &[u8],
     pool_outputs: &HashMap<ergo_indexer_types::BoxId, ErgoBox>,
 ) -> Result<V1Tx, String> {
-    let mut r = VlqReader::new(bytes);
-    let tx = read_transaction(&mut r).map_err(|e| format!("pool tx parse: {e}"))?;
+    let tx = read_pool_transaction(tx_id, bytes)?;
     let network = state.network;
-    let self_tx_id = transaction_id(&tx).map_err(|e| format!("tx_id: {e}"))?;
+    let self_tx_id = ModifierId::from_bytes(*tx_id.as_bytes());
 
     let fee = fee_from_hex_values(
         tx.output_candidates
             .iter()
-            .map(|c| (hex::encode(c.ergo_tree_bytes()), c.value)),
+            .map(|c| (hex::encode(c.serialized_ergo_tree_bytes()), c.value)),
     );
 
     let outputs = tx
@@ -353,7 +355,7 @@ fn unconfirmed_tx(
         .collect();
 
     Ok(V1Tx {
-        tx_id: tx_id_hex.to_string(),
+        tx_id: hex::encode(tx_id.as_bytes()),
         confirmed: false,
         inclusion_height: None,
         confirmations: None,
@@ -380,9 +382,9 @@ fn unconfirmed_tx(
     request_body = RawTransactionBytes,
     responses(
         (status = 200, description = "Admitted — `{ tx_id }`", body = serde_json::Value),
-        (status = 400, description = "Rejected by admission (deserialize/non_canonical/double_spend/...)", body = V1Error),
-        (status = 409, description = "Submission not wired on this node", body = V1Error),
-        (status = 503, description = "Node overloaded or shutting down", body = V1Error),
+        (status = 400, description = "Rejected by admission (deserialize/insufficient_fee/double_spend/unresolved_input/script_error/...)", body = V1Error),
+        (status = 409, description = "Already in the pool (duplicate), or the node takes no transactions (submit_disabled)", body = V1Error),
+        (status = 503, description = "Node still syncing (node_not_ready) or busy (overloaded), both with Retry-After; or shutting down", body = V1Error),
         (status = 504, description = "Admission timed out", body = V1Error),
     ),
 )]
@@ -398,8 +400,8 @@ pub async fn submit(State(state): State<V1State>, body: Bytes) -> Response {
     responses(
         (status = 200, description = "Would be admitted — `{ tx_id }`", body = serde_json::Value),
         (status = 400, description = "Would be rejected by admission", body = V1Error),
-        (status = 409, description = "Submission not wired on this node", body = V1Error),
-        (status = 503, description = "Node overloaded or shutting down", body = V1Error),
+        (status = 409, description = "Already in the pool (duplicate), or the node takes no transactions (submit_disabled)", body = V1Error),
+        (status = 503, description = "Node still syncing (node_not_ready) or busy (overloaded), both with Retry-After; or shutting down", body = V1Error),
         (status = 504, description = "Admission timed out", body = V1Error),
     ),
 )]
@@ -417,25 +419,89 @@ async fn submit_inner(state: V1State, body: Bytes, mode: SubmitMode) -> Response
     };
     match submit.submit_transaction(body.to_vec(), mode).await {
         Ok(tx_id) => (axum::http::StatusCode::OK, Json(json!({ "tx_id": tx_id }))).into_response(),
-        Err(SubmitError { reason, detail }) => v1_error(
-            submit_reason(&reason),
-            "transaction rejected by admission",
-            detail.unwrap_or_default(),
-        ),
+        Err(error) => submit_refused(error),
     }
 }
 
-/// Map the frozen admission-pipeline `reason` verbs (`server::map_submit_error`)
-/// onto the canonical v1 [`Reason`] enum; the HTTP status follows from the
-/// reason so it agrees with the compat mapping (503 for the transient trio,
-/// 504 for timeout, 500 for internal, 400 otherwise).
-pub(crate) fn submit_reason(reason: &str) -> Reason {
+/// The answer to a refused submission: the reason of the admission pipeline,
+/// and what the caller can do about it where the pipeline does not say.
+pub(crate) fn submit_refused(SubmitError { reason, detail }: SubmitError) -> Response {
+    let mapped = submit_reason(&reason);
+    let (message, advice) = match mapped {
+        Reason::Duplicate => (
+            "the transaction is already in the pool",
+            "it was submitted before; sending it again changes nothing",
+        ),
+        Reason::NodeNotReady => (
+            "the node cannot judge transactions yet",
+            "retry once GET /api/v1/node/readiness reports ready",
+        ),
+        Reason::Overloaded => (
+            "the node cannot take the transaction now",
+            "retry later, or raise the fee if the pool is full",
+        ),
+        Reason::Timeout => (
+            "the node did not answer in time; it may still take the transaction",
+            "look the transaction up before you send another",
+        ),
+        Reason::ShuttingDown => ("the node is shutting down", ""),
+        Reason::SubmitDisabled => ("the node takes no transactions", ""),
+        other => (
+            "transaction rejected by admission",
+            match other {
+                Reason::InsufficientFee => "the fee is below this node's minimum",
+                Reason::DoubleSpend => "a pending transaction spends one of its inputs",
+                Reason::UnresolvedInput => {
+                    "an input is neither in the UTXO set nor in the pool; it may be spent already"
+                }
+                Reason::UnresolvedDataInput => {
+                    "a data input is neither in the UTXO set nor in the pool"
+                }
+                Reason::RecentlyUnresolved => {
+                    "an input was unknown a moment ago; retry in a minute"
+                }
+                Reason::KnownInvalid => "the same bytes failed on this tip before",
+                Reason::MonetaryFailed => "inputs and outputs do not balance",
+                Reason::TooBig => "the transaction is larger than this node takes",
+                Reason::CostLimit => "its scripts cost more than a block allows",
+                Reason::ScriptError => "a spending proof does not satisfy its script",
+                _ => "",
+            },
+        ),
+    };
+    let mut response = v1_error(
+        mapped,
+        message,
+        detail
+            .filter(|detail| !detail.is_empty())
+            .unwrap_or_else(|| advice.to_owned()),
+    );
+    let retry_after = match mapped {
+        Reason::NodeNotReady => Some("30"),
+        Reason::Overloaded => Some("5"),
+        _ => None,
+    };
+    if let Some(seconds) = retry_after {
+        response.headers_mut().insert(
+            axum::http::header::RETRY_AFTER,
+            axum::http::HeaderValue::from_static(seconds),
+        );
+    }
+    response
+}
+
+/// Map the admission pipeline's `reason` verbs onto the canonical v1
+/// [`Reason`] enum. The HTTP status follows from the reason: 503 where the
+/// node cannot take a transaction at the moment, 504 for timeout, 500 for
+/// internal, 409 for one it already has, 400 for one it refuses.
+#[doc(hidden)] // `ergo-node` tests that every verb it sends has a reason.
+pub fn submit_reason(reason: &str) -> Reason {
     match reason {
         "deserialize" => Reason::Deserialize,
         "non_canonical" => Reason::NonCanonical,
-        "double_spend" => Reason::DoubleSpend,
-        "insufficient_fee" => Reason::InsufficientFee,
-        "too_big" => Reason::TooBig,
+        "double_spend" | "double_spend_loser" => Reason::DoubleSpend,
+        "insufficient_fee" | "below_min_fee" => Reason::InsufficientFee,
+        "too_big" | "size_limit" => Reason::TooBig,
         "invalid" => Reason::Invalid,
         "insufficient_funds" => Reason::InsufficientFunds,
         "no_inputs_found" => Reason::NoInputsFound,
@@ -443,16 +509,30 @@ pub(crate) fn submit_reason(reason: &str) -> Reason {
         "stale_candidate" => Reason::StaleCandidate,
         "forced_tx_exceeds_budget" => Reason::ForcedTxExceedsBudget,
         "insufficient_signatures" => Reason::InsufficientSignatures,
-        "script_error" => Reason::ScriptError,
+        "script_error" | "script_failed" => Reason::ScriptError,
         "unresolved_input" => Reason::UnresolvedInput,
-        "cost_limit" => Reason::CostLimit,
+        "unresolved_data_input" => Reason::UnresolvedDataInput,
+        "recently_unresolved" => Reason::RecentlyUnresolved,
+        "known_invalid" => Reason::KnownInvalid,
+        "duplicate" => Reason::Duplicate,
+        "structural" => Reason::Structural,
+        "monetary_failed" => Reason::MonetaryFailed,
+        "validation_failed" => Reason::ValidationFailed,
+        "reemission_policy" => Reason::ReemissionPolicy,
+        "script_policy" => Reason::ScriptPolicy,
+        "output_policy" => Reason::OutputPolicy,
+        "serialized_form" => Reason::SerializedForm,
+        "storage_rent_policy" => Reason::StorageRentPolicy,
+        "cost_limit" | "cost_exceeded" => Reason::CostLimit,
         "too_deep" => Reason::TooDeep,
         "invalid_pow" => Reason::InvalidPow,
-        "overloaded" => Reason::Overloaded,
+        "tip_unready" | "ibd_gated" => Reason::NodeNotReady,
+        "overloaded" | "budget_exhausted" | "pool_full" => Reason::Overloaded,
         "shutting_down" => Reason::ShuttingDown,
+        "disabled" => Reason::SubmitDisabled,
         "route_disabled" => Reason::RouteUnavailable,
         "timeout" => Reason::Timeout,
-        "internal_error" => Reason::InternalError,
+        "internal_error" | "insert_collision" => Reason::InternalError,
         // Unknown reason from a future admission verb: fail closed as a 400.
         _ => Reason::BadRequest,
     }
@@ -481,6 +561,56 @@ mod tests {
         assert_eq!(submit_reason("deserialize"), Reason::Deserialize);
         // A future/unknown verb fails closed as a 400.
         assert_eq!(submit_reason("brand_new_verb"), Reason::BadRequest);
+    }
+
+    /// What a client sees for a refused submission: a reason it can act on, a
+    /// status that says whose turn it is, and always some explanation.
+    #[tokio::test]
+    async fn a_refused_submission_says_why() {
+        for (verb, detail, status, reason, retry) in [
+            ("below_min_fee", None, 400, "insufficient_fee", false),
+            ("double_spend_loser", None, 400, "double_spend", false),
+            ("unresolved_input", None, 400, "unresolved_input", false),
+            ("script_failed", None, 400, "script_error", false),
+            (
+                "script_policy",
+                Some("over a limit"),
+                400,
+                "script_policy",
+                false,
+            ),
+            ("duplicate", None, 409, "duplicate", false),
+            (
+                "tip_unready",
+                Some("cold headers"),
+                503,
+                "node_not_ready",
+                true,
+            ),
+            ("ibd_gated", None, 503, "node_not_ready", true),
+            ("pool_full", None, 503, "overloaded", true),
+            ("timeout", None, 504, "timeout", false),
+        ] {
+            let response = submit_refused(SubmitError {
+                reason: verb.into(),
+                detail: detail.map(str::to_owned),
+            });
+            assert_eq!(response.status().as_u16(), status, "{verb}");
+            let has_retry = response
+                .headers()
+                .contains_key(axum::http::header::RETRY_AFTER);
+            assert_eq!(has_retry, retry, "{verb}");
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error"]["reason"], reason, "{verb}");
+            let shown = body["error"]["detail"].as_str().unwrap();
+            match detail {
+                Some(detail) => assert_eq!(shown, detail),
+                None => assert!(!shown.is_empty(), "{verb}"),
+            }
+        }
     }
 
     #[test]

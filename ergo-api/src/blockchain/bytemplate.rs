@@ -19,7 +19,6 @@ use axum::extract::{Path, Query, State};
 use axum::response::Response;
 use ergo_indexer_types::types::IndexedErgoBox;
 use ergo_indexer_types::TemplateHash;
-use ergo_ser::ergo_tree::template_hash_from_bytes;
 
 use crate::traits::MempoolView;
 
@@ -120,29 +119,17 @@ fn render_unspent_by_template_hash(
 ///
 /// Soft-fork-wrapped trees match under the same Scala-cached template the
 /// indexer records for them (`IndexedContractTemplate.filterMempool` also
-/// applies `hashTreeTemplate`); only bytes that fail to parse are skipped.
+/// applies `hashTreeTemplate`), and a script that cannot be read counts as its
+/// own template, as in the index.
 pub(crate) fn pool_unspent_for_template(
     mempool: &dyn MempoolView,
     template_hash: &TemplateHash,
     exclude_spent: bool,
 ) -> Vec<IndexedErgoBox> {
-    let outputs = mempool.pool_outputs();
-    if outputs.is_empty() {
-        return Vec::new();
-    }
+    let outputs = mempool.pool_output_index();
     let mut out: Vec<IndexedErgoBox> = Vec::new();
-    for (box_id, ergo_box) in outputs.iter() {
+    for (box_id, ergo_box) in outputs.with_template(template_hash) {
         if exclude_spent && mempool.is_spent_by_pool(box_id) {
-            continue;
-        }
-        let computed = match template_hash_from_bytes(ergo_box.candidate.ergo_tree_bytes()) {
-            Ok(h) => TemplateHash::from_bytes(h),
-            Err(err) => {
-                tracing::warn!(error = ?err, "unspent/byTemplateHash: skipping pool output with unparseable template hash (snapshot/admission canonicalization drift?)");
-                continue;
-            }
-        };
-        if computed != *template_hash {
             continue;
         }
         out.push(IndexedErgoBox {

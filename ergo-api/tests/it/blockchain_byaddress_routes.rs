@@ -349,7 +349,9 @@ fn p2pk_tree(pubkey: [u8; 33]) -> (ErgoTree, Vec<u8>) {
         constants: Vec::new(),
         body: Expr::Const {
             tpe: SigmaType::SSigmaProp,
-            val: SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(GroupElement::from_bytes(pubkey))),
+            val: SigmaValue::SigmaProp(
+                SigmaBoolean::ProveDlog(GroupElement::from_bytes(pubkey)).into(),
+            ),
         },
     };
     let mut w = VlqWriter::new();
@@ -458,6 +460,9 @@ async fn json_post(app: axum::Router, path: &str, body: &str) -> (StatusCode, se
 
 // ---------------- StubIndexer: paged tx + box -----------------------------
 
+/// Global index of a box that does not read.
+const UNREADABLE_BOX: u64 = 666;
+
 struct StubIndexer {
     status: IndexerStatus,
     addr_txs: Option<(TreeHash, Vec<IndexedErgoTransaction>, u64)>,
@@ -505,7 +510,10 @@ impl IndexerQuery for StubIndexer {
     fn box_by_id(&self, _: &BoxId) -> Result<Option<IndexedBoxDto>, IndexerReadError> {
         Ok(None)
     }
-    fn box_by_global_index(&self, _: u64) -> Result<Option<IndexedBoxDto>, IndexerReadError> {
+    fn box_by_global_index(&self, n: u64) -> Result<Option<IndexedBoxDto>, IndexerReadError> {
+        if n == UNREADABLE_BOX {
+            return Err(IndexerReadError::unreadable_box("cannot be read"));
+        }
         Ok(None)
     }
     fn boxes_by_global_range(
@@ -645,11 +653,14 @@ impl IndexerQuery for StubIndexer {
 
 struct StubChain {
     headers: Vec<(u32, String, u64)>,
+    /// Transactions of the one block.
+    transactions: serde_json::Value,
 }
 
 fn empty_chain() -> Arc<dyn NodeChainQuery> {
     Arc::new(StubChain {
         headers: Vec::new(),
+        transactions: serde_json::json!([]),
     })
 }
 
@@ -659,6 +670,7 @@ fn stub_chain_at_heights(spec: &[(u32, &str, u64)]) -> Arc<dyn NodeChainQuery> {
             .iter()
             .map(|(h, id, ts)| (*h, id.to_string(), *ts))
             .collect(),
+        transactions: serde_json::json!([]),
     })
 }
 
@@ -678,8 +690,16 @@ impl NodeChainQuery for StubChain {
             Vec::new()
         }
     }
-    fn full_block_by_id(&self, _: &str) -> Option<ScalaFullBlock> {
-        None
+    fn full_block_by_id(&self, id: &str) -> Option<ScalaFullBlock> {
+        let header = self.header_by_id(id)?;
+        let block = serde_json::json!({
+            "header": header, "adProofs": null, "size": 0,
+            "blockTransactions": {
+                "headerId": id, "blockVersion": 4, "size": 0, "transactions": self.transactions,
+            },
+            "extension": {"headerId": id, "digest": "", "fields": []},
+        });
+        Some(serde_json::from_value(block).unwrap())
     }
     fn header_by_id(&self, header_id_hex: &str) -> Option<ScalaHeader> {
         self.headers

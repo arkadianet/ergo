@@ -37,7 +37,7 @@ use tracing::warn;
 
 use super::error::{v1_error, Reason};
 use super::is_trusted_loopback;
-use crate::auth::{ApiSecurity, API_KEY_HEADER};
+use crate::auth::{ApiSecurity, KeyCheck};
 
 /// Exposure tier of a route. Pinned per route/subtree
 /// at mount time via [`V1AuthConfig::state`].
@@ -207,24 +207,20 @@ fn check_key(config: &V1AuthConfig, req: &axum::http::Request<Body>, admin: bool
     let Some(sec) = config.security.as_ref() else {
         return KeyOutcome::NoKeyConfigured;
     };
-    let presented = req.headers().get(API_KEY_HEADER);
-    match presented {
-        Some(val)
-            if sec.authorize(
-                val.as_bytes(),
-                req.method().as_str(),
-                req.extensions()
-                    .get::<axum::extract::MatchedPath>()
-                    .map_or(req.uri().path(), |path| path.as_str()),
-                admin,
-            ) =>
-        {
-            KeyOutcome::Ok
-        }
-        _ => KeyOutcome::Rejected(v1_error(
+    match sec.check_request(req, admin) {
+        KeyCheck::Authorized => KeyOutcome::Ok,
+        KeyCheck::Refused => KeyOutcome::Rejected(v1_error(
             Reason::Unauthorized,
             "missing or invalid api_key",
             "send the operator api_key header",
+        )),
+        KeyCheck::Throttled(wait) => KeyOutcome::Rejected(crate::auth::with_retry_after(
+            v1_error(
+                Reason::RateLimited,
+                crate::auth::TOO_MANY_WRONG_KEYS,
+                format!("retry after {wait}s with the operator api_key"),
+            ),
+            wait,
         )),
     }
 }
@@ -299,6 +295,7 @@ pub fn warn_startup_posture(security: Option<&ApiSecurity>, bind: SocketAddr) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::API_KEY_HEADER;
     use axum::{routing::get, Router};
     use std::net::{IpAddr, Ipv4Addr};
     use tower::ServiceExt;
@@ -563,5 +560,51 @@ mod tests {
     fn posture_strong_key_network_reachable_is_clean() {
         let strong = strong_security();
         assert_eq!(assess_posture(Some(&strong), sock(REMOTE)), None);
+    }
+
+    /// Both gates count wrong keys together, per client: after ten, the next
+    /// key waits, right or wrong. Other clients, loopback, and a client that
+    /// has shown a right key go on.
+    #[tokio::test]
+    async fn wrong_keys_are_limited_per_client_on_both_gates() {
+        let raw = "a-strong-rotated-operator-secret-2026";
+        let security = strong_security();
+        let config = V1AuthConfig::new(Some(security.clone())).into_shared();
+        let native = app(&config, Tier::Operator);
+        let compat = Router::new()
+            .route("/x", get(|| async { "ok" }))
+            .route_layer(axum::middleware::from_fn_with_state(
+                Some(security),
+                crate::auth::require_api_key,
+            ));
+        let ip = |last: u8| Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, last)));
+        let send = |router: &Router, key: &str, peer: Option<IpAddr>| {
+            router.clone().oneshot(request(Some(key), peer))
+        };
+        // A client that has shown the key keeps access whatever follows.
+        assert_eq!(send(&native, raw, ip(9)).await.unwrap().status(), 200);
+        for i in 0..5 {
+            for peer in [ip(1), ip(9), Some(IpAddr::V4(Ipv4Addr::LOCALHOST))] {
+                let guess = format!("guess-{i}");
+                assert_eq!(send(&native, &guess, peer).await.unwrap().status(), 401);
+                assert_eq!(send(&compat, &guess, peer).await.unwrap().status(), 403);
+            }
+        }
+        for key in [raw, "guess"] {
+            for router in [&native, &compat] {
+                let refused = send(router, key, ip(1)).await.unwrap();
+                assert_eq!(refused.status(), 429);
+                assert!(refused
+                    .headers()
+                    .contains_key(axum::http::header::RETRY_AFTER));
+            }
+        }
+        for peer in [ip(2), ip(9), Some(IpAddr::V4(Ipv4Addr::LOCALHOST))] {
+            assert_eq!(send(&native, raw, peer).await.unwrap().status(), 200);
+            assert_eq!(send(&compat, raw, peer).await.unwrap().status(), 200);
+        }
+        // Without a key there is nothing to try.
+        let without = native.clone().oneshot(request(None, ip(1))).await.unwrap();
+        assert_eq!(without.status(), 401);
     }
 }

@@ -741,7 +741,12 @@ struct StubIndexer {
 
 impl IndexerQuery for StubIndexer {
     fn indexed_height(&self) -> u64 {
-        0
+        // Away from the stub node's tip, so that syncing is not just the
+        // newest block.
+        match self.status {
+            IndexerStatus::Syncing => 500,
+            _ => 0,
+        }
     }
     fn status(&self) -> IndexerStatus {
         self.status.clone()

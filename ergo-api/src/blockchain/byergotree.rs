@@ -1,8 +1,8 @@
 //! `/blockchain/box/byErgoTree` (#24) and `/blockchain/box/unspent/byErgoTree` (#25).
 //!
 //! Both routes accept a hex-encoded ErgoTree as a JSON-string body. The
-//! hex is decoded and structurally parsed, then the received bytes are
-//! hashed (blake2b256), and the resulting tree_hash is dispatched into
+//! hex is decoded and structurally parsed, then the bytes a box is written
+//! with are hashed (blake2b256), and the resulting tree_hash is dispatched into
 //! the same address-keyed reader methods used by /box/byAddress and
 //! /box/unspent/byAddress (extra-index parity doc lines 1553-1554).
 //!
@@ -13,11 +13,11 @@
 use axum::extract::{Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
-use ergo_indexer_types::{SortDir, TreeHash};
+use ergo_indexer_types::{IndexerQuery, SortDir, TreeHash};
 use ergo_ser::ergo_tree::{tree_hash_from_bytes, TreeHashError};
 
 use super::{
-    build_indexed_box_response, page_response, render_unspent_for_tree, resolve_page,
+    build_indexed_box_response, page_response, render_unspent_for_tree, resolve_page, script_key,
     BlockchainState, ErrorEnvelope, JsonOrPlain, PagedQuery, UnspentByAddressQuery, UnspentPage,
 };
 
@@ -33,7 +33,7 @@ pub async fn boxes_by_ergo_tree_post_handler(
         Ok(p) => p,
         Err(resp) => return *resp,
     };
-    let tree_hash = match decode_tree_hash(&tree_hex) {
+    let tree_hash = match decode_tree_hash(&*state.indexer, &tree_hex) {
         Ok(h) => h,
         Err(resp) => return *resp,
     };
@@ -76,22 +76,25 @@ pub async fn boxes_unspent_by_ergo_tree_post_handler(
         Ok(page) => page,
         Err(resp) => return *resp,
     };
-    match decode_tree_hash(&tree_hex) {
+    match decode_tree_hash(&*state.indexer, &tree_hex) {
         Ok(tree_hash) => render_unspent_for_tree(&state, &tree_hash, page),
         Err(resp) => *resp,
     }
 }
 
-/// Hex-decode and validate the ErgoTree, then hash the received bytes,
-/// matching the indexer's cached proposition-byte address identity.
+/// Hex-decode and validate the ErgoTree, then find the key the index files its
+/// boxes under ([`script_key`]).
 /// Surfacing hex-decode and parse failures separately would let callers
 /// distinguish them — Scala emits a generic 400 for either, so we
 /// flatten both into the `invalid-ergo-tree` envelope.
-pub(super) fn decode_tree_hash(tree_hex: &str) -> Result<TreeHash, Box<Response>> {
+pub(super) fn decode_tree_hash(
+    indexer: &dyn IndexerQuery,
+    tree_hex: &str,
+) -> Result<TreeHash, Box<Response>> {
     let bytes = hex::decode(tree_hex.trim())
         .map_err(|e| Box::new(invalid_ergo_tree(&format!("hex decode: {e}"))))?;
     match tree_hash_from_bytes(&bytes) {
-        Ok(h) => Ok(TreeHash::from_bytes(h)),
+        Ok(_) => Ok(script_key(indexer, &bytes)),
         Err(e @ TreeHashError::Parse(_) | e @ TreeHashError::Write(_)) => {
             Err(Box::new(invalid_ergo_tree(&e.to_string())))
         }

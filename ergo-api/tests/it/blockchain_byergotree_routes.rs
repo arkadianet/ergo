@@ -5,8 +5,8 @@
 //! Pinned behavior:
 //! - Body is a JSON-string holding the hex-encoded received
 //!   `ErgoTree.bytes`.
-//! - Both routes hex-decode → parse → hash the received bytes of the
-//!   tree. The resulting tree_hash is the same key the indexer's
+//! - Both routes hex-decode → parse → hash the bytes a box with the
+//!   tree is written with. The resulting tree_hash is the key the indexer's
 //!   address-keyed tables use, so the dispatch lands on
 //!   `address_boxes_paged` / `address_unspent_paged` without any new
 //!   trait surface (extra-index parity doc lines 1553-1554).
@@ -205,6 +205,30 @@ async fn received_tree_query_finds_native_index_rows_without_normalizing_key() {
             .or_else(|| body["items"].as_array())
             .expect("box collection");
         assert_eq!(items.len(), expected, "{path}: {body}");
+    }
+
+    // The bytes the boxes are written with, which they are shown with, and the
+    // address of either encoding find them too.
+    let written = hex::encode(&normalized);
+    let (status, body) = json_post(
+        app.clone(),
+        "/blockchain/box/byErgoTree",
+        &json_str(&written),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["total"], 2);
+    let shown = body["items"][0]["address"].as_str().unwrap();
+    assert_eq!(body["items"][0]["ergoTree"], written);
+    let received =
+        ergo_ser::address::encode_p2s(NetworkPrefix::Mainnet, &hex::decode(tree_hex).unwrap());
+    assert_ne!(shown, received);
+    for address in [shown, &received] {
+        let (_, body) =
+            json_post(app.clone(), "/blockchain/box/byAddress", &json_str(address)).await;
+        assert_eq!(body["total"], 2, "{body}");
+        let (_, body) = json_post(app.clone(), "/blockchain/balance", &json_str(address)).await;
+        assert_eq!(body["confirmed"]["nanoErgs"], 2_000_000, "{body}");
     }
 }
 
@@ -568,7 +592,9 @@ fn p2pk_tree_bytes(pubkey: [u8; 33]) -> Vec<u8> {
         constants: Vec::new(),
         body: Expr::Const {
             tpe: SigmaType::SSigmaProp,
-            val: SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(GroupElement::from_bytes(pubkey))),
+            val: SigmaValue::SigmaProp(
+                SigmaBoolean::ProveDlog(GroupElement::from_bytes(pubkey)).into(),
+            ),
         },
     };
     let mut w = VlqWriter::new();

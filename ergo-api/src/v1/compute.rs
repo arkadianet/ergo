@@ -128,11 +128,15 @@ impl ComputePool {
                 notify: self.finished.clone(),
             };
             let service = self.service;
+            let deadline = std::time::Instant::now() + self.run_timeout;
             let task = tokio::task::spawn_blocking(move || {
                 // Drop admission before marking the job finished. Shutdown
                 // observes this flag only after work and its captures are gone.
                 let _finished = finished;
                 let _permit = permit;
+                // Nobody waits for the answer after the timeout: a compilation
+                // ends there and gives its slot back.
+                let work = move || ergo_compiler::with_deadline(deadline, work);
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
                 if result.is_err() {
                     tracing::error!(service, "blocking API task panicked");
@@ -348,6 +352,27 @@ mod tests {
             .unwrap();
         assert!(weak.upgrade().is_none());
         assert!(pool.state.lock().unwrap().tasks.is_empty());
+    }
+
+    /// A compilation that outlives its request gives its slot back.
+    #[tokio::test]
+    async fn a_compilation_ends_with_the_time_of_its_request() {
+        let pool = ComputePool::new(1, Duration::from_secs(1), Duration::from_millis(20)).unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let work = move || {
+            let compile = || {
+                let env = ergo_compiler::ScriptEnv::new();
+                let network = ergo_compiler::NetworkPrefix::Mainnet;
+                ergo_compiler::compile(&env, "sigmaProp(HEIGHT > 1)", 0, network)
+            };
+            // Goes on until the limit ends it.
+            let started = std::time::Instant::now();
+            while compile().is_ok() && started.elapsed() < Duration::from_secs(120) {}
+            send.send(started.elapsed()).unwrap();
+        };
+        // The request may see the end of the work or its own timeout.
+        let _ = pool.run(work).await;
+        assert!(receive.recv().unwrap() < Duration::from_secs(60));
     }
 
     #[tokio::test]

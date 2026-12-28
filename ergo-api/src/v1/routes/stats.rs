@@ -30,7 +30,7 @@ use utoipa::ToSchema;
 use super::chain::chain_read_failed;
 use super::dto::{unix_ms_to_iso, CollectionMeta, V1MempoolDepthPoint};
 use super::extract::V1Query;
-use super::tokens::scan_token_holders;
+use super::tokens::holder_ranking;
 use super::transactions::fee_from_hex_values;
 use super::{parse_id32, V1State};
 use crate::compat::ChainReadError;
@@ -476,7 +476,7 @@ pub async fn difficulty(
 
 // ----- stats/fees (B4) ----------------------------------------------------
 
-#[derive(Debug, Serialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct FeesPoint {
     pub height: u32,
     pub timestamp_unix_ms: u64,
@@ -542,34 +542,11 @@ pub async fn fees(State(state): State<V1State>, V1Query(q): V1Query<SeriesQuery>
                 .iter()
                 .filter_map(|h| headers.get(h).map(|hdr| (*h, hdr)))
                 .map(|(height, (header_id, timestamp))| {
-                    let Some(bt) = chain.try_block_transactions_by_id(header_id)? else {
-                        return Ok(None);
-                    };
-                    let mut per_byte: Vec<u64> = Vec::with_capacity(bt.transactions.len());
-                    let mut total_fee: u128 = 0;
-                    for tx in &bt.transactions {
-                        let fee = fee_from_hex_values(
-                            tx.outputs.iter().map(|o| (o.ergo_tree.as_str(), o.value)),
-                        );
-                        if fee == 0 {
-                            continue;
-                        }
-                        total_fee = total_fee.saturating_add(u128::from(fee));
-                        let size = u64::from(tx.size.max(1));
-                        per_byte.push(fee / size);
-                    }
-                    per_byte.sort_unstable();
-                    Ok(Some(FeesPoint {
-                        height,
-                        timestamp_unix_ms: *timestamp,
-                        timestamp_iso: unix_ms_to_iso(*timestamp),
-                        tx_count: bt.transactions.len() as u32,
-                        total_fee: total_fee.to_string(),
-                        fee_per_byte_p10: percentile(&per_byte, 10).to_string(),
-                        fee_per_byte_median: percentile(&per_byte, 50).to_string(),
-                        fee_per_byte_p90: percentile(&per_byte, 90).to_string(),
-                        min_fee: per_byte.first().copied().unwrap_or(0).to_string(),
-                    }))
+                    state.blocking.results().fees_of(header_id, || {
+                        Ok(chain
+                            .try_block_transactions_by_id(header_id)?
+                            .map(|section| fees_point(height, *timestamp, &section)))
+                    })
                 })
                 .filter_map(Result::transpose)
                 .collect();
@@ -579,6 +556,35 @@ pub async fn fees(State(state): State<V1State>, V1Query(q): V1Query<SeriesQuery>
             }
         })
         .await
+}
+
+fn fees_point(
+    height: u32,
+    timestamp: u64,
+    section: &crate::compat::types::ScalaBlockTransactions,
+) -> FeesPoint {
+    let mut per_byte: Vec<u64> = Vec::with_capacity(section.transactions.len());
+    let mut total_fee: u128 = 0;
+    for tx in &section.transactions {
+        let fee = fee_from_hex_values(tx.outputs.iter().map(|o| (o.ergo_tree.as_str(), o.value)));
+        if fee == 0 {
+            continue;
+        }
+        total_fee = total_fee.saturating_add(u128::from(fee));
+        per_byte.push(fee / u64::from(tx.size.max(1)));
+    }
+    per_byte.sort_unstable();
+    FeesPoint {
+        height,
+        timestamp_unix_ms: timestamp,
+        timestamp_iso: unix_ms_to_iso(timestamp),
+        tx_count: section.transactions.len() as u32,
+        total_fee: total_fee.to_string(),
+        fee_per_byte_p10: percentile(&per_byte, 10).to_string(),
+        fee_per_byte_median: percentile(&per_byte, 50).to_string(),
+        fee_per_byte_p90: percentile(&per_byte, 90).to_string(),
+        min_fee: per_byte.first().copied().unwrap_or(0).to_string(),
+    }
 }
 
 /// Nearest-rank percentile of a pre-sorted slice (`0` on empty).
@@ -760,7 +766,7 @@ pub async fn holders(State(state): State<V1State>, V1Query(q): V1Query<HoldersQu
                 Ok(o) => o,
                 Err(e) => return *e,
             };
-            let scan = match scan_token_holders(idx.as_ref(), &tid, state.network) {
+            let scan = match holder_ranking(&state, idx.as_ref(), &tid) {
                 Ok(scan) => scan,
                 Err(error) => return super::indexer_read_failed(error),
             };

@@ -152,7 +152,7 @@ pub fn parse_channel(raw: &str, network: NetworkPrefix) -> Result<ParsedChannel,
         ChannelClass::Address => {
             // Reuse the shared address decoder so channel validation cannot
             // drift from the REST address routes (and rejects cross-network).
-            if crate::blockchain::address_to_tree_hash(selector, network).is_err() {
+            if ergo_ser::address::decode_address_to_tree_bytes(selector, network).is_err() {
                 return Err(SelectorReject::new(
                     "address is not valid base58 for this network",
                 ));

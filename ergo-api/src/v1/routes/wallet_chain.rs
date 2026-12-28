@@ -349,6 +349,9 @@ fn map_chain_error(error: WalletChainError) -> Response {
         WalletChainError::Overloaded(detail) => {
             v1_error(Reason::Overloaded, "the node is overloaded", detail)
         }
+        WalletChainError::NotReady(detail) => {
+            v1_error(Reason::NodeNotReady, "the node is not ready yet", detail)
+        }
         WalletChainError::SpendingContextOverBudget(detail) => v1_error(
             Reason::SpendingContextOverBudget,
             "the spending context does not fit its wire budget",
@@ -448,7 +451,7 @@ pub(crate) async fn tip(State(state): State<WalletChainState>) -> Response {
     get, path = "/api/v1/chain/snapshot", tag = "chain", operation_id = "wallet_chain_snapshot",
     responses(
         (status = 200, description = "Committed signing snapshot", body = WalletChainSnapshot),
-        (status = 503, description = "Wallet chain adapter unavailable", body = V1Error),
+        (status = 503, description = "Wallet chain adapter unavailable, or no block applied yet (reason node_not_ready)", body = V1Error),
         (status = 500, description = "Wallet chain adapter failure", body = V1Error),
     ),
     security(("ApiKeyAuth" = [])),
@@ -678,7 +681,7 @@ pub fn wallet_chain_router(
     get, path = "/api/v1/chain/spending-context", tag = "chain", operation_id = "wallet_spending_context",
     responses(
         (status = 200, description = "Versioned owned signing and complete mempool context, bounded to 8 MiB", body = WalletSpendingContext),
-        (status = 503, description = "Context unavailable: over the 8 MiB budget (reason spending_context_over_budget), or another spending-context request in progress (reason overloaded)", body = V1Error),
+        (status = 503, description = "Context unavailable: over the 8 MiB budget (reason spending_context_over_budget), another spending-context request in progress (reason overloaded), or no block applied yet (reason node_not_ready)", body = V1Error),
         (status = 500, description = "Chain adapter failure", body = V1Error),
     ),
     security(("ApiKeyAuth" = [])),
@@ -710,7 +713,7 @@ pub(crate) async fn spending_context(State(state): State<WalletChainState>) -> R
         (status = 200, description = "Versioned owned signing context with the whole pool, or the relevant part of a pool over the 8 MiB budget", body = WalletSpendingContext),
         (status = 400, description = "Invalid request", body = V1Error),
         (status = 408, description = "The request body did not arrive within 10 seconds (reason idle_timeout)", body = V1Error),
-        (status = 503, description = "Context unavailable: the pool spends of the named boxes and trees do not fit (reason spending_context_over_budget), or another spending-context request in progress (reason overloaded)", body = V1Error),
+        (status = 503, description = "Context unavailable: the pool spends of the named boxes and trees do not fit (reason spending_context_over_budget), another spending-context request in progress (reason overloaded), or no block applied yet (reason node_not_ready)", body = V1Error),
         (status = 500, description = "Chain adapter failure", body = V1Error),
     ),
     security(("ApiKeyAuth" = [])),

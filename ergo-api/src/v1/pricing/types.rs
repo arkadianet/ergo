@@ -166,7 +166,7 @@ mod tests {
 
     fn box_with_r6_bytes(bytes: &[u8]) -> ErgoBox {
         box_with_r6(Some(RegisterValue {
-            tpe: SigmaType::SColl(Box::new(SigmaType::SByte)),
+            tpe: SigmaType::coll(SigmaType::SByte),
             value: SigmaValue::Coll(CollValue::Bytes(bytes.to_vec())),
         }))
     }

@@ -10,16 +10,16 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
-use ergo_ser::address::{decode_address_to_tree_bytes, encode_p2s, encode_p2sh};
+use ergo_ser::address::{decode_address_to_tree_bytes, encode_p2s};
 use ergo_ser::ergo_tree::ErgoTree;
 use ergo_ser::opcode::{Body, IrNode, Payload};
-use ergo_sigma::evaluator::{EvalBox, EvalError};
+use ergo_sigma::evaluator::EvalBox;
 
 use super::{
     bounded_reduce, bounded_reduce_traced, build_env, compile_error_response, decode_tree_hex, err,
-    eval_error_response, parse_tree_bytes, parse_tree_hex, render_sigma_boolean,
-    render_sigma_value, sigma_type_name, ScriptState, TypedConstant, MAX_BLOCK_COST,
-    MAX_SOURCE_LEN,
+    eval_error_response, is_resource_refusal, parse_tree_bytes, parse_tree_hex,
+    render_sigma_boolean, render_sigma_value, sigma_type_name, ScriptState, TypedConstant,
+    MAX_BLOCK_COST, MAX_SOURCE_LEN,
 };
 use crate::compat::types::ScalaOutput;
 use crate::v1::error::{Reason, V1Error};
@@ -146,7 +146,12 @@ pub(crate) struct CompileResponse {
     ergo_tree: String,
     tree_bytes: String,
     p2s_address: String,
-    p2sh_address: String,
+    /// Absent when a box at the address could never be spent; the reason is then
+    /// in `p2sh_unavailable`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    p2sh_address: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    p2sh_unavailable: Option<String>,
     typed_ast: String,
     size: usize,
     warnings: Vec<String>,
@@ -210,7 +215,11 @@ fn compile_inner(state: &ScriptState, body: CompileBody) -> Result<CompileRespon
         tree_bytes: hex::encode(&result.tree_bytes),
         size: result.tree_bytes.len(),
         p2s_address: result.p2s_address,
-        p2sh_address: result.p2sh_address,
+        p2sh_address: result
+            .p2sh_unspendable
+            .is_none()
+            .then_some(result.p2sh_address),
+        p2sh_unavailable: result.p2sh_unspendable,
         typed_ast,
         // The compiler surfaces no warning channel yet — honest empty, not a
         // fabricated list.
@@ -248,7 +257,12 @@ pub(crate) struct InspectResponse {
     opcode_count: usize,
     size: usize,
     p2s_address: String,
-    p2sh_address: String,
+    /// Absent when a box at the address could never be spent; the reason is then
+    /// in `p2sh_unavailable`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    p2sh_address: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    p2sh_unavailable: Option<String>,
 }
 
 /// `POST /script/inspect` — decompile an `ergo_tree` (hex) or `address` into a
@@ -316,6 +330,12 @@ fn inspect_inner(state: &ScriptState, body: InspectBody) -> Result<InspectRespon
         })
         .collect();
 
+    let (p2sh_address, p2sh_unavailable) =
+        match ergo_compiler::p2sh_address_of_tree(state.network, &tree) {
+            Ok(address) => (Some(address), None),
+            Err(reason) => (None, Some(reason)),
+        };
+
     Ok(InspectResponse {
         ergo_tree_version: tree.version,
         has_size: tree.has_size,
@@ -324,7 +344,8 @@ fn inspect_inner(state: &ScriptState, body: InspectBody) -> Result<InspectRespon
         opcode_count: count_nodes(&tree.body),
         size: tree_bytes.len(),
         p2s_address: encode_p2s(state.network, &tree_bytes),
-        p2sh_address: encode_p2sh(state.network, &tree_bytes),
+        p2sh_address,
+        p2sh_unavailable,
     })
 }
 
@@ -822,17 +843,7 @@ fn explain_inner(
         // spendability diagnosis — answer the typed `cost_limit`/`too_deep`
         // refusal exactly like execute/cost/simulate/diff (shared v1 reduce
         // contract), never a 200 "errored during reduction".
-        Err(e)
-            if matches!(
-                e,
-                EvalError::CostExceeded(_)
-                    | EvalError::JitCostOverflow(_)
-                    | EvalError::DepthLimitExceeded(_)
-                    | EvalError::MemoryBudgetExceeded { .. }
-            ) =>
-        {
-            return Err(eval_error_response(&e))
-        }
+        Err(e) if is_resource_refusal(&e) => return Err(eval_error_response(&e)),
         Err(e) => (
             false,
             None,
@@ -965,17 +976,7 @@ async fn diff_inner(state: &ScriptState, body: DiffBody) -> Result<DiffResponse,
                 // semantic verdict — diffing it against the oracle would fabricate
                 // agreement/divergence. Answer the typed refusal (`cost_limit` /
                 // `too_deep`) exactly like execute/cost/simulate.
-                Err(e)
-                    if matches!(
-                        e,
-                        EvalError::CostExceeded(_)
-                            | EvalError::JitCostOverflow(_)
-                            | EvalError::DepthLimitExceeded(_)
-                            | EvalError::MemoryBudgetExceeded { .. }
-                    ) =>
-                {
-                    return Err(eval_error_response(&e))
-                }
+                Err(e) if is_resource_refusal(&e) => return Err(eval_error_response(&e)),
                 Err(e) => DiffSide {
                     verdict: "reject",
                     reduced_to: None,

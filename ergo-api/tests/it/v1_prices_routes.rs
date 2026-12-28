@@ -382,7 +382,7 @@ fn int_register(value: i32) -> RegisterValue {
 
 fn bytes_register(value: &[u8]) -> RegisterValue {
     RegisterValue {
-        tpe: SigmaType::SColl(Box::new(SigmaType::SByte)),
+        tpe: SigmaType::coll(SigmaType::SByte),
         value: SigmaValue::Coll(CollValue::Bytes(value.to_vec())),
     }
 }

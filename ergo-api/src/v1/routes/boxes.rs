@@ -12,7 +12,9 @@ use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use ergo_indexer_types::types::IndexedErgoBox;
-use ergo_indexer_types::{BoxId, Page as IdxPage, SortDir, TemplateHash, TokenId, TreeHash};
+use ergo_indexer_types::{
+    BoxId, IndexerQuery, Page as IdxPage, SortDir, TemplateHash, TokenId, TreeHash,
+};
 use ergo_ser::ergo_tree::tree_hash_from_bytes;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -22,6 +24,7 @@ use super::extract::{V1Json, V1Query};
 use super::{offset_from_cursor, offset_page, parse_id32, parse_sort, GiCursor, V1State};
 use crate::blockchain::{
     address_to_tree_hash, pool_unspent_for_template, pool_unspent_for_token, pool_unspent_for_tree,
+    script_key,
 };
 use crate::v1::blocking::ReadLane;
 use crate::v1::cursor::{clamp_limit, decode_opt_cursor, encode_cursor, Page};
@@ -145,13 +148,13 @@ fn assemble_failed(detail: String) -> Response {
     )
 }
 
-/// Hash a hex-encoded ErgoTree to its canonical `tree_hash` (the indexer key),
+/// The key the index files the boxes of a hex-encoded ErgoTree under,
 /// mapping both hex-decode and parse failures to `400 invalid_ergo_tree`.
-fn decode_ergo_tree(hex_str: &str) -> Result<TreeHash, Box<Response>> {
+fn decode_ergo_tree(indexer: &dyn IndexerQuery, hex_str: &str) -> Result<TreeHash, Box<Response>> {
     let bytes = hex::decode(hex_str.trim())
         .map_err(|e| Box::new(invalid_ergo_tree(format!("hex decode: {e}"))))?;
     match tree_hash_from_bytes(&bytes) {
-        Ok(h) => Ok(TreeHash::from_bytes(h)),
+        Ok(_) => Ok(script_key(indexer, &bytes)),
         Err(e) => Err(Box::new(invalid_ergo_tree(e.to_string()))),
     }
 }
@@ -557,7 +560,7 @@ pub async fn boxes_by_address(
         Ok(i) => i.clone(),
         Err(e) => return *e,
     };
-    let tree_hash = match address_to_tree_hash(&address, state.network) {
+    let tree_hash = match address_to_tree_hash(&*idx, &address, state.network) {
         Ok(h) => h,
         Err(e) => return invalid_address(&e),
     };
@@ -603,7 +606,7 @@ pub async fn boxes_unspent_by_address(
         Ok(i) => i.clone(),
         Err(e) => return *e,
     };
-    let tree_hash = match address_to_tree_hash(&address, state.network) {
+    let tree_hash = match address_to_tree_hash(&*idx, &address, state.network) {
         Ok(h) => h,
         Err(e) => return invalid_address(&e),
     };
@@ -649,7 +652,7 @@ pub async fn boxes_by_ergo_tree(
         Ok(i) => i.clone(),
         Err(e) => return *e,
     };
-    let tree_hash = match decode_ergo_tree(&body.ergo_tree) {
+    let tree_hash = match decode_ergo_tree(&*idx, &body.ergo_tree) {
         Ok(h) => h,
         Err(e) => return *e,
     };
@@ -694,7 +697,7 @@ pub async fn boxes_unspent_by_ergo_tree(
         Ok(i) => i.clone(),
         Err(e) => return *e,
     };
-    let tree_hash = match decode_ergo_tree(&body.ergo_tree) {
+    let tree_hash = match decode_ergo_tree(&*idx, &body.ergo_tree) {
         Ok(h) => h,
         Err(e) => return *e,
     };

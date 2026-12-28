@@ -222,8 +222,9 @@ impl NodeChainQuery for StubCompat {
     fn chain_slice(&self, from_height: u32, to_height: u32) -> Vec<ScalaHeader> {
         // Mirrors the bridge's Scala-source semantic. Stub chain is heights
         // 1..=10. `top` falls back to tip if `to_height` isn't in our chain.
+        // A request up to height 40,000 finds a chain that long.
         let tip = 10u32;
-        let top = if to_height >= 1 && to_height <= tip {
+        let top = if to_height >= 1 && to_height <= tip || to_height == 40_000 {
             to_height
         } else {
             tip
@@ -240,7 +241,7 @@ impl NodeChainQuery for StubCompat {
             raw_lo.max(cap_lo).max(1)
         };
         (lo..=top)
-            .map(|h| stub_header_with(h, &format!("{:02x}", h).repeat(32)))
+            .map(|h| stub_header_with(h, &format!("{:02x}", h % 256).repeat(32)))
             .collect()
     }
 
@@ -1163,6 +1164,36 @@ async fn chain_slice_explicit_range_excludes_from_height() {
         vec![4, 5],
         "fromHeight excluded; lowest returned is fromHeight + 1",
     );
+}
+
+/// A range that does not fit the limit is refused, as on the Scala node, not
+/// answered without its beginning. The largest one that fits is answered, and
+/// so is a range written wider than the chain.
+#[tokio::test]
+async fn chain_slice_is_refused_rather_than_cut_short() {
+    let slice = |from: u32, to: u32| {
+        let route = format!("/blocks/chainSlice?fromHeight={from}&toHeight={to}");
+        async move {
+            let request = Request::builder().uri(route).body(Body::empty()).unwrap();
+            let response = build_compat_app().oneshot(request).await.unwrap();
+            let status = response.status();
+            let body = to_bytes(response.into_body(), 64 << 20).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            (status, body)
+        }
+    };
+    let (status, body) = slice(1, 40_000).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body["detail"],
+        "No more than 16384 headers can be requested"
+    );
+    let (status, body) = slice(40_000 - 16_384, 40_000).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_array().unwrap().len(), 16_384);
+    let (status, body) = slice(1, 99_999).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_array().unwrap().len(), 9);
 }
 
 #[tokio::test]

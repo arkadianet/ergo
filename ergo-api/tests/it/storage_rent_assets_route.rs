@@ -372,6 +372,8 @@ impl ChainParamsView for PanicOnFactorParams {
 struct StubIndexer {
     rows: Vec<StorageRentEligibleDto>,
     boxes: HashMap<BoxId, IndexedErgoBox>,
+    /// A box that does not read.
+    unreadable: Option<BoxId>,
 }
 
 impl StubIndexer {
@@ -382,12 +384,17 @@ impl StubIndexer {
             boxes.insert(row.box_id, b);
             rows.push(row);
         }
-        Self { rows, boxes }
+        Self {
+            rows,
+            boxes,
+            unreadable: None,
+        }
     }
     fn with_rows_only(rows: Vec<StorageRentEligibleDto>) -> Self {
         Self {
             rows,
             boxes: HashMap::new(),
+            unreadable: None,
         }
     }
 }
@@ -401,6 +408,9 @@ impl IndexerQuery for StubIndexer {
     }
 
     fn box_by_id(&self, box_id: &BoxId) -> Result<Option<IndexedBoxDto>, IndexerReadError> {
+        if self.unreadable == Some(*box_id) {
+            return Err(IndexerReadError::unreadable_box("cannot be read"));
+        }
         Ok(self.boxes.get(box_id).cloned())
     }
     fn box_by_global_index(&self, _: u64) -> Result<Option<IndexedBoxDto>, IndexerReadError> {

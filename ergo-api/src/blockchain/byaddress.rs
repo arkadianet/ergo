@@ -56,7 +56,7 @@ fn render_txs_by_address(state: &BlockchainState, address: &str, q: PagedQuery) 
         Ok(p) => p,
         Err(resp) => return *resp,
     };
-    let tree_hash = match address_to_tree_hash(address, state.network) {
+    let tree_hash = match address_to_tree_hash(&*state.indexer, address, state.network) {
         Ok(h) => h,
         Err(e) => return invalid_address(&e),
     };
@@ -84,7 +84,7 @@ fn render_boxes_by_address(state: &BlockchainState, address: &str, q: PagedQuery
         Ok(p) => p,
         Err(resp) => return *resp,
     };
-    let tree_hash = match address_to_tree_hash(address, state.network) {
+    let tree_hash = match address_to_tree_hash(&*state.indexer, address, state.network) {
         Ok(h) => h,
         Err(e) => return invalid_address(&e),
     };

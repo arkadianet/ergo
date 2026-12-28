@@ -61,13 +61,14 @@ pub(crate) fn parse_json_string_body(body: &Bytes) -> Result<String, Box<Respons
 /// Scala `ErgoUtilsApiRoute.SeedSize`.
 const DEFAULT_SEED_SIZE: usize = 32;
 
-/// Hard cap on `/utils/seed/{length}` to bound response size and
-/// CSPRNG work per request. Scala's route accepts any positive int
-/// (so a hostile request for `length = i32::MAX` would DoS), so this
-/// is a Rust-side hardening that Scala doesn't ship. 8 KiB hex
-/// covers every legitimate caller (longest entry under audit: 64-byte
-/// XOF seeds).
-const SEED_LENGTH_CAP: usize = 8192;
+/// Longest seed `/utils/seed/{length}` answers with. Scala 6.0.9
+/// `ErgoUtilsApiRoute.MaxSeedSize`.
+const MAX_SEED_SIZE: usize = 1024;
+
+/// Longest script text `/utils/ergoTreeToAddress` reads, two characters for
+/// each of the 4,096 bytes a script can have. Scala 6.0.9
+/// `ErgoUtilsApiRoute.MaxErgoTreeHexLength`.
+const MAX_ERGO_TREE_HEX_LENGTH: usize = 8192;
 
 pub(crate) fn bad_request(detail: impl Into<String>) -> Response {
     (
@@ -95,16 +96,13 @@ pub async fn seed_default_handler() -> Response {
 
 // ----- /utils/seed/{length} -----
 
-pub async fn seed_length_handler(Path(length): Path<usize>) -> Response {
-    if length == 0 {
-        return bad_request("seed length must be > 0");
+pub async fn seed_length_handler(Path(length): Path<String>) -> Response {
+    match length.parse::<usize>() {
+        Ok(length) if length <= MAX_SEED_SIZE => Json(fresh_seed_hex(length)).into_response(),
+        _ => bad_request(format!(
+            "Seed length must be an integer between 0 and {MAX_SEED_SIZE} bytes"
+        )),
     }
-    if length > SEED_LENGTH_CAP {
-        return bad_request(format!(
-            "seed length {length} exceeds cap {SEED_LENGTH_CAP}; pick something smaller"
-        ));
-    }
-    Json(fresh_seed_hex(length)).into_response()
 }
 
 // ----- POST /utils/hash/blake2b -----
@@ -210,6 +208,11 @@ pub async fn ergo_tree_to_address_post_handler(
 }
 
 fn ergo_tree_to_address_response(network: NetworkPrefix, tree_hex: &str) -> Response {
+    if tree_hex.len() > MAX_ERGO_TREE_HEX_LENGTH {
+        return bad_request(format!(
+            "ErgoTree hex length must not exceed {MAX_ERGO_TREE_HEX_LENGTH} characters"
+        ));
+    }
     let bytes = match hex::decode(tree_hex) {
         Ok(b) => b,
         Err(e) => return bad_request(format!("invalid hex: {e}")),

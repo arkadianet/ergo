@@ -8,6 +8,7 @@
 //! `state_unavailable` instead of faking data.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use utoipa::ToSchema;
 
 use axum::extract::{Path, State};
@@ -31,7 +32,7 @@ use crate::v1::error::{v1_error, Reason, V1Error};
 /// `scan_capped` (approximate) — never silently partial.
 const HOLDER_SCAN_CAP: u32 = 50_000;
 /// Per-batch page size for the bounded scan.
-const SCAN_BATCH: u32 = 1_000;
+const SCAN_BATCH: u32 = 5_000;
 const HOLDERS_DEFAULT_LIMIT: u32 = 50;
 const HOLDERS_MAX_LIMIT: u32 = 500;
 
@@ -126,7 +127,7 @@ pub async fn tokens_list(State(state): State<V1State>) -> Response {
 // ----- tokens/{token_id}/holders + stats (bounded scan, O3) ---------------
 
 /// Result of the bounded per-token unspent-box scan shared by holders + stats.
-pub(super) struct HolderScan {
+pub(crate) struct HolderScan {
     /// Aggregated `(address, amount)` pairs, sorted descending by amount then
     /// address (a stable tiebreak so the cursor page is deterministic).
     pub(super) holders: Vec<(String, u128)>,
@@ -135,11 +136,35 @@ pub(super) struct HolderScan {
     pub(super) circulating: u128,
 }
 
-pub(super) fn scan_token_holders(
+/// [`scan_token_holders`] within the node's index work budget, once for each
+/// state of the index.
+pub(super) fn holder_ranking(
+    state: &V1State,
+    idx: &dyn IndexerQuery,
+    token_id: &TokenId,
+) -> Result<Arc<HolderScan>, ergo_indexer_types::IndexerReadError> {
+    let max_rows = crate::resource_limits::snapshot(&state.resource_limits).max_index_scan_rows;
+    state.blocking.results().holders_of(idx, token_id, || {
+        scan_token_holders(idx, token_id, state.network, max_rows)
+    })
+}
+
+/// Each page examines at most `max_rows` index entries, spent boxes included.
+/// A token with a longer history gets an approximate ranking, marked `capped`.
+fn scan_token_holders(
     idx: &dyn IndexerQuery,
     token_id: &TokenId,
     network: NetworkPrefix,
+    max_rows: u32,
 ) -> Result<HolderScan, ergo_indexer_types::IndexerReadError> {
+    let page = |offset, limit| {
+        let page = IdxPage { offset, limit };
+        match idx.token_unspent_paged_with_budget(token_id, page, SortDir::Asc, max_rows) {
+            Ok(rows) => Ok(Some(rows)),
+            Err(error) if error.is_scan_limit() => Ok(None),
+            Err(error) => Err(error),
+        }
+    };
     let mut capped = false;
     let mut acc: HashMap<String, u128> = HashMap::new();
     let mut circulating: u128 = 0;
@@ -151,20 +176,17 @@ pub(super) fn scan_token_holders(
             // At the cap: probe ONE extra row before declaring the ranking
             // approximate — an unspent set of exactly HOLDER_SCAN_CAP rows is
             // a complete scan, not a truncated one.
-            let probe =
-                idx.token_unspent_paged(token_id, IdxPage { offset, limit: 1 }, SortDir::Asc)?;
-            capped = !probe.is_empty();
+            capped = page(offset, 1)?.is_none_or(|probe| !probe.is_empty());
             break;
         }
-        let want = SCAN_BATCH.min(HOLDER_SCAN_CAP - scanned_u32);
-        let rows = idx.token_unspent_paged(
-            token_id,
-            IdxPage {
-                offset,
-                limit: want,
-            },
-            SortDir::Asc,
-        )?;
+        // A page cannot hold more boxes than it may examine.
+        let want = SCAN_BATCH
+            .min(HOLDER_SCAN_CAP - scanned_u32)
+            .min(max_rows.max(1));
+        let Some(rows) = page(offset, want)? else {
+            capped = true;
+            break;
+        };
         if rows.is_empty() {
             break;
         }
@@ -182,7 +204,7 @@ pub(super) fn scan_token_holders(
                 continue;
             }
             circulating = circulating.saturating_add(amount);
-            let addr = encode_address(network, cand.ergo_tree(), cand.ergo_tree_bytes());
+            let addr = encode_address(network, cand.ergo_tree(), cand.serialized_ergo_tree_bytes());
             let entry = acc.entry(addr).or_insert(0);
             *entry = entry.saturating_add(amount);
         }
@@ -241,7 +263,7 @@ pub async fn token_holders(
         .blocking
         .clone()
         .run(ReadLane::Scan, move || {
-            let scan = match scan_token_holders(idx.as_ref(), &tid, state.network) {
+            let scan = match holder_ranking(&state, idx.as_ref(), &tid) {
                 Ok(scan) => scan,
                 Err(error) => return super::indexer_read_failed(error),
             };
@@ -312,7 +334,7 @@ pub async fn token_stats(State(state): State<V1State>, Path(token_hex): Path<Str
                 Ok(None) => return token_not_found(),
                 Err(error) => return super::indexer_read_failed(error),
             };
-            let scan = match scan_token_holders(idx.as_ref(), &tid, state.network) {
+            let scan = match holder_ranking(&state, idx.as_ref(), &tid) {
                 Ok(scan) => scan,
                 Err(error) => return super::indexer_read_failed(error),
             };

@@ -1,8 +1,10 @@
 //! Bounded store reads whose work, including response serialization, runs off the runtime.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::compute::ComputePool;
+use super::results::SharedResults;
 use axum::response::Response;
 
 /// Separate capacity for bounded point lookups and bulk scans.
@@ -59,11 +61,13 @@ impl BlockingReadsConfig {
     }
 }
 
-/// Clones share both lanes; operator and public readers use the same instance.
+/// Clones share both lanes and the kept results; operator and public readers
+/// use the same instance.
 #[derive(Clone)]
 pub struct BlockingReads {
     point: ComputePool,
     scan: ComputePool,
+    results: Arc<SharedResults>,
 }
 
 impl BlockingReads {
@@ -72,6 +76,7 @@ impl BlockingReads {
         Ok(Self {
             point: ComputePool::for_reads(cfg.point_permits, cfg.queue_wait, cfg.run_timeout),
             scan: ComputePool::for_reads(cfg.scan_permits, cfg.queue_wait, cfg.run_timeout),
+            results: Arc::default(),
         })
     }
 
@@ -86,7 +91,12 @@ impl BlockingReads {
         Self {
             point: lane(16),
             scan: lane(8),
+            results: Arc::default(),
         }
+    }
+
+    pub(crate) fn results(&self) -> &SharedResults {
+        &self.results
     }
 
     pub fn close(&self) {

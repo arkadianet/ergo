@@ -307,7 +307,21 @@ pub async fn chain_slice_handler(
     } else {
         to.min(u32::MAX as i64) as u32
     };
-    Json(q.chain_slice(from_u, to_u)).into_response()
+    let headers = q.chain_slice(from_u, to_u);
+    // A full answer that starts above the first height asked for lost its
+    // beginning to the limit. Scala refuses such a range; a range that is only
+    // written wide, up to a height above the tip, is answered.
+    let first_wanted = i64::from(from_u.saturating_add(1));
+    let cut_short = headers.len() as i64 >= MAX_HEADERS
+        && headers
+            .first()
+            .is_some_and(|header| i64::from(header.height) > first_wanted);
+    if cut_short {
+        return bad_request(&format!(
+            "No more than {MAX_HEADERS} headers can be requested"
+        ));
+    }
+    Json(headers).into_response()
 }
 
 #[derive(Debug, Deserialize)]

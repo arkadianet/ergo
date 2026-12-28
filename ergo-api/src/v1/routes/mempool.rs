@@ -23,10 +23,12 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use ergo_indexer_types::{BoxId, TxId};
-use ergo_primitives::reader::VlqReader;
+use ergo_primitives::digest::ModifierId;
 use ergo_ser::address::{decode_address_to_tree_bytes, encode_address, NetworkPrefix};
 use ergo_ser::ergo_box::{ErgoBox, ErgoBoxCandidate};
-use ergo_ser::transaction::{read_transaction, transaction_id};
+use ergo_ser::transaction::{
+    read_transaction_of_any_version, read_transaction_with_id, Transaction,
+};
 
 use super::dto::{
     mempool_tx_from_api, Collection, V1Asset, V1FeeHistogram, V1FeeHistogramBin, V1IoBox,
@@ -415,23 +417,23 @@ pub async fn transaction_by_id(
         .clone()
         .run(ReadLane::Point, move || {
             let tx = mempool_tx_from_api(&row);
+            let tx_id = TxId::from_bytes(raw);
 
             // io resolution rides the coherent single-snapshot pool read; when the
             // overlay is a no-op view the row still returns with empty io.
-            let (inputs, data_inputs, outputs) = match state
-                .mempool
-                .pool_tx_detail(&TxId::from_bytes(raw))
-            {
-                Some((bytes, pool_outputs)) => match resolve_io(&state, &bytes, &pool_outputs) {
-                    Ok(io) => io,
-                    Err(detail) => {
-                        return v1_error(
-                            Reason::InternalError,
-                            "failed to resolve the pooled transaction io",
-                            detail,
-                        )
+            let (inputs, data_inputs, outputs) = match state.mempool.pool_tx_detail(&tx_id) {
+                Some((bytes, pool_outputs)) => {
+                    match resolve_io(&state, &tx_id, &bytes, &pool_outputs) {
+                        Ok(io) => io,
+                        Err(detail) => {
+                            return v1_error(
+                                Reason::InternalError,
+                                "failed to resolve the pooled transaction io",
+                                detail,
+                            )
+                        }
                     }
-                },
+                }
                 None => (Vec::new(), Vec::new(), Vec::new()),
             };
 
@@ -446,6 +448,14 @@ pub async fn transaction_by_id(
         .await
 }
 
+/// Read the bytes of the pool transaction `tx_id` under the script version that
+/// gives that id, or as [`read_transaction_of_any_version`] does if none does.
+pub(super) fn read_pool_transaction(tx_id: &TxId, bytes: &[u8]) -> Result<Transaction, String> {
+    read_transaction_with_id(bytes, tx_id.as_bytes())
+        .or_else(|_| read_transaction_of_any_version(bytes).map(|(tx, _)| tx))
+        .map_err(|e| format!("pool tx parse: {e}"))
+}
+
 type ResolvedIo = (Vec<V1IoBox>, Vec<String>, Vec<V1IoBox>);
 
 /// Resolve a pooled tx's inputs/outputs into `io_box`es from its canonical wire
@@ -455,13 +465,13 @@ type ResolvedIo = (Vec<V1IoBox>, Vec<String>, Vec<V1IoBox>);
 /// address/value/assets — never fabricated).
 fn resolve_io(
     state: &V1State,
+    tx_id: &TxId,
     bytes: &[u8],
     pool_outputs: &std::collections::HashMap<BoxId, ErgoBox>,
 ) -> Result<ResolvedIo, String> {
-    let mut r = VlqReader::new(bytes);
-    let tx = read_transaction(&mut r).map_err(|e| format!("pool tx parse: {e}"))?;
+    let tx = read_pool_transaction(tx_id, bytes)?;
     let net = state.network;
-    let self_tx_id = transaction_id(&tx).map_err(|e| format!("tx_id: {e}"))?;
+    let self_tx_id = ModifierId::from_bytes(*tx_id.as_bytes());
 
     let outputs = tx
         .output_candidates
@@ -529,7 +539,11 @@ fn io_box_from_ergo_box(net: NetworkPrefix, b: &ErgoBox) -> Result<V1IoBox, Stri
     let box_id = b.box_id().map_err(|e| format!("box_id: {e}"))?;
     Ok(V1IoBox {
         box_id: Some(hex::encode(box_id.as_bytes())),
-        address: Some(encode_address(net, c.ergo_tree(), c.ergo_tree_bytes())),
+        address: Some(encode_address(
+            net,
+            c.ergo_tree(),
+            c.serialized_ergo_tree_bytes(),
+        )),
         value: Some(c.value.to_string()),
         assets: Some(
             c.tokens

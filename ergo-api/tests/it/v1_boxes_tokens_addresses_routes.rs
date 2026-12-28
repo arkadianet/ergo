@@ -49,7 +49,7 @@ fn empty_index() -> (tempfile::TempDir, Arc<dyn IndexerQuery>) {
     (dir, Arc::new(handle))
 }
 fn syncing() -> Arc<dyn IndexerQuery> {
-    Arc::new(IndexerHandle::syncing(HEIGHT as u64))
+    Arc::new(IndexerHandle::syncing(HEIGHT as u64 - 100))
 }
 fn halted() -> Arc<dyn IndexerQuery> {
     Arc::new(IndexerHandle::halted(IndexerHaltReason::DbCorruption))

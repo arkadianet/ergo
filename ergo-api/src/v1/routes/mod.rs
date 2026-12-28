@@ -94,6 +94,9 @@ pub struct V1State {
     pub network: NetworkPrefix,
 }
 
+pub(crate) use stats::FeesPoint;
+pub(crate) use tokens::HolderScan;
+
 impl V1State {
     /// The live chain reader, or the honest `503 chain_reader_unavailable`
     /// (§1.4) when the node was wired without one. The error is boxed to keep
@@ -108,8 +111,8 @@ impl V1State {
         })
     }
 
-    /// The extra-index reader, gated to `CaughtUp` per the §3.7 mounting rule:
-    /// `None` → `409 indexer_disabled`, `Syncing` → `503 indexer_syncing`,
+    /// The extra-index reader, gated to `CaughtUp`, or a block short of it, per
+    /// the §3.7 mounting rule: `None` → `409 indexer_disabled`, `Syncing` → `503 indexer_syncing`,
     /// `Halted` → `503 indexer_halted`. v1 mounts unconditionally and answers
     /// the honest reason instead of the compat bare-404 when the index is off.
     fn indexer(&self) -> Result<&Arc<dyn IndexerQuery>, Box<Response>> {
@@ -122,6 +125,8 @@ impl V1State {
         })?;
         match idx.status() {
             IndexerStatus::CaughtUp => Ok(idx),
+            // A new block has just arrived; see `indexing_the_tip`.
+            IndexerStatus::Syncing if self.indexing_the_tip(idx.as_ref()) => Ok(idx),
             IndexerStatus::Migrating => Err(Box::new(v1_error(
                 Reason::IndexerSyncing,
                 "the extra index is migrating",
@@ -138,6 +143,37 @@ impl V1State {
                 format!("halt reason: {reason:?}"),
             ))),
         }
+    }
+
+    fn indexing_the_tip(&self, indexer: &dyn IndexerQuery) -> bool {
+        crate::blockchain::indexing_the_tip(indexer, self.read.as_ref())
+    }
+
+    /// For a transaction neither the index nor the pool holds while the index
+    /// takes in the newest block: that block may be where it went. `None` when
+    /// the index is up to date, or too far behind to say.
+    fn may_be_in_the_newest_block(&self) -> Option<Response> {
+        let indexer = self.indexer.as_ref()?;
+        // The index polls the chain, so it can call itself caught up for a
+        // moment after a block; the pool and this height are one publication.
+        let tip = u64::from(self.read.status().best_full_block_height);
+        let indexing = matches!(
+            indexer.status(),
+            IndexerStatus::Syncing | IndexerStatus::CaughtUp
+        ) && indexer.indexed_height() < tip
+            && self.indexing_the_tip(indexer.as_ref());
+        indexing.then(|| {
+            let mut response = v1_error(
+                Reason::Overloaded,
+                "the extra index is taking in the newest block",
+                "retry in a second",
+            );
+            response.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from_static("1"),
+            );
+            response
+        })
     }
 
     /// The per-height emission schedule, or `503 state_unavailable` when the

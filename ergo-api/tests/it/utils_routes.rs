@@ -99,24 +99,20 @@ async fn seed_length_returns_specified_byte_count() {
 }
 
 #[tokio::test]
-async fn seed_zero_length_is_400() {
-    let app = build_utils_router(NetworkPrefix::Mainnet);
-    let (status, body) = request_get(app, "/utils/seed/0").await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["reason"], "bad-request");
-}
-
-#[tokio::test]
-async fn seed_oversize_length_is_400() {
-    // Scala accepts any positive int; we cap at 8 KiB to bound CSPRNG
-    // work and response size per request.
-    let app = build_utils_router(NetworkPrefix::Mainnet);
-    let (status, body) = request_get(app, "/utils/seed/100000").await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(
-        body["detail"].as_str().unwrap().contains("8192"),
-        "error must name the cap, got: {body:?}",
-    );
+async fn seed_length_goes_from_0_to_1024_bytes() {
+    for length in [0usize, 1, 1024] {
+        let app = build_utils_router(NetworkPrefix::Mainnet);
+        let (status, body) = request_get(app, &format!("/utils/seed/{length}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.as_str().unwrap().len(), 2 * length);
+    }
+    for length in ["1025", "100000", "-1", "99999999999999999999", "ten", "1.5"] {
+        let app = build_utils_router(NetworkPrefix::Mainnet);
+        let (status, body) = request_get(app, &format!("/utils/seed/{length}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{length}");
+        assert_eq!(body["reason"], "bad-request");
+        assert!(body["detail"].as_str().unwrap().contains("0 and 1024"));
+    }
 }
 
 #[tokio::test]
@@ -336,6 +332,23 @@ async fn ergo_tree_to_address_rejects_malformed_tree_bytes() {
             .contains("ergo_tree parse failed"),
         "error must name the parse path: {body:?}",
     );
+}
+
+#[tokio::test]
+async fn ergo_tree_to_address_reads_scripts_of_up_to_4096_bytes() {
+    // A script that reads, with zeros after it to reach the length.
+    for (hex_length, expected) in [
+        (8192, StatusCode::OK),
+        (8193, StatusCode::BAD_REQUEST),
+        (1 << 20, StatusCode::BAD_REQUEST),
+    ] {
+        let mut tree_hex = "10010101d17300".to_owned();
+        tree_hex.extend(std::iter::repeat_n('0', hex_length - tree_hex.len()));
+        let app = build_utils_router(NetworkPrefix::Mainnet);
+        let (status, _) =
+            request_post(app, "/utils/ergoTreeToAddress", &Value::from(tree_hex)).await;
+        assert_eq!(status, expected, "{hex_length}");
+    }
 }
 
 // ----- P2SH address support -----

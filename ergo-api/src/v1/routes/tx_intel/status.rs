@@ -84,7 +84,12 @@ pub async fn status(State(state): State<V1State>, Path(tx_id_hex): Path<String>)
         .run(ReadLane::Point, move || {
             // Confirmed path (extra index, when caught up).
             if let Some(indexer) = state.indexer.as_ref() {
-                if matches!(indexer.status(), IndexerStatus::CaughtUp) {
+                let ready = match indexer.status() {
+                    IndexerStatus::CaughtUp => true,
+                    IndexerStatus::Syncing => state.indexing_the_tip(indexer.as_ref()),
+                    _ => false,
+                };
+                if ready {
                     let indexed_tx = match indexer.tx_by_id(&tx_id) {
                         Ok(value) => value,
                         Err(error) => return crate::v1::routes::indexer_read_failed(error),
@@ -116,6 +121,11 @@ pub async fn status(State(state): State<V1State>, Path(tx_id_hex): Path<String>)
             // Pooled path.
             if let Some(row) = state.read.mempool_transaction(&tx_id_hex) {
                 return Json(pooled_status(&state, row)).into_response();
+            }
+
+            // It left the pool with the newest block, perhaps: ask again.
+            if let Some(not_yet) = state.may_be_in_the_newest_block() {
+                return not_yet;
             }
 
             // Unknown: a legitimate lifecycle answer, not an error.

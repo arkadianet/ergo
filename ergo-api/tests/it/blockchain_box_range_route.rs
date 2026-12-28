@@ -230,7 +230,9 @@ fn p2pk_tree(pubkey: [u8; 33]) -> ErgoTree {
         constants: Vec::new(),
         body: Expr::Const {
             tpe: SigmaType::SSigmaProp,
-            val: SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(GroupElement::from_bytes(pubkey))),
+            val: SigmaValue::SigmaProp(
+                SigmaBoolean::ProveDlog(GroupElement::from_bytes(pubkey)).into(),
+            ),
         },
     }
 }
@@ -335,7 +337,12 @@ impl StubIndexer {
 
 impl IndexerQuery for StubIndexer {
     fn indexed_height(&self) -> u64 {
-        0
+        // Away from the stub node's tip, so that syncing is not just the
+        // newest block.
+        match self.status {
+            IndexerStatus::Syncing => 500,
+            _ => 0,
+        }
     }
     fn status(&self) -> IndexerStatus {
         self.status.clone()

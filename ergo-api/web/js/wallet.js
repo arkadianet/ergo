@@ -617,6 +617,18 @@ function onboardUnlockFailed(container, errEl, msg) {
   }
 }
 
+// Shown while a chosen password is short; the daemon accepts it and says the
+// same. Keep the length in step with `RECOMMENDED_PASSWORD_CHARS`.
+const RECOMMENDED_PASSWORD_CHARS = 10;
+function passwordHint(pass) {
+  const hint = el('div', { class: 'banner banner--warn', hidden: true, text: `Fewer than ${RECOMMENDED_PASSWORD_CHARS} characters: a longer password protects the wallet better.` });
+  pass.addEventListener('input', () => {
+    const length = [...pass.value].length;
+    hint.hidden = length === 0 || length >= RECOMMENDED_PASSWORD_CHARS;
+  });
+  return hint;
+}
+
 function buildInitForm() {
   const pass = el('input', { type: 'password', class: 'input', autocomplete: 'new-password', spellcheck: 'false' });
   const passConfirm = el('input', { type: 'password', class: 'input', autocomplete: 'new-password', spellcheck: 'false' });
@@ -651,6 +663,7 @@ function buildInitForm() {
       },
     },
     field('Wallet password', pass),
+    passwordHint(pass),
     field('Confirm password', passConfirm),
     field('Mnemonic passphrase (BIP39, optional)', mnemonicPass),
     field('Mnemonic strength', strength),
@@ -747,6 +760,7 @@ function buildRestoreForm() {
     },
     field('Recovery phrase', mnemonic),
     field('Wallet password', pass),
+    passwordHint(pass),
     field('Confirm password', passConfirm),
     field('Mnemonic passphrase (BIP39, optional)', mnemonicPass),
     el('label', { class: 'w-check' }, modern, el('span', { text: 'Advanced — use modern EIP-3 derivation (leave unchecked to match a CLI restore).' })),
