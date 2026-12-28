@@ -144,7 +144,8 @@ pub(crate) fn is_trusted_loopback<B>(req: &Request<B>, local_reverse_proxy: bool
     if local_reverse_proxy {
         return false;
     }
-    client_ip(req).map(|ip| ip.is_loopback()).unwrap_or(false)
+    // A `[::]` listener reports a local IPv4 client as `::ffff:127.0.0.1`.
+    client_ip(req).is_some_and(|ip| ip.to_canonical().is_loopback())
 }
 
 #[cfg(test)]
@@ -185,6 +186,15 @@ mod tests {
         let req = req_with_peer(Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))));
         assert!(!is_trusted_loopback(&req, false));
         assert!(!is_trusted_loopback(&req, true));
+    }
+
+    #[test]
+    fn mapped_ipv4_loopback_is_trusted_like_ipv4() {
+        let mapped = |ip: Ipv4Addr| req_with_peer(Some(IpAddr::V6(ip.to_ipv6_mapped())));
+        assert!(is_trusted_loopback(&mapped(Ipv4Addr::LOCALHOST), false));
+        assert!(!is_trusted_loopback(&mapped(Ipv4Addr::LOCALHOST), true));
+        let remote = Ipv4Addr::new(203, 0, 113, 7);
+        assert!(!is_trusted_loopback(&mapped(remote), false));
     }
 
     #[test]
