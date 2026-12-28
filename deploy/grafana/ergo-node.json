@@ -91,7 +91,9 @@
       "uid": "${datasource}"
      },
      "expr": "up{job=\"$job\", instance=\"$instance\"}",
-     "legendFormat": ""
+     "legendFormat": "",
+     "instant": true,
+     "range": false
     }
    ],
    "fieldConfig": {
@@ -174,7 +176,9 @@
       "uid": "${datasource}"
      },
      "expr": "ergo_node_best_full_block_height{job=\"$job\", instance=\"$instance\"}",
-     "legendFormat": ""
+     "legendFormat": "",
+     "instant": true,
+     "range": false
     }
    ],
    "fieldConfig": {
@@ -242,7 +246,9 @@
       "uid": "${datasource}"
      },
      "expr": "ergo_node_sync_gap{job=\"$job\", instance=\"$instance\"}",
-     "legendFormat": ""
+     "legendFormat": "",
+     "instant": true,
+     "range": false
     }
    ],
    "fieldConfig": {
@@ -319,7 +325,9 @@
       "uid": "${datasource}"
      },
      "expr": "ergo_node_peer_count{job=\"$job\", instance=\"$instance\"}",
-     "legendFormat": ""
+     "legendFormat": "",
+     "instant": true,
+     "range": false
     }
    ],
    "fieldConfig": {
@@ -395,8 +403,10 @@
       "type": "prometheus",
       "uid": "${datasource}"
      },
-     "expr": "ergo_disk_free_bytes{job=\"$job\", instance=\"$instance\"}",
-     "legendFormat": ""
+     "expr": "ergo_disk_free_bytes{job=\"$job\", instance=\"$instance\"} and ergo_disk_total_bytes{job=\"$job\", instance=\"$instance\"} > 0",
+     "legendFormat": "",
+     "instant": true,
+     "range": false
     }
    ],
    "fieldConfig": {
@@ -472,7 +482,9 @@
       "uid": "${datasource}"
      },
      "expr": "ergo_node_uptime_seconds{job=\"$job\", instance=\"$instance\"}",
-     "legendFormat": ""
+     "legendFormat": "",
+     "instant": true,
+     "range": false
     }
    ],
    "fieldConfig": {
@@ -540,7 +552,9 @@
       "uid": "${datasource}"
      },
      "expr": "ergo_node_sync_wedged{job=\"$job\", instance=\"$instance\"}",
-     "legendFormat": ""
+     "legendFormat": "",
+     "instant": true,
+     "range": false
     }
    ],
    "fieldConfig": {
@@ -623,7 +637,9 @@
       "uid": "${datasource}"
      },
      "expr": "ergo_node_apply_wedged{job=\"$job\", instance=\"$instance\"}",
-     "legendFormat": ""
+     "legendFormat": "",
+     "instant": true,
+     "range": false
     }
    ],
    "fieldConfig": {
@@ -706,7 +722,9 @@
       "uid": "${datasource}"
      },
      "expr": "ergo_node_storage_errors_state_total{job=\"$job\", instance=\"$instance\"} + ergo_node_storage_errors_indexer_total{job=\"$job\", instance=\"$instance\"} + ergo_node_storage_errors_peers_total{job=\"$job\", instance=\"$instance\"}",
-     "legendFormat": ""
+     "legendFormat": "",
+     "instant": true,
+     "range": false
     }
    ],
    "fieldConfig": {
@@ -778,7 +796,9 @@
       "uid": "${datasource}"
      },
      "expr": "round(increase(ergo_node_block_apply_errors_total{job=\"$job\", instance=\"$instance\"}[24h]))",
-     "legendFormat": ""
+     "legendFormat": "",
+     "instant": true,
+     "range": false
     }
    ],
    "fieldConfig": {
@@ -850,7 +870,9 @@
       "uid": "${datasource}"
      },
      "expr": "round(increase(ergo_node_reorg_total{job=\"$job\", instance=\"$instance\"}[24h]))",
-     "legendFormat": ""
+     "legendFormat": "",
+     "instant": true,
+     "range": false
     }
    ],
    "fieldConfig": {
@@ -918,7 +940,9 @@
       "uid": "${datasource}"
      },
      "expr": "ergo_node_last_reorg_depth{job=\"$job\", instance=\"$instance\"}",
-     "legendFormat": ""
+     "legendFormat": "",
+     "instant": true,
+     "range": false
     }
    ],
    "fieldConfig": {
@@ -1723,7 +1747,7 @@
       "type": "prometheus",
       "uid": "${datasource}"
      },
-     "expr": "ergo_disk_free_bytes{job=\"$job\", instance=\"$instance\"}",
+     "expr": "ergo_disk_free_bytes{job=\"$job\", instance=\"$instance\"} and ergo_disk_total_bytes{job=\"$job\", instance=\"$instance\"} > 0",
      "legendFormat": "Free"
     }
    ],

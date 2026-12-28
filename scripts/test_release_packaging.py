@@ -133,6 +133,20 @@ class Monitoring(unittest.TestCase):
             self.assertIn(f"- name: {alert}\n", tests)
 
 
+    def test_dashboard_shows_a_stopped_node_and_an_unknown_disk_as_no_data(self):
+        panels = json.loads((ROOT / "deploy/grafana/ergo-node.json").read_text())["panels"]
+        targets = [(panel, target) for panel in panels for target in panel.get("targets", [])]
+        self.assertGreater(len(targets), 20)
+        for panel, target in targets:
+            with self.subTest(panel=panel["title"], type=panel["type"]):
+                if panel["type"] == "stat":
+                    # A range query would show the last value from before the stop.
+                    self.assertEqual((target.get("instant"), target.get("range")), (True, False))
+                if "ergo_disk_free_bytes" in target["expr"]:
+                    # Both disk metrics are 0 when the node cannot measure the filesystem.
+                    self.assertRegex(target["expr"], r" and ergo_disk_total_bytes\{[^}]*\} > 0$")
+
+
 class SantaGate(unittest.TestCase):
     def results(self):
         return {"schema": gate.SCHEMA, "santa": "a" * 40, "scope": {"tiers": sorted(gate.TIERS)},
