@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
+globalThis.location = { search: '' };
+const { miningWorkState } = await import('../js/mining-work.js');
+
 // Execute the shipped mining page with inert elements and stub imports. These
 // tests check what the page hands its panels, not browser layout or networking.
 class Element {
@@ -39,12 +42,12 @@ function mountedPage() {
       tip: async () => null,
       info: async () => node.network && { network: node.network },
       miningCandidate: async () => node.candidate,
-      miningRewardAddress: async () => ({ rewardAddress: node.reward }),
+      miningRewardAddress: async () => ({ rewardAddress: await node.reward }),
     },
     makeTable: () => ({ update() {} }),
     erg: String, num: String, bytes: String, dur: String, truncMiddle: String, blockTime: String, ergText: String, difficultyText: String, hashrateText: String,
     minerNode: () => new Element(), poolLabel: () => '', fetchOwnPk() {}, ownPkHex: () => null,
-    miningWork: () => new Element(), miningReward: () => new Element(),
+    miningWorkState, miningWork: () => new Element(), miningReward: () => new Element(),
     createMiningInspector: () => ({ refresh: async (candidate) => { refreshed.push(candidate); } }),
     miningPolicy: () => new Element(),
   });
@@ -102,14 +105,29 @@ test('focus keeps the panel as it is, but never work that is no longer served', 
   await page.refresh();
   assert.equal(page.panel.children[1], refusal);
   // The key was accepted, and there is no work yet.
-  page.node.candidate = { ok: false, status: 503 };
+  page.node.candidate = { ok: false, status: 503, reason: 'unavailable', detail: 'waiting for a recent block after startup' };
   await page.refresh();
-  assert.notEqual(page.panel.children[1], refusal, 'the page does not go on asking for a key');
+  const waiting = page.panel.children[1];
+  assert.notEqual(waiting, refusal, 'the page does not go on asking for a key');
+  page.focus(waiting);
+  await page.refresh();
+  assert.equal(page.panel.children[1], waiting);
+  // The same status and reason also stand for a failure that waiting does not end.
+  page.node.candidate = { ok: false, status: 503, reason: 'unavailable', detail: 'no reward key' };
+  await page.refresh();
+  assert.notEqual(page.panel.children[1], waiting, 'the page does not go on promising a start');
+  const failure = page.panel.children[1];
+  page.focus(failure);
+  page.node.candidate = { ok: false, status: 503, reason: 'unavailable', detail: 'mining cache unavailable' };
+  await page.refresh();
+  assert.notEqual(page.panel.children[1], failure, 'the text of the new failure replaces the old one');
 });
+
+const shownReward = (page) => page.panel.children.map((child) => child.children.at(-1)?.children?.[0]?.href).find((href) => href?.startsWith('#explorer/address/'));
 
 test('the reward address is read again after a restart of the node', async () => {
   const page = mountedPage();
-  const shown = () => page.panel.children.map((child) => child.children.at(-1)?.children?.[0]?.href).find((href) => href?.startsWith('#explorer/address/'));
+  const shown = () => shownReward(page);
   page.node.reward = '9first';
   page.status({ started_at_unix_ms: 1000 });
   await page.refresh();
@@ -121,4 +139,32 @@ test('the reward address is read again after a restart of the node', async () =>
   page.status({ started_at_unix_ms: 2000 });
   await page.refresh();
   assert.equal(shown(), '#explorer/address/9second');
+});
+
+test('an answer that a restart overtook does not bring the old reward address back', async () => {
+  const page = mountedPage();
+  page.status({ started_at_unix_ms: 1000 });
+  let answer;
+  page.node.reward = new Promise((resolve) => { answer = resolve; });
+  const late = page.refresh();
+  await new Promise(setImmediate);
+  page.status({ started_at_unix_ms: 2000 });
+  answer('9first');
+  await late;
+  assert.equal(shownReward(page), undefined);
+  page.node.reward = '9second';
+  await page.refresh();
+  assert.equal(shownReward(page), '#explorer/address/9second');
+});
+
+test('the first answer about the process does not cost the reward address', async () => {
+  const page = mountedPage();
+  let answer;
+  page.node.reward = new Promise((resolve) => { answer = resolve; });
+  const first = page.refresh();
+  await new Promise(setImmediate);
+  page.status({ started_at_unix_ms: 1000 });
+  answer('9first');
+  await first;
+  assert.equal(shownReward(page), '#explorer/address/9first');
 });

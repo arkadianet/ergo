@@ -232,11 +232,13 @@ jobs:
           subject-path: public/*
 
       # Uploads to a draft first; a published release only gets its missing files.
+      # Stops before anything becomes public when the tag no longer names the commit.
       - name: Create or complete the release
         working-directory: src
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          RELEASE_SHA: ${{ needs.resolve.outputs.sha }}
           NOTES: ${{ steps.notes.outputs.path }}
         run: python scripts/release.py publish --input ../public ${NOTES:+--notes "../$NOTES"}
 
@@ -271,21 +273,43 @@ jobs:
         env:
           REGISTRY_TOKEN: ${{ github.token }}
         run: echo "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      # A new build has another digest, even from the same programs. In a repeated
+      # run, the image of a published VERSION is therefore checked and kept.
       - name: Package the released binaries
+        shell: bash
+        env:
+          ARCHIVE: artifact/public/ergo-${{ matrix.target }}.tar.gz
         run: |
-          if docker buildx imagetools inspect "$IMAGE:$VERSION" > /dev/null 2>&1; then
-            echo "::error::$IMAGE:$VERSION is already published"
-            exit 1
-          fi
           mkdir context
-          tar -xzf "artifact/public/ergo-${{ matrix.target }}.tar.gz" -C context
-          docker build --provenance=false -t "$IMAGE:$VERSION-$ARCH" \
-            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-            --label "org.opencontainers.image.revision=$SHA" \
-            --label "org.opencontainers.image.version=$VERSION" \
-            --label "org.opencontainers.image.licenses=MIT OR Apache-2.0" \
-            context
-          docker push "$IMAGE:$VERSION-$ARCH"
+          tar -xzf "$ARCHIVE" -C context
+          if published=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' 2> /dev/null); then
+            digest=$(jq -er --arg arch "$ARCH" '.manifests[] | select(.platform.architecture == $arch) | .digest' <<< "$published")
+            container=$(docker create "$IMAGE@$digest")
+            docker cp "$container:/usr/local/bin" published
+            for program in ergo-node ergo-wallet ergo-walletd; do
+              if ! cmp "published/$program" "context/$program"; then
+                echo "::error::$IMAGE:$VERSION is already published with another $program"
+                exit 1
+              fi
+            done
+          else
+            docker build --provenance=false -t "$IMAGE:$VERSION-$ARCH" \
+              --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+              --label "org.opencontainers.image.revision=$SHA" \
+              --label "org.opencontainers.image.version=$VERSION" \
+              --label "org.opencontainers.image.licenses=MIT OR Apache-2.0" \
+              context
+            docker push "$IMAGE:$VERSION-$ARCH"
+            digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION-$ARCH" --format '{{json .Manifest}}' | jq -er .digest)
+          fi
+          echo "$digest" > "$ARCH"
+      # The next job uses this digest, not the tag, which can change.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ matrix.arch }}
+          path: ${{ matrix.arch }}
+          if-no-files-found: error
+          overwrite: true
 
   image-index:
     name: Publish multi-platform image
@@ -298,7 +322,14 @@ jobs:
     env:
       IMAGE: ${{ vars.RELEASE_IMAGE }}
       VERSION: ${{ needs.resolve.outputs.version }}
+      TAG: ${{ needs.resolve.outputs.tag }}
+      SHA: ${{ needs.resolve.outputs.sha }}
     steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-*
+          path: digests
+          merge-multiple: true
       - name: Log in to the registry
         env:
           REGISTRY_TOKEN: ${{ github.token }}
@@ -307,11 +338,45 @@ jobs:
       # names has been signed; a failed signing step leaves it unset.
       - name: Join both platforms
         id: index
+        shell: bash
         run: |
-          docker buildx imagetools create -t "$IMAGE:$VERSION-index" "$IMAGE:$VERSION-amd64" "$IMAGE:$VERSION-arm64"
-          digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION-index" --format '{{json .Manifest}}' | jq -er .digest)
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          amd64=$(cat digests/amd64)
+          arm64=$(cat digests/arm64)
+          docker buildx imagetools create -t "$IMAGE:$VERSION-index" "$IMAGE@$amd64" "$IMAGE@$arm64"
+          index=$(docker buildx imagetools inspect "$IMAGE:$VERSION-index" --format '{{json .Manifest}}')
+          if ! jq -e '[.manifests[].digest] == $ARGS.positional' --args "$amd64" "$arm64" <<< "$index"; then
+            echo "::error::$IMAGE:$VERSION-index does not hold the two images of this run"
+            exit 1
+          fi
+          echo "digest=$(jq -er .digest <<< "$index")" >> "$GITHUB_OUTPUT"
+      # A repeated run ends here when VERSION already names this image. VERSION never
+      # changes to another one, also when the registry gives no clear answer.
+      - name: Compare with the published version and the release tag
+        id: published
+        shell: bash
+        env:
+          DIGEST: ${{ steps.index.outputs.digest }}
+        run: |
+          # The commit of an annotated tag comes last.
+          commit=$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "refs/tags/$TAG" "refs/tags/$TAG^{}" | tail -n 1 | cut -f 1)
+          if [ "$commit" != "$SHA" ]; then
+            echo "::error::$TAG names ${commit:-nothing}, not the released commit $SHA"
+            exit 1
+          fi
+          if published=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' 2> error.txt); then
+            published=$(jq -er .digest <<< "$published")
+            if [ "$published" != "$DIGEST" ]; then
+              echo "::error::$IMAGE:$VERSION is already published as $published. It stays; this run made $DIGEST"
+              exit 1
+            fi
+            echo "done=true" >> "$GITHUB_OUTPUT"
+          elif ! grep -q ": not found$" error.txt; then
+            cat error.txt
+            echo "::error::cannot tell whether $IMAGE:$VERSION is published; run this job again"
+            exit 1
+          fi
       - name: Attest build provenance of the image
+        if: steps.published.outputs.done != 'true'
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-name: ${{ env.IMAGE }}
@@ -319,6 +384,8 @@ jobs:
           push-to-registry: true
           create-storage-record: false
       - name: Publish the signed image under the version tag
+        if: steps.published.outputs.done != 'true'
+        shell: bash
         env:
           DIGEST: ${{ steps.index.outputs.digest }}
         run: |
@@ -328,6 +395,10 @@ jobs:
             echo "::error::$IMAGE:$VERSION is $published, not the signed $DIGEST"
             exit 1
           fi
+      - name: Report the published image
+        env:
+          DIGEST: ${{ steps.index.outputs.digest }}
+        run: |
           echo "Published \`$IMAGE:$VERSION@$DIGEST\`" >> "$GITHUB_STEP_SUMMARY"
           docker logout ghcr.io
           if ! docker buildx imagetools inspect "$IMAGE:$VERSION" > /dev/null 2>&1; then

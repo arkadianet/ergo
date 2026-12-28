@@ -63,6 +63,7 @@ Upgrade notes:
 
 ### Fixed
 
+- **The extra index reports `syncing` while it still holds a replaced branch.** After a reorg to a branch with more work but fewer blocks, it reported `caughtUp` until the new branch reached the old height. In that time, a transaction of a replaced block was shown as `confirmed`, and its boxes counted in address balances.
 - **The systemd unit for `ergo-walletd` starts on systemd versions that show credential files with mode 0440**, such as the one in Ubuntu 24.04. The daemon refused its own key files there with "must not be accessible by group or other users". Files outside systemd's credential directory still have to be private to their owner.
 - **`docker build` from a source checkout works again.** It failed because `ergo-wallet` was built without the feature it needs.
 - **A node started from a NiPoPoW proof syncs past the first 128-block difficulty boundary above it.** The difficulty calculation needs headers from up to 1,024 blocks back. The node looked for them only through parent links, which end where the proof skips a height, and headers stopped there. It now keeps the proof's own chain and reads the older headers from it. A header missing from both is requested from peers.

@@ -67,10 +67,10 @@ class Echo(BaseHTTPRequestHandler):
         pass
 
 
-def open_tls(source, host=HOST):
+def open_tls(source, host=HOST, context=CONTEXT):
     target = "::1" if ":" in source else "127.0.0.1"
     raw = socket.create_connection((target, 443), timeout=30, source_address=(source, 0))
-    return CONTEXT.wrap_socket(raw, server_hostname=host)
+    return context.wrap_socket(raw, server_hostname=host)
 
 
 def request(path, source, *, host=HOST, headers=None, method="GET", body=None):
@@ -113,7 +113,21 @@ def privileged_routes():
     return [(method, re.sub(r"\{\w+\}", "x", path)) for method, path in routes if "/api/v1/script/" not in path]
 
 
+def tls_version(version):
+    """What a client that speaks only `version` gets from the named server."""
+    context = ssl._create_unverified_context()
+    context.minimum_version = context.maximum_version = version
+    try:
+        with open_tls("127.0.0.1", context=context) as stream:
+            return stream.version()
+    except (ConnectionError, ssl.SSLError):
+        return None
+
+
 def check_example():
+    for version, name in ((ssl.TLSVersion.TLSv1_2, "TLSv1.2"), (ssl.TLSVersion.TLSv1_3, "TLSv1.3")):
+        check(f"a client with only {name} connects", tls_version(version), name)
+
     status, body = request("/info", "127.0.0.2", headers={"api_key": "secret", "X-Forwarded-For": "127.0.0.1"})
     check("a public read reaches the node", status, 200)
     seen = {name.lower(): value for name, value in json.loads(body)["headers"].items()}
@@ -246,9 +260,11 @@ def run(args):
         (work / "site.conf").write_text(site, encoding="utf-8")
         temporary = "".join(f"{kind}_temp_path {work}/{kind};\n" for kind in
                             ("client_body", "proxy", "fastcgi", "uwsgi", "scgi"))
+        # Without this line, nginx before 1.23.4 offers no TLS 1.3. It stands for that default here.
         (work / "nginx.conf").write_text(
             f"user root;\nworker_processes 2;\npid {work}/nginx.pid;\nerror_log {work}/error.log;\n"
-            f"events {{ worker_connections 1024; }}\nhttp {{ access_log off;\n{temporary}include {work}/site.conf; }}\n",
+            f"events {{ worker_connections 1024; }}\nhttp {{ access_log off;\nssl_protocols TLSv1.2;\n"
+            f"{temporary}include {work}/site.conf; }}\n",
             encoding="utf-8")
         command = [args.nginx, "-p", str(work), "-e", str(work / "error.log"), "-c", str(work / "nginx.conf")]
         subprocess.run([*command, "-t"], check=True)

@@ -620,6 +620,39 @@ fn absent_applied_rows_unwind_only_where_best_header_chain_moved() {
     assert_eq!(meta.indexed_header_id, Some(blocks[1].header_id));
 }
 
+/// A branch with more work can have fewer blocks. Until it reaches the indexed
+/// height, neither chain has a block there, and the index still describes the
+/// replaced branch: it must not report that it is caught up.
+#[test]
+fn index_above_a_shorter_new_branch_is_not_caught_up() {
+    let (handle, _tmp) = open_handle();
+    let blocks = linear_chain(3, 0x50);
+    for block in &blocks {
+        apply_via_handle(&handle, block);
+    }
+    let branch = [blocks[0].header_id, block_id(0x60, 2)];
+    let chain = Arc::new(ScriptedChain::new());
+    for block in &blocks {
+        chain.put_block(block.clone());
+    }
+    for (height, id) in (1..).zip(branch) {
+        chain.put_canonical(height, id);
+        chain.put_best_header(height, id);
+    }
+    chain.set_tip(2, branch[1]);
+    let mut task = IndexerTask::new(handle.clone(), Arc::clone(&chain));
+    assert!(matches!(task.step_batch(), IndexerPoll::Idle));
+    assert_eq!(handle_status(&handle), IndexerStatus::Syncing);
+
+    // The next block of the branch names the replaced one, and the index follows.
+    let next = block_id(0x60, 3);
+    chain.put_canonical(3, next);
+    chain.put_best_header(3, next);
+    chain.set_tip(3, next);
+    assert!(matches!(task.step_batch(), IndexerPoll::RolledBack(3)));
+    assert!(matches!(task.step_batch(), IndexerPoll::RolledBack(2)));
+}
+
 /// A UTXO-snapshot store's applied index starts at its anchor. A height
 /// missing below a tip that stays anchored is permanent missing data, not a
 /// fork race to retry forever; a tip that moves between the reads is a race.

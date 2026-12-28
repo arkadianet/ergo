@@ -7,9 +7,11 @@ use serde::{Deserialize, Serialize};
 pub enum IndexerStatus {
     /// Schema conversion is running; the store is unavailable for reads.
     Migrating,
-    /// Initial state on successful boot; `indexed_height < committed_tip.height`.
+    /// Initial state on successful boot; `indexed_height < committed_tip.height`,
+    /// or the indexed block is above a new branch that is still shorter.
     Syncing,
-    /// Last poll observed `indexed_height >= committed_tip.height`.
+    /// Last poll observed `indexed_height >= committed_tip.height`, with the
+    /// indexed block on the applied or the best-header chain.
     CaughtUp,
     /// Fatal error (boot-time or in-loop). Terminal — operator intervention only.
     Halted(IndexerHaltReason),
