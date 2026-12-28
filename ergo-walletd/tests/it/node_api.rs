@@ -59,6 +59,8 @@ use ergo_walletd::config::ApiKey;
 use ergo_walletd::sync::{StandaloneSyncer, SyncConfig};
 use ergo_walletd::tip::CachedNodeTip;
 
+use crate::support::PATIENCE;
+
 /// A valid, non-default operator key. Deliberately *not* one of
 /// `ergo_api::v1::auth::KNOWN_WEAK_KEYS`, so the node's boot-warn posture check
 /// stays clean and only the real gate decides.
@@ -439,8 +441,8 @@ fn daemon_client(url: &str, key: &[u8]) -> HttpChainClient {
     HttpChainClient::with_timeouts(
         reqwest::Url::parse(url).unwrap(),
         ApiKey::from_test(key.to_vec()),
-        Duration::from_secs(5),
-        Duration::from_secs(10),
+        PATIENCE,
+        PATIENCE,
     )
     .expect("the blocking client builds outside an async runtime")
 }

@@ -12,6 +12,7 @@ use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 
 use crate::node_api::{seeded_node, serve_node_api, NODE_API_KEY, TIP_HEIGHT};
+use crate::support::PATIENCE;
 
 const LOCAL_KEY: &str = "wallet-daemon-boot-local-credential";
 const PASSWORD: &str = "seed-boot-password";
@@ -60,9 +61,10 @@ fn write_config(
             "mode = \"{mode}\"\nnetwork = \"mainnet\"\ndata_dir = {}\n\
              node_url = \"{node_url}\"\napi_key_file = {}\n{mode_fields}\
              sync_interval = \"1s\"\nsync_batch = 8\nblocks_page = 1\n\
-             tcp_fallback = \"{address}\"\nshutdown_timeout_secs = 5\n",
+             tcp_fallback = \"{address}\"\nshutdown_timeout_secs = {}\n",
             quote_path(data_dir),
             quote_path(&node_key),
+            PATIENCE.as_secs(),
         ),
     )
     .unwrap();
@@ -121,7 +123,7 @@ impl RunningDaemon {
             // Wait for blocking tasks (an in-flight sync request, a draining
             // command): they hold the wallet database, which the next start
             // in this process must be able to open.
-            runtime.shutdown_timeout(Duration::from_secs(30));
+            runtime.shutdown_timeout(PATIENCE);
             result
         });
         let running = Self {
@@ -129,7 +131,7 @@ impl RunningDaemon {
             stop: Some(stop),
             worker: Some(worker),
         };
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + PATIENCE;
         loop {
             if request(
                 client,
@@ -223,10 +225,7 @@ fn seed_daemon_loads_separate_credentials_syncs_and_restarts_locked() {
     let data = dir.path().join("data");
     let address = free_address();
     let config = write_config(dir.path(), &data, "seed", &node.url(), address);
-    let client = Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap();
+    let client = Client::builder().timeout(PATIENCE).build().unwrap();
     // prepare performs blocking HTTP-client construction before Tokio exists.
     let daemon = RunningDaemon::start(prepare(load(&config)).unwrap(), address, &client);
     assert_eq!(
@@ -316,7 +315,7 @@ fn seed_daemon_loads_separate_credentials_syncs_and_restarts_locked() {
         Some(json!({"pass": PASSWORD})),
     );
     assert_eq!(unlock.status(), StatusCode::OK);
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + PATIENCE;
     loop {
         let status = json_body(local_response(
             &client,
@@ -552,10 +551,7 @@ fn unseal_key_file_opens_the_database_at_start_without_unlocking() {
     let data = dir.path().join("data");
     let address = free_address();
     let config = write_config(dir.path(), &data, "seed", &node.url(), address);
-    let client = Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap();
+    let client = Client::builder().timeout(PATIENCE).build().unwrap();
     let daemon = RunningDaemon::start(prepare(load(&config)).unwrap(), address, &client);
     assert_eq!(
         local_response(

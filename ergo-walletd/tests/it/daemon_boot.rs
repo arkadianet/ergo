@@ -32,6 +32,7 @@ use ergo_walletd::config::{Cli, Config, LoadedConfig};
 use ergo_walletd::{prepare, run_until};
 
 use crate::node_api::{seeded_node, serve_node_api, NODE_API_KEY, TIP_HEIGHT};
+use crate::support::PATIENCE;
 
 const DESCRIPTORS: &str = concat!(
     "version = 1\n",
@@ -96,6 +97,13 @@ fn load(config_path: &Path) -> LoadedConfig {
     .unwrap()
 }
 
+/// A connection whose reads give up on a daemon that hangs.
+fn connect(socket: &Path) -> UnixStream {
+    let stream = UnixStream::connect(socket).unwrap();
+    stream.set_read_timeout(Some(PATIENCE)).unwrap();
+    stream
+}
+
 /// One blocking authenticated HTTP/1.1 GET over the daemon's Unix socket.
 fn socket_get(socket: &Path, path: &str) -> String {
     socket_get_with(socket, path, Some(LOCAL_KEY))
@@ -103,7 +111,7 @@ fn socket_get(socket: &Path, path: &str) -> String {
 
 /// One authenticated HTTP/1.1 POST with a JSON body over the Unix socket.
 fn socket_post(socket: &Path, path: &str, body: &str) -> String {
-    let mut stream = UnixStream::connect(socket).unwrap();
+    let mut stream = connect(socket);
     stream
         .write_all(
             format!(
@@ -119,7 +127,7 @@ fn socket_post(socket: &Path, path: &str, body: &str) -> String {
 }
 
 fn socket_get_with(socket: &Path, path: &str, key: Option<&str>) -> String {
-    let mut stream = UnixStream::connect(socket).unwrap();
+    let mut stream = connect(socket);
     let key = key
         .map(|key| format!("api_key: {key}\r\n"))
         .unwrap_or_default();
@@ -190,7 +198,7 @@ fn daemon_prepares_outside_the_runtime_and_serves_its_read_api() {
 
     // One deadline for the whole wait: the listener bind, then the sync loop
     // reaching the node's tip.
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + PATIENCE;
     while !socket.exists() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }

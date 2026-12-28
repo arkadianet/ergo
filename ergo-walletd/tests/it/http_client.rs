@@ -15,6 +15,8 @@ use reqwest::Url;
 use ergo_walletd::chain_http::HttpChainClient;
 use ergo_walletd::config::ApiKey;
 
+use crate::support::PATIENCE;
+
 fn id(byte: u8) -> String {
     format!("{byte:02x}").repeat(32)
 }
@@ -81,8 +83,8 @@ fn client(url: &str) -> HttpChainClient {
     HttpChainClient::with_timeouts(
         Url::parse(url).unwrap(),
         ApiKey::from_test(b"secret".to_vec()),
-        std::time::Duration::from_secs(2),
-        std::time::Duration::from_secs(2),
+        PATIENCE,
+        PATIENCE,
     )
     .unwrap()
 }
