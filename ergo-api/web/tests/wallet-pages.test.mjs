@@ -40,6 +40,10 @@ test('setup commands use an address the wallet daemon accepts on the node machin
   const at = (href) => commandNodeUrl(new URL(href));
   assert.deepEqual(at('http://node.lan:9053/'), { url: 'http://127.0.0.1:9053', guessed: true });
   assert.deepEqual(at('http://192.168.1.5/'), { url: 'http://127.0.0.1', guessed: true });
+  // Names, not addresses: ergo-walletd refuses plain http to them.
+  for (const name of ['127.node.example', '127.0.0.1.example', '127.0.0.1.nip.io']) {
+    assert.deepEqual(at(`http://${name}:9099/`), { url: 'http://127.0.0.1:9099', guessed: true });
+  }
   for (const origin of ['http://127.0.0.1:9063', 'http://localhost:9053', 'http://[::1]:9053', 'https://node.example']) {
     assert.deepEqual(at(origin), { url: origin, guessed: false });
   }
@@ -52,9 +56,14 @@ test('a loopback daemon address is explained to a remote viewer', () => {
 });
 
 test('the setup command carries this node address and shell line breaks', () => {
-  assert.match(walletCommands('http://10.0.0.5:9053').init, / \\\n  --node-url http:\/\/10\.0\.0\.5:9053 \\\n/);
+  assert.match(walletCommands('http://10.0.0.5:9053', 'mainnet').init, / \\\n  --node-url http:\/\/10\.0\.0\.5:9053 \\\n/);
   assert.match(walletCommands('http://127.0.0.1:9099', 'testnet').init, / \\\n  --network testnet \\\n/);
   assert.doesNotMatch(walletCommands('http://127.0.0.1:9099', 'mainnet').init, /--network/);
+  // `init` writes a mainnet configuration unless told otherwise, so a network
+  // that is not known must not read as mainnet. It refuses this value.
+  for (const network of [undefined, null, 'devnet']) {
+    assert.match(walletCommands('http://127.0.0.1:9099', network).init, / \\\n  --network mainnet-or-testnet \\\n/);
+  }
   // The value goes into a command somebody pastes into a shell.
   assert.doesNotMatch(walletCommands('http://127.0.0.1:9099', 'x; rm').init, /rm/);
 });
