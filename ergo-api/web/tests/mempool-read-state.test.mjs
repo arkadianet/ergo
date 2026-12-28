@@ -20,12 +20,13 @@ class Element {
   querySelectorAll() { return []; }
   addEventListener() {}
   replaceChildren() {}
+  append() {}
   setAttribute() {}
 }
 
 function mountedView(enabled) {
   const host = new Element();
-  const response = { enabled, failed: false };
+  const response = { enabled, failed: false, details: [] };
   const context = vm.createContext({
     host, mempoolView, Date, setTimeout, clearTimeout,
     document: { createElement: () => new Element() },
@@ -36,6 +37,7 @@ function mountedView(enabled) {
         total_bytes: 0, revalidation_pending: 0,
       },
       mempoolTransactions: async () => response.failed ? null : { items: [] },
+      txDetail: async () => response.details.shift() ?? null,
     },
     makeTable: () => ({ update() {} }),
     createChannelSub: () => ({ start() {}, stop() {}, isConnected: () => false }),
@@ -47,7 +49,7 @@ function mountedView(enabled) {
     .replace(/^export /gm, '');
   vm.runInContext(source, context, { filename: 'mempool.js' });
   vm.runInContext('mount(host)', context);
-  return { host, response, refresh: () => vm.runInContext('onSlow()', context) };
+  return { host, response, refresh: () => vm.runInContext('onSlow()', context), run: (expression) => vm.runInContext(expression, context) };
 }
 
 for (const initiallyEnabled of [false, true]) {
@@ -72,3 +74,14 @@ for (const initiallyEnabled of [false, true]) {
     assert.equal(view.host.querySelector('[data-count]').textContent, '0 unconfirmed');
   });
 }
+
+test('transaction details that failed to load are read again', async () => {
+  const view = mountedView(true);
+  view.response.details = [null, { inputs: [], outputs: [] }];
+  const open = async () => { const box = view.run("renderDetail({ tx_id: 'aa' })"); box.isConnected = true; await null; await null; await null; return box; };
+  assert.match((await open()).textContent, /unavailable/);
+  assert.doesNotMatch((await open()).textContent, /unavailable/);
+  assert.equal(view.response.details.length, 0);
+  // An answer is kept.
+  assert.doesNotMatch((await open()).textContent, /unavailable/);
+});

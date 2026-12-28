@@ -58,3 +58,26 @@ test('the setup command carries this node address and shell line breaks', () => 
   // The value goes into a command somebody pastes into a shell.
   assert.doesNotMatch(walletCommands('http://127.0.0.1:9099', 'x; rm').init, /rm/);
 });
+
+test('a failed lookup of the daemon address is not reported as a missing setting', async () => {
+  const { Element, textOf, loadPage } = await import('./page-harness.mjs');
+  let answer;
+  const host = new Element();
+  const run = loadPage('moved-wallet.js', {
+    URL, location: new URL('http://127.0.0.1:9099/'), fetch: async () => answer(), host,
+  });
+  run('mount(host)');
+  const shown = async (next) => {
+    answer = next;
+    await run('onShow()');
+    return textOf(host.querySelector('[data-wallet-daemon]'));
+  };
+  const moved = (body) => () => ({ status: 410, json: async () => ({ reason: 'wallet_moved', ...body }) });
+  assert.match(await shown(moved({})), /reports no address/);
+  assert.match(await shown(moved({ address: 'http://127.0.0.1:3033' })), /Open the wallet page/);
+  for (const failed of [() => { throw new Error('offline'); }, () => ({ status: 503 }), () => ({ status: 429 })]) {
+    const text = await shown(failed);
+    assert.match(text, /could not be read/);
+    assert.doesNotMatch(text, /reports no address/);
+  }
+});

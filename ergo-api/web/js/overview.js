@@ -83,7 +83,8 @@ function paintDerived() {
   setText('[data-k="lastblk"]', tipMs && historical
     ? new Date(tipMs).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })
     : ageS != null ? dur(ageS) : '—');
-  setText('[data-s="lastblk"]', !tipMs ? (state.status ? 'No block applied yet' : '') : historical ? 'Historical chain data' : 'Since this block was mined');
+  // Without a tip, only the height tells an empty chain from a failed read.
+  setText('[data-s="lastblk"]', !tipMs ? (displayHeight() === 0 ? 'No block applied yet' : '') : historical ? 'Historical chain data' : 'Since this block was mined');
   const started = state.info?.started_at_unix_ms;
   if (started) {
     setText('[data-k="up"]', dur(Math.max(0, Math.floor((Date.now() - started) / 1000))));

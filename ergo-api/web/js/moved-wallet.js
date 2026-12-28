@@ -113,14 +113,18 @@ export function onFast({ status, info }) {
 export async function onShow() {
   const target = root?.querySelector('[data-wallet-daemon]');
   if (!target) return;
-  let link = null;
+  let link = null, answered = false;
   try {
     const r = await fetch('/wallet/ui', { cache: 'no-store', signal: AbortSignal.timeout(12000) });
-    if (r.status === 410) link = daemonLink(await r.json());
+    if (r.status === 410) { link = daemonLink(await r.json()); answered = true; }
   } catch {
-    /* shown as unknown below */
+    /* said below */
   }
   const p = (text) => Object.assign(document.createElement('p'), { textContent: text });
+  if (!answered) {
+    target.replaceChildren(p('The address of the wallet daemon could not be read from the node. Open this page again to retry.'));
+    return;
+  }
   if (!link) {
     target.replaceChildren(p('This node reports no address for a wallet daemon. Set daemon_address in the [wallet] table of ergo-node.toml to where the daemon listens.'));
     return;

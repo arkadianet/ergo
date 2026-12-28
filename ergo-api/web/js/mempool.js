@@ -13,7 +13,7 @@ import { createChannelSub } from './ws-client.js';
 
 let root = null;
 let table = null;
-const detailCache = {}; // tx_id -> ApiTxDetail | null
+const detailCache = {}; // tx_id -> ApiTxDetail
 const HTTP_FALLBACK_MS = 30_000;
 let lastFullAt = 0;
 let refreshTimer = null;
@@ -141,7 +141,8 @@ function renderDetail(t) {
     box.textContent = 'loading detail…';
     box.style.color = 'var(--tx3)';
     api.txDetail(t.tx_id).then((d) => {
-      detailCache[t.tx_id] = d;
+      // A failed read is not kept, so opening the row again repeats it.
+      if (d) detailCache[t.tx_id] = d;
       if (box.isConnected) {
         box.style.color = '';
         fillDetail(box, d);

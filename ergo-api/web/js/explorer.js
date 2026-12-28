@@ -424,7 +424,7 @@ function refocusPager(host, pg) {
 let homeTable = null;
 let homeHost = null;
 let homeBannerSlot = null;
-let homeRead = false; // whether recent blocks were ever answered
+let homeRead = false; // whether recent blocks were answered for this table
 
 function refreshHomeBanner() {
   if (!homeBannerSlot) return;
@@ -477,8 +477,8 @@ async function renderHome(mySeq) {
     { rowKey: (b) => b.header_id, initialSort: { key: 'height', dir: -1 }, pageSize: 16, label: 'Recent blocks',
       emptyMessage: () => (homeRead ? 'No block applied yet. Blocks appear here once the headers are in.' : 'Recent blocks could not be read. Retrying automatically.') },
   );
-  homeRead ||= Array.isArray(recent);
-  homeTable.update(Array.isArray(recent) ? recent : []);
+  homeRead = Array.isArray(recent);
+  homeTable.update(homeRead ? recent : []);
   body.append(p);
 }
 

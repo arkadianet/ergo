@@ -16,6 +16,7 @@ let lastFullAt = 0;
 let refreshTimer = null;
 let refreshing = false;
 let lastPeers = [];
+let peersRead = false; // whether the list was ever answered
 let trafficSamples = new Map();
 
 function sampleTraffic(peers) {
@@ -293,6 +294,8 @@ export function mount(el) {
 }
 
 function applyFilters() {
+  // Before the first answer there is nothing to filter, which is not "no peers".
+  if (!peersRead) return;
   const query = root.querySelector('[data-search]').value.trim().toLowerCase();
   const direction = root.querySelector('[data-direction]').value;
   const filtered = lastPeers.filter((p) =>
@@ -415,6 +418,7 @@ async function fullRefresh() {
     error.hidden = true;
     const list = sampleTraffic(peers);
     lastPeers = list;
+    peersRead = true;
     const lookupNote = root.querySelector('[data-lookup-note]');
     lookupNote.textContent = peerLookupNote(list);
     lookupNote.hidden = !lookupNote.textContent;

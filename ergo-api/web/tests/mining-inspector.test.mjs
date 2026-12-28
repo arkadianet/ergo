@@ -129,3 +129,20 @@ test('a download in flight is not repeated by another refresh', async () => {
   await Promise.all([first, second]);
   assert.equal(downloads.length, 2);
 });
+
+test('a submission history that could not be read is not shown as empty', async () => {
+  storage.set('ergo.apikey', 'operator-key');
+  let readable = false;
+  globalThis.fetch = async (path) => path === '/api/v1/mining/history'
+    ? (readable ? response(200, historyReport) : response(503, { reason: 'unavailable' })) : response(200, report(12));
+  const work = { ok: true, status: 200, data: { msg: 'ab'.repeat(32), template_seq: 12 } };
+  const host = new FakeElement('div');
+  const text = (node) => (node instanceof FakeElement ? [node.textContent, ...node.children.map(text)].join(' ') : String(node));
+  const inspector = createMiningInspector(host);
+  await inspector.refresh(work);
+  assert.match(text(host), /history has not been read/);
+  assert.doesNotMatch(text(host), /No local solution submissions/);
+  readable = true;
+  await inspector.refresh(work);
+  assert.match(text(host), /No local solution submissions recorded/);
+});
