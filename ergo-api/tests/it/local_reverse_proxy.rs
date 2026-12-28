@@ -66,7 +66,7 @@ fn app(local_reverse_proxy: bool) -> axum::Router {
         mempool: Arc::new(NoopMempoolView::new()),
         network: NetworkPrefix::Mainnet,
         chain_params: None,
-        mining: None,
+        mining: Some(Arc::new(ergo_api::NoopNodeMining)),
         private_queue: None,
         emission: None,
         emission_scripts: None,
@@ -125,7 +125,64 @@ async fn production_router_local_reverse_proxy_limits_loopback() {
     assert!(!direct.contains(&StatusCode::TOO_MANY_REQUESTS));
 }
 
+#[tokio::test]
+async fn compat_routes_share_a_budget_per_client_and_mining_has_none() {
+    const REMOTE: [u8; 4] = [203, 0, 113, 7];
+    const LOOPBACK: [u8; 4] = [127, 0, 0, 1];
+    let count_refused = |ip: [u8; 4],
+                         behind_proxy: bool,
+                         path: &'static str,
+                         key: Option<&'static str>| async move {
+        let peer = SocketAddr::from((ip, 40_000));
+        let app = app(behind_proxy);
+        let mut refused = 0;
+        // The burst is 1,000 tokens; this leaves room for refill on a slow runner.
+        for _ in 0..4_000 {
+            let mut request = Request::builder().uri(path).body(Body::empty()).unwrap();
+            request.extensions_mut().insert(ConnectInfo(peer));
+            if let Some(key) = key {
+                request
+                    .headers_mut()
+                    .insert("api_key", key.parse().unwrap());
+            }
+            let status = app.clone().oneshot(request).await.unwrap().status();
+            refused += usize::from(status == StatusCode::TOO_MANY_REQUESTS);
+        }
+        refused
+    };
+    let seed = "/utils/seed";
+    assert!(count_refused(REMOTE, false, seed, None).await > 0);
+    assert_eq!(count_refused(REMOTE, false, seed, Some("hello")).await, 0);
+    let mining = "/mining/rewardAddress";
+    assert_eq!(count_refused(REMOTE, false, mining, None).await, 0);
+    // The clients of a local proxy cannot be told apart, so they are not
+    // charged as one.
+    for behind_proxy in [false, true] {
+        assert_eq!(count_refused(LOOPBACK, behind_proxy, seed, None).await, 0);
+    }
+}
+
 // ----- error paths -----
+
+/// Every read of `UnusedReadState` panics.
+#[tokio::test]
+async fn handler_panic_answers_500_without_its_message() {
+    for (path, v1) in [("/api/v1/status", true), ("/metrics", false)] {
+        let request = Request::builder().uri(path).body(Body::empty()).unwrap();
+        let response = app(false).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        if v1 {
+            assert_eq!(body["error"]["reason"], "internal_error");
+        } else {
+            assert_eq!(body["reason"], "internal-error");
+        }
+        assert!(!body.to_string().contains("unreachable"), "{body}");
+    }
+}
 
 #[tokio::test]
 async fn production_router_remote_peer_spoofing_loopback_is_rate_limited() {

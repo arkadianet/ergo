@@ -1140,8 +1140,10 @@ fn pool_row(id: &str, weight: u64, fpb: u64, size: u32) -> ApiMempoolTransaction
 
 // ----- minimal confirmed-tx indexer stub ----------------------------------
 
-struct StubIndexer {
-    tx: IndexedErgoTransaction,
+pub(crate) struct StubIndexer {
+    pub(crate) tx: IndexedErgoTransaction,
+    /// The store opens after the first transaction lookup.
+    pub(crate) opening: std::sync::atomic::AtomicBool,
 }
 impl IndexerQuery for StubIndexer {
     fn indexed_height(&self) -> u64 {
@@ -1164,6 +1166,12 @@ impl IndexerQuery for StubIndexer {
         Ok(Vec::new())
     }
     fn tx_by_id(&self, tx_id: &TxId) -> Result<Option<IndexedTxDto>, IndexerReadError> {
+        if self
+            .opening
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(IndexerReadError::store_unavailable());
+        }
         Ok((tx_id == &self.tx.id).then(|| self.tx.clone()))
     }
     fn tx_by_global_index(&self, _n: u64) -> Result<Option<IndexedTxDto>, IndexerReadError> {
@@ -1251,7 +1259,7 @@ impl IndexerQuery for StubIndexer {
 
 /// A confirmed tx at `HEIGHT` with empty IO (so the response never dereferences
 /// a box). Its id is the all-`0x2a` digest → query with `"2a".repeat(32)`.
-fn confirmed_tx_fixture() -> IndexedErgoTransaction {
+pub(crate) fn confirmed_tx_fixture() -> IndexedErgoTransaction {
     IndexedErgoTransaction {
         id: TxId::from_bytes([0x2a; 32]),
         index_in_block: 0,
@@ -1498,6 +1506,7 @@ async fn status_confirmed_reports_inclusion_height() {
     let deps = Deps {
         indexer: Some(Arc::new(StubIndexer {
             tx: confirmed_tx_fixture(),
+            opening: false.into(),
         })),
         ..Deps::default()
     };

@@ -333,10 +333,11 @@ pub async fn inbound_listener_task(bind_addr: SocketAddr, event_tx: mpsc::Sender
     let listener = match TcpListener::bind(bind_addr).await {
         Ok(l) => l,
         Err(e) => {
-            warn!(
+            tracing::error!(
                 addr = %bind_addr,
                 error = %e,
-                "inbound listener bind failed; node will run outbound-only",
+                "cannot listen on [peers] bind_addr; no inbound peers until the node is \
+                 restarted with a free address",
             );
             return;
         }

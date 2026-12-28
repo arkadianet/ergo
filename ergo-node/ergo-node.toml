@@ -56,8 +56,9 @@ peer_details.reverse_dns = false
 # peer_details.geoip_db = "geoip/my-city.mmdb"
 # peer_details.asn_db = "geoip/my-asn.mmdb"
 # local_reverse_proxy = false  # set true when a proxy connects to this loopback API.
-# All clients on the proxy peer IP (127.0.0.1 or ::1) share one v1 governor
-# bucket: burst 40, refill 20 tokens/s, Compute cost 10. Direct local operator
+# All clients on the proxy peer IP (127.0.0.1 or ::1) share one /api/v1 bucket
+# (burst 40, refill 20 tokens/s, Compute cost 10) and one for the
+# Scala-compatible routes (burst 1000, refill 200). Direct local operator
 # access also loses its exemption. Rate-limit per client at the proxy; raising
 # governor limits are configured in [api.limits] or patched through node/config.
 # The realtime cap is 16 sockets TOTAL per peer IP across proxied and direct

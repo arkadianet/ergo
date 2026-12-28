@@ -1,3 +1,5 @@
+use std::io::IsTerminal;
+
 use clap::Parser;
 use ergo_node::config::{Cli, LoggingConfig, LoggingFormat, NodeConfig};
 use ergo_node::decode_stack::DECODE_THREAD_STACK_BYTES;
@@ -129,6 +131,12 @@ async fn run(cli: Cli) {
     };
 
     let _file_guard = init_tracing(&config.logging);
+    for key in &config.unknown_keys {
+        tracing::warn!(
+            key,
+            "unknown key in the config file has no effect; check its spelling and section",
+        );
+    }
 
     // Route panics through tracing so a crash lands in the structured/file
     // (and JSON) sink with a wall-clock timestamp, not only on raw stderr.
@@ -224,6 +232,7 @@ fn init_tracing(cfg: &LoggingConfig) -> Option<WorkerGuard> {
             fmt::layer()
                 .with_target(true)
                 .with_timer(fmt::time::SystemTime)
+                .with_ansi(stderr_color())
                 .with_writer(std::io::stderr)
                 .with_filter(mk_filter()),
         ),
@@ -268,6 +277,12 @@ fn init_tracing(cfg: &LoggingConfig) -> Option<WorkerGuard> {
     // mismatch that chained `.with(box).with(box)` runs into.
     Registry::default().with(layers).init();
     guard
+}
+
+/// Color codes only for a terminal, so redirected output and the journal stay
+/// plain text; a non-empty `NO_COLOR` turns them off there too.
+fn stderr_color() -> bool {
+    std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
 }
 
 fn build_file_layer(

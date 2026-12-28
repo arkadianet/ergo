@@ -154,6 +154,67 @@ fn every_allowed_preset_sync_network_writes_loader_accepted_config() {
     }
 }
 
+/// Start a node from the generated config while its API port is taken: it runs
+/// on, says why there is no API on a redirected stderr without color codes, and
+/// has opened the rotating file log.
+#[test]
+fn generated_config_logs_to_file_and_a_taken_api_port_is_an_error_in_the_log() {
+    let root = tempfile::tempdir().unwrap();
+    let blocker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken = blocker.local_addr().unwrap();
+    let mut init = command(root.path(), "wallet", "genesis", "testnet");
+    init.arg("--api-bind").arg(taken.to_string());
+    success(&init.output().unwrap());
+
+    let data = root.path().join("data");
+    let config = data.join("ergo-node.toml");
+    // The devnet has no seed peers, so with a peer that is not there the test
+    // stays off the network.
+    let text = fs::read_to_string(&config).unwrap();
+    assert!(text.contains("network = \"testnet\""), "{text}");
+    fs::write(
+        &config,
+        text.replace("network = \"testnet\"", "network = \"devnet\""),
+    )
+    .unwrap();
+
+    let stderr = root.path().join("stderr.txt");
+    let mut node = Command::new(env!("CARGO_BIN_EXE_ergo-node"))
+        .arg("--config")
+        .arg(&config)
+        .args(["--peers", "127.0.0.1:1"])
+        .current_dir(root.path())
+        .env_remove("RUST_LOG")
+        .env_remove("NO_COLOR")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(fs::File::create(&stderr).unwrap())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let text = loop {
+        let text = fs::read_to_string(&stderr).unwrap();
+        if text.contains("cannot listen on [api] bind") || std::time::Instant::now() > deadline {
+            break text;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let exited = node.try_wait().unwrap();
+    let _ = node.kill();
+    node.wait().unwrap();
+
+    let line = text
+        .lines()
+        .find(|line| line.contains("cannot listen on [api] bind"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(line.contains("ERROR"), "{line}");
+    assert!(line.contains(&taken.to_string()), "{line}");
+    assert!(exited.is_none(), "{exited:?}: {text}");
+    assert!(!text.contains('\u{1b}'), "color codes in {text:?}");
+    let logs = fs::read_dir(data.join("logs")).unwrap().count();
+    assert_eq!(logs, 1);
+}
+
 #[test]
 fn disallowed_fast_presets_and_missing_consent_are_refused() {
     for preset in ["mining-full", "explorer", "archival"] {

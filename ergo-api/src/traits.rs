@@ -631,6 +631,11 @@ pub trait NodeAdmin: Send + Sync {
         None
     }
 
+    /// Budget of the Scala-compatible routes, apart from the `/api/v1` one.
+    fn compat_api_governor(&self) -> Option<Arc<crate::v1::Governor>> {
+        None
+    }
+
     fn peer_control(
         &self,
         _command: crate::operator_control::PeerControl,

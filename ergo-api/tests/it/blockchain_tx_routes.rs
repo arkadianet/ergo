@@ -746,13 +746,24 @@ impl MempoolView for StubMempool {
     }
 }
 
-fn build_app_with_mempool(indexer: IndexerHandle, mempool: Arc<dyn MempoolView>) -> axum::Router {
+fn build_app_with_mempool(
+    indexer: impl IndexerQuery + 'static,
+    mempool: Arc<dyn MempoolView>,
+) -> axum::Router {
+    build_app_with_mempool_and_chain(indexer, mempool, empty_chain())
+}
+
+fn build_app_with_mempool_and_chain(
+    indexer: impl IndexerQuery + 'static,
+    mempool: Arc<dyn MempoolView>,
+    chain: Arc<dyn NodeChainQuery>,
+) -> axum::Router {
     // `router()` hardcodes a NoopMempoolView; the unconfirmed overlay needs a
     // real view, so build the `ServerCtx` directly and route through
     // `router_with_mempool`.
     let ctx = ServerCtx {
         read: Arc::new(StubReadState { full_height: 1234 }),
-        compat: Some(empty_chain()),
+        compat: Some(chain),
         submit: None,
         wallet_chain: None,
         indexer: Some(Arc::new(indexer)),
@@ -871,6 +882,64 @@ async fn tx_detail_200_unconfirmed_resolves_pool_overlay_and_nulls_unknown() {
     assert!(ins[1]["address"].is_null(), "input B address: {body}");
     assert!(ins[1]["value"].is_null(), "input B value: {body}");
     assert!(ins[1]["tokens"].is_null(), "input B tokens: {body}");
+}
+
+#[tokio::test]
+async fn tx_detail_without_an_open_index_answers_from_the_pool_and_keeps_health() {
+    let tx = Transaction {
+        inputs: vec![unconfirmed_input(0xA1)],
+        data_inputs: vec![],
+        output_candidates: vec![unconfirmed_candidate(5_000_000, vec![])],
+    };
+    let mut w = VlqWriter::new();
+    write_transaction(&mut w, &tx).unwrap();
+    let tx_id = TxId::from_bytes([0x55; 32]);
+    let mempool: Arc<dyn MempoolView> = Arc::new(StubMempool {
+        tx_id,
+        bytes: Arc::from(w.result()),
+        pool_outputs: Arc::new(HashMap::new()),
+    });
+    let indexer = IndexerHandle::syncing(700_000);
+    indexer.set_status(IndexerStatus::Migrating);
+    let app = build_app_with_mempool(indexer, mempool);
+
+    let pooled = hex::encode(tx_id.as_bytes());
+    let path = format!("/api/v1/transactions/{pooled}/detail");
+    let (status, body) = json_get(app.clone(), &path).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["outputs"][0]["value"], 5_000_000);
+    assert!(body["inputs"][0]["value"].is_null());
+
+    // An id the pool does not hold may still be in the index: not a 404.
+    let path = format!("/api/v1/transactions/{HEX_64_AA}/detail");
+    let (status, body) = json_get(app.clone(), &path).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["reason"], "indexer-migrating");
+
+    // Neither read counts as an index fault.
+    let (status, body) = json_get(app, "/api/v1/indexer/status").await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["status"], "migrating");
+}
+
+#[tokio::test]
+async fn tx_detail_looks_again_when_the_index_opens_during_the_lookup() {
+    use crate::v1_chain_tx_routes::{confirmed_tx_fixture, StubIndexer};
+
+    let tx = confirmed_tx_fixture();
+    let path = format!(
+        "/api/v1/transactions/{}/detail",
+        hex::encode(tx.id.as_bytes())
+    );
+    let chain = stub_chain_at_height(tx.height as u32, HEX_64_AA, 0);
+    let indexer = StubIndexer {
+        tx,
+        opening: true.into(),
+    };
+    let mempool = Arc::new(ergo_api::traits::NoopMempoolView::new());
+    let app = build_app_with_mempool_and_chain(indexer, mempool, chain);
+    let (status, body) = json_get(app, &path).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }
 
 #[tokio::test]

@@ -22,14 +22,14 @@ use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use ergo_indexer_types::types::IndexedErgoBox;
-use ergo_indexer_types::{IndexedTokenDto, SortDir, TokenId};
+use ergo_indexer_types::{IndexedTokenDto, TokenId};
 use serde::Serialize;
 
 use crate::traits::MempoolView;
 
 use super::{
-    build_indexed_box_response, internal_error, not_found, parse_modifier_id, parse_sort_direction,
-    resolve_page, BlockchainState, ItemsTotalResponse, PagedQuery, UnspentByAddressQuery,
+    build_indexed_box_response, internal_error, not_found, page_response, parse_modifier_id,
+    render_unspent, resolve_page, BlockchainState, PagedQuery, UnspentByAddressQuery, UnspentPage,
 };
 
 /// JSON wire shape for `GET /blockchain/token/byId/{tokenId}` and the
@@ -144,16 +144,11 @@ pub async fn boxes_by_token_id_handler(
         Err(error) => {
             return crate::blockchain::internal_error(&format!("indexer read failed: {error}"))
         }
-    } as i64;
-    let items = match boxes
-        .iter()
-        .map(|b| build_indexed_box_response(state.network, b))
-        .collect::<Result<Vec<_>, _>>()
-    {
-        Ok(v) => v,
-        Err(detail) => return internal_error(&detail),
     };
-    Json(ItemsTotalResponse { items, total }).into_response()
+    let items = boxes
+        .iter()
+        .map(|b| build_indexed_box_response(state.network, b));
+    page_response(&state, items, Some(total))
 }
 
 /// `GET /blockchain/box/unspent/byTokenId/{tokenId}`. Paged, supports
@@ -185,51 +180,20 @@ fn render_unspent_by_token_id(
     token_id: &TokenId,
     q: UnspentByAddressQuery,
 ) -> Response {
-    let page = match resolve_page(
-        PagedQuery {
-            offset: q.offset,
-            limit: q.limit,
+    let page = match UnspentPage::parse(q) {
+        Ok(page) => page,
+        Err(resp) => return *resp,
+    };
+    render_unspent(
+        state,
+        page,
+        |page, dir, rows| {
+            state
+                .indexer
+                .token_unspent_paged_with_budget(token_id, page, dir, rows)
         },
-        "boxes",
-    ) {
-        Ok(p) => p,
-        Err(resp) => return *resp,
-    };
-    let dir = match parse_sort_direction(q.sort_direction.as_deref()) {
-        Ok(d) => d,
-        Err(resp) => return *resp,
-    };
-    let include_unconfirmed = q.include_unconfirmed.unwrap_or(false);
-    let exclude_mempool_spent = q.exclude_mempool_spent.unwrap_or(false);
-    let mut confirmed = match state.indexer.token_unspent_paged(token_id, page, dir) {
-        Ok(value) => value,
-        Err(error) => {
-            return crate::blockchain::internal_error(&format!("indexer read failed: {error}"))
-        }
-    };
-    if exclude_mempool_spent {
-        confirmed.retain(|b| match b.box_data.box_id() {
-            Ok(id) => !state.mempool.is_spent_by_pool(&id),
-            Err(_) => true,
-        });
-    }
-    let unconfirmed = if include_unconfirmed {
-        pool_unspent_for_token(state.mempool.as_ref(), token_id, exclude_mempool_spent)
-    } else {
-        Vec::new()
-    };
-    let merged: Vec<IndexedErgoBox> = match dir {
-        SortDir::Desc => unconfirmed.into_iter().chain(confirmed).collect(),
-        SortDir::Asc => confirmed.into_iter().chain(unconfirmed).collect(),
-    };
-    match merged
-        .iter()
-        .map(|b| build_indexed_box_response(state.network, b))
-        .collect::<Result<Vec<_>, _>>()
-    {
-        Ok(items) => Json(items).into_response(),
-        Err(detail) => internal_error(&detail),
-    }
+        |exclude_spent| pool_unspent_for_token(state.mempool.as_ref(), token_id, exclude_spent),
+    )
 }
 
 /// Build the unconfirmed pool-output extension for `unspent/byTokenId`.

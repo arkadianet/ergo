@@ -17,9 +17,9 @@ enabled = true
 
 [mining]
 enabled = true
-# Optional operator reward key for solo fallback. When omitted, the node
-# resolves the initialized wallet's first EIP-3 address key.
-# miner_public_key_hex = "<66 hex characters>"
+# Operator reward key for solo fallback: a P2PK address from any wallet, or
+# miner_public_key_hex = "<66 hex characters>" instead.
+miner_reward_address = "9f..."
 
 [api.security]
 api_key_hash = "<Blake2b-256 hash of your API secret>"

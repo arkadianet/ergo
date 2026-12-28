@@ -318,9 +318,9 @@ enabled = false                 # external-miner candidate API (GET /mining/cand
                                 # (Modes 1–4); rejected at config-load on "digest"
                                 # (Modes 5–6), which keep no UTXO box store. Serves
                                 # candidates only once synced to tip.
-# miner_public_key_hex = "02…"  # 33-byte compressed hex reward key; omit ⇒ use the
-                                # wallet's first EIP-3 key (read from the persisted tracked-
-                                # pubkey store — a LOCKED but initialized wallet still mines)
+# miner_reward_address = "9…"   # P2PK reward address from any wallet, or
+# miner_public_key_hex = "02…"  # the 33-byte compressed hex reward key. One is required,
+                                # unless an earlier release left a wallet in data_dir
 # claim_storage_rent = true     # auto-collect storage rent into the candidate; requires
                                 # [indexer] enabled (Mode 1) and a chain past one storage
                                 # period (mainnet only — testnet is too young)

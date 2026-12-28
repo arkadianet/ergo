@@ -124,13 +124,13 @@ paths:
       operationId: health_handler
       responses:
         '200':
-          description: Node is healthy (synced and connected)
+          description: 'Node is running: connected, and at the tip or still syncing toward it'
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiHealth'
         '503':
-          description: Node is stalled, disconnected, or rejecting blocks
+          description: Node is stalled, disconnected, rejecting blocks, or wedged
           content:
             application/json:
               schema:

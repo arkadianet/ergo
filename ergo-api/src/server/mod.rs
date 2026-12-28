@@ -20,7 +20,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use tracing::{error, info};
+use tracing::info;
 
 use axum::{
     extract::{MatchedPath, Request, State},
@@ -59,13 +59,16 @@ use ergo_indexer_types::IndexerQuery;
 use ergo_ser::address::NetworkPrefix;
 
 mod assets;
+mod compat_limits;
 mod handlers;
+mod http;
 mod openapi;
 mod route_registry;
 mod rust_api;
 mod scala_api;
 mod services;
 mod shared;
+pub use http::HttpLimits;
 pub use services::ApiServices;
 
 pub use openapi::{
@@ -353,20 +356,16 @@ pub fn serve_on_with_mempool_and_security_and_hosts_and_wallet_moved(
     }
     tokio::spawn(async move {
         let workers = services.start(worker_read);
-        // `into_make_service_with_connect_info` installs `ConnectInfo<SocketAddr>`
-        // so the v1 governor / auth tier can read the real peer IP for per-IP
-        // rate-bucketing and the loopback exemption (v1 `client_ip`). Absent it,
-        // the governor buckets every caller under one shared "unknown" key.
-        let make_service = app.into_make_service_with_connect_info::<SocketAddr>();
-        let server = axum::serve(listener, make_service).with_graceful_shutdown(async move {
+        // Each request carries `ConnectInfo<SocketAddr>`, so the governors and
+        // the auth tier see the real peer address for per-IP limits and the
+        // loopback exemption (v1 `client_ip`).
+        http::serve(listener, app, services.http_limits(), async move {
             // RecvError → caller dropped the sender, also a shutdown
             // signal. Either way, we exit the accept loop and let
             // in-flight handlers complete.
             let _ = shutdown_rx.await;
-        });
-        if let Err(e) = server.await {
-            error!(error = %e, "api server exited with error");
-        }
+        })
+        .await;
         services.shutdown_blocking().await;
         if let Some(workers) = workers {
             workers.shutdown().await;
@@ -733,6 +732,9 @@ fn router_with_mempool_and_security_and_inventory_and_wallet_moved(
     // the Scala-compat mounts further down; the group mounts unconditionally
     // and gates inside each handler on the honest `*_unavailable` reason.
     let operator_governor = admin.as_ref().and_then(|control| control.api_governor());
+    let compat_governor = admin
+        .as_ref()
+        .and_then(|control| control.compat_api_governor());
     let v1_op_read = read.clone();
     let v1_op_chain = compat.clone();
     let v1_op_admin = admin.clone();
@@ -853,6 +855,20 @@ fn router_with_mempool_and_security_and_inventory_and_wallet_moved(
         rust_api::admin_router(admin.clone(), security.clone()),
     );
 
+    let compat_limits = compat_limits::CompatLimits {
+        governor: compat_governor.unwrap_or_else(|| {
+            crate::v1::Governor::new(
+                crate::operator_control::ApiLimits::default().compat_governor_config(false),
+            )
+            .expect("the default compat budget is valid")
+        }),
+        reads: services.compat_reads.clone(),
+        security: security.clone(),
+        header_tip: {
+            let read = read.clone();
+            Arc::new(move || read.tip().best_header.height)
+        },
+    };
     let operator = if let Some(indexer) = indexer.clone() {
         let state = BlockchainState {
             read: read.clone(),
@@ -861,16 +877,17 @@ fn router_with_mempool_and_security_and_inventory_and_wallet_moved(
             chain: compat.clone(),
             mempool: mempool.clone(),
             chain_params: chain_params.clone(),
+            resource_limits: resource_limits.clone(),
         };
         let operator = route_registry::merge_family_router(
             operator,
             &mut inventory,
-            scala_api::indexer_router(state.clone()),
+            compat_limits.apply(scala_api::indexer_router(state.clone())),
         );
         route_registry::merge_family_router(
             operator,
             &mut inventory,
-            rust_api::indexer_router(state),
+            compat_limits.apply(rust_api::indexer_router(state)),
         )
     } else {
         operator
@@ -886,16 +903,20 @@ fn router_with_mempool_and_security_and_inventory_and_wallet_moved(
             emission_scripts,
             security.clone(),
             services.compute.clone(),
+            &compat_limits,
         ),
     );
 
     let assembled = match compat {
         Some(chain) => {
-            let scala = scala_api::compat_read_router(chain, utxo_reads_supported);
+            let scala =
+                compat_limits.apply(scala_api::compat_read_router(chain, utxo_reads_supported));
             let scala = match submit {
-                Some(submit) => {
-                    scala.merge(scala_api::compat_write_router(submit, security.clone()))
-                }
+                Some(submit) => scala.merge(scala_api::compat_write_router(
+                    submit,
+                    security.clone(),
+                    &compat_limits,
+                )),
                 None => scala,
             };
             route_registry::merge_family_router(operator, &mut inventory, scala)
@@ -1050,6 +1071,7 @@ fn router_with_mempool_and_security_and_inventory_and_wallet_moved(
             },
         ))
         .layer(from_fn(spa_security_headers))
+        .layer(from_fn(answer_panic))
         .layer(
             TraceLayer::new_for_http()
                 .make_span_with(make_http_span)
@@ -1069,6 +1091,42 @@ fn router_with_mempool_and_security_and_inventory_and_wallet_moved(
                 ),
         );
     (router, inventory)
+}
+
+/// Answer `500` when a handler panics, where the client would otherwise see its
+/// connection closed. The panic message goes to the log only.
+async fn answer_panic(req: Request, next: Next) -> Response {
+    use futures_util::FutureExt;
+    let v1 = req.uri().path().starts_with("/api/v1/");
+    let answered = std::panic::AssertUnwindSafe(next.run(req))
+        .catch_unwind()
+        .await;
+    let panic = match answered {
+        Ok(response) => return response,
+        Err(panic) => panic,
+    };
+    let message = panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or("no message");
+    tracing::error!(message, "API handler panicked");
+    if v1 {
+        return crate::v1::v1_error(
+            crate::v1::Reason::InternalError,
+            "the request could not be completed",
+            "an internal error occurred",
+        );
+    }
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({
+            "error": 500,
+            "reason": "internal-error",
+            "detail": "an internal error occurred"
+        })),
+    )
+        .into_response()
 }
 
 /// A path no route serves. The JSON body lets a caller tell an endpoint this

@@ -302,7 +302,12 @@ pub(super) async fn bind(
     let (actual, listener) = match ergo_api::bind(bind_addr).await {
         Ok(pair) => pair,
         Err(e) => {
-            tracing::warn!(addr = %bind_addr, error = %e, "api bind failed; node continuing without API");
+            tracing::error!(
+                addr = %bind_addr,
+                error = %e,
+                "cannot listen on [api] bind; the node runs without its API, metrics and \
+                 dashboard until it is restarted with a free address",
+            );
             drop(api_shutdown_rx);
             return Ok(ApiBind {
                 api_addr: None,
@@ -331,12 +336,15 @@ pub(super) async fn bind(
         rest_api_url: Some(format!("http://{actual}")),
         min_relay_fee_nano_erg: config.mempool_config.min_relay_fee_nano_erg,
     };
-    let scala_compat_bridge_arc = Arc::new(ScalaCompatBridge::new(
-        snapshot_publisher.handle(),
-        scala_static,
-        store.reader_handle(),
-        config.chain_spec.difficulty.clone(),
-    ));
+    let scala_compat_bridge_arc = Arc::new(
+        ScalaCompatBridge::new(
+            snapshot_publisher.handle(),
+            scala_static,
+            store.reader_handle(),
+            config.chain_spec.difficulty.clone(),
+        )
+        .with_indexer(indexer_handle.clone()),
+    );
     let scala_compat: Arc<dyn ergo_api::NodeChainQuery> = scala_compat_bridge_arc.clone();
     // Submission HTTP routes are always mounted, matching
     // Scala's TransactionsApiRoute / BlocksApiRoute which
@@ -386,6 +394,10 @@ pub(super) async fn bind(
     // `tx_accepted`/`tx_dropped` on the `mempool` channel
     // directly from the admission hot path, bypassing the
     // coarse ring (which only carries block/reorg/peer events).
+    api_services.set_http_limits(config.api_http.clone())?;
+    api_services
+        .set_resource_limits(config.api_resource_limits.clone())
+        .map_err(|e| e.to_string())?;
     if api_services.realtime.bus.is_enabled() {
         mempool.set_observer(Some(Arc::new(
             crate::realtime_mempool_bridge::RealtimeMempoolObserver::new(

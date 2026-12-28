@@ -19,6 +19,15 @@ use super::{
     StateType, MAX_DOWNLOAD_WINDOW,
 };
 
+/// Parse the file and name the keys it holds that no setting reads.
+pub(super) fn parse(contents: &str) -> Result<(TomlConfig, Vec<String>), toml::de::Error> {
+    let mut unknown = Vec::new();
+    let config = serde_ignored::deserialize(toml::Deserializer::parse(contents)?, |path| {
+        unknown.push(path.to_string());
+    })?;
+    Ok((config, unknown))
+}
+
 impl NodeConfig {
     /// Load config from TOML file + CLI overrides.
     /// CLI args take priority over TOML values.
@@ -38,16 +47,18 @@ impl NodeConfig {
             .config
             .clone()
             .unwrap_or_else(|| data_dir.join("ergo-node.toml"));
-        let toml_cfg = match std::fs::read_to_string(&config_path) {
-            Ok(contents) => toml::from_str::<TomlConfig>(&contents)
+        let (toml_cfg, unknown_keys) = match std::fs::read_to_string(&config_path) {
+            Ok(contents) => parse(&contents)
                 .map_err(|e| format!("failed to parse {}: {e}", config_path.display()))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && cli.config.is_none() => {
-                TomlConfig::default()
+                (TomlConfig::default(), Vec::new())
             }
             Err(e) => return Err(format!("failed to read {}: {e}", config_path.display())),
         };
 
-        Self::resolve(cli, toml_cfg)
+        let mut config = Self::resolve(cli, toml_cfg)?;
+        config.unknown_keys = unknown_keys;
+        Ok(config)
     }
 
     /// Validate and resolve TOML in memory using the same checks as file loading.
@@ -815,6 +826,27 @@ impl NodeConfig {
             );
         }
 
+        let def = ergo_api::resource_limits::ApiResourceLimits::default();
+        let api_resource_limits = ergo_api::resource_limits::ApiResourceLimits {
+            max_index_scan_rows: toml_cfg
+                .api
+                .max_index_scan_rows
+                .unwrap_or(def.max_index_scan_rows),
+            max_storage_rent_rows: toml_cfg
+                .api
+                .max_storage_rent_rows
+                .unwrap_or(def.max_storage_rent_rows),
+            max_index_response_bytes: toml_cfg
+                .api
+                .max_index_response_bytes
+                .unwrap_or(def.max_index_response_bytes),
+            ..def
+        };
+        api_resource_limits
+            .validate()
+            .map_err(|e| format!("[api] {e}"))?;
+        let api_http = toml_cfg.api.http.resolve()?;
+
         // [mempool] — TOML overrides defaults; CLI flags override TOML.
         let def = MempoolConfig::default();
         let tm = &toml_cfg.mempool;
@@ -1293,6 +1325,10 @@ impl NodeConfig {
             api_readiness,
             api_allowed_hosts,
             api_local_reverse_proxy,
+            api_proxy_compat_budget: toml_cfg.api.local_reverse_proxy_compat_budget,
+            unknown_keys: Vec::new(),
+            api_http,
+            api_resource_limits,
             api_script,
             api_block_batch,
             allow_direct_block_submit: toml_cfg.api.allow_direct_block_submit.unwrap_or(false),
