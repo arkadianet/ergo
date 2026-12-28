@@ -90,3 +90,15 @@ test('a failed lookup of the daemon address is not reported as a missing setting
     assert.doesNotMatch(text, /reports no address/);
   }
 });
+
+test('an incomplete setup command is explained from the start', async () => {
+  const { Element, loadPage } = await import('./page-harness.mjs');
+  const host = new Element();
+  const run = loadPage('moved-wallet.js', { URL, location: new URL('http://127.0.0.1:9099/'), host });
+  const note = host.querySelector('[data-network-note]');
+  note.hidden = true;
+  run('mount(host)');
+  assert.equal(note.hidden, false);
+  run("onFast({ info: { network: 'testnet' } })");
+  assert.equal(note.hidden, true);
+});

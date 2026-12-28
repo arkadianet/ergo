@@ -104,15 +104,14 @@ function paintCommands() {
     block.append(Object.assign(document.createElement('code'), { textContent: text, tabIndex: 0 }), copyBtn(text));
     slot.replaceChildren(block);
   }
+  root.querySelector('[data-network-note]').hidden = network === 'mainnet' || network === 'testnet';
 }
 
 export function onFast({ status, info }) {
   if (status) root.querySelector('[data-syncing]').hidden = status.sync_state === 'at_tip';
-  if (info?.network && info.network !== network) {
-    network = info.network;
-    paintCommands();
-  }
-  root.querySelector('[data-network-note]').hidden = network === 'mainnet' || network === 'testnet';
+  if (!info?.network || info.network === network) return;
+  network = info.network;
+  paintCommands();
 }
 
 export async function onShow() {
