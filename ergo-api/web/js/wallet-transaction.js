@@ -78,7 +78,7 @@ export function checkPlan(intent, plan) {
   return plan;
 }
 function result(res) {
-  if (!res?.ok) throw new Error(res?.data?.detail || res?.reason || 'The node could not complete the request.');
+  if (!res?.ok) throw new Error(refusalText(res, 'The node could not complete the request.'));
   return res.data;
 }
 export class TransactionSession {
@@ -133,3 +133,24 @@ export function walletRecoveryMessage(error) {
   return 'Wallet recovery required — balances and boxes are unavailable until discovery or a full rescan. ' +
     'On a pruned or snapshot node, unlock and derive your addresses, stop the node, then run wallet-scan-utxo with your data directory. Archive nodes can use POST /wallet/rescan.';
 }
+
+// The daemon's short refusal codes as sentences. A detail it sends says more
+// and is shown instead.
+const REASONS = {
+  node_unavailable: 'The node does not answer the wallet right now. It may be syncing or restarting. Retrying automatically.',
+  rescan_running: 'The wallet is still reading the chain. Balances are complete once it is done.',
+  rescan_unavailable: 'A rescan is not possible on this node.',
+  shutting_down: 'The wallet is shutting down.',
+  internal: 'The wallet hit an internal error. Its log has the cause.',
+  wallet_locked: 'The wallet is locked. Unlock it first.',
+  wallet_exists: 'There is a wallet here already.',
+  wrong_password: 'That is not the wallet password.',
+  invalid_mnemonic: 'That recovery phrase is not valid. Check the words and their order.',
+  change_address_untracked: 'That address does not belong to this wallet.',
+  derivation_path_exists: 'That address exists already.',
+  stale_chain_tip: 'The chain moved on in the meantime. Try again.',
+  rate_limited: 'Too many attempts. Wait a moment, then try again.',
+  insufficient_funds: 'The wallet does not hold enough for this.',
+};
+export const reasonText = (code) => REASONS[code] || code || '';
+export const refusalText = (res, fallback) => res?.data?.detail || reasonText(res?.reason) || fallback;

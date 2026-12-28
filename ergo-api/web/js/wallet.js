@@ -19,7 +19,7 @@ import { fetchTokenMeta, tokenName, getTokenMeta } from './token-meta.js';
 import { createWalletBuilder } from './wallet-builder.js';
 import { createPrivateMiningQueue } from './wallet-private.js';
 import { createWalletMaintenance, describeMaintenanceJob, pendingMaintenance, recipientLines } from './wallet-maintenance.js';
-import { decimal, walletRecoveryMessage } from './wallet-transaction.js';
+import { decimal, walletRecoveryMessage, reasonText, refusalText } from './wallet-transaction.js';
 
 let root = null;
 let authUnsub = null;
@@ -295,7 +295,7 @@ function renderStatusPanel(s) {
     el('p', { class: 'wb-note', text: s.isUnlocked ? 'Keys remain on your node. Every payment starts with an unsigned review.' : 'Unlock to view assets and prepare transactions.' }),
     kvRows([['Scanned through block', num(s.walletHeight)], ['Change address', truncMiddle(s.changeAddress || '', 12, 8) || '—']]),
   );
-  if (s.error) kv.append(el('div', { class: 'banner banner--warn', text: s.error }));
+  if (s.error) kv.append(el('div', { class: 'banner banner--warn', text: reasonText(s.error) }));
   kvWrap.replaceChildren(kv);
 
   if (s.isUnlocked) {
@@ -332,7 +332,7 @@ function renderUnlockForm() {
           input.value = '';
           refresh();
         } else {
-          err.textContent = res.reason || `unlock failed (${res.status})`;
+          err.textContent = refusalText(res, `unlock failed (${res.status})`);
           err.hidden = false;
         }
       },
@@ -348,9 +348,15 @@ async function lockWallet() {
   if (res.status === 403) return;
   if (!res.ok) {
     // Surface a failed lock instead of silently refreshing as if it worked.
-    q('[data-status-right]').replaceChildren(el('span', { class: 'banner banner--err', text: res.reason || `lock failed (${res.status})` }));
+    q('[data-status-right]').replaceChildren(el('span', { class: 'banner banner--err', text: refusalText(res, `lock failed (${res.status})`) }));
     return;
   }
+  // Show it at once: a refresh already on its way would still draw the unlocked
+  // wallet, and the next one is seconds away.
+  generation++;
+  walletStatus = { ...walletStatus, isUnlocked: false };
+  renderStatusPanel(walletStatus);
+  lockedNotes();
   refresh();
 }
 
@@ -396,7 +402,7 @@ async function refreshBalances(epoch = generation) {
     walletBalance = null; myAssets = []; assetsRendered = false;
     q('[data-wallet-amount]').textContent = '—';
     q('[data-wallet-breakdown]').replaceChildren(el('span', { text: 'Balance unavailable' }));
-    body.replaceChildren(el('p', { class: 'banner banner--warn', text: res.data?.detail || res.reason || 'Balance unavailable. Retrying…' }));
+    body.replaceChildren(el('p', { class: 'banner banner--warn', text: refusalText(res, 'Balance unavailable. Retrying…') }));
     builder?.update(null, walletStatus);
     return;
   }
@@ -464,7 +470,7 @@ async function refreshActivity(epoch = generation) {
   const res = await api.wallet.transactions(page * PAGE_SIZE, PAGE_SIZE);
   if (epoch !== generation || page !== activityPage || !walletStatus?.isUnlocked) return;
   const body = q('[data-activity-body]');
-  if (!res.ok) { body.replaceChildren(el('p', { class: 'wb-note', text: res.data?.detail || res.reason || 'Activity unavailable.' })); return; }
+  if (!res.ok) { body.replaceChildren(el('p', { class: 'wb-note', text: refusalText(res, 'Activity unavailable.') })); return; }
   const items = res.data.items || [];
   const signature = JSON.stringify([page, res.data]);
   if (body.dataset.signature === signature && body.childElementCount) return;
@@ -489,7 +495,7 @@ async function retrieveMaturedRewards() {
   if (!preview.ok) {
     // Native endpoint: the actionable message is `detail` (e.g. "no matured
     // rewards", "fee below the minimum relay fee"); `reason` is the generic code.
-    window.alert(preview.data?.detail || preview.reason || `preview failed (${preview.status})`);
+    window.alert(refusalText(preview, `preview failed (${preview.status})`));
     return;
   }
   const p = preview.data;
@@ -523,7 +529,7 @@ async function retrieveMaturedRewards() {
     fee: p.fee,
   });
   if (!res.ok) {
-    window.alert(res.data?.detail || res.reason || `retrieve failed (${res.status})`);
+    window.alert(refusalText(res, `retrieve failed (${res.status})`));
     return;
   }
   const more = res.data.remaining > 0 ? ` (${res.data.remaining} more — run again)` : '';
@@ -535,7 +541,7 @@ async function refreshAddresses(epoch = generation) {
   const res = await api.wallet.addresses();
   if (epoch !== generation || res.status === 403) return;
   const body = q('[data-addresses-body]');
-  if (!res.ok) { body.replaceChildren(el('p', { class: 'wb-note', text: res.reason || 'Addresses unavailable.' })); return; }
+  if (!res.ok) { body.replaceChildren(el('p', { class: 'wb-note', text: refusalText(res, 'Addresses unavailable.') })); return; }
   const list = res.data || [];
   q('[data-addresses-right]').textContent = list.length + ' tracked';
   populateChangeSelect(list);
@@ -582,8 +588,8 @@ function showOnboard() {
 function buildOnboard() {
   const body = q('[data-onboard-body]');
   body.replaceChildren();
-  const tabInit = el('button', { class: 'tab', type: 'button', text: 'Initialize', 'aria-selected': 'true' });
-  const tabRestore = el('button', { class: 'tab', type: 'button', text: 'Restore', 'aria-selected': 'false' });
+  const tabInit = el('button', { class: 'tab', type: 'button', text: 'Initialize', role: 'tab', 'aria-selected': 'true' });
+  const tabRestore = el('button', { class: 'tab', type: 'button', text: 'Restore', role: 'tab', 'aria-selected': 'false' });
   const pane = el('div', { 'data-onboard-pane': true });
   const select = (which) => {
     tabInit.setAttribute('aria-selected', String(which === 'init'));
@@ -592,7 +598,7 @@ function buildOnboard() {
   };
   tabInit.addEventListener('click', () => select('init'));
   tabRestore.addEventListener('click', () => select('restore'));
-  body.append(el('div', { class: 'tabs', role: 'tablist' }, tabInit, tabRestore), pane);
+  body.append(el('div', { class: 'tabs', role: 'tablist', 'aria-label': 'New or existing wallet' }, tabInit, tabRestore), pane);
   select('init');
 }
 
@@ -635,7 +641,7 @@ function buildInitForm() {
         btn.disabled = false;
         pass.value = passConfirm.value = mnemonicPass.value = '';
         if (res.status === 403) return;
-        if (!res.ok) return fail(err, res.reason || `init failed (${res.status})`);
+        if (!res.ok) return fail(err, refusalText(res, `init failed (${res.status})`));
         showMnemonicGate(res.data.mnemonic, chosenPass);
       },
     },
@@ -678,7 +684,7 @@ function showMnemonicGate(mnemonic, chosenPass) {
     pass = null;
     if (res.status === 403) return;
     if (res.ok) refresh();
-    else onboardUnlockFailed(pane, err, `Wallet created but unlock failed: ${res.reason || ''}. Unlock it from the status view.`);
+    else onboardUnlockFailed(pane, err, `Wallet created but unlock failed: ${refusalText(res, 'no reason given').replace(/\.$/, '')}. Unlock it from the status view.`);
   });
   pane.append(
     el('div', { class: 'banner banner--warn', text: 'Write this recovery phrase down. It is shown once, never stored by this page, and is the only way to recover the wallet.' }),
@@ -722,7 +728,7 @@ function buildRestoreForm() {
         if (!res.ok) {
           submitInFlight = false;
           btn.disabled = false;
-          return fail(err, res.reason || `restore failed (${res.status})`);
+          return fail(err, refusalText(res, `restore failed (${res.status})`));
         }
         let pass2 = chosenPass;
         const u = await api.wallet.unlock(pass2);
@@ -731,7 +737,7 @@ function buildRestoreForm() {
         pass2 = null;
         if (u.status === 403) return;
         if (u.ok) refresh();
-        else onboardUnlockFailed(q('[data-onboard-pane]'), err, `Wallet restored but unlock failed: ${u.reason || ''}. Unlock it from the status view.`);
+        else onboardUnlockFailed(q('[data-onboard-pane]'), err, `Wallet restored but unlock failed: ${refusalText(u, 'no reason given').replace(/\.$/, '')}. Unlock it from the status view.`);
       },
     },
     field('Recovery phrase', mnemonic),
@@ -778,7 +784,7 @@ function buildKeysForm() {
   body.replaceChildren();
   const deriveBtn = el('button', { class: 'btn', type: 'button', text: 'Create receiving address', onclick: deriveNextKey });
   const deriveMsg = el('div', { 'data-derive-msg': true, class: 'banner', hidden: true });
-  const select = el('select', { 'data-change-select': true, class: 'select' });
+  const select = el('select', { 'data-change-select': true, class: 'select', 'aria-label': 'Change address' });
   const changeBtn = el('button', { class: 'btn', type: 'button', text: 'Set change address', onclick: updateChangeAddress });
   const changeMsg = el('div', { 'data-change-msg': true, class: 'banner', hidden: true });
   body.append(
@@ -802,7 +808,7 @@ async function deriveNextKey() {
     showKeyMsg('[data-derive-msg]', 'info', `Derived ${res.data.derivationPath} → ${res.data.address}`);
     refreshAddresses();
   } else {
-    showKeyMsg('[data-derive-msg]', 'err', res.reason || `derive failed (${res.status})`);
+    showKeyMsg('[data-derive-msg]', 'err', refusalText(res, `derive failed (${res.status})`));
   }
 }
 
@@ -819,7 +825,7 @@ async function updateChangeAddress() {
     showKeyMsg('[data-change-msg]', 'info', 'Change address updated.');
     refresh();
   } else {
-    showKeyMsg('[data-change-msg]', 'err', res.reason || `update failed (${res.status})`);
+    showKeyMsg('[data-change-msg]', 'err', refusalText(res, `update failed (${res.status})`));
   }
 }
 

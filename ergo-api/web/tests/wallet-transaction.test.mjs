@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { amount, decimal, makeIntent, checkPlan, TransactionSession } from '../js/wallet-transaction.js';
+import { amount, decimal, makeIntent, checkPlan, TransactionSession, refusalText } from '../js/wallet-transaction.js';
 
 const address = '9' + 'a'.repeat(50), id = 'ab'.repeat(32), txId = 'cd'.repeat(32);
 const balance = { nanoErg: { available: '10000000000' }, assets: [{ tokenId: id, amount: '9007199254740993' }] };
@@ -154,4 +154,11 @@ test('wallet recovery banner recognizes persisted legacy invalidation', async ()
   }
   assert.equal(walletRecoveryMessage(''), null);
   assert.equal(walletRecoveryMessage(undefined), null);
+});
+
+test('a refusal is shown as a sentence, and a detail from the daemon wins', () => {
+  assert.match(refusalText({ reason: 'node_unavailable', data: { reason: 'node_unavailable' } }, 'x'), /syncing or restarting/);
+  assert.equal(refusalText({ reason: 'bad_request', data: { detail: 'fee too low' } }, 'x'), 'fee too low');
+  assert.equal(refusalText({ reason: 'new_code', data: {} }, 'x'), 'new_code');
+  assert.equal(refusalText({ reason: null, data: null }, 'unlock failed (500)'), 'unlock failed (500)');
 });

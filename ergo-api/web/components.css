@@ -52,7 +52,7 @@
   filter: brightness(1.07);
 }
 .btn--danger {
-  background: color-mix(in srgb, var(--red) 10%, transparent);
+  background: color-mix(in srgb, var(--red) 6%, transparent);
   border-color: color-mix(in srgb, var(--red) 42%, var(--bd));
   color: var(--red);
 }
