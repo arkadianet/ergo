@@ -66,10 +66,11 @@ async function getJson(path) {
 
 // A node without the search index has no route for its status. That answer holds
 // until the node is restarted with one, so a polled read asks once a minute.
+// `fresh` is for a read the reader started: it is always sent.
 const ABSENT_MS = 60_000;
 const absent = new Map();
 async function getIndexStatus(path, fresh) {
-  if (mustWait(path) || (!fresh && (absent.get(path) ?? 0) > Date.now())) return null;
+  if (!fresh && (mustWait(path) || (absent.get(path) ?? 0) > Date.now())) return null;
   try {
     const status = await lookupJson(path);
     if (status) absent.delete(path);

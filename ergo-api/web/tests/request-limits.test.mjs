@@ -24,6 +24,17 @@ test('a polled read waits as long as a 429 says; a lookup does not', async () =>
   assert.equal(asked.length, 3);
 });
 
+test('an index status the reader asked for is sent in spite of the wait', async () => {
+  answer(429, { reason: 'rate-limited' }, { 'retry-after': '60' });
+  await api.indexedHeight(true);
+  // An operator key entered in the meantime is exempt from the limit.
+  const asked = answer(200, { status: 'caughtUp' });
+  assert.equal(await api.indexedHeight(), null);
+  assert.deepEqual(await api.indexedHeight(true), { status: 'caughtUp' });
+  assert.equal(asked.length, 1);
+  assert.deepEqual(await api.indexedHeight(), { status: 'caughtUp' }, 'the answer ends the wait');
+});
+
 test('an answer ends the wait, and an old refusal is not reported for ever', () => {
   const refused = { status: 429, headers: new Headers({ 'retry-after': '2' }) };
   const now = 1_000_000_000_000_000;

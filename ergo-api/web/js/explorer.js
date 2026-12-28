@@ -333,6 +333,7 @@ export function focusSearch() {
 }
 
 export async function searchQuery(query) {
+  if (!query.trim()) return;
   const routeAt = seq;
   const ticket = ++searchSeq;
   if (input) input.value = query;
@@ -1001,7 +1002,7 @@ export function mount(el2) {
   input = form.querySelector('input');
   form.onsubmit = (e) => {
     e.preventDefault();
-    runSearch(input.value);
+    searchQuery(input.value);
   };
   refreshIndexerStatus().then(() => {
     // First paint may have rendered the home view before the status arrived —

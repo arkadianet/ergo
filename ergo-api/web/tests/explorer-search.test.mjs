@@ -123,3 +123,20 @@ test('entity views keep invalid and index-gate explanations', async () => {
   await settle();
   assert.equal(banner(), 'Lookup unavailable — the node could not answer this request. Try again.');
 });
+
+test('a search from the page itself checks the index again', async () => {
+  // A polled read found no index; the node has been restarted with one since.
+  serve([['/api/v1/blocks/recent?n=32', [200, []]]]);
+  await explorer.onSlow();
+  serve([['/blockchain/indexedHeight', CAUGHT_UP], [`/blockchain/token/byId/${ID}`, [200, { id: ID }]]]);
+  const form = root.querySelector('[data-omni]');
+  form.querySelector('input').value = ID;
+  form.onsubmit({ preventDefault() {} });
+  await settle();
+  assert.equal(location.hash, `explorer/token/${ID}`);
+
+  form.querySelector('input').value = ' ';
+  form.onsubmit({ preventDefault() {} });
+  await settle();
+  assert.equal(status(), '', 'an empty search does nothing');
+});
