@@ -77,7 +77,9 @@ impl SyncExecutor {
         match store.get_header_meta(header_id) {
             Ok(Some(meta)) => match store.get_header_id_at_height(meta.height) {
                 Ok(Some(id)) if id == *header_id => {}
-                Ok(_) => self.full_candidate_height = Some(meta.height),
+                Ok(_) => {
+                    self.full_candidate_height = self.full_candidate_height.max(Some(meta.height));
+                }
                 Err(error) => {
                     super::report_sync_storage_failure(
                         store,

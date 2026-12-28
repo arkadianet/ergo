@@ -50,6 +50,12 @@ pub enum HeaderProcessError {
     AlreadyKnown { header_id: [u8; 32] },
     #[error("header is invalid: {}", hex::encode(header_id))]
     Invalid { header_id: [u8; 32] },
+    /// The header is valid, but the store already holds as many headers at
+    /// its height as [`finalize_header_within`] was told to keep, and it is
+    /// not a new best header. Neither a verdict on it nor on its sender: it is
+    /// taken once a block builds on it.
+    #[error("height {height} already has {stored} stored headers")]
+    HeightFull { height: u32, stored: usize },
     #[error("height mismatch: expected {expected}, got {got}")]
     HeightMismatch { expected: u32, got: u32 },
     /// The ancestor at `height` is not stored. `missing_id` is the first
@@ -459,6 +465,30 @@ pub fn finalize_header<S: HeaderSectionStore + ChainStateRead + ?Sized>(
     checkpoint: Option<HeaderCheckpoint>,
     genesis_id: Option<[u8; 32]>,
 ) -> Result<ProcessedHeader, HeaderProcessError> {
+    finalize_header_within(
+        store,
+        pre,
+        header_bytes,
+        config,
+        checkpoint,
+        genesis_id,
+        None,
+    )
+}
+
+/// [`finalize_header`] for a store that keeps at most `height_limit` headers
+/// per height, not counting one that becomes the best header. A valid header
+/// above the limit is not stored and answered with
+/// [`HeaderProcessError::HeightFull`].
+pub fn finalize_header_within<S: HeaderSectionStore + ChainStateRead + ?Sized>(
+    store: &mut S,
+    pre: PreValidatedHeader,
+    header_bytes: &[u8],
+    config: &DifficultyParams,
+    checkpoint: Option<HeaderCheckpoint>,
+    genesis_id: Option<[u8; 32]>,
+    height_limit: Option<usize>,
+) -> Result<ProcessedHeader, HeaderProcessError> {
     let header_id = *pre.pow_checked.header_id();
     if *blake2b256(header_bytes).as_bytes() != pre.received_digest {
         return Err(HeaderProcessError::PrevalidatedBytesMismatch);
@@ -501,7 +531,7 @@ pub fn finalize_header<S: HeaderSectionStore + ChainStateRead + ?Sized>(
 
     // Chain linkage + difficulty (needs parent from store). Consumes the
     // PoW proof to skip re-verification.
-    process_header_inner(store, pre.pow_checked, header_bytes, config)
+    process_header_inner(store, pre.pow_checked, header_bytes, config, height_limit)
 }
 
 /// Process a header using mainnet chain config. Convenience wrapper.
@@ -549,6 +579,7 @@ fn process_header_inner<S: HeaderSectionStore + ChainStateRead + ?Sized>(
     pow_checked: ergo_validation::header::PowCheckedHeader,
     header_bytes: &[u8],
     config: &DifficultyParams,
+    height_limit: Option<usize>,
 ) -> Result<ProcessedHeader, HeaderProcessError> {
     let header_id = *pow_checked.header_id();
     let header = pow_checked.header().clone();
@@ -681,6 +712,14 @@ fn process_header_inner<S: HeaderSectionStore + ChainStateRead + ?Sized>(
     // 9. Select by score, allowing an eligible escape from a session-blocked tie.
     let chain = store.chain_state_meta();
     let is_new_best = header_is_new_best(store, &cumulative_score, parent_id, &chain);
+
+    // A header that changes nothing now is kept only while there is room.
+    if let (false, Some(limit)) = (is_new_best, height_limit) {
+        let stored = store.headers_at_height(height)?;
+        if stored >= limit {
+            return Err(HeaderProcessError::HeightFull { height, stored });
+        }
+    }
 
     // 10. Persist header + meta + optional best-header in one redb transaction.
     let meta = HeaderMeta {
@@ -1012,6 +1051,9 @@ mod tests {
         }
         fn mark_session_invalid(&mut self, header_id: [u8; 32]) {
             ergo_state::store::StateStore::mark_session_invalid(&mut self.inner, header_id)
+        }
+        fn clear_session_invalid(&mut self, header_id: &[u8; 32]) {
+            ergo_state::store::StateStore::clear_session_invalid(&mut self.inner, header_id)
         }
         fn invalidate_validation_branch_with_reason(
             &mut self,

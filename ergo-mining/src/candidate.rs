@@ -34,10 +34,13 @@ use ergo_primitives::digest::{blake2b256, Digest32};
 use ergo_primitives::reader::VlqReader;
 use ergo_primitives::writer::VlqWriter;
 use ergo_ser::autolykos::AutolykosSolution;
-use ergo_ser::block_transactions::{write_block_transactions_with_version, BlockTransactions};
+use ergo_ser::block_transactions::{
+    block_form, write_block_transactions_with_version, BlockTransactions,
+};
 use ergo_ser::ergo_box::ErgoBox;
+use ergo_ser::extension::read_extension;
 use ergo_ser::header::{read_header, serialize_header_without_pow, Header};
-use ergo_ser::transaction::{write_transaction, Transaction};
+use ergo_ser::transaction::Transaction;
 use ergo_validation::active_params::active_params_to_extension_fields;
 use ergo_validation::popow::algos::{is_genesis, unpack_interlinks};
 use ergo_validation::voting::validation_settings::validation_settings_update_to_extension_fields;
@@ -482,8 +485,169 @@ pub fn generate_candidate_with_failures_cancellable<V: CandidateStateView>(
     mut failures: Option<&mut CandidateFailures>,
     should_cancel: &dyn Fn() -> bool,
 ) -> Result<Option<(Candidate, WorkMessage, PhaseTimings)>, MiningError> {
+    let mut left_out = LeftOut::default();
+    loop {
+        let built = build_candidate(
+            view,
+            network,
+            mode,
+            mempool,
+            prioritized,
+            miner_pk,
+            monetary,
+            reemission,
+            reemission_rules,
+            chain_config,
+            eligible_rent_boxes,
+            voting_targets,
+            voting_settings,
+            custom_extension_fields,
+            suspects_out,
+            private_transactions,
+            policy,
+            policy_revision,
+            operator_generation,
+            failures.as_deref_mut(),
+            &left_out,
+            should_cancel,
+        );
+        let (category, tx_id, named, reason) = match built {
+            Err(MiningError::AssembledBlockRefused {
+                category,
+                tx_id,
+                named,
+                reason,
+            }) => (category, tx_id, named, reason),
+            Ok(Some((mut candidate, work, timings))) => {
+                candidate.observation.excluded.extend(left_out.excluded);
+                return Ok(Some((candidate, work, timings)));
+            }
+            other => return other,
+        };
+        tracing::error!(
+            height = view.best_full_block_height() + 1,
+            category,
+            tx = tx_id.map(|id| hex::encode(id.as_bytes())),
+            %reason,
+            "mining: the assembled block does not pass block validation; \
+             building again without the part that failed",
+        );
+        let refused = || MiningError::AssembledBlockRefused {
+            category,
+            tx_id,
+            named,
+            reason: reason.clone(),
+        };
+        match category {
+            "requested" => {
+                return Err(MiningError::InvalidRequest(format!(
+                    "requested transaction {}: {reason}",
+                    tx_id
+                        .map(|id| hex::encode(id.as_bytes()))
+                        .unwrap_or_default()
+                )))
+            }
+            // Nothing optional is left: what remains cannot be mined.
+            _ if left_out.everything_optional && (left_out.emission || category != "emission") => {
+                return Err(refused())
+            }
+            "emission" => left_out.emission = true,
+            "rent" => left_out.rent = true,
+            "fees" => left_out.fee_collection = true,
+            "public" | "private" if left_out.transactions.len() < MAX_ASSEMBLED_BLOCK_DROPS => {
+                match tx_id {
+                    Some(id) if left_out.transactions.insert(id) => {
+                        left_out.excluded.push(ExcludedTransaction::new(
+                            id,
+                            "assembled_block_refused",
+                            policy.required_ids()?.contains(&id),
+                        ));
+                        // A transaction left out for a failure that names
+                        // none has nothing held against it: failures count
+                        // towards eviction from the pool.
+                        if named {
+                            suspects_out.push(id);
+                            if let Some(failures) = failures.as_deref_mut() {
+                                failures.record_failure(id);
+                            }
+                        }
+                    }
+                    // Leaving it out changed nothing.
+                    _ => left_out.everything_optional = true,
+                }
+            }
+            _ => left_out.everything_optional = true,
+        }
+    }
+}
+
+/// Pooled and private transactions left out one at a time, at most, before the
+/// candidate is built without any optional work. Each one costs a full build.
+const MAX_ASSEMBLED_BLOCK_DROPS: usize = 8;
+
+/// What the next build leaves out because an assembled block failed on it.
+#[derive(Default)]
+struct LeftOut {
+    transactions: HashSet<Digest32>,
+    excluded: Vec<ExcludedTransaction>,
+    emission: bool,
+    rent: bool,
+    fee_collection: bool,
+    /// Rent, pooled and private transactions and fee collection.
+    everything_optional: bool,
+}
+
+/// One build, ending with [`crate::assembled_block::check_assembled_block`].
+#[allow(clippy::too_many_arguments)]
+fn build_candidate<V: CandidateStateView>(
+    view: &V,
+    network: ergo_chain_spec::Network,
+    mode: BuildMode,
+    mempool: &MempoolReadSnapshot,
+    prioritized: &[Transaction],
+    miner_pk: &[u8; 33],
+    monetary: &MonetarySettings,
+    reemission: Option<&ReemissionSettings>,
+    reemission_rules: Option<&ReemissionRuleInputs>,
+    chain_config: &DifficultyParams,
+    eligible_rent_boxes: &[ErgoBox],
+    voting_targets: &BTreeMap<u8, i64>,
+    voting_settings: &VotingSettings,
+    custom_extension_fields: &[([u8; 2], Vec<u8>)],
+    suspects_out: &mut Vec<Digest32>,
+    private_transactions: &[Entry],
+    policy: &BlockPolicy,
+    policy_revision: u64,
+    operator_generation: u64,
+    mut failures: Option<&mut CandidateFailures>,
+    left_out: &LeftOut,
+    should_cancel: &dyn Fn() -> bool,
+) -> Result<Option<(Candidate, WorkMessage, PhaseTimings)>, MiningError> {
     check_build_cancelled(should_cancel)?;
     policy.validate()?;
+    let kept = (!left_out.transactions.is_empty() || left_out.everything_optional).then(|| {
+        let keep = |entry: &Entry| {
+            !left_out.everything_optional && !left_out.transactions.contains(&entry.tx_id)
+        };
+        (
+            mempool.filtered(keep),
+            private_transactions
+                .iter()
+                .filter(|entry| keep(entry))
+                .cloned()
+                .collect::<Vec<_>>(),
+        )
+    });
+    let (mempool, private_transactions) = kept
+        .as_ref()
+        .map_or((mempool, private_transactions), |(pool, private)| {
+            (pool, private.as_slice())
+        });
+    let eligible_rent_boxes = if left_out.rent || left_out.everything_optional {
+        &[]
+    } else {
+        eligible_rent_boxes
+    };
     let private_ids: HashSet<_> = private_transactions
         .iter()
         .map(|entry| entry.tx_id)
@@ -697,6 +861,7 @@ pub fn generate_candidate_with_failures_cancellable<V: CandidateStateView>(
     //    validation-settings chunks. Both are the exact inverse of the parser
     //    the validator runs, so the serialized extension re-parses to the same
     //    params/settings the validator recomputes.
+    let mut parent_extension = None;
     let extension_fields = if genesis {
         crate::extension_builder::validate_custom_extension_fields(custom_extension_fields)?;
         let fields = custom_extension_fields
@@ -709,6 +874,14 @@ pub fn generate_candidate_with_failures_cancellable<V: CandidateStateView>(
     } else {
         let parent_extension_bytes = read_parent_extension_bytes(view, &parent_header)?;
         let parent_interlinks = unpack_interlinks_from_extension(&parent_extension_bytes)?;
+        parent_extension = Some(
+            read_extension(&mut VlqReader::new(&parent_extension_bytes)).map_err(|e| {
+                MiningError::Decode {
+                    op: "parent_extension",
+                    reason: format!("{e:?}"),
+                }
+            })?,
+        );
         // A non-genesis parent must carry interlinks; an empty set means its stored
         // extension is malformed or missing them. Fail the build with a typed error
         // here rather than panicking the engine task downstream (`update_interlinks`
@@ -738,7 +911,8 @@ pub fn generate_candidate_with_failures_cancellable<V: CandidateStateView>(
     check_build_cancelled(should_cancel)?;
 
     // 8. Coinbase: emission tx (regimes in `build_emission_tx`). An emission
-    //    tx that cannot be built or does not pass validation is left out and
+    //    tx whose box does not resolve, or that cannot be built or does not
+    //    pass validation, is left out and
     //    the candidate is built without it: a block without a coinbase is
     //    valid, and requested, rent, mempool and fee transactions can still be
     //    mined. Nothing is built once the per-block reward is zero.
@@ -746,10 +920,21 @@ pub fn generate_candidate_with_failures_cancellable<V: CandidateStateView>(
     let emission_box = if genesis {
         Some(crate::genesis::emission_box(view)?)
     } else {
-        lookup_emission_box_from_parent(view, &parent_id, &parent_header, network, reemission)?
+        match lookup_emission_box_from_parent(view, &parent_id, &parent_header, network, reemission)
+        {
+            Ok(emission_box) => emission_box,
+            // The UTXO set does not resolve the tracked box, so no emission
+            // transaction can spend it.
+            Err(error @ MiningError::EmissionInvariant { .. }) => {
+                warn_emission_omitted(candidate_height, "lookup", &error);
+                None
+            }
+            Err(error) => return Err(error),
+        }
     };
     let built_emission = match emission_box.as_ref() {
         None => None,
+        Some(_) if left_out.emission => None,
         Some(emission_box) => match build_emission_tx(
             view,
             emission_box,
@@ -794,8 +979,9 @@ pub fn generate_candidate_with_failures_cancellable<V: CandidateStateView>(
 
     let validated_emission = match built_emission {
         Some((emission_tx, emission_inputs)) => {
-            let emission_bytes = serialize_tx(&emission_tx, "serialize_emission_tx")?;
-            let emission_size = emission_bytes.len() as u64;
+            // Validated in the form the block carries.
+            let form = block_form(&emission_tx, pre_header.version);
+            let emission_size = form.as_ref().map_or(0, |form| form.bytes.len() as u64);
             let mut emission_cost_acc = CostAccumulator::new(block_cap);
             let mut tx_ctx = TxValidationCtx {
                 ctx: &ctx,
@@ -806,15 +992,24 @@ pub fn generate_candidate_with_failures_cancellable<V: CandidateStateView>(
                     reemission: reemission_rules,
                 },
             };
-            match validate_transaction_parsed(
-                emission_tx.clone(),
-                &emission_bytes,
-                emission_inputs,
-                Vec::new(),
-                false,
-                &mut tx_ctx,
-            ) {
-                Ok(checked) => Some((emission_tx, checked, emission_size, emission_cost_acc)),
+            let checked = form.map_err(|e| e.to_string()).and_then(|form| {
+                validate_transaction_parsed(
+                    form.transaction,
+                    &form.bytes,
+                    emission_inputs,
+                    Vec::new(),
+                    false,
+                    &mut tx_ctx,
+                )
+                .map_err(|e| format!("{e:?}"))
+            });
+            match checked {
+                Ok(checked) => Some((
+                    checked.transaction().clone(),
+                    checked,
+                    emission_size,
+                    emission_cost_acc,
+                )),
                 Err(error) => {
                     warn_emission_omitted(candidate_height, "validate", &error);
                     None
@@ -839,7 +1034,8 @@ pub fn generate_candidate_with_failures_cancellable<V: CandidateStateView>(
     //        minimal template is the strict [emission] prefix of a full
     //        block — same shape, same consensus pipeline below.
     let mut prioritized_count = 0;
-    let emission_only = mode == BuildMode::Minimal && prioritized.is_empty();
+    let emission_only =
+        (mode == BuildMode::Minimal || left_out.everything_optional) && prioritized.is_empty();
     let (checked_rent, user_checked, checked_fee) = if emission_only {
         (None, Vec::new(), None)
     } else {
@@ -1064,7 +1260,7 @@ pub fn generate_candidate_with_failures_cancellable<V: CandidateStateView>(
         // without fee collection (the fee boxes stay unspent) rather than not
         // at all. The cap keeps a failure that no user tx causes from
         // trimming every optional tx, one full rebuild at a time.
-        let mut skip_fee_tx = false;
+        let mut skip_fee_tx = left_out.fee_collection;
         let mut fee_tx_trims = 0usize;
         let checked_fee = loop {
             check_build_cancelled(should_cancel)?;
@@ -1099,7 +1295,7 @@ pub fn generate_candidate_with_failures_cancellable<V: CandidateStateView>(
 
             let (checked_fee, fee_cost) = match &fee_tx_opt {
                 Some(fee_tx) => {
-                    let fee_bytes = serialize_tx(fee_tx, "serialize_fee_tx")?;
+                    let fee_form = block_form(fee_tx, pre_header.version);
                     let (fee_inputs, fee_data_inputs) =
                         fee_overlay.resolve_tx(fee_tx).ok_or_else(|| {
                             MiningError::IdComputation {
@@ -1111,7 +1307,7 @@ pub fn generate_candidate_with_failures_cancellable<V: CandidateStateView>(
                         })?;
                     let mut fee_cost_acc = CostAccumulator::new(block_cap);
                     check_build_cancelled(should_cancel)?;
-                    let validated = {
+                    let validated = fee_form.map_err(|e| e.to_string()).and_then(|form| {
                         let mut fee_ctx = TxValidationCtx {
                             ctx: &ctx,
                             params: &params,
@@ -1122,14 +1318,15 @@ pub fn generate_candidate_with_failures_cancellable<V: CandidateStateView>(
                             },
                         };
                         validate_transaction_parsed(
-                            fee_tx.clone(),
-                            &fee_bytes,
+                            form.transaction,
+                            &form.bytes,
                             fee_inputs,
                             fee_data_inputs,
                             false,
                             &mut fee_ctx,
                         )
-                    };
+                        .map_err(|e| e.to_string())
+                    });
                     match validated {
                         Ok(cf) => (Some(cf), fee_cost_acc.total_block_cost()),
                         // A fee tx the validator rejects must not cost the
@@ -1313,8 +1510,6 @@ pub fn generate_candidate_with_failures_cancellable<V: CandidateStateView>(
         None => block_transactions_section_size(&raw_txs, pre_header.version)? as u64,
     };
 
-    validate_block_transactions_roundtrip(&raw_txs, pre_header.version)?;
-
     // 10. Dry-run AVL+ to obtain new_state_root + raw_proof_bytes.
     check_build_cancelled(should_cancel)?;
     let phase_start = std::time::Instant::now();
@@ -1386,6 +1581,46 @@ pub fn generate_candidate_with_failures_cancellable<V: CandidateStateView>(
         unparsed_bytes: Vec::new(),
         solution: placeholder_solution,
     };
+
+    // 13b. Judge the block as a receiving node will, from its own bytes.
+    //      Publishing work for a block this node refuses would waste it.
+    //      The first block of a devnet has no parent to be judged against and
+    //      is applied by a path of its own.
+    if !genesis {
+        crate::assembled_block::check_assembled_block(
+            &header,
+            &raw_txs,
+            &extension_fields,
+            &crate::assembled_block::AssembledBlockContext {
+                parent: &parent_header,
+                parent_extension: parent_extension.as_ref(),
+                last_headers: &last_headers,
+                utxo: view,
+                params: &params,
+                max_block_size: active_params.max_block_size as u32,
+                voting_length: voting_settings.voting_length,
+                votes_unknown_rule_disabled: rule_215_disabled,
+                reemission: reemission_rules,
+            },
+        )
+        .map_err(|fault| {
+            // A failure that names no transaction is met by leaving out the
+            // lowest-priority optional one.
+            let index = fault.transaction.or_else(|| {
+                observation
+                    .transactions
+                    .iter()
+                    .rposition(|tx| matches!(tx.category, "public" | "private"))
+            });
+            MiningError::AssembledBlockRefused {
+                category: index.map_or("block", |i| observation.transactions[i].category),
+                tx_id: index.map(|i| Digest32::from_bytes(*checked[i].tx_id())),
+                named: fault.transaction.is_some(),
+                reason: fault.reason,
+            }
+        })?;
+    }
+    check_build_cancelled(should_cancel)?;
 
     // 14. Compute work message + target.
     let header_without_pow_bytes = serialize_header_without_pow(&header)?;
@@ -1532,15 +1767,6 @@ fn warn_rent_claim_omitted(height: u32, error: &MiningError) {
     }
 }
 
-fn serialize_tx(tx: &Transaction, op: &'static str) -> Result<Vec<u8>, MiningError> {
-    let mut w = VlqWriter::new();
-    write_transaction(&mut w, tx).map_err(|e| MiningError::IdComputation {
-        op,
-        reason: format!("{e:?}"),
-    })?;
-    Ok(w.result())
-}
-
 /// Serialized length of the `BlockTransactions` section (the rule-306
 /// input). Mirrors `ergo-validation::check_block_transactions_size`, which
 /// re-serializes via `write_block_transactions_with_version`. The header id
@@ -1562,38 +1788,6 @@ fn block_transactions_section_size(
         }
     })?;
     Ok(w.result().len())
-}
-
-pub(crate) fn validate_block_transactions_roundtrip(
-    txs: &[Transaction],
-    block_version: u8,
-) -> Result<(), MiningError> {
-    let section = BlockTransactions {
-        header_id: Digest32::from_bytes([0; 32]).into(),
-        transactions: txs.to_vec(),
-    };
-    let mut writer = VlqWriter::new();
-    write_block_transactions_with_version(&mut writer, &section, block_version).map_err(
-        |error| MiningError::IdComputation {
-            op: "block_transactions_roundtrip",
-            reason: format!("serialize: {error:?}"),
-        },
-    )?;
-    let bytes = writer.result();
-    let mut reader = VlqReader::new(&bytes);
-    ergo_ser::block_transactions::read_block_transactions(&mut reader).map_err(|error| {
-        MiningError::IdComputation {
-            op: "block_transactions_roundtrip",
-            reason: format!("parse: {error:?}"),
-        }
-    })?;
-    if !reader.is_empty() {
-        return Err(MiningError::IdComputation {
-            op: "block_transactions_roundtrip",
-            reason: "trailing bytes after block transactions".into(),
-        });
-    }
-    Ok(())
 }
 
 fn state_err(e: ergo_state::store::StateError) -> MiningError {
@@ -2304,11 +2498,30 @@ mod tests {
         /// Absent-parameter bits reported by the tip parameters.
         missing_core_parameters: u16,
         utxo: std::collections::HashMap<Digest32, ErgoBox>,
+        /// A box that resolves this many times and is gone afterwards, so
+        /// that the assembled block is judged against another UTXO set than
+        /// its parts were.
+        vanishing: std::cell::Cell<Option<(Digest32, usize)>>,
     }
 
     impl UtxoView for RentView {
         fn get_box(&self, id: &Digest32) -> Option<ErgoBox> {
-            self.utxo.get(id).cloned()
+            // The boxes the tests offer for rent are unspent boxes.
+            static RENT: std::sync::OnceLock<std::collections::HashMap<Digest32, ErgoBox>> =
+                std::sync::OnceLock::new();
+            if let Some((vanishing, left)) = self.vanishing.get().filter(|v| v.0 == *id) {
+                self.vanishing.set(Some((vanishing, left.checked_sub(1)?)));
+            }
+            self.utxo.get(id).cloned().or_else(|| {
+                RENT.get_or_init(|| {
+                    (0..600)
+                        .map(genesis_era_box)
+                        .map(|b| (b.box_id().unwrap(), b))
+                        .collect()
+                })
+                .get(id)
+                .cloned()
+            })
         }
     }
 
@@ -2383,7 +2596,7 @@ mod tests {
             constants: vec![],
             body: ergo_ser::opcode::Expr::Const {
                 tpe: ergo_ser::sigma_type::SigmaType::SSigmaProp,
-                val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true)),
+                val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true).into()),
             },
         };
         let mut transaction_id = [0x40; 32];
@@ -2448,6 +2661,7 @@ mod tests {
             stub: ExhaustedView { header },
             emission_id: None,
             missing_core_parameters: 0,
+            vanishing: Default::default(),
             utxo: std::collections::HashMap::from([(
                 spendable.box_id().unwrap(),
                 spendable.clone(),
@@ -2466,7 +2680,7 @@ mod tests {
             output_candidates: vec![spendable.candidate.clone()],
         };
         let id = ergo_ser::transaction::transaction_id(&required).unwrap();
-        let bytes = serialize_tx(&required, "test").unwrap();
+        let bytes = block_form(&required, 4).unwrap().bytes;
         let entry = |cost| {
             ergo_mempool::pool::Entry::new(
                 Digest32::from_bytes(*id.as_bytes()),
@@ -2564,7 +2778,7 @@ mod tests {
             constants: vec![],
             body: ergo_ser::opcode::Expr::Const {
                 tpe: ergo_ser::sigma_type::SigmaType::SSigmaProp,
-                val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(spendable)),
+                val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(spendable).into()),
             },
         };
         ErgoBox {
@@ -2603,6 +2817,7 @@ mod tests {
             stub: ExhaustedView { header },
             emission_id: Some(emission.box_id().unwrap()),
             missing_core_parameters: 0,
+            vanishing: Default::default(),
             utxo,
         };
         let pooled = Transaction {
@@ -2618,7 +2833,7 @@ mod tests {
             output_candidates: vec![spendable.candidate.clone()],
         };
         let id = ergo_ser::transaction::transaction_id(&pooled).unwrap();
-        let bytes = serialize_tx(&pooled, "test").unwrap();
+        let bytes = block_form(&pooled, 4).unwrap().bytes;
         let entry = ergo_mempool::pool::Entry::new(
             Digest32::from_bytes(*id.as_bytes()),
             bytes.clone().into(),
@@ -2825,6 +3040,79 @@ mod tests {
     }
 
     #[test]
+    fn a_part_the_assembled_block_fails_on_is_left_out_and_mining_goes_on() {
+        // Rent on a box the UTXO set does not hold.
+        let (view, mempool, pooled) = pooled_rent_case(0);
+        let candidate = generate_with_rent(
+            &view,
+            &mempool,
+            &[genesis_era_box(700)],
+            &BlockPolicy::default(),
+        );
+        assert_eq!(categories(&candidate), ["public"]);
+        assert_eq!(candidate.transactions, vec![pooled.clone()]);
+
+        // A pooled transaction whose input is there for selection only.
+        let input = pooled.inputs[0].box_id;
+        let id = Digest32::from_bytes(
+            *ergo_ser::transaction::transaction_id(&pooled)
+                .unwrap()
+                .as_bytes(),
+        );
+        for lookups in 1..=6 {
+            view.vanishing.set(Some((input, lookups)));
+            let rent_boxes: Vec<_> = (0..10).map(genesis_era_box).collect();
+            let candidate =
+                generate_with_rent(&view, &mempool, &rent_boxes, &BlockPolicy::default());
+            if categories(&candidate) == ["rent"]
+                && candidate
+                    .observation
+                    .excluded
+                    .iter()
+                    .any(|e| e.tx_id == id && e.reason == "assembled_block_refused")
+            {
+                return;
+            }
+        }
+        panic!("the final check never saw the box missing");
+    }
+
+    #[test]
+    fn a_failure_that_names_no_transaction_is_not_held_against_one() {
+        // Without the block size parameter no block passes validation,
+        // whatever it holds.
+        let (view, mempool, _) = pooled_rent_case(1 << 2);
+        let mut suspects = vec![];
+        let mut failures = CandidateFailures::default();
+        let built = generate_candidate_with_failures_cancellable(
+            &view,
+            ergo_chain_spec::Network::Mainnet,
+            BuildMode::Full,
+            &mempool,
+            &[],
+            &RENT_MINER_PK,
+            &MonetarySettings::mainnet(),
+            None,
+            None,
+            &DifficultyParams::mainnet(),
+            &[genesis_era_box(0)],
+            &BTreeMap::new(),
+            &VotingSettings::mainnet(),
+            &[],
+            &mut suspects,
+            &[],
+            &BlockPolicy::default(),
+            0,
+            0,
+            Some(&mut failures),
+            &|| false,
+        );
+        assert!(matches!(built, Ok(None)), "{built:?}");
+        assert!(suspects.is_empty(), "{suspects:?}");
+        assert!(failures.take_build_failures().is_empty());
+    }
+
+    #[test]
     fn candidate_without_storage_fee_factor_builds_without_rent() {
         let (view, mempool, pooled) = pooled_rent_case(1); // parameter 1 absent
         let rent_boxes: Vec<_> = (0..10).map(genesis_era_box).collect();
@@ -2868,6 +3156,7 @@ mod tests {
             stub: ExhaustedView { header },
             emission_id: None,
             missing_core_parameters: 0,
+            vanishing: Default::default(),
             utxo: std::collections::HashMap::from([
                 (spendable.box_id().unwrap(), spendable.clone()),
                 (private_box.box_id().unwrap(), private_box.clone()),
@@ -2902,7 +3191,7 @@ mod tests {
                 .unwrap()
                 .as_bytes(),
         );
-        let private_bytes = serialize_tx(&private_tx, "test").unwrap();
+        let private_bytes = block_form(&private_tx, 4).unwrap().bytes;
         let private_entry = ergo_mempool::pool::Entry::new(
             private_id,
             private_bytes.clone().into(),
@@ -3038,6 +3327,7 @@ mod tests {
             stub: ExhaustedView { header },
             emission_id: None,
             missing_core_parameters: 0,
+            vanishing: Default::default(),
             utxo: std::collections::HashMap::from([(
                 spendable.box_id().unwrap(),
                 spendable.clone(),
@@ -3153,13 +3443,10 @@ mod tests {
             )
             .unwrap()],
         };
-        assert!(validate_block_transactions_roundtrip(std::slice::from_ref(&tx), 3).is_ok());
+        assert!(block_form(&tx, 3).is_ok());
         assert!(matches!(
-            validate_block_transactions_roundtrip(&[tx], 4),
-            Err(MiningError::IdComputation {
-                op: "block_transactions_roundtrip",
-                ..
-            })
+            block_form(&tx, 4),
+            Err(ergo_ser::block_transactions::BlockFormError::ReadBack(_))
         ));
     }
 
@@ -3184,6 +3471,7 @@ mod tests {
             stub: ExhaustedView { header },
             emission_id: None,
             missing_core_parameters: 0,
+            vanishing: Default::default(),
             utxo: std::collections::HashMap::from([(
                 historical.box_id().unwrap(),
                 historical.clone(),

@@ -987,10 +987,14 @@ impl ViewRecordingProbe {
     }
 }
 impl Validator for ViewRecordingProbe {
-    fn peek_fee(&self, _: &[u8]) -> Result<PeekedTx, ValidationErr> {
+    fn peek_fee(&self, _: &[u8], _: u8) -> Result<PeekedTx, ValidationErr> {
         Err(ValidationErr::Deserialize)
     }
-    fn peek_structure(&self, _: &[u8]) -> Result<crate::admission::PeekedStructure, ValidationErr> {
+    fn peek_structure(
+        &self,
+        _: &[u8],
+        _: u8,
+    ) -> Result<crate::admission::PeekedStructure, ValidationErr> {
         Err(ValidationErr::Deserialize)
     }
     fn validate(
@@ -1092,10 +1096,14 @@ struct AlwaysErr {
     err: ValidationErr,
 }
 impl Validator for AlwaysErr {
-    fn peek_fee(&self, _: &[u8]) -> Result<PeekedTx, ValidationErr> {
+    fn peek_fee(&self, _: &[u8], _: u8) -> Result<PeekedTx, ValidationErr> {
         Err(ValidationErr::Deserialize)
     }
-    fn peek_structure(&self, _: &[u8]) -> Result<crate::admission::PeekedStructure, ValidationErr> {
+    fn peek_structure(
+        &self,
+        _: &[u8],
+        _: u8,
+    ) -> Result<crate::admission::PeekedStructure, ValidationErr> {
         Err(ValidationErr::Deserialize)
     }
     fn validate(
@@ -1570,11 +1578,21 @@ struct HeightGatedValidator {
     charge: u64,
 }
 impl Validator for HeightGatedValidator {
-    fn peek_fee(&self, _: &[u8]) -> Result<PeekedTx, ValidationErr> {
+    fn peek_fee(&self, _: &[u8], _: u8) -> Result<PeekedTx, ValidationErr> {
         Err(ValidationErr::Deserialize)
     }
-    fn peek_structure(&self, _: &[u8]) -> Result<crate::admission::PeekedStructure, ValidationErr> {
-        Err(ValidationErr::Deserialize)
+    fn peek_structure(
+        &self,
+        _: &[u8],
+        _: u8,
+    ) -> Result<crate::admission::PeekedStructure, ValidationErr> {
+        Ok(crate::admission::PeekedStructure {
+            tx_id: d(1),
+            fee: 1_000_000,
+            input_box_ids: vec![],
+            data_input_box_ids: vec![],
+            output_box_ids: vec![],
+        })
     }
     fn validate(
         &self,
@@ -1707,4 +1725,213 @@ fn private_ids_never_enter_public_admission_or_relay_on_reorg_replay() {
             |action| !matches!(action, MempoolAction::BroadcastInv { tx_id, .. } if *tx_id == d(1))
         ));
     mp.pool().check_invariants();
+}
+
+/// Seed `parent <- child <- grandchild ...` for ids `1..=len`: transaction `b`
+/// spends the output of `b - 1`, and the first one spends `d(200)`. The last
+/// transaction is the least recently announced.
+fn seed_chain(mp: &mut Mempool, len: u8, base: Instant) {
+    let output = |b: u8| if b == 0 { d(200) } else { d(b).to_output() };
+    for b in 1..=len {
+        let entry = Entry::new(
+            d(b),
+            Arc::from(tx_bytes(b).into_boxed_slice()),
+            vec![output(b - 1)],
+            vec![output(b)],
+            if b == 1 { vec![] } else { vec![d(b - 1)] },
+            1_000_000,
+            100,
+            20,
+            50_000,
+            TxSource::Api,
+        );
+        mp.pool_mut().insert(entry).unwrap();
+        let age = Duration::from_millis(u64::from(b));
+        mp.pool_mut().touch_announced(&d(b), base - age);
+        set_checked(mp, b, base - age);
+    }
+}
+
+/// The box id a chained test transaction creates.
+trait ToOutput {
+    fn to_output(self) -> Digest32;
+}
+impl ToOutput for Digest32 {
+    fn to_output(self) -> Digest32 {
+        let mut bytes = *self.as_bytes();
+        bytes[31] = 0xEE;
+        Digest32::from_bytes(bytes)
+    }
+}
+
+fn rebroadcast_one() -> MempoolConfig {
+    MempoolConfig {
+        rebroadcast_count: 1,
+        ..MempoolConfig::default()
+    }
+}
+
+#[test]
+fn rebroadcast_sends_the_pooled_parents_first() {
+    let mut mp = mempool_with(rebroadcast_one());
+    let base = Instant::now();
+    seed_chain(&mut mp, 4, base);
+    let utxo = FakeUtxo::empty();
+    let tip = TestTip::new();
+    let v = validator((1..=4u8).map(|b| ok_plan(b, 10_000)).collect());
+
+    let actions = mp.recheck_and_evict(base, &tip.view(&utxo), &v);
+    assert_eq!(broadcast_ids(&actions), vec![d(1), d(2), d(3), d(4)]);
+}
+
+#[test]
+fn rebroadcast_counts_a_data_input_as_a_parent() {
+    let mut mp = mempool_with(rebroadcast_one());
+    let base = Instant::now();
+    seed(&mut mp, 1, 0x11, 0x41, 100, vec![]);
+    seed(&mut mp, 2, 0x12, 0x42, 100, vec![]);
+    mp.pool_mut()
+        .touch_announced(&d(2), base - Duration::from_secs(1));
+    let utxo = FakeUtxo::empty();
+    let tip = TestTip::new();
+    let v = validator(vec![ok_plan(1, 10_000), ok_plan(2, 10_000)])
+        .data_inputs(tx_bytes(2), vec![d(0x41)]);
+
+    let actions = mp.recheck_and_evict(base, &tip.view(&utxo), &v);
+    assert_eq!(broadcast_ids(&actions), vec![d(1), d(2)]);
+}
+
+#[test]
+fn rebroadcast_leaves_out_a_transaction_whose_parent_is_not_in_place() {
+    // A demoted transaction is still queued, so the parent stays pooled
+    // although its input is not known now.
+    let mut mp = mempool_with(rebroadcast_one());
+    mp.revalidation.push(DemotedTx {
+        tx_id: d(99),
+        bytes: Arc::from(tx_bytes(99).into_boxed_slice()),
+    });
+    let base = Instant::now();
+    seed_chain(&mut mp, 2, base);
+    let utxo = FakeUtxo::empty();
+    let tip = TestTip::new();
+    let mut parent = err_plan(1, 10_000);
+    parent.1.result = Err(ValidationErr::UnresolvedInput);
+    let v = validator(vec![parent, ok_plan(2, 10_000)]);
+
+    let actions = mp.recheck_and_evict(base, &tip.view(&utxo), &v);
+    assert!(mp.contains(&d(1)), "the parent waits for the queued one");
+    assert_eq!(broadcast_ids(&actions), vec![]);
+}
+
+#[test]
+fn rebroadcast_takes_along_a_parent_the_pass_had_no_budget_for() {
+    let cfg = MempoolConfig {
+        mempool_cleanup_cost_mult: 1,
+        ..rebroadcast_one()
+    };
+    let tip = TestTip::new().with_max_block_cost(10_000);
+    let v = validator(vec![ok_plan(1, 10_000), ok_plan(2, 10_000)]);
+    let base = Instant::now();
+
+    let mut mp = mempool_with(cfg.clone());
+    seed_chain(&mut mp, 2, base);
+    let utxo = FakeUtxo::empty().with_box(d(200), dummy_box(200));
+    let actions = mp.recheck_and_evict(base, &tip.view(&utxo), &v);
+    assert_eq!(v.validate_call_count(), 1, "only the child was rechecked");
+    assert_eq!(broadcast_ids(&actions), vec![d(1), d(2)]);
+
+    // Its own input is gone: neither is announced.
+    let mut mp = mempool_with(cfg);
+    seed_chain(&mut mp, 2, base);
+    let actions = mp.recheck_and_evict(base, &tip.view(&FakeUtxo::empty()), &v);
+    assert_eq!(broadcast_ids(&actions), vec![]);
+}
+
+#[test]
+fn rebroadcast_of_a_long_chain_stops_after_its_first_hundred() {
+    let mut mp = mempool_with(rebroadcast_one());
+    let base = Instant::now();
+    seed_chain(&mut mp, 120, base);
+    let utxo = FakeUtxo::empty();
+    let tip = TestTip::new();
+    let v = validator((1..=120u8).map(|b| ok_plan(b, 1_000)).collect());
+
+    let actions = mp.recheck_and_evict(base, &tip.view(&utxo), &v);
+    assert_eq!(
+        broadcast_ids(&actions),
+        (1..=100u8).map(d).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn rebroadcast_gives_every_pooled_transaction_its_turn() {
+    // A pass that rechecks the whole pool leaves all with the same check time.
+    let cfg = MempoolConfig {
+        rebroadcast_count: 2,
+        ..MempoolConfig::default()
+    };
+    let mut mp = mempool_with(cfg);
+    let base = Instant::now();
+    for b in 1..=5u8 {
+        seed(&mut mp, b, 0x10 + b, 0x40 + b, 100, vec![]);
+    }
+    let utxo = FakeUtxo::empty();
+    let tip = TestTip::new();
+    let v = validator((1..=5u8).map(|b| ok_plan(b, 10_000)).collect());
+
+    let rounds: Vec<Vec<TxId>> = (1..=3u64)
+        .map(|block| {
+            let now = base + Duration::from_secs(120 * block);
+            broadcast_ids(&mp.recheck_and_evict(now, &tip.view(&utxo), &v))
+        })
+        .collect();
+    assert_eq!(
+        rounds,
+        [vec![d(1), d(2)], vec![d(3), d(4)], vec![d(5), d(1)]]
+    );
+}
+
+#[test]
+fn rebroadcast_leaves_out_a_transaction_whose_data_input_is_gone() {
+    // The second transaction reads the output of the first one and is checked
+    // before it. The first one is removed in the same pass.
+    let mut mp = mempool_with(MempoolConfig::default());
+    let base = Instant::now();
+    seed(&mut mp, 1, 0x11, 0x41, 100, vec![]);
+    seed(&mut mp, 2, 0x12, 0x42, 100, vec![]);
+    seed(&mut mp, 3, 0x13, 0x43, 100, vec![]);
+    set_checked(&mut mp, 2, base - Duration::from_secs(1));
+    let utxo = FakeUtxo::empty().with_box(d(0x99), dummy_box(0x99));
+    let tip = TestTip::new();
+    let v = validator(vec![
+        err_plan(1, 10_000),
+        ok_plan(2, 10_000),
+        ok_plan(3, 10_000),
+    ])
+    .data_inputs(tx_bytes(2), vec![d(0x41)])
+    .data_inputs(tx_bytes(3), vec![d(0x99)]);
+
+    let actions = mp.recheck_and_evict(base, &tip.view(&utxo), &v);
+    assert!(!mp.contains(&d(1)) && mp.contains(&d(2)));
+    assert_eq!(broadcast_ids(&actions), vec![d(3)]);
+}
+
+#[test]
+fn rebroadcast_goes_on_after_a_transaction_that_could_not_be_announced() {
+    // The last transactions of the chain are out of reach of one round.
+    let mut mp = mempool_with(rebroadcast_one());
+    let base = Instant::now();
+    seed_chain(&mut mp, 102, base);
+    seed(&mut mp, 150, 0xF0, 0xF1, 100, vec![]);
+    mp.pool_mut().touch_announced(&d(150), base);
+    let utxo = FakeUtxo::empty();
+    let tip = TestTip::new();
+    let v = validator((1..=150u8).map(|b| ok_plan(b, 1_000)).collect());
+
+    let round = (1..=10u64).find(|block| {
+        let now = base + Duration::from_secs(120 * block);
+        let actions = mp.recheck_and_evict(now, &tip.view(&utxo), &v);
+        broadcast_ids(&actions).contains(&d(150))
+    });
+    assert_eq!(round, Some(3));
 }

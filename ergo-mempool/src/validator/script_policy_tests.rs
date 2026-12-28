@@ -1,7 +1,5 @@
-//! The pool declines a transaction whose script builds a proposition deeper
-//! than the reader bound, or verifies an AVL proof taller than a digest can
-//! describe, without penalising the sender. Block validation accepts the same
-//! transaction.
+//! The pool declines a transaction over the local script policy without
+//! penalising the sender.
 //!
 //! Transactions come from `runtime_sigma_depth_txs.json` and
 //! `avl_deep_proof_txs.json` in `test-vectors/ergo-validation` (see the tests
@@ -11,6 +9,9 @@ use super::*;
 use crate::admission::{AdmissionOutcome, RejectReason, TipContext};
 use crate::types::{MempoolAction, MempoolConfig, TipPointer, TxSource};
 use ergo_primitives::cost::{CostAccumulator, JitCost};
+use ergo_primitives::reader::VlqReader;
+use ergo_ser::transaction::read_transaction;
+use ergo_validation::validate_transaction_parsed;
 use ergo_validation::{ProtocolParams, TransactionContext, TxValidationCtx, TxValidationRules};
 use std::time::Instant;
 
@@ -91,7 +92,14 @@ fn params() -> ProtocolParams {
 }
 
 fn validate_in_pool(boxes: &Boxes, bytes: &[u8]) -> Result<Validated, ValidationErr> {
-    let ctx = ctx();
+    validate_at(ctx(), boxes, bytes)
+}
+
+fn validate_at(
+    ctx: TransactionContext,
+    boxes: &Boxes,
+    bytes: &[u8],
+) -> Result<Validated, ValidationErr> {
     let params = params();
     let mut cost = CostAccumulator::new(JitCost::from_block_cost(1_000_000).unwrap());
     ErgoValidator.validate(
@@ -156,7 +164,7 @@ fn assert_declined_without_peer_penalty(name: &str, (boxes, bytes): (Boxes, Vec<
         last_headers: &[],
         reemission: None,
     };
-    let id = ErgoValidator.peek_fee(&bytes).unwrap().tx_id;
+    let id = ErgoValidator.peek_fee(&bytes, 2).unwrap().tx_id;
     let peer = "127.0.0.1:1234".parse().unwrap();
     for _ in 0..2 {
         let (outcome, actions) = pool.process(
@@ -250,9 +258,8 @@ fn script_policy_declines_are_charged_the_decline_floor() {
 // no policy in force, accepts them.
 #[test]
 fn declined_transactions_are_valid_under_consensus_rules() {
-    for (boxes, bytes) in [fixture("built-and-chain-111"), avl_fixture(3_000)] {
-        validate_by_consensus(&boxes, &bytes);
-    }
+    let (boxes, bytes) = avl_fixture(3_000);
+    validate_by_consensus(&boxes, &bytes);
 }
 
 fn validate_by_consensus(boxes: &Boxes, bytes: &[u8]) {

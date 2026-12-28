@@ -2097,7 +2097,7 @@ struct DataInputProbe {
     data_input_id: Digest32,
 }
 impl Validator for DataInputProbe {
-    fn peek_fee(&self, tx_bytes: &[u8]) -> Result<PeekedTx, ValidationErr> {
+    fn peek_fee(&self, tx_bytes: &[u8], _: u8) -> Result<PeekedTx, ValidationErr> {
         if tx_bytes != self.bytes {
             return Err(ValidationErr::Deserialize);
         }
@@ -2110,6 +2110,7 @@ impl Validator for DataInputProbe {
     fn peek_structure(
         &self,
         tx_bytes: &[u8],
+        _: u8,
     ) -> Result<crate::admission::PeekedStructure, ValidationErr> {
         if tx_bytes != self.bytes {
             return Err(ValidationErr::Deserialize);
@@ -2348,7 +2349,7 @@ fn storage_rent_policy_shape_and_source_matrix() {
         let validator = ErgoValidator;
         assert_eq!(
             validator
-                .peek_fee(&bytes)
+                .peek_fee(&bytes, 2)
                 .unwrap()
                 .contains_storage_rent_claim,
             is_claim
@@ -2402,7 +2403,7 @@ fn storage_rent_policy_shape_and_source_matrix() {
                     assert_eq!(cx.budgets.global_consumed(), 0);
                     assert!(cx
                         .invalidated
-                        .contains(&validator.peek_fee(&bytes).unwrap().tx_id));
+                        .contains(&validator.peek_fee(&bytes, 2).unwrap().tx_id));
                 }
             }
         }
@@ -2508,7 +2509,7 @@ fn valid_rent_claim_policy_override_and_ordinary_spend() {
             );
             assert!(actions.is_empty());
             assert_eq!(pool.size(), 0);
-            assert!(pool.is_invalidated(&ErgoValidator.peek_fee(&rent_bytes).unwrap().tx_id));
+            assert!(pool.is_invalidated(&ErgoValidator.peek_fee(&rent_bytes, 2).unwrap().tx_id));
             // Declining a claim must not blacklist an ordinary spend of the same box.
             tx.inputs[0].spending_proof =
                 SpendingProof::new(vec![], ContextExtension::empty()).unwrap();

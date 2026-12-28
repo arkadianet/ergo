@@ -22,7 +22,9 @@ use ergo_p2p::sync::SyncState;
 mod chain_view;
 mod events;
 mod scheduling;
+pub mod section_copies;
 mod section_verify;
+mod side_headers;
 mod transactions;
 mod tx_sources;
 
@@ -262,6 +264,8 @@ pub struct SyncCoordinator {
     /// otherwise. Default `false` (UTXO/full node) — set by the node at boot for
     /// the digest-verifier backend. Independent of `headers_only`.
     requires_proofs: bool,
+    /// Set on a node that keeps no AD proofs: announced ones are not fetched.
+    ignores_ad_proofs: bool,
     /// Timestamp of the last **accepted** modifier of any type (header,
     /// block section, or tx). Gates NonDelivery penalties on delivery
     /// timeout: Scala `lastModifierGotTime` in
@@ -269,12 +273,19 @@ pub struct SyncCoordinator {
     /// `ri.requestTime >= lastModifierGotTime`). `None` until the first
     /// accept — every timeout then penalizes.
     last_modifier_got_time: Option<std::time::Instant>,
+    /// Up to when messages were handled, while others wait. A delivery that
+    /// waits is not late.
+    messages_read_to: Option<std::time::Instant>,
     /// Other peers a transaction can be fetched from, and transactions left
     /// alone for a while.
     tx_sources: tx_sources::TxSources,
     /// The SyncInfo tip of each connected peer that was last checked for proof
     /// of work: when, its id, and the result.
     tip_work_checks: std::collections::HashMap<PeerId, (std::time::Instant, [u8; 32], bool)>,
+    /// See [`section_copies`].
+    section_copies: section_copies::SectionCopies,
+    /// Pending headers that are not on the best-header chain.
+    side_headers: side_headers::SideHeaders,
 }
 
 impl SyncCoordinator {
@@ -310,9 +321,13 @@ impl SyncCoordinator {
             peer_sync: std::collections::HashMap::new(),
             first_deliverers: Vec::new(),
             requires_proofs: false,
+            ignores_ad_proofs: false,
             last_modifier_got_time: None,
+            messages_read_to: None,
             tx_sources: tx_sources::TxSources::default(),
             tip_work_checks: std::collections::HashMap::new(),
+            section_copies: section_copies::SectionCopies::default(),
+            side_headers: side_headers::SideHeaders::default(),
         }
     }
 
@@ -344,9 +359,13 @@ impl SyncCoordinator {
             peer_sync: std::collections::HashMap::new(),
             first_deliverers: Vec::new(),
             requires_proofs: false,
+            ignores_ad_proofs: false,
             last_modifier_got_time: None,
+            messages_read_to: None,
             tx_sources: tx_sources::TxSources::default(),
             tip_work_checks: std::collections::HashMap::new(),
+            section_copies: section_copies::SectionCopies::default(),
+            side_headers: side_headers::SideHeaders::default(),
         }
     }
 
@@ -374,6 +393,11 @@ impl SyncCoordinator {
     /// boot for Mode 5; UTXO/full nodes leave it at the `false` default.
     pub fn set_requires_proofs(&mut self, flag: bool) {
         self.requires_proofs = flag;
+    }
+
+    /// Do not fetch AD proofs peers announce, on a UTXO node that keeps none.
+    pub fn set_ignores_ad_proofs(&mut self, flag: bool) {
+        self.ignores_ad_proofs = flag;
     }
 
     /// Mode 2 transient gate. Set `true` at boot when
@@ -451,6 +475,14 @@ impl SyncCoordinator {
     }
     pub fn assembly_mut(&mut self) -> &mut ergo_p2p::assembly::AssemblyTracker {
         &mut self.assembly
+    }
+
+    /// See [`section_copies`].
+    pub fn section_copies(&self) -> &section_copies::SectionCopies {
+        &self.section_copies
+    }
+    pub fn section_copies_mut(&mut self) -> &mut section_copies::SectionCopies {
+        &mut self.section_copies
     }
 
     /// Clear a `Received` delivery marker for a header the executor chose not

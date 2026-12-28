@@ -236,6 +236,11 @@ impl ChunkAssembly {
         !self.consumed && self.received.len() == self.expected.len()
     }
 
+    /// True while some expected chunk has not been received.
+    pub fn is_downloading(&self) -> bool {
+        !self.consumed && self.received.len() < self.expected.len()
+    }
+
     /// Number of expected chunks. Useful for progress reporting.
     pub fn total_count(&self) -> usize {
         self.expected.len()

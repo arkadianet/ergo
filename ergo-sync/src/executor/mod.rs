@@ -32,8 +32,10 @@ use crate::perf::{BlockPerfCounters, HeaderPerfCounters};
 
 mod block_apply;
 mod header_pipeline;
+mod other_branch;
 mod peer_requests;
 mod reorg;
+mod section_copy;
 mod startup;
 
 #[cfg(test)]
@@ -120,9 +122,9 @@ const LAST_HEADERS_WINDOW: usize = 50;
 /// Kept as an internal constant; promote to a TOML knob when live-sync
 /// evidence justifies operator tuning.
 const DRAIN_WATERMARK: usize = 64;
-/// If an in-window pending block's sections have been inflight this long,
-/// early-reassign them to a capable peer instead of waiting for the full
-/// `DELIVERY_TIMEOUT`. Fires on the first 1 s sync tick past the threshold,
+/// If the peer asked for an in-window pending block's sections has sent no
+/// section data for this long, early-reassign them to a capable peer instead of
+/// waiting for the full `DELIVERY_TIMEOUT`. Fires on the first 1 s sync tick past the threshold,
 /// so a "1.5 s" hedge actually lands ~2 s in — leaving real slack before the
 /// 3 s `DELIVERY_TIMEOUT` for the hedge peer to win. Lower than the timeout
 /// but not so low that healthy bodies (which arrive in well under 1.5 s) get
@@ -154,12 +156,9 @@ pub struct SyncExecutor {
     block_context_headers: Vec<CheckedHeader>,
     /// Available replacement suffix selected by cumulative full-chain work.
     reorg_blocks: VecDeque<[u8; 32]>,
-    /// Version-1 blocks whose stored `BlockTransactions` failed transaction
-    /// validation, with the number of times the section has been discarded
-    /// and fetched again. See [`SyncExecutor::refetch_v1_block_transactions`].
-    v1_body_refetches: std::collections::HashMap<[u8; 32], u8>,
-    /// An assembled block outside the best-header branch may complete a
-    /// better full chain even while the best-header branch withholds bodies.
+    /// Asks the next full-chain selection to look at every stored branch up to
+    /// this height. Set when an assembled block outside the best-header branch
+    /// may complete a better full chain, after a block failed, and at startup.
     full_candidate_height: Option<u32>,
     /// Header IDs installed since the last `drain_orphans` call. Used by
     /// the orphan drain to filter the buffer down to "orphans whose parent
@@ -265,6 +264,18 @@ pub struct SyncExecutor {
     /// Rollback is not an apply. Runtime callers drain after each batch.
     /// Non-draining embedders retain only the newest 4096 ids (oldest dropped).
     applied_blocks: VecDeque<[u8; 32]>,
+    /// Set while the applied tip waits for the best-header chain.
+    branch_wait: Option<other_branch::BranchWait>,
+    /// When to stop applying blocks for now, so the caller can do its other
+    /// work; `None` applies everything that is ready.
+    apply_until: Option<Instant>,
+    /// Applying stopped at `apply_until`, with blocks possibly ready.
+    apply_paused: bool,
+    /// No more blocks are applied until the next `set_apply_until`.
+    turn_over: bool,
+    /// While a branch switch is under way, the height it started from.
+    /// Applying does not stop below, which would show a tip that went back.
+    switched_from: u32,
 }
 
 impl SyncExecutor {
@@ -275,8 +286,7 @@ impl SyncExecutor {
             last_headers: VecDeque::with_capacity(LAST_HEADERS_WINDOW),
             block_context_headers: Vec::with_capacity(10),
             reorg_blocks: VecDeque::new(),
-            v1_body_refetches: std::collections::HashMap::new(),
-            full_candidate_height: None,
+            full_candidate_height: Some(reorg::ANY_HEIGHT),
             recently_installed: HashSet::new(),
             orphan_headers: HashMap::new(),
             context_retry_parents: HashMap::new(),
@@ -298,7 +308,24 @@ impl SyncExecutor {
             deep_fork_wedge_last_warn: None,
             orphan_root_walk_last: None,
             applied_blocks: VecDeque::new(),
+            branch_wait: None,
+            apply_until: None,
+            apply_paused: false,
+            turn_over: false,
+            switched_from: 0,
         }
+    }
+
+    /// Begin a turn in which blocks are applied until `until`. It applies at
+    /// least one block, and none after it is over.
+    pub fn set_apply_until(&mut self, until: Option<Instant>) {
+        self.apply_until = until;
+        self.turn_over = false;
+    }
+
+    /// Whether applying stopped for the time given and should go on.
+    pub fn apply_paused(&self) -> bool {
+        self.apply_paused
     }
 
     /// Drain successful block applications after each execution/apply batch.

@@ -17,25 +17,43 @@
 //! returns `false` immediately so the reducer doesn't re-fetch.
 //!
 //! Scala parity:
-//! - Verifier semantics: `NipopowVerifier.scala:31-58`.
+//! - Verifier steps: `NipopowVerifier.scala:31-58`. See
+//!   [`NipopowVerifier::process`] for the comparison, [`check_proof_floor`] and
+//!   [`validate_bootstrap_difficulty_context`] for the checks, and
+//!   [`PopowBootstrap::fallback_due`] for the way out when proofs cannot be
+//!   used.
 //! - Quorum threshold: `mainnet.conf::p2p_nipopows = 2`
-//!   (`NipopowSettings.scala:10`).
+//!   (`NipopowSettings.scala:10`). Here a proof counts for another only if it
+//!   confirms the headers the node would continue from, see `HeldProof`.
 //! - m / k constants: `ErgoHistoryUtils.scala:29-34` (m=6, k=10).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Instant;
+use std::net::IpAddr;
+use std::time::{Duration, Instant};
 
+use ergo_chain_spec::PopowProofFloor;
 use ergo_crypto::difficulty::{
-    epoch_length_for_height, previous_heights_for_recalculation, DifficultyParams,
+    difficulty_bounds_after, epoch_length_for_height, previous_heights_for_recalculation,
+    DifficultyBounds, DifficultyParams,
 };
 use ergo_p2p::peer::PeerId;
 use ergo_p2p::types::{P2P_NIPOPOW_PROOF_K, P2P_NIPOPOW_PROOF_M};
-use ergo_ser::difficulty::encode_compact_bits;
+use ergo_ser::difficulty::{decode_compact_bits, encode_compact_bits};
 use ergo_ser::header::{serialize_header, Header};
 use ergo_ser::popow_proof::NipopowProof;
 use ergo_validation::popow::proof::heights_for_next_recalculation;
-use ergo_validation::popow::{NipopowVerificationResult, NipopowVerifier};
+use ergo_validation::popow::{
+    proof_rank, NipopowProofExt, NipopowVerificationResult, NipopowVerifier,
+};
 use num_bigint::BigUint;
+
+/// How long the bootstrap waits for a quorum once some peer's proof could not
+/// be used, before the node changes to ordinary header sync.
+pub const FALLBACK_AFTER: Duration = Duration::from_secs(10 * 60);
+
+/// Most valid proofs kept while there is no quorum. Peers of one chain need
+/// far fewer; when they do not suffice, the node syncs headers instead.
+const MAX_HELD_PROOFS: usize = 64;
 
 /// State of the NiPoPoW bootstrap discovery + verification loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,15 +94,75 @@ pub enum PopowProofRejection {
     Difficulty(#[from] PopowBootstrapDifficultyError),
 }
 
+/// Why a proof is not used although nothing in it is wrong. The peer may
+/// still be syncing, or the network's difficulty may have fallen below the
+/// floor this release carries, so it is not penalized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum PopowProofDeclined {
+    /// The suffix starts below the height the network is known to have.
+    #[error("the proof ends at height {height}, below the lowest accepted height {min}")]
+    SuffixTooLow { height: u32, min: u32 },
+    /// A header near the proof's tip declares too little difficulty.
+    #[error("difficulty at height {height} is below the lowest accepted value {min}")]
+    DifficultyTooLow { height: u32, min: u64 },
+}
+
+/// Check a proof against the floor pinned for its network: the height of its
+/// suffix, and the difficulty of the suffix headers and of the recalculation
+/// headers before them.
+pub fn check_proof_floor(
+    proof: &NipopowProof,
+    floor: &PopowProofFloor,
+    params: &DifficultyParams,
+) -> Result<(), PopowProofDeclined> {
+    let head_height = proof.suffix_head.header.height;
+    if head_height < floor.min_suffix_height {
+        return Err(PopowProofDeclined::SuffixTooLow {
+            height: head_height,
+            min: floor.min_suffix_height,
+        });
+    }
+    let epoch_length = params
+        .eip37_epoch_length
+        .unwrap_or(params.epoch_length)
+        .max(1);
+    let recalculation =
+        heights_for_next_recalculation(head_height, epoch_length, params.use_last_epochs);
+    let min = BigUint::from(floor.min_difficulty);
+    let recent = proof
+        .prefix
+        .iter()
+        .map(|entry| &entry.header)
+        .filter(|header| recalculation.contains(&header.height))
+        .chain(std::iter::once(&proof.suffix_head.header))
+        .chain(proof.suffix_tail.iter());
+    for header in recent {
+        if decode_compact_bits(header.n_bits) < min {
+            return Err(PopowProofDeclined::DifficultyTooLow {
+                height: header.height,
+                min: floor.min_difficulty,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Outcome of receiving a proof from a bootstrap provider.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PopowProofOutcome {
     /// The proof reached the verifier; its result may still require a penalty.
     Verified(NipopowVerificationResult),
-    /// This peer already answered, regardless of its first proof's validity.
+    /// This peer's address already answered, regardless of its first proof's
+    /// validity.
     Duplicate,
+    /// This connection was not asked for a proof. The proof is dropped and
+    /// counts for nothing; the peer is not penalized.
+    Unrequested,
     /// The first response failed a bootstrap check and requires a penalty.
     Rejected(PopowProofRejection),
+    /// The proof is below the network's floor. It does not count toward the
+    /// quorum, and the peer is not penalized.
+    Declined(PopowProofDeclined),
     /// Bootstrap already finished (applied or abandoned); the proof is dropped
     /// without verification or penalty.
     Ignored,
@@ -173,8 +251,8 @@ pub enum PopowBootstrapDifficultyError {
         /// Height of the offending or missing header.
         height: u32,
     },
-    /// A suffix-tail timestamp does not follow its predecessor.
-    #[error("non-increasing suffix timestamp at height {height}")]
+    /// A timestamp is not later than that of the header before it.
+    #[error("non-increasing timestamp at height {height}")]
     NonIncreasingTimestamp {
         /// Height of the offending or missing header.
         height: u32,
@@ -185,7 +263,8 @@ pub enum PopowBootstrapDifficultyError {
         /// Height of the offending or missing header.
         height: u32,
     },
-    /// A suffix-tail header differs from its computed difficulty.
+    /// A header's difficulty is not one the retarget rule can produce from
+    /// the headers before it.
     #[error("consensus difficulty mismatch at height {height}")]
     ConsensusDifficultyMismatch {
         /// Height of the offending or missing header.
@@ -196,8 +275,9 @@ pub enum PopowBootstrapDifficultyError {
     InvalidEpochLength,
 }
 
-/// Require Scala's continuous-proof recalculation heights and validate the
-/// dense suffix where its historical difficulty context is available.
+/// Require Scala's continuous-proof recalculation heights, validate the
+/// dense suffix where its historical difficulty context is available, and
+/// check every other header against `validate_retarget_consistency`.
 ///
 /// The suffix head may connect through interlinks without its direct parent
 /// (`NipopowProof.scala:82-104,128-145`). No parent or difficulty check is
@@ -308,7 +388,169 @@ pub fn validate_bootstrap_difficulty_context(
         )?;
     }
 
+    validate_retarget_consistency(&context, params)
+}
+
+/// Check what the headers of a sparse chain show about each other: timestamps
+/// increase, headers of one difficulty epoch share one difficulty, and the
+/// difficulty after an epoch boundary is one the retarget rule can produce
+/// from the boundary headers present. All of it holds for any headers taken
+/// from one valid chain.
+fn validate_retarget_consistency(
+    context: &BTreeMap<u32, &Header>,
+    params: &DifficultyParams,
+) -> Result<(), PopowBootstrapDifficultyError> {
+    let mut previous: Option<&Header> = None;
+    let mut epoch: Option<(u32, DifficultyBounds)> = None;
+    for (&height, &header) in context {
+        if previous.is_some_and(|previous| header.timestamp <= previous.timestamp) {
+            return Err(PopowBootstrapDifficultyError::NonIncreasingTimestamp { height });
+        }
+        previous = Some(header);
+
+        // The v2 activation block has a fixed difficulty of its own, checked
+        // when its header is validated.
+        let is_activation = params
+            .v2_activation
+            .as_ref()
+            .is_some_and(|v2| v2.height == height);
+        if height <= 1 || is_activation {
+            continue;
+        }
+        let mismatch = PopowBootstrapDifficultyError::ConsensusDifficultyMismatch { height };
+        let epoch_length = epoch_length_for_height(height, params);
+        if epoch_length == 0 {
+            return Err(PopowBootstrapDifficultyError::InvalidEpochLength);
+        }
+        // Last block of the epoch before this header's; 0 in the first epoch.
+        let boundary = (height - 1) / epoch_length * epoch_length;
+        if epoch.as_ref().is_none_or(|(start, _)| *start != boundary) {
+            let bounds = if boundary == 0 {
+                context.get(&1).map(|genesis| {
+                    let difficulty = decode_compact_bits(genesis.n_bits);
+                    DifficultyBounds {
+                        min: difficulty.clone(),
+                        max: Some(difficulty),
+                    }
+                })
+            } else {
+                let mut known: Vec<Header> =
+                    previous_heights_for_recalculation(boundary + 1, epoch_length)
+                        .into_iter()
+                        .rev()
+                        .map_while(|height| context.get(&height).map(|header| (*header).clone()))
+                        .collect();
+                known.reverse();
+                if known.is_empty() {
+                    None
+                } else {
+                    Some(
+                        difficulty_bounds_after(boundary + 1, &known, params)
+                            .map_err(|_| mismatch)?,
+                    )
+                }
+            };
+            if bounds.is_some_and(|bounds| !bounds.contain(header.n_bits)) {
+                return Err(mismatch);
+            }
+            // Whatever the boundary allows, the rest of the epoch repeats it.
+            let difficulty = decode_compact_bits(header.n_bits);
+            epoch = Some((
+                boundary,
+                DifficultyBounds {
+                    min: difficulty.clone(),
+                    max: Some(difficulty),
+                },
+            ));
+        } else if epoch
+            .as_ref()
+            .is_some_and(|(_, bounds)| !bounds.contain(header.n_bits))
+        {
+            return Err(mismatch);
+        }
+    }
     Ok(())
+}
+
+/// Who a proof came from: an IPv4 address or an IPv6 /64 network. Loopback peers
+/// (several nodes on one machine) are told apart by port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Provider {
+    V4([u8; 4]),
+    V6Network([u8; 8]),
+    Loopback(PeerId),
+}
+
+impl Provider {
+    fn of(peer: &PeerId) -> Self {
+        match peer.ip().to_canonical() {
+            ip if ip.is_loopback() => Self::Loopback(*peer),
+            IpAddr::V4(ip) => Self::V4(ip.octets()),
+            IpAddr::V6(ip) => {
+                let [a, b, c, d, e, f, g, h, ..] = ip.octets();
+                Self::V6Network([a, b, c, d, e, f, g, h])
+            }
+        }
+    }
+}
+
+/// A valid proof and the peer that sent it.
+struct HeldProof {
+    peer: PeerId,
+    proof: NipopowProof,
+    /// How it compares with other proofs, see [`proof_rank`].
+    rank: (BigUint, u32),
+    /// Ids of all its headers by height.
+    ids: BTreeMap<u32, [u8; 32]>,
+    /// Heights of the headers the node continues from: the suffix head, and
+    /// the recalculation headers before it that decide the next difficulty.
+    decisive: Vec<u32>,
+}
+
+impl HeldProof {
+    fn new(peer: PeerId, proof: NipopowProof, params: &DifficultyParams) -> Option<Self> {
+        let mut ids = BTreeMap::new();
+        let head = &proof.suffix_head.header;
+        let headers = proof.prefix.iter().map(|entry| &entry.header);
+        for header in headers.chain([head]).chain(&proof.suffix_tail) {
+            let (_, id) = serialize_header(header).ok()?;
+            ids.insert(header.height, *id.as_bytes());
+        }
+        let epoch_length = params
+            .eip37_epoch_length
+            .unwrap_or(params.epoch_length)
+            .max(1);
+        let mut decisive =
+            heights_for_next_recalculation(head.height, epoch_length, params.use_last_epochs);
+        decisive.retain(|height| (1..head.height).contains(height));
+        decisive.push(head.height);
+        Some(Self {
+            peer,
+            rank: proof_rank(&proof, params),
+            ids,
+            decisive,
+            proof,
+        })
+    }
+
+    /// Whether this proof confirms `other`: it names the same header at each
+    /// decisive height of `other`, and no other header at any height both
+    /// cover below their suffixes, where nodes of one chain no longer differ.
+    ///
+    /// Nodes take the proof they serve at the same height, or within the
+    /// length of a suffix of it, so proofs of one chain confirm each other.
+    fn confirms(&self, other: &Self) -> bool {
+        let head = |held: &Self| held.proof.suffix_head.header.height;
+        let below = head(self).min(head(other));
+        other
+            .decisive
+            .iter()
+            .all(|height| self.ids.get(height) == other.ids.get(height))
+            && other
+                .ids
+                .range(..below)
+                .all(|(height, id)| self.ids.get(height).is_none_or(|own| own == id))
+    }
 }
 
 /// State machine for the NiPoPoW bootstrap consume side.
@@ -318,25 +560,30 @@ pub fn validate_bootstrap_difficulty_context(
 /// thread boundaries.
 pub struct PopowBootstrap {
     state: PopowBootstrapState,
-    /// Number of valid proofs required before [`Self::quorum_reached`]
-    /// returns `true`. Mainnet default = 2
+    /// Number of valid proofs that must confirm one, itself included, before
+    /// [`Self::quorum_reached`] returns `true`. Mainnet default = 2
     /// (`NipopowSettings.scala::p2p_nipopows`).
     quorum: u32,
     expected_m: u32,
     expected_k: u32,
     difficulty_params: DifficultyParams,
+    genesis_id: Option<[u8; 32]>,
+    /// Lowest height and difficulty of a proof this network's chain can have.
+    floor: Option<PopowProofFloor>,
     verifier: NipopowVerifier,
-    /// Peers we've received a proof from (regardless of validity). Gates
-    /// [`Self::on_proof_received`]: a peer already in this set has its
-    /// further proofs dropped before the verifier, so it cannot contribute
-    /// more than one proof toward quorum (Scala parity). Also backs the
+    /// Connected peers that were asked and have not answered. Only they can
+    /// contribute a proof.
+    awaited: BTreeSet<PeerId>,
+    /// Addresses we've received a requested proof from (regardless of
+    /// validity). Gates [`Self::on_proof_received`]: further proofs from an
+    /// address in this set are dropped before the verifier, so it cannot
+    /// contribute more than one proof toward quorum. Also backs the
     /// dashboard `provider_count` observability surface.
-    seen_providers: BTreeSet<PeerId>,
-    /// Peer whose proof is currently latched as the verifier's best. Set
-    /// whenever a proof replaces the best one (`BetterChain`) and cleared by
-    /// [`Self::reject_best_proof`], so a proof rejected AFTER selection can
-    /// still be attributed to the provider that supplied it.
-    best_proof_peer: Option<PeerId>,
+    seen_providers: BTreeSet<Provider>,
+    /// Valid proofs, best first; equal ones in the order they came.
+    held: Vec<HeldProof>,
+    /// Index in `held` of the best proof that enough others confirm.
+    selected: Option<usize>,
     started_at: Option<Instant>,
 }
 
@@ -349,7 +596,7 @@ impl PopowBootstrap {
     ///   rejects proofs whose first header id does not match.
     ///   Production runs MUST pass `Some(_)`.
     /// * `chain_config` — chain settings needed for
-    ///   [`NipopowVerifier`]'s `is_valid` / `is_better_than` calls.
+    ///   [`NipopowVerifier`]'s checks and comparison.
     pub fn new(
         quorum: u32,
         genesis_id_opt: Option<[u8; 32]>,
@@ -361,11 +608,48 @@ impl PopowBootstrap {
             expected_m: P2P_NIPOPOW_PROOF_M as u32,
             expected_k: P2P_NIPOPOW_PROOF_K as u32,
             difficulty_params: chain_config.clone(),
+            genesis_id: genesis_id_opt,
+            floor: None,
             verifier: NipopowVerifier::new(genesis_id_opt, chain_config),
+            awaited: BTreeSet::new(),
             seen_providers: BTreeSet::new(),
-            best_proof_peer: None,
+            held: Vec::new(),
+            selected: None,
             started_at: None,
         }
+    }
+
+    /// Decline proofs below `floor`. Without effect when the reducer is pinned
+    /// to another genesis than the floor's, as on a private chain.
+    pub fn with_proof_floor(mut self, floor: Option<PopowProofFloor>) -> Self {
+        self.floor = floor.filter(|floor| self.genesis_id == Some(floor.genesis_id));
+        self
+    }
+
+    /// Why the node should stop waiting for proofs and sync headers the
+    /// ordinary way: [`FALLBACK_AFTER`] has passed since the first request
+    /// without a quorum, and at least one peer sent a proof that could not be
+    /// used or does not confirm the same headers as the others. Peers that have
+    /// not answered are not a reason to stop.
+    pub fn fallback_due(&self, now: Instant) -> Option<String> {
+        if self.is_terminal() || self.quorum_reached() {
+            return None;
+        }
+        let usable = (0..self.held.len())
+            .map(|index| self.support(index))
+            .max()
+            .unwrap_or(0);
+        let unused = self.provider_count().saturating_sub(usable);
+        let waited = now.saturating_duration_since(self.started_at?);
+        (unused > 0 && waited >= FALLBACK_AFTER).then(|| {
+            format!(
+                "{unused} of {} proofs received could not be used or confirm no other proof, \
+                 and {} proofs that confirm the same headers were not reached in {} minutes",
+                self.provider_count(),
+                self.quorum,
+                FALLBACK_AFTER.as_secs() / 60,
+            )
+        })
     }
 
     /// Current reducer state. Read-only — transitions happen via the
@@ -401,17 +685,18 @@ impl PopowBootstrap {
         }
         eligible_peers
             .iter()
-            .filter(|p| !self.seen_providers.contains(p))
+            .filter(|p| !self.seen_providers.contains(&Provider::of(p)))
             .copied()
             .collect()
     }
 
     /// Record that we sent `GetNipopowProof` to `peer`. Caller
     /// invokes after a successful send.
-    pub fn mark_requested(&mut self, _peer: PeerId, now: Instant) {
+    pub fn mark_requested(&mut self, peer: PeerId, now: Instant) {
         if self.is_terminal() {
             return;
         }
+        self.awaited.insert(peer);
         if self.started_at.is_none() {
             self.started_at = Some(now);
         }
@@ -420,31 +705,49 @@ impl PopowBootstrap {
         }
     }
 
+    /// Whether a proof from `peer` would be looked at: it was asked, and
+    /// nobody at its address has answered yet.
+    pub fn awaits_proof_from(&self, peer: &PeerId) -> bool {
+        !self.is_terminal()
+            && self.awaited.contains(peer)
+            && !self.seen_providers.contains(&Provider::of(peer))
+    }
+
+    /// Forget the request to a peer that disconnected.
+    pub fn peer_disconnected(&mut self, peer: &PeerId) {
+        self.awaited.remove(peer);
+    }
+
     /// Record an inbound proof's provider, check the bootstrap response profile,
     /// and hand matching proofs to the verifier. Returns [`PopowProofOutcome`]
     /// so the caller can distinguish a rejection requiring a penalty from a
     /// duplicate and act on the verifier's result. Once bootstrap is terminal
     /// (applied or abandoned), proofs are [`PopowProofOutcome::Ignored`].
     ///
-    /// Per-peer dedup (Scala `ErgoNodeViewSynchronizer.scala:1082-1093`): a peer
-    /// is recorded as having answered before validation, even when rejected,
-    /// and may contribute at most one proof to the verifier. Without it the
-    /// quorum (`proofs_processed >= quorum`) could be satisfied by a single
-    /// peer sending `quorum` proofs — a Sybil/eclipse bypass. The duplicate
-    /// is dropped with no penalty, matching Scala.
+    /// Only a peer that was asked can contribute, and only once per address
+    /// (IPv6 by /64): the address is recorded as having answered before
+    /// validation, even when the proof is rejected. Other proofs are dropped
+    /// with no penalty.
     ///
-    /// If the verifier returns `BetterChain` or `NoBetterChain` AND
-    /// the running counter has reached the quorum threshold, the
-    /// reducer transitions to [`PopowBootstrapState::BestSelected`].
+    /// A valid proof is held. Once enough held proofs confirm one of them, the
+    /// reducer transitions to [`PopowBootstrapState::BestSelected`] with the
+    /// best such proof.
+    ///
+    /// A better proof that arrives after that, and before the selected one is
+    /// applied, still replaces it. Later ones are ignored: an applied proof
+    /// cannot be exchanged, and header sync from peers continues from it.
     pub fn on_proof_received(&mut self, peer: PeerId, proof: NipopowProof) -> PopowProofOutcome {
         if self.is_terminal() {
             return PopowProofOutcome::Ignored;
         }
-        // `BTreeSet::insert` returns false when the peer was already present:
-        // it has already answered, so drop this proof regardless of validity.
-        if !self.seen_providers.insert(peer) {
+        let provider = Provider::of(&peer);
+        if self.seen_providers.contains(&provider) {
             return PopowProofOutcome::Duplicate;
         }
+        if !self.awaited.remove(&peer) {
+            return PopowProofOutcome::Unrequested;
+        }
+        self.seen_providers.insert(provider);
         if let Err(reason) =
             validate_bootstrap_response_profile(&proof, self.expected_m, self.expected_k)
         {
@@ -453,25 +756,66 @@ impl PopowBootstrap {
         if let Err(error) = validate_bootstrap_difficulty_context(&proof, &self.difficulty_params) {
             return PopowProofOutcome::Rejected(PopowProofRejection::Difficulty(error));
         }
-        let result = self.verifier.process(proof);
-        if matches!(result, NipopowVerificationResult::BetterChain { .. }) {
-            self.best_proof_peer = Some(peer);
+        if let Some(floor) = &self.floor {
+            if let Err(reason) = check_proof_floor(&proof, floor, &self.difficulty_params) {
+                return PopowProofOutcome::Declined(reason);
+            }
         }
+        let result = self.verifier.process(proof.clone());
         if matches!(
             result,
             NipopowVerificationResult::BetterChain { .. }
                 | NipopowVerificationResult::NoBetterChain { .. }
-        ) && self.verifier.proofs_processed() >= self.quorum
-            && matches!(self.state, PopowBootstrapState::Requesting)
-        {
-            self.state = PopowBootstrapState::BestSelected;
+        ) {
+            self.hold(peer, proof);
         }
         PopowProofOutcome::Verified(result)
     }
 
-    /// `true` once the reducer has seen at least `quorum` valid
-    /// proofs AND a best proof has been latched (state ==
-    /// `BestSelected`).
+    /// Keep a valid proof and select again.
+    fn hold(&mut self, peer: PeerId, proof: NipopowProof) {
+        if self.held.len() >= MAX_HELD_PROOFS {
+            return;
+        }
+        // The verifier has serialized every header already.
+        let Some(new) = HeldProof::new(peer, proof, &self.difficulty_params) else {
+            return;
+        };
+        let index = self.held.partition_point(|held| held.rank >= new.rank);
+        if let Some(selected) = &mut self.selected {
+            *selected += usize::from(index <= *selected);
+        }
+        self.held.insert(index, new);
+        self.select();
+    }
+
+    /// Number of held proofs that confirm the one at `index`, itself included.
+    fn support(&self, index: usize) -> u32 {
+        let candidate = &self.held[index];
+        let confirming = self.held.iter().filter(|held| held.confirms(candidate));
+        u32::try_from(confirming.count()).unwrap_or(u32::MAX)
+    }
+
+    /// Select the best proof with enough support. A selected one gives way
+    /// only to a better one.
+    fn select(&mut self) {
+        let best = (0..self.held.len()).find(|&index| self.support(index) >= self.quorum);
+        let Some(best) = best else {
+            return;
+        };
+        if self
+            .selected
+            .is_none_or(|selected| self.held[best].rank > self.held[selected].rank)
+        {
+            self.selected = Some(best);
+        }
+        if matches!(self.state, PopowBootstrapState::Requesting) {
+            self.state = PopowBootstrapState::BestSelected;
+        }
+    }
+
+    /// `true` once the reducer holds a valid proof that at least `quorum`
+    /// proofs confirm, itself included (state == `BestSelected`).
     pub fn quorum_reached(&self) -> bool {
         matches!(self.state, PopowBootstrapState::BestSelected)
     }
@@ -479,14 +823,18 @@ impl PopowBootstrap {
     /// Read the current best chain (in ascending height order).
     /// Returns an empty vector if no best proof has been latched.
     pub fn best_chain(&self) -> Vec<Header> {
-        self.verifier.best_chain()
+        self.best_proof()
+            .map(NipopowProofExt::headers_chain)
+            .unwrap_or_default()
     }
 
-    /// Borrow the current best NiPoPoW proof, if any. The sync-layer
-    /// `drive_popow_bootstrap` consumes this to call
-    /// `StateStore::apply_popow_proof` directly.
+    /// The selected proof, or before a quorum the best one held. The
+    /// sync-layer `drive_popow_bootstrap` hands the selected one to
+    /// `StateStore::apply_popow_proof`.
     pub fn best_proof(&self) -> Option<&NipopowProof> {
-        self.verifier.best_proof()
+        self.held
+            .get(self.selected.unwrap_or(0))
+            .map(|held| &held.proof)
     }
 
     /// Reject the latched best proof and return the peer that supplied it
@@ -499,13 +847,11 @@ impl PopowBootstrap {
     /// that won best-proof selection disable NiPoPoW bootstrap for the whole
     /// run. Instead:
     ///
-    /// * `verifier.reset()` drops only the best proof. `proofs_processed`
-    ///   survives (Scala `NipopowVerifier.reset` clears `bestProofOpt` only),
-    ///   so honest proofs already counted toward quorum are NOT discarded and
-    ///   the next valid proof re-selects immediately.
+    /// * Only that proof is dropped. The others still count, and one of them is
+    ///   selected as soon as enough of them confirm it.
     /// * State returns to `Requesting`, so other providers still get asked
     ///   and their proofs still land.
-    /// * The offending provider stays in `seen_providers`, so it cannot
+    /// * The offending provider's address stays in `seen_providers`, so it cannot
     ///   re-supply a proof for this bootstrap.
     pub fn reject_best_proof(&mut self) -> Option<PeerId> {
         if self.is_terminal() {
@@ -513,22 +859,35 @@ impl PopowBootstrap {
         }
         self.verifier.reset();
         self.state = PopowBootstrapState::Requesting;
-        self.best_proof_peer.take()
+        if self.held.is_empty() {
+            return None;
+        }
+        let rejected = self.held.remove(self.selected.take().unwrap_or(0));
+        self.select();
+        Some(rejected.peer)
     }
 
     /// Mark the apply path as complete. After this call,
     /// [`Self::state`] returns `Applied` and
     /// [`Self::is_active`] returns `false`.
     pub fn mark_applied(&mut self) {
-        self.state = PopowBootstrapState::Applied;
+        self.finish(PopowBootstrapState::Applied);
     }
 
     /// Stop bootstrap without claiming that a proof was applied.
     pub fn mark_abandoned(&mut self, reason: String) {
-        self.state = PopowBootstrapState::Abandoned { reason };
+        self.finish(PopowBootstrapState::Abandoned { reason });
     }
 
-    /// Number of distinct peers that have responded with a proof so
+    /// Enter a terminal state. The proofs are not needed any more.
+    fn finish(&mut self, state: PopowBootstrapState) {
+        self.state = state;
+        self.selected = None;
+        self.held = Vec::new();
+        self.verifier.reset();
+    }
+
+    /// Number of distinct addresses that have responded with a proof so
     /// far (regardless of validity). Used for the dashboard
     /// observability surface (`api_bridge::ApiBootstrapStatus`).
     pub fn provider_count(&self) -> u32 {
@@ -595,7 +954,6 @@ pub fn check_proof_against_checkpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ergo_validation::popow::NipopowProofExt;
     use std::sync::OnceLock;
 
     use ergo_primitives::digest::ModifierId;
@@ -670,9 +1028,15 @@ mod tests {
     }
 
     fn boundary_proof() -> NipopowProof {
+        proof_with_head(1152)
+    }
+
+    /// The proof of the real chain whose suffix starts at `head`, which is not
+    /// the first block of an epoch.
+    fn proof_with_head(head: u32) -> NipopowProof {
         let mut prefix_heights = vec![1];
-        prefix_heights.extend((1..=8).map(|epoch| epoch * 128));
-        prefix_heights.push(1151);
+        prefix_heights.extend((1..=(head - 1) / 128).map(|epoch| epoch * 128));
+        prefix_heights.push(head - 1);
         let mut previous = None;
         let prefix = prefix_heights
             .into_iter()
@@ -687,8 +1051,8 @@ mod tests {
             m: P2P_NIPOPOW_PROOF_M as u32,
             k: P2P_NIPOPOW_PROOF_K as u32,
             prefix,
-            suffix_head: difficulty_popow_hdr(header_at(1152).clone(), Some(header_at(1151))),
-            suffix_tail: (1153..=1161)
+            suffix_head: difficulty_popow_hdr(header_at(head).clone(), Some(header_at(head - 1))),
+            suffix_tail: (head + 1..=head + 9)
                 .map(|height| header_at(height).clone())
                 .collect(),
             continuous: true,
@@ -922,6 +1286,99 @@ mod tests {
         assert!(b.best_proof().is_some());
     }
 
+    fn mainnet_proof() -> NipopowProof {
+        let bytes = include_bytes!("../../test-vectors/mainnet/nipopow/proof_m6_k10.scala.bin");
+        ergo_ser::popow_proof::deserialize_nipopow_proof(bytes).unwrap()
+    }
+
+    fn mainnet_bootstrap(quorum: u32) -> PopowBootstrap {
+        let genesis = ergo_chain_spec::GenesisParams::mainnet().header_id;
+        PopowBootstrap::new(quorum, genesis, DifficultyParams::mainnet())
+            .with_proof_floor(PopowProofFloor::mainnet())
+    }
+
+    #[test]
+    fn real_mainnet_proof_is_above_the_floor() {
+        let mut b = mainnet_bootstrap(1);
+        b.mark_requested(peer(1), Instant::now());
+        assert!(matches!(
+            b.on_proof_received(peer(1), mainnet_proof()),
+            PopowProofOutcome::Verified(NipopowVerificationResult::BetterChain { .. })
+        ));
+        assert!(b.quorum_reached());
+    }
+
+    #[test]
+    fn floor_does_not_apply_to_another_genesis() {
+        let floor = PopowProofFloor::mainnet();
+        for genesis in [None, Some([7; 32])] {
+            let b = PopowBootstrap::new(1, genesis, DifficultyParams::mainnet());
+            assert_eq!(b.with_proof_floor(floor).floor, None);
+        }
+        assert_eq!(mainnet_bootstrap(1).floor, floor);
+    }
+
+    #[test]
+    fn a_better_proof_replaces_the_selected_one_until_it_is_applied() {
+        let mut b = PopowBootstrap::new(1, None, DifficultyParams::mainnet());
+        b.mark_requested(peer(1), Instant::now());
+        b.on_proof_received(peer(1), difficulty_proof());
+        assert!(b.quorum_reached());
+        b.mark_requested(peer(2), Instant::now());
+        assert!(matches!(
+            b.on_proof_received(peer(2), mainnet_proof()),
+            PopowProofOutcome::Verified(NipopowVerificationResult::BetterChain { .. })
+        ));
+        assert_eq!(b.best_proof(), Some(&mainnet_proof()));
+        b.mark_applied();
+        assert_eq!(
+            b.on_proof_received(peer(3), mainnet_proof()),
+            PopowProofOutcome::Ignored
+        );
+    }
+
+    /// Two nodes take their proofs within a few blocks of each other.
+    #[test]
+    fn proofs_taken_a_few_blocks_apart_count_together() {
+        // The second pair has an epoch boundary between the two tips.
+        for (older, newer) in [(1200, 1201), (1275, 1284), (1200, 1209)] {
+            for order in [[older, newer], [newer, older]] {
+                let mut b = fresh_bootstrap(2);
+                b.mark_requested(peer(1), Instant::now());
+                b.hold(peer(1), proof_with_head(order[0]));
+                assert!(!b.quorum_reached());
+                b.hold(peer(2), proof_with_head(order[1]));
+                assert!(b.quorum_reached(), "{order:?}");
+                assert!(b.best_proof() == Some(&proof_with_head(newer)), "{order:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_finished_bootstrap_keeps_no_proofs_and_a_running_one_a_bounded_number() {
+        let mut b = mainnet_bootstrap(u32::MAX);
+        b.mark_requested(peer(1), Instant::now());
+        for _ in 0..MAX_HELD_PROOFS + 1 {
+            b.hold(peer(1), difficulty_proof());
+        }
+        assert_eq!(b.held.len(), MAX_HELD_PROOFS);
+        b.mark_abandoned("test".into());
+        assert!(b.held.is_empty() && b.best_proof().is_none());
+    }
+
+    #[test]
+    fn rejecting_the_selected_proof_leaves_the_others_counted() {
+        let mut b = mainnet_bootstrap(2);
+        b.mark_requested(peer(1), Instant::now());
+        for i in 1..=3 {
+            b.hold(peer(i), mainnet_proof());
+        }
+        assert_eq!(b.reject_best_proof(), Some(peer(1)));
+        assert!(b.quorum_reached());
+        assert_eq!(b.reject_best_proof(), Some(peer(2)));
+        assert!(!b.quorum_reached());
+    }
+
     // ----- error paths -----
 
     #[test]
@@ -951,6 +1408,7 @@ mod tests {
                 PopowProofOutcome::Duplicate
             );
         }
+        bootstrap.mark_requested(peer(2), Instant::now());
         assert!(matches!(
             bootstrap.on_proof_received(peer(2), difficulty_proof()),
             PopowProofOutcome::Verified(NipopowVerificationResult::BetterChain { .. })
@@ -1085,6 +1543,7 @@ mod tests {
         assert!(!b.quorum_reached());
 
         // A rejection leaves other providers able to complete bootstrap.
+        b.mark_requested(peer(2), Instant::now());
         assert!(matches!(
             b.on_proof_received(peer(2), valid_proof()),
             PopowProofOutcome::Verified(NipopowVerificationResult::BetterChain { .. })
@@ -1267,6 +1726,18 @@ mod tests {
             )
         ));
         assert!(b.quorum_reached(), "second distinct peer reaches quorum");
+    }
+
+    #[test]
+    fn a_request_ends_with_the_connection() {
+        let mut b = fresh_bootstrap(1);
+        b.mark_requested(peer(1), Instant::now());
+        b.peer_disconnected(&peer(1));
+        assert_eq!(
+            b.on_proof_received(peer(1), valid_proof()),
+            PopowProofOutcome::Unrequested
+        );
+        assert_eq!(b.pending_request_peers(&[peer(1)]), [peer(1)]);
     }
 
     #[test]

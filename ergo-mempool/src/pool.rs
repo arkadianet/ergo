@@ -218,6 +218,9 @@ pub struct OrderedPool {
     /// (relay, API, rollback revalidation, orphan and package promotion)
     /// shares one deny-list, including the transactional staging clones.
     private_only: HashSet<TxId>,
+    /// When a pooled transaction last had its turn to be advertised to peers
+    /// again. One that had none has only been advertised at its admission.
+    announced_again: HashMap<TxId, Instant>,
 }
 
 impl OrderedPool {
@@ -232,6 +235,7 @@ impl OrderedPool {
             total_bytes: 0,
             revision: 0,
             private_only: HashSet::new(),
+            announced_again: HashMap::new(),
         }
     }
 
@@ -251,6 +255,7 @@ impl OrderedPool {
             total_bytes: self.total_bytes,
             revision: self.revision,
             private_only: self.private_only.clone(),
+            announced_again: self.announced_again.clone(),
         }
     }
 
@@ -388,6 +393,7 @@ impl OrderedPool {
         let key = self.by_tx_id.remove(tx_id)?;
         let entry = self.ordered.remove(&key)?;
         self.pending_orphan_eviction.remove(tx_id.as_bytes());
+        self.announced_again.remove(tx_id);
         for b in &entry.inputs {
             self.by_input.remove(b);
         }
@@ -544,6 +550,21 @@ impl OrderedPool {
         };
         if let Some(entry) = self.ordered.get_mut(&key) {
             entry.last_checked_at = now;
+        }
+    }
+
+    /// When a pooled transaction was last advertised to peers, or chosen for it.
+    pub(crate) fn announced_at(&self, tx_id: &TxId) -> Option<Instant> {
+        let entry = self.get(tx_id)?;
+        let again = self.announced_again.get(tx_id);
+        Some(again.copied().unwrap_or(entry.created_at))
+    }
+
+    /// Record that a pooled transaction was advertised to peers, or chosen for
+    /// it, at `now`.
+    pub(crate) fn touch_announced(&mut self, tx_id: &TxId, now: Instant) {
+        if self.contains(tx_id) {
+            self.announced_again.insert(*tx_id, now);
         }
     }
 

@@ -41,6 +41,7 @@
 use ergo_primitives::reader::VlqReader;
 use ergo_primitives::writer::VlqWriter;
 use ergo_ser::address::build_p2pk_tree_bytes;
+use ergo_ser::block_transactions::block_form;
 use ergo_ser::ergo_box::{write_ergo_box_candidate, ErgoBox, ErgoBoxCandidate};
 use ergo_ser::ergo_tree::{read_ergo_tree, ErgoTree};
 use ergo_ser::header::Header;
@@ -49,7 +50,7 @@ use ergo_ser::register::AdditionalRegisters;
 use ergo_ser::sigma_type::SigmaType;
 use ergo_ser::sigma_value::SigmaValue;
 use ergo_ser::token::Token;
-use ergo_ser::transaction::{write_transaction, Transaction};
+use ergo_ser::transaction::Transaction;
 use ergo_validation::storage_rent::{compute_storage_fee, DISTINCT_RENT_OUTPUTS_ACTIVATION_HEIGHT};
 use ergo_validation::{
     reemission_obligation_core, validate_transaction_parsed, CheckedTransaction, CostAccumulator,
@@ -497,8 +498,11 @@ pub fn build_budget_bounded_rent_claim_with_policy(
                 data_inputs: vec![],
                 output_candidates: vec![box_.candidate.clone()],
             };
-            crate::candidate::validate_block_transactions_roundtrip(&[tx], ctx.pre_header_version)
-                .is_ok()
+            // The recreated output must hold the box's own script bytes.
+            block_form(&tx, ctx.pre_header_version).is_ok_and(|form| {
+                form.transaction.output_candidates[0].ergo_tree_bytes()
+                    == box_.candidate.ergo_tree_bytes()
+            })
         })
         .cloned()
         .collect();
@@ -528,12 +532,13 @@ pub fn build_budget_bounded_rent_claim_with_policy(
         };
         let claimed = claim.resolved_inputs.len();
 
-        let mut w = VlqWriter::new();
-        write_transaction(&mut w, &claim.tx).map_err(|e| MiningError::IdComputation {
-            op: "serialize_rent_tx",
-            reason: format!("{e:?}"),
+        let form = block_form(&claim.tx, ctx.pre_header_version).map_err(|e| {
+            MiningError::IdComputation {
+                op: "serialize_rent_tx",
+                reason: e.to_string(),
+            }
         })?;
-        let bytes = w.result();
+        let bytes = form.bytes;
         let size = bytes.len() as u64;
 
         // Measure the claim's exact block cost with a RECORDING-ONLY
@@ -554,7 +559,7 @@ pub fn build_budget_bounded_rent_claim_with_policy(
                 },
             };
             validate_transaction_parsed(
-                claim.tx.clone(),
+                form.transaction,
                 &bytes,
                 claim.resolved_inputs,
                 Vec::new(),

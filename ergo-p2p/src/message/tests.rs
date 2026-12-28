@@ -155,6 +155,19 @@ fn serialize_manifest_rejects_oversize_and_utxo_chunk_shares_cap() {
 }
 
 #[test]
+fn utxo_chunk_above_the_manifest_cap_is_parsed() {
+    let mut w = VlqWriter::new();
+    w.put_u32(9_000_000);
+    w.put_bytes(&vec![7; 9_000_000]);
+    let payload = w.result();
+    assert_eq!(deserialize_utxo_chunk(&payload).unwrap().len(), 9_000_000);
+    assert!(matches!(
+        deserialize_manifest(&payload),
+        Err(MessageError::PayloadTooLarge(_))
+    ));
+}
+
+#[test]
 fn serialize_nipopow_proof_cap_counts_prefix_and_pad() {
     // The 2 MB cap bounds the whole frame (4-byte len prefix + proof +
     // 2-byte pad). A proof of exactly 2_000_000 bytes overflows the cap
@@ -1112,4 +1125,22 @@ fn sync_info_v2_full_frame_vector() {
         SyncInfo::V2 { headers } => assert_eq!(headers, vec![header]),
         other => panic!("expected V2, got {other:?}"),
     }
+}
+
+#[test]
+fn modifier_entries_lists_ids_and_sizes_of_what_is_there() {
+    let modifiers = vec![([1; 32], vec![0xAA; 300]), ([2; 32], vec![0xBB; 5])];
+    let payload = serialize_modifiers(&ModifiersData {
+        type_id: 102,
+        modifiers,
+    })
+    .unwrap();
+    let (type_id, entries) = modifier_entries(&payload).unwrap();
+    assert_eq!(type_id, 102);
+    assert_eq!(entries, [([1; 32], 334), ([2; 32], 38)]);
+    assert_eq!(payload.len(), 2 + 334 + 38);
+    // A payload that ends early gives the entries before that.
+    let (_, entries) = modifier_entries(&payload[..payload.len() - 1]).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert!(modifier_entries(&[]).is_err());
 }

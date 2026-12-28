@@ -14,7 +14,7 @@ use ergo_ser::block_transactions::read_block_transactions_with_group_elements;
 use ergo_ser::extension::read_extension;
 use ergo_ser::header::read_header;
 use ergo_ser::modifier_id::{compute_section_id, ExpectedSections, TYPE_AD_PROOFS, TYPE_EXTENSION};
-use ergo_state::store::StateStore;
+use ergo_state::store::{StateError, StateStore};
 use ergo_validation::block::{
     validate_full_block_parallel_with_group_elements, BlockValidationContext,
 };
@@ -25,9 +25,6 @@ use ergo_validation::voting::validate_epoch_extension;
 use crate::perf::BlockPerfCounters;
 
 use super::{BlockProcessError, ProcessedBlock};
-
-/// Scala's default `adProofsSuffixLength`, measured from the best known header.
-const AD_PROOFS_SUFFIX_LENGTH: u32 = 114_688;
 
 /// Build the last 10 headers preceding a block at `height` by walking
 /// backward from `parent_id`. Used for CONTEXT.headers in script evaluation.
@@ -85,6 +82,53 @@ pub(super) fn process_block_utxo(
     script_validation_checkpoint: Option<(u32, [u8; 32])>,
     reemission: Option<&ergo_validation::ReemissionRuleInputs>,
     perf: Option<&BlockPerfCounters>,
+) -> Result<ProcessedBlock, BlockProcessError> {
+    let mut run = |unproven: Option<&mut bool>| {
+        run_block_utxo(
+            store,
+            header_id,
+            cached_last_headers,
+            script_validation_checkpoint,
+            reemission,
+            perf,
+            unproven,
+        )
+    };
+    let mut unproven = false;
+    let result = run(Some(&mut unproven));
+    match result {
+        // The block's proof was not looked at, and it is checked before all
+        // that failed here. Start over in that order: a block is refused only
+        // after its proof was built from the parent state, and for the first
+        // reason that applies.
+        Err(error) if unproven => {
+            debug!(%error, "checking the block a second time");
+            let result = run(None);
+            if result.is_ok() {
+                tracing::error!(
+                    header_id = %hex::encode(header_id),
+                    %error,
+                    "the block passed only at the second check; please report this",
+                );
+            }
+            result
+        }
+        result => result,
+    }
+}
+
+/// One pass over a block. With `unproven`, the AD proof is checked while the
+/// block's changes are applied, which needs one walk over the tree in place of
+/// two. The flag is set while a failure says nothing about the proof.
+#[allow(clippy::too_many_arguments)]
+fn run_block_utxo(
+    store: &mut StateStore,
+    header_id: &[u8; 32],
+    cached_last_headers: Option<&[CheckedHeader]>,
+    script_validation_checkpoint: Option<(u32, [u8; 32])>,
+    reemission: Option<&ergo_validation::ReemissionRuleInputs>,
+    perf: Option<&BlockPerfCounters>,
+    mut unproven: Option<&mut bool>,
 ) -> Result<ProcessedBlock, BlockProcessError> {
     let t_total = Instant::now();
 
@@ -197,6 +241,13 @@ pub(super) fn process_block_utxo(
                 &header,
                 &block_txs.transactions,
             )?;
+            unproven = None;
+            None
+        }
+        ergo_state::store::AdProofsApplyPolicy::Regenerate if unproven.is_some() => {
+            if let Some(unproven) = unproven.as_deref_mut() {
+                *unproven = true;
+            }
             None
         }
         ergo_state::store::AdProofsApplyPolicy::Regenerate => {
@@ -209,12 +260,9 @@ pub(super) fn process_block_utxo(
                     computed_root: regenerated_root,
                 });
             }
-            (height
-                >= store
-                    .chain_state()
-                    .best_header_height
-                    .saturating_sub(AD_PROOFS_SUFFIX_LENGTH))
-            .then_some(regenerated.1)
+            store
+                .keeps_ad_proofs(height, regenerated.1.len())
+                .then_some(regenerated.1)
         }
     };
 
@@ -227,6 +275,12 @@ pub(super) fn process_block_utxo(
     // active set; matches parsed for valid blocks) flows into
     // apply_block.
     let voting_length = store.voting_settings().voting_length;
+    // Parameters and settings of the epoch this block closes. The store holds
+    // them, except at the first epoch start after a snapshot install.
+    let mut parent_rules: Option<(
+        ergo_validation::ActiveProtocolParameters,
+        ergo_validation::ErgoValidationSettings,
+    )> = None;
     let (voted_params_row, mode2_trust_consumed): (
         Option<ergo_validation::ActiveProtocolParameters>,
         bool,
@@ -268,6 +322,29 @@ pub(super) fn process_block_utxo(
         // overwriting `activated_update` with the cumulative is a
         // lossless representation for our Mode 2 node, which has no
         // pre-snapshot history to attribute updates to.
+        // The store still has the launch values at the first epoch start after
+        // a snapshot, which are not what a fully synced node judges the block
+        // by. The trust flag is gone once such a block was applied, but the
+        // launch values are back after rolling it back, so another block of
+        // that height is recognized by its height: a store that began at
+        // genesis has its first parameters at `voting_length`.
+        if store.active_params().epoch_start_height == 0
+            && (trust_extension_settings || height > voting_length)
+        {
+            let votes = super::first_epoch_votes_after_snapshot(
+                store,
+                *header.parent_id.as_bytes(),
+                height,
+                voting_length,
+            )?;
+            parent_rules = Some(ergo_validation::rules_before_epoch_start(
+                &outcome.computed,
+                &outcome.next_settings,
+                votes.as_deref(),
+                height,
+                store.voting_settings(),
+            ));
+        }
         if trust_extension_settings {
             outcome.computed.activated_update = outcome.next_settings.update_from_initial.clone();
         }
@@ -357,20 +434,24 @@ pub(super) fn process_block_utxo(
         };
     let voting_settings = store.voting_settings();
     let voting_length = voting_settings.voting_length;
+    let (parent_params, parent_settings) = parent_rules.as_ref().map_or_else(
+        || (store.active_params(), store.validation_settings()),
+        |(params, settings)| (params, settings),
+    );
     // Rule 407 soft-fork-vote state. Sourced from active_params'
     // `extra` slot ids 121 + 122 (Scala
     // `softForkVotesCollected` / `softForkStartingHeight`). Only
     // present when there's an in-progress soft-fork; `None` means
     // the rule trivially passes.
-    let sf_starting_height = store.active_params().soft_fork_starting_height();
-    let sf_votes_collected = store.active_params().soft_fork_votes_collected();
+    let sf_starting_height = parent_params.soft_fork_starting_height();
+    let sf_votes_collected = parent_params.soft_fork_votes_collected();
     // Rule 407 (`exCheckForkVote`) is soft-fork-DISABLEABLE: Scala enforces it
     // via `validateNoThrow(exCheckForkVote, ...)`, so a disabled rule 407 skips
     // `checkForkVote` entirely — no prohibited-window reject AND no
     // `softForkVotesCollected.get` throw. Gate the whole rule here: a disabled
     // 407 nulls `soft_fork_state` (the window check becomes a no-op) and the
     // hostile-table guard short-circuits to Ok.
-    let rule_407_disabled = store.validation_settings().is_rule_disabled(407);
+    let rule_407_disabled = parent_settings.is_rule_disabled(407);
     let soft_fork_state = if rule_407_disabled {
         None
     } else {
@@ -407,18 +488,19 @@ pub(super) fn process_block_utxo(
     // votes (e.g. block 1802240 votes -4 = MaxBlockCostDecrease). Honor
     // the activated validation settings so we don't reject canonical
     // blocks the rest of the network accepted.
-    let votes_unknown_rule_disabled = store.validation_settings().is_rule_disabled(215);
+    let votes_unknown_rule_disabled = parent_settings.is_rule_disabled(215);
     // Rule 212 (`hdrVotesNumber`, ≤2 non-soft-fork votes) is also soft-fork-
     // deactivatable; honor the activated settings here at block time (the
     // header pipeline can't see them). 213/214 already ran at header time.
     ergo_validation::header::check_votes_number_active(
         checked_header.header(),
-        store.validation_settings().is_rule_disabled(212),
+        parent_settings.is_rule_disabled(212),
     )
     .map_err(ergo_validation::block::BlockValidationError::Header)?;
     // The target epoch extension is validated before its parameters price transactions.
-    let rule_306_max_block_size = store.active_params().parameter(3).map(|value| value as u32);
-    let active_for_this_block = super::target_block_params(&*store, voted_params_row.as_ref());
+    let rule_306_max_block_size = parent_params.parameter(3).map(|value| value as u32);
+    let active_for_this_block =
+        super::target_block_params(parent_params, parent_settings, voted_params_row.as_ref());
     let params = &active_for_this_block;
     let ctx = BlockValidationContext {
         parent: &parent_checked,
@@ -436,6 +518,16 @@ pub(super) fn process_block_utxo(
 
     // 8. Validate the full block (no PoW/difficulty — already validated by header pipeline)
     let t0 = Instant::now();
+    let reads = store.begin_box_reads(
+        block_txs
+            .transactions
+            .iter()
+            .flat_map(|tx| {
+                let spent = tx.inputs.iter().map(|input| *input.box_id.as_bytes());
+                spent.chain(tx.data_inputs.iter().map(|input| *input.box_id.as_bytes()))
+            })
+            .collect(),
+    );
     let checked_block = validate_full_block_parallel_with_group_elements(
         checked_header,
         &block_txs,
@@ -444,6 +536,7 @@ pub(super) fn process_block_utxo(
         &tx_group_elements,
     )
     .map_err(|error| BlockProcessError::with_transactions(error, &block_txs.transactions))?;
+    drop(reads);
     let t_validate = t0.elapsed();
     let tx_count = checked_block.transactions().len();
 
@@ -468,7 +561,23 @@ pub(super) fn process_block_utxo(
     // pass them separately.
     //
     let t0 = Instant::now();
-    store.apply_block(&checked_block, voted_params_row)?;
+    match unproven {
+        Some(unproven) => store
+            .apply_block_checking_proof(&checked_block, voted_params_row)
+            .inspect_err(|error| {
+                // After a storage failure the state is not known to be the
+                // parent's, so nothing is learned from building the proof.
+                *unproven = matches!(
+                    error,
+                    StateError::AdProofsRootMismatch { .. }
+                        | StateError::DigestMismatch { .. }
+                        | StateError::BoxNotFound(_)
+                        | StateError::BoxAlreadyExists(_)
+                        | StateError::InternalInvariant { .. }
+                );
+            })?,
+        None => store.apply_block(&checked_block, voted_params_row)?,
+    }
     if mode2_trust_consumed {
         // apply_block committed the synthetic `voted_params` row (with
         // `activated_update = trusted cumulative`) and folded it into
@@ -600,8 +709,18 @@ mod tests {
 
     /// Store at mainnet h=1: real genesis boxes + real block-1 tx applied.
     fn store_at_height_1() -> StateStore {
+        store_at_height_1_with(ergo_validation::VotingSettings::mainnet())
+    }
+
+    fn store_at_height_1_with(voting: ergo_validation::VotingSettings) -> StateStore {
         let dir = tempfile::tempdir().unwrap();
-        let mut store = StateStore::open(dir.path().join("state.redb").as_path()).unwrap();
+        let mut store = StateStore::open_with_cache_launch_voting(
+            dir.path().join("state.redb").as_path(),
+            16 << 20,
+            ergo_validation::scala_launch(),
+            voting,
+        )
+        .unwrap();
         let genesis_data =
             std::fs::read_to_string(format!("{VEC_DIR}/genesis_boxes.json")).unwrap();
         let genesis_boxes: Vec<GenesisBoxJson> = serde_json::from_str(&genesis_data).unwrap();
@@ -767,6 +886,42 @@ mod tests {
         ));
     }
 
+    /// The store right after the committed mainnet proof: of the epoch that
+    /// ends at 1,822,720 it has the first header (1,821,696), which cast no
+    /// vote, and few others.
+    #[test]
+    fn votes_of_an_epoch_known_only_from_a_proof() {
+        let bytes = std::fs::read(format!("{VEC_DIR}/nipopow/proof_m6_k10.scala.bin")).unwrap();
+        let mut proof = ergo_ser::popow_proof::deserialize_nipopow_proof(&bytes).unwrap();
+        let tip = proof.suffix_tail.last().unwrap().clone();
+        let tip_id = *ergo_ser::header::serialize_header(&tip)
+            .unwrap()
+            .1
+            .as_bytes();
+        let votes = |proof: &ergo_ser::popow_proof::NipopowProof, epoch_length: u32| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = StateStore::open(&dir.path().join("state.redb")).unwrap();
+            store.apply_popow_proof(proof).unwrap();
+            let next = tip.height + 1;
+            super::super::first_epoch_votes_after_snapshot(&store, tip_id, next, epoch_length)
+                .unwrap()
+        };
+        let epoch_length = tip.height + 1 - 1_821_696;
+        assert_eq!(votes(&proof, epoch_length), Some(vec![]));
+        // A header the proof does not carry.
+        assert_eq!(votes(&proof, epoch_length - 1), None);
+        // The suffix itself is complete.
+        assert_eq!(votes(&proof, 5), Some(vec![]));
+
+        let first = proof
+            .prefix
+            .iter_mut()
+            .find(|entry| entry.header.height == 1_821_696)
+            .unwrap();
+        first.header.votes = [3, 0, 0];
+        assert_eq!(votes(&proof, epoch_length), None);
+    }
+
     fn tx_at(height: u64) -> ergo_ser::transaction::Transaction {
         let tx_data: Vec<serde_json::Value> = serde_json::from_str(
             &std::fs::read_to_string(format!("{VEC_DIR}/transactions_1_10.json")).unwrap(),
@@ -779,6 +934,168 @@ mod tests {
             .as_str()
             .unwrap();
         read_transaction_from_hex(hex_str)
+    }
+
+    /// Mainnet block 2 as an epoch start (epochs of two blocks) that casts
+    /// `vote` and announces `params` and `disabled` rules in its extension,
+    /// processed by a store with the launch values. `after_snapshot` tells
+    /// whether that store came from a snapshot install.
+    fn process_epoch_start(
+        after_snapshot: bool,
+        vote: i8,
+        params: &ergo_validation::ActiveProtocolParameters,
+        disabled: &[u16],
+    ) -> Result<(), BlockProcessError> {
+        let (mut store, id) = store_with_epoch_start(after_snapshot, 2, vote, params, disabled);
+        let fallback = ProtocolParams::mainnet_default();
+        process_block_utxo(&mut store, &id, &fallback, None, None, None, None).map(|_| ())
+    }
+
+    /// The store and the id of the block for [`process_epoch_start`], not yet
+    /// processed, with epochs of `voting_length` blocks.
+    fn store_with_epoch_start(
+        after_snapshot: bool,
+        voting_length: u32,
+        vote: i8,
+        params: &ergo_validation::ActiveProtocolParameters,
+        disabled: &[u16],
+    ) -> (StateStore, [u8; 32]) {
+        use ergo_primitives::writer::VlqWriter;
+        use ergo_ser::block_transactions::{write_block_transactions, BlockTransactions};
+        use ergo_ser::extension::{write_extension, Extension, ExtensionField};
+
+        let voting = ergo_validation::VotingSettings {
+            voting_length,
+            ..ergo_validation::VotingSettings::mainnet()
+        };
+        let mut store = store_at_height_1_with(voting);
+        if after_snapshot {
+            store.arm_mode2_trust_first_epoch_for_test().unwrap();
+        }
+        let mut header = header_at(2);
+        let mut link = vec![1];
+        link.extend_from_slice(header.parent_id.as_bytes());
+        let mut fields = vec![([1, 0], link)];
+        fields.extend(
+            ergo_validation::active_params::active_params_to_extension_fields(params).unwrap(),
+        );
+        fields.extend(
+            ergo_validation::voting::validation_settings::validation_settings_update_to_extension_fields(
+                &ergo_validation::ErgoValidationSettingsUpdate {
+                    rules_to_disable: disabled.to_vec(),
+                    status_updates: Vec::new(),
+                },
+            ),
+        );
+        header.votes = [vote as u8, 0, 0];
+        header.extension_root = Digest32::from_bytes(ergo_crypto::merkle::extension_root(
+            &fields
+                .iter()
+                .map(|(key, value)| (key.as_slice(), value.as_slice()))
+                .collect::<Vec<_>>(),
+        ));
+        let mut id = [0; 32];
+        for h in [header_at(1), header.clone()] {
+            let (bytes, header_id) = ergo_ser::header::serialize_header(&h).unwrap();
+            id = *header_id.as_bytes();
+            let meta = ergo_state::chain::HeaderMeta {
+                parent_id: *h.parent_id.as_bytes(),
+                height: h.height,
+                cumulative_score: vec![h.height as u8],
+                pow_validity: 1,
+                timestamp: h.timestamp,
+            };
+            store
+                .store_validated_header(&id, &bytes, &meta, Some((h.height, vec![h.height as u8])))
+                .unwrap();
+        }
+        let expected = ExpectedSections::from_header(
+            &id,
+            header.transactions_root.as_bytes(),
+            header.extension_root.as_bytes(),
+            header.ad_proofs_root.as_bytes(),
+        );
+        let header_id = ModifierId::from_bytes(id);
+        let mut transactions = VlqWriter::new();
+        let block = BlockTransactions {
+            header_id,
+            transactions: vec![tx_at(2)],
+        };
+        write_block_transactions(&mut transactions, &block).unwrap();
+        let mut extension = VlqWriter::new();
+        let fields = fields
+            .into_iter()
+            .map(|(key, value)| ExtensionField { key, value })
+            .collect();
+        write_extension(&mut extension, &Extension { header_id, fields }).unwrap();
+        for (section, bytes) in [
+            (expected.transactions_id, transactions.result()),
+            (expected.extension_id, extension.result()),
+        ] {
+            store.store_block_section(&section, &bytes).unwrap();
+        }
+        (store, id)
+    }
+
+    /// Rolling back the first block after a snapshot brings the launch values
+    /// back, and the block applied next at that height is judged the same way.
+    #[test]
+    fn first_epoch_start_after_a_snapshot_is_judged_alike_after_a_rollback() {
+        let launch = ergo_validation::scala_launch();
+        let (mut store, id) = store_with_epoch_start(true, 1, -4, &launch, &[215]);
+        let fallback = ProtocolParams::mainnet_default();
+        process_block_utxo(&mut store, &id, &fallback, None, None, None, None).unwrap();
+        assert!(!store.is_mode2_trust_first_epoch_armed());
+        assert_eq!(store.active_params().epoch_start_height, 2);
+
+        store.rollback_to(1).unwrap();
+        assert_eq!(store.active_params().epoch_start_height, 0);
+        process_block_utxo(&mut store, &id, &fallback, None, None, None, None).unwrap();
+        assert!(store.validation_settings().is_rule_disabled(215));
+    }
+
+    #[test]
+    fn first_epoch_start_after_a_snapshot_is_judged_by_the_rules_before_it() {
+        use ergo_validation::block::BlockValidationError;
+
+        const DECREASE_BLOCK_COST: i8 = -4;
+        let launch = ergo_validation::scala_launch();
+        process_epoch_start(true, 0, &launch, &[]).unwrap();
+
+        // Rule 215 refuses the vote unless the network has disabled it.
+        process_epoch_start(true, DECREASE_BLOCK_COST, &launch, &[215]).unwrap();
+        for disabled in [&[][..], &[409]] {
+            let refused = process_epoch_start(true, DECREASE_BLOCK_COST, &launch, disabled);
+            assert!(
+                matches!(
+                    refused,
+                    Err(BlockProcessError::Validation(BlockValidationError::Header(
+                        _
+                    )))
+                ),
+                "{refused:?}"
+            );
+        }
+
+        // Rule 306 uses the announced size, not the launch value of 512 KiB.
+        let small = ergo_validation::ActiveProtocolParameters {
+            max_block_size: 64,
+            ..launch.clone()
+        };
+        let refused = process_epoch_start(true, 0, &small, &[]);
+        assert!(
+            matches!(
+                refused,
+                Err(BlockProcessError::Validation(
+                    BlockValidationError::BlockTransactionsTooLarge { max: 64, .. }
+                ))
+            ),
+            "{refused:?}"
+        );
+
+        // In the real first epoch the launch values are the right ones.
+        process_epoch_start(false, 0, &small, &[]).unwrap();
+        assert!(process_epoch_start(false, DECREASE_BLOCK_COST, &launch, &[215]).is_err());
     }
 
     fn assert_missing_io_invalidates_header(no_inputs: bool) {
@@ -939,16 +1256,26 @@ mod tests {
         let _ = Digest32::from_bytes([0u8; 32]);
     }
 
-    #[test]
-    fn local_proof_validation_rejects_wrong_header_commitment() {
+    /// Store block 2 with `tx` in place of its transaction and `proof_root`
+    /// (or the root of the proof `tx` has) in its header, and process it.
+    fn process_block_2_with(
+        store: &mut StateStore,
+        tx: ergo_ser::transaction::Transaction,
+        proof_root: Option<[u8; 32]>,
+    ) -> (Result<ProcessedBlock, BlockProcessError>, ExpectedSections) {
         use ergo_primitives::writer::VlqWriter;
         use ergo_ser::block_transactions::{write_block_transactions, BlockTransactions};
         use ergo_ser::extension::{write_extension, Extension, ExtensionField};
 
-        let mut store = store_at_height_1();
-        let parent_root = store.root_digest();
         let mut header = header_at(2);
-        header.ad_proofs_root = Digest32::from_bytes([0xAA; 32]);
+        let proof_root = proof_root.unwrap_or_else(|| {
+            let proof = store
+                .regenerate_ad_proofs(std::slice::from_ref(&tx))
+                .unwrap()
+                .1;
+            *blake2b256(&proof).as_bytes()
+        });
+        header.ad_proofs_root = Digest32::from_bytes(proof_root);
         let (header_bytes, header_id) = ergo_ser::header::serialize_header(&header).unwrap();
         let header_id = *header_id.as_bytes();
         store.store_header(&header_id, &header_bytes).unwrap();
@@ -963,7 +1290,7 @@ mod tests {
             &mut writer,
             &BlockTransactions {
                 header_id: ModifierId::from_bytes(header_id),
-                transactions: vec![tx_at(2)],
+                transactions: vec![tx],
             },
         )
         .unwrap();
@@ -985,7 +1312,7 @@ mod tests {
             .store_block_section(&expected.extension_id, &writer.result())
             .unwrap();
         let result = process_block_utxo(
-            &mut store,
+            store,
             &header_id,
             &ProtocolParams::mainnet_default(),
             None,
@@ -993,6 +1320,14 @@ mod tests {
             None,
             None,
         );
+        (result, expected)
+    }
+
+    #[test]
+    fn local_proof_validation_rejects_wrong_header_commitment() {
+        let mut store = store_at_height_1();
+        let parent_root = store.root_digest();
+        let (result, expected) = process_block_2_with(&mut store, tx_at(2), Some([0xAA; 32]));
         assert!(
             matches!(result, Err(BlockProcessError::AdProofsHashMismatch { .. })),
             "{result:?}"
@@ -1004,6 +1339,60 @@ mod tests {
             .unwrap()
             .is_none());
     }
+
+    #[test]
+    fn a_wrong_proof_is_reported_before_an_invalid_transaction() {
+        let mut invalid = tx_at(2);
+        invalid.inputs.clear();
+        for (proof_root, wrong_proof) in [(Some([0xAA; 32]), true), (None, false)] {
+            let mut store = store_at_height_1();
+            let parent_root = store.root_digest();
+            let (result, _) = process_block_2_with(&mut store, invalid.clone(), proof_root);
+            assert_eq!(
+                matches!(result, Err(BlockProcessError::AdProofsHashMismatch { .. })),
+                wrong_proof,
+                "{result:?}"
+            );
+            assert!(result.is_err());
+            assert_eq!((store.height(), store.root_digest()), (1, parent_root));
+        }
+    }
+
+    #[test]
+    fn an_applied_block_keeps_the_regenerated_proof() {
+        // Block 2 as mined, with and without the persist worker.
+        for pipeline in [false, true] {
+            let mut store = store_at_height_1();
+            store.set_ad_proofs_suffix_length(Some(10), false);
+            for height in 1..=2 {
+                let bytes = ergo_ser::header::serialize_header(&header_at(height))
+                    .unwrap()
+                    .0;
+                crate::header_proc::process_header(&mut store, &bytes).unwrap();
+            }
+            if pipeline {
+                store.enable_persist_pipeline(4).unwrap();
+            }
+            let proof = store.regenerate_ad_proofs(&[tx_at(2)]).unwrap().1;
+            let (result, expected) = process_block_2_with(&mut store, tx_at(2), None);
+            let applied = result.unwrap();
+            store.flush_persist_pipeline().unwrap();
+            assert_eq!(store.height(), 2);
+            assert_eq!(store.root_digest(), header_at(2).state_root);
+            let section = store
+                .get_block_section(&expected.ad_proofs_id)
+                .unwrap()
+                .expect("the proof is stored with the block");
+            let stored = read_ad_proofs(&mut VlqReader::new(&section)).unwrap();
+            assert_eq!(stored.proof_bytes, proof);
+            assert_eq!(stored.header_id.as_bytes(), &applied.header_id);
+            assert_eq!(
+                store.get_modifier_type(&expected.ad_proofs_id).unwrap(),
+                Some(TYPE_AD_PROOFS)
+            );
+        }
+    }
+
     // ----- error paths -----
 
     #[test]

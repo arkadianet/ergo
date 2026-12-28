@@ -6,12 +6,16 @@
 //! [`ValidationErr`] so the admission pipeline can route penalties
 //! and observability uniformly.
 
+use std::borrow::Cow;
+
 use ergo_primitives::digest::{blake2b256, Digest32, ModifierId};
 use ergo_primitives::reader::VlqReader;
-use ergo_ser::ergo_box::ErgoBox;
+use ergo_ser::block_transactions::{block_form_of_received, BlockFormError, BlockFormTransaction};
+use ergo_ser::ergo_box::{ErgoBox, MAX_RELAY_DATALESS_ITEMS};
 use ergo_ser::transaction::{bytes_to_sign, read_transaction, Transaction};
 use ergo_validation::{
-    validate_transaction_parsed, LocalScriptPolicy, ScriptPolicyScope, UtxoView, ValidationError,
+    is_relayable_output, validate_transaction_parsed_with_group_elements, LocalScriptPolicy,
+    ScriptPolicyScope, TransactionContext, UtxoView, ValidationError,
 };
 
 use crate::admission::{PeekedStructure, PeekedTx, Validated, ValidationErr, Validator};
@@ -38,23 +42,103 @@ pub const MAINNET_FEE_PROPOSITION_BYTES_FOR_TEST: &[u8] = MAINNET_FEE_PROPOSITIO
 /// transactions out of relay and out of locally assembled blocks.
 pub const MEMPOOL_SCRIPT_POLICY: LocalScriptPolicy = LocalScriptPolicy::STANDARD;
 
+/// The newest script version whose spends this node can check.
+const NEWEST_KNOWN_SCRIPT_VERSION: u8 = 3;
+
+/// Whether one of the `spent` boxes has a script of a version that the network
+/// uses and this node does not know. Local policy, not consensus: a block may
+/// spend such a box, as the rules for a soft fork ask, but this node cannot
+/// judge the script, so its pool and its own blocks leave the transaction to
+/// updated nodes.
+pub fn spends_unknown_script_version(spent: &[ErgoBox], activated_script_version: u8) -> bool {
+    // The version is a signed byte in the reference node.
+    activated_script_version as i8 > NEWEST_KNOWN_SCRIPT_VERSION as i8
+        && spent
+            .iter()
+            .any(|held| held.candidate.ergo_tree().version > NEWEST_KNOWN_SCRIPT_VERSION)
+}
+
 /// Default production validator. Resolves regular inputs against
 /// `input_view` and data inputs against `data_input_view` (both the pool
 /// overlay in admission), then delegates to `validate_transaction_parsed`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ErgoValidator;
 
+/// `tx_bytes` in the form a block at this context would carry. The received
+/// bytes are read under the activated script version, as Scala's mempool parse
+/// is (`ErgoMemPool.scala:259`: `VersionContext.withVersions(scriptVersion,
+/// scriptVersion)`), so a box script whose header version exceeds it is refused.
+fn read_block_form(
+    tx_bytes: &[u8],
+    ctx: &TransactionContext,
+) -> Result<BlockFormTransaction, ValidationErr> {
+    block_form_of_received(
+        tx_bytes,
+        ctx.activated_script_version,
+        ctx.pre_header_version,
+    )
+    .map_err(|error| match error {
+        // A transaction that cannot be written has no id.
+        BlockFormError::Received(_) | BlockFormError::Write(_) => ValidationErr::Deserialize,
+        BlockFormError::ReadBack(_) | BlockFormError::Changed(_) => ValidationErr::SerializedForm,
+    })
+}
+
+/// The transaction in `tx_bytes`, for its id and shape, read under the script
+/// version validation reads it under. Not an acceptance decision, see
+/// [`Validator::validate`].
+fn read_to_peek(
+    tx_bytes: &[u8],
+    activated_script_version: u8,
+) -> Result<Transaction, ValidationErr> {
+    let mut r = VlqReader::new(tx_bytes).with_activated_script_version(activated_script_version);
+    match read_transaction(&mut r) {
+        Ok(tx) if r.is_empty() => Ok(tx),
+        _ => Err(ValidationErr::Deserialize),
+    }
+}
+
 impl Validator for ErgoValidator {
-    fn peek_fee(&self, tx_bytes: &[u8]) -> Result<PeekedTx, ValidationErr> {
+    fn block_form<'a>(
+        &self,
+        tx_bytes: &'a [u8],
+        tx_context: &TransactionContext,
+    ) -> Result<Cow<'a, [u8]>, ValidationErr> {
+        let form = read_block_form(tx_bytes, tx_context)?;
+        Ok(if form.bytes == tx_bytes {
+            Cow::Borrowed(tx_bytes)
+        } else {
+            Cow::Owned(form.bytes)
+        })
+    }
+
+    fn received_form_failure(
+        &self,
+        received: &[u8],
+        input_view: &dyn UtxoView,
+        data_input_view: &dyn UtxoView,
+        cx: &mut ergo_validation::TxValidationCtx<'_>,
+    ) -> Option<ValidationErr> {
+        let mut r =
+            VlqReader::new(received).with_activated_script_version(cx.ctx.activated_script_version);
+        let Ok(tx) = read_transaction(&mut r) else {
+            return Some(ValidationErr::Deserialize);
+        };
+        let bytes = &received[..received.len() - r.remaining()];
+        let points = r.take_group_elements();
+        validate_read(tx, bytes, &points, input_view, data_input_view, cx).err()
+    }
+
+    fn peek_fee(
+        &self,
+        tx_bytes: &[u8],
+        activated_script_version: u8,
+    ) -> Result<PeekedTx, ValidationErr> {
         // Deserialize only. No structural check, no input resolution,
         // no cost counter — just enough to read output values and
         // compute tx_id. Short-circuits below-min-fee txs before any
         // expensive validation.
-        let mut r = VlqReader::new(tx_bytes);
-        let tx = read_transaction(&mut r).map_err(|_| ValidationErr::Deserialize)?;
-        if !r.is_empty() {
-            return Err(ValidationErr::Deserialize);
-        }
+        let tx = read_to_peek(tx_bytes, activated_script_version)?;
 
         // Fee sum uses saturating arithmetic. A parseable malicious
         // tx with multiple huge canonical fee outputs cannot panic
@@ -88,15 +172,15 @@ impl Validator for ErgoValidator {
         })
     }
 
-    fn peek_structure(&self, tx_bytes: &[u8]) -> Result<PeekedStructure, ValidationErr> {
+    fn peek_structure(
+        &self,
+        tx_bytes: &[u8],
+        activated_script_version: u8,
+    ) -> Result<PeekedStructure, ValidationErr> {
         // Deserialize only — same bounded parse as `peek_fee`, with the
         // trailing-byte check that mirrors ergo-validation. No input
         // resolution, no script eval, no cost counter.
-        let mut r = VlqReader::new(tx_bytes);
-        let tx = read_transaction(&mut r).map_err(|_| ValidationErr::Deserialize)?;
-        if !r.is_empty() {
-            return Err(ValidationErr::Deserialize);
-        }
+        let tx = read_to_peek(tx_bytes, activated_script_version)?;
 
         // Fee: identical canonical-fee-output sum as `peek_fee`, saturating.
         let fee = tx
@@ -149,106 +233,149 @@ impl Validator for ErgoValidator {
         data_input_view: &dyn UtxoView,
         cx: &mut ergo_validation::TxValidationCtx<'_>,
     ) -> Result<Validated, ValidationErr> {
-        // Deserialize. Trailing-byte check mirrors ergo-validation. The parse
-        // is scoped to the tip's activated script version exactly as Scala's
-        // mempool parse is (`ErgoMemPool.scala:259`: `VersionContext.withVersions(
-        // scriptVersion, scriptVersion)`), so a box script whose header version
-        // exceeds the activated version is refused at admission — this parse,
-        // not the `peek_*` prefilters, is the acceptance decision.
-        let tx = {
-            let mut r = VlqReader::new(tx_bytes)
-                .with_activated_script_version(cx.ctx.activated_script_version);
-            let parsed = read_transaction(&mut r).map_err(|_| ValidationErr::Deserialize)?;
-            if !r.is_empty() {
-                return Err(ValidationErr::Deserialize);
-            }
-            parsed
-        };
-
-        // Resolve inputs against the pool overlay.
-        let resolved_inputs = resolve_inputs(&tx, input_view)?;
-        // Scala #2555: only OUTPUTS are filtered. Reward distributions burn
-        // input re-emission tokens and must still reach normal validation.
-        // Emission transactions are assembled directly by miners, not relayed.
-        if cx.rules.reemission.is_some_and(|rules| {
-            tx.output_candidates.iter().any(|out| {
-                out.tokens
-                    .iter()
-                    .any(|token| token.token_id.as_bytes() == &rules.reemission_token_id)
-            })
-        }) {
-            return Err(ValidationErr::ReemissionPolicy);
+        // This read, not the `peek_*` prefilters, is the acceptance decision.
+        // Admission passes the block form. A pooled transaction can stop being
+        // in block form when the block version changes.
+        let form = read_block_form(tx_bytes, cx.ctx)?;
+        if form.bytes != tx_bytes {
+            return Err(ValidationErr::SerializedForm);
         }
-
-        // Resolve data inputs against committed UTXO only — never the
-        // pool overlay; data inputs cannot reference pending state.
-        let resolved_data_inputs = resolve_data_inputs(&tx, data_input_view)?;
-
-        // Delegate to the validation crate. Script evaluation runs here,
-        // under the local script policy.
-        let _policy = ScriptPolicyScope::local(MEMPOOL_SCRIPT_POLICY);
-        let checked = validate_transaction_parsed(
-            tx.clone(),
-            tx_bytes,
-            resolved_inputs.clone(),
-            resolved_data_inputs,
-            false, // scripts on
-            cx,
-        )
-        .map_err(map_validation_error)?;
-
-        // Fee: sum of output values whose proposition matches the
-        // mainnet miner-fee ErgoTree. In Ergo, fees are paid AS an
-        // output to the fee tree; total inputs == total outputs (ERG
-        // conservation), so `inputs - outputs` is zero. Matches
-        // Scala `ErgoMemPool`: filter outputs by ergoTree equality
-        // against `feePropositionBytes`, sum values.
-        let fee: u64 = tx
-            .output_candidates
-            .iter()
-            .filter(|c| c.ergo_tree_bytes() == MAINNET_FEE_PROPOSITION_BYTES)
-            .map(|c| c.value)
-            .sum();
-
-        // Materialize output boxes (tx_id + index). Collect box ids in
-        // parallel. On any serialization error we treat it as a
-        // structural failure — it shouldn't happen for a validated tx.
-        let tx_id_bytes = *checked.tx_id();
-        let tx_id_digest = Digest32::from_bytes(tx_id_bytes);
-        // ErgoBox.transaction_id is a ModifierId newtype (post-2026-05-06);
-        // Validated.tx_id is still Digest32 for cross-crate API stability.
-        let tx_id_modifier: ModifierId = tx_id_digest.into();
-        let mut output_boxes = Vec::with_capacity(tx.output_candidates.len());
-        let mut output_ids = Vec::with_capacity(tx.output_candidates.len());
-        for (idx, candidate) in tx.output_candidates.iter().enumerate() {
-            let ergo_box = ErgoBox {
-                candidate: candidate.clone(),
-                transaction_id: tx_id_modifier,
-                index: idx as u16,
-            };
-            let id = ergo_box.box_id().map_err(|_| ValidationErr::Structural)?;
-            output_ids.push(id);
-            output_boxes.push(ergo_box);
-        }
-
-        // Cross-check: tx_id we store must match blake2b256(bytes_to_sign)
-        // so downstream box_id derivation is consistent. CheckedTransaction
-        // already computed this; redo the hash as an assertion.
-        let message = bytes_to_sign(&tx).map_err(|_| ValidationErr::Structural)?;
-        debug_assert_eq!(*blake2b256(&message).as_bytes(), tx_id_bytes);
-
-        let input_box_ids: Vec<Digest32> = tx.inputs.iter().map(|i| i.box_id).collect();
-
-        Ok(Validated {
-            tx_id: tx_id_digest,
-            input_box_ids,
-            output_box_ids: output_ids,
-            outputs: output_boxes,
-            fee,
-            size_bytes: tx_bytes.len() as u32,
-            consumed_cost: cx.cost.consumed(),
-        })
+        validate_parsed(form, input_view, data_input_view, cx)
     }
+}
+
+/// [`Validator::validate`] of a transaction already read.
+fn validate_parsed(
+    form: BlockFormTransaction,
+    input_view: &dyn UtxoView,
+    data_input_view: &dyn UtxoView,
+    cx: &mut ergo_validation::TxValidationCtx<'_>,
+) -> Result<Validated, ValidationErr> {
+    validate_read(
+        form.transaction,
+        &form.bytes,
+        &form.group_elements,
+        input_view,
+        data_input_view,
+        cx,
+    )
+}
+
+/// Judge `tx`, read from `tx_bytes` with these group elements, by the
+/// consensus rules and the pool's local policy.
+fn validate_read(
+    tx: Transaction,
+    tx_bytes: &[u8],
+    group_elements: &[[u8; 33]],
+    input_view: &dyn UtxoView,
+    data_input_view: &dyn UtxoView,
+    cx: &mut ergo_validation::TxValidationCtx<'_>,
+) -> Result<Validated, ValidationErr> {
+    // Local policy, before anything is resolved.
+    let mut dataless = tx.dataless_items();
+    if dataless > MAX_RELAY_DATALESS_ITEMS {
+        return Err(ValidationErr::ScriptPolicy);
+    }
+
+    // Resolve inputs against the pool overlay.
+    let resolved_inputs = resolve_inputs(&tx, input_view)?;
+    if spends_unknown_script_version(&resolved_inputs, cx.ctx.activated_script_version) {
+        return Err(ValidationErr::ScriptPolicy);
+    }
+    // Scala #2555: only OUTPUTS are filtered. Reward distributions burn
+    // input re-emission tokens and must still reach normal validation.
+    // Emission transactions are assembled directly by miners, not relayed.
+    if cx.rules.reemission.is_some_and(|rules| {
+        tx.output_candidates.iter().any(|out| {
+            out.tokens
+                .iter()
+                .any(|token| token.token_id.as_bytes() == &rules.reemission_token_id)
+        })
+    }) {
+        return Err(ValidationErr::ReemissionPolicy);
+    }
+
+    // Resolve data inputs against committed UTXO only — never the
+    // pool overlay; data inputs cannot reference pending state.
+    let resolved_data_inputs = resolve_data_inputs(&tx, data_input_view)?;
+
+    // The same with the boxes it reads.
+    for held in resolved_inputs.iter().chain(&resolved_data_inputs) {
+        dataless = dataless.saturating_add(held.candidate.dataless_items());
+    }
+    if dataless > MAX_RELAY_DATALESS_ITEMS {
+        return Err(ValidationErr::ScriptPolicy);
+    }
+
+    // Delegate to the validation crate. Script evaluation runs here,
+    // under the local script policy.
+    let _policy = ScriptPolicyScope::local(MEMPOOL_SCRIPT_POLICY);
+    let checked = validate_transaction_parsed_with_group_elements(
+        tx.clone(),
+        tx_bytes,
+        group_elements,
+        resolved_inputs.clone(),
+        resolved_data_inputs,
+        false, // scripts on
+        cx,
+    )
+    .map_err(map_validation_error)?;
+
+    // Fee: sum of output values whose proposition matches the
+    // mainnet miner-fee ErgoTree. In Ergo, fees are paid AS an
+    // output to the fee tree; total inputs == total outputs (ERG
+    // conservation), so `inputs - outputs` is zero. Matches
+    // Scala `ErgoMemPool`: filter outputs by ergoTree equality
+    // against `feePropositionBytes`, sum values.
+    let fee: u64 = tx
+        .output_candidates
+        .iter()
+        .filter(|c| c.ergo_tree_bytes() == MAINNET_FEE_PROPOSITION_BYTES)
+        .map(|c| c.value)
+        .sum();
+
+    // Materialize output boxes (tx_id + index). Collect box ids in
+    // parallel. On any serialization error we treat it as a
+    // structural failure — it shouldn't happen for a validated tx.
+    let tx_id_bytes = *checked.tx_id();
+    let tx_id_digest = Digest32::from_bytes(tx_id_bytes);
+    // ErgoBox.transaction_id is a ModifierId newtype (post-2026-05-06);
+    // Validated.tx_id is still Digest32 for cross-crate API stability.
+    let tx_id_modifier: ModifierId = tx_id_digest.into();
+    let mut output_boxes = Vec::with_capacity(tx.output_candidates.len());
+    let mut output_ids = Vec::with_capacity(tx.output_candidates.len());
+    for (idx, candidate) in tx.output_candidates.iter().enumerate() {
+        let ergo_box = ErgoBox {
+            candidate: candidate.clone(),
+            transaction_id: tx_id_modifier,
+            index: idx as u16,
+        };
+        let id = ergo_box.box_id().map_err(|_| ValidationErr::Structural)?;
+        // Local policy, after the consensus rules.
+        if !is_relayable_output(&ergo_box) {
+            return Err(ValidationErr::OutputPolicy);
+        }
+        output_ids.push(id);
+        output_boxes.push(ergo_box);
+    }
+
+    // Cross-check: tx_id we store must match blake2b256(bytes_to_sign)
+    // so downstream box_id derivation is consistent. CheckedTransaction
+    // already computed this; redo the hash as an assertion.
+    let message = bytes_to_sign(&tx).map_err(|_| ValidationErr::Structural)?;
+    debug_assert_eq!(*blake2b256(&message).as_bytes(), tx_id_bytes);
+
+    let input_box_ids: Vec<Digest32> = tx.inputs.iter().map(|i| i.box_id).collect();
+
+    Ok(Validated {
+        tx_id: tx_id_digest,
+        input_box_ids,
+        output_box_ids: output_ids,
+        outputs: output_boxes,
+        fee,
+        size_bytes: tx_bytes.len() as u32,
+        consumed_cost: cx.cost.consumed(),
+    })
 }
 
 fn resolve_inputs(tx: &Transaction, view: &dyn UtxoView) -> Result<Vec<ErgoBox>, ValidationErr> {
@@ -304,6 +431,8 @@ fn map_validation_error(err: ValidationError) -> ValidationErr {
         | E::OutputCreationHeightBelowInputs { .. }
         | E::DuplicateStorageRentOutput { .. }
         | E::DuplicateDataInputs { .. } => ValidationErr::Structural,
+        // The same answer as from the output policy.
+        E::UnreadableOutput { .. } => ValidationErr::OutputPolicy,
         E::InputBoxNotFound { .. } => ValidationErr::UnresolvedInput,
         E::DataInputBoxNotFound { .. } => ValidationErr::UnresolvedDataInput,
         E::ResolvedInputsMismatch { .. }
@@ -318,6 +447,7 @@ fn map_validation_error(err: ValidationError) -> ValidationErr {
         E::ErgNotConserved { .. }
         | E::InputSumTooHigh
         | E::TokenNotConserved { .. }
+        | E::TokenSumTooHigh { .. }
         | E::NonPositiveTokenAmount { .. }
         | E::InvalidMinting { .. }
         // EIP-27 re-emission burning is a token/ERG-conservation-class rule
@@ -338,6 +468,7 @@ fn map_validation_error(err: ValidationError) -> ValidationErr {
 mod tests {
     use super::*;
     use ergo_primitives::cost::{CostAccumulator, JitCost};
+    use ergo_primitives::reader::VlqReader;
     use ergo_validation::{ProtocolParams, TransactionContext, TxValidationCtx};
 
     struct EmptyUtxo;
@@ -431,7 +562,7 @@ mod tests {
 
         let v = ErgoValidator;
         let peeked = v
-            .peek_fee(&bytes)
+            .peek_fee(&bytes, 2)
             .expect("peek_fee must not panic on overflow");
         assert_eq!(
             peeked.fee,
@@ -473,7 +604,7 @@ mod tests {
         write_transaction(&mut w, &tx).unwrap();
         let bytes = w.result();
 
-        let peeked = ErgoValidator.peek_fee(&bytes).unwrap();
+        let peeked = ErgoValidator.peek_fee(&bytes, 2).unwrap();
         let expected_id =
             Digest32::from_bytes(*blake2b256(&bytes_to_sign(&tx).unwrap()).as_bytes());
         assert_eq!(
@@ -534,7 +665,7 @@ mod tests {
         write_transaction(&mut w, &tx).unwrap();
         let bytes = w.result();
 
-        let peeked = ErgoValidator.peek_structure(&bytes).unwrap();
+        let peeked = ErgoValidator.peek_structure(&bytes, 2).unwrap();
 
         // tx_id.
         let expected_id =
@@ -598,8 +729,8 @@ mod tests {
         write_transaction(&mut w, &tx).unwrap();
         let bytes = w.result();
 
-        let s = ErgoValidator.peek_structure(&bytes).unwrap();
-        let f = ErgoValidator.peek_fee(&bytes).unwrap();
+        let s = ErgoValidator.peek_structure(&bytes, 2).unwrap();
+        let f = ErgoValidator.peek_fee(&bytes, 2).unwrap();
         assert_eq!(s.tx_id, f.tx_id, "peek_structure/peek_fee tx_id agree");
         assert_eq!(s.fee, f.fee, "peek_structure/peek_fee fee agree");
     }
@@ -607,7 +738,9 @@ mod tests {
     #[test]
     fn peek_structure_rejects_malformed_bytes() {
         assert!(matches!(
-            ErgoValidator.peek_structure(b"\xff\xff\xff").unwrap_err(),
+            ErgoValidator
+                .peek_structure(b"\xff\xff\xff", 2)
+                .unwrap_err(),
             ValidationErr::Deserialize
         ));
     }
@@ -644,7 +777,7 @@ mod tests {
         let mut bytes = w.result();
         bytes.push(0xAB); // trailing garbage
         assert!(matches!(
-            ErgoValidator.peek_structure(&bytes).unwrap_err(),
+            ErgoValidator.peek_structure(&bytes, 2).unwrap_err(),
             ValidationErr::Deserialize
         ));
     }

@@ -103,6 +103,11 @@ impl LateAllowances {
         self.grants.get(&seq).map(|grant| grant.state)
     }
 
+    /// Peers with an allowance for this modifier.
+    pub(super) fn holders(&self, key: &ModifierKey) -> usize {
+        self.by_key.get(key).map_or(0, Vec::len)
+    }
+
     /// Drop every peer's allowance for `key`.
     pub(super) fn forget_key(&mut self, key: &ModifierKey) {
         for (_, seq) in self.by_key.get(key).cloned().unwrap_or_default() {

@@ -113,6 +113,13 @@ pub(crate) fn record_failed_tx(
             unresolved.insert(tx_bytes, now);
         }
         ValidationErr::Deserialize | ValidationErr::NonCanonical => {}
+        // A decline of these bytes: do not ask the same peer again, and
+        // record nothing against the id itself.
+        ValidationErr::SerializedForm => {
+            if let FailureOrigin::Delivered(Some(peer)) = origin {
+                invalidated.insert_for_peer(tx_id, peer, InvalidationReason::RelayPolicy, now);
+            }
+        }
         ValidationErr::Structural
         | ValidationErr::MonetaryFailed
         | ValidationErr::ReemissionPolicy => {
@@ -120,8 +127,11 @@ pub(crate) fn record_failed_tx(
         }
         // Script policy is proof-dependent too: an input whose proof is empty
         // may take the storage-rent path and skip its script.
+        // The output policy depends on the outputs alone, but a decline is not
+        // a verdict on the id, so it is kept to the peer that delivered it.
         ValidationErr::ScriptFailed
         | ValidationErr::ScriptPolicy
+        | ValidationErr::OutputPolicy
         | ValidationErr::CostExceeded
         | ValidationErr::Other(_) => match origin {
             FailureOrigin::Recheck => {
@@ -208,5 +218,7 @@ pub(crate) fn is_recheck_evictable(err: &ValidationErr) -> bool {
             ValidationErr::UnresolvedDataInput
                 | ValidationErr::ReemissionPolicy
                 | ValidationErr::ScriptPolicy
+                | ValidationErr::OutputPolicy
+                | ValidationErr::SerializedForm
         )
 }

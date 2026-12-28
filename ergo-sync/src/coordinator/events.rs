@@ -18,10 +18,14 @@ use ergo_p2p::types::{InvData, ModifierTypeId};
 use ergo_primitives::digest::blake2b256;
 use ergo_ser::modifier_id::ExpectedSections;
 
+use super::side_headers::{self, Admission};
 use super::{Action, ChainView, PeerSyncSnapshot, SyncCoordinator};
 
 /// Least time between proof-of-work checks of one peer's SyncInfo tips.
 pub(super) const TIP_WORK_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Newest headers of a SyncInfo that count as announced by its sender.
+const SYNC_INFO_ANNOUNCED: usize = 10;
 
 impl SyncCoordinator {
     /// Process an incoming SyncInfo message from a peer.
@@ -174,7 +178,9 @@ impl SyncCoordinator {
                             chain.header_height_for(&id)
                         }
                     })
-                    .or_else(|| (v1 && peer_header_ids.is_empty()).then_some(0));
+                    // A peer without headers gets ours from genesis on, in
+                    // either version (`continuationIdsV1`/`V2`).
+                    .or_else(|| peer_header_ids.is_empty().then_some(0));
                 if let Some(common_h) = common_height {
                     // Walk forward from common_h + 1 up to MAX_INV_OBJECTS
                     // header IDs from our best chain. Mirrors Scala
@@ -238,6 +244,15 @@ impl SyncCoordinator {
                 // reciprocal SyncInfo may still fire via syncSendNeeded.
             }
         }
+
+        // The newest headers a peer reports are ones whose blocks it has or is
+        // about to have.
+        actions.extend(self.note_announced_headers(
+            peer,
+            &peer_header_ids[..peer_header_ids.len().min(SYNC_INFO_ANNOUNCED)],
+            chain,
+            now,
+        ));
 
         // Reciprocal SyncInfo — Scala `syncSendNeeded` in
         // `processSyncV1`/`processSyncV2` (ErgoSyncTracker.updateStatus
@@ -310,6 +325,9 @@ impl SyncCoordinator {
     ) -> Vec<Action> {
         let mut actions = Vec::new();
         let is_header_inv = inv.type_id == ModifierTypeId::Header.as_byte();
+        if is_header_inv {
+            actions.extend(self.note_announced_headers(peer, &inv.ids, chain, now));
+        }
 
         // Mode 6 (headers-only) AND Mode 2 (mid-bootstrap): drop
         // section Invs at the perimeter. Mode 6 never wants block
@@ -342,6 +360,13 @@ impl SyncCoordinator {
             return actions;
         }
 
+        if self.ignores_ad_proofs
+            && !self.requires_proofs
+            && inv.type_id == ModifierTypeId::ADProofs.as_byte()
+        {
+            return actions;
+        }
+
         // Filter to IDs we don't already have. Headers and block sections
         // use different storage lookups. Count each rejection cause so the
         // heartbeat can show where Inv-throughput goes — without this the
@@ -360,11 +385,10 @@ impl SyncCoordinator {
         let mut filt_have: u64 = 0;
         let mut filt_inflight: u64 = 0;
         let mut filt_received: u64 = 0;
-        let mut filt_pruned: u64 = 0;
         let sentinel = self.sync_state.prune_sentinel();
         // An Inv may name an id more than once; consider each id once.
         let mut seen = std::collections::HashSet::with_capacity(inv.ids.len());
-        let needed: Vec<[u8; 32]> = inv
+        let mut candidates: Vec<[u8; 32]> = inv
             .ids
             .iter()
             .filter(|id| seen.insert(**id))
@@ -379,30 +403,36 @@ impl SyncCoordinator {
                 }
                 !have
             })
-            .filter(|id| {
-                // A block section is only worth requesting when it belongs
-                // to a header we hold: `SECTION_HEIGHT_INDEX` has a row for
-                // every section id of every stored header. An id with no
-                // row names no block we know, so asking for it (and
-                // re-asking other peers when it times out) cannot help.
-                // Sections of headers we do not have yet are fetched from
-                // the header path once the header arrives.
-                //
-                // Mode 3 Phase 3a adds the prune gate on top: ids whose
-                // block is below the prune sentinel are skipped (we'd evict
-                // on apply or refuse to serve later). Inert when
-                // `sentinel == 0` (archive / Mode 6 / pre-eviction store).
-                if is_header_inv {
-                    return true;
-                }
-                match chain.get_section_height(id) {
-                    Some(h) if sentinel == 0 || h >= sentinel => true,
-                    Some(_) | None => {
-                        filt_pruned += 1;
-                        false
+            .copied()
+            .collect();
+        if !is_header_inv {
+            // A block section is only worth requesting when this node wants
+            // the block: its header is pending, which includes a branch below
+            // the applied tip that is being downloaded, or it is on the
+            // best-header chain and not registered yet. Any other id names a
+            // block we do not know or do not need. Sections of headers we do
+            // not have yet are fetched from the header path once the header
+            // arrives.
+            //
+            // Mode 3 Phase 3a: ids whose block is below the prune sentinel
+            // are skipped (we'd evict on apply or refuse to serve later).
+            // Inert when `sentinel == 0` (archive / Mode 6 / pre-eviction
+            // store).
+            candidates.retain(|id| {
+                let wanted = match self.assembly.identify_section(id) {
+                    Some((_, header_id)) => {
+                        self.side_headers.note_announcer(&header_id, peer);
+                        true
                     }
-                }
-            })
+                    None => self.register_best_chain_section(id, chain),
+                };
+                wanted
+                    && (sentinel == 0
+                        || chain.get_section_height(id).is_some_and(|h| h >= sentinel))
+            });
+        }
+        let mut needed: Vec<[u8; 32]> = candidates
+            .iter()
             .filter(|id| {
                 let inflight = self.delivery.status(inv.type_id, id)
                     == ergo_p2p::delivery::ModifierStatus::Requested;
@@ -418,6 +448,10 @@ impl SyncCoordinator {
                     filt_received += 1;
                 }
                 !received
+            })
+            .filter(|id| {
+                inv.type_id != ModifierTypeId::BlockTransactions.as_byte()
+                    || self.section_copies.may_supply(id, &peer)
             })
             .copied()
             .collect();
@@ -435,6 +469,19 @@ impl SyncCoordinator {
                 .net_stats
                 .inv_ids_already_received
                 .saturating_add(filt_received);
+        }
+
+        if !is_header_inv && !self.side_headers.is_empty() {
+            let mut free = side_headers::ANNOUNCED_SLOTS
+                .saturating_sub(self.side_load(now).get(&peer).copied().unwrap_or(0));
+            needed.retain(|id| {
+                if !self.is_side_section(id) {
+                    return true;
+                }
+                let fits = free > 0;
+                free = free.saturating_sub(1);
+                fits
+            });
         }
 
         if needed.is_empty() {
@@ -497,6 +544,7 @@ impl SyncCoordinator {
         // a type other than the one requested finds no request and is
         // treated as unsolicited, leaving the real request outstanding.
         let action = self.delivery.on_received(type_id, &modifier_id, &peer);
+        self.delivery.note_answer(type_id, &modifier_id, &peer, now);
         match action {
             DeliveryAction::Accept => {
                 // Body-only streak reset: only an accepted block-BODY section
@@ -519,7 +567,18 @@ impl SyncCoordinator {
                     });
                     return actions;
                 }
+                if type_id == ModifierTypeId::BlockTransactions.as_byte() {
+                    if !self.section_copies.may_supply(&modifier_id, &peer) {
+                        // Not taken from this source now; the request to
+                        // others stays.
+                        self.delivery
+                            .release_answered(type_id, &modifier_id, &peer, now);
+                        return actions;
+                    }
+                    self.section_copies.note_peer_copy(modifier_id, &peer);
+                }
                 let delivered_body = ModifierTypeId::is_block_body_section(type_id);
+                self.delivery.note_section_size(type_id, data.len());
                 self.delivery.mark_received(type_id, &modifier_id);
                 // Scala `lastModifierGotTime` — any accepted modifier
                 // (header / body / tx) advances the connectivity clock
@@ -536,6 +595,13 @@ impl SyncCoordinator {
             }
             DeliveryAction::Ignore => {
                 return actions; // duplicate
+            }
+            DeliveryAction::RejectSpam
+                if type_id == ModifierTypeId::BlockTransactions.as_byte()
+                    && self.section_copies.is_tracked(&modifier_id) =>
+            {
+                // A late answer: neither taken nor penalized.
+                return actions;
             }
             DeliveryAction::RejectSpam => {
                 // A peer answering our request with the wrong modifier type
@@ -594,6 +660,10 @@ impl SyncCoordinator {
     /// Called after a header has been validated and persisted.
     /// Updates sync state. Only requests block sections once header chain
     /// is synced (matches Scala's isHeadersChainSynced gate).
+    ///
+    /// `is_best` tells whether the header became the best header. Any other
+    /// header is only taken within the bounds of `side_headers`.
+    #[allow(clippy::too_many_arguments)]
     pub fn on_header_validated(
         &mut self,
         peer: PeerId,
@@ -601,6 +671,7 @@ impl SyncCoordinator {
         height: u32,
         header_timestamp_ms: u64,
         expected_sections: ExpectedSections,
+        is_best: bool,
         now: Instant,
     ) -> Vec<Action> {
         let mut actions = Vec::new();
@@ -654,56 +725,260 @@ impl SyncCoordinator {
         if height <= self.sync_state.best_full_block_height() {
             return actions;
         }
-        self.sync_state.add_pending_block(height, header_id);
-        self.assembly
-            .register_header(expected_sections.clone(), self.requires_proofs);
+        if is_best {
+            self.side_headers.remove(&header_id);
+            self.sync_state.add_pending_block(height, header_id);
+            self.assembly
+                .register_header(expected_sections.clone(), self.requires_proofs);
+        } else if !self.register_side_header(peer, height, &expected_sections) {
+            return actions;
+        }
 
         // Request block sections if within download window.
-        let within_window = height
-            <= self
-                .sync_state
-                .best_full_block_height()
-                .saturating_add(self.sync_state.download_window() as u32);
+        if height <= self.download_limit() {
+            actions.extend(self.request_block_from(peer, &expected_sections, now));
+        }
 
-        if within_window {
-            let mut section_requests = vec![
-                (
-                    ModifierTypeId::BlockTransactions.as_byte(),
-                    expected_sections.transactions_id,
-                ),
-                (
-                    ModifierTypeId::Extension.as_byte(),
-                    expected_sections.extension_id,
-                ),
-            ];
-            // Digest-verifier (Mode 5): also request the ADProofs section, which
-            // the digest block-apply path needs to verify the UTXO transition
-            // (Scala ToDownloadProcessor requiredModifiersForHeader = sectionIds).
-            if self.requires_proofs {
-                section_requests.push((
-                    ModifierTypeId::ADProofs.as_byte(),
-                    expected_sections.ad_proofs_id,
-                ));
+        actions
+    }
+
+    /// Highest height whose sections are requested now, as in
+    /// [`blocks_to_download`](ergo_p2p::sync::SyncState::blocks_to_download).
+    fn download_limit(&self) -> u32 {
+        self.sync_state
+            .best_full_block_height()
+            .max(self.sync_state.prune_sentinel().saturating_sub(1))
+            .saturating_add(self.sync_state.download_window() as u32)
+    }
+
+    /// Make a header beside the best chain pending if the bounds allow it.
+    fn register_side_header(
+        &mut self,
+        peer: PeerId,
+        height: u32,
+        expected: &ExpectedSections,
+    ) -> bool {
+        let header_id = expected.header_id;
+        if self.assembly.expected_section_ids(&header_id).is_some() {
+            self.side_headers.note_announcer(&header_id, peer);
+            return true;
+        }
+        if height > self.download_limit() {
+            return false;
+        }
+        // The peer that delivered the header is not the only one that can have
+        // announced it, and any of them may vouch for it.
+        let others = self.side_headers.announced_by(&header_id);
+        let admission = std::iter::once(&peer)
+            .chain(&others)
+            .map(|announcer| self.side_headers.admit(height, header_id, *announcer))
+            .find(|admission| *admission != Admission::Refused);
+        match admission {
+            Some(Admission::Replaced(old)) => self.drop_pending(|id| *id == old),
+            Some(_) => {}
+            None => return false,
+        }
+        for announcer in others {
+            self.side_headers.note_announcer(&header_id, announcer);
+        }
+        self.sync_state.add_pending_block(height, header_id);
+        self.assembly
+            .register_header(expected.clone(), self.requires_proofs);
+        true
+    }
+
+    /// Make the blocks of a branch beside the best-header chain pending and
+    /// request them like that chain's blocks. A few such branches are kept;
+    /// the oldest one is dropped.
+    pub(crate) fn register_chosen_branch(
+        &mut self,
+        blocks: Vec<(u32, ExpectedSections)>,
+        chain: &dyn ChainView,
+    ) {
+        self.release_best_chain(chain);
+        let expired = self.side_headers.begin_choice();
+        self.drop_pending(|id| expired.contains(id));
+        for (height, expected) in blocks {
+            self.side_headers.choose(height, expected.header_id);
+            self.sync_state
+                .add_fork_pending_block(height, expected.header_id);
+            self.assembly
+                .register_header(expected, self.requires_proofs);
+        }
+    }
+
+    /// Replace the set of connected peers this node dialed.
+    pub fn set_dialed(&mut self, peers: &[PeerId]) {
+        self.section_copies.set_dialed(peers.iter().copied());
+        self.side_headers.set_dialed(peers.iter().copied());
+    }
+
+    /// Whether this node dialed `peer`.
+    pub(crate) fn is_dialed(&self, peer: &PeerId) -> bool {
+        self.section_copies.is_dialed(peer)
+    }
+
+    /// Drop pending blocks and everything kept about them.
+    pub(crate) fn drop_pending(&mut self, mut drop: impl FnMut(&[u8; 32]) -> bool) {
+        self.sync_state.retain_pending_blocks(|block| {
+            let dropped = drop(&block.header_id);
+            if dropped {
+                self.assembly.remove(&block.header_id);
+                self.side_headers.remove(&block.header_id);
             }
+            !dropped
+        });
+    }
 
-            for (type_id, section_id) in section_requests {
-                let registered = self.delivery.request(peer, type_id, &[section_id], now);
-                if !registered.is_empty() {
-                    let request = InvData {
-                        type_id,
-                        ids: registered,
-                    };
-                    if let Ok(payload) = message::serialize_inv(&request) {
-                        actions.push(Action::SendToPeer {
-                            peer,
-                            code: message::CODE_REQUEST_MODIFIER,
-                            payload,
-                        });
-                    }
+    /// A peer announced headers this node may already hold. A node announces
+    /// the header of a block it applied, so the peer can supply the block.
+    /// Make such a header pending if it is not yet.
+    fn note_announced_headers(
+        &mut self,
+        peer: PeerId,
+        ids: &[[u8; 32]],
+        chain: &dyn ChainView,
+        now: Instant,
+    ) -> Vec<Action> {
+        let mut actions = Vec::new();
+        if !self.sync_state.headers_chain_synced() || self.should_skip_block_sections() {
+            return actions;
+        }
+        self.side_headers.note_announced(peer, ids);
+        let lowest = self
+            .sync_state
+            .best_full_block_height()
+            .saturating_add(1)
+            .max(self.sync_state.prune_sentinel());
+        for id in ids {
+            if self.assembly.expected_section_ids(id).is_some() {
+                self.side_headers.note_announcer(id, peer);
+                continue;
+            }
+            let Some(height) = chain
+                .header_height_for(id)
+                .filter(|h| (lowest..=self.download_limit()).contains(h))
+            else {
+                continue;
+            };
+            let is_best = chain.is_on_best_chain(id);
+            if (!is_best && !self.side_headers.has_allowance(height, &peer)) || chain.is_invalid(id)
+            {
+                continue;
+            }
+            let Some(expected) = stored_sections(chain, id) else {
+                continue;
+            };
+            if is_best {
+                self.sync_state.add_pending_block(height, *id);
+                self.assembly
+                    .register_header(expected.clone(), self.requires_proofs);
+            } else if !self.register_side_header(peer, height, &expected) {
+                continue;
+            }
+            actions.extend(self.request_block_from(peer, &expected, now));
+        }
+        actions
+    }
+
+    /// Whether `section_id` belongs to a best-chain block that is still to be
+    /// applied. Its header is made pending; it is not registered yet when the
+    /// best chain has just changed.
+    fn register_best_chain_section(
+        &mut self,
+        section_id: &[u8; 32],
+        chain: &dyn ChainView,
+    ) -> bool {
+        if !self.sync_state.headers_chain_synced() {
+            return false;
+        }
+        let best_full = self.sync_state.best_full_block_height();
+        let Some(height) = chain
+            .get_section_height(section_id)
+            .filter(|h| *h > best_full && *h <= self.download_limit())
+        else {
+            return false;
+        };
+        let ergo_state::chain::HeightLookup::Dense(header_id) = chain.header_id_at_height(height)
+        else {
+            return false;
+        };
+        let Some(expected) = stored_sections(chain, &header_id) else {
+            return false;
+        };
+        if ![
+            expected.transactions_id,
+            expected.extension_id,
+            expected.ad_proofs_id,
+        ]
+        .contains(section_id)
+            || chain.is_invalid(&header_id)
+        {
+            return false;
+        }
+        self.sync_state.add_pending_block(height, header_id);
+        self.assembly
+            .register_header(expected, self.requires_proofs);
+        true
+    }
+
+    /// Whether this section belongs to a pending header beside the best chain.
+    pub fn is_side_section(&self, section_id: &[u8; 32]) -> bool {
+        self.assembly
+            .identify_section(section_id)
+            .is_some_and(|(_, header_id)| self.side_headers.contains(&header_id))
+    }
+
+    /// Request every section this node needs of a pending block from the peer
+    /// that announced it.
+    fn request_block_from(
+        &mut self,
+        peer: PeerId,
+        expected: &ExpectedSections,
+        now: Instant,
+    ) -> Vec<Action> {
+        let mut actions = Vec::new();
+        let mut section_requests = vec![
+            (
+                ModifierTypeId::BlockTransactions.as_byte(),
+                expected.transactions_id,
+            ),
+            (ModifierTypeId::Extension.as_byte(), expected.extension_id),
+        ];
+        // Digest-verifier (Mode 5): also request the ADProofs section, which
+        // the digest block-apply path needs to verify the UTXO transition
+        // (Scala ToDownloadProcessor requiredModifiersForHeader = sectionIds).
+        if self.requires_proofs {
+            section_requests.push((ModifierTypeId::ADProofs.as_byte(), expected.ad_proofs_id));
+        }
+        if self.side_headers.contains(&expected.header_id)
+            && self.side_load(now).get(&peer).copied().unwrap_or(0) + section_requests.len()
+                > side_headers::ANNOUNCED_SLOTS
+        {
+            // The next request round takes it up.
+            return actions;
+        }
+        for (type_id, section_id) in section_requests {
+            if type_id == ModifierTypeId::BlockTransactions.as_byte()
+                && !self.section_copies.may_supply(&section_id, &peer)
+            {
+                continue;
+            }
+            let registered = self.delivery.request(peer, type_id, &[section_id], now);
+            if !registered.is_empty() {
+                let request = InvData {
+                    type_id,
+                    ids: registered,
+                };
+                if let Ok(payload) = message::serialize_inv(&request) {
+                    actions.push(Action::SendToPeer {
+                        peer,
+                        code: message::CODE_REQUEST_MODIFIER,
+                        payload,
+                    });
                 }
             }
         }
-
         actions
     }
 
@@ -712,6 +987,7 @@ impl SyncCoordinator {
         self.sync_state.retain_pending_blocks(|block| {
             if block.height <= height {
                 self.assembly.remove(&block.header_id);
+                self.side_headers.remove(&block.header_id);
                 false
             } else {
                 true
@@ -724,13 +1000,20 @@ impl SyncCoordinator {
     /// Drop pending downloads and assembly registrations outside the selected
     /// best-header chain after promotion or rollback.
     pub fn prune_pending_to_best_chain(&mut self, chain: &dyn ChainView) {
-        self.sync_state.retain_pending_blocks(|b| {
-            let keep = chain.is_on_best_chain(&b.header_id);
-            if !keep {
-                self.assembly.remove(&b.header_id);
-            }
-            keep
-        });
+        self.drop_pending(|id| !chain.is_on_best_chain(id));
+        self.release_best_chain(chain);
+    }
+
+    /// While messages wait to be handled, `read_to` is when the last one
+    /// handled had arrived; `None` when none wait. What peers sent since then
+    /// is here, so the time it waits for this node is not held against them.
+    pub fn set_messages_read_to(&mut self, read_to: Option<Instant>) {
+        self.messages_read_to = read_to;
+    }
+
+    /// The moment up to which every message that arrived has been handled.
+    pub(super) fn read_to(&self, now: Instant) -> Instant {
+        self.messages_read_to.map_or(now, |at| at.min(now))
     }
 
     /// Check for delivery timeouts and re-request from alternative peers.
@@ -744,16 +1027,22 @@ impl SyncCoordinator {
     /// on the Scala connectivity gate: only modifiers whose
     /// `request_time >= last_modifier_got_time` (nothing accepted from
     /// anywhere since the request) attract a penalty. Soft timeouts still
-    /// re-request.
+    /// re-request. A section of a block beside the best-header chain never
+    /// does, nor one of a height where the peer may hold another block.
     pub fn check_timeouts(&mut self, now: Instant, eligible_peers: &[PeerId]) -> Vec<Action> {
         let mut actions = Vec::new();
         self.tx_sources.release_held_off(now);
         self.tx_sources.resume_deferred();
         let result = self
             .delivery
-            .check_timeouts_gated(now, self.last_modifier_got_time);
+            .check_timeouts_gated(self.read_to(now), self.last_modifier_got_time);
 
+        let header_type = ModifierTypeId::Header.as_byte();
         let tx_type = ModifierTypeId::Transaction.as_byte();
+        // After the timeouts, which take what is overdue.
+        for (peer, ids) in self.delivery.headers_to_ask_again(now) {
+            actions.extend(super::scheduling::request_message(peer, header_type, ids));
+        }
         let mut all_retryable: Vec<ergo_p2p::delivery::ModifierKey> = Vec::new();
         let mut failed_peers: Vec<PeerId> = Vec::new();
         for (failed_peer, ids) in &result.retryable {
@@ -786,7 +1075,7 @@ impl SyncCoordinator {
             let hard_ids: Vec<ergo_p2p::delivery::ModifierKey> = block_ids
                 .iter()
                 .copied()
-                .filter(|id| result.penalize.contains(id))
+                .filter(|key| result.penalize.contains(key) && !self.is_off_chain_section(key))
                 .collect();
             if !hard_ids.is_empty() {
                 actions.push(Action::Penalize {
@@ -833,6 +1122,21 @@ impl SyncCoordinator {
                 .filter(|p| !failed_peers.contains(p))
                 .collect();
             actions.extend(self.rerequest_modifiers_bucketed(&all_retryable, &non_failed, now));
+            // Without another peer a header is asked of the same one, as in
+            // Scala's `checkDelivery`. It would otherwise wait for the next
+            // SyncInfo of the peer.
+            if non_failed.is_empty() {
+                for (peer, ids) in &result.retryable {
+                    let headers: Vec<_> = ids
+                        .iter()
+                        .copied()
+                        .filter(|key| key.0 == header_type && all_retryable.contains(key))
+                        .collect();
+                    if eligible_peers.contains(peer) {
+                        actions.extend(self.rerequest_modifiers_bucketed(&headers, &[*peer], now));
+                    }
+                }
+            }
         }
 
         if !result.exhausted.is_empty() {
@@ -866,6 +1170,7 @@ impl SyncCoordinator {
         self.peer_sync.remove(peer);
         self.tip_work_checks.remove(peer);
         self.tx_sources.forget_peer(peer);
+        self.side_headers.forget_peer(peer);
         let mut result = self.delivery.cancel_peer(peer, now);
         // Transactions move on to another peer that announced them, as on a
         // timeout; only block modifiers are reassigned below.
@@ -898,6 +1203,19 @@ impl SyncCoordinator {
         }
         actions
     }
+}
+
+/// The section ids of a stored header.
+fn stored_sections(chain: &dyn ChainView, header_id: &[u8; 32]) -> Option<ExpectedSections> {
+    let bytes = chain.header_bytes(header_id)?;
+    let header =
+        ergo_ser::header::read_header(&mut ergo_primitives::reader::VlqReader::new(&bytes)).ok()?;
+    Some(ExpectedSections::from_header(
+        header_id,
+        header.transactions_root.as_bytes(),
+        header.extension_root.as_bytes(),
+        header.ad_proofs_root.as_bytes(),
+    ))
 }
 
 fn parsed_header_id(header: &ergo_ser::header::Header, bytes: &[u8]) -> [u8; 32] {

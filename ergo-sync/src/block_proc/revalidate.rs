@@ -139,7 +139,11 @@ pub fn revalidate_block(
     let transactions_bytes = section(102, expected.transactions_id)?;
     let (block_txs, group_elements) =
         read_block_transactions_with_group_elements(&mut VlqReader::new(&transactions_bytes))
-            .map_err(|e| BlockProcessError::Deserialize(format!("block_transactions: {e:?}")))?;
+            .map_err(|e| {
+                BlockProcessError::Deserialize(format!(
+                    "this version does not read the stored transactions: {e}"
+                ))
+            })?;
     let extension_bytes = section(108, expected.extension_id)?;
     let extension = read_extension(&mut VlqReader::new(&extension_bytes))
         .map_err(|e| BlockProcessError::Deserialize(format!("extension: {e:?}")))?;

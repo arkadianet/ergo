@@ -15,6 +15,7 @@ fn applying_blocks_cleans_siblings_but_keeps_future_headers() {
         1001,
         1,
         ExpectedSections::from_header(&future, &[0; 32], &[0; 32], &[0; 32]),
+        true,
         now,
     );
     for height in 1u32..=1000 {
@@ -30,6 +31,7 @@ fn applying_blocks_cleans_siblings_but_keeps_future_headers() {
                 height,
                 1,
                 ExpectedSections::from_header(&id, &[0; 32], &[0; 32], &[0; 32]),
+                id == main,
                 now,
             );
         }
@@ -49,6 +51,7 @@ fn applying_blocks_cleans_siblings_but_keeps_future_headers() {
         1000,
         1,
         ExpectedSections::from_header(&side, &[0; 32], &[0; 32], &[0; 32]),
+        false,
         now,
     );
     coordinator.on_block_applied([1; 32], 1000);

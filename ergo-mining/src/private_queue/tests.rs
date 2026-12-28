@@ -1,10 +1,11 @@
 use super::*;
+use ergo_primitives::reader::VlqReader;
 use ergo_primitives::writer::VlqWriter;
 use ergo_ser::ergo_box::ErgoBoxCandidate;
 use ergo_ser::ergo_tree::read_ergo_tree;
 use ergo_ser::input::{ContextExtension, Input, SpendingProof};
 use ergo_ser::register::AdditionalRegisters;
-use ergo_ser::transaction::{write_transaction, Transaction};
+use ergo_ser::transaction::{read_transaction, transaction_id, write_transaction, Transaction};
 
 /// Rollback window used by tests that do not exercise settlement.
 const WINDOW: u32 = 200;

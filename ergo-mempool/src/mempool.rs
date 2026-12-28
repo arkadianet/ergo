@@ -35,6 +35,8 @@ use crate::weight::WeightFunction;
 use crate::weight::WeightInputs;
 use crate::MempoolObserver;
 
+mod rebroadcast;
+
 /// One member of an assembled package: a fully-validated transaction whose
 /// facts (weight, cost, materialized outputs) are known, ready for the atomic
 /// multi-insert in [`Mempool::commit_package`]. Held ancestors contribute
@@ -443,6 +445,7 @@ impl Mempool {
             _ => None,
         };
         let mut held_out: Option<admission::HeldCandidate> = None;
+        let mut block_form: Option<Vec<u8>> = None;
         let (mut outcome, mut actions) = {
             let mut cx = admission::AdmissionCtx {
                 tip_ctx,
@@ -460,8 +463,11 @@ impl Mempool {
                 &mut cx,
                 validator,
                 &mut held_out,
+                &mut block_form,
             )
         };
+        // Staging, packages and the unresolved cache keep the block form too.
+        let tx_bytes = block_form.as_deref().unwrap_or(tx_bytes);
         // Emit the PARENT admission's tracing/observer BEFORE any staging
         // side effect, so resolution's own per-child tracing (emitted inside
         // `resolve_orphans`) is not double-counted against this outcome.
@@ -547,7 +553,7 @@ impl Mempool {
                         // from a cheap structural peek — `Validated` doesn't
                         // carry them.
                         let data_inputs = validator
-                            .peek_structure(tx_bytes)
+                            .peek_structure(tx_bytes, tip_ctx.tx_context.activated_script_version)
                             .map(|s| s.data_input_box_ids)
                             .unwrap_or_default();
                         self.stage_held_candidate(hc, tx_bytes, data_inputs, &source, now, tip_ctx);
@@ -611,7 +617,8 @@ impl Mempool {
         tip_ctx: &admission::TipContext<'_>,
         validator: &V,
     ) {
-        let Ok(s) = validator.peek_structure(tx_bytes) else {
+        let Ok(s) = validator.peek_structure(tx_bytes, tip_ctx.tx_context.activated_script_version)
+        else {
             return; // unparseable — nothing to stage (admission already handled)
         };
         let missing = self.missing_inputs(&s.input_box_ids, tip_ctx.utxo);
@@ -775,6 +782,7 @@ impl Mempool {
             // not short-circuit this re-validation as RecentlyUnresolved.
             self.unresolved.remove(&bytes);
             let mut held_out: Option<admission::HeldCandidate> = None;
+            let mut block_form: Option<Vec<u8>> = None;
             let (outcome, child_actions) = {
                 let mut cx = admission::AdmissionCtx {
                     tip_ctx,
@@ -792,8 +800,10 @@ impl Mempool {
                     &mut cx,
                     validator,
                     &mut held_out,
+                    &mut block_form,
                 )
             };
+            let bytes = block_form.map_or(bytes, Arc::from);
             emit_tracing_for_admission(
                 &outcome,
                 &child_actions,
@@ -912,7 +922,9 @@ impl Mempool {
         validator: &V,
     ) -> Option<(AdmissionOutcome, Vec<MempoolAction>)> {
         let rejected = |reason| (AdmissionOutcome::Rejected { reason }, Vec::new());
-        let s = validator.peek_structure(c_bytes).ok()?;
+        let s = validator
+            .peek_structure(c_bytes, tip_ctx.tx_context.activated_script_version)
+            .ok()?;
         // Walk up to the HELD staged ancestors, ancestors-first. `None` if a
         // missing input has no held creator (a plain orphan) or the walk
         // exceeds `max_package_txs` / `max_family_depth`.
@@ -1874,9 +1886,8 @@ impl Mempool {
         let mut rechecked: usize = 0;
         let mut removed_for_actions: Vec<TxId> = Vec::new();
         // Ids that PASSED recheck this pass (verdict Ok — all inputs in place),
-        // in visit (oldest-`last_checked_at` first) order. The re-broadcast
-        // candidate set; filtered to those still pooled (not cascade-evicted by
-        // a later tx) below.
+        // in visit (oldest-`last_checked_at` first) order: what `rebroadcast`
+        // chooses from.
         let mut passed_ids: Vec<TxId> = Vec::new();
 
         for (_, id) in ids {
@@ -1928,37 +1939,10 @@ impl Mempool {
             EvictionReason::DependencyRemoved,
         );
 
-        // Re-broadcast half of Scala `MempoolAuditor.rebroadcastTransactions`:
-        // after the eviction pass, re-advertise up to `rebroadcast_count`
-        // SURVIVORS — txs that PASSED recheck this pass (verdict Ok, so all
-        // inputs resolve: the exact `inputIds.forall(boxById(_).isDefined)`
-        // precondition Scala re-broadcasts under) and are still pooled. Scala
-        // selects `random(rebroadcastCount)`; we reuse the pass's
-        // oldest-`last_checked_at` visit order, which is functionally equivalent
-        // for load-spreading and is deterministic/testable: a cost-capped pass
-        // refreshes only its rechecked survivors' clocks, so coverage rotates
-        // across blocks. Excluded: evicted txs (revoked above), kept-but-failed
-        // txs (unresolved/Other — inputs NOT in place), and the budget-deferred
-        // tail (never rechecked this pass). Reuses the survivor set the loop
-        // already established — no extra validation pass.
-        let rebroadcast_count = self.config.rebroadcast_count;
-        if rebroadcast_count > 0 {
-            let mut rebroadcast = 0usize;
-            for id in passed_ids {
-                if rebroadcast >= rebroadcast_count {
-                    break;
-                }
-                // A passed id can still be cascade-evicted by a LATER tx's
-                // hard-invalid removal; only still-pooled survivors are relayed.
-                if self.pool.contains(&id) {
-                    actions.push(MempoolAction::BroadcastInv {
-                        tx_id: id,
-                        except: None,
-                    });
-                    rebroadcast += 1;
-                }
-            }
-        }
+        // The counterpart of Scala's `MempoolAuditor.rebroadcastTransactions`.
+        // Left out: evicted transactions, and those kept although an input is
+        // not in place.
+        actions.extend(self.rebroadcast(passed_ids, now, tip_ctx, validator));
 
         emit_tracing_for_pool_actions(&actions, self.observer.as_deref(), self.tip);
         info!(

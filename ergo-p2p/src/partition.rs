@@ -85,6 +85,9 @@ impl Default for BucketConfig {
 ///   once the first batch is in-flight (matches Scala: one bucket per
 ///   peer per call).
 ///
+/// `room` is how many ids of a type a peer can take now; a bucket is no larger,
+/// and a peer without room gets none.
+///
 /// # Determinism
 /// Peers are iterated in input order. Callers must pre-sort (typically
 /// by `SocketAddr`). Types are iterated in ascending `u8` order via
@@ -94,6 +97,7 @@ pub fn distribute(
     modifiers_by_type: &BTreeMap<u8, Vec<[u8; 32]>>,
     round: u64,
     cfg: BucketConfig,
+    room: impl Fn(&PeerId, u8) -> usize,
 ) -> Vec<Bucket> {
     if peers.is_empty() || modifiers_by_type.values().all(|v| v.is_empty()) {
         return Vec::new();
@@ -126,15 +130,15 @@ pub fn distribute(
         let mut peer_idx = 0usize;
         while cursor < ids.len() && peer_idx < rotated.len() {
             let peer = rotated[peer_idx];
+            peer_idx += 1;
             let remaining = ids.len() - cursor;
-            let take = remaining.min(cfg.max_per_bucket);
+            let take = remaining.min(cfg.max_per_bucket).min(room(&peer, type_id));
             if take == 0 {
-                break;
+                continue;
             }
             let bucket_ids: Vec<[u8; 32]> = ids[cursor..cursor + take].to_vec();
             out.push(((peer, type_id), bucket_ids));
             cursor += take;
-            peer_idx += 1;
         }
     }
 
@@ -146,6 +150,24 @@ mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
+    #[test]
+    fn a_bucket_is_no_larger_than_the_room_of_its_peer() {
+        let peers = [peer(1), peer(2), peer(3)];
+        let mods = make_mods(&[(TX, 20), (EXT, 2)]);
+        let room = |p: &PeerId, t: u8| match (p.port(), t) {
+            (1, TX) => 3,
+            (2, _) => 0,
+            _ => 100,
+        };
+        let out = distribute(&peers, &mods, 0, BucketConfig::default(), room);
+        let sizes: Vec<_> = out
+            .iter()
+            .map(|((p, t), ids)| (p.port(), *t, ids.len()))
+            .collect();
+        assert_eq!(sizes, [(1, TX, 3), (3, TX, 12), (1, EXT, 2)]);
+        assert_eq!(out[1].1[0], mods[&TX][3], "the lowest ids go out first");
+    }
+
     fn peer(port: u16) -> PeerId {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), port)
     }
@@ -156,6 +178,7 @@ mod tests {
 
     const TX: u8 = 102;
     const EXT: u8 = 108;
+    const ANY: fn(&PeerId, u8) -> usize = |_, _| usize::MAX;
 
     fn make_mods(types: &[(u8, usize)]) -> BTreeMap<u8, Vec<[u8; 32]>> {
         let mut out = BTreeMap::new();
@@ -177,10 +200,10 @@ mod tests {
     fn distribute_degenerate_empty_peers() {
         // Safety: must not panic on modulo by zero.
         let mods = make_mods(&[(TX, 10)]);
-        let out = distribute(&[], &mods, 0, BucketConfig::default());
+        let out = distribute(&[], &mods, 0, BucketConfig::default(), ANY);
         assert!(out.is_empty(), "empty peers → empty buckets");
 
-        let out = distribute(&[], &mods, 42, BucketConfig::default());
+        let out = distribute(&[], &mods, 42, BucketConfig::default(), ANY);
         assert!(
             out.is_empty(),
             "empty peers with non-zero round → still empty"
@@ -191,7 +214,7 @@ mod tests {
     fn distribute_degenerate_empty_modifiers() {
         let peers = vec![peer(9030), peer(9031)];
         let mods = BTreeMap::new();
-        let out = distribute(&peers, &mods, 0, BucketConfig::default());
+        let out = distribute(&peers, &mods, 0, BucketConfig::default(), ANY);
         assert!(out.is_empty(), "empty modifiers → empty buckets");
     }
 
@@ -201,7 +224,7 @@ mod tests {
         let mut mods = BTreeMap::new();
         mods.insert(TX, Vec::new());
         mods.insert(EXT, Vec::new());
-        let out = distribute(&peers, &mods, 0, BucketConfig::default());
+        let out = distribute(&peers, &mods, 0, BucketConfig::default(), ANY);
         assert!(
             out.is_empty(),
             "map populated but all vecs empty → empty buckets, got {out:?}"
@@ -217,7 +240,7 @@ mod tests {
         // remaining 0, so peer 1 + 2 get nothing for tx. Same for ext.
         let peers = vec![peer(9030), peer(9031), peer(9032)];
         let mods = make_mods(&[(TX, 12), (EXT, 12)]);
-        let out = distribute(&peers, &mods, 0, BucketConfig::default());
+        let out = distribute(&peers, &mods, 0, BucketConfig::default(), ANY);
 
         // 12 tx / 12-per-peer = 1 peer takes the whole tx bucket.
         // Same for ext. So 2 buckets total.
@@ -243,7 +266,7 @@ mod tests {
         // peer 2 gets 6. 3 buckets. Remaining 0.
         let peers = vec![peer(9030), peer(9031), peer(9032)];
         let mods = make_mods(&[(TX, 30)]);
-        let out = distribute(&peers, &mods, 0, BucketConfig::default());
+        let out = distribute(&peers, &mods, 0, BucketConfig::default(), ANY);
         assert_eq!(out.len(), 3);
         assert_eq!(out[0].1.len(), 12);
         assert_eq!(out[1].1.len(), 12);
@@ -269,7 +292,7 @@ mod tests {
         // recovery is the caller's contract.
         let peers = vec![peer(9030), peer(9031)];
         let mods = make_mods(&[(TX, 40)]);
-        let first = distribute(&peers, &mods, 0, BucketConfig::default());
+        let first = distribute(&peers, &mods, 0, BucketConfig::default(), ANY);
         assert_eq!(first.len(), 2);
         assert_eq!(
             first.iter().map(|(_, ids)| ids.len()).sum::<usize>(),
@@ -293,7 +316,7 @@ mod tests {
 
         let mut mods2 = BTreeMap::new();
         mods2.insert(TX, remaining);
-        let second = distribute(&peers, &mods2, 1, BucketConfig::default());
+        let second = distribute(&peers, &mods2, 1, BucketConfig::default(), ANY);
         let second_total: usize = second.iter().map(|(_, ids)| ids.len()).sum();
         assert_eq!(second_total, 16, "second call covers all 16 remaining");
     }
@@ -304,7 +327,7 @@ mod tests {
         // requires emission. Single bucket with all 5 IDs.
         let peers = vec![peer(9030), peer(9031), peer(9032)];
         let mods = make_mods(&[(TX, 5)]);
-        let out = distribute(&peers, &mods, 0, BucketConfig::default());
+        let out = distribute(&peers, &mods, 0, BucketConfig::default(), ANY);
         assert_eq!(out.len(), 1, "small pending → one partial bucket, not zero");
         assert_eq!(out[0].1.len(), 5);
     }
@@ -315,9 +338,9 @@ mod tests {
         let peers = vec![peer(9030), peer(9031), peer(9032)];
         let mods = make_mods(&[(TX, 5)]);
 
-        let r0 = distribute(&peers, &mods, 0, BucketConfig::default());
-        let r1 = distribute(&peers, &mods, 1, BucketConfig::default());
-        let r2 = distribute(&peers, &mods, 2, BucketConfig::default());
+        let r0 = distribute(&peers, &mods, 0, BucketConfig::default(), ANY);
+        let r1 = distribute(&peers, &mods, 1, BucketConfig::default(), ANY);
+        let r2 = distribute(&peers, &mods, 2, BucketConfig::default(), ANY);
 
         assert_eq!(r0[0].0 .0, peers[0]);
         assert_eq!(r1[0].0 .0, peers[1]);
@@ -329,7 +352,7 @@ mod tests {
         // Globally: all tx buckets emitted before any ext bucket.
         let peers = vec![peer(9030), peer(9031)];
         let mods = make_mods(&[(TX, 15), (EXT, 15)]);
-        let out = distribute(&peers, &mods, 0, BucketConfig::default());
+        let out = distribute(&peers, &mods, 0, BucketConfig::default(), ANY);
 
         let first_ext_idx = out
             .iter()
@@ -349,7 +372,7 @@ mod tests {
         // buckets should preserve that order within each bucket.
         let peers = vec![peer(9030)];
         let mods = make_mods(&[(TX, 10)]);
-        let out = distribute(&peers, &mods, 0, BucketConfig::default());
+        let out = distribute(&peers, &mods, 0, BucketConfig::default(), ANY);
         assert_eq!(out.len(), 1);
         let expected: Vec<_> = (1..=10u8).map(mk).collect();
         assert_eq!(out[0].1, expected);
@@ -360,7 +383,7 @@ mod tests {
         // Invariant: every input ID appears in AT MOST one bucket.
         let peers = vec![peer(9030), peer(9031), peer(9032)];
         let mods = make_mods(&[(TX, 20), (EXT, 20)]);
-        let out = distribute(&peers, &mods, 0, BucketConfig::default());
+        let out = distribute(&peers, &mods, 0, BucketConfig::default(), ANY);
 
         let mut seen = std::collections::HashSet::new();
         for (_, ids) in &out {
@@ -375,7 +398,7 @@ mod tests {
         // 1 peer + 5 tx + 5 ext → 2 buckets, both to that peer.
         let peers = vec![peer(9030)];
         let mods = make_mods(&[(TX, 5), (EXT, 5)]);
-        let out = distribute(&peers, &mods, 0, BucketConfig::default());
+        let out = distribute(&peers, &mods, 0, BucketConfig::default(), ANY);
         assert_eq!(out.len(), 2);
         assert!(out.iter().all(|((p, _), _)| *p == peers[0]));
     }

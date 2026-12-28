@@ -34,8 +34,10 @@ fn values_size(values: &[SigmaValue], seen: &mut Seen) -> usize {
 
 fn value_size(value: &SigmaValue, seen: &mut Seen) -> usize {
     match value {
+        SigmaValue::Tuple(items) => items
+            .allocated()
+            .saturating_add(values_size(items.with_data(), seen)),
         SigmaValue::Coll(CollValue::Values(items))
-        | SigmaValue::Tuple(items)
         | SigmaValue::ConcreteCollection { items, .. } => {
             vector_size(items).saturating_add(values_size(items, seen))
         }
@@ -45,8 +47,7 @@ fn value_size(value: &SigmaValue, seen: &mut Seen) -> usize {
         }
         SigmaValue::CanonicalBoxBytes {
             bytes,
-            canonical_bytes,
-            legacy_bytes,
+            written,
             read_store,
         } => {
             let cached_size = |cached: &Result<Vec<u8>, ergo_ser::error::WriteError>| match cached {
@@ -82,8 +83,9 @@ fn value_size(value: &SigmaValue, seen: &mut Seen) -> usize {
             });
             bytes
                 .capacity()
-                .saturating_add(cached_size(canonical_bytes))
-                .saturating_add(legacy_bytes.as_ref().map_or(0, cached_size))
+                .saturating_add(cached_size(&written.canonical_bytes))
+                .saturating_add(written.legacy_bytes.as_ref().map_or(0, cached_size))
+                .saturating_add(size_of::<ergo_ser::sigma_value::WrittenBox>())
                 .saturating_add(read_store.own_allocation())
                 .saturating_add(kept)
                 .saturating_add(parsed)
@@ -96,9 +98,10 @@ fn value_size(value: &SigmaValue, seen: &mut Seen) -> usize {
         SigmaValue::Unevaluated(expr) => size_of::<Expr>().saturating_add(expr_size(expr, seen)),
         SigmaValue::Str(value) => value.capacity(),
         SigmaValue::BigInt(value) => (value.bits().div_ceil(8) as usize).saturating_mul(2),
-        SigmaValue::SigmaProp(value) => sigma_size(value),
+        SigmaValue::SigmaProp(value) => size_of::<SigmaBoolean>().saturating_add(sigma_size(value)),
         SigmaValue::AvlTree(value) => value.digest.capacity(),
         SigmaValue::Header(header, _, received) => size_of::<ergo_ser::header::Header>()
+            .saturating_add(32)
             .saturating_add(header.unparsed_bytes.capacity())
             .saturating_add(received.as_ref().map_or(0, |bytes| bytes.len())),
         _ => 0,

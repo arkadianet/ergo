@@ -39,6 +39,8 @@ pub struct MockValidator {
     /// `peek_structure`; absent an entry it falls back to deriving the
     /// projection from the plan (see `peek_structure`).
     structures: HashMap<Vec<u8>, MockStructure>,
+    /// Data input box ids `peek_structure` reports, keyed by raw bytes.
+    data_inputs: HashMap<Vec<u8>, Vec<Digest32>>,
     /// Counts calls to `validate(..)`. Used by tests that prove the
     /// admission pipeline short-circuited before full validation
     /// (e.g. below-min-fee gate).
@@ -77,6 +79,7 @@ impl MockValidator {
         Self {
             plans: HashMap::new(),
             structures: HashMap::new(),
+            data_inputs: HashMap::new(),
             validate_calls: std::cell::Cell::new(0),
             peek_fee_calls: std::cell::Cell::new(0),
         }
@@ -95,6 +98,12 @@ impl MockValidator {
         self
     }
 
+    /// Let `peek_structure` report data inputs for `bytes`.
+    pub fn data_inputs(mut self, bytes: impl Into<Vec<u8>>, box_ids: Vec<Digest32>) -> Self {
+        self.data_inputs.insert(bytes.into(), box_ids);
+        self
+    }
+
     pub fn validate_call_count(&self) -> usize {
         self.validate_calls.get()
     }
@@ -105,7 +114,7 @@ impl MockValidator {
 }
 
 impl Validator for MockValidator {
-    fn peek_fee(&self, tx_bytes: &[u8]) -> Result<PeekedTx, ValidationErr> {
+    fn peek_fee(&self, tx_bytes: &[u8], _: u8) -> Result<PeekedTx, ValidationErr> {
         self.peek_fee_calls.set(self.peek_fee_calls.get() + 1);
         // Mock reports (tx_id, fee) per the plan's overrides, or
         // falls back to the plan's result (successful validation's
@@ -128,16 +137,15 @@ impl Validator for MockValidator {
         })
     }
 
-    fn peek_structure(&self, tx_bytes: &[u8]) -> Result<PeekedStructure, ValidationErr> {
+    fn peek_structure(&self, tx_bytes: &[u8], _: u8) -> Result<PeekedStructure, ValidationErr> {
+        let data_input_box_ids = self.data_inputs.get(tx_bytes).cloned().unwrap_or_default();
         // A registered structure wins outright — the orphan-staging path.
         if let Some(s) = self.structures.get(tx_bytes) {
             return Ok(PeekedStructure {
                 tx_id: s.tx_id,
                 fee: s.fee,
                 input_box_ids: s.input_box_ids.clone(),
-                // The mock does not model data inputs; tests exercising
-                // data-input paths use the pool-aware probe instead.
-                data_input_box_ids: Vec::new(),
+                data_input_box_ids,
                 output_box_ids: s.output_box_ids.clone(),
             });
         }
@@ -159,7 +167,7 @@ impl Validator for MockValidator {
             tx_id: plan.peek_tx_id.unwrap_or(default_tx_id),
             fee: plan.peek_fee.unwrap_or(default_fee),
             input_box_ids: inputs,
-            data_input_box_ids: Vec::new(),
+            data_input_box_ids,
             output_box_ids: outputs,
         })
     }

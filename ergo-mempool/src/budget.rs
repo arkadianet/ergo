@@ -36,8 +36,32 @@
 //! work moves us TOWARD the reference node, not away from it.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 
 use crate::types::PeerId;
+
+/// Whom a peer's charge is recorded against, whatever port it connects from:
+/// its IPv4 address, or its IPv6 /48 network as for the connection limits.
+/// Peers on a loopback address are separate nodes of a local network and count
+/// one by one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Payer {
+    Address(IpAddr),
+    Local(PeerId),
+}
+
+impl Payer {
+    fn of(peer: &PeerId) -> Self {
+        match peer.ip().to_canonical() {
+            ip if ip.is_loopback() => Self::Local(*peer),
+            IpAddr::V6(ip) => {
+                let network = u128::from(ip) >> 80 << 80;
+                Self::Address(IpAddr::V6(network.into()))
+            }
+            ip => Self::Address(ip),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BudgetVerdict {
@@ -89,7 +113,7 @@ pub struct CostBudgets {
     remote_consumed: u64,
     /// Cost charged by LOCAL sources since the last reset.
     local_consumed: u64,
-    per_peer_consumed: HashMap<PeerId, u64>,
+    per_peer_consumed: HashMap<Payer, u64>,
 }
 
 impl CostBudgets {
@@ -120,7 +144,10 @@ impl CostBudgets {
     }
 
     pub fn peer_consumed(&self, peer: &PeerId) -> u64 {
-        self.per_peer_consumed.get(peer).copied().unwrap_or(0)
+        self.per_peer_consumed
+            .get(&Payer::of(peer))
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Raise `peer`'s charge for one declined transaction to
@@ -131,7 +158,7 @@ impl CostBudgets {
     pub fn charge_peer_decline_floor(&mut self, peer: PeerId, already_charged: u64) {
         let extra = MIN_DECLINED_TX_COST.saturating_sub(already_charged);
         if extra > 0 {
-            let slot = self.per_peer_consumed.entry(peer).or_insert(0);
+            let slot = self.per_peer_consumed.entry(Payer::of(&peer)).or_insert(0);
             *slot = slot.saturating_add(extra);
         }
     }
@@ -162,7 +189,7 @@ impl CostBudgets {
         match source {
             BudgetSource::Peer(p) => {
                 self.remote_consumed = self.remote_consumed.saturating_add(cost);
-                let slot = self.per_peer_consumed.entry(p).or_insert(0);
+                let slot = self.per_peer_consumed.entry(Payer::of(&p)).or_insert(0);
                 *slot = slot.saturating_add(cost);
             }
             BudgetSource::Local => {
@@ -224,10 +251,12 @@ impl CostBudgets {
         self.per_peer_consumed.clear();
     }
 
-    /// Drop per-peer bookkeeping on disconnect. The remote and local running
-    /// totals are unaffected — the work was still done this block.
+    /// A peer disconnected. What its address was charged stays until the next
+    /// block.
     pub fn forget_peer(&mut self, peer: &PeerId) {
-        self.per_peer_consumed.remove(peer);
+        if let payer @ Payer::Local(_) = Payer::of(peer) {
+            self.per_peer_consumed.remove(&payer);
+        }
     }
 }
 
@@ -336,16 +365,39 @@ mod tests {
     }
 
     #[test]
-    fn forget_peer_drops_per_peer_only() {
+    fn a_charge_belongs_to_the_address_until_the_next_block() {
+        let on = |ip: &str, port| SocketAddr::new(ip.parse().unwrap(), port);
+        for (first, again, other) in [
+            ("203.0.113.7", "203.0.113.7", "203.0.113.8"),
+            ("203.0.113.7", "::ffff:203.0.113.7", "::ffff:203.0.113.8"),
+            ("2001:db8::1", "2001:db8:0:ffff::1", "2001:db8:1::1"),
+        ] {
+            let mut b = budgets();
+            b.charge(BudgetSource::Peer(on(first, 9030)), 100);
+            b.forget_peer(&on(first, 9030));
+            let reconnected = BudgetSource::Peer(on(again, 41_000));
+            assert_eq!(
+                b.pre_admission_check(reconnected),
+                BudgetVerdict::PeerExhausted
+            );
+            assert_eq!(
+                b.pre_admission_check(BudgetSource::Peer(on(other, 9030))),
+                BudgetVerdict::Ok
+            );
+            b.reset();
+            assert_eq!(b.pre_admission_check(reconnected), BudgetVerdict::Ok);
+        }
+    }
+
+    #[test]
+    fn nodes_on_a_loopback_address_are_charged_one_by_one() {
         let mut b = budgets();
-        b.charge(src(1), 50);
+        b.charge(src(1), 100);
+        assert_eq!(b.pre_admission_check(src(1)), BudgetVerdict::PeerExhausted);
+        assert_eq!(b.pre_admission_check(src(2)), BudgetVerdict::Ok);
         b.forget_peer(&peer(1));
         assert_eq!(b.peer_consumed(&peer(1)), 0);
-        assert_eq!(
-            b.global_consumed(),
-            50,
-            "forget_peer does not rewind the running totals"
-        );
+        assert_eq!(b.global_consumed(), 100, "the work was still done");
     }
 
     #[test]

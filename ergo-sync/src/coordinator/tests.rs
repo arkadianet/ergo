@@ -5,6 +5,7 @@ use ergo_p2p::peer::SyncVersion;
 use ergo_p2p::types::{InvData, ModifierTypeId};
 use ergo_primitives::digest::blake2b256;
 use ergo_ser::modifier_id::ExpectedSections;
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
@@ -114,6 +115,17 @@ impl ChainView for MockChain {
     }
 }
 
+/// Make a block pending whose transactions section has the id `section`.
+fn register_block_with_section(coord: &mut SyncCoordinator, height: u32, section: [u8; 32]) {
+    let header_id = mk(0xEE);
+    let mut expected = ExpectedSections::from_header(&header_id, &mk(0xE1), &mk(0xE2), &mk(0xE3));
+    expected.transactions_id = section;
+    coord
+        .sync_state_mut()
+        .add_fork_pending_block(height, header_id);
+    coord.assembly_mut().register_header(expected, false);
+}
+
 // ----- happy path / scenario tests -----
 
 #[test]
@@ -164,7 +176,7 @@ fn on_inv_section_uses_has_block_section_not_has_header() {
     let mut chain = MockChain::new(10, 10);
     chain.known_headers.insert(mk(1)); // known as header
                                        // has_block_section returns false for everything in MockChain
-    chain.section_heights.insert(mk(1), 5);
+    register_block_with_section(&mut coord, 5, mk(1));
     let now = Instant::now();
     let p = peer(9030);
 
@@ -178,6 +190,40 @@ fn on_inv_section_uses_has_block_section_not_has_header() {
     // so mk(1) should be requested despite being a known header.
     assert!(actions.iter().any(|a| matches!(a, Action::SendToPeer { code, .. } if *code == message::CODE_REQUEST_MODIFIER)),
             "section Inv should request mk(1) because has_block_section is false");
+}
+
+#[test]
+fn announced_ad_proofs_are_fetched_unless_the_node_keeps_none() {
+    for (ignores, requires, kind, fetched) in [
+        (false, false, ModifierTypeId::ADProofs, true),
+        (true, false, ModifierTypeId::ADProofs, false),
+        (true, true, ModifierTypeId::ADProofs, true),
+        (true, false, ModifierTypeId::Extension, true),
+    ] {
+        let mut coord = SyncCoordinator::new(0);
+        coord.set_ignores_ad_proofs(ignores);
+        coord.set_requires_proofs(requires);
+        let chain = MockChain::new(10, 10);
+        // Only the sections of a wanted block are fetched: make it pending.
+        let header_id = mk(0xEE);
+        let expected = ExpectedSections::from_header(&header_id, &mk(0xE1), &mk(0xE2), &mk(0xE3));
+        let section = match kind {
+            ModifierTypeId::ADProofs => expected.ad_proofs_id,
+            _ => expected.extension_id,
+        };
+        coord.sync_state_mut().add_fork_pending_block(5, header_id);
+        coord.assembly_mut().register_header(expected, requires);
+        let inv = InvData {
+            type_id: kind.as_byte(),
+            ids: vec![section],
+        };
+        let actions = coord.on_inv(peer(9030), &inv, &chain, Instant::now());
+        assert_eq!(
+            !actions.is_empty(),
+            fetched,
+            "ignores={ignores} requires={requires} {kind:?}"
+        );
+    }
 }
 
 #[test]
@@ -308,8 +354,8 @@ fn on_modifier_received_rejects_wire_type_mismatch() {
     // against the requested type: penalize misbehavior, do NOT route, and keep
     // the request outstanding (no mark_received) so a retry can still land.
     let mut coord = SyncCoordinator::new(100);
-    let mut chain = MockChain::new(101, 100);
-    chain.section_heights.insert(mk(7), 101);
+    let chain = MockChain::new(101, 100);
+    register_block_with_section(&mut coord, 101, mk(7));
     let now = Instant::now();
     let p = peer(9030);
 
@@ -381,7 +427,7 @@ fn block_section_accept_records_delivery_success_outcome() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64;
-    coord.on_header_validated(p, mk(1), 101, recent_ts, expected, now);
+    coord.on_header_validated(p, mk(1), 101, recent_ts, expected, true, now);
 
     let inv = InvData {
         type_id: ModifierTypeId::BlockTransactions.as_byte(),
@@ -481,7 +527,7 @@ fn on_header_validated_requests_sections_with_correct_types() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64;
-    let actions = coord.on_header_validated(p, mk(1), 101, recent_ts, expected, now);
+    let actions = coord.on_header_validated(p, mk(1), 101, recent_ts, expected, true, now);
     // Should produce TWO separate RequestModifier messages: one for
     // BlockTransactions (102) and one for Extension (108).
     let requests: Vec<_> = actions.iter()
@@ -507,7 +553,7 @@ fn on_header_validated_requests_ad_proofs_in_digest_mode() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64;
-    let actions = coord.on_header_validated(p, mk(1), 101, recent_ts, expected, now);
+    let actions = coord.on_header_validated(p, mk(1), 101, recent_ts, expected, true, now);
     let mut types = request_modifier_codes_in_order(&actions);
     types.sort_unstable();
     assert_eq!(
@@ -539,7 +585,7 @@ fn mode_6_headers_only_emits_no_section_requests() {
         .unwrap()
         .as_millis() as u64;
 
-    let actions = coord.on_header_validated(p, mk(1), 101, recent_ts, expected, now);
+    let actions = coord.on_header_validated(p, mk(1), 101, recent_ts, expected, true, now);
 
     // No RequestModifier actions emitted.
     let requests: Vec<_> = actions
@@ -676,7 +722,7 @@ fn section_arrival_triggers_assembly() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64;
-    coord.on_header_validated(p, mk(1), 101, recent_ts, expected, now);
+    coord.on_header_validated(p, mk(1), 101, recent_ts, expected, true, now);
 
     // Deliver transactions section (need to request it first via on_inv)
     let inv_tx = InvData {
@@ -743,6 +789,63 @@ fn timeout_produces_penalty() {
     )));
 }
 
+/// The requests for headers among `actions`: whom and which.
+fn header_requests(actions: &[Action]) -> Vec<(PeerId, Vec<[u8; 32]>)> {
+    actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::SendToPeer {
+                peer,
+                code: message::CODE_REQUEST_MODIFIER,
+                payload,
+            } => {
+                let request = message::deserialize_inv(payload).unwrap();
+                assert_eq!(request.type_id, ModifierTypeId::Header.as_byte());
+                Some((*peer, request.ids))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A peer can announce the block it mined a moment before it can serve it.
+#[test]
+fn an_announced_header_is_asked_for_again() {
+    let chain = MockChain::new(0, 0);
+    let now = Instant::now();
+    let (miner, other) = (peer(9030), peer(9031));
+    let announce = |coord: &mut SyncCoordinator, ids: Vec<[u8; 32]>| {
+        let type_id = ModifierTypeId::Header.as_byte();
+        coord.on_inv(miner, &InvData { type_id, ids }, &chain, now)
+    };
+    let at = |millis| now + Duration::from_millis(millis);
+
+    for peers in [vec![miner], vec![miner, other]] {
+        let mut coord = SyncCoordinator::new(100);
+        announce(&mut coord, vec![mk(1)]);
+        let asked = vec![(miner, vec![mk(1)])];
+        assert!(header_requests(&coord.check_timeouts(at(400), &peers)).is_empty());
+        let actions = coord.check_timeouts(at(600), &peers);
+        assert_eq!(header_requests(&actions), asked);
+        assert_eq!(actions.len(), 1, "no penalty yet: {actions:?}");
+        assert!(coord.check_timeouts(at(2_900), &peers).is_empty());
+        // Overdue: another peer is asked, or without one the same.
+        let next = *peers.last().unwrap();
+        assert_eq!(
+            header_requests(&coord.check_timeouts(at(3_100), &peers)),
+            [(next, vec![mk(1)])]
+        );
+        // Its late answer is still one we asked for.
+        let header = ModifierTypeId::Header.as_byte();
+        assert!(coord.delivery.owes(header, &mk(1), &miner));
+    }
+
+    // A download of headers is left to its timeout.
+    let mut coord = SyncCoordinator::new(100);
+    announce(&mut coord, (1..=5).map(mk).collect());
+    assert!(coord.check_timeouts(at(1_000), &[miner]).is_empty());
+}
+
 #[test]
 fn block_section_timeout_records_delivery_failure_outcome() {
     // Alongside the NonDelivery penalty, a block-BODY section timeout emits a
@@ -758,7 +861,7 @@ fn block_section_timeout_records_delivery_failure_outcome() {
         .unwrap()
         .as_millis() as u64;
     // Registers the header and requests its body sections from p.
-    coord.on_header_validated(p, mk(1), 101, recent_ts, expected, now);
+    coord.on_header_validated(p, mk(1), 101, recent_ts, expected, true, now);
 
     let later = now + ergo_p2p::delivery::DELIVERY_TIMEOUT + std::time::Duration::from_secs(1);
     let actions = coord.check_timeouts(later, &[]);
@@ -1231,7 +1334,7 @@ fn on_header_validated_ordering_tx_request_before_extension() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64;
-    let actions = coord.on_header_validated(p, mk(1), 101, recent_ts, expected, now);
+    let actions = coord.on_header_validated(p, mk(1), 101, recent_ts, expected, true, now);
 
     // Walk Action order; first two RequestModifier payloads must be
     // tx-section (102) then extension (108). Not just "both present"
@@ -1261,7 +1364,7 @@ fn section_delivery_ordering_persist_both_before_assemble() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64;
-    coord.on_header_validated(p, mk(1), 101, recent_ts, expected, now);
+    coord.on_header_validated(p, mk(1), 101, recent_ts, expected, true, now);
 
     // Arrival 1: tx section. Must see PersistSection for tx, but NO
     // AssembleBlock yet.
@@ -1567,7 +1670,7 @@ fn s0_on_peer_disconnected_preserves_section_type() {
         .unwrap()
         .as_millis() as u64;
     // on_header_validated pre-requests BOTH tx and ext from p1.
-    coord.on_header_validated(p1, mk(1), 101, recent_ts, exp, now);
+    coord.on_header_validated(p1, mk(1), 101, recent_ts, exp, true, now);
 
     // p1 disconnects; redistribute to p2.
     let actions = coord.on_peer_disconnected(&p1, now, &[p2]);
@@ -1620,7 +1723,7 @@ fn s0_check_timeouts_preserves_section_type_on_rerequest() {
         .as_millis() as u64;
     // on_header_validated pre-requests both section types from p1, so
     // both become in-flight and both will time out.
-    coord.on_header_validated(p1, mk(1), 101, recent_ts, exp, t0);
+    coord.on_header_validated(p1, mk(1), 101, recent_ts, exp, true, t0);
 
     let later = t0 + ergo_p2p::delivery::DELIVERY_TIMEOUT + std::time::Duration::from_secs(1);
     let actions = coord.check_timeouts(later, &[p2]);
@@ -1973,29 +2076,19 @@ fn s1_bucketed_capacity_truncation_only_registered_ids_on_wire() {
 }
 
 #[test]
-fn s1_bucketed_single_peer_uses_adaptive_large_bucket() {
+fn s1_bucketed_single_peer_gets_its_whole_window_in_one_call() {
     // Regression guard: a hard-cap of 12 per bucket starves 1-peer
-    // sync. Adaptive config should give a single peer up to
-    // ~400 IDs per call.
-    //
-    // Use a 192-block window here to exercise the "full window fits
-    // in one call" case: 192 × 2 = 384 ≤ 400 (MAX_IN_FLIGHT_PER_PEER).
+    // sync. A single peer is asked for everything it has room for.
     let (mut coord, chain) = setup_n_pending_blocks_with_window(192, 192);
-    let peers = vec![peer(9030)];
-    let actions = coord.request_missing_sections_bucketed(&chain, Instant::now(), &peers);
-    let total_ids_sent: usize = actions
-        .iter()
-        .filter_map(|a| match a {
-            Action::SendToPeer { code, payload, .. } if *code == message::CODE_REQUEST_MODIFIER => {
-                message::deserialize_inv(payload)
-                    .ok()
-                    .map(|inv| inv.ids.len())
-            }
-            _ => None,
-        })
-        .sum();
-    assert!(total_ids_sent >= 384,
-            "single-peer IBD must enqueue full 192-block window in one call (adaptive cap): got {total_ids_sent} / 384 expected");
+    let p = peer(9030);
+    let room =
+        |coord: &SyncCoordinator, t: ModifierTypeId| coord.delivery.section_room(&p, t.as_byte());
+    let tx_room = room(&coord, ModifierTypeId::BlockTransactions);
+    let ext_room = room(&coord, ModifierTypeId::Extension);
+    assert!(tx_room > 12 && ext_room > 12);
+    let actions = coord.request_missing_sections_bucketed(&chain, Instant::now(), &[p]);
+    assert_eq!(count_by_type(&actions), (tx_room, ext_room));
+    assert_eq!(room(&coord, ModifierTypeId::BlockTransactions), 0);
 }
 
 #[test]
@@ -2003,13 +2096,13 @@ fn s3_bucketed_window_demand_exceeding_cap_balances_50_50() {
     // Pin step 2.5's per-type balancing: when demand exceeds the
     // peer's free in-flight slots, the free budget is split
     // div_ceil(slots/types) per type instead of letting tx claim
-    // everything and starving ext. With the default 384-block
-    // window, demand per type is 384 (so total demand 768). To
-    // force balancing we pre-fill the peer until free slots drop
-    // below 768 — leaving 600 free here forces a 300/300 split via
-    // div_ceil(600/2). Without balancing tx would take all 600.
+    // everything and starving ext. A new peer has room for 16
+    // sections of each type. To force balancing we pre-fill the
+    // peer until free slots drop below 32 — leaving 20 free here
+    // forces a 10/10 split via div_ceil(20/2). Without balancing
+    // tx would take 16.
     let cap = ergo_p2p::delivery::MAX_IN_FLIGHT_PER_PEER;
-    let target_free = 600usize;
+    let target_free = 20usize;
     assert!(cap >= target_free, "cap must accommodate target_free");
 
     let (mut coord, chain) =
@@ -2403,6 +2496,11 @@ fn s3_bucketed_one_sided_demand_uses_full_budget() {
         }
     }
 
+    // Fewer free slots than the peer has room for extensions.
+    let free = 10;
+    let cap = ergo_p2p::delivery::MAX_IN_FLIGHT_PER_PEER;
+    fill_inflight(&mut coord, peers[0], (cap - free) as u16, now);
+
     let actions = coord.request_missing_sections_bucketed(&chain, now, &peers);
     let (tx_sent, ext_sent) = count_by_type(&actions);
     // No tx demand → all budget to ext (up to DeliveryTracker cap).
@@ -2410,9 +2508,9 @@ fn s3_bucketed_one_sided_demand_uses_full_budget() {
         tx_sent, 0,
         "no tx demand remains: tx={tx_sent} ext={ext_sent}"
     );
-    assert!(
-        ext_sent >= 380,
-        "one-sided demand must use full available budget: ext={ext_sent}"
+    assert_eq!(
+        ext_sent, free,
+        "one-sided demand must use full available budget"
     );
 }
 
@@ -3229,7 +3327,7 @@ fn on_header_validated_accumulates_first_deliverer_and_drains_once() {
     let expected = ExpectedSections::from_header(&mk(1), &mk(10), &mk(11), &mk(12));
 
     // Stale timestamp (epoch) so headers_chain_synced stays false.
-    let _ = coord.on_header_validated(p, mk(1), 1, 0, expected, now);
+    let _ = coord.on_header_validated(p, mk(1), 1, 0, expected, true, now);
 
     let drained = coord.take_first_deliverers();
     assert_eq!(
@@ -3429,7 +3527,7 @@ fn timeout_penalizes_when_nothing_received_since_request() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64;
-    coord.on_header_validated(p, mk(1), 101, recent_ts, expected, now);
+    coord.on_header_validated(p, mk(1), 101, recent_ts, expected, true, now);
     // No subsequent accept → last_modifier_got_time stays None
     // (on_header_validated does not stamp the connectivity clock).
 
@@ -3463,7 +3561,7 @@ fn timeout_no_penalty_when_modifier_received_meanwhile() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64;
-    coord.on_header_validated(p, mk(1), 101, recent_ts, expected, now);
+    coord.on_header_validated(p, mk(1), 101, recent_ts, expected, true, now);
 
     // Connectivity clock advances past the request time via a real accept.
     let chain = MockChain::new(101, 100);
@@ -3773,21 +3871,20 @@ fn v1_inbound_common_point_uses_newest_known_id() {
 }
 
 #[test]
-fn v1_empty_and_pregenesis_peers_receive_initial_continuation() {
+fn empty_and_pregenesis_peers_receive_initial_continuation() {
     let mut chain = MockChain::new(3, 0);
     chain.best_header_id = height_id(3);
     for h in 1..=3 {
         chain.add_best_chain_header(h, height_id(h));
     }
-    for ids in [Vec::new(), vec![[0; 32], [99; 32]]] {
+    let v1 = |header_ids| (SyncVersion::V1, SyncInfo::V1 { header_ids });
+    for (version, sync_info) in [
+        v1(Vec::new()),
+        v1(vec![[0; 32], [99; 32]]),
+        (SyncVersion::V2, SyncInfo::V2 { headers: vec![] }),
+    ] {
         let mut coord = SyncCoordinator::new(0);
-        let actions = coord.on_sync_info(
-            peer(9030),
-            SyncVersion::V1,
-            &SyncInfo::V1 { header_ids: ids },
-            &chain,
-            Instant::now(),
-        );
+        let actions = coord.on_sync_info(peer(9030), version, &sync_info, &chain, Instant::now());
         let inventories: Vec<_> = actions
             .iter()
             .filter_map(|a| match a {
@@ -3824,14 +3921,16 @@ fn v1_empty_and_pregenesis_peers_receive_initial_continuation() {
 fn on_inv_skips_sections_of_unknown_blocks_and_duplicate_ids() {
     let mut coord = SyncCoordinator::new(0);
     let mut chain = MockChain::new(10, 10);
-    chain.section_heights.insert(mk(1), 9);
+    register_block_with_section(&mut coord, 9, mk(1));
+    // mk(4) belongs to a stored header whose block this node does not need.
+    chain.section_heights.insert(mk(4), 9);
     let now = Instant::now();
     let p = peer(9030);
 
     // mk(2) is not a section of any header we hold; mk(1) is listed twice.
     let inv = InvData {
         type_id: ModifierTypeId::BlockTransactions.as_byte(),
-        ids: vec![mk(2), mk(1), mk(1)],
+        ids: vec![mk(2), mk(4), mk(1), mk(1)],
     };
     let actions = coord.on_inv(p, &inv, &chain, now);
     let requested: Vec<[u8; 32]> = actions
@@ -4090,4 +4189,272 @@ fn sync_tip_work_is_checked_at_most_once_per_interval_and_peer() {
         later,
     );
     assert_eq!(coord.peer_sync[&peer(3)].status, Older);
+}
+
+/// Pending headers beside the best-header chain.
+mod side_headers {
+    use super::*;
+
+    fn host(n: u8) -> PeerId {
+        SocketAddr::from(([10, 0, n, 1], 9030))
+    }
+
+    fn sections(id: [u8; 32]) -> ExpectedSections {
+        ExpectedSections::from_header(&id, &[1; 32], &[2; 32], &[3; 32])
+    }
+
+    fn synced() -> SyncCoordinator {
+        let mut coord = SyncCoordinator::new(100);
+        coord.sync_state_mut().mark_headers_chain_synced();
+        coord
+    }
+
+    /// `(peer, section id)` of every request in `actions`, in order.
+    fn requests(actions: &[Action]) -> Vec<(PeerId, [u8; 32])> {
+        actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::SendToPeer {
+                    peer,
+                    code,
+                    payload,
+                } if *code == message::CODE_REQUEST_MODIFIER => {
+                    Some((*peer, message::deserialize_inv(payload).unwrap().ids))
+                }
+                _ => None,
+            })
+            .flat_map(|(peer, ids)| ids.into_iter().map(move |id| (peer, id)))
+            .collect()
+    }
+
+    fn header(coord: &mut SyncCoordinator, from: PeerId, id: u8, height: u32, best: bool) {
+        coord.on_header_validated(
+            from,
+            mk(id),
+            height,
+            0,
+            sections(mk(id)),
+            best,
+            Instant::now(),
+        );
+    }
+
+    #[test]
+    fn the_best_chain_is_requested_first_and_others_only_a_little() {
+        let mut coord = synced();
+        let mut chain = MockChain::new(103, 100);
+        for (id, height) in [(1, 101), (2, 102), (3, 103)] {
+            chain.add_best_chain_header(height, mk(id));
+            header(&mut coord, host(1), id, height, true);
+        }
+        for n in 0..60u8 {
+            // Three sources, twenty headers each.
+            header(&mut coord, host(200 + n % 3), 100 + n, 101, false);
+        }
+        assert_eq!(coord.sync_state().pending_blocks_len(), 3 + 3 * 2);
+        for peer in [1, 200, 201, 202] {
+            coord
+                .delivery_mut()
+                .cancel_peer(&host(peer), Instant::now());
+        }
+        let peer = host(50);
+        let asked =
+            requests(&coord.request_missing_sections_bucketed(&chain, Instant::now(), &[peer]));
+        let best: Vec<_> = [1, 2, 3]
+            .into_iter()
+            .flat_map(|id| {
+                [
+                    sections(mk(id)).transactions_id,
+                    sections(mk(id)).extension_id,
+                ]
+            })
+            .collect();
+        assert!(
+            asked[..6].iter().all(|(_, id)| best.contains(id)),
+            "{asked:?}"
+        );
+        assert_eq!(
+            asked.len(),
+            6 + super::super::side_headers::UNANNOUNCED_SLOTS
+        );
+    }
+
+    #[test]
+    fn a_side_header_becomes_unbounded_when_the_best_chain_takes_it() {
+        let mut coord = synced();
+        let mut chain = MockChain::new(101, 100);
+        chain.add_best_chain_header(101, mk(1));
+        header(&mut coord, host(1), 1, 101, true);
+        header(&mut coord, host(1), 2, 101, false);
+        assert!(coord.is_side_section(&sections(mk(2)).extension_id));
+        chain.best_chain_ids.remove(&mk(1));
+        chain.add_best_chain_header(101, mk(2));
+        coord.prune_pending_to_best_chain(&chain);
+        assert!(!coord.is_side_section(&sections(mk(2)).extension_id));
+        assert_eq!(coord.sync_state().pending_blocks_len(), 1);
+    }
+
+    #[test]
+    fn announcers_are_asked_first_then_each_other_peer_once() {
+        let mut coord = synced();
+        let chain = MockChain::new(101, 100);
+        header(&mut coord, host(1), 2, 101, false);
+        let announced = InvData {
+            type_id: ModifierTypeId::Extension.as_byte(),
+            ids: vec![sections(mk(2)).extension_id],
+        };
+        coord.on_inv(host(2), &announced, &chain, Instant::now());
+        let peers = [host(4), host(3), host(2), host(1)];
+        let mut now = Instant::now();
+        let mut order = Vec::new();
+        for _ in 0..5 {
+            now += ergo_p2p::delivery::DELIVERY_TIMEOUT + Duration::from_secs(1);
+            let timeouts = coord.check_timeouts(now, &peers);
+            assert!(timeouts.is_empty(), "no penalty, no repeat: {timeouts:?}");
+            let asked = requests(&coord.request_missing_sections_bucketed(&chain, now, &peers));
+            order.extend(
+                asked
+                    .into_iter()
+                    .filter(|(_, id)| *id == announced.ids[0])
+                    .map(|(peer, _)| peer),
+            );
+        }
+        assert_eq!(order[0], host(2));
+        assert_eq!(
+            HashSet::from([order[1], order[2]]),
+            HashSet::from([host(3), host(4)])
+        );
+        assert!(
+            order[3..].iter().all(|p| [host(1), host(2)].contains(p)),
+            "{order:?}"
+        );
+    }
+
+    #[test]
+    fn a_section_of_a_dropped_header_is_not_requested_again() {
+        let mut coord = synced();
+        let mut chain = MockChain::new(101, 100);
+        chain.add_best_chain_header(101, mk(1));
+        header(&mut coord, host(1), 1, 101, true);
+        chain.best_chain_ids.clear();
+        coord.prune_pending_to_best_chain(&chain);
+        let later = Instant::now() + ergo_p2p::delivery::DELIVERY_TIMEOUT + Duration::from_secs(1);
+        assert!(coord.check_timeouts(later, &[host(2)]).is_empty());
+        assert_eq!(coord.delivery().total_inflight(), 0);
+    }
+
+    #[test]
+    fn a_section_nobody_delivers_is_asked_of_every_peer() {
+        let mut coord = synced();
+        let mut chain = MockChain::new(101, 100);
+        chain.add_best_chain_header(101, mk(1));
+        header(&mut coord, host(1), 1, 101, true);
+        let peers: Vec<_> = (1..=10).map(host).collect();
+        let wanted = sections(mk(1)).transactions_id;
+        let mut now = Instant::now();
+        let mut asked = HashSet::from([host(1)]);
+        for _ in 0..12 {
+            now += ergo_p2p::delivery::DELIVERY_TIMEOUT + Duration::from_secs(1);
+            let mut actions = coord.check_timeouts(now, &peers);
+            actions.extend(coord.request_missing_sections_bucketed(&chain, now, &peers));
+            asked.extend(
+                requests(&actions)
+                    .into_iter()
+                    .filter(|(_, id)| *id == wanted)
+                    .map(|(peer, _)| peer),
+            );
+        }
+        assert_eq!(asked.len(), peers.len(), "{asked:?}");
+    }
+
+    #[test]
+    fn a_header_refused_for_its_sender_is_taken_for_an_earlier_announcer() {
+        let mut coord = synced();
+        let chain = MockChain::new(101, 100);
+        let announced = InvData {
+            type_id: ModifierTypeId::Header.as_byte(),
+            ids: vec![mk(9)],
+        };
+        coord.on_inv(host(2), &announced, &chain, Instant::now());
+        for id in [5, 6, 7] {
+            header(&mut coord, host(1), id, 101, false);
+        }
+        assert_eq!(coord.sync_state().pending_blocks_len(), 2);
+        header(&mut coord, host(1), 9, 101, false);
+        assert_eq!(coord.sync_state().pending_blocks_len(), 3);
+        assert!(coord.is_side_section(&sections(mk(9)).extension_id));
+    }
+
+    /// Penalties for the timeout of every section now in flight.
+    fn timeout_penalties(coord: &mut SyncCoordinator) -> usize {
+        let later = Instant::now() + ergo_p2p::delivery::DELIVERY_TIMEOUT + Duration::from_secs(1);
+        coord
+            .check_timeouts(later, &[])
+            .iter()
+            .filter(|a| matches!(a, Action::Penalize { .. }))
+            .count()
+    }
+
+    #[test]
+    fn a_peer_that_may_hold_another_block_of_the_height_is_not_penalized() {
+        // The newest height has two headers.
+        let mut coord = synced();
+        header(&mut coord, host(1), 1, 101, true);
+        header(&mut coord, host(2), 2, 101, false);
+        assert_eq!(timeout_penalties(&mut coord), 0);
+
+        // The missing block is needed to get to the newest height.
+        let mut coord = synced();
+        header(&mut coord, host(1), 1, 101, true);
+        header(&mut coord, host(2), 2, 101, false);
+        coord.sync_state_mut().set_best_known_header(102);
+        assert_eq!(timeout_penalties(&mut coord), 1);
+
+        // Another block of that height is applied already.
+        let mut coord = synced();
+        coord.sync_state_mut().add_fork_pending_block(100, mk(1));
+        coord.assembly_mut().register_header(sections(mk(1)), false);
+        let chain = MockChain::new(100, 100);
+        coord.request_missing_sections_bucketed(&chain, Instant::now(), &[host(1)]);
+        assert_eq!(coord.delivery().total_inflight(), 2);
+        assert_eq!(timeout_penalties(&mut coord), 0);
+    }
+
+    #[test]
+    fn the_blocks_of_repeated_branch_choices_do_not_pile_up() {
+        let mut coord = synced();
+        let mut chain = MockChain::new(101, 100);
+        chain.add_best_chain_header(101, mk(1));
+        header(&mut coord, host(1), 1, 101, true);
+        header(&mut coord, host(2), 2, 101, false);
+        for id in 2..40 {
+            coord.register_chosen_branch(vec![(101, sections(mk(id)))], &chain);
+        }
+        let pending: HashSet<_> = coord
+            .sync_state()
+            .pending_blocks_iter()
+            .map(|b| b.header_id)
+            .collect();
+        assert_eq!(pending, [1, 2, 36, 37, 38, 39].map(mk).into());
+
+        // One that became part of the best-header chain is not dropped.
+        coord.register_chosen_branch(vec![(102, sections(mk(60)))], &chain);
+        chain.add_best_chain_header(102, mk(60));
+        for id in 40..50 {
+            coord.register_chosen_branch(vec![(101, sections(mk(id)))], &chain);
+        }
+        assert!(coord
+            .sync_state()
+            .pending_blocks_iter()
+            .any(|b| b.header_id == mk(60)));
+    }
+
+    #[test]
+    fn announced_sections_are_taken_above_a_floor_without_an_applied_block() {
+        let mut coord = SyncCoordinator::new(0);
+        coord.sync_state_mut().mark_headers_chain_synced();
+        coord.sync_state_mut().set_prune_sentinel(5_000);
+        header(&mut coord, host(1), 2, 5_001, false);
+        assert!(coord.is_side_section(&sections(mk(2)).extension_id));
+    }
 }

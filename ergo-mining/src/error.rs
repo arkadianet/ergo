@@ -141,6 +141,23 @@ pub enum MiningError {
     #[error("invalid miner public key hex: {0}")]
     InvalidMinerPublicKey(String),
 
+    /// The assembled block, read back from its own serialized sections, was
+    /// refused by block validation. The builder leaves the named part out and
+    /// builds again, so callers see this only when nothing is left to remove.
+    #[error("assembled block refused ({category}): {reason}")]
+    AssembledBlockRefused {
+        /// The part to leave out: `emission`, `requested`, `rent`, `public`,
+        /// `private` or `fees`, or `block` when there is none to name.
+        category: &'static str,
+        /// The transaction to leave out.
+        tx_id: Option<ergo_primitives::digest::Digest32>,
+        /// Whether the failure names `tx_id`. When it names no transaction,
+        /// the lowest-priority optional one is given.
+        named: bool,
+        /// The validator's reason.
+        reason: String,
+    },
+
     /// Parent header could not be re-serialized while building a
     /// candidate's extension (interlinks computation). Unreachable in
     /// honest flow — the parent header was accepted into the chain

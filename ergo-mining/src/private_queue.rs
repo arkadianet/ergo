@@ -13,9 +13,8 @@ use std::sync::{Arc, Mutex};
 
 use ergo_mempool::pool::Entry;
 use ergo_mempool::types::TxSource;
-use ergo_primitives::digest::Digest32;
-use ergo_primitives::reader::VlqReader;
-use ergo_ser::transaction::{read_transaction, transaction_id};
+use ergo_primitives::digest::{Digest32, ModifierId};
+use ergo_ser::transaction::read_transaction_with_id;
 use serde::{Deserialize, Serialize};
 
 /// Bound unfinished queue work: queued or conflicted records and their signed
@@ -1032,16 +1031,11 @@ fn materialize(record: &Record) -> Result<Entry, String> {
         .as_deref()
         .ok_or("private queue record has no signed bytes")?;
     let bytes = hex::decode(signed).map_err(|_| "private queue has invalid transaction bytes")?;
-    let mut reader = VlqReader::new(&bytes);
-    let tx =
-        read_transaction(&mut reader).map_err(|_| "private queue transaction cannot be decoded")?;
-    if !reader.is_empty() {
-        return Err("private queue transaction has trailing bytes".into());
-    }
-    let id = transaction_id(&tx).map_err(|_| "private queue transaction identifier failed")?;
-    if hex::encode(id.as_bytes()) != record.entry.tx_id {
-        return Err("private queue transaction identifier mismatch".into());
-    }
+    // The record holds the id validation gave the transaction under the script
+    // version active then.
+    let id = ModifierId::from_bytes(decode_id(&record.entry.tx_id)?);
+    let tx = read_transaction_with_id(&bytes, id.as_bytes())
+        .map_err(|error| format!("private queue transaction cannot be decoded: {error}"))?;
     let input_ids: Vec<_> = tx
         .inputs
         .iter()
