@@ -321,10 +321,10 @@ jobs:
           distribution: temurin
           java-version: '11'
 
-      - uses: VirtusLab/scala-cli-setup@9d61091a7d9d19f69faa59b31cdbc6ef2537eccc # v1
+      - uses: VirtusLab/scala-cli-setup@0b57d2d7e6e84c3210bdd617e0b4267a67b6c8a5 # v1
 
       # scala-cli does not install sbt, which the cold publishLocal path needs.
-      - uses: sbt/setup-sbt@95665340d6dfc3a033181b5434050fc8f64a0fa3 # v1
+      - uses: sbt/setup-sbt@9491e4c02f17d1c7117b88ca1d882a6eb61c1895 # v1
         with:
           sbt-runner-version: 1.12.11
 
