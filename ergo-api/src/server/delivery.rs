@@ -52,6 +52,10 @@ pub(super) async fn deliver(req: Request, next: Next) -> Response {
     if response.status() != StatusCode::OK || !is_text(response.headers()) {
         return response;
     }
+    // Set for either form and for a 304, so a shared cache keeps the two apart.
+    response
+        .headers_mut()
+        .append(header::VARY, HeaderValue::from_static("accept-encoding"));
     if code_asset {
         let (mut parts, body) = response.into_parts();
         // The files are compiled in, so the body is already in memory.
@@ -67,10 +71,6 @@ pub(super) async fn deliver(req: Request, next: Next) -> Response {
         }
         response = Response::from_parts(parts, Body::from(bytes));
     }
-    // Set for either form, so a shared cache keeps the two apart.
-    response
-        .headers_mut()
-        .append(header::VARY, HeaderValue::from_static("accept-encoding"));
     let size = response.body().size_hint().exact();
     if gzip && size.is_some_and(|size| (MIN_BODY..=MAX_BODY).contains(&size)) {
         return compress(response).await;

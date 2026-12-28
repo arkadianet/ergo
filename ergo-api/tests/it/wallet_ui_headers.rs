@@ -159,6 +159,10 @@ async fn scripts_and_stylesheets_are_revalidated() {
         assert_eq!(same.status(), StatusCode::NOT_MODIFIED, "{path}");
         assert_eq!(header_str(&same, header::ETAG), Some(tag));
         assert_eq!(
+            header_str(&same, header::VARY).as_deref(),
+            Some("accept-encoding")
+        );
+        assert_eq!(
             header_str(&same, header::CONTENT_SECURITY_POLICY).as_deref(),
             Some(EXPECTED_CSP)
         );
