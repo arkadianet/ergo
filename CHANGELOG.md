@@ -16,6 +16,8 @@ infrastructure.
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-29
+
 **This version contains security fixes and the rules that are new in the Scala node 6.0.9. Everyone who runs a node or the wallet daemon should upgrade.**
 
 Syncing is more reliable with few peers and with large blocks. A node started from a NiPoPoW proof and a UTXO snapshot syncs through to the tip and can be restarted on the way.
