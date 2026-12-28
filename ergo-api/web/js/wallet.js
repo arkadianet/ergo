@@ -19,7 +19,7 @@ import { fetchTokenMeta, tokenName, getTokenMeta } from './token-meta.js';
 import { createWalletBuilder } from './wallet-builder.js';
 import { createPrivateMiningQueue } from './wallet-private.js';
 import { createWalletMaintenance, describeMaintenanceJob, pendingMaintenance, recipientLines } from './wallet-maintenance.js';
-import { decimal, walletRecoveryMessage, lastingError, reasonText, refusalText } from './wallet-transaction.js';
+import { decimal, walletRecoveryMessage, lastingError, refusalText, retriedText } from './wallet-transaction.js';
 
 let root = null;
 let authUnsub = null;
@@ -295,7 +295,7 @@ function renderStatusPanel(s) {
     el('p', { class: 'wb-note', text: s.isUnlocked ? 'Keys remain on your node. Every payment starts with an unsigned review.' : 'Unlock to view assets and prepare transactions.' }),
     kvRows([['Scanned through block', num(s.walletHeight)], ['Change address', truncMiddle(s.changeAddress || '', 12, 8) || '—']]),
   );
-  if (s.error) kv.append(el('div', { class: 'banner banner--warn', text: reasonText(s.error) }));
+  if (s.error) kv.append(el('div', { class: 'banner banner--warn', text: retriedText({ reason: s.error }) }));
   kvWrap.replaceChildren(kv);
 
   if (s.isUnlocked) {
@@ -407,7 +407,7 @@ async function refreshBalances(epoch = generation) {
     walletBalance = null; myAssets = []; assetsRendered = false;
     q('[data-wallet-amount]').textContent = '—';
     q('[data-wallet-breakdown]').replaceChildren(el('span', { text: 'Balance unavailable' }));
-    body.replaceChildren(el('p', { class: 'banner banner--warn', text: refusalText(res, 'Balance unavailable. Retrying…') }));
+    body.replaceChildren(el('p', { class: 'banner banner--warn', text: retriedText(res, 'Balance unavailable. Retrying…') }));
     builder?.update(null, walletStatus);
     return;
   }
@@ -475,7 +475,7 @@ async function refreshActivity(epoch = generation) {
   const res = await api.wallet.transactions(page * PAGE_SIZE, PAGE_SIZE);
   if (epoch !== generation || page !== activityPage || !walletStatus?.isUnlocked) return;
   const body = q('[data-activity-body]');
-  if (!res.ok) { body.replaceChildren(el('p', { class: 'wb-note', text: refusalText(res, 'Activity unavailable.') })); return; }
+  if (!res.ok) { body.replaceChildren(el('p', { class: 'wb-note', text: retriedText(res, 'Activity unavailable.') })); return; }
   const items = res.data.items || [];
   const signature = JSON.stringify([page, res.data]);
   if (body.dataset.signature === signature && body.childElementCount) return;
@@ -546,7 +546,7 @@ async function refreshAddresses(epoch = generation) {
   const res = await api.wallet.addresses();
   if (epoch !== generation || res.status === 403) return;
   const body = q('[data-addresses-body]');
-  if (!res.ok) { body.replaceChildren(el('p', { class: 'wb-note', text: refusalText(res, 'Addresses unavailable.') })); return; }
+  if (!res.ok) { body.replaceChildren(el('p', { class: 'wb-note', text: retriedText(res, 'Addresses unavailable.') })); return; }
   const list = res.data || [];
   q('[data-addresses-right]').textContent = list.length + ' tracked';
   populateChangeSelect(list);

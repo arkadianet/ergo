@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { amount, decimal, makeIntent, checkPlan, TransactionSession, refusalText } from '../js/wallet-transaction.js';
+import { amount, decimal, makeIntent, checkPlan, TransactionSession, refusalText, retriedText } from '../js/wallet-transaction.js';
 
 const address = '9' + 'a'.repeat(50), id = 'ab'.repeat(32), txId = 'cd'.repeat(32);
 const balance = { nanoErg: { available: '10000000000' }, assets: [{ tokenId: id, amount: '9007199254740993' }] };
@@ -173,4 +173,14 @@ test('a new wallet is not told to recover before its first pass over the chain',
   assert.equal(shown('', 16000), '');
   assert.equal(shown('scan_invalidated', 17000), '');
   assert.equal(shown('node_unavailable', 18000), 'node_unavailable');
+});
+
+test('only a read that is repeated promises a retry', async () => {
+  const res = { ok: false, status: 503, data: { reason: 'node_unavailable' }, reason: 'node_unavailable' };
+  const { session, calls } = setup({ build: async () => res });
+  await assert.rejects(() => session.build(intent()), (error) => /does not answer/.test(error.message) && !/retry/i.test(error.message));
+  assert.deepEqual(calls.map(c => c[0]), ['build']);
+  assert.match(retriedText(res, ''), /restarting\. Retrying automatically\.$/);
+  assert.equal(retriedText({ reason: 'wallet_locked' }, ''), refusalText({ reason: 'wallet_locked' }, ''));
+  assert.equal(retriedText({ data: { detail: 'its own words' }, reason: 'node_unavailable' }, ''), 'its own words');
 });

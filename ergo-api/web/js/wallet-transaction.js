@@ -148,7 +148,7 @@ export function lastingError(graceMs = 15000) {
 // The daemon's short refusal codes as sentences. A detail it sends says more
 // and is shown instead.
 const REASONS = {
-  node_unavailable: 'The node does not answer the wallet right now. It may be syncing or restarting. Retrying automatically.',
+  node_unavailable: 'The node does not answer the wallet right now. It may be syncing or restarting.',
   rescan_running: 'The wallet is still reading the chain. Balances are complete once it is done.',
   rescan_unavailable: 'A rescan is not possible on this node.',
   shutting_down: 'The wallet is shutting down.',
@@ -165,3 +165,9 @@ const REASONS = {
 };
 export const reasonText = (code) => REASONS[code] || code || '';
 export const refusalText = (res, fallback) => res?.data?.detail || reasonText(res?.reason) || fallback;
+// The same for a read that the page repeats by itself. Building, signing and
+// other actions happen once, so their refusals must not promise a retry.
+export function retriedText(res, fallback) {
+  const text = refusalText(res, fallback);
+  return text === REASONS.node_unavailable ? `${text} Retrying automatically.` : text;
+}

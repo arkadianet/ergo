@@ -1,5 +1,5 @@
 import { api } from './api-client.js';
-import { decimal, refusalText } from './wallet-transaction.js';
+import { decimal, refusalText, retriedText } from './wallet-transaction.js';
 
 const terminal = new Set(['mined', 'cancelled', 'expired', 'failed']);
 // Conflicted private transactions can become eligible again after a rollback.
@@ -65,7 +65,7 @@ export function summarizeBoxes(boxes) {
 }
 
 export function createWalletMaintenance(root, { onJobs } = {}) {
-  let disposed = false, busy = false, epoch = 0, offset = 0, selected = new Map(), currentBoxes = [], request = null, status = null, unlocked = false;
+  let disposed = false, busy = false, epoch = 0, offset = 0, selected = new Map(), currentBoxes = [], request = null, status = null, unlocked = false, boxesFailed = false;
   const intro = el('p', 'Approve one finite operation for a block mined by this node. Selected inputs stay reserved; the node signs while unlocked once the start height is reached. Miner fee: 0 ERG.');
   const lockedNote = el('p', 'Unlock the wallet to approve operations. Pending operations below sign automatically when due after you unlock; cancel any you do not recognize.', 'wb-note');
   const form = el('form', null, 'w-form'), kind = el('select'), destination = el('select'), label = el('input'), start = el('input'), expiry = el('input'), attempts = el('input');
@@ -97,9 +97,11 @@ export function createWalletMaintenance(root, { onJobs } = {}) {
   }
   async function loadBoxes() {
     if (!unlocked) return;
+    const repeated = boxesFailed; boxesFailed = false;
     const token = ++epoch; const [boxPage, addresses] = await Promise.all([api.wallet.boxes(offset, 100), api.wallet.addresses()]);
     if (disposed || token !== epoch || !unlocked) return;
-    if (!boxPage.ok) { note.textContent = refusalText(boxPage, 'Boxes unavailable.'); return; }
+    if (!boxPage.ok) { boxesFailed = true; note.textContent = retriedText(boxPage, 'Boxes unavailable.'); return; }
+    if (repeated) note.textContent = '';
     currentBoxes = boxPage.data.items || []; const oldDestination = destination.value;
     destination.replaceChildren(); for (const address of addresses.ok && Array.isArray(addresses.data) ? addresses.data : []) { const option = el('option', address); option.value = address; destination.append(option); }
     if ([...destination.options].some(option => option.value === oldDestination)) destination.value = oldDestination;
@@ -127,7 +129,7 @@ export function createWalletMaintenance(root, { onJobs } = {}) {
   async function refresh() {
     const token = epoch; const result = await api.wallet.miningJobs(); if (disposed || token !== epoch) return;
     history.replaceChildren(el('h3', 'Approved operations'));
-    if (!result.ok) { history.append(el('p', refusalText(result, 'Jobs unavailable.'), 'wb-note')); return; }
+    if (!result.ok) { history.append(el('p', retriedText(result, 'Jobs unavailable.'), 'wb-note')); return; }
     onJobs?.(result.data.items || []);
     for (const job of result.data.items || []) {
       const description = describeMaintenanceJob(job);
@@ -140,13 +142,14 @@ export function createWalletMaintenance(root, { onJobs } = {}) {
     }
     if (!(result.data.items || []).length) history.append(el('p', 'No approved operations.', 'wb-note'));
   }
-  // Returns true when the wallet became unlocked and the box list must load.
+  // Returns true when the box list must load: the wallet became unlocked, or the
+  // last read failed.
   function update(nextStatus) {
     status = nextStatus; const wasUnlocked = unlocked; unlocked = Boolean(status?.isUnlocked);
     form.hidden = !unlocked; lockedNote.hidden = unlocked;
     if (wasUnlocked && !unlocked) { epoch++; selected.clear(); currentBoxes = []; invalidate(); boxes.replaceChildren(); }
     if (!start.value) { start.value = String(status?.walletHeight || 0); expiry.value = String((status?.walletHeight || 0) + 720); }
-    return unlocked && !wasUnlocked;
+    return unlocked && (!wasUnlocked || boxesFailed);
   }
   return { update, load() { return Promise.all([loadBoxes(), refresh()]); }, refresh, isBusy() { return busy; }, dispose() { disposed = true; epoch++; selected.clear(); request = null; root.replaceChildren(); } };
 }
