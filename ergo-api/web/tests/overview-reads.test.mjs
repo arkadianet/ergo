@@ -19,6 +19,21 @@ function page({ asked = [], rent = [] } = {}) {
   });
 }
 
+test('a reorg that leaves the height alone is read again', async () => {
+  const asked = [], rent = [];
+  const run = page({ asked, rent });
+  const status = (reorgs) => ({ sync_state: 'at_tip', best_full_block_height: 10, reorgs_total: reorgs });
+  run('onFast({ status, info: {} })', { status: status(3) });
+  await run('onSlow()');
+  await run('onSlow()');
+  const reads = (name) => asked.filter((one) => one === name).length;
+  assert.deepEqual([reads('tip'), reads('recent')], [1, 1]);
+  run('onFast({ status, info: {} })', { status: status(4) });
+  await run('onSlow()');
+  assert.deepEqual([reads('tip'), reads('recent')], [2, 2]);
+  assert.deepEqual(rent.map((context) => context.reorgs), [3, 3, 4]);
+});
+
 test('a missing tip does not claim that the chain has no blocks', () => {
   const run = page();
   const host = new Element();

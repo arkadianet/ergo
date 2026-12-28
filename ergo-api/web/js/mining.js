@@ -29,8 +29,10 @@ let tip = null;
 let stats = null; // minerStats for the selected window
 let emission = null;
 let recentRows = [];
-let lastFetchTip = 0;
-let lastRecentTip = 0;
+// Ids of the tips the figures below were read for. A reorg can replace a tip
+// at the same height.
+let lastFetchTip = null;
+let lastRecentTip = null;
 let distWindow = 720;
 const TOP_MINERS = 10;
 const MINER_PAGE = 25;
@@ -212,23 +214,23 @@ export async function onSlow() {
 
   // Network statistics are header-based. A historical full-block tip would
   // show an old block reward alongside today's difficulty while syncing.
-  const tipH = tip?.best_header?.height ?? 0;
-  if (tipH && tipH !== lastFetchTip) {
+  const header = tip?.best_header;
+  if (header?.height && header.header_id !== lastFetchTip) {
     const w = distWindow;
     const [s, em] = await Promise.all([
       api.minerStats(w),
-      api.emissionAt(tipH),
+      api.emissionAt(header.height),
     ]);
     // Same window-race guard as refetchStats: don't let a stale-window
     // response (dispatched before a toggle) overwrite the fresh one.
     if (s && w === distWindow) stats = s;
     if (em) emission = em;
-    if (s && em) lastFetchTip = tipH;
+    if (s && em) lastFetchTip = header.header_id;
   }
-  const fullH = tip?.best_full_block?.height ?? 0;
-  if (fullH && fullH !== lastRecentTip) {
+  const applied = tip?.best_full_block;
+  if (applied?.height && applied.header_id !== lastRecentTip) {
     const recent = await api.recentBlocks(32);
-    if (Array.isArray(recent)) { recentRows = recent; lastRecentTip = fullH; }
+    if (Array.isArray(recent)) { recentRows = recent; lastRecentTip = applied.header_id; }
   }
   render();
 }

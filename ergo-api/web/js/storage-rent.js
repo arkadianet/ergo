@@ -79,7 +79,7 @@ export async function loadRentForecast(api, tip) {
   if (tipKey(after?.best_full_block) !== tipKey(tip)) return { state: 'changed' };
   const blocked = rentAccess({ tip, indexer });
   if (blocked) return { state: blocked };
-  try { return { state: 'ready', ...summarizeRent(rows, tip.height), asOf: Date.now() }; }
+  try { return { state: 'ready', ...summarizeRent(rows, tip.height), headerId: tip.header_id, asOf: Date.now() }; }
   catch { return { state: 'unavailable' }; }
 }
 
@@ -94,13 +94,21 @@ function passing(blocked, { tip, indexer }) {
 // A completed scan is good for `refreshMs`; the totals name their block. A
 // failed one retries after a pause. The last totals stay up through a refresh, a
 // failed read or a briefly lagging index, but not beyond three refresh periods,
-// and never once the index is halted, disabled, incomplete or unreachable.
+// and never once the index is halted, disabled, incomplete or unreachable, or
+// once a reorg may have replaced their block. `reorgs` in the context is the
+// node's count of them.
 export function createRentSource(api, { refreshMs = REFRESH_MS } = {}) {
   let value = { state: 'idle' }, key = null, pending = null, generation = 0, attemptedAt = 0;
   const keepable = () => value.state === 'ready' && Date.now() - value.asOf < 3 * refreshMs;
+  const replaced = ({ tip, reorgs }) => value.state === 'ready' &&
+    (reorgs !== value.reorgs || (tip?.height <= value.height && tip.header_id !== value.headerId));
   return {
     get: () => value,
     refresh(context) {
+      if (replaced(context)) {
+        generation++; key = null; pending = null;
+        value = { state: 'loading' };
+      }
       const blocked = rentAccess(context);
       if (blocked) {
         if (keepable() && passing(blocked, context)) return Promise.resolve(value);
@@ -121,7 +129,7 @@ export function createRentSource(api, { refreshMs = REFRESH_MS } = {}) {
       pending = loadRentForecast(api, context.tip).catch(() => ({ state: 'unavailable' })).then((result) => {
         if (generation === request) {
           const transient = ['changed', 'busy', 'unavailable', 'limited', 'syncing'].includes(result.state);
-          if (!(transient && keepable())) value = result;
+          if (!(transient && keepable())) value = { ...result, reorgs: context.reorgs };
           pending = null;
         }
         return value;

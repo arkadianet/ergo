@@ -118,3 +118,25 @@ test('totals survive a briefly lagging index and new blocks without another read
     assert.equal((await source.refresh({ ...context, ...change })).state, state);
   }
 });
+
+test('totals for a block that a reorg replaced are read again at once', async () => {
+  let reads = 0, now = tip;
+  const api = client(async () => { reads++; return page([]); });
+  api.tip = async () => ({ best_full_block: now });
+  const source = createRentSource(api);
+  assert.equal((await source.refresh({ ...context, reorgs: 2 })).state, 'ready');
+  // Another block at the same height.
+  now = { ...tip, header_id: id(100) };
+  assert.equal((await source.refresh({ ...context, tip: now, reorgs: 2 })).state, 'ready');
+  assert.equal(reads, 2);
+  // The chain also moved on, so only the node's count of reorgs tells.
+  now = { height: height + 1, header_id: id(102) };
+  const ahead = { ...indexer, indexedHeight: height + 1, fullHeight: height + 1 };
+  api.indexerStatus = async () => ahead;
+  assert.equal((await source.refresh({ ...context, tip: now, indexer: ahead, reorgs: 3 })).height, height + 1);
+  assert.equal(reads, 3);
+  // The old totals do not stay up while the index follows the reorg.
+  const lagging = { ...context, tip: { height: height + 1, header_id: id(103) }, indexer: { ...ahead, status: 'syncing' }, reorgs: 4 };
+  assert.equal((await source.refresh(lagging)).state, 'syncing');
+  assert.equal(reads, 3);
+});

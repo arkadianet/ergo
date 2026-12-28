@@ -580,6 +580,9 @@ async function every(name, ms, version, read) {
   return value;
 }
 
+// Names the applied chain for the reads that change with it. A reorg can replace
+// blocks and leave the height as it was.
+const chainVersion = () => `${displayHeight()}:${state.status?.reorgs_total}`;
 
 function rentInView() {
   const box = root?.querySelector('.ov-rent')?.getBoundingClientRect();
@@ -591,16 +594,16 @@ export async function onSlow() {
   const miningOn = !!state.identity?.mining;
   if (miningOn) fetchOwnPk(true);
   const atTip = state.status?.sync_state === 'at_tip';
-  const height = displayHeight();
+  const chain = chainVersion();
   const [tip, position, sync, indexer, indexerHealth, mempool, recent, host, events, candidate, rewardAddr] =
     await Promise.all([
-      every('tip', atTip ? 30_000 : 3_000, height, api.tip),
+      every('tip', atTip ? 30_000 : 3_000, chain, api.tip),
       every('position', atTip ? 60_000 : 8_000, null, api.chainPosition),
       api.sync(),
       api.indexedHeight(),
       api.indexerStatus(),
       every('mempool', 8_000, state.status?.mempool_size, api.mempoolSummary),
-      every('recent', 60_000, atTip ? height : Math.floor(Date.now() / 8_000), () => api.recentBlocks(10)),
+      every('recent', 60_000, atTip ? chain : Math.floor(Date.now() / 8_000), () => api.recentBlocks(10)),
       every('host', 20_000, null, api.host),
       every('events', 8_000, state.info?.started_at_unix_ms, () => readEvents(state.info?.started_at_unix_ms)),
       miningOn ? api.miningCandidate() : null,
@@ -629,13 +632,13 @@ export async function onSlow() {
   // cadence would hammer a 720-header fold for data that only changes
   // per block (same discipline as refreshChartData).
   if (miningOn) {
-    const mtip = tip?.best_full_block?.height ?? 0;
-    if (mtip && mtip !== state.minerStatsAt) {
-      state.minerStatsAt = mtip;
+    const mtip = tip?.best_full_block;
+    if (mtip?.height && mtip.header_id !== state.minerStatsAt) {
+      state.minerStatsAt = mtip.header_id;
       api.minerStats(720).then((s) => {
         if (s) state.minerStats = s;
       });
-      api.emissionAt(mtip).then((e) => {
+      api.emissionAt(mtip.height).then((e) => {
         if (e) state.emission = e;
       });
     }
@@ -665,7 +668,7 @@ export async function onSlow() {
   // Without /sync the header step cannot be told from the block step.
   state._slow = { sync: sync ?? kept.sync, indexer, indexerHealth, mempool: mempool ?? kept.mempool, recent: recent ?? kept.recent, host: host ?? kept.host, events: events ?? kept.events };
   renderBody();
-  const rent = { tip: tip?.best_full_block, indexer: indexerHealth, identity: state.identity, reachable: state.reachable };
+  const rent = { tip: tip?.best_full_block, reorgs: state.status?.reorgs_total, indexer: indexerHealth, identity: state.identity, reachable: state.reachable };
   const forecast = rentSource.get();
   // Reading the rent window costs about a megabyte, so it happens only while the
   // panel is on screen. The source itself limits how often.
