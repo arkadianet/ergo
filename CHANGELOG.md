@@ -22,7 +22,7 @@ The REST API gets connection deadlines, a request budget on its Scala-compatible
 
 The dashboard shows what the node is doing while it syncs, follows the system's light or dark setting and uses far less data.
 
-Releases are signed with build provenance and come with `.deb` packages. Alert rules, a Grafana dashboard, an nginx example and a guide for exchanges and pools are new.
+Releases are signed with build provenance and come with `.deb` packages. Alert rules, a Grafana dashboard and an nginx example are new.
 
 Upgrade notes:
 
@@ -38,7 +38,6 @@ Upgrade notes:
 - **A container setup in the Linux release archives.** `docker compose -f deploy/compose.yml up -d --build` packages the archive's own programs. In 0.17.0 it could not build its image, neither in an archive nor in a source checkout. Both images now contain `ergo-walletd`, and their base images are pinned by digest.
 - **Prometheus alert rules and a Grafana dashboard** in `deploy/`, and a [description of every metric](docs/metrics.md).
 - **An nginx example for a public API** with limits for each client, and [a guide](docs/reverse-proxy.md) to what it covers and what it does not.
-- **[A guide for exchanges, pools and other services](docs/integrators.md)**: crediting deposits and sending payments exactly once, through reorgs, timeouts and restarts, with a tested [example client](docs/examples/deposit_client.py).
 - **A startup warning when `nipopow_bootstrap = true`.** It states where the header chain below the proof comes from, what the node checks about it and what it does not, and what to compare with a trusted node.
 - **`[api.http]`: deadlines and caps for API connections.** The listener closes a connection that does not finish its headers in 15 s or its body in 60 s, does not start its next request in 75 s, or reads nothing of a response for 300 s. It holds at most 512 connections, 128 per client address other than loopback. Connections used to stay open as long as the client kept them, in any number. Requests being answered, WebSockets and downloads that make progress have no deadline.
 - **A request budget per client address on the Scala-compatible routes.** `/info`, `/blocks*`, `/blockchain/*`, `/transactions*`, `/utxo/*`, `/peers/*`, `/nipopow/*`, `/script/*`, `/utils/*`, `/emission/*`, `/api/v1/indexer/status` and `/api/v1/transactions/{txId}/detail` answer `429` with `Retry-After` above it, and a read that asks for many rows costs more. `[api.limits] compat_refill_per_sec` (200) and `compat_burst` (1000) set the size. Loopback clients, requests with a configured `api_key`, and the key-gated routes, `/mining/*` included, are not charged. With `[api] local_reverse_proxy = true`, `local_reverse_proxy_compat_budget = true` charges the clients behind that proxy, as one.

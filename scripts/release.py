@@ -38,7 +38,7 @@ TARGETS = (
 )
 TAG_PATTERN = re.compile(r"v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?")
 DOCS = ("operating.md", "configuration.md", "compatibility.md", "logging.md", "operator-controls.md", "deployment.md", "operator-recovery.md", "wallet-extraction.md",
-        "metrics.md", "reverse-proxy.md", "integrators.md",
+        "metrics.md", "reverse-proxy.md",
         # Named by messages the binaries print; test_release_policy.py checks them.
         "wallet-setup.md", "lithos.md", "events.md", "miner-operator-controls.md")
 

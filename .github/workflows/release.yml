@@ -310,7 +310,8 @@ jobs:
               --label "org.opencontainers.image.licenses=MIT OR Apache-2.0" \
               context
             docker push "$IMAGE:$VERSION-$ARCH"
-            digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION-$ARCH" --format '{{json .Manifest}}' | jq -er .digest)
+            # The digest of the image just pushed, not what the tag names in the registry.
+            digest=$(docker image inspect "$IMAGE:$VERSION-$ARCH" | jq -er --arg image "$IMAGE@" '.[0].RepoDigests | map(select(startswith($image)))[0] | ltrimstr($image)')
           fi
           echo "$digest" > "$ARCH"
       # The next job uses this digest, not the tag, which can change.
