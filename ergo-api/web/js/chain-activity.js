@@ -161,7 +161,9 @@ export function eventDescription(event) {
   }
 }
 
-export function nodeEvents(feed, { reachable } = {}) {
+// `hasBlocks`: whether the page lists applied blocks in a panel of their own.
+export function nodeEvents(feed, { reachable, hasBlocks } = {}) {
+  const where = hasBlocks ? 'Blocks are listed under recent chain activity.' : '';
   const host = element('div', 'ov-node-events');
   const known = Array.isArray(feed?.events);
   // The index reports "syncing" and "caught up" around every block; only its
@@ -171,7 +173,7 @@ export function nodeEvents(feed, { reachable } = {}) {
   if (!events.length) {
     const title = !known ? 'Event history unavailable' : reachable === false ? 'Last known event history' : 'No other events in the retained history';
     host.append(element('p', 'ov-node-events__quiet', title),
-      element('p', 'ov-node-events__note', 'Peer changes, index updates and reorgs appear here. Applied blocks are shown above.'));
+      element('p', 'ov-node-events__note', `Peer changes, index updates and reorgs appear here. ${where}`.trim()));
     return host;
   }
   for (const event of events) {
@@ -185,7 +187,7 @@ export function nodeEvents(feed, { reachable } = {}) {
     if (event.kind === 'reorg' && event.headerId) row.append(blockLink({ header_id: event.headerId }, 'ex-link', 'Inspect new tip ↗'));
     host.append(row);
   }
-  const note = element('p', 'ov-node-events__note', `${reachable === false ? 'Last known data · ' : ''}Blocks are listed under recent chain activity.`);
-  host.append(note);
+  const note = [reachable === false ? 'Last known data.' : '', where].filter(Boolean).join(' ');
+  if (note) host.append(element('p', 'ov-node-events__note', note));
   return host;
 }

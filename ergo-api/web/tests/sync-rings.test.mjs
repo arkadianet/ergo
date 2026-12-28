@@ -79,6 +79,8 @@ test('a genesis sync measures headers against the network, not blocks against lo
   const layers = syncLayers({ ...syncing(), headerTarget: phase.network.height });
   assert.equal(layers[0].text, '48.50%');
   assert.equal(layers[1].text, 'Not started');
+  // The same without an answer from /sync, which a limited reader may miss.
+  assert.equal(syncPhase({ ...syncing(), sync: null }).id, 'headers');
 });
 
 test('blocks follow headers, then the search index, then the tip', () => {

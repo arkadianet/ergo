@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 globalThis.location = { search: '' };
-const { summarizeBlocks, eventDescription } = await import('../js/chain-activity.js');
+const { summarizeBlocks, eventDescription, nodeEvents } = await import('../js/chain-activity.js');
 const { groupMiners } = await import('../js/miners.js');
 const { ergText, difficultyText, hashrateText, agoText } = await import('../js/format.js');
 const block = (height, ts = height * 120000) => ({ height, ts_unix_ms: ts, txs: 2, size_bytes: 1000 });
@@ -76,4 +76,17 @@ test('amounts, difficulty and ages read as people write them', () => {
   assert.equal(agoText(now - 65_000, now), '1m 5s ago');
   assert.equal(agoText(now - 12 * day, now), '12 days ago');
   assert.equal(agoText(now - 2033 * day, now), '5.5 years ago');
+});
+
+test('the event panel points to the block list only where there is one', () => {
+  const element = () => ({ children: [], dataset: {}, textContent: '', append(...kids) { this.children.push(...kids); } });
+  globalThis.document = { createElement: element };
+  const text = (node) => [node.textContent, ...node.children.map(text)].join(' ');
+  const event = { kind: 'peerConnected', addr: '203.0.113.7:9030', unixMs: 1, seq: 1 };
+  for (const feed of [{ events: [] }, { events: [event] }]) {
+    assert.match(text(nodeEvents(feed, { hasBlocks: true })), /recent chain activity/);
+    assert.doesNotMatch(text(nodeEvents(feed, { hasBlocks: false })), /shown above|listed under/);
+  }
+  assert.match(text(nodeEvents({ events: [event] }, { reachable: false })), /Last known data/);
+  delete globalThis.document;
 });

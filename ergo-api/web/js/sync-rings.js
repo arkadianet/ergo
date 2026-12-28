@@ -175,7 +175,7 @@ export function syncPhase({ status, sync, indexer, indexerHealth, identity, tip,
   const headersMissing = network ? network.height - headers : 0;
   // Close to the tip headers and blocks arrive together, so the header phase
   // only counts as its own step while a real backlog remains.
-  if (sync?.headers_chain_synced === false && (headersMissing > 720 || headers === 0)) {
+  if (sync?.headers_chain_synced !== true && (headersMissing > 720 || headers === 0)) {
     return phase('headers', headers ? 'Downloading block headers' : 'Looking for block headers', 'Headers come first. Blocks are downloaded and checked after them.',
       headers, network?.height ?? null, 'headers', { step: 1, steps: 2, approximate: true });
   }

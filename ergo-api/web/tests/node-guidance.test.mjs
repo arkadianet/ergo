@@ -101,4 +101,6 @@ test('an error answer is not reported as a lost connection', () => {
   for (const status of [0, 502, 504]) assert.match(connectionText({ status }).note, /Connection lost/);
   assert.match(connectionText({ status: 500 }).note, /HTTP 500/);
   assert.match(connectionText({ status: 429 }).note, /limits requests/);
+  // A sign-in page of a proxy answers 200 with something that is not JSON.
+  assert.match(connectionText({ status: 200 }).note, /Something other than the node/);
 });

@@ -40,7 +40,9 @@ let derivedTick = null;
 // Which stage is running, from everything read so far. Heights pushed over the
 // WebSocket are newer than the last status response, so they win.
 function currentPhase() {
-  if (!state.status) return null;
+  // The status alone does not tell headers from blocks. Until the first round of
+  // reads is in, the page says it is waiting instead of naming the wrong step.
+  if (!state.status || !state._slow) return null;
   const applied = displayHeight();
   const status = applied == null ? state.status : { ...state.status, best_full_block_height: applied,
     best_header_height: Math.max(state.status.best_header_height ?? 0, applied) };
@@ -423,7 +425,7 @@ function paintSync(phase, guidance, applied, stall) {
   const s = state.status;
   const hero = root.querySelector('.ov-sync');
   const needsAction = guidance && (guidance.tone === 'warn' || guidance.tone === 'error' || guidance.destination === 'diagnostics');
-  let tone = !s ? 'loading' : phase.id === 'tip' ? 'at_tip' : phase.id === 'index' ? 'indexing' : 'syncing';
+  let tone = !phase ? 'loading' : phase.id === 'tip' ? 'at_tip' : phase.id === 'index' ? 'indexing' : 'syncing';
   let label = 'Connecting', title = 'Waiting for sync status', copy = 'Progress will appear when the node responds.';
   if (phase) {
     ({ title, copy } = phase);
@@ -441,6 +443,8 @@ function paintSync(phase, guidance, applied, stall) {
     // A code is an answer: the node, or a proxy in front of it, is there.
     [tone, label, title, copy] = state.failure === 429
       ? ['unreachable', 'Requests limited', 'Your node asks this page to wait', `It limits requests from your address.${last} This page retries by itself.`]
+      : state.failure >= 200 && state.failure < 300
+        ? ['unreachable', 'API error', 'Your node cannot be read', `Something other than the node answered, perhaps a proxy or a sign-in page.${last} Reload the page to see it.`]
       : state.failure && state.failure !== 502 && state.failure !== 504
         ? ['unreachable', 'API error', 'Your node answers with an error', `Its status request returned HTTP ${state.failure}.${last} Check the node logs; this page retries by itself.`]
         : ['unreachable', 'Connection lost', 'Your node is unreachable', `Check that the node is running; this page reconnects by itself.${last}`];
@@ -480,7 +484,7 @@ function paintSync(phase, guidance, applied, stall) {
     root.querySelector('[data-sync-progress]').setAttribute('aria-valuenow', (Math.floor(percent * 100) / 100).toFixed(2));
     root.querySelector('[data-sync-fill]').style.width = `${percent}%`;
   }
-  paintStages(phase, compact || !s, applied);
+  paintStages(phase, compact || !phase, applied);
   heroPhase = { phase, compact, trouble: TROUBLE.has(tone) };
 }
 
@@ -845,7 +849,7 @@ function renderBody() {
   {
     const { panel: p, body } = panel('Node events', '#activity', 'Open activity & logs ↗');
     p.classList.add('ov-event-panel');
-    body.append(nodeEvents(slow.events, state));
+    body.append(nodeEvents(slow.events, { reachable: state.reachable, hasBlocks }));
     (hasBlocks ? operations : activity).append(p);
   }
 }

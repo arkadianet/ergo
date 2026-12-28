@@ -18,6 +18,7 @@ export function connectionText(error, limited = false) {
   if (!error) return { state: 'API connected', note: limited ? 'This node limits requests from your address, so some values are missing or out of date. Retrying automatically.' : '' };
   if (error.status === 429) return { state: 'Requests limited', note: 'This node limits requests from your address. Values below may be out of date. Retrying automatically.' };
   if (!error.status || error.status === 502 || error.status === 504) return { state: 'API unreachable', note: 'Connection lost. Values below may be out of date. Reconnecting automatically.' };
+  if (error.status < 300) return { state: 'API error', note: 'Something other than the node answered, perhaps a proxy or a sign-in page. Values below may be out of date. Retrying automatically.' };
   return { state: 'API error', note: `The node answered with an error (HTTP ${error.status}). Values below may be out of date. Retrying automatically.` };
 }
 
