@@ -95,16 +95,19 @@ fn extension_key_max_signed_accepted() {
 fn tuple_item_three_tuple_errors() {
     let constants = vec![
         (
-            SigmaType::STuple(vec![
+            SigmaType::tuple(vec![
                 SigmaType::SBoolean,
                 SigmaType::SBoolean,
                 SigmaType::SBoolean,
             ]),
-            SigmaValue::Tuple(vec![
-                SigmaValue::Boolean(true),
-                SigmaValue::Boolean(true),
-                SigmaValue::Boolean(true),
-            ]),
+            SigmaValue::Tuple(
+                vec![
+                    SigmaValue::Boolean(true),
+                    SigmaValue::Boolean(true),
+                    SigmaValue::Boolean(true),
+                ]
+                .into(),
+            ),
         ),
         (SigmaType::SInt, SigmaValue::Int(1)),
     ];
@@ -136,8 +139,8 @@ fn tuple_item_three_tuple_errors() {
 fn tuple_item_nested_pair_ok() {
     let constants = vec![
         (
-            SigmaType::STuple(vec![SigmaType::SBoolean, SigmaType::SBoolean]),
-            SigmaValue::Tuple(vec![SigmaValue::Boolean(true), SigmaValue::Boolean(false)]),
+            SigmaType::tuple(vec![SigmaType::SBoolean, SigmaType::SBoolean]),
+            SigmaValue::Tuple(vec![SigmaValue::Boolean(true), SigmaValue::Boolean(false)].into()),
         ),
         (SigmaType::SInt, SigmaValue::Int(1)),
     ];
@@ -271,7 +274,7 @@ fn sbox_constant_retains_wire_bytes_for_bytes_and_id() {
     )
     .expect("Scala accepts a 0x00-lead point");
     let eb = match v.clone() {
-        Value::InlineBox(eb) => *eb,
+        Value::InlineBox(eb) => (*eb).clone(),
         other => panic!("expected InlineBox, got {other:?}"),
     };
     assert!(
@@ -302,7 +305,7 @@ fn sbox_constant_retains_wire_bytes_for_bytes_and_id() {
     let canon_eb = match sigma_to_value(&SigmaType::SBox, &SigmaValue::OpaqueBoxBytes(canon))
         .expect("canonical twin parses")
     {
-        Value::InlineBox(eb) => *eb,
+        Value::InlineBox(eb) => (*eb).clone(),
         other => panic!("expected InlineBox, got {other:?}"),
     };
     assert_ne!(
@@ -341,8 +344,8 @@ fn sbox_constant_retains_wire_bytes_for_bytes_and_id() {
 /// second copy rather than the only source of truth.
 #[test]
 fn extract_bytes_with_no_ref_preserves_constant_tuple_register() {
-    let tpe = SigmaType::STuple(vec![SigmaType::SLong, SigmaType::SLong]);
-    let val = SigmaValue::Tuple(vec![SigmaValue::Long(5), SigmaValue::Long(7)]);
+    let tpe = SigmaType::tuple(vec![SigmaType::SLong, SigmaType::SLong]);
+    let val = SigmaValue::Tuple(vec![SigmaValue::Long(5), SigmaValue::Long(7)].into());
     let entry = expr_wire_bytes(&Expr::Const {
         tpe: tpe.clone(),
         val: val.clone(),
@@ -430,13 +433,16 @@ fn extract_bytes_with_no_ref_preserves_create_tuple_register() {
 #[test]
 fn extract_bytes_with_no_ref_normalizes_ge_inside_constant_tuple_register() {
     use ergo_ser::ergo_box::read_ergo_box_candidate;
-    let tpe = SigmaType::STuple(vec![SigmaType::SGroupElement, SigmaType::SLong]);
-    let val = SigmaValue::Tuple(vec![
-        SigmaValue::GroupElement(ergo_primitives::group_element::GroupElement::from_bytes(
-            [0u8; 33],
-        )),
-        SigmaValue::Long(7),
-    ]);
+    let tpe = SigmaType::tuple(vec![SigmaType::SGroupElement, SigmaType::SLong]);
+    let val = SigmaValue::Tuple(
+        vec![
+            SigmaValue::GroupElement(ergo_primitives::group_element::GroupElement::from_bytes(
+                [0u8; 33],
+            )),
+            SigmaValue::Long(7),
+        ]
+        .into(),
+    );
     let canonical_entry = expr_wire_bytes(&Expr::Const { tpe, val });
     assert!(
         canonical_entry[0] <= 0x70,
@@ -509,10 +515,7 @@ fn sbox_accessor_method_forms() {
     ref_bytes.extend_from_slice(&b.output_index.to_be_bytes());
     assert_eq!(
         run_eval_ctx(&pc(6), &ctx),
-        Value::Tuple(vec![
-            Value::Int(500_000),
-            Value::CollBytes(ref_bytes.into())
-        ])
+        Value::Tuple(vec![Value::Int(500_000), Value::CollBytes(ref_bytes.into())].into())
     );
     // bytesWithoutRef: canonical re-serialization (own dedicated test covers
     // the GE normalization); here just assert it dispatches to CollBytes.
@@ -542,7 +545,7 @@ fn sbox_accessor_method_form_costs() {
         );
         let mut cost = CostAccumulator::recording_only();
         let mut env = Env::new();
-        let mut depth = 0usize;
+        let mut depth = EvalDepth::default();
         let mut trace = None;
         eval_expr(
             &expr,
@@ -562,7 +565,7 @@ fn sbox_accessor_method_form_costs() {
         let expr = op(0xA7, Payload::Zero);
         let mut cost = CostAccumulator::recording_only();
         let mut env = Env::new();
-        let mut depth = 0usize;
+        let mut depth = EvalDepth::default();
         let mut trace = None;
         eval_expr(
             &expr,

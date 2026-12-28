@@ -29,17 +29,26 @@ use ergo_ser::sigma_value::SigmaValue;
 use super::helpers::check_value_type;
 use super::types::{EvalError, Value};
 
+/// The opcode of a `ValUse`.
+const VAL_USE: u8 = 0x72;
+
+/// A lambda's parameters with their declared types, and its body.
+pub(crate) type FuncParts = (Rc<[(u32, Option<SigmaType>)]>, Rc<Expr>);
+
 #[derive(Default)]
 struct Table {
     /// Node address -> static type, for every node the typer determines.
     types: HashMap<usize, SigmaType>,
-    /// Original lambda body address -> its stable per-evaluation copy.
-    bodies: HashMap<usize, Rc<Expr>>,
+    /// Original lambda body address -> the lambda's stable per-evaluation
+    /// copy.
+    funcs: HashMap<usize, FuncParts>,
     /// Addresses of substituted runtime-deserialized expressions.
     fresh_roots: HashSet<usize>,
     /// Node key -> the type the read gave the node, where the typer cannot
     /// derive it ([`ergo_ser::ergo_tree::ReadTypes`]).
     read_types: HashMap<usize, SigmaType>,
+    /// See [`note_retyped`].
+    retyped: bool,
     /// Nesting count of open scopes.
     depth: usize,
 }
@@ -142,16 +151,71 @@ pub(crate) fn copy_read_types(original: &Expr, copy: &Expr) {
     });
 }
 
-/// Remove the read types recorded for `expr` and its descendants, before it
-/// is dropped: a node allocated later at the same address is another node.
-pub(crate) fn forget_read_types(expr: &Expr) {
+/// Give the variables of `copy`, which holds the `constants` of `original` in
+/// place of the placeholders, the types they were read with, where the typer
+/// cannot find them in the substituted tree.
+///
+/// `ValUse.tpe` is a field of the node, which a substitution leaves alone.
+/// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/values.scala#L982-L993>
+pub(crate) fn keep_variable_types(
+    original: &Expr,
+    constants: &[(SigmaType, SigmaValue)],
+    copy: &Expr,
+) {
+    let has_default = |e: &Expr| {
+        matches!(
+            e,
+            Expr::Op(IrNode {
+                payload: ergo_ser::opcode::Payload::DeserializeRegister {
+                    default: Some(_),
+                    ..
+                },
+                ..
+            })
+        )
+    };
+    if !constants.iter().any(|(tpe, _)| tpe.holds_box())
+        && !ergo_ser::opcode::preorder(original).any(|(_, e)| has_default(e))
+    {
+        return;
+    }
     TABLE.with(|t| {
         if let Some(table) = t.borrow_mut().as_mut() {
-            if table.read_types.is_empty() {
+            let mut types = HashMap::new();
+            ergo_ser::ergo_tree::record_evaluation_node_types(
+                original,
+                constants,
+                &HashSet::new(),
+                &table.read_types,
+                &mut types,
+            );
+            for ((_, o), (_, c)) in
+                ergo_ser::opcode::preorder(original).zip(ergo_ser::opcode::preorder(copy))
+            {
+                if ergo_ser::opcode::node_opcode(o) != VAL_USE {
+                    continue;
+                }
+                if let Some(tpe) = types.remove(&ergo_ser::ergo_tree::node_key(o)) {
+                    table
+                        .read_types
+                        .insert(ergo_ser::ergo_tree::node_key(c), tpe);
+                }
+            }
+        }
+    });
+}
+
+/// Remove what is recorded for `expr` and its descendants, before they are
+/// dropped: a node allocated later at the same address is another node.
+pub(crate) fn forget_nodes(expr: &Expr) {
+    TABLE.with(|t| {
+        if let Some(table) = t.borrow_mut().as_mut() {
+            if table.read_types.is_empty() && table.fresh_roots.is_empty() {
                 return;
             }
             for (_, e) in ergo_ser::opcode::preorder(expr) {
                 table.read_types.remove(&ergo_ser::ergo_tree::node_key(e));
+                table.fresh_roots.remove(&addr(e));
             }
         }
     });
@@ -182,21 +246,64 @@ pub(crate) fn put_read_type(expr: &Expr, tpe: Option<SigmaType>) {
     }
 }
 
+/// Record that a substitution changed the type of a node.
+pub(crate) fn note_retyped() {
+    TABLE.with(|t| {
+        if let Some(table) = t.borrow_mut().as_mut() {
+            table.retyped = true;
+        }
+    });
+}
+
+/// Whether [`note_retyped`] was called for the script being evaluated.
+pub(crate) fn retyped() -> bool {
+    TABLE.with(|t| t.borrow().as_ref().is_some_and(|table| table.retyped))
+}
+
+/// The type the read gave `node`, where one is recorded.
+pub(crate) fn read_type(node: &IrNode) -> Option<SigmaType> {
+    TABLE.with(|t| {
+        let table = t.borrow();
+        let key = node as *const IrNode as usize;
+        table.as_ref()?.read_types.get(&key).cloned()
+    })
+}
+
+/// Record `tpe` as the read type of `node`, unless the read recorded one.
+pub(crate) fn keep_read_type(node: &IrNode, tpe: &SigmaType) {
+    TABLE.with(|t| {
+        if let Some(table) = t.borrow_mut().as_mut() {
+            table
+                .read_types
+                .entry(node as *const IrNode as usize)
+                .or_insert_with(|| tpe.clone());
+        }
+    });
+}
+
 thread_local! {
     static TABLE: RefCell<Option<Table>> = const { RefCell::new(None) };
 }
 
 /// Keeps the type table alive for one evaluation. Nested scopes share it; the
 /// outermost drop clears it.
-pub(crate) struct Scope(());
+pub(crate) struct Scope {
+    /// Results of comparisons are kept as long as the evaluation.
+    _comparisons: super::helpers::memo::Use,
+}
 
 impl Scope {
     pub(crate) fn enter() -> Self {
         TABLE.with(|t| {
             let mut t = t.borrow_mut();
+            if t.is_none() {
+                super::lowered::begin();
+            }
             t.get_or_insert_with(Table::default).depth += 1;
         });
-        Scope(())
+        Scope {
+            _comparisons: super::helpers::memo::Use::enter(),
+        }
     }
 }
 
@@ -218,8 +325,32 @@ impl Drop for Scope {
                 None
             }
         });
+        if finished.is_some() {
+            super::lowered::end();
+        }
         drop(finished);
     }
+}
+
+/// Apply the local script policy's bound, if one is in force on this thread,
+/// to the types [`annotate`] recorded.
+pub(crate) fn check_type_size_policy() -> Result<(), EvalError> {
+    let Some(policy) = crate::policy::active() else {
+        return Ok(());
+    };
+    let size = TABLE.with(|t| {
+        t.borrow().as_ref().map_or(0, |table| {
+            table
+                .types
+                .values()
+                .fold(0u64, |sum, tpe| sum.saturating_add(tpe.written_size()))
+        })
+    });
+    let max = policy.max_written_types;
+    if size > max {
+        return Err(EvalError::TypeSizePolicy { size, max });
+    }
+    Ok(())
 }
 
 /// Type every node of an evaluated tree. The recorded fresh roots (substituted
@@ -229,6 +360,15 @@ pub(crate) fn annotate(expr: &Expr, constants: &[(SigmaType, SigmaValue)]) {
     TABLE.with(|t| {
         if let Some(table) = t.borrow_mut().as_mut() {
             let fresh = std::mem::take(&mut table.fresh_roots);
+            debug_assert!(
+                {
+                    let nodes: HashSet<_> = ergo_ser::opcode::preorder(expr)
+                        .map(|(_, e)| addr(e))
+                        .collect();
+                    fresh.is_subset(&nodes)
+                },
+                "a script read at run time that is no part of the tree"
+            );
             ergo_ser::ergo_tree::record_evaluation_node_types(
                 expr,
                 constants,
@@ -258,17 +398,17 @@ fn lookup(key: usize) -> Option<SigmaType> {
     })
 }
 
-/// A lambda body for a closure: one copy per evaluation, carrying the
-/// original nodes' static types.
-pub(crate) fn func_body(body: &Expr) -> Rc<Expr> {
+/// The parameters and body of a lambda for its closures: one copy per
+/// evaluation, the body carrying the original nodes' static types.
+pub(crate) fn func_parts(args: &[(u32, Option<SigmaType>)], body: &Expr) -> FuncParts {
     let key = addr(body);
     TABLE.with(|t| {
         let mut t = t.borrow_mut();
         let Some(table) = t.as_mut() else {
-            return Rc::new(body.clone());
+            return (args.into(), Rc::new(body.clone()));
         };
-        if let Some(copy) = table.bodies.get(&key) {
-            return Rc::clone(copy);
+        if let Some(copy) = table.funcs.get(&key) {
+            return copy.clone();
         }
         let copy = Rc::new(body.clone());
         for ((_, original), (_, copied)) in
@@ -281,8 +421,9 @@ pub(crate) fn func_body(body: &Expr) -> Rc<Expr> {
                     .insert(ergo_ser::ergo_tree::node_key(copied), tpe);
             }
         }
-        table.bodies.insert(key, Rc::clone(&copy));
-        copy
+        let parts: FuncParts = (args.into(), copy);
+        table.funcs.insert(key, parts.clone());
+        parts
     })
 }
 

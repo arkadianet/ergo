@@ -17,7 +17,7 @@ pub(in crate::evaluator) fn eval_option_get(
     let val = cx.eval_expr(inner)?;
     add_cost(cx.cost, 0xE4)?;
     match val {
-        Value::Opt(Some(v)) => Ok(*v),
+        Value::Opt(Some(v)) => Ok(v.into_value()),
         Value::Opt(None) => Err(EvalError::TypeError {
             expected: "Some value",
             got: "None".into(),
@@ -48,7 +48,7 @@ pub(in crate::evaluator) fn eval_option_get_or_else(
     };
     add_cost(cx.cost, 0xE5)?;
     match val {
-        Value::Opt(Some(v)) => Ok(*v),
+        Value::Opt(Some(v)) => Ok(v.into_value()),
         Value::Opt(None) => match eager_default {
             Some(value) => Ok(value),
             None => {

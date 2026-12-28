@@ -3,14 +3,18 @@
 //! keeps `sigma_to_value`'s public re-export intact (`evaluator/mod.rs` does
 //! `pub use helpers::sigma_to_value`).
 
+mod array_class;
 mod coll;
+mod columns;
 mod equality;
 mod runtime_type;
 pub(crate) mod serialize;
 mod subst_constants;
 mod type_infer;
 
+pub(crate) use array_class::*;
 pub(crate) use coll::*;
+pub(crate) use columns::*;
 pub(crate) use equality::*;
 pub(crate) use runtime_type::*;
 pub(crate) use subst_constants::*;

@@ -13,8 +13,8 @@
 fn mixed_tuple(items: Vec<(SigmaType, SigmaValue)>) -> Expr {
     let (types, values): (Vec<_>, Vec<_>) = items.into_iter().unzip();
     Expr::Const {
-        tpe: SigmaType::STuple(types),
-        val: SigmaValue::Tuple(values),
+        tpe: SigmaType::STuple(types.into()),
+        val: SigmaValue::Tuple(values.into()),
     }
 }
 
@@ -139,16 +139,19 @@ fn appending_a_primitive_array_to_a_tuple_fails() {
 #[test]
 fn a_non_pair_tuple_placeholder_fails() {
     let constants = [(
-        SigmaType::STuple(vec![
+        SigmaType::tuple(vec![
             SigmaType::SBoolean,
             SigmaType::SInt,
             SigmaType::SBoolean,
         ]),
-        SigmaValue::Tuple(vec![
-            SigmaValue::Boolean(true),
-            SigmaValue::Int(1),
-            SigmaValue::Boolean(true),
-        ]),
+        SigmaValue::Tuple(
+            vec![
+                SigmaValue::Boolean(true),
+                SigmaValue::Int(1),
+                SigmaValue::Boolean(true),
+            ]
+            .into(),
+        ),
     )];
     let ph = op(0x73, Payload::ConstPlaceholder { index: 0 });
     let and = op(0x96, Payload::One(Box::new(ph)));
@@ -180,10 +183,10 @@ fn a_mutation_that_reads_a_non_byte_digest_fails() {
         vec![const_coll_int(vec![1, 2])],
     );
     let entries = Expr::Const {
-        tpe: SigmaType::SColl(Box::new(SigmaType::STuple(vec![
-            SigmaType::SColl(Box::new(SigmaType::SByte)),
-            SigmaType::SColl(Box::new(SigmaType::SByte)),
-        ]))),
+        tpe: SigmaType::coll(SigmaType::tuple(vec![
+            SigmaType::coll(SigmaType::SByte),
+            SigmaType::coll(SigmaType::SByte),
+        ])),
         val: SigmaValue::Coll(ergo_ser::sigma_value::CollValue::Values(vec![])),
     };
     let insert = avl_method(updated, 12, vec![entries, const_bytes(vec![])]);
@@ -414,7 +417,7 @@ fn append_copies_only_between_arrays_of_one_class() {
     );
     assert!(run_eval_err(&mixed).to_string().contains("same class"));
     // Collections copy into a collection array whatever their own items.
-    let nested = |inner: Expr| lit_coll(SigmaType::SColl(Box::new(SigmaType::SInt)), vec![inner]);
+    let nested = |inner: Expr| lit_coll(SigmaType::coll(SigmaType::SInt), vec![inner]);
     let colls = op(
         0xB3,
         Payload::Two(

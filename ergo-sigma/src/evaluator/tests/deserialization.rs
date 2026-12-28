@@ -9,7 +9,7 @@ fn opcode_deserialize_context() {
     ctx.extension.insert(
         1,
         (
-            SigmaType::SColl(Box::new(SigmaType::SByte)),
+            SigmaType::coll(SigmaType::SByte),
             SigmaValue::Coll(ergo_ser::sigma_value::CollValue::Bytes(vec![0x7F])),
         ),
     );
@@ -39,15 +39,15 @@ fn evaluation_parsers_check_box_versions_inside_nested_constant_shapes() {
         for (tpe, value) in [
             (SigmaType::SBox, boxed.clone()),
             (
-                SigmaType::SColl(Box::new(SigmaType::SBox)),
+                SigmaType::coll(SigmaType::SBox),
                 SigmaValue::Coll(CollValue::Values(vec![boxed.clone()])),
             ),
             (
-                SigmaType::STuple(vec![SigmaType::SInt, SigmaType::SBox]),
-                SigmaValue::Tuple(vec![SigmaValue::Int(1), boxed.clone()]),
+                SigmaType::tuple(vec![SigmaType::SInt, SigmaType::SBox]),
+                SigmaValue::Tuple(vec![SigmaValue::Int(1), boxed.clone()].into()),
             ),
             (
-                SigmaType::SOption(Box::new(SigmaType::SBox)),
+                SigmaType::option(SigmaType::SBox),
                 SigmaValue::Opt(Some(Box::new(boxed.clone()))),
             ),
         ] {
@@ -59,7 +59,7 @@ fn evaluation_parsers_check_box_versions_inside_nested_constant_shapes() {
             ctx.extension.insert(
                 1,
                 (
-                    SigmaType::SColl(Box::new(SigmaType::SByte)),
+                    SigmaType::coll(SigmaType::SByte),
                     SigmaValue::Coll(CollValue::Bytes(constant.clone())),
                 ),
             );
@@ -111,7 +111,7 @@ fn evaluation_parsers_check_box_versions_inside_nested_constant_shapes() {
             template_writer.put_u32(body.len() as u32);
             template_writer.put_bytes(&body);
             let template = template_writer.result();
-            let substituted = subst_constants_versioned(&template, &[], &[], true, 3, None);
+            let substituted = subst_constants(&template, &[], &[], true);
             assert_eq!(
                 substituted.is_ok(),
                 version == 3,
@@ -143,7 +143,7 @@ fn opcode_deserialize_register_present() {
     // Put serialized True (0x7F) in R6 as Coll[Byte]
     let mut b = make_test_box();
     b.registers[2] = Some(ergo_ser::register::RegisterValue {
-        tpe: SigmaType::SColl(Box::new(SigmaType::SByte)),
+        tpe: SigmaType::coll(SigmaType::SByte),
         value: SigmaValue::Coll(ergo_ser::sigma_value::CollValue::Bytes(vec![0x7F])),
     });
     let ctx = ctx_with_self_box(&b);
@@ -181,7 +181,7 @@ fn opcode_deserialize_context_v6_typearg_payload_evaluates() {
     ctx.extension.insert(
         1,
         (
-            SigmaType::SColl(Box::new(SigmaType::SByte)),
+            SigmaType::coll(SigmaType::SByte),
             SigmaValue::Coll(ergo_ser::sigma_value::CollValue::Bytes(
                 v6_typearg_methodcall_payload(),
             )),
@@ -201,7 +201,7 @@ fn opcode_deserialize_context_v6_typearg_payload_evaluates() {
 fn opcode_deserialize_register_v6_typearg_payload_evaluates() {
     let mut b = make_test_box();
     b.registers[2] = Some(ergo_ser::register::RegisterValue {
-        tpe: SigmaType::SColl(Box::new(SigmaType::SByte)),
+        tpe: SigmaType::coll(SigmaType::SByte),
         value: SigmaValue::Coll(ergo_ser::sigma_value::CollValue::Bytes(
             v6_typearg_methodcall_payload(),
         )),
@@ -226,7 +226,7 @@ fn opcode_deserialize_context_v6_typearg_payload_rejects_pre_eip50() {
     ctx.extension.insert(
         1,
         (
-            SigmaType::SColl(Box::new(SigmaType::SByte)),
+            SigmaType::coll(SigmaType::SByte),
             SigmaValue::Coll(ergo_ser::sigma_value::CollValue::Bytes(
                 v6_typearg_methodcall_payload(),
             )),
@@ -264,7 +264,7 @@ fn opcode_deserialize_context_v6_typearg_payload_truncated_errors() {
     ctx.extension.insert(
         1,
         (
-            SigmaType::SColl(Box::new(SigmaType::SByte)),
+            SigmaType::coll(SigmaType::SByte),
             SigmaValue::Coll(ergo_ser::sigma_value::CollValue::Bytes(payload)),
         ),
     );
@@ -324,7 +324,7 @@ fn sbox_constant_using_enclosing_val_materializes() {
     assert!(r.is_empty());
     assert_eq!(
         run_eval(&parsed.body),
-        Value::SigmaProp(SigmaBoolean::TrivialProp(true))
+        Value::SigmaProp(SigmaBoolean::TrivialProp(true).into())
     );
 
     let mut unbound = hex::decode("00d191c163").unwrap();
@@ -396,11 +396,11 @@ fn opcode_atleast_all_trivial_true() {
     use ergo_ser::sigma_value::CollValue;
     let bound = const_int(2);
     let items = Expr::Const {
-        tpe: SigmaType::SColl(Box::new(SigmaType::SSigmaProp)),
+        tpe: SigmaType::coll(SigmaType::SSigmaProp),
         val: SigmaValue::Coll(CollValue::Values(vec![
-            SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true)),
-            SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true)),
-            SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true)),
+            SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true).into()),
+            SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true).into()),
+            SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true).into()),
         ])),
     };
     let expr = op(0x98, Payload::Two(Box::new(bound), Box::new(items)));
@@ -408,8 +408,8 @@ fn opcode_atleast_all_trivial_true() {
     // bound: the first two satisfy bound=2, so the whole threshold collapses
     // to TrivialProp(true). It must NOT stay a Cthreshold carrying TrivialProp
     // children — that shape later panics the proof verifier (verify.rs).
-    match run_eval(&expr) {
-        Value::SigmaProp(SigmaBoolean::TrivialProp(true)) => {}
+    match run_prop(&expr) {
+        SigmaBoolean::TrivialProp(true) => {}
         other => panic!("expected TrivialProp(true), got {other:?}"),
     }
 }
@@ -419,14 +419,14 @@ fn opcode_atleast_bound_exceeds_count() {
     use ergo_ser::sigma_value::CollValue;
     let bound = const_int(5);
     let items = Expr::Const {
-        tpe: SigmaType::SColl(Box::new(SigmaType::SSigmaProp)),
+        tpe: SigmaType::coll(SigmaType::SSigmaProp),
         val: SigmaValue::Coll(CollValue::Values(vec![SigmaValue::SigmaProp(
-            SigmaBoolean::TrivialProp(true),
+            SigmaBoolean::TrivialProp(true).into(),
         )])),
     };
     let expr = op(0x98, Payload::Two(Box::new(bound), Box::new(items)));
-    match run_eval(&expr) {
-        Value::SigmaProp(SigmaBoolean::TrivialProp(false)) => {}
+    match run_prop(&expr) {
+        SigmaBoolean::TrivialProp(false) => {}
         other => panic!("expected TrivialProp(false), got {other:?}"),
     }
 }
@@ -440,10 +440,10 @@ fn opcode_atleast_children_cap_errors_over_255() {
     // bound (<=0, which reduce would short-circuit to TrueProp) errors.
     // SANTA: atLeast.children_cap.
     let children: Vec<SigmaValue> = (0..256)
-        .map(|_| SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true)))
+        .map(|_| SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true).into()))
         .collect();
     let items = Expr::Const {
-        tpe: SigmaType::SColl(Box::new(SigmaType::SSigmaProp)),
+        tpe: SigmaType::coll(SigmaType::SSigmaProp),
         val: SigmaValue::Coll(CollValue::Values(children)),
     };
     // Valid bound: would reduce, but the cap fires first.
@@ -470,17 +470,14 @@ fn opcode_atleast_255_children_accepted() {
     // Exactly MaxChildrenCount (255) is the boundary — accepted; bound 2 over
     // 255 trivial-true children folds to TrivialProp(true).
     let children: Vec<SigmaValue> = (0..255)
-        .map(|_| SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true)))
+        .map(|_| SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true).into()))
         .collect();
     let items = Expr::Const {
-        tpe: SigmaType::SColl(Box::new(SigmaType::SSigmaProp)),
+        tpe: SigmaType::coll(SigmaType::SSigmaProp),
         val: SigmaValue::Coll(CollValue::Values(children)),
     };
     let expr = op(0x98, Payload::Two(Box::new(const_int(2)), Box::new(items)));
-    assert!(matches!(
-        run_eval(&expr),
-        Value::SigmaProp(SigmaBoolean::TrivialProp(true))
-    ));
+    assert!(matches!(run_prop(&expr), SigmaBoolean::TrivialProp(true)));
 }
 
 #[test]
@@ -539,16 +536,20 @@ fn opcode_atleast_folds_true_child() {
     use ergo_primitives::group_element::GroupElement;
     use ergo_ser::sigma_value::CollValue;
     let items = Expr::Const {
-        tpe: SigmaType::SColl(Box::new(SigmaType::SSigmaProp)),
+        tpe: SigmaType::coll(SigmaType::SSigmaProp),
         val: SigmaValue::Coll(CollValue::Values(vec![
-            SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true)),
-            SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(GroupElement::from_bytes([2u8; 33]))),
-            SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(GroupElement::from_bytes([3u8; 33]))),
+            SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true).into()),
+            SigmaValue::SigmaProp(
+                SigmaBoolean::ProveDlog(GroupElement::from_bytes([2u8; 33])).into(),
+            ),
+            SigmaValue::SigmaProp(
+                SigmaBoolean::ProveDlog(GroupElement::from_bytes([3u8; 33])).into(),
+            ),
         ])),
     };
     let expr = op(0x98, Payload::Two(Box::new(const_int(2)), Box::new(items)));
-    match run_eval(&expr) {
-        Value::SigmaProp(SigmaBoolean::Cor(children)) => {
+    match run_prop(&expr) {
+        SigmaBoolean::Cor(children) => {
             assert_eq!(children.len(), 2, "TrueProp child must be folded out");
             assert!(
                 children
@@ -568,16 +569,20 @@ fn opcode_atleast_folds_false_child() {
     use ergo_primitives::group_element::GroupElement;
     use ergo_ser::sigma_value::CollValue;
     let items = Expr::Const {
-        tpe: SigmaType::SColl(Box::new(SigmaType::SSigmaProp)),
+        tpe: SigmaType::coll(SigmaType::SSigmaProp),
         val: SigmaValue::Coll(CollValue::Values(vec![
-            SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(false)),
-            SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(GroupElement::from_bytes([2u8; 33]))),
-            SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(GroupElement::from_bytes([3u8; 33]))),
+            SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(false).into()),
+            SigmaValue::SigmaProp(
+                SigmaBoolean::ProveDlog(GroupElement::from_bytes([2u8; 33])).into(),
+            ),
+            SigmaValue::SigmaProp(
+                SigmaBoolean::ProveDlog(GroupElement::from_bytes([3u8; 33])).into(),
+            ),
         ])),
     };
     let expr = op(0x98, Payload::Two(Box::new(const_int(2)), Box::new(items)));
-    match run_eval(&expr) {
-        Value::SigmaProp(SigmaBoolean::Cand(children)) => {
+    match run_prop(&expr) {
+        SigmaBoolean::Cand(children) => {
             assert_eq!(children.len(), 2, "FalseProp child must be folded out");
             assert!(children
                 .iter()
@@ -594,15 +599,17 @@ fn opcode_atleast_folds_to_single_dlog() {
     use ergo_primitives::group_element::GroupElement;
     use ergo_ser::sigma_value::CollValue;
     let items = Expr::Const {
-        tpe: SigmaType::SColl(Box::new(SigmaType::SSigmaProp)),
+        tpe: SigmaType::coll(SigmaType::SSigmaProp),
         val: SigmaValue::Coll(CollValue::Values(vec![
-            SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true)),
-            SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(GroupElement::from_bytes([7u8; 33]))),
+            SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true).into()),
+            SigmaValue::SigmaProp(
+                SigmaBoolean::ProveDlog(GroupElement::from_bytes([7u8; 33])).into(),
+            ),
         ])),
     };
     let expr = op(0x98, Payload::Two(Box::new(const_int(2)), Box::new(items)));
-    match run_eval(&expr) {
-        Value::SigmaProp(SigmaBoolean::ProveDlog(ge)) => {
+    match run_prop(&expr) {
+        SigmaBoolean::ProveDlog(ge) => {
             assert_eq!(ge.as_bytes(), &[7u8; 33]);
         }
         other => panic!("expected bare ProveDlog, got {other:?}"),
@@ -616,16 +623,22 @@ fn opcode_atleast_no_trivial_stays_threshold() {
     use ergo_primitives::group_element::GroupElement;
     use ergo_ser::sigma_value::CollValue;
     let items = Expr::Const {
-        tpe: SigmaType::SColl(Box::new(SigmaType::SSigmaProp)),
+        tpe: SigmaType::coll(SigmaType::SSigmaProp),
         val: SigmaValue::Coll(CollValue::Values(vec![
-            SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(GroupElement::from_bytes([2u8; 33]))),
-            SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(GroupElement::from_bytes([3u8; 33]))),
-            SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(GroupElement::from_bytes([4u8; 33]))),
+            SigmaValue::SigmaProp(
+                SigmaBoolean::ProveDlog(GroupElement::from_bytes([2u8; 33])).into(),
+            ),
+            SigmaValue::SigmaProp(
+                SigmaBoolean::ProveDlog(GroupElement::from_bytes([3u8; 33])).into(),
+            ),
+            SigmaValue::SigmaProp(
+                SigmaBoolean::ProveDlog(GroupElement::from_bytes([4u8; 33])).into(),
+            ),
         ])),
     };
     let expr = op(0x98, Payload::Two(Box::new(const_int(2)), Box::new(items)));
-    match run_eval(&expr) {
-        Value::SigmaProp(SigmaBoolean::Cthreshold { k, children }) => {
+    match run_prop(&expr) {
+        SigmaBoolean::Cthreshold { k, children } => {
             assert_eq!(k, 2);
             assert_eq!(children.len(), 3);
             assert!(children
@@ -874,14 +887,17 @@ fn opcode_sheader_properties() {
     );
     assert_eq!(
         run_eval_ctx(&sr_expr, &ctx),
-        Value::AvlTree(ergo_ser::sigma_value::AvlTreeData {
-            digest: vec![0xDD; 33],
-            insert_allowed: true,
-            update_allowed: true,
-            remove_allowed: true,
-            key_length: 32,
-            value_length_opt: None,
-        })
+        Value::AvlTree(
+            ergo_ser::sigma_value::AvlTreeData {
+                digest: vec![0xDD; 33],
+                insert_allowed: true,
+                update_allowed: true,
+                remove_allowed: true,
+                key_length: 32,
+                value_length_opt: None,
+            }
+            .into()
+        )
     );
 }
 
@@ -910,15 +926,15 @@ fn opcode_subst_constants() {
     let script = const_bytes(tree_bytes.clone());
     use ergo_ser::sigma_value::CollValue;
     let positions = Expr::Const {
-        tpe: SigmaType::SColl(Box::new(SigmaType::SInt)),
+        tpe: SigmaType::coll(SigmaType::SInt),
         val: SigmaValue::Coll(CollValue::Values(vec![SigmaValue::Int(0)])),
     };
     // New value: ProveDlog(pk_b)
     let new_pk = ergo_primitives::group_element::GroupElement::from_bytes(pk_b);
     let new_vals = Expr::Const {
-        tpe: SigmaType::SColl(Box::new(SigmaType::SSigmaProp)),
+        tpe: SigmaType::coll(SigmaType::SSigmaProp),
         val: SigmaValue::Coll(CollValue::Values(vec![SigmaValue::SigmaProp(
-            SigmaBoolean::ProveDlog(new_pk),
+            SigmaBoolean::ProveDlog(new_pk).into(),
         )])),
     };
 

@@ -28,11 +28,7 @@ pub(in crate::evaluator) fn eval_bool_to_sigma_prop(
         });
     }
     match val {
-        Value::Bool(b) => Ok(Value::SigmaProp(if b {
-            SigmaBoolean::TrivialProp(true)
-        } else {
-            SigmaBoolean::TrivialProp(false)
-        })),
+        Value::Bool(b) => Ok(Value::SigmaProp(SigmaBoolean::TrivialProp(b).into())),
         // trees.scala:39: VersionContext.current.isJitActivated is activation >= 2.
         Value::SigmaProp(_) if (cx.ctx.activated_script_version as i8) < 2 => Ok(val),
         _ => Err(EvalError::TypeError {

@@ -1,7 +1,10 @@
+use std::borrow::Cow;
+
 use ergo_primitives::cost::{CostAccumulator, CostKind, JitCost};
 use ergo_ser::sigma_value::SigmaBoolean;
 
-use super::types::{BoxSource, EvalError, ReductionContext, Value};
+use super::helpers::integral;
+use super::types::{BoxSource, CollItems, EvalError, Items, ReductionContext, Value};
 use crate::avl::MAX_SCRIPT_AVL_PROOF_HEIGHT;
 use crate::cost_table;
 
@@ -235,8 +238,8 @@ fn descriptor_cost_kind(elem: &ergo_ser::sigma_type::SigmaType) -> Option<CostKi
 ///   + `EQ_Coll(10,2,1)` over the number of elements actually compared).
 ///
 /// This thin wrapper records a single cumulative `cost-trace` entry covering
-/// the whole comparison (all recursion goes through the untraced
-/// [`eq_with_cost_inner`]), so the trace's per-entry cumulative invariant
+/// the whole comparison (nested values go through the untraced
+/// [`compare_outer`]), so the trace's per-entry cumulative invariant
 /// holds and the trace total still equals the accumulator total.
 pub(crate) fn eq_with_cost(
     left: &Value,
@@ -246,7 +249,7 @@ pub(crate) fn eq_with_cost(
 ) -> Result<bool, EvalError> {
     #[cfg(feature = "cost-trace")]
     let before = cost.total().value();
-    let result = eq_with_cost_inner(left, right, ctx, cost);
+    let result = compare(left, right, ctx, cost, 0);
     #[cfg(feature = "cost-trace")]
     {
         let total = cost.total().value();
@@ -257,33 +260,161 @@ pub(crate) fn eq_with_cost(
     result
 }
 
-/// Untraced recursive core of [`eq_with_cost`]; see that function's docs. All
-/// internal recursion calls THIS (not the wrapper) so the wrapper records
-/// exactly one trace entry per top-level comparison.
-fn integral(v: &Value) -> Option<i64> {
-    match v {
-        Value::Byte(n) => Some(i64::from(*n)),
-        Value::Short(n) => Some(i64::from(*n)),
-        Value::Int(n) => Some(i64::from(*n)),
-        Value::Long(n) => Some(*n),
-        _ => None,
+/// What [`compare_outer`] found out about two values.
+enum Compared {
+    Equal(bool),
+    /// They are equal if these are.
+    AsEqualAs(Value, Value),
+    /// They are equal if all their items are.
+    Items(Unfinished),
+}
+
+/// Values whose items are being compared.
+enum Unfinished {
+    /// Two pairs, and the item to compare next.
+    Pairs(Items, Items, usize),
+    /// Two collections of equal length, and the item to compare next.
+    Collections(CollItems, CollItems, usize),
+}
+
+/// Nesting up to which values are compared by recursion, which is faster than
+/// a list.
+const PLAIN_COMPARE_LEVELS: usize = 64;
+
+/// Untraced core of [`eq_with_cost`]; see that function's docs.
+fn compare(
+    left: &Value,
+    right: &Value,
+    ctx: &ReductionContext<'_>,
+    cost: &mut CostAccumulator,
+    level: usize,
+) -> Result<bool, EvalError> {
+    if level > PLAIN_COMPARE_LEVELS {
+        return compare_nested(left, right, ctx, cost);
+    }
+    // Two pairs held in full, the most common of the values that hold others:
+    // what `compare_outer` does with them, without a handle on their items.
+    if let (Value::Tuple(a), Value::Tuple(b)) = (left, right) {
+        if let ([a1, a2], [b1, b2], None, None) =
+            (a.stored(), b.stored(), a.compact_types(), b.compact_types())
+        {
+            cost.add(JitCost::from_jit(cost_table::EQ_TUPLE))?;
+            return Ok(
+                compare(a1, b1, ctx, cost, level + 1)? && compare(a2, b2, ctx, cost, level + 1)?
+            );
+        }
+    }
+    match compare_outer(left, right, ctx, cost)? {
+        Compared::Equal(equal) => Ok(equal),
+        Compared::AsEqualAs(l, r) => compare(&l, &r, ctx, cost, level + 1),
+        Compared::Items(mut unfinished) => {
+            let mut equal = true;
+            if let Unfinished::Collections(a, b, next) = &mut unfinished {
+                if let (Some(a), Some(b)) = (a.stored_list(), b.stored_list()) {
+                    while equal && *next < a.len() {
+                        equal = compare(&a[*next], &b[*next], ctx, cost, level + 1)?;
+                        *next += 1;
+                    }
+                }
+            }
+            while let Some((a, b)) = unfinished.next(equal, cost)? {
+                equal = compare(&a, &b, ctx, cost, level + 1)?;
+            }
+            Ok(equal)
+        }
     }
 }
 
-fn eq_with_cost_inner(
+/// [`compare`] for values nested deeper: the ones being compared are kept in a
+/// list and not on the native stack.
+fn compare_nested(
     left: &Value,
     right: &Value,
     ctx: &ReductionContext<'_>,
     cost: &mut CostAccumulator,
 ) -> Result<bool, EvalError> {
+    let mut unfinished: Vec<Unfinished> = Vec::new();
+    let mut compared = compare_outer(left, right, ctx, cost)?;
+    loop {
+        let mut equal = match compared {
+            Compared::AsEqualAs(l, r) => {
+                compared = compare_outer(&l, &r, ctx, cost)?;
+                continue;
+            }
+            Compared::Items(items) => {
+                unfinished.push(items);
+                true
+            }
+            Compared::Equal(equal) => equal,
+        };
+        compared = loop {
+            let Some(last) = unfinished.last_mut() else {
+                return Ok(equal);
+            };
+            match last.next(equal, cost)? {
+                Some((a, b)) => match compare_outer(&a, &b, ctx, cost)? {
+                    Compared::Equal(result) => equal = result,
+                    nested => break nested,
+                },
+                None => {
+                    unfinished.pop();
+                }
+            }
+        };
+    }
+}
+
+/// Two items to compare, borrowed where they are stored.
+type ItemPair<'a> = (Cow<'a, Value>, Cow<'a, Value>);
+
+impl Unfinished {
+    /// The next two items to compare, given whether the ones before were
+    /// `equal`. `None` once the result is known: it is `equal`.
+    fn next(
+        &mut self,
+        equal: bool,
+        cost: &mut CostAccumulator,
+    ) -> Result<Option<ItemPair<'_>>, EvalError> {
+        match self {
+            Unfinished::Pairs(a, b, next) => {
+                let i = *next;
+                *next += 1;
+                Ok(match equal {
+                    true => a.peek(i).zip(b.peek(i)),
+                    false => None,
+                })
+            }
+            Unfinished::Collections(a, b, next) => {
+                let i = *next;
+                if equal && i < a.len() {
+                    *next += 1;
+                    return Ok(a.peek(i).zip(b.peek(i)));
+                }
+                // Scala `equalColls`: after the loop, or at the first unequal
+                // item, `EQ_Coll = PerItemCost(10, 2, 1)` over the items
+                // actually compared (`addSeqCost(EQ_Coll, i)`).
+                cost.add(crate::cost_table::EQ_COLL.compute(i as u32)?)?;
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// Compare two values, leaving the values they hold to the caller.
+fn compare_outer(
+    left: &Value,
+    right: &Value,
+    ctx: &ReductionContext<'_>,
+    cost: &mut CostAccumulator,
+) -> Result<Compared, EvalError> {
     // A tuple of other than two items is a `Coll[Any]` and is compared as one.
     // (An operand of such a static type has already failed the node's own
     // type check; this is reached for tuples held inside other values.)
     let as_coll = |v: &Value| match v {
         Value::Tuple(items) if super::helpers::tuple_is_runtime_coll(items) => {
             Some(Value::CollGeneric(
-                items.to_vec().into(),
-                Box::new(ergo_ser::sigma_type::SigmaType::SAny),
+                CollItems::shared(items.clone()),
+                ergo_ser::sigma_type::SigmaType::SAny.into(),
             ))
         }
         _ => None,
@@ -291,7 +422,7 @@ fn eq_with_cost_inner(
     match (as_coll(left), as_coll(right)) {
         (None, None) => {}
         (l, r) => {
-            return eq_with_cost_inner(
+            return compare_outer(
                 l.as_ref().unwrap_or(left),
                 r.as_ref().unwrap_or(right),
                 ctx,
@@ -299,6 +430,7 @@ fn eq_with_cost_inner(
             )
         }
     }
+    let equal = |result: Result<bool, EvalError>| result.map(Compared::Equal);
     match left {
         // Deliberately preserve the reference's asymmetric dispatch: Context
         // has no left-value case, but may be unequal to a supported left value.
@@ -334,14 +466,9 @@ fn eq_with_cost_inner(
             cost.add(JitCost::from_jit(cost_table::EQ_TUPLE))?;
             match right {
                 Value::Tuple(b) if b.len() == 2 => {
-                    for (ai, bi) in a.iter().zip(b.iter()) {
-                        if !eq_with_cost_inner(ai, bi, ctx, cost)? {
-                            return Ok(false);
-                        }
-                    }
-                    Ok(true)
+                    Ok(Compared::Items(Unfinished::Pairs(a.clone(), b.clone(), 0)))
                 }
-                _ => Ok(false),
+                _ => equal(Ok(false)),
             }
         }
         Value::Tuple(_) => Err(EvalError::RuntimeException(
@@ -352,23 +479,29 @@ fn eq_with_cost_inner(
         Value::Opt(a) => {
             cost.add(JitCost::from_jit(cost_table::EQ_OPTION))?;
             match (a.as_deref(), right) {
-                (None, Value::Opt(None)) => Ok(true),
-                (Some(ai), Value::Opt(Some(bi))) => eq_with_cost_inner(ai, bi, ctx, cost),
-                _ => Ok(false),
+                (None, Value::Opt(None)) => equal(Ok(true)),
+                (Some(ai), Value::Opt(Some(bi))) => {
+                    Ok(Compared::AsEqualAs(ai.clone(), (**bi).clone()))
+                }
+                _ => equal(Ok(false)),
             }
         }
         // Boxed-element collection carrier: dispatch on the element-type tag.
         Value::CollGeneric(a, elem_type) | Value::CollLegacyPair(a, elem_type, _) => {
             cost.add(JitCost::from_jit(cost_table::MATCH_TYPE))?;
-            if a.len() != coll_len(right, ctx)
-                || super::helpers::coll_elem_type(left) != super::helpers::coll_elem_type(right)
-            {
-                return Ok(false); // Scala `return false` after the lone MatchType.
+            let same_items = match right {
+                Value::CollGeneric(_, other) | Value::CollLegacyPair(_, other, _) => {
+                    elem_type == other
+                }
+                _ => Some(&**elem_type) == super::helpers::coll_elem_type(right).as_ref(),
+            };
+            if a.len() != coll_len(right, ctx) || !same_items {
+                return equal(Ok(false)); // Scala `return false` after the lone MatchType.
             }
             if let Some(kind) = descriptor_cost_kind(elem_type) {
-                descriptor_coll_eq(left, right, ctx, cost, kind)
+                equal(descriptor_coll_eq(left, right, ctx, cost, kind))
             } else {
-                eq_coll_fallback(a, right, ctx, cost)
+                eq_coll_fallback(a, right, ctx)
             }
         }
         // Box and Header carriers use the same descriptor loop as CollGeneric.
@@ -377,14 +510,14 @@ fn eq_with_cost_inner(
             if coll_len(left, ctx) != coll_len(right, ctx)
                 || super::helpers::coll_elem_type(left) != super::helpers::coll_elem_type(right)
             {
-                return Ok(false);
+                return equal(Ok(false));
             }
             let kind = if matches!(left, Value::CollHeader(_)) {
                 cost_table::EQ_COA_HEADER
             } else {
                 cost_table::EQ_COA_BOX
             };
-            descriptor_coll_eq(left, right, ctx, cost, kind)
+            equal(descriptor_coll_eq(left, right, ctx, cost, kind))
         }
         // SigmaProp: Scala equalDataValues charges ONE MatchType then dispatches
         // to equalSigmaBoolean (which has its own per-node cost AND the
@@ -393,8 +526,8 @@ fn eq_with_cost_inner(
         Value::SigmaProp(lsb) => {
             cost.add(JitCost::from_jit(cost_table::MATCH_TYPE))?;
             match right {
-                Value::SigmaProp(rsb) => equal_sigma_boolean(lsb, rsb, Some(cost)),
-                _ => Ok(false),
+                Value::SigmaProp(rsb) => equal(equal_sigma_boolean(lsb, rsb, Some(cost))),
+                _ => equal(Ok(false)),
             }
         }
         // Coll[SigmaProp]: Scala has NO primitive descriptor for SigmaProp, so
@@ -408,7 +541,7 @@ fn eq_with_cost_inner(
             match right {
                 Value::CollSigmaProp(b) => {
                     if a.len() != b.len() {
-                        return Ok(false);
+                        return equal(Ok(false));
                     }
                     let mut k_eff = 0u32;
                     let mut all_eq = true;
@@ -423,9 +556,9 @@ fn eq_with_cost_inner(
                     }
                     let eq_coll = crate::cost_table::EQ_COLL;
                     cost.add(eq_coll.compute(k_eff)?)?;
-                    Ok(all_eq)
+                    equal(Ok(all_eq))
                 }
-                _ => Ok(false),
+                _ => equal(Ok(false)),
             }
         }
         // Primitive coll carriers: Scala's `equalCOA_Prim` short-circuits BOTH
@@ -435,31 +568,33 @@ fn eq_with_cost_inner(
         // cheaper, matching the reference.) Per-type chunk sizes from
         // `cost_table::add_eq_cost`: Byte/Bool=128, Short=96, Int=64, Long=48.
         Value::CollBytes(a) => match right {
-            Value::CollBytes(b) => prim_coll_eq(cost, a, b, 128),
-            _ => prim_coll_eq_fallback(cost, left, right, ctx),
+            Value::CollBytes(b) => equal(prim_coll_eq(cost, a, b, 128)),
+            _ => equal(prim_coll_eq_fallback(cost, left, right, ctx)),
         },
         Value::CollBool(a) => match right {
-            Value::CollBool(b) => prim_coll_eq(cost, a, b, 128),
-            _ => prim_coll_eq_fallback(cost, left, right, ctx),
+            Value::CollBool(b) => equal(prim_coll_eq(cost, a, b, 128)),
+            _ => equal(prim_coll_eq_fallback(cost, left, right, ctx)),
         },
         Value::CollShort(a) => match right {
-            Value::CollShort(b) => prim_coll_eq(cost, a, b, 96),
-            _ => prim_coll_eq_fallback(cost, left, right, ctx),
+            Value::CollShort(b) => equal(prim_coll_eq(cost, a, b, 96)),
+            _ => equal(prim_coll_eq_fallback(cost, left, right, ctx)),
         },
         Value::CollInt(a) => match right {
-            Value::CollInt(b) => prim_coll_eq(cost, a, b, 64),
-            _ => prim_coll_eq_fallback(cost, left, right, ctx),
+            Value::CollInt(b) => equal(prim_coll_eq(cost, a, b, 64)),
+            _ => equal(prim_coll_eq_fallback(cost, left, right, ctx)),
         },
         Value::CollLong(a) => match right {
-            Value::CollLong(b) => prim_coll_eq(cost, a, b, 48),
-            _ => prim_coll_eq_fallback(cost, left, right, ctx),
+            Value::CollLong(b) => equal(prim_coll_eq(cost, a, b, 48)),
+            _ => equal(prim_coll_eq_fallback(cost, left, right, ctx)),
         },
         // String equality charges the Short descriptor over its full UTF-16
         // length before comparison, including on an early character mismatch.
         Value::Str(_) => {
             let match_len = coll_len(left, ctx) == coll_len(right, ctx);
             cost_table::add_eq_cost(cost, left, match_len)?;
-            Ok(match_len && super::helpers::values_equal(left, right, ctx)?)
+            Ok(Compared::Equal(
+                match_len && super::helpers::values_equal(left, right, ctx)?,
+            ))
         }
         // Tokens = Coll[(Coll[Byte], Long)]. Scala compares this via case 2
         // (Coll) → the `equalColls` fallback (the pair element type is not a
@@ -476,19 +611,23 @@ fn eq_with_cost_inner(
         // bridged by `PartialEq`), so normalize both carriers.
         Value::Tokens(a) => {
             cost.add(JitCost::from_jit(cost_table::MATCH_TYPE))?;
-            let b_view = match right {
-                Value::Tokens(b) => token_tuple_values(b),
-                Value::CollGeneric(b, _) | Value::CollLegacyPair(b, _, _) => (**b).clone(),
-                // `require_comparable` gates the operand types; any other right
+            let a = CollItems::new(token_tuple_values(a));
+            let b = match right {
+                Value::Tokens(b) => CollItems::new(token_tuple_values(b)),
+                Value::CollGeneric(b, _) | Value::CollLegacyPair(b, _, _) => b.clone(),
+                // The operands have one type; any other right
                 // carrier is unreachable. The case-2 MatchType is charged;
                 // defer the boolean to the uncosted authority.
-                _ => return super::helpers::values_equal(left, right, ctx),
+                _ => return equal(super::helpers::values_equal(left, right, ctx)),
             };
-            if a.len() != b_view.len() {
-                return Ok(false); // Scala returns false after the lone MatchType
+            if a.len() != b.len() {
+                return equal(Ok(false)); // Scala returns false after the lone MatchType
             }
-            eq_coll_elems(&token_tuple_values(a), &b_view, ctx, cost)
+            Ok(Compared::Items(Unfinished::Collections(a, b, 0)))
         }
+        // `equalDataValues` has no case for a function and throws.
+        // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/data/DataValueComparer.scala#L409-L410
+        Value::Func(_) => Err(super::helpers::not_comparable(left)),
         // Scalars / Box / AvlTree / Header / PreHeader / GroupElement / BigInt /
         // Global: fixed cost, no recursion.
         // Two boxed integers of different widths (reached inside a pair or an
@@ -499,11 +638,11 @@ fn eq_with_cost_inner(
                 && std::mem::discriminant(left) != std::mem::discriminant(right) =>
         {
             cost_table::add_eq_cost(cost, left, true)?;
-            Ok(integral(left) == integral(right))
+            equal(Ok(integral(left) == integral(right)))
         }
         _ => {
             cost_table::add_eq_cost(cost, left, true)?;
-            Ok(super::helpers::values_equal(left, right, ctx)?)
+            equal(super::helpers::values_equal(left, right, ctx))
         }
     }
 }
@@ -518,26 +657,27 @@ fn descriptor_coll_eq(
     cost: &mut CostAccumulator,
     kind: CostKind,
 ) -> Result<bool, EvalError> {
-    fn item(value: &Value, index: usize) -> Result<Value, EvalError> {
+    fn item(value: &Value, index: usize) -> Option<Value> {
         match value {
-            Value::CollGeneric(items, _) | Value::CollLegacyPair(items, _, _) => {
-                Ok(items[index].clone())
-            }
-            Value::CollBox(items) => Ok(items[index].clone()),
-            Value::CollHeader(items) => Ok(Value::Header(Box::new(items[index].clone()))),
-            Value::BoxCollection(source) => Ok(Value::BoxRef {
+            Value::CollGeneric(items, _) | Value::CollLegacyPair(items, _, _) => items.item(index),
+            Value::CollBox(items) => items.item(index),
+            Value::CollHeader(items) => items.get(index).cloned().map(Value::Header),
+            Value::BoxCollection(source) => Some(Value::BoxRef {
                 source: *source,
                 index,
             }),
-            _ => Err(EvalError::RuntimeException(
-                "Unexpected descriptor collection carrier",
-            )),
+            _ => None,
         }
     }
     let mut compared = 0;
     let mut equal = true;
     for index in 0..coll_len(left, ctx) {
-        equal = super::helpers::values_equal(&item(left, index)?, &item(right, index)?, ctx)?;
+        let (Some(a), Some(b)) = (item(left, index), item(right, index)) else {
+            return Err(EvalError::RuntimeException(
+                "Unexpected descriptor collection carrier",
+            ));
+        };
+        equal = super::helpers::values_equal(&a, &b, ctx)?;
         compared += 1;
         if !equal {
             break;
@@ -555,81 +695,51 @@ fn descriptor_coll_eq(
 /// The caller has already charged the collection `MatchType` and verified equal
 /// lengths.
 fn eq_coll_fallback(
-    a: &[Value],
+    a: &CollItems,
     right: &Value,
     ctx: &ReductionContext<'_>,
-    cost: &mut CostAccumulator,
-) -> Result<bool, EvalError> {
+) -> Result<Compared, EvalError> {
     // A token collection on the right is carried as `Value::Tokens`, not
     // `CollGeneric` — materialize it into the same tuple view so the
     // per-element costs are charged (skipping this is an UNDERCHARGE vs the
     // Scala `equalColls` fallback).
-    let b_owned;
-    let b: &[Value] = match right {
-        Value::CollGeneric(b, _) | Value::CollLegacyPair(b, _, _) => b,
-        Value::CollBox(b) => b,
-        Value::Tokens(t) => {
-            b_owned = token_tuple_values(t);
-            &b_owned
-        }
+    let b = match right {
+        Value::CollGeneric(b, _) | Value::CollLegacyPair(b, _, _) => b.clone(),
+        Value::CollBox(b) => b.clone(),
+        Value::Tokens(t) => CollItems::new(token_tuple_values(t)),
         // Non-descriptor element collections are carried as CollGeneric on
         // both sides; any other right carrier is a type the comparison cannot
-        // reach (require_comparable gates this). Fall back to the uncosted
+        // reach (the operands have one type). Fall back to the uncosted
         // authority for the boolean; cost already reflects the MatchType.
         _ => {
             return super::helpers::values_equal(
-                &Value::CollGeneric(
-                    a.to_vec().into(),
-                    Box::new(ergo_ser::sigma_type::SigmaType::SAny),
-                ),
+                &Value::CollGeneric(a.clone(), ergo_ser::sigma_type::SigmaType::SAny.into()),
                 right,
                 ctx,
             )
+            .map(Compared::Equal)
         }
     };
-    eq_coll_elems(a, b, ctx, cost)
+    Ok(Compared::Items(Unfinished::Collections(a.clone(), b, 0)))
 }
 
 /// Materialize a `Value::Tokens` payload as the `Coll[(Coll[Byte], Long)]`
 /// tuple view Scala's `equalColls` walks — one `Tuple(Coll[Byte], Long)` per
 /// token. Lets the token-equality cost reuse the Tuple / CollBytes / Long
 /// short-circuit arms instead of a bespoke (and previously divergent) charge.
-fn token_tuple_values(tokens: &[([u8; 32], u64)]) -> Vec<Value> {
+pub(crate) fn token_tuple_values(tokens: &[([u8; 32], u64)]) -> Vec<Value> {
     tokens
         .iter()
         .map(|(id, amount)| {
-            Value::Tuple(vec![
-                Value::CollBytes(id.to_vec().into()),
-                Value::Long(*amount as i64),
-            ])
+            Value::Tuple(
+                vec![
+                    Value::CollBytes(id.to_vec().into()),
+                    Value::Long(*amount as i64),
+                ]
+                .into(),
+            )
         })
         .collect()
-}
-
-/// Scala `equalColls` per-element loop: recurse each element through
-/// `equalDataValues` (`eq_with_cost_inner`), stopping at the first unequal
-/// element, then charge `EQ_Coll = PerItemCost(10, 2, 1)` over the number of
-/// elements ACTUALLY compared (`k_eff`) — matching `addSeqCost(EQ_Coll, i)`.
-/// Callers must have charged the collection `MatchType` and verified equal
-/// lengths.
-fn eq_coll_elems(
-    a: &[Value],
-    b: &[Value],
-    ctx: &ReductionContext<'_>,
-    cost: &mut CostAccumulator,
-) -> Result<bool, EvalError> {
-    let mut k_eff = 0u32;
-    let mut all_eq = true;
-    for (ai, bi) in a.iter().zip(b.iter()) {
-        k_eff += 1;
-        if !eq_with_cost_inner(ai, bi, ctx, cost)? {
-            all_eq = false;
-            break;
-        }
-    }
-    let eq_coll = crate::cost_table::EQ_COLL;
-    cost.add(eq_coll.compute(k_eff)?)?;
-    Ok(all_eq)
 }
 
 /// Scala `DataValueComparer.equalCOA_Prim`: primitive-array equality that
@@ -652,15 +762,13 @@ fn prim_coll_eq<T: PartialEq>(
     if a.len() != b.len() {
         return Ok(false);
     }
-    let mut k_eff = 0u32;
-    let mut all_eq = true;
-    for (ai, bi) in a.iter().zip(b.iter()) {
-        k_eff += 1;
-        if ai != bi {
-            all_eq = false;
-            break;
-        }
-    }
+    let all_eq = a == b;
+    let k_eff = if all_eq {
+        a.len()
+    } else {
+        // Up to and including the first unequal pair.
+        a.iter().zip(b).take_while(|(x, y)| x == y).count() + 1
+    } as u32;
     let eq_coa = CostKind::PerItem {
         base: JitCost::from_jit(15),
         per_chunk: JitCost::from_jit(2),
@@ -671,7 +779,7 @@ fn prim_coll_eq<T: PartialEq>(
 }
 
 /// Defensive fallback for the unreachable case where two operands reaching
-/// equality are not the same primitive carrier (`require_comparable` gates this
+/// equality are not the same primitive carrier (the operands have one type,
 /// out). Charges the prior full-length cost and defers the boolean to the
 /// uncosted authority.
 fn prim_coll_eq_fallback(
@@ -759,6 +867,30 @@ pub(crate) enum AvlConstructFailure {
 /// <https://github.com/input-output-hk/scrypto/blob/v3.0.0/shared/src/main/scala/scorex/crypto/authds/avltree/batch/AuthenticatedTreeOps.scala#L33>
 pub(crate) const JVM_MAX_KEY_LENGTH: i32 = i32::MAX - 2;
 
+thread_local! {
+    /// Trees unpacked from proofs during the evaluation in progress; `None`
+    /// outside one.
+    static PROOF_TREES: std::cell::RefCell<Option<crate::avl::ProofTrees>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Start or stop keeping the trees of AVL proofs.
+pub(super) fn keep_proof_trees(keep: bool) {
+    let before = PROOF_TREES.with(|t| t.replace(keep.then(Default::default)));
+    drop(before);
+}
+
+fn proof_tree_is_kept(avl: &ergo_ser::sigma_value::AvlTreeData, proof: &[u8]) -> bool {
+    let key_length = usize::try_from(avl.key_length).unwrap_or(0);
+    let value_length = avl.value_length_opt.map(|v| v as usize);
+    PROOF_TREES.with(|trees| {
+        let trees = trees.borrow();
+        trees
+            .as_ref()
+            .is_some_and(|t| t.knows(proof, key_length, value_length))
+    })
+}
+
 /// Construct an AVL proof verifier from AvlTreeData and proof bytes.
 pub(crate) fn make_avl_verifier(
     avl: &ergo_ser::sigma_value::AvlTreeData,
@@ -776,31 +908,34 @@ pub(crate) fn make_avl_verifier(
     if avl.key_length <= 0 || avl.value_length_opt.is_some_and(|v| v < 0) {
         return Err(AvlConstructFailure::Rejected);
     }
-    crate::avl::AvlVerifier::new_with_height_bound(
-        &avl.digest,
-        proof,
-        avl.key_length as usize,
-        avl.value_length_opt.map(|v| v as usize),
-        // NO operation bound: Scala's script-level verifier
-        // (`CAvlTreeVerifier.apply`, sigma master) constructs
-        // `BatchAVLVerifier` from `(digest, proof, keyLength,
-        // valueLengthOpt)` only — `maxNumOperations`/`maxDeletes` are
-        // never passed on the evaluation path. The bound is a
-        // block-level-verification concept (`ADProofs.verify`); adding
-        // one here would reject proofs the reference accepts.
-        None,
-        None,
-        crate::policy::avl_proof_height_bound(),
-    )
-    .map_err(|e| match e {
-        crate::avl::AvlVerifierError::TooTall { height, bound }
-            if height <= MAX_SCRIPT_AVL_PROOF_HEIGHT =>
-        {
-            AvlConstructFailure::AboveLocalPolicy { height, max: bound }
-        }
-        crate::avl::AvlVerifierError::TooTall { .. } => AvlConstructFailure::TooTall,
-        crate::avl::AvlVerifierError::Rejected(_) => AvlConstructFailure::Rejected,
-    })
+    PROOF_TREES
+        .with(|trees| {
+            let mut own = crate::avl::ProofTrees::default();
+            let mut kept = trees.borrow_mut();
+            // NO operation bound: Scala's script-level verifier
+            // (`CAvlTreeVerifier.apply`, sigma master) constructs
+            // `BatchAVLVerifier` from `(digest, proof, keyLength,
+            // valueLengthOpt)` only — `maxNumOperations`/`maxDeletes` are
+            // never passed on the evaluation path. The bound is a
+            // block-level-verification concept (`ADProofs.verify`); adding
+            // one here would reject proofs the reference accepts.
+            kept.as_mut().unwrap_or(&mut own).verifier(
+                &avl.digest,
+                proof,
+                avl.key_length as usize,
+                avl.value_length_opt.map(|v| v as usize),
+                crate::policy::avl_proof_height_bound(),
+            )
+        })
+        .map_err(|e| match e {
+            crate::avl::AvlVerifierError::TooTall { height, bound }
+                if height <= MAX_SCRIPT_AVL_PROOF_HEIGHT =>
+            {
+                AvlConstructFailure::AboveLocalPolicy { height, max: bound }
+            }
+            crate::avl::AvlVerifierError::TooTall { .. } => AvlConstructFailure::TooTall,
+            crate::avl::AvlVerifierError::Rejected(_) => AvlConstructFailure::Rejected,
+        })
 }
 
 /// Construct an AVL verifier, degrading gracefully on ANY construction
@@ -838,6 +973,13 @@ pub(crate) fn try_make_avl_verifier(
     avl: &ergo_ser::sigma_value::AvlTreeData,
     proof: &[u8],
 ) -> Result<Option<crate::avl::AvlVerifier>, EvalError> {
+    crate::policy::spend(100 + proof.len() as u64 / 32)?;
+    if !proof_tree_is_kept(avl, proof) {
+        // Every node is built and labelled. A leaf or a bare label takes this
+        // many bytes at the least, with the internal node above it.
+        let pair = (2 + avl.key_length.max(0) as u64).min(34);
+        crate::policy::spend(proof.len() as u64 / pair * 70 + proof.len() as u64 / 8)?;
+    }
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         make_avl_verifier(avl, proof)
     })) {
@@ -1024,7 +1166,7 @@ mod token_eq_tests {
 
     #[test]
     fn token_eq_single_equal_bills_38() {
-        let t = Value::Tokens(vec![tok(0xAA, 100)]);
+        let t = Value::Tokens(vec![tok(0xAA, 100)].into());
         let (c, eq) = cost_eq(&t, &t.clone());
         assert!(eq, "identical single-token colls are equal");
         assert_eq!(c, 38);
@@ -1032,7 +1174,7 @@ mod token_eq_tests {
 
     #[test]
     fn token_eq_empty_bills_11() {
-        let t = Value::Tokens(vec![]);
+        let t = Value::Tokens(vec![].into());
         let (c, eq) = cost_eq(&t, &t.clone());
         assert!(eq, "empty token colls are equal");
         assert_eq!(c, 11); // 1 + EQ_Coll.compute(0)=10
@@ -1042,8 +1184,8 @@ mod token_eq_tests {
 
     #[test]
     fn token_eq_length_mismatch_bills_only_match_type() {
-        let l = Value::Tokens(vec![tok(0xAA, 100)]);
-        let r = Value::Tokens(vec![]);
+        let l = Value::Tokens(vec![tok(0xAA, 100)].into());
+        let r = Value::Tokens(vec![].into());
         let (c, eq) = cost_eq(&l, &r);
         assert!(!eq, "different lengths -> not equal");
         assert_eq!(c, cost_table::MATCH_TYPE);
@@ -1056,12 +1198,12 @@ mod token_eq_tests {
     /// (65 for either) — this is the short-circuit overcharge the fix removes.
     #[test]
     fn token_eq_short_circuits_at_first_unequal_token() {
-        let base = Value::Tokens(vec![tok(0xAA, 1), tok(0xBB, 2)]);
+        let base = Value::Tokens(vec![tok(0xAA, 1), tok(0xBB, 2)].into());
         // first token's amount differs -> id equal, amount compared, stop:
         // 1 + 25 + EQ_Coll(1)=12 = 38
-        let first_diff = Value::Tokens(vec![tok(0xAA, 9), tok(0xBB, 2)]);
+        let first_diff = Value::Tokens(vec![tok(0xAA, 9), tok(0xBB, 2)].into());
         // second token differs -> both compared: 1 + 25 + 25 + EQ_Coll(2)=14 = 65
-        let second_diff = Value::Tokens(vec![tok(0xAA, 1), tok(0xBB, 9)]);
+        let second_diff = Value::Tokens(vec![tok(0xAA, 1), tok(0xBB, 9)].into());
         let (c_first, e1) = cost_eq(&base, &first_diff);
         let (c_second, e2) = cost_eq(&base, &second_diff);
         assert!(!e1 && !e2);
@@ -1073,8 +1215,8 @@ mod token_eq_tests {
     /// so no `EQ_Prim` is billed for the amount: 1 + (EQ_Tuple 4 + id 18) + 12 = 35.
     #[test]
     fn token_eq_id_mismatch_skips_amount_cost() {
-        let base = Value::Tokens(vec![tok(0xAA, 1)]);
-        let id_diff = Value::Tokens(vec![tok(0xBB, 1)]);
+        let base = Value::Tokens(vec![tok(0xAA, 1)].into());
+        let id_diff = Value::Tokens(vec![tok(0xBB, 1)].into());
         let (c, eq) = cost_eq(&base, &id_diff);
         assert!(!eq);
         assert_eq!(c, 35);
@@ -1089,18 +1231,19 @@ mod token_eq_tests {
     /// per-element cost, identical to the `Tokens == Tokens` path (38).
     #[test]
     fn token_eq_cross_carrier_charges_full_elements() {
-        let tokens = Value::Tokens(vec![tok(0xAA, 100)]);
-        let token_elem = SigmaType::STuple(vec![
-            SigmaType::SColl(Box::new(SigmaType::SByte)),
-            SigmaType::SLong,
-        ]);
+        let tokens = Value::Tokens(vec![tok(0xAA, 100)].into());
+        let token_elem =
+            SigmaType::STuple(vec![SigmaType::coll(SigmaType::SByte), SigmaType::SLong].into());
         let as_generic = Value::CollGeneric(
-            vec![Value::Tuple(vec![
-                Value::CollBytes([0xAA; 32].to_vec().into()),
-                Value::Long(100),
-            ])]
+            vec![Value::Tuple(
+                vec![
+                    Value::CollBytes([0xAA; 32].to_vec().into()),
+                    Value::Long(100),
+                ]
+                .into(),
+            )]
             .into(),
-            Box::new(token_elem),
+            token_elem.into(),
         );
         // left = CollGeneric (-> eq_coll_fallback), right = Tokens.
         let (c, eq) = cost_eq(&as_generic, &tokens);

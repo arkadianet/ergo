@@ -26,7 +26,7 @@ pub struct CostTraceEntry {
 
 /// Recording sink: an ordered list of cost-charging steps plus
 /// snap-to-block-boundary events.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct CostTrace {
     /// All `(label, delta, total)` entries in record order.
     pub entries: Vec<CostTraceEntry>,
@@ -87,6 +87,25 @@ pub fn enable() {
 /// Stop recording and consume the accumulated trace, if any.
 pub fn take() -> Option<CostTrace> {
     TRACE.with(|t| t.borrow_mut().take())
+}
+
+/// Entries recorded so far on this thread, to return to with [`take_until`].
+pub(crate) fn len() -> usize {
+    TRACE.with(|t| t.borrow().as_ref().map_or(0, |t| t.entries.len()))
+}
+
+/// Stop recording, dropping the entries after the first `len`. An evaluation
+/// records no snap events, so those stay.
+pub(crate) fn take_until(len: usize) -> Option<CostTrace> {
+    take().map(|mut trace| {
+        trace.entries.truncate(len);
+        trace
+    })
+}
+
+/// Continue recording `trace` on this thread.
+pub(crate) fn resume(trace: Option<CostTrace>) {
+    TRACE.with(|t| *t.borrow_mut() = trace);
 }
 
 /// Append a `(label, delta, total)` entry to the active trace if any.

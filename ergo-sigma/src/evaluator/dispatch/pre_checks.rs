@@ -27,9 +27,9 @@ fn validate_group_element_constants(
                 opcodes::sigma::canonicalize_group_element(*ge.as_bytes())?;
                 Ok(())
             }
-            SigmaValue::Coll(ergo_ser::sigma_value::CollValue::Values(vs))
-            | SigmaValue::Tuple(vs) => vs.iter().try_for_each(walk),
-            SigmaValue::Opt(Some(inner)) => walk(inner),
+            SigmaValue::Coll(_) | SigmaValue::Tuple(_) | SigmaValue::Opt(_) => {
+                v.children().iter().try_for_each(walk)
+            }
             _ => Ok(()),
         }
     }

@@ -19,6 +19,8 @@
 //! fail to match. The two opcode dispatch costs are equal so the no-arg
 //! flow yields identical total cost regardless of which entry fired.
 
+use std::rc::Rc;
+
 use ergo_primitives::cost::{CostAccumulator, CostKind, JitCost};
 use ergo_ser::opcode::Expr;
 use ergo_ser::sigma_type::SigmaType;
@@ -27,6 +29,7 @@ use super::super::cost::{add_cost, add_method_cost, collection_len};
 use super::super::eval_ctx::EvalCtx;
 use super::super::helpers::{coll_elem_type, collection_to_values, resolve_box};
 use super::super::types::{BoxSource, EvalError, ReductionContext, Value, SECP256K1_GENERATOR};
+use super::box_context::materialize_registers;
 use crate::evaluator::PrimColl;
 
 /// No-argument method prices shared by charging sites and the L1 inventory.
@@ -414,7 +417,9 @@ pub const COST_CONTEXT_SELF_BOX_INDEX: u64 = 20;
 pub const COST_CONTEXT_LAST_BLOCK_UTXO_ROOT_HASH: u64 = 15;
 pub const COST_CONTEXT_MINER_PUB_KEY: u64 = 20;
 pub const COST_HEADER_PROPERTIES: u64 = 10;
-pub const COST_HEADER_CHECK_POW: u64 = 700;
+/// `PowHitCostKind.Autolykos2CheckPowCost`: `powHit` over a header's lengths,
+/// `k` = 32 and a message, nonce and height of 32, 8 and 4 bytes.
+pub const COST_HEADER_CHECK_POW: u64 = super::method_call::pow_hit_cost(32, 32 + 8 + 4) as u64;
 pub const COST_PRE_HEADER_VERSION: u64 = 10;
 pub const COST_PRE_HEADER_PARENT_ID: u64 = 10;
 pub const COST_PRE_HEADER_TIMESTAMP: u64 = 10;
@@ -514,7 +519,7 @@ pub(super) fn eval_no_arg_method(
             return Ok(Some(t.1.clone()));
         }
         (100, Value::AvlTreeAnyDigest(t)) => {
-            normalized = Value::AvlTree(t.0.clone());
+            normalized = Value::AvlTree(t.0.clone().into());
             &normalized
         }
         (_, v) => v,
@@ -586,7 +591,13 @@ pub(super) fn eval_no_arg_method(
         // SContext(101).headers(2) -> Coll[Header]            cost: 15
         (101, 2) => {
             add_method_cost(cost, COST_CONTEXT_HEADERS)?;
-            Ok(Some(Value::CollHeader(ctx.last_headers.to_vec())))
+            let slot = crate::evaluator::lowered::Slot::Headers;
+            crate::evaluator::lowered::once(&ctx.last_headers, slot, || {
+                Ok(Value::CollHeader(
+                    ctx.last_headers.iter().cloned().map(Rc::new).collect(),
+                ))
+            })
+            .map(Some)
         }
         // SContext(101).preHeader(3) -> PreHeader             cost: 15
         (101, 3) => {
@@ -620,7 +631,7 @@ pub(super) fn eval_no_arg_method(
                 .last_block_utxo_root
                 .clone()
                 .ok_or(EvalError::EmptyHeaderWindow)?;
-            Ok(Some(Value::AvlTree(avl)))
+            Ok(Some(Value::AvlTree(avl.into())))
         }
         // SContext(101).minerPubKey(10) -> Coll[Byte]         cost: 20
         (101, 10) => {
@@ -658,7 +669,7 @@ pub(super) fn eval_no_arg_method(
                         key_length: 32,
                         value_length_opt: None,
                     };
-                    Value::AvlTree(avl)
+                    Value::AvlTree(avl.into())
                 }
                 6 => Value::CollBytes(h.transactions_root.to_vec().into()),
                 7 => Value::Long(h.timestamp as i64),
@@ -678,13 +689,13 @@ pub(super) fn eval_no_arg_method(
                     Value::GroupElement(super::sigma::canonicalize_group_element(h.pow_onetime_pk)?)
                 }
                 13 => Value::CollBytes(h.pow_nonce.to_vec().into()),
-                14 => Value::BigInt(h.pow_distance.clone()),
+                14 => Value::BigInt(h.pow_distance.clone().into()),
                 15 => Value::CollBytes(h.votes.to_vec().into()),
                 _ => unreachable!(),
             }))
         }
         // SHeader(104).checkPow(16) -> Boolean. EIP-50 v6 method.
-        // FixedCost(JitCost(700)) (methods.scala). Re-verifies Autolykos PoW on
+        // Fixed cost ([`COST_HEADER_CHECK_POW`]). Re-verifies Autolykos PoW on
         // the carried header. Emitted as a zero-arg 0xDB PropertyCall, so it
         // belongs in this shared no-arg table (16 is outside the 1..=15 arm
         // above, so no match-order hazard). The v6 soft-fork gate is applied by
@@ -711,6 +722,7 @@ pub(super) fn eval_no_arg_method(
             // Deliberately preserve the reference's division-by-zero failure
             // instead of converting it to false. Reflection wraps this exception.
             // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/data/CHeader.scala#L73-L79
+            crate::policy::spend(12_000)?;
             match ergo_crypto::pow::verify_pow_solution(&header) {
                 Err(ergo_crypto::pow::PowError::ZeroDifficulty) => Err(
                     EvalError::InvocationTargetException("BigInteger divide by zero"),
@@ -786,21 +798,20 @@ pub(super) fn eval_no_arg_method(
         (99, 2) => {
             add_method_cost(cost, COST_BOX_PROPOSITION_BYTES)?;
             let b = resolve_box(obj_val, ctx)?;
-            Ok(Some(Value::CollBytes(b.script_bytes.clone().into())))
+            super::box_context::box_proposition_bytes(obj_val, b).map(Some)
         }
         // SBox(99).bytes(3) -> Coll[Byte] (retained)           cost: 12 (ExtractBytes)
         (99, 3) => {
             add_method_cost(cost, COST_BOX_BYTES)?;
             let b = resolve_box(obj_val, ctx)?;
-            Ok(Some(Value::CollBytes(b.raw_bytes.clone().into())))
+            super::box_context::box_bytes(obj_val, b).map(Some)
         }
         // SBox(99).bytesWithoutRef(4) -> Coll[Byte] (canonical) cost: 12 (ExtractBytesWithNoRef)
+        // Shares its bytes with the opcode form.
         (99, 4) => {
             add_method_cost(cost, COST_BOX_BYTES_WITHOUT_REF)?;
             let b = resolve_box(obj_val, ctx)?;
-            Ok(Some(Value::CollBytes(
-                super::box_context::box_candidate_bytes_canonical(b)?.into(),
-            )))
+            super::box_context::box_bytes_without_ref_value(obj_val, b, ctx).map(Some)
         }
         // SBox(99).id(5) -> Coll[Byte]                         cost: 12 (ExtractId)
         (99, 5) => {
@@ -813,20 +824,27 @@ pub(super) fn eval_no_arg_method(
         (99, 6) => {
             add_method_cost(cost, COST_BOX_CREATION_INFO)?;
             let b = resolve_box(obj_val, ctx)?;
+            // Read as R3.
+            materialize_registers(b, ctx)?;
             let mut ref_bytes = Vec::with_capacity(34);
             ref_bytes.extend_from_slice(&b.transaction_id);
             ref_bytes.extend_from_slice(&b.output_index.to_be_bytes());
             // Built through the tuple, at an abstract element type.
-            Ok(Some(Value::Tuple(vec![
-                Value::Int(b.creation_height as i32),
-                Value::CollBytes(PrimColl::generic(ref_bytes)),
-            ])))
+            Ok(Some(Value::Tuple(
+                vec![
+                    Value::Int(b.creation_height as i32),
+                    Value::CollBytes(PrimColl::generic(ref_bytes)),
+                ]
+                .into(),
+            )))
         }
         // SBox(99).tokens(8) -> Coll[(Coll[Byte], Long)]      cost: 15
         (99, 8) => {
             add_method_cost(cost, COST_BOX_TOKENS)?;
             let b = resolve_box(obj_val, ctx)?;
-            Ok(Some(Value::Tokens(b.tokens.clone())))
+            // Read as R2.
+            materialize_registers(b, ctx)?;
+            super::box_context::box_tokens(obj_val, b).map(Some)
         }
         // SAvlTree(100) no-arg properties                     cost: 15
         (100, 1) => {
@@ -871,9 +889,11 @@ pub(super) fn eval_no_arg_method(
         (100, 4) => {
             add_method_cost(cost, COST_AVL_VALUE_LENGTH_OPT)?;
             match obj_val {
-                Value::AvlTree(avl) => Ok(Some(Value::Opt(
-                    avl.value_length_opt.map(|v| Box::new(Value::Int(v))),
-                ))),
+                Value::AvlTree(avl) => {
+                    Ok(Some(Value::Opt(avl.value_length_opt.map(|v| {
+                        crate::evaluator::types::Boxed::from(Value::Int(v))
+                    }))))
+                }
                 other => Err(EvalError::TypeError {
                     expected: "AvlTree for valueLengthOpt",
                     got: format!("{other:?}"),
@@ -1015,7 +1035,7 @@ pub(super) fn eval_no_arg_method(
                 Value::Short(n) => Ok(Some(Value::Short(!n))),
                 Value::Int(n) => Ok(Some(Value::Int(!n))),
                 Value::Long(n) => Ok(Some(Value::Long(!n))),
-                Value::BigInt(n) => Ok(Some(Value::BigInt(!n))),
+                Value::BigInt(n) => Ok(Some(Value::BigInt((!&**n).into()))),
                 other => Err(EvalError::TypeError {
                     expected: "numeric type for bitwiseInverse",
                     got: format!("{other:?}"),
@@ -1030,7 +1050,7 @@ pub(super) fn eval_no_arg_method(
                 Value::UnsignedBigInt(n) => {
                     let mask =
                         (num_bigint::BigInt::from(1) << 256u32) - num_bigint::BigInt::from(1);
-                    Ok(Some(Value::UnsignedBigInt(&mask ^ n)))
+                    Ok(Some(Value::UnsignedBigInt((&mask ^ &**n).into())))
                 }
                 other => Err(EvalError::TypeError {
                     expected: "UnsignedBigInt for bitwiseInverse",
@@ -1066,7 +1086,7 @@ pub(super) fn eval_no_arg_method(
             match obj_val {
                 Value::UnsignedBigInt(a) => {
                     let two_pow_255 = num_bigint::BigInt::from(1) << 255;
-                    if a >= &two_pow_255 {
+                    if **a >= two_pow_255 {
                         return Err(EvalError::RuntimeException(
                             "SUnsignedBigInt.toSigned: value exceeds signed 256-bit range",
                         ));
@@ -1087,42 +1107,31 @@ pub(super) fn eval_no_arg_method(
             let reverse_cost = COST_REVERSE;
             cost.add(reverse_cost.compute(n)?)?;
             let reversed = match obj_val.clone() {
-                Value::CollBytes(mut v) => {
-                    v.reverse();
-                    Value::CollBytes(v)
-                }
-                Value::CollInt(mut v) => {
-                    v.reverse();
-                    Value::CollInt(v)
-                }
-                Value::CollLong(mut v) => {
-                    v.reverse();
-                    Value::CollLong(v)
-                }
-                Value::CollShort(mut v) => {
-                    v.reverse();
-                    Value::CollShort(v)
-                }
-                Value::CollBool(mut v) => {
-                    v.reverse();
-                    Value::CollBool(v)
-                }
-                Value::CollSigmaProp(mut v) => {
-                    v.reverse();
-                    Value::CollSigmaProp(v)
-                }
+                Value::CollBytes(v) => Value::CollBytes(v.reversed()),
+                Value::CollInt(v) => Value::CollInt(v.reversed()),
+                Value::CollLong(v) => Value::CollLong(v.reversed()),
+                Value::CollShort(v) => Value::CollShort(v.reversed()),
+                Value::CollBool(v) => Value::CollBool(v.reversed()),
+                Value::CollSigmaProp(v) => Value::CollSigmaProp(v.reversed()),
                 other => {
                     // One-array pairs rebuild at their declared pair type
                     // (CollsOverArrays.scala:59-66).
-                    let declared = super::method_call::one_array_declared_pair(&other);
+                    let rebuild = super::method_call::Rebuild::of(&other);
                     let elem_type = coll_elem_type(&other).unwrap_or(SigmaType::SAny);
-                    let (_kind, mut items) = collection_to_values(other, ctx)?;
-                    items.reverse();
-                    let reversed = Value::CollGeneric(items.into(), Box::new(elem_type));
-                    if let Some(declared) = &declared {
-                        super::method_call::check_rebuilt_pairs(declared, &reversed, ctx)?;
-                    }
-                    reversed
+                    let list = crate::evaluator::helpers::list_of(&other, ctx).and_then(|items| {
+                        let rows: Vec<u32> = (0..items.len() as u32).rev().collect();
+                        crate::evaluator::helpers::take_pairs(&items, &rows)
+                    });
+                    crate::policy::spend(u64::from(n) / 8)?;
+                    let reversed = match list {
+                        Some(items) => Value::CollGeneric(items, elem_type.into()),
+                        None => {
+                            let (_kind, mut items) = collection_to_values(other, ctx)?;
+                            items.reverse();
+                            Value::CollGeneric(items.into(), elem_type.into())
+                        }
+                    };
+                    rebuild.finish(reversed, ctx)?
                 }
             };
             Ok(Some(reversed))

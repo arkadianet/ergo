@@ -3,7 +3,7 @@ fn cost_accumulates_during_reduction() {
     // ConstPlaceholder(0) referencing a SigmaProp constant.
     let constants = vec![(
         SigmaType::SSigmaProp,
-        SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true)),
+        SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true).into()),
     )];
     let expr = Expr::Op(IrNode {
         opcode: 0x73,
@@ -56,7 +56,7 @@ fn cost_limit_exceeded_rejects() {
     // Use an enforcing accumulator with a tiny limit.
     let constants = vec![(
         SigmaType::SSigmaProp,
-        SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true)),
+        SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true).into()),
     )];
     let expr = Expr::Op(IrNode {
         opcode: 0x73,
@@ -155,14 +155,17 @@ fn box_equality_in_tuple() {
         input_extensions: &[],
     };
     // (SELF, 42) == (INPUTS(0), 42) — nested box in tuple
-    let l = Value::Tuple(vec![Value::SelfBox, Value::Int(42)]);
-    let r = Value::Tuple(vec![
-        Value::BoxRef {
-            source: BoxSource::Inputs,
-            index: 0,
-        },
-        Value::Int(42),
-    ]);
+    let l = Value::Tuple(vec![Value::SelfBox, Value::Int(42)].into());
+    let r = Value::Tuple(
+        vec![
+            Value::BoxRef {
+                source: BoxSource::Inputs,
+                index: 0,
+            },
+            Value::Int(42),
+        ]
+        .into(),
+    );
     assert!(values_equal(&l, &r, &ctx).unwrap());
 }
 
@@ -202,11 +205,14 @@ fn box_equality_in_option() {
         input_extensions: &[],
     };
     // Some(SELF) == Some(INPUTS(0))
-    let l = Value::Opt(Some(Box::new(Value::SelfBox)));
-    let r = Value::Opt(Some(Box::new(Value::BoxRef {
-        source: BoxSource::Inputs,
-        index: 0,
-    })));
+    let l = Value::Opt(Some(Value::SelfBox.into()));
+    let r = Value::Opt(Some(
+        (Value::BoxRef {
+            source: BoxSource::Inputs,
+            index: 0,
+        })
+        .into(),
+    ));
     assert!(values_equal(&l, &r, &ctx).unwrap());
     // None == None
     assert!(values_equal(&Value::Opt(None), &Value::Opt(None), &ctx).unwrap());
@@ -278,7 +284,7 @@ fn box_collection_vs_derived_tuple() {
             },
         ]
         .into(),
-        Box::new(SigmaType::SBox),
+        SigmaType::SBox.into(),
     );
     assert!(values_equal(&inputs_coll, &derived, &ctx).unwrap());
     assert!(values_equal(&derived, &inputs_coll, &ctx).unwrap()); // symmetric
@@ -290,7 +296,7 @@ fn box_collection_vs_derived_tuple() {
             index: 0,
         }]
         .into(),
-        Box::new(SigmaType::SBox),
+        SigmaType::SBox.into(),
     );
     assert!(!values_equal(&inputs_coll, &partial, &ctx).unwrap());
 }
@@ -373,7 +379,7 @@ fn coll_box_eq_cost_uses_per_item() {
             },
         ]
         .into(),
-        Box::new(SigmaType::SBox),
+        SigmaType::SBox.into(),
     );
     eq_with_cost(&derived, &derived, &ctx, &mut cost2).unwrap();
     assert_eq!(cost2.total().value(), 26);
@@ -383,8 +389,8 @@ fn coll_box_eq_cost_uses_per_item() {
     // Plus 1 MatchType dispatch: total = 1 + 15 = 16
     let mut cost3 = CostAccumulator::recording_only();
     eq_with_cost(
-        &Value::CollBox(vec![]),
-        &Value::CollBox(vec![]),
+        &Value::CollBox(vec![].into()),
+        &Value::CollBox(vec![].into()),
         &ctx,
         &mut cost3,
     )
@@ -409,13 +415,15 @@ fn eq_with_cost_matches_scala_deltas() {
     let coll_ge = |n: usize| {
         Value::CollGeneric(
             (0..n).map(|i| ge(i as u8)).collect(),
-            Box::new(SigmaType::SGroupElement),
+            SigmaType::SGroupElement.into(),
         )
     };
     let coll_bigint = |n: usize| {
         Value::CollGeneric(
-            (0..n).map(|i| Value::BigInt((i as u32).into())).collect(),
-            Box::new(SigmaType::SBigInt),
+            (0..n)
+                .map(|i| Value::BigInt(std::rc::Rc::new((i as u32).into())))
+                .collect(),
+            SigmaType::SBigInt.into(),
         )
     };
 
@@ -451,7 +459,7 @@ fn eq_with_cost_matches_scala_deltas() {
     assert_eq!(eq_cost(&coll_bigint(0), &coll_bigint(0)).1, 23);
 
     // Tuple `&&` short-circuit: differ at first element charges only the first.
-    let t = |a: i8, b: i8| Value::Tuple(vec![Value::Byte(a), Value::Byte(b)]);
+    let t = |a: i8, b: i8| Value::Tuple(vec![Value::Byte(a), Value::Byte(b)].into());
     assert_eq!(
         eq_cost(&t(0, 1), &t(1, 1)),
         (false, 7),
@@ -475,7 +483,7 @@ fn eq_with_cost_matches_scala_deltas() {
                 .into_iter()
                 .map(|v| Value::CollInt(v.into()))
                 .collect(),
-            Box::new(SigmaType::SColl(Box::new(SigmaType::SInt))),
+            SigmaType::coll(SigmaType::SInt).into(),
         )
     };
     // both empty outer: 1(MT) + EQ_Coll.compute(0)=10 = 11.
@@ -517,34 +525,34 @@ fn eq_with_cost_boolean_matches_values_equal() {
             Value::CollBytes(vec![1, 2].into()),
         ),
         (
-            Value::CollGeneric(vec![ge(1)].into(), Box::new(SigmaType::SGroupElement)),
-            Value::CollGeneric(vec![ge(1)].into(), Box::new(SigmaType::SGroupElement)),
+            Value::CollGeneric(vec![ge(1)].into(), SigmaType::SGroupElement.into()),
+            Value::CollGeneric(vec![ge(1)].into(), SigmaType::SGroupElement.into()),
         ),
         (
-            Value::CollGeneric(vec![ge(1)].into(), Box::new(SigmaType::SGroupElement)),
-            Value::CollGeneric(vec![ge(2)].into(), Box::new(SigmaType::SGroupElement)),
+            Value::CollGeneric(vec![ge(1)].into(), SigmaType::SGroupElement.into()),
+            Value::CollGeneric(vec![ge(2)].into(), SigmaType::SGroupElement.into()),
         ),
         (
-            Value::Tuple(vec![Value::Byte(1), Value::Byte(2)]),
-            Value::Tuple(vec![Value::Byte(1), Value::Byte(2)]),
+            Value::Tuple(vec![Value::Byte(1), Value::Byte(2)].into()),
+            Value::Tuple(vec![Value::Byte(1), Value::Byte(2)].into()),
         ),
         (
-            Value::Tuple(vec![Value::Byte(1), Value::Byte(2)]),
-            Value::Tuple(vec![Value::Byte(9), Value::Byte(2)]),
+            Value::Tuple(vec![Value::Byte(1), Value::Byte(2)].into()),
+            Value::Tuple(vec![Value::Byte(9), Value::Byte(2)].into()),
         ),
         (
-            Value::Opt(Some(Box::new(Value::Int(5)))),
-            Value::Opt(Some(Box::new(Value::Int(5)))),
+            Value::Opt(Some(Value::Int(5).into())),
+            Value::Opt(Some(Value::Int(5).into())),
         ),
-        (Value::Opt(None), Value::Opt(Some(Box::new(Value::Int(5))))),
+        (Value::Opt(None), Value::Opt(Some(Value::Int(5).into()))),
         (
             Value::CollGeneric(
                 vec![Value::CollInt(vec![1].into())].into(),
-                Box::new(SigmaType::SColl(Box::new(SigmaType::SInt))),
+                SigmaType::coll(SigmaType::SInt).into(),
             ),
             Value::CollGeneric(
                 vec![Value::CollInt(vec![1].into())].into(),
-                Box::new(SigmaType::SColl(Box::new(SigmaType::SInt))),
+                SigmaType::coll(SigmaType::SInt).into(),
             ),
         ),
     ];
@@ -573,11 +581,15 @@ fn eq_with_cost_boolean_matches_values_equal() {
 fn sigmaprop_equality_value_error_and_cost() {
     use ergo_primitives::group_element::GroupElement;
     let ctx = ReductionContext::minimal(500_000, 0);
-    let dlog = |b: u8| Value::SigmaProp(SigmaBoolean::ProveDlog(GroupElement::from_bytes([b; 33])));
+    let dlog =
+        |b: u8| Value::SigmaProp(SigmaBoolean::ProveDlog(GroupElement::from_bytes([b; 33])).into());
     let cand = |b: u8| {
-        Value::SigmaProp(SigmaBoolean::Cand(
-            vec![SigmaBoolean::ProveDlog(GroupElement::from_bytes([b; 33]))].into(),
-        ))
+        Value::SigmaProp(
+            SigmaBoolean::Cand(
+                vec![SigmaBoolean::ProveDlog(GroupElement::from_bytes([b; 33]))].into(),
+            )
+            .into(),
+        )
     };
     let eqc = |l: &Value, r: &Value| {
         let mut c = CostAccumulator::recording_only();
@@ -609,21 +621,27 @@ fn sigmaprop_equality_value_error_and_cost() {
 
     // Cthreshold k-mismatch is false (NOT error — same constructor).
     let cth = |k: u16| {
-        Value::SigmaProp(SigmaBoolean::Cthreshold {
-            k,
-            children: vec![SigmaBoolean::ProveDlog(GroupElement::from_bytes([1; 33]))].into(),
-        })
+        Value::SigmaProp(
+            (SigmaBoolean::Cthreshold {
+                k,
+                children: vec![SigmaBoolean::ProveDlog(GroupElement::from_bytes([1; 33]))].into(),
+            })
+            .into(),
+        )
     };
     assert!(eqc(&cth(1), &cth(1)).unwrap().0);
     // Different k with same single child: equalSigmaBooleans not reached; false.
-    let cth2 = Value::SigmaProp(SigmaBoolean::Cthreshold {
-        k: 1,
-        children: vec![
-            SigmaBoolean::ProveDlog(GroupElement::from_bytes([1; 33])),
-            SigmaBoolean::ProveDlog(GroupElement::from_bytes([2; 33])),
-        ]
+    let cth2 = Value::SigmaProp(
+        (SigmaBoolean::Cthreshold {
+            k: 1,
+            children: vec![
+                SigmaBoolean::ProveDlog(GroupElement::from_bytes([1; 33])),
+                SigmaBoolean::ProveDlog(GroupElement::from_bytes([2; 33])),
+            ]
+            .into(),
+        })
         .into(),
-    });
+    );
     assert!(!eqc(&cth(1), &cth2).unwrap().0);
 }
 
@@ -752,37 +770,37 @@ fn empty_map_with_captured_closure_value() {
         opcode: 0x72, // ValUse
         payload: Payload::ValUse { id: 5 },
     });
-    let mut captured_env = std::collections::HashMap::new();
+    let mut captured_env = Env::new();
     captured_env.insert(5, Value::Long(1));
 
-    let mapper = Value::Func {
-        captured_env: std::rc::Rc::new(captured_env),
+    let mapper = Value::Func(std::rc::Rc::new(Closure {
+        captured_env,
         params: vec![10],
-        param_types: vec![(10, Some(SigmaType::SBox))],
+        param_types: vec![(10, Some(SigmaType::SBox))].into(),
         body: std::rc::Rc::new(mapper_body),
-    };
+    }));
 
     // Empty input collection (filter removed everything)
-    let empty_input = Value::CollBox(vec![]);
+    let empty_input = Value::CollBox(vec![].into());
     let (_input_kind, items) =
         collection_to_values(empty_input, &ReductionContext::minimal(100, 0)).unwrap();
     assert!(items.is_empty());
 
     // Now simulate what MapCollection does with the Func
-    if let Value::Func {
-        captured_env,
-        params: _,
-        param_types,
-        body,
-    } = &mapper
-    {
+    if let Value::Func(function) = &mapper {
+        let Closure {
+            captured_env,
+            params: _,
+            param_types,
+            body,
+        } = &**function;
         let mut param_bindings = std::collections::HashMap::new();
         for (id, val) in captured_env.iter() {
             if let Some(t) = value_to_sigma_type(val) {
-                param_bindings.insert(*id, t);
+                param_bindings.insert(id, t);
             }
         }
-        for (id, tpe) in param_types {
+        for (id, tpe) in param_types.iter() {
             if let Some(t) = tpe {
                 param_bindings.insert(*id, t.clone());
             }
@@ -811,7 +829,6 @@ fn empty_map_with_captured_closure_value() {
 /// flips it red.
 #[test]
 fn every_value_variant_equals_itself() {
-    use std::rc::Rc;
     let b = make_test_box();
     let header = EvalHeader {
         id: [0xAA; 32],
@@ -846,27 +863,33 @@ fn every_value_variant_equals_itself() {
         ("Short", Value::Short(7)),
         ("Int", Value::Int(7)),
         ("Long", Value::Long(7)),
-        ("BigInt", Value::BigInt(7u32.into())),
-        ("UnsignedBigInt", Value::UnsignedBigInt(7u32.into())),
+        ("BigInt", Value::BigInt(std::rc::Rc::new(7u32.into()))),
+        (
+            "UnsignedBigInt",
+            Value::UnsignedBigInt(std::rc::Rc::new(7u32.into())),
+        ),
         ("Bool", Value::Bool(true)),
         (
             "SigmaProp",
-            Value::SigmaProp(SigmaBoolean::TrivialProp(true)),
+            Value::SigmaProp(SigmaBoolean::TrivialProp(true).into()),
         ),
-        ("Tuple", Value::Tuple(vec![Value::Int(1), Value::Int(2)])),
+        (
+            "Tuple",
+            Value::Tuple(vec![Value::Int(1), Value::Int(2)].into()),
+        ),
         ("CollBool", Value::CollBool(vec![true, false].into())),
         ("CollBytes", Value::CollBytes(vec![1, 2, 3].into())),
-        ("Tokens", Value::Tokens(vec![([0x42; 32], 100)])),
+        ("Tokens", Value::Tokens(vec![([0x42; 32], 100)].into())),
         ("CollInt", Value::CollInt(vec![1, 2, 3].into())),
         ("CollLong", Value::CollLong(vec![1, 2, 3].into())),
         ("CollShort", Value::CollShort(vec![1, 2, 3].into())),
         (
             "CollSigmaProp",
-            Value::CollSigmaProp(vec![SigmaBoolean::TrivialProp(true)]),
+            Value::CollSigmaProp(vec![SigmaBoolean::TrivialProp(true).into()].into()),
         ),
-        ("CollBox", Value::CollBox(vec![Value::SelfBox])),
+        ("CollBox", Value::CollBox(vec![Value::SelfBox].into())),
         ("GroupElement", Value::GroupElement(SECP256K1_GENERATOR)),
-        ("Opt", Value::Opt(Some(Box::new(Value::Int(42))))),
+        ("Opt", Value::Opt(Some(Value::Int(42).into()))),
         ("Opt_None", Value::Opt(None)),
         ("SelfBox", Value::SelfBox),
         (
@@ -879,10 +902,10 @@ fn every_value_variant_equals_itself() {
         ("BoxCollection", Value::BoxCollection(BoxSource::Inputs)),
         ("Global", Value::Global),
         ("PreHeader", Value::PreHeader),
-        ("InlineBox", Value::InlineBox(Box::new(b.clone()))),
-        ("AvlTree", Value::AvlTree(avl)),
-        ("Header", Value::Header(Box::new(header.clone()))),
-        ("CollHeader", Value::CollHeader(vec![header])),
+        ("InlineBox", Value::from(b.clone())),
+        ("AvlTree", Value::AvlTree(avl.into())),
+        ("Header", Value::Header(header.clone().into())),
+        ("CollHeader", Value::CollHeader(vec![header.into()].into())),
     ];
     for (name, v) in &cases {
         assert!(
@@ -894,15 +917,15 @@ fn every_value_variant_equals_itself() {
     // `Value::Func` is intentionally never equal (Scala does not
     // support function equality). Pin that explicitly so a future
     // "let's add Func equality" refactor at least gets a red test.
-    let f = Value::Func {
-        captured_env: Rc::new(Env::new()),
+    let f = Value::Func(std::rc::Rc::new(Closure {
+        captured_env: Env::new(),
         params: vec![],
-        param_types: vec![],
+        param_types: vec![].into(),
         body: std::rc::Rc::new(Expr::Op(IrNode {
             opcode: 0x7F,
             payload: Payload::Zero,
         })),
-    };
+    }));
     assert!(
         f != f.clone(),
         "Value::Func must never compare equal — Ergo has no function equality",
@@ -926,7 +949,15 @@ fn register_materialization_is_memoized_only_on_success() {
     // R4 = Int 1: the first read records success; later reads reuse it.
     let good = with_r4(&[0x01, 0x04, 0x02]);
     for _ in 0..2 {
-        read_register_option(&good, 4, 0xC6, Some(&SigmaType::SInt), &ctx).unwrap();
+        read_register_option(
+            &Value::SelfBox,
+            &good,
+            4,
+            0xC6,
+            Some(&SigmaType::SInt),
+            &ctx,
+        )
+        .unwrap();
         assert!(good.lazy_vals.registers_materialized[class].get().is_some());
     }
     assert!(good.lazy_vals.registers_materialized[1 - class]
@@ -937,7 +968,7 @@ fn register_materialization_is_memoized_only_on_success() {
     // read fails, even of R0, and nothing is recorded.
     let bad = with_r4(&[0x01, 0x83, 0x01, 0x04, 0xA3]);
     for reg_id in [4, 0] {
-        assert!(read_register_option(&bad, reg_id, 0xC6, None, &ctx).is_err());
+        assert!(read_register_option(&Value::SelfBox, &bad, reg_id, 0xC6, None, &ctx).is_err());
         assert!(bad.lazy_vals.registers_materialized[class].get().is_none());
     }
 }

@@ -11,7 +11,7 @@ use crate::evaluator::cost::add_method_cost;
 use crate::evaluator::dispatch::eval_expr;
 use crate::evaluator::eval_ctx::EvalCtx;
 use crate::evaluator::opcodes::binding::{check_closure_arg, check_closure_result};
-use crate::evaluator::types::{EvalError, Value};
+use crate::evaluator::types::{Boxed, EvalError, Value};
 
 // SOption(36).map(7) -> Option[B]
 // Scala: opt.map(f) — apply f to value if Some, return None if None.
@@ -31,7 +31,7 @@ pub(super) fn map(obj_val: Value, args: &[Expr], cx: &mut EvalCtx<'_>) -> Result
     // Reflection casts the callback argument before entering Option's body,
     // even for None; only invocation of the callback is conditional.
     // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/values.scala#L1369-L1381
-    if !matches!(func_val, Value::Func { .. }) {
+    if !matches!(func_val, Value::Func(_)) {
         return Err(EvalError::TypeError {
             expected: "Func for Option.map",
             got: format!("{func_val:?}"),
@@ -40,28 +40,23 @@ pub(super) fn map(obj_val: Value, args: &[Expr], cx: &mut EvalCtx<'_>) -> Result
     match obj_val {
         Value::Opt(None) => Ok(Value::Opt(None)),
         Value::Opt(Some(inner)) => match func_val {
-            Value::Func {
-                captured_env,
-                params,
-                param_types,
-                body,
-            } => {
+            Value::Func(f) => {
                 // Scala closure invocation: Value.checkType runs
                 // before the AddToEnvironment charge.
-                check_closure_arg(&param_types, &inner, cx.ctx).map_err(reflect_sstring_error)?;
-                if let Some((_, Some(tpe))) = param_types.first() {
+                check_closure_arg(&f.param_types, &inner, cx.ctx).map_err(reflect_sstring_error)?;
+                if let Some((_, Some(tpe))) = f.param_types.first() {
                     crate::evaluator::opcodes::binding::check_runtime_tuple_type(tpe, &inner)
                         .map_err(reflect_sstring_error)?;
                 }
                 cx.cost.add(JitCost::from_jit(5))?;
                 #[cfg(feature = "cost-trace")]
                 crate::cost_trace::record("AddToEnv", 5, cx.cost.total().value());
-                let mut call_env = (*captured_env).clone();
-                if let Some(param_id) = params.first() {
-                    call_env.insert(*param_id, *inner);
+                let mut call_env = f.captured_env.clone();
+                if let Some(param_id) = f.params.first() {
+                    call_env.insert(*param_id, inner.into_value());
                 }
                 let result = eval_expr(
-                    &body,
+                    &f.body,
                     cx.ctx,
                     cx.constants,
                     &mut call_env,
@@ -70,9 +65,9 @@ pub(super) fn map(obj_val: Value, args: &[Expr], cx: &mut EvalCtx<'_>) -> Result
                     cx.trace,
                 )
                 .and_then(reject_sstring)
-                .and_then(|r| check_closure_result(&body, r, cx.ctx))
+                .and_then(|r| check_closure_result(&f.body, r, cx.ctx))
                 .map_err(reflect_sstring_error)?;
-                Ok(Value::Opt(Some(Box::new(result))))
+                Ok(Value::Opt(Some(Boxed::from(result))))
             }
             _ => Err(EvalError::TypeError {
                 expected: "Func for Option.map",
@@ -104,7 +99,7 @@ pub(super) fn filter(
     // Reflection casts the callback argument before entering Option's body,
     // even for None; only invocation of the callback is conditional.
     // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/values.scala#L1369-L1381
-    if !matches!(func_val, Value::Func { .. }) {
+    if !matches!(func_val, Value::Func(_)) {
         return Err(EvalError::TypeError {
             expected: "Func for Option.filter",
             got: format!("{func_val:?}"),
@@ -113,27 +108,22 @@ pub(super) fn filter(
     match obj_val {
         Value::Opt(None) => Ok(Value::Opt(None)),
         Value::Opt(Some(inner)) => match func_val {
-            Value::Func {
-                captured_env,
-                params,
-                param_types,
-                body,
-            } => {
+            Value::Func(f) => {
                 // Scala validates the parameter before charging its binding.
-                check_closure_arg(&param_types, &inner, cx.ctx).map_err(reflect_sstring_error)?;
-                if let Some((_, Some(tpe))) = param_types.first() {
+                check_closure_arg(&f.param_types, &inner, cx.ctx).map_err(reflect_sstring_error)?;
+                if let Some((_, Some(tpe))) = f.param_types.first() {
                     crate::evaluator::opcodes::binding::check_runtime_tuple_type(tpe, &inner)
                         .map_err(reflect_sstring_error)?;
                 }
                 cx.cost.add(JitCost::from_jit(5))?;
                 #[cfg(feature = "cost-trace")]
                 crate::cost_trace::record("AddToEnv", 5, cx.cost.total().value());
-                let mut call_env = (*captured_env).clone();
-                if let Some(param_id) = params.first() {
-                    call_env.insert(*param_id, *inner.clone());
+                let mut call_env = f.captured_env.clone();
+                if let Some(param_id) = f.params.first() {
+                    call_env.insert(*param_id, (*inner).clone());
                 }
                 let result = eval_expr(
-                    &body,
+                    &f.body,
                     cx.ctx,
                     cx.constants,
                     &mut call_env,
@@ -142,7 +132,7 @@ pub(super) fn filter(
                     cx.trace,
                 )
                 .and_then(reject_sstring)
-                .and_then(|r| check_closure_result(&body, r, cx.ctx))
+                .and_then(|r| check_closure_result(&f.body, r, cx.ctx))
                 .map_err(reflect_sstring_error)?;
                 match result {
                     Value::Bool(true) => Ok(Value::Opt(Some(inner))),

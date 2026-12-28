@@ -522,7 +522,7 @@ fn coll_short_fold_accumulates_acc() {
         Payload::FuncValue {
             args: vec![(
                 1,
-                Some(SigmaType::STuple(vec![SigmaType::SInt, SigmaType::SShort])),
+                Some(SigmaType::tuple(vec![SigmaType::SInt, SigmaType::SShort])),
             )],
             body: Box::new(op(
                 0x8C,
@@ -704,7 +704,7 @@ fn coll_short_fold_cost_matches_coll_int_layer() {
         op(
             0xD9,
             Payload::FuncValue {
-                args: vec![(1, Some(SigmaType::STuple(vec![SigmaType::SInt, elem_ty])))],
+                args: vec![(1, Some(SigmaType::tuple(vec![SigmaType::SInt, elem_ty])))],
                 body: Box::new(op(
                     0x8C,
                     Payload::SelectField {

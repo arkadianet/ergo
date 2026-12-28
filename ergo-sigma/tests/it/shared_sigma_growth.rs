@@ -9,7 +9,7 @@ use ergo_primitives::{
 use ergo_ser::{ergo_tree::read_ergo_tree, sigma_value::write_sigma_boolean};
 use ergo_sigma::{
     evaluator::{reduce_expr_with_cost, EvalError, ReductionContext},
-    reduce::{verify_spending_proof_with_context_and_cost, VerifySpendingError},
+    reduce::verify_spending_proof_with_context_and_cost,
 };
 use sha2::{Digest, Sha256};
 
@@ -30,7 +30,15 @@ fn shared_fold_matches_scala_bytes_size_cost_and_verification() {
         ctx.ergo_tree_version = tree.version;
         let limit = JitCost::from_block_cost(case["limit_block"].as_u64().unwrap()).unwrap();
         let mut cost = CostAccumulator::new(limit);
-        let prop = reduce_expr_with_cost(&tree.body, &ctx, &tree.constants, &mut cost).unwrap();
+        let reduced = reduce_expr_with_cost(&tree.body, &ctx, &tree.constants, &mut cost);
+        if case["verify_verdict"] == "RejectScript" {
+            assert!(
+                matches!(reduced, Err(EvalError::RuntimeException(_))),
+                "{reduced:?}"
+            );
+            continue;
+        }
+        let prop = reduced.unwrap();
         assert_eq!(cost.total().value(), case["eval_jit"].as_u64().unwrap());
         assert_eq!(prop.size() as u64, case["sigma_size"].as_u64().unwrap());
         assert_eq!(
@@ -57,10 +65,6 @@ fn shared_fold_matches_scala_bytes_size_cost_and_verification() {
                     case["verify_cost_block"].as_u64().unwrap()
                 );
             }
-            "RejectCost" => assert!(matches!(
-                result,
-                Err(VerifySpendingError::Eval(EvalError::CostExceeded(_)))
-            )),
             other => panic!("unexpected external verdict {other}"),
         }
     }

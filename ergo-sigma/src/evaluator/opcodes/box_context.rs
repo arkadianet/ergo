@@ -17,7 +17,10 @@ use ergo_ser::sigma_value::SigmaValue;
 use super::super::cost::add_cost;
 use super::super::eval_ctx::EvalCtx;
 use super::super::helpers::{resolve_box, sigma_to_value_versioned};
-use super::super::types::{EvalBox, EvalError, ReductionContext, Value};
+use super::super::types::{
+    Boxed, EvalBox, EvalError, Items, ReductionContext, StoredValueRef, Value,
+};
+use crate::evaluator::lowered::{self, Slot};
 use crate::evaluator::PrimColl;
 
 // 0xC7 ExtractCreationInfo — (creationHeight, transactionId ++ Shorts.toByteArray(outputIndex))
@@ -31,19 +34,27 @@ pub(in crate::evaluator) fn eval_extract_creation_info(
     match &box_val {
         // The bytes reach the script through the tuple, built at an abstract
         // element type.
-        Value::SelfBox if cx.ctx.self_box.is_none() => Ok(Value::Tuple(vec![
-            Value::Int(cx.ctx.self_creation_height as i32),
-            Value::CollBytes(PrimColl::generic(vec![0u8; 34])),
-        ])),
+        Value::SelfBox if cx.ctx.self_box.is_none() => Ok(Value::Tuple(
+            vec![
+                Value::Int(cx.ctx.self_creation_height as i32),
+                Value::CollBytes(PrimColl::generic(vec![0u8; 34])),
+            ]
+            .into(),
+        )),
         _ => {
             let b = resolve_box(&box_val, cx.ctx)?;
+            // `CBox.creationInfo` is `getReg(3).get`.
+            materialize_registers(b, cx.ctx)?;
             let mut ref_bytes = Vec::with_capacity(34);
             ref_bytes.extend_from_slice(&b.transaction_id);
             ref_bytes.extend_from_slice(&b.output_index.to_be_bytes());
-            Ok(Value::Tuple(vec![
-                Value::Int(b.creation_height as i32),
-                Value::CollBytes(PrimColl::generic(ref_bytes)),
-            ]))
+            Ok(Value::Tuple(
+                vec![
+                    Value::Int(b.creation_height as i32),
+                    Value::CollBytes(PrimColl::generic(ref_bytes)),
+                ]
+                .into(),
+            ))
         }
     }
 }
@@ -84,7 +95,7 @@ pub(in crate::evaluator) fn eval_extract_register_as(
     // The requested type's runtime type is resolved before the register is
     // read, so an absent register does not skip it.
     crate::evaluator::helpers::check_rtype(tpe)?;
-    read_register_option(b, reg_id, 0xC6, Some(tpe), cx.ctx)
+    read_register_option(&box_val, b, reg_id, 0xC6, Some(tpe), cx.ctx)
 }
 
 /// Scala `CBox.getReg[T]`: a PRESENT register whose stored type differs
@@ -106,23 +117,14 @@ fn check_requested_type(
     }
 }
 
-/// Shared register-read helper: resolves register `reg_id` on a
-/// box to `Option[T]` per Scala's `CBox.getReg(reg_id)(tT)`
-/// (R0-R3 mandatory, R4-R9 additional). Used by both the inline
-/// `0xC6 ExtractRegisterAs` opcode and the v6 `SBox.getReg[T]`
-/// MethodCall (type_id=99, method_id=7). `requested` is the static
-/// type the register is read at (`T`); `None` skips the type check
-/// (MethodCall call sites that carry no recoverable type argument).
-/// `unsupported_opcode` is the opcode byte to report if `reg_id` is
-/// out of the 0..=9 range — kept distinct between callers so the
-/// surface error names the right opcode.
-pub(in crate::evaluator) fn read_register_option(
+/// Force every additional register of `b`, as the first read of
+/// `CBox.registers` does. All register reads go through it, and so do
+/// `box.tokens` and `box.creationInfo`, which are `getReg` of R2 and R3.
+/// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/data/CBox.scala#L47-L61>
+pub(in crate::evaluator) fn materialize_registers(
     b: &EvalBox,
-    reg_id: u8,
-    unsupported_opcode: u8,
-    requested: Option<&SigmaType>,
     ctx: &ReductionContext<'_>,
-) -> Result<Value, EvalError> {
+) -> Result<(), EvalError> {
     // Scala 6.0.7 sources:
     // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/data/CBox.scala#L32-L45
     // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/data/CBox.scala#L75-L95
@@ -135,38 +137,63 @@ pub(in crate::evaluator) fn read_register_option(
     if materialized.get().is_none() {
         for rv in b.registers.iter().flatten() {
             // Each register is wrapped with its type's runtime form, so one
-            // whose type has none fails the read of any register.
-            crate::evaluator::helpers::check_rtype(&rv.tpe)?;
+            // whose type cannot be built or has none fails the read of any
+            // register.
+            crate::evaluator::helpers::check_stored_type(&rv.tpe)?;
             sigma_to_value_versioned(&rv.tpe, &rv.value, ctx)?;
         }
         let _ = materialized.set(());
     }
+    Ok(())
+}
+
+/// Shared register-read helper: resolves register `reg_id` on a
+/// box to `Option[T]` per Scala's `CBox.getReg(reg_id)(tT)`
+/// (R0-R3 mandatory, R4-R9 additional). Used by both the inline
+/// `0xC6 ExtractRegisterAs` opcode and the v6 `SBox.getReg[T]`
+/// MethodCall (type_id=99, method_id=7). `requested` is the static
+/// type the register is read at (`T`); `None` skips the type check
+/// (MethodCall call sites that carry no recoverable type argument).
+/// `unsupported_opcode` is the opcode byte to report if `reg_id` is
+/// out of the 0..=9 range — kept distinct between callers so the
+/// surface error names the right opcode.
+pub(in crate::evaluator) fn read_register_option(
+    box_val: &Value,
+    b: &EvalBox,
+    reg_id: u8,
+    unsupported_opcode: u8,
+    requested: Option<&SigmaType>,
+    ctx: &ReductionContext<'_>,
+) -> Result<Value, EvalError> {
+    materialize_registers(b, ctx)?;
     match reg_id {
         // R0: box.value (Long)
         0 => {
             check_requested_type(requested, &SigmaType::SLong, 0)?;
-            Ok(Value::Opt(Some(Box::new(Value::Long(b.value)))))
+            Ok(Value::Opt(Some(Boxed::from(Value::Long(b.value)))))
         }
         // R1: box.propositionBytes (Coll[Byte])
         1 => {
-            check_requested_type(requested, &SigmaType::SColl(Box::new(SigmaType::SByte)), 1)?;
+            check_requested_type(requested, &SigmaType::coll(SigmaType::SByte), 1)?;
             // A register read of R1 is `ByteArrayConstant(propositionBytes)`
             // built with `toColl`, at an abstract element type.
-            Ok(Value::Opt(Some(Box::new(Value::CollBytes(
-                PrimColl::generic(b.script_bytes.clone()),
-            )))))
+            let slot = Slot::PropositionBytesRegister;
+            let bytes = lowered::of_box(box_val, &b.script_bytes, slot, || {
+                let bytes = PrimColl::generic(b.script_bytes.clone());
+                Ok(Value::CollBytes(bytes))
+            })?;
+            Ok(Value::Opt(Some(Boxed::from(bytes))))
         }
         // R2: box.tokens (Coll[(Coll[Byte], Long)])
         2 => {
             check_requested_type(
                 requested,
-                &SigmaType::SColl(Box::new(SigmaType::STuple(vec![
-                    SigmaType::SColl(Box::new(SigmaType::SByte)),
-                    SigmaType::SLong,
-                ]))),
+                &SigmaType::coll(SigmaType::STuple(
+                    vec![SigmaType::coll(SigmaType::SByte), SigmaType::SLong].into(),
+                )),
                 2,
             )?;
-            Ok(Value::Opt(Some(Box::new(Value::Tokens(b.tokens.clone())))))
+            Ok(Value::Opt(Some(Boxed::from(box_tokens(box_val, b)?))))
         }
         // R3: box.creationInfo ((Int, Coll[Byte]))
         // Scala: (creationHeight, transactionId.toBytes ++ Shorts.toByteArray(index))
@@ -174,10 +201,7 @@ pub(in crate::evaluator) fn read_register_option(
         3 => {
             check_requested_type(
                 requested,
-                &SigmaType::STuple(vec![
-                    SigmaType::SInt,
-                    SigmaType::SColl(Box::new(SigmaType::SByte)),
-                ]),
+                &SigmaType::STuple(vec![SigmaType::SInt, SigmaType::coll(SigmaType::SByte)].into()),
                 3,
             )?;
             let mut ref_bytes = Vec::with_capacity(34);
@@ -185,10 +209,13 @@ pub(in crate::evaluator) fn read_register_option(
             ref_bytes.extend_from_slice(&b.output_index.to_be_bytes());
             // Read as a register, the bytes are built at an abstract
             // element type, like R1.
-            Ok(Value::Opt(Some(Box::new(Value::Tuple(vec![
-                Value::Int(b.creation_height as i32),
-                Value::CollBytes(PrimColl::generic(ref_bytes)),
-            ])))))
+            Ok(Value::Opt(Some(Boxed::from(Value::Tuple(
+                vec![
+                    Value::Int(b.creation_height as i32),
+                    Value::CollBytes(PrimColl::generic(ref_bytes)),
+                ]
+                .into(),
+            )))))
         }
         // R4-R9: additional registers
         4..=9 => {
@@ -207,14 +234,53 @@ pub(in crate::evaluator) fn read_register_option(
                     // the node form, a real tuple for the constant). See the
                     // mainnet-1808895 / testnet-431366 0x86-register
                     // incidents.
-                    let val = sigma_to_value_versioned(&rv.tpe, &rv.value, ctx)?;
-                    Ok(Value::Opt(Some(Box::new(val))))
+                    let val = lowered::of_box(box_val, &rv.value, Slot::Stored, || {
+                        let val = sigma_to_value_versioned(&rv.tpe, &rv.value, ctx)?;
+                        let stored_in = StoredValueRef::Register(reg_idx);
+                        Ok(share_stored_boxes(val, &rv.tpe, &rv.value, b, stored_in))
+                    })?;
+                    Ok(Value::Opt(Some(Boxed::from(val))))
                 }
                 None => Ok(Value::Opt(None)),
             }
         }
         _ => Err(EvalError::UnsupportedOpcode(unsupported_opcode)),
     }
+}
+
+/// `box.propositionBytes`, one value for every read.
+pub(in crate::evaluator) fn box_proposition_bytes(
+    box_val: &Value,
+    b: &EvalBox,
+) -> Result<Value, EvalError> {
+    lowered::of_box(box_val, &b.script_bytes, Slot::PropositionBytes, || {
+        Ok(Value::CollBytes(b.script_bytes.clone().into()))
+    })
+}
+
+/// `box.bytes`, one value for every read.
+pub(in crate::evaluator) fn box_bytes(box_val: &Value, b: &EvalBox) -> Result<Value, EvalError> {
+    lowered::of_box(box_val, &b.raw_bytes, Slot::Bytes, || {
+        Ok(Value::CollBytes(b.raw_bytes.clone().into()))
+    })
+}
+
+/// `box.bytesWithoutRef`, one value for every read.
+pub(in crate::evaluator) fn box_bytes_without_ref_value(
+    box_val: &Value,
+    b: &EvalBox,
+    ctx: &ReductionContext<'_>,
+) -> Result<Value, EvalError> {
+    lowered::of_box(box_val, &b.raw_bytes, Slot::BytesWithoutRef, || {
+        Ok(Value::CollBytes(box_bytes_without_ref(b, ctx)?.into()))
+    })
+}
+
+/// `box.tokens`, one value for every read.
+pub(in crate::evaluator) fn box_tokens(box_val: &Value, b: &EvalBox) -> Result<Value, EvalError> {
+    lowered::of_box(box_val, &b.tokens, Slot::Tokens, || {
+        Ok(Value::Tokens(b.tokens.clone().into()))
+    })
 }
 
 // 0xC2 ExtractScriptBytes(box)
@@ -225,7 +291,7 @@ pub(in crate::evaluator) fn eval_extract_script_bytes(
     add_cost(cx.cost, 0xC2)?;
     let box_val = cx.eval_expr(input)?;
     let b = resolve_box(&box_val, cx.ctx)?;
-    Ok(Value::CollBytes(b.script_bytes.clone().into()))
+    box_proposition_bytes(&box_val, b)
 }
 
 // 0xC3 ExtractBytes(box) — full serialized box bytes
@@ -236,7 +302,7 @@ pub(in crate::evaluator) fn eval_extract_bytes(
     add_cost(cx.cost, 0xC3)?;
     let box_val = cx.eval_expr(input)?;
     let b = resolve_box(&box_val, cx.ctx)?;
-    Ok(Value::CollBytes(b.raw_bytes.clone().into()))
+    box_bytes(&box_val, b)
 }
 
 // 0xC4 ExtractBytesWithNoRef(box) — CANONICAL candidate bytes.
@@ -249,8 +315,7 @@ pub(in crate::evaluator) fn eval_extract_bytes(
 // This is distinct from `.bytes`/`.id` (0xC3/0xC5), which Scala surfaces from
 // the RETAINED original bytes (garbage preserved) — so do NOT touch raw_bytes
 // or the box id here.
-// This lazy candidate cache is shared across inputs: the first reader's
-// VersionContext controls constant Upcast serialization (below v3 it is stripped).
+// The candidate cache is shared by every script that reads the same box object.
 // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/org/ergoplatform/ErgoBoxCandidate.scala#L54
 // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/serialization/ValueSerializer.scala#L157-L170
 pub(in crate::evaluator) fn eval_extract_bytes_with_no_ref(
@@ -260,12 +325,98 @@ pub(in crate::evaluator) fn eval_extract_bytes_with_no_ref(
     add_cost(cx.cost, 0xC4)?;
     let box_val = cx.eval_expr(input)?;
     let b = resolve_box(&box_val, cx.ctx)?;
+    box_bytes_without_ref_value(&box_val, b, cx.ctx)
+}
+
+/// `ErgoBoxCandidate.bytesWithNoRef`, one value for every read. The opcode and
+/// the method form (`SBox.bytesWithoutRef`) read the same lazy value.
+pub(in crate::evaluator) fn box_bytes_without_ref(
+    b: &EvalBox,
+    ctx: &ReductionContext<'_>,
+) -> Result<Vec<u8>, EvalError> {
     if let Some(bytes) = b.lazy_vals.bytes_without_ref.get() {
-        return Ok(Value::CollBytes(bytes.clone().into()));
+        return Ok(bytes.clone());
     }
-    let bytes = box_candidate_bytes_versioned(b, cx.ctx.ergo_tree_version)?;
+    let bytes = box_candidate_bytes(b, ctx.ergo_tree_version)?;
     let _ = b.lazy_vals.bytes_without_ref.set(bytes.clone());
-    Ok(Value::CollBytes(bytes.into()))
+    Ok(bytes)
+}
+
+/// Whether a stored value holds a box value that is written differently for
+/// scripts before and from tree version 3.
+fn holds_reader_dependent_box(tpe: &SigmaType, value: &SigmaValue) -> bool {
+    fn value_holds_box(value: &SigmaValue) -> bool {
+        match value {
+            SigmaValue::CanonicalBoxBytes { written, .. } => written.legacy_bytes.is_some(),
+            SigmaValue::ConcreteCollection { items, .. } => items.iter().any(value_holds_box),
+            other => other.children().iter().any(value_holds_box),
+        }
+    }
+    tpe.holds_box() && value_holds_box(value)
+}
+
+/// `value`, just lowered from a stored one, with every box value inside it
+/// passed through `edit`, in order.
+fn edit_inline_boxes(value: Value, edit: &mut impl FnMut(&mut EvalBox)) -> Value {
+    match value {
+        Value::InlineBox(b) => {
+            let mut data = EvalBox::clone(&b);
+            edit(&mut data);
+            Value::from(data)
+        }
+        Value::Tuple(items) => {
+            let stored = edit_each(items.stored().to_vec(), edit);
+            Value::Tuple(match items.compact_types() {
+                Some(types) => Items::compact(types, stored),
+                None => stored.into(),
+            })
+        }
+        Value::CollBox(items) => Value::CollBox(edit_each(items.into_vec(), edit).into()),
+        Value::CollGeneric(items, elem_type) => {
+            Value::CollGeneric(edit_each(items.into_vec(), edit).into(), elem_type)
+        }
+        Value::Opt(Some(inner)) => {
+            Value::Opt(Some(edit_inline_boxes(inner.into_value(), edit).into()))
+        }
+        other => other,
+    }
+}
+
+fn edit_each(items: Vec<Value>, edit: &mut impl FnMut(&mut EvalBox)) -> Vec<Value> {
+    items
+        .into_iter()
+        .map(|item| edit_inline_boxes(item, edit))
+        .collect()
+}
+
+/// Give the box values in `value`, just lowered from the value stored with
+/// `owner` at `stored_in`, the lazy values of earlier reads of the same stored
+/// value. The first read records its own.
+fn share_stored_boxes(
+    value: Value,
+    stored_type: &SigmaType,
+    stored: &SigmaValue,
+    owner: &EvalBox,
+    stored_in: StoredValueRef,
+) -> Value {
+    if !holds_reader_dependent_box(stored_type, stored) {
+        return value;
+    }
+    let mut stored_boxes = owner
+        .lazy_vals
+        .stored_boxes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let kept = stored_boxes.entry(stored_in).or_default();
+    let first_read = kept.is_empty();
+    let mut earlier = kept.clone().into_iter();
+    edit_inline_boxes(value, &mut |b| {
+        if first_read {
+            kept.push(b.lazy_vals.clone());
+        } else if let Some(lazy_vals) = earlier.next() {
+            b.lazy_vals = lazy_vals;
+        }
+    })
 }
 
 /// Canonical candidate serialization (`bytesWithNoRef`): value, script, height,
@@ -277,19 +428,16 @@ pub(in crate::evaluator) fn eval_extract_bytes_with_no_ref(
 /// canonicalizes (`TrueLeaf` 0x7f / `FalseLeaf` 0x80 / a non-canonical Boolean
 /// payload -> `0101` / `0100`; a `0x00`-lead `GroupElement` -> 33 zeroes).
 ///
+/// `version` is the one of the running tree: below 3 the cast of a constant is
+/// left out.
+///
 /// The parsed `RegisterValue`s keep each node's identity (a tuple `Constant`
 /// is `SigmaValue::Tuple`, a `CreateTuple` node is `SigmaValue::Coll`), while
 /// `read_group_element` normalizes identity encodings at parse, so writing
 /// them under the reader's ambient version gives those bytes before the
 /// result is cached. Getting it wrong is the divergence class that stalled
 /// mainnet block 1808895.
-pub(in crate::evaluator) fn box_candidate_bytes_canonical(
-    b: &EvalBox,
-) -> Result<Vec<u8>, EvalError> {
-    box_candidate_bytes_versioned(b, 3)
-}
-
-fn box_candidate_bytes_versioned(b: &EvalBox, version: u8) -> Result<Vec<u8>, EvalError> {
+fn box_candidate_bytes(b: &EvalBox, version: u8) -> Result<Vec<u8>, EvalError> {
     let mut w = ergo_primitives::writer::VlqWriter::new();
     w.put_u64(b.value as u64);
     // CoreDataSerializer serializes the parsed tree, while propositionBytes
@@ -328,11 +476,11 @@ fn box_candidate_bytes_versioned(b: &EvalBox, version: u8) -> Result<Vec<u8>, Ev
 }
 
 /// Canonical FULL box serialization (`ErgoBox.sigmaSerializer.serialize`):
-/// the canonical candidate (see [`box_candidate_bytes_canonical`]) followed by
+/// the canonical candidate (see [`box_candidate_bytes`]) followed by
 /// the 32-byte transaction id and the VLQ output index.
 ///
 /// This is the bytes Scala's `DataSerializer.serialize(SBox)` emits for a
-/// `Global.serialize` call — it always re-serializes from parsed structure
+/// `Global.serialize` call or a constant `substConstants` puts in — it always re-serializes from parsed structure
 /// (`ErgoBox.scala:204-211`), never from the retained `_bytes`. It is therefore
 /// deliberately independent of [`EvalBox::raw_bytes`], which is the *retained*
 /// wire slice for data-deserialized boxes (Scala `ErgoBox.bytes`) and may carry
@@ -344,7 +492,10 @@ fn box_candidate_bytes_versioned(b: &EvalBox, version: u8) -> Result<Vec<u8>, Ev
 /// (`Global.deserializeTo[Box]`, a box constant); its `bytes`, `id` and
 /// `creationInfo` come from the retained slice and the raw index and still
 /// evaluate.
-pub(in crate::evaluator) fn box_canonical_bytes(b: &EvalBox) -> Result<Vec<u8>, EvalError> {
+pub(in crate::evaluator) fn box_canonical_bytes(
+    b: &EvalBox,
+    version: u8,
+) -> Result<Vec<u8>, EvalError> {
     let index = ergo_ser::sigma_value::box_index_writable(b.output_index).map_err(|e| {
         EvalError::TypeError {
             expected: "box index in unsigned short range",
@@ -352,7 +503,7 @@ pub(in crate::evaluator) fn box_canonical_bytes(b: &EvalBox) -> Result<Vec<u8>, 
         }
     })?;
     let mut w = ergo_primitives::writer::VlqWriter::new();
-    w.put_bytes(&box_candidate_bytes_canonical(b)?);
+    w.put_bytes(&box_candidate_bytes(b, version)?);
     w.put_bytes(&b.transaction_id);
     w.put_u16(index);
     Ok(w.result())
@@ -366,6 +517,10 @@ pub(in crate::evaluator) fn eval_get_var(
     ctx: &ReductionContext<'_>,
     cost: &mut CostAccumulator,
 ) -> Result<Value, EvalError> {
+    // `GetVar.eval` resolves the runtime type of `T` before anything else, so an
+    // absent variable does not skip it.
+    // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/transformers.scala#L576-L584
+    crate::evaluator::helpers::check_rtype(tpe)?;
     add_cost(cost, 0xE3)?;
     match ctx.extension.get(&var_id) {
         Some((ext_tpe, ext_val)) => {
@@ -395,8 +550,8 @@ pub(in crate::evaluator) fn eval_get_var(
                     got: format!("var {var_id}: stored {ext_tpe:?}, requested {tpe:?}"),
                 });
             }
-            let val = extension_var_value(ext_tpe, ext_val, ctx)?;
-            Ok(Value::Opt(Some(Box::new(val))))
+            let val = extension_var_value(ext_tpe, ext_val, ctx.self_box, var_id, ctx)?;
+            Ok(Value::Opt(Some(Boxed::from(val))))
         }
         None => Ok(Value::Opt(None)),
     }
@@ -427,10 +582,44 @@ pub(in crate::evaluator) fn eval_get_var(
 /// fails. A tuple `Constant` entry keeps `SigmaValue::Tuple` and its real
 /// `Tuple2` semantics. This mirrors the box-register twin above
 /// (`tuple_node_coll_value` + `register_is_tuple_node`).
+///
+/// `owner` is the input box whose extension holds the variable: a box value in
+/// it is one object for all scripts of the transaction.
 pub(in crate::evaluator) fn extension_var_value(
     ext_tpe: &SigmaType,
     ext_val: &SigmaValue,
+    owner: Option<&EvalBox>,
+    var_id: u8,
     ctx: &ReductionContext<'_>,
 ) -> Result<Value, EvalError> {
-    sigma_to_value_versioned(ext_tpe, ext_val, ctx)
+    lowered::stored(ext_val, || {
+        let val = sigma_to_value_versioned(ext_tpe, ext_val, ctx)?;
+        Ok(match owner {
+            Some(owner) => {
+                let stored_in = StoredValueRef::Variable(var_id);
+                share_stored_boxes(val, ext_tpe, ext_val, owner, stored_in)
+            }
+            None => val,
+        })
+    })
+}
+
+/// Lower a variable of the evaluated input as the reference does before the
+/// script runs, whether or not it reads the variable. The value is kept for
+/// the script, unless it holds a box.
+pub(in crate::evaluator) fn check_extension_var(
+    tpe: &SigmaType,
+    val: &SigmaValue,
+    ctx: &ReductionContext<'_>,
+) -> Result<(), EvalError> {
+    // Each value is wrapped with its type's runtime form, so a variable whose
+    // type cannot be built or has none fails here too.
+    crate::evaluator::helpers::check_stored_type(tpe)?;
+    let lower = || sigma_to_value_versioned(tpe, val, ctx);
+    if holds_reader_dependent_box(tpe, val) {
+        lower()?;
+    } else {
+        lowered::stored(val, lower)?;
+    }
+    Ok(())
 }

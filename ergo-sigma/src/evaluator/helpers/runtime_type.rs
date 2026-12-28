@@ -84,29 +84,33 @@ pub(crate) fn check_value_type(tpe: &SigmaType, v: &Value, v3_tree: bool) -> Res
 /// specialization, `NoType`, or a function of more than one argument.
 /// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/core/shared/src/main/scala/sigma/Evaluation.scala#L18-L56>
 pub(crate) fn check_rtype(tpe: &SigmaType) -> Result<(), EvalError> {
-    let ok = match tpe {
-        SigmaType::STuple(items) => return items.iter().try_for_each(check_rtype),
-        SigmaType::SColl(e) | SigmaType::SOption(e) => return check_rtype(e),
-        SigmaType::SFunc {
-            t_dom,
-            t_range,
-            tpe_params,
-        } if t_dom.len() == 1 && tpe_params.is_empty() => {
-            check_rtype(&t_dom[0])?;
-            return check_rtype(t_range);
-        }
-        SigmaType::STypeVar(_)
-        | SigmaType::NoType
-        | SigmaType::SReserved10
-        | SigmaType::SReserved11
-        | SigmaType::SFunc { .. } => false,
-        _ => true,
-    };
-    if ok {
+    if ergo_ser::sigma_value::has_runtime_type(tpe) {
         Ok(())
     } else {
         Err(EvalError::RuntimeException(
             "Don't know how to convert SType to RType",
+        ))
+    }
+}
+
+/// The read of a stored value's type (`EvaluatedValue.tpe`) and its runtime
+/// type, which wrapping a register or a context variable takes. A pair node
+/// builds its type when it is asked for it, so one over the limits of rule
+/// 1021 is found here and not where the value was read.
+/// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.10/data/shared/src/main/scala/sigma/data/CBox.scala#L76-L95>
+/// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.10/interpreter/shared/src/main/scala/org/ergoplatform/ErgoLikeContext.scala#L158-L161>
+pub(crate) fn check_stored_type(tpe: &SigmaType) -> Result<(), EvalError> {
+    check_type_limits(tpe)?;
+    check_rtype(tpe)
+}
+
+/// Rule 1021 on a type the reference builds during evaluation.
+pub(crate) fn check_type_limits(tpe: &SigmaType) -> Result<(), EvalError> {
+    if tpe.is_within_limits() {
+        Ok(())
+    } else {
+        Err(EvalError::RuntimeException(
+            "type descriptor exceeds the depth or size limit (rule 1021)",
         ))
     }
 }
@@ -202,6 +206,19 @@ pub(crate) enum StrictClass {
     Int,
 }
 
+impl StrictClass {
+    /// The item type of a specialised collection; a collection of pairs is held
+    /// in two and has none of its own.
+    pub(crate) fn item_type(self) -> Option<&'static SigmaType> {
+        match self {
+            Self::Byte => Some(&SigmaType::SByte),
+            Self::Boolean => Some(&SigmaType::SBoolean),
+            Self::Int => Some(&SigmaType::SInt),
+            Self::Pair => None,
+        }
+    }
+}
+
 /// The class of a primitive receiver, for the operations that build their
 /// result in it (`filter`, `append`, `patch`, `updated`, `updateMany`): a
 /// generic receiver gives a generic result and a specialised one a
@@ -260,56 +277,6 @@ pub(crate) fn strict_class(v: &Value) -> Option<StrictClass> {
     }
 }
 
-fn is_primitive_coll(v: &Value) -> bool {
-    matches!(
-        v,
-        Value::CollBytes(_)
-            | Value::CollShort(_)
-            | Value::CollInt(_)
-            | Value::CollLong(_)
-            | Value::CollBool(_)
-    )
-}
-
-/// Whether a strict receiver of `class` accepts the collection `arg`: one of
-/// its own element class, or for pairs any collection of pairs (`Box.tokens`
-/// holds its pairs in one array). `startsWith` and `endsWith` over pairs also
-/// take a collection of any other reference class.
-pub(crate) fn coll_fits_strict(class: StrictClass, arg: &Value, any_reference: bool) -> bool {
-    match class {
-        StrictClass::Byte => matches!(arg, Value::CollBytes(_)),
-        StrictClass::Boolean => matches!(arg, Value::CollBool(_)),
-        StrictClass::Int => matches!(arg, Value::CollInt(_)),
-        StrictClass::Pair => match arg {
-            Value::Tokens(_) => true,
-            Value::CollGeneric(_, t) | Value::CollLegacyPair(_, t, _) if is_pair_type(t) => true,
-            other => any_reference && !is_primitive_coll(other),
-        },
-    }
-}
-
-/// Whether the columns of a two-column receiver accept the sides of `arg`.
-/// `patch` unzips its argument and patches side by side, so a specialised
-/// column casts the argument's side to its own array class.
-pub(crate) fn pair_columns_fit(receiver: &Value, arg: &Value) -> bool {
-    let (Value::CollGeneric(items, _) | Value::CollLegacyPair(items, _, _)) = receiver else {
-        return true;
-    };
-    let Some((left, right)) = items.columns() else {
-        return true;
-    };
-    let Some(SigmaType::STuple(sides)) = super::coll_elem_type(arg) else {
-        return true;
-    };
-    let fits = |column: &Value, side: Option<&SigmaType>| match (strict_class(column), side) {
-        (Some(StrictClass::Byte), Some(t)) => *t == SigmaType::SByte,
-        (Some(StrictClass::Boolean), Some(t)) => *t == SigmaType::SBoolean,
-        (Some(StrictClass::Int), Some(t)) => *t == SigmaType::SInt,
-        _ => true,
-    };
-    fits(left, sides.first()) && fits(right, sides.get(1))
-}
-
 /// Whether a strict receiver of `class` accepts `item` as an element (the
 /// default of `getOrElse`).
 pub(crate) fn item_fits_strict(class: StrictClass, item: &Value) -> bool {
@@ -330,102 +297,5 @@ pub(crate) fn strict_class_mismatch(class: StrictClass, got: &Value) -> EvalErro
             StrictClass::Pair => "a collection or item of pairs (paired-column receiver)",
         },
         got: format!("{got:?}"),
-    }
-}
-
-/// The element class `append` copies with (`System.arraycopy` into an array of
-/// the receiver's class): a primitive type code, a pair held as two columns,
-/// or a reference element type.
-enum CopyClass {
-    Primitive(u8),
-    Pair(SigmaType, SigmaType),
-    Reference(SigmaType),
-}
-
-fn primitive_code(t: &SigmaType) -> Option<u8> {
-    match t {
-        SigmaType::SBoolean => Some(1),
-        SigmaType::SByte => Some(2),
-        SigmaType::SShort => Some(3),
-        SigmaType::SInt => Some(4),
-        SigmaType::SLong => Some(5),
-        _ => None,
-    }
-}
-
-fn copy_class(v: &Value) -> Option<CopyClass> {
-    let elem = super::coll_elem_type(v)?;
-    if let Some(code) = primitive_code(&elem) {
-        return Some(CopyClass::Primitive(code));
-    }
-    Some(match (v, elem) {
-        (
-            Value::CollGeneric(coll, _) | Value::CollLegacyPair(coll, _, _),
-            SigmaType::STuple(items),
-        ) if items.len() == 2 && !coll.is_one_array() => {
-            CopyClass::Pair(items[0].clone(), items[1].clone())
-        }
-        (_, elem) => CopyClass::Reference(elem),
-    })
-}
-
-/// The JVM class of an item of type `t`: a collection, an option or a pair
-/// whatever it holds.
-fn erased(t: &SigmaType) -> SigmaType {
-    match t {
-        SigmaType::SColl(_) => SigmaType::SColl(Box::new(SigmaType::SAny)),
-        // A tuple of other than two items is a collection too.
-        SigmaType::STuple(items) if items.len() != 2 => SigmaType::SColl(Box::new(SigmaType::SAny)),
-        SigmaType::SOption(_) => SigmaType::SOption(Box::new(SigmaType::SAny)),
-        SigmaType::STuple(items) if items.len() == 2 => {
-            SigmaType::STuple(vec![SigmaType::SAny, SigmaType::SAny])
-        }
-        other => other.clone(),
-    }
-}
-
-/// Whether two reference types share a JVM class.
-pub(crate) fn same_erased_class(a: &SigmaType, b: &SigmaType) -> bool {
-    primitive_code(a).is_none() && erased(a) == erased(b)
-}
-
-fn reference_fits(receiver: &SigmaType, arg: &SigmaType, arg_empty: bool) -> bool {
-    arg_empty || *receiver == SigmaType::SAny || erased(receiver) == erased(arg)
-}
-
-fn column_fits(receiver: &SigmaType, arg: &SigmaType, arg_empty: bool) -> bool {
-    match (primitive_code(receiver), primitive_code(arg)) {
-        (Some(a), Some(b)) => a == b,
-        (None, None) => reference_fits(receiver, arg, arg_empty),
-        _ => false,
-    }
-}
-
-/// Whether the reference's `append` of `arg` to the non-empty `receiver`
-/// copies without an `ArrayStoreException` or `ClassCastException`. A copy
-/// between primitive arrays needs the same type and one between a primitive
-/// and a reference array always fails, whatever the lengths; a copy between
-/// reference arrays checks the items it stores. A collection of pairs in
-/// two columns appends column by column.
-pub(crate) fn append_classes_fit(receiver: &Value, arg: &Value, arg_empty: bool) -> bool {
-    let (Some(r), Some(a)) = (copy_class(receiver), copy_class(arg)) else {
-        return true;
-    };
-    match (r, a) {
-        (CopyClass::Primitive(x), CopyClass::Primitive(y)) => x == y,
-        (CopyClass::Primitive(_), _) | (_, CopyClass::Primitive(_)) => false,
-        (CopyClass::Pair(rl, rr), CopyClass::Pair(al, ar)) => {
-            column_fits(&rl, &al, arg_empty) && column_fits(&rr, &ar, arg_empty)
-        }
-        (CopyClass::Pair(rl, rr), CopyClass::Reference(SigmaType::STuple(items)))
-            if items.len() == 2 =>
-        {
-            column_fits(&rl, &items[0], arg_empty) && column_fits(&rr, &items[1], arg_empty)
-        }
-        (CopyClass::Pair(..), CopyClass::Reference(_)) => false,
-        (CopyClass::Reference(r), CopyClass::Pair(al, ar)) => {
-            reference_fits(&r, &SigmaType::STuple(vec![al, ar]), arg_empty)
-        }
-        (CopyClass::Reference(r), CopyClass::Reference(a)) => reference_fits(&r, &a, arg_empty),
     }
 }

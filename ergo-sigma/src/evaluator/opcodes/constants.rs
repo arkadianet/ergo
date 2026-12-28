@@ -72,7 +72,7 @@ pub(in crate::evaluator) fn eval_last_block_utxo_root_hash(
         .last_block_utxo_root
         .clone()
         .ok_or(EvalError::EmptyHeaderWindow)?;
-    Ok(Value::AvlTree(avl))
+    Ok(Value::AvlTree(avl.into()))
 }
 
 // 0xA7 SELF

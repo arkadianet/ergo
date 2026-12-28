@@ -53,7 +53,7 @@ pub(super) fn bitwise(
         10 => a & b,
         _ => a ^ b,
     };
-    Ok(Value::UnsignedBigInt(r))
+    Ok(Value::UnsignedBigInt(r.into()))
 }
 
 pub(super) fn shift_left(
@@ -84,7 +84,7 @@ pub(super) fn shift_left(
             "SUnsignedBigInt.shiftLeft: result exceeds 256 bits",
         ));
     }
-    Ok(Value::UnsignedBigInt(r))
+    Ok(Value::UnsignedBigInt(r.into()))
 }
 
 pub(super) fn shift_right(
@@ -110,7 +110,7 @@ pub(super) fn shift_right(
         ));
     }
     // Logical shift (receiver >= 0, no sign extension).
-    Ok(Value::UnsignedBigInt(a >> bits as usize))
+    Ok(Value::UnsignedBigInt((a >> bits as usize).into()))
 }
 
 // SUnsignedBigInt(9) v6 modular-arithmetic methods. Costs
@@ -131,6 +131,7 @@ pub(super) fn mod_inverse(
     let a = expect_unsigned_bigint(&obj_val, "SUnsignedBigInt.modInverse receiver")?;
     let m_val = cx.eval_expr(&args[0])?;
     let m = expect_unsigned_bigint(&m_val, "SUnsignedBigInt.modInverse modulus")?;
+    crate::policy::spend(3_000)?;
     add_method_cost(cx.cost, COST_MOD_INVERSE)?;
     // Java's BigInteger.modInverse throws on a non-positive modulus;
     // guard m == 0 here so a crafted `modInverse(1, 0)` rejects the
@@ -155,7 +156,7 @@ pub(super) fn mod_inverse(
     } else {
         r
     };
-    Ok(Value::UnsignedBigInt(inv))
+    Ok(Value::UnsignedBigInt(inv.into()))
 }
 
 pub(super) fn plus_mod(
@@ -175,7 +176,7 @@ pub(super) fn plus_mod(
             "SUnsignedBigInt.plusMod: modulus is zero",
         ));
     }
-    Ok(Value::UnsignedBigInt((a + b) % m))
+    Ok(Value::UnsignedBigInt(((a + b) % m).into()))
 }
 
 pub(super) fn subtract_mod(
@@ -204,7 +205,7 @@ pub(super) fn subtract_mod(
     } else {
         r
     };
-    Ok(Value::UnsignedBigInt(result))
+    Ok(Value::UnsignedBigInt(result.into()))
 }
 
 pub(super) fn multiply_mod(
@@ -224,7 +225,7 @@ pub(super) fn multiply_mod(
             "SUnsignedBigInt.multiplyMod: modulus is zero",
         ));
     }
-    Ok(Value::UnsignedBigInt((a * b) % m))
+    Ok(Value::UnsignedBigInt(((a * b) % m).into()))
 }
 
 pub(super) fn mod_op(
@@ -242,7 +243,7 @@ pub(super) fn mod_op(
             "SUnsignedBigInt.mod: modulus is zero",
         ));
     }
-    Ok(Value::UnsignedBigInt(a % m))
+    Ok(Value::UnsignedBigInt((a % m).into()))
 }
 
 pub(super) fn expect_unsigned_bigint<'a>(

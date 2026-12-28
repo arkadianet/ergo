@@ -4,12 +4,16 @@
 //! `sigma_to_value` is the crate's one `pub` helper (re-exported at
 //! `evaluator::sigma_to_value`).
 
+use std::rc::Rc;
+use std::sync::Arc;
+
 use ergo_primitives::group_element::GroupElement;
-use ergo_ser::sigma_type::SigmaType;
-use ergo_ser::sigma_value::{SigmaBoolean, SigmaValue};
+use ergo_ser::sigma_type::{SigmaType, TypeRef};
+use ergo_ser::sigma_value::{SigmaBoolean, SigmaValue, TupleValues};
 
 use super::*;
 use crate::evaluator::opcodes::box_context::box_canonical_bytes;
+use crate::evaluator::opcodes::method_call::with_own_digest;
 use crate::evaluator::types::*;
 
 /// Truncated `Debug` projection used by trace entries. Keeps the first
@@ -37,16 +41,54 @@ pub(crate) fn trace_val(v: &Value) -> String {
 /// resolved to their concrete boxes and serialized. It is `None` on the
 /// `SubstConstants` path (no context available there — a context box as a
 /// substituted constant remains unsupported, a pre-existing residual).
+///
+/// The value is written out in full, less the items that carry no data. It
+/// cannot become a constant in a collection of bytes once it needs more bytes
+/// than such a collection holds: the conversion stops there.
 pub(crate) fn value_to_typed_sigma(
     val: &Value,
     ctx: Option<&crate::evaluator::types::ReductionContext<'_>>,
 ) -> Result<(SigmaType, SigmaValue), EvalError> {
+    let value = written_out(val, ctx, &mut 0)?;
+    let tpe = value_to_sigma_type(val).unwrap_or(SigmaType::SAny);
+    Ok((tpe, value))
+}
+
+/// Count the fewest bytes more a converted value needs.
+fn need_bytes(needed: &mut usize, more: usize) -> Result<(), EvalError> {
+    crate::policy::spend(1 + more as u64 / 16)?;
+    *needed = needed.saturating_add(more);
+    super::check_array_length(*needed)
+}
+
+fn written_out(
+    val: &Value,
+    ctx: Option<&crate::evaluator::types::ReductionContext<'_>>,
+    needed: &mut usize,
+) -> Result<SigmaValue, EvalError> {
     use ergo_ser::sigma_value::CollValue;
+    // The version of the running tree decides how a box is written.
+    let version = ctx.map_or(3, |ctx| ctx.ergo_tree_version);
+    // One byte at least, except for `Unit` and tuples: eight Booleans share
+    // one. The items of a boxed-element collection count on their own.
+    let least = match val {
+        Value::Unit | Value::Tuple(_) => 0,
+        Value::CollBool(items) => 1 + items.len() / 8,
+        Value::CollGeneric(..) | Value::CollLegacyPair(..) => 1,
+        Value::CollHeader(headers) => 1 + headers.len(),
+        Value::BoxCollection(_) => {
+            1 + ctx.map_or(0, |ctx| crate::evaluator::cost::collection_len(val, ctx))
+        }
+        Value::AvlTree(avl) => 1 + avl.digest.len(),
+        Value::AvlTreeAnyDigest(held) => 1 + super::fast_len(&held.1).unwrap_or(0),
+        other => 1 + super::fast_len(other).unwrap_or(0),
+    };
+    need_bytes(needed, least)?;
     match val {
-        Value::Bool(b) => Ok((SigmaType::SBoolean, SigmaValue::Boolean(*b))),
-        Value::Int(n) => Ok((SigmaType::SInt, SigmaValue::Int(*n))),
-        Value::Long(n) => Ok((SigmaType::SLong, SigmaValue::Long(*n))),
-        Value::BigInt(n) => Ok((SigmaType::SBigInt, SigmaValue::BigInt(n.clone()))),
+        Value::Bool(b) => Ok(SigmaValue::Boolean(*b)),
+        Value::Int(n) => Ok(SigmaValue::Int(*n)),
+        Value::Long(n) => Ok(SigmaValue::Long(*n)),
+        Value::BigInt(n) => Ok(SigmaValue::BigInt((**n).clone())),
         // SigmaValue carries unsigned bigints in the same BigInt
         // variant as signed; the SigmaType is what distinguishes them
         // on the wire. ergo-ser's write_unsigned_bigint_value
@@ -57,85 +99,70 @@ pub(crate) fn value_to_typed_sigma(
         // UnsignedBigInt (e.g. `SBigInt.toUnsigned`, `SUnsignedBigInt.
         // plusMod`) would fall through to the catch-all and break
         // `SGlobal.serialize` for scripts that compose v6 methods.
-        Value::UnsignedBigInt(n) => Ok((SigmaType::SUnsignedBigInt, SigmaValue::BigInt(n.clone()))),
-        Value::GroupElement(ge) => Ok((
-            SigmaType::SGroupElement,
-            SigmaValue::GroupElement(GroupElement::from_bytes(*ge)),
-        )),
-        Value::SigmaProp(sb) => Ok((SigmaType::SSigmaProp, SigmaValue::SigmaProp(sb.clone()))),
-        Value::Str(s) => Ok((SigmaType::SString, SigmaValue::Str(s.clone()))),
+        Value::UnsignedBigInt(n) => Ok(SigmaValue::BigInt((**n).clone())),
+        Value::GroupElement(ge) => Ok(SigmaValue::GroupElement(GroupElement::from_bytes(*ge))),
+        Value::SigmaProp(sb) => Ok(SigmaValue::SigmaProp(Box::new((**sb).clone()))),
+        Value::Str(s) => Ok(SigmaValue::Str(s.to_string())),
         // Unit, Byte, Short surface as their own typed carriers
         // (no erasure to Int) on the wire boundary.
-        Value::Unit => Ok((SigmaType::SUnit, SigmaValue::Unit)),
-        Value::Byte(n) => Ok((SigmaType::SByte, SigmaValue::Byte(*n))),
-        Value::Short(n) => Ok((SigmaType::SShort, SigmaValue::Short(*n))),
-        Value::CollBytes(b) => Ok((
-            SigmaType::SColl(Box::new(SigmaType::SByte)),
-            SigmaValue::Coll(CollValue::Bytes(b.clone().into_vec())),
-        )),
+        Value::Unit => Ok(SigmaValue::Unit),
+        Value::Byte(n) => Ok(SigmaValue::Byte(*n)),
+        Value::Short(n) => Ok(SigmaValue::Short(*n)),
+        Value::CollBytes(b) => Ok(SigmaValue::Coll(CollValue::Bytes(b.clone().into_vec()))),
         // Coll[Short] — generic CollValue::Values: ergo-ser only
         // special-cases Coll[Boolean] and Coll[Byte], so there is no
         // packed byte encoding for Short.
-        Value::CollShort(v) => Ok((
-            SigmaType::SColl(Box::new(SigmaType::SShort)),
-            SigmaValue::Coll(CollValue::Values(
-                v.iter().map(|n| SigmaValue::Short(*n)).collect(),
-            )),
-        )),
-        Value::CollBool(b) => Ok((
-            SigmaType::SColl(Box::new(SigmaType::SBoolean)),
-            SigmaValue::Coll(CollValue::BoolBits(b.clone().into_vec())),
-        )),
-        Value::CollInt(v) => Ok((
-            SigmaType::SColl(Box::new(SigmaType::SInt)),
-            SigmaValue::Coll(CollValue::Values(
-                v.iter().map(|n| SigmaValue::Int(*n)).collect(),
-            )),
-        )),
-        Value::CollLong(v) => Ok((
-            SigmaType::SColl(Box::new(SigmaType::SLong)),
-            SigmaValue::Coll(CollValue::Values(
-                v.iter().map(|n| SigmaValue::Long(*n)).collect(),
-            )),
-        )),
-        Value::CollSigmaProp(v) => Ok((
-            SigmaType::SColl(Box::new(SigmaType::SSigmaProp)),
-            SigmaValue::Coll(CollValue::Values(
-                v.iter()
-                    .map(|sb| SigmaValue::SigmaProp(sb.clone()))
-                    .collect(),
-            )),
-        )),
+        Value::CollShort(v) => Ok(SigmaValue::Coll(CollValue::Values(
+            v.iter().map(|n| SigmaValue::Short(*n)).collect(),
+        ))),
+        Value::CollBool(b) => Ok(SigmaValue::Coll(CollValue::BoolBits(b.clone().into_vec()))),
+        Value::CollInt(v) => Ok(SigmaValue::Coll(CollValue::Values(
+            v.iter().map(|n| SigmaValue::Int(*n)).collect(),
+        ))),
+        Value::CollLong(v) => Ok(SigmaValue::Coll(CollValue::Values(
+            v.iter().map(|n| SigmaValue::Long(*n)).collect(),
+        ))),
+        Value::CollSigmaProp(v) => Ok(SigmaValue::Coll(CollValue::Values(
+            v.iter()
+                .map(|sb| SigmaValue::SigmaProp(Box::new((**sb).clone())))
+                .collect(),
+        ))),
         // `Option[T]` — inverse of the `SOption(_)` arm of
-        // `sigma_to_value`. Some(inner) recurses on `inner`;
-        // None surfaces with `SOption(SAny)` and the caller's
-        // type-compatibility check (`sigma_type_compatible`) bridges
+        // `sigma_to_value`. The type of a `None` is `SOption(SAny)` and the
+        // caller's type-compatibility check (`sigma_type_compatible`) bridges
         // the wildcard back to the concrete `T` when needed.
-        Value::Opt(Some(inner)) => {
-            let (inner_ty, inner_val) = value_to_typed_sigma(inner, ctx)?;
-            Ok((
-                SigmaType::SOption(Box::new(inner_ty)),
-                SigmaValue::Opt(Some(Box::new(inner_val))),
-            ))
-        }
-        Value::Opt(None) => Ok((
-            SigmaType::SOption(Box::new(SigmaType::SAny)),
-            SigmaValue::Opt(None),
-        )),
+        Value::Opt(inner) => Ok(SigmaValue::Opt(match inner {
+            Some(inner) => Some(Box::new(written_out(inner, ctx, needed)?)),
+            None => None,
+        })),
         // Real `STuple` — fixed-arity heterogeneous tuple. Inverse
         // of the `(SigmaType::STuple, SigmaValue::Tuple)` arm of
         // `sigma_to_value`. Each element is serialized via the same
         // recursion, so byte-parity to Scala follows from the parse
         // path being Scala-anchored.
         Value::Tuple(items) => {
-            let mut types: Vec<SigmaType> = Vec::with_capacity(items.len());
-            let mut vals: Vec<SigmaValue> = Vec::with_capacity(items.len());
-            for item in items {
-                let (t, v) = value_to_typed_sigma(item, ctx)?;
-                types.push(t);
-                vals.push(v);
+            // The items without data follow from the type.
+            let types = match value_to_sigma_type(val) {
+                Some(SigmaType::STuple(types)) if types.has_dataless_items() => Some(types),
+                _ => None,
+            };
+            let mut vals = Vec::new();
+            match &types {
+                Some(types) if items.compact_types().is_none() => {
+                    for &i in types.items_with_data() {
+                        vals.push(written_out(&items.stored()[i as usize], ctx, needed)?);
+                    }
+                }
+                _ => {
+                    for item in items.stored() {
+                        vals.push(written_out(item, ctx, needed)?);
+                    }
+                }
             }
-            Ok((SigmaType::STuple(types), SigmaValue::Tuple(vals)))
+            Ok(SigmaValue::Tuple(match &types {
+                Some(types) => TupleValues::compact(types, vals),
+                None => vals.into(),
+            }))
         }
         // Boxed-element `Coll[X]` — inverse of `sigma_to_value`'s
         // `SColl(non-primitive)` fallback that emits `CollGeneric`.
@@ -149,26 +176,27 @@ pub(crate) fn value_to_typed_sigma(
         // mismatch surfaces `TypeError` rather than emitting bytes
         // a Scala decoder would reject.
         Value::CollGeneric(items, elem_type) | Value::CollLegacyPair(items, elem_type, _) => {
-            let mut sigma_vals: Vec<SigmaValue> = Vec::with_capacity(items.len());
-            for item in items {
-                let (t, v) = value_to_typed_sigma(item, ctx)?;
+            // The writer has no form for these.
+            if !items.is_empty() && ergo_ser::sigma_value::is_zero_width(elem_type) {
+                return Err(EvalError::TypeError {
+                    expected: "collection of a non-zero-width element type",
+                    got: format!("{elem_type:?}"),
+                });
+            }
+            let mut sigma_vals: Vec<SigmaValue> = Vec::new();
+            let mut fitting = FittingTypes::default();
+            for item in items.each() {
+                let v = written_out(&item, ctx, needed)?;
                 // `sigma_type_compatible` bridges the `SAny`
                 // wildcard `Value::Opt(None)` surfaces back to the
                 // carrier's concrete `T`, so a mixed
                 // `[Some(_), None]` collection still serializes
                 // under the right `SOption(T)` tag.
-                if !sigma_type_compatible(elem_type, &t) {
-                    return Err(EvalError::TypeError {
-                        expected: "element matches CollGeneric elem_type",
-                        got: format!("declared {elem_type:?}, found {t:?}"),
-                    });
-                }
+                let t = value_to_sigma_type(&item).unwrap_or(SigmaType::SAny);
+                fitting.check(elem_type, t)?;
                 sigma_vals.push(v);
             }
-            Ok((
-                SigmaType::SColl(Box::new((**elem_type).clone())),
-                SigmaValue::Coll(CollValue::Values(sigma_vals)),
-            ))
+            Ok(SigmaValue::Coll(CollValue::Values(sigma_vals)))
         }
         // AvlTree: inverse of sigma_to_value's SAvlTree arm. The carrier
         // already holds the wire-shaped `AvlTreeData`, so serialize-back is a
@@ -188,7 +216,10 @@ pub(crate) fn value_to_typed_sigma(
                     ),
                 });
             }
-            Ok((SigmaType::SAvlTree, SigmaValue::AvlTree(avl.clone())))
+            Ok(SigmaValue::AvlTree((**avl).clone()))
+        }
+        Value::AvlTreeAnyDigest(held) if matches!(held.1, Value::CollBytes(_)) => {
+            written_out(&with_own_digest(val.clone()), ctx, &mut 0)
         }
         // Header: DataSerializer routes SHeader to ErgoHeader.sigmaSerializer
         // (gated on isV3OrLaterErgoTreeVersion — already enforced upstream by
@@ -197,9 +228,10 @@ pub(crate) fn value_to_typed_sigma(
         // and `serialize_put_cost(SHeader)` charges the matching put costs.
         // The retained slice rides along (the write ignores it), so a header
         // that goes back to a `Value` keeps it.
-        Value::Header(h) => Ok((
-            SigmaType::SHeader,
-            SigmaValue::Header(Box::new(h.to_header()), h.id, h.received_bytes.clone()),
+        Value::Header(h) => Ok(SigmaValue::Header(
+            Box::new(h.to_header()),
+            h.id.into(),
+            h.received_bytes.clone(),
         )),
         // Native `Coll[Header]` carrier (e.g. CONTEXT.headers) — the standard
         // runtime source of header collections. Convert each element to the
@@ -211,13 +243,14 @@ pub(crate) fn value_to_typed_sigma(
             let vals = headers
                 .iter()
                 .map(|h| {
-                    SigmaValue::Header(Box::new(h.to_header()), h.id, h.received_bytes.clone())
+                    SigmaValue::Header(
+                        Box::new(h.to_header()),
+                        h.id.into(),
+                        h.received_bytes.clone(),
+                    )
                 })
                 .collect();
-            Ok((
-                SigmaType::SColl(Box::new(SigmaType::SHeader)),
-                SigmaValue::Coll(CollValue::Values(vals)),
-            ))
+            Ok(SigmaValue::Coll(CollValue::Values(vals)))
         }
         // SBox: `DataSerializer.serialize(SBox)` routes to
         // `ErgoBox.sigmaSerializer`, which re-serializes the candidate from its
@@ -227,10 +260,9 @@ pub(crate) fn value_to_typed_sigma(
         // data-deserialized box and may carry a non-canonical register
         // encoding. `write_value(SBox, OpaqueBoxBytes)` emits the bytes and
         // `serialize_put_cost(SBox)` re-parses them for the put-cost sum.
-        Value::InlineBox(eb) => Ok((
-            SigmaType::SBox,
-            SigmaValue::OpaqueBoxBytes(box_canonical_bytes(eb)?),
-        )),
+        Value::InlineBox(eb) => Ok(SigmaValue::OpaqueBoxBytes(box_canonical_bytes(
+            eb, version,
+        )?)),
         // Context-backed single box (SELF / INPUTS(i) / OUTPUTS(i) / …):
         // resolve to the concrete box and emit its canonical serialization —
         // exactly what Scala `DataSerializer` / `ErgoBox.sigmaSerializer`
@@ -242,10 +274,7 @@ pub(crate) fn value_to_typed_sigma(
                 got: format!("{val:?}"),
             })?;
             let b = crate::evaluator::helpers::equality::resolve_box(val, ctx)?;
-            Ok((
-                SigmaType::SBox,
-                SigmaValue::OpaqueBoxBytes(box_canonical_bytes(b)?),
-            ))
+            Ok(SigmaValue::OpaqueBoxBytes(box_canonical_bytes(b, version)?))
         }
         // A context box COLLECTION (INPUTS / OUTPUTS / DATAINPUTS) → Coll[SBox].
         Value::BoxCollection(source) => {
@@ -261,15 +290,12 @@ pub(crate) fn value_to_typed_sigma(
             };
             let vals: Vec<SigmaValue> = boxes
                 .iter()
-                .map(box_canonical_bytes)
+                .map(|b| box_canonical_bytes(b, version))
                 .collect::<Result<Vec<Vec<u8>>, EvalError>>()?
                 .into_iter()
                 .map(SigmaValue::OpaqueBoxBytes)
                 .collect();
-            Ok((
-                SigmaType::SColl(Box::new(SigmaType::SBox)),
-                SigmaValue::Coll(CollValue::Values(vals)),
-            ))
+            Ok(SigmaValue::Coll(CollValue::Values(vals)))
         }
         // A materialized `Coll[Box]` whose elements are context box refs.
         Value::CollBox(elems) => {
@@ -277,17 +303,14 @@ pub(crate) fn value_to_typed_sigma(
                 expected: "serializable value for SubstConstants",
                 got: format!("{val:?}"),
             })?;
-            let vals = elems
-                .iter()
+            let vals = (0..elems.len())
+                .filter_map(|i| elems.peek(i))
                 .map(|e| {
-                    let b = crate::evaluator::helpers::equality::resolve_box(e, ctx)?;
-                    Ok(SigmaValue::OpaqueBoxBytes(box_canonical_bytes(b)?))
+                    let b = crate::evaluator::helpers::equality::resolve_box(&e, ctx)?;
+                    Ok(SigmaValue::OpaqueBoxBytes(box_canonical_bytes(b, version)?))
                 })
                 .collect::<Result<Vec<SigmaValue>, EvalError>>()?;
-            Ok((
-                SigmaType::SColl(Box::new(SigmaType::SBox)),
-                SigmaValue::Coll(CollValue::Values(vals)),
-            ))
+            Ok(SigmaValue::Coll(CollValue::Values(vals)))
         }
         // Catch-all rejects the remaining non-serializable runtime carriers
         // (Func / Global / PreHeader / Tokens …). These lack a public
@@ -297,6 +320,31 @@ pub(crate) fn value_to_typed_sigma(
             expected: "serializable value for SubstConstants",
             got: format!("{other:?}"),
         }),
+    }
+}
+
+/// Checks the types of a collection's items against its item type, each type
+/// that items share once.
+#[derive(Default)]
+struct FittingTypes {
+    last: Option<SigmaType>,
+}
+
+impl FittingTypes {
+    fn check(&mut self, declared: &SigmaType, found: SigmaType) -> Result<(), EvalError> {
+        if let (Some(SigmaType::STuple(last)), SigmaType::STuple(found)) = (&self.last, &found) {
+            if last.address() == found.address() {
+                return Ok(());
+            }
+        }
+        if !sigma_type_compatible(declared, &found) {
+            return Err(EvalError::TypeError {
+                expected: "element matches CollGeneric elem_type",
+                got: format!("declared {declared:?}, found {found:?}"),
+            });
+        }
+        self.last = Some(found);
+        Ok(())
     }
 }
 
@@ -367,7 +415,7 @@ pub fn sigma_to_value(tpe: &SigmaType, val: &SigmaValue) -> Result<Value, EvalEr
         (SigmaType::SShort, SigmaValue::Short(n)) => Ok(Value::Short(*n)),
         (SigmaType::SInt, SigmaValue::Int(n)) => Ok(Value::Int(*n)),
         (SigmaType::SLong, SigmaValue::Long(n)) => Ok(Value::Long(*n)),
-        (SigmaType::SBigInt, SigmaValue::BigInt(n)) => Ok(Value::BigInt(n.clone())),
+        (SigmaType::SBigInt, SigmaValue::BigInt(n)) => Ok(Value::BigInt(n.clone().into())),
         (SigmaType::SUnsignedBigInt, SigmaValue::BigInt(n)) => {
             // Wire-layer (sigma_value.rs::read_unsigned_bigint_value)
             // already enforces the 32-byte unsigned magnitude bound, so
@@ -379,10 +427,12 @@ pub fn sigma_to_value(tpe: &SigmaType, val: &SigmaValue) -> Result<Value, EvalEr
             if n.sign() == num_bigint::Sign::Minus {
                 return Err(EvalError::UnsupportedConstant(SigmaType::SUnsignedBigInt));
             }
-            Ok(Value::UnsignedBigInt(n.clone()))
+            Ok(Value::UnsignedBigInt(n.clone().into()))
         }
         (SigmaType::SBoolean, SigmaValue::Boolean(b)) => Ok(Value::Bool(*b)),
-        (SigmaType::SSigmaProp, SigmaValue::SigmaProp(sb)) => Ok(Value::SigmaProp(sb.clone())),
+        (SigmaType::SSigmaProp, SigmaValue::SigmaProp(sb)) => {
+            Ok(Value::SigmaProp(Arc::new((**sb).clone())))
+        }
         // The `GroupGenerator` node (0x82) stored in a register or a context
         // extension. Scala's `GroupGenerator.value` is
         // `SigmaDsl.GroupElement(CryptoConstants.dlogGroup.generator)`
@@ -394,7 +444,10 @@ pub fn sigma_to_value(tpe: &SigmaType, val: &SigmaValue) -> Result<Value, EvalEr
         // collection it evaluates to, in the generic collection class: a node
         // builds its value at an abstract element type (`PrimColl::generic`).
         (SigmaType::SColl(inner), SigmaValue::ConcreteCollection { items, .. }) => {
-            check_stored_rtype(inner)?;
+            // Its class is the runtime class of the item type, so this fails
+            // for an empty collection too.
+            check_rtype(inner)?;
+            check_item_pair_depth(inner)?;
             // Scala allocates a typed array for `.value`; a Tuple node returns
             // Coll[Any], which cannot be stored in a Tuple2 array.
             // An item type of other than two items is an object array there
@@ -453,7 +506,7 @@ pub fn sigma_to_value(tpe: &SigmaType, val: &SigmaValue) -> Result<Value, EvalEr
                 .zip(vals.iter())
                 .map(|(t, v)| sigma_to_value(t, v))
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok(Value::CollGeneric(items.into(), Box::new(SigmaType::SAny)))
+            Ok(Value::CollGeneric(items.into(), SigmaType::SAny.into()))
         }
         (SigmaType::SGroupElement, SigmaValue::GroupGenerator) => Ok(Value::GroupElement(
             crate::evaluator::opcodes::sigma::canonicalize_group_element(
@@ -549,7 +602,7 @@ pub fn sigma_to_value(tpe: &SigmaType, val: &SigmaValue) -> Result<Value, EvalEr
                             Ok(Value::CollBool(v.into()))
                         }
                         SigmaType::SSigmaProp => {
-                            let v: Vec<SigmaBoolean> = items
+                            let v: Vec<Arc<SigmaBoolean>> = items
                                 .into_iter()
                                 .filter_map(|v| {
                                     if let Value::SigmaProp(sb) = v {
@@ -559,7 +612,7 @@ pub fn sigma_to_value(tpe: &SigmaType, val: &SigmaValue) -> Result<Value, EvalEr
                                     }
                                 })
                                 .collect();
-                            Ok(Value::CollSigmaProp(v))
+                            Ok(Value::CollSigmaProp(v.into()))
                         }
                         // SColl(non-primitive) → boxed-element coll
                         // carrier (Coll[Tuple], Coll[Header], etc.).
@@ -576,23 +629,23 @@ pub fn sigma_to_value(tpe: &SigmaType, val: &SigmaValue) -> Result<Value, EvalEr
                             if !tuple_items {
                                 return Ok(Value::CollGeneric(
                                     items.into(),
-                                    Box::new(elem_type.clone()),
+                                    elem_type.clone().into(),
                                 ));
                             }
                             // Each item is itself read as a `Coll[Any]`.
-                            let any = || Box::new(SigmaType::SAny);
+                            let any = || TypeRef::new(SigmaType::SAny);
                             let items: Vec<Value> = items
                                 .into_iter()
                                 .map(|item| match item {
                                     Value::Tuple(parts) => {
-                                        Value::CollGeneric(parts.to_vec().into(), any())
+                                        Value::CollGeneric(CollItems::shared(parts), any())
                                     }
                                     other => other,
                                 })
                                 .collect();
                             Ok(Value::CollGeneric(
                                 items.into(),
-                                Box::new(SigmaType::SColl(any())),
+                                SigmaType::SColl(any()).into(),
                             ))
                         }
                     }
@@ -619,15 +672,26 @@ pub fn sigma_to_value(tpe: &SigmaType, val: &SigmaValue) -> Result<Value, EvalEr
                     ),
                 });
             }
-            let items: Result<Vec<Value>, EvalError> = elem_types
-                .iter()
-                .zip(vals.iter())
-                .map(|(t, v)| sigma_to_value(t, v))
-                .collect();
-            Ok(Value::Tuple(items?))
+            // A tuple of other than two items is a collection at run time:
+            // leave items without data out here too. A pair is always held in
+            // full.
+            if elem_types.len() != 2 {
+                if let Some(stored) = vals.stored_at(elem_types) {
+                    let mut items = Vec::with_capacity(vals.with_data().len());
+                    for (t, v) in stored {
+                        items.push(sigma_to_value(t, v)?);
+                    }
+                    return Ok(Value::Tuple(Items::compact(elem_types, items)));
+                }
+            }
+            let mut items = Vec::with_capacity(vals.len());
+            for (t, v) in elem_types.iter().zip(vals.iter()) {
+                items.push(sigma_to_value(t, v)?);
+            }
+            Ok(Value::Tuple(items.into()))
         }
         (SigmaType::SOption(inner), SigmaValue::Opt(opt_val)) => match opt_val {
-            Some(v) => Ok(Value::Opt(Some(Box::new(sigma_to_value(inner, v)?)))),
+            Some(v) => Ok(Value::Opt(Some((sigma_to_value(inner, v)?).into()))),
             None => Ok(Value::Opt(None)),
         },
         // SBox constant — parse full ErgoBox (candidate + txId + index) with real identity
@@ -724,7 +788,7 @@ pub fn sigma_to_value(tpe: &SigmaType, val: &SigmaValue) -> Result<Value, EvalEr
                 .iter()
                 .map(|t| (*t.token_id.as_bytes(), t.amount))
                 .collect();
-            Ok(Value::InlineBox(Box::new(EvalBox {
+            Ok(Value::from(EvalBox {
                 lazy_vals: std::sync::Arc::new(
                     crate::evaluator::types::EvalBoxLazyVals::from_candidate(&ergo_box.candidate),
                 ),
@@ -745,10 +809,12 @@ pub fn sigma_to_value(tpe: &SigmaType, val: &SigmaValue) -> Result<Value, EvalEr
                 // encoding survives, including a non-canonical identity
                 // GroupElement (`00 aa..aa`).
                 raw_bytes: bytes.clone(),
-            })))
+            }))
         }
-        (SigmaType::SAvlTree, SigmaValue::AvlTree(data)) => Ok(Value::AvlTree(data.clone())),
-        (SigmaType::SString, SigmaValue::Str(s)) => Ok(Value::Str(s.clone())),
+        (SigmaType::SAvlTree, SigmaValue::AvlTree(data)) => {
+            Ok(Value::AvlTree(Rc::new(data.clone())))
+        }
+        (SigmaType::SString, SigmaValue::Str(s)) => Ok(Value::Str(s.as_str().into())),
         // SHeader value -> Value::Header. The id carried by the parsed
         // `SigmaValue::Header` is Blake2b256 over the RETAINED input slice
         // (Scala `ErgoHeader.serializedId`), so carry it through rather than
@@ -759,39 +825,10 @@ pub fn sigma_to_value(tpe: &SigmaType, val: &SigmaValue) -> Result<Value, EvalEr
         // deserializeTo), which carry the ErgoTree version; this converter
         // does not.
         (SigmaType::SHeader, SigmaValue::Header(h, id, received)) => {
-            let mut header = crate::evaluator::types::EvalHeader::from_header(h, *id);
+            let mut header = crate::evaluator::types::EvalHeader::from_header(h, **id);
             header.received_bytes = received.clone();
-            Ok(Value::Header(Box::new(header)))
+            Ok(Value::Header(Rc::new(header)))
         }
         _ => Err(EvalError::UnsupportedConstant(tpe.clone())),
-    }
-}
-
-/// `Evaluation.stypeToRType` supports only unary, monomorphic functions.
-/// This also runs for empty ConcreteCollections, before allocating their array.
-/// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/core/shared/src/main/scala/sigma/Evaluation.scala#L18-L56>
-fn check_stored_rtype(tpe: &SigmaType) -> Result<(), EvalError> {
-    match tpe {
-        SigmaType::SFunc {
-            t_dom,
-            t_range,
-            tpe_params,
-        } => {
-            if t_dom.len() != 1 || !tpe_params.is_empty() {
-                return Err(EvalError::RuntimeException(
-                    "unsupported stored function RType",
-                ));
-            }
-            check_stored_rtype(&t_dom[0])?;
-            check_stored_rtype(t_range)
-        }
-        SigmaType::SColl(inner) | SigmaType::SOption(inner) => check_stored_rtype(inner),
-        SigmaType::STuple(items) => {
-            for item in items {
-                check_stored_rtype(item)?;
-            }
-            Ok(())
-        }
-        _ => Ok(()),
     }
 }

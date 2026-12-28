@@ -316,8 +316,8 @@ pub fn add_eq_cost(
         // goal: no observable cost drift.
         Value::CollGeneric(elems, _) | Value::CollLegacyPair(elems, _, _) => {
             cost.add(JitCost::from_jit(EQ_TUPLE))?;
-            for elem in elems {
-                add_eq_cost(cost, elem, true)?;
+            for elem in (0..elems.len()).filter_map(|i| elems.peek(i)) {
+                add_eq_cost(cost, &elem, true)?;
             }
             Ok(())
         }
@@ -551,7 +551,7 @@ mod tests {
     #[test]
     fn eq_cost_tuple_of_ints() {
         let mut acc = CostAccumulator::recording_only();
-        let val = Value::Tuple(vec![Value::Int(1), Value::Long(2)]);
+        let val = Value::Tuple(vec![Value::Int(1), Value::Long(2)].into());
         add_eq_cost(&mut acc, &val, true).unwrap();
         // EQ_TUPLE(4) + EQ_PRIM(3) * 2 = 10
         assert_eq!(acc.total(), JitCost::from_jit(10));
@@ -560,7 +560,7 @@ mod tests {
     #[test]
     fn eq_cost_option_some() {
         let mut acc = CostAccumulator::recording_only();
-        let val = Value::Opt(Some(Box::new(Value::Bool(true))));
+        let val = Value::Opt(Some(Value::Bool(true).into()));
         add_eq_cost(&mut acc, &val, true).unwrap();
         // EQ_OPTION(4) + EQ_PRIM(3) = 7
         assert_eq!(acc.total(), JitCost::from_jit(7));
@@ -604,7 +604,7 @@ mod tests {
     #[test]
     fn eq_cost_tokens_single_token() {
         let mut acc = CostAccumulator::recording_only();
-        let val = Value::Tokens(vec![([0x42; 32], 100)]);
+        let val = Value::Tokens(vec![([0x42; 32], 100)].into());
         add_eq_cost(&mut acc, &val, true).unwrap();
         // MATCH_TYPE(1)                          collection case-2 dispatch
         // + EQ_Coll PerItem(10,2,1).compute(1)   = 10 + 1*2 = 12
@@ -621,7 +621,7 @@ mod tests {
     #[test]
     fn eq_cost_tokens_empty() {
         let mut acc = CostAccumulator::recording_only();
-        let val = Value::Tokens(vec![]);
+        let val = Value::Tokens(vec![].into());
         add_eq_cost(&mut acc, &val, true).unwrap();
         // MATCH_TYPE(1) + EQ_Coll PerItem(10,2,1).compute(0) = 10
         // total = 1 + 10 = 11
@@ -631,7 +631,7 @@ mod tests {
     #[test]
     fn eq_cost_tokens_length_mismatch_charges_only_match_type() {
         let mut acc = CostAccumulator::recording_only();
-        let val = Value::Tokens(vec![([0x42; 32], 100)]);
+        let val = Value::Tokens(vec![([0x42; 32], 100)].into());
         // colls_match_len=false → Scala case 2 charges the dispatch
         // MatchType then early-returns (`len != len`); no equalColls cost.
         add_eq_cost(&mut acc, &val, false).unwrap();

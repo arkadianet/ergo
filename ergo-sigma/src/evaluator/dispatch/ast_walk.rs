@@ -92,19 +92,12 @@ fn constants_read_deserialize_node(expr: &Expr) -> bool {
 }
 
 fn value_reads_deserialize_node(value: &SigmaValue) -> bool {
-    use ergo_ser::sigma_value::CollValue;
     match value {
         SigmaValue::OpaqueBoxBytes(bytes) | SigmaValue::CanonicalBoxBytes { bytes, .. } => {
             box_reads_deserialize_node(bytes)
         }
-        SigmaValue::Coll(CollValue::Values(items))
-        | SigmaValue::Tuple(items)
-        | SigmaValue::ConcreteCollection { items, .. } => {
-            items.iter().any(value_reads_deserialize_node)
-        }
-        SigmaValue::Opt(Some(inner)) => value_reads_deserialize_node(inner),
         SigmaValue::Unevaluated(expr) => reads_deserialize_node(expr),
-        _ => false,
+        other => other.children().iter().any(value_reads_deserialize_node),
     }
 }
 
@@ -259,7 +252,19 @@ pub(super) fn substitute_deserialize(
 ) -> Result<ergo_ser::opcode::ConstructorType, super::EvalError> {
     let mut types = ergo_ser::opcode::ConstructorTypes::default();
     let mut extension_bytes = std::collections::HashMap::new();
-    substitute_node(expr, ctx, cost, &mut types, &mut extension_bytes).map(|(_, tpe)| tpe)
+    substitute_node(expr, ctx, cost, &mut types, &mut extension_bytes).map(|node| node.now)
+}
+
+/// A visited node of the substitution walk.
+struct Substituted {
+    /// The node is another object than the parser built.
+    changed: bool,
+    /// The type the node had when it was parsed. A variable keeps the type its
+    /// definition had then, and a method call the signature specialized for
+    /// its operands then, whatever takes the place of an operand.
+    parsed: ergo_ser::opcode::ConstructorType,
+    /// The type the node has now.
+    now: ergo_ser::opcode::ConstructorType,
 }
 
 fn substitute_node(
@@ -268,11 +273,16 @@ fn substitute_node(
     cost: &mut ergo_primitives::cost::CostAccumulator,
     types: &mut ergo_ser::opcode::ConstructorTypes,
     extension_bytes: &mut std::collections::HashMap<u8, std::sync::OnceLock<Option<Vec<u8>>>>,
-) -> Result<(bool, ergo_ser::opcode::ConstructorType), super::EvalError> {
+) -> Result<Substituted, super::EvalError> {
     use super::EvalError;
     use ergo_ser::opcode::{check_rebuilt_constructor, ConstructorError};
     let Expr::Op(node) = expr else {
-        return Ok((false, types.node_type(expr, &[])));
+        let tpe = types.node_type(expr, &[]);
+        return Ok(Substituted {
+            changed: false,
+            parsed: tpe.clone(),
+            now: tpe,
+        });
     };
     if let Payload::FuncValue { args, .. } = &node.payload {
         types.bind_args(args);
@@ -327,11 +337,13 @@ fn substitute_node(
         }
     };
     let mut changed = false;
+    let mut parsed_types = Vec::with_capacity(children.len());
     let mut child_types = Vec::with_capacity(children.len());
     for child in children {
-        let (child_changed, tpe) = substitute_node(child, ctx, cost, types, extension_bytes)?;
-        changed |= child_changed;
-        child_types.push(tpe);
+        let child = substitute_node(child, ctx, cost, types, extension_bytes)?;
+        changed |= child.changed;
+        parsed_types.push(child.parsed);
+        child_types.push(child.now);
     }
     // Deliberately match the JVM quirk: only the rule's direct ClassCastException
     // is swallowed. Reflective ancestor construction is OUTSIDE that catch and
@@ -342,7 +354,40 @@ fn substitute_node(
         check_rebuilt_constructor(expr, &child_types)
             .map_err(|_| EvalError::RuntimeException("deserialize ancestor constructor failed"))?;
     }
-    let original_type = types.node_type(expr, &child_types);
+    // The binding store holds the types the definitions had when parsed, but
+    // for those a script in a box value may have bound.
+    let mut parsed_type = types.node_type(expr, &parsed_types);
+    let Expr::Op(node) = expr else { unreachable!() };
+    if matches!(node.payload, Payload::ValUse { .. }) {
+        if let Some(tpe) = crate::evaluator::static_types::read_type(node) {
+            parsed_type = Ok(Some(tpe));
+        }
+    }
+    // `ValUse.tpe` is a field of the node, which the reference keeps.
+    // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/values.scala#L982-L993
+    if crate::evaluator::static_types::retyped()
+        && matches!(
+            node.payload,
+            Payload::ValUse { .. } | Payload::MethodCall { .. }
+        )
+    {
+        if let Ok(Some(tpe)) = &parsed_type {
+            crate::evaluator::static_types::keep_read_type(node, tpe);
+        }
+    }
+    let rebuilt_type = if !changed || matches!(node.payload, Payload::MethodCall { .. }) {
+        // `MethodCall.tpe` is read from its method, which the parser
+        // specialized; rebuilding the node passes the same method on.
+        // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/values.scala#L1343-L1358
+        parsed_type.clone()
+    } else {
+        ergo_ser::opcode::ConstructorTypes::default().node_type(expr, &child_types)
+    };
+    let unchanged = |parsed, now| Substituted {
+        changed,
+        parsed,
+        now,
+    };
     let Expr::Op(node) = expr else { unreachable!() };
     let (source, tpe, default) = match &node.payload {
         Payload::DeserializeContext { id, tpe } => {
@@ -388,7 +433,7 @@ fn substitute_node(
             };
             (source, tpe, default.as_deref())
         }
-        _ => return Ok((changed, original_type)),
+        _ => return Ok(unchanged(parsed_type, rebuilt_type)),
     };
     if let Some(Some(bytes)) = source {
         let decoded = deserialize_measured(bytes, ctx, cost)?;
@@ -397,16 +442,29 @@ fn substitute_node(
             // A deferred Filter type cast is swallowed with the charge retained.
             // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/interpreter/shared/src/main/scala/sigmastate/interpreter/Interpreter.scala#L97-L126
             match actual {
-                Err(ConstructorError::ClassCast) => return Ok((changed, original_type)),
+                Err(ConstructorError::ClassCast) => {
+                    return Ok(unchanged(parsed_type, rebuilt_type))
+                }
                 Ok(actual) if actual.as_ref() == Some(tpe) => {
-                    crate::evaluator::static_types::forget_read_types(expr);
+                    crate::evaluator::static_types::forget_nodes(expr);
                     *expr = script;
                     // Scala typed the payload on its own reader.
                     crate::evaluator::static_types::mark_fresh_root(expr);
                     crate::evaluator::static_types::note_read_types(expr, &read_types);
-                    return Ok((true, Ok(actual)));
+                    return Ok(Substituted {
+                        changed: true,
+                        parsed: parsed_type,
+                        now: Ok(actual),
+                    });
                 }
-                _ => {
+                // The script's type is read to compare it, and that throws no
+                // `ValidationException`.
+                Err(_) => {
+                    return Err(EvalError::RuntimeException(
+                        "deserialized script type read failed",
+                    ))
+                }
+                Ok(_) => {
                     if matches!(node.payload, Payload::DeserializeRegister { .. }) {
                         return Err(EvalError::RuntimeException(
                             "DeserializeRegister script type mismatch",
@@ -419,7 +477,7 @@ fn substitute_node(
                 }
             }
         }
-        return Ok((changed, original_type));
+        return Ok(unchanged(parsed_type, rebuilt_type));
     }
     // A failed unchecked source cast leaves the macro unresolved, including its
     // default. Only an absent register selects the already rewritten default.
@@ -434,11 +492,19 @@ fn substitute_node(
             if fresh {
                 crate::evaluator::static_types::mark_fresh_root(expr);
             }
+            let now = child_types.pop().unwrap_or(Ok(None));
             crate::evaluator::static_types::put_read_type(expr, root_read);
-            return Ok((true, child_types.pop().unwrap_or(Ok(None))));
+            if now != parsed_type {
+                crate::evaluator::static_types::note_retyped();
+            }
+            return Ok(Substituted {
+                changed: true,
+                parsed: parsed_type,
+                now,
+            });
         }
     }
-    Ok((changed, original_type))
+    Ok(unchanged(parsed_type, rebuilt_type))
 }
 
 /// Borrow ordinary byte constants, caching only lazy stored-node materialization.
@@ -502,7 +568,11 @@ fn deserialize_measured(
     // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/serialization/ErgoTreeSerializer.scala#L151-L196
     reader.set_activated_script_version(Some(ctx.activated_script_version));
     reader.set_strict_method_resolution();
-    reader.set_embeddable_activated_version(Some(ctx.activated_script_version));
+    // The payload is read under the executing tree's version, which selects the
+    // type table: a tree before version 3 knows neither `SUnsignedBigInt` nor
+    // `SFunc`, whatever version is activated.
+    // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/core/shared/src/main/scala/sigma/serialization/TypeSerializer.scala#L215-L275
+    reader.set_ergo_tree_version(Some(ctx.ergo_tree_version));
     // `SigmaSerializer.startReader` gives the payload a fresh reader: an empty
     // `valDefTypeStore` (an unbound ValUse throws NoSuchElementException) and
     // an empty `ConstantStore` (any ConstantPlaceholder index is out of
@@ -573,7 +643,7 @@ mod tests {
         );
         assert_eq!(
             substitution_type_of(&script),
-            Some(SigmaType::SColl(Box::new(SigmaType::SInt)))
+            Some(SigmaType::coll(SigmaType::SInt))
         );
     }
 
@@ -611,7 +681,7 @@ mod tests {
 
     #[test]
     fn stored_source_assertion_is_not_swallowed_as_a_byte_array_cast() {
-        let tpe = SigmaType::SColl(Box::new(SigmaType::SByte));
+        let tpe = SigmaType::coll(SigmaType::SByte);
         let value = SigmaValue::ConcreteCollection {
             elem_type: Box::new(SigmaType::SByte),
             items: vec![SigmaValue::Unevaluated(Box::new(op(0xA3, Payload::Zero)))],

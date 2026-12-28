@@ -1,6 +1,6 @@
-//! The evaluation core: `eval_expr` (the depth-tracked router that applies
-//! whole-tree pre-checks and constant inlining at depth 0, then dispatches on
-//! node shape) and `eval_op` (the single opcode dispatch table). They are
+//! The evaluation core: `eval_expr` (the depth-tracked router that
+//! dispatches on node shape, after `eval_root` has applied whole-tree
+//! pre-checks and constant inlining) and `eval_op` (the single opcode dispatch table). They are
 //! tightly coupled — sharing depth/cost/trace/env — and stay in one file; the
 //! `eval_op` `match (opcode, payload)` is kept intact as the one exhaustive
 //! opcode table for the whole evaluator.
@@ -19,29 +19,79 @@ use crate::evaluator::helpers::*;
 use crate::evaluator::opcodes;
 use crate::evaluator::types::*;
 
+/// Evaluate an expression. Every nesting level of a script passes through
+/// here, so this keeps little on the stack; what only the first call needs is
+/// in [`eval_root`].
 pub(in crate::evaluator) fn eval_expr(
     expr: &Expr,
     ctx: &ReductionContext<'_>,
     constants: &[(SigmaType, SigmaValue)],
     env: &mut Env,
-    depth: &mut usize,
+    depth: &mut EvalDepth,
     cost: &mut CostAccumulator,
     trace: &mut Option<Vec<TraceEntry>>,
 ) -> Result<Value, EvalError> {
-    eval_expr_inner(
-        expr,
-        EvalCtx {
+    if depth.is_root() {
+        let cx = EvalCtx {
             ctx,
             constants,
             env,
             depth,
             cost,
             trace,
-        },
-        false,
-        None,
-        &Default::default(),
-    )
+        };
+        return eval_root(expr, cx, false, None, &Default::default());
+    }
+    eval_below_root(expr, ctx, constants, env, depth, cost, trace)
+}
+
+#[inline(always)]
+fn eval_below_root(
+    expr: &Expr,
+    ctx: &ReductionContext<'_>,
+    constants: &[(SigmaType, SigmaValue)],
+    env: &mut Env,
+    depth: &mut EvalDepth,
+    cost: &mut CostAccumulator,
+    trace: &mut Option<Vec<TraceEntry>>,
+) -> Result<Value, EvalError> {
+    if depth.keeps_list() {
+        super::listed::eval_listed(expr, ctx, constants, env, depth, cost, trace)
+    } else {
+        eval_node(expr, ctx, constants, env, depth, cost, trace)
+    }
+}
+
+/// Evaluate one expression node, one level deeper than its parent.
+pub(super) fn eval_node(
+    expr: &Expr,
+    ctx: &ReductionContext<'_>,
+    constants: &[(SigmaType, SigmaValue)],
+    env: &mut Env,
+    depth: &mut EvalDepth,
+    cost: &mut CostAccumulator,
+    trace: &mut Option<Vec<TraceEntry>>,
+) -> Result<Value, EvalError> {
+    depth.enter()?;
+    let result = match expr {
+        Expr::Const { tpe, val } => {
+            cost.add(crate::cost_table::INLINE_CONSTANT)?;
+            crate::evaluator::lowered::stored(val, || sigma_to_value_versioned(tpe, val, ctx))
+        }
+        Expr::Op(node) => eval_op(node, ctx, constants, env, depth, cost, trace),
+        // A soft-fork-wrapped tree body cannot be evaluated — Scala throws on an
+        // `UnparsedErgoTree` (unless its error is an active soft-fork), so the
+        // box is UNSPENDABLE rather than trivially `true`.
+        Expr::Unparsed(_) => Err(EvalError::UnparsedErgoTree),
+    };
+    depth.leave();
+    // One node evaluated. Checked after it, so its result counts as held.
+    crate::policy::spend(5)?;
+    #[cfg(feature = "value-trace")]
+    if let Ok(v) = &result {
+        crate::value_trace::record(expr, v);
+    }
+    result
 }
 
 /// Interpreter reduction also normalizes the substituted root script type.
@@ -56,13 +106,13 @@ pub(super) fn eval_script_expr(
     ctx: &ReductionContext<'_>,
     constants: &[(SigmaType, SigmaValue)],
     env: &mut Env,
-    depth: &mut usize,
+    depth: &mut EvalDepth,
     cost: &mut CostAccumulator,
     trace: &mut Option<Vec<TraceEntry>>,
     has_deserialize: Option<bool>,
     read_types: &ergo_ser::ergo_tree::ReadTypes,
 ) -> Result<Value, EvalError> {
-    eval_expr_inner(
+    eval_root(
         expr,
         EvalCtx {
             ctx,
@@ -78,7 +128,9 @@ pub(super) fn eval_script_expr(
     )
 }
 
-fn eval_expr_inner(
+/// Evaluate a whole script or, in tests, a whole expression.
+#[inline(never)]
+fn eval_root(
     expr: &Expr,
     cx: EvalCtx<'_>,
     script_root: bool,
@@ -106,7 +158,7 @@ fn eval_expr_inner(
     // DeserializeContext_over_absent_wrong_typed_var dead-branch
     // entries, +4 per segregated constant).
     //
-    // Root-gated at depth 0 at every evaluator entry. Substitution uses empty
+    // Done at every evaluator entry and nowhere below it. Substitution uses empty
     // constants and preserves evaluation depth; inserted deserialize nodes are
     // not revisited by the bottom-up pass. The fork follows the tree's flag
     // where the caller knows it: a tree whose flag is clear evaluates a
@@ -114,35 +166,33 @@ fn eval_expr_inner(
     // `DeserializeContext.eval` ("Should be overriden").
     // The static node types used by the reference's runtime type checks live
     // for this evaluation (see `static_types`).
-    let _types_scope = (*depth == 0).then(crate::evaluator::static_types::Scope::enter);
-    if _types_scope.is_some() {
-        crate::evaluator::static_types::note_read_types(expr, read_types);
+    let _types_scope = crate::evaluator::static_types::Scope::enter();
+    crate::evaluator::static_types::note_read_types(expr, read_types);
+    // Whole-tree checks Scala performs at context/deserialize time, BEFORE
+    // any bytecode runs — so they fire even when the live path never reaches
+    // the offending value (off-curve GE constant on a dead branch; a
+    // high-bit ContextExtension key with the script never reading it). Run
+    // once at the shared depth-0 entry (real reduce path, test-only
+    // `eval_to_value`, and the conformance hook all funnel here at depth 0).
+    // The verifier ALSO runs these before its trivial-reduction fast path
+    // (which bypasses this function); re-running here is cheap and keeps the
+    // non-verifier entries covered.
+    pre_reduction_checks(ctx, constants, expr)?;
+    // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/interpreter/shared/src/main/scala/org/ergoplatform/ErgoLikeContext.scala#L158-L162
+    // ErgoLikeContext.toSigmaContext materializes every extension entry;
+    // Interpreter's SigmaPropConstant fast path bypasses this evaluator.
+    for (tpe, value) in ctx.extension.values() {
+        opcodes::box_context::check_extension_var(tpe, value, ctx)?;
     }
-    if *depth == 0 {
-        // Whole-tree checks Scala performs at context/deserialize time, BEFORE
-        // any bytecode runs — so they fire even when the live path never reaches
-        // the offending value (off-curve GE constant on a dead branch; a
-        // high-bit ContextExtension key with the script never reading it). Run
-        // once at the shared depth-0 entry (real reduce path, test-only
-        // `eval_to_value`, and the conformance hook all funnel here at depth 0).
-        // The verifier ALSO runs these before its trivial-reduction fast path
-        // (which bypasses this function); re-running here is cheap and keeps the
-        // non-verifier entries covered.
-        pre_reduction_checks(ctx, constants, expr)?;
-        // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/interpreter/shared/src/main/scala/org/ergoplatform/ErgoLikeContext.scala#L158-L162
-        // ErgoLikeContext.toSigmaContext materializes every extension entry;
-        // Interpreter's SigmaPropConstant fast path bypasses this evaluator.
-        for (tpe, value) in ctx.extension.values() {
-            sigma_to_value_versioned(tpe, value, ctx)?;
-        }
-    }
-    let substituted = if *depth == 0
-        && has_deserialize.unwrap_or_else(|| expr_has_deserialize(expr))
-    {
+    let substituted = if has_deserialize.unwrap_or_else(|| expr_has_deserialize(expr)) {
         let mut inlined = inline_placeholders(expr, constants);
         crate::evaluator::static_types::copy_read_types(expr, &inlined);
+        crate::evaluator::static_types::keep_variable_types(expr, constants, &inlined);
         let root_type = substitute_deserialize(&mut inlined, ctx, cost)?
             .map_err(|_| EvalError::RuntimeException("substituted root type read failed"))?;
+        // A script in place of the whole tree is typed as any tree is: nothing
+        // is bound before it.
+        crate::evaluator::static_types::take_fresh_root(&inlined);
         // Interpreter.toValidScriptTypeJITC wraps a substituted Boolean root.
         // Use the actual node so BoolToSigmaProp's normal 15-JIT charge applies.
         // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/interpreter/shared/src/main/scala/sigmastate/interpreter/Interpreter.scala#L598-L602
@@ -173,34 +223,9 @@ fn eval_expr_inner(
         Some(expr) => (expr, &[][..]),
         None => (expr, constants),
     };
-    if _types_scope.is_some() {
-        crate::evaluator::static_types::annotate(expr, constants);
-    }
-    *depth += 1;
-    if *depth > MAX_EVAL_DEPTH {
-        return Err(EvalError::DepthLimitExceeded(*depth));
-    }
-    let result = match expr {
-        Expr::Const { tpe, val } => {
-            cost.add(crate::cost_table::INLINE_CONSTANT)?;
-            sigma_to_value_versioned(tpe, val, ctx)
-        }
-        Expr::Op(node) => eval_op(node, ctx, constants, env, depth, cost, trace),
-        // A soft-fork-wrapped tree body cannot be evaluated — Scala throws on an
-        // `UnparsedErgoTree` (unless its error is an active soft-fork), so the
-        // box is UNSPENDABLE rather than trivially `true`.
-        Expr::Unparsed(_) => Err(EvalError::UnparsedErgoTree),
-    };
-    *depth -= 1;
-    let result = match result {
-        Ok(v) => crate::evaluator::memory_budget::charge(&v).map(|()| v),
-        Err(e) => Err(e),
-    };
-    #[cfg(feature = "value-trace")]
-    if let Ok(v) = &result {
-        crate::value_trace::record(expr, v);
-    }
-    result
+    crate::evaluator::static_types::annotate(expr, constants);
+    crate::evaluator::static_types::check_type_size_policy()?;
+    eval_below_root(expr, ctx, constants, env, depth, cost, trace)
 }
 
 #[inline(never)]
@@ -209,7 +234,7 @@ fn eval_op(
     ctx: &ReductionContext<'_>,
     constants: &[(SigmaType, SigmaValue)],
     env: &mut Env,
-    depth: &mut usize,
+    depth: &mut EvalDepth,
     cost: &mut CostAccumulator,
     trace: &mut Option<Vec<TraceEntry>>,
 ) -> Result<Value, EvalError> {
@@ -420,24 +445,7 @@ fn eval_op(
                 args,
                 type_args,
             },
-        ) => {
-            let v = opcodes::method_call::eval_method_call(
-                node, *type_id, *method_id, obj, args, type_args, &mut cx,
-            )?;
-            // map_eval / flatMap_eval convert `mc.tpe`'s element type to an
-            // RType (methods.scala:863, 1005).
-            if matches!((*type_id, *method_id), (12, 3) | (12, 15)) {
-                check_coll_result_rtype(crate::evaluator::static_types::op_type(node))?;
-            }
-            // `map` builds its result at that element type, as MapCollection.
-            if (*type_id, *method_id) == (12, 3) {
-                if let Some(SigmaType::SColl(elem)) = crate::evaluator::static_types::op_type(node)
-                {
-                    opcodes::method_call::check_map_result_class(&elem, &v, cx.ctx)?;
-                }
-            }
-            Ok(v)
-        }
+        ) => eval_checked_method_call(node, (*type_id, *method_id), obj, args, type_args, &mut cx),
 
         // PropertyCall — no-arg method invocation. Shared dispatch table
         // with MethodCall lives in opcodes::property_call::eval_no_arg_method.
@@ -557,152 +565,8 @@ fn eval_op(
         // A literal builds its value at an abstract element type, so a
         // primitive collection it makes is not the reference's specialised
         // one (`PrimColl::generic`).
-        (_, Payload::ConcreteCollection { elem_type, items }) if node.opcode == 0x83 => {
-            add_cost(cost, 0x83)?;
-            // The node resolves its item type's runtime type before it builds
-            // anything, an empty collection included.
-            crate::evaluator::helpers::check_rtype(elem_type)?;
-            (|| match elem_type {
-                SigmaType::SBoolean => {
-                    let mut bools = Vec::with_capacity(items.len());
-                    for item in items {
-                        match eval_collection_item(item, ctx, constants, env, depth, cost, trace)? {
-                            Value::Bool(b) => bools.push(b),
-                            other => {
-                                return Err(EvalError::TypeError {
-                                    expected: "Bool",
-                                    got: format!("{other:?}"),
-                                })
-                            }
-                        }
-                    }
-                    Ok(Value::CollBool(bools.into()))
-                }
-                SigmaType::SSigmaProp => {
-                    let mut props = Vec::with_capacity(items.len());
-                    for item in items {
-                        match eval_collection_item(item, ctx, constants, env, depth, cost, trace)? {
-                            Value::SigmaProp(sp) => props.push(sp),
-                            other => {
-                                return Err(EvalError::TypeError {
-                                    expected: "SigmaProp",
-                                    got: format!("{other:?}"),
-                                })
-                            }
-                        }
-                    }
-                    Ok(Value::CollSigmaProp(props))
-                }
-                SigmaType::SByte => {
-                    let mut bytes = Vec::with_capacity(items.len());
-                    for item in items {
-                        match eval_collection_item(item, ctx, constants, env, depth, cost, trace)? {
-                            Value::Byte(v) => bytes.push(v as u8),
-                            other => {
-                                return Err(EvalError::TypeError {
-                                    expected: "Byte in ConcreteCollection",
-                                    got: format!("{other:?}"),
-                                })
-                            }
-                        }
-                    }
-                    Ok(Value::CollBytes(bytes.into()))
-                }
-                SigmaType::SShort => {
-                    let mut shorts = Vec::with_capacity(items.len());
-                    for item in items {
-                        match eval_collection_item(item, ctx, constants, env, depth, cost, trace)? {
-                            Value::Short(v) => shorts.push(v),
-                            other => {
-                                return Err(EvalError::TypeError {
-                                    expected: "Short in ConcreteCollection",
-                                    got: format!("{other:?}"),
-                                })
-                            }
-                        }
-                    }
-                    Ok(Value::CollShort(shorts.into()))
-                }
-                SigmaType::SInt => {
-                    let mut ints = Vec::with_capacity(items.len());
-                    for item in items {
-                        match eval_collection_item(item, ctx, constants, env, depth, cost, trace)? {
-                            Value::Int(v) => ints.push(v),
-                            other => {
-                                return Err(EvalError::TypeError {
-                                    expected: "Int",
-                                    got: format!("{other:?}"),
-                                })
-                            }
-                        }
-                    }
-                    Ok(Value::CollInt(ints.into()))
-                }
-                SigmaType::SLong => {
-                    let mut longs = Vec::with_capacity(items.len());
-                    for item in items {
-                        match eval_collection_item(item, ctx, constants, env, depth, cost, trace)? {
-                            Value::Long(v) => longs.push(v),
-                            other => {
-                                return Err(EvalError::TypeError {
-                                    expected: "Long",
-                                    got: format!("{other:?}"),
-                                })
-                            }
-                        }
-                    }
-                    Ok(Value::CollLong(longs.into()))
-                }
-                SigmaType::SBox => {
-                    let mut boxes = Vec::with_capacity(items.len());
-                    for item in items {
-                        let v =
-                            eval_collection_item(item, ctx, constants, env, depth, cost, trace)?;
-                        boxes.push(v);
-                    }
-                    Ok(Value::CollBox(boxes))
-                }
-                SigmaType::SGroupElement => {
-                    // Boxed-element coll carrier (no typed Vec<GE>).
-                    let mut vals = Vec::with_capacity(items.len());
-                    for item in items {
-                        vals.push(
-                            eval_collection_item(item, ctx, constants, env, depth, cost, trace)
-                                .and_then(crate::evaluator::helpers::reject_sstring)?,
-                        );
-                    }
-                    Ok(Value::CollGeneric(
-                        vals.into(),
-                        Box::new(SigmaType::SGroupElement),
-                    ))
-                }
-                _ => {
-                    // Boxed-element coll fallback (Coll[Tuple],
-                    // Coll[Header], etc.). The `CollGeneric` carrier
-                    // distinguishes Coll[X] from real `Value::Tuple`
-                    // (STuple), so mutating methods like
-                    // `Coll.updated` can accept the former and reject
-                    // the latter. The IR-declared `elem_type` is
-                    // tagged onto the carrier so empty results and
-                    // serialize-back preserve the right `Coll[T]` T.
-                    let mut vals = Vec::with_capacity(items.len());
-                    for item in items {
-                        let value =
-                            eval_collection_item(item, ctx, constants, env, depth, cost, trace)
-                                .and_then(crate::evaluator::helpers::reject_sstring)?;
-                        opcodes::binding::check_runtime_tuple_type(elem_type, &value)?;
-                        vals.push(value);
-                    }
-                    let coll = Value::CollGeneric(vals.into(), Box::new(elem_type.clone()));
-                    // `Colls.fromArray` at a pair type splits the pairs into a
-                    // column per side (CollsOverArrays.scala:226-231).
-                    if matches!(elem_type, SigmaType::STuple(sides) if sides.len() == 2) {
-                        opcodes::method_call::check_rebuilt_pairs(elem_type, &coll, ctx)?;
-                    }
-                    Ok(coll)
-                }
-            })()
-            .map(Value::into_generic_array)
+        (0x83, Payload::ConcreteCollection { elem_type, items }) => {
+            eval_concrete_collection(elem_type, items, &mut cx)
         }
 
         // ProveDlog(group_element) — create sigma proposition from point.
@@ -805,16 +669,7 @@ fn eval_op(
 
         // MapCollection(collection, mapper) — output type inferred from mapper.
         (0xAD, Payload::Two(coll_expr, mapper_expr)) => {
-            let v = opcodes::collection::eval_map_collection(coll_expr, mapper_expr, &mut cx)?;
-            // MapCollection.eval converts `mapper.tpe.tRange` to an RType
-            // (transformers.scala:43).
-            if let Some(SigmaType::SFunc { t_range, .. }) =
-                crate::evaluator::static_types::node_type(mapper_expr)
-            {
-                check_rtype(&t_range)?;
-                opcodes::method_call::check_map_result_class(&t_range, &v, cx.ctx)?;
-            }
-            Ok(v)
+            eval_checked_map(coll_expr, mapper_expr, &mut cx)
         }
 
         // Exists(collection, predicate)
@@ -900,18 +755,246 @@ fn eval_op(
     }
 }
 
+/// 0x83 ConcreteCollection: evaluate the items in order into a collection of
+/// the declared item type.
+#[inline(never)]
+fn eval_concrete_collection(
+    elem_type: &SigmaType,
+    items: &[Expr],
+    cx: &mut EvalCtx<'_>,
+) -> Result<Value, EvalError> {
+    let EvalCtx {
+        ctx,
+        constants,
+        env,
+        depth,
+        cost,
+        trace,
+    } = cx;
+    add_cost(cost, 0x83)?;
+    // The node resolves its item type's runtime type before it builds
+    // anything, an empty collection included.
+    crate::evaluator::helpers::check_rtype(elem_type)?;
+    // It would fail once the items are evaluated.
+    crate::evaluator::helpers::check_item_pair_depth(elem_type)?;
+    (|| match elem_type {
+        SigmaType::SBoolean => {
+            let mut bools = Vec::with_capacity(items.len());
+            for item in items {
+                match eval_collection_item(
+                    elem_type, item, ctx, constants, env, depth, cost, trace,
+                )? {
+                    Value::Bool(b) => bools.push(b),
+                    other => {
+                        return Err(EvalError::TypeError {
+                            expected: "Bool",
+                            got: format!("{other:?}"),
+                        })
+                    }
+                }
+            }
+            Ok(Value::CollBool(bools.into()))
+        }
+        SigmaType::SSigmaProp => {
+            let mut props = Vec::with_capacity(items.len());
+            for item in items {
+                match eval_collection_item(
+                    elem_type, item, ctx, constants, env, depth, cost, trace,
+                )? {
+                    Value::SigmaProp(sp) => props.push(sp),
+                    other => {
+                        return Err(EvalError::TypeError {
+                            expected: "SigmaProp",
+                            got: format!("{other:?}"),
+                        })
+                    }
+                }
+            }
+            Ok(Value::CollSigmaProp(props.into()))
+        }
+        SigmaType::SByte => {
+            let mut bytes = Vec::with_capacity(items.len());
+            for item in items {
+                match eval_collection_item(
+                    elem_type, item, ctx, constants, env, depth, cost, trace,
+                )? {
+                    Value::Byte(v) => bytes.push(v as u8),
+                    other => {
+                        return Err(EvalError::TypeError {
+                            expected: "Byte in ConcreteCollection",
+                            got: format!("{other:?}"),
+                        })
+                    }
+                }
+            }
+            Ok(Value::CollBytes(bytes.into()))
+        }
+        SigmaType::SShort => {
+            let mut shorts = Vec::with_capacity(items.len());
+            for item in items {
+                match eval_collection_item(
+                    elem_type, item, ctx, constants, env, depth, cost, trace,
+                )? {
+                    Value::Short(v) => shorts.push(v),
+                    other => {
+                        return Err(EvalError::TypeError {
+                            expected: "Short in ConcreteCollection",
+                            got: format!("{other:?}"),
+                        })
+                    }
+                }
+            }
+            Ok(Value::CollShort(shorts.into()))
+        }
+        SigmaType::SInt => {
+            let mut ints = Vec::with_capacity(items.len());
+            for item in items {
+                match eval_collection_item(
+                    elem_type, item, ctx, constants, env, depth, cost, trace,
+                )? {
+                    Value::Int(v) => ints.push(v),
+                    other => {
+                        return Err(EvalError::TypeError {
+                            expected: "Int",
+                            got: format!("{other:?}"),
+                        })
+                    }
+                }
+            }
+            Ok(Value::CollInt(ints.into()))
+        }
+        SigmaType::SLong => {
+            let mut longs = Vec::with_capacity(items.len());
+            for item in items {
+                match eval_collection_item(
+                    elem_type, item, ctx, constants, env, depth, cost, trace,
+                )? {
+                    Value::Long(v) => longs.push(v),
+                    other => {
+                        return Err(EvalError::TypeError {
+                            expected: "Long",
+                            got: format!("{other:?}"),
+                        })
+                    }
+                }
+            }
+            Ok(Value::CollLong(longs.into()))
+        }
+        SigmaType::SBox => {
+            let mut boxes = Vec::with_capacity(items.len());
+            for item in items {
+                let v =
+                    eval_collection_item(elem_type, item, ctx, constants, env, depth, cost, trace)?;
+                boxes.push(v);
+            }
+            Ok(Value::CollBox(boxes.into()))
+        }
+        SigmaType::SGroupElement => {
+            // Boxed-element coll carrier (no typed Vec<GE>).
+            let mut vals = Vec::with_capacity(items.len());
+            for item in items {
+                vals.push(
+                    eval_collection_item(elem_type, item, ctx, constants, env, depth, cost, trace)
+                        .and_then(crate::evaluator::helpers::reject_sstring)?,
+                );
+            }
+            Ok(Value::CollGeneric(
+                vals.into(),
+                SigmaType::SGroupElement.into(),
+            ))
+        }
+        _ => {
+            // Boxed-element coll fallback (Coll[Tuple],
+            // Coll[Header], etc.). The `CollGeneric` carrier
+            // distinguishes Coll[X] from real `Value::Tuple`
+            // (STuple), so mutating methods like
+            // `Coll.updated` can accept the former and reject
+            // the latter. The IR-declared `elem_type` is
+            // tagged onto the carrier so empty results and
+            // serialize-back preserve the right `Coll[T]` T.
+            let mut vals = Vec::with_capacity(items.len());
+            for item in items {
+                let value =
+                    eval_collection_item(elem_type, item, ctx, constants, env, depth, cost, trace)
+                        .and_then(crate::evaluator::helpers::reject_sstring)?;
+                opcodes::binding::check_runtime_tuple_type(elem_type, &value)?;
+                vals.push(value);
+            }
+            let coll = Value::CollGeneric(vals.into(), elem_type.clone().into());
+            // `Colls.fromArray` at a pair type splits the pairs into a
+            // column per side (CollsOverArrays.scala:226-231).
+            if matches!(elem_type, SigmaType::STuple(sides) if sides.len() == 2) {
+                opcodes::method_call::check_rebuilt_pairs(elem_type, &coll, ctx)?;
+            }
+            Ok(coll)
+        }
+    })()
+    .map(Value::into_generic_array)
+}
+
+/// 0xDC MethodCall, with the check of its result type.
+#[inline(never)]
+fn eval_checked_method_call(
+    node: &IrNode,
+    (type_id, method_id): (u8, u8),
+    obj: &Expr,
+    args: &[Expr],
+    type_args: &[SigmaType],
+    cx: &mut EvalCtx<'_>,
+) -> Result<Value, EvalError> {
+    let v =
+        opcodes::method_call::eval_method_call(node, type_id, method_id, obj, args, type_args, cx)?;
+    // map_eval / flatMap_eval convert `mc.tpe`'s element type to an
+    // RType (methods.scala:863, 1005).
+    if matches!((type_id, method_id), (12, 3) | (12, 15)) {
+        check_coll_result_rtype(crate::evaluator::static_types::op_type(node))?;
+    }
+    Ok(v)
+}
+
+/// 0xAD MapCollection, with the check of the mapper's declared result type.
+#[inline(never)]
+fn eval_checked_map(
+    coll_expr: &Expr,
+    mapper_expr: &Expr,
+    cx: &mut EvalCtx<'_>,
+) -> Result<Value, EvalError> {
+    let v = opcodes::collection::eval_map_collection(coll_expr, mapper_expr, cx)?;
+    // MapCollection.eval converts `mapper.tpe.tRange` to an RType
+    // (transformers.scala:43).
+    if let Some(SigmaType::SFunc { t_range, .. }) =
+        crate::evaluator::static_types::node_type(mapper_expr)
+    {
+        check_rtype(&t_range)?;
+    }
+    Ok(v)
+}
+
 /// A ConcreteCollection item, checked against its own static type:
 /// `Value.checkType(item, itemV)` (values.scala:894).
+#[allow(clippy::too_many_arguments)]
 fn eval_collection_item(
+    elem_type: &SigmaType,
     item: &Expr,
     ctx: &ReductionContext<'_>,
     constants: &[(SigmaType, SigmaValue)],
     env: &mut Env,
-    depth: &mut usize,
+    depth: &mut EvalDepth,
     cost: &mut CostAccumulator,
     trace: &mut Option<Vec<TraceEntry>>,
 ) -> Result<Value, EvalError> {
     let v = eval_expr(item, ctx, constants, env, depth, cost, trace)?;
-    crate::evaluator::static_types::check_node(item, &v, ctx.is_v3_ergo_tree())?;
+    let v3 = ctx.is_v3_ergo_tree();
+    crate::evaluator::static_types::check_node(item, &v, v3)?;
+    // The value goes into an array of the item type's class. An array for
+    // `Any`, or for a tuple that is no pair, takes any value.
+    let any_value = match elem_type {
+        SigmaType::SAny => true,
+        SigmaType::STuple(items) => items.len() != 2,
+        _ => false,
+    };
+    if !any_value && crate::evaluator::static_types::retyped() {
+        crate::evaluator::helpers::check_value_type(elem_type, &v, v3)?;
+    }
     Ok(v)
 }

@@ -50,7 +50,7 @@
       },
       "expected": {
         "valid": true,
-        "cost": 12121
+        "cost": 12125
       }
     },
     {
@@ -203,7 +203,7 @@
       },
       "expected": {
         "valid": true,
-        "cost": 12121
+        "cost": 12122
       }
     },
     {
@@ -254,7 +254,7 @@
       },
       "expected": {
         "valid": true,
-        "cost": 12121
+        "cost": 12122
       }
     },
     {

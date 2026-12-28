@@ -62,7 +62,7 @@ fn sheader_constant_retains_input_slice_id() {
     let mut r = ergo_primitives::reader::VlqReader::new(&garbage);
     let val = read_value(&mut r, &SigmaType::SHeader).expect("garbage-encoded header parses");
     let retained_id = match &val {
-        SigmaValue::Header(_, id, _) => *id,
+        SigmaValue::Header(_, id, _) => **id,
         other => panic!("expected SigmaValue::Header, got {other:?}"),
     };
     assert_eq!(
@@ -106,9 +106,9 @@ fn sheader_value_keeps_its_received_bytes() {
             panic!("expected a header with its received bytes, got {val:?}");
         };
         assert_eq!(&received[..], bytes);
-        assert_eq!(*id, *blake2b256(bytes).as_bytes());
+        assert_eq!(*id, (*blake2b256(bytes).as_bytes()).into());
         match sigma_to_value(&SigmaType::SHeader, &val).unwrap() {
-            Value::Header(eh) => *eh,
+            Value::Header(eh) => std::rc::Rc::unwrap_or_clone(eh),
             other => panic!("expected Value::Header, got {other:?}"),
         }
     };
@@ -128,7 +128,7 @@ fn sheader_value_keeps_its_received_bytes() {
     // Global.serialize writes the fields (canonical), never the slice, and the
     // serializer's carrier hands the slice back unchanged.
     let (tpe, sv) =
-        value_to_typed_sigma(&Value::Header(Box::new(from_garbage.clone())), None).unwrap();
+        value_to_typed_sigma(&Value::Header(std::rc::Rc::new(from_garbage.clone())), None).unwrap();
     let mut w = VlqWriter::new();
     write_value(&mut w, &tpe, &sv).unwrap();
     assert_eq!(w.result(), canonical);
@@ -141,7 +141,7 @@ fn sheader_value_keeps_its_received_bytes() {
     let mut coll = vec![2u8];
     coll.extend_from_slice(&garbage);
     coll.extend_from_slice(&canonical);
-    let tpe = SigmaType::SColl(Box::new(SigmaType::SHeader));
+    let tpe = SigmaType::coll(SigmaType::SHeader);
     let mut r = VlqReader::new(&coll);
     let val = read_value(&mut r, &tpe).unwrap();
     assert!(r.is_empty());
@@ -189,7 +189,7 @@ fn serialize_put_cost_header_v2_is_244() {
     assert_eq!(
         crate::evaluator::opcodes::method_call::serialize_put_cost(
             &T::SHeader,
-            &Sv::Header(Box::new(h), [0u8; 32], None)
+            &Sv::Header(Box::new(h), ([0u8; 32]).into(), None)
         )
         .unwrap(),
         244,
@@ -215,7 +215,7 @@ fn serialize_put_cost_header_v1_is_283() {
     assert_eq!(
         crate::evaluator::opcodes::method_call::serialize_put_cost(
             &T::SHeader,
-            &Sv::Header(Box::new(h), [0u8; 32], None)
+            &Sv::Header(Box::new(h), ([0u8; 32]).into(), None)
         )
         .unwrap(),
         283,
@@ -245,7 +245,7 @@ fn serialize_avltree_and_header_eval_total_and_bytes() {
     let eval_cost = |expr: &Expr| -> (Value, u64) {
         let mut cost = CostAccumulator::recording_only();
         let mut env = Env::new();
-        let mut depth = 0usize;
+        let mut depth = EvalDepth::default();
         let mut trace = None;
         let v = eval_expr(expr, &cx, &[], &mut env, &mut depth, &mut cost, &mut trace).unwrap();
         (v, cost.total().value())
@@ -266,7 +266,7 @@ fn serialize_avltree_and_header_eval_total_and_bytes() {
     let h = test_eval_header_v2().to_header();
     let (v, total) = eval_cost(&serialize_call(
         SigmaType::SHeader,
-        SigmaValue::Header(Box::new(h), [0u8; 32], None),
+        SigmaValue::Header(Box::new(h), ([0u8; 32]).into(), None),
     ));
     assert_eq!(total, 268, "serialize(Header) total");
     assert!(
@@ -357,9 +357,10 @@ fn serialize_coll_header_native_carrier() {
     // value_to_typed_sigma -> SColl(SHeader) with SigmaValue::Header elements.
     use ergo_ser::sigma_type::SigmaType as T;
     use ergo_ser::sigma_value::{CollValue, SigmaValue as Sv};
-    let coll = Value::CollHeader(vec![test_eval_header_v2(), test_eval_header_v2()]);
+    let coll =
+        Value::CollHeader(vec![test_eval_header_v2().into(), test_eval_header_v2().into()].into());
     let (t, sv) = value_to_typed_sigma(&coll, None).unwrap();
-    assert_eq!(t, T::SColl(Box::new(T::SHeader)));
+    assert_eq!(t, T::coll(T::SHeader));
     assert!(matches!(&sv, Sv::Coll(CollValue::Values(v)) if v.len() == 2));
     // Cost = putUShort(len)=3 + 2 * Header(v2)=244 = 491.
     assert_eq!(
@@ -413,10 +414,9 @@ fn unpack_collection_accepts_native_coll_header() {
     // SubstConstants unpacks replacement values via unpack_collection before
     // value_to_typed_sigma; the native Coll[Header] carrier (CONTEXT.headers)
     // must unpack to Header elements rather than erroring.
-    let items = unpack_collection(Value::CollHeader(vec![
-        test_eval_header_v2(),
-        test_eval_header_v2(),
-    ]))
+    let items = unpack_collection(Value::CollHeader(
+        vec![test_eval_header_v2().into(), test_eval_header_v2().into()].into(),
+    ))
     .unwrap();
     assert_eq!(items.len(), 2);
     assert!(items.iter().all(|v| matches!(v, Value::Header(_))));
@@ -488,7 +488,7 @@ fn serialize_put_cost_box_with_int_register() {
 #[test]
 fn serialize_put_cost_box_with_const_tuple_registers() {
     // R4 = 4-tuple of Byte CONSTANT: type_enc(quad)=5 + data(4) = 9.
-    let tpe4 = SigmaType::STuple(vec![SigmaType::SByte; 4]);
+    let tpe4 = SigmaType::tuple(vec![SigmaType::SByte; 4]);
     let val4 = SigmaValue::Tuple((1u8..=4).map(|n| SigmaValue::Byte(n as i8)).collect());
     let b4 = build_box(
         1_000_000,
@@ -502,7 +502,7 @@ fn serialize_put_cost_box_with_const_tuple_registers() {
     assert_eq!(ser_box_cost(b4), 49 + 9);
 
     // R4 = 5-tuple of Byte CONSTANT: type_enc(tuple5)=7 + data(5) = 12.
-    let tpe5 = SigmaType::STuple(vec![SigmaType::SByte; 5]);
+    let tpe5 = SigmaType::tuple(vec![SigmaType::SByte; 5]);
     let val5 = SigmaValue::Tuple((1u8..=5).map(|n| SigmaValue::Byte(n as i8)).collect());
     let b5 = build_box(
         1_000_000,
@@ -527,7 +527,7 @@ fn serialize_put_cost_box_with_expr_tuple_register() {
     // a tuple CONSTANT and encodes as a constant instead.
     let regs = AdditionalRegisters {
         registers: vec![RegisterValue {
-            tpe: SigmaType::STuple(vec![SigmaType::SByte, SigmaType::SByte]),
+            tpe: SigmaType::tuple(vec![SigmaType::SByte, SigmaType::SByte]),
             value: SigmaValue::Coll(CollValue::Values(vec![
                 SigmaValue::Byte(102),
                 SigmaValue::Byte(99),
@@ -560,8 +560,8 @@ fn serialize_put_cost_nested_box_int_tuple() {
         &[0xAB; 32],
         7,
     );
-    let tpe = SigmaType::STuple(vec![SigmaType::SBox, SigmaType::SInt]);
-    let val = SigmaValue::Tuple(vec![SigmaValue::OpaqueBoxBytes(b), SigmaValue::Int(7)]);
+    let tpe = SigmaType::tuple(vec![SigmaType::SBox, SigmaType::SInt]);
+    let val = SigmaValue::Tuple(vec![SigmaValue::OpaqueBoxBytes(b), SigmaValue::Int(7)].into());
     assert_eq!(serialize_put_cost(&tpe, &val).unwrap(), 49 + 3);
 }
 
@@ -573,7 +573,7 @@ fn serialize_put_cost_box_with_nested_expr_tuple_register() {
     // 2*[type_enc(SByte)=1 + data=1] = 6. So register cost = 2 + 2*6 = 14.
     use ergo_ser::register::{AdditionalRegisters, RegisterValue};
     use ergo_ser::sigma_value::CollValue;
-    let inner_t = SigmaType::STuple(vec![SigmaType::SByte, SigmaType::SByte]);
+    let inner_t = SigmaType::tuple(vec![SigmaType::SByte, SigmaType::SByte]);
     let inner_v = || {
         SigmaValue::Coll(CollValue::Values(vec![
             SigmaValue::Byte(1),
@@ -582,7 +582,7 @@ fn serialize_put_cost_box_with_nested_expr_tuple_register() {
     };
     let regs = AdditionalRegisters {
         registers: vec![RegisterValue {
-            tpe: SigmaType::STuple(vec![inner_t.clone(), inner_t]),
+            tpe: SigmaType::tuple(vec![inner_t.clone(), inner_t]),
             value: SigmaValue::Coll(CollValue::Values(vec![inner_v(), inner_v()])),
         }],
     };
@@ -1038,19 +1038,19 @@ fn type_put_costs_charge_a_type_variable_name_as_a_chunk() {
         vec![1, 1, 7]
     );
     assert_eq!(
-        type_put_charges(&SigmaType::SColl(Box::new(t.clone()))).unwrap(),
+        type_put_charges(&SigmaType::coll(t.clone())).unwrap(),
         vec![1, 1, 1, 4]
     );
     // (Int, T): the Int is in the pair's code.
     assert_eq!(
-        type_put_charges(&SigmaType::STuple(vec![SigmaType::SInt, t.clone()])).unwrap(),
+        type_put_charges(&SigmaType::tuple(vec![SigmaType::SInt, t.clone()])).unwrap(),
         vec![1, 1, 1, 4]
     );
     // [T] Int => Int: code, domain count, Int, Int, parameter count, T.
     let func = SigmaType::SFunc {
-        t_dom: vec![SigmaType::SInt],
-        t_range: Box::new(SigmaType::SInt),
-        tpe_params: vec![t],
+        t_dom: vec![SigmaType::SInt].into(),
+        t_range: SigmaType::SInt.into(),
+        tpe_params: vec![t].into(),
     };
     assert_eq!(
         type_put_charges(&func).unwrap(),
@@ -1062,8 +1062,8 @@ fn type_put_costs_charge_a_type_variable_name_as_a_chunk() {
 fn type_put_costs_without_type_variables_are_one_per_written_byte() {
     use crate::evaluator::opcodes::method_call::type_put_charges;
     use SigmaType as T;
-    let coll = |t: T| T::SColl(Box::new(t));
-    let opt = |t: T| T::SOption(Box::new(t));
+    let coll = |t: T| T::coll(t);
+    let opt = |t: T| T::option(t);
     let types = vec![
         T::SInt,
         T::SBox,
@@ -1075,17 +1075,17 @@ fn type_put_costs_without_type_variables_are_one_per_written_byte() {
         opt(coll(T::SInt)),
         opt(coll(T::SBox)),
         opt(opt(T::SInt)),
-        T::STuple(vec![T::SInt, T::SInt]),
-        T::STuple(vec![T::SInt, T::SLong]),
-        T::STuple(vec![T::SBox, T::SInt]),
-        T::STuple(vec![T::SBox, coll(T::SBox)]),
-        T::STuple(vec![T::SInt, T::SBox, T::SLong]),
-        T::STuple(vec![T::SInt, T::SBox, T::SLong, T::SAvlTree]),
-        T::STuple(vec![T::SInt; 5]),
+        T::tuple(vec![T::SInt, T::SInt]),
+        T::tuple(vec![T::SInt, T::SLong]),
+        T::tuple(vec![T::SBox, T::SInt]),
+        T::tuple(vec![T::SBox, coll(T::SBox)]),
+        T::tuple(vec![T::SInt, T::SBox, T::SLong]),
+        T::tuple(vec![T::SInt, T::SBox, T::SLong, T::SAvlTree]),
+        T::tuple(vec![T::SInt; 5]),
         T::SFunc {
-            t_dom: vec![T::SInt, coll(T::SBox)],
-            t_range: Box::new(opt(T::SLong)),
-            tpe_params: vec![],
+            t_dom: vec![T::SInt, coll(T::SBox)].into(),
+            t_range: opt(T::SLong).into(),
+            tpe_params: vec![].into(),
         },
     ];
     for tpe in types {
@@ -1168,7 +1168,7 @@ fn value_to_typed_sigma_resolves_self_box_via_context() {
     let inline =
         sigma_to_value(&SigmaType::SBox, &SigmaValue::OpaqueBoxBytes(bytes.clone())).unwrap();
     let eb = match inline {
-        Value::InlineBox(eb) => *eb,
+        Value::InlineBox(eb) => (*eb).clone(),
         other => panic!("expected InlineBox, got {other:?}"),
     };
     let ctx = ReductionContext {
@@ -1222,7 +1222,7 @@ fn methodcall_global_serialize_box_value_and_cost() {
     let mut cx = ReductionContext::minimal(0, 0);
     cx.activated_script_version = 3;
     let mut env = Env::new();
-    let mut depth = 0usize;
+    let mut depth = EvalDepth::default();
     let mut acc = CostAccumulator::recording_only();
     let mut trace = None;
     let v = eval_expr(&ser, &cx, &[], &mut env, &mut depth, &mut acc, &mut trace).unwrap();
@@ -1263,7 +1263,7 @@ fn serialize_stops_at_the_put_that_crosses_the_array_length() {
         &cx,
         &tree.constants,
         &mut Env::new(),
-        &mut 0,
+        &mut EvalDepth::default(),
         &mut cost,
         &mut None,
     );

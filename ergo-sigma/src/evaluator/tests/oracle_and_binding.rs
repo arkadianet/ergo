@@ -105,7 +105,7 @@ fn property_call_and_method_call_parity_for_no_arg_methods() {
     ];
 
     let mut env = Env::new();
-    let mut depth = 0usize;
+    let mut depth = EvalDepth::default();
     let mut trace = None;
 
     for (type_id, method_id, build_obj) in &cases {
@@ -451,9 +451,9 @@ fn coll_of_sfunc_index_then_apply() {
         },
     );
     let sfunc = SigmaType::SFunc {
-        t_dom: vec![SigmaType::SInt],
-        t_range: Box::new(SigmaType::SInt),
-        tpe_params: vec![],
+        t_dom: vec![SigmaType::SInt].into(),
+        t_range: SigmaType::SInt.into(),
+        tpe_params: vec![].into(),
     };
     let coll = op(
         0x83,
@@ -648,7 +648,7 @@ fn block_value_shadowed_binding_restored_after_block() {
     );
     assert_eq!(
         run_eval(&outer),
-        Value::Tuple(vec![Value::Int(20), Value::Int(10)]),
+        Value::Tuple(vec![Value::Int(20), Value::Int(10)].into()),
         "shadowed outer binding must reappear after the inner block"
     );
 }
@@ -716,7 +716,7 @@ fn pre_v3_auto_upcast_charges_numeric_cast_cost() {
     let mixed_big = binop(0x9A, const_int(1), const_bigint(2));
     let matched_big = binop(0x9A, const_bigint(1), const_bigint(2));
     let (val, mixed_big_cost) = eval_value_and_cost(&mixed_big, &ctx);
-    assert_eq!(val.unwrap(), Value::BigInt(3.into()));
+    assert_eq!(val.unwrap(), Value::BigInt(std::rc::Rc::new(3.into())));
     let (_, matched_big_cost) = eval_value_and_cost(&matched_big, &ctx);
     assert_eq!(
         mixed_big_cost,
@@ -1209,7 +1209,7 @@ fn fold_acc_binding_does_not_leak_into_caller_env() {
         Payload::FuncValue {
             args: vec![(
                 1,
-                Some(SigmaType::STuple(vec![SigmaType::SInt, SigmaType::SInt])),
+                Some(SigmaType::tuple(vec![SigmaType::SInt, SigmaType::SInt])),
             )],
             body: Box::new(op(
                 0x9A,

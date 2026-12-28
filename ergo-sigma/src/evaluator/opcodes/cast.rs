@@ -31,7 +31,7 @@ fn to_unsigned_bigint(n: num_bigint::BigInt) -> Result<Value, EvalError> {
             "cannot cast a negative value to UnsignedBigInt",
         ))
     } else {
-        Ok(Value::UnsignedBigInt(n))
+        Ok(Value::UnsignedBigInt(n.into()))
     }
 }
 
@@ -176,8 +176,10 @@ pub(in crate::evaluator) fn check_negation_operand(
     value: &Value,
     v3_tree: bool,
 ) -> Result<(), EvalError> {
-    match numeric_static_type(operand) {
-        Some(tpe) => require_class(value, &tpe),
+    match crate::evaluator::static_types::node_type(operand) {
+        Some(tpe) if tpe.is_numeric() => require_class(value, &tpe),
+        // `NoType` passes the node's own check and has no implementation.
+        Some(_) => Err(crate::evaluator::helpers::any_typed_operand()),
         None => check_numeric_operand_class(operand, value, v3_tree),
     }
 }
@@ -192,8 +194,9 @@ pub(in crate::evaluator) fn check_negation_operand(
 /// tree v3 the reader first upcasts the operand of narrower static type to
 /// the wider one (SigmaBuilder.scala:674-684, :750-763). Our reader inserts
 /// that `Upcast` whenever it knows both types; an operand it could not type
-/// then is upcast here, charging the node's cost. Without both static types
-/// the run-time rule of [`apply_pre_v3_auto_upcast`] applies.
+/// then is upcast here, charging the node's cost. An operand of a static type
+/// that is not numeric gets no `Upcast`, whatever its value. Without both
+/// static types the run-time rule of [`apply_pre_v3_auto_upcast`] applies.
 ///
 /// `charge` adds the operation's own cost, given whether its type is
 /// `BigInt`. The reference charges it before the implementation runs
@@ -206,12 +209,22 @@ pub(in crate::evaluator) fn numeric_operation_operands(
     cx: &mut EvalCtx<'_>,
     charge: impl FnOnce(&mut CostAccumulator, bool) -> Result<(), EvalError>,
 ) -> Result<(Value, Value), EvalError> {
-    let (Some(sl), Some(sr)) = (numeric_static_type(left), numeric_static_type(right)) else {
+    let static_types = numeric_static_type(left).and_then(|left| {
+        // The value of an operand of another type must be of the left class.
+        let right = crate::evaluator::static_types::node_type(right)?;
+        let right = if right.is_numeric() {
+            right
+        } else {
+            left.clone()
+        };
+        Some((left, right))
+    });
+    let Some((sl, sr)) = static_types else {
         let (l, r) = apply_pre_v3_auto_upcast(left, right, l, r, cx)?;
         charge(cx.cost, matches!(l, Value::BigInt(_)))?;
         return Ok((l, r));
     };
-    let v3 = cx.ctx.is_v3_ergo_tree();
+    let v3 = keeps_operand_types(cx);
     let op_type = if !v3 && numeric_rank(&sr) > numeric_rank(&sl) {
         sr.clone()
     } else {
@@ -233,6 +246,11 @@ pub(in crate::evaluator) fn numeric_operation_operands(
     Ok((l, r))
 }
 
+/// Whether operands of different types stay as they are.
+fn keeps_operand_types(cx: &EvalCtx<'_>) -> bool {
+    cx.ctx.is_v3_ergo_tree() || crate::evaluator::static_types::retyped()
+}
+
 pub(in crate::evaluator) fn apply_pre_v3_auto_upcast(
     left: &Expr,
     right: &Expr,
@@ -240,17 +258,17 @@ pub(in crate::evaluator) fn apply_pre_v3_auto_upcast(
     r: Value,
     cx: &mut EvalCtx<'_>,
 ) -> Result<(Value, Value), EvalError> {
-    let v3 = cx.ctx.is_v3_ergo_tree();
+    let v3 = keeps_operand_types(cx);
     check_numeric_operand_class(left, &l, v3)?;
     check_numeric_operand_class(right, &r, v3)?;
-    if cx.ctx.is_v3_ergo_tree() {
+    if v3 {
         return Ok((l, r));
     }
     // The reference inserts the cast only between two operands of numeric
-    // static type; an operand typed `Any` keeps its runtime value as it is.
-    if crate::evaluator::helpers::is_any_typed_tuple_item(left, cx.constants)
-        || crate::evaluator::helpers::is_any_typed_tuple_item(right, cx.constants)
-    {
+    // static type; any other operand keeps its runtime value as it is.
+    if [left, right].iter().any(|operand| {
+        crate::evaluator::helpers::has_no_numeric_implementation(operand, cx.constants)
+    }) {
         return Ok((l, r));
     }
     // SNumericType ordering: SByte < SShort < SInt < SLong < SBigInt.
@@ -298,13 +316,13 @@ fn widen_to_kind_of(v: Value, target: &Value, cx: &mut EvalCtx<'_>) -> Result<Va
         (Value::Byte(n), SigmaType::SShort) => Ok(Value::Short(n as i16)),
         (Value::Byte(n), SigmaType::SInt) => Ok(Value::Int(n as i32)),
         (Value::Byte(n), SigmaType::SLong) => Ok(Value::Long(n as i64)),
-        (Value::Byte(n), SigmaType::SBigInt) => Ok(Value::BigInt(n.into())),
+        (Value::Byte(n), SigmaType::SBigInt) => Ok(Value::BigInt(std::rc::Rc::new(n.into()))),
         (Value::Short(n), SigmaType::SInt) => Ok(Value::Int(n as i32)),
         (Value::Short(n), SigmaType::SLong) => Ok(Value::Long(n as i64)),
-        (Value::Short(n), SigmaType::SBigInt) => Ok(Value::BigInt(n.into())),
+        (Value::Short(n), SigmaType::SBigInt) => Ok(Value::BigInt(std::rc::Rc::new(n.into()))),
         (Value::Int(n), SigmaType::SLong) => Ok(Value::Long(n as i64)),
-        (Value::Int(n), SigmaType::SBigInt) => Ok(Value::BigInt(n.into())),
-        (Value::Long(n), SigmaType::SBigInt) => Ok(Value::BigInt(n.into())),
+        (Value::Int(n), SigmaType::SBigInt) => Ok(Value::BigInt(std::rc::Rc::new(n.into()))),
+        (Value::Long(n), SigmaType::SBigInt) => Ok(Value::BigInt(std::rc::Rc::new(n.into()))),
         (v, _) => Err(EvalError::TypeError {
             expected: "widening numeric upcast",
             got: format!("{v:?} -> {target_tpe:?}"),
@@ -332,19 +350,19 @@ fn upcast_value(val: Value, tpe: &SigmaType, v3_tree: bool) -> Result<Value, Eva
         (Value::Byte(n), SigmaType::SShort) => Ok(Value::Short(n as i16)),
         (Value::Byte(n), SigmaType::SInt) => Ok(Value::Int(n as i32)),
         (Value::Byte(n), SigmaType::SLong) => Ok(Value::Long(n as i64)),
-        (Value::Byte(n), SigmaType::SBigInt) => Ok(Value::BigInt(n.into())),
+        (Value::Byte(n), SigmaType::SBigInt) => Ok(Value::BigInt(std::rc::Rc::new(n.into()))),
         // Short → {Short, Int, Long, BigInt}
         (Value::Short(n), SigmaType::SShort) => Ok(Value::Short(n)),
         (Value::Short(n), SigmaType::SInt) => Ok(Value::Int(n as i32)),
         (Value::Short(n), SigmaType::SLong) => Ok(Value::Long(n as i64)),
-        (Value::Short(n), SigmaType::SBigInt) => Ok(Value::BigInt(n.into())),
+        (Value::Short(n), SigmaType::SBigInt) => Ok(Value::BigInt(std::rc::Rc::new(n.into()))),
         // Int → {Int, Long, BigInt}
         (Value::Int(n), SigmaType::SInt) => Ok(Value::Int(n)),
         (Value::Int(n), SigmaType::SLong) => Ok(Value::Long(n as i64)),
-        (Value::Int(n), SigmaType::SBigInt) => Ok(Value::BigInt(n.into())),
+        (Value::Int(n), SigmaType::SBigInt) => Ok(Value::BigInt(std::rc::Rc::new(n.into()))),
         // Long → {Long, BigInt}
         (Value::Long(n), SigmaType::SLong) => Ok(Value::Long(n)),
-        (Value::Long(n), SigmaType::SBigInt) => Ok(Value::BigInt(n.into())),
+        (Value::Long(n), SigmaType::SBigInt) => Ok(Value::BigInt(std::rc::Rc::new(n.into()))),
         // SType.scala:512: VersionContext.current.isV3OrLaterErgoTreeVersion.
         (Value::BigInt(n), SigmaType::SBigInt) if v3_tree => Ok(Value::BigInt(n)),
         // {Byte, Short, Int, Long} → UnsignedBigInt (v6): a negative source
@@ -381,10 +399,10 @@ pub(in crate::evaluator) fn eval_downcast(
         (Value::Byte(n), SigmaType::SLong) => Ok(Value::Long(n.into())),
         (Value::Short(n), SigmaType::SLong) => Ok(Value::Long(n.into())),
         (Value::Int(n), SigmaType::SLong) => Ok(Value::Long(n.into())),
-        (Value::Byte(n), SigmaType::SBigInt) => Ok(Value::BigInt(n.into())),
-        (Value::Short(n), SigmaType::SBigInt) => Ok(Value::BigInt(n.into())),
-        (Value::Int(n), SigmaType::SBigInt) => Ok(Value::BigInt(n.into())),
-        (Value::Long(n), SigmaType::SBigInt) => Ok(Value::BigInt(n.into())),
+        (Value::Byte(n), SigmaType::SBigInt) => Ok(Value::BigInt(std::rc::Rc::new(n.into()))),
+        (Value::Short(n), SigmaType::SBigInt) => Ok(Value::BigInt(std::rc::Rc::new(n.into()))),
+        (Value::Int(n), SigmaType::SBigInt) => Ok(Value::BigInt(std::rc::Rc::new(n.into()))),
+        (Value::Long(n), SigmaType::SBigInt) => Ok(Value::BigInt(std::rc::Rc::new(n.into()))),
         (Value::BigInt(n), SigmaType::SBigInt) if cx.ctx.is_v3_ergo_tree() => Ok(Value::BigInt(n)),
         (Value::Byte(n), SigmaType::SUnsignedBigInt) => to_unsigned_bigint(n.into()),
         (Value::Short(n), SigmaType::SUnsignedBigInt) => to_unsigned_bigint(n.into()),
@@ -422,7 +440,7 @@ pub(in crate::evaluator) fn eval_downcast(
         (Value::BigInt(n) | Value::UnsignedBigInt(n), SigmaType::SLong)
             if cx.ctx.is_v3_ergo_tree() =>
         {
-            let v: i64 = (&n)
+            let v: i64 = (&*n)
                 .try_into()
                 .map_err(|_| EvalError::RuntimeException("BigInt.toLongExact overflow"))?;
             Ok(Value::Long(v))
@@ -430,7 +448,7 @@ pub(in crate::evaluator) fn eval_downcast(
         (Value::BigInt(n) | Value::UnsignedBigInt(n), SigmaType::SInt)
             if cx.ctx.is_v3_ergo_tree() =>
         {
-            let v: i32 = (&n)
+            let v: i32 = (&*n)
                 .try_into()
                 .map_err(|_| EvalError::RuntimeException("BigInt.toIntExact overflow"))?;
             Ok(Value::Int(v))
@@ -438,7 +456,7 @@ pub(in crate::evaluator) fn eval_downcast(
         (Value::BigInt(n) | Value::UnsignedBigInt(n), SigmaType::SShort)
             if cx.ctx.is_v3_ergo_tree() =>
         {
-            let v: i16 = (&n)
+            let v: i16 = (&*n)
                 .try_into()
                 .map_err(|_| EvalError::RuntimeException("BigInt.toShortExact overflow"))?;
             Ok(Value::Short(v))
@@ -446,7 +464,7 @@ pub(in crate::evaluator) fn eval_downcast(
         (Value::BigInt(n) | Value::UnsignedBigInt(n), SigmaType::SByte)
             if cx.ctx.is_v3_ergo_tree() =>
         {
-            let v: i8 = (&n)
+            let v: i8 = (&*n)
                 .try_into()
                 .map_err(|_| EvalError::RuntimeException("BigInt.toByteExact overflow"))?;
             Ok(Value::Byte(v))

@@ -23,7 +23,7 @@ use super::super::cost::{add_cost, add_cost_per_item};
 use super::super::dispatch::{eval_expr, TraceEntry};
 use super::super::eval_ctx::EvalCtx;
 use super::super::helpers::{infer_expr_type, reject_sstring, sigma_to_value, trace_val};
-use super::super::types::{Env, EvalError, Value};
+use super::super::types::{Closure, Env, EvalError, Value};
 
 // 0x73 ConstPlaceholder(index)
 pub(in crate::evaluator) fn eval_const_placeholder(
@@ -45,7 +45,8 @@ pub(in crate::evaluator) fn eval_const_placeholder(
             "segregated tuple constant of other than two items",
         ));
     }
-    sigma_to_value(&constants[idx].0, &constants[idx].1).and_then(reject_sstring)
+    let (tpe, val) = &constants[idx];
+    crate::evaluator::lowered::stored(val, || sigma_to_value(tpe, val)).and_then(reject_sstring)
 }
 
 // 0x72 ValUse — reference a bound variable
@@ -57,7 +58,7 @@ pub(in crate::evaluator) fn eval_val_use(
     add_cost(cost, 0x72)?;
     env.get(&id)
         .cloned()
-        .ok_or(EvalError::TypeError {
+        .ok_or_else(|| EvalError::TypeError {
             expected: "bound variable",
             got: format!("unbound ValUse(id={id})"),
         })
@@ -137,91 +138,98 @@ pub(in crate::evaluator) fn eval_block_value(
     // The block binds into the caller's environment and restores every
     // shadowed or new id afterwards (on success and on error), instead of
     // copying the whole environment per block evaluation.
-    let mut saved: Vec<(u32, Option<Value>)> = Vec::with_capacity(items.len());
-    let result = eval_block_bindings(items, result, cx, &mut saved);
-    for (id, old) in saved.into_iter().rev() {
-        match old {
-            Some(v) => {
-                cx.env.insert(id, v);
-            }
-            None => {
-                cx.env.remove(&id);
-            }
-        }
-    }
+    let mut saved: Shadowed = Vec::with_capacity(items.len());
+    let result = eval_block_bindings(items, cx, &mut saved)
+        .and_then(|()| cx.eval_expr(result).map(|v| (result, v)))
+        .and_then(|(result, v)| finish_block(result, v, cx));
+    restore_shadowed(saved, cx.env);
     result
 }
 
-fn eval_block_bindings(
-    items: &[Expr],
-    result: &Expr,
-    cx: &mut EvalCtx<'_>,
-    saved: &mut Vec<(u32, Option<Value>)>,
-) -> Result<Value, EvalError> {
-    for item in items {
-        match item {
-            Expr::Op(node) => match &node.payload {
-                Payload::ValDef { id, rhs, .. } | Payload::FunDef { id, rhs, .. } => {
-                    let val = eval_expr(
-                        rhs,
-                        cx.ctx,
-                        cx.constants,
-                        cx.env,
-                        cx.depth,
-                        cx.cost,
-                        cx.trace,
-                    )?;
-                    let val = reject_sstring(val)?;
-                    // Value.checkType(vd, v): ValDef.tpe is rhs.tpe.
-                    crate::evaluator::static_types::check_node(
-                        rhs,
-                        &val,
-                        cx.ctx.is_v3_ergo_tree(),
-                    )?;
-                    // AddToEnvironment — Scala charges it AFTER the rhs
-                    // eval (addFixedCost wraps only the env update).
-                    add_cost(cx.cost, 0xD6)?;
-                    // The inferred tuple type catches register values whose runtime
-                    // carrier differs from Scala's required Tuple2 representation.
-                    check_valdef_pair_type(rhs, cx.constants, &val)?;
-                    if let Some(t) = cx.trace.as_mut() {
-                        t.push(TraceEntry {
-                            label: format!("ValDef({id})"),
-                            value: trace_val(&val),
-                        });
-                    }
-                    saved.push((*id, cx.env.insert(*id, val)));
-                }
-                _ => {
-                    return Err(EvalError::TypeError {
-                        expected: "ValDef/FunDef as BlockValue item (Scala asInstanceOf[ValDef])",
-                        got: format!("opcode 0x{:02X}", node.opcode),
-                    })
-                }
-            },
-            Expr::Const { .. } => {
-                return Err(EvalError::TypeError {
-                    expected: "ValDef/FunDef as BlockValue item (Scala asInstanceOf[ValDef])",
-                    got: "inline constant".to_string(),
-                })
+/// What a block's bindings replaced, in the order they were made.
+pub(in crate::evaluator) type Shadowed = Vec<(u32, Option<Value>)>;
+
+/// Undo a block's bindings.
+pub(in crate::evaluator) fn restore_shadowed(saved: Shadowed, env: &mut Env) {
+    for (id, old) in saved.into_iter().rev() {
+        match old {
+            Some(v) => {
+                env.insert(id, v);
             }
-            Expr::Unparsed(_) => {
-                return Err(EvalError::TypeError {
-                    expected: "ValDef/FunDef as BlockValue item (Scala asInstanceOf[ValDef])",
-                    got: "unparsed-tree body".to_string(),
-                })
+            None => {
+                env.remove(&id);
             }
         }
     }
-    let result_val = eval_expr(
-        result,
-        cx.ctx,
-        cx.constants,
-        cx.env,
-        cx.depth,
-        cx.cost,
-        cx.trace,
-    )?;
+}
+
+// The bindings are apart from the result because blocks nest cheaply: only
+// what the result's evaluation needs stays on the stack during it.
+#[inline(never)]
+fn eval_block_bindings(
+    items: &[Expr],
+    cx: &mut EvalCtx<'_>,
+    saved: &mut Shadowed,
+) -> Result<(), EvalError> {
+    for item in items {
+        let (id, rhs) = block_item(item)?;
+        let val = cx.eval_expr(rhs)?;
+        bind_block_item(id, rhs, val, cx, saved)?;
+    }
+    Ok(())
+}
+
+/// The variable a block item binds, and what it binds it to.
+pub(in crate::evaluator) fn block_item(item: &Expr) -> Result<(u32, &Expr), EvalError> {
+    let got = match item {
+        Expr::Op(node) => match &node.payload {
+            Payload::ValDef { id, rhs, .. } | Payload::FunDef { id, rhs, .. } => {
+                return Ok((*id, rhs));
+            }
+            _ => format!("opcode 0x{:02X}", node.opcode),
+        },
+        Expr::Const { .. } => "inline constant".to_string(),
+        Expr::Unparsed(_) => "unparsed-tree body".to_string(),
+    };
+    Err(EvalError::TypeError {
+        expected: "ValDef/FunDef as BlockValue item (Scala asInstanceOf[ValDef])",
+        got,
+    })
+}
+
+/// Bind the evaluated `rhs` of a block item.
+pub(in crate::evaluator) fn bind_block_item(
+    id: u32,
+    rhs: &Expr,
+    val: Value,
+    cx: &mut EvalCtx<'_>,
+    saved: &mut Shadowed,
+) -> Result<(), EvalError> {
+    let val = reject_sstring(val)?;
+    // Value.checkType(vd, v): ValDef.tpe is rhs.tpe.
+    crate::evaluator::static_types::check_node(rhs, &val, cx.ctx.is_v3_ergo_tree())?;
+    // AddToEnvironment — Scala charges it AFTER the rhs
+    // eval (addFixedCost wraps only the env update).
+    add_cost(cx.cost, 0xD6)?;
+    // The inferred tuple type catches register values whose runtime
+    // carrier differs from Scala's required Tuple2 representation.
+    check_valdef_pair_type(rhs, cx.constants, &val)?;
+    if let Some(t) = cx.trace.as_mut() {
+        t.push(TraceEntry {
+            label: format!("ValDef({id})"),
+            value: trace_val(&val),
+        });
+    }
+    saved.push((id, cx.env.insert(id, val)));
+    Ok(())
+}
+
+/// The value of a block whose `result` evaluated to `result_val`.
+pub(in crate::evaluator) fn finish_block(
+    result: &Expr,
+    result_val: Value,
+    cx: &mut EvalCtx<'_>,
+) -> Result<Value, EvalError> {
     // Value.checkType(result, res) (values.scala:1034).
     crate::evaluator::static_types::check_node(result, &result_val, cx.ctx.is_v3_ergo_tree())?;
     if let Some(t) = cx.trace.as_mut() {
@@ -241,6 +249,18 @@ pub(in crate::evaluator) fn eval_if(
     cx: &mut EvalCtx<'_>,
 ) -> Result<Value, EvalError> {
     let c = cx.eval_expr(cond)?;
+    let branch = if_branch(c, then_br, else_br, cx)?;
+    let v = cx.eval_expr(branch)?;
+    finish_branch(branch, v, cx)
+}
+
+/// The branch an `If` takes for its evaluated condition.
+pub(in crate::evaluator) fn if_branch<'e>(
+    c: Value,
+    then_br: &'e Expr,
+    else_br: &'e Expr,
+    cx: &mut EvalCtx<'_>,
+) -> Result<&'e Expr, EvalError> {
     add_cost(cx.cost, 0x95)?;
     if let Some(t) = cx.trace.as_mut() {
         t.push(TraceEntry {
@@ -249,27 +269,25 @@ pub(in crate::evaluator) fn eval_if(
         });
     }
     match c {
-        // Value.checkType(branch, res) (trees.scala:1360-1364): each branch
-        // against its OWN static type.
-        Value::Bool(true) => cx
-            .eval_expr(then_br)
-            .and_then(reject_sstring)
-            .and_then(|v| {
-                crate::evaluator::static_types::check_node(then_br, &v, cx.ctx.is_v3_ergo_tree())?;
-                Ok(v)
-            }),
-        Value::Bool(false) => cx
-            .eval_expr(else_br)
-            .and_then(reject_sstring)
-            .and_then(|v| {
-                crate::evaluator::static_types::check_node(else_br, &v, cx.ctx.is_v3_ergo_tree())?;
-                Ok(v)
-            }),
+        Value::Bool(true) => Ok(then_br),
+        Value::Bool(false) => Ok(else_br),
         _ => Err(EvalError::TypeError {
             expected: "Bool for If condition",
             got: format!("{c:?}"),
         }),
     }
+}
+
+/// The value of an `If` whose `branch` evaluated to `v`: Value.checkType(branch,
+/// res) (trees.scala:1360-1364), each branch against its OWN static type.
+pub(in crate::evaluator) fn finish_branch(
+    branch: &Expr,
+    v: Value,
+    cx: &mut EvalCtx<'_>,
+) -> Result<Value, EvalError> {
+    let v = reject_sstring(v)?;
+    crate::evaluator::static_types::check_node(branch, &v, cx.ctx.is_v3_ergo_tree())?;
+    Ok(v)
 }
 
 // 0x86 Tuple — eager construction. Scala `Tuple.eval` (values.scala) rejects
@@ -316,7 +334,7 @@ pub(in crate::evaluator) fn eval_tuple(
         values.push(v);
     }
     add_cost(cx.cost, 0x86)?;
-    Ok(Value::Tuple(values))
+    Ok(Value::Tuple(values.into()))
 }
 
 // 0x8C SelectField(input, field_idx) — 1-indexed tuple field access
@@ -345,7 +363,7 @@ pub(in crate::evaluator) fn eval_select_field(
                 .ok_or(EvalError::RuntimeException(
                     "SelectField index 0 (indexes are 1-based)",
                 ))?;
-            items.get(idx).cloned().ok_or(EvalError::TypeError {
+            items.get(idx).cloned().ok_or_else(|| EvalError::TypeError {
                 expected: "valid tuple index",
                 got: format!("index {field_idx} in tuple of len {}", items.len()),
             })
@@ -377,12 +395,13 @@ pub(in crate::evaluator) fn eval_func_value(
         ));
     }
     let params: Vec<u32> = args.iter().map(|(id, _)| *id).collect();
-    Ok(Value::Func {
-        captured_env: std::rc::Rc::new(env.clone()),
+    let (param_types, body) = crate::evaluator::static_types::func_parts(args, body);
+    Ok(Value::Func(std::rc::Rc::new(Closure {
+        captured_env: env.clone(),
         params,
-        param_types: args.to_vec(),
-        body: crate::evaluator::static_types::func_body(body),
-    })
+        param_types,
+        body,
+    })))
 }
 
 /// Scala `FuncValue.eval` closures run `Value.checkType(argTpe, vArg)`
@@ -452,22 +471,17 @@ pub(in crate::evaluator) fn eval_func_apply(
     add_cost(cx.cost, 0xDA)?;
     let func_val = cx.eval_expr(func)?;
     match func_val {
-        Value::Func {
-            captured_env,
-            params,
-            param_types,
-            body,
-        } => {
-            if params.len() != arg_exprs.len() {
+        Value::Func(f) => {
+            if f.params.len() != arg_exprs.len() {
                 return Err(EvalError::ArityMismatch {
-                    expected: params.len(),
+                    expected: f.params.len(),
                     got: arg_exprs.len(),
                 });
             }
-            let mut call_env = (*captured_env).clone();
-            for (param_id, arg_expr) in params.iter().zip(arg_exprs.iter()) {
+            let mut call_env = f.captured_env.clone();
+            for (param_id, arg_expr) in f.params.iter().zip(arg_exprs.iter()) {
                 let arg_val = cx.eval_expr(arg_expr)?;
-                check_closure_arg(&param_types, &arg_val, cx.ctx)?;
+                check_closure_arg(&f.param_types, &arg_val, cx.ctx)?;
                 call_env.insert(*param_id, arg_val);
             }
             // AddToEnvironment — charged once per invocation, AFTER
@@ -486,7 +500,7 @@ pub(in crate::evaluator) fn eval_func_apply(
             // Direct call to the free function so we can swap envs without
             // disturbing `cx.env`.
             eval_expr(
-                &body,
+                &f.body,
                 cx.ctx,
                 cx.constants,
                 &mut call_env,
@@ -495,7 +509,7 @@ pub(in crate::evaluator) fn eval_func_apply(
                 cx.trace,
             )
             .and_then(reject_sstring)
-            .and_then(|r| check_closure_result(&body, r, cx.ctx))
+            .and_then(|r| check_closure_result(&f.body, r, cx.ctx))
         }
         _ => Err(EvalError::TypeError {
             expected: "Func for FuncApply",

@@ -80,7 +80,7 @@ fn opcode_extract_register_r4_some() {
     );
     assert_eq!(
         run_eval_ctx(&expr, &ctx),
-        Value::Opt(Some(Box::new(Value::Int(42))))
+        Value::Opt(Some(Value::Int(42).into()))
     );
 }
 
@@ -125,7 +125,7 @@ fn extract_register_absent_skips_type_check() {
     // only applies to present registers.
     let b = make_test_box();
     let ctx = ctx_with_self_box(&b);
-    let expr = extract_register_as(6, SigmaType::SColl(Box::new(SigmaType::SByte)));
+    let expr = extract_register_as(6, SigmaType::coll(SigmaType::SByte));
     assert_eq!(run_eval_ctx(&expr, &ctx), Value::Opt(None));
 }
 
@@ -137,7 +137,7 @@ fn extract_register_mandatory_r0_type_checked() {
     let ctx = ctx_with_self_box(&b);
     assert_eq!(
         run_eval_ctx(&extract_register_as(0, SigmaType::SLong), &ctx),
-        Value::Opt(Some(Box::new(Value::Long(1_000_000_000))))
+        Value::Opt(Some(Value::Long(1_000_000_000).into()))
     );
     let err = run_eval_ctx_err(&extract_register_as(0, SigmaType::SInt), &ctx);
     assert!(matches!(err, EvalError::TypeError { .. }), "got {err:?}");
@@ -148,15 +148,12 @@ fn extract_register_mandatory_r3_creation_info_type() {
     // R3 (creationInfo) is fixed at (Int, Coll[Byte]).
     let b = make_test_box();
     let ctx = ctx_with_self_box(&b);
-    let good = SigmaType::STuple(vec![
-        SigmaType::SInt,
-        SigmaType::SColl(Box::new(SigmaType::SByte)),
-    ]);
+    let good = SigmaType::tuple(vec![SigmaType::SInt, SigmaType::coll(SigmaType::SByte)]);
     assert!(matches!(
         run_eval_ctx(&extract_register_as(3, good), &ctx),
         Value::Opt(Some(_))
     ));
-    let bad = SigmaType::STuple(vec![SigmaType::SInt, SigmaType::SLong]);
+    let bad = SigmaType::tuple(vec![SigmaType::SInt, SigmaType::SLong]);
     let err = run_eval_ctx_err(&extract_register_as(3, bad), &ctx);
     assert!(matches!(err, EvalError::TypeError { .. }), "got {err:?}");
 }
@@ -249,7 +246,7 @@ fn methodcall_box_getreg_v6_requested_type_mismatch_errors() {
     // R4 stores Int(42): matching [Int] succeeds...
     assert_eq!(
         run_eval_ctx(&getreg(SigmaType::SInt), &ctx),
-        Value::Opt(Some(Box::new(Value::Int(42))))
+        Value::Opt(Some(Value::Int(42).into()))
     );
     // ...mismatching [Long] errors (no None degradation).
     let err = run_eval_ctx_err(&getreg(SigmaType::SLong), &ctx);

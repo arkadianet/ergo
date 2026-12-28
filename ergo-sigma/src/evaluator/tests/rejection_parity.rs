@@ -19,7 +19,7 @@ fn reject_unsupported_constant() {
 #[test]
 fn reject_depth_limit_exceeded() {
     // Build a chain of 200 nested If(true, If(true, ... , 1), 0), which
-    // exceeds MAX_EVAL_DEPTH (110). This AST is built directly (bypassing the
+    // exceeds OWN_STACK_LEVELS (110). This AST is built directly (bypassing the
     // parser), so the runtime guard is the only backstop against stack
     // overflow on such inputs — keep it.
     let mut expr = const_int(1);
@@ -562,7 +562,7 @@ fn methodcall_numeric_bitwise_inverse_v6_across_types() {
                 val: SigmaValue::BigInt(big.clone()),
             },
         )),
-        Value::BigInt(!big),
+        Value::BigInt((!big).into()),
     );
 }
 
@@ -606,7 +606,7 @@ fn methodcall_numeric_bitwise_or_and_xor_v6_across_types() {
     };
     assert_eq!(
         run_eval(&mk(6, 11, big(0xFF), big(0x0F))),
-        Value::BigInt(num_bigint::BigInt::from(0xF0)),
+        Value::BigInt(num_bigint::BigInt::from(0xF0).into()),
     );
 }
 
@@ -648,7 +648,7 @@ fn methodcall_numeric_shift_left_right_v6_match_java_promotion() {
     let two_pow_200 = num_bigint::BigInt::from(1) << 200u32;
     assert_eq!(
         run_eval(&mk(6, 12, big(1), 200)),
-        Value::BigInt(two_pow_200),
+        Value::BigInt(two_pow_200.into()),
     );
 }
 
@@ -746,15 +746,21 @@ fn methodcall_global_decodenbits_v6_decodes_known_vectors() {
         "26959535291011309493156476344723991336010898738574164086137773096960"
             .parse()
             .unwrap();
-    assert_eq!(run_eval(&mk(0x1d00_ffff)), Value::BigInt(expected_genesis));
+    assert_eq!(
+        run_eval(&mk(0x1d00_ffff)),
+        Value::BigInt(expected_genesis.into())
+    );
     // Bitcoin convention: compact 0 decodes to BigInt 0 (size byte 0,
     // no mantissa bytes — `decodeMPI` reads an empty payload).
-    assert_eq!(run_eval(&mk(0)), Value::BigInt(num_bigint::BigInt::from(0)));
+    assert_eq!(
+        run_eval(&mk(0)),
+        Value::BigInt(num_bigint::BigInt::from(0).into())
+    );
     // size=1, mantissa byte at bit 16-23 of the compact. So compact
     // 0x01_03_00_00 means "1-byte mantissa with value 0x03".
     assert_eq!(
         run_eval(&mk(0x0103_0000)),
-        Value::BigInt(num_bigint::BigInt::from(3)),
+        Value::BigInt(num_bigint::BigInt::from(3).into()),
     );
 }
 
@@ -890,14 +896,8 @@ fn methodcall_coll_get_v6_returns_option_for_inbounds_and_oob() {
             },
         })
     };
-    assert_eq!(
-        run_eval(&mk(0)),
-        Value::Opt(Some(Box::new(Value::Byte(10))))
-    );
-    assert_eq!(
-        run_eval(&mk(2)),
-        Value::Opt(Some(Box::new(Value::Byte(30))))
-    );
+    assert_eq!(run_eval(&mk(0)), Value::Opt(Some(Value::Byte(10).into())));
+    assert_eq!(run_eval(&mk(2)), Value::Opt(Some(Value::Byte(30).into())));
     assert_eq!(run_eval(&mk(3)), Value::Opt(None));
     assert_eq!(run_eval(&mk(-1)), Value::Opt(None));
 }
@@ -985,7 +985,7 @@ fn methodcall_avltree_contains_matches_get() {
     );
     assert_eq!(
         eval_to_value(&mk(100, 10, key_present.to_vec()), &ctx, &[]).expect("get"),
-        Value::Opt(Some(Box::new(Value::CollBytes(value.into())))),
+        Value::Opt(Some(Value::CollBytes(value.into()).into())),
     );
 }
 
@@ -1055,9 +1055,7 @@ fn methodcall_avltree_bad_proof_contains_false_get_errors() {
                 obj: Box::new(avl_const.clone()),
                 args: vec![
                     Expr::Const {
-                        tpe: SigmaType::SColl(Box::new(SigmaType::SColl(Box::new(
-                            SigmaType::SByte,
-                        )))),
+                        tpe: SigmaType::coll(SigmaType::coll(SigmaType::SByte)),
                         val: SigmaValue::Coll(ergo_ser::sigma_value::CollValue::Values(keys)),
                     },
                     const_bytes(bad_proof.clone()),
@@ -1130,18 +1128,17 @@ fn deep_proofs_fail_closed_body() {
     let bytes_coll = |b: &[u8]| SigmaValue::Coll(CollValue::Bytes(b.to_vec()));
     let key = const_bytes(vec![0x01]);
     let keys = Expr::Const {
-        tpe: SigmaType::SColl(Box::new(SigmaType::SColl(Box::new(SigmaType::SByte)))),
+        tpe: SigmaType::coll(SigmaType::coll(SigmaType::SByte)),
         val: SigmaValue::Coll(CollValue::Values(vec![bytes_coll(&[0x01])])),
     };
     let entries = Expr::Const {
-        tpe: SigmaType::SColl(Box::new(SigmaType::STuple(vec![
-            SigmaType::SColl(Box::new(SigmaType::SByte)),
-            SigmaType::SColl(Box::new(SigmaType::SByte)),
-        ]))),
-        val: SigmaValue::Coll(CollValue::Values(vec![SigmaValue::Tuple(vec![
-            bytes_coll(&[0x01]),
-            bytes_coll(&[]),
-        ])])),
+        tpe: SigmaType::coll(SigmaType::tuple(vec![
+            SigmaType::coll(SigmaType::SByte),
+            SigmaType::coll(SigmaType::SByte),
+        ])),
+        val: SigmaValue::Coll(CollValue::Values(vec![SigmaValue::Tuple(
+            vec![bytes_coll(&[0x01]), bytes_coll(&[])].into(),
+        )])),
     };
     let call = |method_id: u8, arg: &Expr, proof: &[u8]| {
         Expr::Op(IrNode {
@@ -1264,22 +1261,21 @@ fn methodcall_avltree_root_height_out_of_range_is_script_error() {
     };
     let bytes_coll = |b: &[u8]| SigmaValue::Coll(CollValue::Bytes(b.to_vec()));
     let entries = Expr::Const {
-        tpe: SigmaType::SColl(Box::new(SigmaType::STuple(vec![
-            SigmaType::SColl(Box::new(SigmaType::SByte)),
-            SigmaType::SColl(Box::new(SigmaType::SByte)),
-        ]))),
-        val: SigmaValue::Coll(CollValue::Values(vec![SigmaValue::Tuple(vec![
-            bytes_coll(&key),
-            bytes_coll(&value),
-        ])])),
+        tpe: SigmaType::coll(SigmaType::tuple(vec![
+            SigmaType::coll(SigmaType::SByte),
+            SigmaType::coll(SigmaType::SByte),
+        ])),
+        val: SigmaValue::Coll(CollValue::Values(vec![SigmaValue::Tuple(
+            vec![bytes_coll(&key), bytes_coll(&value)].into(),
+        )])),
     };
     let keys = Expr::Const {
-        tpe: SigmaType::SColl(Box::new(SigmaType::SColl(Box::new(SigmaType::SByte)))),
+        tpe: SigmaType::coll(SigmaType::coll(SigmaType::SByte)),
         val: SigmaValue::Coll(CollValue::Values(vec![bytes_coll(&key)])),
     };
     let updated_digest = |v: Value| match v {
-        Value::Opt(Some(t)) => match *t {
-            Value::AvlTree(t) => t.digest,
+        Value::Opt(Some(t)) => match &*t {
+            Value::AvlTree(t) => t.digest.clone(),
             other => panic!("expected AvlTree, got {other:?}"),
         },
         other => panic!("expected Some(AvlTree), got {other:?}"),
@@ -2156,7 +2152,7 @@ fn bigint_arith_256bit_bound() {
         0x9A,
         Payload::Two(Box::new(big(100.into())), Box::new(big(200.into()))),
     );
-    assert_eq!(run_eval(&ok), Value::BigInt(300.into()));
+    assert_eq!(run_eval(&ok), Value::BigInt(std::rc::Rc::new(300.into())));
 
     // Boundary values are accepted (bitLength == 255).
     let max_ok = op(
@@ -2165,14 +2161,18 @@ fn bigint_arith_256bit_bound() {
     );
     assert_eq!(
         run_eval(&max_ok),
-        Value::BigInt(max.clone()),
+        Value::BigInt(max.clone().into()),
         "2^255-1 fits"
     );
     let min_ok = op(
         0x99,
         Payload::Two(Box::new(big(min.clone())), Box::new(big(0.into()))),
     );
-    assert_eq!(run_eval(&min_ok), Value::BigInt(min.clone()), "-2^255 fits");
+    assert_eq!(
+        run_eval(&min_ok),
+        Value::BigInt(min.clone().into()),
+        "-2^255 fits"
+    );
 
     // Plus overflow: (2^255-1) + 1 == 2^255 -> reject.
     let add_of = op(
@@ -2225,7 +2225,7 @@ fn bigint_negate_256bit_bound() {
     let neg_max = op(0xF0, Payload::One(Box::new(big(max.clone()))));
     assert_eq!(
         run_eval(&neg_max),
-        Value::BigInt(-max),
+        Value::BigInt((-max).into()),
         "-(2^255-1) is in range"
     );
 }
@@ -2257,11 +2257,15 @@ fn bigint_modulo_nonpositive_modulus_rejects() {
     let neg_dividend = op(0x9E, Payload::Two(Box::new(big(-7)), Box::new(big(3))));
     assert_eq!(
         run_eval(&neg_dividend),
-        Value::BigInt(2.into()),
+        Value::BigInt(std::rc::Rc::new(2.into())),
         "-7 mod 3 == 2 (non-negative)"
     );
     let pos = op(0x9E, Payload::Two(Box::new(big(7)), Box::new(big(3))));
-    assert_eq!(run_eval(&pos), Value::BigInt(1.into()), "7 mod 3 == 1");
+    assert_eq!(
+        run_eval(&pos),
+        Value::BigInt(std::rc::Rc::new(1.into())),
+        "7 mod 3 == 1"
+    );
 }
 
 /// byteArrayToBigInt (0x7B) rejects an empty input (Scala
@@ -2296,7 +2300,7 @@ fn bytearraytobigint_empty_and_oversize_reject() {
     let min_expr = op(0x7B, Payload::One(Box::new(const_bytes(min_bytes))));
     assert_eq!(
         run_eval(&min_expr),
-        Value::BigInt(min),
+        Value::BigInt(min.into()),
         "0x80 ++ 0*31 == -2^255"
     );
     let mut max_bytes = vec![0x7fu8];
@@ -2304,11 +2308,15 @@ fn bytearraytobigint_empty_and_oversize_reject() {
     let max_expr = op(0x7B, Payload::One(Box::new(const_bytes(max_bytes))));
     assert_eq!(
         run_eval(&max_expr),
-        Value::BigInt(max),
+        Value::BigInt(max.into()),
         "0x7f ++ 0xff*31 == 2^255-1"
     );
 
     // Small valid value still works.
     let small = op(0x7B, Payload::One(Box::new(const_bytes(vec![0, 1]))));
-    assert_eq!(run_eval(&small), Value::BigInt(1.into()), "[0,1] == 1");
+    assert_eq!(
+        run_eval(&small),
+        Value::BigInt(std::rc::Rc::new(1.into())),
+        "[0,1] == 1"
+    );
 }

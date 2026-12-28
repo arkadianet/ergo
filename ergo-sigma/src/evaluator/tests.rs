@@ -46,7 +46,7 @@ fn const_bool(v: bool) -> Expr {
 fn const_bytes(v: Vec<u8>) -> Expr {
     use ergo_ser::sigma_value::CollValue;
     Expr::Const {
-        tpe: SigmaType::SColl(Box::new(SigmaType::SByte)),
+        tpe: SigmaType::coll(SigmaType::SByte),
         val: SigmaValue::Coll(CollValue::Bytes(v)),
     }
 }
@@ -67,6 +67,14 @@ fn run_eval(expr: &Expr) -> Value {
     eval_to_value(expr, &ReductionContext::minimal(500_000, 0), &[]).unwrap()
 }
 
+/// The proposition `expr` evaluates to.
+fn run_prop(expr: &Expr) -> SigmaBoolean {
+    match run_eval(expr) {
+        Value::SigmaProp(prop) => std::sync::Arc::unwrap_or_clone(prop),
+        other => panic!("expected SigmaProp, got {other:?}"),
+    }
+}
+
 fn run_eval_ctx(expr: &Expr, ctx: &ReductionContext<'_>) -> Value {
     eval_to_value(expr, ctx, &[]).unwrap()
 }
@@ -78,7 +86,7 @@ fn run_eval_with_constants(expr: &Expr, constants: &[(SigmaType, SigmaValue)]) -
 fn const_coll_int(vals: Vec<i32>) -> Expr {
     use ergo_ser::sigma_value::CollValue;
     Expr::Const {
-        tpe: SigmaType::SColl(Box::new(SigmaType::SInt)),
+        tpe: SigmaType::coll(SigmaType::SInt),
         val: SigmaValue::Coll(CollValue::Values(
             vals.into_iter().map(SigmaValue::Int).collect(),
         )),
@@ -88,7 +96,7 @@ fn const_coll_int(vals: Vec<i32>) -> Expr {
 fn const_coll_bool(vals: Vec<bool>) -> Expr {
     use ergo_ser::sigma_value::CollValue;
     Expr::Const {
-        tpe: SigmaType::SColl(Box::new(SigmaType::SBoolean)),
+        tpe: SigmaType::coll(SigmaType::SBoolean),
         val: SigmaValue::Coll(CollValue::BoolBits(vals)),
     }
 }
@@ -219,7 +227,7 @@ fn ctx_with_tree_version(version: u8) -> ReductionContext<'static> {
 
 fn eval_value_and_cost(expr: &Expr, ctx: &ReductionContext<'_>) -> (Result<Value, EvalError>, u64) {
     let mut env = Env::new();
-    let mut depth = 0usize;
+    let mut depth = EvalDepth::default();
     let mut cost = CostAccumulator::recording_only();
     let mut trace = None;
     let res = eval_expr(expr, ctx, &[], &mut env, &mut depth, &mut cost, &mut trace);
@@ -293,7 +301,7 @@ fn eval_value_and_cost_consts(
 ) -> (Result<Value, EvalError>, u64) {
     let ctx = ReductionContext::minimal(500_000, 0);
     let mut env = Env::new();
-    let mut depth = 0usize;
+    let mut depth = EvalDepth::default();
     let mut cost = CostAccumulator::recording_only();
     let mut trace = None;
     let res = eval_expr(
@@ -346,7 +354,7 @@ fn poly_identity_lambda() -> Expr {
 
 fn const_some_int(v: i32) -> Expr {
     Expr::Const {
-        tpe: SigmaType::SOption(Box::new(SigmaType::SInt)),
+        tpe: SigmaType::option(SigmaType::SInt),
         val: SigmaValue::Opt(Some(Box::new(SigmaValue::Int(v)))),
     }
 }
@@ -354,7 +362,7 @@ fn const_some_int(v: i32) -> Expr {
 fn const_coll_long(vals: Vec<i64>) -> Expr {
     use ergo_ser::sigma_value::CollValue;
     Expr::Const {
-        tpe: SigmaType::SColl(Box::new(SigmaType::SLong)),
+        tpe: SigmaType::coll(SigmaType::SLong),
         val: SigmaValue::Coll(CollValue::Values(
             vals.into_iter().map(SigmaValue::Long).collect(),
         )),
@@ -404,7 +412,7 @@ fn coll_updated_call_byte_elem(obj: Expr, idx: i32, byte_val: i8) -> Expr {
 fn const_coll_short(vals: Vec<i16>) -> Expr {
     use ergo_ser::sigma_value::CollValue;
     Expr::Const {
-        tpe: SigmaType::SColl(Box::new(SigmaType::SShort)),
+        tpe: SigmaType::coll(SigmaType::SShort),
         val: SigmaValue::Coll(CollValue::Values(
             vals.into_iter().map(SigmaValue::Short).collect(),
         )),
@@ -421,10 +429,10 @@ fn const_short(v: i16) -> Expr {
 fn const_coll_sigma_prop_trivial(vals: Vec<bool>) -> Expr {
     use ergo_ser::sigma_value::CollValue;
     Expr::Const {
-        tpe: SigmaType::SColl(Box::new(SigmaType::SSigmaProp)),
+        tpe: SigmaType::coll(SigmaType::SSigmaProp),
         val: SigmaValue::Coll(CollValue::Values(
             vals.into_iter()
-                .map(|b| SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(b)))
+                .map(|b| SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(b).into()))
                 .collect(),
         )),
     }
@@ -433,7 +441,7 @@ fn const_coll_sigma_prop_trivial(vals: Vec<bool>) -> Expr {
 fn const_sigma_prop_trivial(v: bool) -> Expr {
     Expr::Const {
         tpe: SigmaType::SSigmaProp,
-        val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(v)),
+        val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(v).into()),
     }
 }
 
@@ -471,25 +479,6 @@ fn op_by_index(coll: Expr, idx: Expr) -> Expr {
             default: None,
         },
     )
-}
-
-fn op_extract_register_2_tokens(box_expr: Expr) -> Expr {
-    op(
-        0xC6,
-        Payload::ExtractRegisterAs {
-            input: Box::new(box_expr),
-            reg_id: 2,
-            tpe: SigmaType::SColl(Box::new(SigmaType::STuple(vec![
-                SigmaType::SColl(Box::new(SigmaType::SByte)),
-                SigmaType::SLong,
-            ]))),
-        },
-    )
-}
-
-fn op_opt_get(opt_expr: Expr) -> Expr {
-    // 0xE4 OptionGet — unwrap Option, error if None or non-Option.
-    op(0xE4, Payload::One(Box::new(opt_expr)))
 }
 
 fn coll_patch_call(obj: Expr, from: i32, patch: Expr, replaced: i32) -> Expr {
@@ -582,7 +571,7 @@ fn eval_total(expr: &Expr) -> u64 {
     let cx = ReductionContext::minimal(10_000_000, 0);
     let mut cost = CostAccumulator::recording_only();
     let mut env = Env::new();
-    let mut depth = 0usize;
+    let mut depth = EvalDepth::default();
     let mut trace = None;
     eval_expr(expr, &cx, &[], &mut env, &mut depth, &mut cost, &mut trace).unwrap();
     cost.total().value()

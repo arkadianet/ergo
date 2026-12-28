@@ -10,7 +10,7 @@ use ergo_ser::sigma_type::SigmaType;
 use super::check_arity;
 use crate::evaluator::cost::{add_cost, add_method_cost};
 use crate::evaluator::eval_ctx::EvalCtx;
-use crate::evaluator::types::{EvalError, Value};
+use crate::evaluator::types::{Boxed, EvalError, Value};
 
 // SBox(99).getRegV5 (id 7; regId: Int) — deserializable at all
 // versions (it sits in `SBoxMethods.commonBoxMethods`), but live
@@ -92,10 +92,17 @@ pub(super) fn get_reg(
     // so the None returns inside `CBox.getReg` cost the same.
     add_cost(cx.cost, 0xC6)?;
     let b = crate::evaluator::helpers::resolve_box(&obj_val, cx.ctx)?;
-    if !(0..=9).contains(&idx) {
+    // `i < 0 || i >= registers.length`: a negative index leaves the registers
+    // alone, one past the end forces them.
+    if idx < 0 {
+        return Ok(Value::Opt(None));
+    }
+    if idx > 9 {
+        crate::evaluator::opcodes::box_context::materialize_registers(b, cx.ctx)?;
         return Ok(Value::Opt(None));
     }
     crate::evaluator::opcodes::box_context::read_register_option(
+        &obj_val,
         b,
         idx as u8,
         0xDC,
@@ -168,17 +175,24 @@ pub(super) fn get_var_from_input(
     let Some(ext) = cx.ctx.input_extensions.get(idx) else {
         return Ok(Value::Opt(None));
     };
-    match ext.get(&var_id) {
-        Some((ext_tpe, ext_val)) if *ext_tpe == tpe => {
-            // Same lowering as `0xE3 GetVar` — including the `Tuple`-node
-            // (0x86) provenance case, which Scala hands back as a `Coll`.
-            let val = crate::evaluator::opcodes::box_context::extension_var_value(
-                ext_tpe, ext_val, cx.ctx,
-            )?;
-            Ok(Value::Opt(Some(Box::new(val))))
-        }
-        _ => Ok(Value::Opt(None)),
+    let Some((ext_tpe, ext_val)) = ext.get(&var_id) else {
+        return Ok(Value::Opt(None));
+    };
+    // The variable's type is read and converted before it is compared.
+    crate::evaluator::helpers::check_stored_type(ext_tpe)?;
+    if *ext_tpe != tpe {
+        return Ok(Value::Opt(None));
     }
+    // Same lowering as `0xE3 GetVar` — including the `Tuple`-node (0x86)
+    // provenance case, which Scala hands back as a `Coll`.
+    let val = crate::evaluator::opcodes::box_context::extension_var_value(
+        ext_tpe,
+        ext_val,
+        cx.ctx.inputs.get(idx),
+        var_id,
+        cx.ctx,
+    )?;
+    Ok(Value::Opt(Some(Boxed::from(val))))
 }
 
 // SHeader(104).checkPow(16): zero-arg, normally emitted as a 0xDB

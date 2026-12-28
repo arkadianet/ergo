@@ -24,8 +24,8 @@ pub struct ValueEntry {
     pub value: String,
 }
 
-#[derive(Default)]
-struct Recorder {
+#[derive(Clone, Default)]
+pub(crate) struct Recorder {
     ids: HashMap<usize, u64>,
     entries: Vec<ValueEntry>,
 }
@@ -52,6 +52,24 @@ pub fn enable(root: &Expr) {
 /// evaluated several times — a lambda body — appears several times).
 pub fn take() -> Option<Vec<ValueEntry>> {
     TRACE.with(|t| t.borrow_mut().take().map(|r| r.entries))
+}
+
+/// Entries recorded so far on this thread, to return to with [`take_until`].
+pub(crate) fn len() -> usize {
+    TRACE.with(|t| t.borrow().as_ref().map_or(0, |r| r.entries.len()))
+}
+
+/// Stop recording, dropping the entries after the first `len`.
+pub(crate) fn take_until(len: usize) -> Option<Recorder> {
+    TRACE.with(|t| t.borrow_mut().take()).map(|mut recorder| {
+        recorder.entries.truncate(len);
+        recorder
+    })
+}
+
+/// Continue `recorder` on this thread.
+pub(crate) fn resume(recorder: Option<Recorder>) {
+    TRACE.with(|t| *t.borrow_mut() = recorder);
 }
 
 /// Record `value` for `expr` if a recording is active and the node is

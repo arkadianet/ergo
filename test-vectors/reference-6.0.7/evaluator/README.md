@@ -5,6 +5,11 @@ sigma-state 6.0.7. The test uses the node's production transaction parser and
 validator; decode errors and evaluation errors are both rejection verdicts.
 The neighboring `.jvm.tsv` files are independent oracle output, in fixture order.
 
+Where ergo 6.0.9 gives another verdict or cost (`substConstants`,
+`deserializeTo`, `powHit`, `checkPow`, `slice`), the row and `expected` are
+those of 6.0.9 (v6.0.9-candidate ec2e69c5e4, sigma-state 6.0.10), from the same
+oracle. The same holds for `../check-pow` and `../serialization`.
+
 Regenerate from the repository root with the JVM toolchain loaded:
 
 ```bash
