@@ -582,8 +582,8 @@ cases differ:
   the chunk download) is reported as soon as `sync_state` is `stalled`.
 - The search for a state snapshot is also reported when the headers are complete
   and the bootstrap started more than five minutes ago.
-- Within 720 blocks of its target, the block step is reported only while
-  `sync_state` is `stalled`.
+- With 720 or fewer left, or before a target is known, the header and block
+  steps are reported only while `sync_state` is `stalled`.
 
 A hidden tab makes no requests, and an untouched one polls less often. An answer
 with an error code is named as such, and a `429` as the request limit. Neither
