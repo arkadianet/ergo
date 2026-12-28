@@ -6,8 +6,13 @@ export function erg(nanoErg) {
   const n = BigInt(nanoErg);
   const whole = n / NANO;
   const frac = (n % NANO).toString().padStart(9, '0');
-  return `${whole}.${frac}`.replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '.0');
+  return `${whole.toLocaleString('en-US')}.${frac}`.replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '.0');
 }
+
+// Text somebody else chose (a peer's or a token's name) without the characters
+// that reorder or hide what stands next to it.
+const HIDDEN = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g;
+export const plainText = (text) => (typeof text === 'string' ? text.replace(/[\t\n\r]+/g, ' ').replace(HIDDEN, '') : text);
 
 export function bytes(b) {
   if (b == null) return '—';

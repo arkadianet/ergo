@@ -4,7 +4,7 @@
 // Live connect/disconnect from WS `peers`; HTTP samples traffic and IP lookups.
 import { api } from './api-client.js';
 import { makeTable, copyBtn } from './table.js';
-import { num, dur, bytes } from './format.js';
+import { num, dur, bytes, plainText } from './format.js';
 import { createChannelSub } from './ws-client.js';
 
 let root = null;
@@ -47,8 +47,8 @@ function sampleTraffic(peers) {
 function stacked(primary, secondary) {
   const node = document.createElement('span');
   node.className = 'peer-stack';
-  node.append(span(primary || '—'));
-  if (secondary) node.append(span(secondary, 'var(--tx3)'));
+  node.append(span(plainText(primary) || '—'));
+  if (secondary) node.append(span(plainText(secondary), 'var(--tx3)'));
   return node;
 }
 
@@ -144,7 +144,7 @@ const COLS = [
   { key: 'network', label: 'Network', width: 130, primary: true, render: (r) => stacked(r.network?.country || r.network?.country_code, r.network?.organization || (r.network?.asn ? `AS${r.network.asn}` : null)), sort: (r) => r.network?.country || '' },
   { key: 'dir', label: 'Direction', width: 64, render: dirNode, sort: (r) => r.direction },
   { key: 'state', label: 'State', width: 78, render: stateNode, sort: (r) => r.state },
-  { key: 'height', label: 'Height', width: 92, primary: true, align: 'right', render: heightNode, sort: (r) => r.peer_height ?? -1 },
+  { key: 'height', label: 'Height', width: 104, primary: true, align: 'right', render: heightNode, sort: (r) => r.peer_height ?? -1 },
   { key: 'in', label: 'Received', width: 80, align: 'right', render: (r) => stacked(bytes(r.bytes_in), rateText(r.rate_in)), sort: (r) => r.bytes_in ?? -1 },
   { key: 'out', label: 'Sent', width: 80, align: 'right', render: (r) => stacked(bytes(r.bytes_out), rateText(r.rate_out)), sort: (r) => r.bytes_out ?? -1 },
   { key: 'score', label: 'Penalty', width: 56, align: 'right', render: (r) => num(r.details?.effective_score ?? r.score), sort: (r) => r.details?.effective_score ?? r.score },
@@ -159,7 +159,7 @@ function kv(label, value) {
   l.textContent = label;
   const v = document.createElement('span');
   if (value instanceof Node) v.append(value);
-  else v.textContent = value ?? '—';
+  else v.textContent = plainText(value) ?? '—';
   r.append(l, v);
   return r;
 }
@@ -171,7 +171,7 @@ function renderDetail(p) {
   grid.className = 'drawer-grid peer-detail';
   const copied = (value) => {
     if (!value) return 'Not advertised';
-    const node = span(value);
+    const node = span(plainText(value));
     node.append(' ', copyBtn(value));
     return node;
   };
@@ -330,6 +330,7 @@ function topList(peers, name, limit = 3) {
   const body = document.createElement('div');
   body.className = 'comp__agents';
   const ranked = [...counts].sort((a, b) => b[1] - a[1]);
+  if (!ranked.length) body.append(span('No peers', 'var(--tx3)'));
   const shown = ranked.slice(0, limit);
   const rest = ranked.slice(limit).reduce((sum, [, n]) => sum + n, 0);
   if (rest) shown.push([`Other (${ranked.length - limit})`, rest]);
@@ -378,7 +379,7 @@ function renderComp(peers) {
       { frac: ahead / total, color: 'var(--blue)' },
       { frac: near / total, color: 'var(--green)' }, { frac: behind / total, color: 'var(--yellow)' }, { frac: unknown / total, color: 'var(--tx4)' },
     ], [...(ahead ? [[`${ahead} ahead`, 'var(--blue)']] : []), [`${near} within ${BEHIND_BLOCKS - 1} blocks`, 'var(--green)'], [`${behind} behind`, 'var(--yellow)'], ...(unknown ? [[`${unknown} not reported`, 'var(--tx4)']] : [])])),
-    compCell('Clients', topList(peers, (p) => (p.agent || '').split('/').slice(0, 2).join('/'))),
+    compCell('Clients', topList(peers, (p) => (plainText(p.agent) || '').split('/').slice(0, 2).join('/'))),
     compCell('Countries', topList(peers, (p) => p.network?.country || p.network?.country_code)),
   );
 }
@@ -400,11 +401,12 @@ async function fullRefresh() {
   refresh.disabled = true;
   refresh.textContent = 'Refreshing…';
   try {
-    const [peers, status] = await Promise.all([api.peers(), api.status()]);
+    const [peers, status] = await Promise.all([api.peers(), api.status().catch(() => null)]);
     if (status) ourHeight = status.best_header_height ?? null;
     const error = root.querySelector('[data-error]');
     if (!Array.isArray(peers)) {
-      error.textContent = 'Could not refresh peers. Showing the last available data; use Refresh peers to try again.';
+      error.textContent = lastPeers.length ? 'Could not refresh peers. Showing the last available data.' : 'Peers could not be read. Retrying automatically.';
+      if (!lastPeers.length) root.querySelector('[data-results]').textContent = '';
       error.hidden = false;
       return;
     }

@@ -528,7 +528,8 @@
   margin-top: var(--space-2);
 }
 .peer-stack { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
-.peer-stack > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Names wrap; a peer can send 255 characters, and the row's details show all. */
+.peer-stack > span { overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
 .peer-stack > span + span { font-size: var(--fs-sm); }
 .peer-detail { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .peer-detail section { min-width: 0; }
@@ -1652,7 +1653,8 @@ a.btn { text-decoration: none; }
 .mining-reward__amounts dt { color: var(--tx2); font-size: var(--fs-xs); line-height: 1.5; }
 .mining-reward__amounts dd { margin: var(--space-2) 0 0; color: var(--tx); font-family: var(--mono); font-size: var(--fs-lg); overflow-wrap: anywhere; }
 .mining-reward__note { margin: 0; color: var(--tx3); font-size: var(--fs-xs); line-height: 1.6; }
-.mn-network .mining-reward { grid-column: 1 / -1; }
+.mn-network .mining-reward { grid-column: 1 / -1; border-top: 0; }
+.policy-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: var(--space-6); margin-block: var(--space-6); }
 .ov-rent { margin-top: var(--space-5); padding: var(--space-6); }
 .ov-rent__head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-5); flex-wrap: wrap; }
 .ov-rent__status, .ov-rent__label, .ov-rent__detail { color: var(--tx3); font-size: var(--fs-xs); line-height: 1.6; }
@@ -2076,6 +2078,8 @@ a.btn { text-decoration: none; }
 /* The last card takes up the difference, so both columns end on one line. */
 .ov-workspace { align-items: stretch; }
 .ov-column > :last-child { flex: 1; }
+.ov-column:empty { display: none; }
+.ov-workspace:has(> .ov-column:empty) { grid-template-columns: minmax(0, 1fr); }
 .ov-resources .panel__body { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: var(--space-5) var(--space-7); }
 .ov-resources .ov-kv { flex-direction: column; gap: var(--space-2); }
 .ov-resources .ov-kv > :last-child { text-align: left; font: 550 var(--fs-lg) var(--sans); font-variant-numeric: tabular-nums; }
@@ -2183,6 +2187,7 @@ a.btn { text-decoration: none; }
 /* ---- Tables and search ---- */
 .dtable__head, .dtable__row { gap: var(--space-6); }
 .ex-status { min-height: 0; margin: 0; }
+.ex-status::first-letter { text-transform: uppercase; }
 .ex-status:not(:empty) { margin-bottom: var(--space-5); font-size: var(--fs-sm); }
 .search-help { margin-bottom: var(--space-6); }
 .mn-network .ov-kv { justify-content: flex-start; }
