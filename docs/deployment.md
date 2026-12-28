@@ -119,6 +119,7 @@ In an archive, the build packages the archive's own programs and compiles
 nothing. In a source checkout it compiles the source, which needs several
 gigabytes of memory and takes a while. To update, extract the newer archive or
 update the checkout, then run the first command again. The data volume stays.
+Take your changes to `deploy/ergo-node.container.toml` along to the new archive.
 
 A release can also have a published image, `ghcr.io/arkadianet/ergo-node:VERSION`,
 for amd64 and arm64. 0.17.0 and earlier have none. Name it with its digest:
