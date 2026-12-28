@@ -1882,7 +1882,7 @@ a.btn { text-decoration: none; }
 .wallet-assets-toolbar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-5); margin: var(--space-4) 0; }
 .wallet-assets-toolbar .input { width: min(380px, 70%); }
 .wallet-asset { display: grid; grid-template-columns: 34px minmax(0, 1fr) minmax(100px, .65fr) auto; align-items: center; gap: var(--space-5); padding: var(--space-5) 0; border-bottom: 1px solid var(--bd2); }
-.wallet-asset__mark { display: grid; place-items: center; width: 32px; height: 32px; border: 1px solid var(--bd); border-radius: var(--radius-lg); font-family: var(--mono); font-size: var(--fs-xs); color: var(--accent); background: var(--s3); }
+.wallet-asset__mark { display: grid; place-items: center; width: 32px; height: 32px; border: 1px solid var(--bd); border-radius: var(--radius-lg); font-family: var(--mono); font-size: var(--fs-xs); color: var(--tx2); background: var(--s3); }
 .wallet-asset__identity { min-width: 0; }
 .wallet-asset__identity > strong { color: var(--tx); font-weight: 550; font-size: var(--fs-md); overflow-wrap: anywhere; }
 .wallet-asset__identity > div { display: flex; align-items: center; gap: var(--space-2); margin-top: var(--space-1); color: var(--tx3); font-size: var(--fs-xs); }
