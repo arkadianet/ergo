@@ -60,6 +60,7 @@ use ergo_ser::address::NetworkPrefix;
 
 mod assets;
 mod compat_limits;
+mod delivery;
 mod handlers;
 mod http;
 mod openapi;
@@ -1070,6 +1071,7 @@ fn router_with_mempool_and_security_and_inventory_and_wallet_moved(
                 next.run(req)
             },
         ))
+        .layer(from_fn(delivery::deliver))
         .layer(from_fn(spa_security_headers))
         .layer(from_fn(answer_panic))
         .layer(
@@ -1161,29 +1163,42 @@ fn wallet_ui_router(wallet_moved: Option<&str>) -> Router {
         .route("/wallet/ui/wallet.js", get(moved))
 }
 
-/// Strict response headers for the mnemonic-bearing SPA surfaces (applied by
-/// `spa_security_headers`). `Cache-Control: no-store` is a bfcache mitigation,
-/// not a hard guarantee — some browsers retain bfcache snapshots regardless.
-/// The web fonts are self-hosted (see `web.rs`), so `default-src 'self'` does
-/// not block them.
-///
-/// `cache_sensitive` gates the no-store trio: HTML/JS/CSS can carry secrets or
-/// secret-adjacent logic, but the fonts are inert public binaries — for those
-/// the handler's `immutable` caching must survive (352 KB of Inter refetched on
-/// every reload is pure waste), while CSP/Referrer-Policy still apply.
-fn apply_strict_static_headers(headers: &mut HeaderMap, cache_sensitive: bool) {
+/// How long a browser may keep one of the dashboard's files.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StaticFile {
+    /// The page. It holds what the operator typed, the API key included, so no
+    /// copy of it is kept. `no-store` is a bfcache mitigation, not a hard
+    /// guarantee: some browsers keep snapshots regardless.
+    Document,
+    /// Scripts and stylesheets, the same for every reader. A browser keeps them
+    /// and asks before each use whether they changed (`delivery`), so an
+    /// updated node never runs with the old ones.
+    Code,
+    /// Fonts never change under their name; the handler marks them immutable.
+    Font,
+}
+
+/// Response headers of the dashboard's own files. The fonts are self-hosted
+/// (see `web.rs`), so `default-src 'self'` does not block them.
+fn apply_strict_static_headers(headers: &mut HeaderMap, file: StaticFile) {
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
             "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'",
         ),
     );
-    if cache_sensitive {
-        headers.insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("no-store, no-cache, must-revalidate"),
-        );
-        headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    match file {
+        StaticFile::Document => {
+            headers.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("no-store, no-cache, must-revalidate"),
+            );
+            headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+        }
+        StaticFile::Code => {
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        }
+        StaticFile::Font => {}
     }
     headers.insert(
         header::REFERRER_POLICY,
@@ -1191,27 +1206,19 @@ fn apply_strict_static_headers(headers: &mut HeaderMap, cache_sensitive: bool) {
     );
 }
 
-/// The dashboard SPA at `/` now hosts the wallet section (it renders mnemonics
-/// during init), so the SPA document and its static assets carry the same
-/// strict headers as the legacy `/wallet/ui` bundle did. Scoped by path so the
+/// The dashboard and its files carry strict headers. Scoped by path so the
 /// `/swagger*` pages (which load Swagger-UI from a CDN), `/api/*` and `/metrics`
 /// are unaffected.
 async fn spa_security_headers(req: Request, next: Next) -> Response {
-    let (is_spa, is_font) = {
-        let p = req.uri().path();
-        let is_font = p.starts_with("/fonts/");
-        (
-            p == "/"
-                || p == "/index.html"
-                || p.starts_with("/js/")
-                || is_font
-                || p.ends_with(".css"),
-            is_font,
-        )
+    let file = match req.uri().path() {
+        "/" | "/index.html" => Some(StaticFile::Document),
+        path if path.starts_with("/fonts/") => Some(StaticFile::Font),
+        path if delivery::is_code_asset(path) => Some(StaticFile::Code),
+        _ => None,
     };
     let mut resp = next.run(req).await;
-    if is_spa {
-        apply_strict_static_headers(resp.headers_mut(), !is_font);
+    if let Some(file) = file {
+        apply_strict_static_headers(resp.headers_mut(), file);
     }
     resp
 }

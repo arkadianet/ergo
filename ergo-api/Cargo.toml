@@ -22,6 +22,8 @@ serde_json         = { workspace = true }
 hex                = { workspace = true }
 k256               = { workspace = true }
 blake2             = { workspace = true }
+# gzip for the dashboard's own traffic (`server/delivery.rs`).
+flate2             = { workspace = true }
 subtle             = { workspace = true }
 hmac               = { workspace = true }
 sha2               = { workspace = true }
