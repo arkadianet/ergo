@@ -1,7 +1,7 @@
 // Pure interpretation of operator evidence. Log severity describes an occurrence,
 // not a current health verdict. Only status/coded lifecycle evidence establishes
 // recovery; neither silence nor a reconnect can do so.
-import { blockRejectionState } from './node-guidance.js';
+import { blockRejectionState, isConnecting } from './node-guidance.js';
 
 export const BUFFER_CAP = 2048;
 const BYTE_CAP = 4 * 1024 * 1024;
@@ -56,14 +56,8 @@ const subsystems = [
   ['wallet', 'Wallet'], ['mining', 'Mining'], ['indexer', 'Index'], ['p2p', 'Network'],
   ['mempool', 'Mempool'], ['sync', 'Sync'], ['state', 'Storage'], ['api', 'API'], ['sigma', 'Validation'], ['validation', 'Validation'],
 ];
-// Messages a healthy first sync is expected to log. They name a different peer
-// and height each time, so they group by message and stay out of the warnings.
-const EXPECTED_DURING_SYNC = ['deferring far-ahead orphan header'];
-const isExpected = (record) => EXPECTED_DURING_SYNC.some((text) => record.message.toLowerCase().startsWith(text));
-
 // Height and reason, so a row explains itself before it is opened.
-function detailOf(record, fields) {
-  if (isExpected(record)) return 'Expected during the first sync. The header is fetched again when the chain reaches it.';
+function detailOf(fields) {
   const parts = [];
   if (Number.isFinite(fields.height)) parts.push(`Height ${fields.height}`);
   const reason = fields.reason ?? fields.error ?? fields.err;
@@ -84,16 +78,14 @@ export function describeRecord(record) {
   if (code.startsWith('storage_error')) title = 'Storage operation failed';
   else if (code === 'ad_proofs_mismatch') title = 'Block proof did not match';
   title = title.charAt(0).toUpperCase() + title.slice(1);
-  const expected = isExpected(record);
-  const routine = expected || record.level === 'INFO' && ['heartbeat tick', 'node_gauges', 'chain progress'].includes(record.message);
-  return { title, subsystem, code, state, routine, expected, detail: detailOf(record, fields), level: expected ? 'INFO' : record.level };
+  const routine = record.level === 'INFO' && ['heartbeat tick', 'node_gauges', 'chain progress'].includes(record.message);
+  return { title, subsystem, code, state, routine, detail: detailOf(fields), level: record.level };
 }
 
 // Preserve identity and reason exactly. Only timing/counter mechanics are
 // ignored in the grouping key; their original values remain in every record.
 const volatile = new Set(['age_ms', 'elapsed_ms', 'duration_ms', 'latency_ms', 'attempt', 'retry_count', 'rel_ms']);
 function fingerprint(record) {
-  if (isExpected(record)) return JSON.stringify([record.target, record.message]);
   const fields = Object.entries(record.fields).filter(([k]) => !volatile.has(k)).sort(([a], [b]) => a.localeCompare(b));
   return JSON.stringify([record.target, record.level, record.message, fields]);
 }
@@ -138,7 +130,7 @@ export function currentIssues(status, indexer, stall = status?.sync_state === 's
   if (status.apply_wedged) add('apply', 'Block processing is taking too long', 'The live processing threshold has been exceeded.', 'Inspect processing and storage evidence; a responsive API does not establish chain progress.');
   if (status.shadow?.diverged) add('shadow', 'Reference validation diverged', `${status.shadow.diverged.kind || 'Divergence'} at height ${status.shadow.diverged.height ?? 'unknown'}.`, 'Compare the full block IDs and reference-node evidence.');
   if (blockRejectionState(status) === 'unresolved') add('rejection', 'Block rejection needs review', status.last_block_apply_error.reason || 'The applied chain has not advanced beyond the rejected height.', 'Inspect the rejected block and its reason. Recovery requires applied blocks beyond the rejected height.');
-  if (status.peer_count === 0 || status.sync_state === 'disconnected') add('network', 'No peer connections', 'The node cannot follow the network without connected peers.', 'Check the Peers page, network connectivity and configured peer addresses.', 'warn');
+  if (!isConnecting(status) && (status.peer_count === 0 || status.sync_state === 'disconnected')) add('network', 'No peer connections', 'The node cannot follow the network without connected peers.', 'Check the Peers page, network connectivity and configured peer addresses.', 'warn');
   if (stall === 'stopped') add('sync', 'Chain sync has stalled', 'No recent sync progress has been seen.', 'Check peer connectivity and block-processing warnings.', 'warn');
   if (indexer?.status === 'halted') add('index', 'Search indexing is halted', indexer.haltReason || 'Chain search may be incomplete.', 'Inspect index errors and repair state. Block sync and indexing recover separately.');
   if (indexer?.repair?.pending) add('repair', 'Search index repair is running', 'Indexed results may be incomplete while repair is pending.', 'Watch index progress and retain any repair errors.', 'warn');

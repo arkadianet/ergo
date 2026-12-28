@@ -12,7 +12,7 @@ use ergo_p2p::peer::{PeerId, Penalty};
 use ergo_ser::modifier_id::ExpectedSections;
 use ergo_state::{ChainStateRead, HeaderSectionStore};
 use rayon::prelude::*;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::coordinator::{Action, SyncCoordinator};
 use crate::header_proc::{self, HeaderProcessError, ProcessedHeader};
@@ -787,7 +787,8 @@ impl SyncExecutor {
 
         coordinator.forget_received_modifier(&header_id);
         let best = store.chain_state_meta().best_header_height;
-        warn!(
+        // Expected during the first sync: peers announce headers of their tip.
+        debug!(
             height,
             best_header_height = best,
             peer = %peer,

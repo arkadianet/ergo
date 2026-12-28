@@ -104,16 +104,8 @@ test('evidence export round-trips hostile messages and includes scope metadata',
   assert.equal(lines[1].message, records[0].message);
 });
 
-test('messages expected during the first sync form one informational group', () => {
-  const orphan = (seq) => record(seq, { target: 'ergo_sync::executor', message: 'deferring far-ahead orphan header; not parent-walking during IBD', fields: { peer: `192.0.2.${seq}:9030`, height: 900000 + seq, code: 33 } });
-  const records = [orphan(1), orphan(2), orphan(3)];
-  const groups = groupRecords(records);
-  assert.equal(groups.length, 1);
-  assert.equal(groups[0].level, 'INFO');
-  assert.equal(groups[0].code, '', 'a bare numeric code is not shown');
-  assert.deepEqual(groups[0].records.map(r => r.fields.height), [900001, 900002, 900003]);
-  assert.equal(filterRecords(records, { level: 'highlights' }).length, 0);
-  assert.equal(filterRecords(records, { routine: true }).length, 3);
+test('a bare numeric code is not shown', () => {
+  assert.equal(describeRecord(record(1, { fields: { code: 33 } })).code, '');
 });
 
 test('a row names the height and reason it was logged with', () => {
