@@ -1796,14 +1796,6 @@ a.btn { text-decoration: none; }
 .ov-chain-empty strong { font-weight: 550; color: var(--tx); }
 .ov-chain-empty p { margin-bottom: 0; }
 
-@media (max-width: 1100px) {
-  .ov-workspace { grid-template-columns: minmax(0, 1fr); }
-  .ov-workspace > .ov-column:first-child { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
-  .ov-event-panel { grid-column: 1 / -1; }
-}
-@media (max-width: 600px) {
-  .ov-workspace > .ov-column:first-child { display: flex; align-items: stretch; }
-}
 @container (max-width: 480px) {
   .ov-chain-stats { gap: var(--space-4); }
   .ov-chain-stats dd { font-size: var(--fs-xl); }
@@ -1837,7 +1829,8 @@ a.btn { text-decoration: none; }
 .mining-work__metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-6) var(--space-5); margin: var(--space-3) 0; padding-block: var(--space-5); border-top: 1px solid var(--bd2); }
 .mining-work__metric { min-width: 0; }
 .mining-work__metric dt, .mining-work__metric small { color: var(--tx3); font-size: var(--fs-xs); line-height: 1.5; }
-.mining-work__metric dd { margin: var(--space-2) 0; color: var(--tx); font-size: var(--fs-xl); font-weight: 550; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.mining-work__metric dd { margin: 0; }
+.mining-work__metric strong { display: block; margin: var(--space-2) 0; color: var(--tx); font-size: var(--fs-xl); font-weight: 550; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .mining-work__metric small { display: block; }
 .mining-work__gauge { height: 3px; background: var(--bd2); border-radius: var(--radius-sm); margin-top: var(--space-4); }
 .mining-work__gauge > div { height: 100%; border-radius: inherit; background: var(--accent); }

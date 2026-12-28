@@ -317,7 +317,8 @@ function renderMiners() {
 function render() {
   if (!els) return;
   // While headers are still arriving these figures describe that past height.
-  const asOf = syncing && tip?.best_header?.timestamp_unix_ms
+  const headerAge = Date.now() - (tip?.best_header?.timestamp_unix_ms || Infinity);
+  const asOf = syncing && headerAge > 6 * 3_600_000
     ? `Chain figures are as of block ${num(tip.best_header.height)}, ${blockTime(tip.best_header.timestamp_unix_ms)}, not today's network.` : '';
   els.sub.textContent = asOf || (stats ? `${num(stats.blocks)} headers through height ${num(stats.tip_height)}` : '');
   const off = identity?.mining === false;
