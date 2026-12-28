@@ -16,20 +16,33 @@ infrastructure.
 
 ## [Unreleased]
 
-A node started from a NiPoPoW proof and a UTXO snapshot now syncs through to the tip and can be restarted on the way. A transaction one peer fails to deliver is fetched from another.
+**This version contains security fixes and the rules that are new in the Scala node 6.0.9. Everyone who runs a node or the wallet daemon should upgrade.**
 
-The REST API gets connection deadlines, a request budget on its Scala-compatible routes and size limits on `/blockchain` pages. Config keys that have no effect are named at startup.
+Syncing is more reliable with few peers and with large blocks. A node started from a NiPoPoW proof and a UTXO snapshot syncs through to the tip and can be restarted on the way.
 
-The dashboard shows what the node is doing while it syncs, follows the system's light or dark setting and uses far less data.
+Recent blocks are applied in about half the time, and a node at the tip uses less CPU time and writes less to the disk.
+
+The dashboard shows what the node is doing while it syncs, follows the system's light or dark setting and uses far less data. The REST API gets connection deadlines, a request budget on its Scala-compatible routes and size limits on `/blockchain` pages.
 
 Releases are signed with build provenance and come with `.deb` packages. Alert rules, a Grafana dashboard and an nginx example are new.
 
 Upgrade notes:
 
-- A config that started 0.17.0 starts this version. Look for `unknown key in the config file` in the log: such a key never had an effect.
+- **Upgrade now.** Block rule 126 of the Scala node 6.0.9 applies since height 1,948,240, which mainnet passed on 28 December 2026. Apart from the next point, the other rules of 6.0.9 have no start height and hold from the first start. A node on an older version can end up on another chain.
+- **`startsWith` and `endsWith` on collections end at height 1,951,593**, about 2 January 2027. From that block on a script that evaluates one of them fails, and the box it guards can be spent only on a path that does not. The compiler no longer accepts them.
+- Configurations and data directories of 0.17.0 keep working. Look for `unknown key in the config file` in the log: such a key never had an effect.
 - Clients on another host, on the host of the Docker Compose setup, or behind one NAT address share 200 request tokens per second (burst 1000) on the Scala-compatible routes and 128 connections. For more requests, let a client send an `api_key` or raise `compat_refill_per_sec` and `compat_burst` in `[api.limits]`. For more connections, raise `max_connections_per_ip` in `[api.http]`, and `max_connections` (512) with it when it would be the smaller one; an `api_key` does not lift these caps. Loopback clients, a reverse proxy on the same host included, have no request budget there, unless both `local_reverse_proxy` and `local_reverse_proxy_compat_budget` are set in `[api]`.
 - Installing the `.deb` over a manual installation changes nothing about the running node until you remove the old unit and binary. The [deployment guide](docs/deployment.md#debian-and-ubuntu-package) lists the commands. Configuration and data stay where they are.
 - An API client that keeps a connection idle for more than 75 seconds has to reconnect, or `[api.http] idle_timeout_secs` has to be raised.
+- A client of the native compile route has to accept an answer without `p2sh_address`, and a client of `/blocks` an `adProofs` that is `null`.
+- A client of `/api/v1/transactions/submit` or `check` has to accept `409` for a transaction the pool already holds, and `503` from a node that is not ready, is busy or has a full pool. These were `400`.
+- `/wallet/payment/send` and `/wallet/transaction/send` answer `400` with the reason when the node refuses the transaction; it was `500`. `/blocks/chainSlice` answers `400` for a range above 16,384 headers, and `/api/v1/wallet/mnemonic/verify` answers `409` while the wallet is locked; both were `200`.
+- A wallet scan that compares a `Long` value now matches `Long` registers and no longer `Int` ones. Change a scan that is meant for an `Int` register to an `Int` value, and start a rescan to find earlier boxes.
+- With the new systemd unit, a listen port below 1024 needs the drop-in shown in the deployment guide.
+- Peers now see this node's release in its agent name, such as `ergo-rust/0.18.0`. To keep it to yourself, set `[node] agent_name` to any name other than `ergo-rust`.
+- A pruned node (`blocks_to_keep` above 0) frees the space of old blocks that earlier versions kept, in small steps while it is at the tip. The database file does not shrink; the space is used again. A node that was a full archive before keeps its old blocks.
+- Blocks an earlier version rejected are validated again at the first start. A node that stood on another branch because of such a rejection returns to the chain with the most work by itself, within the rollback window. For the rest, `ergo-node repair` lists what it finds; see `docs/operator-recovery.md`.
+- A node whose state database fails, for example on a full disk, now exits with status 1. Let the service manager restart it, as the systemd unit does.
 
 ### Added
 
@@ -42,45 +55,120 @@ Upgrade notes:
 - **`[api.http]`: deadlines and caps for API connections.** The listener closes a connection that does not finish its headers in 15 s or its body in 60 s, does not start its next request in 75 s, or reads nothing of a response for 300 s. It holds at most 512 connections, 128 per client address other than loopback. Connections used to stay open as long as the client kept them, in any number. Requests being answered, WebSockets and downloads that make progress have no deadline.
 - **A request budget per client address on the Scala-compatible routes.** `/info`, `/blocks*`, `/blockchain/*`, `/transactions*`, `/utxo/*`, `/peers/*`, `/nipopow/*`, `/script/*`, `/utils/*`, `/emission/*`, `/api/v1/indexer/status` and `/api/v1/transactions/{txId}/detail` answer `429` with `Retry-After` above it, and a read that asks for many rows costs more. `[api.limits] compat_refill_per_sec` (200) and `compat_burst` (1000) set the size. Loopback clients, requests with a configured `api_key`, and the key-gated routes, `/mining/*` included, are not charged. With `[api] local_reverse_proxy = true`, `local_reverse_proxy_compat_budget = true` charges the clients behind that proxy, as one.
 - **Work and size budgets for `/blockchain` pages.** `[api] max_index_scan_rows` (5,000,000) limits the index entries an unspent page examines, `max_storage_rent_rows` (1,000,000) the boxes in a storage-rent height range, and `max_index_response_bytes` (64 MiB) the size of a page. A request above one answers `400` naming the setting. On mainnet this refuses the unspent page of the miner fee contract and storage-rent ranges reaching more than about a year ahead.
+- **`[node] ad_proofs_suffix_length`** sets how many blocks behind the best header keep their AD proof on a UTXO node. The default is 114,688 as before; `-1` stores none. A UTXO node does not need stored proofs to validate blocks. When the key is set, to any value, proofs already stored are removed once they leave the suffix: in small steps while the node is at the tip, without delaying startup or block application. The database file does not shrink, but the space is used again. `/blocks/{id}` answers `adProofs: null` for such a block. Without the key nothing is removed. Digest nodes keep their proofs.
 - **The dashboard's Overview names the running sync step**: headers, state snapshot, blocks or search index, with its count, speed and time left. The header target is the median height peers report, or an estimate from block times. Genesis sync used to show "applying historical blocks" at 0% while headers arrived, and a snapshot download showed no progress and then a sync stall.
 - **A "Follow system" theme, now the default** for a browser without a saved choice. The wallet daemon's page follows the system too.
 
 ### Changed
 
-- **Transactions whose scripts verify an AVL+ proof taller than 255 levels are declined by the mempool, block assembly and signing.** A digest cannot describe a taller tree. The reason is `script_policy`, and the sending peer is not penalized. Block validation still accepts them, up to its bound of 12,000.
+- **The script rules and costs that are new in the Scala node 6.0.9 are in this version.** Several checks are stricter, and some operations cost more. If you wrote a contract that came close to a limit, test it again. All mainnet blocks up to height 1,948,243 pass.
+- **Block rule 126 (`txUnreadableOutput`) applies from height 1,948,240**, on every network, and miners can vote it off. The mempool and block assembly decline such a transaction at every height (`output_policy`), without a penalty for the sending peer.
+- **The mempool, block assembly, signing and the script API have limits of their own for scripts and transactions.** Recorded mainnet transactions stay far below them. The reason is `script_policy`, `output_policy` or `serialized_form` (`too_deep` or `cost_limit` in the script API), and the sending peer is not penalized. This is local policy; blocks are judged by the consensus rules alone.
+- **The mempool and block assembly leave spends of scripts whose version this node does not know to updated nodes.** This has no effect until the network activates a newer script version. The reason is `script_policy`, and the sending peer is not penalized. Block validation is unchanged.
+- **The miner checks the finished block before it publishes work on it.** A transaction that fails there is left out and the block is built again.
+- **A mined block is announced after this node has applied it**, not before.
+- **Bootstrap from a NiPoPoW proof checks more, and falls back to ordinary header sync.** Nodes without `nipopow_bootstrap = true` are not affected. Still compare the node with one you trust.
+  - If 10 minutes after the first request the proofs received cannot be used, the node syncs all headers from genesis. A data directory with headers from ordinary sync and no full block no longer makes the node refuse to start; header sync continues.
+  - The node uses a proof once `p2p_nipopows` proofs from different addresses confirm it, itself included.
+  - On a UTXO node the setting needs `utxo_bootstrap = true` as well. Without it the node applies every block from genesis and needs all headers, so it syncs them the ordinary way and logs a warning.
+- **A UTXO node no longer stores an AD proof that is too large for one P2P message** (8,194,263 bytes). `/blocks/{id}` answers `adProofs: null` for such a block.
+- **The node follows a limited number of branches beside the best one.** The others are taken once the chain needs them.
+- **`[mempool] per_peer_cost_budget` counts per address and lasts until the next block.** An IPv6 /48 network counts as one address.
+- **The handshake announces protocol version 6.0.9 and the node's release.** The agent name is `ergo-rust/` and the version of the binary while `[node] agent_name` is not set or is `ergo-rust`. A name the operator chose is announced as it is.
+- **A pooled transaction is announced again together with the pooled transactions it builds on**, parents first, up to 100 in all. The transactions announced least recently are chosen, so every one has its turn.
+- **`/utils/seed/{length}` takes 0 to 1,024 bytes** (it was 1 to 8,192) **and `/utils/ergoTreeToAddress` at most 8,192 characters**, as the Scala node 6.0.9 does.
+- **A node whose state database can no longer be written stops.** It logs the cause and the free disk space and exits with status 1, so that a service manager can restart it. The next start continues from the last stored block.
+- **New data directories and databases are readable and writable by their owner alone** (modes `0700` and `0600` on Unix). Existing ones keep their mode. The node warns when every user of the host can write to them.
+- **Wrong API keys are limited per client address.** After ten, a client gets one try every six seconds and `429` with `Retry-After` in between. A valid key the client has sent before is still accepted then. Loopback clients, and clients that have sent the main `api_key`, are not limited.
+- **`[api.script] max_eval_bytes` limits what one script of the playground holds at a time**, not all it builds. A collection that several values share counts once. The key, its default (64 MiB) and its range are the same.
+- **The ErgoScript compiler has the limits and checks that are new in sigma 6.0.10.** It refuses a script the node would not read, a `val` or `def` whose declared type is not the type of its value or does not exist, and `startsWith` and `endsWith` on collections. Scripts it accepts compile to the same bytes as before.
+- **Wallet scans compare `Long` and `Short` values with registers of the same type**, and a `Long` value with `R0`, the value of the box, as the Scala node 6.0.9 does.
+- **`/api/v1/wallet/mnemonic/verify` answers `409 wallet_locked` while the wallet is locked.**
+- **The wallet daemon warns about a password of fewer than 10 characters** when a wallet is created or restored: in the log, in a `warning` field of the answer, and on the wallet page. It is still accepted.
 - **Unknown keys in `ergo-node.toml` are named in a startup warning.** A misspelled top-level key or section, or an unknown key in `[peers]`, `[sync]`, `[store]`, `[chain]` or `[mining]`, was ignored without a word, so `netwrk = "testnet"` started a mainnet node with nothing in the log. The other sections still refuse unknown keys.
 - **An API or P2P address that cannot be bound is logged as an error** that says what the node runs without. It was a warning.
+- **Unconfirmed balances and boxes of `/blockchain` and the native routes come from an index of the pool's outputs**, built once when the pool changes and not once per request.
 - **Large reads run in bounded read lanes.** Header ranges, block batches, NiPoPoW proofs and `/blockchain/*` reads ran on the async workers or without a common bound. They now answer `503` when the lanes are full and `504` when a read takes over 30 seconds.
 - **`/info` reports `isExplorer: true` when the extra index is enabled and has not halted**, also while it is syncing. It was always `false`.
 - **The systemd unit for `ergo-node` is hardened.** It drops all capabilities, filters system calls, restricts namespaces and raises the open-file limit to 65,536. A listen port below 1024 now needs a drop-in, shown in the deployment guide.
 - **`ergo-node init` enables the daily rotating log** in `<data_dir>/logs`, 14 files kept. Existing configs are not affected.
-- **The dashboard loads and polls far less.** An untouched Overview of a synced node downloads well under 1 KB per second instead of about 30 KB. `/api/v1/*`, the storage-rent pages and the dashboard's files are compressed with gzip for clients that offer it, scripts and stylesheets are sent again only when they changed, and a hidden tab asks nothing. The other Scala-compatible routes answer as before.
+- **The dashboard loads and polls far less.** An untouched Overview of a synced node downloads far less than before. `/api/v1/*`, the storage-rent pages and the dashboard's files are compressed with gzip for clients that offer it, scripts and stylesheets are sent again only when they changed, and a hidden tab asks nothing. The other Scala-compatible routes answer as before.
 - **The Peers and Mining pages list the first 15 peers and 10 miners** with buttons for more. Pool addresses with the same name count as one miner. A peer's height is marked only when it is five or more blocks behind.
 - **The Wallet page starts with setting up a wallet**, with commands that hold this node's address and network. Moving a wallet from an earlier release is a collapsed section. The Mining page shows the settings to change while mining is off.
 - **The dashboard's content security policy no longer allows inline styles, plugins or `<base>`.**
 - **"Deferring far-ahead orphan header" is logged at debug.** It is expected during a first sync and filled the log with warnings.
 
+### Performance
+
+- **Blocks are applied with less work, and faster when the state has to be read from the disk.** The AD proof a header declares is built in the same walk over the state tree that applies the block, instead of in one of its own before it. When reads wait for the disk, the tree nodes a block needs are read in parallel. On our test machine (Ryzen 9 5950X, NVMe disk) 1,000 recent blocks took about 7.5 seconds without a network, against 14.7 with 0.17.0.
+- **Mining work for a new block no longer waits for the disk.** The block can be read, and built on, as soon as it is written, and its durable commit follows. On the same machine that was after about 15 ms, against 36 to 43. The mining engine is told at once instead of asking again and again. The index still takes a block only once it is on disk.
+- **A node at the tip does less.** In two runs of one hour with the extra index it used about half the CPU time of 0.17.0 beside it, and a new block takes one durable commit instead of two or more. Header sync commits less often; a crash during it repeats the last 10 to 15 seconds. Block sync writes a little more per block near the end of the chain than before.
+- **The second start of a new node no longer waits for two migrations** before the API comes up. A data directory that version 0.17 synced and never restarted still runs them once.
+
 ### Fixed
 
+- **Fixes in the validation of scripts, transactions and blocks.** Verdicts and costs were compared with the Scala node 6.0.9 on millions of generated inputs.
+- **Reading and running scripts takes less time and memory.** Results and costs are unchanged by this.
+- **Blocks are fetched more persistently.** The node asks several peers for a block's transactions where it needs to, and asks again after a pause of 1 to 16 minutes when none of them helped.
+- **Blocks an earlier version rejected are validated again after an update**, once per version of the validation rules.
+- **Choosing between branches is more reliable**, also after a restart. The blocks of the best header chain are downloaded before all others.
+- **A sync from few peers keeps its speed when blocks are large.** Each peer is asked for as much as it delivers quickly, at most 7 MiB of transactions at a time. A section counts as late when its peer stops sending or after 30 seconds, not while it is on the way or waits for this node. Answers to the node's own requests do not count against a peer's traffic limit; the 20 MB in 10 seconds hold for everything else it sends. A node that lost its last peer dials again within 5 seconds, not 30.
+- **Peers can sync from this node alone.** A peer that has no headers yet is offered them from genesis on, and a request for many blocks is answered in messages of about 2 MB, as the Scala node does, as many as the connection has room for.
+- **A section that several peers did not deliver is asked of peers that were not asked yet**, starting with those that announced the block. An answer without any section counts as not delivered, without a penalty.
+- **`/blocks/at/{height}` names the block of the best header chain first at every height of a chain switch**, as the Scala node does. After most switches it named the replaced block first, and the explorer page opened that one. Databases of earlier versions are read in the right order; nothing is rewritten at the start.
+- **`/blocks/{id}` answers `404` for a stored block whose transactions this version does not read**, as the Scala node does, and lists leave it out. The extra index and the wallet daemon wait below it and go on when the chain has another block at that height. `ergo-node revalidate` names it.
+- **A new header its announcer does not send yet is asked for again** after half a second, and of the same peer when there is no other. A peer can announce the block it mined a moment before it serves it.
+- **Connections to Scala nodes before 6.0.9 come up more reliably.** This node's first message waits until the other side has sent one, for at most a second.
 - **The extra index reports `syncing` while it still holds a replaced branch.** After a reorg to a branch with more work but fewer blocks, it reported `caughtUp` until the new branch reached the old height. In that time, a transaction of a replaced block was shown as `confirmed`, and its boxes counted in address balances.
 - **The systemd unit for `ergo-walletd` starts on systemd versions that show credential files with mode 0440**, such as the one in Ubuntu 24.04. The daemon refused its own key files there with "must not be accessible by group or other users". Files outside systemd's credential directory still have to be private to their owner.
 - **`docker build` from a source checkout works again.** It failed because `ergo-wallet` was built without the feature it needs.
 - **A node started from a NiPoPoW proof syncs past the first 128-block difficulty boundary above it.** The difficulty calculation needs headers from up to 1,024 blocks back. The node looked for them only through parent links, which end where the proof skips a height, and headers stopped there. It now keeps the proof's own chain and reads the older headers from it. A header missing from both is requested from peers.
-- **The first block after a UTXO snapshot is accepted on a node started from a NiPoPoW proof.** That block starts a voting epoch, and the node stopped with "parent header not found" while counting votes in headers it does not hold. The count is not used for the first epoch start a node applies, so it is skipped there. Later epoch starts are counted as before.
+- **The first block after a UTXO snapshot is accepted, and judged by the parameters and rules in force on the network.** That block starts a voting epoch, and a node that starts there has not seen the epoch before it. Later epoch starts are counted as before.
 - **A fast sync can be stopped after the proof is applied and before the snapshot is installed.** The data directory then refused to open with a `HEADER_CHAIN_INDEX` coverage gap. An affected directory is corrected the next time it is opened. An unfinished snapshot download starts over.
+- **The status of the API stays current while the node catches up.** Blocks are applied in turns of about half a second, with other work in between. The status names the step before a snapshot is put together and installed.
+- **`/api/v1/chain/spending-context` and `/api/v1/chain/snapshot` answer `503 node_not_ready` before the first block is applied**, not `500`.
 - **A snapshot download is no longer reported as a stalled sync, and a header chain stuck below the height peers report is.** The dashboard shows the download percentage and the install step.
 - **A fast-synced node no longer logs an error and up to 22 warnings every second** for data it is not expected to have, and `/info` reports the genesis id instead of zeros.
 - **Block candidates can be built right after a snapshot install**, instead of only after ten more blocks. On a node started from a NiPoPoW proof, candidates also failed at each 128-block difficulty boundary in the first 1,024 blocks or so after the proof, because the builder did not find the older headers the difficulty calculation needs. It now reads them from the proof's chain.
 - **The check of a NiPoPoW interlinks proof runs in a loop instead of recursively**, so the stack it uses no longer grows with the length of the proof.
+- **A requested section too large for one message is left out, and the sections after it are sent.** Snapshot parts and NiPoPoW proofs are served within the same limits as blocks.
+- **Snapshot chunks of up to 18 MiB are accepted while a snapshot is downloaded.** Chunks this node serves stay within 4 MB, because nodes in use refuse larger ones.
 - **A transaction one peer fails to deliver is fetched from another peer that announced it.** When a request timed out, the peer left, or its copy failed for a reason the transaction id does not cover, the transaction was forgotten or marked received. Up to eight other announcers are now remembered. A transaction that cannot be taken yet (unknown input, full pool, lost double-spend) can be fetched again after 60 seconds.
 - **Transaction bytes that failed admission on the current tip are not validated again** when another peer sends them, and that peer is not penalized. A repeated answer from a peer that was asked is ignored.
 - **The record of peers that may still answer a timed-out request is limited** to 12,000 entries per peer and 96,000 in total. It had no limit within its 60-second lifetime.
 - **A SyncInfo V2 message whose newest header fails its own proof of work no longer marks the peer as ahead.** It is treated like a message with an unreadable header, without a penalty.
+- **The unconfirmed transaction routes and the wallet show the transaction ids of the mempool.**
+- **The miner still builds a block when it cannot build the emission transaction**: it leaves that one out with a warning.
+- **Blocks that are not needed any more are removed**, on a pruned node all below its retention, which moves by a voting epoch of 1,024 blocks at a time.
+- **A damaged `peers.redb` no longer keeps the node from starting.** The file is renamed to `peers.redb.corrupt-<unix time>`, and the node learns its peers again.
+- **The error for a damaged database names the file and the next step**, at startup and in `ergo-node doctor`.
+- **The node says when disk space runs low**: a warning below 5 GiB free for the data directory, an error below 1 GiB.
+- **The peer address book waits for the disk at most once a minute**, and not at all when nothing changed. It did so for every update, on the node's main loop.
+- **The resident memory figure in `/metrics` comes from `/proc/self/status`**, which takes much less CPU time than `smaps_rollup`.
+- **`ergo-node doctor`, `ergo-node utxo-stats` and backups report `unreadable_boxes`** apart from corruption.
+- **The extra index, the wallet daemon and the REST API read and show boxes more reliably.** No index is rebuilt.
+- **`/blockchain` and the native index routes answer while a new block is being indexed.** They serve what the index holds as long as it is within two blocks of the tip; only a lookup that finds nothing answers `503`. All `503` answers of `/blockchain` carry `Retry-After`. `/api/v1/transactions/{txId}/status` no longer calls a transaction of the newest block `unknown`.
+- **`/api/v1/transactions/submit` and `check` name the reason of a refusal**, such as `insufficient_fee`, `double_spend`, `script_error`, `known_invalid` or `script_policy`, each with an explanation.
+- **`/peers/all` and `/peers/connected` give the `restApiUrl` a peer advertises.** It was always `null`.
+- **`/blocks/chainSlice` refuses a range above 16,384 headers** with `400`, as the Scala node does. A range that is only written wider than the chain still works.
+- **Repeated requests to `/api/v1/stats/fees` and the token holder routes reuse their results.** Fee statistics are kept per block, holder rankings until the next block. A holder ranking also respects `max_index_scan_rows` and is marked `scan_capped` when it stops there.
 - **`/api/v1/indexer/status` no longer answers `500` until restart** after a read while the index was migrating. `/api/v1/transactions/{txId}/detail` answers from the mempool while the index store is not open.
 - **`/api/v1/prices` counts only well-formed pools of the requested token toward its limit**, not every box with the pool template.
 - **`/api/v1/protocols/sigmausd/state` finds the bank.** The decoder looked for a bank NFT id that does not exist.
 - **A panic in an API handler answers `500` and is logged.** The connection used to close without an answer.
 - **The Scala-compatible routes accept one trailing slash**, and the `/blockchain` routes that take an address or ErgoTree in the body accept bare text as well as a JSON string, whatever the content type.
+- **Addresses are limited to what a box can hold.** Address text longer than 6,400 characters is refused. An address is made from the script alone, not from bytes after it, and a script longer than 4,096 bytes has none: `POST /api/v1/boxes/decode` answers `address: null` for it.
+- **A compilation of ErgoScript ends when its request times out**, and long scripts compile faster. The compiled bytes are the same.
+- **P2SH addresses that can never be spent are no longer given out.** A P2SH script is read under tree version 0 when it is spent. For a script that needs tree version 3, `POST /script/p2shAddress` now answers 400, and the native compile route leaves `p2sh_address` out and says why in `p2sh_unavailable`. Scripts without such features work as before, and P2S addresses are unchanged.
+- **`POST /api/v1/script/inspect` computes the P2SH address from the script, like the compile route.**
+- **With several key files in the wallet directory, the daemon uses the one that belongs to the wallet database**, in whatever order the file system lists them, and names the others in the log. It took the first one listed. Without a database it takes the first by name that the password opens. No file is changed or removed, and unlocking is refused only when none fits.
+- **The wallet refuses to build a transaction that would burn tokens nobody asked to burn**, in sends, reward sweeps and maintenance jobs. A send request that names one token twice now pays the sum; it paid the last amount.
+- **A payment through the node-compatible wallet routes no longer spends boxes that a pending transaction already spends.** This covers `/wallet/payment/send`, `/wallet/transaction/send`, `generate`, `generateUnsigned` and `/wallet/boxes/collect`; the native routes left such boxes out already. Both also know a transaction sent a moment ago. If only such boxes are left, the answer is `insufficient_funds` and names the amount that waits.
+- **The node-compatible wallet routes use `registers`, `inputsRaw` and `dataInputsRaw`**, as the served API document says. A raw box is named by its bytes and has to exist on the chain or in the pool. A register that is not valid answers `400`.
+- **A refused or unanswered send says so.** The node-compatible send routes answer `400` with the reason when the node refuses a transaction, and treat a transaction the pool already holds as sent. When the node does not answer in time, the `503` names the transaction id, because the node may have taken the transaction; look it up before sending again. A new block arriving during a submission no longer hides that the transaction was accepted.
+- **The wallet daemon does less work per block, per chain switch and during a restore** in a wallet that has held many boxes. Mining rewards mature without a pass over every box, a switch rewrites only what the removed blocks changed, and rewards found by a UTXO discovery stay mature after one. A restore keeps using the node's address index when an address has large transactions.
+- **Automatic selection adds a box when the chosen ones cover the amount exactly but leave tokens over**, so that the change box for the tokens has a value.
+- **`GET /wallet/transactions` and `/wallet/transactionsByScanId/{scanId}` filter by `minConfirmations`, `maxConfirmations`, `minInclusionHeight` and `maxInclusionHeight`.** As on the Scala node, heights and confirmations cannot be combined (`400`).
 - **A second process that opens a wallet database in use is refused before it reads the file.** `ergo-node wallet-scan-utxo` or `ergo-walletd` started beside a running daemon could cut off the end of an encrypted `wallet.redb` that was growing at that moment, and the message called the database corrupt. It now says that the database is open in another process.
 - **`ergo-walletd init` defaults `--node-url` to `http://127.0.0.1:9099`**, the address `ergo-node` listens on by default. It was port 9053. Existing daemon configs are not affected.
 - **`ergo-node` and `ergo-walletd` no longer write color codes into redirected output or the journal**, and they honor `NO_COLOR`.

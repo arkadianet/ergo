@@ -13,10 +13,11 @@
 # upcast-any-tuple: dispatched on #746. Below tree v3, x._1 of a lambda argument declared
 # (Long, Any) is a Long, so the Int operand of an arithmetic node gets the builder's Upcast (#747). The -min rows
 # are that input reduced to sigmaProp(f == f) for one such lambda f, as a tree and as a transaction's output script.
+# Checked again on ergo 6.0.9 (v6.0.9-candidate ec2e69c5e4, sigma-state 6.0.10), 2026-12-28; the rows are its results.
 sigma_expr nightly-2026-12-05-fundef-as-valdef Accepted 00cdd6cf6f4002acffffffffffffffff0104
 ergo_tree nightly-2026-12-05-fundef-as-valdef Accepted 00d1ffffffffffffffffffffff9cffffffffffffffffffffffffffffffd6ffff01ffffffffffffffffff9cffffffffffffffffffffffffffffffd6ffff01ffffffffffffffff020602c00205
-ergo_box_candidate nightly-2026-12-05-fundef-as-valdef Accepted 39c932cdda050505d6a75d1111ebeefdfd02b1b1b1b1c907cdda4102001a007c7c5b7c111111ebeefdfd0202020206020202020202020202020202020202020211111111111111113b1111fcfcfcfcfcfcfc02020202c0021a1a1a1a1a9e1a1a1a1a1a1a1a1a1a1a1a0000000000000000000000020202020202020202cd
-transaction nightly-2026-12-05-fundef-as-valdef Accepted 00000001000b2c98ffffffffffffffefffffffffffffffffffffffffffffffffffffffffffffffffff550101ffd6ff85391a00000000
+ergo_box_candidate nightly-2026-12-05-fundef-as-valdef Rejected -
+transaction nightly-2026-12-05-fundef-as-valdef Rejected -
 ergo_tree mutation-2026-12-05-fundef-as-valdef Accepted 00d17ad6f17e0206
 ergo_tree nightly-2026-12-04-fundef-cast-depth WriteRejected 009dd64bd17a9d7e7e9c02dcd64bd17a9dffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7e9c02dcff0f0006020502030343ff0f00
 constant nightly-2026-12-05-box-script-depth WriteRejected 3f3d634001f42a00d1d1d1d1d1d6d1d17a7a7a7a7affffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff01011b0000000000000000000000007063104110d901d901416300023a131b0000000000005d

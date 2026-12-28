@@ -77,11 +77,12 @@ def main():
             seen.add(key)
 
     tuples = data["tupleMethods"]
-    require(len(tuples) == 257, "Missing synthesized tuple methods")
+    require(len(tuples) == 127, "Missing synthesized tuple methods")
     for method in tuples:
         name = method["name"]
         first = max(2, int(name[1:])) if name.startswith("_") else 2
-        require(method["minArity"] == first and method["maxArity"] == 255, "Tuple arity coverage changed")
+        require(method["minArity"] == first
+                and method["maxArity"] == (125 if name.startswith("_") else 127), "Tuple arity coverage changed")
         require(method["versions"] == [0, 1, 2, 3], "Tuple version coverage changed")
 
     descriptors = [record["costKind"] for record in opcodes + methods + tuples]

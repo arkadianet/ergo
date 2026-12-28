@@ -157,6 +157,13 @@ class Monitoring(unittest.TestCase):
 
 
 class SantaGate(unittest.TestCase):
+    COSTS, READS = "eval/v6/authored/costs.json", "wire/v6/authored/reads.json"
+    LISTED = {"entries": [{"file": COSTS, "reason": "cost of an operation", "answers": {"a": 7}},
+                          {"file": READS, "reason": "limit on a size", "answers": {"b": "refused"}}]}
+    REDS = [(COSTS, "a", "cost"), (READS, "b", "roundtrip")]
+    ANSWERS = {COSTS: {"a": {"cost": 7, "error": None}, "c": {"cost": 7, "error": None}},
+               READS: {"b": {"bytes_hex": None, "error": "errored"}}}
+
     def results(self):
         return {"schema": gate.SCHEMA, "santa": "a" * 40, "scope": {"tiers": sorted(gate.TIERS)},
                 "slices": {f"{tier}/v6/authored": {"files": ["one.json"], "red": [], "not_implemented": 0,
@@ -169,7 +176,7 @@ class SantaGate(unittest.TestCase):
         self.assertIn("target/santa", workspace["exclude"])
 
     def test_clean_results_pass(self):
-        self.assertEqual(gate.grade(self.results(), "a" * 40)[1], [])
+        self.assertEqual(gate.grade(self.results(), "a" * 40, {}, {}.get)[1], [])
 
     def test_every_kind_of_failure_is_reported(self):
         red = {"file": "one.json", "entry": "e", "dim": "value", "expected": 1, "got": 2}
@@ -184,7 +191,41 @@ class SantaGate(unittest.TestCase):
             with self.subTest(index=index):
                 results = json.loads(json.dumps(self.results()))
                 edit(results)
-                self.assertNotEqual(gate.grade(results, "a" * 40)[1], [])
+                answers = {"one.json": {"e": {"value": 2, "cost": 1, "error": None}}}
+                self.assertNotEqual(gate.grade(results, "a" * 40, {}, answers.get)[1], [])
+
+    def problems(self, reds, answers):
+        """The problems with LISTED, the failing entries `reds` (file, entry, dim) and the node's answers."""
+        results = self.results()
+        for file, entry, dim in reds:
+            results["slices"]["/".join(file.split("/")[:3])]["red"].append({"file": file, "entry": entry, "dim": dim})
+        return gate.grade(results, "a" * 40, gate.follows(self.LISTED), answers.get)[1]
+
+    def test_listed_entries_with_the_noted_answer_pass(self):
+        self.assertEqual(self.problems(self.REDS, self.ANSWERS), [])
+
+    def test_an_entry_that_is_not_listed_fails(self):
+        self.assertIn("eval/v6/authored: 1 red", self.problems([*self.REDS, (self.COSTS, "c", "cost")], self.ANSWERS))
+
+    def test_another_answer_than_the_noted_one_fails(self):
+        for dim, answer in (("cost", {"cost": 8}), ("value", {"cost": 7}), ("value", {"error": "errored"}),
+                            ("panicked", {"error": "panicked"})):
+            with self.subTest(dim=dim, answer=answer):
+                found = self.problems([(self.COSTS, "a", dim), self.REDS[1]], {**self.ANSWERS, self.COSTS: {"a": answer}})
+                self.assertIn("eval/v6/authored: 1 red", found)
+        found = self.problems(self.REDS, {**self.ANSWERS, self.READS: {"b": {"bytes_hex": "00"}}})
+        self.assertIn("wire/v6/authored: 1 red", found)
+
+    def test_a_listed_entry_that_passes_fails(self):
+        self.assertTrue(any("listed in" in problem for problem in self.problems(self.REDS[:1], self.ANSWERS)))
+
+    def test_the_list_names_each_entry_once_with_a_reason(self):
+        answers = gate.follows(json.loads(gate.FOLLOWS.read_text(encoding="utf-8")))
+        self.assertTrue(all(answer == "refused" or answer > 0 for answer in answers.values()))
+        first = self.LISTED["entries"][0]
+        for wrong in ([first, first], [{**first, "reason": ""}]):
+            with self.assertRaises(ValueError):
+                gate.follows({"entries": wrong})
 
 
 if __name__ == "__main__":

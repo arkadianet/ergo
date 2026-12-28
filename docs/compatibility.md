@@ -39,6 +39,9 @@ reference node disagree, the reference node (and the chain mainnet has
 actually accepted) is correct by definition, and the divergence is a bug
 here.
 
+This version contains the block and script rules that are new in the Scala node 6.0.9
+(sigma-state 6.0.10).
+
 ## What is implemented and parity-tested
 
 ### Received block-section bytes

@@ -39,7 +39,7 @@
 - `IndexerHandle` (struct) — read-side handle, implements `IndexerQuery`; `boot` returns `None` only when disabled, else `Some(syncing|halted)`.
 - `IndexerTask<C>` (struct) — poll driver over `IndexerChainSource` — `src/task.rs`.
 - `IndexerChainSource` (trait) — `committed_tip` / `header_id_at` / `best_header_id_at` / `full_block` read surface; production wires `ChainStoreReader` with fully applied `CHAIN_INDEX` IDs. The best-header `HEADER_CHAIN_INDEX` ID is only reorg evidence: an indexed height missing from the applied chain (State restarted from its last durable IBD commit) unwinds only once the best-header chain selects another block there.
-- `IndexerPoll` (enum) — `Idle`/`Applied`/`RolledBack`/`SectionRetry`/`Race`/`AppliedGap`/`Halted` step outcomes.
+- `IndexerPoll` (enum) — `Idle`/`Applied`/`RolledBack`/`SectionRetry`/`BlockUnread`/`Race`/`AppliedGap`/`Halted` step outcomes.
 - `apply_block` / `apply_block_with_scratch` (fn) — forward apply; scratch variant reuses arenas — `src/apply.rs`.
 - `rollback_one_block` (fn) — inverse apply, undo-snapshot meta restore.
 - `IndexerBlock<'a>` (struct) — caller-provided apply/rollback input (`height`, `header_id`, `&[Transaction]`).
@@ -95,6 +95,12 @@ cancellation. Missing sections, and applied heights missing below a tip that
 stays anchored (`AppliedGap`), retain the bounded five-attempt, one-second
 retry policy before halting `section-missing`. Public single-step methods
 publish halt status but do not sleep.
+
+An applied block whose stored transactions this version does not read
+(`IndexerError::BlockUnread`), such as one an earlier version applied under
+other rules, is waited for without a limit: the index stays `syncing` below it
+until the chain has another block at that height, as the Scala index does. When
+such a block leaves the chain it is undone from the index alone.
 
 Token names, descriptions and persisted optional strings use JVM-compatible
 UTF-8 replacement. Decimal parsing follows Scala 2.12 signed `Int` behavior,

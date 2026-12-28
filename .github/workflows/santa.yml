@@ -1,8 +1,9 @@
 name: SANTA conformance
 
 # Grades the commit with the pinned SANTA vectors and runner in scripts/santa.sh.
-# Any failed, unanswered or crashed entry fails the job. SANTA's own pull request
-# check compares base and head; here every entry passes, so the head is enough.
+# Any failed, unanswered or crashed entry fails the job. The entries that Scala node
+# 6.0.9 answers in another way are listed, and have to give its answer. SANTA's own
+# pull request check compares base and head; here the head is enough.
 on:
   push:
     branches: [main]

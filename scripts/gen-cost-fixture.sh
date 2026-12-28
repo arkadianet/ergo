@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Refresh one ledger fixture from the pinned JVM full-verification oracle.
+# Refresh one ledger fixture from the pinned JVM full-verification oracle, or,
+# with ERGO_609_JAR set to an assembled node jar of ergo 6.0.9, from that jar.
 set -euo pipefail
 repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_dir"
@@ -7,10 +8,12 @@ exec python3 - "$@" <<'PY'
 import datetime
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import tomllib
 
 root = Path.cwd().resolve()
@@ -41,9 +44,21 @@ if any(r.get("rent", False) for r in requests):
 script = "scripts/jvm_evaluated_value_oracle/EvaluatedValueOracle.scala"
 command = ["scala-cli", "--skip-cli-updates", "run", script, "--server=false",
            "--suppress-outdated-dependency-warning", "--", "verify"]
+run_command = command
+jar = os.environ.get("ERGO_609_JAR")
+if jar:
+    # The same oracle over the jar's own classes: its pinned releases left out.
+    work = tempfile.TemporaryDirectory()
+    source = Path(work.name) / Path(script).name
+    source.write_text("".join(
+        line for line in (root / script).read_text().splitlines(keepends=True)
+        if not re.match(r"//> using (dep org\.|repository )", line)))
+    options = ["--jar", "<jar>", "-S", "2.12.20", "--java-opt", "-Xmx4g"]
+    command = command[:-2] + options + command[-2:]
+    run_command = [{script: str(source), "<jar>": jar}.get(part, part) for part in command]
 request_bytes = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in requests).encode()
 # One response per request, with diagnostics left on stderr.
-response_bytes = subprocess.run(command, input=request_bytes, stdout=subprocess.PIPE,
+response_bytes = subprocess.run(run_command, input=request_bytes, stdout=subprocess.PIPE,
                                 check=True).stdout
 responses = []
 launcher_notice = False
@@ -81,6 +96,17 @@ generator = "scripts/gen-cost-fixture.sh"
 now = datetime.datetime.now(datetime.timezone.utc).isoformat()
 manifest = json.loads((root / "test-vectors/ergo-sigma/verify/manifest.json").read_text())
 manifest.update(scala_sigmastate="6.0.6", generator=f"{generator}@{revision}", date=now)
+if jar:
+    manifest["scala_sigmastate"] = "6.0.10"
+    manifest["scala"] = {
+        "ergo_version": "6.0.9", "sigmastate_version": "6.0.10",
+        "ergo_wallet_version": "6.0.9", "node_app_version": None,
+        "source_shas": {
+            "sigmastate_v6.0.10": "839ada8fab1e9edfecc528a3201cc6fcb7c46e05",
+            "ergo_v6.0.9-candidate": "ec2e69c5e4447fdbdd6bc9adf6e012b62bfd39cd"},
+        "node_jar_sha256": sha(Path(jar).read_bytes()),
+        "note": "Standalone JVM oracle over the classes of a node jar assembled from the "
+                "ergo commit above; no node or mainnet request was used."}
 manifest["rust"] = {"git_sha": revision, "toolchain": output("rustc", "--version"),
                     "features": ["ergo-sigma/cost-trace", "ergo-validation/test-helpers"]}
 manifest["tool"] = {"script": generator, "git_sha": revision,

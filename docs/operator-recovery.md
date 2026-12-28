@@ -94,6 +94,11 @@ confirm that a new binary still accepts the chain the node already holds.
   copy of the data directory when the binary is newer than the node.
 - State roots are not recomputed. A block whose boxes the index cannot supply
   is listed under `unchecked`, not as a failure.
+- A stored block whose transactions this binary cannot read, for example one an
+  earlier version applied under other rules, is listed as a failure that says so.
+  The extra index of a running node waits below such a block, and the command then
+  names it in its error about the end of the range. The node leaves the block when
+  a branch without it has more work.
 - The command prints a JSON report and exits non-zero when a block fails.
 
 Restore rolls external delivery and credential state back to the backup date.
@@ -125,7 +130,15 @@ replacing them.
 
 ## Repairing a chain held back by validation marks
 
-After upgrading, use `repair` first if the node stays behind the expected tip.
+At startup the node lifts the marks that another version of the validation
+rules made, or that carry no record of who made them, and validates those blocks
+again. It logs `validating again the blocks an earlier version rejected`. Each
+mark is lifted at most once per version of the rules: a block that fails again is
+recorded under the current one. Proof-of-work marks are never lifted, and only
+branches within the rollback window (`[node] keep_versions`) are looked at.
+
+`repair` is for what remains: a mark of the current rules, or a branch the node
+cannot switch to by itself. Use it if the node stays behind the expected tip.
 Stop the node cleanly and take a backup before applying a repair.
 
 ```sh
@@ -144,8 +157,12 @@ The `doctor` report includes the same inspection under `repair`.
 New rejections include the rejecting binary version, validation rules epoch,
 height and reason code in the root's `provenance` field. Descendants that
 only inherited a mark have no record of their own. Older marks show
-`unknown` in human output and `null` in JSON. A different version or rules
-epoch never triggers an automatic clear or changes eligibility.
+`unknown` in human output and `null` in JSON. The command itself treats all
+versions and epochs alike.
+
+After a mark is cleared, the node validates the block again and asks peers for
+its transactions where it needs to. Rules epoch 3 contains the rules that are
+new in the Scala node 6.0.9.
 
 Use `--apply` only when the finding is understood. There is no prompt. The
 command can select a single eligible heavier root automatically. For multiple
@@ -162,7 +179,7 @@ includes eligibility, refusal reasons, the applied fork height, rollback
 depth and missing section count. The `applied` field describes a completed
 clear. An inspection covers all stored marks. The startup warning checks only
 near the best header, at most 33 heights and 128 IDs. A quiet startup can miss
-older forks. Startup never clears marks.
+older forks.
 
 ## Expert recovery with clear-invalid
 

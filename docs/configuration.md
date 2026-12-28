@@ -136,10 +136,11 @@ ones, and the node does not start.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `agent_name` | string | `"ergo-rust"` | Agent name advertised in the P2P handshake. |
+| `agent_name` | string | `"ergo-rust"` | Agent name announced in the P2P handshake and shown as `agent_name` by the API. While it is not set, empty or `"ergo-rust"`, the node adds its release: `ergo-rust/0.18.0`. Any other name is announced exactly as written, so set one, such as `"ergo-rust-node"`, to keep the release to yourself. |
 | `node_name` | string | `"ergo-rust-node"` | Node name advertised in the handshake. |
-| `blocks_to_keep` | i32 | `-1` | Pruning suffix length. `-1` = full archive (keep every block). `N > 0` = retain a pruned suffix of `N` blocks. `0` is reserved for the headers-only combo (see below). Values below `-1` are rejected. A positive `N` must be at least the rollback-window floor (`keep_versions + SAFETY_MARGIN`); a smaller value is rejected because a reorg could otherwise need evicted block sections. |
+| `blocks_to_keep` | i32 | `-1` | Pruning suffix length. `-1` = full archive (keep every block). `N > 0` = retain a pruned suffix of `N` blocks. `0` is reserved for the headers-only combo (see below). Values below `-1` are rejected. A positive `N` must be at least the rollback-window floor (`keep_versions + SAFETY_MARGIN`); a smaller value is rejected because a reorg could otherwise need evicted block sections. Blocks are removed one voting epoch (1,024 blocks on mainnet) at a time, so up to an epoch more is kept. When a full archive is switched to pruning, the blocks that are older than the new retention at that moment stay; start from an empty data directory to free their space. |
 | `keep_versions` | u32 | `200` | Undo-retention window = the deepest chain reorg the node can serve (Scala `keepVersions` parity — same default). Raising it lets the node follow deeper best-chain reorgs at a linear undo-log disk cost; the same value is wired into the extra-index store so the indexer can follow any reorg the state performs. `0` is rejected (a store that can never roll back would wedge on any reorg). Prospective only: undo entries already pruned under a smaller window stay gone, so a raise takes full effect `keep_versions` blocks later. If the best-header chain ever forks deeper than this window, the node cannot reorg onto it and reports a terminal `sync_wedged` state (`/health` = `wedged`, HTTP 503) — the only recovery is a resync. |
+| `ad_proofs_suffix_length` | integer | `114688` | How many blocks behind the best known header keep their AD proof on a UTXO node (Scala `adProofsSuffixLength`, same default). A UTXO node generates the proofs itself and needs none of them later; they are kept for peers and API clients. `-1` keeps none; `0` keeps only the newest block's. When this key is set, to any value, proofs already stored are removed once they leave the suffix, in the background and in small steps; removed proofs do not come back when the value is raised. Without the key, stored proofs stay. The database file does not shrink; the space is used again. A proof too large for one P2P message (8,194,263 bytes) is never stored. Applies to mined blocks too. A block without its proof is returned with `adProofs: null`. Ignored with `state_type = "digest"`, which needs the proofs to apply blocks. |
 | `state_type` | string | `"utxo"` | State backend. `"utxo"` keeps the full UTXO set on disk (wire byte 0); `"digest"` keeps only the authenticated root digest and a header window (wire byte 1). Case-insensitive. `"digest"` supports the digest-verifier and headers-only combinations below. |
 | `check_reemission_rules` | bool | `false` | Apply re-emission token allocation and reward-spending validation (rule 123). Enabled automatically when mining is enabled, including `--mining-enabled`. |
 | `verify_transactions` | bool | `true` | When `false`, the node syncs headers only and downloads no block sections. Requires `state_type = "digest"` (Scala rule R1) and is accepted only in the headers-only combo below. |
@@ -163,8 +164,8 @@ UTXO box store. Mode-specific compatibility limits remain in
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `nipopow_bootstrap` | bool | `false` | When `true`, jump to a NiPoPoW proof's suffix tip at startup instead of syncing the full header chain. Requires `utxo_bootstrap = true` OR `blocks_to_keep >= 0` (Scala rule R3); a full-archive node cannot also NiPoPoW-bootstrap. Also requires a configured genesis id, so it is incompatible with `[chain] genesis_id = ""` (Scala rule R5). |
-| `p2p_nipopows` | u32 | `2` | Number of valid proofs required to reach quorum before applying. Must be at least 1. The default matches the Scala reference (`p2p_nipopows = 2`). |
+| `nipopow_bootstrap` | bool | `false` | When `true`, jump to a NiPoPoW proof's suffix tip at startup instead of syncing the full header chain. Requires `utxo_bootstrap = true` OR `blocks_to_keep >= 0` (Scala rule R3); a full-archive node cannot also NiPoPoW-bootstrap. With `state_type = "utxo"` and without `utxo_bootstrap` no proof is used: the node applies every block from genesis, so it syncs all headers and logs a warning. Also requires a configured genesis id, so it is incompatible with `[chain] genesis_id = ""` (Scala rule R5). Without a usable proof the node falls back to ordinary header sync; see [Fast clean-DB boot](operating.md#fast-clean-db-boot-mode-2--nipopow) for what is checked. |
+| `p2p_nipopows` | u32 | `2` | Number of valid proofs that must confirm the one to apply, itself included. Must be at least 1. The default matches the Scala reference (`p2p_nipopows = 2`). |
 
 Combining Mode 2 (`utxo_bootstrap = true`) with NiPoPoW bootstrap gives
 the fast clean-database boot path.
@@ -479,14 +480,15 @@ change authentication on the Scala-compatible `/script/p2sAddress` and
 |---|---|---|---|
 | `require_api_key` | bool | `false` | Require a configured API credential for all seven native script endpoints. When enabled without a configured hash, those endpoints fail closed. |
 | `max_cost` | u64 | `1000000` | Maximum native reduction cost; accepts `1..=8001091`. A request can lower the limit, and cannot raise it above this policy. Invalid values reject configuration even when the API is disabled. The default matches the reference node's default per-transaction cost limit; raise it to dry-run scripts that cost more. |
-| `max_eval_bytes` | u64 | `67108864` | Budget, in bytes, for the collection values one reduction may build (64 MiB). Each collection a script produces is counted by element count times element size; a reduction above the budget answers `400 cost_limit`. Accepts `1024..=4294967296`. Applies only to the playground; block and mempool validation are not affected. |
+| `max_eval_bytes` | u64 | `67108864` | Limit, in bytes, on the values one reduction may hold at a time (64 MiB). A collection that several values share counts once; a reduction above the limit answers `400 cost_limit`. Accepts `1024..=4294967296`. Applies only to the playground; block and mempool validation are not affected. |
 
 Compilation and reduction use a per-node compute pool with two running jobs,
 eight waiting jobs, a two-second queue wait and a thirty-second response
 deadline. Scala-compatible P2S/P2SH compilation shares that pool. Queue pressure
-returns HTTP 503 with `Retry-After: 1`. A response timeout or disconnected client
-does not stop an accepted blocking job: it retains its slot until execution
-finishes, and shutdown drains accepted jobs. Point and scan read lanes use
+returns HTTP 503 with `Retry-After: 1`. A compilation ends at the response
+deadline and gives its slot back. Any other accepted job goes on after a response
+timeout or a disconnect: it retains its slot until execution finishes, and
+shutdown drains accepted jobs. Point and scan read lanes use
 sixteen/four running jobs and sixty-four/sixteen waiting jobs respectively.
 The Scala-compatible routes have their own lanes: sixteen indexer lookups and
 eight paged, header-range or full-block batch reads run at once, up to 1,024 of
@@ -556,6 +558,12 @@ Consequences:
   The v1 tier gate returns its `401 unauthorized` envelope with the same guidance.
   Once configured, the header name is `api_key` (lowercase, underscore), checked
   in constant time; a missing/wrong key retains the existing invalid-key response.
+- **Wrong keys are limited per client address** (an IPv6 /64 counts as one):
+  after ten, a client gets one more try every six seconds and `429` with
+  `Retry-After` in between. A valid key the client has sent before is still
+  accepted then. A client that has sent the main `api_key` is not limited, and
+  neither is a loopback client. Behind a local reverse proxy, limit attempts at
+  the proxy.
 - **`public_bind = true` exposes the submission and read surface to the
   network.** Binding `0.0.0.0` with `public_bind = true` makes
   transaction submission and `/metrics` world-callable.
@@ -717,9 +725,9 @@ times it.
 | `max_tx_size_bytes` | usize | `98304` (96 KiB) | Maximum single-transaction size. Must be at least 1. |
 | `max_tx_cost` | u64 | `4900000` | Maximum single-transaction cost (matches the Scala mainnet override). Must be at least 1. |
 | `ibd_gate_block_lag` | u32 | `10` | Block-lag threshold that gates mempool admission while the node is still catching up during initial sync. |
-| `rebroadcast_count` | usize | `3` | Number of surviving unconfirmed transactions re-advertised per tip-change recheck (Scala `MempoolAuditor` `rebroadcastCount`). Re-broadcast rotates oldest-`last_checked_at` first. `0` disables re-broadcast. |
+| `rebroadcast_count` | usize | `3` | Number of surviving unconfirmed transactions advertised again after each block (Scala `rebroadcastCount`), the least recently advertised first. Pooled transactions they build on go out before them, up to 100 transactions in all, or `rebroadcast_count` if that is larger. `0` disables it. |
 | `global_cost_budget` | u64 | `12000000` | The shared per-block validation-cost pool. Peers draw on it, and so does local work once its reserve is gone. Once spent, every peer is refused until the next block. Must be at least 1. |
-| `per_peer_cost_budget` | u64 | `10000000` | Per-block validation-cost budget a single peer may spend, within `global_cost_budget`. Must be at least 1, and not more than `global_cost_budget` when set explicitly (a larger value could never bind). |
+| `per_peer_cost_budget` | u64 | `10000000` | Per-block validation-cost budget a single peer may spend, within `global_cost_budget`. Peers at one IPv4 address or in one IPv6 /48 network share it; peers on a loopback address do not. Must be at least 1, and not more than `global_cost_budget` when set explicitly (a larger value could never bind). |
 | `local_reserved_cost_budget` | u64 | `4900000` (one `max_tx_cost`) | Extra per-block validation-cost slice for TRUSTED node-local submissions (wallet, and API submissions on a loopback `[api] bind`), spent **before** the shared pool and reachable by nothing else. A peer flooding the node cannot starve the operator's own transactions — at least one maximum-cost local transaction is always validated per block. Local work beyond the reserve competes with peers for what is left of `global_cost_budget`, so the per-block total never exceeds the sum of the two. `0` restores a single shared pool, i.e. peer traffic can again block local submissions. When set explicitly it may not exceed four times `global_cost_budget`. **Not reachable by API submissions on a `public_bind = true` (non-loopback) bind** — those are unauthenticated by design and are charged against `global_cost_budget` instead, alongside peer traffic. |
 | `invalidation_cache_size` | usize | `10000` | Maximum remembered invalidated transaction ids. Matches Scala `invalidModifiersCacheSize`. Must be at least 1. |
 | `invalidation_ttl_seconds` | u64 | `14400` (4 h) | How long an invalidated transaction id is remembered and its re-download suppressed. Matches Scala `invalidModifiersCacheExpiration = 4h`. Must be at least 1. Ergo transaction ids do not cover spending proofs, so a peer can invalidate an id by relaying a proof-corrupted variant of a transaction that has not been seen yet; the honest transaction is then refused for this long. The window is identical in the reference node, so shortening it here is a deliberate divergence — it trades that exposure for more re-validation of genuinely invalid transactions. |
@@ -875,7 +883,8 @@ checks and are enforced at load:
   `blocks_to_keep >= 0` and with `utxo_bootstrap = true` (the extra-index
   requires a full archive).
 - **R3** — `nipopow_bootstrap = true` requires `utxo_bootstrap = true`
-  OR `blocks_to_keep >= 0`.
+  OR `blocks_to_keep >= 0`. On a UTXO node a proof is used only together with
+  `utxo_bootstrap = true`.
 - **R5** — `nipopow_bootstrap = true` requires a configured genesis id
   (cannot use `genesis_id = ""`).
 - The digest backend additionally rejects `[mining] enabled = true` and
@@ -979,7 +988,8 @@ A pass with `sync_batch = 256` therefore issues one request per page and as many
 pages as it takes to apply 256 blocks. The chain protocol carries each
 transaction and output box as a hex string, so a page costs roughly four times
 the serialized bytes of the blocks in it, and the daemon refuses any body over
-16 MiB. Consensus bounds one block's `BlockTransactions` section by the voted
+16 MiB (128 MiB for a page of one block, which cannot be made smaller).
+Consensus bounds one block's `BlockTransactions` section by the voted
 `maxBlockSize` parameter: at the largest value this document shows an operator
 voting for (`maxBlockSize = 2097152`, 2 MiB) one maxed-out block is 8 MiB of
 hex, so two of them would already be 16 MiB *before* the JSON envelope. A page
@@ -1186,7 +1196,7 @@ copy-on-write file systems.
 | POST | `/api/v1/wallet/restore` | `{mnemonic, mnemonicPass?, pass, derivation}`; derivation is `{type:"eip3"}` or `{type:"legacyPre1627"}` |
 | POST | `/api/v1/wallet/unlock` | `{pass}`; unlock and reconcile public keys |
 | POST | `/api/v1/wallet/lock` | Drop unlocked secret material; idempotent |
-| POST | `/api/v1/wallet/mnemonic/verify` | `{mnemonic, mnemonicPass?}`; response `{matched}` |
+| POST | `/api/v1/wallet/mnemonic/verify` | `{mnemonic, mnemonicPass?}`; response `{matched}`, or `409 wallet_locked` |
 | POST | `/api/v1/wallet/addresses` | `{type:"next"}` or `{type:"path", derivationPath:"m/..."}`; response `{address, derivationPath, index}` |
 | GET | `/api/v1/wallet/change-address` | `{address}`; address may be `null` |
 | PUT | `/api/v1/wallet/change-address` | `{address}`; requires an unlocked seed that owns the tracked address |

@@ -154,9 +154,6 @@ fn tree_sigmaprop_root_violation(rng: &mut Rng) -> GenOutput {
 }
 
 /// Size-delimited tree whose declared size ≠ the actual structural body length.
-/// Bug #19: the reference reads the declared size non-exact and, on the success
-/// path, advances by the ACTUAL body length — so the next box field is read
-/// from a different offset than a size-trusting parser would use.
 fn tree_declared_size_mismatch(rng: &mut Rng) -> GenOutput {
     let body = asm::SIGMAPROP_TRUE_BODY;
     // A declared size deliberately off by a non-zero delta.
@@ -168,12 +165,9 @@ fn tree_declared_size_mismatch(rng: &mut Rng) -> GenOutput {
     let mut bytes = vec![SIZE_FLAG];
     asm::put_vlq(&mut bytes, declared);
     bytes.extend_from_slice(&body);
-    // On the success path the reference ignores the declared size and parses
-    // the (valid) body, so the tree itself is accepted; the divergence is an
-    // offset one that only bites in a box/tx context (see box_candidate).
     out(
         bytes,
-        true,
+        false,
         FeatureSet::from_iter([Feature::TreeDeclaredSizeMismatch, Feature::TreeSizeBit]),
     )
 }

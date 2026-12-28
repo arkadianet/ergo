@@ -120,7 +120,9 @@ most often:
   (R2).
 - `[node.nipopow] nipopow_bootstrap = true` requires `utxo_bootstrap = true`
   **or** `blocks_to_keep >= 0`; a plain full archive cannot also
-  NiPoPoW-bootstrap (R3).
+  NiPoPoW-bootstrap (R3). Pruning alone does not replace the blocks below the
+  proof, so a UTXO node without `utxo_bootstrap` ignores the setting with a
+  warning and syncs all headers.
 - `state_type = "digest"` rejects `[mining] enabled = true` and
   `[indexer] enabled = true`.
 - `[node.nipopow] nipopow_bootstrap = true` is incompatible with a
@@ -219,16 +221,28 @@ and bandwidth.
 
 Operator notes:
 
-- `p2p_nipopows` is the number of agreeing peer proofs required before the
-  best proof is applied. The default of `2` matches the Scala mainnet
-  setting. Lower it for a faster but less-corroborated apply; raise it for
-  stronger multi-peer confirmation at the cost of a longer wait. It must be
-  at least `1`.
+- `p2p_nipopows` is the number of valid proofs that must confirm a proof, itself
+  included, before the node applies it. Each must come from a peer the node
+  asked, and from another address. Nodes take the proof they serve at the same
+  height, about every 72 days on mainnet; an older proof from a node that was
+  offline then does not count for the current one. The default of `2` matches
+  the Scala mainnet setting. Raise it to require more confirmation at the cost
+  of a longer wait. It must be at least `1`; with `1` nothing confirms the
+  proof.
+- The node checks the structure of a proof and the work, time and difficulty of
+  the headers in it. On mainnet a proof must also lie above height 1,800,000.
+- A proof leaves out most headers, and the node never sees those. Fast boot
+  therefore relies on the peers that answer more than ordinary header sync does,
+  on testnet still more than on mainnet. Compare the best header id with a node
+  you trust, or sync all headers if that is not enough for you.
+- If 10 minutes after the first request there is no quorum, and a peer sent a
+  proof that could not be used or that confirms no other, the node gives up on
+  proofs and syncs all headers from genesis. It logs `NiPoPoW: giving up on proofs`.
 - Start the combined bootstrap from an empty `data_dir`. After the proof has
   been applied the node can be stopped and started again at any time; a
-  snapshot download that was not finished starts over. A directory that holds
-  headers from an ordinary header sync but no proof and no full block makes
-  the node **refuse to boot**: clear it or remove the bootstrap flag.
+  snapshot download that was not finished starts over. In a directory that
+  holds headers from an ordinary header sync but no proof and no full block,
+  the header sync continues and no proof is requested.
 - The Mode 2 trust caveat above still applies: cross-check the installed
   UTXO root before trusting the state.
 - This recipe cannot be combined with a `[chain] checkpoint` (R6, above) —
@@ -257,7 +271,9 @@ recovered from the store at boot, so an interrupted IBD picks up where it
 left off rather than restarting. Because block commits during IBD may use
 relaxed durability (see `--ibd-flush-interval` below), a hard crash can
 require replaying up to the flush-interval's worth of recent blocks from
-peers on the next start — this is automatic.
+peers on the next start — this is automatic. Headers are made durable with
+the next block, or after 10 to 15 seconds when no block follows, so a crash
+during header sync repeats the last seconds of it.
 
 `--ibd-flush-interval N` (default `500`; `0` = always durable) controls how
 often, in blocks, IBD forces a durable flush. A larger interval trades crash
@@ -272,7 +288,7 @@ or the top-level `data_dir` key. The node creates the following under it:
 | Path | Holds | When present |
 |---|---|---|
 | `state.redb` | Consensus state: AVL+ UTXO tree, undo log, chain index, state meta, headers, block sections, voted params (plus any wallet tables an earlier release left) — the load-bearing DB | Always |
-| `peers.redb` | Peer address book (known peers + bans); independent of the consensus DB | Always |
+| `peers.redb` | Peer address book (known peers + bans); independent of the consensus DB. A damaged one is renamed and started anew | Always |
 | `wallet/` | Encrypted wallet secret storage an earlier release left; the node never opens it | Until `ergo-node wallet-legacy-purge --remove-keystore` |
 | `wallet-handoff/` | Verified copy of that legacy wallet for `ergo-walletd adopt` ([wallet setup](wallet-setup.md)) | From the first start with a legacy wallet until it is adopted |
 | `indexer.redb` | Extra-index (address / token / template) DB | Only when `[indexer] enabled = true` |
@@ -299,6 +315,10 @@ Otherwise, stop the node first:
 cp -rp ./ergo-data /backup/ergo-data.$(date +%Y%m%d)
 # restart the node
 ```
+
+On Unix a data directory the node creates has mode `0700`, and its databases
+`0600`. Directories and files that exist keep their mode. The node warns at
+startup when every user of the host can write to them.
 
 Keep backups private: `webhooks.redb` contains unencrypted HMAC signing secrets,
 and `wallet/` contains encrypted wallet secrets. Preserve their permissions.
@@ -332,6 +352,11 @@ Notes:
   Re-check your config against the updated
   [`../ergo-node/ergo-node.toml.example`](../ergo-node/ergo-node.toml.example)
   after a minor upgrade.
+- A block an earlier version rejected is validated again by the rules of the new
+  one at the first start, so a node that stood on another branch because of such
+  a rejection returns to the chain with the most work by itself. See
+  [operator recovery](operator-recovery.md#repairing-a-chain-held-back-by-validation-marks)
+  for branches it cannot switch to.
 - Across a consensus change (a soft/hard fork), the upgrade itself is a
   binary swap, but the node's job is to track the same chain the Scala
   reference node tracks. Because this is an independent reimplementation,
@@ -658,17 +683,22 @@ sites. This is the counter `block_apply_errors_total`
 cannot see: that one only fires on VALIDATION rejections, so a persist-layer
 fault — redb returning `Previous I/O error occurred. Please close and
 re-open the database.` after a real disk hiccup — used to leave the node
-frozen with every apply/rejection counter reading zero. **If any
-`ergo_node_storage_errors_*_total` is non-zero after an I/O event
-(disk-full, remount, host I/O error in `dmesg`), restart the node.** A
-graceful stop + start clears redb's poison latch — the corresponding
-handle simply reopens on boot — with no data loss observed; the counter
-itself does not reset on its own and does not decrease, so a steady
-non-zero reading after a restart means the underlying disk/filesystem issue
-is still present, not that the node is still unhealthy. Automatic
-reopen/self-heal of the redb handle without a restart is explicitly out of
-scope — the signal is the point; use it to page or restart, don't wait for
-the node to recover on its own.
+frozen with every apply/rejection counter reading zero.
+
+**A node whose state database fails stops by itself.** redb refuses every write
+after an I/O error until the database is opened again. When that happens to
+`state.redb` (a full disk, a failing disk, a remount), or the background writer
+fails for another reason, the node logs one error with the path, the cause and
+the free disk space, shuts down and exits with status 1. No block is marked
+invalid because of it, and the next start continues from the last stored block.
+Free disk space or check the disk, then start the node again; the systemd unit
+and a container restart policy do that on their own and keep trying while the
+cause remains.
+
+The index and the peer address book do not stop the node. After an I/O event on
+the disk that holds them, restart it: they work again only once they are opened
+again. `ergo_node_storage_errors_indexer_total` or `_peers_total` above zero is
+the signal. The counters start at zero with each start.
 
 `ergo_node_storage_errors_indexer_total` is effectively a 0→1 flag in
 practice, not a running tally: the indexer's polling task treats any
@@ -925,10 +955,23 @@ mode combination (e.g. `verify_transactions = false` without
 `utxo_bootstrap = true` or `blocks_to_keep >= 0`); an empty resolved peer
 list. Read the error string — it names the rule that failed.
 
-**Node refuses to boot with a NiPoPoW resume error.** A NiPoPoW bootstrap
-cannot resume from a store that downloaded headers but never applied a full
-block. Clear the `data_dir` and re-run the bootstrap from empty, or remove
-the `nipopow_bootstrap` flag.
+**A database is damaged.** The error names the file and the next step.
+
+| File | What to do |
+|---|---|
+| `state.redb` | Restore a [backup](operator-recovery.md) into a new directory, or move the file away and start the node: it syncs the chain again from the network. If this directory held an embedded wallet that `ergo-walletd` has not adopted, keep the file and the `wallet/` directory; the wallet can also be restored from its seed. |
+| `indexer.redb` | Move it away. The node builds the index again from its blocks. |
+| `webhooks.redb` | Restore the file from a backup, or move it away and register the webhooks again. |
+| `peers.redb` | Nothing. The node renames it to `peers.redb.corrupt-<unix time>`, starts a new one and learns its peers again. Bans set by an operator have to be set again. |
+
+`ergo-node doctor <data_dir>` checks every page of the databases of a stopped
+node. A database that was damaged once can be damaged again: check the disk, the
+memory and how the host lost power.
+
+**NiPoPoW bootstrap is skipped or given up.** A proof can only be applied to
+an empty store. With headers from an ordinary header sync in the `data_dir`,
+or after no usable proof was found, the node syncs all headers instead, which
+takes longer. To try a proof again, clear the `data_dir` and restart.
 
 **Sync stuck** (`best_header_height` not increasing during IBD):
 

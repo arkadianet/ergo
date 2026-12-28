@@ -83,14 +83,14 @@ fn c_bigint(v: num_bigint::BigInt) -> Expr {
 
 fn c_coll_bytes(bytes: Vec<u8>) -> Expr {
     Expr::Const {
-        tpe: SigmaType::SColl(Box::new(SigmaType::SByte)),
+        tpe: SigmaType::coll(SigmaType::SByte),
         val: SigmaValue::Coll(CollValue::Bytes(bytes)),
     }
 }
 
 fn c_coll_int(ints: Vec<i32>) -> Expr {
     Expr::Const {
-        tpe: SigmaType::SColl(Box::new(SigmaType::SInt)),
+        tpe: SigmaType::coll(SigmaType::SInt),
         val: SigmaValue::Coll(CollValue::Values(
             ints.into_iter().map(SigmaValue::Int).collect(),
         )),
@@ -101,21 +101,21 @@ fn c_coll_int(ints: Vec<i32>) -> Expr {
 /// collection. Reduces to the boxed tuple carrier the token-equality cost path
 /// (bug #16) walks.
 fn c_token_coll(tokens: &[(Vec<u8>, i64)]) -> Expr {
-    let tuple_type = SigmaType::STuple(vec![
-        SigmaType::SColl(Box::new(SigmaType::SByte)),
-        SigmaType::SLong,
-    ]);
+    let tuple_type = SigmaType::tuple(vec![SigmaType::coll(SigmaType::SByte), SigmaType::SLong]);
     let vals: Vec<SigmaValue> = tokens
         .iter()
         .map(|(id, amount)| {
-            SigmaValue::Tuple(vec![
-                SigmaValue::Coll(CollValue::Bytes(id.clone())),
-                SigmaValue::Long(*amount),
-            ])
+            SigmaValue::Tuple(
+                vec![
+                    SigmaValue::Coll(CollValue::Bytes(id.clone())),
+                    SigmaValue::Long(*amount),
+                ]
+                .into(),
+            )
         })
         .collect();
     Expr::Const {
-        tpe: SigmaType::SColl(Box::new(tuple_type)),
+        tpe: SigmaType::coll(tuple_type),
         val: SigmaValue::Coll(CollValue::Values(vals)),
     }
 }
@@ -170,7 +170,7 @@ fn prove_dlog(ge: [u8; 33]) -> Expr {
 fn sigma_prop_const(b: bool) -> Expr {
     Expr::Const {
         tpe: SigmaType::SSigmaProp,
-        val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(b)),
+        val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(b).into()),
     }
 }
 
@@ -846,11 +846,11 @@ fn by_index(input: Expr, index: Expr) -> Expr {
 }
 
 fn int_pair_type() -> SigmaType {
-    SigmaType::STuple(vec![SigmaType::SInt, SigmaType::SInt])
+    SigmaType::tuple(vec![SigmaType::SInt, SigmaType::SInt])
 }
 
 fn int_coll_type() -> SigmaType {
-    SigmaType::SColl(Box::new(SigmaType::SInt))
+    SigmaType::coll(SigmaType::SInt)
 }
 
 /// Serialize the ErgoTree that performs `read`.
@@ -888,7 +888,7 @@ pub(crate) fn ctx_read_tree_bytes(read: CtxRead) -> Vec<u8> {
         )),
         CtxRead::ByteCollRegisterIsDefined => bool_to_sigma(option_is_defined(self_register(
             6,
-            SigmaType::SColl(Box::new(SigmaType::SByte)),
+            SigmaType::coll(SigmaType::SByte),
         ))),
     };
     tree_bytes(body)

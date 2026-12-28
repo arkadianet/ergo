@@ -70,7 +70,7 @@ fn konst(tpe: SigmaType, val: SigmaValue) -> Expr {
 }
 
 fn coll_byte(tpe: SigmaType) -> SigmaType {
-    SigmaType::SColl(Box::new(tpe))
+    SigmaType::coll(tpe)
 }
 
 /// A `Constant` drawn from the full constant vocabulary, including the nested
@@ -94,7 +94,7 @@ fn constant(rng: &mut Rng) -> Expr {
         ),
         7 => konst(
             SigmaType::SSigmaProp,
-            SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(rng.coin())),
+            SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(rng.coin()).into()),
         ),
         8 => konst(
             coll_byte(SigmaType::SByte),
@@ -121,11 +121,14 @@ fn constant(rng: &mut Rng) -> Expr {
         // (Coll[Byte], Long) — the token-shaped tuple CONSTANT (distinct from the
         // `Tuple` NODE below: a tuple Constant keeps real pair semantics).
         _ => konst(
-            SigmaType::STuple(vec![coll_byte(SigmaType::SByte), SigmaType::SLong]),
-            SigmaValue::Tuple(vec![
-                SigmaValue::Coll(CollValue::Bytes(vec![0xAA; 4])),
-                SigmaValue::Long(rng.next_u64() as i64),
-            ]),
+            SigmaType::tuple(vec![coll_byte(SigmaType::SByte), SigmaType::SLong]),
+            SigmaValue::Tuple(
+                vec![
+                    SigmaValue::Coll(CollValue::Bytes(vec![0xAA; 4])),
+                    SigmaValue::Long(rng.next_u64() as i64),
+                ]
+                .into(),
+            ),
         ),
     }
 }

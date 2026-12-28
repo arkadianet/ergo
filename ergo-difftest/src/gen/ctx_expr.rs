@@ -79,7 +79,7 @@ fn group_generator() -> Expr {
 /// A plain `Coll[Byte]` constant.
 fn byte_coll_const() -> Expr {
     Expr::Const {
-        tpe: SigmaType::SColl(Box::new(SigmaType::SByte)),
+        tpe: SigmaType::coll(SigmaType::SByte),
         val: SigmaValue::Coll(CollValue::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF])),
     }
 }

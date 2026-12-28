@@ -14,11 +14,24 @@ retain generated proofs for older blocks, even when they retain transactions
 and extensions. Requiring those proofs can stall an archival sync at block 2.
 
 Rust retains locally generated proofs when the block height is at least the
-best known header height minus 114,688 (saturating at zero). After validation,
+best known header height minus `[node] ad_proofs_suffix_length` (default
+114,688, saturating at zero; `-1` retains none). After validation,
 before state application, it stores a type-104 section framed with the header
 ID and proof length, so near-tip full-block API responses include ADProofs.
 Older historical blocks still validate without downloading or retaining proofs.
-This is an insertion window; it does not add eviction of previously stored proofs.
+A proof section larger than one P2P `Modifier` message can carry (8,194,263
+bytes) is not stored. The same rule covers mined
+blocks and blocks submitted through the API.
+
+Without the key, stored proofs stay when they leave the window.
+When it is set, to any value, they are removed by the one-second sync tick while
+the node is within ten blocks of its best header: `StateStore::remove_expired_ad_proofs`
+searches upward from a saved height and stops after 2,000 heights, 8 MiB of found
+sections or 20 ms. An older database is thus cleaned over many
+ticks, and neither startup nor block application waits for it. Freed pages are
+reused; the file does not shrink. A block without its proof is served without
+it: the API answers `adProofs: null`, and the section is neither announced nor
+sent. Digest nodes keep every proof they download.
 
 `StateStore::regenerate_ad_proofs` uses the existing upstream AVL prover with
 on-demand expansion. The arena owner serves node reads to a scoped worker;

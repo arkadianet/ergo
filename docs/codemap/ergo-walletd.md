@@ -97,7 +97,8 @@ as described above.
 - `sync::StandaloneSyncer`, `sync::SyncConfig`, `sync::SyncReport`,
   `sync::SyncError` — sync engine. `sync::DEFAULT_BLOCKS_PER_PAGE` is the shipped
   per-request page size; `sync::MAX_SYNC_BLOCKS` bounds both knobs.
-- `chain_http::MAX_RESPONSE_BODY_BYTES` — the 16 MiB cap that bounds a page.
+- `chain_http::MAX_RESPONSE_BODY_BYTES` — the 16 MiB cap that bounds a page
+  (eight times that for a page of one block).
 - `chain_http::HttpChainClient` — the only place a node URL is used.
 - `api::ApiContext`, `api::router`, `api::READ_ROUTE_INVENTORY` — the read-only
   API and its test-pinned route list.

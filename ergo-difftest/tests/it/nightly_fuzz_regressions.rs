@@ -1,7 +1,6 @@
 //! Pin the nightly fuzz crashers from run 31147270919.
 //!
-//! After the Bug #19 harness exemption + Unparsed self-delimitation write
-//! guard + 0x83↔0x85 PartialEq fix, these must not report `Outcome::Bug`.
+//! These must not report `Outcome::Bug`.
 
 use ergo_difftest::{run_input, Outcome};
 
@@ -18,20 +17,20 @@ fn assert_outcome(surface: &str, hex: &str, expected: Outcome) {
 }
 
 #[test]
-fn ergo_tree_empty_unparsed_is_write_rejected() {
-    // cargo-fuzz ergo_tree: empty Unparsed propositionBytes
+fn ergo_tree_declaring_a_negative_size_rejects() {
+    // cargo-fuzz ergo_tree: a declared size of -6
     assert_outcome(
         "ergo_tree",
         "2afaffffff0fd614f20272fad614f20272042a66042a66d684",
-        Outcome::WriteRejected,
+        Outcome::Rejected,
     );
 }
 
 #[test]
-fn ergo_tree_mid_vlq_cut_is_write_rejected() {
-    // Near-miss of the empty case: declared size -1 → mid-VLQ Unparsed region
-    assert_outcome("ergo_tree", "08ffffffff0f0204", Outcome::WriteRejected);
-    assert_outcome("ergo_tree", "08feffffff0f0204", Outcome::WriteRejected);
+fn ergo_tree_declaring_a_size_just_below_zero_rejects() {
+    // Near-miss of the case above: declared sizes -1 and -2
+    assert_outcome("ergo_tree", "08ffffffff0f0204", Outcome::Rejected);
+    assert_outcome("ergo_tree", "08feffffff0f0204", Outcome::Rejected);
 }
 
 #[test]
@@ -76,13 +75,8 @@ fn ergo_box_candidate_size_zero_unparsed_rejects() {
 }
 
 #[test]
-fn ergo_box_candidate_declared_size_one_reshape_not_bug() {
-    // Declared size ≥ 1 wrap→structural flip (Kimi audit Finding 1b)
-    assert_outcome(
-        "ergo_box_candidate",
-        "0108018c81000000",
-        Outcome::WriteRejected,
-    );
+fn ergo_box_candidate_script_reading_past_its_size_rejects() {
+    assert_outcome("ergo_box_candidate", "0108018c81000000", Outcome::Rejected);
 }
 
 #[test]
@@ -113,7 +107,7 @@ fn valuse_operand_after_box_keeps_its_reinserted_upcast() {
     // 6.0.7 writes and re-reads both the same way.
     for surface in ["sigma_expr", "ergo_tree"] {
         assert_outcome(surface, "00d801d6010502d193c1630100d101010100000000000000000000000000000000000000000000000000000000000000000000009904027201", Outcome::Accepted);
-        assert_outcome(surface, "00d803d602db6501fed6040500d606b07202860204020101d9010663b413000101746359595959590001643d007473f84dcdcfefefefeffeffffffffffffff03838508cdefeeac9302020202020202020266666666666666660202020202020202c202020202020202020202020202020202595959323333333333340359ca590001643d00741005d8040004000e36100204a00b08cd0200595959ca59590001643d0074034d017900000000000000000002050205ffff020202020202025702022502020202020e0e0e0e0e0e0e0eb90e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0ed19904007204", Outcome::Accepted);
+        assert_outcome(surface, "00d803d602db6501fed6040500d606b07202860204020101d9010663b413000101746359595959a01f0001643d007473f84dcdcfefefefeffeffffffffffffff03838508cdefeeac9302020202020202020266666666666666660202020202020202c202020202020202020202020202020202595959323333333333340359ca590001643d00741005d8040004000e36100204a00b08cd0200595959ca59590001643d0074034d017900000000000000000002050205ffff020202020202025702022502020202020e0e0e0e0e0e0e0eb90e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0ed19904007204", Outcome::Accepted);
         assert_outcome(surface, "00d801d6017e040205d193c1630100d101010100000000000000000000000000000000000000000000000000000000000000000000009904027201", Outcome::Accepted);
         assert_outcome(
             surface,
@@ -133,7 +127,7 @@ fn valuse_of_a_byindex_binding_after_box_keeps_its_reinserted_upcast() {
     for surface in ["sigma_expr", "ergo_tree"] {
         assert_outcome(
             surface,
-            "00d801d601b2110102030000d193c163010a00840100000000000000000000000000000000000000000000000000000000000000000000009904027201",
+            "00d801d601b2110102030000d193c163010a0184840100000000000000000000000000000000000000000000000000000000000000000000009904027201",
             Outcome::Accepted,
         );
     }

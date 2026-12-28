@@ -87,6 +87,30 @@ mining graphs and API load. Run a separate combined-load soak for those owners.
 Do not overlap compilation or tests with matched comparisons. Warm OS page
 cache is recorded honestly; no global cache drop is performed.
 
+## Header sync, longer block sync and tip work
+
+`ergo-node`'s `sync_replay` example feeds the headers and blocks of a closed
+node database, opened read-only, through the sync executor into another
+database. Give it a database made for this purpose, never a node's own:
+
+```sh
+target/release/examples/sync_replay headers --count 100000 \
+  --source /scratch/copy/state.redb --target /scratch/new
+target/release/examples/sync_replay blocks --blocks 5000 \
+  --source /scratch/copy/state.redb --target /scratch/new
+target/release/examples/sync_replay check \
+  --source /scratch/copy/state.redb --target /scratch/new
+```
+
+`headers` and `blocks` continue where the target stands and report wall time,
+CPU, bytes written, peak memory and the time of each phase. `blocks` compares
+the state root at the end. `tip` takes the last blocks and their headers out of
+the target and delivers them one by one, with a durable commit for each.
+`rollback` prepares the same range for another run, and `check` compares the
+target with the source. `written` counts the bytes given to write calls; the
+kernel's `write_bytes` can count far more after a database was copied, because
+it counts whole blocks of the page cache.
+
 ## Read-only live observation
 
 The maintained Linux sampler accepts an explicitly selected PID and public API

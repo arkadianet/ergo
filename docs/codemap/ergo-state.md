@@ -49,8 +49,8 @@ migration before the handoff, offline UTXO discovery).
 - `src/avl/` — AVL+ primitives: `node.rs` (`AvlNode` enum, `NodeId`),
   `tree.rs` (`AvlTree`), `arena.rs` (`NodeArena` trait + memory/cached-disk
   arenas), `digest.rs` (leaf/internal label + root-digest math),
-  `changelog.rs` (`ChangeLog` before-image undo), `serialization.rs` (node
-  byte codec), `hydrate.rs` (rebuild tree from `AVL_NODES`), `snapshot_codec/`
+  `changelog.rs` (`ChangeLog` before-image undo), `proof.rs` (a block's AD
+  proof from the walk that applies it), `serialization.rs` (node byte codec), `hydrate.rs` (rebuild tree from `AVL_NODES`), `snapshot_codec/`
   (Scala-byte-exact `ProverNodeSerializer` codec for Mode 2 snapshot chunks).
 - `src/backend.rs` — `StateBackend`/`ChainStateRead`/`HeaderSectionStore`/
   `BlockApply` traits + `StateBackendKind` enum dispatch.
@@ -61,6 +61,8 @@ migration before the handoff, offline UTXO discovery).
 - `src/persist.rs` — background persist pipeline (`PersistPipeline`,
   `PersistResult`, `PersistProgress`) batching AVL writes into one redb commit
   off the action loop, with a shared first-failure latch and commit barrier.
+  Readers see a block before its durable commit; a store in another file waits
+  for that with `FlushGate`.
 - `src/diff.rs` — block-apply tx diff (`TipPointer`, `AppliedTx`, `TxDiff`)
   consumed by the indexer/mempool.
 - `src/active_params.rs` — `voted_params` redb table read/write helpers
@@ -91,6 +93,8 @@ migration before the handoff, offline UTXO discovery).
   self-checks the proof and never mutates the tree — `src/store/mod.rs:2822`
 - `AdProofsApplyPolicy` (enum) — `Regenerate` (default for UTXO stores) vs
   `VerifyShipped` (digest/opt-in tests) — `src/store/mod.rs:752`
+- `StateStore::keeps_ad_proofs`, `StateStore::remove_expired_ad_proofs` (fn) — which
+  generated proofs a UTXO store keeps, and their removal in small steps — `src/store/ad_proofs.rs`
 - `compute_minimal_full_block_height` (fn) — Mode 3 prune low-water mark (Scala parity) — `src/store/apply.rs:53`
 - `AvlTree` (struct) — incremental authenticated AVL+ tree — `src/avl/tree.rs:61`
 - `AvlNode` (enum) — Leaf / Internal node, with cached labels — `src/avl/node.rs:18`

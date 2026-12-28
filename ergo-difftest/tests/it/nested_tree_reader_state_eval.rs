@@ -1,13 +1,12 @@
 //! Evaluation of scripts read with a constant store a nested script left
 //! behind, of box values whose index is out of the unsigned short range, and
-//! of box values whose script was kept unparsed on bytes past the box,
+//! of box values whose script was kept unparsed,
 //! against JVM sigma-state 6.0.6 and 6.0.7 results and costs.
 //! Oracle: test-vectors/scala/sigma/nested_tree_reader_state_eval.tsv
 use ergo_difftest::oracle::{oracle_surfaces, Verdict};
 
-/// Rows whose input runs on past the tree: a box script in it reads those
-/// bytes up to its 4096-byte window before it is kept unparsed. In a block
-/// they are the rest of the transaction.
+/// Rows whose input runs on past the tree, as in a block, where the rest of
+/// the transaction follows.
 fn reads_past_the_tree(name: &str) -> bool {
     name == "body_box_script_kept_unparsed_by_position_limit" || name.starts_with("kept_box_")
 }
@@ -48,5 +47,5 @@ fn nested_tree_reader_state_eval_matches_jvm_results() {
         }
         checked += 1;
     }
-    assert_eq!(checked, 83);
+    assert_eq!(checked, 95);
 }

@@ -7,6 +7,9 @@
 # (https://github.com/mwaddip/santa-vixen) runs them through this node's code.
 # Both are pinned here, so a result changes only when this repository changes.
 # Vixen patches its copy of the source; it works on a clone, not on this checkout.
+# santa-vixen.patch adapts the pinned Vixen to the types this version of the code uses.
+# test-vectors/santa/scala-6.0.9.json names the entries that Scala node 6.0.9 answers
+# in another way than the pinned suite; santa-gate.py expects its answers for those.
 set -euo pipefail
 
 SANTA_REF=6ee9d4ea5fb4bf16d7b3fe35ff0dc4a5a1031f36
@@ -23,6 +26,7 @@ fetch() { # DIR URL COMMIT
 }
 fetch santa https://github.com/mwaddip/santa.git "$SANTA_REF"
 fetch vixen https://github.com/mwaddip/santa-vixen.git "$VIXEN_REF"
+git -C "$work/vixen" apply "$root/scripts/santa-vixen.patch"
 
 rm -rf "$work/impl" "$work/results"
 mkdir "$work/impl"

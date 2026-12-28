@@ -35,6 +35,7 @@
 - `src/popow/merkle.rs` — `verify_batch_merkle_proof` against an expected root.
 - `src/fee.rs` — `MAINNET_FEE_PROPOSITION_BYTES`, the canonical mainnet miner-fee ErgoTree shared by the mempool (re-exported as `ergo_mempool::validator::MAINNET_FEE_PROPOSITION_BYTES`), candidate assembly, and the wallet transaction builder.
 - `src/storage_rent.rs` — `compute_storage_fee`: the consensus-critical i32 wrapping multiply (`storage_fee_factor * box_bytes_len`) shared by the validator and the API storage-rent endpoint.
+- `src/stored_box.rs` — `read_state_box`: a box of the UTXO set from its stored bytes, as every state backend, the digest view and `revalidate` give it to validation; `is_relayable_output`: the output policy of the pool and block assembly. Rule 126 is in `src/tx/stored_outputs.rs`.
 - `src/pre_header.rs` — `CandidatePreHeader` / `CandidateValidationContext`: the frozen script-visible context used during mining-candidate assembly.
 
 ## Key types, traits & functions
@@ -95,4 +96,5 @@ round-trip equivalence under every activation.
 
 `NipopowProofExt::is_better_than` uses a strict score comparison. Valid beats
 invalid; ties, two invalid proofs, absent common ancestors, and fallible ancestor
-computation return false. The method has no panic-catching boundary.
+computation return false. The method has no panic-catching boundary. `NipopowVerifier`
+ranks proofs by the work near their tip (`NipopowProofExt::recent_work`).

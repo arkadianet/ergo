@@ -22,6 +22,12 @@ Copyright (c) 2026 The SANTA Authors; its license is reproduced in
 | `wire/v6/authored/{Constant,ErgoTree}.sheader_v1_pow_distance.json` | `vectors/wire/v6/authored/` at commit `6421ce8` | `ergo-ser/tests/it/santa_wire.rs` |
 | `eval/v6/authored/` | `vectors/eval/v6/authored/` at commit `6421ce8` | `ergo-sigma/src/evaluator/tests/santa_eval.rs` |
 
+`scala-6.0.9.json` is not a vector file. It lists the entries of the suite pinned in
+`scripts/santa.sh` that Scala node 6.0.9 answers in another way, with its answers. They
+come from SANTA's own JVM runner on the 6.0.9 jar. For five scripts whose type is not
+SigmaProp, which that runner evaluates all the same, the answer is that of the jar's
+reader for the scripts of boxes: refused. `scripts/santa-gate.py` reads the file.
+
 Wire vector files are copied byte-for-byte. Each one has a companion
 `<op>.jvm.tsv` holding our own JVM verdict for every entry, written by
 `scripts/santa_wire_oracle/SantaWireOracle.scala` on sigma-state / ergo-core
@@ -51,8 +57,11 @@ them in `STRUCTURAL_ROOT_READ`: it checks the JVM verdict and the production
 read against the echo, and SANTA's expectation against a structural read with
 the size field removed and restored on write.
 
-The eval vectors are graded in `santa_eval.rs` (verdict, JIT cost and value,
-under SANTA's lenient size-stripped tree read). `NipopowProve.v1_pow_distance`
+The eval vectors are graded in `santa_eval.rs` (verdict and value, under
+SANTA's lenient size-stripped tree read). Their companion `<op>.jvm.tsv` holds
+the JIT cost of every entry on sigma-state 6.0.10, written by
+`scripts/santa_eval_oracle/SantaEvalOracle.scala`; on sigma-state 6.0.7 it
+writes SANTA's own costs. `NipopowProve.v1_pow_distance`
 is blessed by ergo-core 6.0.8: the node reads every v1 `d`, with no range
 check, and hashes a header's BouncyCastle-canonical re-serialization for its
 id.
@@ -106,6 +115,12 @@ scripts enabled and compares `total_block_cost`. Decode failures count as
 rejects for this consensus comparison: the 11 entries where both sides reject
 need no exception, even though SANTA's runner grading distinguishes a decode
 failure from a validation rejection. Panics remain test failures.
+
+Ergo 6.0.9 decides or costs five entries differently: propositions are limited
+in size, and `powHit`, `deserializeTo` and `substConstants` cost more. Their
+rows in the companions come from the same oracle over ergo 6.0.9
+(v6.0.9-candidate ec2e69c5e4, sigma-state 6.0.10), and the test names them in
+`CHANGED_SINCE_BLESSED`.
 
 The formerly unclear `c2-twin-output-register-reject#46` is confirmed:
 JVM `verifyOutput` calls `BoxUtils.minimalErgoAmount`, which serializes

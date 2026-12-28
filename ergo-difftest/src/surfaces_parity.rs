@@ -18,27 +18,9 @@ use ergo_ser::{
     transaction::{Transaction, UnsignedTransaction},
 };
 
-/// A box retained as its received bytes inside a value.
-pub(super) struct RetainedBox<'a> {
-    pub(super) received: &'a [u8],
-    /// The canonical and pre-v3 forms a writer emits instead, where computed.
-    pub(super) written: Vec<&'a [u8]>,
-    /// Held by a tuple or collection item kept as an expression.
-    pub(super) in_unevaluated: bool,
-}
-
 /// An SHeader value read from the wire: its fields, its id, and the received
 /// slice it keeps.
 pub(super) type HeaderValue<'a> = (&'a Header, [u8; 32], Option<&'a [u8]>);
-
-/// What [`ParityNormalize::holds`] looks for.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Probe {
-    /// See [`ParityNormalize::has_type_depth_expansion`].
-    TypeDepthExpansion,
-    /// See [`ParityNormalize::has_packed_first_relation2_operand`].
-    PackedFirstRelation2Operand,
-}
 
 pub(super) trait ParityNormalize {
     fn parity_normalized(&self, after_write: bool) -> impl PartialEq;
@@ -53,35 +35,17 @@ pub(super) trait ParityNormalize {
         false
     }
 
-    /// Whether a type or an expression this value holds, nested box scripts
-    /// and registers included, is what `probe` looks for.
-    fn holds(&self, _probe: Probe) -> bool {
-        false
-    }
-
-    /// Compact type codes can expand past the independent 6.0.7 read bound.
+    /// Whether a type this value holds, nested box scripts and registers
+    /// included, is written with more nested reads than the 8 a reader makes:
+    /// a compact descriptor names two layers in one.
     fn has_type_depth_expansion(&self) -> bool {
-        self.holds(Probe::TypeDepthExpansion)
-    }
-
-    /// A comparison whose first operand is an all-constant `Coll[Boolean]`
-    /// collection: both writers put it as `0x85`, and a read takes a leading
-    /// `0x85` there as the packed pair of two Boolean constants, so the
-    /// written bytes read back as another value or not at all
-    /// (relation2_coll_boolean_operand.tsv).
-    fn has_packed_first_relation2_operand(&self) -> bool {
-        self.holds(Probe::PackedFirstRelation2Operand)
+        false
     }
 
     /// A node at the deepest expression level reads one level deeper once
     /// written: a Boolean leaf, or a pre-v3 constant under a builder Upcast.
     fn has_depth_expanding_write(&self) -> bool {
         false
-    }
-
-    /// Every retained (opaque) box this value holds, in wire order.
-    fn retained_boxes(&self) -> Vec<RetainedBox<'_>> {
-        Vec::new()
     }
 
     fn header_values(&self) -> Vec<HeaderValue<'_>> {
@@ -190,10 +154,7 @@ impl ParityNormalize for SigmaType {
     fn parity_normalized(&self, _after_write: bool) -> impl PartialEq {
         self.clone()
     }
-    fn holds(&self, probe: Probe) -> bool {
-        if probe != Probe::TypeDepthExpansion {
-            return false;
-        }
+    fn has_type_depth_expansion(&self) -> bool {
         let mut w = ergo_primitives::writer::VlqWriter::new();
         if ergo_ser::sigma_type::write_type(&mut w, self).is_err() {
             return false;
@@ -208,38 +169,30 @@ impl ParityNormalize for SigmaType {
     }
 }
 
-fn expr_holds(probe: Probe, expr: &Expr) -> bool {
+fn expr_has_type_depth_expansion(expr: &Expr) -> bool {
     for (_, node) in ergo_ser::opcode::preorder(expr) {
-        if probe == Probe::PackedFirstRelation2Operand {
-            if let Expr::Op(IrNode {
-                opcode,
-                payload: Payload::Two(first, _),
-            }) = node
-            {
-                if ergo_ser::opcode::is_relation2(*opcode)
-                    && matches!(first.as_ref(), Expr::Op(operand)
-                        if ergo_ser::opcode::concrete_bool_collection(operand).is_some())
-                {
-                    return true;
-                }
-            }
-        }
         let found = match node {
-            Expr::Const { tpe, val } => tpe.holds(probe) || val.holds(probe),
+            Expr::Const { tpe, val } => {
+                tpe.has_type_depth_expansion() || val.has_type_depth_expansion()
+            }
             Expr::Op(IrNode { payload, .. }) => match payload {
-                Payload::TaggedVar { tpe, .. } => tpe.as_ref().is_some_and(|x| x.holds(probe)),
+                Payload::TaggedVar { tpe, .. } => {
+                    tpe.as_ref().is_some_and(|x| x.has_type_depth_expansion())
+                }
                 Payload::ExtractRegisterAs { tpe, .. }
                 | Payload::GetVar { tpe, .. }
                 | Payload::DeserializeContext { tpe, .. }
                 | Payload::DeserializeRegister { tpe, .. }
                 | Payload::NoneValue { tpe }
-                | Payload::NumericCast { tpe, .. } => tpe.holds(probe),
-                Payload::ConcreteCollection { elem_type, .. } => elem_type.holds(probe),
-                Payload::MethodCall { type_args, .. } => type_args.holds(probe),
+                | Payload::NumericCast { tpe, .. } => tpe.has_type_depth_expansion(),
+                Payload::ConcreteCollection { elem_type, .. } => {
+                    elem_type.has_type_depth_expansion()
+                }
+                Payload::MethodCall { type_args, .. } => type_args.has_type_depth_expansion(),
                 Payload::FuncValue { args, .. } => args
                     .iter()
-                    .any(|(_, t)| t.as_ref().is_some_and(|x| x.holds(probe))),
-                Payload::FunDef { tpe_args, .. } => tpe_args.holds(probe),
+                    .any(|(_, t)| t.as_ref().is_some_and(|x| x.has_type_depth_expansion())),
+                Payload::FunDef { tpe_args, .. } => tpe_args.has_type_depth_expansion(),
                 _ => false,
             },
             Expr::Unparsed(_) => false,
@@ -252,19 +205,14 @@ fn expr_holds(probe: Probe, expr: &Expr) -> bool {
 }
 
 impl<A: ParityNormalize, B: ParityNormalize> ParityNormalize for (A, B) {
-    fn holds(&self, probe: Probe) -> bool {
-        self.0.holds(probe) || self.1.holds(probe)
+    fn has_type_depth_expansion(&self) -> bool {
+        self.0.has_type_depth_expansion() || self.1.has_type_depth_expansion()
     }
     fn has_pending_upcast_strip(&self) -> bool {
         self.0.has_pending_upcast_strip() || self.1.has_pending_upcast_strip()
     }
     fn has_depth_expanding_write(&self) -> bool {
         self.0.has_depth_expanding_write() || self.1.has_depth_expanding_write()
-    }
-    fn retained_boxes(&self) -> Vec<RetainedBox<'_>> {
-        let mut boxes = self.0.retained_boxes();
-        boxes.extend(self.1.retained_boxes());
-        boxes
     }
     fn parity_normalized(&self, after_write: bool) -> impl PartialEq {
         (
@@ -279,8 +227,8 @@ impl<A: ParityNormalize, B: ParityNormalize> ParityNormalize for (A, B) {
     }
 }
 impl<T: ParityNormalize> ParityNormalize for Vec<T> {
-    fn holds(&self, probe: Probe) -> bool {
-        self.iter().any(|x| x.holds(probe))
+    fn has_type_depth_expansion(&self) -> bool {
+        self.iter().any(|x| x.has_type_depth_expansion())
     }
     fn has_pending_upcast_strip(&self) -> bool {
         self.iter().any(ParityNormalize::has_pending_upcast_strip)
@@ -298,32 +246,6 @@ impl<T: ParityNormalize> ParityNormalize for Vec<T> {
             .flat_map(ParityNormalize::header_values)
             .collect()
     }
-    fn retained_boxes(&self) -> Vec<RetainedBox<'_>> {
-        self.iter()
-            .flat_map(ParityNormalize::retained_boxes)
-            .collect()
-    }
-}
-
-thread_local! {
-    /// Set while [`with_written_boxes`] runs.
-    static WRITTEN_BOXES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Runs `f` with every retained box that has a written form compared in that
-/// form, also when `after_write` is false. For a value read from written
-/// bytes into which each box's received bytes were put back: it then compares
-/// as the written value it was read from, with every other write effect
-/// (such as a stripped cast) still taken as read.
-pub(super) fn with_written_boxes<R>(f: impl FnOnce() -> R) -> R {
-    struct Reset(bool);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            WRITTEN_BOXES.with(|flag| flag.set(self.0));
-        }
-    }
-    let _reset = Reset(WRITTEN_BOXES.with(|flag| flag.replace(true)));
-    f()
 }
 
 fn normalize_value(value: &mut SigmaValue, version: u8, after_write: bool) {
@@ -336,15 +258,15 @@ fn normalize_value(value: &mut SigmaValue, version: u8, after_write: bool) {
             );
             // The id and the retained slice it hashes are checked against
             // the wire separately (`header_ids_match_wire`).
-            *id = [0; 32];
+            **id = [0; 32];
             *received = None;
         }
         SigmaValue::CanonicalBoxBytes {
             bytes,
-            canonical_bytes,
-            legacy_bytes,
+            written: forms,
             ..
         } => {
+            let (canonical_bytes, legacy_bytes) = (&forms.canonical_bytes, &forms.legacy_bytes);
             // The JVM structured writer canonicalizes the nested box while
             // its received identity remains cached until the next read.
             // Compare that one documented write effect, preserving all others.
@@ -353,15 +275,20 @@ fn normalize_value(value: &mut SigmaValue, version: u8, after_write: bool) {
             } else {
                 canonical_bytes
             };
-            let received = if after_write || WRITTEN_BOXES.with(std::cell::Cell::get) {
+            let received = if after_write {
                 canonical.as_ref().unwrap_or(bytes)
             } else {
                 bytes
             };
             *value = SigmaValue::OpaqueBoxBytes(received.clone());
         }
+        SigmaValue::Tuple(items) => {
+            items
+                .with_data_mut()
+                .iter_mut()
+                .for_each(|x| normalize_value(x, version, after_write));
+        }
         SigmaValue::Coll(CollValue::Values(items))
-        | SigmaValue::Tuple(items)
         | SigmaValue::ConcreteCollection { items, .. } => {
             items
                 .iter_mut()
@@ -377,21 +304,23 @@ fn normalize_value(value: &mut SigmaValue, version: u8, after_write: bool) {
     }
 }
 impl ParityNormalize for SigmaValue {
-    fn holds(&self, probe: Probe) -> bool {
+    fn has_type_depth_expansion(&self) -> bool {
         match self {
             SigmaValue::OpaqueBoxBytes(bytes) | SigmaValue::CanonicalBoxBytes { bytes, .. } => {
                 let mut r =
                     ergo_primitives::reader::VlqReader::new(bytes).with_activated_script_version(3);
-                ergo_ser::ergo_box::read_ergo_box(&mut r).is_ok_and(|b| b.holds(probe))
+                ergo_ser::ergo_box::read_ergo_box(&mut r)
+                    .is_ok_and(|b| b.has_type_depth_expansion())
             }
-            SigmaValue::Coll(CollValue::Values(items)) | SigmaValue::Tuple(items) => {
-                items.holds(probe)
-            }
+            SigmaValue::Coll(_) | SigmaValue::Tuple(_) => self
+                .children()
+                .iter()
+                .any(|item| item.has_type_depth_expansion()),
             SigmaValue::ConcreteCollection { elem_type, items } => {
-                elem_type.holds(probe) || items.holds(probe)
+                elem_type.has_type_depth_expansion() || items.has_type_depth_expansion()
             }
-            SigmaValue::Opt(Some(inner)) => inner.holds(probe),
-            SigmaValue::Unevaluated(expr) => expr_holds(probe, expr),
+            SigmaValue::Opt(Some(inner)) => inner.has_type_depth_expansion(),
+            SigmaValue::Unevaluated(expr) => expr_has_type_depth_expansion(expr),
             _ => false,
         }
     }
@@ -401,47 +330,6 @@ impl ParityNormalize for SigmaValue {
     fn has_depth_expanding_write(&self) -> bool {
         box_write_exceeds_depth(self, 0, 3)
     }
-    fn retained_boxes(&self) -> Vec<RetainedBox<'_>> {
-        match self {
-            SigmaValue::OpaqueBoxBytes(bytes) => vec![RetainedBox {
-                received: bytes,
-                written: Vec::new(),
-                in_unevaluated: false,
-            }],
-            SigmaValue::CanonicalBoxBytes {
-                bytes,
-                canonical_bytes,
-                legacy_bytes,
-                ..
-            } => vec![RetainedBox {
-                received: bytes,
-                written: [Some(canonical_bytes), legacy_bytes.as_ref()]
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|form| form.as_deref().ok())
-                    .collect(),
-                in_unevaluated: false,
-            }],
-            SigmaValue::Coll(CollValue::Values(items))
-            | SigmaValue::Tuple(items)
-            | SigmaValue::ConcreteCollection { items, .. } => items.retained_boxes(),
-            SigmaValue::Opt(Some(inner)) => inner.retained_boxes(),
-            // A tuple or collection item kept as an expression holds its
-            // constants as a tree body does.
-            SigmaValue::Unevaluated(expr) => ergo_ser::opcode::preorder(expr)
-                .filter_map(|(_, node)| match node {
-                    Expr::Const { val, .. } => Some(val.retained_boxes()),
-                    _ => None,
-                })
-                .flatten()
-                .map(|bx| RetainedBox {
-                    in_unevaluated: true,
-                    ..bx
-                })
-                .collect(),
-            _ => Vec::new(),
-        }
-    }
     fn parity_normalized(&self, after_write: bool) -> impl PartialEq {
         let mut value = self.clone();
         normalize_value(&mut value, 3, after_write);
@@ -449,10 +337,13 @@ impl ParityNormalize for SigmaValue {
     }
     fn header_values(&self) -> Vec<HeaderValue<'_>> {
         match self {
-            SigmaValue::Header(header, id, received) => vec![(header, *id, received.as_deref())],
-            SigmaValue::Coll(CollValue::Values(items))
-            | SigmaValue::Tuple(items)
-            | SigmaValue::ConcreteCollection { items, .. } => items.header_values(),
+            SigmaValue::Header(header, id, received) => vec![(header, **id, received.as_deref())],
+            SigmaValue::Coll(_) | SigmaValue::Tuple(_) | SigmaValue::ConcreteCollection { .. } => {
+                self.children()
+                    .iter()
+                    .flat_map(|item| item.header_values())
+                    .collect()
+            }
             SigmaValue::Opt(Some(inner)) => inner.header_values(),
             _ => Vec::new(),
         }
@@ -523,20 +414,41 @@ impl<'a> OperandTypes<'a> {
             &std::collections::HashMap::new(),
             &mut derived,
         );
-        let seeds = read_types
+        let mut seeds: std::collections::HashMap<usize, SigmaType> = read_types
             .into_iter()
             .filter(|(key, binding, _)| {
                 !derived.contains_key(key) && binding.is_none_or(|id| !rebound.contains(&id))
             })
             .map(|(key, _, tpe)| (key, tpe))
             .collect();
-        ergo_ser::ergo_tree::record_evaluation_node_types(
-            body,
-            constants,
-            &no_fresh_roots,
-            &seeds,
-            &mut after_strip,
-        );
+        // The re-read casts the narrower operand of an arithmetic node up, so
+        // the node has the type of the wider one, and so do the variables
+        // bound to it. Each round can type operands of the nodes above.
+        loop {
+            after_strip.clear();
+            ergo_ser::ergo_tree::record_evaluation_node_types(
+                body,
+                constants,
+                &no_fresh_roots,
+                &seeds,
+                &mut after_strip,
+            );
+            let mut changed = false;
+            for (_, node) in ergo_ser::opcode::preorder(body) {
+                let Some(tpe) = widened_arithmetic_type(node, &after_strip) else {
+                    continue;
+                };
+                let key = ergo_ser::ergo_tree::node_key(node);
+                if after_strip.get(&key) != Some(&tpe) {
+                    // Never narrower than before, so the rounds end.
+                    seeds.insert(key, tpe);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
         Self {
             constants,
             after_strip,
@@ -728,6 +640,28 @@ fn operand_numeric_type(expr: &Expr, types: &OperandTypes) -> Option<SigmaType> 
     numeric_rank(&tpe).map(|_| tpe)
 }
 
+/// The type an arithmetic node over operands of two numeric types has once
+/// the builder has cast the narrower one up; `None` for any other node.
+fn widened_arithmetic_type(
+    node: &Expr,
+    types: &std::collections::HashMap<usize, SigmaType>,
+) -> Option<SigmaType> {
+    let Expr::Op(IrNode {
+        opcode: 0x99..=0x9a | 0x9c..=0x9e | 0xa1..=0xa2,
+        payload: Payload::Two(a, b),
+    }) = node
+    else {
+        return None;
+    };
+    let [a, b] = [a, b].map(|operand| types.get(&ergo_ser::ergo_tree::node_key(operand)));
+    let (a, b) = (a?, b?);
+    match numeric_rank(a)?.cmp(&numeric_rank(b)?) {
+        std::cmp::Ordering::Equal => None,
+        std::cmp::Ordering::Less => Some(b.clone()),
+        std::cmp::Ordering::Greater => Some(a.clone()),
+    }
+}
+
 fn numeric_rank(tpe: &SigmaType) -> Option<u8> {
     match tpe {
         SigmaType::SByte => Some(1),
@@ -830,8 +764,8 @@ fn has_pending_strip(expr: &Expr) -> bool {
     children.into_iter().any(has_pending_strip)
 }
 impl ParityNormalize for ErgoTree {
-    fn holds(&self, probe: Probe) -> bool {
-        self.constants.holds(probe) || expr_holds(probe, &self.body)
+    fn has_type_depth_expansion(&self) -> bool {
+        self.constants.has_type_depth_expansion() || expr_has_type_depth_expansion(&self.body)
     }
     fn wire_position_limit(&self) -> Option<usize> {
         Some(4096)
@@ -906,15 +840,6 @@ impl ParityNormalize for ErgoTree {
         }
         headers
     }
-    fn retained_boxes(&self) -> Vec<RetainedBox<'_>> {
-        let mut boxes = self.constants.retained_boxes();
-        for (_, expr) in ergo_ser::opcode::preorder(&self.body) {
-            if let Expr::Const { val, .. } = expr {
-                boxes.extend(val.retained_boxes());
-            }
-        }
-        boxes
-    }
 }
 
 /// Whether `expr`, written as this tree version writes it and read back as an
@@ -943,10 +868,10 @@ fn box_write_exceeds_depth(value: &SigmaValue, level: usize, tree_version: u8) -
     match value {
         SigmaValue::CanonicalBoxBytes {
             bytes,
-            canonical_bytes,
-            legacy_bytes,
+            written: forms,
             ..
         } => {
+            let (canonical_bytes, legacy_bytes) = (&forms.canonical_bytes, &forms.legacy_bytes);
             let written = if tree_version < 3 {
                 legacy_bytes.as_ref().unwrap_or(canonical_bytes)
             } else {
@@ -968,9 +893,8 @@ fn box_write_exceeds_depth(value: &SigmaValue, level: usize, tree_version: u8) -
                 )
         }
         // Collection, tuple and option items are read one level deeper.
-        SigmaValue::Coll(CollValue::Values(items))
-        | SigmaValue::Tuple(items)
-        | SigmaValue::ConcreteCollection { items, .. } => items
+        SigmaValue::Coll(_) | SigmaValue::Tuple(_) | SigmaValue::ConcreteCollection { .. } => value
+            .children()
             .iter()
             .any(|item| box_write_exceeds_depth(item, level + 1, tree_version)),
         SigmaValue::Opt(Some(inner)) => box_write_exceeds_depth(inner, level + 1, tree_version),
@@ -985,9 +909,8 @@ fn box_write_exceeds_depth(value: &SigmaValue, level: usize, tree_version: u8) -
 /// rejects them at the same limit.
 fn stored_leaf_at_depth_limit(value: &SigmaValue, depth: usize) -> bool {
     match value {
-        SigmaValue::Coll(CollValue::Values(items))
-        | SigmaValue::Tuple(items)
-        | SigmaValue::ConcreteCollection { items, .. } => items
+        SigmaValue::Coll(_) | SigmaValue::Tuple(_) | SigmaValue::ConcreteCollection { .. } => value
+            .children()
             .iter()
             .any(|item| stored_leaf_at_depth_limit(item, depth + 1)),
         SigmaValue::Unevaluated(expr) => {
@@ -1027,67 +950,10 @@ fn stored_leaf_at_depth_limit(value: &SigmaValue, depth: usize) -> bool {
 // Explicit views preserve every other field, including private wire caches.
 // No rebuilding via serializers: doing so would hide codec bugs.
 macro_rules! view {
-    ($ty:ty, $v:ident, $body:expr, $headers:expr) => {
-        view!($ty, $v, $body, $headers, Vec::new());
-    };
-    ($ty:ty, $v:ident, $body:expr, $headers:expr, $boxes:expr) => {
-        view!(
-            $ty,
-            $v,
-            _after_write,
-            $body,
-            $headers,
-            $boxes,
-            false,
-            None,
-            false
-        );
-    };
-    ($ty:ty, $v:ident, $after_write:ident, $body:expr, $headers:expr, $boxes:expr, $pending:expr) => {
-        view!(
-            $ty,
-            $v,
-            $after_write,
-            $body,
-            $headers,
-            $boxes,
-            $pending,
-            None,
-            false
-        );
-    };
-    ($ty:ty, $v:ident, $after_write:ident, $body:expr, $headers:expr, $boxes:expr, $pending:expr, $limit:expr) => {
-        view!(
-            $ty,
-            $v,
-            $after_write,
-            $body,
-            $headers,
-            $boxes,
-            $pending,
-            $limit,
-            false
-        );
-    };
-    ($ty:ty, $v:ident, $after_write:ident, $body:expr, $headers:expr, $boxes:expr, $pending:expr, $limit:expr, $bools:expr) => {
-        view!(
-            $ty,
-            $v,
-            $after_write,
-            $body,
-            $headers,
-            $boxes,
-            $pending,
-            $limit,
-            $bools,
-            probe => false
-        );
-    };
-    ($ty:ty, $v:ident, $after_write:ident, $body:expr, $headers:expr, $boxes:expr, $pending:expr, $limit:expr, $bools:expr, $probe:ident => $types:expr) => {
+    ($ty:ty, $v:ident, $after_write:ident, $body:expr, $headers:expr, $pending:expr, $limit:expr, $bools:expr, $types:expr) => {
         impl ParityNormalize for $ty {
-            fn holds(&self, $probe: Probe) -> bool {
+            fn has_type_depth_expansion(&self) -> bool {
                 let $v = self;
-                let _ = ($v, $probe);
                 $types
             }
             fn wire_position_limit(&self) -> Option<usize> {
@@ -1111,10 +977,6 @@ macro_rules! view {
                 let $v = self;
                 $headers
             }
-            fn retained_boxes(&self) -> Vec<RetainedBox<'_>> {
-                let $v = self;
-                $boxes
-            }
         }
     };
 }
@@ -1124,11 +986,10 @@ view!(
     after_write,
     (v.tpe.clone(), v.value.parity_normalized(after_write)),
     v.value.header_values(),
-    v.value.retained_boxes(),
     false,
     None,
     false,
-    probe => v.tpe.holds(probe) || v.value.holds(probe)
+    v.tpe.has_type_depth_expansion() || v.value.has_type_depth_expansion()
 );
 view!(
     AdditionalRegisters,
@@ -1136,11 +997,10 @@ view!(
     after_write,
     v.registers.parity_normalized(after_write),
     v.registers.header_values(),
-    v.registers.retained_boxes(),
     false,
     None,
     false,
-    probe => v.registers.holds(probe)
+    v.registers.has_type_depth_expansion()
 );
 view!(
     ContextExtension,
@@ -1160,16 +1020,14 @@ view!(
         .values()
         .flat_map(ParityNormalize::header_values)
         .collect(),
-    v.values
-        .values()
-        .flat_map(ParityNormalize::retained_boxes)
-        .collect(),
     false,
     None,
-    v.values.values().any(|(_, value)| stored_leaf_at_depth_limit(value, 0)),
-    probe => v.values
+    v.values
         .values()
-        .any(|x| x.holds(probe))
+        .any(|(_, value)| stored_leaf_at_depth_limit(value, 0)),
+    v.values
+        .values()
+        .any(ParityNormalize::has_type_depth_expansion)
 );
 view!(
     SpendingProof,
@@ -1181,11 +1039,10 @@ view!(
         v.extension_bytes().to_vec()
     ),
     v.extension().header_values(),
-    v.extension().retained_boxes(),
     false,
     None,
     v.extension().has_depth_expanding_write(),
-    probe => v.extension().holds(probe)
+    v.extension().has_type_depth_expansion()
 );
 view!(
     Input,
@@ -1193,11 +1050,10 @@ view!(
     after_write,
     (v.box_id, v.spending_proof.parity_normalized(after_write)),
     v.spending_proof.header_values(),
-    v.spending_proof.retained_boxes(),
     false,
     None,
     v.spending_proof.has_depth_expanding_write(),
-    probe => v.spending_proof.holds(probe)
+    v.spending_proof.has_type_depth_expansion()
 );
 view!(
     UnsignedInput,
@@ -1205,11 +1061,10 @@ view!(
     after_write,
     (v.box_id, v.extension.parity_normalized(after_write)),
     v.extension.header_values(),
-    v.extension.retained_boxes(),
     false,
     None,
     v.extension.has_depth_expanding_write(),
-    probe => v.extension.holds(probe)
+    v.extension.has_type_depth_expansion()
 );
 view!(
     ErgoBoxCandidate,
@@ -1219,12 +1074,8 @@ view!(
         v.value,
         v.ergo_tree().parity_normalized(after_write),
         // Compare the first writer's cache with the second reader's retained
-        // bytes. Its new canonical cache may strip the NEXT cast level. A
-        // read whose boxes were put back as received holds those bytes in its
-        // tree bytes; under `with_written_boxes` compare its own cache
-        // instead, which writes them in their written form (and differs while
-        // a cast is still pending).
-        if after_write || WRITTEN_BOXES.with(std::cell::Cell::get) {
+        // bytes. Its new canonical cache may strip the NEXT cast level.
+        if after_write {
             v.serialized_ergo_tree_bytes()
         } else {
             v.ergo_tree_bytes()
@@ -1240,15 +1091,10 @@ view!(
         headers.extend(v.additional_registers().header_values());
         headers
     },
-    {
-        let mut boxes = v.ergo_tree().retained_boxes();
-        boxes.extend(v.additional_registers().retained_boxes());
-        boxes
-    },
     v.ergo_tree().has_pending_upcast_strip(),
     Some(4096),
     v.ergo_tree().has_depth_expanding_write(),
-    probe => v.ergo_tree().holds(probe) || v.additional_registers().holds(probe)
+    v.ergo_tree().has_type_depth_expansion() || v.additional_registers().has_type_depth_expansion()
 );
 view!(
     ErgoBox,
@@ -1260,11 +1106,10 @@ view!(
         v.index
     ),
     v.candidate.header_values(),
-    v.candidate.retained_boxes(),
     v.candidate.has_pending_upcast_strip(),
     None,
     v.candidate.has_depth_expanding_write(),
-    probe => v.candidate.holds(probe)
+    v.candidate.has_type_depth_expansion()
 );
 view!(
     Transaction,
@@ -1280,15 +1125,10 @@ view!(
         headers.extend(v.output_candidates.header_values());
         headers
     },
-    {
-        let mut boxes = v.inputs.retained_boxes();
-        boxes.extend(v.output_candidates.retained_boxes());
-        boxes
-    },
     v.output_candidates.has_pending_upcast_strip(),
     None,
     v.inputs.has_depth_expanding_write() || v.output_candidates.has_depth_expanding_write(),
-    probe => v.inputs.holds(probe) || v.output_candidates.holds(probe)
+    v.inputs.has_type_depth_expansion() || v.output_candidates.has_type_depth_expansion()
 );
 view!(
     UnsignedTransaction,
@@ -1304,15 +1144,10 @@ view!(
         headers.extend(v.output_candidates.header_values());
         headers
     },
-    {
-        let mut boxes = v.inputs.retained_boxes();
-        boxes.extend(v.output_candidates.retained_boxes());
-        boxes
-    },
     v.output_candidates.has_pending_upcast_strip(),
     None,
     v.inputs.has_depth_expanding_write() || v.output_candidates.has_depth_expanding_write(),
-    probe => v.inputs.holds(probe) || v.output_candidates.holds(probe)
+    v.inputs.has_type_depth_expansion() || v.output_candidates.has_type_depth_expansion()
 );
 view!(
     BlockTransactions,
@@ -1320,11 +1155,10 @@ view!(
     after_write,
     (v.header_id, v.transactions.parity_normalized(after_write)),
     v.transactions.header_values(),
-    v.transactions.retained_boxes(),
     v.transactions.has_pending_upcast_strip(),
     None,
     v.transactions.has_depth_expanding_write(),
-    probe => v.transactions.holds(probe)
+    v.transactions.has_type_depth_expansion()
 );
 
 pub(super) fn normalized_tree(tree: &ErgoTree, after_write: bool) -> ErgoTree {

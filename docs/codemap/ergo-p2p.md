@@ -31,8 +31,10 @@ consensus validity or cumulative-work fork choice.
   `ergo_ser::modifier_id`.
 - `src/partition.rs`: deterministic per-type request buckets for unique caller
   inputs, rotated peer assignment and deferred overflow.
-- `src/throttle.rs`: per-peer message/byte windows; admitted solicited over-cap
-  frames are accounted by the NODE dispatch caller.
+- `src/delivery/asked.rs`: requests each peer has not answered yet, and the
+  window of block sections per peer.
+- `src/throttle.rs`: per-peer message/byte windows. The NODE dispatch caller
+  leaves the answers to its own requests out of the byte count.
 - `src/sync.rs`: download-window state, receive/send cadence and preliminary
   V1/V2 status comparison. Authoritative fork choice belongs to SYNC/STATE.
 

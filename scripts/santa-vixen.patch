@@ -1,0 +1,92 @@
+diff --git a/patches/0001-conformance-eval-hook.patch b/patches/0001-conformance-eval-hook.patch
+index f8b056f..e473140 100644
+--- a/patches/0001-conformance-eval-hook.patch
++++ b/patches/0001-conformance-eval-hook.patch
+@@ -44,7 +44,7 @@ index 0000000..aeb0e29
+ +    cost: &mut CostAccumulator,
+ +) -> Result<Value, EvalError> {
+ +    let mut env = Env::new();
+-+    let mut depth = 0usize;
+++    let mut depth = Default::default();
+ +    let mut trace = None;
+-+    eval_expr(expr, ctx, constants, &mut env, &mut depth, cost, &mut trace)
+++    eval_expr(expr, ctx, constants, &mut env, &mut depth, cost, &mut trace).map(super::opcodes::method_call::with_own_digest)
+ +}
+diff --git a/src/sval.rs b/src/sval.rs
+index 17148b7..1daa201 100644
+--- a/src/sval.rs
++++ b/src/sval.rs
+@@ -113,8 +113,8 @@ pub fn decode_stype(j: &J) -> Result<SigmaType, BridgeError> {
+         "SHeader" => SigmaType::SHeader,
+         "SPreHeader" => SigmaType::SPreHeader,
+         "SAvlTree" => SigmaType::SAvlTree,
+-        "SColl" => SigmaType::SColl(Box::new(decode_stype(&j["elem"])?)),
+-        "SOption" => SigmaType::SOption(Box::new(decode_stype(&j["elem"])?)),
++        "SColl" => SigmaType::SColl(decode_stype(&j["elem"])?.into()),
++        "SOption" => SigmaType::SOption(decode_stype(&j["elem"])?.into()),
+         "STuple" => {
+             let items_json = j["items"]
+                 .as_array()
+@@ -123,7 +123,7 @@ pub fn decode_stype(j: &J) -> Result<SigmaType, BridgeError> {
+                 .iter()
+                 .map(decode_stype)
+                 .collect::<Result<_, _>>()?;
+-            SigmaType::STuple(items)
++            SigmaType::STuple(items.into())
+         }
+         other => return Err(BridgeError::Decode(format!("unsupported SType tag: {other}"))),
+     })
+@@ -199,7 +199,7 @@ pub fn encode_value(v: &Value, env: &BoxEnv<'_>) -> Result<J, BridgeError> {
+         }
+         Value::AvlTree(data) => {
+             let mut w = VlqWriter::new();
+-            write_value(&mut w, &SigmaType::SAvlTree, &SigmaValue::AvlTree(data.clone()))
++            write_value(&mut w, &SigmaType::SAvlTree, &SigmaValue::AvlTree((**data).clone()))
+                 .map_err(|e| BridgeError::Encode(format!("AvlTree serialize: {e}")))?;
+             json!({"kind": "AvlTree", "bytes_hex": hex_lower(&w.result())})
+         }
+@@ -314,7 +314,7 @@ pub fn encode_value(v: &Value, env: &BoxEnv<'_>) -> Result<J, BridgeError> {
+         }
+         Value::Header(h) => encode_header(h)?,
+         Value::CollHeader(items) => {
+-            let arr: Result<Vec<J>, _> = items.iter().map(encode_header).collect();
++            let arr: Result<Vec<J>, _> = items.iter().map(|h| encode_header(h)).collect();
+             json!({"kind": "Coll", "elem": {"tag": "SHeader"}, "items": arr?})
+         }
+         // No canonical SValue encoding exists for these (the contract table
+@@ -420,7 +420,7 @@ pub fn decode_constant(j: &J) -> Result<(SigmaType, SigmaValue), BridgeError> {
+         "Coll[Byte]" => {
+             let bytes = hex_field("value_hex")?;
+             (
+-                SigmaType::SColl(Box::new(SigmaType::SByte)),
++                SigmaType::SColl(SigmaType::SByte.into()),
+                 SigmaValue::Coll(CollValue::Bytes(bytes)),
+             )
+         }
+@@ -459,7 +459,7 @@ pub fn decode_constant(j: &J) -> Result<(SigmaType, SigmaValue), BridgeError> {
+                 ),
+                 _ => CollValue::Values(items.into_iter().map(|(_, v)| v).collect()),
+             };
+-            (SigmaType::SColl(Box::new(elem)), SigmaValue::Coll(coll))
++            (SigmaType::SColl(elem.into()), SigmaValue::Coll(coll))
+         }
+         "Tuple" => {
+             let items_json = j["items"]
+@@ -470,7 +470,7 @@ pub fn decode_constant(j: &J) -> Result<(SigmaType, SigmaValue), BridgeError> {
+                 .map(decode_constant)
+                 .collect::<Result<_, _>>()?;
+             let (tpes, vals): (Vec<SigmaType>, Vec<SigmaValue>) = items.into_iter().unzip();
+-            (SigmaType::STuple(tpes), SigmaValue::Tuple(vals))
++            (SigmaType::STuple(tpes.into()), SigmaValue::Tuple(vals.into()))
+         }
+         "Option" => {
+             if j["value"].is_null() {
+@@ -480,7 +480,7 @@ pub fn decode_constant(j: &J) -> Result<(SigmaType, SigmaValue), BridgeError> {
+             }
+             let (tpe, v) = decode_constant(&j["value"])?;
+             (
+-                SigmaType::SOption(Box::new(tpe)),
++                SigmaType::SOption(tpe.into()),
+                 SigmaValue::Opt(Some(Box::new(v))),
+             )
+         }

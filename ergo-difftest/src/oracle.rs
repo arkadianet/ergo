@@ -1122,7 +1122,7 @@ mod tests {
         fn sigma_const() -> Expr {
             Expr::Const {
                 tpe: SigmaType::SSigmaProp,
-                val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true)),
+                val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true).into()),
             }
         }
         fn val_def(id: u32, rhs: Expr) -> Expr {
@@ -1491,7 +1491,7 @@ mod tests {
         // → the empty-flatMap output must be tagged Coll[Long] (fix), not Coll[Byte];
         // both serialize to the same bytes only when the element type is preserved.
         let empty_long = || Expr::Const {
-            tpe: SigmaType::SColl(Box::new(SigmaType::SLong)),
+            tpe: SigmaType::coll(SigmaType::SLong),
             val: SigmaValue::Coll(CollValue::Values(vec![])),
         };
         let mapper = op(
