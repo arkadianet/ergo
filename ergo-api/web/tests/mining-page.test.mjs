@@ -116,6 +116,11 @@ test('focus keeps the panel as it is, but never work that is no longer served', 
   page.node.candidate = { ok: false, status: 503, reason: 'unavailable', detail: 'no reward key' };
   await page.refresh();
   assert.notEqual(page.panel.children[1], waiting, 'the page does not go on promising a start');
+  const failure = page.panel.children[1];
+  page.focus(failure);
+  page.node.candidate = { ok: false, status: 503, reason: 'unavailable', detail: 'mining cache unavailable' };
+  await page.refresh();
+  assert.notEqual(page.panel.children[1], failure, 'the text of the new failure replaces the old one');
 });
 
 const shownReward = (page) => page.panel.children.map((child) => child.children.at(-1)?.children?.[0]?.href).find((href) => href?.startsWith('#explorer/address/'));

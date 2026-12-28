@@ -105,4 +105,11 @@ test('another page asked for during a retry still ends the failure note', async 
   await Promise.all([retry, next]);
   assert.doesNotMatch(textOf(host), /unavailable/);
   assert.equal(update(), false);
+  // A message about something else took the place of the note.
+  answer = async () => ({ ok: false });
+  await run('panel.load()');
+  host.children[3].textContent = 'Job 7 approved.';
+  answer = async () => tracked;
+  await run('panel.load()');
+  assert.match(textOf(host), /Job 7 approved/);
 });
