@@ -54,6 +54,7 @@ Upgrade notes:
 
 ### Fixed
 
+- **The systemd unit for `ergo-walletd` starts on systemd versions that show credential files with mode 0440**, such as the one in Ubuntu 24.04. The daemon refused its own key files there with "must not be accessible by group or other users". Files outside systemd's credential directory still have to be private to their owner.
 - **`docker build` from a source checkout works again.** It failed because `ergo-wallet` was built without the feature it needs.
 - **A node started from a NiPoPoW proof syncs past the first 128-block difficulty boundary above it.** The difficulty calculation needs headers from up to 1,024 blocks back. The node looked for them only through parent links, which end where the proof skips a height, and headers stopped there. It now keeps the proof's own chain and reads the older headers from it. A header missing from both is requested from peers.
 - **The first block after a UTXO snapshot is accepted on a node started from a NiPoPoW proof.** That block starts a voting epoch, and the node stopped with "parent header not found" while counting votes in headers it does not hold. The count is not used for the first epoch start a node applies, so it is skipped there. Later epoch starts are counted as before.
