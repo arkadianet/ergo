@@ -67,7 +67,7 @@ pub(crate) fn true_tree(version: u8) -> ErgoTree {
         constants: vec![],
         body: Expr::Const {
             tpe: SigmaType::SSigmaProp,
-            val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true)),
+            val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true).into()),
         },
     }
 }
@@ -175,6 +175,26 @@ pub(crate) fn validate_both_with_parent_size(
     params: &ProtocolParams,
     parent_max_block_size: Option<u32>,
 ) -> BlockCostResults {
+    validate_both_at(
+        (HEIGHT, false),
+        transactions,
+        utxo,
+        header_version,
+        params,
+        parent_max_block_size,
+    )
+}
+
+/// As [`validate_both_with_parent_size`], for a block at the given height,
+/// which is the checkpoint of the validating node when the flag is set.
+pub(crate) fn validate_both_at(
+    (height, checkpoint): (u32, bool),
+    transactions: Vec<Transaction>,
+    utxo: &MapUtxo,
+    header_version: u8,
+    params: &ProtocolParams,
+    parent_max_block_size: Option<u32>,
+) -> BlockCostResults {
     let mut block_params = params.clone();
     block_params.block_rule_inputs = Some(ergo_validation::context::BlockRuleInputs {
         max_block_size: parent_max_block_size,
@@ -185,7 +205,9 @@ pub(crate) fn validate_both_with_parent_size(
             },
         },
     });
-    let (parent, mut header) = parent_and_header();
+    let (mut parent, mut header) = parent_and_header();
+    parent.height = height - 1;
+    header.height = height;
     header.version = header_version;
     let tx_ids: Vec<ModifierId> = transactions
         .iter()
@@ -204,7 +226,7 @@ pub(crate) fn validate_both_with_parent_size(
         })
         .collect();
     let witness_refs: Vec<&[u8]> = witnesses.iter().map(Vec::as_slice).collect();
-    let witness_refs = (header_version >= 2).then_some(witness_refs.as_slice());
+    let witness_refs = (header_version != 1).then_some(witness_refs.as_slice());
     header.transactions_root = Digest32::from_bytes(transactions_root(&id_refs, witness_refs));
     let fields = vec![ExtensionField {
         key: [0x7f, 0x00],
@@ -234,7 +256,7 @@ pub(crate) fn validate_both_with_parent_size(
         parent_extension: None,
         soft_fork_state: None,
         last_headers: &[],
-        script_validation_checkpoint: None,
+        script_validation_checkpoint: checkpoint.then_some((height, HEADER_ID)),
         reemission: None,
     };
     let sequential = validate_full_block_with_costs(

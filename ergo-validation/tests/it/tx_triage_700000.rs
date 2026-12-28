@@ -549,21 +549,23 @@ fn extract_pk_from_tree(tree: &ergo_ser::ergo_tree::ErgoTree) -> Option<[u8; 33]
     // Non-segregated: body is Const with SSigmaProp
     if let Expr::Const {
         tpe: SigmaType::SSigmaProp,
-        val: SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(ge)),
+        val: SigmaValue::SigmaProp(prop),
     } = &tree.body
     {
-        return Some(*ge.as_bytes());
+        if let SigmaBoolean::ProveDlog(ge) = &**prop {
+            return Some(*ge.as_bytes());
+        }
     }
 
     // Segregated: body is ConstPlaceholder(0), constant[0] is SSigmaProp
     if let Expr::Op(node) = &tree.body {
         if let (0x73, Payload::ConstPlaceholder { index: 0 }) = (node.opcode, &node.payload) {
-            if let Some((
-                SigmaType::SSigmaProp,
-                SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(ge)),
-            )) = tree.constants.first()
+            if let Some((SigmaType::SSigmaProp, SigmaValue::SigmaProp(prop))) =
+                tree.constants.first()
             {
-                return Some(*ge.as_bytes());
+                if let SigmaBoolean::ProveDlog(ge) = &**prop {
+                    return Some(*ge.as_bytes());
+                }
             }
         }
     }

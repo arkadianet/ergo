@@ -42,7 +42,7 @@ fn ge_const(bytes: [u8; 33]) -> Expr {
 fn sigma_true() -> Expr {
     Expr::Const {
         tpe: SigmaType::SSigmaProp,
-        val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true)),
+        val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true).into()),
     }
 }
 fn leaf(op: u8) -> Expr {

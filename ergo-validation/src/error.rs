@@ -102,12 +102,14 @@ pub enum ValidationError {
         /// Per-box token cap.
         max: u8,
     },
-    /// An output register holds a function type, which the reference's
+    /// An output register holds a type or value that the reference's
     /// writer cannot serialize when it computes the output's bytes.
-    #[error("output {index}: register holds a function type")]
+    #[error("output {index}: register cannot be written: {reason}")]
     OutputRegisterNotSerializable {
         /// Output index inside the transaction.
         index: usize,
+        /// What the writer refused.
+        reason: String,
     },
     /// Serialized output box exceeds `ProtocolParams::max_box_size`.
     #[error("output {index}: box size {size} exceeds maximum {max}")]
@@ -172,6 +174,14 @@ pub enum ValidationError {
         distinct: usize,
     },
 
+    /// Scala rule 126: an output does not read from the bytes the UTXO set
+    /// stores it as, after activation.
+    #[error("output {index} can not be read back from its stored bytes (rule 126)")]
+    UnreadableOutput {
+        /// Output index inside the transaction.
+        index: usize,
+    },
+
     // --- State-dependent (UTXO resolution) ---
     /// A spending input references a box that the UTXO view does not
     /// know about.
@@ -229,9 +239,9 @@ pub enum ValidationError {
     #[error("ERG not conserved: inputs={inputs}, outputs={outputs}")]
     ErgNotConserved {
         /// Total input nanoErg.
-        inputs: u64,
+        inputs: i64,
         /// Total output nanoErg.
-        outputs: u64,
+        outputs: i64,
     },
     /// A non-minted token's output amount exceeds its input amount.
     #[error("token {token_id}: output amount {output} exceeds input amount {input}")]
@@ -239,9 +249,16 @@ pub enum ValidationError {
         /// Hex-encoded token id.
         token_id: String,
         /// Total input amount of this token.
-        input: u64,
+        input: i64,
         /// Total output amount of this token.
-        output: u64,
+        output: i64,
+    },
+    /// The amounts of a token over the inputs, or over the outputs, do not
+    /// add up within an `i64`.
+    #[error("token {token_id}: the sum of its amounts is out of range")]
+    TokenSumTooHigh {
+        /// Hex-encoded token id.
+        token_id: String,
     },
     /// A token claims to be newly minted but its id does not equal
     /// `inputs[0].box_id` (the only valid mint source).
@@ -260,7 +277,7 @@ pub enum ValidationError {
         /// Hex-encoded token id.
         token_id: String,
         /// The non-positive amount.
-        amount: u64,
+        amount: i64,
     },
 
     // --- Re-emission (EIP-27) ---
@@ -329,4 +346,19 @@ pub enum ValidationError {
     /// node mid-block, but treated as a hard error by callers.
     #[error("internal validator invariant violated: {0}")]
     InternalInvariantViolated(&'static str),
+}
+
+impl ValidationError {
+    /// Whether the transaction failed because a cost limit was reached. The
+    /// cost of the block's earlier transactions counts towards that limit, so
+    /// the cause can lie outside the failing transaction. An evaluation that
+    /// reaches the limit is reported as [`Self::ScriptError`] and recognised
+    /// by its reason.
+    pub fn is_cost_limit(&self) -> bool {
+        match self {
+            Self::CostExceeded { .. } | Self::JitCostOverflow(_) => true,
+            Self::ScriptError { reason, .. } => reason.contains("cost limit exceeded"),
+            _ => false,
+        }
+    }
 }

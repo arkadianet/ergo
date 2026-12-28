@@ -40,7 +40,9 @@ fn simple_tree() -> ErgoTree {
         constants: vec![],
         body: Expr::Const {
             tpe: SigmaType::SSigmaProp,
-            val: SigmaValue::SigmaProp(ergo_ser::sigma_value::SigmaBoolean::TrivialProp(true)),
+            val: SigmaValue::SigmaProp(
+                ergo_ser::sigma_value::SigmaBoolean::TrivialProp(true).into(),
+            ),
         },
     }
 }
@@ -532,7 +534,7 @@ fn reject_token_sum_over_i64_max() {
     };
 
     let err = validate_transaction(&tx_bytes, &utxo, &policy, &mut tx_cx).unwrap_err();
-    assert!(matches!(err, ValidationError::TokenNotConserved { .. }));
+    assert!(matches!(err, ValidationError::TokenSumTooHigh { .. }));
 }
 
 // --- Structural: zero outputs (Scala txNoOutputs, rule 101) ---

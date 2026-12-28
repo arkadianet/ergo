@@ -43,6 +43,7 @@ pub mod header;
 pub mod popow;
 pub mod pre_header;
 pub mod storage_rent;
+pub mod stored_box;
 pub mod tx;
 pub mod voting;
 
@@ -58,6 +59,7 @@ pub use ergo_sigma::policy::{LocalScriptPolicy, ScriptPolicyScope};
 pub use error::ValidationError;
 pub use fee::MAINNET_FEE_PROPOSITION_BYTES;
 pub use header::CheckedHeader;
+pub use stored_box::{is_relayable_output, read_state_box};
 pub use tx::reemission::{
     reemission_obligation_core, verify_reemission_spending, EmissionRuleInputs,
     ReemissionObligation, ReemissionRuleInputs,
@@ -67,13 +69,17 @@ pub use tx::script::{
     STORAGE_CONTRACT_COST,
 };
 pub use tx::CheckedTransaction;
-pub use tx::{validate_transaction, validate_transaction_parsed};
+pub use tx::{
+    validate_transaction, validate_transaction_parsed,
+    validate_transaction_parsed_with_group_elements,
+};
 pub use tx::{TxValidationCtx, TxValidationRules};
 pub use voting::{
     compute_epoch_votes, compute_next_params, derive_activated_script_version, neutral_votes,
-    validate_epoch_extension, ChainHeaderReader, ChainHeaderReaderError, ErgoValidationSettings,
-    ErgoValidationSettingsUpdate, ExtensionValidationError, ExtensionValidationOutcome, HeaderView,
-    RecomputeError, RuleStatus, ValidationSettingsCodecError, VotingSettings,
+    rules_before_epoch_start, validate_epoch_extension, ChainHeaderReader, ChainHeaderReaderError,
+    ErgoValidationSettings, ErgoValidationSettingsUpdate, ExtensionValidationError,
+    ExtensionValidationOutcome, HeaderView, RecomputeError, RuleStatus,
+    ValidationSettingsCodecError, VotingSettings,
 };
 
 /// Test-only helpers for integration tests. Delegates to the production
@@ -100,6 +106,7 @@ pub mod test_helpers {
             inputs,
             data,
             message,
+            &Default::default(),
             cx,
             Some((index, tree)),
         )

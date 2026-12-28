@@ -107,8 +107,8 @@ pub fn kv_to_leaf(key: &[u8], value: &[u8]) -> Vec<u8> {
 /// inline note below for the epoch-boundary bug this distinction
 /// caught.
 ///
-/// Returns `Err` if the interlinks vector cannot be located in
-/// `extension_fields` (caller bug — the prover must have read both
+/// Returns `Err` if `extension_fields` do not unpack to the interlinks
+/// vector (caller bug — the prover must have read both
 /// from the same block).
 ///
 /// Scala parity: `NipopowAlgos.proofForInterlinkVector` +
@@ -151,19 +151,17 @@ pub fn build_popow_header(
         });
     }
 
-    // Pack the interlinks into the extension kv form and require each
-    // packed entry to exist in the block's actual extension (Scala's
-    // `batchProofFor` similarly yields nothing when a key's leaf isn't
-    // found — `ExtensionCandidate.scala:48-54`).
-    let packed = pack_interlinks(&interlinks);
-    for (key, value) in &packed {
-        if !extension_fields.iter().any(|(k, v)| k == key && v == value) {
-            return Err(format!(
-                "interlinks key {} not found in extension_fields — header + extension may be from different blocks",
-                hex::encode(key)
-            ));
-        }
+    // The links must be the ones this block's extension holds. The proof below
+    // is made over the standard packing, which is what
+    // `PoPowHeader.checkInterlinksProof` rebuilds.
+    if unpack_interlinks(extension_fields)? != interlinks {
+        return Err(
+            "interlinks differ from those in extension_fields — header + extension may be \
+             from different blocks"
+                .to_string(),
+        );
     }
+    let packed = pack_interlinks(&interlinks);
 
     // Build the proof over the INTERLINKS-ONLY subtree — NOT the full
     // extension tree. Scala's `ExtensionCandidate.batchProofFor` proves

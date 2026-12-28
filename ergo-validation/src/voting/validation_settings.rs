@@ -22,10 +22,10 @@ pub const FIRST_RULE_ID: u16 = 1000;
 
 /// Rules registered with mayBeDisabled in the reference node.
 /// Rule 118 is registered but has no validation call in this version.
-/// <https://github.com/ergoplatform/ergo/blob/v6.0.7/ergo-core/src/main/scala/org/ergoplatform/settings/ValidationRules.scala#L23>
-pub const DISABLEABLE_RULES: [u16; 24] = [
-    110, 111, 118, 120, 121, 123, 124, 125, 212, 215, 306, 400, 401, 402, 404, 405, 406, 407, 408,
-    409, 410, 411, 412, 413,
+/// <https://github.com/ergoplatform/ergo/blob/v6.0.9/ergo-core/src/main/scala/org/ergoplatform/settings/ValidationRules.scala#L23>
+pub const DISABLEABLE_RULES: [u16; 25] = [
+    110, 111, 118, 120, 121, 123, 124, 125, 126, 212, 215, 306, 400, 401, 402, 404, 405, 406, 407,
+    408, 409, 410, 411, 412, 413,
 ];
 
 /// The node captures currentSettings before the later coreSettings registrations.
@@ -48,7 +48,7 @@ pub const VALIDATION_RULES_PREFIX: u8 = 0x02;
 /// (`ErgoValidationSettings.scala:111-122`):
 ///
 /// 1. Filter extension fields to those with `key[0] == 0x02`.
-/// 2. Sort by `key[1]` (the chunk index).
+/// 2. Sort by `key[1]` (the chunk index), a signed byte in Scala.
 /// 3. Concatenate `value` bytes in chunk order.
 /// 4. Deserialize as `ErgoValidationSettingsUpdate` (the
 ///    cumulative-from-initial update). If no `0x02` entries are
@@ -65,7 +65,7 @@ pub fn parse_validation_settings_update(
     if chunks.is_empty() {
         return Ok(ErgoValidationSettingsUpdate::empty());
     }
-    chunks.sort_by_key(|(idx, _)| *idx);
+    chunks.sort_by_key(|(idx, _)| *idx as i8);
     let mut buf = Vec::new();
     for (_, v) in &chunks {
         buf.extend_from_slice(v);
@@ -216,6 +216,30 @@ impl ErgoValidationSettingsUpdate {
         }
         Ok(())
     }
+
+    /// Fails unless this update has a serialized form. Rule ids are signed
+    /// 16-bit numbers, and a status id is written as its offset from
+    /// `FirstRuleId`.
+    ///
+    /// <https://github.com/ergoplatform/ergo/blob/v6.0.8/ergo-core/src/main/scala/org/ergoplatform/settings/ErgoValidationSettingsUpdate.scala#L27>
+    pub fn check_writable(&self) -> Result<(), ValidationSettingsCodecError> {
+        const MAX_ID: u16 = i16::MAX as u16;
+        let sigma_id = |id: &u16| (FIRST_RULE_ID..=MAX_ID).contains(id);
+        if let Some(id) = self.rules_to_disable.iter().find(|id| **id > MAX_ID) {
+            return Err(ValidationSettingsCodecError::NotWritable { rule_id: *id });
+        }
+        for (id, status) in &self.status_updates {
+            let replacement_ok = match status {
+                RuleStatus::Replaced(new_id) => sigma_id(new_id),
+                _ => true,
+            };
+            if !sigma_id(id) || !replacement_ok {
+                return Err(ValidationSettingsCodecError::NotWritable { rule_id: *id });
+            }
+        }
+        Ok(())
+    }
+
     pub fn empty() -> Self {
         Self::default()
     }
@@ -255,6 +279,9 @@ impl ErgoValidationSettingsUpdate {
     /// VLQ-u32 status_updates_num
     /// { VLQ-u16 (rule_id - FIRST_RULE_ID), RuleStatus } * status_updates_num
     /// ```
+    ///
+    /// Panics on an update that fails [`Self::check_writable`] because of an
+    /// id below [`FIRST_RULE_ID`].
     pub fn serialize(&self) -> Vec<u8> {
         let mut w = VlqWriter::new();
         write_validation_settings_update(&mut w, self);
@@ -309,6 +336,10 @@ pub enum ValidationSettingsCodecError {
     /// Cumulative settings or activation targets an absent Sigma initial-map id.
     #[error("validation_settings: sigma rule {rule_id} is absent from initial settings")]
     UnknownSigmaRule { rule_id: u16 },
+    /// An entry has no serialized form; see
+    /// [`ErgoValidationSettingsUpdate::check_writable`].
+    #[error("validation_settings: the entry for rule {rule_id} has no serialized form")]
+    NotWritable { rule_id: u16 },
 }
 
 impl PartialEq for ValidationSettingsCodecError {
@@ -321,7 +352,8 @@ impl PartialEq for ValidationSettingsCodecError {
             (Read(a), Read(b)) => format!("{a:?}") == format!("{b:?}"),
             (TrailingBytes, TrailingBytes) => true,
             (RuleNotDisableable { rule_id: a }, RuleNotDisableable { rule_id: b })
-            | (UnknownSigmaRule { rule_id: a }, UnknownSigmaRule { rule_id: b }) => a == b,
+            | (UnknownSigmaRule { rule_id: a }, UnknownSigmaRule { rule_id: b })
+            | (NotWritable { rule_id: a }, NotWritable { rule_id: b }) => a == b,
             _ => false,
         }
     }
@@ -366,7 +398,7 @@ pub fn write_validation_settings_update(w: &mut VlqWriter, u: &ErgoValidationSet
 /// `ValidationRules.rulesSpec` (ergo-core 6.0.x). A disable update targeting
 /// any of these is rejected (`ErgoValidationSettingsUpdate.scala:47-50`
 /// `require(rulesSpec.get(rd).forall(_.mayBeDisabled))`); ids NOT listed
-/// (the 22 `mayBeDisabled=true` rules + any id unknown to the spec) are
+/// ([`DISABLEABLE_RULES`] and any id unknown to the spec) are
 /// disableable. Mechanically extracted by joining the `val <name>: Short = N`
 /// definitions with each `<name> -> RuleStatus(... mayBeDisabled = false)`
 /// entry in ValidationRules.scala — 42 ids, kept sorted for readability.
@@ -478,9 +510,11 @@ fn read_rule_status(r: &mut VlqReader<'_>) -> Result<RuleStatus, ValidationSetti
         }
         // Unrecognized status codes: skip data_size bytes and treat as
         // ReplacedRule(0) per Scala fallback (`RuleStatusSerializer.scala:55-57`).
+        // Id 0 is below `FIRST_RULE_ID`, so the result has no serialized form;
+        // see `check_writable`.
         _ => {
             let _ = r.get_bytes(data_size)?;
-            Ok(RuleStatus::Replaced(FIRST_RULE_ID))
+            Ok(RuleStatus::Replaced(0))
         }
     }
 }

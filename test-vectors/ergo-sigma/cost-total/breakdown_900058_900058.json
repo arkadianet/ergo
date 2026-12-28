@@ -8,7 +8,8 @@
     "sigma_state_jar" : "file:/home/rkadias/.cache/coursier/v1/https/repo1.maven.org/maven2/org/scorexfoundation/sigma-state_2.12/6.0.6/sigma-state_2.12-6.0.6.jar",
     "node_url" : "http://localhost:9053",
     "start_height" : 900058,
-    "end_height" : 900058
+    "end_height" : 900058,
+    "cost_note" : "The evaluation costs of inputs whose scripts call substConstants, and the block costs with them, are those of ergo 6.0.9 (v6.0.9-candidate ec2e69c5e4, sigma-state 6.0.10)."
   },
   "headers" : [
     {
@@ -450,13 +451,13 @@
       "tx_bytes" : "0136459353338360ef4f060398db5c33afff50b878c23987f6d079af53b4843f2f0000000220fa2bf23962cdf51b07722d6237c0c7b8a44f78856c0f7ec308dc1ef1a92a51d9a2cc8a09abfaed87afacfbb7daee79a6b26f10c6613fc13d3f3953e5521d1a0280e4d789ffb4c03c101004020e36100204a00b08cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798ea02d192a39a8cc7a7017300730110010204020404040004c0fd4f05808c82f5f6030580b8c9e5ae040580f882ad16040204c0944004c0f407040004000580f882ad16d19683030191a38cc7a7019683020193c2b2a57300007473017302830108cdeeac93a38cc7b2a573030001978302019683040193b1a5730493c2a7c2b2a573050093958fa3730673079973089c73097e9a730a9d99a3730b730c0599c1a7c1b2a5730d00938cc7b2a5730e0001a390c1a7730fdaf7360200010180a0e7d1c4a6f4200080f4dbabd401100204a00b08cd0274e729bb6615cbda94d9d176a2f1525068f12b330e38bbbf387232797dfd891fea02d192a39a8cc7a70173007301daf736010180f085da2c00",
       "tx_id" : "d79509f54a8a4f5c2850ccaea74285d40b1e15a49026c90835ef744dcea67024",
       "height" : 900058,
-      "block_cost" : 13831,
+      "block_cost" : 13841,
       "init_block_cost" : 12775,
       "token_block_cost" : 900,
       "inputs" : [
         {
           "index" : 0,
-          "eval_block_cost" : 156,
+          "eval_block_cost" : 166,
           "crypto_block_cost" : 0,
           "rent" : 0
         }
@@ -710,67 +711,67 @@
       "tx_bytes" : "0a034533172401e8a5ceaca8b6c32b370d9ea53326c391ad477889b76c6e0069b4000027f27f5a6bb93b1cccda97c4e6cd284ad2311deae12a40caacd38ad27daa66fe00005c33d8bffe23ef7df274bd9718f69d8d39243cbd2e725bc638a22f1c022d1d060000640892fc46855310cf78a552f618fbb20f7aecc971d8d17983b6fd7d8383eaf20000672f393e385afc98b01a4debb584f94066d9db1c325809623811992bdd3ef899000070bdfbe08a9ddeac42c4a41edb588cc49800fab7b8e32c674a89413ff922059b000089dd2eaa5a1c873b91a20f7895825f3ea3a96ea11dda66d79b6623693aaf8adb00009618d066d6551285062563a3c0a66ac32b8bf1ef94305849ee3d46f107ee778c0000a03613ff0d47b3507fcf6044e422721ca030f8b8c45fea2dfc50067edd812a560000c003b17c51d08f722a5f1c8994835da997099c0b7626d1acc38bb4f148afee8b0000000001c0adc407100204a00b08cd0274e729bb6615cbda94d9d176a2f1525068f12b330e38bbbf387232797dfd891fea02d192a39a8cc7a70173007301daf7360000",
       "tx_id" : "eeb6a556753f6c26374aa8618eb5b2c13dc5588e0dd022ab24d2741fec86e79c",
       "height" : 900058,
-      "block_cost" : 35144,
+      "block_cost" : 35244,
       "init_block_cost" : 34254,
       "token_block_cost" : 0,
       "inputs" : [
         {
           "index" : 0,
-          "eval_block_cost" : 89,
+          "eval_block_cost" : 99,
           "crypto_block_cost" : 0,
           "rent" : 0
         },
         {
           "index" : 1,
-          "eval_block_cost" : 89,
+          "eval_block_cost" : 99,
           "crypto_block_cost" : 0,
           "rent" : 0
         },
         {
           "index" : 2,
-          "eval_block_cost" : 89,
+          "eval_block_cost" : 99,
           "crypto_block_cost" : 0,
           "rent" : 0
         },
         {
           "index" : 3,
-          "eval_block_cost" : 89,
+          "eval_block_cost" : 99,
           "crypto_block_cost" : 0,
           "rent" : 0
         },
         {
           "index" : 4,
-          "eval_block_cost" : 89,
+          "eval_block_cost" : 99,
           "crypto_block_cost" : 0,
           "rent" : 0
         },
         {
           "index" : 5,
-          "eval_block_cost" : 89,
+          "eval_block_cost" : 99,
           "crypto_block_cost" : 0,
           "rent" : 0
         },
         {
           "index" : 6,
-          "eval_block_cost" : 89,
+          "eval_block_cost" : 99,
           "crypto_block_cost" : 0,
           "rent" : 0
         },
         {
           "index" : 7,
-          "eval_block_cost" : 89,
+          "eval_block_cost" : 99,
           "crypto_block_cost" : 0,
           "rent" : 0
         },
         {
           "index" : 8,
-          "eval_block_cost" : 89,
+          "eval_block_cost" : 99,
           "crypto_block_cost" : 0,
           "rent" : 0
         },
         {
           "index" : 9,
-          "eval_block_cost" : 89,
+          "eval_block_cost" : 99,
           "crypto_block_cost" : 0,
           "rent" : 0
         }

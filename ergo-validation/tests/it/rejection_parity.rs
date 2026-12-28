@@ -63,7 +63,7 @@ fn false_sigma_tree() -> ErgoTree {
         constants: vec![],
         body: Expr::Const {
             tpe: SigmaType::SSigmaProp,
-            val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(false)),
+            val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(false).into()),
         },
     }
 }
@@ -80,7 +80,7 @@ fn true_sigma_tree() -> ErgoTree {
         constants: vec![],
         body: Expr::Const {
             tpe: SigmaType::SSigmaProp,
-            val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true)),
+            val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true).into()),
         },
     }
 }

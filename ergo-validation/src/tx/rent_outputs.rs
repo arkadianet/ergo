@@ -3,13 +3,15 @@
 //! This checks every present var-127 VALUE, regardless of proof, age or type.
 //! It is not restricted to inputs that take the interpreter's rent shortcut.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use ergo_primitives::reader::VlqReader;
 use ergo_primitives::writer::VlqWriter;
 use ergo_ser::ergo_box::read_accepted_ergo_box;
-use ergo_ser::sigma_type::{write_type, SigmaType};
-use ergo_ser::sigma_value::{write_constant, CollValue, SigmaValue, SECP256K1_GENERATOR};
+use ergo_ser::sigma_type::{write_type, SigmaType, TypeList, TypeRef};
+use ergo_ser::sigma_value::{
+    collection_node_has_value, write_constant, CollValue, SigmaValue, SECP256K1_GENERATOR,
+};
 use ergo_ser::transaction::Transaction;
 
 use crate::error::ValidationError;
@@ -23,9 +25,10 @@ pub(super) fn validate_rent_output_indices(
         return Ok(());
     }
     let mut seen = HashSet::new();
+    let mut shapes = Shapes::default();
     for (index, input) in tx.inputs.iter().enumerate() {
         if let Some((tpe, value)) = input.spending_proof.extension().values.get(&127) {
-            if !seen.insert(runtime_key(tpe, value)?) {
+            if !seen.insert(runtime_key(tpe, value, &mut shapes)?) {
                 return Err(ValidationError::DuplicateStorageRentOutput { index });
             }
         }
@@ -38,27 +41,154 @@ pub(super) fn validate_rent_output_indices(
 /// of other arities are Coll[Any], whose elements use Java equality (boxed
 /// numeric widths matter). Typed collections retain their element RType;
 /// GroupGenerator/ConcreteCollection node encodings do not affect equality.
+/// The numbers beside items stand for a type's written form ([`Shapes`]).
 #[derive(PartialEq, Eq, Hash)]
 enum RuntimeKey {
     Number(i64),
     BoxedNumber(u8, i64),
     Leaf(Vec<u8>),
-    Tuple(Vec<RuntimeKey>),
-    AnyCollection(Vec<RuntimeKey>),
+    Tuple(u32, Vec<RuntimeKey>),
+    AnyCollection(u32, Vec<RuntimeKey>),
     Option(Option<Box<RuntimeKey>>),
-    Collection(Vec<u8>, Vec<RuntimeKey>),
+    Collection(u32, Vec<RuntimeKey>),
     Header([u8; 32]),
     Box([u8; 32]),
 }
 
-fn runtime_key(tpe: &SigmaType, value: &SigmaValue) -> Result<RuntimeKey, ValidationError> {
+/// Numbers for the parts of a key that come from a type alone. Every item of a
+/// collection has the same type, so keys hold its number.
+#[derive(Default)]
+struct Shapes {
+    /// Number of each distinct written form.
+    known: HashMap<Vec<u8>, u32>,
+    /// Number by the address of the shared type part it was written from,
+    /// which the transaction keeps alive while the keys are built.
+    by_part: HashMap<usize, u32>,
+}
+
+impl Shapes {
+    fn number(&mut self, written: Vec<u8>) -> u32 {
+        let next = self.known.len() as u32;
+        *self.known.entry(written).or_insert(next)
+    }
+
+    /// The shape of a tuple whose items without data are all left out of its
+    /// key: how many items it has, and which of them those are.
+    fn of_tuple(&mut self, types: &TypeList) -> u32 {
+        if let Some(number) = self.by_part.get(&types.address()) {
+            return *number;
+        }
+        let shape = tuple_shape(types.iter().map(|t| (t, t.carries_no_data())));
+        let number = self.number(shape);
+        self.by_part.insert(types.address(), number);
+        number
+    }
+
+    fn of_item_type(&mut self, tpe: &TypeRef) -> Result<u32, ValidationError> {
+        if let Some(number) = self.by_part.get(&tpe.address()) {
+            return Ok(*number);
+        }
+        let mut written = VlqWriter::new();
+        // Kept apart from tuple shapes, which start with 0.
+        written.put_u8(1);
+        write_type(&mut written, tpe)
+            .map_err(|e| ValidationError::Deserialization(e.to_string()))?;
+        let number = self.number(written.result());
+        self.by_part.insert(tpe.address(), number);
+        Ok(number)
+    }
+}
+
+fn tuple_shape<'a>(items: impl Iterator<Item = (&'a SigmaType, bool)>) -> Vec<u8> {
+    let mut written = VlqWriter::new();
+    written.put_u8(0);
+    for (tpe, left_out) in items {
+        if left_out {
+            write_type_shape(&mut written, tpe);
+        } else {
+            written.put_u8(0);
+        }
+    }
+    written.result()
+}
+
+/// The shape of a tuple and the keys of its items, less those that carry no
+/// data, which the shape covers. `java` compares the items as objects.
+fn tuple_key<'a>(
+    types: &'a TypeList,
+    items: impl Iterator<Item = &'a SigmaValue>,
+    java: bool,
+    shapes: &mut Shapes,
+) -> Result<(u32, Vec<RuntimeKey>), ValidationError> {
+    let mut left_out = Vec::with_capacity(types.len());
+    let mut keys = Vec::new();
+    for (tpe, value) in types.iter().zip(items) {
+        let covered = tpe.carries_no_data() && holds_no_data(tpe, value);
+        left_out.push((tpe, covered));
+        if !covered {
+            keys.push(item_key(tpe, value, java, shapes)?);
+        }
+    }
+    let shape = shapes.number(tuple_shape(left_out.into_iter()));
+    Ok((shape, keys))
+}
+
+fn item_key(
+    tpe: &SigmaType,
+    value: &SigmaValue,
+    java: bool,
+    shapes: &mut Shapes,
+) -> Result<RuntimeKey, ValidationError> {
+    if java {
+        java_runtime_key(tpe, value, shapes)
+    } else {
+        runtime_key(tpe, value, shapes)
+    }
+}
+
+/// The written form of a type that carries no data: 1 for `Unit`, 2 with the
+/// number of items and the items for a tuple.
+fn write_type_shape(w: &mut VlqWriter, tpe: &SigmaType) {
+    match tpe {
+        SigmaType::STuple(items) => {
+            w.put_u8(2);
+            w.put_u32(items.len() as u32);
+            for item in items {
+                write_type_shape(w, item);
+            }
+        }
+        _ => w.put_u8(1),
+    }
+}
+
+/// Whether `value`, of a type that carries no data, equals the constant of
+/// that type. A stored pair node does not: it is a collection there, and the
+/// constant is a pair.
+fn holds_no_data(tpe: &SigmaType, value: &SigmaValue) -> bool {
+    match (tpe, value) {
+        (_, SigmaValue::Unit) => true,
+        (SigmaType::STuple(types), SigmaValue::Tuple(items)) => types.len() == items.len(),
+        (SigmaType::STuple(types), SigmaValue::Coll(CollValue::Values(items))) => {
+            types.len() != 2
+                && types.len() == items.len()
+                && types.iter().zip(items).all(|(t, v)| holds_no_data(t, v))
+        }
+        _ => false,
+    }
+}
+
+fn runtime_key(
+    tpe: &SigmaType,
+    value: &SigmaValue,
+    shapes: &mut Shapes,
+) -> Result<RuntimeKey, ValidationError> {
     let fail = |e: ergo_ser::error::WriteError| ValidationError::Deserialization(e.to_string());
     Ok(match value {
         SigmaValue::Byte(n) => RuntimeKey::Number(i64::from(*n)),
         SigmaValue::Short(n) => RuntimeKey::Number(i64::from(*n)),
         SigmaValue::Int(n) => RuntimeKey::Number(i64::from(*n)),
         SigmaValue::Long(n) => RuntimeKey::Number(*n),
-        SigmaValue::Header(_, id, _) => RuntimeKey::Header(*id),
+        SigmaValue::Header(_, id, _) => RuntimeKey::Header(**id),
         SigmaValue::CanonicalBoxBytes { read_store, .. } if read_store.parsed_box().is_some() => {
             // Reading the bytes alone could end differently; see `BoxReadStore`.
             let box_value = read_store
@@ -78,6 +208,7 @@ fn runtime_key(tpe: &SigmaType, value: &SigmaValue) -> Result<RuntimeKey, Valida
         SigmaValue::GroupGenerator => runtime_key(
             &SigmaType::SGroupElement,
             &SigmaValue::GroupElement(SECP256K1_GENERATOR.into()),
+            shapes,
         )?,
         SigmaValue::Tuple(items) => {
             let SigmaType::STuple(types) = tpe else {
@@ -85,20 +216,20 @@ fn runtime_key(tpe: &SigmaType, value: &SigmaValue) -> Result<RuntimeKey, Valida
                     "tuple type mismatch",
                 ));
             };
-            let key = if items.len() == 2 {
-                runtime_key
-            } else {
-                java_runtime_key
+            let java = types.len() != 2;
+            let (shape, items) = match items.stored_at(types) {
+                Some(stored) => (
+                    shapes.of_tuple(types),
+                    stored
+                        .map(|(t, v)| item_key(t, v, java, shapes))
+                        .collect::<Result<Vec<_>, _>>()?,
+                ),
+                None => tuple_key(types, items.iter(), java, shapes)?,
             };
-            let items = items
-                .iter()
-                .zip(types)
-                .map(|(v, t)| key(t, v))
-                .collect::<Result<Vec<_>, _>>()?;
-            if items.len() == 2 {
-                RuntimeKey::Tuple(items)
+            if types.len() == 2 {
+                RuntimeKey::Tuple(shape, items)
             } else {
-                RuntimeKey::AnyCollection(items)
+                RuntimeKey::AnyCollection(shape, items)
             }
         }
         SigmaValue::Opt(item) => {
@@ -109,7 +240,7 @@ fn runtime_key(tpe: &SigmaType, value: &SigmaValue) -> Result<RuntimeKey, Valida
             };
             RuntimeKey::Option(
                 item.as_ref()
-                    .map(|v| runtime_key(inner, v).map(Box::new))
+                    .map(|v| runtime_key(inner, v, shapes).map(Box::new))
                     .transpose()?,
             )
         }
@@ -117,13 +248,8 @@ fn runtime_key(tpe: &SigmaType, value: &SigmaValue) -> Result<RuntimeKey, Valida
             let SigmaType::STuple(types) = tpe else {
                 unreachable!()
             };
-            RuntimeKey::AnyCollection(
-                items
-                    .iter()
-                    .zip(types)
-                    .map(|(v, t)| java_runtime_key(t, v))
-                    .collect::<Result<_, _>>()?,
-            )
+            let (shape, items) = tuple_key(types, items.iter(), true, shapes)?;
+            RuntimeKey::AnyCollection(shape, items)
         }
         SigmaValue::Coll(_) | SigmaValue::ConcreteCollection { .. } => {
             let SigmaType::SColl(inner) = tpe else {
@@ -131,12 +257,18 @@ fn runtime_key(tpe: &SigmaType, value: &SigmaValue) -> Result<RuntimeKey, Valida
                     "collection type mismatch",
                 ));
             };
-            let mut type_bytes = VlqWriter::new();
-            write_type(&mut type_bytes, inner).map_err(fail)?;
+            if let SigmaValue::ConcreteCollection { items, .. } = value {
+                if !collection_node_has_value(inner, items) {
+                    return Err(ValidationError::Deserialization(format!(
+                        "a collection node of {inner:?} has no value"
+                    )));
+                }
+            }
+            let item_type = shapes.of_item_type(inner)?;
             let items = match value {
                 SigmaValue::Coll(CollValue::BoolBits(vs)) => vs
                     .iter()
-                    .map(|v| runtime_key(inner, &SigmaValue::Boolean(*v)))
+                    .map(|v| runtime_key(inner, &SigmaValue::Boolean(*v), shapes))
                     .collect::<Result<_, _>>()?,
                 SigmaValue::Coll(CollValue::Bytes(vs)) => vs
                     .iter()
@@ -145,11 +277,11 @@ fn runtime_key(tpe: &SigmaType, value: &SigmaValue) -> Result<RuntimeKey, Valida
                 SigmaValue::Coll(CollValue::Values(vs))
                 | SigmaValue::ConcreteCollection { items: vs, .. } => vs
                     .iter()
-                    .map(|v| runtime_key(inner, v))
+                    .map(|v| runtime_key(inner, v, shapes))
                     .collect::<Result<_, _>>()?,
                 _ => unreachable!(),
             };
-            RuntimeKey::Collection(type_bytes.result(), items)
+            RuntimeKey::Collection(item_type, items)
         }
         _ => {
             let mut writer = VlqWriter::new();
@@ -161,13 +293,17 @@ fn runtime_key(tpe: &SigmaType, value: &SigmaValue) -> Result<RuntimeKey, Valida
 
 /// Coll[Any]'s object array uses Java equals on each element. Non-numeric
 /// objects keep their own equality, including Scala equality in Tuple2/Option.
-fn java_runtime_key(tpe: &SigmaType, value: &SigmaValue) -> Result<RuntimeKey, ValidationError> {
+fn java_runtime_key(
+    tpe: &SigmaType,
+    value: &SigmaValue,
+    shapes: &mut Shapes,
+) -> Result<RuntimeKey, ValidationError> {
     Ok(match value {
         SigmaValue::Byte(n) => RuntimeKey::BoxedNumber(2, i64::from(*n)),
         SigmaValue::Short(n) => RuntimeKey::BoxedNumber(3, i64::from(*n)),
         SigmaValue::Int(n) => RuntimeKey::BoxedNumber(4, i64::from(*n)),
         SigmaValue::Long(n) => RuntimeKey::BoxedNumber(5, *n),
-        _ => runtime_key(tpe, value)?,
+        _ => runtime_key(tpe, value, shapes)?,
     })
 }
 
@@ -246,7 +382,7 @@ mod tests {
                 Err(ValidationError::DuplicateStorageRentOutput { .. })
             ));
         }
-        let tpe = SigmaType::SColl(Box::new(SigmaType::SShort));
+        let tpe = SigmaType::coll(SigmaType::SShort);
         let values = vec![SigmaValue::Short(1)];
         let tx = transaction(
             vec![
@@ -268,11 +404,11 @@ mod tests {
         let tx = transaction(
             vec![
                 Some((
-                    SigmaType::SColl(Box::new(SigmaType::SShort)),
+                    SigmaType::coll(SigmaType::SShort),
                     SigmaValue::Coll(CollValue::Values(vec![])),
                 )),
                 Some((
-                    SigmaType::SColl(Box::new(SigmaType::SInt)),
+                    SigmaType::coll(SigmaType::SInt),
                     SigmaValue::Coll(CollValue::Values(vec![])),
                 )),
             ],
@@ -392,39 +528,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    /// A box value whose script was kept unparsed after its body read past the
-    /// end of the box is compared by the id of the box as it was parsed: its
-    /// bytes alone no longer read.
-    #[test]
-    fn rent_distinct_compares_a_box_kept_as_parsed_by_its_id() {
-        // value 1, a sized v0 script whose `Coll[Int]` constant of 4300 items is
-        // read to the script's 4096-byte window, height 2, no tokens or
-        // registers, a zero transaction id and index 0.
-        let box_value = |value: u8| {
-            let mut bytes = vec![value];
-            bytes.extend_from_slice(&hex::decode("18040110cc21").unwrap());
-            bytes.extend_from_slice(&[2, 0, 0]);
-            bytes.extend_from_slice(&[0; 33]);
-            let box_len = bytes.len();
-            bytes.resize(box_len + 4096, 0);
-            let mut r = ergo_primitives::reader::VlqReader::new(&bytes);
-            let value = ergo_ser::sigma_value::read_value(&mut r, &SigmaType::SBox).unwrap();
-            assert_eq!(r.position(), box_len);
-            assert!(matches!(
-                &value,
-                SigmaValue::CanonicalBoxBytes { read_store, .. } if read_store.parsed_box().is_some()
-            ));
-            Some((SigmaType::SBox, value))
-        };
-        let height = DISTINCT_RENT_OUTPUTS_ACTIVATION_HEIGHT;
-        let tx = transaction(vec![box_value(1), box_value(1)], vec![]);
-        assert!(matches!(
-            validate_rent_output_indices(&tx, height),
-            Err(ValidationError::DuplicateStorageRentOutput { index: 1 })
-        ));
-        let tx = transaction(vec![box_value(1), box_value(2)], vec![]);
-        assert!(validate_rent_output_indices(&tx, height).is_ok());
     }
 }

@@ -209,6 +209,7 @@ fn scala_sourced_rejection_parity() {
             ValidationError::ErgNotConserved { .. }
             | ValidationError::InputSumTooHigh
             | ValidationError::TokenNotConserved { .. }
+            | ValidationError::TokenSumTooHigh { .. }
             | ValidationError::NonPositiveTokenAmount { .. }
             | ValidationError::InvalidMinting { .. }
             | ValidationError::OutputValueTooLow { .. }
@@ -218,6 +219,7 @@ fn scala_sourced_rejection_parity() {
             | ValidationError::PropositionTooLarge { .. }
             | ValidationError::OutputFromFuture { .. }
             | ValidationError::OutputCreationHeightBelowInputs { .. }
+            | ValidationError::UnreadableOutput { .. }
             | ValidationError::DuplicateStorageRentOutput { .. }
             | ValidationError::DuplicateDataInputs { .. }
             | ValidationError::ReemissionRulesViolated(_) => "MONETARY",

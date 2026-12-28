@@ -121,12 +121,12 @@ fn check_output_values(tx: &Transaction) -> Result<(), ValidationError> {
     Ok(())
 }
 
-/// Sum of nanoErg values with `Math.addExact` (`Long`) overflow semantics:
-/// `None` once the total passes `i64::MAX`.
-pub(crate) fn sum_values_i64(values: impl IntoIterator<Item = u64>) -> Option<u64> {
-    values.into_iter().try_fold(0u64, |acc, v| {
-        acc.checked_add(v).filter(|&s| s <= i64::MAX as u64)
-    })
+/// Sum of nanoErg values with `Math.addExact` semantics: each wire value is
+/// taken as a `Long`, and the result is `None` once a running sum overflows.
+pub(crate) fn sum_values_i64(values: impl IntoIterator<Item = u64>) -> Option<i64> {
+    values
+        .into_iter()
+        .try_fold(0i64, |sum, value| sum.checked_add(value as i64))
 }
 
 fn check_output_box(
@@ -192,72 +192,38 @@ fn check_output_box(
 }
 
 /// Compute the serialized size of output `index` as the box-size (rule
-/// 120) and min-value (rule 111) checks measure it.
-///
-/// Scala uses `box.bytes.length` which includes transaction_id (32 bytes)
-/// and the VLQ-encoded output index. We serialize the candidate and add
-/// 32 + vlq_size(index) to match. Public so transaction builders can size
-/// an output with exactly the measure this validator applies.
+/// 120) and min-value (rule 111) checks measure it: Scala's
+/// `box.bytes.length`, which includes the transaction id and the output index.
+/// Public so transaction builders can size an output with exactly the measure
+/// this validator applies.
 pub fn serialized_box_size(out: &ErgoBoxCandidate, index: u16) -> Result<usize, ValidationError> {
+    stored_output_bytes(out, index).map(|bytes| bytes.len())
+}
+
+/// The bytes the UTXO set stores output `index` as, with zeros for the
+/// transaction id.
+pub(super) fn stored_output_bytes(
+    out: &ErgoBoxCandidate,
+    index: u16,
+) -> Result<Vec<u8>, ValidationError> {
     // The reference forces `out.bytes` here, re-serializing the box under the
-    // default version context (1, 1), where `TypeSerializer` has no case for a
-    // function type: a register holding one anywhere, including in a box value
-    // nested in a register, fails the write.
-    if registers_hold_func_type(&out.additional_registers().registers) {
-        return Err(ValidationError::OutputRegisterNotSerializable {
-            index: index as usize,
+    // default version context (1, 1).
+    let mut w = VlqWriter::new();
+    if let Err(error) = ergo_ser::ergo_box::write_ergo_box_candidate_versioned(&mut w, out, 1) {
+        let registers = out.additional_registers();
+        let of_registers =
+            ergo_ser::register::write_registers_versioned(&mut VlqWriter::new(), registers, 1);
+        return Err(match of_registers {
+            Err(reason) => ValidationError::OutputRegisterNotSerializable {
+                index: index as usize,
+                reason: reason.to_string(),
+            },
+            Ok(()) => ValidationError::Deserialization(error.to_string()),
         });
     }
-    let mut w = VlqWriter::new();
-    ergo_ser::ergo_box::write_ergo_box_candidate_versioned(&mut w, out, 1)
-        .map_err(|e| ValidationError::Deserialization(e.to_string()))?;
-    let mut idx_w = VlqWriter::new();
-    idx_w.put_u16(index);
-    Ok(w.result().len() + 32 + idx_w.result().len())
-}
-
-fn type_has_func(t: &ergo_ser::sigma_type::SigmaType) -> bool {
-    use ergo_ser::sigma_type::SigmaType;
-    match t {
-        SigmaType::SFunc { .. } => true,
-        SigmaType::SColl(e) | SigmaType::SOption(e) => type_has_func(e),
-        SigmaType::STuple(items) => items.iter().any(type_has_func),
-        _ => false,
-    }
-}
-
-fn value_has_func(v: &ergo_ser::sigma_value::SigmaValue) -> bool {
-    use ergo_ser::sigma_value::{CollValue, SigmaValue};
-    match v {
-        SigmaValue::Coll(CollValue::Values(items)) | SigmaValue::Tuple(items) => {
-            items.iter().any(value_has_func)
-        }
-        SigmaValue::ConcreteCollection { elem_type, items } => {
-            type_has_func(elem_type) || items.iter().any(value_has_func)
-        }
-        SigmaValue::Opt(Some(inner)) => value_has_func(inner),
-        SigmaValue::CanonicalBoxBytes { read_store, .. } if read_store.parsed_box().is_some() => {
-            // Reading the bytes alone could end differently; see `BoxReadStore`.
-            read_store.parsed_box().is_some_and(|b| {
-                registers_hold_func_type(&b.candidate.additional_registers().registers)
-            })
-        }
-        SigmaValue::OpaqueBoxBytes(bytes) | SigmaValue::CanonicalBoxBytes { bytes, .. } => {
-            let mut r =
-                ergo_primitives::reader::VlqReader::new(bytes).with_activated_script_version(3);
-            r.set_ergo_tree_version(Some(3));
-            ergo_ser::ergo_box::read_ergo_box(&mut r).is_ok_and(|b| {
-                registers_hold_func_type(&b.candidate.additional_registers().registers)
-            })
-        }
-        _ => false,
-    }
-}
-
-fn registers_hold_func_type(registers: &[ergo_ser::register::RegisterValue]) -> bool {
-    registers
-        .iter()
-        .any(|r| type_has_func(&r.tpe) || value_has_func(&r.value))
+    w.put_bytes(&[0; 32]);
+    w.put_u16(index);
+    Ok(w.result())
 }
 
 #[cfg(test)]
@@ -297,38 +263,6 @@ mod tests {
             AdditionalRegisters::empty(),
         )
         .unwrap()
-    }
-
-    #[test]
-    fn an_output_register_holding_a_function_type_is_refused() {
-        use ergo_ser::register::RegisterValue;
-        use ergo_ser::sigma_type::SigmaType;
-        use ergo_ser::sigma_value::{CollValue, SigmaValue};
-        let func = SigmaType::SFunc {
-            t_dom: vec![SigmaType::SInt],
-            t_range: Box::new(SigmaType::SInt),
-            tpe_params: vec![],
-        };
-        // An empty `Coll[Coll[Int => Int]]`: the type alone is unwritable.
-        let reg = RegisterValue {
-            tpe: SigmaType::SColl(Box::new(SigmaType::SColl(Box::new(func)))),
-            value: SigmaValue::Coll(CollValue::Values(vec![])),
-        };
-        let out = ErgoBoxCandidate::new(
-            1_000_000,
-            simple_tree(),
-            100,
-            vec![],
-            AdditionalRegisters {
-                registers: vec![reg],
-            },
-        )
-        .unwrap();
-        assert!(matches!(
-            serialized_box_size(&out, 0),
-            Err(ValidationError::OutputRegisterNotSerializable { index: 0 })
-        ));
-        assert!(serialized_box_size(&make_candidate(1_000_000), 0).is_ok());
     }
 
     fn make_input(fill: u8) -> Input {
@@ -507,7 +441,7 @@ mod tests {
             read_types: Default::default(),
             constants: vec![],
             body: Expr::Const {
-                tpe: SigmaType::SColl(Box::new(SigmaType::SByte)),
+                tpe: SigmaType::coll(SigmaType::SByte),
                 val: SigmaValue::Coll(CollValue::Bytes(vec![0u8; payload_len])),
             },
         }

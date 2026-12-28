@@ -1,13 +1,12 @@
-//! Propositions a script builds while it runs have no consensus depth bound;
-//! the local script policy declines those deeper than the reader bound.
+//! A proposition a script builds while it runs is held to the depth the reader
+//! allows, in block validation and by the local script policy.
 //!
 //! Fixture `test-vectors/ergo-validation/runtime_sigma_depth_txs.json` holds
 //! JVM-built transactions whose scripts build `CAND`/`COR` chains of depth 111
 //! to 2,001 with nested folds over constant collections. The `built-*` scripts
 //! return the second item of `(chain, pk)`, so the reduced proposition is `pk`;
-//! the `final-*` scripts return the chain itself, signed for every leaf. Each
-//! entry carries the verdict and block cost the reference validator recorded
-//! for its context.
+//! the `final-*` scripts return the chain itself, signed for every leaf. Ergo
+//! 6.0.9 refuses them all.
 //!
 //! Every case runs on a thread with the node's validation stack.
 
@@ -41,11 +40,6 @@ fn fixture_entries() -> Vec<J> {
     entries
 }
 
-fn expected_cost(entry: &J) -> u64 {
-    assert_eq!(entry["expected"]["valid"], J::Bool(true), "fixture verdict");
-    entry["expected"]["cost"].as_u64().expect("fixture cost")
-}
-
 fn on_validation_stack(body: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new()
         .stack_size(DECODE_THREAD_STACK_BYTES)
@@ -55,11 +49,20 @@ fn on_validation_stack(body: impl FnOnce() + Send + 'static) {
         .expect("runtime sigma depth case");
 }
 
-fn assert_accepted_at_fixture_cost(entry: &J) {
+/// The entry is refused as an invalid script, not as one over a local policy.
+fn assert_refused(entry: &J) {
     let name = entry["name"].as_str().unwrap();
+    assert_eq!(
+        entry["expected"]["valid"],
+        J::Bool(false),
+        "fixture verdict"
+    );
     match validate(entry).expect("fixture setup") {
-        NodeVerdict::Accept(cost) => assert_eq!(cost, expected_cost(entry), "{name}: block cost"),
-        NodeVerdict::Reject(reason) => panic!("{name}: expected accept, got reject: {reason}"),
+        NodeVerdict::Reject(reason) => assert!(
+            reason.contains("nested too deeply") && !reason.contains("local policy"),
+            "{name}: {reason}"
+        ),
+        NodeVerdict::Accept(cost) => panic!("{name}: expected a refusal, got cost {cost}"),
     }
 }
 
@@ -70,7 +73,7 @@ fn op(opcode: u8, payload: Payload) -> Expr {
 fn sigma_prop(sb: SigmaBoolean) -> Expr {
     Expr::Const {
         tpe: SigmaType::SSigmaProp,
-        val: SigmaValue::SigmaProp(sb),
+        val: SigmaValue::SigmaProp(sb.into()),
     }
 }
 
@@ -109,7 +112,7 @@ fn built_chain_tree() -> ErgoTree {
                     0xE3, // GetVar
                     Payload::GetVar {
                         var_id: 1,
-                        tpe: SigmaType::SColl(Box::new(SigmaType::SByte)),
+                        tpe: SigmaType::coll(SigmaType::SByte),
                     },
                 ))),
             )),
@@ -119,7 +122,7 @@ fn built_chain_tree() -> ErgoTree {
                 Payload::FuncValue {
                     args: vec![(
                         1,
-                        Some(SigmaType::STuple(vec![
+                        Some(SigmaType::tuple(vec![
                             SigmaType::SSigmaProp,
                             SigmaType::SByte,
                         ])),
@@ -171,7 +174,7 @@ fn built_chain_block(fold_len: usize) -> (Vec<Transaction>, MapUtxo) {
     extension.values.insert(
         1,
         (
-            SigmaType::SColl(Box::new(SigmaType::SByte)),
+            SigmaType::coll(SigmaType::SByte),
             SigmaValue::Coll(CollValue::Bytes(vec![0; fold_len])),
         ),
     );
@@ -186,10 +189,10 @@ fn built_chain_block(fold_len: usize) -> (Vec<Transaction>, MapUtxo) {
 // ----- consensus -----
 
 #[test]
-fn built_propositions_of_any_depth_are_valid_at_reference_cost() {
+fn built_propositions_deeper_than_the_reader_bound_are_refused() {
     on_validation_stack(|| {
         for entry in fixture_entries() {
-            assert_accepted_at_fixture_cost(&entry);
+            assert_refused(&entry);
         }
     });
 }
@@ -203,7 +206,7 @@ fn consensus_scope_ignores_an_outer_local_policy() {
         let _local = ScriptPolicyScope::local(LocalScriptPolicy::STANDARD);
         let _consensus = ScriptPolicyScope::consensus();
         for entry in fixture_entries() {
-            assert_accepted_at_fixture_cost(&entry);
+            assert_refused(&entry);
         }
     });
 }
@@ -213,19 +216,28 @@ fn consensus_scope_ignores_an_outer_local_policy() {
 // the parallel path's per-transaction work on the thread that holds the policy.
 #[test]
 fn block_validation_ignores_a_local_policy_on_its_threads() {
-    let (transactions, utxo) = built_chain_block(2 * MAX_SIGMA_TREE_DEPTH);
     let params = ProtocolParams::mainnet_default();
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(1)
         .stack_size(DECODE_THREAD_STACK_BYTES)
         .build()
         .unwrap();
-    let results = pool.install(|| {
-        let _local = ScriptPolicyScope::local(LocalScriptPolicy::STANDARD);
-        validate_both(transactions, &utxo, 2, &params)
-    });
-    for result in results {
+    let validate_block = |fold_len| {
+        let (transactions, utxo) = built_chain_block(fold_len);
+        pool.install(|| {
+            let _local = ScriptPolicyScope::local(LocalScriptPolicy {
+                max_sigma_tree_depth: 5,
+                ..LocalScriptPolicy::STANDARD
+            });
+            validate_both(transactions, &utxo, 2, &params)
+        })
+    };
+    // The chain is one level deeper than the fold is long.
+    for result in validate_block(MAX_SIGMA_TREE_DEPTH - 1) {
         assert!(result.is_ok(), "{result:?}");
+    }
+    for result in validate_block(MAX_SIGMA_TREE_DEPTH) {
+        assert!(result.is_err());
     }
 }
 

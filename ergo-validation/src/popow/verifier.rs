@@ -13,6 +13,7 @@
 use ergo_crypto::difficulty::DifficultyParams;
 use ergo_ser::header::{serialize_header, Header};
 use ergo_ser::popow_proof::NipopowProof;
+use num_bigint::BigUint;
 
 use super::proof::NipopowProofExt;
 
@@ -101,17 +102,23 @@ impl NipopowVerifier {
     /// Process a candidate proof; see [`NipopowVerificationResult`]
     /// for the four outcomes.
     ///
-    /// Semantics mirror Scala `NipopowVerifier.scala:31-58`:
+    /// The steps are those of Scala `NipopowVerifier.scala:31-58`. Among the
+    /// valid proofs:
+    /// - Proofs are compared by [`NipopowProofExt::recent_work`], then by
+    ///   tip height.
+    /// - The interlinks proofs have to pass
+    ///   [`NipopowProofExt::has_readable_interlinks_proofs`].
+    ///
     /// 1. If `genesis_id_opt` is set AND `new_proof.headers_chain[0].id`
     ///    does not match → [`NipopowVerificationResult::WrongGenesis`].
     /// 2. Else, if no current best:
-    ///    a. `new_proof.is_valid` → store, increment counter, return
+    ///    a. valid → store, increment counter, return
     ///    [`NipopowVerificationResult::BetterChain`].
     ///    b. Otherwise → [`NipopowVerificationResult::ValidationError`].
     /// 3. Else (have current best):
-    ///    a. `new_proof.is_better_than(best)` → replace, increment,
+    ///    a. valid and better than `best` → replace, increment,
     ///    return [`NipopowVerificationResult::BetterChain`].
-    ///    b. Else `new_proof.is_valid` → increment, return
+    ///    b. Else valid → increment, return
     ///    [`NipopowVerificationResult::NoBetterChain`].
     ///    c. Else → [`NipopowVerificationResult::ValidationError`].
     pub fn process(&mut self, new_proof: NipopowProof) -> NipopowVerificationResult {
@@ -165,40 +172,21 @@ impl NipopowVerifier {
             }
         }
 
-        match self.best_proof.take() {
-            None => {
-                if new_proof.is_valid(&self.chain_config) {
-                    self.best_proof = Some(new_proof);
-                    self.proofs_processed += 1;
-                    NipopowVerificationResult::BetterChain {
-                        total_proofs: self.proofs_processed,
-                    }
-                } else {
-                    NipopowVerificationResult::ValidationError
-                }
-            }
-            Some(best_proof) => {
-                if new_proof.is_better_than(&best_proof, &self.chain_config) {
-                    // new_proof wins — drop the old best, install new.
-                    self.best_proof = Some(new_proof);
-                    self.proofs_processed += 1;
-                    NipopowVerificationResult::BetterChain {
-                        total_proofs: self.proofs_processed,
-                    }
-                } else {
-                    // Restore old best (we took it with .take()), then
-                    // judge new_proof's validity for the counter.
-                    self.best_proof = Some(best_proof);
-                    if new_proof.is_valid(&self.chain_config) {
-                        self.proofs_processed += 1;
-                        NipopowVerificationResult::NoBetterChain {
-                            total_proofs: self.proofs_processed,
-                        }
-                    } else {
-                        NipopowVerificationResult::ValidationError
-                    }
-                }
-            }
+        if !new_proof.has_valid_chain(&self.chain_config)
+            || !new_proof.has_readable_interlinks_proofs()
+        {
+            return NipopowVerificationResult::ValidationError;
+        }
+        self.proofs_processed += 1;
+        let total_proofs = self.proofs_processed;
+        let better = self.best_proof.as_ref().is_none_or(|best| {
+            proof_rank(&new_proof, &self.chain_config) > proof_rank(best, &self.chain_config)
+        });
+        if better {
+            self.best_proof = Some(new_proof);
+            NipopowVerificationResult::BetterChain { total_proofs }
+        } else {
+            NipopowVerificationResult::NoBetterChain { total_proofs }
         }
     }
 
@@ -217,6 +205,16 @@ impl NipopowVerifier {
     pub fn proofs_processed(&self) -> u32 {
         self.proofs_processed
     }
+}
+
+/// How a valid proof compares with others: by its recent work, then by the
+/// height of its tip. See [`NipopowVerifier::process`].
+pub fn proof_rank(proof: &NipopowProof, chain_config: &DifficultyParams) -> (BigUint, u32) {
+    let tip = proof
+        .suffix_tail
+        .last()
+        .unwrap_or(&proof.suffix_head.header);
+    (proof.recent_work(chain_config), tip.height)
 }
 
 // ---- internal helpers ----

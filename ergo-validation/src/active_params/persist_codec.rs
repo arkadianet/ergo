@@ -63,7 +63,8 @@ impl ActiveProtocolParameters {
 
     /// Encode for storage. Returns an error if the type's invariant is
     /// violated (negative constrained fields, excessive field count, or
-    /// duplicate/reserved extra IDs); see [`Self::validate`].
+    /// duplicate/reserved extra IDs); see [`Self::validate`]. Also refuses
+    /// an update without a serialized form.
     ///
     /// Wire format **v2** (legacy-compatible prefix):
     ///
@@ -86,6 +87,11 @@ impl ActiveProtocolParameters {
     /// Internal format only — never sent on the wire.
     pub fn serialize(&self) -> Result<Vec<u8>, ActiveParamsError> {
         self.validate()?;
+        self.proposed_update.check_writable()?;
+        self.activated_update.check_writable()?;
+        if let Some(settings) = &self.announced_settings {
+            settings.check_writable()?;
+        }
 
         let extra_len = self.extra.len();
         let mut entries: Vec<(u8, i32)> = Vec::with_capacity(11 + extra_len);

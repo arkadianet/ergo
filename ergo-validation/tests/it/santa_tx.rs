@@ -44,6 +44,39 @@ fn boxes(j: &J, field: &str) -> Result<Vec<ErgoBox>, String> {
 // A node fix must remove the corresponding independently confirmed exception.
 const KNOWN_DIVERGENCES: &[(&str, &str)] = &[];
 
+/// Entries that ergo 6.0.9 decides or costs differently from the 6.0.7 release
+/// SANTA blessed them with. Their JVM verdicts are those of 6.0.9.
+const CHANGED_SINCE_BLESSED: &[(&str, &str)] = &[
+    (
+        "v6/authored/conjecture-child-count-wrap.json",
+        "cand-child-count-wrap-fiat-shamir#0",
+    ),
+    (
+        "v6/authored/sized-tree-output-bytes.json",
+        "output-declared-over-accept#0",
+    ),
+    (
+        "v6/authored/sized-tree-output-bytes.json",
+        "output-declared-under-accept#1",
+    ),
+    (
+        "v6/authored/tree-version-above-activated-eval.json",
+        "substconstants-box-v3-accept#7",
+    ),
+    (
+        "v6/authored/tree-version-above-activated-eval.json",
+        "substconstants-v4-header-template-accept#8",
+    ),
+    (
+        "v6/authored/tree-version-above-activated-eval.json",
+        "deserializeto-box-v3-accept#10",
+    ),
+    (
+        "v6/captured/powhit-return-type-28474.json",
+        "powhit-return-type-28474",
+    ),
+];
+
 #[derive(Debug)]
 pub(crate) enum NodeVerdict {
     Accept(u64),
@@ -198,7 +231,7 @@ fn santa_tx_vectors_match_santa_the_jvm_and_the_node() {
     );
     let mut seen = BTreeSet::new();
     let mut failures = Vec::new();
-    let mut graded = 0;
+    let (mut graded, mut changed_seen) = (0, 0);
     for path in files {
         let file: J = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(file["schema"], "santa-transaction/v1");
@@ -225,7 +258,9 @@ fn santa_tx_vectors_match_santa_the_jvm_and_the_node() {
             let oracle = jvm
                 .get(name)
                 .unwrap_or_else(|| panic!("{relative}/{name}: missing JVM verdict"));
-            if *oracle != santa {
+            let changed = CHANGED_SINCE_BLESSED.contains(&(relative.as_str(), name));
+            changed_seen += usize::from(changed);
+            if (*oracle != santa) != changed {
                 failures.push(format!(
                     "{relative}/{name}: CRITICAL: SANTA {santa:?}, independent JVM {oracle:?}"
                 ));
@@ -270,5 +305,10 @@ fn santa_tx_vectors_match_santa_the_jvm_and_the_node() {
         seen.len(),
         KNOWN_DIVERGENCES.len(),
         "stale known divergence: missing file/entry"
+    );
+    assert_eq!(
+        changed_seen,
+        CHANGED_SINCE_BLESSED.len(),
+        "stale changed entry"
     );
 }

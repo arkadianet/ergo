@@ -5,15 +5,18 @@ pub mod monetary;
 pub mod reemission;
 mod rent_outputs;
 pub(crate) mod script;
+pub mod stored_outputs;
 pub mod structural;
 
 use ergo_primitives::digest::blake2b256;
 use ergo_primitives::reader::VlqReader;
+use ergo_ser::block_transactions::INTERPRETER_60_BLOCK_VERSION;
 use ergo_ser::ergo_box::ErgoBox;
 use ergo_ser::transaction::{bytes_to_sign, read_transaction, Transaction};
 
 use ergo_primitives::cost::JitCost;
 
+use crate::block::SharedBoxValues;
 use crate::context::{LocalPolicy, ProtocolParams, TransactionContext, UtxoView};
 use crate::cost::CostAccumulator;
 use crate::error::ValidationError;
@@ -190,6 +193,7 @@ pub fn validate_transaction(
     if cx.params.is_rule_active(124) {
         heights::validate_monotonic_heights(&tx, &resolved_inputs, cx.ctx.block_version())?;
     }
+    stored_outputs::validate_stored_outputs(&tx, cx.ctx.height, cx.params)?;
 
     // Stage 5: monetary
     monetary::validate_monetary(&tx, &resolved_inputs)?;
@@ -217,7 +221,14 @@ pub fn validate_transaction(
     let tx_id = *blake2b256(&message).as_bytes();
 
     // Stage 6: script (receives precomputed message)
-    script::validate_scripts(&tx, &resolved_inputs, &resolved_data_inputs, &message, cx)?;
+    script::validate_scripts(
+        &tx,
+        &resolved_inputs,
+        &resolved_data_inputs,
+        &message,
+        &SharedBoxValues::default(),
+        cx,
+    )?;
 
     // Stage 7: EIP-27 re-emission burning (Scala `verifyReemissionSpending`,
     // run inside `validateStateful` after `verifyInput`). Network-constant rule
@@ -255,31 +266,14 @@ pub fn validate_transaction_parsed(
     skip_scripts: bool,
     cx: &mut TxValidationCtx<'_>,
 ) -> Result<CheckedTransaction, ValidationError> {
-    // Callers without pre-collected group elements (single-tx validation, the
-    // sequential block path, tests): re-collect the points from `original_bytes`
-    // and delegate. The production block validator uses the variant below to
-    // skip this re-parse — it already collected the points at the one
-    // authoritative deserialize.
-    //
-    // This re-parse is NOT the acceptance decision for `tx`: the caller's parse
-    // that produced `tx` already ran the box-script gates under its own
-    // `VersionContext` scope (the block reader's wire-derived one, or the
-    // mempool's tip-activated one). It therefore runs under the reader's default
-    // context — re-gating here at the block's activated version would reject a
-    // pre-6.0 block's transaction the reference parses under its default
-    // context (see `check_tree_version_supported`).
-    let group_elements = {
-        let mut r = VlqReader::new(original_bytes);
-        read_transaction(&mut r).map_err(|e| ValidationError::Deserialization(e.to_string()))?;
-        r.take_group_elements()
-    };
-    validate_transaction_parsed_with_group_elements(
+    validate_transaction_in_block(
         tx,
         original_bytes,
-        &group_elements,
+        None,
         resolved_inputs,
         resolved_data_inputs,
         skip_scripts,
+        &SharedBoxValues::default(),
         cx,
     )
 }
@@ -288,20 +282,85 @@ pub fn validate_transaction_parsed(
 /// transaction's group-element points instead of having the function re-parse
 /// `original_bytes` to re-collect them.
 ///
-/// `group_elements` MUST be exactly this `tx`'s points. The block validator
-/// guarantees that by collecting them in the same deserialize that produced
-/// `tx` (index-aligned), so a tx cannot dodge the on-curve check via mismatched
-/// points. The on-curve rule is otherwise identical — Scala curve-checks group
-/// elements at deserialize.
+/// `group_elements` MUST be exactly this `tx`'s points, collected in the same
+/// deserialize that produced `tx`, so a tx cannot dodge the on-curve check via
+/// mismatched points. The on-curve rule is otherwise identical — Scala
+/// curve-checks group elements at deserialize.
 pub fn validate_transaction_parsed_with_group_elements(
     tx: Transaction,
-    _original_bytes: &[u8],
+    original_bytes: &[u8],
     group_elements: &[[u8; 33]],
     resolved_inputs: Vec<ErgoBox>,
     resolved_data_inputs: Vec<ErgoBox>,
     skip_scripts: bool,
     cx: &mut TxValidationCtx<'_>,
 ) -> Result<CheckedTransaction, ValidationError> {
+    validate_transaction_in_block(
+        tx,
+        original_bytes,
+        Some(group_elements),
+        resolved_inputs,
+        resolved_data_inputs,
+        skip_scripts,
+        &SharedBoxValues::default(),
+        cx,
+    )
+}
+
+/// [`validate_transaction_parsed`] for one transaction of a block. `shared`
+/// holds the box values it shares with the block's other transactions.
+///
+/// `group_elements`, when given, replace a second parse of `original_bytes`
+/// that collects them, on the terms of
+/// [`validate_transaction_parsed_with_group_elements`]. The block validator
+/// passes the points it collected, index-aligned, in the block's one parse.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_transaction_in_block(
+    tx: Transaction,
+    original_bytes: &[u8],
+    group_elements: Option<&[[u8; 33]]>,
+    resolved_inputs: Vec<ErgoBox>,
+    resolved_data_inputs: Vec<ErgoBox>,
+    skip_scripts: bool,
+    shared: &SharedBoxValues,
+    cx: &mut TxValidationCtx<'_>,
+) -> Result<CheckedTransaction, ValidationError> {
+    // Callers without pre-collected group elements (single-tx validation, the
+    // sequential block path, tests): re-collect the points from `original_bytes`
+    // here. The production block validator skips this re-parse — it already
+    // collected the points at the one authoritative deserialize.
+    //
+    // This re-parse is NOT the acceptance decision for `tx`: the caller's parse
+    // that produced `tx` already ran the box-script gates under its own
+    // `VersionContext` scope (the block reader's wire-derived one, or the
+    // mempool's tip-activated one). It therefore runs under the reader's default
+    // context — re-gating here at the block's activated version would reject a
+    // pre-6.0 block's transaction the reference parses under its default
+    // context (see `check_tree_version_supported`). Only a transaction of a 6.0
+    // block that does not read there is read under that block's own version:
+    // some stored constants exist from script version 3 only.
+    let collected;
+    let group_elements = match group_elements {
+        Some(points) => points,
+        None => {
+            let collect = |mut r: VlqReader<'_>| {
+                read_transaction(&mut r)
+                    .map(|_| r.take_group_elements())
+                    .map_err(|e| ValidationError::Deserialization(e.to_string()))
+            };
+            let block_version = cx.ctx.pre_header_version;
+            collected = collect(VlqReader::new(original_bytes)).or_else(|error| {
+                if (block_version as i8) < INTERPRETER_60_BLOCK_VERSION as i8 {
+                    return Err(error);
+                }
+                collect(
+                    VlqReader::new(original_bytes).with_activated_script_version(block_version - 1),
+                )
+            })?;
+            &collected
+        }
+    };
+
     // Verify resolved inputs match transaction
     verify_resolved_inputs_match(&tx, &resolved_inputs)?;
     verify_resolved_data_inputs_match(&tx, &resolved_data_inputs)?;
@@ -330,6 +389,11 @@ pub fn validate_transaction_parsed_with_group_elements(
     heights::validate_output_heights(&tx, cx.ctx)?;
     if cx.params.is_rule_active(124) {
         heights::validate_monotonic_heights(&tx, &resolved_inputs, cx.ctx.block_version())?;
+    }
+    // Rule 126, the last of the per-output rules. Like every transaction rule
+    // of the reference, it is not applied below the checkpoint.
+    if !skip_scripts {
+        stored_outputs::validate_stored_outputs(&tx, cx.ctx.height, cx.params)?;
     }
 
     // Monetary
@@ -364,7 +428,14 @@ pub fn validate_transaction_parsed_with_group_elements(
             }
         })?;
 
-        script::validate_scripts(&tx, &resolved_inputs, &resolved_data_inputs, &message, cx)?;
+        script::validate_scripts(
+            &tx,
+            &resolved_inputs,
+            &resolved_data_inputs,
+            &message,
+            shared,
+            cx,
+        )?;
     }
 
     // EIP-27 re-emission burning (Scala `verifyReemissionSpending`, run inside
@@ -465,6 +536,9 @@ fn verify_resolved_inputs_match(
     Ok(())
 }
 
+/// The reference refuses a data box with another id when it builds the script
+/// context (`ErgoLikeContext` requires that the data boxes correspond to the
+/// data inputs).
 fn verify_resolved_data_inputs_match(
     tx: &Transaction,
     resolved: &[ErgoBox],

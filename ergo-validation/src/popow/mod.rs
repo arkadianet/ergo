@@ -31,4 +31,4 @@ pub use algos::{
 };
 pub use merkle::verify_batch_merkle_proof;
 pub use proof::NipopowProofExt;
-pub use verifier::{NipopowVerificationResult, NipopowVerifier};
+pub use verifier::{proof_rank, NipopowVerificationResult, NipopowVerifier};
