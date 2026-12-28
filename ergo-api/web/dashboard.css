@@ -530,6 +530,7 @@
 .peer-stack { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
 /* Names wrap; a peer can send 255 characters, and the row's details show all. */
 .peer-stack > span { overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+@container (max-width: 900px) { .peer-stack > span { -webkit-line-clamp: 6; } }
 .peer-stack > span + span { font-size: var(--fs-sm); }
 .peer-detail { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .peer-detail section { min-width: 0; }
