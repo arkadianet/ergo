@@ -25,16 +25,20 @@ on the archive name and hash; it also gives the byte size and executable hashes.
 Checksums detect corruption; they do not independently authenticate a release.
 
 Releases after 0.17.0 also carry build provenance: a signed statement that this
-repository's release workflow built the file from a given commit. Check it with
-the [GitHub CLI](https://cli.github.com/):
+repository's release workflow built the file from a given tag and commit. Check it
+with the [GitHub CLI](https://cli.github.com/), version 2.68 or newer, signed in
+with any GitHub account (`gh auth login`). The `gh` that Ubuntu 24.04 installs is
+too old. Put the release you expect after `refs/tags/`:
 
 ```sh
 gh attestation verify ergo-x86_64-unknown-linux-gnu.tar.gz --repo arkadianet/ergo \
-  --signer-workflow arkadianet/ergo/.github/workflows/release.yml
+  --signer-workflow arkadianet/ergo/.github/workflows/release.yml \
+  --source-ref refs/tags/vVERSION
 ```
 
-Provenance shows where a file came from. It does not show that the code is free
-of defects.
+Without `--signer-workflow` a file from any workflow of the repository passes, and
+without `--source-ref` a file from another release does. Provenance shows where a
+file came from. It does not show that the code is free of defects.
 
 ## Status
 

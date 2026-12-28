@@ -1,7 +1,8 @@
 name: Release binaries
 
 # Triggered by pushing a tag of the form `v*` (e.g. `v0.3.0`), or manually via
-# workflow_dispatch with a `tag` input. Builds ergo-node + ergo-wallet + ergo-walletd for
+# workflow_dispatch with a `tag` input, started from that same tag: provenance
+# names the ref and commit that a run started from. Builds ergo-node + ergo-wallet + ergo-walletd for
 # Linux (glibc + static musl), macOS, and Windows on x86_64, plus native
 # Linux glibc and macOS ARM64. For each platform
 # it packages one combined `.tar.gz` / `.zip` archive (all programs + README +
@@ -20,7 +21,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Tag to build + publish (e.g. v0.3.0)'
+        description: 'Tag to build + publish (e.g. v0.3.0); also choose it under "Use workflow from"'
         required: true
         type: string
 

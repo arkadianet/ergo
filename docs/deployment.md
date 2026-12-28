@@ -122,11 +122,13 @@ update the checkout, then run the first command again. The data volume stays.
 Take your changes to `deploy/ergo-node.container.toml` along to the new archive.
 
 A release can also have a published image, `ghcr.io/arkadianet/ergo-node:VERSION`,
-for amd64 and arm64. 0.17.0 and earlier have none. Name it with its digest:
+for amd64 and arm64. 0.17.0 and earlier have none. Name it with its digest, and
+check it as described in the [binary quickstart](release-quickstart.md):
 
 ```sh
 docker buildx imagetools inspect ghcr.io/arkadianet/ergo-node:VERSION   # shows the digest
-gh attestation verify oci://ghcr.io/arkadianet/ergo-node@sha256:DIGEST --repo arkadianet/ergo
+gh attestation verify oci://ghcr.io/arkadianet/ergo-node@sha256:DIGEST --repo arkadianet/ergo \
+  --signer-workflow arkadianet/ergo/.github/workflows/release.yml --source-ref refs/tags/vVERSION
 export ERGO_NODE_IMAGE=ghcr.io/arkadianet/ergo-node:VERSION@sha256:DIGEST
 docker compose -f deploy/compose.yml up -d --no-build
 ```

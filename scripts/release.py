@@ -63,6 +63,14 @@ def resolve(tag, root=ROOT):
     return {"tag": tag, "sha": sha, "version": version}
 
 
+def require_run_from_tag(tag, sha, environment, root=ROOT):
+    """Provenance names the ref and commit a run started from: they must be the released ones."""
+    ref, commit = environment["GITHUB_REF"], environment["GITHUB_SHA"]
+    if ref != f"refs/tags/{tag}" or git("rev-parse", "--verify", f"{commit}^{{commit}}", root=root) != sha:
+        raise ValueError(f"this run started from {ref} at {commit}, so its provenance would not name {tag}; "
+                         f"start it from the tag: gh workflow run release.yml --ref {tag} -f tag={tag}")
+
+
 def remote_tag_commit(output, tag):
     refs = dict(line.split()[::-1] for line in output.splitlines() if line.strip())
     commit = refs.get(f"refs/tags/{tag}^{{}}", refs.get(f"refs/tags/{tag}"))
@@ -771,6 +779,7 @@ def main():
     if args.command == "resolve":
         result = resolve(args.tag)
         if args.github_output:
+            require_run_from_tag(args.tag, result["sha"], os.environ)
             with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
                 for key, value in result.items():
                     print(f"{key}={value}", file=output)

@@ -31,7 +31,7 @@ Upgrade notes:
 
 ### Added
 
-- **Signed build provenance for every release file.** `gh attestation verify FILE --repo arkadianet/ergo` shows that this repository's release workflow built the file, and from which commit. Nothing is published when signing fails.
+- **Signed build provenance for every release file.** `gh attestation verify` checks that this repository's release workflow built the file from a given tag. The [binary quickstart](docs/release-quickstart.md) has the command. Nothing is published when signing fails.
 - **Debian packages for amd64 and arm64**, for Debian 12, Ubuntu 22.04 and later. They install the three programs of the Linux archive with both systemd units, start nothing by themselves, keep an existing configuration, and never delete data.
 - **A container setup in the Linux release archives.** `docker compose -f deploy/compose.yml up -d --build` packages the archive's own programs. In 0.17.0 the Compose file worked only from a source checkout. Both images now contain `ergo-walletd`, and their base images are pinned by digest.
 - **Prometheus alert rules and a Grafana dashboard** in `deploy/`, and a [description of every metric](docs/metrics.md).

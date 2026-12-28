@@ -69,7 +69,9 @@ The publishing job attests every asset with GitHub's build provenance before it
 creates the release, so nothing is published when signing fails. This needs no
 secret and no setting. Only the publishing job and the last image job can request
 the signing identity, and neither runs a build script or a third-party action.
-Release builds use no shared cache. Users check a file as shown in the [binary quickstart](release-quickstart.md).
+Release builds use no shared cache. Provenance names the ref and commit that the
+run started from, so a run that did not start from the release tag is refused.
+Users check a file as shown in the [binary quickstart](release-quickstart.md).
 
 ## Container image
 
@@ -89,7 +91,8 @@ this repository. The last job warns when the image cannot be read without an
 account. Users verify an image with:
 
 ```sh
-gh attestation verify oci://IMAGE@sha256:DIGEST --repo arkadianet/ergo
+gh attestation verify oci://IMAGE@sha256:DIGEST --repo arkadianet/ergo \
+  --signer-workflow arkadianet/ergo/.github/workflows/release.yml --source-ref refs/tags/vVERSION
 ```
 
 ## Repository settings
@@ -111,7 +114,8 @@ To move a pin, change it, run the script, and commit the change alone.
 ## Cutting a release
 
 To cut a release, update the workspace version and changelog, merge the change,
-and push its matching tag. A manual run accepts the same tag; it does not bypass
+and push its matching tag. A manual run has to start from that same tag, for example
+`gh workflow run release.yml --ref v1.2.3 -f tag=v1.2.3`; it does not bypass
 validation. Tool versions are in `rust-toolchain.toml` (stable compiler) and
 `.github/ci-tools.toml` (auditors, nextest and the tested fuzz nightly).
 Dependabot proposes Cargo and immutable GitHub Action pin updates. Review tool
