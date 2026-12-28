@@ -7,16 +7,23 @@
 //!   (`V6_EMBEDDABLE_TREE_VERSION`, `embeddable_gate_version`,
 //!   `prim_from_code`).
 //! * `write.rs` — [`write_type`] and its per-constructor helpers.
+//! * `shared.rs` — [`TypeRef`] and [`TypeList`], the shared parts of
+//!   compound types.
 //! * `read.rs` — [`read_type`] / [`decode_type`] and the depth-tracked
 //!   recursive decoders.
 
 use ergo_primitives::reader::{ReadError, VlqReader};
 
 mod read;
+mod shared;
 mod write;
+
+pub(crate) use shared::{rewrite_type, TypeExtent, TypeRewrite};
+pub use shared::{TypeList, TypeRef, MAX_CONSTRUCTED_TYPE_DEPTH, MAX_TYPE_SIZE};
 
 pub use read::{decode_type, read_type};
 pub use write::write_type;
+pub(crate) use write::write_type_versioned;
 
 // Type code constants matching sigmastate-interpreter's TypeSerializer.
 //
@@ -78,7 +85,9 @@ const MAX_TYPE_WRITE_DEPTH: usize = 16_384;
 /// exist so the primitive-code range (`MaxPrimTypeCode = 11`) yields clean
 /// constructor multipliers. The reader rejects codes 10/11 and the writer
 /// refuses to emit the reserved variants below.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Compound types share their parts, so a clone costs a reference count.
+#[derive(Clone, PartialEq, Eq)]
 pub enum SigmaType {
     /// Embeddable code 1 — boolean.
     SBoolean,
@@ -127,11 +136,11 @@ pub enum SigmaType {
     /// Global / `CONTEXT.Global` object type, type code `106`.
     SGlobal,
     /// Homogeneous collection.
-    SColl(Box<SigmaType>),
+    SColl(TypeRef),
     /// Optional value (the type-level `Option`).
-    SOption(Box<SigmaType>),
+    SOption(TypeRef),
     /// Heterogeneous tuple of two or more elements.
-    STuple(Vec<SigmaType>),
+    STuple(TypeList),
     /// Scala `NoType`: the type of an `Apply` whose callee is neither a
     /// function nor a collection. It has no type code, so it is only ever
     /// inferred, never read or written. Every cast-checking parent and rule
@@ -140,14 +149,14 @@ pub enum SigmaType {
     /// Function type: a list of domain types and a single range type.
     SFunc {
         /// Domain (parameter) types in declaration order.
-        t_dom: Vec<SigmaType>,
+        t_dom: TypeList,
         /// Range (return) type.
-        t_range: Box<SigmaType>,
+        t_range: TypeRef,
         /// Type-variable parameters of a generic function type. Scala
         /// `TypeSerializer` writes `nTpeParams(u8)` + that many
         /// `STypeVar` idents after the range type — always present on
         /// the wire (usually 0).
-        tpe_params: Vec<SigmaType>,
+        tpe_params: TypeList,
     },
 }
 
@@ -198,13 +207,18 @@ const V6_EMBEDDABLE_TREE_VERSION: u8 = 3;
 /// The version used to select embeddable type-table membership.
 ///
 /// Scala's `TypeSerializer.embeddableIdToType` selects V5/V6 by ErgoTree version;
-/// its validation-rule identity uses activation separately. Headerless contexts
-/// default to the V6 table. The existing low-level override supports explicitly
-/// scoped typed-expression callers; it is not a whole-tree acceptance guarantee.
+/// its validation-rule identity uses activation separately. Outside a tree the
+/// reference's context gives both the same version (a transaction is read under
+/// `withVersions(v, v)`), so a reader that carries only the activated version
+/// is judged by that one; one that carries neither gets the V6 table. The
+/// low-level override supports explicitly scoped typed-expression callers; it is
+/// not a whole-tree acceptance guarantee.
 /// The public activated ErgoTree helper clears it while parsing the header.
 fn embeddable_gate_version(r: &VlqReader) -> u8 {
     r.embeddable_activated_version()
-        .unwrap_or_else(|| r.ergo_tree_version().unwrap_or(V6_EMBEDDABLE_TREE_VERSION))
+        .or(r.ergo_tree_version())
+        .or(r.activated_script_version())
+        .unwrap_or(V6_EMBEDDABLE_TREE_VERSION)
 }
 
 fn prim_from_code(code: u8, gate_version: u8) -> Result<SigmaType, ReadError> {

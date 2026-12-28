@@ -54,6 +54,15 @@ pub struct Header {
     pub solution: AutolykosSolution,
 }
 
+impl Header {
+    /// Whether `transactions_root` covers the witness ids after the
+    /// transaction ids. Only version 1 leaves them out.
+    /// <https://github.com/ergoplatform/ergo/blob/v6.0.8/ergo-core/src/main/scala/org/ergoplatform/modifiers/history/BlockTransactions.scala#L57-L61>
+    pub fn commits_to_witnesses(&self) -> bool {
+        self.version != 1
+    }
+}
+
 /// Compare a header version against a threshold using **signed** byte
 /// semantics, matching Scala (`Header.Version = Byte`, so
 /// `HeaderSerializer` gates `unparsed_bytes` on `version > InitialVersion`

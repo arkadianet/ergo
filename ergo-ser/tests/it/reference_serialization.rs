@@ -193,7 +193,7 @@ fn reference_receiver_types() {
                         let (t, x) =
                             sigma_value::read_constant(&mut r).map_err(|e| e.to_string())?;
                         if let sigma_value::SigmaValue::Header(_, id, _) = &x {
-                            identity = Some(hex::encode(id));
+                            identity = Some(hex::encode(**id));
                         }
                         sigma_value::write_constant_versioned(&mut w, &t, &x, v.version)
                             .map_err(|e| e.to_string())?;

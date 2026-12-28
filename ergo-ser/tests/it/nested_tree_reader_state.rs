@@ -123,6 +123,6 @@ fn register_tuple_placeholder_keeps_the_type_where_it_is_read() {
     let candidate = ergo_box::read_ergo_box_candidate(&mut r).unwrap();
     assert_eq!(
         candidate.additional_registers().registers[0].tpe,
-        SigmaType::STuple(vec![SigmaType::SBox, SigmaType::SInt, SigmaType::SBox])
+        SigmaType::tuple(vec![SigmaType::SBox, SigmaType::SInt, SigmaType::SBox])
     );
 }

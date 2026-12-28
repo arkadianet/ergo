@@ -10,7 +10,9 @@ use crate::error::WriteError;
 use crate::register::read_registers;
 use crate::token::{Token, TokenId};
 
-use super::candidate::{read_ergo_box_candidate_parts, write_ergo_box_candidate};
+use super::candidate::{
+    read_ergo_box_candidate_parts, read_ergo_box_candidate_parts_in, write_ergo_box_candidate,
+};
 use super::{ErgoBox, ErgoBoxCandidate};
 
 /// Serialize a full ErgoBox (standalone mode).
@@ -44,6 +46,41 @@ pub fn read_ergo_box(r: &mut VlqReader) -> Result<ErgoBox, ReadError> {
         return crate::transaction::with_fresh_binding_store(r, read_ergo_box_parts);
     }
     read_ergo_box_parts(r)
+}
+
+/// Read a box of the UTXO set from its stored bytes, as sigma-state's
+/// `ErgoBoxSerializer.parseBytes` does in the default `VersionContext`
+/// (activated script version 1, ErgoTree version 1).
+///
+/// The context does not follow the block version. A box that does not read is a
+/// missing box. Views and indexes of data the node already holds read with
+/// [`read_ergo_box`].
+///
+/// Bytes after the box are ignored, as in the reference.
+/// <https://github.com/ergoplatform/ergo/blob/v6.0.8/src/main/scala/org/ergoplatform/nodeView/state/UtxoStateReader.scala#L122-L132>
+pub fn read_stored_ergo_box(bytes: &[u8]) -> Result<ErgoBox, ReadError> {
+    read_stored_ergo_box_with_points(bytes).map(|(read, _)| read)
+}
+
+/// [`read_stored_ergo_box`], with the group elements of the box in the order
+/// they were read.
+///
+/// The reference refuses a point that is not on the curve while it reads. This
+/// crate only collects them: `ergo_validation::read_state_box` reads and checks,
+/// and is what the state uses.
+pub fn read_stored_ergo_box_with_points(
+    bytes: &[u8],
+) -> Result<(ErgoBox, Vec<[u8; 33]>), ReadError> {
+    let mut r = VlqReader::new(bytes)
+        .with_activated_script_version(crate::ergo_tree::DEFAULT_ACTIVATED_SCRIPT_VERSION);
+    let read = crate::transaction::with_fresh_binding_store(&mut r, |r| {
+        let candidate = read_ergo_box_candidate_parts_in(
+            r,
+            Some(crate::ergo_tree::DEFAULT_ACTIVATED_SCRIPT_VERSION),
+        )?;
+        finish_ergo_box(r, 0, candidate)
+    })?;
+    Ok((read, r.take_group_elements()))
 }
 
 /// Read the bytes of a box already accepted inside an enclosing parse, such
@@ -114,6 +151,15 @@ pub(crate) fn accepted_box_from_parts(parts: ReadBoxParts<'_>) -> ErgoBox {
 fn read_ergo_box_parts(r: &mut VlqReader) -> Result<ErgoBox, ReadError> {
     let start = r.position();
     let candidate = read_ergo_box_candidate_parts(r)?;
+    finish_ergo_box(r, start, candidate)
+}
+
+/// The transaction id and index after a candidate that started at `start`.
+fn finish_ergo_box(
+    r: &mut VlqReader,
+    start: usize,
+    candidate: ErgoBoxCandidate,
+) -> Result<ErgoBox, ReadError> {
     let transaction_id = ModifierId::from_bytes(r.get_array::<32>()?);
     let index = r.get_u16()?;
     let mut parsed = ErgoBox {
@@ -237,6 +283,7 @@ pub fn parse_ergo_box_bytes(
             register_serialization_error: None,
             box_serialization_version: crate::ergo_tree::DEFAULT_ACTIVATED_SCRIPT_VERSION,
             received_box_identity: None,
+            registers_unread: false,
         },
         transaction_id,
         index,
@@ -272,7 +319,9 @@ mod tests {
             // round-trip as a parsed body.
             body: Expr::Const {
                 tpe: SigmaType::SSigmaProp,
-                val: SigmaValue::SigmaProp(crate::sigma_value::SigmaBoolean::TrivialProp(true)),
+                val: SigmaValue::SigmaProp(
+                    crate::sigma_value::SigmaBoolean::TrivialProp(true).into(),
+                ),
             },
         }
     }
@@ -981,5 +1030,24 @@ mod tests {
             writer.as_slice().is_empty(),
             "failed scratch writer is cleared"
         );
+    }
+
+    // ----- stored boxes -----
+
+    #[test]
+    fn a_stored_box_reads_as_on_a_reader_without_a_context() {
+        let doc: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../test-vectors/mainnet/boxes_recent.json"
+        ))
+        .unwrap();
+        for vector in doc.as_array().unwrap() {
+            let bytes = hex::decode(vector["bytes"].as_str().unwrap()).unwrap();
+            let stored = read_stored_ergo_box(&bytes).unwrap();
+            assert_eq!(stored, read_ergo_box(&mut VlqReader::new(&bytes)).unwrap());
+            assert_eq!(
+                hex::encode(stored.box_id().unwrap().as_bytes()),
+                vector["boxId"].as_str().unwrap()
+            );
+        }
     }
 }

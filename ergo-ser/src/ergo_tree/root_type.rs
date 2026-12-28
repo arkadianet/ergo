@@ -130,9 +130,9 @@ pub(crate) fn boxes_bind_nothing(val: &crate::sigma_value::SigmaValue) -> bool {
         SigmaValue::OpaqueBoxBytes(bytes) | SigmaValue::CanonicalBoxBytes { bytes, .. } => {
             box_binds_nothing(bytes)
         }
-        SigmaValue::Coll(CollValue::Values(items))
-        | SigmaValue::Tuple(items)
-        | SigmaValue::ConcreteCollection { items, .. } => items.iter().all(boxes_bind_nothing),
+        SigmaValue::Coll(CollValue::Values(_))
+        | SigmaValue::Tuple(_)
+        | SigmaValue::ConcreteCollection { .. } => val.children().iter().all(boxes_bind_nothing),
         SigmaValue::Opt(Some(inner)) => boxes_bind_nothing(inner),
         SigmaValue::Unevaluated(expr) => expr_binds_nothing(expr),
         SigmaValue::Unit
@@ -195,8 +195,8 @@ pub(crate) fn value_contains_box(val: &crate::sigma_value::SigmaValue) -> bool {
     match val {
         SigmaValue::OpaqueBoxBytes(_) | SigmaValue::CanonicalBoxBytes { .. } => true,
         // `BoolBits` / `Bytes` collections never hold boxes; only `Values` can.
-        SigmaValue::Coll(CollValue::Values(items)) | SigmaValue::Tuple(items) => {
-            items.iter().any(value_contains_box)
+        SigmaValue::Coll(CollValue::Values(_)) | SigmaValue::Tuple(_) => {
+            val.children().iter().any(value_contains_box)
         }
         SigmaValue::Opt(Some(inner)) => value_contains_box(inner),
         _ => false,
@@ -320,10 +320,10 @@ pub(crate) fn infer_node_type(
             }
             // `getVar[T]` / `box.RX[T]` statically return `Option[T]` — never
             // SigmaProp, even for T = SigmaProp (oracle-verified).
-            Payload::GetVar { tpe, .. } => Some(SigmaType::SOption(Box::new(tpe.clone()))),
+            Payload::GetVar { tpe, .. } => Some(SigmaType::option(tpe.clone())),
             Payload::ExtractRegisterAs { input, tpe, .. } => {
                 child_type(input, store, constants);
-                Some(SigmaType::SOption(Box::new(tpe.clone())))
+                Some(SigmaType::option(tpe.clone()))
             }
             // Collection / tuple literals — `Coll[..]` / a tuple — are never
             // SigmaProp even when every element is SigmaProp (oracle-verified:
@@ -332,9 +332,9 @@ pub(crate) fn infer_node_type(
                 for i in items {
                     child_type(i, store, constants);
                 }
-                Some(SigmaType::SColl(Box::new(elem_type.clone())))
+                Some(SigmaType::coll(elem_type.clone()))
             }
-            Payload::BoolCollection { .. } => Some(SigmaType::SColl(Box::new(SigmaType::SBoolean))),
+            Payload::BoolCollection { .. } => Some(SigmaType::coll(SigmaType::SBoolean)),
             // Scala derives tuple component types even for root validation.
             // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/values.scala#L807-L812
             Payload::Tuple { items } => {
@@ -344,7 +344,7 @@ pub(crate) fn infer_node_type(
                     .collect();
                 let types: Option<Vec<_>> = child_types.into_iter().collect();
                 match types {
-                    Some(types) => Some(SigmaType::STuple(types)),
+                    Some(types) => Some(SigmaType::STuple(types.into())),
                     _ if precise_types => None,
                     _ => Some(SigmaType::SAny),
                 }
@@ -431,9 +431,9 @@ pub(crate) fn infer_node_type(
                 match (dom, body_t) {
                     (Some(t_dom), Some(t_range)) if precise_types || type_is_precise(&t_range) => {
                         Some(SigmaType::SFunc {
-                            t_dom,
-                            t_range: Box::new(t_range),
-                            tpe_params: vec![],
+                            t_dom: t_dom.into(),
+                            t_range: t_range.into(),
+                            tpe_params: Default::default(),
                         })
                     }
                     _ if precise_types => None,
@@ -464,7 +464,7 @@ pub(crate) fn infer_node_type(
                     child_type(d, store, constants);
                 }
                 match t {
-                    Some(SigmaType::SColl(elem)) => Some(*elem),
+                    Some(SigmaType::SColl(elem)) => Some(elem.into_type()),
                     // STuple extends SCollection[SAny], even for homogeneous tuples.
                     // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/core/shared/src/main/scala/sigma/ast/SType.scala#L838-L846
                     Some(SigmaType::STuple(_)) => Some(SigmaType::SAny),
@@ -474,14 +474,14 @@ pub(crate) fn infer_node_type(
             // OptionGet `opt.get` / OptionGetOrElse `opt.getOrElse(d)`: the option's
             // element type (the option is child 0 in both).
             Payload::One(opt) if node.opcode == 0xE4 => match child_type(opt, store, constants) {
-                Some(SigmaType::SOption(elem)) => Some(*elem),
+                Some(SigmaType::SOption(elem)) => Some(elem.into_type()),
                 _ => None,
             },
             Payload::Two(opt, default) if node.opcode == 0xE5 => {
                 let t = child_type(opt, store, constants);
                 child_type(default, store, constants);
                 match t {
-                    Some(SigmaType::SOption(elem)) => Some(*elem),
+                    Some(SigmaType::SOption(elem)) => Some(elem.into_type()),
                     _ => None,
                 }
             }
@@ -529,11 +529,15 @@ pub(crate) fn infer_node_type(
                 // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/values.scala#L1242-L1251
                 let exact = precise_types || apply_callee_is_exact(func);
                 match t {
-                    Some(SigmaType::SFunc { t_range, .. }) if precise_types => Some(*t_range),
-                    Some(SigmaType::SColl(elem)) if exact => Some(*elem),
+                    Some(SigmaType::SFunc { t_range, .. }) if precise_types => {
+                        Some(t_range.into_type())
+                    }
+                    Some(SigmaType::SColl(elem)) if exact => Some(elem.into_type()),
                     Some(t)
+                        // The precise typer's `Any` and type variables are the
+                        // reference's own, and neither is a function.
                         if exact
-                            && type_is_precise(&t)
+                            && (precise_types || type_is_precise(&t))
                             && !matches!(t, SigmaType::SFunc { .. }) =>
                     {
                         Some(SigmaType::NoType)
@@ -687,30 +691,14 @@ fn apply_callee_is_exact(func: &crate::opcode::Expr) -> bool {
 /// reject-valid). A REAL wire `SAny` degraded by this check only widens
 /// leniency — the safe direction.
 pub(crate) fn type_is_precise(t: &crate::sigma_type::SigmaType) -> bool {
-    use crate::sigma_type::SigmaType;
-    match t {
-        SigmaType::SAny => false,
-        // An unresolved type variable is not a concrete type. `unify_type_lists`
-        // succeeds without binding `T` for methods whose range is
-        // `SOption(STypeVar("T"))` with an empty explicit type-argument list
-        // ((99, 9)-(99, 18), (101, 11)), so the specialized range can still carry
-        // it. Treating that as precise would let it satisfy the exact-type check
-        // in `substitute_deserialize`, whose declared type is read by `read_type`
-        // and may itself be an `STypeVar`.
-        SigmaType::STypeVar(_) => false,
-        SigmaType::SColl(e) | SigmaType::SOption(e) => type_is_precise(e),
-        SigmaType::STuple(items) => items.iter().all(type_is_precise),
-        SigmaType::SFunc {
-            t_dom,
-            t_range,
-            tpe_params,
-        } => {
-            t_dom.iter().all(type_is_precise)
-                && type_is_precise(t_range)
-                && tpe_params.iter().all(type_is_precise)
-        }
-        _ => true,
-    }
+    // An unresolved type variable is not a concrete type. `unify_type_lists`
+    // succeeds without binding `T` for methods whose range is
+    // `SOption(STypeVar("T"))` with an empty explicit type-argument list
+    // ((99, 9)-(99, 18), (101, 11)), so the specialized range can still carry
+    // it. Treating that as precise would let it satisfy the exact-type check
+    // in `substitute_deserialize`, whose declared type is read by `read_type`
+    // and may itself be an `STypeVar`.
+    !t.has_any() && !t.has_type_var()
 }
 
 /// The result static type of a `MethodCall` / `PropertyCall`, for the rule-1001
@@ -791,7 +779,7 @@ fn method_call_result_type(
             let zero = arg_ty(0);
             let (op_a0, op_a1) = args.get(1).map_or((None, None), func_value_arg_types);
             let op_range = match arg_ty(1) {
-                Some(SigmaType::SFunc { t_range, .. }) => Some(*t_range),
+                Some(SigmaType::SFunc { t_range, .. }) => Some(t_range.into_type()),
                 _ => None,
             };
             gated(
@@ -912,11 +900,18 @@ fn op_root_non_sigma_type(opcode: u8) -> Option<crate::sigma_type::SigmaType> {
         0x7C | 0xC1 => Some(SLong),
         0x7B | 0xE7..=0xE9 => Some(SBigInt),
         0x9F | 0xA0 | 0xEE => Some(SGroupElement),
-        0x74 | 0x7A | 0x9B | 0xC2..=0xC5 | 0xCB | 0xCC | 0xD0 => Some(SColl(Box::new(SByte))),
-        0xC7 => Some(STuple(vec![SInt, SColl(Box::new(SByte))])),
+        0x74 | 0x7A | 0x9B | 0xC2..=0xC5 | 0xCB | 0xCC | 0xD0 => {
+            Some(crate::sigma_type::SigmaType::coll(SByte))
+        }
+        0xC7 => Some(crate::sigma_type::SigmaType::tuple(vec![
+            SInt,
+            crate::sigma_type::SigmaType::coll(SByte),
+        ])),
         // CreateAvlTree has a fixed SAvlTree result, regardless of its operands.
         0xB6 => Some(SAvlTree),
-        0xB7 => Some(SOption(Box::new(SColl(Box::new(SByte))))),
+        0xB7 => Some(crate::sigma_type::SigmaType::option(
+            crate::sigma_type::SigmaType::coll(SByte),
+        )),
         _ => None,
     };
     if fixed.is_some() {
@@ -969,16 +964,16 @@ fn op_root_non_sigma_type(opcode: u8) -> Option<crate::sigma_type::SigmaType> {
 fn zero_arg_root_type(opcode: u8) -> crate::sigma_type::SigmaType {
     use crate::sigma_type::SigmaType::*;
     match opcode {
-        0x7F | 0x80 => SBoolean,              // True / False
-        0x82 => SGroupElement,                // GroupGenerator
-        0xA3 => SInt,                         // Height
-        0xA4 | 0xA5 => SColl(Box::new(SBox)), // Inputs / Outputs
-        0xA6 => SAvlTree,                     // LastBlockUtxoRootHash
-        0xA7 => SBox,                         // Self
-        0xAC => SColl(Box::new(SByte)),       // MinerPubkey
-        0xDD => SGlobal,                      // Global
-        0xFE => SContext,                     // Context
-        _ => SAny,                            // deprecated/unknown leaf — still non-SigmaProp
+        0x7F | 0x80 => SBoolean,                                 // True / False
+        0x82 => SGroupElement,                                   // GroupGenerator
+        0xA3 => SInt,                                            // Height
+        0xA4 | 0xA5 => crate::sigma_type::SigmaType::coll(SBox), // Inputs / Outputs
+        0xA6 => SAvlTree,                                        // LastBlockUtxoRootHash
+        0xA7 => SBox,                                            // Self
+        0xAC => crate::sigma_type::SigmaType::coll(SByte),       // MinerPubkey
+        0xDD => SGlobal,                                         // Global
+        0xFE => SContext,                                        // Context
+        _ => SAny, // deprecated/unknown leaf — still non-SigmaProp
     }
 }
 
@@ -1009,7 +1004,7 @@ mod tests {
     fn sigma_const() -> Expr {
         Expr::Const {
             tpe: SigmaType::SSigmaProp,
-            val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true)),
+            val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true).into()),
         }
     }
     fn box_const() -> Expr {
@@ -1243,9 +1238,9 @@ mod tests {
         assert_eq!(
             root(&lambda),
             Some(SigmaType::SFunc {
-                t_dom: vec![SigmaType::SLong],
-                t_range: Box::new(SigmaType::SLong),
-                tpe_params: vec![],
+                t_dom: vec![SigmaType::SLong].into(),
+                t_range: SigmaType::SLong.into(),
+                tpe_params: Default::default(),
             })
         );
         // Literal tuple component types are known, including within lambdas.
@@ -1261,9 +1256,9 @@ mod tests {
         assert_eq!(
             root(&tuple_body),
             Some(SigmaType::SFunc {
-                t_dom: vec![SigmaType::SLong],
-                t_range: Box::new(SigmaType::STuple(vec![SigmaType::SLong, SigmaType::SLong])),
-                tpe_params: vec![],
+                t_dom: vec![SigmaType::SLong].into(),
+                t_range: SigmaType::tuple(vec![SigmaType::SLong, SigmaType::SLong]).into(),
+                tpe_params: Default::default(),
             })
         );
         // An unbound component still makes the entire function imprecise.

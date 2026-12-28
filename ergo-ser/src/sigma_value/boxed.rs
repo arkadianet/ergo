@@ -5,7 +5,7 @@
 
 use ergo_primitives::reader::{ConstantStore, ReadError, VlqReader};
 
-use super::{read_constant, SigmaValue};
+use super::{collection_node_has_value, read_constant, SigmaValue};
 use crate::ergo_box::MAX_BOX_SIZE;
 use crate::ergo_tree::ErgoTree;
 use crate::error::WriteError;
@@ -90,7 +90,11 @@ fn parse_sizeless_inner_box_script_scoped(
     let saved_store = r.replace_constant_store(Some(ergo_primitives::reader::ConstantStore::Own(
         constants.len(),
     )));
+    // It clears the `wasDeserialize` flag for the body and puts it back after,
+    // so a deserialize node in this script is none of the enclosing tree's.
+    let saved_deserialize = r.replace_was_deserialize(false);
     let body = crate::opcode::parse_body_with_constants(r, version, &constants);
+    r.replace_was_deserialize(saved_deserialize);
     r.replace_constant_store(saved_store);
     let (body, root) = body?;
     // Sizeless inner tree => version 0 (the caller ran rule 1012 first), so methods
@@ -137,10 +141,13 @@ fn parse_sizeless_inner_box_script_scoped(
 /// Harden a sizeless inner box-script parse failure to [`ReadError::HardReject`]
 /// (a Scala `SerializerException`), so an enclosing SIZE-DELIMITED outer tree
 /// re-raises it rather than soft-fork-wrapping it into an `UnparsedErgoTree`.
-/// Already-hard errors (`DepthLimitExceeded`, nested `HardReject`) pass through.
+/// Errors that are no `ValidationException` pass through: the already hard ones,
+/// and a `ClassCastException`, whose class a script substitution looks at.
 fn harden_sizeless_inner_error(e: ReadError) -> ReadError {
     match e {
-        e @ (ReadError::DepthLimitExceeded { .. } | ReadError::HardReject(_)) => e,
+        e @ (ReadError::DepthLimitExceeded { .. }
+        | ReadError::HardReject(_)
+        | ReadError::ClassCast(_)) => e,
         other => ReadError::HardReject(format!("nested sizeless box script: {other}")),
     }
 }
@@ -166,18 +173,14 @@ fn skip_ergo_tree(r: &mut VlqReader) -> Result<(ErgoTree, CanonicalTreeBytes), R
             crate::ergo_tree::check_tree_version_value_supported(version, activated)?;
         }
         // Size-delimited: Scala deserializes the nested box's proposition INLINE via
-        // `ErgoTreeSerializer.deserializeErgoTree`, which is structure-delimited —
-        // the declared size does NOT bound the parse or advance the reader on
-        // success (it leaves the reader at the actual body end, where the box's
-        // next field is read). Rewind to before the header and delegate to
-        // `read_ergo_tree_tracking_wrap`, which (since #123) advances `r` by the
-        // true body length on success or to Scala's `numBytes` boundary on a wrap,
-        // forwards the inner tree's group elements onto `r` (the JVM curve-checks an
-        // off-curve point inside a nested box while deserializing it), and re-raises
-        // `DepthLimitExceeded` / `HardReject` so they escape the enclosing tree's
-        // soft-fork wrap. The box stays opaque for round-trip fidelity via the
-        // caller's preserved bytes; only the reader advance moves here. (The old
-        // `get_bytes(size)` skip desynced the box tail when size != body length.)
+        // `ErgoTreeSerializer.deserializeErgoTree`, which parses the body and
+        // refuses one that does not end at the declared size. Rewind to before
+        // the header and delegate to `read_ergo_tree_tracking_wrap`, which does
+        // the same, forwards the inner tree's group elements onto `r` (the JVM
+        // curve-checks an off-curve point inside a nested box while
+        // deserializing it), and re-raises `DepthLimitExceeded` / `HardReject`
+        // so they escape the enclosing tree's soft-fork wrap. The box stays
+        // opaque for round-trip fidelity via the caller's preserved bytes.
         r.set_position(tree_start);
         let (sub_tree, _) = crate::ergo_tree::read_ergo_tree_tracking_wrap(r)?;
         // A future-version inner tree is HARD-rejected from activated 2 on (Scala's
@@ -317,9 +320,11 @@ pub(super) fn read_opaque_box(r: &mut VlqReader, depth: usize) -> Result<SigmaVa
 fn read_opaque_box_inner(r: &mut VlqReader) -> Result<SigmaValue, ReadError> {
     let start = r.position();
     // The store current where the box starts: a later read of the box from
-    // its bytes alone reproduces the registers' types only under it.
+    // its bytes alone reproduces a placeholder's type only under it.
     let start_store = r.constant_store().cloned();
     let degraded_before = r.degraded_trees();
+    let store_reads_before = r.left_store_reads();
+    let binding_reads_before = r.outer_binding_reads();
 
     let previous_limit = r.position_limit();
     r.set_position_limit(Some(start + MAX_BOX_SIZE));
@@ -402,24 +407,26 @@ fn read_opaque_box_inner(r: &mut VlqReader) -> Result<SigmaValue, ReadError> {
     let canonical_bytes = encode(3);
     let legacy = encode(1);
     let legacy_bytes = (legacy != canonical_bytes).then_some(legacy);
+    // Keep the box as parsed where a later read of its bytes alone need not give
+    // the same.
+    let keep_parsed =
+        r.degraded_trees() != degraded_before || r.outer_binding_reads() != binding_reads_before;
     // An item kept as an expression in a register (directly or in a nested
-    // box value) makes printing the box throw, and a placeholder among them
-    // took its type from a store left by a script kept unparsed or named by
-    // the enclosing script; keep that store for a later read.
+    // box value) makes printing the box throw. Keep the store that typed its
+    // placeholders for a later read.
     let unevaluated = registers
         .registers
         .iter()
         .any(|reg| holds_unevaluated(&reg.value));
     let read_store = match start_store {
-        Some(store @ ConstantStore::Unrestored(_)) if unevaluated => Some(store),
+        Some(store @ ConstantStore::Unrestored(_))
+            if unevaluated || (!keep_parsed && r.left_store_reads() != store_reads_before) =>
+        {
+            Some(store)
+        }
         _ => None,
     };
-    // A tree kept unparsed during the read (the box's script, or one nested
-    // in it or in a register) was given up on whatever bytes followed it, and
-    // they can lie past the box: a body read up to its 4096-byte window fails
-    // there on the first read but runs out of bytes on a read of the box
-    // alone. Keep such a box as parsed.
-    let parsed = (r.degraded_trees() != degraded_before).then(|| {
+    let parsed = keep_parsed.then(|| {
         crate::ergo_box::accepted_box_from_parts(crate::ergo_box::ReadBoxParts {
             value,
             tree,
@@ -437,14 +444,17 @@ fn read_opaque_box_inner(r: &mut VlqReader) -> Result<SigmaValue, ReadError> {
     if canonical_bytes.as_ref().is_ok_and(|bytes| bytes == &raw)
         && legacy_bytes.is_none()
         && !unevaluated
+        && read_store.is_none()
         && parsed.is_none()
     {
         Ok(SigmaValue::OpaqueBoxBytes(raw))
     } else {
         Ok(SigmaValue::CanonicalBoxBytes {
             bytes: raw,
-            canonical_bytes,
-            legacy_bytes,
+            written: Box::new(super::WrittenBox {
+                canonical_bytes,
+                legacy_bytes,
+            }),
             read_store: super::BoxReadStore::new(unevaluated, read_store, parsed),
         })
     }
@@ -454,17 +464,18 @@ fn read_opaque_box_inner(r: &mut VlqReader) -> Result<SigmaValue, ReadError> {
 /// the register reader typed, such as a placeholder or a cast inside a tuple),
 /// directly or in the registers of a box value inside it. sigma-state's
 /// `Tuple.value` and `ConcreteCollection.value` throw `AssertionError` on such
-/// an item, and printing a box evaluates its registers.
+/// an item, and printing a box evaluates its registers. A collection node
+/// without a value for another reason ([`collection_node_has_value`]) throws
+/// there too.
 /// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/values.scala#L805-L825>
 pub(crate) fn holds_unevaluated(value: &SigmaValue) -> bool {
     match value {
         SigmaValue::Unevaluated(_) => true,
         SigmaValue::CanonicalBoxBytes { read_store, .. } => read_store.registers_hold_unevaluated(),
-        SigmaValue::Coll(crate::sigma_value::CollValue::Values(items))
-        | SigmaValue::Tuple(items)
-        | SigmaValue::ConcreteCollection { items, .. } => items.iter().any(holds_unevaluated),
-        SigmaValue::Opt(Some(inner)) => holds_unevaluated(inner),
-        _ => false,
+        SigmaValue::ConcreteCollection { elem_type, items } => {
+            !collection_node_has_value(elem_type, items) || items.iter().any(holds_unevaluated)
+        }
+        other => other.children().iter().any(holds_unevaluated),
     }
 }
 
@@ -787,26 +798,6 @@ mod tests {
         ));
     }
 
-    /// A nested `SBox`-constant SIZE-delimited inner tree is skipped by STRUCTURE,
-    /// not the declared size (matching Scala's inline `deserializeErgoTree`): a
-    /// tree declaring size 5 but a 2-byte body (`08d3` = sigmaProp(true)),
-    /// followed by trailing box bytes, must advance only past the 2-byte body so
-    /// the box's next field is read from the right offset. The old
-    /// `get_bytes(size)` skip would consume 5 bytes (two of the trailing field),
-    /// desyncing the box.
-    #[test]
-    fn skip_ergo_tree_size_delimited_advances_by_body_not_declared_size() {
-        // header 08 | size 05 | body 08d3 (2 bytes) | trailing aabbcc (3 bytes)
-        let bytes = hex::decode("080508d3aabbcc").unwrap();
-        let mut r = VlqReader::new(&bytes);
-        let _ = super::skip_ergo_tree(&mut r).expect("nested size-delimited tree must skip");
-        assert_eq!(
-            r.remaining(),
-            3,
-            "must advance by the 2-byte body, leaving the 3 trailing box bytes"
-        );
-    }
-
     // ----- nesting-depth budget (oracle parity) -----
 
     /// Build a chain of `levels` nested `SBox` constants: each level is a box
@@ -1052,12 +1043,6 @@ mod tests {
         ));
     }
 
-    // ----- a box kept as parsed -----
-
-    /// A sized v0 script whose one constant, a `Coll[Int]` of 4300 items, is
-    /// read up to the script's 4096-byte window and kept unparsed there.
-    const SCRIPT_READ_PAST_THE_BOX: &str = "18040110cc21";
-
     /// `value` 1, `script`, height 2, no tokens, `registers` (count first),
     /// a zero transaction id and index 0.
     fn box_with(script: &[u8], registers: &[u8]) -> Vec<u8> {
@@ -1069,17 +1054,6 @@ mod tests {
         bytes
     }
 
-    /// Read an `SBox` value from `box_bytes` followed by enough zeros for a
-    /// script in it to reach its window.
-    fn read_box_followed_by_zeros(box_bytes: &[u8]) -> SigmaValue {
-        let mut data = box_bytes.to_vec();
-        data.resize(box_bytes.len() + 4096, 0);
-        let mut r = VlqReader::new(&data);
-        let value = read_value(&mut r, &SigmaType::SBox).unwrap();
-        assert_eq!(r.position(), box_bytes.len());
-        value
-    }
-
     fn kept(value: &SigmaValue) -> &crate::ergo_box::ErgoBox {
         match value {
             SigmaValue::CanonicalBoxBytes { read_store, .. } => {
@@ -1087,43 +1061,6 @@ mod tests {
             }
             other => panic!("expected a box kept as parsed, got {other:?}"),
         }
-    }
-
-    /// The script reads past the box before it is kept unparsed, so the box's
-    /// own bytes no longer read: the box is kept as it was parsed.
-    #[test]
-    fn box_whose_script_is_kept_unparsed_past_its_end_is_kept_as_parsed() {
-        let script = hex::decode(SCRIPT_READ_PAST_THE_BOX).unwrap();
-        let box_bytes = box_with(&script, &[0]);
-        let value = read_box_followed_by_zeros(&box_bytes);
-        let parsed = kept(&value);
-        assert_eq!(parsed.candidate.ergo_tree_bytes(), &script[..]);
-        assert!(matches!(
-            parsed.candidate.ergo_tree().body,
-            crate::opcode::Expr::Unparsed(_)
-        ));
-        assert_eq!(parsed.candidate.value, 1);
-        assert_eq!(parsed.candidate.creation_height, 2);
-        assert_eq!(
-            parsed.box_id().unwrap(),
-            ergo_primitives::digest::blake2b256(&box_bytes)
-        );
-        let alone = crate::ergo_box::read_accepted_ergo_box(&mut VlqReader::new(&box_bytes));
-        assert!(alone.is_err(), "{alone:?}");
-    }
-
-    /// A box holding such a box in a register is kept as parsed too, with the
-    /// inner box in its register kept the same way.
-    #[test]
-    fn box_holding_such_a_box_in_a_register_is_kept_as_parsed() {
-        let inner = box_with(&hex::decode(SCRIPT_READ_PAST_THE_BOX).unwrap(), &[0]);
-        let mut registers = vec![1, 0x63];
-        registers.extend_from_slice(&inner);
-        let outer = box_with(&hex::decode("080208d3").unwrap(), &registers);
-        let value = read_box_followed_by_zeros(&outer);
-        let parsed = kept(&value);
-        let r4 = &parsed.candidate.additional_registers().registers[0];
-        assert_eq!(kept(&r4.value).candidate.ergo_tree_bytes(), &inner[1..7]);
     }
 
     /// A box whose trees were all parsed from their own bytes keeps nothing.

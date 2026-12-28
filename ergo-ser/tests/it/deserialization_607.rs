@@ -1,4 +1,5 @@
-//! Independent JVM 6.0.7 limits, exception classes and validation wrapping.
+//! Independent JVM limits, exception classes and validation wrapping, recorded
+//! on sigma-state 6.0.7 and again on 6.0.10 (ergo 6.0.9).
 use ergo_primitives::reader::{ReadError, VlqReader};
 use ergo_primitives::writer::VlqWriter;
 use ergo_ser::{ergo_tree, opcode, sigma_type, sigma_value};
@@ -117,11 +118,11 @@ fn zero_width_collection_writes_reject_even_when_empty() {
     use sigma_value::{CollValue, SigmaValue as V};
     for elem in [
         T::SUnit,
-        T::SColl(Box::new(T::SUnit)),
-        T::STuple(vec![T::SUnit, T::SUnit]),
-        T::STuple(vec![]),
+        T::coll(T::SUnit),
+        T::tuple(vec![T::SUnit, T::SUnit]),
+        T::tuple(vec![]),
     ] {
-        let t = T::SColl(Box::new(elem));
+        let t = T::coll(elem);
         let x = V::Coll(CollValue::Values(vec![]));
         assert!(sigma_value::write_constant(&mut VlqWriter::new(), &t, &x).is_err());
     }

@@ -75,6 +75,16 @@ pub fn read_accepted_ergo_box_candidate(r: &mut VlqReader) -> Result<ErgoBoxCand
 pub(super) fn read_ergo_box_candidate_parts(
     r: &mut VlqReader,
 ) -> Result<ErgoBoxCandidate, ReadError> {
+    read_ergo_box_candidate_parts_in(r, None)
+}
+
+/// As [`read_ergo_box_candidate_parts`], with `ambient_tree_version` the
+/// ErgoTree version of the context the box is read in, where it is known. It
+/// applies to the registers: a script reads under the version in its header.
+pub(super) fn read_ergo_box_candidate_parts_in(
+    r: &mut VlqReader,
+    ambient_tree_version: Option<u8>,
+) -> Result<ErgoBoxCandidate, ReadError> {
     // Top-level entry: the nesting budget must start unconsumed. See the same
     // backstop in `read_transaction` — a leaked base shows up as a node
     // rejecting valid input with a depth error nothing explains.
@@ -83,35 +93,40 @@ pub(super) fn read_ergo_box_candidate_parts(
         0,
         "nesting depth base leaked into a top-level box-candidate parse"
     );
-    // The box window; a tree sets its own window from its start and
-    // restores this one after it.
-    let box_limit = r.position_limit();
-    r.set_position_limit(Some(r.position() + super::MAX_BOX_SIZE));
-    let value = r.get_u64()?;
-    // The parse, the acceptance gates of an untrusted reader and the
-    // canonical bytes; see `script::read_box_script`.
-    let script = super::script::read_box_script(r)?;
-    let creation_height = r.get_u32_exact()?;
-    let token_count = r.get_u8()? as usize;
-    let mut tokens = Vec::with_capacity(token_count);
-    for _ in 0..token_count {
-        let token_id = TokenId::from_bytes(r.get_array::<32>()?);
-        let amount = r.get_u64()?;
-        tokens.push(Token { token_id, amount });
-    }
-    let register_start = r.position();
-    let additional_registers = read_registers(r)?;
-    let candidate = candidate_from_parts(
-        value,
-        script,
-        creation_height,
-        tokens,
-        additional_registers,
-        r.data_slice(register_start, r.position()),
-        r.activated_script_version().unwrap_or(3),
-    );
-    r.set_position_limit(box_limit);
-    Ok(candidate)
+    super::in_box_window(r, |r| {
+        let value = r.get_u64()?;
+        // The parse, the acceptance gates of an untrusted reader and the
+        // canonical bytes; see `script::read_box_script`.
+        let script = super::script::read_box_script(r)?;
+        let creation_height = r.get_u32_exact()?;
+        let token_count = r.get_u8()? as usize;
+        let mut tokens = Vec::with_capacity(token_count);
+        for _ in 0..token_count {
+            let token_id = TokenId::from_bytes(r.get_array::<32>()?);
+            let amount = r.get_u64()?;
+            tokens.push(Token { token_id, amount });
+        }
+        let register_start = r.position();
+        let additional_registers = match ambient_tree_version {
+            None => read_registers(r)?,
+            Some(version) => {
+                let saved = r.ergo_tree_version();
+                r.set_ergo_tree_version(Some(version));
+                let registers = read_registers(r);
+                r.set_ergo_tree_version(saved);
+                registers?
+            }
+        };
+        Ok(candidate_from_parts(
+            value,
+            script,
+            creation_height,
+            tokens,
+            additional_registers,
+            r.data_slice(register_start, r.position()),
+            r.activated_script_version().unwrap_or(3),
+        ))
+    })
 }
 
 /// A candidate from the fields a reader found, with `received_register_bytes`
@@ -174,6 +189,7 @@ pub(super) fn candidate_from_parts(
         register_serialization_error,
         box_serialization_version: version,
         received_box_identity: None,
+        registers_unread: false,
     }
 }
 
@@ -206,7 +222,9 @@ mod tests {
             // round-trip as a parsed body.
             body: Expr::Const {
                 tpe: SigmaType::SSigmaProp,
-                val: SigmaValue::SigmaProp(crate::sigma_value::SigmaBoolean::TrivialProp(true)),
+                val: SigmaValue::SigmaProp(
+                    crate::sigma_value::SigmaBoolean::TrivialProp(true).into(),
+                ),
             },
         }
     }
@@ -261,20 +279,12 @@ mod tests {
         assert!(res.is_ok(), "v0-no-size box script must parse, got {res:?}");
     }
 
-    /// Size-0 Unparsed trees remain writable: Scala re-emits
-    /// `UnparsedErgoTree.propositionBytes` verbatim (incl. `header‖0x00`).
-    /// The Bug #19 re-decode hazard after canonical height rewrite is handled
-    /// in the difftest harness as `WriteRejected`, not by rejecting here on
-    /// consensus id / bytes_to_sign paths.
+    /// A tree kept unparsed is written as it was read: Scala re-emits
+    /// `UnparsedErgoTree.propositionBytes` verbatim.
     #[test]
-    fn write_preserves_size_zero_unparsed_tree_bytes() {
-        // The body parse reads past the declared size: `eb00` then an unknown
-        // opcode `fd` (rule 1002) wraps to a size-0 tree; `eb00` alone runs out
-        // of input, which the JVM rejects (ArrayIndexOutOfBoundsException).
-        let tree_bytes = hex::decode("eb00").unwrap();
-        let wire = hex::decode("eb00fd").unwrap();
-        let mut tr = VlqReader::new(&wire);
-        let tree = read_ergo_tree(&mut tr).expect("size-0 tree wraps");
+    fn write_preserves_unparsed_tree_bytes() {
+        let tree_bytes = hex::decode("eb01fd").unwrap();
+        let tree = read_ergo_tree(&mut VlqReader::new(&tree_bytes)).expect("kept unparsed");
         let candidate = ErgoBoxCandidate::from_trusted_raw_parts(
             235,
             tree,
@@ -287,24 +297,15 @@ mod tests {
         let mut w = VlqWriter::new();
         write_ergo_box_candidate(&mut w, &candidate).expect("Scala-parity write must succeed");
         let out = w.result();
-        // value 235 = 0xeb, then tree eb00, then height 11620 = e45a, tokens 0, regs 0
-        assert!(
-            out.windows(2).any(|w| w == tree_bytes.as_slice()),
-            "preserved tree bytes must appear in the encoding: {}",
-            hex::encode(&out)
-        );
+        // Value 235, the tree, height 11620, no tokens, no registers.
+        assert_eq!(hex::encode(&out), "eb01eb01fde45a0000");
     }
 
-    /// Indexed writer likewise preserves size-0 Unparsed tree bytes.
+    /// The indexed writer likewise preserves the bytes of an unparsed tree.
     #[test]
-    fn indexed_write_preserves_size_zero_unparsed_tree_bytes() {
-        // The body parse reads past the declared size: `cb00` then an unknown
-        // opcode `fd` (rule 1002) wraps to a size-0 tree; `cb00` alone runs out
-        // of input, which the JVM rejects (ArrayIndexOutOfBoundsException).
-        let tree_bytes = hex::decode("cb00").unwrap();
-        let wire = hex::decode("cb00fd").unwrap();
-        let mut tr = VlqReader::new(&wire);
-        let tree = read_ergo_tree(&mut tr).expect("size-0 tree wraps");
+    fn indexed_write_preserves_unparsed_tree_bytes() {
+        let tree_bytes = hex::decode("cb01fd").unwrap();
+        let tree = read_ergo_tree(&mut VlqReader::new(&tree_bytes)).expect("kept unparsed");
         let candidate = ErgoBoxCandidate::from_trusted_raw_parts(
             1,
             tree,
@@ -318,11 +319,8 @@ mod tests {
         write_ergo_box_candidate_indexed(&mut w, &candidate, &[])
             .expect("indexed Scala-parity write must succeed");
         let out = w.result();
-        assert!(
-            out.windows(2).any(|w| w == tree_bytes.as_slice()),
-            "preserved tree bytes must appear in the encoding: {}",
-            hex::encode(&out)
-        );
+        // Value 1, the tree, height 115, no tokens, no registers.
+        assert_eq!(hex::encode(&out), "01cb01fd730000");
     }
 
     // ----- round-trips -----

@@ -27,6 +27,42 @@ mod gates;
 mod hash;
 mod read;
 pub(crate) mod root_type;
+impl ErgoTree {
+    /// Total size of the static types of the body's nodes, each written out in
+    /// full at every place it occurs. Saturates.
+    pub fn written_type_size(&self) -> u64 {
+        // A body without bindings has no type a later node could repeat.
+        if !matches!(&self.body, crate::opcode::Expr::Op(_)) {
+            return 1;
+        }
+        let mut types = std::collections::HashMap::new();
+        record_evaluation_node_types(
+            &self.body,
+            &self.constants,
+            &Default::default(),
+            &Default::default(),
+            &mut types,
+        );
+        types
+            .values()
+            .fold(0u64, |sum, tpe| sum.saturating_add(tpe.written_size()))
+    }
+
+    /// Items without data in the constants of the script
+    /// ([`SigmaValue::dataless_items`]). Saturates.
+    pub fn dataless_items(&self) -> u64 {
+        let inline = crate::opcode::preorder(&self.body).map(|(_, node)| match node {
+            crate::opcode::Expr::Const { val, .. } => val.dataless_items(),
+            _ => 0,
+        });
+        self.constants
+            .iter()
+            .map(|(_, val)| val.dataless_items())
+            .chain(inline)
+            .fold(0, u64::saturating_add)
+    }
+}
+
 #[cfg(test)]
 mod tests;
 pub(crate) mod type_infer;
@@ -40,15 +76,15 @@ pub use hash::{
     template_bytes, template_hash, template_hash_from_bytes, tree_hash_from_bytes,
     TemplateHashError, TreeHashError,
 };
-pub(crate) use read::read_ergo_tree_tracking_wrap;
 pub use read::{read_ergo_tree, read_ergo_tree_with_activated_version};
+pub(crate) use read::{read_ergo_tree_tracking_wrap, unread_tree};
 pub use root_type::determinable_root_type_of;
 pub use type_infer::{
     exact_type_of, node_key, record_evaluation_node_types, record_node_types, substitution_type_of,
 };
 
 const VERSION_MASK: u8 = 0x07;
-const SIZE_FLAG: u8 = 0x08;
+pub(crate) const SIZE_FLAG: u8 = 0x08;
 const CONSTANT_SEGREGATION_FLAG: u8 = 0x10;
 pub(crate) const RESERVED_HEADER_MASK: u8 = 0xE0;
 
@@ -61,10 +97,9 @@ pub(crate) const RESERVED_HEADER_MASK: u8 = 0xE0;
 const CONSTANTS_VEC_SOFT_CAP: usize = 4096;
 
 /// Scala `SigmaSerializer.MaxPropositionSize` (`SigmaConstants.MaxPropositionBytes`
-/// = 4096). `deserializeErgoTree` bounds the body parse by this position limit —
-/// NOT by the tree's declared size, which it uses only for the `UnparsedErgoTree`
-/// byte count. So the body is structure-delimited up to this cap.
-const MAX_PROPOSITION_BYTES: usize = 4096;
+/// = 4096). `deserializeErgoTree` bounds the body parse by this position limit,
+/// and that of a tree with a declared size by the size as well if it is less.
+pub(crate) const MAX_PROPOSITION_BYTES: usize = 4096;
 
 /// The segregated constants of a tree kept unparsed, as the parser leaves
 /// them on the reader ([`ergo_primitives::reader::UnrestoredConstantStore`]).

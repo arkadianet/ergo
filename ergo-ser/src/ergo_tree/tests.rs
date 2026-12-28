@@ -29,7 +29,7 @@ fn simple_body() -> Body {
 fn sigma_prop_body() -> Body {
     Expr::Const {
         tpe: SigmaType::SSigmaProp,
-        val: SigmaValue::SigmaProp(crate::sigma_value::SigmaBoolean::TrivialProp(true)),
+        val: SigmaValue::SigmaProp(crate::sigma_value::SigmaBoolean::TrivialProp(true).into()),
     }
 }
 
@@ -207,11 +207,11 @@ fn cseg_with_constants_and_size() {
         constants: vec![
             (
                 SigmaType::SSigmaProp,
-                SigmaValue::SigmaProp(crate::sigma_value::SigmaBoolean::TrivialProp(true)),
+                SigmaValue::SigmaProp(crate::sigma_value::SigmaBoolean::TrivialProp(true).into()),
             ),
             (SigmaType::SBoolean, SigmaValue::Boolean(true)),
             (
-                SigmaType::SColl(Box::new(SigmaType::SByte)),
+                SigmaType::coll(SigmaType::SByte),
                 SigmaValue::Coll(crate::sigma_value::CollValue::Bytes(vec![0xDE, 0xAD])),
             ),
         ],
@@ -422,96 +422,12 @@ fn read_ergo_tree_huge_constant_count_does_not_oom() {
     assert!(read_ergo_tree(&mut r).is_err());
 }
 
-/// The declared `has_size` size neither bounds the body parse (Scala bounds
-/// it by `MaxPropositionSize`) nor advances the reader on success (Scala
-/// advances by the ACTUAL body length — structure-delimited). So a size that
-/// is too LARGE, too SMALL, or overflowed still PARSES, and the reader stops
-/// at the structural body end. Oracle (6.0.2): all four below → PARSED
-/// SSigmaProp. The old `get_u32_exact` + `get_bytes(size)` made the large /
-/// overflowed cases reject-valid and desynced a box stream on a wrong size.
-#[test]
-fn declared_size_is_not_the_body_bound_nor_the_success_advance() {
-    // body `08d3` = sigmaProp(true), 2 bytes.
-    for hex in [
-        "080208d3",         // size 2 == body
-        "080508d3",         // size 5  > body
-        "080108d3",         // size 1  < body
-        "08808080800808d3", // size 0x80000000 (overflow > i32::MAX)
-    ] {
-        let bytes = hex::decode(hex).unwrap();
-        let mut r = VlqReader::new(&bytes);
-        let tree = read_ergo_tree(&mut r)
-            .unwrap_or_else(|e| panic!("{hex} must parse (Scala PARSED), got {e:?}"));
-        assert!(
-            matches!(
-                tree.body,
-                crate::opcode::Expr::Const {
-                    tpe: crate::sigma_type::SigmaType::SSigmaProp,
-                    ..
-                }
-            ),
-            "{hex}: expected a parsed SigmaProp root, got {:?}",
-            tree.body
-        );
-    }
-    // STRUCTURE-DELIMITED advance: a tree declaring size 3 but a 2-byte body,
-    // followed by a trailing byte, must consume only the 2-byte body and leave
-    // the trailing byte (where Scala reads the next box field), NOT advance to
-    // the declared-size end.
-    let bytes = hex::decode("080308d3ff").unwrap();
-    let mut r = VlqReader::new(&bytes);
-    let _ = read_ergo_tree(&mut r).expect("must parse");
-    assert_eq!(
-        r.remaining(),
-        1,
-        "reader must stop at the structural body end (one trailing byte left)"
-    );
-}
-
-/// On the WRAP path Scala preserves `numBytes = bodyPos - startPos +
-/// declaredSize` bytes — and the declared size, read non-exact, may be
-/// NEGATIVE while `numBytes` stays in range, in which case Scala wraps (it
-/// does NOT reject for a negative size). Body `0204` = `Const(SByte)`, a
-/// non-SigmaProp root → wrap. Oracle (6.0.2): byte counts 5 / 4 / 0.
-#[test]
-fn negative_declared_size_wraps_with_scala_numbytes() {
-    for (hex, expected_len) in [
-        ("08ffffffff0f0204", 5usize), // size -1 → numBytes 6 + (-1) = 5
-        ("08feffffff0f0204", 4),      // size -2 → 4
-        ("08faffffff0f0204", 0),      // size -6 → 0 (empty propositionBytes)
-    ] {
-        let bytes = hex::decode(hex).unwrap();
-        let mut r = VlqReader::new(&bytes);
-        let tree = read_ergo_tree(&mut r)
-            .unwrap_or_else(|e| panic!("{hex} must wrap (Scala UNPARSED), got {e:?}"));
-        match &tree.body {
-            crate::opcode::Expr::Unparsed(raw) => assert_eq!(
-                raw.bytes.len(),
-                expected_len,
-                "{hex}: UnparsedErgoTree byte count must match Scala numBytes"
-            ),
-            other => panic!("{hex}: expected Unparsed, got {other:?}"),
-        }
-    }
-}
-
-/// Empty / truncated `UnparsedErgoTree` propositionBytes must not serialize —
-/// re-decode would hard-fail with `UnexpectedEnd`. Covers empty `numBytes`
-/// (declared size −6) and mid-VLQ cuts (declared size −1/−2).
+/// `UnparsedErgoTree` bytes built in memory that do not read back to their own
+/// end must not serialize: empty ones, and ones cut inside the size field.
 #[test]
 fn non_self_delimiting_unparsed_tree_write_rejected() {
-    for hex in [
-        "08faffffff0f0204", // size -6 → empty propositionBytes
-        "08ffffffff0f0204", // size -1 → mid-VLQ cut (5 bytes)
-        "08feffffff0f0204", // size -2 → mid-VLQ cut (4 bytes)
-    ] {
-        let bytes = hex::decode(hex).unwrap();
-        let mut r = VlqReader::new(&bytes);
-        let tree = read_ergo_tree(&mut r).unwrap_or_else(|e| panic!("{hex} must wrap: {e:?}"));
-        assert!(
-            matches!(&tree.body, Expr::Unparsed(_)),
-            "{hex}: expected Unparsed"
-        );
+    for hex in ["", "08ffffffff", "08ffffff", "08030204"] {
+        let tree = super::read::unread_tree(&hex::decode(hex).unwrap());
         let mut w = VlqWriter::new();
         let err = write_ergo_tree(&mut w, &tree).expect_err(&format!(
             "{hex}: non-self-delimiting Unparsed must not serialize"
@@ -764,7 +680,7 @@ fn size_flagged_const_placeholder_non_sigmaprop_root_wraps_as_unparsed() {
         read_types: Default::default(),
         constants: vec![(
             SigmaType::SSigmaProp,
-            SigmaValue::SigmaProp(crate::sigma_value::SigmaBoolean::TrivialProp(true)),
+            SigmaValue::SigmaProp(crate::sigma_value::SigmaBoolean::TrivialProp(true).into()),
         )],
         body: placeholder_body(),
     };
@@ -1024,10 +940,9 @@ fn value_contains_box_keys_on_value_not_type() {
     assert!(value_contains_box(&SigmaValue::Coll(CollValue::Values(
         vec![SigmaValue::OpaqueBoxBytes(vec![])]
     ))));
-    assert!(value_contains_box(&SigmaValue::Tuple(vec![
-        SigmaValue::Long(1),
-        SigmaValue::OpaqueBoxBytes(vec![])
-    ])));
+    assert!(value_contains_box(&SigmaValue::Tuple(
+        vec![SigmaValue::Long(1), SigmaValue::OpaqueBoxBytes(vec![])].into()
+    )));
     assert!(value_contains_box(&SigmaValue::Opt(Some(Box::new(
         SigmaValue::OpaqueBoxBytes(vec![])
     )))));
@@ -1088,10 +1003,9 @@ fn boxes_bind_nothing_only_for_boxes_whose_parse_writes_no_binding() {
         &p2pk,
         &format!("0163{inner}")
     ))));
-    assert!(!boxes_bind_nothing(&SigmaValue::Tuple(vec![
-        SigmaValue::Int(1),
-        opaque(boxed(&val_def, "00")),
-    ])));
+    assert!(!boxes_bind_nothing(&SigmaValue::Tuple(
+        vec![SigmaValue::Int(1), opaque(boxed(&val_def, "00")),].into()
+    )));
     // A box that does not read in full tells nothing.
     let mut truncated = boxed(&p2pk, "00");
     truncated.pop();
@@ -1138,7 +1052,7 @@ fn segregated_box_value_does_not_shadow_a_body_rebound_valuse() {
     // An EMPTY Coll[SBox] materializes no box; the SLong root must STILL reject.
     let mut with_empty_box_coll = base.clone();
     with_empty_box_coll.constants.push((
-        SigmaType::SColl(Box::new(SigmaType::SBox)),
+        SigmaType::coll(SigmaType::SBox),
         SigmaValue::Coll(CollValue::Values(vec![])),
     ));
     assert!(
@@ -2538,7 +2452,7 @@ fn read_types_keep_the_types_the_tree_alone_does_not_determine() {
         )
     };
     // A box script kept unparsed leaves its Coll[Byte] constant installed.
-    let bytes = SigmaType::SColl(Box::new(SigmaType::SByte));
+    let bytes = SigmaType::coll(SigmaType::SByte);
     assert_eq!(
         read_types(&tree("1805010e007300")),
         vec![(4, bytes.clone()), (7, bytes.clone()), (8, bytes)]
@@ -2546,7 +2460,7 @@ fn read_types_keep_the_types_the_tree_alone_does_not_determine() {
     // One that parses puts the tree's constants back.
     let prop = SigmaType::SSigmaProp;
     assert_eq!(
-        read_types(&tree(&format!("182501{P2PK_ROOT}7300"))),
+        read_types(&tree(&format!("182601{P2PK_ROOT}7300"))),
         vec![(4, prop.clone()), (7, prop.clone()), (8, prop)]
     );
 

@@ -186,7 +186,7 @@ mod tests {
         let err = decode_on_stack(register_transaction(45, &leaf), DECODE_TEST_STACK_BUDGET)
             .expect_err("register expressions must be evaluated values");
         assert!(
-            matches!(err, ReadError::InvalidData(ref msg) if msg.contains("unsupported expression opcode")),
+            matches!(err, ReadError::ClassCast(ref msg) if msg.contains("unsupported expression opcode")),
             "{err:?}"
         );
     }

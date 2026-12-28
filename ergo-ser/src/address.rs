@@ -80,8 +80,11 @@ fn detect_p2pk(tree: &ErgoTree) -> Option<&GroupElement> {
     match &tree.body {
         Expr::Const {
             tpe: SigmaType::SSigmaProp,
-            val: SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(ge)),
-        } => Some(ge),
+            val: SigmaValue::SigmaProp(prop),
+        } => match &**prop {
+            SigmaBoolean::ProveDlog(ge) => Some(ge),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -244,6 +247,8 @@ pub enum AddressDecodeError {
     Base58(String),
     #[error("address too short ({0} bytes; need at least 5)")]
     TooShort(usize),
+    #[error("address too long ({0} characters; at most {MAX_ADDRESS_LENGTH})")]
+    TooLong(usize),
     #[error("invalid checksum")]
     BadChecksum,
     #[error("network mismatch: expected {expected:?}, header byte 0x{actual:02x}")]
@@ -258,6 +263,20 @@ pub enum AddressDecodeError {
 
 const P2PK_BODY_PREFIX: [u8; 3] = [0x00, 0x08, 0xCD];
 const P2PK_PUBKEY_LEN: usize = 33;
+
+/// Longest address text the decoders read. The address of a script that fills
+/// a box of the maximum size (4,096 bytes) has about 5,600 characters.
+pub const MAX_ADDRESS_LENGTH: usize = 6_400;
+
+/// The bytes of an address text, checksum included.
+fn decode_base58(s: &str) -> Result<Vec<u8>, AddressDecodeError> {
+    if s.len() > MAX_ADDRESS_LENGTH {
+        return Err(AddressDecodeError::TooLong(s.len()));
+    }
+    bs58::decode(s)
+        .into_vec()
+        .map_err(|e| AddressDecodeError::Base58(e.to_string()))
+}
 
 /// Decode an Ergo address string into its proposition bytes.
 ///
@@ -277,9 +296,7 @@ pub fn decode_address_to_tree_bytes(
     s: &str,
     network: NetworkPrefix,
 ) -> Result<Vec<u8>, AddressDecodeError> {
-    let raw = bs58::decode(s)
-        .into_vec()
-        .map_err(|e| AddressDecodeError::Base58(e.to_string()))?;
+    let raw = decode_base58(s)?;
     if raw.len() < 1 + CHECKSUM_LEN {
         return Err(AddressDecodeError::TooShort(raw.len()));
     }
@@ -348,9 +365,7 @@ pub fn decode_address_content_bytes(
     s: &str,
     network: NetworkPrefix,
 ) -> Result<Vec<u8>, AddressDecodeError> {
-    let raw = bs58::decode(s)
-        .into_vec()
-        .map_err(|e| AddressDecodeError::Base58(e.to_string()))?;
+    let raw = decode_base58(s)?;
     if raw.len() < 1 + CHECKSUM_LEN {
         return Err(AddressDecodeError::TooShort(raw.len()));
     }
@@ -403,9 +418,7 @@ pub fn decode_p2pk_address(
     s: &str,
     network: NetworkPrefix,
 ) -> Result<[u8; 33], AddressDecodeError> {
-    let raw = bs58::decode(s)
-        .into_vec()
-        .map_err(|e| AddressDecodeError::Base58(e.to_string()))?;
+    let raw = decode_base58(s)?;
     if raw.len() < 1 + CHECKSUM_LEN {
         return Err(AddressDecodeError::TooShort(raw.len()));
     }
@@ -492,7 +505,9 @@ pub fn build_p2pk_tree_bytes(pubkey: &[u8; 33]) -> Result<Vec<u8>, AddressDecode
         constants: Vec::new(),
         body: Expr::Const {
             tpe: SigmaType::SSigmaProp,
-            val: SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(GroupElement::from_bytes(*pubkey))),
+            val: SigmaValue::SigmaProp(
+                SigmaBoolean::ProveDlog(GroupElement::from_bytes(*pubkey)).into(),
+            ),
         },
     };
     let mut w = VlqWriter::new();
@@ -505,8 +520,11 @@ pub fn build_p2pk_tree_bytes(pubkey: &[u8; 33]) -> Result<Vec<u8>, AddressDecode
 ///
 /// Inspects the `ergo_tree_bytes` for a P2PK pattern (no segregated
 /// constants, body = `SigmaPropConst(ProveDlog(_))`); on match emits
-/// a P2PK address, else a P2S address wrapping the verbatim bytes.
-/// Matches Scala `ErgoAddressEncoder.fromProposition` routing.
+/// a P2PK address, else a P2S address wrapping the tree's bytes as they are.
+/// Bytes after the tree are not part of it. Matches Scala
+/// `ErgoAddressEncoder.fromProposition` routing.
+///
+/// A tree of more than 4,096 bytes, the most a box can hold, has no address.
 pub fn encode_address_from_tree_bytes(
     network: NetworkPrefix,
     ergo_tree_bytes: &[u8],
@@ -514,7 +532,15 @@ pub fn encode_address_from_tree_bytes(
     use ergo_primitives::reader::VlqReader;
     let mut r = VlqReader::new(ergo_tree_bytes);
     let tree = crate::ergo_tree::read_ergo_tree(&mut r)?;
-    Ok(encode_address(network, &tree, ergo_tree_bytes))
+    let tree_bytes = &ergo_tree_bytes[..r.position()];
+    if tree_bytes.len() > crate::ergo_tree::MAX_PROPOSITION_BYTES {
+        return Err(ergo_primitives::reader::ReadError::InvalidData(format!(
+            "a script of {} bytes has no address, a box holds at most {}",
+            tree_bytes.len(),
+            crate::ergo_tree::MAX_PROPOSITION_BYTES
+        )));
+    }
+    Ok(encode_address(network, &tree, tree_bytes))
 }
 
 #[cfg(test)]
@@ -557,9 +583,9 @@ mod tests {
             constants: Vec::new(),
             body: Expr::Const {
                 tpe: SigmaType::SSigmaProp,
-                val: SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(GroupElement::from_bytes(
-                    pubkey,
-                ))),
+                val: SigmaValue::SigmaProp(
+                    SigmaBoolean::ProveDlog(GroupElement::from_bytes(pubkey)).into(),
+                ),
             },
         };
         let mut w = VlqWriter::new();
@@ -615,15 +641,15 @@ mod tests {
             read_types: Default::default(),
             constants: vec![(
                 SigmaType::SSigmaProp,
-                SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(GroupElement::from_bytes(
-                    [0x02; 33],
-                ))),
+                SigmaValue::SigmaProp(
+                    SigmaBoolean::ProveDlog(GroupElement::from_bytes([0x02; 33])).into(),
+                ),
             )],
             body: Expr::Const {
                 tpe: SigmaType::SSigmaProp,
-                val: SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(GroupElement::from_bytes(
-                    [0x02; 33],
-                ))),
+                val: SigmaValue::SigmaProp(
+                    SigmaBoolean::ProveDlog(GroupElement::from_bytes([0x02; 33])).into(),
+                ),
             },
         };
         let bytes = hex::decode(tree_bytes_hex).unwrap();
@@ -658,6 +684,32 @@ mod tests {
     //
     // Decode-side tests: the decoder is invoked on encoder output and
     // the recovered tree bytes are compared against what went in.
+
+    #[test]
+    fn an_address_covers_the_tree_and_nothing_after_it() {
+        // `true` as a P2S script, then with other bytes behind it.
+        let tree = hex::decode("10010101d17300").unwrap();
+        let address = encode_address_from_tree_bytes(NetworkPrefix::Mainnet, &tree).unwrap();
+        for tail in [1usize, 100, 1 << 20] {
+            let mut longer = tree.clone();
+            longer.resize(tree.len() + tail, 0x01);
+            assert_eq!(
+                encode_address_from_tree_bytes(NetworkPrefix::Mainnet, &longer).unwrap(),
+                address
+            );
+        }
+        // Nor does a script of any size become an address: a byte collection of 1 MiB.
+        let mut huge = vec![0x00, 0x0e, 0x80, 0x80, 0x40];
+        huge.resize(huge.len() + (1 << 20), 0x01);
+        assert!(encode_address_from_tree_bytes(NetworkPrefix::Mainnet, &huge).is_err());
+        // Nor one kept unread because of its size field: 4,096 bytes, and one more.
+        for (declared, fits) in [([0xfd, 0x1f], true), ([0xfe, 0x1f], false)] {
+            let mut sized = vec![0x08, declared[0], declared[1]];
+            sized.resize(4096 + usize::from(!fits), 0x01);
+            let address = encode_address_from_tree_bytes(NetworkPrefix::Mainnet, &sized);
+            assert_eq!(address.is_ok(), fits, "{address:?}");
+        }
+    }
 
     #[test]
     fn decode_p2pk_returns_canonical_tree_bytes() {
@@ -721,15 +773,15 @@ mod tests {
             read_types: Default::default(),
             constants: vec![(
                 SigmaType::SSigmaProp,
-                SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(GroupElement::from_bytes(
-                    [0x02; 33],
-                ))),
+                SigmaValue::SigmaProp(
+                    SigmaBoolean::ProveDlog(GroupElement::from_bytes([0x02; 33])).into(),
+                ),
             )],
             body: Expr::Const {
                 tpe: SigmaType::SSigmaProp,
-                val: SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(GroupElement::from_bytes(
-                    [0x02; 33],
-                ))),
+                val: SigmaValue::SigmaProp(
+                    SigmaBoolean::ProveDlog(GroupElement::from_bytes([0x02; 33])).into(),
+                ),
             },
         };
         let bytes = hex::decode(tree_bytes_hex).unwrap();
@@ -796,6 +848,21 @@ mod tests {
         let s = bs58::encode(&raw).into_string();
         let err = decode_address_to_tree_bytes(&s, NetworkPrefix::Mainnet).unwrap_err();
         assert!(matches!(err, AddressDecodeError::UnsupportedType(0x02)));
+    }
+
+    #[test]
+    fn address_of_a_script_as_large_as_a_box_still_decodes() {
+        let tree = vec![0xff; 4_096];
+        let address = encode_p2s(NetworkPrefix::Testnet, &tree);
+        assert!(
+            address.len() < MAX_ADDRESS_LENGTH - 500,
+            "{}",
+            address.len()
+        );
+        assert_eq!(
+            decode_address_to_tree_bytes(&address, NetworkPrefix::Testnet).unwrap(),
+            tree
+        );
     }
 
     #[test]

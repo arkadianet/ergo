@@ -287,6 +287,13 @@ impl CostAccumulator {
         }
     }
 
+    /// What can still be added before the limit is exceeded; `None` for an
+    /// accumulator that does not enforce one.
+    pub fn remaining(&self) -> Option<JitCost> {
+        self.enforce
+            .then(|| JitCost(self.limit.0.saturating_sub(self.current.0)))
+    }
+
     /// Convenience: compute the cost for a fixed-cost kind and add it.
     pub fn add_fixed(&mut self, kind: CostKind) -> Result<(), CostError> {
         self.add(kind.compute(0)?)

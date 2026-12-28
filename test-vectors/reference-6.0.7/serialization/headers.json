@@ -97,7 +97,7 @@
       "version": 3,
       "expected": {
         "valid": true,
-        "cost": 12212,
+        "cost": 13881,
         "reason": "reference oracle companion"
       }
     },
@@ -195,7 +195,7 @@
       "version": 3,
       "expected": {
         "valid": true,
-        "cost": 12212,
+        "cost": 13881,
         "reason": "reference oracle companion"
       }
     },
@@ -244,7 +244,7 @@
       "version": 3,
       "expected": {
         "valid": true,
-        "cost": 12214,
+        "cost": 13883,
         "reason": "reference oracle companion"
       }
     },
@@ -342,7 +342,7 @@
       "version": 3,
       "expected": {
         "valid": true,
-        "cost": 12214,
+        "cost": 13883,
         "reason": "reference oracle companion"
       }
     },
@@ -489,7 +489,7 @@
       "version": 3,
       "expected": {
         "valid": true,
-        "cost": 12212,
+        "cost": 13881,
         "reason": "reference oracle companion"
       }
     },
@@ -538,7 +538,7 @@
       "version": 3,
       "expected": {
         "valid": true,
-        "cost": 12144,
+        "cost": 12331,
         "reason": "reference oracle companion"
       }
     },
@@ -587,7 +587,7 @@
       "version": 3,
       "expected": {
         "valid": true,
-        "cost": 12144,
+        "cost": 12331,
         "reason": "reference oracle companion"
       }
     },
@@ -685,7 +685,7 @@
       "version": 3,
       "expected": {
         "valid": true,
-        "cost": 12172,
+        "cost": 12359,
         "reason": "reference oracle companion"
       }
     },

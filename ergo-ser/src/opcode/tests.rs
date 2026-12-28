@@ -49,7 +49,7 @@ fn roundtrip_inline_constant_sigmaprop() {
     let ge = GroupElement::from_bytes([0x02; 33]);
     let body = Expr::Const {
         tpe: SigmaType::SSigmaProp,
-        val: SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(ge)),
+        val: SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(ge).into()),
     };
     roundtrip(&body, false);
 }
@@ -715,7 +715,7 @@ fn roundtrip_extract_register_as() {
         payload: Payload::ExtractRegisterAs {
             input: Box::new(input),
             reg_id: 4,
-            tpe: SigmaType::SOption(Box::new(SigmaType::SLong)),
+            tpe: SigmaType::option(SigmaType::SLong),
         },
     });
     roundtrip(&body, false);

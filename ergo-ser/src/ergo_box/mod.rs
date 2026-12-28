@@ -8,13 +8,14 @@
 //! * `candidate.rs` — standalone-mode candidate codec (full token IDs).
 //! * `candidate_indexed.rs` — transaction-mode candidate codec (token IDs
 //!   as indexes into the enclosing transaction's token table).
+//! * `recover.rs` — stored boxes as an index or a tool reads them.
 //! * `whole.rs` — whole-`ErgoBox` codec, `box_id` helpers, and the
 //!   vector-assisted `parse_ergo_box_bytes`.
 
 use std::sync::Arc;
 
 use ergo_primitives::digest::{blake2b256, Digest32, ModifierId};
-use ergo_primitives::reader::VlqReader;
+use ergo_primitives::reader::{ReadError, VlqReader};
 use ergo_primitives::writer::VlqWriter;
 
 use crate::ergo_tree::{read_ergo_tree, write_ergo_tree, ErgoTree};
@@ -24,6 +25,7 @@ use crate::token::Token;
 
 mod candidate;
 mod candidate_indexed;
+mod recover;
 mod script;
 mod whole;
 
@@ -33,12 +35,20 @@ pub use candidate::{
 };
 pub(crate) use candidate_indexed::write_ergo_box_candidate_indexed_for_wire_check;
 pub use candidate_indexed::{read_ergo_box_candidate_indexed, write_ergo_box_candidate_indexed};
+pub use recover::{read_box_of_accepted_transaction, readings_of_box};
 pub use script::{script_sharing_report, set_script_sharing, ScriptSharing, ScriptSharingReport};
 pub(crate) use whole::{accepted_box_from_parts, ReadBoxParts};
 pub use whole::{
-    box_id_with, parse_ergo_box_bytes, read_accepted_ergo_box, read_ergo_box, serialize_ergo_box,
-    write_ergo_box,
+    box_id_with, parse_ergo_box_bytes, read_accepted_ergo_box, read_ergo_box, read_stored_ergo_box,
+    read_stored_ergo_box_with_points, serialize_ergo_box, write_ergo_box,
 };
+
+/// Local relay limit on [`ErgoTree::written_type_size`].
+pub const MAX_RELAY_WRITTEN_TYPES: u64 = 1_000_000;
+
+/// Local relay limit on the `dataless_items` of a transaction and the boxes it
+/// reads.
+pub const MAX_RELAY_DATALESS_ITEMS: u64 = 100_000;
 
 /// Parsed box candidate with a structured ErgoTree.
 ///
@@ -93,6 +103,8 @@ pub struct ErgoBoxCandidate {
     // canonical serialization. Include it in equality: identity-distinct
     // received candidates must not alias in equality-keyed caller caches.
     received_box_identity: Option<Box<ReceivedBoxIdentity>>,
+    /// See [`ErgoBoxCandidate::registers_unread`].
+    registers_unread: bool,
 }
 
 // Equal candidates must also encode equal whole-box register bytes.
@@ -205,6 +217,7 @@ impl ErgoBoxCandidate {
             register_serialization_error: None,
             box_serialization_version: 1,
             received_box_identity: None,
+            registers_unread: false,
         })
     }
 
@@ -248,6 +261,7 @@ impl ErgoBoxCandidate {
             register_serialization_error: None,
             box_serialization_version: 3,
             received_box_identity: None,
+            registers_unread: false,
         }
     }
 
@@ -343,7 +357,27 @@ impl ErgoBoxCandidate {
             register_serialization_error: None,
             box_serialization_version: 3,
             received_box_identity: None,
+            registers_unread: false,
         })
+    }
+
+    /// Items without data in the registers and the script's constants
+    /// ([`crate::sigma_value::SigmaValue::dataless_items`]). Saturates.
+    pub fn dataless_items(&self) -> u64 {
+        self.additional_registers()
+            .registers
+            .iter()
+            .map(|r| r.value.dataless_items())
+            .fold(self.ergo_tree().dataless_items(), u64::saturating_add)
+    }
+
+    /// Whether the box is within the local relay limits.
+    ///
+    /// Not a consensus rule. `ergo_validation::is_relayable_output` is the whole
+    /// check the pool and block assembly make of an output.
+    pub fn within_relay_limits(&self) -> bool {
+        self.dataless_items() <= MAX_RELAY_DATALESS_ITEMS
+            && self.ergo_tree().written_type_size() <= MAX_RELAY_WRITTEN_TYPES
     }
 
     /// Borrow the parsed `ErgoTree` carried by this candidate.
@@ -367,7 +401,7 @@ impl ErgoBoxCandidate {
     /// (`ErgoBoxCandidate.serializeBodyWithIndexedDigests` calls
     /// `DefaultSerializer.serializeErgoTree`, `ErgoBoxCandidate.scala:142`),
     /// never from the bytes it read. So a tree the reference accepts in a
-    /// non-canonical form (a declared size that is not the body's length, a
+    /// non-canonical form (a declared size in more bytes than it takes, a
     /// constants count that wraps negative, a `TrueLeaf` opcode, an over-long
     /// VLQ) is written back canonically, while `propositionBytes` keeps the
     /// input. A soft-fork-wrapped tree is written back as it was read.
@@ -394,6 +428,16 @@ impl ErgoBoxCandidate {
     pub fn checked_serialized_ergo_tree_bytes(&self) -> Result<&[u8], WriteError> {
         self.canonical_tree_bytes.as_ref().map_err(Clone::clone)?;
         Ok(self.serialized_ergo_tree_bytes())
+    }
+
+    /// This candidate, read from a serialized box, with the script bytes its
+    /// transaction carried. The box is written, and its id computed, as before.
+    pub fn with_received_script_bytes(mut self, received: &[u8]) -> Self {
+        if received != &self.ergo_tree_bytes[..] {
+            self.canonical_tree_bytes = Ok(Some(self.serialized_ergo_tree_bytes().to_vec()));
+            self.ergo_tree_bytes = received.into();
+        }
+        self
     }
 
     /// Non-mandatory registers R4-R9, kept consistent with [`Self::register_bytes`].
@@ -459,6 +503,47 @@ impl ErgoBoxCandidate {
             Some(error) => Err(error.clone()),
             None => Ok(&self.register_bytes),
         }
+    }
+
+    /// The bytes of each register in [`Self::register_bytes`], R4 first.
+    ///
+    /// The block is split by parsing it, or else by writing the parsed registers
+    /// one at a time.
+    pub fn split_registers(&self) -> Result<Vec<Vec<u8>>, ReadError> {
+        let source = match crate::register::split_register_bytes(&self.register_bytes) {
+            Ok(split) => return Ok(split),
+            Err(source) => source,
+        };
+        for version in [3, 1] {
+            let written: Result<Vec<Vec<u8>>, WriteError> = self
+                .additional_registers
+                .registers
+                .iter()
+                .map(|register| {
+                    let mut w = VlqWriter::new();
+                    let one = AdditionalRegisters {
+                        registers: vec![register.clone()],
+                    };
+                    crate::register::write_registers_versioned(&mut w, &one, version)?;
+                    // Without the count in front.
+                    Ok(w.as_slice()[1..].to_vec())
+                })
+                .collect();
+            if let Ok(written) = written {
+                if self.register_bytes.get(1..) == Some(written.concat().as_slice()) {
+                    return Ok(written);
+                }
+            }
+        }
+        Err(source)
+    }
+
+    /// Whether the registers were left unread; see
+    /// [`read_box_of_accepted_transaction`].
+    /// [`Self::additional_registers`] is empty then, and
+    /// [`Self::register_bytes`] is the whole block as stored.
+    pub fn registers_unread(&self) -> bool {
+        self.registers_unread
     }
 }
 
@@ -573,6 +658,21 @@ pub(crate) fn canonical_tree_bytes(
 /// past it is rule 1014, which no box read catches: the box is rejected.
 pub(crate) const MAX_BOX_SIZE: usize = 4096;
 
+/// Read the body of a box in its window ([`MAX_BOX_SIZE`]) and put the
+/// reader's position limit back, also when the read fails. A script inside
+/// sets its own window from its start and restores this one after it.
+/// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.10/data/shared/src/main/scala/org/ergoplatform/ErgoBoxCandidate.scala#L190-L245>
+fn in_box_window<T>(
+    r: &mut VlqReader,
+    read: impl FnOnce(&mut VlqReader) -> Result<T, ReadError>,
+) -> Result<T, ReadError> {
+    let previous = r.position_limit();
+    r.set_position_limit(Some(r.position() + MAX_BOX_SIZE));
+    let result = read(r);
+    r.set_position_limit(previous);
+    result
+}
+
 /// Scala writes the per-box token count as a single unsigned byte;
 /// >255 tokens would silently wrap on `as u8` and corrupt the wire form.
 fn check_token_count(len: usize) -> Result<(), WriteError> {
@@ -609,7 +709,9 @@ mod tests {
             // round-trip as a parsed body.
             body: Expr::Const {
                 tpe: SigmaType::SSigmaProp,
-                val: SigmaValue::SigmaProp(crate::sigma_value::SigmaBoolean::TrivialProp(true)),
+                val: SigmaValue::SigmaProp(
+                    crate::sigma_value::SigmaBoolean::TrivialProp(true).into(),
+                ),
             },
         }
     }
@@ -836,7 +938,7 @@ mod tests {
             // reader forbids v6-only types. Validation must also be atomic.
             AdditionalRegisters {
                 registers: vec![RegisterValue {
-                    tpe: SigmaType::SOption(Box::new(SigmaType::SInt)),
+                    tpe: SigmaType::option(SigmaType::SInt),
                     value: SigmaValue::Opt(None),
                 }],
             },

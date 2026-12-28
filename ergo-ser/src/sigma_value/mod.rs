@@ -15,7 +15,7 @@ use ergo_primitives::reader::{ReadError, VlqReader};
 use ergo_primitives::writer::VlqWriter;
 
 use crate::error::WriteError;
-use crate::sigma_type::{read_type, write_type, SigmaType};
+use crate::sigma_type::{read_type, write_type_versioned, SigmaType};
 
 mod avl_tree;
 mod bigint;
@@ -23,9 +23,13 @@ mod boxed;
 mod coll;
 mod shared;
 mod sigma_boolean;
+mod tuple;
 
-pub use shared::{SigmaChildren, SigmaChildrenIntoIter};
-pub use sigma_boolean::{write_sigma_boolean, write_sigma_boolean_bounded, MAX_SIGMA_TREE_DEPTH};
+pub use shared::{SigmaChildren, SigmaChildrenIntoIter, SigmaChildrenIter};
+pub use sigma_boolean::{
+    write_sigma_boolean, write_sigma_boolean_bounded, MAX_SIGMA_PROP_NODES, MAX_SIGMA_TREE_DEPTH,
+};
+pub use tuple::{TupleIter, TupleValues};
 
 use avl_tree::{read_avl_tree, write_avl_tree};
 use bigint::{
@@ -34,7 +38,10 @@ use bigint::{
 pub use boxed::box_index_writable;
 pub(crate) use boxed::holds_unevaluated;
 use boxed::read_opaque_box;
-pub use coll::{has_runtime_type, is_zero_width};
+pub use coll::{
+    collection_node_has_value, has_runtime_type, is_zero_width, pairs_nest_deeper_than,
+    MAX_PAIR_DEPTH,
+};
 use coll::{read_coll, read_option, write_coll, write_option};
 use sigma_boolean::read_sigma_boolean_at_depth;
 
@@ -120,17 +127,18 @@ pub struct AvlTreeData {
 /// sigma-state keeps the `ErgoBox` it parsed and never reads its bytes again.
 /// The evaluator rebuilds a box from its bytes, so it needs this where that
 /// read would differ:
-/// - A tree kept unparsed while the box was read (its script, or one nested
-///   in it or in its registers) was given up on the bytes that followed it,
-///   which may lie past the box, so the box is kept as parsed.
+/// - A box with a tree kept unparsed while the box was read (its script, or one
+///   nested in it or in its registers) is kept as parsed.
 /// - A register holding an item that is not an evaluated value (a tuple or
 ///   collection item kept as an expression: a placeholder, a cast, ...,
 ///   directly or in a box value nested in a register) was typed by the
 ///   constant store current where the box starts. A store that a script kept
 ///   unparsed left, or that the enclosing script named, is kept for the
-///   later read.
+///   later read, also where such a register is in a box value the script of
+///   the box holds.
 ///
-/// The second case matters to the reader too: printing the box
+/// A register of the box itself that holds such an item matters to the reader
+/// too: printing the box
 /// (`CBox.toString`) evaluates its registers, and `Tuple.value` /
 /// `ConcreteCollection.value` throw `AssertionError` on such an item. Rule
 /// 1001 prints the root it refuses, so a script whose root holds such a box
@@ -152,18 +160,19 @@ struct BoxRead {
 
 impl BoxReadStore {
     /// What a box read found: whether its registers hold an item that is not
-    /// an evaluated value and, if so, the store to keep for a later read
-    /// (`None` where a fresh reader reproduces the first read); and the box
-    /// as parsed, where a later read of its bytes could end differently.
+    /// an evaluated value; the store to keep for a later read (`None` where a
+    /// fresh reader reproduces the first read); and the box as parsed, where
+    /// a later read of its bytes could end differently.
     pub fn new(
         unevaluated_registers: bool,
         store: Option<ergo_primitives::reader::ConstantStore>,
         parsed: Option<crate::ergo_box::ErgoBox>,
     ) -> Self {
-        Self((unevaluated_registers || parsed.is_some()).then(|| {
+        let differs = unevaluated_registers || store.is_some() || parsed.is_some();
+        Self(differs.then(|| {
             Box::new(BoxRead {
                 unevaluated_registers,
-                store: store.filter(|_| unevaluated_registers),
+                store,
                 parsed,
             })
         }))
@@ -288,7 +297,7 @@ pub enum SigmaValue {
     /// Kept as an expression for serialization, never executed by `.value`.
     Unevaluated(Box<crate::opcode::Expr>),
     /// Sigma-protocol proposition.
-    SigmaProp(SigmaBoolean),
+    SigmaProp(Box<SigmaBoolean>),
     /// AVL+ tree handle.
     AvlTree(AvlTreeData),
     /// Homogeneous collection — see [`CollValue`] for the layout.
@@ -296,7 +305,7 @@ pub enum SigmaValue {
     /// Optional value.
     Opt(Option<Box<SigmaValue>>),
     /// Heterogeneous tuple.
-    Tuple(Vec<SigmaValue>),
+    Tuple(TupleValues),
     /// Opaque serialized box bytes (used for SBox inline constants).
     /// Preserved verbatim for roundtrip; full structural parsing happens
     /// at the ergo_box layer.
@@ -308,9 +317,7 @@ pub enum SigmaValue {
         /// Received box bytes, which determine the parsed box identity.
         bytes: Vec<u8>,
         /// Bytes emitted when serializing this box as a data value.
-        canonical_bytes: Result<Vec<u8>, WriteError>,
-        /// Pre-v3 writer form, only when it differs from the v3 form.
-        legacy_bytes: Option<Result<Vec<u8>, WriteError>>,
+        written: Box<WrittenBox>,
         /// Whether the registers hold an item that is not an evaluated value,
         /// and the constant store they were read under. See [`BoxReadStore`].
         read_store: BoxReadStore,
@@ -337,12 +344,47 @@ pub enum SigmaValue {
     /// the value as the reference holds it.
     Header(
         Box<crate::header::Header>,
-        [u8; 32],
+        Box<[u8; 32]>,
         Option<std::sync::Arc<[u8]>>,
     ),
 }
 
+/// The bytes a [`SigmaValue::CanonicalBoxBytes`] is written as.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WrittenBox {
+    /// The writer form.
+    pub canonical_bytes: Result<Vec<u8>, WriteError>,
+    /// Pre-v3 writer form, only when it differs from the v3 form.
+    pub legacy_bytes: Option<Result<Vec<u8>, WriteError>>,
+}
+
 impl SigmaValue {
+    /// The items of a collection, tuple or option, or none for any other
+    /// value. Tuple items that carry no data (`Unit`, and tuples of nothing
+    /// else) are left out, so this serves a search for something they cannot
+    /// hold, not a rendering of the value.
+    pub fn children(&self) -> &[SigmaValue] {
+        match self {
+            SigmaValue::Coll(CollValue::Values(items))
+            | SigmaValue::ConcreteCollection { items, .. } => items,
+            SigmaValue::Tuple(items) => items.with_data(),
+            SigmaValue::Opt(Some(inner)) => std::slice::from_ref(&**inner),
+            _ => &[],
+        }
+    }
+
+    /// Items without data in the value ([`SigmaType::carries_no_data`]).
+    /// Saturates.
+    pub fn dataless_items(&self) -> u64 {
+        let own = match self {
+            SigmaValue::Tuple(items) => items.left_out(),
+            _ => 0,
+        };
+        self.children()
+            .iter()
+            .fold(own, |sum, item| sum.saturating_add(item.dataless_items()))
+    }
+
     /// `true` if an actual `Header` value appears anywhere in this value tree.
     /// Scala gates `SHeader` (de)serialization on `isV3OrLaterErgoTreeVersion`
     /// PER MATERIALIZED VALUE (`DataSerializer.deserialize(SHeader)`), not per
@@ -351,9 +393,8 @@ impl SigmaValue {
     pub fn contains_header(&self) -> bool {
         match self {
             SigmaValue::Header(..) => true,
-            SigmaValue::Coll(CollValue::Values(vs)) | SigmaValue::Tuple(vs) => {
-                vs.iter().any(SigmaValue::contains_header)
-            }
+            SigmaValue::Coll(CollValue::Values(vs)) => vs.iter().any(SigmaValue::contains_header),
+            SigmaValue::Tuple(vs) => vs.with_data().iter().any(SigmaValue::contains_header),
             SigmaValue::Opt(Some(inner)) => inner.contains_header(),
             _ => false,
         }
@@ -369,9 +410,8 @@ impl SigmaValue {
     pub fn contains_option(&self) -> bool {
         match self {
             SigmaValue::Opt(_) => true,
-            SigmaValue::Coll(CollValue::Values(vs)) | SigmaValue::Tuple(vs) => {
-                vs.iter().any(SigmaValue::contains_option)
-            }
+            SigmaValue::Coll(CollValue::Values(vs)) => vs.iter().any(SigmaValue::contains_option),
+            SigmaValue::Tuple(vs) => vs.with_data().iter().any(SigmaValue::contains_option),
             _ => false,
         }
     }
@@ -420,7 +460,7 @@ pub fn write_constant_versioned(
     val: &SigmaValue,
     version: u8,
 ) -> Result<(), WriteError> {
-    write_type(w, tpe)?;
+    write_type_versioned(w, tpe, version)?;
     write_value_versioned(w, tpe, val, version)
 }
 
@@ -457,13 +497,25 @@ pub fn write_value(w: &mut VlqWriter, tpe: &SigmaType, val: &SigmaValue) -> Resu
     write_value_versioned(w, tpe, val, 3)
 }
 
-/// Write value data under the ambient ErgoTree serialization version.
+/// Write value data under the ambient ErgoTree serialization version, as
+/// sigma-state's `CoreDataSerializer` and `DataSerializer`.
+/// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/core/shared/src/main/scala/sigma/serialization/CoreDataSerializer.scala#L39-L91>
 pub fn write_value_versioned(
     w: &mut VlqWriter,
     tpe: &SigmaType,
     val: &SigmaValue,
     version: u8,
 ) -> Result<(), WriteError> {
+    if (version as i8) < 3
+        && matches!(
+            tpe,
+            SigmaType::SOption(_) | SigmaType::SHeader | SigmaType::SUnsignedBigInt
+        )
+    {
+        return Err(WriteError::InvalidData(format!(
+            "{tpe:?} value requires ErgoTree version >= 3"
+        )));
+    }
     match (tpe, val) {
         (SigmaType::SUnit, SigmaValue::Unit) => {}
         (SigmaType::SFunc { .. }, _) => {
@@ -474,14 +526,11 @@ pub fn write_value_versioned(
         (SigmaType::SBox, SigmaValue::OpaqueBoxBytes(bytes)) => {
             w.put_bytes(bytes);
         }
-        (
-            SigmaType::SBox,
-            SigmaValue::CanonicalBoxBytes {
+        (SigmaType::SBox, SigmaValue::CanonicalBoxBytes { written, .. }) => {
+            let WrittenBox {
                 canonical_bytes,
                 legacy_bytes,
-                ..
-            },
-        ) => {
+            } = &**written;
             let bytes = if (version as i8) < 3 {
                 legacy_bytes.as_ref().unwrap_or(canonical_bytes)
             } else {
@@ -556,6 +605,13 @@ pub fn write_value_versioned(
                     elem_types.len(),
                     vals.len()
                 )));
+            }
+            // An item without data writes nothing.
+            if let Some(stored) = vals.stored_at(elem_types) {
+                for (t, v) in stored {
+                    write_value_versioned(w, t, v, version)?;
+                }
+                return Ok(());
             }
             for (t, v) in elem_types.iter().zip(vals.iter()) {
                 write_value_versioned(w, t, v, version)?;
@@ -636,7 +692,7 @@ fn read_value_in_frame(
         SigmaType::SSigmaProp => {
             // Continue the shared depth budget into the SigmaBoolean tree.
             let sb = read_sigma_boolean_at_depth(r, depth + 1)?;
-            Ok(SigmaValue::SigmaProp(sb))
+            Ok(SigmaValue::SigmaProp(sb.into()))
         }
         SigmaType::SAvlTree => {
             let avl = read_avl_tree(r)?;
@@ -661,13 +717,32 @@ fn read_value_in_frame(
             let opt = read_option(r, elem_type, depth)?;
             Ok(SigmaValue::Opt(opt))
         }
-        SigmaType::STuple(elem_types) => {
-            let mut vals = Vec::with_capacity(elem_types.len());
-            for t in elem_types {
-                vals.push(read_value_at_depth(r, t, depth + 1)?);
+        SigmaType::STuple(elem_types) if elem_types.has_dataless_items() => {
+            // An item without data reads no bytes and only takes and gives
+            // back a reader level for each level of its type. Leave those out
+            // unless one would pass the level limit, which the item by item
+            // read below reports where the reference does.
+            let deepest = elem_types
+                .iter()
+                .filter(|t| t.carries_no_data())
+                .map(SigmaType::depth)
+                .max()
+                .unwrap_or(0);
+            let levels = r
+                .depth_floor()
+                .saturating_add(depth)
+                .saturating_add(deepest as usize);
+            if levels >= crate::opcode::MAX_EXPR_DEPTH {
+                return read_tuple_item_by_item(r, elem_types, depth);
             }
-            Ok(SigmaValue::Tuple(vals))
+            let stored = elem_types.items_with_data();
+            let mut vals = Vec::with_capacity(stored.len());
+            for i in stored {
+                vals.push(read_value_at_depth(r, &elem_types[*i as usize], depth + 1)?);
+            }
+            Ok(SigmaValue::Tuple(TupleValues::compact(elem_types, vals)))
         }
+        SigmaType::STuple(elem_types) => read_tuple_item_by_item(r, elem_types, depth),
         SigmaType::SUnit => Ok(SigmaValue::Unit),
         SigmaType::SString => {
             // `getUIntExact`, then `getBytes(size)` (CoreDataSerializer.scala:
@@ -737,7 +812,11 @@ fn read_value_in_frame(
             // keeps it as `ErgoHeader.bytes`.
             let slice = r.data_slice(start, end);
             let id = *ergo_primitives::digest::blake2b256(slice).as_bytes();
-            Ok(SigmaValue::Header(Box::new(h), id, Some(slice.into())))
+            Ok(SigmaValue::Header(
+                Box::new(h),
+                id.into(),
+                Some(slice.into()),
+            ))
         }
         SigmaType::SFunc { .. } => Err(ReadError::SigmaValidation {
             rule_id: 1009,
@@ -764,6 +843,18 @@ fn read_value_in_frame(
             "Not defined DataSerializer for type {tpe:?} (Scala SerializerException)"
         ))),
     }
+}
+
+fn read_tuple_item_by_item(
+    r: &mut VlqReader,
+    elem_types: &[SigmaType],
+    depth: usize,
+) -> Result<SigmaValue, ReadError> {
+    let mut vals = Vec::with_capacity(elem_types.len());
+    for t in elem_types {
+        vals.push(read_value_at_depth(r, t, depth + 1)?);
+    }
+    Ok(SigmaValue::Tuple(vals.into()))
 }
 
 /// Decode a standalone SigmaBoolean with the reference recursion bound.
@@ -858,8 +949,8 @@ mod tests {
 
     #[test]
     fn roundtrip_tuple_int_long() {
-        let tpe = SigmaType::STuple(vec![SigmaType::SInt, SigmaType::SLong]);
-        let val = SigmaValue::Tuple(vec![SigmaValue::Int(42), SigmaValue::Long(-1)]);
+        let tpe = SigmaType::tuple(vec![SigmaType::SInt, SigmaType::SLong]);
+        let val = SigmaValue::Tuple(vec![SigmaValue::Int(42), SigmaValue::Long(-1)].into());
         roundtrip_value(&tpe, &val);
     }
 
@@ -869,8 +960,8 @@ mod tests {
         // bare `zip` would silently truncate to the shorter side and
         // emit a malformed 2-element encoding; the arity guard must
         // reject it, and reject it before writing any bytes.
-        let tpe = SigmaType::STuple(vec![SigmaType::SInt, SigmaType::SLong, SigmaType::SByte]);
-        let val = SigmaValue::Tuple(vec![SigmaValue::Int(1), SigmaValue::Long(2)]);
+        let tpe = SigmaType::tuple(vec![SigmaType::SInt, SigmaType::SLong, SigmaType::SByte]);
+        let val = SigmaValue::Tuple(vec![SigmaValue::Int(1), SigmaValue::Long(2)].into());
         let mut w = VlqWriter::new();
         let err = write_value(&mut w, &tpe, &val).unwrap_err();
         assert!(
@@ -892,7 +983,7 @@ mod tests {
 
     #[test]
     fn constant_roundtrip_coll_byte() {
-        let tpe = SigmaType::SColl(Box::new(SigmaType::SByte));
+        let tpe = SigmaType::coll(SigmaType::SByte);
         let val = SigmaValue::Coll(CollValue::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]));
         roundtrip_constant(&tpe, &val);
     }
@@ -900,21 +991,21 @@ mod tests {
     #[test]
     fn constant_roundtrip_sigma_prop() {
         let tpe = SigmaType::SSigmaProp;
-        let val = SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(fake_ge(0x55)));
+        let val = SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(fake_ge(0x55)).into());
         roundtrip_constant(&tpe, &val);
     }
 
     #[test]
     fn constant_roundtrip_option_long() {
-        let tpe = SigmaType::SOption(Box::new(SigmaType::SLong));
+        let tpe = SigmaType::option(SigmaType::SLong);
         let val = SigmaValue::Opt(Some(Box::new(SigmaValue::Long(i64::MAX))));
         roundtrip_constant(&tpe, &val);
     }
 
     #[test]
     fn constant_roundtrip_tuple() {
-        let tpe = SigmaType::STuple(vec![SigmaType::SInt, SigmaType::SLong]);
-        let val = SigmaValue::Tuple(vec![SigmaValue::Int(-1), SigmaValue::Long(999)]);
+        let tpe = SigmaType::tuple(vec![SigmaType::SInt, SigmaType::SLong]);
+        let val = SigmaValue::Tuple(vec![SigmaValue::Int(-1), SigmaValue::Long(999)].into());
         roundtrip_constant(&tpe, &val);
     }
 
@@ -941,7 +1032,7 @@ mod tests {
 
     #[test]
     fn constant_roundtrip_coll_boolean() {
-        let tpe = SigmaType::SColl(Box::new(SigmaType::SBoolean));
+        let tpe = SigmaType::coll(SigmaType::SBoolean);
         let val = SigmaValue::Coll(CollValue::BoolBits(vec![true, false, true]));
         roundtrip_constant(&tpe, &val);
     }
@@ -1031,7 +1122,7 @@ mod tests {
             write_value(
                 &mut w,
                 &SigmaType::SHeader,
-                &SigmaValue::Header(Box::new(h.clone()), [0; 32], None),
+                &SigmaValue::Header(Box::new(h.clone()), ([0; 32]).into(), None),
             )
             .unwrap();
             w.result()
@@ -1059,7 +1150,7 @@ mod tests {
                 panic!("expected a header with its slice, got {value:?}");
             };
             assert_eq!(&slice[..], &received[..]);
-            assert_eq!(*id, *blake2b256(received).as_bytes());
+            assert_eq!(*id, (*blake2b256(received).as_bytes()).into());
             let mut w = VlqWriter::new();
             write_value(&mut w, &SigmaType::SHeader, &value).unwrap();
             assert_eq!(&w.result(), canonical);
@@ -1070,7 +1161,7 @@ mod tests {
             coll.extend_from_slice(received);
         }
         let mut r = VlqReader::new(&coll);
-        let value = read_value(&mut r, &SigmaType::SColl(Box::new(SigmaType::SHeader))).unwrap();
+        let value = read_value(&mut r, &SigmaType::coll(SigmaType::SHeader)).unwrap();
         assert!(r.is_empty());
         let SigmaValue::Coll(CollValue::Values(items)) = value else {
             panic!("expected a Coll of values, got {value:?}");

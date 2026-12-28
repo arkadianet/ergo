@@ -5,8 +5,8 @@
 use ergo_primitives::reader::{ReadError, VlqReader};
 
 use super::{
-    embeddable_gate_version, prim_from_code, SigmaType, FUNC_CODE, MAX_TYPE_DEPTH, PRIM_RANGE,
-    SANY_CODE, SAVL_TREE_CODE, SBOX_CODE, SCONTEXT_CODE, SGLOBAL_CODE, SHEADER_CODE,
+    embeddable_gate_version, prim_from_code, SigmaType, TypeRef, FUNC_CODE, MAX_TYPE_DEPTH,
+    PRIM_RANGE, SANY_CODE, SAVL_TREE_CODE, SBOX_CODE, SCONTEXT_CODE, SGLOBAL_CODE, SHEADER_CODE,
     SPREHEADER_CODE, SSTRING_CODE, STYPEVAR_CODE, SUNIT_CODE, TUPLE_CODE,
 };
 
@@ -16,7 +16,8 @@ use super::{
 /// native stack, so a descriptor as deep as `MAX_TYPE_DEPTH` allows cannot
 /// overflow the reader. Items are read in exactly the order Scala's recursive
 /// `TypeSerializer.deserialize` reads them, and every error is raised at the
-/// same point of that order.
+/// same point of that order. Rule 1021 ([`SigmaType::is_within_limits`]) is
+/// applied to each compound type once its parts are read.
 pub fn read_type(r: &mut VlqReader) -> Result<SigmaType, ReadError> {
     let byte = r.get_u8()?;
     decode_type(r, byte)
@@ -31,7 +32,7 @@ pub fn decode_type(r: &mut VlqReader, first: u8) -> Result<SigmaType, ReadError>
     let mut depth = 0usize;
     loop {
         let mut done = match decode_one(r, byte, depth, gate_v)? {
-            Step::Done(t) => t,
+            Step::Done(t) => within_limits(t)?,
             Step::Open(frame) => {
                 depth = frame.child_depth;
                 stack.push(frame);
@@ -45,7 +46,7 @@ pub fn decode_type(r: &mut VlqReader, first: u8) -> Result<SigmaType, ReadError>
                 return Ok(done);
             };
             match frame.accept(r, done, gate_v)? {
-                Some(t) => done = t,
+                Some(t) => done = within_limits(t)?,
                 None => {
                     depth = frame.child_depth;
                     stack.push(frame);
@@ -54,6 +55,18 @@ pub fn decode_type(r: &mut VlqReader, first: u8) -> Result<SigmaType, ReadError>
                 }
             }
         }
+    }
+}
+
+/// Rule 1021 on a type just built. sigma-state throws a `SerializerException`,
+/// which no enclosing script keeps itself unparsed for.
+fn within_limits(t: SigmaType) -> Result<SigmaType, ReadError> {
+    if t.is_within_limits() {
+        Ok(t)
+    } else {
+        Err(ReadError::HardReject(
+            "type descriptor exceeds the depth or size limit (rule 1021)".into(),
+        ))
     }
 }
 
@@ -101,7 +114,7 @@ enum FrameKind {
     Func {
         t_dom: Vec<SigmaType>,
         remaining_dom: usize,
-        t_range: Option<Box<SigmaType>>,
+        t_range: Option<TypeRef>,
         tpe_params: Vec<SigmaType>,
         remaining_params: usize,
     },
@@ -131,7 +144,7 @@ impl Frame {
                 if let Some(prim_id) = then_prim.take() {
                     items.push(prim_from_code(prim_id, gate_v)?);
                 }
-                Ok(Some(SigmaType::STuple(std::mem::take(items))))
+                Ok(Some(SigmaType::tuple(std::mem::take(items))))
             }
             FrameKind::Func {
                 t_dom,
@@ -146,7 +159,7 @@ impl Frame {
                     return Ok(None);
                 }
                 if t_range.is_none() {
-                    *t_range = Some(Box::new(child));
+                    *t_range = Some(child.into());
                     *remaining_params = r.get_u8()? as usize;
                 } else {
                     if !matches!(child, SigmaType::STypeVar(_)) {
@@ -161,11 +174,11 @@ impl Frame {
                     return Ok(None);
                 }
                 Ok(Some(SigmaType::SFunc {
-                    t_dom: std::mem::take(t_dom),
+                    t_dom: std::mem::take(t_dom).into(),
                     t_range: t_range
                         .take()
                         .expect("the range is read before the parameters"),
-                    tpe_params: std::mem::take(tpe_params),
+                    tpe_params: std::mem::take(tpe_params).into(),
                 }))
             }
         }
@@ -175,7 +188,7 @@ impl Frame {
 /// A tuple frame expecting `count` items, or the empty tuple at once.
 fn open_tuple(child_depth: usize, count: usize) -> Step {
     if count == 0 {
-        return Step::Done(SigmaType::STuple(Vec::new()));
+        return Step::Done(SigmaType::STuple(Default::default()));
     }
     // The items grow as they are read, so an untrusted count reserves
     // nothing up front: a chain of frames each declaring 255 items and
@@ -330,31 +343,27 @@ fn decode_constructor(byte: u8, depth: usize, gate_v: u8) -> Result<Step, ReadEr
         }))
     };
     let prim = || prim_from_code(prim_id, gate_v);
-    let coll = |t| SigmaType::SColl(Box::new(t));
-    let option = |t| SigmaType::SOption(Box::new(t));
+    let coll = SigmaType::coll;
+    let option = SigmaType::option;
 
     match (constr_id, prim_id) {
         // constrId 1: Coll[T]
-        (1, 0) => wrap(next, |t| SigmaType::SColl(Box::new(t))),
+        (1, 0) => wrap(next, SigmaType::coll),
         (1, _) => Ok(Step::Done(coll(prim()?))),
 
         // getArgType makes only ONE recursive call, even when the compact
         // constructor creates two collection layers. Embedded primitives make
         // no recursive call at all. Deliberately retain this wire-shape limit.
         // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/core/shared/src/main/scala/sigma/serialization/TypeSerializer.scala#L150-L163
-        (2, 0) => wrap(next, |t| {
-            SigmaType::SColl(Box::new(SigmaType::SColl(Box::new(t))))
-        }),
+        (2, 0) => wrap(next, |t| SigmaType::coll(SigmaType::coll(t))),
         (2, _) => Ok(Step::Done(coll(coll(prim()?)))),
 
         // constrId 3: Option[T]
-        (3, 0) => wrap(next, |t| SigmaType::SOption(Box::new(t))),
+        (3, 0) => wrap(next, SigmaType::option),
         (3, _) => Ok(Step::Done(option(prim()?))),
 
         // Option[Coll[T]] also makes just one getArgType recursive call.
-        (4, 0) => wrap(next, |t| {
-            SigmaType::SOption(Box::new(SigmaType::SColl(Box::new(t))))
-        }),
+        (4, 0) => wrap(next, |t| SigmaType::option(SigmaType::coll(t))),
         (4, _) => Ok(Step::Done(option(coll(prim()?)))),
 
         // constrId 5: general pair (primId 0), or `(prim, T)`: the embeddable
@@ -391,7 +400,7 @@ fn decode_constructor(byte: u8, depth: usize, gate_v: u8) -> Result<Step, ReadEr
         (7, 0) => Ok(open_tuple(next, 4)),
         (7, _) => {
             let t = prim()?;
-            Ok(Step::Done(SigmaType::STuple(vec![t.clone(), t])))
+            Ok(Step::Done(SigmaType::tuple(vec![t.clone(), t])))
         }
 
         _ => Err(ReadError::InvalidData(format!(
@@ -456,19 +465,17 @@ mod tests {
             SigmaType::SGroupElement,
             SigmaType::SSigmaProp,
         ] {
-            roundtrip(&SigmaType::SColl(Box::new(inner)));
+            roundtrip(&SigmaType::coll(inner));
         }
     }
 
     #[test]
     fn roundtrip_coll_nested() {
         // Coll[Coll[Byte]] — constrId 2
-        roundtrip(&SigmaType::SColl(Box::new(SigmaType::SColl(Box::new(
-            SigmaType::SByte,
-        )))));
+        roundtrip(&SigmaType::coll(SigmaType::coll(SigmaType::SByte)));
         // Coll[SBox] — constrId 1, primId 0
-        roundtrip(&SigmaType::SColl(Box::new(SigmaType::SBox)));
-        roundtrip(&SigmaType::SColl(Box::new(SigmaType::SAvlTree)));
+        roundtrip(&SigmaType::coll(SigmaType::SBox));
+        roundtrip(&SigmaType::coll(SigmaType::SAvlTree));
     }
 
     #[test]
@@ -479,56 +486,54 @@ mod tests {
             SigmaType::SInt,
             SigmaType::SLong,
         ] {
-            roundtrip(&SigmaType::SOption(Box::new(inner)));
+            roundtrip(&SigmaType::option(inner));
         }
     }
 
     #[test]
     fn roundtrip_option_nested() {
         // Option[Coll[Int]] — constrId 4
-        roundtrip(&SigmaType::SOption(Box::new(SigmaType::SColl(Box::new(
-            SigmaType::SInt,
-        )))));
+        roundtrip(&SigmaType::option(SigmaType::coll(SigmaType::SInt)));
         // Option[SBox] — constrId 3, primId 0
-        roundtrip(&SigmaType::SOption(Box::new(SigmaType::SBox)));
+        roundtrip(&SigmaType::option(SigmaType::SBox));
     }
 
     #[test]
     fn roundtrip_pair() {
-        roundtrip(&SigmaType::STuple(vec![SigmaType::SInt, SigmaType::SLong]));
-        roundtrip(&SigmaType::STuple(vec![
-            SigmaType::SColl(Box::new(SigmaType::SByte)),
+        roundtrip(&SigmaType::tuple(vec![SigmaType::SInt, SigmaType::SLong]));
+        roundtrip(&SigmaType::tuple(vec![
+            SigmaType::coll(SigmaType::SByte),
             SigmaType::SInt,
         ]));
     }
 
     #[test]
     fn roundtrip_pair_symmetric() {
-        roundtrip(&SigmaType::STuple(vec![SigmaType::SInt, SigmaType::SInt]));
-        roundtrip(&SigmaType::STuple(vec![SigmaType::SLong, SigmaType::SLong]));
+        roundtrip(&SigmaType::tuple(vec![SigmaType::SInt, SigmaType::SInt]));
+        roundtrip(&SigmaType::tuple(vec![SigmaType::SLong, SigmaType::SLong]));
     }
 
     #[test]
     fn roundtrip_pair_second_embed() {
-        roundtrip(&SigmaType::STuple(vec![SigmaType::SBox, SigmaType::SInt]));
+        roundtrip(&SigmaType::tuple(vec![SigmaType::SBox, SigmaType::SInt]));
     }
 
     #[test]
     fn roundtrip_nested_pair() {
         // (Int, (Long, Byte))
-        let inner = SigmaType::STuple(vec![SigmaType::SLong, SigmaType::SByte]);
-        roundtrip(&SigmaType::STuple(vec![SigmaType::SInt, inner]));
+        let inner = SigmaType::tuple(vec![SigmaType::SLong, SigmaType::SByte]);
+        roundtrip(&SigmaType::tuple(vec![SigmaType::SInt, inner]));
     }
 
     #[test]
     fn roundtrip_triple() {
-        roundtrip(&SigmaType::STuple(vec![
+        roundtrip(&SigmaType::tuple(vec![
             SigmaType::SInt,
             SigmaType::SLong,
             SigmaType::SByte,
         ]));
         // Non-embeddable first element
-        roundtrip(&SigmaType::STuple(vec![
+        roundtrip(&SigmaType::tuple(vec![
             SigmaType::SBox,
             SigmaType::SInt,
             SigmaType::SLong,
@@ -537,14 +542,14 @@ mod tests {
 
     #[test]
     fn roundtrip_quad() {
-        roundtrip(&SigmaType::STuple(vec![
+        roundtrip(&SigmaType::tuple(vec![
             SigmaType::SBoolean,
             SigmaType::SByte,
             SigmaType::SInt,
             SigmaType::SLong,
         ]));
         // Non-embeddable first element
-        roundtrip(&SigmaType::STuple(vec![
+        roundtrip(&SigmaType::tuple(vec![
             SigmaType::SAvlTree,
             SigmaType::SInt,
             SigmaType::SLong,
@@ -554,7 +559,7 @@ mod tests {
 
     #[test]
     fn roundtrip_general_tuple_5() {
-        roundtrip(&SigmaType::STuple(vec![
+        roundtrip(&SigmaType::tuple(vec![
             SigmaType::SBoolean,
             SigmaType::SByte,
             SigmaType::SShort,
@@ -566,26 +571,26 @@ mod tests {
     #[test]
     fn roundtrip_func() {
         roundtrip(&SigmaType::SFunc {
-            t_dom: vec![SigmaType::SInt],
-            t_range: Box::new(SigmaType::SLong),
-            tpe_params: vec![],
+            t_dom: vec![SigmaType::SInt].into(),
+            t_range: SigmaType::SLong.into(),
+            tpe_params: Default::default(),
         });
         roundtrip(&SigmaType::SFunc {
-            t_dom: vec![SigmaType::SInt, SigmaType::SLong],
-            t_range: Box::new(SigmaType::SBoolean),
-            tpe_params: vec![],
+            t_dom: vec![SigmaType::SInt, SigmaType::SLong].into(),
+            t_range: SigmaType::SBoolean.into(),
+            tpe_params: Default::default(),
         });
         // Non-embeddable domain
         roundtrip(&SigmaType::SFunc {
-            t_dom: vec![SigmaType::SBox],
-            t_range: Box::new(SigmaType::SInt),
-            tpe_params: vec![],
+            t_dom: vec![SigmaType::SBox].into(),
+            t_range: SigmaType::SInt.into(),
+            tpe_params: Default::default(),
         });
         // Generic function type: tpeParams carried after the range.
         roundtrip(&SigmaType::SFunc {
-            t_dom: vec![SigmaType::STypeVar("T".into())],
-            t_range: Box::new(SigmaType::STypeVar("T".into())),
-            tpe_params: vec![SigmaType::STypeVar("T".into())],
+            t_dom: vec![SigmaType::STypeVar("T".into())].into(),
+            t_range: SigmaType::STypeVar("T".into()).into(),
+            tpe_params: vec![SigmaType::STypeVar("T".into())].into(),
         });
     }
 
@@ -752,17 +757,44 @@ mod tests {
 
     #[test]
     fn read_type_compact_nested_coll_counts_recursive_calls() {
-        // Eight compact constructors make eight recursive calls while
-        // constructing 16 collection layers. The embedded terminal adds none.
-        let mut bytes = vec![0x18u8; MAX_TYPE_DEPTH];
-        bytes.push(0x0E);
-        let mut r = VlqReader::new(&bytes);
-        assert!(read_type(&mut r).is_ok(), "the last item sits at the guard");
-        bytes.insert(0, 0x18);
-        let mut r = VlqReader::new(&bytes);
+        // Each compact constructor makes one recursive call for its two
+        // collection layers, and the embedded terminal none. Five of them give
+        // the ten layers a type can have (rule 1021), one more layer is
+        // refused once the type is read, and a ninth call before that.
+        let nested = |constructors: usize, terminal: u8| {
+            let mut bytes = vec![0x18u8; constructors];
+            bytes.push(terminal);
+            read_type(&mut VlqReader::new(&bytes))
+        };
+        let ten = (0..10).fold(SigmaType::SBox, |t, _| SigmaType::coll(t));
+        assert_eq!(nested(5, 0x63).unwrap(), ten);
+        for (constructors, terminal) in [(5, 0x0E), (MAX_TYPE_DEPTH, 0x0E)] {
+            let read = nested(constructors, terminal);
+            assert!(matches!(read, Err(ReadError::HardReject(_))), "{read:?}");
+        }
         assert!(matches!(
-            read_type(&mut r),
+            nested(MAX_TYPE_DEPTH + 1, 0x0E),
             Err(ReadError::DepthLimitExceeded { max: 8 })
+        ));
+    }
+
+    /// Rule 1021 by size: 128 types written out in full, however they are
+    /// arranged, and the parts of a refused type are read first.
+    #[test]
+    fn read_type_counts_every_type_written_out() {
+        let tuple = |items: usize| [vec![0x60, items as u8], vec![0x04; items]].concat();
+        let read = |bytes: &[u8]| read_type(&mut VlqReader::new(bytes));
+        assert_eq!(read(&tuple(127)).unwrap().written_size(), 128);
+        assert!(matches!(read(&tuple(128)), Err(ReadError::HardReject(_))));
+        let pair = |a: usize, b: usize| [vec![0x3C], tuple(a), tuple(b)].concat();
+        assert_eq!(read(&pair(62, 63)).unwrap().written_size(), 128);
+        assert!(matches!(read(&pair(63, 63)), Err(ReadError::HardReject(_))));
+        // The last item is no type: its error comes first.
+        let mut bytes = tuple(200);
+        *bytes.last_mut().unwrap() = 0x6B;
+        assert!(matches!(
+            read(&bytes),
+            Err(ReadError::SigmaValidation { rule_id: 1008, .. })
         ));
     }
 
@@ -828,10 +860,10 @@ mod tests {
     #[test]
     fn read_type_general_tuple_arity_zero_and_one_accept() {
         for (bytes, want) in [
-            (&[0x60u8, 0x00][..], SigmaType::STuple(vec![])),
+            (&[0x60u8, 0x00][..], SigmaType::tuple(vec![])),
             (
                 &[0x60u8, 0x01, 0x04][..],
-                SigmaType::STuple(vec![SigmaType::SInt]),
+                SigmaType::tuple(vec![SigmaType::SInt]),
             ),
         ] {
             let mut r = VlqReader::new(bytes);

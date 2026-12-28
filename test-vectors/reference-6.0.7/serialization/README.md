@@ -5,6 +5,10 @@ section identifiers also use ergo-core 6.0.7. Positive controls accompany parse
 and serialization failures. These files pin reference behavior; costs are block
 cost units, and rejected transactions have no recorded cost.
 
+The same oracles run on ergo 6.0.9 (v6.0.9-candidate ec2e69c5e4) give the same
+verdicts and identifiers but for `out-upcast-v1-sized` in `relations`, whose
+row holds the 6.0.9 result.
+
 | Fixture family | Coverage |
 | --- | --- |
 | `readers-receivers`, `receiver-types` | Constructor receiver/type reads, root types, sized and sizeless trees, registers, context extensions, nested boxes, production outputs |

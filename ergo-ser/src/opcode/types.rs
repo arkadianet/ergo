@@ -889,9 +889,9 @@ mod tests {
         };
         for (operand, expected) in [
             (flags, SigmaType::SByte),
-            (digest, SigmaType::SColl(Box::new(SigmaType::SByte))),
+            (digest, SigmaType::coll(SigmaType::SByte)),
             (key_length, SigmaType::SInt),
-            (value_length, SigmaType::SOption(Box::new(SigmaType::SInt))),
+            (value_length, SigmaType::option(SigmaType::SInt)),
         ] {
             assert!(matches!(operand.as_ref(), Expr::Const { tpe, .. } if *tpe == expected));
         }

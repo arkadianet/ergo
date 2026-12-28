@@ -90,65 +90,11 @@ impl BatchAVLVerifier {
             0
         };
 
-        // Now reconstruct the tree from the proof, which has the post order traversal
-        // of the tree
-        let mut num_nodes = 0;
-        let mut i: usize = 0;
-        let mut previous_leaf: Option<NodeId> = None;
-        let mut stack: Vec<NodeId> = Vec::new();
-        let key_length = self.base.tree.key_length;
-        while self.proof[i] != END_OF_TREE_IN_PACKAGED_PROOF {
-            let n = self.proof[i];
-            i += 1;
-            num_nodes += 1;
-            ensure!(self.max_num_operations.is_none() || num_nodes <= max_nodes);
-            match n {
-                LABEL_IN_PACKAGED_PROOF => {
-                    let mut label: Digest32 = Default::default();
-                    label.copy_from_slice(&self.proof[i..i + DIGEST_LENGTH]);
-                    i += DIGEST_LENGTH;
-                    stack.push(Node::new_label(&label));
-                    previous_leaf = None;
-                }
-                LEAF_IN_PACKAGED_PROOF => {
-                    let key = if let Some(prev) = previous_leaf {
-                        Bytes::copy_from_slice(&self.base.tree.next_node_key(&prev))
-                    } else {
-                        let start = i;
-                        i += self.base.tree.key_length;
-                        Bytes::copy_from_slice(&self.proof[start..i])
-                    };
-                    let next_leaf_key = Bytes::copy_from_slice(&self.proof[i..i + key_length]);
-                    i += key_length;
-                    let value_length = self.base.tree.value_length.unwrap_or_else(|| {
-                        let vl = BigEndian::read_u32(&self.proof[i..i + 4]) as usize;
-                        i += 4;
-                        vl
-                    });
-                    ensure!(
-                        value_length <= MAX_VALUE_LENGTH,
-                        "value length {} exceeds maximum",
-                        value_length
-                    );
-                    let value = Bytes::copy_from_slice(&self.proof[i..i + value_length]);
-                    i += value_length;
-                    let leaf = LeafNode::new(&key, &value, &next_leaf_key);
-                    stack.push(leaf.clone());
-                    previous_leaf = Some(leaf);
-                }
-                _ => {
-                    let right = stack.pop().unwrap();
-                    let left = stack.pop().unwrap();
-                    stack.push(InternalNode::new(None, &left, &right, n as Balance));
-                }
-            }
-        }
-
-        ensure!(stack.len() == 1);
-        let root = stack.pop().unwrap();
+        let limit = self.max_num_operations.map(|_| max_nodes);
+        let (root, packed_length) = unpack_tree(&self.proof, &self.base.tree, limit)?;
         ensure!(starting_digest.starts_with(&self.base.tree.label(&root)));
         self.base.tree.root = Some(root);
-        self.directions_index = (i + 1) * 8; // Directions start right after the packed tree, which we just finished
+        self.directions_index = packed_length * 8; // Directions start right after the packed tree
         Ok(())
     }
 
@@ -179,6 +125,127 @@ impl BatchAVLVerifier {
             self.base.tree.height = 0;
         }
         res
+    }
+}
+
+/// Rebuild the tree a proof starts with, a post order traversal of it. Returns
+/// its root and the bytes read, the end marker included.
+fn unpack_tree(
+    proof: &SerializedAdProof,
+    tree: &AVLTree,
+    max_nodes: Option<usize>,
+) -> Result<(NodeId, usize)> {
+    let mut num_nodes = 0;
+    let mut i: usize = 0;
+    let mut previous_leaf: Option<NodeId> = None;
+    let mut stack: Vec<NodeId> = Vec::new();
+    let key_length = tree.key_length;
+    while proof[i] != END_OF_TREE_IN_PACKAGED_PROOF {
+        let n = proof[i];
+        i += 1;
+        num_nodes += 1;
+        ensure!(max_nodes.map_or(true, |max| num_nodes <= max));
+        match n {
+            LABEL_IN_PACKAGED_PROOF => {
+                let mut label: Digest32 = Default::default();
+                label.copy_from_slice(&proof[i..i + DIGEST_LENGTH]);
+                i += DIGEST_LENGTH;
+                stack.push(Node::new_label(&label));
+                previous_leaf = None;
+            }
+            LEAF_IN_PACKAGED_PROOF => {
+                let key = if let Some(prev) = previous_leaf {
+                    Bytes::copy_from_slice(&tree.next_node_key(&prev))
+                } else {
+                    let start = i;
+                    i += tree.key_length;
+                    Bytes::copy_from_slice(&proof[start..i])
+                };
+                let next_leaf_key = Bytes::copy_from_slice(&proof[i..i + key_length]);
+                i += key_length;
+                let value_length = tree.value_length.unwrap_or_else(|| {
+                    let vl = BigEndian::read_u32(&proof[i..i + 4]) as usize;
+                    i += 4;
+                    vl
+                });
+                ensure!(
+                    value_length <= MAX_VALUE_LENGTH,
+                    "value length {} exceeds maximum",
+                    value_length
+                );
+                let value = Bytes::copy_from_slice(&proof[i..i + value_length]);
+                i += value_length;
+                let leaf = LeafNode::new(&key, &value, &next_leaf_key);
+                stack.push(leaf.clone());
+                previous_leaf = Some(leaf);
+            }
+            _ => {
+                let right = stack.pop().unwrap();
+                let left = stack.pop().unwrap();
+                stack.push(InternalNode::new(None, &left, &right, n as Balance));
+            }
+        }
+    }
+
+    ensure!(stack.len() == 1);
+    Ok((stack.pop().unwrap(), i + 1))
+}
+
+/// The tree packed at the start of a proof, for any number of verifiers.
+///
+/// Unpacking and labelling the tree is most of the work of a new verifier.
+/// The nodes here are marked as not new, so an operation copies the nodes it
+/// changes instead of writing to them, and verifiers started from one tree do
+/// not see each other's changes.
+pub struct UnpackedTree {
+    tree: AVLTree,
+    label: Digest32,
+    /// Bytes of the proof the tree was read from; the directions follow.
+    packed_length: usize,
+}
+
+impl UnpackedTree {
+    /// Unpack the tree of `proof` as [`BatchAVLVerifier::new`] does, without
+    /// a bound on its nodes. `tree` gives the key and value lengths.
+    pub fn new(proof: &SerializedAdProof, mut tree: AVLTree) -> Result<UnpackedTree> {
+        ensure!(tree.key_length > 0);
+        let (root, packed_length) = unpack_tree(proof, &tree, None)?;
+        let label = tree.label(&root);
+        Node::share(&root);
+        tree.root = Some(root);
+        Ok(UnpackedTree {
+            tree,
+            label,
+            packed_length,
+        })
+    }
+
+    /// Bytes of the proof the tree was read from. A proof that starts with
+    /// the same bytes holds the same tree.
+    pub fn packed_length(&self) -> usize {
+        self.packed_length
+    }
+
+    /// The verifier [`BatchAVLVerifier::new`] builds for `proof`, which must
+    /// start with the bytes this tree was unpacked from.
+    pub fn verifier(
+        &self,
+        starting_digest: &ADDigest,
+        proof: &SerializedAdProof,
+    ) -> Result<BatchAVLVerifier> {
+        ensure!(starting_digest.len() == DIGEST_LENGTH + 1);
+        ensure!(starting_digest.starts_with(&self.label));
+        let mut tree = self.tree.clone();
+        tree.height = starting_digest[DIGEST_LENGTH] as usize;
+        Ok(BatchAVLVerifier {
+            proof: proof.clone(),
+            max_num_operations: None,
+            max_deletes: None,
+            base: AuthenticatedTreeOpsBase::new(tree, false),
+            directions_index: self.packed_length * 8,
+            last_right_step: 0,
+            replay_index: 0,
+        })
     }
 }
 

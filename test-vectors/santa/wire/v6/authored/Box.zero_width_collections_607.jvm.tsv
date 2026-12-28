@@ -105,4 +105,4 @@ segregated-zero-unsized	REJECT SerializerException
 segregated-zero-sized-v0	ACCEPT 1806010c620008d3
 segregated-zero-sized-v3	ACCEPT 1b06010c620008d3
 ast-unit-collection-unsized-control	ACCEPT 00d193830062830062
-ast-unit-collection-sized-v3-control	ACCEPT 0b08d193830062830062
+ast-unit-collection-sized-v3-control	REJECT SerializerException

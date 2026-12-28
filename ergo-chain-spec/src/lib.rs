@@ -605,6 +605,38 @@ pub struct BootstrapParams {
     pub checkpoint: Option<(u32, [u8; 32])>,
 }
 
+/// Lowest difficulty and height a NiPoPoW proof offered for bootstrap may
+/// show. Local policy of the opt-in NiPoPoW bootstrap, not a block rule: a
+/// proof below it is not used, and the node falls back to ordinary header
+/// sync if it is offered nothing else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PopowProofFloor {
+    /// Height-1 header id of the chain the values were taken from. The floor
+    /// does not apply to a chain with another genesis.
+    pub genesis_id: [u8; 32],
+    /// Lowest height of a proof's suffix head.
+    pub min_suffix_height: u32,
+    /// Lowest difficulty the suffix headers and the difficulty
+    /// recalculation headers before them may declare.
+    pub min_difficulty: u64,
+}
+
+impl PopowProofFloor {
+    /// Mainnet floor. The lowest mainnet difficulty between heights 100,000
+    /// and 1,927,190 was 3.28e13, leaving out the first epochs after the
+    /// v2 activation; the floor is about an eighth of it, so difficulty can
+    /// fall a good deal further before proofs are declined.
+    pub fn mainnet() -> Option<Self> {
+        GenesisParams::mainnet()
+            .header_id
+            .map(|genesis_id| PopowProofFloor {
+                genesis_id,
+                min_suffix_height: 1_800_000,
+                min_difficulty: 1 << 42,
+            })
+    }
+}
+
 /// Aggregate of every network-specific parameter group: the single
 /// source of truth for "what does this network look like." Constructed
 /// once at node startup via [`ChainSpec::for_network`] and threaded as
@@ -635,6 +667,9 @@ pub struct ChainSpec {
     pub block_timing: BlockTimingParams,
     /// Seed peers and the optional script-validation checkpoint.
     pub bootstrap: BootstrapParams,
+    /// Floor for NiPoPoW bootstrap proofs. `None` on testnet, whose
+    /// difficulty at times falls to one, and on private chains.
+    pub popow_proof_floor: Option<PopowProofFloor>,
 }
 
 impl ChainSpec {
@@ -651,6 +686,7 @@ impl ChainSpec {
             genesis: GenesisParams::mainnet(),
             block_timing: BlockTimingParams::mainnet(),
             bootstrap: BootstrapParams::mainnet(),
+            popow_proof_floor: PopowProofFloor::mainnet(),
         }
     }
 
@@ -669,6 +705,7 @@ impl ChainSpec {
             genesis: GenesisParams::testnet(),
             block_timing: BlockTimingParams::testnet(),
             bootstrap: BootstrapParams::testnet(),
+            popow_proof_floor: None,
         }
     }
 
@@ -694,6 +731,7 @@ impl ChainSpec {
                 seed_peers: Vec::new(),
                 checkpoint: None,
             },
+            popow_proof_floor: None,
         }
     }
 

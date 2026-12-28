@@ -137,11 +137,12 @@ pub struct VlqReader<'a> {
     /// Opt-in header byte ranges for codec diagnostics; absent in node readers.
     header_spans: Option<Vec<(usize, usize)>>,
     /// Trees kept unparsed (soft-fork wraps) so far on this reader, nested
-    /// ones included. A tree's body is parsed before it is given up, on
-    /// whatever bytes follow, so a parse during which this count moved may
-    /// have depended on bytes past the ones it consumed. See
-    /// [`degraded_trees`](Self::degraded_trees).
+    /// ones included. See [`degraded_trees`](Self::degraded_trees).
     degraded_trees: usize,
+    /// See [`left_store_reads`](Self::left_store_reads).
+    left_store_reads: usize,
+    /// See [`outer_binding_reads`](Self::outer_binding_reads).
+    outer_binding_reads: usize,
     /// Scala's `SigmaByteReader.wasDeserialize`; see
     /// [`was_deserialize`](Self::was_deserialize).
     was_deserialize: bool,
@@ -172,6 +173,8 @@ pub struct ReaderMark {
     defers_unresolved_methods: bool,
     header_spans: Option<usize>,
     degraded_trees: usize,
+    left_store_reads: usize,
+    outer_binding_reads: usize,
     was_deserialize: bool,
     binding_writes: usize,
 }
@@ -246,6 +249,9 @@ pub enum ReadError {
 /// `ValidationException`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnresolvedMethodCheckpoint {
+    /// The reader's position at the throw: after the receiver and the value
+    /// arguments, whatever the parser reads from there on.
+    pub position: usize,
     /// Group elements recorded before the throw.
     pub group_elements: usize,
     /// Container (type) code of the method.
@@ -402,6 +408,8 @@ impl<'a> VlqReader<'a> {
             strict_method_resolution: false,
             defers_unresolved_methods: false,
             degraded_trees: 0,
+            left_store_reads: 0,
+            outer_binding_reads: 0,
             was_deserialize: false,
             binding_writes: 0,
         }
@@ -430,6 +438,8 @@ impl<'a> VlqReader<'a> {
             defers_unresolved_methods,
             header_spans,
             degraded_trees,
+            left_store_reads,
+            outer_binding_reads,
             was_deserialize,
             binding_writes,
         } = self;
@@ -452,6 +462,8 @@ impl<'a> VlqReader<'a> {
             defers_unresolved_methods: *defers_unresolved_methods,
             header_spans: header_spans.as_ref().map(Vec::len),
             degraded_trees: *degraded_trees,
+            left_store_reads: *left_store_reads,
+            outer_binding_reads: *outer_binding_reads,
             was_deserialize: *was_deserialize,
             binding_writes: *binding_writes,
         }
@@ -481,6 +493,8 @@ impl<'a> VlqReader<'a> {
             defers_unresolved_methods,
             header_spans,
             degraded_trees,
+            left_store_reads,
+            outer_binding_reads,
             was_deserialize,
             binding_writes,
         } = self;
@@ -506,6 +520,8 @@ impl<'a> VlqReader<'a> {
             (None, Some(_)) => {}
         }
         *degraded_trees = mark.degraded_trees;
+        *left_store_reads = mark.left_store_reads;
+        *outer_binding_reads = mark.outer_binding_reads;
         *was_deserialize = mark.was_deserialize;
         *binding_writes = mark.binding_writes;
     }
@@ -525,6 +541,31 @@ impl<'a> VlqReader<'a> {
     /// tree read in between was parsed from exactly the bytes it consumed.
     pub fn degraded_trees(&self) -> usize {
         self.degraded_trees
+    }
+
+    /// Record `count` placeholders typed by a store that is not the one of
+    /// the tree they are in; see [`left_store_reads`](Self::left_store_reads).
+    pub fn add_left_store_reads(&mut self, count: usize) {
+        self.left_store_reads += count;
+    }
+
+    /// Placeholders read so far on this reader whose type came from a
+    /// [`ConstantStore::Unrestored`]. Only a difference of two readings is
+    /// meaningful.
+    pub fn left_store_reads(&self) -> usize {
+        self.left_store_reads
+    }
+
+    /// See [`outer_binding_reads`](Self::outer_binding_reads).
+    pub fn add_outer_binding_reads(&mut self, count: usize) {
+        self.outer_binding_reads += count;
+    }
+
+    /// Times a script read on this reader took the type of a variable from a
+    /// binding of its own reader. Only a difference of two readings is
+    /// meaningful.
+    pub fn outer_binding_reads(&self) -> usize {
+        self.outer_binding_reads
     }
 
     /// Scala's `SigmaByteReader.wasDeserialize`: set by every
@@ -682,6 +723,7 @@ impl<'a> VlqReader<'a> {
     pub fn mark_unresolved_method_checkpoint(&mut self, type_id: u8, method_id: u8) {
         if self.unresolved_method_checkpoint.is_none() {
             self.unresolved_method_checkpoint = Some(UnresolvedMethodCheckpoint {
+                position: self.pos,
                 group_elements: self.group_elements.len(),
                 type_id,
                 method_id,

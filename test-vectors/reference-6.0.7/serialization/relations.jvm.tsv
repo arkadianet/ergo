@@ -1,6 +1,7 @@
 out-upcast-gt-height-long	true	12101
 out-upcast-eq-height-long	true	12101
-out-upcast-v1-sized	true	12101
+out-upcast-v1-sized	false	null
+out-upcast-v1-sized-to-its-end	true	12101
 out-upcast-v3-sized-mixed	false	null
 out-upcast-control-int	true	12101
 out-upcast-control-explicit	true	12101

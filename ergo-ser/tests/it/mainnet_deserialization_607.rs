@@ -29,7 +29,7 @@ fn inspect_tree(tree: &ergo_tree::ErgoTree) {
 }
 
 fn inspect_value(value: &sigma_value::SigmaValue) {
-    use sigma_value::{CollValue, SigmaValue};
+    use sigma_value::SigmaValue;
     match value {
         SigmaValue::OpaqueBoxBytes(bytes) | SigmaValue::CanonicalBoxBytes { bytes, .. } => {
             let b = ergo_box::read_ergo_box(
@@ -41,14 +41,6 @@ fn inspect_value(value: &sigma_value::SigmaValue) {
                 inspect_value(&r.value);
             }
         }
-        SigmaValue::Tuple(items)
-        | SigmaValue::Coll(CollValue::Values(items))
-        | SigmaValue::ConcreteCollection { items, .. } => {
-            for x in items {
-                inspect_value(x);
-            }
-        }
-        SigmaValue::Opt(Some(x)) => inspect_value(x),
         SigmaValue::Unevaluated(expr) => {
             for (_, node) in opcode::preorder(expr) {
                 if let opcode::Expr::Const { val, .. } = node {
@@ -56,7 +48,7 @@ fn inspect_value(value: &sigma_value::SigmaValue) {
                 }
             }
         }
-        _ => (),
+        other => other.children().iter().for_each(inspect_value),
     }
 }
 

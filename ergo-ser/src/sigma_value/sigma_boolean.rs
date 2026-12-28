@@ -1,11 +1,13 @@
 //! [`SigmaBoolean`] tree wire codec (Scala `SigmaBooleanSerializer` tag
 //! layout) and the shared `MaxTreeDepth` bound on its recursion.
 
+use std::sync::Arc;
+
 use ergo_primitives::group_element::{canonical_encoding, read_group_element};
 use ergo_primitives::reader::{ReadError, VlqReader};
 use ergo_primitives::writer::VlqWriter;
 
-use super::{is_valid_cthreshold_shape, SigmaBoolean};
+use super::{is_valid_cthreshold_shape, SigmaBoolean, SigmaChildren};
 use crate::error::WriteError;
 
 // SigmaPropCodes from sigmastate-interpreter (SigmaPropCodes.scala).
@@ -85,11 +87,28 @@ pub fn write_sigma_boolean(w: &mut VlqWriter, sb: &SigmaBoolean) -> Result<(), W
 /// box register or context-extension `SigmaProp` constant) fails with a depth
 /// error.
 ///
-/// It bounds parsed propositions only. A proposition a script builds while it
-/// runs (a `Fold`-built `CAND`/`COR` chain, say) has no consensus depth bound;
-/// relay, block assembly and signing apply this one to it as local policy
-/// (`ergo_sigma::policy`).
+/// A proposition a script builds while it runs is held to the same depth
+/// (`ergo_sigma::evaluator::check_sigma_limits`).
 pub const MAX_SIGMA_TREE_DEPTH: usize = 110;
+
+/// `SigmaConstants.MaxSigmaPropSizeInBytes`, which `SigmaBoolean.totalSize`
+/// compares with a number of nodes: the children of a `Cand`, `Cor` or
+/// `Cthreshold` hold fewer than this many together. The constructors fail
+/// otherwise, for a proposition that is read as for one a script builds.
+/// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.10/core/shared/src/main/scala/sigma/data/SigmaBoolean.scala#L48-L61>
+pub const MAX_SIGMA_PROP_NODES: usize = 1024;
+
+/// Refuse a proposition its constructor would not build. `node` is complete
+/// and so were its children.
+fn check_nodes(r: &VlqReader, node: SigmaBoolean) -> Result<SigmaBoolean, ReadError> {
+    if !r.is_trusted() && !node.is_within_node_limit() {
+        return Err(ReadError::HardReject(format!(
+            "sigma proposition of {} nodes exceeds the limit",
+            node.size()
+        )));
+    }
+    Ok(node)
+}
 
 pub(super) fn read_sigma_boolean_at_depth(
     r: &mut VlqReader,
@@ -125,7 +144,7 @@ pub(super) fn read_sigma_boolean_at_depth(
 
 // Initial reservation is a resource policy, not a child-count acceptance cap.
 // Grow only after complete children are decoded; retain reference read order.
-fn initial_children(count: usize) -> Vec<SigmaBoolean> {
+fn initial_children(count: usize) -> Vec<Arc<SigmaBoolean>> {
     Vec::with_capacity(count.min(64))
 }
 
@@ -147,17 +166,17 @@ fn read_sigma_boolean_node(r: &mut VlqReader, depth: usize) -> Result<SigmaBoole
             let count = r.get_u16()? as usize;
             let mut children = initial_children(count);
             for _ in 0..count {
-                children.push(read_sigma_boolean_at_depth(r, next)?);
+                children.push(Arc::new(read_sigma_boolean_at_depth(r, next)?));
             }
-            Ok(SigmaBoolean::Cand(children.into()))
+            check_nodes(r, SigmaBoolean::Cand(SigmaChildren::shared(children)))
         }
         SIGMA_OR => {
             let count = r.get_u16()? as usize;
             let mut children = initial_children(count);
             for _ in 0..count {
-                children.push(read_sigma_boolean_at_depth(r, next)?);
+                children.push(Arc::new(read_sigma_boolean_at_depth(r, next)?));
             }
-            Ok(SigmaBoolean::Cor(children.into()))
+            check_nodes(r, SigmaBoolean::Cor(SigmaChildren::shared(children)))
         }
         SIGMA_THRESHOLD => {
             // Scala: k = r.getUShort(), n = r.getUShort(), then the n children,
@@ -169,17 +188,15 @@ fn read_sigma_boolean_node(r: &mut VlqReader, depth: usize) -> Result<SigmaBoole
             let count = r.get_u16()? as usize;
             let mut children = initial_children(count);
             for _ in 0..count {
-                children.push(read_sigma_boolean_at_depth(r, next)?);
+                children.push(Arc::new(read_sigma_boolean_at_depth(r, next)?));
             }
             if !r.is_trusted() && !is_valid_cthreshold_shape(k, count) {
                 return Err(ReadError::HardReject(format!(
                     "Cthreshold invariant requires 0 <= k <= n <= 255: k={k}, n={count}"
                 )));
             }
-            Ok(SigmaBoolean::Cthreshold {
-                k,
-                children: children.into(),
-            })
+            let children = SigmaChildren::shared(children);
+            check_nodes(r, SigmaBoolean::Cthreshold { k, children })
         }
         // Scala's `SigmaBoolean.serializer.parse` matches the tag with no
         // default case: a `MatchError`, a hard reject.
@@ -334,7 +351,7 @@ mod tests {
     #[test]
     fn roundtrip_sigma_prop_prove_dlog() {
         let sb = SigmaBoolean::ProveDlog(fake_ge(0xBB));
-        roundtrip_value(&SigmaType::SSigmaProp, &SigmaValue::SigmaProp(sb));
+        roundtrip_value(&SigmaType::SSigmaProp, &SigmaValue::SigmaProp(sb.into()));
     }
 
     #[test]
@@ -345,18 +362,18 @@ mod tests {
             u: fake_ge(0x33),
             v: fake_ge(0x44),
         };
-        roundtrip_value(&SigmaType::SSigmaProp, &SigmaValue::SigmaProp(sb));
+        roundtrip_value(&SigmaType::SSigmaProp, &SigmaValue::SigmaProp(sb.into()));
     }
 
     #[test]
     fn roundtrip_sigma_prop_trivial() {
         roundtrip_value(
             &SigmaType::SSigmaProp,
-            &SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true)),
+            &SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true).into()),
         );
         roundtrip_value(
             &SigmaType::SSigmaProp,
-            &SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(false)),
+            &SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(false).into()),
         );
     }
 
@@ -369,7 +386,7 @@ mod tests {
             ]
             .into(),
         );
-        roundtrip_value(&SigmaType::SSigmaProp, &SigmaValue::SigmaProp(sb));
+        roundtrip_value(&SigmaType::SSigmaProp, &SigmaValue::SigmaProp(sb.into()));
     }
 
     #[test]
@@ -386,7 +403,7 @@ mod tests {
             ]
             .into(),
         );
-        roundtrip_value(&SigmaType::SSigmaProp, &SigmaValue::SigmaProp(sb));
+        roundtrip_value(&SigmaType::SSigmaProp, &SigmaValue::SigmaProp(sb.into()));
     }
 
     #[test]
@@ -400,7 +417,7 @@ mod tests {
             ]
             .into(),
         };
-        roundtrip_value(&SigmaType::SSigmaProp, &SigmaValue::SigmaProp(sb));
+        roundtrip_value(&SigmaType::SSigmaProp, &SigmaValue::SigmaProp(sb.into()));
     }
 
     #[test]
@@ -410,7 +427,7 @@ mod tests {
         for _ in 0..100 {
             sb = SigmaBoolean::Cand(vec![sb].into());
         }
-        roundtrip_value(&SigmaType::SSigmaProp, &SigmaValue::SigmaProp(sb));
+        roundtrip_value(&SigmaType::SSigmaProp, &SigmaValue::SigmaProp(sb.into()));
     }
 
     #[test]
@@ -425,7 +442,12 @@ mod tests {
             sb = SigmaBoolean::Cand(vec![sb].into());
         }
         let mut w = VlqWriter::new();
-        write_value(&mut w, &SigmaType::SSigmaProp, &SigmaValue::SigmaProp(sb)).unwrap();
+        write_value(
+            &mut w,
+            &SigmaType::SSigmaProp,
+            &SigmaValue::SigmaProp(sb.into()),
+        )
+        .unwrap();
         let data = w.result();
         let mut r = VlqReader::new(&data);
         let err = read_value(&mut r, &SigmaType::SSigmaProp).unwrap_err();
@@ -445,7 +467,12 @@ mod tests {
                 sb = SigmaBoolean::Cand(vec![sb].into());
             }
             let mut w = VlqWriter::new();
-            write_value(&mut w, &SigmaType::SSigmaProp, &SigmaValue::SigmaProp(sb)).unwrap();
+            write_value(
+                &mut w,
+                &SigmaType::SSigmaProp,
+                &SigmaValue::SigmaProp(sb.into()),
+            )
+            .unwrap();
             w.result()
         };
         // 108 Cands plus DataSerializer and the leaf: 110 levels.
@@ -471,7 +498,12 @@ mod tests {
                 sb = SigmaBoolean::Cand(vec![sb].into());
             }
             let mut w = VlqWriter::new();
-            write_constant(&mut w, &SigmaType::SSigmaProp, &SigmaValue::SigmaProp(sb)).unwrap();
+            write_constant(
+                &mut w,
+                &SigmaType::SSigmaProp,
+                &SigmaValue::SigmaProp(sb.into()),
+            )
+            .unwrap();
             w.result()
         };
         let body = |n: usize, m: usize| {
@@ -555,11 +587,14 @@ mod tests {
             let bytes = cthreshold_bytes(k, n);
             let mut r = VlqReader::new(&bytes).trusted();
             let decoded = read_value(&mut r, &SigmaType::SSigmaProp).unwrap();
-            match decoded {
-                SigmaValue::SigmaProp(SigmaBoolean::Cthreshold {
+            let SigmaValue::SigmaProp(decoded) = decoded else {
+                panic!("unexpected decoded value: {decoded:?}");
+            };
+            match *decoded {
+                SigmaBoolean::Cthreshold {
                     k: decoded_k,
                     children,
-                }) => {
+                } => {
                     assert_eq!(decoded_k, k);
                     assert_eq!(children.len(), n as usize);
                 }
@@ -575,7 +610,7 @@ mod tests {
                 k,
                 children: vec![SigmaBoolean::TrivialProp(true); n].into(),
             };
-            roundtrip_value(&SigmaType::SSigmaProp, &SigmaValue::SigmaProp(sb));
+            roundtrip_value(&SigmaType::SSigmaProp, &SigmaValue::SigmaProp(sb.into()));
         }
     }
 

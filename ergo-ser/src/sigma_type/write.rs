@@ -19,6 +19,22 @@ enum Work<'a> {
     Byte(u8),
 }
 
+/// [`write_type`] under a serialization version, as sigma-state's
+/// `TypeSerializer`.
+/// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/core/shared/src/main/scala/sigma/serialization/TypeSerializer.scala#L111-L123>
+pub(crate) fn write_type_versioned(
+    w: &mut VlqWriter,
+    tpe: &SigmaType,
+    version: u8,
+) -> Result<(), WriteError> {
+    if (version as i8) < 3 && tpe.has_func() {
+        return Err(WriteError::InvalidData(
+            "SFunc type requires ErgoTree version >= 3".into(),
+        ));
+    }
+    write_type(w, tpe)
+}
+
 /// Serialize a Sigma type descriptor without recursing on the native stack.
 /// Depth is checked at the same visits as the recursive writer, including
 /// its compressed terminal forms, so reader-accepted types remain writable.
@@ -342,7 +358,7 @@ mod tests {
     }
 
     fn nested_coll(depth: usize, leaf: SigmaType) -> SigmaType {
-        (0..depth).fold(leaf, |t, _| SigmaType::SColl(Box::new(t)))
+        (0..depth).fold(leaf, |t, _| SigmaType::coll(t))
     }
 
     fn deep_wire(shape: u8, depth: usize) -> Vec<u8> {
@@ -403,7 +419,7 @@ mod tests {
                 nested_coll(MAX_TYPE_WRITE_DEPTH + 3, SigmaType::SByte),
                 // Equal compound children used to invoke unbounded derived Eq
                 // before the writer could reach its depth guard.
-                SigmaType::STuple(vec![
+                SigmaType::tuple(vec![
                     nested_coll(MAX_TYPE_WRITE_DEPTH + 4_000, SigmaType::SByte),
                     nested_coll(MAX_TYPE_WRITE_DEPTH + 4_000, SigmaType::SByte),
                 ]),
@@ -440,17 +456,17 @@ mod tests {
         ];
         leaf.prop_recursive(6, 256, 6, |inner| {
             prop_oneof![
-                inner.clone().prop_map(|t| SigmaType::SColl(Box::new(t))),
-                inner.clone().prop_map(|t| SigmaType::SOption(Box::new(t))),
-                proptest::collection::vec(inner.clone(), 2..=8).prop_map(SigmaType::STuple),
+                inner.clone().prop_map(SigmaType::coll),
+                inner.clone().prop_map(SigmaType::option),
+                proptest::collection::vec(inner.clone(), 2..=8).prop_map(SigmaType::tuple),
                 (
                     proptest::collection::vec(inner.clone(), 0..=4),
                     inner,
                     proptest::collection::vec("[A-Z]{1,4}", 0..=4)
                 )
                     .prop_map(|(t_dom, range, params)| SigmaType::SFunc {
-                        t_dom,
-                        t_range: Box::new(range),
+                        t_dom: t_dom.into(),
+                        t_range: range.into(),
                         tpe_params: params.into_iter().map(SigmaType::STypeVar).collect(),
                     }),
             ]
@@ -468,18 +484,18 @@ mod tests {
             // Deep but narrow random spines supplement the branching trees.
             for wrapper in wrappers {
                 t = match wrapper {
-                    0 => SigmaType::SColl(Box::new(t)),
-                    1 => SigmaType::SOption(Box::new(t)),
-                    2 => SigmaType::STuple(vec![SigmaType::SInt, t]),
-                    3 => SigmaType::STuple(vec![t, SigmaType::SLong]),
-                    4 => SigmaType::STuple(vec![SigmaType::SBox, t]),
-                    5 => SigmaType::STuple(vec![t, SigmaType::SUnit, SigmaType::SByte]),
+                    0 => SigmaType::coll(t),
+                    1 => SigmaType::option(t),
+                    2 => SigmaType::tuple(vec![SigmaType::SInt, t]),
+                    3 => SigmaType::tuple(vec![t, SigmaType::SLong]),
+                    4 => SigmaType::tuple(vec![SigmaType::SBox, t]),
+                    5 => SigmaType::tuple(vec![t, SigmaType::SUnit, SigmaType::SByte]),
                     6 => SigmaType::SFunc {
-                        t_dom: vec![t], t_range: Box::new(SigmaType::SUnit),
-                        tpe_params: vec![SigmaType::STypeVar("T".into())],
+                        t_dom: vec![t].into(), t_range: SigmaType::SUnit.into(),
+                        tpe_params: vec![SigmaType::STypeVar("T".into())].into(),
                     },
                     _ => SigmaType::SFunc {
-                        t_dom: vec![], t_range: Box::new(t), tpe_params: vec![],
+                        t_dom: vec![].into(), t_range: t.into(), tpe_params: Default::default(),
                     },
                 };
             }
@@ -509,32 +525,26 @@ mod tests {
         for code in 1..=9 {
             let prim = super::super::prim_from_code(code, 3).unwrap();
             let cases = [
+                (SigmaType::coll(prim.clone()), vec![COLL_CODE + code]),
                 (
-                    SigmaType::SColl(Box::new(prim.clone())),
-                    vec![COLL_CODE + code],
-                ),
-                (
-                    SigmaType::SColl(Box::new(SigmaType::SColl(Box::new(prim.clone())))),
+                    SigmaType::coll(SigmaType::coll(prim.clone())),
                     vec![COLL_COLL_CODE + code],
                 ),
+                (SigmaType::option(prim.clone()), vec![OPTION_CODE + code]),
                 (
-                    SigmaType::SOption(Box::new(prim.clone())),
-                    vec![OPTION_CODE + code],
-                ),
-                (
-                    SigmaType::SOption(Box::new(SigmaType::SColl(Box::new(prim.clone())))),
+                    SigmaType::option(SigmaType::coll(prim.clone())),
                     vec![OPTION_COLL_CODE + code],
                 ),
                 (
-                    SigmaType::STuple(vec![prim.clone(), SigmaType::SBox]),
+                    SigmaType::tuple(vec![prim.clone(), SigmaType::SBox]),
                     vec![PAIR1_CODE + code, SBOX_CODE],
                 ),
                 (
-                    SigmaType::STuple(vec![SigmaType::SBox, prim.clone()]),
+                    SigmaType::tuple(vec![SigmaType::SBox, prim.clone()]),
                     vec![PAIR2_CODE + code, SBOX_CODE],
                 ),
                 (
-                    SigmaType::STuple(vec![prim.clone(), prim]),
+                    SigmaType::tuple(vec![prim.clone(), prim]),
                     vec![PAIR_SYM_CODE + code],
                 ),
             ];
@@ -546,7 +556,7 @@ mod tests {
                 roundtrip(&t);
             }
             for second in 1..=9 {
-                let t = SigmaType::STuple(vec![
+                let t = SigmaType::tuple(vec![
                     super::super::prim_from_code(code, 3).unwrap(),
                     super::super::prim_from_code(second, 3).unwrap(),
                 ]);
@@ -570,13 +580,13 @@ mod tests {
         // NOT the compressed `0x18` prefix — Scala reserves the compressed
         // form for Coll[Coll[embeddable]] only. (SANTA Constant.json
         // coll_62/63/69 re-encode to the canonical 0x0c0c form.)
-        let nested_box = SigmaType::SColl(Box::new(SigmaType::SColl(Box::new(SigmaType::SBox))));
+        let nested_box = SigmaType::coll(SigmaType::coll(SigmaType::SBox));
         assert_eq!(encode(&nested_box), vec![COLL_CODE, COLL_CODE, SBOX_CODE]);
         roundtrip(&nested_box);
 
         // The compressed prefix is still used when the inner element IS
         // embeddable (Coll[Coll[Byte]] -> 0x18 + Byte's embeddable code).
-        let nested_byte = SigmaType::SColl(Box::new(SigmaType::SColl(Box::new(SigmaType::SByte))));
+        let nested_byte = SigmaType::coll(SigmaType::coll(SigmaType::SByte));
         let byte_code = SigmaType::SByte.embeddable_code().unwrap();
         assert_eq!(encode(&nested_byte), vec![COLL_COLL_CODE + byte_code]);
     }
@@ -589,8 +599,7 @@ mod tests {
         // compressed OptionCollection form. Emitting `OPTION_COLL_CODE <X>`
         // (0x30 0x63 for Option[Coll[Box]] instead of 0x24 0x0c 0x63) shifts
         // derived IDs — the consensus-critical drift this fixes.
-        let opt_coll_box =
-            SigmaType::SOption(Box::new(SigmaType::SColl(Box::new(SigmaType::SBox))));
+        let opt_coll_box = SigmaType::option(SigmaType::coll(SigmaType::SBox));
         assert_eq!(
             encode(&opt_coll_box),
             vec![OPTION_CODE, COLL_CODE, SBOX_CODE]
@@ -599,8 +608,7 @@ mod tests {
 
         // The compressed prefix is still used when the collection element IS
         // embeddable (Option[Coll[Byte]] -> OPTION_COLL_CODE + Byte's code).
-        let opt_coll_byte =
-            SigmaType::SOption(Box::new(SigmaType::SColl(Box::new(SigmaType::SByte))));
+        let opt_coll_byte = SigmaType::option(SigmaType::coll(SigmaType::SByte));
         let byte_code = SigmaType::SByte.embeddable_code().unwrap();
         assert_eq!(encode(&opt_coll_byte), vec![OPTION_COLL_CODE + byte_code]);
         roundtrip(&opt_coll_byte);
@@ -669,7 +677,7 @@ mod tests {
     #[test]
     fn stuple_count_above_255_errors_on_write() {
         let elems: Vec<SigmaType> = (0..256).map(|_| SigmaType::SInt).collect();
-        let err = write_err(&SigmaType::STuple(elems));
+        let err = write_err(&SigmaType::STuple(elems.into()));
         assert!(
             matches!(&err, WriteError::InvalidData(m) if m.contains("STuple element count too large")),
             "got: {err:?}"
@@ -680,9 +688,9 @@ mod tests {
     fn sfunc_dom_count_above_255_errors_on_write() {
         let t_dom: Vec<SigmaType> = (0..256).map(|_| SigmaType::SInt).collect();
         let err = write_err(&SigmaType::SFunc {
-            t_dom,
-            t_range: Box::new(SigmaType::SUnit),
-            tpe_params: vec![],
+            t_dom: t_dom.into(),
+            t_range: SigmaType::SUnit.into(),
+            tpe_params: Default::default(),
         });
         assert!(
             matches!(&err, WriteError::InvalidData(m) if m.contains("SFunc domain count too large")),
@@ -695,9 +703,9 @@ mod tests {
         // The reader rejects non-STypeVar tpeParams; the writer must not emit
         // a descriptor that fails to round-trip.
         let err = write_err(&SigmaType::SFunc {
-            t_dom: vec![SigmaType::SInt],
-            t_range: Box::new(SigmaType::SInt),
-            tpe_params: vec![SigmaType::SInt],
+            t_dom: vec![SigmaType::SInt].into(),
+            t_range: SigmaType::SInt.into(),
+            tpe_params: vec![SigmaType::SInt].into(),
         });
         assert!(
             matches!(&err, WriteError::InvalidData(m) if m.contains("SFunc tpeParam must be an STypeVar")),
@@ -708,7 +716,7 @@ mod tests {
     #[test]
     fn tuple_below_two_elements_errors_on_write() {
         for elems in [vec![], vec![SigmaType::SInt]] {
-            let err = write_err(&SigmaType::STuple(elems));
+            let err = write_err(&SigmaType::STuple(elems.into()));
             assert!(
                 matches!(&err, WriteError::InvalidData(m) if m.contains("STuple must have at least 2 elements")),
                 "got: {err:?}"

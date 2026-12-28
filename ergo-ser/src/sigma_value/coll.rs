@@ -18,34 +18,45 @@ use super::{read_value_at_depth, write_value_versioned, CollValue, SigmaValue};
 /// Type variables, functions of other than one argument or with type
 /// parameters, and the reserved codes have none.
 pub fn has_runtime_type(tpe: &SigmaType) -> bool {
+    tpe.has_runtime_type()
+}
+
+/// How deep collections of pairs nest at most (`SigmaConstants.MaxPairDepth`).
+/// sigma-state holds a collection of pairs as one collection per side, each
+/// built the same way, and builds none that nest deeper.
+/// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.10/core/shared/src/main/scala/sigma/data/CollsOverArrays.scala#L291-L311>
+pub const MAX_PAIR_DEPTH: usize = 6;
+
+/// Whether pairs nest more than `levels` deep in `tpe`, a pair counting as one
+/// level and only its sides being looked into. An array of items of `tpe` is
+/// split into sides that far down when a collection is built of it.
+pub fn pairs_nest_deeper_than(tpe: &SigmaType, levels: usize) -> bool {
     match tpe {
-        SigmaType::STuple(items) => items.iter().all(has_runtime_type),
-        SigmaType::SColl(e) | SigmaType::SOption(e) => has_runtime_type(e),
-        SigmaType::SFunc {
-            t_dom,
-            t_range,
-            tpe_params,
-        } => {
-            t_dom.len() == 1
-                && tpe_params.is_empty()
-                && has_runtime_type(&t_dom[0])
-                && has_runtime_type(t_range)
+        SigmaType::STuple(sides) if sides.len() == 2 => {
+            levels == 0
+                || sides
+                    .iter()
+                    .any(|side| pairs_nest_deeper_than(side, levels - 1))
         }
-        SigmaType::STypeVar(_)
-        | SigmaType::NoType
-        | SigmaType::SReserved10
-        | SigmaType::SReserved11 => false,
-        _ => true,
+        _ => false,
     }
 }
 
+/// Whether sigma-state's `ConcreteCollection.value` can build the array of a
+/// collection node with evaluated items. Its class is the runtime class of the
+/// element type, so the read throws for an element type that has none, with no
+/// items too, and for a pair node among the items, whose value is a collection
+/// and no `Tuple2`. It throws for pairs nested too deeply as well.
+/// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/values.scala#L884-L899>
+pub fn collection_node_has_value(elem_type: &SigmaType, items: &[SigmaValue]) -> bool {
+    let of_pairs = matches!(elem_type, SigmaType::STuple(types) if types.len() == 2);
+    has_runtime_type(elem_type)
+        && !pairs_nest_deeper_than(elem_type, MAX_PAIR_DEPTH)
+        && !(of_pairs && items.iter().any(|i| matches!(i, SigmaValue::Coll(_))))
+}
+
 pub fn is_zero_width(tpe: &SigmaType) -> bool {
-    match tpe {
-        SigmaType::SUnit => true,
-        SigmaType::SColl(elem) => is_zero_width(elem),
-        SigmaType::STuple(items) => items.iter().all(is_zero_width),
-        _ => false,
-    }
+    tpe.is_zero_width()
 }
 
 // -- Collection serialization --
@@ -148,6 +159,12 @@ pub(super) fn read_coll(
             for _ in 0..count {
                 vals.push(read_value_at_depth(r, elem_type, depth + 1)?);
             }
+            // `Colls.fromArray` builds the collection once its items are read.
+            if !r.is_trusted() && pairs_nest_deeper_than(elem_type, MAX_PAIR_DEPTH) {
+                return Err(ReadError::HardReject(
+                    "collection of pairs nested too deeply".into(),
+                ));
+            }
             Ok(CollValue::Values(vals))
         }
     }
@@ -240,7 +257,7 @@ mod tests {
     /// 0x00/0x01.
     #[test]
     fn read_option_treats_any_nonzero_tag_as_some() {
-        let tpe = SigmaType::SOption(Box::new(SigmaType::SInt));
+        let tpe = SigmaType::option(SigmaType::SInt);
         // Encode Some(Int 5): write_option emits discriminant 0x01 + payload.
         let mut w = VlqWriter::new();
         write_value(
@@ -277,19 +294,13 @@ mod tests {
     #[test]
     fn roundtrip_coll_byte() {
         let coll = CollValue::Bytes(vec![0x01, 0x02, 0xFF, 0x00]);
-        roundtrip_value(
-            &SigmaType::SColl(Box::new(SigmaType::SByte)),
-            &SigmaValue::Coll(coll),
-        );
+        roundtrip_value(&SigmaType::coll(SigmaType::SByte), &SigmaValue::Coll(coll));
     }
 
     #[test]
     fn roundtrip_coll_byte_empty() {
         let coll = CollValue::Bytes(vec![]);
-        roundtrip_value(
-            &SigmaType::SColl(Box::new(SigmaType::SByte)),
-            &SigmaValue::Coll(coll),
-        );
+        roundtrip_value(&SigmaType::coll(SigmaType::SByte), &SigmaValue::Coll(coll));
     }
 
     #[test]
@@ -299,10 +310,7 @@ mod tests {
             SigmaValue::Int(-42),
             SigmaValue::Int(i32::MAX),
         ]);
-        roundtrip_value(
-            &SigmaType::SColl(Box::new(SigmaType::SInt)),
-            &SigmaValue::Coll(coll),
-        );
+        roundtrip_value(&SigmaType::coll(SigmaType::SInt), &SigmaValue::Coll(coll));
     }
 
     #[test]
@@ -310,7 +318,7 @@ mod tests {
         let bits = vec![true, false, true, true, false, false, true, false, true];
         let coll = CollValue::BoolBits(bits);
         roundtrip_value(
-            &SigmaType::SColl(Box::new(SigmaType::SBoolean)),
+            &SigmaType::coll(SigmaType::SBoolean),
             &SigmaValue::Coll(coll),
         );
     }
@@ -320,7 +328,7 @@ mod tests {
         let bits = vec![true, false, true, false, true, false, true, false]; // exactly 8
         let coll = CollValue::BoolBits(bits);
         roundtrip_value(
-            &SigmaType::SColl(Box::new(SigmaType::SBoolean)),
+            &SigmaType::coll(SigmaType::SBoolean),
             &SigmaValue::Coll(coll),
         );
     }
@@ -329,7 +337,7 @@ mod tests {
     fn roundtrip_coll_boolean_empty() {
         let coll = CollValue::BoolBits(vec![]);
         roundtrip_value(
-            &SigmaType::SColl(Box::new(SigmaType::SBoolean)),
+            &SigmaType::coll(SigmaType::SBoolean),
             &SigmaValue::Coll(coll),
         );
     }
@@ -341,20 +349,20 @@ mod tests {
         let inner1 = SigmaValue::Coll(CollValue::Bytes(vec![0x01, 0x02]));
         let inner2 = SigmaValue::Coll(CollValue::Bytes(vec![0x03]));
         let coll = CollValue::Values(vec![inner1, inner2]);
-        let tpe = SigmaType::SColl(Box::new(SigmaType::SColl(Box::new(SigmaType::SByte))));
+        let tpe = SigmaType::coll(SigmaType::coll(SigmaType::SByte));
         roundtrip_value(&tpe, &SigmaValue::Coll(coll));
     }
 
     #[test]
     fn roundtrip_option_int_some() {
-        let tpe = SigmaType::SOption(Box::new(SigmaType::SInt));
+        let tpe = SigmaType::option(SigmaType::SInt);
         let val = SigmaValue::Opt(Some(Box::new(SigmaValue::Int(42))));
         roundtrip_value(&tpe, &val);
     }
 
     #[test]
     fn roundtrip_option_int_none() {
-        let tpe = SigmaType::SOption(Box::new(SigmaType::SInt));
+        let tpe = SigmaType::option(SigmaType::SInt);
         let val = SigmaValue::Opt(None);
         roundtrip_value(&tpe, &val);
     }
@@ -379,28 +387,26 @@ mod runtime_type_tests {
     fn a_type_variable_and_a_generic_function_have_no_runtime_type() {
         let var = SigmaType::STypeVar("T".into());
         assert!(!has_runtime_type(&var));
-        assert!(!has_runtime_type(&SigmaType::SColl(Box::new(var.clone()))));
-        assert!(has_runtime_type(&SigmaType::SColl(Box::new(
-            SigmaType::SInt
-        ))));
+        assert!(!has_runtime_type(&SigmaType::coll(var.clone())));
+        assert!(has_runtime_type(&SigmaType::coll(SigmaType::SInt)));
         let two_args = SigmaType::SFunc {
-            t_dom: vec![SigmaType::SInt, SigmaType::SInt],
-            t_range: Box::new(SigmaType::SInt),
-            tpe_params: vec![],
+            t_dom: vec![SigmaType::SInt, SigmaType::SInt].into(),
+            t_range: SigmaType::SInt.into(),
+            tpe_params: Default::default(),
         };
         assert!(!has_runtime_type(&two_args));
     }
 
     #[test]
     fn an_empty_collection_of_an_unresolvable_item_type_is_not_read() {
-        let elem = SigmaType::SColl(Box::new(SigmaType::STypeVar("T".into())));
+        let elem = SigmaType::coll(SigmaType::STypeVar("T".into()));
         let mut r = VlqReader::new(&[0x00, 0x00]);
         assert!(matches!(
             read_coll(&mut r, &elem, 0),
             Err(ReadError::HardReject(_))
         ));
         // A tuple of three is read as `Any` and resolves nothing.
-        let triple = SigmaType::STuple(vec![
+        let triple = SigmaType::tuple(vec![
             SigmaType::SInt,
             SigmaType::STypeVar("T".into()),
             SigmaType::SInt,
