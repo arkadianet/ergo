@@ -722,10 +722,7 @@ mod tests {
         // Type-arg commas must not split the parameter list.
         let t = pc("/* */\n@contract def c(xs: Coll[Int]) = sigmaProp(xs.size > 0)");
         assert_eq!(t.signature.params.len(), 1);
-        assert_eq!(
-            t.signature.params[0].tpe,
-            SType::SColl(Box::new(SType::SInt))
-        );
+        assert_eq!(t.signature.params[0].tpe, SType::coll(SType::SInt));
     }
 
     // ----- error paths -----

@@ -14,6 +14,9 @@ impl Scope {
     /// being recorded, the subtree just produced is filed under the typed
     /// node's source position (`crate::source_map`).
     pub(crate) fn emit(&mut self, expr: &TypedExpr) -> Result<Expr, EmitError> {
+        if crate::deadline::passed() {
+            return Err(EmitError::TookTooLong);
+        }
         let out = self.emit_inner(expr)?;
         if let Some(origins) = self.origins.as_mut() {
             origins.record(&out, crate::typed::node_pos(expr));
@@ -159,7 +162,7 @@ impl Scope {
                         res_type: None,
                         tpe: SType::SFunc { range, .. },
                         ..
-                    } => range.as_ref().clone(),
+                    } => (**range).clone(),
                     other => node_tpe(other).clone(),
                 };
                 let then_type = branch_type(true_branch);

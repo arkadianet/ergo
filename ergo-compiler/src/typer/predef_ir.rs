@@ -117,7 +117,7 @@ use crate::typer::TypeEnv;
 
 #[inline]
 fn coll(t: SType) -> SType {
-    SType::SColl(Box::new(t))
+    SType::coll(t)
 }
 #[inline]
 fn coll_byte() -> SType {
@@ -125,7 +125,7 @@ fn coll_byte() -> SType {
 }
 #[inline]
 fn opt(t: SType) -> SType {
-    SType::SOption(Box::new(t))
+    SType::option(t)
 }
 #[inline]
 fn tv(s: &str) -> SType {
@@ -134,8 +134,8 @@ fn tv(s: &str) -> SType {
 #[inline]
 fn func(dom: Vec<SType>, range: SType) -> SType {
     SType::SFunc {
-        dom,
-        range: Box::new(range),
+        dom: dom.into(),
+        range: range.into(),
         tpe_params: vec![],
     }
 }
@@ -235,7 +235,7 @@ pub fn predefined_env(_tree_version: u8) -> TypeEnv {
     // entry alone is a complete port.  Type params are recovered in first-appearance
     // order (K, L, R, O), matching `outerJoin[K, L, R, O](...)`.
     {
-        let tup = |a: SType, b: SType| SType::STuple(vec![a, b]);
+        let tup = |a: SType, b: SType| SType::STuple(vec![a, b].into());
         put(
             "outerJoin",
             vec![
@@ -983,11 +983,11 @@ fn unlower_expr(op: &OpExpr) -> Option<TypedExpr> {
                 pos: 0,
             }),
             0xA4 => Some(TypedExpr::Inputs {
-                tpe: SType::SColl(Box::new(SType::SBox)),
+                tpe: SType::coll(SType::SBox),
                 pos: 0,
             }),
             0xA5 => Some(TypedExpr::Outputs {
-                tpe: SType::SColl(Box::new(SType::SBox)),
+                tpe: SType::coll(SType::SBox),
                 pos: 0,
             }),
             0xA7 => Some(TypedExpr::Self_ {
@@ -995,7 +995,7 @@ fn unlower_expr(op: &OpExpr) -> Option<TypedExpr> {
                 pos: 0,
             }),
             0xAC => Some(TypedExpr::MinerPubkey {
-                tpe: SType::SColl(Box::new(SType::SByte)),
+                tpe: SType::coll(SType::SByte),
                 pos: 0,
             }),
             0xA6 => Some(TypedExpr::LastBlockUtxoRootHash {
@@ -1058,15 +1058,18 @@ fn unmap_const(tpe: &WireType, val: &WireValue) -> Option<(SType, ConstPayload)>
         // no `ConstPayload` variant at all (mirrors `map_const`'s own
         // coverage — those shapes never appear as bare Constants on the wire
         // in this port) and correctly stay unmapped below.
-        (WireType::SSigmaProp, WireValue::SigmaProp(SigmaBoolean::ProveDlog(ge))) => Some((
-            SType::SSigmaProp,
-            ConstPayload::ProveDlog(*group_element_bytes(ge)),
-        )),
+        (WireType::SSigmaProp, WireValue::SigmaProp(prop)) => match &**prop {
+            SigmaBoolean::ProveDlog(ge) => Some((
+                SType::SSigmaProp,
+                ConstPayload::ProveDlog(*group_element_bytes(ge)),
+            )),
+            _ => None,
+        },
         (WireType::SColl(elem), WireValue::Coll(CollValue::Bytes(bytes)))
             if matches!(**elem, WireType::SByte) =>
         {
             Some((
-                SType::SColl(Box::new(SType::SByte)),
+                SType::coll(SType::SByte),
                 ConstPayload::ByteColl(bytes.iter().map(|b| *b as i8).collect()),
             ))
         }
@@ -1080,10 +1083,7 @@ fn unmap_const(tpe: &WireType, val: &WireValue) -> Option<(SType, ConstPayload)>
                     _ => return None,
                 }
             }
-            Some((
-                SType::SColl(Box::new(SType::SLong)),
-                ConstPayload::LongColl(longs),
-            ))
+            Some((SType::coll(SType::SLong), ConstPayload::LongColl(longs)))
         }
         _ => None,
     }
@@ -1269,8 +1269,8 @@ mod tests {
         assert_eq!(
             env.get("getVar"),
             Some(&SType::SFunc {
-                dom: vec![SType::SByte],
-                range: Box::new(opt(tv("T"))),
+                dom: vec![SType::SByte].into(),
+                range: opt(tv("T")).into(),
                 tpe_params: vec!["T".to_string()],
             })
         );
@@ -1916,11 +1916,11 @@ mod tests {
             (ConstPayload::Unit, SType::SUnit),
             (
                 ConstPayload::ByteColl(vec![-1, 2]),
-                SType::SColl(Box::new(SType::SByte)),
+                SType::coll(SType::SByte),
             ),
             (
                 ConstPayload::LongColl(vec![1, -2]),
-                SType::SColl(Box::new(SType::SLong)),
+                SType::coll(SType::SLong),
             ),
             (ConstPayload::GroupElement(ge_bytes), SType::SGroupElement),
             (ConstPayload::ProveDlog(ge_bytes), SType::SSigmaProp),

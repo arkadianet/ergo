@@ -101,18 +101,18 @@ fn env() -> ScriptEnv {
 // ----- type constructors -----
 
 fn coll(t: SType) -> SType {
-    SType::SColl(Box::new(t))
+    SType::coll(t)
 }
 fn opt(t: SType) -> SType {
-    SType::SOption(Box::new(t))
+    SType::option(t)
 }
 fn tuple(ts: Vec<SType>) -> SType {
-    SType::STuple(ts)
+    SType::STuple(ts.into())
 }
 fn func(dom: Vec<SType>, range: SType) -> SType {
     SType::SFunc {
-        dom,
-        range: Box::new(range),
+        dom: dom.into(),
+        range: range.into(),
         tpe_params: vec![],
     }
 }
@@ -392,6 +392,70 @@ fn types() {
         tpe("{val X: (Coll[Int], Int) = (Coll(1,2,3), x); X._1}"),
         coll(SInt)
     );
+}
+
+// SigmaTyperTest.scala, "explicit type annotations" cases of sigma 6.0.10.
+#[test]
+fn declared_types_have_to_match() {
+    for (source, expected) in [
+        ("{val X: Int = 5 + 5; X}", SInt),
+        ("{val X: Int = {val Y = 10; Y}; X}", SInt),
+        ("{val X = 10; X}", SInt),
+        (
+            "{val X: Coll[Byte] = Coll(1.toByte, 2.toByte); X}",
+            coll(SByte),
+        ),
+        (
+            "{val X: Coll[SigmaProp] = Coll(p1, p2); X}",
+            coll(SSigmaProp),
+        ),
+        (
+            "{val X: Coll[Coll[Int]] = Coll(Coll(1), Coll(2)); X}",
+            coll(coll(SInt)),
+        ),
+        (
+            "{val X: Option[Coll[Int]] = getVar[Coll[Int]](1); X}",
+            opt(coll(SInt)),
+        ),
+        (
+            "{val f: Int => Int = { (x: Int) => x + 1 }; f}",
+            func(vec![SInt], SInt),
+        ),
+        ("{ def f(x: Int): Int = x + 1; f }", func(vec![SInt], SInt)),
+        ("{ def f(x: Int) = x + 1; f }", func(vec![SInt], SInt)),
+    ] {
+        assert_eq!(tpe(source), expected, "{source}");
+    }
+    for source in [
+        "{val X: Long = 5 + 5; X}",
+        "{val f: Int => Long = { (x: Int) => x }; f}",
+        "{val X: Coll[Int] = Coll(1L, 2L); X}",
+        "{val X: Coll[Long] = Coll(1, 2); X}",
+        "{val X: Coll[Coll[Int]] = Coll(Coll(1L)); X}",
+        "{val X: Option[Int] = getVar[Long](1); X}",
+        "{val X: Option[Coll[Int]] = getVar[Coll[Long]](1); X}",
+        "{val X: (Int, Boolean) = (1, 2); X}",
+        "{val X: (Coll[Int], Int) = (Coll(1L), 1); X}",
+        "{val X: SigmaProp = true; X}",
+        "{val X: Box = INPUTS; X}",
+        "{val X: GroupElement = 1; X}",
+        "{val f: XYZ = INPUTS.map({(box: Box) => box.value == 1L}); f}",
+        "{ def f(x: Int): Boolean = x + 1; f }",
+        "{ val f: Int = { (x: Int) => x + 1 }; f }",
+    ] {
+        typefail(source, "TyperException");
+    }
+}
+
+// SigmaTyper.scala `isDisabledCollectionMethod` of sigma 6.0.10. That compiler
+// still takes the form with a type argument; this one refuses it too.
+#[test]
+fn collections_have_no_starts_with_or_ends_with() {
+    for name in ["startsWith", "endsWith"] {
+        typefail(&format!("Coll(1).{name}(Coll(1))"), "MethodNotFound");
+        typefail(&format!("Coll(1).{name}[Int](Coll(1))"), "MethodNotFound");
+        typefail(&format!("SELF.id.{name}"), "MethodNotFound");
+    }
 }
 
 // SigmaTyperTest.scala:205-214

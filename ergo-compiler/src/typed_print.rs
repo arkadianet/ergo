@@ -758,30 +758,24 @@ mod tests {
 
     #[test]
     fn to_term_string_compound_types() {
+        assert_eq!(to_term_string(&SType::coll(SType::SByte)), "Coll[Byte]");
+        assert_eq!(to_term_string(&SType::option(SType::SInt)), "Option[Int]");
         assert_eq!(
-            to_term_string(&SType::SColl(Box::new(SType::SByte))),
-            "Coll[Byte]"
-        );
-        assert_eq!(
-            to_term_string(&SType::SOption(Box::new(SType::SInt))),
-            "Option[Int]"
-        );
-        assert_eq!(
-            to_term_string(&SType::STuple(vec![SType::SLong, SType::SLong])),
+            to_term_string(&SType::STuple(vec![SType::SLong, SType::SLong].into())),
             "(Long,Long)"
         );
         assert_eq!(
             to_term_string(&SType::SFunc {
-                dom: vec![SType::SBox],
-                range: Box::new(SType::SLong),
+                dom: vec![SType::SBox].into(),
+                range: SType::SLong.into(),
                 tpe_params: vec![],
             }),
             "(Box) => Long"
         );
         assert_eq!(
             to_term_string(&SType::SFunc {
-                dom: vec![SType::SLong],
-                range: Box::new(SType::SBoolean),
+                dom: vec![SType::SLong].into(),
+                range: SType::SBoolean.into(),
                 tpe_params: vec![],
             }),
             "(Long) => Boolean"
@@ -800,8 +794,8 @@ mod tests {
         // [T](T,T) => T  (min/max shape).
         assert_eq!(
             to_term_string(&SType::SFunc {
-                dom: vec![SType::STypeVar("T".into()), SType::STypeVar("T".into())],
-                range: Box::new(SType::STypeVar("T".into())),
+                dom: vec![SType::STypeVar("T".into()), SType::STypeVar("T".into())].into(),
+                range: SType::STypeVar("T".into()).into(),
                 tpe_params: vec!["T".into()],
             }),
             "[T](T,T) => T"
@@ -809,8 +803,8 @@ mod tests {
         // Multi-param, comma-joined (no spaces): [K,L].
         assert_eq!(
             to_term_string(&SType::SFunc {
-                dom: vec![SType::STypeVar("K".into())],
-                range: Box::new(SType::STypeVar("L".into())),
+                dom: vec![SType::STypeVar("K".into())].into(),
+                range: SType::STypeVar("L".into()).into(),
                 tpe_params: vec!["K".into(), "L".into()],
             }),
             "[K,L](K) => L"
@@ -818,8 +812,8 @@ mod tests {
         // Empty tpe_params → no prefix (monomorphic function types unchanged).
         assert_eq!(
             to_term_string(&SType::SFunc {
-                dom: vec![SType::SBox],
-                range: Box::new(SType::SLong),
+                dom: vec![SType::SBox].into(),
+                range: SType::SLong.into(),
                 tpe_params: vec![],
             }),
             "(Box) => Long"
@@ -829,9 +823,7 @@ mod tests {
     #[test]
     fn to_term_string_nested_coll() {
         assert_eq!(
-            to_term_string(&SType::SColl(Box::new(SType::SOption(Box::new(
-                SType::SInt
-            ))))),
+            to_term_string(&SType::coll(SType::option(SType::SInt))),
             "Coll[Option[Int]]"
         );
     }
@@ -895,20 +887,20 @@ mod tests {
             given_res_type: SType::SLong,
             body: Some(Box::new(select_value)),
             tpe: SType::SFunc {
-                dom: vec![SType::SBox],
-                range: Box::new(SType::SLong),
+                dom: vec![SType::SBox].into(),
+                range: SType::SLong.into(),
                 tpe_params: vec![],
             },
             pos: 0,
         };
         let inputs = TypedExpr::Inputs {
-            tpe: SType::SColl(Box::new(SType::SBox)),
+            tpe: SType::coll(SType::SBox),
             pos: 0,
         };
         let e = TypedExpr::MapCollection {
             input: Box::new(inputs),
             mapper: Box::new(lambda),
-            tpe: SType::SColl(Box::new(SType::SLong)),
+            tpe: SType::coll(SType::SLong),
             pos: 0,
         };
         assert_eq!(
@@ -922,18 +914,18 @@ mod tests {
     fn fixture_append_byte_colls() {
         let a = TypedExpr::Constant {
             value: ConstPayload::ByteColl(vec![1, 2]),
-            tpe: SType::SColl(Box::new(SType::SByte)),
+            tpe: SType::coll(SType::SByte),
             pos: 0,
         };
         let b = TypedExpr::Constant {
             value: ConstPayload::ByteColl(vec![3, 4]),
-            tpe: SType::SColl(Box::new(SType::SByte)),
+            tpe: SType::coll(SType::SByte),
             pos: 0,
         };
         let e = TypedExpr::Append {
             input: Box::new(a),
             col2: Box::new(b),
-            tpe: SType::SColl(Box::new(SType::SByte)),
+            tpe: SType::coll(SType::SByte),
             pos: 0,
         };
         assert_eq!(print_typed(&e), seed_expected("a ++ b"));
@@ -1027,7 +1019,7 @@ mod tests {
         let e = TypedExpr::ConcreteCollection {
             items: vec![int_const(1), int_const(2), int_const(3)],
             elem_type: SType::SInt,
-            tpe: SType::SColl(Box::new(SType::SInt)),
+            tpe: SType::coll(SType::SInt),
             pos: 0,
         };
         assert_eq!(print_typed(&e), seed_expected("Coll(1, 2, 3)"));
@@ -1038,7 +1030,7 @@ mod tests {
     fn fixture_exists_long_gt() {
         let col1 = TypedExpr::Constant {
             value: ConstPayload::LongColl(vec![1, 2]),
-            tpe: SType::SColl(Box::new(SType::SLong)),
+            tpe: SType::coll(SType::SLong),
             pos: 0,
         };
         let x_ident = TypedExpr::Ident {
@@ -1058,8 +1050,8 @@ mod tests {
             given_res_type: SType::SBoolean,
             body: Some(Box::new(body)),
             tpe: SType::SFunc {
-                dom: vec![SType::SLong],
-                range: Box::new(SType::SBoolean),
+                dom: vec![SType::SLong].into(),
+                range: SType::SBoolean.into(),
                 tpe_params: vec![],
             },
             pos: 0,
@@ -1090,7 +1082,7 @@ mod tests {
             },
             args: vec![int_const(1)],
             type_subst: vec![],
-            tpe: SType::SColl(Box::new(SType::SByte)),
+            tpe: SType::coll(SType::SByte),
             pos: 0,
         };
         assert_eq!(print_typed(&e), seed_expected("Global.serialize(1)"));
@@ -1110,7 +1102,7 @@ mod tests {
             },
             args: vec![int_const(1)],
             type_subst: vec![("T".to_string(), SType::SInt)],
-            tpe: SType::SOption(Box::new(SType::SInt)),
+            tpe: SType::option(SType::SInt),
             pos: 0,
         };
         assert_eq!(print_typed(&e), seed_expected("Global.some[Int](1)"));
@@ -1121,7 +1113,7 @@ mod tests {
     fn fixture_method_call_avl_digest() {
         let get_var = TypedExpr::GetVar {
             var_id: 1,
-            tpe: SType::SOption(Box::new(SType::SAvlTree)),
+            tpe: SType::option(SType::SAvlTree),
             pos: 0,
         };
         let option_get = TypedExpr::OptionGet {
@@ -1137,7 +1129,7 @@ mod tests {
             },
             args: vec![],
             type_subst: vec![],
-            tpe: SType::SColl(Box::new(SType::SByte)),
+            tpe: SType::coll(SType::SByte),
             pos: 0,
         };
         assert_eq!(
@@ -1167,7 +1159,7 @@ mod tests {
             },
             args: vec![],
             type_subst: vec![("T".to_string(), SType::SInt)],
-            tpe: SType::SOption(Box::new(SType::SInt)),
+            tpe: SType::option(SType::SInt),
             pos: 0,
         };
         assert_eq!(print_typed(&e), seed_expected("Global.none[Int]()"));
@@ -1193,7 +1185,7 @@ mod tests {
         );
         assert_eq!(
             print_typed(&TypedExpr::Inputs {
-                tpe: SType::SColl(Box::new(SType::SBox)),
+                tpe: SType::coll(SType::SBox),
                 pos: 0,
             }),
             "(Inputs:Coll[Box])"
@@ -1302,7 +1294,7 @@ mod tests {
     fn empty_byte_coll_renders_angle_brackets() {
         let e = TypedExpr::Constant {
             value: ConstPayload::ByteColl(vec![]),
-            tpe: SType::SColl(Box::new(SType::SByte)),
+            tpe: SType::coll(SType::SByte),
             pos: 0,
         };
         assert_eq!(print_typed(&e), "(ConstantNode:Coll[Byte] <>)");
@@ -1352,8 +1344,8 @@ mod tests {
             input: Box::new(TypedExpr::Ident {
                 name: "f".to_string(),
                 tpe: SType::SFunc {
-                    dom: vec![],
-                    range: Box::new(SType::SLong),
+                    dom: vec![].into(),
+                    range: SType::SLong.into(),
                     tpe_params: vec![],
                 },
                 pos: 0,

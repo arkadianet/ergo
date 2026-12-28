@@ -37,6 +37,8 @@ impl Interner {
     /// chaincash contract's root order `[1,2,3,4,5]` (a naive descend-in-source
     /// DFS predicts `[1,2,4,3,5]`).
     pub fn materialize(&self, root: SymId) -> Expr {
+        // The graph may have grown since an earlier call.
+        self.free_vars.borrow_mut().clear();
         let usage = self.flat_usage_reachable(root);
         let env: BTreeMap<SymId, u32> = BTreeMap::new();
         // The root program scope is scope 0 (`scope_parents[0] == None`).
@@ -177,6 +179,15 @@ impl Interner {
     /// is the thunked `&&` right arm after the eager register conjunct — match the
     /// Scala 6.0.2 oracle byte-for-byte.
     pub(crate) fn free_vars(&self, compound: SymId) -> Vec<SymId> {
+        if let Some(known) = self.free_vars.borrow().get(&compound) {
+            return known.clone();
+        }
+        let found = self.collect_free_vars(compound);
+        self.free_vars.borrow_mut().insert(compound, found.clone());
+        found
+    }
+
+    fn collect_free_vars(&self, compound: SymId) -> Vec<SymId> {
         let cscope = self.syms[compound.0 as usize].scope;
         let schedule = self.body_schedule(compound, cscope);
         let mut out: Vec<SymId> = Vec::new();

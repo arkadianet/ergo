@@ -176,13 +176,13 @@ pub fn lift(v: &EnvValue) -> Result<TypedExpr, GroupElementError> {
         // Platform.scala:51-52 — Coll[Byte] / Array[Byte] → ByteArrayConstant
         EnvValue::ByteArray(v) => TypedExpr::Constant {
             value: ConstPayload::ByteColl(v.clone()),
-            tpe: SType::SColl(Box::new(SType::SByte)),
+            tpe: SType::coll(SType::SByte),
             pos: 0,
         },
         // Platform.scala:55-56 — Coll[Long] / Array[Long] → LongArrayConstant
         EnvValue::LongArray(v) => TypedExpr::Constant {
             value: ConstPayload::LongColl(v.clone()),
-            tpe: SType::SColl(Box::new(SType::SLong)),
+            tpe: SType::coll(SType::SLong),
             pos: 0,
         },
         // Platform.scala:39-41 — GroupElement → GroupElementConstant.
@@ -349,7 +349,7 @@ mod tests {
             e,
             TypedExpr::Constant {
                 value: ConstPayload::ByteColl(vec![1i8, 2i8]),
-                tpe: SType::SColl(Box::new(SType::SByte)),
+                tpe: SType::coll(SType::SByte),
                 pos: 0,
             }
         );
@@ -366,7 +366,7 @@ mod tests {
             e,
             TypedExpr::Constant {
                 value: ConstPayload::LongColl(vec![1i64, 2i64]),
-                tpe: SType::SColl(Box::new(SType::SLong)),
+                tpe: SType::coll(SType::SLong),
                 pos: 0,
             }
         );

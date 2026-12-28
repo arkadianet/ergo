@@ -455,7 +455,9 @@ mod tests {
         bytes[1] = byte;
         Expr::Const {
             tpe: SigmaType::SSigmaProp,
-            val: SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(GroupElement::from_bytes(bytes))),
+            val: SigmaValue::SigmaProp(
+                SigmaBoolean::ProveDlog(GroupElement::from_bytes(bytes)).into(),
+            ),
         }
     }
 

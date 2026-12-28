@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use super::*;
@@ -35,6 +36,9 @@ pub struct Interner {
     /// `SELF.tokens(1)._2` ValDef across both `if` branches. See the module docs
     /// and [`pair_projection`](Self::pair_projection).
     pub(crate) pair_projections: BTreeMap<SymId, (SymId, SymId)>,
+    /// Results of [`free_vars`](Self::free_vars), filled while the finished
+    /// graph is materialized.
+    pub(crate) free_vars: RefCell<BTreeMap<SymId, Vec<SymId>>>,
 }
 
 impl Default for Interner {
@@ -54,6 +58,7 @@ impl Interner {
             scope_kinds: vec![ScopeKind::Root],
             cur_scope: 0,
             pair_projections: BTreeMap::new(),
+            free_vars: RefCell::default(),
         }
     }
 

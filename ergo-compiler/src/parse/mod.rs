@@ -157,18 +157,21 @@ mod tests {
         assert_eq!(parse_type("Int", 3).unwrap(), SType::SInt);
         assert_eq!(
             parse_type("(Int, Long)", 3).unwrap(),
-            SType::STuple(vec![SType::SInt, SType::SLong])
+            SType::STuple(vec![SType::SInt, SType::SLong].into())
         );
         assert_eq!(
             parse_type("Coll[(Int, Long)]", 3).unwrap(),
-            SType::SColl(Box::new(SType::STuple(vec![SType::SInt, SType::SLong])))
+            SType::coll(SType::STuple(vec![SType::SInt, SType::SLong].into()))
         );
         assert_eq!(
             parse_type("Coll[(Coll[Byte], (Coll[Long], Long))]", 3).unwrap(),
-            SType::SColl(Box::new(SType::STuple(vec![
-                SType::SColl(Box::new(SType::SByte)),
-                SType::STuple(vec![SType::SColl(Box::new(SType::SLong)), SType::SLong]),
-            ])))
+            SType::coll(SType::STuple(
+                vec![
+                    SType::coll(SType::SByte),
+                    SType::STuple(vec![SType::coll(SType::SLong), SType::SLong].into()),
+                ]
+                .into()
+            ))
         );
     }
 
@@ -177,28 +180,28 @@ mod tests {
         // Types.scala:126-127 structural Coll/Option; :129 unknown bare name -> STypeVar
         assert_eq!(
             parse_type("Option[Int]", 3).unwrap(),
-            SType::SOption(Box::new(SType::SInt))
+            SType::option(SType::SInt)
         );
         assert_eq!(parse_type("Foo", 3).unwrap(), SType::STypeVar("Foo".into()));
         // Types.scala:54-62: tuple lhs FLATTENS into multi-arg SFunc
         assert_eq!(
             parse_type("(Int, Boolean) => Int", 3).unwrap(),
             SType::SFunc {
-                dom: vec![SType::SInt, SType::SBoolean],
-                range: Box::new(SType::SInt),
+                dom: vec![SType::SInt, SType::SBoolean].into(),
+                range: SType::SInt.into(),
                 tpe_params: vec![],
             }
         );
         assert_eq!(
             parse_type("Int => Int", 3).unwrap(),
             SType::SFunc {
-                dom: vec![SType::SInt],
-                range: Box::new(SType::SInt),
+                dom: vec![SType::SInt].into(),
+                range: SType::SInt.into(),
                 tpe_params: vec![],
             }
         );
         // spec-derived: Types.scala:122 rep(0) — "()" is an empty tuple type
-        assert_eq!(parse_type("()", 3).unwrap(), SType::STuple(vec![]));
+        assert_eq!(parse_type("()", 3).unwrap(), SType::STuple(vec![].into()));
         // spec-derived: Types.scala:63 — leading `=>` and trailing `*` are parsed and IGNORED
         assert_eq!(parse_type("=> Int", 3).unwrap(), SType::SInt);
         assert_eq!(parse_type("Int*", 3).unwrap(), SType::SInt);
@@ -234,7 +237,7 @@ mod tests {
             parse_type("Int + Long", 3).unwrap(),
             SType::STypeApply {
                 name: "+".into(),
-                args: vec![SType::SInt, SType::SLong]
+                args: vec![SType::SInt, SType::SLong].into()
             }
         );
     }
@@ -269,7 +272,7 @@ mod tests {
         // Literals.scala:63: a trailing comma is legal only when a newline follows.
         assert_eq!(
             parse_type("(Int,\n)", 3).unwrap(),
-            SType::STuple(vec![SType::SInt])
+            SType::STuple(vec![SType::SInt].into())
         );
         // Without the newline it is a parse error (the closer expects a type).
         assert!(parse_type("(Int,)", 3).is_err());
@@ -283,11 +286,11 @@ mod tests {
         // `,\n`.
         assert_eq!(
             parse_type("(Int,\nLong)", 3).unwrap(),
-            SType::STuple(vec![SType::SInt, SType::SLong])
+            SType::STuple(vec![SType::SInt, SType::SLong].into())
         );
         assert_eq!(
             parse_type("Coll[(Int,\nLong)]", 3).unwrap(),
-            SType::SColl(Box::new(SType::STuple(vec![SType::SInt, SType::SLong])))
+            SType::coll(SType::STuple(vec![SType::SInt, SType::SLong].into()))
         );
     }
 
@@ -308,9 +311,10 @@ mod tests {
                     SType::SLong,
                     SType::STypeApply {
                         name: "+:".into(),
-                        args: vec![SType::SByte, SType::SInt],
+                        args: vec![SType::SByte, SType::SInt].into(),
                     },
-                ],
+                ]
+                .into(),
             }
         );
     }
@@ -323,7 +327,7 @@ mod tests {
             parse_type("Int `foo` Long", 3).unwrap(),
             SType::STypeApply {
                 name: "`foo`".into(),
-                args: vec![SType::SInt, SType::SLong],
+                args: vec![SType::SInt, SType::SLong].into(),
             }
         );
     }
@@ -779,7 +783,7 @@ mod expr_tests {
             strip_pos(&p("getVar[Coll[Byte]](10).get")),
             select(
                 apply(
-                    apply_types(ident0("getVar"), vec![SType::SColl(Box::new(SType::SByte))]),
+                    apply_types(ident0("getVar"), vec![SType::coll(SType::SByte)]),
                     vec![int(10)]
                 ),
                 "get"
@@ -1062,7 +1066,7 @@ mod expr_tests {
             block(
                 vec![val(
                     "X",
-                    SType::STuple(vec![SType::SInt, SType::SBoolean]),
+                    SType::STuple(vec![SType::SInt, SType::SBoolean].into()),
                     tuple(vec![int(10), boolean(true)])
                 )],
                 gt(int(3), int(2))
@@ -1195,8 +1199,8 @@ mod expr_tests {
                 Expr::Ident {
                     name: "ZKProof".into(),
                     tpe: SType::SFunc {
-                        dom: vec![SType::SSigmaProp],
-                        range: Box::new(SType::SBoolean),
+                        dom: vec![SType::SSigmaProp].into(),
+                        range: SType::SBoolean.into(),
                         tpe_params: vec![],
                     },
                     pos: 0

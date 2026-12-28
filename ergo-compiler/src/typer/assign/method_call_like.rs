@@ -603,7 +603,7 @@ pub(crate) fn process_global_method(
             Ok(TypedExpr::Xor {
                 left: Box::new(left),
                 right: Box::new(right),
-                tpe: SType::SColl(Box::new(SType::SByte)),
+                tpe: SType::coll(SType::SByte),
                 pos: call_pos,
             })
         }

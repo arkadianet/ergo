@@ -96,7 +96,7 @@ fn tuple_node(expr: Expr) -> Expr {
     Expr::Op(IrNode {
         opcode: FUNC_VALUE,
         payload: Payload::FuncValue {
-            args: vec![(tuple_id, Some(SigmaType::STuple(elem_types)))],
+            args: vec![(tuple_id, Some(SigmaType::STuple(elem_types.into())))],
             body: Box::new(new_body),
         },
     })
@@ -159,7 +159,7 @@ fn boxed<F: FnMut(Expr) -> Expr>(e: Expr, visit: &mut F) -> Box<Expr> {
     Box::new(transform_post_order(e, visit))
 }
 
-fn map_children<F: FnMut(Expr) -> Expr>(payload: Payload, visit: &mut F) -> Payload {
+pub(crate) fn map_children<F: FnMut(Expr) -> Expr>(payload: Payload, visit: &mut F) -> Payload {
     match payload {
         Payload::Zero
         | Payload::ValUse { .. }
@@ -327,7 +327,9 @@ mod tests {
         let expected = func_value(
             vec![(
                 1,
-                Some(SigmaType::STuple(vec![SigmaType::SLong, SigmaType::SLong])),
+                Some(SigmaType::STuple(
+                    vec![SigmaType::SLong, SigmaType::SLong].into(),
+                )),
             )],
             plus(select_field(1, 1), select_field(1, 2)),
         );
@@ -352,7 +354,9 @@ mod tests {
         assert_eq!(args[0].0, 3, "tuple param reuses first arg id");
         assert_eq!(
             args[0].1,
-            Some(SigmaType::STuple(vec![SigmaType::SInt, SigmaType::SInt]))
+            Some(SigmaType::STuple(
+                vec![SigmaType::SInt, SigmaType::SInt].into()
+            ))
         );
     }
 
@@ -454,7 +458,9 @@ mod tests {
         let expected = func_value(
             vec![(
                 1,
-                Some(SigmaType::STuple(vec![SigmaType::SLong, SigmaType::SLong])),
+                Some(SigmaType::STuple(
+                    vec![SigmaType::SLong, SigmaType::SLong].into(),
+                )),
             )],
             plus(select_field(1, 1), val_use(7)),
         );

@@ -179,7 +179,7 @@ fn tt() -> SType {
 /// `SByteArray = Coll[Byte]` (SCollection.SByteArray).
 #[inline]
 fn coll_byte() -> SType {
-    SType::SColl(Box::new(SType::SByte))
+    SType::coll(SType::SByte)
 }
 
 /// `true` iff `t` contains any free `STypeVar` (an unresolved type parameter).
@@ -192,6 +192,9 @@ pub(crate) fn stype_has_free_type_var(t: &SType) -> bool {
 }
 
 pub(crate) fn collect_type_vars(t: &SType, acc: &mut Vec<String>) {
+    if !t.names_variables() {
+        return;
+    }
     match t {
         SType::STypeVar(n) if !acc.contains(n) => acc.push(n.clone()),
         SType::STypeVar(_) => {}
@@ -240,6 +243,12 @@ fn assign_type_expected(
     ctx: &TyperCtx,
     expected: Option<&SType>,
 ) -> Result<TypedExpr, TyperError> {
+    if crate::deadline::passed() {
+        return Err(TyperError::typer(
+            node_pos(&e),
+            crate::deadline::TOO_LONG.to_owned(),
+        ));
+    }
     let result = dispatch(env, e, ctx, expected)?;
     // §7 post-condition: the typer eliminates `MethodCallLike` (§1.11) and
     // `ApplyTypes` (§1.12) on EVERY node — they never survive into typed output.
@@ -794,18 +803,18 @@ mod tests {
 
     // ----- happy path -----
 
-    // SigmaTyper.scala:89-94; SType.scala:215-229 (v6.0.6).
+    // SigmaTyper.scala `case Val` (sigma 6.0.10).
     #[test]
-    fn block_val_matching_primitive_annotations_accepts() {
+    fn block_val_matching_annotations_accepts() {
         for (src, tpe) in [
             ("{ val x: Int = 1; x }", SType::SInt),
             ("{ val x: Long = 1L; x }", SType::SLong),
             ("{ val x: Boolean = true; x }", SType::SBoolean),
             ("{ val x: String = \"x\"; x }", SType::SString),
-            ("{ val x: Int = { (n: Int) => n }; x(1) }", SType::SInt),
+            ("{ def x(n: Int): Int = n; x(1) }", SType::SInt),
             (
-                "{ val x: Coll[Long] = Coll(1); x }",
-                SType::SColl(Box::new(SType::SInt)),
+                "{ val x: Coll[Long] = Coll(1L); x }",
+                SType::coll(SType::SLong),
             ),
         ] {
             assert_eq!(
@@ -822,11 +831,11 @@ mod tests {
         for (annotation, elem) in [
             ("Int", SType::SInt),
             ("Long", SType::SLong),
-            ("Coll[Byte]", SType::SColl(Box::new(SType::SByte))),
+            ("Coll[Byte]", SType::coll(SType::SByte)),
         ] {
             let src = format!("{{val X: Option[{annotation}] = None; X}}");
             let typed = type_env_res(&src, &tenv(&[])).unwrap();
-            assert_eq!(node_tpe(&typed), &SType::SOption(Box::new(elem.clone())));
+            assert_eq!(node_tpe(&typed), &SType::option(elem.clone()));
             let TypedExpr::Block { bindings, .. } = typed else {
                 panic!("expected block")
             };
@@ -869,7 +878,7 @@ mod tests {
         ] {
             assert_eq!(
                 node_tpe(&type_env_res(src, &tenv(&[])).unwrap()),
-                &SType::SOption(Box::new(elem)),
+                &SType::option(elem),
                 "{src}"
             );
         }
@@ -1072,7 +1081,7 @@ mod tests {
         let coll = TypedExpr::ConcreteCollection {
             items: vec![bool_const(true), bool_const(false)],
             elem_type: SType::SBoolean,
-            tpe: SType::SColl(Box::new(SType::SBoolean)),
+            tpe: SType::coll(SType::SBoolean),
             pos: 0,
         };
         let node = TypedExpr::AND {
@@ -1091,7 +1100,7 @@ mod tests {
         let coll = TypedExpr::ConcreteCollection {
             items: vec![int_const(1)],
             elem_type: SType::SInt,
-            tpe: SType::SColl(Box::new(SType::SInt)),
+            tpe: SType::coll(SType::SInt),
             pos: 0,
         };
         let node = TypedExpr::AND {
@@ -1109,7 +1118,7 @@ mod tests {
         let coll = TypedExpr::ConcreteCollection {
             items: vec![int_const(1), int_const(2)],
             elem_type: SType::SInt,
-            tpe: SType::SColl(Box::new(SType::SInt)),
+            tpe: SType::coll(SType::SInt),
             pos: 0,
         };
         let node = TypedExpr::SizeOf {
@@ -1318,8 +1327,8 @@ mod tests {
         let env = tenv(&[(
             "f",
             SType::SFunc {
-                dom: vec![SType::SInt],
-                range: Box::new(SType::SInt),
+                dom: vec![SType::SInt].into(),
+                range: SType::SInt.into(),
                 tpe_params: vec![],
             },
         )]);
@@ -1778,8 +1787,8 @@ mod tests {
             input: Box::new(TypedExpr::Ident {
                 name: "f".to_string(),
                 tpe: SType::SFunc {
-                    dom: vec![],
-                    range: Box::new(SType::SLong),
+                    dom: vec![].into(),
+                    range: SType::SLong.into(),
                     tpe_params: vec![],
                 },
                 pos: 0,
@@ -1791,8 +1800,8 @@ mod tests {
         let env = tenv(&[(
             "f",
             SType::SFunc {
-                dom: vec![],
-                range: Box::new(SType::SLong),
+                dom: vec![].into(),
+                range: SType::SLong.into(),
                 tpe_params: vec![],
             },
         )]);
@@ -1980,7 +1989,7 @@ mod tests {
     fn xor_arm_over_byte_arrays_types() {
         let ba = |v: Vec<i8>| TypedExpr::Constant {
             value: ConstPayload::ByteColl(v),
-            tpe: SType::SColl(Box::new(SType::SByte)),
+            tpe: SType::coll(SType::SByte),
             pos: 0,
         };
         let node = TypedExpr::Xor {
@@ -1991,7 +2000,7 @@ mod tests {
         };
         let typed = assign_type(&tenv(&[]), node, &ctx()).expect("types");
         assert!(matches!(typed, TypedExpr::Xor { .. }));
-        assert_eq!(node_tpe(&typed), &SType::SColl(Box::new(SType::SByte)));
+        assert_eq!(node_tpe(&typed), &SType::coll(SType::SByte));
     }
 
     /// §1.18 MultiplyGroup arm (direct node): bimap over (GroupElement, GroupElement).

@@ -183,10 +183,10 @@ pub fn unify_types(t1: &SType, t2: &SType) -> Option<TypeSubst> {
                 dom: d2, range: r2, ..
             },
         ) if d1.len() == d2.len() => {
-            let mut list1: Vec<SType> = d1.clone();
-            list1.push(*r1.clone());
-            let mut list2: Vec<SType> = d2.clone();
-            list2.push(*r2.clone());
+            let mut list1: Vec<SType> = d1.to_vec();
+            list1.push((**r1).clone());
+            let mut list2: Vec<SType> = d2.to_vec();
+            list2.push((**r2).clone());
             unify_type_lists(&list1, &list2)
         }
         // Rule 8: STypeApply — same name and arity → unify args.
@@ -246,13 +246,14 @@ pub fn unify_type_lists(ts1: &[SType], ts2: &[SType]) -> Option<TypeSubst> {
 /// The Scala uses kiama `everywherebu` (bottom-up rewriting); we recurse
 /// explicitly, which is equivalent for acyclic types.
 pub fn apply_subst(t: &SType, subst: &TypeSubst) -> SType {
-    if subst.is_empty() {
+    // A type that names no variable stays as it is, its parts shared.
+    if subst.is_empty() || !t.names_variables() {
         return t.clone();
     }
     match t {
         SType::STypeVar(name) => subst.get(name).cloned().unwrap_or_else(|| t.clone()),
-        SType::SColl(e) => SType::SColl(Box::new(apply_subst(e, subst))),
-        SType::SOption(e) => SType::SOption(Box::new(apply_subst(e, subst))),
+        SType::SColl(e) => SType::coll(apply_subst(e, subst)),
+        SType::SOption(e) => SType::option(apply_subst(e, subst)),
         SType::STuple(items) => {
             SType::STuple(items.iter().map(|i| apply_subst(i, subst)).collect())
         }
@@ -265,7 +266,7 @@ pub fn apply_subst(t: &SType, subst: &TypeSubst) -> SType {
             tpe_params,
         } => SType::SFunc {
             dom: dom.iter().map(|d| apply_subst(d, subst)).collect(),
-            range: Box::new(apply_subst(range, subst)),
+            range: apply_subst(range, subst).into(),
             tpe_params: tpe_params
                 .iter()
                 .filter(|p| !subst.contains_key(*p))
@@ -852,17 +853,17 @@ mod tests {
     }
 
     fn coll(elem: SType) -> SType {
-        SType::SColl(Box::new(elem))
+        SType::coll(elem)
     }
 
     fn opt(elem: SType) -> SType {
-        SType::SOption(Box::new(elem))
+        SType::option(elem)
     }
 
     fn func(dom: Vec<SType>, range: SType) -> SType {
         SType::SFunc {
-            dom,
-            range: Box::new(range),
+            dom: dom.into(),
+            range: range.into(),
             tpe_params: vec![],
         }
     }
@@ -874,7 +875,7 @@ mod tests {
     fn tapp(name: &str, args: Vec<SType>) -> SType {
         SType::STypeApply {
             name: name.to_string(),
-            args,
+            args: args.into(),
         }
     }
 
@@ -926,7 +927,7 @@ mod tests {
     fn unify_rule4_coll_vs_tuple_unifies_elem_with_sany() {
         // Rule 4: SColl(e1) vs STuple(_) → unify(e1, SAny).
         // package.scala:46-47. SAny on left → rule 11 → Some({}).
-        let tuple2 = SType::STuple(vec![SType::SInt, SType::SLong]);
+        let tuple2 = SType::STuple(vec![SType::SInt, SType::SLong].into());
         assert_eq!(unify_types(&coll(SType::SAny), &tuple2), Some(empty()));
         // Any elem type: unify(elem, SAny) fires rule 10 (if elem==SAny) or rule 11 on SAny side.
         // unify(SInt, SAny): rule 9 fails (not Bool/Prop), rule 10: is_prim(SInt)&&is_prim(SAny)
@@ -961,8 +962,8 @@ mod tests {
     fn unify_rule6_tuple_vs_tuple_same_length_pairwise() {
         // Rule 6: same-length tuples → pairwise.
         // package.scala:50-51
-        let t1 = SType::STuple(vec![tvar("A"), tvar("B")]);
-        let t2 = SType::STuple(vec![SType::SInt, SType::SLong]);
+        let t1 = SType::STuple(vec![tvar("A"), tvar("B")].into());
+        let t2 = SType::STuple(vec![SType::SInt, SType::SLong].into());
         let mut expected = TypeSubst::new();
         expected.insert("A".into(), SType::SInt);
         expected.insert("B".into(), SType::SLong);
@@ -972,8 +973,8 @@ mod tests {
     #[test]
     fn unify_rule6_tuple_different_lengths_fails() {
         // Rule 6 guard: lengths must match.
-        let t1 = SType::STuple(vec![SType::SInt, SType::SLong]);
-        let t2 = SType::STuple(vec![SType::SInt]);
+        let t1 = SType::STuple(vec![SType::SInt, SType::SLong].into());
+        let t2 = SType::STuple(vec![SType::SInt].into());
         assert_eq!(unify_types(&t1, &t2), None);
     }
 

@@ -2227,7 +2227,7 @@ mod tests {
         );
         assert_eq!(
             product_prefix(&TypedExpr::Inputs {
-                tpe: SType::SColl(Box::new(SType::SBox)),
+                tpe: SType::coll(SType::SBox),
                 pos: 0,
             }),
             "Inputs"
@@ -2276,7 +2276,7 @@ mod tests {
             },
             args: vec![int_const(1)],
             type_subst: vec![],
-            tpe: SType::SColl(Box::new(SType::SByte)),
+            tpe: SType::coll(SType::SByte),
             pos: 0,
         };
         assert_eq!(product_prefix(&mc), "MethodCall");

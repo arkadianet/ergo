@@ -132,6 +132,9 @@ pub enum EmitError {
         /// oracle-faithful in both directions.
         pos: Option<Pos>,
     },
+    /// The thread's deadline passed ([`crate::with_deadline`]).
+    #[error("{}", crate::deadline::TOO_LONG)]
+    TookTooLong,
 }
 
 /// ErgoTree version at/above which the V6 (EIP-50) method surface is active —
@@ -425,7 +428,7 @@ mod tests {
     }
 
     fn scoll(t: SType) -> SType {
-        SType::SColl(Box::new(t))
+        SType::coll(t)
     }
 
     /// Hand-built node → emit → assert opcode → round-trip. For arms the
@@ -474,20 +477,18 @@ mod tests {
     fn map_type_compound_shapes_map_recursively() {
         assert_eq!(
             map_type(&scoll(scoll(SType::SByte))).unwrap(),
-            SigmaType::SColl(Box::new(SigmaType::SColl(Box::new(SigmaType::SByte))))
+            SigmaType::SColl(SigmaType::SColl(SigmaType::SByte.into()).into())
         );
         assert_eq!(
-            map_type(&SType::SOption(Box::new(SType::SInt))).unwrap(),
-            SigmaType::SOption(Box::new(SigmaType::SInt))
+            map_type(&SType::option(SType::SInt)).unwrap(),
+            SigmaType::SOption(SigmaType::SInt.into())
         );
         assert_eq!(
-            map_type(&SType::STuple(vec![
-                SType::SInt,
-                SType::SLong,
-                SType::SBoolean
-            ]))
+            map_type(&SType::STuple(
+                vec![SType::SInt, SType::SLong, SType::SBoolean].into()
+            ))
             .unwrap(),
-            SigmaType::STuple(vec![SigmaType::SInt, SigmaType::SLong, SigmaType::SBoolean])
+            SigmaType::STuple(vec![SigmaType::SInt, SigmaType::SLong, SigmaType::SBoolean].into())
         );
     }
 
@@ -497,16 +498,16 @@ mod tests {
         // SigmaType::STypeVar (recon §2 obligation; the ergo-ser writer
         // rejects any non-STypeVar tpe_param).
         let f = SType::SFunc {
-            dom: vec![SType::SInt, SType::STypeVar("T".to_string())],
-            range: Box::new(SType::SBoolean),
+            dom: vec![SType::SInt, SType::STypeVar("T".to_string())].into(),
+            range: SType::SBoolean.into(),
             tpe_params: vec!["T".to_string()],
         };
         assert_eq!(
             map_type(&f).unwrap(),
             SigmaType::SFunc {
-                t_dom: vec![SigmaType::SInt, SigmaType::STypeVar("T".to_string())],
-                t_range: Box::new(SigmaType::SBoolean),
-                tpe_params: vec![SigmaType::STypeVar("T".to_string())],
+                t_dom: vec![SigmaType::SInt, SigmaType::STypeVar("T".to_string())].into(),
+                t_range: SigmaType::SBoolean.into(),
+                tpe_params: vec![SigmaType::STypeVar("T".to_string())].into(),
             }
         );
     }
@@ -582,14 +583,14 @@ mod tests {
         assert_eq!(
             map_const(&ConstPayload::ByteColl(vec![-1, 2]), &scoll(SType::SByte)).unwrap(),
             (
-                SigmaType::SColl(Box::new(SigmaType::SByte)),
+                SigmaType::SColl(SigmaType::SByte.into()),
                 SigmaValue::Coll(CollValue::Bytes(vec![0xFF, 0x02])),
             )
         );
         assert_eq!(
             map_const(&ConstPayload::LongColl(vec![1, -2]), &scoll(SType::SLong)).unwrap(),
             (
-                SigmaType::SColl(Box::new(SigmaType::SLong)),
+                SigmaType::SColl(SigmaType::SLong.into()),
                 SigmaValue::Coll(CollValue::Values(vec![
                     SigmaValue::Long(1),
                     SigmaValue::Long(-2)
@@ -608,7 +609,9 @@ mod tests {
             map_const(&ConstPayload::ProveDlog(ge_bytes), &SType::SSigmaProp).unwrap(),
             (
                 SigmaType::SSigmaProp,
-                SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(GroupElement::from_bytes(ge_bytes))),
+                SigmaValue::SigmaProp(
+                    SigmaBoolean::ProveDlog(GroupElement::from_bytes(ge_bytes)).into()
+                ),
             )
         );
     }
@@ -1490,7 +1493,7 @@ mod tests {
             }),
             key: Box::new(byte_coll_c(vec![1])),
             proof: Box::new(byte_coll_c(vec![2])),
-            tpe: SType::SOption(Box::new(scoll(SType::SByte))),
+            tpe: SType::option(scoll(SType::SByte)),
             pos: 0,
         };
         rt_node(&node, 0xB7);
@@ -2146,7 +2149,7 @@ mod tests {
         assert!(matches!(
             map_type(&SType::STypeApply {
                 name: "Coll".to_string(),
-                args: vec![SType::SInt],
+                args: vec![SType::SInt].into(),
             })
             .unwrap_err(),
             EmitError::UnresolvedType(_)
@@ -2159,7 +2162,7 @@ mod tests {
         // is not a Scala STuple; emit guards both as recoverable errors.
         let one = TypedExpr::Tuple {
             items: vec![int_c(1)],
-            tpe: SType::STuple(vec![SType::SInt]),
+            tpe: SType::STuple(vec![SType::SInt].into()),
             pos: 0,
         };
         assert!(matches!(
@@ -2168,7 +2171,7 @@ mod tests {
         ));
         let many = TypedExpr::Tuple {
             items: (0..256).map(int_c).collect(),
-            tpe: SType::STuple(vec![SType::SInt; 256]),
+            tpe: SType::STuple(vec![SType::SInt; 256].into()),
             pos: 0,
         };
         assert!(matches!(
@@ -2202,8 +2205,8 @@ mod tests {
             given_res_type: SType::SInt,
             body: None,
             tpe: SType::SFunc {
-                dom: vec![SType::SInt],
-                range: Box::new(SType::SInt),
+                dom: vec![SType::SInt].into(),
+                range: SType::SInt.into(),
                 tpe_params: vec![],
             },
             pos: 0,
@@ -2226,8 +2229,8 @@ mod tests {
             given_res_type: SType::SInt,
             body: Some(Box::new(int_c(1))),
             tpe: SType::SFunc {
-                dom: vec![SType::SInt],
-                range: Box::new(SType::SInt),
+                dom: vec![SType::SInt].into(),
+                range: SType::SInt.into(),
                 tpe_params: vec![],
             },
             pos: 0,
@@ -2258,8 +2261,8 @@ mod tests {
             func: Box::new(TypedExpr::Ident {
                 name: name.to_string(),
                 tpe: SType::SFunc {
-                    dom,
-                    range: Box::new(SType::SSigmaProp),
+                    dom: dom.into(),
+                    range: SType::SSigmaProp.into(),
                     tpe_params: vec![],
                 },
                 pos: 0,
@@ -2285,7 +2288,7 @@ mod tests {
     /// StagingException`).
     #[test]
     fn unlowered_one_arg_predef_apply_returns_staging_exception_reject() {
-        let coll_sp = SType::SColl(Box::new(SType::SSigmaProp));
+        let coll_sp = SType::coll(SType::SSigmaProp);
         for (name, dom, arg_tpe) in [
             ("allZK", coll_sp.clone(), coll_sp.clone()),
             ("anyZK", coll_sp.clone(), coll_sp.clone()),
@@ -2334,7 +2337,7 @@ mod tests {
             tpe: SType::SByte,
             pos: 0,
         };
-        let coll_sp = SType::SColl(Box::new(SType::SSigmaProp));
+        let coll_sp = SType::coll(SType::SSigmaProp);
         for (name, dom, args) in [
             (
                 "getVarFromInput",
@@ -2384,8 +2387,8 @@ mod tests {
                 pos: 0,
             })),
             tpe: SType::SFunc {
-                dom: vec![SType::SByte],
-                range: Box::new(SType::SSigmaProp),
+                dom: vec![SType::SByte].into(),
+                range: SType::SSigmaProp.into(),
                 tpe_params: vec![],
             },
             pos: 0,
@@ -2396,8 +2399,8 @@ mod tests {
                 given_type: SType::NoType,
                 body: Box::new(lam),
                 tpe: SType::SFunc {
-                    dom: vec![SType::SByte],
-                    range: Box::new(SType::SSigmaProp),
+                    dom: vec![SType::SByte].into(),
+                    range: SType::SSigmaProp.into(),
                     tpe_params: vec![],
                 },
                 pos: 0,
@@ -2519,7 +2522,7 @@ mod tests {
             },
             args: vec![int_c(4)],
             type_subst: vec![],
-            tpe: SType::SOption(Box::new(SType::SInt)),
+            tpe: SType::option(SType::SInt),
             pos: 0,
         };
         assert!(matches!(

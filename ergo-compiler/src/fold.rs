@@ -109,6 +109,9 @@ const BIN_XOR: u8 = 0xF4;
 /// width (Scala `ArithmeticException` → compile reject; the absorbed D-C5
 /// behavior, now byte-correct because the node is actually replaced).
 pub(crate) fn fold(expr: Expr) -> Result<Expr, EmitError> {
+    if crate::deadline::passed() {
+        return Err(EmitError::TookTooLong);
+    }
     // 1. Fold children first (post-order).
     let expr = match expr {
         Expr::Op(IrNode { opcode, payload }) => Expr::Op(IrNode {

@@ -37,13 +37,13 @@ pub(crate) fn bimap(
     let numeric_diff = is_numeric(&lt) && is_numeric(&rt) && lt != rt;
     if !numeric_diff {
         let pat = SType::SFunc {
-            dom: vec![t_arg.clone(), t_arg.clone()],
-            range: Box::new(t_res.clone()),
+            dom: vec![t_arg.clone(), t_arg.clone()].into(),
+            range: t_res.clone().into(),
             tpe_params: vec![],
         };
         let act = SType::SFunc {
-            dom: vec![lt.clone(), rt.clone()],
-            range: Box::new(t_res.clone()),
+            dom: vec![lt.clone(), rt.clone()].into(),
+            range: t_res.clone().into(),
             tpe_params: vec![],
         };
         if unify_types(&pat, &act).is_none() {

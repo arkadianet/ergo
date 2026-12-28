@@ -30,7 +30,7 @@
 //! use ergo_compiler::{parse, parse_type, Expr, SType};
 //! let ast = parse("1 + 2", 0)?;
 //! assert!(matches!(ast, Expr::MethodCallLike { .. }));
-//! assert_eq!(parse_type("Coll[Int]", 0)?, SType::SColl(Box::new(SType::SInt)));
+//! assert_eq!(parse_type("Coll[Int]", 0)?, SType::coll(SType::SInt));
 //! # Ok::<(), ergo_compiler::ParseError>(())
 //! ```
 //!
@@ -50,6 +50,7 @@ pub mod contract_template;
 // CSE scope-chain hash-cons substrate, wired into `compile()` (`tree::mod`)
 // as the sole subexpression-sharing pass; see D-C6/D-C7 in the compiler design ledger.
 pub mod cse;
+mod deadline;
 pub mod emit;
 pub mod env;
 pub mod error;
@@ -80,13 +81,14 @@ pub use contract_template::{
     compile_contract, compile_contract_with_order, ApplyError, ContractError, ContractTemplate,
     Parameter, PlaceholderOrder,
 };
+pub use deadline::with_deadline;
 pub use emit::{emit, emit_with_version, EmitError};
 pub use env::{lift, EnvValue, ScriptEnv};
 pub use error::ParseError;
 pub use parse::{parse, parse_type};
 pub use source_map::SourceMap;
 pub use stype::SType;
-pub use tree::{compile, compile_with_source_map, CompileResult};
+pub use tree::{compile, compile_with_source_map, p2sh_address_of_tree, CompileResult};
 pub use typecheck::{typecheck, typecheck_with_network, CompileError};
 pub use typed::{node_tpe, ConstPayload, TypedExpr};
 pub use typed_print::print_typed;

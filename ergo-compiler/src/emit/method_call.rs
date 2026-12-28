@@ -186,7 +186,7 @@ impl Scope {
                     if let Some(v) = const_numeric_i64(obj) {
                         let bytes: Vec<u8> = v.to_be_bytes()[8 - width_bytes..].to_vec();
                         return Ok(Expr::Const {
-                            tpe: SigmaType::SColl(Box::new(SigmaType::SByte)),
+                            tpe: SigmaType::SColl(SigmaType::SByte.into()),
                             val: SigmaValue::Coll(CollValue::Bytes(bytes)),
                         });
                     }
@@ -202,7 +202,7 @@ impl Scope {
                             .map(|i| (v >> (n_bits - 1 - i)) & 1 == 1)
                             .collect();
                         return Ok(Expr::Const {
-                            tpe: SigmaType::SColl(Box::new(SigmaType::SBoolean)),
+                            tpe: SigmaType::SColl(SigmaType::SBoolean.into()),
                             val: SigmaValue::Coll(CollValue::BoolBits(bits)),
                         });
                     }
