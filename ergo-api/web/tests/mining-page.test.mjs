@@ -32,7 +32,7 @@ function mountedPage() {
   const context = vm.createContext({
     Date, Promise, Number, Math, String, Array, Object, Node: Element,
     document: { createElement: () => new Element(), activeElement: null },
-    subscribe() {}, CONFIGURE_API_KEY: '', miningGuide: { steps: [] }, copyBtn: () => new Element(), getApiKey: () => 'key', groupMiners: () => [],
+    subscribe() {}, CONFIGURE_API_KEY: '', miningGuide: () => ({ steps: [] }), copyBtn: () => new Element(), getApiKey: () => 'key', groupMiners: () => [],
     api: {
       identity: async () => ({ mining: node.mining }),
       tip: async () => null,

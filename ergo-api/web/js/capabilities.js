@@ -43,15 +43,19 @@ export function indexStatusCopy(disabled, stale, indexer) {
   return `Search index: ${indexer.status || 'unknown'}.`;
 }
 
-// Shown on the Mining page while mining is off.
-export const miningGuide = {
-  intro: 'To hand out work to miners, add this to ergo-node.toml with your own reward address, then restart the node.',
-  config: '[mining]\nenabled = true\nminer_reward_address = "9..."',
-  steps: [
-    'Any Ergo wallet address works as the reward address. The node needs no wallet.',
-    'The node starts serving work once it is at the chain tip.',
-    'GPU miners connect through a stratum server that asks this node for work.',
-  ],
-  linkText: 'Mining configuration reference ↗',
-  link: 'https://github.com/arkadianet/ergo/blob/main/docs/configuration.md#mining',
-};
+// Shown on the Mining page while mining is off. The setup wizard and the
+// bundled config already have a [mining] table, and TOML refuses a second one.
+export function miningGuide(network) {
+  const first = network === 'mainnet' ? '9' : network ? '3' : '';
+  return {
+    intro: 'To hand out work to miners, set these values in the [mining] table of ergo-node.toml with your own reward address, then restart the node. Add the table if the file has none.',
+    config: `[mining]\nenabled = true\nminer_reward_address = "${first}..."`,
+    steps: [
+      `Use an address from your own wallet${first ? `; on ${network} it starts with ${first}` : ''}. The node itself needs no wallet.`,
+      'The node starts serving work once it is at the chain tip.',
+      'GPU miners connect through a stratum server that asks this node for work.',
+    ],
+    linkText: 'Mining configuration reference ↗',
+    link: 'https://github.com/arkadianet/ergo/blob/main/docs/configuration.md#mining',
+  };
+}

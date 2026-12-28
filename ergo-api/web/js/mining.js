@@ -60,18 +60,19 @@ function kvNode(label, value, color) {
 
 // Steps to turn mining on, with a block to paste and its copy button.
 function guideNode() {
+  const guide = miningGuide(info?.network);
   const wrap = el('div', 'guide');
-  wrap.append(el('p', null, miningGuide.intro));
+  wrap.append(el('p', null, guide.intro));
   const code = el('pre', 'code-block');
-  const text = el('code', null, miningGuide.config);
+  const text = el('code', null, guide.config);
   text.tabIndex = 0;
-  code.append(text, copyBtn(miningGuide.config));
+  code.append(text, copyBtn(guide.config));
   wrap.append(code);
   const list = el('ul');
-  for (const step of miningGuide.steps) list.append(el('li', null, step));
+  for (const step of guide.steps) list.append(el('li', null, step));
   wrap.append(list);
-  const link = el('a', 'ex-link', miningGuide.linkText);
-  link.href = miningGuide.link; link.target = '_blank'; link.rel = 'noopener noreferrer';
+  const link = el('a', 'ex-link', guide.linkText);
+  link.href = guide.link; link.target = '_blank'; link.rel = 'noopener noreferrer';
   wrap.append(link);
   return wrap;
 }
@@ -148,7 +149,8 @@ export function mount(elRoot) {
       { key: 'miner', label: 'Miner', width: 150, render: (b) => minerNode(b.miner_address, b.miner_pk), sort: (b) => poolLabel(b.miner_address) || b.miner_address || '' },
       { key: 'id', label: 'Block ID', wideOnly: true, render: (b) => blockLink(b, truncMiddle(b.header_id, 8, 8)), sort: (b) => b.header_id },
     ],
-    { rowKey: (b) => b.header_id, initialSort: { key: 'height', dir: -1 }, pageSize: 10, label: 'Recently applied blocks' },
+    { rowKey: (b) => b.header_id, initialSort: { key: 'height', dir: -1 }, pageSize: 10, label: 'Recently applied blocks',
+      emptyMessage: () => (tip?.best_header && !tip.best_full_block ? 'No block applied yet.' : 'Recent blocks have not been read yet.') },
   );
   inspector = createMiningInspector(elRoot.querySelector('[data-inspector]'));
   inspectorPanel = elRoot.querySelector('[data-inspector-panel]');

@@ -31,7 +31,12 @@ test('disabled index is not polled or reported as unavailable; missing intent st
 });
 
 test('the mining guide is a pasteable [mining] table with a reward address', () => {
-  assert.match(miningGuide.config, /^\[mining\]\nenabled = true\nminer_reward_address = "/);
+  for (const [network, first] of [['mainnet', '9'], ['testnet', '3'], [undefined, '']]) {
+    const guide = miningGuide(network);
+    assert.equal(guide.config, `[mining]\nenabled = true\nminer_reward_address = "${first}..."`);
+    // The wizard and the bundled config already have this table.
+    assert.match(guide.intro, /set these values in the \[mining\] table/);
+  }
 });
 
 test('an index with nothing to index is waiting, not ready', () => {
