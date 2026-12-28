@@ -21,9 +21,9 @@ PACKAGE = "ergo-node"
 ARCHITECTURES = {"x86_64-unknown-linux-gnu": "amd64", "aarch64-unknown-linux-gnu": "arm64"}
 EXECUTABLES = ("ergo-node", "ergo-wallet", "ergo-walletd")
 UNITS = ("ergo-node.service", "ergo-walletd.service")
-CONFFILE = "etc/ergo-node/node.toml"
-NEEDRESTART = "etc/needrestart/conf.d/ergo-node.conf"
-CONFFILES = (CONFFILE, NEEDRESTART)
+# The postinst script copies this to /etc/ergo-node when there is no configuration yet.
+TEMPLATE = "usr/share/ergo-node/node.toml"
+CONFFILE = "etc/needrestart/conf.d/ergo-node.conf"
 DOCS = f"usr/share/doc/{PACKAGE}"
 CONTROL = """\
 Package: {package}
@@ -132,9 +132,11 @@ def build(archive, output, *, root=ROOT):
     for name in UNITS:
         unit = packaged_unit(contents[f"deploy/{name}"].decode())
         files[f"usr/lib/systemd/system/{name}"] = (unit.encode(), 0o644)
-    files[CONFFILE] = (contents["config/ergo-node.toml"], 0o644)
-    files[NEEDRESTART] = ((root / "scripts/debian/needrestart.conf").read_bytes(), 0o644)
-    # The archive's documents link to each other, so they keep their layout.
+    files[TEMPLATE] = (contents["config/ergo-node.toml"], 0o644)
+    files[CONFFILE] = ((root / "scripts/debian/needrestart.conf").read_bytes(), 0o644)
+    # The archive's documents link to each other, so they keep their layout. The
+    # Dockerfile packages programs that lie beside it, which a package does not have.
+    contents.pop("Dockerfile")
     files.update({f"{DOCS}/{name}": (data, 0o644) for name, data in contents.items()})
     files[f"{DOCS}/copyright"] = ((root / "scripts/debian/copyright").read_bytes(), 0o644)
     architecture = ARCHITECTURES[info["target"]]
@@ -145,12 +147,12 @@ def build(archive, output, *, root=ROOT):
     scripts = {name: ((root / "scripts/debian" / name).read_bytes(), 0o755)
                for name in ("postinst", "prerm", "postrm")}
     digests = "".join(f"{hashlib.md5(data, usedforsecurity=False).hexdigest()}  {name}\n"
-                      for name, (data, _) in sorted(files.items()) if name not in CONFFILES)
+                      for name, (data, _) in sorted(files.items()) if name != CONFFILE)
     path = output / deb_name(info["version"], architecture)
     path.write_bytes(ar([
         ("debian-binary", b"2.0\n"),
         ("control.tar.xz", tarball({
-            "control": (control.encode(), 0o644), "conffiles": ("".join(f"/{name}\n" for name in CONFFILES).encode(), 0o644),
+            "control": (control.encode(), 0o644), "conffiles": (f"/{CONFFILE}\n".encode(), 0o644),
             "md5sums": (digests.encode(), 0o644), **scripts}, timestamp)),
         ("data.tar.xz", tarball(files, timestamp)),
     ], timestamp))

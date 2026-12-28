@@ -61,6 +61,7 @@ class DebianPackage(unittest.TestCase):
         for name in ("deploy/ergo-node.service", "deploy/ergo-walletd.service"):
             (stage / name).parent.mkdir(exist_ok=True)
             (stage / name).write_bytes((ROOT / name).read_bytes())
+        (stage / "Dockerfile").write_bytes(b"FROM scratch")
         (stage / "config").mkdir()
         (stage / "config/ergo-node.toml").write_bytes((ROOT / "ergo-node/ergo-node.toml").read_bytes())
         release.write_json(stage / "release-info.json", {
@@ -79,8 +80,12 @@ class DebianPackage(unittest.TestCase):
         control = self.member(path, "control.tar.xz", "./control")[1]
         for line in ("Version: 1.2.3~rc.1", "Architecture: arm64", "Depends: libc6 (>= 2.34), libgcc-s1"):
             self.assertIn(line + "\n", control)
+        # dpkg asks about an edited conffile on every upgrade, so node.toml is not one.
         self.assertEqual(self.member(path, "control.tar.xz", "./conffiles")[1],
-                         "/etc/ergo-node/node.toml\n/etc/needrestart/conf.d/ergo-node.conf\n")
+                         "/etc/needrestart/conf.d/ergo-node.conf\n")
+        template = self.member(path, "data.tar.xz", "./usr/share/ergo-node/node.toml")[1]
+        self.assertEqual(template, (ROOT / "ergo-node/ergo-node.toml").read_text())
+        self.assertIn("/usr/share/ergo-node/node.toml", self.member(path, "control.tar.xz", "./postinst")[1])
         for name in debian_package.UNITS:
             unit = self.member(path, "data.tar.xz", f"./usr/lib/systemd/system/{name}")[1]
             self.assertIn(f"ExecStart=/usr/bin/{name.removesuffix('.service')} ", unit)

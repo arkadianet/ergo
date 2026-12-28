@@ -65,18 +65,36 @@ sudoedit /etc/ergo-node/node.toml
 sudo systemctl enable --now ergo-node
 ```
 
-The package starts nothing by itself. An upgrade keeps your configuration, and
-the old version runs until you restart it. Read the changelog and back up, then
-run `sudo systemctl restart ergo-node`. On Ubuntu Server, `needrestart` normally
-restarts upgraded services during `apt install`; the package excludes its two
-services in `/etc/needrestart/conf.d/ergo-node.conf`. A reboot also starts the
-new version, so take the backup soon after the upgrade. If you installed by hand
-before, remove `/usr/local/bin/ergo-node` and the two units in
-`/etc/systemd/system`, because they take precedence over the package's files.
+The package starts nothing by itself. It creates `/etc/ergo-node/node.toml` when
+there is none and never changes an existing one; the current default is in
+`/usr/share/ergo-node/node.toml`.
 
-`sudo apt remove ergo-node` stops the services and removes the programs.
-`sudo apt purge ergo-node` also removes `/etc/ergo-node/node.toml`. Neither one
-deletes data. The rest is yours to delete:
+After an upgrade the old version runs until you restart it. Read the changelog
+and back up, then run `sudo systemctl restart ergo-node`. On Ubuntu Server,
+`needrestart` normally restarts upgraded services during `apt install`; the
+package excludes its two services in `/etc/needrestart/conf.d/ergo-node.conf`. A
+reboot also starts the new version, so take the backup soon after the upgrade.
+
+**Changing from a manual installation to the package.** The files that you
+installed by hand keep working and take precedence, so installing the package
+changes nothing about the running node. Your configuration and
+`/var/lib/ergo-node` stay where they are; the package uses the same paths. To
+change over, back up, then:
+
+```sh
+sudo rm /etc/systemd/system/ergo-node.service /usr/local/bin/ergo-node
+sudo systemctl daemon-reload
+sudo systemctl reenable ergo-node
+sudo systemctl restart ergo-node
+```
+
+Move changes that you made to the old unit into a drop-in (`sudo systemctl edit
+ergo-node`) first. Do the same for `ergo-walletd` and its unit if you installed
+them, and delete `/usr/local/bin/ergo-wallet`.
+
+`sudo apt remove ergo-node` stops the packaged services and removes the programs.
+`sudo apt purge ergo-node` also removes `/etc/ergo-node/node.toml`, so copy it
+first if you still need it. Neither one deletes data. The rest is yours to delete:
 
 | Directory | Contents |
 |---|---|
@@ -89,36 +107,33 @@ On a systemd service with a dynamic user, the first two are links into
 
 ## Container image and Compose
 
-`deploy/compose.yml` works from an extracted Linux release archive. The first
-start packages the archive's own programs into a local image. It compiles nothing:
+Run this from an extracted Linux glibc release archive (0.18.0 or later) or from
+a source checkout:
 
 ```sh
-docker compose -f deploy/compose.yml up -d
+docker compose -f deploy/compose.yml up -d --build
 docker compose -f deploy/compose.yml logs -f node
 ```
 
-After you extract a newer archive, run the first command with `--build`.
-Set `ERGO_NODE_MEMORY` to change the 8 GB memory limit.
+In an archive, the build packages the archive's own programs and compiles
+nothing. In a source checkout it compiles the source, which needs several
+gigabytes of memory and takes a while. To update, extract the newer archive or
+update the checkout, then run the first command again. The data volume stays.
 
-To run a published image instead, name it with its digest:
+A release can also have a published image, `ghcr.io/arkadianet/ergo-node:VERSION`,
+for amd64 and arm64. 0.17.0 and earlier have none. Name it with its digest:
 
 ```sh
-export ERGO_NODE_IMAGE=REGISTRY/NAME:VERSION@sha256:DIGEST
+docker buildx imagetools inspect ghcr.io/arkadianet/ergo-node:VERSION   # shows the digest
+gh attestation verify oci://ghcr.io/arkadianet/ergo-node@sha256:DIGEST --repo arkadianet/ergo
+export ERGO_NODE_IMAGE=ghcr.io/arkadianet/ergo-node:VERSION@sha256:DIGEST
 docker compose -f deploy/compose.yml up -d --no-build
 ```
 
-No image has been published for 0.17.0 or earlier.
-
-From a source checkout, build the image from source first. This needs several
-gigabytes of memory and takes a while:
-
-```sh
-docker build -t ergo-node:local .
-docker compose -f deploy/compose.yml up -d
-```
-
-Both images contain `ergo-node`, `ergo-wallet` and `ergo-walletd`, and run as the
-unprivileged user 10001. The Compose file starts only the node.
+All of these images contain `ergo-node`, `ergo-wallet` and `ergo-walletd`, and run
+as the unprivileged user 10001. The Compose file starts only the node. It sets no
+memory limit; `ERGO_NODE_MEMORY=8g`, for example, sets one. The kernel kills the
+node when it needs more than that, so leave room above the cache budgets.
 
 Compose keeps data in the `ergo-data` named volume, mounts
 `deploy/ergo-node.container.toml` read-only, publishes P2P port 9030, and binds
@@ -148,7 +163,13 @@ configuration which disables or moves HTTP must override the health check too.
 Compose requests a five-minute graceful stop and runs with dropped capabilities,
 a read-only root filesystem and a small writable temporary directory.
 
-The image runs on the platform of the archive or machine it was built from.
+A local image runs on the platform of the archive or machine it was built from.
+For several platforms, build from source with a configured Buildx builder:
+
+```sh
+docker buildx build --platform linux/amd64,linux/arm64 -t YOUR_REGISTRY/ergo-node:YOUR_TAG --push .
+```
+
 A bind-mounted data directory must be writable by container
 UID/GID 10001; named volumes initialize ownership from the image automatically.
 Keep application data outside the build context. The `.dockerignore` excludes

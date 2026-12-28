@@ -14,7 +14,7 @@ work="$(mktemp -d)"
 image=ergo-node:smoke
 liveness=http://127.0.0.1:9099/api/v1/node/liveness
 
-for path in /etc/ergo-node /var/lib/ergo-node; do
+for path in /etc/ergo-node /var/lib/ergo-node /etc/systemd/system/ergo-node.service /usr/local/bin/ergo-node; do
     [ ! -e "$path" ] || { echo "$path exists: this machine is in use"; exit 1; }
 done
 
@@ -24,6 +24,7 @@ cleanup() {
     rm -rf "$work"
 }
 trap cleanup EXIT
+trap 'echo "failed at line $LINENO: $BASH_COMMAND"' ERR
 
 wait_for() {
     for _ in $(seq 120); do
@@ -40,11 +41,12 @@ healthy() { [ "$(docker inspect -f '{{.State.Health.Status}}' "$1")" = healthy ]
 
 echo "== image, without a network"
 tar -xzf "$archive" -C "$work"
-docker build -q -f "$work/deploy/Dockerfile.release" -t "$image" "$work"
+docker build -q -t "$image" "$work"
 docker run -d --name ergo-node-smoke --network none --read-only --cap-drop ALL --tmpfs /tmp "$image" \
     --config /etc/ergo/node.toml --data-dir /var/lib/ergo --network devnet --peers 127.0.0.1:9 > /dev/null
 wait_for healthy ergo-node-smoke
 [ "$(docker exec ergo-node-smoke id -u)" = 10001 ]
+[ "$(docker exec ergo-node-smoke stat -c %u:%g /var/lib/ergo /var/lib/ergo/state.redb | sort -u)" = 10001:10001 ]
 docker stop -t 60 ergo-node-smoke > /dev/null
 [ "$(docker inspect -f '{{.State.ExitCode}}' ergo-node-smoke)" = 0 ]
 
@@ -54,29 +56,59 @@ export ERGO_NODE_IMAGE=$image
 compose() { docker compose -p ergo-smoke -f "$work/deploy/compose.yml" "$@"; }
 docker rmi -f "$image" > /dev/null
 docker rm -f ergo-node-smoke > /dev/null
-compose up -d
+compose up -d --build
 wait_for healthy "$(compose ps -q node)"
 curl -fsS "$liveness" > /dev/null
+compose exec -T node touch /var/lib/ergo/marker
 compose restart node
 wait_for healthy "$(compose ps -q node)"
+compose down
+compose up -d
+wait_for healthy "$(compose ps -q node)"
+compose exec -T node test -e /var/lib/ergo/marker
 compose down -v
 
-echo "== Debian package"
-deb="$(python3 "$scripts/debian_package.py" --archive "$archive" --output "$work/deb")"
-dpkg -i "$deb"
-refute systemctl is-active --quiet ergo-node
+echo "== Debian package over a manual installation"
+running() { readlink "/proc/$(systemctl show --property=MainPID --value ergo-node)/exe"; }
+install -D -m 0644 "$work/config/ergo-node.toml" /etc/ergo-node/node.toml
 use_devnet /etc/ergo-node/node.toml
+cp /etc/ergo-node/node.toml "$work/node.toml"
+install "$work/ergo-node" /usr/local/bin/ergo-node
+install -m 0644 "$work/deploy/ergo-node.service" /etc/systemd/system/ergo-node.service
+systemctl daemon-reload
 systemctl enable --now ergo-node
 wait_for curl -fsS "$liveness"
-dpkg -i "$deb"
-grep -q '^network = "devnet"' /etc/ergo-node/node.toml
+touch /var/lib/ergo-node/marker
+deb="$(python3 "$scripts/debian_package.py" --archive "$archive" --output "$work/deb")"
+# Without a terminal, dpkg fails if it has to ask something.
+dpkg -i "$deb" < /dev/null
+dpkg -r ergo-node
+dpkg -i "$deb" < /dev/null
+cmp "$work/node.toml" /etc/ergo-node/node.toml
+[ "$(running)" = /usr/local/bin/ergo-node ]
+rm /etc/systemd/system/ergo-node.service /usr/local/bin/ergo-node
+systemctl daemon-reload
+systemctl reenable ergo-node
+systemctl restart ergo-node
+wait_for curl -fsS "$liveness"
+[ "$(running)" = /usr/bin/ergo-node ]
+[ "$(systemctl is-enabled ergo-node)" = enabled ]
+
+echo "== Debian package: upgrade, remove, purge"
+dpkg -i "$deb" < /dev/null
 systemctl is-active --quiet ergo-node
 dpkg -r ergo-node
 refute systemctl is-active --quiet ergo-node
-[ -d /var/lib/ergo-node/ ]
+cmp "$work/node.toml" /etc/ergo-node/node.toml
 dpkg -P ergo-node
-[ ! -e /etc/ergo-node/node.toml ]
-[ -d /var/lib/ergo-node/ ]
+[ ! -e /etc/ergo-node ]
+[ -e /var/lib/ergo-node/marker ]
+
+echo "== Debian package: new installation"
+dpkg -i "$deb" < /dev/null
+refute systemctl is-active --quiet ergo-node
+cmp "$work/config/ergo-node.toml" /etc/ergo-node/node.toml
+dpkg -P ergo-node
 rm -rf /var/lib/ergo-node /var/lib/private/ergo-node
 
 echo "all packages started and stopped cleanly"
