@@ -252,10 +252,9 @@ export function mount(el) {
   }
   renderBody();
   if (state.status) onFast({ status: state.status, info: state.info });
-  // Node identity is static config — fetch once on mount. Render from
-  // the cached copy first so a re-entry doesn't flash empty.
+  // onSlow() reads the identity. Render the cached copy first so a re-entry
+  // doesn't flash empty.
   if (state.identity) renderIdentity();
-  else fetchIdentity();
   blocksWs.start();
   startDerivedTick();
 }
@@ -271,10 +270,13 @@ export function onHide() {
   stopDerivedTick();
 }
 
-// ---- node identity strip (static, fetched once on mount) ----
+// ---- node identity strip ----
+// Settings of the node change only with a restart, so its process answers once.
+const oncePerProcess = (name, read) => every(name, Infinity, state.info?.started_at_unix_ms, read);
 async function fetchIdentity() {
-  const id = await api.identity();
-  if (id) state.identity = id;
+  const id = await oncePerProcess('identity', api.identity);
+  if (!id || id === state.identity) return;
+  state.identity = id;
   renderIdentity();
 }
 
@@ -586,7 +588,7 @@ function rentInView() {
 }
 
 export async function onSlow() {
-  if (!state.identity) await fetchIdentity();
+  await fetchIdentity();
   const miningOn = !!state.identity?.mining;
   if (miningOn) fetchOwnPk(true);
   const atTip = state.status?.sync_state === 'at_tip';
@@ -603,7 +605,7 @@ export async function onSlow() {
       every('host', 20_000, null, api.host),
       every('events', 8_000, state.info?.started_at_unix_ms, () => readEvents(state.info?.started_at_unix_ms)),
       miningOn ? api.miningCandidate() : null,
-      miningOn && !state.miningReward ? api.miningRewardAddress() : null,
+      miningOn ? oncePerProcess('reward', api.miningRewardAddress) : null,
     ]);
   if (position) state.position = position;
   if (tip) state.tip = tip;

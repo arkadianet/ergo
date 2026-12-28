@@ -35,6 +35,17 @@ test('a reorg that leaves the height alone is read again', async () => {
   assert.deepEqual(rent.map((context) => context.reorgs), [3, 3, 4]);
 });
 
+test('settings of the node are read again after a restart, and only then', async () => {
+  const asked = [];
+  const run = page({ asked });
+  const slow = async (started) => {
+    run('onFast({ status: { best_full_block_height: 10 }, info })', { info: { started_at_unix_ms: started } });
+    await run('onSlow()');
+    return asked.filter((one) => one === 'identity').length;
+  };
+  assert.deepEqual([await slow(1000), await slow(1000), await slow(2000), await slow(2000)], [1, 1, 2, 2]);
+});
+
 test('the focus holds the page still, but not a request for a key that was accepted', () => {
   const document = { createElement: () => new Element(), activeElement: null };
   const run = page({

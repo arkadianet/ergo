@@ -178,8 +178,13 @@ async function refetchStats() {
   }
 }
 
-export function onFast({ status }) {
+export function onFast({ status, info: node }) {
   if (status) syncing = status.sync_state !== 'at_tip';
+  // A restarted node may mine to another address.
+  if (node && node.started_at_unix_ms !== info?.started_at_unix_ms) {
+    info = node;
+    rewardAddr = null;
+  }
 }
 
 export async function onSlow() {

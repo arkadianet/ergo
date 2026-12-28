@@ -22,6 +22,7 @@ import { initWorkspaceSearch } from './workspace-search.js';
 import { initAuth } from './auth.js';
 import { api, requestsLimited } from './api-client.js';
 import { connectionText } from './node-guidance.js';
+import { forgetOwnPk } from './miners.js';
 import * as overview from './overview.js';
 import * as explorer from './explorer.js';
 import * as peers from './peers.js';
@@ -126,6 +127,8 @@ async function fast() {
     }
     if (needInfo) {
       lastInfoAt = now;
+      // A restarted node may mine to another key.
+      if (info && cachedInfo && info.started_at_unix_ms !== cachedInfo.started_at_unix_ms) forgetOwnPk();
       if (info) cachedInfo = info;
     }
     setConn(null);
