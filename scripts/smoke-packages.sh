@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build and start the container image, the Compose file and the .deb of one
-# Linux glibc release archive, on an empty devnet database without peers.
+# Linux glibc release archive. The node runs on an empty devnet database without
+# peers, and the wallet daemon without a node.
 #
 #   sudo scripts/smoke-packages.sh ergo-x86_64-unknown-linux-gnu.tar.gz
 #
@@ -14,7 +15,8 @@ work="$(mktemp -d)"
 image=ergo-node:smoke
 liveness=http://127.0.0.1:9099/api/v1/node/liveness
 
-for path in /etc/ergo-node /var/lib/ergo-node /etc/systemd/system/ergo-node.service /usr/local/bin/ergo-node; do
+for path in /etc/ergo-node /var/lib/ergo-node /etc/systemd/system/ergo-node.service /usr/local/bin/ergo-node \
+            /etc/ergo-walletd /var/lib/ergo-walletd; do
     [ ! -e "$path" ] || { echo "$path exists: this machine is in use"; exit 1; }
 done
 
@@ -108,7 +110,26 @@ echo "== Debian package: new installation"
 dpkg -i "$deb" < /dev/null
 refute systemctl is-active --quiet ergo-node
 cmp "$work/config/ergo-node.toml" /etc/ergo-node/node.toml
+
+echo "== Debian package: wallet daemon, without a node"
+install -d /etc/ergo-walletd
+cp "$work/config/ergo-walletd-seed.toml" /etc/ergo-walletd/walletd.toml
+for key in node-api-key wallet-api-key; do
+    (umask 077; openssl rand -hex 32 > "/etc/ergo-walletd/$key")
+done
+systemctl start ergo-walletd
+# It accepts the key from its credential file, then misses the node.
+wallet_answers() {
+    curl -sS --unix-socket /run/ergo-walletd/wallet.sock -H "api_key: $(cat /etc/ergo-walletd/wallet-api-key)" \
+        http://localhost/api/v1/wallet/status | grep -q node_unavailable
+}
+wait_for wallet_answers
+systemctl is-active --quiet ergo-walletd
+dpkg -r ergo-node
+refute systemctl is-active --quiet ergo-walletd
 dpkg -P ergo-node
-rm -rf /var/lib/ergo-node /var/lib/private/ergo-node
+[ -d /var/lib/ergo-walletd/ ]
+[ -e /etc/ergo-walletd/wallet-api-key ]
+rm -rf /etc/ergo-walletd /var/lib/ergo-node /var/lib/private/ergo-node /var/lib/ergo-walletd /var/lib/private/ergo-walletd
 
 echo "all packages started and stopped cleanly"
