@@ -231,8 +231,13 @@ pub(super) fn process_block_utxo(
         Option<ergo_validation::ActiveProtocolParameters>,
         bool,
     ) = if height > 0 && height.is_multiple_of(voting_length) {
-        let epoch_votes =
-            super::branch_epoch_votes(store, *header.parent_id.as_bytes(), height, voting_length)?;
+        let epoch_votes = super::branch_epoch_votes(
+            store,
+            store.active_params(),
+            *header.parent_id.as_bytes(),
+            height,
+            voting_length,
+        )?;
         // Mode 2 install trust path: armed by `install_snapshot_state`,
         // peeked here, consumed only AFTER apply commits. Peeking
         // (rather than taking) keeps the flag set across an in-process
@@ -729,9 +734,37 @@ mod tests {
         }
         assert_ne!(store.chain_state().best_header_id, tip);
         assert_eq!(
-            super::super::branch_epoch_votes(&store, tip, 4, 2).unwrap(),
+            super::super::branch_epoch_votes(&store, &applied_epoch_params(), tip, 4, 2).unwrap(),
             vec![(1, 2)]
         );
+    }
+
+    /// Active parameters once an epoch start has been applied.
+    fn applied_epoch_params() -> ergo_validation::ActiveProtocolParameters {
+        ergo_validation::ActiveProtocolParameters {
+            epoch_start_height: 2,
+            ..ergo_validation::scala_launch()
+        }
+    }
+
+    #[test]
+    fn the_first_epoch_start_after_a_snapshot_needs_no_stored_epoch() {
+        // The epoch before the snapshot is not stored. Its votes are not read
+        // while the active parameters are still the launch ones; from the
+        // second epoch start on, a missing ancestor is an error.
+        let store = store_at_height_1();
+        let launch = ergo_validation::scala_launch();
+        assert_eq!(launch.epoch_start_height, 0);
+        assert_eq!(store.active_params().epoch_start_height, 0);
+        let missing = [9; 32];
+        assert_eq!(
+            super::super::branch_epoch_votes(&store, &launch, missing, 4, 2).unwrap(),
+            vec![]
+        );
+        assert!(matches!(
+            super::super::branch_epoch_votes(&store, &applied_epoch_params(), missing, 4, 2),
+            Err(BlockProcessError::ParentNotFound { id }) if id == missing
+        ));
     }
 
     fn tx_at(height: u64) -> ergo_ser::transaction::Transaction {

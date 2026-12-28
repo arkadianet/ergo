@@ -348,6 +348,29 @@ where
             if fails_in_script_reading_past_its_size(&v1.retained_boxes(), input, &b1, &e) {
                 return Outcome::WriteRejected;
             }
+            // The box whose script reads past its declared size can also be
+            // held by a retained box, in its script or a register: the
+            // holder is retained whole, and its own script did parse. As in
+            // the case above, the splice fails when bytes after the holder
+            // changed as well. sigma-state 6.0.7 shares this: it writes
+            // exactly our bytes and rejects them with the same error (type
+            // prefix 0). Exempt only that failure (see
+            // `fails_in_held_script_reading_past_its_size`), and only when
+            // the bytes outside the boxes are not at fault: with a plain box
+            // in place of each retained one, the input is written as our
+            // bytes and round-trips (see `round_trips_with_plain_boxes`).
+            if fails_in_held_script_reading_past_its_size(&v1.retained_boxes(), input, &b1, &e)
+                && round_trips_with_plain_boxes(
+                    &v1.retained_boxes(),
+                    input,
+                    &b1,
+                    &decode,
+                    &encode,
+                    &is_soft_fork_opaque,
+                )
+            {
+                return Outcome::WriteRejected;
+            }
             // The look-ahead of the strip passes (see `fails_in_box_reading_past_itself`
             // in the strip loop below) can fail the first read too: a retained
             // box reads past its own end, and the writer rewrites the bytes it
@@ -1065,8 +1088,148 @@ fn fails_in_script_reading_past_its_size(
     })
 }
 
+/// Whether `error`, the failure to read `bytes` (written from a value read
+/// from `read_from`), is the failure of a box held by a retained box, at any
+/// depth, whose size-delimited script reads past its declared size in `bytes`.
+/// A holder is retained whole, so the box it holds is not among `boxes`:
+/// - every retained box appears in one of its [`checked_forms`];
+/// - the holder does too, and read in place there it fails with exactly
+///   `error`;
+/// - inside those bytes, the held box is in one of its own checked forms, its
+///   script did not parse where it was received, and read in place it fails
+///   with exactly `error` after its script read past its declared size
+///   ([`fails_in_held_script`]).
+fn fails_in_held_script_reading_past_its_size(
+    boxes: &[parity::RetainedBox<'_>],
+    read_from: &[u8],
+    bytes: &[u8],
+    error: &ReadError,
+) -> bool {
+    boxes
+        .iter()
+        .all(|bx| !checked_forms(bx, read_from, bytes).is_empty())
+        && boxes
+            .iter()
+            .any(|bx| fails_in_held_script(bx, false, read_from, bytes, 0..bytes.len(), error))
+}
+
+/// Whether `bx`, in one of its [`checked_forms`] inside `within` in `bytes`,
+/// fails there with `error`, and a box it holds does for the script reason
+/// [`fails_in_held_script_reading_past_its_size`] names, or, for a box that is
+/// itself `held`, its own script does.
+fn fails_in_held_script(
+    bx: &parity::RetainedBox<'_>,
+    held: bool,
+    read_from: &[u8],
+    bytes: &[u8],
+    within: std::ops::Range<usize>,
+    error: &ReadError,
+) -> bool {
+    let fails_in_place = |at: usize| {
+        let mut r = VlqReader::new(bytes).with_activated_script_version(CURRENT_ACTIVATED_VERSION);
+        r.set_position(at);
+        ergo_ser::ergo_box::read_accepted_ergo_box(&mut r)
+            .is_err_and(|inner| format!("{inner:?}") == format!("{error:?}"))
+    };
+    let holds_failing = |place: std::ops::Range<usize>| {
+        occurrences(read_from, bx.received).any(|at| {
+            let mut r =
+                VlqReader::new(read_from).with_activated_script_version(CURRENT_ACTIVATED_VERSION);
+            r.set_position(at);
+            ergo_ser::ergo_box::read_accepted_ergo_box(&mut r).is_ok_and(|holder| {
+                holder.retained_boxes().iter().any(|inner| {
+                    fails_in_held_script(inner, true, read_from, bytes, place.clone(), error)
+                })
+            })
+        })
+    };
+    checked_forms(bx, read_from, bytes).into_iter().any(|form| {
+        occurrences(bytes, form)
+            .map(|at| at..at + form.len())
+            .filter(|place| within.start <= place.start && place.end <= within.end)
+            .any(|place| {
+                fails_in_place(place.start)
+                    && ((held
+                        && script_unparsed_where_received(bx, read_from)
+                        && script_reads_past_its_size(bytes, place.start))
+                        || holds_failing(place))
+            })
+    })
+}
+
+/// A box that reads alone and is written as it is read: value 1, the script
+/// `sigmaProp(true)`, height 0, no tokens or registers, an all-zero
+/// transaction id and index 0.
+fn plain_box() -> Vec<u8> {
+    let mut bytes = vec![1, 0x10, 1, 1, 1, 0xd1, 0x73, 0, 0, 0, 0];
+    bytes.extend([0; 33]);
+    bytes
+}
+
+/// `bytes` with each retained box, in wire order, replaced by [`plain_box`]
+/// where one of the forms `forms_of` gives for it comes next. `None` when a
+/// box is in none of them.
+fn with_plain_boxes<'b>(
+    bytes: &[u8],
+    boxes: &[parity::RetainedBox<'b>],
+    forms_of: impl Fn(&parity::RetainedBox<'b>) -> Vec<&'b [u8]>,
+) -> Option<Vec<u8>> {
+    let mut replaced = Vec::with_capacity(bytes.len());
+    let mut cursor = 0;
+    for bx in boxes {
+        let rest = &bytes[cursor..];
+        let (at, form) = forms_of(bx)
+            .into_iter()
+            .filter_map(|form| find(rest, form).map(|at| (at, form)))
+            .min_by_key(|&(at, _)| at)?;
+        replaced.extend_from_slice(&rest[..at]);
+        replaced.extend(plain_box());
+        cursor += at + form.len();
+    }
+    replaced.extend_from_slice(&bytes[cursor..]);
+    Some(replaced)
+}
+
+/// Whether everything `written` holds outside the retained boxes is right:
+/// with every box replaced by one that reads alone and is written as read, in
+/// `input` and in `written` alike, the input is written as exactly those bytes,
+/// a read consumes all of them, and the input passes [`rw_check`] with no
+/// exemption. Each box replaced in `written`
+/// is there in one of its [`checked_forms`].
+fn round_trips_with_plain_boxes<T>(
+    boxes: &[parity::RetainedBox<'_>],
+    input: &[u8],
+    written: &[u8],
+    decode: DecodeRef<'_, T>,
+    encode: EncodeRef<'_, T>,
+    opaque: OpaqueRef<'_, T>,
+) -> bool
+where
+    T: PartialEq + std::fmt::Debug + ParityNormalize,
+{
+    let (Some(plain_input), Some(plain_written)) = (
+        with_plain_boxes(input, boxes, |bx| vec![bx.received]),
+        with_plain_boxes(written, boxes, |bx| checked_forms(bx, input, written)),
+    ) else {
+        return false;
+    };
+    let mut reader =
+        VlqReader::new(&plain_input).with_activated_script_version(CURRENT_ACTIVATED_VERSION);
+    let mut plain_reader =
+        VlqReader::new(&plain_written).with_activated_script_version(CURRENT_ACTIVATED_VERSION);
+    let mut writer = VlqWriter::new();
+    read_as_node(&decode, &mut reader).is_ok_and(|value| encode(&mut writer, &value).is_ok())
+        && writer.result() == plain_written
+        && read_as_node(&decode, &mut plain_reader).is_ok()
+        && plain_reader.position() == plain_written.len()
+        && round_trips_as_input(&plain_input, decode, encode, opaque)
+}
+
 /// The error the standalone box writer gives for the box whose `len` bytes
-/// start at `at` in `bytes`, read there to exactly their end.
+/// start at `at` in `bytes`, read there to exactly their end: the candidate
+/// writer's, or the refusal of an output index of 32768 or more, which
+/// sigma-state gives for a box value and the standalone writer does not
+/// (`box_index_writable` in ergo-ser/src/sigma_value/boxed.rs).
 fn standalone_write_error(bytes: &[u8], at: usize, len: usize) -> Option<WriteError> {
     let mut r = VlqReader::new(bytes).with_activated_script_version(CURRENT_ACTIVATED_VERSION);
     r.set_position(at);
@@ -1081,6 +1244,12 @@ fn standalone_write_error(bytes: &[u8], at: usize, len: usize) -> Option<WriteEr
         CURRENT_ACTIVATED_VERSION,
     )
     .err()
+    .or_else(|| {
+        let index = parsed.index as i16;
+        (index < 0).then(|| {
+            WriteError::InvalidData(format!("Value {index} is out of unsigned short range"))
+        })
+    })
 }
 
 /// Whether `error`, the failure to write a value read from `bytes`, is the
@@ -1241,7 +1410,10 @@ where
 /// exactly `written` again. Then the packed first operands, which a read
 /// takes as packed pairs of Booleans, are the only reason `written` does not
 /// read back. The input is read again in that mode because a box keeps the
-/// bytes of its registers as written when it was read.
+/// bytes of its registers as written when it was read. A candidate keeps the
+/// bytes of its script as received too, here the generic ones, and a retained
+/// box all of its bytes, so both are compared as written
+/// ([`parity::with_written_boxes`]), where the operands are packed again.
 fn reads_back_with_generic_operands<T, D, E>(
     input: &[u8],
     value: &T,
@@ -1274,7 +1446,8 @@ where
     };
     let mut rewritten = VlqWriter::new();
     reader.position() == generic.len()
-        && value.parity_normalized(true) == read.parity_normalized(false)
+        && value.parity_normalized(true)
+            == parity::with_written_boxes(|| read.parity_normalized(false))
         && encode(&mut rewritten, &read).is_ok()
         && rewritten.result() == written
 }
@@ -5883,6 +6056,220 @@ mod tests {
                 "{surface} {}",
                 hex::encode(&bytes)
             );
+        }
+    }
+
+    /// The outcome of a surface's decoder and writer, with `edit` applied to
+    /// every output of the writer.
+    fn outcome_with<T, D, E>(
+        input: &[u8],
+        decode: D,
+        encode: E,
+        edit: impl Fn(&mut Vec<u8>),
+    ) -> Outcome
+    where
+        T: PartialEq + std::fmt::Debug + ParityNormalize,
+        D: Fn(&mut VlqReader) -> Result<T, ReadError>,
+        E: Fn(&mut VlqWriter, &T) -> Result<(), WriteError>,
+    {
+        rw_check(
+            input,
+            decode,
+            |w, value| {
+                let mut inner = VlqWriter::new();
+                encode(&mut inner, value)?;
+                let mut bytes = inner.result();
+                edit(&mut bytes);
+                w.put_bytes(&bytes);
+                Ok(())
+            },
+            |_| false,
+        )
+    }
+
+    /// A box candidate whose own script compares two all-constant
+    /// `Coll[Boolean]`: value 1, `Coll(true, true) == Coll(true, false)`.
+    /// The candidate keeps its script bytes as received, so the generic-form
+    /// round trip compares them as written. sigma-state 6.0.7 writes the same
+    /// bytes and rejects them. A script or a field written wrong is a Bug.
+    #[test]
+    fn a_packed_first_operand_in_a_candidate_script_is_not_a_writer_fault() {
+        use ergo_ser::ergo_box::{read_ergo_box_candidate, write_ergo_box_candidate};
+        let input = hex::decode("0100d1938302017f7f8302017f80000000").unwrap();
+        let outcome = |edit: fn(&mut Vec<u8>)| {
+            outcome_with(
+                &input,
+                read_ergo_box_candidate,
+                write_ergo_box_candidate,
+                edit,
+            )
+        };
+        assert_eq!(outcome(|_| {}), Outcome::WriteRejected);
+        for (what, edit) in [
+            ("value", (|b| b[0] = 2) as fn(&mut Vec<u8>)),
+            ("last register count", |b| *b.last_mut().unwrap() = 1),
+            ("height", |b| {
+                let at = b.len() - 3;
+                b[at] = 1;
+            }),
+            ("script", |b| {
+                let at = b.len() - 4;
+                b[at] ^= 1;
+            }),
+        ] {
+            assert!(matches!(outcome(edit), Outcome::Bug(_)), "{what}");
+        }
+    }
+
+    /// A box whose script stays unparsed until its creation height is written
+    /// canonically; the script then parses, the fields after it start
+    /// elsewhere, and the output index reads as 48768, which no writer writes
+    /// in a box value. sigma-state 6.0.7 writes the first pass as we do and
+    /// refuses the second. Any other refusal is a Bug, as is this one for a
+    /// box whose script read the same before.
+    #[test]
+    fn an_index_refused_after_a_lookahead_is_write_rejected() {
+        let input = hex::decode("63010a00d1ed938400000404930404040e020000040000000000000000000000000000000000000000000000000000000000000080fd02").unwrap();
+        assert_eq!(
+            (registry(Some("constant"))[0].run)(&input),
+            Outcome::WriteRejected
+        );
+        let refusing = |input: &[u8], message: &str| {
+            let writes = std::cell::Cell::new(0);
+            rw_check(
+                input,
+                read_constant_fresh,
+                |w, value| {
+                    writes.set(writes.get() + 1);
+                    if writes.get() > 1 {
+                        return Err(WriteError::InvalidData(message.into()));
+                    }
+                    write_constant_pair(w, value)
+                },
+                |_| false,
+            )
+        };
+        let index = "Value -16768 is out of unsigned short range";
+        assert_eq!(refusing(&input, index), Outcome::WriteRejected);
+        for message in ["Value -16767 is out of unsigned short range", "refused"] {
+            assert!(matches!(refusing(&input, message), Outcome::Bug(_)));
+        }
+        let mut plain = vec![0x63];
+        plain.extend(plain_box());
+        assert!(matches!(refusing(&plain, index), Outcome::Bug(_)));
+    }
+
+    /// An extension value kept as an expression, a one-item tuple of
+    /// `!!..!true`: the Boolean leaf at the last level is written as a
+    /// constant, whose data reads one level deeper. sigma-state 6.0.7 writes
+    /// the same bytes, and reads them with 107 negations and not with 108. A
+    /// writer that adds a level of its own is a Bug.
+    #[test]
+    fn an_extension_leaf_at_the_depth_limit_is_write_rejected() {
+        use ergo_ser::input::{read_context_extension, write_context_extension};
+        let extension = |nots: usize| {
+            let mut bytes = vec![1, 0, 0x86, 1];
+            bytes.extend(std::iter::repeat_n(0xef, nots));
+            bytes.push(0x7f);
+            bytes
+        };
+        for (nots, expected) in [
+            (107, Outcome::Accepted),
+            (108, Outcome::WriteRejected),
+            (109, Outcome::Rejected),
+        ] {
+            let extension = extension(nots);
+            let id = [0; 32];
+            // One input with an empty proof; no data inputs, tokens or outputs.
+            let tx = [&[1][..], &id, &[0], &extension, &[0, 0, 0]].concat();
+            let unsigned = [&[1][..], &id, &extension, &[0, 0, 0]].concat();
+            for (surface, bytes) in [
+                ("context_extension", &extension),
+                ("transaction", &tx),
+                ("unsigned_transaction", &unsigned),
+            ] {
+                assert_eq!(
+                    (registry(Some(surface))[0].run)(bytes),
+                    expected,
+                    "{surface} {nots}"
+                );
+            }
+        }
+        let outcome = outcome_with(
+            &extension(107),
+            read_context_extension,
+            write_context_extension,
+            |bytes| bytes.insert(4, 0xef),
+        );
+        assert!(matches!(outcome, Outcome::Bug(_)), "{outcome:?}");
+
+        // Leaves written as packed bits, `Coll(true)` under an xorOf and
+        // `true == true`, add no level, so a writer that adds one is a Bug.
+        for (nots, packed) in [
+            (106, &[0xff, 0x83, 1, 1, 0x7f][..]),
+            (107, &[0x93, 0x7f, 0x7f]),
+        ] {
+            let mut bytes = vec![1, 0, 0x86, 1];
+            bytes.extend(std::iter::repeat_n(0xef, nots));
+            bytes.extend(packed);
+            let outcome = |edit: fn(&mut Vec<u8>)| {
+                outcome_with(
+                    &bytes,
+                    read_context_extension,
+                    write_context_extension,
+                    edit,
+                )
+            };
+            assert_eq!(outcome(|_| {}), Outcome::Accepted, "{packed:x?}");
+            let added = outcome(|bytes| bytes.splice(4..4, [0xef; 2]).for_each(drop));
+            assert!(matches!(added, Outcome::Bug(_)), "{packed:x?}: {added:?}");
+        }
+    }
+
+    /// `(Box, ((Long, Long), Box))`. The first box's script holds a box whose
+    /// own script reads past its declared size, over the rest of both boxes,
+    /// into the first `Long`. The writer re-encodes the holder's creation
+    /// height, that `Long` and the last box's height, so the read ends one
+    /// byte later and meets a zero type code. sigma-state 6.0.7 writes the
+    /// same bytes and rejects them with the same error. A fault outside the
+    /// boxes, a trailing byte, or a box in a form its writer does not give is
+    /// a Bug.
+    #[test]
+    fn a_held_script_reading_past_its_size_is_write_rejected() {
+        let input = hex::decode("3c633c59630100d193c163010a00d1b385100000b30e450000000000000000000000000000000000000000000000000000000000000500800000000000000000000000000000000000000000000000000000000000000000000000008400000110010101d1730080000000000000000000000000000000000000000000000000000000000000000000000000").unwrap();
+        let outcome = |edit: fn(&mut Vec<u8>)| {
+            outcome_with(&input, read_constant_fresh, write_constant_pair, edit)
+        };
+        assert_eq!(outcome(|_| {}), Outcome::WriteRejected);
+
+        let value = read_constant_fresh(&mut activated_reader(&input)).unwrap();
+        let mut writer = VlqWriter::new();
+        write_constant_pair(&mut writer, &value).unwrap();
+        let written = writer.result();
+        let error = read_constant_fresh(&mut activated_reader(&written)).unwrap_err();
+        let boxes = value.retained_boxes();
+        // No retained box's own script reads past its size: only a held one.
+        assert!(!fails_in_script_reading_past_its_size(
+            &boxes, &input, &written, &error
+        ));
+        assert!(fails_in_held_script_reading_past_its_size(
+            &boxes, &input, &written, &error
+        ));
+        let other = ReadError::HardReject("type prefix 1".into());
+        assert!(!fails_in_held_script_reading_past_its_size(
+            &boxes, &input, &written, &other
+        ));
+
+        // The two Longs follow the type (5 bytes) and the first box (86).
+        assert_eq!(written[91..93], [4, 0]);
+        for (what, edit) in [
+            ("trailing byte", (|b| b.push(0)) as fn(&mut Vec<u8>)),
+            ("first Long", |b| b[91] = 6),
+            ("last box's value", |b| b[93] = 2),
+            ("holder's index", |b| b[90] = 1),
+        ] {
+            let outcome = outcome(edit);
+            assert!(matches!(outcome, Outcome::Bug(_)), "{what}: {outcome:?}");
         }
     }
 }

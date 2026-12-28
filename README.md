@@ -57,7 +57,7 @@ Edit the copied `ergo-node.toml` before starting; update its existing sections.
 | Preset | Settings | What to expect |
 |---|---|---|
 | Archival + explorer (default) | `[node] state_type = "utxo"`, `verify_transactions = true`, `blocks_to_keep = -1`; `[indexer] enabled = true` | Full history and address/token queries; long sync from genesis. |
-| Fast bootstrap | `[node.utxo] utxo_bootstrap = true`; `[node.nipopow] nipopow_bootstrap = true`; `[indexer] enabled = false` | UTXO snapshot + NiPoPoW; about 20 minutes on mainnet, depending on peers and bandwidth. |
+| Fast bootstrap | `[node.utxo] utxo_bootstrap = true`; `[node.nipopow] nipopow_bootstrap = true`; `[indexer] enabled = false` | UTXO snapshot + NiPoPoW; about half an hour on mainnet, depending on peers and bandwidth. |
 | Mining | `[node] state_type = "utxo"`; `[mining] enabled = true`; reward key as described below | External miner API; starts serving work after sync. |
 
 For fast bootstrap, start with an empty data directory and use these settings:

@@ -38,81 +38,84 @@ pub fn verify_batch_merkle_proof(proof: &BatchMerkleProof, expected_root: &[u8; 
     result.len() == 1 && result[0] == *expected_root
 }
 
-/// Recursive bottom-up reduction. Returns the digest(s) produced at
-/// the topmost level — should be a single-element vector containing
-/// the merkle root on success.
+/// Bottom-up reduction, one tree level per iteration. Returns the
+/// digest(s) produced at the topmost level — should be a single-element
+/// vector containing the merkle root on success.
+///
+/// Each level either consumes proof entries or merges proven pairs, so the
+/// number of levels is bounded by the proof length; the loop keeps that
+/// independent of the thread stack.
 fn loop_reduce(a: &[u32], e: &[(u32, [u8; 32])], m: &[ProofEntry]) -> Vec<[u8; 32]> {
-    // Step 1: pair each index with its immediate neighbor.
-    // For an even index i, pair = (i, i + 1). For odd, pair = (i - 1, i).
-    let b: Vec<(u32, u32)> = a
-        .iter()
-        .map(|i| {
-            if i.is_multiple_of(2) {
-                (*i, *i + 1)
-            } else {
-                (*i - 1, *i)
-            }
-        })
-        .collect();
-
-    debug_assert_eq!(b.len(), e.len(), "b and e must be equal-length");
-
-    let mut e_new: Vec<[u8; 32]> = Vec::new();
-    let mut m_pos = 0usize;
-    let mut i = 0usize;
-
-    while i < b.len() {
-        // Check for duplicate pair (i, i+1) — i.e. both indices of
-        // this pair are in our proven set. If so, combine the two
-        // leaves directly without consuming a proof entry. Need to
-        // peek at b[i+1] which only exists when i + 1 < b.len().
-        let duplicate_pair = b.len() > 1 && i + 1 < b.len() && b[i] == b[i + 1];
-
-        if duplicate_pair {
-            // Hash the corresponding values in e together.
-            let parent = internal_hash_pair(&e[i].1, &e[i + 1].1);
-            e_new.push(parent);
-            i += 2;
-        } else {
-            // Hash with the next proof entry, respecting its side.
-            let entry = match m.get(m_pos) {
-                Some(p) => p,
-                None => {
-                    // Insufficient proof entries — invalid.
-                    return Vec::new();
-                }
-            };
-            let parent = combine_with_proof_entry(entry, &e[i].1);
-            e_new.push(parent);
-            m_pos += 1;
-            i += 1;
-        }
-    }
-
-    // Build a_new = unique(b).map(|(p, _)| p / 2).
-    // Scala uses `b.distinct.map(_._1 / 2)`. We iterate b in order,
-    // de-duplicating consecutive duplicate pairs (which match the
-    // duplicate_pair branch above).
-    let mut a_new: Vec<u32> = Vec::new();
-    let mut prev: Option<(u32, u32)> = None;
-    for pair in &b {
-        if prev != Some(*pair) {
-            a_new.push(pair.0 / 2);
-            prev = Some(*pair);
-        }
-    }
-
-    let m_remaining = &m[m_pos..];
-    if (!m_remaining.is_empty() || e_new.len() > 1) && !a_new.is_empty() {
-        let e_new_pairs: Vec<(u32, [u8; 32])> = a_new
+    let mut a: Vec<u32> = a.to_vec();
+    let mut e: Vec<(u32, [u8; 32])> = e.to_vec();
+    let mut m: &[ProofEntry] = m;
+    loop {
+        // Step 1: pair each index with its immediate neighbor.
+        // For an even index i, pair = (i, i + 1). For odd, pair = (i - 1, i).
+        let b: Vec<(u32, u32)> = a
             .iter()
-            .zip(e_new.iter())
-            .map(|(idx, hash)| (*idx, *hash))
+            .map(|i| {
+                if i.is_multiple_of(2) {
+                    (*i, *i + 1)
+                } else {
+                    (*i - 1, *i)
+                }
+            })
             .collect();
-        return loop_reduce(&a_new, &e_new_pairs, m_remaining);
-    }
+        debug_assert_eq!(b.len(), e.len(), "b and e must be equal-length");
 
-    e_new
+        let mut e_new: Vec<[u8; 32]> = Vec::new();
+        let mut m_pos = 0usize;
+        let mut i = 0usize;
+        while i < b.len() {
+            // Check for duplicate pair (i, i+1) — i.e. both indices of
+            // this pair are in our proven set. If so, combine the two
+            // leaves directly without consuming a proof entry. Need to
+            // peek at b[i+1] which only exists when i + 1 < b.len().
+            let duplicate_pair = b.len() > 1 && i + 1 < b.len() && b[i] == b[i + 1];
+            if duplicate_pair {
+                // Hash the corresponding values in e together.
+                let parent = internal_hash_pair(&e[i].1, &e[i + 1].1);
+                e_new.push(parent);
+                i += 2;
+            } else {
+                // Hash with the next proof entry, respecting its side.
+                let entry = match m.get(m_pos) {
+                    Some(p) => p,
+                    None => {
+                        // Insufficient proof entries — invalid.
+                        return Vec::new();
+                    }
+                };
+                let parent = combine_with_proof_entry(entry, &e[i].1);
+                e_new.push(parent);
+                m_pos += 1;
+                i += 1;
+            }
+        }
+
+        // Build a_new = unique(b).map(|(p, _)| p / 2).
+        // Scala uses `b.distinct.map(_._1 / 2)`. We iterate b in order,
+        // de-duplicating consecutive duplicate pairs (which match the
+        // duplicate_pair branch above).
+        let mut a_new: Vec<u32> = Vec::new();
+        let mut prev: Option<(u32, u32)> = None;
+        for pair in &b {
+            if prev != Some(*pair) {
+                a_new.push(pair.0 / 2);
+                prev = Some(*pair);
+            }
+        }
+
+        let m_remaining = &m[m_pos..];
+        if (!m_remaining.is_empty() || e_new.len() > 1) && !a_new.is_empty() {
+            e = a_new.iter().copied().zip(e_new).collect();
+            a = a_new;
+            m = m_remaining;
+            continue;
+        }
+        return e_new;
+    }
 }
 
 /// `Blake2b256(0x01 || left || right)`.
@@ -311,5 +314,28 @@ mod tests {
             proofs: vec![], // intentionally empty
         };
         assert!(!verify_batch_merkle_proof(&bmp, &[0xFF; 32]));
+    }
+
+    #[test]
+    fn long_sibling_path_is_reduced_on_a_small_stack() {
+        // One proven leaf and far more sibling entries than any real tree
+        // needs: each entry adds one level. Reduction must stay bounded by
+        // the heap, not the thread stack.
+        let bmp = BatchMerkleProof {
+            indices: vec![(0, [0x11; 32])],
+            proofs: (0..200_000)
+                .map(|_| ProofEntry {
+                    digest: Some([0x22; 32]),
+                    side: Side::Left,
+                })
+                .collect(),
+        };
+        let verdict = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || verify_batch_merkle_proof(&bmp, &[0; 32]))
+            .unwrap()
+            .join()
+            .expect("reduction must not overflow the stack");
+        assert!(!verdict);
     }
 }

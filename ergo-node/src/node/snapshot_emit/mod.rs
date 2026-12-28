@@ -137,11 +137,17 @@ pub(super) fn publish_snapshot(state: &mut NodeState, now: Instant) {
     );
     // Ergo genesis is height 1 in HEADER_CHAIN_INDEX (h=0 is never written —
     // see `rewrite_best_chain_into_index` walk terminating at cur_height == 1).
-    // Matches Scala's chain numbering. Height 0 (no header committed yet) is
-    // the only legitimate reason genesis is absent; once the chain has any
-    // header, a miss or error here is a store fault, not a "not yet
-    // committed" state — logged so it isn't silently mistaken for the latter.
-    let genesis_block_id = match state.store.get_header_id_at_height(1) {
+    // Matches Scala's chain numbering. A NiPoPoW-bootstrapped store does not
+    // index height 1; the proof it applied carries genesis. Otherwise height 0
+    // (no header committed yet) is the only legitimate reason genesis is
+    // absent; once the chain has any header, a miss or error here is a store
+    // fault, not a "not yet committed" state — logged so it isn't silently
+    // mistaken for the latter.
+    let genesis_lookup = match state.store.get_header_id_at_height(1) {
+        Ok(None) => state.store.popow_chain_id_at_height(1),
+        found => found,
+    };
+    let genesis_block_id = match genesis_lookup {
         Ok(Some(id)) => id,
         Ok(None) if cs_best_header_height == 0 => [0u8; 32],
         Ok(None) => {
