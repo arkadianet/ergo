@@ -7,7 +7,7 @@ import { subscribe, promptAuthorize } from './auth.js';
 import { fetchOwnPk, ownPkHex } from './miners.js';
 import { createChannelSub } from './ws-client.js';
 import { blockRejectionState, hasActiveNodeIssue, nodeGuidance } from './node-guidance.js';
-import { recentChain, nodeEvents } from './chain-activity.js';
+import { recentChain, nodeEvents, createEventFeed } from './chain-activity.js';
 import { syncLayers, syncPhase, percentText, timeLeft, stallState, syncMeter as meter } from './sync-rings.js';
 import { indexView } from './capabilities.js';
 import { miningWork } from './mining-work.js';
@@ -15,6 +15,7 @@ import { miningReward } from './mining-reward.js';
 import { createRentSource, rentAccess, rentForecastView } from './storage-rent.js';
 
 const rentSource = createRentSource(api);
+const readEvents = createEventFeed(api.events);
 
 const HISTORY_LEN = 60;
 const WS_STALE_MS = 35_000;
@@ -579,14 +580,6 @@ async function every(name, ms, version, read) {
   return value;
 }
 
-// The event feed is a bounded ring; after the first read only new entries are sent.
-async function readEvents() {
-  const known = state._slow?.events;
-  const fresh = await api.events(known?.latestSeq || 0);
-  if (!fresh || !known) return fresh;
-  if (fresh.latestSeq < known.latestSeq) return api.events();
-  return { ...fresh, events: [...known.events, ...(fresh.events || []).filter((e) => e.seq > known.latestSeq)].slice(-256) };
-}
 
 function rentInView() {
   const box = root?.querySelector('.ov-rent')?.getBoundingClientRect();
@@ -609,7 +602,7 @@ export async function onSlow() {
       every('mempool', 8_000, state.status?.mempool_size, api.mempoolSummary),
       every('recent', 60_000, atTip ? height : Math.floor(Date.now() / 8_000), () => api.recentBlocks(10)),
       every('host', 20_000, null, api.host),
-      every('events', 8_000, null, readEvents),
+      every('events', 8_000, state.info?.started_at_unix_ms, () => readEvents(state.info?.started_at_unix_ms)),
       miningOn ? api.miningCandidate() : null,
       miningOn && !state.miningReward ? api.miningRewardAddress() : null,
     ]);

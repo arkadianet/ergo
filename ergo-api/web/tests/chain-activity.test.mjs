@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 globalThis.location = { search: '' };
-const { summarizeBlocks, eventDescription, nodeEvents } = await import('../js/chain-activity.js');
+const { summarizeBlocks, eventDescription, nodeEvents, createEventFeed } = await import('../js/chain-activity.js');
 const { groupMiners } = await import('../js/miners.js');
 const { ergText, difficultyText, hashrateText, agoText } = await import('../js/format.js');
 const block = (height, ts = height * 120000) => ({ height, ts_unix_ms: ts, txs: 2, size_bytes: 1000 });
@@ -89,4 +89,29 @@ test('the event panel points to the block list only where there is one', () => {
   }
   assert.match(text(nodeEvents({ events: [event] }, { reachable: false })), /Last known data/);
   delete globalThis.document;
+});
+
+test('the event feed starts over with another node process', async () => {
+  let history = [{ seq: 1, kind: 'a' }, { seq: 2, kind: 'b' }];
+  const cursors = [];
+  const read = createEventFeed(async (since) => {
+    cursors.push(since);
+    return history && { latestSeq: history.at(-1).seq, events: history.filter((e) => e.seq > since) };
+  });
+  const kinds = (feed) => feed.events.map((e) => e.kind).join('');
+  assert.equal(kinds(await read(1000)), 'ab');
+  history.push({ seq: 3, kind: 'c' });
+  assert.equal(kinds(await read(1000)), 'abc');
+  // Restarted, and already as far as the old cursor: only the process tells.
+  history = [{ seq: 1, kind: 'x' }, { seq: 2, kind: 'y' }, { seq: 3, kind: 'z' }];
+  assert.equal(kinds(await read(2000)), 'xyz');
+  // A smaller number gives a restart away before the start time is known.
+  history = [{ seq: 1, kind: 'n' }];
+  assert.equal(kinds(await read(2000)), 'n');
+  assert.deepEqual(cursors, [0, 2, 0, 3, 0]);
+  // A failed read keeps the cursor.
+  history = null;
+  assert.equal(await read(2000), null);
+  history = [{ seq: 1, kind: 'n' }, { seq: 2, kind: 'm' }];
+  assert.equal(kinds(await read(2000)), 'nm');
 });

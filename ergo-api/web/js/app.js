@@ -119,6 +119,8 @@ async function fast() {
       ]);
     } catch (error) {
       setConn(error);
+      // The node may come back as a new process, or as another version.
+      lastInfoAt = 0;
       renderers[current]?.onFast?.({ status: null, info: cachedInfo, reachable: false, failure: error.status || 0 });
       return;
     }

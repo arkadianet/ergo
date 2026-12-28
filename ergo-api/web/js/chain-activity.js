@@ -143,6 +143,24 @@ export function recentChain(recent, { reachable } = {}) {
   return host;
 }
 
+// The node's event feed is a bounded ring; after the first read only new entries
+// are asked for. A node process numbers its events from 1, so a cursor holds only
+// for the process it came from. `read` takes the cursor, `process` names the
+// process, for example by its start time.
+export function createEventFeed(read) {
+  let kept = null, keptOf = null;
+  return async (process) => {
+    const known = keptOf === process ? kept : null;
+    let feed = await read(known?.latestSeq || 0);
+    if (feed && known) {
+      feed = feed.latestSeq < known.latestSeq ? await read(0)
+        : { ...feed, events: [...known.events, ...(feed.events || []).filter((e) => e.seq > known.latestSeq)].slice(-256) };
+    }
+    if (feed) { kept = feed; keptOf = process; }
+    return feed;
+  };
+}
+
 export function eventDescription(event) {
   switch (event.kind) {
     case 'reorg': {
