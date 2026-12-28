@@ -21,7 +21,7 @@
 import { api, lookupJson as getJson } from './api-client.js';
 import { loadTransaction } from './transaction-source.js';
 import { makeTable, copyBtn } from './table.js';
-import { erg, num, bytes, truncMiddle, blockTime, agoText } from './format.js';
+import { erg, num, bytes, truncMiddle, blockTime, agoText, plainText } from './format.js';
 import { minerNode, pkToAddress, fetchOwnPk, poolLabel } from './miners.js';
 import { fetchTokenMeta, tokenName, tokenAmt, decimalize, amt, saneDecimals } from './token-meta.js';
 
@@ -156,13 +156,13 @@ function indexerReady() {
 }
 
 function indexerBanner() {
-  if (!idx) return banner('warn', 'Extra-index unavailable — box / address / token views are limited to chain data.');
+  if (!idx) return banner('warn', 'Search index unavailable. Box, address and token views are limited to chain data.');
   if (idx.status === 'halted') {
-    return banner('err', `Extra-index halted (${idx.haltReason || 'unknown'}) — box / address / token lookups unavailable.`);
+    return banner('err', `Search index halted (${idx.haltReason || 'unknown'}). Box, address and token lookups are unavailable.`);
   }
   return banner(
     'info',
-    `Extra-index syncing (${num(idx.indexedHeight)} / ${num(idx.fullHeight)}) — box / address / token lookups come online when it catches up.`,
+    `Search index syncing (${num(idx.indexedHeight)} / ${num(idx.fullHeight)}). Box, address and token lookups work once it catches up.`,
   );
 }
 
@@ -172,9 +172,9 @@ function indexerBanner() {
 // halted / still syncing) so an empty result never masquerades as "absent".
 function gatedMiss() {
   if (indexerReady()) return null;
-  if (!idx) return 'extra-index unavailable';
-  if (idx.status === 'halted') return `extra-index halted (${idx.haltReason || 'unknown'})`;
-  return 'extra-index still syncing';
+  if (!idx) return 'search index unavailable';
+  if (idx.status === 'halted') return `search index halted (${idx.haltReason || 'unknown'})`;
+  return 'search index still syncing';
 }
 
 // Authoritative answers besides 404: a 400 rejects the query on this network
@@ -185,6 +185,10 @@ export function lookupVerdict(error) {
   if (error?.status === 503 && /^indexer-(syncing|halted)$/.test(error.message)) return 'gated';
   return null;
 }
+
+// What to tell the reader when a lookup got no answer.
+const LIMITED = 'This node limits requests from your address. Try again in a moment.';
+const whyFailed = (error, text) => (error?.status === 429 ? LIMITED : text);
 
 // Gated read: `{ value }` for a body or a 404 (null), `{ verdict }` for an
 // authoritative refusal; any other failure rejects.
@@ -203,7 +207,7 @@ async function gatedRead(path) {
 async function gateMiss() {
   await refreshIndexerStatus();
   const miss = gatedMiss();
-  if (!miss) throw new Error('extra-index gate cleared during the lookup');
+  if (!miss) throw new Error('index gate cleared during the lookup');
   return miss;
 }
 
@@ -229,8 +233,8 @@ async function runSearch(q) {
   const myRoute = seq;
   const mine = searchSeq + 1;
   try { return await probeSearch(q); }
-  catch {
-    if (myRoute === seq && mine === searchSeq) setStatus('Search unavailable — a node lookup failed. Try again.');
+  catch (e) {
+    if (myRoute === seq && mine === searchSeq) setStatus(whyFailed(e, 'Search unavailable — a node lookup failed. Try again.'));
   }
 }
 
@@ -419,6 +423,7 @@ function refocusPager(host, pg) {
 let homeTable = null;
 let homeHost = null;
 let homeBannerSlot = null;
+let homeRead = false; // whether recent blocks were ever answered
 
 function refreshHomeBanner() {
   if (!homeBannerSlot) return;
@@ -468,8 +473,10 @@ async function renderHome(mySeq) {
       },
       { key: 'id', label: 'Block ID', wideOnly: true, render: (b) => hashNode(b.header_id, `block/${b.header_id}`), sort: (b) => b.header_id },
     ],
-    { rowKey: (b) => b.header_id, initialSort: { key: 'height', dir: -1 }, pageSize: 16, label: 'Recent blocks' },
+    { rowKey: (b) => b.header_id, initialSort: { key: 'height', dir: -1 }, pageSize: 16, label: 'Recent blocks',
+      emptyMessage: () => (homeRead ? 'No block applied yet. Blocks appear here once the headers are in.' : 'Recent blocks could not be read. Retrying automatically.') },
   );
+  homeRead ||= Array.isArray(recent);
   homeTable.update(Array.isArray(recent) ? recent : []);
   body.append(p);
 }
@@ -510,7 +517,7 @@ async function renderBlock(id, mySeq) {
     e.preventDefault();
     let ids;
     try { ids = await getJson(`/blocks/at/${h.height + 1}`); }
-    catch { if (mySeq === seq) setStatus('Next block lookup unavailable. Try again.'); return; }
+    catch (error) { if (mySeq === seq) setStatus(whyFailed(error, 'Next block lookup unavailable. Try again.')); return; }
     // The resolve is async — if the user navigated away meanwhile, don't yank
     // them to the next block.
     if (mySeq !== seq) return;
@@ -847,8 +854,8 @@ async function renderAddress(addr, mySeq) {
       tabHost.append(pagerEl(offset, null, rows.length, move));
       refocusPager(tabHost, focusPg);
     }
-    } catch {
-      if (!stale()) tabHost.replaceChildren(banner('warn', 'Page unavailable — a node lookup failed. Try another tab or retry.'));
+    } catch (e) {
+      if (!stale()) tabHost.replaceChildren(banner('warn', whyFailed(e, 'Page unavailable — a node lookup failed. Try another tab or retry.')));
     }
   }
 
@@ -862,11 +869,11 @@ async function renderToken(id, mySeq) {
   if (!t) return notFoundGated('token', mySeq, null, verdict);
   body.replaceChildren();
 
-  const { panel: p, body: pb } = panel(t.name ? `Token · ${t.name}` : 'Token');
+  const { panel: p, body: pb } = panel(t.name ? `Token · ${plainText(t.name)}` : 'Token');
   const grid = el('div', 'kv');
   kvRow(grid, 'id', hashNode(t.id));
-  kvRow(grid, 'name', t.name || '—');
-  kvRow(grid, 'description', t.description || '—');
+  kvRow(grid, 'name', plainText(t.name) || '—');
+  kvRow(grid, 'description', plainText(t.description) || '—');
   kvRow(grid, 'decimals', String(t.decimals ?? 0));
   // t.decimals is hostile mint data — clamp before any decimal math.
   const tokenD = saneDecimals(t.decimals);
@@ -920,8 +927,8 @@ async function renderToken(id, mySeq) {
     );
     boxSection.replaceChildren(bp);
     refocusPager(boxSection, focusPg);
-    } catch {
-      if (mySeq === seq && myPage === pageEpoch) boxSection.replaceChildren(banner('warn', 'Page unavailable — a node lookup failed. Reopen the token to retry.'));
+    } catch (e) {
+      if (mySeq === seq && myPage === pageEpoch) boxSection.replaceChildren(banner('warn', whyFailed(e, 'Page unavailable — a node lookup failed. Reopen the token to retry.')));
     }
   }
   await pageBoxes();
@@ -929,8 +936,13 @@ async function renderToken(id, mySeq) {
 
 // ---- routing ----
 
+let opened = false;
+
 function route() {
   const my = ++seq;
+  // The first view of a page load has nothing to announce a change from.
+  const first = !opened;
+  opened = true;
   setStatus('');
   const slash = tail.indexOf('/');
   const kind = slash < 0 ? tail : tail.slice(0, slash);
@@ -942,10 +954,10 @@ function route() {
   // gets the same announcement as the entity views.
   const focused = (p) =>
     p.then(() => {
-      if (my === seq) focusView();
-    }).catch(() => {
+      if (my === seq && !first) focusView();
+    }).catch((error) => {
       if (my !== seq) return;
-      body.replaceChildren(banner('warn', 'Lookup unavailable — the node could not answer this request. Try again.'));
+      body.replaceChildren(banner('warn', whyFailed(error, 'Lookup unavailable — the node could not answer this request. Try again.')));
       focusView();
     });
   if (!kind) return focused(renderHome(my));
@@ -1034,7 +1046,9 @@ export async function onSlow() {
     // In-place refresh: keeps the user's chosen column sort (a full renderHome
     // would rebuild the table and snap it back to the default).
     refreshHomeBanner();
-    homeTable.update(Array.isArray(recent) ? recent : []);
+    // A failed read keeps the rows it has.
+    homeRead ||= Array.isArray(recent);
+    if (Array.isArray(recent) || !homeRead) homeTable.update(recent || []);
   }
   // No fallback render: if the table isn't mounted here, a route()-driven
   // renderHome is in flight for this same seq — rendering again would race it

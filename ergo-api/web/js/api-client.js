@@ -17,6 +17,22 @@ export class ReadError extends Error {
   }
 }
 
+// A node limits how much one client address may ask of some routes and answers
+// 429 above that. A polled read then waits as long as the node says instead of
+// adding to the load; a lookup the reader started is always sent.
+const waits = new Map(); // route -> time from which it may be asked again
+const LIMIT_SHOWN_MS = 15_000;
+const routeOf = (path) => path.split('?')[0];
+export function noteAnswer(path, response, now = Date.now()) {
+  for (const [route, until] of waits) if (until + LIMIT_SHOWN_MS < now) waits.delete(route);
+  if (response.status !== 429) { waits.delete(routeOf(path)); return; }
+  const seconds = Number(response.headers?.get('retry-after'));
+  waits.set(routeOf(path), now + 1000 * Math.min(300, Math.max(1, Number.isFinite(seconds) ? seconds : 5)));
+}
+const mustWait = (path, now = Date.now()) => (waits.get(routeOf(path)) ?? 0) > now;
+// Whether a read was refused for that reason and has not been answered since.
+export const requestsLimited = (now = Date.now()) => [...waits.values()].some((until) => until + LIMIT_SHOWN_MS > now);
+
 export async function lookupJson(path) {
   const headers = {};
   const key = getApiKey();
@@ -27,6 +43,7 @@ export async function lookupJson(path) {
   } catch {
     throw new ReadError(0, 'request failed');
   }
+  noteAnswer(path, r);
   // Failure envelopes carry the reason callers distinguish (auth, index gate).
   const error = r.ok || r.status === 404 ? null : await r.clone().json().catch(() => null);
   report(r.status, false, key, error?.reason);
@@ -42,16 +59,20 @@ export async function lookupJson(path) {
 }
 
 async function getJson(path) {
+  if (mustWait(path)) return null;
   try { return await lookupJson(path); }
   catch { return null; }
 }
 
 // Public rent reads retain readiness errors instead of turning them into zero.
 async function getRentPage(fromHeight, toHeight, offset, limit) {
+  const path = '/blockchain/storageRent/maturesInRange';
+  if (mustWait(path)) return { ok: false, status: 429, data: null, reason: 'rate-limited' };
   try {
-    const r = await fetch(`/blockchain/storageRent/maturesInRange?fromHeight=${fromHeight}&toHeight=${toHeight}&offset=${offset}&limit=${limit}&sortDirection=asc`, {
+    const r = await fetch(`${path}?fromHeight=${fromHeight}&toHeight=${toHeight}&offset=${offset}&limit=${limit}&sortDirection=asc`, {
       cache: 'no-store', signal: AbortSignal.timeout(12000),
     });
+    noteAnswer(path, r);
     const data = await r.json().catch(() => null);
     return { ok: r.ok, status: r.status, data, reason: data?.reason ?? null };
   } catch { return { ok: false, status: 0, data: null, reason: 'request-failed' }; }
@@ -162,7 +183,8 @@ function walletPost(path, body) {
 }
 
 export const api = {
-  status: () => getJson('/api/v1/status'),
+  // Rejects with a ReadError, so an error answer is not taken for a lost node.
+  status: () => lookupJson('/api/v1/status'),
   info: () => getJson('/api/v1/info'),
   sync: () => getJson('/api/v1/sync'),
   // Local heights against the heights peers report.

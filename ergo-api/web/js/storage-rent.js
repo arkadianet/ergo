@@ -63,7 +63,7 @@ export async function loadRentForecast(api, tip) {
     const response = await api.storageRentMatures(tip.height + 1, tip.height + RENT_WINDOW, rows.length, PAGE_SIZE);
     if (!response?.ok) {
       const reason = response?.reason;
-      return { state: reason === 'indexer-syncing' ? 'syncing' : reason === 'indexer-halted' ? 'halted' : response?.status === 404 ? 'unsupported' : 'unavailable' };
+      return { state: reason === 'indexer-syncing' ? 'syncing' : reason === 'indexer-halted' ? 'halted' : response?.status === 404 ? 'unsupported' : response?.status === 429 ? 'limited' : 'unavailable' };
     }
     const page = response.data;
     if (!Array.isArray(page?.items) || !Number.isSafeInteger(page.total) || page.total < 0 ||
@@ -120,7 +120,7 @@ export function createRentSource(api, { refreshMs = REFRESH_MS } = {}) {
       if (!keepable()) value = { state: 'loading' };
       pending = loadRentForecast(api, context.tip).catch(() => ({ state: 'unavailable' })).then((result) => {
         if (generation === request) {
-          const transient = ['changed', 'busy', 'unavailable', 'syncing'].includes(result.state);
+          const transient = ['changed', 'busy', 'unavailable', 'limited', 'syncing'].includes(result.state);
           if (!(transient && keepable())) value = result;
           pending = null;
         }
@@ -140,6 +140,7 @@ const states = {
   degraded: ['Index incomplete', 'Index repair or skipped entries prevent reliable rent totals.'],
   offline: ['Node offline', 'Reconnect to the node to calculate the upcoming rent window.'],
   unavailable: ['Unavailable', 'The node has not returned a complete, current rent window. Retrying automatically.'],
+  limited: ['Requests limited', 'The node limits requests from your address. Retrying automatically.'],
   unsupported: ['API unavailable', 'This node does not expose the rent-maturity API.'],
   changed: ['Chain changed', 'The chain changed during the read. Recalculating on the next refresh.'],
   busy: ['Calculation paused', 'This window took too long to read. Retrying automatically.'],

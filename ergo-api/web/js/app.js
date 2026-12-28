@@ -20,7 +20,8 @@ import { startRouter } from './router.js';
 import { initSettings, applyPrefs } from './settings.js';
 import { initWorkspaceSearch } from './workspace-search.js';
 import { initAuth } from './auth.js';
-import { api } from './api-client.js';
+import { api, requestsLimited } from './api-client.js';
+import { connectionText } from './node-guidance.js';
 import * as overview from './overview.js';
 import * as explorer from './explorer.js';
 import * as peers from './peers.js';
@@ -66,7 +67,10 @@ let fastInFlight = false;
 let lastStatusAt = 0;
 let pendingChainQuery = null;
 
-function setConn(ok) {
+let statusError = null;
+function setConn(error) {
+  statusError = error;
+  const ok = !error;
   const dot = document.getElementById('conn-dot');
   const state = document.getElementById('conn-state');
   if (dot) {
@@ -76,13 +80,23 @@ function setConn(ok) {
     dot.classList.toggle('is-live', ok);
   }
   if (ok) lastStatusAt = Date.now();
-  if (state) state.textContent = ok ? 'API connected' : 'API unreachable';
-  const banner = document.getElementById('connection-banner');
-  if (banner) banner.hidden = ok;
+  if (state) state.textContent = connectionText(error).state;
   tickClock();
 }
 
+function paintConnectionNote() {
+  const text = connectionText(statusError, requestsLimited());
+  const banner = document.getElementById('connection-banner');
+  if (banner) {
+    banner.classList.toggle('banner--err', !!statusError);
+    banner.classList.toggle('banner--warn', !statusError);
+    if (banner.textContent !== text.note) banner.textContent = text.note;
+    banner.hidden = !text.note;
+  }
+}
+
 function tickClock() {
+  paintConnectionNote();
   const el = document.getElementById('clock');
   if (el) el.textContent = lastStatusAt
     ? `Updated ${Math.max(0, Math.floor((Date.now() - lastStatusAt) / 1000))}s ago`
@@ -103,22 +117,21 @@ async function fast() {
         api.status(),
         needInfo ? api.info() : Promise.resolve(cachedInfo),
       ]);
-    } catch {
-      // getJson normally resolves null; keep cached info and mark unreachable.
-      setConn(false);
-      renderers[current]?.onFast?.({ status: null, info: cachedInfo, reachable: false });
+    } catch (error) {
+      setConn(error);
+      renderers[current]?.onFast?.({ status: null, info: cachedInfo, reachable: false, failure: error.status || 0 });
       return;
     }
     if (needInfo) {
       lastInfoAt = now;
       if (info) cachedInfo = info;
     }
-    setConn(!!status);
+    setConn(null);
     const net = document.getElementById('side-net');
     const infoForRender = cachedInfo || info;
     if (net && infoForRender) net.textContent = `${infoForRender.network ?? ''} · v${infoForRender.version ?? ''}`;
     const r = current && renderers[current];
-    if (r && r.onFast) r.onFast({ status, info: infoForRender, reachable: !!status });
+    if (r && r.onFast) r.onFast({ status, info: infoForRender, reachable: true });
   } finally {
     fastInFlight = false;
   }
