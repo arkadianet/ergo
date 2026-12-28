@@ -16,8 +16,19 @@ fn sized_output_trees_use_canonical_utxo_bytes_and_survive_reopen() {
         "../../../test-vectors/santa/transaction/v6/authored/sized-tree-output-bytes.json"
     ))
     .unwrap();
+    let mut rewritten = 0;
     for entry in fixture["entries"].as_array().unwrap().iter().take(3) {
-        let bytes = hex::decode(entry["tx_bytes_hex"].as_str().unwrap()).unwrap();
+        let mut bytes = hex::decode(entry["tx_bytes_hex"].as_str().unwrap()).unwrap();
+        // Write the size of the output script in two bytes: the box is still
+        // kept with the size in its shortest form.
+        let script = bytes
+            .windows(4)
+            .position(|w| w[0] == 0x08 && w[1] < 4 && w[2..] == [0x08, 0xd3])
+            .expect("the output script");
+        if bytes[script + 1] != 2 {
+            bytes.splice(script + 1..script + 2, [0x82, 0x00]);
+            rewritten += 1;
+        }
         let tx =
             read_transaction(&mut VlqReader::new(&bytes).with_activated_script_version(3)).unwrap();
         let received_tree = tx.output_candidates[0].ergo_tree_bytes().to_vec();
@@ -94,4 +105,5 @@ fn sized_output_trees_use_canonical_utxo_bytes_and_survive_reopen() {
             }
         }
     }
+    assert_eq!(rewritten, 2);
 }

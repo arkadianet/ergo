@@ -67,6 +67,19 @@ impl Segment {
     pub fn txs_need_spill(&self) -> bool {
         self.txs.len() > SEGMENT_THRESHOLD
     }
+
+    /// Whether box `number`, spent or not, is in the part of the list that has
+    /// not been split off.
+    pub(crate) fn has_recent_box(&self, number: i64) -> bool {
+        self.boxes
+            .binary_search_by_key(&number.unsigned_abs(), |entry| entry.unsigned_abs())
+            .is_ok()
+    }
+
+    /// Whether the list can have box `number`: it does, or parts are split off.
+    pub(crate) fn may_have_box(&self, number: i64) -> bool {
+        self.box_segment_count > 0 || self.has_recent_box(number)
+    }
 }
 
 /// Serialize a `Segment` body. Order and types match

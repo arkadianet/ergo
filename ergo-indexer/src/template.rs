@@ -88,11 +88,8 @@ pub fn read_indexed_template(r: &mut VlqReader) -> Result<IndexedTemplate, ReadE
 ///   those bytes where that re-read fails. The indexer must record this
 ///   output / input under the returned `template_hash`.
 /// - `Ok(Some(hash))` of the tree bytes themselves when they do not re-read
-///   as one tree. A box can retain such bytes: a size-delimited tree whose
-///   body fails soft-forkably is wrapped at its declared size, which may end
-///   inside its constants. Scala's `hashTreeTemplate` catches any failure of
-///   `tree.template` and falls back to `Algos.hash(tree.bytes)`, so any
-///   consensus-valid output indexes rather than halting the indexer.
+///   as one tree, as Scala's `hashTreeTemplate` does for any failure of
+///   `tree.template`.
 /// - `Ok(None)` / `Err(IndexerError::HashDerivation)`: the shared
 ///   `TemplateHashError` arms that only the structured `template_hash`
 ///   produces; the received-bytes helper never returns them.
@@ -198,31 +195,6 @@ mod tests {
         );
         assert_eq!(&parsed, t);
         bytes
-    }
-
-    // ----- Scala hashTreeTemplate fallback -----
-
-    /// A box may carry a size-delimited tree whose declared size ends inside
-    /// its segregated constants: the box reader keeps it as a soft-fork wrap,
-    /// but those bytes do not re-read as one tree. Scala's `hashTreeTemplate`
-    /// catches the failed `template` and keys the box by the hash of its tree
-    /// bytes, so such an output must index rather than halt the indexer.
-    #[test]
-    fn unreadable_wrapped_tree_bytes_key_by_their_own_hash() {
-        // value 1; tree `18 01 01` declares a one-byte body, but its constant
-        // runs on into `09`, a type code version-0 trees may not use, so the
-        // reader wraps the declared bytes and rewinds: `09` is then the
-        // creation height, followed by no tokens and no registers.
-        let box_bytes = hex::decode("01180101090000").unwrap();
-        let candidate =
-            ergo_ser::ergo_box::read_ergo_box_candidate(&mut VlqReader::new(&box_bytes)).unwrap();
-        let tree_bytes = candidate.ergo_tree_bytes();
-        assert_eq!(tree_bytes, [0x18, 0x01, 0x01]);
-        assert!(template_hash_from_bytes(tree_bytes).is_err());
-        assert_eq!(
-            template_hash_for_box_bytes(tree_bytes).unwrap(),
-            Some(crate::segment_id::tree_hash_from_bytes(tree_bytes))
-        );
     }
 
     // ----- happy path -----

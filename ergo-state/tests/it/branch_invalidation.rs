@@ -3,11 +3,11 @@
 //!
 //! Scala parity: `ErgoHistory.reportModifierIsInvalid` — on a state-apply
 //! failure it writes a durable `validityKey(id) -> 0` for the failing header
-//! and every descendant, then re-anchors the best-header pointer down to the
-//! highest surviving header (`loopHeightDown`). These tests assert the same
-//! liveness semantics against the Rust store: descendants are flagged,
-//! invalidity survives restart, best_header re-anchors to the branch point,
-//! and a fresh competing branch from the fork point extends normally.
+//! and every descendant, then moves the best-header pointer to a remaining
+//! header. These tests assert the same marks against the Rust store, where the
+//! remaining header with the most total work becomes the best one: descendants
+//! are flagged, invalidity survives restart, and a fresh competing branch from
+//! the fork point extends normally.
 
 use ergo_state::chain::HeaderMeta;
 use ergo_state::store::StateStore;
@@ -225,11 +225,72 @@ fn invalidate_flags_only_invalidated_subtree_across_forks_and_above_tip() {
             &id[..2]
         );
     }
-    // best_header re-anchors to a1 (height 2) — the highest surviving canonical
-    // header below the invalidated a2.
+    // The competing branch has the most total work left, and the height index
+    // names it up to its tip and nothing above.
     let cs = store.chain_state();
-    assert_eq!(cs.best_header_height, 2);
-    assert_eq!(cs.best_header_id, a1);
+    assert_eq!((cs.best_header_id, cs.best_header_height), (b3, 4));
+    assert_eq!(cs.best_header_score, meta(b2, 4).cumulative_score);
+    for (height, id) in [
+        (2, Some(a1)),
+        (3, Some(b2)),
+        (4, Some(b3)),
+        (5, None),
+        (6, None),
+    ] {
+        assert_eq!(
+            store.get_header_id_at_height(height).unwrap(),
+            id,
+            "{height}"
+        );
+    }
+}
+
+/// Total work decides, not height, and a branch without header bytes, with a
+/// session mark, or with an earlier verdict is passed over.
+#[test]
+fn invalidate_chooses_the_remaining_header_with_the_most_work() {
+    let dir = TempDir::new().unwrap();
+    let mut store = StateStore::open(&dir.path().join("db")).unwrap();
+    let [g, a1, a2, _a3, _a4] = linear_chain(&mut store);
+    let mut fork = |id: u8, parent: [u8; 32], height: u32, score: u8, validity: u8| {
+        let meta = HeaderMeta {
+            cumulative_score: vec![0x01, score],
+            pow_validity: validity,
+            ..meta(parent, height)
+        };
+        store
+            .store_validated_header(&[id; 32], &[0u8; 8], &meta, None)
+            .unwrap();
+    };
+    // Long and light, then short and heavy, both below the failed block.
+    fork(0xB1, g, 2, 2, 1);
+    fork(0xB2, [0xB1; 32], 3, 3, 1);
+    fork(0xB3, [0xB2; 32], 4, 4, 1);
+    fork(0xC1, g, 2, 9, 1);
+    // Heavier still, but not usable.
+    fork(0xD1, a1, 3, 20, 3);
+    fork(0xD2, [0xD1; 32], 4, 21, 1);
+    fork(0xE1, a1, 3, 30, 1);
+    store.mark_session_invalid([0xE1; 32]);
+
+    store.invalidate_validation_branch(a2).unwrap();
+    let cs = store.chain_state();
+    assert_eq!((cs.best_header_id, cs.best_header_height), ([0xC1; 32], 2));
+    assert_eq!(store.get_header_id_at_height(1).unwrap(), Some(g));
+    assert_eq!(store.get_header_id_at_height(2).unwrap(), Some([0xC1; 32]));
+    assert_eq!(store.get_header_id_at_height(3).unwrap(), None);
+}
+
+/// A failure on a branch that is not the best one leaves the best header.
+#[test]
+fn invalidate_off_the_best_chain_keeps_the_best_header() {
+    let dir = TempDir::new().unwrap();
+    let mut store = StateStore::open(&dir.path().join("db")).unwrap();
+    let [_g, a1, _a2, _a3, a4] = linear_chain(&mut store);
+    extend_orphan(&mut store, [0xB2; 32], a1, 3);
+    store.invalidate_validation_branch([0xB2; 32]).unwrap();
+    assert_eq!(store.chain_state().best_header_id, a4);
+    assert_eq!(store.get_header_id_at_height(5).unwrap(), Some(a4));
 }
 
 // ----- error paths -----

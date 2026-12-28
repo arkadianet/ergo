@@ -10,12 +10,13 @@
 
 use ergo_primitives::digest::{ADDigest, Digest32};
 
-use super::arena::{CommitDurability, MemoryArena, NodeArena, ReadSession};
+use super::arena::{Below, CommitDurability, MemoryArena, NodeArena, ReadSession};
 use super::changelog::{ChangeLog, NodeChange};
 use super::digest::{
     internal_label, leaf_label, root_digest, NEGATIVE_INFINITY_KEY, POSITIVE_INFINITY_KEY,
 };
-use super::node::{AvlNode, NodeId, NULL_NODE};
+use super::node::{AvlNode, NodeId, NodeSet, NULL_NODE};
+use super::proof::ProofRecorder;
 
 /// Info about a deleted leaf, returned by delete_at when delete_max = true.
 struct DeletedLeaf {
@@ -67,7 +68,9 @@ pub struct AvlTree {
     height: u8,
     next_id: u64,
     /// Before-image change log for rollback support.
-    change_log: ChangeLog,
+    pub(super) change_log: ChangeLog,
+    /// Set while the operations are recorded for a proof.
+    pub(super) recorder: Option<Box<ProofRecorder>>,
 }
 
 impl Default for AvlTree {
@@ -185,6 +188,7 @@ impl AvlTree {
             height: 0,
             next_id: 1,
             change_log: ChangeLog::new(),
+            recorder: None,
         };
         let sentinel = AvlNode::Leaf {
             key: NEGATIVE_INFINITY_KEY,
@@ -211,6 +215,7 @@ impl AvlTree {
             height,
             next_id: root_id + 1,
             change_log: ChangeLog::new(),
+            recorder: None,
         }
     }
 
@@ -234,6 +239,7 @@ impl AvlTree {
             height,
             next_id,
             change_log: ChangeLog::new(),
+            recorder: None,
         }
     }
 
@@ -252,6 +258,7 @@ impl AvlTree {
             height: 0,
             next_id: 1,
             change_log: ChangeLog::new(),
+            recorder: None,
         };
         let sentinel = AvlNode::Leaf {
             key: NEGATIVE_INFINITY_KEY,
@@ -342,7 +349,7 @@ impl AvlTree {
     // this method as a label trust source for consensus paths.
     /// Iterate over dirty (modified + created) nodes for flushing to persistent storage.
     pub fn dirty_nodes(&self) -> Vec<(u64, AvlNode)> {
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = NodeSet::default();
         let mut result = Vec::new();
         for change in self.change_log.changes() {
             let id = match change {
@@ -364,7 +371,7 @@ impl AvlTree {
     /// in the arena (removed during tree rebalancing). These should be deleted
     /// from persistent storage.
     pub fn deleted_node_ids(&self) -> Vec<u64> {
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = NodeSet::default();
         let mut result = Vec::new();
         for change in self.change_log.changes() {
             let id = match change {
@@ -438,7 +445,7 @@ impl AvlTree {
     // labels are dirty; does not depend on label correctness.
     /// Take the set of node IDs whose labels were computed since last commit.
     /// Used by persist_apply to write labels to redb in the same transaction.
-    pub fn take_label_dirty(&mut self) -> std::collections::HashSet<u64> {
+    pub fn take_label_dirty(&mut self) -> NodeSet {
         self.arena.take_label_dirty()
     }
 
@@ -486,6 +493,13 @@ impl AvlTree {
         self.next_id = next_id;
         self.root_label = root_label;
         self.change_log = ChangeLog::new();
+        self.recorder = None;
+    }
+
+    fn record_step(&mut self, left: bool) {
+        if let Some(recorder) = &mut self.recorder {
+            recorder.step(left);
+        }
     }
 
     fn alloc(&mut self, node: AvlNode) -> NodeId {
@@ -498,12 +512,16 @@ impl AvlTree {
 
     /// Overwrite an existing node in place, recording the before-image.
     fn modify_node(&mut self, id: NodeId, new_node: AvlNode) {
-        let old = self.node_clone(id);
-        // Normalize legacy v1 Internal before-images so UndoEntry::serialize
-        // never panics in node_to_bytes. Bounded one-time cost per v1 internal
-        // encountered on a mutation path; fresh DBs never hit this.
-        let old = self.normalize_internal_labels(old);
-        self.change_log.record_modify(id, old);
+        // The nodes near the root change with every operation of a block, and
+        // only their first state counts.
+        if !self.change_log.has_before_image(id) {
+            let old = self.node_clone(id);
+            // Normalize legacy v1 Internal before-images so UndoEntry::serialize
+            // never panics in node_to_bytes. Bounded one-time cost per v1 internal
+            // encountered on a mutation path; fresh DBs never hit this.
+            let old = self.normalize_internal_labels(old);
+            self.change_log.record_modify(id, old);
+        }
         self.store_node(id, new_node);
     }
 
@@ -747,6 +765,31 @@ impl AvlTree {
         }
     }
 
+    // invariant: label-agnostic — fills the node cache and changes nothing.
+    /// Bring the nodes that reading, removing or inserting `keys` visits into
+    /// the cache, with many reads at a time. Without this, each operation
+    /// waits for one read after the other. Does nothing while reads do not
+    /// wait for the disk. Not to be called between the changes of a block.
+    pub(crate) fn load_paths(&self, mut keys: Vec<[u8; 32]>) {
+        if keys.is_empty() || !self.arena.reads_are_slow() {
+            return;
+        }
+        keys.sort_unstable();
+        let _session = self.arena.begin_read_session();
+        let mut missing = Vec::new();
+        let mut open = vec![(self.root, Below::Keys(keys))];
+        while let Some((id, below)) = open.pop() {
+            match self.arena.get_cached(id) {
+                Some(AvlNode::Internal {
+                    key, left, right, ..
+                }) => below.split(&key, left, right, |id, below| open.push((id, below))),
+                Some(AvlNode::Leaf { .. }) => {}
+                None => missing.push((id, below)),
+            }
+        }
+        self.arena.load_below(missing);
+    }
+
     // invariant: label-agnostic — returns the value for a key. Does not
     // consult labels; the result depends only on the BST structure, not
     // on hash cache correctness.
@@ -937,6 +980,7 @@ impl AvlTree {
                 right_label,
                 ..
             } => {
+                self.record_step(key < &sep_key);
                 if key < &sep_key {
                     let (new_left, new_left_label, changed, child_height_increased, old_value) =
                         self.insert_at(left, key, value);
@@ -1122,7 +1166,7 @@ impl AvlTree {
         Some(old_value)
     }
 
-    fn find_leaf(&self, id: NodeId, key: &[u8; 32]) -> bool {
+    fn find_leaf(&mut self, id: NodeId, key: &[u8; 32]) -> bool {
         let node = self.node_clone(id);
         match node {
             AvlNode::Leaf { key: leaf_key, .. } => &leaf_key == key,
@@ -1132,6 +1176,7 @@ impl AvlTree {
                 right,
                 ..
             } => {
+                self.record_step(key < &sep_key);
                 if key < &sep_key {
                     self.find_leaf(left, key)
                 } else {

@@ -77,6 +77,10 @@ pub trait HeaderSectionStore {
     fn get_header(&self, header_id: &[u8; 32]) -> Result<Option<Vec<u8>>, StateError>;
     fn get_header_meta(&self, header_id: &[u8; 32]) -> Result<Option<HeaderMeta>, StateError>;
     fn get_header_id_at_height(&self, height: u32) -> Result<Option<[u8; 32]>, StateError>;
+    /// How many headers are stored or buffered at `height`, on any branch.
+    fn headers_at_height(&self, _height: u32) -> Result<usize, StateError> {
+        Ok(0)
+    }
     /// Id of the header the applied NiPoPoW proof carries at `height`.
     /// `None` when the store holds no proof or the proof skips that height.
     fn popow_chain_id_at_height(&self, height: u32) -> Result<Option<[u8; 32]>, StateError>;
@@ -108,6 +112,9 @@ pub trait HeaderSectionStore {
     fn begin_header_batch(&mut self);
     fn flush_header_batch(&mut self) -> Result<(), StateError>;
     fn mark_session_invalid(&mut self, header_id: [u8; 32]);
+    /// Lift a session mark set by [`Self::mark_session_invalid`], so the block
+    /// can be judged again. Durable marks are not touched.
+    fn clear_session_invalid(&mut self, header_id: &[u8; 32]);
     /// Durably invalidate a full-block-validation-rejected header and all its
     /// stored descendants, re-anchoring best_header to the surviving tip.
     /// Returns the invalidated ids (inclusive). Scala
@@ -131,6 +138,18 @@ pub trait HeaderSectionStore {
         header_id: [u8; 32],
         reason: RejectionReason,
     ) -> Result<Vec<[u8; 32]>, StateError>;
+    /// The stored header with the most total work, among branches this
+    /// backend can switch to that carry neither a durable nor a session mark.
+    /// `None` when there is none to choose from.
+    fn best_valid_header(&self) -> Result<Option<crate::BestHeader>, StateError> {
+        Ok(None)
+    }
+    /// Lift the validation marks an earlier version stored, so their blocks are
+    /// judged by the rules of this one, at most once per rules epoch. Returns
+    /// the `(id, height)` of each lifted block. Called once at startup.
+    fn lift_outdated_rejections(&mut self) -> Result<Vec<([u8; 32], u32)>, StateError> {
+        Ok(Vec::new())
+    }
     fn is_invalid(&self, header_id: &[u8; 32]) -> Result<bool, StateError>;
     /// Durable-only invalidity: the persisted PoW (`pow_validity == 2`) or
     /// full-block-validation (`== 3`) flag, EXCLUDING the session-scoped set.
@@ -226,6 +245,9 @@ impl HeaderSectionStore for StateStore {
     fn get_header_id_at_height(&self, height: u32) -> Result<Option<[u8; 32]>, StateError> {
         StateStore::get_header_id_at_height(self, height)
     }
+    fn headers_at_height(&self, height: u32) -> Result<usize, StateError> {
+        StateStore::headers_at_height(self, height)
+    }
     fn popow_chain_id_at_height(&self, height: u32) -> Result<Option<[u8; 32]>, StateError> {
         StateStore::popow_chain_id_at_height(self, height)
     }
@@ -277,12 +299,21 @@ impl HeaderSectionStore for StateStore {
     fn mark_session_invalid(&mut self, header_id: [u8; 32]) {
         StateStore::mark_session_invalid(self, header_id)
     }
+    fn clear_session_invalid(&mut self, header_id: &[u8; 32]) {
+        StateStore::clear_session_invalid(self, header_id)
+    }
     fn invalidate_validation_branch_with_reason(
         &mut self,
         header_id: [u8; 32],
         reason: RejectionReason,
     ) -> Result<Vec<[u8; 32]>, StateError> {
         StateStore::invalidate_validation_branch_with_reason(self, header_id, reason)
+    }
+    fn best_valid_header(&self) -> Result<Option<crate::BestHeader>, StateError> {
+        StateStore::best_valid_header(self)
+    }
+    fn lift_outdated_rejections(&mut self) -> Result<Vec<([u8; 32], u32)>, StateError> {
+        StateStore::lift_outdated_rejections(self)
     }
     fn is_invalid(&self, header_id: &[u8; 32]) -> Result<bool, StateError> {
         StateStore::is_invalid(self, header_id)
@@ -397,6 +428,16 @@ impl StateBackendKind {
         }
     }
 
+    /// Lowest height a full-chain switch may leave the applied chain at. The
+    /// UTXO store answers what it can really undo; the digest store keeps all
+    /// history and answers the ordinary rollback window.
+    pub fn reorg_floor(&self) -> Result<u32, StateError> {
+        match self {
+            Self::Utxo(s) => s.reorg_floor(),
+            Self::Digest(d) => Ok(d.reorg_floor()),
+        }
+    }
+
     /// A cloned `Arc` handle to the underlying redb `Database`, regardless
     /// of backend. The wallet writer task opens its own read txns against
     /// this without a backend-typed branch (both backends share one redb
@@ -406,6 +447,24 @@ impl StateBackendKind {
             Self::Utxo(s) => s.db_arc(),
             Self::Digest(d) => d.db_arc(),
         }
+    }
+
+    /// Why this store cannot persist anything any more, if that is so: a
+    /// background write failed, or the database reported an I/O error (redb
+    /// then refuses every later write). Only opening the store again helps.
+    pub fn storage_failure(&self) -> Option<String> {
+        self.as_utxo()
+            .and_then(StateStore::persist_failure)
+            .or_else(|| crate::storage_observability::failed_database(self.database_path()))
+    }
+
+    /// [`Self::storage_failure`], and also whether the database still starts a
+    /// write. That finds a failure nobody reported, for a few microseconds of
+    /// work; meant to be asked about once a second.
+    pub fn probe_storage(&self) -> Option<String> {
+        self.storage_failure().or_else(|| {
+            crate::redb_util::write_refusal(&self.db_arc()).map(|error| error.to_string())
+        })
     }
 
     /// The 33-byte authenticated state-root digest at the node's CURRENT tip,
@@ -490,6 +549,12 @@ impl HeaderSectionStore for StateBackendKind {
         match self {
             StateBackendKind::Utxo(s) => s.get_header_id_at_height(height),
             StateBackendKind::Digest(d) => d.get_header_id_at_height(height),
+        }
+    }
+    fn headers_at_height(&self, height: u32) -> Result<usize, StateError> {
+        match self {
+            StateBackendKind::Utxo(s) => s.headers_at_height(height),
+            StateBackendKind::Digest(d) => HeaderSectionStore::headers_at_height(d, height),
         }
     }
     fn popow_chain_id_at_height(&self, height: u32) -> Result<Option<[u8; 32]>, StateError> {
@@ -584,6 +649,12 @@ impl HeaderSectionStore for StateBackendKind {
             StateBackendKind::Digest(d) => d.mark_session_invalid(header_id),
         }
     }
+    fn clear_session_invalid(&mut self, header_id: &[u8; 32]) {
+        match self {
+            StateBackendKind::Utxo(s) => s.clear_session_invalid(header_id),
+            StateBackendKind::Digest(d) => d.clear_session_invalid(header_id),
+        }
+    }
     fn invalidate_validation_branch_with_reason(
         &mut self,
         header_id: [u8; 32],
@@ -596,6 +667,18 @@ impl HeaderSectionStore for StateBackendKind {
             StateBackendKind::Digest(d) => {
                 d.invalidate_validation_branch_with_reason(header_id, reason)
             }
+        }
+    }
+    fn best_valid_header(&self) -> Result<Option<crate::BestHeader>, StateError> {
+        match self {
+            StateBackendKind::Utxo(s) => s.best_valid_header(),
+            StateBackendKind::Digest(d) => HeaderSectionStore::best_valid_header(d),
+        }
+    }
+    fn lift_outdated_rejections(&mut self) -> Result<Vec<([u8; 32], u32)>, StateError> {
+        match self {
+            StateBackendKind::Utxo(s) => s.lift_outdated_rejections(),
+            StateBackendKind::Digest(d) => HeaderSectionStore::lift_outdated_rejections(d),
         }
     }
     fn is_invalid(&self, header_id: &[u8; 32]) -> Result<bool, StateError> {

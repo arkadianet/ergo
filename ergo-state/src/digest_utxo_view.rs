@@ -24,8 +24,7 @@
 use std::collections::HashMap;
 
 use ergo_primitives::digest::Digest32;
-use ergo_primitives::reader::VlqReader;
-use ergo_ser::ergo_box::{read_ergo_box, ErgoBox};
+use ergo_ser::ergo_box::ErgoBox;
 use ergo_ser::transaction::{transaction_id, Transaction};
 
 use crate::digest_apply::ResolvedBoxes;
@@ -52,13 +51,19 @@ impl DigestUtxoView {
 
         // Proof-witnessed boxes: spent inputs + pre-existing data inputs.
         for (box_id, bytes) in resolved {
-            let parsed = read_ergo_box(&mut VlqReader::new(bytes)).map_err(|e| {
-                StateError::Serialization(format!(
-                    "digest UtxoView: proof box {} failed to parse: {e:?}",
-                    hex::encode(box_id),
-                ))
+            // A box that does not read is absent, as in `StateStore::get_box`.
+            let Some(parsed) = ergo_validation::read_state_box(bytes) else {
+                tracing::debug!(
+                    box_id = %hex::encode(box_id),
+                    "left out a proof box that cannot be read",
+                );
+                continue;
+            };
+            // Known by the id of the box as read, as in the reference.
+            let id = parsed.box_id().map_err(|e| {
+                StateError::Serialization(format!("digest UtxoView: proof box id: {e:?}"))
             })?;
-            boxes.insert(*box_id, parsed);
+            boxes.insert(*id.as_bytes(), parsed);
         }
 
         // The block's own outputs (all transactions, in block order) —
@@ -126,7 +131,7 @@ mod tests {
     fn resolves_real_mainnet_boxes_by_id() {
         // Real mainnet box bytes (the same vectors ergo-ser round-trips)
         // stand in for the proof-witnessed boxes: the view must parse
-        // each via `read_ergo_box` and return it by id.
+        // each via `read_state_box` and return it by id.
         let json = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../test-vectors/mainnet/boxes_recent.json"
@@ -162,12 +167,5 @@ mod tests {
         let view = DigestUtxoView::new(&Vec::new(), &[]).expect("empty view");
         assert!(view.is_empty());
         assert!(view.get_box(&Digest32::from_bytes([0x11; 32])).is_none());
-    }
-
-    #[test]
-    fn malformed_proof_box_bytes_error() {
-        let resolved: ResolvedBoxes = vec![([0x22u8; 32], vec![0xFF, 0xFF, 0xFF])];
-        let err = DigestUtxoView::new(&resolved, &[]).expect_err("garbage box must error");
-        assert!(matches!(err, StateError::Serialization(_)), "got {err:?}");
     }
 }

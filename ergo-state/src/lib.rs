@@ -82,6 +82,7 @@ pub use redb_util::{
 /// the three traits it implements.
 pub use backend::{BlockApply, ChainStateRead, HeaderSectionStore, StateBackend, StateBackendKind};
 pub use digest_store::DigestStateStore;
+pub use header_store::BestHeader;
 
 /// Mode 5 digest-apply surface the `ergo-sync` block-processing path
 /// consumes: the proof verifier (resolves a block's input/data-input
@@ -179,6 +180,40 @@ pub mod test_helpers {
                 .unwrap();
         }
         ids
+    }
+
+    /// Rewrite every stored rejection record as version 0.17.0 stored it, or
+    /// drop the records, as in the versions before those had any.
+    pub fn age_rejection_records(db: &redb::Database, keep: bool) {
+        use redb::ReadableTable;
+        let tx = crate::begin_write_qr(db).unwrap();
+        {
+            let mut table = tx
+                .open_table(redb::TableDefinition::<&[u8], &[u8]>::new(
+                    "validation_rejections",
+                ))
+                .unwrap();
+            let rows: Vec<_> = table
+                .iter()
+                .unwrap()
+                .map(|row| {
+                    let (key, value) = row.unwrap();
+                    let mut record: serde_json::Value =
+                        serde_json::from_slice(value.value()).unwrap();
+                    record["rules_epoch"] = 1.into();
+                    record["binary_version"] = "0.17.0".into();
+                    (key.value().to_vec(), serde_json::to_vec(&record).unwrap())
+                })
+                .collect();
+            for (key, record) in rows {
+                if keep {
+                    table.insert(key.as_slice(), record.as_slice()).unwrap();
+                } else {
+                    table.remove(key.as_slice()).unwrap();
+                }
+            }
+        }
+        tx.commit().unwrap();
     }
 
     #[derive(Clone, Default)]

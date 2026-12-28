@@ -80,7 +80,7 @@ fn blocks() -> Vec<Vec<Transaction>> {
         let regs = AdditionalRegisters {
             registers: (0..3)
                 .map(|_| RegisterValue {
-                    tpe: SigmaType::SColl(Box::new(SigmaType::SByte)),
+                    tpe: SigmaType::coll(SigmaType::SByte),
                     value: SigmaValue::Coll(CollValue::Bytes(bytes.clone())),
                 })
                 .collect(),

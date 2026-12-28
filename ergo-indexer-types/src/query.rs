@@ -30,6 +30,7 @@ enum ReadErrorKind {
     Storage,
     ScanLimit,
     Unavailable,
+    UnreadableBox,
 }
 
 impl IndexerReadError {
@@ -55,6 +56,19 @@ impl IndexerReadError {
             message: "indexer pagination scan budget exceeded".to_string(),
             kind: ReadErrorKind::ScanLimit,
         }
+    }
+
+    /// A box row is intact, but the box does not read.
+    pub fn unreadable_box(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            kind: ReadErrorKind::UnreadableBox,
+        }
+    }
+
+    /// Whether this read stopped at such a box; the index itself is healthy.
+    pub fn is_unreadable_box(&self) -> bool {
+        self.kind == ReadErrorKind::UnreadableBox
     }
 
     /// Whether this read stopped at a scan-work budget rather than a storage failure.

@@ -194,17 +194,27 @@ pub fn discover_into(
     let mut pending_bytes = 0usize;
     let mut verified_matches = 0u64;
     let verified = visit_utxos(snapshot, |id, bytes, ergo_box| {
-        let tree = ergo_box.candidate.ergo_tree_bytes();
+        let tree = ergo_box.map_or(&[][..], |read| read.candidate.ergo_tree_bytes());
         let owned = tree.len() == 36 && tree[..3] == [0, 8, 0xcd] && pubkeys.contains(&tree[3..]);
         let reward = ergo_wallet::proving::miner_reward::extract_miner_reward_pubkey(tree)
             .is_some_and(|pk| pubkeys.contains(pk.as_slice()));
-        if owned || reward {
+        // Only a box the state can read is a holding.
+        let ours = (owned || reward) && {
+            let spendable = ergo_validation::read_state_box(bytes).is_some();
+            if !spendable {
+                tracing::warn!(
+                    box_id = %hex::encode(id),
+                    "box to a wallet address cannot be spent and is left out",
+                );
+            }
+            spendable
+        };
+        if ours {
             verified_matches += 1;
         }
         if resume_key.is_some_and(|last| *id <= last) {
             let row = resumed_staging.as_ref().unwrap().get(*id)?;
-            if row.as_ref().is_some_and(|v| v.value().as_slice() != bytes)
-                || row.is_some() != (owned || reward)
+            if row.as_ref().is_some_and(|v| v.value().as_slice() != bytes) || row.is_some() != ours
             {
                 return Err(corrupt(
                     "checkpoint staged holdings disagree with committed UTXOs; use --restart",
@@ -214,7 +224,7 @@ pub fn discover_into(
         }
         job.visited += 1;
         job.last_key = Some(*id);
-        if owned || reward {
+        if ours {
             job.matched += 1;
             pending_bytes += bytes.len();
             pending.push((*id, bytes.to_vec()));

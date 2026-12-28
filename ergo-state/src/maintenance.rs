@@ -3,8 +3,11 @@
 
 use std::collections::BTreeMap;
 
-use ergo_primitives::{digest::Digest32, reader::VlqReader};
-use ergo_ser::ergo_box::{read_ergo_box, ErgoBox};
+use ergo_primitives::{
+    digest::{blake2b256, Digest32},
+    reader::VlqReader,
+};
+use ergo_ser::ergo_box::{read_box_of_accepted_transaction, ErgoBox};
 use ergo_ser::header::{read_header, serialize_header};
 use redb::ReadTransaction;
 use serde::{Deserialize, Serialize};
@@ -68,6 +71,14 @@ pub struct UtxoStats {
     pub tree_height: u8,
     pub total_value_nano_erg: String,
     pub state_root_verified: bool,
+    /// Boxes this version does not read. They are counted in the totals above
+    /// and cannot be spent.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unreadable_boxes: u64,
+}
+
+fn is_zero(count: &u64) -> bool {
+    *count == 0
 }
 
 fn corrupt(reason: impl Into<String>) -> StateError {
@@ -257,9 +268,12 @@ fn verify_tip_header(
 /// every label, verifies successor links, child labels and tree height, and
 /// validates box IDs before returning success. Visitors must stage writes and
 /// publish them only after this call succeeds.
+///
+/// A box this version does not read is not an error: its bytes hash to its key.
+/// The visitor then gets the box with its registers unread, or no box.
 pub fn visit_utxos<F>(txn: &ReadTransaction, mut visitor: F) -> Result<UtxoStats, StateError>
 where
-    F: FnMut(&[u8; 32], &[u8], &ErgoBox) -> Result<(), StateError>,
+    F: FnMut(&[u8; 32], &[u8], Option<&ErgoBox>) -> Result<(), StateError>,
 {
     let tip = inspect_tip(txn)?;
     let table = txn.open_table(STATE_META)?;
@@ -317,7 +331,7 @@ struct Walk<'a, F> {
 
 impl<F> Walk<'_, F>
 where
-    F: FnMut(&[u8; 32], &[u8], &ErgoBox) -> Result<(), StateError>,
+    F: FnMut(&[u8; 32], &[u8], Option<&ErgoBox>) -> Result<(), StateError>,
 {
     fn node(&mut self, id: u64, depth: u16) -> Result<Subtree, StateError> {
         if id == NULL_NODE || depth > 255 {
@@ -348,20 +362,30 @@ where
                         return Err(corrupt("AVL sentinel has a nonempty value"));
                     }
                 } else {
-                    let mut reader = VlqReader::new(&value).trusted();
-                    let ergo_box = read_ergo_box(&mut reader)
-                        .map_err(|e| corrupt(format!("UTXO box decode: {e}")))?;
-                    if reader.remaining() != 0
-                        || ergo_box
-                            .box_id()
-                            .map_err(|e| corrupt(e.to_string()))?
-                            .as_bytes()
-                            != &key
-                    {
-                        return Err(corrupt(
-                            "UTXO leaf value has trailing bytes or a different box ID",
-                        ));
+                    let ergo_box = match read_box_of_accepted_transaction(&value, &|_| false) {
+                        Ok(ergo_box) => Some(ergo_box),
+                        Err(_) if blake2b256(&value).as_bytes() == &key => None,
+                        Err(e) => return Err(corrupt(format!("UTXO box decode: {e}"))),
+                    };
+                    if let Some(ergo_box) = &ergo_box {
+                        let id = ergo_box.box_id().map_err(|e| corrupt(e.to_string()))?;
+                        if id.as_bytes() != &key {
+                            return Err(corrupt("UTXO leaf value has a different box ID"));
+                        }
                     }
+                    if ergo_box
+                        .as_ref()
+                        .is_none_or(|read| read.candidate.registers_unread())
+                    {
+                        self.stats.unreadable_boxes += 1;
+                    }
+                    let nano_erg = match &ergo_box {
+                        Some(read) => read.candidate.value,
+                        // The value is the first field.
+                        None => VlqReader::new(&value)
+                            .get_u64()
+                            .map_err(|e| corrupt(format!("UTXO box value: {e}")))?,
+                    };
                     let size = value.len() as u64;
                     self.stats.box_count += 1;
                     self.stats.serialized_box_bytes = self
@@ -375,9 +399,9 @@ where
                         Some(self.stats.max_box_bytes.map_or(size, |v| v.max(size)));
                     self.total_value = self
                         .total_value
-                        .checked_add(u128::from(ergo_box.candidate.value))
+                        .checked_add(u128::from(nano_erg))
                         .ok_or_else(|| corrupt("UTXO value counter overflow"))?;
-                    (self.visitor)(&key, &value, &ergo_box)?;
+                    (self.visitor)(&key, &value, ergo_box.as_ref())?;
                 }
                 Ok(Subtree {
                     label,
@@ -542,7 +566,7 @@ mod tests {
                         constants: Vec::new(),
                         body: Expr::Const {
                             tpe: SigmaType::SSigmaProp,
-                            val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true)),
+                            val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true).into()),
                         },
                     };
                     let ergo_box = ErgoBox::new(
@@ -668,7 +692,7 @@ mod tests {
         });
         let mut visited = Vec::new();
         let stats = visit_utxos(&fixture.db.begin_read().unwrap(), |key, bytes, ergo_box| {
-            assert_eq!(ergo_box.box_id().unwrap().as_bytes(), key);
+            assert_eq!(ergo_box.unwrap().box_id().unwrap().as_bytes(), key);
             visited.push((*key, bytes.to_vec()));
             Ok(())
         })
@@ -1035,7 +1059,7 @@ mod tests {
             rejected(
                 fixture.stats(),
                 if trailing {
-                    "trailing bytes or a different box ID"
+                    "leftover bytes after ErgoBox"
                 } else {
                     "UTXO box decode"
                 },
@@ -1048,13 +1072,13 @@ mod tests {
             |node| {
                 if let AvlNode::Leaf { value, .. } = node {
                     let mut reader = VlqReader::new(value).trusted();
-                    let mut ergo_box = read_ergo_box(&mut reader).unwrap();
+                    let mut ergo_box = ergo_ser::ergo_box::read_ergo_box(&mut reader).unwrap();
                     ergo_box.candidate.value += 1;
                     *value = serialize_ergo_box(&ergo_box).unwrap();
                 }
             },
         );
-        rejected(fixture.stats(), "trailing bytes or a different box ID");
+        rejected(fixture.stats(), "a different box ID");
 
         let fixture = Fixture::new(1);
         fixture.change_root(|root| root[5] ^= 1);

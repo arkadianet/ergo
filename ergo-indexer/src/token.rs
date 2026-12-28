@@ -672,7 +672,7 @@ mod tests {
     #[test]
     fn decode_name_decodes_utf8_byte_coll() {
         let regs = regs_with(vec![(
-            SigmaType::SColl(Box::new(SigmaType::SByte)),
+            SigmaType::coll(SigmaType::SByte),
             SigmaValue::Coll(CollValue::Bytes("ErgoToken".as_bytes().to_vec())),
         )]);
         assert_eq!(decode_name_r4(&regs), "ErgoToken");
@@ -681,7 +681,7 @@ mod tests {
     #[test]
     fn decode_description_returns_empty_when_r5_missing() {
         let regs = regs_with(vec![(
-            SigmaType::SColl(Box::new(SigmaType::SByte)),
+            SigmaType::coll(SigmaType::SByte),
             SigmaValue::Coll(CollValue::Bytes(b"name".to_vec())),
         )]);
         // R4 is present but R5 isn't.
@@ -699,15 +699,15 @@ mod tests {
         // R4, R5 placeholders + R6 = Coll[Byte] holding ASCII "9".
         let regs = regs_with(vec![
             (
-                SigmaType::SColl(Box::new(SigmaType::SByte)),
+                SigmaType::coll(SigmaType::SByte),
                 SigmaValue::Coll(CollValue::Bytes(b"name".to_vec())),
             ),
             (
-                SigmaType::SColl(Box::new(SigmaType::SByte)),
+                SigmaType::coll(SigmaType::SByte),
                 SigmaValue::Coll(CollValue::Bytes(b"desc".to_vec())),
             ),
             (
-                SigmaType::SColl(Box::new(SigmaType::SByte)),
+                SigmaType::coll(SigmaType::SByte),
                 SigmaValue::Coll(CollValue::Bytes(b"9".to_vec())),
             ),
         ]);
@@ -720,11 +720,11 @@ mod tests {
         // the Coll match → fallback to SInt extraction.
         let regs = regs_with(vec![
             (
-                SigmaType::SColl(Box::new(SigmaType::SByte)),
+                SigmaType::coll(SigmaType::SByte),
                 SigmaValue::Coll(CollValue::Bytes(b"name".to_vec())),
             ),
             (
-                SigmaType::SColl(Box::new(SigmaType::SByte)),
+                SigmaType::coll(SigmaType::SByte),
                 SigmaValue::Coll(CollValue::Bytes(b"desc".to_vec())),
             ),
             (SigmaType::SInt, SigmaValue::Int(8)),
@@ -738,15 +738,15 @@ mod tests {
         // fails → fallback tries SInt (no match) → default 0.
         let regs = regs_with(vec![
             (
-                SigmaType::SColl(Box::new(SigmaType::SByte)),
+                SigmaType::coll(SigmaType::SByte),
                 SigmaValue::Coll(CollValue::Bytes(b"name".to_vec())),
             ),
             (
-                SigmaType::SColl(Box::new(SigmaType::SByte)),
+                SigmaType::coll(SigmaType::SByte),
                 SigmaValue::Coll(CollValue::Bytes(b"desc".to_vec())),
             ),
             (
-                SigmaType::SColl(Box::new(SigmaType::SByte)),
+                SigmaType::coll(SigmaType::SByte),
                 SigmaValue::Coll(CollValue::Bytes(b"abc".to_vec())),
             ),
         ]);
@@ -759,11 +759,11 @@ mod tests {
         // would throw); default 0.
         let regs = regs_with(vec![
             (
-                SigmaType::SColl(Box::new(SigmaType::SByte)),
+                SigmaType::coll(SigmaType::SByte),
                 SigmaValue::Coll(CollValue::Bytes(b"name".to_vec())),
             ),
             (
-                SigmaType::SColl(Box::new(SigmaType::SByte)),
+                SigmaType::coll(SigmaType::SByte),
                 SigmaValue::Coll(CollValue::Bytes(b"desc".to_vec())),
             ),
             (SigmaType::SLong, SigmaValue::Long(12)),
@@ -795,7 +795,7 @@ mod tests {
                 (0..3)
                     .map(|_| {
                         (
-                            SigmaType::SColl(Box::new(SigmaType::SByte)),
+                            SigmaType::coll(SigmaType::SByte),
                             SigmaValue::Coll(CollValue::Bytes(bytes.clone())),
                         )
                     })
@@ -854,15 +854,15 @@ mod tests {
         };
         let regs = regs_with(vec![
             (
-                SigmaType::SColl(Box::new(SigmaType::SByte)),
+                SigmaType::coll(SigmaType::SByte),
                 SigmaValue::Coll(CollValue::Bytes(b"My Token".to_vec())),
             ),
             (
-                SigmaType::SColl(Box::new(SigmaType::SByte)),
+                SigmaType::coll(SigmaType::SByte),
                 SigmaValue::Coll(CollValue::Bytes(b"A test token".to_vec())),
             ),
             (
-                SigmaType::SColl(Box::new(SigmaType::SByte)),
+                SigmaType::coll(SigmaType::SByte),
                 SigmaValue::Coll(CollValue::Bytes(b"4".to_vec())),
             ),
         ]);
@@ -883,11 +883,11 @@ mod tests {
         };
         let regs = regs_with(vec![
             (
-                SigmaType::SColl(Box::new(SigmaType::SByte)),
+                SigmaType::coll(SigmaType::SByte),
                 SigmaValue::Coll(CollValue::Bytes(b"Mainnet".to_vec())),
             ),
             (
-                SigmaType::SColl(Box::new(SigmaType::SByte)),
+                SigmaType::coll(SigmaType::SByte),
                 SigmaValue::Coll(CollValue::Bytes(b"Genesis token".to_vec())),
             ),
             (SigmaType::SInt, SigmaValue::Int(2)),

@@ -38,6 +38,21 @@ pub fn begin_write_qr(db: &Database) -> Result<WriteTransaction, redb::Error> {
     Ok(txn)
 }
 
+/// Why `db` refuses every write, if it does. redb keeps refusing them after an
+/// I/O error until the database is opened again. Another transaction in
+/// progress is no failure and is not waited for. Nothing is written.
+pub(crate) fn write_refusal(db: &Database) -> Option<redb::TransactionError> {
+    match db.try_begin_write() {
+        Ok(txn) => {
+            // An error here is found by the next call.
+            let _ = txn.abort();
+            None
+        }
+        Err(redb::TransactionError::WouldBlock) => None,
+        Err(error) => Some(error),
+    }
+}
+
 // Weak references bind the opt-in to a live database instance, including its
 // header tables and background worker. They neither keep a database open nor
 // carry the opt-in across a reopen, and cannot alias a reused allocation.
@@ -125,6 +140,7 @@ pub fn open_with_repair_logging_and_cache(
     let cb_started = repair_started.clone();
     let cb_path = path.display().to_string();
 
+    create_private(path).map_err(redb::StorageError::Io)?;
     let t0 = Instant::now();
     let db = Database::builder()
         .set_cache_size(cache_bytes)
@@ -150,6 +166,7 @@ pub fn open_with_repair_logging_and_cache(
             }
         })
         .create(path)?;
+    crate::storage_observability::database_opened(path);
 
     if repair_started.load(Ordering::SeqCst) {
         info!(
@@ -162,6 +179,22 @@ pub fn open_with_repair_logging_and_cache(
     }
 
     Ok(db)
+}
+
+/// Create an empty database file that only its owner can read or write. redb
+/// initializes an empty file like a missing one. Existing files keep their mode.
+fn create_private(path: &Path) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => Err(error),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -252,6 +285,88 @@ mod tests {
         let t = read_txn.open_table(table).unwrap();
         let got = t.get("k").unwrap().unwrap();
         assert_eq!(got.value(), b"v");
+    }
+
+    /// A database in memory whose disk is full while `full` is set.
+    #[derive(Debug)]
+    struct SmallDisk {
+        inner: redb::backends::InMemoryBackend,
+        full: Arc<AtomicBool>,
+    }
+
+    impl SmallDisk {
+        fn room(&self) -> std::io::Result<()> {
+            if self.full.load(Ordering::SeqCst) {
+                return Err(std::io::ErrorKind::StorageFull.into());
+            }
+            Ok(())
+        }
+    }
+
+    impl redb::StorageBackend for SmallDisk {
+        fn len(&self) -> std::io::Result<u64> {
+            self.inner.len()
+        }
+        fn read(&self, offset: u64, out: &mut [u8]) -> std::io::Result<()> {
+            self.inner.read(offset, out)
+        }
+        fn set_len(&self, len: u64) -> std::io::Result<()> {
+            self.room()?;
+            self.inner.set_len(len)
+        }
+        fn sync_data(&self) -> std::io::Result<()> {
+            self.room()?;
+            self.inner.sync_data()
+        }
+        fn write(&self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+            self.room()?;
+            self.inner.write(offset, data)
+        }
+    }
+
+    #[test]
+    fn a_full_disk_is_seen_by_the_next_probe_and_a_writer_at_work_is_not() {
+        let table: TableDefinition<u64, &[u8]> = TableDefinition::new("t");
+        let full = Arc::new(AtomicBool::new(false));
+        let db = Database::builder()
+            .create_with_backend(SmallDisk {
+                inner: redb::backends::InMemoryBackend::new(),
+                full: full.clone(),
+            })
+            .unwrap();
+        let write = |key| {
+            let txn = begin_write_qr(&db)?;
+            txn.open_table(table)?.insert(key, [7; 9000].as_slice())?;
+            txn.commit().map_err(redb::Error::from)
+        };
+        write(1).unwrap();
+        assert!(write_refusal(&db).is_none());
+        {
+            let _busy = begin_write_qr(&db).unwrap();
+            assert!(write_refusal(&db).is_none());
+        }
+        write(2).unwrap();
+        full.store(true, Ordering::SeqCst);
+        assert!(write(3).is_err());
+        assert!(write_refusal(&db).is_some());
+        // Room again does not help this handle.
+        full.store(false, Ordering::SeqCst);
+        assert!(write(4).is_err());
+        assert!(write_refusal(&db).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_database_is_private_and_an_existing_one_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("state.redb");
+        let mode = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        drop(open_with_repair_logging(&path, "test").unwrap());
+        assert_eq!(mode(), 0o600);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        drop(open_with_repair_logging(&path, "test").unwrap());
+        assert_eq!(mode(), 0o640);
     }
 
     // ----- round-trips -----

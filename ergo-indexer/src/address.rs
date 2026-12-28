@@ -184,6 +184,20 @@ pub fn read_indexed_address(r: &mut VlqReader) -> Result<IndexedAddress, ReadErr
     })
 }
 
+/// Whether the box list of `owner` can have box `number`, spent or not; see
+/// [`Segment::may_have_box`].
+pub(crate) fn lists_box(
+    addresses: &impl redb::ReadableTable<&'static [u8], &'static [u8]>,
+    owner: &Digest32,
+    number: i64,
+) -> bool {
+    let Ok(Some(row)) = addresses.get(owner.as_bytes().as_slice()) else {
+        return false;
+    };
+    read_indexed_address(&mut VlqReader::new(row.value()))
+        .is_ok_and(|address| address.segment.may_have_box(number))
+}
+
 /// Scorex `Writer.putOption` shape — a 1-byte presence flag (`0x01`
 /// for Some, `0x00` for None) followed by the inner content if Some.
 fn write_option_balance(w: &mut VlqWriter, b: Option<&BalanceInfo>) {

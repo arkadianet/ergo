@@ -269,10 +269,9 @@ impl StateStore {
             return Ok(0);
         }
 
-        // A fresh data dir indexes its synced headers here on the first
-        // restart (the sync path does not tag them), and an upgraded one
-        // indexes its pre-existing headers. Both run once, before the API
-        // starts, so log them at info level with progress (#608).
+        // A data dir that an earlier version created indexes its headers here
+        // once, before the API starts, so log it at info level with progress
+        // (#608).
         let progress_enabled = total_rows > 10_000;
         if progress_enabled {
             info!(

@@ -34,11 +34,17 @@ fn fixture(count: u16) -> (tempfile::TempDir, Arc<Database>, BoxRows) {
 }
 
 fn fixture_at(count: u16, height: u32) -> (tempfile::TempDir, Arc<Database>, BoxRows) {
-    let dir = tempfile::tempdir().unwrap();
     let mut boxes: Vec<_> = (0..count).map(|i| box_fixture(i, i == 0, i != 1)).collect();
     boxes.sort_by_key(|b| b.0);
+    let (dir, db) = fixture_of(&boxes, height);
+    (dir, db, boxes)
+}
+
+/// A state of `boxes`, in key order, and a wallet that tracks `PK`.
+fn fixture_of(boxes: &[([u8; 32], Vec<u8>)], height: u32) -> (tempfile::TempDir, Arc<Database>) {
+    let dir = tempfile::tempdir().unwrap();
     let mut store = StateStore::open(&dir.path().join("state.redb")).unwrap();
-    store.initialize_genesis(&boxes).unwrap();
+    store.initialize_genesis(boxes).unwrap();
     let db = store.db_arc();
     drop(store);
     if height > 0 {
@@ -59,7 +65,7 @@ fn fixture_at(count: u16, height: u32) -> (tempfile::TempDir, Arc<Database>, Box
         )
         .unwrap();
     txn.commit().unwrap();
-    (dir, db, boxes)
+    (dir, db)
 }
 
 fn seed_checkpoint(db: &Database, prefix: &[([u8; 32], Vec<u8>)]) {

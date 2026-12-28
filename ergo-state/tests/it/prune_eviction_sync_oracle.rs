@@ -405,67 +405,87 @@ fn archive_to_pruned_transition_preserves_historical_prefix() {
     }
 }
 
-#[test]
-fn eviction_crossing_voting_epoch_boundary_snaps_sentinel() {
-    // Scala-parity contract: the prune range is `[new_min - diff,
-    // new_min)` with `diff = 1` per steady-state apply. When the
-    // sentinel JUMPS across an epoch boundary (via the
-    // voting-epoch snap), only ONE height is evicted per apply —
-    // older sub-sentinel section bytes stay on disk but are
-    // serve-gated (the gate rejects on `height < sentinel`).
-    // This matches Scala's
-    // `pruneBlockDataAt(((lastKept - diff) until lastKept))`
-    // verbatim: storage cleanup of the snap-skipped range is a
-    // separate concern, not part of the per-block eviction.
-    let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join("state.redb");
-    let launch = ergo_validation::scala_launch_for_network(ergo_chain_spec::Network::Mainnet);
-    let voting = ergo_chain_spec::VotingParams {
-        voting_length: 4,
-        ..ergo_chain_spec::VotingParams::mainnet()
-    };
-    let mut store = StateStore::open_with_cache_launch_voting(
-        &path,
+/// A store with voting epochs of 4 blocks.
+fn open_short_epochs(path: &std::path::Path) -> StateStore {
+    StateStore::open_with_cache_launch_voting(
+        path,
         StateStore::DEFAULT_CACHE_BYTES,
-        launch,
-        voting,
+        ergo_validation::scala_launch_for_network(ergo_chain_spec::Network::Mainnet),
+        ergo_chain_spec::VotingParams {
+            voting_length: 4,
+            ..ergo_chain_spec::VotingParams::mainnet()
+        },
     )
-    .unwrap();
-    store.initialize_genesis(&[]).unwrap();
-    store.set_blocks_to_keep(2);
+    .unwrap()
+}
 
-    for h in 1..=10 {
-        stamp_height(&store, h, 0);
-        apply_empty_block(&mut store, h);
-    }
-
-    // Trace with voting_length=4, blocks_to_keep=2 (no-snap below 4):
-    //   h=3: candidate=2, no snap, new_min=2. Evict [1, 2)  → 1.
-    //   h=4: candidate=3, no snap, new_min=3. Evict [2, 3)  → 2.
-    //   h=5: candidate=4, no snap (4 == voting_length, not >),
-    //        new_min=4. Evict [3, 4) → 3.
-    //   h=6..8: candidate=5..7, all snap to 4. Sentinel stays 4.
-    //   h=9: candidate=8, snap to 8. new_min=8. Evict [7, 8) → 7.
-    //   h=10: candidate=9, snap to 8. No eviction.
-    // Final sentinel = 8. Physically evicted: {1, 2, 3, 7}.
-    // Heights {4, 5, 6} stay on disk (below sentinel but
-    // snap-skipped) — serve gate denies them; bytes remain.
-    assert_eq!(sentinel(&store), 8);
-    let physically_evicted_below_sentinel: Vec<u32> = (1..8u32)
+/// The heights below `end` whose block is not stored any more.
+fn evicted_below(store: &StateStore, end: u32) -> Vec<u32> {
+    (1..end)
         .filter(|h| {
             let hdr = synth_header(*h, 0);
             let (id, _) = header_id_and_bytes(&hdr);
-            !section_present(&store, &hdr, &id, TYPE_AD_PROOFS)
+            let stored = [TYPE_AD_PROOFS, TYPE_BLOCK_TRANSACTIONS, TYPE_EXTENSION]
+                .map(|section_type| section_present(store, &hdr, &id, section_type));
+            assert_eq!(stored, [stored[0]; 3], "all sections of {h} or none");
+            !stored[0]
         })
-        .collect();
-    assert_eq!(
-        physically_evicted_below_sentinel,
-        vec![1, 2, 3, 7],
-        "Scala-parity per-block eviction range: only the moving \
-         frontier height per apply gets physically evicted; snap \
-         jumps leave older sub-sentinel data on disk (serve-gated, \
-         not advertised)",
-    );
+        .collect()
+}
+
+#[test]
+fn eviction_covers_the_whole_epoch_the_floor_moves_by() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut store = open_short_epochs(&dir.path().join("state.redb"));
+    store.initialize_genesis(&[]).unwrap();
+    store.set_blocks_to_keep(2);
+
+    // With 2 blocks to keep the floor is 2 at height 3, 3 at 4 and 4 at 5. From
+    // there it moves by epochs: to 8 at height 9 and to 12 at height 13.
+    for h in 1..=14 {
+        stamp_height(&store, h, 0);
+        apply_empty_block(&mut store, h);
+        let floor = sentinel(&store);
+        assert_eq!(
+            floor,
+            [1, 1, 2, 3, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12][h as usize - 1]
+        );
+        assert_eq!(evicted_below(&store, h + 1), (1..floor).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn a_pruned_store_removes_at_most_one_epoch_with_a_block() {
+    // The floor of a snapshot, a long time as an archive, then pruned.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut store = open_short_epochs(&dir.path().join("state.redb"));
+    store.initialize_genesis(&[]).unwrap();
+    store.write_minimal_full_block_height(2).unwrap();
+    apply_empty_block(&mut store, 1);
+    for h in 2..=20 {
+        stamp_height(&store, h, 0);
+        apply_empty_block(&mut store, h);
+    }
+    assert_eq!(evicted_below(&store, 21), vec![1]);
+    store.set_blocks_to_keep(2);
+    stamp_height(&store, 21, 0);
+    apply_empty_block(&mut store, 21);
+    assert_eq!(sentinel(&store), 20);
+    assert_eq!(evicted_below(&store, 22), vec![1, 16, 17, 18, 19]);
+}
+
+#[test]
+fn blocks_from_the_time_as_an_archive_stay() {
+    let (mut store, _dir) = open_store();
+    for h in 1..=15 {
+        stamp_height(&store, h, 0);
+        apply_empty_block(&mut store, h);
+    }
+    store.set_blocks_to_keep(5);
+    stamp_height(&store, 16, 0);
+    apply_empty_block(&mut store, 16);
+    assert_eq!(store.remove_pruned_sections(Default::default()).unwrap(), 0);
+    assert_eq!(evicted_below(&store, 17), vec![11]);
 }
 
 #[test]

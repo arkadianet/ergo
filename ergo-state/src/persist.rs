@@ -13,13 +13,15 @@
 //! Backpressure: bounded channel. When full, the main thread blocks on
 //! send. This bounds memory from in-flight dirty sets.
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
-use crossbeam_channel::{bounded, Receiver, Sender};
+use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender};
 use redb::{Database, ReadableTable};
 use tracing::debug;
 
@@ -82,6 +84,9 @@ struct CommitState {
     error: Option<(u32, String)>,
     /// Set when the worker thread is exiting (channel closed / shutdown).
     closed: bool,
+    listener: Option<CommitListener>,
+    /// A commit that readers may already see is about to be made durable.
+    flushing: bool,
 }
 
 impl CommitWatch {
@@ -122,6 +127,11 @@ impl CommitWatch {
             seq.store(s.committed_count, Ordering::Release);
         }
         self.cond.notify_all();
+        let listener = s.listener.clone();
+        drop(s);
+        if let Some(listener) = listener {
+            listener();
+        }
     }
 
     fn rebind_arena_progress(&self, durable_seq: Option<Arc<AtomicU64>>) {
@@ -130,6 +140,38 @@ impl CommitWatch {
             seq.store(state.committed_count, Ordering::Release);
         }
         state.durable_seq = durable_seq;
+    }
+
+    /// The next commit will be made durable right after it.
+    fn record_flushing(&self) {
+        self.take_lock().flushing = true;
+    }
+
+    /// Every job committed so far is on disk.
+    fn record_durable(&self) {
+        let mut state = self.take_lock();
+        state.synchronously_durable_count = state.committed_count;
+        state.flushing = false;
+        self.cond.notify_all();
+    }
+
+    fn wait_flushed(&self) -> Result<(), StateError> {
+        let mut state = self.take_lock();
+        while state.flushing {
+            if let Some((height, error)) = &state.error {
+                return Err(StateError::PersistFailed {
+                    height: *height,
+                    error: error.clone(),
+                });
+            }
+            if state.closed {
+                return Err(StateError::InternalInvariant {
+                    what: "persist worker ended before a durable commit",
+                });
+            }
+            state = self.cond.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        Ok(())
     }
 
     fn record_error(&self, height: u32, error: String) {
@@ -277,6 +319,15 @@ pub(crate) struct PersistJob {
     /// is an epoch start). Computed in the sync layer (block_proc)
     /// before the job is queued.
     pub voted_params_row: Option<ergo_validation::ActiveProtocolParameters>,
+    /// Id and bytes of the block's AD proof section, if the store keeps it.
+    pub ad_proofs_section: Option<crate::store::AdProofsRow>,
+}
+
+impl PersistJob {
+    /// Tree nodes the job writes or deletes.
+    fn node_count(&self) -> usize {
+        self.avl_writes.len() + self.avl_deletes.len()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -338,6 +389,69 @@ pub enum PersistResult {
     },
 }
 
+/// When a commit that is not durable by itself, and that no block will soon
+/// make durable, started to wait for a durable one. Later commits of the same
+/// database make it durable, so one mark stands for any number of commits.
+#[derive(Debug, Default)]
+pub(crate) struct DeferredCommits {
+    since: Mutex<Option<Instant>>,
+}
+
+/// Longest time a deferred commit waits. A crash loses at most this much of
+/// the headers, which are then downloaded again.
+const MAX_DEFERRED: Duration = Duration::from_secs(10);
+
+impl DeferredCommits {
+    /// Call with the write transaction open, so that a durable commit on
+    /// another thread either comes later or cannot have cleared the mark.
+    pub(crate) fn mark(&self) {
+        let mut since = self.since.lock().unwrap_or_else(|e| e.into_inner());
+        since.get_or_insert_with(Instant::now);
+    }
+
+    fn overdue(&self) -> bool {
+        let since = self.since.lock().unwrap_or_else(|e| e.into_inner());
+        since.is_some_and(|since| since.elapsed() >= MAX_DEFERRED)
+    }
+
+    /// Commit durably, and with it all that was committed before.
+    pub(crate) fn make_durable(&self, db: &Database) -> Result<(), redb::Error> {
+        let write_txn = crate::begin_write_qr(db)?;
+        // Earlier commits are finished once this transaction holds the lock.
+        *self.since.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        write_txn.commit()?;
+        Ok(())
+    }
+}
+
+/// How the background writer works, besides its queue.
+#[derive(Debug, Clone)]
+pub(crate) struct WorkerOptions {
+    pub voting_length: u32,
+    pub blocks_to_keep: i32,
+    pub redb_cache_bytes: usize,
+    pub deferred: Arc<DeferredCommits>,
+}
+
+/// Lets a store in another file follow the chain without getting ahead of what
+/// a crash leaves of it. A block at the tip can be read shortly before it is
+/// on disk; a store that kept it durably in that moment could be left with a
+/// block nobody can supply again.
+#[derive(Clone)]
+pub struct FlushGate(Arc<CommitWatch>);
+
+impl FlushGate {
+    /// Wait until the blocks a reader has just seen are as durable as they
+    /// will be. At the tip that is the disk; while the node syncs, blocks wait
+    /// for a later durable commit, and this does not wait for that.
+    pub fn wait(&self) -> Result<(), StateError> {
+        self.0.wait_flushed()
+    }
+}
+
+/// Called after each commit that readers can see.
+pub type CommitListener = Arc<dyn Fn() + Send + Sync>;
+
 /// Handle to the background persist thread.
 ///
 /// The main thread sends `PersistJob`s and optionally checks for results.
@@ -372,6 +486,11 @@ pub struct PersistPipeline {
 /// blocks that were in flight during the crash. Identical recovery
 /// path to the existing `ibd_flush_interval` durability strategy.
 pub(crate) const MAX_BATCH_BLOCKS: usize = 50;
+
+/// Database cache a batch needs per tree node it writes. The pages a
+/// transaction replaces stay in the cache until its commit. When they are more
+/// than a small part of it, the cache writes them to the disk for nothing.
+const CACHE_BYTES_PER_BATCH_NODE: usize = 160 << 10;
 
 #[derive(Clone, Copy)]
 struct PersistFailureContext<'a> {
@@ -514,8 +633,29 @@ impl PersistPipeline {
 
     pub(crate) fn record_durable_barrier(&self) {
         let mut state = self.commit_watch.take_lock();
+        // Not the end of `flushing`: the worker can be about to commit again.
         state.synchronously_durable_count = state.committed_count;
     }
+
+    pub(crate) fn flush_gate(&self) -> FlushGate {
+        FlushGate(Arc::clone(&self.commit_watch))
+    }
+
+    /// Replace the function that is called after each commit.
+    pub(crate) fn set_commit_listener(&self, listener: CommitListener) {
+        self.commit_watch.take_lock().listener = Some(listener);
+    }
+
+    /// Wait for the durable commit that follows a durable job.
+    #[cfg(test)]
+    pub(crate) fn wait_until_durable(&self, jobs: u64) {
+        let started = Instant::now();
+        while self.progress().synchronously_durable_jobs < jobs {
+            assert!(started.elapsed() < Duration::from_secs(20), "not durable");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// Jobs waiting in the input channel. Excludes the worker's current
     /// batch and result channel; this is not total queued payload memory.
     pub fn queued_jobs(&self) -> usize {
@@ -550,12 +690,11 @@ impl PersistPipeline {
     /// `queue_depth`: max in-flight jobs before backpressure blocks the sender.
     /// Larger values let the persist thread coalesce more jobs into one
     /// redb txn (see `MAX_BATCH_BLOCKS`). 64-128 is a good range.
-    pub fn new(
+    pub(crate) fn new(
         db: Arc<Database>,
         db_path: PathBuf,
         queue_depth: usize,
-        voting_length: u32,
-        blocks_to_keep: i32,
+        options: WorkerOptions,
         durable_seq: Option<Arc<AtomicU64>>,
     ) -> Self {
         let (tx, rx) = bounded::<PersistJob>(queue_depth);
@@ -567,15 +706,7 @@ impl PersistPipeline {
             .name("persist".into())
             .spawn(move || {
                 let _guard = WorkerWatchGuard(Arc::clone(&worker_watch));
-                Self::persist_loop(
-                    db,
-                    db_path,
-                    rx,
-                    result_tx,
-                    worker_watch,
-                    voting_length,
-                    blocks_to_keep,
-                );
+                Self::persist_loop(db, db_path, rx, result_tx, worker_watch, options);
             })
             .expect("failed to spawn persist thread");
 
@@ -702,45 +833,100 @@ impl PersistPipeline {
         }
     }
 
+    fn report_flush_failure(db_path: &Path, committed: Option<u32>, error: &redb::Error) {
+        crate::storage_observability::report_storage_failure(
+            &PersistFailureContext {
+                db_path,
+                committed_full_block_height: committed,
+                committed_header_height: None,
+                attempted_height: committed,
+            }
+            .storage_context("background_persist_flush"),
+            error,
+        );
+    }
+
+    /// Wait for the next jobs to write in one transaction. `None` once the
+    /// channel is closed and empty. Empty when there is no job, but a deferred
+    /// commit has waited for long enough.
+    fn next_batch(
+        rx: &Receiver<PersistJob>,
+        deferred: &DeferredCommits,
+        max_nodes: usize,
+    ) -> Option<Vec<PersistJob>> {
+        let first = loop {
+            match rx.recv_timeout(MAX_DEFERRED / 2) {
+                Ok(job) => break job,
+                Err(RecvTimeoutError::Timeout) if deferred.overdue() => return Some(Vec::new()),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return None,
+            }
+        };
+        // Drain additional queued jobs without blocking. Batches
+        // naturally degrade to size 1 when no other jobs are pending
+        // (tip-sync), and grow up to MAX_BATCH_BLOCKS during IBD when
+        // the main thread is feeding faster than redb commits.
+        let mut nodes = first.node_count();
+        let mut batch = Vec::with_capacity(MAX_BATCH_BLOCKS);
+        batch.push(first);
+        while batch.len() < MAX_BATCH_BLOCKS && nodes < max_nodes {
+            match rx.try_recv() {
+                Ok(job) => {
+                    nodes += job.node_count();
+                    batch.push(job);
+                }
+                Err(_) => break,
+            }
+        }
+        Some(batch)
+    }
+
     fn persist_loop(
         db: Arc<Database>,
         db_path: PathBuf,
         rx: Receiver<PersistJob>,
         result_tx: Sender<PersistResult>,
         watch: Arc<CommitWatch>,
-        voting_length: u32,
-        blocks_to_keep: i32,
+        options: WorkerOptions,
     ) {
+        let WorkerOptions {
+            voting_length,
+            blocks_to_keep,
+            redb_cache_bytes,
+            deferred,
+        } = options;
+        let max_nodes = redb_cache_bytes / CACHE_BYTES_PER_BATCH_NODE;
         let mut committed_heights = None;
 
         loop {
-            // Block on first job. Channel close ends the loop.
-            let first = match rx.recv() {
-                Ok(j) => j,
-                Err(_) => return,
+            let Some(mut batch) = Self::next_batch(&rx, &deferred, max_nodes) else {
+                return;
             };
-
-            // Drain additional queued jobs without blocking. Batches
-            // naturally degrade to size 1 when no other jobs are pending
-            // (tip-sync), and grow up to MAX_BATCH_BLOCKS during IBD when
-            // the main thread is feeding faster than redb commits.
-            let mut batch = Vec::with_capacity(MAX_BATCH_BLOCKS);
-            batch.push(first);
-            while batch.len() < MAX_BATCH_BLOCKS {
-                match rx.try_recv() {
-                    Ok(j) => batch.push(j),
-                    Err(_) => break,
+            if batch.is_empty() {
+                if let Err(error) = deferred.make_durable(&db) {
+                    let heights = committed_heights.map(|h: CommittedHeights| h.full_block);
+                    Self::report_flush_failure(&db_path, heights, &error);
+                    watch.record_error(heights.unwrap_or(0), error.to_string());
+                    return;
                 }
+                watch.record_durable();
+                continue;
             }
 
             // Capture per-job heights / write counts before consuming the batch.
             let heights: Vec<u32> = batch.iter().map(|j| j.height).collect();
-            let total_writes: u32 = batch
-                .iter()
-                .map(|j| (j.avl_writes.len() + j.avl_deletes.len()) as u32)
-                .sum();
+            let total_writes: u32 = batch.iter().map(|j| j.node_count() as u32).sum();
             let batch_size = batch.len();
-            let synchronously_durable = batch.iter().any(|job| job.durable);
+            // Commit without waiting for the disk first: readers, and with them
+            // the next mining work, then see the block at once. The durable
+            // commit follows directly.
+            let durable = batch.iter().any(|job| job.durable) || deferred.overdue();
+            for job in &mut batch {
+                job.durable = false;
+            }
+            if durable {
+                watch.record_flushing();
+            }
             let committed_before =
                 *committed_heights.get_or_insert_with(|| CommittedHeights::before(&batch[0]));
             let committed_after = CommittedHeights::after(
@@ -778,7 +964,27 @@ impl PersistPipeline {
                     // committed" so heights re-decreasing across
                     // rollback / reorg cannot false-pass an old
                     // watermark.
-                    watch.record_committed_jobs(batch_size as u64, synchronously_durable);
+                    watch.record_committed_jobs(batch_size as u64, false);
+                    let last_height = heights.last().copied().unwrap_or(0);
+                    if durable {
+                        let started = Instant::now();
+                        if let Err(error) = deferred.make_durable(&db) {
+                            Self::report_flush_failure(&db_path, Some(last_height), &error);
+                            let error = error.to_string();
+                            watch.record_error(last_height, error.clone());
+                            let _ = result_tx.try_send(PersistResult::Err {
+                                height: last_height,
+                                error,
+                            });
+                            return;
+                        }
+                        watch.record_durable();
+                        debug!(
+                            height = last_height,
+                            flush_ms = started.elapsed().as_secs_f64() * 1000.0,
+                            "persist flush",
+                        );
+                    }
 
                     // Send one Ok per job — preserves the result API
                     // for any other consumers. `try_send` may drop
@@ -821,9 +1027,8 @@ impl PersistPipeline {
 
     /// Execute one or more `PersistJob`s in a single redb write transaction.
     ///
-    /// Atomicity: all jobs commit together or none. AVL inserts are
-    /// applied in job order so a node touched by two consecutive blocks
-    /// reflects the later block's value. CHAIN_STATE_META, STATE_META,
+    /// Atomicity: all jobs commit together or none. A node touched by two
+    /// blocks is written once, with the later block's value. CHAIN_STATE_META, STATE_META,
     /// and AllocMeta are written ONCE from the LAST job — earlier per-block
     /// snapshots are dominated by the final state. UNDO_LOG receives one
     /// entry per job (kept for rollback granularity). HEADER_CHAIN_INDEX
@@ -905,23 +1110,23 @@ impl PersistPipeline {
             .set_durability(durability)
             .observe_persist_error(failure_context, "background_persist_set_durability")?;
 
-        // 1. AVL_NODES — apply in job order so later blocks overwrite
-        //    earlier writes on the same node id (redb insert is upsert).
+        // 1. AVL_NODES — only what the last block of the batch left of each
+        //    node, in id order: neighbours share a page.
         {
+            let mut nodes = BTreeMap::new();
+            for job in &jobs {
+                nodes.extend(job.avl_writes.iter().map(|(id, node)| (*id, Some(node))));
+                nodes.extend(job.avl_deletes.iter().map(|id| (*id, None)));
+            }
             let mut avl_table = write_txn
                 .open_table(AVL_NODES)
                 .observe_persist_error(failure_context, "background_persist_batch")?;
-            for job in &jobs {
-                for (id, bytes) in &job.avl_writes {
-                    avl_table
-                        .insert(*id, bytes.as_slice())
-                        .observe_persist_error(failure_context, "background_persist_batch")?;
+            for (id, node) in nodes {
+                match node {
+                    Some(bytes) => avl_table.insert(id, bytes.as_slice()).map(drop),
+                    None => avl_table.remove(id).map(drop),
                 }
-                for id in &job.avl_deletes {
-                    avl_table
-                        .remove(*id)
-                        .observe_persist_error(failure_context, "background_persist_batch")?;
-                }
+                .observe_persist_error(failure_context, "background_persist_batch")?;
             }
         }
 
@@ -1139,7 +1344,7 @@ impl PersistPipeline {
             // Read the current sentinel once inside the write_txn;
             // track in-memory across per-job iterations so the
             // final advance covers all increments.
-            let mut current_min: u32 = {
+            let mut stored_min: Option<u32> = {
                 let meta = write_txn
                     .open_table(crate::store::STATE_META)
                     .observe_persist_error(failure_context, "background_persist_batch")?;
@@ -1161,13 +1366,14 @@ impl PersistPipeline {
                         }
                         let mut buf = [0u8; 4];
                         buf.copy_from_slice(&bytes);
-                        u32::from_le_bytes(buf)
+                        Some(u32::from_le_bytes(buf))
                     }
-                    None => 1,
+                    None => None,
                 }
             };
             let mut sentinel_advanced = false;
             for job in &jobs {
+                let current_min = stored_min.unwrap_or(1);
                 let new_min = crate::store::compute_minimal_full_block_height(
                     current_min,
                     job.height,
@@ -1175,25 +1381,22 @@ impl PersistPipeline {
                     voting_length,
                 );
                 if new_min > current_min {
-                    let diff = job
-                        .height
-                        .saturating_sub(job.old_best_full_block_height)
-                        .max(1);
-                    let prune_from = new_min.saturating_sub(diff).max(1);
-                    for h in prune_from..new_min {
+                    let advance = job.height.saturating_sub(job.old_best_full_block_height);
+                    for h in
+                        crate::store::pruned_heights(stored_min, new_min, advance, voting_length)
+                    {
                         crate::store::StateStore::delete_block_sections_at_height_in_txn(
                             &write_txn, h,
                         )
                         .observe_persist_error(failure_context, "background_persist_batch")?;
                     }
-                    current_min = new_min;
+                    stored_min = Some(new_min);
                     sentinel_advanced = true;
                 }
             }
-            if sentinel_advanced {
+            if let Some(new_min) = stored_min.filter(|_| sentinel_advanced) {
                 crate::store::StateStore::advance_minimal_full_block_height_in_txn(
-                    &write_txn,
-                    current_min,
+                    &write_txn, new_min,
                 )
                 .observe_persist_error(failure_context, "background_persist_batch")?;
             }
@@ -1248,6 +1451,19 @@ impl PersistPipeline {
             }
         }
 
+        // 9. AD proofs of the blocks that keep one.
+        for (id, bytes) in jobs.iter().filter_map(|job| job.ad_proofs_section.as_ref()) {
+            crate::header_store::insert_ad_proofs_in_txn(&write_txn, id, bytes).map_err(
+                |error| {
+                    PersistBatchError::unobserved_with_source(
+                        "background_persist_ad_proofs",
+                        error.to_string(),
+                        error,
+                    )
+                },
+            )?;
+        }
+
         let commit_start = std::time::Instant::now();
         let write_ms =
             commit_start.duration_since(batch_start).as_secs_f64() * 1000.0 - writer_wait_ms;
@@ -1296,12 +1512,21 @@ impl Drop for PersistPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use redb::ReadableDatabase;
+    use redb::{ReadableDatabase, ReadableTableMetadata};
     use std::time::Duration;
 
     use crate::test_helpers::SharedBuf;
 
     // ----- helpers -----
+
+    fn test_options() -> WorkerOptions {
+        WorkerOptions {
+            voting_length: 1024,
+            blocks_to_keep: -1,
+            redb_cache_bytes: crate::DEFAULT_STATE_REDB_CACHE_BYTES,
+            deferred: Default::default(),
+        }
+    }
 
     /// Build a minimal `PersistJob` at `height` whose execute_batch path
     /// writes only the redb tables that always populate (no AVL changes,
@@ -1335,6 +1560,7 @@ mod tests {
             prune_below: None,
             parent_header_id: [0u8; 32],
             voted_params_row: None,
+            ad_proofs_section: None,
         }
     }
 
@@ -1385,7 +1611,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("persist.redb");
         let db = Arc::new(Database::create(&path).unwrap());
-        let mut pipeline = PersistPipeline::new(db.clone(), path, 1, 1024, -1, None);
+        let mut pipeline = PersistPipeline::new(db.clone(), path, 1, test_options(), None);
         for height in 1..=2 {
             pipeline.send(minimal_job(height)).unwrap();
             assert!(pipeline.flush().is_none());
@@ -1434,7 +1660,7 @@ mod tests {
         // voting_length is a safe default — the gate only fires on jobs
         // that carry `voted_params_row = Some(_)`, which the unit tests
         // here don't synthesize.
-        let p = PersistPipeline::new(db, path, queue_depth, 1024, -1, None);
+        let p = PersistPipeline::new(db, path, queue_depth, test_options(), None);
         (dir, p)
     }
 
@@ -1632,8 +1858,7 @@ mod tests {
                     job_rx,
                     result_tx,
                     watch,
-                    1024,
-                    -1,
+                    test_options(),
                 );
             });
         });
@@ -1711,6 +1936,8 @@ mod tests {
         durable.durable = true;
         pipeline.send(durable).unwrap();
         assert!(pipeline.flush().is_none());
+        // The disk is waited for after the commit, by the worker alone.
+        pipeline.wait_until_durable(2);
         assert_eq!(
             pipeline.progress(),
             PersistProgress {
@@ -1719,6 +1946,121 @@ mod tests {
                 synchronously_durable_jobs: 2
             }
         );
+    }
+
+    #[test]
+    fn a_batch_ends_when_it_holds_enough_tree_nodes() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        for height in 1..=9 {
+            let mut job = minimal_job(height);
+            job.avl_writes = vec![(1, vec![1]), (2, vec![2])];
+            job.avl_deletes = vec![3];
+            tx.send(job).unwrap();
+        }
+        let deferred = DeferredCommits::default();
+        let batch = |max_nodes| {
+            let jobs = PersistPipeline::next_batch(&rx, &deferred, max_nodes).unwrap();
+            jobs.iter().map(|job| job.height).collect::<Vec<_>>()
+        };
+        assert_eq!(batch(0), [1]);
+        assert_eq!(batch(3), [2]);
+        assert_eq!(batch(4), [3, 4]);
+        assert_eq!(batch(usize::MAX), [5, 6, 7, 8, 9]);
+    }
+
+    #[test]
+    fn the_last_block_of_a_batch_decides_about_a_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nodes.redb");
+        let db = Database::create(&path).unwrap();
+        let job = |height: u32, writes: &[(u64, u8)], deletes: &[u64]| {
+            let mut job = minimal_job(height);
+            job.avl_writes = writes.iter().map(|(id, node)| (*id, vec![*node])).collect();
+            job.avl_deletes = deletes.to_vec();
+            job
+        };
+        let jobs = vec![
+            job(1, &[(5, 1), (3, 1), (4, 1), (9, 1)], &[]),
+            job(2, &[(3, 2), (7, 2)], &[5, 4]),
+            job(3, &[(4, 3)], &[9, 8]),
+        ];
+        PersistPipeline::execute_batch(&db, &path, jobs, 1024, -1).unwrap();
+        let table = db.begin_read().unwrap().open_table(AVL_NODES).unwrap();
+        let rows: Vec<_> = table
+            .iter()
+            .unwrap()
+            .map(|row| row.map(|(id, node)| (id.value(), node.value()[0])).unwrap())
+            .collect();
+        assert_eq!(rows, [(3, 2), (4, 3), (7, 2)]);
+    }
+
+    #[test]
+    fn the_listener_hears_of_a_block_once_readers_see_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("listener.redb");
+        let db = Arc::new(Database::create(&path).unwrap());
+        let pipeline = PersistPipeline::new(db.clone(), path, 4, test_options(), None);
+        let (tx, seen) = crossbeam_channel::unbounded();
+        pipeline.set_commit_listener(Arc::new(move || {
+            let read = db.begin_read().unwrap();
+            let chain = read.open_table(CHAIN_INDEX).unwrap();
+            tx.send(chain.len().unwrap()).unwrap();
+        }));
+        for height in 1..=3 {
+            let mut job = minimal_job(height);
+            job.durable = true;
+            pipeline.send(job).unwrap();
+            let rows = seen.recv_timeout(Duration::from_secs(20)).unwrap();
+            assert_eq!(rows, u64::from(height));
+        }
+    }
+
+    #[test]
+    fn the_gate_opens_when_a_visible_block_is_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gate.redb");
+        let db = Arc::new(Database::create(&path).unwrap());
+        let mut pipeline = PersistPipeline::new(db, path, 4, test_options(), None);
+        let gate = pipeline.flush_gate();
+        gate.wait().unwrap();
+        // A synced block is not followed by a flush, and nobody waits for one.
+        pipeline.send(minimal_job(1)).unwrap();
+        assert!(pipeline.flush().is_none());
+        gate.wait().unwrap();
+        assert_eq!(pipeline.progress().synchronously_durable_jobs, 0);
+        for height in 2..=6 {
+            let mut job = minimal_job(height);
+            job.durable = true;
+            pipeline.send(job).unwrap();
+            assert!(pipeline.flush().is_none());
+            gate.wait().unwrap();
+            let progress = pipeline.progress();
+            assert_eq!(progress.synchronously_durable_jobs, u64::from(height));
+        }
+        pipeline.shutdown().unwrap();
+        gate.wait().unwrap();
+        // A flush that never ends in success is an error, not a wait.
+        pipeline.commit_watch.record_flushing();
+        assert!(gate.wait().is_err());
+        pipeline.commit_watch.record_error(6, "disk full".into());
+        assert!(matches!(gate.wait(), Err(StateError::PersistFailed { .. })));
+    }
+
+    #[test]
+    fn a_deferred_commit_is_overdue_until_a_durable_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::create(dir.path().join("deferred.redb")).unwrap();
+        let deferred = DeferredCommits::default();
+        assert!(!deferred.overdue());
+        let past = Instant::now().checked_sub(MAX_DEFERRED).unwrap();
+        *deferred.since.lock().unwrap() = Some(past);
+        // Another commit does not start the wait again.
+        deferred.mark();
+        assert!(deferred.overdue());
+        deferred.make_durable(&db).unwrap();
+        assert!(!deferred.overdue());
+        deferred.mark();
+        assert!(!deferred.overdue());
     }
 
     #[test]

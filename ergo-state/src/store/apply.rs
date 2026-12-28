@@ -13,13 +13,17 @@
 use std::collections::BTreeMap;
 
 use ergo_primitives::digest::{blake2b256, ADDigest, Digest32, ModifierId};
+use ergo_primitives::writer::VlqWriter;
+use ergo_ser::ad_proofs::{write_ad_proofs, ADProofs};
 use ergo_ser::ergo_box::{serialize_ergo_box, ErgoBox};
+use ergo_ser::modifier_id::{compute_section_id, TYPE_AD_PROOFS};
 use ergo_ser::transaction::{bytes_to_sign, Transaction};
 use ergo_validation::CheckedTransaction;
 use tracing::debug;
 
 use super::{
-    StateError, StateStore, UndoEntry, UtxoChangeMaps, UtxoInsertMap, UtxoMutation, UtxoRemoveMap,
+    AdProofsRow, ProofCheck, StateError, StateStore, UndoEntry, UtxoChangeMaps, UtxoInsertMap,
+    UtxoMutation, UtxoRemoveMap,
 };
 
 /// Scala-parity compute for the Mode 3 prune low-water mark, mirroring
@@ -90,6 +94,29 @@ pub fn compute_minimal_full_block_height(
     }
 }
 
+/// The heights whose block sections leave the store when the floor moves from
+/// `stored_min` to `new_min`: all between the two, as in Scala 6.0.9
+/// `FullBlockProcessor`, up to a voting epoch, by which the floor moves.
+///
+/// A store without a floor was a full archive until now, or is about to remove
+/// its first block. `advance`, the heights this block moved the applied tip by,
+/// bounds the removal there: what an archive already holds stays, and one block
+/// never removes a whole chain.
+pub(crate) fn pruned_heights(
+    stored_min: Option<u32>,
+    new_min: u32,
+    advance: u32,
+    voting_length: u32,
+) -> std::ops::Range<u32> {
+    let most = match stored_min {
+        Some(_) => advance.max(voting_length),
+        None => advance,
+    };
+    new_min
+        .saturating_sub(most.max(1))
+        .max(stored_min.unwrap_or(1))..new_min
+}
+
 impl StateStore {
     /// Apply validated transactions to the UTXO state.
     ///
@@ -131,6 +158,47 @@ impl StateStore {
         )
     }
 
+    /// [`Self::apply_block`] that also checks the AD proof the header declares
+    /// and stores it with the block if this store keeps it
+    /// ([`Self::keeps_ad_proofs`]). The changes are applied and proved in one
+    /// walk over the tree.
+    ///
+    /// Returns [`StateError::AdProofsRootMismatch`] if the proof is another
+    /// one. As after every other failure, the store is then at the parent
+    /// block.
+    #[tracing::instrument(
+        name = "apply_block",
+        level = "debug",
+        skip_all,
+        fields(
+            height = block.header().height(),
+            header_id = %hex::encode(block.header().header_id()),
+            n_txs = block.transactions().len(),
+        ),
+    )]
+    pub fn apply_block_checking_proof(
+        &mut self,
+        block: &ergo_validation::block::CheckedBlock,
+        voted_params_row: Option<ergo_validation::ActiveProtocolParameters>,
+    ) -> Result<(), StateError> {
+        let header = block.header();
+        let header_id = *header.header_id();
+        let declared_root = *header.header().ad_proofs_root.as_bytes();
+        let proof = ProofCheck {
+            lookups: Self::build_data_input_lookups_checked(block.transactions()),
+            declared_root,
+            section_id: compute_section_id(TYPE_AD_PROOFS, &header_id, &declared_root),
+        };
+        self.apply_checked_transactions_inner(
+            header.height(),
+            &header_id,
+            &header.header().state_root,
+            block.transactions(),
+            voted_params_row,
+            Some(&proof),
+        )
+    }
+
     /// Shared apply core for a `CheckedBlock` and the test harness path
     /// that drives individual CheckedTransactions without building a real
     /// block header. Production code should not call this directly.
@@ -142,6 +210,25 @@ impl StateStore {
         expected_state_root: &ADDigest,
         checked: &[CheckedTransaction],
         voted_params_row: Option<ergo_validation::ActiveProtocolParameters>,
+    ) -> Result<(), StateError> {
+        self.apply_checked_transactions_inner(
+            height,
+            header_id,
+            expected_state_root,
+            checked,
+            voted_params_row,
+            None,
+        )
+    }
+
+    fn apply_checked_transactions_inner(
+        &mut self,
+        height: u32,
+        header_id: &[u8; 32],
+        expected_state_root: &ADDigest,
+        checked: &[CheckedTransaction],
+        voted_params_row: Option<ergo_validation::ActiveProtocolParameters>,
+        proof: Option<&ProofCheck>,
     ) -> Result<(), StateError> {
         if !self.genesis_committed {
             return Err(StateError::InvalidPrecondition {
@@ -181,6 +268,7 @@ impl StateStore {
             expected_state_root,
             (to_remove, to_insert, emission),
             voted_params_row,
+            proof,
         )
     }
 
@@ -234,6 +322,7 @@ impl StateStore {
             expected_state_root,
             (to_remove, to_insert, emission),
             None,
+            None,
         )
     }
 
@@ -270,6 +359,7 @@ impl StateStore {
             expected_state_root,
             (to_remove, to_insert, emission),
             voted_params_row,
+            None,
         )
     }
 
@@ -444,6 +534,7 @@ impl StateStore {
             super::emission::EmissionTransition,
         ),
         voted_params_row: Option<ergo_validation::ActiveProtocolParameters>,
+        proof: Option<&ProofCheck>,
     ) -> Result<(), StateError> {
         let (to_remove, to_insert, emission) = changes;
         let promote_header = self.should_promote_applied_header(height, header_id)?;
@@ -459,6 +550,7 @@ impl StateStore {
             to_remove: &to_remove,
             to_insert: &to_insert,
             voted_params_row,
+            proof,
         });
         match result {
             Ok(durability) => {
@@ -536,6 +628,39 @@ impl StateStore {
         }
     }
 
+    /// Compare the proof of the applied changes with the declared one, and
+    /// return its section, id and bytes, if this store keeps it.
+    fn finish_checked_proof(
+        &mut self,
+        check: &ProofCheck,
+        height: u32,
+        header_id: &[u8; 32],
+    ) -> Result<Option<AdProofsRow>, StateError> {
+        let proof_bytes = self.tree.finish_proof()?;
+        let computed = blake2b256(&proof_bytes);
+        if computed.as_bytes() != &check.declared_root {
+            return Err(StateError::AdProofsRootMismatch {
+                computed: hex::encode(computed.as_bytes()),
+                declared: hex::encode(check.declared_root),
+            });
+        }
+        if !self.keeps_ad_proofs(height, proof_bytes.len()) {
+            return Ok(None);
+        }
+        let mut writer = VlqWriter::new();
+        write_ad_proofs(
+            &mut writer,
+            &ADProofs {
+                header_id: ModifierId::from_bytes(*header_id),
+                proof_bytes,
+            },
+        );
+        let section = writer.result();
+        Ok(self
+            .keeps_ad_proofs(height, section.len())
+            .then_some((check.section_id, section)))
+    }
+
     /// Inner mutation path for apply_block. All fallible operations after the
     /// first tree mutation are here so the caller can catch any error and rebuild.
     fn apply_mutations(
@@ -551,6 +676,7 @@ impl StateStore {
             to_remove,
             to_insert,
             voted_params_row,
+            proof,
         } = mutation;
 
         let root_id_before = self.tree.root_id();
@@ -566,6 +692,15 @@ impl StateStore {
         let session = self.tree.begin_read_session();
 
         let t0 = std::time::Instant::now();
+        self.tree.load_paths(to_insert.keys().copied().collect());
+        if let Some(check) = proof {
+            self.tree.begin_proof();
+            // Lookups come before the changes, as in Scala's
+            // `StateChanges.operations = toLookup ++ toRemove ++ toAppend`.
+            for box_id in &check.lookups {
+                self.tree.lookup_for_proof(box_id)?;
+            }
+        }
         for box_id in to_remove.keys() {
             let old_bytes = self.tree.remove(box_id).ok_or_else(|| {
                 tracing::warn!(
@@ -598,6 +733,10 @@ impl StateStore {
         let t0 = std::time::Instant::now();
         let new_digest = self.tree.root_digest();
         let t_digest = t0.elapsed();
+        let ad_proofs_section = match proof {
+            Some(check) => self.finish_checked_proof(check, height, header_id)?,
+            None => None,
+        };
         drop(session);
 
         if &new_digest != expected_state_root {
@@ -632,6 +771,7 @@ impl StateStore {
             &new_digest,
             (&undo, &emission),
             voted_params_row,
+            ad_proofs_section,
         );
         let t_persist = t0.elapsed();
 

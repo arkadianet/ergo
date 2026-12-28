@@ -22,6 +22,7 @@ pub mod changelog;
 pub mod digest;
 pub mod hydrate;
 pub mod node;
+mod proof;
 // Storage codecs are crate-internal — the only public path is via
 // `crate::store::{node_to_bytes, node_from_bytes}` re-exports so we
 // don't double-publish the AVL+ wire format. Keeping this non-public

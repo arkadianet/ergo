@@ -1,12 +1,20 @@
-//! Diagnostic history of definitive validation failures. It is never consulted
-//! when validating a block, choosing a branch, or deciding whether to clear it.
+//! Records of definitive validation failures. They are never consulted when
+//! validating a block or choosing a branch. At startup a mark without a record
+//! of the current rules epoch is lifted once, so the block is judged again by
+//! the rules of this version.
 use crate::store::StateError;
 use redb::{ReadTransaction, TableDefinition, WriteTransaction};
 use serde::{Deserialize, Serialize};
 
 /// Bump when a change in validation rules or a validation bug fix can change
 /// the verdict for a previously rejected block. Independent of release numbers.
-pub const VALIDATION_RULES_EPOCH: u32 = 1;
+/// A node that starts with another epoch than the one a rejection was stored
+/// under validates that block again.
+///
+/// 1: the rules of 0.17.0.
+/// 2: not used by a release.
+/// 3: with the rules that are new in the Scala node 6.0.9.
+pub const VALIDATION_RULES_EPOCH: u32 = 3;
 
 const VALIDATION_REJECTIONS: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("validation_rejections");
@@ -55,6 +63,23 @@ pub(crate) fn record(
         serde_json::to_vec(&rejection).map_err(|e| StateError::Serialization(e.to_string()))?;
     tx.open_table(VALIDATION_REJECTIONS)?
         .insert(id.as_slice(), bytes.as_slice())?;
+    Ok(())
+}
+
+/// Whether the block has a rejection of its own under the current rules epoch.
+/// A record that cannot be read counts as one of another version.
+pub(crate) fn is_current(tx: &ReadTransaction, id: &[u8; 32]) -> Result<bool, StateError> {
+    match validation_rejection(tx, id) {
+        Ok(record) => Ok(record.is_some_and(|r| r.rules_epoch == VALIDATION_RULES_EPOCH)),
+        Err(StateError::DbCorruption { .. }) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Drop the record of a mark that is no longer a validation mark.
+pub(crate) fn forget(tx: &WriteTransaction, id: &[u8; 32]) -> Result<(), StateError> {
+    tx.open_table(VALIDATION_REJECTIONS)?
+        .remove(id.as_slice())?;
     Ok(())
 }
 

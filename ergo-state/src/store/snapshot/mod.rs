@@ -29,7 +29,7 @@ use ergo_avltree::batch_node::AVLTree as OracleTree;
 use ergo_primitives::digest::{blake2b256, ADDigest, Digest32};
 use ergo_primitives::reader::VlqReader;
 use ergo_ser::block_transactions::read_stored_block_transactions;
-use ergo_ser::ergo_box::{read_ergo_box, ErgoBox};
+use ergo_ser::ergo_box::ErgoBox;
 use ergo_ser::header::Header;
 use ergo_ser::modifier_id::{compute_section_id, TYPE_BLOCK_TRANSACTIONS};
 use ergo_ser::transaction::Transaction;
@@ -1000,8 +1000,9 @@ impl UtxoView for CommittedSnapshot {
                 return None;
             }
         };
-        let mut r = VlqReader::new(&bytes);
-        read_ergo_box(&mut r).ok()
+        // The same reading as `StateStore::get_box`, so a candidate resolves
+        // the inputs the validator will.
+        ergo_validation::read_state_box(&bytes)
     }
 }
 

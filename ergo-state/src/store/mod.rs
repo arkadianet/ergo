@@ -264,7 +264,9 @@ pub(crate) const HEADER_CHAIN_INDEX: TableDefinition<u64, &[u8]> =
 /// **Ordering invariant**: first 32 bytes are the best-header-chain id at
 /// that height; subsequent ids are orphans (validated but not on the best
 /// chain at this height). Scala's documented contract: "First id is always
-/// from the best headers chain." (`HeadersProcessor.scala:272`).
+/// from the best headers chain." (`HeadersProcessor.scala:272`). Rows written
+/// by versions up to 0.17 can have another order: read them through
+/// `header_ids_best_first` where the order matters.
 ///
 /// Distinct from [`HEADER_CHAIN_INDEX`], which holds best-only and is
 /// optimised for the `bestHeaderIdAtHeight` fast-path read. This index
@@ -481,14 +483,20 @@ pub(crate) fn verify_or_init_state_type_inner(
     }
 }
 
+pub mod ad_proofs;
 mod apply;
+mod block_copies;
+mod pruned_sections;
+mod section_removal;
+pub use section_removal::SectionRemovalLimits;
 
 pub mod emission;
 #[cfg(test)]
 mod sized_tree_tests;
 pub use apply::compute_minimal_full_block_height;
+pub(crate) use apply::pruned_heights;
 mod backfill;
-mod dry_run;
+pub(crate) mod dry_run;
 #[cfg(test)]
 mod dry_run_bench;
 mod lazy_prover;
@@ -517,8 +525,9 @@ pub use ergo_wallet_service::wallet::{
 };
 pub use error::{PopowByIdLookup, PopowMissingAt, StateError, VotedParamsWriteError};
 pub(crate) use height_index::{
-    append_orphan_to_height_index, parse_height_index_bytes, promote_to_height_index_slot_0,
-    read_height_index_ids, rewrite_best_chain_into_index, rewrite_height_index_for_new_best,
+    append_orphan_to_height_index, header_ids_best_first, parse_height_index_bytes,
+    promote_to_height_index_slot_0, put_first_in_height_index, read_height_index_ids,
+    rewrite_best_chain_into_index,
 };
 use meta::StateMeta;
 pub use snapshot::{BaseDisposition, CommittedSnapshot, DryRunBase};
@@ -534,6 +543,9 @@ type UtxoRemoveMap = BTreeMap<[u8; 32], ()>;
 type UtxoInsertMap = BTreeMap<[u8; 32], Vec<u8>>;
 type UtxoChangeMaps = (UtxoRemoveMap, UtxoInsertMap);
 
+/// Id and bytes of a block's AD proof section.
+pub(crate) type AdProofsRow = ([u8; 32], Vec<u8>);
+
 struct UtxoMutation<'a> {
     emission: emission::EmissionTransition,
     height: u32,
@@ -543,6 +555,15 @@ struct UtxoMutation<'a> {
     to_remove: &'a UtxoRemoveMap,
     to_insert: &'a UtxoInsertMap,
     voted_params_row: Option<ergo_validation::ActiveProtocolParameters>,
+    proof: Option<&'a ProofCheck>,
+}
+
+/// The AD proof a block declares, checked while its changes are applied.
+pub(crate) struct ProofCheck {
+    /// Data-input box ids in transaction order, duplicates included.
+    lookups: Vec<[u8; 32]>,
+    declared_root: [u8; 32],
+    section_id: [u8; 32],
 }
 
 // ---- Persistent state store ----
@@ -637,6 +658,8 @@ pub struct StateStore {
     ibd_mode: bool,
     ibd_blocks_since_flush: u32,
     ibd_flush_interval: u32,
+    /// Header commits that wait for a durable one.
+    deferred_commits: Arc<crate::persist::DeferredCommits>,
     /// Background persist pipeline. When Some, persist_apply sends jobs
     /// to a background thread instead of writing synchronously.
     persist_pipeline: Option<crate::persist::PersistPipeline>,
@@ -691,6 +714,12 @@ pub struct StateStore {
     /// UTXO proof validation defaults to local generation with on-demand
     /// node reads, independent of historical proof availability on peers.
     ad_proofs_apply_policy: AdProofsApplyPolicy,
+    /// How many blocks behind the best header keep their AD proof; `None`
+    /// keeps none. See [`ad_proofs`].
+    ad_proofs_suffix_length: Option<u32>,
+    ad_proof_removal: ad_proofs::AdProofRemoval,
+    copy_removal: block_copies::CopyRemoval,
+    pruned_removal: pruned_sections::PrunedRemoval,
 }
 
 /// How UTXO-mode block application validates the declared proof commitment.
@@ -877,15 +906,38 @@ impl StateStore {
             Arc::clone(&self.db),
             self.db_path.clone(),
             queue_depth,
-            self.voting_settings.voting_length,
-            self.blocks_to_keep,
+            crate::persist::WorkerOptions {
+                voting_length: self.voting_settings.voting_length,
+                blocks_to_keep: self.blocks_to_keep,
+                redb_cache_bytes: self.redb_cache_bytes,
+                deferred: Arc::clone(&self.deferred_commits),
+            },
             // Hand the worker the arena's durable watermark. Without it the
             // arena could evict a clean node whose bytes are still sitting
             // in an uncommitted job, and the next cold read would fall
             // through to redb and serve pre-commit bytes.
             self.tree.arena_durable_seq_handle(),
         ));
+        // From here on the worker limits how long a header commit can wait.
+        self.headers.deferred = Some(Arc::clone(&self.deferred_commits));
         Ok(())
+    }
+
+    /// Call `listener` after each commit of the background writer, when readers
+    /// can see the block. It runs on the writer's thread and must not block.
+    /// Without a background writer, blocks are committed when they are applied
+    /// and it is never called.
+    pub fn set_commit_listener(&self, listener: crate::persist::CommitListener) {
+        if let Some(pipeline) = &self.persist_pipeline {
+            pipeline.set_commit_listener(listener);
+        }
+    }
+
+    /// For stores in other files that follow this one, see
+    /// [`FlushGate`](crate::persist::FlushGate). `None` without a background
+    /// writer: blocks are then on disk before anyone can read them.
+    pub fn flush_gate(&self) -> Option<crate::persist::FlushGate> {
+        Some(self.persist_pipeline.as_ref()?.flush_gate())
     }
 
     /// Install a pending result to exercise callers' preservation of apply errors.
@@ -910,6 +962,18 @@ impl StateStore {
             }
         }
         Ok(())
+    }
+
+    /// The first failure of the background writer. Later blocks cannot be
+    /// persisted after it.
+    pub(crate) fn persist_failure(&self) -> Option<String> {
+        match self.persist_pipeline.as_ref()?.check_health() {
+            Err(StateError::PersistFailed { height, error }) => {
+                Some(format!("writing block {height} failed: {error}"))
+            }
+            Err(error) => Some(error.to_string()),
+            Ok(()) => None,
+        }
     }
 
     /// Wait for all queued persist jobs to complete.
@@ -1039,10 +1103,7 @@ impl StateStore {
     /// Force a durable (Immediate) empty write to flush all prior
     /// Durability::None commits to disk.
     fn force_durable_flush(&self) -> Result<(), StateError> {
-        let write_txn = crate::begin_write_qr(&self.db)?;
-        // Durability::Immediate is the default — just commit an empty txn.
-        // This forces redb to fsync, persisting all prior non-durable writes.
-        write_txn.commit()?;
+        self.deferred_commits.make_durable(&self.db)?;
         if let Some(pipeline) = &self.persist_pipeline {
             pipeline.record_durable_barrier();
         }
@@ -1101,6 +1162,16 @@ impl StateStore {
             let mut meta_table = write_txn.open_table(STATE_META)?;
             meta_table.insert("root", meta.serialize().as_slice())?;
             meta_table.insert(NODE_FORMAT_VERSION_KEY, NODE_FORMAT_V2)?;
+            // Header and section writes keep these two indexes complete from
+            // the first row on. Without a header there is nothing they lack,
+            // so the next start has nothing to migrate.
+            if redb::ReadableTableMetadata::is_empty(&write_txn.open_table(HEADERS)?)? {
+                meta_table.insert("hci_version", [1u8].as_slice())?;
+                meta_table.insert(
+                    MODIFIER_INDEX_BACKFILL_DONE_V1,
+                    MODIFIER_INDEX_BACKFILL_DONE_VAL,
+                )?;
+            }
 
             // Initialize chain state meta at genesis (height 0).
             let mut cs_table = write_txn.open_table(CHAIN_STATE_META)?;
@@ -1450,14 +1521,25 @@ impl StateStore {
         self.tree.lookup(box_id)
     }
 
-    /// Lookup a box by box_id and deserialize to ErgoBox.
+    /// Prepare to read `box_ids`, and to remove or insert them next: when
+    /// state reads wait for the disk, the nodes on the way to all of them are
+    /// loaded together. Keep the returned session while reading the boxes; it
+    /// spares each read a transaction of its own.
+    pub fn begin_box_reads(&self, box_ids: Vec<[u8; 32]>) -> crate::avl::arena::ReadSession {
+        let session = self.tree.begin_read_session();
+        self.tree.load_paths(box_ids);
+        session
+    }
+
+    /// Lookup a box by box_id and deserialize to ErgoBox. A box that cannot be
+    /// read is absent, as for the reference node's `boxById`;
+    /// [`Self::get_box_bytes`] still returns its bytes.
     pub fn get_box(
         &self,
         box_id: &ergo_primitives::digest::Digest32,
     ) -> Option<ergo_ser::ergo_box::ErgoBox> {
         let bytes = self.tree.lookup(box_id.as_bytes())?;
-        let mut r = ergo_primitives::reader::VlqReader::new(&bytes);
-        ergo_ser::ergo_box::read_ergo_box(&mut r).ok()
+        ergo_validation::read_state_box(&bytes)
     }
 
     // ---- Chain-level storage ----
@@ -2395,13 +2477,17 @@ impl StateStore {
     /// the height lookup that was stamped at header-store time
     /// (Phase 1a wiring). While the sentinel is above one, a
     /// section with no `SECTION_HEIGHT_INDEX` row (its header is
-    /// not stored) is refused too.
+    /// not stored) is refused too. An AD proof this store does not
+    /// keep ([`Self::keeps_ad_proofs`]) is left out without an error.
     pub fn store_block_section_typed(
         &self,
         modifier_id: &[u8; 32],
         section_bytes: &[u8],
         section_type: u8,
     ) -> Result<(), StateError> {
+        if !self.keeps_section(modifier_id, section_bytes.len(), section_type)? {
+            return Ok(());
+        }
         self.headers
             .store_block_section_typed(modifier_id, section_bytes, section_type)
     }
@@ -2410,7 +2496,8 @@ impl StateStore {
     /// one transaction that commits with the default
     /// `Durability::Immediate`: on `Ok` every section is on disk, on
     /// `Err` none was written. Each passes the prune guard of
-    /// [`Self::store_block_section_typed`].
+    /// [`Self::store_block_section_typed`], and an AD proof this store
+    /// does not keep is left out as there.
     ///
     /// For the sections of a block this node mined or was handed
     /// whole (`POST /blocks`): no peer holds them yet, so the
@@ -2422,7 +2509,13 @@ impl StateStore {
         &self,
         sections: &[(&[u8; 32], &[u8], u8)],
     ) -> Result<(), StateError> {
-        self.headers.store_block_sections_durable(sections)
+        let mut kept = Vec::with_capacity(sections.len());
+        for &(id, bytes, section_type) in sections {
+            if self.keeps_section(id, bytes.len(), section_type)? {
+                kept.push((id, bytes, section_type));
+            }
+        }
+        self.headers.store_block_sections_durable(&kept)
     }
 
     /// Read the persistent UTXO-bootstrap provenance marker. Returns
@@ -2794,6 +2887,12 @@ impl StateStore {
         self.chain_state.session_invalids.insert(header_id);
     }
 
+    /// Lift a session mark, so the block can be judged again. Durable marks
+    /// are not touched.
+    pub fn clear_session_invalid(&mut self, header_id: &[u8; 32]) {
+        self.chain_state.session_invalids.remove(header_id);
+    }
+
     /// Check if a header is invalid: persistent (PoW `== 2` or full-block
     /// validation `== 3`) or session-scoped. Mirrors Scala
     /// `ErgoHistoryReader.isSemanticallyValid` returning `Invalid` for any
@@ -2825,8 +2924,8 @@ impl StateStore {
     }
 
     /// Persistently invalidate a header that failed **full-block validation**
-    /// and every stored descendant header, then re-anchor the best-header
-    /// pointer down to the highest surviving header. Returns the full set of
+    /// and every stored descendant header, then move the best-header pointer
+    /// to the remaining header with the most total work. Returns the full set of
     /// invalidated ids (inclusive of `header_id`) so the caller can evict them
     /// from any in-flight download queue.
     ///
@@ -2841,8 +2940,8 @@ impl StateStore {
     /// state back, because on this failure path committed state already sits
     /// at the failing block's parent (the block never applied). `best_full_*`
     /// therefore already points at the branch point and is left untouched;
-    /// only `best_header_*` re-anchors, which restores the mining gate's
-    /// `headers == full` equality at the surviving tip.
+    /// only `best_header_*` moves. The sync executor then switches to a
+    /// heavier complete chain if one is stored.
     ///
     /// Reserved for definitive validation verdicts. Callers must NOT route
     /// transient/IO failures here (see `mark_session_invalid`).
@@ -2866,11 +2965,35 @@ impl StateStore {
             header_id,
             reason,
             &self.chain_state.to_persisted(),
+            &crate::header_store::BranchLimits {
+                reorg_floor: self.reorg_floor()?,
+                session_invalids: &self.chain_state.session_invalids,
+            },
         )?;
         self.chain_state.best_header_id = cs_after.best_header_id;
         self.chain_state.best_header_height = cs_after.best_header_height;
         self.chain_state.best_header_score = cs_after.best_header_score;
         Ok(invalidated)
+    }
+
+    /// How many headers are stored or buffered at `height`, on any branch.
+    pub fn headers_at_height(&self, height: u32) -> Result<usize, StateError> {
+        self.headers.headers_at_height(height)
+    }
+
+    /// The unmarked stored header with the most total work on a branch this
+    /// store can switch to.
+    pub(crate) fn best_valid_header(
+        &self,
+    ) -> Result<Option<crate::header_store::BestHeader>, StateError> {
+        self.headers.best_valid_header(
+            &self.chain_state.to_persisted(),
+            &crate::header_store::BranchLimits {
+                reorg_floor: self.reorg_floor()?,
+                session_invalids: &self.chain_state.session_invalids,
+            },
+            &Default::default(),
+        )
     }
 
     /// Clear durable full-block-validation invalidity (`pow_validity == 3` ->
@@ -2905,6 +3028,28 @@ impl StateStore {
             }
         }
         Ok(outcome.report)
+    }
+
+    /// Lift the validation marks an earlier version stored, so their blocks are
+    /// judged by the rules of this one. Returns the `(id, height)` of each
+    /// lifted block. See
+    /// `crate::header_store::HeaderSectionTables::lift_outdated_rejections`.
+    pub fn lift_outdated_rejections(&mut self) -> Result<Vec<([u8; 32], u32)>, StateError> {
+        self.flush_persist_pipeline()?;
+        let (lifted, moved) = self.headers.lift_outdated_rejections(
+            &self.chain_state.to_persisted(),
+            &crate::header_store::BranchLimits {
+                reorg_floor: self.reorg_floor()?,
+                session_invalids: &self.chain_state.session_invalids,
+            },
+            self.rollback_window,
+        )?;
+        if let Some(cs_after) = moved {
+            self.chain_state.best_header_id = cs_after.best_header_id;
+            self.chain_state.best_header_height = cs_after.best_header_height;
+            self.chain_state.best_header_score = cs_after.best_header_score;
+        }
+        Ok(lifted)
     }
 
     /// Begin buffering header writes. Subsequent store_validated_header calls
@@ -3834,6 +3979,7 @@ impl StateStore {
         new_digest: &ADDigest,
         undo_and_emission: (&UndoEntry, &emission::EmissionTransition),
         voted_params_row: Option<ergo_validation::ActiveProtocolParameters>,
+        ad_proofs_section: Option<AdProofsRow>,
     ) -> Result<crate::avl::arena::CommitDurability, StateError> {
         let (undo, emission) = undo_and_emission;
         // Defensive: voted_params_row should be `Some` iff this is an
@@ -3860,7 +4006,7 @@ impl StateStore {
         let avl_label_skipped = label_ids.len() as u32;
 
         // Build the AVL write/delete sets from the ChangeLog.
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = crate::avl::node::NodeSet::default();
         let mut avl_writes = Vec::new();
         let mut avl_deletes = Vec::new();
         for change in undo.change_log.changes() {
@@ -3956,6 +4102,7 @@ impl StateStore {
                 prune_below,
                 parent_header_id,
                 voted_params_row,
+                ad_proofs_section,
             };
 
             if height.is_multiple_of(1000) || height <= 5 {
@@ -4110,7 +4257,7 @@ impl StateStore {
             // Read the current sentinel inside the write_txn so a
             // concurrent writer cannot interleave between the read
             // and the advance.
-            let current_min: u32 = {
+            let stored_min: Option<u32> = {
                 let meta = write_txn.open_table(STATE_META)?;
                 let bytes_opt = meta
                     .get(MINIMAL_FULL_BLOCK_HEIGHT_KEY)?
@@ -4130,11 +4277,12 @@ impl StateStore {
                         }
                         let mut buf = [0u8; 4];
                         buf.copy_from_slice(&bytes);
-                        u32::from_le_bytes(buf)
+                        Some(u32::from_le_bytes(buf))
                     }
-                    None => 1,
+                    None => None,
                 }
             };
+            let current_min = stored_min.unwrap_or(1);
             let voting_length = self.voting_settings.voting_length;
             let new_min = crate::store::apply::compute_minimal_full_block_height(
                 current_min,
@@ -4143,23 +4291,9 @@ impl StateStore {
                 voting_length,
             );
             if new_min > current_min {
-                // Scala-parity prune range:
-                //   `[max(1, new_min - diff), new_min)`
-                // where `diff = height - prev_best_full_block_height`.
-                // For a steady-state per-block apply, `diff = 1` so
-                // the range is a single height. For the
-                // archive→pruned transition (e.g. archive with tip
-                // 1000 reopened with `blocks_to_keep = 5`, first
-                // applying h=1001): `diff = 1` so the range is
-                // [996, 997) — only the new pruning frontier is
-                // evicted, the [1, 995] archive prefix stays. Without
-                // this `diff`-based clamp, the range would walk from
-                // `current_min` (1, the absent-row default) up to
-                // `new_min` and retroactively wipe the archive.
-                let diff = height.saturating_sub(old_best_full_block_height).max(1);
-                let prune_from = new_min.saturating_sub(diff).max(1);
-                prune_range_len = new_min - prune_from;
-                for h in prune_from..new_min {
+                let advance = height.saturating_sub(old_best_full_block_height);
+                for h in pruned_heights(stored_min, new_min, advance, voting_length) {
+                    prune_range_len += 1;
                     sections_evicted +=
                         Self::delete_block_sections_at_height_in_txn(&write_txn, h)?;
                 }
@@ -4179,6 +4313,10 @@ impl StateStore {
                     source: Box::new(e),
                 }
             })?;
+        }
+
+        if let Some((id, bytes)) = &ad_proofs_section {
+            crate::header_store::insert_ad_proofs_in_txn(&write_txn, id, bytes)?;
         }
 
         let t0 = std::time::Instant::now();
@@ -4365,6 +4503,48 @@ mod tests {
     }
 
     #[test]
+    fn a_new_database_has_nothing_to_migrate_on_its_second_start() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.redb");
+        let mut store = StateStore::open(&path).unwrap();
+        store.initialize_genesis(&[]).unwrap();
+        let mut parent_id = [0; 32];
+        for height in 1..=20u32 {
+            let id = [height as u8; 32];
+            let meta = HeaderMeta {
+                parent_id,
+                height,
+                cumulative_score: vec![height as u8],
+                pow_validity: 1,
+                timestamp: u64::from(height),
+            };
+            if height == 5 {
+                store.begin_header_batch();
+            }
+            let best = Some((height, vec![height as u8]));
+            store
+                .store_validated_header(&id, b"header", &meta, best)
+                .unwrap();
+            if height == 15 {
+                store.flush_header_batch().unwrap();
+            }
+            parent_id = id;
+        }
+        drop(store);
+        let store = StateStore::open(&path).unwrap();
+        assert_eq!(store.header_chain_index_version().unwrap(), Some(1));
+        let mut events = Vec::new();
+        store
+            .back_fill_modifier_type_index_with_progress(|event| events.push(format!("{event:?}")))
+            .unwrap();
+        assert_eq!(events, ["Start", "Skipped"]);
+        for height in 1..=20u32 {
+            let id = store.get_header_id_at_height(height).unwrap();
+            assert_eq!(id, Some([height as u8; 32]));
+        }
+    }
+
+    #[test]
     fn apply_rejects_an_insert_of_an_existing_box_and_keeps_state() {
         let (mut store, _directory) = fresh_store();
         let existing = [0x42; 32];
@@ -4389,6 +4569,7 @@ mod tests {
             &root,
             (BTreeMap::new(), to_insert, emission),
             None,
+            None,
         );
         assert!(
             matches!(result, Err(StateError::BoxAlreadyExists(_))),
@@ -4409,6 +4590,10 @@ mod tests {
                 .apply_block_unchecked(height, &[height as u8; 32], &root, &[])
                 .unwrap();
             store.flush_persist_pipeline().unwrap();
+            if height == 3 {
+                let pipeline = store.persist_pipeline.as_ref().unwrap();
+                pipeline.wait_until_durable(3);
+            }
             let progress = store.persistence_progress().unwrap();
             assert_eq!(progress.enqueued_jobs, height as u64);
             assert_eq!(progress.committed_jobs, height as u64);

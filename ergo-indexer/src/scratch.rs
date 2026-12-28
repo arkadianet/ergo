@@ -42,6 +42,9 @@ pub struct BlockApplyScratch {
     #[cfg(test)]
     pub(crate) template_derivations: u64,
     pub(crate) capture_changes: bool,
+    /// For tests: file boxes as an earlier version did.
+    #[cfg(test)]
+    pub(crate) file_under_received_scripts: bool,
     pub(crate) box_changes: Vec<crate::events::BoxChange>,
     pub(crate) touched_addresses: HashMap<Digest32, IndexedAddress>,
     pub(crate) touched_templates: HashMap<Digest32, IndexedTemplate>,
@@ -68,6 +71,8 @@ impl BlockApplyScratch {
             #[cfg(test)]
             template_derivations: 0,
             capture_changes: false,
+            #[cfg(test)]
+            file_under_received_scripts: false,
             box_changes: Vec::new(),
             touched_addresses: HashMap::new(),
             touched_templates: HashMap::new(),

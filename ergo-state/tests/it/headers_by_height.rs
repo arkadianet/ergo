@@ -443,3 +443,23 @@ fn batched_orphans_preserve_arrival_order_after_flush() {
         "best first, orphans in arrival order (NOT id-sort or hash order)",
     );
 }
+
+/// The usual switch: the other branch wins by one more block, at a height that
+/// has no row yet.
+#[test]
+fn longer_branch_is_first_at_every_height_of_the_switch() {
+    let (mut store, _g) = fresh_store();
+    let (a, b, d, e) = (id(0xAA), id(0xBB), id(0xDD), id(0xEE));
+    for (header, m, best) in [
+        (a, meta([0; 32], 1), Some((1, vec![1u8; 16]))),
+        (b, meta(a, 2), Some((2, vec![2u8; 16]))),
+        (d, meta(a, 2), None),
+        (e, meta(d, 3), Some((3, vec![3u8; 16]))),
+    ] {
+        store
+            .store_validated_header(&header, &[header[0]; 80], &m, best)
+            .unwrap();
+    }
+    assert_eq!(store.header_ids_at_height_all(3).unwrap(), vec![e]);
+    assert_eq!(store.header_ids_at_height_all(2).unwrap(), vec![d, b]);
+}

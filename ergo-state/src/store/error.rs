@@ -83,6 +83,11 @@ pub enum StateError {
     DurabilityError(#[source] redb::SetDurabilityError),
     #[error("state digest mismatch: computed {computed}, expected {expected}")]
     DigestMismatch { computed: String, expected: String },
+    /// The proof of the block's changes, built while they were applied, does
+    /// not hash to the header's `adProofsRoot`. The caller decides about the
+    /// block with [`crate::store::StateStore::regenerate_ad_proofs`].
+    #[error("ad_proofs root mismatch: computed {computed}, declared {declared}")]
+    AdProofsRootMismatch { computed: String, declared: String },
     /// Shipped-ADProofs transition replay failed during UTXO-mode block
     /// application (issue #264 fast path). The proof bytes hashed correctly
     /// to the header's declared `adProofsRoot`, but driving the block's net
@@ -587,6 +592,51 @@ impl From<crate::wallet::WalletStoreError> for StateError {
         match e {
             crate::wallet::WalletStoreError::Database(error) => StateError::from(*error),
             crate::wallet::WalletStoreError::Decode(message) => StateError::Serialization(message),
+        }
+    }
+}
+
+impl StateError {
+    /// Whether this says that the database file is damaged, so that only a
+    /// backup or a new sync helps. Locks, permissions and a full disk do not.
+    pub fn is_damage(&self) -> bool {
+        use std::io::ErrorKind;
+        fn io(error: &std::io::Error) -> bool {
+            matches!(
+                error.kind(),
+                ErrorKind::InvalidData | ErrorKind::UnexpectedEof
+            )
+        }
+        fn storage(error: &redb::StorageError) -> bool {
+            match error {
+                redb::StorageError::Corrupted(_) => true,
+                redb::StorageError::Io(error) => io(error),
+                _ => false,
+            }
+        }
+        match self {
+            Self::DbCorruption { .. } | Self::VotedParamsRowCorrupt { .. } => true,
+            Self::Db(error) => match &**error {
+                redb::Error::Corrupted(_) => true,
+                redb::Error::Io(error) => io(error),
+                _ => false,
+            },
+            Self::StorageError(error) => storage(error),
+            Self::DatabaseError(error) => {
+                matches!(&**error, redb::DatabaseError::Storage(error) if storage(error))
+            }
+            Self::TransactionError(error) => {
+                matches!(&**error, redb::TransactionError::Storage(error) if storage(error))
+            }
+            Self::TableError(error) => match &**error {
+                redb::TableError::Storage(error) => storage(error),
+                redb::TableError::TypeDefinitionChanged { .. } => true,
+                _ => false,
+            },
+            Self::CommitError(error) => {
+                matches!(&**error, redb::CommitError::Storage(error) if storage(error))
+            }
+            _ => false,
         }
     }
 }

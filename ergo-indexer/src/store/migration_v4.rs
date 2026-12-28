@@ -32,6 +32,7 @@ use ergo_primitives::reader::VlqReader;
 use ergo_primitives::writer::VlqWriter;
 use redb::{ReadOnlyTable, ReadableDatabase, ReadableTable, ReadableTableMetadata};
 
+use super::boxes::received_scripts;
 use super::meta;
 use super::tables::{
     ADDRESS_SEGMENTS, INDEXED_ADDRESS, INDEXED_BOX, INDEXED_TEMPLATE, INDEXED_TOKEN, INDEXED_TX,
@@ -172,6 +173,7 @@ struct Primary {
     txs: Rows,
     numeric_box: Rows,
     boxes: Rows,
+    scripts: Option<Rows>,
     old_rows: Rows,
 }
 
@@ -245,7 +247,7 @@ fn repair_address(
                 let number = u64::try_from(output).map_err(|_| fail(format!("box {output}")))?;
                 let box_id = read_box_id(&p.numeric_box, number)?
                     .ok_or_else(|| fail(format!("box {number} has no id")))?;
-                let indexed = read_box(&p.boxes, &box_id, number)?;
+                let indexed = read_box(&p.boxes, &box_id, &p.txs, p.scripts.as_ref(), number)?;
                 if indexed.global_index != output {
                     return Err(fail(format!(
                         "box number {output} resolves to a box numbered {}",
@@ -394,6 +396,7 @@ fn migrate_controlled(
         txs: read.open_table(INDEXED_TX)?,
         numeric_box: read.open_table(NUMERIC_BOX)?,
         boxes: read.open_table(INDEXED_BOX)?,
+        scripts: received_scripts(&read)?,
         old_rows: read.open_table(ADDRESS_SEGMENTS)?,
     };
     tracing::info!(

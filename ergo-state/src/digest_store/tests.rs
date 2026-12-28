@@ -2181,3 +2181,43 @@ fn clear_invalid_checks_digest_rollback_history_and_reopens() {
     assert_eq!(reopened.chain_state().best_header_id, fork);
     assert_eq!(reopened.chain_state().best_full_block_id, ids[3]);
 }
+
+#[test]
+fn marks_of_an_earlier_version_are_lifted_once_by_the_digest_backend() {
+    use crate::test_helpers::{age_rejection_records, recovery_header_with_root};
+    use ergo_primitives::digest::ADDigest;
+    let dir = tempdir().unwrap();
+    let mut store = open_at(dir.path());
+    let mut parent = [0; 32];
+    let mut ids = Vec::new();
+    for h in 1..=4u32 {
+        let root = synth_digest(h);
+        parent = recovery_header_with_root(
+            &mut store,
+            ADDigest::from_bytes(root),
+            parent,
+            h,
+            h as u16,
+            true,
+            true,
+        );
+        ids.push(parent);
+        if h <= 2 {
+            let mut cs = store.chain_state().clone();
+            cs.best_full_block_height = h;
+            cs.best_full_block_id = parent;
+            store.apply_block_digest(root, cs, None).unwrap();
+        }
+    }
+    store.invalidate_validation_branch(ids[2]).unwrap();
+    assert_eq!(store.chain_state().best_header_id, ids[1]);
+    age_rejection_records(&store.db_arc(), true);
+    assert_eq!(
+        store.lift_outdated_rejections().unwrap(),
+        [(ids[2], 3), (ids[3], 4)]
+    );
+    assert_eq!(store.chain_state().best_header_id, ids[3]);
+    assert_eq!(store.chain_state().best_full_block_id, ids[1]);
+    store.invalidate_validation_branch(ids[2]).unwrap();
+    assert!(store.lift_outdated_rejections().unwrap().is_empty());
+}

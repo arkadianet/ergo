@@ -1,8 +1,8 @@
-use std::collections::{hash_map::Entry, HashMap};
+use std::collections::{hash_map::Entry, BTreeMap, HashMap};
 use std::error::Error;
 use std::hash::Hash;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -79,6 +79,43 @@ pub fn active_storage_fault(now_ms: u64, require_indexer: bool) -> bool {
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .active(now_ms, require_indexer)
+}
+
+/// Databases that reported an I/O error since they were opened, with the first
+/// error. redb refuses every write through such a handle until the database is
+/// opened again, so the process has to give it up.
+static FAILED_DATABASES: Mutex<BTreeMap<PathBuf, String>> = Mutex::new(BTreeMap::new());
+
+/// The I/O error that ended the use of the database at `path`, if one did.
+pub fn failed_database(path: &Path) -> Option<String> {
+    FAILED_DATABASES
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get(path)
+        .cloned()
+}
+
+/// A database that was opened again starts without the failure of its last use.
+pub(crate) fn database_opened(path: &Path) {
+    FAILED_DATABASES
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .remove(path);
+}
+
+fn note_failed_database(context: &StorageFailureContext<'_>, error: &(dyn Error + 'static)) {
+    let Some(path) = context.database_path else {
+        return;
+    };
+    let diagnostics = ErrorDiagnostics::from_error(error);
+    if diagnostics.class == StorageErrorClass::Other {
+        return;
+    }
+    FAILED_DATABASES
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .entry(path.to_path_buf())
+        .or_insert(diagnostics.display);
 }
 
 /// Bucket a caller's `subsystem` into the coarse `store` label surfaced on
@@ -741,6 +778,7 @@ pub fn report_storage_failure(
 ) -> StorageReport {
     let report = global_reporter().report(context, error);
     note_storage_error(context, error);
+    note_failed_database(context, error);
     report
 }
 

@@ -284,11 +284,7 @@ fn pipeline_archive_to_pruned_transition_preserves_historical_prefix() {
 fn pipeline_crossing_voting_epoch_snap_matches_sync() {
     // Enqueue a sequence crossing a voting-epoch snap and compare terminal
     // state with the synchronous seam. Scheduler timing does not establish
-    // that any single persist batch spans the boundary. A naive batch-wide range
-    // `[new_min - batch_size, new_min)` would over-evict heights
-    // that the sync seam keeps on disk (snap-skip semantics);
-    // per-job iteration inside `execute_batch` preserves the
-    // Scala-parity behavior.
+    // that any single persist batch spans the boundary.
     //
     // Setup: queue multiple blocks crossing the snap (e.g.
     // 8→9 with voting_length=4), then flush. Compare to a sync
@@ -362,12 +358,8 @@ fn pipeline_crossing_voting_epoch_snap_matches_sync() {
 
 #[test]
 fn pipeline_eviction_voting_epoch_snap_matches_sync() {
-    // Pipeline parity for `eviction_crossing_voting_epoch_boundary_snaps_sentinel`
-    // (see sync oracle). Snap-skip semantics must match across
-    // seams — the batch math in `execute_batch` uses the same
-    // `compute_minimal_full_block_height` formula and the same
-    // `[new_min - diff, new_min)` range, so the terminal state
-    // is identical to the sync seam's output for the same input.
+    // Pipeline parity for `eviction_covers_the_whole_epoch_the_floor_moves_by`
+    // (see sync oracle).
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("state.redb");
     let launch = ergo_validation::scala_launch_for_network(ergo_chain_spec::Network::Mainnet);
@@ -393,7 +385,7 @@ fn pipeline_eviction_voting_epoch_snap_matches_sync() {
     store.flush_persist_pipeline().expect("flush");
 
     // Same expected terminal state as the sync-seam test:
-    //   sentinel = 8, physically evicted = {1, 2, 3, 7}.
+    //   sentinel = 8, and every block below it is gone.
     assert_eq!(store.read_minimal_full_block_height().unwrap(), 8);
     let physically_evicted: Vec<u32> = (1..8u32)
         .filter(|h| {
@@ -402,5 +394,5 @@ fn pipeline_eviction_voting_epoch_snap_matches_sync() {
             !section_present(&store, &hdr, &id, TYPE_AD_PROOFS)
         })
         .collect();
-    assert_eq!(physically_evicted, vec![1, 2, 3, 7]);
+    assert_eq!(physically_evicted, (1..8).collect::<Vec<_>>());
 }
