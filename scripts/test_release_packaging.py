@@ -19,7 +19,7 @@ class ContainerFiles(unittest.TestCase):
     def test_both_images_have_the_same_runtime(self):
         source = (ROOT / "Dockerfile").read_text().split("# --- runtime ---\n")[1]
         archive = (ROOT / "deploy/Dockerfile.release").read_text().split("# --- runtime ---\n")[1]
-        self.assertEqual(source.replace("COPY --from=build /out/ ", "COPY ergo-node ergo-wallet ergo-walletd "), archive)
+        self.assertEqual(source.replace("COPY --chmod=0755 --from=build /out/ ", "COPY --chmod=0755 ergo-node ergo-wallet ergo-walletd "), archive)
 
     def test_base_images_are_pinned_and_match_the_toolchain(self):
         channel = release.tomllib.loads((ROOT / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
@@ -30,13 +30,18 @@ class ContainerFiles(unittest.TestCase):
 
     def test_compose_and_image_use_only_files_of_the_archive(self):
         archive = set(release.SUPPORT_FILES) | set(release.executable_names("x86_64-unknown-linux-gnu"))
-        self.assertIn(re.search(r"dockerfile: (\S+)", (ROOT / "deploy/compose.yml").read_text())[1], archive)
-        for sources in re.findall(r"(?m)^COPY (.+) \S+$", (ROOT / "deploy/Dockerfile.release").read_text()):
+        dockerfile = re.search(r"dockerfile: (\S+)", (ROOT / "deploy/compose.yml").read_text())[1]
+        self.assertIn(dockerfile, archive)
+        # `docker compose up --build` from a source checkout has to keep compiling the source.
+        self.assertIn("cargo build", (ROOT / dockerfile).read_text())
+        for sources in re.findall(r"(?m)^COPY --chmod=\d+ (.+) \S+$", (ROOT / "deploy/Dockerfile.release").read_text()):
             self.assertLessEqual(set(sources.split()), archive)
 
     def test_archive_lists_every_deploy_file(self):
         files = {path.relative_to(ROOT).as_posix() for path in (ROOT / "deploy").rglob("*") if path.is_file()}
-        self.assertEqual(files, {name for name in release.SUPPORT_FILES if name.startswith("deploy/")})
+        # The archive holds deploy/Dockerfile.release as Dockerfile.
+        self.assertEqual(files - {"deploy/Dockerfile.release"},
+                         {name for name in release.SUPPORT_FILES if name.startswith("deploy/")})
 
 
 class DebianPackage(unittest.TestCase):

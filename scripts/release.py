@@ -338,7 +338,7 @@ SUPPORT_FILES = (
     "config/ergo-node.toml", "config/ergo-node.toml.example",
     "config/ergo-walletd.toml", "config/ergo-walletd-seed.toml",
     "deploy/compose.yml", "deploy/ergo-node.service", "deploy/ergo-node.container.toml", "deploy/ergo-walletd.service",
-    "deploy/Dockerfile.release", "deploy/nginx/ergo-node.conf", "deploy/grafana/ergo-node.json",
+    "Dockerfile", "deploy/nginx/ergo-node.conf", "deploy/grafana/ergo-node.json",
     "deploy/prometheus/ergo-node-rules.yml", "deploy/prometheus/ergo-node-rules.test.yml",
 )
 SMOKE_CHECKS = {"help": True, "versions": True, "devnet_boot_reopen_shutdown": True,
@@ -519,7 +519,7 @@ def package(target, binaries, output, *, tag=None, sha=None, root=ROOT):
             executables[name] = {"sha256": checksum(stage / name)}
         shutil.copy2(root / "docs/release-quickstart.md", stage / "README.md")
         for file in SUPPORT_FILES:
-            if file == "README.md" or file.startswith("deploy/"):
+            if file in ("README.md", "Dockerfile") or file.startswith("deploy/"):
                 continue
             destination = stage / file
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -529,7 +529,9 @@ def package(target, binaries, output, *, tag=None, sha=None, root=ROOT):
                 contents = re.sub(r"(?m)^unix_socket\s*=.*$", "# Unix sockets are unavailable on Windows.", destination.read_text(encoding="utf-8"))
                 contents = configure_section(contents, "api", {"tcp_fallback": '"127.0.0.1:3033"'})
                 destination.write_text(contents, encoding="utf-8", newline="\n")
-        shutil.copytree(root / "deploy", stage / "deploy")
+        # At the archive root, the image commands for a source checkout work here too.
+        shutil.copy2(root / "deploy/Dockerfile.release", stage / "Dockerfile")
+        shutil.copytree(root / "deploy", stage / "deploy", ignore=shutil.ignore_patterns("Dockerfile.release"))
         for document in stage.rglob("*.md"):
             document.write_text(packaged_document(
                 document.read_text(encoding="utf-8"), document.relative_to(stage).as_posix(),

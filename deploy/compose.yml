@@ -1,19 +1,19 @@
-# Run the node from an extracted Linux release archive:
+# Run the node:
 #
-#   docker compose -f deploy/compose.yml up -d
+#   docker compose -f deploy/compose.yml up -d --build
 #
-# The first start packages the archive's own binaries into ergo-node:local.
-# After extracting a newer archive, add --build. From a source checkout, build
-# the image first: docker build -t ergo-node:local .
+# From an extracted Linux release archive this packages the archive's own
+# binaries into ergo-node:local. From a source checkout it compiles them.
+# Run the same command again after updating either one.
 #
 # To run a published image instead, set ERGO_NODE_IMAGE to its name and digest
-# and add --no-build.
+# and use --no-build in place of --build.
 services:
   node:
-    image: ${ERGO_NODE_IMAGE:-ergo-node:local}
     build:
       context: ..
-      dockerfile: deploy/Dockerfile.release
+      dockerfile: Dockerfile
+    image: ${ERGO_NODE_IMAGE:-ergo-node:local}
     restart: unless-stopped
     stop_grace_period: 5m
     init: true
@@ -24,10 +24,11 @@ services:
       - ALL
     tmpfs:
       - /tmp:size=64m,mode=1777
-    # A hard limit: the kernel kills the node when it needs more. Raise it
-    # together with the [store] cache budgets.
-    mem_limit: ${ERGO_NODE_MEMORY:-8g}
-    pids_limit: 1024
+    # No memory limit unless ERGO_NODE_MEMORY sets one, such as 8g. It is a hard
+    # limit: the kernel kills the node when it needs more, so leave room above
+    # the [store] and [indexer] cache budgets.
+    mem_limit: ${ERGO_NODE_MEMORY:-0}
+    pids_limit: 4096
     ulimits:
       nofile:
         soft: 65536
