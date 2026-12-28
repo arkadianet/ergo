@@ -81,11 +81,11 @@ impl SyncCoordinator {
                     .collect();
                 let tip_height = tip
                     .filter(|tip| {
-                        let valid = chain.has_header(&ids[0]) || self.tip_has_work(peer, tip, now);
+                        let valid = chain.has_header(&ids[0]) || self.tip_has_work(peer, tip, &ids[0], now);
                         if !valid {
                             debug!(
                                 height = tip.height,
-                                "ignoring SyncInfo: tip header fails proof of work",
+                                "ignoring SyncInfo height: tip header has no verified proof of work",
                             );
                         }
                         valid
@@ -281,19 +281,23 @@ impl SyncCoordinator {
     /// header's ancestors and is checked when the header itself is validated.
     ///
     /// A version 1 solution takes milliseconds to verify, so at most one
-    /// header per peer is checked every [`TIP_WORK_CHECK_INTERVAL`]; until
-    /// then the peer's last result stands.
-    fn tip_has_work(&mut self, peer: PeerId, tip: &ergo_ser::header::Header, now: Instant) -> bool {
-        match self.tip_work_checks.get(&peer) {
-            Some((at, valid)) if now.saturating_duration_since(*at) < TIP_WORK_CHECK_INTERVAL => {
-                *valid
-            }
-            _ => {
-                let valid = ergo_crypto::pow::verify_pow_solution(tip).is_ok();
-                self.tip_work_checks.insert(peer, (now, valid));
-                valid
+    /// header per peer is checked every [`TIP_WORK_CHECK_INTERVAL`]. Until
+    /// then the result stands for that header, and any other is unverified.
+    fn tip_has_work(
+        &mut self,
+        peer: PeerId,
+        tip: &ergo_ser::header::Header,
+        tip_id: &[u8; 32],
+        now: Instant,
+    ) -> bool {
+        if let Some((at, checked_id, valid)) = self.tip_work_checks.get(&peer) {
+            if now.saturating_duration_since(*at) < TIP_WORK_CHECK_INTERVAL {
+                return *valid && checked_id == tip_id;
             }
         }
+        let valid = ergo_crypto::pow::verify_pow_solution(tip).is_ok();
+        self.tip_work_checks.insert(peer, (now, *tip_id, valid));
+        valid
     }
 
     /// Process an incoming Inv message listing available modifiers.
@@ -744,6 +748,7 @@ impl SyncCoordinator {
     pub fn check_timeouts(&mut self, now: Instant, eligible_peers: &[PeerId]) -> Vec<Action> {
         let mut actions = Vec::new();
         self.tx_sources.release_held_off(now);
+        self.tx_sources.resume_deferred();
         let result = self
             .delivery
             .check_timeouts_gated(now, self.last_modifier_got_time);

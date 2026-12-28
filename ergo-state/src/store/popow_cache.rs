@@ -895,8 +895,12 @@ impl StateStore {
     /// Bring a NiPoPoW-bootstrapped store written by 0.17.0 or older to the
     /// current layout, in one transaction:
     ///
-    /// * record the proof chain (see `POPOW_CHAIN_KEY`), taking the
-    ///   best-chain id at every height at or below the proof's suffix head;
+    /// * record the proof chain (see `POPOW_CHAIN_KEY`), taking the first id
+    ///   at every height at or below the proof's suffix head. A height the
+    ///   proof skipped can hold another branch's header, but no ancestor is
+    ///   looked up there: a proof is accepted only when it carries every
+    ///   header the next difficulty recalculation reads, and applying it puts
+    ///   its headers first at their heights;
     /// * raise `dense_from_height` past the heights the proof did not carry.
     ///   Older versions always recorded `suffix_head - (k - 1)`, and the
     ///   strict header-index load then refused to start the node.

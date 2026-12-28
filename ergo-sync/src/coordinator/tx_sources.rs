@@ -30,8 +30,8 @@ pub(super) const TX_HOLD_OFF: Duration = Duration::from_secs(60);
 /// Most transactions held off at once; the oldest makes room.
 const MAX_HELD_OFF: usize = 10_000;
 
-/// Most failed copies remembered per block height. Further failures at that
-/// height are validated without this shortcut.
+/// Most failed copies remembered per full-block tip. Further failures on that
+/// tip are validated without this shortcut.
 const MAX_FAILED_COPIES: usize = 4_096;
 
 /// What admission of a delivered transaction means for fetching its id.
@@ -46,6 +46,17 @@ pub enum TxDelivery {
     HoldOff,
 }
 
+/// Whether to ask one announcer for a transaction now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxSource {
+    Ask,
+    /// Not at the moment, for example while the peer's budget is spent; the
+    /// announcer stays remembered.
+    Later,
+    /// Never: forget that this peer announced it.
+    Drop,
+}
+
 #[derive(Default)]
 pub(super) struct TxSources {
     /// Id in flight (or queued in `refetch`) → other peers that announced it,
@@ -54,11 +65,13 @@ pub(super) struct TxSources {
     waiting_per_peer: HashMap<PeerId, usize>,
     /// Ids whose request ended without a usable copy.
     refetch: Vec<TxId>,
+    /// Ids whose remaining announcers cannot be asked before the next tick.
+    deferred: Vec<TxId>,
     held_off: HashMap<TxId, Instant>,
     held_off_order: VecDeque<TxId>,
-    /// Hashes of transaction bytes that failed admission at `failed_height`.
+    /// Hashes of transaction bytes that failed admission on `failed_tip`.
     failed_copies: HashSet<TxId>,
-    failed_height: u32,
+    failed_tip: [u8; 32],
 }
 
 impl TxSources {
@@ -107,6 +120,15 @@ impl TxSources {
         std::mem::take(&mut self.refetch)
     }
 
+    /// Every announcer left for `id` has to wait: try again at the next tick.
+    pub(super) fn defer_refetch(&mut self, id: TxId) {
+        self.deferred.push(id);
+    }
+
+    pub(super) fn resume_deferred(&mut self) {
+        self.refetch.append(&mut self.deferred);
+    }
+
     pub(super) fn forget_peer(&mut self, peer: &PeerId) {
         if self.waiting_per_peer.remove(peer).is_none() {
             return;
@@ -147,18 +169,18 @@ impl TxSources {
         }
     }
 
-    pub(super) fn note_failed_copy(&mut self, bytes_hash: [u8; 32], height: u32) {
-        if self.failed_height != height {
+    pub(super) fn note_failed_copy(&mut self, bytes_hash: [u8; 32], tip: [u8; 32]) {
+        if self.failed_tip != tip {
             self.failed_copies.clear();
-            self.failed_height = height;
+            self.failed_tip = tip;
         }
         if self.failed_copies.len() < MAX_FAILED_COPIES {
             self.failed_copies.insert(bytes_hash);
         }
     }
 
-    pub(super) fn is_failed_copy(&self, bytes_hash: &[u8; 32], height: u32) -> bool {
-        self.failed_height == height && self.failed_copies.contains(bytes_hash)
+    pub(super) fn is_failed_copy(&self, bytes_hash: &[u8; 32], tip: &[u8; 32]) -> bool {
+        self.failed_tip == *tip && self.failed_copies.contains(bytes_hash)
     }
 
     #[cfg(test)]
@@ -168,6 +190,9 @@ impl TxSources {
 
     #[cfg(test)]
     pub(super) fn is_idle(&self) -> bool {
-        self.waiting.is_empty() && self.waiting_per_peer.is_empty() && self.refetch.is_empty()
+        self.waiting.is_empty()
+            && self.waiting_per_peer.is_empty()
+            && self.refetch.is_empty()
+            && self.deferred.is_empty()
     }
 }

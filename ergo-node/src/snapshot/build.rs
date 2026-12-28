@@ -26,7 +26,7 @@ pub(super) fn build_snapshot(
     p: SnapshotParts<'_>,
     info: ApiInfo,
     last_progress_age_ms: u64,
-    last_header_progress_age_ms: u64,
+    header_wait_age_ms: u64,
 ) -> NodeSnapshot {
     let gap = p
         .best_header_height
@@ -35,8 +35,11 @@ pub(super) fn build_snapshot(
     // height, or once the header chain is synced, a quiet header tip is normal.
     let header_wait_age_ms = (!p.headers_chain_synced
         && p.best_header_height > 0
-        && p.max_peer_height > p.best_header_height.saturating_add(AT_TIP_GAP))
-    .then_some(last_header_progress_age_ms);
+        && peers_are_ahead(
+            &p.peer_sync,
+            p.best_header_height.saturating_add(AT_TIP_GAP),
+        ))
+    .then_some(header_wait_age_ms);
     let sync_state = classify(
         p.peer_count,
         p.headers_chain_synced,
@@ -207,9 +210,26 @@ pub(super) fn build_snapshot(
     }
 }
 
+/// Whether most peers that sent a tip header report one above `height`. One
+/// peer's claim does not decide it, unless it is the only one.
+fn peers_are_ahead(
+    peer_sync: &std::collections::HashMap<std::net::SocketAddr, super::PeerSyncProjection>,
+    height: u32,
+) -> bool {
+    let (mut ahead, mut reported) = (0usize, 0usize);
+    for peer in peer_sync.values() {
+        if peer.height_source == Some("reported_header") {
+            reported += 1;
+            ahead += usize::from(peer.peer_height.is_some_and(|h| h > height));
+        }
+    }
+    ahead * 2 > reported
+}
+
 /// `last_progress_age_ms` is the age of the last applied block, or of any
 /// bootstrap or header progress before the first one. `header_wait_age_ms` is
-/// the age of the last header while peers are known to have more of them; it is
+/// the age of the last header or snapshot-bootstrap progress while peers are
+/// known to have more headers; it is
 /// checked on its own because a node whose blocks have caught up with a stuck
 /// header chain has no gap to show.
 fn classify(
@@ -605,6 +625,44 @@ mod tests {
             port: 9030,
         };
         assert_eq!(format_declared_address(&weird), None);
+    }
+
+    #[test]
+    fn peers_are_ahead_when_most_reported_tips_are() {
+        let peers = |heights: &[(u32, &'static str)]| {
+            heights
+                .iter()
+                .enumerate()
+                .map(|(n, (height, source))| {
+                    let addr = std::net::SocketAddr::from(([10, 0, 0, n as u8], 9030));
+                    let sync = super::super::PeerSyncProjection {
+                        status: "Older",
+                        peer_height: Some(*height),
+                        height_source: Some(source),
+                        last_sync_seconds: 0,
+                    };
+                    (addr, sync)
+                })
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        const TIP: &str = "reported_header";
+        assert!(!peers_are_ahead(&peers(&[]), 100));
+        assert!(peers_are_ahead(&peers(&[(200, TIP)]), 100));
+        assert!(peers_are_ahead(
+            &peers(&[(200, TIP), (201, TIP), (90, TIP)]),
+            100
+        ));
+        assert!(!peers_are_ahead(
+            &peers(&[(9_999, TIP), (100, TIP), (99, TIP)]),
+            100
+        ));
+        // A height inferred from our own chain says nothing about the peer's.
+        let inferred = [
+            (200, TIP),
+            (100, "inferred_from_overlap"),
+            (100, "inferred_from_overlap"),
+        ];
+        assert!(peers_are_ahead(&peers(&inferred), 100));
     }
 
     #[test]
