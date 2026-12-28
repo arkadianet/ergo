@@ -295,6 +295,11 @@ async function save() {
     setStatus('Set your api_key via the Authorize chip to change votes.', 'err');
     return;
   }
+  // Without the table there are no inputs, and saving none clears every target.
+  if (!latestVotes) {
+    setStatus('The saved targets have not been read from the node yet, so nothing was saved. Try again in a moment.', 'err');
+    return;
+  }
   // Collect non-blank inputs as the full desired set (replace semantics).
   const votes = [];
   const invalid = [];
