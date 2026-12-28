@@ -9,8 +9,8 @@ repository.workspace = true
 publish    = false
 authors    = ["Konstantin Knizhnik <knizhnik@garret.ru>", "Ross Weir"]
 
-# Dependency versions are upstream's (ergo_avltree_rust 9231458), not the
-# workspace's, so the vendored code builds against what it was written for.
+# Dependency versions started from upstream's (ergo_avltree_rust 9231458) and are
+# kept separate from the workspace's. rand and sha2 have moved on since.
 [dependencies]
 bytes     = { version = "1.0.1", default-features = false }
 rand      = { version = "0.10.2", default-features = false }
