@@ -94,14 +94,17 @@ function scaled(value, units) {
 export const difficultyText = (d) => scaled(d, ['', 'K', 'M', 'G', 'T', 'P', 'E', 'Z', 'Y']);
 export const hashrateText = (h) => scaled(h, ['H/s', 'kH/s', 'MH/s', 'GH/s', 'TH/s', 'PH/s', 'EH/s']);
 
+// "1 box", "2 boxes".
+export const counted = (n, one, many = `${one}s`) => `${num(n)} ${n === 1 ? one : many}`;
+
 // Elapsed time for people: "4m 10s ago", "12 days ago", "5.6 years ago".
 export function agoText(timestamp, now = Date.now()) {
   if (!Number.isFinite(timestamp) || timestamp <= 0) return '—';
   const seconds = Math.max(0, Math.floor((now - timestamp) / 1000));
   const days = seconds / 86400;
   if (days < 1) return `${dur(seconds)} ago`;
-  if (days < 60) { const n = Math.floor(days); return `${n} day${n === 1 ? '' : 's'} ago`; }
-  if (days < 730) return `${Math.floor(days / 30.44)} months ago`;
+  if (days < 60) return `${counted(Math.floor(days), 'day')} ago`;
+  if (days < 730) return `${counted(Math.floor(days / 30.44), 'month')} ago`;
   return `${(Math.floor(days / 36.525) / 10).toFixed(1)} years ago`;
 }
 

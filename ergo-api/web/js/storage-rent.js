@@ -1,4 +1,4 @@
-import { ergText, num } from './format.js';
+import { ergText, num, counted } from './format.js';
 
 const STORAGE_PERIOD = 1_051_200;
 export const RENT_WINDOW = 720;
@@ -174,8 +174,8 @@ export function rentForecastView(forecast, detailsOpen = false) {
     cell.append(e('span', 'ov-rent__label', label), e('strong', 'ov-rent__value', value), e('span', 'ov-rent__detail', detail));
     metrics.append(cell);
   };
-  metric(ready ? `Maturing at block ${num(forecast.fromHeight)}` : 'Maturing at the next block', ready ? amount(forecast.next.rent) : '—', ready ? `${num(forecast.next.boxes)} boxes · ${num(forecast.next.tokens)} distinct tokens` : 'Newly eligible at the next local height');
-  metric('Maturing within 720 blocks', ready ? amount(forecast.window.rent) : '—', ready ? `${num(forecast.window.boxes)} boxes · to block ${num(forecast.toHeight)}` : 'Includes the next block');
+  metric(ready ? `Maturing at block ${num(forecast.fromHeight)}` : 'Maturing at the next block', ready ? amount(forecast.next.rent) : '—', ready ? `${counted(forecast.next.boxes, 'box', 'boxes')} · ${counted(forecast.next.tokens, 'distinct token')}` : 'Newly eligible at the next local height');
+  metric('Maturing within 720 blocks', ready ? amount(forecast.window.rent) : '—', ready ? `${counted(forecast.window.boxes, 'box', 'boxes')} · to block ${num(forecast.toHeight)}` : 'Includes the next block');
   metric('Tokens in those boxes', ready ? num(forecast.window.tokens) : '—', 'Distinct token IDs within 720 blocks');
   root.append(head, metrics);
   if (!ready) root.append(e('p', 'ov-rent__notice', states[forecast?.state]?.[1] || states.unavailable[1]));
@@ -184,7 +184,7 @@ export function rentForecastView(forecast, detailsOpen = false) {
   details.append(e('summary', null, 'Eligibility estimates · how to read these figures'));
   details.append(e('p', null, 'Newly eligible boxes only; already-overdue rent is excluded. The 720-block window includes the next block. Amounts use currently unspent boxes and the node’s latest known storage-rent parameters. Spending or parameter changes can alter them; collection is not guaranteed.'));
   details.append(e('p', null, 'Distinct tokens counts each token ID once across the window, including tokens in boxes that are impractical to collect. It measures token types held in those boxes, not token units or a guaranteed miner payout. Rent amounts use the node’s collectable estimate before transaction costs.'));
-  if (ready && forecast.excluded) details.append(e('p', null, `${num(forecast.excluded)} boxes flagged as impractical to collect contribute no ERG to the estimate.`));
+  if (ready && forecast.excluded) details.append(e('p', null, `${counted(forecast.excluded, 'box is', 'boxes are')} flagged as impractical to collect and left out of the ERG estimate.`));
   root.append(details);
   return root;
 }
