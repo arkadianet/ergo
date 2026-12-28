@@ -1184,7 +1184,7 @@ fn apply_strict_static_headers(headers: &mut HeaderMap, file: StaticFile) {
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'",
+            "default-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'",
         ),
     );
     match file {

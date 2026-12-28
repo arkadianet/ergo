@@ -25,7 +25,7 @@ use tower::ServiceExt;
 // ----- helpers -----
 
 const EXPECTED_CSP: &str =
-    "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'";
+    "default-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'";
 
 /// `NodeReadState` stub whose methods panic if reached. The routes this
 /// test exercises — the static SPA assets (`/`, CSS/JS, font) and

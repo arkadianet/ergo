@@ -167,12 +167,12 @@ export function mount(el) {
       <div class="mp-cell">
         <div class="micro-label">Transaction capacity</div>
         <div class="mp-slot" data-slot>—</div>
-        <div class="gauge" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="mempool slots used"><div class="gauge__fill" data-slotfill style="width:0%"></div></div>
+        <div class="gauge" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="mempool slots used"><div class="gauge__fill" data-slotfill></div></div>
       </div>
       <div class="mp-cell">
         <div class="micro-label">Memory budget</div>
         <div class="mp-byte" data-byte>—</div>
-        <div class="gauge gauge--sub" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="mempool bytes used"><div class="gauge__fill" data-bytefill style="width:0%"></div></div>
+        <div class="gauge gauge--sub" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="mempool bytes used"><div class="gauge__fill" data-bytefill></div></div>
       </div>
       <div class="mp-cell">
         <div class="micro-label">Admission policy</div>
