@@ -357,6 +357,7 @@ async function lockWallet() {
   walletStatus = { ...walletStatus, isUnlocked: false };
   renderStatusPanel(walletStatus);
   lockedNotes();
+  maintenance?.update(walletStatus);
   refresh();
 }
 
@@ -842,11 +843,13 @@ function populateChangeSelect(list) {
   if (list.includes(prev)) sel.value = prev;
 }
 
+// The queue needs the operator key but no unlocked wallet, so a lock, which ends
+// a generation, must not end it. scrubSecrets() disposes it with the access.
 function showPrivateQueue() {
   if (privateQueue) return;
-  const key = getApiKey(), epoch = generation;
+  const key = getApiKey();
   privateQueue = createPrivateMiningQueue(q('[data-private-body]'), { api: api.wallet,
-    active: () => epoch === generation && key === getApiKey() && !q('[data-wallet-app]').hidden });
+    active: () => key === getApiKey() && !q('[data-wallet-app]').hidden });
 }
 
 // Pending operations stay reviewable and cancellable while locked; approving
@@ -861,7 +864,8 @@ function showMaintenance() {
 // change surfaces pending operations and their payment recipients for review.
 async function refreshJobNotice(epoch) {
   const res = await api.wallet.miningJobs();
-  if (epoch !== generation) return;
+  // A lock in the meantime drops this answer, so the next refresh asks again.
+  if (epoch !== generation) { jobNoticeFor = null; return; }
   if (!res.ok) { jobNoticeFor = null; return; }
   renderJobNotice(res.data?.items || []);
 }
