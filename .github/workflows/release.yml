@@ -232,11 +232,13 @@ jobs:
           subject-path: public/*
 
       # Uploads to a draft first; a published release only gets its missing files.
+      # Stops before anything becomes public when the tag no longer names the commit.
       - name: Create or complete the release
         working-directory: src
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          RELEASE_SHA: ${{ needs.resolve.outputs.sha }}
           NOTES: ${{ steps.notes.outputs.path }}
         run: python scripts/release.py publish --input ../public ${NOTES:+--notes "../$NOTES"}
 
