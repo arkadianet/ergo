@@ -13,12 +13,14 @@ test('the three bands only form a ready ring when all stages are ready', () => {
   assert.equal(indexing[2].text, '80.00%');
 });
 
-test('header discovery is unknown and index progress uses applied blocks', () => {
+test('header discovery is unknown, and blocks and index measure against the same height', () => {
   const layers = syncLayers({ ...ready, status: { sync_state: 'syncing', best_header_height: 200, best_full_block_height: 100 }, sync: { headers_chain_synced: false }, indexer: { status: 'syncing', indexedHeight: 90, fullHeight: 100 } });
   assert.equal(layers[0].percent, null);
   assert.equal(layers[0].text, 'Discovering');
   assert.equal(layers[1].percent, 50);
-  assert.equal(layers[2].percent, 90);
+  assert.equal(layers[2].percent, 45);
+  const caughtUp = syncLayers({ ...ready, status: { sync_state: 'syncing', best_header_height: 200, best_full_block_height: 100 } });
+  assert.deepEqual([caughtUp[2].state, caughtUp[2].text], ['progress', '50.00%']);
   assert.equal(syncLayers({})[1].percent, null);
 });
 

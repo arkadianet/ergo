@@ -24,6 +24,12 @@ export function syncLayers({ status, sync, indexer, indexerHealth, identity, rea
   const target = headersDone ? headers : Math.max(headers || 0, headerTarget || 0);
   const blockPercent = percentOf(height, target);
   const index = indexView({ indexer, health: indexerHealth, identity, applied: height });
+  // While blocks are missing, an index that holds every applied block is not
+  // finished either. Both bars then measure the same way.
+  if (['progress', 'done'].includes(index.state) && blockPercent != null && blockPercent < 100) {
+    index.state = 'progress';
+    index.percent = percentOf(indexer.indexedHeight, target);
+  }
   const layers = [
     { id: 'headers', label: 'Headers', position: 'outer', height: headers, percent: headersDone ? 100 : percentOf(headers, headerTarget),
       state: headersDone ? 'done' : sync?.headers_chain_synced === false ? (headerTarget ? 'progress' : 'discovering') : 'unknown' },
