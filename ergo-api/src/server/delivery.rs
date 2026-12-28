@@ -34,8 +34,13 @@ static FREE_WORKERS: Semaphore = Semaphore::const_new(WORKERS);
 
 /// A script or stylesheet of the dashboard. They are the same for every reader
 /// and hold no secret, so a browser may keep them and ask whether they changed.
+/// Stylesheets are at the top level only: a route such as
+/// `/utils/address/{address}` answers any text, also one that ends in `.css`.
 pub(super) fn is_code_asset(path: &str) -> bool {
-    path.starts_with("/js/") || path.ends_with(".css")
+    path.starts_with("/js/")
+        || path
+            .strip_prefix('/')
+            .is_some_and(|name| name.ends_with(".css") && !name.contains('/'))
 }
 
 fn is_compressible(path: &str) -> bool {
@@ -287,6 +292,29 @@ mod tests {
         assert_eq!(first.1.as_ptr(), read("/large.css").await.1.as_ptr());
         drop(all);
         assert!(read("/api/v1/large").await.0);
+    }
+
+    #[tokio::test]
+    async fn an_answer_whose_path_ends_like_a_file_is_not_kept() {
+        use tower::ServiceExt;
+
+        // This route needs no key and returns the address it was asked about.
+        let router = axum::Router::new()
+            .route(
+                "/utils/address/{address}",
+                axum::routing::get(crate::utils::validate_address_get_handler),
+            )
+            .with_state(ergo_ser::address::NetworkPrefix::Mainnet)
+            .layer(axum::middleware::from_fn(deliver));
+        let request = Request::builder()
+            .uri(format!("/utils/address/{}.css", "a".repeat(2_000)))
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .body(Body::empty())
+            .unwrap();
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        // Only an answer with an entity tag is kept.
+        assert!(!response.headers().contains_key(header::ETAG));
     }
 
     #[test]
