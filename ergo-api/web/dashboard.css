@@ -1654,6 +1654,9 @@ a.btn { text-decoration: none; }
 .mining-reward__amounts dd { margin: var(--space-2) 0 0; color: var(--tx); font-family: var(--mono); font-size: var(--fs-lg); overflow-wrap: anywhere; }
 .mining-reward__note { margin: 0; color: var(--tx3); font-size: var(--fs-xs); line-height: 1.6; }
 .mn-network .mining-reward { grid-column: 1 / -1; border-top: 0; }
+.policy label { display: flex; flex-direction: column; justify-content: space-between; gap: var(--space-3); font-size: var(--fs-sm); color: var(--tx2); }
+.policy :is(.input, .select, .textarea) { width: 100%; }
+.policy-actions { display: flex; flex-wrap: wrap; gap: var(--space-4); margin-top: var(--space-6); }
 .policy-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: var(--space-6); margin-block: var(--space-6); }
 .ov-rent { margin-top: var(--space-5); padding: var(--space-6); }
 .ov-rent__head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-5); flex-wrap: wrap; }

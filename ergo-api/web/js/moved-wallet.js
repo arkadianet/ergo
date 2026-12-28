@@ -29,7 +29,7 @@ export function commandNodeUrl({ protocol, hostname, origin, port }) {
 // Commands with this node's own address filled in. The daemon assumes mainnet
 // unless it is told otherwise.
 export function walletCommands(nodeUrl, network = 'mainnet') {
-  const other = /^[a-z]+$/.test(network) && network !== 'mainnet' ? ` \\\n  --network ${network}` : '';
+  const other = network === 'testnet' ? ' \\\n  --network testnet' : '';
   return {
     init: `ergo-walletd init --config ~/ergo-walletd/walletd.toml \\\n  --data-dir ~/ergo-walletd/data \\\n  --node-url ${nodeUrl}${other} \\\n  --tcp 127.0.0.1:3033`,
     run: 'ergo-walletd --config ~/ergo-walletd/walletd.toml',

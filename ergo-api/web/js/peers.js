@@ -298,7 +298,7 @@ function applyFilters() {
     peerMatches(p, query),
   );
   root.querySelector('[data-clear]').hidden = !query && direction === 'all';
-  root.querySelector('[data-results]').textContent = `${filtered.length} of ${lastPeers.length} peers`;
+  root.querySelector('[data-results]').textContent = `${filtered.length} of ${lastPeers.length} ${lastPeers.length === 1 ? 'peer' : 'peers'}`;
   table.update(filtered);
 }
 
@@ -418,7 +418,7 @@ async function fullRefresh() {
     lookupNote.hidden = !lookupNote.textContent;
     root.querySelector('[data-db-attribution]').hidden = !list.some((p) =>
       /db-?ip/i.test(`${p.network?.geo_database || ''} ${p.network?.asn_database || ''}`));
-    root.querySelector('[data-count]').textContent = `${list.length} peers · ${list.filter((p) => p.state === 'active' || p.state === 'connected').length} active`;
+    root.querySelector('[data-count]').textContent = `${list.length} ${list.length === 1 ? 'peer' : 'peers'} · ${list.filter((p) => p.state === 'active' || p.state === 'connected').length} active`;
     renderComp(list);
     applyFilters();
     lastFullAt = Date.now();
