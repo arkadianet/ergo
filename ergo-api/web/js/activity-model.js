@@ -82,9 +82,9 @@ export function describeRecord(record) {
   return { title, subsystem, code, state, routine, detail: detailOf(fields), level: record.level };
 }
 
-// Preserve identity and reason exactly. Only timing/counter mechanics are
+// Preserve identity and reason exactly. Only timing, size and counter mechanics are
 // ignored in the grouping key; their original values remain in every record.
-const volatile = new Set(['age_ms', 'elapsed_ms', 'duration_ms', 'latency_ms', 'attempt', 'retry_count', 'rel_ms']);
+const volatile = new Set(['age_ms', 'elapsed_ms', 'duration_ms', 'latency_ms', 'attempt', 'retry_count', 'rel_ms', 'bytes', 'count']);
 function fingerprint(record) {
   const fields = Object.entries(record.fields).filter(([k]) => !volatile.has(k)).sort(([a], [b]) => a.localeCompare(b));
   return JSON.stringify([record.target, record.level, record.message, fields]);

@@ -104,6 +104,12 @@ test('evidence export round-trips hostile messages and includes scope metadata',
   assert.equal(lines[1].message, records[0].message);
 });
 
+test('a repeated message groups although its sizes and counts differ', () => {
+  const dropped = (seq, peer) => record(seq, { message: 'throttle exceeded; dropping frame', fields: { peer, code: 33, bytes: 2_000_000 + seq, count: seq } });
+  const groups = groupRecords([dropped(1, 'a'), dropped(2, 'a'), dropped(3, 'b')]);
+  assert.deepEqual(groups.map((g) => g.records.length).sort(), [1, 2]);
+});
+
 test('a bare numeric code is not shown', () => {
   assert.equal(describeRecord(record(1, { fields: { code: 33 } })).code, '');
 });
