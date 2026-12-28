@@ -220,7 +220,7 @@ export function createMiningInspector(host) {
   const workKey = () => `${current?.msg}:${current?.template_seq}|${selected?.msg ?? ''}:${selected?.template_seq ?? ''}`;
 
   const draw = () => {
-    const signature = `${selected?.msg || 'current'}:${result?.data?.msg || ''}:${result?.data?.template_seq || ''}:${result?.data?.status || ''}:${result?.status || 0}:${result?.reason || ''}:${history?.outcomes?.[0]?.at_ms || 0}:${history?.retained_templates?.[0]?.template_seq || 0}:${history?.chain_tip?.block_id || ''}`;
+    const signature = `${selected?.msg || 'current'}:${result?.data?.msg || ''}:${result?.data?.template_seq || ''}:${result?.data?.status || ''}:${result?.status || 0}:${result?.reason || ''}:${history ? 1 : 0}:${history?.outcomes?.[0]?.at_ms || 0}:${history?.retained_templates?.[0]?.template_seq || 0}:${history?.chain_tip?.block_id || ''}`;
     if (signature === drawnIdentity) return;
     drawnIdentity = signature;
     host.replaceChildren();
@@ -260,7 +260,8 @@ export function createMiningInspector(host) {
       if (event.accounting) for (const [label, amount] of [...emissionRows(event.accounting), ['Fees', money(event.accounting.fees_nano_erg)], ['Rent', money(event.accounting.rent_nano_erg)]]) row.append(kv(label, amount));
       outcomes.body.append(row);
     }
-    if (!history?.outcomes?.length) outcomes.body.append(el('p', 'muted', 'No local solution submissions recorded.'));
+    if (!history) outcomes.body.append(el('p', 'muted', 'The submission history has not been read.'));
+    else if (!history.outcomes?.length) outcomes.body.append(el('p', 'muted', 'No local solution submissions recorded.'));
     host.append(outcomes.root);
   };
 

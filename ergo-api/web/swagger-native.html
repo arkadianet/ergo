@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" class="theme-dark">
+<html lang="en" class="theme-system">
 <head>
 <meta charset="utf-8">
 <title>ergo-rust-node — {{RUST_API_LABEL}} Swagger</title>
@@ -30,10 +30,10 @@
   // page matches. /swagger/native carries no CSP, so an inline bootstrap is OK.
   try {
     var p = JSON.parse(localStorage.getItem('ergo.prefs') || '{}');
-    var cls = 'theme-' + (p.theme || 'dark');
+    var cls = 'theme-' + (p.theme || 'system');
     if (p.density === 'compact') cls += ' density-compact';
     document.documentElement.className = cls;
-  } catch (e) { /* default theme-dark */ }
+  } catch (e) { /* the system theme */ }
 </script>
 </head>
 <body>

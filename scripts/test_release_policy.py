@@ -64,6 +64,19 @@ class ReleaseProvenance(unittest.TestCase):
                 release.validate_tag(tag, "0.11.0")
         release.validate_tag("v0.11.0-rc.1", "0.11.0-rc.1")
 
+    def test_a_run_from_anything_but_the_tag_is_refused(self):
+        earlier = self.git("rev-parse", "HEAD")
+        self.git("commit", "--allow-empty", "-qm", "released commit")
+        self.git("tag", "-a", "v0.11.0", "-m", "release")
+        sha, tag_object = self.git("rev-parse", "HEAD"), self.git("rev-parse", "v0.11.0")
+        def started_from(ref, commit):
+            release.require_run_from_tag("v0.11.0", sha, {"GITHUB_REF": ref, "GITHUB_SHA": commit}, self.root)
+        started_from("refs/tags/v0.11.0", sha)
+        started_from("refs/tags/v0.11.0", tag_object)
+        for ref, commit in (("refs/heads/main", sha), ("refs/heads/v0.11.0", sha), ("refs/tags/v0.11.0", earlier)):
+            with self.subTest(ref=ref), self.assertRaisesRegex(ValueError, "start it from the tag"):
+                started_from(ref, commit)
+
     def test_annotated_remote_tag_uses_peeled_commit(self):
         tag_object, commit = "a" * 40, "b" * 40
         output = f"{tag_object}\trefs/tags/v0.11.0\n{commit}\trefs/tags/v0.11.0^{{}}\n"

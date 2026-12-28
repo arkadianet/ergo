@@ -156,6 +156,15 @@ const SNAPSHOT_PHASES = {
 const INSTALLING = ['Installing the chain state', 'The snapshot has arrived. The node is writing it to its database and sends no new figures until that is done, which can take minutes.'];
 const installsSilently = (status, boot) => status.snapshot_age_ms > 8000 && boot.chunks_received >= 0.98 * boot.chunks_total;
 
+// What the Overview says once every block is applied. The index may still be
+// finishing the newest of them, and then searches are not complete.
+export function tipCopy({ indexer, indexerHealth, identity, applied }) {
+  const index = indexView({ indexer, health: indexerHealth, identity, applied });
+  if (index.state === 'done') return 'Blocks and search index are current.';
+  if (index.state === 'progress') return 'Blocks are current. The search index is finishing the newest ones.';
+  return `Blocks are current. Search index: ${index.label.toLowerCase()}. ${index.note}`;
+}
+
 // The one thing the node is working on. `unit` names what is counted; a phase
 // without a target has no percentage and says so instead of showing 0%.
 export function syncPhase({ status, sync, indexer, indexerHealth, identity, tip, position, info }, now = Date.now()) {

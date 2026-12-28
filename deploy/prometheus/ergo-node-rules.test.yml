@@ -1,0 +1,170 @@
+# Unit tests: a healthy node raises nothing, and each fault raises its own alert.
+# promtool test rules deploy/prometheus/ergo-node-rules.test.yml
+rule_files: [ergo-node-rules.yml]
+evaluation_interval: 1m
+tests:
+  - name: healthy node
+    interval: 1m
+    input_series:
+      - {series: 'up{job="ergo-node", instance="ok"}', values: '1x480'}
+      - {series: 'ergo_node_uptime_seconds{instance="ok"}', values: '0+60x480'}
+      - {series: 'ergo_node_peer_count{instance="ok"}', values: '60x480'}
+      - {series: 'ergo_node_best_header_height{instance="ok"}', values: '1000+1x480'}
+      - {series: 'ergo_node_best_full_block_height{instance="ok"}', values: '1000+1x480'}
+      - {series: 'ergo_node_sync_gap{instance="ok"}', values: '0x480'}
+      - {series: 'ergo_node_block_apply_errors_total{instance="ok"}', values: '0x480'}
+      - {series: 'ergo_node_sync_wedged{instance="ok"}', values: '0x480'}
+      - {series: 'ergo_node_apply_wedged{instance="ok"}', values: '0x480'}
+      - {series: 'ergo_node_snapshot_age_ms{instance="ok"}', values: '500x480'}
+      - {series: 'ergo_node_reorg_total{instance="ok"}', values: '0+0x200 1x279'}
+      - {series: 'ergo_node_last_reorg_depth{instance="ok"}', values: '0x200 1x279'}
+      - {series: 'ergo_node_storage_errors_state_total{instance="ok"}', values: '0x480'}
+      - {series: 'ergo_node_storage_errors_indexer_total{instance="ok"}', values: '0x480'}
+      - {series: 'ergo_node_storage_errors_peers_total{instance="ok"}', values: '0x480'}
+      - {series: 'ergo_disk_free_bytes{instance="ok"}', values: '9e11x480'}
+      - {series: 'ergo_disk_total_bytes{instance="ok"}', values: '2e12x480'}
+      - {series: 'ergo_node_shadow_diverged{instance="ok"}', values: '0x480'}
+      - {series: 'ergo_node_shadow_reference_unreachable{instance="ok"}', values: '0x480'}
+    promql_expr_test:
+      - {expr: 'count(ALERTS) or vector(0)', eval_time: 90m, exp_samples: [{labels: '{}', value: 0}]}
+      - {expr: 'count(ALERTS) or vector(0)', eval_time: 8h, exp_samples: [{labels: '{}', value: 0}]}
+  - name: first sync that has no full block yet
+    interval: 1m
+    input_series:
+      - {series: 'up{job="ergo-node", instance="new"}', values: '1x480'}
+      - {series: 'ergo_node_uptime_seconds{instance="new"}', values: '0+60x480'}
+      - {series: 'ergo_node_peer_count{instance="new"}', values: '60x480'}
+      - {series: 'ergo_node_best_header_height{instance="new"}', values: '0+4000x480'}
+      - {series: 'ergo_node_best_full_block_height{instance="new"}', values: '0x480'}
+      - {series: 'ergo_node_sync_gap{instance="new"}', values: '0+4000x480'}
+    promql_expr_test:
+      - {expr: 'count(ALERTS) or vector(0)', eval_time: 40m, exp_samples: [{labels: '{}', value: 0}]}
+      - {expr: 'count(ALERTS) or vector(0)', eval_time: 8h, exp_samples: [{labels: '{}', value: 0}]}
+  - name: headers-only node at the tip
+    interval: 1m
+    input_series:
+      - {series: 'up{job="ergo-node", instance="headers"}', values: '1x480'}
+      - {series: 'ergo_node_uptime_seconds{instance="headers"}', values: '0+60x480'}
+      - {series: 'ergo_node_peer_count{instance="headers"}', values: '60x480'}
+      - {series: 'ergo_node_best_header_height{instance="headers"}', values: '1900000+1x480'}
+      - {series: 'ergo_node_best_full_block_height{instance="headers"}', values: '0x480'}
+      - {series: 'ergo_node_sync_gap{instance="headers"}', values: '1900000+1x480'}
+    promql_expr_test:
+      - {expr: 'count(ALERTS) or vector(0)', eval_time: 40m, exp_samples: [{labels: '{}', value: 0}]}
+      - {expr: 'count(ALERTS) or vector(0)', eval_time: 8h, exp_samples: [{labels: '{}', value: 0}]}
+  - name: Prometheus starts beside a running node, during a slow block
+    interval: 1m
+    input_series:
+      - {series: 'up{job="ergo-node", instance="old"}', values: '1x20'}
+      - {series: 'ergo_node_uptime_seconds{instance="old"}', values: '400000+60x90'}
+      - {series: 'ergo_node_peer_count{instance="old"}', values: '60x20'}
+      - {series: 'ergo_node_best_header_height{instance="old"}', values: '1000x20'}
+      - {series: 'ergo_node_best_full_block_height{instance="old"}', values: '900x20'}
+      - {series: 'ergo_node_sync_gap{instance="old"}', values: '100x20'}
+      - {series: 'ergo_disk_free_bytes{instance="old"}', values: '100e9-1e9x20 80e9x69'}
+      - {series: 'ergo_disk_total_bytes{instance="old"}', values: '1e12x90'}
+    promql_expr_test:
+      - {expr: 'count(ALERTS) or vector(0)', eval_time: 90m, exp_samples: [{labels: '{}', value: 0}]}
+      - {expr: 'count(ALERTS) or vector(0)', eval_time: 20m, exp_samples: [{labels: '{}', value: 0}]}
+  - name: ErgoNodeDown
+    interval: 1m
+    input_series:
+      - {series: 'up{job="ergo-node", instance="bad"}', values: '0x10'}
+    promql_expr_test:
+      - {expr: 'count by (alertname) (ALERTS{alertstate="firing"})', eval_time: 6m, exp_samples: [{labels: '{alertname="ErgoNodeDown"}', value: 1}]}
+  - name: ErgoNodeRestarting
+    interval: 1m
+    input_series:
+      - {series: 'ergo_node_uptime_seconds{instance="bad"}', values: '0 60 0 60 0 60 0 60'}
+    promql_expr_test:
+      - {expr: 'count by (alertname) (ALERTS{alertstate="firing"})', eval_time: 7m, exp_samples: [{labels: '{alertname="ErgoNodeRestarting"}', value: 1}]}
+  - name: ErgoNodeNoPeers
+    interval: 1m
+    input_series:
+      - {series: 'ergo_node_peer_count{instance="bad"}', values: '0x10'}
+    promql_expr_test:
+      - {expr: 'count by (alertname) (ALERTS{alertstate="firing"})', eval_time: 6m, exp_samples: [{labels: '{alertname="ErgoNodeNoPeers"}', value: 1}]}
+  - name: ErgoNodeFewPeers
+    interval: 1m
+    input_series:
+      - {series: 'ergo_node_peer_count{instance="bad"}', values: '3x40'}
+    promql_expr_test:
+      - {expr: 'count by (alertname) (ALERTS{alertstate="firing"})', eval_time: 31m, exp_samples: [{labels: '{alertname="ErgoNodeFewPeers"}', value: 1}]}
+  - name: ErgoNodeNoNewHeaders
+    interval: 1m
+    input_series:
+      - {series: 'ergo_node_best_header_height{instance="bad"}', values: '1000x90'}
+      - {series: 'ergo_node_uptime_seconds{instance="bad"}', values: '0+60x90'}
+    promql_expr_test:
+      - {expr: 'count by (alertname) (ALERTS{alertstate="firing"})', eval_time: 80m, exp_samples: [{labels: '{alertname="ErgoNodeNoNewHeaders"}', value: 1}]}
+  - name: ErgoNodeNotApplyingBlocks
+    interval: 1m
+    input_series:
+      - {series: 'ergo_node_sync_gap{instance="bad"}', values: '0+1x60'}
+      - {series: 'ergo_node_best_full_block_height{instance="bad"}', values: '1000x60'}
+      - {series: 'ergo_node_uptime_seconds{instance="bad"}', values: '0+60x60'}
+    promql_expr_test:
+      - {expr: 'count by (alertname) (ALERTS{alertstate="firing"})', eval_time: 45m, exp_samples: [{labels: '{alertname="ErgoNodeNotApplyingBlocks"}', value: 1}]}
+  - name: ErgoNodeBlockRejected
+    interval: 1m
+    input_series:
+      - {series: 'ergo_node_block_apply_errors_total{instance="bad"}', values: '0x5 1x10'}
+    promql_expr_test:
+      - {expr: 'count by (alertname) (ALERTS{alertstate="firing"})', eval_time: 8m, exp_samples: [{labels: '{alertname="ErgoNodeBlockRejected"}', value: 1}]}
+  - name: ErgoNodeSyncWedged
+    interval: 1m
+    input_series:
+      - {series: 'ergo_node_sync_wedged{instance="bad"}', values: '1x5'}
+    promql_expr_test:
+      - {expr: 'count by (alertname) (ALERTS{alertstate="firing"})', eval_time: 1m, exp_samples: [{labels: '{alertname="ErgoNodeSyncWedged"}', value: 1}]}
+  - name: ErgoNodeApplyWedged
+    interval: 1m
+    input_series:
+      - {series: 'ergo_node_apply_wedged{instance="bad"}', values: '1x5'}
+    promql_expr_test:
+      - {expr: 'count by (alertname) (ALERTS{alertstate="firing"})', eval_time: 1m, exp_samples: [{labels: '{alertname="ErgoNodeApplyWedged"}', value: 1}]}
+  - name: ErgoNodeStaleSnapshot
+    interval: 1m
+    input_series:
+      - {series: 'ergo_node_snapshot_age_ms{instance="bad"}', values: '90000x10'}
+    promql_expr_test:
+      - {expr: 'count by (alertname) (ALERTS{alertstate="firing"})', eval_time: 6m, exp_samples: [{labels: '{alertname="ErgoNodeStaleSnapshot"}', value: 1}]}
+  - name: ErgoNodeDeepReorg
+    interval: 1m
+    input_series:
+      - {series: 'ergo_node_reorg_total{instance="bad"}', values: '0x5 1x10'}
+      - {series: 'ergo_node_last_reorg_depth{instance="bad"}', values: '0x5 4x10'}
+    promql_expr_test:
+      - {expr: 'count by (alertname) (ALERTS{alertstate="firing"})', eval_time: 8m, exp_samples: [{labels: '{alertname="ErgoNodeDeepReorg"}', value: 1}]}
+  - name: ErgoNodeStorageErrors
+    interval: 1m
+    input_series:
+      - {series: 'ergo_node_storage_errors_indexer_total{instance="bad"}', values: '1x5'}
+    promql_expr_test:
+      - {expr: 'count by (alertname) (ALERTS{alertstate="firing"})', eval_time: 1m, exp_samples: [{labels: '{alertname="ErgoNodeStorageErrors"}', value: 1}]}
+  - name: ErgoNodeDiskAlmostFull
+    interval: 1m
+    input_series:
+      - {series: 'ergo_disk_free_bytes{instance="bad"}', values: '4e9x5'}
+      - {series: 'ergo_disk_total_bytes{instance="bad"}', values: '1e12x5'}
+    promql_expr_test:
+      - {expr: 'count by (alertname) (ALERTS{alertstate="firing"})', eval_time: 1m, exp_samples: [{labels: '{alertname="ErgoNodeDiskAlmostFull"}', value: 1}]}
+  - name: ErgoNodeDiskFilling
+    interval: 1m
+    input_series:
+      - {series: 'ergo_disk_free_bytes{instance="bad"}', values: '100e9-50e6x540'}
+      - {series: 'ergo_disk_total_bytes{instance="bad"}', values: '1e12x540'}
+    promql_expr_test:
+      - {expr: 'count by (alertname) (ALERTS{alertstate="firing"})', eval_time: 7h30m, exp_samples: [{labels: '{alertname="ErgoNodeDiskFilling"}', value: 1}]}
+  - name: ErgoNodeShadowDiverged
+    interval: 1m
+    input_series:
+      - {series: 'ergo_node_shadow_diverged{instance="bad"}', values: '1x5'}
+    promql_expr_test:
+      - {expr: 'count by (alertname) (ALERTS{alertstate="firing"})', eval_time: 1m, exp_samples: [{labels: '{alertname="ErgoNodeShadowDiverged"}', value: 1}]}
+  - name: ErgoNodeShadowReferenceUnreachable
+    interval: 1m
+    input_series:
+      - {series: 'ergo_node_shadow_reference_unreachable{instance="bad"}', values: '1x20'}
+    promql_expr_test:
+      - {expr: 'count by (alertname) (ALERTS{alertstate="firing"})', eval_time: 16m, exp_samples: [{labels: '{alertname="ErgoNodeShadowReferenceUnreachable"}', value: 1}]}

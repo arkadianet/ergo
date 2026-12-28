@@ -63,3 +63,16 @@ test('a block or two of lag is normal; only a real gap counts as behind', () => 
   assert.deepEqual([1004, 995, 10].map(group), ['near', 'behind', 'behind']);
   assert.equal(group(null), 'unknown');
 });
+
+test('peers are not compared with a height this node has not told us', async () => {
+  const { Element, textOf, loadPage } = await import('./page-harness.mjs');
+  const host = new Element();
+  const run = loadPage('peers.js', { createChannelSub: () => ({}), host });
+  const summary = (ours) => {
+    run('root = host; ourHeight = ours; renderComp([{ peer_height: 1000000, direction: "outbound" }])', { ours });
+    return textOf(host.querySelector('[data-comp]').children[1]);
+  };
+  assert.match(summary(null), /not known yet/);
+  assert.doesNotMatch(summary(null), /within|behind|not reported/);
+  assert.match(summary(1000), /1 ahead/);
+});

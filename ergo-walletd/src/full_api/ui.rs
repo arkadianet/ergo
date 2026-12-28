@@ -124,6 +124,7 @@ async fn javascript(Path(name): Path<String>) -> Response {
         "format.js" => include_str!("../../../ergo-api/web/js/format.js"),
         "table.js" => include_str!("../../../ergo-api/web/js/table.js"),
         "token-meta.js" => include_str!("../../../ergo-api/web/js/token-meta.js"),
+        "settings.js" => include_str!("../../../ergo-api/web/js/settings.js"),
         _ => return asset("text/plain; charset=utf-8", StatusCode::NOT_FOUND),
     };
     asset("text/javascript; charset=utf-8", source)

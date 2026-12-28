@@ -7,14 +7,14 @@ import { subscribe, promptAuthorize } from './auth.js';
 import { fetchOwnPk, ownPkHex } from './miners.js';
 import { createChannelSub } from './ws-client.js';
 import { blockRejectionState, hasActiveNodeIssue, nodeGuidance } from './node-guidance.js';
-import { recentChain, nodeEvents } from './chain-activity.js';
-import { syncLayers, syncPhase, percentText, timeLeft, stallState, syncMeter as meter } from './sync-rings.js';
-import { indexView } from './capabilities.js';
-import { miningWork } from './mining-work.js';
+import { recentChain, nodeEvents, createEventFeed } from './chain-activity.js';
+import { syncLayers, syncPhase, tipCopy, percentText, timeLeft, stallState, syncMeter as meter } from './sync-rings.js';
+import { miningWork, miningWorkState } from './mining-work.js';
 import { miningReward } from './mining-reward.js';
 import { createRentSource, rentAccess, rentForecastView } from './storage-rent.js';
 
 const rentSource = createRentSource(api);
+const readEvents = createEventFeed(api.events);
 
 const HISTORY_LEN = 60;
 const WS_STALE_MS = 35_000;
@@ -83,7 +83,8 @@ function paintDerived() {
   setText('[data-k="lastblk"]', tipMs && historical
     ? new Date(tipMs).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })
     : ageS != null ? dur(ageS) : '—');
-  setText('[data-s="lastblk"]', !tipMs ? (state.status ? 'No block applied yet' : '') : historical ? 'Historical chain data' : 'Since this block was mined');
+  // Without a tip, only the height tells an empty chain from a failed read.
+  setText('[data-s="lastblk"]', !tipMs ? (displayHeight() === 0 ? 'No block applied yet' : '') : historical ? 'Historical chain data' : 'Since this block was mined');
   const started = state.info?.started_at_unix_ms;
   if (started) {
     setText('[data-k="up"]', dur(Math.max(0, Math.floor((Date.now() - started) / 1000))));
@@ -251,10 +252,9 @@ export function mount(el) {
   }
   renderBody();
   if (state.status) onFast({ status: state.status, info: state.info });
-  // Node identity is static config — fetch once on mount. Render from
-  // the cached copy first so a re-entry doesn't flash empty.
+  // onSlow() reads the identity. Render the cached copy first so a re-entry
+  // doesn't flash empty.
   if (state.identity) renderIdentity();
-  else fetchIdentity();
   blocksWs.start();
   startDerivedTick();
 }
@@ -270,10 +270,13 @@ export function onHide() {
   stopDerivedTick();
 }
 
-// ---- node identity strip (static, fetched once on mount) ----
+// ---- node identity strip ----
+// Settings of the node change only with a restart, so its process answers once.
+const oncePerProcess = (name, read) => every(name, Infinity, state.info?.started_at_unix_ms, read);
 async function fetchIdentity() {
-  const id = await api.identity();
-  if (id) state.identity = id;
+  const id = await oncePerProcess('identity', api.identity);
+  if (!id || id === state.identity) return;
+  state.identity = id;
   renderIdentity();
 }
 
@@ -433,10 +436,7 @@ function paintSync(phase, guidance, applied, stall) {
       : phase.step ? `Sync step ${phase.step} of ${phase.steps}` : 'Catching up';
   }
   if (s?.sync_state === 'stalled' && stall === 'checking') label = 'Checking progress';
-  if (tone === 'at_tip') {
-    const index = indexView({ indexer: state._slow?.indexer, health: state._slow?.indexerHealth, identity: state.identity, applied });
-    copy = index.state === 'done' || index.state === 'progress' ? 'Blocks and search index are current.' : `Blocks are current. Search index: ${index.label.toLowerCase()}. ${index.note}`;
-  }
+  if (tone === 'at_tip') copy = tipCopy({ ...state._slow, identity: state.identity, applied });
   if (s?.bootstrap?.popow_phase === 'abandoned') copy = `The snapshot shortcut was abandoned: ${s.bootstrap.popow_abandon_reason || 'the chain proof could not be applied'}. Ordinary header sync continues.`;
   if (state.reachable === false) {
     const last = s ? ' These are the last values it sent.' : '';
@@ -578,14 +578,9 @@ async function every(name, ms, version, read) {
   return value;
 }
 
-// The event feed is a bounded ring; after the first read only new entries are sent.
-async function readEvents() {
-  const known = state._slow?.events;
-  const fresh = await api.events(known?.latestSeq || 0);
-  if (!fresh || !known) return fresh;
-  if (fresh.latestSeq < known.latestSeq) return api.events();
-  return { ...fresh, events: [...known.events, ...(fresh.events || []).filter((e) => e.seq > known.latestSeq)].slice(-256) };
-}
+// Names the applied chain for the reads that change with it. A reorg can replace
+// blocks and leave the height as it was.
+const chainVersion = () => `${displayHeight()}:${state.status?.reorgs_total}`;
 
 function rentInView() {
   const box = root?.querySelector('.ov-rent')?.getBoundingClientRect();
@@ -593,24 +588,24 @@ function rentInView() {
 }
 
 export async function onSlow() {
-  if (!state.identity) await fetchIdentity();
+  await fetchIdentity();
   const miningOn = !!state.identity?.mining;
   if (miningOn) fetchOwnPk(true);
   const atTip = state.status?.sync_state === 'at_tip';
-  const height = displayHeight();
+  const chain = chainVersion();
   const [tip, position, sync, indexer, indexerHealth, mempool, recent, host, events, candidate, rewardAddr] =
     await Promise.all([
-      every('tip', atTip ? 30_000 : 3_000, height, api.tip),
+      every('tip', atTip ? 30_000 : 3_000, chain, api.tip),
       every('position', atTip ? 60_000 : 8_000, null, api.chainPosition),
       api.sync(),
       api.indexedHeight(),
       api.indexerStatus(),
       every('mempool', 8_000, state.status?.mempool_size, api.mempoolSummary),
-      every('recent', 60_000, atTip ? height : Math.floor(Date.now() / 8_000), () => api.recentBlocks(10)),
+      every('recent', 60_000, atTip ? chain : Math.floor(Date.now() / 8_000), () => api.recentBlocks(10)),
       every('host', 20_000, null, api.host),
-      every('events', 8_000, null, readEvents),
+      every('events', 8_000, state.info?.started_at_unix_ms, () => readEvents(state.info?.started_at_unix_ms)),
       miningOn ? api.miningCandidate() : null,
-      miningOn && !state.miningReward ? api.miningRewardAddress() : null,
+      miningOn ? oncePerProcess('reward', api.miningRewardAddress) : null,
     ]);
   if (position) state.position = position;
   if (tip) state.tip = tip;
@@ -635,13 +630,13 @@ export async function onSlow() {
   // cadence would hammer a 720-header fold for data that only changes
   // per block (same discipline as refreshChartData).
   if (miningOn) {
-    const mtip = tip?.best_full_block?.height ?? 0;
-    if (mtip && mtip !== state.minerStatsAt) {
-      state.minerStatsAt = mtip;
+    const mtip = tip?.best_full_block;
+    if (mtip?.height && mtip.header_id !== state.minerStatsAt) {
+      state.minerStatsAt = mtip.header_id;
       api.minerStats(720).then((s) => {
         if (s) state.minerStats = s;
       });
-      api.emissionAt(mtip).then((e) => {
+      api.emissionAt(mtip.height).then((e) => {
         if (e) state.emission = e;
       });
     }
@@ -671,11 +666,12 @@ export async function onSlow() {
   // Without /sync the header step cannot be told from the block step.
   state._slow = { sync: sync ?? kept.sync, indexer, indexerHealth, mempool: mempool ?? kept.mempool, recent: recent ?? kept.recent, host: host ?? kept.host, events: events ?? kept.events };
   renderBody();
-  const rent = { tip: tip?.best_full_block, indexer: indexerHealth, identity: state.identity, reachable: state.reachable };
+  const rent = { tip: tip?.best_full_block, reorgs: state.status?.reorgs_total, indexer: indexerHealth, identity: state.identity, reachable: state.reachable };
   const forecast = rentSource.get();
   // Reading the rent window costs about a megabyte, so it happens only while the
-  // panel is on screen. The source itself limits how often.
-  if (rentAccess(rent) || rentInView()) {
+  // panel is on screen, and only once the count of reorgs that the totals are
+  // kept by is known. The source itself limits how often.
+  if (rentAccess(rent) || (state.status && rentInView())) {
     rentSource.refresh(rent).then((next) => { if (next !== forecast) renderBody(); });
   }
   // Charts view: refresh the server-history series when the tip advanced.
@@ -762,8 +758,11 @@ function renderBody() {
   // Keyboard-safe rebuild: replacing the subtree while focus is inside it
   // dumps the user's focus to <body> on every 4s tick (the body now holds
   // links — recent blocks, mining reward, event heights). Defer the rebuild
-  // to the next tick instead; one stale tick loses to keyboard usability.
-  if (host.contains(document.activeElement) || host.querySelector('.ov-block-bar:hover')) return;
+  // until the focus has left; stale figures lose to keyboard usability. But the
+  // button that asks for the operator key goes once the key is accepted.
+  const focused = host.contains(document.activeElement) ? document.activeElement : null;
+  const answered = focused?.matches('.mining-work > button') && !miningWorkState(state.miningWork).authorize;
+  if (!answered && (focused || host.querySelector('.ov-block-bar:hover'))) return;
   const workDetailsOpen = host.querySelector('.mining-work__details')?.open || false;
   const rentDetailsOpen = host.querySelector('.ov-rent__explanation')?.open || false;
   host.replaceChildren();

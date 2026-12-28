@@ -689,6 +689,17 @@ pub fn read_ca_file(path: &Path) -> Result<Vec<reqwest::Certificate>, ConfigErro
     Ok(certificates)
 }
 
+/// Whether only the owner can access a credential file.
+///
+/// systemd gives a service with a dynamic user access to its credentials through
+/// an ACL on files that root owns. `stat` then reports the ACL mask as the group
+/// bits, mode 0440, so group read is accepted for exactly that case.
+#[cfg(unix)]
+fn is_private(mode: u32, uid: u32, gid: u32, from_systemd: bool) -> bool {
+    let shared = mode & 0o077;
+    shared == 0 || (from_systemd && shared == 0o040 && uid == 0 && gid == 0)
+}
+
 pub fn read_api_key(path: &Path) -> Result<ApiKey, ConfigError> {
     let metadata = fs::symlink_metadata(path)
         .map_err(|error| ConfigError::ApiKeyPermissions(format!("{}: {error}", path.display())))?;
@@ -719,8 +730,15 @@ pub fn read_api_key(path: &Path) -> Result<ApiKey, ConfigError> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o077 != 0 {
+        use std::os::unix::fs::MetadataExt;
+        let directory = std::env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
+        let from_systemd = directory.is_some() && path.parent() == directory.as_deref();
+        if !is_private(
+            metadata.mode(),
+            metadata.uid(),
+            metadata.gid(),
+            from_systemd,
+        ) {
             return Err(ConfigError::ApiKeyPermissions(format!(
                 "{} must not be accessible by group or other users",
                 path.display()
@@ -1245,6 +1263,21 @@ mod tests {
                 "unexpected error: {error}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn group_read_is_accepted_only_on_credentials_from_systemd() {
+        // LoadCredential= with DynamicUser=: root:root, mode 0440 (the ACL mask).
+        assert!(is_private(0o100440, 0, 0, true));
+        assert!(!is_private(0o100440, 0, 0, false));
+        assert!(!is_private(0o100440, 1000, 0, true));
+        assert!(!is_private(0o100440, 0, 1000, true));
+        for mode in [0o100444, 0o100460, 0o100450, 0o100640 | 0o004] {
+            assert!(!is_private(mode, 0, 0, true), "{mode:o}");
+        }
+        assert!(is_private(0o100600, 1000, 1000, false));
+        assert!(!is_private(0o100640, 1000, 1000, false));
     }
 
     #[cfg(unix)]

@@ -1,5 +1,5 @@
 // Authenticated queue management. Signed imports never use public submission.
-import { decimal, refusalText } from './wallet-transaction.js';
+import { decimal, refusalText, retriedText } from './wallet-transaction.js';
 
 const node = (tag, text, attrs = {}) => {
   const result = document.createElement(tag);
@@ -34,14 +34,14 @@ export function createPrivateMiningQueue(host, { api, active = () => true }) {
     node('p', 'These transactions wait for your own block. Their inputs stay reserved while waiting. Cancellation and expiry withdraw local mining work; transactions become public when a mined block is published.', { class: 'wb-note' }),
     refresh, status, items, importForm);
 
-  function error(response) {
-    return response?.data?.error?.detail || refusalText(response, 'Private queue request failed.');
+  function error(response, text = refusalText) {
+    return response?.data?.error?.detail || text(response, 'Private queue request failed.');
   }
   async function load() {
     const current = ++version;
     const response = await api.privateTransactions();
     if (disposed || !active() || current !== version) return;
-    if (!response?.ok) { status.textContent = error(response); items.replaceChildren(); return; }
+    if (!response?.ok) { status.textContent = error(response, retriedText); items.replaceChildren(); return; }
     const list = response.data?.items;
     if (!Array.isArray(list)) { status.textContent = 'The node returned an invalid queue response.'; return; }
     status.textContent = list.length ? `${list.length} private transaction${list.length === 1 ? '' : 's'}` : 'No private transactions yet.';

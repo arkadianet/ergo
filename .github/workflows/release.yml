@@ -1,12 +1,19 @@
 name: Release binaries
 
 # Triggered by pushing a tag of the form `v*` (e.g. `v0.3.0`), or manually via
-# workflow_dispatch with a `tag` input. Builds ergo-node + ergo-wallet + ergo-walletd for
+# workflow_dispatch with a `tag` input, started from that same tag: provenance
+# names the ref and commit that a run started from. Builds ergo-node + ergo-wallet + ergo-walletd for
 # Linux (glibc + static musl), macOS, and Windows on x86_64, plus native
 # Linux glibc and macOS ARM64. For each platform
 # it packages one combined `.tar.gz` / `.zip` archive (all programs + README +
 # config + operating docs + licenses). Publication validates all six receipts,
-# then uploads only those archives, SHA256SUMS and release.json (eight assets).
+# repackages the two Linux glibc archives as .deb files, and uploads the archives,
+# packages, SHA256SUMS and release.json (ten assets) with build provenance.
+# Nothing is published unless signing the provenance succeeds.
+#
+# Container images follow once the release is out, and only when the repository
+# variable RELEASE_IMAGE names one, such as ghcr.io/OWNER/NAME. docs/releasing.md
+# describes the settings.
 on:
   push:
     tags:
@@ -14,7 +21,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Tag to build + publish (e.g. v0.3.0)'
+        description: 'Tag to build + publish (e.g. v0.3.0); also choose it under "Use workflow from"'
         required: true
         type: string
 
@@ -34,6 +41,7 @@ jobs:
     outputs:
       tag: ${{ steps.release.outputs.tag }}
       sha: ${{ steps.release.outputs.sha }}
+      version: ${{ steps.release.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -96,10 +104,7 @@ jobs:
         if: matrix.target == 'x86_64-unknown-linux-musl'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: release-${{ matrix.target }}
-
+      # No build cache: other workflows can write to it, and these binaries are published.
       - name: Build release binaries
         run: cargo build --locked --profile dist --bin ergo-node --bin ergo-wallet --bin ergo-walletd --features ergo-wallet/cli --target ${{ matrix.target }}
 
@@ -117,12 +122,40 @@ jobs:
             release-artifacts/internal/*
           if-no-files-found: error
 
+  packages:
+    name: Start the packages (${{ matrix.target }})
+    needs: [resolve, build]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-${{ matrix.target }}
+          path: artifact
+      - name: Container image, Compose file and Debian package
+        run: sudo scripts/smoke-packages.sh "artifact/public/ergo-${{ matrix.target }}.tar.gz"
+
   publish:
     name: Publish GitHub Release
-    needs: [resolve, validate, validate-cost-ledger, build]
+    needs: [resolve, validate, validate-cost-ledger, build, packages]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      # Provenance only. No step here runs a build script or a third-party action.
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -143,7 +176,7 @@ jobs:
           RELEASE_SHA: ${{ needs.resolve.outputs.sha }}
         run: python scripts/release.py verify
 
-      - name: Aggregate and verify exactly eight public assets
+      - name: Aggregate and verify exactly ten public assets
         working-directory: src
         env:
           RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
@@ -193,15 +226,110 @@ jobs:
           python scripts/release.py verify-assets --input ../public
           python scripts/release.py verify
 
-      - name: Create / update release
-        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
+      - name: Attest build provenance of every asset
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          tag_name: ${{ needs.resolve.outputs.tag }}
-          name: ${{ needs.resolve.outputs.tag }}
-          # Pre-1.0 releases are pre-release only when the tag carries an
-          # -alpha / -beta / -rc suffix.
-          prerelease: ${{ contains(needs.resolve.outputs.tag, '-') }}
-          body_path: ${{ steps.notes.outputs.path }}
-          overwrite_files: false
-          fail_on_unmatched_files: true
-          files: public/*
+          subject-path: public/*
+
+      # Uploads to a draft first; a published release only gets its missing files.
+      - name: Create or complete the release
+        working-directory: src
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          NOTES: ${{ steps.notes.outputs.path }}
+        run: python scripts/release.py publish --input ../public ${NOTES:+--notes "../$NOTES"}
+
+  image:
+    name: Publish image (${{ matrix.arch }})
+    if: vars.RELEASE_IMAGE != ''
+    needs: [resolve, publish]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            arch: arm64
+    env:
+      IMAGE: ${{ vars.RELEASE_IMAGE }}
+      VERSION: ${{ needs.resolve.outputs.version }}
+      SHA: ${{ needs.resolve.outputs.sha }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-${{ matrix.target }}
+          path: artifact
+      - name: Log in to the registry
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: echo "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - name: Package the released binaries
+        run: |
+          if docker buildx imagetools inspect "$IMAGE:$VERSION" > /dev/null 2>&1; then
+            echo "::error::$IMAGE:$VERSION is already published"
+            exit 1
+          fi
+          mkdir context
+          tar -xzf "artifact/public/ergo-${{ matrix.target }}.tar.gz" -C context
+          docker build --provenance=false -t "$IMAGE:$VERSION-$ARCH" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$SHA" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label "org.opencontainers.image.licenses=MIT OR Apache-2.0" \
+            context
+          docker push "$IMAGE:$VERSION-$ARCH"
+
+  image-index:
+    name: Publish multi-platform image
+    needs: [resolve, image]
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      IMAGE: ${{ vars.RELEASE_IMAGE }}
+      VERSION: ${{ needs.resolve.outputs.version }}
+    steps:
+      - name: Log in to the registry
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: echo "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      # VERSION is the tag that users pull. It appears only after the image it
+      # names has been signed; a failed signing step leaves it unset.
+      - name: Join both platforms
+        id: index
+        run: |
+          docker buildx imagetools create -t "$IMAGE:$VERSION-index" "$IMAGE:$VERSION-amd64" "$IMAGE:$VERSION-arm64"
+          digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION-index" --format '{{json .Manifest}}' | jq -er .digest)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Attest build provenance of the image
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.index.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+      - name: Publish the signed image under the version tag
+        env:
+          DIGEST: ${{ steps.index.outputs.digest }}
+        run: |
+          docker buildx imagetools create -t "$IMAGE:$VERSION" "$IMAGE@$DIGEST"
+          published=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -er .digest)
+          if [ "$published" != "$DIGEST" ]; then
+            echo "::error::$IMAGE:$VERSION is $published, not the signed $DIGEST"
+            exit 1
+          fi
+          echo "Published \`$IMAGE:$VERSION@$DIGEST\`" >> "$GITHUB_STEP_SUMMARY"
+          docker logout ghcr.io
+          if ! docker buildx imagetools inspect "$IMAGE:$VERSION" > /dev/null 2>&1; then
+            echo "::warning::$IMAGE is not public yet. Change the package's visibility on GitHub; see docs/releasing.md."
+          fi

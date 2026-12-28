@@ -1,0 +1,22 @@
+#!/bin/sh
+set -e
+
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload || true
+fi
+if [ "$1" = purge ]; then
+    if [ -e /etc/systemd/system/ergo-node.service ]; then
+        echo "ergo-node: /etc/ergo-node/node.toml was kept for the unit in /etc/systemd/system."
+    else
+        rm -f /etc/ergo-node/node.toml
+        if [ -d /etc/ergo-node ]; then
+            rmdir --ignore-fail-on-non-empty /etc/ergo-node
+        fi
+    fi
+    # Wallet data can hold the only copy of a seed, so nothing here deletes it.
+    for dir in /var/lib/ergo-node /var/lib/ergo-walletd /etc/ergo-node /etc/ergo-walletd; do
+        if [ -e "$dir" ]; then
+            echo "ergo-node: $dir was kept. Delete it yourself when you no longer need it."
+        fi
+    done
+fi

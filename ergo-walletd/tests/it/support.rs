@@ -1,12 +1,18 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use ergo_wallet_service::{
     BlocksSinceRequest, BlocksSinceResponse, ChainBlock, ChainClient, ChainClientError,
     ChainSnapshot, CommittedTip, SubmitRequest, SubmitResponse, UtxoLookup, WalletRead,
     WalletStore, WalletStoreError, WalletWrite,
 };
+
+/// How long a test waits for something that takes milliseconds on an idle
+/// machine, such as an answer from its own daemon. A machine that is busy with
+/// a build still gets there; a daemon that hangs still fails the test.
+pub const PATIENCE: Duration = Duration::from_secs(60);
 
 pub struct FakeChain {
     pub tip: CommittedTip,

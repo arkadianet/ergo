@@ -560,7 +560,7 @@ Consequences:
   network.** Binding `0.0.0.0` with `public_bind = true` makes
   transaction submission and `/metrics` world-callable.
   For remote operator access, prefer binding loopback and fronting the
-  node with an authenticated reverse proxy. On a public bind, transaction
+  node with an authenticated reverse proxy ([example](reverse-proxy.md)). On a public bind, transaction
   submissions are automatically charged against the shared
   `global_cost_budget` (not `local_reserved_cost_budget`) so an
   unauthenticated flood on this surface cannot exhaust the reserve the
@@ -579,7 +579,8 @@ Consequences:
   one there too (burst 1000, refill 200 tokens/second). Direct local operator access also loses its
   loopback exemption and shares those buckets when using the same peer IP. Apply
   per-client rate limits at the proxy, size aggregate traffic for this budget,
-  and raise it in `[api.limits]` for a busy public node.
+  and raise it in `[api.limits]` for a busy public node; see
+  [operator controls](operator-controls.md).
 - **Realtime connections also share the proxy's peer IP.** The fixed
   `MAX_SOCKETS_PER_IP = 16` cap applies across all proxied clients using that
   IP, including direct local connections from that IP. This socket cap uses

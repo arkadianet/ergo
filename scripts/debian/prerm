@@ -1,0 +1,13 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+    for unit in ergo-walletd.service ergo-node.service; do
+        # A unit installed by hand in /etc runs other programs: leave it alone.
+        case "$(systemctl show --property=FragmentPath --value "$unit")" in
+            /usr/lib/systemd/system/* | /lib/systemd/system/*)
+                # Waits for the graceful shutdown that the unit allows.
+                systemctl disable --now "$unit" || true ;;
+        esac
+    done
+fi

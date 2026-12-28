@@ -1,4 +1,4 @@
-import { ergText, num } from './format.js';
+import { ergText, num, counted } from './format.js';
 
 const STORAGE_PERIOD = 1_051_200;
 export const RENT_WINDOW = 720;
@@ -79,7 +79,7 @@ export async function loadRentForecast(api, tip) {
   if (tipKey(after?.best_full_block) !== tipKey(tip)) return { state: 'changed' };
   const blocked = rentAccess({ tip, indexer });
   if (blocked) return { state: blocked };
-  try { return { state: 'ready', ...summarizeRent(rows, tip.height), asOf: Date.now() }; }
+  try { return { state: 'ready', ...summarizeRent(rows, tip.height), headerId: tip.header_id, asOf: Date.now() }; }
   catch { return { state: 'unavailable' }; }
 }
 
@@ -94,13 +94,21 @@ function passing(blocked, { tip, indexer }) {
 // A completed scan is good for `refreshMs`; the totals name their block. A
 // failed one retries after a pause. The last totals stay up through a refresh, a
 // failed read or a briefly lagging index, but not beyond three refresh periods,
-// and never once the index is halted, disabled, incomplete or unreachable.
+// and never once the index is halted, disabled, incomplete or unreachable, or
+// once a reorg may have replaced their block. `reorgs` in the context is the
+// node's count of them.
 export function createRentSource(api, { refreshMs = REFRESH_MS } = {}) {
   let value = { state: 'idle' }, key = null, pending = null, generation = 0, attemptedAt = 0;
   const keepable = () => value.state === 'ready' && Date.now() - value.asOf < 3 * refreshMs;
+  const replaced = ({ tip, reorgs }) => value.state === 'ready' &&
+    (reorgs !== value.reorgs || (tip?.height <= value.height && tip.header_id !== value.headerId));
   return {
     get: () => value,
     refresh(context) {
+      if (replaced(context)) {
+        generation++; key = null; pending = null;
+        value = { state: 'loading' };
+      }
       const blocked = rentAccess(context);
       if (blocked) {
         if (keepable() && passing(blocked, context)) return Promise.resolve(value);
@@ -121,7 +129,7 @@ export function createRentSource(api, { refreshMs = REFRESH_MS } = {}) {
       pending = loadRentForecast(api, context.tip).catch(() => ({ state: 'unavailable' })).then((result) => {
         if (generation === request) {
           const transient = ['changed', 'busy', 'unavailable', 'limited', 'syncing'].includes(result.state);
-          if (!(transient && keepable())) value = result;
+          if (!(transient && keepable())) value = { ...result, reorgs: context.reorgs };
           pending = null;
         }
         return value;
@@ -166,8 +174,8 @@ export function rentForecastView(forecast, detailsOpen = false) {
     cell.append(e('span', 'ov-rent__label', label), e('strong', 'ov-rent__value', value), e('span', 'ov-rent__detail', detail));
     metrics.append(cell);
   };
-  metric(ready ? `Maturing at block ${num(forecast.fromHeight)}` : 'Maturing at the next block', ready ? amount(forecast.next.rent) : '—', ready ? `${num(forecast.next.boxes)} boxes · ${num(forecast.next.tokens)} distinct tokens` : 'Newly eligible at the next local height');
-  metric('Maturing within 720 blocks', ready ? amount(forecast.window.rent) : '—', ready ? `${num(forecast.window.boxes)} boxes · to block ${num(forecast.toHeight)}` : 'Includes the next block');
+  metric(ready ? `Maturing at block ${num(forecast.fromHeight)}` : 'Maturing at the next block', ready ? amount(forecast.next.rent) : '—', ready ? `${counted(forecast.next.boxes, 'box', 'boxes')} · ${counted(forecast.next.tokens, 'distinct token')}` : 'Newly eligible at the next local height');
+  metric('Maturing within 720 blocks', ready ? amount(forecast.window.rent) : '—', ready ? `${counted(forecast.window.boxes, 'box', 'boxes')} · to block ${num(forecast.toHeight)}` : 'Includes the next block');
   metric('Tokens in those boxes', ready ? num(forecast.window.tokens) : '—', 'Distinct token IDs within 720 blocks');
   root.append(head, metrics);
   if (!ready) root.append(e('p', 'ov-rent__notice', states[forecast?.state]?.[1] || states.unavailable[1]));
@@ -176,7 +184,7 @@ export function rentForecastView(forecast, detailsOpen = false) {
   details.append(e('summary', null, 'Eligibility estimates · how to read these figures'));
   details.append(e('p', null, 'Newly eligible boxes only; already-overdue rent is excluded. The 720-block window includes the next block. Amounts use currently unspent boxes and the node’s latest known storage-rent parameters. Spending or parameter changes can alter them; collection is not guaranteed.'));
   details.append(e('p', null, 'Distinct tokens counts each token ID once across the window, including tokens in boxes that are impractical to collect. It measures token types held in those boxes, not token units or a guaranteed miner payout. Rent amounts use the node’s collectable estimate before transaction costs.'));
-  if (ready && forecast.excluded) details.append(e('p', null, `${num(forecast.excluded)} boxes flagged as impractical to collect contribute no ERG to the estimate.`));
+  if (ready && forecast.excluded) details.append(e('p', null, `${counted(forecast.excluded, 'box is', 'boxes are')} flagged as impractical to collect and left out of the ERG estimate.`));
   root.append(details);
   return root;
 }

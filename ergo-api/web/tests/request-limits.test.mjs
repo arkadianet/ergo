@@ -2,7 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 globalThis.location = { search: '' };
-globalThis.sessionStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+let key = null;
+globalThis.sessionStorage = { getItem: (name) => (name === 'ergo.apikey' ? key : null), setItem() {}, removeItem() {} };
 const { api, noteAnswer, requestsLimited, lookupJson } = await import('../js/api-client.js');
 
 function answer(status, body, headers = {}) {
@@ -24,6 +25,35 @@ test('a polled read waits as long as a 429 says; a lookup does not', async () =>
   assert.equal(asked.length, 3);
 });
 
+test('an index status the reader asked for is sent in spite of the wait', async () => {
+  answer(429, { reason: 'rate-limited' }, { 'retry-after': '60' });
+  await api.indexedHeight(true);
+  const asked = answer(200, { status: 'caughtUp' });
+  assert.equal(await api.indexedHeight(), null);
+  assert.deepEqual(await api.indexedHeight(true), { status: 'caughtUp' });
+  assert.equal(asked.length, 1);
+  assert.deepEqual(await api.indexedHeight(), { status: 'caughtUp' }, 'the answer ends the wait');
+});
+
+test('an operator key ends the wait of polled reads and the note about it', async () => {
+  answer(429, { reason: 'rate-limited' }, { 'retry-after': '300' });
+  await api.tip();
+  key = 'operator-key';
+  assert.equal(requestsLimited(), false);
+  // A refusal that was on its way when the key was entered says nothing about it.
+  let refuse;
+  globalThis.fetch = () => new Promise((resolve) => { refuse = () => resolve(new Response('{}', { status: 429, headers: { 'retry-after': '300' } })); });
+  key = null;
+  const late = lookupJson('/api/v1/tip').catch(() => null);
+  key = 'operator-key';
+  refuse();
+  await late;
+  const asked = answer(200, { best_full_block: null });
+  assert.deepEqual(await api.tip(), { best_full_block: null });
+  assert.equal(asked.length, 1);
+  key = null;
+});
+
 test('an answer ends the wait, and an old refusal is not reported for ever', () => {
   const refused = { status: 429, headers: new Headers({ 'retry-after': '2' }) };
   const now = 1_000_000_000_000_000;
@@ -42,6 +72,9 @@ test('storage-rent pages report the limit instead of a failure', async () => {
 test('a failed status read rejects with its code', async () => {
   answer(500, { reason: 'internal-error' });
   await assert.rejects(api.status(), { status: 500 });
+  // A proxy or another program that has no such route is not a node.
+  answer(404, { reason: 'not-found' });
+  await assert.rejects(api.status(), { status: 404 });
 });
 
 test('a node without a search index is not asked about it on every tick', async () => {

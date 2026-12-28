@@ -56,11 +56,14 @@ export async function pkToAddress(pk) {
 // Own-node mining pk (what external miners mine to). The route 404s on
 // non-mining nodes and needs the operator key unless the node opens its mining
 // reads, so without a key it is asked only where mining is known to be on. The
-// answer is remembered for the session, null when absent.
+// answer is remembered until the node restarts, null when absent.
 let ownPk; // undefined = not probed yet; null = probed, none
 let ownPkInflight = null;
 export function ownPkHex() {
   return ownPk || null;
+}
+export function forgetOwnPk() {
+  ownPk = undefined;
 }
 export function isOwnPk(pk) {
   return !!pk && !!ownPk && pk === ownPk;

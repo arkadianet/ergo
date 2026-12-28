@@ -1,0 +1,33 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = configure ]; then
+    # Not a dpkg conffile: every operator edits this file, and dpkg would then ask
+    # about it on each upgrade and over a configuration installed by hand.
+    config=/etc/ergo-node/node.toml
+    if [ ! -e "$config" ] && [ ! -L "$config" ]; then
+        # An existing directory keeps its mode.
+        [ -d /etc/ergo-node ] || install -d -m 0755 /etc/ergo-node
+        install -m 0644 /usr/share/ergo-node/node.toml "$config"
+    fi
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload || true
+    fi
+    if [ -z "$2" ] && [ ! -e /etc/systemd/system/ergo-node.service ]; then
+        echo "ergo-node: installed but not started. Review $config, then run:"
+        echo "ergo-node:   systemctl enable --now ergo-node"
+    fi
+    for unit in ergo-node ergo-walletd; do
+        if [ -e "/etc/systemd/system/$unit.service" ]; then
+            echo "ergo-node: /etc/systemd/system/$unit.service was installed by hand and hides this"
+            echo "ergo-node: package's unit. To run the packaged program, delete that file, then run:"
+            echo "ergo-node:   systemctl daemon-reload && systemctl reenable $unit && systemctl restart $unit"
+        elif [ -n "$2" ] && [ -d /run/systemd/system ] && systemctl is-active --quiet "$unit"; then
+            echo "ergo-node: $unit still runs the previous version. Read the changelog, then run:"
+            echo "ergo-node:   systemctl restart $unit"
+        fi
+        if [ -e "/usr/local/bin/$unit" ]; then
+            echo "ergo-node: /usr/local/bin/$unit was installed by hand and comes first in the shell's path."
+        fi
+    done
+fi

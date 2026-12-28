@@ -37,27 +37,87 @@ tag/version/SHA and successful smoke results. It checks actual archive sizes,
 archive and executable hashes, required contents and internal release metadata,
 rejecting duplicate names, unsafe members, missing targets and unexpected files.
 
-Only eight assets are published: the six combined archives, `release.json`
-and `SHA256SUMS`. There are no bare binaries, per-file `.sha256` sidecars or
+Ten assets are published: the six combined archives, two `.deb` packages,
+`release.json` and `SHA256SUMS`. There are no bare binaries, per-file `.sha256` sidecars or
 per-target public manifests, and no transition files. Release-wide `release.json`
 (schema version 1) has `tag`, `version`, `sha` and a `targets` map. Each target
 entry gives `archive`, `size` in bytes, `sha256` and `executables` keyed by name
-with internal `sha256` values. `SHA256SUMS` has seven rows: the archives and
-`release.json`, sorted by basename with exactly two spaces after each lowercase
+with internal `sha256` values. A `packages` map, keyed by Debian architecture,
+gives the `file`, `target`, `size` and `sha256` of each `.deb`.
+`SHA256SUMS` has nine rows: the archives, the packages and `release.json`, sorted by basename with exactly two spaces after each lowercase
 hex digest and LF line endings. It never hashes itself. Manifest archive hashes
 must match the checksum rows. See the [binary quickstart](release-quickstart.md)
 for checking only the platform files you downloaded.
 
 The publishing job uses the validated source commit and rejects a tag that
 has moved or disappeared from origin, including a final check immediately before
-publication. Do not retarget published release tags. Existing release downloads
+publication. Files are uploaded to a draft, which is published when it is
+complete; this also works with GitHub's immutable releases. Do not retarget published release tags. Existing release downloads
 are left intact; updaters using bare names must switch to the combined archive.
 Reruns compare existing asset names, sizes and downloaded hashes before upload;
 identical files are retained, missing files may be uploaded, and conflicting or
 unexpected assets require a new tag or a maintainer recovery procedure.
 
+`scripts/debian_package.py` writes each `.deb` from a validated archive and
+compiles nothing; the files in `scripts/debian/` go into the package. It refuses
+programs that need a newer glibc than Ubuntu 22.04 has. Before
+publication, `scripts/smoke-packages.sh` starts the container image, the Compose
+file and the `.deb` on both Linux architectures.
+
+## Provenance
+
+The publishing job attests every asset with GitHub's build provenance before it
+creates the release, so nothing is published when signing fails. This needs no
+secret and no setting. Only the publishing job and the last image job can request
+the signing identity, and neither runs a build script or a third-party action.
+Release builds use no shared cache. Provenance names the ref and commit that the
+run started from, so a run that did not start from the release tag is refused.
+Users check a file as shown in the [binary quickstart](release-quickstart.md).
+
+## Container image
+
+Image jobs run after the GitHub release exists, and only when the repository
+variable `RELEASE_IMAGE` holds an image name in lower case, such as
+`ghcr.io/arkadianet/ergo-node`. Without it they are skipped and the release is
+complete. They package the released Linux binaries with `deploy/Dockerfile.release`
+and push `VERSION-amd64` and `VERSION-arm64`, join both as `VERSION-index`, attest
+that image, and only then give it the tag `VERSION`. If a step fails, re-run the
+failed jobs; the release itself is not affected. An existing `VERSION` tag is never
+replaced, and there is no `latest` tag.
+
+The jobs log in to `ghcr.io` with the workflow's own token; another registry
+needs its own login step. After the first image, open the package's page
+on GitHub and check under **Package settings** that it is public and connected to
+this repository. The last job warns when the image cannot be read without an
+account. Users verify an image with:
+
+```sh
+gh attestation verify oci://IMAGE@sha256:DIGEST --repo arkadianet/ergo \
+  --signer-workflow arkadianet/ergo/.github/workflows/release.yml --source-ref refs/tags/vVERSION
+```
+
+## Repository settings
+
+Archives, packages and provenance need no setting. These are optional:
+
+| Setting on GitHub | Effect |
+|---|---|
+| **Settings → Secrets and variables → Actions → Variables**: `RELEASE_IMAGE` | Publishes the container image. |
+| **Settings → Rules → Rulesets**: a tag ruleset for `v*` with **Restrict updates** and **Restrict deletions** | Nobody can move or delete a release tag. |
+| **Settings → General → Releases**: **Enable release immutability** | The files of later releases cannot be changed. A release with a missing file then needs a new tag. |
+
+## Conformance
+
+`scripts/santa.sh` grades a commit against the SANTA vectors, and CI runs it on
+every pull request. The suite and its runner are pinned by commit in that script.
+The runner grades six of the suite's seven tiers; it has no transaction tier yet.
+To move a pin, change it, run the script, and commit the change alone.
+
+## Cutting a release
+
 To cut a release, update the workspace version and changelog, merge the change,
-and push its matching tag. A manual run accepts the same tag; it does not bypass
+and push its matching tag. A manual run has to start from that same tag, for example
+`gh workflow run release.yml --ref v1.2.3 -f tag=v1.2.3`; it does not bypass
 validation. Tool versions are in `rust-toolchain.toml` (stable compiler) and
 `.github/ci-tools.toml` (auditors, nextest and the tested fuzz nightly).
 Dependabot proposes Cargo and immutable GitHub Action pin updates. Review tool

@@ -29,8 +29,10 @@ let tip = null;
 let stats = null; // minerStats for the selected window
 let emission = null;
 let recentRows = [];
-let lastFetchTip = 0;
-let lastRecentTip = 0;
+// Ids of the tips the figures below were read for. A reorg can replace a tip
+// at the same height.
+let lastFetchTip = null;
+let lastRecentTip = null;
 let distWindow = 720;
 const TOP_MINERS = 10;
 const MINER_PAGE = 25;
@@ -176,8 +178,13 @@ async function refetchStats() {
   }
 }
 
-export function onFast({ status }) {
+export function onFast({ status, info: node }) {
   if (status) syncing = status.sync_state !== 'at_tip';
+  // A restarted node may mine to another address.
+  if (node && node.started_at_unix_ms !== info?.started_at_unix_ms) {
+    info = node;
+    rewardAddr = null;
+  }
 }
 
 export async function onSlow() {
@@ -212,33 +219,40 @@ export async function onSlow() {
 
   // Network statistics are header-based. A historical full-block tip would
   // show an old block reward alongside today's difficulty while syncing.
-  const tipH = tip?.best_header?.height ?? 0;
-  if (tipH && tipH !== lastFetchTip) {
+  const header = tip?.best_header;
+  if (header?.height && header.header_id !== lastFetchTip) {
     const w = distWindow;
     const [s, em] = await Promise.all([
       api.minerStats(w),
-      api.emissionAt(tipH),
+      api.emissionAt(header.height),
     ]);
     // Same window-race guard as refetchStats: don't let a stale-window
     // response (dispatched before a toggle) overwrite the fresh one.
     if (s && w === distWindow) stats = s;
     if (em) emission = em;
-    if (s && em) lastFetchTip = tipH;
+    if (s && em) lastFetchTip = header.header_id;
   }
-  const fullH = tip?.best_full_block?.height ?? 0;
-  if (fullH && fullH !== lastRecentTip) {
+  const applied = tip?.best_full_block;
+  if (applied?.height && applied.header_id !== lastRecentTip) {
     const recent = await api.recentBlocks(32);
-    if (Array.isArray(recent)) { recentRows = recent; lastRecentTip = fullH; }
+    if (Array.isArray(recent)) { recentRows = recent; lastRecentTip = applied.header_id; }
   }
   render();
 }
 
+let drawn = null; // what "Your node" shows now
+
 function renderYourNode() {
-  // Keep an inspected job stable during polling; failures clear stale work.
-  if (els.you.contains(document.activeElement) && candidate?.ok) return;
+  const view = typeof identity?.mining !== 'boolean' ? 'unknown'
+    : !identity.mining ? `guide ${info?.network}` : candidate?.ok ? 'work' : `no work ${candidate?.status} ${candidate?.reason}`;
+  // Keep what the reader is in stable during polling. A rebuild drops the focus,
+  // and the guide never changes. Another view, such as work that is no longer
+  // served or another reason for having none, replaces it at once.
+  if (view === drawn && (!identity?.mining || els.you.contains(document.activeElement))) return;
+  drawn = view;
   const workDetailsOpen = els.you.querySelector('.mining-work__details')?.open || false;
   els.you.replaceChildren();
-  if (!identity || typeof identity.mining !== 'boolean') {
+  if (view === 'unknown') {
     els.you.append(el('p', 'muted', 'Mining configuration unavailable. Retrying…'));
   } else if (!identity.mining) {
     els.you.append(kvNode('Mining', 'Off', 'var(--tx2)'), guideNode());

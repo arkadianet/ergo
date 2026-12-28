@@ -19,19 +19,24 @@ export class ReadError extends Error {
 
 // A node limits how much one client address may ask of some routes and answers
 // 429 above that. A polled read then waits as long as the node says instead of
-// adding to the load; a lookup the reader started is always sent.
-const waits = new Map(); // route -> time from which it may be asked again
+// adding to the load; a lookup the reader started is always sent. An operator key
+// lifts the limit, so a wait holds only for the key it was given to.
+const waits = new Map(); // route -> { until: time from which it may be asked again, key }
 const LIMIT_SHOWN_MS = 15_000;
 const routeOf = (path) => path.split('?')[0];
-export function noteAnswer(path, response, now = Date.now()) {
-  for (const [route, until] of waits) if (until + LIMIT_SHOWN_MS < now) waits.delete(route);
+export function noteAnswer(path, response, now = Date.now(), key = getApiKey()) {
+  for (const [route, { until }] of waits) if (until + LIMIT_SHOWN_MS < now) waits.delete(route);
   if (response.status !== 429) { waits.delete(routeOf(path)); return; }
   const seconds = Number(response.headers?.get('retry-after'));
-  waits.set(routeOf(path), now + 1000 * Math.min(300, Math.max(1, Number.isFinite(seconds) ? seconds : 5)));
+  waits.set(routeOf(path), { until: now + 1000 * Math.min(300, Math.max(1, Number.isFinite(seconds) ? seconds : 5)), key });
 }
-const mustWait = (path, now = Date.now()) => (waits.get(routeOf(path)) ?? 0) > now;
+const applies = (wait) => wait?.key === getApiKey();
+function mustWait(path, now = Date.now()) {
+  const wait = waits.get(routeOf(path));
+  return applies(wait) && wait.until > now;
+}
 // Whether a read was refused for that reason and has not been answered since.
-export const requestsLimited = (now = Date.now()) => [...waits.values()].some((until) => until + LIMIT_SHOWN_MS > now);
+export const requestsLimited = (now = Date.now()) => [...waits.values()].some((wait) => applies(wait) && wait.until + LIMIT_SHOWN_MS > now);
 
 export async function lookupJson(path) {
   const headers = {};
@@ -43,7 +48,7 @@ export async function lookupJson(path) {
   } catch {
     throw new ReadError(0, 'request failed');
   }
-  noteAnswer(path, r);
+  noteAnswer(path, r, Date.now(), key);
   // Failure envelopes carry the reason callers distinguish (auth, index gate).
   const error = r.ok || r.status === 404 ? null : await r.clone().json().catch(() => null);
   report(r.status, false, key, error?.reason);
@@ -66,10 +71,11 @@ async function getJson(path) {
 
 // A node without the search index has no route for its status. That answer holds
 // until the node is restarted with one, so a polled read asks once a minute.
+// `fresh` is for a read the reader started: it is always sent.
 const ABSENT_MS = 60_000;
 const absent = new Map();
 async function getIndexStatus(path, fresh) {
-  if (mustWait(path) || (!fresh && (absent.get(path) ?? 0) > Date.now())) return null;
+  if (!fresh && (mustWait(path) || (absent.get(path) ?? 0) > Date.now())) return null;
   try {
     const status = await lookupJson(path);
     if (status) absent.delete(path);
@@ -196,9 +202,16 @@ function walletPost(path, body) {
   });
 }
 
+// Every node has a status, so "not found" is an error here and not an answer.
+// Rejects with a ReadError, so an error answer is not taken for a lost node.
+async function getStatus() {
+  const status = await lookupJson('/api/v1/status');
+  if (!status) throw new ReadError(404, 'not found');
+  return status;
+}
+
 export const api = {
-  // Rejects with a ReadError, so an error answer is not taken for a lost node.
-  status: () => lookupJson('/api/v1/status'),
+  status: getStatus,
   info: () => getJson('/api/v1/info'),
   sync: () => getJson('/api/v1/sync'),
   // Local heights against the heights peers report.

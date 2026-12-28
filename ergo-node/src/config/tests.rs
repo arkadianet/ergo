@@ -2607,9 +2607,14 @@ fn container_configuration_enables_dns_rebinding_guard() {
 
 #[test]
 fn container_configuration_and_build_context_protect_secrets() {
-    let docker = include_str!("../../../Dockerfile");
-    assert!(docker.contains("install -d -o root -g root -m 0755 /etc/ergo"));
-    assert!(docker.contains("RUN chmod 0444 /etc/ergo/node.toml"));
+    for docker in [
+        include_str!("../../../Dockerfile"),
+        include_str!("../../../deploy/Dockerfile.release"),
+    ] {
+        assert!(docker.contains("install -d -o root -g root -m 0755 /etc/ergo"));
+        assert!(docker
+            .contains("COPY --chmod=0444 deploy/ergo-node.container.toml /etc/ergo/node.toml"));
+    }
     let ignore = include_str!("../../../.dockerignore");
     for pattern in ["**/.claude", "**/keystore", "**/keystores", "**/*.keystore"] {
         assert!(ignore.lines().any(|line| line == pattern));

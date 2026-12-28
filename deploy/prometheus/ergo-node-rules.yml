@@ -1,0 +1,140 @@
+# Prometheus alert rules for ergo-node. docs/metrics.md lists every metric.
+# The rules expect a scrape job named ergo-node. Check changes with:
+#   promtool check rules deploy/prometheus/ergo-node-rules.yml
+#   promtool test rules deploy/prometheus/ergo-node-rules.test.yml
+groups:
+  - name: ergo-node
+    rules:
+      - alert: ErgoNodeDown
+        expr: up{job="ergo-node"} == 0
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.instance }} does not answer /metrics"
+          description: The process stopped, or its API is unreachable. Read the service log.
+
+      - alert: ErgoNodeRestarting
+        expr: resets(ergo_node_uptime_seconds[1h]) > 2
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }} restarted {{ $value }} times in an hour"
+          description: Read the log lines before each stop.
+
+      - alert: ErgoNodeNoPeers
+        expr: ergo_node_peer_count == 0
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.instance }} has no peers"
+          description: Check the network, DNS and firewall. The node cannot see new blocks.
+
+      - alert: ErgoNodeFewPeers
+        expr: ergo_node_peer_count > 0 and ergo_node_peer_count < 5
+        for: 30m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }} has only {{ $value }} peers"
+          description: A node with few peers can miss blocks. Check outbound connections on port 9030.
+
+      # Blocks arrive about every two minutes, so an hour without a header is
+      # almost never chance. Comparing with the value an hour ago, instead of
+      # counting changes, keeps this quiet while Prometheus has less history.
+      - alert: ErgoNodeNoNewHeaders
+        expr: ergo_node_best_header_height <= ergo_node_best_header_height offset 1h and ergo_node_uptime_seconds > 3600
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.instance }} has seen no new header for an hour"
+          description: Compare the height with an independent node or explorer, then check the peers.
+
+      # Starts after the first full block. A first sync gets all headers before
+      # it applies blocks, and a headers-only node never applies one.
+      - alert: ErgoNodeNotApplyingBlocks
+        expr: ergo_node_sync_gap > 3 and ergo_node_best_full_block_height > 0 and ergo_node_best_full_block_height <= ergo_node_best_full_block_height offset 30m and ergo_node_uptime_seconds > 1800
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.instance }} is {{ $value }} blocks behind its headers and not advancing"
+          description: "Follow the runbook \"it looks stuck\" in docs/operating.md."
+
+      - alert: ErgoNodeBlockRejected
+        expr: increase(ergo_node_block_apply_errors_total[15m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }} rejected a block"
+          description: Read last_block_apply_error in /api/v1/node/status. Repeats of one block need attention.
+
+      - alert: ErgoNodeSyncWedged
+        expr: ergo_node_sync_wedged == 1
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.instance }} is on a fork deeper than it can roll back"
+          description: "The node cannot recover alone. See Troubleshooting in docs/operating.md."
+
+      - alert: ErgoNodeApplyWedged
+        expr: ergo_node_apply_wedged == 1
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.instance }} has been applying one block for over ten minutes"
+          description: Save the log before restarting the node.
+
+      - alert: ErgoNodeStaleSnapshot
+        expr: ergo_node_snapshot_age_ms > 60000
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }} serves data that is {{ $value }} ms old"
+          description: The main loop is busy or stuck, so the API reports an old view.
+
+      - alert: ErgoNodeDeepReorg
+        expr: ergo_node_last_reorg_depth >= 3 and increase(ergo_node_reorg_total[15m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }} replaced {{ $value }} blocks"
+          description: "GET /api/v1/diagnostics/reorgs lists the replaced blocks."
+
+      - alert: ErgoNodeStorageErrors
+        expr: >-
+          ergo_node_storage_errors_state_total > 0
+          or ergo_node_storage_errors_indexer_total > 0
+          or ergo_node_storage_errors_peers_total > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.instance }} failed to write a database"
+          description: Check the disk, then restart the node. The counter returns to zero only on restart.
+
+      # The two disk metrics are 0 when the node cannot measure the filesystem.
+      - alert: ErgoNodeDiskAlmostFull
+        expr: ergo_disk_free_bytes < 5e9 and ergo_disk_total_bytes > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.instance }} has {{ $value | humanize1024 }}B of disk left"
+          description: Free space now. Writes fail when the disk is full.
+
+      # A three-day forecast needs more than a few samples: wait for six hours of them.
+      - alert: ErgoNodeDiskFilling
+        expr: >-
+          predict_linear(ergo_disk_free_bytes[6h], 3 * 86400) < 0
+          and ergo_disk_free_bytes offset 6h > 0
+          and ergo_disk_free_bytes < 0.2 * ergo_disk_total_bytes
+        for: 1h
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }} will fill its disk within three days at the current rate"
+          description: A first sync also triggers this when the disk is too small for the chain.
+
+      # These series exist only while [shadow] is enabled.
+      - alert: ErgoNodeShadowDiverged
+        expr: ergo_node_shadow_diverged == 1
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.instance }} disagrees with its reference node"
+          description: "Keep the data directory. Follow \"Divergence fired\" in docs/operating.md."
+
+      - alert: ErgoNodeShadowReferenceUnreachable
+        expr: ergo_node_shadow_reference_unreachable == 1
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }} cannot reach its reference node"
+          description: Nothing is being compared until this clears.
