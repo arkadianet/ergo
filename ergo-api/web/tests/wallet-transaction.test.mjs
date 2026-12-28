@@ -162,3 +162,15 @@ test('a refusal is shown as a sentence, and a detail from the daemon wins', () =
   assert.equal(refusalText({ reason: 'new_code', data: {} }, 'x'), 'new_code');
   assert.equal(refusalText({ reason: null, data: null }, 'unlock failed (500)'), 'unlock failed (500)');
 });
+
+test('a new wallet is not told to recover before its first pass over the chain', async () => {
+  const { lastingError } = await import('../js/wallet-transaction.js');
+  const shown = lastingError(15000);
+  assert.equal(shown('scan_invalidated', 0), '');
+  assert.equal(shown('scan_invalidated', 14999), '');
+  assert.equal(shown('scan_invalidated', 15000), 'scan_invalidated');
+  // Once cleared, a later mark waits again; other errors are never held back.
+  assert.equal(shown('', 16000), '');
+  assert.equal(shown('scan_invalidated', 17000), '');
+  assert.equal(shown('node_unavailable', 18000), 'node_unavailable');
+});

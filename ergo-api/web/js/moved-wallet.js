@@ -63,6 +63,7 @@ export function mount(el) {
       <section class="panel">
         <div class="panel__head"><h2 class="panel__title">Set up a wallet</h2></div>
         <div class="panel__body">
+          <p class="wl-wait" data-syncing hidden>Your node is still syncing. Balances and payments work once it is up to date, so it is best to create the wallet then.</p>
           <ol class="steps">
             <li><b>Create its configuration</b><p>Run this on the node's machine. <code>ergo-walletd</code> is in the same download as the node.</p><div data-command="init"></div><p data-node-url-note hidden></p></li>
             <li><b>Let it read this node</b><p>The command prints what to add to <code>ergo-node.toml</code>: an <code>[[api.security.keys]]</code> entry and the daemon's address. Add both and restart the node.</p></li>
@@ -102,7 +103,8 @@ function paintCommands() {
   }
 }
 
-export function onFast({ info }) {
+export function onFast({ status, info }) {
+  if (status) root.querySelector('[data-syncing]').hidden = status.sync_state === 'at_tip';
   if (!info?.network || info.network === network) return;
   network = info.network;
   paintCommands();

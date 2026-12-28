@@ -134,6 +134,17 @@ export function walletRecoveryMessage(error) {
     'On a pruned or snapshot node, unlock and derive your addresses, stop the node, then run wallet-scan-utxo with your data directory. Archive nodes can use POST /wallet/rescan.';
 }
 
+// A new wallet carries that mark until its first pass over the chain, a few
+// seconds. The recovery steps are only for a mark that stays.
+export function lastingError(graceMs = 15000) {
+  let since = null;
+  return (error, now = Date.now()) => {
+    if (!walletRecoveryMessage(error)) { since = null; return error; }
+    since ??= now;
+    return now - since < graceMs ? '' : error;
+  };
+}
+
 // The daemon's short refusal codes as sentences. A detail it sends says more
 // and is shown instead.
 const REASONS = {

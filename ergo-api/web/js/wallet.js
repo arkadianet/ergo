@@ -19,7 +19,7 @@ import { fetchTokenMeta, tokenName, getTokenMeta } from './token-meta.js';
 import { createWalletBuilder } from './wallet-builder.js';
 import { createPrivateMiningQueue } from './wallet-private.js';
 import { createWalletMaintenance, describeMaintenanceJob, pendingMaintenance, recipientLines } from './wallet-maintenance.js';
-import { decimal, walletRecoveryMessage, reasonText, refusalText } from './wallet-transaction.js';
+import { decimal, walletRecoveryMessage, lastingError, reasonText, refusalText } from './wallet-transaction.js';
 
 let root = null;
 let authUnsub = null;
@@ -361,6 +361,7 @@ async function lockWallet() {
 }
 
 // ── scan-invalidated banner ──────────────────────────────────────────────────
+const scanError = lastingError();
 function renderScanBanner(s) {
   const b = q('[data-scan-banner]');
   const message = walletRecoveryMessage(s.error);
@@ -374,6 +375,9 @@ function lockedNotes() {
   walletBalance = null; myAssets = []; assetsRendered = false;
   q('[data-wallet-amount]').textContent = '—';
   q('[data-wallet-breakdown]').replaceChildren();
+  // The notes replace the lists, so both are drawn again after an unlock.
+  delete q('[data-addresses-body]').dataset.addressSignature;
+  delete q('[data-activity-body]').dataset.signature;
   for (const [sel, text] of [['[data-balances-body]', 'Unlock to view your assets.'], ['[data-addresses-body]', 'Unlock to view receiving addresses.'], ['[data-activity-body]', 'Unlock to view wallet activity.'], ['[data-send-body]', 'Unlock to build a transaction.'], ['[data-keys-body]', 'Unlock to manage this wallet.']]) q(sel).replaceChildren(el('p', { class: 'wb-note', text }));
   keysRendered = false;
   q('[data-balances-right]').textContent = '';
@@ -904,7 +908,7 @@ async function refresh() {
       q('[data-status-body]').replaceChildren(el('p', { class: 'banner banner--warn', text: 'Wallet status unavailable. Reconnecting…' }));
       return;
     }
-    walletStatus = res.data;
+    walletStatus = { ...res.data, error: scanError(res.data?.error) };
     renderScanBanner(walletStatus);
     if (activeTab === 'private') showPrivateQueue();
     if (!walletStatus.isInitialized) { setOnboarding(true); showOnboard(); return; }

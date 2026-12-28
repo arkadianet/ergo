@@ -2171,6 +2171,7 @@ a.btn { text-decoration: none; }
 .steps > li::before { content: counter(step); position: absolute; left: 0; top: -3px; display: grid; place-items: center; width: 28px; height: 28px; border-radius: 50%; background: var(--s3); color: var(--accent); font-weight: 650; font-size: var(--fs-sm); }
 .wl-grid { display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(260px, 1fr); gap: var(--space-6); align-items: start; line-height: 1.55; }
 .wl-grid p { margin: 0; color: var(--tx2); }
+.wl-grid .wl-wait { margin-bottom: var(--space-6); }
 .wl-grid [data-wallet-daemon] { display: grid; justify-items: start; gap: var(--space-5); }
 .wl-move { margin: 0 0 var(--space-7); padding: var(--space-5) 0; border-block: 1px solid var(--bd2); }
 .wl-move summary { cursor: pointer; font-weight: 550; }
