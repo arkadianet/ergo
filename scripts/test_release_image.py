@@ -16,8 +16,8 @@ IMAGE, VERSION, SHA = "ghcr.io/owner/ergo-node", "1.2.3", "a" * 40
 PROGRAMS = ("ergo-node", "ergo-wallet", "ergo-walletd")
 LEGS = {"amd64": "x86_64-unknown-linux-gnu", "arm64": "aarch64-unknown-linux-gnu"}
 
-# Answers for `docker` and `git`. STATE holds the registry: tags, images by digest
-# and the failures a test asks for. Like the real one, every build has a new digest.
+# Answers for `docker`, `git` and `gh`. STATE holds the registry: tags, images by digest,
+# the digests with provenance and the failures a test asks for. Like the real one, every build has a new digest.
 STAND_IN = r'''
 import hashlib, json, os, pathlib, sys
 path = pathlib.Path(os.environ["STATE"]); state = json.loads(path.read_text())
@@ -34,6 +34,11 @@ def find(reference):
     return digest
 def option(name): return args[args.index(name) + 1]
 if sys.argv[1] == "git": print("".join(f"{commit}\t{ref}\n" for commit, ref in state["refs"]), end="")
+elif sys.argv[1] == "gh":
+    subject, wanted = args[2], ["--repo", "owner/repo", "--signer-workflow", "owner/repo/.github/workflows/release.yml",
+                                "--source-ref", "refs/tags/v1.2.3"]
+    if args[:2] != ["attestation", "verify"] or args[3:] != wanted or not os.environ["GH_TOKEN"]: fail(f"unexpected command: {args}")
+    if subject.removeprefix("oci://").split("@")[1] not in state["signed"]: fail("no attestations found")
 elif args[:3] == ["buildx", "imagetools", "inspect"]:
     digest = find(args[3])
     print(json.dumps({"digest": digest, "manifests": images[digest].get("manifests", [])}))
@@ -79,11 +84,11 @@ class ReleaseImage(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        self.state, self.artifacts, self.signed = self.root / "state.json", {}, []
-        self.change(images={}, tags={}, local={}, builds=0, down="nothing", refs=[(SHA, "refs/tags/v1.2.3")])
+        self.state, self.artifacts, self.signings = self.root / "state.json", {}, []
+        self.change(images={}, tags={}, signed=[], local={}, builds=0, down="nothing", refs=[(SHA, "refs/tags/v1.2.3")])
         (self.root / "bin").mkdir()
         (self.root / "stand-in.py").write_text(STAND_IN, encoding="utf-8")
-        for name in ("docker", "git"):
+        for name in ("docker", "git", "gh"):
             command = self.root / "bin" / name
             command.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{self.root}/stand-in.py" {name} "$@"\n', encoding="utf-8")
             command.chmod(0o755)
@@ -123,7 +128,8 @@ class ReleaseImage(unittest.TestCase):
                 for name, text in self.artifacts.items():
                     (work / given["path"] / name.removeprefix("image-")).write_text(text)
             elif uses.startswith("actions/attest@"):
-                self.signed.append(given["subject-digest"])
+                self.signings.append(given["subject-digest"])
+                self.change(signed=self.signings)
             if "run" not in step:
                 continue
             output = work / "output"
@@ -151,32 +157,32 @@ class ReleaseImage(unittest.TestCase):
 
     def assert_stops(self, message, job, arch=""):
         """The job fails with `message`; the published version and the signatures stay."""
-        before = self.tag(VERSION), list(self.signed)
+        before = self.tag(VERSION), list(self.signings)
         with self.assertRaisesRegex(RuntimeError, message):
             self.run_job(job, arch)
-        self.assertEqual((self.tag(VERSION), self.signed), before)
+        self.assertEqual((self.tag(VERSION), self.signings), before)
 
     def test_a_release_publishes_the_signed_image(self):
         self.run_all()
-        self.assertEqual(self.signed, [self.tag(VERSION)])
+        self.assertEqual(self.signings, [self.tag(VERSION)])
         summary = next(self.root.glob("*/summary")).read_text()
         self.assertIn(f"{IMAGE}:{VERSION}@{self.tag(VERSION)}", summary)
 
     def test_repeated_jobs_end_well_and_change_nothing(self):
         self.run_all()
-        before = self.state.read_text(), list(self.signed)
+        before = self.state.read_text(), list(self.signings)
         self.run_job("image-index")
-        self.assertEqual((self.state.read_text(), self.signed), before)
+        self.assertEqual((self.state.read_text(), self.signings), before)
         self.run_job("image", "arm64")
         self.run_job("image-index")
         self.artifacts.clear()  # another run of the workflow
         self.run_all()
-        self.assertEqual((self.state.read_text(), self.signed), before)
+        self.assertEqual((self.state.read_text(), self.signings), before)
 
     def test_a_run_that_stopped_before_publishing_can_build_again(self):
         self.run_job("image", "amd64")
         self.run_all()
-        self.assertEqual(self.signed, [self.tag(VERSION)])
+        self.assertEqual(self.signings, [self.tag(VERSION)])
 
     def test_other_programs_never_replace_a_published_version(self):
         self.run_all()
@@ -188,6 +194,22 @@ class ReleaseImage(unittest.TestCase):
         state = json.loads(self.state.read_text())
         self.change(tags={**state["tags"], f"{IMAGE}:{VERSION}": self.tag(f"{VERSION}-amd64")})
         self.assert_stops("already published as sha256:", "image-index")
+
+    def test_a_published_image_without_provenance_is_signed_again(self):
+        self.run_all()
+        self.change(signed=[])
+        log = self.run_job("image-index")
+        self.assertIn("provenance cannot be shown", log)
+        self.assertEqual(self.signings, [self.tag(VERSION)] * 2)
+        self.assertEqual(json.loads(self.state.read_text())["signed"][-1], self.tag(VERSION))
+
+    def test_a_published_image_that_this_release_did_not_sign_is_never_used(self):
+        self.run_all()
+        self.change(signed=[])
+        self.artifacts.clear()  # another run of the workflow
+        for arch in LEGS:
+            self.assert_stops("nothing shows that this release made it", "image", arch)
+        self.assertEqual(self.artifacts, {})
 
     def test_changed_platform_tags_are_not_used(self):
         for arch in LEGS:
@@ -215,7 +237,7 @@ class ReleaseImage(unittest.TestCase):
                 self.assert_stops("not the released commit", "image-index")
         self.change(refs=[("c" * 40, "refs/tags/v1.2.3"), (SHA, "refs/tags/v1.2.3^{}")])
         self.run_job("image-index")
-        self.assertEqual(self.signed, [self.tag(VERSION)])
+        self.assertEqual(self.signings, [self.tag(VERSION)])
 
 
 if __name__ == "__main__":

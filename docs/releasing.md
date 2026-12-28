@@ -92,12 +92,22 @@ image job can be repeated, on its own or with the others:
 - The last job takes the two images by the digests that the image jobs of this run
   recorded, not by their tags.
 - `VERSION` is not there yet: the job signs the joined image and publishes it.
-- `VERSION` already names the joined image: the job ends well and changes nothing.
-  Image jobs that run again check that the published image holds the programs of
-  this release and keep it, because a new build always has another digest.
-- `VERSION` names another image, holds other programs, or the registry gives no
-  clear answer: the job stops, and `VERSION` stays as it is.
+- `VERSION` already names the joined image: the job looks up its provenance. If it is
+  there, the job ends well and changes nothing. If not, the job signs the image again,
+  and fails when it cannot.
+- Image jobs that run again keep the published image, because a new build always has
+  another digest. First they check that it has the provenance of this release and
+  holds its programs. So the last job signs only images that this run built or that
+  were signed before.
+- `VERSION` names another image, has no provenance when an image job runs again, holds
+  other programs, or the registry gives no clear answer: the job stops, and `VERSION`
+  stays as it is.
 - The release tag no longer names the released commit: the job stops before it signs.
+
+An image job that stops because of missing provenance found an image that somebody
+tagged by hand, or GitHub did not answer. Try again first. If it stays that way, find
+out where the image came from, delete that version of the package, and re-run the
+failed jobs, which then build and sign a new image.
 
 The registry itself does not protect a tag. Whoever may write to the package can
 still change `VERSION` by hand, so users who need certainty pin the digest.
