@@ -25,6 +25,9 @@ UNITS = ("ergo-node.service", "ergo-walletd.service")
 TEMPLATE = "usr/share/ergo-node/node.toml"
 CONFFILE = "etc/needrestart/conf.d/ergo-node.conf"
 DOCS = f"usr/share/doc/{PACKAGE}"
+# Ubuntu 22.04, the oldest system that the documentation promises. The build
+# machines are newer, so nothing else notices when a program outgrows it.
+OLDEST_GLIBC = (2, 35)
 CONTROL = """\
 Package: {package}
 Version: {version}
@@ -60,6 +63,8 @@ def required_glibc(binaries):
                 for match in re.findall(rb"GLIBC_(\d+)\.(\d+)", data)}
     if not versions:
         raise ValueError("executables name no glibc version")
+    if max(versions) > OLDEST_GLIBC:
+        raise ValueError(f"executables need glibc {max(versions)}, newer than the documented {OLDEST_GLIBC}")
     return ".".join(map(str, max(versions)))
 
 

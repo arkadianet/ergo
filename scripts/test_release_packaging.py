@@ -103,6 +103,11 @@ class DebianPackage(unittest.TestCase):
         first = debian_package.build(archive, self.root).read_bytes()
         self.assertEqual(debian_package.build(archive, self.root).read_bytes(), first)
 
+    def test_programs_that_need_a_newer_glibc_than_documented_are_rejected(self):
+        self.assertEqual(debian_package.required_glibc([b"GLIBC_2.35", b"GLIBC_2.4"]), "2.35")
+        with self.assertRaisesRegex(ValueError, "newer than the documented"):
+            debian_package.required_glibc([b"GLIBC_2.34", b"GLIBC_2.38"])
+
     def test_changed_executable_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "sha256 mismatch"):
             debian_package.build(self.archive(corrupt=True), self.root)
