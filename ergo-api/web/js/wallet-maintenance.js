@@ -65,7 +65,7 @@ export function summarizeBoxes(boxes) {
 }
 
 export function createWalletMaintenance(root, { onJobs } = {}) {
-  let disposed = false, busy = false, epoch = 0, offset = 0, selected = new Map(), currentBoxes = [], request = null, status = null, unlocked = false, boxesFailed = false;
+  let disposed = false, busy = false, epoch = 0, offset = 0, selected = new Map(), currentBoxes = [], request = null, status = null, unlocked = false, listsFailed = false;
   const intro = el('p', 'Approve one finite operation for a block mined by this node. Selected inputs stay reserved; the node signs while unlocked once the start height is reached. Miner fee: 0 ERG.');
   const lockedNote = el('p', 'Unlock the wallet to approve operations. Pending operations below sign automatically when due after you unlock; cancel any you do not recognize.', 'wb-note');
   const form = el('form', null, 'w-form'), kind = el('select'), destination = el('select'), label = el('input'), start = el('input'), expiry = el('input'), attempts = el('input');
@@ -97,15 +97,18 @@ export function createWalletMaintenance(root, { onJobs } = {}) {
   }
   async function loadBoxes() {
     if (!unlocked) return;
-    const repeated = boxesFailed; boxesFailed = false;
+    const repeated = listsFailed; listsFailed = false;
     const token = ++epoch; const [boxPage, addresses] = await Promise.all([api.wallet.boxes(offset, 100), api.wallet.addresses()]);
     if (disposed || token !== epoch || !unlocked) return;
-    if (!boxPage.ok) { boxesFailed = true; note.textContent = retriedText(boxPage, 'Boxes unavailable.'); return; }
-    if (repeated) note.textContent = '';
-    currentBoxes = boxPage.data.items || []; const oldDestination = destination.value;
-    destination.replaceChildren(); for (const address of addresses.ok && Array.isArray(addresses.data) ? addresses.data : []) { const option = el('option', address); option.value = address; destination.append(option); }
-    if ([...destination.options].some(option => option.value === oldDestination)) destination.value = oldDestination;
-    renderBoxes();
+    listsFailed = !boxPage.ok || !addresses.ok;
+    if (listsFailed) note.textContent = boxPage.ok ? retriedText(addresses, 'Receiving addresses unavailable.') : retriedText(boxPage, 'Boxes unavailable.');
+    else if (repeated) note.textContent = '';
+    if (addresses.ok) {
+      const oldDestination = destination.value;
+      destination.replaceChildren(); for (const address of Array.isArray(addresses.data) ? addresses.data : []) { const option = el('option', address); option.value = address; destination.append(option); }
+      if ([...destination.options].some(option => option.value === oldDestination)) destination.value = oldDestination;
+    }
+    if (boxPage.ok) { currentBoxes = boxPage.data.items || []; renderBoxes(); }
   }
   kind.addEventListener('change', () => { selected.clear(); invalidate(); renderBoxes(); });
   prev.addEventListener('click', () => { offset = Math.max(0, offset - 100); loadBoxes(); }); next.addEventListener('click', () => { offset += 100; loadBoxes(); });
@@ -142,14 +145,14 @@ export function createWalletMaintenance(root, { onJobs } = {}) {
     }
     if (!(result.data.items || []).length) history.append(el('p', 'No approved operations.', 'wb-note'));
   }
-  // Returns true when the box list must load: the wallet became unlocked, or the
-  // last read failed.
+  // Returns true when boxes and addresses must load: the wallet became unlocked,
+  // or the last read of either failed.
   function update(nextStatus) {
     status = nextStatus; const wasUnlocked = unlocked; unlocked = Boolean(status?.isUnlocked);
     form.hidden = !unlocked; lockedNote.hidden = unlocked;
     if (wasUnlocked && !unlocked) { epoch++; selected.clear(); currentBoxes = []; invalidate(); boxes.replaceChildren(); }
     if (!start.value) { start.value = String(status?.walletHeight || 0); expiry.value = String((status?.walletHeight || 0) + 720); }
-    return unlocked && (!wasUnlocked || boxesFailed);
+    return unlocked && (!wasUnlocked || listsFailed);
   }
   return { update, load() { return Promise.all([loadBoxes(), refresh()]); }, refresh, isBusy() { return busy; }, dispose() { disposed = true; epoch++; selected.clear(); request = null; root.replaceChildren(); } };
 }

@@ -52,24 +52,29 @@ test('renewal age and rent height follow the declared creation height, not inclu
   assert.equal(rentAge(box, 1_100_000), 'declared creation height 100000 · age 1000000 blocks · storage rent from height 1151200');
   assert.equal(rentAge({ ...box, declaredCreationHeight: null }, 1_100_000), 'declared creation height unknown');
 });
-test('a box list that failed to load is asked for again until it is there', async () => {
+test('boxes and addresses that failed to load are asked for again until they are there', async () => {
   const { Element, textOf, loadPage } = await import('./page-harness.mjs');
-  const pages = [{ ok: false, reason: 'node_unavailable' }, { ok: true, data: { items: [owned] } }];
+  const loaded = { ok: true, data: { items: [owned] } };
+  const pages = [{ ok: false }, loaded, loaded], addresses = [{ ok: true, data: ['tracked'] }, { ok: false }, { ok: true, data: ['tracked'] }];
   const host = new Element();
   const run = loadPage('wallet-maintenance.js', {
-    host, decimal: String, refusalText: () => 'refused', retriedText: () => 'boxes unavailable',
+    host, decimal: String, refusalText: () => 'refused', retriedText: (res, fallback) => fallback,
     api: { wallet: {
-      boxes: async () => pages.shift(), addresses: async () => ({ ok: true, data: ['tracked'] }), miningJobs: async () => ({ ok: true, data: { items: [] } }),
+      boxes: async () => pages.shift(), addresses: async () => addresses.shift(), miningJobs: async () => ({ ok: true, data: { items: [] } }),
     } },
   });
   run('panel = createWalletMaintenance(host)', { panel: null });
   const unlocked = () => run('panel.update({ isUnlocked: true, walletHeight: 5 })');
   assert.equal(unlocked(), true);
   await run('panel.load()');
-  assert.match(textOf(host), /boxes unavailable/);
+  assert.match(textOf(host), /Boxes unavailable/);
   assert.equal(unlocked(), true, 'the failed read is repeated');
   await run('panel.load()');
-  assert.doesNotMatch(textOf(host), /boxes unavailable/);
   assert.match(textOf(host), new RegExp(owned.boxId));
+  assert.match(textOf(host), /Receiving addresses unavailable/);
+  assert.match(textOf(host), /tracked/, 'the addresses of the earlier read stay');
+  assert.equal(unlocked(), true);
+  await run('panel.load()');
+  assert.doesNotMatch(textOf(host), /unavailable/);
   assert.equal(unlocked(), false);
 });
