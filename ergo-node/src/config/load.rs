@@ -15,8 +15,8 @@ use tracing_subscriber::EnvFilter;
 
 use super::toml_sections::*;
 use super::{
-    validate_supported, Cli, LoggingConfig, LoggingFileConfig, LoggingFormat, Network, NodeConfig,
-    StateType, MAX_DOWNLOAD_WINDOW,
+    announced_agent_name, validate_supported, Cli, LoggingConfig, LoggingFileConfig, LoggingFormat,
+    Network, NodeConfig, StateType, MAX_DOWNLOAD_WINDOW,
 };
 
 /// Parse the file and name the keys it holds that no setting reads.
@@ -207,10 +207,7 @@ impl NodeConfig {
             ),
         };
 
-        let agent_name = toml_cfg
-            .node
-            .agent_name
-            .unwrap_or_else(|| "ergo-rust".into());
+        let agent_name = announced_agent_name(toml_cfg.node.agent_name);
         let node_name = toml_cfg
             .node
             .node_name
@@ -243,6 +240,19 @@ impl NodeConfig {
                  reference node's keepVersions)."
                 .to_string());
         }
+        // [node] ad_proofs_suffix_length — kept AD proofs of a UTXO node.
+        let ad_proofs_suffix_length = match toml_cfg.node.ad_proofs_suffix_length {
+            None => Some(ergo_state::store::ad_proofs::DEFAULT_AD_PROOFS_SUFFIX_LENGTH),
+            Some(-1) => None,
+            Some(n) => Some(u32::try_from(n).map_err(|_| {
+                format!(
+                    "[node] ad_proofs_suffix_length = {n} is invalid; use -1 (store no \
+                     AD proofs) or a number of blocks (default {})",
+                    ergo_state::store::ad_proofs::DEFAULT_AD_PROOFS_SUFFIX_LENGTH
+                )
+            })?),
+        };
+        let remove_expired_ad_proofs = toml_cfg.node.ad_proofs_suffix_length.is_some();
         // [node] state_type — default utxo. Parsed before R1 + activation
         // gates so both can reference the resolved enum.
         let state_type = match toml_cfg.node.state_type.as_deref() {
@@ -1297,6 +1307,8 @@ impl NodeConfig {
             node_name,
             blocks_to_keep,
             keep_versions,
+            ad_proofs_suffix_length,
+            remove_expired_ad_proofs,
             state_type,
             verify_transactions,
             utxo_bootstrap,

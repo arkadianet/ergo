@@ -214,3 +214,33 @@ fn repair_reports_unknown_provenance_for_legacy_marks_without_backfill() {
     let store = open(&dir);
     assert!(store.is_durably_invalid(&root).unwrap());
 }
+
+/// A node that starts over data of an earlier version judges the blocks that
+/// version rejected again, whether it kept records of them or not.
+#[tokio::test]
+async fn a_start_lifts_the_marks_of_an_earlier_version() {
+    use crate::common::{make_test_config, spawn_node};
+    for (aged, keep_records) in [(true, true), (true, false), (false, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(&dir);
+        let [_, anchor, root, _, tip] = recovery_chain(&mut store);
+        store.invalidate_validation_branch(root).unwrap();
+        if aged {
+            ergo_state::test_helpers::age_rejection_records(&store.db_arc(), keep_records);
+        }
+        store.shutdown_cleanly().unwrap();
+        drop(store);
+        spawn_node(make_test_config(dir.path().to_path_buf()))
+            .await
+            .shutdown()
+            .await
+            .unwrap();
+        let store = open(&dir);
+        assert_eq!(store.is_durably_invalid(&root).unwrap(), !aged);
+        assert_eq!(
+            store.chain_state().best_header_id,
+            if aged { tip } else { anchor }
+        );
+        assert_eq!(store.chain_state().best_full_block_id, anchor);
+    }
+}

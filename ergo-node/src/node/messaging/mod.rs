@@ -16,4 +16,6 @@ mod manifest;
 mod popow;
 mod utxo_chunk;
 
-pub(in crate::node) use dispatch::{admit_frame, handle_message, refetch_transactions};
+pub(in crate::node) use dispatch::{
+    admit_frame, handle_message, note_chunk_asked, refetch_transactions, undelivered_modifiers,
+};

@@ -526,9 +526,13 @@ fn a_good_or_missing_file_is_not_moved_aside() {
     assert_eq!(set_aside_if_damaged(&path).unwrap(), None);
     drop(AddressBook::open_at_with_cache(&path, 1024 * 1024).unwrap());
     assert_eq!(set_aside_if_damaged(&path).unwrap(), None);
-    // Another process holds it.
+    // Somebody else holds it. Windows then refuses to read it at all.
     let book = AddressBook::open_at_with_cache(&path, 1024 * 1024).unwrap();
-    assert_eq!(set_aside_if_damaged(&path).unwrap(), None);
+    let held = set_aside_if_damaged(&path);
+    assert!(
+        matches!(held, Ok(None)) || (cfg!(windows) && held.is_err()),
+        "{held:?}"
+    );
     drop(book);
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }

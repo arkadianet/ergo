@@ -6,10 +6,9 @@ use ergo_api::types::{SubmitError as ApiSubmitError, SubmitMode};
 use ergo_primitives::digest::{blake2b256, ModifierId};
 use ergo_primitives::reader::VlqReader;
 use ergo_ser::block_transactions::read_stored_block_transactions;
-use ergo_ser::ergo_box::read_ergo_box;
 use ergo_ser::header::{read_header, Header};
 use ergo_ser::modifier_id::{compute_section_id, TYPE_BLOCK_TRANSACTIONS};
-use ergo_ser::transaction::{read_transaction, transaction_id};
+use ergo_ser::transaction::{read_transaction, read_transaction_of_any_version, transaction_id};
 use ergo_state::reader::ChainStoreReader;
 use ergo_wallet_protocol::chain as wire;
 use ergo_wallet_service::chain::{
@@ -181,14 +180,18 @@ impl InProcessChainClient {
         ChainClientError::Failure(format!("{context}: {error}"))
     }
 
+    /// The answer to requests about the applied chain before it has a block.
+    pub(super) fn no_block_yet() -> ChainClientError {
+        ChainClientError::NotReady("no block has been applied yet".to_string())
+    }
+
     fn chain_state_error(error: ChainAccessError) -> ChainClientError {
         match error {
             ChainAccessError::StaleTip { expected, actual } => {
                 ChainClientError::StaleTip { expected, actual }
             }
-            ChainAccessError::NoCommittedState | ChainAccessError::Unsupported => {
-                ChainClientError::Unsupported
-            }
+            ChainAccessError::NoCommittedState => Self::no_block_yet(),
+            ChainAccessError::Unsupported => ChainClientError::Unsupported,
             other => Self::state_error("chain snapshot", other),
         }
     }
@@ -268,8 +271,13 @@ impl InProcessChainClient {
             .get_block_section(&section_id)
             .map_err(|error| Self::state_error("block transaction read", error))?;
         if let Some(section) = section {
-            let transactions = read_stored_block_transactions(&section)
-                .map_err(|error| Self::state_error("block transaction decode", error))?;
+            // An earlier version can have applied a block this one does not
+            // read. The chain may leave it, so the caller asks again later.
+            let transactions = read_stored_block_transactions(&section).map_err(|error| {
+                ChainClientError::Unavailable(format!(
+                    "the stored transactions of the block at height {height} cannot be read: {error}"
+                ))
+            })?;
             if transactions.header_id != ModifierId::from_bytes(block_id) {
                 return Err(ChainClientError::Failure(format!(
                     "block transaction header mismatch at height {height}"
@@ -539,6 +547,8 @@ impl InProcessChainClient {
             | "cost_exceeded"
             | "reemission_policy"
             | "script_policy"
+            | "output_policy"
+            | "serialized_form"
             | "double_spend_loser"
             | "size_limit"
             | "recently_unresolved"
@@ -596,11 +606,24 @@ impl InProcessChainClient {
         }
     }
 
+    /// The id admission gives `bytes`. Bytes the active script version does not
+    /// read get the id another version gives; admission then says what is wrong.
     fn tx_id_from_bytes(&self, bytes: &[u8]) -> Result<[u8; 32], ChainClientError> {
-        let mut reader = VlqReader::new(bytes);
-        let transaction = read_transaction(&mut reader)
+        let tip = self.tip_from_state()?;
+        let active = self
+            .reader
+            .active_params_at(tip.height)
+            .map_err(|error| Self::state_error("active parameters", error))?
+            .map(|p| ergo_validation::derive_activated_script_version(p.block_version));
+        let under_active = active.and_then(|version| {
+            let mut reader = VlqReader::new(bytes).with_activated_script_version(version);
+            let transaction = read_transaction(&mut reader).ok()?;
+            Some((transaction, reader.position()))
+        });
+        let (transaction, size) = under_active
+            .map_or_else(|| read_transaction_of_any_version(bytes), Ok)
             .map_err(|error| Self::state_error("submit transaction decode", error))?;
-        if !reader.is_empty() {
+        if size != bytes.len() {
             return Err(ChainClientError::Failure(
                 "submit transaction has trailing bytes".to_string(),
             ));
@@ -608,6 +631,17 @@ impl InProcessChainClient {
         Ok(*transaction_id(&transaction)
             .map_err(|error| Self::state_error("submit transaction id", error))?
             .as_bytes())
+    }
+}
+
+/// The pool holds the transaction, or may hold it. The caller has to learn
+/// that whatever the tip did meanwhile: told to retry against the new tip, it
+/// would send a payment twice. Any other verdict was reached against a tip
+/// that is worth reporting only while it stands.
+fn may_be_pooled(admission: &Result<String, ApiSubmitError>) -> bool {
+    match admission {
+        Ok(_) => true,
+        Err(error) => matches!(error.reason.as_str(), "duplicate" | "timeout"),
     }
 }
 
@@ -631,6 +665,7 @@ fn map_service_error(error: ChainClientError) -> WalletChainError {
             WalletChainError::Failure(error.to_string())
         }
         ChainClientError::Overloaded(detail) => WalletChainError::Overloaded(detail),
+        ChainClientError::NotReady(detail) => WalletChainError::NotReady(detail),
         ChainClientError::SpendingContextOverBudget(detail) => {
             WalletChainError::SpendingContextOverBudget(detail)
         }
@@ -1035,7 +1070,9 @@ impl ChainClient for InProcessChainClient {
             .map_err(|_| ChainClientError::Protocol("invalid signed transaction hex".into()))?;
         let tx_id = hex::encode(self.tx_id_from_bytes(&bytes)?);
         let result = self.submit_bytes(bytes);
-        self.ensure_tip_unchanged(&tip)?;
+        if !may_be_pooled(&result) {
+            self.ensure_tip_unchanged(&tip)?;
+        }
         Ok(match result {
             Ok(actual) if actual == tx_id => wire::AdmissionResponse::Accepted { tx_id },
             Ok(_) => {
@@ -1186,7 +1223,13 @@ impl ChainClient for InProcessChainClient {
         let mut blocks = Vec::with_capacity(count as usize);
         for offset in 0..count {
             let height = first_height.saturating_add(offset);
-            blocks.push(self.block_from_state(height)?);
+            match self.block_from_state(height) {
+                Ok(block) => blocks.push(block),
+                // The page ends below a block that cannot be served. The next
+                // request begins with that block and gets the error.
+                Err(_) if !blocks.is_empty() => break,
+                Err(error) => return Err(error),
+            }
         }
         self.run_tip_movement_hook()?;
         self.ensure_tip_unchanged(&tip)?;
@@ -1212,23 +1255,16 @@ impl ChainClient for InProcessChainClient {
                 utxo: None,
             });
         };
-        let mut reader = VlqReader::new(&bytes);
-        let ergo_box =
-            read_ergo_box(&mut reader).map_err(|error| Self::state_error("utxo decode", error))?;
-        if !reader.is_empty() {
-            return Err(ChainClientError::Failure(
-                "utxo bytes have trailing data".to_string(),
-            ));
-        }
-        let actual_id = ergo_box
-            .box_id()
-            .map_err(|error| Self::state_error("utxo id", error))?;
-        if *actual_id.as_bytes() != box_id {
-            return Err(ChainClientError::Failure(
-                "utxo id does not match its persisted bytes".to_string(),
-            ));
-        }
+        let read = ergo_wallet_service::chain::read_chain_box(&bytes, &box_id)
+            .map_err(|error| Self::state_error("utxo decode", error))?;
         self.ensure_tip(&expected_tip)?;
+        // A box that cannot be read is not offered.
+        let Some(ergo_box) = read else {
+            return Ok(UtxoLookup {
+                tip: expected_tip,
+                utxo: None,
+            });
+        };
         Ok(UtxoLookup {
             tip: expected_tip,
             utxo: Some(Utxo {
@@ -1263,7 +1299,7 @@ impl ChainClient for InProcessChainClient {
         }
         let admission = self.submit_bytes(request.transaction.clone());
         let after = self.tip_from_state()?;
-        if after != tip {
+        if after != tip && !may_be_pooled(&admission) {
             return Err(ChainClientError::stale_tip(tip, after));
         }
         match admission {
@@ -1323,8 +1359,10 @@ mod tests {
         }
     }
 
+    /// Moves the tip, then gives `answer`.
     struct AdvancingSubmit {
         store: Arc<std::sync::Mutex<StateStore>>,
+        answer: Result<String, ApiSubmitError>,
     }
 
     #[async_trait::async_trait]
@@ -1337,7 +1375,7 @@ mod tests {
             let mut store = self.store.lock().unwrap();
             let (height, header_id) = store.reader_handle().committed_tip().unwrap().unwrap();
             apply_empty_block_at(&mut store, height + 1, ModifierId::from_bytes(header_id));
-            Ok(hex::encode([9; 32]))
+            self.answer.clone()
         }
 
         async fn submit_transaction_json(
@@ -1532,6 +1570,43 @@ mod tests {
     }
 
     #[test]
+    fn before_the_first_block_the_signing_views_are_not_ready() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(&directory.path().join("state.redb")).unwrap();
+        store.initialize_genesis(&[valid_utxo_box()]).unwrap();
+        let status = crate::snapshot::SnapshotPublisher::new(
+            ergo_api::types::ApiInfo {
+                agent_name: String::new(),
+                node_name: String::new(),
+                network: "devnet".into(),
+                version: String::new(),
+                started_at_unix_ms: 0,
+                uptime_seconds: 0,
+                target_block_interval_ms: 120_000,
+            },
+            std::time::Instant::now(),
+            ergo_api::types::ApiWeightFunction::Cost,
+        );
+        let adapter = WalletChainAdapter::new(Arc::new(
+            InProcessChainClient::from_chain_reader(
+                ChainStoreReader::new_from_db(store.db_arc()),
+                None::<Arc<dyn ergo_api::NodeSubmit>>,
+                false,
+                None,
+            )
+            .with_spending_context(status.handle(), 1_000_000, 90_000, None),
+        ) as Arc<dyn ChainClient>);
+        let request = wire::SpendingContextRequest::default();
+        for error in [
+            WalletChain::spending_context(&adapter).unwrap_err(),
+            WalletChain::spending_context_for(&adapter, request).unwrap_err(),
+            WalletChain::snapshot(&adapter).unwrap_err(),
+        ] {
+            assert!(matches!(error, WalletChainError::NotReady(_)), "{error:?}");
+        }
+    }
+
+    #[test]
     fn lookup_utxo_distinguishes_absent_from_decode_failure() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = StateStore::open(&dir.path().join("state.redb")).unwrap();
@@ -1565,7 +1640,7 @@ mod tests {
         let trailing_error = client.lookup_utxo(box_id, tip.clone()).unwrap_err();
         assert!(matches!(
             trailing_error,
-            ChainClientError::Failure(message) if message.contains("trailing")
+            ChainClientError::Failure(message) if message.contains("does not match")
         ));
         let mismatch_error = client.lookup_utxo([0x99; 32], tip).unwrap_err();
         assert!(matches!(
@@ -1634,6 +1709,8 @@ mod tests {
             ("cost_exceeded", SubmitFailureClass::RejectedInvalid),
             ("reemission_policy", SubmitFailureClass::RejectedInvalid),
             ("script_policy", SubmitFailureClass::RejectedInvalid),
+            ("output_policy", SubmitFailureClass::RejectedInvalid),
+            ("serialized_form", SubmitFailureClass::RejectedInvalid),
             ("below_min_fee", SubmitFailureClass::RejectedFee),
             ("pool_full", SubmitFailureClass::Overloaded),
             ("double_spend_loser", SubmitFailureClass::RejectedInvalid),
@@ -1709,27 +1786,87 @@ mod tests {
         ));
     }
 
+    /// The tip can move while a transaction is admitted. A caller told only
+    /// that would send again, so an accepted transaction is reported as such;
+    /// a rejection was judged on the old tip and is not reported.
     #[test]
-    fn submit_rejects_a_tip_that_moves_after_admission() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut store = StateStore::open(&dir.path().join("state.redb")).unwrap();
-        store.initialize_genesis(&[]).unwrap();
-        apply_empty_blocks(&mut store, 1);
-        let old_tip = store.reader_handle().committed_tip().unwrap().unwrap();
-        let store = Arc::new(std::sync::Mutex::new(store));
-        let client = InProcessChainClient::new(
-            ChainStoreReader::new_from_db(store.lock().unwrap().db_arc()),
-            Arc::new(AdvancingSubmit {
-                store: store.clone(),
-            }) as Arc<dyn ergo_api::NodeSubmit>,
+    fn a_tip_that_moves_after_admission_does_not_hide_an_accepted_transaction() {
+        let plain = {
+            let candidate = ergo_ser::ergo_box::ErgoBoxCandidate::new(
+                1,
+                ergo_ser::ergo_tree::read_ergo_tree(&mut VlqReader::new(&[0, 8, 0xd3])).unwrap(),
+                1,
+                vec![],
+                Default::default(),
+            )
+            .unwrap();
+            let tx = ergo_ser::transaction::Transaction {
+                inputs: vec![],
+                data_inputs: vec![],
+                output_candidates: vec![candidate],
+            };
+            let mut writer = ergo_primitives::writer::VlqWriter::new();
+            ergo_ser::transaction::write_transaction(&mut writer, &tx).unwrap();
+            writer.result()
+        };
+        let tx_id = hex::encode(
+            transaction_id(&read_transaction(&mut VlqReader::new(&plain)).unwrap())
+                .unwrap()
+                .as_bytes(),
         );
-        let error = client
-            .submit(SubmitRequest {
-                transaction: vec![1, 2, 3],
-                snapshot_id: Some(old_tip.1),
-            })
-            .unwrap_err();
-        assert!(matches!(error, ChainClientError::StaleTip { .. }));
+        let run = |answer: Result<String, &str>| {
+            let answer = answer.map_err(|reason| ApiSubmitError {
+                reason: reason.to_owned(),
+                detail: None,
+            });
+            let client = || {
+                let dir = tempfile::tempdir().unwrap();
+                let mut store = StateStore::open(&dir.path().join("state.redb")).unwrap();
+                store.initialize_genesis(&[]).unwrap();
+                apply_empty_blocks(&mut store, 1);
+                let (_, tip) = store.reader_handle().committed_tip().unwrap().unwrap();
+                let reader = ChainStoreReader::new_from_db(store.db_arc());
+                let client = InProcessChainClient::new(
+                    reader,
+                    Arc::new(AdvancingSubmit {
+                        store: Arc::new(std::sync::Mutex::new(store)),
+                        answer: answer.clone(),
+                    }) as Arc<dyn ergo_api::NodeSubmit>,
+                );
+                (dir, client, tip)
+            };
+            let (_dir, submitting, tip) = client();
+            let submitted = submitting.submit(SubmitRequest {
+                transaction: plain.clone(),
+                snapshot_id: Some(tip),
+            });
+            let (_dir, admitting, tip) = client();
+            let admitted = admitting.admit_transaction(wire::SubmitRequest {
+                transaction: hex::encode(&plain),
+                snapshot_id: Some(hex::encode(tip)),
+            });
+            (submitted, admitted)
+        };
+
+        let (submitted, admitted) = run(Ok(tx_id.clone()));
+        assert!(matches!(submitted, Ok(SubmitResponse::Accepted { .. })));
+        assert!(matches!(
+            admitted,
+            Ok(wire::AdmissionResponse::Accepted { tx_id: id }) if id == tx_id
+        ));
+        let (submitted, admitted) = run(Err("duplicate"));
+        assert!(submitted.is_ok());
+        assert!(matches!(
+            admitted,
+            Ok(wire::AdmissionResponse::Duplicate { tx_id: id }) if id == tx_id
+        ));
+        let (submitted, admitted) = run(Err("unresolved_input"));
+        for error in [submitted.unwrap_err(), admitted.unwrap_err()] {
+            assert!(
+                matches!(error, ChainClientError::StaleTip { .. }),
+                "{error}"
+            );
+        }
     }
 
     #[test]

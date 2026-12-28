@@ -2214,7 +2214,9 @@ fn probes_ignore_historical_storage_errors_but_keep_live_wedge_alarm() {
         "127.0.0.1:1",
     ]))
     .unwrap();
-    let control = crate::runtime_control::RuntimeControl::new(&config).unwrap();
+    // Other tests report store failures to the record all tests share.
+    let control =
+        crate::runtime_control::RuntimeControl::with_fault_source(&config, |_, _| false).unwrap();
     control.beat();
     let read = read.with_runtime_control(control);
     for store in ["state", "indexer", "peers"] {

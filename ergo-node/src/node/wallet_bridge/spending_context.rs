@@ -5,6 +5,7 @@ use ergo_primitives::digest::Digest32;
 use ergo_primitives::reader::VlqReader;
 use ergo_primitives::writer::VlqWriter;
 use ergo_ser::transaction::{read_transaction, write_transaction_preserving_extension_encodings};
+use ergo_state::store::StateError;
 use ergo_wallet_protocol::chain as wire;
 use ergo_wallet_service::engine::SigningView;
 use ergo_wallet_service::ChainClientError;
@@ -479,7 +480,10 @@ pub(super) fn capture(
         committed,
         state.reemission_rules(),
     )
-    .map_err(|e| InProcessChainClient::state_error("spending view", e))?;
+    .map_err(|e| match e {
+        StateError::NoCommittedState => InProcessChainClient::no_block_yet(),
+        e => InProcessChainClient::state_error("spending view", e),
+    })?;
     let tip = view.tip();
     let pool = provider.snapshot.load_full();
     if pool.publication_sequence == 0

@@ -45,6 +45,10 @@ pub fn make_test_config(data_dir: PathBuf) -> NodeConfig {
         node_name: "test-node".into(),
         blocks_to_keep: -1,
         keep_versions: ergo_state::store::ROLLBACK_WINDOW,
+        ad_proofs_suffix_length: Some(
+            ergo_state::store::ad_proofs::DEFAULT_AD_PROOFS_SUFFIX_LENGTH,
+        ),
+        remove_expired_ad_proofs: false,
         state_type: ergo_node::config::StateType::Utxo,
         verify_transactions: true,
         utxo_bootstrap: false,

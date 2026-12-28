@@ -58,7 +58,7 @@ fn tx_bytes(index: usize, size: usize) -> Vec<u8> {
 
 struct SyntheticValidator;
 impl Validator for SyntheticValidator {
-    fn peek_fee(&self, bytes: &[u8]) -> Result<PeekedTx, ValidationErr> {
+    fn peek_fee(&self, bytes: &[u8], _: u8) -> Result<PeekedTx, ValidationErr> {
         Ok(PeekedTx {
             tx_id: id(bytes, 1),
             fee: FEE,
@@ -66,7 +66,7 @@ impl Validator for SyntheticValidator {
         })
     }
 
-    fn peek_structure(&self, bytes: &[u8]) -> Result<PeekedStructure, ValidationErr> {
+    fn peek_structure(&self, bytes: &[u8], _: u8) -> Result<PeekedStructure, ValidationErr> {
         Ok(PeekedStructure {
             tx_id: id(bytes, 1),
             fee: FEE,

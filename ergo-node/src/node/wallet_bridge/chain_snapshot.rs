@@ -1,5 +1,4 @@
-use ergo_primitives::reader::VlqReader;
-use ergo_ser::ergo_box::{read_ergo_box, ErgoBox};
+use ergo_ser::ergo_box::ErgoBox;
 use ergo_ser::header::Header;
 use ergo_state::store::{CommittedSnapshot, StateError};
 use ergo_validation::pre_header::CandidatePreHeader;
@@ -11,7 +10,10 @@ use ergo_wallet_service::engine::{ChainAccessError, MempoolCandidate, SigningVie
 /// A committed-state read failure, rendered exactly as the node has always
 /// reported it (`chain state read failed: ...`).
 pub(super) fn chain_state_read_failed(error: StateError) -> ChainAccessError {
-    ChainAccessError::State(format!("chain state read failed: {error}"))
+    match error {
+        StateError::NoCommittedState => ChainAccessError::NoCommittedState,
+        error => ChainAccessError::State(format!("chain state read failed: {error}")),
+    }
 }
 
 pub struct ChainSnapshot {
@@ -30,30 +32,19 @@ pub struct ChainSnapshot {
         std::sync::Arc<std::collections::HashMap<ergo_primitives::digest::Digest32, ErgoBox>>,
 }
 
-pub(super) fn decode_utxo_box(box_id: &[u8; 32], bytes: &[u8]) -> Result<ErgoBox, StateError> {
-    let mut reader = VlqReader::new(bytes);
-    let ergo_box = read_ergo_box(&mut reader)
-        .map_err(|error| StateError::Serialization(format!("UTXO box decode: {error}")))?;
-    if !reader.is_empty() {
-        return Err(StateError::Serialization(
-            "UTXO box has trailing bytes".to_string(),
-        ));
-    }
-    let actual_id = ergo_box
-        .box_id()
-        .map_err(|error| StateError::Serialization(format!("UTXO box id: {error}")))?;
-    if actual_id.as_bytes() != box_id {
-        return Err(StateError::DbCorruption {
+/// A box of the UTXO set, or `None` for one that validation does not resolve
+/// either.
+pub(super) fn decode_utxo_box(
+    box_id: &[u8; 32],
+    bytes: &[u8],
+) -> Result<Option<ErgoBox>, StateError> {
+    ergo_wallet_service::chain::read_chain_box(bytes, box_id).map_err(|reason| {
+        StateError::DbCorruption {
             table: "avl_nodes",
             key: hex::encode(box_id),
-            reason: format!(
-                "decoded box id {} does not match requested box id {}",
-                hex::encode(actual_id.as_bytes()),
-                hex::encode(box_id)
-            ),
-        });
-    }
-    Ok(ergo_box)
+            reason,
+        }
+    })
 }
 
 impl ChainSnapshot {
@@ -66,6 +57,8 @@ impl ChainSnapshot {
     /// that finally includes it. `state_context` is the older synthetic
     /// successor (the tip's miner key and zero votes), kept for the wire
     /// spending context and the synthetic signing gate.
+    ///
+    /// Fails with [`StateError::NoCommittedState`] before the first block.
     pub fn from_committed(
         committed: CommittedSnapshot,
         reemission: Option<&ReemissionRuleInputs>,
@@ -74,6 +67,9 @@ impl ChainSnapshot {
             committed.best_full_block_height(),
             committed.best_full_block_id(),
         );
+        if tip.height == 0 {
+            return Err(StateError::NoCommittedState);
+        }
         let header_window = committed.last_ancestor_header_window_with_ids()?;
         let headers: Vec<Header> = header_window
             .iter()
@@ -150,7 +146,7 @@ impl ChainSnapshot {
                 .get(&ergo_primitives::digest::Digest32::from_bytes(*box_id))
                 .cloned());
         };
-        decode_utxo_box(box_id, &bytes).map(Some)
+        decode_utxo_box(box_id, &bytes)
     }
 }
 
@@ -203,6 +199,7 @@ impl SigningView for ChainSnapshot {
 mod tests {
     use super::*;
     use ergo_primitives::digest::{ADDigest, Digest32, ModifierId};
+    use ergo_primitives::reader::VlqReader;
     use ergo_ser::autolykos::AutolykosSolution;
     use ergo_ser::header::serialize_header;
     use ergo_state::store::StateStore;
@@ -312,7 +309,7 @@ mod tests {
         assert!(matches!(snapshot.lookup_utxo(&[0x78; 32]), Ok(None)));
         assert!(matches!(
             snapshot.lookup_utxo(&invalid_id),
-            Err(StateError::Serialization(_))
+            Err(StateError::DbCorruption { .. })
         ));
     }
 
@@ -325,7 +322,7 @@ mod tests {
 
         assert!(matches!(
             snapshot.lookup_utxo(&box_id),
-            Err(StateError::Serialization(message)) if message.contains("trailing")
+            Err(StateError::DbCorruption { .. })
         ));
         assert!(matches!(
             snapshot.lookup_utxo(&[0x99; 32]),
@@ -494,7 +491,7 @@ mod tests {
 
     #[tokio::test]
     async fn captured_pool_parents_survive_removal_and_committed_boxes_take_precedence() {
-        use ergo_ser::ergo_box::serialize_ergo_box;
+        use ergo_ser::ergo_box::{read_ergo_box, serialize_ergo_box};
         use std::{collections::HashMap, sync::Arc};
 
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
@@ -947,11 +944,10 @@ mod tests {
             requests: vec![PaymentRequestDto {
                 address: address.clone(),
                 value: 2_000_000,
-                assets: vec![],
+                ..Default::default()
             }],
             inputs: Some(vec![hex::encode(change_id.as_bytes())]),
-            data_inputs: None,
-            fee: None,
+            ..Default::default()
         };
 
         let tx_id = engine.transaction_send(request()).await.unwrap();
@@ -1103,6 +1099,8 @@ mod tests {
             hints: None,
             inputs,
             data_inputs: None,
+            inputs_raw: None,
+            data_inputs_raw: None,
         };
         let signed_input =
             |response: ergo_wallet_protocol::scala::sending::TransactionSignResponse| {

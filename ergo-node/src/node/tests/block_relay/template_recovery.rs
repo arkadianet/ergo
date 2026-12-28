@@ -16,10 +16,9 @@ fn locally_mined_block_failed_apply_same_template_solution_refused() {
 
     let failed = submit(&mut state, &handle, first.nonce);
     assert!(apply_failed(&failed.result), "{:?}", failed.result);
-    assert_eq!(
-        inventories(&mut rx),
-        stored_inventory(&state, first.id),
-        "the failed block was announced before apply"
+    assert!(
+        inventories(&mut rx).is_empty(),
+        "the failed block is not announced"
     );
 
     // The nonce solves the withdrawn template, so the miner is told its
@@ -82,10 +81,9 @@ fn locally_mined_block_failed_apply_resubmission_refused_before_known_header_che
         !handle.has_template_for_parent(&parent),
         "the failed block's template is withdrawn"
     );
-    assert_eq!(
-        failed.before_apply,
-        stored_inventory(&state, mined.id),
-        "the failed block was announced before apply"
+    assert!(
+        failed.before_apply.is_empty() && failed.after_apply.is_empty(),
+        "the failed block is not announced"
     );
     assert_eq!(
         missing_from(

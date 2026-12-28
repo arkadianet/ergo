@@ -8,7 +8,7 @@ use std::time::Instant;
 use ergo_api::SubmitError;
 use ergo_p2p::handshake::PeerFeature;
 use ergo_p2p::message;
-use ergo_p2p::peer::{Direction, PeerId, Penalty, SyncVersion};
+use ergo_p2p::peer::{Direction, PeerId, SyncVersion};
 use ergo_p2p::peer_manager::ConnectError;
 use ergo_p2p::types::ModifierTypeId;
 use ergo_primitives::reader::VlqReader;
@@ -24,7 +24,7 @@ use crate::peer_loop::{self, PeerEvent};
 
 use super::{
     admit_frame, cleanup_disconnected_peer, flush_actions, handle_message, penalize_peer,
-    send_post_header_sync_info, NodeState, PeerRuntime,
+    send_post_header_sync_info, undelivered_modifiers, NodeState, PeerRuntime,
 };
 
 /// events flow through `handle_event` individually as before.
@@ -72,16 +72,7 @@ pub(super) fn handle_event_batch(state: &mut NodeState, events: Vec<PeerEvent>) 
             match admit_frame(state, peer, code, &payload, now) {
                 Ok(()) => match message::deserialize_modifiers(&payload) {
                     Ok(mods) => header_mods.push((peer, mods)),
-                    Err(e) => {
-                        warn!(peer = %peer, error = %e, "bad Modifier");
-                        flush_actions(
-                            state,
-                            vec![Action::Penalize {
-                                peer,
-                                penalty: Penalty::Misbehavior,
-                            }],
-                        );
-                    }
+                    Err(e) => flush_actions(state, undelivered_modifiers(peer, &e)),
                 },
                 Err(actions) => flush_actions(state, actions),
             }
@@ -384,6 +375,8 @@ fn handle_event(state: &mut NodeState, event: PeerEvent) {
             // 2048: enough for burst of 400 headers × 2 section requests + SyncInfo
             let (outbound_tx, outbound_rx) =
                 peer_loop::outbound::channel(peer_loop::outbound::MAX_MESSAGES);
+            let outbound_rx =
+                outbound_rx.with_pause(peer_loop::pause_after_handshake(&peer_spec.version));
 
             // Hand the per-peer byte counters to the I/O task so it can
             // record post-handshake framed bytes. complete_handshake just
@@ -496,7 +489,10 @@ fn handle_event(state: &mut NodeState, event: PeerEvent) {
             // idle-timeout clock, and `handle_message` decides that (see
             // its "Progress classification" module notes).
             state.peer_manager.touch(&peer, now);
+            let delivery = state.coordinator.delivery_mut();
+            delivery.set_arrived_at(Some(payload.received_at()));
             let actions = handle_message(state, peer, code, &payload, now);
+            state.coordinator.delivery_mut().set_arrived_at(None);
             flush_actions(state, actions);
         }
 

@@ -212,6 +212,57 @@ fn a_copy_with_a_failing_proof_does_not_stop_the_transaction() {
 }
 
 #[test]
+fn a_copy_over_the_size_limit_is_refused_as_the_pool_refuses_it() {
+    let now = Instant::now();
+    let (id, good, _) = spendable_transaction();
+    let limit = ergo_mempool::MempoolConfig::default().max_tx_size_bytes;
+    // The transaction with bytes after its end, and bytes that do not read.
+    let mut longer = good.clone();
+    longer.resize(limit + 1, 0);
+    let unreadable = vec![0xFF; limit + 1];
+    for too_large in [longer, unreadable] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut node = node_at_tip(dir.path());
+        announce(&mut node, 1, id, now);
+        announce(&mut node, 2, id, now);
+        let actions = deliver(&mut node, 1, id, &too_large, now);
+        assert!(matches!(
+            actions[0],
+            Action::Penalize { peer: p, penalty: Penalty::Misbehavior } if p == peer(1)
+        ));
+        assert!(asks(&actions[1..], 2, id));
+        assert_eq!(node.mempool_peer_tx_rejected_total, 1);
+        assert!(deliver(&mut node, 2, id, &good, now).is_empty());
+        assert!(node.mempool.contains(&Digest32::from_bytes(id)));
+    }
+}
+
+#[test]
+fn a_copy_with_another_id_leaves_the_request_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut node = node_at_tip(dir.path());
+    let now = Instant::now();
+    let (id, good, _) = spendable_transaction();
+    let (_, other, _) = transaction_copies(Digest32::from_bytes([0xEE; 32]));
+    let limit = ergo_mempool::MempoolConfig::default().max_tx_size_bytes;
+    announce(&mut node, 1, id, now);
+    announce(&mut node, 2, id, now);
+    for wrong in [other, vec![0xFF; limit]] {
+        assert!(matches!(
+            deliver(&mut node, 1, id, &wrong, now).as_slice(),
+            [Action::Penalize { peer: p, penalty: Penalty::Misbehavior }] if *p == peer(1)
+        ));
+        assert_eq!(
+            node.coordinator.delivery().status(TX, &id),
+            ModifierStatus::Requested
+        );
+    }
+    assert_eq!(node.mempool_peer_tx_rejected_total, 0);
+    assert!(deliver(&mut node, 1, id, &good, now).is_empty());
+    assert!(node.mempool.contains(&Digest32::from_bytes(id)));
+}
+
+#[test]
 fn an_unanswered_request_moves_on_at_the_next_tick_and_the_slow_answer_is_taken() {
     let dir = tempfile::tempdir().unwrap();
     let mut node = node_at_tip(dir.path());
@@ -290,4 +341,46 @@ fn a_transaction_that_arrives_before_the_node_can_check_it_is_not_lost() {
     );
     let later = now + Duration::from_secs(60);
     assert!(asks(&announce(&mut node, 2, id, later), 2, id));
+}
+
+#[test]
+fn the_unconfirmed_view_is_kept_until_the_pool_changes() {
+    use ergo_api::MempoolView as _;
+    let dir = tempfile::tempdir().unwrap();
+    let mut node = node_at_tip(dir.path());
+    let now = Instant::now();
+    let info = ergo_api::types::ApiInfo {
+        agent_name: "test".into(),
+        node_name: "test".into(),
+        network: "mainnet".into(),
+        version: "test".into(),
+        started_at_unix_ms: 0,
+        uptime_seconds: 0,
+        target_block_interval_ms: 120_000,
+    };
+    let publisher = crate::snapshot::SnapshotPublisher::new(
+        info,
+        now,
+        ergo_api::types::ApiWeightFunction::Cost,
+    );
+    let view = crate::api_bridge::SnapshotMempoolView::new(publisher.handle());
+    node.snapshot_publisher = Some(publisher);
+    let script = ergo_sigma::schnorr::build_prove_dlog_ergo_tree(&SECP256K1_GENERATOR);
+    let script_hash = ergo_primitives::digest::blake2b256(&script);
+
+    handle_sync_tick_at(&mut node, now);
+    let empty = view.pool_output_index();
+    assert_eq!(empty.with_tree(&script_hash).count(), 0);
+    handle_sync_tick_at(&mut node, now);
+    assert!(std::sync::Arc::ptr_eq(&empty, &view.pool_output_index()));
+
+    let (id, good, _) = spendable_transaction();
+    announce(&mut node, 1, id, now);
+    assert!(deliver(&mut node, 1, id, &good, now).is_empty());
+    handle_sync_tick_at(&mut node, now);
+    let filled = view.pool_output_index();
+    assert_eq!(filled.with_tree(&script_hash).count(), 1);
+    assert_eq!(filled.boxes().len(), 2);
+    handle_sync_tick_at(&mut node, now);
+    assert!(std::sync::Arc::ptr_eq(&filled, &view.pool_output_index()));
 }

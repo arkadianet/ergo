@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ergo_api::SubmitError;
-use ergo_p2p::connection::{Connection, ConnectionError, ReadBudget, MAX_PAYLOAD_SIZE};
+use ergo_p2p::connection::{Connection, ConnectionError, ReadBudget, MAX_CHUNK_PAYLOAD_SIZE};
 use ergo_p2p::framing::wire_len;
 use ergo_p2p::handshake::{
     deserialize_handshake_with_consumed, serialize_handshake, Handshake, PeerSpec,
@@ -129,10 +129,16 @@ pub fn new_event_byte_budget() -> EventByteBudget {
 /// release discipline is required.
 pub struct MeteredPayload {
     inner: Vec<u8>,
+    received_at: std::time::Instant,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl MeteredPayload {
+    /// When the message had arrived in full.
+    pub fn received_at(&self) -> std::time::Instant {
+        self.received_at
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(inner: Vec<u8>, budget: &EventByteBudget) -> Self {
         let permit = budget
@@ -142,6 +148,7 @@ impl MeteredPayload {
             .expect("test payload exceeds event byte budget");
         Self {
             inner,
+            received_at: std::time::Instant::now(),
             _permit: permit,
         }
     }
@@ -185,6 +192,7 @@ impl MeteredPayload {
         };
         Self {
             inner,
+            received_at: std::time::Instant::now(),
             _permit: permit,
         }
     }
@@ -195,13 +203,13 @@ impl MeteredPayload {
 ///
 /// Empty payloads still cost one permit so a flood of empty frames
 /// cannot bypass the budget entirely. Every call site charges at most
-/// one frame's worth of bytes — a payload bounded by `MAX_PAYLOAD_SIZE`
+/// one frame's worth of bytes — a payload bounded by `MAX_CHUNK_PAYLOAD_SIZE`
 /// — so this fits `u32` with room to spare; the clamp to the budget
 /// actually in hand is belt-and-braces against a request the semaphore
 /// could never grant, which would park forever rather than fail.
 fn charge_for(len: usize, capacity: usize) -> u32 {
     debug_assert!(
-        len <= MAX_PAYLOAD_SIZE,
+        len <= MAX_CHUNK_PAYLOAD_SIZE,
         "budget charge of {len} B exceeds one maximal frame"
     );
     let capped = len.max(1).min(capacity);
@@ -421,6 +429,24 @@ async fn do_handshake(
     .map_err(|_| "handshake deadline exceeded".to_string())?
 }
 
+/// How long the first message to a peer of this version waits, unless the peer
+/// speaks first.
+///
+/// A Scala node tells a handshake from a message that arrives together with it
+/// since version 6.0.9. An earlier one gets them one after the other.
+pub fn pause_after_handshake(version: &ergo_p2p::handshake::Version) -> Duration {
+    let reads_ahead = ergo_p2p::handshake::Version {
+        major: 6,
+        minor: 0,
+        patch: 9,
+    };
+    if *version < reads_ahead {
+        Duration::from_secs(1)
+    } else {
+        Duration::ZERO
+    }
+}
+
 /// Read one framed message, charging the shared budget for its bytes as
 /// they are read (issue #280).
 ///
@@ -465,7 +491,13 @@ pub async fn peer_task(
     bytes_in: Arc<AtomicU64>,
     bytes_out: Arc<AtomicU64>,
 ) {
+    // Bytes count as they arrive, so a large message is seen to be on its way.
+    // The handshake preceded this task and is not included.
+    conn.count_received(bytes_in);
     let mut stopped = outbound_rx.stop.clone();
+    let pause = tokio::time::sleep(outbound_rx.pause);
+    tokio::pin!(pause);
+    let mut may_send = outbound_rx.pause.is_zero();
     let mut disconnect_penalty = None;
     loop {
         if *stopped.borrow() {
@@ -473,14 +505,11 @@ pub async fn peer_task(
         }
         tokio::select! {
             _ = stopped.changed() => break,
+            _ = &mut pause, if !may_send => may_send = true,
             result = read_metered_frame(&mut conn, &event_byte_budget) => {
                 match result {
                     Ok((code, payload)) => {
-                        // Count the exact on-wire frame size on a successful
-                        // read. Post-handshake framed bytes only — the
-                        // handshake round-trip preceded this task owning
-                        // the conn.
-                        bytes_in.fetch_add(wire_len(payload.len()) as u64, Ordering::Relaxed);
+                        may_send = true;
                         tokio::select! {
                             _ = stopped.changed() => break,
                             result = event_tx.send(PeerEvent::Message { peer: peer_id, code, payload }) => {
@@ -514,7 +543,7 @@ pub async fn peer_task(
                     }
                 }
             }
-            msg = outbound_rx.recv() => {
+            msg = outbound_rx.recv(), if may_send => {
                 match msg {
                     Some(frame) => {
                         let result = tokio::select! {
@@ -552,7 +581,7 @@ pub async fn peer_task(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ergo_p2p::connection::{PER_READER_MAX, READ_BUF_SIZE};
+    use ergo_p2p::connection::{MAX_PAYLOAD_SIZE, PER_READER_MAX, READ_BUF_SIZE};
     use ergo_p2p::framing::{MessageFrame, HEADER_LENGTH, MAINNET_MAGIC};
     use tokio::io::AsyncWriteExt;
 
@@ -816,6 +845,46 @@ mod tests {
 
     // ----- happy path -----
 
+    /// The first message waits until the peer has read the handshake, which a
+    /// message of its own shows, or for the pause.
+    #[tokio::test]
+    async fn the_first_message_waits_for_the_peer_or_the_pause() {
+        const PAUSE: Duration = Duration::from_millis(400);
+        for peer_speaks in [true, false] {
+            let (client, server_conn) = server_conn_with_idle(Duration::from_secs(30)).await;
+            let mut client = Connection::new(client, MAINNET_MAGIC);
+            let (event_tx, mut event_rx) = mpsc::channel(16);
+            let (outbound_tx, outbound_rx) = outbound::channel(16);
+            let started = std::time::Instant::now();
+            let task = tokio::spawn(peer_task(
+                "127.0.0.1:9033".parse().unwrap(),
+                server_conn,
+                event_tx,
+                new_event_byte_budget(),
+                outbound_rx.with_pause(PAUSE),
+                Arc::new(AtomicU64::new(0)),
+                Arc::new(AtomicU64::new(0)),
+            ));
+            for code in [3, 4] {
+                let payload = vec![code; 10];
+                outbound_tx
+                    .try_send(MessageFrame { code, payload })
+                    .unwrap();
+            }
+            let early = tokio::time::timeout(PAUSE / 4, client.read_message()).await;
+            assert!(early.is_err(), "sent behind the handshake");
+            if peer_speaks {
+                client.send(1, Vec::new()).await.unwrap();
+                event_rx.recv().await.unwrap();
+            }
+            assert_eq!(client.read_message().await.unwrap().code, 3);
+            let waited = started.elapsed();
+            assert_eq!(waited < PAUSE, peer_speaks, "{waited:?}");
+            assert_eq!(client.read_message().await.unwrap().code, 4);
+            task.abort();
+        }
+    }
+
     /// Spawn `peer_task` on one end of a TCP pair and confirm it counts the
     /// exact on-wire size of post-handshake framed messages in both
     /// directions: an empty frame is 9 bytes, a 4-byte payload is 13+4=17,
@@ -848,8 +917,8 @@ mod tests {
         // Inbound: empty frame (9 bytes) + 4-byte payload frame (13+4=17).
         client_conn.send(1, Vec::new()).await.unwrap();
         client_conn.send(2, vec![0xAA; 4]).await.unwrap();
-        // The inbound fetch_add precedes the event send, so once both
-        // events arrive bytes_in is final — no race.
+        // Bytes are counted before their event is sent, so once both events
+        // arrive bytes_in is final — no race.
         event_rx.recv().await.unwrap();
         event_rx.recv().await.unwrap();
         assert_eq!(bytes_in.load(Ordering::Relaxed), 9 + 17);

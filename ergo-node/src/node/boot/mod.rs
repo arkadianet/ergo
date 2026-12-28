@@ -77,6 +77,31 @@ fn report_boot_storage_failure(
     );
 }
 
+/// Open the state database, or say what is wrong with it and what to do. redb
+/// panics on some damaged pages, which must not end the process without that.
+fn open_state<T>(
+    db_path: &std::path::Path,
+    operation: &'static str,
+    open: impl FnOnce() -> Result<T, ergo_state::store::StateError>,
+) -> Result<T, NodeError> {
+    let error = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(open)) {
+        Ok(Ok(store)) => return Ok(store),
+        Ok(Err(error)) => error,
+        Err(_) => {
+            return Err(format!(
+                "reading the database failed. {}",
+                crate::data_upgrade::damage_advice(db_path)
+            )
+            .into())
+        }
+    };
+    report_boot_storage_failure(db_path, operation, &error);
+    if error.is_damage() {
+        return Err(format!("{error}. {}", crate::data_upgrade::damage_advice(db_path)).into());
+    }
+    Err(Box::new(error))
+}
+
 /// Production entry point: installs signal handlers up front, builds
 /// the node via [`run_inner`], supervises the spawned action loop,
 /// and shuts down cleanly when SIGINT/SIGTERM/SIGHUP fires.
@@ -253,12 +278,8 @@ pub async fn run_inner(config: NodeConfig) -> Result<RunHandle, NodeError> {
     // comparison would have let through.
     let want_sentinel = expected_sentinel(&config);
     if db_path.exists() {
-        if let Some(recorded) = StateStore::peek_state_type(&db_path).map_err(|e| {
-            report_boot_storage_failure(&db_path, "peek_state_type", &e);
-            Box::new(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("data_dir sentinel peek failed: {e}"),
-            )) as NodeError
+        if let Some(recorded) = open_state(&db_path, "peek_state_type", || {
+            StateStore::peek_state_type(&db_path)
         })? {
             if recorded != want_sentinel {
                 return Err(Box::new(std::io::Error::new(
@@ -324,16 +345,14 @@ pub async fn run_inner(config: NodeConfig) -> Result<RunHandle, NodeError> {
         config.utxo_bootstrap,
     );
     if is_mode_5 {
-        let mut store = ergo_state::DigestStateStore::open_with_redb_cache(
-            &db_path,
-            launch_parameters,
-            config.chain_spec.voting,
-            ergo_chain_spec::GenesisParams::for_network(config.chain_spec.network).state_digest,
-            config.redb_cache_budgets.state,
-        )
-        .map_err(|e| {
-            report_boot_storage_failure(&db_path, "open_digest_state", &e);
-            Box::new(e) as NodeError
+        let mut store = open_state(&db_path, "open_digest_state", || {
+            ergo_state::DigestStateStore::open_with_redb_cache(
+                &db_path,
+                launch_parameters,
+                config.chain_spec.voting,
+                ergo_chain_spec::GenesisParams::for_network(config.chain_spec.network).state_digest,
+                config.redb_cache_budgets.state,
+            )
         })?;
         store.set_keep_versions(config.keep_versions);
         info!(
@@ -367,16 +386,14 @@ pub async fn run_inner(config: NodeConfig) -> Result<RunHandle, NodeError> {
 
     // The node hosts no wallet: opening never creates or migrates wallet
     // tables; a legacy wallet's rows are read only by the handoff.
-    let store_result = StateStore::open_with_cache_budgets_launch_voting_without_wallet(
-        &db_path,
-        cache_bytes,
-        config.redb_cache_budgets.state,
-        launch_parameters,
-        config.chain_spec.voting,
-    );
-    let mut store = store_result.map_err(|e| {
-        report_boot_storage_failure(&db_path, "open_state", &e);
-        Box::new(e) as NodeError
+    let mut store = open_state(&db_path, "open_state", || {
+        StateStore::open_with_cache_budgets_launch_voting_without_wallet(
+            &db_path,
+            cache_bytes,
+            config.redb_cache_budgets.state,
+            launch_parameters,
+            config.chain_spec.voting,
+        )
     })?;
     if let Some(cap) = config.devnet_max_block_cost {
         let genesis = store
@@ -398,6 +415,10 @@ pub async fn run_inner(config: NodeConfig) -> Result<RunHandle, NodeError> {
     // Undo-retention window (`[node] keep_versions`, Scala keepVersions
     // parity). Same pre-pipeline ordering requirement as blocks_to_keep.
     store.set_rollback_window(config.keep_versions);
+    store.set_ad_proofs_suffix_length(
+        config.ad_proofs_suffix_length,
+        config.remove_expired_ad_proofs,
+    );
     // NiPoPoW prover reads the network's difficulty schedule (epoch
     // lengths + use_last_epochs) — override the mainnet open-default
     // so a testnet store proves with testnet epochs.
@@ -504,10 +525,9 @@ pub async fn run_inner(config: NodeConfig) -> Result<RunHandle, NodeError> {
         info!(boxes = boxes.len(), "genesis initialized");
     }
 
-    // 2b. Back-fill MODIFIER_TYPE_INDEX. Header sync does not tag it,
-    // so this one-shot pass runs on the first restart after a fresh
-    // sync, or the first run after an upgrade; a sentinel skips it
-    // afterwards. Idempotent. Info-level progress and completion logs
+    // 2b. Back-fill MODIFIER_TYPE_INDEX of a data dir that an earlier
+    // version created. A new one has the sentinel that skips this from
+    // its genesis on. Idempotent. Info-level progress and completion logs
     // come from inside `back_fill_modifier_type_index` (store layer).
     if let Err(e) = store.back_fill_modifier_type_index() {
         warn!(error = %e, "modifier-type-index back-fill failed");
@@ -686,6 +706,29 @@ pub async fn run_inner(config: NodeConfig) -> Result<RunHandle, NodeError> {
     .await
 }
 
+/// Blocks an earlier version rejected are judged by the rules of this one, once.
+fn recheck_earlier_rejections(store: &mut ergo_state::StateBackendKind) {
+    use ergo_state::{ChainStateRead, HeaderSectionStore};
+    match store.lift_outdated_rejections() {
+        Ok(lifted) => {
+            if let (Some((id, first)), Some((_, last))) = (lifted.first(), lifted.last()) {
+                info!(
+                    blocks = lifted.len(),
+                    first_height = first,
+                    last_height = last,
+                    first_header_id = %hex::encode(id),
+                    best_header_height = store.chain_state_meta().best_header_height,
+                    "validating again the blocks an earlier version rejected",
+                );
+            }
+        }
+        Err(error) => warn!(
+            %error,
+            "could not look for blocks an earlier version rejected; their marks stay",
+        ),
+    }
+}
+
 fn repair_hint(db: &redb::Database, dir: &std::path::Path) {
     match ergo_state::maintenance::has_nearby_blocked_branch(db) {
         Ok(true) => warn!(
@@ -715,6 +758,7 @@ async fn run_inner_with_backend(
     boot_sentinel: u32,
     data_directory_lock: std::sync::Arc<crate::data_upgrade::DataDirectoryLock>,
 ) -> Result<RunHandle, NodeError> {
+    recheck_earlier_rejections(&mut store);
     repair_hint(&store.db_arc(), &config.data_dir);
 
     // Phase 1: peer manager + address book + known-peer seeding.
@@ -1014,6 +1058,7 @@ async fn run_inner_with_backend(
         mempool_notifier,
         mempool_gate_broken: false,
         throttle,
+        chunks_asked: Default::default(),
         serve_throttle: ergo_p2p::throttle::ThroughputLimiter::new(
             ergo_p2p::throttle::SERVE_LIMITS,
         ),
@@ -1102,7 +1147,6 @@ async fn run_inner_with_backend(
         // authoritative gate — it matches the expression that determined whether
         // to enter the `if config.mining_config.enabled` arm.
         mining_enabled: mining_subsystem.handle.is_some(),
-        mined_apply_failed_parent: None,
         private_mining: Default::default(),
         // Non-loopback bind or a declared loopback reverse proxy means API
         // submissions are not trusted-local and must use the public budget.
@@ -1116,6 +1160,7 @@ async fn run_inner_with_backend(
         reorg_history: crate::node::reorg_history::ReorgHistory::new(),
         event_feed_projection: None,
         reorg_history_projection: None,
+        pool_overlays: None,
     };
 
     // Spawn the optional anchor-map builder only when the operator enabled

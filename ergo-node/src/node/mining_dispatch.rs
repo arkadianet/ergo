@@ -1093,90 +1093,17 @@ pub(super) fn handle_mining_request(
                 ))));
                 return false;
             }
-            // 3b. Announce before apply, as Scala's `NewBlockMined` does
-            //    (CandidateGenerator.scala:77, ErgoNodeViewSynchronizer.scala
-            //    :1435-1443 at v6.0.6 23aabead8). The header has passed the
-            //    full header pipeline and step 3a stored every section, so each
-            //    advertised id is servable; Scala announces after only a PoW
-            //    check, before storing anything. The stored section bytes are
-            //    first re-hashed against the header roots, the check this node
-            //    runs on sections it receives, and nothing is announced on a
-            //    mismatch. Peer requests are served on this loop only after
-            //    step 4 returns, so this saves at most min(apply time, one peer
-            //    RTT) on the first hop, less any on-loop work that runs before
-            //    the queued request (e.g. the mempool tip-change recheck).
-            //
-            //    Deliberate deviation: Scala announces every mined block. Only
-            //    a new best header is announced here: a non-best mined block
-            //    is never validated (AssembleBlock no-ops for it), so it is
-            //    not advertised. If it later joins the best chain and applies,
-            //    the applied-block relay announces it, subject to the remote
-            //    freshness and tip-window gates.
-            //
-            //    Deliberate deviation: after a best-header mined block fails
-            //    to apply, both nodes stop taking solutions for the templates
-            //    on its parent and build a fresh one (Scala
-            //    `onSolvedBlockFailed`, CandidateGenerator.scala:94-104; here
-            //    after step 4), and Scala announces the next solution before
-            //    apply. Here a block on the same parent is announced only once
-            //    it applies (`block_relay::finish_local_apply`), until a block
-            //    applies: a deterministic builder/validator mismatch
-            //    reproduces on the fresh template, and each solution on it
-            //    would advertise another block that fails.
-            //    The blocks announced are therefore those that apply plus at
-            //    most one failing block per parent while the full tip stays on
-            //    it; the guard is held in memory, so after a restart one more
-            //    failing block on that parent can be announced. The mining
-            //    path announces an applied mined block once; a later re-apply
-            //    (after a restart, a reorg, or a retry following a non-verdict
-            //    failure, such as a POST /blocks resubmission) may announce it
-            //    again through the remote relay, which is harmless because
-            //    peers do not request ids they know.
-            //
-            //    Residual risk, since an Inv cannot be retracted:
-            //    - Apply rejects the block on a validation verdict (the
-            //      executor's `is_validation_verdict` classifies it). Peers
-            //      fetch sections whose bytes hash to the header roots and
-            //      reject the block when they apply it; that draws no penalty
-            //      on this node while the sections arrive before the peer
-            //      applies. A section that arrives after the peer invalidated
-            //      the block draws +10 Misbehavior, as would section bytes
-            //      that did not match the header roots (the check above).
-            //    - Apply fails without a verdict, so the block is only
-            //      session-marked, and the network adopts it. header_proc
-            //      refuses children only of durably invalid parents, so its
-            //      descendants are still accepted and draw no penalties, while
-            //      try_apply_next_blocks stops at the session-marked id. A
-            //      blocked chain yields to eligible equal-score arrivals or
-            //      stored competitors within SESSION_PROMOTION_SEARCH_DEPTH. If it
-            //      remains strictly heavier, apply stays stalled until a usable
-            //      branch catches up or restart clears the mark. Deterministic
-            //      local failures can recur after restart.
-            //      Once a tied sibling applies, the node extends that chain.
-            //      If the rejected block is network-valid, a heavier chain on
-            //      it rolls the sibling chain back when it arrives. Repeated
-            //      flips repeat that work; exceeding retained rollback history
-            //      can require resync. Equal-score branches forking below the
-            //      applied tip are ineligible: this node waits for their next
-            //      block, where Scala's loopHeightDown could switch immediately.
-            //    - If our validator is the one in error on a verdict, the
-            //      network adopts a block this node invalidated: the node forks
-            //      itself off and penalizes honest peers relaying its
-            //      descendants (+10 each, the header pipeline's catch-all).
-            //      Scala, announcing after only a PoW check, before
-            //      header-chain or state validation, carries the same exposure.
-            let submitted = if is_new_best {
-                super::block_relay::MinedSubmission::NewBest {
-                    announced: super::block_relay::announce_mined_block_before_apply(
-                        state, header_id, parent_id,
-                    ),
-                }
-            } else {
-                super::block_relay::MinedSubmission::Fork
-            };
+            // Our own block: a failure to apply is judged at once.
+            state
+                .coordinator
+                .section_copies_mut()
+                .note_local_copy(mined.transactions_section_id());
             // 4. Drive validation + apply through the executor's
             //    AssembleBlock path. Route follow-up actions through the
-            //    same outbound dispatch used by peer-received blocks.
+            //    same outbound dispatch used by peer-received blocks. The answer
+            //    depends on the result, so this does not wait for the next turn
+            //    of applying blocks.
+            state.executor.set_apply_until(None);
             let apply_started = Instant::now();
             let follow_ups = state.executor.execute(
                 Action::AssembleBlock { header_id },
@@ -1185,9 +1112,10 @@ pub(super) fn handle_mining_request(
                 apply_started,
             );
             let apply_ms = apply_started.elapsed().as_millis() as u64;
-            if super::block_relay::finish_local_apply(
-                state, header_id, parent_id, submitted, follow_ups,
-            ) {
+            // 5. Announce the block, now that it is applied. A block that did
+            //    not apply, or that was stored as a fork and so never
+            //    validated, is not announced.
+            if super::block_relay::finish_local_apply(state, header_id, follow_ups) {
                 info!(id = %hex::encode(header_id), apply_ms, "mined block applied");
                 handle.record_miner_outcome(
                     solved_identity,
@@ -1200,36 +1128,24 @@ pub(super) fn handle_mining_request(
                 false
             } else {
                 let observed = hex::encode(state.store.chain_state_meta().best_full_block_id);
-                let failure = match submitted {
-                    super::block_relay::MinedSubmission::NewBest { announced: true } => {
-                        let (invalidity, note) = failed_apply_invalidity(state, &header_id);
-                        error!(
-                            expected = %hex::encode(header_id),
-                            observed = %observed,
-                            apply_ms,
-                            invalidity,
-                            note,
-                            "mining: announced block did not apply; peers may still fetch it. \
-                             Blocks on the same parent are announced only after they apply",
-                        );
-                        "see node logs for the validation failure".to_owned()
-                    }
-                    super::block_relay::MinedSubmission::NewBest { announced: false } => {
-                        warn!(
-                            expected = %hex::encode(header_id),
-                            observed = %observed,
-                            "mining: block submission did not advance tip — likely validation rejection downstream",
-                        );
-                        "see node logs for the validation failure".to_owned()
-                    }
-                    super::block_relay::MinedSubmission::Fork => {
-                        warn!(
-                            expected = %hex::encode(header_id),
-                            observed = %observed,
-                            "mining: stored fork did not advance the applied full chain",
-                        );
-                        "stored as a fork; full-chain selection did not apply it".to_owned()
-                    }
+                let failure = if is_new_best {
+                    let (invalidity, note) = failed_apply_invalidity(state, &header_id);
+                    error!(
+                        expected = %hex::encode(header_id),
+                        observed = %observed,
+                        apply_ms,
+                        invalidity,
+                        note,
+                        "mining: the mined block did not apply and is not announced",
+                    );
+                    "see node logs for the validation failure".to_owned()
+                } else {
+                    warn!(
+                        expected = %hex::encode(header_id),
+                        observed = %observed,
+                        "mining: stored fork did not advance the applied full chain",
+                    );
+                    "stored as a fork; full-chain selection did not apply it".to_owned()
                 };
                 // Scala's `onSolvedBlockFailed` (CandidateGenerator.scala
                 // :94-104, reached at 194-198 at v6.0.6 23aabead8) drops the
@@ -1241,10 +1157,7 @@ pub(super) fn handle_mining_request(
                 // its template stays offered. A section write that failed in
                 // step 3a returned before apply and withdrew nothing: the
                 // resubmission that recovers it needs this template.
-                let rebuild = matches!(
-                    submitted,
-                    super::block_relay::MinedSubmission::NewBest { .. }
-                );
+                let rebuild = is_new_best;
                 if rebuild {
                     let withdrawn = handle.withdraw_templates_for_parent(&parent_id);
                     warn!(
@@ -1277,7 +1190,7 @@ pub(super) fn handle_mining_request(
     }
 }
 
-/// How apply left an announced mined block that did not apply, with what that
+/// How apply left a mined block that did not apply, with what that
 /// means for the operator.
 pub(super) fn failed_apply_invalidity(
     state: &NodeState,

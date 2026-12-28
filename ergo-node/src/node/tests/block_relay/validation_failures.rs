@@ -260,16 +260,16 @@ fn locally_mined_block_section_write_failure_then_same_parent_refresh_recovers_o
         (mined.id, 2)
     );
     assert_eq!(
-        recovered.before_apply,
+        recovered.after_apply,
         stored_inventory(&state, mined.id),
-        "the header and every section are announced before apply"
+        "the header and every section are announced after apply"
     );
     assert!(
-        recovered.after_apply.is_empty(),
+        recovered.before_apply.is_empty(),
         "{:?}",
         recovered.after_apply
     );
-    assert_announced_ids_served(&mut state, &recovered.before_apply);
+    assert_announced_ids_served(&mut state, &recovered.after_apply);
 }
 
 #[test]
@@ -416,7 +416,7 @@ fn block_failed_tx_ad_proofs_failure_keeps_pool() {
 }
 
 #[test]
-fn locally_mined_block_apply_failure_already_announced_once() {
+fn locally_mined_block_apply_failure_is_not_announced() {
     let dir = tempfile::tempdir().unwrap();
     let (mut state, _) = genesis_state(dir.path());
     // Every header check passes; apply then rejects the state root.
@@ -429,13 +429,7 @@ fn locally_mined_block_apply_failure_already_announced_once() {
         "apply failure is still reported to the miner: {result:?}"
     );
     assert_ne!(state.store.chain_state_meta().best_full_block_id, block.id);
-    let announced = inventories(&mut rx);
-    assert_eq!(
-        announced,
-        full_inventory(&block),
-        "announced after header validation, before apply"
-    );
-    assert_announced_ids_served(&mut state, &announced);
+    assert!(inventories(&mut rx).is_empty(), "peers never hear of it");
     flush_actions(&mut state, vec![]);
     // The state-root mismatch is no validation verdict, so the block is
     // only session-marked and stays the best header. (A verdict
@@ -460,7 +454,7 @@ fn locally_mined_block_apply_failure_already_announced_once() {
 }
 
 #[test]
-fn locally_mined_block_durable_apply_failure_stops_pre_apply_announcement() {
+fn locally_mined_blocks_with_a_durable_apply_failure_are_not_announced() {
     let dir = tempfile::tempdir().unwrap();
     let (mut state, handle) = devnet_node(dir.path());
     let parent = mine_and_apply(&mut state, &handle);
@@ -476,12 +470,7 @@ fn locally_mined_block_durable_apply_failure_stops_pre_apply_announcement() {
         "{:?}",
         state.executor.last_block_apply_error()
     );
-    let announced = inventories(&mut rx);
-    assert_eq!(
-        announced,
-        stored_inventory(&state, first.id),
-        "announced once, before apply"
-    );
+    assert!(inventories(&mut rx).is_empty());
     assert_eq!(
         state
             .store
@@ -498,12 +487,6 @@ fn locally_mined_block_durable_apply_failure_stops_pre_apply_announcement() {
         (parent, parent),
         "best header re-anchored to the parent"
     );
-    // Serving the invalidated block is deliberate. Scala refuses Invalid
-    // ids (ErgoHistoryReader.modifierTypeAndBytesById, v6.0.6 23aabead8
-    // :80-85); this node keeps serving what it announced, so peers can
-    // judge the block themselves and no request for it ends in a
-    // non-delivery timeout.
-    assert_announced_ids_served(&mut state, &announced);
     // The failed template was withdrawn. A builder/validator mismatch
     // that reproduces on the fresh template yields another block that
     // passes every header check as a new best header and fails apply the
@@ -526,6 +509,6 @@ fn locally_mined_block_durable_apply_failure_stops_pre_apply_announcement() {
     flush_actions(&mut state, vec![]);
     assert!(
         inventories(&mut rx).is_empty(),
-        "no pre-apply announcement on a parent whose announced child failed"
+        "nor is the next block that fails"
     );
 }

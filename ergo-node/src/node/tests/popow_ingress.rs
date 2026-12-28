@@ -58,12 +58,12 @@ fn popow_proof_frame() -> Vec<u8> {
     message::serialize_nipopow_proof(&body).unwrap()
 }
 
+/// A bootstrap that has asked [`test_peer`] for a proof.
 fn state_with_popow_bootstrap(state: &mut NodeState) {
-    state.popow_bootstrap = Some(ergo_sync::popow_bootstrap::PopowBootstrap::new(
-        2,
-        None,
-        DifficultyParams::mainnet(),
-    ));
+    let mut popow =
+        ergo_sync::popow_bootstrap::PopowBootstrap::new(2, None, DifficultyParams::mainnet());
+    popow.mark_requested(test_peer(), Instant::now());
+    state.popow_bootstrap = Some(popow);
 }
 
 #[test]
@@ -298,4 +298,30 @@ fn ip_ban_cleans_all_ports_and_pending_handshakes_but_keeps_other_ips() {
     // Repeated cleanup with the original socket already absent is harmless.
     super::peer_actions::penalize_peer(&mut state, a, Penalty::Spam, t);
     assert!(state.registry.peers.contains_key(&other));
+}
+
+/// `nipopow_bootstrap = false` means the header chain is synced in full, so a
+/// proof a peer sends anyway has no effect, however many peers send it.
+#[test]
+fn proof_messages_are_ignored_while_nipopow_bootstrap_is_off() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut state = make_state(&tmp.path().join("state.redb"));
+    assert!(state.popow_bootstrap.is_none());
+    let before = state.store.chain_state_meta();
+    let frame = popow_proof_frame();
+    let now = Instant::now();
+    for i in 1..=4 {
+        let peer: SocketAddr = format!("203.0.113.{i}:9030").parse().unwrap();
+        let actions = handle_message(&mut state, peer, message::CODE_NIPOPOW_PROOF, &frame, now);
+        assert!(actions.is_empty(), "{actions:?}");
+    }
+    handle_sync_tick_at(&mut state, now);
+    let after = state.store.chain_state_meta();
+    assert_eq!(after.best_header_height, 0);
+    assert_eq!(after.best_header_id, before.best_header_id);
+    assert_eq!(after.header_availability, before.header_availability);
+    assert!(state.popow_bootstrap.is_none());
+    let genesis = hex::decode(POPOW_GENESIS_HEX).unwrap();
+    let genesis_id = *ergo_primitives::digest::blake2b256(&genesis).as_bytes();
+    assert!(state.store.get_header(&genesis_id).unwrap().is_none());
 }

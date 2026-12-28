@@ -249,43 +249,140 @@ fn fill_byte_window_leaving(state: &mut NodeState, peer: SocketAddr, now: Instan
     );
 }
 
-/// The byte axis still charges the exempted frame, so a peer cannot mint free
-/// bandwidth by sending only `Modifier` frames — its next non-exempt frame is
-/// judged against the true window.
+fn modifier_frame(modifiers: Vec<([u8; 32], Vec<u8>)>) -> Vec<u8> {
+    message::serialize_modifiers(&ergo_p2p::types::ModifiersData {
+        type_id: ModifierTypeId::ADProofs.as_byte(),
+        modifiers,
+    })
+    .unwrap()
+}
+
+/// Whether `payload` from `peer` is refused for the rate it comes at.
+fn refused_for_rate(
+    state: &mut NodeState,
+    peer: SocketAddr,
+    code: u8,
+    payload: &[u8],
+    now: Instant,
+) -> bool {
+    admit_frame(state, peer, code, payload, now).is_err()
+}
+
+/// What we asked for is our choice, so it leaves the peer's allowance to the
+/// messages it sends on its own.
 #[test]
-fn byte_throttle_over_cap_modifier_frame_still_charged_to_the_window() {
+fn answers_do_not_use_up_the_byte_window() {
     let tmp = tempfile::tempdir().unwrap();
     let mut state = make_state(&tmp.path().join("state.redb"));
     let peer = test_peer();
     let now = Instant::now();
-    let budget = state.throttle.limits().max_bytes_per_window;
-    let (section_id, section_bytes) = canonical_ad_proofs_section(4096);
-
-    state.coordinator.delivery_mut().request(
-        peer,
-        ModifierTypeId::ADProofs.as_byte(),
-        &[section_id],
-        now,
-    );
-
-    // Leave a sliver of headroom: the 4 KiB delivery below is over-cap (and so
-    // takes the exempt path), but a 1-byte probe fits UNLESS that delivery was
-    // charged. Fully saturating the window here would make the final
-    // assertion pass even if the exempt frame were never recorded.
-    fill_byte_window_leaving(&mut state, peer, now, 64);
-
-    let payload = message::serialize_modifiers(&ergo_p2p::types::ModifiersData {
-        type_id: ModifierTypeId::ADProofs.as_byte(),
-        modifiers: vec![(section_id, section_bytes)],
+    let ad_proofs = ModifierTypeId::ADProofs.as_byte();
+    fill_byte_window_leaving(&mut state, peer, now, 1_000);
+    let inv = message::serialize_inv(&InvData {
+        type_id: ModifierTypeId::Header.as_byte(),
+        ids: vec![mid(1)],
     })
-    .expect("serialize modifiers");
-    let _ = handle_message(&mut state, peer, message::CODE_MODIFIER, &payload, now);
+    .unwrap();
+    for n in 0..8 {
+        let (_, bytes) = canonical_ad_proofs_section(4096);
+        state
+            .coordinator
+            .delivery_mut()
+            .request(peer, ad_proofs, &[mid(n)], now);
+        let payload = modifier_frame(vec![(mid(n), bytes)]);
+        assert!(!refused_for_rate(
+            &mut state,
+            peer,
+            message::CODE_MODIFIER,
+            &payload,
+            now
+        ));
+    }
+    assert!(!refused_for_rate(
+        &mut state,
+        peer,
+        message::CODE_INV,
+        &inv,
+        now
+    ));
+}
 
-    assert_eq!(
-        state.throttle.check_and_record(peer, now, 1),
-        ergo_p2p::throttle::LimiterVerdict::ByteRateExceeded,
-        "the exempted delivery must remain charged (budget {budget})",
-    );
+/// Two peers can be asked for one section. The slower one answers a request
+/// of ours as well, and the section is as large as it is.
+#[test]
+fn an_answer_that_another_peer_gave_first_is_not_refused_for_its_size() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut state = make_state(&tmp.path().join("state.redb"));
+    let (slow, fast) = (test_peer(), "10.0.0.2:9030".parse().unwrap());
+    let now = Instant::now();
+    let ad_proofs = ModifierTypeId::ADProofs.as_byte();
+    let (id, bytes) = canonical_ad_proofs_section(4096);
+    let payload = modifier_frame(vec![(id, bytes)]);
+    let delivery = state.coordinator.delivery_mut();
+    delivery.request(slow, ad_proofs, &[id], now);
+    assert!(delivery.reassign(ad_proofs, &id, fast, now));
+
+    for (peer, penalties) in [(fast, 0), (slow, 0), (slow, 1)] {
+        saturate_byte_window(&mut state, peer, now);
+        let actions = handle_message(&mut state, peer, message::CODE_MODIFIER, &payload, now);
+        let found = actions
+            .iter()
+            .filter(|a| matches!(a, Action::Penalize { .. }))
+            .count();
+        assert_eq!(found, penalties, "{peer}: {actions:?}");
+    }
+}
+
+/// One request, one answer.
+#[test]
+fn data_beyond_the_answers_stays_limited() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut state = make_state(&tmp.path().join("state.redb"));
+    let peer = test_peer();
+    let now = Instant::now();
+    let ad_proofs = ModifierTypeId::ADProofs.as_byte();
+    let (id, bytes) = canonical_ad_proofs_section(4096);
+    let (_, unasked) = canonical_ad_proofs_section(8192);
+    let ask = |state: &mut NodeState| {
+        state
+            .coordinator
+            .delivery_mut()
+            .request(peer, ad_proofs, &[id], now);
+    };
+    ask(&mut state);
+    saturate_byte_window(&mut state, peer, now);
+
+    // Another section than the one asked for, alone or beside it.
+    for modifiers in [
+        vec![(mid(9), unasked.clone())],
+        vec![(id, bytes.clone()), (mid(9), unasked.clone())],
+    ] {
+        assert!(refused_for_rate(
+            &mut state,
+            peer,
+            message::CODE_MODIFIER,
+            &modifier_frame(modifiers),
+            now
+        ));
+    }
+
+    // Bytes that do not match the id are an answer too, but only one.
+    let wrong = modifier_frame(vec![(id, unasked)]);
+    let warned = handle_message(&mut state, peer, message::CODE_MODIFIER, &wrong, now);
+    assert!(matches!(
+        warned.as_slice(),
+        [Action::Penalize {
+            penalty: Penalty::Misbehavior,
+            ..
+        }]
+    ));
+    assert!(refused_for_rate(
+        &mut state,
+        peer,
+        message::CODE_MODIFIER,
+        &wrong,
+        now
+    ));
 }
 
 /// Contrast case: the exemption is narrow. Any other over-cap frame still

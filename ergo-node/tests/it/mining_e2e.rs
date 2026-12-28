@@ -1588,7 +1588,7 @@ async fn requested_output_tree_versions_are_checked_against_the_v4_chain() {
             constants: vec![],
             body: Expr::Const {
                 tpe: SigmaType::SSigmaProp,
-                val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true)),
+                val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true).into()),
             },
         };
         input.candidate = ErgoBoxCandidate::new(
@@ -1638,7 +1638,7 @@ async fn requested_output_tree_versions_are_checked_against_the_v4_chain() {
             )],
             body: Expr::Const {
                 tpe: SigmaType::SSigmaProp,
-                val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true)),
+                val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true).into()),
             },
         };
         let tx = Transaction {

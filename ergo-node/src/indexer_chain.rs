@@ -3,7 +3,8 @@
 //!
 //! Missing tip/header/sections retain normal genesis/race/retry behavior.
 //! Read and decode failures remain typed errors and halt the indexer; they
-//! cannot be reported as an empty chain or a healthy caught-up index.
+//! cannot be reported as an empty chain or a healthy caught-up index. Only
+//! transactions that cannot be read make it wait below their block.
 
 use std::sync::Arc;
 
@@ -13,6 +14,7 @@ use ergo_primitives::reader::VlqReader;
 use ergo_ser::block_transactions::read_stored_block_transactions;
 use ergo_ser::header::read_header;
 use ergo_ser::modifier_id::{compute_section_id, TYPE_BLOCK_TRANSACTIONS};
+use ergo_state::persist::FlushGate;
 use ergo_state::reader::ChainStoreReader;
 
 /// Adapter implementing [`IndexerChainSource`] over a [`ChainStoreReader`].
@@ -22,11 +24,19 @@ use ergo_state::reader::ChainStoreReader;
 /// Cloning is cheap — `ChainStoreReader` is itself `Arc`-shared.
 pub struct ChainReaderAdapter {
     reader: ChainStoreReader,
+    gate: Option<FlushGate>,
 }
 
 impl ChainReaderAdapter {
     pub fn new(reader: ChainStoreReader) -> Arc<Self> {
-        Arc::new(Self { reader })
+        Self::with_gate(reader, None)
+    }
+
+    /// With the gate of the store that writes the chain, a new tip is reported
+    /// only once it is on disk, so that a crash cannot leave the index with a
+    /// block that State and its peers no longer have.
+    pub fn with_gate(reader: ChainStoreReader, gate: Option<FlushGate>) -> Arc<Self> {
+        Arc::new(Self { reader, gate })
     }
 }
 
@@ -47,6 +57,10 @@ impl IndexerChainSource for ChainReaderAdapter {
             .reader
             .committed_tip()
             .map_err(|e| source_error("committed tip", e))?;
+        // After the read: the wait covers every block it can have returned.
+        if let Some(gate) = &self.gate {
+            gate.wait().map_err(|e| source_error("committed tip", e))?;
+        }
         Ok(match tip {
             Some((height, header_id)) => ChainTip {
                 height,
@@ -68,7 +82,7 @@ impl IndexerChainSource for ChainReaderAdapter {
             .map_err(|e| source_error("canonical header ID", e))
     }
 
-    // HEADER_CHAIN_INDEX: header flushes commit it durably, ahead of State.
+    // HEADER_CHAIN_INDEX: headers are committed ahead of State.
     fn best_header_id_at(&self, height: u32) -> Result<Option<HeaderId>, IndexerError> {
         self.reader
             .get_header_id_at_height(height)
@@ -106,8 +120,11 @@ impl IndexerChainSource for ChainReaderAdapter {
         else {
             return Ok(None);
         };
-        let block_txs = read_stored_block_transactions(&section_bytes)
-            .map_err(|e| source_error("transaction section decode", e))?;
+        let block_txs = read_stored_block_transactions(&section_bytes).map_err(|e| {
+            IndexerError::BlockUnread {
+                source: Box::new(e),
+            }
+        })?;
         let height = i32::try_from(header.height).map_err(|_| IndexerError::CounterRange {
             field: "chain block height",
         })?;

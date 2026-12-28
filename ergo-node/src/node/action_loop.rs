@@ -34,6 +34,13 @@ use super::{NodeError, NodeState};
 use ergo_mining::engine::BuildReason;
 use ergo_mining::handle::MiningHandle;
 
+/// How long one turn of the loop applies blocks. Status, timers and API
+/// requests wait that long at most, plus the block in progress.
+const APPLY_TURN: Duration = Duration::from_millis(500);
+
+/// How often the loop asks the state database whether it still takes writes.
+const STORAGE_PROBE_INTERVAL: Duration = Duration::from_millis(900);
+
 fn reply_to_api_submission(state: &mut NodeState, req: SubmitRequest) {
     let result = admit_api_transaction(state, &req.bytes, req.mode, Instant::now());
     let _ = req.reply.send(result);
@@ -171,8 +178,15 @@ pub(super) async fn action_loop(
         mining_last_recovery = Some(tokio::time::Instant::now().into_std());
     }
 
+    let mut storage_failure = None;
+    let mut last_storage_probe = Instant::now();
+    // When the last message handled had arrived.
+    let mut messages_read_to = Instant::now();
     loop {
         runtime_control.beat();
+        state
+            .executor
+            .set_apply_until(Some(Instant::now() + APPLY_TURN));
         // Give queued control-plane work an explicit service opportunity before
         // a ready peer batch. Dispatch at most one request from each queue per
         // iteration; ordinary selection below still wakes immediately on a new
@@ -213,7 +227,14 @@ pub(super) async fn action_loop(
                 // in the outer select, even under a saturated peer channel.
                 tokio::select! {
                     _ = sync_tick.tick() => {
+                        let waiting = !event_rx.is_empty();
+                        state
+                            .coordinator
+                            .set_messages_read_to(waiting.then_some(messages_read_to));
                         handle_sync_tick(&mut state);
+                    }
+                    _ = std::future::ready(()), if state.executor.apply_paused() => {
+                        super::sync_tick::continue_applying(&mut state);
                     }
                     _ = dial_tick.tick() => {
                         try_dial_peers(&mut state);
@@ -257,15 +278,33 @@ pub(super) async fn action_loop(
                         // from other peers; we still respond to inbound Inv /
                         // RequestModifier messages individually with the
                         // per-request semantics Scala expects.
+                        //
+                        // Large messages take their time one by one, so the
+                        // bytes of a batch are limited too. Header messages
+                        // stay far below that.
                         const MAX_COALESCE: usize = 64;
+                        const COALESCE_BYTES: usize = 8 * 1024 * 1024;
+                        let size = |event: &PeerEvent| match event {
+                            PeerEvent::Message { payload, .. } => payload.len(),
+                            _ => 0,
+                        };
                         let mut events = Vec::with_capacity(MAX_COALESCE);
+                        let mut bytes = size(&first);
                         events.push(first);
-                        while events.len() < MAX_COALESCE {
+                        while events.len() < MAX_COALESCE && bytes < COALESCE_BYTES {
                             match event_rx.try_recv() {
-                                Ok(e) => events.push(e),
+                                Ok(e) => {
+                                    bytes += size(&e);
+                                    events.push(e);
+                                }
                                 Err(_) => break,
                             }
                         }
+                        let arrived = events.iter().filter_map(|event| match event {
+                            PeerEvent::Message { payload, .. } => Some(payload.received_at()),
+                            _ => None,
+                        });
+                        messages_read_to = arrived.max().unwrap_or(messages_read_to);
                         handle_event_batch(&mut state, events);
                     }
                     // API submissions cross from the axum task into the main
@@ -308,6 +347,21 @@ pub(super) async fn action_loop(
                     }
                 }
             } => {}
+        }
+
+        // Nothing can be stored any more: stop, so the operator or a service
+        // manager notices and the next start continues from the last commit.
+        let probe_due = last_storage_probe.elapsed() >= STORAGE_PROBE_INTERVAL;
+        let failure = if probe_due {
+            last_storage_probe = Instant::now();
+            state.store.probe_storage()
+        } else {
+            state.store.storage_failure()
+        };
+        if let Some(reason) = failure {
+            report_storage_stop(&state, &reason);
+            storage_failure = Some(reason);
+            break;
         }
 
         // Post-arm mining-engine signal. The `shutdown_rx` arm `break`s above
@@ -467,7 +521,26 @@ pub(super) async fn action_loop(
         "[node] shutdown complete in {:.1}s",
         t_shutdown.elapsed().as_secs_f64(),
     );
+    if let Some(reason) = storage_failure {
+        return Err(format!("the state database stopped working: {reason}").into());
+    }
     shutdown_result.map_err(|error| Box::new(error) as NodeError)
+}
+
+/// Say why the node stops and what to do, with the free space of the disk.
+fn report_storage_stop(state: &NodeState, reason: &str) {
+    let path = state.store.database_path();
+    let free = path
+        .parent()
+        .and_then(|dir| fs4::available_space(dir).ok())
+        .map_or_else(|| "unknown".into(), |bytes| (bytes >> 20).to_string());
+    tracing::error!(
+        database_path = %path.display(),
+        reason,
+        disk_free_mib = %free,
+        "the state database cannot be used any more, so the node stops; free disk space or \
+         check the disk, then start the node again. It continues from the last stored block",
+    );
 }
 
 pub(super) fn handle_mempool_tick(state: &mut NodeState, mining_handle: Option<&MiningHandle>) {

@@ -225,8 +225,41 @@ fn load_default_node_identity_uses_ergo_rust() {
     let toml = default_toml();
     let cli = minimal_cli(Some(&toml));
     let cfg = NodeConfig::load(cli).expect("load");
-    assert_eq!(cfg.agent_name, "ergo-rust");
+    assert_eq!(
+        cfg.agent_name,
+        concat!("ergo-rust/", env!("CARGO_PKG_VERSION"))
+    );
     assert_eq!(cfg.node_name, "ergo-rust-node");
+}
+
+#[test]
+fn the_default_agent_name_carries_the_release_and_a_chosen_one_stays() {
+    let announced = |body: &str| {
+        let toml = temp_toml(body);
+        NodeConfig::load(minimal_cli(Some(&toml)))
+            .expect("load")
+            .agent_name
+    };
+    let with_release = concat!("ergo-rust/", env!("CARGO_PKG_VERSION"));
+    for shipped in [
+        include_str!("../../ergo-node.toml"),
+        include_str!("../../ergo-node.toml.example"),
+        "[node]\nagent_name = \"ergo-rust\"\n",
+        "[node]\nagent_name = \"\"\n",
+        "",
+    ] {
+        assert_eq!(announced(shipped), with_release);
+    }
+    for chosen in [
+        "ergo-rust-node",
+        "Ergo-Rust",
+        "ergo-rust/0.17.0",
+        "my node ",
+        "x",
+    ] {
+        let body = format!("[node]\nagent_name = \"{chosen}\"\n");
+        assert_eq!(announced(&body), chosen);
+    }
 }
 
 #[test]
@@ -1260,6 +1293,30 @@ fn keep_versions_zero_rejected() {
     let cli = minimal_cli(Some(&path));
     let err = NodeConfig::load(cli).expect_err("keep_versions = 0 must reject");
     assert!(err.contains("keep_versions = 0"), "error: {err}");
+}
+
+#[test]
+fn ad_proofs_suffix_length_default_custom_none_and_invalid() {
+    let load = |node: &str| {
+        let path = write_toml(&format!(
+            "[peers]\nknown = [\"127.0.0.1:9030\"]\n[node]\n{node}\n"
+        ));
+        NodeConfig::load(minimal_cli(Some(&path)))
+            .map(|cfg| (cfg.ad_proofs_suffix_length, cfg.remove_expired_ad_proofs))
+    };
+    // Without the key, proofs already stored stay.
+    assert_eq!(load(""), Ok((Some(114_688), false)));
+    assert_eq!(
+        load("ad_proofs_suffix_length = 114688"),
+        Ok((Some(114_688), true))
+    );
+    assert_eq!(load("ad_proofs_suffix_length = 720"), Ok((Some(720), true)));
+    assert_eq!(load("ad_proofs_suffix_length = 0"), Ok((Some(0), true)));
+    assert_eq!(load("ad_proofs_suffix_length = -1"), Ok((None, true)));
+    for invalid in ["-2", "4294967296"] {
+        let err = load(&format!("ad_proofs_suffix_length = {invalid}")).unwrap_err();
+        assert!(err.contains("ad_proofs_suffix_length"), "{err}");
+    }
 }
 
 #[test]

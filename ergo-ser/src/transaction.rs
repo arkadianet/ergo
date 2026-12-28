@@ -255,7 +255,7 @@ pub fn read_transaction_of_any_version(bytes: &[u8]) -> Result<(Transaction, usi
 }
 
 /// The script version of the newest block version, 4.
-const NEWEST_SCRIPT_VERSION: u8 = 3;
+pub const NEWEST_SCRIPT_VERSION: u8 = 3;
 
 /// Decode the wire form produced by [`write_transaction`].
 pub fn read_transaction(r: &mut VlqReader) -> Result<Transaction, ReadError> {

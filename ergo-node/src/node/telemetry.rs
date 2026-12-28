@@ -127,12 +127,25 @@ fn classify_apply(
 
 #[cfg(target_os = "linux")]
 fn read_rss_kb() -> u64 {
-    // Kernel-computed resident total from smaps_rollup — no page-size
-    // assumption (a statm-pages × 4096 conversion under-reports 4-16× on
-    // non-4K-page hosts). An unavailable sample falls back to 0.
-    crate::mem_smaps::read_smaps_rollup()
-        .map(|r| r.rss_kb)
+    // The kernel's own counter, in kB whatever the page size. `smaps_rollup`
+    // walks the whole address space for the same number and holds its lock
+    // meanwhile. An unavailable sample falls back to 0.
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| resident_kb(&status))
         .unwrap_or(0)
+}
+
+/// `VmRSS` of a `/proc/<pid>/status` text.
+#[cfg(target_os = "linux")]
+fn resident_kb(status: &str) -> Option<u64> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
 }
 
 #[cfg(not(target_os = "linux"))]

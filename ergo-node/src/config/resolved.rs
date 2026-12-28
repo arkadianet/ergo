@@ -117,6 +117,8 @@ pub struct NodeConfig {
     /// `bind_addr`: a NAT'd node may bind to its private LAN IP but
     /// declare a forwarded public IP.
     pub declared_addr: Option<SocketAddr>,
+    /// Agent name announced in the handshake and shown by the API: what the
+    /// operator set, or `ergo-rust` with the release of this binary.
     pub agent_name: String,
     pub node_name: String,
     /// Pruning suffix length advertised in the `Mode` peer-feature.
@@ -131,6 +133,13 @@ pub struct NodeConfig {
     /// rejects 0). Wired into BOTH the state store and the indexer store
     /// at boot so the indexer can follow any reorg the state performs.
     pub keep_versions: u32,
+    /// `[node] ad_proofs_suffix_length` — how many blocks behind the best
+    /// header keep their AD proof on a UTXO node; `None` (`-1`) keeps none.
+    /// Ignored in digest mode, where blocks are applied from the proofs.
+    pub ad_proofs_suffix_length: Option<u32>,
+    /// Whether stored AD proofs that leave the suffix are removed: only when
+    /// `ad_proofs_suffix_length` is set in the config file.
+    pub remove_expired_ad_proofs: bool,
     /// State backend kind. Default `Utxo`. `Digest` selects the
     /// AD-proof-driven backend (Modes 5/6 of the roadmap).
     pub state_type: StateType,

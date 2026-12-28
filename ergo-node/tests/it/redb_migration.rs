@@ -367,7 +367,7 @@ async fn node_boot_refuses_mixed_current_state_and_unsupported_peer_formats() {
             assert!(error.contains("ergo-node upgrade-data"), "{error}");
         } else {
             assert!(
-                error.contains("cannot classify") && error.contains("4"),
+                error.contains("peers.redb cannot be used") && error.contains("4"),
                 "{error}"
             );
         }

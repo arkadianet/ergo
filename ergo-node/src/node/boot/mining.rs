@@ -3,6 +3,7 @@
 //! engine spawn (build-worker thread + coordinator task).
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use ergo_state::HeaderSectionStore;
@@ -276,12 +277,18 @@ pub(super) fn spawn_engine(
             })
             .expect("spawn mining build worker thread")
     };
+    let commits = Arc::new(tokio::sync::Notify::new());
+    if let Some(store) = state.store.as_utxo() {
+        let commits = commits.clone();
+        store.set_commit_listener(Arc::new(move || commits.notify_waiters()));
+    }
     let engine_handle = handle.clone();
     let task = tokio::spawn(super::super::mining_engine::run_mining_engine(
         engine_handle,
         req_tx.clone(),
         intent_rx,
         cancel_rx,
+        commits,
     ));
     MiningEngineSpawn {
         wiring: Some(super::super::mining_dispatch::MiningWiring {
@@ -306,7 +313,7 @@ mod tests {
     use ergo_mining::private_queue::{PrivateTransactionOptions, PrivateTransactionQueue};
     use ergo_primitives::digest::Digest32;
     use std::io::Write;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
     // ----- helpers -----
 

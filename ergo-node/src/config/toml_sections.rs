@@ -300,7 +300,8 @@ pub(super) struct TomlMempool {
     /// aggregate. Anti-DoS only — it bounds script-evaluation work per block
     /// and never affects which blocks the node accepts.
     pub(super) global_cost_budget: Option<u64>,
-    /// Per-block validation-cost budget a SINGLE peer may spend.
+    /// Per-block validation-cost budget a SINGLE peer may spend. Peers at one
+    /// address share it.
     pub(super) per_peer_cost_budget: Option<u64>,
     /// Per-block validation-cost headroom reserved for node-LOCAL submissions
     /// (`/transactions`, wallet), on top of `global_cost_budget`. Peers cannot
@@ -406,6 +407,11 @@ pub(super) struct TomlNode {
     /// Prospective only — undo entries already pruned by a previous run's
     /// smaller window stay gone.
     pub(super) keep_versions: Option<u32>,
+    /// `[node] ad_proofs_suffix_length` — how many blocks behind the best
+    /// header keep their generated AD proof on a UTXO node. Mirrors Scala
+    /// `ergo.node.adProofsSuffixLength` (default 114688). `-1` keeps none.
+    /// Setting it, to any value, also removes stored proofs that leave it.
+    pub(super) ad_proofs_suffix_length: Option<i64>,
     /// `[node] state_type` — node state backend (Modes 5/6 of the
     /// roadmap). Mirrors Scala `ergo.node.stateType`. Default
     /// `"utxo"`. `"digest"` selects the AD-proof-driven backend
@@ -462,8 +468,8 @@ pub(super) struct TomlNodeNipopow {
     /// actually been validated and applied, not from this config
     /// value directly.
     pub(super) nipopow_bootstrap: Option<bool>,
-    /// `p2p_nipopows` — number of valid NiPoPoW proofs required to
-    /// reach quorum before the apply path runs. Scala parity:
+    /// `p2p_nipopows` — number of valid NiPoPoW proofs that must confirm
+    /// one, itself included, before the apply path runs. Scala:
     /// `mainnet.conf::p2p_nipopows = 2` (`NipopowSettings.scala:10`).
     /// Defaults to 2 when omitted.
     pub(super) p2p_nipopows: Option<u32>,

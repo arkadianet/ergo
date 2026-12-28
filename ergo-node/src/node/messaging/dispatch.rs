@@ -72,6 +72,25 @@ fn validate_modifier_type_prefix(payload: &[u8]) -> Result<(), message::MessageE
     Ok(())
 }
 
+/// What follows from a Modifiers message that holds none. One that says so is
+/// an answer: Scala nodes up to 6.0.8 send it when the modifier asked for does
+/// not fit a message. It is no progress, and the delivery tracker asks another
+/// peer in its time. Any other is malformed.
+pub(in crate::node) fn undelivered_modifiers(
+    peer: PeerId,
+    error: &message::MessageError,
+) -> Vec<Action> {
+    if matches!(error, message::MessageError::EmptyModifiers) {
+        debug!(peer = %peer, "Modifiers message without modifiers");
+        return Vec::new();
+    }
+    warn!(peer = %peer, error = %error, "bad Modifier");
+    vec![Action::Penalize {
+        peer,
+        penalty: Penalty::Misbehavior,
+    }]
+}
+
 pub(in crate::node) fn admit_frame(
     state: &mut NodeState,
     peer: PeerId,
@@ -89,51 +108,30 @@ pub(in crate::node) fn admit_frame(
         }
     }
 
-    // Per-peer throughput cap. Payload size + header bytes (9)
-    // approximate the on-wire cost; precise framing size isn't
-    // necessary for rate bounding. Over-limit frames drop and the
-    // peer picks up a Misbehavior penalty.
-    let frame_bytes = payload.len().saturating_add(9) as u32;
-    match state.throttle.check_and_record(peer, now, frame_bytes) {
+    // Per-peer throughput cap. Payload size + header bytes (9) approximate the
+    // on-wire cost; precise framing size isn't necessary for rate bounding.
+    //
+    // The byte cap bounds what a peer sends of its own accord. The answers to
+    // our own requests do not count: how large they are and how fast they come
+    // was our choice, and this node limits what it asks for
+    // (`DeliveryTracker::section_room`). Dropping one would make our delivery
+    // checker blame the peer for a drop we caused, and counting it would leave
+    // no room for the peer's next `SyncInfo` or `Inv`. An answer stays an
+    // answer when it is late, or when another peer was faster. It is one per
+    // request.
+    //
+    // The message cap applies to all. Bytes that do not hash to their id are
+    // penalized downstream in `handle_modifier_batch`. Read-side memory is
+    // bounded by the shared byte budget with TCP backpressure (#279/#283),
+    // which parks the reader instead of discarding data.
+    let frame_bytes = payload.len().saturating_add(9);
+    let asked = asked_bytes(state, &peer, code, payload).min(frame_bytes);
+    let charge = u32::try_from(frame_bytes - asked).unwrap_or(u32::MAX);
+    match state.throttle.check_and_record(peer, now, charge) {
         LimiterVerdict::Ok => {}
-        // A `Modifier` frame that is answering a request WE sent must not be
-        // dropped by the byte axis. If it were, our own delivery checker would
-        // time the request out and charge the holder a `NonDelivery` penalty
-        // plus a body-delivery-streak failure
-        // (`ergo-sync/src/coordinator/events.rs` `check_timeouts`) — ejecting
-        // the honest peer that was actually serving us, for a drop we caused.
-        // That is the same class of self-inflicted starvation PR #160 fixed on
-        // the message axis, and it bites hardest exactly when it hurts most:
-        // catching up bodies from a single holder is the traffic pattern that
-        // saturates a 2 MB/s cap.
-        //
-        // The exemption is decided on the DELIVERY TRACKER, not on the opcode:
-        // only a frame carrying at least one id this peer owes us — in flight,
-        // or covered by a late-delivery allowance — is admitted. A replay of an
-        // id we already have resolves to `Ignore` and stays on the drop path,
-        // so the byte cap keeps its teeth against a peer re-sending a
-        // legitimately delivered 8 MB section at the message rate.
-        //
-        // An admitted frame is still charged to the window, so the peer's next
-        // frame is judged against its true rate; the message cap (checked
-        // first) still applies; and bytes that do not re-hash to the id claimed
-        // are penalized downstream in `handle_modifiers`. Read-side memory is
-        // bounded by the shared byte budget with TCP backpressure (#279/#283),
-        // which parks the reader instead of discarding data. The Scala
-        // reference node applies no inbound rate limit at all.
-        LimiterVerdict::ByteRateExceeded
-            if code == message::CODE_MODIFIER
-                && frame_answers_our_request(state, &peer, payload) =>
-        {
-            state
-                .throttle
-                .record_admitted_over_cap(peer, now, frame_bytes);
-            debug!(
-                peer = %peer,
-                bytes = frame_bytes,
-                "byte throttle exceeded by a solicited modifier delivery; admitting rather \
-                 than penalizing the holder for a drop we would have caused",
-            );
+        // Mostly an answer; what else it holds is penalized item by item.
+        LimiterVerdict::ByteRateExceeded if asked > frame_bytes / 2 => {
+            state.throttle.record_admitted_over_cap(peer, now, charge);
         }
         LimiterVerdict::MessageRateExceeded | LimiterVerdict::ByteRateExceeded => {
             warn!(peer = %peer, code = code, "throttle exceeded; dropping frame");
@@ -241,35 +239,28 @@ pub(in crate::node) fn handle_message(
                     );
                     return Vec::new();
                 }
-                let hits = collect_requested_modifiers(state, peer, inv, now);
-                if hits.is_empty() {
-                    // Asking costs nothing; being served does. Only a
-                    // request we actually answered counts as progress, so
-                    // a stream of requests for ids we do not hold cannot
-                    // hold the slot. An honest downloader requests what we
-                    // advertised, so its requests hit.
-                    Vec::new()
-                } else {
+                let parts = collect_requested_modifiers(state, peer, inv, now);
+                // Only a request we answered counts as progress.
+                if !parts.is_empty() {
                     note_progress(state, &peer, now);
-                    let data = ModifiersData {
-                        type_id,
-                        modifiers: hits,
-                    };
-                    match message::serialize_modifiers(&data) {
+                }
+                let mut replies = Vec::with_capacity(parts.len());
+                for modifiers in parts {
+                    match message::serialize_modifiers(&ModifiersData { type_id, modifiers }) {
                         Ok(payload) => {
                             state.serve_throttle.record(peer, now, payload.len() as u64);
-                            vec![Action::SendToPeer {
+                            replies.push(Action::SendToPeer {
                                 peer,
                                 code: message::CODE_MODIFIER,
                                 payload,
-                            }]
+                            });
                         }
                         Err(e) => {
                             warn!(type_id = type_id, error = %e, "failed to serialize Modifier");
-                            Vec::new()
                         }
                     }
                 }
+                replies
             }
             Err(e) => {
                 warn!(peer = %peer, error = %e, "bad RequestModifier");
@@ -281,18 +272,10 @@ pub(in crate::node) fn handle_message(
         },
         message::CODE_MODIFIER => match message::deserialize_modifiers(payload) {
             Ok(mods) => {
-                // `deserialize_modifiers` rejects an empty batch
-                // (`MessageError::EmptyModifiers`).
                 note_progress(state, &peer, now);
                 handle_modifier_batch(state, peer, mods, now)
             }
-            Err(e) => {
-                warn!(peer = %peer, error = %e, "bad Modifier");
-                vec![Action::Penalize {
-                    peer,
-                    penalty: Penalty::Misbehavior,
-                }]
-            }
+            Err(e) => undelivered_modifiers(peer, &e),
         },
         message::CODE_GET_PEERS => {
             // Deliberately NOT progress: a bare `GetPeers` carries no
@@ -409,16 +392,16 @@ pub(in crate::node) fn handle_message(
                 // Lookup is by exact id. Mismatched id is a silent
                 // drop, matching Scala `peer.handlerRef !` no-op when
                 // `SnapshotsDb.get(manifestId)` returns None.
-                if let Some(bytes) = state.snapshot_state.manifest_bytes(&manifest_id) {
-                    match message::serialize_manifest(bytes) {
-                        Ok(reply) => {
-                            send_to_peer(state, &peer, message::CODE_MANIFEST, reply);
-                        }
-                        Err(e) => {
-                            warn!(peer = %peer, error = %e, "failed to serialize Manifest reply");
-                        }
-                    }
-                }
+                serve_within_budget(
+                    state,
+                    peer,
+                    message::CODE_MANIFEST,
+                    |state| {
+                        let bytes = state.snapshot_state.manifest_bytes(&manifest_id)?;
+                        Some(message::serialize_manifest(bytes))
+                    },
+                    now,
+                );
                 Vec::new()
             }
             Err(e) => {
@@ -442,10 +425,16 @@ pub(in crate::node) fn handle_message(
                 }]
             }
         },
-        message::CODE_UTXO_CHUNK => match message::deserialize_utxo_chunk(payload) {
+        message::CODE_UTXO_CHUNK => match note_chunk_answer(state, &peer, payload) {
             Ok(chunk_bytes) => {
                 note_progress(state, &peer, now);
                 utxo_chunk::handle_inbound_utxo_chunk(state, peer, chunk_bytes)
+            }
+            Err(message::MessageError::PayloadTooLarge(bytes)) => {
+                // The size follows from the boxes in the snapshot, so it is
+                // no fault of the peer that serves it.
+                warn!(peer = %peer, bytes, "UtxoSnapshotChunk larger than supported; dropping");
+                Vec::new()
             }
             Err(e) => {
                 warn!(peer = %peer, error = %e, "bad UtxoSnapshotChunk");
@@ -458,16 +447,16 @@ pub(in crate::node) fn handle_message(
         message::CODE_GET_UTXO_CHUNK => match message::deserialize_get_utxo_chunk(payload) {
             Ok(subtree_id) => {
                 note_progress(state, &peer, now);
-                if let Some(bytes) = state.snapshot_state.chunk_bytes(&subtree_id) {
-                    match message::serialize_utxo_chunk(bytes) {
-                        Ok(reply) => {
-                            send_to_peer(state, &peer, message::CODE_UTXO_CHUNK, reply);
-                        }
-                        Err(e) => {
-                            warn!(peer = %peer, error = %e, "failed to serialize UtxoSnapshotChunk reply");
-                        }
-                    }
-                }
+                serve_within_budget(
+                    state,
+                    peer,
+                    message::CODE_UTXO_CHUNK,
+                    |state| {
+                        let bytes = state.snapshot_state.chunk_bytes(&subtree_id)?;
+                        Some(message::serialize_utxo_chunk(bytes))
+                    },
+                    now,
+                );
                 Vec::new()
             }
             Err(e) => {
@@ -529,49 +518,35 @@ pub(in crate::node) fn handle_message(
             if is_sparse {
                 return Vec::new();
             }
-            let Some(utxo_store) = state.store.as_utxo() else {
-                // Digest-backend nodes don't retain the cached dense-mode
-                // proof this route serves (NiPoPoW proof serving is
-                // designed around the UTXO backend's Dense-mode compute
-                // path). Silently decline rather than assume this
-                // combination can never reach here from peer input.
-                return Vec::new();
-            };
-            let cached = match utxo_store.get_cached_popow_proof_bytes() {
-                Ok(Some(bytes)) => bytes,
-                Ok(None) => {
-                    // Dense archive node but no proof has been
-                    // computed yet — silent no-op. Operator can
-                    // trigger compute via the public API.
-                    return Vec::new();
-                }
-                Err(e) => {
-                    warn!(error = %e, "GetNipopowProof: cache read failed");
-                    return Vec::new();
-                }
-            };
-            // Wrap the proof bytes in the wire frame (length prefix
-            // + pad_length = 0) and send.
-            match message::serialize_nipopow_proof(&cached) {
-                Ok(payload) => {
+            // Within the peer's serve budget, like blocks and snapshot parts.
+            serve_within_budget(
+                state,
+                peer,
+                message::CODE_NIPOPOW_PROOF,
+                |state| {
+                    // Digest-backend nodes don't retain the cached dense-mode
+                    // proof this route serves, and a dense node may not have
+                    // computed one yet: no answer. The operator can trigger
+                    // the computation via the public API.
+                    let cached = match state.store.as_utxo()?.get_cached_popow_proof_bytes() {
+                        Ok(cached) => cached?,
+                        Err(e) => {
+                            warn!(error = %e, "GetNipopowProof: cache read failed");
+                            return None;
+                        }
+                    };
                     info!(
                         peer = %peer,
                         bytes = cached.len(),
                         "GetNipopowProof: serving cached proof"
                     );
-                    if !send_to_peer(state, &peer, message::CODE_NIPOPOW_PROOF, payload) {
-                        warn!(
-                            peer = %peer,
-                            "GetNipopowProof: failed to send proof (peer channel full/closed)"
-                        );
-                    }
-                    Vec::new()
-                }
-                Err(e) => {
-                    warn!(error = %e, "GetNipopowProof: serialize wire frame failed");
-                    Vec::new()
-                }
-            }
+                    // The wire frame is a length prefix, the proof and an
+                    // empty padding field.
+                    Some(message::serialize_nipopow_proof(&cached))
+                },
+                now,
+            );
+            Vec::new()
         }
         _ => {
             // Ignore unknown message codes (forward compatibility).
@@ -582,31 +557,74 @@ pub(in crate::node) fn handle_message(
     }
 }
 
-/// Read the modifiers a `RequestModifier` asks for, in request order.
+/// Entry bytes one `Modifier` message can carry. The encoder reserves five
+/// bytes for the type and count before its per-entry accounting.
+const MAX_REPLY_BYTES: u64 = message::MAX_MODIFIER_WITH_RESERVE as u64 - 5;
+
+/// Entry bytes after which an answer goes on in another message, as in Scala's
+/// `modifiersReq` (`ModifiersSpec.maxMessageSize`).
+const REPLY_PART_BYTES: u64 = message::MAX_MODIFIER_WITH_RESERVE as u64 / 4 - 5;
+
+/// Room left in a peer's outbound queue for everything but modifiers.
+const QUEUE_RESERVE: usize = 1024 * 1024;
+
+/// Send a snapshot manifest, a snapshot chunk or a NiPoPoW proof within the
+/// peer's serve budget ([`ergo_p2p::throttle::SERVE_LIMITS`]), which block and
+/// transaction replies share. Over budget the request stays unanswered, without a penalty: the
+/// peer asks again after its timeout.
+fn serve_within_budget(
+    state: &mut NodeState,
+    peer: PeerId,
+    code: u8,
+    part: impl FnOnce(&NodeState) -> Option<Result<Vec<u8>, message::MessageError>>,
+    now: Instant,
+) {
+    if state.serve_throttle.remaining_bytes(peer, now) == 0
+        || !state.serve_throttle.try_record_serve_work(now, 1)
+    {
+        debug!(peer = %peer, code, "serve budget spent; not answering the request");
+        return;
+    }
+    match part(state) {
+        Some(Ok(reply)) => {
+            state.serve_throttle.record(peer, now, reply.len() as u64);
+            send_to_peer(state, &peer, code, reply);
+        }
+        Some(Err(e)) => {
+            warn!(peer = %peer, code, error = %e, "failed to serialize the reply");
+        }
+        None => {}
+    }
+}
+
+/// Read the modifiers a `RequestModifier` asks for, in request order, split
+/// into the messages that carry them.
 ///
 /// Each id is looked up once even when the request repeats it, and reading
-/// stops once the bytes collected reach what one `Modifier` reply can carry
-/// or what is left of the peer's serve budget
-/// ([`ergo_p2p::throttle::SERVE_LIMITS`]), whichever is smaller — the
-/// encoder would drop anything beyond that, so it is never read. A peer
-/// whose budget is spent gets no reply until the window moves on.
+/// stops once the bytes collected reach what is left of the peer's serve
+/// budget ([`ergo_p2p::throttle::SERVE_LIMITS`]) or what fits its outbound
+/// queue, whichever is smaller. A queue that overflows would close the
+/// connection, so a peer that asks faster than it reads gets no reply until
+/// there is room, and neither does one whose budget is spent.
 fn collect_requested_modifiers(
     state: &mut NodeState,
     peer: PeerId,
     inv: InvData,
     now: Instant,
-) -> Vec<([u8; 32], Vec<u8>)> {
+) -> Vec<Vec<([u8; 32], Vec<u8>)>> {
     let Some(kind) = ModifierTypeId::from_byte(inv.type_id) else {
         return Vec::new();
     };
-    let budget = state
-        .serve_throttle
-        .remaining_bytes(peer, now)
-        // The encoder reserves five bytes for the type and count before its
-        // per-entry accounting, so leave that prefix inside the reply cap.
-        .min((message::MAX_MODIFIER_WITH_RESERVE as u64).saturating_sub(5));
+    let peer_budget = state.serve_throttle.remaining_bytes(peer, now);
+    let room = state
+        .registry
+        .outbound_room(&peer)
+        .map_or(MAX_REPLY_BYTES, |room| {
+            room.saturating_sub(QUEUE_RESERVE) as u64
+        });
+    let budget = peer_budget.min(room);
     if budget == 0 {
-        debug!(peer = %peer, "serve budget spent; not answering RequestModifier");
+        debug!(peer = %peer, "serve budget or queue used up; not answering RequestModifier");
         return Vec::new();
     }
     let sentinel = match kind {
@@ -619,8 +637,10 @@ fn collect_requested_modifiers(
         _ => None,
     };
     let mut seen = std::collections::HashSet::with_capacity(inv.ids.len());
-    let mut hits = Vec::new();
+    let mut parts: Vec<Vec<([u8; 32], Vec<u8>)>> = Vec::new();
+    let mut part_bytes: u64 = 0;
     let mut collected: u64 = 0;
+    let mut skipped: u64 = 0;
     for id in inv.ids {
         if !seen.insert(id) {
             continue;
@@ -642,16 +662,35 @@ fn collect_requested_modifiers(
         };
         // id + length prefix + payload, as the encoder accounts it.
         let entry = 36u64.saturating_add(bytes.len() as u64);
-        if entry > budget || collected.saturating_add(entry) > budget {
+        if entry > MAX_REPLY_BYTES {
+            // No reply can carry this one; the ids after it still can be
+            // answered.
+            debug!(peer = %peer, bytes = bytes.len(), "modifier too large for one reply; skipping");
+            // Reading it was work, so it counts against the budget.
+            state.serve_throttle.record(peer, now, entry);
+            skipped = skipped.saturating_add(entry);
+            if skipped >= peer_budget {
+                break;
+            }
+            continue;
+        }
+        if collected.saturating_add(entry) > budget {
             break;
         }
         collected += entry;
-        hits.push((id, bytes));
+        part_bytes = part_bytes.saturating_add(entry);
+        match parts.last_mut() {
+            Some(part) if part_bytes <= REPLY_PART_BYTES => part.push((id, bytes)),
+            _ => {
+                parts.push(vec![(id, bytes)]);
+                part_bytes = entry;
+            }
+        }
         if collected >= budget {
             break;
         }
     }
-    hits
+    parts
 }
 
 /// Whether announced transactions are worth fetching now. Scala `processInv`
@@ -801,8 +840,21 @@ fn handle_modifier_batch(
     // bytes so the pipeline is observable.
     if type_id == ModifierTypeId::Transaction.as_byte() {
         let mut actions = Vec::new();
+        let script_version = crate::node::tip_context::activated_script_version(state);
+        let max_size = state.mempool.config().max_tx_size_bytes;
         for (mod_id, bytes) in mods.modifiers {
             use ergo_p2p::delivery::DeliveryAction as DA;
+            // As for sections below, whether this peer was asked for the id is
+            // settled before the bytes are read. Nor are bytes over the pool's
+            // size limit read: admission refuses them for their size, whatever
+            // they hold, and another peer can still deliver the id.
+            let expected = matches!(
+                state
+                    .coordinator
+                    .delivery()
+                    .on_received(type_id, &mod_id, &peer),
+                DA::Accept
+            );
             // Verify the delivered bytes actually hash to the claimed
             // modifier_id before marking it delivered. `admit_transaction`
             // below derives its own tx_id from `bytes` and is unaffected
@@ -813,7 +865,11 @@ fn handle_modifier_batch(
             // while the substituted bytes ride through under a false
             // identity. Mirrors the `verify_section_modifier_id`
             // check already applied to section types below.
-            if !claimed_tx_id_matches(&mod_id, &bytes) {
+            if expected
+                && bytes.len() <= max_size
+                && !claimed_tx_id_matches(&mod_id, &bytes, script_version)
+            {
+                note_refused(state, type_id, &mod_id, &peer, now);
                 warn!(
                     peer = %peer,
                     modifier_id = %hex::encode(mod_id),
@@ -902,6 +958,7 @@ fn handle_modifier_batch(
                     reason = %reason,
                     "section bytes don't match modifier_id; penalizing",
                 );
+                note_refused(state, type_id, &mod_id, &peer, now);
                 batch_actions.push(ergo_sync::coordinator::Action::Penalize {
                     peer,
                     penalty: Penalty::Misbehavior,
@@ -927,6 +984,7 @@ fn handle_modifier_batch(
                         reason = %reason,
                         "transactions section version does not match its header; dropping this copy",
                     );
+                    note_refused(state, type_id, &mod_id, &peer, now);
                     batch_actions.push(ergo_sync::coordinator::Action::Penalize {
                         peer,
                         penalty: Penalty::Misbehavior,
@@ -943,6 +1001,7 @@ fn handle_modifier_batch(
                         reason = %reason,
                         "transactions section header not readable; dropping this copy",
                     );
+                    note_refused(state, type_id, &mod_id, &peer, now);
                     continue;
                 }
             }
@@ -991,12 +1050,13 @@ fn handle_modifier_batch(
     // sync tick when (a) blocks were just applied —
     // the window slid forward so new pending heights
     // need requests — or (b) Sync-S2 drain trigger:
-    // total in-flight has dropped below DRAIN_WATERMARK
-    // and the peer would otherwise sit idle for up to
-    // 3 seconds.
+    // total in-flight has dropped below DRAIN_WATERMARK,
+    // or this peer has little left to send, and the peer
+    // would otherwise sit idle until then.
     if state.coordinator.sync_state().headers_chain_synced() {
         let window_advanced = fb > fb_before;
-        let drain_triggered = state.executor.pipeline_needs_refill(&state.coordinator);
+        let drain_triggered = state.executor.pipeline_needs_refill(&state.coordinator)
+            || state.coordinator.delivery().is_half_idle(&peer);
         if window_advanced || drain_triggered {
             let missing = state.executor.request_missing_sections(
                 &mut state.coordinator,
@@ -1035,6 +1095,14 @@ fn handle_modifier_batch(
     }
 
     all_actions
+}
+
+/// `peer` answered a request with something that is not taken.
+fn note_refused(state: &mut NodeState, type_id: u8, id: &[u8; 32], peer: &PeerId, now: Instant) {
+    state
+        .coordinator
+        .delivery_mut()
+        .note_answer(type_id, id, peer, now);
 }
 
 /// Outcome of comparing a delivered transactions section's version marker
@@ -1136,39 +1204,71 @@ fn handle_peers_response(state: &mut NodeState, peer: PeerId, peers: Vec<PeerSpe
     Vec::new()
 }
 
-/// Whether this `Modifier` frame carries at least one modifier the peer still
-/// owes us — the precondition for exempting it from the byte cap.
-///
-/// Resolves the real delivery decision (`DeliveryTracker::on_received`, a `&self`
-/// query) rather than trusting the opcode, so only ids that would be `Accept`ed
-/// qualify: in flight from this peer, or covered by a late-delivery allowance.
-/// `Ignore` (a replay of something already received) and `RejectSpam` (never
-/// requested, or the wrong peer answering) both fail the test and leave the
-/// frame on the drop-and-penalize path.
-///
-/// An unparseable payload is not solicited — it cannot be answering anything —
-/// so it is dropped, which is also what the dispatch arm would have done with it.
-fn frame_answers_our_request(state: &NodeState, peer: &PeerId, payload: &[u8]) -> bool {
-    use ergo_p2p::delivery::DeliveryAction;
-    let Ok(mods) = message::deserialize_modifiers(payload) else {
-        return false;
-    };
-    let delivery = state.coordinator.delivery();
-    mods.modifiers
-        .iter()
-        .any(|(id, _)| delivery.on_received(mods.type_id, id, peer) == DeliveryAction::Accept)
+/// Most chunk answers expected of one peer; twice what is in flight at once.
+const MAX_CHUNKS_ASKED: u32 = 32;
+
+/// Note that `peer` was asked for a snapshot chunk.
+pub(in crate::node) fn note_chunk_asked(state: &mut NodeState, peer: PeerId) {
+    let asked = state.chunks_asked.entry(peer).or_insert(0);
+    *asked = (*asked + 1).min(MAX_CHUNKS_ASKED);
+}
+
+/// Read a chunk message, which ends one chunk request to `peer`.
+fn note_chunk_answer(
+    state: &mut NodeState,
+    peer: &PeerId,
+    payload: &[u8],
+) -> Result<Vec<u8>, message::MessageError> {
+    if let Some(asked) = state.chunks_asked.get_mut(peer) {
+        *asked -= 1;
+        if *asked == 0 {
+            state.chunks_asked.remove(peer);
+        }
+    }
+    message::deserialize_utxo_chunk(payload)
+}
+
+/// How many bytes of a frame answer requests this node sent to `peer`.
+fn asked_bytes(state: &NodeState, peer: &PeerId, code: u8, payload: &[u8]) -> usize {
+    match code {
+        message::CODE_MODIFIER => {
+            let delivery = state.coordinator.delivery();
+            message::modifier_entries(payload).map_or(0, |(type_id, entries)| {
+                entries
+                    .iter()
+                    .filter(|(id, _)| delivery.owes(type_id, id, peer))
+                    .map(|(_, bytes)| bytes)
+                    .sum()
+            })
+        }
+        // The id of a chunk is only known once its bytes are hashed.
+        message::CODE_UTXO_CHUNK if state.chunks_asked.contains_key(peer) => usize::MAX,
+        _ => 0,
+    }
 }
 
 /// Does `bytes` actually parse to a `Transaction` whose canonical
 /// `transaction_id` equals the claimed `mod_id`? `false` on any parse
 /// failure too — an unparseable payload can't be verified, so it's
-/// treated the same as a mismatch (penalize, don't mark delivered).
-fn claimed_tx_id_matches(mod_id: &[u8; 32], bytes: &[u8]) -> bool {
-    let mut r = ergo_primitives::reader::VlqReader::new(bytes);
-    ergo_ser::transaction::read_transaction(&mut r)
-        .ok()
-        .and_then(|tx| ergo_ser::transaction::transaction_id(&tx).ok())
-        .is_some_and(|id| id.as_bytes() == mod_id)
+/// treated the same as a mismatch (penalize, don't mark delivered). Bytes
+/// after the transaction are ignored, as Scala's `parseAndProcessTransaction`
+/// does; admission drops them.
+///
+/// Reads the bytes as admission does, and only if that does not give the id,
+/// also without a version and under the newest one: a peer at another height is
+/// not penalized for a transaction the active version does not read.
+fn claimed_tx_id_matches(mod_id: &[u8; 32], bytes: &[u8], activated_script_version: u8) -> bool {
+    use ergo_ser::transaction::{read_transaction, transaction_id, NEWEST_SCRIPT_VERSION};
+    let gives_id_under = |version| {
+        let mut r = ergo_primitives::reader::VlqReader::new(bytes);
+        r.set_activated_script_version(version);
+        read_transaction(&mut r)
+            .is_ok_and(|tx| transaction_id(&tx).is_ok_and(|id| id.as_bytes() == mod_id))
+    };
+    gives_id_under(Some(activated_script_version))
+        || gives_id_under(None)
+        || (activated_script_version != NEWEST_SCRIPT_VERSION
+            && gives_id_under(Some(NEWEST_SCRIPT_VERSION)))
 }
 
 #[cfg(test)]
@@ -1194,21 +1294,23 @@ mod tests {
 
     #[test]
     fn claimed_tx_id_matches_accepts_the_real_id() {
-        let (bytes, id) = empty_tx_bytes_and_id();
-        assert!(claimed_tx_id_matches(&id, &bytes));
+        let (mut bytes, id) = empty_tx_bytes_and_id();
+        assert!(claimed_tx_id_matches(&id, &bytes, 2));
+        bytes.push(0);
+        assert!(claimed_tx_id_matches(&id, &bytes, 2));
     }
 
     #[test]
     fn claimed_tx_id_matches_rejects_a_substituted_id() {
         let (bytes, _id) = empty_tx_bytes_and_id();
         let wrong_id = [0xAAu8; 32];
-        assert!(!claimed_tx_id_matches(&wrong_id, &bytes));
+        assert!(!claimed_tx_id_matches(&wrong_id, &bytes, 2));
     }
 
     #[test]
     fn claimed_tx_id_matches_rejects_unparseable_bytes() {
         let garbage = vec![0xFFu8; 4];
-        assert!(!claimed_tx_id_matches(&[0u8; 32], &garbage));
+        assert!(!claimed_tx_id_matches(&[0u8; 32], &garbage, 2));
     }
 
     fn block_transactions_with_count(count: u32) -> Vec<u8> {
@@ -1224,6 +1326,47 @@ mod tests {
             modifiers: vec![(modifier_id, bytes)],
         })
         .unwrap()
+    }
+
+    #[test]
+    fn a_transaction_without_a_request_is_refused_unread() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = crate::node::tests::make_state(&dir.path().join("state.redb"));
+        let (peer, other) = (([10, 0, 0, 1], 9030).into(), ([10, 0, 0, 2], 9030).into());
+        let now = Instant::now();
+        let (bytes, id) = empty_tx_bytes_and_id();
+        let garbage = vec![0xFF; 4];
+        let deliver = |state: &mut NodeState, bytes: &[u8]| {
+            let payload = modifier_payload(2, id, bytes.to_vec());
+            handle_message(state, peer, message::CODE_MODIFIER, &payload, now)
+        };
+        let is_spam = |actions: &[Action]| {
+            matches!(
+                actions,
+                [Action::Penalize { peer: offender, penalty: Penalty::Spam }] if *offender == peer
+            )
+        };
+        // What was sent makes no difference, whoever else was asked for the id.
+        for requested_from in [None, Some(other)] {
+            if let Some(owner) = requested_from {
+                let asked = state
+                    .coordinator
+                    .delivery_mut()
+                    .request(owner, 2, &[id], now);
+                assert_eq!(asked, [id]);
+            }
+            let status = state.coordinator.delivery().status(2, &id);
+            for sent in [&bytes, &garbage] {
+                assert!(is_spam(&deliver(&mut state, sent)));
+                assert_eq!(state.coordinator.delivery().status(2, &id), status);
+            }
+        }
+        // Nor for an id that is settled.
+        state.coordinator.delivery_mut().mark_received(2, &id);
+        for sent in [&bytes, &garbage] {
+            assert!(deliver(&mut state, sent).is_empty());
+        }
+        assert_eq!(state.mempool_peer_tx_rejected_total, 0);
     }
 
     #[test]
@@ -1448,5 +1591,142 @@ mod tests {
                 ..
             }]
         ));
+    }
+
+    fn asked(state: &mut NodeState, peer: PeerId, code: u8, payload: &[u8], now: Instant) {
+        let actions = handle_message(state, peer, code, payload, now);
+        assert!(actions.is_empty(), "no penalty: {actions:?}");
+    }
+
+    /// A Modifiers message that says it holds none is no delivery and no
+    /// misbehavior, whatever its type. One that breaks off is still malformed.
+    #[test]
+    fn an_empty_modifiers_message_leaves_the_request_open() {
+        use ergo_p2p::delivery::ModifierStatus;
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = crate::node::tests::make_state(&dir.path().join("state.redb"));
+        let peer: PeerId = ([10, 0, 0, 1], 9030).into();
+        let now = Instant::now();
+        for type_id in [2u8, 101, 102, 104, 108] {
+            let id = [type_id; 32];
+            state
+                .coordinator
+                .delivery_mut()
+                .request(peer, type_id, &[id], now);
+            asked(&mut state, peer, message::CODE_MODIFIER, &[type_id, 0], now);
+            assert_eq!(
+                state.coordinator.delivery().status(type_id, &id),
+                ModifierStatus::Requested
+            );
+            for malformed in [&[type_id][..], &[type_id, 1], &[type_id, 1, 7]] {
+                let actions =
+                    handle_message(&mut state, peer, message::CODE_MODIFIER, malformed, now);
+                assert!(
+                    matches!(
+                        actions[..],
+                        [Action::Penalize {
+                            penalty: Penalty::Misbehavior,
+                            ..
+                        }]
+                    ),
+                    "{malformed:?}: {actions:?}"
+                );
+            }
+        }
+        assert!(undelivered_modifiers(peer, &message::MessageError::EmptyModifiers).is_empty());
+    }
+
+    #[test]
+    fn an_oversized_modifier_does_not_end_the_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = crate::node::tests::make_state(&dir.path().join("state.redb"));
+        let peer: PeerId = ([10, 0, 0, 1], 9030).into();
+        let (big, small) = ([0x55; 32], [0x56; 32]);
+        state
+            .store
+            .store_header(&big, &vec![0xAA; message::MAX_MODIFIER_WITH_RESERVE])
+            .unwrap();
+        state.store.store_header(&small, &[0xAA; 80]).unwrap();
+        let now = Instant::now();
+        let inv = InvData {
+            type_id: ModifierTypeId::Header.as_byte(),
+            ids: vec![big, small],
+        };
+        let parts = collect_requested_modifiers(&mut state, peer, inv, now);
+        let hits: Vec<_> = parts.iter().flatten().map(|(id, _)| *id).collect();
+        assert_eq!(hits, [small]);
+        let left = state.serve_throttle.remaining_bytes(peer, now);
+        assert!(
+            left <= ergo_p2p::throttle::SERVE_LIMITS.max_bytes_per_window
+                - message::MAX_MODIFIER_WITH_RESERVE as u64,
+            "reading it counts against the budget"
+        );
+    }
+
+    #[test]
+    fn a_requested_snapshot_chunk_is_not_dropped_for_its_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = crate::node::tests::make_state(&dir.path().join("state.redb"));
+        let peer: PeerId = ([10, 0, 0, 1], 9030).into();
+        let now = Instant::now();
+        note_chunk_asked(&mut state, peer);
+        state.throttle.record_admitted_over_cap(peer, now, u32::MAX);
+        // However long it takes, the first answer is one we asked for.
+        let late = now + Duration::from_secs(5);
+        let chunk = |state: &mut NodeState| {
+            let payload = message::serialize_utxo_chunk(&vec![0; 3_000_000]).unwrap();
+            handle_message(state, peer, message::CODE_UTXO_CHUNK, &payload, late)
+        };
+        assert!(chunk(&mut state).is_empty());
+        assert!(matches!(
+            chunk(&mut state).as_slice(),
+            [Action::Penalize { .. }]
+        ));
+    }
+
+    /// Like Scala's `modifiersReq`: everything asked for, in messages of a
+    /// limited size, as long as the peer keeps reading.
+    #[test]
+    fn a_large_answer_comes_in_parts_and_never_overflows_the_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = crate::node::tests::make_state(&dir.path().join("state.redb"));
+        let peer: PeerId = ([10, 0, 0, 1], 9030).into();
+        let now = Instant::now();
+        let (outbound_tx, mut queue) = crate::peer_loop::outbound::channel(64);
+        state.registry.peers.insert(
+            peer,
+            crate::node::PeerRuntime {
+                sync_version: SyncVersion::V2,
+                outbound_tx,
+            },
+        );
+        let ids: Vec<[u8; 32]> = (0..40u8).map(|n| [n + 1; 32]).collect();
+        for id in &ids {
+            state.store.store_header(id, &vec![0xAA; 600_000]).unwrap();
+        }
+        let request = message::serialize_inv(&InvData {
+            type_id: ModifierTypeId::Header.as_byte(),
+            ids: ids.clone(),
+        })
+        .unwrap();
+        let ask = |state: &mut NodeState| {
+            let replies =
+                handle_message(state, peer, message::CODE_REQUEST_MODIFIER, &request, now);
+            super::super::super::flush_actions(state, replies);
+        };
+        ask(&mut state);
+        ask(&mut state);
+        assert!(state.registry.peers.contains_key(&peer), "still connected");
+        let mut served = Vec::new();
+        while let Ok(frame) = queue.try_recv() {
+            assert!(frame.payload.len() <= message::MAX_MODIFIER_WITH_RESERVE / 4);
+            let part = message::deserialize_modifiers(&frame.payload).unwrap();
+            served.extend(part.modifiers.into_iter().map(|(id, _)| id));
+        }
+        assert_eq!(served, ids[..served.len()]);
+        assert!(served.len() >= 20, "{} served", served.len());
+        // Once the peer has read them, the rest can be asked for.
+        ask(&mut state);
+        assert!(queue.try_recv().is_ok());
     }
 }

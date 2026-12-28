@@ -61,6 +61,12 @@ impl PeerRegistry {
         }
     }
 
+    /// Payload bytes that can be queued for `peer` now; `None` if it is not
+    /// connected.
+    pub(super) fn outbound_room(&self, peer: &PeerId) -> Option<usize> {
+        self.peers.get(peer).map(|r| r.outbound_tx.room())
+    }
+
     pub(super) fn remove(&mut self, peer: &PeerId) {
         self.peers.remove(peer);
     }
@@ -113,6 +119,8 @@ pub(crate) struct NodeState {
     // Consulted on every inbound frame; over-limit frames drop and
     // emit a Misbehavior penalty.
     pub(super) throttle: ThroughputLimiter,
+    /// Snapshot chunks asked of each peer and not answered yet.
+    pub(super) chunks_asked: std::collections::HashMap<PeerId, u32>,
     /// Per-peer budget for modifier bytes we serve in answer to
     /// `RequestModifier` ([`ergo_p2p::throttle::SERVE_LIMITS`]).
     pub(super) serve_throttle: ThroughputLimiter,
@@ -353,14 +361,6 @@ pub(crate) struct NodeState {
     /// Mirrors "mining wiring exists" for the snapshot emitter (the wiring
     /// itself lives on the action loop, out of the emitter's reach).
     pub(super) mining_enabled: bool,
-    /// Parent of a self-mined block that became the best header and then
-    /// failed to apply. While a mined block's parent equals it, the block is
-    /// announced only after it applies: the templates on that parent are
-    /// withdrawn and rebuilt, but a deterministic builder/validator mismatch
-    /// reproduces on the fresh template, so each solution on it would
-    /// otherwise advertise another block this node rejects. Cleared when a
-    /// block applies (the full tip moves); see `block_relay`.
-    pub(super) mined_apply_failed_parent: Option<[u8; 32]>,
     /// Event-driven private mining queue lifecycle; see `private_mining`.
     pub(super) private_mining: super::private_mining::PrivateLifecycle,
     /// True for a non-loopback API bind or `config.api_local_reverse_proxy`.
@@ -419,6 +419,23 @@ pub(crate) struct NodeState {
         (u64, usize),
         std::sync::Arc<ergo_api::types::ApiReorgHistory>,
     )>,
+    /// The pool's outputs and spent inputs as last published, with the pool
+    /// revision they were copied at.
+    pub(super) pool_overlays: Option<(u64, PoolOverlays)>,
+}
+
+/// What a snapshot shows of the pool's boxes.
+#[derive(Clone)]
+pub(super) struct PoolOverlays {
+    pub(super) outputs: std::sync::Arc<
+        std::collections::HashMap<ergo_primitives::digest::Digest32, ergo_ser::ergo_box::ErgoBox>,
+    >,
+    pub(super) inputs: std::sync::Arc<
+        std::collections::HashMap<
+            ergo_primitives::digest::Digest32,
+            ergo_primitives::digest::Digest32,
+        >,
+    >,
 }
 
 /// Mempool/peer facts about one rollback, captured where they exist (the

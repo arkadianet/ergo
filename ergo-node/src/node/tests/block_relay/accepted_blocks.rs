@@ -127,26 +127,6 @@ fn remote_block_sequential_apply_announces_once() {
 }
 
 #[test]
-fn mined_apply_failure_guard_any_applied_block_clears_it() {
-    // The guard keys on the failed block's parent, so it matters again
-    // only if the full tip returns to that parent; it is cleared once any
-    // block applies, with no peer connected too.
-    let dir = tempfile::tempdir().unwrap();
-    let mut state = make_state(&dir.path().join("state.redb"));
-    let (id, _) = prepare_block(&mut state, wall_clock_ms());
-    state.mined_apply_failed_parent = Some([9; 32]);
-    flush_actions(&mut state, vec![]);
-    assert_eq!(
-        state.mined_apply_failed_parent,
-        Some([9; 32]),
-        "no block applied yet"
-    );
-    let actions = apply(&mut state, id);
-    flush_actions(&mut state, actions);
-    assert_eq!(state.mined_apply_failed_parent, None, "the full tip moved");
-}
-
-#[test]
 fn locally_mined_first_block_applied_announces_exactly_once() {
     let dir = tempfile::tempdir().unwrap();
     let (mut state, root) = genesis_state(dir.path());
@@ -166,8 +146,23 @@ fn locally_mined_first_block_applied_announces_exactly_once() {
     );
 }
 
+/// The loop applies other blocks in turns. A solution that comes when the turn
+/// is over is still answered with the result of its block.
 #[test]
-fn locally_mined_block_non_genesis_apply_announces_once_before_apply() {
+fn locally_mined_block_applies_after_the_turn_for_other_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut state, handle) = devnet_node(dir.path());
+    state.executor.set_apply_until(Some(Instant::now()));
+    mine_and_apply(&mut state, &handle);
+    publish_candidate(&state, &handle);
+    let mined = solve(&state, &handle, 0);
+    let result = submit_solution(&mut state, &handle, mined.nonce);
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(state.store.chain_state_meta().best_full_block_id, mined.id);
+}
+
+#[test]
+fn locally_mined_block_non_genesis_apply_announces_once_after_apply() {
     // Height two runs the full non-genesis apply (height one goes through
     // the genesis apply): ADProofs regenerated and checked against the
     // header root, transaction and script validation, and the
@@ -196,14 +191,14 @@ fn locally_mined_block_non_genesis_apply_announces_once_before_apply() {
         (mined.id, 2)
     );
     assert_eq!(
-        probed.before_apply,
+        probed.after_apply,
         stored_inventory(&state, mined.id),
-        "the whole Inv set is queued before apply starts"
+        "the whole Inv set is queued once the block applied"
     );
     assert!(
-        probed.after_apply.is_empty(),
-        "apply must not announce it again: {:?}",
-        probed.after_apply
+        probed.before_apply.is_empty(),
+        "nothing is announced before apply: {:?}",
+        probed.before_apply
     );
     flush_actions(&mut state, vec![]);
     assert!(
@@ -212,11 +207,11 @@ fn locally_mined_block_non_genesis_apply_announces_once_before_apply() {
     );
     // An archive UTXO node serves every section; the ADProofs served now
     // is the proof apply regenerated and re-stored.
-    assert_announced_ids_served(&mut state, &probed.before_apply);
+    assert_announced_ids_served(&mut state, &probed.after_apply);
 }
 
 #[test]
-fn locally_mined_block_pruned_utxo_node_announces_once_before_apply() {
+fn locally_mined_block_pruned_utxo_node_announces_once_after_apply() {
     // Keeping two blocks, every apply from height three on advances the
     // serving window and evicts the sections below it, so the blocks
     // below are mined while the window starts above height one.
@@ -234,7 +229,7 @@ fn locally_mined_block_pruned_utxo_node_announces_once_before_apply() {
             height - 2,
             "pruning keeps the last two applied blocks"
         );
-        mine_announced_before_apply(&mut state, &handle, &queue);
+        mine_announced_after_apply(&mut state, &handle, &queue);
     }
     assert_eq!(state.store.chain_state_meta().best_full_block_height, 8);
     assert_eq!(state.store.read_minimal_full_block_height().unwrap(), 7);
@@ -252,7 +247,7 @@ fn locally_mined_block_pruned_utxo_node_announces_once_before_apply() {
 }
 
 #[test]
-fn locally_mined_block_bootstrapped_utxo_node_announces_once_before_apply() {
+fn locally_mined_block_bootstrapped_utxo_node_announces_once_after_apply() {
     // A UTXO-snapshot or NiPoPoW bootstrap without pruning keeps every
     // block from its start height on: blocks_to_keep stays -1 while the
     // window starts above height one. It starts at the snapshot height
@@ -273,7 +268,7 @@ fn locally_mined_block_bootstrapped_utxo_node_announces_once_before_apply() {
         .unwrap();
     let queue = register_shared_peer(&mut state);
     for _ in SENTINEL..=SENTINEL + 1 {
-        mine_announced_before_apply(&mut state, &handle, &queue);
+        mine_announced_after_apply(&mut state, &handle, &queue);
     }
     assert_eq!(
         state.store.read_minimal_full_block_height().unwrap(),
@@ -354,12 +349,12 @@ fn locally_mined_block_known_header_without_sections_resubmission_applies() {
     );
     assert_eq!(state.store.chain_state_meta().best_full_block_id, mined.id);
     assert_eq!(
-        probed.before_apply,
+        probed.after_apply,
         stored_inventory(&state, mined.id),
-        "announced once its sections are stored, before apply"
+        "announced once it applied"
     );
-    assert!(probed.after_apply.is_empty(), "{:?}", probed.after_apply);
-    assert_announced_ids_served(&mut state, &probed.before_apply);
+    assert!(probed.before_apply.is_empty(), "{:?}", probed.before_apply);
+    assert_announced_ids_served(&mut state, &probed.after_apply);
 }
 
 #[test]
@@ -435,7 +430,10 @@ fn locally_mined_block_after_failed_sibling_announces_once_after_apply() {
     let failed = solve(&state, &handle, 0);
     let result = submit_solution(&mut state, &handle, failed.nonce);
     assert!(apply_failed(&result), "{result:?}");
-    assert_eq!(drain(&queue), stored_inventory(&state, failed.id));
+    assert!(
+        drain(&queue).is_empty(),
+        "a block that fails is not announced"
+    );
     // A sound template on the same parent: its block applies and is
     // announced only then, exactly once.
     publish_candidate(&state, &handle);
@@ -446,7 +444,7 @@ fn locally_mined_block_after_failed_sibling_announces_once_after_apply() {
     assert_eq!(state.store.chain_state_meta().best_full_block_id, mined.id);
     assert!(
         probed.before_apply.is_empty(),
-        "not announced before apply on a parent whose announced child failed: {:?}",
+        "nothing is announced before apply: {:?}",
         probed.before_apply
     );
     assert_eq!(probed.after_apply, stored_inventory(&state, mined.id));
@@ -456,16 +454,13 @@ fn locally_mined_block_after_failed_sibling_announces_once_after_apply() {
         "nothing is left for a later flush"
     );
     assert_announced_ids_served(&mut state, &probed.after_apply);
-    // Pre-apply announcement resumes for the next block, on the new tip.
-    // Its parent is never the guarded one, so this does not pin that the
-    // guard clears; mined_apply_failure_guard_any_applied_block_clears_it
-    // does.
+    // The next block, on the new tip.
     publish_candidate(&state, &handle);
     let next = solve(&state, &handle, 0);
     let probed = submit_probing_apply(&mut state, &handle, next.nonce, &queue);
     assert!(probed.result.is_ok(), "{:?}", probed.result);
-    assert_eq!(probed.before_apply, stored_inventory(&state, next.id));
-    assert!(probed.after_apply.is_empty(), "{:?}", probed.after_apply);
+    assert_eq!(probed.after_apply, stored_inventory(&state, next.id));
+    assert!(probed.before_apply.is_empty(), "{:?}", probed.before_apply);
 }
 
 #[test]

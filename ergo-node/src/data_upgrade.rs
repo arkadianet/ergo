@@ -28,7 +28,7 @@ pub struct DataDirectoryLock {
 
 impl DataDirectoryLock {
     pub fn acquire(directory: &Path) -> Result<Self> {
-        fs::create_dir_all(directory)?;
+        create_data_directory(directory)?;
         let path = directory.join(".ergo-node.lock");
         if fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file() || m.file_type().is_symlink()) {
             return Err(fail(format!(
@@ -36,12 +36,14 @@ impl DataDirectoryLock {
                 path.display()
             )));
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(path)?;
         file.try_lock().map_err(|e| {
             fail(format!(
                 "data directory is in use; stop the other node or upgrade command: {e}"
@@ -67,6 +69,65 @@ impl Drop for DataDirectoryLock {
     fn drop(&mut self) {
         let _ = self.file.unlock();
     }
+}
+
+/// Create the data directory for its owner alone. An existing directory keeps
+/// its mode.
+fn create_data_directory(directory: &Path) -> io::Result<()> {
+    if let Some(parent) = directory.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    // Only Unix needs `mut`, to set the owner-only mode.
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.create(directory) {
+        Err(error) if !directory.is_dir() => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Say so when any user of the host can change the node's databases.
+#[cfg(unix)]
+fn warn_if_world_writable(directory: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    for path in [directory.to_owned(), directory.join("state.redb")] {
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        // A sticky directory still lets everybody add files to it.
+        if meta.permissions().mode() & 0o002 != 0 {
+            tracing::warn!(
+                path = %path.display(),
+                mode = %format!("{:o}", meta.permissions().mode() & 0o7777),
+                "every user of this host can write here; run chmod o-w on it",
+            );
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn warn_if_world_writable(_directory: &Path) {}
+
+/// What to do about a damaged database, by what the file holds.
+pub fn damage_advice(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let next = match name.as_ref() {
+        "state.redb" => {
+            "restore a backup into a new directory with `ergo-node restore`, or move the file \
+             away and start the node, which then syncs the chain again from the network"
+        }
+        "peers.redb" => "move the file away; the node learns its peers again",
+        "webhooks.redb" => {
+            "restore the file from a backup, or move it away and register the webhooks again"
+        }
+        _ => "move the file away; the node builds the index again from its blocks",
+    };
+    format!("{} cannot be used: {next}", path.display())
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Serialize)]
@@ -118,13 +179,19 @@ pub fn classify(path: &Path) -> Result<FileFormat> {
         {
             Ok(_) | Err(redb::DatabaseError::RepairAborted) => Ok(FileFormat::Current),
             Err(redb::DatabaseError::UpgradeRequired(2)) => Ok(FileFormat::LegacyV2),
-            Err(e) => Err(fail(format!(
-                "cannot classify {} without writing: {e}",
+            Err(redb::DatabaseError::DatabaseAlreadyOpen) => Err(fail(format!(
+                "{} is in use by another process; stop it first",
                 path.display()
             ))),
+            Err(e) => Err(fail(format!("{e}. {}", damage_advice(path)))),
         }
     })
-    .map_err(|_| fail(format!("malformed database metadata: {}", path.display())))?
+    .map_err(|_| {
+        fail(format!(
+            "malformed database metadata. {}",
+            damage_advice(path)
+        ))
+    })?
 }
 
 fn database_paths(directory: &Path, indexer_filename: &Path) -> Result<Vec<PathBuf>> {
@@ -824,6 +891,15 @@ pub async fn prepare_startup(config: &crate::config::NodeConfig) -> Result<Arc<D
     let indexer_enabled = config.indexer_config.enabled;
     crate::maintenance::run_cancellable(move |cancelled| {
         let lock = Arc::new(DataDirectoryLock::acquire(&directory)?);
+        warn_if_world_writable(&directory);
+        // A cache the node can do without. An unfinished format upgrade owns
+        // its files until it is done.
+        let peers = directory.join("peers.redb");
+        if !sibling(&peers, ".redb-upgrade").exists() {
+            if let Err(error) = ergo_p2p::address_book::set_aside_if_damaged(&peers) {
+                tracing::warn!(%error, "could not check the peer address book");
+            }
+        }
         if automatic {
             let report = upgrade_with_logging(
                 &lock,

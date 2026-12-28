@@ -97,6 +97,24 @@ pub(super) fn load_and_encode_header(
     )))
 }
 
+/// The transactions of a stored section, `None` when this version does not read
+/// them. An earlier version can have applied a block the rules now refuse. Its
+/// transactions then count as not stored, as in the Scala node.
+fn stored_transactions(
+    header_id: &[u8; 32],
+    bytes: &[u8],
+) -> Option<ergo_ser::block_transactions::BlockTransactions> {
+    parse_block_transactions(bytes)
+        .inspect_err(|error| {
+            warn!(
+                header_id = %hex::encode(header_id),
+                %error,
+                "cannot read the stored transactions of a block; answering as if they were not stored",
+            );
+        })
+        .ok()
+}
+
 pub(super) fn load_and_encode_block_transactions(
     reader: &ChainStoreReader,
     header_id: &[u8; 32],
@@ -115,7 +133,9 @@ pub(super) fn load_and_encode_block_transactions(
     let Some(bt_bytes) = reader.get_block_section(&expected.transactions_id)? else {
         return Ok(None);
     };
-    let bt = parse_block_transactions(&bt_bytes)?;
+    let Some(bt) = stored_transactions(header_id, &bt_bytes) else {
+        return Ok(None);
+    };
     Ok(Some(encode_block_transactions(
         &bt,
         &header_id_hex,
@@ -126,7 +146,8 @@ pub(super) fn load_and_encode_block_transactions(
 
 /// Reassemble a `/blocks/{id}` response from the store. Returns `Ok(None)`
 /// when the header is not found or any required section (blockTransactions,
-/// extension) is missing — Scala emits a 404 in that case. AdProofs is
+/// extension) is missing or, for the transactions, cannot be read — Scala
+/// emits a 404 in that case. AdProofs is
 /// optional: missing → `adProofs: null`. Other errors propagate so the
 /// handler can log them; the trait method translates them to None.
 pub(super) fn assemble_full_block(
@@ -154,7 +175,9 @@ pub(super) fn assemble_full_block(
     };
     let ad_proofs_bytes = reader.get_block_section(&expected.ad_proofs_id)?;
 
-    let bt = parse_block_transactions(&bt_bytes)?;
+    let Some(bt) = stored_transactions(header_id, &bt_bytes) else {
+        return Ok(None);
+    };
     let ext = parse_extension(&ext_bytes)?;
 
     let scala_header = encode_header(
@@ -259,7 +282,9 @@ pub(super) fn load_and_encode_modifier_by_id(
 
             match type_byte {
                 TYPE_BLOCK_TRANSACTIONS => {
-                    let bt = parse_block_transactions(&section_bytes)?;
+                    let Some(bt) = stored_transactions(&parent_id, &section_bytes) else {
+                        return Ok(None);
+                    };
                     let scala_bt = encode_block_transactions(
                         &bt,
                         &header_id_hex,
@@ -297,7 +322,7 @@ pub(super) fn load_and_encode_modifier_by_id(
 ///
 /// Returns `Ok(None)` when:
 /// - header unknown,
-/// - block_transactions section missing,
+/// - block_transactions section missing or unreadable,
 /// - tx_id not present in the block.
 ///
 /// For v2+ blocks, the tree is built over `txIds ++ witnessIds`; the
@@ -323,7 +348,9 @@ pub(super) fn build_proof_for_tx(
     let Some(bt_bytes) = reader.get_block_section(&expected.transactions_id)? else {
         return Ok(None);
     };
-    let bt = parse_block_transactions(&bt_bytes)?;
+    let Some(bt) = stored_transactions(header_id, &bt_bytes) else {
+        return Ok(None);
+    };
 
     // Compute tx_ids; find target index. Match Scala's
     // `proofByElement` semantics (`MerkleTree.scala:18-19` →
@@ -347,11 +374,11 @@ pub(super) fn build_proof_for_tx(
         None => return Ok(None),
     };
 
-    // Build leaf array. v1: txIds. v2+: txIds ++ witnessIds. Witness id
+    // Build leaf array. v1: txIds. Any other version: txIds ++ witnessIds. Witness id
     // recipe matches the validator's path (`ergo-validation/block.rs:395-411`):
     // blake2b256(concat(spending_proofs)).drop(1) → 31 bytes.
     let mut witness_id_bytes: Vec<Vec<u8>> = Vec::new();
-    if header.version >= 2 {
+    if header.commits_to_witnesses() {
         witness_id_bytes.reserve(bt.transactions.len());
         for tx in bt.transactions.iter() {
             let mut all_proofs = Vec::new();
@@ -364,7 +391,7 @@ pub(super) fn build_proof_for_tx(
     }
 
     let mut leaves: Vec<&[u8]> = tx_id_bytes.iter().map(|b| b.as_slice()).collect();
-    if header.version >= 2 {
+    if header.commits_to_witnesses() {
         for w in &witness_id_bytes {
             leaves.push(w.as_slice());
         }

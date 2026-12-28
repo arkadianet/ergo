@@ -142,15 +142,9 @@ pub enum NodeMode {
 /// header_availability)`; every store shape maps to exactly one
 /// state.
 ///
-/// `PartialHeaderSync` is classified but NOT a supported resume
-/// state today: the reducer's constructor at
-/// `ergo-sync/src/popow_bootstrap.rs` is contract-fresh-only, and
-/// `apply_popow_proof` returns `ApplyPopowProofNotFresh` on a Dense
-/// store with an existing header tip. The boot path refuses to start on this row
-/// rather than arming a reducer whose proof apply would later
-/// abandon bootstrap because the store is not fresh. Lifting that
-/// restriction needs new reducer + apply-path machinery and is
-/// out of scope for the initial Mode 4 envelope.
+/// `PartialHeaderSync` gets no reducer: `apply_popow_proof` accepts an empty
+/// store only. The boot path logs that and continues ordinary header sync,
+/// which is also what a node does that gave up on proofs before a restart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NipopowResumeState {
     /// `nipopow_bootstrap = false`. No reducer is needed.
@@ -158,8 +152,8 @@ pub enum NipopowResumeState {
     /// Fresh store — no headers yet. Arm a new reducer.
     Fresh,
     /// Headers partially downloaded but no full block ever
-    /// applied. NOT resumable today; the boot path refuses on
-    /// this row.
+    /// applied. No proof can be applied any more; ordinary header
+    /// sync continues.
     PartialHeaderSync,
     /// Store has applied at least one full block; the
     /// `best_full_block_height > 0` discriminator marks it as a

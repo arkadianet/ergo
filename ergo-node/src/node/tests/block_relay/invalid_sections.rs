@@ -1,6 +1,6 @@
 #[test]
 fn failed_apply_invalidity_each_mark_reports_its_kind() {
-    // The error log for an announced mined block that did not apply names
+    // The error log for a mined block that did not apply names
     // how apply left it.
     let dir = tempfile::tempdir().unwrap();
     let mut state = make_state(&dir.path().join("state.redb"));
