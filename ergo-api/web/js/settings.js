@@ -12,6 +12,10 @@ const defaults = { theme: 'system', density: 'normal' };
 
 const moreContrast = globalThis.matchMedia?.('(prefers-contrast: more)');
 moreContrast?.addEventListener?.('change', () => applyPrefs());
+// Browsers from before light-dark() cannot resolve "System" in the stylesheet.
+const systemColours = globalThis.CSS?.supports?.('color', 'light-dark(#000, #fff)') ?? true;
+const prefersLight = globalThis.matchMedia?.('(prefers-color-scheme: light)');
+if (!systemColours) prefersLight?.addEventListener?.('change', () => applyPrefs());
 
 export function prefs() {
   try {
@@ -30,7 +34,8 @@ export function applyPrefs() {
   const p = prefs();
   // "System" is resolved by CSS through color-scheme; only a request for more
   // contrast needs a different class.
-  const theme = p.theme === 'system' && moreContrast?.matches ? 'hc' : p.theme;
+  let theme = p.theme === 'system' && moreContrast?.matches ? 'hc' : p.theme;
+  if (theme === 'system' && !systemColours) theme = prefersLight?.matches ? 'light' : 'dark';
   document.documentElement.className = `theme-${['system', 'dark', 'light', 'hc'].includes(theme) ? theme : 'system'}`;
   document.body.classList.toggle('density-compact', p.density === 'compact');
 }

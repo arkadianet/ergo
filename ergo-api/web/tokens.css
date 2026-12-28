@@ -68,6 +68,63 @@
 .theme-light { color-scheme: light; }
 .theme-dark { color-scheme: dark; }
 
+/* Browsers from before light-dark() (2024) get the dark set, and the light one
+   where it is chosen. The values repeat the pairs above; a test compares them. */
+@supports not (color: light-dark(#000, #fff)) {
+  :root {
+    color-scheme: dark;
+    --bg: #101214;
+    --s1: #191c1f;
+    --s2: #22262a;
+    --s3: #2b3035;
+    --s4: #3a4046;
+    --bd: #3f464c;
+    --bd2: #2c3136;
+    --tx: #f2f2ed;
+    --tx2: #b6bcbf;
+    --tx3: #a0a9ac;
+    --tx4: #4c545b;
+    --green: #4fd17a;
+    --orange: #ffad70;
+    --red: #ff7f79;
+    --blue: #7cc0ff;
+    --purple: #b79dff;
+    --yellow: #e1bd59;
+    --cyan: #55d1c4;
+    --accent-fg: #111820;
+    --accent-grad-hi: color-mix(in srgb, var(--accent) 90%, white);
+    --accent-grad-lo: var(--accent);
+    --shadow: 0 1px 2px rgba(0, 0, 0, 0.32), 0 12px 32px rgba(0, 0, 0, 0.26);
+    --edge: inset 0 1px 0 rgba(255, 255, 255, 0.045);
+  }
+  .theme-light {
+    color-scheme: light;
+    --bg: #eaece9;
+    --s1: #fafbf8;
+    --s2: #e2e6e1;
+    --s3: #d9ded7;
+    --s4: #c5ccc3;
+    --bd: #b3bcb1;
+    --bd2: #d3d9d1;
+    --tx: #202723;
+    --tx2: #4b564f;
+    --tx3: #56615a;
+    --tx4: #a9b2a8;
+    --green: #0f6b3b;
+    --orange: #a64410;
+    --red: #b3241f;
+    --blue: #0b5cad;
+    --purple: #6545b8;
+    --yellow: #795400;
+    --cyan: #066b65;
+    --accent-fg: #ffffff;
+    --accent-grad-hi: var(--accent);
+    --accent-grad-lo: color-mix(in srgb, var(--accent) 88%, black);
+    --shadow: 0 1px 2px rgba(20, 32, 43, 0.08), 0 12px 32px rgba(20, 32, 43, 0.1);
+    --edge: inset 0 1px 0 rgba(255, 255, 255, 0.8);
+  }
+}
+
 .theme-hc {
   color-scheme: dark;
   --bg: #000000;
