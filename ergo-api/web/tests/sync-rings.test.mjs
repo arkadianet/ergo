@@ -136,6 +136,39 @@ test('a snapshot step with nothing to count follows the stall label', () => {
   assert.equal(judge('manifest_requested', 'stalled')[1].title, 'Investigate the sync stall');
 });
 
+test('a long search for a snapshot stays reported while new blocks clear the label', () => {
+  const started = 1_000_000;
+  const status = { ...stalledBoot('discovery'), sync_state: 'syncing' };
+  status.bootstrap.started_unix_ms = started;
+  const judge = (sync, now) => stallState({ phase: syncPhase({ status, sync }), status, meter: new ProgressMeter() }, now);
+  assert.equal(judge({ headers_chain_synced: true }, started + 301_000), 'stopped');
+  assert.equal(judge({ headers_chain_synced: true }, started + 200_000), 'uncounted');
+  // Headers after the proof come first and may take a while.
+  assert.equal(judge({ headers_chain_synced: false }, started + 900_000), 'uncounted');
+});
+
+test('a node that has just started is connecting, not cut off', () => {
+  const status = { sync_state: 'disconnected', peer_count: 0, best_header_height: 100, best_full_block_height: 100, uptime_seconds_live: 5 };
+  const phase = syncPhase({ status });
+  assert.deepEqual([phase.id, phase.value], ['connect', null]);
+  assert.equal(stallState({ phase, status, meter: new ProgressMeter() }), 'none');
+  assert.equal(nodeGuidance({ reachable: true, status }).tone, 'neutral');
+  status.uptime_seconds_live = 90;
+  assert.notEqual(syncPhase({ status }).id, 'connect');
+  assert.equal(nodeGuidance({ reachable: true, status }).title, 'Restore network connectivity');
+});
+
+test('with every known block applied the missing headers are named', () => {
+  const status = { sync_state: 'syncing', peer_count: 4, best_header_height: 100, best_full_block_height: 100 };
+  const phase = syncPhase({ status, sync: { headers_chain_synced: true } });
+  assert.deepEqual([phase.idle, phase.title], [true, 'Waiting for new headers']);
+});
+
+test('before the first header the blocks have not started', () => {
+  const layers = syncLayers({ status: { sync_state: 'syncing', best_header_height: 0, best_full_block_height: 0 }, sync: { headers_chain_synced: false } });
+  assert.equal(layers[1].text, 'Not started');
+});
+
 test('a stop is reported only after this page has watched it', () => {
   const status = stalledBoot('downloading_chunks');
   const phase = syncPhase({ status });

@@ -81,7 +81,7 @@ function paintDerived() {
   setText('[data-k="lastblk"]', tipMs && historical
     ? new Date(tipMs).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })
     : ageS != null ? dur(ageS) : '—');
-  setText('[data-s="lastblk"]', historical ? 'Historical chain data' : 'Since this block was mined');
+  setText('[data-s="lastblk"]', !tipMs ? (state.status ? 'No block applied yet' : '') : historical ? 'Historical chain data' : 'Since this block was mined');
   const started = state.info?.started_at_unix_ms;
   if (started) {
     setText('[data-k="up"]', dur(Math.max(0, Math.floor((Date.now() - started) / 1000))));
@@ -321,8 +321,8 @@ function bootstrapRunning() {
 }
 
 // ---- KPI band (1 Hz) ----
-export function onFast({ status, info, reachable }) {
-  if (reachable !== undefined) state.reachable = reachable;
+export function onFast({ status, info, reachable, failure = 0 }) {
+  if (reachable !== undefined) { state.reachable = reachable; state.failure = failure; }
   if (info?.started_at_unix_ms && state.info?.started_at_unix_ms && info.started_at_unix_ms !== state.info.started_at_unix_ms) {
     state.wsHeight = null;
     state.httpHeight = null;
@@ -348,7 +348,7 @@ export function onFast({ status, info, reachable }) {
 
   setText('[data-k="peers"]', num(s?.peer_count));
   const sampled = state.position?.peers_sampled;
-  setText('[data-s="peers"]', sampled ? `${num(sampled)} report a chain height` : 'Connected now');
+  setText('[data-s="peers"]', sampled ? `${num(sampled)} report a chain height` : s ? 'Connected now' : '');
 
   setText('[data-k="mp"]', num(s?.mempool_size));
   const mp = state._slow?.mempool;
@@ -427,7 +427,7 @@ function paintSync(phase, guidance, applied, stall) {
   let label = 'Connecting', title = 'Waiting for sync status', copy = 'Progress will appear when the node responds.';
   if (phase) {
     ({ title, copy } = phase);
-    label = phase.id === 'tip' ? 'At chain tip' : phase.id === 'index' ? 'Blocks at chain tip' : phase.id === 'snapshot' || phase.id === 'proof' ? 'Snapshot sync'
+    label = phase.id === 'tip' ? 'At chain tip' : phase.id === 'index' ? 'Blocks at chain tip' : phase.id === 'connect' ? 'Starting' : phase.id === 'snapshot' || phase.id === 'proof' ? 'Snapshot sync'
       : phase.step ? `Sync step ${phase.step} of ${phase.steps}` : 'Catching up';
   }
   if (s?.sync_state === 'stalled' && stall === 'checking') label = 'Checking progress';
@@ -437,7 +437,13 @@ function paintSync(phase, guidance, applied, stall) {
   }
   if (s?.bootstrap?.popow_phase === 'abandoned') copy = `The snapshot shortcut was abandoned: ${s.bootstrap.popow_abandon_reason || 'the chain proof could not be applied'}. Ordinary header sync continues.`;
   if (state.reachable === false) {
-    [tone, label, title, copy] = ['unreachable', 'Connection lost', 'Your node is unreachable', s ? 'These are the last values it sent. Check that the node is running; this page reconnects by itself.' : 'Check that the node is running; this page reconnects by itself.'];
+    const last = s ? ' These are the last values it sent.' : '';
+    // A code is an answer: the node, or a proxy in front of it, is there.
+    [tone, label, title, copy] = state.failure === 429
+      ? ['unreachable', 'Requests limited', 'Your node asks this page to wait', `It limits requests from your address.${last} This page retries by itself.`]
+      : state.failure && state.failure !== 502 && state.failure !== 504
+        ? ['unreachable', 'API error', 'Your node answers with an error', `Its status request returned HTTP ${state.failure}.${last} Check the node logs; this page retries by itself.`]
+        : ['unreachable', 'Connection lost', 'Your node is unreachable', `Check that the node is running; this page reconnects by itself.${last}`];
   } else if (needsAction) {
     [tone, label, title, copy] = [guidance.tone === 'error' ? 'alarm' : 'attention', 'Needs attention', guidance.title, guidance.detail];
     if (stall === 'stopped' && guidance.title === 'Investigate the sync stall' && phase?.target) {
@@ -458,13 +464,13 @@ function paintSync(phase, guidance, applied, stall) {
   action.textContent = needsAction ? guidance.action || '' : '';
   action.dataset.destination = needsAction ? guidance.destination || '' : '';
 
-  // In trouble at the tip a full ring would read as success.
-  const settled = !compact && phase?.id === 'tip';
+  // In trouble, or with nothing left to count, a full ring would read as success.
+  const settled = !compact && (phase?.id === 'tip' || !!phase?.idle);
   const percent = settled ? null : phase?.percent ?? null;
   const ring = root.querySelector('[data-ring]');
   ring.dataset.state = settled ? 'settled' : percent == null ? 'unknown' : 'measured';
   ring.setAttribute('stroke-dasharray', percent == null && !settled ? '1.5 3.5' : `${compact || settled ? 100 : percent} 100`);
-  setText('[data-sync-percent]', settled ? '!' : percent == null ? '—' : percentText(percent));
+  setText('[data-sync-percent]', settled ? (needsAction || state.reachable === false ? '!' : '…') : percent == null ? '—' : percentText(percent));
   const measure = root.querySelector('[data-sync-measure]');
   measure.hidden = compact || settled || phase?.value == null || !(phase.target > 0);
   if (!measure.hidden) {
@@ -516,18 +522,18 @@ function paintFacts() {
   let note = '';
   if (compact) {
     facts.push(['Block height', num(displayHeight())]);
-    if (s?.last_applied_height > 0 && s.last_apply_duration_ms != null) facts.push(['Last block took', `${num(s.last_apply_duration_ms)} ms`]);
+    if (s?.last_applied_height > 0 && s.last_apply_duration_ms != null) facts.push(['Last block applied in', `${num(s.last_apply_duration_ms)} ms`]);
   } else if (phase) {
     const pace = state.reachable === false ? null : meter.rate();
     const singular = phase.unit === 'blocks indexed' ? 'blocks' : phase.unit;
-    if (phase.id === 'tip') facts.push(['Block height', num(displayHeight())]);
+    if (phase.id === 'tip' || phase.idle) facts.push(['Block height', num(displayHeight())]);
     else if (phase.target > 0) {
       const speed = !pace ? 'Measuring…' : pace.perSecond > 0 ? `${pace.perSecond >= 20 ? num(Math.round(pace.perSecond)) : pace.perSecond.toFixed(1)} ${singular}/s` : `None in ${dur(pace.seconds)}`;
       facts.push(['Speed', state.reachable === false ? 'Unknown' : speed]);
       if (!trouble) facts.push(['Time left', timeLeft(phase.remaining, pace?.perSecond) || (pace ? 'Unknown' : 'Measuring…')]);
       facts.push(['Remaining', `${num(phase.remaining)} ${singular}`]);
     }
-    if (phase.value == null && s?.bootstrap?.started_unix_ms > 0) facts.push(['Snapshot sync running for', dur(Math.max(0, Math.floor((Date.now() - s.bootstrap.started_unix_ms) / 1000)))]);
+    if (phase.value == null && s?.bootstrap?.started_unix_ms > 0) facts.push(['Running for', dur(Math.max(0, Math.floor((Date.now() - s.bootstrap.started_unix_ms) / 1000)))]);
     if (phase.id === 'snapshot' && phase.boot) {
       if (phase.boot.snapshot_height > 0) facts.push(['Snapshot height', num(phase.boot.snapshot_height)]);
       if (phase.boot.voters > 0) facts.push(['Peers offering it', num(phase.boot.voters)]);

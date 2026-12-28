@@ -1,7 +1,7 @@
 // Sync progress as the dashboard shows it: the three measured stages, the one
 // phase the node is working on now, and its rate and time left. Pure functions
 // over API responses; overview.js paints them.
-import { hasActiveNodeIssue } from './node-guidance.js';
+import { hasActiveNodeIssue, isConnecting } from './node-guidance.js';
 import { indexView } from './capabilities.js';
 
 const percentOf = (value, target) => Number.isFinite(value) && value >= 0 && target > 0
@@ -28,7 +28,7 @@ export function syncLayers({ status, sync, indexer, indexerHealth, identity, rea
     { id: 'headers', label: 'Headers', position: 'outer', height: headers, percent: headersDone ? 100 : percentOf(headers, headerTarget),
       state: headersDone ? 'done' : sync?.headers_chain_synced === false ? (headerTarget ? 'progress' : 'discovering') : 'unknown' },
     { id: 'blocks', label: 'Blocks', position: 'middle', height, percent: blockPercent,
-      state: blocked ? 'error' : (status?.sync_state === 'stalled' && height !== 0) || status?.sync_state === 'disconnected' ? 'paused' : status?.sync_state === 'at_tip' && !status?.bootstrap && blockPercent === 100 ? 'done' : blockPercent == null ? 'unknown' : height === 0 ? 'waiting' : 'progress' },
+      state: blocked ? 'error' : (status?.sync_state === 'stalled' && height !== 0) || (status?.sync_state === 'disconnected' && !isConnecting(status)) ? 'paused' : status?.sync_state === 'at_tip' && !status?.bootstrap && blockPercent === 100 ? 'done' : height === 0 ? 'waiting' : blockPercent == null ? 'unknown' : 'progress' },
     { id: 'index', label: 'Search index', position: 'inner', height: indexer?.indexedHeight, percent: index.percent, state: index.state },
   ];
   const names = { done: 'Ready', discovering: 'Discovering', unknown: 'Unavailable', error: 'Needs attention', repair: 'Repair needed', disabled: 'Disabled', paused: 'Paused', stale: 'Last known', waiting: 'Not started' };
@@ -94,20 +94,23 @@ export const syncMeter = new ProgressMeter();
 const LABELLED_STALL_MS = 60000;
 const UNLABELLED_STALL_MS = 180000;
 const FAR_BEHIND = 720; // blocks, about a day
+const SNAPSHOT_SEARCH_MS = 300000;
 
 // Whether the running step has stopped, judged by what this page has seen. After
 // the first block the node's 'stalled' label can mean only that no block was
 // applied recently, which is normal while headers arrive, so where this page
 // has a number to watch the label just shortens the wait. A snapshot step with
 // no number is judged by the label, which allows for phase changes and local
-// work on the snapshot.
+// work on the snapshot. The search for a snapshot is judged by its length once
+// the headers are in: the label clears for a while with every new block.
 //   none       nothing to watch
 //   uncounted  the step reports no number to watch, and the node no stall
 //   moving     the number rose within the last minute
 //   checking   not watched for long enough
 //   stopped    watched, and it did not move
 export function stallState({ phase, status, meter = syncMeter }, now = Date.now()) {
-  if (!phase || phase.id === 'tip' || phase.id === 'index') return 'none';
+  if (!phase || ['connect', 'tip', 'index'].includes(phase.id)) return 'none';
+  if (phase.searchingSince > 0 && now - phase.searchingSince > SNAPSHOT_SEARCH_MS) return 'stopped';
   if (phase.value == null) return status?.sync_state === 'stalled' ? 'stopped' : 'uncounted';
   if (meter.key !== phase.id) return 'checking';
   if (meter.advancing(now)) return 'moving';
@@ -153,13 +156,15 @@ export function syncPhase({ status, sync, indexer, indexerHealth, identity, tip,
     id, title, copy, value, target, unit, percent: percentOf(value, target),
     remaining: target != null && Number.isFinite(value) ? Math.max(0, target - value) : null, network, ...extra,
   });
+  if (isConnecting(status)) return phase('connect', 'Connecting to peers', 'The node has just started and is looking for peers. This usually takes a few seconds.', null, null, null);
   const boot = status.bootstrap;
   if (boot && boot.phase !== 'post_install_catchup' && boot.popow_phase !== 'abandoned') {
     const proof = PROOF_PHASES[boot.popow_phase];
     if (proof && !(boot.chunks_received > 0)) return phase('proof', ...proof, null, null, null);
     const [title, copy] = SNAPSHOT_PHASES[boot.phase] || ['Preparing the chain state', 'The node is syncing from a state snapshot.'];
     const counted = boot.phase === 'downloading_chunks' && boot.chunks_total > 0;
-    return phase('snapshot', title, copy, counted ? boot.chunks_received : null, counted ? boot.chunks_total : null, 'chunks', { boot });
+    return phase('snapshot', title, copy, counted ? boot.chunks_received : null, counted ? boot.chunks_total : null, 'chunks',
+      { boot, searchingSince: boot.phase === 'discovery' && sync?.headers_chain_synced ? boot.started_unix_ms : 0 });
   }
   const headersMissing = network ? network.height - headers : 0;
   // Close to the tip headers and blocks arrive together, so the header phase
@@ -169,6 +174,9 @@ export function syncPhase({ status, sync, indexer, indexerHealth, identity, tip,
       headers, network?.height ?? null, 'headers', { step: 1, steps: 2, approximate: true });
   }
   if (status.sync_state !== 'at_tip' || blocks < headers - 2) {
+    // Nothing left to apply, yet not at the tip: newer headers are missing.
+    if (blocks > 0 && blocks >= headers) return phase('blocks', 'Waiting for new headers', 'Every block this node knows of is applied. It is asking its peers for newer ones.',
+      blocks, headers, 'blocks', { idle: true });
     return phase('blocks', 'Applying blocks', blocks ? 'The node is working through the chain in order.' : 'Headers are in place. The first blocks are on their way.',
       blocks, sync?.headers_chain_synced === false && network ? network.height : headers, 'blocks',
       boot ? {} : { step: 2, steps: 2 });

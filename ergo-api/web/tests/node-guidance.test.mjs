@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { blockRejectionState, hasActiveNodeIssue, nodeGuidance } from '../js/node-guidance.js';
+import { blockRejectionState, hasActiveNodeIssue, nodeGuidance, connectionText } from '../js/node-guidance.js';
 
 const ready = { reachable: true, status: { sync_state: 'at_tip', peer_count: 10 }, indexerHealth: { status: 'caughtUp' }, indexer: { status: 'caughtUp' }, identity: { extra_index_enabled: true } };
 
@@ -92,4 +92,13 @@ test('what the page saw of the running step outranks a stall label but not a rep
   assert.equal(nodeGuidance({ ...stalled, stall: 'stopped', status: { ...stalled.status, sync_state: 'syncing' } }).title, 'Investigate the sync stall');
   assert.equal(nodeGuidance({ ...stalled, stall: 'moving', status: { ...stalled.status, apply_wedged: true } }).tone, 'error');
   assert.equal(nodeGuidance({ ...ready, status: { sync_state: 'syncing', peer_count: 4, bootstrap: { phase: 'halted' } } }).tone, 'error');
+});
+
+test('an error answer is not reported as a lost connection', () => {
+  assert.deepEqual(connectionText(null), { state: 'API connected', note: '' });
+  assert.match(connectionText(null, true).note, /limits requests/);
+  // 502 and 504 come from a proxy that cannot reach the node.
+  for (const status of [0, 502, 504]) assert.match(connectionText({ status }).note, /Connection lost/);
+  assert.match(connectionText({ status: 500 }).note, /HTTP 500/);
+  assert.match(connectionText({ status: 429 }).note, /limits requests/);
 });
