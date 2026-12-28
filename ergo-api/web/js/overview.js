@@ -8,8 +8,7 @@ import { fetchOwnPk, ownPkHex } from './miners.js';
 import { createChannelSub } from './ws-client.js';
 import { blockRejectionState, hasActiveNodeIssue, nodeGuidance } from './node-guidance.js';
 import { recentChain, nodeEvents, createEventFeed } from './chain-activity.js';
-import { syncLayers, syncPhase, percentText, timeLeft, stallState, syncMeter as meter } from './sync-rings.js';
-import { indexView } from './capabilities.js';
+import { syncLayers, syncPhase, tipCopy, percentText, timeLeft, stallState, syncMeter as meter } from './sync-rings.js';
 import { miningWork } from './mining-work.js';
 import { miningReward } from './mining-reward.js';
 import { createRentSource, rentAccess, rentForecastView } from './storage-rent.js';
@@ -435,10 +434,7 @@ function paintSync(phase, guidance, applied, stall) {
       : phase.step ? `Sync step ${phase.step} of ${phase.steps}` : 'Catching up';
   }
   if (s?.sync_state === 'stalled' && stall === 'checking') label = 'Checking progress';
-  if (tone === 'at_tip') {
-    const index = indexView({ indexer: state._slow?.indexer, health: state._slow?.indexerHealth, identity: state.identity, applied });
-    copy = index.state === 'done' || index.state === 'progress' ? 'Blocks and search index are current.' : `Blocks are current. Search index: ${index.label.toLowerCase()}. ${index.note}`;
-  }
+  if (tone === 'at_tip') copy = tipCopy({ ...state._slow, identity: state.identity, applied });
   if (s?.bootstrap?.popow_phase === 'abandoned') copy = `The snapshot shortcut was abandoned: ${s.bootstrap.popow_abandon_reason || 'the chain proof could not be applied'}. Ordinary header sync continues.`;
   if (state.reachable === false) {
     const last = s ? ' These are the last values it sent.' : '';

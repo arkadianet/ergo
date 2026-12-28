@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { syncLayers, networkHeight, syncPhase, ProgressMeter, timeLeft, percentText, stallState } from '../js/sync-rings.js';
+import { syncLayers, networkHeight, syncPhase, ProgressMeter, timeLeft, percentText, stallState, tipCopy } from '../js/sync-rings.js';
 import { nodeGuidance } from '../js/node-guidance.js';
 
 const ready = { reachable: true, status: { sync_state: 'at_tip', best_full_block_height: 100, best_header_height: 100 }, sync: { headers_chain_synced: true }, indexerHealth: { status: 'caughtUp' }, indexer: { status: 'caughtUp', indexedHeight: 100, fullHeight: 100 } };
@@ -234,4 +234,14 @@ test('a node that installs a snapshot sends no status and is not called stopped'
   // An old status early in the download is not an install.
   const early = syncPhase({ status: { ...status, bootstrap: { ...status.bootstrap, chunks_received: 5_000 } }, sync });
   assert.equal(early.title, 'Downloading the state snapshot');
+});
+
+test('at the tip, the index is called current only once it is', () => {
+  const state = (indexed, status = 'caughtUp') => ({ applied: 100, indexer: { status, indexedHeight: indexed, fullHeight: 100 }, indexerHealth: { status, indexedHeight: indexed } });
+  assert.equal(tipCopy(state(100)), 'Blocks and search index are current.');
+  // The tip step allows the index three blocks. That is not "current".
+  for (const indexed of [97, 99]) {
+    assert.match(tipCopy(state(indexed, 'syncing')), /^Blocks are current\. The search index is finishing/);
+  }
+  assert.match(tipCopy({ applied: 100, identity: { extra_index_enabled: false } }), /Search index: off/);
 });
