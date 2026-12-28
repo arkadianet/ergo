@@ -26,10 +26,12 @@ export function commandNodeUrl({ protocol, hostname, origin, port }) {
   return { url: `http://127.0.0.1${port ? `:${port}` : ''}`, guessed: true };
 }
 
-// Commands with this node's own address filled in.
-export function walletCommands(nodeUrl) {
+// Commands with this node's own address filled in. The daemon assumes mainnet
+// unless it is told otherwise.
+export function walletCommands(nodeUrl, network = 'mainnet') {
+  const other = /^[a-z]+$/.test(network) && network !== 'mainnet' ? ` \\\n  --network ${network}` : '';
   return {
-    init: `ergo-walletd init --config ~/ergo-walletd/walletd.toml \\\n  --data-dir ~/ergo-walletd/data \\\n  --node-url ${nodeUrl} \\\n  --tcp 127.0.0.1:3033`,
+    init: `ergo-walletd init --config ~/ergo-walletd/walletd.toml \\\n  --data-dir ~/ergo-walletd/data \\\n  --node-url ${nodeUrl}${other} \\\n  --tcp 127.0.0.1:3033`,
     run: 'ergo-walletd --config ~/ergo-walletd/walletd.toml',
     key: 'cat ~/ergo-walletd/wallet-api-key',
     adopt: 'ergo-walletd adopt --handoff <node data_dir>/wallet-handoff \\\n  --data-dir ~/ergo-walletd/data',
@@ -63,7 +65,7 @@ export function mount(el) {
         <div class="panel__body">
           <ol class="steps">
             <li><b>Create its configuration</b><p>Run this on the node's machine. <code>ergo-walletd</code> is in the same download as the node.</p><div data-command="init"></div><p data-node-url-note hidden></p></li>
-            <li><b>Let it read this node</b><p>The command prints an <code>[[api.security.keys]]</code> entry. Add it to <code>ergo-node.toml</code> and restart the node.</p></li>
+            <li><b>Let it read this node</b><p>The command prints what to add to <code>ergo-node.toml</code>: an <code>[[api.security.keys]]</code> entry and the daemon's address. Add both and restart the node.</p></li>
             <li><b>Start it</b><div data-command="run"></div></li>
             <li><b>Open its page and create or restore your wallet</b><p>Choose <b>Authorize</b> there and paste the contents of <code>wallet-api-key</code>. This is a different key from the one this dashboard uses.</p><div data-command="key"></div></li>
           </ol>
@@ -81,17 +83,29 @@ export function mount(el) {
       </section>
     </div>`;
   const node = commandNodeUrl(location);
-  const commands = walletCommands(node.url);
   const note = el.querySelector('[data-node-url-note]');
   note.hidden = !node.guessed;
   if (node.guessed) note.textContent = `${node.url} is the node as seen from its own machine, assuming its API uses the same port there. Change it if the API listens on another address or port.`;
-  for (const slot of el.querySelectorAll('[data-command]')) {
+  paintCommands();
+}
+
+let network = 'mainnet';
+
+function paintCommands() {
+  const commands = walletCommands(commandNodeUrl(location).url, network);
+  for (const slot of root.querySelectorAll('[data-command]')) {
     const text = commands[slot.dataset.command];
     const block = document.createElement('pre');
     block.className = 'code-block';
     block.append(Object.assign(document.createElement('code'), { textContent: text, tabIndex: 0 }), copyBtn(text));
     slot.replaceChildren(block);
   }
+}
+
+export function onFast({ info }) {
+  if (!info?.network || info.network === network) return;
+  network = info.network;
+  paintCommands();
 }
 
 export async function onShow() {

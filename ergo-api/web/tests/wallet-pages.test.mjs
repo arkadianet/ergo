@@ -53,4 +53,8 @@ test('a loopback daemon address is explained to a remote viewer', () => {
 
 test('the setup command carries this node address and shell line breaks', () => {
   assert.match(walletCommands('http://10.0.0.5:9053').init, / \\\n  --node-url http:\/\/10\.0\.0\.5:9053 \\\n/);
+  assert.match(walletCommands('http://127.0.0.1:9099', 'testnet').init, / \\\n  --network testnet \\\n/);
+  assert.doesNotMatch(walletCommands('http://127.0.0.1:9099', 'mainnet').init, /--network/);
+  // The value goes into a command somebody pastes into a shell.
+  assert.doesNotMatch(walletCommands('http://127.0.0.1:9099', 'x; rm').init, /rm/);
 });
