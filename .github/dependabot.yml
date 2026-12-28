@@ -18,3 +18,11 @@ updates:
     directories: [/, /deploy]
     schedule:
       interval: weekly
+    # One pull request: both Dockerfiles must name the same runtime image.
+    groups:
+      images:
+        patterns: ['*']
+        group-by: dependency-name
+    # Changes together with rust-toolchain.toml.
+    ignore:
+      - dependency-name: rust
