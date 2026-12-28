@@ -2,6 +2,7 @@ pub mod chain;
 pub mod error;
 pub mod mining;
 pub mod native;
+pub mod password;
 pub mod scala;
 
 pub use chain::*;

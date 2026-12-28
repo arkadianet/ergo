@@ -9,6 +9,8 @@ mod scan;
 mod sending;
 mod state_mut;
 
+pub(super) use lifecycle::restored;
+
 pub(super) fn router(admin: Arc<WalletApi>) -> axum::Router {
     use axum::routing::{get, post};
     axum::Router::new()

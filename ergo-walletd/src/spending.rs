@@ -4,16 +4,17 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use ergo_primitives::digest::{ADDigest, Digest32};
+use ergo_primitives::digest::{ADDigest, Digest32, ModifierId};
 use ergo_primitives::reader::VlqReader;
 use ergo_primitives::writer::VlqWriter;
-use ergo_ser::ergo_box::ErgoBox;
+use ergo_ser::ergo_box::{ErgoBox, ErgoBoxCandidate};
 use ergo_ser::header::Header;
 use ergo_ser::transaction::{
-    read_transaction, transaction_id, write_transaction_preserving_extension_encodings,
+    read_transaction, read_transaction_of_any_version, transaction_id,
+    write_transaction_preserving_extension_encodings, Transaction,
 };
 use ergo_validation::{
     ActiveProtocolParameters, EmissionRuleInputs, ErgoValidationSettings,
@@ -28,11 +29,11 @@ use ergo_wallet_service::engine::{
 };
 use ergo_wallet_service::wallet::scan::{OwnedBlockOutput, RescanBlock, RescanReadError, RescanTx};
 use ergo_wallet_service::{ChainClient, ChainClientError, CommittedTip, WalletStore};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::Deserialize;
 
 use crate::chain_http::{
-    canonical_box, decode_hex, decode_id, neutral_tip, rpc_status_error, HttpChainClient,
+    chain_box, decode_hex, decode_id, neutral_tip, rpc_status_error, HttpChainClient,
 };
 use crate::config::Network;
 use crate::host::SpendingPreparation;
@@ -79,6 +80,67 @@ pub struct RemoteSpendingAccess {
     /// The node's pruning state at the last successful refresh. It survives
     /// `finish`, so status reads between spending commands need no new fetch.
     last_pruned: Arc<RwLock<Option<bool>>>,
+    /// Transactions the node accepted that its published pool may not show yet.
+    sent: Arc<Mutex<SentTransactions>>,
+}
+
+/// The node publishes its pool about once a second, later while it applies a
+/// block. A payment prepared in between would not see the one just sent and
+/// would spend the same boxes. An accepted transaction therefore counts as part
+/// of the pool until the pool shows it, or another one that spends one of its
+/// boxes, or for [`Self::HOLD`].
+#[derive(Default)]
+struct SentTransactions(Vec<SentTransaction>);
+
+struct SentTransaction {
+    at: Instant,
+    id: Digest32,
+    spends: Vec<Digest32>,
+    creates: Vec<(Digest32, ErgoBox)>,
+}
+
+impl SentTransactions {
+    const HOLD: Duration = Duration::from_secs(10);
+
+    fn remember(&mut self, tx: Transaction) {
+        let Ok(id) = transaction_id(&tx) else { return };
+        let spends: Vec<_> = tx.inputs.iter().map(|input| input.box_id).collect();
+        let Ok(creates) = created_boxes(id, tx.output_candidates) else {
+            return;
+        };
+        // It took the place of any earlier one that spends the same box.
+        self.0
+            .retain(|sent| !sent.spends.iter().any(|id| spends.contains(id)));
+        self.0.push(SentTransaction {
+            at: Instant::now(),
+            id: Digest32::from_bytes(*id.as_bytes()),
+            spends,
+            creates,
+        });
+    }
+
+    /// Add what the pool, given by its spent and its created boxes, does not
+    /// show.
+    fn add_to(
+        &mut self,
+        inputs: &mut HashMap<Digest32, Digest32>,
+        outputs: &mut Arc<HashMap<Digest32, ErgoBox>>,
+    ) {
+        if self.0.is_empty() {
+            return;
+        }
+        let shown: HashSet<Digest32> = inputs.values().copied().collect();
+        self.0.retain(|sent| {
+            sent.at.elapsed() < Self::HOLD
+                && !shown.contains(&sent.id)
+                && !sent.spends.iter().any(|id| inputs.contains_key(id))
+        });
+        let outputs = Arc::make_mut(outputs);
+        for sent in &self.0 {
+            inputs.extend(sent.spends.iter().map(|id| (*id, sent.id)));
+            outputs.extend(sent.creates.iter().cloned());
+        }
+    }
 }
 
 impl RemoteSpendingAccess {
@@ -89,6 +151,7 @@ impl RemoteSpendingAccess {
             network,
             context: Arc::new(RwLock::new(None)),
             last_pruned: Arc::new(RwLock::new(None)),
+            sent: Arc::default(),
         }
     }
 
@@ -224,10 +287,12 @@ impl SpendingPreparation for RemoteSpendingAccess {
     fn refresh(&self) -> Result<WalletEngineConfig, WalletAdminError> {
         *self.context.write() = None;
         let wire = self.fetch_context().map_err(preparation_error)?;
-        let context = Arc::new(
-            decode_context(wire, self.network)
-                .map_err(|error| WalletAdminError::Internal(error.to_string()))?,
-        );
+        let mut context = decode_context(wire, self.network)
+            .map_err(|error| WalletAdminError::Internal(error.to_string()))?;
+        self.sent
+            .lock()
+            .add_to(&mut context.inputs, &mut context.outputs);
+        let context = Arc::new(context);
         if !context.mempool_complete {
             tracing::info!(
                 listed_outputs = context.outputs.len(),
@@ -268,6 +333,7 @@ fn preparation_error(error: ChainClientError) -> WalletAdminError {
             WalletAdminError::NodeUnavailable("node spending capability unavailable".into())
         }
         ChainClientError::Unavailable(_)
+        | ChainClientError::NotReady(_)
         | ChainClientError::SpendingContextOverBudget(_)
         | ChainClientError::Overloaded(_)
         | ChainClientError::Transport(_)
@@ -348,10 +414,15 @@ impl WalletChainAccess for RemoteSpendingAccess {
                 let outputs = tx
                     .outputs
                     .into_iter()
-                    .map(|output| {
-                        let parsed = canonical_box(&output.bytes, "rescan output")
-                            .map_err(|source| RescanReadError::Chain { height, source })?;
-                        Ok(OwnedBlockOutput {
+                    .filter_map(|output| {
+                        let parsed = match chain_box(&output.bytes, &output.box_id, "rescan output")
+                        {
+                            Ok(parsed) => parsed?,
+                            Err(source) => {
+                                return Some(Err(RescanReadError::Chain { height, source }))
+                            }
+                        };
+                        Some(Ok(OwnedBlockOutput {
                             box_id: output.box_id,
                             output_index: output.index,
                             ergo_tree_bytes: parsed.candidate.ergo_tree_bytes().to_vec(),
@@ -366,7 +437,7 @@ impl WalletChainAccess for RemoteSpendingAccess {
                                 parsed.candidate.ergo_tree_bytes(),
                             ),
                             box_bytes: output.bytes,
-                        })
+                        }))
                     })
                     .collect::<Result<Vec<_>, RescanReadError>>()?;
                 Ok(RescanTx {
@@ -448,10 +519,10 @@ impl SigningView for RemoteSigningView {
             .chain
             .lookup_utxo(*id, self.context.tip.clone())
             .map_err(chain_error)?;
-        response
-            .utxo
-            .map(|utxo| canonical_box(&utxo.bytes, "signing input").map_err(chain_error))
-            .transpose()
+        match response.utxo {
+            Some(utxo) => chain_box(&utxo.bytes, id, "signing input").map_err(chain_error),
+            None => Ok(None),
+        }
     }
     fn pool_complete(&self) -> bool {
         self.context.mempool_complete
@@ -507,7 +578,8 @@ impl TxSubmitter for RemoteSpendingAccess {
             .context()
             .map_err(|_| submit_error("signing_context_unavailable"))?;
         let chain = self.chain.clone();
-        let expected = transaction_id_from_bytes(&bytes).map_err(submit_chain_error)?;
+        let (expected, transaction) = outgoing_transaction(&bytes, context.active.block_version)
+            .map_err(|_| submit_error("unreadable_transaction"))?;
         let response = tokio::task::spawn_blocking(move || {
             chain.admit_transaction(wire::SubmitRequest {
                 transaction: hex::encode(bytes),
@@ -523,6 +595,7 @@ impl TxSubmitter for RemoteSpendingAccess {
                 if tx_id != expected {
                     return Err(submit_error("invalid_node_transaction_id"));
                 }
+                self.sent.lock().remember(transaction);
                 Ok(tx_id)
             }
             wire::AdmissionResponse::Rejected { reason, detail } => {
@@ -544,7 +617,13 @@ impl TxSubmitter for RemoteSpendingAccess {
         if !self.private_mining_configured() {
             return Err(submit_error("private_mining_unavailable"));
         }
-        let expected = transaction_id_from_bytes(&bytes).map_err(submit_chain_error)?;
+        let block_version = self
+            .context()
+            .map_err(|_| submit_error("signing_context_unavailable"))?
+            .active
+            .block_version;
+        let (expected, _) = outgoing_transaction(&bytes, block_version)
+            .map_err(|_| submit_error("unreadable_transaction"))?;
         let entry: mining::PrivateTransactionEntry = self.private_rpc(reqwest::Method::POST,
             "api/v1/mining/private-transactions".into(), Some(serde_json::json!({"signed_transaction_hex": hex::encode(bytes), "options": options}))).await?;
         if entry.tx_id != expected {
@@ -746,22 +825,62 @@ fn submit_chain_error(error: ChainClientError) -> TxSubmitError {
 fn protocol_error(message: &str) -> ChainClientError {
     ChainClientError::Protocol(message.into())
 }
-fn transaction_id_from_bytes(bytes: &[u8]) -> Result<String, ChainClientError> {
-    let mut reader = VlqReader::new(bytes);
-    let tx = read_transaction(&mut reader)
-        .map_err(|_| protocol_error("invalid canonical transaction"))?;
-    if !reader.is_empty() {
-        return Err(protocol_error("transaction has trailing bytes"));
-    }
+/// The transaction in `bytes` and the id the node gives it. Refuses bytes this
+/// daemon would write differently.
+fn outgoing_transaction(
+    bytes: &[u8],
+    block_version: u8,
+) -> Result<(String, Transaction), ChainClientError> {
+    let tx = read_versioned_transaction(bytes, block_version)?;
     let mut writer = VlqWriter::new();
     write_transaction_preserving_extension_encodings(&mut writer, &tx)
         .map_err(|_| protocol_error("transaction cannot be canonicalized"))?;
     if writer.result() != bytes {
         return Err(protocol_error("transaction is noncanonical"));
     }
-    transaction_id(&tx)
-        .map(|id| hex::encode(id.as_bytes()))
-        .map_err(|_| protocol_error("transaction id failed"))
+    let id = transaction_id(&tx).map_err(|_| protocol_error("transaction id failed"))?;
+    Ok((hex::encode(id.as_bytes()), tx))
+}
+
+/// The outputs of a transaction with this id, by box id.
+fn created_boxes(
+    tx_id: ModifierId,
+    candidates: Vec<ErgoBoxCandidate>,
+) -> Result<Vec<(Digest32, ErgoBox)>, ChainClientError> {
+    candidates
+        .into_iter()
+        .enumerate()
+        .map(|(index, candidate)| {
+            let ergo_box = ErgoBox {
+                candidate,
+                transaction_id: tx_id,
+                index: u16::try_from(index)
+                    .map_err(|_| protocol_error("pool output index overflow"))?,
+            };
+            let id = ergo_box
+                .box_id()
+                .map_err(|_| protocol_error("pool box id failed"))?;
+            Ok((Digest32::from_bytes(*id.as_bytes()), ergo_box))
+        })
+        .collect()
+}
+
+/// Read a transaction under the script version the node admits it under.
+fn read_versioned_transaction(
+    bytes: &[u8],
+    block_version: u8,
+) -> Result<Transaction, ChainClientError> {
+    let version = ergo_validation::derive_activated_script_version(block_version);
+    let mut reader = VlqReader::new(bytes).with_activated_script_version(version);
+    let (tx, size) = match read_transaction(&mut reader) {
+        Ok(tx) => (tx, reader.position()),
+        Err(_) => read_transaction_of_any_version(bytes)
+            .map_err(|_| protocol_error("transaction does not decode"))?,
+    };
+    if size != bytes.len() {
+        return Err(protocol_error("transaction has trailing bytes"));
+    }
+    Ok(tx)
 }
 
 fn decode_update(hex: &str) -> Result<ErgoValidationSettingsUpdate, ChainClientError> {
@@ -924,12 +1043,7 @@ fn decode_context(
     let mut tx_ids = HashSet::new();
     for encoded in wire.mempool_transactions {
         let bytes = decode_hex(&encoded, "pool transaction")?;
-        let mut reader = VlqReader::new(&bytes);
-        let tx = read_transaction(&mut reader)
-            .map_err(|_| protocol_error("invalid pool transaction"))?;
-        if !reader.is_empty() {
-            return Err(protocol_error("pool transaction has trailing bytes"));
-        }
+        let tx = read_versioned_transaction(&bytes, active.block_version)?;
         // The node admits a transaction whose encoding differs from its own
         // writer's: ids and signatures commit to the signed bytes, not the
         // wire form. Inputs, outputs and ids come from the parsed transaction,
@@ -948,20 +1062,8 @@ fn decode_context(
                 return Err(protocol_error("conflicting pool inputs"));
             }
         }
-        for (index, candidate) in tx.output_candidates.into_iter().enumerate() {
-            let ergo_box = ErgoBox {
-                candidate,
-                transaction_id: tx_id,
-                index: u16::try_from(index)
-                    .map_err(|_| protocol_error("pool output index overflow"))?,
-            };
-            let id = ergo_box
-                .box_id()
-                .map_err(|_| protocol_error("pool box id failed"))?;
-            if outputs
-                .insert(Digest32::from_bytes(*id.as_bytes()), ergo_box)
-                .is_some()
-            {
+        for (id, ergo_box) in created_boxes(tx_id, tx.output_candidates)? {
+            if outputs.insert(id, ergo_box).is_some() {
                 return Err(protocol_error("duplicate pool output"));
             }
         }
@@ -1216,6 +1318,49 @@ mod tests {
         let mut duplicate = context_fixture();
         duplicate.mempool_transactions = vec![hex::encode(&canonical), hex::encode(&received)];
         assert!(decode_context(duplicate, Network::Mainnet).is_err());
+    }
+
+    #[test]
+    fn a_sent_transaction_counts_until_the_pool_shows_it() {
+        let id = |byte: u8| Digest32::from_bytes([byte; 32]);
+        let spending = |byte: u8| {
+            let mut tx = pool_transaction();
+            tx.inputs[0].box_id = id(byte);
+            tx
+        };
+        let tx_id =
+            |tx: &Transaction| Digest32::from_bytes(*transaction_id(tx).unwrap().as_bytes());
+        let (first, second) = (spending(0x10), spending(0x20));
+        let mut sent = SentTransactions::default();
+        // Another transaction took the place of this one in the pool.
+        sent.remember(spending(0x30));
+        sent.remember(first.clone());
+        sent.remember(second.clone());
+        let mut inputs = HashMap::from([(id(0x30), id(3))]);
+        let mut outputs = Arc::default();
+        sent.add_to(&mut inputs, &mut outputs);
+        assert_eq!(inputs.len(), 3);
+        assert_eq!(inputs[&id(0x10)], tx_id(&first));
+        assert_eq!(outputs.len(), 2);
+        // The pool shows the first one now, and from then on speaks for it.
+        let mut shown = HashMap::from([(id(0x10), tx_id(&first))]);
+        sent.add_to(&mut shown, &mut Arc::default());
+        assert_eq!(shown[&id(0x20)], tx_id(&second));
+        let mut inputs = HashMap::new();
+        let mut outputs = Arc::default();
+        sent.add_to(&mut inputs, &mut outputs);
+        assert_eq!(inputs, HashMap::from([(id(0x20), tx_id(&second))]));
+        assert_eq!(outputs.len(), 1);
+        // The same transaction, or one that replaces it, is held once.
+        sent.remember(second.clone());
+        assert_eq!(sent.0.len(), 1);
+        // The second never appears.
+        sent.0[0].at = Instant::now()
+            .checked_sub(SentTransactions::HOLD)
+            .expect("the machine has been up for longer");
+        let mut later = HashMap::new();
+        sent.add_to(&mut later, &mut Arc::default());
+        assert!(later.is_empty());
     }
 
     fn tracked(

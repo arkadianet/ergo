@@ -594,6 +594,16 @@ impl WalletHost {
             .set_new_wallet_data_key(*key.expose());
     }
 
+    /// Name the key the wallet database was opened with.
+    pub(crate) fn set_database_key(&self, key: &crate::encrypted_db::DataKey) {
+        self.inner.engine.lock().set_database_key(*key.expose());
+    }
+
+    /// Unlock with this key file, chosen when the database was opened.
+    pub(crate) fn use_key_file(&self, path: std::path::PathBuf) -> Result<(), WalletError> {
+        self.inner.engine.lock().use_key_file(path)
+    }
+
     /// Record a wallet operation for the idle lock. Reads do not count, so a
     /// polling client cannot keep the wallet unlocked.
     pub fn note_activity(&self) {

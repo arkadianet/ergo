@@ -146,6 +146,9 @@ fn migrate_schema_with_index(
                 // per store, not per block.
                 rebuild_applied_header_ids(&txn)?;
             }
+            // Derived state as well: a build without this table may have
+            // written the store since it was last opened here.
+            maturity::rebuild_immature_boxes(&txn)?;
         }
     }
     txn.commit()?;

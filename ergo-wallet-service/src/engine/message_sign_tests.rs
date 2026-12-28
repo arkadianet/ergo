@@ -126,7 +126,7 @@ fn script_accepts(src: &str, vars: &[(u8, &[u8])]) -> bool {
         ctx.extension.insert(
             *id,
             (
-                SigmaType::SColl(Box::new(SigmaType::SByte)),
+                SigmaType::coll(SigmaType::SByte),
                 SigmaValue::Coll(CollValue::Bytes(bytes.to_vec())),
             ),
         );

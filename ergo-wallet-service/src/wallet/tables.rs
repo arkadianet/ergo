@@ -219,6 +219,27 @@ pub const WALLET_UTXO_DISCOVERY: TableDefinition<(), Vec<u8>> =
 pub const WALLET_DISCOVERED_BOXES: TableDefinition<[u8; 32], u32> =
     TableDefinition::new("wallet_discovered_boxes");
 
+/// Immature boxes by the height they mature at, so a new block looks only at
+/// the boxes it matures and not at every box the wallet ever held.
+///
+/// Every write that makes a box immature adds its row; a row whose box has
+/// since been spent or removed stays until its height is reached and is then
+/// dropped. A standalone store rebuilds the table when it is opened, which
+/// covers what a build without the table wrote.
+///
+/// Key: `(matures_at: u32 BE, box_id: [u8; 32])` packed as 36 bytes (see
+/// [`immature_box_key`]).
+pub(crate) const WALLET_IMMATURE_BOXES: TableDefinition<[u8; 36], ()> =
+    TableDefinition::new("wallet_immature_boxes");
+
+/// Pack `(matures_at, box_id)` for the `WALLET_IMMATURE_BOXES` key.
+pub(crate) fn immature_box_key(matures_at: u32, box_id: &[u8; 32]) -> [u8; 36] {
+    let mut k = [0u8; 36];
+    k[..4].copy_from_slice(&matures_at.to_be_bytes());
+    k[4..].copy_from_slice(box_id);
+    k
+}
+
 /// Pack a `(derivation_path_index, pubkey)` pair into a 41-byte
 /// `WALLET_TRACKED_PUBKEYS` key. Big-endian u64 prefix sorts
 /// the table in derivation-order.

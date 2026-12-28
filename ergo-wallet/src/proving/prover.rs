@@ -388,6 +388,9 @@ impl Prover {
             .collect();
 
         let mut signed_inputs = Vec::with_capacity(unsigned_tx.inputs.len());
+        let _policy = ergo_sigma::policy::ScriptPolicyScope::local(
+            ergo_sigma::policy::LocalScriptPolicy::STANDARD,
+        );
 
         for (idx, (unsigned_input, input_box)) in unsigned_tx
             .inputs

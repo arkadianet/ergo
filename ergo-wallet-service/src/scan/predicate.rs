@@ -25,9 +25,9 @@
 //! `register` is optional and defaults to **R1** (the box's propositionBytes),
 //! matching Scala's `register.getOrElse(ErgoBox.R1)`. The `value` field is a
 //! serialized `EvaluatedValue` (a typed constant). This module evaluates
-//! `register` R1 and the additional registers R4-R9 — the registers real
-//! scans address; R0/R2/R3 (monetary value / tokens / creation info) parse
-//! and round-trip but never match yet.
+//! `register` R0 (the value of the box), R1 and the additional registers R4-R9.
+//! R2 and R3 (tokens and creation info) parse and round-trip but never match:
+//! no supported constant has their type.
 
 use ergo_primitives::reader::VlqReader;
 use ergo_ser::ergo_box::ErgoBox;
@@ -220,7 +220,7 @@ impl ScanningPredicate {
 /// Mirror of Scala `EqualsScanningPredicate.filter`.
 ///
 /// Scala does NOT compare arbitrary evaluated values — it matches on the
-/// predicate value's type and only handles five constant types, returning false
+/// predicate value's type and only handles six constant types, returning false
 /// for everything else (tuples, `BigInt`, generic collections, options, …):
 ///
 /// ```text
@@ -231,7 +231,8 @@ impl ScanningPredicate {
 ///   case GroupElementConstant(ge0) => box.get(regId) match { case GroupElementConstant(ge) => ge == ge0; ... }
 ///   case BooleanConstant(b0)       => box.get(regId) match { case BooleanConstant(b)       => b  == b0;  ... }
 ///   case IntConstant(i0)           => box.get(regId) match { case IntConstant(i)           => i  == i0;  ... }
-///   case LongConstant(l0)          => box.get(regId) match { case IntConstant(l)           => l0 == l;   ... }
+///   case Constant(s0, SShort)      => box.get(regId) match { case Constant(s, SShort)      => s  == s0;  ... }
+///   case LongConstant(l0)          => box.get(regId) match { case LongConstant(l)          => l  == l0;  ... }
 ///   case _ => false
 /// }
 /// ```
@@ -260,13 +261,11 @@ fn equals_filter(register: ScanRegister, value: &[u8], b: &ErgoBox) -> bool {
         (SigmaType::SInt, SigmaValue::Int(pred_i)) => {
             matches!(&reg_val, SigmaValue::Int(ri) if ri == pred_i)
         }
-        // Scala quirk (faithfully reproduced): a `Long` predicate is compared
-        // against an `Int` register — the inner case is `case IntConstant(l)`,
-        // not `LongConstant`. So a Long predicate matches an Int register with
-        // the same numeric value, and never matches a Long register. Kept for
-        // observable parity with the reference node.
+        (SigmaType::SShort, SigmaValue::Short(pred_s)) => {
+            matches!(&reg_val, SigmaValue::Short(rs) if rs == pred_s)
+        }
         (SigmaType::SLong, SigmaValue::Long(pred_l)) => {
-            matches!(&reg_val, SigmaValue::Int(ri) if i64::from(*ri) == *pred_l)
+            matches!(&reg_val, SigmaValue::Long(rl) if rl == pred_l)
         }
         _ => false,
     }
@@ -318,13 +317,17 @@ where
     Ok(Option::<ScanRegister>::deserialize(d)?.unwrap_or_default())
 }
 
-/// The box register's evaluated value as `(type, value)`. R1 is the
-/// propositionBytes (a `Coll[Byte]`); R4-R9 are the stored additional
-/// registers. R0/R2/R3 are not evaluated in this slice (returns `None`).
+/// The box register's evaluated value as `(type, value)`. R0 is the value of
+/// the box (a `Long`), R1 the propositionBytes (a `Coll[Byte]`); R4-R9 are the
+/// stored additional registers. `None` for R2 and R3.
 fn register_value(register: ScanRegister, b: &ErgoBox) -> Option<(SigmaType, SigmaValue)> {
     match register {
+        ScanRegister::R0 => Some((
+            SigmaType::SLong,
+            SigmaValue::Long(i64::try_from(b.candidate.value).ok()?),
+        )),
         ScanRegister::R1 => Some((
-            SigmaType::SColl(Box::new(SigmaType::SByte)),
+            SigmaType::coll(SigmaType::SByte),
             SigmaValue::Coll(CollValue::Bytes(b.candidate.ergo_tree_bytes().to_vec())),
         )),
         other => {
@@ -442,7 +445,7 @@ mod tests {
     fn coll_byte_register(bytes: &[u8]) -> AdditionalRegisters {
         AdditionalRegisters {
             registers: vec![RegisterValue {
-                tpe: SigmaType::SColl(Box::new(SigmaType::SByte)),
+                tpe: SigmaType::coll(SigmaType::SByte),
                 value: SigmaValue::Coll(CollValue::Bytes(bytes.to_vec())),
             }],
         }
@@ -461,8 +464,8 @@ mod tests {
     /// support (so it must never match, even against an identical register).
     fn int_pair(a: i32, c: i32) -> (SigmaType, SigmaValue) {
         (
-            SigmaType::STuple(vec![SigmaType::SInt, SigmaType::SInt]),
-            SigmaValue::Tuple(vec![SigmaValue::Int(a), SigmaValue::Int(c)]),
+            SigmaType::tuple(vec![SigmaType::SInt, SigmaType::SInt]),
+            SigmaValue::Tuple(vec![SigmaValue::Int(a), SigmaValue::Int(c)].into()),
         )
     }
 
@@ -696,15 +699,15 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_mandatory_register_does_not_match_yet() {
-        // R0/R2/R3 parse but are not evaluated in this slice — they must
-        // return false, never a spurious match.
+    fn tokens_and_creation_info_registers_never_match() {
         let b = box_with(vec![], AdditionalRegisters::empty());
-        assert!(!ScanningPredicate::Equals {
-            register: ScanRegister::R0,
-            value: coll_byte_const(&[0x00]),
+        for register in [ScanRegister::R2, ScanRegister::R3] {
+            assert!(!ScanningPredicate::Equals {
+                register,
+                value: coll_byte_const(&[0x00]),
+            }
+            .matches(&b));
         }
-        .matches(&b));
     }
 
     #[test]
@@ -739,40 +742,65 @@ mod tests {
         .matches(&bb));
     }
 
+    /// The cases of `ScanningPredicateSpecification` in ergo 6.0.9: a value
+    /// matches a register of its own type only.
     #[test]
-    fn equals_long_matches_int_register_scala_quirk() {
-        // Scala quirk: `case LongConstant(long) => box.get match { case
-        // IntConstant(l) => long == l }`. A Long predicate matches an *Int*
-        // register with the same numeric value, and never a Long register.
-        let long_value = const_bytes(&SigmaType::SLong, &SigmaValue::Long(5));
-
-        // Int register with the same value -> MATCH (the quirk).
-        let int_reg = box_with(vec![], r4_register(SigmaType::SInt, SigmaValue::Int(5)));
-        assert!(
-            ScanningPredicate::Equals {
+    fn equals_compares_short_int_and_long_within_their_type() {
+        let short = |n: i16| (SigmaType::SShort, SigmaValue::Short(n));
+        let int = |n: i32| (SigmaType::SInt, SigmaValue::Int(n));
+        let long = |n: i64| (SigmaType::SLong, SigmaValue::Long(n));
+        let above_int = i64::from(i32::MAX) + 1;
+        for (value, matching, others) in [
+            (short(42), short(42), [short(43), int(42), long(42)]),
+            (
+                short(i16::MIN),
+                short(i16::MIN),
+                [short(0), short(i16::MAX), int(i16::MIN.into())],
+            ),
+            (int(42), int(42), [int(43), short(42), long(42)]),
+            (long(42), long(42), [long(43), int(42), short(42)]),
+            (
+                long(above_int),
+                long(above_int),
+                [long(i64::MIN), long(i64::MAX), int(i32::MIN)],
+            ),
+        ] {
+            let rule = ScanningPredicate::Equals {
                 register: ScanRegister::R4,
-                value: long_value.clone(),
+                value: const_bytes(&value.0, &value.1),
+            };
+            let holds = |(tpe, val): (SigmaType, SigmaValue)| {
+                rule.matches(&box_with(vec![], r4_register(tpe, val)))
+            };
+            assert!(holds(matching), "{value:?}");
+            for other in others {
+                assert!(!holds(other.clone()), "{value:?} and {other:?}");
             }
-            .matches(&int_reg),
-            "Long predicate matches an Int register of equal value (Scala quirk)"
-        );
+            assert!(!rule.matches(&box_with(vec![], AdditionalRegisters::empty())));
+        }
+    }
 
-        // Long register -> NO match (the inner case is IntConstant only).
-        let long_reg = box_with(vec![], r4_register(SigmaType::SLong, SigmaValue::Long(5)));
-        assert!(
-            !ScanningPredicate::Equals {
-                register: ScanRegister::R4,
-                value: long_value,
-            }
-            .matches(&long_reg),
-            "Long predicate never matches a Long register (Scala quirk)"
-        );
+    #[test]
+    fn equals_on_r0_compares_the_value_of_the_box() {
+        let b = box_with(vec![], AdditionalRegisters::empty());
+        let value = i64::try_from(b.candidate.value).unwrap();
+        for (constant, expected) in [
+            ((SigmaType::SLong, SigmaValue::Long(value)), true),
+            ((SigmaType::SLong, SigmaValue::Long(value + 1)), false),
+            ((SigmaType::SInt, SigmaValue::Int(value as i32)), false),
+        ] {
+            let rule = ScanningPredicate::Equals {
+                register: ScanRegister::R0,
+                value: const_bytes(&constant.0, &constant.1),
+            };
+            assert_eq!(rule.matches(&b), expected, "{constant:?}");
+        }
     }
 
     #[test]
     fn equals_rejects_unsupported_value_types() {
-        // Scala's equals handles only ByteArray/GroupElement/Boolean/Int/Long
-        // and returns false for everything else — even when the register holds
+        // Scala's equals handles only ByteArray/GroupElement/Boolean/Short/Int/
+        // Long and returns false for everything else — even when the register holds
         // the identical value. A tuple is the canonical unsupported type.
         let (tpe, val) = int_pair(1, 2);
         let b = box_with(vec![], r4_register(tpe.clone(), val.clone()));

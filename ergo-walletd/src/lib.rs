@@ -121,6 +121,17 @@ impl From<TestDaemon> for Daemon {
     }
 }
 
+pub use ergo_ser::decode_stack::DECODE_THREAD_STACK_BYTES;
+
+/// The daemon's runtime. Its worker and blocking threads read transactions and
+/// evaluate scripts, so they have the same stack as the node's.
+pub fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(DECODE_THREAD_STACK_BYTES)
+        .build()
+}
+
 /// Blocking startup half. **Call this from outside any Tokio runtime** — see
 /// [`Daemon`] for why.
 pub fn prepare(config: LoadedConfig) -> Result<Daemon, DaemonError> {

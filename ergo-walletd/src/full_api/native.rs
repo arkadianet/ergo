@@ -14,6 +14,7 @@ use super::facade::WalletApi;
 use error::NativeErr;
 
 pub use ergo_wallet_protocol::native::dto;
+use ergo_wallet_protocol::password::weak_password_warning;
 pub(super) mod error;
 pub(crate) mod jobs;
 
@@ -328,13 +329,20 @@ pub(crate) async fn mnemonic_verify(
     State(admin): State<Arc<WalletApi>>,
     StrictJson(req): StrictJson<dto::MnemonicVerifyRequest>,
 ) -> Result<NoStoreJson<dto::MnemonicVerifyResult>, NativeErr> {
-    // `check` returns `false` on an uninitialized wallet; the native contract is
-    // `409 wallet_uninitialized` (a bare `matched:false` would be misleading).
-    if !admin.status().await.map_err(error::map_err)?.is_initialized {
+    // `check` returns `false` on an uninitialized and on a locked wallet; the
+    // native contract is `409 wallet_uninitialized` and `409 wallet_locked` (a
+    // bare `matched:false` would be misleading: the phrase may be right).
+    let status = admin.status().await.map_err(error::map_err)?;
+    if !status.is_initialized {
         return Err(error::native_err(
             StatusCode::CONFLICT,
             "wallet_uninitialized",
             None,
+        ));
+    }
+    if !status.is_unlocked {
+        return Err(error::map_err(
+            ergo_wallet_protocol::WalletAdminError::Locked,
         ));
     }
     let matched = admin
@@ -362,11 +370,12 @@ pub(crate) async fn init(
             ))
         }
     };
+    let warning = weak_password_warning(&req.pass);
     let mnemonic = admin
         .init(req.pass, req.mnemonic_pass, strength)
         .await
         .map_err(error::map_err)?;
-    Ok(no_store(dto::InitResponse { mnemonic }))
+    Ok(no_store(dto::InitResponse { mnemonic, warning }))
 }
 
 /// `POST /api/v1/wallet/restore` — restore from a recovery phrase with an
@@ -374,13 +383,14 @@ pub(crate) async fn init(
 pub(crate) async fn restore(
     State(admin): State<Arc<WalletApi>>,
     StrictJson(req): StrictJson<dto::RestoreRequest>,
-) -> Result<StatusCode, NativeErr> {
+) -> Result<axum::response::Response, NativeErr> {
+    let warning = weak_password_warning(&req.pass);
     let use_pre_1627 = matches!(req.derivation, dto::DerivationMode::LegacyPre1627);
     admin
         .restore(req.mnemonic, req.mnemonic_pass, req.pass, use_pre_1627)
         .await
         .map_err(error::map_err)?;
-    Ok(StatusCode::OK)
+    Ok(super::compat::restored(warning))
 }
 
 /// Address index = the last derivation-path component (e.g. `5` in

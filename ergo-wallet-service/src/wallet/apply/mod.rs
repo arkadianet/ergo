@@ -437,6 +437,9 @@ fn apply_outputs(
             redb::Error::Io(std::io::Error::other(format!("WalletBox serialize: {e}")))
         })?;
         boxes_tbl.insert(output.box_id, bytes)?;
+        if let BoxStatus::Immature { matures_at } = wb.status {
+            super::maturity::note_immature(txn, &output.box_id, matures_at)?;
+        }
         idx_tbl.insert(box_by_tx_key(&tx.tx_id, output.output_index), output.box_id)?;
         // Store the full box bytes for the reserved-scan reads (9/10). Skip when
         // empty (a caller without the bytes) — the read degrades to empty
@@ -600,6 +603,9 @@ pub fn rollback_block_from_wallet(
                             )))
                         })?;
                         boxes_tbl.insert(*input_box_id, bytes)?;
+                        if let BoxStatus::Immature { matures_at } = wb.status {
+                            super::maturity::note_immature(txn, input_box_id, matures_at)?;
+                        }
                     }
                 }
             }

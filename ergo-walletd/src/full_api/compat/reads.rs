@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
+use axum::extract::rejection::QueryRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 
-pub use ergo_wallet_protocol::scala::query::{PageQuery, TxIdQuery};
+pub use ergo_wallet_protocol::scala::query::{PageQuery, TransactionsQuery, TxIdQuery};
 
 use super::super::facade::WalletApi;
 use super::lifecycle::map_err;
@@ -59,15 +60,29 @@ pub(crate) async fn boxes_unspent(
     Ok(Json(r))
 }
 
+fn transactions_query(
+    query: Result<Query<TransactionsQuery>, QueryRejection>,
+) -> Result<TransactionsQuery, (StatusCode, Json<serde_json::Value>)> {
+    query.map(|Query(query)| query).map_err(|error| {
+        map_err(ergo_wallet_protocol::WalletAdminError::BadRequest(
+            error.body_text(),
+        ))
+    })
+}
+
 pub(crate) async fn transactions(
     State(admin): State<Arc<WalletApi>>,
-    Query(page): Query<PageQuery>,
+    query: Result<Query<TransactionsQuery>, QueryRejection>,
 ) -> Result<Json<types::WalletTransactionsPage>, (StatusCode, Json<serde_json::Value>)> {
+    let query = transactions_query(query)?;
     let r = admin
-        .transactions(types::Page {
-            offset: page.offset,
-            limit: page.limit,
-        })
+        .transactions(
+            types::Page {
+                offset: query.offset,
+                limit: query.limit,
+            },
+            query.filter(),
+        )
         .await
         .map_err(map_err)?;
     Ok(Json(r))
@@ -90,15 +105,17 @@ pub(crate) async fn transaction_by_id(
 pub(crate) async fn transactions_by_scan_id(
     State(admin): State<Arc<WalletApi>>,
     Path(scan_id): Path<u32>,
-    Query(page): Query<PageQuery>,
+    query: Result<Query<TransactionsQuery>, QueryRejection>,
 ) -> Result<Json<types::WalletTransactionsPage>, (StatusCode, Json<serde_json::Value>)> {
+    let query = transactions_query(query)?;
     let r = admin
         .transactions_by_scan_id(
             scan_id,
             types::Page {
-                offset: page.offset,
-                limit: page.limit,
+                offset: query.offset,
+                limit: query.limit,
             },
+            query.filter(),
         )
         .await
         .map_err(map_err)?;

@@ -75,12 +75,16 @@ fn default_strength() -> u16 {
 #[serde(rename_all = "camelCase")]
 pub struct InitResponse {
     pub mnemonic: String,
+    /// Advice about the chosen password, only when it is weak.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 impl std::fmt::Debug for InitResponse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InitResponse")
             .field("mnemonic", &"<redacted>")
+            .field("warning", &self.warning)
             .finish()
     }
 }

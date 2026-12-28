@@ -302,17 +302,8 @@ pub fn rewind_scans_from_height(
         }
     }
     {
-        let mut txs_tbl = txn.open_table(WALLET_SCAN_TXS)?;
-        let keys: Vec<[u8; 36]> = txs_tbl
-            .iter()?
-            .map(|entry| entry.map(|(key, _)| key.value()))
-            .collect::<Result<_, _>>()?;
-        for key in keys {
-            let height = u32::from_be_bytes(key[..4].try_into().expect("four-byte key"));
-            if height >= start_height {
-                txs_tbl.remove(key)?;
-            }
-        }
+        txn.open_table(WALLET_SCAN_TXS)?
+            .retain_in(wallet_tx_key(start_height, &[0; 32]).., |_, _| false)?;
     }
     Ok(())
 }

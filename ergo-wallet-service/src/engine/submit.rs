@@ -130,6 +130,20 @@ pub fn map_submit_error(e: TxSubmitError) -> WalletAdminError {
     })
 }
 
+/// [`map_submit_error`] for a transaction the caller asked to send. Where the
+/// node gave no usable answer it may hold the transaction all the same, and a
+/// second attempt could pay twice: the error names the id to look up first.
+pub(crate) fn map_send_error(e: TxSubmitError, tx_id: &str) -> WalletAdminError {
+    match e.reason.as_str() {
+        "timeout"
+        | "node_rpc_failed"
+        | "node_rpc_worker_failed"
+        | "invalid_node_response"
+        | "invalid_node_transaction_id" => WalletAdminError::SubmissionUnanswered(tx_id.to_owned()),
+        _ => map_submit_error(e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,6 +172,40 @@ mod tests {
                 detail: None
             }),
             WalletAdminError::StaleChainTip(_)
+        ));
+    }
+
+    #[test]
+    fn an_unanswered_send_names_the_transaction() {
+        let id = "ab".repeat(32);
+        for reason in ["timeout", "node_rpc_failed", "invalid_node_response"] {
+            let error = map_send_error(
+                TxSubmitError {
+                    reason: reason.into(),
+                    detail: Some("private upstream detail".into()),
+                },
+                &id,
+            );
+            for surface in [
+                ergo_wallet_protocol::WalletErrorSurface::Scala,
+                ergo_wallet_protocol::WalletErrorSurface::NativeV1,
+            ] {
+                let mapped = surface.map(&error);
+                assert_eq!((mapped.status, mapped.reason), (503, "node_unavailable"));
+                let detail = mapped.detail.unwrap();
+                assert!(detail.contains(&id) && !detail.contains("private"));
+            }
+        }
+        // An answer keeps its own meaning.
+        assert!(matches!(
+            map_send_error(
+                TxSubmitError {
+                    reason: "tip_unready".into(),
+                    detail: None,
+                },
+                &id,
+            ),
+            WalletAdminError::NodeUnavailable(_)
         ));
     }
 

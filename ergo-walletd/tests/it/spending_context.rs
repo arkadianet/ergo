@@ -850,12 +850,48 @@ fn daemon_and_in_process_engine_build_same_transaction_and_remote_send_verifies_
     assert_eq!(status, axum::http::StatusCode::OK, "{sent}");
     assert_eq!(sent["txId"], signed.tx_id);
     assert_eq!(submitter.signed.lock().unwrap().len(), 1);
+    // The node has accepted it but not published its pool since: a further
+    // payment must not spend the same box, on either route.
+    let payment = serde_json::json!([{"address": address, "value": 10_000_000}]);
+    let refused_while_pending = || {
+        for (path, body) in [
+            (
+                "/api/v1/wallet/transactions/send",
+                serde_json::json!({"type":"intent","intent":intent.clone()}),
+            ),
+            ("/wallet/payment/send", payment.clone()),
+        ] {
+            let (status, body) = runtime.block_on(daemon_request(&app, path, body));
+            assert_eq!(
+                status,
+                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                "{body}"
+            );
+            assert_eq!(body["reason"], "insufficient_funds");
+        }
+    };
+    refused_while_pending();
+    assert_eq!(submitter.signed.lock().unwrap().len(), 1);
+    // The same once the published pool shows the transaction. When it has left
+    // the pool unconfirmed, the box is free again.
+    let publish_and_drop_last = |sequence: u64| {
+        let last = submitter.signed.lock().unwrap().last().unwrap().clone();
+        let last = read_transaction(&mut VlqReader::new(&last)).unwrap();
+        pool.store(Arc::new(publication(&node_store, &last, sequence)));
+        refused_while_pending();
+        let mut emptied = publication(&node_store, &last, sequence + 1);
+        emptied.pool_full_txs = Arc::new(Vec::new());
+        pool.store(Arc::new(emptied));
+    };
+    publish_and_drop_last(2);
     let (status, sent) = runtime.block_on(daemon_request(
         &app,
         "/api/v1/wallet/transactions/send",
         serde_json::json!({"type":"intent","intent":intent.clone()}),
     ));
     assert_eq!(status, axum::http::StatusCode::OK, "{sent}");
+    assert_eq!(submitter.signed.lock().unwrap().len(), 2);
+    publish_and_drop_last(4);
     assert_eq!(submitter.signed.lock().unwrap().len(), 2);
 
     let mut conflicting = transaction();
@@ -965,7 +1001,7 @@ fn daemon_and_in_process_engine_build_same_transaction_and_remote_send_verifies_
         intent.clone(),
     ));
     assert_eq!(status, axum::http::StatusCode::OK, "{available}");
-    let mut snapshot = publication(&node_store, &conflicting, 2);
+    let mut snapshot = publication(&node_store, &conflicting, 6);
     // The pool transaction's output pays another key, so there are no alternate funds.
     snapshot.pool_outputs = Arc::new(std::collections::HashMap::new());
     pool.store(Arc::new(snapshot));

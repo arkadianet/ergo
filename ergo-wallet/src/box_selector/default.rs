@@ -6,8 +6,8 @@
 //! ERG boxes first and token boxes after; taking token
 //! boxes first counts their ERG toward the target, and never sweeps every box
 //! larger than a low-value token box to reach it. When the natural change
-//! would fall below `min_change_value`, prefer additional inputs until change
-//! reaches zero or the minimum. If all inputs still leave dust, return the
+//! would fall below `min_change_value`, or tokens are left over without it,
+//! prefer additional inputs until change reaches zero or the minimum. If all inputs still leave dust, return the
 //! funded selection for the transaction builder to handle. A selection never
 //! holds more than [`MAX_SELECTED_INPUTS`] boxes.
 
@@ -140,13 +140,15 @@ impl Picked {
         self.erg >= target.erg_amount && self.tokens_covered(target)
     }
 
-    /// Funded, and the change is either zero or at least `min_change_value`.
+    /// Funded, and the change is at least `min_change_value`, or there is none.
+    /// Tokens left over need a change box, and a box needs that much ERG.
     fn covered(&self, target: &SelectionTarget) -> bool {
         if !self.funded(target) {
             return false;
         }
         let change = self.erg - target.erg_amount;
-        change == 0 || change >= target.min_change_value
+        change >= target.min_change_value
+            || (change == 0 && compute_change_tokens(&self.tokens, &target.tokens).is_empty())
     }
 
     fn into_result(self, target: &SelectionTarget) -> SelectionResult {
@@ -267,6 +269,25 @@ mod tests {
             tokens: BTreeMap::new(),
             min_change_value: 0,
         }
+    }
+
+    #[test]
+    fn tokens_left_over_get_a_change_box_with_value() {
+        // The first box covers the ERG exactly and holds a token to give back.
+        let target = SelectionTarget {
+            erg_amount: 5_000_000,
+            tokens: BTreeMap::new(),
+            min_change_value: 1_000_000,
+        };
+        let boxes = [candidate(1, 5_000_000, 3), candidate(2, 2_000_000, 0)];
+        let selected = DefaultBoxSelector.select(&boxes, &target).unwrap();
+        assert_eq!(selected.selected_ids, [[1; 32], [2; 32]]);
+        assert_eq!(selected.change_erg, 2_000_000);
+        // Without a token the exact match needs no change.
+        let boxes = [candidate(1, 5_000_000, 0), candidate(2, 2_000_000, 0)];
+        let selected = DefaultBoxSelector.select(&boxes, &target).unwrap();
+        assert_eq!(selected.selected_ids, [[1; 32]]);
+        assert_eq!(selected.change_erg, 0);
     }
 
     #[test]

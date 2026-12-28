@@ -609,3 +609,105 @@ fn unseal_key_file_opens_the_database_at_start_without_unlocking() {
     write_key(&key_file, hex::encode([1u8; 32]).as_bytes());
     assert!(prepare(load(&config)).is_err());
 }
+
+/// Other key files beside the wallet's own, before and after it in every order:
+/// a copy without the database key, the file of another wallet and one that
+/// cannot be read. The daemon uses the wallet's own and leaves the rest alone.
+#[test]
+fn of_several_key_files_the_one_of_the_database_is_used() {
+    ergo_wallet::storage::use_fast_keystore_kdf_for_tests();
+    let node_dir = tempfile::tempdir().unwrap();
+    let (store, _ids) = seeded_node(node_dir.path());
+    let node = serve_node_api(&store);
+    let client = Client::builder().timeout(PATIENCE).build().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let addresses = |daemon: &RunningDaemon| {
+        json_body(local_response(
+            &client,
+            daemon,
+            Method::GET,
+            "/api/v1/wallet/addresses",
+            None,
+        ))
+    };
+    let post = |daemon: &RunningDaemon, path: &str, body: serde_json::Value| {
+        local_response(&client, daemon, Method::POST, path, Some(body)).status()
+    };
+    let new_wallet = |name: &str| {
+        let root = dir.path().join(name);
+        std::fs::create_dir(&root).unwrap();
+        let data = root.join("data");
+        let address = free_address();
+        let config = write_config(&root, &data, "seed", &node.url(), address);
+        let daemon = RunningDaemon::start(prepare(load(&config)).unwrap(), address, &client);
+        let init = json!({"pass": PASSWORD, "strength": 12});
+        assert_eq!(post(&daemon, "/api/v1/wallet/init", init), StatusCode::OK);
+        assert_eq!(
+            post(&daemon, "/api/v1/wallet/unlock", json!({"pass": PASSWORD})),
+            StatusCode::OK
+        );
+        let shown = addresses(&daemon);
+        daemon.stop();
+        let own = ergo_wallet::storage::SecretStorage::find_secret_file(&data.join("wallet"));
+        (config, address, shown, own.unwrap())
+    };
+    let (config, address, shown, own) = new_wallet("own");
+    let (_, _, _, other) = new_wallet("other");
+    let copy = ergo_wallet::storage::SecretStorage::export_for_appkit(
+        &own,
+        &dir.path().join("copy"),
+        PASSWORD,
+    )
+    .unwrap();
+    let folder = own.parent().unwrap().to_path_buf();
+    let mut others = Vec::new();
+    for prefix in ["0", "z"] {
+        for (name, bytes) in [
+            ("copy", std::fs::read(&copy).unwrap()),
+            ("other", std::fs::read(&other).unwrap()),
+            ("broken", b"{".to_vec()),
+        ] {
+            let path = folder.join(format!("{prefix}-{name}.json"));
+            std::fs::write(&path, &bytes).unwrap();
+            others.push((path, bytes));
+        }
+    }
+
+    let unlock_and_compare = |sealed: bool| {
+        let prepared = prepare(load(&config)).unwrap();
+        assert_eq!(prepared.is_sealed(), sealed);
+        let daemon = RunningDaemon::start(prepared, address, &client);
+        assert_ne!(
+            post(&daemon, "/api/v1/wallet/unlock", json!({"pass": "wrong"})),
+            StatusCode::OK
+        );
+        assert_eq!(
+            post(&daemon, "/api/v1/wallet/unlock", json!({"pass": PASSWORD})),
+            StatusCode::OK
+        );
+        assert_eq!(addresses(&daemon), shown);
+        daemon.stop();
+        for (path, bytes) in &others {
+            assert_eq!(&std::fs::read(path).unwrap(), bytes, "{}", path.display());
+        }
+    };
+    unlock_and_compare(true);
+
+    // Opened at start with the exported key, the password still finds the file.
+    let loaded = load(&config);
+    let key = ergo_walletd::seal::export_unseal_key(&loaded.config, PASSWORD).unwrap();
+    let key_file = dir.path().join("unseal-key");
+    write_key(&key_file, hex::encode(key.expose()).as_bytes());
+    let text = std::fs::read_to_string(&config).unwrap();
+    let key_file = quote_path(&key_file);
+    std::fs::write(
+        &config,
+        format!("{text}\n[security]\nunseal_key_file = {key_file}\n"),
+    )
+    .unwrap();
+    unlock_and_compare(false);
+
+    // Without the wallet's own file none fits.
+    std::fs::remove_file(&own).unwrap();
+    assert!(ergo_walletd::seal::export_unseal_key(&loaded.config, PASSWORD).is_err());
+}

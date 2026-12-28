@@ -78,8 +78,10 @@ pub(crate) fn build_unsigned_tx(
     )
 }
 
-/// [`build_unsigned_tx`], with caller-named inputs also resolved from a pool
-/// snapshot (see [`resolve_explicit_input`]). Auto-selection is unchanged.
+/// [`build_unsigned_tx`] for the compat routes: caller-named inputs also
+/// resolve from a pool snapshot (see [`resolve_explicit_input`]), automatic
+/// selection leaves out the boxes `mempool` spends, and payments carry the
+/// registers they ask for.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_unsigned_tx_with_pool(
     requests: &[PaymentRequestDto],
@@ -92,7 +94,12 @@ pub(crate) fn build_unsigned_tx_with_pool(
     chain: &dyn WalletChainAccess,
     network: ergo_ser::address::NetworkPrefix,
     pool: Option<crate::engine::mempool::MempoolBoxSnapshot>,
+    mempool: &dyn crate::engine::MempoolOverlay,
 ) -> Result<BuiltTx, WalletAdminError> {
+    let registers = requests
+        .iter()
+        .map(|request| parse_native_registers(request.registers.as_ref()))
+        .collect::<Result<_, _>>()?;
     build_unsigned_tx_with_options(
         requests,
         override_inputs,
@@ -104,19 +111,24 @@ pub(crate) fn build_unsigned_tx_with_pool(
         chain,
         network,
         &NativeBuildOptions {
+            registers,
             pool,
+            pool_spends: Some(mempool),
             ..NativeBuildOptions::default()
         },
     )
 }
 
 #[derive(Default)]
-struct NativeBuildOptions {
+struct NativeBuildOptions<'a> {
     registers: Vec<ergo_ser::register::AdditionalRegisters>,
     burn_tokens: BTreeMap<[u8; 32], u64>,
     available: Option<Vec<crate::box_selector::BoxSummary>>,
-    /// Pool outputs a caller-named input may resolve from (0-conf chaining).
+    /// Pool outputs an input may resolve from (0-conf chaining).
     pool: Option<crate::engine::mempool::MempoolBoxSnapshot>,
+    /// The pool whose spends automatic selection over the wallet's own rows
+    /// leaves out. `available` was already filtered by its caller.
+    pool_spends: Option<&'a dyn crate::engine::MempoolOverlay>,
 }
 
 /// Why a caller-named unconfirmed box can't be spent, or `None` if it can: it
@@ -191,7 +203,7 @@ fn build_unsigned_tx_with_options(
     store: &dyn crate::wallet::WalletStore,
     chain: &dyn WalletChainAccess,
     network: ergo_ser::address::NetworkPrefix,
-    options: &NativeBuildOptions,
+    options: &NativeBuildOptions<'_>,
 ) -> Result<BuiltTx, WalletAdminError> {
     let state = state.read();
     let as_of = chain
@@ -213,7 +225,7 @@ fn build_unsigned_tx_with_options(
             // and that our own scan would not recognize as change.
             let to_ergo_tree = ergo_ser::address::build_p2pk_tree_bytes(&pubkey)
                 .map_err(|e| WalletAdminError::Internal(format!("recipient p2pk tree: {e:?}")))?;
-            let assets: BTreeMap<[u8; 32], u64> = r
+            let entries = r
                 .assets
                 .iter()
                 .map(|a| {
@@ -221,11 +233,14 @@ fn build_unsigned_tx_with_options(
                         .ok()
                         .and_then(|v| v.try_into().ok())
                         .ok_or_else(|| {
-                            WalletAdminError::Internal(format!("bad token_id: {}", a.token_id))
+                            WalletAdminError::BadRequest(format!("bad token_id: {}", a.token_id))
                         })?;
                     Ok((id, a.amount))
                 })
-                .collect::<Result<_, WalletAdminError>>()?;
+                .collect::<Result<Vec<_>, WalletAdminError>>()?;
+            // A request may name one token twice; the recipient gets the sum.
+            let assets = crate::box_selector::sum_token_entries(entries)
+                .map_err(|e| WalletAdminError::BadRequest(e.to_string()))?;
             Ok(crate::tx_builder::PaymentRequest {
                 to_ergo_tree,
                 value: r.value,
@@ -297,7 +312,7 @@ fn build_unsigned_tx_with_options(
                     .ok()
                     .and_then(|v| v.try_into().ok())
                     .ok_or_else(|| {
-                        WalletAdminError::Internal(format!("bad data input id: {hex_id}"))
+                        WalletAdminError::BadRequest(format!("bad data input id: {hex_id}"))
                     })?;
                 Ok(ergo_ser::input::DataInput {
                     box_id: ergo_primitives::digest::Digest32::from_bytes(id),
@@ -307,7 +322,7 @@ fn build_unsigned_tx_with_options(
 
         // Decode, look up, and sum all provided input boxes.
         let mut input_erg_total: u64 = 0;
-        let mut input_tokens_total: BTreeMap<[u8; 32], u64> = BTreeMap::new();
+        let mut input_token_entries: Vec<([u8; 32], u64)> = Vec::new();
         let mut inputs: Vec<ergo_ser::input::UnsignedInput> =
             Vec::with_capacity(explicit_inputs.len());
         // EIP-27 rules for this net (None off EIP-27); per-input (value, token)
@@ -338,19 +353,9 @@ fn build_unsigned_tx_with_options(
                 .checked_add(ergo_box.candidate.value)
                 .ok_or_else(|| WalletAdminError::Internal("input ERG overflow".into()))?;
 
-            let mut box_tokens: BTreeMap<[u8; 32], u64> = BTreeMap::new();
-            for token in &ergo_box.candidate.tokens {
-                let id = *token.token_id.as_bytes();
-                let entry = input_tokens_total.entry(id).or_insert(0);
-                *entry = entry
-                    .checked_add(token.amount)
-                    .ok_or_else(|| WalletAdminError::Internal("input token overflow".into()))?;
-                *box_tokens.entry(id).or_insert(0) = box_tokens
-                    .get(&id)
-                    .copied()
-                    .unwrap_or(0)
-                    .saturating_add(token.amount);
-            }
+            let box_tokens = crate::box_selector::sum_token_entries(token_entries(&ergo_box))
+                .map_err(map_build_error)?;
+            input_token_entries.extend(token_entries(&ergo_box));
 
             let reemission_tok = reemission_rules.map_or(0, |r| {
                 box_tokens.get(&r.reemission_token_id).copied().unwrap_or(0)
@@ -367,6 +372,10 @@ fn build_unsigned_tx_with_options(
                 extension: ergo_ser::input::ContextExtension::empty(),
             });
         }
+
+        let input_tokens_total =
+            crate::box_selector::sum_token_entries(input_token_entries.iter().copied())
+                .map_err(map_build_error)?;
 
         // Sum required outputs (payments + fee).
         let mut required_erg: u64 = fee;
@@ -600,6 +609,12 @@ fn build_unsigned_tx_with_options(
                 *to_burn,
             )
         });
+        refuse_token_loss(
+            input_token_entries,
+            &unsigned_tx.output_candidates,
+            &options.burn_tokens,
+            reemission_burn,
+        )?;
         Ok(BuiltTx {
             bytes,
             selected,
@@ -612,18 +627,11 @@ fn build_unsigned_tx_with_options(
         let mut summaries = if let Some(available) = &options.available {
             available.clone()
         } else {
-            let read = store
-                .read()
-                .map_err(|e| WalletAdminError::Internal(e.to_string()))?;
-            read.unspent_boxes()
-                .map_err(|e| WalletAdminError::Internal(e.to_string()))?
-                .into_iter()
-                .map(|box_record| crate::box_selector::BoxSummary {
-                    box_id: box_record.box_id,
-                    value: box_record.value,
-                    tokens: box_record.assets.into_iter().collect(),
-                })
-                .collect()
+            wallet_summaries(store)?
+        };
+        let pending = match options.pool_spends {
+            Some(mempool) => drop_pool_spent(&mut summaries, mempool),
+            None => 0,
         };
 
         let mut reserved = chain.reserved_wallet_inputs()?;
@@ -640,7 +648,7 @@ fn build_unsigned_tx_with_options(
                     .ok()
                     .and_then(|v| v.try_into().ok())
                     .ok_or_else(|| {
-                        WalletAdminError::Internal(format!("bad data input id: {hex_id}"))
+                        WalletAdminError::BadRequest(format!("bad data input id: {hex_id}"))
                     })?;
                 Ok(ergo_ser::input::DataInput {
                     box_id: ergo_primitives::digest::Digest32::from_bytes(id),
@@ -673,7 +681,7 @@ fn build_unsigned_tx_with_options(
         // invariant holds even on a direct builder call — no extra guard here.
         let (mut unsigned_tx, plan) = builder
             .build_with_token_burns(&payment_reqs, &options.burn_tokens)
-            .map_err(map_build_error)?;
+            .map_err(|error| name_pending_funds(map_build_error(error), pending))?;
         for (candidate, regs) in unsigned_tx
             .output_candidates
             .iter_mut()
@@ -725,6 +733,12 @@ fn build_unsigned_tx_with_options(
                 .map(|r| (r.reemission_token_id, plan.to_burn))
                 .expect("a re-emission burn implies the rules are present")
         });
+        refuse_token_loss(
+            selected_token_entries(&selected, store, options.pool.as_ref())?,
+            &unsigned_tx.output_candidates,
+            &options.burn_tokens,
+            reemission_burn,
+        )?;
 
         Ok(BuiltTx {
             bytes,
@@ -735,6 +749,114 @@ fn build_unsigned_tx_with_options(
             as_of,
         })
     }
+}
+
+/// The wallet's confirmed unspent boxes as selection candidates.
+pub(crate) fn wallet_summaries(
+    store: &dyn crate::wallet::WalletStore,
+) -> Result<Vec<crate::box_selector::BoxSummary>, WalletAdminError> {
+    let read = store
+        .read()
+        .map_err(|e| WalletAdminError::Internal(e.to_string()))?;
+    read.unspent_boxes()
+        .map_err(|e| WalletAdminError::Internal(e.to_string()))?
+        .into_iter()
+        .map(|record| {
+            crate::box_selector::BoxSummary::new(record.box_id, record.value, record.assets)
+        })
+        .collect::<Result<_, _>>()
+        .map_err(map_build_error)
+}
+
+/// Leave out the candidates a pending transaction already spends, so a new
+/// payment does not compete with an earlier one. Returns the nanoErg they
+/// hold.
+pub(crate) fn drop_pool_spent(
+    summaries: &mut Vec<crate::box_selector::BoxSummary>,
+    mempool: &dyn crate::engine::MempoolOverlay,
+) -> u64 {
+    use ergo_primitives::digest::Digest32;
+    let ids: Vec<_> = summaries
+        .iter()
+        .map(|summary| Digest32::from_bytes(summary.box_id))
+        .collect();
+    let spent = mempool.box_snapshot(&ids).spent_box_ids;
+    let mut pending = 0u64;
+    summaries.retain(|summary| {
+        let free = !spent.contains(&Digest32::from_bytes(summary.box_id));
+        if !free {
+            pending = pending.saturating_add(summary.value);
+        }
+        free
+    });
+    pending
+}
+
+/// Say in a shortfall that `pending` nanoErg wait on unconfirmed transactions.
+pub(crate) fn name_pending_funds(error: WalletAdminError, pending: u64) -> WalletAdminError {
+    match error {
+        WalletAdminError::InsufficientFunds(message) if pending > 0 => {
+            WalletAdminError::InsufficientFunds(format!(
+                "{message}; boxes with {pending} nanoErg are spent by pending transactions, \
+                 whose change can be used once they confirm"
+            ))
+        }
+        other => other,
+    }
+}
+
+/// The token entries of a box, as the box lists them.
+fn token_entries(
+    ergo_box: &ergo_ser::ergo_box::ErgoBox,
+) -> impl Iterator<Item = ([u8; 32], u64)> + '_ {
+    ergo_box
+        .candidate
+        .tokens
+        .iter()
+        .map(|token| (*token.token_id.as_bytes(), token.amount))
+}
+
+/// Token entries of auto-selected inputs, read again from the wallet row or the
+/// pool output. The check on the finished transaction then does not depend on
+/// the per-box totals the change was calculated from.
+fn selected_token_entries(
+    selected: &[SelectedInputInfo],
+    store: &dyn crate::wallet::WalletStore,
+    pool: Option<&crate::engine::mempool::MempoolBoxSnapshot>,
+) -> Result<Vec<([u8; 32], u64)>, WalletAdminError> {
+    let read = store
+        .read()
+        .map_err(|e| WalletAdminError::Internal(e.to_string()))?;
+    let mut entries = Vec::new();
+    for input in selected {
+        let row = read
+            .box_by_id(&input.box_id)
+            .map_err(|e| WalletAdminError::Internal(e.to_string()))?;
+        let id = ergo_primitives::digest::Digest32::from_bytes(input.box_id);
+        if let Some(row) = row {
+            entries.extend(row.assets);
+        } else if let Some(output) = pool.and_then(|pool| pool.outputs.get(&id)) {
+            entries.extend(token_entries(output));
+        } else {
+            // The row left the store after selection (a rollback).
+            return Err(WalletAdminError::BoxNotFound);
+        }
+    }
+    Ok(entries)
+}
+
+/// Refuse a built transaction that burns more than the caller declared plus the
+/// EIP-27 re-emission burn.
+fn refuse_token_loss(
+    input_entries: Vec<([u8; 32], u64)>,
+    outputs: &[ergo_ser::ergo_box::ErgoBoxCandidate],
+    requested_burn: &BTreeMap<[u8; 32], u64>,
+    reemission_burn: Option<([u8; 32], u64)>,
+) -> Result<(), WalletAdminError> {
+    let mut declared = requested_burn.clone();
+    declared.extend(reemission_burn);
+    crate::tx_builder::refuse_undeclared_token_burn(input_entries, outputs, &declared)
+        .map_err(map_build_error)
 }
 
 /// Map an `ergo_wallet` build error to a typed [`WalletAdminError`]. A box-selection
@@ -941,6 +1063,9 @@ fn selection_candidates(
     use crate::box_selector::BoxSummary;
     use ergo_primitives::digest::Digest32;
     use ergo_wallet_protocol::native::dto::InputSource;
+    let pool_summary = |id: &[u8; 32], output: &ergo_ser::ergo_box::ErgoBox| {
+        BoxSummary::new(*id, output.candidate.value, token_entries(output)).map_err(map_build_error)
+    };
     let (minimum, excluded) = match source {
         InputSource::Auto {
             min_confirmations,
@@ -992,16 +1117,11 @@ fn selection_candidates(
                     .contains(&Digest32::from_bytes(record.box_id))
         })
         .map(|record| {
-            (
-                record.box_id,
-                BoxSummary {
-                    box_id: record.box_id,
-                    value: record.value,
-                    tokens: record.assets.into_iter().collect(),
-                },
-            )
+            BoxSummary::new(record.box_id, record.value, record.assets)
+                .map(|summary| (summary.box_id, summary))
         })
-        .collect();
+        .collect::<Result<_, _>>()
+        .map_err(map_build_error)?;
     if minimum == -1 {
         let wallet = state.read();
         for (id, output) in overlay.outputs.iter() {
@@ -1010,18 +1130,8 @@ fn selection_candidates(
                 && !overlay.spent_box_ids.contains(id)
                 && wallet.is_tracked_tree(output.candidate.ergo_tree_bytes())
             {
-                summaries
-                    .entry(*id.as_bytes())
-                    .or_insert_with(|| BoxSummary {
-                        box_id: *id.as_bytes(),
-                        value: output.candidate.value,
-                        tokens: output
-                            .candidate
-                            .tokens
-                            .iter()
-                            .map(|token| (*token.token_id.as_bytes(), token.amount))
-                            .collect(),
-                    });
+                let summary = pool_summary(id.as_bytes(), output)?;
+                summaries.entry(*id.as_bytes()).or_insert(summary);
             }
         }
     }
@@ -1051,19 +1161,7 @@ fn selection_candidates(
             if let Some(refusal) = pool_input_refusal(id, output, &overlay, &wallet) {
                 return Err(refusal);
             }
-            summaries.insert(
-                *id,
-                BoxSummary {
-                    box_id: *id,
-                    value: output.candidate.value,
-                    tokens: output
-                        .candidate
-                        .tokens
-                        .iter()
-                        .map(|token| (*token.token_id.as_bytes(), token.amount))
-                        .collect(),
-                },
-            );
+            summaries.insert(*id, pool_summary(id, output)?);
         }
         drop(wallet);
         // A named box the store holds unspent was left out because a listed
@@ -1262,7 +1360,7 @@ fn eip4_registers(
         ]
         .into_iter()
         .map(|value| RegisterValue {
-            tpe: SigmaType::SColl(Box::new(SigmaType::SByte)),
+            tpe: SigmaType::coll(SigmaType::SByte),
             value: SigmaValue::Coll(CollValue::Bytes(value.into_bytes())),
         })
         .collect(),
@@ -1335,6 +1433,7 @@ pub(crate) fn build_transaction_impl_with_snapshot(
                     address: address.clone(),
                     value: parse_u64_dec(value, "output value")?,
                     assets,
+                    registers: None, // applied from `options.registers`
                 });
             }
             ndto::OutputIntent::Mint {
@@ -1359,7 +1458,7 @@ pub(crate) fn build_transaction_impl_with_snapshot(
                 payment_reqs.push(PaymentRequestDto {
                     address: address.clone(),
                     value: MIN_BOX_VALUE,
-                    assets: vec![],
+                    ..Default::default()
                 });
                 options.registers.push(eip4_registers(
                     name.as_deref(),
@@ -1407,15 +1506,13 @@ pub(crate) fn build_transaction_impl_with_snapshot(
 
     let (available, pool_snapshot) =
         selection_candidates(&intent.inputs, state, store, chain, mempool)?;
+    options.pool = Some(pool_snapshot.clone());
     let override_inputs: Option<Vec<String>> = match &intent.inputs {
         ndto::InputSource::Auto { .. } => {
             options.available = Some(available);
             None
         }
-        ndto::InputSource::BoxIds { box_ids } => {
-            options.pool = Some(pool_snapshot.clone());
-            Some(box_ids.clone())
-        }
+        ndto::InputSource::BoxIds { box_ids } => Some(box_ids.clone()),
         ndto::InputSource::Boxes { .. } => return Err(WalletAdminError::UnsupportedIntent),
     };
     let override_data_inputs: Option<Vec<String>> = match &intent.data_inputs {
@@ -1686,9 +1783,7 @@ mod tests {
             let mut writer = ergo_primitives::writer::VlqWriter::new();
             ergo_ser::sigma_value::write_constant(
                 &mut writer,
-                &ergo_ser::sigma_type::SigmaType::SColl(Box::new(
-                    ergo_ser::sigma_type::SigmaType::SByte,
-                )),
+                &ergo_ser::sigma_type::SigmaType::coll(ergo_ser::sigma_type::SigmaType::SByte),
                 &ergo_ser::sigma_value::SigmaValue::Coll(ergo_ser::sigma_value::CollValue::Bytes(
                     vec![0; length],
                 )),
@@ -2244,6 +2339,7 @@ mod tests {
                         token_id: hex::encode(nft),
                         amount: 1,
                     }],
+                    registers: None,
                 }],
                 None,
                 None,
@@ -2320,7 +2416,7 @@ mod tests {
         let requests = vec![PaymentRequestDto {
             address: addr.clone(),
             value: 1_000_000_000,
-            assets: vec![],
+            ..Default::default()
         }];
         let override_inputs = vec![hex::encode(reward_id)];
 
@@ -2502,7 +2598,7 @@ mod tests {
         let requests = vec![PaymentRequestDto {
             address: addr,
             value: 1_000_000,
-            assets: Vec::new(),
+            ..Default::default()
         }];
         let inputs = vec![hex::encode([0x42; 32])];
 
@@ -2654,7 +2750,7 @@ mod tests {
             let requests = vec![PaymentRequestDto {
                 address: test_addr(),
                 value: 10_000_000,
-                assets: Vec::new(),
+                ..Default::default()
             }];
             build_unsigned_tx_with_pool(
                 &requests,
@@ -2667,6 +2763,7 @@ mod tests {
                 &f.chain,
                 NetworkPrefix::Mainnet,
                 pool,
+                &crate::engine::NoopMempoolOverlay::new(),
             )
         }
 
@@ -2719,6 +2816,124 @@ mod tests {
                 build(&f, [0x99; 32], Some(f.pool.clone())),
                 Err(WalletAdminError::BoxNotFound)
             ));
+        }
+
+        /// Give the wallet confirmed boxes of these values, ids `[1; 32]` on.
+        fn add_confirmed(f: &Fixture, values: &[u64]) {
+            use crate::wallet::types::{BoxProvenance, BoxStatus, WalletBox};
+            let write = f.db.begin_write().unwrap();
+            for (index, value) in values.iter().enumerate() {
+                let box_id = [index as u8 + 1; 32];
+                let record = WalletBox {
+                    box_id,
+                    creation_tx_id: [0xCD; 32],
+                    creation_output_index: 0,
+                    creation_height: 100,
+                    value: *value,
+                    assets: vec![],
+                    status: BoxStatus::Confirmed,
+                    provenance: BoxProvenance::Owned,
+                };
+                write
+                    .open_table(crate::wallet::tables::WALLET_BOXES)
+                    .unwrap()
+                    .insert(box_id, bincode::serialize(&record).unwrap())
+                    .unwrap();
+            }
+            write.commit().unwrap();
+        }
+
+        fn pay(
+            f: &Fixture,
+            request: PaymentRequestDto,
+            inputs: Option<&[String]>,
+            mempool: &dyn crate::engine::MempoolOverlay,
+        ) -> Result<BuiltTx, WalletAdminError> {
+            build_unsigned_tx_with_pool(
+                &[request],
+                inputs,
+                None,
+                None,
+                None,
+                &f.state,
+                &f.db,
+                &f.chain,
+                NetworkPrefix::Mainnet,
+                inputs.map(|_| f.pool.clone()),
+                mempool,
+            )
+        }
+
+        struct Spends(HashSet<Digest32>);
+        impl crate::engine::MempoolOverlay for Spends {
+            fn is_spent_by_pool(&self, id: &Digest32) -> bool {
+                self.0.contains(id)
+            }
+            fn pool_spending_tx(&self, _: &Digest32) -> Option<Digest32> {
+                None
+            }
+            fn pool_outputs(&self) -> std::sync::Arc<HashMap<Digest32, ErgoBox>> {
+                std::sync::Arc::default()
+            }
+        }
+
+        /// A second payment sent while the first is unconfirmed spends other
+        /// boxes, so neither replaces the other in the pool.
+        #[test]
+        fn automatic_selection_leaves_boxes_of_pending_transactions_alone() {
+            let f = fixture();
+            add_confirmed(&f, &[50_000_000, 30_000_000]);
+            let request = || PaymentRequestDto {
+                address: test_addr(),
+                value: 10_000_000,
+                ..Default::default()
+            };
+            let spends =
+                |ids: &[u8]| Spends(ids.iter().map(|i| Digest32::from_bytes([*i; 32])).collect());
+            let first = pay(&f, request(), None, &spends(&[])).unwrap();
+            assert_eq!(input_ids(&first), vec![[1; 32]]);
+            let second = pay(&f, request(), None, &spends(&[1])).unwrap();
+            assert_eq!(input_ids(&second), vec![[2; 32]]);
+            // Nothing free is left: a shortfall that says what it waits for.
+            match pay(&f, request(), None, &spends(&[1, 2])) {
+                Err(WalletAdminError::InsufficientFunds(m)) => {
+                    assert!(m.contains("80000000 nanoErg are spent by pending"), "{m}");
+                }
+                other => panic!("expected a shortfall, got {:?}", other.map(|b| b.bytes)),
+            }
+        }
+
+        /// The registers of a node-compatible payment reach the payment box,
+        /// and only that one; malformed ones refuse the request.
+        #[test]
+        fn a_payment_carries_the_registers_it_asks_for() {
+            let f = fixture();
+            add_confirmed(&f, &[50_000_000]);
+            let request = |register: &str| PaymentRequestDto {
+                address: test_addr(),
+                value: 10_000_000,
+                registers: Some(BTreeMap::from([(register.to_owned(), "0402".to_owned())])),
+                ..Default::default()
+            };
+            let mempool = crate::engine::NoopMempoolOverlay::new();
+            for inputs in [None, Some([hex::encode(CONFIRMED)])] {
+                let inputs = inputs.as_ref().map(|ids| ids.as_slice());
+                let built = pay(&f, request("R4"), inputs, &mempool).unwrap();
+                let tx = ergo_ser::transaction::read_unsigned_transaction(
+                    &mut ergo_primitives::reader::VlqReader::new(&built.bytes),
+                )
+                .unwrap();
+                let registers: Vec<_> = tx
+                    .output_candidates
+                    .iter()
+                    .map(|output| hex::encode(output.register_bytes()))
+                    .collect();
+                assert_eq!(registers, ["010402", "00", "00"]);
+                assert!(matches!(
+                    pay(&f, request("R5"), inputs, &mempool),
+                    Err(WalletAdminError::BadRequest(_))
+                ));
+            }
         }
 
         /// A named input found nowhere says when the pool listing is

@@ -17,7 +17,9 @@ use ergo_wallet_protocol::scala::sending::{
 use super::build::{build_unsigned_tx_with_pool, MIN_BOX_VALUE};
 use super::hints_codec::tx_hints_bag_from_dto;
 use super::sign::{decode_external_secret, serialize_signed_tx, sign_unsigned_tx};
-use crate::engine::{map_chain_error, SigningView, TxSubmitter, WalletChainAccess, WalletEngine};
+use crate::engine::{
+    map_chain_error, map_send_error, SigningView, TxSubmitter, WalletChainAccess, WalletEngine,
+};
 use ergo_wallet_protocol::WalletAdminError;
 
 /// The committed signing view, extended with the pool outputs a caller-named
@@ -73,6 +75,7 @@ pub(crate) async fn payment_send_impl(
         chain,
         network,
         pool.clone(),
+        mempool,
     )?
     .bytes;
 
@@ -109,13 +112,13 @@ pub(crate) async fn payment_send_impl(
     let tx_id_hex = hex::encode(tx_id.as_bytes());
 
     let tx_bytes = serialize_signed_tx(&signed_tx)?;
-    // Compat boundary: collapse the typed SubmitError to `Internal` exactly as
-    // the adapter did before (unchanged compat behavior). The native send path
-    // maps the typed reason — e.g. `duplicate` → 200 — at its own boundary.
-    submitter
-        .submit_transaction(tx_bytes)
-        .await
-        .map_err(|e| WalletAdminError::Internal(format!("submit: {}", e.reason)))?;
+    // As on the native path: a transaction the pool already holds is sent, and
+    // any other answer keeps its reason.
+    match submitter.submit_transaction(tx_bytes).await {
+        Ok(_) => {}
+        Err(e) if e.reason == "duplicate" => {}
+        Err(e) => return Err(map_send_error(e, &tx_id_hex)),
+    }
 
     Ok(tx_id_hex)
 }
@@ -154,6 +157,7 @@ pub(crate) fn transaction_generate_impl(
         chain,
         network,
         pool.clone(),
+        mempool,
     )?
     .bytes;
 
@@ -210,6 +214,7 @@ pub(crate) fn transaction_generate_unsigned_impl(
         chain,
         network,
         pool,
+        mempool,
     )
     .map(|built| built.bytes)
 }
@@ -226,8 +231,8 @@ pub(crate) fn transaction_sign_impl(
     store: &dyn crate::wallet::WalletStore,
     chain: &dyn WalletChainAccess,
     custody: Option<&dyn super::NonceCustody>,
-    supplied_inputs: Option<&[String]>,
-    supplied_data_inputs: Option<&[String]>,
+    supplied_inputs: &[String],
+    supplied_data_inputs: &[String],
     mempool: &dyn crate::engine::MempoolOverlay,
 ) -> Result<Vec<u8>, WalletAdminError> {
     // Keys the caller supplied in this request: a hex nonce for one of them
@@ -277,6 +282,60 @@ pub(crate) fn transaction_sign_impl(
     )
 }
 
+/// A box list entry of a compat request: `None` for 32 bytes, which are a box
+/// id, else the serialized box in it and its id.
+fn read_box_entry(
+    field: &str,
+    entry: &str,
+) -> Result<
+    Option<(
+        ergo_primitives::digest::Digest32,
+        ergo_ser::ergo_box::ErgoBox,
+    )>,
+    WalletAdminError,
+> {
+    let bytes = hex::decode(entry)
+        .map_err(|_| WalletAdminError::BadRequest(format!("{field}: bad hex")))?;
+    if bytes.len() == 32 {
+        return Ok(None);
+    }
+    let mut reader = ergo_primitives::reader::VlqReader::new(&bytes);
+    let ergo_box = ergo_ser::ergo_box::read_ergo_box(&mut reader)
+        .ok()
+        .filter(|_| reader.is_empty())
+        .ok_or_else(|| WalletAdminError::BadRequest(format!("{field}: not a serialized box")))?;
+    let id = ergo_box
+        .box_id()
+        .map_err(|e| WalletAdminError::BadRequest(format!("{field}: box id: {e:?}")))?;
+    Ok(Some((id, ergo_box)))
+}
+
+/// The box ids a build request names: `ids` as they are, or those of the
+/// serialized boxes in `raw`, the Scala node's form. An empty `raw` names
+/// nothing, as there. The build looks every id up on the chain or in the pool.
+fn named_boxes(
+    (id_field, ids): (&str, Option<Vec<String>>),
+    (raw_field, raw): (&str, Option<Vec<String>>),
+) -> Result<Option<Vec<String>>, WalletAdminError> {
+    let Some(raw) = raw.filter(|raw| !raw.is_empty()) else {
+        return Ok(ids);
+    };
+    if ids.is_some_and(|ids| !ids.is_empty()) {
+        return Err(WalletAdminError::BadRequest(format!(
+            "use either {id_field} or {raw_field}, not both"
+        )));
+    }
+    raw.into_iter()
+        .map(|entry| {
+            Ok(match read_box_entry(raw_field, &entry)? {
+                Some((id, _)) => hex::encode(id.as_bytes()),
+                None => entry,
+            })
+        })
+        .collect::<Result<_, _>>()
+        .map(Some)
+}
+
 /// The serialized boxes a `transaction/sign` caller supplied, keyed by box id.
 /// An entry of 32 bytes is a box id (resolved from the chain or the pool, as
 /// without it); a longer entry is a serialized box, which must be one of the
@@ -284,18 +343,17 @@ pub(crate) fn transaction_sign_impl(
 /// bytes, so a supplied box is the real box or it matches no input.
 fn supplied_boxes(
     unsigned_tx_hex: &str,
-    inputs: Option<&[String]>,
-    data_inputs: Option<&[String]>,
+    inputs: &[String],
+    data_inputs: &[String],
 ) -> Result<
     std::collections::HashMap<ergo_primitives::digest::Digest32, ergo_ser::ergo_box::ErgoBox>,
     WalletAdminError,
 > {
     let mut supplied = std::collections::HashMap::new();
     let entries: Vec<(&str, &String)> = inputs
-        .unwrap_or(&[])
         .iter()
         .map(|e| ("inputs", e))
-        .chain(data_inputs.unwrap_or(&[]).iter().map(|e| ("dataInputs", e)))
+        .chain(data_inputs.iter().map(|e| ("dataInputs", e)))
         .collect();
     if entries.is_empty() {
         return Ok(supplied);
@@ -316,21 +374,9 @@ fn supplied_boxes(
         .chain(unsigned_tx.data_inputs.iter().map(|d| d.box_id))
         .collect();
     for (field, entry) in entries {
-        let bytes = hex::decode(entry)
-            .map_err(|_| WalletAdminError::BadRequest(format!("{field}: bad hex")))?;
-        if bytes.len() == 32 {
+        let Some((id, ergo_box)) = read_box_entry(field, entry)? else {
             continue; // a box id
-        }
-        let mut reader = ergo_primitives::reader::VlqReader::new(&bytes);
-        let ergo_box = ergo_ser::ergo_box::read_ergo_box(&mut reader)
-            .ok()
-            .filter(|_| reader.is_empty())
-            .ok_or_else(|| {
-                WalletAdminError::BadRequest(format!("{field}: not a serialized box"))
-            })?;
-        let id = ergo_box
-            .box_id()
-            .map_err(|e| WalletAdminError::BadRequest(format!("{field}: box id: {e:?}")))?;
+        };
         if !wanted.contains(&id) {
             return Err(WalletAdminError::BadRequest(format!(
                 "{field}: box {} is not an input of this transaction",
@@ -421,25 +467,16 @@ pub(crate) fn boxes_collect_impl(
     _state: &RwLock<crate::state::WalletState>,
     store: &dyn crate::wallet::WalletStore,
     chain: &dyn WalletChainAccess,
+    mempool: &dyn crate::engine::MempoolOverlay,
 ) -> Result<BoxesCollectResponse, WalletAdminError> {
-    let _ = chain; // used for UTXO lookup in future phases
-    let read = store
-        .read()
-        .map_err(|e| WalletAdminError::Internal(e.to_string()))?;
-    let unspent = read
-        .unspent_boxes()
-        .map_err(|e| WalletAdminError::Internal(e.to_string()))?;
+    // The same candidates automatic selection uses for a send.
+    let mut summaries = super::build::wallet_summaries(store)?;
+    let pending = super::build::drop_pool_spent(&mut summaries, mempool);
+    let mut reserved = chain.reserved_wallet_inputs()?;
+    reserved.extend(super::jobs::reserved_inputs(store)?);
+    summaries.retain(|summary| !reserved.contains(&summary.box_id));
 
-    let summaries: Vec<crate::box_selector::BoxSummary> = unspent
-        .iter()
-        .map(|wb| crate::box_selector::BoxSummary {
-            box_id: wb.box_id,
-            value: wb.value,
-            tokens: wb.assets.iter().copied().collect(),
-        })
-        .collect();
-
-    let target_tokens: std::collections::BTreeMap<[u8; 32], u64> = request
+    let target_entries = request
         .target_assets
         .iter()
         .map(|a| {
@@ -447,11 +484,13 @@ pub(crate) fn boxes_collect_impl(
                 .ok()
                 .and_then(|v| v.try_into().ok())
                 .ok_or_else(|| {
-                    WalletAdminError::Internal(format!("bad token_id: {}", a.token_id))
+                    WalletAdminError::BadRequest(format!("bad token_id: {}", a.token_id))
                 })?;
             Ok((id, a.amount))
         })
-        .collect::<Result<_, WalletAdminError>>()?;
+        .collect::<Result<Vec<_>, WalletAdminError>>()?;
+    let target_tokens = crate::box_selector::sum_token_entries(target_entries)
+        .map_err(|e| WalletAdminError::BadRequest(e.to_string()))?;
 
     let target = crate::box_selector::SelectionTarget {
         erg_amount: request.target_balance,
@@ -461,7 +500,9 @@ pub(crate) fn boxes_collect_impl(
 
     let selector = crate::box_selector::default::DefaultBoxSelector;
     let selection = crate::box_selector::BoxSelector::select(&selector, &summaries, &target)
-        .map_err(super::build::map_build_error)?;
+        .map_err(|error| {
+            super::build::name_pending_funds(super::build::map_build_error(error), pending)
+        })?;
 
     let boxes = selection.selected_ids.iter().map(hex::encode).collect();
     let change_boxes = if selection.change_erg > 0 || !selection.change_tokens.is_empty() {
@@ -634,10 +675,18 @@ impl WalletEngine {
         request: TransactionGenerateRequest,
     ) -> Result<TransactionGenerateResponse, WalletAdminError> {
         self.require_valid_scan()?;
+        let inputs = named_boxes(
+            ("inputs", request.inputs),
+            ("inputsRaw", request.inputs_raw),
+        )?;
+        let data_inputs = named_boxes(
+            ("dataInputs", request.data_inputs),
+            ("dataInputsRaw", request.data_inputs_raw),
+        )?;
         let result = super::send::transaction_generate_impl(
             &request.requests,
-            request.inputs.as_deref(),
-            request.data_inputs.as_deref(),
+            inputs.as_deref(),
+            data_inputs.as_deref(),
             request.fee,
             &self.storage,
             &self.state,
@@ -661,10 +710,18 @@ impl WalletEngine {
         request: TransactionGenerateUnsignedRequest,
     ) -> Result<TransactionGenerateUnsignedResponse, WalletAdminError> {
         self.require_valid_scan()?;
+        let inputs = named_boxes(
+            ("inputs", request.inputs),
+            ("inputsRaw", request.inputs_raw),
+        )?;
+        let data_inputs = named_boxes(
+            ("dataInputs", request.data_inputs),
+            ("dataInputsRaw", request.data_inputs_raw),
+        )?;
         let result = super::send::transaction_generate_unsigned_impl(
             &request.requests,
-            request.inputs.as_deref(),
-            request.data_inputs.as_deref(),
+            inputs.as_deref(),
+            data_inputs.as_deref(),
             request.fee,
             &self.storage,
             &self.state,
@@ -690,6 +747,14 @@ impl WalletEngine {
         request: TransactionSignRequest,
     ) -> Result<TransactionSignResponse, WalletAdminError> {
         self.require_valid_scan()?;
+        let supplied = |named: &Option<Vec<String>>, raw: &Option<Vec<String>>| {
+            [named, raw]
+                .into_iter()
+                .flatten()
+                .flatten()
+                .cloned()
+                .collect::<Vec<_>>()
+        };
         let result = super::send::transaction_sign_impl(
             &request.unsigned_tx.bytes,
             request.external_secrets.as_deref(),
@@ -699,8 +764,8 @@ impl WalletEngine {
             self.store.as_ref(),
             self.chain.as_ref(),
             self.nonce_custody.as_deref(),
-            request.inputs.as_deref(),
-            request.data_inputs.as_deref(),
+            &supplied(&request.inputs, &request.inputs_raw),
+            &supplied(&request.data_inputs, &request.data_inputs_raw),
             self.mempool.as_ref(),
         );
         result.map(|signed_tx_bytes| {
@@ -718,10 +783,18 @@ impl WalletEngine {
         request: TransactionSendRequest,
     ) -> Result<String, WalletAdminError> {
         self.require_valid_scan()?;
+        let inputs = named_boxes(
+            ("inputs", request.inputs),
+            ("inputsRaw", request.inputs_raw),
+        )?;
+        let data_inputs = named_boxes(
+            ("dataInputs", request.data_inputs),
+            ("dataInputsRaw", request.data_inputs_raw),
+        )?;
         super::send::payment_send_impl(
             &request.requests,
-            request.inputs.as_deref(),
-            request.data_inputs.as_deref(),
+            inputs.as_deref(),
+            data_inputs.as_deref(),
             request.fee,
             &self.storage,
             &self.state,
@@ -745,6 +818,76 @@ impl WalletEngine {
             &self.state,
             self.store.as_ref(),
             self.chain.as_ref(),
+            self.mempool.as_ref(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BOX_HEX: &str = include_str!("../../../test-vectors/wallet/native_mint_burn_scala.json");
+
+    #[test]
+    fn a_build_names_its_boxes_by_id_or_by_serialized_bytes() {
+        let oracle: serde_json::Value = serde_json::from_str(BOX_HEX).unwrap();
+        let raw = oracle["input_hex"].as_str().unwrap().to_owned();
+        let id = oracle["input_id"].as_str().unwrap().to_owned();
+        let named = |ids: Option<Vec<String>>, raw: Option<Vec<String>>| {
+            named_boxes(("inputs", ids), ("inputsRaw", raw))
+        };
+        assert_eq!(named(None, None), Ok(None));
+        // The Scala node's "choose the inputs for me".
+        assert_eq!(named(None, Some(vec![])), Ok(None));
+        assert_eq!(named(Some(vec![]), Some(vec![])), Ok(Some(vec![])));
+        assert_eq!(
+            named(None, Some(vec![raw.clone()])),
+            Ok(Some(vec![id.clone()]))
+        );
+        assert_eq!(
+            named(Some(vec![]), Some(vec![raw.clone()])),
+            Ok(Some(vec![id.clone()]))
+        );
+        assert_eq!(
+            named(None, Some(vec![id.clone()])),
+            Ok(Some(vec![id.clone()]))
+        );
+        assert_eq!(
+            named(Some(vec![id.clone()]), None),
+            Ok(Some(vec![id.clone()]))
+        );
+        for (ids, raw) in [
+            (Some(vec![id]), vec![raw.clone()]),
+            (None, vec!["zz".into()]),
+            (None, vec![raw + "00"]),
+        ] {
+            assert!(matches!(
+                named(ids, Some(raw)),
+                Err(WalletAdminError::BadRequest(_))
+            ));
+        }
+    }
+
+    /// The request bodies the served API document describes keep every field.
+    #[test]
+    fn node_compatible_request_bodies_keep_registers_and_raw_boxes() {
+        let body = serde_json::json!({
+            "requests": [{"address": "9x", "value": 1, "assets": [], "registers": {"R4": "0402"}}],
+            "fee": 1_000_000,
+            "inputsRaw": ["aa"],
+            "dataInputsRaw": ["bb"],
+        });
+        let send: TransactionSendRequest = serde_json::from_value(body.clone()).unwrap();
+        assert_eq!(send.requests[0].registers.as_ref().unwrap()["R4"], "0402");
+        assert_eq!(send.inputs_raw.as_deref(), Some(&["aa".to_owned()][..]));
+        assert_eq!(
+            send.data_inputs_raw.as_deref(),
+            Some(&["bb".to_owned()][..])
+        );
+        let generate: TransactionGenerateRequest = serde_json::from_value(body.clone()).unwrap();
+        assert!(generate.inputs_raw.is_some() && generate.data_inputs_raw.is_some());
+        let unsigned: TransactionGenerateUnsignedRequest = serde_json::from_value(body).unwrap();
+        assert!(unsigned.inputs_raw.is_some() && unsigned.data_inputs_raw.is_some());
     }
 }

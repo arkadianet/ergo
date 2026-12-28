@@ -992,7 +992,7 @@ pub(crate) fn clear_standalone_headers(
     let mut applied = txn.open_table(crate::wallet::tables::WALLET_APPLIED_HEADERS)?;
     let mut index = txn.open_table(crate::wallet::tables::WALLET_APPLIED_HEADER_IDS)?;
     let rows: Vec<(u64, [u8; 32])> = applied
-        .iter()?
+        .range(u64::from(from_height)..)?
         .map(|entry| {
             let (key, value) = entry?;
             let height = key.value();
@@ -1000,9 +1000,6 @@ pub(crate) fn clear_standalone_headers(
         })
         .collect::<Result<_, redb::Error>>()?;
     for (height, block_id) in rows {
-        if height < from_height as u64 {
-            continue;
-        }
         index.remove(block_id)?;
         applied.remove(height)?;
     }
@@ -1593,6 +1590,9 @@ impl WalletWrite for RedbWalletWrite<'_> {
                 boxes.remove(box_id)?;
                 box_bytes.remove(box_id)?;
             }
+            self.txn()
+                .open_table(crate::wallet::tables::WALLET_IMMATURE_BOXES)?
+                .retain(|_, _| false)?;
             let mut by_tx = self
                 .txn()
                 .open_table(crate::wallet::tables::WALLET_BOXES_BY_TX)?;
@@ -1615,97 +1615,76 @@ impl WalletWrite for RedbWalletWrite<'_> {
             return Ok(());
         }
 
+        // One pass over the boxes; only the rows the removed blocks touched
+        // are written.
         let mut boxes = self.txn().open_table(crate::wallet::tables::WALLET_BOXES)?;
+        let discovered = self
+            .txn()
+            .open_table(crate::wallet::tables::WALLET_DISCOVERED_BOXES)?;
         let mut remove = Vec::new();
-        for entry in boxes.iter()? {
-            let (key, value) = entry?;
-            let wallet_box: WalletBox = bincode::deserialize(value.value().as_slice())
-                .map_err(|error| WalletStoreError::Decode(format!("wallet box decode: {error}")))?;
-            if wallet_box.creation_height >= start_height {
-                remove.push(key.value());
-            }
-        }
-        let mut box_bytes = self
-            .txn()
-            .open_table(crate::wallet::tables::WALLET_BOX_BYTES)?;
-        for box_id in remove {
-            boxes.remove(box_id)?;
-            box_bytes.remove(box_id)?;
-        }
-        let mut by_tx = self
-            .txn()
-            .open_table(crate::wallet::tables::WALLET_BOXES_BY_TX)?;
-        let old_keys: Vec<[u8; 34]> = by_tx
-            .iter()?
-            .map(|entry| entry.map(|(key, _)| key.value()))
-            .collect::<Result<_, _>>()?;
-        for key in old_keys {
-            by_tx.remove(key)?;
-        }
-        for entry in boxes.iter()? {
-            let (_, value) = entry?;
-            let wallet_box: WalletBox = bincode::deserialize(value.value().as_slice())
-                .map_err(|error| WalletStoreError::Decode(format!("wallet box decode: {error}")))?;
-            by_tx.insert(
-                crate::wallet::tables::box_by_tx_key(
-                    &wallet_box.creation_tx_id,
-                    wallet_box.creation_output_index,
-                ),
-                wallet_box.box_id,
-            )?;
-        }
-        let mut transactions = self.txn().open_table(crate::wallet::tables::WALLET_TXS)?;
-        let keys: Vec<[u8; 36]> = transactions
-            .iter()?
-            .map(|entry| entry.map(|(key, _)| key.value()))
-            .collect::<Result<_, _>>()?;
-        for key in keys {
-            let height = u32::from_be_bytes(key[..4].try_into().expect("four-byte key"));
-            if height >= start_height {
-                transactions.remove(key)?;
-            }
-        }
         let mut updates = Vec::new();
         for entry in boxes.iter()? {
             let (key, value) = entry?;
             let mut wallet_box: WalletBox = bincode::deserialize(value.value().as_slice())
                 .map_err(|error| WalletStoreError::Decode(format!("wallet box decode: {error}")))?;
-            let mut changed = false;
-            match wallet_box.status {
-                BoxStatus::Spent { spent_at, .. } if spent_at >= start_height => {
-                    wallet_box.status = match wallet_box.provenance {
-                        BoxProvenance::MinerReward => {
-                            let matures_at = wallet_box
-                                .creation_height
-                                .saturating_add(crate::wallet::apply::REWARD_MATURITY_MAINNET);
-                            if matures_at > start_height.saturating_sub(1) {
-                                BoxStatus::Immature { matures_at }
-                            } else {
-                                BoxStatus::Confirmed
-                            }
-                        }
-                        _ => BoxStatus::Confirmed,
-                    };
-                    changed = true;
+            if wallet_box.creation_height >= start_height {
+                remove.push((
+                    key.value(),
+                    crate::wallet::tables::box_by_tx_key(
+                        &wallet_box.creation_tx_id,
+                        wallet_box.creation_output_index,
+                    ),
+                ));
+                continue;
+            }
+            let spend_removed = match wallet_box.status {
+                BoxStatus::Spent { spent_at, .. } => spent_at >= start_height,
+                BoxStatus::Confirmed => false,
+                BoxStatus::Immature { .. } => continue,
+            };
+            let status = if matches!(wallet_box.provenance, BoxProvenance::MinerReward) {
+                let created = discovered
+                    .get(key.value())?
+                    .map_or(wallet_box.creation_height, |row| row.value());
+                let matures_at =
+                    created.saturating_add(crate::wallet::apply::REWARD_MATURITY_MAINNET);
+                let immature = matures_at > start_height.saturating_sub(1);
+                match wallet_box.status {
+                    BoxStatus::Spent { .. } if !spend_removed => continue,
+                    BoxStatus::Confirmed if !immature => continue,
+                    _ if immature => BoxStatus::Immature { matures_at },
+                    _ => BoxStatus::Confirmed,
                 }
+            } else if spend_removed {
                 BoxStatus::Confirmed
-                    if matches!(wallet_box.provenance, BoxProvenance::MinerReward) =>
-                {
-                    let matures_at = wallet_box
-                        .creation_height
-                        .saturating_add(crate::wallet::apply::REWARD_MATURITY_MAINNET);
-                    if matures_at > start_height.saturating_sub(1) {
-                        wallet_box.status = BoxStatus::Immature { matures_at };
-                        changed = true;
-                    }
-                }
-                _ => {}
-            }
-            if changed {
-                updates.push((key.value(), wallet_box));
-            }
+            } else {
+                continue;
+            };
+            wallet_box.status = status;
+            updates.push((key.value(), wallet_box));
         }
+        drop(discovered);
+        let mut box_bytes = self
+            .txn()
+            .open_table(crate::wallet::tables::WALLET_BOX_BYTES)?;
+        let mut by_tx = self
+            .txn()
+            .open_table(crate::wallet::tables::WALLET_BOXES_BY_TX)?;
+        for (box_id, by_tx_key) in remove {
+            boxes.remove(box_id)?;
+            box_bytes.remove(box_id)?;
+            by_tx.remove(by_tx_key)?;
+        }
+        self.txn()
+            .open_table(crate::wallet::tables::WALLET_TXS)?
+            .retain_in(
+                crate::wallet::tables::wallet_tx_key(start_height, &[0; 32])..,
+                |_, _| false,
+            )?;
         for (key, wallet_box) in updates {
+            if let BoxStatus::Immature { matures_at } = wallet_box.status {
+                crate::wallet::maturity::note_immature(self.txn(), &key, matures_at)?;
+            }
             boxes.insert(
                 key,
                 bincode::serialize(&wallet_box).map_err(|error| {
@@ -2437,6 +2416,250 @@ mod tests {
             store.read().unwrap().all_boxes().unwrap()[0].status,
             BoxStatus::Confirmed
         ));
+    }
+
+    /// The id of a block, transaction or box of [`miner_block`].
+    fn miner_id(kind: u8, height: u32) -> [u8; 32] {
+        let mut id = [kind; 32];
+        id[..4].copy_from_slice(&height.to_be_bytes());
+        id
+    }
+
+    /// The block at `height` of a miner that also gets and spends ordinary
+    /// boxes: a reward in every tenth block, a payment in every seventh, and in
+    /// every eleventh a spend of the payment seven blocks before.
+    fn miner_block(height: u32) -> Vec<crate::wallet::scan::RescanTx> {
+        let id = miner_id;
+        let output = |kind: u8, height: u32, reward: bool| crate::wallet::types::OwnedBlockOutput {
+            box_id: id(kind, height),
+            output_index: 0,
+            ergo_tree_bytes: vec![if reward { 9 } else { 7 }],
+            value: 1_000,
+            assets: vec![],
+            miner_reward_pubkey: reward.then_some([3; 33]),
+            box_bytes: vec![kind],
+        };
+        let mut txs = Vec::new();
+        let mut tx = |kind: u8, inputs: Vec<[u8; 32]>, outputs| {
+            txs.push(crate::wallet::scan::RescanTx {
+                tx_id: id(kind, height),
+                inputs,
+                outputs,
+            });
+        };
+        if height.is_multiple_of(10) {
+            tx(0xA0, vec![], vec![output(1, height, true)]);
+        }
+        if height.is_multiple_of(7) {
+            tx(0xA1, vec![], vec![output(2, height, false)]);
+        }
+        if height.is_multiple_of(11) {
+            tx(0xA2, vec![id(2, height - height % 7)], vec![]);
+        }
+        if height == 725 {
+            tx(0xA3, vec![id(1, 10)], vec![]);
+        }
+        txs
+    }
+
+    fn apply_miner_blocks(store: &RedbWalletStore, tip: u32) {
+        let trees = BTreeSet::from([vec![7u8]]);
+        let keys = BTreeMap::from([(0u64, [3u8; 33])]);
+        let mut write = store.begin_write().unwrap();
+        write.prepare_rescan(0, false).unwrap();
+        for height in 1..=tip {
+            let block = crate::wallet::scan::RescanBlock {
+                block_id: miner_id(0xBB, height),
+                txs: miner_block(height),
+            };
+            write
+                .apply_rescan_block(height, &trees, &keys, &block, None)
+                .unwrap();
+        }
+        write.commit().unwrap();
+    }
+
+    fn history_rows(store: &RedbWalletStore) -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
+        use crate::wallet::tables::*;
+        use redb::TableHandle;
+        let txn = crate::wallet::store::read_redb(&store.db).unwrap();
+        let mut rows = Vec::new();
+        macro_rules! dump {
+            ($table:expr) => {
+                for row in txn.open_table($table).unwrap().iter().unwrap() {
+                    let (key, value) = row.unwrap();
+                    rows.push((
+                        $table.name(),
+                        bincode::serialize(key.value().as_slice()).unwrap(),
+                        bincode::serialize(&value.value().to_vec()).unwrap(),
+                    ));
+                }
+            };
+        }
+        dump!(WALLET_BOXES);
+        dump!(WALLET_BOX_BYTES);
+        dump!(WALLET_BOXES_BY_TX);
+        dump!(WALLET_TXS);
+        rows
+    }
+
+    #[test]
+    fn a_rewind_leaves_what_the_blocks_up_to_the_ancestor_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        for ancestor in [738u32, 732, 725, 724, 715, 60] {
+            let open = |name: String| {
+                RedbWalletStore::open_standalone(dir.path().join(format!("{name}-{ancestor}")))
+                    .unwrap()
+            };
+            let rewound = open("rewound".to_owned());
+            apply_miner_blocks(&rewound, 740);
+            let mut header = [0xBB; 32];
+            header[..4].copy_from_slice(&ancestor.to_be_bytes());
+            let mut write = rewound.begin_write().unwrap();
+            write.rewind_to_ancestor(ancestor, Some(&header)).unwrap();
+            write.commit().unwrap();
+            let direct = open("direct".to_owned());
+            apply_miner_blocks(&direct, ancestor);
+            assert!(
+                history_rows(&rewound) == history_rows(&direct),
+                "{ancestor}"
+            );
+
+            // Rewards that are immature again mature at their own height.
+            for store in [&rewound, &direct] {
+                let mut write = store.begin_write().unwrap();
+                write.promote_matured(ancestor + 720).unwrap();
+                write.commit().unwrap();
+            }
+            assert!(
+                history_rows(&rewound) == history_rows(&direct),
+                "{ancestor}"
+            );
+            assert!(!direct
+                .read()
+                .unwrap()
+                .all_boxes()
+                .unwrap()
+                .iter()
+                .any(|wallet_box| matches!(wallet_box.status, BoxStatus::Immature { .. })));
+        }
+    }
+
+    /// A box found in the UTXO set carries the height it was found at. Its
+    /// maturity counts from the height in the box.
+    #[test]
+    fn a_rewind_keeps_a_discovered_reward_that_had_matured() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RedbWalletStore::open_standalone(dir.path().join("wallet.redb")).unwrap();
+        apply_miner_blocks(&store, 740);
+        let mut found = [1u8; 32];
+        found[..4].copy_from_slice(&730u32.to_be_bytes());
+        let txn = store.db.begin_write().unwrap();
+        txn.open_table(crate::wallet::tables::WALLET_DISCOVERED_BOXES)
+            .unwrap()
+            .insert(found, 5u32)
+            .unwrap();
+        {
+            let mut boxes = txn.open_table(crate::wallet::tables::WALLET_BOXES).unwrap();
+            let raw = boxes.get(found).unwrap().unwrap().value();
+            let mut wallet_box: WalletBox = bincode::deserialize(&raw).unwrap();
+            wallet_box.status = BoxStatus::Confirmed;
+            boxes
+                .insert(found, bincode::serialize(&wallet_box).unwrap())
+                .unwrap();
+        }
+        txn.commit().unwrap();
+        let mut header = [0xBB; 32];
+        header[..4].copy_from_slice(&739u32.to_be_bytes());
+        let mut write = store.begin_write().unwrap();
+        write.rewind_to_ancestor(739, Some(&header)).unwrap();
+        write.commit().unwrap();
+        let boxes = store.read().unwrap().all_boxes().unwrap();
+        let kept = boxes.iter().find(|b| b.box_id == found).unwrap();
+        assert!(matches!(kept.status, BoxStatus::Confirmed));
+    }
+
+    /// Taking blocks back one at a time gives a reward that is immature again
+    /// its place in the list by height, also one that was spent when that
+    /// height was reached.
+    #[test]
+    fn a_rollback_lists_the_rewards_that_are_immature_again() {
+        use crate::wallet::tables::WALLET_IMMATURE_BOXES;
+        let dir = tempfile::tempdir().unwrap();
+        let store = RedbWalletStore::open_standalone(dir.path().join("wallet.redb")).unwrap();
+        apply_miner_blocks(&store, 740);
+        for height in (725..=740).rev() {
+            let txs: Vec<_> = miner_block(height)
+                .into_iter()
+                .map(|tx| crate::wallet::types::OwnedBlockTxData {
+                    tx_id: tx.tx_id,
+                    inputs: tx.inputs,
+                    outputs: tx.outputs,
+                })
+                .collect();
+            let mut write = store.begin_write().unwrap();
+            write.rollback_block(height, &txs, false).unwrap();
+            write.commit().unwrap();
+        }
+        let txn = store.db.begin_write().unwrap();
+        let listed = |txn: &redb::WriteTransaction| -> Vec<[u8; 36]> {
+            let table = txn.open_table(WALLET_IMMATURE_BOXES).unwrap();
+            let rows = table.iter().unwrap();
+            rows.map(|row| row.unwrap().0.value()).collect()
+        };
+        let kept = listed(&txn);
+        crate::wallet::maturity::rebuild_immature_boxes(&txn).unwrap();
+        let needed = listed(&txn);
+        assert_eq!(needed.len(), 72, "rewards 10 to 720");
+        assert!(needed.iter().all(|row| kept.contains(row)));
+        txn.abort().unwrap();
+    }
+
+    #[test]
+    fn promotion_reads_only_the_boxes_that_mature() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RedbWalletStore::open_standalone(dir.path().join("wallet.redb")).unwrap();
+        apply_miner_blocks(&store, 20);
+        // Reading this row would fail.
+        let txn = store.db.begin_write().unwrap();
+        txn.open_table(crate::wallet::tables::WALLET_BOXES)
+            .unwrap()
+            .insert([0xEE; 32], vec![1u8])
+            .unwrap();
+        assert_eq!(promote_matured_boxes_rescan(&txn, 729).unwrap(), 0);
+        assert_eq!(promote_matured_boxes_rescan(&txn, 730).unwrap(), 1);
+        assert_eq!(promote_matured_boxes_rescan(&txn, 800).unwrap(), 1);
+        txn.abort().unwrap();
+    }
+
+    #[test]
+    fn opening_a_store_lists_its_immature_boxes_again() {
+        use crate::wallet::tables::WALLET_IMMATURE_BOXES;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wallet.redb");
+        let store = RedbWalletStore::open_standalone(&path).unwrap();
+        apply_miner_blocks(&store, 20);
+        // As a build without the table leaves it, plus a row of no box.
+        let txn = store.db.begin_write().unwrap();
+        {
+            let mut table = txn.open_table(WALLET_IMMATURE_BOXES).unwrap();
+            assert_eq!(table.len().unwrap(), 2);
+            table.retain(|_, _| false).unwrap();
+            table.insert([7; 36], ()).unwrap();
+        }
+        txn.commit().unwrap();
+        drop(store);
+        let store = RedbWalletStore::open_standalone(&path).unwrap();
+        let txn = store.db.begin_write().unwrap();
+        assert_eq!(
+            txn.open_table(WALLET_IMMATURE_BOXES)
+                .unwrap()
+                .len()
+                .unwrap(),
+            2
+        );
+        assert_eq!(promote_matured_boxes_rescan(&txn, 740).unwrap(), 2);
+        txn.abort().unwrap();
     }
 
     #[test]

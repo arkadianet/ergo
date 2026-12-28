@@ -621,6 +621,29 @@ thread_local! {
     static FAULT_INJECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Name in the log the key files that a choice among several leaves unused.
+pub fn warn_of_other_key_files(choice: &ergo_wallet::storage::KeyFileChoice) {
+    if choice.others.is_empty() {
+        return;
+    }
+    let name = |path: &std::path::Path| {
+        path.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    };
+    tracing::warn!(
+        used = %name(choice.file.path()),
+        not_used = %choice
+            .others
+            .iter()
+            .map(|(path, why)| format!("{} ({why})", name(path)))
+            .collect::<Vec<_>>()
+            .join(", "),
+        "the wallet directory holds several key files; one is used and the others are left alone"
+    );
+}
+
 /// The single production unlock + hydrate + persist path, shared by the
 /// wallet engine's `unlock` and the node's integration tests. Owns the
 /// unlock-time key derivation: a fresh wallet's master + EIP-3 first child
@@ -631,6 +654,7 @@ pub struct WalletBootService;
 impl WalletBootService {
     /// Single production unlock+hydrate+persist path. The 6-step lifecycle:
     ///
+    /// 0. Of several key files, choose the one that belongs to `store`.
     /// 1. `storage.load_metadata()` reads the `use_pre_1627` flag (pre-unlock).
     /// 2. Update `state.use_pre_1627` to match.
     /// 3. `storage.unlock(password)` loads the master key into memory.
@@ -650,6 +674,18 @@ impl WalletBootService {
         let use_pre_1627 = match storage.lock_state() {
             LockState::Uninitialized => return Err(WalletError::WalletUninitialized),
             LockState::Locked | LockState::Unlocked => {
+                if storage.key_file_undecided() {
+                    let tracked: Vec<_> = store
+                        .read()
+                        .and_then(|read| read.tracked_pubkeys_with_paths())
+                        .map_err(|e| WalletError::SecretFile(format!("wallet tracked keys: {e}")))?
+                        .into_iter()
+                        .map(|(_, pubkey, path)| (pubkey, path))
+                        .collect();
+                    if let Some(choice) = storage.choose_for(password, &tracked)? {
+                        warn_of_other_key_files(&choice);
+                    }
+                }
                 if storage.cached_file().is_none() {
                     storage.load_metadata()?
                 } else {

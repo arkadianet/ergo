@@ -189,6 +189,12 @@ impl UnlockThrottle {
     }
 }
 
+fn warn_about_weak_password(pass: &str) {
+    if let Some(warning) = ergo_wallet_protocol::password::weak_password_warning(pass) {
+        warn!("{warning}");
+    }
+}
+
 impl WalletEngine {
     pub fn status(&self) -> Result<WalletStatus, WalletAdminError> {
         let storage = self.storage.read();
@@ -274,6 +280,7 @@ impl WalletEngine {
                 _ => WalletAdminError::Internal(e.to_string()),
             })?;
         drop(storage);
+        warn_about_weak_password(&pass);
         self.anchor_fresh_wallet();
         Ok(phrase)
     }
@@ -375,7 +382,9 @@ impl WalletEngine {
                     WalletAdminError::InvalidMnemonic
                 }
                 _ => WalletAdminError::Internal(e.to_string()),
-            })
+            })?;
+        warn_about_weak_password(&pass);
+        Ok(())
     }
 
     pub fn unlock(&mut self, pass: String) -> Result<(), WalletAdminError> {

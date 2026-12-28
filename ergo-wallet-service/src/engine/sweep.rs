@@ -3,10 +3,10 @@
 
 use parking_lot::RwLock;
 
-use super::build::{build_unsigned_tx, MIN_BOX_VALUE, MIN_FEE};
+use super::build::{build_unsigned_tx, map_build_error, MIN_BOX_VALUE, MIN_FEE};
 use super::sign::{serialize_signed_tx, sign_unsigned_tx};
 use crate::engine::{
-    map_chain_error, map_submit_error, MempoolOverlay, TxSubmitter, WalletChainAccess,
+    map_chain_error, map_send_error, MempoolOverlay, TxSubmitter, WalletChainAccess,
 };
 use ergo_wallet_protocol::WalletAdminError;
 
@@ -65,19 +65,19 @@ fn sweep_breakdown(
 ) -> Result<SweepBreakdown, WalletAdminError> {
     let reemission_token_id = reemission_rules.map(|r| r.reemission_token_id);
     let gross_erg: u64 = reward_boxes.iter().map(|b| b.value).sum();
+    let box_tokens = reward_boxes
+        .iter()
+        .map(|b| crate::box_selector::sum_token_entries(b.assets.iter().copied()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(map_build_error)?;
 
     // Obligation first — it decides whether the re-emission token is BURNED
     // (triggered) or carried like any other token.
     let (reemission_paid, burn_triggered) = match reemission_rules {
         Some(rules) => {
-            let per_input = reward_boxes.iter().map(|b| {
-                let token = b
-                    .assets
-                    .iter()
-                    .find(|(id, _)| Some(*id) == reemission_token_id)
-                    .map(|(_, a)| *a)
-                    .unwrap_or(0);
-                (b.value, token)
+            let per_input = reward_boxes.iter().zip(&box_tokens).map(|(b, tokens)| {
+                let token = tokens.get(&rules.reemission_token_id).copied();
+                (b.value, token.unwrap_or(0))
             });
             let obl = ergo_validation::reemission_obligation_core(
                 per_input,
@@ -96,16 +96,10 @@ fn sweep_breakdown(
     // Carried tokens: exclude the re-emission token ONLY when it is being burned,
     // matching `build_unsigned_tx` (which strips it from change exactly when the
     // obligation fires); otherwise it is carried like any token.
-    let mut other_tokens: std::collections::BTreeMap<[u8; 32], u64> =
-        std::collections::BTreeMap::new();
-    for b in reward_boxes {
-        for (id, amt) in &b.assets {
-            if burn_triggered && Some(*id) == reemission_token_id {
-                continue;
-            }
-            let entry = other_tokens.entry(*id).or_insert(0);
-            *entry = entry.saturating_add(*amt);
-        }
+    let mut other_tokens = crate::box_selector::sum_token_entries(box_tokens.into_iter().flatten())
+        .map_err(map_build_error)?;
+    if let Some(id) = reemission_token_id.filter(|_| burn_triggered) {
+        other_tokens.remove(&id);
     }
 
     let net_to_destination = gross_erg
@@ -569,7 +563,7 @@ pub(crate) async fn retrieve_rewards_impl(
     match submitter.submit_transaction(tx_bytes).await {
         Ok(_) => {}
         Err(e) if e.reason == "duplicate" => {}
-        Err(e) => return Err(map_submit_error(e)),
+        Err(e) => return Err(map_send_error(e, &tx_id_hex)),
     }
 
     Ok(RetrieveRewardsOutcome {

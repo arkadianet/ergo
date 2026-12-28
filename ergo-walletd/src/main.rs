@@ -1,8 +1,24 @@
 use clap::Parser;
 use ergo_walletd::config::{Cli, CliCommand};
-use ergo_walletd::{init_logging, prepare, run};
+use ergo_walletd::{init_logging, prepare, run, runtime, DECODE_THREAD_STACK_BYTES};
 
 fn main() {
+    // This thread reads stored boxes and transactions before the runtime
+    // exists, so it needs the same stack as the runtime's threads.
+    let thread = std::thread::Builder::new()
+        .name("walletd-main".into())
+        .stack_size(DECODE_THREAD_STACK_BYTES)
+        .spawn(daemon_main)
+        .unwrap_or_else(|error| {
+            eprintln!("ergo-walletd: start the main thread: {error}");
+            std::process::exit(1);
+        });
+    if let Err(panic) = thread.join() {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+fn daemon_main() {
     init_logging();
     // Before any credential or secret file is read.
     if let Err(error) = ergo_walletd::hardening::disable_core_dumps() {
@@ -138,10 +154,7 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
+    let runtime = match runtime() {
         Ok(runtime) => runtime,
         Err(error) => {
             eprintln!("ergo-walletd: {error}");

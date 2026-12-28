@@ -115,6 +115,10 @@ fn export_embedded_wallet_into(
     for handle in original.list_tables()? {
         let name = handle.name().to_owned();
         if name.starts_with("wallet_") && !supported.contains_key(&name) {
+            // Derived from the boxes, and rebuilt when the copy is opened.
+            if name == WALLET_IMMATURE_BOXES.name() {
+                continue;
+            }
             if matches!(
                 name.as_str(),
                 "wallet_utxo_discovery_job" | "wallet_utxo_discovery_staging"

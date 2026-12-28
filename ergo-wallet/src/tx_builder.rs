@@ -1,6 +1,6 @@
 //! UnsignedTxBuilder: payment requests → unsigned tx.
 
-use crate::box_selector::{BoxSelector, BoxSummary, SelectionTarget};
+use crate::box_selector::{sum_token_entries, BoxSelector, BoxSummary, SelectionTarget};
 use crate::error::WalletError;
 use ergo_primitives::digest::Digest32;
 use ergo_primitives::reader::VlqReader;
@@ -404,6 +404,36 @@ impl<'a> UnsignedTxBuilder<'a> {
             plan,
         ))
     }
+}
+
+/// Refuse a transaction that would destroy tokens nobody asked to burn: every
+/// token the inputs hold must be on the outputs, except for the amounts in
+/// `declared_burn`. `input_entries` are the token entries of the input boxes as
+/// the boxes list them.
+pub fn refuse_undeclared_token_burn(
+    input_entries: impl IntoIterator<Item = ([u8; 32], u64)>,
+    outputs: &[ErgoBoxCandidate],
+    declared_burn: &BTreeMap<[u8; 32], u64>,
+) -> Result<(), WalletError> {
+    let held = sum_token_entries(input_entries)?;
+    let kept = sum_token_entries(
+        outputs
+            .iter()
+            .flat_map(|output| &output.tokens)
+            .map(|token| (*token.token_id.as_bytes(), token.amount)),
+    )?;
+    for (id, held) in held {
+        let kept = kept.get(&id).copied().unwrap_or(0);
+        let declared = declared_burn.get(&id).copied().unwrap_or(0);
+        let lost = held.saturating_sub(kept);
+        if lost > declared {
+            return Err(WalletError::TxBuild(format!(
+                "the transaction would burn {lost} of token {}, but {declared} were requested",
+                hex::encode(id)
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Parse an `ErgoTree` from raw wire bytes.

@@ -15,13 +15,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use ergo_primitives::reader::VlqReader;
-use ergo_ser::ergo_box::read_ergo_box;
 use redb::Database;
 
 use thiserror::Error;
 
-use crate::chain::CommittedTip;
+use crate::chain::{read_output_for_scans, CommittedTip};
 use crate::scan::registry::{Scan, ScanRegistry};
 use crate::wallet::error::WalletStoreError;
 use crate::wallet::store::{RedbWalletStore, WalletStore};
@@ -100,13 +98,9 @@ impl ScanRescanMatcher for WalletScanMatcher {
         boxes
             .iter()
             .map(|bytes| {
-                let mut reader = VlqReader::new(bytes);
-                let ergo_box = read_ergo_box(&mut reader)
-                    .map_err(|error| format!("output box parse failed: {error}"))?;
-                if !reader.is_empty() {
-                    return Err("output box has trailing data".to_string());
-                }
-                Ok(self.registry.matching_scan_ids(&ergo_box))
+                Ok(read_output_for_scans(bytes)?
+                    .map(|ergo_box| self.registry.matching_scan_ids(&ergo_box))
+                    .unwrap_or_default())
             })
             .collect()
     }

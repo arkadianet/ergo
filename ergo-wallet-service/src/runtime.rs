@@ -5,8 +5,6 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use ergo_primitives::digest::ModifierId;
-use ergo_primitives::reader::VlqReader;
-use ergo_ser::ergo_box::{read_ergo_box, serialize_ergo_box};
 use thiserror::Error;
 
 use crate::chain::{
@@ -840,39 +838,28 @@ impl WalletService {
                 let outputs = transaction
                     .outputs
                     .into_iter()
-                    .map(|output| {
-                        let mut reader = VlqReader::new(&output.bytes);
-                        let ergo_box = read_ergo_box(&mut reader).map_err(|error| {
-                            WalletServiceError::InvalidRequest(format!(
-                                "decode output {} of transaction {}: {error}",
-                                hex::encode(output.box_id),
-                                hex::encode(transaction.tx_id)
-                            ))
-                        })?;
-                        let canonical_bytes = serialize_ergo_box(&ergo_box).map_err(|error| {
-                            WalletServiceError::InvalidRequest(format!(
-                                "serialize output {}: {error}",
-                                hex::encode(output.box_id)
-                            ))
-                        })?;
-                        let box_id = ergo_box.box_id().map_err(|error| {
-                            WalletServiceError::InvalidRequest(format!(
-                                "box id for output {}: {error}",
-                                hex::encode(output.box_id)
-                            ))
-                        })?;
-                        if *box_id.as_bytes() != output.box_id
-                            || ergo_box.transaction_id != modifier_id
-                            || ergo_box.index != output.index
-                            || canonical_bytes != output.bytes
+                    .filter_map(|output| {
+                        let read = crate::chain::read_chain_box(&output.bytes, &output.box_id)
+                            .map_err(|error| {
+                                WalletServiceError::InvalidRequest(format!(
+                                    "decode output {} of transaction {}: {error}",
+                                    hex::encode(output.box_id),
+                                    hex::encode(transaction.tx_id)
+                                ))
+                            });
+                        let ergo_box = match read {
+                            Ok(read) => read?,
+                            Err(error) => return Some(Err(error)),
+                        };
+                        if ergo_box.transaction_id != modifier_id || ergo_box.index != output.index
                         {
-                            return Err(WalletServiceError::InvalidRequest(format!(
+                            return Some(Err(WalletServiceError::InvalidRequest(format!(
                                 "chain output identity mismatch at {}:{}",
                                 hex::encode(transaction.tx_id),
                                 output.index
-                            )));
+                            ))));
                         }
-                        Ok(OwnedBlockOutput {
+                        Some(Ok(OwnedBlockOutput {
                             box_id: output.box_id,
                             output_index: output.index,
                             ergo_tree_bytes: ergo_box.candidate.ergo_tree_bytes().to_vec(),
@@ -888,7 +875,7 @@ impl WalletService {
                                     ergo_box.candidate.ergo_tree_bytes(),
                                 ),
                             box_bytes: output.bytes,
-                        })
+                        }))
                     })
                     .collect::<Result<Vec<_>, WalletServiceError>>()?;
                 Ok(RescanTx {

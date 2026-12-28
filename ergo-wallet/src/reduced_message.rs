@@ -341,8 +341,7 @@ impl Preflight {
             SigmaValue::Unevaluated(expr) => self.expr(expr, depth + 1)?,
             SigmaValue::CanonicalBoxBytes {
                 bytes,
-                canonical_bytes,
-                legacy_bytes,
+                written,
                 read_store,
             } => {
                 self.charge(bytes.len())?;
@@ -350,7 +349,9 @@ impl Preflight {
                 if read_store.parsed_box().is_some() {
                     self.charge(bytes.len())?;
                 }
-                for cache in std::iter::once(canonical_bytes).chain(legacy_bytes.iter()) {
+                for cache in
+                    std::iter::once(&written.canonical_bytes).chain(written.legacy_bytes.iter())
+                {
                     match cache {
                         Ok(bytes) => self.charge(bytes.len())?,
                         Err(ergo_ser::error::WriteError::InvalidData(message)) => {
@@ -592,7 +593,7 @@ mod tests {
         entries.insert(
             3,
             (
-                SigmaType::STuple(vec![SigmaType::SInt, SigmaType::SBoolean]),
+                SigmaType::tuple(vec![SigmaType::SInt, SigmaType::SBoolean]),
                 SigmaValue::Coll(CollValue::Values(vec![
                     SigmaValue::Int(42),
                     SigmaValue::Boolean(true),
@@ -602,7 +603,7 @@ mod tests {
         entries.insert(
             8,
             (
-                SigmaType::SColl(Box::new(SigmaType::SBoolean)),
+                SigmaType::coll(SigmaType::SBoolean),
                 SigmaValue::ConcreteCollection {
                     elem_type: Box::new(SigmaType::SBoolean),
                     items: vec![SigmaValue::Boolean(true), SigmaValue::Boolean(false)],
@@ -631,10 +632,10 @@ mod tests {
         for _ in 0..30 {
             sigma = SigmaBoolean::Cand(vec![sigma.clone(), sigma].into());
         }
-        tx.inputs[0]
-            .extension
-            .values
-            .insert(1, (SigmaType::SSigmaProp, SigmaValue::SigmaProp(sigma)));
+        tx.inputs[0].extension.values.insert(
+            1,
+            (SigmaType::SSigmaProp, SigmaValue::SigmaProp(sigma.into())),
+        );
         assert!(
             bytes_to_sign_bounded(&tx, super::super::reduced::MAX_REDUCED_TRANSACTION_BYTES)
                 .is_err()
@@ -647,7 +648,7 @@ mod tests {
         let mut tpe = SigmaType::SInt;
         let mut value = SigmaValue::Int(1);
         for _ in 0..MAX_CONTEXT_DEPTH {
-            tpe = SigmaType::SOption(Box::new(tpe));
+            tpe = SigmaType::option(tpe);
             value = SigmaValue::Opt(Some(Box::new(value)));
         }
         extension.values.insert(0, (tpe, value));

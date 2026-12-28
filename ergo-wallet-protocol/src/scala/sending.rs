@@ -10,14 +10,19 @@ pub struct AssetDto {
     pub amount: u64,
 }
 
-/// One payment target: address + nanoERG value + optional tokens.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// One payment target: address + nanoERG value + optional tokens and
+/// registers.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PaymentRequestDto {
     pub address: String,
     pub value: u64,
     #[serde(default)]
     pub assets: Vec<AssetDto>,
+    /// `R4` to `R9` of the payment box, densely packed: register name to the
+    /// hex of its serialized constant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registers: Option<std::collections::BTreeMap<String, String>>,
 }
 
 /// Hex-encoded bytes of a signed transaction (binary via hex wire shape).
@@ -279,7 +284,7 @@ pub fn node_position_from_str(s: &str) -> Result<Vec<u32>, String> {
 // ---- request/response DTOs ----
 
 /// `POST /wallet/transaction/generate` — build + sign, no submit.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TransactionGenerateRequest {
     pub requests: Vec<PaymentRequestDto>,
@@ -289,6 +294,14 @@ pub struct TransactionGenerateRequest {
     pub data_inputs: Option<Vec<String>>,
     /// Explicit fee in nanoERG (uses MinFee when omitted).
     pub fee: Option<u64>,
+    /// Boxes to spend, as hex of their serialized bytes (the Scala node's
+    /// name and form). An empty list means automatic selection. Not together
+    /// with `inputs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs_raw: Option<Vec<String>>,
+    /// Data-input boxes in the same form. Not together with `dataInputs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_inputs_raw: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -298,13 +311,21 @@ pub struct TransactionGenerateResponse {
 }
 
 /// `POST /wallet/transaction/generateUnsigned` — build only, no sign.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TransactionGenerateUnsignedRequest {
     pub requests: Vec<PaymentRequestDto>,
     pub inputs: Option<Vec<String>>,
     pub data_inputs: Option<Vec<String>>,
     pub fee: Option<u64>,
+    /// Boxes to spend, as hex of their serialized bytes (the Scala node's
+    /// name and form). An empty list means automatic selection. Not together
+    /// with `inputs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs_raw: Option<Vec<String>>,
+    /// Data-input boxes in the same form. Not together with `dataInputs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_inputs_raw: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -323,6 +344,12 @@ pub struct TransactionSignRequest {
     pub hints: Option<TxHintsBagDto>,
     pub inputs: Option<Vec<String>>,
     pub data_inputs: Option<Vec<String>>,
+    /// Serialized boxes under the Scala node's name; they add to `inputs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs_raw: Option<Vec<String>>,
+    /// As `inputs_raw`, for `data_inputs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_inputs_raw: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -335,13 +362,21 @@ pub struct TransactionSignResponse {
 /// Mirrors `TransactionGenerateRequest` per Scala's `sendTransactionR`
 /// (RequestsHolder path: build + sign + verify + submit with explicit
 /// input/dataInput overrides).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TransactionSendRequest {
     pub requests: Vec<PaymentRequestDto>,
     pub inputs: Option<Vec<String>>,
     pub data_inputs: Option<Vec<String>>,
     pub fee: Option<u64>,
+    /// Boxes to spend, as hex of their serialized bytes (the Scala node's
+    /// name and form). An empty list means automatic selection. Not together
+    /// with `inputs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs_raw: Option<Vec<String>>,
+    /// Data-input boxes in the same form. Not together with `dataInputs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_inputs_raw: Option<Vec<String>>,
 }
 
 // ---- boxes/collect DTOs ----
