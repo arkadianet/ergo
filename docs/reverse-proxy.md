@@ -48,7 +48,7 @@ Block port 9099 in the firewall even though it listens only on loopback. Port
 | `/api/v1` script runs and transaction building, per client | 1 per second, bursts of 2 |
 | `/api/v1/batch` per client | 10 per minute |
 | Parallel requests per client | 20 |
-| Parallel requests in total | 500 |
+| Parallel requests in total | 400 |
 | WebSockets per client, and in total | 2, and 12 |
 | Request body | 2 MiB |
 | Time to send headers or a body | 10 seconds |
@@ -91,8 +91,16 @@ To hide one of them, add a `location` that returns `403`.
   everyone then gets `429` from the node for a moment. For more clients, raise
   `refill_per_sec` and `burst` under
   [`[api.limits]`](operator-controls.md), as far as your machine allows.
+- **No shared budget for the Scala-compatible routes.** Behind a local proxy the
+  node does not limit them by itself, so the example's limits are the only ones.
+  `local_reverse_proxy_compat_budget = true` under `[api]` adds one budget for all
+  proxied clients together: 200 tokens per second, bursts of 1000.
 - **16 WebSockets in total.** The node counts sockets by address and sees only
   the proxy. The example stops at 12 so that local tools can still connect.
+- **512 connections to the node.** The node closes connections above
+  [`max_connections`](configuration.md#apihttp). The example stops at 400
+  parallel requests, which leaves room for kept-alive connections and local
+  tools. Raise both together.
 - **Many clients at once.** Per-client limits do not stop a large distributed
   flood. Use a firewall or a protection service for that.
 - **Idle connections.** nginx closes them, but it does not count connections

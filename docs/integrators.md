@@ -1,7 +1,8 @@
 # Guide for exchanges, pools and other services
 
 This guide shows how to follow the chain, detect deposits, send payments and
-mine with this node. It describes version 0.17.0 and only what that version does.
+mine with this node. It describes the version of the node that it came with, and
+only what that version does.
 
 > The node is pre-1.0 alpha software. Do not make it the only source for funds
 > custody. Compare its answers with an independent node, for example with
@@ -18,9 +19,14 @@ The full route reference is served by the node itself: `/swagger/native` for the
   Address, balance and token queries need it. Following blocks does not.
 - Keep the API on loopback or a private network. For anything public, see
   [the reverse proxy guide](reverse-proxy.md).
-- Local clients have no request limit on `/api/v1`. Other clients get 20
-  ordinary requests per second for each address, with bursts of 40, and `429`
-  above that.
+- Clients on the same machine have no request limit. Any other address gets 20
+  ordinary requests per second on `/api/v1`, with bursts of 40, and 200 on the
+  Scala-compatible routes, with bursts of 1000. Above that the answer is `429`.
+  Large reads count as several requests. A Scala-compatible request with an
+  [API key](configuration.md#apisecurity) is not counted.
+  [`[api.limits]`](configuration.md#apilimits-and-apireadiness) changes the values.
+- The node closes a connection that is idle for 75 seconds, and accepts 128
+  connections from one other address. Let your HTTP client reconnect.
 - Privileged routes need an [API key](configuration.md#apisecurity) in the
   `api_key` header.
 
@@ -128,7 +134,7 @@ node checks and sends it.
    such as [Fleet](https://github.com/fleet-sdk/fleet) or
    [sigma-rust](https://github.com/ergoplatform/sigma-rust). Use the current
    height and the fee estimate below. The node's own builder,
-   `POST /api/v1/transactions/build`, always answers `503` in 0.17.0.
+   `POST /api/v1/transactions/build`, always answers `503`.
 2. Sign with your own software. Store the signed bytes and the `tx_id` before
    you send, so that a crash cannot make you pay twice. Signing does not change
    the `tx_id`.
@@ -254,4 +260,4 @@ and [Lithos](lithos.md).
 - Back up as described in [operating the node](operating.md#data-directory-layout-and-backup).
 - Read [known limitations](compatibility.md#known-limitations). In particular,
   `GET /api/v1/tokens`, `GET /api/v1/voting/candidate` and
-  `POST /api/v1/transactions/build` always answer `503` in 0.17.0.
+  `POST /api/v1/transactions/build` always answer `503`.
