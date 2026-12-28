@@ -15,8 +15,8 @@ The full route reference is served by the node itself: `/swagger/native` for the
 
 ## Setup
 
-- Use the default archive mode with the indexer: `[indexer] enabled = true`.
-  Address, balance and token queries need it. Following blocks does not.
+- Use the default archive mode. Crediting deposits and tracking payments need no more.
+  Address, balance and token queries need the indexer: `[indexer] enabled = true`.
 - Keep the API on loopback or a private network. For anything public, see
   [the reverse proxy guide](reverse-proxy.md).
 - Clients on the same machine have no request limit. Any other address gets 20
@@ -30,7 +30,8 @@ The full route reference is served by the node itself: `/swagger/native` for the
 - Privileged routes need an [API key](configuration.md#apisecurity) in the
   `api_key` header.
 
-Wait until both of these are true before you trust any answer:
+Wait for the first of these before you trust any answer, and for both before you use
+answers of the index:
 
 ```sh
 curl -s http://127.0.0.1:9099/api/v1/node/readiness    # 200 and "ready":true
@@ -52,191 +53,251 @@ your health check, and stop crediting deposits while it fails.
 
 The Scala-compatible routes have their own shapes and use JSON numbers for amounts.
 
-## Follow the chain and detect deposits
+## Follow the chain and credit deposits
 
-Keep a table of the blocks you processed, with height and id, and store the
-deposits you found together with their block. Always start at the node's tip and
-look back. A reorg can replace your newest block without adding a block above
-it, and the new tip can even be lower, so waiting for the next block is not enough.
+These rules must hold at any moment, also when the node or your own service dies:
 
-For the first row, choose a block below which you expect no reorg:
-`GET /api/v1/chain/blocks/at-height/{height}`, first entry of `items`. The loop
-finds deposits in the blocks above it.
+- Every deposit is credited once: only from a block that is an ancestor of the node's
+  applied tip, and only with enough confirmations.
+- When a reorg replaces that block, the credit is taken back once, also when the
+  customer has already used it. If the payment comes back in another block, it is
+  credited again.
+- No deposit is missed, however long either side was away.
 
-Then repeat every few seconds:
+[`deposit_client.py`](examples/deposit_client.py) follows them. It is one file that
+needs only Python, and it is tested against a recorded private chain with real
+reorgs, with a crash at every request and every database statement. Use it, or
+port it with its test, instead of writing the loop from memory.
 
-1. Check `readiness`. While it answers `503`, change nothing in this round. A
-   node that catches up can report an old tip.
-2. Read `best_full_block` in `GET /api/v1/node/tip`. This block and its
-   ancestors are the main chain.
-3. Find the newest row that is on the main chain. Begin with the tip's `height`
-   and `header_id`. If your table has this id at this height, you found it.
-   Otherwise read `GET /api/v1/chain/blocks/{header_id}`, keep the block for
-   step 5, and go on with its `parent_id`, one height lower.
-4. **Undo every row above the one you found**, also when step 3 kept no block:
-   delete the row and its deposits, and take back credits that you gave for them.
-5. Process the blocks from step 3, oldest first, and add a row for each. In each
-   transaction, check `outputs[]`: every output has `address`, `value`, `assets`,
-   `box_id` and `output_index`. Record a deposit by its `box_id`, which is unique.
-6. Your newest row is now the tip from step 2. Only now credit deposits that
-   have enough confirmations.
-
-Store the changes of steps 4 to 6 in one database transaction. If a request
-fails, drop the round and start again at step 1. A block looks like this:
-
-```json
-{
-  "header_id": "c9b205a9…", "height": 1944700, "parent_id": "…",
-  "transactions": [{
-    "tx_id": "fe756d21…",
-    "outputs": [{
-      "box_id": "8f6e61bc…", "address": "9…", "value": "1000000000",
-      "assets": [{"token_id": "20fa2bf2…", "amount": "1"}],
-      "output_index": 0, "creation_height": 1944700
-    }]
-  }]
-}
+```sql
+CREATE TABLE blocks (            -- the applied chain, one row per height, without gaps
+  height INTEGER PRIMARY KEY, header_id TEXT NOT NULL UNIQUE);
+CREATE TABLE addresses (address TEXT PRIMARY KEY, customer TEXT NOT NULL);
+CREATE TABLE deposits (          -- only deposits in a block of the table above
+  box_id TEXT NOT NULL, asset TEXT NOT NULL,             -- 'ERG' or a token id
+  amount INTEGER NOT NULL, customer TEXT NOT NULL, tx_id TEXT NOT NULL,
+  height INTEGER NOT NULL REFERENCES blocks,
+  credited INTEGER NOT NULL DEFAULT 0,                   -- 0 or 1
+  PRIMARY KEY (box_id, asset));
+CREATE TABLE ledger (            -- append only; a balance is the sum of its rows
+  entry INTEGER PRIMARY KEY, customer TEXT NOT NULL, asset TEXT NOT NULL, amount INTEGER NOT NULL,
+  kind TEXT NOT NULL,                                    -- 'deposit', 'reversal' or 'payment'
+  reference TEXT NOT NULL,                               -- box id or payment number
+  reviewed INTEGER NOT NULL DEFAULT 1);                  -- 0: a reversal nobody has looked at
+CREATE TABLE payments (
+  payment TEXT PRIMARY KEY,                              -- your number for the customer's request
+  address TEXT NOT NULL, asset TEXT NOT NULL, amount INTEGER NOT NULL,
+  guard TEXT UNIQUE);                                    -- box that every transaction of it spends
+CREATE TABLE payment_inputs (box_id TEXT PRIMARY KEY, payment TEXT NOT NULL REFERENCES payments);
+CREATE TABLE transactions (
+  tx_id TEXT PRIMARY KEY, payment TEXT NOT NULL REFERENCES payments,
+  signed BLOB NOT NULL, stored_at INTEGER NOT NULL,      -- height of the newest row at that time
+  height INTEGER REFERENCES blocks);                     -- NULL: not in a block of the table above
 ```
 
-Notes on the loop:
+`blocks` is your copy of the applied chain. A deposit exists only together with its
+block, and `credited` changes only together with a row in `ledger`. Keep all rows.
 
-- A payment from a replaced block usually comes back in another block, with the
-  same `box_id`. Step 5 then records it again, and its confirmations start anew.
-- Keep at least the newest 1000 rows. The node itself follows a reorg of at most
-  [`keep_versions`](configuration.md#node) blocks, 200 by default. If step 3 reaches a
-  height below your oldest row, stop and find out why.
-- If you are far behind, step 3 collects too many blocks. Then use the first
-  entry of `at-height` for a height 500 above your newest row, and below the tip,
-  in place of the tip. Do steps 3 to 5 and skip step 6 in such a round.
+One round, repeated every few seconds:
 
-Do not use these answers to decide whether a block is on the main chain:
+1. **Ask whether the node is ready.** `GET /api/v1/node/readiness`. Unless it answers
+   `200`, end the round without any change.
+2. **Read the tip.** Take `best_full_block` from `GET /api/v1/node/tip`: `height` and
+   `header_id`. The applied chain is this block and its ancestors.
+3. **Walk back to a block that you have.** If `blocks` holds this id at this height,
+   stop. If not, remember the block, read `GET /api/v1/chain/headers/{header_id}` and
+   go on with its `parent_id`, one height lower. If you reach the height of your first
+   row and it holds another id, call a person. If the tip itself is one of your rows, no block was replaced, even when
+   you have rows above it: a node reports a lower tip for a moment while it switches
+   to another branch or after a crash. Leave those rows alone.
+4. **Undo what was replaced.** If step 3 remembered a block and you have rows above the
+   one it stopped at, then in one transaction: write a `reversal` with the negative
+   amount for each credited deposit in those rows, delete the deposits, set `height`
+   of your payments' transactions there to `NULL`, and delete the rows.
+5. **Read the remembered blocks, oldest first.** For each one,
+   `GET /api/v1/chain/blocks/{header_id}/transactions`. In one transaction, add its row, a
+   deposit for every output to an address in `addresses`, and the `height` of your
+   payments' transactions that it contains. One database transaction can store many
+   blocks, but never a part of one.
+6. **Credit.** Read the tip again. If it is not the one from step 2, start over. In one
+   transaction, write a `deposit` row to `ledger` for each deposit with
+   `credited = 0` and `tip height - height + 1` of at least your number of
+   confirmations, and set `credited = 1`. Skip this step and the next one while a
+   reversal waits for a [person](#when-a-credit-is-taken-back).
+7. **Send payments** that are in no block, as [described below](#send-a-payment).
 
-- `GET /api/v1/chain/blocks/{header_id}` also returns replaced blocks, and the
-  `confirmations` of their outputs only compare heights.
-- `GET /api/v1/chain/blocks/at-height/{height}` lists every block id known at a
-  height, replaced ones included. Above the tip, all of them can be replaced
-  blocks. Up to the tip, the first one is on the best header chain, whose newest
-  blocks the node may not have checked yet.
+Each transaction in steps 4 to 6 first checks that the newest row is still the one that
+the round knows, so a second copy of your service cannot interfere. If a request fails
+or the process dies, start again at step 1; every transaction leaves the tables in a
+state from which the next round goes on.
 
-Things to decide in your own code:
+Why this is enough: a block id is the hash of the header, the header contains the id of
+its parent, and the node applies a block only on top of its parent. So the one answer in
+step 2 fixes the whole chain below it, and blocks read later belong to it even if the
+node switches branches meanwhile. The next round notices the switch.
 
-- **Confirmations.** The block that contains the transaction counts as the
-  first confirmation in this guide: `tip height - block height + 1`. The
-  `confirmations` field in REST answers is one less, because it counts only the
-  blocks above it. Choose the number by the value at risk.
-- **One payment, several outputs.** One transaction can pay you in more than one
-  output, and one address can receive many times. Do not key deposits by
-  transaction id or by address.
-- **Tokens.** An output can carry tokens that you did not expect. Every output
-  also holds a small amount of ERG. Credit only token ids that you support.
-- **Memos.** Ergo has no memo field. Give each customer their own address.
+The answer of step 5 looks like this. Amounts are strings, and an output can list the
+same token twice.
 
-### Confirm that a transaction is in a block
+```json
+{"items": [{
+  "tx_id": "fe756d21…",
+  "inputs": [{"box_id": "77c1…"}],
+  "outputs": [{
+    "box_id": "8f6e61bc…", "address": "9…", "value": "1000000000",
+    "assets": [{"token_id": "20fa2bf2…", "amount": "1"}], "output_index": 0
+  }]
+}]}
+```
 
-`GET /api/v1/light/membership-proof?header_id=…&tx_id=…` returns a Merkle proof
-that you can check against the header's `transactions_root`. It proves that the
-block contains the transaction, not that the block is on the main chain. Use a
-`header_id` from your table.
+### First start and long pauses
 
-## Balances and history of an address
+- **First start.** Store one block as the first row, reached by the walk of step 3. The
+  loop finds deposits in the blocks above it. The client takes a block 720 blocks below
+  the tip, or the height that you give: one below the first payment you expect.
+- **New addresses.** Save an address before a customer sees it. Payments in blocks that
+  were already read are not found later.
+- **After a pause** the same round catches up. It needs two requests for each missed block.
+  With node and client on one machine, a week of mainnet took about 100 seconds. From
+  another machine, the request limit sets the pace.
 
-These need the indexer. Use them for display and checks, not to credit: the index
-follows a reorg a moment after the tip, and `status` says `caughtUp` until then.
+### Do not use for crediting
 
-| Request | Returns |
+- `GET /api/v1/chain/blocks/at-height/{height}` and the lists of blocks and headers. They
+  show the best *header* chain, whose newest blocks the node may not have checked yet.
+  Above its tip, `at-height` can list only replaced blocks.
+- The `confirmations` in the answers. They only compare heights, also for replaced blocks,
+  and are one less than the number in step 6.
+- Anything from the search index (`/addresses`, `/boxes`, `/transactions/{tx_id}`) and from
+  the mempool. The index follows a reorg a moment after the tip, and says `caughtUp` until then.
+
+### Decide before you start
+
+- **Confirmations.** Choose the number by the value at risk. The client uses 30, about
+  one hour. For large deposits, use more.
+- **Tokens.** Credit only token ids that you support. Every output also holds some ERG.
+- **Addresses.** Ergo has no memo field. Give each customer their own address from your
+  wallet. Use P2PK addresses, which start with `9` on mainnet: the node shows an output to a
+  P2SH address in another form, so it would never match.
+- **Collecting deposits.** Move deposits to an address that no customer has, and never pay
+  a customer's address directly from a deposit. The client therefore ignores outputs
+  of a transaction that spends a deposit. This also covers storage rent: after four years
+  a miner may charge a box and create it again at the same address, which is no new money.
+- **Other systems.** If balances live elsewhere, copy the `ledger` rows there in order and
+  use `entry` to ignore repeats.
+
+### When a credit is taken back
+
+The reorg was deeper than your number of confirmations. The client keeps following the
+chain, but credits and payments wait until a person has looked:
+
+1. Find out why. Compare with a second node, and consider more confirmations.
+2. If `deposits` has the box again, the payment is in the new chain and is credited again by
+   itself. If not, the money may never come: its sender can have spent it elsewhere.
+3. If the customer already used the money, the balance is negative. Only you can decide:
+   hold the account until the money arrives, claim it, or carry the loss. A payment to that
+   customer which is in no block yet can still be [cancelled](#pay-again-or-cancel). Store
+   the cancelling transaction now: the client sends only the newest one of a payment.
+4. `deposit_client.py deposits.db status` lists the reversals with their entry numbers. Run
+   `deposit_client.py deposits.db reviewed ENTRY` with the last one that you looked at.
+
+### When to call a person
+
+| What happens | What the client does |
 |---|---|
-| `GET /api/v1/addresses/{address}/balance` | `confirmed`, and `unconfirmed` for what the mempool would add |
-| `GET /api/v1/boxes/unspent/by-address/{address}` | Unspent boxes |
-| `GET /api/v1/addresses/{address}/transactions?sort=asc` | Transactions, oldest first |
-
-Use `sort=asc` when you read a whole history. The default is newest first, and
-there a new transaction moves the others, so a page can repeat an entry. Remove
-duplicates by `tx_id`. A reorg can also change the last entries, so read the
-most recent ones again.
-
-`unconfirmed` can disappear. Never credit it.
+| The first row is not in the node's chain, or a reorg would undo more than 200 blocks, which the node does not follow with its default [`keep_versions`](configuration.md#node) | Stops and changes nothing. Check the node, its network and the database. |
+| A credit is taken back | Follows the chain, but neither credits nor pays |
+| A payment is in no block after 100 blocks | Warns and goes on sending it |
+| The newest row of `blocks` stays the same for 30 minutes | Repeats the round. Set an alert for this yourself. |
 
 ## Send a payment
 
-The node holds no keys. There are two ways to sign.
+The node holds no keys. Sign with the wallet daemon or with your own software.
 
-**With the wallet daemon.** `ergo-walletd` keeps an encrypted seed, signs, and
-sends through your node. See [wallet setup](wallet-setup.md).
+A signed transaction stays valid until one of its inputs is spent in a block. **No error,
+timeout or `unknown` status proves that it failed**: another node can still have it. So
+never "pay again". Instead:
 
-**With your own signer.** Your software builds and signs the transaction, and the
-node checks and sends it.
-
-1. Read your unspent boxes and build an unsigned transaction with an Ergo SDK,
-   such as [Fleet](https://github.com/fleet-sdk/fleet) or
-   [sigma-rust](https://github.com/ergoplatform/sigma-rust). Use the current
-   height and the fee estimate below. The node's own builder,
-   `POST /api/v1/transactions/build`, always answers `503`.
-2. Sign with your own software. Store the signed bytes and the `tx_id` before
-   you send, so that a crash cannot make you pay twice. Signing does not change
-   the `tx_id`.
-3. Send the signed bytes in binary form:
+1. Store the customer's request under your own payment number and take the amount off the
+   balance, in one transaction. The same request again changes nothing.
+2. Build and sign a transaction, but do not send it. Use only boxes that have enough
+   confirmations and are not in `payment_inputs`. Send the change to an address of
+   yours that no customer has. The change can be used once this payment has enough
+   confirmations, so keep several boxes.
+3. Test it with `POST /api/v1/transactions/check`. It must answer `200` and your `tx_id`.
+4. Store `tx_id`, the signed bytes and the input ids in one transaction. The first input
+   becomes the payment's `guard`.
+5. Only now send the stored bytes. Step 7 of the round does this, and repeats it for each
+   new tip until one of your `blocks` contains the transaction:
 
    ```sh
    curl -s http://127.0.0.1:9099/api/v1/transactions/submit \
      -H 'Content-Type: application/octet-stream' --data-binary @signed.bin
    ```
 
-   `200` returns the `tx_id`. **No other answer proves that the payment failed.**
-   After any error or a lost connection, read the
-   [status](#track-it) of the `tx_id` before you do anything else:
+   The answer never decides anything. A transaction that is already in the mempool
+   gives `400` with `bad_request`, one that has confirmed gives `unresolved_input`, and a
+   node that is busy or still syncing refuses good transactions too.
+6. The payment is final when its block has enough confirmations. If a reorg replaces the
+   block first, step 4 of the round puts the payment back among those that are sent.
 
-   - `pending` or `confirmed`: the payment is on its way. Do not pay again.
-   - `unknown`: fix the cause if you can, wait, and send the **same** bytes again.
+If your service dies before step 4, nobody has seen the transaction: build another one.
+After step 4, only the stored bytes are sent.
 
-   A `400` needs the same care as a `503`. Sending a transaction that is already
-   in the mempool gives `400` with the reason `bad_request`. So do temporary
-   conditions: the node is still syncing, its mempool is full, or its
-   validation budget for this block is used up. `unresolved_input` is also the
-   answer for a transaction that has already confirmed, because its inputs are
-   spent. `detail` sometimes says more, and is often empty. Record the whole
-   answer.
+### Pay again or cancel
 
-   `POST /api/v1/transactions/check` runs the same checks without sending, and
-   its `400` has the same limits.
+To replace a transaction, for example because its fee is too low, sign another one for the
+same payment that also **spends the `guard`**, and store it next to the first. Two
+transactions that spend one box can never both be in the chain. Keep watching both. The
+node takes the second only if it pays a higher fee.
 
-`POST /transactions` accepts signed transactions as JSON in the Scala form.
+To cancel, do the same with a transaction that pays yourself. Give the customer the money
+back only when that one is final.
 
-Build the next payment only from boxes that no pending payment uses.
+If the guard itself was spent by a transaction that is not one of this payment, and that one
+is final, the payment can never confirm. Only then give the money back and start a new payment.
+`GET /api/v1/boxes/{box_id}` shows `spent_by`; check it against a second node.
 
-### Track it
+After you restore an older copy of your database, it lacks the latest payments and
+credits. Before you go on, compare it with the transactions of your payment address and with
+every system that received `ledger` rows.
 
-`GET /api/v1/transactions/{tx_id}/status` returns one of:
+### Build and sign
 
-| `state` | Meaning |
+**With the wallet daemon** ([setup](wallet-setup.md)):
+`POST /api/v1/wallet/transactions/build` with
+`"inputs": {"type": "auto", "minConfirmations": 30, "excludeBoxIds": [...]}` returns
+`unsignedTransaction` and `inputsSelected`. `POST /api/v1/wallet/transactions/sign` returns
+the signed bytes and `txId`. Do not use the calls that also send, such as
+`/wallet/payment/send`: if their answer is lost, you do not know what was sent.
+
+**With your own signer:** an Ergo SDK such as [Fleet](https://github.com/fleet-sdk/fleet) or
+[sigma-rust](https://github.com/ergoplatform/sigma-rust) builds and signs.
+`GET /api/v1/boxes/unspent/by-address/{address}` lists your boxes. This use of the index is
+safe: a wrong answer can only give a transaction that no block accepts. The node's own
+builder, `POST /api/v1/transactions/build`, always answers `503`.
+
+`GET /api/v1/transactions/fee-estimate?target_blocks=3&tx_size_bytes=400` returns
+`recommended_fee`.
+
+## Look things up for people
+
+These answers need the index. Use them for display and support, not to credit or to decide
+about a payment.
+
+| Request | Returns |
 |---|---|
-| `pending` | In this node's mempool. `pool` shows its rank and an estimate. |
-| `confirmed` | In a block. Has `inclusion_height`, `header_id` and `confirmations`. |
-| `unknown` | Neither. It may have been dropped, or never arrived. |
+| `GET /api/v1/addresses/{address}/balance` | `confirmed`, and `unconfirmed` for what the mempool would add |
+| `GET /api/v1/addresses/{address}/transactions?sort=asc` | Transactions, oldest first. With the default order, a new one moves the others between pages. |
+| `GET /api/v1/transactions/{tx_id}/status` | `pending`, `confirmed` with `inclusion_height` and `header_id`, or `unknown` |
 
-`confirmed` needs the indexer. While the indexer is off or catching up, a
-confirmed transaction also shows as `unknown`, so first check that
-`/api/v1/indexer/status` says `caughtUp` and that its `indexedHeight` and
-`fullHeight` are equal. Without the indexer, look for the `tx_id` in the blocks
-that you follow.
-
-Right after a reorg, `confirmed` can still name a replaced block. Treat a payment
-as final only when its `header_id` is in your table and has enough confirmations.
-
-`unknown` does not mean that the payment failed. Another node may still have the
-transaction. Send the same signed bytes again. To pay with a new transaction,
-whatever the last answer was, make it spend at least one of the same boxes, so
-that only one can confirm.
-
-A confirmed transaction can return to `pending` or `unknown` after a reorg.
-
-`GET /api/v1/transactions/fee-estimate?target_blocks=3&tx_size_bytes=400`
-returns `recommended_fee`.
+`GET /api/v1/light/membership-proof?header_id=…&tx_id=…` returns a Merkle proof that a block
+contains a transaction. It does not prove that the block is in the applied chain.
 
 ## Get events instead of polling
 
-`GET /api/v1/ws` is a WebSocket. Use it to learn that something changed, then
-read the change through REST. Messages can be lost while you are disconnected,
-so keep the block loop above as the source of truth.
+`GET /api/v1/ws` is a WebSocket. Use it to start a round at once instead of after a few
+seconds. Messages can be lost, so the round above stays the only source of truth.
 
 The node greets you, and you subscribe:
 
@@ -294,8 +355,9 @@ and [Lithos](lithos.md).
 
 ## Running it in production
 
-- Run two nodes. Treat a difference in block ids at the same height as an
-  incident, and stop crediting deposits until you understand it.
+- Run two nodes. Follow the second one with its own copy of the client and its own
+  database, and compare the two ledgers. If they differ for longer than a few blocks,
+  stop withdrawals until you understand it.
 - Install the [alert rules](metrics.md).
 - Back up as described in [operating the node](operating.md#data-directory-layout-and-backup).
 - Read [known limitations](compatibility.md#known-limitations). In particular,
