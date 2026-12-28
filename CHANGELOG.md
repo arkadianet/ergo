@@ -20,6 +20,8 @@ A node started from a NiPoPoW proof and a UTXO snapshot now syncs through to the
 
 The REST API gets connection deadlines, a request budget on its Scala-compatible routes and size limits on `/blockchain` pages. Config keys that have no effect are named at startup.
 
+The dashboard shows what the node is doing while it syncs, follows the system's light or dark setting and uses far less data.
+
 Upgrade notes:
 
 - A config that started 0.17.0 starts this version. Look for `unknown key in the config file` in the log: such a key never had an effect.
@@ -32,6 +34,8 @@ Upgrade notes:
 - **`[api.http]`: deadlines and caps for API connections.** The listener closes a connection that does not finish its headers in 15 s or its body in 60 s, does not start its next request in 75 s, or reads nothing of a response for 300 s. It holds at most 512 connections, 128 per client address other than loopback. Connections used to stay open as long as the client kept them, in any number. Requests being answered, WebSockets and downloads that make progress have no deadline.
 - **A request budget per client address on the Scala-compatible routes.** `/info`, `/blocks*`, `/blockchain/*`, `/transactions*`, `/utxo/*`, `/peers/*`, `/nipopow/*`, `/script/*`, `/utils/*` and `/emission/*` answer `429` with `Retry-After` above it, and a read that asks for many rows costs more. `[api.limits] compat_refill_per_sec` (200) and `compat_burst` (1000) set the size. Loopback clients, requests with a configured `api_key`, and the key-gated routes, `/mining/*` included, are not charged. `[api] local_reverse_proxy_compat_budget = true` charges the clients behind a local reverse proxy, as one.
 - **Work and size budgets for `/blockchain` pages.** `[api] max_index_scan_rows` (5,000,000) limits the index entries an unspent page examines, `max_storage_rent_rows` (1,000,000) the boxes in a storage-rent height range, and `max_index_response_bytes` (64 MiB) the size of a page. A request above one answers `400` naming the setting. On mainnet this refuses the unspent page of the miner fee contract and storage-rent ranges reaching more than about a year ahead.
+- **The dashboard's Overview names the running sync step**: headers, state snapshot, blocks or search index, with its count, speed and time left. The header target is the median height peers report, or an estimate from block times. Genesis sync used to show "applying historical blocks" at 0% while headers arrived, and a snapshot download showed no progress and then a sync stall.
+- **A "Follow system" theme, now the default** for a browser without a saved choice. The wallet daemon's page follows the system too.
 
 ### Changed
 
@@ -42,6 +46,11 @@ Upgrade notes:
 - **`/info` reports `isExplorer: true` when the extra index is enabled and has not halted**, also while it is syncing. It was always `false`.
 - **The systemd unit for `ergo-node` is hardened.** It drops all capabilities, filters system calls, restricts namespaces and raises the open-file limit to 65,536. A listen port below 1024 now needs a drop-in, shown in the deployment guide.
 - **`ergo-node init` enables the daily rotating log** in `<data_dir>/logs`, 14 files kept. Existing configs are not affected.
+- **The dashboard loads and polls far less.** An untouched Overview of a synced node downloads well under 1 KB per second instead of about 30 KB. `/api/v1/*`, the storage-rent pages and the dashboard's files are compressed with gzip for clients that offer it, scripts and stylesheets are sent again only when they changed, and a hidden tab asks nothing. The other Scala-compatible routes answer as before.
+- **The Peers and Mining pages list the first 15 peers and 10 miners** with buttons for more. Pool addresses with the same name count as one miner. A peer's height is marked only when it is five or more blocks behind.
+- **The Wallet page starts with setting up a wallet**, with commands that hold this node's address and network. Moving a wallet from an earlier release is a collapsed section. The Mining page shows the settings to change while mining is off.
+- **The dashboard's content security policy no longer allows inline styles, plugins or `<base>`.**
+- **"Deferring far-ahead orphan header" is logged at debug.** It is expected during a first sync and filled the log with warnings.
 
 ### Fixed
 
@@ -65,6 +74,9 @@ Upgrade notes:
 - **`ergo-node` and `ergo-walletd` no longer write color codes into redirected output or the journal**, and they honor `NO_COLOR`.
 - **A peer that advertises an `https` REST URL is logged at debug** instead of raising a warning. Malformed URLs still warn once.
 - **The release archive contains the wallet setup, Lithos, events and miner operator control guides** that messages from the binaries refer to.
+- **The dashboard reports a stopped sync only after watching the step stand still**, names error answers and the request limit instead of a lost connection, and shows one state for the search index everywhere.
+- **Dashboard text is readable in every theme**: contrast meets WCAG AA, nothing is smaller than 11 px, and peer details are no longer cut off. Characters that reorder or hide text are removed from peer names.
+- **The wallet daemon's page explains refusals** instead of showing codes such as `node_unavailable`, and shows the locked wallet at once.
 - **Documentation:** README memory and disk figures, mode status (Modes 3, 4 and 5 are Partial) and the wallet description are updated. The release quickstart no longer shows `--reward wallet`, which `ergo-node init` rejects. `/api/v1/health` is described as `200` during the initial sync too; use `/api/v1/node/readiness` to decide whether to send traffic.
 
 ## [0.17.0] - 2026-12-17

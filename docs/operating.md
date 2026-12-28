@@ -601,7 +601,10 @@ target of the header step is the median height that peers report, or an estimate
 from block times when fewer than three report one. The page reports a stopped
 sync only after it has itself watched the step without progress: one minute when
 the node's `sync_state` is `stalled`, three minutes otherwise. A hidden tab makes no
-requests, and an untouched one polls less often. Notable endpoints
+requests, and an untouched one polls less often. An answer with an error code is
+named as such, and a `429` as the request limit; neither counts as a lost
+connection. The dashboard's reads are compressed when the browser offers gzip, and
+its scripts and stylesheets are sent again only after an update. Notable endpoints
 the dashboard surfaces and operators can poll directly:
 `GET /api/v1/events` (the bounded node event ring, up to 512 buffered
 entries), `GET /api/v1/indexer/status` (indexer self-repair progress), and
