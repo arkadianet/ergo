@@ -548,8 +548,9 @@ impl<'a> OperandTypes<'a> {
 /// place. Each node is tested before descending: Scala strips one level per
 /// pass, and collapsing chains to their fixed point would hide lost cast
 /// targets or a writer that removes several levels in one pass. Collects in
-/// `rebound` the ids of bindings whose right-hand side lost a cast; returns
-/// whether `expr` lost one.
+/// `rebound` the ids of bindings whose right-hand side lost a cast that can
+/// change its type; returns whether `expr` lost one. The cast on a `ByIndex`
+/// index cannot: the type of `ByIndex` is its collection's item type.
 fn strip_written_casts(expr: &mut Expr, rebound: &mut std::collections::HashSet<u32>) -> bool {
     let mut stripped = false;
     if let Expr::Op(IrNode {
@@ -569,9 +570,11 @@ fn strip_written_casts(expr: &mut Expr, rebound: &mut std::collections::HashSet<
         Payload::ValDef { id, .. } | Payload::FunDef { id, .. } => Some(*id),
         _ => None,
     };
+    // `children_mut` gives a `ByIndex` input, index and default, in order.
+    let index_at = matches!(node.payload, Payload::ByIndex { .. }).then_some(1);
     let mut below = false;
-    for child in children_mut(node) {
-        below |= strip_written_casts(child, rebound);
+    for (at, child) in children_mut(node).into_iter().enumerate() {
+        below |= strip_written_casts(child, rebound) && Some(at) != index_at;
     }
     if below {
         rebound.extend(binding);
@@ -975,6 +978,52 @@ fn box_write_exceeds_depth(value: &SigmaValue, level: usize, tree_version: u8) -
     }
 }
 
+/// Whether an extension value, read as the expression at `depth`, keeps an item
+/// as an expression with a Boolean leaf at depth 109. Written as a constant,
+/// that leaf's data read adds a level, as in a script (see the `ErgoTree`
+/// `has_depth_expanding_write`); sigma-state 6.0.7 writes the same bytes and
+/// rejects them at the same limit.
+fn stored_leaf_at_depth_limit(value: &SigmaValue, depth: usize) -> bool {
+    match value {
+        SigmaValue::Coll(CollValue::Values(items))
+        | SigmaValue::Tuple(items)
+        | SigmaValue::ConcreteCollection { items, .. } => items
+            .iter()
+            .any(|item| stored_leaf_at_depth_limit(item, depth + 1)),
+        SigmaValue::Unevaluated(expr) => {
+            let mut stack = vec![(expr.as_ref(), depth)];
+            while let Some((expr, depth)) = stack.pop() {
+                if depth == 109
+                    && matches!(
+                        expr,
+                        Expr::Const {
+                            tpe: SigmaType::SBoolean,
+                            ..
+                        }
+                    )
+                {
+                    return true;
+                }
+                // Packed as bits, so these leaves are not written one by one.
+                let packed = matches!(expr, Expr::Op(node)
+                    if ergo_ser::opcode::concrete_bool_collection(node).is_some()
+                        || matches!(&node.payload, Payload::Two(a, b)
+                            if ergo_ser::opcode::relation2_bool_pair(node.opcode, a, b).is_some()));
+                if packed {
+                    continue;
+                }
+                stack.extend(
+                    ergo_ser::opcode::children(expr)
+                        .into_iter()
+                        .map(|child| (child, depth + 1)),
+                );
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 // Explicit views preserve every other field, including private wire caches.
 // No rebuilding via serializers: doing so would hide codec bugs.
 macro_rules! view {
@@ -1117,7 +1166,7 @@ view!(
         .collect(),
     false,
     None,
-    false,
+    v.values.values().any(|(_, value)| stored_leaf_at_depth_limit(value, 0)),
     probe => v.values
         .values()
         .any(|x| x.holds(probe))
@@ -1135,7 +1184,7 @@ view!(
     v.extension().retained_boxes(),
     false,
     None,
-    false,
+    v.extension().has_depth_expanding_write(),
     probe => v.extension().holds(probe)
 );
 view!(
@@ -1147,7 +1196,7 @@ view!(
     v.spending_proof.retained_boxes(),
     false,
     None,
-    false,
+    v.spending_proof.has_depth_expanding_write(),
     probe => v.spending_proof.holds(probe)
 );
 view!(
@@ -1159,7 +1208,7 @@ view!(
     v.extension.retained_boxes(),
     false,
     None,
-    false,
+    v.extension.has_depth_expanding_write(),
     probe => v.extension.holds(probe)
 );
 view!(
@@ -1238,7 +1287,7 @@ view!(
     },
     v.output_candidates.has_pending_upcast_strip(),
     None,
-    v.output_candidates.has_depth_expanding_write(),
+    v.inputs.has_depth_expanding_write() || v.output_candidates.has_depth_expanding_write(),
     probe => v.inputs.holds(probe) || v.output_candidates.holds(probe)
 );
 view!(
@@ -1262,7 +1311,7 @@ view!(
     },
     v.output_candidates.has_pending_upcast_strip(),
     None,
-    v.output_candidates.has_depth_expanding_write(),
+    v.inputs.has_depth_expanding_write() || v.output_candidates.has_depth_expanding_write(),
     probe => v.inputs.holds(probe) || v.output_candidates.holds(probe)
 );
 view!(

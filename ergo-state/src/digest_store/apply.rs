@@ -180,6 +180,9 @@ impl crate::backend::HeaderSectionStore for DigestStateStore {
     fn get_header_id_at_height(&self, height: u32) -> Result<Option<[u8; 32]>, StateError> {
         self.headers.get_header_id_at_height(height)
     }
+    fn popow_chain_id_at_height(&self, height: u32) -> Result<Option<[u8; 32]>, StateError> {
+        self.headers.popow_chain_id_at_height(height)
+    }
     fn get_block_section(&self, modifier_id: &[u8; 32]) -> Result<Option<Vec<u8>>, StateError> {
         // No persist pipeline to drain — the digest store commits header
         // and section writes synchronously, unlike the UTXO backend's

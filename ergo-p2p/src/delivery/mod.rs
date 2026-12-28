@@ -27,6 +27,10 @@ use std::time::{Duration, Instant};
 
 use crate::peer::PeerId;
 
+mod late;
+
+use late::{LateAllowances, LateState};
+
 /// Identity of a tracked modifier: `(modifier type id, modifier id)`.
 ///
 /// Every map in the tracker is keyed by both parts, so an id announced or
@@ -66,14 +70,6 @@ const MAX_RECEIVED_ENTRIES: usize = 10_000;
 /// never retried (no eligible peer, or pruned in a reorg). Generous
 /// relative to `DELIVERY_TIMEOUT` so nothing in active use is ever swept.
 const RELEASED_SHADOW_TTL: Duration = Duration::from_secs(60);
-
-/// How long a `late_acceptable` allowance lives. Mirrors
-/// [`RELEASED_SHADOW_TTL`]: an answer later than this can no longer be
-/// "late" in any useful sense — the section has either left the assembly
-/// window or been abandoned, and keeping the allowance forever leaks
-/// entries (issue #245 / audit M-7) while risking a stale allowance
-/// suppressing a legitimate future RejectSpam.
-const LATE_ACCEPTABLE_TTL: Duration = Duration::from_secs(60);
 
 /// Status of a modifier in the delivery pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,14 +138,6 @@ struct InflightRequest {
     hedge_count: u8,
 }
 
-/// A `late_acceptable` entry: the peers still allowed to answer, and
-/// when the allowance was first granted (for the TTL sweep).
-#[derive(Debug)]
-struct LateAllowance {
-    peers: HashSet<PeerId>,
-    first_seen: Instant,
-}
-
 /// Tracks modifier delivery state across all peers.
 pub struct DeliveryTracker {
     /// Modifier ID → in-flight request (if currently requested).
@@ -170,12 +158,10 @@ pub struct DeliveryTracker {
     /// those peers here so useful late data is accepted instead of discarded
     /// as unsolicited spam.
     ///
-    /// Entries carry their first-seen time and are swept by
-    /// `check_timeouts` after [`LATE_ACCEPTABLE_TTL`] — an allowance
-    /// that old can never correspond to a useful answer, and without
-    /// the sweep the map grows for the node's lifetime (issue #245 /
-    /// audit M-7: abandoned IDs left permanent entries).
-    late_acceptable: HashMap<ModifierKey, LateAllowance>,
+    /// `check_timeouts` sweeps each allowance 60 s after it was granted, so
+    /// abandoned ids do not accumulate (issue #245 / audit M-7), and the
+    /// number kept is capped per peer and in total.
+    late_acceptable: LateAllowances,
     /// Release time for modifiers whose `inflight` entry was removed by
     /// `check_timeouts` / `cancel_peer` and that may be re-requested.
     ///
@@ -200,7 +186,7 @@ impl DeliveryTracker {
             retry_count: HashMap::new(),
             recently_released: HashMap::new(),
             failed: HashSet::new(),
-            late_acceptable: HashMap::new(),
+            late_acceptable: LateAllowances::default(),
         }
     }
 
@@ -230,21 +216,17 @@ impl DeliveryTracker {
     ) -> DeliveryAction {
         let key = (modifier_type, *modifier_id);
         match self.inflight.get(&key) {
-            Some(req) if req.peer == *from_peer => DeliveryAction::Accept,
-            // Wrong current owner, but this peer is answering a request we
-            // previously sent before timeout/reassignment. Accept it: a late
-            // valid section is exactly what unblocks HOL stalls.
-            Some(_) if self.late_delivery_allowed(&key, from_peer) => DeliveryAction::Accept,
-            Some(_) => DeliveryAction::RejectSpam,
-            None => {
-                if self.received_set.contains(&key) {
-                    DeliveryAction::Ignore
-                } else if self.late_delivery_allowed(&key, from_peer) {
-                    DeliveryAction::Accept
-                } else {
-                    DeliveryAction::RejectSpam
-                }
-            }
+            Some(req) if req.peer == *from_peer => return DeliveryAction::Accept,
+            None if self.received_set.contains(&key) => return DeliveryAction::Ignore,
+            _ => {}
+        }
+        // Not the current owner, but this peer may be answering a request we
+        // sent before a timeout or reassignment. Accept it: a late valid
+        // section is exactly what unblocks HOL stalls.
+        match self.late_acceptable.state(&key, from_peer) {
+            Some(LateState::Pending) => DeliveryAction::Accept,
+            Some(LateState::Answered) => DeliveryAction::Ignore,
+            None => DeliveryAction::RejectSpam,
         }
     }
 
@@ -361,7 +343,7 @@ impl DeliveryTracker {
                 *count = count.saturating_sub(1);
             }
         }
-        self.late_acceptable.remove(&key);
+        self.late_acceptable.forget_key(&key);
         self.failed.remove(&key);
         self.retry_count.remove(&key);
         // A modifier can reach `received` via a late delivery accepted
@@ -397,6 +379,51 @@ impl DeliveryTracker {
         removed
     }
 
+    /// `peer` answered a request, but the answer did not complete it (its copy
+    /// failed, or could not be used now). Ends that peer's part only: a
+    /// request in flight to another peer stays, and so do other peers' late
+    /// allowances. The modifier can be requested again.
+    pub fn release_answered(
+        &mut self,
+        modifier_type: u8,
+        modifier_id: &[u8; 32],
+        peer: &PeerId,
+        now: Instant,
+    ) {
+        let key = (modifier_type, *modifier_id);
+        if self.inflight.get(&key).is_some_and(|req| req.peer == *peer) {
+            self.inflight.remove(&key);
+            if let Some(count) = self.peer_inflight_count.get_mut(peer) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.peer_inflight_count.remove(peer);
+                }
+            }
+        }
+        self.late_acceptable.answered(key, *peer, now);
+    }
+
+    /// Whether `peer` answered for this modifier recently without completing
+    /// the request (see [`Self::release_answered`]).
+    pub fn answered_recently(
+        &self,
+        modifier_type: u8,
+        modifier_id: &[u8; 32],
+        peer: &PeerId,
+    ) -> bool {
+        self.late_acceptable
+            .state(&(modifier_type, *modifier_id), peer)
+            == Some(LateState::Answered)
+    }
+
+    /// Whether `peer` was asked for this modifier recently, including a
+    /// request still in flight to it.
+    pub fn asked_recently(&self, modifier_type: u8, modifier_id: &[u8; 32], peer: &PeerId) -> bool {
+        let key = (modifier_type, *modifier_id);
+        self.inflight.get(&key).is_some_and(|req| req.peer == *peer)
+            || self.late_acceptable.state(&key, peer).is_some()
+    }
+
     /// Fully forget a modifier that just timed out, dropping every
     /// residual tracking record so it is neither re-requested nor
     /// remembered.
@@ -406,19 +433,18 @@ impl DeliveryTracker {
     /// shadow and a `retry_count` bump). This clears those leftovers,
     /// returning the modifier to `Unknown` status — but DELIBERATELY
     /// leaves the `late_acceptable` allowance that `check_timeouts`
-    /// recorded (`allow_late_delivery`) in place: a tx the peer was slow
+    /// recorded (`LateAllowances::grant`) in place: a tx the peer was slow
     /// on may still arrive, and that late delivery must be ACCEPTED, not
     /// `RejectSpam`-penalized — penalizing it would defeat the very
     /// "no reason to penalize" goal of forgetting. `mark_received` clears
     /// the allowance when the tx actually arrives. (Leaving it matches
     /// how block sections already behave; the entry is otherwise dropped
-    /// on arrival or after `LATE_ACCEPTABLE_TTL` when no answer arrives.)
+    /// on arrival, 60 s later, or when a cap is reached.)
     ///
-    /// Scala parity: `checkDelivery` forgets a timed-out mempool
-    /// transaction via `clearStatusForModifier(id, txTypeId, Requested)`
-    /// — a tx may legitimately have left the peer's mempool, so the
-    /// peer is not penalized and the tx is not re-requested
-    /// (ErgoNodeViewSynchronizer.scala, "no reason to penalize").
+    /// As in Scala's `checkDelivery`, a timed-out transaction costs the peer
+    /// nothing: it may legitimately have left that peer's mempool
+    /// (ErgoNodeViewSynchronizer.scala, "no reason to penalize"). The
+    /// coordinator then asks another peer that announced it, if any.
     pub fn forget_timed_out(&mut self, key: &ModifierKey) {
         self.recently_released.remove(key);
         self.retry_count.remove(key);
@@ -463,7 +489,7 @@ impl DeliveryTracker {
 
         for id in &to_remove {
             if let Some(req) = self.inflight.remove(id) {
-                self.allow_late_delivery(*id, req.peer, now);
+                self.late_acceptable.grant(*id, req.peer, now);
                 self.recently_released.insert(*id, now);
                 if let Some(count) = self.peer_inflight_count.get_mut(&req.peer) {
                     *count = count.saturating_sub(1);
@@ -545,8 +571,7 @@ impl DeliveryTracker {
         // Issue #245 / audit M-7: sweep stale late-delivery allowances —
         // abandoned IDs previously kept their entries for the node's
         // lifetime.
-        self.late_acceptable
-            .retain(|_, allowance| now.duration_since(allowance.first_seen) < LATE_ACCEPTABLE_TTL);
+        self.late_acceptable.sweep(now);
 
         TimeoutResult {
             retryable: retryable.into_iter().collect(),
@@ -562,10 +587,7 @@ impl DeliveryTracker {
         // Peer teardown revokes only that peer's eligibility, including
         // allowances where it was merely a hedge. Other asked peers may still
         // answer while a primary request is being rerouted.
-        self.late_acceptable.retain(|_, allowance| {
-            allowance.peers.remove(peer);
-            !allowance.peers.is_empty()
-        });
+        self.late_acceptable.forget_peer(peer);
         // Capture (id, type) BEFORE removing inflight entries — the
         // retry-bucket classifier consults `recently_released` after
         // this loop, so the type must be stashed BEFORE the inflight
@@ -660,27 +682,10 @@ impl DeliveryTracker {
                 }
             }
             *self.peer_inflight_count.entry(new_peer).or_insert(0) += 1;
-            self.allow_late_delivery(key, old_peer, now);
+            self.late_acceptable.grant(key, old_peer, now);
             true
         } else {
             false
-        }
-    }
-
-    fn allow_late_delivery(&mut self, id: ModifierKey, peer: PeerId, now: Instant) {
-        match self.late_acceptable.get_mut(&id) {
-            Some(allowance) => {
-                allowance.peers.insert(peer);
-            }
-            None => {
-                self.late_acceptable.insert(
-                    id,
-                    LateAllowance {
-                        peers: HashSet::from([peer]),
-                        first_seen: now,
-                    },
-                );
-            }
         }
     }
 
@@ -693,8 +698,8 @@ impl DeliveryTracker {
     /// `Ignore` (not `RejectSpam`) because `mark_received`
     /// clears the `late_acceptable` set.
     ///
-    /// **Semantics vs `cancel_peer` / timeout-`allow_late_delivery`:**
-    /// the existing private `allow_late_delivery` is for "after a
+    /// **Semantics vs `cancel_peer` / the allowance granted on timeout:**
+    /// the timeout and reassignment paths grant an allowance for "after a
     /// timeout/reassignment, peer X is still accepted as a late
     /// answerer". This proactive variant is the hedged-request
     /// case — peer X never timed out; we asked them concurrently
@@ -710,15 +715,9 @@ impl DeliveryTracker {
     ) {
         for id in ids {
             for &peer in peers {
-                self.allow_late_delivery((modifier_type, *id), peer, now);
+                self.late_acceptable.grant((modifier_type, *id), peer, now);
             }
         }
-    }
-
-    fn late_delivery_allowed(&self, id: &ModifierKey, peer: &PeerId) -> bool {
-        self.late_acceptable
-            .get(id)
-            .is_some_and(|allowance| allowance.peers.contains(peer))
     }
 
     /// Test-only: force a modifier back to Unknown, bypassing the
@@ -736,7 +735,7 @@ impl DeliveryTracker {
                 }
             }
         }
-        self.late_acceptable.remove(&key);
+        self.late_acceptable.forget_key(&key);
     }
 
     /// How many in-flight requests for a given peer.
@@ -812,7 +811,7 @@ pub struct DeliveryGauges {
     pub peers_with_inflight: usize,
     /// Recently-received id FIFO (duplicate-suppression window).
     pub received_set: usize,
-    /// Late-acceptance allowances (the M-7 leak indicator).
+    /// Modifier ids with a late-delivery record (the M-7 leak indicator).
     pub late_acceptable: usize,
     /// Released-shadow TTL entries.
     pub recently_released: usize,
@@ -827,7 +826,7 @@ impl DeliveryTracker {
             inflight: self.inflight.len(),
             peers_with_inflight: self.peer_inflight_count.len(),
             received_set: self.received_set.len(),
-            late_acceptable: self.late_acceptable.len(),
+            late_acceptable: self.late_acceptable.ids(),
             recently_released: self.recently_released.len(),
         }
     }

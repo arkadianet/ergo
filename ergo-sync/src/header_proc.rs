@@ -52,21 +52,30 @@ pub enum HeaderProcessError {
     Invalid { header_id: [u8; 32] },
     #[error("height mismatch: expected {expected}, got {got}")]
     HeightMismatch { expected: u32, got: u32 },
+    /// The ancestor at `height` is not stored. `missing_id` is the first
+    /// header on the way down to it that the store does not hold, when the
+    /// walk got that far.
     #[error("epoch header at height {height} not found (needed for difficulty recalculation)")]
-    EpochHeaderMissing { height: u32 },
-    /// Header was PoW-valid and parent-linked, but the local store did not
-    /// hold enough epoch boundary ancestors for the difficulty
-    /// recalculation to run (validator returned
-    /// `DifficultyError::MissingEpochHeaders`). This is **not** peer
-    /// misbehavior — it's a local context gap. Treat like
-    /// [`HeaderProcessError::ParentNotFound`]: orphan-buffer + retry once
-    /// more ancestors arrive. Never short-circuit to "accept": the
-    /// header has not been difficulty-validated.
+    EpochHeaderMissing {
+        height: u32,
+        missing_id: Option<[u8; 32]>,
+    },
+    /// Header was PoW-valid and parent-linked, but the local store does not
+    /// hold every epoch boundary ancestor the difficulty recalculation
+    /// reads. This is **not** peer misbehavior — it's a local context gap.
+    /// Treat like [`HeaderProcessError::ParentNotFound`]: request
+    /// `missing_id` (the first ancestor not stored), orphan-buffer, and
+    /// retry once more ancestors arrive. Never short-circuit to "accept":
+    /// the header has not been difficulty-validated.
     #[error(
         "epoch context incomplete at height {height} (parent {})",
         hex::encode(parent_id)
     )]
-    EpochContextIncomplete { height: u32, parent_id: [u8; 32] },
+    EpochContextIncomplete {
+        height: u32,
+        parent_id: [u8; 32],
+        missing_id: Option<[u8; 32]>,
+    },
     /// The header sits at exactly the configured header-level checkpoint
     /// height but carries a different id than the operator pinned. Scala
     /// `HeadersProcessor.checkpointCondition`
@@ -576,24 +585,15 @@ fn process_header_inner<S: HeaderSectionStore + ChainStateRead + ?Sized>(
     // which heights are needed. For non-boundary blocks, just the parent.
     // For boundary blocks, up to 9 headers (8 previous epochs + parent).
     //
-    // Policy for missing headers:
-    // - Height 0: always skipped (Ergo genesis is height 1, no block 0).
-    // - Other heights: skipped only during early-chain sync when earlier
-    //   epochs don't exist yet (e.g., first boundary at 1025 requests
-    //   height 0). The Scala node uses flatMap(bestHeaderAtHeight) which
-    //   silently drops heights without headers. We match that behavior.
+    // Height 0 is skipped (Ergo genesis is height 1, no block 0). Every other
+    // height must resolve to the ancestor on this header's own branch: a
+    // reduced window gives a different difficulty, so an ancestor that is not
+    // stored is a local context gap for the executor to fill and retry, never
+    // a peer fault.
     //
-    // What the difficulty layer does with the (possibly reduced) window:
-    // - Pre-EIP-37 `calculate` accepts `len == 1` and falls back to the
-    //   parent's normalized difficulty (Scala-parity).
-    // - EIP-37 `eip37_calculate` requires `len >= 2`; the `_checked`
-    //   helper in ergo-crypto returns
-    //   `DifficultyError::MissingEpochHeaders` if the window is
-    //   undersized. That escapes here as
-    //   `HeaderValidationError::Difficulty(MissingEpochHeaders)` and is
-    //   remapped below to `HeaderProcessError::EpochContextIncomplete`
-    //   so the executor can buffer-and-retry instead of penalizing the
-    //   peer who delivered the header.
+    // The validator can still find the window undersized (EIP-37 needs at
+    // least two headers); `Difficulty(MissingEpochHeaders)` is remapped below
+    // to the same retryable error.
     let epoch_len = epoch_length_for_height(height, config);
     let required_heights = previous_heights_for_recalculation(height, epoch_len);
     let mut epoch_headers = Vec::with_capacity(required_heights.len());
@@ -605,7 +605,13 @@ fn process_header_inner<S: HeaderSectionStore + ChainStateRead + ?Sized>(
         } else {
             match find_header_at_height(store, &parent_id, parent_meta.height, h) {
                 Ok(header_at_h) => epoch_headers.push(header_at_h),
-                Err(HeaderProcessError::EpochHeaderMissing { .. }) => continue,
+                Err(HeaderProcessError::EpochHeaderMissing { missing_id, .. }) => {
+                    return Err(HeaderProcessError::EpochContextIncomplete {
+                        height,
+                        parent_id,
+                        missing_id,
+                    });
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -652,7 +658,11 @@ fn process_header_inner<S: HeaderSectionStore + ChainStateRead + ?Sized>(
         Err(HeaderValidationError::Difficulty(
             ergo_crypto::pow::DifficultyError::MissingEpochHeaders,
         )) => {
-            return Err(HeaderProcessError::EpochContextIncomplete { height, parent_id });
+            return Err(HeaderProcessError::EpochContextIncomplete {
+                height,
+                parent_id,
+                missing_id: None,
+            });
         }
         Err(e) => return Err(HeaderProcessError::Validation(e)),
     };
@@ -793,8 +803,16 @@ fn process_genesis_header<S: HeaderSectionStore + ChainStateRead + ?Sized>(
     })
 }
 
-/// Walk backwards from a known header to find the header ID at `target_height`.
-/// Returns the header_id without loading/parsing the header bytes.
+/// Id of the ancestor of `start_id` at `target_height`, following parent
+/// links from `start_id` so the answer is always on that header's branch.
+///
+/// In a store bootstrapped from a NiPoPoW proof the parent links end at the
+/// heights the proof did not carry. The last header reached there is itself a
+/// proof header, so its older ancestors are the ones the proof carries below
+/// it; the store recorded those ids when it applied the proof.
+///
+/// Returns [`HeaderProcessError::EpochHeaderMissing`] when neither source has
+/// the ancestor. The returned id is not checked against the header rows.
 pub fn find_header_id_at_height<S: HeaderSectionStore + ?Sized>(
     store: &S,
     start_id: &[u8; 32],
@@ -804,62 +822,48 @@ pub fn find_header_id_at_height<S: HeaderSectionStore + ?Sized>(
     if target_height > start_height {
         return Err(HeaderProcessError::EpochHeaderMissing {
             height: target_height,
+            missing_id: None,
         });
     }
+    let mut child_id = None;
     let mut current_id = *start_id;
     let mut current_height = start_height;
     while current_height > target_height {
-        let meta =
-            store
-                .get_header_meta(&current_id)?
-                .ok_or(HeaderProcessError::EpochHeaderMissing {
-                    height: current_height,
-                })?;
+        let Some(meta) = store.get_header_meta(&current_id)? else {
+            if child_id.is_some() && store.popow_chain_id_at_height(current_height + 1)? == child_id
+            {
+                if let Some(id) = store.popow_chain_id_at_height(target_height)? {
+                    return Ok(id);
+                }
+            }
+            return Err(HeaderProcessError::EpochHeaderMissing {
+                height: target_height,
+                missing_id: Some(current_id),
+            });
+        };
+        child_id = Some(current_id);
         current_id = meta.parent_id;
         current_height -= 1;
     }
     Ok(current_id)
 }
 
-/// Walk backwards from a known header to find the header at `target_height`.
-/// Uses header_meta parent_id chain to navigate.
+/// Load the ancestor of `start_id` at `target_height`. See
+/// [`find_header_id_at_height`] for how it is found.
 pub fn find_header_at_height<S: HeaderSectionStore + ?Sized>(
     store: &S,
     start_id: &[u8; 32],
     start_height: u32,
     target_height: u32,
 ) -> Result<ergo_ser::header::Header, HeaderProcessError> {
-    if target_height > start_height {
-        return Err(HeaderProcessError::EpochHeaderMissing {
-            height: target_height,
-        });
-    }
-    let mut current_id = *start_id;
-    let mut current_height = start_height;
-    while current_height > target_height {
-        let meta =
-            store
-                .get_header_meta(&current_id)?
-                .ok_or(HeaderProcessError::EpochHeaderMissing {
-                    height: current_height,
-                })?;
-        current_id = meta.parent_id;
-        current_height -= 1;
-    }
-    // Now current_id should be at target_height — load and parse it.
-    let header_bytes =
-        store
-            .get_header(&current_id)?
-            .ok_or(HeaderProcessError::EpochHeaderMissing {
-                height: target_height,
-            })?;
-    let meta =
-        store
-            .get_header_meta(&current_id)?
-            .ok_or(HeaderProcessError::EpochHeaderMissing {
-                height: target_height,
-            })?;
-    hydrate_stored_header(&header_bytes, current_id, &meta)
+    let id = find_header_id_at_height(store, start_id, start_height, target_height)?;
+    let missing = || HeaderProcessError::EpochHeaderMissing {
+        height: target_height,
+        missing_id: Some(id),
+    };
+    let header_bytes = store.get_header(&id)?.ok_or_else(missing)?;
+    let meta = store.get_header_meta(&id)?.ok_or_else(missing)?;
+    hydrate_stored_header(&header_bytes, id, &meta)
 }
 
 fn hydrate_stored_header(
@@ -942,6 +946,9 @@ mod tests {
         }
         fn get_header_id_at_height(&self, height: u32) -> Result<Option<[u8; 32]>, StateError> {
             ergo_state::store::StateStore::get_header_id_at_height(&self.inner, height)
+        }
+        fn popow_chain_id_at_height(&self, height: u32) -> Result<Option<[u8; 32]>, StateError> {
+            self.inner.popow_chain_id_at_height(height)
         }
         fn get_block_section(&self, modifier_id: &[u8; 32]) -> Result<Option<Vec<u8>>, StateError> {
             ergo_state::store::StateStore::get_block_section(&self.inner, modifier_id)

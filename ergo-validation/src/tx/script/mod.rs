@@ -66,7 +66,8 @@ use storage_rent_check::{
 /// route. See `EvalError::JitCostOverflow` doc for the unreachability
 /// argument from honest mainnet input.
 ///
-/// A local script policy limit (`EvalError::SigmaTreeDepthPolicy`) maps to
+/// A local script policy limit (`EvalError::SigmaTreeDepthPolicy`,
+/// `EvalError::AvlProofHeightPolicy`) maps to
 /// `ValidationError::ScriptPolicy`, so callers can tell a policy decline from
 /// an invalid script.
 pub(crate) fn classify_verify_error(
@@ -77,12 +78,13 @@ pub(crate) fn classify_verify_error(
         VerifySpendingError::Eval(EvalError::JitCostOverflow(je)) => {
             ValidationError::JitCostOverflow(je.to_string())
         }
-        VerifySpendingError::Eval(policy @ EvalError::SigmaTreeDepthPolicy { .. }) => {
-            ValidationError::ScriptPolicy {
-                index: input_index,
-                reason: policy.to_string(),
-            }
-        }
+        VerifySpendingError::Eval(
+            policy @ (EvalError::SigmaTreeDepthPolicy { .. }
+            | EvalError::AvlProofHeightPolicy { .. }),
+        ) => ValidationError::ScriptPolicy {
+            index: input_index,
+            reason: policy.to_string(),
+        },
         other => ValidationError::ScriptError {
             index: input_index,
             reason: other.to_string(),

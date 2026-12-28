@@ -16,6 +16,8 @@ infrastructure.
 
 ## [Unreleased]
 
+A node started from a NiPoPoW proof and a UTXO snapshot now syncs through to the tip and can be restarted on the way. A transaction one peer fails to deliver is fetched from another.
+
 The REST API gets connection deadlines, a request budget on its Scala-compatible routes and size limits on `/blockchain` pages. Config keys that have no effect are named at startup.
 
 Upgrade notes:
@@ -26,12 +28,14 @@ Upgrade notes:
 
 ### Added
 
+- **A startup warning when `nipopow_bootstrap = true`.** It states where the header chain below the proof comes from, what the node checks about it and what it does not, and what to compare with a trusted node.
 - **`[api.http]`: deadlines and caps for API connections.** The listener closes a connection that does not finish its headers in 15 s or its body in 60 s, does not start its next request in 75 s, or reads nothing of a response for 300 s. It holds at most 512 connections, 128 per client address other than loopback. Connections used to stay open as long as the client kept them, in any number. Requests being answered, WebSockets and downloads that make progress have no deadline.
 - **A request budget per client address on the Scala-compatible routes.** `/info`, `/blocks*`, `/blockchain/*`, `/transactions*`, `/utxo/*`, `/peers/*`, `/nipopow/*`, `/script/*`, `/utils/*` and `/emission/*` answer `429` with `Retry-After` above it, and a read that asks for many rows costs more. `[api.limits] compat_refill_per_sec` (200) and `compat_burst` (1000) set the size. Loopback clients, requests with a configured `api_key`, and the key-gated routes, `/mining/*` included, are not charged. `[api] local_reverse_proxy_compat_budget = true` charges the clients behind a local reverse proxy, as one.
 - **Work and size budgets for `/blockchain` pages.** `[api] max_index_scan_rows` (5,000,000) limits the index entries an unspent page examines, `max_storage_rent_rows` (1,000,000) the boxes in a storage-rent height range, and `max_index_response_bytes` (64 MiB) the size of a page. A request above one answers `400` naming the setting. On mainnet this refuses the unspent page of the miner fee contract and storage-rent ranges reaching more than about a year ahead.
 
 ### Changed
 
+- **Transactions whose scripts verify an AVL+ proof taller than 255 levels are declined by the mempool, block assembly and signing.** A digest cannot describe a taller tree. The reason is `script_policy`, and the sending peer is not penalized. Block validation still accepts them, up to its bound of 12,000.
 - **Unknown keys in `ergo-node.toml` are named in a startup warning.** A misspelled top-level key or section, or an unknown key in `[peers]`, `[sync]`, `[store]`, `[chain]` or `[mining]`, was ignored without a word, so `netwrk = "testnet"` started a mainnet node with nothing in the log. The other sections still refuse unknown keys.
 - **An API or P2P address that cannot be bound is logged as an error** that says what the node runs without. It was a warning.
 - **Large reads run in bounded read lanes.** Header ranges, block batches, NiPoPoW proofs and `/blockchain/*` reads ran on the async workers or without a common bound. They now answer `503` when the lanes are full and `504` when a read takes over 30 seconds.
@@ -41,6 +45,17 @@ Upgrade notes:
 
 ### Fixed
 
+- **A node started from a NiPoPoW proof syncs past the first 128-block difficulty boundary above it.** The difficulty calculation needs headers from up to 1,024 blocks back. The node looked for them only through parent links, which end where the proof skips a height, and headers stopped there. It now keeps the proof's own chain and reads the older headers from it. A header missing from both is requested from peers.
+- **The first block after a UTXO snapshot is accepted on a node started from a NiPoPoW proof.** That block starts a voting epoch, and the node stopped with "parent header not found" while counting votes in headers it does not hold. The count is not used for the first epoch start a node applies, so it is skipped there. Later epoch starts are counted as before.
+- **A fast sync can be stopped after the proof is applied and before the snapshot is installed.** The data directory then refused to open with a `HEADER_CHAIN_INDEX` coverage gap. An affected directory is corrected the next time it is opened. An unfinished snapshot download starts over.
+- **A snapshot download is no longer reported as a stalled sync, and a header chain stuck below the height peers report is.** The dashboard shows the download percentage and the install step.
+- **A fast-synced node no longer logs an error and up to 22 warnings every second** for data it is not expected to have, and `/info` reports the genesis id instead of zeros.
+- **Block candidates can be built right after a snapshot install**, instead of only after ten more blocks. On a node started from a NiPoPoW proof, candidates also failed at each 128-block difficulty boundary in the first 1,024 blocks or so after the proof, because the builder did not find the older headers the difficulty calculation needs. It now reads them from the proof's chain.
+- **The check of a NiPoPoW interlinks proof runs in a loop instead of recursively**, so the stack it uses no longer grows with the length of the proof.
+- **A transaction one peer fails to deliver is fetched from another peer that announced it.** When a request timed out, the peer left, or its copy failed for a reason the transaction id does not cover, the transaction was forgotten or marked received. Up to eight other announcers are now remembered. A transaction that cannot be taken yet (unknown input, full pool, lost double-spend) can be fetched again after 60 seconds.
+- **Transaction bytes that failed admission on the current tip are not validated again** when another peer sends them, and that peer is not penalized. A repeated answer from a peer that was asked is ignored.
+- **The record of peers that may still answer a timed-out request is limited** to 12,000 entries per peer and 96,000 in total. It had no limit within its 60-second lifetime.
+- **A SyncInfo V2 message whose newest header fails its own proof of work no longer marks the peer as ahead.** It is treated like a message with an unreadable header, without a penalty.
 - **`/api/v1/indexer/status` no longer answers `500` until restart** after a read while the index was migrating. `/api/v1/transactions/{txId}/detail` answers from the mempool while the index store is not open.
 - **`/api/v1/prices` counts only well-formed pools of the requested token toward its limit**, not every box with the pool template.
 - **`/api/v1/protocols/sigmausd/state` finds the bank.** The decoder looked for a bank NFT id that does not exist.

@@ -1689,16 +1689,16 @@ fn older_header_progress_retries_epoch_context_bucket_once() {
     );
     let context_parent = id(8);
     let missing_parent = id(7);
-    executor.context_retry_parents.insert(context_parent);
+    executor.context_retry_parents.insert(context_parent, None);
     assert!(executor.orphan_retry_parents(&HashSet::new()).is_empty());
-    assert!(executor.context_retry_parents.contains(&context_parent));
+    assert!(executor.context_retry_parents.contains_key(&context_parent));
     let older_ancestor = id(1);
     let eligible = executor.orphan_retry_parents(&HashSet::from([older_ancestor]));
     assert_eq!(eligible, HashSet::from([older_ancestor, context_parent]));
     assert!(!eligible.contains(&missing_parent));
     assert!(executor.context_retry_parents.is_empty());
     // Rebuffering after that attempt belongs to the next progress event.
-    executor.context_retry_parents.insert(context_parent);
+    executor.context_retry_parents.insert(context_parent, None);
     assert!(executor.orphan_retry_parents(&HashSet::new()).is_empty());
 }
 
@@ -2071,14 +2071,14 @@ fn sparse_popow_store_accepts_next_header_batch() {
 
 #[test]
 fn hydration_ends_below_the_proof_suffix_head_but_not_in_dense_ancestry() {
-    // A Scala proof need not carry its suffix head's parent, which can sit at
-    // or above `dense_from_height` (suffix head - k + 1, saturating).
+    // A Scala proof need not carry its suffix head's parent; the dense range
+    // then starts at the suffix head itself.
     let headers = mainnet_headers_1_10();
     let store = sparse_popow_store(&headers, &[1], 4..=8);
     assert!(matches!(
         store.chain_state_meta().header_availability,
         ergo_state::chain::HeaderAvailability::PoPowSparse {
-            dense_from_height: 0,
+            dense_from_height: 4,
             proof_suffix_height: 4,
         }
     ));

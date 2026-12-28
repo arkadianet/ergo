@@ -270,7 +270,12 @@ fn peer_admit_counters_untouched_on_cold_tip() {
 
     // Garbage tx bytes; on a cold tip admit_transaction returns before it
     // ever reaches Mempool::process, so neither counter moves.
-    let actions = super::admit_transaction(&mut state, test_peer(), &[0xDE, 0xAD], Instant::now());
+    let (_, actions) = crate::node::admission::admit_transaction(
+        &mut state,
+        test_peer(),
+        &[0xDE, 0xAD],
+        Instant::now(),
+    );
 
     assert!(
         actions.is_empty(),

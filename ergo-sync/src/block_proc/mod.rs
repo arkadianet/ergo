@@ -43,12 +43,22 @@ fn target_block_params(
 
 /// Tally the applied block's ancestors. The best-header height index can
 /// belong to a different branch while that branch's bodies are unavailable.
+///
+/// Empty when `active` are still the launch parameters: until the first epoch
+/// start is applied, `validate_epoch_extension` takes the parameters from the
+/// extension and does not read the tally. That first epoch start is the block
+/// right after a UTXO snapshot, whose epoch reaches below the headers a
+/// NiPoPoW-bootstrapped store holds.
 fn branch_epoch_votes(
     store: &impl ergo_state::HeaderSectionStore,
+    active: &ergo_validation::ActiveProtocolParameters,
     parent_id: [u8; 32],
     height: u32,
     voting_length: u32,
 ) -> Result<Vec<(i8, i32)>, BlockProcessError> {
+    if active.epoch_start_height == 0 {
+        return Ok(Vec::new());
+    }
     epoch_votes_from(&|id| store.get_header(id), parent_id, height, voting_length)
 }
 

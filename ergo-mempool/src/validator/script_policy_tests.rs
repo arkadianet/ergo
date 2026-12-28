@@ -1,9 +1,11 @@
 //! The pool declines a transaction whose script builds a proposition deeper
-//! than the reader bound, without penalising the sender. Block validation
-//! accepts the same transaction.
+//! than the reader bound, or verifies an AVL proof taller than a digest can
+//! describe, without penalising the sender. Block validation accepts the same
+//! transaction.
 //!
-//! Transactions come from `test-vectors/ergo-validation/runtime_sigma_depth_txs.json`
-//! (see `ergo-validation/tests/it/runtime_sigma_depth.rs`).
+//! Transactions come from `runtime_sigma_depth_txs.json` and
+//! `avl_deep_proof_txs.json` in `test-vectors/ergo-validation` (see the tests
+//! of the same names in `ergo-validation/tests/it`).
 
 use super::*;
 use crate::admission::{AdmissionOutcome, RejectReason, TipContext};
@@ -19,11 +21,44 @@ impl UtxoView for Boxes {
     }
 }
 
-/// Transaction bytes and its one input box from the fixture entry `name`.
+/// Transaction bytes and its one input box from the sigma-depth fixture entry
+/// `name`.
 fn fixture(name: &str) -> (Boxes, Vec<u8>) {
+    fixture_in("runtime_sigma_depth_txs.json", name)
+}
+
+/// The captured spend whose script verifies the AVL proof in context variable
+/// 0, with that proof replaced by a well-formed one of `height` levels.
+fn avl_fixture(height: usize) -> (Boxes, Vec<u8>) {
+    let proof_constant = |height: usize| {
+        // A left spine: leaf, `height` internal nodes, end of tree.
+        let mut proof = vec![2u8, 0, 1];
+        proof.extend([2, 1, 0].repeat(height));
+        proof.extend([4, 0]);
+        let mut w = ergo_primitives::writer::VlqWriter::new();
+        w.put_u8(0x0E); // Coll[Byte]
+        w.put_u32(proof.len() as u32);
+        w.put_bytes(&proof);
+        w.result()
+    };
+    let (boxes, tx) = fixture_in("avl_deep_proof_txs.json", "avl-deep-3000");
+    let captured = proof_constant(3_000);
+    let at = tx
+        .windows(captured.len())
+        .position(|w| w == captured)
+        .expect("fixture carries the 3,000-level proof");
+    let bytes = [
+        &tx[..at],
+        &proof_constant(height),
+        &tx[at + captured.len()..],
+    ]
+    .concat();
+    (boxes, bytes)
+}
+
+fn fixture_in(file: &str, name: &str) -> (Boxes, Vec<u8>) {
     let doc: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string("../test-vectors/ergo-validation/runtime_sigma_depth_txs.json")
-            .unwrap(),
+        &std::fs::read_to_string(format!("../test-vectors/ergo-validation/{file}")).unwrap(),
     )
     .unwrap();
     let entry = doc["entries"]
@@ -80,64 +115,80 @@ fn built_proposition_deeper_than_reader_bound_is_declined_without_peer_penalty()
         "built-or-chain-2001",
         "final-and-chain-111",
     ] {
-        let (boxes, bytes) = fixture(name);
-        assert_eq!(
-            validate_in_pool(&boxes, &bytes).unwrap_err(),
-            ValidationErr::ScriptPolicy,
-            "{name}"
-        );
+        assert_declined_without_peer_penalty(name, fixture(name));
+    }
+}
 
-        let ctx = ctx();
-        let params = params();
-        let mut pool =
-            crate::Mempool::new(MempoolConfig::default(), Box::new(crate::weight::ByCost));
-        let tip = TipContext {
-            tip: TipPointer {
-                height: 1_950_000,
-                header_id: Digest32::from_bytes([0; 32]),
-            },
-            best_header_height: 1_950_000,
-            best_full_block_height: 1_950_000,
-            utxo: &boxes,
-            tx_context: &ctx,
-            params: &params,
-            last_headers: &[],
-            reemission: None,
-        };
-        let id = ErgoValidator.peek_fee(&bytes).unwrap().tx_id;
-        let peer = "127.0.0.1:1234".parse().unwrap();
-        for _ in 0..2 {
-            let (outcome, actions) = pool.process(
-                &bytes,
-                TxSource::Peer(peer),
-                Instant::now(),
-                &tip,
-                &ErgoValidator,
-            );
-            assert!(
-                matches!(
-                    outcome,
-                    AdmissionOutcome::Rejected {
-                        reason: RejectReason::ValidationFailed {
-                            kind: ValidationErr::ScriptPolicy
-                        }
+#[test]
+fn avl_proof_taller_than_a_digest_can_describe_is_declined_without_peer_penalty() {
+    let (boxes, bytes) = avl_fixture(255);
+    validate_in_pool(&boxes, &bytes).expect("within the policy height");
+    for height in [256, 3_000] {
+        assert_declined_without_peer_penalty(&format!("avl-{height}"), avl_fixture(height));
+    }
+}
+
+fn assert_declined_without_peer_penalty(name: &str, (boxes, bytes): (Boxes, Vec<u8>)) {
+    assert_eq!(
+        validate_in_pool(&boxes, &bytes).unwrap_err(),
+        ValidationErr::ScriptPolicy,
+        "{name}"
+    );
+
+    let ctx = ctx();
+    let params = params();
+    // The captured AVL transaction pays no fee.
+    let config = MempoolConfig {
+        min_relay_fee_nano_erg: 0,
+        ..MempoolConfig::default()
+    };
+    let mut pool = crate::Mempool::new(config, Box::new(crate::weight::ByCost));
+    let tip = TipContext {
+        tip: TipPointer {
+            height: 1_950_000,
+            header_id: Digest32::from_bytes([0; 32]),
+        },
+        best_header_height: 1_950_000,
+        best_full_block_height: 1_950_000,
+        utxo: &boxes,
+        tx_context: &ctx,
+        params: &params,
+        last_headers: &[],
+        reemission: None,
+    };
+    let id = ErgoValidator.peek_fee(&bytes).unwrap().tx_id;
+    let peer = "127.0.0.1:1234".parse().unwrap();
+    for _ in 0..2 {
+        let (outcome, actions) = pool.process(
+            &bytes,
+            TxSource::Peer(peer),
+            Instant::now(),
+            &tip,
+            &ErgoValidator,
+        );
+        assert!(
+            matches!(
+                outcome,
+                AdmissionOutcome::Rejected {
+                    reason: RejectReason::ValidationFailed {
+                        kind: ValidationErr::ScriptPolicy
                     }
-                ),
-                "{name}: {outcome:?}"
-            );
-            assert!(
-                !actions.iter().any(|a| matches!(
-                    a,
-                    MempoolAction::Penalize { .. } | MempoolAction::BroadcastInv { .. }
-                )),
-                "{name}: {actions:?}"
-            );
-            assert_eq!(pool.size(), 0);
-            // Cached for the delivering peer only: the decision depends on
-            // the input proofs, which the id does not cover.
-            assert!(pool.is_invalidated_from(&id, peer), "{name}");
-            assert!(!pool.is_invalidated(&id), "{name}");
-        }
+                }
+            ),
+            "{name}: {outcome:?}"
+        );
+        assert!(
+            !actions.iter().any(|a| matches!(
+                a,
+                MempoolAction::Penalize { .. } | MempoolAction::BroadcastInv { .. }
+            )),
+            "{name}: {actions:?}"
+        );
+        assert_eq!(pool.size(), 0);
+        // Cached for the delivering peer only: the decision depends on
+        // the input proofs, which the id does not cover.
+        assert!(pool.is_invalidated_from(&id, peer), "{name}");
+        assert!(!pool.is_invalidated(&id), "{name}");
     }
 }
 
@@ -198,15 +249,20 @@ fn script_policy_declines_are_charged_the_decline_floor() {
 // The decline is the pool's own: consensus validation of the same bytes, with
 // no policy in force, accepts them.
 #[test]
-fn declined_transaction_is_valid_under_consensus_rules() {
-    let (boxes, bytes) = fixture("built-and-chain-111");
+fn declined_transactions_are_valid_under_consensus_rules() {
+    for (boxes, bytes) in [fixture("built-and-chain-111"), avl_fixture(3_000)] {
+        validate_by_consensus(&boxes, &bytes);
+    }
+}
+
+fn validate_by_consensus(boxes: &Boxes, bytes: &[u8]) {
     let ctx = ctx();
     let params = params();
     let mut cost = CostAccumulator::new(JitCost::from_block_cost(1_000_000).unwrap());
-    let tx = read_transaction(&mut VlqReader::new(&bytes)).unwrap();
+    let tx = read_transaction(&mut VlqReader::new(bytes)).unwrap();
     validate_transaction_parsed(
         tx,
-        &bytes,
+        bytes,
         vec![boxes.0.clone()],
         vec![],
         false,

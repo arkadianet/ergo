@@ -1,3 +1,4 @@
+use super::late::{LATE_ACCEPTABLE_TTL, MAX_LATE_PER_PEER, MAX_LATE_TOTAL};
 use super::*;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
@@ -526,7 +527,7 @@ fn late_acceptance_expires_after_ttl_sweep() {
 fn forget_timed_out_keeps_late_acceptance_so_a_late_tx_is_not_penalized() {
     // P1 forgets a timed-out mempool tx without penalty/re-request. But
     // `check_timeouts` records the timed-out peer in `late_acceptable`
-    // (allow_late_delivery), so a slow peer that delivers the tx LATE
+    // (a late allowance), so a slow peer that delivers the tx LATE
     // must still be ACCEPTED — if `forget_timed_out` cleared
     // late_acceptable, on_received would return RejectSpam and penalize
     // an honest peer, defeating the "no reason to penalize" goal.
@@ -660,7 +661,7 @@ fn primary_disconnect_preserves_another_asked_hedge() {
     tracker.mark_received(102, &id(1));
     assert_eq!(tracker.total_inflight(), 0);
     assert_eq!(tracker.inflight_count(&new_owner), 0);
-    assert!(tracker.late_acceptable.is_empty());
+    assert_eq!(tracker.late_acceptable.ids(), 0);
     assert!(tracker.retry_count.is_empty());
     assert_eq!(
         tracker.on_received(102, &id(1), &hedge),
@@ -735,4 +736,120 @@ fn same_id_under_different_types_is_tracked_separately() {
     // Timeouts report the requested type with the id.
     let result = tracker.check_timeouts(now + DELIVERY_TIMEOUT + Duration::from_secs(1));
     assert_eq!(result.retryable, vec![(announcer, vec![(2, id(5))])]);
+}
+
+// ----- late-delivery allowance bounds -----
+
+fn numbered(n: usize) -> [u8; 32] {
+    let mut out = [0; 32];
+    out[..8].copy_from_slice(&(n as u64).to_le_bytes());
+    out
+}
+
+/// Let `p` time out on `count` ids starting at `first`, one full request
+/// window at a time, and return the time after the last window.
+fn time_out_windows(
+    tracker: &mut DeliveryTracker,
+    p: PeerId,
+    first: usize,
+    count: usize,
+    mut now: Instant,
+) -> Instant {
+    let ids: Vec<_> = (first..first + count).map(numbered).collect();
+    for window in ids.chunks(MAX_IN_FLIGHT_PER_PEER) {
+        assert_eq!(tracker.request(p, 2, window, now).len(), window.len());
+        now += DELIVERY_TIMEOUT + Duration::from_millis(1);
+        for (_, timed_out) in tracker.check_timeouts(now).retryable {
+            for key in &timed_out {
+                tracker.forget_timed_out(key);
+            }
+        }
+    }
+    now
+}
+
+#[test]
+fn late_allowances_are_capped_per_peer_oldest_first() {
+    let mut tracker = DeliveryTracker::new();
+    let silent = peer(9030);
+    let slow = peer(9031);
+    let start = Instant::now();
+
+    let now = time_out_windows(&mut tracker, slow, 1_000_000, 3, start);
+    time_out_windows(
+        &mut tracker,
+        silent,
+        0,
+        MAX_LATE_PER_PEER + MAX_IN_FLIGHT_PER_PEER,
+        now,
+    );
+
+    assert_eq!(tracker.late_acceptable.held_by(&silent), MAX_LATE_PER_PEER);
+    // The oldest window made room; the newest one can still be answered.
+    assert_eq!(
+        tracker.on_received(2, &numbered(0), &silent),
+        DeliveryAction::RejectSpam
+    );
+    assert_eq!(
+        tracker.on_received(
+            2,
+            &numbered(MAX_LATE_PER_PEER + MAX_IN_FLIGHT_PER_PEER - 1),
+            &silent
+        ),
+        DeliveryAction::Accept
+    );
+    // Another peer's few late answers stay welcome.
+    for n in 0..3 {
+        assert_eq!(
+            tracker.on_received(2, &numbered(1_000_000 + n), &slow),
+            DeliveryAction::Accept
+        );
+    }
+}
+
+#[test]
+fn total_late_allowances_are_capped_at_the_expense_of_the_largest_holders() {
+    let mut tracker = DeliveryTracker::new();
+    let now = Instant::now();
+    let slow = peer(1);
+    tracker.request(slow, 102, &[id(1)], now);
+    let now = now + DELIVERY_TIMEOUT + Duration::from_millis(1);
+    tracker.check_timeouts(now);
+
+    let ids: Vec<_> = (0..MAX_LATE_PER_PEER).map(numbered).collect();
+    for port in 0..12 {
+        tracker.register_hedge_peers(102, &ids, &[peer(9000 + port)], now);
+        assert!(tracker.late_acceptable.total() <= MAX_LATE_TOTAL);
+    }
+
+    assert!(tracker.late_acceptable.total() > MAX_LATE_TOTAL * 3 / 4);
+    assert_eq!(
+        tracker.on_received(102, &id(1), &slow),
+        DeliveryAction::Accept,
+        "a peer holding few allowances keeps them although they are the oldest"
+    );
+    for port in 0..12 {
+        assert!(tracker.late_acceptable.held_by(&peer(9000 + port)) > 0);
+        tracker.cancel_peer(&peer(9000 + port), now);
+    }
+    assert_eq!(tracker.late_acceptable.total(), 1);
+}
+
+#[test]
+fn asking_a_peer_again_restarts_its_late_window() {
+    let mut tracker = DeliveryTracker::new();
+    let p = peer(9030);
+    let start = Instant::now();
+    let now = time_out_windows(&mut tracker, p, 7, 1, start);
+    // Asked again 50 s later and slow again: the answer to the second request
+    // is late, not unsolicited, although the first allowance is over 60 s old.
+    let now = time_out_windows(&mut tracker, p, 7, 1, now + Duration::from_secs(50));
+    tracker.check_timeouts(now + Duration::from_secs(20));
+    assert_eq!(
+        tracker.on_received(2, &numbered(7), &p),
+        DeliveryAction::Accept
+    );
+    assert_eq!(tracker.late_acceptable.held_by(&p), 1);
+    tracker.check_timeouts(now + LATE_ACCEPTABLE_TTL);
+    assert_eq!(tracker.late_acceptable.total(), 0);
 }
