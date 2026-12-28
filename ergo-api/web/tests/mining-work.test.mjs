@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 globalThis.location = { search: '' };
-const storage = new Map();
+const storage = new Map([['ergo.apikey', 'operator']]);
 globalThis.sessionStorage = { getItem: (key) => storage.get(key) || null, removeItem: (key) => storage.delete(key) };
 const { api } = await import('../js/api-client.js');
 const { miningWorkState, candidateMetrics } = await import('../js/mining-work.js');

@@ -242,7 +242,7 @@ function buildRows(params, configured) {
       button.type = 'button';
       button.className = 'btn btn--ghost';
       button.textContent = label;
-      button.setAttribute('aria-label', direction === 0 ? `Clear ${displayName(r.name)} desired value` : `${direction > 0 ? 'Increase' : 'Decrease'} ${displayName(r.name)} by one step from current`);
+      button.setAttribute('aria-label', direction === 0 ? `${label}: clear the ${displayName(r.name)} desired value` : `${label}: ${direction > 0 ? 'increase' : 'decrease'} ${displayName(r.name)} from its current value`);
       if (direction) button.dataset.voteStep = String(direction);
       button.addEventListener('click', () => {
         const p = latestVotes?.votableParameters?.find(p => p.id === r.id);
@@ -584,6 +584,8 @@ function renderHistoryExplorer(host, groups) {
     const ledger = historyEl('details','vh-ledger');
     ledger.append(historyEl('summary','',`Inspect all ${num(steps.length)} changes`));
     const scroll = historyEl('div','vh-ledger-scroll');
+    // Reachable by keyboard, so that the list can be scrolled with it.
+    scroll.tabIndex = 0; scroll.setAttribute('role', 'region'); scroll.setAttribute('aria-label', 'Recorded changes');
     const table = historyEl('table');
     table.setAttribute('aria-label', `${displayName(g.name)} recorded changes`);
     const head = document.createElement('thead');

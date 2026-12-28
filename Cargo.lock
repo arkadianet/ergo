@@ -837,6 +837,7 @@ dependencies = [
  "ergo-ser",
  "ergo-sigma",
  "ergo-wallet-protocol",
+ "flate2",
  "futures-util",
  "hex",
  "hmac",

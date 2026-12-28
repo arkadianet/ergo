@@ -67,7 +67,7 @@ test('authoritative refusals keep their own messages; other failures stay unavai
 
   serve([['/blockchain/indexedHeight', SYNCING], [BALANCE, GATED]]);
   await explorer.searchQuery(ADDRESS);
-  assert.equal(status(), 'address lookups unavailable — extra-index still syncing');
+  assert.equal(status(), 'address lookups unavailable — search index still syncing');
 
   serve([['/blockchain/indexedHeight', CAUGHT_UP], [BALANCE, FAILED]]);
   await explorer.searchQuery(ADDRESS);
@@ -91,7 +91,7 @@ test('an answered id probe routes even when another probe fails', async () => {
     [`/blockchain/token/byId/${ID}`, GATED],
   ]);
   await explorer.searchQuery(ID);
-  assert.equal(status(), 'not found — searched blocks + mempool only (extra-index still syncing)');
+  assert.equal(status(), 'not found — searched blocks + mempool only (search index still syncing)');
 
   // No hit and an unanswered probe: absence is not established.
   serve([['/blockchain/indexedHeight', CAUGHT_UP], [`/api/v1/transactions/${ID}/detail`, FAILED]]);
@@ -104,13 +104,13 @@ test('entity views keep invalid and index-gate explanations', async () => {
     serve([['/blockchain/indexedHeight', SYNCING], [`/blockchain/${kind}/byId/${ID}`, GATED]]);
     explorer.onRoute(`${kind}/${ID}`);
     await settle();
-    assert.equal(banner(), `${kind} not found — extra-index still syncing`);
+    assert.equal(banner(), `${kind} not found — search index still syncing`);
   }
 
   serve([['/blockchain/indexedHeight', SYNCING], [`/blockchain/transaction/byId/${ID}`, GATED]]);
   explorer.onRoute(`tx/${ID}`);
   await settle();
-  assert.equal(banner(), 'transaction not found — extra-index still syncing');
+  assert.equal(banner(), 'transaction not found — search index still syncing');
 
   serve([['/blockchain/indexedHeight', CAUGHT_UP], [BALANCE, INVALID]]);
   explorer.onRoute(`address/${ADDRESS}`);

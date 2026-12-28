@@ -21,7 +21,7 @@ test('other failures stay unavailable', () => {
   ]) assert.equal(sealedWalletStatus(res), null);
 });
 
-const { daemonLink } = await import('../js/moved-wallet.js');
+const { daemonLink, daemonLinkNote, walletCommands, commandNodeUrl } = await import('../js/moved-wallet.js');
 
 test('the node wallet page links only to an http(s) daemon address it reported', () => {
   assert.equal(daemonLink({ reason: 'wallet_moved', address: 'http://127.0.0.1:3033' }), 'http://127.0.0.1:3033/');
@@ -34,4 +34,27 @@ test('the node wallet page links only to an http(s) daemon address it reported',
     { reason: 'not_found', address: 'http://127.0.0.1:3033' },
     null,
   ]) assert.equal(daemonLink(body), null);
+});
+
+test('setup commands use an address the wallet daemon accepts on the node machine', () => {
+  const at = (href) => commandNodeUrl(new URL(href));
+  assert.deepEqual(at('http://node.lan:9053/'), { url: 'http://127.0.0.1:9053', guessed: true });
+  assert.deepEqual(at('http://192.168.1.5/'), { url: 'http://127.0.0.1', guessed: true });
+  for (const origin of ['http://127.0.0.1:9063', 'http://localhost:9053', 'http://[::1]:9053', 'https://node.example']) {
+    assert.deepEqual(at(origin), { url: origin, guessed: false });
+  }
+});
+
+test('a loopback daemon address is explained to a remote viewer', () => {
+  assert.match(daemonLinkNote('http://127.0.0.1:3033/', 'node.example'), /not the node at node\.example/);
+  assert.match(daemonLinkNote('http://127.0.0.1:3033/', 'localhost'), /this computer/);
+  assert.equal(daemonLinkNote('https://wallet.example/', 'node.example'), '');
+});
+
+test('the setup command carries this node address and shell line breaks', () => {
+  assert.match(walletCommands('http://10.0.0.5:9053').init, / \\\n  --node-url http:\/\/10\.0\.0\.5:9053 \\\n/);
+  assert.match(walletCommands('http://127.0.0.1:9099', 'testnet').init, / \\\n  --network testnet \\\n/);
+  assert.doesNotMatch(walletCommands('http://127.0.0.1:9099', 'mainnet').init, /--network/);
+  // The value goes into a command somebody pastes into a shell.
+  assert.doesNotMatch(walletCommands('http://127.0.0.1:9099', 'x; rm').init, /rm/);
 });

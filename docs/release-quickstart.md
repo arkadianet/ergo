@@ -103,6 +103,33 @@ commands. Review [CHANGELOG.md](../CHANGELOG.md) before upgrades. Source build
 and contributor instructions live in the
 [repository](https://github.com/arkadianet/ergo).
 
+## Check that it is working
+
+The dashboard's Overview names the step the node is on, with its progress,
+speed and time left:
+
+- **First minute:** the node connects to peers and starts on block headers.
+- **Genesis sync:** headers come first, then blocks. The header count is shown
+  against the height peers report. On one test machine the first 600,000 mainnet
+  headers arrived in 9 minutes. Blocks take much longer, hours to days depending
+  on the disk and CPU.
+- **Fast sync:** a chain proof, the headers after it, the state snapshot counted
+  in chunks, then the last blocks. The figures stand still for a minute or more
+  while the snapshot is installed. Expect tens of minutes on mainnet.
+- **Done:** "Your node is up to date". With the search index enabled, address and
+  token searches are complete once it reads "Ready".
+
+Without a browser, repeat this command; the heights should rise until `sync_state`
+is `at_tip`:
+
+```sh
+curl -s http://127.0.0.1:9099/api/v1/status
+```
+
+`peer_count` stays above zero on a connected node. `best_header_height` rises first
+and `best_full_block_height` follows. During a fast sync, `bootstrap` shows the
+snapshot phase and its chunks.
+
 ## Standalone wallet
 
 The wallet runs in its own daemon beside the node. Follow

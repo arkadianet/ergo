@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { blockRejectionState, bootstrapProgress, hasActiveNodeIssue, nodeGuidance } from '../js/node-guidance.js';
+import { blockRejectionState, hasActiveNodeIssue, nodeGuidance, connectionText } from '../js/node-guidance.js';
 
 const ready = { reachable: true, status: { sync_state: 'at_tip', peer_count: 10 }, indexerHealth: { status: 'caughtUp' }, indexer: { status: 'caughtUp' }, identity: { extra_index_enabled: true } };
 
@@ -84,20 +84,23 @@ test('a failed health read cannot inherit readiness from cached indexed height',
   assert.notEqual(guidance.tone, 'ok');
 });
 
-test('a snapshot download reports its own progress, not remaining blocks', () => {
-  const download = bootstrapProgress({ phase: 'downloading_chunks', chunks_received: 4096, chunks_total: 16384 });
-  assert.equal(download.percent, 25);
-  assert.equal(download.title, 'Downloading the state snapshot: 25%');
-  assert.equal(download.remaining, '12,288 of 16,384 parts remaining');
-  assert.equal(bootstrapProgress({ phase: 'installing' }).percent, null);
-  assert.equal(bootstrapProgress({ phase: 'discovery' }).label, 'Snapshot bootstrap');
-  assert.equal(bootstrapProgress({ phase: 'downloading_chunks', chunks_received: 0, chunks_total: 0 }).percent, null);
-  // After the install the ordinary block progress applies again.
-  assert.equal(bootstrapProgress({ phase: 'post_install_catchup' }), null);
+test('what the page saw of the running step outranks a stall label but not a reported issue', () => {
+  const stalled = { ...ready, status: { sync_state: 'stalled', peer_count: 4 } };
+  assert.equal(nodeGuidance(stalled).tone, 'warn');
+  for (const stall of ['moving', 'checking', 'uncounted']) assert.equal(nodeGuidance({ ...stalled, stall }).tone, 'neutral');
+  // Watched long enough, a stop is raised without waiting for the label.
+  assert.equal(nodeGuidance({ ...stalled, stall: 'stopped', status: { ...stalled.status, sync_state: 'syncing' } }).title, 'Investigate the sync stall');
+  assert.equal(nodeGuidance({ ...stalled, stall: 'moving', status: { ...stalled.status, apply_wedged: true } }).tone, 'error');
+  assert.equal(nodeGuidance({ ...ready, status: { sync_state: 'syncing', peer_count: 4, bootstrap: { phase: 'halted' } } }).tone, 'error');
 });
 
-test('a stall names the missing snapshot only while looking for one', () => {
-  const stalled = (phase) => nodeGuidance({ ...ready, status: { sync_state: 'stalled', peer_count: 3, bootstrap: { phase } } }).title;
-  assert.equal(stalled('discovery'), 'No state snapshot found yet');
-  assert.equal(stalled('downloading_chunks'), 'Investigate the sync stall');
+test('an error answer is not reported as a lost connection', () => {
+  assert.deepEqual(connectionText(null), { state: 'API connected', note: '' });
+  assert.match(connectionText(null, true).note, /limits requests/);
+  // 502 and 504 come from a proxy that cannot reach the node.
+  for (const status of [0, 502, 504]) assert.match(connectionText({ status }).note, /Connection lost/);
+  assert.match(connectionText({ status: 500 }).note, /HTTP 500/);
+  assert.match(connectionText({ status: 429 }).note, /limits requests/);
+  // A sign-in page of a proxy answers 200 with something that is not JSON.
+  assert.match(connectionText({ status: 200 }).note, /Something other than the node/);
 });

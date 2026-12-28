@@ -604,8 +604,9 @@ Consequences:
   victim's browser hitting `127.0.0.1:9099`. A rebinding page can also
   send an `api_key` header under its same-origin hostname: privileged routes
   rely on a secret key, with the Host guard adding defense in depth.
-  A request with no `Host` header or HTTP/2 `:authority` is allowed
-  (HTTP/1.0 tooling). On a non-loopback bind the guard only activates
+  A request with no `Host` header is allowed (HTTP/1.0 tooling). The API
+  listener speaks HTTP/1 only, so a reverse proxy has to use HTTP/1 towards
+  the node, whatever it offers its own clients. On a non-loopback bind the guard only activates
   when `allowed_hosts` is non-empty — most public deployments front the
   API with a reverse proxy that already validates `Host`/SNI, and
   enforcing here by default would risk breaking that setup for no
