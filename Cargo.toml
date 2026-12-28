@@ -121,7 +121,7 @@ thiserror   = "2"
 tokio       = "1"
 async-trait = "0.1.92"
 zeroize    = { version = "1", features = ["derive"] }
-rpassword  = "7"
+rpassword  = "8"
 # Safe Unix-only socket creation mask used by the wallet daemon.
 rustix     = "1.1"
 
