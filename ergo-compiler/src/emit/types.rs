@@ -1,5 +1,7 @@
+use std::collections::HashMap;
+
 use ergo_primitives::group_element::GroupElement;
-use ergo_ser::sigma_type::SigmaType;
+use ergo_ser::sigma_type::{SigmaType, TypeList};
 use ergo_ser::sigma_value::{CollValue, SigmaBoolean, SigmaValue};
 
 use crate::stype::SType;
@@ -14,7 +16,14 @@ use super::EmitError;
 /// a `SigmaType::STypeVar` (the ergo-ser writer requires exactly that shape,
 /// `sigma_type.rs:235-244`). `NoType`/`STypeApply` are compiler-internal and
 /// error as [`EmitError::UnresolvedType`].
+///
+/// Parts the type shares are mapped once and shared in the result.
 pub(crate) fn map_type(t: &SType) -> Result<SigmaType, EmitError> {
+    map_type_once(t, &mut HashMap::new())
+}
+
+/// [`map_type`]; `mapped` holds the item lists done, by address.
+fn map_type_once(t: &SType, mapped: &mut HashMap<usize, TypeList>) -> Result<SigmaType, EmitError> {
     Ok(match t {
         // Compiler-internal shapes the typer must eliminate (OQ2 defense).
         SType::NoType => return Err(EmitError::UnresolvedType("NoType".to_string())),
@@ -44,10 +53,18 @@ pub(crate) fn map_type(t: &SType) -> Result<SigmaType, EmitError> {
         SType::STypeVar(name) => SigmaType::STypeVar(name.clone()),
 
         // Compound shapes recurse.
-        SType::SColl(elem) => SigmaType::SColl(Box::new(map_type(elem)?)),
-        SType::SOption(elem) => SigmaType::SOption(Box::new(map_type(elem)?)),
+        SType::SColl(elem) => SigmaType::coll(map_type_once(elem, mapped)?),
+        SType::SOption(elem) => SigmaType::option(map_type_once(elem, mapped)?),
         SType::STuple(elems) => {
-            SigmaType::STuple(elems.iter().map(map_type).collect::<Result<Vec<_>, _>>()?)
+            if let Some(items) = mapped.get(&elems.address()) {
+                return Ok(SigmaType::STuple(items.clone()));
+            }
+            let items: TypeList = elems
+                .iter()
+                .map(|elem| map_type_once(elem, mapped))
+                .collect::<Result<_, _>>()?;
+            mapped.insert(elems.address(), items.clone());
+            SigmaType::STuple(items)
         }
 
         // SFunc: dom→t_dom, range→t_range, String idents → STypeVar
@@ -58,8 +75,11 @@ pub(crate) fn map_type(t: &SType) -> Result<SigmaType, EmitError> {
             range,
             tpe_params,
         } => SigmaType::SFunc {
-            t_dom: dom.iter().map(map_type).collect::<Result<Vec<_>, _>>()?,
-            t_range: Box::new(map_type(range)?),
+            t_dom: dom
+                .iter()
+                .map(|t| map_type_once(t, mapped))
+                .collect::<Result<_, _>>()?,
+            t_range: map_type_once(range, mapped)?.into(),
             tpe_params: tpe_params
                 .iter()
                 .map(|ident| SigmaType::STypeVar(ident.clone()))
@@ -102,11 +122,11 @@ pub(crate) fn map_const(p: &ConstPayload, t: &SType) -> Result<(SigmaType, Sigma
         ConstPayload::Unit => (SigmaType::SUnit, SigmaValue::Unit),
         // Signed i8 elements reinterpreted as raw wire bytes.
         ConstPayload::ByteColl(bytes) => (
-            SigmaType::SColl(Box::new(SigmaType::SByte)),
+            SigmaType::SColl(SigmaType::SByte.into()),
             SigmaValue::Coll(CollValue::Bytes(bytes.iter().map(|b| *b as u8).collect())),
         ),
         ConstPayload::LongColl(longs) => (
-            SigmaType::SColl(Box::new(SigmaType::SLong)),
+            SigmaType::SColl(SigmaType::SLong.into()),
             SigmaValue::Coll(CollValue::Values(
                 longs.iter().map(|v| SigmaValue::Long(*v)).collect(),
             )),
@@ -120,7 +140,9 @@ pub(crate) fn map_const(p: &ConstPayload, t: &SType) -> Result<(SigmaType, Sigma
         // construction (address.rs:365-368).
         ConstPayload::ProveDlog(pubkey) => (
             SigmaType::SSigmaProp,
-            SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(GroupElement::from_bytes(*pubkey))),
+            SigmaValue::SigmaProp(
+                SigmaBoolean::ProveDlog(GroupElement::from_bytes(*pubkey)).into(),
+            ),
         ),
         // Opaque env-injected sigma proposition: no curve bytes to
         // serialize (module docs + lib.rs ledger entry).

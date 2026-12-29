@@ -13,39 +13,91 @@
 //! `getOrElse` tell them apart. Collections of other primitive types are
 //! always the generic class.
 
-use std::ops::{Deref, DerefMut};
+use std::ops::Deref;
 
-/// Items of a primitive-element collection; `generic` marks the reference's
-/// generic collection class. Equality compares the items only.
-#[derive(Clone, Default)]
+/// Items of a collection held in one typed array; `generic` marks the
+/// reference's generic collection class. Equality compares the items only.
+/// Also the storage of the other typed carriers (boxes, headers, tokens,
+/// propositions), which have no class to mark.
 pub struct PrimColl<T> {
     /// Shared, so a clone costs a reference count and a collection held by
-    /// many others is stored once. A write through `DerefMut` copies the
-    /// items first when they are shared.
-    items: std::rc::Rc<Vec<T>>,
+    /// many others is stored once.
+    store: std::rc::Rc<Storage<T>>,
+    /// The items are `store[from..from + len]`: a slice shares its source.
+    from: u32,
+    len: u32,
     generic: bool,
     specialised: bool,
 }
 
+/// Items of a collection and the bytes counted for them (see
+/// `crate::policy`).
+struct Storage<T> {
+    items: Vec<T>,
+    held: i64,
+}
+
+impl<T> Storage<T> {
+    fn new(items: Vec<T>) -> Self {
+        let mut storage = Self { items, held: 0 };
+        storage.count();
+        storage
+    }
+
+    /// Count the items as they are now.
+    fn count(&mut self) {
+        let held = (std::mem::size_of_val(&self.items[..]) + std::mem::size_of::<Self>()) as i64;
+        crate::policy::hold(held - self.held);
+        self.held = held;
+    }
+}
+
+impl<T> Drop for Storage<T> {
+    fn drop(&mut self) {
+        crate::policy::hold(-self.held);
+    }
+}
+
+impl<T> Clone for PrimColl<T> {
+    fn clone(&self) -> Self {
+        Self {
+            store: std::rc::Rc::clone(&self.store),
+            ..*self
+        }
+    }
+}
+
+impl<T> Default for PrimColl<T> {
+    fn default() -> Self {
+        Self::new(Vec::new())
+    }
+}
+
+/// A slice this short is copied, so that it does not keep its source: the copy
+/// is hardly larger than the handle of a view.
+const COPIED_SLICE_BYTES: usize = 64;
+
 impl<T> PrimColl<T> {
+    fn build(items: Vec<T>, generic: bool, specialised: bool) -> Self {
+        Self {
+            len: u32::try_from(items.len()).expect("a collection holds fewer than 2^32 items"),
+            store: std::rc::Rc::new(Storage::new(items)),
+            from: 0,
+            generic,
+            specialised,
+        }
+    }
+
     /// Items in the specialised class, as most producers build them.
     pub fn new(items: Vec<T>) -> Self {
-        Self {
-            items: std::rc::Rc::new(items),
-            generic: false,
-            specialised: false,
-        }
+        Self::build(items, false, false)
     }
 
     /// Items of a wider primitive type in the specialised class, as `indices`
     /// builds its result. Collections of bytes and booleans are specialised
     /// unless marked generic.
     pub fn specialised(items: Vec<T>) -> Self {
-        Self {
-            items: std::rc::Rc::new(items),
-            generic: false,
-            specialised: true,
-        }
+        Self::build(items, false, true)
     }
 
     /// Whether these items were built by [`Self::specialised`].
@@ -56,10 +108,15 @@ impl<T> PrimColl<T> {
     /// Items in the generic class, as a collection built at an abstract
     /// element type holds them.
     pub fn generic(items: Vec<T>) -> Self {
+        Self::build(items, true, false)
+    }
+
+    /// The same items in the generic class.
+    pub fn into_generic(self) -> Self {
         Self {
-            items: std::rc::Rc::new(items),
             generic: true,
             specialised: false,
+            ..self
         }
     }
 
@@ -68,22 +125,31 @@ impl<T> PrimColl<T> {
         self.generic
     }
 
-    /// The same class with other items, for operations that keep it
-    /// (`slice`).
-    pub fn with_items(&self, items: Vec<T>) -> Self {
+    /// Items `from..until` (clamped) in the same class, sharing the storage.
+    pub fn slice(&self, from: usize, until: usize) -> Self
+    where
+        T: Clone,
+    {
+        let from = from.min(self.len());
+        let until = until.min(self.len()).max(from);
+        let len = until - from;
+        if len < self.len() && len.saturating_mul(std::mem::size_of::<T>()) <= COPIED_SLICE_BYTES {
+            return Self::build(self[from..until].to_vec(), self.generic, self.specialised);
+        }
         Self {
-            items: std::rc::Rc::new(items),
-            generic: self.generic,
-            specialised: self.specialised,
+            store: std::rc::Rc::clone(&self.store),
+            from: self.from + from as u32,
+            len: len as u32,
+            ..*self
         }
     }
 
     /// `other`'s items in this collection's class.
     pub fn in_class_of<U>(other: PrimColl<T>, class: &PrimColl<U>) -> Self {
         Self {
-            items: other.items,
             generic: class.generic,
             specialised: class.specialised,
+            ..other
         }
     }
 
@@ -91,14 +157,84 @@ impl<T> PrimColl<T> {
     where
         T: Clone,
     {
-        std::rc::Rc::try_unwrap(self.items).unwrap_or_else(|shared| (*shared).clone())
+        if self.len() < self.store.items.len() {
+            return self.to_vec();
+        }
+        match std::rc::Rc::try_unwrap(self.store) {
+            Ok(mut own) => std::mem::take(&mut own.items),
+            Err(shared) => shared.items.clone(),
+        }
+    }
+
+    /// Change the items, with room for `more`. They are copied first unless
+    /// nothing else holds them.
+    fn edit(&mut self, more: usize, change: impl FnOnce(&mut Vec<T>))
+    where
+        T: Clone,
+    {
+        let whole = self.len() == self.store.items.len();
+        if !whole || std::rc::Rc::get_mut(&mut self.store).is_none() {
+            let mut own = Vec::with_capacity(self.len() + more);
+            own.extend_from_slice(self);
+            self.store = std::rc::Rc::new(Storage::new(own));
+            self.from = 0;
+        }
+        let store = std::rc::Rc::get_mut(&mut self.store).expect("the items are held once");
+        change(&mut store.items);
+        store.count();
+        self.len = u32::try_from(store.items.len()).expect("fewer than 2^32 items");
+    }
+
+    /// Append `items`.
+    pub fn extend_from_slice(&mut self, items: &[T])
+    where
+        T: Clone,
+    {
+        self.edit(items.len(), |own| own.extend_from_slice(items));
+    }
+
+    /// Replace item `index`, which must exist.
+    pub fn set(&mut self, index: usize, item: T)
+    where
+        T: Clone,
+    {
+        self.edit(0, |own| own[index] = item);
+    }
+
+    /// The items in reverse order, in the same class.
+    pub fn reversed(mut self) -> Self
+    where
+        T: Clone,
+    {
+        self.edit(0, |own| own.reverse());
+        self
+    }
+
+    /// Identity of the storage and the items shown of it.
+    pub(crate) fn view(&self) -> (usize, u32, u32) {
+        let addr = std::rc::Rc::as_ptr(&self.store) as *const () as usize;
+        (addr, self.from, self.len)
+    }
+
+    /// Keeps the storage's address from being used again.
+    pub(crate) fn guard(&self) -> std::rc::Weak<dyn std::any::Any>
+    where
+        T: 'static,
+    {
+        let weak: std::rc::Weak<Storage<T>> = std::rc::Rc::downgrade(&self.store);
+        weak
+    }
+
+    /// Whether another holder can present this storage again.
+    pub(crate) fn is_shared(&self) -> bool {
+        std::rc::Rc::strong_count(&self.store) > 1
     }
 }
 
 /// Prints the items alone, as the plain vector did.
 impl<T: std::fmt::Debug> std::fmt::Debug for PrimColl<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        fmt_bounded(&self.items, f)
+        fmt_bounded(self, f)
     }
 }
 
@@ -147,6 +283,23 @@ pub(crate) fn fmt_bounded<T: std::fmt::Debug>(
     result
 }
 
+/// One value printed as itself, or cut where the rendering's total runs out.
+pub(crate) fn fmt_bounded_one<T: std::fmt::Debug>(
+    item: &T,
+    f: &mut std::fmt::Formatter<'_>,
+) -> std::fmt::Result {
+    let left = DEBUG_BUDGET.with(|b| b.get());
+    if left == Some(0) {
+        return f.write_str("...");
+    }
+    DEBUG_BUDGET.with(|b| b.set(Some(left.unwrap_or(DEBUG_TOTAL_ITEMS) - 1)));
+    let result = item.fmt(f);
+    if left.is_none() {
+        DEBUG_BUDGET.with(|b| b.set(None));
+    }
+    result
+}
+
 impl<T> From<Vec<T>> for PrimColl<T> {
     fn from(items: Vec<T>) -> Self {
         Self::new(items)
@@ -160,27 +313,22 @@ impl<T: Clone> From<PrimColl<T>> for Vec<T> {
 }
 
 impl<T> Deref for PrimColl<T> {
-    type Target = Vec<T>;
-    fn deref(&self) -> &Vec<T> {
-        &self.items
-    }
-}
-
-impl<T: Clone> DerefMut for PrimColl<T> {
-    fn deref_mut(&mut self) -> &mut Vec<T> {
-        std::rc::Rc::make_mut(&mut self.items)
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        let from = self.from as usize;
+        &self.store.items[from..from + self.len as usize]
     }
 }
 
 impl<T: PartialEq> PartialEq for PrimColl<T> {
     fn eq(&self, other: &Self) -> bool {
-        std::rc::Rc::ptr_eq(&self.items, &other.items) || *self.items == *other.items
+        self.view() == other.view() || self[..] == other[..]
     }
 }
 
 impl<T: PartialEq> PartialEq<Vec<T>> for PrimColl<T> {
     fn eq(&self, other: &Vec<T>) -> bool {
-        &*self.items == other
+        self[..] == other[..]
     }
 }
 
@@ -196,7 +344,7 @@ impl<'a, T> IntoIterator for &'a PrimColl<T> {
     type Item = &'a T;
     type IntoIter = std::slice::Iter<'a, T>;
     fn into_iter(self) -> Self::IntoIter {
-        self.items.iter()
+        self.iter()
     }
 }
 
@@ -208,13 +356,13 @@ impl<T> FromIterator<T> for PrimColl<T> {
 
 impl<T: PartialEq> PartialEq<PrimColl<T>> for Vec<T> {
     fn eq(&self, other: &PrimColl<T>) -> bool {
-        self == &*other.items
+        self[..] == other[..]
     }
 }
 
 impl<T> AsRef<[T]> for PrimColl<T> {
     fn as_ref(&self) -> &[T] {
-        &self.items
+        self
     }
 }
 
@@ -228,10 +376,31 @@ mod tests {
     fn a_clone_shares_its_items_until_one_side_writes() {
         let original = PrimColl::new(vec![1u8, 2, 3]);
         let mut copy = original.clone();
-        assert!(std::rc::Rc::ptr_eq(&original.items, &copy.items));
-        copy.push(4);
-        assert_eq!(*original, vec![1, 2, 3]);
-        assert_eq!(*copy, vec![1, 2, 3, 4]);
+        assert_eq!(original.view(), copy.view());
+        copy.extend_from_slice(&[4]);
+        copy.set(0, 9);
+        assert_eq!(original, vec![1, 2, 3]);
+        assert_eq!(copy, vec![9, 2, 3, 4]);
+    }
+
+    #[test]
+    fn a_slice_shares_its_source_unless_it_is_short() {
+        let source = PrimColl::generic((0..1000i64).collect());
+        let slice = source.slice(100, 900).slice(50, 5000);
+        assert_eq!(slice.view().0, source.view().0);
+        assert_eq!(slice, (150..900i64).collect::<Vec<_>>());
+        assert!(slice.is_generic());
+        // Writing to the slice leaves the source alone.
+        let mut written = slice.clone();
+        written.set(0, -1);
+        assert_eq!((written[0], slice[0], source[150]), (-1, 150, 150));
+        assert_eq!(slice.clone().into_vec().len(), 750);
+
+        let short = source.slice(10, 12);
+        assert_ne!(short.view().0, source.view().0);
+        assert_eq!(short, vec![10, 11]);
+        assert!(source.slice(900, 100).is_empty());
+        assert!(source.slice(2000, 3000).is_empty());
     }
 
     #[test]

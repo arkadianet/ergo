@@ -1,5 +1,5 @@
 {
-  "_source": "scripts/jvm_serde_oracle/ErgoSerdeOracle.scala (sigma-state 6.0.6 + ergo-core 6.0.6), runs 2026-09-30 with the <surface>@<activated> spec; `oracle` is the JVM output line verbatim; later vectors from the same oracle on sigma-state/ergo-core 6.0.7",
+  "_source": "scripts/jvm_serde_oracle/ErgoSerdeOracle.scala (sigma-state 6.0.6 + ergo-core 6.0.6), runs 2026-09-30 with the <surface>@<activated> spec; `oracle` is the JVM output line verbatim; later vectors from the same oracle on sigma-state/ergo-core 6.0.7; recaptured on ergo 6.0.9 (v6.0.9-candidate ec2e69c5e4, sigma-state 6.0.10) 2026-12-28",
   "_rule": "VersionContext.scala:20 require(activatedVersion < JitActivationVersion(2) || ergoTreeVersion <= activatedVersion); a failing require is re-thrown by ErgoTreeSerializer.deserializeErgoTree as a SerializerException (hard reject, size bit or not); below activated 2 the require is inert and a failing body is kept as UnparsedErgoTree when the size bit is set",
   "_issue": "#327",
   "vectors": [
@@ -420,7 +420,7 @@
       "surface": "ergo_box_candidate",
       "activated_version": 1,
       "hex": "c0843d0c010492a7210000",
-      "oracle": "ACCEPT c0843d0c010492a7210000",
+      "oracle": "REJECT SerializerException",
       "note": "sigma-state/ergo-core 6.0.7 oracle: tree version 4, truncated Int constant body"
     },
     {
@@ -462,7 +462,7 @@
       "surface": "ergo_box_candidate",
       "activated_version": 1,
       "hex": "c0843d0c01ff92a7210000",
-      "oracle": "REJECT ConstraintFailed",
+      "oracle": "REJECT SerializerException",
       "note": "sigma-state/ergo-core 6.0.7 oracle: tree version 4, unknown opcode body"
     },
     {
@@ -658,7 +658,7 @@
       "surface": "ergo_box_candidate",
       "activated_version": 1,
       "hex": "c0843d0d010492a7210000",
-      "oracle": "ACCEPT c0843d0d010492a7210000",
+      "oracle": "REJECT SerializerException",
       "note": "sigma-state/ergo-core 6.0.7 oracle: tree version 5, truncated Int constant body"
     },
     {
@@ -700,7 +700,7 @@
       "surface": "ergo_box_candidate",
       "activated_version": 1,
       "hex": "c0843d0d01ff92a7210000",
-      "oracle": "REJECT ConstraintFailed",
+      "oracle": "REJECT SerializerException",
       "note": "sigma-state/ergo-core 6.0.7 oracle: tree version 5, unknown opcode body"
     },
     {
@@ -896,7 +896,7 @@
       "surface": "ergo_box_candidate",
       "activated_version": 1,
       "hex": "c0843d0f010492a7210000",
-      "oracle": "ACCEPT c0843d0f010492a7210000",
+      "oracle": "REJECT SerializerException",
       "note": "sigma-state/ergo-core 6.0.7 oracle: tree version 7, truncated Int constant body"
     },
     {
@@ -938,7 +938,7 @@
       "surface": "ergo_box_candidate",
       "activated_version": 1,
       "hex": "c0843d0f01ff92a7210000",
-      "oracle": "REJECT ConstraintFailed",
+      "oracle": "REJECT SerializerException",
       "note": "sigma-state/ergo-core 6.0.7 oracle: tree version 7, unknown opcode body"
     },
     {

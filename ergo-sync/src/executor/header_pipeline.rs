@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use ergo_p2p::peer::{PeerId, Penalty};
 use ergo_ser::modifier_id::ExpectedSections;
 use ergo_state::{ChainStateRead, HeaderSectionStore};
+use ergo_validation::header::HeaderValidationError;
 use rayon::prelude::*;
 use tracing::{debug, info, warn};
 
@@ -31,6 +32,11 @@ use super::{SyncExecutor, LAST_HEADERS_WINDOW};
 /// against the spec §4 "~448 MB total" budget — the orphan
 /// buffer is the temporary IBD overflow, not steady-state state.
 pub(crate) const ORPHAN_HEADER_LIMIT: usize = 100_000;
+/// Headers kept per height before further ones that are not a new best header
+/// are left out.
+pub(crate) const HEADERS_PER_HEIGHT: usize = 32;
+/// The same for a header from a peer this node dialed.
+pub(crate) const HEADERS_PER_HEIGHT_DIALED: usize = 2 * HEADERS_PER_HEIGHT;
 /// During IBD, ignore orphan headers too far ahead of `best_header`.
 ///
 /// Bumped from 30_000 → 60_000 with Step D's anchor-spacing
@@ -95,6 +101,34 @@ fn report_header_flush_failure(
     error: &ergo_state::store::StateError,
 ) {
     super::report_sync_storage_failure(store, "header_pipeline", operation, error);
+}
+
+/// Whether the header declares another difficulty than its ancestors ask for.
+fn is_wrong_difficulty(error: &HeaderProcessError) -> bool {
+    matches!(
+        error,
+        HeaderProcessError::Validation(HeaderValidationError::Difficulty(
+            ergo_crypto::pow::DifficultyError::NbitsMismatch { .. }
+        ))
+    )
+}
+
+/// Forget a valid header that was not stored, so that it can be taken later.
+fn leave_out_header(
+    coordinator: &mut SyncCoordinator,
+    peer: PeerId,
+    header_id: &[u8; 32],
+    height: u32,
+    stored: usize,
+) {
+    coordinator.forget_received_modifier(header_id);
+    tracing::debug!(
+        height,
+        stored,
+        header_id = %hex::encode(header_id),
+        peer = %peer,
+        "header not stored: enough others at its height",
+    );
 }
 
 /// Whether the best header before a header batch is no longer on the best
@@ -179,6 +213,24 @@ impl SyncExecutor {
         Ok((processed, drain_actions))
     }
 
+    /// How many headers the height of `header_id` may have for it to be stored
+    /// as well, or `None` when it is taken in any case because a header that
+    /// builds on it is waiting.
+    fn height_limit(
+        &self,
+        coordinator: &SyncCoordinator,
+        peer: &PeerId,
+        header_id: &[u8; 32],
+    ) -> Option<usize> {
+        if self.orphan_headers.contains_key(header_id) {
+            None
+        } else if coordinator.is_dialed(peer) {
+            Some(HEADERS_PER_HEIGHT_DIALED)
+        } else {
+            Some(HEADERS_PER_HEIGHT)
+        }
+    }
+
     pub(super) fn handle_validate_header(
         &mut self,
         peer: PeerId,
@@ -223,14 +275,16 @@ impl SyncExecutor {
         // A new best whose parent is not the previous best is a branch switch;
         // only then can pending entries fall off the best chain.
         let previous_best = store.chain_state_meta().best_header_id;
+        let height_limit = self.height_limit(coordinator, &peer, &header_id);
         let t_fin = Instant::now();
-        let finalize_result = header_proc::finalize_header(
+        let finalize_result = header_proc::finalize_header_within(
             store,
             pre,
             header_bytes,
             &self.chain_config,
             self.header_checkpoint,
             self.genesis_id,
+            height_limit,
         );
         self.header_perf
             .add_finalize(t_fin.elapsed().as_nanos() as u64);
@@ -248,6 +302,7 @@ impl SyncExecutor {
                     processed.height,
                     processed.header.timestamp,
                     expected,
+                    processed.is_new_best,
                     now,
                 );
                 if processed.is_new_best && processed.parent_id != previous_best {
@@ -261,6 +316,10 @@ impl SyncExecutor {
                 followup
             }
             Err(HeaderProcessError::AlreadyKnown { .. }) => Vec::new(),
+            Err(HeaderProcessError::HeightFull { height, stored }) => {
+                leave_out_header(coordinator, peer, &header_id, height, stored);
+                Vec::new()
+            }
             Err(HeaderProcessError::ParentNotFound { .. }) => {
                 if !self.buffer_or_defer_orphan_header(
                     peer,
@@ -392,14 +451,28 @@ impl SyncExecutor {
         store.begin_header_batch();
         let t_fin = Instant::now();
         let mut actions = Vec::new();
+        // A block that another one in this batch builds on is always kept.
+        let batch_parents: HashSet<[u8; 32]> = pre_validated
+            .iter()
+            .filter_map(|(_, _, _, result)| Some(result.as_ref().ok()?.parent_id()))
+            .collect();
         for (peer, modifier_id, bytes, result) in pre_validated {
             match result {
                 Ok(pre) => {
                     let header_id = *pre.header_id();
                     let header_height = pre.height();
                     let pre_for_buffer = pre.clone();
-                    match header_proc::finalize_header(
-                        store, pre, &bytes, &config, checkpoint, genesis_id,
+                    let height_limit = self
+                        .height_limit(coordinator, &peer, &header_id)
+                        .filter(|_| !batch_parents.contains(&header_id));
+                    match header_proc::finalize_header_within(
+                        store,
+                        pre,
+                        &bytes,
+                        &config,
+                        checkpoint,
+                        genesis_id,
+                        height_limit,
                     ) {
                         Ok(processed) => {
                             let expected = ExpectedSections::from_header(
@@ -414,12 +487,16 @@ impl SyncExecutor {
                                 processed.height,
                                 processed.header.timestamp,
                                 expected,
+                                processed.is_new_best,
                                 now,
                             );
                             actions.extend(followup);
                             self.push_validated_header(&processed, &bytes, store);
                         }
                         Err(HeaderProcessError::AlreadyKnown { .. }) => {}
+                        Err(HeaderProcessError::HeightFull { height, stored }) => {
+                            leave_out_header(coordinator, peer, &header_id, height, stored);
+                        }
                         Err(HeaderProcessError::ParentNotFound { .. }) => {
                             self.buffer_or_defer_orphan_header(
                                 peer,
@@ -578,8 +655,16 @@ impl SyncExecutor {
             let header_id = *pre.header_id();
             let header_height = pre.height();
             let pre_for_buffer = pre.clone();
-            match header_proc::finalize_header(store, pre, &bytes, &config, checkpoint, genesis_id)
-            {
+            let height_limit = self.height_limit(coordinator, &peer, &header_id);
+            match header_proc::finalize_header_within(
+                store,
+                pre,
+                &bytes,
+                &config,
+                checkpoint,
+                genesis_id,
+                height_limit,
+            ) {
                 Ok(processed) => {
                     // Children waiting on THIS header are now eligible
                     // — pull them out of the buffer and onto the queue.
@@ -605,6 +690,7 @@ impl SyncExecutor {
                         processed.height,
                         processed.header.timestamp,
                         expected,
+                        processed.is_new_best,
                         now,
                     );
                     all_actions.extend(followup);
@@ -661,10 +747,21 @@ impl SyncExecutor {
                     });
                 }
                 Err(HeaderProcessError::AlreadyKnown { .. }) => {}
+                Err(HeaderProcessError::HeightFull { height, stored }) => {
+                    leave_out_header(coordinator, peer, &header_id, height, stored);
+                }
                 Err(e) => {
                     report_header_failure(store, peer, "finalize_header_orphan_drain", &e);
                     refuse_local_header_failure(&e);
                     coordinator.forget_received_modifier(&header_id);
+                    // The other failures may depend on when the parent
+                    // arrived.
+                    if is_wrong_difficulty(&e) {
+                        all_actions.push(Action::Penalize {
+                            peer,
+                            penalty: Penalty::Misbehavior,
+                        });
+                    }
                 }
             }
         }
@@ -1016,10 +1113,22 @@ impl SyncExecutor {
                 .insert(processed.height, processed.header_id);
             return;
         }
-        if let Err(error) = self.hydrate_from_store(store) {
+        if let Err(error) = self.rebuild_header_caches(store, processed.header_id, processed.height)
+        {
             panic!("best-header cache hydration failed: {error}");
         }
-        if let Some(after_tip) = processed.height.checked_add(1) {
+    }
+
+    /// Reload the recent-header window and repair the height index after the
+    /// best header moved to another branch, ending in `id` at `height`.
+    pub(super) fn rebuild_header_caches(
+        &mut self,
+        store: &ergo_state::StateBackendKind,
+        id: [u8; 32],
+        height: u32,
+    ) -> Result<(), super::startup::HydrationError> {
+        self.hydrate_from_store(store)?;
+        if let Some(after_tip) = height.checked_add(1) {
             self.header_index.split_off(&after_tip);
         }
         // The selected header fork can diverge below the applied full tip.
@@ -1036,29 +1145,28 @@ impl SyncExecutor {
             },
             |(height, _)| *height,
         );
-        let mut current_id = processed.header_id;
-        let mut current_height = processed.height;
+        let mut current_id = id;
+        let mut current_height = height;
         while current_height >= floor && current_height > 0 && current_id != [0; 32] {
             if self.header_index.get(&current_height) == Some(&current_id) {
                 break;
             }
-            let Some(meta) = store
-                .get_header_meta(&current_id)
-                .unwrap_or_else(|error| panic!("best-header index lookup failed: {error}"))
-            else {
+            let Some(meta) = store.get_header_meta(&current_id)? else {
                 // A NiPoPoW proof's sparse prefix ends the stored ancestry.
                 if super::startup::is_sparse_prefix_gap(store, current_height) {
                     break;
                 }
-                panic!(
-                    "best-header index ancestor is missing: {}",
-                    hex::encode(current_id)
-                );
+                return Err(super::startup::HydrationError::MissingPersistedRow {
+                    phase: "rebuild_header_caches",
+                    kind: "header_meta",
+                    id: hex::encode(current_id),
+                });
             };
             self.header_index.insert(current_height, current_id);
             current_id = meta.parent_id;
             current_height -= 1;
         }
+        Ok(())
     }
 }
 

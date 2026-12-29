@@ -31,36 +31,41 @@
 use std::collections::{HashMap, HashSet};
 
 use ergo_primitives::digest::Digest32;
+use ergo_primitives::reader::VlqReader;
 use ergo_primitives::writer::VlqWriter;
 use ergo_ser::ergo_box::ErgoBox;
-use ergo_ser::transaction::transaction_id;
+use ergo_ser::transaction::{transaction_id, Transaction};
 use redb::ReadableTable;
 use tracing::{info, warn};
 
-use crate::address::IndexedAddress;
+use crate::address::{lists_box, read_indexed_address, IndexedAddress};
 use crate::apply::{candidate_token_deltas, flush_addresses, load_address_into_map, IndexerBlock};
 use crate::error::{BoxMissingContext, IndexerError};
+use crate::segment::Segment;
 use crate::segment_buffer::{
     flush_staged_spills, pop_box_entry, pop_tx_entry, tolerate_secondary_drift,
     unflip_box_segment_entry,
 };
 use crate::segment_id::tree_hash_from_bytes;
-use crate::ser::boxes::{deserialize_indexed_box, serialize_indexed_box};
+use crate::ser::boxes::{decode_box_row, listed_reading, number_in_row, serialize_indexed_box};
 use crate::ser::txs::deserialize_indexed_tx;
 use crate::spill::{AddressSpills, SpillStaging, SpillTable, TemplateSpills, TokenSpills};
 use crate::store::storage_rent::{
     insert_unspent as storage_rent_insert, remove_unspent as storage_rent_remove,
     UNSPENT_BY_CREATION_HEIGHT,
 };
+use crate::store::tables::RECEIVED_SCRIPTS;
 use crate::store::tables::{
     INDEXED_ADDRESS, INDEXED_BOX, INDEXED_TEMPLATE, INDEXED_TOKEN, INDEXED_TX, INDEXER_UNDO,
     NUMERIC_BOX, NUMERIC_TX,
 };
 use crate::store::{meta as meta_io, undo::UndoEntry, IndexerMeta, IndexerStore};
 use crate::template::{
-    flush_templates, load_template_into_map, template_hash_for_box_bytes, IndexedTemplate,
+    flush_templates, load_template_into_map, read_indexed_template, template_hash_for_box_bytes,
+    IndexedTemplate,
 };
 use crate::token::{flush_tokens, is_mint, load_required_token_into_map, IndexedToken};
+use crate::{BoxId, TxId};
 use ergo_indexer_types::{is_protocol_genesis_box, IndexedErgoBox, TokenId};
 
 /// Roll back the indexer's current tip block.
@@ -110,11 +115,128 @@ pub(crate) fn rollback_one_block_with_changes(
             height: height_u64,
         });
     }
+    roll_back(
+        store,
+        meta,
+        &ids_in_block(block)?,
+        Some(block),
+        capture_changes,
+    )
+}
+
+/// The ids a rollback needs of one transaction. The rows of the index hold
+/// everything else.
+pub(crate) struct TxIds {
+    tx_id: TxId,
+    inputs: Vec<BoxId>,
+    outputs: Vec<BoxId>,
+}
+
+fn ids_in_block(block: &IndexerBlock<'_>) -> Result<Vec<TxIds>, IndexerError> {
+    let of_tx = |tx: &Transaction| {
+        let tx_id = transaction_id(tx)?;
+        let outputs = tx.output_candidates.iter().enumerate();
+        let outputs = outputs
+            .map(|(index, candidate)| {
+                ErgoBox {
+                    candidate: candidate.clone(),
+                    transaction_id: tx_id,
+                    index: index as u16,
+                }
+                .box_id()
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(TxIds {
+            tx_id: *tx_id.as_digest(),
+            inputs: tx.inputs.iter().map(|input| input.box_id).collect(),
+            outputs,
+        })
+    };
+    block
+        .transactions
+        .iter()
+        .map(of_tx)
+        .collect::<Result<_, _>>()
+        .map_err(|source| IndexerError::HashDerivation {
+            context: "rollback_one_block: ids",
+            source,
+        })
+}
+
+/// The ids of the indexed tip block from the index alone, for a block whose
+/// transactions cannot be read any more. `None` when the rows leave one open:
+/// in the first block, and for a spent box of the protocol genesis, which the
+/// index does not hold.
+pub(crate) fn ids_in_index(
+    store: &IndexerStore,
+    meta: &IndexerMeta,
+) -> Result<Option<Vec<TxIds>>, IndexerError> {
+    if meta.indexed_height <= 1 {
+        return Ok(None);
+    }
+    let Some(undo) = store.read_undo(meta.indexed_height)? else {
+        return Ok(None);
+    };
+    let box_id = |number: i64| match u64::try_from(number) {
+        Ok(number) => store.read_numeric_box(number),
+        Err(_) => Ok(None),
+    };
+    let mut block = Vec::new();
+    for number in undo.prev_global_tx_index..meta.global_tx_index {
+        let Some(tx_id) = store.read_numeric_tx(number)? else {
+            return Ok(None);
+        };
+        let Some(tx) = store.read_tx(&tx_id)? else {
+            return Ok(None);
+        };
+        let mut inputs = Vec::with_capacity(tx.input_nums.len());
+        for number in tx.input_nums {
+            let Some(id) = box_id(number)? else {
+                return Ok(None);
+            };
+            // A genesis box counts as number 0, which another box has.
+            if number == 0
+                && store.read_box(&id)?.and_then(|first| first.spending_tx_id) != Some(tx_id)
+            {
+                return Ok(None);
+            }
+            inputs.push(id);
+        }
+        let mut outputs = Vec::with_capacity(tx.output_nums.len());
+        for number in tx.output_nums {
+            let Some(id) = box_id(number)? else {
+                return Ok(None);
+            };
+            outputs.push(id);
+        }
+        block.push(TxIds {
+            tx_id,
+            inputs,
+            outputs,
+        });
+    }
+    Ok(Some(block))
+}
+
+/// Roll back the indexed tip block, whose transactions have these ids. `block`
+/// is the block itself where it can be read.
+pub(crate) fn roll_back(
+    store: &IndexerStore,
+    meta: &IndexerMeta,
+    transactions: &[TxIds],
+    block: Option<&IndexerBlock<'_>>,
+    capture_changes: bool,
+) -> Result<(IndexerMeta, Option<crate::events::BlockChanges>), IndexerError> {
+    let height_u64 = meta.indexed_height;
+    let block_height = i32::try_from(height_u64).map_err(|_| IndexerError::CounterRange {
+        field: "indexed_height",
+    })?;
+    let header_id = meta.indexed_header_id.unwrap_or(Digest32::ZERO);
 
     // Capture identity fields before any mutation so the `_failed`
     // event below carries the pre-attempt values, never rebuilt-state
     // values.
-    let header_id_hex = hex::encode(block.header_id.as_bytes());
+    let header_id_hex = hex::encode(header_id.as_bytes());
     info!(
         event = "indexer_rollback_started",
         from_height = height_u64,
@@ -122,10 +244,9 @@ pub(crate) fn rollback_one_block_with_changes(
         "indexer rollback started",
     );
 
-    let block_height = block.height;
     let mut changes = capture_changes.then(Vec::new);
     let result: Result<IndexerMeta, IndexerError> =
-        rollback_one_block_inner(store, meta, block, height_u64, block_height, &mut changes);
+        roll_back_inner(store, meta, transactions, block, block_height, &mut changes);
 
     match &result {
         Ok(new_meta) => {
@@ -153,24 +274,226 @@ pub(crate) fn rollback_one_block_with_changes(
 
     result.map(|meta| {
         let changes = changes.map(|boxes| crate::events::BlockChanges {
-            header_id: block.header_id,
-            height: block.height as u32,
+            header_id,
+            height: block_height as u32,
             boxes,
         });
         (meta, changes)
     })
 }
 
+type ByteTable<'txn> = redb::Table<'txn, &'static [u8], &'static [u8]>;
+
+/// The rows a rollback finds a box and its owner by.
+struct Lists<'a, 'txn> {
+    txs: &'a ByteTable<'txn>,
+    scripts: &'a ByteTable<'txn>,
+    addresses: &'a ByteTable<'txn>,
+    /// The owners this rollback has changed already.
+    touched: &'a HashMap<Digest32, IndexedAddress>,
+    unspent: &'a redb::Table<'txn, (u32, i64), &'static [u8]>,
+}
+
+impl Lists<'_, '_> {
+    /// Whether the list of `owner` can have box `number`.
+    fn has(&self, owner: &Digest32, number: i64) -> bool {
+        match self.touched.get(owner) {
+            Some(address) => address.segment.may_have_box(number),
+            None => lists_box(self.addresses, owner, number),
+        }
+    }
+
+    /// Whether `read` has the creation height the unspent box `number` is
+    /// listed with.
+    fn has_height_of(&self, read: &ErgoBox, number: i64) -> bool {
+        self.unspent
+            .get((read.candidate.creation_height, number))
+            .is_ok_and(|row| row.is_some())
+    }
+}
+
+/// The lists the boxes of a block that cannot be read are in, by box number.
+/// They are looked up all at once, the first time one is not where the bytes of
+/// the box say. A rollback writes the lists at its end only, so until then the
+/// rows are those the block left.
+struct ByNumber {
+    boxes: HashSet<i64>,
+    owners: Option<HashMap<i64, Digest32>>,
+    templates: Option<HashMap<i64, Digest32>>,
+}
+
+impl ByNumber {
+    fn new(transactions: &[TxIds], boxes: &ByteTable<'_>) -> Result<Self, IndexerError> {
+        let mut numbers = HashSet::new();
+        for id in transactions
+            .iter()
+            .flat_map(|tx| tx.inputs.iter().chain(&tx.outputs))
+        {
+            if let Some(row) = boxes.get(id.as_bytes().as_slice())? {
+                numbers.extend(number_in_row(id, row.value()));
+            }
+        }
+        Ok(Self {
+            boxes: numbers,
+            owners: None,
+            templates: None,
+        })
+    }
+
+    fn owner(
+        &mut self,
+        number: i64,
+        table: &ByteTable<'_>,
+    ) -> Result<Option<Digest32>, IndexerError> {
+        if self.owners.is_none() {
+            self.owners = Some(self.find(table, |r| {
+                let owner = read_indexed_address(r).ok()?;
+                Some((owner.tree_hash, owner.segment))
+            })?);
+        }
+        Ok(self.owners.as_ref().and_then(|at| at.get(&number)).copied())
+    }
+
+    fn template(
+        &mut self,
+        number: i64,
+        table: &ByteTable<'_>,
+    ) -> Result<Option<Digest32>, IndexerError> {
+        if self.templates.is_none() {
+            self.templates = Some(self.find(table, |r| {
+                let template = read_indexed_template(r).ok()?;
+                Some((template.template_hash, template.segment))
+            })?);
+        }
+        let templates = self.templates.as_ref();
+        Ok(templates.and_then(|at| at.get(&number)).copied())
+    }
+
+    fn find(
+        &self,
+        table: &ByteTable<'_>,
+        read: impl Fn(&mut VlqReader) -> Option<(Digest32, Segment)>,
+    ) -> Result<HashMap<i64, Digest32>, IndexerError> {
+        let mut found = HashMap::new();
+        for row in table.iter()? {
+            let (_, row) = row?;
+            let Some((list, segment)) = read(&mut VlqReader::new(row.value())) else {
+                continue;
+            };
+            for entry in segment.boxes {
+                let number = entry.saturating_abs();
+                if self.boxes.contains(&number) {
+                    found.insert(number, list);
+                }
+            }
+        }
+        Ok(found)
+    }
+}
+
+/// The box in `row` and the owner it is listed under.
+///
+/// With `block` at hand the script of the box names its owner. Without it the
+/// other rows of the index tell: the owner's list has the number of the box, and
+/// an unspent box is listed with its creation height.
+fn box_and_owner(
+    box_id: &BoxId,
+    row: &[u8],
+    block: Option<&IndexerBlock<'_>>,
+    lists: &Lists<'_, '_>,
+    by_number: Option<&mut ByNumber>,
+) -> Result<(IndexedErgoBox, Digest32), IndexerError> {
+    let owner = |read: &ErgoBox| tree_hash_from_bytes(read.candidate.ergo_tree_bytes());
+    let read = decode_box_row(
+        "indexed_box",
+        box_id,
+        row,
+        lists.txs,
+        Some(lists.scripts),
+        block,
+        Some(&|read, number| lists.has(&owner(read), number)),
+    );
+    if let Ok(read) = &read {
+        let owner = owner(&read.box_data);
+        if block.is_some() || lists.has(&owner, read.global_index) {
+            return Ok((read.clone(), owner));
+        }
+    }
+    let number = match &read {
+        Ok(read) => Some(read.global_index),
+        Err(_) => number_in_row(box_id, row),
+    };
+    let found = match (by_number, number) {
+        (Some(by_number), Some(number)) => by_number.owner(number, lists.addresses)?,
+        _ => None,
+    };
+    let Some(found) = found else {
+        return read.map(|read| {
+            let owner = owner(&read.box_data);
+            (read, owner)
+        });
+    };
+    let read = match read {
+        Ok(read)
+            if read.spending_tx_id.is_some()
+                || lists.has_height_of(&read.box_data, read.global_index) =>
+        {
+            read
+        }
+        read => {
+            let listed = |read: &ErgoBox, number| lists.has_height_of(read, number);
+            match listed_reading(box_id, row, lists.txs, &listed) {
+                Some(read) => read,
+                None => read?,
+            }
+        }
+    };
+    Ok((read, found))
+}
+
+/// The template `existing` is listed under. In a block that cannot be read,
+/// where `by_number` is given, an earlier version can have read a script this one
+/// does not and listed the box under a template this one cannot name: it is found
+/// by the number of the box. When no list has it, `skipped` asks for a rebuild of
+/// the template lists.
+fn template_of(
+    existing: &IndexedErgoBox,
+    by_number: Option<&mut ByNumber>,
+    table: &ByteTable<'_>,
+    touched: &HashMap<Digest32, IndexedTemplate>,
+    skipped: &mut bool,
+) -> Result<Option<Digest32>, IndexerError> {
+    let own = template_hash_for_box_bytes(existing.box_data.candidate.ergo_tree_bytes())?;
+    let number = existing.global_index;
+    let (Some(hash), Some(by_number)) = (own, by_number) else {
+        return Ok(own);
+    };
+    let listed = match touched.get(&hash) {
+        Some(template) => template.segment.may_have_box(number),
+        None => table
+            .get(hash.as_bytes().as_slice())?
+            .and_then(|row| read_indexed_template(&mut VlqReader::new(row.value())).ok())
+            .is_some_and(|template| template.segment.may_have_box(number)),
+    };
+    if listed {
+        return Ok(own);
+    }
+    let found = by_number.template(number, table)?;
+    *skipped |= found.is_none();
+    Ok(found)
+}
+
 /// Perform rollback inside one writer, including checkpoint comparison.
 /// The caller emits completion only after this function commits.
-fn rollback_one_block_inner(
+fn roll_back_inner(
     store: &IndexerStore,
     expected_meta: &IndexerMeta,
-    block: &IndexerBlock<'_>,
-    height_u64: u64,
+    transactions: &[TxIds],
+    block: Option<&IndexerBlock<'_>>,
     block_height: i32,
     changes: &mut Option<Vec<crate::events::BoxChange>>,
 ) -> Result<IndexerMeta, IndexerError> {
+    let height_u64 = expected_meta.indexed_height;
     let write_txn = store.begin_write()?;
     meta_io::check_mutation_checkpoint(&write_txn, expected_meta)?;
     // Mirror apply: set if any secondary unflip is skipped on a drift, flushed
@@ -205,6 +528,7 @@ fn rollback_one_block_inner(
     {
         let mut box_table = write_txn.open_table(INDEXED_BOX)?;
         let mut tx_table = write_txn.open_table(INDEXED_TX)?;
+        let mut script_table = write_txn.open_table(RECEIVED_SCRIPTS)?;
         let mut num_box_table = write_txn.open_table(NUMERIC_BOX)?;
         let mut num_tx_table = write_txn.open_table(NUMERIC_TX)?;
         let mut addr_table = write_txn.open_table(INDEXED_ADDRESS)?;
@@ -221,13 +545,30 @@ fn rollback_one_block_inner(
         // payload does not need to carry them separately.
         let mut storage_rent_table = write_txn.open_table(UNSPENT_BY_CREATION_HEIGHT)?;
 
-        for tx in block.transactions.iter().rev() {
-            let tx_id: Digest32 = *transaction_id(tx)
-                .map_err(|e| IndexerError::HashDerivation {
-                    context: "rollback_one_block: tx_id",
-                    source: e,
-                })?
-                .as_digest();
+        let mut by_number = match block {
+            Some(_) => None,
+            None => Some(ByNumber::new(transactions, &box_table)?),
+        };
+        macro_rules! box_and_owner {
+            ($box_id:expr, $row:expr) => {
+                box_and_owner(
+                    $box_id,
+                    $row,
+                    block,
+                    &Lists {
+                        txs: &tx_table,
+                        scripts: &script_table,
+                        addresses: &addr_table,
+                        touched: &touched_addresses,
+                        unspent: &storage_rent_table,
+                    },
+                    by_number.as_mut(),
+                )
+            };
+        }
+
+        for tx in transactions.iter().rev() {
+            let tx_id = tx.tx_id;
 
             // Mirror apply.rs's per-tx touched set: each tree_hash that
             // got a tx-segment append needs exactly one tx-segment pop
@@ -244,26 +585,21 @@ fn rollback_one_block_inner(
             // so input_tokens is empty there too.
             let input_tokens: HashSet<TokenId> = if block_height > 1 {
                 let mut set = HashSet::new();
-                for input in &tx.inputs {
-                    let existing_opt: Option<IndexedErgoBox> = {
-                        let raw = box_table.get(input.box_id.as_bytes().as_slice())?;
-                        raw.map(|g| deserialize_indexed_box(g.value()))
-                            .transpose()
-                            .map_err(|e| IndexerError::DbDecode {
-                                context: "indexed_box",
-                                source: e,
-                            })?
+                for spent in &tx.inputs {
+                    let existing_opt = {
+                        let raw = box_table.get(spent.as_bytes().as_slice())?;
+                        raw.map(|g| box_and_owner!(spent, g.value())).transpose()?
                     };
-                    let Some(existing) = existing_opt else {
+                    let Some((existing, _)) = existing_opt else {
                         // Same protocol-genesis bypass as the spend
                         // step below: those 3 IDs were never inserted
                         // into `box_table`, so they contribute no token
                         // ids to the EIP-4 mint-detection set.
-                        if is_protocol_genesis_box(input.box_id.as_bytes()) {
+                        if is_protocol_genesis_box(spent.as_bytes()) {
                             continue;
                         }
                         return Err(IndexerError::BoxMissing {
-                            box_id: hex::encode(input.box_id.as_bytes()),
+                            box_id: hex::encode(spent.as_bytes()),
                             height: height_u64,
                             context: BoxMissingContext::RollbackInputTokens,
                         });
@@ -278,16 +614,7 @@ fn rollback_one_block_inner(
             };
 
             // Step 1 (inverse): remove outputs in reverse creation order.
-            for (i, candidate) in tx.output_candidates.iter().enumerate().rev() {
-                let sealed = ErgoBox {
-                    candidate: candidate.clone(),
-                    transaction_id: tx_id.into(),
-                    index: i as u16,
-                };
-                let box_id = sealed.box_id().map_err(|e| IndexerError::HashDerivation {
-                    context: "rollback_one_block: box_id",
-                    source: e,
-                })?;
+            for &box_id in tx.outputs.iter().rev() {
                 let raw = box_table
                     .get(box_id.as_bytes().as_slice())?
                     .ok_or_else(|| IndexerError::BoxMissing {
@@ -295,11 +622,7 @@ fn rollback_one_block_inner(
                         height: height_u64,
                         context: BoxMissingContext::RollbackOutput,
                     })?;
-                let existing =
-                    deserialize_indexed_box(raw.value()).map_err(|e| IndexerError::DbDecode {
-                        context: "indexed_box",
-                        source: e,
-                    })?;
+                let (existing, owner_tree_hash) = box_and_owner!(&box_id, raw.value())?;
                 drop(raw);
                 if let Some(changes) = changes {
                     changes.push(crate::events::BoxChange {
@@ -309,12 +632,11 @@ fn rollback_one_block_inner(
                         record: existing.clone(),
                     });
                 }
-                let owner_tree_hash =
-                    tree_hash_from_bytes(existing.box_data.candidate.ergo_tree_bytes());
                 let value_delta = existing.box_data.candidate.value as i64;
                 let token_deltas = candidate_token_deltas(&existing.box_data.candidate);
                 let global_index = existing.global_index;
                 box_table.remove(box_id.as_bytes().as_slice())?;
+                script_table.remove(box_id.as_bytes().as_slice())?;
                 let num_key = (global_index as u64).to_be_bytes();
                 num_box_table.remove(num_key.as_slice())?;
                 // Storage-rent eligibility delete (inverse of apply
@@ -346,9 +668,14 @@ fn rollback_one_block_inner(
                     });
                 }
 
-                if let Some(template_hash) =
-                    template_hash_for_box_bytes(existing.box_data.candidate.ergo_tree_bytes())?
-                {
+                let template_hash = template_of(
+                    &existing,
+                    by_number.as_mut(),
+                    &template_table,
+                    &touched_templates,
+                    &mut secondary_skipped,
+                )?;
+                if let Some(template_hash) = template_hash {
                     let template = load_template_into_map(
                         &template_table,
                         &mut touched_templates,
@@ -396,7 +723,7 @@ fn rollback_one_block_inner(
                 // mint contributions reverse and the segment is now
                 // empty, the record was created by the rolled-back
                 // block and must be removed.
-                let first_input_box_id_opt = tx.inputs.first().map(|i| i.box_id);
+                let first_input_box_id_opt = tx.inputs.first().copied();
                 for token in &existing.box_data.candidate.tokens {
                     if let Some(first_input_box_id) = first_input_box_id_opt {
                         if is_mint(&token.token_id, &first_input_box_id, &input_tokens) {
@@ -424,32 +751,25 @@ fn rollback_one_block_inner(
             // Genesis (height == 1) had no input lookup in apply, so
             // mirror that and skip on rollback too.
             if block_height > 1 {
-                for input in tx.inputs.iter().rev() {
-                    let existing_opt: Option<IndexedErgoBox> = {
-                        let raw = box_table.get(input.box_id.as_bytes().as_slice())?;
-                        raw.map(|g| deserialize_indexed_box(g.value()))
-                            .transpose()
-                            .map_err(|e| IndexerError::DbDecode {
-                                context: "indexed_box",
-                                source: e,
-                            })?
+                for spent in tx.inputs.iter().rev() {
+                    let existing_opt = {
+                        let raw = box_table.get(spent.as_bytes().as_slice())?;
+                        raw.map(|g| box_and_owner!(spent, g.value())).transpose()?
                     };
-                    let Some(mut existing) = existing_opt else {
+                    let Some((mut existing, owner_tree_hash)) = existing_opt else {
                         // Mirror apply's protocol-genesis bypass: those
                         // 3 IDs are never inserted into `box_table`, so
                         // their spend on apply was a no-op and the
                         // matching rollback must be a no-op too.
-                        if is_protocol_genesis_box(input.box_id.as_bytes()) {
+                        if is_protocol_genesis_box(spent.as_bytes()) {
                             continue;
                         }
                         return Err(IndexerError::BoxMissing {
-                            box_id: hex::encode(input.box_id.as_bytes()),
+                            box_id: hex::encode(spent.as_bytes()),
                             height: height_u64,
                             context: BoxMissingContext::RollbackInput,
                         });
                     };
-                    let owner_tree_hash =
-                        tree_hash_from_bytes(existing.box_data.candidate.ergo_tree_bytes());
                     let value_delta = existing.box_data.candidate.value as i64;
                     let token_deltas = candidate_token_deltas(&existing.box_data.candidate);
                     let spent_global_index = existing.global_index;
@@ -459,7 +779,7 @@ fn rollback_one_block_inner(
                     if let Some(changes) = changes {
                         changes.push(crate::events::BoxChange {
                             kind: crate::events::BoxChangeKind::Unspent,
-                            box_id: input.box_id,
+                            box_id: *spent,
                             tx_id,
                             record: existing.clone(),
                         });
@@ -469,7 +789,7 @@ fn rollback_one_block_inner(
                             context: "indexed_box encode",
                             source: e,
                         })?;
-                    box_table.insert(input.box_id.as_bytes().as_slice(), bytes.as_slice())?;
+                    box_table.insert(spent.as_bytes().as_slice(), bytes.as_slice())?;
                     // Storage-rent eligibility re-insert (inverse of
                     // apply step 1's delete). The 5-tuple
                     // `(creationHeight, box_id, global_box_index,
@@ -477,11 +797,14 @@ fn rollback_one_block_inner(
                     // entirely from the in-hand `existing`
                     // `IndexedErgoBox` — no `INDEXER_UNDO` payload
                     // extension required.
-                    let restored_bytes = ergo_ser::ergo_box::serialize_ergo_box(&existing.box_data)
-                        .map_err(|e| IndexerError::Serialize {
-                            context: "serialize_ergo_box for storage_rent",
-                            source: e,
-                        })?;
+                    let restored_bytes =
+                        existing
+                            .box_data
+                            .bytes()
+                            .map_err(|e| IndexerError::Serialize {
+                                context: "box bytes for storage_rent",
+                                source: e,
+                            })?;
                     let restored_bytes_len: i32 =
                         i32::try_from(restored_bytes.len()).map_err(|_| {
                             IndexerError::LengthExceedsI32 {
@@ -493,7 +816,7 @@ fn rollback_one_block_inner(
                         &mut storage_rent_table,
                         existing.box_data.candidate.creation_height,
                         spent_global_index,
-                        &input.box_id,
+                        spent,
                         existing.box_data.candidate.value,
                         restored_bytes_len,
                     )?;
@@ -517,9 +840,14 @@ fn rollback_one_block_inner(
                         &address_spills,
                     )?;
 
-                    if let Some(template_hash) =
-                        template_hash_for_box_bytes(existing.box_data.candidate.ergo_tree_bytes())?
-                    {
+                    let template_hash = template_of(
+                        &existing,
+                        by_number.as_mut(),
+                        &template_table,
+                        &touched_templates,
+                        &mut secondary_skipped,
+                    )?;
+                    if let Some(template_hash) = template_hash {
                         let template = load_template_into_map(
                             &template_table,
                             &mut touched_templates,

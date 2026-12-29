@@ -39,10 +39,9 @@ fn write_ergo_box_candidate_indexed_inner(
         && c.canonical_tree_bytes.as_ref().is_ok_and(Option::is_some)
         && c.ergo_tree.has_size
     {
-        // Deliberately match the JVM consensus quirk: successful tree parsing
-        // ignores the declared size. Only the wire check preserves that slot;
-        // box bytes, IDs and bytesToSign still use the recomputed size above.
-        // Keep the canonical body here so this exception only relaxes size.
+        // Only the wire check keeps the size field as it was received; box
+        // bytes, IDs and bytesToSign use the size as written above. Keep the
+        // canonical body here so this exception only covers the size field.
         // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/serialization/ErgoTreeSerializer.scala#L141-L182
         let body_start = |bytes: &[u8]| -> Result<usize, WriteError> {
             let mut reader = VlqReader::new(bytes);
@@ -99,18 +98,13 @@ pub fn read_ergo_box_candidate_indexed(
     r: &mut VlqReader,
     token_id_table: &[TokenId],
 ) -> Result<ErgoBoxCandidate, ReadError> {
-    // The box window; a tree sets its own window from its start and
-    // restores this one after it.
-    let box_limit = r.position_limit();
-    r.set_position_limit(Some(r.position() + super::MAX_BOX_SIZE));
-    let value = r.get_u64()?;
-    // The parse, the acceptance gates of an untrusted reader and the
-    // canonical bytes; see `script::read_box_script`.
-    let script = super::script::read_box_script(r)?;
-
-    let candidate = read_box_tail(r, value, script, token_id_table)?;
-    r.set_position_limit(box_limit);
-    Ok(candidate)
+    super::in_box_window(r, |r| {
+        let value = r.get_u64()?;
+        // The parse, the acceptance gates of an untrusted reader and the
+        // canonical bytes; see `script::read_box_script`.
+        let script = super::script::read_box_script(r)?;
+        read_box_tail(r, value, script, token_id_table)
+    })
 }
 
 /// Read the box tail (creation_height, tokens, registers) and assemble the full candidate.
@@ -176,6 +170,7 @@ fn read_box_tail(
         register_serialization_error: None,
         box_serialization_version: 1,
         received_box_identity: None,
+        registers_unread: false,
     })
 }
 
@@ -206,7 +201,9 @@ mod tests {
             // round-trip as a parsed body.
             body: Expr::Const {
                 tpe: SigmaType::SSigmaProp,
-                val: SigmaValue::SigmaProp(crate::sigma_value::SigmaBoolean::TrivialProp(true)),
+                val: SigmaValue::SigmaProp(
+                    crate::sigma_value::SigmaBoolean::TrivialProp(true).into(),
+                ),
             },
         }
     }

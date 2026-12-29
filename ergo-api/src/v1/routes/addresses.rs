@@ -81,7 +81,7 @@ pub async fn balance(State(state): State<V1State>, Path(address): Path<String>) 
         Ok(i) => i.clone(),
         Err(e) => return *e,
     };
-    let tree_hash = match address_to_tree_hash(&address, state.network) {
+    let tree_hash = match address_to_tree_hash(&*idx, &address, state.network) {
         Ok(h) => h,
         Err(e) => return invalid_address(&e),
     };
@@ -153,7 +153,7 @@ pub async fn transactions(
         Ok(i) => i.clone(),
         Err(e) => return *e,
     };
-    let tree_hash = match address_to_tree_hash(&address, state.network) {
+    let tree_hash = match address_to_tree_hash(&*idx, &address, state.network) {
         Ok(h) => h,
         Err(e) => return invalid_address(&e),
     };

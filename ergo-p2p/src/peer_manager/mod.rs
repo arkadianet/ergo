@@ -505,6 +505,14 @@ impl PeerManager {
         self.peers.get(addr)
     }
 
+    /// Connected peers that sent at least `least` bytes since the last call.
+    pub fn take_receiving(&mut self, least: u64) -> Vec<PeerId> {
+        self.peers
+            .values_mut()
+            .filter_map(|p| (p.take_received() >= least && p.is_connected()).then_some(p.addr))
+            .collect()
+    }
+
     pub fn connected_count(&self) -> usize {
         self.peers.values().filter(|p| p.is_connected()).count()
     }

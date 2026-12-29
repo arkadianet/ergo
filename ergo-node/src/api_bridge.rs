@@ -17,6 +17,7 @@ use ergo_api::compat::types::{
     ScalaFullBlock, ScalaHeader, ScalaInfo, ScalaMerkleProof, ScalaOutput, ScalaPeer,
     ScalaTransactionInput,
 };
+use ergo_api::pool_outputs::PoolOutputIndex;
 use ergo_api::types::{
     ApiHealth, ApiHost, ApiIdentity, ApiInfo, ApiMempoolSummary, ApiMempoolTransaction,
     ApiMempoolTransactions, ApiPeer, ApiRecentBlock, ApiStatus, ApiSyncStatus, ApiTip,
@@ -636,11 +637,16 @@ impl NodeReadState for SnapshotReadState {
 /// foreign).
 pub struct SnapshotMempoolView {
     handle: SnapshotHandle,
+    /// Lookups over the pool outputs of the latest snapshot asked for.
+    index: std::sync::Mutex<Arc<PoolOutputIndex>>,
 }
 
 impl SnapshotMempoolView {
     pub fn new(handle: SnapshotHandle) -> Self {
-        Self { handle }
+        Self {
+            handle,
+            index: std::sync::Mutex::default(),
+        }
     }
 
     /// Wrap as an `Arc<dyn MempoolView>` for handler injection.
@@ -660,6 +666,19 @@ impl MempoolView for SnapshotMempoolView {
 
     fn pool_outputs(&self) -> Arc<std::collections::HashMap<Digest32, ErgoBox>> {
         self.handle.load().pool_outputs.clone()
+    }
+
+    fn pool_output_index(&self) -> Arc<PoolOutputIndex> {
+        let outputs = self.pool_outputs();
+        let mut index = self
+            .index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The publisher hands out the same allocation until the pool changes.
+        if !Arc::ptr_eq(index.boxes(), &outputs) {
+            *index = Arc::new(PoolOutputIndex::following(outputs, &index));
+        }
+        Arc::clone(&index)
     }
 
     fn box_snapshot(&self, _committed_ids: &[Digest32]) -> ergo_api::MempoolBoxSnapshot {

@@ -178,7 +178,7 @@ fn sigma_value_to_sigma_boolean(
     val: &SigmaValue,
 ) -> Result<SigmaBoolean, ReductionError> {
     match (tpe, val) {
-        (SigmaType::SSigmaProp, SigmaValue::SigmaProp(sb)) => Ok(sb.clone()),
+        (SigmaType::SSigmaProp, SigmaValue::SigmaProp(sb)) => Ok((**sb).clone()),
         // tpe says SSigmaProp but val isn't — structural malformed.
         // Hard reject; the full evaluator can't recover this either.
         (SigmaType::SSigmaProp, _) => Err(ReductionError::MalformedSigmaPropConstant),
@@ -436,12 +436,10 @@ fn reduce_ergo_tree_inner(
         Err(e) => return Err(VerifySpendingError::Reduction(e)),
     };
 
-    // Under a local script policy, bound the depth of the reduced proposition
-    // as well as the intermediates the evaluator checks while building it. A
-    // `Fold` over a long context-extension collection building `acc && pk`
-    // yields a `CAND` chain as deep as the input. Consensus evaluation has no
-    // such bound; signing always runs under the standard policy.
-    super::evaluator::check_sigma_tree_depth(&proposition).map_err(VerifySpendingError::Eval)?;
+    // `Interpreter.fullReduction` checks the proposition it returns once more,
+    // after the ones the script built on the way.
+    // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.10/interpreter/shared/src/main/scala/sigmastate/interpreter/Interpreter.scala#L205-L231
+    super::evaluator::check_sigma_limits(&proposition).map_err(VerifySpendingError::Eval)?;
 
     // Match Scala's per-input toBlockCost truncation: drop the JitCost
     // remainder from evaluation before adding crypto cost.
@@ -481,7 +479,7 @@ mod tests {
     // ----- helpers -----
 
     fn p2pk_constant() -> SigmaValue {
-        SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true))
+        SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true).into())
     }
 
     fn inline_const_tree(tpe: SigmaType, val: SigmaValue) -> ErgoTree {
@@ -913,12 +911,12 @@ mod tests {
     #[test]
     fn reduce_tuple_eq_arity_two_still_reduces() {
         let left = Box::new(Expr::Const {
-            tpe: SigmaType::STuple(vec![SigmaType::SInt, SigmaType::SInt]),
-            val: SigmaValue::Tuple(vec![SigmaValue::Int(1), SigmaValue::Int(2)]),
+            tpe: SigmaType::tuple(vec![SigmaType::SInt, SigmaType::SInt]),
+            val: SigmaValue::Tuple(vec![SigmaValue::Int(1), SigmaValue::Int(2)].into()),
         });
         let right = Box::new(Expr::Const {
-            tpe: SigmaType::STuple(vec![SigmaType::SInt, SigmaType::SInt]),
-            val: SigmaValue::Tuple(vec![SigmaValue::Int(1), SigmaValue::Int(2)]),
+            tpe: SigmaType::tuple(vec![SigmaType::SInt, SigmaType::SInt]),
+            val: SigmaValue::Tuple(vec![SigmaValue::Int(1), SigmaValue::Int(2)].into()),
         });
         let eq = Box::new(Expr::Op(IrNode {
             opcode: 0x93, // EQ
@@ -941,7 +939,7 @@ mod pre_reduction_check_tests {
     use super::*;
 
     fn p2pk_trivial() -> SigmaValue {
-        SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true))
+        SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true).into())
     }
 
     fn inline_sigmaprop_tree() -> ErgoTree {
@@ -1740,7 +1738,7 @@ mod soft_fork_condition_tests {
             context.extension.insert(
                 0,
                 (
-                    SigmaType::SColl(Box::new(SigmaType::SByte)),
+                    SigmaType::coll(SigmaType::SByte),
                     SigmaValue::Coll(CollValue::Bytes(vec![0x04, 0x02])),
                 ),
             );
@@ -1847,7 +1845,7 @@ mod soft_fork_condition_tests {
                     }),
                     Expr::Const {
                         tpe: SigmaType::SSigmaProp,
-                        val: SigmaValue::SigmaProp(pk.clone()),
+                        val: SigmaValue::SigmaProp(pk.clone().into()),
                     },
                 ],
             },
@@ -1869,13 +1867,13 @@ mod soft_fork_condition_tests {
                             opcode: 0xE3, // GetVar
                             payload: Payload::GetVar {
                                 var_id: 1,
-                                tpe: SigmaType::SColl(Box::new(SigmaType::SByte)),
+                                tpe: SigmaType::coll(SigmaType::SByte),
                             },
                         }))),
                     })),
                     Box::new(Expr::Const {
                         tpe: SigmaType::SSigmaProp,
-                        val: SigmaValue::SigmaProp(pk.clone()),
+                        val: SigmaValue::SigmaProp(pk.clone().into()),
                     }),
                     Box::new(Expr::Op(IrNode {
                         opcode: 0xD9, // FuncValue
@@ -1884,7 +1882,7 @@ mod soft_fork_condition_tests {
                             // reference compiler emits for `{(acc, b) => ...}`.
                             args: vec![(
                                 1,
-                                Some(SigmaType::STuple(vec![
+                                Some(SigmaType::tuple(vec![
                                     SigmaType::SSigmaProp,
                                     SigmaType::SByte,
                                 ])),
@@ -1904,7 +1902,7 @@ mod soft_fork_condition_tests {
         ctx.extension.insert(
             1,
             (
-                SigmaType::SColl(Box::new(SigmaType::SByte)),
+                SigmaType::coll(SigmaType::SByte),
                 SigmaValue::Coll(CollValue::Bytes(vec![0u8; ext_len])),
             ),
         );
@@ -1934,7 +1932,7 @@ mod soft_fork_condition_tests {
                             chain,
                             Expr::Const {
                                 tpe: SigmaType::SSigmaProp,
-                                val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true)),
+                                val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true).into()),
                             },
                         ],
                     },
@@ -1978,39 +1976,56 @@ mod soft_fork_condition_tests {
         );
     }
 
-    // ----- consensus: no depth bound on built propositions -----
+    // ----- consensus -----
 
     #[test]
-    fn verification_accepts_built_propositions_of_any_depth() {
+    fn verification_bounds_the_depth_of_built_propositions() {
         use ergo_ser::sigma_value::MAX_SIGMA_TREE_DEPTH;
         let pk = generator_pk();
+        let verify_discarded = |fold_len| {
+            verify_spending_proof_with_context_and_cost(
+                &discarded_fold_chain_tree(&pk),
+                &[],
+                &[],
+                &fold_tree_context(fold_len),
+                &mut CostAccumulator::recording_only(),
+            )
+        };
 
         // Fold length N builds a chain of depth N + 1.
-        let ctx = fold_tree_context(MAX_SIGMA_TREE_DEPTH);
+        let ctx = fold_tree_context(MAX_SIGMA_TREE_DEPTH - 1);
         let reduced = reduce_for_verification(&fold_and_chain_tree(&pk), &ctx).unwrap();
-        assert_eq!(reduced.depth(), MAX_SIGMA_TREE_DEPTH + 1);
-
-        let ctx = fold_tree_context(2_000);
-        let verified = verify_spending_proof_with_context_and_cost(
-            &discarded_fold_chain_tree(&pk),
-            &[],
-            &[],
-            &ctx,
-            &mut CostAccumulator::recording_only(),
-        );
+        assert_eq!(reduced.depth(), MAX_SIGMA_TREE_DEPTH);
+        let verified = verify_discarded(MAX_SIGMA_TREE_DEPTH - 1);
         assert!(matches!(verified, Ok(true)), "got {verified:?}");
+
+        // One deeper fails, whether or not the script keeps the chain.
+        let ctx = fold_tree_context(MAX_SIGMA_TREE_DEPTH);
+        for result in [
+            reduce_for_verification(&fold_and_chain_tree(&pk), &ctx).map(|_| true),
+            verify_discarded(MAX_SIGMA_TREE_DEPTH),
+            verify_discarded(60_000),
+        ] {
+            assert!(
+                matches!(
+                    result,
+                    Err(VerifySpendingError::Eval(EvalError::RuntimeException(_)))
+                ),
+                "got {result:?}"
+            );
+        }
     }
 
-    // Deep chains are built and dropped without recursion: a small stack is
-    // enough at any depth the cost limit allows.
+    /// A small stack is enough for the deepest chain.
     #[test]
     fn deep_built_propositions_verify_on_a_limited_stack() {
+        use ergo_ser::sigma_value::MAX_SIGMA_TREE_DEPTH;
         let pk = generator_pk();
         let tree = discarded_fold_chain_tree(&pk);
         std::thread::Builder::new()
             .stack_size(256 * 1024)
             .spawn(move || {
-                let ctx = fold_tree_context(60_000);
+                let ctx = fold_tree_context(MAX_SIGMA_TREE_DEPTH - 1);
                 let verified = verify_spending_proof_with_context_and_cost(
                     &tree,
                     &[],
@@ -2103,7 +2118,7 @@ mod soft_fork_condition_tests {
         use ergo_ser::sigma_value::{AvlTreeData, CollValue};
         // !avl.contains(Coll(1), getVar[Coll[Byte]](1).get), where no proof
         // matches the digest, so any proof that can be verified gives true.
-        let bytes_type = || SigmaType::SColl(Box::new(SigmaType::SByte));
+        let bytes_type = || SigmaType::coll(SigmaType::SByte);
         let op = |opcode, payload| Expr::Op(IrNode { opcode, payload });
         let proof = op(
             0xE4, // OptionGet

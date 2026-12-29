@@ -10,7 +10,6 @@ use axum::extract::{Path, Query, State};
 use axum::response::Response;
 use ergo_indexer_types::types::IndexedErgoBox;
 use ergo_indexer_types::{IndexerReadError, Page, SortDir, TreeHash};
-use ergo_ser::ergo_tree::tree_hash_from_bytes;
 use serde::Deserialize;
 
 use crate::traits::MempoolView;
@@ -70,7 +69,7 @@ fn render_unspent_by_address(
         Ok(page) => page,
         Err(resp) => return *resp,
     };
-    match address_to_tree_hash(address, state.network) {
+    match address_to_tree_hash(&*state.indexer, address, state.network) {
         Ok(tree_hash) => render_unspent_for_tree(state, &tree_hash, page),
         Err(e) => invalid_address(&e),
     }
@@ -194,27 +193,10 @@ pub(crate) fn pool_unspent_for_tree(
     tree_hash: &TreeHash,
     exclude_spent: bool,
 ) -> Vec<IndexedErgoBox> {
-    let outputs = mempool.pool_outputs();
-    if outputs.is_empty() {
-        return Vec::new();
-    }
+    let outputs = mempool.pool_output_index();
     let mut out: Vec<IndexedErgoBox> = Vec::new();
-    for (box_id, ergo_box) in outputs.iter() {
+    for (box_id, ergo_box) in outputs.with_tree(tree_hash) {
         if exclude_spent && mempool.is_spent_by_pool(box_id) {
-            continue;
-        }
-        let computed = match tree_hash_from_bytes(ergo_box.candidate.ergo_tree_bytes()) {
-            Ok(h) => TreeHash::from_bytes(h),
-            // Same justification as `unconfirmed_balance_for_tree`: a
-            // canonicalization failure here means the snapshot
-            // publisher / admission canonicalizer drifted; skip the
-            // box rather than poisoning the whole response.
-            Err(err) => {
-                tracing::warn!(error = ?err, "unspent/byAddress: skipping pool output with unparseable ergo_tree (snapshot/admission canonicalization drift?)");
-                continue;
-            }
-        };
-        if computed != *tree_hash {
             continue;
         }
         out.push(IndexedErgoBox {

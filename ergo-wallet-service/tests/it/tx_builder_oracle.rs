@@ -537,3 +537,31 @@ fn zero_fee_builder_rejects_dust_without_silently_increasing_fee() {
         .unwrap_err();
     assert!(error.to_string().contains("zero-fee"));
 }
+
+/// The guard on a finished transaction: tokens the inputs hold are on the
+/// outputs or in the declared burn, whatever the change calculation did.
+#[test]
+fn a_transaction_that_loses_undeclared_tokens_is_refused() {
+    use ergo_wallet_service::tx_builder::refuse_undeclared_token_burn;
+    let summaries = [token_summary(0x01, 100_000_000, 0xAA, 7)];
+    let tx = builder(&summaries, 1_000_000, 1_000_000)
+        .build(&[PaymentRequest {
+            to_ergo_tree: always_true_ergo_tree(),
+            value: 10_000_000,
+            assets: BTreeMap::new(),
+        }])
+        .unwrap();
+    let check = |held: &[u64], burn: u64| {
+        refuse_undeclared_token_burn(
+            held.iter().map(|&amount| ([0xAA; 32], amount)),
+            &tx.output_candidates,
+            &BTreeMap::from([([0xAA; 32], burn)]),
+        )
+    };
+    check(&[7], 0).unwrap();
+    check(&[3, 4], 0).unwrap();
+    check(&[5, 7], 5).unwrap();
+    assert!(check(&[5, 7], 0).is_err());
+    assert!(check(&[5, 7], 4).is_err());
+    assert!(check(&[u64::MAX, 1], 0).is_err());
+}

@@ -212,3 +212,52 @@ async fn shutdown_persists_final_publisher_event_before_closing_journal() {
         1
     );
 }
+
+#[tokio::test]
+async fn a_failed_state_database_ends_the_loop_with_an_error() {
+    use ergo_state::storage_observability::{report_storage_failure, StorageFailureContext};
+    let directory = tempfile::tempdir().unwrap();
+    let mut handle = test_node(directory.path()).await;
+    let path = directory.path().join("state.redb");
+    let failure = |path: &std::path::Path, error: redb::StorageError| {
+        report_storage_failure(
+            &StorageFailureContext {
+                subsystem: "sync",
+                component: "test",
+                database_path: Some(path),
+                operation: "test",
+                best_full_block_height: None,
+                best_header_height: None,
+                attempted_height: None,
+            },
+            &error,
+        );
+    };
+    // Another database, or an error that leaves the database usable.
+    failure(
+        &directory.path().join("index.redb"),
+        redb::StorageError::PreviousIo,
+    );
+    failure(&path, redb::StorageError::ValueTooLarge(1));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(!handle.loop_handle.is_finished());
+
+    failure(
+        &path,
+        redb::StorageError::Io(std::io::Error::from(std::io::ErrorKind::StorageFull)),
+    );
+    let error = tokio::time::timeout(Duration::from_secs(20), &mut handle.loop_handle)
+        .await
+        .expect("the loop must stop")
+        .unwrap()
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("state database stopped working"), "{error}");
+    handle.loop_handle = tokio::spawn(async { Ok::<(), NodeError>(()) });
+    handle.shutdown().await.unwrap();
+    // The next start begins without that failure.
+    let handle = test_node(directory.path()).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(!handle.loop_handle.is_finished());
+    handle.shutdown().await.unwrap();
+}

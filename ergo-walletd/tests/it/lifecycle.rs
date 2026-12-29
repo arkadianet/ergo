@@ -213,14 +213,20 @@ async fn init_unlock_key_changes_and_lock_use_the_shared_engine() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["reason"], "wallet_exists");
+    // The right phrase cannot be compared while the wallet is locked.
+    let verify = || {
+        response(
+            &app,
+            Method::POST,
+            "/api/v1/wallet/mnemonic/verify",
+            Some(json!({"mnemonic":mnemonic})),
+        )
+    };
+    let (status, body) = verify().await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["reason"], "wallet_locked");
     unlock(&app).await;
-    let (status, body) = response(
-        &app,
-        Method::POST,
-        "/api/v1/wallet/mnemonic/verify",
-        Some(json!({"mnemonic":mnemonic})),
-    )
-    .await;
+    let (status, body) = verify().await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, json!({"matched":true}));
     let (status, derived) = response(
@@ -391,4 +397,37 @@ async fn watch_mode_stays_secret_free() {
         );
     }
     assert!(!dir.path().join("wallet").exists());
+}
+
+/// A short password is accepted on all four routes and the answer says that it
+/// is weak, without repeating it. A longer one gets the answers clients know.
+#[tokio::test]
+async fn a_weak_password_is_accepted_with_a_warning() {
+    let restore = |pass: &str, native: bool| {
+        if native {
+            json!({"mnemonic": MNEMONIC, "pass": pass, "derivation": {"type": "eip3"}})
+        } else {
+            json!({"mnemonic": MNEMONIC, "pass": pass})
+        }
+    };
+    for (route, body) in [
+        ("/api/v1/wallet/init", None),
+        ("/wallet/init", None),
+        ("/api/v1/wallet/restore", Some(true)),
+        ("/wallet/restore", Some(false)),
+    ] {
+        for (pass, weak) in [("q7#", true), (PASSWORD, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let app = app(&dir, Arc::new(NoChain));
+            let body = body.map_or_else(|| json!({"pass": pass}), |native| restore(pass, native));
+            let (status, answer) = response(&app, Method::POST, route, Some(body)).await;
+            assert_eq!(status, StatusCode::OK, "{route}: {answer}");
+            let warning = answer.get("warning").and_then(Value::as_str);
+            assert_eq!(warning.is_some(), weak, "{route}: {answer}");
+            assert!(!warning.unwrap_or_default().contains(pass));
+            let restoring = route.ends_with("restore");
+            assert_eq!(answer.get("mnemonic").is_some(), !restoring, "{route}");
+            assert!(weak || !restoring || answer.is_null(), "{route}: {answer}");
+        }
+    }
 }

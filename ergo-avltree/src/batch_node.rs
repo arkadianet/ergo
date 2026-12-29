@@ -156,6 +156,20 @@ impl Node {
         }
     }
 
+    /// Mark every node below and including `node` as not new, so that updates
+    /// copy it. Uses an explicit stack, as [`Node::label_subtree`].
+    pub(crate) fn share(node: &NodeId) {
+        let mut stack: Vec<NodeId> = vec![node.clone()];
+        while let Some(current) = stack.pop() {
+            let mut current = current.borrow_mut();
+            current.hdr_mut().is_new = false;
+            if let Node::Internal(inner) = &*current {
+                stack.push(inner.left.clone());
+                stack.push(inner.right.clone());
+            }
+        }
+    }
+
     pub fn left(&self) -> NodeId {
         if let Node::Internal(node) = self {
             node.left.clone()

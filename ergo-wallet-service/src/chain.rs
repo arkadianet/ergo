@@ -104,6 +104,45 @@ pub struct ChainInput {
     pub index: u16,
 }
 
+/// Read an output of a valid block for the scan rules.
+///
+/// `Ok(None)`: it cannot be read (see [`read_chain_box`]), so no scan tracks it.
+/// An error means that the bytes are not a box.
+pub fn read_output_for_scans(bytes: &[u8]) -> Result<Option<ergo_ser::ergo_box::ErgoBox>, String> {
+    let id = blake2b256(bytes);
+    if let Some(read) = read_chain_box(bytes, id.as_bytes())? {
+        return Ok(Some(read));
+    }
+    ergo_ser::ergo_box::read_box_of_accepted_transaction(bytes, &|_| false)
+        .map(|_| None)
+        .map_err(|error| format!("output box parse failed: {error}"))
+}
+
+/// Read a box the chain supplies as bytes, as the UTXO set reads it.
+///
+/// `Ok(None)`: the bytes are the box with this id, but it cannot be read. A
+/// wallet leaves it out.
+pub fn read_chain_box(
+    bytes: &[u8],
+    box_id: &BoxId,
+) -> Result<Option<ergo_ser::ergo_box::ErgoBox>, String> {
+    if blake2b256(bytes).as_bytes() != box_id {
+        return Err("box id does not match the hash of the box bytes".to_owned());
+    }
+    let Some(read) = ergo_validation::read_state_box(bytes) else {
+        tracing::debug!(
+            box_id = %hex::encode(box_id),
+            "box cannot be read; leaving it out",
+        );
+        return Ok(None);
+    };
+    let id = read.box_id().map_err(|e| format!("box id: {e}"))?;
+    if id.as_bytes() != box_id {
+        return Err("bytes after the box".to_owned());
+    }
+    Ok(Some(read))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChainOutput {
     pub box_id: BoxId,
@@ -332,6 +371,9 @@ pub enum ChainClientError {
     Conflict,
     #[error("chain endpoint unavailable: {0}")]
     Unavailable(String),
+    /// The node has no applied block to answer from yet.
+    #[error("node not ready: {0}")]
+    NotReady(String),
     /// The spending context does not fit its wire budget. A request naming
     /// what the caller tracks may still be answered.
     #[error("spending context over its wire budget: {0}")]

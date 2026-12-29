@@ -26,6 +26,30 @@ use ergo_validation::context::UtxoView;
 use rayon::prelude::*;
 use serde::Serialize;
 
+/// Why the transactions of the applied block at `height` cannot be read, if they
+/// are stored.
+pub(crate) fn stored_transactions_error(
+    reader: &ChainStoreReader,
+    height: u32,
+) -> Result<Option<ergo_primitives::reader::ReadError>> {
+    use ergo_primitives::reader::VlqReader;
+    let Some(id) = reader.applied_header_id_at_height(height)? else {
+        return Ok(None);
+    };
+    let Some(header) = reader.get_header(&id)? else {
+        return Ok(None);
+    };
+    let header = ergo_ser::header::read_header(&mut VlqReader::new(&header))?;
+    let section = ergo_ser::modifier_id::compute_section_id(
+        ergo_ser::modifier_id::TYPE_BLOCK_TRANSACTIONS,
+        &id,
+        header.transactions_root.as_bytes(),
+    );
+    Ok(reader.get_block_section(&section)?.and_then(|bytes| {
+        ergo_ser::block_transactions::read_block_transactions(&mut VlqReader::new(&bytes)).err()
+    }))
+}
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 /// Blocks handed to the worker pool at a time; progress is reported and an
@@ -57,6 +81,11 @@ fn spendable_at(created: i32, spent: Option<i32>, height: i32) -> bool {
     created < height && spent.is_none_or(|spent| spent >= height)
 }
 
+/// An indexed box as the UTXO set gives it to block validation.
+fn as_stored(indexed: &ErgoBox) -> Option<ErgoBox> {
+    ergo_validation::read_state_box(&indexed.bytes().ok()?)
+}
+
 impl UtxoView for BoxesBefore<'_> {
     fn get_box(&self, box_id: &Digest32) -> Option<ErgoBox> {
         match self.index.read_box(box_id) {
@@ -65,7 +94,8 @@ impl UtxoView for BoxesBefore<'_> {
                 indexed.spending_height,
                 self.height,
             )
-            .then_some(indexed.box_data),
+            .then_some(indexed.box_data)
+            .and_then(|indexed| as_stored(&indexed)),
             Ok(None) if self.genesis.contains_key(box_id.as_bytes()) => {
                 self.genesis.get(box_id.as_bytes()).cloned()
             }
@@ -178,8 +208,13 @@ pub fn revalidate(
         return Err(format!("empty range: from {from}, to {to} (tip {tip})").into());
     }
     if indexed < u64::from(to) {
+        // The index waits below a block whose transactions it cannot read.
+        let next = indexed as u32 + 1;
+        let reason = stored_transactions_error(&reader, next)?.map_or_else(String::new, |error| {
+            format!("; this version does not read the stored transactions of block {next}: {error}")
+        });
         return Err(format!(
-            "the extra index has reached height {indexed}, below the requested end {to}"
+            "the extra index has reached height {indexed}, below the requested end {to}{reason}"
         )
         .into());
     }

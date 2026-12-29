@@ -191,7 +191,7 @@
       "version": 3,
       "expected": {
         "valid": true,
-        "cost": 12121
+        "cost": 12122
       }
     },
     {
@@ -239,7 +239,7 @@
       "version": 3,
       "expected": {
         "valid": true,
-        "cost": 12125
+        "cost": 12126
       }
     },
     {
@@ -335,7 +335,7 @@
       "version": 3,
       "expected": {
         "valid": true,
-        "cost": 12122
+        "cost": 12123
       }
     },
     {
@@ -383,7 +383,7 @@
       "version": 3,
       "expected": {
         "valid": true,
-        "cost": 12122
+        "cost": 12123
       }
     },
     {
@@ -479,7 +479,7 @@
       "version": 3,
       "expected": {
         "valid": true,
-        "cost": 12121
+        "cost": 12122
       }
     }
   ]

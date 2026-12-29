@@ -34,11 +34,11 @@ use std::time::{Duration, Instant};
 
 use ergo_ser::transaction::Transaction;
 
-use crate::apply::{apply_block_in_transaction, IndexerBlock};
+use crate::apply::{apply_block_in_transaction, record_received_scripts, IndexerBlock};
 use crate::error::{HeightOverflowContext, IndexerError};
 use crate::events::{BlockChanges, IndexerObserver};
 use crate::handle::IndexerHandle;
-use crate::rollback::rollback_one_block_with_changes;
+use crate::rollback::{ids_in_index, roll_back, rollback_one_block_with_changes};
 use crate::scratch::BlockApplyScratch;
 use crate::store::{IndexerMeta, IndexerStore};
 use crate::HeaderId;
@@ -92,6 +92,8 @@ pub trait IndexerChainSource: Send + Sync {
     /// Block (height + header_id + parsed transactions) by header_id.
     /// `None` when the chain has the header but section bytes haven't
     /// landed yet — driver retries with bounded backoff.
+    /// [`IndexerError::BlockUnread`] when the transactions are stored but
+    /// cannot be read — driver waits until the chain has another block there.
     fn full_block(&self, header_id: &HeaderId) -> Result<Option<IndexerFullBlock>, IndexerError>;
 }
 
@@ -109,8 +111,12 @@ pub enum IndexerPoll {
     /// Header is canonical but section bytes are missing — chain crash
     /// window. Driver retries with bounded backoff.
     SectionRetry { header_id: HeaderId, height: u64 },
-    /// Mid-load fork flip or absent canonical height. Retry after a
-    /// cancellation-aware delay so persistent races cannot spin.
+    /// An applied block's stored transactions cannot be read. The index waits
+    /// below it, without a limit, until the chain leaves that block.
+    BlockUnread { header_id: HeaderId, height: u64 },
+    /// Mid-load fork flip, absent canonical height, or a script recorded for a
+    /// box from an earlier version. Retry after a cancellation-aware delay so
+    /// persistent races cannot spin.
     Race,
     /// The applied chain has no block at `height` although the captured tip
     /// above it stayed anchored: missing chain data, not a fork flip. Driver
@@ -127,6 +133,18 @@ macro_rules! chain_read {
         match $read {
             Ok(value) => value,
             Err(error) => return IndexerPoll::Halted(error),
+        }
+    };
+}
+
+/// [`IndexerChainSource::full_block`], or a return that waits for the block.
+macro_rules! read_block {
+    ($task:expr, $id:expr, $height:expr) => {
+        match $task.chain.full_block($id) {
+            Err(IndexerError::BlockUnread { source }) => {
+                return $task.wait_for_another_block($id, u64::from($height), &*source)
+            }
+            read => chain_read!(read),
         }
     };
 }
@@ -153,6 +171,9 @@ pub struct IndexerTask<C: IndexerChainSource> {
     /// unlatched warn would fire once per second for the (potentially
     /// unbounded) life of a deep-fork wedge.
     hold_logged: bool,
+    /// The last block whose transactions could not be read, to name it in the
+    /// log only once.
+    unread: std::cell::Cell<Option<HeaderId>>,
 }
 
 #[cfg(test)]
@@ -197,6 +218,7 @@ impl<C: IndexerChainSource> IndexerTask<C> {
             scratch: BlockApplyScratch::new(),
             cancel: Arc::new(AtomicBool::new(false)),
             hold_logged: false,
+            unread: std::cell::Cell::new(None),
         }
     }
 
@@ -449,7 +471,7 @@ impl<C: IndexerChainSource> IndexerTask<C> {
             None => return IndexerPoll::Race,
         };
 
-        let mut block = match chain_read!(self.chain.full_block(&header_id)) {
+        let mut block = match read_block!(self, &header_id, next_h32) {
             Some(b) => b,
             None => {
                 return IndexerPoll::SectionRetry {
@@ -497,7 +519,10 @@ impl<C: IndexerChainSource> IndexerTask<C> {
                 &mut self.scratch,
             ) {
                 Ok(applied) => applied,
-                Err(error) => return IndexerPoll::Halted(error), // abort all uncommitted rows
+                Err(error) => {
+                    drop(write); // abort all uncommitted rows
+                    return self.after_failed_apply(&store, error);
+                }
             };
             #[cfg(test)]
             {
@@ -526,8 +551,11 @@ impl<C: IndexerChainSource> IndexerTask<C> {
             let Some(id) = chain_read!(self.chain.header_id_at(height)) else {
                 break;
             };
-            let Some(loaded) = chain_read!(self.chain.full_block(&id)) else {
-                break;
+            // The next poll meets a block that cannot be read again.
+            let loaded = match self.chain.full_block(&id) {
+                Ok(Some(loaded)) => loaded,
+                Ok(None) | Err(IndexerError::BlockUnread { .. }) => break,
+                Err(error) => return IndexerPoll::Halted(error),
             };
             if chain_read!(self.chain.header_id_at(height)) != Some(id)
                 || loaded.header_id != id
@@ -567,6 +595,64 @@ impl<C: IndexerChainSource> IndexerTask<C> {
         IndexerPoll::Applied(next.indexed_height)
     }
 
+    /// As the Scala node's index does, stay below a block that cannot be read
+    /// and look again later: the chain may leave it for another branch.
+    fn wait_for_another_block(
+        &self,
+        header_id: &HeaderId,
+        height: u64,
+        error: &(dyn std::error::Error + Send + Sync),
+    ) -> IndexerPoll {
+        if self.unread.replace(Some(*header_id)) != Some(*header_id) {
+            tracing::warn!(
+                height,
+                header_id = %hex::encode(header_id.as_bytes()),
+                %error,
+                "cannot read the stored transactions of a block; the index waits below it until \
+                 the chain has another block at this height",
+            );
+        }
+        IndexerPoll::BlockUnread {
+            header_id: *header_id,
+            height,
+        }
+    }
+
+    /// A box spent now can be filed under other script bytes. The block that
+    /// created it has them: record them and apply again. Anything else ends the
+    /// task.
+    fn after_failed_apply(&self, store: &IndexerStore, error: IndexerError) -> IndexerPoll {
+        let IndexerError::OwnerNotListed {
+            box_id,
+            inclusion_height,
+            ..
+        } = &error
+        else {
+            return IndexerPoll::Halted(error);
+        };
+        let created_at = u32::try_from(*inclusion_height).unwrap_or(0);
+        let creating_block = match chain_read!(self.chain.header_id_at(created_at)) {
+            Some(id) => read_block!(self, &id, created_at),
+            None => None,
+        };
+        let recorded = match creating_block {
+            Some(block) => record_received_scripts(store, &block.transactions, |id| id == box_id),
+            None => Ok(false),
+        };
+        match recorded {
+            Ok(true) => {
+                tracing::info!(
+                    box_id = %hex::encode(box_id.as_bytes()),
+                    created_at,
+                    "recorded the script bytes of a box indexed by an earlier version",
+                );
+                IndexerPoll::Race
+            }
+            Ok(false) => IndexerPoll::Halted(error),
+            Err(failed) => IndexerPoll::Halted(failed),
+        }
+    }
+
     fn do_rollback(
         &self,
         store: &IndexerStore,
@@ -575,24 +661,45 @@ impl<C: IndexerChainSource> IndexerTask<C> {
     ) -> IndexerPoll {
         self.handle.set_status(IndexerStatus::Syncing);
 
-        let block = match chain_read!(self.chain.full_block(&prev_id)) {
-            Some(b) => b,
-            None => {
-                return IndexerPoll::SectionRetry {
-                    header_id: prev_id,
-                    height: meta.indexed_height,
+        let prev_height = meta.indexed_height;
+        let capture = self.observer.is_some();
+        let block = match self.chain.full_block(&prev_id) {
+            Ok(Some(block)) => Ok(block),
+            Ok(None) => Err(IndexerPoll::SectionRetry {
+                header_id: prev_id,
+                height: prev_height,
+            }),
+            Err(error) => Err(IndexerPoll::Halted(error)),
+        };
+        let (result, transactions) = match block {
+            Ok(block) => {
+                let indexed = IndexerBlock {
+                    height: block.height,
+                    header_id: block.header_id,
+                    transactions: &block.transactions,
                 };
+                let result = rollback_one_block_with_changes(store, meta, &indexed, capture);
+                (result, block.transactions)
+            }
+            // An earlier version can have followed a block whose transactions
+            // this one does not read, and the sections of a block that left
+            // the chain can be gone. The ids in the index are then enough.
+            Err(unread) => {
+                let ids = match ids_in_index(store, meta) {
+                    Ok(Some(ids)) => ids,
+                    Ok(None) => return unread,
+                    Err(error) => return IndexerPoll::Halted(error),
+                };
+                tracing::warn!(
+                    height = prev_height,
+                    header_id = %hex::encode(prev_id.as_bytes()),
+                    "cannot read the transactions of a block that left the chain; rolling it back \
+                     from the index alone",
+                );
+                (roll_back(store, meta, &ids, None, capture), Vec::new())
             }
         };
-
-        let indexer_block = IndexerBlock {
-            height: block.height,
-            header_id: block.header_id,
-            transactions: &block.transactions,
-        };
-        let prev_height = meta.indexed_height;
-        match rollback_one_block_with_changes(store, meta, &indexer_block, self.observer.is_some())
-        {
+        match result {
             Ok((next_meta, changes)) => {
                 self.handle.set_indexed_height(next_meta.indexed_height);
                 if let (Some(observer), Some(changes)) = (&self.observer, changes) {
@@ -600,7 +707,23 @@ impl<C: IndexerChainSource> IndexerTask<C> {
                 }
                 IndexerPoll::RolledBack(prev_height)
             }
-            Err(e) => IndexerPoll::Halted(e),
+            Err(error) => {
+                // The boxes of this block can be filed under other script
+                // bytes: record them and roll back again.
+                let listed_elsewhere = matches!(
+                    error,
+                    IndexerError::SegmentTopologyError { .. }
+                        | IndexerError::SegmentEntryMissing { .. }
+                );
+                if !listed_elsewhere {
+                    return IndexerPoll::Halted(error);
+                }
+                match record_received_scripts(store, &transactions, |_| true) {
+                    Ok(true) => IndexerPoll::Race,
+                    Ok(false) => IndexerPoll::Halted(error),
+                    Err(failed) => IndexerPoll::Halted(failed),
+                }
+            }
         }
     }
 
@@ -618,6 +741,7 @@ impl<C: IndexerChainSource> IndexerTask<C> {
     /// - `Race`: a cancellation-aware 50 ms delay.
     /// - `SectionRetry` / `AppliedGap`: 1 s backoff per attempt; halt
     ///   `SectionMissing` after [`MAX_SECTION_RETRIES`].
+    /// - `BlockUnread`: the same pause, without a limit.
     /// - `Halted`: set status, exit.
     pub fn run(mut self, cancel: Arc<AtomicBool>, poll_idle: Duration) {
         // Share the driver's cancel flag with `step` so an in-progress
@@ -678,6 +802,12 @@ impl<C: IndexerChainSource> IndexerTask<C> {
                         return;
                     }
                 }
+                IndexerPoll::BlockUnread { .. } => {
+                    section_retry_count = 0;
+                    if !sleep_or_cancel(UNREAD_BLOCK_DELAY, &cancel) {
+                        return;
+                    }
+                }
                 // Same budget as missing sections: absent chain data below an
                 // anchored tip must end in a diagnosed halt, not spin.
                 IndexerPoll::AppliedGap { height } => {
@@ -720,6 +850,8 @@ impl<C: IndexerChainSource> IndexerTask<C> {
 /// SectionMissing.
 pub const MAX_SECTION_RETRIES: u32 = 5;
 const SECTION_RETRY_DELAY: Duration = Duration::from_secs(1);
+/// Each look at such a block reads its transactions again.
+const UNREAD_BLOCK_DELAY: Duration = Duration::from_secs(5);
 const MIN_POLL_DELAY: Duration = Duration::from_millis(50);
 const CATCHUP_MAX_BLOCKS: usize = 256;
 const CATCHUP_TIME_BUDGET: Duration = Duration::from_secs(1);

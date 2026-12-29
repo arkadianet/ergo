@@ -57,11 +57,6 @@ pub(super) fn applied_block_announcements_at(
     wall_time: SystemTime,
 ) -> Vec<Action> {
     let ids = state.executor.take_applied_blocks();
-    if !ids.is_empty() {
-        // A block applied, so the full tip moved off any parent whose mined
-        // child failed; mining on the new tip announces before apply again.
-        state.mined_apply_failed_parent = None;
-    }
     if state.registry.peers.is_empty() {
         return Vec::new();
     }
@@ -99,93 +94,40 @@ pub(super) fn remote_announcements(
         .collect()
 }
 
-/// Queue the inventory of a self-mined block before it is applied, as Scala's
-/// `NewBlockMined` does. The caller has passed the header through the full
-/// header pipeline and stored every section, so each advertised id is
-/// servable. Returns whether an inventory was queued.
-///
-/// Deliberate deviation: nothing is queued while `parent_id` is the parent of
-/// a mined block that became the best header and then failed to apply.
-/// Scala's `onSolvedBlockFailed` (CandidateGenerator.scala:94-104 at v6.0.6
-/// 23aabead8) drops the cached candidates, so its next solution on that
-/// parent comes from a fresh candidate and is announced before apply. The
-/// mining handler withdraws that parent's templates too, but a deterministic
-/// builder/validator mismatch reproduces on the fresh template, and every
-/// solution on it would advertise another block this node rejects, so blocks
-/// on that parent are announced only after they apply (`finish_local_apply`)
-/// until a block applies.
-pub(super) fn announce_mined_block_before_apply(
-    state: &mut NodeState,
-    header_id: [u8; 32],
-    parent_id: [u8; 32],
-) -> bool {
-    if state.mined_apply_failed_parent == Some(parent_id) {
-        info!(
-            id = %hex::encode(header_id),
-            parent = %hex::encode(parent_id),
-            "a mined block on this parent failed to apply; announcing this one only after it applies"
-        );
-        return false;
-    }
-    queue_mined_block_inventory(state, header_id, "before_apply")
-}
-
-/// The mining handler's post-execute sequence. The mined block is removed from
+/// The mining handler's post-execute sequence. A mined block is announced
+/// here, once this node has validated and applied it, and never before: an Inv
+/// cannot be retracted, and peers would fetch and refuse a block that fails.
+/// Scala's `NewBlockMined` announces before applying. The block is removed from
 /// this flush's applied-block drain, so the remote relay does not announce it
-/// here, and a block that applied without a pre-apply announcement is
-/// announced instead: the mining path announces each applied mined block
-/// once. A later re-apply of the same block (after a restart, a reorg, or a
+/// too. A later re-apply of the same block (after a restart, a reorg, or a
 /// retry following a non-verdict failure, such as a `POST /blocks`
 /// resubmission) goes through the remote relay and may announce it again,
-/// which is harmless because peers do not request ids they know. When a block
-/// that became the best header does not apply, pre-apply announcement stops
-/// for its parent until a block applies. Returns whether it became the full
-/// tip.
+/// which is harmless because peers do not request ids they know. Returns
+/// whether the block became the full tip.
 pub(super) fn finish_local_apply(
     state: &mut NodeState,
     header_id: [u8; 32],
-    parent_id: [u8; 32],
-    submitted: MinedSubmission,
     mut follow_ups: Vec<Action>,
 ) -> bool {
     follow_ups.extend(applied_block_announcements(state, Some(header_id)));
-    flush_actions(state, follow_ups);
     let applied = state.store.chain_state_meta().best_full_block_id == header_id;
-    let announced = matches!(submitted, MinedSubmission::NewBest { announced: true });
-    if applied && !announced {
-        queue_mined_block_inventory(state, header_id, "after_apply");
+    if applied {
+        queue_mined_block_inventory(state, header_id);
     }
-    if !applied && matches!(submitted, MinedSubmission::NewBest { .. }) {
-        state.mined_apply_failed_parent = Some(parent_id);
-    }
+    flush_actions(state, follow_ups);
     applied
-}
-
-/// How the header pipeline placed a mined block, and whether its inventory
-/// was queued before apply.
-#[derive(Clone, Copy)]
-pub(super) enum MinedSubmission {
-    /// It became the best header, so `AssembleBlock` applies it.
-    NewBest { announced: bool },
-    /// It was stored as a fork; `AssembleBlock` does not apply it.
-    Fork,
 }
 
 /// Queue a self-mined block's inventory once every section it would serve
 /// passes the check a receiving peer runs on it. Returns whether an inventory
 /// was queued.
-fn queue_mined_block_inventory(
-    state: &mut NodeState,
-    header_id: [u8; 32],
-    stage: &'static str,
-) -> bool {
+fn queue_mined_block_inventory(state: &mut NodeState, header_id: [u8; 32]) -> bool {
     if state.registry.peers.is_empty() {
         return false;
     }
     let Some(header) = inventory_header(state, header_id, Announcement::Mined) else {
         error!(
             id = %hex::encode(header_id),
-            stage,
             "cannot read the mined block header to check its sections; not announcing it"
         );
         return false;
@@ -195,7 +137,6 @@ fn queue_mined_block_inventory(
     if let Err(reason) = mined_sections_match_header(header.version, &sections) {
         error!(
             id = %hex::encode(header_id),
-            stage,
             %reason,
             "a mined block section fails the receiving peer's section check; not announcing the block"
         );
@@ -205,7 +146,7 @@ fn queue_mined_block_inventory(
     if actions.is_empty() {
         return false;
     }
-    info!(id = %hex::encode(header_id), peers = state.registry.peers.len(), stage, "queued mined block inventory");
+    info!(id = %hex::encode(header_id), peers = state.registry.peers.len(), "queued mined block inventory");
     flush_actions(state, actions);
     true
 }
@@ -216,8 +157,7 @@ fn queue_mined_block_inventory(
 /// section a peer delivers and on every `POST /blocks` submission. Run it on
 /// the bytes this node would serve for a mined block: the candidate builder
 /// computes the header roots from in-memory transactions, extension fields
-/// and proof bytes, and nothing else re-hashes the serialized sections before
-/// apply. A section this node cannot serve is neither announced nor served,
+/// and proof bytes, and this re-hashes the serialized sections. A section this node cannot serve is neither announced nor served,
 /// so there is nothing to check for it.
 fn mined_sections_match_header(
     header_version: u8,

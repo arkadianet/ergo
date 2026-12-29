@@ -35,6 +35,7 @@ use ergo_api::types::{
     HealthStatus, SyncStateLabel,
 };
 use ergo_indexer::{IndexerHaltReason, IndexerHandle, IndexerQuery, IndexerStatus};
+use ergo_indexer_types::*;
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
@@ -78,6 +79,71 @@ async fn box_by_index_503_indexer_migrating_pins_envelope() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body["reason"], "indexer-migrating");
     assert_eq!(body["detail"], "indexer schema migration in progress");
+}
+
+/// While the index takes in a block that has just arrived, what it holds is
+/// served. Only "not found" waits: the answer may be in that block.
+#[tokio::test]
+async fn a_new_block_does_not_interrupt_reads() {
+    // The stub node's applied tip is 1234.
+    for (height, served) in [(1231, false), (1232, true), (1233, true), (1236, true)] {
+        let app = build_app_with(StoredBox {
+            height,
+            repair_pending: false,
+            ..Default::default()
+        });
+        let (status, body) = json_get(app.clone(), "/blockchain/box/byIndex/7").await;
+        if !served {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(body["reason"], "indexer-syncing");
+            continue;
+        }
+        assert_eq!(status, StatusCode::OK, "{height}: {body}");
+        assert_eq!(body["globalIndex"], 7);
+        let missing = app
+            .oneshot(
+                Request::builder()
+                    .uri("/blockchain/box/byIndex/8")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(missing.headers()["retry-after"], "1");
+    }
+    // An index that rebuilds its lists is not served at any height.
+    let app = build_app_with(StoredBox {
+        height: 1234,
+        repair_pending: true,
+        ..Default::default()
+    });
+    let (status, _) = json_get(app, "/blockchain/box/byIndex/7").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+/// The holders of a token are added up once for each state of the index, and a
+/// history longer than the scan budget gives a ranking marked as incomplete.
+#[tokio::test]
+async fn token_holders_are_read_once_and_within_the_budget() {
+    let index = StoredBox {
+        height: 1234,
+        ..Default::default()
+    };
+    let pages = index.holder_pages.clone();
+    let app = build_app_with(index);
+    let token = "07".repeat(32);
+    for route in [
+        format!("/api/v1/tokens/{token}/holders"),
+        format!("/api/v1/tokens/{token}/holders?limit=1"),
+        format!("/api/v1/stats/holders?token_id={token}"),
+    ] {
+        let (status, body) = json_get(app.clone(), &route).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["items"][0]["amount"], "15000");
+        assert!(body.to_string().contains(r#""scan_capped":true"#), "{body}");
+        assert_eq!(pages.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
 }
 
 // ---------- gate: Halted → 503 indexer-halted ---------------------------
@@ -206,6 +272,199 @@ where
         None,
         None,
         Some(indexer),
+        ergo_ser::address::NetworkPrefix::Mainnet,
+    )
+}
+
+/// An index in the middle of a sync step, with box 7.
+#[derive(Default)]
+struct StoredBox {
+    height: u64,
+    repair_pending: bool,
+    /// The holder pages read.
+    holder_pages: Arc<std::sync::atomic::AtomicU32>,
+}
+
+impl StoredBox {
+    fn boxed(&self, n: u64) -> Option<ergo_indexer_types::types::IndexedErgoBox> {
+        let mut tx = vec![1];
+        tx.extend([1; 32]);
+        tx.extend(hex::decode("0000000001c0843d0008d3000000").unwrap());
+        let mut reader = ergo_primitives::reader::VlqReader::new(&tx);
+        let tx = ergo_ser::transaction::read_transaction(&mut reader).unwrap();
+        (n == 7).then(|| ergo_indexer_types::types::IndexedErgoBox {
+            inclusion_height: 100,
+            spending_tx_id: None,
+            spending_height: None,
+            spending_proof: None,
+            box_data: ergo_ser::ergo_box::ErgoBox {
+                candidate: tx.output_candidates[0].clone(),
+                transaction_id: ergo_primitives::digest::ModifierId::from_bytes([2; 32]),
+                index: 0,
+            },
+            global_index: n as i64,
+        })
+    }
+}
+
+impl IndexerQuery for StoredBox {
+    fn indexed_height(&self) -> u64 {
+        self.height
+    }
+    fn status(&self) -> IndexerStatus {
+        if self.height == 1234 && !self.repair_pending {
+            IndexerStatus::CaughtUp
+        } else {
+            IndexerStatus::Syncing
+        }
+    }
+    fn box_by_id(&self, _box_id: &BoxId) -> Result<Option<IndexedBoxDto>, IndexerReadError> {
+        unimplemented!()
+    }
+    fn box_by_global_index(&self, n: u64) -> Result<Option<IndexedBoxDto>, IndexerReadError> {
+        Ok(self.boxed(n))
+    }
+    fn boxes_by_global_range(
+        &self,
+        _lo: u64,
+        _hi: u64,
+    ) -> Result<Vec<IndexedBoxDto>, IndexerReadError> {
+        unimplemented!()
+    }
+    fn tx_by_id(&self, _tx_id: &TxId) -> Result<Option<IndexedTxDto>, IndexerReadError> {
+        unimplemented!()
+    }
+    fn tx_by_global_index(&self, _n: u64) -> Result<Option<IndexedTxDto>, IndexerReadError> {
+        unimplemented!()
+    }
+    fn txs_by_global_range(
+        &self,
+        _lo: u64,
+        _hi: u64,
+    ) -> Result<Vec<IndexedTxDto>, IndexerReadError> {
+        unimplemented!()
+    }
+    fn address_balance(
+        &self,
+        _tree_hash: &TreeHash,
+    ) -> Result<Option<BalanceDto>, IndexerReadError> {
+        unimplemented!()
+    }
+    fn address_txs_paged(
+        &self,
+        _tree_hash: &TreeHash,
+        _p: Page,
+        _dir: SortDir,
+    ) -> Result<Vec<IndexedTxDto>, IndexerReadError> {
+        unimplemented!()
+    }
+    fn address_boxes_paged(
+        &self,
+        _tree_hash: &TreeHash,
+        _p: Page,
+        _dir: SortDir,
+    ) -> Result<Vec<IndexedBoxDto>, IndexerReadError> {
+        unimplemented!()
+    }
+    fn address_unspent_paged(
+        &self,
+        _tree_hash: &TreeHash,
+        _p: Page,
+        _dir: SortDir,
+    ) -> Result<Vec<IndexedBoxDto>, IndexerReadError> {
+        unimplemented!()
+    }
+    fn address_total_txs(&self, _tree_hash: &TreeHash) -> Result<u64, IndexerReadError> {
+        unimplemented!()
+    }
+    fn address_total_boxes(&self, _tree_hash: &TreeHash) -> Result<u64, IndexerReadError> {
+        unimplemented!()
+    }
+    fn template_boxes_paged(
+        &self,
+        _template_hash: &TemplateHash,
+        _p: Page,
+    ) -> Result<Vec<IndexedBoxDto>, IndexerReadError> {
+        unimplemented!()
+    }
+    fn template_unspent_paged(
+        &self,
+        _template_hash: &TemplateHash,
+        _p: Page,
+        _dir: SortDir,
+    ) -> Result<Vec<IndexedBoxDto>, IndexerReadError> {
+        unimplemented!()
+    }
+    fn template_total_boxes(&self, _template_hash: &TemplateHash) -> Result<u64, IndexerReadError> {
+        unimplemented!()
+    }
+    fn token_by_id(&self, token_id: &TokenId) -> Result<Option<IndexedTokenDto>, IndexerReadError> {
+        Ok(Some(IndexedTokenDto {
+            token_id: *token_id,
+            creating_box_id: BoxId::from_bytes([0; 32]),
+            emission_amount: 1,
+            name: String::new(),
+            description: String::new(),
+            decimals: 0,
+        }))
+    }
+    /// One box holds any token; past it the history is longer than a budget.
+    fn token_unspent_paged_with_budget(
+        &self,
+        token_id: &TokenId,
+        page: Page,
+        _dir: SortDir,
+        _max_scan_rows: u32,
+    ) -> Result<Vec<IndexedBoxDto>, IndexerReadError> {
+        self.holder_pages
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if page.offset > 0 {
+            return Err(IndexerReadError::scan_limit_exceeded());
+        }
+        let mut one = self.boxed(7).unwrap();
+        one.box_data.candidate.tokens = vec![ergo_ser::token::Token {
+            token_id: *token_id,
+            amount: 3,
+        }];
+        // A full page, so that another one is asked for.
+        Ok(vec![one; page.limit as usize])
+    }
+    fn tokens_by_ids(&self, _ids: &[TokenId]) -> Result<Vec<IndexedTokenDto>, IndexerReadError> {
+        unimplemented!()
+    }
+    fn token_boxes_paged(
+        &self,
+        _token_id: &TokenId,
+        _p: Page,
+    ) -> Result<Vec<IndexedBoxDto>, IndexerReadError> {
+        unimplemented!()
+    }
+    fn token_unspent_paged(
+        &self,
+        _token_id: &TokenId,
+        _p: Page,
+        _dir: SortDir,
+    ) -> Result<Vec<IndexedBoxDto>, IndexerReadError> {
+        unimplemented!()
+    }
+    fn token_total_boxes(&self, _token_id: &TokenId) -> Result<u64, IndexerReadError> {
+        unimplemented!()
+    }
+    fn health(&self) -> Result<IndexerHealthDto, IndexerReadError> {
+        Ok(IndexerHealthDto {
+            repair_pending: self.repair_pending,
+            ..Default::default()
+        })
+    }
+}
+
+fn build_app_with(index: StoredBox) -> axum::Router {
+    let read: Arc<dyn NodeReadState> = Arc::new(StubReadState { full_height: 1234 });
+    router(
+        read,
+        None,
+        None,
+        Some(Arc::new(index)),
         ergo_ser::address::NetworkPrefix::Mainnet,
     )
 }

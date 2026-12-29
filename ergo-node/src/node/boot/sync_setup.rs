@@ -45,9 +45,9 @@ fn report_sync_boot_failure(
 /// config never sees the caveat `ergo-node init` prints.
 const NIPOPOW_TRUST_NOTICE: &str = "NiPoPoW bootstrap is enabled: the header chain below the \
      proof comes from a proof served by [node.nipopow] p2p_nipopows peers. This node checks the \
-     proof's structure and each included header's proof of work, not every header since \
-     genesis. Before relying on this node, compare its best header id and UTXO state root with \
-     a node you trust";
+     proof's structure, each included header's proof of work, and that the difficulty near its \
+     tip fits the retarget rule, not every header since genesis. Before relying on this node, \
+     compare its best header id and UTXO state root with a node you trust";
 
 fn check_configured_genesis(
     store: &ergo_state::StateBackendKind,
@@ -186,6 +186,7 @@ pub(super) fn setup(
     if !headers_only && matches!(store, ergo_state::StateBackendKind::Digest(_)) {
         coordinator.set_requires_proofs(true);
     }
+    coordinator.set_ignores_ad_proofs(config.ad_proofs_suffix_length.is_none());
     // Operator escape hatch (sibling of ERGO_BAN_HEADERS): force the
     // headers-chain-synced latch at boot so block downloads start even
     // when every header on the target chain is stale. Needed when a
@@ -346,7 +347,8 @@ pub(super) fn setup(
         // 6b. Background persist pipeline — decouples redb writes from the
         // block processing hot path. Queue depth 64 lets the persist thread
         // coalesce up to MAX_BATCH_BLOCKS (50) jobs into a single redb txn
-        // when the main thread feeds faster than commit; tip-sync naturally
+        // when the main thread feeds faster than commit, fewer when the blocks
+        // are large for the database's cache; tip-sync naturally
         // degrades to 1 job per batch when the queue stays empty between
         // blocks. In-flight memory is bounded by queue_depth × per-job
         // serialized AVL/undo size (~100-500KB), so 64 ≈ 32MB upper bound.
@@ -380,7 +382,8 @@ pub(super) fn setup(
                     db = %config.indexer_config.db_filename,
                     "indexer enabled",
                 );
-                let chain = ChainReaderAdapter::new(store.reader_handle());
+                let gate = store.as_utxo().and_then(|store| store.flush_gate());
+                let chain = ChainReaderAdapter::with_gate(store.reader_handle(), gate);
                 let mut task = IndexerTask::new(handle.clone(), chain);
                 if config.api_bind.is_some() {
                     let observer = Arc::new(
@@ -555,9 +558,7 @@ pub(super) fn setup(
     let last_seen_validation_settings = store.validation_settings().clone();
     // NiPoPoW reducer dispatch over the resume-state truth table. Fresh
     // arms a new reducer; ProofCommitted / NormalStore / Disabled skip
-    // it. PartialHeaderSync is classified but refuses to boot — see the
-    // `NipopowResumeState` docstring for the underlying machinery gap
-    // that makes resume from partial-header state unsafe today.
+    // it, and so does PartialHeaderSync, where header sync continues.
     let popow_bootstrap = {
         let cs = &chain_meta;
         let resume = crate::node::identity::classify_nipopow_resume(
@@ -575,34 +576,51 @@ pub(super) fn setup(
             );
             tracing::warn!("{}", NIPOPOW_TRUST_NOTICE);
         }
+        // The state of a UTXO node grows from genesis, or from a snapshot. Above
+        // the gap of a header chain that starts at a proof, only a snapshot can
+        // supply it.
+        let state_from_genesis =
+            config.state_type == crate::config::StateType::Utxo && !config.utxo_bootstrap;
         match resume {
+            crate::node::identity::NipopowResumeState::Fresh if state_from_genesis => {
+                tracing::warn!(
+                    "[node.nipopow] nipopow_bootstrap is not used: without a UTXO snapshot this \
+                     node applies every block from genesis, so it needs all headers. They are \
+                     synced the ordinary way. For a fast start, also set [node.utxo] \
+                     utxo_bootstrap = true",
+                );
+                None
+            }
+            crate::node::identity::NipopowResumeState::ProofCommitted
+                if state_from_genesis && cs.best_full_block_height == 0 =>
+            {
+                tracing::error!(
+                    best_header_height = cs.best_header_height,
+                    "the headers of this data directory start at a NiPoPoW proof, and it holds no \
+                     UTXO state, so no block can be applied. Set [node.utxo] utxo_bootstrap = true \
+                     to download a snapshot, or start from an empty data directory",
+                );
+                None
+            }
             crate::node::identity::NipopowResumeState::Fresh => {
-                Some(ergo_sync::popow_bootstrap::PopowBootstrap::new(
+                let reducer = ergo_sync::popow_bootstrap::PopowBootstrap::new(
                     config.p2p_nipopows,
                     config.genesis_id,
                     config.chain_spec.difficulty.clone(),
-                ))
+                );
+                Some(reducer.with_proof_floor(config.chain_spec.popow_proof_floor))
             }
             crate::node::identity::NipopowResumeState::PartialHeaderSync => {
-                // The reducer's PopowBootstrap::new contract is
-                // fresh-only, and `apply_popow_proof` returns
-                // `ApplyPopowProofNotFresh` on a Dense store with
-                // an existing header tip. Resuming Mode 4 from partial header
-                // progress needs new machinery on the reducer +
-                // apply path. Until that lands, refuse to boot
-                // rather than arm a reducer whose proof apply
-                // would later abandon bootstrap because the
-                // store is not fresh.
-                return Err(Box::new(std::io::Error::other(format!(
-                    "boot: NiPoPoW bootstrap cannot resume from partial \
-                         header progress (best_header_height = {}, \
-                         best_full_block_height = 0, header_availability = \
-                         Dense). The reducer + apply path do not yet support \
-                         resume; either wait for a future support tranche, \
-                         clear the data dir to restart bootstrap from scratch, \
-                         or remove nipopow_bootstrap from config.",
-                    cs.best_header_height
-                ))) as NodeError);
+                // A proof applies to an empty store only, so the headers
+                // already here are continued the ordinary way. This is how a
+                // node that gave up on proofs looks after a restart.
+                tracing::warn!(
+                    best_header_height = cs.best_header_height,
+                    "NiPoPoW bootstrap skipped: the data directory already holds headers from \
+                     ordinary header sync, which continues. Start from an empty data directory \
+                     to use a proof",
+                );
+                None
             }
             crate::node::identity::NipopowResumeState::Disabled
             | crate::node::identity::NipopowResumeState::NormalStore
@@ -681,23 +699,66 @@ mod tests {
             dir.path().to_str().unwrap(),
         ]);
         let mut config = NodeConfig::load(cli).unwrap();
-        config.nipopow_bootstrap = true;
         config.indexer_config.enabled = false;
         config.shadow_config.enabled = true;
         // The reference future remains unpolled; no service is contacted.
         config.shadow_config.reference_url = "http://127.0.0.1:1".into();
         let mut store = StateBackendKind::Utxo(store);
-        let error = match setup(&config, &mut store, 0) {
-            Ok(_) => panic!("partial NiPoPoW header progress must fail late setup"),
-            Err(error) => error,
+        let sync = match setup(&config, &mut store, 0) {
+            Ok(sync) => sync,
+            Err(error) => panic!("{error}"),
         };
-        assert!(
-            error.to_string().contains("cannot resume from partial"),
-            "{error}"
-        );
+        assert!(sync.shadow_future.is_some());
+        // A later boot phase fails: everything set up so far is dropped.
+        drop(sync);
         drop(store);
         StateStore::open(&dir.path().join("state.redb"))
             .expect("failed setup must not retain a detached shadow database owner");
+    }
+
+    #[tokio::test]
+    async fn headers_from_ordinary_sync_are_continued_without_a_proof() {
+        // What a node that gave up on proofs looks like after a restart.
+        let (dir, store, _) = store_with_genesis_header();
+        let mut config = NodeConfig::load(crate::config::Cli::parse_from([
+            "ergo-node",
+            "--data-dir",
+            dir.path().to_str().unwrap(),
+        ]))
+        .unwrap();
+        config.nipopow_bootstrap = true;
+        config.indexer_config.enabled = false;
+        let mut store = StateBackendKind::Utxo(store);
+        let sync = setup(&config, &mut store, 0).map_err(|e| e.to_string());
+        assert!(sync.expect("boot must continue").popow_bootstrap.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_utxo_node_uses_a_proof_only_together_with_a_snapshot() {
+        for (utxo_bootstrap, blocks_to_keep, uses_proof) in
+            [(false, 1024, false), (true, 1024, true), (true, -1, true)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = StateStore::open(&dir.path().join("state.redb")).unwrap();
+            store.initialize_genesis(&[]).unwrap();
+            let mut config = NodeConfig::load(crate::config::Cli::parse_from([
+                "ergo-node",
+                "--data-dir",
+                dir.path().to_str().unwrap(),
+            ]))
+            .unwrap();
+            config.indexer_config.enabled = false;
+            config.nipopow_bootstrap = true;
+            config.utxo_bootstrap = utxo_bootstrap;
+            config.blocks_to_keep = blocks_to_keep;
+            let mut store = StateBackendKind::Utxo(store);
+            let sync = setup(&config, &mut store, 0).map_err(|e| e.to_string());
+            assert_eq!(
+                sync.expect("boot must continue").popow_bootstrap.is_some(),
+                uses_proof,
+                "utxo_bootstrap {utxo_bootstrap}, blocks_to_keep {blocks_to_keep}"
+            );
+        }
     }
 
     #[test]

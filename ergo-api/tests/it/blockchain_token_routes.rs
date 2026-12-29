@@ -618,7 +618,9 @@ fn p2pk_tree(pubkey: [u8; 33]) -> ErgoTree {
         constants: Vec::new(),
         body: Expr::Const {
             tpe: SigmaType::SSigmaProp,
-            val: SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(GroupElement::from_bytes(pubkey))),
+            val: SigmaValue::SigmaProp(
+                SigmaBoolean::ProveDlog(GroupElement::from_bytes(pubkey)).into(),
+            ),
         },
     }
 }

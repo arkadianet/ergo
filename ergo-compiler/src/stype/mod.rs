@@ -5,6 +5,10 @@
 //! ergo-ser's SigmaType lacks.
 //! Cites: Types.scala:30-49 (predef table), SType.scala:105-122 + :338 (gate).
 
+mod parts;
+
+pub use parts::{TypePart, TypeParts};
+
 /// Parser-domain type representation.
 ///
 /// Includes primitive types, compound shapes (SColl/SOption/STuple/SFunc),
@@ -37,11 +41,11 @@ pub enum SType {
     /// Unknown bare name (Types.scala:129).
     STypeVar(String),
     /// Collection type.
-    SColl(Box<SType>),
+    SColl(TypePart),
     /// Optional type.
-    SOption(Box<SType>),
+    SOption(TypePart),
     /// Tuple type (heterogeneous).
-    STuple(Vec<SType>),
+    STuple(TypeParts),
     /// Function type: domain → range.
     ///
     /// `tpe_params` carries the polymorphic type-parameter idents (`STypeParam.ident`,
@@ -54,15 +58,55 @@ pub enum SType {
     /// params in [`crate::typer::unify::SFuncSpec`]; this slot mirrors them onto the
     /// printed node type.
     SFunc {
-        dom: Vec<SType>,
-        range: Box<SType>,
+        dom: TypeParts,
+        range: TypePart,
         tpe_params: Vec<String>,
     },
     /// Compiler-IR-only type application (SType.scala:695-704).
     STypeApply {
         name: String,
-        args: Vec<SType>,
+        args: TypeParts,
     },
+}
+
+impl SType {
+    /// `Coll[elem]`.
+    pub fn coll(elem: SType) -> Self {
+        Self::SColl(elem.into())
+    }
+
+    /// `Option[elem]`.
+    pub fn option(elem: SType) -> Self {
+        Self::SOption(elem.into())
+    }
+
+    /// Whether a type variable or a type parameter occurs in it.
+    pub(crate) fn names_variables(&self) -> bool {
+        match self {
+            Self::STypeVar(_) => true,
+            Self::SColl(part) | Self::SOption(part) => part.names_variables(),
+            Self::STuple(parts) | Self::STypeApply { args: parts, .. } => parts.names_variables(),
+            Self::SFunc {
+                dom,
+                range,
+                tpe_params,
+            } => !tpe_params.is_empty() || dom.names_variables() || range.names_variables(),
+            _ => false,
+        }
+    }
+
+    /// The types in this one, itself included, each counted at every place it
+    /// occurs. Saturates.
+    pub fn written_size(&self) -> u64 {
+        1u64.saturating_add(match self {
+            Self::SColl(part) | Self::SOption(part) => part.written_size(),
+            Self::STuple(parts) | Self::STypeApply { args: parts, .. } => parts.written_size(),
+            Self::SFunc { dom, range, .. } => {
+                dom.written_size().saturating_add(range.written_size())
+            }
+            _ => 0,
+        })
+    }
 }
 
 /// Resolve a predefined type name to its SType.
@@ -197,9 +241,6 @@ mod tests {
         assert!(is_predef_available(&SType::SBox, 0));
         // Non-predef shapes are never "predef available" (SPrimType.unapply misses).
         assert!(!is_predef_available(&SType::NoType, 3));
-        assert!(!is_predef_available(
-            &SType::SColl(Box::new(SType::SInt)),
-            3
-        ));
+        assert!(!is_predef_available(&SType::coll(SType::SInt), 3));
     }
 }

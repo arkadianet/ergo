@@ -288,14 +288,12 @@ pub struct MempoolConfig {
     /// to later blocks (oldest-`last_checked_at` first). Functional/end-result
     /// parity with Scala `CleanupWorker`, not its 30s actor throttle.
     pub mempool_cleanup_cost_mult: u64,
-    /// How many SURVIVING unconfirmed txs to re-advertise (Inv) on each
-    /// tip-change recheck pass — the re-broadcast half of Scala
-    /// `MempoolAuditor.rebroadcastTransactions` (`rebroadcastCount`,
-    /// `application.conf` default 3). Gossip is lossy: a tx is otherwise
-    /// Inv-advertised only once at admission, so peers that missed it never
-    /// learn of it. Selection rotates oldest-`last_checked_at` first (Scala
-    /// uses random selection; the rotation is functionally equivalent for
-    /// load-spreading and is deterministic/testable). 0 disables re-broadcast.
+    /// How many surviving unconfirmed transactions to advertise again on each
+    /// tip-change recheck, the counterpart of Scala's `rebroadcastCount`
+    /// (`application.conf` default 3). A transaction is otherwise advertised
+    /// only once, at admission, so peers that missed it never learn of it. The
+    /// least recently advertised go first, each after the pooled transactions
+    /// it builds on. 0 disables it.
     pub rebroadcast_count: usize,
     /// Per-block validation-cost budget shared by remote traffic and local
     /// work beyond `local_reserved_cost_budget`. Local work consumes its

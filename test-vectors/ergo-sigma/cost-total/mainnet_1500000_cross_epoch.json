@@ -1,5 +1,5 @@
 {
-  "_note": "Cross-epoch cost-total fixture: epoch 1499136 has voted inputCost=2407 (mainnet_default=2000) and outputCost=298 (mainnet_default=100); blockVersion=3 (activated_script_version=2). The Rust oracle MUST thread these voted params via ProtocolParams::from_active, NOT mainnet_default(). Fixture is self-contained: tx_bytes + input_boxes + headers + voted_params all inline.",
+  "_note": "Cross-epoch cost-total fixture: epoch 1499136 has voted inputCost=2407 (mainnet_default=2000) and outputCost=298 (mainnet_default=100); blockVersion=3 (activated_script_version=2). The Rust oracle MUST thread these voted params via ProtocolParams::from_active, NOT mainnet_default(). Fixture is self-contained: tx_bytes + input_boxes + headers + voted_params all inline. The block costs are those of ergo 6.0.9 (v6.0.9-candidate ec2e69c5e4, sigma-state 6.0.10), which charges substConstants for what it writes.",
   "voted_params_epoch_1499136": {
     "tokenAccessCost": 100,
     "storageFeeFactor": 1250000,
@@ -29,7 +29,7 @@
     {
       "tx_id": "ef3edda3301cac2fa270cb11a85f5c4bfd92c547e52d30b527e9f31de0b97fab",
       "height": 1500003,
-      "block_cost": 30266,
+      "block_cost": 30346,
       "tx_bytes": "081a828642c9c649f7b70a848c8dccfb362d63e4ee7086dfd0f10c97cc51b53de400002079738f819ae9da5f78c956416eca3d9c38ffe284e773da20ebb49dee33bced00004410554b405a5fdda698424226cdeb845f4fbff95ef44d5320bf925b42d0d5f00000988d03709d8f58d6cca4b3271fcd50c615129cdfbf11964bcf27dce5a59d6a3a0000bd55746d355a7cbbf2abc4b26fc180a2ea0a93b44f9cd1265a45baab91e7a4330000cff204cd820458f75e921e252d5b894c63acfe2927a014af003325ef1f77cf980000ee4d05609a61b544368598324d2ffe2203dbf60646072dc058a9eb4b03003b8d0000feea4e942959e4943ac2c3a631f3c6a3ad9e9ea9d0f8880bec4464ed7f54333d0000000001e085b207100204a00b08cd0274e729bb6615cbda94d9d176a2f1525068f12b330e38bbbf387232797dfd891fea02d192a39a8cc7a70173007301e3c65b0000",
       "input_boxes": [
         {
@@ -117,7 +117,7 @@
     {
       "tx_id": "47f8333c418e0940ae219d5201f077cd028597058790372d166c8595c5c2e9b7",
       "height": 1500009,
-      "block_cost": 32762,
+      "block_cost": 32852,
       "tx_bytes": "0933c2dca5b4a63346c83cca1b9783d24dcc341073e7853f735c918acc2de08a8b00005f88950a64bf416a6186482992a4b4094477ff0fee77453a1d49b5efaee6d96600007bc98f34d95ff6992c3701ff7b7ec2a939728e510ba4647050d312fe0e2f726a000094661de6a1723138f65734b54451b0e7591181977dc5e49a1f6d5b29626e0f8e00009e5ec2e92ac220a24ddfdbbf4fbdef248be7c64f2942c1205db7c5e2e040adb500009ff09a332c688124ca501c96039b13c8d8ae5edc46441d45cfa33e0ddfa415140000bd8ed7da6a44625d113790e999f594a3b3af71c4f09eb06913439cb07ac50b100000dc3631afbeca54cb51b8e0edbc161fa5c17409b91d0e1dcd4e1c2bc741f610c10000eca04fbc4ef80bfaf9cebc5d8efeddd072fdddaa98324324250e1100f9f799b70000000001e08eac08100204a00b08cd02eeec374f4e660e117fccbfec79e6fe5cdf44ac508fa228bfc654d2973f9bdc9aea02d192a39a8cc7a70173007301e9c65b0000",
       "input_boxes": [
         {

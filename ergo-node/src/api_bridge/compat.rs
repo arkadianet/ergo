@@ -15,6 +15,7 @@ use ergo_api::compat::types::{
     ScalaInput, ScalaOutput, ScalaPowSolutions, ScalaSpendingProof, ScalaTransaction,
 };
 use ergo_primitives::reader::VlqReader;
+use ergo_rest_json::context_extension_entries;
 use ergo_ser::ad_proofs::read_ad_proofs;
 use ergo_ser::autolykos::AutolykosSolution;
 use ergo_ser::block_transactions::read_stored_block_transactions;
@@ -22,9 +23,7 @@ use ergo_ser::difficulty::decode_compact_bits;
 use ergo_ser::ergo_box::ErgoBox;
 use ergo_ser::extension::read_extension;
 use ergo_ser::header::{read_header, Header};
-use ergo_ser::input::split_context_extension_bytes;
 use ergo_ser::modifier_id::ExpectedSections;
-use ergo_ser::register::split_register_bytes;
 use ergo_ser::transaction::transaction_id;
 
 use super::error::BridgeError;
@@ -215,12 +214,11 @@ fn tx_size(tx: &ergo_ser::transaction::Transaction) -> Result<u32, BridgeError> 
 }
 
 pub(super) fn encode_input(input: &ergo_ser::input::Input) -> Result<ScalaInput, BridgeError> {
-    let entries = split_context_extension_bytes(input.spending_proof.extension_bytes()).map_err(
-        |source| BridgeError::Parse {
+    let entries =
+        context_extension_entries(&input.spending_proof).map_err(|source| BridgeError::Parse {
             what: "spending_proof_extension",
             source,
-        },
-    )?;
+        })?;
     let extension: indexmap::IndexMap<String, String> = entries
         .into_iter()
         .map(|(k, v)| (k.to_string(), hex::encode(v)))
@@ -254,10 +252,11 @@ pub(super) fn encode_output(
     // Emit the wire-form register bytes the parser preserved, not a
     // round-trip through `write_registers`. The parser
     // captures the original encoding verbatim (Const vs expr form,
-    // padding, ordering), which `split_register_bytes` walks back out
-    // into per-register slices without ever calling the writer.
-    let slices =
-        split_register_bytes(candidate.register_bytes()).map_err(|source| BridgeError::Parse {
+    // padding, ordering), which `split_registers` walks back out into
+    // per-register slices.
+    let slices = candidate
+        .split_registers()
+        .map_err(|source| BridgeError::Parse {
             what: "registers",
             source,
         })?;
@@ -270,7 +269,8 @@ pub(super) fn encode_output(
     Ok(ScalaOutput {
         box_id: box_id_hex,
         value: candidate.value,
-        ergo_tree: hex::encode(candidate.ergo_tree_bytes()),
+        // As the box is written, like the registers.
+        ergo_tree: hex::encode(candidate.serialized_ergo_tree_bytes()),
         assets,
         creation_height: candidate.creation_height,
         additional_registers,

@@ -1,3 +1,4 @@
+use super::asked::ANSWER_TTL;
 use super::late::{LATE_ACCEPTABLE_TTL, MAX_LATE_PER_PEER, MAX_LATE_TOTAL};
 use super::*;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -501,8 +502,9 @@ fn timeout_late_delivery_from_requested_peer_is_accepted() {
 /// never received) previously kept its allowance for the node's
 /// lifetime — unbounded growth (measured ~160 entries/hour at tip on
 /// mainnet) and a stale allowance could suppress a future legitimate
-/// RejectSpam. After the TTL sweep the entry is gone and the same
-/// delivery is unsolicited spam again.
+/// RejectSpam. After the TTL sweep the entry is gone. The delivery is
+/// not taken any more, but it still answers a request, so it only becomes
+/// unsolicited spam again when no answer is expected (`ANSWER_TTL`).
 #[test]
 fn late_acceptance_expires_after_ttl_sweep() {
     let mut tracker = DeliveryTracker::new();
@@ -517,6 +519,8 @@ fn late_acceptance_expires_after_ttl_sweep() {
     let later = now + DELIVERY_TIMEOUT + LATE_ACCEPTABLE_TTL + Duration::from_secs(10);
     let result = tracker.check_timeouts(later);
     assert!(result.retryable.is_empty() && result.exhausted.is_empty());
+    assert_eq!(tracker.on_received(101, &id(1), &p), DeliveryAction::Ignore);
+    tracker.check_timeouts(now + ANSWER_TTL);
     assert_eq!(
         tracker.on_received(101, &id(1), &p),
         DeliveryAction::RejectSpam
@@ -646,7 +650,8 @@ fn primary_disconnect_preserves_another_asked_hedge() {
     let cancelled = tracker.cancel_peer(&primary, now);
     assert_eq!(cancelled.retryable, vec![(102, id(1))]);
     assert!(cancelled.exhausted.is_empty());
-    assert_eq!(tracker.request(new_owner, 102, &[id(1)], now), vec![id(1)]);
+    // The new owner was asked as a hedge already, so nothing is sent again.
+    assert!(tracker.request(new_owner, 102, &[id(1)], now).is_empty());
     assert_eq!(
         tracker.on_received(102, &id(1), &hedge),
         DeliveryAction::Accept

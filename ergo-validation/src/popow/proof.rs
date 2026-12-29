@@ -11,8 +11,10 @@
 
 use ergo_crypto::difficulty::DifficultyParams;
 use ergo_primitives::digest::ModifierId;
+use ergo_ser::difficulty::decode_compact_bits;
 use ergo_ser::header::{serialize_header, Header};
 use ergo_ser::popow_proof::NipopowProof;
+use num_bigint::BigUint;
 
 use super::algos::{best_arg, is_genesis, lowest_common_ancestor};
 
@@ -93,6 +95,21 @@ pub trait NipopowProofExt {
     /// hardening for future relaxations of `read_header` AND for
     /// in-process callers that construct `NipopowProof` literals.
     fn all_headers_serializable(&self) -> bool;
+
+    /// Every check of [`Self::is_valid`] except the interlinks proofs.
+    fn has_valid_chain(&self, chain_config: &DifficultyParams) -> bool;
+
+    /// Every interlinks proof decodes, and only the height-1 genesis header
+    /// comes without interlinks. [`Self::has_valid_proofs`] verifies them as well.
+    fn has_readable_interlinks_proofs(&self) -> bool;
+
+    /// Difficulty declared by the headers near the proof's tip: its suffix
+    /// and the recalculation headers before it. Each of them has its proof of
+    /// work checked.
+    ///
+    /// The older, sparse part of a proof is not counted: two proofs of the
+    /// same chain can include different headers there.
+    fn recent_work(&self, chain_config: &DifficultyParams) -> BigUint;
 
     /// `is_valid := all_headers_serializable && has_valid_connections
     /// && has_valid_heights && has_valid_proofs &&
@@ -286,6 +303,47 @@ impl NipopowProofExt for NipopowProof {
     }
 
     fn is_valid(&self, chain_config: &DifficultyParams) -> bool {
+        self.has_valid_chain(chain_config) && self.has_valid_proofs()
+    }
+
+    fn has_readable_interlinks_proofs(&self) -> bool {
+        self.prefix
+            .iter()
+            .chain(std::iter::once(&self.suffix_head))
+            .all(|p| {
+                ergo_ser::batch_merkle_proof::deserialize_batch_merkle_proof(&p.interlinks_proof)
+                    .is_ok_and(|proof| {
+                        let empty = proof.indices.is_empty() && proof.proofs.is_empty();
+                        if p.interlinks.is_empty() {
+                            is_genesis(&p.header) && empty
+                        } else {
+                            !proof.indices.is_empty()
+                        }
+                    })
+            })
+    }
+
+    fn recent_work(&self, chain_config: &DifficultyParams) -> BigUint {
+        let head = self.suffix_head.header.height;
+        let epoch_length = chain_config
+            .eip37_epoch_length
+            .unwrap_or(chain_config.epoch_length);
+        let recalculation = if epoch_length == 0 {
+            Vec::new()
+        } else {
+            heights_for_next_recalculation(head, epoch_length, chain_config.use_last_epochs)
+        };
+        self.prefix
+            .iter()
+            .map(|p| &p.header)
+            .filter(|h| h.height < head && recalculation.contains(&h.height))
+            .chain(std::iter::once(&self.suffix_head.header))
+            .chain(self.suffix_tail.iter())
+            .map(|h| decode_compact_bits(h.n_bits))
+            .sum()
+    }
+
+    fn has_valid_chain(&self, chain_config: &DifficultyParams) -> bool {
         // Pre-gate. If any header can't serialize, downstream
         // `header_id` / `pow_hit` / `header_id_of` would panic. Returning
         // false short-circuits before those `.expect()`s fire and pins
@@ -293,7 +351,6 @@ impl NipopowProofExt for NipopowProof {
         self.all_headers_serializable()
             && self.has_valid_connections(chain_config)
             && self.has_valid_heights()
-            && self.has_valid_proofs()
             && self.has_valid_difficulty_headers(chain_config)
             && self.has_valid_per_header_pow()
     }

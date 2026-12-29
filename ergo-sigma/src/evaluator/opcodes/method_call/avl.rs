@@ -11,10 +11,12 @@ pub const COST_UPDATE_DIGEST: u64 = 40;
 use ergo_primitives::cost::{CostKind, JitCost};
 use ergo_ser::opcode::Expr;
 use ergo_ser::sigma_type::SigmaType;
+use ergo_ser::sigma_value::AvlTreeData;
 
+use crate::avl::AVL_DIGEST_LENGTH;
 use crate::evaluator::cost::{avl_cost_height, try_make_avl_verifier};
 use crate::evaluator::eval_ctx::EvalCtx;
-use crate::evaluator::types::{EvalError, Value};
+use crate::evaluator::types::{Boxed, CollItems, EvalError, Value};
 
 // SAvlTree(100).contains(9) -> Boolean
 // Args: key (Coll[Byte]), proof (Coll[Byte])
@@ -140,7 +142,7 @@ pub(super) fn get(obj_val: Value, args: &[Expr], cx: &mut EvalCtx<'_>) -> Result
     cx.cost.add(lookup_cost.compute(avl_cost_height(avl))?)?;
     match verifier {
         Some(mut bv) => match bv.lookup(&key) {
-            Ok(Some(v)) => Ok(Value::Opt(Some(Box::new(Value::CollBytes(v.into()))))),
+            Ok(Some(v)) => Ok(Value::Opt(Some(Boxed::from(Value::CollBytes(v.into()))))),
             Ok(None) => Ok(Value::Opt(None)),
             Err(_) => Err(EvalError::TypeError {
                 expected: "valid AVL proof for get",
@@ -178,18 +180,20 @@ pub(super) fn get_many(
     };
     let keys_val = cx.eval_expr(&args[0])?;
     let keys: Vec<Vec<u8>> = match keys_val {
-        // Outer `Coll[Coll[Byte]]` is the boxed-element coll
-        // carrier; each inner element is a typed `CollBytes`.
-        Value::CollGeneric(items, _) | Value::CollLegacyPair(items, _, _) => items
-            .into_iter()
-            .map(|item| match item {
-                Value::CollBytes(k) => Ok(k.into_vec()),
-                other => Err(EvalError::TypeError {
-                    expected: "Coll[Byte] in keys",
-                    got: format!("{other:?}"),
-                }),
-            })
-            .collect::<Result<_, _>>()?,
+        // Each key is cast where the lookup reads it.
+        keys if crate::evaluator::helpers::is_coll_value(&keys) => {
+            crate::evaluator::helpers::collection_to_values(keys, cx.ctx)?
+                .1
+                .into_iter()
+                .map(|item| match item {
+                    Value::CollBytes(k) => Ok(k.into_vec()),
+                    other => Err(EvalError::TypeError {
+                        expected: "Coll[Byte] in keys",
+                        got: format!("{other:?}"),
+                    }),
+                })
+                .collect::<Result<_, _>>()?
+        }
         other => {
             return Err(EvalError::TypeError {
                 expected: "Coll[Coll[Byte]] for AVL keys",
@@ -238,7 +242,7 @@ pub(super) fn get_many(
             None => Err(()),
         };
         match looked {
-            Ok(Some(v)) => results.push(Value::Opt(Some(Box::new(Value::CollBytes(v.into()))))),
+            Ok(Some(v)) => results.push(Value::Opt(Some(Boxed::from(Value::CollBytes(v.into()))))),
             Ok(None) => results.push(Value::Opt(None)),
             Err(_) => {
                 return Err(EvalError::TypeError {
@@ -253,9 +257,7 @@ pub(super) fn get_many(
     // results and serialize-back preserve the right shape.
     Ok(Value::CollGeneric(
         results.into(),
-        Box::new(SigmaType::SOption(Box::new(SigmaType::SColl(Box::new(
-            SigmaType::SByte,
-        ))))),
+        SigmaType::option(SigmaType::coll(SigmaType::SByte)).into(),
     ))
 }
 
@@ -276,7 +278,7 @@ pub(super) fn update(
         Value::AvlTree(a) => a.clone(),
         // The flag is checked before the digest is read; see
         // `require_byte_digest`.
-        Value::AvlTreeAnyDigest(a) => a.0.clone(),
+        Value::AvlTreeAnyDigest(a) => a.0.clone().into(),
         other => {
             return Err(EvalError::TypeError {
                 expected: "AvlTree for update",
@@ -314,7 +316,7 @@ pub(super) fn insert(
         Value::AvlTree(a) => a.clone(),
         // The flag is checked before the digest is read; see
         // `require_byte_digest`.
-        Value::AvlTreeAnyDigest(a) => a.0.clone(),
+        Value::AvlTreeAnyDigest(a) => a.0.clone().into(),
         other => {
             return Err(EvalError::TypeError {
                 expected: "AvlTree for insert",
@@ -367,7 +369,7 @@ pub(super) fn insert_or_update(
         Value::AvlTree(a) => a.clone(),
         // The flag is checked before the digest is read; see
         // `require_byte_digest`.
-        Value::AvlTreeAnyDigest(a) => a.0.clone(),
+        Value::AvlTreeAnyDigest(a) => a.0.clone().into(),
         other => {
             return Err(EvalError::TypeError {
                 expected: "AvlTree for insertOrUpdate",
@@ -413,7 +415,7 @@ pub(super) fn remove(
         Value::AvlTree(a) => a.clone(),
         // The flag is checked before the digest is read; see
         // `require_byte_digest`.
-        Value::AvlTreeAnyDigest(a) => a.0.clone(),
+        Value::AvlTreeAnyDigest(a) => a.0.clone().into(),
         other => {
             return Err(EvalError::TypeError {
                 expected: "AvlTree for remove",
@@ -468,9 +470,11 @@ pub(super) fn remove(
     match checked_avl_digest(bv_opt.as_ref())? {
         Some(d) if d.len() == 33 => {
             cx.cost.add(JitCost::from_jit(40))?; // updateDigest_Info
-            let mut updated = avl.clone();
+            let mut updated = (*avl).clone();
             updated.digest = d;
-            Ok(Value::Opt(Some(Box::new(Value::AvlTree(updated)))))
+            Ok(Value::Opt(Some(Boxed::from(Value::AvlTree(
+                updated.into(),
+            )))))
         }
         _ => Ok(Value::Opt(None)),
     }
@@ -494,7 +498,7 @@ pub(super) fn update_digest(
         });
     }
     let mut updated = match &obj_val {
-        Value::AvlTree(a) => a.clone(),
+        Value::AvlTree(a) => (**a).clone(),
         Value::AvlTreeAnyDigest(a) => a.0.clone(),
         other => {
             return Err(EvalError::TypeError {
@@ -508,16 +512,17 @@ pub(super) fn update_digest(
     let new_digest = avl_coll_arg(cx.eval_expr(&args[0])?, "Coll[Byte] for updateDigest")?;
     cx.cost.add(JitCost::from_jit(COST_UPDATE_DIGEST))?; // updateDigest FixedCost
     match new_digest {
-        Value::CollBytes(b) => {
+        // What a tree's digest is: a copy is no larger than a handle on it.
+        Value::CollBytes(b) if b.len() == AVL_DIGEST_LENGTH && !b.is_generic() => {
             updated.digest = b.into_vec();
-            Ok(Value::AvlTree(updated))
+            Ok(Value::AvlTree(updated.into()))
         }
         // A tuple of other than two items is kept as the `Coll[Any]` it is.
-        Value::Tuple(items) => Ok(Value::AvlTreeAnyDigest(Box::new((
+        Value::Tuple(items) => Ok(Value::AvlTreeAnyDigest(std::rc::Rc::new((
             updated,
-            Value::CollGeneric(items.to_vec().into(), Box::new(SigmaType::SAny)),
+            Value::CollGeneric(CollItems::shared(items), SigmaType::SAny.into()),
         )))),
-        other => Ok(Value::AvlTreeAnyDigest(Box::new((updated, other)))),
+        other => Ok(Value::AvlTreeAnyDigest(std::rc::Rc::new((updated, other)))),
     }
 }
 
@@ -538,7 +543,7 @@ pub(super) fn update_operations(
         });
     }
     let (mut updated, any_digest) = match &obj_val {
-        Value::AvlTree(a) => (a.clone(), None),
+        Value::AvlTree(a) => ((**a).clone(), None),
         Value::AvlTreeAnyDigest(a) => (a.0.clone(), Some(a.1.clone())),
         other => {
             return Err(EvalError::TypeError {
@@ -561,8 +566,8 @@ pub(super) fn update_operations(
     updated.update_allowed = flags & 0x02 != 0;
     updated.remove_allowed = flags & 0x04 != 0;
     Ok(match any_digest {
-        Some(digest) => Value::AvlTreeAnyDigest(Box::new((updated, digest))),
-        None => Value::AvlTree(updated),
+        Some(digest) => Value::AvlTreeAnyDigest(std::rc::Rc::new((updated, digest))),
+        None => Value::AvlTree(updated.into()),
     })
 }
 
@@ -591,6 +596,21 @@ fn avl_coll_arg(v: Value, expected: &'static str) -> Result<Value, EvalError> {
             expected,
             got: format!("{v:?}"),
         })
+    }
+}
+
+/// `tree` for an operation that reads its digest as bytes: with bytes of its
+/// own in place of a `Coll[Byte]` that `updateDigest` stored.
+pub(in crate::evaluator) fn with_own_digest(tree: Value) -> Value {
+    match &tree {
+        Value::AvlTreeAnyDigest(held) => match &held.1 {
+            Value::CollBytes(digest) => Value::AvlTree(std::rc::Rc::new(AvlTreeData {
+                digest: digest.to_vec(),
+                ..held.0.clone()
+            })),
+            _ => tree,
+        },
+        _ => tree,
     }
 }
 
@@ -629,7 +649,7 @@ fn avl_entry(item: Value) -> Result<(Vec<u8>, Vec<u8>), EvalError> {
     match item {
         Value::Tuple(pair) if pair.len() == 2 => {
             let mut it = pair.into_iter();
-            let k = match it.next().unwrap() {
+            let k = match it.next().unwrap().clone() {
                 Value::CollBytes(k) => k,
                 other => {
                     return Err(EvalError::TypeError {
@@ -638,7 +658,7 @@ fn avl_entry(item: Value) -> Result<(Vec<u8>, Vec<u8>), EvalError> {
                     })
                 }
             };
-            let v = match it.next().unwrap() {
+            let v = match it.next().unwrap().clone() {
                 Value::CollBytes(v) => v,
                 other => {
                     return Err(EvalError::TypeError {
@@ -789,7 +809,9 @@ fn eval_avl_mutate(
             cx.cost.add(JitCost::from_jit(40))?; // updateDigest_Info (success only)
             let mut updated = avl.clone();
             updated.digest = d;
-            Ok(Value::Opt(Some(Box::new(Value::AvlTree(updated)))))
+            Ok(Value::Opt(Some(Boxed::from(Value::AvlTree(
+                updated.into(),
+            )))))
         }
         _ => Ok(Value::Opt(None)),
     }

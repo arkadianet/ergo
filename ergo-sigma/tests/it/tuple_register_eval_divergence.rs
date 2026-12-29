@@ -88,11 +88,11 @@ fn self_box_with_r4(entry: &[u8]) -> EvalBox {
     // Scala's `Tuple.value` (a `Coll`), a tuple `Constant` to a real tuple.
     assert_eq!(
         r4.tpe,
-        SigmaType::STuple(vec![SigmaType::SInt, SigmaType::SInt])
+        SigmaType::tuple(vec![SigmaType::SInt, SigmaType::SInt])
     );
     let items = vec![SigmaValue::Int(432358), SigmaValue::Int(42)];
     assert!(
-        r4.value == SigmaValue::Tuple(items.clone())
+        r4.value == SigmaValue::Tuple(items.clone().into())
             || r4.value == SigmaValue::Coll(CollValue::Values(items)),
         "unexpected R4 value shape: {:?}",
         r4.value
@@ -124,7 +124,7 @@ fn get_r4_triple() -> Expr {
         Payload::ExtractRegisterAs {
             input: Box::new(op(0xA7, Payload::Zero)), // Self
             reg_id: 4,
-            tpe: SigmaType::STuple(vec![SigmaType::SInt, SigmaType::SInt, SigmaType::SInt]),
+            tpe: SigmaType::tuple(vec![SigmaType::SInt, SigmaType::SInt, SigmaType::SInt]),
         },
     );
     op(0xE4, Payload::One(Box::new(extract)))
@@ -137,7 +137,7 @@ fn extract_r4_pair() -> Expr {
         Payload::ExtractRegisterAs {
             input: Box::new(op(0xA7, Payload::Zero)), // Self
             reg_id: 4,
-            tpe: SigmaType::STuple(vec![SigmaType::SInt, SigmaType::SInt]),
+            tpe: SigmaType::tuple(vec![SigmaType::SInt, SigmaType::SInt]),
         },
     )
 }
@@ -335,7 +335,7 @@ fn the_two_encodings_decode_to_distinct_but_equivalent_register_values() {
     assert_eq!(ra.tpe, rb.tpe, "same declared pair type");
     let items = vec![SigmaValue::Int(432358), SigmaValue::Int(42)];
     assert_eq!(ra.value, SigmaValue::Coll(CollValue::Values(items.clone())));
-    assert_eq!(rb.value, SigmaValue::Tuple(items));
+    assert_eq!(rb.value, SigmaValue::Tuple(items.into()));
 
     // ...and each re-serializes back into its own wire form, so a box carrying
     // either shape keeps the id the reference node computes for it.

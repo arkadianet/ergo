@@ -81,13 +81,31 @@ struct MinedSection {
 }
 
 impl MinedBlock {
-    /// Whether every section of the block is in `state`. When a resubmitted
+    /// Modifier id of the block's transactions section.
+    pub fn transactions_section_id(&self) -> [u8; 32] {
+        self.sections
+            .iter()
+            .find(|section| section.type_id == TYPE_BLOCK_TRANSACTIONS)
+            .map(|section| section.id)
+            .expect("every mined block has a transactions section")
+    }
+
+    /// Size of the block's AD proof section.
+    pub fn ad_proofs_section_len(&self) -> usize {
+        self.sections
+            .iter()
+            .find(|section| section.type_id == TYPE_AD_PROOFS)
+            .map_or(0, |section| section.bytes.len())
+    }
+
+    /// Whether the sections needed to apply the block are in `state`; the
+    /// store may leave its AD proof out. When a resubmitted
     /// solution's header is already stored, missing sections are what a
     /// failed [`store_mined_sections`] leaves, and the caller writes them.
     /// Reads without draining persistence results, so a pending persistence
     /// failure still reaches the apply that follows.
     pub fn sections_stored(&self, state: &StateStore) -> Result<bool, StateError> {
-        for section in &self.sections {
+        for section in self.sections.iter().filter(|s| s.type_id != TYPE_AD_PROOFS) {
             if state.read_section_for_serving(&section.id, 1)?.is_none() {
                 return Ok(false);
             }
@@ -148,20 +166,7 @@ pub fn prepare_mined_block(
     );
 
     // 4. Extension.
-    let mut ext_fields = Vec::with_capacity(block.extension_fields.len());
-    for (k, v) in block.extension_fields {
-        let key: [u8; 2] = k.as_slice().try_into().map_err(|_| {
-            MiningSubmitError::SerializeSection(format!(
-                "extension key must be 2 bytes, got {}",
-                k.len()
-            ))
-        })?;
-        ext_fields.push(ExtensionField { key, value: v });
-    }
-    let ext = Extension {
-        header_id,
-        fields: ext_fields,
-    };
+    let ext = extension_from_fields(header_id, block.extension_fields)?;
     let ext_bytes = serialize_extension(&ext)?;
     let ext_id = compute_section_id(
         TYPE_EXTENSION,
@@ -210,7 +215,8 @@ pub fn prepare_mined_block(
 /// Persist the three sections of a [`MinedBlock`] under their canonical
 /// modifier ids and type bytes (BlockTransactions, Extension, ADProofs) in
 /// one durable transaction: all three are on disk when this returns `Ok`,
-/// and none is written when it returns `Err`.
+/// and none is written when it returns `Err`. The store leaves out an AD proof
+/// it does not keep (`StateStore::keeps_ad_proofs`), as for any other block.
 ///
 /// Call only once the header pipeline has stored the block's header. The
 /// store's prune guard admits a section only when the header's
@@ -235,14 +241,34 @@ pub fn store_mined_sections(
         .map_err(MiningSubmitError::PersistSection)
 }
 
-fn serialize_bt(bt: &BlockTransactions, block_version: u8) -> Result<Vec<u8>, MiningSubmitError> {
+pub(crate) fn extension_from_fields(
+    header_id: ergo_primitives::digest::ModifierId,
+    fields: Vec<(Vec<u8>, Vec<u8>)>,
+) -> Result<Extension, MiningSubmitError> {
+    let fields = fields
+        .into_iter()
+        .map(|(key, value)| match <[u8; 2]>::try_from(key.as_slice()) {
+            Ok(key) => Ok(ExtensionField { key, value }),
+            Err(_) => Err(MiningSubmitError::SerializeSection(format!(
+                "extension key must be 2 bytes, got {}",
+                key.len()
+            ))),
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(Extension { header_id, fields })
+}
+
+pub(crate) fn serialize_bt(
+    bt: &BlockTransactions,
+    block_version: u8,
+) -> Result<Vec<u8>, MiningSubmitError> {
     let mut w = VlqWriter::new();
     write_block_transactions_with_version(&mut w, bt, block_version)
         .map_err(|e| MiningSubmitError::SerializeSection(format!("BT: {e:?}")))?;
     Ok(w.result())
 }
 
-fn serialize_extension(ext: &Extension) -> Result<Vec<u8>, MiningSubmitError> {
+pub(crate) fn serialize_extension(ext: &Extension) -> Result<Vec<u8>, MiningSubmitError> {
     let mut w = VlqWriter::new();
     write_extension(&mut w, ext)
         .map_err(|e| MiningSubmitError::SerializeSection(format!("Extension: {e:?}")))?;

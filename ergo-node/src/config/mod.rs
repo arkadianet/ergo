@@ -8,7 +8,6 @@
 //! data_dir = "./ergo-data"
 //!
 //! [node]
-//! agent_name = "ergo-rust"
 //! node_name = "my-node"
 //!
 //! [peers]
@@ -33,6 +32,21 @@ pub use resolved::{
 
 #[cfg(test)]
 mod tests;
+
+/// The agent name of a node whose operator chose none. The shipped config
+/// file sets this value too.
+const DEFAULT_AGENT_NAME: &str = "ergo-rust";
+
+/// The agent name to announce for the configured one. A name the operator chose
+/// stays as it is. The default gets the release of this binary, taken from the
+/// workspace version: `ergo-rust/0.18.0`. An empty name counts as not set,
+/// because every peer refuses a handshake that has one.
+fn announced_agent_name(configured: Option<String>) -> String {
+    match configured {
+        Some(name) if !name.is_empty() && name != DEFAULT_AGENT_NAME => name,
+        _ => format!("{DEFAULT_AGENT_NAME}/{}", env!("CARGO_PKG_VERSION")),
+    }
+}
 
 /// Upper bound on `download_window`: keeps the pending buffer and any
 /// height arithmetic bounded. Anything larger is a config error.

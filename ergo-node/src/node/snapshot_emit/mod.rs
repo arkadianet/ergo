@@ -22,6 +22,7 @@ use ergo_state::{ChainStateRead, HeaderSectionStore};
 use std::sync::Arc;
 use std::time::Instant;
 
+use super::state::PoolOverlays;
 use super::NodeState;
 use crate::snapshot::{unix_now_ms, SnapshotParts};
 
@@ -288,13 +289,27 @@ pub(super) fn publish_snapshot(state: &mut NodeState, now: Instant) {
         .map(|t| t.first_seen_unix_ms)
         .max()
         .unwrap_or(0);
-    // Snapshot the pool overlays once per tick. Bounded by
+    // Snapshot the pool overlays when the pool has changed. Bounded by
     // `MempoolConfig::max_pool_size`; entries with no materialized
     // output_boxes contribute nothing to `pool_outputs`.
     // `pool_inputs` is the `by_input` index — spent committed-box id
     // → pool tx — used by the extra-index mempool overlay.
-    let pool_outputs = Arc::new(state.mempool.pool_output_overlay());
-    let pool_inputs = Arc::new(state.mempool.pool_input_overlay());
+    let pool_revision = state.mempool.revision();
+    let overlays = match &state.pool_overlays {
+        Some((revision, overlays)) if *revision == pool_revision => overlays.clone(),
+        _ => {
+            let overlays = PoolOverlays {
+                outputs: Arc::new(state.mempool.pool_output_overlay()),
+                inputs: Arc::new(state.mempool.pool_input_overlay()),
+            };
+            state.pool_overlays = Some((pool_revision, overlays.clone()));
+            overlays
+        }
+    };
+    let PoolOverlays {
+        outputs: pool_outputs,
+        inputs: pool_inputs,
+    } = overlays;
 
     // Per-peer sync-info projection — Scala's
     // `syncTracker.fullInfo` analogue. Snapshotted from

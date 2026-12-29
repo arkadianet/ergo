@@ -565,18 +565,16 @@ fn aggregated_output(
     let owned_rules = ctx.chain.reemission_rules_owned();
     let rules = owned_rules.as_ref();
     let height = ctx.chain.tip_height().map_err(internal)?.saturating_add(1);
+    let box_tokens = boxes
+        .iter()
+        .map(|wallet_box| crate::box_selector::sum_token_entries(wallet_box.assets.iter().copied()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(tx_build::map_build_error)?;
     let obligation = rules.map(|rules| {
         ergo_validation::reemission_obligation_core(
-            boxes.iter().map(|wallet_box| {
-                (
-                    wallet_box.value,
-                    wallet_box
-                        .assets
-                        .iter()
-                        .find(|(key, _)| key == &rules.reemission_token_id)
-                        .map(|(_, amount)| *amount)
-                        .unwrap_or(0),
-                )
+            boxes.iter().zip(&box_tokens).map(|(wallet_box, tokens)| {
+                let token = tokens.get(&rules.reemission_token_id).copied();
+                (wallet_box.value, token.unwrap_or(0))
             }),
             height,
             rules.activation_height,
@@ -743,6 +741,7 @@ async fn dry_run(
                         },
                     )
                     .collect(),
+                registers: None,
             };
             tx_build::build_unsigned_tx(
                 &[request],

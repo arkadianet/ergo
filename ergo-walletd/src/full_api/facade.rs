@@ -1,6 +1,7 @@
 //! Typed transport facade over the daemon's serialized engine host.
 use super::native;
 use crate::host::WalletHost;
+use ergo_wallet_protocol::scala::query::TransactionFilter;
 use ergo_wallet_protocol::scala::{admin_advanced, multi_sig, scan, sending, types};
 use ergo_wallet_protocol::WalletAdminError;
 
@@ -98,9 +99,10 @@ impl WalletApi {
     pub async fn transactions(
         &self,
         page: types::Page,
+        filter: TransactionFilter,
     ) -> Result<types::WalletTransactionsPage, WalletAdminError> {
         self.host
-            .call(move |engine| engine.transactions(page))
+            .call(move |engine| engine.transactions(page, filter))
             .await
     }
     pub async fn transaction_by_id(
@@ -115,9 +117,10 @@ impl WalletApi {
         &self,
         scan_id: u32,
         page: types::Page,
+        filter: TransactionFilter,
     ) -> Result<types::WalletTransactionsPage, WalletAdminError> {
         self.host
-            .call(move |engine| engine.transactions_by_scan_id(scan_id, page))
+            .call(move |engine| engine.transactions_by_scan_id(scan_id, page, filter))
             .await
     }
     pub async fn payment_send(

@@ -102,6 +102,14 @@ pub enum ValidationErr {
     /// policy (see [`crate::validator::MEMPOOL_SCRIPT_POLICY`]). This is not a
     /// consensus-invalidity verdict.
     ScriptPolicy,
+    /// Relay policy: an output the node does not relay (see
+    /// [`ergo_validation::is_relayable_output`]).
+    /// This is not a consensus-invalidity verdict.
+    OutputPolicy,
+    /// Relay policy: the transaction has no form a block could carry (see
+    /// [`ergo_ser::block_transactions::block_form`]).
+    /// This is not a consensus-invalidity verdict.
+    SerializedForm,
     /// Anything else validator-defined. Carries a human string for
     /// logs only; admission does not branch on the payload.
     Other(String),
@@ -148,6 +156,35 @@ pub struct PeekedStructure {
 }
 
 pub trait Validator {
+    /// The bytes a block would carry for the received `tx_bytes`, which is
+    /// what admission works on from then on: peeks, validation, storage and
+    /// relay. Borrowed when they are the received bytes.
+    ///
+    /// Errors: `Deserialize` on malformed bytes, `SerializedForm` when there is
+    /// no such form. The default keeps the received bytes, for validators whose
+    /// bytes are opaque.
+    fn block_form<'a>(
+        &self,
+        tx_bytes: &'a [u8],
+        _tx_context: &TransactionContext,
+    ) -> Result<std::borrow::Cow<'a, [u8]>, ValidationErr> {
+        Ok(std::borrow::Cow::Borrowed(tx_bytes))
+    }
+
+    /// How the transaction fails as the peer sent it, or `None` when it is
+    /// valid in that form. Asked only when validation of the block form failed
+    /// and the received bytes differ from it. Validation cost goes to `cx`. The
+    /// default finds no failure, for validators whose bytes are opaque.
+    fn received_form_failure(
+        &self,
+        _received: &[u8],
+        _input_view: &dyn UtxoView,
+        _data_input_view: &dyn UtxoView,
+        _cx: &mut TxValidationCtx<'_>,
+    ) -> Option<ValidationErr> {
+        None
+    }
+
     /// Cheap pre-check: deserialize `tx_bytes` and extract
     /// identity, declared miner fee, and storage-rent claim shape without running scripts,
     /// resolving inputs, or touching a `CostAccumulator`. Identity and fee
@@ -163,7 +200,14 @@ pub trait Validator {
     /// large, pass the gate and let full validation reject via
     /// monetary/structural rules" — cheap gate should never be the
     /// place a malicious tx terminates.
-    fn peek_fee(&self, tx_bytes: &[u8]) -> Result<PeekedTx, ValidationErr>;
+    ///
+    /// `activated_script_version` is the one `validate(..)` parses under (the
+    /// context's).
+    fn peek_fee(
+        &self,
+        tx_bytes: &[u8],
+        activated_script_version: u8,
+    ) -> Result<PeekedTx, ValidationErr>;
 
     /// Cheap structural projection: deserialize `tx_bytes` and derive
     /// `(tx_id, fee, input_box_ids, output_box_ids)` WITHOUT resolving
@@ -178,13 +222,18 @@ pub trait Validator {
     ///
     /// The returned fields must agree with `validate(..)`'s `Validated`
     /// for the same bytes.
-    fn peek_structure(&self, tx_bytes: &[u8]) -> Result<PeekedStructure, ValidationErr>;
+    fn peek_structure(
+        &self,
+        tx_bytes: &[u8],
+        activated_script_version: u8,
+    ) -> Result<PeekedStructure, ValidationErr>;
 
     /// Validate `tx_bytes` against the supplied UTXO views. The
     /// `input_view` and the `data_input_view` are both the
     /// `PoolUtxoOverlay` (committed + pool-created). Charge consumed cost
     /// to `cx.cost` so the caller can read `cx.cost.consumed()`
-    /// afterwards.
+    /// afterwards. `tx_bytes` are in block form (see [`Self::block_form`]);
+    /// other bytes fail with `SerializedForm`.
     fn validate(
         &self,
         tx_bytes: &[u8],

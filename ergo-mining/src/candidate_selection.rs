@@ -22,6 +22,9 @@
 //!   This deliberately differs from Scala's `CandidateGenerator.collectTxs`,
 //!   which stops at the first limit overflow; filling later entries is mining
 //!   policy and does not change consensus validation.
+//! - A transaction that uses an output of the candidate which
+//!   [`box_bytes_depend_on_reader`] names waits for a later block
+//!   (`parent_unconfirmed`).
 //! - Block cost is summed exactly as the validator does: each tx is
 //!   validated with its OWN fresh `CostAccumulator` (because `add` commits
 //!   before checking the limit, a shared accumulator would be polluted by
@@ -71,17 +74,20 @@
 
 use std::collections::{HashMap, HashSet};
 
+use ergo_mempool::validator::spends_unknown_script_version;
 use ergo_mempool::{pool::Entry, MempoolReadSnapshot};
 use ergo_primitives::digest::{Digest32, ModifierId};
 use ergo_primitives::reader::VlqReader;
-use ergo_primitives::writer::VlqWriter;
-use ergo_ser::ergo_box::ErgoBox;
+use ergo_ser::block_transactions::{block_form, block_form_of_received, BlockFormError};
+use ergo_ser::ergo_box::{ErgoBox, MAX_RELAY_DATALESS_ITEMS};
 use ergo_ser::header::Header;
-use ergo_ser::transaction::{read_transaction, transaction_id, write_transaction, Transaction};
+use ergo_ser::transaction::{read_transaction, transaction_id, Transaction};
+use ergo_validation::block::box_bytes_depend_on_reader;
 use ergo_validation::{
-    validate_transaction_parsed, CheckedTransaction, CostAccumulator, JitCost, LocalScriptPolicy,
-    ProtocolParams, ReemissionRuleInputs, ScriptPolicyScope, TransactionContext, TxValidationCtx,
-    TxValidationRules, UtxoView, ValidationError, INTERPRETER_INIT_COST,
+    is_relayable_output, validate_transaction_parsed_with_group_elements, CheckedTransaction,
+    CostAccumulator, JitCost, LocalScriptPolicy, ProtocolParams, ReemissionRuleInputs,
+    ScriptPolicyScope, TransactionContext, TxValidationCtx, TxValidationRules, UtxoView,
+    ValidationError, INTERPRETER_INIT_COST,
 };
 
 use crate::candidate_failures::{CandidateFailures, CostStop, Remembered};
@@ -97,6 +103,8 @@ pub struct CandidateOverlay<'a> {
     base: &'a dyn UtxoView,
     in_block_outputs: HashMap<Digest32, ErgoBox>,
     spent_in_block: HashSet<Digest32>,
+    /// Outputs [`box_bytes_depend_on_reader`] names.
+    reader_dependent_outputs: HashSet<Digest32>,
 }
 
 impl<'a> CandidateOverlay<'a> {
@@ -105,6 +113,7 @@ impl<'a> CandidateOverlay<'a> {
             base,
             in_block_outputs: HashMap::new(),
             spent_in_block: HashSet::new(),
+            reader_dependent_outputs: HashSet::new(),
         }
     }
 
@@ -142,6 +151,9 @@ impl<'a> CandidateOverlay<'a> {
                 index: idx as u16,
             };
             if let Ok(box_id) = ergo_box.box_id() {
+                if box_bytes_depend_on_reader(&ergo_box.candidate) {
+                    self.reader_dependent_outputs.insert(box_id);
+                }
                 self.in_block_outputs.insert(box_id, ergo_box);
             }
         }
@@ -178,6 +190,15 @@ impl<'a> CandidateOverlay<'a> {
             .get(box_id)
             .cloned()
             .or_else(|| self.base.get_box(box_id))
+    }
+
+    /// True if `tx` spends or data-reads one of [`Self::reader_dependent_outputs`].
+    fn uses_reader_dependent_output(&self, tx: &Transaction) -> bool {
+        let spent = tx.inputs.iter().map(|input| &input.box_id);
+        let read = tx.data_inputs.iter().map(|data| &data.box_id);
+        spent
+            .chain(read)
+            .any(|id| self.reader_dependent_outputs.contains(id))
     }
 
     fn resolve_inputs(&self, tx: &Transaction) -> Option<Vec<ErgoBox>> {
@@ -349,19 +370,16 @@ pub(crate) fn select_requested_txs_recording_passes(
     let mut entries = Vec::with_capacity(transactions.len());
     for tx in transactions {
         check_build_cancelled(should_cancel)?;
-        let id = transaction_id(tx)
-            .map_err(|e| MiningError::InvalidRequest(format!("transaction id: {e:?}")))?;
-        let id = Digest32::from_bytes(*id.as_bytes());
+        let form = block_form(tx, ctx.pre_header_version)
+            .map_err(|e| MiningError::InvalidRequest(format!("transaction: {e}")))?;
+        let id = Digest32::from_bytes(*form.id.as_bytes());
         if excluded.contains(&id) {
             return Err(MiningError::InvalidRequest(format!(
                 "requested transaction {} excluded by operator policy",
                 hex::encode(id.as_bytes())
             )));
         }
-        let mut writer = VlqWriter::new();
-        write_transaction(&mut writer, tx)
-            .map_err(|e| MiningError::InvalidRequest(format!("transaction: {e:?}")))?;
-        let bytes = writer.result();
+        let bytes = form.bytes;
         let size = bytes.len() as u32;
         entries.push(Entry::new(
             id,
@@ -668,20 +686,33 @@ fn select_ordered_entries_cancellable(
             continue;
         }
 
-        let tx = match parse_tx(&entry.bytes, ctx.activated_script_version) {
-            Ok(t) => t,
-            Err(_) => {
+        // Work on what the block will carry: pooled bytes already are in that
+        // form for the pool's block version, other bytes are rewritten.
+        let form = match block_form_of_received(
+            &entry.bytes,
+            ctx.activated_script_version,
+            ctx.pre_header_version,
+        ) {
+            Ok(form) => form,
+            Err(BlockFormError::Received(_) | BlockFormError::Write(_)) => {
                 sel.exclude(entry.tx_id, "malformed_transaction");
                 continue;
             }
+            Err(BlockFormError::ReadBack(_) | BlockFormError::Changed(_)) => {
+                sel.exclude(entry.tx_id, "serialized_form");
+                continue;
+            }
         };
-        if crate::candidate::validate_block_transactions_roundtrip(
-            std::slice::from_ref(&tx),
-            ctx.pre_header_version,
-        )
-        .is_err()
-        {
-            sel.exclude(entry.tx_id, "assembled_transaction_parse");
+        let tx = form.transaction;
+        let size = u64::from(entry.size_bytes).max(form.bytes.len() as u64);
+        if sel.total_size.saturating_add(size) > size_budget {
+            sel.exclude(entry.tx_id, "size_budget");
+            continue;
+        }
+        // Leave the transaction for a block after the one that creates the
+        // box. Local policy, not a consensus rule.
+        if overlay.uses_reader_dependent_output(&tx) {
+            sel.exclude(entry.tx_id, "parent_unconfirmed");
             continue;
         }
         check_build_cancelled(should_cancel)?;
@@ -695,6 +726,13 @@ fn select_ordered_entries_cancellable(
             .saturating_add((tx.output_candidates.len() as u64).saturating_mul(params.output_cost));
         if structural_cost > remaining_cost {
             sel.exclude(entry.tx_id, "cost_budget");
+            continue;
+        }
+
+        // The mempool's output policy, for transactions that did not come
+        // through it. A policy decline is not a suspect.
+        if has_unrelayable_output(&tx, &entry.tx_id) {
+            sel.exclude(entry.tx_id, "output_policy");
             continue;
         }
 
@@ -731,6 +769,20 @@ fn select_ordered_entries_cancellable(
             continue;
         };
         check_build_cancelled(should_cancel)?;
+
+        // The mempool's limits, over the transaction and every box it reads.
+        let dataless = resolved_inputs
+            .iter()
+            .chain(&resolved_data_inputs)
+            .map(|held| held.candidate.dataless_items())
+            .fold(tx.dataless_items(), u64::saturating_add);
+        // And its rule for scripts this node cannot check.
+        if dataless > MAX_RELAY_DATALESS_ITEMS
+            || spends_unknown_script_version(&resolved_inputs, ctx.activated_script_version)
+        {
+            sel.exclude(entry.tx_id, "script_policy");
+            continue;
+        }
 
         // The admission cost exceeds what remains, so a stop is predicted.
         // Once the budget for such stops is spent, leave the transaction out
@@ -787,9 +839,10 @@ fn select_ordered_entries_cancellable(
             // Blocks this node assembles follow the same local script policy
             // as its mempool.
             let _policy = ScriptPolicyScope::local(LocalScriptPolicy::STANDARD);
-            validate_transaction_parsed(
+            validate_transaction_parsed_with_group_elements(
                 tx,
-                &entry.bytes,
+                &form.bytes,
+                &form.group_elements,
                 resolved_inputs,
                 resolved_data_inputs,
                 false,
@@ -868,12 +921,18 @@ fn select_ordered_entries_cancellable(
 
         overlay.apply_checked(&checked);
         sel.total_cost = sel.total_cost.saturating_add(tx_cost);
-        sel.total_size = sel.total_size.saturating_add(u64::from(entry.size_bytes));
+        sel.total_size = sel.total_size.saturating_add(size);
         sel.total_fee = sel.total_fee.saturating_add(entry.fee);
         sel.checked.push((checked, tx_cost));
     }
 
     Ok(sel)
+}
+
+fn has_unrelayable_output(tx: &Transaction, tx_id: &Digest32) -> bool {
+    tx.output_candidates.iter().enumerate().any(|(index, out)| {
+        !is_relayable_output(&ErgoBox::new(out.clone(), (*tx_id).into(), index as u16))
+    })
 }
 
 struct SelectionPlan<'a> {
@@ -1254,7 +1313,9 @@ mod tests {
             constants: vec![],
             body: Expr::Const {
                 tpe: SigmaType::SSigmaProp,
-                val: SigmaValue::SigmaProp(ergo_ser::sigma_value::SigmaBoolean::TrivialProp(true)),
+                val: SigmaValue::SigmaProp(
+                    ergo_ser::sigma_value::SigmaBoolean::TrivialProp(true).into(),
+                ),
             },
         }
     }
@@ -1434,7 +1495,7 @@ mod tests {
         assert_eq!(selected.checked.len(), 1);
         assert_eq!(selected.checked[0].0.transaction(), &good);
         assert!(!overlay.is_spent(&first.box_id().unwrap()));
-        assert_eq!(selected.excluded[0].reason, "assembled_transaction_parse");
+        assert_eq!(selected.excluded[0].reason, "serialized_form");
     }
 
     // ----- happy path -----
@@ -1657,6 +1718,45 @@ mod tests {
                     .collect::<Vec<_>>(),
                 vec![(Digest32::from_bytes([0xA1; 32]), "script_policy")],
             );
+        }
+    }
+
+    /// A spend of a script whose version the network uses and this node does not
+    /// know is left out of its blocks. The same script under version 0 is taken.
+    #[test]
+    fn a_spend_of_an_unknown_script_version_is_left_out() {
+        for (script, taken) in [("0008d3", true), ("0c0208d3", false)] {
+            let mut stored = hex::decode(format!("8094ebdc03{script}000000")).unwrap();
+            stored.extend([9u8; 32]);
+            stored.push(0);
+            let in_box = ergo_ser::ergo_box::read_stored_ergo_box(&stored).unwrap();
+            let mut bytes = vec![1];
+            bytes.extend(in_box.box_id().unwrap().as_bytes());
+            bytes.extend(hex::decode("00000000018094ebdc0300d191a30402000000").unwrap());
+            let tx = read_transaction(&mut VlqReader::new(&bytes)).unwrap();
+            let (_, _, mut ctx, mut params) = script_policy_fixture();
+            ctx.activated_script_version = 4;
+            ctx.pre_header_version = 5;
+            params.block_version = 5;
+            let utxo = MapUtxo::new(std::slice::from_ref(&in_box));
+            let snap =
+                MempoolReadSnapshot::from_entries(vec![entry(&tx, 0, bytes.len() as u32, 0xA1)]);
+            let mut overlay = CandidateOverlay::new(&utxo);
+            let sel = select_user_txs(
+                &mut overlay,
+                &snap,
+                &ctx,
+                &params,
+                &[],
+                u64::MAX,
+                u64::MAX,
+                None,
+            )
+            .unwrap();
+            assert_eq!(sel.checked.len(), usize::from(taken), "{script}");
+            assert!(sel.suspects.is_empty());
+            let reasons: Vec<_> = sel.excluded.iter().map(|e| e.reason.as_str()).collect();
+            assert_eq!(reasons, ["script_policy"][usize::from(taken)..], "{script}");
         }
     }
 
@@ -2829,7 +2929,7 @@ mod tests {
                     payload: Payload::Zero,
                 })),
                 Box::new(Expr::Const {
-                    tpe: SigmaType::SColl(Box::new(SigmaType::SByte)),
+                    tpe: SigmaType::coll(SigmaType::SByte),
                     val: SigmaValue::Coll(ergo_ser::sigma_value::CollValue::Bytes(
                         ergo_ser::sigma_value::SECP256K1_GENERATOR.to_vec(),
                     )),
@@ -3305,7 +3405,7 @@ mod tests {
                 payload: Payload::Zero,
             }),
             Expr::Const {
-                tpe: SigmaType::SColl(Box::new(SigmaType::SByte)),
+                tpe: SigmaType::coll(SigmaType::SByte),
                 val: SigmaValue::Coll(ergo_ser::sigma_value::CollValue::Bytes(
                     ergo_ser::sigma_value::SECP256K1_GENERATOR.to_vec(),
                 )),

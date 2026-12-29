@@ -47,6 +47,7 @@ use ergo_ser::transaction::Transaction;
 use ergo_sigma::evaluator::{EvalBox, EvalError, EvalHeader, ReductionContext};
 use ergo_sigma::reduce::{verify_spending_proof_with_context_and_cost, VerifySpendingError};
 
+use crate::block::SharedBoxValues;
 use crate::error::ValidationError;
 use crate::tx::TxValidationCtx;
 pub use storage_rent_check::STORAGE_CONTRACT_COST;
@@ -67,7 +68,9 @@ use storage_rent_check::{
 /// argument from honest mainnet input.
 ///
 /// A local script policy limit (`EvalError::SigmaTreeDepthPolicy`,
-/// `EvalError::AvlProofHeightPolicy`) maps to
+/// `EvalError::EvalDepthPolicy`, `EvalError::AvlProofHeightPolicy`,
+/// `EvalError::TypeSizePolicy`, `EvalError::WorkPolicy`,
+/// `EvalError::MemoryPolicy`) maps to
 /// `ValidationError::ScriptPolicy`, so callers can tell a policy decline from
 /// an invalid script.
 pub(crate) fn classify_verify_error(
@@ -80,7 +83,11 @@ pub(crate) fn classify_verify_error(
         }
         VerifySpendingError::Eval(
             policy @ (EvalError::SigmaTreeDepthPolicy { .. }
-            | EvalError::AvlProofHeightPolicy { .. }),
+            | EvalError::EvalDepthPolicy { .. }
+            | EvalError::AvlProofHeightPolicy { .. }
+            | EvalError::TypeSizePolicy { .. }
+            | EvalError::WorkPolicy { .. }
+            | EvalError::MemoryPolicy { .. }),
         ) => ValidationError::ScriptPolicy {
             index: input_index,
             reason: policy.to_string(),
@@ -97,16 +104,25 @@ pub(crate) fn classify_verify_error(
 /// context, last headers, and resolved boxes), then the per-input
 /// spending proof is verified against `message` (= `bytes_to_sign(tx)`).
 /// Per-opcode and crypto verification costs accumulate into `cost`;
-/// the caller is responsible for the transaction-init cost.
-///
-pub fn validate_scripts(
+/// the caller is responsible for the transaction-init cost. `shared` holds the
+/// box values this transaction shares with others of its block.
+pub(crate) fn validate_scripts(
     tx: &Transaction,
     resolved_inputs: &[ErgoBox],
     resolved_data_inputs: &[ErgoBox],
     message: &[u8],
+    shared: &SharedBoxValues,
     cx: &mut TxValidationCtx<'_>,
 ) -> Result<(), ValidationError> {
-    validate_scripts_at_index(tx, resolved_inputs, resolved_data_inputs, message, cx, None)
+    validate_scripts_at_index(
+        tx,
+        resolved_inputs,
+        resolved_data_inputs,
+        message,
+        shared,
+        cx,
+        None,
+    )
 }
 
 /// Run the production script path for all inputs or one oracle-selected input.
@@ -115,6 +131,7 @@ pub(crate) fn validate_scripts_at_index(
     resolved_inputs: &[ErgoBox],
     resolved_data_inputs: &[ErgoBox],
     message: &[u8],
+    shared: &SharedBoxValues,
     cx: &mut TxValidationCtx<'_>,
     only: Option<(usize, &ergo_ser::ergo_tree::ErgoTree)>,
 ) -> Result<(), ValidationError> {
@@ -138,24 +155,28 @@ pub(crate) fn validate_scripts_at_index(
 
     let tx_id = ModifierId::from_bytes(*blake2b256(message).as_bytes());
 
-    let eval_inputs: Vec<EvalBox> = resolved_inputs
+    let mut eval_inputs: Vec<EvalBox> = resolved_inputs
         .iter()
         .enumerate()
         .map(|(i, b)| ergo_box_to_eval_box(b, i))
         .collect::<Result<_, _>>()?;
 
-    let eval_outputs: Vec<EvalBox> = tx
+    let mut eval_outputs: Vec<EvalBox> = tx
         .output_candidates
         .iter()
         .enumerate()
         .map(|(i, c)| candidate_to_eval_box(c, &tx_id, i as u16))
         .collect::<Result<_, _>>()?;
 
-    let eval_data_inputs: Vec<EvalBox> = resolved_data_inputs
+    let mut eval_data_inputs: Vec<EvalBox> = resolved_data_inputs
         .iter()
         .enumerate()
         .map(|(i, b)| ergo_box_to_eval_box(b, i))
         .collect::<Result<_, _>>()?;
+
+    for boxes in [&mut eval_inputs, &mut eval_outputs, &mut eval_data_inputs] {
+        shared.install(boxes);
+    }
 
     // Per-input extensions, indexed by input position. Built once
     // before the per-input loop so each input's eval can resolve
@@ -376,6 +397,18 @@ mod tests {
             }
             other => panic!("ordinary CostExceeded must stay ScriptError, got {other:?}"),
         }
+        // The limit check of the evaluator, from its own error to the verdict.
+        let limit = ergo_primitives::cost::CostError::LimitExceeded {
+            current: 100,
+            limit: 10,
+        };
+        let error = classify_verify_error(VerifySpendingError::Eval(EvalError::from(limit)), 3);
+        assert!(error.is_cost_limit(), "{error}");
+        let error = classify_verify_error(
+            VerifySpendingError::Eval(EvalError::DepthLimitExceeded(99)),
+            3,
+        );
+        assert!(!error.is_cost_limit(), "{error}");
     }
 
     #[test]
@@ -388,6 +421,26 @@ mod tests {
             classify_verify_error(envelope, 0),
             ValidationError::ScriptError { .. }
         ));
+    }
+
+    #[test]
+    fn eval_depth_policy_routes_to_script_policy() {
+        let envelope = VerifySpendingError::Eval(EvalError::EvalDepthPolicy {
+            depth: 111,
+            max: 110,
+        });
+        match classify_verify_error(envelope, 2) {
+            ValidationError::ScriptPolicy { index, reason } => {
+                assert_eq!(index, 2);
+                assert!(
+                    reason.contains(
+                        "script evaluation depth 111 exceeds the local policy maximum 110"
+                    ),
+                    "reason was {reason}"
+                );
+            }
+            other => panic!("EvalDepthPolicy must map to ScriptPolicy, got {other:?}"),
+        }
     }
 
     #[test]
@@ -409,6 +462,20 @@ mod tests {
                 );
             }
             other => panic!("SigmaTreeDepthPolicy must map to ScriptPolicy, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn work_and_memory_policy_map_to_script_policy() {
+        for error in [
+            EvalError::WorkPolicy { max: 1 },
+            EvalError::MemoryPolicy { max: 1 },
+        ] {
+            let mapped = classify_verify_error(VerifySpendingError::Eval(error), 3);
+            assert!(
+                matches!(mapped, ValidationError::ScriptPolicy { index: 3, .. }),
+                "{mapped:?}"
+            );
         }
     }
 }

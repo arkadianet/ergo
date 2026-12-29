@@ -482,14 +482,12 @@ fn box_dto(
     } else {
         read.box_bytes(&value.box_id)?
             .map(|bytes| {
-                let mut reader = ergo_primitives::reader::VlqReader::new(&bytes).trusted();
-                let ergo_box = ergo_ser::ergo_box::read_ergo_box(&mut reader).map_err(|error| {
-                    ApiError::internal(format!("stored wallet box decode: {error}"))
-                })?;
-                if !reader.is_empty() {
-                    return Err(ApiError::internal("stored wallet box has trailing bytes"));
-                }
-                Ok(ergo_box.candidate.creation_height)
+                let ergo_box =
+                    ergo_ser::ergo_box::read_box_of_accepted_transaction(&bytes, &|_| false)
+                        .map_err(|error| {
+                            ApiError::internal(format!("stored wallet box decode: {error}"))
+                        })?;
+                Ok::<_, ApiError>(ergo_box.candidate.creation_height)
             })
             .transpose()?
     };

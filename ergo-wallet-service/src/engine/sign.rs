@@ -5,9 +5,7 @@ use parking_lot::RwLock;
 
 use super::build::build_transaction_impl_with_snapshot;
 use super::send::transaction_sign_impl_with_snapshot;
-use crate::engine::{
-    map_chain_error, map_submit_error, SigningView, TxSubmitter, WalletChainAccess,
-};
+use crate::engine::{map_chain_error, map_send_error, SigningView, TxSubmitter, WalletChainAccess};
 use ergo_wallet_protocol::WalletAdminError;
 
 /// Convert a native [`ExternalSecret`](ergo_wallet_protocol::native::dto::ExternalSecret)
@@ -32,10 +30,10 @@ pub(crate) fn native_external_to_compat(
     }
 }
 
-/// `(transaction, tx_id_hex)` from serialized signed-tx bytes.
+/// The transaction id of serialized signed-tx bytes, read as the node reads
+/// them, under the newest script version.
 pub(crate) fn signed_tx_id_hex(signed_bytes: &[u8]) -> Result<String, WalletAdminError> {
-    let mut r = ergo_primitives::reader::VlqReader::new(signed_bytes);
-    let tx = ergo_ser::transaction::read_transaction(&mut r)
+    let (tx, _) = ergo_ser::transaction::read_transaction_of_any_version(signed_bytes)
         .map_err(|e| WalletAdminError::Internal(format!("signed tx decode: {e:?}")))?;
     let id = ergo_ser::transaction::transaction_id(&tx)
         .map_err(|e| WalletAdminError::Internal(format!("transaction_id: {e:?}")))?;
@@ -145,8 +143,7 @@ pub(crate) async fn send_transaction_native_impl(
         } => {
             let bytes = hex::decode(signed_transaction.bytes_hex())
                 .map_err(|_| WalletAdminError::BadRequest("signedTransaction: bad hex".into()))?;
-            let mut r = ergo_primitives::reader::VlqReader::new(&bytes);
-            ergo_ser::transaction::read_transaction(&mut r).map_err(|e| {
+            ergo_ser::transaction::read_transaction_of_any_version(&bytes).map_err(|e| {
                 WalletAdminError::BadRequest(format!(
                     "signedTransaction: not a valid transaction: {e:?}"
                 ))
@@ -229,7 +226,7 @@ pub(crate) async fn send_transaction_native_impl(
             e.detail
                 .unwrap_or_else(|| "private mining queue error".into()),
         )),
-        Err(e) => Err(map_submit_error(e)),
+        Err(e) => Err(map_send_error(e, &tx_id_hex)),
     }
 }
 

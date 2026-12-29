@@ -3,7 +3,9 @@ use std::sync::Arc;
 use super::super::native::StrictJson;
 use axum::extract::State;
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::Json;
+use ergo_wallet_protocol::password::weak_password_warning;
 
 pub(crate) use ergo_wallet_protocol::scala::lifecycle::{
     CheckBody, CheckResponse, InitBody, InitResponse, RestoreBody, UnlockBody,
@@ -18,7 +20,7 @@ pub(crate) fn map_err(
     let mapped = ergo_wallet_protocol::WalletErrorSurface::Scala.map(&e);
     let status = StatusCode::from_u16(mapped.status).expect("protocol wallet status is valid");
     super::super::native::error::log_server_error(status, mapped.reason, &e);
-    let detail = if status.is_server_error() {
+    let detail = if status.is_server_error() && !e.detail_is_public() {
         None
     } else {
         Some(e.to_string())
@@ -38,17 +40,19 @@ pub(crate) async fn init(
     State(admin): State<Arc<WalletApi>>,
     StrictJson(body): StrictJson<InitBody>,
 ) -> Result<Json<InitResponse>, (StatusCode, Json<serde_json::Value>)> {
+    let warning = weak_password_warning(&body.pass);
     let mnemonic = admin
         .init(body.pass, body.mnemonic_pass, body.strength)
         .await
         .map_err(map_err)?;
-    Ok(Json(InitResponse { mnemonic }))
+    Ok(Json(InitResponse { mnemonic, warning }))
 }
 
 pub(crate) async fn restore(
     State(admin): State<Arc<WalletApi>>,
     StrictJson(body): StrictJson<RestoreBody>,
-) -> Result<StatusCode, (StatusCode, Json<serde_json::Value>)> {
+) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
+    let warning = weak_password_warning(&body.pass);
     admin
         .restore(
             body.mnemonic,
@@ -58,7 +62,16 @@ pub(crate) async fn restore(
         )
         .await
         .map_err(map_err)?;
-    Ok(StatusCode::OK)
+    Ok(restored(warning))
+}
+
+/// `200` for a restored wallet: without a body, or with the advice about a
+/// weak password.
+pub(crate) fn restored(warning: Option<String>) -> Response {
+    match warning {
+        Some(warning) => Json(serde_json::json!({ "warning": warning })).into_response(),
+        None => StatusCode::OK.into_response(),
+    }
 }
 
 pub(crate) async fn unlock(

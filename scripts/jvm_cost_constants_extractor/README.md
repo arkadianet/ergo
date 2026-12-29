@@ -1,4 +1,4 @@
-# JVM cost constants (sigmastate 6.0.2)
+# JVM cost constants (sigmastate 6.0.10)
 
 `CostConstants.scala` captures the declarations used by the L1 Rust pin consumer.
 It does not close ledger rows or read Rust cost implementations.
@@ -22,6 +22,12 @@ when capturing a change before its gated commit. The verifier always checks the
 source hash and additionally checks the revision contents for committed captures. No node or blockchain context is
 used. Null context fields mean not applicable, and no Rust features are run.
 
+Until ergo-core and ergo-wallet 6.0.9 are published locally, the same classes can
+come from an assembled node jar of the commits in the manifest: run a copy of the
+script without its `dep` and `repository` directives from the repository root,
+with `--jar <node jar>` and `ERGO_609_JAR=<node jar>` set. The manifest's command
+line then says so.
+
 In a worktree with a strict write boundary, set `COURSIER_CACHE` and
 `SCALA_CLI_CONFIG` to paths inside the worktree. `--server=false --jvm system`
 uses the installed JDK and writes compiler output beside the script.
@@ -39,8 +45,9 @@ uses the installed JDK and writes compiler output beside the script.
   `minVersion` is the earliest **ErgoTree registry version** for that descriptor,
   not a block version or a claim of wire reachability. Sigmastate 6.0.2 has no
   `SMethod.minVersion` member. The complete `versions` array is retained.
-- `tupleMethods`: all inherited `size`/`apply` and generated `_1` through `_255`
-  declarations, obtained from `STupleMethods.getTupleMethod` for every arity 2–255
+- `tupleMethods`: all inherited `size`/`apply` and generated `_1` through `_125`
+  declarations, obtained from `STupleMethods.getTupleMethod` for every arity whose
+  types have at most 128 parts: 2–127, and 2–125 for an accessor's function type
   and version 0–3. Identical declarations are grouped into inclusive `minArity` /
   `maxArity` intervals after asserting the enumerated arities are contiguous.
   Names distinguish accessors from inherited collection methods with colliding IDs.
@@ -57,7 +64,7 @@ uses the installed JDK and writes compiler output beside the script.
   The latter two objects own the parsing and serialization crypto costs imported
   by `Interpreter`. Additional scalar JVM values include interpreter costs,
   storage cost, evaluator block size, JitCost representation bounds/scale, and
-  the five cost-bearing `Parameters` defaults from pinned ergo-core 6.0.2.
+  the five cost-bearing `Parameters` defaults from ergo-core 6.0.9.
   JitCost has no named bound constants: its bounds are JVM Int bounds, marked
   `jvm-derived` with the Int-backed value-class source citation. Both wallet
   constants are read from the pinned artifact; no manual fallback is used.

@@ -126,6 +126,8 @@ fn signing_request_debug_redacts_secrets_without_changing_transport() {
         hints: Some(bag),
         inputs: None,
         data_inputs: None,
+        inputs_raw: None,
+        data_inputs_raw: None,
     };
     let debug = format!("{request:?}");
     assert!(debug.contains("[REDACTED]"));

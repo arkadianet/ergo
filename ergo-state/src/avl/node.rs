@@ -3,10 +3,40 @@
 //! Nodes are identified by u64 IDs and stored in an arena (HashMap now, redb
 //! table later). This avoids `Rc<RefCell>` and maps cleanly to persistent storage.
 
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
+
 use ergo_primitives::digest::Digest32;
 
 /// Node identifier — indexes into the arena.
 pub type NodeId = u64;
+
+/// Hasher for maps keyed by [`NodeId`]. The tree hands ids out in order, so
+/// nobody can choose ones that collide, and spreading the bits is enough.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NodeIdHasher(u64);
+
+impl Hasher for NodeIdHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.write_u64(u64::from(*byte));
+        }
+    }
+
+    fn write_u64(&mut self, id: u64) {
+        let spread = (self.0 ^ id).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = spread ^ (spread >> 32);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+/// Map keyed by node id.
+pub type NodeMap<V> = HashMap<NodeId, V, BuildHasherDefault<NodeIdHasher>>;
+/// Set of node ids.
+pub type NodeSet = HashSet<NodeId, BuildHasherDefault<NodeIdHasher>>;
 
 /// A sentinel value meaning "no node".
 pub const NULL_NODE: NodeId = 0;

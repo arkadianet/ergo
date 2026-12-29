@@ -5,7 +5,7 @@
 //! modified nodes are restored to their before-images and created nodes are
 //! deleted. This provides exact structural undo with bounded storage.
 
-use super::node::{AvlNode, NodeId};
+use super::node::{AvlNode, NodeId, NodeSet};
 
 /// A recorded change to a single node.
 #[derive(Debug, Clone)]
@@ -28,7 +28,7 @@ pub struct ChangeLog {
     changes: Vec<NodeChange>,
     /// Track which node IDs have already been recorded as Modified in this
     /// block. Ensures we capture the original pre-image, not an intermediate.
-    modified_ids: std::collections::HashSet<NodeId>,
+    modified_ids: NodeSet,
 }
 
 impl ChangeLog {
@@ -44,6 +44,12 @@ impl ChangeLog {
         if self.modified_ids.insert(id) {
             self.changes.push(NodeChange::Modified(id, old_value));
         }
+    }
+
+    /// Whether the node's before-image is already recorded, so that
+    /// [`Self::record_modify`] would ignore another one.
+    pub fn has_before_image(&self, id: NodeId) -> bool {
+        self.modified_ids.contains(&id)
     }
 
     /// Record that a new node was allocated.

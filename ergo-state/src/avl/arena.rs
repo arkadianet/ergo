@@ -7,15 +7,18 @@
 
 use redb::ReadableDatabase;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
+use std::hash::BuildHasherDefault;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::time::Instant;
 
+use crossbeam_channel::Sender;
 use ergo_primitives::digest::Digest32;
 use lru::LruCache;
 use redb::{Database, ReadOnlyTable, ReadableTable};
 
-use super::node::{AvlNode, NodeId};
+use super::node::{AvlNode, NodeId, NodeIdHasher, NodeMap, NodeSet};
 use crate::store::AVL_NODES;
 
 /// Minimal crate-private abstraction over node storage.
@@ -71,7 +74,7 @@ pub trait NodeArena {
     /// Labels are derived cache data — they are written to redb in the same
     /// transaction as the block commit but are NOT part of the undo log.
     /// Safe to lose on abort (deterministically recomputable).
-    fn take_label_dirty(&mut self) -> HashSet<NodeId>;
+    fn take_label_dirty(&mut self) -> NodeSet;
 
     /// Total arena reads since last reset. Used by the K v2 read-count
     /// regression tests to prove `root_digest()` is O(1) and mutations read
@@ -129,6 +132,61 @@ pub trait NodeArena {
     fn begin_read_session(&self) -> ReadSession {
         ReadSession::inert()
     }
+
+    /// Whether reading a node that is not cached waits for the disk, judged by
+    /// the last such reads. Always false without a disk tier.
+    fn reads_are_slow(&self) -> bool {
+        false
+    }
+
+    /// The node, unless reading it would leave memory.
+    fn get_cached(&self, id: NodeId) -> Option<AvlNode> {
+        self.get(id)
+    }
+
+    /// Bring what is wanted below nodes that are not cached into the clean
+    /// cache, reading in several threads. Only saves time: what this leaves
+    /// out is read by [`Self::get`] as ever. Needs an open read session, and
+    /// must not run between the changes of a block.
+    fn load_below(&self, _wanted: Vec<(NodeId, Below)>) {}
+}
+
+/// What is wanted below a node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Below {
+    /// The leaves where these keys are or belong, ascending.
+    Keys(Vec<[u8; 32]>),
+    /// The last leaf.
+    Last,
+}
+
+impl Below {
+    /// Split what is wanted below an internal node among its children. A
+    /// removed key equal to the separator also changes the leaf before it, the
+    /// last one on the left.
+    pub(crate) fn split(
+        self,
+        separator: &[u8; 32],
+        left: NodeId,
+        right: NodeId,
+        mut push: impl FnMut(NodeId, Below),
+    ) {
+        match self {
+            Below::Last => push(right, Below::Last),
+            Below::Keys(mut keys) => {
+                let above = keys.split_off(keys.partition_point(|key| key < separator));
+                if !keys.is_empty() {
+                    push(left, Below::Keys(keys));
+                }
+                if above.first() == Some(separator) {
+                    push(left, Below::Last);
+                }
+                if !above.is_empty() {
+                    push(right, Below::Keys(above));
+                }
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -170,7 +228,7 @@ type SessionTable = ReadOnlyTable<u64, &'static [u8]>;
 /// snapshot; anything the worker commits later is not, and the arena keeps
 /// those nodes pinned in cache for as long as the session lives.
 struct SessionState {
-    table: SessionTable,
+    table: Arc<SessionTable>,
     durable_floor: u64,
 }
 
@@ -241,7 +299,7 @@ impl Drop for ReadSession {
 
 /// HashMap-backed arena. Used by tests and genesis initialization.
 pub struct MemoryArena {
-    nodes: HashMap<NodeId, AvlNode>,
+    nodes: NodeMap<AvlNode>,
     /// Interior mutability for set_label (which takes &self).
     label_updates: RefCell<Vec<(NodeId, Digest32)>>,
     read_count: AtomicU64,
@@ -256,7 +314,7 @@ impl Default for MemoryArena {
 impl MemoryArena {
     pub fn new() -> Self {
         Self {
-            nodes: HashMap::new(),
+            nodes: NodeMap::default(),
             label_updates: RefCell::new(Vec::new()),
             read_count: AtomicU64::new(0),
         }
@@ -332,8 +390,8 @@ impl NodeArena for MemoryArena {
         self.label_updates.get_mut().clear();
     }
 
-    fn take_label_dirty(&mut self) -> HashSet<NodeId> {
-        HashSet::new() // MemoryArena applies labels inline, nothing to persist
+    fn take_label_dirty(&mut self) -> NodeSet {
+        NodeSet::default() // MemoryArena applies labels inline, nothing to persist
     }
 
     fn read_count(&self) -> u64 {
@@ -348,6 +406,23 @@ impl NodeArena for MemoryArena {
 // ============================================================================
 // CachedDiskArena
 // ============================================================================
+
+/// A node that cannot be read ends the walk with a panic (see
+/// [`CachedDiskArena::load_from_redb`]), so the cause has to be in the log.
+fn report_read_failure(error: &(dyn std::error::Error + 'static)) {
+    crate::storage_observability::report_storage_failure(
+        &crate::storage_observability::StorageFailureContext {
+            subsystem: "state",
+            component: "state_tree",
+            database_path: None,
+            operation: "read_node",
+            best_full_block_height: None,
+            best_header_height: None,
+            attempted_height: None,
+        },
+        error,
+    );
+}
 
 /// Approximate in-memory byte size of an AvlNode.
 fn node_byte_size(node: &AvlNode) -> usize {
@@ -385,13 +460,13 @@ fn apply_label(node: &mut AvlNode, label: Digest32) {
 /// Use a separate SnapshotReader for concurrent UTXO reads.
 pub struct CachedDiskArena {
     /// Structurally modified nodes — non-evictable until commit/abort.
-    dirty: RefCell<HashMap<NodeId, AvlNode>>,
+    dirty: RefCell<NodeMap<AvlNode>>,
     /// IDs of nodes removed from the tree this block (in dirty or was in clean).
     /// Tracked so that `contains()` returns false for removed nodes even though
     /// they still exist in redb.
-    removed: RefCell<HashSet<NodeId>>,
+    removed: RefCell<NodeSet>,
     /// Clean committed nodes — byte-budgeted LRU eviction to redb.
-    clean_cache: RefCell<LruCache<NodeId, AvlNode>>,
+    clean_cache: RefCell<LruCache<NodeId, AvlNode, BuildHasherDefault<NodeIdHasher>>>,
     /// Redb handle for cold reads.
     db: Arc<Database>,
     /// Open read session, if a `ReadSession` guard is currently alive.
@@ -403,7 +478,7 @@ pub struct CachedDiskArena {
     /// persist job sequence carrying them, and their cached byte size.
     /// Pinned against eviction until `durable_seq` reaches that sequence.
     /// Empty on the synchronous persist path.
-    unpersisted: RefCell<HashMap<NodeId, (u64, usize)>>,
+    unpersisted: RefCell<NodeMap<(u64, usize)>>,
     /// The same pins indexed by job: sequence → node ids pinned to it.
     /// Releasing job `s` pops exactly the buckets `<= s` instead of
     /// walking every pin. An id rewritten by a later job leaves a stale
@@ -422,9 +497,41 @@ pub struct CachedDiskArena {
     /// so the warning fires on entering that state, not once per insert.
     overrun_logged: Cell<bool>,
     /// Nodes with newly-computed labels (derived cache, not in undo log).
-    label_dirty: RefCell<HashSet<NodeId>>,
+    label_dirty: RefCell<NodeSet>,
     read_count: AtomicU64,
+    /// Running mean of the time one read from redb takes, in nanoseconds.
+    read_nanos: Cell<u64>,
 }
+
+/// Reads that take longer than this on average come from the disk. One from
+/// the page cache takes a few microseconds.
+const SLOW_READ_NANOS: u64 = 25_000;
+
+type ReadTask = Box<dyn FnOnce() + Send>;
+
+/// Threads for [`CachedDiskArena::load_below`]. They wait for the disk nearly
+/// all the time, so there can be more of them than processors. Started when
+/// reads turn out to be slow for the first time.
+static READERS: LazyLock<Sender<ReadTask>> = LazyLock::new(|| {
+    let (tx, rx) = crossbeam_channel::unbounded::<ReadTask>();
+    for n in 0..16 {
+        let rx = rx.clone();
+        let spawned = std::thread::Builder::new()
+            .name(format!("state-read-{n}"))
+            .stack_size(512 << 10)
+            .spawn(move || {
+                for task in rx {
+                    // A damaged row ends the task. The walk that needs the
+                    // node meets it again and reports it.
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+                }
+            });
+        if let Err(error) = spawned {
+            tracing::warn!(%error, "cannot start a thread that reads state nodes ahead");
+        }
+    }
+    tx
+});
 
 // Send: yes, Sync: no.
 // CachedDiskArena uses `RefCell` for interior mutation, which forbids
@@ -442,8 +549,8 @@ impl CachedDiskArena {
     /// but small — bounded by per-block mutation count).
     pub fn new(db: Arc<Database>, byte_budget: usize) -> Self {
         Self {
-            dirty: RefCell::new(HashMap::new()),
-            removed: RefCell::new(HashSet::new()),
+            dirty: RefCell::new(NodeMap::default()),
+            removed: RefCell::new(NodeSet::default()),
             // The byte budget is the only bound on the clean cache:
             // `enforce_budget` evicts by LRU until `clean_bytes <=
             // byte_budget`, so an item cap would be a second, redundant
@@ -451,19 +558,27 @@ impl CachedDiskArena {
             // geometrically with occupancy instead of pre-allocating a
             // slot per ~100 budgeted bytes — a 1 GiB budget used to
             // reserve ~10.7M slots up front and fault them in cold.
-            clean_cache: RefCell::new(LruCache::unbounded()),
+            clean_cache: RefCell::new(LruCache::unbounded_with_hasher(Default::default())),
             db,
             session: SessionSlot::default(),
             byte_budget,
             clean_bytes: Cell::new(0),
-            unpersisted: RefCell::new(HashMap::new()),
+            unpersisted: RefCell::new(NodeMap::default()),
             pins_by_job: RefCell::new(BTreeMap::new()),
             unpersisted_bytes: Cell::new(0),
             durable_seq: Arc::new(AtomicU64::new(0)),
             overrun_logged: Cell::new(false),
-            label_dirty: RefCell::new(HashSet::new()),
+            label_dirty: RefCell::new(NodeSet::default()),
             read_count: AtomicU64::new(0),
+            read_nanos: Cell::new(0),
         }
+    }
+
+    /// Count `reads` reads that took `nanos` on average into the running mean.
+    fn note_read_time(&self, nanos: u64, reads: usize) {
+        let weight = reads.min(8) as u64;
+        self.read_nanos
+            .set((self.read_nanos.get() * (16 - weight) + nanos * weight) / 16);
     }
 
     /// Close any open read session. Called at the commit/abort boundary,
@@ -473,7 +588,7 @@ impl CachedDiskArena {
     }
 
     /// Access the set of nodes whose labels were computed (for persist_apply).
-    pub fn take_label_dirty(&self) -> HashSet<NodeId> {
+    pub fn take_label_dirty(&self) -> NodeSet {
         std::mem::take(&mut *self.label_dirty.borrow_mut())
     }
 
@@ -549,13 +664,19 @@ impl CachedDiskArena {
         drop(session);
         // No session, or the session's snapshot predates this node — open
         // a one-shot read transaction and table.
-        let txn = self.db.begin_read().ok()?;
-        let table = txn.open_table(AVL_NODES).ok()?;
+        let table = self
+            .db
+            .begin_read()
+            .map_err(|e| report_read_failure(&e))
+            .ok()?
+            .open_table(AVL_NODES)
+            .map_err(|e| report_read_failure(&e))
+            .ok()?;
         Self::read_node_from_table(&table, id)
     }
 
     fn read_node_from_table(table: &SessionTable, id: NodeId) -> Option<AvlNode> {
-        let guard = table.get(id).ok()??;
+        let guard = table.get(id).map_err(|e| report_read_failure(&e)).ok()??;
         // Corrupt persisted bytes are unrecoverable here. The
         // `NodeArena::get` contract returns `Option<AvlNode>` (None =
         // missing), so we fail loud rather than silently masking
@@ -666,13 +787,9 @@ impl CachedDiskArena {
     fn insert_clean(&self, id: NodeId, node: AvlNode) {
         let size = node_byte_size(&node);
         let mut cache = self.clean_cache.borrow_mut();
-        // If already present, subtract old size first.
-        if let Some(old) = cache.pop(&id) {
-            self.clean_bytes
-                .set(self.clean_bytes.get() - node_byte_size(&old));
-        }
-        cache.put(id, node);
-        self.clean_bytes.set(self.clean_bytes.get() + size);
+        let replaced = cache.put(id, node).map_or(0, |old| node_byte_size(&old));
+        self.clean_bytes
+            .set(self.clean_bytes.get() + size - replaced);
         drop(cache);
         self.enforce_budget();
     }
@@ -681,13 +798,12 @@ impl CachedDiskArena {
 impl NodeArena for CachedDiskArena {
     fn get(&self, id: NodeId) -> Option<AvlNode> {
         self.read_count.fetch_add(1, Ordering::Relaxed);
-        // Check removed set first.
-        if self.removed.borrow().contains(&id) {
-            return None;
-        }
-        // 1. Check dirty map.
+        // 1. Check dirty map. It holds no removed node.
         if let Some(node) = self.dirty.borrow().get(&id) {
             return Some(node.clone());
+        }
+        if self.removed.borrow().contains(&id) {
+            return None;
         }
         // 2. Check clean cache.
         {
@@ -697,13 +813,20 @@ impl NodeArena for CachedDiskArena {
             }
         }
         // 3. Fall through to redb.
+        let started = Instant::now();
         let node = self.load_from_redb(id)?;
+        self.note_read_time(started.elapsed().as_nanos() as u64, 1);
         // Insert into clean cache for future reads.
         self.insert_clean(id, node.clone());
         Some(node)
     }
 
     fn put(&mut self, id: NodeId, node: AvlNode) {
+        // A dirty node is in none of the other places.
+        if let Some(dirty) = self.dirty.get_mut().get_mut(&id) {
+            *dirty = node;
+            return;
+        }
         // Remove from removed set if present (node is being re-inserted).
         self.removed.get_mut().remove(&id);
         // Leaving the clean cache for the dirty map: the pin (if any) is
@@ -773,7 +896,7 @@ impl NodeArena for CachedDiskArena {
 
     fn iter_all(&self) -> Vec<(NodeId, AvlNode)> {
         // Escape hatch: iterate redb + overlay dirty.
-        let mut result = HashMap::new();
+        let mut result = NodeMap::default();
         // Load all from redb.
         if let Ok(txn) = self.db.begin_read() {
             if let Ok(table) = txn.open_table(AVL_NODES) {
@@ -851,7 +974,7 @@ impl NodeArena for CachedDiskArena {
         self.label_dirty.get_mut().clear();
     }
 
-    fn take_label_dirty(&mut self) -> HashSet<NodeId> {
+    fn take_label_dirty(&mut self) -> NodeSet {
         std::mem::take(self.label_dirty.get_mut())
     }
 
@@ -922,11 +1045,79 @@ impl NodeArena for CachedDiskArena {
             return ReadSession::inert();
         };
         *slot = Some(SessionState {
-            table,
+            table: Arc::new(table),
             durable_floor,
         });
         ReadSession {
             slot: Some(Arc::clone(&self.session)),
+        }
+    }
+
+    fn reads_are_slow(&self) -> bool {
+        self.read_nanos.get() > SLOW_READ_NANOS
+    }
+
+    fn get_cached(&self, id: NodeId) -> Option<AvlNode> {
+        if self.removed.borrow().contains(&id) {
+            return None;
+        }
+        if let Some(node) = self.dirty.borrow().get(&id) {
+            return Some(node.clone());
+        }
+        self.clean_cache.borrow_mut().get(&id).cloned()
+    }
+
+    fn load_below(&self, wanted: Vec<(NodeId, Below)>) {
+        // One read after the other is as fast.
+        if wanted.len() < 2 {
+            return;
+        }
+        // A node that is not cached is read through the session's snapshot, as
+        // in `load_from_redb`. The snapshot is current for everything below it
+        // too: a change to a node changes its parent, which holds its label,
+        // so the parent of a node that is still to be written is as well, and
+        // that one would be cached.
+        let table = match lock_session(&self.session).as_ref() {
+            Some(state) => Arc::clone(&state.table),
+            None => return,
+        };
+        let (tx, rx) = crossbeam_channel::unbounded();
+        for (id, below) in wanted {
+            let (table, tx) = (Arc::clone(&table), tx.clone());
+            let task = move || {
+                let started = Instant::now();
+                let mut nodes = Vec::new();
+                let mut open = vec![(id, below)];
+                while let Some((id, below)) = open.pop() {
+                    let Some(node) = Self::read_node_from_table(&table, id) else {
+                        continue;
+                    };
+                    if let AvlNode::Internal {
+                        key, left, right, ..
+                    } = &node
+                    {
+                        below.split(key, *left, *right, |id, below| open.push((id, below)));
+                    }
+                    nodes.push((id, node));
+                }
+                let _ = tx.send((nodes, started.elapsed()));
+            };
+            if READERS.send(Box::new(task)).is_err() {
+                return;
+            }
+        }
+        // Ends when the last task has dropped its sender.
+        drop(tx);
+        for (nodes, elapsed) in rx {
+            if !nodes.is_empty() {
+                let nanos = elapsed.as_nanos() as u64 / nodes.len() as u64;
+                self.note_read_time(nanos, nodes.len());
+            }
+            for (id, node) in nodes {
+                if !self.clean_cache.borrow().contains(&id) {
+                    self.insert_clean(id, node);
+                }
+            }
         }
     }
 }
@@ -934,7 +1125,9 @@ impl NodeArena for CachedDiskArena {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::avl::tree::AvlTree;
     use redb::Database;
+    use std::ops::Range;
     use tempfile::TempDir;
 
     // ----- helpers -----
@@ -984,7 +1177,103 @@ mod tests {
         }
     }
 
+    fn key(index: u32) -> [u8; 32] {
+        *ergo_primitives::digest::blake2b256(&index.to_be_bytes()).as_bytes()
+    }
+
+    /// A tree of `keys` in a database, opened with an empty cache.
+    fn stored_tree(keys: Range<u32>, nanos_per_read: u64) -> (TempDir, AvlTree) {
+        let mut tree = AvlTree::new();
+        for index in keys {
+            tree.insert(key(index), vec![index as u8; 40]);
+        }
+        let (dir, db) = fixture(&[]);
+        let txn = crate::begin_write_qr(&db).unwrap();
+        {
+            let mut table = txn.open_table(AVL_NODES).unwrap();
+            for (id, node) in tree.all_nodes() {
+                table
+                    .insert(id, crate::store::node_to_bytes(&node).as_slice())
+                    .unwrap();
+            }
+        }
+        txn.commit().unwrap();
+        let arena = CachedDiskArena::new(db, 16 << 20);
+        arena.read_nanos.set(nanos_per_read);
+        let tree = AvlTree::new_with_arena(
+            Box::new(arena),
+            tree.root_id(),
+            tree.tree_height(),
+            tree.next_id(),
+            tree.root_label(),
+        );
+        (dir, tree)
+    }
+
     // ----- happy path -----
+
+    #[test]
+    fn loaded_paths_hold_what_a_block_reads_and_change_no_result() {
+        let slow = 10 * SLOW_READ_NANOS;
+        let (_a, mut loaded) = stored_tree(0..4000, slow);
+        let (_b, mut plain) = stored_tree(0..4000, 0);
+        // The first read is one alone; the others are loaded below the root.
+        loaded.lookup(&key(0));
+        let removed: Vec<_> = (0..200).map(|i| key(i * 7)).collect();
+        let inserted: Vec<_> = (5000..5100).map(key).collect();
+        let all = [removed.clone(), inserted.clone(), vec![key(9999)]].concat();
+        loaded.load_paths(all.clone());
+        let cached = loaded.arena_cache_clean_len();
+        assert!(cached > 1500, "{cached} nodes");
+        for key in &all {
+            assert_eq!(loaded.lookup(key), plain.lookup(key));
+        }
+        assert_eq!(
+            loaded.arena_cache_clean_len(),
+            cached,
+            "every node on the way was loaded"
+        );
+        for key in &removed {
+            assert_eq!(loaded.remove(key), plain.remove(key));
+        }
+        for key in inserted {
+            assert_eq!(loaded.insert(key, vec![1; 9]), None);
+            assert_eq!(plain.insert(key, vec![1; 9]), None);
+        }
+        assert_eq!(loaded.root_digest(), plain.root_digest());
+        assert_eq!(loaded.root_digest(), loaded.forced_full_recompute_digest());
+    }
+
+    #[test]
+    fn nothing_is_loaded_ahead_while_reads_are_fast() {
+        let (_dir, tree) = stored_tree(0..100, 0);
+        tree.load_paths((0..100).map(key).collect());
+        assert_eq!(tree.arena_cache_clean_len(), 0);
+    }
+
+    #[test]
+    fn loading_ahead_keeps_the_nodes_of_pending_jobs() {
+        let slow = 10 * SLOW_READ_NANOS;
+        let (_dir, mut tree) = stored_tree(0..1000, slow);
+        tree.lookup(&key(0));
+        // Changed by a block whose job is not committed: redb has the old
+        // nodes, the cache the new ones.
+        for index in 0..50 {
+            tree.remove(&key(index)).unwrap();
+            tree.insert(key(index), vec![0xEE; 5]);
+        }
+        tree.take_change_log();
+        tree.arena_commit(CommitDurability::PendingJob(1));
+        tree.load_paths((0..1000).map(key).collect());
+        for index in 0..1000 {
+            let expected = if index < 50 {
+                vec![0xEE; 5]
+            } else {
+                vec![index as u8; 40]
+            };
+            assert_eq!(tree.lookup(&key(index)), Some(expected), "{index}");
+        }
+    }
 
     #[test]
     fn pending_job_ack_during_node_registration_releases_all_pins() {

@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 
 use ergo_p2p::delivery::{
     DeliveryAction, DeliveryTracker, ModifierKey, ModifierStatus, DELIVERY_TIMEOUT, MAX_HEDGES,
-    MAX_IN_FLIGHT_PER_PEER,
+    MAX_IN_FLIGHT_PER_PEER, MAX_SECTION_WAIT,
 };
+use ergo_p2p::types::ModifierTypeId;
 
 const TYPES: [u8; 5] = [101, 102, 104, 108, 2];
 
@@ -71,8 +72,14 @@ pub fn fuzz_delivery(data: &[u8]) {
                 };
                 let ids: Vec<_> = (0..batch).map(|i| modifier_id(index + i)).collect();
                 let type_id = TYPES[arg as usize % TYPES.len()];
-                let capacity = MAX_IN_FLIGHT_PER_PEER
-                    - owners.values().filter(|owner| owner.peer == peer).count();
+                // Block sections have a window of their own.
+                let section = ModifierTypeId::is_block_body_section(type_id);
+                let capacity = if section {
+                    tracker.section_room(&peer, type_id)
+                } else {
+                    MAX_IN_FLIGHT_PER_PEER
+                        - owners.values().filter(|owner| owner.peer == peer).count()
+                };
                 let mut unique = BTreeSet::new();
                 let expected: Vec<_> = ids
                     .iter()
@@ -91,13 +98,27 @@ pub fn fuzz_delivery(data: &[u8]) {
                 } else {
                     tracker.request(peer, type_id, &ids, now)
                 };
-                assert_eq!(actual, expected, "request respects ownership and capacity");
-                for id in actual {
+                // Only a section the peer is about to send already may be
+                // missing from what is to be sent.
+                let to_send: Vec<_> = expected
+                    .iter()
+                    .filter(|id| {
+                        actual.contains(id)
+                            || !(section
+                                && asked
+                                    .get(&(type_id, **id))
+                                    .is_some_and(|peers| peers.contains(&peer)))
+                    })
+                    .copied()
+                    .collect();
+                assert_eq!(actual, to_send, "request respects ownership and capacity");
+                for id in expected {
+                    let (age, _) = tracker.inflight_age(type_id, &id, now).unwrap();
                     owners.insert(
                         (type_id, id),
                         Owner {
                             peer,
-                            at: now,
+                            at: now - age,
                             hedges: 0,
                         },
                     );
@@ -106,6 +127,7 @@ pub fn fuzz_delivery(data: &[u8]) {
             }
             3 => {
                 let action = tracker.on_received(key.0, &key.1, &peer);
+                tracker.note_answer(key.0, &key.1, &peer, now);
                 if received.contains(&key) {
                     assert_eq!(action, DeliveryAction::Ignore);
                 } else if owners.get(&key).is_some_and(|owner| owner.peer == peer) {
@@ -154,11 +176,14 @@ pub fn fuzz_delivery(data: &[u8]) {
             }
             4 => {
                 now += Duration::from_millis([0, 1, 3000, 3001, 59000, 60001][arg as usize % 6]);
-                let expired: BTreeSet<_> = owners
-                    .iter()
-                    .filter(|(_, owner)| now.duration_since(owner.at) > DELIVERY_TIMEOUT)
-                    .map(|(id, _)| *id)
-                    .collect();
+                let older_than = |limit: Duration| -> BTreeSet<_> {
+                    owners
+                        .iter()
+                        .filter(|(_, owner)| now.duration_since(owner.at) > limit)
+                        .map(|(id, _)| *id)
+                        .collect()
+                };
+                let mut expired = older_than(DELIVERY_TIMEOUT);
                 let connectivity = if arg & 0x80 == 0 { None } else { last_got };
                 let result = tracker.check_timeouts_gated(now, connectivity);
                 for (peer, ids) in &result.retryable {
@@ -177,6 +202,14 @@ pub fn fuzz_delivery(data: &[u8]) {
                     .flat_map(|(_, ids)| ids)
                     .copied()
                     .collect();
+                // A section waits longer for a peer that sends others, and
+                // less long for one that has passed it over.
+                let is_section = |key: &ModifierKey| ModifierTypeId::is_block_body_section(key.0);
+                assert!(older_than(MAX_SECTION_WAIT)
+                    .iter()
+                    .all(|id| actual.contains(id)));
+                expired.retain(|id| !is_section(id) || actual.contains(id));
+                expired.extend(actual.iter().filter(|id| is_section(id)));
                 assert_eq!(
                     actual.len(),
                     expired.len(),
@@ -204,6 +237,8 @@ pub fn fuzz_delivery(data: &[u8]) {
                         && owner.hedges < MAX_HEDGES
                         && owners.values().filter(|owner| owner.peer == peer).count()
                             < MAX_IN_FLIGHT_PER_PEER
+                        && (!ModifierTypeId::is_block_body_section(key.0)
+                            || tracker.may_ask(key.0, &key.1, &peer))
                 });
                 assert_eq!(tracker.reassign(key.0, &key.1, peer, now), expected);
                 if expected {

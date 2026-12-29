@@ -7,8 +7,9 @@
 //! Each `<op>.json` is paired with an `<op>.jvm.tsv` written by
 //! `scripts/santa_wire_oracle/SantaWireOracle.scala`, which re-parses every
 //! entry on sigma-state / ergo-core 6.0.7 under the entry's own
-//! `VersionContext`. SANTA and JVM agree except the exact 6.0.7 supersessions below; node differences are
-//! permitted only by the explicit list below. The three verdicts are:
+//! `VersionContext`; ergo 6.0.9 gives the same but for `SUPERSEDED_BY_609`,
+//! whose rows are its own. SANTA and JVM agree except the exact supersessions
+//! below; node differences are permitted only by the explicit list below. The three verdicts are:
 //!
 //! - SANTA's expectation: `error == "errored"` means the JVM rejects the bytes;
 //!   otherwise they must round-trip to `expected_bytes_hex`, or to themselves
@@ -84,6 +85,98 @@ const SUPERSEDED_BY_607: &[(&str, &str)] = &[
         "segregated-coll110-accept#0",
     ),
 ];
+
+// SANTA blesses these with an earlier release. 6.0.9 rejects them with a
+// SerializerException.
+const SUPERSEDED_BY_609: &[(&str, &str)] = &[
+    (
+        "v6/authored/Box.sized_tree_declared_size.json",
+        "box-sized-tree-declared-over#1",
+    ),
+    (
+        "v6/authored/Box.sized_tree_declared_size.json",
+        "box-sized-tree-declared-under#2",
+    ),
+    (
+        "v6/authored/Box.tree_count_bounds.json",
+        "box-sigmaand-count-at-bound-degrade-accept#1",
+    ),
+    (
+        "v6/authored/Box.tree_count_bounds.json",
+        "box-collection-count-at-bound-degrade-accept#3",
+    ),
+    (
+        "v6/authored/Box.tree_count_bounds.json",
+        "box-apply-count-in-range-degrade-accept#4",
+    ),
+    (
+        "v6/authored/Box.tree_count_bounds.json",
+        "box-constants-count-at-bound-degrade-accept#7",
+    ),
+    (
+        "v6/authored/Box.tree_count_bounds.json",
+        "box-constants-count-4097-window-degrade-accept#8",
+    ),
+    (
+        "v6/authored/Box.tree_parse_acceptance.json",
+        "box-order-upcast-int-then-window-degrade-accept#47",
+    ),
+    (
+        "v6/authored/Box.tree_read_window.json",
+        "box-tree-window-degrade-accept#0",
+    ),
+    (
+        "v6/authored/Box.zero_width_collections_607.json",
+        "ast-unit-collection-sized-v3-control",
+    ),
+    (
+        "v6/authored/Transaction.sized_tree_declared_size.json",
+        "transaction-sized-tree-declared-over#1",
+    ),
+    (
+        "v6/authored/Transaction.sized_tree_declared_size.json",
+        "transaction-sized-tree-declared-under#2",
+    ),
+    (
+        "v6/authored/Transaction.tree_count_bounds.json",
+        "transaction-sigmaand-count-at-bound-degrade-accept#1",
+    ),
+    (
+        "v6/authored/Transaction.tree_count_bounds.json",
+        "transaction-collection-count-at-bound-degrade-accept#3",
+    ),
+    (
+        "v6/authored/Transaction.tree_count_bounds.json",
+        "transaction-apply-count-in-range-degrade-accept#4",
+    ),
+    (
+        "v6/authored/Transaction.tree_count_bounds.json",
+        "transaction-constants-count-at-bound-degrade-accept#7",
+    ),
+    (
+        "v6/authored/Transaction.tree_count_bounds.json",
+        "transaction-constants-count-4097-window-degrade-accept#8",
+    ),
+    (
+        "v6/authored/Transaction.tree_parse_acceptance.json",
+        "transaction-order-upcast-int-then-window-degrade-accept#47",
+    ),
+    (
+        "v6/authored/Transaction.tree_read_window.json",
+        "transaction-tree-window-degrade-accept#0",
+    ),
+];
+
+/// The exception a newer release than SANTA's rejects the entry with.
+fn superseded_by(key: &(&str, &str)) -> Option<&'static str> {
+    if SUPERSEDED_BY_607.contains(key) {
+        Some("DeserializeCallDepthExceeded")
+    } else if SUPERSEDED_BY_609.contains(key) {
+        Some("SerializerException")
+    } else {
+        None
+    }
+}
 
 // ----- helpers -----
 
@@ -223,14 +316,15 @@ fn santa_wire_vectors_match_santa_the_jvm_and_the_node() {
     let mut seen = BTreeSet::new();
     let mut superseded_seen = BTreeSet::new();
     let mut structural_seen = BTreeSet::new();
+    let superseded_entries = SUPERSEDED_BY_607.len() + SUPERSEDED_BY_609.len();
     assert_eq!(
         SUPERSEDED_BY_607
             .iter()
-            .copied()
+            .chain(SUPERSEDED_BY_609)
             .collect::<BTreeSet<_>>()
             .len(),
-        SUPERSEDED_BY_607.len(),
-        "duplicate 6.0.7 supersession"
+        superseded_entries,
+        "duplicate supersession"
     );
     assert_eq!(
         KNOWN_DIVERGENCES
@@ -271,7 +365,7 @@ fn santa_wire_vectors_match_santa_the_jvm_and_the_node() {
                 )
             };
             let key = (relative.as_str(), entry.name.as_str());
-            let superseded = SUPERSEDED_BY_607.contains(&key);
+            let superseded = superseded_by(&key);
             if STRUCTURAL_ROOT_READ.contains(&key) {
                 structural_seen.insert((relative.clone(), entry.name.clone()));
                 let bytes = hex::decode(&entry.bytes_hex).unwrap();
@@ -297,18 +391,16 @@ fn santa_wire_vectors_match_santa_the_jvm_and_the_node() {
                 continue;
             }
             match jvm.get(&entry.name) {
-                Some(v) if superseded => {
+                Some(v) if superseded.is_some() => {
                     superseded_seen.insert((relative.clone(), entry.name.clone()));
                     if *v == santa {
-                        failures.push(format!(
-                            "{id}: SANTA now agrees; remove it from SUPERSEDED_BY_607"
-                        ));
+                        failures.push(format!("{id}: SANTA now agrees; remove its supersession"));
                     }
-                    assert_eq!(*v, Verdict::Reject, "{id}: 6.0.7 type-depth hard rejection");
+                    assert_eq!(*v, Verdict::Reject, "{id}: superseded by a rejection");
                     let lines = std::fs::read_to_string(path.with_extension("jvm.tsv")).unwrap();
                     assert!(
                         lines.lines().any(|line| line
-                            == format!("{}\tREJECT DeserializeCallDepthExceeded", entry.name)),
+                            == format!("{}\tREJECT {}", entry.name, superseded.unwrap())),
                         "{id}: exact JVM exception"
                     );
                 }
@@ -322,7 +414,7 @@ fn santa_wire_vectors_match_santa_the_jvm_and_the_node() {
                 Err(_) => Verdict::Reject,
             };
             println!("WIRE\t{relative}\t{}\t{santa:?}\t{node:?}", entry.name);
-            let expected = if superseded {
+            let expected = if superseded.is_some() {
                 jvm.get(&entry.name).unwrap()
             } else {
                 &santa
@@ -348,8 +440,8 @@ fn santa_wire_vectors_match_santa_the_jvm_and_the_node() {
     );
     assert_eq!(
         superseded_seen.len(),
-        SUPERSEDED_BY_607.len(),
-        "stale 6.0.7 supersession: missing file/entry"
+        superseded_entries,
+        "stale supersession: missing file/entry"
     );
     assert_eq!(
         seen.len(),

@@ -247,7 +247,16 @@ pub(super) fn hedge_request_modifiers(
             } if *code == message::CODE_REQUEST_MODIFIER && *peer == primary => {
                 // Decode IDs from the RequestModifier payload (which is
                 // an InvData wire form per Scala spec).
-                if let Ok(inv) = ergo_p2p::message::deserialize_inv(payload) {
+                // Sections beside the best chain stay with their announcer:
+                // other peers may not have them.
+                if let Some(inv) = ergo_p2p::message::deserialize_inv(payload)
+                    .ok()
+                    .filter(|inv| {
+                        !inv.ids
+                            .iter()
+                            .any(|id| state.coordinator.is_side_section(id))
+                    })
+                {
                     // Pick K hedge peers (least-loaded, excluding primary).
                     let hedge_peers = pick_hedge_peers(state, primary, HEDGE_PEERS);
                     if !hedge_peers.is_empty() {

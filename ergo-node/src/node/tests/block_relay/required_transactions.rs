@@ -13,7 +13,7 @@ fn spendable_box(seed: u8) -> ergo_ser::ergo_box::ErgoBox {
         constants: vec![],
         body: ergo_ser::opcode::Expr::Const {
             tpe: ergo_ser::sigma_type::SigmaType::SSigmaProp,
-            val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true)),
+            val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true).into()),
         },
     };
     ergo_ser::ergo_box::ErgoBox {

@@ -316,6 +316,60 @@ fn full_chain_fork_point_caps_at_rollback_window() {
     );
 }
 
+/// Undo entries pruned under a smaller window stay gone after the window is
+/// raised. A fork below them is reported as too deep; one above is followed.
+#[test]
+fn full_chain_fork_point_respects_the_undo_entries_still_stored() {
+    for (fork_height, expected) in [
+        (
+            1u32,
+            Some(ForkPoint::TooDeep {
+                scanned_to: 2,
+                max_depth: 2,
+            }),
+        ),
+        (3, None),
+    ] {
+        let mut store = open_initialized_store();
+        store.set_rollback_window(2);
+        let mut applied = vec![[0u8; 32]];
+        for h in 1..=5 {
+            applied.push(apply_empty_block(&mut store, h, applied[h as usize - 1]));
+        }
+        store.set_rollback_window(10);
+        let fork_id = applied[fork_height as usize];
+        let mut parent_id = fork_id;
+        for height in fork_height + 1..=6 {
+            let id = [0xB0 + height as u8; 32];
+            store
+                .store_validated_header(
+                    &id,
+                    &[0xB0; 8],
+                    &ergo_state::chain::HeaderMeta {
+                        parent_id,
+                        height,
+                        cumulative_score: vec![1],
+                        pow_validity: 1,
+                        timestamp: u64::from(height),
+                    },
+                    (height == 6).then(|| (6, vec![0xFF; 8])),
+                )
+                .unwrap();
+            parent_id = id;
+        }
+        let executor = SyncExecutor::new(
+            ProtocolParams::mainnet_default(),
+            DifficultyParams::mainnet(),
+        );
+        let store = ergo_state::StateBackendKind::Utxo(store);
+        assert_eq!(
+            executor.full_chain_fork_point(&store).unwrap(),
+            expected.unwrap_or(ForkPoint::Found(fork_height, fork_id)),
+            "fork at {fork_height}"
+        );
+    }
+}
+
 /// The terminal decline is not just an absent fork point — it must set the
 /// operator-visible wedge (with the stuck tip's identity) and clear it the
 /// moment the chains agree again. This is the surface /health, /status and
@@ -1490,7 +1544,7 @@ mod session_promotion {
     }
 
     #[test]
-    fn session_promotion_search_boundary_limits_configured_depth() {
+    fn session_promotion_retry_boundary_limits_configured_depth() {
         let depth = crate::header_proc::SESSION_PROMOTION_SEARCH_DEPTH as u8;
         for tip in [depth, depth + 1] {
             let mut store = ergo_state::StateBackendKind::Utxo(open_initialized_store());
@@ -1505,11 +1559,25 @@ mod session_promotion {
                     false,
                 );
             }
-            fail(&mut store, 1, 1);
+            // The retry on every later drain stays bounded; the choice made
+            // when the block fails looks at whole branches.
+            store.mark_session_invalid(id(1));
+            let mut executor = SyncExecutor::new(
+                ProtocolParams::mainnet_default(),
+                DifficultyParams::mainnet(),
+            );
+            executor.try_apply_next_blocks(
+                &mut store,
+                &mut SyncCoordinator::new(0),
+                Instant::now(),
+            );
             assert_eq!(
                 store.chain_state_meta().best_header_id,
                 id(if tip == depth { tip + 32 } else { tip })
             );
+            store.clear_session_invalid(&id(1));
+            fail(&mut store, 1, 1);
+            assert_eq!(store.chain_state_meta().best_header_id, id(tip + 32));
         }
     }
 
@@ -2363,185 +2431,4 @@ fn local_header_failure_stops_orphan_drain() {
         &mut coordinator,
         Instant::now(),
     );
-}
-
-// ----- version-1 block transactions refetch -----
-
-mod v1_body_refetch {
-    use super::*;
-    use ergo_ser::modifier_id::{compute_section_id, TYPE_BLOCK_TRANSACTIONS};
-
-    fn stored_header(store: &mut ergo_state::StateBackendKind, version: u8) -> [u8; 32] {
-        let solution = if version == 1 {
-            AutolykosSolution::V1 {
-                pk: GroupElement::from_bytes([2u8; GROUP_ELEMENT_LENGTH]),
-                w: GroupElement::from_bytes([2u8; GROUP_ELEMENT_LENGTH]),
-                nonce: [0u8; 8],
-                d: vec![1],
-            }
-        } else {
-            AutolykosSolution::V2 {
-                pk: GroupElement::from_bytes([2u8; GROUP_ELEMENT_LENGTH]),
-                nonce: [0u8; 8],
-            }
-        };
-        let header = Header {
-            version,
-            parent_id: ModifierId::from_bytes([0u8; 32]),
-            ad_proofs_root: Digest32::ZERO,
-            transactions_root: Digest32::from_bytes([0x33; 32]),
-            state_root: ADDigest::from_bytes([0u8; 33]),
-            timestamp: 1_600_000_000_000,
-            extension_root: Digest32::ZERO,
-            n_bits: 0,
-            height: 1,
-            votes: [0, 0, 0],
-            unparsed_bytes: Vec::new(),
-            solution,
-        };
-        let mut w = VlqWriter::new();
-        write_header(&mut w, &header).unwrap();
-        let bytes = w.result();
-        let header_id = *blake2b256(&bytes).as_bytes();
-        store
-            .store_validated_header(
-                &header_id,
-                &bytes,
-                &ergo_state::chain::HeaderMeta {
-                    parent_id: [0; 32],
-                    height: 1,
-                    cumulative_score: vec![1],
-                    pow_validity: 1,
-                    timestamp: 1,
-                },
-                Some((1, vec![1])),
-            )
-            .unwrap();
-        header_id
-    }
-
-    fn body_id(header_id: &[u8; 32]) -> [u8; 32] {
-        compute_section_id(TYPE_BLOCK_TRANSACTIONS, header_id, &[0x33; 32])
-    }
-
-    fn tx_failure() -> block_proc::BlockProcessError {
-        block_proc::BlockProcessError::TransactionValidation {
-            tx_id: [9; 32],
-            source: ergo_validation::block::BlockValidationError::Transaction {
-                index: 0,
-                error: ergo_validation::ValidationError::ProofFailed { index: 0 },
-            },
-        }
-    }
-
-    #[test]
-    fn v1_tx_failure_refetches_body_a_bounded_number_of_times() {
-        let mut store = ergo_state::StateBackendKind::Utxo(open_initialized_store());
-        let header_id = stored_header(&mut store, 1);
-        let section = body_id(&header_id);
-        let mut coordinator = SyncCoordinator::new(0);
-        let mut executor = SyncExecutor::new(
-            ProtocolParams::mainnet_default(),
-            DifficultyParams::mainnet(),
-        );
-        for attempt in 0..reorg::MAX_V1_BODY_REFETCHES {
-            store
-                .store_block_section_typed(&section, &[1, 2, 3], TYPE_BLOCK_TRANSACTIONS)
-                .unwrap();
-            coordinator.delivery_mut().request(
-                peer(1),
-                TYPE_BLOCK_TRANSACTIONS,
-                &[section],
-                Instant::now(),
-            );
-            coordinator
-                .delivery_mut()
-                .mark_received(TYPE_BLOCK_TRANSACTIONS, &section);
-            assert_eq!(
-                executor.refetch_v1_block_transactions(
-                    &mut store,
-                    &mut coordinator,
-                    header_id,
-                    10,
-                    &tx_failure(),
-                ),
-                reorg::V1Refetch::Scheduled,
-                "attempt {attempt} must schedule a refetch",
-            );
-            assert!(
-                store.get_block_section(&section).unwrap().is_none(),
-                "the stored body is discarded"
-            );
-            assert_eq!(
-                coordinator
-                    .delivery()
-                    .status(TYPE_BLOCK_TRANSACTIONS, &section),
-                ergo_p2p::delivery::ModifierStatus::Unknown,
-                "the body is requestable again",
-            );
-            assert!(!store.is_durably_invalid(&header_id).unwrap());
-        }
-        // Budget spent: the failure is handled as a verdict.
-        assert_eq!(
-            executor.refetch_v1_block_transactions(
-                &mut store,
-                &mut coordinator,
-                header_id,
-                10,
-                &tx_failure(),
-            ),
-            reorg::V1Refetch::NotApplicable
-        );
-    }
-
-    #[test]
-    fn v2_or_non_transaction_failures_are_not_refetched() {
-        let mut store = ergo_state::StateBackendKind::Utxo(open_initialized_store());
-        let v2 = stored_header(&mut store, 2);
-        let mut coordinator = SyncCoordinator::new(0);
-        let mut executor = SyncExecutor::new(
-            ProtocolParams::mainnet_default(),
-            DifficultyParams::mainnet(),
-        );
-        assert_eq!(
-            executor.refetch_v1_block_transactions(
-                &mut store,
-                &mut coordinator,
-                v2,
-                10,
-                &tx_failure(),
-            ),
-            reorg::V1Refetch::NotApplicable
-        );
-        let mut store = ergo_state::StateBackendKind::Utxo(open_initialized_store());
-        let v1 = stored_header(&mut store, 1);
-        assert_eq!(
-            executor.refetch_v1_block_transactions(
-                &mut store,
-                &mut coordinator,
-                v1,
-                10,
-                &block_proc::BlockProcessError::Deserialize("local".into()),
-            ),
-            reorg::V1Refetch::NotApplicable
-        );
-        // A failure the transaction id already commits to (no outputs) is a
-        // verdict on the block itself.
-        assert_eq!(
-            executor.refetch_v1_block_transactions(
-                &mut store,
-                &mut coordinator,
-                v1,
-                10,
-                &block_proc::BlockProcessError::TransactionValidation {
-                    tx_id: [9; 32],
-                    source: ergo_validation::block::BlockValidationError::Transaction {
-                        index: 0,
-                        error: ergo_validation::ValidationError::NoOutputs,
-                    },
-                },
-            ),
-            reorg::V1Refetch::NotApplicable
-        );
-    }
 }

@@ -51,12 +51,13 @@ pub struct CompileRequestDto {
 /// field, or a `bad_request` envelope on any compile failure. `pick` selects
 /// which of `CompileResult`'s two pre-computed addresses to serve —
 /// `p2s_address` for `p2sAddressR`, `p2sh_address` for `p2shAddressR`
-/// (`ScriptApiRoute.scala:60-65`, `addressResponse`, `:50`).
+/// (`ScriptApiRoute.scala:60-65`, `addressResponse`, `:50`) — or says why
+/// there is none.
 async fn compile_address_response(
     network: NetworkPrefix,
     req: CompileRequestDto,
     compute: crate::v1::ComputePool,
-    pick: fn(&ergo_compiler::CompileResult) -> &str,
+    pick: fn(ergo_compiler::CompileResult) -> Result<String, String>,
 ) -> Response {
     if let Some(resp) = source_too_long(&req.source) {
         return resp;
@@ -64,7 +65,10 @@ async fn compile_address_response(
     compute
         .response(move || {
             match compile(&ScriptEnv::new(), &req.source, req.tree_version, network) {
-                Ok(result) => Json(json!({ "address": pick(&result) })).into_response(),
+                Ok(result) => match pick(result) {
+                    Ok(address) => Json(json!({ "address": address })).into_response(),
+                    Err(reason) => bad_request(reason),
+                },
                 Err(e) => bad_request(e.to_string()),
             }
         })
@@ -76,15 +80,23 @@ pub async fn p2s_address_handler(
     State((network, compute)): State<(NetworkPrefix, crate::v1::ComputePool)>,
     Json(req): Json<CompileRequestDto>,
 ) -> Response {
-    compile_address_response(network, req, compute, |r| r.p2s_address.as_str()).await
+    compile_address_response(network, req, compute, |r| Ok(r.p2s_address)).await
 }
 
 /// `POST /script/p2shAddress` — Scala `p2shAddressR` (`ScriptApiRoute.scala:78-83`).
+///
+/// A script that needs tree version 3 gets a 400: a P2SH script is read under
+/// tree version 0 when it is spent, so its address would lock what is sent to
+/// it.
 pub async fn p2sh_address_handler(
     State((network, compute)): State<(NetworkPrefix, crate::v1::ComputePool)>,
     Json(req): Json<CompileRequestDto>,
 ) -> Response {
-    compile_address_response(network, req, compute, |r| r.p2sh_address.as_str()).await
+    compile_address_response(network, req, compute, |r| match r.p2sh_unspendable {
+        Some(reason) => Err(reason),
+        None => Ok(r.p2sh_address),
+    })
+    .await
 }
 
 #[cfg(test)]

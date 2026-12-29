@@ -125,6 +125,24 @@ pub enum Reason {
     UnresolvedInput,
     CostLimit,
     TooDeep,
+    /// The pool already holds this very transaction: it is submitted.
+    Duplicate,
+    /// Failed validation on this tip a moment ago, with the same bytes.
+    KnownInvalid,
+    /// An input was unknown a moment ago; the node looks again later.
+    RecentlyUnresolved,
+    /// A data input is neither in the UTXO set nor in the pool.
+    UnresolvedDataInput,
+    /// The transaction's structure breaks a rule: counts, sizes, amounts.
+    Structural,
+    /// Inputs and outputs do not balance.
+    MonetaryFailed,
+    ValidationFailed,
+    ReemissionPolicy,
+    ScriptPolicy,
+    OutputPolicy,
+    SerializedForm,
+    StorageRentPolicy,
 
     // ----- subsystem-off (409, `_disabled`) -----
     IndexerDisabled,
@@ -157,6 +175,9 @@ pub enum Reason {
     /// **501 Not Implemented** status. See [`Reason::CompilerUnavailable`].
     OracleUnavailable,
     Overloaded,
+    /// The node still syncs, or has not built its view of the tip: it cannot
+    /// judge a transaction yet.
+    NodeNotReady,
     ShuttingDown,
     /// A route/bridge is not wired in this build/deployment (operationally
     /// **unavailable**, not a config-off subsystem). Uses the `_unavailable`
@@ -284,7 +305,18 @@ impl Reason {
             | ScriptError
             | UnresolvedInput
             | CostLimit
-            | TooDeep => StatusCode::BAD_REQUEST,
+            | TooDeep
+            | KnownInvalid
+            | RecentlyUnresolved
+            | UnresolvedDataInput
+            | Structural
+            | MonetaryFailed
+            | ValidationFailed
+            | ReemissionPolicy
+            | ScriptPolicy
+            | OutputPolicy
+            | SerializedForm
+            | StorageRentPolicy => StatusCode::BAD_REQUEST,
 
             // 403 — request origin is not permitted
             OriginNotAllowed => StatusCode::FORBIDDEN,
@@ -296,7 +328,7 @@ impl Reason {
             IndexerDisabled | IndexerSyncing | IndexerHalted | SubmitDisabled
             | MempoolViewDisabled | RealtimeDisabled | WebhooksDisabled | SnapshotDisabled
             | MiningDisabled | SensitiveOpDisabled | AlreadyBlacklisted | StaleTip
-            | ConfigConflict => StatusCode::CONFLICT,
+            | ConfigConflict | Duplicate => StatusCode::CONFLICT,
 
             HistoryPruned | WalletMoved => StatusCode::GONE,
 
@@ -318,6 +350,7 @@ impl Reason {
             | RewardUnavailable
             | BlockPruned
             | Overloaded
+            | NodeNotReady
             | ShuttingDown
             | RouteUnavailable
             | PricingUnavailable
@@ -525,6 +558,18 @@ mod tests {
             (UnresolvedInput, "unresolved_input", br),
             (CostLimit, "cost_limit", br),
             (TooDeep, "too_deep", br),
+            (KnownInvalid, "known_invalid", br),
+            (RecentlyUnresolved, "recently_unresolved", br),
+            (UnresolvedDataInput, "unresolved_data_input", br),
+            (Structural, "structural", br),
+            (MonetaryFailed, "monetary_failed", br),
+            (ValidationFailed, "validation_failed", br),
+            (ReemissionPolicy, "reemission_policy", br),
+            (ScriptPolicy, "script_policy", br),
+            (OutputPolicy, "output_policy", br),
+            (SerializedForm, "serialized_form", br),
+            (StorageRentPolicy, "storage_rent_policy", br),
+            (Duplicate, "duplicate", cf),
             // subsystem-off (409)
             (IndexerDisabled, "indexer_disabled", cf),
             (IndexerSyncing, "indexer_syncing", cf),
@@ -558,6 +603,7 @@ mod tests {
                 StatusCode::NOT_IMPLEMENTED,
             ),
             (Overloaded, "overloaded", su),
+            (NodeNotReady, "node_not_ready", su),
             (ShuttingDown, "shutting_down", su),
             (RouteUnavailable, "route_unavailable", su),
             (PricingUnavailable, "pricing_unavailable", su),
@@ -649,12 +695,12 @@ mod tests {
     }
 
     #[test]
-    fn contract_covers_exactly_one_hundred_twenty_two_reasons_no_duplicates() {
+    fn contract_covers_exactly_one_hundred_thirty_five_reasons_no_duplicates() {
         use std::collections::BTreeSet;
         let rows = contract();
-        assert_eq!(rows.len(), 122, "expected 122 canonical reasons");
+        assert_eq!(rows.len(), 135, "expected 135 canonical reasons");
         let wires: BTreeSet<&str> = rows.iter().map(|(_, w, _)| *w).collect();
-        assert_eq!(wires.len(), 122, "wire strings must be unique");
+        assert_eq!(wires.len(), 135, "wire strings must be unique");
     }
 
     /// The wallet daemon reads this reason by the protocol's name for it.

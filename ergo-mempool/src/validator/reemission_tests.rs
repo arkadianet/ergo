@@ -2,6 +2,7 @@ use super::*;
 use crate::admission::{AdmissionOutcome, RejectReason, TipContext};
 use crate::types::{MempoolAction, MempoolConfig, TipPointer, TxSource};
 use ergo_primitives::cost::{CostAccumulator, JitCost};
+use ergo_primitives::reader::VlqReader;
 use ergo_primitives::writer::VlqWriter;
 use ergo_ser::ergo_box::ErgoBoxCandidate;
 use ergo_ser::ergo_tree::read_ergo_tree;
@@ -114,7 +115,7 @@ fn output_token_declines_before_scripts_without_peer_penalty_and_caches_fetch_id
         last_headers: &[],
         reemission: Some(&rules),
     };
-    let id = ErgoValidator.peek_fee(&bytes).unwrap().tx_id;
+    let id = ErgoValidator.peek_fee(&bytes, 2).unwrap().tx_id;
     for _ in 0..2 {
         let (outcome, actions) = pool.process(
             &bytes,

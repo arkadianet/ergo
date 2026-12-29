@@ -155,6 +155,20 @@ async fn p2sh_address_route_matches_direct_compile() {
 }
 
 #[tokio::test]
+async fn p2sh_address_route_refuses_a_script_that_needs_tree_version_3() {
+    // Read under tree version 0 at the spend, where `reverse` does not exist.
+    let source = "sigmaProp(Coll(HEIGHT).reverse.size == 1)";
+    let body = serde_json::json!({ "source": source, "treeVersion": 3 }).to_string();
+    let (status, json) = post_json(app(), "/script/p2shAddress", &body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let detail = json["detail"].as_str().unwrap();
+    assert!(detail.contains("tree version 0"), "{detail}");
+    // Its P2S address works.
+    let (status, _) = post_json(app(), "/script/p2sAddress", &body).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn p2s_address_route_header_follows_tree_version_like_scala() {
     // Scala `ScriptApiRouteSpec` (ergo 6.0.7): the P2S tree's first byte is
     // 0x10 at treeVersion 0 and 0x19 at treeVersion 1, because the route

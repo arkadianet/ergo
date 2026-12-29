@@ -10,7 +10,7 @@ use ergo_ser::opcode::Expr;
 
 use super::super::cost::{add_cost, eq_with_cost};
 use super::super::eval_ctx::EvalCtx;
-use super::super::helpers::{reject_sstring, require_comparable};
+use super::super::helpers::reject_sstring;
 use super::super::types::{EvalError, Value};
 use super::cast::{apply_pre_v3_auto_upcast, numeric_operation_operands};
 
@@ -136,6 +136,10 @@ fn reject_mixed_numeric_equality(l: &Value, r: &Value) -> Result<(), EvalError> 
             _ => None,
         }
     }
+    // The reader compared the types; the values are compared as they are.
+    if crate::evaluator::static_types::retyped() {
+        return Ok(());
+    }
     match (kind(l), kind(r)) {
         (Some(a), Some(b)) if a != b => Err(EvalError::TypeError {
             expected: "same numeric type for EQ/NEQ (Scala SameTypeConstrain)",
@@ -160,7 +164,6 @@ pub(in crate::evaluator) fn eval_eq(
     crate::evaluator::static_types::check_node(right, &r, cx.ctx.is_v3_ergo_tree())?;
     let (l, r) = apply_pre_v3_auto_upcast(left, right, l, r, cx)?;
     reject_mixed_numeric_equality(&l, &r)?;
-    require_comparable(&l, &r)?;
     Ok(Value::Bool(eq_with_cost(&l, &r, cx.ctx, cx.cost)?))
 }
 
@@ -179,6 +182,5 @@ pub(in crate::evaluator) fn eval_neq(
     crate::evaluator::static_types::check_node(right, &r, cx.ctx.is_v3_ergo_tree())?;
     let (l, r) = apply_pre_v3_auto_upcast(left, right, l, r, cx)?;
     reject_mixed_numeric_equality(&l, &r)?;
-    require_comparable(&l, &r)?;
     Ok(Value::Bool(!eq_with_cost(&l, &r, cx.ctx, cx.cost)?))
 }

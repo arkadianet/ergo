@@ -140,9 +140,11 @@ fn try_dial_peers_at(state: &mut NodeState, now: Instant) {
     // Steady-state throttle: when we're within DIAL_FAST_THRESHOLD
     // of the outbound target, only dial once per DIAL_SLOW_PERIOD.
     // The base 5s tick still fires; we just early-return from most
-    // of them.
+    // of them. A node without any peer does not wait: each address
+    // has a backoff of its own.
     if !recovery
         && deficit <= DIAL_FAST_THRESHOLD
+        && state.peer_manager.connected_count() > 0
         && now.duration_since(state.last_dial_at) < DIAL_SLOW_PERIOD
     {
         return;
@@ -284,6 +286,9 @@ pub(super) fn flush_actions(state: &mut NodeState, mut actions: Vec<Action>) {
     // actually asking the peer for. Under bucketed multi-peer
     // (Sync-S1), messages ≫ what a single-peer caller would
     // expect, but IDs is still the real demand figure.
+    //
+    // A request counts as sent now: what this node did since the action was
+    // made, such as applying blocks, is no delay of the peer.
     let mut req_msg_count: u32 = 0;
     let mut req_id_count: u32 = 0;
     let mut batch_peer_set: std::collections::BTreeSet<std::net::SocketAddr> = Default::default();
@@ -299,6 +304,10 @@ pub(super) fn flush_actions(state: &mut NodeState, mut actions: Vec<Action>) {
                 batch_peer_set.insert(*peer);
                 if let Ok(inv) = message::deserialize_inv(payload) {
                     req_id_count += inv.ids.len() as u32;
+                    state
+                        .coordinator
+                        .delivery_mut()
+                        .note_sent_at(inv.type_id, &inv.ids, peer, now);
                 }
             }
         }
@@ -428,8 +437,12 @@ pub(super) fn cleanup_disconnected_peer(state: &mut NodeState, peer: &PeerId) {
     state.registry.remove(peer);
     state.mempool.on_peer_disconnected(peer);
     state.throttle.forget_peer(peer);
+    state.chunks_asked.remove(peer);
     state.serve_throttle.forget_peer(peer);
     state.snapshot_bootstrap.on_peer_disconnect(peer);
+    if let Some(popow) = state.popow_bootstrap.as_mut() {
+        popow.peer_disconnected(peer);
+    }
     if let Some(ca) = state.chunk_assembly.as_mut() {
         let _freed = ca.drop_peer(peer);
         // Freed subtree IDs naturally re-enter `next_to_request`
@@ -635,6 +648,33 @@ mod recovery_tests {
                 .consecutive_failures,
             1
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_node_that_lost_its_last_peer_dials_again_in_the_next_cycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, _, _) = starved_state(dir.path(), 2);
+        let known: [SocketAddr; 2] = [
+            "127.0.20.1:1".parse().unwrap(),
+            "127.0.21.1:1".parse().unwrap(),
+        ];
+        for addr in known {
+            state.peer_manager.add_known_address(addr, PeerOrigin::Seed);
+        }
+        let now = Instant::now();
+        state.last_dial_at = now;
+        state.peer_manager.register_outbound(known[0], now).unwrap();
+        state.peer_manager.mark_tcp_connected(&known[0]);
+        state
+            .peer_manager
+            .complete_handshake(&known[0], state.our_handshake.peer_spec.clone(), None, now)
+            .unwrap();
+        let next_cycle = now + Duration::from_secs(5);
+        try_dial_peers_at(&mut state, next_cycle);
+        assert_eq!(state.peer_manager.peer_count(), 1, "one peer is enough");
+        state.peer_manager.disconnect(&known[0]);
+        try_dial_peers_at(&mut state, next_cycle);
+        assert_eq!(state.peer_manager.peer_count(), 2);
     }
 
     #[tokio::test(flavor = "current_thread")]

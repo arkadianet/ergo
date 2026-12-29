@@ -9,10 +9,12 @@ use ergo_ser::opcode::Expr;
 use ergo_ser::sigma_type::SigmaType;
 use ergo_ser::sigma_value::{SigmaBoolean, SigmaValue};
 
+use crate::evaluator::deep::DebugTraces;
 use crate::evaluator::types::*;
 
 mod ast_walk;
 mod eval;
+pub(in crate::evaluator) mod listed;
 mod pre_checks;
 
 // Re-exports preserving the pre-split `dispatch::*` surface (and, transitively,
@@ -84,21 +86,71 @@ pub(crate) fn reduce_script_with_cost(
     has_deserialize: Option<bool>,
     read_types: &ergo_ser::ergo_tree::ReadTypes,
 ) -> Result<SigmaBoolean, EvalError> {
-    let mut env = Env::new();
-    let mut depth = 0usize;
-    let mut trace = None;
-    let val = eval::eval_script_expr(
+    evaluate_script(
         expr,
         ctx,
         constants,
-        &mut env,
-        &mut depth,
         cost,
-        &mut trace,
+        false,
         has_deserialize,
         read_types,
-    )?;
-    script_result(val)
+    )
+    .0
+}
+
+/// Evaluate a script on this thread's stack or, if its calls nest too deep
+/// for that, once more from the start on a larger one (see
+/// [`crate::evaluator::deep`]). The first attempt leaves nothing behind: its
+/// cost and traces are taken back, and values a box computes once are the
+/// same ones the second attempt computes first. Returns the trace entries if
+/// `traced`.
+fn evaluate_script(
+    expr: &Expr,
+    ctx: &ReductionContext<'_>,
+    constants: &[(SigmaType, SigmaValue)],
+    cost: &mut CostAccumulator,
+    traced: bool,
+    has_deserialize: Option<bool>,
+    read_types: &ergo_ser::ergo_tree::ReadTypes,
+) -> (Result<SigmaBoolean, EvalError>, Vec<TraceEntry>) {
+    let evaluate = |depth: &mut EvalDepth, cost: &mut CostAccumulator| {
+        let mut trace = traced.then(Vec::new);
+        let result = eval::eval_script_expr(
+            expr,
+            ctx,
+            constants,
+            &mut Env::new(),
+            depth,
+            cost,
+            &mut trace,
+            has_deserialize,
+            read_types,
+        )
+        .and_then(script_result);
+        (result, trace.unwrap_or_default())
+    };
+    let cost_before = cost.clone();
+    let work_before = crate::policy::work_done();
+    let traces_before = DebugTraces::mark();
+
+    let mut depth = EvalDepth::own_stack();
+    let outcome = evaluate(&mut depth, cost);
+    if !depth.needs_more_stack() {
+        return outcome;
+    }
+
+    crate::policy::set_work_done(work_before);
+    let traces = DebugTraces::take_until(traces_before);
+    let (outcome, cost_after, traces) =
+        crate::evaluator::deep::run(cost_before.remaining(), |depth| {
+            traces.clone().resume();
+            let mut cost = cost_before.clone();
+            let outcome = evaluate(depth, &mut cost);
+            (outcome, cost, DebugTraces::take())
+        });
+    traces.resume();
+    *cost = cost_after;
+    outcome
 }
 
 /// `CErgoTreeEvaluator.evalToCrypto` accepts only a SigmaProp result. A Boolean
@@ -108,7 +160,7 @@ pub(crate) fn reduce_script_with_cost(
 /// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/interpreter/shared/src/main/scala/sigmastate/interpreter/CErgoTreeEvaluator.scala#L535-L543>
 fn script_result(val: Value) -> Result<SigmaBoolean, EvalError> {
     match val {
-        Value::SigmaProp(sb) => Ok(sb),
+        Value::SigmaProp(sb) => Ok(std::sync::Arc::unwrap_or_clone(sb)),
         other => Err(EvalError::TypeError {
             expected: "SigmaProp script result",
             got: format!("{other:?}"),
@@ -131,7 +183,7 @@ pub(crate) fn eval_to_value(
     constants: &[(SigmaType, SigmaValue)],
 ) -> Result<Value, EvalError> {
     let mut env = Env::new();
-    let mut depth = 0usize;
+    let mut depth = EvalDepth::default();
     let mut cost = CostAccumulator::recording_only();
     let mut trace = None;
     eval_expr(
@@ -157,21 +209,5 @@ pub fn reduce_expr_traced_with_cost(
     constants: &[(SigmaType, SigmaValue)],
     cost: &mut CostAccumulator,
 ) -> (Result<SigmaBoolean, EvalError>, Vec<TraceEntry>) {
-    let mut env = Env::new();
-    let mut depth = 0usize;
-    let mut trace = Some(Vec::new());
-    let result = eval::eval_script_expr(
-        expr,
-        ctx,
-        constants,
-        &mut env,
-        &mut depth,
-        cost,
-        &mut trace,
-        None,
-        &Default::default(),
-    );
-    let entries = trace.unwrap_or_default();
-    let sb_result = result.and_then(script_result);
-    (sb_result, entries)
+    evaluate_script(expr, ctx, constants, cost, true, None, &Default::default())
 }

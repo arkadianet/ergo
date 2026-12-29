@@ -1,7 +1,9 @@
 use super::*;
 use ergo_primitives::cost::{CostAccumulator, JitCost};
+use ergo_primitives::reader::VlqReader;
 use ergo_ser::ergo_box::{read_ergo_box, serialize_ergo_box};
 use ergo_ser::header::read_header;
+use ergo_ser::transaction::read_transaction;
 use ergo_validation::{ProtocolParams, TransactionContext, TxValidationCtx, TxValidationRules};
 use serde_json::Value;
 
@@ -22,6 +24,7 @@ fn sized_output_trees_pass_the_production_mempool_validator_with_exact_costs() {
         "../../../test-vectors/santa/transaction/v6/authored/sized-tree-output-bytes.json"
     ))
     .unwrap();
+    let mut refused = 0;
     for entry in fixture["entries"].as_array().unwrap() {
         let pre = &entry["preHeader"];
         let ctx = TransactionContext {
@@ -52,8 +55,30 @@ fn sized_output_trees_pass_the_production_mempool_validator_with_exact_costs() {
         );
         let tx_bytes = bytes(&entry["tx_bytes_hex"]);
         let mut cost = CostAccumulator::new(JitCost::from_block_cost(1_000_000).unwrap());
-        let result = ErgoValidator.validate(
-            &tx_bytes,
+        // The fixture judges the received form, as block validation does.
+        let mut reader = VlqReader::new(&tx_bytes).with_activated_script_version(3);
+        let received = match read_transaction(&mut reader) {
+            Ok(received) => received,
+            // Refused as read (see the fixture's JVM verdicts).
+            Err(error) => {
+                assert!(
+                    entry["name"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("output-declared-"),
+                    "{error}"
+                );
+                refused += 1;
+                continue;
+            }
+        };
+        let result = validate_parsed(
+            BlockFormTransaction {
+                id: ergo_ser::transaction::transaction_id(&received).unwrap(),
+                transaction: received,
+                bytes: tx_bytes.clone(),
+                group_elements: reader.take_group_elements(),
+            },
             &inputs,
             &Boxes(vec![]),
             &mut TxValidationCtx {
@@ -76,7 +101,7 @@ fn sized_output_trees_pass_the_production_mempool_validator_with_exact_costs() {
             validated.consumed_cost,
             entry["expected"]["cost"].as_u64().unwrap()
         );
-        let peeked = ErgoValidator.peek_structure(&tx_bytes).unwrap();
+        let peeked = ErgoValidator.peek_structure(&tx_bytes, 2).unwrap();
         assert_eq!(peeked.tx_id, validated.tx_id);
         assert_eq!(peeked.output_box_ids, validated.output_box_ids);
         let tx = read_transaction(&mut VlqReader::new(&tx_bytes)).unwrap();
@@ -89,4 +114,5 @@ fn sized_output_trees_pass_the_production_mempool_validator_with_exact_costs() {
         assert_eq!(&serialized[3..7], &[0x08, 0x02, 0x08, 0xd3]);
         assert_eq!(output.box_id().unwrap(), blake2b256(&serialized));
     }
+    assert_eq!(refused, 4);
 }

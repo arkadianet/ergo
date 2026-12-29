@@ -18,6 +18,9 @@ fn default_strength() -> u8 {
 #[serde(rename_all = "camelCase")]
 pub struct InitResponse {
     pub mnemonic: String,
+    /// Advice about the chosen password, only when it is weak.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 #[derive(Deserialize)]

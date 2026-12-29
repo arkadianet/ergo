@@ -10,6 +10,10 @@ use super::*;
 // §1.1 Block
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Most parts, written out, in the type of a `val`: no script reads whose
+/// types have more. The check is made at every `val`.
+const MAX_VAL_TYPE_PARTS: u64 = ergo_ser::sigma_type::MAX_TYPE_SIZE;
+
 pub(crate) fn assign_block(
     env: &TypeEnv,
     bindings: Vec<TypedExpr>,
@@ -43,29 +47,35 @@ pub(crate) fn assign_block(
                 format!("Variable {name} already defined ({name} = {prev:?}"),
             ));
         }
-        // SigmaTyper.scala:89-94; SType.scala:215-229 (v6.0.6):
-        // primitive ascriptions check the value's (possibly function) result type.
+        // The type written after a `val` has to be the type of its value, and the
+        // one after a `def f(args)` that of its result (SigmaTyper.scala of sigma
+        // 6.0.10). The parser gives such a `def` a lambda with a result type.
+        let is_fun_def = matches!(&body, TypedExpr::Lambda { given_res_type, .. }
+            if *given_res_type != SType::NoType);
         let expected_body = (explicit_type != SType::NoType).then_some(&explicit_type);
         let b1 = assign_type_expected(&cur_env, body, ctx, expected_body)?;
         let b1_tpe = node_tpe(&b1).clone();
-        let result_type = match &b1_tpe {
-            SType::SFunc { range, .. } => range.as_ref(),
+        let actual_type = match &b1_tpe {
+            SType::SFunc { range, .. } if is_fun_def => range,
             other => other,
         };
-        if matches!(
-            explicit_type,
-            SType::SBoolean
-                | SType::SByte
-                | SType::SShort
-                | SType::SInt
-                | SType::SLong
-                | SType::SBigInt
-                | SType::SString
-        ) && &explicit_type != result_type
-        {
+        match &explicit_type {
+            SType::NoType => {}
+            SType::STypeVar(name) => {
+                return Err(TyperError::typer(v_pos, format!("Unknown type {name}")))
+            }
+            declared if declared != actual_type => {
+                return Err(TyperError::typer(
+                    v_pos,
+                    format!("Expected type {declared:?}, but got {actual_type:?}"),
+                ))
+            }
+            _ => {}
+        }
+        if b1_tpe.written_size() > MAX_VAL_TYPE_PARTS {
             return Err(TyperError::typer(
                 v_pos,
-                format!("Expected type {explicit_type:?}, but got {b1_tpe:?}"),
+                format!("type of {name} has more than {MAX_VAL_TYPE_PARTS} parts"),
             ));
         }
         cur_env.insert(name.clone(), b1_tpe.clone());
@@ -128,7 +138,7 @@ pub(crate) fn assign_concrete_collection(
             )
         })?
     };
-    let tpe = SType::SColl(Box::new(t_item.clone()));
+    let tpe = SType::coll(t_item.clone());
     // SigmaTyper.scala:556: the rebuilt collection inherits `cc.sourceContext`.
     Ok(TypedExpr::ConcreteCollection {
         items: new_items,
@@ -223,8 +233,8 @@ pub(crate) fn assign_select(
         // `[T]() => Option[T]`).  When the method is applied, the enclosing Apply
         // consumes this Select and substitutes the params away.
         SType::SFunc {
-            dom: spec.dom_tail().to_vec(),
-            range: Box::new(spec.range.clone()),
+            dom: spec.dom_tail().to_vec().into(),
+            range: spec.range.clone().into(),
             tpe_params: spec.tpe_params.clone(),
         }
     };
@@ -308,7 +318,7 @@ pub(crate) fn assign_lambda(
     };
     let tpe = SType::SFunc {
         dom: args.iter().map(|(_, t)| t.clone()).collect(),
-        range: Box::new(result_type.clone()),
+        range: result_type.clone().into(),
         tpe_params: vec![],
     };
     Ok(TypedExpr::Lambda {
@@ -519,8 +529,11 @@ pub(crate) fn assign_bare_none(
             name: "none".into(),
         },
         args: vec![],
-        type_subst: vec![("T".into(), elem.as_ref().clone())],
+        type_subst: vec![("T".into(), (**elem).clone())],
         tpe: SType::SOption(elem.clone()),
         pos,
     })
 }
+
+#[cfg(test)]
+mod type_parts_tests {}

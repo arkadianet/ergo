@@ -1,10 +1,11 @@
-use ergo_primitives::digest::ModifierId;
+use ergo_primitives::digest::{Digest32, ModifierId};
 use ergo_primitives::reader::{ReadError, VlqReader};
 use ergo_primitives::writer::VlqWriter;
 
+use crate::ergo_box::ErgoBox;
 use crate::ergo_tree::DEFAULT_ACTIVATED_SCRIPT_VERSION;
 use crate::error::WriteError;
-use crate::transaction::{read_transaction, write_transaction, Transaction};
+use crate::transaction::{read_transaction, transaction_id, write_transaction, Transaction};
 
 /// A block's transactions section: the header it belongs to plus the
 /// non-empty ordered list of transactions. Authenticated by the header's
@@ -147,6 +148,20 @@ pub fn read_block_transactions_preamble(bytes: &[u8]) -> Result<(ModifierId, u8)
     Ok((header_id, wire_block_version(ver_or_count)))
 }
 
+/// Read only a block-transactions section's header id and how many transactions
+/// it says it has. Same marker rule as [`read_block_transactions_with_version`].
+pub fn read_block_transactions_count(bytes: &[u8]) -> Result<(ModifierId, u32), ReadError> {
+    let mut r = VlqReader::new(bytes);
+    let header_id = ModifierId::from_bytes(r.get_array::<32>()?);
+    let ver_or_count = r.get_u32_exact()?;
+    let count = if ver_or_count > MAX_TRANSACTIONS_IN_BLOCK {
+        r.get_u32_exact()?
+    } else {
+        ver_or_count
+    };
+    Ok((header_id, count))
+}
+
 /// Re-read a block-transactions section the node itself already accepted and
 /// persisted.
 ///
@@ -168,12 +183,27 @@ pub fn read_block_transactions_preamble(bytes: &[u8]) -> Result<(ModifierId, u8)
 /// `ergo_tree_bytes` and every identifier derived from them is unchanged — a
 /// reader of stored history sees the same raw `ergoTree` the reference serves.
 ///
+/// The limits on scripts and types do hold here, as in the Scala node, which
+/// reads its own store by the rules in force. A section an earlier version
+/// stored can therefore fail to read; its transactions then count as not
+/// stored, while its bytes, its header and the state built from it stay.
+///
 /// **Never call this on bytes received from a peer or a client.** Untrusted
 /// sections go through [`read_block_transactions`], whose gates are the
 /// consensus acceptance rules.
 pub fn read_stored_block_transactions(bytes: &[u8]) -> Result<BlockTransactions, ReadError> {
     let mut r = VlqReader::new(bytes).trusted();
     read_block_transactions(&mut r)
+}
+
+/// Read one transaction of a block from its own bytes, in the version context
+/// [`read_block_transactions`] reads the section of that block in.
+pub fn read_transaction_of_block(
+    bytes: &[u8],
+    block_version: u8,
+    header_id: &ModifierId,
+) -> Result<Transaction, ReadError> {
+    read_as_in_block(bytes, block_version, Some(header_id)).map(|(tx, _)| tx)
 }
 
 /// Group-element points per transaction in a block, index-aligned 1:1 with
@@ -195,6 +225,201 @@ pub fn read_block_transactions_with_group_elements(
 ) -> Result<(BlockTransactions, PerTxGroupElements), ReadError> {
     let (block_transactions, _block_version, group_elements) = read_block_transactions_inner(r)?;
     Ok((block_transactions, group_elements))
+}
+
+/// Read one transaction exactly as a section of a block of `block_version`
+/// would read it. The bytes must hold nothing else.
+pub fn read_transaction_as_in_block(
+    bytes: &[u8],
+    block_version: u8,
+) -> Result<Transaction, ReadError> {
+    read_as_in_block(bytes, block_version, None).map(|(tx, _)| tx)
+}
+
+fn read_as_in_block(
+    bytes: &[u8],
+    block_version: u8,
+    header_id: Option<&ModifierId>,
+) -> Result<(Transaction, Vec<[u8; 33]>), ReadError> {
+    let mut r = VlqReader::new(bytes);
+    enter_block_scope(&mut r, block_version, header_id);
+    let tx = read_transaction(&mut r)?;
+    if !r.is_empty() {
+        return Err(ReadError::InvalidData(format!(
+            "{} trailing bytes after transaction",
+            r.remaining()
+        )));
+    }
+    Ok((tx, r.take_group_elements()))
+}
+
+/// A transaction in the form a block carries: `transaction` was read from
+/// `bytes`, and writing it gives `bytes` again.
+#[derive(Debug, Clone)]
+pub struct BlockFormTransaction {
+    /// The transaction as a block section's reader returns it.
+    pub transaction: Transaction,
+    /// Its serialized form, as a block section carries it.
+    pub bytes: Vec<u8>,
+    /// Its id.
+    pub id: ModifierId,
+    /// The group elements met while reading, which validation checks to be
+    /// points of the curve.
+    pub group_elements: Vec<[u8; 33]>,
+}
+
+/// Why a transaction has no [`BlockFormTransaction`].
+#[derive(Debug, thiserror::Error)]
+pub enum BlockFormError {
+    /// The received bytes are not a transaction.
+    #[error("received transaction: {0}")]
+    Received(ReadError),
+    /// The given transaction cannot be written.
+    #[error("transaction cannot be written: {0}")]
+    Write(WriteError),
+    /// The written form cannot be read.
+    #[error("transaction cannot be put into a block: {0}")]
+    ReadBack(ReadError),
+    /// The written form is another transaction; names the part.
+    #[error("transaction cannot be put into a block as it is: {0}")]
+    Changed(&'static str),
+}
+
+/// The form a block of `block_version` gives `tx`: written, then read back.
+/// Fails when it does not read back as `tx`.
+pub fn block_form(
+    tx: &Transaction,
+    block_version: u8,
+) -> Result<BlockFormTransaction, BlockFormError> {
+    block_form_of_written(tx, write_to_vec(tx)?, block_version)
+}
+
+/// [`block_form`] of a transaction received outside a block, whose bytes are
+/// read under `activated_script_version` as Scala's pool and network layer do
+/// (`VersionContext.withVersions(activated, activated)`). Bytes after the
+/// transaction are dropped. Bytes already in their block form are read and
+/// written once.
+pub fn block_form_of_received(
+    bytes: &[u8],
+    activated_script_version: u8,
+    block_version: u8,
+) -> Result<BlockFormTransaction, BlockFormError> {
+    let mut r = VlqReader::new(bytes).with_activated_script_version(activated_script_version);
+    let received = read_transaction(&mut r).map_err(BlockFormError::Received)?;
+    let written = write_to_vec(&received)?;
+    // A section of this version is read in the same context, so reading the
+    // same bytes again would give the same transaction.
+    let same_context = (block_version as i8) >= INTERPRETER_60_BLOCK_VERSION as i8
+        && activated_script_version == block_version - 1;
+    if written == bytes && same_context {
+        let id = transaction_id(&received).map_err(BlockFormError::Write)?;
+        return Ok(BlockFormTransaction {
+            transaction: received,
+            bytes: written,
+            id,
+            group_elements: r.take_group_elements(),
+        });
+    }
+    block_form_of_written(&received, written, block_version)
+}
+
+fn block_form_of_written(
+    tx: &Transaction,
+    bytes: Vec<u8>,
+    block_version: u8,
+) -> Result<BlockFormTransaction, BlockFormError> {
+    let (read, group_elements) =
+        read_as_in_block(&bytes, block_version, None).map_err(BlockFormError::ReadBack)?;
+    if !write_to_vec(&read).is_ok_and(|again| again == bytes) {
+        return Err(BlockFormError::Changed("serialized form"));
+    }
+    let id = transaction_id(tx).map_err(BlockFormError::Write)?;
+    if !transaction_id(&read).is_ok_and(|read_id| read_id == id) {
+        return Err(BlockFormError::Changed("transaction id"));
+    }
+    if output_box_ids(tx, id)? != output_box_ids(&read, id)? {
+        return Err(BlockFormError::Changed("output box id"));
+    }
+    Ok(BlockFormTransaction {
+        transaction: read,
+        bytes,
+        id,
+        group_elements,
+    })
+}
+
+fn write_to_vec(tx: &Transaction) -> Result<Vec<u8>, BlockFormError> {
+    let mut w = VlqWriter::new();
+    write_transaction(&mut w, tx).map_err(BlockFormError::Write)?;
+    Ok(w.result())
+}
+
+fn output_box_ids(tx: &Transaction, id: ModifierId) -> Result<Vec<Digest32>, BlockFormError> {
+    tx.output_candidates
+        .iter()
+        .enumerate()
+        .map(|(index, output)| {
+            ErgoBox::new(output.clone(), id, index as u16)
+                .box_id()
+                .map_err(BlockFormError::Write)
+        })
+        .collect()
+}
+
+/// Reader context to restore after a block's transactions.
+struct BlockScope {
+    previous_activated: Option<Option<u8>>,
+    ambient_default: bool,
+}
+
+/// Put `r` in the version context a section of `block_version` parses its
+/// transactions in; see the comment in [`read_block_transactions_inner`].
+/// `header_id` matters only for the public testnet exception.
+fn enter_block_scope(
+    r: &mut VlqReader,
+    block_version: u8,
+    header_id: Option<&ModifierId>,
+) -> BlockScope {
+    let previous_activated = if (block_version as i8) >= INTERPRETER_60_BLOCK_VERSION as i8 {
+        let activated = if header_id
+            .is_some_and(|id| id.as_bytes() == &TESTNET_V7_TREE_IN_V4_BLOCK_HEADER_ID)
+        {
+            DEFAULT_ACTIVATED_SCRIPT_VERSION
+        } else {
+            block_version - 1
+        };
+        Some(r.set_activated_script_version(Some(activated)))
+    } else {
+        None
+    };
+    // An earlier block's transactions parse in the ambient context, which on the
+    // network and store paths is Scala's default `VersionContext`: activated 1,
+    // ErgoTree version 1. A reader with no context of its own takes that default
+    // for the section, so registers and context extensions meet the same type
+    // and data checks as the reference (no function types, the V5 embeddable
+    // table) and are re-encoded under the same version.
+    // https://github.com/ergoplatform/ergo/blob/v6.0.7/ergo-core/src/main/scala/org/ergoplatform/modifiers/history/BlockTransactions.scala#L184-L202
+    let ambient_default = previous_activated.is_none()
+        && r.activated_script_version().is_none()
+        && r.ergo_tree_version().is_none();
+    if ambient_default {
+        r.set_activated_script_version(Some(DEFAULT_ACTIVATED_SCRIPT_VERSION));
+        r.set_ergo_tree_version(Some(DEFAULT_ACTIVATED_SCRIPT_VERSION));
+    }
+    BlockScope {
+        previous_activated,
+        ambient_default,
+    }
+}
+
+fn leave_block_scope(r: &mut VlqReader, scope: BlockScope) {
+    if let Some(previous) = scope.previous_activated {
+        r.set_activated_script_version(previous);
+    }
+    if scope.ambient_default {
+        r.set_activated_script_version(None);
+        r.set_ergo_tree_version(None);
+    }
 }
 
 fn read_block_transactions_inner(
@@ -250,30 +475,7 @@ fn read_block_transactions_inner(
     // instead ("todo: public testnet bug with v7 tree included in v4 block,
     // remove after testnet relaunch"). Without it a testnet IBD wedges on that
     // block exactly as mainnet did on 545,684.
-    let previous_activated = if (block_version as i8) >= INTERPRETER_60_BLOCK_VERSION as i8 {
-        let activated = if header_id.as_bytes() == &TESTNET_V7_TREE_IN_V4_BLOCK_HEADER_ID {
-            DEFAULT_ACTIVATED_SCRIPT_VERSION
-        } else {
-            block_version - 1
-        };
-        Some(r.set_activated_script_version(Some(activated)))
-    } else {
-        None
-    };
-    // An earlier block's transactions parse in the ambient context, which on the
-    // network and store paths is Scala's default `VersionContext`: activated 1,
-    // ErgoTree version 1. A reader with no context of its own takes that default
-    // for the section, so registers and context extensions meet the same type
-    // and data checks as the reference (no function types, the V5 embeddable
-    // table) and are re-encoded under the same version.
-    // https://github.com/ergoplatform/ergo/blob/v6.0.7/ergo-core/src/main/scala/org/ergoplatform/modifiers/history/BlockTransactions.scala#L184-L202
-    let ambient_default = previous_activated.is_none()
-        && r.activated_script_version().is_none()
-        && r.ergo_tree_version().is_none();
-    if ambient_default {
-        r.set_activated_script_version(Some(DEFAULT_ACTIVATED_SCRIPT_VERSION));
-        r.set_ergo_tree_version(Some(DEFAULT_ACTIVATED_SCRIPT_VERSION));
-    }
+    let scope = enter_block_scope(r, block_version, Some(&header_id));
 
     // Discard any points read before the first transaction (header_id/count
     // carry none, but a reused reader could) so each per-tx Vec holds only that
@@ -297,13 +499,7 @@ fn read_block_transactions_inner(
         }
         Ok::<(), ReadError>(())
     })();
-    if let Some(previous) = previous_activated {
-        r.set_activated_script_version(previous);
-    }
-    if ambient_default {
-        r.set_activated_script_version(None);
-        r.set_ergo_tree_version(None);
-    }
+    leave_block_scope(r, scope);
     parsed?;
     Ok((
         BlockTransactions {
@@ -372,7 +568,9 @@ mod tests {
             // round-trip as a parsed body.
             body: Expr::Const {
                 tpe: SigmaType::SSigmaProp,
-                val: SigmaValue::SigmaProp(crate::sigma_value::SigmaBoolean::TrivialProp(true)),
+                val: SigmaValue::SigmaProp(
+                    crate::sigma_value::SigmaBoolean::TrivialProp(true).into(),
+                ),
             },
         }
     }
@@ -974,5 +1172,34 @@ mod tests {
                 assert!(result.is_err(), "{name}");
             }
         }
+    }
+
+    /// Every recorded mainnet transaction is already in the form a block
+    /// carries, so nothing changes for it.
+    #[test]
+    fn recorded_mainnet_transactions_are_in_block_form() {
+        let mut count = 0;
+        for json in [
+            include_str!("../../test-vectors/mainnet/blocks_417785_417800.json"),
+            include_str!("../../test-vectors/mainnet/blocks_700000_700010.json"),
+            include_str!("../../test-vectors/mainnet/blocks_844665_844680.json"),
+        ] {
+            let blocks: serde_json::Value = serde_json::from_str(json).unwrap();
+            for tx in blocks
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|block| block["transactions"].as_array().unwrap())
+            {
+                let bytes = hex::decode(tx["bytes"].as_str().unwrap()).unwrap();
+                for (activated, block_version) in [(1, 2), (2, 3), (3, 4)] {
+                    let form = block_form_of_received(&bytes, activated, block_version).unwrap();
+                    assert_eq!(form.bytes, bytes);
+                    assert_eq!(hex::encode(form.id.as_bytes()), tx["id"].as_str().unwrap());
+                }
+                count += 1;
+            }
+        }
+        assert!(count > 100, "{count}");
     }
 }

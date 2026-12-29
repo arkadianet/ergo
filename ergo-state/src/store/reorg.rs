@@ -22,6 +22,32 @@ use super::{
 };
 
 impl StateStore {
+    /// Lowest height [`Self::rollback_to`] can reach from the applied tip: the
+    /// rollback window, the pruning or snapshot boundary and the undo entries
+    /// still stored each limit it.
+    pub(crate) fn reorg_floor(&self) -> Result<u32, StateError> {
+        let sentinel = self.read_minimal_full_block_height()?;
+        let mut floor = self
+            .height
+            .saturating_sub(self.rollback_window)
+            .max(sentinel.saturating_sub(1));
+        let read_txn = self.db.begin_read()?;
+        match read_txn.open_table(UNDO_LOG) {
+            Ok(undo) => {
+                // Keys start with the big-endian height. Entries of the newest
+                // blocks can still be on their way to disk, never the oldest.
+                if let Some((key, _)) = undo.first()? {
+                    if let Some(height) = key.value().first_chunk::<4>() {
+                        floor = floor.max(u32::from_be_bytes(*height).saturating_sub(1));
+                    }
+                }
+            }
+            Err(redb::TableError::TableDoesNotExist(_)) => {}
+            Err(e) => return Err(e.into()),
+        }
+        Ok(floor.min(self.height))
+    }
+
     /// Roll the persistent state back to `target_height`.
     ///
     /// Three-phase: (1) pre-read all undo entries from `UNDO_LOG`

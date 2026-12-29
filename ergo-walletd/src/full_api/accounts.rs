@@ -197,7 +197,7 @@ pub(super) fn v1_error(
 pub(super) fn map_wallet_err(e: WalletAdminError) -> Response {
     use WalletAdminError as E;
     let (reason, message, detail): (Reason, &str, String) = match e {
-        E::NodeUnavailable(_) => (
+        E::NodeUnavailable(_) | E::SubmissionUnanswered(_) => (
             Reason::NodeUnavailable,
             "the node is unavailable",
             String::new(),

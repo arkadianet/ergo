@@ -152,17 +152,11 @@ impl StateStore {
         migrate_wallet: bool,
     ) -> Result<Self, StateError> {
         let t0 = std::time::Instant::now();
-        let db = Arc::new(
-            Database::builder()
-                .set_cache_size(redb_cache_bytes)
-                .set_repair_callback(|session| {
-                    info!(
-                        progress_pct = session.progress() * 100.0,
-                        "redb repair progress",
-                    );
-                })
-                .create(path)?,
-        );
+        let db = Arc::new(crate::open_with_repair_logging_and_cache(
+            path,
+            "state",
+            redb_cache_bytes,
+        )?);
         info!(
             elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0,
             "database create",
@@ -403,6 +397,11 @@ impl StateStore {
             ibd_blocks_since_flush: 0,
             ibd_flush_interval: 0,
             ad_proofs_apply_policy: super::AdProofsApplyPolicy::Regenerate,
+            ad_proofs_suffix_length: Some(super::ad_proofs::DEFAULT_AD_PROOFS_SUFFIX_LENGTH),
+            ad_proof_removal: Default::default(),
+            copy_removal: Default::default(),
+            pruned_removal: Default::default(),
+            deferred_commits: Default::default(),
             persist_pipeline: None,
             mode2_trust_first_epoch,
             init_launch_params: launch_params,

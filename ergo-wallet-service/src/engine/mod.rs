@@ -84,12 +84,13 @@ pub use chain::{
     WalletChainAccess,
 };
 pub use config::WalletEngineConfig;
-pub use keys::WalletBootService;
+pub use keys::{warn_of_other_key_files, WalletBootService};
 pub use mempool::{MempoolOverlay, NoopMempoolOverlay};
 pub use nonce_custody::{NonceBinding, NonceCustody, NonceRefusal, NONCE_HANDLE_PREFIX};
 pub use rescan::{
     recover_interrupted_rescan, BeginRescanError, RescanCoordinator, RescanJob, WalletRescanGuard,
 };
+pub(crate) use submit::map_send_error;
 pub use submit::{map_submit_error, TxSubmitError, TxSubmitter};
 
 /// Everything a [`WalletEngine`] is built from.
@@ -223,6 +224,20 @@ impl WalletEngine {
     /// creates, so the host can encrypt its database before a wallet exists.
     pub fn set_new_wallet_data_key(&mut self, key: [u8; 32]) {
         self.storage.write().set_new_wallet_data_key(key);
+    }
+
+    /// Name the key the host opened the wallet database with. Of several key
+    /// files, unlock then uses the one that holds it.
+    pub fn set_database_key(&mut self, key: [u8; 32]) {
+        self.storage.write().set_database_key(key);
+    }
+
+    /// Unlock with this key file, which the host chose among several.
+    pub fn use_key_file(
+        &mut self,
+        path: std::path::PathBuf,
+    ) -> Result<(), ergo_wallet::error::WalletError> {
+        self.storage.write().use_key_file(path)
     }
 
     /// Persist the unlock failed-attempt budget through `journal`, so a

@@ -73,14 +73,14 @@ fn int_const(v: i32) -> Expr {
 fn sigma_prop_const() -> Expr {
     Expr::Const {
         tpe: SigmaType::SSigmaProp,
-        val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true)),
+        val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true).into()),
     }
 }
 
 /// An empty `Coll[Byte]` constant — a valid `bytes` argument.
 fn byte_coll_const() -> Expr {
     Expr::Const {
-        tpe: SigmaType::SColl(Box::new(SigmaType::SByte)),
+        tpe: SigmaType::coll(SigmaType::SByte),
         val: SigmaValue::Coll(CollValue::Bytes(vec![])),
     }
 }

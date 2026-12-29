@@ -215,7 +215,8 @@ where
                 "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
-            stream.write_all(response.as_bytes()).unwrap();
+            // The client hangs up on a body it will not read.
+            let _ = stream.write_all(response.as_bytes());
         }
         seen
     });
@@ -356,7 +357,7 @@ fn a_node_with_no_usable_index_answers_none_not_an_error() {
 }
 
 #[test]
-fn addresses_used_asks_for_one_transaction_per_address() {
+fn addresses_used_asks_only_for_the_number_of_transactions() {
     let (url, handle) = serve_many(4, |path| {
         if path.starts_with("/blockchain/indexedHeight") {
             return (200, CAUGHT_UP.to_string());
@@ -364,7 +365,7 @@ fn addresses_used_asks_for_one_transaction_per_address() {
         if path.starts_with("/api/v1/indexer/status") {
             return (200, HEALTHY.to_string());
         }
-        assert!(path.ends_with("offset=0&limit=1"), "{path}");
+        assert!(path.ends_with("offset=0&limit=0"), "{path}");
         // The plain script has history, the reward script has none.
         if path.contains(
             &ergo_ser::address::encode_p2pk_from_pubkey(

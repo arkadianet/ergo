@@ -465,6 +465,17 @@ fn publish_tampered_candidate(
     handle: &MiningHandle,
     tamper: impl FnOnce(&mut Candidate),
 ) {
+    let difficulty = ergo_chain_spec::ChainSpec::devnet().difficulty;
+    publish_tampered_candidate_with(state, handle, &difficulty, tamper);
+}
+
+/// [`publish_tampered_candidate`] under another difficulty schedule.
+fn publish_tampered_candidate_with(
+    state: &NodeState,
+    handle: &MiningHandle,
+    difficulty: &ergo_chain_spec::DifficultyParams,
+    tamper: impl FnOnce(&mut Candidate),
+) {
     let spec = ergo_chain_spec::ChainSpec::devnet();
     let (mut candidate, mut work, _) = ergo_mining::candidate::generate_candidate(
         state.store.as_utxo().unwrap(),
@@ -475,7 +486,7 @@ fn publish_tampered_candidate(
         &spec.monetary,
         spec.reemission.as_ref(),
         None,
-        &spec.difficulty,
+        difficulty,
         &[],
         &std::collections::BTreeMap::new(),
         &spec.voting,
@@ -631,10 +642,10 @@ fn mine_and_apply(state: &mut NodeState, handle: &MiningHandle) -> [u8; 32] {
 
 /// Mine the next block on the applied tip with the production engine
 /// through the real mining handler, and check that it applies, is
-/// announced once before apply with its header and all three sections,
-/// is not announced again by apply, and has every announced id served.
+/// announced once after apply with its header and all three sections,
+/// is not announced before it, and has every announced id served.
 /// Returns its id.
-fn mine_announced_before_apply(
+fn mine_announced_after_apply(
     state: &mut NodeState,
     handle: &MiningHandle,
     queue: &SharedQueue,
@@ -655,15 +666,39 @@ fn mine_announced_before_apply(
         (mined.id, height)
     );
     assert_eq!(
-        probed.before_apply,
+        probed.after_apply,
         stored_inventory(state, mined.id),
-        "height {height}: the header and every section are announced before apply"
+        "height {height}: the header and every section are announced after apply"
     );
     assert!(
-        probed.after_apply.is_empty(),
-        "height {height}: apply must not announce it again: {:?}",
-        probed.after_apply
+        probed.before_apply.is_empty(),
+        "height {height}: nothing is announced before apply: {:?}",
+        probed.before_apply
     );
-    assert_announced_ids_served(state, &probed.before_apply);
+    assert_announced_ids_served(state, &probed.after_apply);
     mined.id
+}
+
+fn named_devnet_node(dir: &Path, name: &str) -> (NodeState, MiningHandle) {
+    let path = dir.join(name);
+    std::fs::create_dir(&path).unwrap();
+    devnet_node(&path)
+}
+
+/// Open the UTXO node below `path` again, as a restart does.
+fn reopened_node(path: &Path, difficulty: ergo_chain_spec::DifficultyParams) -> NodeState {
+    let spec = ergo_chain_spec::ChainSpec::devnet();
+    let mut store = StateStore::open_with_cache_launch_voting(
+        &path.join("state.redb"),
+        StateStore::DEFAULT_CACHE_BYTES,
+        ergo_validation::scala_launch_for_network(spec.network),
+        spec.voting,
+    )
+    .unwrap();
+    store.set_difficulty_params(difficulty.clone());
+    let mut state = make_state_with_store(store);
+    state.executor = SyncExecutor::new(ProtocolParams::mainnet_default(), difficulty);
+    state.executor.hydrate_from_store(&state.store).unwrap();
+    state.executor.hydrate_block_context(&state.store).unwrap();
+    state
 }

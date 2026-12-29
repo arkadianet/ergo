@@ -39,11 +39,12 @@ use tracing::{info, warn};
 use crate::error::IndexerError;
 use crate::segment::Segment;
 use crate::segment_buffer::{append_box_entry, flip_box_segment_entry, flush_staged_spills};
-use crate::ser::boxes::deserialize_indexed_box;
+use crate::ser::boxes::decode_box_row;
 use crate::spill::{SpillTable, Staged, TemplateSpills, TokenSpills};
 use crate::store::meta as meta_io;
 use crate::store::tables::{
-    INDEXED_BOX, INDEXED_TEMPLATE, INDEXED_TOKEN, NUMERIC_BOX, TEMPLATE_SEGMENTS, TOKEN_SEGMENTS,
+    INDEXED_BOX, INDEXED_TEMPLATE, INDEXED_TOKEN, INDEXED_TX, NUMERIC_BOX, RECEIVED_SCRIPTS,
+    TEMPLATE_SEGMENTS, TOKEN_SEGMENTS,
 };
 use crate::store::IndexerStore;
 use crate::template::{
@@ -308,6 +309,8 @@ fn rebuild_box_chunk(
     {
         let num_box_table = write_txn.open_table(NUMERIC_BOX)?;
         let box_table = write_txn.open_table(INDEXED_BOX)?;
+        let tx_table = write_txn.open_table(INDEXED_TX)?;
+        let script_table = write_txn.open_table(RECEIVED_SCRIPTS)?;
         let mut template_table = write_txn.open_table(INDEXED_TEMPLATE)?;
         let mut token_table = write_txn.open_table(INDEXED_TOKEN)?;
         let mut template_spills = SpillTable::<TemplateSpills>::open(&write_txn)?;
@@ -327,12 +330,12 @@ fn rebuild_box_chunk(
                     detail: format!("rebuild: NUMERIC_BOX has no box_id for global_index {gi}"),
                 });
             };
-            let rec = match read_box(&box_table, &box_id, gi) {
+            let rec = match read_box(&box_table, &box_id, &tx_table, Some(&script_table), gi) {
                 Ok(rec) => rec,
-                Err(IndexerError::DbDecode { .. }) => {
-                    // Degrade-not-halt FALLBACK: a stored row that even the
-                    // trusted/lenient reader cannot decode is genuine primary-row
-                    // corruption (not a tolerable secondary drift). Skip THIS one
+                Err(IndexerError::DbDecode { .. } | IndexerError::BoxUnreadable { .. }) => {
+                    // Degrade-not-halt FALLBACK: a stored row the lenient reader
+                    // cannot decode is primary-row corruption, or a box that does
+                    // not read. Skip THIS one
                     // box so the rebuild still completes — its template/token
                     // segment entries are omitted (the box keeps its address-index
                     // entry). read_box already logged the offending gi+box_id; the
@@ -405,6 +408,8 @@ pub(crate) fn read_box_id(
 pub(crate) fn read_box(
     box_table: &impl ReadableTable<&'static [u8], &'static [u8]>,
     box_id: &Digest32,
+    txs: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    scripts: Option<&impl ReadableTable<&'static [u8], &'static [u8]>>,
     gi: u64,
 ) -> Result<IndexedErgoBox, IndexerError> {
     let Some(g) = box_table.get(box_id.as_bytes().as_slice())? else {
@@ -415,21 +420,26 @@ pub(crate) fn read_box(
             ),
         });
     };
-    deserialize_indexed_box(g.value()).map_err(|e| {
-        // The deserializer is lenient about already-validated stored boxes
-        // (high-version opaque trees included), so a failure here is genuine
-        // primary-row corruption — name the offending box so it is actionable
-        // without re-running a 50M-box scan to find it.
+    decode_box_row(
+        "rebuild_read_box",
+        box_id,
+        g.value(),
+        txs,
+        scripts,
+        None,
+        None,
+    )
+    .inspect_err(|e| {
+        // The decoder is lenient about already-validated stored boxes
+        // (high-version opaque trees included), so a failure here is primary-row
+        // corruption, or a box that does not read.
+        // Name the box, so that it can be found without another scan.
         tracing::error!(
             gi,
             box_id = %hex::encode(box_id.as_bytes()),
             error = %e,
             "secondary-index rebuild: INDEXED_BOX row failed to decode",
         );
-        IndexerError::DbDecode {
-            context: "rebuild_read_box",
-            source: e,
-        }
     })
 }
 
@@ -505,7 +515,7 @@ mod tests {
             constants: vec![],
             body: Expr::Const {
                 tpe: SigmaType::SSigmaProp,
-                val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true)),
+                val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true).into()),
             } as Body,
         }
     }

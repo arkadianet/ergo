@@ -152,6 +152,11 @@ every pull request. The suite and its runner are pinned by commit in that script
 The runner grades six of the suite's seven tiers; it has no transaction tier yet.
 To move a pin, change it, run the script, and commit the change alone.
 
+The pinned suite expects the answers of Scala node 6.0.7. Where 6.0.9 answers in
+another way, `test-vectors/santa/scala-6.0.9.json` names the entry, the reason and the
+answer of 6.0.9. The check needs exactly that answer, and fails when a listed entry no
+longer gives it. Once a pinned suite follows 6.0.9 itself, remove the list.
+
 ## Cutting a release
 
 To cut a release, update the workspace version and changelog, merge the change,
@@ -161,6 +166,15 @@ validation. Tool versions are in `rust-toolchain.toml` (stable compiler) and
 `.github/ci-tools.toml` (auditors, nextest and the tested fuzz nightly).
 Dependabot proposes Cargo and immutable GitHub Action pin updates. Review tool
 version changes and rerun the gates before committing them.
+
+Peers learn two versions in the handshake. The node's own release is part of the
+default agent name (`ergo-rust/0.18.0`) and comes from
+`[workspace.package].version`, so it needs no step of its own. The protocol
+version is that of the newest Scala release whose new rules this node contains:
+when a release adds the rules of a newer one, raise `Version::CURRENT` in
+`ergo-p2p/src/handshake.rs` and the Scala version in the introduction of
+[compatibility.md](compatibility.md). A test compares the two. Before raising it,
+check what the new Scala release does with a peer's version.
 
 Local helper validation requires Python 3.11 or later:
 

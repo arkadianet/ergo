@@ -1,6 +1,7 @@
 //! Read-side wallet queries: the compat balances / addresses / boxes /
 //! transactions reads and the native `/api/v1/wallet` reads.
 
+use ergo_wallet_protocol::scala::query::TransactionFilter;
 use ergo_wallet_protocol::scala::types::{
     Page, TokenBalance, WalletAddressList, WalletBalances, WalletBoxesPage, WalletTransactionEntry,
     WalletTransactionsPage,
@@ -338,9 +339,29 @@ impl WalletEngine {
         Ok(super::dto::paginate_boxes(unspent, page))
     }
 
-    pub fn transactions(&self, page: Page) -> Result<WalletTransactionsPage, WalletAdminError> {
+    /// The inclusion heights `filter` asks for at the height the wallet has
+    /// scanned.
+    fn listed_heights(
+        &self,
+        filter: &TransactionFilter,
+    ) -> Result<std::ops::RangeInclusive<u32>, WalletAdminError> {
+        let current = self
+            .chain
+            .wallet_scan_height()
+            .map_err(|e| WalletAdminError::Internal(e.to_string()))?;
+        filter
+            .heights(current)
+            .map_err(|e| WalletAdminError::BadRequest(e.into()))
+    }
+
+    pub fn transactions(
+        &self,
+        page: Page,
+        filter: TransactionFilter,
+    ) -> Result<WalletTransactionsPage, WalletAdminError> {
         self.require_valid_scan()?;
-        let all = if let Some(service) = self.service.as_deref() {
+        let heights = self.listed_heights(&filter)?;
+        let mut all = if let Some(service) = self.service.as_deref() {
             service
                 .transactions()
                 .map_err(|e| WalletAdminError::Internal(e.to_string()))?
@@ -352,6 +373,7 @@ impl WalletEngine {
             read.all_transactions()
                 .map_err(|e| WalletAdminError::Internal(e.to_string()))?
         };
+        all.retain(|tx| heights.contains(&tx.block_height));
         Ok(super::dto::paginate_transactions(all, page))
     }
 
@@ -387,8 +409,10 @@ impl WalletEngine {
         &self,
         scan_id: u32,
         page: Page,
+        filter: TransactionFilter,
     ) -> Result<WalletTransactionsPage, WalletAdminError> {
         self.require_valid_scan()?;
+        let heights = self.listed_heights(&filter)?;
         // Payments scan (10): the wallet's own transactions, served from
         // WALLET_TXS. (Approximate Scala parity: Scala filters by per-tx scan
         // tags, where pure miner-reward receipts carry MiningScanId (9), not 10 —
@@ -401,13 +425,16 @@ impl WalletEngine {
                 .store
                 .read()
                 .map_err(|e| WalletAdminError::Internal(e.to_string()))?;
-            let all = read
+            let mut all = read
                 .all_transactions()
                 .map_err(|e| WalletAdminError::Internal(e.to_string()))?;
+            all.retain(|tx| heights.contains(&tx.block_height));
             Ok(super::dto::paginate_transactions(all, page))
         } else {
             match u16::try_from(scan_id) {
-                Ok(id) => super::scan::scan_transactions_impl(self.store.as_ref(), id, page),
+                Ok(id) => {
+                    super::scan::scan_transactions_impl(self.store.as_ref(), id, page, &heights)
+                }
                 // Scan ids are u16 (Scala Short); anything larger can't match.
                 Err(_) => Ok(WalletTransactionsPage::default()),
             }

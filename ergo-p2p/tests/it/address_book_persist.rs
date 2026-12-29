@@ -189,8 +189,7 @@ fn corruption_renames_and_starts_fresh() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("peers.redb");
 
-    // Corrupt both commit-slot checksums in a real redb file. Short garbage
-    // is an I/O/invalid-input error in redb 4 and must not be quarantined.
+    // Corrupt both commit-slot checksums in a real redb file.
     drop(AddressBook::open_at_with_cache(&path, 1024 * 1024).unwrap());
     let mut bytes = std::fs::read(&path).unwrap();
     bytes[176] ^= 0xff; // slot 0 checksum: 64 + 112
@@ -448,12 +447,130 @@ fn future_redb_file_versions_are_preserved_even_when_upstream_calls_them_corrupt
 }
 
 #[test]
-fn malformed_short_file_io_error_preserves_original_without_quarantine() {
+fn a_file_that_is_no_database_is_kept_under_another_name() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("peers.redb");
     let bytes = b"not a redb file at all, just bytes";
     std::fs::write(&path, bytes).unwrap();
-    assert!(AddressBook::open_at_with_cache(&path, 1024 * 1024).is_err());
-    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    let book = AddressBook::open_at_with_cache(&path, 1024 * 1024).unwrap();
+    assert!(book.load_all(false).unwrap().peers.is_empty());
+    assert_eq!(std::fs::read(moved_aside(dir.path())).unwrap(), bytes);
+}
+
+/// The one damaged file that was renamed in `dir`.
+fn moved_aside(dir: &std::path::Path) -> std::path::PathBuf {
+    let names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.to_string_lossy().contains("peers.redb.corrupt-"))
+        .collect();
+    assert_eq!(names.len(), 1, "{names:?}");
+    names.into_iter().next().unwrap()
+}
+
+/// Damage of every kind an interrupted copy or a bad disk leaves behind.
+#[test]
+fn any_damage_to_the_file_starts_a_fresh_book() {
+    use ergo_p2p::address_book::set_aside_if_damaged;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("peers.redb");
+    let peers = 200u8;
+    {
+        let book = AddressBook::open_at_with_cache(&path, 1024 * 1024).unwrap();
+        for host in 1..=peers {
+            book.add_known(sock(8, 8, 4, host, 9030), PeerOrigin::Gossip)
+                .unwrap();
+        }
+    }
+    let good = std::fs::read(&path).unwrap();
+    let damaged = |edit: &dyn Fn(&mut Vec<u8>)| {
+        let mut bytes = good.clone();
+        edit(&mut bytes);
+        bytes
+    };
+    let mut cases = vec![
+        damaged(&|bytes| bytes.truncate(bytes.len() / 2)),
+        damaged(&|bytes| bytes.truncate(100)),
+        damaged(&|bytes| bytes[..4096].fill(0)),
+        damaged(&|bytes| bytes[4096..].fill(0)),
+        damaged(&|bytes| bytes[4096..].fill(0xa5)),
+    ];
+    for page in 1..(good.len() / 4096) {
+        if good[page * 4096..][..4096].iter().any(|byte| *byte != 0) {
+            cases.push(damaged(&|bytes| bytes[page * 4096..][..4096].fill(0xa5)));
+        }
+    }
+    for (case, bytes) in cases.iter().enumerate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("peers.redb");
+        std::fs::write(&path, bytes).unwrap();
+        // The check before startup may leave deeper damage to the open.
+        set_aside_if_damaged(&path).unwrap();
+        let book = AddressBook::open_at_with_cache(&path, 1024 * 1024).unwrap();
+        let restored = book.load_all(false).unwrap().peers.len();
+        assert!(
+            restored == 0 || restored == usize::from(peers),
+            "case {case}: {restored} peers"
+        );
+        book.add_known(sock(9, 9, 9, 9, 9030), PeerOrigin::Gossip)
+            .unwrap();
+        assert_eq!(book.load_all(false).unwrap().peers.len(), restored + 1);
+    }
+}
+
+#[test]
+fn a_good_or_missing_file_is_not_moved_aside() {
+    use ergo_p2p::address_book::set_aside_if_damaged;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("peers.redb");
+    assert_eq!(set_aside_if_damaged(&path).unwrap(), None);
+    drop(AddressBook::open_at_with_cache(&path, 1024 * 1024).unwrap());
+    assert_eq!(set_aside_if_damaged(&path).unwrap(), None);
+    // Somebody else holds it. Windows then refuses to read it at all.
+    let book = AddressBook::open_at_with_cache(&path, 1024 * 1024).unwrap();
+    let held = set_aside_if_damaged(&path);
+    assert!(
+        matches!(held, Ok(None)) || (cfg!(windows) && held.is_err()),
+        "{held:?}"
+    );
+    drop(book);
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_book_is_private_and_an_existing_one_keeps_its_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode =
+        |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("peers.redb");
+    drop(AddressBook::open_at_with_cache(&path, 1024 * 1024).unwrap());
+    assert_eq!(mode(&path), 0o600);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    drop(AddressBook::open_at_with_cache(&path, 1024 * 1024).unwrap());
+    assert_eq!(mode(&path), 0o644);
+}
+
+#[test]
+fn rows_written_without_waiting_for_the_disk_survive_a_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("peers.redb");
+    let peers: Vec<_> = (1..=100).map(|host| sock(8, 8, 8, host, 9030)).collect();
+    {
+        let book = AddressBook::open_at_with_cache(&path, 1024 * 1024).unwrap();
+        for addr in &peers {
+            book.add_known(*addr, PeerOrigin::Gossip).unwrap();
+        }
+        book.mark_failure(peers[7], SystemTime::now()).unwrap();
+    }
+    let book = AddressBook::open_at_with_cache(&path, 1024 * 1024).unwrap();
+    let restored = book.load_all(false).unwrap().peers;
+    assert_eq!(restored.len(), peers.len());
+    let failed: Vec<_> = restored
+        .iter()
+        .filter(|peer| peer.consecutive_failures > 0)
+        .map(|peer| peer.addr)
+        .collect();
+    assert_eq!(failed, [peers[7]]);
 }

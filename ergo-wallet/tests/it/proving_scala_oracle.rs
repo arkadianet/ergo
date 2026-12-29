@@ -150,7 +150,7 @@ fn parse_prove_dht_raw(raw_hex: &str) -> SigmaBoolean {
         r.remaining()
     );
     match val {
-        SigmaValue::SigmaProp(sb @ SigmaBoolean::ProveDHTuple { .. }) => sb,
+        SigmaValue::SigmaProp(sb) if matches!(*sb, SigmaBoolean::ProveDHTuple { .. }) => *sb,
         other => panic!("expected SigmaProp(ProveDHTuple), got {other:?}"),
     }
 }

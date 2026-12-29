@@ -15,6 +15,13 @@ pub(crate) const INDEXED_TEMPLATE: TableDefinition<&[u8], &[u8]> =
 pub(crate) const INDEXED_TOKEN: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("indexed_token");
 
+/// Script bytes a box is filed under where they are not the serialized ones,
+/// keyed by box id. A row is added when the box is spent or rolled back and
+/// removed with the box. The table is created by the first block applied, so an
+/// index from an earlier version may not have it.
+pub(crate) const RECEIVED_SCRIPTS: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("received_scripts");
+
 pub(crate) const NUMERIC_BOX: TableDefinition<&[u8], &[u8]> = TableDefinition::new("numeric_box");
 pub(crate) const NUMERIC_TX: TableDefinition<&[u8], &[u8]> = TableDefinition::new("numeric_tx");
 

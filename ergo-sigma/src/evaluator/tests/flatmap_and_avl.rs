@@ -33,7 +33,7 @@ fn flatmap_charges_peritemcost_over_output_length() {
     fn cost_of(e: &Expr) -> u64 {
         let cx = ReductionContext::minimal(0, 0);
         let mut env = Env::new();
-        let mut depth = 0usize;
+        let mut depth = EvalDepth::default();
         let mut acc = CostAccumulator::recording_only();
         let mut trace = None;
         eval_expr(e, &cx, &[], &mut env, &mut depth, &mut acc, &mut trace).unwrap();
@@ -77,7 +77,7 @@ fn flatmap_flattens_coll_short_body() {
     let coll = const_coll_int(vec![1, 2]);
     // body: i => Coll[Short](9, 9)  (independent of i)
     let short_coll = Expr::Const {
-        tpe: SigmaType::SColl(Box::new(SigmaType::SShort)),
+        tpe: SigmaType::coll(SigmaType::SShort),
         val: SigmaValue::Coll(CollValue::Values(vec![
             SigmaValue::Short(9),
             SigmaValue::Short(9),
@@ -111,7 +111,7 @@ fn flatmap_empty_receiver_recovers_output_type_from_const_body() {
     // the body's static type — NOT the legacy Coll[Byte].
     let empty = const_coll_int(vec![]);
     let long_body = Expr::Const {
-        tpe: SigmaType::SColl(Box::new(SigmaType::SLong)),
+        tpe: SigmaType::coll(SigmaType::SLong),
         val: SigmaValue::Coll(CollValue::Values(vec![SigmaValue::Long(7)])),
     };
     let func = op(
@@ -212,7 +212,7 @@ fn eval_flat_map(
         ctx,
         &[],
         &mut Env::new(),
-        &mut 0,
+        &mut EvalDepth::default(),
         &mut cost,
         &mut None,
     );
@@ -223,7 +223,7 @@ fn eval_flat_map(
 fn flatmap_copies_typed_results_without_boxing_their_elements() {
     use ergo_ser::sigma_value::CollValue;
     let coll = |tpe: SigmaType, values: Vec<SigmaValue>| Expr::Const {
-        tpe: SigmaType::SColl(Box::new(tpe)),
+        tpe: SigmaType::coll(tpe),
         val: SigmaValue::Coll(CollValue::Values(values)),
     };
     let property = |type_id: u8, method_id: u8, opcode: u8| {
@@ -274,19 +274,25 @@ fn flatmap_copies_typed_results_without_boxing_their_elements() {
             "Coll[SigmaProp]",
             coll(
                 SigmaType::SSigmaProp,
-                vec![SigmaValue::SigmaProp(proved.clone()); n],
+                vec![SigmaValue::SigmaProp(proved.clone().into()); n],
             ),
-            Value::CollSigmaProp(vec![proved; 2 * n]),
+            Value::CollSigmaProp(vec![proved.into(); 2 * n].into()),
         ),
         (
             "SELF.tokens",
             property(99, 8, 0xA7),
-            Value::Tokens(self_box.tokens.repeat(2)),
+            Value::Tokens(self_box.tokens.repeat(2).into()),
         ),
         (
             "CONTEXT.headers",
             property(101, 2, 0xFE),
-            Value::CollHeader([&headers[..], &headers[..]].concat()),
+            Value::CollHeader(
+                headers
+                    .iter()
+                    .chain(&headers)
+                    .map(|h| h.clone().into())
+                    .collect(),
+            ),
         ),
     ];
     for (name, body, expected) in cases {
@@ -313,11 +319,7 @@ fn flatmap_output_cost_is_charged_before_the_output_is_built() {
     );
     let ((built, total), unpacked) = unpacked_while(|| eval_flat_map(&expr, &ctx, None));
     assert_eq!(collection_len(&built.unwrap(), &ctx), 6_400);
-    assert_eq!(
-        unpacked,
-        64 + 6_400,
-        "building a box output unpacks every lazy result"
-    );
+    assert_eq!(unpacked, 64, "the output shares the boxes of each result");
     // The flatMap charge comes last, so one unit less fails on that charge.
     let ((rejected, _), unpacked) = unpacked_while(|| eval_flat_map(&expr, &ctx, Some(total - 1)));
     assert!(
@@ -406,15 +408,13 @@ fn flatmap_mixed_carrier_fixture_results_are_flat() {
             _ => None,
         }
     }
-    let pair =
-        |id: Vec<u8>, amount| Value::Tuple(vec![Value::CollBytes(id.into()), Value::Long(amount)]);
+    let pair = |id: Vec<u8>, amount| {
+        Value::Tuple(vec![Value::CollBytes(id.into()), Value::Long(amount)].into())
+    };
     let pairs = |items| {
         Value::CollGeneric(
             items,
-            Box::new(SigmaType::STuple(vec![
-                SigmaType::SColl(Box::new(SigmaType::SByte)),
-                SigmaType::SLong,
-            ])),
+            SigmaType::tuple(vec![SigmaType::coll(SigmaType::SByte), SigmaType::SLong]).into(),
         )
     };
     // HEIGHT is 0: x == HEIGHT yields the 32-byte id, x == 1 a one-byte id.
@@ -434,19 +434,19 @@ fn flatmap_mixed_carrier_fixture_results_are_flat() {
         ),
         (
             "flatmap-mixed-box-generic-first",
-            Value::CollBox(vec![Value::SelfBox, Value::SelfBox]),
+            Value::CollBox(vec![Value::SelfBox, Value::SelfBox].into()),
         ),
         (
             "flatmap-mixed-box-specialized-first",
-            Value::CollBox(vec![Value::SelfBox, Value::SelfBox]),
+            Value::CollBox(vec![Value::SelfBox, Value::SelfBox].into()),
         ),
         (
             "flatmap-box-input-lazy-first",
-            Value::CollBox(vec![input.clone(), Value::SelfBox]),
+            Value::CollBox(vec![input.clone(), Value::SelfBox].into()),
         ),
         (
             "flatmap-box-input-materialized-first",
-            Value::CollBox(vec![Value::SelfBox, input]),
+            Value::CollBox(vec![Value::SelfBox, input].into()),
         ),
     ];
     let fixture: serde_json::Value = serde_json::from_str(include_str!(
@@ -482,7 +482,8 @@ fn avltree_update_digest_accepts_any_length() {
     // 3-byte, empty, and 40-byte digests are all stored verbatim (no validation).
     for new_digest in [vec![1u8, 2, 3], vec![], vec![0xAB; 40], vec![0x05; 33]] {
         let expr = avl_method(base(), 15, vec![const_bytes(new_digest.clone())]);
-        match eval_to_value(&expr, &ctx, &[]).unwrap() {
+        let updated = eval_to_value(&expr, &ctx, &[]).unwrap();
+        match crate::evaluator::opcodes::method_call::with_own_digest(updated) {
             Value::AvlTree(avl) => {
                 assert_eq!(
                     avl.digest, new_digest,
@@ -586,7 +587,7 @@ fn avltree_update_digest_operations_fixed_cost_invariant() {
     let ctx = ReductionContext::minimal(0, 0);
     let cost_of = |e: &Expr| {
         let mut env = Env::new();
-        let mut depth = 0usize;
+        let mut depth = EvalDepth::default();
         let mut acc = CostAccumulator::recording_only();
         let mut trace = None;
         eval_expr(e, &ctx, &[], &mut env, &mut depth, &mut acc, &mut trace).unwrap();
@@ -701,18 +702,18 @@ fn avl_wrong_length_keys_keep_verdict_and_cost() {
     }
 
     let bytes_val = |b: &[u8]| SigmaValue::Coll(CollValue::Bytes(b.to_vec()));
-    let bytes_ty = || SigmaType::SColl(Box::new(SigmaType::SByte));
+    let bytes_ty = || SigmaType::coll(SigmaType::SByte);
     let keys_arg = |keys: &[Vec<u8>]| Expr::Const {
-        tpe: SigmaType::SColl(Box::new(bytes_ty())),
+        tpe: SigmaType::coll(bytes_ty()),
         val: SigmaValue::Coll(CollValue::Values(
             keys.iter().map(|k| bytes_val(k)).collect(),
         )),
     };
     let entries_arg = |keys: &[Vec<u8>]| Expr::Const {
-        tpe: SigmaType::SColl(Box::new(SigmaType::STuple(vec![bytes_ty(), bytes_ty()]))),
+        tpe: SigmaType::coll(SigmaType::tuple(vec![bytes_ty(), bytes_ty()])),
         val: SigmaValue::Coll(CollValue::Values(
             keys.iter()
-                .map(|k| SigmaValue::Tuple(vec![bytes_val(k), bytes_val(&[0x77; 4])]))
+                .map(|k| SigmaValue::Tuple(vec![bytes_val(k), bytes_val(&[0x77; 4])].into()))
                 .collect(),
         )),
     };

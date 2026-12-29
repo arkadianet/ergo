@@ -7,7 +7,10 @@ use ergo_primitives::{digest::Digest32, reader::VlqReader, writer::VlqWriter};
 use ergo_ser::opcode::Expr;
 use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata};
 
-use super::tables::{INDEXED_BOX, INDEXED_TEMPLATE, INDEXED_TOKEN, INDEXER_UNDO, NUMERIC_BOX};
+use super::boxes::received_scripts;
+use super::tables::{
+    INDEXED_BOX, INDEXED_TEMPLATE, INDEXED_TOKEN, INDEXED_TX, INDEXER_UNDO, NUMERIC_BOX,
+};
 use super::{meta, segment::read_spill_in, template::read_template_in};
 use crate::error::IndexerError;
 use crate::rebuild::{read_box, read_box_id};
@@ -89,6 +92,7 @@ fn migrate_controlled(
     {
         let old_tokens = read.open_table(INDEXED_TOKEN)?;
         let boxes = read.open_table(INDEXED_BOX)?;
+        let txs = read.open_table(INDEXED_TX)?;
         let mut tokens = write.open_table(INDEXED_TOKEN)?;
         let mut writer = VlqWriter::new();
         for row in old_tokens.iter()? {
@@ -106,7 +110,16 @@ fn migrate_controlled(
             let box_id = token
                 .creating_box_id
                 .ok_or_else(|| invalid("token has no issuing box"))?;
-            let issuing_box = read_box(&boxes, &box_id, 0)?;
+            let issuing_box =
+                match read_box(&boxes, &box_id, &txs, received_scripts(&read)?.as_ref(), 0) {
+                    Ok(issuing_box) if !issuing_box.box_data.candidate.registers_unread() => {
+                        issuing_box
+                    }
+                    // Its registers are not read here; the metadata stays as
+                    // indexed when the box was created.
+                    Ok(_) | Err(IndexerError::BoxUnreadable { .. }) => continue,
+                    Err(error) => return Err(error),
+                };
             let regs = issuing_box.box_data.candidate.additional_registers();
             let name = Some(decode_name_r4(regs));
             let description = Some(decode_description_r5(regs));
@@ -405,13 +418,18 @@ fn scan_box_range(
     let range_end = range.end;
     let numeric = read.open_table(NUMERIC_BOX)?;
     let boxes = read.open_table(INDEXED_BOX)?;
+    let txs = read.open_table(INDEXED_TX)?;
+    let scripts = received_scripts(read)?;
     let mut additions = TemplateAdditions::new();
     let mut affected_boxes = 0_u64;
     for gi in range {
         check()?;
         let box_id = read_box_id(&numeric, gi)?
             .ok_or_else(|| invalid(format!("missing global box index {gi}")))?;
-        let record = read_box(&boxes, &box_id, gi)?;
+        let record = match read_box(&boxes, &box_id, &txs, scripts.as_ref(), gi) {
+            Err(IndexerError::BoxUnreadable { .. }) => continue,
+            read => read?,
+        };
         let index = i64::try_from(gi).map_err(|_| invalid("box index exceeds i64"))?;
         if record.global_index != index {
             return Err(invalid(format!("box global index differs at {gi}")));

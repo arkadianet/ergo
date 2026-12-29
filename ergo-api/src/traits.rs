@@ -13,6 +13,7 @@ use ergo_ser::ergo_box::ErgoBox;
 use ergo_wallet_protocol::chain as wallet_chain_wire;
 
 use crate::compat::types::{ScalaFullBlock, ScalaTransactionInput};
+use crate::pool_outputs::PoolOutputIndex;
 use crate::types::{
     ApiHealth, ApiHost, ApiIdentity, ApiInfo, ApiMempoolSummary, ApiMempoolTransaction,
     ApiMempoolTransactions, ApiPeer, ApiRecentBlock, ApiStatus, ApiSyncGauges, ApiSyncStatus,
@@ -128,6 +129,9 @@ pub enum WalletChainError {
     Unsupported,
     #[error("the wallet chain submission is overloaded: {0}")]
     Overloaded(String),
+    /// The node has no applied block to answer from yet.
+    #[error("the node is not ready: {0}")]
+    NotReady(String),
     /// The spending context does not fit its wire budget.
     #[error("the spending context exceeds its wire budget: {0}")]
     SpendingContextOverBudget(String),
@@ -757,12 +761,19 @@ pub trait MempoolView: Send + Sync {
     fn pool_spending_tx(&self, box_id: &BoxId) -> Option<TxId>;
 
     /// All pool-created output boxes indexed by `box_id`. Handlers
-    /// iterate this for `includeUnconfirmed` filtering (by ergo_tree,
-    /// template, or token id). Returns the snapshot's shared `Arc`
+    /// look up `includeUnconfirmed` boxes through [`Self::pool_output_index`].
+    /// Returns the snapshot's shared `Arc`
     /// allocation — cheap to clone, holds the same view for the
     /// duration of the request even if the publisher rebuilds the
     /// snapshot mid-iteration.
     fn pool_outputs(&self) -> Arc<HashMap<BoxId, ErgoBox>>;
+
+    /// The outputs of [`Self::pool_outputs`] with lookups by script, template
+    /// and token. The production implementation keeps the index while the pool
+    /// does not change; the default builds it for each call.
+    fn pool_output_index(&self) -> Arc<PoolOutputIndex> {
+        Arc::new(PoolOutputIndex::new(self.pool_outputs()))
+    }
 
     /// Capture outputs and spend marks from one pool snapshot. The production
     /// implementation overrides this; the default supports immutable test views.

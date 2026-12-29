@@ -23,6 +23,23 @@ pub struct Transaction {
     pub output_candidates: Vec<ErgoBoxCandidate>,
 }
 
+impl Transaction {
+    /// Items without data in the context extensions and outputs
+    /// ([`crate::sigma_value::SigmaValue::dataless_items`]). Saturates.
+    pub fn dataless_items(&self) -> u64 {
+        let extensions = self
+            .inputs
+            .iter()
+            .flat_map(|input| input.spending_proof.extension().values.values())
+            .map(|(_, value)| value.dataless_items());
+        self.output_candidates
+            .iter()
+            .map(ErgoBoxCandidate::dataless_items)
+            .chain(extensions)
+            .fold(0, u64::saturating_add)
+    }
+}
+
 /// Pre-signing form of a [`Transaction`]: every spending input still
 /// carries its caller-supplied context extension but the proof has not
 /// yet been computed, so [`UnsignedInput`] is used in place of [`Input`].
@@ -217,6 +234,29 @@ fn write_transaction_inner(
     )
 }
 
+/// Read one transaction where the version of the chain is not at hand, for its
+/// id and contents. This decides nothing about validity: a caller that accepts
+/// transactions reads them in the context of the block they would enter.
+///
+/// The newest script version comes first, then the default one. Also returns how
+/// many bytes the transaction took.
+pub fn read_transaction_of_any_version(bytes: &[u8]) -> Result<(Transaction, usize), ReadError> {
+    let mut r = VlqReader::new(bytes).with_activated_script_version(NEWEST_SCRIPT_VERSION);
+    match read_transaction(&mut r) {
+        Ok(tx) => Ok((tx, r.position())),
+        Err(error) => {
+            let mut r = VlqReader::new(bytes);
+            match read_transaction(&mut r) {
+                Ok(tx) => Ok((tx, r.position())),
+                Err(_) => Err(error),
+            }
+        }
+    }
+}
+
+/// The script version of the newest block version, 4.
+pub const NEWEST_SCRIPT_VERSION: u8 = 3;
+
 /// Decode the wire form produced by [`write_transaction`].
 pub fn read_transaction(r: &mut VlqReader) -> Result<Transaction, ReadError> {
     // A transaction is always a top-level parse, so the nesting budget must
@@ -240,6 +280,32 @@ pub fn read_transaction(r: &mut VlqReader) -> Result<Transaction, ReadError> {
     r.replace_constant_store(saved_store);
     r.set_leaked_levels(saved_leaked);
     result
+}
+
+/// Read the bytes of a transaction whose id is known, for a caller that does not
+/// know the script version they were admitted under. The reading without a
+/// version is tried first.
+pub fn read_transaction_with_id(bytes: &[u8], id: &[u8; 32]) -> Result<Transaction, ReadError> {
+    let mut failed = None;
+    for version in [None, Some(3), Some(2), Some(1), Some(0)] {
+        let mut r = VlqReader::new(bytes);
+        r.set_activated_script_version(version);
+        let read = read_transaction(&mut r).and_then(|tx| {
+            if r.is_empty() {
+                Ok(tx)
+            } else {
+                Err(ReadError::InvalidData("bytes after the transaction".into()))
+            }
+        });
+        match read {
+            Ok(tx) if transaction_id(&tx).is_ok_and(|read| read.as_bytes() == id) => return Ok(tx),
+            Ok(_) => {}
+            Err(error) => {
+                failed.get_or_insert(error);
+            }
+        }
+    }
+    Err(failed.unwrap_or_else(|| ReadError::InvalidData("the transaction has another id".into())))
 }
 
 /// `ErgoTransactionSerializer.parse` wraps every transaction in a new
@@ -418,7 +484,9 @@ mod tests {
             // round-trip as a parsed body.
             body: Expr::Const {
                 tpe: SigmaType::SSigmaProp,
-                val: SigmaValue::SigmaProp(crate::sigma_value::SigmaBoolean::TrivialProp(true)),
+                val: SigmaValue::SigmaProp(
+                    crate::sigma_value::SigmaBoolean::TrivialProp(true).into(),
+                ),
             },
         }
     }
@@ -455,11 +523,11 @@ mod tests {
         format!("{:02x}{:02x}{body}", 0x08 | version, body.len() / 2)
     }
 
-    /// An n-deep tuple-node register with a Byte constant leaf.
-    fn nested_tuple_value(n: usize) -> String {
-        // AST tuple nodes have no type descriptors on the wire, so this tests
-        // leaked VALUE levels independently of the new TypeSerializer limit.
-        format!("{}0200", "8601".repeat(n))
+    /// An n-deep register value: a tuple node over n - 1 `LogicalNot` nodes
+    /// and a Byte constant. The item's type is Boolean at any depth, so this
+    /// tests leaked VALUE levels independently of the limits on types.
+    fn nested_value(n: usize) -> String {
+        format!("8601{}0200", "ef".repeat(n - 1))
     }
 
     /// An `SBox` constant: an output (txid 0, index 0) under `tree`.
@@ -904,30 +972,38 @@ mod tests {
         );
     }
 
+    /// The size field of a tree can be written in more bytes than it takes.
     #[test]
-    fn wire_check_preserves_declared_tree_size_but_signing_recomputes_it() {
+    fn wire_check_preserves_the_tree_size_field_but_signing_rewrites_it() {
         let prefix = hex::decode(
             "0100a19de1b5fa998df5a48630a611180690abad5270c33f23a79baba2f8840d710000000001c0843d",
         )
         .unwrap();
         let mut canonical = prefix.clone();
         canonical.extend_from_slice(&[0x08, 2, 0x08, 0xd3, 1, 0, 0]);
-        for declared in [0, 1, 2, 3, 127, 128, i32::MAX as u32, 1 << 31, u32::MAX] {
-            let mut w = VlqWriter::new();
-            w.put_bytes(&prefix);
-            w.put_u8(0x08);
-            w.put_u32(declared);
-            w.put_bytes(&[0x08, 0xd3, 1, 0, 0]);
-            let received = w.result();
+        let sized = |field: &[u8]| [&prefix, &[0x08][..], field, &[0x08, 0xd3, 1, 0, 0]].concat();
+        for field in [
+            &[2][..],
+            &[0x82, 0],
+            &[0x82, 0x80, 0],
+            &[0x82, 0x80, 0x80, 0],
+        ] {
+            let received = sized(field);
             let mut r = VlqReader::new(&received).with_activated_script_version(3);
             let tx = read_transaction(&mut r).unwrap();
             assert!(r.is_empty());
             let mut w = VlqWriter::new();
             write_transaction_preserving_extension_encodings(&mut w, &tx).unwrap();
-            assert_eq!(w.result(), received, "declared={declared}");
-            assert_eq!(
-                bytes_to_sign(&tx).unwrap(),
-                canonical,
+            assert_eq!(w.result(), received, "{field:x?}");
+            assert_eq!(bytes_to_sign(&tx).unwrap(), canonical, "{field:x?}");
+        }
+        for declared in [0, 1, 3, 127, 128, i32::MAX as u32, 1 << 31, u32::MAX] {
+            let mut w = VlqWriter::new();
+            w.put_u32(declared);
+            let received = sized(&w.result());
+            let mut r = VlqReader::new(&received).with_activated_script_version(3);
+            assert!(
+                matches!(read_transaction(&mut r), Err(ReadError::HardReject(_))),
                 "declared={declared}"
             );
         }
@@ -1224,10 +1300,9 @@ mod tests {
     /// value, a data value or a `SigmaBoolean` and down only when it returns.
     /// A size-delimited tree that degrades keeps every level open at the
     /// throw for the rest of the transaction's reader. Each case puts
-    /// n tuple nodes and a Byte constant in a later register, at the boundary.
-    /// JVM (SantaWireOracle.scala, sigma-state 6.0.7, transaction@3): the
-    /// accepted twin ACCEPT, the rejected one REJECT
-    /// DeserializeCallDepthExceeded.
+    /// n nodes and a Byte constant in a later register, at the boundary.
+    /// JVM (ergo 6.0.9, transaction in the context (3, 3)): the accepted twin
+    /// parses, the rejected one throws DeserializeCallDepthExceeded.
     ///
     /// - degrades in one of its own outputs' trees: after an unknown opcode
     ///   (10 levels), an unresolvable method (`BoolToSigmaProp`, 8 `LogicalNot`
@@ -1256,7 +1331,7 @@ mod tests {
             2,
             &format!("d1{}246301{}", "ef".repeat(7), &box_constant(LEAKS_10)[2..]),
         );
-        let reg = |n| vec![nested_tuple_value(n)];
+        let reg = |n| vec![nested_value(n)];
         let mut cases = Vec::new();
         for (n, accept) in [(98, true), (99, false)] {
             let later = output(TRUE_TREE, &reg(n));

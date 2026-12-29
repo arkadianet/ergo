@@ -36,7 +36,11 @@ fn spawn_engine_with_worker(
             .expect("spawn test mining build worker thread")
     };
     let engine = tokio::spawn(super::mining_engine::run_mining_engine(
-        handle, req_tx, intent_rx, cancel_rx,
+        handle,
+        req_tx,
+        intent_rx,
+        cancel_rx,
+        Default::default(),
     ));
     (engine, worker)
 }

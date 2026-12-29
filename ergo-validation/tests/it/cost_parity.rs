@@ -18,7 +18,7 @@ use std::collections::HashMap;
 
 // ----- helpers -----
 
-#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 struct InputCost {
     index: usize,
     eval_block_cost: u64,
@@ -26,7 +26,7 @@ struct InputCost {
     rent: u64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct ScalaCostVector {
     tx_id: String,
     height: u32,
@@ -532,7 +532,7 @@ mod ranges {
     use std::collections::{BTreeMap, HashMap};
     use std::path::Path;
 
-    use ergo_primitives::digest::ModifierId;
+    use ergo_primitives::digest::{blake2b256, ModifierId};
     use ergo_primitives::reader::VlqReader;
     use ergo_ser::{
         ergo_box::ErgoBox,
@@ -749,6 +749,43 @@ mod ranges {
         }
     }
 
+    /// Scripts that build the miner's reward script with `substConstants`, by
+    /// the blake2b256 hash of their bytes: the miner fee and the two emission
+    /// contracts.
+    ///
+    /// The captures were made with sigma-state 6.0.6. Since 6.0.10 writing the
+    /// new script is charged as well, from script version 2 on, which is 10 in
+    /// block cost for each spend of these. Scala nodes 6.0.8 and 6.0.9 gave 89
+    /// and 99, 156 and 166, and 174 and 184 for spends taken from the captures,
+    /// and the same cost as each other below that version.
+    const REWARD_SCRIPT_BUILDERS: [&str; 3] = [
+        "e540cceffd3b8dd0f401193576cc413467039695969427df94454193dddfb375",
+        "b29f58d3a92e5d99cf15a43678b389503148cb7eabcc287b0c41f1b1b020825d",
+        "51e7324757ba8597014593a25b1d5191c6f26048e431a6866d7bbedc7f2122d8",
+    ];
+
+    /// The captured cost of a transaction with what 6.0.10 adds to it.
+    fn as_charged_now(
+        captured: &ScalaCostVector,
+        tx: &ergo_ser::transaction::Transaction,
+        utxo: &dyn UtxoView,
+        activated_script_version: u8,
+    ) -> ScalaCostVector {
+        let mut cost = captured.clone();
+        if activated_script_version < 2 {
+            return cost;
+        }
+        for input in &mut cost.inputs {
+            let spent = utxo.get_box(&tx.inputs[input.index].box_id).unwrap();
+            let script = blake2b256(spent.candidate.ergo_tree_bytes());
+            if REWARD_SCRIPT_BUILDERS.contains(&hex::encode(script.as_bytes()).as_str()) {
+                input.eval_block_cost += 10;
+                cost.block_cost += 10;
+            }
+        }
+        cost
+    }
+
     fn run_range(
         start: u32,
         end: u32,
@@ -901,9 +938,11 @@ mod ranges {
                     );
                     let trace = ergo_sigma::cost_trace::take().unwrap();
                     result.executed += 1;
+                    let expected =
+                        as_charged_now(expected, &tx, &utxo, ctx.activated_script_version);
                     let outcome = match accepted {
                         Ok(_) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            compare_breakdown(expected, cost.total_block_cost(), &trace)
+                            compare_breakdown(&expected, cost.total_block_cost(), &trace)
                         }))
                         .map_err(|e| {
                             e.downcast_ref::<String>()

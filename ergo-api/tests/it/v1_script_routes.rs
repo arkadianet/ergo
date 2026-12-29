@@ -170,6 +170,35 @@ async fn compile_known_source_produces_roundtrippable_address() {
 }
 
 #[tokio::test]
+async fn compile_and_inspect_give_the_same_p2sh_address_or_the_reason() {
+    for (source, version, spendable) in [
+        ("sigmaProp(HEIGHT > 100)", 0, true),
+        ("sigmaProp(HEIGHT > 100)", 3, true),
+        ("sigmaProp(Coll(HEIGHT).reverse.size == 1)", 3, false),
+    ] {
+        let (status, compiled) = post(
+            "/api/v1/script/compile",
+            serde_json::json!({ "source": source, "tree_version": version }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {compiled}");
+        assert_eq!(compiled["p2sh_address"].is_string(), spendable, "{source}");
+        assert_eq!(compiled["p2sh_unavailable"].is_string(), !spendable);
+        let (status, inspected) = post(
+            "/api/v1/script/inspect",
+            serde_json::json!({ "ergo_tree": compiled["ergo_tree"] }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {inspected}");
+        assert_eq!(
+            inspected["p2sh_address"], compiled["p2sh_address"],
+            "{source}"
+        );
+        assert_eq!(inspected["p2sh_unavailable"].is_string(), !spendable);
+    }
+}
+
+#[tokio::test]
 async fn compile_bad_source_is_invalid_ergo_tree_envelope() {
     let (status, body) = post(
         "/api/v1/script/compile",

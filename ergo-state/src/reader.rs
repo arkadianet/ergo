@@ -19,9 +19,9 @@ use redb::Database;
 use crate::avl::node::NULL_NODE;
 use crate::chain::{ChainStateMeta, HeaderMeta};
 use crate::store::{
-    difficulty_headers_needed, read_height_index_ids, CommittedSnapshot, PopowByIdLookup,
+    difficulty_headers_needed, header_ids_best_first, CommittedSnapshot, PopowByIdLookup,
     PopowMissingAt, StateError, AVL_NODES, BLOCK_SECTIONS, CHAIN_INDEX, CHAIN_STATE_META, HEADERS,
-    HEADERS_BY_HEIGHT, HEADER_CHAIN_INDEX, HEADER_META, MODIFIER_TYPE_INDEX, STATE_META,
+    HEADER_CHAIN_INDEX, HEADER_META, MODIFIER_TYPE_INDEX, STATE_META,
 };
 
 pub(crate) fn applied_header_id_in_txn(
@@ -294,13 +294,7 @@ impl ChainStoreReader {
     /// `HeadersProcessor.scala:274` and the `HEADERS_BY_HEIGHT`
     /// invariant documented on the table definition.
     pub fn header_ids_at_height_all(&self, height: u32) -> Result<Vec<[u8; 32]>, StateError> {
-        let read_txn = self.db.begin_read()?;
-        let table = match read_txn.open_table(HEADERS_BY_HEIGHT) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
-            Err(e) => return Err(e.into()),
-        };
-        read_height_index_ids(&table, height)
+        header_ids_best_first(&self.db.begin_read()?, height)
     }
 
     /// Header identity on the applied full-block chain (independent of header run-ahead).
@@ -407,7 +401,8 @@ impl ChainStoreReader {
 
     /// Look up the modifier-type byte for a given id. Returns one of
     /// 101 (Header), 102 (BlockTransactions), 104 (ADProofs), 108
-    /// (Extension), or `None` for unknown / pre-back-fill ids.
+    /// (Extension), or `None` for unknown / pre-back-fill ids. Headers from
+    /// peers are not tagged either: look for one with [`Self::get_header`].
     pub fn get_modifier_type(&self, id: &[u8; 32]) -> Result<Option<u8>, StateError> {
         let read_txn = self.db.begin_read()?;
         let table = match read_txn.open_table(MODIFIER_TYPE_INDEX) {

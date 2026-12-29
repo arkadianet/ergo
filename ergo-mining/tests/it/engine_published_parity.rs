@@ -576,7 +576,7 @@ fn candidate_metrics_describe_retained_transactions_and_collected_fees() {
         constants: vec![],
         body: Expr::Const {
             tpe: SigmaType::SSigmaProp,
-            val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true)),
+            val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true).into()),
         },
     };
     let input = ErgoBox {
@@ -699,7 +699,7 @@ fn required_transaction_trimmed_for_the_fee_transaction_is_reported_not_fatal() 
         constants: vec![],
         body: Expr::Const {
             tpe: SigmaType::SSigmaProp,
-            val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true)),
+            val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true).into()),
         },
     };
     let inputs: Vec<_> = (0..500u16)
@@ -884,7 +884,7 @@ fn candidate_keeps_user_transactions_when_fee_tokens_exceed_one_box() {
         constants: vec![],
         body: Expr::Const {
             tpe: SigmaType::SSigmaProp,
-            val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true)),
+            val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true).into()),
         },
     };
     let input_box = |seed: u8, tokens: Vec<Token>| ErgoBox {
@@ -2367,7 +2367,7 @@ fn benchmark_same_parent_full_refresh_proof_reuse() {
         constants: Vec::new(),
         body: Expr::Const {
             tpe: SigmaType::SSigmaProp,
-            val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true)),
+            val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true).into()),
         },
     };
     let inputs: Vec<_> = (0..COUNT)
@@ -2957,7 +2957,7 @@ fn miner_key_spend_from(id: Digest32, seed: u8) -> (ErgoBox, ergo_mempool::pool:
                         payload: Payload::Zero,
                     })),
                     Box::new(Expr::Const {
-                        tpe: SigmaType::SColl(Box::new(SigmaType::SByte)),
+                        tpe: SigmaType::coll(SigmaType::SByte),
                         val: SigmaValue::Coll(CollValue::Bytes(SECP256K1_GENERATOR.to_vec())),
                     }),
                 ),

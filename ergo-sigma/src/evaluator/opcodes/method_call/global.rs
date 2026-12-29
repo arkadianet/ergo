@@ -5,9 +5,11 @@
 //! (`serialize_put_cost` and its recursive helpers) — both used only by these
 //! arms.
 
+/// `SGlobalMethods.DeserializeCostKind`: each chunk costs what
+/// `DecodePoint` does.
 pub const COST_DESERIALIZE_TO: CostKind = CostKind::PerItem {
     base: JitCost::from_jit(100),
-    per_chunk: JitCost::from_jit(32),
+    per_chunk: JitCost::from_jit(300),
     chunk_size: 32,
 };
 pub const COST_ENCODE_NBITS: u64 = 25;
@@ -15,14 +17,18 @@ pub const COST_DECODE_NBITS: u64 = 50;
 pub const COST_SOME: u64 = 5;
 pub const COST_FROM_BIG_ENDIAN_BYTES: u64 = 10;
 
+use std::borrow::Cow;
+
 use ergo_primitives::cost::{CostKind, JitCost};
 use ergo_ser::opcode::Expr;
-use ergo_ser::sigma_type::SigmaType;
+use ergo_ser::sigma_type::{SigmaType, TypeList, TypeRef};
 
 use super::check_arity;
-use crate::evaluator::cost::{add_cost_per_item, add_method_cost};
+use crate::evaluator::cost::add_method_cost;
 use crate::evaluator::eval_ctx::EvalCtx;
-use crate::evaluator::types::{EvalError, Value};
+use crate::evaluator::helpers::Listed;
+use crate::evaluator::items::ComparedTypes;
+use crate::evaluator::types::{Boxed, EvalError, Value};
 
 // SGlobal(106).encodeNbits(6, value: SBigInt) -> SLong
 // EIP-50 v6 method. Encodes a BigInt difficulty target into
@@ -77,7 +83,7 @@ pub(super) fn decode_nbits(args: &[Expr], cx: &mut EvalCtx<'_>) -> Result<Value,
             "SGlobal.decodeNbits result out of signed 256-bit range",
         ));
     }
-    Ok(Value::BigInt(decoded))
+    Ok(Value::BigInt(decoded.into()))
 }
 
 // SGlobal(106).some(9, value: T)[T] -> Option[T]
@@ -94,7 +100,7 @@ pub(super) fn some(args: &[Expr], cx: &mut EvalCtx<'_>) -> Result<Value, EvalErr
     check_arity(args, 1)?;
     let v = cx.eval_expr(&args[0])?;
     add_method_cost(cx.cost, COST_SOME)?;
-    Ok(Value::Opt(Some(Box::new(v))))
+    Ok(Value::Opt(Some(Boxed::from(v))))
 }
 
 // SGlobal(106).powHit(8, k: Int, msg: Coll[Byte], nonce: Coll[Byte],
@@ -102,15 +108,23 @@ pub(super) fn some(args: &[Expr], cx: &mut EvalCtx<'_>) -> Result<Value, EvalErr
 // EIP-50 v6 method. Computes the Autolykos-2 PoW hit, matching
 // v6.0.2 `Autolykos2PowValidation.hitForVersion2ForMessageWithChecks`
 // (requires 2 <= k <= 32 and N >= 16). Monomorphic: no explicit
-// type arg on the wire. Cost is the v6.0.2 `PowHitCostKind`,
-//   500 + (k + 1) * ((|msg| + |nonce| + |h|) / 128 + 1) * 7
-// (chunkSize 128 / perChunk 7 are CalcBlake2b256's; 500 is the
-// powHit base), charged before the hit work. Charged via
-// `try_from_jit` (not `add_method_cost`) because the value is
-// script-controlled and `add_method_cost` would panic on the
-// Int.MaxValue overflow edge. Delegates to
+// type arg on the wire. Cost is `PowHitCostKind` ([`pow_hit_cost`]),
+// charged before the hit work. Charged via `try_from_jit` (not
+// `add_method_cost`) because the value is script-controlled and
+// `add_method_cost` would panic on the Int.MaxValue overflow edge.
+// Delegates to
 // `ergo_crypto::autolykos::v2::hit_for_v2_pow`, the same code the
 // block validator's PoW check uses via the `hit_for_v2` wrapper.
+/// `PowHitCostKind.costForAutolykos2` in `Int` arithmetic: each of the `k + 1`
+/// hashes also reads the constant 8 KiB `M`, whatever the length of the
+/// message, nonce and height together.
+/// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.10/data/shared/src/main/scala/sigma/ast/CostKind.scala#L75-L103>
+pub(in crate::evaluator) const fn pow_hit_cost(k: i32, len: usize) -> i32 {
+    const M_LEN: usize = 8192;
+    let chunks = ((len + M_LEN) / 128 + 1) as i32;
+    500i32.wrapping_add(k.wrapping_add(1).wrapping_mul(chunks).wrapping_mul(7))
+}
+
 pub(super) fn pow_hit(args: &[Expr], cx: &mut EvalCtx<'_>) -> Result<Value, EvalError> {
     check_arity(args, 5)?;
     let k_val = cx.eval_expr(&args[0])?;
@@ -164,11 +178,7 @@ pub(super) fn pow_hit(args: &[Expr], cx: &mut EvalCtx<'_>) -> Result<Value, Eval
     };
     // PowHitCostKind, charged before the (heavy) hit computation.
     let total_len = msg.len() + nonce.len() + h.len();
-    let pow_cost = 500i32.wrapping_add(
-        k.wrapping_add(1)
-            .wrapping_mul((total_len / 128 + 1) as i32)
-            .wrapping_mul(7),
-    );
+    let pow_cost = pow_hit_cost(k, total_len);
     // Scala keeps the wrapped Int in a signed `JitCost`; a negative value only
     // arises for a `k` far outside [2, 32], which the `require` below then
     // rejects. Rust's JitCost is unsigned, so the negative wrap is not charged
@@ -190,9 +200,11 @@ pub(super) fn pow_hit(args: &[Expr], cx: &mut EvalCtx<'_>) -> Result<Value, Eval
             "SGlobal.powHit: N must be >= 16",
         ));
     }
+    // Every one of the `k` elements hashes 8 KB of its own.
+    crate::policy::spend(k as u64 * (350 + total_len as u64 / 8))?;
     let hit =
         ergo_crypto::autolykos::v2::hit_for_v2_pow(k as usize, &msg, &nonce, &h, n_param as u32);
-    Ok(Value::UnsignedBigInt(num_bigint::BigInt::from(hit)))
+    Ok(Value::UnsignedBigInt(num_bigint::BigInt::from(hit).into()))
 }
 
 // SGlobal(106).deserializeTo(4, bytes: Coll[Byte])[T] -> T
@@ -200,8 +212,7 @@ pub(super) fn pow_hit(args: &[Expr], cx: &mut EvalCtx<'_>) -> Result<Value, Eval
 // argument [T] (hasExplicitTypeArgs = Seq(tT)). Decodes `bytes`
 // with the *data* serializer (raw typed value bytes) against [T]
 // and returns the decoded value -- see the inline note below.
-// Cost per sigmastate-interpreter v6.0.2 deserializeCostKind =
-// PerItemCost(100, 32, 32).
+// Cost per `SGlobalMethods.DeserializeCostKind` ([`COST_DESERIALIZE_TO`]).
 pub(super) fn deserialize_to(
     args: &[Expr],
     type_args: &[SigmaType],
@@ -218,12 +229,8 @@ pub(super) fn deserialize_to(
             })
         }
     };
-    // Scala v6.0.2 `SGlobalMethods.deserializeCostKind`:
-    // PerItemCost(baseCost = JitCost(100), perChunkCost = JitCost(32),
-    // chunkSize = 32). The node previously carried (30, 20, 32) from
-    // the pre-release 6.0-deserialize draft, under-charging deserialize.
-    let cost_kind = COST_DESERIALIZE_TO;
-    cx.cost.add(cost_kind.compute(bytes.len() as u32)?)?;
+    cx.cost
+        .add(COST_DESERIALIZE_TO.compute(bytes.len() as u32)?)?;
     // Scala parity: `SGlobalMethods.deserializeTo_eval` calls
     // `DataSerializer.deserialize(typeArg, reader)`. That is the
     // *data* serializer (raw typed value bytes), not the
@@ -334,7 +341,7 @@ pub(super) fn from_big_endian_bytes(
         // constructor below accepts it as zero. Preserve that distinction.
         // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/data/CSigmaDslBuilder.scala#L249-L258
         S::SBigInt if !bytes.is_empty() && bytes.len() <= 32 => Ok(Value::BigInt(
-            num_bigint::BigInt::from_signed_bytes_be(&bytes),
+            num_bigint::BigInt::from_signed_bytes_be(&bytes).into(),
         )),
         // SUnsignedBigInt: UNSIGNED big-endian parse (Scala
         // BigIntegers.fromUnsignedByteArray == new BigInteger(1, bytes),
@@ -342,7 +349,7 @@ pub(super) fn from_big_endian_bytes(
         // (SUnsignedBigInt.MaxSizeInBytes = 32). Must NOT use the
         // two's-complement from_signed_bytes_be path.
         S::SUnsignedBigInt if bytes.len() <= 32 => Ok(Value::UnsignedBigInt(
-            num_bigint::BigInt::from_bytes_be(num_bigint::Sign::Plus, &bytes),
+            num_bigint::BigInt::from_bytes_be(num_bigint::Sign::Plus, &bytes).into(),
         )),
         _ => Err(EvalError::TypeError {
             expected: "Coll[Byte] of the target numeric type's exact width",
@@ -363,20 +370,7 @@ pub(super) fn xor(args: &[Expr], cx: &mut EvalCtx<'_>) -> Result<Value, EvalErro
     check_arity(args, 2)?;
     let left = cx.eval_expr(&args[0])?;
     let right = cx.eval_expr(&args[1])?;
-    let (a, b) = match (left, right) {
-        (Value::CollBytes(a), Value::CollBytes(b)) => (a, b),
-        (l, r) => {
-            return Err(EvalError::TypeError {
-                expected: "(Coll[Byte], Coll[Byte]) for SGlobal.xor",
-                got: format!("{l:?}, {r:?}"),
-            })
-        }
-    };
-    let n = a.len().min(b.len());
-    add_cost_per_item(cx.cost, 0x9B, n as u32)?;
-    crate::evaluator::opcodes::sigma::check_pre_jit_xor_lengths(a.len(), b.len(), cx)?;
-    let out: Vec<u8> = a.iter().zip(b.iter()).map(|(x, y)| x ^ y).collect();
-    Ok(Value::CollBytes(out.into()))
+    crate::evaluator::opcodes::sigma::xor_collections(left, right, cx)
 }
 
 // SGlobal(106).serialize(3, value: T) -> Coll[Byte]
@@ -409,64 +403,353 @@ pub(super) fn serialize(args: &[Expr], cx: &mut EvalCtx<'_>) -> Result<Value, Ev
     let mut w = ergo_primitives::writer::VlqWriter::new();
     // `DataSerializer.serialize(value, mc.args(0).tpe, w)`: the writer follows
     // the argument's static type and casts the value where it reads it.
-    match crate::evaluator::static_types::node_type(&args[0]) {
-        Some(tpe) => serialize_by_static_type(&v, &tpe, &mut w, cx)?,
-        None => serialize_runtime_value(&v, &mut w, cx)?,
-    }
+    let static_type = crate::evaluator::static_types::node_type(&args[0]);
+    ValueWriter::new(&mut w).write(&v, static_type, cx)?;
     let bytes = w.result();
     // `Colls.fromArray(bytes)` (MaxArrayLength).
     crate::evaluator::helpers::check_array_length(bytes.len())?;
     Ok(Value::CollBytes(bytes.into()))
 }
 
-/// Walk runtime containers in write order. Converting a whole tuple first would
-/// reject a later unsupported element before charging writes for earlier ones.
-fn serialize_runtime_value(
-    value: &Value,
+/// `ConstantSerializer.serialize` of an evaluated value of type `tpe`, charging
+/// every put as it is made.
+pub(in crate::evaluator) fn write_constant_with_cost(
     writer: &mut ergo_primitives::writer::VlqWriter,
+    tpe: &SigmaType,
+    value: &Value,
     cx: &mut EvalCtx<'_>,
 ) -> Result<(), EvalError> {
-    match value {
-        Value::Tuple(items) => {
-            for item in items {
-                serialize_runtime_value(item, writer, cx)?;
-            }
+    visit_type_puts(tpe, &mut |delta| add_method_cost(cx.cost, delta))?;
+    ergo_ser::sigma_type::write_type(writer, tpe).map_err(|_| {
+        EvalError::RuntimeException("TypeSerializer.serialize: type too large for wire format")
+    })?;
+    check_written_length(writer)?;
+    ValueWriter::new(writer).write(value, Some(tpe.clone()), cx)
+}
+
+/// The callbacks of `ConstantSerializer.serialize`, in write order.
+pub(in crate::evaluator) fn visit_constant_puts(
+    tpe: &SigmaType,
+    val: &ergo_ser::sigma_value::SigmaValue,
+    version: u8,
+    charge: &mut impl FnMut(u64) -> Result<(), EvalError>,
+) -> Result<(), EvalError> {
+    visit_type_puts(tpe, charge)?;
+    visit_serialization_puts(tpe, val, version, charge)
+}
+
+/// A part of a value still to be written.
+enum Part {
+    /// The items of a tuple from the given one on, with their static types
+    /// where those are known.
+    Tuple(Listed, Option<TypeList>, usize),
+    /// The items of a collection, and the type each has.
+    Collection(crate::evaluator::helpers::Elements, ItemType),
+    /// All of a tuple is written once this is reached.
+    WholeTuple(TupleKey, Value, Option<TypeList>, Before),
+}
+
+/// How the items of a collection are written.
+enum ItemType {
+    /// By the static type of the argument.
+    Static(TypeRef),
+    /// By their own types, which must fit the one the collection carries.
+    Carried(TypeRef),
+}
+
+/// A tuple by its static type's items and its own.
+type TupleKey = (usize, (usize, u32, u32));
+
+/// Bytes written and cost charged at some point.
+type Before = (usize, ergo_primitives::cost::JitCost);
+
+/// `DataSerializer.serialize`. The parts still to be written are kept in a list.
+struct ValueWriter<'w> {
+    writer: &'w mut ergo_primitives::writer::VlqWriter,
+    parts: Vec<Part>,
+    /// Tuples already written without a byte or a charge; they are not walked
+    /// again. An entry holds the tuple and the type, so that their addresses
+    /// keep naming them.
+    empty: std::collections::HashMap<TupleKey, (Value, Option<TypeList>)>,
+    lists: ComparedTypes,
+}
+
+impl<'w> ValueWriter<'w> {
+    fn new(writer: &'w mut ergo_primitives::writer::VlqWriter) -> Self {
+        Self {
+            writer,
+            parts: Vec::new(),
+            empty: Default::default(),
+            lists: Default::default(),
         }
-        Value::CollGeneric(items, elem_type) | Value::CollLegacyPair(items, elem_type, _) => {
-            add_method_cost(cx.cost, 3)?;
-            let len = u16::try_from(items.len()).map_err(|_| EvalError::TypeError {
-                expected: "collection length <= 65535 for SGlobal.serialize",
-                got: items.len().to_string(),
-            })?;
-            writer.put_u16(len);
-            check_written_length(writer)?;
-            for item in items {
-                if let Some(tpe) = crate::evaluator::helpers::value_to_sigma_type(item) {
-                    if !crate::evaluator::helpers::sigma_type_compatible(elem_type, &tpe) {
-                        return Err(EvalError::TypeError {
-                            expected: "element matches CollGeneric elem_type",
-                            got: format!("declared {elem_type:?}, found {tpe:?}"),
-                        });
+    }
+
+    /// Write `value` by its static type, or where that is not known by its
+    /// own.
+    fn write(
+        &mut self,
+        value: &Value,
+        static_type: Option<SigmaType>,
+        cx: &mut EvalCtx<'_>,
+    ) -> Result<(), EvalError> {
+        self.outer(value, static_type.as_ref(), cx)?;
+        while let Some(last) = self.parts.last_mut() {
+            match last {
+                Part::Tuple(items, types, next) => {
+                    let i = *next;
+                    *next += 1;
+                    let Some(item) = items.get(i).map(Cow::into_owned) else {
+                        self.parts.pop();
+                        continue;
+                    };
+                    // Items without data are left out of both or of neither.
+                    let tpe = types.as_ref().and_then(|types| match items {
+                        Listed::Stored(_) if types.has_dataless_items() => types
+                            .get(*types.items_with_data().get(i)? as usize)
+                            .cloned(),
+                        _ => types.get(i).cloned(),
+                    });
+                    self.outer(&item, tpe.as_ref(), cx)?;
+                }
+                Part::Collection(items, item_type) => {
+                    let Some(item) = items.next() else {
+                        self.parts.pop();
+                        continue;
+                    };
+                    let tpe = match item_type {
+                        ItemType::Static(tpe) => Some(tpe.clone()),
+                        ItemType::Carried(carried) => {
+                            check_carried_type(carried, &item)?;
+                            None
+                        }
+                    };
+                    self.outer(&item, tpe.as_deref(), cx)?;
+                }
+                Part::WholeTuple(..) => {
+                    if let Some(Part::WholeTuple(key, tuple, types, before)) = self.parts.pop() {
+                        if before == self.position(cx) {
+                            self.empty.insert(key, (tuple, types));
+                        }
                     }
                 }
-                serialize_runtime_value(item, writer, cx)?;
             }
         }
-        Value::Opt(value) => {
-            require_serialization_version(
-                &SigmaType::SOption(Box::new(SigmaType::SAny)),
-                cx.ctx.ergo_tree_version,
-            )?;
-            add_method_cost(cx.cost, 1)?;
-            writer.put_u8(u8::from(value.is_some()));
-            check_written_length(writer)?;
-            if let Some(value) = value {
-                serialize_runtime_value(value, writer, cx)?;
-            }
-        }
-        _ => serialize_leaf_value(value, writer, cx)?,
+        Ok(())
     }
-    Ok(())
+
+    fn position(&self, cx: &EvalCtx<'_>) -> Before {
+        (self.writer.len(), cx.cost.total())
+    }
+
+    /// Write what comes before the values `value` holds, and note those.
+    fn outer(
+        &mut self,
+        value: &Value,
+        static_type: Option<&SigmaType>,
+        cx: &mut EvalCtx<'_>,
+    ) -> Result<(), EvalError> {
+        match static_type {
+            Some(tpe) => self.outer_by_static_type(value, tpe, cx),
+            None => self.outer_by_own_type(value, cx),
+        }
+    }
+
+    /// Note the items of a tuple, unless it is known to write nothing.
+    fn tuple(
+        &mut self,
+        value: &Value,
+        items: Listed,
+        types: Option<TypeList>,
+        cx: &EvalCtx<'_>,
+    ) -> Result<(), EvalError> {
+        let key = (types.as_ref().map_or(0, TypeList::address), items.view());
+        if self.empty.contains_key(&key) {
+            return Ok(());
+        }
+        crate::policy::spend(1)?;
+        let before = self.position(cx);
+        self.parts
+            .push(Part::WholeTuple(key, value.clone(), types.clone(), before));
+        self.parts.push(Part::Tuple(items, types, 0));
+        Ok(())
+    }
+
+    fn collection_length(&mut self, len: usize, cx: &mut EvalCtx<'_>) -> Result<(), EvalError> {
+        add_method_cost(cx.cost, 3)?;
+        let len = u16::try_from(len).map_err(|_| EvalError::TypeError {
+            expected: "collection length <= 65535 for SGlobal.serialize",
+            got: len.to_string(),
+        })?;
+        self.writer.put_u16(len);
+        check_written_length(self.writer)
+    }
+
+    /// Runtime containers in write order. Converting a whole tuple first would
+    /// reject a later unsupported element before charging writes for earlier
+    /// ones.
+    fn outer_by_own_type(&mut self, value: &Value, cx: &mut EvalCtx<'_>) -> Result<(), EvalError> {
+        match value {
+            // Items without data write nothing and charge nothing.
+            Value::Tuple(items) => self.tuple(value, Listed::Stored(items.clone()), None, cx),
+            Value::CollGeneric(items, elem_type) | Value::CollLegacyPair(items, elem_type, _) => {
+                self.collection_length(items.len(), cx)?;
+                let elem_type = ItemType::Carried(elem_type.clone());
+                let (_, items) = crate::evaluator::helpers::Elements::of(value.clone(), cx.ctx)?;
+                self.parts.push(Part::Collection(items, elem_type));
+                Ok(())
+            }
+            Value::Opt(inner) => {
+                require_serialization_version(
+                    &SigmaType::option(SigmaType::SAny),
+                    cx.ctx.ergo_tree_version,
+                )?;
+                self.option(inner.as_deref(), None, cx)
+            }
+            _ => serialize_leaf_value(value, self.writer, cx),
+        }
+    }
+
+    fn option(
+        &mut self,
+        inner: Option<&Value>,
+        elem: Option<&TypeRef>,
+        cx: &mut EvalCtx<'_>,
+    ) -> Result<(), EvalError> {
+        add_method_cost(cx.cost, 1)?;
+        self.writer.put_u8(u8::from(inner.is_some()));
+        check_written_length(self.writer)?;
+        if let Some(inner) = inner {
+            let types = elem.map(|elem| vec![elem.clone().into_type()].into());
+            let content = Listed::Items(vec![inner.clone()].into());
+            self.parts.push(Part::Tuple(content, types, 0));
+        }
+        Ok(())
+    }
+
+    /// `DataSerializer.serialize(v, tpe, w)`: each arm casts the value to the
+    /// class of the static type as it reaches it. `Unit` writes nothing and a
+    /// `None` writes its flag alone, so neither casts what it holds; an empty
+    /// collection of items casts no item, but a collection of bytes or
+    /// booleans casts its whole array.
+    fn outer_by_static_type(
+        &mut self,
+        value: &Value,
+        tpe: &SigmaType,
+        cx: &mut EvalCtx<'_>,
+    ) -> Result<(), EvalError> {
+        use crate::evaluator::helpers::{
+            coll_elem_type, is_coll_value, value_to_sigma_type, Elements,
+        };
+        require_serialization_version(tpe, cx.ctx.ergo_tree_version)?;
+        match tpe {
+            SigmaType::SUnit => Ok(()),
+            SigmaType::SColl(elem) => {
+                if !is_coll_value(value) {
+                    return Err(static_class_mismatch(tpe, value));
+                }
+                if matches!(**elem, SigmaType::SBoolean | SigmaType::SByte) {
+                    // `coll.asInstanceOf[Coll[Byte]].toArray` casts the array.
+                    return if coll_elem_type(value).as_ref() == Some(&**elem)
+                        && !matches!(value, Value::Tuple(_))
+                    {
+                        serialize_leaf_value(value, self.writer, cx)
+                    } else {
+                        Err(static_class_mismatch(tpe, value))
+                    };
+                }
+                if ergo_ser::sigma_value::is_zero_width(elem) {
+                    return Err(EvalError::TypeError {
+                        expected:
+                            "collection of a non-zero-width element type for SGlobal.serialize",
+                        got: format!("{tpe:?}"),
+                    });
+                }
+                let (_, items) = Elements::of(value.clone(), cx.ctx)?;
+                self.collection_length(items.size_hint().0, cx)?;
+                let elem = ItemType::Static(elem.clone());
+                self.parts.push(Part::Collection(items, elem));
+                Ok(())
+            }
+            SigmaType::STuple(types) => {
+                // `Evaluation.fromDslTuple`: a pair, or a `Coll[Any]`.
+                let (store, items) = match value {
+                    Value::Tuple(items) => (Some(items), Listed::Items(items.clone())),
+                    Value::CollGeneric(items, elem) if **elem == SigmaType::SAny => {
+                        (items.whole_store(), Listed::Coll(items.clone()))
+                    }
+                    _ => return Err(static_class_mismatch(tpe, value)),
+                };
+                // The items left out have the type's shape and write nothing.
+                let items = match store {
+                    Some(store)
+                        if store
+                            .compact_types()
+                            .is_some_and(|own| self.lists.equal(own, types)) =>
+                    {
+                        Listed::Stored(store.clone())
+                    }
+                    _ => items,
+                };
+                if !matches!(items, Listed::Stored(_)) && items.len() != types.len() {
+                    return Err(static_class_mismatch(tpe, value));
+                }
+                self.tuple(value, items, Some(types.clone()), cx)
+            }
+            SigmaType::SOption(elem) => {
+                let Value::Opt(opt) = value else {
+                    return Err(static_class_mismatch(tpe, value));
+                };
+                self.option(opt.as_deref(), Some(elem), cx)
+            }
+            SigmaType::SBoolean
+            | SigmaType::SByte
+            | SigmaType::SShort
+            | SigmaType::SInt
+            | SigmaType::SLong
+            | SigmaType::SString
+            | SigmaType::SBigInt
+            | SigmaType::SUnsignedBigInt
+            | SigmaType::SGroupElement
+            | SigmaType::SSigmaProp
+            | SigmaType::SAvlTree
+            | SigmaType::SBox
+            | SigmaType::SHeader => match value_to_sigma_type(value) {
+                Some(own) if own != *tpe => Err(static_class_mismatch(tpe, value)),
+                _ => serialize_leaf_value(value, self.writer, cx),
+            },
+            _ => {
+                // No writer arm for this type. A value with no data form of its
+                // own reports that first; one that holds others may be too
+                // large to look at for that.
+                if !matches!(
+                    value,
+                    Value::Tuple(_)
+                        | Value::Opt(_)
+                        | Value::CollGeneric(..)
+                        | Value::CollLegacyPair(..)
+                ) {
+                    crate::evaluator::helpers::value_to_typed_sigma(value, Some(cx.ctx))?;
+                }
+                Err(EvalError::TypeError {
+                    expected: "DataSerializer-serializable value for SGlobal.serialize",
+                    got: format!("{tpe:?}"),
+                })
+            }
+        }
+    }
+}
+
+/// An item of a collection must be of the type the collection carries.
+fn check_carried_type(carried: &SigmaType, item: &Value) -> Result<(), EvalError> {
+    match crate::evaluator::helpers::value_to_sigma_type(item) {
+        Some(tpe) if !crate::evaluator::helpers::sigma_type_compatible(carried, &tpe) => {
+            Err(EvalError::TypeError {
+                expected: "element matches CollGeneric elem_type",
+                got: format!("declared {carried:?}, found {tpe:?}"),
+            })
+        }
+        _ => Ok(()),
+    }
 }
 
 /// A value without items of its own, written by its own type.
@@ -523,114 +806,6 @@ fn static_class_mismatch(tpe: &SigmaType, value: &Value) -> EvalError {
     EvalError::TypeError {
         expected: "value of the argument's static type for SGlobal.serialize",
         got: format!("{tpe:?} over {value:?}"),
-    }
-}
-
-/// `DataSerializer.serialize(v, tpe, w)`: each arm casts the value to the
-/// class of the static type as it reaches it. `Unit` writes nothing and a
-/// `None` writes its flag alone, so neither casts what it holds; an empty
-/// collection of items casts no item, but a collection of bytes or booleans
-/// casts its whole array.
-fn serialize_by_static_type(
-    value: &Value,
-    tpe: &SigmaType,
-    writer: &mut ergo_primitives::writer::VlqWriter,
-    cx: &mut EvalCtx<'_>,
-) -> Result<(), EvalError> {
-    use crate::evaluator::helpers::{
-        coll_elem_type, collection_to_values, is_coll_value, value_to_sigma_type,
-    };
-    require_serialization_version(tpe, cx.ctx.ergo_tree_version)?;
-    match tpe {
-        SigmaType::SUnit => Ok(()),
-        SigmaType::SColl(elem) => {
-            if !is_coll_value(value) {
-                return Err(static_class_mismatch(tpe, value));
-            }
-            if matches!(**elem, SigmaType::SBoolean | SigmaType::SByte) {
-                // `coll.asInstanceOf[Coll[Byte]].toArray` casts the array.
-                return if coll_elem_type(value).as_ref() == Some(&**elem)
-                    && !matches!(value, Value::Tuple(_))
-                {
-                    serialize_leaf_value(value, writer, cx)
-                } else {
-                    Err(static_class_mismatch(tpe, value))
-                };
-            }
-            if ergo_ser::sigma_value::is_zero_width(elem) {
-                return Err(EvalError::TypeError {
-                    expected: "collection of a non-zero-width element type for SGlobal.serialize",
-                    got: format!("{tpe:?}"),
-                });
-            }
-            let items = match value {
-                Value::Tuple(items) => items.to_vec(),
-                other => collection_to_values(other.clone(), cx.ctx)?.1,
-            };
-            add_method_cost(cx.cost, 3)?;
-            let len = u16::try_from(items.len()).map_err(|_| EvalError::TypeError {
-                expected: "collection length <= 65535 for SGlobal.serialize",
-                got: items.len().to_string(),
-            })?;
-            writer.put_u16(len);
-            check_written_length(writer)?;
-            for item in &items {
-                serialize_by_static_type(item, elem, writer, cx)?;
-            }
-            Ok(())
-        }
-        SigmaType::STuple(types) => {
-            // `Evaluation.fromDslTuple`: a pair, or a `Coll[Any]`.
-            let items: &[Value] = match value {
-                Value::Tuple(items) => items,
-                Value::CollGeneric(items, elem) if **elem == SigmaType::SAny => items,
-                _ => return Err(static_class_mismatch(tpe, value)),
-            };
-            if items.len() != types.len() {
-                return Err(static_class_mismatch(tpe, value));
-            }
-            for (item, tpe) in items.iter().zip(types) {
-                serialize_by_static_type(item, tpe, writer, cx)?;
-            }
-            Ok(())
-        }
-        SigmaType::SOption(elem) => {
-            let Value::Opt(opt) = value else {
-                return Err(static_class_mismatch(tpe, value));
-            };
-            add_method_cost(cx.cost, 1)?;
-            writer.put_u8(u8::from(opt.is_some()));
-            check_written_length(writer)?;
-            match opt {
-                Some(inner) => serialize_by_static_type(inner, elem, writer, cx),
-                None => Ok(()),
-            }
-        }
-        SigmaType::SBoolean
-        | SigmaType::SByte
-        | SigmaType::SShort
-        | SigmaType::SInt
-        | SigmaType::SLong
-        | SigmaType::SString
-        | SigmaType::SBigInt
-        | SigmaType::SUnsignedBigInt
-        | SigmaType::SGroupElement
-        | SigmaType::SSigmaProp
-        | SigmaType::SAvlTree
-        | SigmaType::SBox
-        | SigmaType::SHeader => match value_to_sigma_type(value) {
-            Some(own) if own != *tpe => Err(static_class_mismatch(tpe, value)),
-            _ => serialize_leaf_value(value, writer, cx),
-        },
-        _ => {
-            // No writer arm for this type. A value with no data form of its
-            // own reports that first.
-            crate::evaluator::helpers::value_to_typed_sigma(value, Some(cx.ctx))?;
-            Err(EvalError::TypeError {
-                expected: "DataSerializer-serializable value for SGlobal.serialize",
-                got: format!("{tpe:?}"),
-            })
-        }
     }
 }
 
@@ -750,6 +925,13 @@ fn visit_serialization_puts(
             }
         }
         (T::STuple(types), Sv::Tuple(vals)) => {
+            // An item without data makes no callback.
+            if let Some(stored) = vals.stored_at(types) {
+                for (tpe, value) in stored {
+                    visit_serialization_puts(tpe, value, version, charge)?;
+                }
+                return Ok(());
+            }
             for (tpe, value) in types.iter().zip(vals) {
                 visit_serialization_puts(tpe, value, version, charge)?;
             }
@@ -817,8 +999,15 @@ fn visit_serialization_puts(
                     &read_again
                 }
             };
+            // The script as it is written, which can differ from the one read.
+            let script = candidate
+                .checked_serialized_ergo_tree_bytes()
+                .map_err(|e| EvalError::TypeError {
+                    expected: "serializable box script",
+                    got: e.to_string(),
+                })?;
             visit_box_puts(
-                candidate.ergo_tree_bytes().len(),
+                script.len(),
                 candidate.tokens.len(),
                 &candidate.additional_registers().registers,
                 version,
@@ -987,10 +1176,7 @@ fn visit_expr_puts(
     };
     let node = match expr {
         // `ConstantSerializer`: the type, then the data.
-        Expr::Const { tpe, val } => {
-            visit_type_puts(tpe, charge)?;
-            return visit_serialization_puts(tpe, val, version, charge);
-        }
+        Expr::Const { tpe, val } => return visit_constant_puts(tpe, val, version, charge),
         Expr::Op(node) => node,
         Expr::Unparsed(_) => {
             return Err(EvalError::TypeError {

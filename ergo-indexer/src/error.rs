@@ -127,6 +127,14 @@ pub enum IndexerError {
         #[source]
         source: ergo_primitives::reader::ReadError,
     },
+    /// The row of a box is intact, but this version does not read the box. Not
+    /// corruption.
+    #[error("box {box_id} cannot be read: {source}")]
+    BoxUnreadable {
+        box_id: String,
+        #[source]
+        source: ergo_primitives::reader::ReadError,
+    },
     /// A persisted row's byte-length didn't match the fixed-width
     /// format. Distinct from `DbDecode` because the failure is at
     /// the framing-prefix length check, not inside ergo-ser.
@@ -161,6 +169,13 @@ pub enum IndexerError {
     #[error("indexer chain source {operation} failed: {source}")]
     ChainRead {
         operation: &'static str,
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+
+    /// This version does not read the stored transactions of a block.
+    #[error("the stored transactions of a block cannot be read: {source}")]
+    BlockUnread {
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },
@@ -327,6 +342,15 @@ pub enum IndexerError {
     /// index — and every other segment-structure error — still halts.
     #[error("indexer segment entry missing: {detail}")]
     SegmentEntryMissing { detail: String },
+    /// A spent box is not in the list of the address its row gives, and no
+    /// script bytes are recorded for it. The block at `inclusion_height`
+    /// created it and shows which bytes it is listed under.
+    #[error("indexer segment entry missing: {detail}")]
+    OwnerNotListed {
+        box_id: ergo_primitives::digest::Digest32,
+        inclusion_height: i32,
+        detail: String,
+    },
     /// `unspent_by_creation_height` index is missing a row for a box
     /// that `INDEXED_BOX` says exists — desync between two indexer
     /// tables.
@@ -424,6 +448,7 @@ impl IndexerError {
             | Self::Db(_)
             | Self::DbCommit(_)
             | Self::DbDecode { .. }
+            | Self::BoxUnreadable { .. }
             | Self::DbRowLength { .. }
             | Self::MetadataMissing { .. }
             | Self::MetadataInvalid
@@ -432,6 +457,7 @@ impl IndexerError {
             | Self::CounterRange { .. }
             | Self::TokenMetadataMissing { .. }
             | Self::ChainRead { .. }
+            | Self::BlockUnread { .. }
             | Self::Serialize { .. }
             | Self::LengthExceedsI32 { .. }
             | Self::HashDerivation { .. }
@@ -449,6 +475,7 @@ impl IndexerError {
             | Self::SegmentTopologyError { .. }
             | Self::ScanLimitExceeded
             | Self::SegmentEntryMissing { .. }
+            | Self::OwnerNotListed { .. }
             | Self::StorageRentDesync { .. }
             | Self::SpillMissingFromParent { .. }
             | Self::UndoEntryMalformed { .. } => IndexerHaltReason::DbCorruption,

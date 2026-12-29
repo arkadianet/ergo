@@ -8,17 +8,8 @@
 
 use redb::ReadableTable;
 
-use super::StateError;
+use super::{StateError, HEADERS_BY_HEIGHT, HEADER_CHAIN_INDEX};
 
-/// Rewrite HEADER_CHAIN_INDEX to reflect a new best-header chain tip.
-///
-/// Walks backward from (new_best_id, new_best_height) through HEADER_META.
-/// Stops at the fork point: the highest height where the existing index
-/// entry already matches the walked id. Deletes stale entries above it
-/// (up to max(old_best_height, new_best_height)), then inserts the
-/// new-chain entries.
-///
-/// For a strict extension (new id's parent == previous best id, height +1),
 /// Parse a raw `HEADERS_BY_HEIGHT` row payload (concatenated 32-byte header
 /// ids) into a `Vec<[u8; 32]>`.
 pub(crate) fn parse_height_index_bytes(
@@ -60,6 +51,37 @@ where
     }
 }
 
+/// Every header id stored at `height`, the one on the best header chain first.
+///
+/// Rows written by versions up to 0.17 can name a header of another branch
+/// first, so a row with several ids is ordered by `HEADER_CHAIN_INDEX`. A
+/// height that index does not cover, as before the dense part of a store that
+/// began with a proof, keeps the stored order.
+pub(crate) fn header_ids_best_first(
+    txn: &redb::ReadTransaction,
+    height: u32,
+) -> Result<Vec<[u8; 32]>, StateError> {
+    let table = match txn.open_table(HEADERS_BY_HEIGHT) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut ids = read_height_index_ids(&table, height)?;
+    if ids.len() > 1 {
+        let chain = match txn.open_table(HEADER_CHAIN_INDEX) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(ids),
+            Err(e) => return Err(e.into()),
+        };
+        if let Some(best) = chain.get(u64::from(height))? {
+            if let Some(place) = ids.iter().position(|id| id.as_slice() == best.value()) {
+                ids[..=place].rotate_right(1);
+            }
+        }
+    }
+    Ok(ids)
+}
+
 /// Append `header_id` to [`HEADERS_BY_HEIGHT`] at `height` if not
 /// already present. Mirrors Scala's `orphanedBlockHeaderIdsRow`
 /// behaviour at `HeadersProcessor.scala:203-206`: existing ids stay
@@ -93,11 +115,9 @@ pub(crate) fn append_orphan_to_height_index<'txn>(
 /// slot 0) demoted to later slots — preserving their relative
 /// order.
 ///
-/// Per-height, no walk. The callers that need to rewrite an entire
-/// chain ([`rewrite_height_index_for_new_best`]) walk by
-/// `parent_id` and invoke this helper once per height. Callers
-/// with a non-contiguous chain (NiPoPoW proof apply with its sparse
-/// prefix) loop over their own header set and call this directly.
+/// One height at a time: [`put_first_in_height_index`] calls it for each
+/// height of a new best chain, and the NiPoPoW proof apply for each of its
+/// headers, which skip heights.
 pub(crate) fn promote_to_height_index_slot_0<'txn>(
     idx: &mut redb::Table<'txn, u64, &'static [u8]>,
     height: u32,
@@ -118,90 +138,29 @@ pub(crate) fn promote_to_height_index_slot_0<'txn>(
     Ok(())
 }
 
-/// Walk back from `new_best_id` and, for every height on the new
-/// best chain back to the fork point, rewrite the
-/// [`HEADERS_BY_HEIGHT`] row so the new-best id occupies the first
-/// slot. Any ids already in the row that aren't the new best stay,
-/// shifted down — they're now orphans at that height. Mirrors
-/// Scala's `bestBlockHeaderIdsRow` + fork-chain rewrite at
-/// `HeadersProcessor.scala:212-226`.
-///
-/// Stops walking when the existing row's first entry already
-/// equals `cur_id` (fork point reached) or when height drops to 1
-/// (genesis boundary). HEADER_META must hold the meta for every
-/// walked id; caller is responsible for that (matches the
-/// precondition on [`rewrite_best_chain_into_index`]).
-///
-/// **Only safe for chains where `parent.height + 1 == child.height`**
-/// — i.e. the validated-header path
-/// ([`StateStore::store_validated_header`]) and the flush path
-/// ([`StateStore::flush_header_batch`]). Callers with a sparse
-/// chain (NiPoPoW proof apply) MUST iterate their own header set
-/// and call [`promote_to_height_index_slot_0`] directly.
-pub(crate) fn rewrite_height_index_for_new_best<'txn>(
+/// Put the ids of a new best chain, as [`rewrite_best_chain_into_index`]
+/// returns them, first in their [`HEADERS_BY_HEIGHT`] rows. The other ids of a
+/// row stay behind them. Mirrors Scala's `bestBlockHeaderIdsRow` and its
+/// rewrite of the fork chain at `HeadersProcessor.scala:212-226`.
+pub(crate) fn put_first_in_height_index<'txn>(
     idx: &mut redb::Table<'txn, u64, &'static [u8]>,
-    meta: &redb::Table<'txn, &'static [u8], &'static [u8]>,
-    new_best_id: [u8; 32],
-    new_best_height: u32,
+    new_chain: &[(u32, [u8; 32])],
 ) -> Result<(), StateError> {
-    use crate::chain::HeaderMeta;
-
-    let mut cur_id = new_best_id;
-    let mut cur_height = new_best_height;
-
-    loop {
-        // Validate HEADER_META for the current walked id FIRST — before writing
-        // the height row or taking the early return — matching
-        // `rewrite_best_chain_into_index`. Otherwise a corrupt parent-chain
-        // could promote an id under the wrong height, or the genesis boundary
-        // (cur_height == 1) could return without ever validating its metadata.
-        let meta_guard = meta.get(cur_id.as_slice())?.ok_or_else(|| {
-            // The lookup is `meta.get(cur_id)` — the row missing is
-            // the current walked id's own HEADER_META row, reached
-            // by following its predecessor's `parent_id`. Cross-table
-            // inconsistency between the chain's parent-pointer graph
-            // and HEADER_META.
-            StateError::DbCorruption {
-                table: "header_meta",
-                key: hex::encode(cur_id),
-                reason: "rewrite_height_index_for_new_best: row missing during walk".to_string(),
-            }
-        })?;
-        let m =
-            HeaderMeta::deserialize(meta_guard.value()).map_err(|e| StateError::DbCorruption {
-                table: "header_meta",
-                key: hex::encode(cur_id),
-                reason: e.to_string(),
-            })?;
-        drop(meta_guard);
-        if m.height != cur_height {
-            // HEADER_META.height disagrees with the height the walk arrived at.
-            return Err(StateError::DbCorruption {
-                table: "header_meta",
-                key: hex::encode(cur_id),
-                reason: format!(
-                    "rewrite_height_index_for_new_best: height mismatch (expected \
-                     {cur_height}, HEADER_META says {})",
-                    m.height,
-                ),
-            });
-        }
-
-        let existing = read_height_index_ids(idx, cur_height)?;
-        if existing.first() == Some(&cur_id) {
-            return Ok(());
-        }
-        promote_to_height_index_slot_0(idx, cur_height, &cur_id)?;
-
-        if cur_height == 1 {
-            return Ok(());
-        }
-
-        cur_id = m.parent_id;
-        cur_height = cur_height.saturating_sub(1);
+    for (height, id) in new_chain {
+        promote_to_height_index_slot_0(idx, *height, id)?;
     }
+    Ok(())
 }
 
+/// Rewrite HEADER_CHAIN_INDEX to reflect a new best-header chain tip.
+///
+/// Walks backward from (new_best_id, new_best_height) through HEADER_META.
+/// Stops at the fork point: the highest height where the existing index
+/// entry already matches the walked id. Deletes stale entries above it
+/// (up to max(old_best_height, new_best_height)), then inserts the
+/// new-chain entries. Returns those, highest first.
+///
+/// For a strict extension (new id's parent == previous best id, height +1),
 /// the walk is length 1 with no deletions. For a fork flip, the walk
 /// unwinds to the shared ancestor and the old tail is deleted.
 ///
@@ -213,7 +172,7 @@ pub(crate) fn rewrite_best_chain_into_index<'txn>(
     new_best_id: [u8; 32],
     new_best_height: u32,
     old_best_height: u32,
-) -> Result<(), StateError> {
+) -> Result<Vec<(u32, [u8; 32])>, StateError> {
     use crate::chain::HeaderMeta;
 
     let mut walked: Vec<(u32, [u8; 32])> = Vec::new();
@@ -291,5 +250,113 @@ pub(crate) fn rewrite_best_chain_into_index<'txn>(
     for &(h, id) in walked.iter().rev() {
         idx.insert(h as u64, id.as_slice())?;
     }
-    Ok(())
+    Ok(walked)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chain::HeaderMeta;
+    use crate::store::StateStore;
+    use redb::ReadableDatabase;
+
+    const GENESIS: [u8; 32] = [0xA1; 32];
+    const OLD_2: [u8; 32] = [0xA2; 32];
+    const OLD_3: [u8; 32] = [0xA3; 32];
+    const NEW_2: [u8; 32] = [0xB2; 32];
+    const NEW_3: [u8; 32] = [0xB3; 32];
+    const NEW_4: [u8; 32] = [0xB4; 32];
+
+    fn fresh_store() -> (StateStore, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::open(&dir.path().join("state.redb")).unwrap();
+        (store, dir)
+    }
+
+    fn put(store: &mut StateStore, id: [u8; 32], parent_id: [u8; 32], height: u32, best: bool) {
+        let score = vec![height as u8 + 1];
+        let meta = HeaderMeta {
+            parent_id,
+            height,
+            cumulative_score: score.clone(),
+            pow_validity: 1,
+            timestamp: 0,
+        };
+        store
+            .store_validated_header(&id, &[id[0]; 80], &meta, best.then_some((height, score)))
+            .unwrap();
+    }
+
+    fn stored_row(store: &StateStore, height: u32) -> Vec<[u8; 32]> {
+        let txn = store.db_arc().begin_read().unwrap();
+        read_height_index_ids(&txn.open_table(HEADERS_BY_HEIGHT).unwrap(), height).unwrap()
+    }
+
+    fn store_row(store: &StateStore, height: u32, ids: &[[u8; 32]]) {
+        let txn = crate::begin_write_qr(&store.db_arc()).unwrap();
+        txn.open_table(HEADERS_BY_HEIGHT)
+            .unwrap()
+            .insert(u64::from(height), ids.concat().as_slice())
+            .unwrap();
+        txn.commit().unwrap();
+    }
+
+    /// A chain of three headers and another branch from its first one that
+    /// becomes the best chain with its last header, at a height without a row.
+    fn switch_to_a_longer_branch(store: &mut StateStore, batch: bool) {
+        put(store, GENESIS, [0; 32], 1, true);
+        put(store, OLD_2, GENESIS, 2, true);
+        put(store, OLD_3, OLD_2, 3, true);
+        if batch {
+            store.begin_header_batch();
+        }
+        put(store, NEW_2, GENESIS, 2, false);
+        put(store, NEW_3, NEW_2, 3, false);
+        put(store, NEW_4, NEW_3, 4, true);
+        if batch {
+            store.flush_header_batch().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_longer_branch_is_first_in_every_row_of_the_switch() {
+        for batch in [false, true] {
+            let (mut store, _dir) = fresh_store();
+            switch_to_a_longer_branch(&mut store, batch);
+            assert_eq!(stored_row(&store, 1), [GENESIS]);
+            assert_eq!(stored_row(&store, 2), [NEW_2, OLD_2], "batch: {batch}");
+            assert_eq!(stored_row(&store, 3), [NEW_3, OLD_3], "batch: {batch}");
+            assert_eq!(stored_row(&store, 4), [NEW_4]);
+        }
+    }
+
+    /// Rows of an earlier version can name another branch first.
+    #[test]
+    fn readers_name_the_best_chain_first_whatever_the_stored_order() {
+        let (mut store, _dir) = fresh_store();
+        switch_to_a_longer_branch(&mut store, false);
+        let sibling = [0xC2; 32];
+        store_row(&store, 2, &[OLD_2, sibling, NEW_2]);
+        store_row(&store, 3, &[OLD_3, NEW_3]);
+        // A height the best chain has no entry for keeps the stored order.
+        store_row(&store, 9, &[OLD_3, NEW_3]);
+
+        for (height, expected) in [
+            (1, vec![GENESIS]),
+            (2, vec![NEW_2, OLD_2, sibling]),
+            (3, vec![NEW_3, OLD_3]),
+            (4, vec![NEW_4]),
+            (5, vec![]),
+            (9, vec![OLD_3, NEW_3]),
+        ] {
+            assert_eq!(store.header_ids_at_height_all(height).unwrap(), expected);
+            assert_eq!(
+                store
+                    .reader_handle()
+                    .header_ids_at_height_all(height)
+                    .unwrap(),
+                expected
+            );
+        }
+    }
 }

@@ -237,7 +237,9 @@ pub fn read_spending_proof(r: &mut VlqReader) -> Result<SpendingProof, ReadError
     super::context_extension::write_context_extension_versioned(
         &mut w,
         &extension,
-        r.activated_script_version().unwrap_or(3),
+        r.ergo_tree_version()
+            .or(r.activated_script_version())
+            .unwrap_or(3),
     )
     .map_err(|e| ReadError::InvalidData(format!("extension re-serialize: {e}")))?;
     let extension_bytes = w.result();
@@ -324,7 +326,7 @@ mod tests {
         ext.values.insert(
             5,
             (
-                SigmaType::SColl(Box::new(SigmaType::SByte)),
+                SigmaType::coll(SigmaType::SByte),
                 SigmaValue::Coll(crate::sigma_value::CollValue::Bytes(vec![1, 2, 3])),
             ),
         );

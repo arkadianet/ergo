@@ -587,7 +587,7 @@ fn constant_inventory_unaccounted_entries_fail() {
 fn tuple_method_inventory_all_arities_match_jvm() {
     let json = oracle();
     let methods = json["tupleMethods"].as_array().unwrap();
-    assert_eq!(methods.len(), 257);
+    assert_eq!(methods.len(), 127);
     let mut names = BTreeSet::new();
     for method in methods {
         let name = method["name"].as_str().unwrap();
@@ -606,12 +606,15 @@ fn tuple_method_inventory_all_arities_match_jvm() {
             ),
         };
         assert_eq!(method["minArity"], first);
-        assert_eq!(method["maxArity"], 255);
+        // A type has at most 128 parts; an accessor's function type adds two to
+        // the tuple's own.
+        let last = if name.starts_with('_') { 125 } else { 127 };
+        assert_eq!(method["maxArity"], last);
         assert_eq!(method["versions"], serde_json::json!([0, 1, 2, 3]));
         assert_kind(name, op::opcode_cost(opcode).unwrap(), &method["costKind"]);
     }
     assert!(names.contains("size") && names.contains("apply"));
-    for field in 1..=255 {
+    for field in 1..=125 {
         assert!(names.contains(format!("_{field}").as_str()));
     }
 }

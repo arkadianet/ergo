@@ -28,7 +28,7 @@ pub fn upcoming_transactions_proof(
             op: "candidate_proof_tx_id",
             reason: format!("{error:?}"),
         })?;
-    let witnesses: Vec<Vec<u8>> = if header.version >= 2 {
+    let witnesses: Vec<Vec<u8>> = if header.commits_to_witnesses() {
         transactions
             .iter()
             .map(|tx| {

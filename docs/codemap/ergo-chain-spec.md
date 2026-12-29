@@ -24,6 +24,7 @@
 - `ReemissionParams` (struct) — EIP-27 activation/stop heights + emission/reemission NFT and token `Digest32` ids — `src/lib.rs:346`
 - `GenesisParams` (struct) — 33-byte `state_digest`, optional height-1 `header_id`, optional compile-time-embedded `boxes_json` (`include_str!` of `test-vectors/<net>/genesis_boxes.json`) — `src/lib.rs:389`
 - `BlockTimingParams` (struct) — `desired_interval_ms` + `header_chain_diff`; `header_freshness_threshold_ms()` = product of the two, the sync-tip gate — `src/lib.rs:459`
+- `PopowProofFloor` (struct) — lowest height and difficulty of a NiPoPoW bootstrap proof (mainnet only) — `src/lib.rs`
 - `BootstrapParams` (struct) — seed `SocketAddr` peers + optional `(height, block_id)` script-validation checkpoint — `src/lib.rs:507`
 - `ChainSpec` (struct) — aggregate; note `reemission: Option<ReemissionParams>` is `None` on the post-PR-#2252 testnet — `src/lib.rs:526`
 - `ChainSpec::for_network` (fn) — the documented sole `Network` branch point at the crate boundary — `src/lib.rs:589`

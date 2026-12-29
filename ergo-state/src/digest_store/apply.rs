@@ -177,6 +177,9 @@ impl crate::backend::HeaderSectionStore for DigestStateStore {
     fn get_header_meta(&self, header_id: &[u8; 32]) -> Result<Option<HeaderMeta>, StateError> {
         self.headers.get_header_meta(header_id)
     }
+    fn headers_at_height(&self, height: u32) -> Result<usize, StateError> {
+        self.headers.headers_at_height(height)
+    }
     fn get_header_id_at_height(&self, height: u32) -> Result<Option<[u8; 32]>, StateError> {
         self.headers.get_header_id_at_height(height)
     }
@@ -250,6 +253,9 @@ impl crate::backend::HeaderSectionStore for DigestStateStore {
     fn mark_session_invalid(&mut self, header_id: [u8; 32]) {
         self.session_invalids.insert(header_id);
     }
+    fn clear_session_invalid(&mut self, header_id: &[u8; 32]) {
+        self.session_invalids.remove(header_id);
+    }
     fn invalidate_validation_branch_with_reason(
         &mut self,
         header_id: [u8; 32],
@@ -267,11 +273,41 @@ impl crate::backend::HeaderSectionStore for DigestStateStore {
         // The whole substrate is the shared header tables, so the walk, the
         // `pow_validity = 3` writes and the best-header re-anchor are the same
         // code the UTXO backend runs; only the chain-state mirroring differs.
-        let (invalidated, cs_after) =
-            self.headers
-                .invalidate_validation_branch(header_id, reason, &self.chain_state)?;
+        let (invalidated, cs_after) = self.headers.invalidate_validation_branch(
+            header_id,
+            reason,
+            &self.chain_state,
+            &crate::header_store::BranchLimits {
+                reorg_floor: self.reorg_floor(),
+                session_invalids: &self.session_invalids,
+            },
+        )?;
         self.chain_state = cs_after;
         Ok(invalidated)
+    }
+    fn best_valid_header(&self) -> Result<Option<crate::BestHeader>, StateError> {
+        self.headers.best_valid_header(
+            &self.chain_state,
+            &crate::header_store::BranchLimits {
+                reorg_floor: self.reorg_floor(),
+                session_invalids: &self.session_invalids,
+            },
+            &Default::default(),
+        )
+    }
+    fn lift_outdated_rejections(&mut self) -> Result<Vec<([u8; 32], u32)>, StateError> {
+        let (lifted, moved) = self.headers.lift_outdated_rejections(
+            &self.chain_state,
+            &crate::header_store::BranchLimits {
+                reorg_floor: self.reorg_floor(),
+                session_invalids: &self.session_invalids,
+            },
+            crate::backend::ChainStateRead::keep_versions(self),
+        )?;
+        if let Some(cs_after) = moved {
+            self.chain_state = cs_after;
+        }
+        Ok(lifted)
     }
     fn is_invalid(&self, header_id: &[u8; 32]) -> Result<bool, StateError> {
         if self.session_invalids.contains(header_id) {

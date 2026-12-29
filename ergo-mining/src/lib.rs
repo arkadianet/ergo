@@ -49,6 +49,7 @@ pub use handle::{
 };
 pub use reward_script::{reward_output_script, reward_output_script_from_hex, REWARD_SCRIPT_LEN};
 
+mod assembled_block;
 mod genesis;
 mod policy_store;
 mod retained_size;

@@ -1,8 +1,8 @@
 //> using scala 2.12
 //> using options -Xfatal-warnings
-//> using dep org.scorexfoundation::sigma-state:6.0.6
-//> using dep org.ergoplatform::ergo-wallet:6.0.6
-//> using dep org.ergoplatform::ergo-core:6.0.6
+//> using dep org.scorexfoundation::sigma-state:6.0.10
+//> using dep org.ergoplatform::ergo-wallet:6.0.9
+//> using dep org.ergoplatform::ergo-core:6.0.9
 //> using dep io.circe::circe-core:0.13.0
 //> using repository "https://gitlab.com/api/v4/projects/61211221/packages/maven"
 
@@ -25,6 +25,8 @@ import scala.sys.process._
 object CostConstants {
   private val script = "scripts/jvm_cost_constants_extractor/CostConstants.scala"
   private val output = "test-vectors/ergo-sigma/cost-ledger/scala-constants.json"
+  // Set when the pinned releases are replaced by the node jar of the same commits.
+  private val jar = sys.env.get("ERGO_609_JAR").fold("")(_ => " --jar <node jar>")
   private val printer = Printer.spaces2.copy(sortKeys = true)
   private def str(s: String): Json = Json.fromString(s)
   private def num(n: Int): Json = Json.fromInt(n)
@@ -123,6 +125,10 @@ object CostConstants {
       version <- 0 to 3
       arity <- 2 to sigma.data.SigmaConstants.MaxTupleLength.value
       name <- Seq("size", "apply") ++ (1 to arity).map(i => s"_$i")
+      // A type has at most MaxTypeSize parts: the tuple's own, and for an
+      // accessor also its function type.
+      parts = if (name.startsWith("_")) arity + 3 else arity + 1
+      if parts <= sigma.data.SigmaConstants.MaxTypeSize.value
     } yield VersionContext.withVersions(version.toByte, version.toByte) {
       val method = STupleMethods.getTupleMethod(STuple(Vector.fill(arity)(SInt)), name).get
       val declaration = Json.obj("name" -> str(method.name),
@@ -165,10 +171,10 @@ object CostConstants {
       "methods" -> arr(methods), "tupleMethods" -> arr(tupleMethods), "constants" -> Json.obj(constants: _*))
     val count = opcodes.size + methods.size + tupleMethods.size + constants.size
     val manifest = Json.obj(
-      "scala" -> Json.obj("ergo_version" -> str("6.0.6"), "sigmastate_version" -> str("6.0.6"),
+      "scala" -> Json.obj("ergo_version" -> str("6.0.9"), "sigmastate_version" -> str("6.0.10"),
         "node_app_version" -> Json.Null, "source_shas" -> Json.obj(
-          "sigmastate" -> str("ab0b15ceb9d34f2ccd6e68e3e2a8aa27cd16a042"),
-          "ergo" -> str("23aabead88774d27f2c9190ace3c9abbc8f1d5cb"))),
+          "sigmastate" -> str("839ada8fab1e9edfecc528a3201cc6fcb7c46e05"),
+          "ergo" -> str("ec2e69c5e4447fdbdd6bc9adf6e012b62bfd39cd"))),
       "rust" -> Json.obj("git_sha" -> str(revision), "toolchain" -> str(command("rustc", "--version")),
         "features" -> Json.arr()),
       "tool" -> Json.obj("script" -> str(script), "git_sha" -> str(revision),
@@ -181,7 +187,7 @@ object CostConstants {
         "devnet_chain_id" -> Json.Null, "activated_script_version" -> arr((0 to 3).map(num)),
         "ergo_tree_version" -> arr((0 to 3).map(num)), "block_version" -> Json.Null,
         "voted_params" -> Json.obj((4 to 8).map(id => id.toString -> Json.Null): _*)),
-      "run" -> Json.obj("command_line" -> str(s"scala-cli run $script --server=false --jvm system -- $revision $timestamp"),
+      "run" -> Json.obj("command_line" -> str(s"scala-cli run $script --server=false --jvm system$jar -- $revision $timestamp"),
         "seeds" -> Json.arr(), "timestamp" -> str(timestamp),
         "timestamp_basis" -> str("explicit capture timestamp; reuse for byte-identical regeneration"),
         "selected" -> num(count), "executed" -> num(count), "skipped" -> num(0), "failed" -> num(0)),

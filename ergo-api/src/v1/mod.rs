@@ -27,6 +27,7 @@ pub mod openapi;
 pub mod operator;
 pub mod pricing;
 pub mod realtime;
+mod results;
 pub mod routes;
 pub mod script;
 pub mod webhooks;
@@ -49,6 +50,8 @@ pub use mempool_depth::{
 };
 pub use operator::{operator_router, OperatorState};
 pub use realtime::{spawn_event_bridge, ConnLimiter, RealtimeBus, RealtimeHandle};
+#[doc(hidden)]
+pub use routes::transactions::submit_reason;
 pub use routes::{
     batch_router, v1_router, wallet_chain_router, V1ChainState, V1State, WalletChainState,
 };

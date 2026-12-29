@@ -577,13 +577,9 @@ pub trait NodeChainQuery: Send + Sync {
     ///
     /// `tree_bytes` is the canonical ergoTree wire form (the result of
     /// `Base16.decode` on the request body's hex string — the handler
-    /// owns the hex parse and surfaces 400 on bad hex). Matching is
-    /// byte-equality between `tree_bytes` and each output's stored
-    /// `ergo_tree_bytes`, which is what Scala's `MempoolReader` does
-    /// after hashing both sides to a 32-byte `tree_hash` (the hashing
-    /// step is an optimization for the indexer-side path; for the
-    /// mempool overlay the pool is small enough that direct byte
-    /// equality is cheaper than per-tree blake2b256).
+    /// owns the hex parse and surfaces 400 on bad hex). Bytes are compared
+    /// directly: the pool is small enough that this is cheaper than hashing
+    /// every script.
     ///
     /// Always 200 with a (possibly empty) JSON array; no pagination
     /// (matches Scala's bare-list response for this endpoint). Order

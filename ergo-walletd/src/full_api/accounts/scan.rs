@@ -277,7 +277,7 @@ pub async fn transactions(
     };
     let txs = match state
         .admin
-        .transactions_by_scan_id(u32::from(scan_id), page_in)
+        .transactions_by_scan_id(u32::from(scan_id), page_in, Default::default())
         .await
     {
         Ok(p) => p,

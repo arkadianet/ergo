@@ -565,10 +565,10 @@
       "mode": "type",
       "bytes_hex": "181818181818181863",
       "version": 3,
-      "result": "ACCEPT",
+      "result": "SerializerException",
       "position": 9,
       "rule_id": null,
-      "canonical_hex": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c63"
+      "canonical_hex": null
     },
     {
       "name": "option-8",
@@ -585,10 +585,10 @@
       "mode": "type",
       "bytes_hex": "303030303030303063",
       "version": 3,
-      "result": "ACCEPT",
+      "result": "SerializerException",
       "position": 9,
       "rule_id": null,
-      "canonical_hex": "240c240c240c240c240c240c240c240c63"
+      "canonical_hex": null
     },
     {
       "name": "pair-left-8",
@@ -715,7 +715,7 @@
       "mode": "expression",
       "bytes_hex": "e3000c0c0c0c0c0c0c0c0e",
       "version": 3,
-      "result": "ACCEPT",
+      "result": "SerializerException",
       "position": 11,
       "rule_id": null,
       "canonical_hex": null
@@ -735,7 +735,7 @@
       "mode": "expression",
       "bytes_hex": "d5040c0c0c0c0c0c0c0c0e00",
       "version": 3,
-      "result": "ACCEPT",
+      "result": "SerializerException",
       "position": 12,
       "rule_id": null,
       "canonical_hex": null
@@ -745,7 +745,7 @@
       "mode": "expression",
       "bytes_hex": "db6a0add0c0c0c0c0c0c0c0c0e",
       "version": 3,
-      "result": "ACCEPT",
+      "result": "SerializerException",
       "position": 13,
       "rule_id": null,
       "canonical_hex": null
@@ -1035,8 +1035,8 @@
       "mode": "tree",
       "bytes_hex": "2800d1c6ff181818181818181850505050505050505050505050505050505050505050505050505050505050505050505050505050505050501818181818181818181818181818181818181818181818181c01000004000000000fff",
       "version": 3,
-      "result": "DeserializeCallDepthExceeded",
-      "position": 14,
+      "result": "SerializerException",
+      "position": 3,
       "rule_id": null,
       "canonical_hex": null
     },
@@ -1075,8 +1075,8 @@
       "mode": "box-candidate",
       "bytes_hex": "39c904cdff7e040404040000",
       "version": 3,
-      "result": "ACCEPT",
-      "position": 12,
+      "result": "SerializerException",
+      "position": 8,
       "rule_id": null,
       "canonical_hex": null
     },

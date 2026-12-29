@@ -20,7 +20,7 @@ use axum::response::{IntoResponse, Response};
 use axum::{Json, RequestExt};
 
 use super::route_registry::FamilyRouter;
-use crate::auth::{ApiSecurity, API_KEY_HEADER};
+use crate::auth::ApiSecurity;
 use crate::v1::{BlockingReads, Governor, ReadLane, RouteClass};
 
 /// Rows covered by one token on top of the route's own weight. A row is about
@@ -52,11 +52,10 @@ impl CompatLimits {
 
     fn exempt(&self, req: &Request) -> bool {
         self.governor.exempt_loopback(req)
-            || self.security.as_ref().is_some_and(|security| {
-                req.headers()
-                    .get(API_KEY_HEADER)
-                    .is_some_and(|key| security.recognizes(key.as_bytes()))
-            })
+            || self
+                .security
+                .as_ref()
+                .is_some_and(|security| security.request_carries_known_key(req))
     }
 }
 
@@ -283,6 +282,7 @@ fn lane_refusal(refusal: &Response) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::API_KEY_HEADER;
 
     fn plan_for(route: &str, params: &[(&str, &str)]) -> Plan {
         let owned = params.iter().map(|(k, v)| (k.to_string(), v.to_string()));

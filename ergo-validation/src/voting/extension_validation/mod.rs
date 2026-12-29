@@ -130,6 +130,9 @@ pub enum ExtensionValidationError {
         /// Count of `computed.status_updates`.
         computed_status_n: usize,
     },
+    /// The proposal under key `(0x00, 124)` has no serialized form.
+    #[error("proposed update: {0}")]
+    UnwritableProposal(#[source] crate::voting::validation_settings::ValidationSettingsCodecError),
     /// `exMatchParameters` — `proposedUpdate` field differs from the
     /// recompute.
     #[error("exMatchParameters proposedUpdate differs")]
@@ -184,6 +187,14 @@ pub fn validate_epoch_extension(
     let parsed_settings_update =
         crate::voting::validation_settings::parse_validation_settings_update(extension)
             .map_err(ExtensionValidationError::ParseValidationSettings)?;
+    // Both become part of the state context this block produces, so both need
+    // a serialized form, whichever rules are active.
+    parsed_proposed
+        .check_writable()
+        .map_err(ExtensionValidationError::UnwritableProposal)?;
+    parsed_settings_update
+        .check_writable()
+        .map_err(ExtensionValidationError::ParseValidationSettings)?;
 
     // fork_vote: this block's header.votes contains SoftFork (= 120).
     let fork_vote = header.votes.iter().any(|&v| v as i8 == SOFT_FORK_ID);

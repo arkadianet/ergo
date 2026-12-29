@@ -327,6 +327,94 @@ fn operation_paths() -> Vec<(String, String)> {
         .collect()
 }
 
+/// A wallet that scanned to height 8, with one transaction each at heights 3, 7
+/// and 8.
+fn app_with_transactions(dir: &tempfile::TempDir) -> Router {
+    use ergo_wallet_service::wallet::tables::{wallet_tx_key, WALLET_TXS};
+    let path = dir.path().join("wallet.redb");
+    drop(RedbWalletStore::open_standalone(&path).unwrap());
+    let db = redb::Database::open(&path).unwrap();
+    let write = db.begin_write().unwrap();
+    for height in [3u8, 7, 8] {
+        let row = ergo_wallet_service::WalletTransaction {
+            tx_id: [height; 32],
+            block_height: height.into(),
+            block_id: [0; 32],
+            wallet_outputs: vec![],
+            wallet_inputs: vec![],
+        };
+        write
+            .open_table(WALLET_TXS)
+            .unwrap()
+            .insert(
+                wallet_tx_key(row.block_height, &row.tx_id),
+                bincode::serialize(&row).unwrap(),
+            )
+            .unwrap();
+    }
+    write.commit().unwrap();
+    drop(db);
+    let (app, _, store) = app(dir);
+    // The start of the host left the scan marked as invalid at height 0.
+    let mut write = store.begin_write().unwrap();
+    write.set_scan_invalidated(false).unwrap();
+    write.set_scan_cursor(8, Some(&[8; 32])).unwrap();
+    write.commit().unwrap();
+    app
+}
+
+#[tokio::test]
+async fn compat_transaction_lists_filter_by_height_or_confirmations() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = app_with_transactions(&dir);
+    for list in ["/wallet/transactions", "/wallet/transactionsByScanId/10"] {
+        for (query, expected) in [
+            ("", vec![3, 7, 8]),
+            // A transaction in the newest scanned block has no confirmations.
+            ("?minConfirmations=0", vec![3, 7, 8]),
+            ("?minConfirmations=1", vec![3, 7]),
+            ("?minConfirmations=2", vec![3]),
+            ("?minConfirmations=9", vec![]),
+            ("?maxConfirmations=1", vec![7, 8]),
+            ("?minConfirmations=1&maxConfirmations=1", vec![7]),
+            ("?minInclusionHeight=7", vec![7, 8]),
+            ("?maxInclusionHeight=7", vec![3, 7]),
+            ("?minInclusionHeight=4&maxInclusionHeight=7", vec![7]),
+            (
+                "?minConfirmations=1&maxConfirmations=2147483647",
+                vec![3, 7],
+            ),
+        ] {
+            let path = format!("{list}{query}");
+            let (status, body) = request(&app, "GET", &path, Some(KEY), "").await;
+            assert_eq!(status, StatusCode::OK, "{path}: {body}");
+            assert_eq!(body["total"], expected.len(), "{path}");
+            let listed: Vec<_> = body["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tx| tx["blockHeight"].as_u64().unwrap())
+                .collect();
+            assert_eq!(listed, expected, "{path}");
+        }
+        for query in [
+            "?minConfirmations=1&minInclusionHeight=1",
+            "?maxConfirmations=5&maxInclusionHeight=5",
+            "?minConfirmations=-1",
+            "?minConfirmations=many",
+        ] {
+            let path = format!("{list}{query}");
+            let (status, _) = request(&app, "GET", &path, Some(KEY), "").await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+        }
+        // The page is taken from the filtered list.
+        let path = format!("{list}?minConfirmations=1&offset=1&limit=1");
+        let (_, body) = request(&app, "GET", &path, Some(KEY), "").await;
+        assert_eq!(body["total"], 2);
+        assert_eq!(body["items"][0]["blockHeight"], 7);
+    }
+}
+
 #[tokio::test]
 async fn native_and_compat_inventory_is_mounted_and_auth_precedes_payload_parsing() {
     let dir = tempfile::tempdir().unwrap();

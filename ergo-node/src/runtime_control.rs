@@ -28,6 +28,10 @@ pub struct PeerControlRequest {
 
 type DependencyReader = Arc<dyn Fn(bool) -> Dependencies + Send + Sync>;
 
+/// Whether a store failed in the minute before the given time, in Unix
+/// milliseconds. The flag asks for the index store as well.
+type FaultSource = fn(u64, bool) -> bool;
+
 struct LiveConfig {
     revision: u64,
     limits: ApiLimits,
@@ -48,10 +52,24 @@ pub struct RuntimeControl {
     /// Whether that proxy's clients pay for the Scala-compatible routes.
     charge_proxy_compat: bool,
     headers_only: bool,
+    storage_fault: FaultSource,
 }
 
 impl RuntimeControl {
     pub fn new(config: &NodeConfig) -> Result<Arc<Self>, String> {
+        Self::with_fault_source(
+            config,
+            ergo_state::storage_observability::active_storage_fault,
+        )
+    }
+
+    /// [`Self::new`] with another source of storage faults. The record `new`
+    /// uses is shared by the whole process, so in the test binary it also holds
+    /// the failures other tests provoke.
+    pub(crate) fn with_fault_source(
+        config: &NodeConfig,
+        storage_fault: FaultSource,
+    ) -> Result<Arc<Self>, String> {
         config.api_limits.validate()?;
         config.api_readiness.validate()?;
         let governor = ergo_api::v1::Governor::new(
@@ -76,6 +94,8 @@ impl RuntimeControl {
                 "agent_name": config.agent_name, "node_name": config.node_name,
                 "state_type": config.state_type.as_str(), "verify_transactions": config.verify_transactions,
                 "blocks_to_keep": config.blocks_to_keep, "keep_versions": config.keep_versions,
+                "ad_proofs_suffix_length": config.ad_proofs_suffix_length.map_or(-1, i64::from),
+                "remove_expired_ad_proofs": config.remove_expired_ad_proofs,
                 "utxo_bootstrap": config.utxo_bootstrap, "nipopow_bootstrap": config.nipopow_bootstrap,
                 "script_validation_checkpoint_configured": config.script_validation_checkpoint.is_some(),
                 "header_checkpoint_configured": config.header_checkpoint.is_some(),
@@ -130,6 +150,7 @@ impl RuntimeControl {
             behind_proxy: config.api_local_reverse_proxy,
             charge_proxy_compat,
             headers_only: !config.verify_transactions,
+            storage_fault,
         }))
     }
 
@@ -342,12 +363,7 @@ impl RuntimeControl {
             }
             _ => {}
         }
-        if status.apply_wedged
-            || ergo_state::storage_observability::active_storage_fault(
-                unix_ms,
-                live.policy.require_indexer,
-            )
-        {
+        if status.apply_wedged || (self.storage_fault)(unix_ms, live.policy.require_indexer) {
             readiness.reasons.push("runtime_or_storage_fault".into());
         }
         let height = if self.headers_only {
@@ -409,9 +425,9 @@ mod tests {
     #[test]
     fn stale_revision_cannot_pass_after_restart() {
         let config = config();
-        let old = RuntimeControl::new(&config).unwrap();
+        let old = RuntimeControl::with_fault_source(&config, |_, _| false).unwrap();
         let revision = old.effective_config()["revision"].clone();
-        let restarted = RuntimeControl::new(&config).unwrap();
+        let restarted = RuntimeControl::with_fault_source(&config, |_, _| false).unwrap();
         assert_ne!(restarted.effective_config()["revision"], revision);
         assert!(matches!(
             restarted.patch(
@@ -428,7 +444,7 @@ mod tests {
     fn patch_is_atomic_redacted_and_revision_checked() {
         let mut config = config();
         config.api_key_hash = Some("a".repeat(64));
-        let control = RuntimeControl::new(&config).unwrap();
+        let control = RuntimeControl::with_fault_source(&config, |_, _| false).unwrap();
         let before = control.effective_config();
         assert!(!before.to_string().contains(&"a".repeat(64)));
         let bad = serde_json::from_value(
@@ -462,7 +478,7 @@ mod tests {
 
     #[test]
     fn sync_is_live_but_unready_and_stale_heartbeat_fails_liveness() {
-        let control = RuntimeControl::new(&config()).unwrap();
+        let control = RuntimeControl::with_fault_source(&config(), |_, _| false).unwrap();
         let now = Instant::now();
         let mut snapshot = crate::snapshot::NodeSnapshot::empty(
             ergo_api::types::ApiInfo {
@@ -500,7 +516,7 @@ mod tests {
     fn bounded_apply_keeps_stale_heartbeat_live_but_idle_or_wedged_does_not() {
         let mut config = config();
         config.api_readiness.heartbeat_max_age_ms = 60_000;
-        let control = RuntimeControl::new(&config).unwrap();
+        let control = RuntimeControl::with_fault_source(&config, |_, _| false).unwrap();
         control.beat();
         let mut snapshot = probe_snapshot();
         let now = Instant::now() + std::time::Duration::from_secs(180);
@@ -534,8 +550,39 @@ mod tests {
     }
 
     #[test]
+    fn a_storage_fault_makes_the_node_unready() {
+        let mut config = config();
+        config.api_readiness.require_indexer = true;
+        // Reports a fault only for the time and the store setting it is asked for.
+        let control =
+            RuntimeControl::with_fault_source(&config, |now, index| now == 5_000 && index).unwrap();
+        control.beat();
+        let snapshot = crate::snapshot::NodeSnapshot::empty(
+            ergo_api::types::ApiInfo {
+                agent_name: "test".into(),
+                node_name: "test".into(),
+                network: "devnet".into(),
+                version: "test".into(),
+                started_at_unix_ms: 0,
+                uptime_seconds: 0,
+                target_block_interval_ms: 120_000,
+            },
+            ergo_api::types::ApiWeightFunction::Cost,
+        );
+        let faulty = |unix_ms| {
+            let probes = control.probes_at(&snapshot, Instant::now(), unix_ms);
+            probes
+                .readiness
+                .reasons
+                .contains(&"runtime_or_storage_fault".into())
+        };
+        assert!(faulty(5_000));
+        assert!(!faulty(5_001));
+    }
+
+    #[test]
     fn readiness_tolerates_at_tip_gap_and_long_network_block_interval() {
-        let control = RuntimeControl::new(&config()).unwrap();
+        let control = RuntimeControl::with_fault_source(&config(), |_, _| false).unwrap();
         control.beat();
         let mut snapshot = probe_snapshot();
         snapshot.health.status = HealthStatus::Ok;
@@ -569,7 +616,7 @@ mod tests {
 
     #[test]
     fn readiness_accepts_consensus_future_timestamp_drift() {
-        let control = RuntimeControl::new(&config()).unwrap();
+        let control = RuntimeControl::with_fault_source(&config(), |_, _| false).unwrap();
         control.beat();
         let mut snapshot = probe_snapshot();
         snapshot.health.status = HealthStatus::Ok;
@@ -605,7 +652,7 @@ mod tests {
 
     #[test]
     fn probes_only_read_and_disclose_required_dependencies() {
-        let control = RuntimeControl::new(&config()).unwrap();
+        let control = RuntimeControl::with_fault_source(&config(), |_, _| false).unwrap();
         control.beat();
         control.set_dependencies(Arc::new(|_| {
             panic!("optional dependencies must not be read")
@@ -631,7 +678,7 @@ mod tests {
 
     #[test]
     fn stop_releases_storage_dependencies_even_if_control_is_retained() {
-        let control = RuntimeControl::new(&config()).unwrap();
+        let control = RuntimeControl::with_fault_source(&config(), |_, _| false).unwrap();
         let dependency = Arc::new(());
         let weak = Arc::downgrade(&dependency);
         control.set_dependencies(Arc::new(move |_| {
@@ -648,7 +695,7 @@ mod tests {
         let mut config = config();
         config.api_readiness.require_indexer = true;
         config.api_readiness.require_wallet = true;
-        let control = RuntimeControl::new(&config).unwrap();
+        let control = RuntimeControl::with_fault_source(&config, |_, _| false).unwrap();
         control.beat();
         let now = Instant::now();
         let mut snapshot = crate::snapshot::NodeSnapshot::empty(

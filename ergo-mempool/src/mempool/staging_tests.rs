@@ -189,7 +189,7 @@ impl PoolAwareProbe {
     }
 }
 impl Validator for PoolAwareProbe {
-    fn peek_fee(&self, tx_bytes: &[u8]) -> Result<PeekedTx, ValidationErr> {
+    fn peek_fee(&self, tx_bytes: &[u8], _: u8) -> Result<PeekedTx, ValidationErr> {
         let p = self.plans.get(tx_bytes).ok_or(ValidationErr::Deserialize)?;
         Ok(PeekedTx {
             tx_id: p.tx_id,
@@ -197,7 +197,7 @@ impl Validator for PoolAwareProbe {
             contains_storage_rent_claim: false,
         })
     }
-    fn peek_structure(&self, tx_bytes: &[u8]) -> Result<PeekedStructure, ValidationErr> {
+    fn peek_structure(&self, tx_bytes: &[u8], _: u8) -> Result<PeekedStructure, ValidationErr> {
         let p = self.plans.get(tx_bytes).ok_or(ValidationErr::Deserialize)?;
         Ok(PeekedStructure {
             tx_id: p.tx_id,

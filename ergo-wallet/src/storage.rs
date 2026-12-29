@@ -12,7 +12,9 @@
 //!   (deterministic; two wallets with the same ciphertext produce the
 //!   same filename — impossible in practice given random IVs)
 //! - directory-scan rule: if exactly one file in `<data_dir>/wallet/`,
-//!   load any name; if multiple files, filter to `.json` and load first.
+//!   load any name; if multiple files, filter to `.json`. Scala then loads the
+//!   first; here the one that belongs to the wallet database is chosen
+//!   ([`SecretStorage::choose_key_file`]).
 //! - wire shape: see `EncryptedSecret` struct below.
 //! - `usePre1627KeyDerivation` defaults to `true` when missing or null (tier-1
 //!   wallet-import compatibility for pre-Sigma-5.0 secret files).
@@ -530,9 +532,7 @@ pub enum LockState {
 /// Concurrent access is mediated by a `Mutex<SecretStorage>` at the
 /// integration layer (`ergo-node`).
 pub struct SecretStorage {
-    /// Directory holding `<uuid>.json` secret files. Per Scala
-    /// `JsonSecretStorage.scala:133-144`: load the first `.json` file
-    /// in this dir when multiple exist; load any file when one exists.
+    /// Directory holding `<uuid>.json` secret files; see [`Self::key_files`].
     secret_dir: PathBuf,
     /// The in-memory unlocked master key (when `LockState::Unlocked`).
     /// `Zeroizing` ensures the secret bytes are zeroed when this field
@@ -547,9 +547,14 @@ pub struct SecretStorage {
     upgrade: Option<KeystoreUpgrade>,
     /// Database key sealed into a wallet created by `init` or `restore`.
     new_wallet_data_key: Option<zeroize::Zeroizing<[u8; 32]>>,
+    /// Key the host opened the wallet database with, if it knows one.
+    database_key: Option<zeroize::Zeroizing<[u8; 32]>>,
 }
 
+mod key_files;
+
 pub use crate::master::{UnlockedMaster, UnlockedSecret};
+pub use key_files::{Fit, KeyFileChoice, OpenedKeyFile, TrackedKey};
 
 /// Master encoding that derives a wallet's persisted keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -575,7 +580,14 @@ impl SecretStorage {
             cached_secret_path: None,
             upgrade: None,
             new_wallet_data_key: None,
+            database_key: None,
         }
+    }
+
+    /// Name the key the wallet database was opened with. Of several key files,
+    /// the one that holds it is the wallet's.
+    pub fn set_database_key(&mut self, key: [u8; 32]) {
+        self.database_key = Some(zeroize::Zeroizing::new(key));
     }
 
     /// Seal `key` into the keystore that a later `init` or `restore` creates.
@@ -585,7 +597,8 @@ impl SecretStorage {
 
     /// Recover the wallet database key with `password` without unlocking.
     /// `Ok(None)` means the keystore holds no database key yet; a wrong
-    /// password is [`WalletError::Decryption`] in every case.
+    /// password is [`WalletError::Decryption`] in every case. For a directory
+    /// with one key file; see [`Self::choose_key_file`] for several.
     pub fn open_data_key(
         secret_dir: &Path,
         password: &str,
@@ -604,8 +617,16 @@ impl SecretStorage {
         password: &str,
         key: &[u8; 32],
     ) -> Result<(), WalletError> {
-        let path = Self::find_secret_file(secret_dir)?;
-        let file = Self::read_secret_file(&path)?;
+        Self::install_data_key_in(&Self::find_secret_file(secret_dir)?, password, key)
+    }
+
+    /// [`Self::install_data_key`] into the key file at `path`.
+    pub fn install_data_key_in(
+        path: &Path,
+        password: &str,
+        key: &[u8; 32],
+    ) -> Result<(), WalletError> {
+        let file = Self::read_secret_file(path)?;
         let opened = file.open_secret(password)?;
         if opened.data_key.is_some() {
             return Err(WalletError::SecretFile(
@@ -621,7 +642,7 @@ impl SecretStorage {
         )?;
         let json = serde_json::to_vec_pretty(&secret)
             .map_err(|e| WalletError::SecretFile(format!("serialize: {e}")))?;
-        replace_secret_file(&path, &json)
+        replace_secret_file(path, &json)
     }
 
     fn read_secret_file(path: &Path) -> Result<KeystoreFile, WalletError> {
@@ -637,9 +658,29 @@ impl SecretStorage {
     /// `WalletState::empty(use_pre_1627)` correctly at boot —
     /// BEFORE the operator unlocks.
     ///
+    /// Of several key files the password decides which one is used. Until
+    /// then this is the flag of the first that can be read, and none is
+    /// cached.
+    ///
     /// Returns `WalletUninitialized` if no secret file exists.
     pub fn load_metadata(&mut self) -> Result<bool, WalletError> {
-        let path = Self::find_secret_file(&self.secret_dir)?;
+        let mut files = match &self.cached_secret_path {
+            Some(path) => vec![path.clone()],
+            None => Self::key_files(&self.secret_dir)?,
+        };
+        if files.len() > 1 {
+            let mut first_error = None;
+            for path in &files {
+                match Self::read_secret_file(path) {
+                    Ok(secret) => return Ok(secret.use_pre_1627()),
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                    }
+                }
+            }
+            return Err(first_error.unwrap_or(WalletError::WalletUninitialized));
+        }
+        let path = files.swap_remove(0);
         let secret = Self::read_secret_file(&path)?;
         let use_pre_1627 = secret.use_pre_1627();
         self.cached_secret_file = Some(secret);
@@ -675,43 +716,10 @@ impl SecretStorage {
         }
     }
 
-    /// Scala-parity directory scan rule per
-    /// `JsonSecretStorage.scala:133-144`:
-    /// - If exactly one file in `secret_dir`, load it regardless of
-    ///   extension.
-    /// - If multiple files, filter to `.json` and load the first match.
-    /// - If zero files, return an error.
+    /// The first of [`Self::key_files`]. A directory with several needs
+    /// [`Self::choose_key_file`] to tell which one is the wallet's.
     pub fn find_secret_file(secret_dir: &Path) -> Result<PathBuf, WalletError> {
-        if !secret_dir
-            .try_exists()
-            .map_err(|e| WalletError::SecretFile(format!("inspect {secret_dir:?}: {e}")))?
-        {
-            return Err(WalletError::WalletUninitialized);
-        }
-        let entries: Vec<PathBuf> = std::fs::read_dir(secret_dir)
-            .map_err(|e| WalletError::SecretFile(format!("read_dir {secret_dir:?}: {e}")))?
-            .map(|entry| entry.map(|e| e.path()))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| WalletError::SecretFile(format!("read_dir entry {secret_dir:?}: {e}")))?
-            .into_iter()
-            .filter(|p| p.is_file())
-            .filter(|p| {
-                !p.file_name()
-                    .is_some_and(|name| name.to_string_lossy().starts_with(".ergo-wallet-pending-"))
-            })
-            .collect();
-        match entries.len() {
-            0 => Err(WalletError::WalletUninitialized),
-            1 => Ok(entries.into_iter().next().unwrap()),
-            _ => entries
-                .into_iter()
-                .find(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
-                .ok_or_else(|| {
-                    WalletError::SecretFile(format!(
-                        "multiple files in {secret_dir:?} but none have .json extension"
-                    ))
-                }),
-        }
+        Ok(Self::key_files(secret_dir)?.swap_remove(0))
     }
 
     /// Generate a fresh wallet at the given strength + wallet password.
@@ -885,11 +893,18 @@ impl SecretStorage {
     /// exactly one complete secret file. A failed rewrite does not fail the
     /// unlock; [`Self::take_keystore_upgrade`] reports either outcome.
     pub fn unlock(&mut self, password: &str) -> Result<(), WalletError> {
-        // Load the secret file if not cached.
+        // Load the secret file if not cached. Of several, the first the
+        // password opens, unless `choose_for` picked one before.
         if self.cached_secret_file.is_none() {
-            let path = Self::find_secret_file(&self.secret_dir)?;
-            self.cached_secret_file = Some(Self::read_secret_file(&path)?);
-            self.cached_secret_path = Some(path);
+            let path = if self.key_file_undecided() {
+                Self::choose_key_file(&self.secret_dir, password, |_| Ok(Fit::Sure))?
+                    .file
+                    .path()
+                    .to_path_buf()
+            } else {
+                Self::find_secret_file(&self.secret_dir)?
+            };
+            self.use_key_file(path)?;
         }
         let secret = self.cached_secret_file.as_ref().unwrap();
 
@@ -900,13 +915,7 @@ impl SecretStorage {
         // to construct the correct master-key variant.
         let use_pre_1627 = secret.use_pre_1627();
         let upgrade_from = secret.needs_upgrade().then(|| secret.version());
-        let master = if use_pre_1627 {
-            UnlockedMaster::Legacy(
-                crate::extended_key::ExtendedSecretKeyLegacy::derive_master_key(seed.as_slice())?,
-            )
-        } else {
-            UnlockedMaster::Modern(ExtendedSecretKey::derive_master_key(seed.as_slice())?)
-        };
+        let master = Self::master_of(&seed, use_pre_1627)?;
 
         self.unlocked = Some(UnlockedSecret {
             master,
@@ -921,6 +930,44 @@ impl SecretStorage {
             );
         }
         Ok(())
+    }
+
+    fn master_of(seed: &[u8; 64], use_pre_1627: bool) -> Result<UnlockedMaster, WalletError> {
+        Ok(if use_pre_1627 {
+            UnlockedMaster::Legacy(
+                crate::extended_key::ExtendedSecretKeyLegacy::derive_master_key(seed)?,
+            )
+        } else {
+            UnlockedMaster::Modern(ExtendedSecretKey::derive_master_key(seed)?)
+        })
+    }
+
+    /// Of several key files, choose the one `password` opens and that belongs
+    /// to a wallet with these `(public key, path)` rows: the one that holds the
+    /// database key ([`Self::set_database_key`]), or else the first whose seed
+    /// derives them. It is used until this storage is dropped. `None` when
+    /// there is nothing to choose.
+    pub fn choose_for(
+        &mut self,
+        password: &str,
+        tracked: &[TrackedKey],
+    ) -> Result<Option<KeyFileChoice>, WalletError> {
+        if !self.key_file_undecided() {
+            return Ok(None);
+        }
+        let database_key = self.database_key.as_deref();
+        let choice = Self::choose_key_file(&self.secret_dir, password, |file| {
+            if database_key.is_some() && file.data_key() == database_key {
+                return Ok(Fit::Sure);
+            }
+            Ok(if file.derives(tracked)? {
+                Fit::Possible
+            } else {
+                Fit::No
+            })
+        })?;
+        self.use_key_file(choice.file.path().to_path_buf())?;
+        Ok(Some(choice))
     }
 
     /// Take the outcome of the automatic upgrade attempted by the last unlock.

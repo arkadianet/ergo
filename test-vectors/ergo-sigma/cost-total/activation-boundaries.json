@@ -65,7 +65,8 @@
       "ea1b0eb169cfdb2126c15413c785c2b8ced3b3c4dd231957cf63192bf84cc4a4",
       "ed5b27b53eaf16466253b7d45c49b29479b2a315f230275f33af6d33d1233673",
       "fe9ce161efb54c86ba5ecef168535dc16735efc62b76e3b3859a111a57cd5d50"
-    ]
+    ],
+    "cost_note": "The evaluation costs of inputs whose scripts call substConstants, and the block costs with them, are those of ergo 6.0.9 (v6.0.9-candidate ec2e69c5e4, sigma-state 6.0.10)."
   },
   "headers": [
     {
@@ -1149,13 +1150,13 @@
       "tx_bytes": "016e009b7eefa7022317a6b28b049668ce3605511eb50f21995a8ae030dd10e5ad0000000220fa2bf23962cdf51b07722d6237c0c7b8a44f78856c0f7ec308dc1ef1a92a51d9a2cc8a09abfaed87afacfbb7daee79a6b26f10c6613fc13d3f3953e5521d1a0280acf3c4a3d1c43d101004020e36100204a00b08cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798ea02d192a39a8cc7a7017300730110010204020404040004c0fd4f05808c82f5f6030580b8c9e5ae040580f882ad16040204c0944004c0f407040004000580f882ad16d19683030191a38cc7a7019683020193c2b2a57300007473017302830108cdeeac93a38cc7b2a573030001978302019683040193b1a5730493c2a7c2b2a573050093958fa3730673079973089c73097e9a730a9d99a3730b730c0599c1a7c1b2a5730d00938cc7b2a5730e0001a390c1a7730f80a83602000101808088cac59190210080f4dbabd401100204a00b08cd02eeec374f4e660e117fccbfec79e6fe5cdf44ac508fa228bfc654d2973f9bdc9aea02d192a39a8cc7a7017300730180a836010180f085da2c00",
       "tx_id": "e5ca16af68acee47d1777bad13d83f826447743f33462b9448bbccff604f21b5",
       "height": 889856,
-      "block_cost": 13831,
+      "block_cost": 13841,
       "init_block_cost": 12775,
       "token_block_cost": 900,
       "inputs": [
         {
           "index": 0,
-          "eval_block_cost": 156,
+          "eval_block_cost": 166,
           "crypto_block_cost": 0,
           "rent": 0
         }
@@ -1289,31 +1290,31 @@
       "tx_bytes": "0461eff929c820158f96959c6731faceccf7fd3dd2510500365770ed08dad7e1fe00007f39f9fac9d5466411f4a9fb64a94937f26508d9406e2bdd13c08b661da2e96a0000ac6285cf69e4fce0e9f7e9611b9161396ece8997be0f174c13e883d9bff1a4380000f8b6b909b0af4791d9a3643afcef03bdee559e27a7549c34c7f1ff8d7ddb4dac0000000001e093cb0b100204a00b08cd02eeec374f4e660e117fccbfec79e6fe5cdf44ac508fa228bfc654d2973f9bdc9aea02d192a39a8cc7a7017300730180a8360000",
       "tx_id": "9f1a3945c695d7d6641f025b9cd8bbbd4d27e16112d3501e1c5bf01f5080ff4e",
       "height": 889856,
-      "block_cost": 20168,
+      "block_cost": 20208,
       "init_block_cost": 19812,
       "token_block_cost": 0,
       "inputs": [
         {
           "index": 0,
-          "eval_block_cost": 89,
+          "eval_block_cost": 99,
           "crypto_block_cost": 0,
           "rent": 0
         },
         {
           "index": 1,
-          "eval_block_cost": 89,
+          "eval_block_cost": 99,
           "crypto_block_cost": 0,
           "rent": 0
         },
         {
           "index": 2,
-          "eval_block_cost": 89,
+          "eval_block_cost": 99,
           "crypto_block_cost": 0,
           "rent": 0
         },
         {
           "index": 3,
-          "eval_block_cost": 89,
+          "eval_block_cost": 99,
           "crypto_block_cost": 0,
           "rent": 0
         }
@@ -1323,13 +1324,13 @@
       "tx_bytes": "012c138466c6552ed9e44949c98ca0a0012c801b6cad957fab08f98f82d0c87c190000000220fa2bf23962cdf51b07722d6237c0c7b8a44f78856c0f7ec308dc1ef1a92a51d9a2cc8a09abfaed87afacfbb7daee79a6b26f10c6613fc13d3f3953e5521d1a0280b89799cfcfc43d101004020e36100204a00b08cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798ea02d192a39a8cc7a7017300730110010204020404040004c0fd4f05808c82f5f6030580b8c9e5ae040580f882ad16040204c0944004c0f407040004000580f882ad16d19683030191a38cc7a7019683020193c2b2a57300007473017302830108cdeeac93a38cc7b2a573030001978302019683040193b1a5730493c2a7c2b2a573050093958fa3730673079973089c73097e9a730a9d99a3730b730c0599c1a7c1b2a5730d00938cc7b2a5730e0001a390c1a7730f81a83602000101809082f0989190210080f4dbabd401100204a00b08cd0295facb78290ac2b55f1453204d49df37be5bae9f185ed6704c1ba3ee372280c1ea02d192a39a8cc7a7017300730181a836010180f085da2c00",
       "tx_id": "945c0cd7459a7cc76192940d93762a4e2e2032871e026362b2ceddd6d8e5c93d",
       "height": 889857,
-      "block_cost": 13831,
+      "block_cost": 13841,
       "init_block_cost": 12775,
       "token_block_cost": 900,
       "inputs": [
         {
           "index": 0,
-          "eval_block_cost": 156,
+          "eval_block_cost": 166,
           "crypto_block_cost": 0,
           "rent": 0
         }
@@ -1339,13 +1340,13 @@
       "tx_bytes": "01b965f41b42ac6e331d21f63a737a4186383a94599c248891faf8f6460ec15be60000000220fa2bf23962cdf51b07722d6237c0c7b8a44f78856c0f7ec308dc1ef1a92a51d9a2cc8a09abfaed87afacfbb7daee79a6b26f10c6613fc13d3f3953e5521d1a0280dc92dce29fd109101004020e36100204a00b08cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798ea02d192a39a8cc7a7017300730110010204020404040004c0fd4f05808c82f5f6030580b8c9e5ae040580f882ad16040204c0944004c0f407040004000580f882ad16d19683030191a38cc7a7019683020193c2b2a57300007473017302830108cdeeac93a38cc7b2a573030001978302019683040193b1a5730493c2a7c2b2a573050093958fa3730673079973089c73097e9a730a9d99a3730b730c0599c1a7c1b2a5730d00938cc7b2a5730e0001a390c1a7730fffaf630200010180e0c2efabdbb1110080a4ca9d4e100204a00b08cd0204b680ae52835e22f12fc3c51c4cd9e18852ac4f4a8131be29920678aceeeebeea02d192a39a8cc7a70173007301ffaf63010180f085da2c00",
       "tx_id": "5b302d653c3dabd9ed1514e9fd04072ce88f827e68732301013b48249683b77e",
       "height": 1628159,
-      "block_cost": 14059,
+      "block_cost": 14069,
       "init_block_cost": 13003,
       "token_block_cost": 900,
       "inputs": [
         {
           "index": 0,
-          "eval_block_cost": 156,
+          "eval_block_cost": 166,
           "crypto_block_cost": 0,
           "rent": 0
         }
@@ -1443,31 +1444,31 @@
       "tx_bytes": "044180951d5165f6765cd951689e1759d56999aa3cfd47bbb64ffd10d9086220e4000050d2797c67e36289da124fcd9b931f275196b9574c745485f89761b119f3c6440000e78adb2fd258544f1f954941f6be13c9bbe6c0067be7944d95c2c326694041840000e8c4dc84c9ce878a3507999b346604c7126256f4304160fd62ea6676919ecff70000000001809bee02100204a00b08cd0204b680ae52835e22f12fc3c51c4cd9e18852ac4f4a8131be29920678aceeeebeea02d192a39a8cc7a70173007301ffaf630000",
       "tx_id": "055062cfc6c2c976e9e203c0cf2d9db3869e1b9afccaf0a8aef4dfd3d55eb04a",
       "height": 1628159,
-      "block_cost": 20282,
+      "block_cost": 20322,
       "init_block_cost": 19926,
       "token_block_cost": 0,
       "inputs": [
         {
           "index": 0,
-          "eval_block_cost": 89,
+          "eval_block_cost": 99,
           "crypto_block_cost": 0,
           "rent": 0
         },
         {
           "index": 1,
-          "eval_block_cost": 89,
+          "eval_block_cost": 99,
           "crypto_block_cost": 0,
           "rent": 0
         },
         {
           "index": 2,
-          "eval_block_cost": 89,
+          "eval_block_cost": 99,
           "crypto_block_cost": 0,
           "rent": 0
         },
         {
           "index": 3,
-          "eval_block_cost": 89,
+          "eval_block_cost": 99,
           "crypto_block_cost": 0,
           "rent": 0
         }
@@ -1477,13 +1478,13 @@
       "tx_bytes": "0198771d8a70f2d627b25a13e4d367b5215c2eef68ee50f873ef5970709122d7230000000220fa2bf23962cdf51b07722d6237c0c7b8a44f78856c0f7ec308dc1ef1a92a51d9a2cc8a09abfaed87afacfbb7daee79a6b26f10c6613fc13d3f3953e5521d1a0280b8c8be949fd109101004020e36100204a00b08cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798ea02d192a39a8cc7a7017300730110010204020404040004c0fd4f05808c82f5f6030580b8c9e5ae040580f882ad16040204c0944004c0f407040004000580f882ad16d19683030191a38cc7a7019683020193c2b2a57300007473017302830108cdeeac93a38cc7b2a573030001978302019683040193b1a5730493c2a7c2b2a573050093958fa3730673079973089c73097e9a730a9d99a3730b730c0599c1a7c1b2a5730d00938cc7b2a5730e0001a390c1a7730f80b0630200010180f0bc95ffdab1110080a4ca9d4e100204a00b08cd033602a81fce83c18c4c591f4aea8f2732f479d6b08a21ec57c0de683e8e3815adea02d192a39a8cc7a7017300730180b063010180f085da2c00",
       "tx_id": "2c67cac81ac13d59cfe5efbe889b42a2903120bdc5f9654d90f2981f0a265f2f",
       "height": 1628160,
-      "block_cost": 14059,
+      "block_cost": 14069,
       "init_block_cost": 13003,
       "token_block_cost": 900,
       "inputs": [
         {
           "index": 0,
-          "eval_block_cost": 156,
+          "eval_block_cost": 166,
           "crypto_block_cost": 0,
           "rent": 0
         }
@@ -1515,13 +1516,13 @@
       "tx_bytes": "01f1b988242cb6f50271da1d83aa0a48c04ec71998003c0a42fa1930c509cfee9e0000000001e0c65b100204a00b08cd033602a81fce83c18c4c591f4aea8f2732f479d6b08a21ec57c0de683e8e3815adea02d192a39a8cc7a7017300730180b0630000",
       "tx_id": "8721639de31456726323712e4ac7d788f39d33cb47c0347acc0ccddae9051332",
       "height": 1628160,
-      "block_cost": 12794,
+      "block_cost": 12804,
       "init_block_cost": 12705,
       "token_block_cost": 0,
       "inputs": [
         {
           "index": 0,
-          "eval_block_cost": 89,
+          "eval_block_cost": 99,
           "crypto_block_cost": 0,
           "rent": 0
         }
@@ -1531,13 +1532,13 @@
       "tx_bytes": "018b521bcc2642abf42818be129b2f96feb1306f53fa8a4b750200c484d5f542c90000000220fa2bf23962cdf51b07722d6237c0c7b8a44f78856c0f7ec308dc1ef1a92a51d9a2cc8a09abfaed87afacfbb7daee79a6b26f10c6613fc13d3f3953e5521d1a028094fea0c69ed109101004020e36100204a00b08cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798ea02d192a39a8cc7a7017300730110010204020404040004c0fd4f05808c82f5f6030580b8c9e5ae040580f882ad16040204c0944004c0f407040004000580f882ad16d19683030191a38cc7a7019683020193c2b2a57300007473017302830108cdeeac93a38cc7b2a573030001978302019683040193b1a5730493c2a7c2b2a573050093958fa3730673079973089c73097e9a730a9d99a3730b730c0599c1a7c1b2a5730d00938cc7b2a5730e0001a390c1a7730f81b063020001018080b7bbd2dab1110080a4ca9d4e100204a00b08cd0274e729bb6615cbda94d9d176a2f1525068f12b330e38bbbf387232797dfd891fea02d192a39a8cc7a7017300730181b063010180f085da2c00",
       "tx_id": "a11fc3a161cd36b70256a14f1c97bd88de114d59463f37bb115e416047885fa9",
       "height": 1628161,
-      "block_cost": 14059,
+      "block_cost": 14069,
       "init_block_cost": 13003,
       "token_block_cost": 900,
       "inputs": [
         {
           "index": 0,
-          "eval_block_cost": 156,
+          "eval_block_cost": 166,
           "crypto_block_cost": 0,
           "rent": 0
         }
@@ -1901,97 +1902,97 @@
       "tx_bytes": "0f1dff90848fc5e4b54c64e8865b6aad5681ec312c92cedd683c00027d9b2de2240000263bce52dd702bd0d5dc8d44f4766e68311f8a443473c7d51e8c8ed38e5815140000291367afc735a969c40343cb4f14d44603230f50fed80360a7f695fd4f0c4e7300002b86135eaa6aeb1ef4bb538a449e070bec5cf55a6e126c29f98588256d98f37c00004c0b3c2ef1df1746b776f2a14b25d56c18d3f4ade03292f6804ac2ff52318e6d00004e4521113f147db736f865d697ff755f819429eb4883b3fe242404d63d664a0900004fbb4526e25f5ab065ac26025323848456d26bad771338097f7308113811193700005815a42d66840bdb8f26aaedaf832f0fa0ab8f25d6719320392d082221e425490000622a6a19295c26dc6c01b7d84b6817284fe0e1fb7359199ae0ad9be5c8ae26b4000093c1316fdc80d287c6824744d5872dc0f19bd31e04aa98fb346ddc771c7ca46d000093c881915b79564eddefab10a51d8b22e195ffbcd0e73764fd5eefbf4ed92f750000aa762f89a24dcdc4b637ac63220cb67f545052d395a427fa35c349a3df4c6b9b0000d07ef4790e0afb805e809ea1a799c75487935c081605d8b9c740712008a4067c0000f0eccd5046a810555987b170c8444b3f812123793571403d4dbfc8c902dc01670000f569936163dd5b819fc9b2740d69fc405eaa2c0b3f6fce16e09a57e3ff5ccb830000000001b1b2b809100204a00b08cd0274e729bb6615cbda94d9d176a2f1525068f12b330e38bbbf387232797dfd891fea02d192a39a8cc7a7017300730181b0630000",
       "tx_id": "b67e3df4b5748221a19e89f98f80d9721cf3b8e8c39058cd6cec84f2ffd6273d",
       "height": 1628161,
-      "block_cost": 47738,
+      "block_cost": 47888,
       "init_block_cost": 46403,
       "token_block_cost": 0,
       "inputs": [
         {
           "index": 0,
-          "eval_block_cost": 89,
+          "eval_block_cost": 99,
           "crypto_block_cost": 0,
           "rent": 0
         },
         {
           "index": 1,
-          "eval_block_cost": 89,
+          "eval_block_cost": 99,
           "crypto_block_cost": 0,
           "rent": 0
         },
         {
           "index": 2,
-          "eval_block_cost": 89,
+          "eval_block_cost": 99,
           "crypto_block_cost": 0,
           "rent": 0
         },
         {
           "index": 3,
-          "eval_block_cost": 89,
+          "eval_block_cost": 99,
           "crypto_block_cost": 0,
           "rent": 0
         },
         {
           "index": 4,
-          "eval_block_cost": 89,
+          "eval_block_cost": 99,
           "crypto_block_cost": 0,
           "rent": 0
         },
         {
           "index": 5,
-          "eval_block_cost": 89,
+          "eval_block_cost": 99,
           "crypto_block_cost": 0,
           "rent": 0
         },
         {
           "index": 6,
-          "eval_block_cost": 89,
+          "eval_block_cost": 99,
           "crypto_block_cost": 0,
           "rent": 0
         },
         {
           "index": 7,
-          "eval_block_cost": 89,
+          "eval_block_cost": 99,
           "crypto_block_cost": 0,
           "rent": 0
         },
         {
           "index": 8,
-          "eval_block_cost": 89,
+          "eval_block_cost": 99,
           "crypto_block_cost": 0,
           "rent": 0
         },
         {
           "index": 9,
-          "eval_block_cost": 89,
+          "eval_block_cost": 99,
           "crypto_block_cost": 0,
           "rent": 0
         },
         {
           "index": 10,
-          "eval_block_cost": 89,
+          "eval_block_cost": 99,
           "crypto_block_cost": 0,
           "rent": 0
         },
         {
           "index": 11,
-          "eval_block_cost": 89,
+          "eval_block_cost": 99,
           "crypto_block_cost": 0,
           "rent": 0
         },
         {
           "index": 12,
-          "eval_block_cost": 89,
+          "eval_block_cost": 99,
           "crypto_block_cost": 0,
           "rent": 0
         },
         {
           "index": 13,
-          "eval_block_cost": 89,
+          "eval_block_cost": 99,
           "crypto_block_cost": 0,
           "rent": 0
         },
         {
           "index": 14,
-          "eval_block_cost": 89,
+          "eval_block_cost": 99,
           "crypto_block_cost": 0,
           "rent": 0
         }

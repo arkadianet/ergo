@@ -314,9 +314,9 @@ fn coll_updated_sigma_prop_carrier_succeeds() {
     assert_eq!(
         coll,
         vec![
-            SigmaBoolean::TrivialProp(true),
-            SigmaBoolean::TrivialProp(false),
-            SigmaBoolean::TrivialProp(true),
+            SigmaBoolean::TrivialProp(true).into(),
+            SigmaBoolean::TrivialProp(false).into(),
+            SigmaBoolean::TrivialProp(true).into(),
         ],
         "updated(1, falseProp) must replace index 1",
     );
@@ -458,33 +458,36 @@ fn coll_updated_inputs_rejects_int_element_via_eval() {
 // runtime), exercising the receiver path end-to-end.
 #[test]
 fn coll_updated_collgeneric_replaces_boxed_element() {
-    let coll_ty = SigmaType::SColl(Box::new(SigmaType::STuple(vec![
-        SigmaType::SInt,
-        SigmaType::SLong,
-    ])));
+    let coll_ty = SigmaType::coll(SigmaType::tuple(vec![SigmaType::SInt, SigmaType::SLong]));
     let coll_const = Expr::Const {
         tpe: coll_ty.clone(),
         val: SigmaValue::Coll(ergo_ser::sigma_value::CollValue::Values(vec![
-            SigmaValue::Tuple(vec![SigmaValue::Int(1), SigmaValue::Long(10)]),
-            SigmaValue::Tuple(vec![SigmaValue::Int(2), SigmaValue::Long(20)]),
-            SigmaValue::Tuple(vec![SigmaValue::Int(3), SigmaValue::Long(30)]),
+            SigmaValue::Tuple(vec![SigmaValue::Int(1), SigmaValue::Long(10)].into()),
+            SigmaValue::Tuple(vec![SigmaValue::Int(2), SigmaValue::Long(20)].into()),
+            SigmaValue::Tuple(vec![SigmaValue::Int(3), SigmaValue::Long(30)].into()),
         ])),
     };
     let elem = Expr::Const {
-        tpe: SigmaType::STuple(vec![SigmaType::SInt, SigmaType::SLong]),
-        val: SigmaValue::Tuple(vec![SigmaValue::Int(99), SigmaValue::Long(999)]),
+        tpe: SigmaType::tuple(vec![SigmaType::SInt, SigmaType::SLong]),
+        val: SigmaValue::Tuple(vec![SigmaValue::Int(99), SigmaValue::Long(999)].into()),
     };
     let expr = coll_updated_via_method_call(coll_const, const_int(1), elem);
     let v = run_eval(&expr);
     match v {
         Value::CollGeneric(items, _) => {
             assert_eq!(items.len(), 3);
-            assert_eq!(items[0], Value::Tuple(vec![Value::Int(1), Value::Long(10)]));
+            assert_eq!(
+                items[0],
+                Value::Tuple(vec![Value::Int(1), Value::Long(10)].into())
+            );
             assert_eq!(
                 items[1],
-                Value::Tuple(vec![Value::Int(99), Value::Long(999)])
+                Value::Tuple(vec![Value::Int(99), Value::Long(999)].into())
             );
-            assert_eq!(items[2], Value::Tuple(vec![Value::Int(3), Value::Long(30)]));
+            assert_eq!(
+                items[2],
+                Value::Tuple(vec![Value::Int(3), Value::Long(30)].into())
+            );
         }
         other => panic!("expected CollGeneric carrier preserved, got {other:?}"),
     }
@@ -503,9 +506,9 @@ fn coll_updated_collgeneric_replaces_boxed_element() {
 //      assertion (replace with `None` at index 1).
 #[test]
 fn coll_updated_collgeneric_accepts_option_element_via_eval() {
-    let inner_ty = SigmaType::SColl(Box::new(SigmaType::SByte));
-    let opt_ty = SigmaType::SOption(Box::new(inner_ty.clone()));
-    let coll_ty = SigmaType::SColl(Box::new(opt_ty.clone()));
+    let inner_ty = SigmaType::coll(SigmaType::SByte);
+    let opt_ty = SigmaType::option(inner_ty.clone());
+    let coll_ty = SigmaType::coll(opt_ty.clone());
 
     // Coll[Option[Coll[Byte]]] constant — two Some(_) entries.
     let coll_const = Expr::Const {
@@ -536,12 +539,12 @@ fn coll_updated_collgeneric_accepts_option_element_via_eval() {
             // Index 0 was replaced with the new Some(CollBytes[CC; 32]).
             assert_eq!(
                 items[0],
-                Value::Opt(Some(Box::new(Value::CollBytes(vec![0xCC; 32].into()))))
+                Value::Opt(Some(Value::CollBytes(vec![0xCC; 32].into()).into()))
             );
             // Index 1 untouched.
             assert_eq!(
                 items[1],
-                Value::Opt(Some(Box::new(Value::CollBytes(vec![0xBB; 32].into()))))
+                Value::Opt(Some(Value::CollBytes(vec![0xBB; 32].into()).into()))
             );
         }
         other => panic!("expected CollGeneric carrier, got {other:?}"),
@@ -572,11 +575,11 @@ fn subst_constants_coll_of_none_preserves_template_option_type() {
     use super::helpers::subst_constants;
     use ergo_ser::ergo_tree::{read_ergo_tree, write_ergo_tree, ErgoTree};
     use ergo_ser::sigma_value::{CollValue, SigmaValue};
-    let opt_ty = SigmaType::SOption(Box::new(SigmaType::SColl(Box::new(SigmaType::SByte))));
-    let coll_ty = SigmaType::SColl(Box::new(opt_ty.clone()));
+    let opt_ty = SigmaType::option(SigmaType::coll(SigmaType::SByte));
+    let coll_ty = SigmaType::coll(opt_ty.clone());
     let body = Expr::Const {
         tpe: SigmaType::SSigmaProp,
-        val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true)),
+        val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true).into()),
     };
     // ErgoTree version 3: SOption data constants are gated on
     // isV3OrLaterErgoTreeVersion (Scala CoreDataSerializer).
@@ -599,7 +602,7 @@ fn subst_constants_coll_of_none_preserves_template_option_type() {
     let mut w = ergo_primitives::writer::VlqWriter::new();
     write_ergo_tree(&mut w, &template).expect("template write");
     let template_bytes = w.result();
-    let new_value = Value::CollGeneric(vec![Value::Opt(None)].into(), Box::new(opt_ty));
+    let new_value = Value::CollGeneric(vec![Value::Opt(None)].into(), opt_ty.into());
     let (new_bytes, _) = subst_constants(&template_bytes, &[0], &[new_value], true)
         .expect("subst_constants succeeds");
     let mut r = ergo_primitives::reader::VlqReader::new(&new_bytes);
@@ -620,8 +623,8 @@ fn subst_constants_unliftable_new_values_rejected() {
     let template = [0x10, 0x01, 0x04, 0x02, 0x7F];
     for value in [
         Value::Opt(None),
-        Value::Opt(Some(Box::new(Value::Int(1)))),
-        Value::Tuple(vec![Value::Int(1), Value::Int(2)]),
+        Value::Opt(Some(Value::Int(1).into())),
+        Value::Tuple(vec![Value::Int(1), Value::Int(2)].into()),
         Value::Unit,
     ] {
         for position in [0, 100] {
@@ -649,7 +652,7 @@ fn subst_constants_unliftable_new_values_rejected() {
 #[test]
 fn subst_constants_scala_parity_success_cases() {
     use super::helpers::subst_constants;
-    let false_prop = || Value::SigmaProp(SigmaBoolean::TrivialProp(false));
+    let false_prop = || Value::SigmaProp(SigmaBoolean::TrivialProp(false).into());
 
     // No-segregation tree (header 0x00): no constants section -> returned
     // unchanged, nConstants = 0.
@@ -696,7 +699,7 @@ fn subst_constants_scala_parity_success_cases() {
 #[test]
 fn subst_constants_scala_parity_error_cases() {
     use super::helpers::subst_constants;
-    let false_prop = || Value::SigmaProp(SigmaBoolean::TrivialProp(false));
+    let false_prop = || Value::SigmaProp(SigmaBoolean::TrivialProp(false).into());
     // Empty bytes: the header read fails -> Scala throws RuntimeException
     // ("errored"), NOT UnsupportedOpcode ("not-implemented").
     let e_empty = subst_constants(&[], &[0], &[false_prop()], false).unwrap_err();
@@ -737,7 +740,7 @@ fn subst_constants_scala_parity_error_cases() {
 #[test]
 fn subst_constants_reads_size_and_count_like_scala_get_uint_to_int() {
     use super::helpers::subst_constants;
-    let false_prop = || Value::SigmaProp(SigmaBoolean::TrivialProp(false));
+    let false_prop = || Value::SigmaProp(SigmaBoolean::TrivialProp(false).into());
     let accepted = [
         // declared size 2^32 - 1: fits u32, ignored, recomputed as 5.
         ("18ffffffff0f0108d37300", "18050108d27300", 1),
@@ -793,7 +796,7 @@ fn subst_constants_pre_v3_template_header_constant_rejected() {
     let header = read_header(&mut VlqReader::new(&hbytes)).expect("header parse");
     let header_val = SigmaValue::Header(
         Box::new(header),
-        *ergo_primitives::digest::blake2b256(&hbytes).as_bytes(),
+        (*ergo_primitives::digest::blake2b256(&hbytes).as_bytes()).into(),
         None,
     );
 
@@ -829,17 +832,17 @@ fn subst_constants_pre_v3_template_header_constant_rejected() {
 fn map_collection_first_none_preserves_concrete_elem_type() {
     use super::helpers::infer_collection;
     let mapper_body = Expr::Const {
-        tpe: SigmaType::SOption(Box::new(SigmaType::SInt)),
+        tpe: SigmaType::option(SigmaType::SInt),
         val: SigmaValue::Opt(None),
     };
     let bindings = std::collections::HashMap::new();
-    let items = vec![Value::Opt(None), Value::Opt(Some(Box::new(Value::Int(42))))];
+    let items = vec![Value::Opt(None), Value::Opt(Some(Value::Int(42).into()))];
     let result = infer_collection(items, &mapper_body, &bindings, &[]).unwrap();
     match result {
         Value::CollGeneric(_, elem_type) => {
             assert_eq!(
                 *elem_type,
-                SigmaType::SOption(Box::new(SigmaType::SInt)),
+                SigmaType::option(SigmaType::SInt),
                 "infer_collection must thread the IR-declared SOption(SInt) \
                  onto the carrier even when items[0] is Opt(None)",
             );
@@ -862,9 +865,9 @@ fn coll_updated_collgeneric_rejects_sany_declared_carrier() {
     // replacement must REJECT here.
     let coll = Value::CollGeneric(
         vec![Value::Opt(None), Value::Opt(None)].into(),
-        Box::new(SigmaType::SOption(Box::new(SigmaType::SAny))),
+        SigmaType::option(SigmaType::SAny).into(),
     );
-    let new_concrete = Value::Opt(Some(Box::new(Value::CollBytes(vec![0xAA; 32].into()))));
+    let new_concrete = Value::Opt(Some(Value::CollBytes(vec![0xAA; 32].into()).into()));
     use super::helpers::sigma_type_compatible;
     let declared = match &coll {
         Value::CollGeneric(_, t) => (**t).clone(),
@@ -884,14 +887,11 @@ fn coll_updated_collgeneric_rejects_sany_declared_carrier() {
 // script-load typecheck.
 #[test]
 fn coll_updated_collgeneric_rejects_type_mismatch() {
-    let coll_ty = SigmaType::SColl(Box::new(SigmaType::STuple(vec![
-        SigmaType::SInt,
-        SigmaType::SLong,
-    ])));
+    let coll_ty = SigmaType::coll(SigmaType::tuple(vec![SigmaType::SInt, SigmaType::SLong]));
     let coll_const = Expr::Const {
         tpe: coll_ty,
         val: SigmaValue::Coll(ergo_ser::sigma_value::CollValue::Values(vec![
-            SigmaValue::Tuple(vec![SigmaValue::Int(1), SigmaValue::Long(10)]),
+            SigmaValue::Tuple(vec![SigmaValue::Int(1), SigmaValue::Long(10)].into()),
         ])),
     };
     // Wrong-typed replacement element (Int instead of (Int, Long)).
@@ -903,31 +903,4 @@ fn coll_updated_collgeneric_rejects_type_mismatch() {
             if expected == "matching element type for Coll.updated"),
         "Coll[(Int,Long)].updated(0, Int) must reject as element-type TypeError, got {err:?}",
     );
-}
-
-#[test]
-fn coll_updated_tokens_canonical_shape_preserves_carrier_via_eval() {
-    // `SELF.tokens.get.updated(0, SELF.tokens.get(1))` — canonical
-    // shape preserved → return type stays Value::Tokens.
-    let test_box = make_test_box();
-    let ctx = ctx_with_self_box(&test_box);
-    let tokens_expr = op_opt_get(op_extract_register_2_tokens(op_self()));
-    let elem_expr = op_by_index(
-        op_opt_get(op_extract_register_2_tokens(op_self())),
-        const_int(1),
-    );
-    let expr = coll_updated_via_method_call(tokens_expr, const_int(0), elem_expr);
-    let v = eval_to_value(&expr, &ctx, &[])
-        .expect("SELF.tokens.updated with canonical element must succeed");
-    match v {
-        Value::Tokens(coll) => {
-            assert_eq!(coll.len(), 2, "tokens length preserved");
-            assert_eq!(
-                coll[0].0, [0x22; 32],
-                "index 0 must now hold the token at original index 1",
-            );
-            assert_eq!(coll[0].1, 200);
-        }
-        other => panic!("expected Tokens carrier preserved, got {other:?}"),
-    }
 }

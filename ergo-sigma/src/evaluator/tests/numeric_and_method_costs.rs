@@ -32,17 +32,17 @@ fn atleast_eval_total_cost_matches_scala() {
     use ergo_ser::sigma_value::CollValue;
     let bound = const_int(2);
     let items = Expr::Const {
-        tpe: SigmaType::SColl(Box::new(SigmaType::SSigmaProp)),
+        tpe: SigmaType::coll(SigmaType::SSigmaProp),
         val: SigmaValue::Coll(CollValue::Values(vec![
-            SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true)),
-            SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true)),
+            SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true).into()),
+            SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true).into()),
         ])),
     };
     let expr = op(0x98, Payload::Two(Box::new(bound), Box::new(items)));
     let cx = ReductionContext::minimal(500_000, 0);
     let mut cost = CostAccumulator::recording_only();
     let mut env = Env::new();
-    let mut depth = 0usize;
+    let mut depth = EvalDepth::default();
     let mut trace = None;
     eval_expr(&expr, &cx, &[], &mut env, &mut depth, &mut cost, &mut trace).unwrap();
     assert_eq!(
@@ -91,7 +91,7 @@ fn ubi_arith_values_match_cunsignedbigint() {
     for (opcode, a, b, want) in cases {
         assert_eq!(
             eval_to_value(&ubi_arith(*opcode, a.clone(), b.clone()), &cx, &[]).unwrap(),
-            Value::UnsignedBigInt(want.clone()),
+            Value::UnsignedBigInt(want.clone().into()),
             "0x{opcode:02X}({a}, {b})",
         );
     }
@@ -131,12 +131,12 @@ fn ubi_min_max_values_and_cost() {
     // direct-constant value checks
     assert_eq!(
         eval_to_value(&ubi_arith(0xA1, ubi(7), ubi(5)), &cx, &[]).unwrap(),
-        Value::UnsignedBigInt(ubi(5)),
+        Value::UnsignedBigInt(ubi(5).into()),
         "min(7,5)",
     );
     assert_eq!(
         eval_to_value(&ubi_arith(0xA2, ubi(7), ubi(5)), &cx, &[]).unwrap(),
-        Value::UnsignedBigInt(ubi(7)),
+        Value::UnsignedBigInt(ubi(7).into()),
         "max(7,5)",
     );
     // cost via placeholders
@@ -154,7 +154,7 @@ fn ubi_min_max_values_and_cost() {
         );
         let mut cost = CostAccumulator::recording_only();
         let mut env = Env::new();
-        let mut depth = 0usize;
+        let mut depth = EvalDepth::default();
         let mut trace = None;
         eval_expr(
             &body, &cx, &constants, &mut env, &mut depth, &mut cost, &mut trace,
@@ -189,7 +189,7 @@ fn ubi_arith_cost_is_17_via_constant_placeholders() {
         );
         let mut cost = CostAccumulator::recording_only();
         let mut env = Env::new();
-        let mut depth = 0usize;
+        let mut depth = EvalDepth::default();
         let mut trace = None;
         let v = eval_expr(
             &body, &cx, &constants, &mut env, &mut depth, &mut cost, &mut trace,
@@ -254,7 +254,7 @@ fn option_map_cost_matches_scala_fixed20_plus_addtoenv() {
     // 5 (FuncValue arg) + 5 (AddToEnv) + body[ValUse 5 + Const 5 + Plus 15
     // = 25] = 64.
     let some = Expr::Const {
-        tpe: SigmaType::SOption(Box::new(SigmaType::SInt)),
+        tpe: SigmaType::option(SigmaType::SInt),
         val: SigmaValue::Opt(Some(Box::new(SigmaValue::Int(5)))),
     };
     assert_eq!(
@@ -265,7 +265,7 @@ fn option_map_cost_matches_scala_fixed20_plus_addtoenv() {
     // None.map(...): 4 + 5 (obj const) + 20 (map) + 5 (FuncValue) = 34 (no
     // lambda application, no AddToEnv, no body).
     let none = Expr::Const {
-        tpe: SigmaType::SOption(Box::new(SigmaType::SInt)),
+        tpe: SigmaType::option(SigmaType::SInt),
         val: SigmaValue::Opt(None),
     };
     assert_eq!(
@@ -280,7 +280,7 @@ fn option_map_cost_matches_scala_fixed20_plus_addtoenv() {
 // (throw on mismatch), then for each i write resArr[indexes[i]] = values[i]
 // with an out-of-range index throwing IndexOutOfBoundsException (duplicate
 // indexes allowed, in order). Cost = PerItemCost(20, 2, 10) over the
-// RECEIVER length.
+// length of the receiver and of the indexes together.
 
 #[test]
 fn coll_update_many_value_and_bounds() {
@@ -354,27 +354,39 @@ fn coll_update_many_value_and_bounds() {
     ));
 }
 
+/// JIT totals of ergo 6.0.9 (`scripts/santa_eval_oracle`) for constant
+/// arguments: MethodCall(4), three constants (5 each) and updateMany.
 #[test]
 fn coll_update_many_cost_matches_scala() {
-    // MethodCall(4) + obj const(5) + indexes const(5) + values const(5) +
-    // updateMany PerItemCost(20,2,10).cost(3): chunks(3)=(3-1)/10+1=1 -> 22.
-    // Total 4 + 5 + 5 + 5 + 22 = 41.
-    let expr = coll_update_many(
-        const_coll_int(vec![1, 2, 3]),
-        const_coll_int(vec![0, 2]),
-        const_coll_int(vec![10, 30]),
-    );
-    let cx = ReductionContext::minimal(500_000, 0);
-    let mut cost = CostAccumulator::recording_only();
-    let mut env = Env::new();
-    let mut depth = 0usize;
-    let mut trace = None;
-    eval_expr(&expr, &cx, &[], &mut env, &mut depth, &mut cost, &mut trace).unwrap();
-    assert_eq!(
-        cost.total().value(),
-        41,
-        "updateMany over receiver len 3: 4 + 5 + 5 + 5 + PerItem(20,2,10).cost(3)=22",
-    );
+    for (receiver, written, total) in [
+        (3, 2, 41),
+        (9, 1, 41),
+        (9, 2, 43),
+        (10, 0, 41),
+        (10, 1, 43),
+        (1, 9, 41),
+        (1, 10, 43),
+        (20, 1, 45),
+        (10, 10, 43),
+        (10, 11, 45),
+    ] {
+        let expr = coll_update_many(
+            const_coll_int((1..=receiver).collect()),
+            const_coll_int(vec![0; written]),
+            const_coll_int(vec![7; written]),
+        );
+        let cx = ReductionContext::minimal(500_000, 0);
+        let mut cost = CostAccumulator::recording_only();
+        let mut env = Env::new();
+        let mut depth = EvalDepth::default();
+        let mut trace = None;
+        eval_expr(&expr, &cx, &[], &mut env, &mut depth, &mut cost, &mut trace).unwrap();
+        assert_eq!(
+            cost.total().value(),
+            total,
+            "{receiver} items, {written} written"
+        );
+    }
 }
 
 #[test]

@@ -816,7 +816,7 @@ impl NodeChainQuery for ScalaCompatBridge {
             if !pool_tx_matches_filter(&tx, filter, &id_hex) {
                 continue;
             }
-            let Some(transaction) = crate::api_bridge::compat::encode_transaction(&tx).ok() else {
+            let Some(transaction) = encode_pool_tx(id, bytes, &tx) else {
                 continue;
             };
             let cost = snap
@@ -853,7 +853,7 @@ impl NodeChainQuery for ScalaCompatBridge {
             .iter()
             .skip(offset as usize)
             .take(limit as usize)
-            .filter_map(|(_, bytes)| pool_bytes_to_scala_tx(bytes, &costs))
+            .filter_map(|(id, bytes)| pool_bytes_to_scala_tx(id, bytes, &costs))
             .collect()
     }
 
@@ -863,12 +863,12 @@ impl NodeChainQuery for ScalaCompatBridge {
     ) -> Option<ergo_api::compat::types::ScalaUnconfirmedTransaction> {
         let target_bytes: [u8; 32] = hex::decode(tx_id_hex).ok()?.try_into().ok()?;
         let snap = self.handle.load();
-        let (_, bytes) = snap
+        let (id, bytes) = snap
             .pool_full_txs
             .iter()
             .find(|(id, _)| id.as_bytes() == &target_bytes)?;
         let tx = parse_pool_tx(bytes)?;
-        let tx = crate::api_bridge::compat::encode_transaction(&tx).ok()?;
+        let tx = encode_pool_tx(id, bytes, &tx)?;
         // Cost of this one row only; no per-request map of the whole pool.
         let cost = snap
             .mempool_transactions
@@ -887,24 +887,20 @@ impl NodeChainQuery for ScalaCompatBridge {
         tree_bytes: &[u8],
     ) -> Vec<ergo_api::compat::types::ScalaUnconfirmedTransaction> {
         // Single snapshot load — every pool tx scanned against the
-        // same point-in-time view. Match is byte-equality between
-        // the request's canonical ergoTree wire form and each
-        // output's `ergo_tree_bytes()`. Parse-failures are silently
+        // same point-in-time view. Parse-failures are silently
         // skipped, as `pool_txs_paged` skips malformed pool entries.
         let snap = self.handle.load();
         let costs = pool_costs(&snap);
         snap.pool_full_txs
             .iter()
-            .filter_map(|(_, bytes)| {
+            .filter_map(|(id, bytes)| {
                 let tx = parse_pool_tx(bytes)?;
                 let matches = tx
                     .output_candidates
                     .iter()
-                    .any(|out| out.ergo_tree_bytes() == tree_bytes);
+                    .any(|out| has_script(out, tree_bytes));
                 if matches {
-                    crate::api_bridge::compat::encode_transaction(&tx)
-                        .ok()
-                        .map(|tx| with_pool_cost(tx, &costs))
+                    encode_pool_tx(id, bytes, &tx).map(|tx| with_pool_cost(tx, &costs))
                 } else {
                     None
                 }
@@ -920,13 +916,11 @@ impl NodeChainQuery for ScalaCompatBridge {
         let costs = pool_costs(&snap);
         snap.pool_full_txs
             .iter()
-            .filter_map(|(_, bytes)| {
+            .filter_map(|(id, bytes)| {
                 let tx = parse_pool_tx(bytes)?;
                 let matches = tx.inputs.iter().any(|inp| inp.box_id.as_bytes() == box_id);
                 if matches {
-                    crate::api_bridge::compat::encode_transaction(&tx)
-                        .ok()
-                        .map(|tx| with_pool_cost(tx, &costs))
+                    encode_pool_tx(id, bytes, &tx).map(|tx| with_pool_cost(tx, &costs))
                 } else {
                     None
                 }
@@ -942,16 +936,14 @@ impl NodeChainQuery for ScalaCompatBridge {
         let costs = pool_costs(&snap);
         snap.pool_full_txs
             .iter()
-            .filter_map(|(_, bytes)| {
+            .filter_map(|(id, bytes)| {
                 let tx = parse_pool_tx(bytes)?;
                 let matches = tx
                     .output_candidates
                     .iter()
                     .any(|out| out.tokens.iter().any(|t| t.token_id.as_bytes() == token_id));
                 if matches {
-                    crate::api_bridge::compat::encode_transaction(&tx)
-                        .ok()
-                        .map(|tx| with_pool_cost(tx, &costs))
+                    encode_pool_tx(id, bytes, &tx).map(|tx| with_pool_cost(tx, &costs))
                 } else {
                     None
                 }
@@ -1122,22 +1114,18 @@ impl NodeChainQuery for ScalaCompatBridge {
         let costs = pool_costs(&snap);
         snap.pool_full_txs
             .iter()
-            .filter_map(|(_, bytes)| {
+            .filter_map(|(id, bytes)| {
                 let tx = parse_pool_tx(bytes)?;
                 let matches = tx.output_candidates.iter().any(|out| {
-                    let slices =
-                        match ergo_ser::register::split_register_bytes(out.register_bytes()) {
-                            Ok(s) => s,
-                            Err(_) => return false,
-                        };
+                    let Ok(slices) = out.split_registers() else {
+                        return false;
+                    };
                     filter.iter().all(|(idx, expected)| {
                         slices.get(*idx).map(|s| s == expected).unwrap_or(false)
                     })
                 });
                 if matches {
-                    crate::api_bridge::compat::encode_transaction(&tx)
-                        .ok()
-                        .map(|tx| with_pool_cost(tx, &costs))
+                    encode_pool_tx(id, bytes, &tx).map(|tx| with_pool_cost(tx, &costs))
                 } else {
                     None
                 }
@@ -1353,14 +1341,34 @@ impl NodeChainQuery for ScalaCompatBridge {
 /// matching Scala's `flatMap(getById)` semantics rather than
 /// surfacing 500 on a single bad entry.
 fn pool_bytes_to_scala_tx(
+    id: &Digest32,
     bytes: &[u8],
     costs: &std::collections::HashMap<&str, u64>,
 ) -> Option<ergo_api::compat::types::ScalaUnconfirmedTransaction> {
-    let mut r = ergo_primitives::reader::VlqReader::new(bytes);
-    let tx = ergo_ser::transaction::read_transaction(&mut r).ok()?;
-    crate::api_bridge::compat::encode_transaction(&tx)
-        .ok()
-        .map(|tx| with_pool_cost(tx, costs))
+    let tx = parse_pool_tx(bytes)?;
+    encode_pool_tx(id, bytes, &tx).map(|tx| with_pool_cost(tx, costs))
+}
+
+/// The DTO of the pool transaction `id`, of which `tx` is a reading by
+/// [`parse_pool_tx`]. The bytes are read again where that reading is not the
+/// pool's.
+fn encode_pool_tx(
+    id: &Digest32,
+    bytes: &[u8],
+    tx: &ergo_ser::transaction::Transaction,
+) -> Option<ergo_api::compat::types::ScalaTransaction> {
+    use crate::api_bridge::compat::encode_transaction;
+    let encoded = encode_transaction(tx).ok();
+    if encoded
+        .as_ref()
+        .is_some_and(|tx| tx.id == hex::encode(id.as_bytes()))
+    {
+        return encoded;
+    }
+    match ergo_ser::transaction::read_transaction_with_id(bytes, id.as_bytes()) {
+        Ok(tx) => encode_transaction(&tx).ok(),
+        Err(_) => encoded,
+    }
 }
 
 /// Parse a pool tx's wire bytes into the internal `Transaction`
@@ -1371,8 +1379,14 @@ fn pool_bytes_to_scala_tx(
 /// parsed shape and only then decide whether to encode the
 /// matched tx into the response array.
 fn parse_pool_tx(bytes: &[u8]) -> Option<ergo_ser::transaction::Transaction> {
-    let mut r = ergo_primitives::reader::VlqReader::new(bytes);
-    ergo_ser::transaction::read_transaction(&mut r).ok()
+    ergo_ser::transaction::read_transaction_of_any_version(bytes)
+        .ok()
+        .map(|(tx, _)| tx)
+}
+
+/// Whether an output has this script.
+fn has_script(output: &ergo_ser::ergo_box::ErgoBoxCandidate, script: &[u8]) -> bool {
+    output.serialized_ergo_tree_bytes() == script || output.ergo_tree_bytes() == script
 }
 
 fn pool_tx_matches_filter(
@@ -1386,7 +1400,7 @@ fn pool_tx_matches_filter(
         Some(PoolTxFilter::ErgoTree(expected)) => tx
             .output_candidates
             .iter()
-            .any(|out| out.ergo_tree_bytes() == *expected),
+            .any(|out| has_script(out, expected)),
         Some(PoolTxFilter::BoxId(expected)) => tx
             .inputs
             .iter()
@@ -1397,7 +1411,7 @@ fn pool_tx_matches_filter(
                 .any(|token| token.token_id.as_bytes() == *expected)
         }),
         Some(PoolTxFilter::Registers(expected)) => tx.output_candidates.iter().any(|out| {
-            let Ok(slices) = ergo_ser::register::split_register_bytes(out.register_bytes()) else {
+            let Ok(slices) = out.split_registers() else {
                 return false;
             };
             expected.iter().all(|(name, expected)| {
@@ -1424,11 +1438,8 @@ fn project_scala_peer(p: &ergo_api::types::ApiPeer) -> ScalaPeer {
     let last_seen = unix_now_ms().saturating_sub(p.last_seen_seconds.saturating_mul(1000));
     ScalaPeer {
         address: p.addr.clone(),
-        // Our peer-info table doesn't track restApiUrl for remote peers
-        // (Scala learns this via the handshake's `peerSpec.restApiUrl`,
-        // which our handshake parser doesn't currently retain). Always
-        // null until that field is plumbed.
-        rest_api_url: None,
+        // As the peer advertised it, unchecked.
+        rest_api_url: p.rest_api_url.clone(),
         name: p.node_name.clone(),
         last_seen,
         connection_type,
@@ -1761,5 +1772,29 @@ mod votes_history_tests {
             votes_history_for_network(Network::Testnet).epoch_length,
             128
         );
+    }
+}
+
+#[cfg(test)]
+mod peer_tests {
+    /// The peers list names the REST address a peer advertises, for clients
+    /// that look for public nodes.
+    #[test]
+    fn a_peer_keeps_its_advertised_rest_address() {
+        let mut peer: ergo_api::types::ApiPeer = serde_json::from_value(serde_json::json!({
+            "addr": "203.0.113.7:9030",
+            "direction": "outbound",
+            "state": "active",
+            "sync_version": "v2",
+            "connected_seconds": 1,
+            "last_seen_seconds": 1,
+            "score": 0,
+            "rest_api_url": "https://node.example",
+        }))
+        .unwrap();
+        let listed = super::project_scala_peer(&peer);
+        assert_eq!(listed.rest_api_url.as_deref(), Some("https://node.example"));
+        peer.rest_api_url = None;
+        assert_eq!(super::project_scala_peer(&peer).rest_api_url, None);
     }
 }

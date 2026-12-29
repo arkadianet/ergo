@@ -1532,6 +1532,35 @@ async fn status_unknown_id_is_a_200_unknown() {
     assert_eq!(body["tx_id"], id);
 }
 
+/// The transaction left the pool with a block the index has not taken in yet:
+/// neither "unknown" nor "not found" is true of it.
+#[tokio::test]
+async fn a_transaction_of_the_newest_block_is_not_called_unknown() {
+    for (behind, expected) in [(0, StatusCode::OK), (1, StatusCode::SERVICE_UNAVAILABLE)] {
+        let deps = || {
+            let mut tx = confirmed_tx_fixture();
+            tx.height -= behind;
+            Deps {
+                indexer: Some(Arc::new(StubIndexer {
+                    tx,
+                    opening: false.into(),
+                })),
+                ..Deps::default()
+            }
+        };
+        let id = format!("{:064x}", 999u32);
+        let (status, body) = get(deps(), &format!("/api/v1/transactions/{id}/status")).await;
+        assert_eq!(status, expected, "{body}");
+        let (status, body) = get(deps(), &format!("/api/v1/transactions/{id}")).await;
+        if behind == 0 {
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        } else {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(reason(&body), "overloaded");
+        }
+    }
+}
+
 #[tokio::test]
 async fn status_malformed_id_is_invalid_tx_id() {
     let (status, body) = get(Deps::default(), "/api/v1/transactions/xyz/status").await;

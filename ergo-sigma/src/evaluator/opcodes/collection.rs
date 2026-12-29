@@ -22,11 +22,13 @@ use super::super::cost::{add_cost, add_cost_per_item, collection_len};
 use super::super::dispatch::eval_expr;
 use super::super::eval_ctx::EvalCtx;
 use super::super::helpers::{
-    coll_elem_type, collection_to_values, infer_collection, value_to_sigma_type,
-    values_to_collection,
+    check_pair_depth, coll_elem_type, collection_to_values, concat_pairs, first_misfit,
+    infer_collection, list_of, new_list, take_pairs, values_to_collection, ArrayUse, Elements,
+    FuncVars,
 };
-use super::super::types::{BoxSource, EvalError, Value};
+use super::super::types::{BoxSource, CollItems, EvalError, Items, Value};
 use super::binding::{check_closure_arg, check_closure_result};
+use super::method_call::Rebuild;
 
 // 0xB1 SizeOf
 pub(in crate::evaluator) fn eval_size_of(
@@ -138,10 +140,13 @@ pub(in crate::evaluator) fn eval_by_index(
         Value::Tokens(ref tokens) => {
             if idx < tokens.len() {
                 let (token_id, amount) = &tokens[idx];
-                Ok(Value::Tuple(vec![
-                    Value::CollBytes(token_id.to_vec().into()),
-                    Value::Long(*amount as i64),
-                ]))
+                Ok(Value::Tuple(
+                    vec![
+                        Value::CollBytes(token_id.to_vec().into()),
+                        Value::Long(*amount as i64),
+                    ]
+                    .into(),
+                ))
             } else if let Some(d) = default {
                 take_default(d, &mut eager_default, strict, cx)
             } else {
@@ -227,7 +232,7 @@ pub(in crate::evaluator) fn eval_by_index(
         }
         Value::CollBox(ref items) => {
             if idx < items.len() {
-                Ok(items[idx].clone())
+                Ok(items.item(idx).expect("an index below the length"))
             } else if let Some(d) = default {
                 take_default(d, &mut eager_default, strict, cx)
             } else {
@@ -239,7 +244,7 @@ pub(in crate::evaluator) fn eval_by_index(
         }
         Value::CollHeader(ref headers) => {
             if idx < headers.len() {
-                Ok(Value::Header(Box::new(headers[idx].clone())))
+                Ok(Value::Header(headers[idx].clone()))
             } else if let Some(d) = default {
                 take_default(d, &mut eager_default, strict, cx)
             } else {
@@ -320,30 +325,25 @@ pub(in crate::evaluator) fn eval_forall(
     let n = collection_len(&coll, cx.ctx);
     let pred = cx.eval_expr(pred_expr)?;
     add_cost_per_item(cx.cost, 0xAF, n as u32)?;
-    let (_coll_kind, items) = collection_to_values(coll, cx.ctx)?;
+    let (_coll_kind, items) = Elements::of(coll, cx.ctx)?;
     match pred {
-        Value::Func {
-            captured_env,
-            params,
-            param_types,
-            body,
-        } => {
+        Value::Func(f) => {
             // One environment for every call: the body never mutates it and
             // each call rebinds the parameter, so the captured values are
             // not copied per element.
-            let mut call_env = (*captured_env).clone();
+            let mut call_env = f.captured_env.clone();
             for item in items {
                 // Scala closure invocation: Value.checkType runs before
                 // the AddToEnvironment charge (see check_closure_param_types).
-                check_closure_arg(&param_types, &item, cx.ctx)?;
+                check_closure_arg(&f.param_types, &item, cx.ctx)?;
                 cx.cost.add(JitCost::from_jit(5))?;
                 #[cfg(feature = "cost-trace")]
                 crate::cost_trace::record("AddToEnv", 5, cx.cost.total().value());
-                if let Some(param_id) = params.first() {
+                if let Some(param_id) = f.params.first() {
                     call_env.insert(*param_id, item);
                 }
                 let result = eval_expr(
-                    &body,
+                    &f.body,
                     cx.ctx,
                     cx.constants,
                     &mut call_env,
@@ -352,7 +352,7 @@ pub(in crate::evaluator) fn eval_forall(
                     cx.trace,
                 )
                 .and_then(reject_sstring)
-                .and_then(|r| check_closure_result(&body, r, cx.ctx))?;
+                .and_then(|r| check_closure_result(&f.body, r, cx.ctx))?;
                 match result {
                     Value::Bool(false) => return Ok(Value::Bool(false)),
                     Value::Bool(true) => {}
@@ -391,32 +391,33 @@ pub(in crate::evaluator) fn eval_filter(
     let keep_class = super::super::helpers::receiver_class(&coll);
     // One-array pairs rebuild at their declared pair type
     // (CollsOverArrays.scala:36).
-    let declared = super::method_call::one_array_declared_pair(&coll);
-    let (coll_kind, items) = collection_to_values(coll, cx.ctx)?;
+    let rebuild = Rebuild::of(&coll);
+    // Items of a list, and pairs held in columns, are kept by their rows.
+    let columns = list_of(&coll, cx.ctx).map(|items| {
+        let empty = new_list(&coll, CollItems::new(Vec::new()), elem_type.clone().into());
+        (items, empty)
+    });
+    let mut rows = Vec::new();
+    let (coll_kind, items) = Elements::of(coll, cx.ctx)?;
     match pred {
-        Value::Func {
-            captured_env,
-            params,
-            param_types,
-            body,
-        } => {
+        Value::Func(f) => {
             let mut result = Vec::new();
             // One environment for every call: the body never mutates it and
             // each call rebinds the parameter, so the captured values are
             // not copied per element.
-            let mut call_env = (*captured_env).clone();
-            for item in items {
+            let mut call_env = f.captured_env.clone();
+            for (row, item) in items.enumerate() {
                 // Scala closure invocation: Value.checkType runs before
                 // the AddToEnvironment charge (see check_closure_param_types).
-                check_closure_arg(&param_types, &item, cx.ctx)?;
+                check_closure_arg(&f.param_types, &item, cx.ctx)?;
                 cx.cost.add(JitCost::from_jit(5))?;
                 #[cfg(feature = "cost-trace")]
                 crate::cost_trace::record("AddToEnv", 5, cx.cost.total().value());
-                if let Some(param_id) = params.first() {
+                if let Some(param_id) = f.params.first() {
                     call_env.insert(*param_id, item.clone());
                 }
                 let keep = eval_expr(
-                    &body,
+                    &f.body,
                     cx.ctx,
                     cx.constants,
                     &mut call_env,
@@ -425,11 +426,12 @@ pub(in crate::evaluator) fn eval_filter(
                     cx.trace,
                 )
                 .and_then(reject_sstring)
-                .and_then(|r| check_closure_result(&body, r, cx.ctx))?;
+                .and_then(|r| check_closure_result(&f.body, r, cx.ctx))?;
                 // The reference unboxes each invoked predicate result as Boolean.
                 // Empty collections never invoke the callback or perform this cast.
                 // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/transformers.scala#L123-L127
                 match keep {
+                    Value::Bool(true) if columns.is_some() => rows.push(row as u32),
                     Value::Bool(true) => result.push(item),
                     Value::Bool(false) => {}
                     other => {
@@ -440,9 +442,18 @@ pub(in crate::evaluator) fn eval_filter(
                     }
                 }
             }
-            let kept =
-                values_to_collection(coll_kind, result, elem_type).map(|v| keep_class.apply(v))?;
-            super::method_call::rebuilt_pairs(declared.as_ref(), kept, cx.ctx)
+            let kept = match columns {
+                Some((items, like)) => {
+                    let kept = take_pairs(&items, &rows).unwrap_or_else(|| {
+                        rows.iter()
+                            .filter_map(|i| items.item(*i as usize))
+                            .collect()
+                    });
+                    new_list(&like, kept, elem_type.into())
+                }
+                None => keep_class.apply(values_to_collection(coll_kind, result, elem_type)?),
+            };
+            rebuild.finish(kept, cx.ctx)
         }
         _ => Err(EvalError::TypeError {
             expected: "Func for Filter",
@@ -465,42 +476,35 @@ pub(in crate::evaluator) fn eval_fold(
     crate::evaluator::static_types::check_node(zero_expr, &acc, cx.ctx.is_v3_ergo_tree())?;
     let op = cx.eval_expr(op_expr)?;
     add_cost_per_item(cx.cost, 0xB0, n as u32)?;
-    let (_coll_kind, items) = collection_to_values(coll, cx.ctx)?;
+    let (_coll_kind, items) = Elements::of(coll, cx.ctx)?;
     match op {
-        Value::Func {
-            captured_env,
-            params,
-            param_types,
-            body,
-        } => {
+        Value::Func(f) => {
             // One environment for every call: the body never mutates it and
             // each call rebinds the parameter, so the captured values are
             // not copied per element.
-            let mut call_env = (*captured_env).clone();
+            let mut call_env = f.captured_env.clone();
             for item in items {
                 // Scala closure invocation: Value.checkType runs before
                 // the AddToEnvironment charge (see check_closure_param_types).
                 // Fold's closure takes the (acc, item) pair.
-                let arg = Value::Tuple(vec![acc, item]);
-                check_closure_arg(&param_types, &arg, cx.ctx)?;
+                let arg = Value::Tuple(Items::pair(acc, item));
+                check_closure_arg(&f.param_types, &arg, cx.ctx)?;
                 cx.cost.add(JitCost::from_jit(5))?;
                 #[cfg(feature = "cost-trace")]
                 crate::cost_trace::record("AddToEnv", 5, cx.cost.total().value());
                 // Fold function takes (acc, item) as a tuple via params
-                if params.len() >= 2 {
-                    let Value::Tuple(mut pair) = arg else {
+                if f.params.len() >= 2 {
+                    let Value::Tuple(pair) = arg else {
                         unreachable!()
                     };
-                    let item = pair.pop().unwrap_or(Value::Unit);
-                    let acc = pair.pop().unwrap_or(Value::Unit);
-                    call_env.insert(params[0], acc);
-                    call_env.insert(params[1], item);
-                } else if params.len() == 1 {
+                    call_env.insert(f.params[0], pair[0].clone());
+                    call_env.insert(f.params[1], pair[1].clone());
+                } else if f.params.len() == 1 {
                     // Single param: receives (acc, item) as tuple
-                    call_env.insert(params[0], arg);
+                    call_env.insert(f.params[0], arg);
                 }
                 acc = eval_expr(
-                    &body,
+                    &f.body,
                     cx.ctx,
                     cx.constants,
                     &mut call_env,
@@ -509,7 +513,7 @@ pub(in crate::evaluator) fn eval_fold(
                     cx.trace,
                 )
                 .and_then(reject_sstring)
-                .and_then(|r| check_closure_result(&body, r, cx.ctx))?;
+                .and_then(|r| check_closure_result(&f.body, r, cx.ctx))?;
             }
             Ok(acc)
         }
@@ -531,13 +535,21 @@ pub(in crate::evaluator) fn eval_map_collection(
     let n = collection_len(&coll, cx.ctx);
     let mapper = cx.eval_expr(mapper_expr)?;
     add_cost_per_item(cx.cost, 0xAD, n as u32)?;
-    map_values(coll, mapper, cx)
+    // The node is typed by its mapper, rebuilt with it.
+    let declared = match crate::evaluator::static_types::node_type(mapper_expr) {
+        Some(SigmaType::SFunc { t_range, .. }) => Some(t_range),
+        _ => None,
+    };
+    map_values(coll, mapper, declared, cx)
 }
 
 /// Map an evaluated collection and closure after the caller's scheduled charge.
+/// `declared` is the item type of the call's static type, which selects the
+/// class of the result.
 pub(in crate::evaluator) fn map_values(
     coll: Value,
     mapper: Value,
+    declared: Option<ergo_ser::sigma_type::TypeRef>,
     cx: &mut EvalCtx<'_>,
 ) -> Result<Value, EvalError> {
     // PairOfCols.map (CollsOverArrays.scala:317) returns CollOverArray,
@@ -546,34 +558,29 @@ pub(in crate::evaluator) fn map_values(
     // rebuilds through fromArray like any other.
     let maps_pair_columns = matches!(coll_elem_type(&coll),
         Some(SigmaType::STuple(ref types)) if types.len() == 2)
-        && !matches!(&coll, Value::CollLegacyPair(_, _, None))
+        && !matches!(&coll, Value::CollLegacyPair(_, _, None) | Value::Tokens(_))
         && !matches!(&coll, Value::CollGeneric(items, _) if items.is_one_array());
-    let (_input_kind, items) = collection_to_values(coll, cx.ctx)?;
+    let (_input_kind, items) = Elements::of(coll, cx.ctx)?;
     match mapper {
-        Value::Func {
-            captured_env,
-            params,
-            param_types,
-            body,
-        } => {
+        Value::Func(f) => {
             let mut result = Vec::new();
             // One environment for every call: the body never mutates it and
             // each call rebinds the parameter, so the captured values are
             // not copied per element.
-            let mut call_env = (*captured_env).clone();
+            let mut call_env = f.captured_env.clone();
             for item in items {
                 // Scala closure invocation: Value.checkType runs before
                 // the AddToEnvironment charge (see check_closure_param_types).
-                check_closure_arg(&param_types, &item, cx.ctx)?;
+                check_closure_arg(&f.param_types, &item, cx.ctx)?;
                 cx.cost.add(JitCost::from_jit(5))?;
                 #[cfg(feature = "cost-trace")]
                 crate::cost_trace::record("AddToEnv", 5, cx.cost.total().value());
-                if let Some(param_id) = params.first() {
+                if let Some(param_id) = f.params.first() {
                     call_env.insert(*param_id, item);
                 }
                 result.push(
                     eval_expr(
-                        &body,
+                        &f.body,
                         cx.ctx,
                         cx.constants,
                         &mut call_env,
@@ -582,32 +589,22 @@ pub(in crate::evaluator) fn map_values(
                         cx.trace,
                     )
                     .and_then(reject_sstring)
-                    .and_then(|r| check_closure_result(&body, r, cx.ctx))?,
+                    .and_then(|r| check_closure_result(&f.body, r, cx.ctx))?,
                 );
             }
-            // Build type bindings for type inference: captured env + param types
-            let mut param_bindings = std::collections::HashMap::new();
-            // Captured closure values → derive types from runtime values
-            for (id, val) in captured_env.iter() {
-                if let Some(t) = value_to_sigma_type(val) {
-                    param_bindings.insert(*id, t);
-                }
-            }
-            // Explicit parameter types override captured bindings
-            for (id, tpe) in &param_types {
-                if let Some(t) = tpe {
-                    param_bindings.insert(*id, t.clone());
-                }
-            }
-            let result = infer_collection(result, &body, &param_bindings, cx.constants)?;
+            let param_bindings = FuncVars {
+                captured: &f.captured_env,
+                params: &f.param_types,
+            };
+            let result = infer_collection(result, &f.body, &param_bindings, cx.constants)?;
             // The reference's result has the mapper's declared item type
             // (`MapCollection.tpe`, transformers.scala:43), whatever the
             // items turned out to be; an array of objects takes them all.
-            let result = match (result, crate::evaluator::static_types::node_type(&body)) {
+            let result = match (result, crate::evaluator::static_types::node_type(&f.body)) {
                 (Value::CollGeneric(items, _), Some(declared))
                     if crate::evaluator::helpers::is_exact_type(&declared) =>
                 {
-                    Value::CollGeneric(items, Box::new(declared))
+                    Value::CollGeneric(items, declared.into())
                 }
                 (other, _) => other,
             };
@@ -623,12 +620,12 @@ pub(in crate::evaluator) fn map_values(
             // `map` builds its result at an abstract element type: a
             // primitive result is not a specialised collection, and the pairs
             // of a two-column receiver land in one array.
-            Ok(match result.into_generic_array() {
+            let result = match result.into_generic_array() {
                 Value::CollGeneric(items, elem_type) if maps_pair_columns => {
                     let one_array = Value::CollGeneric(items.in_one_array(), elem_type);
                     // The array is built at the mapper's declared result type
                     // (`MapCollection.tpe`, transformers.scala:43).
-                    match crate::evaluator::static_types::node_type(&body) {
+                    match crate::evaluator::static_types::node_type(&f.body) {
                         Some(declared) => {
                             super::method_call::with_declared_pair(one_array, &declared)
                         }
@@ -636,7 +633,15 @@ pub(in crate::evaluator) fn map_values(
                     }
                 }
                 other => other,
-            })
+            };
+            let result = match declared {
+                Some(item) => {
+                    super::method_call::with_item_type(item, result, maps_pair_columns, cx.ctx)?
+                }
+                None => result,
+            };
+            check_pair_depth(&result)?;
+            Ok(result)
         }
         _ => Err(EvalError::TypeError {
             expected: "Func for MapCollection",
@@ -655,30 +660,25 @@ pub(in crate::evaluator) fn eval_exists(
     let n = collection_len(&coll, cx.ctx);
     let pred = cx.eval_expr(pred_expr)?;
     add_cost_per_item(cx.cost, 0xAE, n as u32)?;
-    let (_coll_kind, items) = collection_to_values(coll, cx.ctx)?;
+    let (_coll_kind, items) = Elements::of(coll, cx.ctx)?;
     match pred {
-        Value::Func {
-            captured_env,
-            params,
-            param_types,
-            body,
-        } => {
+        Value::Func(f) => {
             // One environment for every call: the body never mutates it and
             // each call rebinds the parameter, so the captured values are
             // not copied per element.
-            let mut call_env = (*captured_env).clone();
+            let mut call_env = f.captured_env.clone();
             for item in items {
                 // Scala closure invocation: Value.checkType runs before
                 // the AddToEnvironment charge (see check_closure_param_types).
-                check_closure_arg(&param_types, &item, cx.ctx)?;
+                check_closure_arg(&f.param_types, &item, cx.ctx)?;
                 cx.cost.add(JitCost::from_jit(5))?;
                 #[cfg(feature = "cost-trace")]
                 crate::cost_trace::record("AddToEnv", 5, cx.cost.total().value());
-                if let Some(param_id) = params.first() {
+                if let Some(param_id) = f.params.first() {
                     call_env.insert(*param_id, item);
                 }
                 let result = eval_expr(
-                    &body,
+                    &f.body,
                     cx.ctx,
                     cx.constants,
                     &mut call_env,
@@ -687,7 +687,7 @@ pub(in crate::evaluator) fn eval_exists(
                     cx.trace,
                 )
                 .and_then(reject_sstring)
-                .and_then(|r| check_closure_result(&body, r, cx.ctx))?;
+                .and_then(|r| check_closure_result(&f.body, r, cx.ctx))?;
                 // Deliberately match the reference's Boolean unboxing failure
                 // instead of treating a non-Boolean result as false.
                 // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/transformers.scala#L160-L164
@@ -739,11 +739,12 @@ pub(in crate::evaluator) fn eval_append(
     // Non-empty one-array pairs rebuild the whole result at their declared
     // pair type; two columns unzip one-array pairs appended to them at the
     // appended pairs' (CollsOverArrays.scala:48-57, :379-382).
-    let left_declared = match collection_len(&left, cx.ctx) {
-        0 => None,
-        _ => super::method_call::one_array_declared_pair(&left),
+    let mut rebuild = match collection_len(&left, cx.ctx) {
+        0 => Rebuild::not(),
+        _ => Rebuild::of(&left),
     };
-    if super::method_call::one_array_declared_pair(&left).is_none() && is_pair_columns(&left) {
+    rebuild.with_items_of(&right);
+    if is_pair_columns(&left) {
         if let Some(right_declared) = super::method_call::one_array_declared_pair(&right) {
             super::method_call::check_rebuilt_pairs(&right_declared, &right, cx.ctx)?;
         }
@@ -752,7 +753,7 @@ pub(in crate::evaluator) fn eval_append(
         Some(class) => class.apply(v),
         None => v,
     })?;
-    super::method_call::rebuilt_pairs(left_declared.as_ref(), appended, cx.ctx)
+    rebuild.finish(appended, cx.ctx)
 }
 
 /// Whether `value` is pairs the reference holds in two columns (`PairOfCols`).
@@ -763,6 +764,8 @@ fn is_pair_columns(value: &Value) -> bool {
 
 /// Append's single charge covers the recursive PairOfCols column appends.
 fn append_values(left: Value, right: Value, cx: &EvalCtx<'_>) -> Result<Value, EvalError> {
+    let copied = collection_len(&left, cx.ctx) + collection_len(&right, cx.ctx);
+    crate::policy::spend(copied as u64 / 16)?;
     let elem_type = coll_elem_type(&left).unwrap_or(SigmaType::SAny);
     // CollsOverArrays.scala:50,184: VersionContext.current.isJitActivated
     // (activation >= 2) fixes Tuple2 array concatenation and truncates zip sides.
@@ -811,33 +814,25 @@ fn append_values(left: Value, right: Value, cx: &EvalCtx<'_>) -> Result<Value, E
         let (_, mut items) = collection_to_values(left, cx.ctx)?;
         let (_, tail) = collection_to_values(right, cx.ctx)?;
         items.extend(tail);
-        return Ok(Value::CollGeneric(items.into(), Box::new(SigmaType::SAny)));
+        return Ok(Value::CollGeneric(items.into(), SigmaType::SAny.into()));
     }
-    // An empty receiver returns the argument as it is. One held as two
-    // columns unzips the argument first, which reads a non-empty argument's
-    // items as pairs.
+    // `append` of the reference's collection classes.
+    // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.10/core/shared/src/main/scala/sigma/data/CollsOverArrays.scala#L245-L258
+    let how = ArrayUse::Append {
+        receiver_empty: left_len == 0,
+        arg_empty: collection_len(&right, cx.ctx) == 0,
+    };
+    if first_misfit(&left, &right, how).is_some() {
+        return Err(EvalError::TypeError {
+            expected: "arrays of the same class for append",
+            got: format!("{left:?} ++ {right:?}"),
+        });
+    }
     if left_len == 0 {
-        use super::super::helpers::{coll_fits_strict, strict_class, StrictClass};
-        if strict_class(&left) == Some(StrictClass::Pair)
-            && collection_len(&right, cx.ctx) > 0
-            && !coll_fits_strict(StrictClass::Pair, &right, false)
-        {
-            return Err(EvalError::TypeError {
-                expected: "a collection of pairs for append",
-                got: format!("{right:?}"),
-            });
-        }
-        return Ok(right);
-    }
-    // The receiver copies both sides into an array of its own class.
-    if left_len > 0 {
-        let right_empty = collection_len(&right, cx.ctx) == 0;
-        if !super::super::helpers::append_classes_fit(&left, &right, right_empty) {
-            return Err(EvalError::TypeError {
-                expected: "arrays of the same class for append",
-                got: format!("{left:?} ++ {right:?}"),
-            });
-        }
+        return Ok(super::method_call::in_columns_throughout(
+            right,
+            Some(&left),
+        ));
     }
     // Same-kind primitive carriers concatenate in place (no per-element
     // conversion); everything else takes the unpacking path.
@@ -862,8 +857,17 @@ fn append_values(left: Value, right: Value, cx: &EvalCtx<'_>) -> Result<Value, E
             a.extend_from_slice(&b);
             return Ok(Value::CollBool(a));
         }
+        (Value::CollSigmaProp(a), Value::CollSigmaProp(b)) => {
+            crate::policy::spend(copied as u64)?;
+            return Ok(Value::CollSigmaProp([&a[..], &b[..]].concat().into()));
+        }
         pair => pair,
     };
+    if let (Some(a), Some(b)) = (list_of(&left, cx.ctx), list_of(&right, cx.ctx)) {
+        if let Some(appended) = concat_pairs(&[&a, &b]) {
+            return Ok(new_list(&left, appended, elem_type.into()));
+        }
+    }
     let (kind, mut items) = collection_to_values(left, cx.ctx)?;
     let (_, tail) = collection_to_values(right, cx.ctx)?;
     items.extend(tail);
@@ -872,7 +876,7 @@ fn append_values(left: Value, right: Value, cx: &EvalCtx<'_>) -> Result<Value, E
 
 fn pair_columns(value: Value, cx: &EvalCtx<'_>) -> Result<(Value, Value), EvalError> {
     if let Value::CollLegacyPair(_, _, Some(columns)) = value {
-        return Ok(*columns);
+        return Ok((*columns).clone());
     }
     let Some(SigmaType::STuple(types)) = coll_elem_type(&value) else {
         return Err(EvalError::TypeError {
@@ -891,9 +895,9 @@ fn pair_columns(value: Value, cx: &EvalCtx<'_>) -> Result<(Value, Value), EvalEr
     let mut b = Vec::with_capacity(items.len());
     for item in items {
         match item {
-            Value::Tuple(mut pair) if pair.len() == 2 => {
-                b.push(pair.pop().expect("pair has two elements"));
-                a.push(pair.pop().expect("pair has two elements"));
+            Value::Tuple(pair) if pair.len() == 2 => {
+                a.push(pair[0].clone());
+                b.push(pair[1].clone());
             }
             other => {
                 return Err(EvalError::TypeError {
@@ -946,24 +950,28 @@ pub(in crate::evaluator) fn eval_slice(
             })
         }
     };
+    // The number of items asked for has to fit into an Int; a negative one is
+    // charged as none. The bounds are clamped only after the charge.
+    // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.10/data/shared/src/main/scala/sigma/ast/transformers.scala#L94-L104
+    let cost_n = until
+        .checked_sub(from)
+        .ok_or(EvalError::RuntimeException(
+            "Slice length does not fit into Int",
+        ))?
+        .max(0) as u32;
     // One-array pairs rebuild at their declared pair type
     // (CollsOverArrays.scala:40).
-    let declared = super::method_call::one_array_declared_pair(&coll);
+    let rebuild = Rebuild::of(&coll);
     // Primitive carriers are sliced in place (the reference slices its array).
     if let Some(sliced) =
         super::super::helpers::fast_slice(&coll, from.max(0) as usize, until.max(0) as usize)
     {
-        let cost_n = until.wrapping_sub(from).max(0) as u32;
         add_cost_per_item(cx.cost, 0xB4, cost_n)?;
-        return super::method_call::rebuilt_pairs(declared.as_ref(), sliced, cx.ctx);
+        return rebuild.finish(sliced, cx.ctx);
     }
     let elem_type = coll_elem_type(&coll).unwrap_or(SigmaType::SAny);
     let (kind, items) = collection_to_values(coll, cx.ctx)?;
     let len = items.len();
-    // Deliberately match JVM Int overflow on the raw operands for consensus;
-    // collection bounds are clamped only after calculating the charged length.
-    // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/transformers.scala#L94-L102
-    let cost_n = until.wrapping_sub(from).max(0) as u32;
     add_cost_per_item(cx.cost, 0xB4, cost_n)?;
     let from = from.max(0) as usize;
     let until = until.max(0) as usize;
@@ -979,7 +987,7 @@ pub(in crate::evaluator) fn eval_slice(
         Vec::new()
     };
     let sliced = values_to_collection(kind, sliced, elem_type)?;
-    super::method_call::rebuilt_pairs(declared.as_ref(), sliced, cx.ctx)
+    rebuild.finish(sliced, cx.ctx)
 }
 
 #[cfg(test)]
@@ -998,7 +1006,7 @@ mod tests {
                 Expr::Op(IrNode {
                     opcode: 0x83,
                     payload: Payload::ConcreteCollection {
-                        elem_type: SigmaType::STuple(vec![SigmaType::SInt; arity]),
+                        elem_type: SigmaType::STuple(vec![SigmaType::SInt; arity].into()),
                         items: vec![],
                     },
                 })
@@ -1009,7 +1017,7 @@ mod tests {
             };
             let mut cost = CostAccumulator::recording_only();
             let mut env = Env::new();
-            let mut depth = 0;
+            let mut depth = crate::evaluator::EvalDepth::default();
             let mut trace = None;
             let mut cx = EvalCtx {
                 ctx: &ctx,

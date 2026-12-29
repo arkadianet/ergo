@@ -11,10 +11,12 @@ use ergo_primitives::digest::{blake2b256, Digest32, ModifierId};
 use ergo_primitives::reader::VlqReader;
 use ergo_ser::block_transactions::read_block_transactions;
 use ergo_ser::ergo_box::ErgoBox;
+use ergo_ser::ergo_tree::ErgoTree;
 use ergo_ser::header::read_header;
 use ergo_ser::modifier_id::{compute_section_id, TYPE_BLOCK_TRANSACTIONS};
 use redb::ReadableDatabase;
 use redb::{ReadableTable, TableDefinition, WriteTransaction};
+use std::sync::LazyLock;
 
 pub(crate) const EMISSION_IDENTITIES: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("emission_identities");
@@ -40,11 +42,40 @@ pub fn emission_tree(network: Network) -> Vec<u8> {
     .expect("genesis tree hex")
 }
 
+/// An emission proposition, read once.
+struct EmissionScript {
+    header: Option<u8>,
+    /// `None` if the bytes are not a tree, which no output has.
+    tree: Option<ErgoTree>,
+}
+
+impl EmissionScript {
+    fn read(bytes: &[u8]) -> Self {
+        Self {
+            header: bytes.first().copied(),
+            tree: ergo_ser::ergo_tree::read_ergo_tree(&mut VlqReader::new(bytes)).ok(),
+        }
+    }
+}
+
+/// The propositions of [`NETWORKS`]. Every transaction is compared with them.
+static EMISSION_SCRIPTS: LazyLock<[EmissionScript; 3]> =
+    LazyLock::new(|| NETWORKS.map(|network| EmissionScript::read(&emission_tree(network))));
+
 /// Scala contract / first-token predicate at the activation boundary.
 pub fn has_emission_box(
     tx: &ergo_ser::transaction::Transaction,
     height: u32,
     tree: &[u8],
+    reemission: Option<&ReemissionParams>,
+) -> bool {
+    pays_emission_script(tx, height, &EmissionScript::read(tree), reemission)
+}
+
+fn pays_emission_script(
+    tx: &ergo_ser::transaction::Transaction,
+    height: u32,
+    script: &EmissionScript,
     reemission: Option<&ReemissionParams>,
 ) -> bool {
     let Some(output) = tx.output_candidates.first() else {
@@ -57,9 +88,8 @@ pub fn has_emission_box(
                 .first()
                 .is_some_and(|t| t.token_id == reem.emission_nft_id)
     } else {
-        output.ergo_tree_bytes().first() == tree.first()
-            && ergo_ser::ergo_tree::read_ergo_tree(&mut VlqReader::new(tree))
-                .is_ok_and(|parsed| *output.ergo_tree() == parsed)
+        output.ergo_tree_bytes().first() == script.header.as_ref()
+            && script.tree.as_ref() == Some(output.ergo_tree())
     }
 }
 
@@ -303,13 +333,12 @@ impl EmissionTransition {
         txs: impl Iterator<Item = &'a ergo_ser::transaction::Transaction>,
         network: Network,
     ) -> Result<Self, StateError> {
-        let trees = NETWORKS.map(emission_tree);
         let reem = ReemissionParams::mainnet();
         let index = network_index(network);
         let mut transactions = Vec::new();
         for tx in txs {
             let matches: [bool; 3] = std::array::from_fn(|i| {
-                has_emission_box(tx, height, &trees[i], (i == 0).then_some(&reem))
+                pays_emission_script(tx, height, &EMISSION_SCRIPTS[i], (i == 0).then_some(&reem))
             });
             let anchor = match network {
                 Network::Mainnet => height > reem.activation_height && matches[0],

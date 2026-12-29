@@ -184,10 +184,13 @@ The typer is graded by a live JVM oracle pinned to sigma-state 6.0.6:
 
 ## Binding decisions (E-digest)
 
-- **Val ascriptions:** Primitive explicit types must equal the RHS result type;
-  function RHS values use their range (SigmaTyper.scala:89-94,
-  SType.scala:215-229, v6.0.6). Option ascriptions provide context for bare
-  None at tree version >= 3 (SigmaTyper.scala:109-127).
+- **Val ascriptions:** A declared type of any kind must equal the type of the value.
+  For `def f(args): R` it is the result type `R`. A name that is no type is an
+  error (SigmaTyper.scala `case Val`, sigma 6.0.10). Option ascriptions provide
+  context for bare None at tree version >= 3 (SigmaTyper.scala:109-127).
+- **`startsWith` / `endsWith` on collections:** refused at every tree version
+  (SigmaTyper.scala `isDisabledCollectionMethod`, sigma 6.0.10). The Scala
+  compiler still takes the form with a type argument; this one refuses it too.
 - **E5 (oracle grading):** `ACCEPT` records grade s-expression byte equality; `REJECT`
   records grade verdict + exception CLASS (advisory). Reject `line:col` is graded only
   in fresh-JVM mode (`tc1.sh`) — batch mode contaminates singleton positions (R1).

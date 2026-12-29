@@ -7,6 +7,7 @@
 use std::collections::HashSet;
 use std::io;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,6 +19,15 @@ use crate::framing::{self, FrameError, FrameHeader, MessageFrame, HEADER_LENGTH}
 
 /// Maximum payload size we'll accept from a peer (8MB — Modifier with ADProof reserve).
 pub const MAX_PAYLOAD_SIZE: usize = 8_194_304;
+
+/// Largest `UtxoSnapshotChunk` payload accepted while this node downloads a
+/// snapshot (see [`ReadBudget::accept_large_chunks`]).
+///
+/// A chunk is the state tree below one of the manifest's lowest nodes, however
+/// large that is. With boxes of the maximal 4 KiB a balanced subtree 11 levels
+/// high serializes to about 8.8 MB, and one level more doubles it. This
+/// covers 12 levels.
+pub const MAX_CHUNK_PAYLOAD_SIZE: usize = 18 * 1024 * 1024;
 
 /// Read buffer size for TCP — also the ceiling on how far a socket read
 /// may run past the framing header a reader asked for. See
@@ -83,7 +93,9 @@ pub const PER_READER_MAX: usize = framing::wire_len(MAX_PAYLOAD_SIZE) + READ_BUF
 ///    stuck mid-frame is cut loose by [`BODY_IDLE_TIMEOUT`]. So a
 ///    slot-holder's wait is always finite even when non-slot holders
 ///    have transiently taken more than the arithmetic reserves for them.
-/// 4. **One slot per remote address.** A single address cannot hold two
+///    A snapshot chunk above [`MAX_PAYLOAD_SIZE`] takes as many slots, all at
+///    once, as cover it, so the arithmetic holds for it as well.
+/// 4. **One slot holder per remote address.** A single address cannot hold two
 ///    slots at once, so occupying the pool costs an attacker one
 ///    distinct address per slot — across at least ⌈slots/3⌉ different
 ///    /16s, given the per-subnet connection limit. An honest peer
@@ -98,6 +110,10 @@ pub struct ReadBudget {
     ip_slots: Arc<Mutex<HashSet<IpAddr>>>,
     ip_notify: Arc<Notify>,
     capacity: usize,
+    /// Slots the pool was built with.
+    slot_count: usize,
+    /// Whether snapshot chunks above [`MAX_PAYLOAD_SIZE`] are accepted.
+    large_chunks: Arc<AtomicBool>,
     /// Whether the one-slot-per-address cap applies. Always true in
     /// production; tests that need many concurrent slot-holders turn it
     /// off, since every loopback connection shares one address.
@@ -142,8 +158,23 @@ impl ReadBudget {
             ip_slots: Arc::new(Mutex::new(HashSet::new())),
             ip_notify: Arc::new(Notify::new()),
             capacity: budget_bytes,
+            slot_count: slots,
+            large_chunks: Arc::new(AtomicBool::new(false)),
             per_address_cap,
         }
+    }
+
+    /// Accept or refuse snapshot chunks above [`MAX_PAYLOAD_SIZE`], up to
+    /// [`MAX_CHUNK_PAYLOAD_SIZE`]. Only a node that is downloading a snapshot
+    /// has a use for them, so they are refused by default. Applies to every
+    /// connection that shares this budget.
+    pub fn accept_large_chunks(&self, accept: bool) {
+        self.large_chunks.store(accept, Ordering::Relaxed);
+    }
+
+    /// Whether large snapshot chunks are accepted now.
+    pub fn accepts_large_chunks(&self) -> bool {
+        self.large_chunks.load(Ordering::Relaxed)
     }
 
     /// The byte semaphore, for callers that settle their own permits.
@@ -247,6 +278,8 @@ pub struct Connection {
     /// in which case the next read fails anyway.
     peer_ip: Option<IpAddr>,
     admission: FrameAdmission,
+    /// Counts bytes as they arrive, those of an unfinished frame included.
+    received: Option<Arc<AtomicU64>>,
 }
 
 /// Failures produced by [`Connection::read_message`] /
@@ -262,8 +295,8 @@ pub enum ConnectionError {
     /// Peer closed the TCP stream cleanly (read returned 0 bytes).
     #[error("connection closed by peer")]
     Closed,
-    /// Frame's declared payload length exceeded `MAX_PAYLOAD_SIZE`.
-    #[error("payload too large: {0} bytes (max {MAX_PAYLOAD_SIZE})")]
+    /// Frame's declared payload length exceeded the limit for its code.
+    #[error("payload too large: {0} bytes (max {MAX_PAYLOAD_SIZE}, or {MAX_CHUNK_PAYLOAD_SIZE} for a snapshot chunk during a snapshot download)")]
     PayloadTooLarge(usize),
     /// Peer started a frame and then stopped sending: no further byte of
     /// it arrived before the deadline that applied.
@@ -309,7 +342,15 @@ impl Connection {
             frame_deadline: None,
             peer_ip,
             admission: FrameAdmission::default(),
+            received: None,
         }
+    }
+
+    /// Count the bytes read from the socket in `counter`, starting with those
+    /// already buffered.
+    pub fn count_received(&mut self, counter: Arc<AtomicU64>) {
+        counter.fetch_add(self.read_buf.len() as u64, Ordering::Relaxed);
+        self.received = Some(counter);
     }
 
     /// Override the no-progress deadline for frame bodies. Production
@@ -366,7 +407,14 @@ impl Connection {
                 Ok(Some(header)) => {
                     // Reject an oversized declaration before the body is
                     // admitted, allocated, or read.
-                    if header.payload_len > MAX_PAYLOAD_SIZE {
+                    // Whether a large snapshot chunk is welcome now is
+                    // decided in the body phase, which has the budget.
+                    let max = if header.code == crate::message::CODE_UTXO_CHUNK {
+                        MAX_CHUNK_PAYLOAD_SIZE
+                    } else {
+                        MAX_PAYLOAD_SIZE
+                    };
+                    if header.payload_len > max {
                         self.read_buf.clear();
                         return Err(ConnectionError::PayloadTooLarge(header.payload_len));
                     }
@@ -455,6 +503,15 @@ impl Connection {
         // admission decision, and the body loop never re-parses.
         let header = self.read_frame_header().await?;
         let want = framing::wire_len(header.payload_len);
+        // Checked before the frame is admitted only, so that a chunk already
+        // on its way is not cut off when the download ends.
+        if header.payload_len > MAX_PAYLOAD_SIZE
+            && self.admission.slot.is_none()
+            && !budget.is_some_and(ReadBudget::accepts_large_chunks)
+        {
+            self.discard_frame();
+            return Err(ConnectionError::PayloadTooLarge(header.payload_len));
+        }
 
         // Rules 1, 2 and 4 of `ReadBudget`: a frame that cannot be
         // finished in a single read will have to top its charge up
@@ -485,7 +542,11 @@ impl Connection {
                         self.admission.claim = Some(budget.claim_ip(ip).await);
                     }
                 }
-                let slot = match Arc::clone(&budget.slots).acquire_owned().await {
+                let slots = (want + READ_BUF_SIZE)
+                    .div_ceil(PER_READER_MAX)
+                    .min(budget.slot_count)
+                    .max(1) as u32;
+                let slot = match Arc::clone(&budget.slots).acquire_many_owned(slots).await {
                     Ok(slot) => slot,
                     Err(_) => {
                         self.discard_frame();
@@ -667,6 +728,9 @@ impl Connection {
             return Err(ConnectionError::Closed);
         }
         self.read_buf.extend_from_slice(&self.scratch[..n]);
+        if let Some(received) = &self.received {
+            received.fetch_add(n as u64, Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -963,6 +1027,63 @@ mod tests {
             matches!(result, Err(ConnectionError::PayloadTooLarge(n)) if n == oversized),
             "expected PayloadTooLarge({oversized}), got {result:?}"
         );
+    }
+
+    /// Snapshot chunks may be larger than other messages, but only while the
+    /// node downloads a snapshot, and they reserve the slots that cover them.
+    #[tokio::test]
+    async fn large_snapshot_chunk_is_read_only_during_a_snapshot_download() {
+        use crate::message::{CODE_MANIFEST, CODE_UTXO_CHUNK};
+        let size = MAX_PAYLOAD_SIZE + 1;
+        for (code, accept) in [
+            (CODE_UTXO_CHUNK, false),
+            (CODE_UTXO_CHUNK, true),
+            (CODE_MANIFEST, true),
+        ] {
+            let budget = ReadBudget::new(3 * PER_READER_MAX);
+            budget.accept_large_chunks(accept);
+            let (mut client, mut server) = connected_pair().await;
+            let send = tokio::spawn(async move {
+                let _ = client.send(code, vec![7; size]).await;
+            });
+            let result = server.read_frame_body_metered(&budget).await;
+            if accept && code == CODE_UTXO_CHUNK {
+                let (frame, held) = result.unwrap();
+                assert_eq!(frame.payload.len(), size);
+                assert!(held.unwrap().num_permits() >= size);
+                assert_eq!(budget.slots_available(), 3);
+            } else {
+                assert!(
+                    matches!(result, Err(ConnectionError::PayloadTooLarge(n)) if n == size),
+                    "code {code}, accept {accept}"
+                );
+            }
+            drop(server);
+            let _ = send.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn large_snapshot_chunk_holds_several_slots() {
+        let budget = ReadBudget::new(4 * PER_READER_MAX);
+        budget.accept_large_chunks(true);
+        let (mut client, mut server) = metered_pair().await;
+        client
+            .write_all(&header_bytes(
+                crate::message::CODE_UTXO_CHUNK,
+                MAX_CHUNK_PAYLOAD_SIZE as i32,
+            ))
+            .await
+            .unwrap();
+        let reader = budget.clone();
+        let task = tokio::spawn(async move {
+            let _ = server.read_frame_body_metered(&reader).await;
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(budget.slots_available(), 1);
+        task.abort();
+        let _ = task.await;
+        assert_eq!(budget.slots_available(), 4);
     }
 
     /// A peer that sends a header and then vanishes mid-body reports a

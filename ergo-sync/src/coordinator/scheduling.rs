@@ -7,16 +7,18 @@
 //! split map), head-of-line hedging, bucketed re-requests, header
 //! parent-walk requests, and the IBD / caught-up-to-peers latches.
 
+use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
 use tracing::debug;
 
-use ergo_p2p::delivery::ModifierStatus;
+use ergo_p2p::delivery::{ModifierStatus, DELIVERY_TIMEOUT};
 use ergo_p2p::message;
 use ergo_p2p::peer::PeerId;
 use ergo_p2p::sync::PeerChainStatus;
 use ergo_p2p::types::{InvData, ModifierTypeId};
 
+use super::side_headers::{ANNOUNCED_SLOTS, UNANNOUNCED_SLOTS};
 use super::{Action, ChainView, SyncCoordinator};
 
 /// Minimum number of distinct peers that must report our exact tip
@@ -31,6 +33,19 @@ const MIN_CAUGHT_UP_EQUAL_PEERS: usize = 2;
 /// SyncInfo exchange, so a stale (silent) peer's `Equal`/`Older` status ages
 /// out of the decision after this window instead of latching forever.
 const CAUGHT_UP_PEER_FRESHNESS: Duration = Duration::from_secs(30);
+
+/// The message that asks `peer` for `ids`, unless there are none.
+pub(super) fn request_message(peer: PeerId, type_id: u8, ids: Vec<[u8; 32]>) -> Option<Action> {
+    if ids.is_empty() {
+        return None;
+    }
+    let payload = message::serialize_inv(&InvData { type_id, ids }).ok()?;
+    Some(Action::SendToPeer {
+        peer,
+        code: message::CODE_REQUEST_MODIFIER,
+        payload,
+    })
+}
 
 impl SyncCoordinator {
     /// Level-triggered "caught up to peers" fallback for the headers-synced
@@ -112,6 +127,9 @@ impl SyncCoordinator {
 
     /// Request sections for all pending blocks that are missing from the store.
     ///
+    /// Covers the best-header chain and a branch chosen for download, not the
+    /// other pending headers.
+    ///
     /// Used after restart (via recover_coordinator) or when the download
     /// window advances. For each pending block within the window, checks
     /// if its required sections are already delivered or in-flight; if not,
@@ -141,6 +159,9 @@ impl SyncCoordinator {
         let mut ad_proofs_ids: Vec<[u8; 32]> = Vec::new();
 
         for pending in blocks_to_download {
+            if self.side_headers.contains(&pending.header_id) {
+                continue;
+            }
             let section_ids = match self.assembly.expected_section_ids(&pending.header_id) {
                 Some(ids) => ids,
                 None => continue,
@@ -210,11 +231,19 @@ impl SyncCoordinator {
                 continue;
             }
             if let Some(peer) = select_peer(type_id) {
+                let ids: Vec<[u8; 32]> = ids
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        type_id != ModifierTypeId::BlockTransactions.as_byte()
+                            || self.section_copies.may_supply(id, &peer)
+                    })
+                    .collect();
                 // `request_force` allows previously-Failed IDs to be
                 // re-requested (it clears the failed entry on revive).
                 // Healthy Unknown IDs behave identically to a regular
                 // `request` call.
-                let registered = self.delivery.request_allow_failed(peer, type_id, ids, now);
+                let registered = self.delivery.request_allow_failed(peer, type_id, &ids, now);
                 if !registered.is_empty() {
                     let request = InvData {
                         type_id,
@@ -231,6 +260,183 @@ impl SyncCoordinator {
             }
         }
 
+        actions
+    }
+
+    /// Request the missing sections of all pending blocks from `peers`.
+    ///
+    /// The blocks of the best-header chain come first and get every free
+    /// slot. Other pending headers are asked for within a small share of each
+    /// peer's slots, so they cannot delay the best chain, however many there
+    /// are.
+    pub fn request_missing_sections_bucketed(
+        &mut self,
+        chain: &dyn ChainView,
+        now: Instant,
+        peers: &[PeerId],
+    ) -> Vec<Action> {
+        self.release_best_chain(chain);
+        let mut actions = self.request_selected_sections(chain, now, peers);
+        actions.extend(self.request_side_sections(chain, now, peers));
+        actions
+    }
+
+    /// Stop bounding pending headers that are on the best-header chain now.
+    pub(super) fn release_best_chain(&mut self, chain: &dyn ChainView) {
+        for height in self.side_headers.heights() {
+            if let ergo_state::chain::HeightLookup::Dense(id) = chain.header_id_at_height(height) {
+                self.side_headers.remove(&id);
+            }
+        }
+    }
+
+    /// Whether `key` is a block section that a peer may lack: its
+    /// header is pending beside the best-header chain or no longer pending, or
+    /// the peer may hold another block of that height. That is so at and below
+    /// the applied tip, and at the newest height when it has several headers.
+    pub(super) fn is_off_chain_section(&self, key: &ergo_p2p::delivery::ModifierKey) -> bool {
+        if !ModifierTypeId::is_block_body_section(key.0) {
+            return false;
+        }
+        let Some((_, header_id)) = self.assembly.identify_section(&key.1) else {
+            return true;
+        };
+        self.side_headers.is_off_chain(&header_id)
+            || self
+                .sync_state
+                .pending_blocks_iter()
+                .find(|b| b.header_id == header_id)
+                .is_some_and(|b| {
+                    b.height <= self.sync_state.best_full_block_height()
+                        || (b.height == self.sync_state.best_known_header_height()
+                            && self.side_headers.any_at(b.height))
+                })
+    }
+
+    /// Sections of side headers in flight, by the peer they were asked of.
+    pub(super) fn side_load(&self, now: Instant) -> HashMap<PeerId, usize> {
+        let mut load = HashMap::new();
+        for header_id in self.side_headers.ids() {
+            for (type_id, id) in self
+                .assembly
+                .expected_section_ids(&header_id)
+                .unwrap_or_default()
+            {
+                if let Some((_, peer)) = self.delivery.inflight_age(type_id, &id, now) {
+                    *load.entry(peer).or_insert(0) += 1;
+                }
+            }
+        }
+        load
+    }
+
+    /// Request sections of pending headers beside the best chain.
+    ///
+    /// The peers that announced a header are asked first. Others are asked at
+    /// most once in a while and use fewer slots, because a peer that did not
+    /// announce the block may well not have it.
+    fn request_side_sections(
+        &mut self,
+        chain: &dyn ChainView,
+        now: Instant,
+        peers: &[PeerId],
+    ) -> Vec<Action> {
+        if self.side_headers.is_empty() || self.should_skip_block_sections() || peers.is_empty() {
+            return Vec::new();
+        }
+        /// Sections per round that all peers are considered for.
+        const MAX_SEARCHES: usize = 64;
+        let mut searches = 0;
+        let mut load = self.side_load(now);
+        let mut wanted: BTreeMap<(PeerId, u8), Vec<[u8; 32]>> = BTreeMap::new();
+        let mut actions = Vec::new();
+        let tx_type = ModifierTypeId::BlockTransactions.as_byte();
+        let sentinel = self.sync_state.prune_sentinel();
+        let limit = self
+            .sync_state
+            .blocks_to_download()
+            .last()
+            .map_or(0, |b| b.height);
+        let headers: Vec<[u8; 32]> = self
+            .sync_state
+            .pending_blocks_iter()
+            .take_while(|b| b.height <= limit)
+            .filter(|b| b.height >= sentinel && self.side_headers.contains(&b.header_id))
+            .map(|b| b.header_id)
+            .collect();
+        for header_id in headers {
+            let announcers: Vec<PeerId> = self
+                .side_headers
+                .announcers(&header_id)
+                .iter()
+                .copied()
+                .filter(|p| peers.contains(p))
+                .collect();
+            for (type_id, id) in self
+                .assembly
+                .expected_section_ids(&header_id)
+                .unwrap_or_default()
+            {
+                if type_id == ModifierTypeId::ADProofs.as_byte() && !self.requires_proofs {
+                    continue;
+                }
+                if matches!(
+                    self.delivery.status(type_id, &id),
+                    ModifierStatus::Requested | ModifierStatus::Received
+                ) || chain.has_block_section(&id)
+                {
+                    continue;
+                }
+                if type_id == tx_type && self.section_copies.is_tracked(&id) {
+                    // The block was next to apply; see `section_copies`.
+                    actions.extend(self.request_scarce_sections(
+                        type_id,
+                        &mut vec![id],
+                        peers,
+                        now,
+                    ));
+                    continue;
+                }
+                let has_slot = |peer: &PeerId, slots: usize| {
+                    load.get(peer).copied().unwrap_or(0) < slots
+                        && self.delivery.may_ask(type_id, &id, peer)
+                };
+                let asked = |peer: &PeerId| self.delivery.asked_recently(type_id, &id, peer);
+                let by_load = |peer: &PeerId| load.get(peer).copied().unwrap_or(0);
+                let announcer = |again: bool| {
+                    announcers
+                        .iter()
+                        .copied()
+                        .filter(|p| asked(p) == again && has_slot(p, ANNOUNCED_SLOTS))
+                        .min_by_key(by_load)
+                };
+                let mut chosen = announcer(false);
+                if chosen.is_none() && searches < MAX_SEARCHES {
+                    searches += 1;
+                    chosen = peers
+                        .iter()
+                        .copied()
+                        .filter(|p| has_slot(p, UNANNOUNCED_SLOTS) && !asked(p))
+                        .min_by_key(by_load);
+                }
+                let Some(peer) = chosen.or_else(|| announcer(true)) else {
+                    continue;
+                };
+                if self
+                    .delivery
+                    .request_allow_failed(peer, type_id, &[id], now)
+                    .is_empty()
+                {
+                    continue;
+                }
+                *load.entry(peer).or_insert(0) += 1;
+                wanted.entry((peer, type_id)).or_default().push(id);
+            }
+        }
+        for ((peer, type_id), ids) in wanted {
+            self.delivery.note_one_message(type_id, &ids, &peer);
+            actions.extend(request_message(peer, type_id, ids));
+        }
         actions
     }
 
@@ -259,7 +465,8 @@ impl SyncCoordinator {
     /// Preserves these invariants from `request_missing_sections`:
     /// - Only pending sections whose tracker status is `Unknown` and
     ///   whose modifier is not in the store are requested.
-    /// - Per-peer capacity (`MAX_IN_FLIGHT_PER_PEER`): if
+    /// - Per-peer capacity (`MAX_IN_FLIGHT_PER_PEER` and the peer's own
+    ///   window, `DeliveryTracker::section_room`): if
     ///   `delivery.request` registers fewer IDs than the bucket
     ///   contains, only the registered IDs reach the wire. Truncated
     ///   IDs return to `Unknown` and will be picked up by a later
@@ -270,7 +477,7 @@ impl SyncCoordinator {
     ///   `peer_index` is the rotated position in `peers`.
     /// - Empty buckets (type with no pending, or peer whose
     ///   `delivery.request` returned empty) are omitted.
-    pub fn request_missing_sections_bucketed(
+    fn request_selected_sections(
         &mut self,
         chain: &dyn ChainView,
         now: Instant,
@@ -291,12 +498,40 @@ impl SyncCoordinator {
         // delivery status and store presence). Reuse the same gate as
         // the old method; keeping the two consistent simplifies
         // migration and lets parity tests compare outputs.
+        //
+        // Nothing beyond what the peers have room for is collected: most
+        // rounds follow a delivery and ask for a few sections.
+        let room = |type_id: ModifierTypeId| -> usize {
+            peers
+                .iter()
+                .map(|p| self.delivery.section_room(p, type_id.as_byte()))
+                .sum()
+        };
+        let tx_room = room(ModifierTypeId::BlockTransactions);
+        let ext_room = room(ModifierTypeId::Extension);
+        let ad_proofs_room = if self.requires_proofs {
+            room(ModifierTypeId::ADProofs)
+        } else {
+            0
+        };
+        if tx_room + ext_room + ad_proofs_room == 0 {
+            return actions;
+        }
         let blocks_to_download = self.sync_state.blocks_to_download();
         let mut tx_ids: Vec<[u8; 32]> = Vec::new();
         let mut ext_ids: Vec<[u8; 32]> = Vec::new();
         // Digest-verifier (Mode 5) only; empty and unused for a UTXO node.
         let mut ad_proofs_ids: Vec<[u8; 32]> = Vec::new();
         for pending in blocks_to_download {
+            if tx_ids.len() >= tx_room
+                && ext_ids.len() >= ext_room
+                && ad_proofs_ids.len() >= ad_proofs_room
+            {
+                break;
+            }
+            if self.side_headers.contains(&pending.header_id) {
+                continue;
+            }
             let section_ids = match self.assembly.expected_section_ids(&pending.header_id) {
                 Some(ids) => ids,
                 None => continue,
@@ -339,6 +574,14 @@ impl SyncCoordinator {
                     ad_proofs_ids.push(section_id);
                 }
             }
+        }
+
+        for (type_id, ids) in [
+            (ModifierTypeId::BlockTransactions, &mut tx_ids),
+            (ModifierTypeId::Extension, &mut ext_ids),
+            (ModifierTypeId::ADProofs, &mut ad_proofs_ids),
+        ] {
+            actions.extend(self.request_scarce_sections(type_id.as_byte(), ids, peers, now));
         }
 
         if tx_ids.is_empty() && ext_ids.is_empty() && ad_proofs_ids.is_empty() {
@@ -417,8 +660,14 @@ impl SyncCoordinator {
         if !ad_proofs_ids.is_empty() {
             by_type.insert(ModifierTypeId::ADProofs.as_byte(), ad_proofs_ids);
         }
-        let buckets =
-            ergo_p2p::partition::distribute(&capacity_filtered, &by_type, self.download_round, cfg);
+        let delivery = &self.delivery;
+        let buckets = ergo_p2p::partition::distribute(
+            &capacity_filtered,
+            &by_type,
+            self.download_round,
+            cfg,
+            |peer, type_id| delivery.section_room(peer, type_id),
+        );
         self.download_round = self.download_round.wrapping_add(1);
 
         // Step 5: register with DeliveryTracker per-peer, emit one
@@ -427,20 +676,9 @@ impl SyncCoordinator {
         // `request_force` revives previously-Failed IDs (Mode 2
         // catch-up gap fix) — Unknown IDs behave identically.
         for ((peer, type_id), ids) in buckets {
-            let registered = self.delivery.request_allow_failed(peer, type_id, &ids, now);
-            if registered.is_empty() {
-                continue;
-            }
-            let request = InvData {
-                type_id,
-                ids: registered,
-            };
-            if let Ok(payload) = message::serialize_inv(&request) {
-                actions.push(Action::SendToPeer {
-                    peer,
-                    code: message::CODE_REQUEST_MODIFIER,
-                    payload,
-                });
+            for part in ids.chunks(self.delivery.per_request(type_id)) {
+                let registered = self.delivery.request_allow_failed(peer, type_id, part, now);
+                actions.extend(request_message(peer, type_id, registered));
             }
         }
 
@@ -448,9 +686,11 @@ impl SyncCoordinator {
     }
 
     /// HOL (head-of-line) hedge: for every pending block within the download
-    /// window whose body sections have been inflight longer than
-    /// `hol_threshold`, early-reassign them to a different capable peer
-    /// without waiting for the full `DELIVERY_TIMEOUT`. `reassign` keeps the
+    /// window whose body sections wait for a peer that has sent no section data
+    /// for longer than `hol_threshold`, early-reassign them to a different
+    /// capable peer without waiting for the full `DELIVERY_TIMEOUT`. The
+    /// sections of the next few blocks are also reassigned when their peer is
+    /// busy with others for longer than that timeout. `reassign` keeps the
     /// slow peer late-acceptable, so the first valid delivery wins and the
     /// loser is never penalized — this composes cleanly with the body
     /// delivery-failure streak.
@@ -458,8 +698,10 @@ impl SyncCoordinator {
     /// Covers ALL in-window pending blocks, not just the head of line: a
     /// section several blocks deep still gates assembly once the tip catches
     /// up. Work is self-limiting — only sections actually stuck past
-    /// `hol_threshold` are touched, and reassigns spread across `peers` by
-    /// least in-flight count.
+    /// `hol_threshold` are touched. The blocks of a branch that starts below
+    /// the applied tip are included.
+    ///
+    /// Pending headers beside the best-header chain are not hedged.
     ///
     /// Only block-section types (tx, extension) are hedged; headers use the
     /// normal timeout path. `peers` is expected to be the capability-filtered
@@ -471,6 +713,9 @@ impl SyncCoordinator {
         now: Instant,
         peers: &[PeerId],
     ) -> Vec<Action> {
+        /// Blocks next in line, which hold up all others.
+        const NEXT_BLOCKS: usize = 4;
+        let read_to = self.read_to(now);
         // Snapshot in-window pending header ids first, releasing the
         // sync_state borrow before the delivery/assembly mutations below.
         let window = self.sync_state.download_window() as u32;
@@ -478,15 +723,17 @@ impl SyncCoordinator {
         let header_ids: Vec<[u8; 32]> = self
             .sync_state
             .pending_blocks_iter()
-            .filter(|b| b.height > best_full_block_height && b.height <= limit)
+            .filter(|b| b.height <= limit)
+            .filter(|b| !self.side_headers.contains(&b.header_id))
             .map(|b| b.header_id)
             .collect();
 
         // Flatten every expected body section across those blocks.
-        let mut section_ids: Vec<(u8, [u8; 32])> = Vec::new();
-        for header_id in header_ids {
-            if let Some(ids) = self.assembly.expected_section_ids(&header_id) {
-                section_ids.extend(ids);
+        let mut section_ids: Vec<(u8, [u8; 32], bool)> = Vec::new();
+        for (index, header_id) in header_ids.iter().enumerate() {
+            if let Some(ids) = self.assembly.expected_section_ids(header_id) {
+                let next = index < NEXT_BLOCKS;
+                section_ids.extend(ids.into_iter().map(|(t, id)| (t, id, next)));
             }
         }
         if section_ids.is_empty() {
@@ -498,7 +745,7 @@ impl SyncCoordinator {
         let mut hedged = 0usize;
         let mut revived_failed = 0usize;
 
-        for (type_id, section_id) in section_ids {
+        for (type_id, section_id, next) in section_ids {
             let is_ad_proofs =
                 self.requires_proofs && type_id == ModifierTypeId::ADProofs.as_byte();
             if type_id != ModifierTypeId::BlockTransactions.as_byte()
@@ -509,19 +756,22 @@ impl SyncCoordinator {
             }
             match self.delivery.status(type_id, &section_id) {
                 ModifierStatus::Requested => {
-                    let (age, old_peer) =
-                        match self.delivery.inflight_age(type_id, &section_id, now) {
-                            Some(v) => v,
-                            None => continue,
-                        };
-                    if age <= hol_threshold {
+                    let Some(waiting) = self.delivery.waiting(type_id, &section_id, read_to) else {
+                        continue;
+                    };
+                    let stuck =
+                        waiting.quiet > hol_threshold || (next && waiting.total > DELIVERY_TIMEOUT);
+                    if !stuck {
                         continue;
                     }
                     let Some(new_peer) = peers
                         .iter()
                         .copied()
-                        .filter(|p| *p != old_peer && self.delivery.peer_has_capacity(p))
-                        .min_by_key(|p| self.delivery.inflight_count(p))
+                        .filter(|p| {
+                            *p != waiting.peer && self.delivery.may_ask(type_id, &section_id, p)
+                        })
+                        .filter(|p| self.section_copies.may_supply(&section_id, p))
+                        .min_by_key(|p| self.copy_source_rank(type_id, &section_id, p))
                     else {
                         continue;
                     };
@@ -537,8 +787,9 @@ impl SyncCoordinator {
                     let Some(peer) = peers
                         .iter()
                         .copied()
-                        .filter(|p| self.delivery.peer_has_capacity(p))
-                        .min_by_key(|p| self.delivery.inflight_count(p))
+                        .filter(|p| self.delivery.may_ask(type_id, &section_id, p))
+                        .filter(|p| self.section_copies.may_supply(&section_id, p))
+                        .min_by_key(|p| self.copy_source_rank(type_id, &section_id, p))
                     else {
                         continue;
                     };
@@ -559,14 +810,8 @@ impl SyncCoordinator {
 
         let mut actions = Vec::new();
         for ((peer, type_id), ids) in by_peer_type {
-            let request = InvData { type_id, ids };
-            if let Ok(payload) = message::serialize_inv(&request) {
-                actions.push(Action::SendToPeer {
-                    peer,
-                    code: message::CODE_REQUEST_MODIFIER,
-                    payload,
-                });
-            }
+            self.delivery.note_one_message(type_id, &ids, &peer);
+            actions.extend(request_message(peer, type_id, ids));
         }
         if hedged > 0 || revived_failed > 0 {
             debug!(hedged, revived_failed, "HOL repair");
@@ -579,6 +824,10 @@ impl SyncCoordinator {
     /// as `request_missing_sections_bucketed`. Block-section types (tx, ext)
     /// are grouped and spread evenly; header IDs fall back to per-ID sends to
     /// the first available peer (rare — headers are synced before block IBD).
+    ///
+    /// The lowest blocks come first. A section whose header is no longer
+    /// pending is dropped, and one of a header beside the best chain is left
+    /// to the next request round, which keeps it within its share.
     pub(super) fn rerequest_modifiers_bucketed(
         &mut self,
         ids: &[ergo_p2p::delivery::ModifierKey],
@@ -593,6 +842,27 @@ impl SyncCoordinator {
         let mut ext_ids: Vec<[u8; 32]> = Vec::new();
         let mut ad_proofs_ids: Vec<[u8; 32]> = Vec::new();
         let mut header_ids: Vec<[u8; 32]> = Vec::new();
+
+        let mut ids: Vec<_> = ids
+            .iter()
+            .filter(|(type_id, id)| {
+                !ModifierTypeId::is_block_body_section(*type_id)
+                    || self
+                        .assembly
+                        .identify_section(id)
+                        .is_some_and(|(_, header_id)| !self.side_headers.contains(&header_id))
+            })
+            .collect();
+        let heights: HashMap<[u8; 32], u32> = self
+            .sync_state
+            .pending_blocks_iter()
+            .map(|b| (b.header_id, b.height))
+            .collect();
+        ids.sort_by_key(|(_, id)| {
+            self.assembly
+                .identify_section(id)
+                .and_then(|(_, header_id)| heights.get(&header_id).copied())
+        });
 
         for (type_id, id) in ids {
             let type_id = *type_id;
@@ -610,6 +880,13 @@ impl SyncCoordinator {
         }
 
         let mut actions = Vec::new();
+        for (type_id, ids) in [
+            (ModifierTypeId::BlockTransactions, &mut tx_ids),
+            (ModifierTypeId::Extension, &mut ext_ids),
+            (ModifierTypeId::ADProofs, &mut ad_proofs_ids),
+        ] {
+            actions.extend(self.request_scarce_sections(type_id.as_byte(), ids, peers, now));
+        }
 
         if !tx_ids.is_empty() || !ext_ids.is_empty() || !ad_proofs_ids.is_empty() {
             const MAX_INV_OBJECTS: usize = 400;
@@ -633,25 +910,20 @@ impl SyncCoordinator {
             }
 
             let cfg = ergo_p2p::partition::BucketConfig { max_per_bucket };
-            let buckets =
-                ergo_p2p::partition::distribute(peers, &by_type, self.download_round, cfg);
+            let delivery = &self.delivery;
+            let buckets = ergo_p2p::partition::distribute(
+                peers,
+                &by_type,
+                self.download_round,
+                cfg,
+                |peer, type_id| delivery.section_room(peer, type_id),
+            );
             self.download_round = self.download_round.wrapping_add(1);
 
             for ((peer, type_id), bucket_ids) in buckets {
-                let registered = self.delivery.request(peer, type_id, &bucket_ids, now);
-                if registered.is_empty() {
-                    continue;
-                }
-                let request = InvData {
-                    type_id,
-                    ids: registered,
-                };
-                if let Ok(payload) = message::serialize_inv(&request) {
-                    actions.push(Action::SendToPeer {
-                        peer,
-                        code: message::CODE_REQUEST_MODIFIER,
-                        payload,
-                    });
+                for part in bucket_ids.chunks(self.delivery.per_request(type_id)) {
+                    let registered = self.delivery.request(peer, type_id, part, now);
+                    actions.extend(request_message(peer, type_id, registered));
                 }
             }
         }
@@ -677,6 +949,87 @@ impl SyncCoordinator {
             }
         }
 
+        actions
+    }
+
+    /// Order in which peers are asked for a section, lowest first. Peers that
+    /// were asked for it recently come last, so repeated requests move through
+    /// all of them. For a section in `section_copies`, dialed peers come before
+    /// the others. Then come peers that announced the block, then the least
+    /// loaded.
+    fn copy_source_rank(
+        &self,
+        type_id: u8,
+        section_id: &[u8; 32],
+        peer: &PeerId,
+    ) -> (bool, bool, bool, usize) {
+        let tracked = type_id == ModifierTypeId::BlockTransactions.as_byte()
+            && self.section_copies.is_tracked(section_id);
+        let announced = self
+            .assembly
+            .identify_section(section_id)
+            .is_some_and(|(_, header_id)| self.side_headers.is_announced_by(&header_id, peer));
+        (
+            self.delivery.asked_recently(type_id, section_id, peer),
+            tracked && !self.section_copies.is_dialed(peer),
+            !announced,
+            self.delivery.inflight_count(peer),
+        )
+    }
+
+    /// Take the sections that are hard to get out of `ids` and request each
+    /// from one peer that may still supply it, in the order of
+    /// [`Self::copy_source_rank`]. These are the sections in `section_copies`
+    /// and those that several peers did not deliver. The others are spread over
+    /// the peers without regard to who was asked before.
+    fn request_scarce_sections(
+        &mut self,
+        type_id: u8,
+        ids: &mut Vec<[u8; 32]>,
+        peers: &[PeerId],
+        now: Instant,
+    ) -> Vec<Action> {
+        /// Peers that did not deliver before a section counts as hard to get.
+        const MISSES: usize = 2;
+        /// Such sections per call; more than that is a sign of slow peers.
+        const MAX_BY_MISSES: usize = 64;
+        let is_tx = type_id == ModifierTypeId::BlockTransactions.as_byte();
+        let mut by_misses = 0;
+        let (scarce, rest): (Vec<_>, Vec<_>) = ids.iter().copied().partition(|id| {
+            if is_tx && self.section_copies.is_tracked(id) {
+                return true;
+            }
+            let missed =
+                by_misses < MAX_BY_MISSES && self.delivery.recent_misses(type_id, id) >= MISSES;
+            by_misses += usize::from(missed);
+            missed
+        });
+        *ids = rest;
+        let mut actions = Vec::new();
+        for id in scarce {
+            let Some(peer) = peers
+                .iter()
+                .copied()
+                .filter(|p| self.delivery.may_ask(type_id, &id, p))
+                .filter(|p| !is_tx || self.section_copies.may_supply(&id, p))
+                .min_by_key(|p| self.copy_source_rank(type_id, &id, p))
+            else {
+                continue;
+            };
+            let ids = self
+                .delivery
+                .request_allow_failed(peer, type_id, &[id], now);
+            if ids.is_empty() {
+                continue;
+            }
+            if let Ok(payload) = message::serialize_inv(&InvData { type_id, ids }) {
+                actions.push(Action::SendToPeer {
+                    peer,
+                    code: message::CODE_REQUEST_MODIFIER,
+                    payload,
+                });
+            }
+        }
         actions
     }
 

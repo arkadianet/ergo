@@ -40,13 +40,14 @@ use crate::segment_buffer::{
     tolerate_secondary_drift,
 };
 use crate::segment_id::tree_hash_from_bytes;
-use crate::ser::boxes::{deserialize_indexed_box, write_indexed_box};
+use crate::ser::boxes::{as_written, decode_box_row, outputs_of, write_indexed_box};
 use crate::ser::txs::write_indexed_tx_parts;
 use crate::spill::{AddressSpills, SpillTable, TemplateSpills, TokenSpills};
 use crate::store::storage_rent::{
     insert_unspent as storage_rent_insert, remove_unspent as storage_rent_remove,
     UNSPENT_BY_CREATION_HEIGHT,
 };
+use crate::store::tables::RECEIVED_SCRIPTS;
 use crate::store::tables::{
     INDEXED_ADDRESS, INDEXED_BOX, INDEXED_TEMPLATE, INDEXED_TOKEN, INDEXED_TX, NUMERIC_BOX,
     NUMERIC_TX,
@@ -226,6 +227,7 @@ pub(crate) fn apply_block_with_derivation(
     {
         let mut box_table = write_txn.open_table(INDEXED_BOX)?;
         let mut tx_table = write_txn.open_table(INDEXED_TX)?;
+        let script_table = write_txn.open_table(RECEIVED_SCRIPTS)?;
         let mut num_box_table = write_txn.open_table(NUMERIC_BOX)?;
         let mut num_tx_table = write_txn.open_table(NUMERIC_TX)?;
         let mut addr_table = write_txn.open_table(INDEXED_ADDRESS)?;
@@ -261,12 +263,18 @@ pub(crate) fn apply_block_with_derivation(
                 for input in &tx.inputs {
                     let existing_opt: Option<IndexedErgoBox> = {
                         let raw = box_table.get(input.box_id.as_bytes().as_slice())?;
-                        raw.map(|g| deserialize_indexed_box(g.value()))
-                            .transpose()
-                            .map_err(|e| IndexerError::DbDecode {
-                                context: "indexed_box",
-                                source: e,
-                            })?
+                        raw.map(|g| {
+                            decode_box_row(
+                                "indexed_box",
+                                &input.box_id,
+                                g.value(),
+                                &tx_table,
+                                Some(&script_table),
+                                Some(block),
+                                None,
+                            )
+                        })
+                        .transpose()?
                     };
                     let Some(mut existing) = existing_opt else {
                         // Match Scala `ExtraIndexer.scala:331` `log.warn`
@@ -343,12 +351,19 @@ pub(crate) fn apply_block_with_derivation(
                             tree_hash: hex::encode(owner_tree_hash.as_bytes()),
                         })?
                         .subtract_box(value_delta, &token_deltas);
-                    flip_box_segment_entry(
+                    if let Err(error) = flip_box_segment_entry(
                         addr,
                         spent_global_index,
                         &mut scratch.spills.address,
                         &address_spills,
-                    )?;
+                    ) {
+                        return Err(owner_not_listed(
+                            error,
+                            &script_table,
+                            &input.box_id,
+                            existing.inclusion_height,
+                        ));
+                    }
 
                     if let Some(template_hash) = scratch.template_hash(
                         existing.box_data.candidate.ergo_tree_bytes(),
@@ -415,11 +430,19 @@ pub(crate) fn apply_block_with_derivation(
 
             // Step 2: create outputs.
             for (i, candidate) in tx.output_candidates.iter().enumerate() {
-                let owner_tree_hash = tree_hash_from_bytes(candidate.ergo_tree_bytes());
+                // The box is filed under the bytes its id commits to.
+                let filed = as_written(candidate.clone());
+                #[cfg(test)]
+                let filed = if scratch.file_under_received_scripts {
+                    candidate.clone()
+                } else {
+                    filed
+                };
+                let owner_tree_hash = tree_hash_from_bytes(filed.ergo_tree_bytes());
                 let value_delta = candidate.value as i64;
                 let token_deltas = candidate_token_deltas(candidate);
                 let sealed = ErgoBox {
-                    candidate: candidate.clone(),
+                    candidate: filed,
                     transaction_id: tx_id.into(),
                     index: i as u16,
                 };
@@ -503,8 +526,8 @@ pub(crate) fn apply_block_with_derivation(
                     .add_box(value_delta, &token_deltas);
                 append_box_entry(addr, global, &mut scratch.spills.address)?;
 
-                if let Some(template_hash) =
-                    scratch.template_hash(candidate.ergo_tree_bytes(), template_key)?
+                if let Some(template_hash) = scratch
+                    .template_hash(indexed.box_data.candidate.ergo_tree_bytes(), template_key)?
                 {
                     let template = load_template_into_map(
                         &template_table,
@@ -748,6 +771,60 @@ pub(crate) fn load_address_into_map<'a>(
             Ok(e.insert(loaded))
         }
     }
+}
+
+/// The error for a spent box that the list of its owner does not hold. The
+/// caller can look up the script bytes in the block that created the box, see
+/// [`record_received_scripts`].
+fn owner_not_listed(
+    error: IndexerError,
+    script_table: &Table<&[u8], &[u8]>,
+    box_id: &Digest32,
+    inclusion_height: i32,
+) -> IndexerError {
+    match error {
+        IndexerError::SegmentEntryMissing { detail } => {
+            match script_table.get(box_id.as_bytes().as_slice()) {
+                Ok(None) => IndexerError::OwnerNotListed {
+                    box_id: *box_id,
+                    inclusion_height,
+                    detail,
+                },
+                Ok(Some(_)) => IndexerError::SegmentEntryMissing { detail },
+                Err(error) => error.into(),
+            }
+        }
+        other => other,
+    }
+}
+
+/// Record the script bytes `transactions` hold for the outputs `wanted` selects,
+/// in a transaction of its own. `false` when that adds nothing.
+pub(crate) fn record_received_scripts(
+    store: &IndexerStore,
+    transactions: &[Transaction],
+    wanted: impl Fn(&Digest32) -> bool,
+) -> Result<bool, IndexerError> {
+    let mut added = false;
+    let write_txn = store.begin_write()?;
+    {
+        let mut scripts = write_txn.open_table(RECEIVED_SCRIPTS)?;
+        for (box_id, output) in outputs_of(transactions) {
+            let received = output.candidate.ergo_tree_bytes();
+            if output.candidate.serialized_ergo_tree_bytes() == received
+                || !wanted(&box_id)
+                || scripts.get(box_id.as_bytes().as_slice())?.is_some()
+            {
+                continue;
+            }
+            scripts.insert(box_id.as_bytes().as_slice(), received)?;
+            added = true;
+        }
+    }
+    if added {
+        write_txn.commit()?;
+    }
+    Ok(added)
 }
 
 /// Flush every touched `IndexedAddress` back to the table in a single

@@ -1,22 +1,25 @@
 //! Immutable proposition children. Sharing mirrors Scala's reference-valued
 //! propositions without expanding repeated subtrees when evaluator values clone.
 
-use std::{collections::HashSet, fmt, ops::Deref, sync::Arc};
+use std::{collections::HashSet, fmt, ops::Index, sync::Arc};
 
 use super::SigmaBoolean;
 
 struct Children {
-    values: Vec<SigmaBoolean>,
+    values: Vec<Arc<SigmaBoolean>>,
     size: usize,
     depth: usize,
 }
 
 /// Immutable, shared children of a compound sigma proposition.
 ///
-/// Construct with `Vec<SigmaBoolean>::into()`. Cloning shares the children;
-/// iteration and indexing expose borrowed propositions. The cached logical size
-/// counts repeated occurrences, even when their storage is shared. The cached
-/// depth is the longest root-to-leaf path in the compound node's subtree
+/// Construct with [`SigmaChildren::shared`], which shares each child with its
+/// other holders, or `Vec<SigmaBoolean>::into()`. A child takes one pointer
+/// here, as in the reference, however many compounds hold it. Cloning shares
+/// the children; iteration and indexing expose borrowed propositions. The
+/// cached logical size counts repeated occurrences, even when their storage is
+/// shared. The cached depth is the longest root-to-leaf path in the compound
+/// node's subtree
 /// (leaves have depth 1; an empty child list has depth 1).
 #[derive(Clone)]
 pub struct SigmaChildren {
@@ -27,6 +30,13 @@ pub struct SigmaChildren {
 
 impl From<Vec<SigmaBoolean>> for SigmaChildren {
     fn from(values: Vec<SigmaBoolean>) -> Self {
+        Self::shared(values.into_iter().map(Arc::new).collect())
+    }
+}
+
+impl SigmaChildren {
+    /// Children that others may hold as well.
+    pub fn shared(values: Vec<Arc<SigmaBoolean>>) -> Self {
         let size = values
             .iter()
             .fold(0usize, |sum, value| sum.saturating_add(value.size()));
@@ -76,21 +86,48 @@ impl SigmaChildren {
     }
 }
 
-impl Deref for SigmaChildren {
-    type Target = [SigmaBoolean];
-
-    fn deref(&self) -> &Self::Target {
+impl SigmaChildren {
+    fn values(&self) -> &[Arc<SigmaBoolean>] {
         &self
             .inner
             .as_ref()
             .expect("live proposition children")
             .values
     }
+
+    /// Number of children.
+    pub fn len(&self) -> usize {
+        self.values().len()
+    }
+
+    /// Whether there are no children.
+    pub fn is_empty(&self) -> bool {
+        self.values().is_empty()
+    }
+
+    /// The children in order.
+    pub fn iter(&self) -> SigmaChildrenIter<'_> {
+        self.values().iter().map(Arc::as_ref)
+    }
 }
+
+impl Index<usize> for SigmaChildren {
+    type Output = SigmaBoolean;
+
+    fn index(&self, i: usize) -> &SigmaBoolean {
+        &self.values()[i]
+    }
+}
+
+/// Borrowing iterator over proposition children.
+pub type SigmaChildrenIter<'a> = std::iter::Map<
+    std::slice::Iter<'a, Arc<SigmaBoolean>>,
+    fn(&'a Arc<SigmaBoolean>) -> &'a SigmaBoolean,
+>;
 
 impl<'a> IntoIterator for &'a SigmaChildren {
     type Item = &'a SigmaBoolean;
-    type IntoIter = std::slice::Iter<'a, SigmaBoolean>;
+    type IntoIter = SigmaChildrenIter<'a>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
@@ -173,7 +210,11 @@ impl Drop for SigmaChildren {
             return;
         };
         let mut pending = children.values;
-        while let Some(mut child) = pending.pop() {
+        while let Some(child) = pending.pop() {
+            // Another holder keeps it, or is about to release it.
+            let Some(mut child) = Arc::into_inner(child) else {
+                continue;
+            };
             if let SigmaBoolean::Cand(children)
             | SigmaBoolean::Cor(children)
             | SigmaBoolean::Cthreshold { children, .. } = &mut child
@@ -200,6 +241,14 @@ impl SigmaBoolean {
                 children.size().saturating_add(1)
             }
         }
+    }
+
+    /// Whether the children of a compound node hold fewer nodes together than
+    /// [`MAX_SIGMA_PROP_NODES`](super::MAX_SIGMA_PROP_NODES). O(1), as
+    /// [`Self::size`] is; what holds for a node was checked for its children
+    /// when they were built.
+    pub fn is_within_node_limit(&self) -> bool {
+        self.size() <= super::MAX_SIGMA_PROP_NODES
     }
 
     /// Longest root-to-leaf path, mirroring Scala's `SigmaBoolean.depth`.

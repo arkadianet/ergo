@@ -29,7 +29,7 @@ members = [
 exclude = ["target/santa"]
 
 [workspace.package]
-version    = "0.17.0"
+version    = "0.18.0"
 edition    = "2021"
 rust-version = "1.99.0"
 license    = "MIT OR Apache-2.0"
@@ -130,7 +130,7 @@ rustix     = "1.1"
 tikv-jemallocator = { version = "0.8.0", default-features = false }
 
 # Storage / data structures
-redb              = { version = "4", features = ["cache_metrics"] }
+redb              = { version = "4.5", features = ["cache_metrics"] }
 # Read-only source locking and copy-only v2-to-v3 migration.
 redb_legacy = { package = "redb", version = "=2.6.3" }
 lru               = "0.18"

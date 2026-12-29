@@ -52,7 +52,7 @@ fn parseable_tree_true() -> ErgoTree {
         constants: vec![],
         body: Expr::Const {
             tpe: SigmaType::SSigmaProp,
-            val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true)),
+            val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true).into()),
         } as Body,
     }
 }
@@ -68,7 +68,7 @@ fn parseable_tree_false() -> ErgoTree {
         constants: vec![],
         body: Expr::Const {
             tpe: SigmaType::SSigmaProp,
-            val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(false)),
+            val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(false).into()),
         } as Body,
     }
 }
@@ -133,7 +133,7 @@ fn sealed_box_id(tx: &Transaction, output_idx: u16) -> Digest32 {
 /// (Coll[Byte]), R6=decimals (Coll[Byte] ASCII). Mirrors the EIP-4
 /// `MintToken` register layout.
 fn eip4_registers(name: &str, description: &str, decimals: &str) -> AdditionalRegisters {
-    let bytes_type = SigmaType::SColl(Box::new(SigmaType::SByte));
+    let bytes_type = SigmaType::coll(SigmaType::SByte);
     AdditionalRegisters {
         registers: vec![
             RegisterValue {

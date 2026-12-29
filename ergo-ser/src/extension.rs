@@ -71,8 +71,14 @@ pub fn write_extension(w: &mut VlqWriter, ext: &Extension) -> Result<(), WriteEr
     Ok(())
 }
 
+/// Bytes an extension section must stay below on the wire (Scala
+/// `Constants.MaxExtensionSizeMax`). This bounds the section as received; the
+/// block rule on its size (400) measures it as [`write_extension`] writes it.
+pub const MAX_EXTENSION_WIRE_SIZE: usize = 1024 * 1024;
+
 /// Decode the wire form produced by [`write_extension`].
 pub fn read_extension(r: &mut VlqReader) -> Result<Extension, ReadError> {
+    let start = r.position();
     let header_id = ModifierId::from_bytes(r.get_array::<32>()?);
     let count = r.get_u16()? as usize;
     let mut fields = Vec::with_capacity(count);
@@ -82,6 +88,11 @@ pub fn read_extension(r: &mut VlqReader) -> Result<Extension, ReadError> {
         // (`r.getUByte()`, max 255).
         let val_len = r.get_u8()? as usize;
         let value = r.get_bytes(val_len)?.to_vec();
+        if r.position() - start >= MAX_EXTENSION_WIRE_SIZE {
+            return Err(ReadError::InvalidData(
+                "extension section is too long".into(),
+            ));
+        }
         fields.push(ExtensionField { key, value });
     }
     Ok(Extension { header_id, fields })
@@ -171,6 +182,52 @@ mod tests {
     }
 
     // ----- error paths -----
+
+    // Lengths and answers from ergo 6.0.9 (`ExtensionSerializer.parseBytes`).
+    #[test]
+    fn a_section_must_stay_below_the_wire_limit() {
+        for (length, padding, accepted) in [
+            (MAX_EXTENSION_WIRE_SIZE - 1, 0, true),
+            (MAX_EXTENSION_WIRE_SIZE, 0, false),
+            (MAX_EXTENSION_WIRE_SIZE - 1, 2, true),
+            (MAX_EXTENSION_WIRE_SIZE, 2, false),
+        ] {
+            let mut values = vec![];
+            let mut left = length - 32 - 2 - padding;
+            while left > 0 {
+                let field = left.min(258);
+                // A field takes at least 3 bytes.
+                let field = if left - field < 3 && left != field {
+                    field - 3
+                } else {
+                    field
+                };
+                values.push(field - 3);
+                left -= field;
+            }
+            let mut bytes = vec![5; 32];
+            let mut count = VlqWriter::new();
+            count.put_u16(values.len() as u16);
+            let mut count = count.result();
+            assert_eq!(count.len(), 2);
+            for _ in 0..padding {
+                *count.last_mut().unwrap() |= 0x80;
+                count.push(0);
+            }
+            bytes.extend(count);
+            for (i, size) in values.iter().enumerate() {
+                bytes.extend((i as u16).to_be_bytes());
+                bytes.push(*size as u8);
+                bytes.extend(vec![0; *size]);
+            }
+            assert_eq!(bytes.len(), length);
+            assert_eq!(
+                read_extension(&mut VlqReader::new(&bytes)).is_ok(),
+                accepted,
+                "{length} {padding}"
+            );
+        }
+    }
 
     #[test]
     fn extension_field_value_above_255_returns_invalid_data() {

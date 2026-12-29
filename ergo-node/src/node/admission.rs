@@ -127,6 +127,8 @@ fn delivery_after_rejection(reason: &RejectReason) -> TxDelivery {
             | ValidationErr::NonCanonical
             | ValidationErr::ScriptFailed
             | ValidationErr::ScriptPolicy
+            | ValidationErr::OutputPolicy
+            | ValidationErr::SerializedForm
             | ValidationErr::CostExceeded
             | ValidationErr::Other(_) => TxDelivery::TryAnotherPeer,
             ValidationErr::UnresolvedInput | ValidationErr::UnresolvedDataInput => {
@@ -440,6 +442,20 @@ pub(super) fn reject_to_submit_error(reason: RejectReason) -> SubmitError {
                     "Mempool policy declines a script that exceeds a local evaluation limit".into(),
                 ),
             ),
+            ValidationErr::SerializedForm => (
+                "serialized_form",
+                Some(
+                    "Mempool policy declines a transaction that cannot be put into a block as it is"
+                        .into(),
+                ),
+            ),
+            ValidationErr::OutputPolicy => (
+                "output_policy",
+                Some(
+                    "Mempool policy declines an output of the transaction; check its script and registers"
+                        .into(),
+                ),
+            ),
             ValidationErr::Other(s) => {
                 return SubmitError {
                     reason: "validation_failed".to_string(),
@@ -469,6 +485,63 @@ mod tests {
     use crate::node::tests::make_state;
 
     // ----- happy path -----
+
+    /// Every rejection the pool can give reaches `/api/v1` with a reason of
+    /// its own, never as a bare `bad_request`.
+    #[test]
+    fn every_rejection_has_a_native_api_reason() {
+        use ergo_api::v1::error::Reason;
+        let kinds = [
+            ValidationErr::Deserialize,
+            ValidationErr::NonCanonical,
+            ValidationErr::Structural,
+            ValidationErr::UnresolvedInput,
+            ValidationErr::UnresolvedDataInput,
+            ValidationErr::ScriptFailed,
+            ValidationErr::MonetaryFailed,
+            ValidationErr::CostExceeded,
+            ValidationErr::ReemissionPolicy,
+            ValidationErr::ScriptPolicy,
+            ValidationErr::SerializedForm,
+            ValidationErr::OutputPolicy,
+            ValidationErr::Other("why".into()),
+        ];
+        let reasons = [
+            RejectReason::Disabled,
+            RejectReason::IbdGated,
+            RejectReason::TipUnready,
+            RejectReason::PeerBudgetExhausted,
+            RejectReason::GlobalBudgetExhausted,
+            RejectReason::SizeLimit,
+            RejectReason::RecentlyUnresolved,
+            RejectReason::Deserialize,
+            RejectReason::NonCanonical,
+            RejectReason::KnownInvalid,
+            RejectReason::Duplicate,
+            RejectReason::Structural,
+            RejectReason::BelowMinFee,
+            RejectReason::StorageRentPolicy,
+            RejectReason::UnresolvedInput,
+            RejectReason::UnresolvedDataInput,
+            RejectReason::DoubleSpendLoser,
+            RejectReason::PoolFull,
+            RejectReason::InsertCollision,
+        ]
+        .into_iter()
+        .chain(
+            kinds
+                .into_iter()
+                .map(|kind| RejectReason::ValidationFailed { kind }),
+        );
+        for reason in reasons {
+            let verb = reject_to_submit_error(reason).reason;
+            assert_ne!(
+                ergo_api::v1::submit_reason(&verb),
+                Reason::BadRequest,
+                "{verb}"
+            );
+        }
+    }
 
     /// Default fixture state mirrors the default `[api] bind` (loopback):
     /// the operator's own tooling is the only thing that can reach the API

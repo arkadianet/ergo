@@ -779,7 +779,7 @@ fn database_access_error(
     windows: bool,
 ) -> Box<dyn std::error::Error + Send + Sync> {
     match &error {
-        redb::DatabaseError::RepairAborted => fail(format!("{name} requires recovery after an unclean shutdown; start the node with this data directory to complete redb recovery, then shut it down cleanly before retrying; this command never repairs storage")),
+        redb::DatabaseError::RepairAborted => fail(format!("{name} requires recovery after an unclean shutdown; start the node with this data directory to complete redb recovery, then shut it down cleanly before retrying; this command never repairs storage. If the node reports damage instead: {}", crate::data_upgrade::damage_advice(Path::new(name)))),
         redb::DatabaseError::DatabaseAlreadyOpen => fail(format!("cannot lock {name} read-only; stop the node first: {error}")),
         // Windows can reject the header probe or database open before redb reports a lock conflict.
         redb::DatabaseError::Storage(redb::StorageError::Io(io))
@@ -787,8 +787,21 @@ fn database_access_error(
         {
             fail(format!("cannot lock {name} read-only; stop the node first: {error}"))
         }
-        _ => fail(format!("cannot open {name} read-only: {error}")),
+        _ => fail(format!(
+            "cannot open {name} read-only: {error}. {}",
+            crate::data_upgrade::damage_advice(Path::new(name))
+        )),
     }
+}
+
+/// redb panics on some damaged pages. Name the file and the next step instead.
+fn on_damage<T>(path: &Path, read: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).unwrap_or_else(|_| {
+        Err(fail(format!(
+            "reading the database failed. {}",
+            crate::data_upgrade::damage_advice(path)
+        )))
+    })
 }
 
 fn lock_databases(root: &Path, files: &[PathBuf]) -> Result<BTreeMap<String, ReadOnlyDatabase>> {
@@ -815,11 +828,12 @@ fn lock_databases(root: &Path, files: &[PathBuf]) -> Result<BTreeMap<String, Rea
         let name = file
             .to_str()
             .ok_or_else(|| fail("non-UTF8 database filename"))?;
-        databases.insert(
-            name.to_string(),
-            ReadOnlyDatabase::open(root.join(file))
-                .map_err(|error| database_access_error(name, error, cfg!(windows)))?,
-        );
+        let path = root.join(file);
+        let database = on_damage(&path, || {
+            ReadOnlyDatabase::open(&path)
+                .map_err(|error| database_access_error(name, error, cfg!(windows)))
+        })?;
+        databases.insert(name.to_string(), database);
     }
     if !databases.contains_key("state.redb") {
         return Err(fail("state.redb is missing"));
@@ -852,21 +866,25 @@ fn inspect(databases: &BTreeMap<String, ReadOnlyDatabase>) -> Result<DoctorRepor
     };
     let mut counts = BTreeMap::new();
     for (name, database) in databases {
-        let txn = database.begin_read()?;
-        let mut tables = BTreeMap::new();
-        for handle in txn.list_tables()? {
-            let table_name = handle.name().to_string();
-            let table = txn.open_untyped_table(handle)?;
-            // stats traverses the table pages and surfaces unreadable storage.
-            table.stats()?;
-            tables.insert(table_name, table.len()?);
-        }
-        for handle in txn.list_multimap_tables()? {
-            let table_name = handle.name().to_string();
-            let table = txn.open_untyped_multimap_table(handle)?;
-            table.stats()?;
-            tables.insert(table_name, table.len()?);
-        }
+        let tables = on_damage(Path::new(name), || {
+            let txn = database.begin_read()?;
+            let mut tables = BTreeMap::new();
+            for handle in txn.list_tables()? {
+                let table_name = handle.name().to_string();
+                let table = txn.open_untyped_table(handle)?;
+                // stats traverses the table pages and surfaces unreadable storage.
+                table.stats()?;
+                tables.insert(table_name, table.len()?);
+            }
+            for handle in txn.list_multimap_tables()? {
+                let table_name = handle.name().to_string();
+                let table = txn.open_untyped_multimap_table(handle)?;
+                table.stats()?;
+                tables.insert(table_name, table.len()?);
+            }
+            Ok(tables)
+        })
+        .map_err(|error| fail(format!("{name}: {error}")))?;
         counts.insert(name.clone(), tables);
     }
     Ok(DoctorReport {
@@ -884,14 +902,19 @@ pub fn doctor(data_dir: &Path) -> Result<DoctorReport> {
 fn inspect_directory(data_dir: &Path, include_repair: bool) -> Result<DoctorReport> {
     let files = inventory(data_dir)?;
     let databases = lock_databases(data_dir, &files)?;
-    let mut report = inspect(&databases)?;
-    if include_repair {
-        report.repair = Some(ergo_state::maintenance::inspect_repair(
-            &databases["state.redb"].begin_read()?,
-            recovery_window(data_dir, None, false)?,
-        )?);
-    }
-    Ok(report)
+    let window = include_repair
+        .then(|| recovery_window(data_dir, None, false))
+        .transpose()?;
+    on_damage(&data_dir.join("state.redb"), || {
+        let mut report = inspect(&databases)?;
+        if let Some(window) = window {
+            report.repair = Some(ergo_state::maintenance::inspect_repair(
+                &databases["state.redb"].begin_read()?,
+                window,
+            )?);
+        }
+        Ok(report)
+    })
 }
 
 fn digest_file(path: &Path) -> Result<(u64, String)> {

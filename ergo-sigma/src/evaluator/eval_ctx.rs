@@ -29,13 +29,13 @@ use ergo_ser::sigma_type::SigmaType;
 use ergo_ser::sigma_value::SigmaValue;
 
 use super::dispatch::{eval_expr, TraceEntry};
-use super::types::{Env, EvalError, ReductionContext, Value};
+use super::types::{Env, EvalDepth, EvalError, ReductionContext, Value};
 
 pub(in crate::evaluator) struct EvalCtx<'a> {
     pub ctx: &'a ReductionContext<'a>,
     pub constants: &'a [(SigmaType, SigmaValue)],
     pub env: &'a mut Env,
-    pub depth: &'a mut usize,
+    pub depth: &'a mut EvalDepth,
     pub cost: &'a mut CostAccumulator,
     pub trace: &'a mut Option<Vec<TraceEntry>>,
 }

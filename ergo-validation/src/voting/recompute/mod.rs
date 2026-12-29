@@ -14,10 +14,13 @@
 //!   reads from.
 //! - `descriptors` — `ParamDescriptor` / `votable_param_*`, the
 //!   operator-facing view of the votable table.
+//! - `previous` — `rules_before_epoch_start`, the inverse for a node that
+//!   starts at an epoch boundary without the epoch before it.
 //! - `select_votes` — `select_candidate_votes`, the miner-facing
 //!   candidate-header vote selector.
 
 mod descriptors;
+mod previous;
 mod select_votes;
 mod update_fork;
 mod update_params;
@@ -26,6 +29,7 @@ pub use descriptors::{
     votable_param_bounds, votable_param_description, votable_param_descriptors, votable_param_id,
     votable_param_name, ParamDescriptor,
 };
+pub use previous::rules_before_epoch_start;
 pub use select_votes::{select_candidate_votes, select_candidate_votes_seeded};
 
 use crate::active_params::ActiveProtocolParameters;

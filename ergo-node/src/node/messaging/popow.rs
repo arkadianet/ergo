@@ -2,7 +2,7 @@ use ergo_p2p::message;
 use ergo_p2p::peer::{PeerId, Penalty};
 use ergo_sync::coordinator::Action;
 use ergo_sync::popow_bootstrap::PopowProofOutcome;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::super::NodeState;
 
@@ -12,10 +12,10 @@ use super::super::NodeState;
 /// bootstrap rejection or verifier errors (strong signals of malicious
 /// or misconfigured peers).
 ///
-/// No-op when bootstrap is disabled or the reducer is terminal. Silent drop on decode errors plus a
-/// telemetry warn; the wire codec is byte-strict, so a parse
-/// failure is either a malicious peer (penalize) or a peer running
-/// an incompatible protocol version (degrade).
+/// No-op when bootstrap is disabled or the reducer is terminal, and for a
+/// message from a peer that was not asked or whose address already answered:
+/// it is dropped unread, without a penalty. The wire codec is byte-strict, so
+/// a parse failure of a requested proof is penalized.
 pub(super) fn handle_inbound_popow_proof(
     state: &mut NodeState,
     peer: PeerId,
@@ -31,6 +31,14 @@ pub(super) fn handle_inbound_popow_proof(
         // Either NiPoPoW disabled or reducer already terminal —
         // silently drop. A peer responding late after we've already
         // applied a proof is not misbehavior.
+        return Vec::new();
+    }
+    if !state
+        .popow_bootstrap
+        .as_ref()
+        .is_some_and(|popow| popow.awaits_proof_from(&peer))
+    {
+        debug!(peer = %peer, "NiPoPoW: proof not requested, or its address already answered; dropping");
         return Vec::new();
     }
 
@@ -84,11 +92,15 @@ pub(super) fn handle_inbound_popow_proof(
             PopowProofOutcome::Verified(r) => r,
             // Late proof after apply/abandon: not misbehavior (see the
             // terminal check above).
-            PopowProofOutcome::Ignored => return Vec::new(),
+            PopowProofOutcome::Ignored | PopowProofOutcome::Unrequested => return Vec::new(),
             PopowProofOutcome::Duplicate => {
                 // Scala parity (ErgoNodeViewSynchronizer.scala:1082-1093):
                 // a peer gets one response, regardless of its validity.
                 info!(peer = %peer, "NiPoPoW: duplicate proof from peer that already answered, dropping");
+                return Vec::new();
+            }
+            PopowProofOutcome::Declined(reason) => {
+                info!(peer = %peer, reason = %reason, "NiPoPoW: proof not used");
                 return Vec::new();
             }
             PopowProofOutcome::Rejected(reason) => {

@@ -101,9 +101,9 @@ pub(in crate::evaluator) fn eval_minus(
             .map(Value::Long)
             .ok_or(EvalError::RuntimeException("Long.- overflow")),
         (Value::BigInt(a), Value::BigInt(b)) => {
-            let r = a - b;
+            let r = &*a - &*b;
             if fits_in_256_bits(&r) {
-                Ok(Value::BigInt(r))
+                Ok(Value::BigInt(r.into()))
             } else {
                 Err(EvalError::RuntimeException("BigInt.- out of 256-bit range"))
             }
@@ -111,9 +111,9 @@ pub(in crate::evaluator) fn eval_minus(
         // CUnsignedBigInt.subtract -> toUnsignedBigIntValueExact: underflow
         // (a < b -> negative) throws, exactly like the signed-BigInt bound.
         (Value::UnsignedBigInt(a), Value::UnsignedBigInt(b)) => {
-            let r = a - b;
+            let r = &*a - &*b;
             if fits_in_unsigned_256_bits(&r) {
-                Ok(Value::UnsignedBigInt(r))
+                Ok(Value::UnsignedBigInt(r.into()))
             } else {
                 Err(EvalError::RuntimeException(
                     "UnsignedBigInt.- out of [0, 2^256) range",
@@ -156,9 +156,9 @@ pub(in crate::evaluator) fn eval_plus(
             .map(Value::Long)
             .ok_or(EvalError::RuntimeException("Long.+ overflow")),
         (Value::BigInt(a), Value::BigInt(b)) => {
-            let r = a + b;
+            let r = &*a + &*b;
             if fits_in_256_bits(&r) {
-                Ok(Value::BigInt(r))
+                Ok(Value::BigInt(r.into()))
             } else {
                 Err(EvalError::RuntimeException("BigInt.+ out of 256-bit range"))
             }
@@ -166,9 +166,9 @@ pub(in crate::evaluator) fn eval_plus(
         // CUnsignedBigInt.add -> toUnsignedBigIntValueExact: overflow past
         // 2^256-1 throws (exact, not modular wrapping).
         (Value::UnsignedBigInt(a), Value::UnsignedBigInt(b)) => {
-            let r = a + b;
+            let r = &*a + &*b;
             if fits_in_unsigned_256_bits(&r) {
-                Ok(Value::UnsignedBigInt(r))
+                Ok(Value::UnsignedBigInt(r.into()))
             } else {
                 Err(EvalError::RuntimeException(
                     "UnsignedBigInt.+ out of [0, 2^256) range",
@@ -211,9 +211,9 @@ pub(in crate::evaluator) fn eval_multiply(
             .map(Value::Long)
             .ok_or(EvalError::RuntimeException("Long.* overflow")),
         (Value::BigInt(a), Value::BigInt(b)) => {
-            let r = a * b;
+            let r = &*a * &*b;
             if fits_in_256_bits(&r) {
-                Ok(Value::BigInt(r))
+                Ok(Value::BigInt(r.into()))
             } else {
                 Err(EvalError::RuntimeException("BigInt.* out of 256-bit range"))
             }
@@ -221,9 +221,9 @@ pub(in crate::evaluator) fn eval_multiply(
         // CUnsignedBigInt.multiply -> toUnsignedBigIntValueExact: overflow
         // past 2^256-1 throws (exact, not modular wrapping).
         (Value::UnsignedBigInt(a), Value::UnsignedBigInt(b)) => {
-            let r = a * b;
+            let r = &*a * &*b;
             if fits_in_unsigned_256_bits(&r) {
-                Ok(Value::UnsignedBigInt(r))
+                Ok(Value::UnsignedBigInt(r.into()))
             } else {
                 Err(EvalError::RuntimeException(
                     "UnsignedBigInt.* out of [0, 2^256) range",
@@ -280,20 +280,22 @@ pub(in crate::evaluator) fn eval_division(
         (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a.wrapping_div(b))),
         (Value::Long(a), Value::Long(b)) => Ok(Value::Long(a.wrapping_div(b))),
         (Value::BigInt(a), Value::BigInt(b)) => {
-            let result = a / b;
+            let result = &*a / &*b;
             // CBigInt.scala:18,45: VersionContext.current.isV3OrLaterErgoTreeVersion
             // gates the constructor's signed-range check after divide.
             if cx.ctx.is_v3_ergo_tree() && !fits_in_256_bits(&result) {
                 Err(EvalError::RuntimeException("BigInt./ out of 256-bit range"))
             } else {
-                Ok(Value::BigInt(result))
+                Ok(Value::BigInt(result.into()))
             }
         }
         // CUnsignedBigInt.divide = BigInteger.divide (truncating toward zero;
         // both operands non-negative, so this is floor division). Divisor is
         // non-zero (zero handled above). Result <= dividend, so it stays in
         // range — no exact check needed.
-        (Value::UnsignedBigInt(a), Value::UnsignedBigInt(b)) => Ok(Value::UnsignedBigInt(a / b)),
+        (Value::UnsignedBigInt(a), Value::UnsignedBigInt(b)) => {
+            Ok(Value::UnsignedBigInt((&*a / &*b).into()))
+        }
         (l, r) => Err(EvalError::TypeError {
             expected: "matching numeric types for Division",
             got: format!("{l:?}, {r:?}"),
@@ -344,11 +346,11 @@ pub(in crate::evaluator) fn eval_modulo(
             if !b.is_positive() {
                 return Err(EvalError::RuntimeException("BigInt.% modulus not positive"));
             }
-            let r = &a % b;
+            let r = &*a % &**b;
             if r.sign() == num_bigint::Sign::Minus {
-                Ok(Value::BigInt(r + b))
+                Ok(Value::BigInt((r + &**b).into()))
             } else {
-                Ok(Value::BigInt(r))
+                Ok(Value::BigInt(r.into()))
             }
         }
         // CUnsignedBigInt.mod = java.math.BigInteger.mod: a non-positive
@@ -361,7 +363,7 @@ pub(in crate::evaluator) fn eval_modulo(
                     "UnsignedBigInt.% modulus not positive",
                 ));
             }
-            Ok(Value::UnsignedBigInt(&a % b))
+            Ok(Value::UnsignedBigInt((&*a % &**b).into()))
         }
         (l, r) => Err(EvalError::TypeError {
             expected: "matching numeric types for Modulo (non-zero divisor)",
@@ -440,9 +442,9 @@ pub(in crate::evaluator) fn eval_negation(
         Value::Int(n) => Ok(Value::Int(n.wrapping_neg())),
         Value::Long(n) => Ok(Value::Long(n.wrapping_neg())),
         Value::BigInt(n) => {
-            let r = -n;
+            let r = -&*n;
             if fits_in_256_bits(&r) {
-                Ok(Value::BigInt(r))
+                Ok(Value::BigInt(r.into()))
             } else {
                 Err(EvalError::RuntimeException(
                     "BigInt negate out of 256-bit range",
@@ -554,13 +556,18 @@ pub(in crate::evaluator) fn eval_byte_array_to_big_int(
                     "byteArrayToBigInt: empty input (zero-length BigInteger)",
                 ));
             }
-            let v = num_bigint::BigInt::from_signed_bytes_be(&bytes);
-            if !fits_in_256_bits(&v) {
+            // In a value of that range, all bytes before the last 32 repeat its
+            // sign.
+            let (head, tail) = bytes.split_at(bytes.len().saturating_sub(32));
+            let sign = if tail[0] & 0x80 == 0 { 0 } else { 0xff };
+            let repeats = |chunk: &[u8]| chunk.iter().fold(0, |all, b| all | (b ^ sign)) == 0;
+            if !head.chunks(1024).all(repeats) {
                 return Err(EvalError::RuntimeException(
                     "byteArrayToBigInt: out of 256-bit range",
                 ));
             }
-            Ok(Value::BigInt(v))
+            let v = num_bigint::BigInt::from_signed_bytes_be(tail);
+            Ok(Value::BigInt(v.into()))
         }
         other => Err(EvalError::TypeError {
             expected: "Coll[Byte] for ByteArrayToBigInt",

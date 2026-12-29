@@ -95,6 +95,8 @@ pub fn publish_discovery(
         let mut bytes_table = txn.open_table(WALLET_BOX_BYTES)?;
         let mut index = txn.open_table(WALLET_BOXES_BY_TX)?;
         let mut unknown = txn.open_table(WALLET_DISCOVERED_BOXES)?;
+        txn.open_table(WALLET_IMMATURE_BOXES)?
+            .retain(|_, _| false)?;
         boxes.retain(|_, _| false)?;
         bytes_table.retain(|_, _| false)?;
         index.retain(|_, _| false)?;
@@ -142,6 +144,9 @@ pub fn publish_discovery(
                 wb.box_id,
                 bincode::serialize(&wb).map_err(|e| corrupt(e.to_string()))?,
             )?;
+            if let BoxStatus::Immature { matures_at } = wb.status {
+                super::maturity::note_immature(&txn, &wb.box_id, matures_at)?;
+            }
             bytes_table.insert(wb.box_id, raw)?;
             index.insert(
                 box_by_tx_key(&wb.creation_tx_id, wb.creation_output_index),

@@ -20,6 +20,13 @@ use super::{
 };
 
 impl DigestStateStore {
+    /// Lowest height a stored branch may leave the applied chain at to be
+    /// chosen again after a failed block.
+    pub(crate) fn reorg_floor(&self) -> u32 {
+        self.height()
+            .saturating_sub(crate::backend::ChainStateRead::keep_versions(self))
+    }
+
     /// Roll back to `target_height`. Reads
     /// `DIGEST_HISTORY[target_height]` and
     /// `CHAIN_STATE_HISTORY[target_height]`, preserves current best-header selection,

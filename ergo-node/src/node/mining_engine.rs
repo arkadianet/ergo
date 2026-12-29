@@ -74,7 +74,7 @@
 //! per request, then takes the latest intent and publishes its minimal template.
 //! Same-parent mempool updates leave the current build publishable.
 
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ergo_indexer::{IndexerQuery, StorageRentEligibleDto};
@@ -90,7 +90,7 @@ use ergo_ser::ergo_box::ErgoBox;
 use ergo_state::reader::ChainStoreReader;
 use ergo_state::store::{BaseDisposition, CommittedSnapshot, DryRunBase};
 use ergo_validation::UtxoView;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{oneshot, watch, Notify};
 use tracing::{debug, error, info, warn};
 
 #[cfg(test)]
@@ -749,11 +749,15 @@ pub(super) fn run_build_worker(
 ///
 /// Exits when `cancel_rx` flips to `true` (clean shutdown) or the producer
 /// (action loop) drops the intent sender.
+///
+/// `commits` is notified after each block commit, so that a build waiting for
+/// its parent block to be readable goes on at once and not after the backoff.
 pub(super) async fn run_mining_engine(
     handle: MiningHandle,
     req_tx: mpsc::Sender<BuildRequest>,
     mut intent_rx: watch::Receiver<Option<BuildIntent>>,
     mut cancel_rx: watch::Receiver<bool>,
+    commits: Arc<Notify>,
 ) {
     // Parent whose Minimal build had nothing to mine (no emission tx): later
     // builds for it go straight to Full, including on later intents.
@@ -834,6 +838,11 @@ pub(super) async fn run_mining_engine(
             // cooperatively stops stale-parent work. Abandoning the reply
             // would desynchronize the channel. Shutdown cancellation is
             // observed at the next loop boundary.
+            // Registered before the build looks at the committed tip, so that a
+            // commit right after that look is not missed.
+            let committed = commits.notified();
+            tokio::pin!(committed);
+            committed.as_mut().enable();
             let build_start = Instant::now();
             let (reply_tx, reply_rx) = oneshot::channel();
             if req_tx
@@ -868,6 +877,7 @@ pub(super) async fn run_mining_engine(
                     tokio::select! {
                         biased;
                         _ = cancel_rx.changed() => break 'outer,
+                        _ = &mut committed => {}
                         _ = tokio::time::sleep(VIS_BACKOFF) => {}
                     }
                 }
@@ -1648,6 +1658,7 @@ mod tests {
             req_tx,
             intent_rx,
             cancel_rx,
+            Default::default(),
         ));
         let intent_for = |seed: u8| {
             let mut intent = minimal_intent(ergo_mempool::MempoolReadSnapshot::empty());
@@ -1713,6 +1724,7 @@ mod tests {
             req_tx,
             intent_rx,
             cancel_rx,
+            Default::default(),
         ));
         let mut intent = minimal_intent(ergo_mempool::MempoolReadSnapshot::empty());
         intent.expected_parent = [7; 32];
@@ -1737,6 +1749,44 @@ mod tests {
             .unwrap()
             .unwrap();
         worker.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_commit_during_a_build_ends_the_wait_for_the_parent_block() {
+        let (req_tx, req_rx) = mpsc::channel::<BuildRequest>();
+        let commits = Arc::new(Notify::new());
+        let committed = commits.clone();
+        let rounds = MAX_VIS_RETRIES - 1;
+        let worker = std::thread::spawn(move || {
+            let mut builds = 0;
+            while let Ok(request) = req_rx.recv() {
+                let BuildReply::Background(reply) = request.reply else {
+                    panic!("background build expected")
+                };
+                builds += 1;
+                let outcome = if builds <= rounds {
+                    // The block lands after the build looked for it.
+                    committed.notify_waiters();
+                    BuildOutcome::TipNotVisible
+                } else {
+                    BuildOutcome::IntentSuperseded
+                };
+                reply.send((Ok(outcome), "cold")).unwrap();
+            }
+            builds
+        });
+        let mut intent = minimal_intent(ergo_mempool::MempoolReadSnapshot::empty());
+        intent.reason = ergo_mining::engine::BuildReason::Tip;
+        let (intent_tx, intent_rx) = watch::channel(None);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let started = Instant::now();
+        intent_tx.send(Some(intent)).unwrap();
+        // The engine ends with its intents.
+        drop(intent_tx);
+        run_mining_engine(plain_handle(), req_tx, intent_rx, cancel_rx, commits).await;
+        let elapsed = started.elapsed();
+        assert_eq!(worker.join().unwrap(), rounds + 1);
+        assert!(elapsed < VIS_BACKOFF * rounds, "{elapsed:?}");
     }
 
     // ----- error paths -----

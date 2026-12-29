@@ -218,6 +218,12 @@ fn ergo_tree_features_reach_intended_verdicts() {
         |o| matches!(o, Outcome::Accepted),
         "Accepted",
     );
+    assert_all_outcomes(
+        "ergo_tree",
+        Feature::TreeDeclaredSizeMismatch,
+        |o| matches!(o, Outcome::Rejected),
+        "Rejected",
+    );
     // The compact 0x85 Relation2 bool-pair round-trips byte-identically (bug #12).
     assert_all_outcomes(
         "ergo_tree",

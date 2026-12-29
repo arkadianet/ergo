@@ -20,9 +20,13 @@ use axum::extract::{Path, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use ergo_indexer_types::{BalanceDto, TokenId, TreeHash};
-use ergo_ser::address::{decode_address_to_tree_hash, AddressDecodeError, NetworkPrefix};
-use ergo_ser::ergo_tree::tree_hash_from_bytes;
+use ergo_indexer_types::{BalanceDto, IndexerQuery, TokenId, TreeHash};
+use ergo_primitives::digest::blake2b256;
+use ergo_primitives::reader::VlqReader;
+use ergo_ser::address::{decode_address_to_tree_bytes, NetworkPrefix};
+use ergo_ser::ergo_box::ErgoBoxCandidate;
+use ergo_ser::ergo_tree::read_ergo_tree;
+use ergo_ser::register::AdditionalRegisters;
 use serde::Serialize;
 
 use crate::traits::MempoolView;
@@ -83,7 +87,7 @@ pub async fn balance_for_address_handler(
 }
 
 fn render_balance(state: &BlockchainState, address: &str) -> Response {
-    let tree_hash = match address_to_tree_hash(address, state.network) {
+    let tree_hash = match address_to_tree_hash(&*state.indexer, address, state.network) {
         Ok(h) => h,
         Err(e) => return invalid_address(&e),
     };
@@ -103,15 +107,15 @@ fn render_balance(state: &BlockchainState, address: &str) -> Response {
     Json(body).into_response()
 }
 
-/// Walk the mempool overlay's pool outputs, sum value + tokens for any
-/// box whose `ergo_tree_bytes` hash to `tree_hash`. Strictly additive —
+/// Sum value + tokens of the pool outputs whose `ergo_tree_bytes` hash to
+/// `tree_hash`. Strictly additive —
 /// see [`BalanceResponse`] for the spec rationale.
 ///
 /// Token aggregation: outputs in iteration order seed the `tokens` vec,
 /// later occurrences of the same `TokenId` accumulate into the existing
 /// entry. The `tokens` vec is then sorted by `tokenId` hex so the wire
 /// shape is stable across snapshot rebuilds (the underlying
-/// `pool_outputs()` is a `HashMap`, so iteration order is not
+/// pool outputs are a `HashMap`, so iteration order is not
 /// deterministic). This diverges from Scala's first-touch
 /// `ArrayBuffer` ordering on the confirmed path, but matches the spec's
 /// "stable wire shape under snapshot rebuilds" requirement for the P5
@@ -120,30 +124,12 @@ pub(crate) fn unconfirmed_balance_for_tree(
     mempool: &dyn MempoolView,
     tree_hash: &TreeHash,
 ) -> BalanceInfoEntry {
-    let outputs = mempool.pool_outputs();
-    if outputs.is_empty() {
-        return BalanceInfoEntry::default();
-    }
+    let outputs = mempool.pool_output_index();
     let mut nano_ergs: i64 = 0;
     let mut token_index: std::collections::HashMap<TokenId, usize> =
         std::collections::HashMap::new();
     let mut tokens: Vec<TokenAmountEntry> = Vec::new();
-    for box_data in outputs.values() {
-        let tree_bytes = box_data.candidate.ergo_tree_bytes();
-        let computed = match tree_hash_from_bytes(tree_bytes) {
-            Ok(h) => TreeHash::from_bytes(h),
-            // Pool outputs went through admission's canonicalization, so
-            // a parse / write failure here implies a snapshot publisher
-            // bug. Skip rather than poisoning the response — the same
-            // box would also fail to project into the indexer DTO path.
-            Err(err) => {
-                tracing::warn!(error = ?err, "unconfirmed balance: skipping pool output with unparseable ergo_tree (snapshot/admission canonicalization drift?)");
-                continue;
-            }
-        };
-        if computed != *tree_hash {
-            continue;
-        }
+    for (_, box_data) in outputs.with_tree(tree_hash) {
         nano_ergs = nano_ergs.saturating_add(box_data.candidate.value as i64);
         for token in &box_data.candidate.tokens {
             match token_index.get(&token.token_id) {
@@ -164,13 +150,52 @@ pub(crate) fn unconfirmed_balance_for_tree(
     BalanceInfoEntry { nano_ergs, tokens }
 }
 
-/// Decode the base58 address into its canonical `tree_hash` (the redb
-/// key for `INDEXED_ADDRESS`). Errors are returned as `String` for the
+/// The key the index files the boxes of a base58 address under (see
+/// [`script_key`]). Errors are returned as `String` for the
 /// `400 invalid-address` envelope's `detail` field.
-pub(crate) fn address_to_tree_hash(s: &str, network: NetworkPrefix) -> Result<TreeHash, String> {
-    let raw =
-        decode_address_to_tree_hash(s, network).map_err(|e: AddressDecodeError| e.to_string())?;
-    Ok(TreeHash::from_bytes(raw))
+pub(crate) fn address_to_tree_hash(
+    indexer: &dyn IndexerQuery,
+    s: &str,
+    network: NetworkPrefix,
+) -> Result<TreeHash, String> {
+    let script = decode_address_to_tree_bytes(s, network).map_err(|e| e.to_string())?;
+    Ok(script_key(indexer, &script))
+}
+
+/// The key the index files boxes with this script under: the hash of the bytes
+/// such a box is written with, or that of the bytes given when the other has no
+/// boxes.
+pub(crate) fn script_key(indexer: &dyn IndexerQuery, script: &[u8]) -> TreeHash {
+    let key = |bytes: &[u8]| TreeHash::from_bytes(*blake2b256(bytes).as_bytes());
+    let named = key(script);
+    let Some(written) = written_script(script).map(|bytes| key(&bytes)) else {
+        return named;
+    };
+    let earlier = |total| matches!(total, Ok(boxes) if boxes > 0);
+    if written != named
+        && !earlier(indexer.address_total_boxes(&written))
+        && earlier(indexer.address_total_boxes(&named))
+    {
+        return named;
+    }
+    written
+}
+
+/// The bytes a box with this script is written with. `None` when the script
+/// does not parse.
+fn written_script(script: &[u8]) -> Option<Vec<u8>> {
+    let tree = read_ergo_tree(&mut VlqReader::new(script)).ok()?;
+    let registers = AdditionalRegisters::empty();
+    let holder = ErgoBoxCandidate::try_from_raw_parts(
+        0,
+        tree,
+        script.to_vec(),
+        0,
+        vec![],
+        registers,
+        vec![0],
+    );
+    Some(holder.ok()?.serialized_ergo_tree_bytes().to_vec())
 }
 
 fn balance_dto_to_entry(dto: BalanceDto) -> BalanceInfoEntry {

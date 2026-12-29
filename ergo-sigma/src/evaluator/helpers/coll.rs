@@ -3,8 +3,10 @@
 //! evaluator. Also hosts `strict_value_sigma_type`/`contains_sany`, which are
 //! consumed only by `infer_collection`.
 
+use std::rc::Rc;
+
 use ergo_ser::opcode::Expr;
-use ergo_ser::sigma_type::SigmaType;
+use ergo_ser::sigma_type::{SigmaType, TypeRef};
 use ergo_ser::sigma_value::SigmaValue;
 
 use super::*;
@@ -57,7 +59,7 @@ pub(crate) fn check_array_length(len: usize) -> Result<(), EvalError> {
 /// Every tuple except a pair is a `Coll[Any]` there (`TupleData`), so the
 /// collection operations read its items one by one; a pair is a `Tuple2`
 /// and is not a collection.
-pub(crate) fn tuple_is_runtime_coll(items: &[Value]) -> bool {
+pub(crate) fn tuple_is_runtime_coll(items: &Items) -> bool {
     items.len() != 2
 }
 
@@ -100,16 +102,15 @@ pub(crate) fn is_any_typed_tuple_item(
 }
 
 /// Whether an arithmetic node over this left operand has no implementation to
-/// pick: the operand's static type is `Any` or an unresolved type variable.
+/// pick: the reference looks it up by the operand's static type
+/// (`ArithOp.impls`), and only numeric types have one.
+/// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.10/data/shared/src/main/scala/sigma/ast/trees.scala#L731-L748>
 pub(crate) fn has_no_numeric_implementation(
     expr: &ergo_ser::opcode::Expr,
     constants: &[(SigmaType, ergo_ser::sigma_value::SigmaValue)],
 ) -> bool {
     is_any_typed_tuple_item(expr, constants)
-        || matches!(
-            crate::evaluator::static_types::node_type(expr),
-            Some(SigmaType::STypeVar(_))
-        )
+        || crate::evaluator::static_types::node_type(expr).is_some_and(|t| !t.is_numeric())
 }
 
 /// [`is_any_typed_tuple_item`] for `expr` or any item of a tuple built by
@@ -133,7 +134,9 @@ pub(crate) fn has_any_typed_tuple_item(
 }
 
 pub(crate) fn any_typed_operand() -> EvalError {
-    EvalError::RuntimeException("operation on an operand of static type Any")
+    EvalError::RuntimeException(
+        "operation on an operand of a static type without an implementation, such as Any",
+    )
 }
 
 fn is_runtime_coll_tuple(v: &Value) -> bool {
@@ -208,7 +211,7 @@ pub(crate) fn fast_element(coll: &Value, i: usize) -> Option<Value> {
         Value::CollLong(v) => v.get(i).copied().map(Value::Long),
         Value::CollBool(v) => v.get(i).copied().map(Value::Bool),
         Value::CollSigmaProp(v) => v.get(i).cloned().map(Value::SigmaProp),
-        Value::CollBox(v) => v.get(i).cloned(),
+        Value::CollBox(v) => v.item(i),
         Value::CollGeneric(v, _) | Value::CollLegacyPair(v, _, _) => v.item(i),
         Value::Tuple(v) if tuple_is_runtime_coll(v) => v.get(i).cloned(),
         _ => None,
@@ -216,32 +219,18 @@ pub(crate) fn fast_element(coll: &Value, i: usize) -> Option<Value> {
 }
 
 /// `coll.slice(from, until)` (clamped, `from <= until`) for the primitive
-/// carriers and boxed-element collections, copying only the slice (a zip
-/// stays a view of its columns); `None` for any other carrier (the caller
-/// then takes the unpacking path).
+/// carriers and boxed-element collections, as a view of the same storage;
+/// `None` for any other carrier (the caller then takes the unpacking path).
+/// A slice keeps its source's backing array class.
 pub(crate) fn fast_slice(coll: &Value, from: usize, until: usize) -> Option<Value> {
-    macro_rules! cut {
-        ($v:expr) => {{
-            let from = from.min($v.len());
-            let until = until.min($v.len()).max(from);
-            $v[from..until].to_vec().into()
-        }};
-    }
-    // A slice keeps its source's backing array class.
-    macro_rules! cut_prim {
-        ($v:expr) => {{
-            let from = from.min($v.len());
-            let until = until.min($v.len()).max(from);
-            $v.with_items($v[from..until].to_vec())
-        }};
-    }
     match coll {
-        Value::CollBytes(v) => Some(Value::CollBytes(cut_prim!(v))),
-        Value::CollShort(v) => Some(Value::CollShort(cut_prim!(v))),
-        Value::CollInt(v) => Some(Value::CollInt(cut_prim!(v))),
-        Value::CollLong(v) => Some(Value::CollLong(cut_prim!(v))),
-        Value::CollBool(v) => Some(Value::CollBool(cut_prim!(v))),
-        Value::CollSigmaProp(v) => Some(Value::CollSigmaProp(cut!(v))),
+        Value::CollBytes(v) => Some(Value::CollBytes(v.slice(from, until))),
+        Value::CollShort(v) => Some(Value::CollShort(v.slice(from, until))),
+        Value::CollInt(v) => Some(Value::CollInt(v.slice(from, until))),
+        Value::CollLong(v) => Some(Value::CollLong(v.slice(from, until))),
+        Value::CollBool(v) => Some(Value::CollBool(v.slice(from, until))),
+        Value::CollSigmaProp(v) => Some(Value::CollSigmaProp(v.slice(from, until))),
+        Value::CollBox(v) => Some(Value::CollBox(v.slice(from, until))),
         Value::CollGeneric(v, elem_type) => {
             Some(Value::CollGeneric(v.slice(from, until), elem_type.clone()))
         }
@@ -249,12 +238,135 @@ pub(crate) fn fast_slice(coll: &Value, from: usize, until: usize) -> Option<Valu
     }
 }
 
+/// One token as the pair the reference holds.
+fn token_pair((id, amount): &([u8; 32], u64)) -> Value {
+    Value::Tuple(Items::pair(
+        Value::CollBytes(id.to_vec().into()),
+        Value::Long(*amount as i64),
+    ))
+}
+
+/// `coll` as a list of items that every reader shares, where it is held in a
+/// carrier that would build them each time: tokens, headers, and the boxes of
+/// the transaction. Any other value as it is.
+pub(crate) fn listed(coll: Value, ctx: &ReductionContext<'_>) -> Value {
+    let view = match &coll {
+        Value::Tokens(tokens) => tokens.view(),
+        Value::CollHeader(headers) => headers.view(),
+        // The source stands for its address.
+        Value::BoxCollection(source) => (*source as usize, 0, 0),
+        _ => return coll,
+    };
+    crate::evaluator::lowered::listed(&coll, view, || {
+        let len = crate::evaluator::cost::collection_len(&coll, ctx);
+        let items = CollItems::new((0..len).filter_map(|i| any_element(&coll, i)).collect());
+        match &coll {
+            Value::BoxCollection(_) => Value::CollBox(items),
+            coll => {
+                let elem = coll_elem_type(coll).unwrap_or(SigmaType::SAny);
+                Value::CollGeneric(items, elem.into())
+            }
+        }
+    })
+}
+
+/// The items of a collection held as a list, or whose new form is one
+/// ([`listed`]). `None` for a carrier with an array of its own.
+pub(crate) fn list_of(coll: &Value, ctx: &ReductionContext<'_>) -> Option<CollItems> {
+    match coll {
+        Value::CollGeneric(items, _) | Value::CollBox(items) => Some(items.clone()),
+        Value::Tokens(_) | Value::BoxCollection(_) => match listed(coll.clone(), ctx) {
+            Value::CollGeneric(items, _) | Value::CollBox(items) => Some(items),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A collection an operation built from the items of `source`.
+pub(crate) fn new_list(source: &Value, items: CollItems, elem_type: TypeRef) -> Value {
+    match source {
+        Value::CollBox(_) | Value::BoxCollection(_) => Value::CollBox(items),
+        _ => Value::CollGeneric(items, elem_type),
+    }
+}
+
+/// Item `i`, below the collection's length, of any collection in the shape
+/// [`collection_to_values`] gives it.
+pub(crate) fn any_element(coll: &Value, i: usize) -> Option<Value> {
+    match coll {
+        Value::Tokens(tokens) => tokens.get(i).map(token_pair),
+        Value::CollHeader(headers) => headers.get(i).cloned().map(Value::Header),
+        Value::BoxCollection(source) => Some(Value::BoxRef {
+            source: *source,
+            index: i,
+        }),
+        coll => fast_element(coll, i),
+    }
+}
+
+/// The items of a collection one at a time, in the shapes and with the kind
+/// and the error [`collection_to_values`] gives them. An operation that looks
+/// at each item once does not hold all of them boxed at the same time.
+pub(crate) struct Elements {
+    coll: Value,
+    next: usize,
+    len: usize,
+}
+
+impl Elements {
+    pub(crate) fn of(
+        coll: Value,
+        ctx: &ReductionContext<'_>,
+    ) -> Result<(CollKind, Self), EvalError> {
+        let kind = match &coll {
+            Value::CollBytes(_) => CollKind::Byte,
+            Value::CollShort(_) => CollKind::Short,
+            Value::CollInt(_) => CollKind::Int,
+            Value::CollLong(_) => CollKind::Long,
+            Value::CollBool(_) => CollKind::Bool,
+            Value::CollSigmaProp(_) => CollKind::SigmaProp,
+            Value::Tokens(_) => CollKind::Token,
+            Value::CollGeneric(..) | Value::CollLegacyPair(..) => CollKind::Tuple,
+            Value::CollBox(_) | Value::BoxCollection(_) => CollKind::Box,
+            Value::Tuple(items) if tuple_is_runtime_coll(items) => CollKind::Tuple,
+            Value::CollHeader(_) => CollKind::Header,
+            _ => return Err(not_a_collection(&coll)),
+        };
+        let len = crate::evaluator::cost::collection_len(&coll, ctx);
+        let coll = listed(coll, ctx);
+        Ok((kind, Self { coll, next: 0, len }))
+    }
+}
+
+impl Iterator for Elements {
+    type Item = Value;
+    fn next(&mut self) -> Option<Value> {
+        let i = self.next;
+        if i >= self.len {
+            return None;
+        }
+        self.next += 1;
+        any_element(&self.coll, i)
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let left = self.len - self.next;
+        (left, Some(left))
+    }
+}
+
 /// Decompose a collection Value into (element_kind, items).
 pub(crate) fn collection_to_values(
     coll: Value,
-    ctx: &ReductionContext,
+    ctx: &ReductionContext<'_>,
 ) -> Result<(CollKind, Vec<Value>), EvalError> {
-    let unpacked = match coll {
+    let kind = match &coll {
+        Value::Tokens(_) => Some(CollKind::Token),
+        Value::CollHeader(_) => Some(CollKind::Header),
+        Value::BoxCollection(_) => Some(CollKind::Box),
+        _ => None,
+    };
+    let unpacked = match listed(coll, ctx) {
         // Coll[Byte] stays as Vec<u8> in storage; elements surface
         // as Value::Byte at the element boundary (typed carrier).
         Value::CollBytes(bytes) => Ok((
@@ -276,54 +388,24 @@ pub(crate) fn collection_to_values(
             CollKind::SigmaProp,
             props.into_iter().map(Value::SigmaProp).collect(),
         )),
-        Value::Tokens(tokens) => Ok((
-            CollKind::Token,
-            tokens
-                .into_iter()
-                .map(|(id, amt)| {
-                    Value::Tuple(vec![
-                        Value::CollBytes(id.to_vec().into()),
-                        Value::Long(amt as i64),
-                    ])
-                })
-                .collect(),
-        )),
         // CollGeneric is the boxed-element collection carrier. A pair
         // is not a collection; other tuples are (arm below). The tagged `elem_type`
         // is discarded here; downstream callers that need it should
         // capture via `coll_elem_type` on the input value.
         Value::CollGeneric(items, _) | Value::CollLegacyPair(items, _, _) => {
-            Ok((CollKind::Tuple, items.into_vec()))
+            Ok((kind.unwrap_or(CollKind::Tuple), items.into_vec()))
         }
-        Value::CollBox(items) => Ok((CollKind::Box, items)),
+        Value::CollBox(items) => Ok((CollKind::Box, items.into_vec())),
         // A non-pair tuple is a `Coll[Any]` at run time (see
         // `tuple_is_runtime_coll`); its items are read as they are.
-        Value::Tuple(items) if tuple_is_runtime_coll(&items) => Ok((CollKind::Tuple, items)),
-        Value::CollHeader(headers) => Ok((
-            CollKind::Header,
-            headers
-                .into_iter()
-                .map(|h| Value::Header(Box::new(h)))
-                .collect(),
-        )),
-        Value::BoxCollection(src) => {
-            let len = match src {
-                BoxSource::Outputs => ctx.outputs.len(),
-                BoxSource::Inputs => ctx.inputs.len(),
-                BoxSource::DataInputs => ctx.data_inputs.len(),
-            };
-            Ok((
-                CollKind::Box,
-                (0..len)
-                    .map(|i| Value::BoxRef {
-                        source: src,
-                        index: i,
-                    })
-                    .collect(),
-            ))
+        Value::Tuple(items) if tuple_is_runtime_coll(&items) => {
+            Ok((CollKind::Tuple, items.into_vec()))
         }
-        _ => Err(not_a_collection(&coll)),
+        other => Err(not_a_collection(&other)),
     };
+    if let Ok((_, items)) = &unpacked {
+        crate::policy::spend(items.len() as u64)?;
+    }
     #[cfg(test)]
     if let Ok((_, items)) = &unpacked {
         UNPACKED_ELEMENTS.with(|count| count.set(count.get() + items.len()));
@@ -348,10 +430,9 @@ pub(crate) fn coll_elem_type(v: &Value) -> Option<SigmaType> {
         Value::CollBox(_) | Value::BoxCollection(_) => Some(SigmaType::SBox),
         Value::CollHeader(_) => Some(SigmaType::SHeader),
         // Tokens are `Coll[(Coll[Byte], Long)]` in Scala.
-        Value::Tokens(_) => Some(SigmaType::STuple(vec![
-            SigmaType::SColl(Box::new(SigmaType::SByte)),
-            SigmaType::SLong,
-        ])),
+        Value::Tokens(_) => Some(SigmaType::STuple(
+            vec![SigmaType::coll(SigmaType::SByte), SigmaType::SLong].into(),
+        )),
         Value::CollGeneric(_, elem_type) | Value::CollLegacyPair(_, elem_type, _) => {
             Some((**elem_type).clone())
         }
@@ -432,7 +513,7 @@ pub(crate) fn values_to_collection(
                     }
                 }
             }
-            Ok(Value::CollSigmaProp(v))
+            Ok(Value::CollSigmaProp(v.into()))
         }
         CollKind::Byte => {
             let mut v = Vec::with_capacity(items.len());
@@ -465,13 +546,13 @@ pub(crate) fn values_to_collection(
             Ok(Value::CollShort(v.into()))
         }
         // Box: typed CollBox (preserves element type even when empty)
-        CollKind::Box => Ok(Value::CollBox(items)),
+        CollKind::Box => Ok(Value::CollBox(items.into())),
         // Header: typed CollHeader
         CollKind::Header => {
             let mut v = Vec::with_capacity(items.len());
             for item in items {
                 match item {
-                    Value::Header(h) => v.push(*h),
+                    Value::Header(h) => v.push(h),
                     _ => {
                         return Err(EvalError::TypeError {
                             expected: "Header in collection",
@@ -480,44 +561,16 @@ pub(crate) fn values_to_collection(
                     }
                 }
             }
-            Ok(Value::CollHeader(v))
+            Ok(Value::CollHeader(v.into()))
         }
-        // Token: reconstruct Value::Tokens from Tuple(CollBytes, Long) pairs.
-        // Slice/Filter on Tokens decomposes into Tuple pairs via
-        // collection_to_values; reconstruct back to preserve type
-        // parity with SBox.tokens (Value::Tokens). Non-canonical
-        // shapes fall back to `Value::CollGeneric` (the boxed-
-        // element collection carrier) tagged with the Token element
-        // type `(Coll[Byte], Long)`.
-        CollKind::Token => {
-            let token_elem_type = SigmaType::STuple(vec![
-                SigmaType::SColl(Box::new(SigmaType::SByte)),
-                SigmaType::SLong,
-            ]);
-            let mut tokens = Vec::with_capacity(items.len());
-            for item in &items {
-                match item {
-                    Value::Tuple(inner) if inner.len() == 2 => {
-                        if let (Value::CollBytes(id), Value::Long(amt)) = (&inner[0], &inner[1]) {
-                            if id.len() == 32 {
-                                let mut arr = [0u8; 32];
-                                arr.copy_from_slice(id);
-                                tokens.push((arr, *amt as u64));
-                                continue;
-                            }
-                        }
-                        return Ok(Value::CollGeneric(items.into(), Box::new(token_elem_type)));
-                    }
-                    _ => return Ok(Value::CollGeneric(items.into(), Box::new(token_elem_type))),
-                }
-            }
-            Ok(Value::Tokens(tokens))
-        }
+        // Token pairs stay boxed: `Value::Tokens` is the one array of pairs
+        // `SBox.tokens` gives, and a collection built from its items is held
+        // as two columns in the reference, as every collection of pairs is.
         // Fallback: boxed-element collection. The `elem_type` carried
         // here flows from the caller's static type knowledge (input
         // collection's elem type, IR-inferred type, etc.) so an
         // empty result preserves the original `Coll[T]` shape.
-        _ => Ok(Value::CollGeneric(items.into(), Box::new(elem_type))),
+        _ => Ok(Value::CollGeneric(items.into(), elem_type.into())),
     }
 }
 
@@ -527,32 +580,23 @@ pub(crate) fn values_to_collection(
 /// the mapper body using structural type inference on the IR.
 /// Whether `tpe` is known exactly: no `Any` and no type variable in it.
 pub(crate) fn is_exact_type(tpe: &SigmaType) -> bool {
-    match tpe {
-        SigmaType::SAny | SigmaType::STypeVar(_) => false,
-        SigmaType::SColl(t) | SigmaType::SOption(t) => is_exact_type(t),
-        SigmaType::STuple(ts) => ts.iter().all(is_exact_type),
-        SigmaType::SFunc {
-            t_dom,
-            t_range,
-            tpe_params,
-        } => tpe_params.is_empty() && t_dom.iter().all(is_exact_type) && is_exact_type(t_range),
-        _ => true,
-    }
+    !tpe.has_any() && !tpe.has_type_var()
 }
 
 pub(crate) fn infer_collection(
     items: Vec<Value>,
     mapper_body: &Expr,
-    param_bindings: &std::collections::HashMap<u32, SigmaType>,
+    param_bindings: &dyn super::VarTypes,
     constants: &[(SigmaType, SigmaValue)],
 ) -> Result<Value, EvalError> {
+    // The reference builds the result at the mapper's declared result type
+    // (`MapCollection.tpe`, transformers.scala:43), recorded for the body when
+    // it is exact. Without it the type is derived, from the values the function
+    // captured if need be.
+    let inferred = crate::evaluator::static_types::node_type(mapper_body)
+        .filter(is_exact_type)
+        .or_else(|| infer_expr_type(mapper_body, param_bindings, constants));
     if items.is_empty() {
-        // The reference builds the result at the mapper's declared result
-        // type (`MapCollection.tpe`, transformers.scala:43), recorded for the
-        // body when it is exact.
-        let inferred = crate::evaluator::static_types::node_type(mapper_body)
-            .filter(is_exact_type)
-            .or_else(|| infer_expr_type(mapper_body, param_bindings, constants));
         let kind = inferred.as_ref().and_then(sigma_type_to_coll_kind);
         return match kind {
             Some(CollKind::Byte) => Ok(Value::CollBytes(vec![].into())),
@@ -560,16 +604,16 @@ pub(crate) fn infer_collection(
             Some(CollKind::Int) => Ok(Value::CollInt(vec![].into())),
             Some(CollKind::Long) => Ok(Value::CollLong(vec![].into())),
             Some(CollKind::Bool) => Ok(Value::CollBool(vec![].into())),
-            Some(CollKind::SigmaProp) => Ok(Value::CollSigmaProp(vec![])),
-            Some(CollKind::Box) => Ok(Value::CollBox(vec![])),
-            Some(CollKind::Header) => Ok(Value::CollHeader(vec![])),
+            Some(CollKind::SigmaProp) => Ok(Value::CollSigmaProp(vec![].into())),
+            Some(CollKind::Box) => Ok(Value::CollBox(vec![].into())),
+            Some(CollKind::Header) => Ok(Value::CollHeader(vec![].into())),
             // Empty boxed-element coll — tag with the inferred elem
             // type when available; fall back to `SAny` so serialize-
             // back paths still reject loudly rather than emit wrong
             // bytes.
             _ => Ok(Value::CollGeneric(
                 Vec::new().into(),
-                Box::new(inferred.unwrap_or(SigmaType::SAny)),
+                inferred.unwrap_or(SigmaType::SAny).into(),
             )),
         };
     }
@@ -580,7 +624,7 @@ pub(crate) fn infer_collection(
     // mapper body and threads `T` through. If IR inference fails,
     // scan items for the first concrete recovery before defaulting
     // to `SAny`.
-    let ir_elem_type = infer_expr_type(mapper_body, param_bindings, constants);
+    let ir_elem_type = inferred;
     let kind = match &items[0] {
         Value::Byte(_) => CollKind::Byte,
         Value::Short(_) => CollKind::Short,
@@ -588,13 +632,13 @@ pub(crate) fn infer_collection(
         Value::Long(_) => CollKind::Long,
         Value::Bool(_) => CollKind::Bool,
         Value::SigmaProp(_) => CollKind::SigmaProp,
-        Value::SelfBox | Value::BoxRef { .. } => return Ok(Value::CollBox(items)),
+        Value::SelfBox | Value::BoxRef { .. } => return Ok(Value::CollBox(items.into())),
         _ => {
             let elem_type = ir_elem_type
                 .clone()
                 .or_else(|| items.iter().find_map(strict_value_sigma_type))
                 .unwrap_or(SigmaType::SAny);
-            return Ok(Value::CollGeneric(items.into(), Box::new(elem_type)));
+            return Ok(Value::CollGeneric(items.into(), elem_type.into()));
         }
     };
     let elem_type = ir_elem_type
@@ -617,18 +661,6 @@ pub(crate) fn sigma_type_to_coll_kind(tpe: &SigmaType) -> Option<CollKind> {
     }
 }
 
-/// Expand a BoxCollection carrier into a Vec of BoxRef values.
-pub(crate) fn expand_box_collection(source: BoxSource, ctx: &ReductionContext<'_>) -> Vec<Value> {
-    let collection = match source {
-        BoxSource::Outputs => ctx.outputs,
-        BoxSource::Inputs => ctx.inputs,
-        BoxSource::DataInputs => ctx.data_inputs,
-    };
-    (0..collection.len())
-        .map(|i| Value::BoxRef { source, index: i })
-        .collect()
-}
-
 /// Unpack a collection Value into its individual elements (SubstConstants path).
 /// Byte/Short/CollShort surface as typed carriers (no erasure to Int).
 pub(crate) fn unpack_collection(val: Value) -> Result<Vec<Value>, EvalError> {
@@ -646,9 +678,9 @@ pub(crate) fn unpack_collection(val: Value) -> Result<Vec<Value>, EvalError> {
         // Native Coll[Header] carrier (e.g. CONTEXT.headers used as
         // substitution values). Yields Header elements so the
         // subst_constants header v3 gate + value_to_typed_sigma run.
-        Value::CollHeader(v) => Ok(v.into_iter().map(|h| Value::Header(Box::new(h))).collect()),
+        Value::CollHeader(v) => Ok(v.into_iter().map(Value::Header).collect()),
         // A non-pair tuple is a `Coll[Any]` at run time.
-        Value::Tuple(items) if tuple_is_runtime_coll(&items) => Ok(items),
+        Value::Tuple(items) if tuple_is_runtime_coll(&items) => Ok(items.into_vec()),
         other => Err(EvalError::TypeError {
             expected: "collection for SubstConstants values",
             got: format!("{other:?}"),
@@ -665,11 +697,11 @@ pub(crate) fn legacy_pair(a: Value, b: Value, ctx: &ReductionContext) -> Result<
     let items = items_a
         .into_iter()
         .zip(items_b)
-        .map(|(a, b)| Value::Tuple(vec![a, b]))
+        .map(|(a, b)| Value::Tuple(vec![a, b].into()))
         .collect();
     Ok(Value::CollLegacyPair(
         CollItems::new(items),
-        Box::new(SigmaType::STuple(vec![elem_a, elem_b])),
-        Some(Box::new((a, b))),
+        SigmaType::STuple(vec![elem_a, elem_b].into()).into(),
+        Some(Rc::new((a, b))),
     ))
 }

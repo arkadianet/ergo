@@ -41,7 +41,7 @@ fn node_rule_1020_spends_and_controls_match_jvm_607() {
         )
         .unwrap();
         let payload = SigmaValue::Coll(CollValue::Bytes(hex::decode(&v.payload_hex).unwrap()));
-        let payload_type = SigmaType::SColl(Box::new(SigmaType::SByte));
+        let payload_type = SigmaType::coll(SigmaType::SByte);
         let mut b = EvalBox::simple(1_000_000, bytes);
         if v.carrier == "register" {
             b.registers[0] = Some(RegisterValue {

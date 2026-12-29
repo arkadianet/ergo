@@ -164,10 +164,9 @@ impl crate::wallet::scan::ScanRescanMatcher for RescanScanMatcher {
         boxes
             .iter()
             .map(|bytes| {
-                let mut r = ergo_primitives::reader::VlqReader::new(bytes);
-                let b = ergo_ser::ergo_box::read_ergo_box(&mut r)
-                    .map_err(|e| format!("output box parse failed: {e}"))?;
-                Ok(registry.matching_scan_ids(&b))
+                Ok(crate::chain::read_output_for_scans(bytes)?
+                    .map(|b| registry.matching_scan_ids(&b))
+                    .unwrap_or_default())
             })
             .collect()
     }
@@ -568,6 +567,7 @@ pub(crate) fn scan_transactions_impl(
     store: &dyn crate::wallet::WalletStore,
     scan_id: u16,
     page: ergo_wallet_protocol::scala::types::Page,
+    heights: &std::ops::RangeInclusive<u32>,
 ) -> Result<ergo_wallet_protocol::scala::types::WalletTransactionsPage, WalletAdminError> {
     if scan_id == MINING_SCAN_ID || scan_id == PAYMENTS_SCAN_ID {
         return Ok(Default::default());
@@ -590,6 +590,9 @@ pub(crate) fn scan_transactions_impl(
     let mut match_count: usize = 0;
     let mut items = Vec::new();
     for rec in records {
+        if !heights.contains(&rec.block_height) {
+            continue;
+        }
         let in_window = match_count >= offset && items.len() < limit;
         match_count += 1;
         if in_window {
@@ -2253,7 +2256,7 @@ mod tests {
         put_scan_tx(&db, 101, 0x02, vec![11, 12], None, Some(0xA1));
         put_scan_tx(&db, 102, 0x03, vec![12], Some(0xB1), None);
 
-        let p = scan_transactions_impl(&db, 11, page(0, 50)).unwrap();
+        let p = scan_transactions_impl(&db, 11, page(0, 50), &(0..=u32::MAX)).unwrap();
         assert_eq!(p.total, 2, "txs tagged with 11 only");
         assert_eq!(p.items.len(), 2);
         assert_eq!(p.items[0].tx_id, hex::encode([0x01u8; 32]));
@@ -2267,7 +2270,7 @@ mod tests {
         assert_eq!(p.items[1].wallet_inputs, vec![hex::encode([0xA1u8; 32])]);
 
         // Pagination applies AFTER the membership filter.
-        let p = scan_transactions_impl(&db, 11, page(1, 50)).unwrap();
+        let p = scan_transactions_impl(&db, 11, page(1, 50), &(0..=u32::MAX)).unwrap();
         assert_eq!(p.total, 2);
         assert_eq!(p.items.len(), 1);
         assert_eq!(p.items[0].tx_id, hex::encode([0x02u8; 32]));
@@ -2276,10 +2279,26 @@ mod tests {
         // tx3 (position 3). offset=1 over the FILTERED set yields exactly
         // [tx3]; a paginate-then-filter bug would yield [tx2, tx3] (offset
         // consumed by non-matching tx1 instead).
-        let p = scan_transactions_impl(&db, 12, page(1, 50)).unwrap();
+        let p = scan_transactions_impl(&db, 12, page(1, 50), &(0..=u32::MAX)).unwrap();
         assert_eq!(p.total, 2);
         assert_eq!(p.items.len(), 1);
         assert_eq!(p.items[0].tx_id, hex::encode([0x03u8; 32]));
+    }
+
+    #[test]
+    fn scan_transactions_outside_the_heights_are_neither_listed_nor_counted() {
+        let (_d, db) = temp_db();
+        register_impl(&db, req("a", 0x11)).unwrap(); // 11
+        for (height, tx) in [(100, 1), (101, 2), (102, 3)] {
+            put_scan_tx(&db, height, tx, vec![11], Some(0xA0 + tx), None);
+        }
+        let heights = |p: ergo_wallet_protocol::scala::types::WalletTransactionsPage| {
+            let listed: Vec<_> = p.items.iter().map(|tx| tx.block_height).collect();
+            (p.total, listed)
+        };
+        let read = |page, range| heights(scan_transactions_impl(&db, 11, page, &range).unwrap());
+        assert_eq!(read(page(0, 50), 101..=101), (1, vec![101]));
+        assert_eq!(read(page(1, 50), 101..=500), (2, vec![102]));
     }
 
     #[test]
@@ -2290,29 +2309,37 @@ mod tests {
 
         // Registered: visible.
         assert_eq!(
-            scan_transactions_impl(&db, 11, page(0, 50)).unwrap().total,
+            scan_transactions_impl(&db, 11, page(0, 50), &(0..=u32::MAX))
+                .unwrap()
+                .total,
             1
         );
 
         // Deregistered: rows linger but reads hide them (hide-on-read parity
         // with the box endpoints).
         deregister_impl(&db, 11).unwrap();
-        let p = scan_transactions_impl(&db, 11, page(0, 50)).unwrap();
+        let p = scan_transactions_impl(&db, 11, page(0, 50), &(0..=u32::MAX)).unwrap();
         assert_eq!(p.total, 0);
         assert!(p.items.is_empty());
 
         // Never-registered user id is empty.
         assert_eq!(
-            scan_transactions_impl(&db, 99, page(0, 50)).unwrap().total,
+            scan_transactions_impl(&db, 99, page(0, 50), &(0..=u32::MAX))
+                .unwrap()
+                .total,
             0
         );
         // Reserved ids read through their empty reserved projection.
         assert_eq!(
-            scan_transactions_impl(&db, 9, page(0, 50)).unwrap().total,
+            scan_transactions_impl(&db, 9, page(0, 50), &(0..=u32::MAX))
+                .unwrap()
+                .total,
             0
         );
         assert_eq!(
-            scan_transactions_impl(&db, 10, page(0, 50)).unwrap().total,
+            scan_transactions_impl(&db, 10, page(0, 50), &(0..=u32::MAX))
+                .unwrap()
+                .total,
             0
         );
     }
@@ -2504,13 +2531,13 @@ mod reserved_scan_read_tests {
             limit: 50,
         };
         assert_eq!(
-            scan_transactions_impl(&db, MINING_SCAN_ID, page)
+            scan_transactions_impl(&db, MINING_SCAN_ID, page, &(0..=u32::MAX))
                 .unwrap()
                 .total,
             0
         );
         assert_eq!(
-            scan_transactions_impl(&db, PAYMENTS_SCAN_ID, page)
+            scan_transactions_impl(&db, PAYMENTS_SCAN_ID, page, &(0..=u32::MAX))
                 .unwrap()
                 .total,
             0

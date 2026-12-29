@@ -433,7 +433,7 @@ fn atomic_requested_prefix_reparses_outputs_with_the_candidate_script_version() 
         body: ergo_ser::opcode::Expr::Const {
             tpe: ergo_ser::sigma_type::SigmaType::SSigmaProp,
             val: ergo_ser::sigma_value::SigmaValue::SigmaProp(
-                ergo_ser::sigma_value::SigmaBoolean::TrivialProp(true),
+                ergo_ser::sigma_value::SigmaBoolean::TrivialProp(true).into(),
             ),
         },
     };
@@ -479,5 +479,5 @@ fn atomic_requested_prefix_reparses_outputs_with_the_candidate_script_version() 
     )
     .unwrap_err()
     .to_string();
-    assert!(error.contains("malformed_transaction"), "{error}");
+    assert!(error.contains("cannot be put into a block"), "{error}");
 }

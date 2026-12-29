@@ -1175,7 +1175,7 @@
       "version": 0,
       "expected": {
         "valid": true,
-        "cost": 12130,
+        "cost": 12183,
         "reason": "reference oracle companion"
       }
     },
@@ -1273,7 +1273,7 @@
       "version": 0,
       "expected": {
         "valid": true,
-        "cost": 12132,
+        "cost": 12212,
         "reason": "reference oracle companion"
       }
     },
@@ -1371,7 +1371,7 @@
       "version": 0,
       "expected": {
         "valid": true,
-        "cost": 12132,
+        "cost": 12212,
         "reason": "reference oracle companion"
       }
     },
@@ -1469,7 +1469,7 @@
       "version": 0,
       "expected": {
         "valid": true,
-        "cost": 12132,
+        "cost": 12212,
         "reason": "reference oracle companion"
       }
     },
@@ -1567,7 +1567,7 @@
       "version": 0,
       "expected": {
         "valid": true,
-        "cost": 12132,
+        "cost": 12212,
         "reason": "reference oracle companion"
       }
     },

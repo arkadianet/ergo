@@ -67,7 +67,16 @@ pub fn process<V: Validator>(
     // that want to retain a valid-but-rejected parent in staging use
     // `process_capturing_held` directly (only `Mempool`, never `/check`).
     let mut held_out = None;
-    process_capturing_held(tx_bytes, source, now, cx, validator, &mut held_out)
+    let mut block_form = None;
+    process_capturing_held(
+        tx_bytes,
+        source,
+        now,
+        cx,
+        validator,
+        &mut held_out,
+        &mut block_form,
+    )
 }
 
 /// Like [`process`], but ALSO surfaces a [`HeldCandidate`] when a fully-
@@ -76,6 +85,10 @@ pub fn process<V: Validator>(
 /// package re-evaluation instead of dropping it. The candidate was already
 /// validated with its cost charged to `CostBudgets`, so holding it runs no
 /// additional validation and opens no free-oracle hole.
+///
+/// `block_form` receives the transaction's block form when it differs from
+/// `tx_bytes`. Whatever the caller does next (staging, packages, caches) must
+/// use those bytes.
 pub(crate) fn process_capturing_held<V: Validator>(
     tx_bytes: &[u8],
     source: TxSource,
@@ -83,9 +96,11 @@ pub(crate) fn process_capturing_held<V: Validator>(
     cx: &mut AdmissionCtx<'_>,
     validator: &V,
     held_out: &mut Option<HeldCandidate>,
+    block_form: &mut Option<Vec<u8>>,
 ) -> (AdmissionOutcome, Vec<MempoolAction>) {
     let (outcome, mut actions) =
-        check_capturing_held(tx_bytes, &source, now, cx, validator, held_out);
+        check_capturing_held(tx_bytes, &source, now, cx, validator, held_out, block_form);
+    let tx_bytes = block_form.as_deref().unwrap_or(tx_bytes);
     match outcome {
         CheckOutcome::Rejected { reason } => (AdmissionOutcome::Rejected { reason }, actions),
         CheckOutcome::WouldAdmit {
@@ -95,7 +110,7 @@ pub(crate) fn process_capturing_held<V: Validator>(
         } => {
             // The bytes just validated, so the parse cannot fail.
             let data_input_box_ids = validator
-                .peek_structure(tx_bytes)
+                .peek_structure(tx_bytes, cx.tip_ctx.tx_context.activated_script_version)
                 .map(|structure| structure.data_input_box_ids)
                 .unwrap_or_default();
             let admit = commit(
@@ -138,7 +153,16 @@ pub fn check<V: Validator>(
     // Public entry point: discard the held-candidate side channel. `/check`
     // (`Mempool::check`) uses this and therefore never stages.
     let mut held_out = None;
-    check_capturing_held(tx_bytes, source, now, cx, validator, &mut held_out)
+    let mut block_form = None;
+    check_capturing_held(
+        tx_bytes,
+        source,
+        now,
+        cx,
+        validator,
+        &mut held_out,
+        &mut block_form,
+    )
 }
 
 /// Like [`check`], but records a [`HeldCandidate`] into `held_out` when the
@@ -154,6 +178,7 @@ pub(crate) fn check_capturing_held<V: Validator>(
     cx: &mut AdmissionCtx<'_>,
     validator: &V,
     held_out: &mut Option<HeldCandidate>,
+    block_form: &mut Option<Vec<u8>>,
 ) -> (CheckOutcome, Vec<MempoolAction>) {
     let mut actions: Vec<MempoolAction> = Vec::new();
     let peer = source.peer();
@@ -239,33 +264,31 @@ pub(crate) fn check_capturing_held<V: Validator>(
         );
     }
 
-    // ── Step 3.5 — Cheap fee peek + min-fee gate ─────────────────────
-    // Matches Scala's `ErgoMemPool.process` ordering: reject below-min-
-    // fee BEFORE UTXO resolution or script validation so a flood of
-    // sub-min-fee txs cannot force us to burn script-eval cycles.
-    // `peek_fee` only deserializes + sums canonical fee outputs; no
-    // cost counter, no input resolution.
-    let peek_fee_value = match validator.peek_fee(tx_bytes) {
-        Ok(f) => f,
-        Err(ValidationErr::Deserialize) => {
-            if let Some(p) = peer {
-                actions.push(MempoolAction::Penalize {
-                    peer: p,
-                    kind: PenaltyKind::Misbehavior,
-                });
+    // ── Step 3.2 — Block form ────────────────────────────────────────
+    // From here on only the form a block carries is used.
+    let received = tx_bytes;
+    let tx_bytes = match validator.block_form(received, cx.tip_ctx.tx_context) {
+        Ok(std::borrow::Cow::Borrowed(same)) => same,
+        Ok(std::borrow::Cow::Owned(written)) => {
+            let written: &[u8] = block_form.insert(written);
+            if cx.unresolved.contains(written, now) {
+                return (
+                    CheckOutcome::Rejected {
+                        reason: RejectReason::RecentlyUnresolved,
+                    },
+                    actions,
+                );
             }
-            return (
-                CheckOutcome::Rejected {
-                    reason: RejectReason::Deserialize,
-                },
-                actions,
-            );
+            // Peers apply their size limit to the bytes we would relay.
+            if written.len() > cx.config.max_tx_size_bytes {
+                return decline_serialized_form(tx_bytes, peer, now, cx, validator, actions);
+            }
+            written
         }
-        Err(other) => {
-            // `peek_fee` is contractually allowed to return only
-            // Deserialize. Anything else is a validator bug — treat
-            // as deserialize + note for debugging.
-            warn!(error = ?other, "peek_fee returned unexpected error");
+        Err(ValidationErr::SerializedForm) => {
+            return decline_serialized_form(tx_bytes, peer, now, cx, validator, actions);
+        }
+        Err(_) => {
             if let Some(p) = peer {
                 actions.push(MempoolAction::Penalize {
                     peer: p,
@@ -280,6 +303,49 @@ pub(crate) fn check_capturing_held<V: Validator>(
             );
         }
     };
+
+    // ── Step 3.5 — Cheap fee peek + min-fee gate ─────────────────────
+    // Matches Scala's `ErgoMemPool.process` ordering: reject below-min-
+    // fee BEFORE UTXO resolution or script validation so a flood of
+    // sub-min-fee txs cannot force us to burn script-eval cycles.
+    // `peek_fee` only deserializes + sums canonical fee outputs; no
+    // cost counter, no input resolution.
+    let peek_fee_value =
+        match validator.peek_fee(tx_bytes, cx.tip_ctx.tx_context.activated_script_version) {
+            Ok(f) => f,
+            Err(ValidationErr::Deserialize) => {
+                if let Some(p) = peer {
+                    actions.push(MempoolAction::Penalize {
+                        peer: p,
+                        kind: PenaltyKind::Misbehavior,
+                    });
+                }
+                return (
+                    CheckOutcome::Rejected {
+                        reason: RejectReason::Deserialize,
+                    },
+                    actions,
+                );
+            }
+            Err(other) => {
+                // `peek_fee` is contractually allowed to return only
+                // Deserialize. Anything else is a validator bug — treat
+                // as deserialize + note for debugging.
+                warn!(error = ?other, "peek_fee returned unexpected error");
+                if let Some(p) = peer {
+                    actions.push(MempoolAction::Penalize {
+                        peer: p,
+                        kind: PenaltyKind::Misbehavior,
+                    });
+                }
+                return (
+                    CheckOutcome::Rejected {
+                        reason: RejectReason::Deserialize,
+                    },
+                    actions,
+                );
+            }
+        };
     // Now that peek succeeded, the canonical tx_id is known. Record
     // it on the parent span so all subsequent events from this admission
     // (validation, classification, commit) carry the id automatically.
@@ -398,6 +464,32 @@ pub(crate) fn check_capturing_held<V: Validator>(
 
             // Classify the error for routing + peer penalty.
             let (reason, penalty) = classify(&err, cx.tip_ctx);
+            // The sender answers for the form it sent: that one is judged as
+            // well, at its cost.
+            let penalty = match (peer, penalty) {
+                (Some(_), Some(_)) if tx_bytes != received => {
+                    let mut cost = CostAccumulator::new(cap);
+                    let mut tx_cx = TxValidationCtx {
+                        ctx: cx.tip_ctx.tx_context,
+                        params: cx.tip_ctx.params,
+                        cost: &mut cost,
+                        last_headers: cx.tip_ctx.last_headers,
+                        rules: TxValidationRules {
+                            reemission: cx.tip_ctx.reemission,
+                        },
+                    };
+                    let failure = validator.received_form_failure(
+                        received,
+                        &overlay_view,
+                        &overlay_view,
+                        &mut tx_cx,
+                    );
+                    cx.budgets
+                        .charge(budget_source, accounted_cost(cost.consumed()));
+                    failure.and_then(|err| classify(&err, cx.tip_ctx).1)
+                }
+                (_, penalty) => penalty,
+            };
             if let (Some(p), Some(k)) = (peer, penalty) {
                 actions.push(MempoolAction::Penalize { peer: p, kind: k });
             }
@@ -497,7 +589,7 @@ pub(crate) fn check_capturing_held<V: Validator>(
         // Nor read one as a data input. The ids come from the bytes `validate`
         // just accepted, so the parse cannot fail; fail closed if it does.
         let reads_removed = validator
-            .peek_structure(tx_bytes)
+            .peek_structure(tx_bytes, cx.tip_ctx.tx_context.activated_script_version)
             .map_or(true, |structure| {
                 structure
                     .data_input_box_ids
@@ -617,6 +709,38 @@ pub(crate) fn check_capturing_held<V: Validator>(
             validated,
             weight,
             replaced_ids,
+        },
+        actions,
+    )
+}
+
+/// Decline a transaction whose written form is not one this node can relay or
+/// mine. No peer penalty and no mark on the id: only the peer that sent it is
+/// not asked for it again.
+fn decline_serialized_form<V: Validator>(
+    tx_bytes: &[u8],
+    peer: Option<crate::types::PeerId>,
+    now: Instant,
+    cx: &mut AdmissionCtx<'_>,
+    validator: &V,
+    actions: Vec<MempoolAction>,
+) -> (CheckOutcome, Vec<MempoolAction>) {
+    let err = ValidationErr::SerializedForm;
+    if let Ok(peeked) = validator.peek_fee(tx_bytes, cx.tip_ctx.tx_context.activated_script_version)
+    {
+        record_failed_tx(
+            cx.invalidated,
+            cx.unresolved,
+            peeked.tx_id,
+            FailureOrigin::Delivered(peer),
+            tx_bytes,
+            &err,
+            now,
+        );
+    }
+    (
+        CheckOutcome::Rejected {
+            reason: RejectReason::ValidationFailed { kind: err },
         },
         actions,
     )

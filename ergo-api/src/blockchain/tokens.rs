@@ -208,21 +208,10 @@ pub(crate) fn pool_unspent_for_token(
     token_id: &TokenId,
     exclude_spent: bool,
 ) -> Vec<IndexedErgoBox> {
-    let outputs = mempool.pool_outputs();
-    if outputs.is_empty() {
-        return Vec::new();
-    }
+    let outputs = mempool.pool_output_index();
     let mut out: Vec<IndexedErgoBox> = Vec::new();
-    for (box_id, ergo_box) in outputs.iter() {
+    for (box_id, ergo_box) in outputs.with_token(token_id) {
         if exclude_spent && mempool.is_spent_by_pool(box_id) {
-            continue;
-        }
-        if !ergo_box
-            .candidate
-            .tokens
-            .iter()
-            .any(|t| &t.token_id == token_id)
-        {
             continue;
         }
         out.push(IndexedErgoBox {

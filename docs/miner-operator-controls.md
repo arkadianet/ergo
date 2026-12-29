@@ -26,12 +26,28 @@ fetch its ID from peers again while the invalidation cache holds it. A
 transaction submitted directly through the API still goes through admission.
 
 Block assembly applies the mempool's local script policy: a transaction whose
-script builds a sigma proposition deeper than 110, or verifies an AVL proof
-taller than 255 levels, under the candidate context is left out as
-`script_policy`. It is valid in a block, so it is not a suspect; otherwise the
+script goes over a limit of that policy under the candidate context is left out
+as `script_policy`. Ordinary scripts stay far below these limits. It can still
+be valid in a block, so it is not a suspect; otherwise the
 builder treats it like a failure: later builds on the same parent leave it out
 without validating it again, it is tried after the other public transactions at
 the next height, and it counts towards the eviction after three heights.
+
+Some transactions that use a box created in the candidate wait for the next
+block. They are reported as `parent_unconfirmed`, are not suspects, and are
+considered again once the box is in the chain.
+
+A transaction that the output policy of the mempool declines is left out as
+`output_policy`, and one that cannot be put into a block as it is as
+`serialized_form`, also when it was requested or submitted privately. It is not
+a suspect.
+
+Before work is published, the whole block is read back from its own serialized
+sections and judged by block validation. If that fails, the node logs an
+error, leaves out the transaction at fault (`assembled_block_refused`) or the
+storage-rent claim, fee collection or emission transaction, and builds again.
+The check costs about as much as validating the block. A mined block is
+announced to peers once this node has applied it.
 
 Each validation is limited to the cost the candidate can still accept; a
 transaction stopped by that limit is reported as `cost_budget` and is not a

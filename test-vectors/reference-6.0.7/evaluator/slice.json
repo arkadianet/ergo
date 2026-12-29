@@ -286,8 +286,8 @@
       },
       "version": 3,
       "expected": {
-        "valid": true,
-        "cost": 12127
+        "valid": false,
+        "cost": null
       }
     },
     {
@@ -382,8 +382,8 @@
       },
       "version": 3,
       "expected": {
-        "valid": true,
-        "cost": 12127
+        "valid": false,
+        "cost": null
       }
     },
     {
@@ -478,8 +478,8 @@
       },
       "version": 3,
       "expected": {
-        "valid": true,
-        "cost": 12127
+        "valid": false,
+        "cost": null
       }
     },
     {
@@ -574,8 +574,8 @@
       },
       "version": 3,
       "expected": {
-        "valid": true,
-        "cost": 12127
+        "valid": false,
+        "cost": null
       }
     },
     {
@@ -622,8 +622,8 @@
       },
       "version": 3,
       "expected": {
-        "valid": true,
-        "cost": 12127
+        "valid": false,
+        "cost": null
       }
     }
   ]

@@ -100,6 +100,7 @@ impl SyncCoordinator {
         now: Instant,
     ) -> DeliveryAction {
         let action = self.delivery.on_received(TX_TYPE, tx_id, &peer);
+        self.delivery.note_answer(TX_TYPE, tx_id, &peer, now);
         if let DeliveryAction::Accept = action {
             self.last_modifier_got_time = Some(now);
         }

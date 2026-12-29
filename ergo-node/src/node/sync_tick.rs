@@ -68,6 +68,103 @@ pub(super) fn handle_sync_tick(state: &mut NodeState) {
     handle_sync_tick_at(state, Instant::now());
 }
 
+/// Blocks the applied tip may be behind the best header for the node to spend
+/// time on removing sections nobody needs.
+const SECTION_REMOVAL_MAX_GAP: u32 = 10;
+
+/// Remove stored sections nobody needs any more, a few per tick: AD proofs that
+/// left the kept suffix, duplicate blocks below the rollback window, and blocks
+/// an earlier version left below the pruning floor.
+fn remove_unneeded_sections(state: &mut NodeState) {
+    let chain = state.store.chain_state_meta();
+    if chain.best_full_block_height == 0
+        || chain
+            .best_header_height
+            .saturating_sub(chain.best_full_block_height)
+            > SECTION_REMOVAL_MAX_GAP
+    {
+        return;
+    }
+    let database_path = state.store.database_path().to_owned();
+    let Some(store) = state.store.as_utxo_mut() else {
+        return;
+    };
+    let results = [
+        (
+            "remove_expired_ad_proofs",
+            store.remove_expired_ad_proofs(Default::default()),
+        ),
+        ("remove_block_copies", store.remove_block_copies()),
+        (
+            "remove_pruned_sections",
+            store.remove_pruned_sections(Default::default()),
+        ),
+    ];
+    for (operation, result) in results {
+        let Err(error) = result else {
+            continue;
+        };
+        ergo_state::storage_observability::report_storage_failure(
+            &ergo_state::storage_observability::StorageFailureContext {
+                subsystem: "sync",
+                component: "section_retention",
+                database_path: Some(&database_path),
+                operation,
+                best_full_block_height: Some(chain.best_full_block_height),
+                best_header_height: Some(chain.best_header_height),
+                attempted_height: None,
+            },
+            &error,
+        );
+    }
+}
+
+/// Assemble and apply the next blocks sequentially, as far as their sections
+/// are stored and the executor has time.
+fn apply_next_blocks(state: &mut NodeState, now: Instant) {
+    state
+        .executor
+        .try_apply_next_blocks(&mut state.store, &mut state.coordinator, now);
+    // Mirror the post-apply prune sentinel into
+    // sync_state. Mode 2 / NiPoPoW writers can advance
+    // the sentinel even when blocks_to_keep = -1. Only
+    // mirror when > 1 so archive nodes don't pay the
+    // per-Inv index lookup overhead.
+    if let Ok(sentinel) = state.store.read_minimal_full_block_height() {
+        if sentinel > 1 {
+            state
+                .coordinator
+                .sync_state_mut()
+                .set_prune_sentinel(sentinel);
+        }
+    }
+}
+
+/// Go on applying blocks after the executor stopped for other work, and ask
+/// for the sections there is room for now.
+pub(super) fn continue_applying(state: &mut NodeState) {
+    let now = Instant::now();
+    let before = state.store.chain_state_meta().best_full_block_height;
+    apply_next_blocks(state, now);
+    let after = state.store.chain_state_meta();
+    super::maybe_exit_ibd(
+        &mut state.store,
+        before,
+        after.best_full_block_height,
+        after.best_header_height,
+    );
+    let missing = state.executor.request_missing_sections(
+        &mut state.coordinator,
+        &state.store,
+        &state.peer_manager,
+        now,
+    );
+    flush_actions(state, missing);
+}
+
+/// Bytes from one peer between two ticks that count as data arriving.
+const ARRIVING_BYTES: u64 = 32 * 1024;
+
 /// Drive one sync cycle using a supplied monotonic scheduling timestamp.
 pub(super) fn handle_sync_tick_at(state: &mut NodeState, now: Instant) {
     let tick_started = Instant::now();
@@ -97,7 +194,11 @@ pub(super) fn handle_sync_tick_at(state: &mut NodeState, now: Instant) {
     // 0d. Once reconstruction completes, install the snapshot
     // atomically. Re-fetches header.state_root at snapshot_height
     // to catch any reorg that happened between 2g's trust check
-    // and now.
+    // and now. It takes minutes on a full state, so the status that
+    // names the step is published first.
+    if state.reconstructed_tree.is_some() {
+        publish_snapshot(state, now + tick_started.elapsed());
+    }
     install_reconstructed_snapshot(state);
     // 0e. Serve-side: rebuild the cached SnapshotServer when the
     // tip crosses a Scala-aligned snapshot height. Runs for any
@@ -105,7 +206,11 @@ pub(super) fn handle_sync_tick_at(state: &mut NodeState, now: Instant) {
     // the current cached one.
     maybe_rebuild_serve_snapshot(state);
 
-    // 1. Check delivery timeouts
+    // 1. Check delivery timeouts. A peer from which data arrives is not idle,
+    // even if the message it belongs to is not complete.
+    for peer in state.peer_manager.take_receiving(ARRIVING_BYTES) {
+        state.coordinator.delivery_mut().note_progress(&peer, now);
+    }
     let timeout_actions =
         state
             .executor
@@ -214,26 +319,13 @@ pub(super) fn handle_sync_tick_at(state: &mut NodeState, now: Instant) {
         let cs = state.store.chain_state_meta();
         let next_height = cs.best_full_block_height + 1;
         let next_header_height = cs.best_header_height;
-        if next_height <= next_header_height || cs.best_header_id != cs.best_full_block_id {
-            // Try to assemble and apply blocks sequentially. Successful applies
-            // are relayed by flush_actions below, alongside missing-section requests.
-
-            state
-                .executor
-                .try_apply_next_blocks(&mut state.store, &mut state.coordinator, now);
-            // Mirror the post-apply prune sentinel into
-            // sync_state. Mode 2 / NiPoPoW writers can advance
-            // the sentinel even when blocks_to_keep = -1. Only
-            // mirror when > 1 so archive nodes don't pay the
-            // per-Inv index lookup overhead.
-            if let Ok(sentinel) = state.store.read_minimal_full_block_height() {
-                if sentinel > 1 {
-                    state
-                        .coordinator
-                        .sync_state_mut()
-                        .set_prune_sentinel(sentinel);
-                }
-            }
+        if next_height <= next_header_height
+            || cs.best_header_id != cs.best_full_block_id
+            || state.executor.chain_check_pending()
+        {
+            // Successful applies are relayed by flush_actions below,
+            // alongside missing-section requests.
+            apply_next_blocks(state, now);
         }
 
         // Also request sections for pending blocks in the download window.
@@ -257,6 +349,9 @@ pub(super) fn handle_sync_tick_at(state: &mut NodeState, now: Instant) {
         );
         flush_actions(state, hol_actions);
     }
+
+    // 3b. At the tip, remove a few stored AD proofs that left the kept suffix.
+    remove_unneeded_sections(state);
 
     // 4. Proactive SyncInfo fanout — Scala `sendSync` +
     //    `peersToSyncWith` (ErgoSyncTracker.scala:180-205,
@@ -415,7 +510,7 @@ fn request_snapshots_info_fan_out(state: &mut NodeState) {
     }
 }
 
-/// NiPoPoW bootstrap consume side. Three actions per tick, gated
+/// NiPoPoW bootstrap consume side. Four actions per tick, gated
 /// by `popow_bootstrap.is_active`:
 ///
 /// 1. Request fan-out: send `GetNipopowProof(m=6, k=10)` to each
@@ -431,6 +526,9 @@ fn request_snapshots_info_fan_out(state: &mut NodeState) {
 /// 3. After apply, the existing header_proc pipeline picks up
 ///    the bounded forward catchup from `best_header_height + 1`
 ///    naturally — no separate code path needed.
+/// 4. Without a quorum long after the first request, and with proofs that
+///    could not be used, abandon the bootstrap, which starts ordinary
+///    header sync (`PopowBootstrap::fallback_due`).
 ///
 /// No-op when `nipopow_bootstrap` is disabled or when the reducer
 /// has reached terminal state.
@@ -545,6 +643,15 @@ fn drive_popow_bootstrap(state: &mut NodeState, now: Instant) {
         return;
     }
 
+    if let Some(reason) = popow.fallback_due(now) {
+        warn!(
+            reason = %reason,
+            "NiPoPoW: giving up on proofs; syncing all headers from genesis instead",
+        );
+        popow.mark_abandoned(reason);
+        return;
+    }
+
     // Request phase: fan out to peers that pass the NipopowSupport
     // filter (Scala parity:
     // VersionBasedPeerFilteringRule.NipopowSupportFilter at
@@ -644,6 +751,18 @@ fn drive_manifest_request(state: &mut NodeState, now: Instant) {
 ///   manifest bytes and run `reconstruct_tree`. Stash the result
 ///   in `state.reconstructed_tree` for 2i.
 fn drive_chunk_download(state: &mut NodeState, now: Instant) {
+    drive_chunk_requests(state, now);
+    // Chunks can exceed the general frame limit; let them in only while some
+    // are outstanding.
+    state.event_byte_budget.accept_large_chunks(
+        state
+            .chunk_assembly
+            .as_ref()
+            .is_some_and(|ca| ca.is_downloading()),
+    );
+}
+
+fn drive_chunk_requests(state: &mut NodeState, now: Instant) {
     if !state.utxo_bootstrap_enabled {
         return;
     }
@@ -737,6 +856,7 @@ fn drive_chunk_download(state: &mut NodeState, now: Instant) {
             let peer = pool[i % pool.len()];
             let payload = message::serialize_get_utxo_chunk(subtree_id.as_bytes());
             if send_to_peer(state, &peer, message::CODE_GET_UTXO_CHUNK, payload) {
+                super::messaging::note_chunk_asked(state, peer);
                 if let Some(ca) = state.chunk_assembly.as_mut() {
                     ca.mark_requested(*subtree_id, peer, now);
                 }
@@ -765,6 +885,8 @@ fn drive_chunk_download(state: &mut NodeState, now: Instant) {
         && state.reconstructed_tree.is_none()
         && state.pending_manifest_bytes.is_some();
     if ready_to_reconstruct {
+        // This takes a while; say so first.
+        publish_snapshot(state, now);
         let chunks = state
             .chunk_assembly
             .as_mut()
@@ -1454,6 +1576,7 @@ fn maybe_emit_gauges(state: &mut NodeState, now: Instant) {
         dl_received = dg.received_set,
         dl_late_acceptable = dg.late_acceptable,
         dl_recently_released = dg.recently_released,
+        dl_unanswered = dg.unanswered,
         orphan_groups,
         orphan_headers,
         "subsystem gauges"
@@ -1970,6 +2093,40 @@ mod tests {
         );
     }
 
+    /// The install holds up the loop, so its status has to be out before.
+    #[test]
+    fn the_status_is_published_before_a_snapshot_is_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = crate::node::tests::make_state_with_store(popow_sparse_store(&dir));
+        let publisher = crate::snapshot::SnapshotPublisher::new(
+            ergo_api::types::ApiInfo {
+                agent_name: String::new(),
+                node_name: String::new(),
+                network: "mainnet".into(),
+                version: String::new(),
+                started_at_unix_ms: 0,
+                uptime_seconds: 0,
+                target_block_interval_ms: 120_000,
+            },
+            std::time::Instant::now(),
+            ergo_api::types::ApiWeightFunction::Cost,
+        );
+        let status = publisher.handle();
+        state.snapshot_publisher = Some(publisher);
+        let published = |state: &mut crate::node::NodeState| {
+            let before = status.load().publication_sequence;
+            super::handle_sync_tick_at(state, std::time::Instant::now());
+            status.load().publication_sequence - before
+        };
+        assert_eq!(published(&mut state), 1);
+        state.reconstructed_tree = Some(ergo_state::avl::snapshot_codec::ReconstructedTree {
+            nodes: Vec::new(),
+            root_label: ergo_primitives::digest::Digest32::from_bytes([1; 32]),
+            tree_height: 0,
+        });
+        assert_eq!(published(&mut state), 2);
+    }
+
     #[test]
     fn snapshot_checkpoint_deferral_does_not_refresh_apply_telemetry() {
         let dir = tempfile::tempdir().unwrap();
@@ -2470,5 +2627,32 @@ mod tests {
                 .on_snapshots_info(synthetic_voter(port + 10), &[(100, id)]);
         }
         assert!(state.snapshot_bootstrap.should_request_manifest().is_none());
+    }
+
+    #[test]
+    fn large_chunks_are_accepted_only_while_chunks_are_outstanding() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = crate::node::tests::make_state(&dir.path().join("state.redb"));
+        state.utxo_bootstrap_enabled = true;
+        let (id, peer, now) = (
+            ergo_primitives::digest::Digest32::from_bytes([1; 32]),
+            ([10, 0, 0, 1], 9030).into(),
+            std::time::Instant::now(),
+        );
+        super::drive_chunk_download(&mut state, now);
+        assert!(!state.event_byte_budget.accepts_large_chunks());
+
+        let mut assembly = ergo_sync::snapshot_bootstrap::ChunkAssembly::new(vec![id]);
+        assembly.mark_requested(id, peer, now);
+        state.chunk_assembly = Some(assembly);
+        state.pending_manifest_bytes = Some(Vec::new());
+        super::drive_chunk_download(&mut state, now);
+        assert!(state.event_byte_budget.accepts_large_chunks());
+
+        let assembly = state.chunk_assembly.as_mut().unwrap();
+        assembly.on_chunk_received(peer, id, vec![1]);
+        assert!(assembly.take_chunks().is_some());
+        super::drive_chunk_download(&mut state, now);
+        assert!(!state.event_byte_budget.accepts_large_chunks());
     }
 }

@@ -1,0 +1,280 @@
+// ----- which AD proofs a UTXO node keeps -----
+
+fn ad_proof_section(state: &NodeState, block: [u8; 32]) -> [u8; 32] {
+    let bytes = state.store.get_header(&block).unwrap().unwrap();
+    let header = read_header(&mut VlqReader::new(&bytes)).unwrap();
+    ExpectedSections::from_header(
+        &block,
+        header.transactions_root.as_bytes(),
+        header.extension_root.as_bytes(),
+        header.ad_proofs_root.as_bytes(),
+    )
+    .ad_proofs_id
+}
+
+fn has_ad_proof(state: &NodeState, block: [u8; 32]) -> bool {
+    let id = ad_proof_section(state, block);
+    state.store.get_block_section(&id).unwrap().is_some()
+}
+
+/// Heights from one whose block still has its proof.
+fn heights_with_ad_proof(state: &NodeState, blocks: &[[u8; 32]]) -> Vec<u32> {
+    (1..)
+        .zip(blocks)
+        .filter(|(_, id)| has_ad_proof(state, **id))
+        .map(|(height, _)| height)
+        .collect()
+}
+
+fn compat_bridge(state: &NodeState) -> crate::api_bridge::ScalaCompatBridge {
+    let spec = ergo_chain_spec::ChainSpec::devnet();
+    crate::api_bridge::ScalaCompatBridge::new(
+        std::sync::Arc::new(arc_swap::ArcSwap::from_pointee(
+            crate::snapshot::NodeSnapshot::empty(
+                ergo_api::types::ApiInfo {
+                    agent_name: "test".into(),
+                    node_name: "test".into(),
+                    network: "devnet".into(),
+                    version: "test".into(),
+                    started_at_unix_ms: 0,
+                    uptime_seconds: 0,
+                    target_block_interval_ms: 1,
+                },
+                ergo_api::types::ApiWeightFunction::Cost,
+            ),
+        )),
+        crate::api_bridge::ScalaCompatStatic {
+            name: "test".into(),
+            app_version: "test".into(),
+            network: "devnet".into(),
+            state_type: crate::config::StateType::Utxo,
+            launch_time_unix_ms: 0,
+            voting_length: spec.voting.voting_length,
+            rest_api_url: None,
+            min_relay_fee_nano_erg: 0,
+        },
+        state.store.as_utxo().unwrap().reader_handle(),
+        spec.difficulty,
+    )
+}
+
+fn set_suffix(state: &mut NodeState, length: Option<u32>) {
+    state
+        .store
+        .as_utxo_mut()
+        .unwrap()
+        .set_ad_proofs_suffix_length(length, true);
+}
+
+#[test]
+fn node_without_ad_proofs_mines_serves_and_answers_without_them() {
+    use ergo_api::NodeChainQuery;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut state, handle) = named_devnet_node(dir.path(), "miner");
+    let (mut peer, _) = named_devnet_node(dir.path(), "peer");
+    set_suffix(&mut state, None);
+    let mut rx = register_connected_peer(&mut state, test_peer());
+    for _ in 0..3 {
+        let block = mine_and_apply(&mut state, &handle);
+        assert!(!has_ad_proof(&state, block));
+
+        // Mined blocks are announced without the proof, and everything that
+        // is announced is served.
+        let announced = inventories(&mut rx);
+        let kinds: Vec<_> = announced.iter().map(|(kind, _)| *kind).collect();
+        assert_eq!(kinds, [101, 102, 108]);
+        assert_announced_ids_served(&mut state, &announced);
+        // A request for the proof gets no reply.
+        let proof = ad_proof_section(&state, block);
+        let request = message::serialize_inv(&InvData {
+            type_id: ModifierTypeId::ADProofs.as_byte(),
+            ids: vec![proof],
+        })
+        .unwrap();
+        assert!(handle_message(
+            &mut state,
+            test_peer(),
+            message::CODE_REQUEST_MODIFIER,
+            &request,
+            Instant::now(),
+        )
+        .is_empty());
+
+        // The block is complete for the API, with `adProofs: null`; the proof
+        // itself is not found.
+        let api = compat_bridge(&state);
+        let full = api.full_block_by_id(&hex::encode(block)).unwrap();
+        assert!(full.ad_proofs.is_none());
+        assert_eq!(full.header.ad_proofs_id, hex::encode(proof));
+        assert!(api.modifier_by_id(&hex::encode(proof)).is_none());
+
+        // Another node applies the block from what this one has.
+        let header = state.store.get_header(&block).unwrap().unwrap();
+        remote_header(&mut peer, &header);
+        for (kind, ids) in &announced[1..] {
+            let bytes = state.store.get_block_section(&ids[0]).unwrap().unwrap();
+            peer.store
+                .store_block_section_typed(&ids[0], &bytes, *kind)
+                .unwrap();
+        }
+        apply(&mut peer, block);
+    }
+}
+
+#[test]
+fn ad_proofs_that_leave_the_suffix_are_removed_by_the_sync_tick() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut state, handle) = named_devnet_node(dir.path(), "node");
+    let blocks: Vec<_> = (0..8)
+        .map(|_| mine_and_apply(&mut state, &handle))
+        .collect();
+    handle_sync_tick_at(&mut state, Instant::now());
+    let all: Vec<_> = (1..=8).collect();
+    assert_eq!(heights_with_ad_proof(&state, &blocks), all);
+    // Without the setting, stored proofs stay when they leave the suffix.
+    let store = state.store.as_utxo_mut().unwrap();
+    store.set_ad_proofs_suffix_length(Some(2), false);
+    handle_sync_tick_at(&mut state, Instant::now());
+    assert_eq!(heights_with_ad_proof(&state, &blocks), all);
+
+    set_suffix(&mut state, Some(2));
+    handle_sync_tick_at(&mut state, Instant::now());
+    assert_eq!(heights_with_ad_proof(&state, &blocks), [6, 7, 8]);
+    // Transactions and extensions stay.
+    for id in &blocks {
+        for (kind, ids) in stored_inventory(&state, *id) {
+            if kind == 102 || kind == 108 {
+                assert!(state.store.get_block_section(&ids[0]).unwrap().is_some());
+            }
+        }
+    }
+    // The type index forgets a removed proof as well.
+    let reader = state.store.as_utxo().unwrap().reader_handle();
+    let removed = ad_proof_section(&state, blocks[0]);
+    assert!(reader.get_modifier_type(&removed).unwrap().is_none());
+
+    let mut blocks = blocks;
+    blocks.push(mine_and_apply(&mut state, &handle));
+    handle_sync_tick_at(&mut state, Instant::now());
+    assert_eq!(heights_with_ad_proof(&state, &blocks), [7, 8, 9]);
+
+    set_suffix(&mut state, None);
+    handle_sync_tick_at(&mut state, Instant::now());
+    assert!(heights_with_ad_proof(&state, &blocks).is_empty());
+}
+
+/// Every call does a bounded piece, and a restart goes on from there.
+#[test]
+fn ad_proof_removal_is_bounded_and_resumes_after_restart() {
+    use ergo_state::store::SectionRemovalLimits;
+    let dir = tempfile::tempdir().unwrap();
+    let difficulty = ergo_chain_spec::ChainSpec::devnet().difficulty;
+    let (mut state, handle) = named_devnet_node(dir.path(), "node");
+    let blocks: Vec<_> = (0..9)
+        .map(|_| mine_and_apply(&mut state, &handle))
+        .collect();
+    let remove = |state: &mut NodeState, limits: SectionRemovalLimits| {
+        let store = state.store.as_utxo_mut().unwrap();
+        store.set_ad_proofs_suffix_length(Some(1), true);
+        store.remove_expired_ad_proofs(limits).unwrap()
+    };
+    let wide = SectionRemovalLimits {
+        time: Duration::from_secs(60),
+        ..Default::default()
+    };
+    // One proof reaches the byte limit.
+    let one = SectionRemovalLimits { bytes: 1, ..wide };
+    assert_eq!(remove(&mut state, one), 1);
+    assert_eq!(remove(&mut state, one), 1);
+    assert_eq!(
+        heights_with_ad_proof(&state, &blocks),
+        (3..=9).collect::<Vec<_>>()
+    );
+    // No time left still makes progress.
+    let hurried = SectionRemovalLimits {
+        time: Duration::ZERO,
+        ..wide
+    };
+    assert_eq!(remove(&mut state, hurried), 1);
+    let two_heights = SectionRemovalLimits { heights: 2, ..wide };
+    assert_eq!(remove(&mut state, two_heights), 2);
+    assert_eq!(heights_with_ad_proof(&state, &blocks), [6, 7, 8, 9]);
+    drop(state);
+
+    let mut state = reopened_node(&dir.path().join("node"), difficulty);
+    // Starting over at height one would find nothing in one height.
+    let one_height = SectionRemovalLimits { heights: 1, ..wide };
+    assert_eq!(remove(&mut state, one_height), 1);
+    assert_eq!(remove(&mut state, wide), 1);
+    assert_eq!(heights_with_ad_proof(&state, &blocks), [8, 9]);
+    assert_eq!(remove(&mut state, wide), 0);
+}
+
+#[test]
+fn proof_section_size_limit_is_what_one_modifier_message_carries() {
+    use ergo_state::store::ad_proofs::MAX_SENDABLE_SECTION_BYTES;
+    assert!(message::single_modifier_fits(MAX_SENDABLE_SECTION_BYTES));
+    assert!(!message::single_modifier_fits(
+        MAX_SENDABLE_SECTION_BYTES + 1
+    ));
+}
+
+/// A digest node applies blocks from their proofs and keeps them.
+#[test]
+fn digest_node_keeps_the_ad_proofs_it_applies() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut source, handle) = named_devnet_node(dir.path(), "source");
+    let mut state = digest_peer(&mut source, dir.path());
+    state.coordinator.set_requires_proofs(true);
+    let blocks: Vec<_> = (0..4)
+        .map(|_| {
+            let id = mine_and_apply(&mut source, &handle);
+            copy_remote_block(&source, &mut state, id);
+            apply(&mut state, id);
+            id
+        })
+        .collect();
+    handle_sync_tick_at(&mut state, Instant::now());
+    assert_eq!(heights_with_ad_proof(&state, &blocks), [1, 2, 3, 4]);
+}
+
+// ----- blocks below the pruning floor -----
+
+/// Heights from one whose block still has a section.
+fn heights_with_sections(state: &NodeState, blocks: &[[u8; 32]]) -> Vec<u32> {
+    let stored = |id: &[u8; 32]| {
+        stored_inventory(state, *id).iter().any(|(kind, ids)| {
+            *kind != ModifierTypeId::Header.as_byte()
+                && state.store.get_block_section(&ids[0]).unwrap().is_some()
+        })
+    };
+    (1..)
+        .zip(blocks)
+        .filter(|(_, id)| stored(id))
+        .map(|(height, _)| height)
+        .collect()
+}
+
+#[test]
+fn blocks_left_below_the_pruning_floor_are_removed_by_the_sync_tick() {
+    let dir = tempfile::tempdir().unwrap();
+    let difficulty = ergo_chain_spec::ChainSpec::devnet().difficulty;
+    let (mut state, handle) = named_devnet_node(dir.path(), "node");
+    state.store.as_utxo_mut().unwrap().set_blocks_to_keep(6);
+    let blocks: Vec<_> = (0..8)
+        .map(|_| mine_and_apply(&mut state, &handle))
+        .collect();
+    assert_eq!(heights_with_sections(&state, &blocks), [3, 4, 5, 6, 7, 8]);
+
+    // The floor moves past two blocks without removing them.
+    let store = state.store.as_utxo().unwrap();
+    store.write_minimal_full_block_height(5).unwrap();
+    handle_sync_tick_at(&mut state, Instant::now());
+    assert_eq!(heights_with_sections(&state, &blocks), [5, 6, 7, 8]);
+
+    // The node starts again from what is left.
+    drop(state);
+    let state = reopened_node(&dir.path().join("node"), difficulty);
+    assert_eq!(state.store.chain_state_meta().best_full_block_height, 8);
+    assert_eq!(heights_with_sections(&state, &blocks), [5, 6, 7, 8]);
+}

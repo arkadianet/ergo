@@ -25,7 +25,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use ergo_wallet::error::WalletError;
-use ergo_wallet::storage::SecretStorage;
+use ergo_wallet::storage::{Fit, OpenedKeyFile, SecretStorage, TrackedKey};
 use ergo_wallet_protocol::{WalletAdminError, WalletErrorSurface};
 use ergo_wallet_service::engine::UnlockThrottle;
 use ergo_wallet_service::{RedbWalletStore, WalletService};
@@ -97,12 +97,21 @@ fn open_database(data_dir: &Path, key: &DataKey) -> Result<redb::Database, Daemo
     }
 }
 
-/// Build the services over the database opened with `key`. `new_wallet` is
-/// the key a later `init`/`restore` must seal into the new keystore.
+/// The wallet whose database [`open`] opens.
+pub(crate) enum Wallet {
+    /// None yet; a later `init` or `restore` seals the key into its keystore.
+    New,
+    /// The one with this key file.
+    KeyFile(PathBuf),
+    /// Opened without a password: unlock finds the key file.
+    Existing,
+}
+
+/// Build the services over the database opened with `key`.
 pub(crate) fn open(
     context: &OpenContext,
     key: &DataKey,
-    new_wallet: bool,
+    wallet: Wallet,
 ) -> Result<Opened, DaemonError> {
     let config = &context.config;
     let chain = context
@@ -141,8 +150,12 @@ pub(crate) fn open(
             &config.data_dir,
             config.network,
         )?;
-        if new_wallet {
-            host.set_new_wallet_data_key(key);
+        match wallet {
+            Wallet::New => host.set_new_wallet_data_key(key),
+            Wallet::KeyFile(path) => host
+                .use_key_file(path)
+                .map_err(crate::host::HostError::from)?,
+            Wallet::Existing => host.set_database_key(key),
         }
         if config.multisig_nonces == crate::config::NonceHolder::Caller {
             host.allow_caller_nonces();
@@ -187,8 +200,12 @@ pub(crate) fn start(context: &OpenContext) -> Result<Start, DaemonError> {
     let config = &context.config;
     if let Some(path) = &config.unseal_key_file {
         let key = read_unseal_key_file(path)?;
-        let new_wallet = config.mode == WalletMode::Seed && !keystore_exists(config)?;
-        return open(context, &key, new_wallet).map(Start::Open);
+        let wallet = if config.mode == WalletMode::Seed && !keystore_exists(config)? {
+            Wallet::New
+        } else {
+            Wallet::Existing
+        };
+        return open(context, &key, wallet).map(Start::Open);
     }
     if config.mode == WalletMode::Seed && !keystore_exists(config)? {
         // No wallet yet. Set any existing database aside: an encrypted one is
@@ -218,7 +235,7 @@ pub(crate) fn start(context: &OpenContext) -> Result<Start, DaemonError> {
             }
             std::fs::rename(&path, &aside)?;
         }
-        return open(context, &DataKey::generate(), true).map(Start::Open);
+        return open(context, &DataKey::generate(), Wallet::New).map(Start::Open);
     }
     Ok(Start::Sealed)
 }
@@ -229,6 +246,59 @@ fn keystore_exists(config: &Config) -> Result<bool, DaemonError> {
         Err(WalletError::WalletUninitialized) => Ok(false),
         Err(error) => Err(crate::host::HostError::from(error).into()),
     }
+}
+
+/// Open the key file that belongs to the wallet database, and name the others
+/// in the log. An encrypted database belongs to the file that holds its key. A
+/// cleartext one, from before databases were encrypted, belongs to a file whose
+/// seed derives its keys. Without a database it is the first file, by name,
+/// that `secret` opens.
+fn choose_key_file(config: &Config, secret: &str) -> Result<OpenedKeyFile, WalletError> {
+    let database = config.data_dir.join(WALLET_DB);
+    let unusable = |error: &dyn std::fmt::Display| {
+        WalletError::SecretFile(format!("wallet database: {error}"))
+    };
+    // Rows of a cleartext database, read once.
+    let mut tracked: Option<Vec<TrackedKey>> = None;
+    let choice = SecretStorage::choose_key_file(&secret_dir(config), secret, |file| {
+        if !database.exists() {
+            return Ok(Fit::Sure);
+        }
+        if !is_cleartext(&database).map_err(|error| unusable(&error))? {
+            return Ok(match file.data_key() {
+                Some(key) => {
+                    let key = DataKey::from_bytes(*key);
+                    match encrypted_db::EncryptedBackend::open(&database, &key) {
+                        Err(EncryptedDbError::WrongKey) => Fit::No,
+                        // Any other failure is reported when it is opened.
+                        _ => Fit::Sure,
+                    }
+                }
+                None => Fit::No,
+            });
+        }
+        if tracked.is_none() {
+            tracked = Some(cleartext_keys(&database).map_err(|error| unusable(&error))?);
+        }
+        Ok(if !file.derives(tracked.as_deref().unwrap_or_default())? {
+            Fit::No
+        } else if file.data_key().is_some() {
+            Fit::Sure
+        } else {
+            Fit::Possible
+        })
+    })?;
+    ergo_wallet_service::engine::warn_of_other_key_files(&choice);
+    Ok(choice.file)
+}
+
+/// The public keys a cleartext wallet database has derived, with their paths.
+fn cleartext_keys(path: &Path) -> Result<Vec<TrackedKey>, DaemonError> {
+    use ergo_wallet_service::WalletStore;
+    let database = redb::Database::open(path).map_err(store_error)?;
+    let store = RedbWalletStore::from_standalone_db(Arc::new(database))?;
+    let rows = store.read()?.tracked_pubkeys_with_paths()?;
+    Ok(rows.into_iter().map(|(_, key, path)| (key, path)).collect())
 }
 
 fn is_cleartext(path: &Path) -> Result<bool, DaemonError> {
@@ -242,11 +312,16 @@ fn is_cleartext(path: &Path) -> Result<bool, DaemonError> {
 /// (watch-only), for `ergo-walletd export-unseal-key`. Never creates a key.
 pub fn export_unseal_key(config: &Config, secret: &str) -> Result<DataKey, DaemonError> {
     match config.mode {
-        WalletMode::Seed => match SecretStorage::open_data_key(&secret_dir(config), secret) {
-            Ok(Some(key)) => Ok(DataKey::from_bytes(*key)),
-            Ok(None) => Err(DaemonError::Server(
-                "the wallet has no database key yet; unlock it once in the daemon first".into(),
-            )),
+        WalletMode::Seed => match choose_key_file(config, secret) {
+            Ok(file) => file
+                .data_key()
+                .map(|key| DataKey::from_bytes(*key))
+                .ok_or_else(|| {
+                    DaemonError::Server(
+                        "the wallet has no database key yet; unlock it once in the daemon first"
+                            .into(),
+                    )
+                }),
             Err(WalletError::Decryption) => Err(DaemonError::Server("wrong password".into())),
             Err(error) => Err(crate::host::HostError::from(error).into()),
         },
@@ -294,11 +369,16 @@ pub fn reward_key(config: &Config, secret: &str) -> Result<[u8; 33], DaemonError
             "no first-address key among the watched descriptors".into(),
         ));
     }
-    let mut storage = SecretStorage::open(secret_dir(config));
-    storage.unlock(secret).map_err(|error| match error {
+    let refused = |error: WalletError| match error {
         WalletError::Decryption => DaemonError::Server("wrong password".into()),
         other => crate::host::HostError::from(other).into(),
-    })?;
+    };
+    let file = choose_key_file(config, secret).map_err(refused)?;
+    let mut storage = SecretStorage::open(secret_dir(config));
+    storage
+        .use_key_file(file.path().to_path_buf())
+        .and_then(|()| storage.unlock(secret))
+        .map_err(refused)?;
     let unlocked = storage
         .unlocked()
         .ok_or_else(|| DaemonError::Server("the wallet did not unlock".into()))?;
@@ -526,29 +606,32 @@ impl Gate {
     fn unseal_blocking(&self, secret: &str) -> Result<Opened, WalletAdminError> {
         let internal = |error: DaemonError| WalletAdminError::Internal(error.to_string());
         let config = &self.context.config;
-        let key = match config.mode {
-            WalletMode::WatchOnly => watch_data_key(&config.data_dir, secret)?,
+        let (key, wallet) = match config.mode {
+            WalletMode::WatchOnly => (watch_data_key(&config.data_dir, secret)?, Wallet::Existing),
             WalletMode::Seed => {
-                let dir = secret_dir(config);
                 let map = |error: WalletError| match error {
                     WalletError::Decryption => WalletAdminError::WrongPassword,
                     WalletError::WalletUninitialized => WalletAdminError::Uninitialized,
                     other => WalletAdminError::Internal(other.to_string()),
                 };
-                match SecretStorage::open_data_key(&dir, secret).map_err(map)? {
+                let file = choose_key_file(config, secret).map_err(map)?;
+                let path = file.path().to_path_buf();
+                let key = match file.data_key() {
                     Some(key) => DataKey::from_bytes(*key),
                     None => {
                         // First unseal of a wallet created before database
                         // encryption: seal a key first, so a crash can leave
                         // a cleartext database but never an unreadable one.
                         let key = DataKey::generate();
-                        SecretStorage::install_data_key(&dir, secret, key.expose()).map_err(map)?;
+                        SecretStorage::install_data_key_in(&path, secret, key.expose())
+                            .map_err(map)?;
                         key
                     }
-                }
+                };
+                (key, Wallet::KeyFile(path))
             }
         };
-        open(&self.context, &key, false).map_err(internal)
+        open(&self.context, &key, wallet).map_err(internal)
     }
 }
 
@@ -777,26 +860,16 @@ mod tests {
         ));
     }
 
-    /// A seed directory whose keystore is missing keeps a cleartext database
-    /// readable: it is set aside unchanged, not encrypted under a key nothing
-    /// persists.
-    #[test]
-    fn a_cleartext_database_without_a_keystore_is_set_aside_unchanged() {
-        let root = tempfile::tempdir().unwrap();
-        let data_dir = root.path().join("data");
-        std::fs::create_dir(&data_dir).unwrap();
-        std::fs::write(data_dir.join("wallet-mode"), b"seed\n").unwrap();
-        let path = data_dir.join(WALLET_DB);
-        drop(RedbWalletStore::open_standalone(&path).unwrap());
-        let before = std::fs::read(&path).unwrap();
-        let config = crate::config::Config {
+    fn seed_config(data_dir: &Path) -> Config {
+        let root = data_dir.parent().unwrap();
+        Config {
             mode: WalletMode::Seed,
             network: crate::config::Network::Testnet,
-            data_dir: data_dir.clone(),
+            data_dir: data_dir.to_path_buf(),
             node_url: "http://127.0.0.1:9/".parse().unwrap(),
-            api_key_file: root.path().join("node-key"),
+            api_key_file: root.join("node-key"),
             descriptor_file: None,
-            local_api_key_file: root.path().join("local-key"),
+            local_api_key_file: root.join("local-key"),
             node_ca_file: None,
             sync_interval: std::time::Duration::from_secs(60),
             shutdown_timeout: std::time::Duration::from_secs(1),
@@ -810,7 +883,80 @@ mod tests {
             unseal_key_file: None,
             multisig_nonces: crate::config::NonceHolder::Daemon,
             message_signing: false,
+        }
+    }
+
+    /// A database from before they were encrypted belongs to the key file whose
+    /// seed derives its keys. Without a database the first by name is used.
+    #[test]
+    fn a_cleartext_database_belongs_to_the_file_that_derives_its_keys() {
+        use ergo_wallet_service::WalletStore;
+        ergo_wallet::storage::use_fast_keystore_kdf_for_tests();
+        let root = tempfile::tempdir().unwrap();
+        let config = seed_config(&root.path().join("data"));
+        std::fs::create_dir_all(secret_dir(&config)).unwrap();
+        let key_file = |name: &str, phrase: &str| {
+            let dir = root.path().join(name);
+            let mut storage = SecretStorage::open(dir.clone());
+            storage.restore(phrase, "", "pw", false).unwrap();
+            storage.unlock("pw").unwrap();
+            let path = SecretStorage::find_secret_file(&dir).unwrap();
+            std::fs::copy(path, secret_dir(&config).join(format!("{name}.json"))).unwrap();
+            let master = &storage.unlocked().unwrap().master;
+            let first = ergo_wallet::DerivationPath::eip3_first_address();
+            master.derive_pubkey_at_path(&first).unwrap()
         };
+        key_file(
+            "a",
+            "legal winner thank year wave sausage worth useful legal winner thank yellow",
+        );
+        let key = key_file(
+            "b",
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+        );
+        let chosen = || {
+            let file = choose_key_file(&config, "pw").unwrap();
+            file.path().file_name().unwrap().to_owned()
+        };
+        assert_eq!(chosen(), "a.json");
+
+        let store = RedbWalletStore::open_standalone(config.data_dir.join(WALLET_DB)).unwrap();
+        let mut write = store.begin_write().unwrap();
+        let path = ergo_wallet::DerivationPath::eip3_first_address();
+        write
+            .insert_tracked_pubkey(
+                0,
+                key,
+                &ergo_wallet_service::wallet::types::TrackedPubkeyMeta {
+                    derivation_path: path.components().to_vec(),
+                    derivation_path_label: path.to_string(),
+                    added_at_height: 0,
+                },
+            )
+            .unwrap();
+        write.commit().unwrap();
+        drop(store);
+        assert!(is_cleartext(&config.data_dir.join(WALLET_DB)).unwrap());
+        assert_eq!(chosen(), "b.json");
+        assert!(matches!(
+            choose_key_file(&config, "wrong"),
+            Err(WalletError::Decryption)
+        ));
+    }
+
+    /// A seed directory whose keystore is missing keeps a cleartext database
+    /// readable: it is set aside unchanged, not encrypted under a key nothing
+    /// persists.
+    #[test]
+    fn a_cleartext_database_without_a_keystore_is_set_aside_unchanged() {
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("data");
+        std::fs::create_dir(&data_dir).unwrap();
+        std::fs::write(data_dir.join("wallet-mode"), b"seed\n").unwrap();
+        let path = data_dir.join(WALLET_DB);
+        drop(RedbWalletStore::open_standalone(&path).unwrap());
+        let before = std::fs::read(&path).unwrap();
+        let config = seed_config(&data_dir);
         let daemon = crate::prepare(crate::config::LoadedConfig {
             config,
             api_key: crate::config::ApiKey::from_test(b"node".to_vec()),

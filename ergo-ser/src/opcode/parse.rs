@@ -63,10 +63,10 @@ pub fn parse_expr(r: &mut VlqReader, depth: usize, _tree_version: u8) -> Result<
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ValueTypes {
     pub(crate) tpe: Option<SigmaType>,
-    /// Where `tpe` is `None`: the type sigma-state's node keeps, which can
-    /// hold type variables (an `Option.map` whose receiver is not an
-    /// `Option` keeps `Option[R]`). Rule 1019 judges that type as it is.
+    /// Where `tpe` is `None`: the type sigma-state's node keeps, as it is.
     pub(crate) generic: Option<SigmaType>,
+    /// Set where reading the node's type fails.
+    pub(crate) failed: Option<super::ConstructorError>,
     /// One entry per item of a `0x86` or `0x83` node, in order; empty for
     /// any other node.
     pub(crate) items: Vec<ValueTypes>,
@@ -91,6 +91,18 @@ pub(crate) fn parse_value_expr(
         .value_types
         .and_then(|mut stack| stack.pop())
         .unwrap_or_default();
+    // `CheckV6Type` goes through the items of a tuple in order: it reads each
+    // one's type, which can fail, and throws rule 1019 (the caller's check) at
+    // the first type of version 6.
+    // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/org/ergoplatform/validation/ValidationRules.scala#L186-L191
+    for item in &value_types.items {
+        if let Some(e) = item.failed {
+            return Err(e.into_read_error());
+        }
+        if (item.tpe.as_ref().or(item.generic.as_ref())).is_some_and(SigmaType::has_v6_only_type) {
+            break;
+        }
+    }
     Ok((expr, value_types))
 }
 
@@ -119,12 +131,10 @@ pub(crate) fn bound_type(r: &VlqReader, id: u32) -> Option<Option<SigmaType>> {
 struct ParseTypes<'a> {
     bindings: crate::ergo_tree::root_type::ValDefTypeStore,
     constants: &'a [(SigmaType, SigmaValue)],
-    constructors: Option<super::ConstructorTypes>,
+    /// The type of each node as sigma-state's node keeps it.
+    constructors: super::ConstructorTypes,
     check_substitution_constructors: bool,
     constructor_children: Vec<Vec<super::ConstructorType>>,
-    /// The node types of the children parsed so far, before the precision
-    /// filter: a function type keeps its type variables here.
-    raw_children: Vec<Option<SigmaType>>,
     /// A box value was read in this body (see [`ParsedRoot`]).
     box_read: bool,
     /// A placeholder was read after a box value in this body.
@@ -154,20 +164,17 @@ struct ParseTypes<'a> {
 /// What a tree body parse knows about its root besides the expression.
 #[derive(Debug, Default)]
 pub(crate) struct ParsedRoot {
-    /// The root's static type as the parser derives it, when precise. Each
+    /// The root's type as sigma-state's node keeps it, type variables, `Any`
+    /// and `NoType` included; `None` where the parser does not know it. Each
     /// placeholder takes its type from the constant store current where it
     /// is read, as `ConstantPlaceholderSerializer` does.
     pub(crate) tpe: Option<SigmaType>,
     /// A placeholder was read after a box value in this body. The typers
     /// that run on the parsed tree cannot tell which constant store such a
     /// placeholder was read under (a box script kept unparsed can leave its
-    /// store installed), so they stay lenient there and the rule-1001 check
-    /// takes [`Self::tpe`] instead.
+    /// store installed), so their answer is not used there.
     pub(crate) placeholder_after_box: bool,
-    /// The body used the type of a binding made before it on the same
-    /// reader (an earlier script, register or context-extension value), or
-    /// one a box value in it rebound. Only the parser sees those types, so
-    /// the rule-1001 check takes [`Self::tpe`] here too.
+    /// The body used the type of a binding only the parser knows.
     pub(crate) reads_reader_bindings: bool,
     /// An inline constant of the body holds a box value whose registers hold
     /// an item that is not an evaluated value (a placeholder or a cast inside
@@ -184,19 +191,32 @@ pub(crate) struct ParsedRoot {
 
 impl ParsedRoot {
     /// The root type rule 1001 (`CheckDeserializedScriptIsSigmaProp`) judges:
-    /// the parser's when a placeholder follows a box value, otherwise the
-    /// post-parse typer's.
+    /// the parser's, or the post-parse typer's where the parser has none.
     pub(crate) fn rule_1001_type(
         &self,
         body: &Expr,
         constants: &[(SigmaType, SigmaValue)],
     ) -> Option<SigmaType> {
-        if self.placeholder_after_box || self.reads_reader_bindings {
-            if let Some(tpe) = &self.tpe {
-                return Some(tpe.clone());
-            }
-        }
-        crate::ergo_tree::root_type::rule_1001_root_type_of(body, constants)
+        self.tpe
+            .clone()
+            .or_else(|| crate::ergo_tree::root_type::rule_1001_root_type_of(body, constants))
+    }
+
+    /// The type of a root that rule 1001 refuses and that only the parser can
+    /// judge: the typers over the parsed tree, which the box-script gate
+    /// (`check_sigma_prop_root`) uses, do not know it or may have it wrong.
+    pub(crate) fn refused_by_parser_only(
+        &self,
+        body: &Expr,
+        constants: &[(SigmaType, SigmaValue)],
+    ) -> Option<&SigmaType> {
+        self.tpe.as_ref().filter(|tpe| {
+            **tpe != SigmaType::SSigmaProp
+                && (self.placeholder_after_box
+                    || self.reads_reader_bindings
+                    || crate::ergo_tree::root_type::rule_1001_root_type_of(body, constants)
+                        .is_none())
+        })
     }
 }
 
@@ -205,10 +225,9 @@ impl Default for ParseTypes<'_> {
         Self {
             bindings: Default::default(),
             constants: &[],
-            constructors: Some(Default::default()),
+            constructors: Default::default(),
             constructor_children: vec![Vec::new()],
             check_substitution_constructors: false,
-            raw_children: Vec::new(),
             box_read: false,
             placeholder_after_box: false,
             reads_reader_bindings: false,
@@ -222,6 +241,14 @@ impl Default for ParseTypes<'_> {
 }
 
 impl ParseTypes<'_> {
+    /// The types of the last `n` children read of the node being parsed, as
+    /// sigma-state's nodes keep them (type variables, `Any` and `NoType`
+    /// included).
+    fn last_children(&self, n: usize) -> &[super::ConstructorType] {
+        let children = self.constructor_children.last().map_or(&[][..], |c| c);
+        &children[children.len() - n..]
+    }
+
     /// The recorded leaf types of `body`, by preorder id.
     fn read_types(&self, body: &Expr) -> crate::ergo_tree::ReadTypes {
         if self.leaf_types.is_empty() {
@@ -265,15 +292,14 @@ pub(crate) fn parse_body_with_constants(
         constants,
         ..Default::default()
     };
-    let mut root_types = Vec::new();
-    let body = parse_typed_expr(r, 0, version, &mut types, &mut root_types)?;
+    let body = parse_typed_expr(r, 0, version, &mut types, &mut Vec::new())?;
     // deserializeErgoTree(checkType = true) requests the root's tpe. Filter's
     // receiver cast is deferred until that request; a parent with a fixed type
     // (such as BoolToSigmaProp) need not request its child's type at all.
     // Deliberately preserve this JVM laziness for consensus.
     // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/serialization/ErgoTreeSerializer.scala#L169-L174
     // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/transformers.scala#L117-L122
-    types
+    let root_type = types
         .constructor_children
         .last_mut()
         .unwrap()
@@ -281,7 +307,7 @@ pub(crate) fn parse_body_with_constants(
         .unwrap()
         .map_err(super::ConstructorError::into_read_error)?;
     let root = ParsedRoot {
-        tpe: root_types.pop().flatten(),
+        tpe: root_type,
         placeholder_after_box: types.placeholder_after_box,
         reads_reader_bindings: types.reads_reader_bindings,
         box_with_unevaluated_register: types.box_with_unevaluated_register,
@@ -297,56 +323,11 @@ fn parse_typed_expr(
     types: &mut ParseTypes<'_>,
     parent_types: &mut Vec<Option<SigmaType>>,
 ) -> Result<Expr, ReadError> {
-    if types.constructors.is_some() {
-        types.constructor_children.push(Vec::new());
-    }
+    types.constructor_children.push(Vec::new());
     let mut children = Vec::new();
-    let raw_start = types.raw_children.len();
     let binding_writes = r.binding_writes();
     let value_start = types.value_types.as_ref().map(Vec::len);
     let expr = parse_node(r, depth, version, types, &mut children)?;
-    let raw_children = types.raw_children.split_off(raw_start);
-    // `MethodCall.tpe` is computed when the node is built, so a substitution
-    // the reference cannot build fails the parse with a RuntimeException.
-    if let Expr::Op(node) = &expr {
-        if let Payload::MethodCall {
-            type_id,
-            method_id,
-            type_args,
-            ..
-        } = &node.payload
-        {
-            if !type_args.is_empty() {
-                // A child's type as the reference has it: a lambda over a
-                // generic function type keeps its variables.
-                let child = |i: usize| {
-                    children.get(i).cloned().flatten().or_else(|| {
-                        raw_children
-                            .get(i)
-                            .cloned()
-                            .flatten()
-                            .filter(|t| *t != SigmaType::SAny)
-                    })
-                };
-                let arg_types: Vec<_> = (1..children.len()).map(child).collect();
-                if crate::ergo_tree::type_infer::method_call_node_type(
-                    *type_id,
-                    *method_id,
-                    child(0),
-                    &arg_types,
-                    type_args,
-                )
-                .is_err()
-                {
-                    return Err(ReadError::HardReject(
-                        "MethodCall type substitution rebuilds a type parameter \
-                         (Scala RuntimeException)"
-                            .into(),
-                    ));
-                }
-            }
-        }
-    }
     // A placeholder takes its type from the store current where it is read:
     // the tree's own constants, or those a box script kept unparsed left on
     // the reader (`ConstantPlaceholderSerializer.parse`).
@@ -359,7 +340,9 @@ fn parse_typed_expr(
             types.placeholder_after_box |= types.box_read;
             match r.constant_store() {
                 Some(store @ ergo_primitives::reader::ConstantStore::Unrestored(_)) => {
-                    Some(store.clone())
+                    let store = store.clone();
+                    r.add_left_store_reads(1);
+                    Some(store)
                 }
                 _ => None,
             }
@@ -380,14 +363,12 @@ fn parse_typed_expr(
                         *tpe = bound_type(r, *id).flatten();
                     }
                     types.reads_reader_bindings |= !types.bindings.bindings.is_empty();
-                    if let Some(constructors) = &mut types.constructors {
-                        constructors.refresh_bindings(|id| bound_type(r, id).flatten());
-                    }
+                    types
+                        .constructors
+                        .refresh_bindings(|id| bound_type(r, id).flatten());
                 }
                 types.bindings.next_box_inert = Some(true);
-                if let Some(constructors) = &mut types.constructors {
-                    constructors.set_next_box_inert(true);
-                }
+                types.constructors.set_next_box_inert(true);
             }
             if types.box_read && !types.box_with_unevaluated_register {
                 types.box_with_unevaluated_register = crate::sigma_value::holds_unevaluated(val);
@@ -400,7 +381,6 @@ fn parse_typed_expr(
         Some(store) => crate::ergo_tree::stored_constants(Some(store)),
         None => types.constants,
     };
-    let filtered_children = children.clone();
     let mut children = children.into_iter();
     let tpe = crate::ergo_tree::root_type::infer_node_type(
         &expr,
@@ -414,85 +394,75 @@ fn parse_typed_expr(
             _ => children.next().flatten(),
         },
     );
-    if let Some(constructors) = &mut types.constructors {
-        let children = types.constructor_children.pop().unwrap();
-        // The cached failed type read is forced only by constructors/builders
-        // which actually inspect that child. This reuses the parser's metadata;
-        // it does not walk the subtree again.
-        let check_type_reads =
-            types.check_substitution_constructors || children.iter().any(Result::is_err);
-        if check_type_reads {
-            super::check_rebuilt_constructor(&expr, &children)
-                .map_err(super::ConstructorError::into_read_error)?;
-        }
-        // These are serializer/builder type reads, distinct from reflective
-        // case-class construction. Preserve their direct exception class.
-        // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/SigmaBuilder.scala#L686-L703
-        // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/serialization/ConcreteCollectionSerializer.scala#L33-L39
-        if let Expr::Op(node) = &expr {
-            // A property call with explicit type arguments substitutes them
-            // into the method and never asks for its receiver's type.
-            let untyped_receiver = node.opcode == 0xDB
-                && matches!(&node.payload, Payload::MethodCall { type_args, .. } if !type_args.is_empty());
-            let reads_all = !untyped_receiver
-                && (matches!(
-                    node.payload,
-                    Payload::ValDef { .. }
-                        | Payload::FunDef { .. }
-                        | Payload::MethodCall { .. }
-                        | Payload::ConcreteCollection { .. }
-                ) || (0x8F..=0x94).contains(&node.opcode));
-            if reads_all && check_type_reads {
-                for t in &children {
-                    t.as_ref().map_err(|e| e.into_read_error())?;
-                }
-            }
-            if check_type_reads && version < 3 && matches!(node.payload, Payload::ByIndex { .. }) {
-                if let Some(Err(e)) = children.get(1) {
-                    return Err(e.into_read_error());
-                }
-            }
-        }
-        let tpe = constructors.node_type_with_constants(&expr, &children, node_constants);
-        types.constructor_children.last_mut().unwrap().push(tpe);
+    let children = types.constructor_children.pop().unwrap();
+    // The cached failed type read is forced only by constructors/builders
+    // which actually inspect that child. This reuses the parser's metadata;
+    // it does not walk the subtree again.
+    let check_type_reads =
+        types.check_substitution_constructors || children.iter().any(Result::is_err);
+    if check_type_reads {
+        super::check_rebuilt_constructor(&expr, &children)
+    } else {
+        super::check_built_types(&expr, &children)
     }
-    // The unfiltered type of a parent whose own type was withheld only
-    // because a child's type holds a type variable: inferred again from the
-    // children's unfiltered types. Nodes that read or write bindings keep the
-    // type the first pass gave them.
-    let raw_tpe = match (&tpe, &expr) {
-        (None, Expr::Op(node))
-            if !matches!(
-                node.payload,
-                Payload::ValDef { .. } | Payload::FunDef { .. } | Payload::ValUse { .. }
-            ) && raw_children
-                .iter()
-                .zip(&filtered_children)
-                .any(|(raw, filtered)| raw.is_some() && filtered.is_none()) =>
-        {
-            let mut raw = raw_children.iter().cloned();
-            crate::ergo_tree::root_type::infer_node_type(
-                &expr,
-                &mut Default::default(),
-                types.constants,
-                true,
-                true,
-                &mut |child, _, _| match child {
-                    Expr::Const { tpe, .. } => raw.next().unwrap_or_else(|| Some(tpe.clone())),
-                    _ => raw.next().flatten(),
-                },
-            )
+    .map_err(super::ConstructorError::into_read_error)?;
+    // These are serializer/builder type reads, distinct from reflective
+    // case-class construction. Preserve their direct exception class.
+    // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/SigmaBuilder.scala#L686-L703
+    // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/serialization/ConcreteCollectionSerializer.scala#L33-L39
+    if let Expr::Op(node) = &expr {
+        let reads_all = matches!(
+            node.payload,
+            Payload::ValDef { .. } | Payload::FunDef { .. } | Payload::ConcreteCollection { .. }
+        ) || (0x8F..=0x94).contains(&node.opcode);
+        if reads_all && check_type_reads {
+            for t in &children {
+                t.as_ref().map_err(|e| e.into_read_error())?;
+            }
         }
-        _ => tpe.clone(),
-    };
-    types.raw_children.push(raw_tpe);
+        // The method is specialized for its operands' types and
+        // `MethodCall.tpe` computed when the node is built, so a type that
+        // cannot be read or built fails the parse.
+        if let Payload::MethodCall {
+            type_id,
+            method_id,
+            type_args,
+            ..
+        } = &node.payload
+        {
+            use crate::ergo_tree::type_infer::{check_method_call, MethodCallError};
+            check_method_call(
+                node.opcode == 0xDB,
+                *type_id,
+                *method_id,
+                &children,
+                type_args,
+            )
+            .map_err(|error| match error {
+                MethodCallError::Operand(e) => e.into_read_error(),
+                MethodCallError::Substitution(e) => {
+                    ReadError::HardReject(format!("MethodCall type substitution fails: {e:?}"))
+                }
+            })?;
+        }
+    }
+    let node_type = types
+        .constructors
+        .node_type_with_constants(&expr, &children, node_constants);
+    types
+        .constructor_children
+        .last_mut()
+        .unwrap()
+        .push(node_type);
     let tpe = tpe.filter(crate::ergo_tree::root_type::type_is_precise);
     if is_typed_leaf(&expr) {
         // After a box value, or once a binding made outside this body typed a
         // variable, the typers over the parsed body lose track of these types.
         if types.box_read || types.reads_reader_bindings {
-            if let Some(tpe) = &tpe {
-                types.leaf_types.push((types.leaves, tpe.clone()));
+            // The type the node keeps, which can hold type variables.
+            let kept = known(types.last_children(1).first()).cloned();
+            if let Some(tpe) = tpe.clone().or(kept) {
+                types.leaf_types.push((types.leaves, tpe));
             }
         }
         types.leaves += 1;
@@ -506,17 +476,19 @@ fn parse_typed_expr(
             }) => item_types,
             _ => Vec::new(),
         };
-        let generic = match &tpe {
-            Some(_) => None,
-            None => types
-                .constructor_children
-                .last()
-                .and_then(|siblings| siblings.last())
-                .and_then(|t| t.as_ref().ok().cloned().flatten()),
+        let (generic, failed) = match types
+            .constructor_children
+            .last()
+            .and_then(|siblings| siblings.last())
+        {
+            Some(Err(e)) => (None, Some(*e)),
+            Some(Ok(node_type)) if tpe.is_none() => (node_type.clone(), None),
+            _ => (None, None),
         };
         stack.push(ValueTypes {
             tpe: tpe.clone(),
             generic,
+            failed,
             items,
         });
     }
@@ -527,7 +499,9 @@ fn parse_typed_expr(
         ..
     }) = &expr
     {
-        let tpe = types.bindings.bindings.get(id).cloned().flatten();
+        // The node's type is its right-hand side's (`ValDef.tpe`), kept as it
+        // is.
+        let tpe = known(types.last_children(1).first()).cloned();
         bind_typed(r, *id, tpe);
     }
     Ok(expr)
@@ -648,7 +622,7 @@ fn parse_node_value(
             // OptionGet.tpe accesses SOption.elemType during construction.
             // Its ClassCastException is not a soft-fork ValidationException.
             if first == 0xe4 {
-                if let Some(Some(tpe)) = children.last() {
+                if let Some(tpe) = known(types.last_children(1).first()) {
                     if !matches!(tpe, SigmaType::SOption(_)) {
                         return Err(ReadError::ClassCast(format!(
                             "OptionGet input must be an option, got {tpe:?}"
@@ -656,11 +630,7 @@ fn parse_node_value(
                     }
                 }
             }
-            check_numeric_operands(
-                first,
-                &children[children.len() - 1..],
-                &types.raw_children[types.raw_children.len() - 1..],
-            )?;
+            check_numeric_operands(first, types.last_children(1))?;
             Payload::One(Box::new(a))
         }
 
@@ -675,42 +645,23 @@ fn parse_node_value(
                 // applyUpcast reads left.tpe, then right.tpe, before any cast,
                 // so a cached failed type read of either operand throws here.
                 // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/SigmaBuilder.scala#L674-L684
-                if types.constructors.is_some() {
-                    let cached = types.constructor_children.last().unwrap();
-                    for tpe in &cached[cached.len() - 2..] {
-                        tpe.as_ref().map_err(|e| e.into_read_error())?;
-                    }
+                for tpe in types.last_children(2) {
+                    tpe.as_ref().map_err(|e| e.into_read_error())?;
                 }
-                // An operand the precise typer leaves unknown can still have a
-                // known type in Scala: `x._1` of a lambda argument declared
-                // `(Long, Any)` is a Long, though the declared tuple holds `Any`.
-                // The cached constructor types keep real `Any`, so they type it.
                 let num_children = children.len();
-                let mut operand_types = [0, 1].map(|i| {
-                    let precise = children[num_children - 2 + i].clone();
-                    precise.or_else(|| {
-                        types.constructors.as_ref()?;
-                        let cached = types.constructor_children.last()?;
-                        cached[cached.len() - 2 + i].clone().ok().flatten()
-                    })
-                });
+                let mut operand_types =
+                    [0, 1].map(|i| known(types.last_children(2).get(i)).cloned());
                 if let Some(target) = apply_upcast(&mut a, &mut b, &mut operand_types) {
                     // Both operands now have the target type.
                     for tpe in &mut children[num_children - 2..] {
                         *tpe = Some(target.clone());
                     }
-                    if types.constructors.is_some() {
-                        fill_upcast_types(types.constructor_children.last_mut().unwrap(), target);
-                    }
+                    fill_upcast_types(types.constructor_children.last_mut().unwrap(), target);
                 }
             }
 
-            check_numeric_operands(
-                first,
-                &children[children.len() - 2..],
-                &types.raw_children[types.raw_children.len() - 2..],
-            )?;
-            check_constructor_casts(first, &children[children.len() - 2..])?;
+            check_numeric_operands(first, types.last_children(2))?;
+            check_constructor_casts(first, types.last_children(2))?;
             Payload::Two(Box::new(a), Box::new(b))
         }
 
@@ -718,7 +669,7 @@ fn parse_node_value(
             let a = parse_typed_expr(r, next, _tree_version, types, children)?;
             let b = parse_typed_expr(r, next, _tree_version, types, children)?;
             let c = parse_typed_expr(r, next, _tree_version, types, children)?;
-            check_constructor_casts(first, &children[children.len() - 3..])?;
+            check_constructor_casts(first, types.last_children(3))?;
             Payload::Three(Box::new(a), Box::new(b), Box::new(c))
         }
 
@@ -755,12 +706,11 @@ fn parse_node_value(
             if !types.bindings.bindings.contains_key(&id) {
                 if let Some(tpe) = bound_type(r, id) {
                     types.reads_reader_bindings = true;
+                    r.add_outer_binding_reads(1);
                     types.bindings.bindings.insert(id, tpe);
                 }
             }
-            if let Some(constructors) = &mut types.constructors {
-                constructors.seed_binding(id, || bound_type(r, id));
-            }
+            types.constructors.seed_binding(id, || bound_type(r, id));
             Payload::ValUse { id }
         }
 
@@ -893,9 +843,7 @@ fn parse_node_value(
                 bind_typed(r, id, tpe.clone());
                 args.push((id, tpe));
             }
-            if let Some(constructors) = &mut types.constructors {
-                constructors.bind_args(&args);
-            }
+            types.constructors.bind_args(&args);
             let body = parse_typed_expr(r, next, _tree_version, types, children)?;
             Payload::FuncValue {
                 args,
@@ -1000,21 +948,11 @@ fn parse_node_value(
                 // substitution parsing. Deliberately match Scala AssertionError
                 // as a hard reject, even inside a size-delimited tree.
                 // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/serialization/ConcreteCollectionSerializer.scala#L33-L39
-                let tpe = if types.constructors.is_some() {
-                    types
-                        .constructor_children
-                        .last()
-                        .unwrap()
-                        .last()
-                        .unwrap()
-                        .as_ref()
-                        .map_err(|e| e.into_read_error())?
-                        .clone()
-                } else {
-                    children.last().cloned().flatten()
-                };
+                let tpe = types.last_children(1)[0]
+                    .as_ref()
+                    .map_err(|e| e.into_read_error())?;
                 if let Some(tpe) = tpe {
-                    if tpe != elem_type {
+                    if *tpe != elem_type {
                         return Err(ReadError::HardReject(format!(
                             "ConcreteCollection item has type {tpe:?}, expected {elem_type:?} (Scala AssertionError)"
                         )));
@@ -1065,40 +1003,27 @@ fn parse_node_value(
             let field_idx = r.get_u8()?;
             // Scala builds `SelectField(input, fieldIndex)` at deserialization and
             // its `tpe = input.tpe.items(fieldIndex - 1)` (transformers.scala:294)
-            // throws IndexOutOfBoundsException for index 0 and for an index above
-            // the tuple arity. `deserializeErgoTree` does not catch it, so the tree
+            // casts the input's type to a tuple, then throws
+            // IndexOutOfBoundsException for index 0 and for an index above the
+            // tuple arity. `deserializeErgoTree` catches neither, so the tree
             // hard-rejects even under a size-delimited header (no soft-fork wrap).
             // Types are captured at each child's parse position, before later
             // bindings can overwrite the flat store.
-            if field_idx == 0 {
-                return Err(ReadError::HardReject(
-                    "SelectField index 0 (indexes are 1-based)".into(),
-                ));
-            }
-            let literal_arity = match children.last().and_then(Option::as_ref) {
-                Some(SigmaType::STuple(items)) => Some(items.len()),
+            match known(types.last_children(1).first()) {
+                Some(SigmaType::STuple(items)) => {
+                    if field_idx == 0 || field_idx as usize > items.len() {
+                        return Err(ReadError::HardReject(format!(
+                            "SelectField index {field_idx} is outside 1..={}",
+                            items.len()
+                        )));
+                    }
+                }
                 Some(tpe) => {
-                    // SelectField's constructor eagerly reads input.tpe.items.
-                    // A known non-tuple throws ClassCastException in Scala,
-                    // which is not eligible for an ErgoTree soft-fork wrap.
                     return Err(ReadError::ClassCast(format!(
                         "SelectField input must be a tuple, got {tpe:?}"
                     )));
                 }
-                _ => match &input {
-                    Expr::Op(IrNode {
-                        payload: Payload::Tuple { items },
-                        ..
-                    }) => Some(items.len()),
-                    _ => None,
-                },
-            };
-            if let Some(arity) = literal_arity {
-                if field_idx as usize > arity {
-                    return Err(ReadError::HardReject(format!(
-                        "SelectField index {field_idx} exceeds tuple arity {arity}"
-                    )));
-                }
+                None => {}
             }
             Payload::SelectField {
                 input: Box::new(input),
@@ -1196,28 +1121,32 @@ fn parse_node_value(
             let input = parse_typed_expr(r, next, _tree_version, types, children)?;
             let mut index = parse_typed_expr(r, next, _tree_version, types, children)?;
             if _tree_version < 3 {
-                if let Some(Some(tpe)) = children.last() {
-                    if !matches!(tpe, SigmaType::SByte | SigmaType::SShort | SigmaType::SInt) {
+                // `ByIndexSerializer` calls `upcastTo(SInt)` on the index before
+                // it reads the default. It asserts that the index's own type is
+                // numeric and not wider than Int. An AssertionError is no
+                // `ValidationException`, so a sized tree does not degrade.
+                // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/syntax.scala#L169-L178
+                let index_type = types.last_children(1)[0]
+                    .as_ref()
+                    .map_err(|e| e.into_read_error())?;
+                match index_type {
+                    Some(SigmaType::SInt) | None => {}
+                    // A charged Upcast is inserted.
+                    Some(SigmaType::SByte | SigmaType::SShort) => {
+                        index = Expr::Op(IrNode {
+                            opcode: 0x7E,
+                            payload: Payload::NumericCast {
+                                input: Box::new(index),
+                                tpe: SigmaType::SInt,
+                            },
+                        });
+                    }
+                    Some(tpe) => {
                         return Err(ReadError::HardReject(format!(
                             "ByIndex index cannot be upcast to Int, got {tpe:?}"
                         )));
                     }
                 }
-            }
-            // Scala ByIndexSerializer inserts a charged Upcast before v3.
-            if _tree_version < 3
-                && matches!(
-                    children.last().and_then(Option::as_ref),
-                    Some(SigmaType::SByte | SigmaType::SShort)
-                )
-            {
-                index = Expr::Op(IrNode {
-                    opcode: 0x7E,
-                    payload: Payload::NumericCast {
-                        input: Box::new(index),
-                        tpe: SigmaType::SInt,
-                    },
-                });
             }
             let has_default = r.get_u8()?;
             let default = if has_default != 0 {
@@ -1233,7 +1162,8 @@ fn parse_node_value(
             };
             // ByIndex.tpe casts the receiver's type to SCollection after the
             // default has been parsed. Unknown types stay lenient.
-            if let Some(Some(tpe)) = children.first() {
+            let input_type = types.constructor_children.last().and_then(|c| c.first());
+            if let Some(tpe) = known(input_type) {
                 // Scala STuple extends SCollection[SAny], so dynamic tuple
                 // indexing also reaches this constructor.
                 if !matches!(tpe, SigmaType::SColl(_) | SigmaType::STuple(_)) {
@@ -1274,17 +1204,8 @@ fn parse_node_value(
                      (Scala asNumType ClassCastException)"
                 )));
             }
-            // The input's type is checked only when this parser has a type
-            // for it. Scala always has the parsed value's `tpe`; we may not
-            // (a placeholder resolved later, an opaque subtree), and rejecting
-            // on an unknown type would refuse scripts the reference accepts —
-            // the more dangerous direction. So an indeterminate input is left
-            // alone, which stays at worst as permissive as before.
-            let input_judged = match (children.last(), types.raw_children.last()) {
-                (Some(precise), Some(raw)) => judged_type(precise, raw),
-                _ => None,
-            };
-            if let Some(input_tpe) = input_judged {
+            // `NoType` is no `SNumericType` either.
+            if let Some(input_tpe) = known(types.last_children(1).first()) {
                 if !input_tpe.is_numeric() {
                     return Err(ReadError::HardReject(format!(
                         "numeric cast input type must be numeric, got {input_tpe:?} \
@@ -1318,6 +1239,13 @@ fn parse_node_value(
         ArgPattern::Relation2 => {
             if r.peek_u8().ok() == Some(0x85) {
                 let _ = r.get_u8()?; // consume 0x85 marker
+
+                // The two operands take the low two bits. The byte is looked
+                // at before it is read, so before the position limit is.
+                // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.10/data/shared/src/main/scala/sigma/serialization/trees/Relation2Serializer.scala#L40-L59
+                if r.peek_u8()? & 0xFC != 0 {
+                    return Err(boolean_list_on_the_left());
+                }
                 let packed = r.get_u8()?;
                 // Scala packs bits LSB-first: first bool at bit 0, second at bit 1.
                 let left = packed & 1 == 1;
@@ -1336,6 +1264,9 @@ fn parse_node_value(
                 Payload::Two(a, b)
             } else {
                 let mut a = parse_typed_expr(r, next, _tree_version, types, children)?;
+                if matches!(&a, Expr::Op(node) if super::concrete_bool_collection(node).is_some()) {
+                    return Err(boolean_list_on_the_left());
+                }
                 let mut b = parse_typed_expr(r, next, _tree_version, types, children)?;
                 let n = children.len();
                 let operands = &mut children[n - 2..];
@@ -1343,9 +1274,8 @@ fn parse_node_value(
                 // the root gate's imprecision sentinel cannot check SameType.
                 // Builder check2 reads both types before applying its constraint.
                 // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/SigmaBuilder.scala#L286-L294
-                if types.constructors.is_some() && (0x8F..=0x94).contains(&first) {
-                    let cached = types.constructor_children.last().unwrap();
-                    for (operand, tpe) in operands.iter_mut().zip(&cached[cached.len() - 2..]) {
+                if (0x8F..=0x94).contains(&first) {
+                    for (operand, tpe) in operands.iter_mut().zip(types.last_children(2)) {
                         *operand = tpe.as_ref().map_err(|e| e.into_read_error())?.clone();
                     }
                 }
@@ -1356,12 +1286,7 @@ fn parse_node_value(
                 check_relation_numeric(first, &operands[0], &operands[1])?;
                 if _tree_version < 3 && (0x8F..=0x94).contains(&first) {
                     if let Some(target) = apply_upcast(&mut a, &mut b, operands) {
-                        if types.constructors.is_some() {
-                            fill_upcast_types(
-                                types.constructor_children.last_mut().unwrap(),
-                                target,
-                            );
-                        }
+                        fill_upcast_types(types.constructor_children.last_mut().unwrap(), target);
                     }
                 }
                 check_relation_constraints(first, &operands[0], &operands[1])?;
@@ -1374,6 +1299,14 @@ fn parse_node_value(
         opcode: first,
         payload,
     }))
+}
+
+/// A `SerializerException` of `Relation2Serializer.parse`, a hard reject also in
+/// a sized tree.
+fn boolean_list_on_the_left() -> ReadError {
+    ReadError::HardReject(
+        "a list of Boolean constants cannot be the left operand of a relation".into(),
+    )
 }
 
 /// Before an inline constant that can hold a box value is read, make the
@@ -1390,18 +1323,10 @@ fn name_own_store_for_boxes(
     constants: &[(SigmaType, SigmaValue)],
     named_store: &mut Option<ergo_primitives::reader::ConstantStore>,
 ) -> Option<ergo_primitives::reader::ConstantStore> {
-    fn holds_box(tpe: &SigmaType) -> bool {
-        match tpe {
-            SigmaType::SBox => true,
-            SigmaType::SColl(t) | SigmaType::SOption(t) => holds_box(t),
-            SigmaType::STuple(items) => items.iter().any(holds_box),
-            _ => false,
-        }
-    }
     let own = constants.len();
     if own == 0
         || r.constant_store() != Some(&ergo_primitives::reader::ConstantStore::Own(own))
-        || !holds_box(tpe)
+        || !tpe.holds_box()
     {
         return None;
     }
@@ -1491,25 +1416,23 @@ fn apply_upcast(
 /// `require` is an `IllegalArgumentException`, which `deserializeErgoTree`
 /// rethrows as a `SerializerException`: a hard reject, also in a sized tree.
 ///
-/// Only an operand whose type is known is judged; an unknown type could be
-/// Scala's `NoType`, which passes. A type the typer withholds as imprecise is
-/// still known ([`judged_type`]): Scala keeps a declared `Any` or a type
-/// variable as the node's `tpe` (`getVar[Any]`, an unresolved `Box.getReg`'s
-/// `T`), and neither is numeric or `NoType`.
+/// A declared `Any` and a type variable are the node's `tpe` in Scala too
+/// (`getVar[Any]`, the `T` of an unresolved `Box.getReg`), and neither is
+/// numeric or `NoType`.
+///
+/// An operand whose own type read fails, fails here with that read's class.
 fn check_numeric_operands(
     opcode: u8,
-    operands: &[Option<SigmaType>],
-    raw: &[Option<SigmaType>],
+    operands: &[super::ConstructorType],
 ) -> Result<(), ReadError> {
     if !matches!(opcode, 0xF0..=0xF3 | 0xF5..=0xF8) {
         return Ok(());
     }
-    for tpe in operands
-        .iter()
-        .zip(raw)
-        .filter_map(|(t, r)| judged_type(t, r))
-    {
-        if !tpe.is_numeric() {
+    for operand in operands {
+        operand.as_ref().map_err(|e| e.into_read_error())?;
+    }
+    for tpe in operands.iter().filter_map(|t| known(Some(t))) {
+        if !tpe.is_numeric() && *tpe != SigmaType::NoType {
             return Err(ReadError::HardReject(format!(
                 "operand of opcode {opcode:#04x} must be numeric, got {tpe:?} \
                  (Scala require -> SerializerException)"
@@ -1519,15 +1442,9 @@ fn check_numeric_operands(
     Ok(())
 }
 
-/// The type an operand is judged at: its precise type, or else the type the
-/// typer withheld as imprecise. A declared `Any`, a type variable, or a tuple,
-/// collection, option or function type is neither numeric nor `NoType`,
-/// whatever it holds.
-fn judged_type<'a>(
-    precise: &'a Option<SigmaType>,
-    raw: &'a Option<SigmaType>,
-) -> Option<&'a SigmaType> {
-    precise.as_ref().or(raw.as_ref())
+/// The type a parsed node's read gives, where it succeeds and is known.
+fn known(tpe: Option<&super::ConstructorType>) -> Option<&SigmaType> {
+    tpe?.as_ref().ok()?.as_ref()
 }
 
 /// Nodes whose type is a strict `val` computed from an operand cast it when
@@ -1537,17 +1454,20 @@ fn judged_type<'a>(
 /// `STuple` is one). `OptionGetOrElse.opType` eagerly reads its receiver's
 /// option element type. Filter's deferred cast is retained by ConstructorTypes.
 /// `MapCollection` takes `mapper.tpe` as an `SFunc`
-/// (`:38`). Only an operand whose type is known precisely is judged.
+/// (`:38`).
 // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/transformers.scala#L117-L122
 // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/transformers.scala#L622-L626
-fn check_constructor_casts(opcode: u8, operands: &[Option<SigmaType>]) -> Result<(), ReadError> {
+fn check_constructor_casts(
+    opcode: u8,
+    operands: &[super::ConstructorType],
+) -> Result<(), ReadError> {
     let (operand, want) = match opcode {
         0xB3 | 0xB4 => (&operands[0], "a collection"),
         0xE5 => (&operands[0], "an option"),
         0xAD => (&operands[1], "a function"),
         _ => return Ok(()),
     };
-    let Some(tpe) = operand else {
+    let Some(tpe) = known(Some(operand)) else {
         return Ok(());
     };
     let fits = match opcode {

@@ -175,12 +175,7 @@ pub fn read_registers(r: &mut VlqReader) -> Result<AdditionalRegisters, ReadErro
 /// single Scala rule covers both surfaces (see `ContextExtension.parse`,
 /// which calls `CheckV6Type(v)` on every entry at parse).
 pub(crate) fn type_has_v6_only_type(tpe: &SigmaType) -> bool {
-    match tpe {
-        SigmaType::SOption(_) | SigmaType::SHeader | SigmaType::SUnsignedBigInt => true,
-        SigmaType::STuple(items) => items.iter().any(type_has_v6_only_type),
-        SigmaType::SColl(elem) => type_has_v6_only_type(elem),
-        _ => false,
-    }
+    tpe.has_v6_only_type()
 }
 
 /// Read a single register value. Handles both plain Constants (type <= 0x70)
@@ -301,7 +296,7 @@ fn expr_to_register_value(
                 values.push(v);
             }
             Ok((
-                SigmaType::STuple(types),
+                SigmaType::STuple(types.into()),
                 SigmaValue::Coll(CollValue::Values(values)),
             ))
         }
@@ -320,7 +315,7 @@ fn expr_to_register_value(
                 values.push(v);
             }
             Ok((
-                SigmaType::SColl(Box::new(elem_type.clone())),
+                SigmaType::coll(elem_type.clone()),
                 SigmaValue::ConcreteCollection {
                     elem_type: Box::new(elem_type.clone()),
                     items: values,
@@ -336,7 +331,7 @@ fn expr_to_register_value(
             opcode: 0x85,
             payload: Payload::BoolCollection { bits },
         }) => Ok((
-            SigmaType::SColl(Box::new(SigmaType::SBoolean)),
+            SigmaType::coll(SigmaType::SBoolean),
             SigmaValue::ConcreteCollection {
                 elem_type: Box::new(SigmaType::SBoolean),
                 items: bits.iter().map(|b| SigmaValue::Boolean(*b)).collect(),
@@ -369,7 +364,9 @@ fn expr_to_register_value(
             opcode: 0x82,
             payload: Payload::Zero,
         }) => Ok((SigmaType::SGroupElement, SigmaValue::GroupGenerator)),
-        Expr::Op(node) => Err(ReadError::InvalidData(format!(
+        // Any other node fails the reader's cast to `EvaluatedValue`, a direct
+        // `ClassCastException`.
+        Expr::Op(node) => Err(ReadError::ClassCast(format!(
             "unsupported expression opcode 0x{:02X} in register value",
             node.opcode
         ))),
@@ -504,11 +501,13 @@ fn stored_child_value(
     }
     let tpe = match (&parsed.tpe, &parsed.generic) {
         (Some(tpe), _) => tpe.clone(),
-        // sigma-state's `CheckV6Type` reads the node's own type, type
-        // variables and all, so an `Option[R]` item fails rule 1019.
-        (None, Some(generic)) if type_has_v6_only_type(generic) => generic.clone(),
-        (None, _) => crate::ergo_tree::determinable_root_type_of(expr, constants)
-            .ok_or_else(|| ReadError::InvalidData("cannot determine stored child type".into()))?,
+        // The type sigma-state's node keeps. Rule 1019 is all that judges it.
+        (None, Some(generic)) => generic.clone(),
+        // Rule 1019 refuses the value.
+        (None, None) if parsed.failed.is_some() => SigmaType::NoType,
+        (None, None) => {
+            crate::ergo_tree::determinable_root_type_of(expr, constants).unwrap_or(SigmaType::SAny)
+        }
     };
     Ok((tpe, SigmaValue::Unevaluated(Box::new(expr.clone()))))
 }
@@ -523,6 +522,7 @@ fn item_types(
     static NONE: crate::opcode::ValueTypes = crate::opcode::ValueTypes {
         tpe: None,
         generic: None,
+        failed: None,
         items: Vec::new(),
     };
     match parsed.items.get(i) {
@@ -584,7 +584,7 @@ mod tests {
         // guard rejects only a genuine mismatch.
         let regs = AdditionalRegisters {
             registers: vec![RegisterValue {
-                tpe: SigmaType::SColl(Box::new(SigmaType::SInt)),
+                tpe: SigmaType::coll(SigmaType::SInt),
                 value: SigmaValue::ConcreteCollection {
                     elem_type: Box::new(SigmaType::SInt),
                     items: vec![SigmaValue::Int(1), SigmaValue::Int(2)],
@@ -659,7 +659,7 @@ mod tests {
                     value: SigmaValue::Short(4),
                 },
                 RegisterValue {
-                    tpe: SigmaType::SColl(Box::new(SigmaType::SByte)),
+                    tpe: SigmaType::coll(SigmaType::SByte),
                     value: SigmaValue::Coll(crate::sigma_value::CollValue::Bytes(vec![0xDE, 0xAD])),
                 },
             ],
@@ -701,8 +701,8 @@ mod tests {
     fn tuple_register_roundtrip() {
         let regs = AdditionalRegisters {
             registers: vec![RegisterValue {
-                tpe: SigmaType::STuple(vec![SigmaType::SByte, SigmaType::SByte]),
-                value: SigmaValue::Tuple(vec![SigmaValue::Byte(102), SigmaValue::Byte(99)]),
+                tpe: SigmaType::tuple(vec![SigmaType::SByte, SigmaType::SByte]),
+                value: SigmaValue::Tuple(vec![SigmaValue::Byte(102), SigmaValue::Byte(99)].into()),
             }],
         };
         let decoded = roundtrip(&regs);
@@ -730,8 +730,10 @@ mod tests {
                     value: SigmaValue::Long(50),
                 },
                 RegisterValue {
-                    tpe: SigmaType::STuple(vec![SigmaType::SByte, SigmaType::SByte]),
-                    value: SigmaValue::Tuple(vec![SigmaValue::Byte(102), SigmaValue::Byte(99)]),
+                    tpe: SigmaType::tuple(vec![SigmaType::SByte, SigmaType::SByte]),
+                    value: SigmaValue::Tuple(
+                        vec![SigmaValue::Byte(102), SigmaValue::Byte(99)].into(),
+                    ),
                 },
             ],
         };
@@ -812,7 +814,7 @@ mod tests {
         // whose serialized bytes silently disagreed with its declared type.
         let regs = AdditionalRegisters {
             registers: vec![RegisterValue {
-                tpe: SigmaType::SColl(Box::new(SigmaType::SInt)),
+                tpe: SigmaType::coll(SigmaType::SInt),
                 value: SigmaValue::ConcreteCollection {
                     elem_type: Box::new(SigmaType::SBoolean),
                     items: vec![SigmaValue::Boolean(true)],
@@ -857,22 +859,22 @@ mod tests {
     fn v6_type_check_recurses_tuple_and_coll() {
         use SigmaType::*;
         // Direct v6 types.
-        assert!(type_has_v6_only_type(&SOption(Box::new(SInt))));
+        assert!(type_has_v6_only_type(&SigmaType::option(SInt)));
         assert!(type_has_v6_only_type(&SHeader));
         assert!(type_has_v6_only_type(&SUnsignedBigInt));
         // Nested inside Tuple / Coll (any depth).
-        assert!(type_has_v6_only_type(&STuple(vec![
+        assert!(type_has_v6_only_type(&SigmaType::tuple(vec![
             SInt,
-            SOption(Box::new(SByte))
+            SigmaType::option(SByte)
         ])));
-        assert!(type_has_v6_only_type(&SColl(Box::new(SUnsignedBigInt))));
-        assert!(type_has_v6_only_type(&SColl(Box::new(STuple(vec![
-            SByte, SHeader
-        ])))));
+        assert!(type_has_v6_only_type(&SigmaType::coll(SUnsignedBigInt)));
+        assert!(type_has_v6_only_type(&SigmaType::coll(SigmaType::tuple(
+            vec![SByte, SHeader]
+        ))));
         // Non-v6 types pass.
         assert!(!type_has_v6_only_type(&SInt));
-        assert!(!type_has_v6_only_type(&STuple(vec![SInt, SByte])));
-        assert!(!type_has_v6_only_type(&SColl(Box::new(SByte))));
+        assert!(!type_has_v6_only_type(&SigmaType::tuple(vec![SInt, SByte])));
+        assert!(!type_has_v6_only_type(&SigmaType::coll(SByte)));
     }
 
     #[test]
@@ -880,7 +882,7 @@ mod tests {
         // SANTA: Rule1019_check_v6_type (box R4 = Option[Int] -> errored).
         let regs = AdditionalRegisters {
             registers: vec![RegisterValue {
-                tpe: SigmaType::SOption(Box::new(SigmaType::SInt)),
+                tpe: SigmaType::option(SigmaType::SInt),
                 value: SigmaValue::Opt(Some(Box::new(SigmaValue::Int(5)))),
             }],
         };
@@ -1096,7 +1098,7 @@ mod tests {
         assert_eq!(
             decode("850201"),
             RegisterValue {
-                tpe: SigmaType::SColl(Box::new(SigmaType::SBoolean)),
+                tpe: SigmaType::coll(SigmaType::SBoolean),
                 value: SigmaValue::ConcreteCollection {
                     elem_type: Box::new(SigmaType::SBoolean),
                     items: vec![SigmaValue::Boolean(true), SigmaValue::Boolean(false)],
@@ -1133,7 +1135,7 @@ mod tests {
         let reg = &decoded.registers[0];
         assert_eq!(
             reg.tpe,
-            SigmaType::STuple(vec![SigmaType::SByte, SigmaType::SByte])
+            SigmaType::tuple(vec![SigmaType::SByte, SigmaType::SByte])
         );
         // A `CreateTuple` NODE decodes to Scala's `Tuple.value` -- a `Coll` of
         // the item values, not a `Tuple2` -- which is what distinguishes it

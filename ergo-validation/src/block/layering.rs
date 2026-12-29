@@ -8,15 +8,16 @@ use crate::error::ValidationError;
 use crate::tx::CheckedTransaction;
 
 use super::error::BlockValidationError;
+use super::shared_boxes::SharedBoxValues;
 
 /// Topological layering of a block's transactions for parallel validation.
 ///
 /// Every tx index in `[0, txs.len())` appears in exactly one layer. For any
 /// backward dependency where tx `j` spends (or data-reads) an output of tx
 /// `i` with `i < j`, `layer[j] > layer[i]`. Within a single layer no tx has
-/// a recorded backward dependency on another member, so members validate
-/// concurrently against an overlay
-/// containing outputs of lower layers. Forward references are not recorded:
+/// a recorded backward dependency on another member, and no two members touch
+/// the same box of [`SharedBoxValues`], so members validate concurrently
+/// against an overlay containing outputs of lower layers. Forward references are not recorded:
 /// data inputs resolve against every output of the block regardless of
 /// layer, and a forward spend is rejected when the block's removals apply
 /// before the producing insertion.
@@ -70,7 +71,10 @@ impl TxLayers {
 ///
 /// Complexity: O(sum(inputs) + sum(outputs)) hashmap ops, plus one box
 /// serialize per output. Benchmarked at <1ms for a 200-tx block.
-pub(crate) fn build_tx_layers(txs: &[Transaction]) -> Result<TxLayers, BlockValidationError> {
+pub(crate) fn build_tx_layers(
+    txs: &[Transaction],
+    shared: &SharedBoxValues,
+) -> Result<TxLayers, BlockValidationError> {
     // 1. Detect intra-block double-spend. Two txs listing the same box_id
     //    as input are mutually exclusive regardless of whether the box is
     //    pre-block or created by another tx in the same block.
@@ -114,6 +118,16 @@ pub(crate) fn build_tx_layers(txs: &[Transaction]) -> Result<TxLayers, BlockVali
     //    (j depends on k>j) are not recorded: a forward data read resolves
     //    through the overlay's whole-block outputs, and a forward spend
     //    fails when the block's state changes apply.
+    //    The transactions that touch a shared box (its creator, spender and
+    //    readers) read it in block order: each waits for the one before it.
+    let mut created_shared: HashMap<usize, Vec<Digest32>> = HashMap::new();
+    for id in shared.ids() {
+        if let Some(&owner) = output_owner.get(id) {
+            created_shared.entry(owner).or_default().push(*id);
+        }
+    }
+    let mut last_toucher: HashMap<Digest32, usize> = HashMap::new();
+
     let mut layer: Vec<usize> = vec![0; txs.len()];
     for (i, tx) in txs.iter().enumerate() {
         let mut max_dep_layer: Option<usize> = None;
@@ -131,6 +145,18 @@ pub(crate) fn build_tx_layers(txs: &[Transaction]) -> Result<TxLayers, BlockVali
         for di in &tx.data_inputs {
             if let Some(&j) = output_owner.get(&di.box_id) {
                 record_dep(j, &mut max_dep_layer);
+            }
+        }
+        if !created_shared.is_empty() {
+            let spent = tx.inputs.iter().map(|input| input.box_id);
+            let read = tx.data_inputs.iter().map(|di| di.box_id);
+            let created = created_shared.get(&i).into_iter().flatten().copied();
+            for id in spent.chain(read).chain(created) {
+                if shared.contains(&id) {
+                    if let Some(j) = last_toucher.insert(id, i) {
+                        record_dep(j, &mut max_dep_layer);
+                    }
+                }
             }
         }
         if let Some(ml) = max_dep_layer {
@@ -223,7 +249,7 @@ mod layering_tests {
 
     #[test]
     fn empty_block_has_no_layers() {
-        let layers = build_tx_layers(&[]).unwrap();
+        let layers = build_tx_layers(&[], &SharedBoxValues::default()).unwrap();
         // Empty input → Vec::new max → 0, so we allocate one empty layer.
         // Consumers iterate layers, so one empty layer is indistinguishable from zero.
         assert_eq!(layers.tx_count(), 0);
@@ -237,7 +263,7 @@ mod layering_tests {
             tx_with(vec![input_filled(2)], vec![], 1),
             tx_with(vec![input_filled(3)], vec![], 1),
         ];
-        let layers = build_tx_layers(&txs).unwrap();
+        let layers = build_tx_layers(&txs, &SharedBoxValues::default()).unwrap();
         assert_eq!(layers.layer_count(), 1, "no deps → single layer");
         assert_eq!(layers.layers[0], vec![0, 1, 2]);
     }
@@ -247,7 +273,11 @@ mod layering_tests {
         let producer = tx_with(vec![input_filled(1)], vec![], 1);
         let dependent = tx_with(vec![input_of(first_output_box_id(&producer))], vec![], 1);
         let independent = tx_with(vec![input_filled(2)], vec![], 1);
-        let layers = build_tx_layers(&[producer, dependent, independent]).unwrap();
+        let layers = build_tx_layers(
+            &[producer, dependent, independent],
+            &SharedBoxValues::default(),
+        )
+        .unwrap();
         assert_eq!(layers.layers, vec![vec![0, 2], vec![1]]);
         assert_eq!(
             layers.layers.into_iter().flatten().collect::<Vec<_>>(),
@@ -266,7 +296,7 @@ mod layering_tests {
         let tx1_out = first_output_box_id(&tx1);
         let tx2 = tx_with(vec![input_of(tx1_out)], vec![], 1);
 
-        let layers = build_tx_layers(&[tx0, tx1, tx2]).unwrap();
+        let layers = build_tx_layers(&[tx0, tx1, tx2], &SharedBoxValues::default()).unwrap();
         assert_eq!(layers.layer_count(), 3, "chain length 3 → three layers");
         assert_eq!(layers.layers[0], vec![0]);
         assert_eq!(layers.layers[1], vec![1]);
@@ -283,7 +313,7 @@ mod layering_tests {
             vec![DataInput { box_id: tx0_out }],
             1,
         );
-        let layers = build_tx_layers(&[tx0, tx1]).unwrap();
+        let layers = build_tx_layers(&[tx0, tx1], &SharedBoxValues::default()).unwrap();
         assert_eq!(layers.layer_count(), 2);
         assert_eq!(layers.layers[0], vec![0]);
         assert_eq!(layers.layers[1], vec![1]);
@@ -312,7 +342,7 @@ mod layering_tests {
         let tx1 = tx_with(vec![input_of(out0)], vec![], 1);
         let tx2 = tx_with(vec![input_of(out1)], vec![], 1);
 
-        let layers = build_tx_layers(&[tx0, tx1, tx2]).unwrap();
+        let layers = build_tx_layers(&[tx0, tx1, tx2], &SharedBoxValues::default()).unwrap();
         assert_eq!(layers.layer_count(), 2);
         assert_eq!(layers.layers[0], vec![0]);
         assert_eq!(
@@ -331,7 +361,7 @@ mod layering_tests {
         let out1 = first_output_box_id(&tx1);
         let tx2 = tx_with(vec![input_of(out0), input_of(out1)], vec![], 1);
 
-        let layers = build_tx_layers(&[tx0, tx1, tx2]).unwrap();
+        let layers = build_tx_layers(&[tx0, tx1, tx2], &SharedBoxValues::default()).unwrap();
         assert_eq!(layers.layer_count(), 2);
         assert_eq!(layers.layers[0], vec![0, 1]);
         assert_eq!(layers.layers[1], vec![2]);
@@ -345,7 +375,7 @@ mod layering_tests {
         let shared = Digest32::from_bytes([7u8; 32]);
         let tx0 = tx_with(vec![input_of(shared)], vec![], 1);
         let tx1 = tx_with(vec![input_of(shared)], vec![], 1);
-        let err = build_tx_layers(&[tx0, tx1]).unwrap_err();
+        let err = build_tx_layers(&[tx0, tx1], &SharedBoxValues::default()).unwrap_err();
         match err {
             BlockValidationError::DoubleSpendInBlock { first, second, .. } => {
                 assert_eq!((first, second), (0, 1));

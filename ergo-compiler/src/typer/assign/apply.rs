@@ -216,8 +216,11 @@ pub(crate) fn assign_apply_select(
     // carries no source context, so every error citing it has no position
     // (the JVM oracle records `0:0`); otherwise the original selector's.
     let sel_pos = if renamed { 0 } else { sel_pos };
+    // Only a selector with a result type already assigned comes back with its
+    // receiver as it was (§1.24).
+    let receiver_untyped = res_type.is_some();
     let sel = TypedExpr::Select {
-        obj: Box::new(obj.clone()),
+        obj: Box::new(obj),
         field: n.clone(),
         res_type,
         tpe: SType::NoType,
@@ -226,11 +229,23 @@ pub(crate) fn assign_apply_select(
     let new_sel = assign_type(env, sel, ctx)?;
     match node_tpe(&new_sel).clone() {
         SType::SFunc { dom: arg_types, .. } => {
-            let new_obj = assign_type(env, obj, ctx)?;
+            // The selector already holds the typed receiver. Typing it again
+            // would give the same node.
+            let typed_tpe = node_tpe(&new_sel).clone();
+            let new_obj = match new_sel {
+                TypedExpr::Select { obj, .. } if receiver_untyped => assign_type(env, *obj, ctx)?,
+                TypedExpr::Select { obj, .. } => *obj,
+                other => {
+                    return Err(TyperError::typer(
+                        sel_pos,
+                        format!("Method '{n}' resolved to {}", product_prefix(&other)),
+                    ))
+                }
+            };
             let new_arg_types: Vec<SType> = new_args.iter().map(|a| node_tpe(a).clone()).collect();
             match unify_type_lists(&arg_types, &new_arg_types) {
                 Some(subst) => {
-                    let concr = apply_subst(node_tpe(&new_sel), &subst);
+                    let concr = apply_subst(&typed_tpe, &subst);
                     let (concr_dom, concr_range) = func_parts(&concr);
                     let t_obj = node_tpe(&new_obj).clone();
                     match get_method(&t_obj, &n, ctx.tree_version) {
@@ -367,14 +382,14 @@ pub(crate) fn assign_apply_generic(
             Ok(TypedExpr::Apply {
                 func: Box::new(new_f),
                 args: adapted,
-                tpe: *range,
+                tpe: (*range).clone(),
                 pos: app_pos,
             })
         }
         // Collection indexing `coll(i)` (SigmaTyper.scala:261-277).
-        SType::SColl(elem) => assign_collection_index(env, new_f, args, *elem, ctx),
+        SType::SColl(elem) => assign_collection_index(env, new_f, args, (*elem).clone(), ctx),
         // Tuple indexing `tup(i)` (SigmaTyper.scala:278-294).
-        SType::STuple(items) => assign_tuple_index(env, new_f, args, items, ctx),
+        SType::STuple(items) => assign_tuple_index(env, new_f, args, items.to_vec(), ctx),
         other => {
             // SigmaTyper.scala:296: `app.sourceContext`
             Err(TyperError::typer(
@@ -604,7 +619,7 @@ pub(crate) fn adapt_apply_args(
     match name {
         "allOf" | "anyOf" => {
             // adaptSigmaPropToBoolean(typedArgs, argTypes) with argTypes = [Coll[Bool]].
-            adapt_sigma_prop_to_boolean(typed_args, &[SType::SColl(Box::new(SType::SBoolean))])
+            adapt_sigma_prop_to_boolean(typed_args, &[SType::coll(SType::SBoolean)])
         }
         // Range-checked via const_downcast (Scala toByteExact throws ArithmeticException
         // on overflow; we propagate as TyperError — verdict parity, class-tag differs).
@@ -636,7 +651,7 @@ pub(crate) fn adapt_sigma_prop_to_boolean(
     items: Vec<TypedExpr>,
     expected: &[SType],
 ) -> Result<Vec<TypedExpr>, TyperError> {
-    let bool_array = SType::SColl(Box::new(SType::SBoolean));
+    let bool_array = SType::coll(SType::SBoolean);
     let mut out = Vec::with_capacity(items.len());
     for (i, it) in items.into_iter().enumerate() {
         let exp = expected.get(i);
@@ -666,7 +681,7 @@ pub(crate) fn adapt_sigma_prop_to_boolean(
                     // with its declared `elem_type` (here `SBoolean`) rather than
                     // re-deriving it.
                     out.push(TypedExpr::ConcreteCollection {
-                        tpe: SType::SColl(Box::new(inner_elem.clone())),
+                        tpe: SType::coll(inner_elem.clone()),
                         items: adapted,
                         elem_type: inner_elem,
                         pos,
@@ -725,7 +740,7 @@ pub(crate) fn finalize_collection(
         })?
     };
     Ok(TypedExpr::ConcreteCollection {
-        tpe: SType::SColl(Box::new(t_item.clone())),
+        tpe: SType::coll(t_item.clone()),
         items,
         elem_type: t_item,
         pos: cc_pos,
@@ -783,7 +798,7 @@ pub(crate) fn narrow_numeric_const_to(
 /// Destructure an `SType::SFunc` into `(dom, range)`; empty/NoType for non-funcs.
 pub(crate) fn func_parts(t: &SType) -> (Vec<SType>, SType) {
     match t {
-        SType::SFunc { dom, range, .. } => (dom.clone(), (**range).clone()),
+        SType::SFunc { dom, range, .. } => (dom.to_vec(), (**range).clone()),
         _ => (vec![], SType::NoType),
     }
 }
@@ -793,8 +808,8 @@ pub(crate) fn func_parts(t: &SType) -> (Vec<SType>, SType) {
 /// already substituted (so this yields empty params — a monomorphic printed type).
 pub(crate) fn spec_to_stype(spec: &crate::typer::unify::SFuncSpec) -> SType {
     SType::SFunc {
-        dom: spec.dom.clone(),
-        range: Box::new(spec.range.clone()),
+        dom: spec.dom.clone().into(),
+        range: spec.range.clone().into(),
         tpe_params: spec.tpe_params.clone(),
     }
 }

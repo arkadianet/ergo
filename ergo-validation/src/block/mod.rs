@@ -14,6 +14,7 @@
 //!   (rules 401/402).
 //! - `fork_vote` — soft-fork vote prohibited-window check (rule 407).
 //! - `overlay` — the intra-block UTXO overlay both validation paths share.
+//! - `shared_boxes` — box values the scripts of several transactions share.
 //! - `layering` — topological tx layering for the parallel path.
 //! - `validate` — `validate_full_block` and `validate_full_block_parallel_impl`
 //!   (+ its production wrappers), kept together deliberately: these are
@@ -26,6 +27,7 @@ mod fork_vote;
 mod interlinks;
 mod layering;
 mod overlay;
+mod shared_boxes;
 mod size;
 mod validate;
 
@@ -35,6 +37,8 @@ pub use extension::{
 };
 pub use fork_vote::{check_fork_vote_votes_collected_present, validate_fork_vote};
 pub use interlinks::{validate_interlinks, validate_interlinks_with_settings};
+pub use shared_boxes::box_bytes_depend_on_reader;
+pub(crate) use shared_boxes::SharedBoxValues;
 #[cfg(feature = "test-helpers")]
 pub use validate::validate_full_block_parallel_with_costs;
 #[cfg(any(test, feature = "test-helpers"))]

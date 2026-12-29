@@ -45,17 +45,18 @@ impl Version {
         minor: 0,
         patch: 13,
     };
-    /// Reference-node default `scorex.network.appVersion` of Scala 6.0.7, the
-    /// stable release whose consensus and mempool rules this node implements.
+    /// The protocol version this node announces: `scorex.network.appVersion` of
+    /// the newest Scala release whose new rules it contains. Raise it together
+    /// with the rules, as `docs/releasing.md` says. The node's own release is
+    /// part of the agent name.
     ///
-    /// Scala keeps named constants here for activation milestones, then wires
-    /// the advertised handshake version from config. Until we expose the same
-    /// config knob, this is the version our node announces. Scala gates no
-    /// peer behavior on versions above `NIPOPOW`, so this signals parity only.
+    /// Scala 6.0.8 and 6.0.9 compare a peer's version with 4.0.16, 4.0.100,
+    /// 5.0.12 and 5.0.13 only, so among newer versions the number has no effect
+    /// there.
     pub const CURRENT: Self = Self {
         major: 6,
         minor: 0,
-        patch: 7,
+        patch: 9,
     };
 }
 
@@ -922,8 +923,14 @@ mod tests {
     }
 
     #[test]
-    fn advertised_version_is_scala_6_0_7() {
-        assert_eq!(Version::CURRENT.to_string(), "6.0.7");
+    fn announced_version_is_the_scala_release_the_node_follows() {
+        assert_eq!(Version::CURRENT.to_string(), "6.0.9");
+        let followed = format!("new in the Scala node {}", Version::CURRENT);
+        let documented = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../docs/compatibility.md"
+        ));
+        assert!(documented.contains(&followed), "docs/compatibility.md");
     }
 
     #[test]

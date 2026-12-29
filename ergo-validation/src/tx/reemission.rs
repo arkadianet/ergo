@@ -68,32 +68,25 @@ pub fn verify_reemission_spending(
     }
     let token_id = &rules.reemission_token_id;
 
-    // Trigger + burn obligation via the shared [`reemission_obligation_core`], so
-    // consensus and the wallet (builder + balance) compute the burn identically.
-    // Triggered iff, strictly above activation, a non-emission input (value <=
-    // 100K ERG floor) carries the re-emission token; once triggered, `to_burn`
-    // sums the token across ALL inputs. The core subsumes the old
-    // `height < activation_height` short-circuit (it returns not-triggered at or
-    // below activation). Scala's emission-box branch (value > 100K ERG) never sets
-    // the trigger; an emission box's re-emission tokens are governed there instead.
-    let obligation = reemission_obligation_core(
-        resolved_inputs.iter().map(|b| {
-            (
-                b.candidate.value,
-                candidate_token_amount(&b.candidate, token_id),
-            )
-        }),
-        height,
-        rules.activation_height,
-    );
-
-    if !obligation.triggered {
+    // Triggered iff, strictly above activation, an input that is no emission
+    // box (value <= 100K ERG floor) carries the re-emission token. Scala's
+    // emission-box branch (value > 100K ERG) never sets the trigger; an
+    // emission box's re-emission tokens are governed there instead. The same
+    // obligation the wallet computes with [`reemission_obligation_core`].
+    let mut triggered = false;
+    // Total re-emission tokens across ALL inputs must be burned (paid out as
+    // nanoErg to the pay-to-reemission contract). Scala's `sum` wraps.
+    let mut to_burn = 0i64;
+    for input in resolved_inputs {
+        let Some(amount) = token_amount(&input.candidate, token_id)? else {
+            continue;
+        };
+        to_burn = to_burn.wrapping_add(amount);
+        triggered |= height > rules.activation_height && !above_value_floor(input);
+    }
+    if !triggered {
         return Ok(());
     }
-
-    // Total re-emission tokens across ALL inputs must be burned (paid out as
-    // nanoErg to the pay-to-reemission contract).
-    let to_burn: u64 = obligation.to_burn;
 
     // Parse the canonical pay-to-reemission contract once, so outputs can be
     // matched by `ErgoTree` structural equality (Scala semantics) rather than
@@ -114,9 +107,9 @@ pub fn verify_reemission_spending(
     // re-emission token (Scala's `require(!out.tokens.contains(...))` fires
     // for every output, before the burn-condition check), and accumulate the
     // ERG paid to the pay-to-reemission contract.
-    let mut sent_to_reemission: u64 = 0;
+    let mut sent_to_reemission = 0i64;
     for out in &tx.output_candidates {
-        if candidate_token_amount(out, token_id) > 0 {
+        if token_amount(out, token_id)?.is_some() {
             return Err(ValidationError::ReemissionRulesViolated(
                 "an output carries the re-emission token (it must be burned)".to_string(),
             ));
@@ -129,7 +122,7 @@ pub fn verify_reemission_spending(
         // keeps.
         if out.ergo_tree_bytes().first().copied() == pay2r_header && *out.ergo_tree() == pay2r_tree
         {
-            sent_to_reemission = sent_to_reemission.saturating_add(out.value);
+            sent_to_reemission = sent_to_reemission.wrapping_add(out.value as i64);
         }
     }
 
@@ -161,10 +154,7 @@ fn verify_emission_allocation(
             .any(|t| t.token_id.as_bytes() == &emission.emission_nft_id)
     };
     let mut expected_emission_tree = None;
-    for input in inputs
-        .iter()
-        .filter(|b| b.candidate.value > EMISSION_BOX_VALUE_FLOOR)
-    {
+    for input in inputs.iter().filter(|b| above_value_floor(b)) {
         let activation_input = height == rules.activation_height;
         // Match Scala's short-circuit order: input(1) is read only if this
         // input lacks the NFT and the block is at activation.
@@ -176,10 +166,13 @@ fn verify_emission_allocation(
             } else {
                 input
             };
-            let amount_in = candidate_token_amount(&source.candidate, &rules.reemission_token_id);
+            let amount = |c: &ErgoBoxCandidate| {
+                token_amount(c, &rules.reemission_token_id).map(Option::unwrap_or_default)
+            };
+            let amount_in = amount(&source.candidate)?;
             let emission_out = tx.output_candidates.first().ok_or_else(fail)?;
             let rewards_out = tx.output_candidates.get(1).ok_or_else(fail)?;
-            if amount_in == 0
+            if amount_in <= 0
                 || emission_out
                     .tokens
                     .first()
@@ -191,12 +184,12 @@ fn verify_emission_allocation(
             {
                 return Err(fail());
             }
-            let emission_amount = candidate_token_amount(emission_out, &rules.reemission_token_id);
-            let rewards_amount = candidate_token_amount(rewards_out, &rules.reemission_token_id);
+            let emission_amount = amount(emission_out)?;
+            let rewards_amount = amount(rewards_out)?;
             // Scala Long addition wraps; preserve that behavior deliberately
             // for consensus, including token totals beyond Long.MaxValue.
             if amount_in != emission_amount.wrapping_add(rewards_amount)
-                || rewards_amount
+                || rewards_amount as u64
                     != ergo_chain_spec::reemission_for_height(
                         height,
                         &emission.monetary,
@@ -237,15 +230,27 @@ fn verify_emission_allocation(
     Ok(())
 }
 
-/// Sum the amount of `token_id` held by a box candidate. Within a valid box
-/// token ids are unique, so this is a single matching entry's amount; the
-/// sum is defensive against a degenerate duplicate-id box.
-fn candidate_token_amount(c: &ErgoBoxCandidate, token_id: &[u8; 32]) -> u64 {
-    c.tokens
-        .iter()
-        .filter(|t| t.token_id.as_bytes() == token_id)
-        .map(|t| t.amount)
-        .fold(0u64, |acc, v| acc.saturating_add(v))
+/// Whether an input is treated as a candidate emission box. The reference
+/// compares the value as a `Long`.
+fn above_value_floor(input: &ErgoBox) -> bool {
+    input.candidate.value as i64 > EMISSION_BOX_VALUE_FLOOR as i64
+}
+
+/// The amount of `token_id` a box holds, `None` when it does not name the
+/// token. Scala reads it from `ErgoBoxCandidate.tokens`, which adds the
+/// amounts of every token of the box as `Long` with `addExact`, so a sum of any
+/// of them that overflows fails the rule.
+/// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/org/ergoplatform/ErgoBoxCandidate.scala#L104-L115>
+fn token_amount(c: &ErgoBoxCandidate, token_id: &[u8; 32]) -> Result<Option<i64>, ValidationError> {
+    if let [token] = &c.tokens[..] {
+        return Ok((token.token_id.as_bytes() == token_id).then_some(token.amount as i64));
+    }
+    let sums = super::monetary::token_sums([c]).map_err(|_| {
+        ValidationError::ReemissionRulesViolated("a sum of token amounts is out of range".into())
+    })?;
+    Ok(sums
+        .get(&ergo_ser::token::TokenId::from_bytes(*token_id))
+        .copied())
 }
 
 #[cfg(test)]
@@ -589,26 +594,25 @@ mod tests {
     #[test]
     fn pay_to_reemission_matched_structurally_not_by_bytes() {
         // GENUINE byte-distinct-but-structurally-equal pay-to-reemission output.
-        // The pay2r tree carries the size bit; the declared body size is an
-        // upper bound, and both Scala and our reader accept trailing slack
-        // inside the size region. So bumping the size by one and appending a
-        // slack byte yields DIFFERENT bytes that parse to the IDENTICAL
-        // ErgoTree (same header byte, constants, root). Scala counts it
+        // The pay2r tree carries the size bit, and both Scala and our reader
+        // accept its size written in more bytes than it takes. That yields
+        // DIFFERENT bytes that parse to the IDENTICAL ErgoTree (same header
+        // byte, constants, root). Scala counts it
         // (`out.ergoTree == payToReemissionContract`); a raw-byte comparison
         // would not, wrongly rejecting a tx Scala accepts (reject-valid). The
         // structural match must accept it.
         let mut p2r = pay2r_bytes();
         assert_eq!(p2r[0], 0x19, "pay2r canonical header has the size bit");
         assert!(p2r[1] < 0x7f, "single-byte size VLQ assumed");
-        p2r[1] += 1; // declared body size + 1
-        p2r.push(0x00); // trailing slack byte inside the size region
+        p2r[1] |= 0x80; // the size goes on in a second byte,
+        p2r.insert(2, 0x00); // which adds nothing to it
 
         let inputs = vec![input_box(3_000_000_000, vec![reemission_token(7)])];
         let t = tx(vec![
             candidate(2_999_999_993, &other_bytes(), vec![]),
             candidate(7, &p2r, vec![]),
         ]);
-        // Sanity: the slack encoding is genuinely byte-distinct from canonical.
+        // Sanity: the longer encoding is genuinely byte-distinct from canonical.
         assert_ne!(p2r, pay2r_bytes());
         assert!(verify_reemission_spending(&t, &inputs, ACTIVATION + 1, &rules()).is_ok());
     }

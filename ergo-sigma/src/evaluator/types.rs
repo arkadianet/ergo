@@ -1,11 +1,17 @@
 use ergo_primitives::cost::{CostError, JitCostError};
 use ergo_ser::opcode::Expr;
 use ergo_ser::register::RegisterValue;
-use ergo_ser::sigma_type::SigmaType;
+use ergo_ser::sigma_type::{SigmaType, TypeRef};
 
+pub(crate) use super::deep::EvalDepth;
+pub use super::items::{Boxed, Items};
+use super::items::{Layout, Picking, Summary};
+pub use super::lowered::InlineBox;
 pub use super::prim_coll::PrimColl;
 use ergo_ser::sigma_value::SigmaBoolean;
 use num_traits::Zero;
+use std::rc::Rc;
+use std::sync::Arc;
 use thiserror::Error;
 
 /// Box representation for evaluation — covers both inputs and outputs.
@@ -45,6 +51,21 @@ pub struct EvalBox {
     pub lazy_vals: std::sync::Arc<EvalBoxLazyVals>,
 }
 
+/// Where a box value stored with a box is found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum StoredValueRef {
+    /// Additional register, 0 = R4.
+    Register(usize),
+    /// Variable in the context extension of the input that spends the box.
+    Variable(u8),
+}
+
+/// Lazy values of the box values stored with a box, in the order they appear
+/// in the stored value. sigma-state keeps each box value as one object. Here
+/// each read builds the value again and takes its lazy values from this store.
+pub type StoredBoxValues =
+    std::collections::BTreeMap<StoredValueRef, Vec<std::sync::Arc<EvalBoxLazyVals>>>;
+
 /// Per-register source carriers cached by the deserialize-substitution path.
 pub type DeserializeRegisterByteCache = [[std::sync::OnceLock<Option<Vec<u8>>>; 6]; 2];
 
@@ -69,6 +90,8 @@ pub struct EvalBoxLazyVals {
     /// SHeader/SOption gates differ between them. Only success is recorded:
     /// a failure aborts the script, so a register read never repeats it.
     pub registers_materialized: [std::sync::OnceLock<()>; 2],
+    /// Filled when a script reads a stored box value.
+    pub stored_boxes: std::sync::Mutex<StoredBoxValues>,
 }
 
 impl EvalBoxLazyVals {
@@ -551,7 +574,7 @@ pub enum Value {
     Short(i16),
     Int(i32),
     Long(i64),
-    BigInt(num_bigint::BigInt),
+    BigInt(Rc<num_bigint::BigInt>),
     /// SUnsignedBigInt — Sigma 6.0 / v3 type. The wrapped `BigInt`
     /// must satisfy `0 <= n < 2^256`. The carrier type stays
     /// `num_bigint::BigInt` (not `BigUint`) so unsigned ↔ signed
@@ -567,7 +590,7 @@ pub enum Value {
     /// `multiplyMod`, `plusMod`, `modInverse` is only valid on this
     /// variant. Aliasing through `Value::BigInt` would silently
     /// accept negatives and miss the v6 method table.
-    UnsignedBigInt(num_bigint::BigInt),
+    UnsignedBigInt(Rc<num_bigint::BigInt>),
     Bool(bool),
     /// SString — UTF-8 string. Rare in scripts (mostly compile-time), but
     /// kept as a distinct carrier rather than lowered to `Coll[Byte]` so
@@ -575,8 +598,8 @@ pub enum Value {
     /// `SGlobal.serialize`, whose Scala cost model charges SString (length
     /// via putUInt-no-info, 0 cost) strictly less than `Coll[Byte]` (length
     /// via putUShort, 3 cost); aliasing to `Coll[Byte]` would over-charge.
-    Str(String),
-    SigmaProp(SigmaBoolean),
+    Str(Rc<str>),
+    SigmaProp(Arc<SigmaBoolean>),
     /// Real fixed-arity heterogeneous tuple from `STuple` types.
     /// A pair is a `Tuple2` in the reference and no collection; every
     /// other arity is a `Coll[Any]` there, so collection operations
@@ -584,7 +607,7 @@ pub enum Value {
     /// Constructed by `binding.rs` (`Tuple` opcode) and by
     /// `helpers.rs::sigma_to_value`'s `STuple` arm. NEVER use for
     /// "boxed-element `Coll[X]`"; use `CollGeneric` for that.
-    Tuple(Vec<Value>),
+    Tuple(Items),
     /// Boxed-element `Coll[X]` for non-primitive element types
     /// (Coll of tuple, Coll of Box-like via `CollBox`, etc.). The
     /// element variants inside `Vec<Value>` carry their own runtime
@@ -603,26 +626,26 @@ pub enum Value {
     /// element type — check uses `elem_type` directly) and
     /// serialized back by `value_to_typed_sigma` (inverse of the
     /// `sigma_to_value` `SColl(non-primitive)` fallback).
-    CollGeneric(CollItems, Box<SigmaType>),
+    CollGeneric(CollItems, TypeRef),
     /// Pre-JIT pair representation: visible zipped items and element type,
     /// plus untruncated columns for PairOfCols. None denotes a mapped Tuple2
     /// array, whose nonempty append fails in concatArrays_v4.
-    CollLegacyPair(CollItems, Box<SigmaType>, Option<Box<(Value, Value)>>),
+    CollLegacyPair(CollItems, TypeRef, Option<Rc<(Value, Value)>>),
     CollBool(PrimColl<bool>),
     CollBytes(PrimColl<u8>),
-    /// Token collection: Vec<(token_id_bytes, amount)> — opaque, only supports EQ
-    Tokens(Vec<([u8; 32], u64)>),
+    /// Token collection: (token_id_bytes, amount) items — opaque, only supports EQ
+    Tokens(PrimColl<([u8; 32], u64)>),
     CollInt(PrimColl<i32>),
     CollLong(PrimColl<i64>),
     /// Typed `Coll[Short]` carrier. Previously `SColl(SShort)` fell through
     /// to `Value::Tuple`, losing element kind at runtime.
     CollShort(PrimColl<i16>),
-    CollSigmaProp(Vec<SigmaBoolean>),
+    CollSigmaProp(PrimColl<Arc<SigmaBoolean>>),
     /// Typed Coll[Box] — preserves element type even when empty.
     /// Elements are BoxRef or SelfBox values.
-    CollBox(Vec<Value>),
+    CollBox(CollItems),
     GroupElement([u8; 33]),
-    Opt(Option<Box<Value>>),
+    Opt(Option<Boxed>),
     SelfBox,
     BoxRef {
         source: BoxSource,
@@ -637,95 +660,84 @@ pub enum Value {
     /// SPreHeader — carrier for PreHeader field access.
     PreHeader,
     /// Inline box constant — parsed from OpaqueBoxBytes in SBox constants.
-    InlineBox(Box<EvalBox>),
+    InlineBox(Rc<InlineBox>),
     /// AvlTree constant — opaque data for register/constant storage.
-    AvlTree(ergo_ser::sigma_value::AvlTreeData),
-    /// An AvlTree whose digest is not a `Coll[Byte]`. `updateDigest` stores
-    /// its argument unread (`CAvlTree.updateDigest`), so the reference's tree
-    /// can hold any collection there. The tree's other fields are read as
-    /// usual and `.digest` returns the stored collection; every operation that
-    /// needs the digest as bytes fails, as the reference's cast does. The
-    /// tree's own `digest` field is unused.
-    AvlTreeAnyDigest(Box<(ergo_ser::sigma_value::AvlTreeData, Value)>),
+    AvlTree(Rc<ergo_ser::sigma_value::AvlTreeData>),
+    /// An AvlTree that holds as its digest the collection `updateDigest` was
+    /// given, as the reference's `CAvlTree` does. An operation that needs the
+    /// digest as bytes takes them from it (`avl::with_own_digest`). The tree's
+    /// own `digest` field is unused.
+    AvlTreeAnyDigest(Rc<(ergo_ser::sigma_value::AvlTreeData, Value)>),
     /// SHeader — block header for CONTEXT.headers property access.
-    Header(Box<EvalHeader>),
+    Header(Rc<EvalHeader>),
     /// `Coll[Header]` — typed collection of headers.
-    CollHeader(Vec<EvalHeader>),
-    /// Function closure — captured environment + parameter IDs/types + body.
-    /// Not comparable (Ergo does not support function equality).
-    /// Uses Rc for cheap cloning in collection operations.
-    Func {
-        captured_env: std::rc::Rc<Env>,
-        params: Vec<u32>,
-        /// Parameter types from FuncValue IR (used for type inference on empty maps).
-        param_types: Vec<(u32, Option<SigmaType>)>,
-        body: std::rc::Rc<Expr>,
-    },
+    CollHeader(PrimColl<Rc<EvalHeader>>),
+    /// Function closure. Not comparable (Ergo does not support function
+    /// equality).
+    Func(Rc<Closure>),
+}
+
+/// A function value: captured environment, parameter ids and types, and body.
+#[derive(Debug)]
+pub struct Closure {
+    pub captured_env: Env,
+    pub params: Vec<u32>,
+    /// Parameter types from FuncValue IR (used for type inference on empty maps).
+    pub param_types: Rc<[(u32, Option<SigmaType>)]>,
+    pub body: Rc<Expr>,
 }
 
 /// The items of a boxed-element collection (`CollGeneric`, `CollLegacyPair`).
 ///
 /// A JIT `zip` result keeps its two columns, as the reference's `PairOfCols`
 /// does, and builds the `(a, b)` tuples only when they are read:
-/// [`CollItems::len`], [`CollItems::item`] and [`CollItems::slice`] work on
-/// the columns, and every other read (`Deref` to `Vec<Value>`) materializes
-/// the tuples once. The materialized items are exactly those of
-/// `collection_to_values(left)` zipped with `collection_to_values(right)`,
-/// so element shapes and every result are unchanged; only the work done
-/// for a zip that is merely sized, indexed or sliced shrinks.
+/// [`CollItems::len`], [`CollItems::item`], [`CollItems::each`] and
+/// [`CollItems::slice`] work on the columns, and every other read (`Deref` to
+/// a slice) materializes the tuples once. The materialized items are exactly
+/// those of `collection_to_values(left)` zipped with
+/// `collection_to_values(right)`, so element shapes and every result are
+/// unchanged; only the work done for a zip that is merely sized, indexed or
+/// sliced shrinks.
+///
+/// A slice shares the storage of its source.
+#[derive(Clone)]
 pub struct CollItems {
-    /// Shared, so a clone of a materialized collection costs a reference
-    /// count; a write through `DerefMut` copies the items first when they
-    /// are shared.
-    items: std::cell::OnceCell<std::rc::Rc<Vec<Value>>>,
-    /// Set while the items are the pairs of two columns; `items` is then a
-    /// cache. `None` means `items` is always initialized.
-    zip: Option<ZipView>,
-    /// Pairs the reference holds in one array of `Tuple2` (the result of
-    /// `map`) rather than in two columns (`PairOfCols`).
-    one_array: bool,
+    /// The items, their places in other lists, or the two columns whose rows
+    /// they are.
+    store: Items,
+    /// The items are rows `from..from + len` of the storage.
+    from: u32,
+    len: u32,
+    /// How the reference holds these pairs, where that is not two columns.
+    one_array: Option<Rc<OneArray>>,
+}
+
+/// Pairs the reference holds in one array of `Tuple2` (the result of `map`)
+/// rather than in two columns (`PairOfCols`).
+struct OneArray {
     /// The pair type such a collection was built at (the mapper's declared
     /// result type), when it is known exactly. The reference checks each
     /// component against it when it splits the pairs into two columns.
-    declared_pair: Option<std::rc::Rc<SigmaType>>,
+    declared_pair: Option<SigmaType>,
 }
 
-/// Rows `from..from + len` of two collection columns (each a carrier
-/// `fast_len` accepts and at least `from + len` long).
-#[derive(Clone)]
-struct ZipView {
-    columns: std::rc::Rc<(Value, Value)>,
-    from: usize,
-    len: usize,
-}
-
-impl ZipView {
-    fn item(&self, i: usize) -> Option<Value> {
-        if i >= self.len {
-            return None;
-        }
-        let (left, right) = &*self.columns;
-        let row = self.from + i;
-        let a = crate::evaluator::helpers::fast_element(left, row)?;
-        let b = crate::evaluator::helpers::fast_element(right, row)?;
-        Some(Value::Tuple(vec![a, b]))
-    }
-
-    fn materialize(&self) -> Vec<Value> {
-        (0..self.len)
-            .map(|i| self.item(i).expect("zip columns cover every row"))
-            .collect()
-    }
+fn row_count(len: usize) -> u32 {
+    u32::try_from(len).expect("a collection holds fewer than 2^32 items")
 }
 
 impl CollItems {
     /// Items held as a vector.
     pub fn new(items: Vec<Value>) -> Self {
+        Self::shared(items.into())
+    }
+
+    /// The values of `store` as items, sharing them.
+    pub(crate) fn shared(store: Items) -> Self {
         Self {
-            items: std::cell::OnceCell::from(std::rc::Rc::new(items)),
-            zip: None,
-            one_array: false,
-            declared_pair: None,
+            from: 0,
+            len: row_count(store.len()),
+            store,
+            one_array: None,
         }
     }
 
@@ -733,172 +745,276 @@ impl CollItems {
     /// demand. Both must be carriers `fast_len` accepts, at least `len`
     /// long.
     pub(crate) fn zip(left: Value, right: Value, len: usize) -> Self {
+        Self::in_layout(left, right, len, Layout::Columns)
+    }
+
+    /// As [`Self::zip`] for pairs the reference does not hold in these two
+    /// columns: they are stored so to take less memory, and
+    /// [`Self::columns`] does not show them.
+    pub(crate) fn packed(left: Value, right: Value, len: usize) -> Self {
+        Self::in_layout(left, right, len, Layout::PackedColumns)
+    }
+
+    fn in_layout(left: Value, right: Value, len: usize, layout: Layout) -> Self {
         debug_assert!(crate::evaluator::helpers::fast_len(&left).is_some_and(|n| n >= len));
         debug_assert!(crate::evaluator::helpers::fast_len(&right).is_some_and(|n| n >= len));
         Self {
-            items: std::cell::OnceCell::new(),
-            zip: Some(ZipView {
-                columns: std::rc::Rc::new((left, right)),
-                from: 0,
-                len,
-            }),
-            one_array: false,
-            declared_pair: None,
+            store: Items::columns(left, right, layout),
+            from: 0,
+            len: row_count(len),
+            one_array: None,
         }
     }
 
     /// Number of items, without materializing a zip.
     pub fn len(&self) -> usize {
-        match (&self.zip, self.items.get()) {
-            (_, Some(items)) => items.len(),
-            (Some(zip), None) => zip.len,
-            (None, None) => unreachable!("CollItems without items or columns"),
-        }
+        self.len as usize
     }
 
     /// Whether there are no items, without materializing a zip.
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.len == 0
+    }
+
+    fn holds_columns(&self) -> bool {
+        self.store.layout() != Layout::List
+    }
+
+    /// Item `i`, borrowed where it is stored, without materializing a zip.
+    pub(crate) fn peek(&self, i: usize) -> Option<std::borrow::Cow<'_, Value>> {
+        if self.holds_columns() {
+            return self.item(i).map(std::borrow::Cow::Owned);
+        }
+        (i < self.len())
+            .then(|| self.store.peek(self.from as usize + i))
+            .flatten()
     }
 
     /// Item `i` (a clone), without materializing a zip.
     pub fn item(&self, i: usize) -> Option<Value> {
-        match (&self.zip, self.items.get()) {
-            (_, Some(items)) => items.get(i).cloned(),
-            (Some(zip), None) => zip.item(i),
-            (None, None) => unreachable!("CollItems without items or columns"),
+        if i >= self.len() {
+            return None;
+        }
+        let row = self.from as usize + i;
+        if !self.holds_columns() {
+            return self.store.item(row);
+        }
+        // Columns nest a few levels at most (`check_pair_depth`).
+        let a = crate::evaluator::helpers::fast_element(&self.store[0], row)?;
+        let b = crate::evaluator::helpers::fast_element(&self.store[1], row)?;
+        Some(Value::Tuple(Items::pair(a, b)))
+    }
+
+    /// The items one by one, without materializing a zip.
+    pub fn each(&self) -> impl Iterator<Item = Value> + '_ {
+        (0..self.len()).map(|i| self.item(i).expect("an item for every index"))
+    }
+
+    /// Items `from..until` (clamped, `from <= until`), sharing the storage.
+    pub fn slice(&self, from: usize, until: usize) -> Self {
+        let from = from.min(self.len());
+        let until = until.min(self.len()).max(from);
+        // One item does not keep its whole source.
+        if until - from <= 1 && self.len() > 1 && !self.holds_columns() {
+            return Self {
+                one_array: self.one_array.clone(),
+                ..Self::new((from..until).filter_map(|i| self.item(i)).collect())
+            };
+        }
+        Self {
+            store: self.store.clone(),
+            from: self.from + from as u32,
+            len: (until - from) as u32,
+            one_array: self.one_array.clone(),
         }
     }
 
-    /// Items `from..until` (clamped, `from <= until`); a zip stays a view of
-    /// its columns.
-    pub fn slice(&self, from: usize, until: usize) -> Self {
-        let len = self.len();
-        let from = from.min(len);
-        let until = until.min(len).max(from);
-        match (&self.zip, self.items.get()) {
-            (Some(zip), None) => Self {
-                items: std::cell::OnceCell::new(),
-                zip: Some(ZipView {
-                    columns: zip.columns.clone(),
-                    from: zip.from + from,
-                    len: until - from,
-                }),
-                one_array: self.one_array,
-                declared_pair: self.declared_pair.clone(),
-            },
-            _ => Self {
-                one_array: self.one_array,
-                declared_pair: self.declared_pair.clone(),
-                ..Self::new(self[from..until].to_vec())
-            },
-        }
+    /// The items with item `index`, which must exist, replaced.
+    pub(crate) fn with_item(self, index: usize, item: Value) -> Self {
+        let one_array = self.one_array.clone();
+        // A list nothing else holds is changed in place.
+        let own = !self.holds_columns() && !self.store.is_picked() && !self.store.is_shared();
+        let gathered = (!own).then(|| {
+            crate::evaluator::helpers::concat_pairs(&[
+                &self.slice(0, index),
+                &Self::new(vec![item.clone()]),
+                &self.slice(index + 1, self.len()),
+            ])
+        });
+        let items = gathered.flatten().unwrap_or_else(|| {
+            let mut items = self.into_vec();
+            items[index] = item;
+            Self::new(items)
+        });
+        Self { one_array, ..items }
     }
 
     /// The same items, held in one array of pairs.
     pub(crate) fn in_one_array(mut self) -> Self {
-        self.one_array = true;
+        self.one_array = Some(Rc::new(OneArray {
+            declared_pair: None,
+        }));
         self
     }
 
     /// Whether the reference holds these pairs in one array.
     pub(crate) fn is_one_array(&self) -> bool {
-        self.one_array
+        self.one_array.is_some()
     }
 
     /// Record the pair type these one-array pairs were built at.
     pub(crate) fn with_declared_pair(mut self, tpe: SigmaType) -> Self {
-        self.declared_pair = Some(std::rc::Rc::new(tpe));
+        if self.one_array.is_some() {
+            self.one_array = Some(Rc::new(OneArray {
+                declared_pair: Some(tpe),
+            }));
+        }
         self
     }
 
     /// The pair type these one-array pairs were built at, when known.
     pub(crate) fn declared_pair(&self) -> Option<&SigmaType> {
-        self.declared_pair.as_deref().filter(|_| self.one_array)
+        self.one_array.as_ref()?.declared_pair.as_ref()
     }
 
     /// The same items, held as two columns again (the reference's rebuild of
     /// one-array pairs is a `PairOfCols`).
     pub(crate) fn in_columns(mut self) -> Self {
-        self.one_array = false;
-        self.declared_pair = None;
+        self.one_array = None;
         self
     }
 
     /// The two columns these pairs were zipped from, when they are still
     /// held that way.
     pub(crate) fn columns(&self) -> Option<(&Value, &Value)> {
-        self.zip.as_ref().map(|z| (&z.columns.0, &z.columns.1))
+        (self.store.layout() == Layout::Columns).then(|| (&self.store[0], &self.store[1]))
     }
 
-    /// Whether the items exist as a vector (always, except for a zip that
+    /// The same rows of two other columns, which hold the same items.
+    pub(crate) fn with_columns(&self, left: Value, right: Value) -> Self {
+        Self {
+            store: Items::columns(left, right, self.store.layout()),
+            from: self.from,
+            len: self.len,
+            one_array: self.one_array.clone(),
+        }
+    }
+
+    /// Two columns whose rows are the items, however the reference holds
+    /// them, with the first row to read.
+    pub(crate) fn stored_columns(&self) -> Option<(&Value, &Value, usize)> {
+        self.holds_columns()
+            .then(|| (&self.store[0], &self.store[1], self.from as usize))
+    }
+
+    /// Identity of the storage and the items shown of it.
+    pub(crate) fn view(&self) -> (usize, u32, u32) {
+        (self.store.addr(), self.from, self.len)
+    }
+
+    /// The items as a slice of the storage, where it holds each of them.
+    pub(crate) fn stored_list(&self) -> Option<&[Value]> {
+        (!self.holds_columns() && self.store.compact_types().is_none() && !self.store.is_picked())
+            .then(|| &self.store.stored()[self.from as usize..][..self.len()])
+    }
+
+    /// The items of `parts`, none of which holds columns, one after the other,
+    /// or those at `rows` of them. A large list keeps places in the lists the
+    /// items are stored in and not a copy of each.
+    pub(crate) fn gathered(parts: &[&Self], rows: Option<&[u32]>) -> Self {
+        let stores: Vec<_> = parts
+            .iter()
+            .map(|part| (&part.store, part.from as usize, part.len()))
+            .collect();
+        if let Some(picked) = Picking::list(&stores, rows) {
+            return Self::shared(picked);
+        }
+        let Some(rows) = rows else {
+            let len = parts.iter().map(|part| part.len()).sum();
+            let mut items = Vec::with_capacity(len);
+            for part in parts {
+                match part.stored_list() {
+                    Some(list) => items.extend_from_slice(list),
+                    None => items.extend(part.each()),
+                }
+            }
+            return Self::new(items);
+        };
+        let ends: Vec<usize> = parts
+            .iter()
+            .scan(0, |end, part| {
+                *end += part.len();
+                Some(*end)
+            })
+            .collect();
+        let item = |row: &u32| {
+            let row = *row as usize;
+            let part = ends.partition_point(|end| *end <= row);
+            parts[part].item(row - part.checked_sub(1).map_or(0, |j| ends[j]))
+        };
+        Self::new(
+            rows.iter()
+                .map(|row| item(row).expect("a row of the parts"))
+                .collect(),
+        )
+    }
+
+    /// The storage, where the items are all of a tuple's.
+    pub(crate) fn whole_store(&self) -> Option<&Items> {
+        let whole = !self.holds_columns() && self.len() == self.store.len();
+        (whole && !self.store.is_picked()).then_some(&self.store)
+    }
+
+    /// The shared storage.
+    pub(crate) fn store(&self) -> &Items {
+        &self.store
+    }
+
+    pub(crate) fn summary(&self) -> Summary {
+        self.store.summary()
+    }
+
+    /// Whether the items exist as a slice (always, except for a zip that
     /// has not been read element by element).
     #[cfg(test)]
     pub(crate) fn is_materialized(&self) -> bool {
-        self.items.get().is_some()
+        !self.holds_columns() || self.store.has_rows()
     }
 
     /// The items as a vector, materializing a zip.
-    pub fn into_vec(mut self) -> Vec<Value> {
-        let zip = self.zip.take();
-        match self.items.take() {
-            Some(items) => {
-                std::rc::Rc::try_unwrap(items).unwrap_or_else(|shared| (*shared).clone())
-            }
-            None => zip
-                .expect("CollItems without items or columns")
-                .materialize(),
+    pub fn into_vec(self) -> Vec<Value> {
+        if self.holds_columns() {
+            return self.each().collect();
         }
+        if self.len() < self.store.len() || self.store.is_picked() {
+            return self.each().collect();
+        }
+        self.store.into_vec()
     }
 }
 
 impl std::ops::Deref for CollItems {
-    type Target = Vec<Value>;
-    fn deref(&self) -> &Vec<Value> {
-        self.items.get_or_init(|| {
-            std::rc::Rc::new(
-                self.zip
-                    .as_ref()
-                    .expect("CollItems without items or columns")
-                    .materialize(),
-            )
-        })
-    }
-}
-
-impl std::ops::DerefMut for CollItems {
-    fn deref_mut(&mut self) -> &mut Vec<Value> {
-        if let Some(zip) = self.zip.take() {
-            if self.items.get().is_none() {
-                let _ = self.items.set(std::rc::Rc::new(zip.materialize()));
-            }
-        }
-        std::rc::Rc::make_mut(
-            self.items
-                .get_mut()
-                .expect("CollItems without items or columns"),
-        )
-    }
-}
-
-impl Clone for CollItems {
-    fn clone(&self) -> Self {
-        match &self.zip {
-            // A zip clones its column handle, not the materialized pairs.
-            Some(zip) => Self {
-                items: std::cell::OnceCell::new(),
-                zip: Some(zip.clone()),
-                one_array: self.one_array,
-                declared_pair: self.declared_pair.clone(),
-            },
-            // Materialized items are shared with the clone.
-            None => Self {
-                items: self.items.clone(),
-                zip: None,
-                one_array: self.one_array,
-                declared_pair: self.declared_pair.clone(),
-            },
-        }
+    type Target = [Value];
+    fn deref(&self) -> &[Value] {
+        let all = if self.holds_columns() {
+            self.store.rows(|| {
+                // Every row this storage can show is built once for all views.
+                let rows = [&self.store[0], &self.store[1]]
+                    .into_iter()
+                    .filter_map(crate::evaluator::helpers::fast_len)
+                    .min()
+                    .unwrap_or(0);
+                Self {
+                    from: 0,
+                    len: row_count(rows),
+                    ..self.clone()
+                }
+                .into_vec()
+            })
+        } else {
+            &self.store[..]
+        };
+        &all[self.from as usize..][..self.len()]
     }
 }
 
@@ -910,7 +1026,10 @@ impl std::fmt::Debug for CollItems {
 
 impl PartialEq for CollItems {
     fn eq(&self, other: &Self) -> bool {
-        **self == **other
+        crate::evaluator::helpers::structurally_equal(
+            &Value::CollGeneric(self.clone(), SigmaType::SAny.into()),
+            &Value::CollGeneric(other.clone(), SigmaType::SAny.into()),
+        )
     }
 }
 
@@ -948,11 +1067,11 @@ impl Value {
     /// ([`PrimColl::generic`]). Other values are unchanged.
     pub(crate) fn into_generic_array(self) -> Value {
         match self {
-            Value::CollBytes(c) => Value::CollBytes(PrimColl::generic(c.into_vec())),
-            Value::CollShort(c) => Value::CollShort(PrimColl::generic(c.into_vec())),
-            Value::CollInt(c) => Value::CollInt(PrimColl::generic(c.into_vec())),
-            Value::CollLong(c) => Value::CollLong(PrimColl::generic(c.into_vec())),
-            Value::CollBool(c) => Value::CollBool(PrimColl::generic(c.into_vec())),
+            Value::CollBytes(c) => Value::CollBytes(c.into_generic()),
+            Value::CollShort(c) => Value::CollShort(c.into_generic()),
+            Value::CollInt(c) => Value::CollInt(c.into_generic()),
+            Value::CollLong(c) => Value::CollLong(c.into_generic()),
+            Value::CollBool(c) => Value::CollBool(c.into_generic()),
             other => other,
         }
     }
@@ -960,6 +1079,23 @@ impl Value {
 
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Value::Tuple(_), Value::Tuple(_))
+            | (Value::Opt(_), Value::Opt(_))
+            | (Value::AvlTreeAnyDigest(_), Value::AvlTreeAnyDigest(_))
+            | (
+                Value::CollGeneric(..) | Value::CollLegacyPair(..),
+                Value::CollGeneric(..) | Value::CollLegacyPair(..),
+            ) => crate::evaluator::helpers::structurally_equal(self, other),
+            _ => self.same_leaf(other),
+        }
+    }
+}
+
+impl Value {
+    /// `PartialEq` of two values that are not both of one kind that holds
+    /// other values.
+    pub(crate) fn same_leaf(&self, other: &Self) -> bool {
         match (self, other) {
             (Value::Unit, Value::Unit) => true,
             (Value::Byte(a), Value::Byte(b)) => a == b,
@@ -982,7 +1118,6 @@ impl PartialEq for Value {
             (Value::Str(a), Value::Str(b)) => a == b,
             (Value::CollShort(a), Value::CollShort(b)) => a == b,
             (Value::SigmaProp(a), Value::SigmaProp(b)) => a == b,
-            (Value::Tuple(a), Value::Tuple(b)) => a == b,
             (Value::CollBool(a), Value::CollBool(b)) => a == b,
             (Value::CollBytes(a), Value::CollBytes(b)) => a == b,
             // Cross-type CollBytes == CollInt equality is intentionally
@@ -993,16 +1128,6 @@ impl PartialEq for Value {
             // through the identity path, and any genuine cross-type
             // compare is a legitimate type error.
             (Value::Tokens(a), Value::Tokens(b)) => a == b,
-            // Element-type field is intentionally NOT compared:
-            // semantic equality is by elements, so two CollGenerics
-            // tagged with structurally-different but elementwise-
-            // compatible types (e.g. an empty `Coll[Tuple]` carrier
-            // built two different ways) still compare equal when
-            // their `items` match.
-            (
-                Value::CollGeneric(a, _) | Value::CollLegacyPair(a, _, _),
-                Value::CollGeneric(b, _) | Value::CollLegacyPair(b, _, _),
-            ) => a == b,
             // Cross-representation: Tokens ↔ CollGeneric of (CollBytes, Long) pairs.
             // Slice/Filter/Map on Tokens produces CollGeneric of Tuple pairs via
             // values_to_collection, but SBox.tokens returns Value::Tokens.
@@ -1027,12 +1152,8 @@ impl PartialEq for Value {
             (Value::CollSigmaProp(a), Value::CollSigmaProp(b)) => a == b,
             (Value::CollBox(a), Value::CollBox(b)) => a == b,
             (Value::GroupElement(a), Value::GroupElement(b)) => a == b,
-            (Value::Opt(a), Value::Opt(b)) => a == b,
             (Value::InlineBox(a), Value::InlineBox(b)) => a.id == b.id,
             (Value::AvlTree(a), Value::AvlTree(b)) => a == b,
-            (Value::AvlTreeAnyDigest(a), Value::AvlTreeAnyDigest(b)) => {
-                same_avl_fields(&a.0, &b.0) && same_digest(&a.1, &b.1)
-            }
             (Value::AvlTree(a), Value::AvlTreeAnyDigest(b))
             | (Value::AvlTreeAnyDigest(b), Value::AvlTree(a)) => {
                 same_avl_fields(a, &b.0) && Value::CollBytes(a.digest.clone().into()) == b.1
@@ -1056,7 +1177,7 @@ impl PartialEq for Value {
             ) => s1 == s2 && i1 == i2,
             (Value::BoxCollection(a), Value::BoxCollection(b)) => a == b,
             // Func is never equal (Ergo has no function equality)
-            (Value::Func { .. }, _) | (_, Value::Func { .. }) => false,
+            (Value::Func(_), _) | (_, Value::Func(_)) => false,
             // Different variants
             _ => false,
         }
@@ -1079,12 +1200,6 @@ pub enum EvalError {
     ArityMismatch { expected: usize, got: usize },
     #[error("cost limit exceeded: {0}")]
     CostExceeded(String),
-    /// The evaluation materialised more collection bytes than the
-    /// thread's [`crate::evaluator::EvalMemoryBudget`] allows. Only
-    /// raised when a caller installed a budget (the API script
-    /// playground); consensus and mempool validation never install one.
-    #[error("evaluation memory budget exceeded: {used} > {limit} bytes")]
-    MemoryBudgetExceeded { used: u64, limit: u64 },
     /// `JitCost` arithmetic overflowed the Scala `Int.MaxValue` bound
     /// (see `ergo_primitives::cost::SCALA_INT_MAX`). Held typed so the
     /// validation boundary can route it to
@@ -1182,9 +1297,9 @@ pub enum EvalError {
         activated_script_version: i8,
     },
     /// A proposition built during evaluation is deeper than the local script
-    /// policy allows (see [`crate::policy`]). Consensus evaluation has no such
-    /// bound, so this error never arises in block validation; it means the
-    /// node declines to relay, include or sign the transaction.
+    /// policy allows (see [`crate::policy`]). Block validation has a bound of
+    /// its own ([`check_sigma_limits`]) and never raises this error; it means
+    /// the node declines to relay, include or sign the transaction.
     #[error("SigmaBoolean tree depth {depth} exceeds the local policy maximum {max}")]
     SigmaTreeDepthPolicy { depth: usize, max: usize },
     /// An AVL+ proof a script verifies reconstructs a taller tree than the
@@ -1193,20 +1308,74 @@ pub enum EvalError {
     /// arises in block validation.
     #[error("AVL proof tree height {height} exceeds the local policy maximum {max}")]
     AvlProofHeightPolicy { height: usize, max: usize },
+    /// The script's types are larger, written out, than the local script
+    /// policy allows (see [`crate::policy`]). Like
+    /// [`Self::SigmaTreeDepthPolicy`] it never arises in block validation.
+    #[error("script types of {size} parts written out exceed the local policy maximum {max}")]
+    TypeSizePolicy { size: u64, max: u64 },
+    /// The evaluation nests deeper than the local script policy allows (see
+    /// [`crate::policy`]). Like [`Self::SigmaTreeDepthPolicy`] it never arises
+    /// in block validation.
+    #[error("script evaluation depth {depth} exceeds the local policy maximum {max}")]
+    EvalDepthPolicy { depth: usize, max: usize },
+    /// The scripts of a transaction need more work than the local script
+    /// policy allows (see [`crate::policy`]). Like
+    /// [`Self::SigmaTreeDepthPolicy`] it never arises in block validation.
+    #[error("script work exceeds the local policy maximum {max}")]
+    WorkPolicy { max: u64 },
+    /// The values of an evaluation hold more memory than the local script
+    /// policy allows. It never arises in block validation either.
+    #[error("script values exceed the local policy maximum of {max} bytes")]
+    MemoryPolicy { max: usize },
 }
 
-/// Apply the local script policy's depth bound, if one is in force on this
-/// thread, to a proposition built during evaluation. Under consensus rules
-/// alone it accepts every depth. Depth is cached on the shared children
-/// graph, so this is O(1) for any tree shape.
-pub fn check_sigma_tree_depth(sb: &SigmaBoolean) -> Result<(), EvalError> {
-    match crate::policy::sigma_tree_depth_bound() {
-        Some(max) if sb.depth() > max => Err(EvalError::SigmaTreeDepthPolicy {
-            depth: sb.depth(),
-            max,
-        }),
-        _ => Ok(()),
+impl From<crate::policy::MeterExceeded> for EvalError {
+    fn from(limit: crate::policy::MeterExceeded) -> Self {
+        match limit {
+            crate::policy::MeterExceeded::Work { max } => Self::WorkPolicy { max },
+            crate::policy::MeterExceeded::Memory { max } => Self::MemoryPolicy { max },
+        }
     }
+}
+
+/// What a compound proposition takes besides one pointer for each child: the
+/// proposition and the header of its list of children, both shared.
+const COMPOUND_BYTES: usize = std::mem::size_of::<SigmaBoolean>() + 96;
+
+/// `SigmaBoolean.checkDepth` and the node count its constructors check, for a
+/// `Cand`, `Cor` or `Cthreshold` a script built and for the proposition a
+/// script ends with. An active local script policy comes first, with the memory
+/// the proposition takes and with a depth bound of its own, so that what it
+/// declines is not taken for an invalid script.
+///
+/// Depth and node count are cached on the shared children graph, so this is
+/// O(1) for any tree shape.
+/// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.10/core/shared/src/main/scala/sigma/data/SigmaBoolean.scala#L27-L61>
+pub fn check_sigma_limits(sb: &SigmaBoolean) -> Result<(), EvalError> {
+    if let SigmaBoolean::Cand(children)
+    | SigmaBoolean::Cor(children)
+    | SigmaBoolean::Cthreshold { children, .. } = sb
+    {
+        let pointers = children.len() * std::mem::size_of::<Arc<SigmaBoolean>>();
+        crate::policy::hold_in_scope(pointers + COMPOUND_BYTES)?;
+    }
+    let depth = sb.depth();
+    if let Some(max) = crate::policy::sigma_tree_depth_bound() {
+        if depth > max {
+            return Err(EvalError::SigmaTreeDepthPolicy { depth, max });
+        }
+    }
+    if !sb.is_within_node_limit() {
+        return Err(EvalError::RuntimeException(
+            "sigma proposition has too many nodes",
+        ));
+    }
+    if depth > ergo_ser::sigma_value::MAX_SIGMA_TREE_DEPTH {
+        return Err(EvalError::RuntimeException(
+            "sigma proposition is nested too deeply",
+        ));
+    }
+    Ok(())
 }
 
 // `?` propagation for the cost API. Both impls preserve the typed
@@ -1230,37 +1399,21 @@ impl From<CostError> for EvalError {
     }
 }
 
-/// Runtime evaluation-depth backstop. Set to the PARSER bound
-/// (`ergo_ser` `MAX_EXPR_DEPTH` = Scala `SigmaConstants.MaxTreeDepth` = 110),
-/// NOT below it: a tree that successfully parsed is at most 110 levels deep, so
-/// this guard never fires for a parser-accepted tree — it only backstops
-/// AST-constructed or deserialize-extended inputs against stack overflow. A
-/// lower value would reject trees the parser (= Scala, which has no runtime
-/// eval-depth limit, only cost) accepts → reject-valid. Scala's deserialize-time
-/// `DeserializeCallDepthExceeded` (also 110) is the analog; keep the guard.
-pub(crate) const MAX_EVAL_DEPTH: usize = 110;
-
 /// Variable environment for let-bindings (ValDef/ValUse).
-pub(crate) type Env = std::collections::HashMap<u32, Value>;
+pub use super::env::Env;
 
-/// Equality of two digests of any collection class. A non-pair tuple is the
-/// same `Coll[Any]` as a generic collection of its items (a slice of it, say).
-fn same_digest(a: &Value, b: &Value) -> bool {
-    fn any_items(v: &Value) -> Option<&[Value]> {
-        match v {
-            Value::Tuple(items) if items.len() != 2 => Some(items),
-            Value::CollGeneric(items, t) if **t == SigmaType::SAny => Some(items),
-            _ => None,
-        }
-    }
-    match (any_items(a), any_items(b)) {
-        (Some(x), Some(y)) => x == y,
-        _ => a == b,
+/// The items of a tree's digest where it is a `Coll[Any]`. A non-pair tuple is
+/// the same collection as a generic one of its items (a slice of it, say).
+pub(crate) fn any_digest_items(digest: &Value) -> Option<CollItems> {
+    match digest {
+        Value::Tuple(items) if items.len() != 2 => Some(CollItems::shared(items.clone())),
+        Value::CollGeneric(items, t) if **t == SigmaType::SAny => Some(items.clone()),
+        _ => None,
     }
 }
 
 /// AvlTree equality on every field except the digest.
-fn same_avl_fields(
+pub(crate) fn same_avl_fields(
     a: &ergo_ser::sigma_value::AvlTreeData,
     b: &ergo_ser::sigma_value::AvlTreeData,
 ) -> bool {

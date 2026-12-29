@@ -37,9 +37,9 @@ use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use ergo_primitives::reader::VlqReader;
-use ergo_ser::ergo_box::{read_ergo_box, serialize_ergo_box};
+use ergo_ser::ergo_box::serialize_ergo_box;
 use ergo_wallet_protocol::chain as wire;
+use ergo_wallet_service::chain::read_chain_box;
 use ergo_wallet_service::{
     AddressHistory, AddressUsage, ChainBlock, ChainBox, ChainClient, ChainClientError, ChainInput,
     ChainOutput, ChainSnapshot, ChainTransaction, CommittedTip, IndexedTransaction,
@@ -58,9 +58,12 @@ const API_KEY_HEADER: &str = "api_key";
 /// so a page's body is roughly twice the blocks it carries, and an unbounded
 /// page would grow with `sync_batch` until it hit this.
 pub const MAX_RESPONSE_BODY_BYTES: usize = 16 * 1024 * 1024;
-/// Transactions per page when reading an address from the node's index. Each
-/// listed transaction carries its full boxes, so a page stays far below the
-/// response cap.
+/// How far a page of a single block may go over that ceiling. There is no
+/// smaller request to fall back to.
+const SINGLE_BLOCK_BODY_FACTOR: usize = 8;
+/// Most transactions per page when reading an address from the node's index.
+/// Each listed transaction carries its full boxes, so a page of large ones is
+/// asked for again with fewer.
 const INDEX_PAGE: usize = 50;
 /// Times an address listing is re-read when the index moves under it.
 const INDEX_READ_ATTEMPTS: usize = 3;
@@ -412,13 +415,20 @@ impl HttpChainClient {
     /// stops a page from being unbounded. A body over the cap is reported as
     /// `PageTooLarge`, naming both numbers; the sync loop retries it with a
     /// smaller page, and terminally only when the page is already one block.
+    /// Such a page may be [`SINGLE_BLOCK_BODY_FACTOR`] times larger.
     fn page_bytes(&self, path: &str, blocks: u32) -> Result<Vec<u8>, ChainClientError> {
         self.outside_runtime(|| {
             let response = self.send(path, None)?;
             if !response.status().is_success() {
                 return Err(self.status_error(response)?);
             }
-            read_page(response, self.max_response_body_bytes, blocks)
+            let limit = if blocks == 1 {
+                self.max_response_body_bytes
+                    .saturating_mul(SINGLE_BLOCK_BODY_FACTOR)
+            } else {
+                self.max_response_body_bytes
+            };
+            read_page(response, limit, blocks)
         })
     }
 
@@ -502,6 +512,7 @@ impl HttpChainClient {
         std::thread::scope(|scope| {
             std::thread::Builder::new()
                 .name("wallet-chain-http".into())
+                .stack_size(ergo_ser::decode_stack::DECODE_THREAD_STACK_BYTES)
                 .spawn_scoped(scope, operation)
                 .map_err(|_| ChainClientError::Transport("HTTP worker could not start".into()))?
                 .join()
@@ -525,26 +536,37 @@ impl HttpChainClient {
         &self,
         path: &str,
     ) -> Result<Option<T>, ChainClientError> {
+        Ok(match self.index_request(path)? {
+            IndexAnswer::Found(value) => Some(value),
+            IndexAnswer::Refused | IndexAnswer::Unusable => None,
+        })
+    }
+
+    fn index_request<T: DeserializeOwned + Send>(
+        &self,
+        path: &str,
+    ) -> Result<IndexAnswer<T>, ChainClientError> {
         self.outside_runtime(|| {
             let response = self.send(path, None)?;
-            let status = response.status();
-            if status.is_success() {
-                let body = read_body(response, self.max_response_body_bytes)
-                    .map_err(ChainClientError::from)?;
-                // A body the daemon cannot read is an index it cannot use.
-                return Ok(parse_json(&body).ok());
-            }
-            if matches!(
-                status,
+            match response.status() {
+                status if status.is_success() => {
+                    match read_body(response, self.max_response_body_bytes) {
+                        // A body the daemon cannot read is an index it cannot
+                        // use.
+                        Ok(body) => {
+                            Ok(parse_json(&body).map_or(IndexAnswer::Unusable, IndexAnswer::Found))
+                        }
+                        Err(BodyError::TooLarge { .. }) => Ok(IndexAnswer::Refused),
+                        Err(error) => Err(error.into()),
+                    }
+                }
+                StatusCode::BAD_REQUEST => Ok(IndexAnswer::Refused),
                 StatusCode::NOT_FOUND
-                    | StatusCode::SERVICE_UNAVAILABLE
-                    | StatusCode::BAD_REQUEST
-                    | StatusCode::UNAUTHORIZED
-                    | StatusCode::FORBIDDEN
-            ) {
-                return Ok(None);
+                | StatusCode::SERVICE_UNAVAILABLE
+                | StatusCode::UNAUTHORIZED
+                | StatusCode::FORBIDDEN => Ok(IndexAnswer::Unusable),
+                _ => Err(self.status_error(response)?),
             }
-            Err(self.status_error(response)?)
         })
     }
 
@@ -597,14 +619,23 @@ impl HttpChainClient {
         'attempt: for _ in 0..INDEX_READ_ATTEMPTS {
             let mut found = Vec::new();
             let mut total = None;
+            let mut limit = INDEX_PAGE;
             loop {
                 let path = format!(
-                    "blockchain/transaction/byAddress/{address}?offset={}&limit={INDEX_PAGE}",
+                    "blockchain/transaction/byAddress/{address}?offset={}&limit={limit}",
                     found.len()
                 );
-                let Some(page) = self.index_get::<IndexedTxPage>(&path)? else {
-                    return Ok(None);
+                let page: IndexedTxPage = match self.index_request(&path)? {
+                    IndexAnswer::Found(page) => page,
+                    // Large transactions on this page: the node would not send
+                    // it, or it went over the response cap.
+                    IndexAnswer::Refused if limit > 1 => {
+                        limit /= 2;
+                        continue;
+                    }
+                    IndexAnswer::Refused | IndexAnswer::Unusable => return Ok(None),
                 };
+                limit = (limit * 2).min(INDEX_PAGE);
                 match total {
                     None => total = Some(page.total),
                     Some(first) if first != page.total => continue 'attempt,
@@ -640,6 +671,16 @@ impl HttpChainClient {
         }
         Ok(None)
     }
+}
+
+/// What came back from one GET against the node's address index.
+enum IndexAnswer<T> {
+    Found(T),
+    /// The request was refused, or its answer went over the response cap. For
+    /// a page of a listing, fewer items may do.
+    Refused,
+    /// There is no index to ask, or not one the daemon can read.
+    Unusable,
 }
 
 /// The parts of `GET /blockchain/indexedHeight` the daemon reads.
@@ -716,7 +757,8 @@ impl ChainClient for HttpChainClient {
         let mut used = Vec::with_capacity(ergo_trees.len());
         for tree in ergo_trees {
             let address = Self::index_address(network, tree)?;
-            let path = format!("blockchain/transaction/byAddress/{address}?offset=0&limit=1");
+            // Only the total is wanted; a listed transaction may be large.
+            let path = format!("blockchain/transaction/byAddress/{address}?offset=0&limit=0");
             let Some(page) = self.index_get::<IndexedTxPage>(&path)? else {
                 return Ok(None);
             };
@@ -1050,8 +1092,8 @@ fn map_transport_error(error: reqwest::Error) -> ChainClientError {
 /// not — without the two call sites having to recognise each other's message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BodyError {
-    /// The body was larger than the cap. Terminal for every caller: a smaller
-    /// request is the only fix and the daemon does not make one on its own.
+    /// The body was larger than the cap. Only a smaller request can help,
+    /// where there is one.
     TooLarge { limit: usize },
     /// The connection ended before the body was complete.
     Incomplete,
@@ -1146,29 +1188,18 @@ pub(crate) fn decode_hex(value: &str, field: &str) -> Result<Vec<u8>, ChainClien
         .map_err(|_| ChainClientError::Protocol(format!("invalid {field} in chain response")))
 }
 
-pub(crate) fn canonical_box(
+/// [`read_chain_box`] with the errors of this client.
+pub(crate) fn chain_box(
     bytes: &[u8],
+    box_id: &[u8; 32],
     field: &str,
-) -> Result<ergo_ser::ergo_box::ErgoBox, ChainClientError> {
+) -> Result<Option<ergo_ser::ergo_box::ErgoBox>, ChainClientError> {
     if bytes.is_empty() {
         return Err(ChainClientError::Protocol(format!("{field} are empty")));
     }
-    let mut reader = VlqReader::new(bytes);
-    let ergo_box = read_ergo_box(&mut reader)
-        .map_err(|_| ChainClientError::Protocol(format!("invalid {field} in chain response")))?;
-    if !reader.is_empty() {
-        return Err(ChainClientError::Protocol(format!(
-            "{field} have trailing data"
-        )));
-    }
-    let canonical = serialize_ergo_box(&ergo_box)
-        .map_err(|_| ChainClientError::Protocol(format!("cannot canonicalize {field}")))?;
-    if canonical != bytes {
-        return Err(ChainClientError::Protocol(format!(
-            "{field} are not canonical ErgoBox bytes"
-        )));
-    }
-    Ok(ergo_box)
+    read_chain_box(bytes, box_id).map_err(|error| {
+        ChainClientError::Protocol(format!("invalid {field} in chain response: {error}"))
+    })
 }
 
 fn box_assets_match(ergo_box: &ergo_ser::ergo_box::ErgoBox, right: &[([u8; 32], u64)]) -> bool {
@@ -1288,16 +1319,10 @@ fn neutral_snapshot(snapshot: wire::ChainSnapshot) -> Result<ChainSnapshot, Chai
 
 fn neutral_box(box_info: wire::ChainBox) -> Result<ChainBox, ChainClientError> {
     let bytes = decode_hex(&box_info.bytes, "box bytes")?;
-    let parsed = canonical_box(&bytes, "box bytes")?;
     let box_id = decode_id(&box_info.box_id, "box_id")?;
-    let computed_id = parsed
-        .box_id()
-        .map_err(|_| ChainClientError::Protocol("cannot compute box id".to_string()))?;
-    if *computed_id.as_bytes() != box_id {
-        return Err(ChainClientError::Protocol(
-            "box id does not match canonical box bytes".to_string(),
-        ));
-    }
+    let parsed = chain_box(&bytes, &box_id, "box bytes")?.ok_or_else(|| {
+        ChainClientError::Protocol("the box in the answer cannot be read".to_string())
+    })?;
     let creation_tx_id = decode_id(&box_info.creation_tx_id, "creation_tx_id")?;
     if parsed.transaction_id.as_bytes() != &creation_tx_id {
         return Err(ChainClientError::Protocol(
@@ -1392,12 +1417,12 @@ fn bind_transactions(
             .as_deref()
             .ok_or_else(|| fail("the node did not supply transaction bytes".to_string()))?;
         let bytes = decode_hex(bytes, "transaction bytes")?;
-        let mut reader = VlqReader::new(&bytes);
-        let parsed = ergo_ser::transaction::read_transaction(&mut reader)
-            .map_err(|error| fail(format!("transaction bytes do not decode: {error}")))?;
-        if !reader.is_empty() {
-            return Err(fail("transaction bytes carry trailing data".to_string()));
-        }
+        let parsed = ergo_ser::block_transactions::read_transaction_of_block(
+            &bytes,
+            header.version,
+            &ergo_primitives::digest::ModifierId::from_bytes(*block_id),
+        )
+        .map_err(|error| fail(format!("transaction bytes do not decode: {error}")))?;
         let tx_id = *ergo_ser::transaction::transaction_id(&parsed)
             .map_err(|error| fail(format!("transaction id: {error}")))?
             .as_bytes();
@@ -1457,7 +1482,9 @@ fn bind_transactions(
     let witness_refs: Vec<&[u8]> = witness_ids.iter().map(Vec::as_slice).collect();
     let root = ergo_crypto::merkle::transactions_root(
         &id_refs,
-        (header.version >= 2).then_some(witness_refs.as_slice()),
+        header
+            .commits_to_witnesses()
+            .then_some(witness_refs.as_slice()),
     );
     if root != *header.transactions_root.as_bytes() {
         return Err(fail(
@@ -1521,15 +1548,12 @@ fn neutral_block(block: wire::ChainBlock) -> Result<ChainBlock, ChainClientError
                 ));
             }
             let bytes = decode_hex(&output.bytes, "output bytes")?;
-            let parsed = canonical_box(&bytes, "output bytes")?;
             let output_id = decode_id(&output.box_id, "output box_id")?;
-            let computed_id = parsed.box_id().map_err(|_| {
-                ChainClientError::Protocol("cannot compute output box id".to_string())
-            })?;
-            if *computed_id.as_bytes() != output_id
-                || parsed.transaction_id.as_bytes() != &tx_id
-                || parsed.index != output.index
-            {
+            // `bind_transactions` compared the bytes with the transaction's.
+            let parsed = chain_box(&bytes, &output_id, "output bytes")?;
+            if parsed.is_some_and(|parsed| {
+                parsed.transaction_id.as_bytes() != &tx_id || parsed.index != output.index
+            }) {
                 return Err(ChainClientError::Protocol(format!(
                     "chain output identity mismatch at {}:{}",
                     hex::encode(tx_id),
@@ -2337,14 +2361,14 @@ mod tests {
         let error = client
             .blocks_since(ergo_wallet_service::BlocksSinceRequest {
                 cursor: ergo_wallet_service::ChainCursor::genesis(),
-                limit: 1,
+                limit: 2,
             })
             .unwrap_err();
         handle.join().unwrap();
         assert_eq!(
             error,
             ChainClientError::PageTooLarge {
-                blocks: 1,
+                blocks: 2,
                 limit: MAX_RESPONSE_BODY_BYTES
             }
         );
@@ -2353,7 +2377,7 @@ mod tests {
             text.contains(&MAX_RESPONSE_BODY_BYTES.to_string()),
             "{text}"
         );
-        assert!(text.contains("1-block page"), "{text}");
+        assert!(text.contains("2-block page"), "{text}");
     }
 
     // ----- construction context -----

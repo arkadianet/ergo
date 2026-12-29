@@ -126,7 +126,7 @@ async fn invalid_webhook_file_fails_upgrade_before_state_open_without_changing_i
         }
     };
     assert!(
-        error.contains("cannot classify") && error.contains("webhooks.redb"),
+        error.contains("webhooks.redb cannot be used") && error.contains("move it away"),
         "{error}"
     );
     assert_eq!(std::fs::read(&path).unwrap(), b"corrupt database");

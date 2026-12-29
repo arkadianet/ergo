@@ -21,7 +21,8 @@ use std::io::Read;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use redb::{
     Database, DatabaseError, ReadableTable, TableDefinition, TransactionError, WriteTransaction,
@@ -53,8 +54,6 @@ fn begin_write_qr(db: &Database) -> Result<WriteTransaction, TransactionError> {
 fn open_address_book_db(path: &Path, cache_bytes: usize) -> Result<Database, DatabaseError> {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
-    use std::time::Instant;
-
     let repair_started = Arc::new(AtomicBool::new(false));
     let cb_started = repair_started.clone();
     let cb_path = path.display().to_string();
@@ -125,6 +124,102 @@ fn reject_future_file_format(path: &Path) -> Result<(), AddressBookError> {
     Ok(())
 }
 
+/// Whether a failed open says that the file itself is damaged. Locks, missing
+/// permissions, a full disk and other file formats do not.
+fn is_damage(error: &DatabaseError) -> bool {
+    use std::io::ErrorKind;
+    match error {
+        DatabaseError::Storage(redb::StorageError::Corrupted(_)) => true,
+        DatabaseError::Storage(redb::StorageError::Io(error)) => {
+            matches!(
+                error.kind(),
+                ErrorKind::InvalidData | ErrorKind::UnexpectedEof
+            )
+        }
+        _ => false,
+    }
+}
+
+/// Run a redb call that can panic on a damaged file. The panic is an error
+/// with the file's path; whatever the call held is dropped.
+fn contain_panic<T>(call: impl FnOnce() -> T) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)).map_err(|panic| {
+        panic
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| panic.downcast_ref::<&str>().map(ToString::to_string))
+            .unwrap_or_else(|| "the database reader failed".into())
+    })
+}
+
+/// Rename a damaged peer database, so a fresh one can take its place and an
+/// operator can still look at the old one.
+fn set_aside(path: &Path, reason: &str) -> Result<PathBuf, AddressBookError> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut target = path.with_extension(format!("redb.corrupt-{now}"));
+    let mut attempt = 0;
+    while target.exists() {
+        attempt += 1;
+        target = path.with_extension(format!("redb.corrupt-{now}-{attempt}"));
+    }
+    fs::rename(path, &target).map_err(|e| {
+        AddressBookError::Io(format!(
+            "rename corrupt db {} -> {}: {e}",
+            path.display(),
+            target.display(),
+        ))
+    })?;
+    warn!(
+        path = %path.display(),
+        moved_to = %target.display(),
+        reason,
+        "the peer address book is damaged; it was moved aside and a new one is started. \
+         Known peers are learned again, and operator bans have to be set again",
+    );
+    Ok(target)
+}
+
+/// Move `peers.redb` aside if it cannot be read as a database, and return its
+/// new name. It holds only what the node learns again, so damage to it is no
+/// reason to refuse to start. A file in another format is left alone.
+pub fn set_aside_if_damaged(path: &Path) -> Result<Option<PathBuf>, AddressBookError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && meta.len() > 0 => {}
+        _ => return Ok(None),
+    }
+    reject_future_file_format(path)?;
+    let reason = match contain_panic(|| {
+        Database::builder()
+            .set_cache_size(8 * 1024 * 1024)
+            .open_read_only(path)
+            .map(drop)
+    }) {
+        Ok(Err(error)) if is_damage(&error) => error.to_string(),
+        Ok(_) => return Ok(None),
+        Err(panic) => panic,
+    };
+    set_aside(path, &reason).map(Some)
+}
+
+/// Create an empty database file that only its owner can read or write. redb
+/// initializes an empty file like a missing one. Existing files keep their mode.
+fn create_private(path: &Path) -> std::io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => Err(error),
+        _ => Ok(()),
+    }
+}
+
 // ---- Tables ----
 
 const PEERS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("peers");
@@ -141,6 +236,9 @@ pub const MAX_PEERS: usize = 5000;
 
 /// Records older than this are dropped on load — gossip will replenish.
 pub const STALE_AFTER_DAYS: u64 = 30;
+
+/// Longest time peer rows are written without waiting for the disk.
+const SYNC_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Trim cadence: check the cap every Nth peer-write.
 const EVICT_INTERVAL_WRITES: u64 = 64;
@@ -237,6 +335,7 @@ impl RedbErrorMarker for redb::TransactionError {}
 impl RedbErrorMarker for redb::TableError {}
 impl RedbErrorMarker for redb::StorageError {}
 impl RedbErrorMarker for redb::CommitError {}
+impl RedbErrorMarker for redb::SetDurabilityError {}
 
 // ---- AddressBook ----
 
@@ -244,6 +343,8 @@ pub struct AddressBook {
     db: Database,
     writes: AtomicU64,
     cache_bytes: usize,
+    /// When a peer row was last written with a sync to disk.
+    last_sync: Mutex<Option<Instant>>,
 }
 
 impl AddressBook {
@@ -273,38 +374,32 @@ impl AddressBook {
             fs::create_dir_all(parent).map_err(|e| AddressBookError::Io(e.to_string()))?;
         }
         reject_future_file_format(path)?;
-        let db = match open_address_book_db(path, cache_bytes) {
-            Ok(db) => db,
-            Err(e @ DatabaseError::Storage(redb::StorageError::Corrupted(_))) => {
-                // Corruption: rename the damaged file out of the way and
-                // start fresh. Don't lose data silently — operator sees
-                // the rename and can investigate.
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let corrupt_path: PathBuf = path.with_extension(format!("redb.corrupt-{now}"));
-                warn!(
-                    path = %path.display(),
-                    corrupt_path = %corrupt_path.display(),
-                    error = %e,
-                    "address_book open failed; renaming corrupt db and starting fresh",
-                );
-                if let Err(rename_err) = fs::rename(path, &corrupt_path) {
-                    return Err(AddressBookError::Io(format!(
-                        "rename corrupt db {} -> {}: {rename_err}",
-                        path.display(),
-                        corrupt_path.display(),
-                    )));
-                }
-                open_address_book_db(path, cache_bytes)?
-            }
-            Err(DatabaseError::UpgradeRequired(version)) => {
+        create_private(path).map_err(|e| AddressBookError::Io(e.to_string()))?;
+        // The file is small, so every page is checked now: a damaged page would
+        // otherwise surface in a later write, from inside the running node.
+        let opened = contain_panic(|| {
+            let mut db = open_address_book_db(path, cache_bytes)?;
+            db.check_integrity()?;
+            Ok::<_, DatabaseError>(db)
+        });
+        let damage = match opened {
+            Ok(Ok(db)) => Ok(db),
+            Ok(Err(DatabaseError::UpgradeRequired(version))) => {
                 return Err(AddressBookError::UnsupportedFileFormat { version });
             }
+            Ok(Err(e)) if is_damage(&e) => Err(e.to_string()),
             // Unsupported formats, live-file locks and I/O errors are not
             // corruption. Preserve the file and fail closed for the operator.
-            Err(e) => return Err(e.into()),
+            Ok(Err(e)) => return Err(e.into()),
+            Err(panic) => Err(panic),
+        };
+        let db = match damage {
+            Ok(db) => db,
+            Err(reason) => {
+                set_aside(path, &reason)?;
+                create_private(path).map_err(|e| AddressBookError::Io(e.to_string()))?;
+                open_address_book_db(path, cache_bytes)?
+            }
         };
 
         // Schema-version handshake. New file → write current. Existing file
@@ -341,6 +436,7 @@ impl AddressBook {
             db,
             writes: AtomicU64::new(0),
             cache_bytes,
+            last_sync: Mutex::new(None),
         })
     }
 
@@ -633,7 +729,14 @@ impl AddressBook {
         F: FnOnce(Option<PersistedPeer>) -> Option<PersistedPeer>,
     {
         let key = encode_addr_key(addr);
-        let write_txn = begin_write_qr(&self.db)?;
+        let mut write_txn = begin_write_qr(&self.db)?;
+        // Callers run on the node's main loop, several times a second. What a
+        // crash could lose here is learned again, so the disk is waited for
+        // once per interval only. A durable commit covers those before it.
+        let durable = self.sync_due();
+        if !durable {
+            write_txn.set_durability(redb::Durability::None)?;
+        }
         let mut wrote = false;
         {
             let mut table = write_txn.open_table(PEERS)?;
@@ -659,11 +762,26 @@ impl AddressBook {
                 wrote = true;
             }
         }
-        write_txn.commit()?;
-        if wrote {
-            self.writes.fetch_add(1, Ordering::Relaxed);
+        if !wrote {
+            write_txn.abort()?;
+            return Ok(());
         }
+        write_txn.commit()?;
+        if durable {
+            *self
+                .last_sync
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()) = Some(Instant::now());
+        }
+        self.writes.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+
+    fn sync_due(&self) -> bool {
+        self.last_sync
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .is_none_or(|last| last.elapsed() >= SYNC_INTERVAL)
     }
 
     fn maybe_evict(&self) -> Result<(), AddressBookError> {

@@ -34,7 +34,11 @@ admission and block validation call to check whether an input may be spent.
 - `src/evaluator/dispatch/mod.rs` — top-level `reduce_expr*` drivers, depth-guarded
   `eval_expr`, and the `eval_op` opcode jump table; also `reduce_expr_traced*`.
 - `src/evaluator/types.rs` — `Value`, `ReductionContext`, `EvalBox`,
-  `EvalHeader`, `BoxSource`, `EvalError`, the `Env` type alias, `MAX_EVAL_DEPTH`.
+  `EvalHeader`, `BoxSource`, `EvalError`, `Env` and the shared value
+  storage: `src/evaluator/items.rs` (items of tuples, options and boxed
+  collections, and the columns of a zip), `prim_coll.rs` (typed arrays),
+  `env.rs` (a persistent map of variables) and `lowered.rs` (constants,
+  variables, registers and box bytes built once per evaluation).
 - `src/evaluator/eval_ctx.rs` — `EvalCtx`, the six-borrow bundle threaded
   through opcode helpers (evaluator-internal only).
 - `src/evaluator/helpers/mod.rs` — wire↔runtime conversion (`sigma_to_value`,
@@ -176,9 +180,15 @@ admission and block validation call to check whether an input may be spent.
 - **`SelectField` matches `Tuple2` only.** A non-pair `STuple` value
   materializes as the raw `Coll` and is rejected, mirroring Scala's
   `SelectField.eval` (`src/evaluator/opcodes/binding.rs:283-300`).
-- **Depth bound.** Recursion is capped at `MAX_EVAL_DEPTH = 110`
-  (`DepthLimitExceeded`) — `src/evaluator/dispatch/mod.rs:430-432`,
-  `src/evaluator/types.rs:693`.
+- **Evaluation depth.** The evaluator recurses once per nested expression and
+  per function call. Past `OWN_STACK_LEVELS` it starts over on a thread with a
+  larger stack, where `dispatch/listed.rs` keeps nested expressions in a list and
+  only function calls take native stack. The local script policy has a limit of
+  its own (`EvalDepthPolicy`) — `src/evaluator/deep.rs`, `src/policy.rs`.
+- **Shared values.** Values that hold values, and a function's captured
+  variables, are held by reference count, and dropping and comparing them run in
+  loops — `src/evaluator/items.rs`, `src/evaluator/env.rs`,
+  `src/evaluator/cost.rs`, `src/evaluator/helpers/equality.rs`.
 - **AVL dependency containment.** All `ergo-avltree` imports are confined
   to `src/avl.rs`; the rest of the evaluator never touches the underlying crate.
   All operations (construction and per-op) are wrapped in `catch_unwind` so a

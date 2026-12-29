@@ -29,6 +29,9 @@ pub struct CompileResult {
     /// expression only, no tree header/constants wrapper) — Scala
     /// `Pay2SHAddress(prop)`, `ErgoAddress.scala:201-218`.
     pub p2sh_address: String,
+    /// Why a box at `p2sh_address` could never be spent, if that is so. Do not
+    /// hand out the address then.
+    pub p2sh_unspendable: Option<String>,
 }
 
 /// `true` when `root` is a bare `SigmaPropConstant` — the ONE class Scala's

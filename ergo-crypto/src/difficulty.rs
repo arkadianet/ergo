@@ -385,6 +385,170 @@ pub(crate) fn required_difficulty_checked(
     }
 }
 
+/// Difficulties the retarget rule can produce, given part of a window.
+/// See [`difficulty_bounds_after`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DifficultyBounds {
+    /// Lowest possible difficulty.
+    pub min: BigUint,
+    /// Highest possible difficulty; `None` when the known headers set no
+    /// upper limit.
+    pub max: Option<BigUint>,
+}
+
+impl DifficultyBounds {
+    /// Whether the difficulty declared by `n_bits` lies within the bounds.
+    pub fn contain(&self, n_bits: u32) -> bool {
+        match decode_compact_bits_signed(n_bits).to_biguint() {
+            Some(d) => d >= self.min && self.max.as_ref().is_none_or(|max| d <= *max),
+            None => false,
+        }
+    }
+}
+
+/// Bounds on the difficulty of the block at `child_height`, the first of a
+/// difficulty epoch, when only the newest headers of its recalculation window
+/// are known.
+///
+/// `known` holds the newest headers of the window
+/// [`previous_heights_for_recalculation`] names, in ascending order without
+/// gaps, and ends with the parent. With the whole window the bounds are the
+/// one difficulty the rule requires. A header sparse chain (a NiPoPoW proof)
+/// carries at most eight of the nine headers of the window before its suffix,
+/// so there the exact value cannot be computed; the bounds hold for every
+/// possible content of the missing headers.
+///
+/// Not a block rule: blocks are judged by the exact value.
+pub fn difficulty_bounds_after(
+    child_height: u32,
+    known: &[Header],
+    config: &DifficultyParams,
+) -> Result<DifficultyBounds, DifficultyError> {
+    let parent = known.last().ok_or(DifficultyError::MissingEpochHeaders)?;
+    let epoch_length = epoch_length_for_height(child_height, config);
+    // The interpolation is evaluated one epoch after the parent.
+    parent
+        .height
+        .checked_add(epoch_length)
+        .ok_or(DifficultyError::HeightOverflow {
+            height: parent.height,
+            increment: epoch_length,
+        })?;
+    let window: Vec<u32> = previous_heights_for_recalculation(child_height, epoch_length)
+        .into_iter()
+        .filter(|height| *height > 0)
+        .collect();
+    let after_v2_activation = config
+        .v2_activation
+        .as_ref()
+        .is_some_and(|v2| parent.height == v2.height || child_height == v2.height);
+    if known.len() >= window.len() || after_v2_activation {
+        let exact =
+            normalize_difficulty(&required_difficulty_checked(child_height, known, config)?);
+        return Ok(DifficultyBounds {
+            min: exact.clone(),
+            max: Some(exact),
+        });
+    }
+
+    let one = BigUint::from(1u32);
+    let predictive_max = predictive_upper_bound(&window, known, epoch_length, config);
+    let is_eip37 = config
+        .eip37_activation_height
+        .is_some_and(|activation| child_height >= activation);
+    if !is_eip37 {
+        return Ok(DifficultyBounds {
+            min: one,
+            max: predictive_max,
+        });
+    }
+
+    // The average of the classic and the limited predictive value, itself
+    // limited to half and one and a half times the parent's difficulty.
+    let last = decode_compact_bits(parent.n_bits);
+    let floor = &last / 2u32;
+    let ceiling = &last * 3u32 / 2u32;
+    let (min, max) = match known {
+        [.., start, end] if end.timestamp > start.timestamp => {
+            let classic = bitcoin_calculate(known, epoch_length, config.desired_interval_ms);
+            let predictive = predictive_max.map_or_else(
+                || ceiling.clone(),
+                |predictive| cap_change(&predictive, &last),
+            );
+            (
+                cap_change(&((&classic + &floor) / 2u32), &last),
+                cap_change(&((&classic + predictive) / 2u32), &last),
+            )
+        }
+        _ => (floor, ceiling),
+    };
+    Ok(DifficultyBounds {
+        min: normalize_difficulty(&min),
+        max: Some(normalize_difficulty(&max)),
+    })
+}
+
+/// Highest value [`calculate`] can return when the oldest headers of `window`
+/// are missing, or `None` if there is no such limit.
+///
+/// The interpolation is linear in the per-epoch data points and gives the
+/// oldest ones a negative weight. The smallest value a missing point can have
+/// therefore yields the highest result.
+fn predictive_upper_bound(
+    window: &[u32],
+    known: &[Header],
+    epoch_length: u32,
+    config: &DifficultyParams,
+) -> Option<BigUint> {
+    // Truncations in the integer interpolation can shift the result by a few
+    // units against an exact linear function.
+    const ROUNDING: u32 = 4;
+
+    let missing = window.len() - known.len();
+    let points = &window[1..];
+    let n = points.len() as i128;
+    let sum: i128 = points.iter().map(|x| i128::from(*x)).sum();
+    let sum_of_squares: i128 = points.iter().map(|x| i128::from(*x) * i128::from(*x)).sum();
+    let denominator = n * sum_of_squares - sum * sum;
+    let target = i128::from(*points.last()?) + i128::from(epoch_length);
+    let mut data = Vec::with_capacity(points.len());
+    for (index, height) in points.iter().enumerate() {
+        // `points[index]` closes the epoch that `window[index]` opens.
+        let known_end = (index + 1).checked_sub(missing).map(|i| &known[i]);
+        let known_start = index.checked_sub(missing).map(|i| &known[i]);
+        let value = match (known_start, known_end) {
+            (Some(start), Some(end)) => {
+                let elapsed = end.timestamp.checked_sub(start.timestamp)?;
+                Some((end, elapsed))
+            }
+            (None, Some(end)) => Some((end, end.timestamp)),
+            _ => None,
+        };
+        if known_start.is_none() {
+            let weight = denominator + (n * target - sum) * (n * i128::from(*height) - sum);
+            // A single point is the result itself.
+            if denominator == 0 || weight > 0 {
+                return None;
+            }
+        }
+        let value = match value {
+            Some((_, 0)) => return None,
+            Some((end, elapsed)) => {
+                decode_compact_bits(end.n_bits)
+                    * config.desired_interval_ms
+                    * u64::from(epoch_length)
+                    / elapsed
+            }
+            None => BigUint::ZERO,
+        };
+        data.push((*height, value));
+    }
+    let highest = interpolate(&data, epoch_length) + BigUint::from(ROUNDING);
+    // A prediction below one falls back to the initial difficulty.
+    let initial = BigUint::from_bytes_be(&config.initial_difficulty);
+    Some(normalize_difficulty(&highest).max(normalize_difficulty(&initial)))
+}
+
 /// Compute the encoded `nBits` value a candidate block at
 /// `child_height` must use, given the same `epoch_headers` window the
 /// verifier reads. Wraps `required_difficulty_checked` +
@@ -463,6 +627,67 @@ mod tests {
             previous_heights_for_recalculation(u32::MAX, u32::MAX - 1),
             vec![0, u32::MAX - 1]
         );
+    }
+
+    fn curated_window(path: &str, heights: impl IntoIterator<Item = u32>) -> Vec<Header> {
+        heights
+            .into_iter()
+            .map(|height| load_header_at(path, height))
+            .collect()
+    }
+
+    const EIP37_WINDOW: &str = "../test-vectors/mainnet/headers_eip37_curated.json";
+
+    /// The retarget at mainnet height 844,673, judged with ever fewer of the
+    /// nine headers it reads.
+    #[test]
+    fn bounds_from_part_of_a_window_contain_the_real_difficulty() {
+        let cfg = DifficultyParams::mainnet();
+        let window = curated_window(EIP37_WINDOW, (843_648..=844_672).step_by(128));
+        assert_eq!(window.len(), 9);
+        let next = load_header_at(EIP37_WINDOW, 844_673);
+        let parent = decode_compact_bits(window[8].n_bits);
+        for first in 0..9 {
+            let bounds = difficulty_bounds_after(844_673, &window[first..], &cfg).unwrap();
+            assert!(bounds.contain(next.n_bits), "{first}: {bounds:?}");
+            if first == 0 {
+                assert_eq!(bounds.max.as_ref(), Some(&bounds.min), "the exact value");
+            }
+            // Never wider than the EIP-37 limits.
+            assert!(bounds.max.as_ref().unwrap() <= &(&parent * 3u32 / 2u32));
+            assert!(!bounds.contain(encode_compact_bits(&(&parent / 3u32))));
+            assert!(!bounds.contain(encode_compact_bits(&(&parent * 2u32))));
+            assert!(!bounds.contain(0));
+        }
+    }
+
+    /// Without EIP-37 the interpolation has no limits of its own. The oldest
+    /// points lower the result, so one missing header leaves an upper bound.
+    #[test]
+    fn bounds_before_eip37_are_one_sided() {
+        let mut cfg = DifficultyParams::testnet();
+        cfg.initial_difficulty = vec![0x01];
+        let window = curated_window(EIP37_WINDOW, (843_648..=844_672).step_by(128));
+        let exact = difficulty_bounds_after(844_673, &window, &cfg).unwrap();
+        let partial = difficulty_bounds_after(844_673, &window[1..], &cfg).unwrap();
+        assert_eq!(partial.min, BigUint::from(1u32));
+        assert!(partial.max.unwrap() >= exact.min);
+        let two = difficulty_bounds_after(844_673, &window[7..], &cfg).unwrap();
+        assert_eq!(two.max, None);
+        assert!(difficulty_bounds_after(844_673, &[], &cfg).is_err());
+    }
+
+    #[test]
+    fn bounds_at_the_highest_heights_are_an_error() {
+        let boundary = u32::MAX / 128 * 128;
+        let mut window = curated_window(EIP37_WINDOW, (843_648..=844_672).step_by(128));
+        for (header, back) in window.iter_mut().zip((0..9).rev()) {
+            header.height = boundary - back * 128;
+        }
+        assert!(matches!(
+            difficulty_bounds_after(boundary + 1, &window[1..], &DifficultyParams::mainnet()),
+            Err(DifficultyError::HeightOverflow { .. })
+        ));
     }
 
     #[test]

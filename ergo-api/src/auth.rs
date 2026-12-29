@@ -45,6 +45,7 @@ use std::sync::Arc;
 use subtle::ConstantTimeEq;
 
 mod credentials;
+mod guesses;
 mod scopes;
 pub use credentials::{
     validate_credentials, CredentialInfo, CredentialScope, ScopedCredentialConfig,
@@ -70,6 +71,8 @@ pub struct ApiSecurity {
     api_key_hash_hex: String,
     allow_unauthenticated_legacy_mining: bool,
     credentials: Option<Arc<credentials::CredentialRegistry>>,
+    /// Shared by every gate this configuration is cloned into.
+    guesses: Arc<guesses::KeyGuesses>,
 }
 
 /// Validation errors for the operator-supplied `api_key_hash`. Surfaced
@@ -109,6 +112,7 @@ impl ApiSecurity {
             api_key_hash_hex,
             allow_unauthenticated_legacy_mining: false,
             credentials: None,
+            guesses: Arc::default(),
         })
     }
 
@@ -228,10 +232,10 @@ pub async fn require_api_key(
     let Some(sec) = sec else {
         return reject_unconfigured();
     };
-    if !request_is_authorized(&sec, &req) {
-        return reject_invalid();
+    match authorize_request(&sec, &req) {
+        Ok(()) => next.run(req).await,
+        Err(refusal) => *refusal,
     }
-    next.run(req).await
 }
 
 pub(crate) fn reject_unconfigured() -> Response {
@@ -246,17 +250,91 @@ pub(crate) fn reject_unconfigured() -> Response {
         .into_response()
 }
 
-pub(crate) fn request_is_authorized(sec: &ApiSecurity, req: &Request<Body>) -> bool {
-    req.headers().get(API_KEY_HEADER).is_some_and(|header_val| {
-        sec.authorize(
-            header_val.as_bytes(),
-            req.method().as_str(),
-            req.extensions()
-                .get::<axum::extract::MatchedPath>()
-                .map_or(req.uri().path(), |path| path.as_str()),
-            false,
-        )
-    })
+/// What became of the `api_key` header of a request.
+pub(crate) enum KeyCheck {
+    Authorized,
+    /// No key, a wrong one, or one without the scope the route needs.
+    Refused,
+    /// Too many wrong keys from this client: this one was not looked at.
+    /// Holds the seconds to wait.
+    Throttled(u64),
+}
+
+impl ApiSecurity {
+    /// Check the key of a request to a gated route, for its method and matched
+    /// route. Wrong keys use up the client's tries; see [`guesses`].
+    pub(crate) fn check_request(&self, req: &Request<Body>, admin: bool) -> KeyCheck {
+        let Some(key) = req.headers().get(API_KEY_HEADER) else {
+            return KeyCheck::Refused;
+        };
+        let now = std::time::Instant::now();
+        let place = guesses::Presented::AtGate;
+        let client = crate::v1::client_ip(req).and_then(guesses::client_of);
+        if let Some(wait) = client.and_then(|ip| self.guesses.wait(ip, place, key.as_bytes(), now))
+        {
+            return KeyCheck::Throttled(wait);
+        }
+        let route = req
+            .extensions()
+            .get::<axum::extract::MatchedPath>()
+            .map_or(req.uri().path(), |path| path.as_str());
+        let authorized = self.authorize(key.as_bytes(), req.method().as_str(), route, admin);
+        if let Some(ip) = client {
+            self.note_key(ip, place, key.as_bytes(), now);
+        }
+        if authorized {
+            KeyCheck::Authorized
+        } else {
+            KeyCheck::Refused
+        }
+    }
+
+    /// Whether a request to an open route carries a configured key. After too
+    /// many wrong ones the key is not looked at and counts as unknown.
+    pub(crate) fn request_carries_known_key(&self, req: &Request<Body>) -> bool {
+        let Some(key) = req.headers().get(API_KEY_HEADER) else {
+            return false;
+        };
+        let now = std::time::Instant::now();
+        let place = guesses::Presented::OnOpenRoute;
+        let client = crate::v1::client_ip(req).and_then(guesses::client_of);
+        if client.is_some_and(|ip| self.guesses.wait(ip, place, key.as_bytes(), now).is_some()) {
+            return false;
+        }
+        if let Some(ip) = client {
+            self.note_key(ip, place, key.as_bytes(), now);
+        }
+        self.recognizes(key.as_bytes())
+    }
+
+    fn note_key(
+        &self,
+        client: std::net::IpAddr,
+        place: guesses::Presented,
+        key: &[u8],
+        now: std::time::Instant,
+    ) {
+        if self.verify(key) {
+            self.guesses.master(client, now);
+        } else if self.recognizes(key) {
+            self.guesses.scoped(client, key, now);
+        } else {
+            self.guesses.wrong(client, place, now);
+        }
+    }
+}
+
+/// `Err` holds the response for a request without a valid key, in the shape of
+/// the Scala-compatible routes.
+pub(crate) fn authorize_request(
+    sec: &ApiSecurity,
+    req: &Request<Body>,
+) -> Result<(), Box<Response>> {
+    match sec.check_request(req, false) {
+        KeyCheck::Authorized => Ok(()),
+        KeyCheck::Refused => Err(Box::new(reject_invalid())),
+        KeyCheck::Throttled(wait) => Err(Box::new(reject_throttled(wait))),
+    }
 }
 
 /// Post-auth catch-all for unknown subpaths under a gated prefix
@@ -273,6 +351,26 @@ pub(crate) fn request_is_authorized(sec: &ApiSecurity, req: &Request<Body>) -> b
 /// them — see the mounting-discipline note in the module docs.
 pub(crate) async fn unknown_gated_subpath() -> StatusCode {
     StatusCode::NOT_FOUND
+}
+
+pub(crate) const TOO_MANY_WRONG_KEYS: &str =
+    "too many wrong api keys from this address; the next one is checked after the wait";
+
+/// `Retry-After` on the answer to a client that has to wait.
+pub(crate) fn with_retry_after(mut response: Response, seconds: u64) -> Response {
+    response
+        .headers_mut()
+        .insert(axum::http::header::RETRY_AFTER, seconds.into());
+    response
+}
+
+fn reject_throttled(wait: u64) -> Response {
+    let body = Json(json!({
+        "error": 429,
+        "reason": "too-many-wrong-keys",
+        "detail": TOO_MANY_WRONG_KEYS,
+    }));
+    with_retry_after((StatusCode::TOO_MANY_REQUESTS, body).into_response(), wait)
 }
 
 pub(crate) fn reject_invalid() -> Response {

@@ -39,12 +39,14 @@ use crate::typed_print::to_term_string;
 mod assemble;
 mod cast_fold;
 mod lambda_gate;
+mod p2sh;
 mod v0_gate;
 mod walk;
 pub(crate) use assemble::build_tree;
 pub use assemble::CompileResult;
 pub(crate) use cast_fold::*;
 pub(crate) use lambda_gate::*;
+pub use p2sh::p2sh_address_of_tree;
 pub(crate) use v0_gate::*;
 pub(crate) use walk::*;
 
@@ -433,34 +435,7 @@ fn compile_inner(
     write_ergo_tree(&mut w, &ergo_tree)?;
     let tree_bytes = w.result();
 
-    // Post-write self-check on the EMITTED bytes (header version =
-    // `tree_version`): reject outputs our header-scoped reader refuses before
-    // deriving addresses. Under a v0 header the reader's type table refuses
-    // v6-only type codes (e.g. `SUnsignedBigInt`, code 9) even when the
-    // frontend allowed them — Scala's own reader refuses those v0-header
-    // bytes too (compiled-reader cases). Under the v3 header Scala writes for
-    // `tree_version = 3`, the same tree re-reads cleanly. Only bytes that pass
-    // here get a P2S address. A local successful parse is not a proof of
-    // arbitrary spendability.
-    {
-        use ergo_primitives::reader::VlqReader;
-        use ergo_ser::ergo_tree::read_ergo_tree_with_activated_version;
-        let mut r = VlqReader::new(&tree_bytes);
-        let reread = read_ergo_tree_with_activated_version(&mut r, tree_version);
-        if let Err(e) = reread {
-            return Err(CompileError::Serializer {
-                what: format!(
-                    "emitted tree is not self-readable ({e:?}): refusing to derive an \
-                     address for a locally unreadable script"
-                ),
-            });
-        }
-        if !r.is_empty() {
-            return Err(CompileError::Serializer {
-                what: "emitted tree has trailing bytes after re-read".to_string(),
-            });
-        }
-    }
+    check_reads_back(&tree_bytes, tree_version)?;
 
     let p2s_address = encode_p2s(network, &tree_bytes);
     let p2sh_address = encode_p2sh(network, &proposition_bytes);
@@ -471,9 +446,39 @@ fn compile_inner(
             ergo_tree,
             p2s_address,
             p2sh_address,
+            p2sh_unspendable: p2sh::unspendable_reason(&proposition_bytes),
         },
         source_map,
     ))
+}
+
+/// Self-check on the EMITTED bytes (header version = `tree_version`): reject
+/// outputs our header-scoped reader refuses before deriving addresses. Under a
+/// v0 header the reader's type table refuses v6-only type codes (e.g.
+/// `SUnsignedBigInt`, code 9) even when the frontend allowed them — Scala's own
+/// reader refuses those v0-header bytes too (compiled-reader cases). Under the
+/// v3 header Scala writes for `tree_version = 3`, the same tree re-reads
+/// cleanly. A tree the reader keeps without parsing it counts as refused. Only
+/// bytes that pass here get a P2S address. A local successful parse is not a
+/// proof of arbitrary spendability.
+fn check_reads_back(tree_bytes: &[u8], tree_version: u8) -> Result<(), CompileError> {
+    use ergo_primitives::reader::VlqReader;
+    use ergo_ser::ergo_tree::read_ergo_tree_with_activated_version;
+    let refused = |what: String| Err(CompileError::Serializer { what });
+    let mut r = VlqReader::new(tree_bytes);
+    match read_ergo_tree_with_activated_version(&mut r, tree_version) {
+        Err(e) => refused(format!(
+            "emitted tree is not self-readable ({e:?}): refusing to derive an \
+             address for a locally unreadable script"
+        )),
+        Ok(tree) if matches!(tree.body, Expr::Unparsed(_)) => {
+            refused("emitted tree does not parse: refusing to derive an address for it".into())
+        }
+        Ok(_) if !r.is_empty() => {
+            refused("emitted tree has trailing bytes after re-read".to_string())
+        }
+        Ok(_) => Ok(()),
+    }
 }
 
 /// The env values `buildGraph` builds at the root before the body
@@ -499,6 +504,23 @@ mod tests {
     use ergo_ser::ergo_tree::{read_ergo_tree, ErgoTree};
     use ergo_ser::sigma_type::SigmaType;
     use ergo_ser::sigma_value::{SigmaBoolean, SigmaValue};
+
+    #[test]
+    fn only_bytes_that_parse_completely_pass_the_self_check() {
+        // `sigmaProp(true)`, and under a header of version 3 with a size.
+        for (tree, version) in [("0008d3", 0), ("0b0208d3", 3)] {
+            check_reads_back(&hex::decode(tree).unwrap(), version).unwrap();
+        }
+        for (tree, version, what) in [
+            // An `Int` root: the reader keeps the sized tree without a body.
+            ("0b020402", 3, "does not parse"),
+            ("0008d300", 0, "trailing bytes"),
+            ("0008", 0, "not self-readable"),
+        ] {
+            let error = check_reads_back(&hex::decode(tree).unwrap(), version).unwrap_err();
+            assert!(error.to_string().contains(what), "{tree}: {error}");
+        }
+    }
 
     // ----- helpers -----
 
@@ -653,8 +675,8 @@ mod tests {
             &r.ergo_tree.body,
             Expr::Const {
                 tpe: SigmaType::SSigmaProp,
-                val: SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(_)),
-            }
+                val: SigmaValue::SigmaProp(prop),
+            } if matches!(**prop, SigmaBoolean::ProveDlog(_))
         ));
     }
 
@@ -1940,8 +1962,8 @@ mod tests {
             &r.ergo_tree.body,
             Expr::Const {
                 tpe: SigmaType::SSigmaProp,
-                val: SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(_)),
-            }
+                val: SigmaValue::SigmaProp(prop),
+            } if matches!(**prop, SigmaBoolean::ProveDlog(_))
         ));
         assert_eq!(hex::encode(&r.tree_bytes), ORACLE_PK_TREE_HEX);
         assert_eq!(r.p2s_address, ORACLE_PK_P2S);
@@ -2010,8 +2032,8 @@ mod tests {
             &r.ergo_tree.body,
             Expr::Const {
                 tpe: SigmaType::SSigmaProp,
-                val: SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(_)),
-            }
+                val: SigmaValue::SigmaProp(prop),
+            } if matches!(**prop, SigmaBoolean::ProveDlog(_))
         ));
         assert_eq!(
             hex::encode(&r.tree_bytes),

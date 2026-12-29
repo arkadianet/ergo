@@ -69,8 +69,8 @@ async fn moved_after_api_key(
     let Some(security) = &guard.security else {
         return crate::auth::reject_unconfigured();
     };
-    if !crate::auth::request_is_authorized(security, &req) {
-        return crate::auth::reject_invalid();
+    if let Err(refusal) = crate::auth::authorize_request(security, &req) {
+        return *refusal;
     }
     wallet_moved_response(guard.daemon_address.as_deref())
 }

@@ -17,16 +17,18 @@
 //! the `bytes[0] == 0x00 → IDENTITY` shortcut and the exact
 //! `EvalError::TypeError` messages from the original arm bodies.
 
+use std::sync::Arc;
+
 use ergo_primitives::group_element::GroupElement;
 use ergo_ser::opcode::Expr;
 use ergo_ser::sigma_type::SigmaType;
-use ergo_ser::sigma_value::{SigmaBoolean, SigmaValue};
+use ergo_ser::sigma_value::{SigmaBoolean, SigmaChildren, SigmaValue};
 
 use super::super::cost::{add_cost, add_cost_per_item};
 use super::super::dispatch::TraceEntry;
 use super::super::eval_ctx::EvalCtx;
 use super::super::helpers::{count_sigma_nodes, trace_val, unpack_collection};
-use super::super::types::{check_sigma_tree_depth, EvalError, Value};
+use super::super::types::{check_sigma_limits, EvalError, Value};
 
 // EC point decode used by both Exponentiate (0x9F) and MultiplyGroup
 // (0xA0). Cost-free; cost stays in the calling arms. Preserves the
@@ -55,9 +57,9 @@ pub(in crate::evaluator) fn eval_prove_dlog(
     add_cost(cx.cost, 0xCD)?;
     let val = cx.eval_expr(inner)?;
     match val {
-        Value::GroupElement(pk) => Ok(Value::SigmaProp(SigmaBoolean::ProveDlog(
-            GroupElement::from_bytes(pk),
-        ))),
+        Value::GroupElement(pk) => Ok(Value::SigmaProp(
+            SigmaBoolean::ProveDlog(GroupElement::from_bytes(pk)).into(),
+        )),
         _ => Err(EvalError::TypeError {
             expected: "GroupElement",
             got: format!("{val:?}"),
@@ -84,12 +86,15 @@ pub(in crate::evaluator) fn eval_prove_dh_tuple(
             Value::GroupElement(h),
             Value::GroupElement(u),
             Value::GroupElement(v),
-        ) => Ok(Value::SigmaProp(SigmaBoolean::ProveDHTuple {
-            g: GroupElement::from_bytes(g),
-            h: GroupElement::from_bytes(h),
-            u: GroupElement::from_bytes(u),
-            v: GroupElement::from_bytes(v),
-        })),
+        ) => Ok(Value::SigmaProp(
+            SigmaBoolean::ProveDHTuple {
+                g: GroupElement::from_bytes(g),
+                h: GroupElement::from_bytes(h),
+                u: GroupElement::from_bytes(u),
+                v: GroupElement::from_bytes(v),
+            }
+            .into(),
+        )),
         (g, h, u, v) => Err(EvalError::TypeError {
             expected: "4 GroupElements for ProveDHTuple",
             got: format!("{g:?}, {h:?}, {u:?}, {v:?}"),
@@ -209,6 +214,7 @@ pub(in crate::evaluator) fn eval_exponentiate(
 
 /// Shared signed exponentiation for the opcode and SGroupElement.exp.
 pub(in crate::evaluator) fn exponentiate(lv: Value, rv: Value) -> Result<Value, EvalError> {
+    crate::policy::spend(5_000)?;
     match (lv, rv) {
         (Value::GroupElement(ge_bytes), Value::BigInt(exp)) => {
             use k256::elliptic_curve::group::GroupEncoding;
@@ -227,7 +233,7 @@ pub(in crate::evaluator) fn exponentiate(lv: Value, rv: Value) -> Result<Value, 
             .unwrap();
 
             // Euclidean mod: always non-negative
-            let exp_mod = ((exp % &group_order) + &group_order) % &group_order;
+            let exp_mod = ((&*exp % &group_order) + &group_order) % &group_order;
             let (_, mod_bytes) = exp_mod.to_bytes_be();
 
             let mut scalar_bytes = [0u8; 32];
@@ -266,6 +272,7 @@ pub(in crate::evaluator) fn eval_multiply_group(
 // Arithmetic is shared with reflected GroupElement.multiply; each caller
 // charges its own opcode or method cost.
 pub(in crate::evaluator) fn multiply_group(lv: Value, rv: Value) -> Result<Value, EvalError> {
+    crate::policy::spend(500)?;
     match (lv, rv) {
         (Value::GroupElement(a_bytes), Value::GroupElement(b_bytes)) => {
             use k256::elliptic_curve::group::GroupEncoding;
@@ -314,7 +321,16 @@ pub(in crate::evaluator) fn eval_xor(
 ) -> Result<Value, EvalError> {
     let l = cx.eval_expr(left)?;
     let r = cx.eval_expr(right)?;
-    match (l, r) {
+    xor_collections(l, r, cx)
+}
+
+/// `Colls.xor` with its charge, for the operation and `Global.xor`.
+pub(in crate::evaluator) fn xor_collections(
+    left: Value,
+    right: Value,
+    cx: &mut EvalCtx<'_>,
+) -> Result<Value, EvalError> {
+    match (left, right) {
         (Value::CollBytes(a), Value::CollBytes(b)) => {
             let n = a.len().min(b.len());
             add_cost_per_item(cx.cost, 0x9B, n as u32)?;
@@ -389,27 +405,26 @@ pub(in crate::evaluator) fn check_pre_jit_xor_lengths(
 /// itself. Shared by the SigmaOr collapse and the AtLeast reducer so trivial
 /// folding is identical everywhere a disjunction is normalized.
 ///
-/// A surviving composite is checked against the local script policy's depth
-/// bound, when one is in force ([`check_sigma_tree_depth`]); consensus
-/// evaluation accepts any depth.
-fn cor_normalized(children: Vec<SigmaBoolean>) -> Result<SigmaBoolean, EvalError> {
+/// A surviving composite is checked for depth and node count
+/// ([`check_sigma_limits`]).
+fn cor_normalized(children: Vec<Arc<SigmaBoolean>>) -> Result<Arc<SigmaBoolean>, EvalError> {
     if children
         .iter()
-        .any(|sb| matches!(sb, SigmaBoolean::TrivialProp(true)))
+        .any(|sb| matches!(**sb, SigmaBoolean::TrivialProp(true)))
     {
-        return Ok(SigmaBoolean::TrivialProp(true));
+        return Ok(SigmaBoolean::TrivialProp(true).into());
     }
-    let real: Vec<SigmaBoolean> = children
+    let real: Vec<Arc<SigmaBoolean>> = children
         .into_iter()
-        .filter(|sb| !matches!(sb, SigmaBoolean::TrivialProp(false)))
+        .filter(|sb| !matches!(**sb, SigmaBoolean::TrivialProp(false)))
         .collect();
     match real.len() {
-        0 => Ok(SigmaBoolean::TrivialProp(false)),
+        0 => Ok(SigmaBoolean::TrivialProp(false).into()),
         1 => Ok(real.into_iter().next().unwrap()),
         _ => {
-            let or = SigmaBoolean::Cor(real.into());
-            check_sigma_tree_depth(&or)?;
-            Ok(or)
+            let or = SigmaBoolean::Cor(SigmaChildren::shared(real));
+            check_sigma_limits(&or)?;
+            Ok(or.into())
         }
     }
 }
@@ -417,24 +432,24 @@ fn cor_normalized(children: Vec<SigmaBoolean>) -> Result<SigmaBoolean, EvalError
 /// `sigma.data.CAND.normalized`: a FalseProp child makes the whole AND false;
 /// TrueProp children drop; empty → TrueProp; a lone survivor collapses to
 /// itself. Mirror of [`cor_normalized`] for conjunctions.
-fn cand_normalized(children: Vec<SigmaBoolean>) -> Result<SigmaBoolean, EvalError> {
+fn cand_normalized(children: Vec<Arc<SigmaBoolean>>) -> Result<Arc<SigmaBoolean>, EvalError> {
     if children
         .iter()
-        .any(|sb| matches!(sb, SigmaBoolean::TrivialProp(false)))
+        .any(|sb| matches!(**sb, SigmaBoolean::TrivialProp(false)))
     {
-        return Ok(SigmaBoolean::TrivialProp(false));
+        return Ok(SigmaBoolean::TrivialProp(false).into());
     }
-    let real: Vec<SigmaBoolean> = children
+    let real: Vec<Arc<SigmaBoolean>> = children
         .into_iter()
-        .filter(|sb| !matches!(sb, SigmaBoolean::TrivialProp(true)))
+        .filter(|sb| !matches!(**sb, SigmaBoolean::TrivialProp(true)))
         .collect();
     match real.len() {
-        0 => Ok(SigmaBoolean::TrivialProp(true)),
+        0 => Ok(SigmaBoolean::TrivialProp(true).into()),
         1 => Ok(real.into_iter().next().unwrap()),
         _ => {
-            let and = SigmaBoolean::Cand(real.into());
-            check_sigma_tree_depth(&and)?;
-            Ok(and)
+            let and = SigmaBoolean::Cand(SigmaChildren::shared(real));
+            check_sigma_limits(&and)?;
+            Ok(and.into())
         }
     }
 }
@@ -458,20 +473,23 @@ const AT_LEAST_MAX_CHILDREN: usize = 255;
 /// per-item AtLeast cost is charged on the full pre-fold child count by the
 /// caller, before this runs.
 ///
-/// Under a local script policy, the COR / CAND collapses check depth inside
-/// their `normalized` ports and the direct `CTHRESHOLD` branch is checked
-/// here ([`check_sigma_tree_depth`]); consensus evaluation accepts any depth.
-fn at_least_reduce(bound: i32, children: Vec<SigmaBoolean>) -> Result<SigmaBoolean, EvalError> {
+/// The COR / CAND collapses check depth and node count inside their
+/// `normalized` ports; the direct `CTHRESHOLD` branch is checked here
+/// ([`check_sigma_limits`]).
+fn at_least_reduce(
+    bound: i32,
+    children: Vec<Arc<SigmaBoolean>>,
+) -> Result<Arc<SigmaBoolean>, EvalError> {
     let n_children = children.len();
     if bound <= 0 {
-        return Ok(SigmaBoolean::TrivialProp(true));
+        return Ok(SigmaBoolean::TrivialProp(true).into());
     }
     if bound as usize > n_children {
-        return Ok(SigmaBoolean::TrivialProp(false));
+        return Ok(SigmaBoolean::TrivialProp(false).into());
     }
     let mut cur_bound = bound as usize;
     let mut children_left = n_children;
-    let mut sigmas: Vec<SigmaBoolean> = Vec::with_capacity(n_children);
+    let mut sigmas: Vec<Arc<SigmaBoolean>> = Vec::with_capacity(n_children);
     let mut iter = children.into_iter();
     loop {
         if cur_bound == 1 {
@@ -482,16 +500,18 @@ fn at_least_reduce(bound: i32, children: Vec<SigmaBoolean>) -> Result<SigmaBoole
             sigmas.extend(iter);
             return cand_normalized(sigmas);
         }
-        match iter.next() {
-            Some(SigmaBoolean::TrivialProp(true)) => {
+        let Some(child) = iter.next() else {
+            break;
+        };
+        match *child {
+            SigmaBoolean::TrivialProp(true) => {
                 children_left -= 1;
                 cur_bound -= 1;
             }
-            Some(SigmaBoolean::TrivialProp(false)) => {
+            SigmaBoolean::TrivialProp(false) => {
                 children_left -= 1;
             }
-            Some(other) => sigmas.push(other),
-            None => break,
+            _ => sigmas.push(child),
         }
     }
     if cur_bound == 1 {
@@ -502,10 +522,10 @@ fn at_least_reduce(bound: i32, children: Vec<SigmaBoolean>) -> Result<SigmaBoole
     }
     let th = SigmaBoolean::Cthreshold {
         k: cur_bound as u16,
-        children: sigmas.into(),
+        children: SigmaChildren::shared(sigmas),
     };
-    check_sigma_tree_depth(&th)?;
-    Ok(th)
+    check_sigma_limits(&th)?;
+    Ok(th.into())
 }
 
 // 0x98 AtLeast(bound, children) -> SigmaProp. k-of-n threshold; folds trivial
@@ -548,7 +568,7 @@ pub(in crate::evaluator) fn eval_at_least(
             "AtLeast children count exceeds MaxChildrenCount (255)",
         ));
     }
-    Ok(Value::SigmaProp(at_least_reduce(k, sigma_props)?))
+    Ok(Value::SigmaProp(at_least_reduce(k, sigma_props.to_vec())?))
 }
 
 // 0xEA SigmaAnd (collection form) — short-circuit on TrivialFalse.
@@ -636,8 +656,9 @@ pub(in crate::evaluator) fn eval_sigma_or_collection(
 
 // 0x74 SubstConstants(script_bytes, positions, new_values).
 // Generic: new_values can be Coll[SigmaProp], Coll[Coll[Byte]],
-// Coll[GroupElement], etc. Cost is per-item on the number of constants
-// in the template ErgoTree (returned by `subst_constants`).
+// Coll[GroupElement], etc. Cost is that of writing the new script, then
+// per-item on the number of constants in the template ErgoTree (returned by
+// `substitute_constants`).
 pub(in crate::evaluator) fn eval_subst_constants(
     script_expr: &Expr,
     positions_expr: &Expr,
@@ -671,23 +692,17 @@ pub(in crate::evaluator) fn eval_subst_constants(
     // once JIT is active. Substituting one is still unsupported here (no
     // context reaches the constant writer).
     let value_items = match new_values {
-        boxes @ (Value::CollBox(_) | Value::BoxCollection(_)) => {
-            super::super::helpers::collection_to_values(boxes, cx.ctx)?.1
+        items @ (Value::CollBox(_) | Value::BoxCollection(_) | Value::Tokens(_)) => {
+            super::super::helpers::collection_to_values(items, cx.ctx)?.1
         }
         other => unpack_collection(other)?,
     };
 
-    let (result, n_template_constants) = super::super::helpers::subst_constants_versioned(
-        &script_bytes,
-        &pos_vec,
-        &value_items,
-        cx.ctx.is_v3_ergo_tree(),
-        cx.ctx.activated_script_version,
-        Some(cx.ctx),
-    )?;
+    let (result, n_template_constants) =
+        super::super::helpers::substitute_constants(&script_bytes, &pos_vec, &value_items, cx)?;
     // Scala's ErgoTreeSerializer.substituteConstants returns nItems =
     // number of constants in the template ErgoTree. The evaluator
-    // charges PerItem cost based on this count.
+    // charges PerItem cost based on this count, once the writing is charged.
     add_cost_per_item(cx.cost, 0x74, n_template_constants as u32)?;
     // `Colls.fromArray(newBytes)` (MaxArrayLength).
     super::super::helpers::check_array_length(result.len())?;
@@ -743,7 +758,7 @@ pub(in crate::evaluator) fn eval_sigma_prop_bytes(
             ergo_ser::sigma_value::write_constant(
                 &mut w,
                 &SigmaType::SSigmaProp,
-                &SigmaValue::SigmaProp(sb),
+                &SigmaValue::SigmaProp(Box::new(Arc::unwrap_or_clone(sb))),
             )
             .map_err(|_| EvalError::UnsupportedOpcode(0xD0))?;
             let bytes = w.result();
@@ -768,14 +783,14 @@ mod tests {
 
     /// On-curve public key (the secp256k1 generator): a GE encoding the
     /// evaluator's on-curve checks accept.
-    fn test_pk() -> SigmaBoolean {
+    fn test_pk() -> Arc<SigmaBoolean> {
         use k256::elliptic_curve::group::GroupEncoding;
         let point = k256::ProjectivePoint::GENERATOR.to_affine().to_bytes();
-        SigmaBoolean::ProveDlog(GroupElement::from_bytes(point.into()))
+        SigmaBoolean::ProveDlog(GroupElement::from_bytes(point.into())).into()
     }
 
     /// Left-nested CAND chain of the given depth: ((pk && pk) && ...) && pk.
-    fn and_chain(pk: &SigmaBoolean, depth: usize) -> Result<SigmaBoolean, EvalError> {
+    fn and_chain(pk: &Arc<SigmaBoolean>, depth: usize) -> Result<Arc<SigmaBoolean>, EvalError> {
         let mut res = pk.clone();
         for _ in 1..depth {
             res = cand_normalized(vec![res, pk.clone()])?;
@@ -784,7 +799,7 @@ mod tests {
     }
 
     /// Left-nested COR chain of the given depth. Port of `orChain`.
-    fn or_chain(pk: &SigmaBoolean, depth: usize) -> Result<SigmaBoolean, EvalError> {
+    fn or_chain(pk: &Arc<SigmaBoolean>, depth: usize) -> Result<Arc<SigmaBoolean>, EvalError> {
         let mut res = pk.clone();
         for _ in 1..depth {
             res = cor_normalized(vec![res, pk.clone()])?;
@@ -809,31 +824,77 @@ mod tests {
         crate::policy::ScriptPolicyScope::local(crate::policy::LocalScriptPolicy::STANDARD)
     }
 
-    // ----- consensus: no depth bound -----
+    /// A disjunction of `n` nodes: itself and `n - 1` keys.
+    fn or_of(pk: &Arc<SigmaBoolean>, n: usize) -> Arc<SigmaBoolean> {
+        cor_normalized(vec![pk.clone(); n - 1]).unwrap()
+    }
+
+    // ----- consensus -----
 
     #[test]
-    fn normalized_chains_have_no_depth_bound_under_consensus() {
+    fn normalized_chains_are_bounded_in_depth() {
         let pk = test_pk();
-        let depth = 10 * MAX_SIGMA_TREE_DEPTH;
-        assert_eq!(and_chain(&pk, depth).unwrap().depth(), depth);
-        assert_eq!(or_chain(&pk, depth).unwrap().depth(), depth);
+        for chain in [and_chain, or_chain] {
+            let deepest = chain(&pk, MAX_SIGMA_TREE_DEPTH).unwrap();
+            assert_eq!(deepest.depth(), MAX_SIGMA_TREE_DEPTH);
+            assert!(matches!(
+                chain(&pk, MAX_SIGMA_TREE_DEPTH + 1),
+                Err(EvalError::RuntimeException(_))
+            ));
+        }
     }
 
     #[test]
-    fn at_least_reduce_has_no_depth_bound_under_consensus() {
+    fn at_least_reduce_is_bounded_in_depth() {
         let pk = test_pk();
-        let deep = and_chain(&pk, 10 * MAX_SIGMA_TREE_DEPTH).unwrap();
-        let th = at_least_reduce(2, vec![deep, pk.clone(), pk]).unwrap();
-        assert_eq!(th.depth(), 10 * MAX_SIGMA_TREE_DEPTH + 1);
+        let threshold = |depth| {
+            let child = and_chain(&pk, depth - 1).unwrap();
+            at_least_reduce(2, vec![child, pk.clone(), pk.clone()])
+        };
+        assert_eq!(
+            threshold(MAX_SIGMA_TREE_DEPTH).unwrap().depth(),
+            MAX_SIGMA_TREE_DEPTH
+        );
+        assert!(matches!(
+            threshold(MAX_SIGMA_TREE_DEPTH + 1),
+            Err(EvalError::RuntimeException(_))
+        ));
+    }
+
+    /// The children of a conjecture hold fewer than 1,024 nodes together.
+    #[test]
+    fn every_conjecture_is_bounded_in_nodes() {
+        use ergo_ser::sigma_value::MAX_SIGMA_PROP_NODES;
+        let pk = test_pk();
+        let half = or_of(&pk, 511);
+        type Build = fn(Vec<Arc<SigmaBoolean>>) -> Result<Arc<SigmaBoolean>, EvalError>;
+        let builds: [Build; 3] = [cand_normalized, cor_normalized, |c| at_least_reduce(2, c)];
+        for build in builds {
+            // 511 + 511 + 1 nodes, and the conjecture itself.
+            let largest = build(vec![half.clone(), half.clone(), pk.clone()]).unwrap();
+            assert_eq!(largest.size(), MAX_SIGMA_PROP_NODES);
+            assert!(matches!(
+                build(vec![half.clone(), or_of(&pk, 512), pk.clone()]),
+                Err(EvalError::RuntimeException(_))
+            ));
+            // It can be the result, but no part of another conjecture.
+            assert!(cand_normalized(vec![largest, pk.clone()]).is_err());
+        }
     }
 
     #[test]
     fn consensus_scope_lifts_an_outer_local_policy() {
         let pk = test_pk();
-        let _local = standard_policy();
+        let _local = crate::policy::ScriptPolicyScope::local(crate::policy::LocalScriptPolicy {
+            max_sigma_tree_depth: 5,
+            ..crate::policy::LocalScriptPolicy::STANDARD
+        });
+        assert!(matches!(
+            and_chain(&pk, 6),
+            Err(EvalError::SigmaTreeDepthPolicy { depth: 6, max: 5 })
+        ));
         let _consensus = crate::policy::ScriptPolicyScope::consensus();
-        let depth = MAX_SIGMA_TREE_DEPTH + 1;
-        assert_eq!(and_chain(&pk, depth).unwrap().depth(), depth);
+        assert_eq!(and_chain(&pk, 6).unwrap().depth(), 6);
     }
 
     // ----- local policy: the reader bound -----
@@ -874,9 +935,9 @@ mod tests {
         let deep = and_chain(&pk, MAX_SIGMA_TREE_DEPTH - 1).unwrap();
         let th = at_least_reduce(2, vec![deep, pk.clone(), pk]).unwrap();
         assert_eq!(th.depth(), MAX_SIGMA_TREE_DEPTH);
-        match th {
+        match &*th {
             SigmaBoolean::Cthreshold { k, children } => {
-                assert_eq!(k, 2);
+                assert_eq!(*k, 2);
                 assert_eq!(children.len(), 3);
             }
             other => panic!("expected Cthreshold, got {other:?}"),

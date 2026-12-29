@@ -36,7 +36,8 @@ pub use scan::{
 };
 pub use state::{HydrationSource, WalletState};
 pub use tx_builder::{
-    change_goes_to_fee, select_with_reemission, PaymentRequest, SelectionPlan, UnsignedTxBuilder,
+    change_goes_to_fee, refuse_undeclared_token_burn, select_with_reemission, PaymentRequest,
+    SelectionPlan, UnsignedTxBuilder,
 };
 pub use wallet::{
     migrate_schema, migrate_standalone_schema, owned_to_block_txs, Balance, BlockOutput, BlockTx,

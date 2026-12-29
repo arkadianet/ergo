@@ -220,7 +220,8 @@ pub(super) fn admit(
     }
     let queue = handle.private_queue();
     let validator = ergo_mempool::ErgoValidator;
-    let peek = validator.peek_fee(bytes).map_err(|e| {
+    let script_version = super::tip_context::activated_script_version(state);
+    let peek = validator.peek_fee(bytes, script_version).map_err(|e| {
         MiningApiError::BadRequest(format!("private transaction decode failed: {e:?}"))
     })?;
     let id = hex::encode(peek.tx_id.as_bytes());
@@ -259,11 +260,25 @@ pub(super) fn admit(
             ))
         }
     };
+    // Queue the form a block carries, as the public pool does.
+    let bytes = validator
+        .block_form(bytes, &owned.tx_context)
+        .map_err(|e| {
+            MiningApiError::BadRequest(format!("private transaction validation failed: {e:?}"))
+        })?;
+    let bytes = bytes.as_ref();
+    if bytes.len() > state.mempool.config().max_tx_size_bytes {
+        return Err(MiningApiError::BadRequest(
+            "private transaction exceeds the configured transaction size limit".into(),
+        ));
+    }
     let private_entries = queue.selection_entries();
     let reserved = queue.reserved_inputs();
-    let structure = validator.peek_structure(bytes).map_err(|e| {
-        MiningApiError::BadRequest(format!("private transaction structure failed: {e:?}"))
-    })?;
+    let structure = validator
+        .peek_structure(bytes, script_version)
+        .map_err(|e| {
+            MiningApiError::BadRequest(format!("private transaction structure failed: {e:?}"))
+        })?;
     if structure
         .input_box_ids
         .iter()

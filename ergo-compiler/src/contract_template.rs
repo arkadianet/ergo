@@ -670,7 +670,7 @@ mod tests {
         let src = "/* */\n@contract def t(bob: Int, dave: Int, alice: Int, carol: Long, \
                    erin: Coll[Byte]) = sigmaProp(HEIGHT > bob && HEIGHT > dave && \
                    HEIGHT > alice && HEIGHT.toLong > carol && erin.size > 0)";
-        let bytes = SigmaType::SColl(Box::new(SigmaType::SByte));
+        let bytes = SigmaType::SColl(SigmaType::SByte.into());
         let vals = values(&[
             ("bob", SigmaType::SInt, SigmaValue::Int(1)),
             ("dave", SigmaType::SInt, SigmaValue::Int(2)),

@@ -1,6 +1,7 @@
 // ---- SANTA eval vectors (`test-vectors/santa/eval/`), graded against
-//      SANTA's JVM blessing (sigma-state 6.0.7): the verdict, the cost of
-//      every accepted entry, and its value. Each entry's tree is read with
+//      SANTA's JVM blessing (sigma-state 6.0.7) for the verdict and the value,
+//      and against our own JVM run for the verdict and the cost
+//      (`scripts/santa_eval_oracle`, sigma-state 6.0.10). Each entry's tree is read with
 //      its size field removed, as SANTA's lenient reader parses a tree whose
 //      root is not a SigmaProp, and evaluated with the entry's input bound to
 //      context variable 1, as the vixen runner evaluates it. ----
@@ -84,7 +85,7 @@ fn run_santa_eval_entry(entry: &serde_json::Value) -> (Result<Value, EvalError>,
     ctx.extension
         .insert(1, (SigmaType::SInt, SigmaValue::Int(input)));
     let mut env = Env::new();
-    let mut depth = 0usize;
+    let mut depth = EvalDepth::default();
     let mut cost = CostAccumulator::recording_only();
     let mut trace = None;
     let result = eval_expr(
@@ -117,6 +118,12 @@ fn santa_eval_vectors_match_the_jvm_blessing() {
     for path in &files {
         let file: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let ours = std::fs::read_to_string(path.with_extension("jvm.tsv")).unwrap();
+        let ours: std::collections::HashMap<&str, &str> = ours
+            .lines()
+            .map(|line| line.split_once('\t').unwrap())
+            .collect();
+        assert_eq!(ours.len(), file["entries"].as_array().unwrap().len());
         for entry in file["entries"].as_array().unwrap() {
             let name = format!(
                 "{}/{}",
@@ -125,16 +132,15 @@ fn santa_eval_vectors_match_the_jvm_blessing() {
             );
             let expected = &entry["expected"];
             let (result, cost) = run_santa_eval_entry(entry);
+            let jvm = ours[entry["name"].as_str().unwrap()];
+            assert_eq!(jvm == "errored", expected["error"] == "errored", "{name}");
             match (expected["error"].as_str(), result) {
                 (Some("errored"), Err(_)) => {}
                 (Some("errored"), Ok(v)) => failures.push(format!("{name}: accepted as {v:?}")),
                 (None, Err(e)) => failures.push(format!("{name}: rejected: {e:?}")),
                 (None, Ok(v)) => {
-                    if expected["cost"].as_u64() != Some(cost) {
-                        failures.push(format!(
-                            "{name}: cost {cost}, expected {}",
-                            expected["cost"]
-                        ));
+                    if jvm.parse() != Ok(cost) {
+                        failures.push(format!("{name}: cost {cost}, expected {jvm}"));
                     }
                     if !santa_value_matches(&expected["value"], &v) {
                         failures.push(format!("{name}: value {v:?}"));
@@ -215,7 +221,7 @@ fn serialize_put_cost_header_v1_charges_the_written_d() {
         }
         crate::evaluator::opcodes::method_call::serialize_put_cost(
             &T::SHeader,
-            &Sv::Header(Box::new(h), [0u8; 32], None),
+            &Sv::Header(Box::new(h), ([0u8; 32]).into(), None),
         )
         .unwrap()
     };
@@ -275,7 +281,7 @@ fn global_some_with_an_unresolved_result_type_is_refused() {
 #[test]
 fn global_some_resolves_its_type_variable_past_a_box_that_binds_nothing() {
     const BOX: &str = "63c0843d0008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000000000000000000000000000000000000000000000000000000000000000000000";
-    let some_one = Value::Opt(Some(Box::new(Value::Int(1))));
+    let some_one = Value::Opt(Some(Value::Int(1).into()));
     for (name, tree_hex, cost, expected) in [
         (
             "{val x = 1; val b = box; Global.some[Q](x)}",
@@ -330,7 +336,7 @@ fn global_some_resolves_its_type_variable_past_a_box_that_binds_nothing() {
                     Value::Opt(Some(pair)) if matches!(
                         &**pair,
                         Value::Tuple(items)
-                            if matches!(items.as_slice(), [Value::InlineBox(_), Value::Int(1)])
+                            if matches!(&**items, [Value::InlineBox(_), Value::Int(1)])
                     )
                 ),
                 "{name}: {value:?}"

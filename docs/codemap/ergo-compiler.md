@@ -39,8 +39,8 @@ the native `/api/v1/script/*` surface)
 - `src/binder.rs` — `SigmaBinder` port: env constant substitution + shallow
   rewrites (Coll/min/max/PK/serialize/isEmpty), single bottom-up pass
   documented as fixpoint-equivalent; `bind` (`:115`), `BindError` (`:66`).
-- `src/stype.rs` — parser-domain `SType` (includes `NoType`/`STypeApply`);
-  `is_predef_available` (`:111`) version-gates `SUnsignedBigInt` below v3.
+- `src/stype/mod.rs` — parser-domain `SType` (includes `NoType`/`STypeApply`);
+  `is_predef_available` (`:155`) version-gates `SUnsignedBigInt` below v3.
 - `src/parse/` — `mod.rs` (entry points), `cursor.rs` (token cursor),
   `types.rs` (type grammar), `depth.rs` (constructed-tree limits),
   `expr_atoms.rs` (atoms + postfix suffixes),
@@ -116,7 +116,7 @@ the native `/api/v1/script/*` surface)
 - `TypedExpr` (enum) / `ConstPayload` (enum) — typed AST + constant payloads —
   `src/typed.rs:160` / `:74`
 - `SType` (enum) — parser-domain type; `is_predef_available` version gate —
-  `src/stype.rs:14` / `:111`
+  `src/stype/mod.rs:18` / `:155`
 - `ScriptEnv` (struct) / `EnvValue` (enum) / `lift` (fn) — compile-time env —
   `src/env.rs:82` / `:31` / `:138`
 - `assign_type` (fn) / `TyperError` (enum) — the typer dispatch + reject

@@ -13,6 +13,10 @@ pub enum WalletAdminError {
     BadRequest(String),
     StaleChainTip(String),
     NodeUnavailable(String),
+    /// The node gave no usable answer to a submission, so it may hold the
+    /// transaction with this id. Reported as `node_unavailable`, with a detail
+    /// for the caller.
+    SubmissionUnanswered(String),
     Internal(String),
     Forbidden(String),
     WalletExists,
@@ -39,6 +43,14 @@ pub enum WalletAdminError {
 /// Added to a not-found error while the node lists only part of its pool.
 pub const INCOMPLETE_POOL_NOTE: &str =
     "the node pool listing is incomplete, so a pool output may be missing";
+
+/// What a caller has to know before sending again.
+fn unanswered_note(tx_id: &str) -> String {
+    format!(
+        "the node did not confirm the submission; transaction {tx_id} may have been accepted. \
+         Look it up before sending again"
+    )
+}
 
 pub type WalletError = WalletAdminError;
 pub type WalletAdminErrorKind = WalletAdminError;
@@ -79,7 +91,8 @@ impl WalletErrorSurface {
                 WalletAdminError::ChangeAddressUntracked => "change_address_untracked",
                 WalletAdminError::BadRequest(_) => "bad_request",
                 WalletAdminError::StaleChainTip(_) => "stale_chain_tip",
-                WalletAdminError::NodeUnavailable(_) => "node_unavailable",
+                WalletAdminError::NodeUnavailable(_)
+                | WalletAdminError::SubmissionUnanswered(_) => "node_unavailable",
                 WalletAdminError::Internal(_) => "internal",
                 WalletAdminError::Forbidden(_) => "forbidden",
                 WalletAdminError::WalletExists => "wallet_exists",
@@ -112,7 +125,8 @@ impl WalletErrorSurface {
                 WalletAdminError::ChangeAddressUntracked => "change_address_untracked",
                 WalletAdminError::BadRequest(_) => "bad_request",
                 WalletAdminError::StaleChainTip(_) => "stale_chain_tip",
-                WalletAdminError::NodeUnavailable(_) => "node_unavailable",
+                WalletAdminError::NodeUnavailable(_)
+                | WalletAdminError::SubmissionUnanswered(_) => "node_unavailable",
                 WalletAdminError::Internal(_) => "internal",
                 WalletAdminError::Forbidden(_) => "sensitive_op_disabled",
                 WalletAdminError::WalletExists => "wallet_exists",
@@ -135,13 +149,15 @@ impl WalletErrorSurface {
                 WalletAdminError::TxNotFound => "tx_not_found",
             },
         };
-        let detail = match (self, error) {
-            (Self::Scala, _) => error.detail().map(ToOwned::to_owned),
-            (Self::NativeV1, _) => error.detail().map(ToOwned::to_owned),
+        let detail = match error {
+            WalletAdminError::SubmissionUnanswered(tx_id) => Some(unanswered_note(tx_id)),
+            _ => error.detail().map(ToOwned::to_owned),
         };
         let status = match self {
             Self::Scala => match error {
-                WalletAdminError::ShuttingDown | WalletAdminError::NodeUnavailable(_) => 503,
+                WalletAdminError::ShuttingDown
+                | WalletAdminError::NodeUnavailable(_)
+                | WalletAdminError::SubmissionUnanswered(_) => 503,
                 WalletAdminError::ScanInvalidated => 409,
                 WalletAdminError::WrongPassword => 401,
                 WalletAdminError::StaleChainTip(_) | WalletAdminError::RescanUnavailable(_) => 409,
@@ -169,7 +185,9 @@ impl WalletErrorSurface {
                 | WalletAdminError::RescanUnavailable(_)
                 | WalletAdminError::WalletExists
                 | WalletAdminError::DerivationPathExists => 409,
-                WalletAdminError::ShuttingDown | WalletAdminError::NodeUnavailable(_) => 503,
+                WalletAdminError::ShuttingDown
+                | WalletAdminError::NodeUnavailable(_)
+                | WalletAdminError::SubmissionUnanswered(_) => 503,
                 WalletAdminError::ScanInvalidated => 409,
                 WalletAdminError::WrongPassword => 401,
                 WalletAdminError::Internal(_) => 500,
@@ -231,7 +249,7 @@ impl WalletAdminError {
             Self::ChangeAddressUntracked => "change_address_untracked",
             Self::BadRequest(_) => "bad_request",
             Self::StaleChainTip(_) => "stale_chain_tip",
-            Self::NodeUnavailable(_) => "node_unavailable",
+            Self::NodeUnavailable(_) | Self::SubmissionUnanswered(_) => "node_unavailable",
             Self::Internal(_) => "internal",
             Self::Forbidden(_) => "forbidden",
             Self::WalletExists => "wallet_exists",
@@ -251,6 +269,12 @@ impl WalletAdminError {
             Self::TokenBurnNotAllowed(_) => "token_burn_not_allowed",
             Self::TxNotFound => "tx_not_found",
         }
+    }
+
+    /// Whether a response with a 5xx status may carry this error's detail. The
+    /// detail of the others can describe internals and stays in the log.
+    pub fn detail_is_public(&self) -> bool {
+        matches!(self, Self::SubmissionUnanswered(_))
     }
 
     pub fn detail(&self) -> Option<&str> {
@@ -290,6 +314,7 @@ impl fmt::Display for WalletAdminError {
             Self::BadRequest(value) => write!(f, "bad request: {value}"),
             Self::StaleChainTip(value) => write!(f, "stale chain tip: {value}"),
             Self::NodeUnavailable(value) => write!(f, "node unavailable: {value}"),
+            Self::SubmissionUnanswered(tx_id) => f.write_str(&unanswered_note(tx_id)),
             Self::Internal(value) => write!(f, "internal: {value}"),
             Self::Forbidden(value) => write!(f, "forbidden: {value}"),
             Self::WalletExists => f.write_str("wallet already exists"),

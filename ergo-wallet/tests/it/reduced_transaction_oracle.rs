@@ -851,7 +851,7 @@ fn transaction_reduction_rejects_verifier_only_validation_soft_forks() {
             tx.inputs[0].extension.values.insert(
                 0,
                 (
-                    SigmaType::SColl(Box::new(SigmaType::SByte)),
+                    SigmaType::coll(SigmaType::SByte),
                     SigmaValue::Coll(CollValue::Bytes(payload)),
                 ),
             );

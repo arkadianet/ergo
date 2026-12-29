@@ -715,6 +715,8 @@ fn two_of_two_multisig_signs_with_a_custody_held_single_use_nonce() {
         hints: Some(hints),
         inputs: None,
         data_inputs: None,
+        inputs_raw: None,
+        data_inputs_raw: None,
     };
     let signed = engine
         .transaction_sign(request.clone())

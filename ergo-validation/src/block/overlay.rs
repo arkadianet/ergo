@@ -4,6 +4,7 @@ use ergo_primitives::digest::Digest32;
 use ergo_ser::ergo_box::ErgoBox;
 use ergo_ser::transaction::Transaction;
 
+use super::shared_boxes::SharedBoxValues;
 use crate::context::UtxoView;
 
 /// UTXO overlay for intra-block transaction dependencies.
@@ -50,6 +51,12 @@ impl<'a> BlockUtxoOverlay<'a> {
             applied_outputs: HashSet::new(),
             spent_in_block: HashSet::new(),
         }
+    }
+
+    /// The values the transactions of the block share, for the same
+    /// `transactions` passed to [`Self::new`].
+    pub(super) fn shared_box_values(&self, transactions: &[Transaction]) -> SharedBoxValues {
+        SharedBoxValues::for_block(transactions, &self.block_outputs)
     }
 
     /// Commit the transaction at `index` of the block passed to [`Self::new`]:

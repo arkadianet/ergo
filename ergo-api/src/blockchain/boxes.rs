@@ -14,9 +14,10 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use ergo_indexer_types::types::IndexedErgoBox;
 use ergo_indexer_types::BoxId;
+use ergo_rest_json::context_extension_entries;
 use ergo_ser::address::{encode_address, NetworkPrefix};
-use ergo_ser::input::{split_context_extension_bytes, SpendingProof};
-use ergo_ser::register::split_register_bytes;
+use ergo_ser::ergo_box::ErgoBoxCandidate;
+use ergo_ser::input::SpendingProof;
 use serde::Serialize;
 
 use super::{internal_error, not_found, parse_modifier_id, BlockchainState};
@@ -136,13 +137,9 @@ pub(crate) fn build_indexed_box_response(
             amount: t.amount,
         })
         .collect();
-    let registers = encode_registers(candidate.register_bytes())?;
+    let registers = encode_registers(candidate);
     let address = encode_address(network, candidate.ergo_tree(), candidate.ergo_tree_bytes());
-    let spending_proof = b
-        .spending_proof
-        .as_ref()
-        .map(encode_spending_proof)
-        .transpose()?;
+    let spending_proof = b.spending_proof.as_ref().map(encode_spending_proof);
 
     // Recompute the box id from the canonical box bytes — the indexer
     // record stores the parsed `ErgoBox` but not its precomputed id, so
@@ -171,29 +168,34 @@ pub(crate) fn build_indexed_box_response(
 
 const REGISTER_NAMES: [&str; 6] = ["R4", "R5", "R6", "R7", "R8", "R9"];
 
-/// Slice register-bytes into per-register hex chunks. Mirrors
-/// `ergo-node/src/api_bridge.rs::encode_output`'s register-encoding
-/// invariant — the parser preserves wire-form bytes verbatim, and we
-/// emit them without re-serialization.
-fn encode_registers(register_bytes: &[u8]) -> Result<BTreeMap<String, String>, String> {
-    let slices =
-        split_register_bytes(register_bytes).map_err(|e| format!("register split: {e}"))?;
-    Ok(slices
-        .into_iter()
-        .enumerate()
-        .map(|(i, bytes)| (REGISTER_NAMES[i].to_string(), hex::encode(bytes)))
-        .collect())
+/// The registers as the JSON shows them: the bytes the parser preserved, one
+/// slice each, not a re-serialization. A box whose registers cannot be told
+/// apart is shown without them, so that it does not fail its page.
+fn encode_registers(candidate: &ErgoBoxCandidate) -> BTreeMap<String, String> {
+    if candidate.registers_unread() {
+        return BTreeMap::new();
+    }
+    let slices = candidate.split_registers().unwrap_or_else(|error| {
+        tracing::debug!(%error, "a box is shown without its registers");
+        Vec::new()
+    });
+    REGISTER_NAMES
+        .iter()
+        .zip(slices)
+        .map(|(name, bytes)| (name.to_string(), hex::encode(bytes)))
+        .collect()
 }
 
-fn encode_spending_proof(proof: &SpendingProof) -> Result<SpendingProofEntry, String> {
-    let entries = split_context_extension_bytes(proof.extension_bytes())
-        .map_err(|e| format!("spending-proof extension split: {e}"))?;
-    let extension: BTreeMap<String, String> = entries
-        .into_iter()
-        .map(|(k, v)| (k.to_string(), hex::encode(v)))
-        .collect();
-    Ok(SpendingProofEntry {
+fn encode_spending_proof(proof: &SpendingProof) -> SpendingProofEntry {
+    let entries = context_extension_entries(proof).unwrap_or_else(|error| {
+        tracing::debug!(%error, "a spending proof is shown without its extension");
+        Vec::new()
+    });
+    SpendingProofEntry {
         proof_bytes: hex::encode(&proof.proof),
-        extension,
-    })
+        extension: entries
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), hex::encode(v)))
+            .collect(),
+    }
 }

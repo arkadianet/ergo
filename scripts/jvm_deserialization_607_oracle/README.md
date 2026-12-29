@@ -1,5 +1,7 @@
 The oracles pin sigma-state 6.0.7 and record actual JVM results rather than
-assuming the Rust limit or error classification. `DeserializationOracle.scala`
+assuming the Rust limit or error classification. The fixtures hold the results
+of sigma-state 6.0.10, recaptured by running the same scripts on the ergo 6.0.9
+jar (`--jar`, without the `using dep` line). `DeserializationOracle.scala`
 records descriptor boundaries, exact direct-reader positions, validation rule
 identities, canonical constants and size-delimited tree wrapping.
 `SoftForkOracle.scala` exercises Interpreter.verify with enabled, disabled,

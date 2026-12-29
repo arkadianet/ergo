@@ -86,7 +86,8 @@ fn target_block_params_keep_earlier_epoch_rule_statuses() {
 
     // A mid-epoch block keeps the status activated two epochs earlier.
     assert_eq!(
-        target_block_params(&store, None).validation_settings,
+        target_block_params(store.active_params(), store.validation_settings(), None)
+            .validation_settings,
         expected
     );
 
@@ -95,7 +96,11 @@ fn target_block_params_keep_earlier_epoch_rule_statuses() {
     let replaced = status_update(1011, RuleStatus::Replaced(1016));
     let mut voted = epoch_row(3 * VOTING_LENGTH, replaced.clone());
     voted.input_cost += 1;
-    let target = target_block_params(&store, Some(&voted));
+    let target = target_block_params(
+        store.active_params(),
+        store.validation_settings(),
+        Some(&voted),
+    );
     assert_eq!(
         target.validation_settings,
         ProtocolParams::from_active_with_settings(&voted, &cumulative.updated(&replaced))

@@ -27,18 +27,15 @@ use utxo::process_block_utxo;
 /// Parameters pricing and gating the target block's transactions. Scala
 /// appends the block, validating an epoch-start extension, before executing
 /// its transactions, so an epoch-start block uses its voted row and any other
-/// block the active row. Rule statuses are the store's cumulative settings
-/// (Scala `ErgoStateContext.validationSettings`); one row's
+/// block the active row. Rule statuses are the cumulative settings before the
+/// block (Scala `ErgoStateContext.validationSettings`); one row's
 /// `activated_update` is only that epoch's delta.
 fn target_block_params(
-    store: &impl ergo_state::ChainStateRead,
+    active: &ergo_validation::ActiveProtocolParameters,
+    settings: &ergo_validation::ErgoValidationSettings,
     voted_params_row: Option<&ergo_validation::ActiveProtocolParameters>,
 ) -> ProtocolParams {
-    ProtocolParams::for_block(
-        store.active_params(),
-        voted_params_row,
-        store.validation_settings(),
-    )
+    ProtocolParams::for_block(active, voted_params_row, settings)
 }
 
 /// Tally the applied block's ancestors. The best-header height index can
@@ -60,6 +57,33 @@ fn branch_epoch_votes(
         return Ok(Vec::new());
     }
     epoch_votes_from(&|id| store.get_header(id), parent_id, height, voting_length)
+}
+
+/// The tally [`branch_epoch_votes`] skips, for the first epoch start after a
+/// snapshot install, as far as `rules_before_epoch_start` needs it.
+///
+/// After a NiPoPoW bootstrap most headers of that epoch are not stored. Only
+/// votes its first header cast are tallied, and that header is one of the
+/// difficulty headers a proof carries. If it did not vote for larger blocks,
+/// no block size below the announced one was in force, and the tally is
+/// returned empty. Otherwise, or without that header, the result is `None`.
+fn first_epoch_votes_after_snapshot(
+    store: &impl ergo_state::HeaderSectionStore,
+    parent_id: [u8; 32],
+    height: u32,
+    voting_length: u32,
+) -> Result<Option<Vec<(i8, i32)>>, BlockProcessError> {
+    const LARGER_BLOCKS: u8 = 3;
+    match epoch_votes_from(&|id| store.get_header(id), parent_id, height, voting_length) {
+        Err(BlockProcessError::ParentNotFound { .. }) => {}
+        tally => return tally.map(Some),
+    }
+    let epoch_start = height.saturating_sub(voting_length);
+    let first =
+        crate::header_proc::find_header_at_height(store, &parent_id, height - 1, epoch_start);
+    Ok(first
+        .is_ok_and(|header| !header.votes.contains(&LARGER_BLOCKS))
+        .then(Vec::new))
 }
 
 /// Reads a stored header's bytes by id.

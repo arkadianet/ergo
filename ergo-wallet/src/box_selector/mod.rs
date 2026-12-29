@@ -43,6 +43,38 @@ pub struct BoxSummary {
     pub tokens: BTreeMap<[u8; 32], u64>,
 }
 
+impl BoxSummary {
+    /// Summary of a box from its token entries. A box may list one token in
+    /// several entries; the summary holds their sum.
+    pub fn new(
+        box_id: [u8; 32],
+        value: u64,
+        token_entries: impl IntoIterator<Item = ([u8; 32], u64)>,
+    ) -> Result<Self, WalletError> {
+        Ok(Self {
+            box_id,
+            value,
+            tokens: sum_token_entries(token_entries)?,
+        })
+    }
+}
+
+/// Total amount per token id. Token lists may repeat an id, and block rules
+/// count the sum, so a list must never be collected into a map directly: that
+/// keeps only the last entry.
+pub fn sum_token_entries(
+    entries: impl IntoIterator<Item = ([u8; 32], u64)>,
+) -> Result<BTreeMap<[u8; 32], u64>, WalletError> {
+    let mut totals: BTreeMap<[u8; 32], u64> = BTreeMap::new();
+    for (id, amount) in entries {
+        let total = totals.entry(id).or_insert(0);
+        *total = total.checked_add(amount).ok_or_else(|| {
+            WalletError::TxBuild(format!("total of token {} exceeds u64", hex::encode(id)))
+        })?;
+    }
+    Ok(totals)
+}
+
 /// What the selector returns: selected box ids + change metadata.
 /// Caller fetches full ErgoBox bytes via `WalletChainAccess::lookup_utxo`
 /// post-selection.

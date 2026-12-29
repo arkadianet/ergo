@@ -13,16 +13,16 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use ergo_indexer_types::types::IndexedErgoTransaction;
 use ergo_indexer_types::{BoxId, TxId};
-use ergo_primitives::reader::VlqReader;
-use ergo_ser::address::{encode_address, NetworkPrefix};
+use ergo_ser::address::{encode_address, encode_p2s, NetworkPrefix};
 use ergo_ser::ergo_box::{ErgoBox, ErgoBoxCandidate};
-use ergo_ser::transaction::read_transaction;
+use ergo_ser::transaction::read_transaction_of_any_version;
 use serde::Serialize;
 
 use super::{
     build_indexed_box_response, internal_error, not_caught_up, not_found, parse_modifier_id,
-    BlockchainState, IndexedErgoBoxResponse,
+    AssetEntry, BlockchainState, IndexedErgoBoxResponse, SpendingProofEntry,
 };
+use crate::compat::types::ScalaFullBlock;
 use crate::types::{ApiAsset, ApiIoBox, ApiTxDetail};
 
 /// JSON wire shape for `IndexedErgoTransaction` per `openapi.yaml`. All
@@ -106,16 +106,6 @@ pub(crate) fn build_indexed_tx_response(
         .as_ref()
         .ok_or_else(|| "chain reader missing; tx routes require chain plumbing".to_string())?;
 
-    let inputs = tx
-        .input_nums
-        .iter()
-        .map(|n| dereference_box(state, *n, "input"))
-        .collect::<Result<Vec<_>, _>>()?;
-    let outputs = tx
-        .output_nums
-        .iter()
-        .map(|n| dereference_box(state, *n, "output"))
-        .collect::<Result<Vec<_>, _>>()?;
     let data_inputs = tx
         .data_inputs
         .iter()
@@ -137,6 +127,30 @@ pub(crate) fn build_indexed_tx_response(
     let header = chain.header_by_id(&block_id).ok_or_else(|| {
         format!("header {block_id} missing despite indexed tx at height {height_u32}")
     })?;
+
+    let boxes =
+        |numbers: &[i64], role: BoxRole| {
+            numbers
+                .iter()
+                .enumerate()
+                .map(
+                    |(place, number)| {
+                        match dereference_box(state, *number, role)? {
+                Some(shown) => Ok(shown),
+                None => chain
+                    .try_full_block_by_id(&block_id)
+                    .map_err(|error| error.to_string())?
+                    .and_then(|block| box_of_block(state.network, &block, tx, role, place, *number))
+                    .ok_or_else(|| {
+                        format!("{role:?} box at global index {number} cannot be read by this node")
+                    }),
+            }
+                    },
+                )
+                .collect::<Result<Vec<_>, String>>()
+        };
+    let inputs = boxes(&tx.input_nums, BoxRole::Input)?;
+    let outputs = boxes(&tx.output_nums, BoxRole::Output)?;
 
     // Confirmation count: `best - inclusion`, matching Scala
     // `IndexedErgoTransaction.scala:62`
@@ -169,25 +183,86 @@ pub(crate) fn build_indexed_tx_response(
 /// Dereference a box global index back to its full `IndexedErgoBox`
 /// record and project it to the wire DTO. Missing rows are a consistency
 /// failure (apply writes box rows + tx rows in the same redb txn), so we
-/// surface them as 500 rather than silently producing partial output.
+/// surface them as 500 rather than silently producing partial output. `None`
+/// for a box that is intact but does not read.
 fn dereference_box(
     state: &BlockchainState,
     global_index: i64,
-    role: &str,
-) -> Result<IndexedErgoBoxResponse, String> {
+    role: BoxRole,
+) -> Result<Option<IndexedErgoBoxResponse>, String> {
     if global_index < 0 {
         return Err(format!(
-            "tx references negative {role} global index {global_index}"
+            "tx references negative {role:?} global index {global_index}"
         ));
     }
-    let b = state
-        .indexer
-        .box_by_global_index(global_index as u64)
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| {
-            format!("tx references missing {role} box at global index {global_index}")
-        })?;
-    build_indexed_box_response(state.network, &b)
+    match state.indexer.box_by_global_index(global_index as u64) {
+        Ok(Some(b)) => build_indexed_box_response(state.network, &b).map(Some),
+        Ok(None) => Err(format!(
+            "tx references missing {role:?} box at global index {global_index}"
+        )),
+        Err(error) if error.is_unreadable_box() => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// The side of a transaction a box is on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BoxRole {
+    Input,
+    Output,
+}
+
+/// The box at `place` of `tx`, taken from `block`, which holds `tx`. For a box
+/// that does not read from its row.
+fn box_of_block(
+    network: NetworkPrefix,
+    block: &ScalaFullBlock,
+    tx: &IndexedErgoTransaction,
+    role: BoxRole,
+    place: usize,
+    global_index: i64,
+) -> Option<IndexedErgoBoxResponse> {
+    let transactions = &block.block_transactions.transactions;
+    let tx_id = hex::encode(tx.id.as_bytes());
+    let this = transactions.iter().find(|shown| shown.id == tx_id)?;
+    let box_id = match role {
+        BoxRole::Input => &this.inputs.get(place)?.box_id,
+        BoxRole::Output => &this.outputs.get(place)?.box_id,
+    };
+    let output = transactions
+        .iter()
+        .flat_map(|shown| &shown.outputs)
+        .find(|output| output.box_id == *box_id)?;
+    let spent = transactions.iter().find_map(|shown| {
+        let input = shown.inputs.iter().find(|input| input.box_id == *box_id)?;
+        Some((shown.id.clone(), &input.spending_proof))
+    });
+    let (spent_transaction_id, spending_proof) = spent.unzip();
+    Some(IndexedErgoBoxResponse {
+        box_id: output.box_id.clone(),
+        value: output.value,
+        ergo_tree: output.ergo_tree.clone(),
+        assets: output
+            .assets
+            .iter()
+            .map(|asset| AssetEntry {
+                token_id: asset.token_id.clone(),
+                amount: asset.amount,
+            })
+            .collect(),
+        creation_height: output.creation_height,
+        additional_registers: output.additional_registers.clone(),
+        transaction_id: output.transaction_id.clone(),
+        index: output.index,
+        address: encode_p2s(network, &hex::decode(&output.ergo_tree).ok()?),
+        spent_transaction_id,
+        inclusion_height: tx.height,
+        spending_proof: spending_proof.map(|proof| SpendingProofEntry {
+            proof_bytes: proof.proof_bytes.clone(),
+            extension: proof.extension.clone().into_iter().collect(),
+        }),
+        global_index,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -283,7 +358,11 @@ fn io_from_candidate(
 ) -> ApiIoBox {
     ApiIoBox {
         box_id,
-        address: Some(encode_address(network, c.ergo_tree(), c.ergo_tree_bytes())),
+        address: Some(encode_address(
+            network,
+            c.ergo_tree(),
+            c.serialized_ergo_tree_bytes(),
+        )),
         value: Some(c.value),
         tokens: Some(
             c.tokens
@@ -308,8 +387,8 @@ fn build_tx_detail_unconfirmed(
     bytes: &[u8],
     pool_outputs: &HashMap<BoxId, ErgoBox>,
 ) -> Result<ApiTxDetail, String> {
-    let mut r = VlqReader::new(bytes);
-    let tx = read_transaction(&mut r).map_err(|e| format!("pool tx parse: {e}"))?;
+    let (tx, _) =
+        read_transaction_of_any_version(bytes).map_err(|e| format!("pool tx parse: {e}"))?;
 
     let outputs = tx
         .output_candidates

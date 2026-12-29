@@ -37,6 +37,10 @@ pub(super) fn cfg_with_mode(
         node_name: "y".into(),
         blocks_to_keep: btk,
         keep_versions: ergo_state::store::ROLLBACK_WINDOW,
+        ad_proofs_suffix_length: Some(
+            ergo_state::store::ad_proofs::DEFAULT_AD_PROOFS_SUFFIX_LENGTH,
+        ),
+        remove_expired_ad_proofs: false,
         state_type,
         verify_transactions: vt,
         utxo_bootstrap: false,

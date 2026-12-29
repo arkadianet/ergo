@@ -230,7 +230,7 @@ fn block_validation_accepts_a_proof_the_local_policy_declines() {
     extension.values.insert(
         0,
         (
-            SigmaType::SColl(Box::new(SigmaType::SByte)),
+            SigmaType::coll(SigmaType::SByte),
             SigmaValue::Coll(CollValue::Bytes(spine_proof(3_000))),
         ),
     );

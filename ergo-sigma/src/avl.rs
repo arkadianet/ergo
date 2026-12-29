@@ -8,7 +8,7 @@
 //! Operations supported: lookup, update, insert, digest extraction.
 
 use ergo_avltree::authenticated_tree_ops::AuthenticatedTreeOps;
-use ergo_avltree::batch_avl_verifier::BatchAVLVerifier;
+use ergo_avltree::batch_avl_verifier::{BatchAVLVerifier, UnpackedTree};
 use ergo_avltree::batch_node::{AVLTree, Node, NodeHeader};
 use ergo_avltree::operation::{KeyDelta, KeyValue, Operation};
 use std::cell::Cell;
@@ -56,11 +56,11 @@ impl Drop for AvlGuard {
 /// Tallest AVL proof tree a script may hand to an AvlTree method.
 ///
 /// The verifier walks the reconstructed tree recursively, one stack frame per
-/// level, so a taller well-formed proof fails the method call (a script
-/// error) before any tree is built. Malformed proofs are unaffected and keep
-/// their per-method results. Validation threads are sized
-/// (`ergo_ser::decode_stack::DECODE_THREAD_STACK_BYTES`) to walk at least
-/// twice this height.
+/// level (about 720 bytes in an optimized build), so a taller well-formed proof
+/// fails the method call (a script error) before any tree is built. Malformed
+/// proofs are unaffected and keep their per-method results. Validation threads
+/// are sized (`ergo_ser::decode_stack::DECODE_THREAD_STACK_BYTES`) to walk at
+/// least twice this height.
 pub const MAX_SCRIPT_AVL_PROOF_HEIGHT: usize = 12_000;
 
 /// Length of an AVL+ digest: a 32-byte root label plus one height byte.
@@ -152,6 +152,175 @@ pub fn proof_tree_height(
         [root] => Some(*root as usize),
         _ => None,
     }
+}
+
+/// Trees unpacked from proofs, kept for the verifiers of one script
+/// evaluation.
+///
+/// Verifiers made here for proofs with the same tree share it, instead of each
+/// unpacking it again. They are what [`AvlVerifier::new_with_height_bound`]
+/// makes for the same arguments: an operation copies what it changes.
+#[derive(Default)]
+pub struct ProofTrees {
+    /// Latest last.
+    known: Vec<ProofTree>,
+}
+
+struct ProofTree {
+    key_length: usize,
+    value_length_opt: Option<usize>,
+    /// The part of the proof that packs the tree, end marker included.
+    packed: Vec<u8>,
+    height: usize,
+    tree: UnpackedTree,
+}
+
+/// Trees kept, and the packed bytes of all of them.
+const MAX_PROOF_TREES: usize = 16;
+const MAX_PACKED_BYTES: usize = 256 * 1024;
+
+impl ProofTrees {
+    fn position(
+        &self,
+        proof: &[u8],
+        key_length: usize,
+        value_length_opt: Option<usize>,
+    ) -> Option<usize> {
+        self.known.iter().position(|t| {
+            t.key_length == key_length
+                && t.value_length_opt == value_length_opt
+                && proof.starts_with(&t.packed)
+        })
+    }
+
+    /// Whether the tree of `proof` is kept from an earlier verifier.
+    pub fn knows(&self, proof: &[u8], key_length: usize, value_length_opt: Option<usize>) -> bool {
+        self.position(proof, key_length, value_length_opt).is_some()
+    }
+
+    /// [`AvlVerifier::new_with_height_bound`] without operation bounds.
+    pub fn verifier(
+        &mut self,
+        digest: &[u8],
+        proof: &[u8],
+        key_length: usize,
+        value_length_opt: Option<usize>,
+        max_tree_height: usize,
+    ) -> Result<AvlVerifier, AvlVerifierError> {
+        check_lengths(digest, key_length)?;
+        let known = self.position(proof, key_length, value_length_opt);
+        let index = match known {
+            Some(index) => index,
+            None => {
+                let height = scan_proof(proof, key_length, value_length_opt, max_tree_height)?;
+                let unpacked = {
+                    let _guard = AvlGuard::arm();
+                    let proof = bytes::Bytes::copy_from_slice(proof);
+                    // As in `AvlVerifier::construct`.
+                    catch_unwind(AssertUnwindSafe(|| {
+                        UnpackedTree::new(&proof, crate_tree(key_length, value_length_opt))
+                    }))
+                };
+                let tree = match unpacked {
+                    Ok(Ok(tree)) => tree,
+                    Ok(Err(e)) => return Err(AvlVerifierError::Rejected(format!("{e}"))),
+                    Err(_) => {
+                        return Err(AvlVerifierError::Rejected(
+                            "AVL verifier construction panicked on a malformed proof".to_string(),
+                        ))
+                    }
+                };
+                let packed = proof[..tree.packed_length()].to_vec();
+                let held =
+                    |known: &[ProofTree]| known.iter().map(|t| t.packed.len()).sum::<usize>();
+                while !self.known.is_empty()
+                    && (self.known.len() >= MAX_PROOF_TREES
+                        || held(&self.known) + packed.len() > MAX_PACKED_BYTES)
+                {
+                    self.known.remove(0);
+                }
+                self.known.push(ProofTree {
+                    key_length,
+                    value_length_opt,
+                    packed,
+                    height,
+                    tree,
+                });
+                self.known.len() - 1
+            }
+        };
+        let known = &self.known[index];
+        if known.height > max_tree_height {
+            return Err(AvlVerifierError::TooTall {
+                height: known.height,
+                bound: max_tree_height,
+            });
+        }
+        let starting_digest = bytes::Bytes::copy_from_slice(digest);
+        let proof = bytes::Bytes::copy_from_slice(proof);
+        match known.tree.verifier(&starting_digest, &proof) {
+            Ok(verifier) => Ok(AvlVerifier {
+                root_height: i64::from(digest[AVL_DIGEST_LENGTH - 1]),
+                inner: Some(verifier),
+            }),
+            Err(e) => Err(AvlVerifierError::Rejected(format!("{e}"))),
+        }
+    }
+}
+
+fn crate_tree(key_length: usize, value_length_opt: Option<usize>) -> AVLTree {
+    AVLTree::new(
+        |d| Node::LabelOnly(NodeHeader::new(Some(*d), None)),
+        key_length,
+        value_length_opt,
+    )
+}
+
+/// The checks that come before the proof is read.
+fn check_lengths(digest: &[u8], key_length: usize) -> Result<(), AvlVerifierError> {
+    let rejected = |reason: String| Err(AvlVerifierError::Rejected(reason));
+    // scrypto 3.0.0 AuthenticatedTreeOps.scala:33 fatally allocates an
+    // Int.MaxValue-sized infinity key. Reject this wire-reachable class
+    // before constructing the upstream tree; allocation failure cannot
+    // be contained by catch_unwind.
+    if key_length >= i32::MAX as usize {
+        return rejected("AVL key length exceeds the JVM array limit".to_string());
+    }
+    // The crate checks these two before reading the proof; checking them
+    // first keeps the failure order of the reconstruction.
+    if key_length == 0 {
+        return rejected("AVL key length must be positive".to_string());
+    }
+    if digest.len() != AVL_DIGEST_LENGTH {
+        return rejected(format!(
+            "AVL digest must be {AVL_DIGEST_LENGTH} bytes, got {}",
+            digest.len()
+        ));
+    }
+    Ok(())
+}
+
+/// Structural pre-scan, returning the tree's height. A proof that fails here
+/// also fails the crate's reconstruction (same grammar, same failure points),
+/// so the verdict is unchanged; the crate is simply never handed a proof it
+/// would reject mid-parse, which would otherwise drop a partially built (and
+/// possibly very deep) tree.
+fn scan_proof(
+    proof: &[u8],
+    key_length: usize,
+    value_length_opt: Option<usize>,
+    max_tree_height: usize,
+) -> Result<usize, AvlVerifierError> {
+    let height = proof_tree_height(proof, key_length, value_length_opt).ok_or_else(|| {
+        AvlVerifierError::Rejected("malformed AVL proof: tree reconstruction fails".to_string())
+    })?;
+    if height > max_tree_height {
+        return Err(AvlVerifierError::TooTall {
+            height,
+            bound: max_tree_height,
+        });
+    }
+    Ok(height)
 }
 
 /// `BatchAVLVerifier::perform_one_operation`, failing a key whose length is
@@ -404,37 +573,13 @@ impl AvlVerifier {
         max_tree_height: Option<usize>,
     ) -> Result<Self, AvlVerifierError> {
         let rejected = |reason: String| Err(AvlVerifierError::Rejected(reason));
-        // scrypto 3.0.0 AuthenticatedTreeOps.scala:33 fatally allocates an
-        // Int.MaxValue-sized infinity key. Reject this wire-reachable class
-        // before constructing the upstream tree; allocation failure cannot
-        // be contained by catch_unwind.
-        if key_length >= i32::MAX as usize {
-            return rejected("AVL key length exceeds the JVM array limit".to_string());
-        }
-        // The crate checks these two before reading the proof; checking them
-        // first keeps the failure order of the reconstruction.
-        if key_length == 0 {
-            return rejected("AVL key length must be positive".to_string());
-        }
-        if digest.len() != AVL_DIGEST_LENGTH {
-            return rejected(format!(
-                "AVL digest must be {AVL_DIGEST_LENGTH} bytes, got {}",
-                digest.len()
-            ));
-        }
-        // Structural pre-scan. A proof that fails here also fails the
-        // crate's reconstruction (same grammar, same failure points), so the
-        // verdict is unchanged; the crate is simply never handed a proof it
-        // would reject mid-parse, which would otherwise drop a partially
-        // built (and possibly very deep) tree.
-        let Some(height) = proof_tree_height(proof, key_length, value_length_opt) else {
-            return rejected("malformed AVL proof: tree reconstruction fails".to_string());
-        };
-        if let Some(bound) = max_tree_height {
-            if height > bound {
-                return Err(AvlVerifierError::TooTall { height, bound });
-            }
-        }
+        check_lengths(digest, key_length)?;
+        scan_proof(
+            proof,
+            key_length,
+            value_length_opt,
+            max_tree_height.unwrap_or(usize::MAX),
+        )?;
         let digest = bytes::Bytes::from(digest.to_vec());
         let proof = bytes::Bytes::from(proof.to_vec());
         // The upstream crate can `panic!` while parsing a malformed proof into
@@ -455,11 +600,7 @@ impl AvlVerifier {
             BatchAVLVerifier::new(
                 &digest,
                 &proof,
-                AVLTree::new(
-                    |d| Node::LabelOnly(NodeHeader::new(Some(*d), None)),
-                    key_length,
-                    value_length_opt,
-                ),
+                crate_tree(key_length, value_length_opt),
                 max_num_operations,
                 max_deletes,
             )

@@ -267,6 +267,18 @@ fn boot_mirror_does_not_block_above_sentinel_inv_requests() {
         &new_id,
         new_header.ad_proofs_root.as_bytes(),
     );
+    coord
+        .sync_state_mut()
+        .add_pending_block(chain_tip + 1, new_id);
+    coord.assembly_mut().register_header(
+        ergo_ser::modifier_id::ExpectedSections::from_header(
+            &new_id,
+            new_header.transactions_root.as_bytes(),
+            new_header.extension_root.as_bytes(),
+            new_header.ad_proofs_root.as_bytes(),
+        ),
+        true,
+    );
     // Confirm the section is NOT yet in the store (so the Inv
     // would normally drive a request).
     use ergo_sync::coordinator::ChainView;

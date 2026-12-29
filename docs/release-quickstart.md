@@ -116,7 +116,6 @@ secrets directory and key files. On Unix the wizard creates `secrets/` with
 mode `0700`, and both the wizard and `api-key generate` create key files with
 mode `0600`. The wizard installs no service.
 
-To build a service on the node's API, read [the integrator guide](integrators.md).
 For modes, monitoring, backups and graceful shutdown, read
 [operating the node](operating.md). Use `ergo-wallet --help` for wallet
 commands. Review [CHANGELOG.md](../CHANGELOG.md) before upgrades. Source build

@@ -181,7 +181,7 @@ fn fold_prove_dlog_dhtuple(expr: Expr) -> Expr {
                 val: SigmaValue::GroupElement(ge),
             } => Expr::Const {
                 tpe: SigmaType::SSigmaProp,
-                val: SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(ge)),
+                val: SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(ge).into()),
             },
             other => Expr::Op(IrNode {
                 opcode: CREATE_PROVE_DLOG,
@@ -224,7 +224,7 @@ fn fold_prove_dlog_dhtuple(expr: Expr) -> Expr {
                 // fully-faithful post-CSE ordering would also catch.)
             ) if g != h && g != u && g != v && h != u && h != v && u != v => Expr::Const {
                 tpe: SigmaType::SSigmaProp,
-                val: SigmaValue::SigmaProp(SigmaBoolean::ProveDHTuple { g, h, u, v }),
+                val: SigmaValue::SigmaProp((SigmaBoolean::ProveDHTuple { g, h, u, v }).into()),
             },
             (g, h, u, v) => Expr::Op(IrNode {
                 opcode: CREATE_PROVE_DHTUPLE,
@@ -321,7 +321,7 @@ mod tests {
             lower(dlog),
             Expr::Const {
                 tpe: SigmaType::SSigmaProp,
-                val: SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(ge(0xAA))),
+                val: SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(ge(0xAA)).into()),
             }
         );
     }
@@ -363,12 +363,15 @@ mod tests {
             lower(dht),
             Expr::Const {
                 tpe: SigmaType::SSigmaProp,
-                val: SigmaValue::SigmaProp(SigmaBoolean::ProveDHTuple {
-                    g: ge(1),
-                    h: ge(2),
-                    u: ge(3),
-                    v: ge(4),
-                }),
+                val: SigmaValue::SigmaProp(
+                    (SigmaBoolean::ProveDHTuple {
+                        g: ge(1),
+                        h: ge(2),
+                        u: ge(3),
+                        v: ge(4),
+                    })
+                    .into()
+                ),
             }
         );
     }
@@ -527,7 +530,7 @@ mod tests {
                 elem_type: SigmaType::SSigmaProp,
                 items: vec![Expr::Const {
                     tpe: SigmaType::SSigmaProp,
-                    val: SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(ge(0xBB))),
+                    val: SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(ge(0xBB)).into()),
                 }],
             },
         });
@@ -579,7 +582,7 @@ mod tests {
     fn lower_is_idempotent_on_already_lowered_trees() {
         let folded = Expr::Const {
             tpe: SigmaType::SSigmaProp,
-            val: SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(ge(1))),
+            val: SigmaValue::SigmaProp(SigmaBoolean::ProveDlog(ge(1)).into()),
         };
         assert_eq!(lower(folded.clone()), folded);
     }

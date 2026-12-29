@@ -339,6 +339,42 @@ fn cost_total_oracle_mainnet_700000_700001() {
     );
 }
 
+/// The default local script policy leaves ordinary transactions alone: each of
+/// these takes less than a hundredth of the work and memory it allows.
+#[test]
+fn mainnet_transactions_stay_far_below_the_local_script_policy() {
+    use ergo_validation::{LocalScriptPolicy, ScriptPolicyScope};
+    let standard = LocalScriptPolicy::STANDARD;
+    let hundredth = LocalScriptPolicy {
+        max_work: standard.max_work / 100,
+        max_live_bytes: standard.max_live_bytes / 100,
+        ..standard
+    };
+    let fixture = load_fixture();
+    let pool = load_input_box_pool();
+    let params = ProtocolParams::mainnet_default();
+    assert!(!fixture.transactions.is_empty());
+    for rec in &fixture.transactions {
+        let tx_bytes = hex::decode(&rec.tx_bytes).expect("tx_bytes hex");
+        let ctx = build_ctx(&fixture.headers[&rec.height.to_string()], rec.height);
+        let utxo = build_utxo_for_tx(&tx_bytes, &pool, &rec.tx_id);
+        let mut cost = CostAccumulator::new(
+            JitCost::from_block_cost(params.max_block_cost).expect("block cap"),
+        );
+        let mut tx_cx = ergo_validation::TxValidationCtx {
+            ctx: &ctx,
+            params: &params,
+            cost: &mut cost,
+            last_headers: &[],
+            rules: ergo_validation::TxValidationRules::default(),
+        };
+        let _policy = ScriptPolicyScope::local(hundredth);
+        let verdict =
+            validate_transaction(&tx_bytes, &utxo, &LocalPolicy::default_policy(), &mut tx_cx);
+        assert!(verdict.is_ok(), "{}: {:?}", rec.tx_id, verdict.err());
+    }
+}
+
 /// Reject path A: per-input script evaluation exceeds budget. Cap
 /// `max_block_cost` at `expected - 1` for the largest-cost fixture
 /// (init cost fits, script eval overruns). The validator surfaces

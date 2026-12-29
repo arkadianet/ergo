@@ -1063,7 +1063,7 @@ mod tests {
                     constants: vec![],
                     body: Expr::Const {
                         tpe: SigmaType::SSigmaProp,
-                        val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true)),
+                        val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true).into()),
                     },
                 },
                 15,

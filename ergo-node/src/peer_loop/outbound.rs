@@ -2,6 +2,7 @@
 
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
+use std::time::Duration;
 
 use ergo_p2p::connection::MAX_PAYLOAD_SIZE;
 use ergo_p2p::framing::{wire_len, MessageFrame};
@@ -22,6 +23,8 @@ pub struct Sender {
 pub struct Receiver {
     rx: mpsc::Receiver<QueuedFrame>,
     pub(super) stop: watch::Receiver<bool>,
+    /// How long the first message waits; see [`Self::with_pause`].
+    pub(super) pause: Duration,
 }
 
 pub struct QueuedFrame {
@@ -45,11 +48,20 @@ fn with_limits(messages: usize, bytes: usize) -> (Sender, Receiver) {
             bytes: Arc::new(Semaphore::new(bytes)),
             stop,
         },
-        Receiver { rx, stop: stopped },
+        Receiver {
+            rx,
+            stop: stopped,
+            pause: Duration::ZERO,
+        },
     )
 }
 
 impl Sender {
+    /// Payload bytes that can be queued now.
+    pub fn room(&self) -> usize {
+        self.bytes.available_permits()
+    }
+
     pub fn try_send(&self, frame: MessageFrame) -> Result<(), SendError> {
         let result = (|| {
             if *self.stop.borrow() || frame.payload.len() > MAX_PAYLOAD_SIZE {
@@ -76,6 +88,14 @@ impl Sender {
             let _ = self.stop.send(true);
         }
         result
+    }
+}
+
+impl Receiver {
+    /// Hold the first message back until the peer has sent one, or for `pause`.
+    pub fn with_pause(mut self, pause: Duration) -> Self {
+        self.pause = pause;
+        self
     }
 }
 

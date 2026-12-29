@@ -5,7 +5,7 @@ info:
   license:
     name: MIT OR Apache-2.0
     identifier: MIT OR Apache-2.0
-  version: 0.17.0
+  version: 0.18.0
 paths:
   /api/v1/addresses/{address}/balance:
     get:
@@ -1756,7 +1756,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/V1Error'
         '503':
-          description: Wallet chain adapter unavailable
+          description: Wallet chain adapter unavailable, or no block applied yet (reason node_not_ready)
           content:
             application/json:
               schema:
@@ -1788,7 +1788,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/V1Error'
         '503':
-          description: 'Context unavailable: over the 8 MiB budget (reason spending_context_over_budget), or another spending-context request in progress (reason overloaded)'
+          description: 'Context unavailable: over the 8 MiB budget (reason spending_context_over_budget), another spending-context request in progress (reason overloaded), or no block applied yet (reason node_not_ready)'
           content:
             application/json:
               schema:
@@ -1844,7 +1844,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/V1Error'
         '503':
-          description: 'Context unavailable: the pool spends of the named boxes and trees do not fit (reason spending_context_over_budget), or another spending-context request in progress (reason overloaded)'
+          description: 'Context unavailable: the pool spends of the named boxes and trees do not fit (reason spending_context_over_budget), another spending-context request in progress (reason overloaded), or no block applied yet (reason node_not_ready)'
           content:
             application/json:
               schema:
@@ -5083,13 +5083,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/V1Error'
         '409':
-          description: Submission not wired on this node
+          description: Already in the pool (duplicate), or the node takes no transactions (submit_disabled)
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/V1Error'
         '503':
-          description: Node overloaded or shutting down
+          description: Node still syncing (node_not_ready) or busy (overloaded), both with Retry-After; or shutting down
           content:
             application/json:
               schema:
@@ -5218,19 +5218,19 @@ paths:
             application/json:
               schema: {}
         '400':
-          description: Rejected by admission (deserialize/non_canonical/double_spend/...)
+          description: Rejected by admission (deserialize/insufficient_fee/double_spend/unresolved_input/script_error/...)
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/V1Error'
         '409':
-          description: Submission not wired on this node
+          description: Already in the pool (duplicate), or the node takes no transactions (submit_disabled)
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/V1Error'
         '503':
-          description: Node overloaded or shutting down
+          description: Node still syncing (node_not_ready) or busy (overloaded), both with Retry-After; or shutting down
           content:
             application/json:
               schema:
@@ -8493,7 +8493,6 @@ components:
       - ergo_tree
       - tree_bytes
       - p2s_address
-      - p2sh_address
       - typed_ast
       - size
       - warnings
@@ -8503,7 +8502,16 @@ components:
         p2s_address:
           type: string
         p2sh_address:
-          type: string
+          type:
+          - string
+          - 'null'
+          description: |-
+            Absent when a box at the address could never be spent; the reason is then
+            in `p2sh_unavailable`.
+        p2sh_unavailable:
+          type:
+          - string
+          - 'null'
         size:
           type: integer
           minimum: 0
@@ -9205,7 +9213,6 @@ components:
       - opcode_count
       - size
       - p2s_address
-      - p2sh_address
       properties:
         constant_segregation:
           type: boolean
@@ -9225,7 +9232,16 @@ components:
         p2s_address:
           type: string
         p2sh_address:
-          type: string
+          type:
+          - string
+          - 'null'
+          description: |-
+            Absent when a box at the address could never be spent; the reason is then
+            in `p2sh_unavailable`.
+        p2sh_unavailable:
+          type:
+          - string
+          - 'null'
         size:
           type: integer
           minimum: 0
@@ -10328,6 +10344,18 @@ components:
       - unresolved_input
       - cost_limit
       - too_deep
+      - duplicate
+      - known_invalid
+      - recently_unresolved
+      - unresolved_data_input
+      - structural
+      - monetary_failed
+      - validation_failed
+      - reemission_policy
+      - script_policy
+      - output_policy
+      - serialized_form
+      - storage_rent_policy
       - indexer_disabled
       - indexer_syncing
       - indexer_halted
@@ -10351,6 +10379,7 @@ components:
       - compiler_unavailable
       - oracle_unavailable
       - overloaded
+      - node_not_ready
       - shutting_down
       - route_unavailable
       - pricing_unavailable

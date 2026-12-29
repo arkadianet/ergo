@@ -143,6 +143,7 @@ fn make_state_with_backend(
         mempool_notifier: MempoolNotifier::new(),
         mempool_gate_broken: false,
         throttle: ThroughputLimiter::with_defaults(),
+        chunks_asked: Default::default(),
         serve_throttle: ThroughputLimiter::new(ergo_p2p::throttle::SERVE_LIMITS),
         last_seen_active_params: ergo_validation::scala_launch(),
         last_seen_validation_settings: ergo_validation::ErgoValidationSettings::empty(),
@@ -205,7 +206,6 @@ fn make_state_with_backend(
         installed_snapshot: None,
         snapshot_anchor_refusal_warned: false,
         mining_enabled: false,
-        mined_apply_failed_parent: None,
         private_mining: Default::default(),
         api_publicly_bound: false,
         api_weight_function: ergo_api::types::ApiWeightFunction::Cost,
@@ -217,6 +217,7 @@ fn make_state_with_backend(
         reorg_history: crate::node::reorg_history::ReorgHistory::new(),
         event_feed_projection: None,
         reorg_history_projection: None,
+        pool_overlays: None,
     }
 }
 

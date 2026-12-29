@@ -86,33 +86,13 @@ pub fn build_activation_emission_tx(
 
     // Updated emission box: takes injection box's tokens, reduces
     // reemission amount.
-    let injection_tokens = injection_box.candidate.tokens.clone();
-    if injection_tokens.len() != 2 {
-        return Err(MiningError::EmissionInvariant {
-            op: "build_activation_emission_tx",
-            reason: format!(
-                "injection box must carry exactly 2 tokens (NFT + reemission), got {}",
-                injection_tokens.len()
-            ),
-        });
-    }
-    // Scala swaps if NFT is at index 1 (`CandidateGenerator.scala:749-753`).
-    let (em_tokens, reem_idx) = normalize_emission_tokens(&injection_tokens);
-    let updated_reem_amount = em_tokens[reem_idx]
-        .amount
-        .checked_sub(reem_amount)
-        .ok_or_else(|| MiningError::EmissionInvariant {
-            op: "build_activation_emission_tx",
-            reason: format!(
-                "reemission stash {} < reem_amount {} at h={next_height}",
-                em_tokens[reem_idx].amount, reem_amount,
-            ),
-        })?;
-    let mut updated_tokens = em_tokens.clone();
-    updated_tokens[reem_idx] = Token {
-        token_id: reemission.reemission_token_id,
-        amount: updated_reem_amount,
-    };
+    let updated_tokens = updated_emission_tokens(
+        "build_activation_emission_tx",
+        &injection_box.candidate.tokens,
+        reem_amount,
+        next_height,
+        reemission,
+    )?;
 
     // Updated emission box value
     let new_em_value = input_emission_box
@@ -199,32 +179,13 @@ pub fn build_post_eip27_emission_tx(
     let emission_amount = miners_reward_at_height(next_height, settings);
     let reem_amount = reemission_for_height(next_height, settings, reemission);
 
-    let in_tokens = input_emission_box.candidate.tokens.clone();
-    if in_tokens.len() != 2 {
-        return Err(MiningError::EmissionInvariant {
-            op: "build_post_eip27_emission_tx",
-            reason: format!(
-                "post-EIP-27 emission box must carry NFT + reemission tokens (2 entries), got {}",
-                in_tokens.len()
-            ),
-        });
-    }
-    let (em_tokens, reem_idx) = normalize_emission_tokens(&in_tokens);
-    let updated_reem_amount = em_tokens[reem_idx]
-        .amount
-        .checked_sub(reem_amount)
-        .ok_or_else(|| MiningError::EmissionInvariant {
-            op: "build_post_eip27_emission_tx",
-            reason: format!(
-                "reemission stash {} < reem_amount {} at h={next_height}",
-                em_tokens[reem_idx].amount, reem_amount,
-            ),
-        })?;
-    let mut updated_tokens = em_tokens.clone();
-    updated_tokens[reem_idx] = Token {
-        token_id: reemission.reemission_token_id,
-        amount: updated_reem_amount,
-    };
+    let updated_tokens = updated_emission_tokens(
+        "build_post_eip27_emission_tx",
+        &input_emission_box.candidate.tokens,
+        reem_amount,
+        next_height,
+        reemission,
+    )?;
 
     let new_em_value = input_emission_box
         .candidate
@@ -266,17 +227,51 @@ pub fn build_post_eip27_emission_tx(
     })
 }
 
-/// Token ordering: if NFT is at index 1 in the source, swap so NFT
-/// is at index 0 and reemission tokens at index 1. Matches Scala
-/// `CandidateGenerator.scala:749-753`.
-fn normalize_emission_tokens(tokens: &[Token]) -> (Vec<Token>, usize) {
-    assert_eq!(tokens.len(), 2, "caller must check length");
-    if tokens[1].amount == 1 {
-        // NFT is at index 1; swap so it's at index 0.
-        (vec![tokens[1].clone(), tokens[0].clone()], 1)
-    } else {
-        (tokens.to_vec(), 1)
+/// Tokens of the next emission box: the emission NFT, then one entry with
+/// what is left of the re-emission tokens after `reem_amount`, then any other
+/// tokens as they were.
+///
+/// The EIP-27 rules compare the total over all entries of the re-emission
+/// token. They require the NFT at position 0 and the re-emission token at position 1 of
+/// the output, whatever the order in `tokens` (the injection box has the NFT
+/// second).
+fn updated_emission_tokens(
+    op: &'static str,
+    tokens: &[Token],
+    reem_amount: u64,
+    next_height: u32,
+    reemission: &ReemissionSettings,
+) -> Result<Vec<Token>, MiningError> {
+    let fail = |reason: String| MiningError::EmissionInvariant { op, reason };
+    let (stash, mut others): (Vec<&Token>, Vec<&Token>) = tokens
+        .iter()
+        .partition(|t| t.token_id == reemission.reemission_token_id);
+    // Stable: puts the NFT first and keeps the order of the rest.
+    others.sort_by_key(|t| t.token_id != reemission.emission_nft_id);
+    if stash.is_empty() || others.is_empty() {
+        return Err(fail(format!(
+            "the emission NFT and re-emission tokens are required, got {} token entries",
+            tokens.len()
+        )));
     }
+    let total = stash
+        .iter()
+        .try_fold(0u64, |sum, t| sum.checked_add(t.amount))
+        .ok_or_else(|| fail(format!("reemission stash overflow at h={next_height}")))?;
+    let left = total.checked_sub(reem_amount).ok_or_else(|| {
+        fail(format!(
+            "reemission stash {total} < reem_amount {reem_amount} at h={next_height}"
+        ))
+    })?;
+    let mut updated = vec![
+        others[0].clone(),
+        Token {
+            token_id: reemission.reemission_token_id,
+            amount: left,
+        },
+    ];
+    updated.extend(others[1..].iter().map(|t| (*t).clone()));
+    Ok(updated)
 }
 
 fn coinbase_clone_emission_box(
@@ -595,7 +590,59 @@ mod tests {
         );
     }
 
+    /// Rewrites the tokens of the mainnet emission box created at 777,217.
+    fn emission_box_with_tokens(tokens: impl Fn(&Token, &Token) -> Vec<Token>) -> ErgoBox {
+        let parent = load(777_217);
+        let mut b = ergo_box_from(&parent.emission_tx.outputs[0], &parent.emission_tx.id, 0);
+        b.candidate.tokens = tokens(&b.candidate.tokens[0], &b.candidate.tokens[1]);
+        b
+    }
+
+    fn build_777218(input: &ErgoBox) -> Transaction {
+        build_post_eip27_emission_tx(
+            input,
+            &[0x02; 33],
+            777_218,
+            &MonetarySettings::mainnet(),
+            &ReemissionSettings::mainnet(),
+        )
+        .expect("build post-eip27")
+    }
+
+    #[test]
+    fn post_activation_tx_keeps_other_tokens_after_the_reemission_entry() {
+        let other = Token {
+            token_id: Digest32::from_bytes([0x42; 32]),
+            amount: 7,
+        };
+        let plain = emission_box_with_tokens(|nft, reem| vec![nft.clone(), reem.clone()]);
+        let mut expected = build_777218(&plain).output_candidates[0].tokens.clone();
+        expected.push(other.clone());
+        let input = emission_box_with_tokens(|nft, reem| {
+            let mut first = reem.clone();
+            first.amount = 5;
+            let mut rest = reem.clone();
+            rest.amount -= 5;
+            vec![nft.clone(), first, other.clone(), rest]
+        });
+        assert_eq!(build_777218(&input).output_candidates[0].tokens, expected);
+    }
+
     // ----- error paths -----
+
+    #[test]
+    fn post_activation_rejects_a_box_without_reemission_tokens() {
+        let input = emission_box_with_tokens(|nft, _| vec![nft.clone()]);
+        let err = build_post_eip27_emission_tx(
+            &input,
+            &[0x02; 33],
+            777_218,
+            &MonetarySettings::mainnet(),
+            &ReemissionSettings::mainnet(),
+        )
+        .expect_err("no re-emission tokens");
+        assert!(matches!(err, MiningError::EmissionInvariant { .. }));
+    }
 
     #[test]
     fn rejects_wrong_height_at_activation() {

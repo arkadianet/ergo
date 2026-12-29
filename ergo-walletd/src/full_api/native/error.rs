@@ -40,7 +40,11 @@ pub(crate) fn map_err(e: WalletAdminError) -> NativeErr {
     let mapped = ergo_wallet_protocol::WalletErrorSurface::NativeV1.map(&e);
     let status = StatusCode::from_u16(mapped.status).expect("protocol wallet status is valid");
     log_server_error(status, mapped.reason, &e);
-    native_err(status, mapped.reason, mapped.detail)
+    let (status, mut body) = native_err(status, mapped.reason, mapped.detail.clone());
+    if e.detail_is_public() {
+        body.detail = mapped.detail;
+    }
+    (status, body)
 }
 
 /// A 5xx response carries no detail, so the log is the only place it shows.

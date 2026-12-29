@@ -49,34 +49,63 @@ pub fn read_ergo_tree_with_activated_version(
     result.map(|(tree, _was_wrapped)| tree)
 }
 
-/// Advance `r` from the body start to the DECLARED-size end and return the
-/// verbatim bytes. Mirrors Scala's wrap path EXACTLY: it computes
-/// `numBytes = bodyPos - startPos + declaredSize`, rewinds (`r.position =
-/// startPos`), then `propositionBytes = r.getBytes(numBytes)` — leaving the
-/// reader at `startPos + numBytes`. Because the declared size is read non-exact
-/// (`getUInt().toInt`) it can be NEGATIVE; Scala still accepts as long as
-/// `numBytes >= 0` and in range (it does NOT reject merely because the size is
-/// negative), and the resulting position can sit BEFORE `body_start`. Errors only
-/// when `numBytes` is negative or past the buffer end, as Scala's `getBytes`
-/// would. Used only when wrapping; the success path advances by the ACTUAL body
-/// length instead. `r` is at `body_start` on entry.
-fn take_unparsed_size_region(
-    r: &mut VlqReader,
-    tree_start: usize,
-    body_start: usize,
-    declared_size: i32,
-) -> Result<Vec<u8>, ReadError> {
-    let num_bytes = (body_start - tree_start) as i64 + declared_size as i64;
-    let buf_end = (body_start + r.remaining()) as i64; // r is at body_start here
-    if num_bytes < 0 || tree_start as i64 + num_bytes > buf_end {
-        return Err(ReadError::InvalidData(format!(
-            "ErgoTree declared size {declared_size} yields an out-of-range \
-             UnparsedErgoTree byte count {num_bytes}"
-        )));
+/// The size a tree declares for the bytes after its size field.
+/// `ErgoTreeSerializer.deserializeErgoTree` refuses one that is negative (it is
+/// read with `getUInt().toInt`) or whose end does not fit an `Int`, bounds the
+/// reads of the tree by it, and refuses a tree that does not end exactly there,
+/// or one it would keep unparsed after reading past it. Each of these is a
+/// `SerializerException`, which no enclosing tree is kept unparsed for.
+/// <https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.10/data/shared/src/main/scala/sigma/serialization/ErgoTreeSerializer.scala#L141-L239>
+#[derive(Clone, Copy)]
+struct DeclaredSize(usize);
+
+impl DeclaredSize {
+    fn read(r: &mut VlqReader) -> Result<Self, ReadError> {
+        let size = r.get_uint_to_i32()?;
+        match usize::try_from(size) {
+            Ok(size) if r.position().saturating_add(size) <= i32::MAX as usize => Ok(Self(size)),
+            _ => Err(ReadError::HardReject(format!(
+                "invalid declared ErgoTree size {size}"
+            ))),
+        }
     }
-    let end = tree_start + num_bytes as usize;
-    r.set_position(end); // Scala: position = startPos + numBytes (may rewind)
-    Ok(r.data_slice(tree_start, end).to_vec())
+
+    /// A tree whose root is a SigmaProp ends where it declares to.
+    fn check_end(self, body_len: usize) -> Result<(), ReadError> {
+        if body_len == self.0 {
+            return Ok(());
+        }
+        Err(ReadError::HardReject(format!(
+            "ErgoTree parsed size {body_len} does not match declared size {}",
+            self.0
+        )))
+    }
+
+    /// The bytes of a tree to keep unparsed, from its header on, with `r`
+    /// moved from the body's start to the declared end. `body_read` is how far
+    /// into the body the reader was when the validation rule failed.
+    fn take_unparsed(
+        self,
+        r: &mut VlqReader,
+        tree_start: usize,
+        body_read: usize,
+    ) -> Result<Vec<u8>, ReadError> {
+        if body_read > self.0 {
+            return Err(ReadError::HardReject(format!(
+                "ErgoTree exceeds declared size {}",
+                self.0
+            )));
+        }
+        let end = r.position().saturating_add(self.0);
+        if self.0 > r.remaining() {
+            return Err(ReadError::HardReject(format!(
+                "ErgoTree declared size {} is past the end of the input",
+                self.0
+            )));
+        }
+        r.set_position(end);
+        Ok(r.data_slice(tree_start, end).to_vec())
+    }
 }
 
 /// Also reports local soft-fork wrapping. Wrapped trees establish no parsed
@@ -106,15 +135,7 @@ pub(super) fn read_ergo_tree_tracking_template(
     let constant_segregation = header & CONSTANT_SEGREGATION_FLAG != 0;
 
     if has_size {
-        // Scala reads the size with `getUInt().toInt` (NON-exact) and uses it ONLY
-        // for the `UnparsedErgoTree` byte count on the wrap path. The body parse is
-        // bounded by `MaxPropositionSize`, and on the SUCCESS path the reader
-        // advances by the ACTUAL body length (structure-delimited) — the declared
-        // size neither bounds the parse nor advances the reader on success. Scala's
-        // box parser reads `creationHeight` immediately after this inline tree
-        // parse (ErgoBoxCandidate.parseBodyWithIndexedDigests), so matching the
-        // advance is consensus-relevant for a box whose declared size ≠ body length.
-        let declared_size = r.get_uint_to_i32()?;
+        let declared_size = DeclaredSize::read(r)?;
         let body_start = r.position();
 
         // From activated 2 on, a future-version tree is wrapped LENIENTLY here
@@ -135,7 +156,7 @@ pub(super) fn read_ergo_tree_tracking_template(
             && (super::reader_activated_script_version(r) as i8)
                 >= super::JIT_ACTIVATION_VERSION as i8
         {
-            let full = take_unparsed_size_region(r, tree_start, body_start, declared_size)?;
+            let full = declared_size.take_unparsed(r, tree_start, 0)?;
             r.note_degraded_tree();
             return Ok((
                 unparsed_soft_fork_tree(version, has_size, constant_segregation, full, None),
@@ -145,21 +166,22 @@ pub(super) fn read_ergo_tree_tracking_template(
         }
 
         // Parse the body on a view of all remaining bytes WITHOUT advancing `r`,
-        // bounded by a POSITION LIMIT of `MaxPropositionSize` (NOT the declared
-        // size). `parse_body` is structure-delimited — it reads exactly the root
-        // expression — so `inner.position()` is the true body length. A body that
-        // would exceed the cap fails the parse and maps to the soft-fork wrap
-        // below, exactly as Scala hits its position limit (`ReaderPositionLimit
-        // Exceeded` → `CheckPositionLimit` `ValidationException`) and wraps.
+        // bounded by a POSITION LIMIT. `parse_body` is structure-delimited — it
+        // reads exactly the root expression — so `inner.position()` is the true
+        // body length. A body that passes the limit fails the parse with the
+        // `ValidationException` of `CheckPositionLimit` (rule 1014), as in Scala.
         //
-        // Scala anchors the limit at `startPos + MaxPropositionSize` (set BEFORE
-        // the header + size are read) and checks `position > positionLimit` BEFORE
-        // each read, so a final read that BEGINS exactly at the limit still
-        // proceeds. The reader's `position_limit` mirrors that begin-check
-        // precisely; using it (rather than truncating the view) matches Scala's
-        // boundary byte-for-byte. The limit, relative to the inner view that
-        // starts at `body_start`, is `MaxPropositionSize - (header + size length)`.
-        let body_budget = MAX_PROPOSITION_BYTES.saturating_sub(body_start - tree_start);
+        // The limit is the smaller of `startPos + MaxPropositionSize` (set BEFORE
+        // the header + size are read) and the declared end. It is checked as
+        // `position > positionLimit` BEFORE each read, so a final read that
+        // BEGINS exactly at the limit still proceeds and can run over it. The
+        // reader's `position_limit` mirrors that begin-check precisely; using it
+        // (rather than truncating the view) matches Scala's boundary
+        // byte-for-byte. It is relative to the inner view that starts at
+        // `body_start`.
+        let body_budget = MAX_PROPOSITION_BYTES
+            .saturating_sub(body_start - tree_start)
+            .min(declared_size.0);
         // The body's reader level starts where `r`'s is; the frames it leaves
         // open at a throw that degrades the tree are counted below.
         let entry_level = r.scala_level();
@@ -242,6 +264,8 @@ pub(super) fn read_ergo_tree_tracking_template(
             r.replace_was_deserialize(inner.was_deserialize());
             // Trees nested in the body that were kept unparsed.
             r.add_degraded_trees(inner.degraded_trees());
+            r.add_left_store_reads(inner.left_store_reads());
+            r.add_outer_binding_reads(inner.outer_binding_reads());
             // The body shares Scala's reader. A parse that fails leaves the
             // constant store installed at the throw there (see `parse_body`),
             // or the one `r` holds when it fails before installing its own.
@@ -327,7 +351,7 @@ pub(super) fn read_ergo_tree_tracking_template(
                 &mut parsed,
             ));
             r.replace_was_deserialize(checkpoint.was_deserialize);
-            let full = take_unparsed_size_region(r, tree_start, body_start, declared_size)?;
+            let full = declared_size.take_unparsed(r, tree_start, checkpoint.position)?;
             r.note_degraded_tree();
             return Ok((
                 unparsed_soft_fork_tree(
@@ -357,8 +381,8 @@ pub(super) fn read_ergo_tree_tracking_template(
                 // (`CheckDeserializedScriptIsSigmaProp`) as `UnparsedErgoTree`.
                 // `determinable_root_type` is the rule-1001 typer — it covers inline
                 // `Const`/`ConstPlaceholder`, the zero-arg + operator + binding +
-                // MethodCall roots — and returns `None` (lenient, no wrap) only for a
-                // shape it cannot yet type. The wrap path advances to the
+                // MethodCall roots — and returns `None` (taken for a SigmaProp)
+                // only for a shape it cannot type. The wrap path advances to the
                 // declared-size end.
                 if outcome
                     .root
@@ -385,7 +409,10 @@ pub(super) fn read_ergo_tree_tracking_template(
                         store => store,
                     };
                     r.replace_constant_store(store);
-                    let full = take_unparsed_size_region(r, tree_start, body_start, declared_size)?;
+                    // Before the length is compared: a root of another type
+                    // that ends short of the declared size keeps the tree
+                    // unparsed.
+                    let full = declared_size.take_unparsed(r, tree_start, body_consumed)?;
                     r.note_degraded_tree();
                     return Ok((
                         unparsed_soft_fork_tree(
@@ -399,10 +426,8 @@ pub(super) fn read_ergo_tree_tracking_template(
                         None,
                     ));
                 }
-                // Parsed as SigmaProp: advance `r` by the ACTUAL body length so the
-                // next box field is read from the structural body end, exactly where
-                // Scala leaves the reader on success (the declared size is ignored).
-                let _ = r.get_bytes(body_consumed)?;
+                declared_size.check_end(body_consumed)?;
+                r.set_position(body_start + body_consumed);
                 Ok((tree, false, Some(body_start + template_start..r.position())))
             }
             // Reached only when NO unresolved method preceded the error (that
@@ -431,7 +456,7 @@ pub(super) fn read_ergo_tree_tracking_template(
                     args,
                 ));
                 leave_levels_open(r, entry_level, level_after, leaked_after);
-                let full = take_unparsed_size_region(r, tree_start, body_start, declared_size)?;
+                let full = declared_size.take_unparsed(r, tree_start, body_consumed)?;
                 r.note_degraded_tree();
                 Ok((
                     unparsed_soft_fork_tree(
@@ -469,23 +494,20 @@ pub(super) fn read_ergo_tree_tracking_template(
         r.set_defers_unresolved_methods(saved_defer);
         r.set_position_limit(saved_limit);
         r.set_ergo_tree_version(saved_v);
-        // Rule 1001 for a root whose placeholders follow a box value, or that
-        // reads the type of a binding made before the tree or rebound by a
-        // box in it: only the parser knows those types. Without a size bit the
-        // `ValidationException` is rethrown as a `SerializerException`.
+        // Rule 1001 for a root only the parser can judge. Without a size bit
+        // the `ValidationException` is rethrown as a `SerializerException`.
         // Other roots are judged by the box-script gate
         // (`check_sigma_prop_root`).
-        if let Ok((_, _, outcome)) = &parsed {
-            if (outcome.root.placeholder_after_box || outcome.root.reads_reader_bindings)
-                && !r.is_trusted()
-            {
-                if let Some(tpe) = outcome.root.tpe.as_ref() {
-                    if *tpe != crate::sigma_type::SigmaType::SSigmaProp {
-                        return Err(ReadError::HardReject(format!(
-                            "sizeless ErgoTree root has type {tpe:?}, expected SigmaProp \
-                             (CheckDeserializedScriptIsSigmaProp, rule 1001)"
-                        )));
-                    }
+        if let Ok((tree, _, outcome)) = &parsed {
+            if !r.is_trusted() {
+                if let Some(tpe) = outcome
+                    .root
+                    .refused_by_parser_only(&tree.body, &tree.constants)
+                {
+                    return Err(ReadError::HardReject(format!(
+                        "sizeless ErgoTree root has type {tpe:?}, expected SigmaProp \
+                         (CheckDeserializedScriptIsSigmaProp, rule 1001)"
+                    )));
                 }
             }
         }
@@ -513,9 +535,10 @@ pub(super) fn read_ergo_tree_tracking_template(
 /// at the root, so a wrapped root does not throw. `hashTreeTemplate` runs it
 /// under `VersionContext.withVersions(3, 3)`, so constants decode with the v3
 /// type table whatever the header version. `None` where that re-read throws
-/// (e.g. a declared size that cuts the constants short), where Scala hashes
-/// the whole tree bytes instead. Constant group elements are not curve-checked
-/// here (this crate is crypto-free), unlike Scala's re-read.
+/// (e.g. a constant given up at its type code, which the v3 table has, with
+/// no value after it), where Scala hashes the whole tree bytes instead.
+/// Constant group elements are not curve-checked here (this crate is
+/// crypto-free), unlike Scala's re-read.
 pub(super) fn wrapped_tree_template(bytes: &[u8]) -> Option<std::ops::Range<usize>> {
     let mut r = VlqReader::new(bytes);
     r.set_activated_script_version(Some(MAX_SUPPORTED_TREE_VERSION));
@@ -586,6 +609,18 @@ fn unparsed_soft_fork_tree(
             validation_error,
         }),
     }
+}
+
+/// A tree with a declared size, given as its bytes and kept unparsed.
+pub(crate) fn unread_tree(bytes: &[u8]) -> ErgoTree {
+    let header = bytes.first().copied().unwrap_or_default();
+    unparsed_soft_fork_tree(
+        header & VERSION_MASK,
+        header & SIZE_FLAG != 0,
+        header & CONSTANT_SEGREGATION_FLAG != 0,
+        bytes.to_vec(),
+        None,
+    )
 }
 
 // Rule identity follows activation, independent of the tree's method registry.

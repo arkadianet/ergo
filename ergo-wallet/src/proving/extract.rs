@@ -352,7 +352,7 @@ mod tests {
     // ----- oracle parity -----
 
     #[test]
-    fn transaction_rejects_shared_fold_before_proof_extraction() {
+    fn transaction_with_a_proposition_of_too_many_nodes_fails_before_proof_extraction() {
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
             "../../../test-vectors/scala/sigma_shared_growth.json"
         ))
@@ -363,12 +363,10 @@ mod tests {
             .iter()
             .find(|case| case["iterations"] == 16)
             .unwrap();
-        assert!(case["crypto_jit"].as_u64().unwrap() > HINT_EXTRACTION_COST_LIMIT.value());
+        assert_eq!(case["verify_verdict"], "RejectScript");
         let bytes = hex::decode(case["tree_hex"].as_str().unwrap()).unwrap();
         let (tx, boxes, state) = extraction_transaction(&bytes);
         let err = bag_for_transaction(&tx, &boxes, &[], &state, &[], &[]).unwrap_err();
-        assert!(
-            matches!(err, WalletError::MultiSigProofStructure(ref msg) if msg.contains("LimitExceeded"))
-        );
+        assert!(err.to_string().contains("too many nodes"), "{err}");
     }
 }

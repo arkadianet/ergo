@@ -78,9 +78,11 @@ impl IndexerHandle {
         query: impl FnOnce() -> Result<T, IndexerReadError>,
     ) -> Result<T, IndexerReadError> {
         query().inspect_err(|error| {
-            // Neither is evidence of corruption, which is what `health` keeps
-            // reporting: a migrating store opens later.
-            if !error.is_scan_limit() && !error.is_store_unavailable() {
+            // None of these is evidence of corruption, which is what `health`
+            // keeps reporting: a migrating store opens later, and an
+            // unreadable box is intact.
+            if !error.is_scan_limit() && !error.is_store_unavailable() && !error.is_unreadable_box()
+            {
                 tracing::warn!(%error, "indexer read failed");
                 *self
                     .inner
@@ -115,10 +117,7 @@ impl IndexerHandle {
                 .entries_with_budget(owner, page, dir, unspent, max_scan_rows)
                 .map_err(read_error)?
                 .unwrap_or_default();
-            entries
-                .into_iter()
-                .map(|entry| try_dereference_box(&reader, entry))
-                .collect()
+            list_boxes(&reader, entries.into_iter().map(i64::unsigned_abs))
         })
     }
 
@@ -402,7 +401,7 @@ impl IndexerQuery for IndexerHandle {
         self.read(|| {
             let reader = self.query_store()?.page_reader().map_err(read_error)?;
             let end = hi.min(reader.read_meta().map_err(read_error)?.global_box_index);
-            (lo..end).map(|n| try_global_box(&reader, n)).collect()
+            list_boxes(&reader, lo..end)
         })
     }
 
@@ -416,10 +415,7 @@ impl IndexerQuery for IndexerHandle {
             let count = reader.read_meta().map_err(read_error)?.global_box_index;
             let end = count.saturating_sub(u64::from(page.offset));
             let start = end.saturating_sub(u64::from(page.limit));
-            (start..end)
-                .rev()
-                .map(|n| try_global_box(&reader, n))
-                .collect()
+            list_boxes(&reader, (start..end).rev())
         })
     }
 
@@ -735,10 +731,10 @@ fn slice_paged(entries: &[i64], page: Page, dir: SortDir) -> Vec<i64> {
 }
 
 fn read_error(error: IndexerError) -> IndexerReadError {
-    if matches!(error, IndexerError::ScanLimitExceeded) {
-        IndexerReadError::scan_limit_exceeded()
-    } else {
-        IndexerReadError::new(error.to_string())
+    match error {
+        IndexerError::ScanLimitExceeded => IndexerReadError::scan_limit_exceeded(),
+        IndexerError::BoxUnreadable { .. } => IndexerReadError::unreadable_box(error.to_string()),
+        _ => IndexerReadError::new(error.to_string()),
     }
 }
 
@@ -763,8 +759,21 @@ fn try_global_tx(store: &PageReader, n: u64) -> Result<IndexedTxDto, IndexerRead
     })
 }
 
-fn try_dereference_box(store: &PageReader, entry: i64) -> Result<IndexedBoxDto, IndexerReadError> {
-    try_global_box(store, entry.unsigned_abs())
+/// The boxes with these global indexes. One that is intact but does not read is
+/// left out, so that it does not fail its page.
+fn list_boxes(
+    store: &PageReader,
+    numbers: impl Iterator<Item = u64>,
+) -> Result<Vec<IndexedBoxDto>, IndexerReadError> {
+    numbers
+        .filter_map(|n| match try_global_box(store, n) {
+            Err(error) if error.is_unreadable_box() => {
+                tracing::warn!(global_index = n, %error, "box left out of a page");
+                None
+            }
+            read => Some(read),
+        })
+        .collect()
 }
 
 fn try_global_box(store: &PageReader, n: u64) -> Result<IndexedBoxDto, IndexerReadError> {
@@ -772,15 +781,12 @@ fn try_global_box(store: &PageReader, n: u64) -> Result<IndexedBoxDto, IndexerRe
         .read_numeric_box(n)
         .map_err(|error| IndexerReadError::new(error.to_string()))?
         .ok_or_else(|| IndexerReadError::new(format!("numeric box row {n} is missing")))?;
-    store
-        .read_box(&id)
-        .map_err(|error| IndexerReadError::new(error.to_string()))?
-        .ok_or_else(|| {
-            IndexerReadError::new(format!(
-                "indexed box row {} is missing",
-                hex::encode(id.as_bytes())
-            ))
-        })
+    store.read_box(&id).map_err(read_error)?.ok_or_else(|| {
+        IndexerReadError::new(format!(
+            "indexed box row {} is missing",
+            hex::encode(id.as_bytes())
+        ))
+    })
 }
 
 /// Project a persisted `IndexedToken` to the wire DTO. Per

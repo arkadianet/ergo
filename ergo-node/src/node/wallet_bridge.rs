@@ -192,9 +192,7 @@ impl WalletChainAccess for ChainStateAccessorImpl {
         else {
             return Ok(None);
         };
-        chain_snapshot::decode_utxo_box(box_id, &bytes)
-            .map(Some)
-            .map_err(chain_state_read_failed)
+        chain_snapshot::decode_utxo_box(box_id, &bytes).map_err(chain_state_read_failed)
     }
 }
 

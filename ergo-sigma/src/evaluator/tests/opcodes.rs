@@ -325,7 +325,7 @@ fn tuple_arity_not_two_rejects() {
     );
     assert_eq!(
         run_eval(&pair),
-        Value::Tuple(vec![Value::Int(1), Value::Int(2)])
+        Value::Tuple(vec![Value::Int(1), Value::Int(2)].into())
     );
 
     // Arity-3 errors.
@@ -369,7 +369,7 @@ fn opcode_bool_to_sigma_prop_true() {
     let expr = op(0xD1, Payload::One(Box::new(const_bool(true))));
     assert_eq!(
         run_eval(&expr),
-        Value::SigmaProp(SigmaBoolean::TrivialProp(true)),
+        Value::SigmaProp(SigmaBoolean::TrivialProp(true).into()),
     );
 }
 
@@ -378,7 +378,7 @@ fn opcode_bool_to_sigma_prop_false() {
     let expr = op(0xD1, Payload::One(Box::new(const_bool(false))));
     assert_eq!(
         run_eval(&expr),
-        Value::SigmaProp(SigmaBoolean::TrivialProp(false)),
+        Value::SigmaProp(SigmaBoolean::TrivialProp(false).into()),
     );
 }
 

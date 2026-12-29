@@ -7,6 +7,7 @@
 
 ## Start here
 - `src/lib.rs` — the module tree + re-export list; the crate's public face in 40 lines.
+- `src/pool_outputs.rs` — `PoolOutputIndex`: pool-created boxes by script, template and token, built once per pool.
 - `src/traits.rs` — the load-bearing seam: `NodeReadState`, `NodeSubmit`, `NodeAdmin`, `MempoolView`, `ChainParamsView`, `WalletChain`. Read this to understand the whole boundary.
 - `src/api_family.rs` — the canonical two-family descriptor table and documentation URLs.
 - `src/server/{scala_api,rust_api}.rs` — family-owned router composition; transport, assets, metrics, and shared node-service wiring remain in `server/mod.rs`.
@@ -43,7 +44,7 @@
 - `NodeReadState` (trait) — sync snapshot reads: info/status/tip/sync/peers/mempool/health/identity/host/recent_blocks/events/votes — `src/traits.rs:32`
 - `WalletChain` (trait) — protocol-typed committed tip, snapshot, blocks-since, box lookup, and transaction submit seam — `src/traits.rs:144`
 - `NodeSubmit` (trait) — async submit boundary: `submit_transaction` (bytes), `submit_transaction_json` (Scala DTO), `submit_full_block`; returns hex modifier id — `src/traits.rs:89`
-- `MempoolView` (trait) — sync pool overlay for the extra-index: `is_spent_by_pool`/`pool_spending_tx`/`pool_outputs`/`pool_tx_detail` — `src/traits.rs:247`
+- `MempoolView` (trait) — sync pool overlay for the extra-index: `is_spent_by_pool`/`pool_spending_tx`/`pool_outputs`/`pool_output_index`/`pool_tx_detail` — `src/traits.rs:247`
 - `NodeAdmin` (trait) — single `request_shutdown` backing `POST /node/shutdown` — `src/traits.rs:167`
 - `ChainParamsView` (trait) — voted-param arithmetic for storage-rent (`storage_fee_factor_for_validation_at`, `compute_storage_fee`) without a direct `ergo-validation` dep — `src/traits.rs:306`
 - `PoolTxDetail` (type) — `(Arc<[u8]>, Arc<HashMap<BoxId, ErgoBox>>)` coherent single-snapshot tx-bytes + outputs pair — `src/traits.rs:283`

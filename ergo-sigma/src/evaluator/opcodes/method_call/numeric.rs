@@ -72,7 +72,7 @@ pub(super) fn bitwise(
             _ => a ^ b,
         }
     };
-    let bin_big = |a: num_bigint::BigInt, b: &num_bigint::BigInt| -> num_bigint::BigInt {
+    let bin_big = |a: &num_bigint::BigInt, b: &num_bigint::BigInt| -> num_bigint::BigInt {
         match op {
             9 => a | b,
             10 => a & b,
@@ -84,7 +84,7 @@ pub(super) fn bitwise(
         (Value::Short(a), Value::Short(b)) => Ok(Value::Short(bin_short(a, b))),
         (Value::Int(a), Value::Int(b)) => Ok(Value::Int(bin_int(a, b))),
         (Value::Long(a), Value::Long(b)) => Ok(Value::Long(bin_long(a, b))),
-        (Value::BigInt(a), Value::BigInt(b)) => Ok(Value::BigInt(bin_big(a, &b))),
+        (Value::BigInt(a), Value::BigInt(b)) => Ok(Value::BigInt(bin_big(&a, &b).into())),
         (l, r) => Err(EvalError::TypeError {
             expected: "matching numeric types for bitwise op",
             got: format!("{l:?}, {r:?}"),
@@ -176,7 +176,7 @@ pub(super) fn shift(
         }
         Value::BigInt(v) => {
             let amt = shift as usize;
-            let r = if is_left { v << amt } else { v >> amt };
+            let r = if is_left { &*v << amt } else { &*v >> amt };
             // Both reference shift methods apply toSignedBigIntValueExact.
             // Check the result separately from the count, including -2^255.
             // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/core/shared/src/main/scala/sigma/data/CBigInt.scala#L67-L71
@@ -185,7 +185,7 @@ pub(super) fn shift(
                     "BigInt shift result out of signed 256-bit range",
                 ));
             }
-            Ok(Value::BigInt(r))
+            Ok(Value::BigInt(r.into()))
         }
         // The `width` match above already rejected non-numeric types.
         other => Err(EvalError::TypeError {
@@ -230,7 +230,7 @@ pub(super) fn to_unsigned_mod(
     } else {
         r
     };
-    Ok(Value::UnsignedBigInt(result))
+    Ok(Value::UnsignedBigInt(result.into()))
 }
 
 fn expect_bigint<'a>(

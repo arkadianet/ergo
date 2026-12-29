@@ -427,7 +427,7 @@ fn jvm_failure(
     use ergo_sigma::reduce::VerifySpendingError;
     match error {
         // Tuple.eval rejects non-pairs before evaluating their components.
-        VerifySpendingError::Eval(EvalError::ArityMismatch { expected: 2, got: 3 | 4 | 127 }) =>
+        VerifySpendingError::Eval(EvalError::ArityMismatch { expected: 2, got: 3 | 4 | 125 }) =>
             Ok(("RejectScript", "sigma.exceptions.InterpreterException")),
         VerifySpendingError::Eval(EvalError::SigmaValidation { .. }) => Ok(("RejectScript", "sigma.validation.ValidationException")),
         // eval/order-throwing: serialized Int division by zero throws on the JVM.
@@ -692,7 +692,9 @@ fn verify_fixture(path: &Path, fixture: Fixture, ledger: &Ledger) -> Result<bool
         );
     }
     ensure!(
-        fixture.manifest["scala_sigmastate"] == "6.0.6",
+        ["6.0.6", "6.0.10"]
+            .iter()
+            .any(|version| fixture.manifest["scala_sigmastate"] == *version),
         "{}: unpinned oracle",
         path.display()
     );
@@ -1291,13 +1293,14 @@ fn raw_collection_equality_consumers_match_jvm() -> Result<()> {
                 pairs
                     .into_iter()
                     .map(|(a, b)| {
-                        RuntimeValue::Tuple(vec![RuntimeValue::Int(a), RuntimeValue::Int(b)])
+                        RuntimeValue::Tuple(vec![RuntimeValue::Int(a), RuntimeValue::Int(b)].into())
                     })
                     .collect(),
-                Box::new(ergo_ser::sigma_type::SigmaType::STuple(vec![
+                ergo_ser::sigma_type::SigmaType::tuple(vec![
                     ergo_ser::sigma_type::SigmaType::SInt,
                     ergo_ser::sigma_type::SigmaType::SInt,
-                ])),
+                ])
+                .into(),
             ))
         };
         let left = convert(&case["left"])?;

@@ -216,8 +216,8 @@ fn or_no_type(given: &SType, fallback: impl FnOnce() -> SType) -> SType {
 pub(crate) fn product_method_tpe(obj_tpe: &SType, field: &str, tree_version: u8) -> SType {
     match method_range(obj_tpe, field, tree_version) {
         Some(res) => SType::SFunc {
-            dom: vec![obj_tpe.clone()],
-            range: Box::new(res),
+            dom: vec![obj_tpe.clone()].into(),
+            range: res.into(),
             tpe_params: vec![],
         },
         None => SType::NoType,
@@ -284,8 +284,8 @@ fn numeric_shared_range(field: &str, recv: &SType, tree_version: u8) -> Option<S
         "toInt" => return Some(SType::SInt),
         "toLong" => return Some(SType::SLong),
         "toBigInt" => return Some(SType::SBigInt),
-        "toBytes" => return Some(SType::SColl(Box::new(SType::SByte))),
-        "toBits" => return Some(SType::SColl(Box::new(SType::SBoolean))),
+        "toBytes" => return Some(SType::coll(SType::SByte)),
+        "toBits" => return Some(SType::coll(SType::SBoolean)),
         _ => {}
     }
     // v6-only additions (`isV3OrLaterErgoTreeVersion` == `tree_version >= 3`;
@@ -349,26 +349,26 @@ fn unsigned_bigint_extra_range(field: &str) -> Option<SType> {
 fn collection_method_range(field: &str, tree_version: u8) -> Option<SType> {
     let tiv = || SType::STypeVar("IV".to_string());
     let tov = || SType::STypeVar("OV".to_string());
-    let coll = |t: SType| SType::SColl(Box::new(t));
+    let coll = |t: SType| SType::coll(t);
     // v5 set (methods.scala:1191-1209): present at every version.
     let v5 = match field {
-        "size" => Some(SType::SInt),                            // :821
-        "getOrElse" => Some(tiv()),                             // :824
-        "map" => Some(coll(tov())),                             // :846 tOVColl
-        "exists" => Some(SType::SBoolean),                      // :869
-        "fold" => Some(tov()),                                  // :880
-        "forall" => Some(SType::SBoolean),                      // :891
-        "slice" => Some(coll(tiv())),                           // :903 ThisType
-        "filter" => Some(coll(tiv())),                          // :919 ThisType
-        "append" => Some(coll(tiv())),                          // :931 ThisType
-        "apply" => Some(tiv()),                                 // :940
-        "indices" => Some(coll(SType::SInt)),                   // :954
-        "flatMap" => Some(coll(tov())),                         // :982 tOVColl
-        "patch" => Some(coll(tiv())),                           // :1013 ThisType
-        "updated" => Some(coll(tiv())),                         // :1033 ThisType
-        "updateMany" => Some(coll(tiv())),                      // :1053 ThisType
-        "indexOf" => Some(SType::SInt),                         // :1070
-        "zip" => Some(coll(SType::STuple(vec![tiv(), tov()]))), // :1105
+        "size" => Some(SType::SInt),                                   // :821
+        "getOrElse" => Some(tiv()),                                    // :824
+        "map" => Some(coll(tov())),                                    // :846 tOVColl
+        "exists" => Some(SType::SBoolean),                             // :869
+        "fold" => Some(tov()),                                         // :880
+        "forall" => Some(SType::SBoolean),                             // :891
+        "slice" => Some(coll(tiv())),                                  // :903 ThisType
+        "filter" => Some(coll(tiv())),                                 // :919 ThisType
+        "append" => Some(coll(tiv())),                                 // :931 ThisType
+        "apply" => Some(tiv()),                                        // :940
+        "indices" => Some(coll(SType::SInt)),                          // :954
+        "flatMap" => Some(coll(tov())),                                // :982 tOVColl
+        "patch" => Some(coll(tiv())),                                  // :1013 ThisType
+        "updated" => Some(coll(tiv())),                                // :1033 ThisType
+        "updateMany" => Some(coll(tiv())),                             // :1053 ThisType
+        "indexOf" => Some(SType::SInt),                                // :1070
+        "zip" => Some(coll(SType::STuple(vec![tiv(), tov()].into()))), // :1105
         _ => None,
     };
     if v5.is_some() {
@@ -377,10 +377,10 @@ fn collection_method_range(field: &str, tree_version: u8) -> Option<SType> {
     // v6-only additions (methods.scala:1211-1216; `isV3OrLaterErgoTreeVersion`).
     if tree_version >= 3 {
         match field {
-            "reverse" => Some(coll(tiv())),                 // :1126 ThisType
-            "startsWith" => Some(SType::SBoolean),          // :1145
-            "endsWith" => Some(SType::SBoolean),            // :1165
-            "get" => Some(SType::SOption(Box::new(tiv()))), // :1183
+            "reverse" => Some(coll(tiv())),        // :1126 ThisType
+            "startsWith" => Some(SType::SBoolean), // :1145
+            "endsWith" => Some(SType::SBoolean),   // :1165
+            "get" => Some(SType::option(tiv())),   // :1183
             _ => None,
         }
     } else {
@@ -398,8 +398,8 @@ fn option_method_range(field: &str) -> Option<SType> {
         "isDefined" => Some(SType::SBoolean),                  // :750
         "get" => Some(SType::STypeVar("T".to_string())),       // :758 tT
         "getOrElse" => Some(SType::STypeVar("T".to_string())), // :765 tT
-        "map" => Some(SType::SOption(Box::new(SType::STypeVar("R".to_string())))), // :775 SOption(tR)
-        "filter" => Some(SType::SOption(Box::new(SType::STypeVar("T".to_string())))), // :784 ThisType
+        "map" => Some(SType::option(SType::STypeVar("R".to_string()))), // :775 SOption(tR)
+        "filter" => Some(SType::option(SType::STypeVar("T".to_string()))), // :784 ThisType
         _ => None,
     }
 }
@@ -486,8 +486,8 @@ impl Expr {
                 product_method_tpe(&obj.parse_tpe(tree_version), field, tree_version)
             }
             Expr::Apply { func, .. } => match func.parse_tpe(tree_version) {
-                SType::SFunc { range, .. } => *range,
-                SType::SColl(elem) => *elem,
+                SType::SFunc { range, .. } => (*range).clone(),
+                SType::SColl(elem) => (*elem).clone(),
                 _ => SType::NoType,
             },
             Expr::ApplyTypes { input, .. } => input.parse_tpe(tree_version),
@@ -499,7 +499,7 @@ impl Expr {
                 ..
             } => SType::SFunc {
                 dom: args.iter().map(|(_, t)| t.clone()).collect(),
-                range: Box::new(or_no_type(given_res_type, || body.parse_tpe(tree_version))),
+                range: (or_no_type(given_res_type, || body.parse_tpe(tree_version))).into(),
                 tpe_params: vec![],
             },
             Expr::Val(val_def) => {
@@ -836,7 +836,7 @@ mod tests {
         };
         assert_eq!(
             t.parse_tpe(3),
-            SType::STuple(vec![SType::SInt, SType::SBoolean])
+            SType::STuple(vec![SType::SInt, SType::SBoolean].into())
         );
         assert!(!t.is_num_type_or_no_type(3)); // STuple fails the numeric guard
     }
@@ -908,8 +908,8 @@ mod tests {
             func: Box::new(Expr::Ident {
                 name: "ZKProof".into(),
                 tpe: SType::SFunc {
-                    dom: vec![SType::SSigmaProp],
-                    range: Box::new(SType::SBoolean),
+                    dom: vec![SType::SSigmaProp].into(),
+                    range: SType::SBoolean.into(),
                     tpe_params: vec![],
                 },
                 pos: 0,
@@ -1019,7 +1019,7 @@ mod tests {
         // `-(5.toByte(0))` ACCEPT (range SByte numeric).
         let s = select(int(5), "toBytes");
         match s.parse_tpe(3) {
-            SType::SFunc { range, .. } => assert_eq!(*range, SType::SColl(Box::new(SType::SByte))),
+            SType::SFunc { range, .. } => assert_eq!(*range, SType::coll(SType::SByte)),
             other => panic!("expected SFunc, got {other:?}"),
         }
         assert!(!s.is_num_type_or_no_type(3));
@@ -1109,10 +1109,7 @@ mod tests {
     #[test]
     fn parse_tpe_coll_receiver_has_scollection_type() {
         // Sanity: `5.toBytes()` derives to SColl[SByte] (numeric toBytes range).
-        assert_eq!(
-            coll_recv().parse_tpe(3),
-            SType::SColl(Box::new(SType::SByte))
-        );
+        assert_eq!(coll_recv().parse_tpe(3), SType::coll(SType::SByte));
     }
 
     #[test]
@@ -1187,7 +1184,7 @@ mod tests {
         let opt = call(select(coll_recv(), "get"), vec![int(0)]);
         assert_eq!(
             opt.parse_tpe(3),
-            SType::SOption(Box::new(SType::STypeVar("IV".to_string())))
+            SType::option(SType::STypeVar("IV".to_string()))
         );
         for field in ["isDefined", "get", "getOrElse", "map", "filter"] {
             let s = select(opt.clone(), field);

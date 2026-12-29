@@ -6,7 +6,7 @@ use std::sync::Arc;
 use ergo_api::types::{ApiBlockFeeObservation, ApiRecentBlock};
 use ergo_primitives::reader::VlqReader;
 use ergo_ser::address::{encode_p2pk_from_pubkey, NetworkPrefix};
-use ergo_ser::block_transactions::read_stored_block_transactions;
+use ergo_ser::block_transactions::{read_block_transactions_count, read_stored_block_transactions};
 use ergo_ser::header::{read_header, Header};
 use ergo_ser::modifier_id::ExpectedSections;
 use ergo_state::reader::ChainStoreReader;
@@ -290,19 +290,31 @@ fn try_recent_block(
             return None;
         }
     };
-    let bt = match read_stored_block_transactions(&tx_bytes) {
-        Ok(bt) => bt,
-        Err(e) => {
-            tracing::warn!(error = %e, height, "recent_blocks: blockTransactions parse failed; omitting block");
-            return None;
-        }
+    let (section_header, txs, fee_observation) = match read_stored_block_transactions(&tx_bytes) {
+        Ok(bt) => (
+            bt.header_id,
+            bt.transactions.len() as u32,
+            block_fee_observation(&bt.transactions, tx_bytes.len() as u64),
+        ),
+        // A block an earlier version applied can hold a transaction this one
+        // does not read. The section still says how many it has.
+        Err(e) => match read_block_transactions_count(&tx_bytes) {
+            Ok((id, count)) => {
+                tracing::warn!(error = %e, height, "recent_blocks: cannot read the transactions of a block; showing it without its fees");
+                (id, count, None)
+            }
+            Err(_) => {
+                tracing::warn!(error = %e, height, "recent_blocks: blockTransactions parse failed; omitting block");
+                return None;
+            }
+        },
     };
     // Defense-in-depth: the section was looked up by the id derived from the
     // header's `transactions_root`, so its embedded `header_id` must point
     // back at the block we walked. A mismatch means the stored section bytes
     // are inconsistent with the header (corruption / cross-block write); omit
     // rather than report a tx count from the wrong block.
-    if bt.header_id.as_bytes() != id {
+    if section_header.as_bytes() != id {
         tracing::warn!(
             height,
             "recent_blocks: blockTransactions header_id mismatch; omitting block"
@@ -334,39 +346,39 @@ fn try_recent_block(
             return None;
         }
     };
-    recent_block_from_transactions(
-        &bt,
+    Some(recent_block(
         id,
         height,
         header,
         (header_len + tx_bytes.len() + ext_len + adp_len) as u64,
-        tx_bytes.len() as u64,
+        txs,
+        fee_observation,
         network,
-    )
+    ))
 }
 
-fn recent_block_from_transactions(
-    bt: &ergo_ser::block_transactions::BlockTransactions,
+fn recent_block(
     id: &[u8; 32],
     height: u32,
     header: &Header,
     size_bytes: u64,
-    transactions_size_bytes: u64,
+    txs: u32,
+    fee_observation: Option<ApiBlockFeeObservation>,
     network: NetworkPrefix,
-) -> Option<ApiRecentBlock> {
+) -> ApiRecentBlock {
     let (miner_pk, miner_address) = miner_fields(header.solution.pk().as_bytes(), network);
-    Some(ApiRecentBlock {
+    ApiRecentBlock {
         height,
         header_id: hex::encode(id),
         ts_unix_ms: header.timestamp,
-        txs: bt.transactions.len() as u32,
+        txs,
         size_bytes,
         // A fee measurement fault must not erase an otherwise readable block.
-        fee_observation: block_fee_observation(&bt.transactions, transactions_size_bytes),
+        fee_observation,
         delivered_by: None,
         miner_pk,
         miner_address,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -388,7 +400,8 @@ fn block_fee_observation(
             .output_candidates
             .iter()
             .filter(|output| {
-                output.ergo_tree_bytes() == ergo_mempool::validator::MAINNET_FEE_PROPOSITION_BYTES
+                output.serialized_ergo_tree_bytes()
+                    == ergo_mempool::validator::MAINNET_FEE_PROPOSITION_BYTES
             })
             .fold(0u64, |total, output| total.saturating_add(output.value));
         if fee == 0 {
@@ -816,17 +829,9 @@ mod tests {
         );
         let input = bt.transactions[0].inputs[0].clone();
         bt.transactions[0].inputs = vec![input; usize::from(u16::MAX) + 1];
-        assert!(block_fee_observation(&bt.transactions, 1000).is_none());
-        let block = recent_block_from_transactions(
-            &bt,
-            &id,
-            1,
-            &header,
-            2000,
-            1000,
-            NetworkPrefix::Mainnet,
-        )
-        .unwrap();
+        let fees = block_fee_observation(&bt.transactions, 1000);
+        assert!(fees.is_none());
+        let block = recent_block(&id, 1, &header, 2000, 1, fees, NetworkPrefix::Mainnet);
         assert_eq!(block.height, 1);
         assert_eq!(block.header_id, hex::encode(id));
         assert_eq!(block.txs, 1);

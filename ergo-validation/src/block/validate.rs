@@ -9,16 +9,14 @@ use rayon::prelude::*;
 use crate::context::{TransactionContext, UtxoView};
 use crate::error::ValidationError;
 use crate::header::CheckedHeader;
-use crate::tx::{
-    validate_transaction_parsed, validate_transaction_parsed_with_group_elements,
-    CheckedTransaction,
-};
+use crate::tx::{validate_transaction_in_block, CheckedTransaction};
 
 use super::extension::validate_extension_structural_active;
 use super::fork_vote::validate_fork_vote;
 use super::interlinks::validate_interlinks_with_context;
 use super::layering::{build_tx_layers, TxLayerInput, TxLayerResult, TxLayerSuccess};
 use super::overlay::BlockUtxoOverlay;
+use super::shared_boxes::SharedBoxValues;
 use super::size::check_block_transactions_size;
 use super::{BlockValidationContext, BlockValidationError, CheckedBlock};
 
@@ -194,7 +192,7 @@ fn validate_full_block_sequential_impl(
     let tx_id_refs: Vec<&[u8]> = tx_ids.iter().map(|id| id.as_slice()).collect();
 
     let witness_data: Vec<Vec<u8>>;
-    let witness_refs: Option<Vec<&[u8]>> = if header.version >= 2 {
+    let witness_refs: Option<Vec<&[u8]>> = if header.commits_to_witnesses() {
         witness_data = txs
             .iter()
             .map(|tx| {
@@ -298,6 +296,11 @@ fn validate_full_block_sequential_impl(
     };
 
     let mut overlay = BlockUtxoOverlay::new(ctx.utxo, txs);
+    let shared = if skip_scripts {
+        SharedBoxValues::default()
+    } else {
+        overlay.shared_box_values(txs)
+    };
     let mut checked_txs = Vec::with_capacity(txs.len());
     let mut total_block_cost: u64 = 0;
 
@@ -381,12 +384,14 @@ fn validate_full_block_sequential_impl(
                 reemission: ctx.reemission,
             },
         };
-        let checked = validate_transaction_parsed(
+        let checked = validate_transaction_in_block(
             tx.clone(),
             &tx_bytes,
+            None,
             resolved_inputs,
             resolved_data_inputs,
             skip_scripts,
+            &shared,
             &mut tx_cx,
         )
         .map_err(|e| BlockValidationError::Transaction { index: i, error: e })?;
@@ -414,9 +419,11 @@ fn validate_full_block_sequential_impl(
 }
 
 /// Layered parallel block validation. Backward dependencies determine layers;
-/// resolution is serial within each layer, followed by parallel transaction
-/// validation and original-index collection of that layer's results. Successful
-/// results are returned in original block order, with summed transaction costs.
+/// transactions that touch a box of [`SharedBoxValues`] take successive layers, in
+/// block order. Resolution is serial within each layer, followed by parallel
+/// transaction validation and original-index collection of that layer's
+/// results. Successful results are returned in original block order, with
+/// summed transaction costs.
 ///
 /// Rejection order is deterministic for a fixed block and context, but differs
 /// from the sequential test path: an earlier layer can fail before a lower-index
@@ -519,7 +526,7 @@ fn validate_full_block_parallel_impl(
     let tx_id_refs: Vec<&[u8]> = tx_ids.iter().map(|id| id.as_slice()).collect();
 
     let witness_data: Vec<Vec<u8>>;
-    let witness_refs: Option<Vec<&[u8]>> = if header.version >= 2 {
+    let witness_refs: Option<Vec<&[u8]>> = if header.commits_to_witnesses() {
         witness_data = txs
             .iter()
             .map(|tx| {
@@ -591,7 +598,13 @@ fn validate_full_block_parallel_impl(
     }
 
     // Layered parallel tx validation
-    let layering = build_tx_layers(txs)?;
+    let mut overlay = BlockUtxoOverlay::new(ctx.utxo, txs);
+    let shared = if skip_scripts {
+        SharedBoxValues::default()
+    } else {
+        overlay.shared_box_values(txs)
+    };
+    let layering = build_tx_layers(txs, &shared)?;
 
     // Same Scala-parity truncation as the sequential path above.
     let raw_last_headers: Vec<ergo_ser::header::Header> = eval_last_headers(ctx.last_headers);
@@ -613,7 +626,6 @@ fn validate_full_block_parallel_impl(
         pre_header_votes: header.votes.into(),
     };
 
-    let mut overlay = BlockUtxoOverlay::new(ctx.utxo, txs);
     let mut checked_slots: Vec<Option<CheckedTransaction>> = (0..txs.len()).map(|_| None).collect();
     let mut tx_budgets = vec![(0, JitCost::ZERO); txs.len()];
 
@@ -673,6 +685,7 @@ fn validate_full_block_parallel_impl(
         let params = ctx.params;
         let raw_headers_ref = &raw_last_headers;
         let tx_ctx_ref = &tx_ctx;
+        let shared_ref = &shared;
         // `Option<&_>` is Copy — capture it into each parallel closure and
         // thread it through the per-tx validator's rule bundle.
         let reemission = ctx.reemission;
@@ -698,25 +711,18 @@ fn validate_full_block_parallel_impl(
                 // per-tx re-parse; borrowed (not cloned) and indexed here.
                 // `.get(i)` (not `[i]`) degrades safely to the re-parse path if
                 // the slice is missing/mis-sized, rather than panicking.
-                let result = match group_elements.and_then(|ge| ge.get(i)) {
-                    Some(ge) => validate_transaction_parsed_with_group_elements(
-                        txs[i].clone(),
-                        &tx_bytes,
-                        ge,
-                        inputs,
-                        data_inputs,
-                        skip_scripts,
-                        &mut tx_cx,
-                    ),
-                    None => validate_transaction_parsed(
-                        txs[i].clone(),
-                        &tx_bytes,
-                        inputs,
-                        data_inputs,
-                        skip_scripts,
-                        &mut tx_cx,
-                    ),
-                };
+                let result = validate_transaction_in_block(
+                    txs[i].clone(),
+                    &tx_bytes,
+                    group_elements
+                        .and_then(|ge| ge.get(i))
+                        .map(|points| points.as_slice()),
+                    inputs,
+                    data_inputs,
+                    skip_scripts,
+                    shared_ref,
+                    &mut tx_cx,
+                );
                 match result {
                     Ok(checked) => (
                         i,

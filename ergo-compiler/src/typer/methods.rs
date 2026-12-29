@@ -79,11 +79,11 @@ pub struct SMethodDesc {
 
 #[inline(always)]
 fn col_byte() -> SType {
-    SType::SColl(Box::new(SType::SByte))
+    SType::coll(SType::SByte)
 }
 #[inline(always)]
 fn col_bool() -> SType {
-    SType::SColl(Box::new(SType::SBoolean))
+    SType::coll(SType::SBoolean)
 }
 #[inline(always)]
 fn tv(s: &str) -> SType {
@@ -91,15 +91,15 @@ fn tv(s: &str) -> SType {
 }
 #[inline(always)]
 fn scoll(t: SType) -> SType {
-    SType::SColl(Box::new(t))
+    SType::coll(t)
 }
 #[inline(always)]
 fn sopt(t: SType) -> SType {
-    SType::SOption(Box::new(t))
+    SType::option(t)
 }
 #[inline(always)]
 fn stup(items: Vec<SType>) -> SType {
-    SType::STuple(items)
+    SType::STuple(items.into())
 }
 // Monomorphic function-type shorthand (empty tpe_params).  Method *argument*
 // function types (e.g. `(IV) => OV` inside `map`'s dom) are always monomorphic in
@@ -107,8 +107,8 @@ fn stup(items: Vec<SType>) -> SType {
 #[inline(always)]
 fn sfunc(dom: Vec<SType>, range: SType) -> SType {
     SType::SFunc {
-        dom,
-        range: Box::new(range),
+        dom: dom.into(),
+        range: range.into(),
         tpe_params: vec![],
     }
 }
@@ -392,8 +392,9 @@ fn collection_methods() -> &'static Vec<SMethodDesc> {
             md!(v5; "zip",          29, vec![this.clone(), this_ov.clone()],                   zip_range,       vec!["IV".into(), "OV".into()]),
             // V6 additions (ids 30-33)
             md!(v6; "reverse",      30, vec![this.clone()],                                    this.clone(),    vec!["IV".into()]),
-            md!(v6; "startsWith",   31, vec![this.clone(), this.clone()],                      SType::SBoolean, vec!["IV".into()]),
-            md!(v6; "endsWith",     32, vec![this.clone(), this.clone()],                      SType::SBoolean, vec!["IV".into()]),
+            // startsWith (31) and endsWith (32) are left out: like the compiler of
+            // sigma 6.0.10 (SigmaTyper.scala `isDisabledCollectionMethod`), this one
+            // refuses them, because their evaluation ends at a later height.
             md!(v6; "get",          33, vec![this.clone(), SType::SInt],                       sopt(iv.clone()), vec!["IV".into()]),
         ]
     })
@@ -647,7 +648,7 @@ fn get_tuple_component(items: &[SType], name: &str) -> Option<SMethodDesc> {
         return None;
     }
     let range = items[idx - 1].clone();
-    let recv = SType::STuple(items.to_vec());
+    let recv = SType::STuple(items.to_vec().into());
     // `_i` accessors: NO withIRInfo (comparable to SBox property accessors).
     // Wire encoding uses SelectField opcode 0x8C (lowering handles this).
     Some(SMethodDesc {
@@ -931,9 +932,13 @@ mod tests {
             ("SUnsignedBigInt", SType::SUnsignedBigInt, 19),
             ("SGroupElement", SType::SGroupElement, 5),
             ("SSigmaProp", SType::SSigmaProp, 2),
-            ("SOption", SType::SOption(Box::new(SType::SAny)), 5),
-            ("SCollection", SType::SColl(Box::new(SType::SAny)), 21),
-            ("STuple", SType::STuple(vec![SType::SInt, SType::SByte]), 2), // base only
+            ("SOption", SType::option(SType::SAny), 5),
+            ("SCollection", SType::coll(SType::SAny), 19),
+            (
+                "STuple",
+                SType::STuple(vec![SType::SInt, SType::SByte].into()),
+                2,
+            ), // base only
             // value(1)+propositionBytes(2)+bytes(3)+bytesWithoutRef(4)+id(5)
             // +creationInfo(6)+getRegV5(7)+tokens(8)+R0-R9(9-18)+getReg(19) = 19
             ("SBox", SType::SBox, 19),
@@ -975,8 +980,8 @@ mod tests {
             SType::NoType,
             SType::STypeVar("T".into()),
             SType::SFunc {
-                dom: vec![SType::SInt],
-                range: Box::new(SType::SByte),
+                dom: vec![SType::SInt].into(),
+                range: SType::SByte.into(),
                 tpe_params: vec![],
             },
         ] {
@@ -994,8 +999,8 @@ mod tests {
         // Non-empty containers
         assert!(container_exists(&SType::SByte));
         assert!(container_exists(&SType::SBox));
-        assert!(container_exists(&SType::SColl(Box::new(SType::SInt))));
-        assert!(container_exists(&SType::STuple(vec![SType::SInt])));
+        assert!(container_exists(&SType::coll(SType::SInt)));
+        assert!(container_exists(&SType::STuple(vec![SType::SInt].into())));
         // Empty containers (product but no methods)
         assert!(container_exists(&SType::SBoolean));
         assert!(container_exists(&SType::SUnit));
@@ -1008,8 +1013,8 @@ mod tests {
         assert!(!container_exists(&SType::NoType));
         assert!(!container_exists(&SType::STypeVar("X".into())));
         assert!(!container_exists(&SType::SFunc {
-            dom: vec![SType::SInt],
-            range: Box::new(SType::SInt),
+            dom: vec![SType::SInt].into(),
+            range: SType::SInt.into(),
             tpe_params: vec![],
         }));
     }
@@ -1029,7 +1034,7 @@ mod tests {
         // insertOrUpdate is V6
         assert!(get_method(&SType::SAvlTree, "insertOrUpdate", 2).is_none());
         // SCollection.reverse is V6
-        assert!(get_method(&SType::SColl(Box::new(SType::SInt)), "reverse", 2).is_none());
+        assert!(get_method(&SType::coll(SType::SInt), "reverse", 2).is_none());
     }
 
     #[test]
@@ -1069,7 +1074,7 @@ mod tests {
             (&SType::SAvlTree, "keyLength"),
             (&SType::SAvlTree, "enabledOperations"),
         ];
-        let coll_long = SType::SColl(Box::new(SType::SLong));
+        let coll_long = SType::coll(SType::SLong);
         let coll_cases: &[(&SType, &str)] = &[
             (&coll_long, "zip"),
             (&coll_long, "indexOf"),
@@ -1115,7 +1120,7 @@ mod tests {
         assert!(!value.has_ir_builder, "SBox.value should be Select path");
 
         // SCollection.size → SizeOf via Select (no irBuilder)
-        let size = get_method(&SType::SColl(Box::new(SType::SInt)), "size", 3).unwrap();
+        let size = get_method(&SType::coll(SType::SInt), "size", 3).unwrap();
         assert!(
             !size.has_ir_builder,
             "SCollection.size should be Select path"
@@ -1194,14 +1199,14 @@ mod tests {
     fn specialize_for_scoll_zip_long_long() {
         // col1.zip(col2) where col1, col2: Coll[Long]
         // Expected result: dom=[Coll[Long],Coll[Long]], range=Coll[(Long,Long)]
-        let coll_long = SType::SColl(Box::new(SType::SLong));
+        let coll_long = SType::coll(SType::SLong);
         let desc = get_method(&coll_long, "zip", 3).unwrap();
         let spec = specialize_for(&desc, &coll_long, std::slice::from_ref(&coll_long)).unwrap();
         assert_eq!(spec.dom[0], coll_long);
         assert_eq!(spec.dom[1], coll_long);
         assert_eq!(
             spec.range,
-            SType::SColl(Box::new(SType::STuple(vec![SType::SLong, SType::SLong])))
+            SType::coll(SType::STuple(vec![SType::SLong, SType::SLong].into()))
         );
         assert!(
             spec.tpe_params.is_empty(),
@@ -1212,7 +1217,7 @@ mod tests {
     #[test]
     fn specialize_for_scoll_index_of_int() {
         // Coll[Int].indexOf(1, 0): dom=[Coll[Int], Int, Int], range=Int
-        let coll_int = SType::SColl(Box::new(SType::SInt));
+        let coll_int = SType::coll(SType::SInt);
         let desc = get_method(&coll_int, "indexOf", 3).unwrap();
         let spec = specialize_for(&desc, &coll_int, &[SType::SInt, SType::SInt]).unwrap();
         assert_eq!(spec.dom[0], coll_int);
@@ -1225,7 +1230,7 @@ mod tests {
         // Global.some[Int](1): obj=SGlobal, arg=Int → range=Option[Int]
         let desc = get_method(&SType::SGlobal, "some", 3).unwrap();
         let spec = specialize_for(&desc, &SType::SGlobal, &[SType::SInt]).unwrap();
-        assert_eq!(spec.range, SType::SOption(Box::new(SType::SInt)));
+        assert_eq!(spec.range, SType::option(SType::SInt));
         assert!(spec.tpe_params.is_empty(), "T should be substituted to Int");
     }
 
@@ -1239,7 +1244,7 @@ mod tests {
         let spec = specialize_for(&desc, &SType::SGlobal, &[]).unwrap();
         // T is not in dom (none takes only SGlobal), so subst is empty → range stays SOption(T)
         assert!(
-            matches!(spec.range, SType::SOption(ref inner) if matches!(inner.as_ref(), SType::STypeVar(_))),
+            matches!(spec.range, SType::SOption(ref inner) if matches!(**inner, SType::STypeVar(_))),
             "none() range should remain SOption(T) until explicit type arg is applied"
         );
     }
@@ -1257,7 +1262,7 @@ mod tests {
     #[test]
     fn specialize_for_soption_get_int() {
         // Option[Int].get: dom=[Option[Int]], range=Int
-        let opt_int = SType::SOption(Box::new(SType::SInt));
+        let opt_int = SType::option(SType::SInt);
         let desc = get_method(&opt_int, "get", 3).unwrap();
         let spec = specialize_for(&desc, &opt_int, &[]).unwrap();
         assert_eq!(spec.range, SType::SInt);
@@ -1268,7 +1273,7 @@ mod tests {
 
     #[test]
     fn tuple_component_synthesized_correctly() {
-        let tup = SType::STuple(vec![SType::SInt, SType::SByte, SType::SLong]);
+        let tup = SType::STuple(vec![SType::SInt, SType::SByte, SType::SLong].into());
         // _1 → SInt, method_id=1
         let d1 = get_method(&tup, "_1", 0).unwrap();
         assert_eq!(d1.method_id, 1);
@@ -1286,7 +1291,7 @@ mod tests {
 
     #[test]
     fn tuple_size_and_apply_accessible() {
-        let tup = SType::STuple(vec![SType::SInt, SType::SByte]);
+        let tup = SType::STuple(vec![SType::SInt, SType::SByte].into());
         let size = get_method(&tup, "size", 0).unwrap();
         assert_eq!(size.method_id, 1);
         assert!(!size.has_ir_builder); // Select → SizeOf
@@ -1326,8 +1331,8 @@ mod tests {
         let non_numeric: &[(u8, SType)] = &[
             (7, SType::SGroupElement),
             (8, SType::SSigmaProp),
-            (12, SType::SColl(Box::new(SType::SAny))),
-            (36, SType::SOption(Box::new(SType::SAny))),
+            (12, SType::coll(SType::SAny)),
+            (36, SType::option(SType::SAny)),
             (99, SType::SBox),
             (100, SType::SAvlTree),
             (101, SType::SContext),
@@ -1459,9 +1464,9 @@ mod tests {
             (7, SType::SGroupElement),
             (8, SType::SSigmaProp),
             (9, SType::SUnsignedBigInt),
-            (12, SType::SColl(Box::new(SType::SAny))),
-            (36, SType::SOption(Box::new(SType::SAny))),
-            (96, SType::STuple(vec![SType::SInt, SType::SInt])),
+            (12, SType::coll(SType::SAny)),
+            (36, SType::option(SType::SAny)),
+            (96, SType::STuple(vec![SType::SInt, SType::SInt].into())),
             (99, SType::SBox),
             (100, SType::SAvlTree),
             (101, SType::SContext),
@@ -1528,7 +1533,7 @@ mod tests {
             .and_then(|rest| rest.split('.').next())
             .expect("seed line must carry a %Owner.name token");
         assert_eq!(
-            owner_name_for_type(&SType::SOption(Box::new(SType::SInt))),
+            owner_name_for_type(&SType::option(SType::SInt)),
             Some(owner),
             "owner_name_for_type(SOption) must match the oracle-captured owner in golden_seed.txt"
         );
@@ -1537,7 +1542,7 @@ mod tests {
     /// STuple owner name follows the same getSimpleName rule (methods.scala:833).
     #[test]
     fn owner_name_stuple_matches_type_name() {
-        let name = owner_name_for_type(&SType::STuple(vec![SType::SInt, SType::SByte]));
+        let name = owner_name_for_type(&SType::STuple(vec![SType::SInt, SType::SByte].into()));
         assert_eq!(
             name,
             Some("STuple"),
@@ -1570,7 +1575,7 @@ mod tests {
         // Version-independent for non-numeric receivers and other methods.
         assert_eq!(owner_name_for_method(&SType::SInt, "toByte", 2), "Int");
         assert_eq!(
-            owner_name_for_method(&SType::SColl(Box::new(SType::SInt)), "map", 2),
+            owner_name_for_method(&SType::coll(SType::SInt), "map", 2),
             "SCollection"
         );
         assert_eq!(
@@ -1598,8 +1603,8 @@ mod tests {
         assert_eq!(to_unsigned.method_id, 14);
 
         // SOption: ids 1, 5, 6 are absent
-        assert!(get_method(&SType::SOption(Box::new(SType::SAny)), "nonExistentId1", 3).is_none());
-        let opt = SType::SOption(Box::new(SType::SAny));
+        assert!(get_method(&SType::option(SType::SAny), "nonExistentId1", 3).is_none());
+        let opt = SType::option(SType::SAny);
         // ids actually present: 2,3,4,7,8
         assert!(get_method(&opt, "isDefined", 3).map(|m| m.method_id) == Some(2));
         assert!(get_method(&opt, "get", 3).map(|m| m.method_id) == Some(3));

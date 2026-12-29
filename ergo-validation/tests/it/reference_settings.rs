@@ -101,10 +101,13 @@ fn cumulative_sigma_status_ids_match_reference() {
 #[test]
 fn registered_rules_match_reference() {
     use ergo_validation::voting::validation_settings::{DISABLEABLE_RULES, INITIAL_SIGMA_RULES};
-    let oracle: Oracle = serde_json::from_str(include_str!(
+    let mut oracle: Oracle = serde_json::from_str(include_str!(
         "../../../test-vectors/reference-6.0.7/validation-settings/settings.json"
     ))
     .unwrap();
+    // Ergo 6.0.9 adds rule 126.
+    oracle.disableable.push(126);
+    oracle.disableable.sort_unstable();
     assert_eq!(DISABLEABLE_RULES.as_slice(), oracle.disableable);
     assert_eq!(INITIAL_SIGMA_RULES.as_slice(), oracle.initial_sigma_ids);
     let mut settings = ergo_validation::ErgoValidationSettings::empty();

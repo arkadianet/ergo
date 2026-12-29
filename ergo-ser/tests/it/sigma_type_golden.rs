@@ -6,7 +6,7 @@
 //! large self-contained oracle suite and (2) only consume the public
 //! `read_type` / `write_type` / `SigmaType` API.
 
-use ergo_primitives::reader::VlqReader;
+use ergo_primitives::reader::{ReadError, VlqReader};
 use ergo_primitives::writer::VlqWriter;
 use ergo_ser::sigma_type::{read_type, write_type, SigmaType};
 
@@ -73,49 +73,34 @@ fn golden_savl_tree() {
 #[test]
 fn golden_coll_boolean() {
     // constrId 1, primId 1 = 12+1 = 13 = 0x0D
-    assert_eq!(
-        encode(&SigmaType::SColl(Box::new(SigmaType::SBoolean))),
-        [0x0D]
-    );
+    assert_eq!(encode(&SigmaType::coll(SigmaType::SBoolean)), [0x0D]);
 }
 
 #[test]
 fn golden_coll_byte() {
     // constrId 1, primId 2 = 12+2 = 14 = 0x0E
-    assert_eq!(
-        encode(&SigmaType::SColl(Box::new(SigmaType::SByte))),
-        [0x0E]
-    );
+    assert_eq!(encode(&SigmaType::coll(SigmaType::SByte)), [0x0E]);
 }
 
 #[test]
 fn golden_coll_short() {
-    assert_eq!(
-        encode(&SigmaType::SColl(Box::new(SigmaType::SShort))),
-        [0x0F]
-    );
+    assert_eq!(encode(&SigmaType::coll(SigmaType::SShort)), [0x0F]);
 }
 
 #[test]
 fn golden_coll_int() {
-    assert_eq!(encode(&SigmaType::SColl(Box::new(SigmaType::SInt))), [0x10]);
+    assert_eq!(encode(&SigmaType::coll(SigmaType::SInt)), [0x10]);
 }
 
 #[test]
 fn golden_coll_long() {
-    assert_eq!(
-        encode(&SigmaType::SColl(Box::new(SigmaType::SLong))),
-        [0x11]
-    );
+    assert_eq!(encode(&SigmaType::coll(SigmaType::SLong)), [0x11]);
 }
 
 #[test]
 fn golden_coll_box() {
     // Coll[SBox]: constrId 1, primId 0 = 12, then SBox = 0x63
-    assert_eq!(
-        encode(&SigmaType::SColl(Box::new(SigmaType::SBox))),
-        [0x0C, 0x63]
-    );
+    assert_eq!(encode(&SigmaType::coll(SigmaType::SBox)), [0x0C, 0x63]);
 }
 
 // -- Coll[Coll[T]] (constrId 2) --
@@ -123,14 +108,14 @@ fn golden_coll_box() {
 #[test]
 fn golden_coll_coll_byte() {
     // constrId 2, primId 2 = 24+2 = 26 = 0x1A — single byte!
-    let t = SigmaType::SColl(Box::new(SigmaType::SColl(Box::new(SigmaType::SByte))));
+    let t = SigmaType::coll(SigmaType::coll(SigmaType::SByte));
     assert_eq!(encode(&t), [0x1A]);
 }
 
 #[test]
 fn golden_coll_coll_int() {
     // constrId 2, primId 4 = 24+4 = 28 = 0x1C
-    let t = SigmaType::SColl(Box::new(SigmaType::SColl(Box::new(SigmaType::SInt))));
+    let t = SigmaType::coll(SigmaType::coll(SigmaType::SInt));
     assert_eq!(encode(&t), [0x1C]);
 }
 
@@ -141,7 +126,7 @@ fn golden_coll_coll_box() {
     // a non-embeddable inner (SBox) serializes as the general nested form
     // 0x0c (outer Coll) + 0x0c (inner Coll) + 0x63 (SBox). Confirmed against
     // the JVM-blessed SANTA wire vectors (Constant.json coll_62/63/69).
-    let t = SigmaType::SColl(Box::new(SigmaType::SColl(Box::new(SigmaType::SBox))));
+    let t = SigmaType::coll(SigmaType::coll(SigmaType::SBox));
     assert_eq!(encode(&t), [0x0C, 0x0C, 0x63]);
 }
 
@@ -150,37 +135,25 @@ fn golden_coll_coll_box() {
 #[test]
 fn golden_option_byte() {
     // constrId 3, primId 2 = 36+2 = 38 = 0x26
-    assert_eq!(
-        encode(&SigmaType::SOption(Box::new(SigmaType::SByte))),
-        [0x26]
-    );
+    assert_eq!(encode(&SigmaType::option(SigmaType::SByte)), [0x26]);
 }
 
 #[test]
 fn golden_option_int() {
     // constrId 3, primId 4 = 36+4 = 40 = 0x28
-    assert_eq!(
-        encode(&SigmaType::SOption(Box::new(SigmaType::SInt))),
-        [0x28]
-    );
+    assert_eq!(encode(&SigmaType::option(SigmaType::SInt)), [0x28]);
 }
 
 #[test]
 fn golden_option_long() {
     // constrId 3, primId 5 = 36+5 = 41 = 0x29
-    assert_eq!(
-        encode(&SigmaType::SOption(Box::new(SigmaType::SLong))),
-        [0x29]
-    );
+    assert_eq!(encode(&SigmaType::option(SigmaType::SLong)), [0x29]);
 }
 
 #[test]
 fn golden_option_box() {
     // constrId 3, primId 0 = 36, then SBox = 0x63
-    assert_eq!(
-        encode(&SigmaType::SOption(Box::new(SigmaType::SBox))),
-        [0x24, 0x63]
-    );
+    assert_eq!(encode(&SigmaType::option(SigmaType::SBox)), [0x24, 0x63]);
 }
 
 // -- Option[Coll[T]] (constrId 4) --
@@ -188,14 +161,14 @@ fn golden_option_box() {
 #[test]
 fn golden_option_coll_byte() {
     // constrId 4, primId 2 = 48+2 = 50 = 0x32
-    let t = SigmaType::SOption(Box::new(SigmaType::SColl(Box::new(SigmaType::SByte))));
+    let t = SigmaType::option(SigmaType::coll(SigmaType::SByte));
     assert_eq!(encode(&t), [0x32]);
 }
 
 #[test]
 fn golden_option_coll_int() {
     // constrId 4, primId 4 = 48+4 = 52 = 0x34
-    let t = SigmaType::SOption(Box::new(SigmaType::SColl(Box::new(SigmaType::SInt))));
+    let t = SigmaType::option(SigmaType::coll(SigmaType::SInt));
     assert_eq!(encode(&t), [0x34]);
 }
 
@@ -210,7 +183,7 @@ fn golden_option_coll_box() {
     // This vector previously pinned the NON-canonical `[0x30, 0x63]` — the
     // hand-computed buggy form the old `write_option` emitted, which shifts
     // derived IDs vs the reference. Corrected to the canonical Scala bytes.
-    let t = SigmaType::SOption(Box::new(SigmaType::SColl(Box::new(SigmaType::SBox))));
+    let t = SigmaType::option(SigmaType::coll(SigmaType::SBox));
     assert_eq!(encode(&t), [0x24, 0x0c, 0x63]);
 }
 
@@ -219,7 +192,7 @@ fn golden_option_coll_box() {
 #[test]
 fn golden_pair_int_long() {
     // constrId 5, primId 4 (SInt) = 60+4 = 64 = 0x40, then SLong = 0x05
-    let t = SigmaType::STuple(vec![SigmaType::SInt, SigmaType::SLong]);
+    let t = SigmaType::tuple(vec![SigmaType::SInt, SigmaType::SLong]);
     assert_eq!(encode(&t), [0x40, 0x05]);
 }
 
@@ -227,10 +200,7 @@ fn golden_pair_int_long() {
 fn golden_pair_coll_byte_int() {
     // Second element embeddable: constrId 6, primId 4 (SInt) = 72+4 = 76 = 0x4C
     // then first = Coll[Byte] = 0x0E
-    let t = SigmaType::STuple(vec![
-        SigmaType::SColl(Box::new(SigmaType::SByte)),
-        SigmaType::SInt,
-    ]);
+    let t = SigmaType::tuple(vec![SigmaType::coll(SigmaType::SByte), SigmaType::SInt]);
     assert_eq!(encode(&t), [0x4C, 0x0E]);
 }
 
@@ -239,14 +209,14 @@ fn golden_pair_coll_byte_int() {
 #[test]
 fn golden_pair_int_int() {
     // Symmetric pair: constrId 7, primId 4 = 84+4 = 88 = 0x58
-    let t = SigmaType::STuple(vec![SigmaType::SInt, SigmaType::SInt]);
+    let t = SigmaType::tuple(vec![SigmaType::SInt, SigmaType::SInt]);
     assert_eq!(encode(&t), [0x58]);
 }
 
 #[test]
 fn golden_pair_long_long() {
     // Symmetric pair: constrId 7, primId 5 = 84+5 = 89 = 0x59
-    let t = SigmaType::STuple(vec![SigmaType::SLong, SigmaType::SLong]);
+    let t = SigmaType::tuple(vec![SigmaType::SLong, SigmaType::SLong]);
     assert_eq!(encode(&t), [0x59]);
 }
 
@@ -255,7 +225,7 @@ fn golden_pair_long_long() {
 #[test]
 fn golden_pair_box_int() {
     // Second element embeddable: constrId 6, primId 4 = 72+4 = 76 = 0x4C, then SBox
-    let t = SigmaType::STuple(vec![SigmaType::SBox, SigmaType::SInt]);
+    let t = SigmaType::tuple(vec![SigmaType::SBox, SigmaType::SInt]);
     assert_eq!(encode(&t), [0x4C, 0x63]);
 }
 
@@ -264,7 +234,7 @@ fn golden_pair_box_int() {
 #[test]
 fn golden_triple() {
     // constrId 6, primId 0 = 72 = 0x48, then 3 types
-    let t = SigmaType::STuple(vec![SigmaType::SInt, SigmaType::SLong, SigmaType::SByte]);
+    let t = SigmaType::tuple(vec![SigmaType::SInt, SigmaType::SLong, SigmaType::SByte]);
     assert_eq!(encode(&t), [0x48, 0x04, 0x05, 0x02]);
 }
 
@@ -273,7 +243,7 @@ fn golden_triple() {
 #[test]
 fn golden_quad() {
     // constrId 7, primId 0 = 84 = 0x54, then 4 types
-    let t = SigmaType::STuple(vec![
+    let t = SigmaType::tuple(vec![
         SigmaType::SBoolean,
         SigmaType::SByte,
         SigmaType::SInt,
@@ -290,9 +260,9 @@ fn golden_func_int_to_long() {
     // TypeSerializer always writes the trailing tpeParams count byte
     // (`w.putUByte(tpeParams.length)`, TypeSerializer.scala:117-119).
     let t = SigmaType::SFunc {
-        t_dom: vec![SigmaType::SInt],
-        t_range: Box::new(SigmaType::SLong),
-        tpe_params: vec![],
+        t_dom: vec![SigmaType::SInt].into(),
+        t_range: SigmaType::SLong.into(),
+        tpe_params: vec![].into(),
     };
     assert_eq!(encode(&t), [0x70, 0x01, 0x04, 0x05, 0x00]);
 }
@@ -301,9 +271,9 @@ fn golden_func_int_to_long() {
 fn golden_func_two_domain() {
     // 0x70, count 2, SInt, SLong, SBoolean, tpeParams count 0
     let t = SigmaType::SFunc {
-        t_dom: vec![SigmaType::SInt, SigmaType::SLong],
-        t_range: Box::new(SigmaType::SBoolean),
-        tpe_params: vec![],
+        t_dom: vec![SigmaType::SInt, SigmaType::SLong].into(),
+        t_range: SigmaType::SBoolean.into(),
+        tpe_params: vec![].into(),
     };
     assert_eq!(encode(&t), [0x70, 0x02, 0x04, 0x05, 0x01, 0x00]);
 }
@@ -331,7 +301,7 @@ fn decode_0x66_as_sstring() {
 #[test]
 fn coll_sstring() {
     // Coll[SString] = COLL_CODE (12) + primId 0, then SString type code
-    let t = SigmaType::SColl(Box::new(SigmaType::SString));
+    let t = SigmaType::coll(SigmaType::SString);
     let data = encode(&t);
     assert_eq!(data, [0x0C, 0x66]); // Coll<non-embeddable> + SString
     let mut r = VlqReader::new(&data);
@@ -378,7 +348,7 @@ fn stuple_count_above_127_uses_single_count_byte() {
     // 200-element tuple: forces general-tuple branch (TUPLE_CODE = 0x60)
     // and pushes the count above the VLQ alias band.
     let elems: Vec<SigmaType> = (0..200).map(|_| SigmaType::SInt).collect();
-    let t = SigmaType::STuple(elems);
+    let t = SigmaType::STuple(elems.into());
     let bytes = encode(&t);
     assert_eq!(bytes[0], 0x60, "TUPLE_CODE = 0x60");
     // 200 = 0xC8 raw; VLQ would be 0xC8 0x01.
@@ -392,9 +362,20 @@ fn stuple_count_above_127_uses_single_count_byte() {
         bytes[2], 0x04,
         "byte after count must be first element type"
     );
-    // Roundtrip parity.
-    let mut r = VlqReader::new(&bytes);
-    assert_eq!(read_type(&mut r).unwrap(), t);
+    // The reader takes the count as one byte too, and then refuses a type of
+    // more than 128 parts once all of them are read (rule 1021).
+    assert_read_to_the_end_and_refused(&bytes);
+}
+
+/// `bytes` is refused as too large a type, not for how it is written.
+fn assert_read_to_the_end_and_refused(bytes: &[u8]) {
+    let mut r = VlqReader::new(bytes);
+    let read = read_type(&mut r);
+    assert!(
+        matches!(&read, Err(ReadError::HardReject(m)) if m.contains("rule 1021")),
+        "{read:?}"
+    );
+    assert!(r.is_empty(), "{} bytes left", r.remaining());
 }
 
 #[test]
@@ -403,9 +384,9 @@ fn sfunc_dom_count_above_127_uses_single_count_byte() {
     // (SInt = 1 byte), so the type is wide, not deep.
     let t_dom: Vec<SigmaType> = (0..200).map(|_| SigmaType::SInt).collect();
     let t = SigmaType::SFunc {
-        t_dom,
-        t_range: Box::new(SigmaType::SUnit),
-        tpe_params: vec![],
+        t_dom: t_dom.into(),
+        t_range: SigmaType::SUnit.into(),
+        tpe_params: vec![].into(),
     };
     let bytes = encode(&t);
     assert_eq!(bytes[0], 0x70, "FUNC_CODE = 0x70");
@@ -414,6 +395,5 @@ fn sfunc_dom_count_above_127_uses_single_count_byte() {
         "SFunc dom count must be raw u8 (200=0xC8), not VLQ"
     );
     assert_eq!(bytes[2], 0x04, "byte after count must be first dom type");
-    let mut r = VlqReader::new(&bytes);
-    assert_eq!(read_type(&mut r).unwrap(), t);
+    assert_read_to_the_end_and_refused(&bytes);
 }

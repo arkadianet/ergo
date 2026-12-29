@@ -355,8 +355,8 @@ pub(crate) fn apply_suffix(f: Expr, suffixes: Vec<Suffix>) -> Result<Expr, Parse
                             let callee = Expr::Ident {
                                 name: "ZKProof".to_string(),
                                 tpe: SType::SFunc {
-                                    dom: vec![SType::SSigmaProp],
-                                    range: Box::new(SType::SBoolean),
+                                    dom: vec![SType::SSigmaProp].into(),
+                                    range: SType::SBoolean.into(),
                                     tpe_params: vec![],
                                 },
                                 pos: f_pos,

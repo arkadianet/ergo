@@ -236,7 +236,7 @@ fn methodcall_global_some_wraps_value_at_v6() {
     });
     assert_eq!(
         eval_to_value(&expr, &cx, &[]).unwrap(),
-        Value::Opt(Some(Box::new(Value::Int(42)))),
+        Value::Opt(Some(Value::Int(42).into())),
     );
 }
 
@@ -305,10 +305,10 @@ fn methodcall_global_some_none_fixed_cost_matches_v6_0_2() {
     let mut cx = ReductionContext::minimal(0, 0);
     cx.activated_script_version = 3;
     let mut env = Env::new();
-    let mut depth = 0usize;
+    let mut depth = EvalDepth::default();
     let mut trace = None;
 
-    let cost_of = |expr: &Expr, env: &mut Env, depth: &mut usize, trace: &mut _| {
+    let cost_of = |expr: &Expr, env: &mut Env, depth: &mut EvalDepth, trace: &mut _| {
         let mut acc = CostAccumulator::recording_only();
         eval_expr(expr, &cx, &[], env, depth, &mut acc, trace).unwrap();
         acc.total().value()
@@ -412,7 +412,7 @@ fn methodcall_global_powhit_matches_sigmastate_v6_0_2_kat() {
             .unwrap();
     assert_eq!(
         eval_to_value(&expr, &cx, &[]).unwrap(),
-        Value::UnsignedBigInt(expected),
+        Value::UnsignedBigInt(expected.into()),
     );
 }
 
@@ -456,27 +456,15 @@ fn methodcall_global_powhit_rejects_out_of_range_params() {
     }
 }
 
-/// Cost pin for `SGlobal.powHit`'s `PowHitCostKind`:
-///   500 + (k + 1) * ((|msg| + |nonce| + |h|) / 128 + 1) * 7.
-/// The base (500) and per-input overhead cancel in a same-inputs
-/// k-delta, leaving (k2 - k1) * chunks * 7. Two chunk levels are pinned:
-/// total < 128 (1 chunk: (32-2)*1*7 = 210) and total in [128, 256)
-/// (2 chunks: (32-2)*2*7 = 420). Together these pin the per-index and
-/// per-chunk coefficients independent of MethodCall/obj/arg-eval cost.
+/// Total JIT cost of `powHit(k, Coll(1, 2, 3), Coll(4, 5), h, 1048576)`, from
+/// sigma-state 6.0.10: each of the `k + 1` hashes is charged for the constant
+/// 8 KiB `M` as well as for the message, nonce and height.
 #[test]
-fn methodcall_global_powhit_cost_matches_v6_0_2_powhitcostkind() {
+fn global_pow_hit_costs_what_the_reference_charges() {
     let mut cx = ReductionContext::minimal(0, 0);
     cx.activated_script_version = 3;
-    let mut env = Env::new();
-    let mut depth = 0usize;
-    let mut trace = None;
-    let cost_of = |expr: &Expr, env: &mut Env, depth: &mut usize, trace: &mut _| {
-        let mut acc = CostAccumulator::recording_only();
-        eval_expr(expr, &cx, &[], env, depth, &mut acc, trace).unwrap();
-        acc.total().value()
-    };
-    let powhit = |k: i32, h: Vec<u8>| {
-        op(
+    let cost_of = |k: i32, h: usize| {
+        let expr = op(
             0xDC,
             Payload::MethodCall {
                 type_id: 106,
@@ -486,33 +474,30 @@ fn methodcall_global_powhit_cost_matches_v6_0_2_powhitcostkind() {
                     const_int(k),
                     const_bytes(vec![0x01, 0x02, 0x03]),
                     const_bytes(vec![0x04, 0x05]),
-                    const_bytes(h),
+                    const_bytes(vec![0; h]),
                     const_int(1_048_576),
                 ],
                 type_args: vec![],
             },
-        )
+        );
+        let mut acc = CostAccumulator::recording_only();
+        let (env, depth) = (&mut Env::new(), &mut EvalDepth::default());
+        eval_expr(&expr, &cx, &[], env, depth, &mut acc, &mut None).unwrap();
+        acc.total().value()
     };
-    // 1 chunk: total = 3 + 2 + 4 = 9 < 128.
-    let small_h = vec![0u8; 4];
-    let d1 = cost_of(
-        &powhit(32, small_h.clone()),
-        &mut env,
-        &mut depth,
-        &mut trace,
-    ) - cost_of(&powhit(2, small_h), &mut env, &mut depth, &mut trace);
-    assert_eq!(
-        d1, 210,
-        "powHit k-delta at 1 chunk must be (32-2)*1*7 = 210"
-    );
-    // 2 chunks: total = 3 + 2 + 200 = 205 in [128, 256).
-    let big_h = vec![0u8; 200];
-    let d2 = cost_of(&powhit(32, big_h.clone()), &mut env, &mut depth, &mut trace)
-        - cost_of(&powhit(2, big_h), &mut env, &mut depth, &mut trace);
-    assert_eq!(
-        d2, 420,
-        "powHit k-delta at 2 chunks must be (32-2)*2*7 = 420"
-    );
+    // 5 + 122 bytes and `M` end one byte short of a 128-byte chunk.
+    for (k, h, jit) in [
+        (2, 4, 1_899),
+        (2, 122, 1_899),
+        (2, 123, 1_920),
+        (2, 200, 1_920),
+        (32, 4, 15_549),
+        (32, 122, 15_549),
+        (32, 123, 15_780),
+        (32, 200, 15_780),
+    ] {
+        assert_eq!(cost_of(k, h), jit, "k {k}, h of {h} bytes");
+    }
 }
 
 /// EIP-50 v6 SUnsignedBigInt bitwise/shift methods (9, 8..=13),
@@ -562,38 +547,38 @@ fn methodcall_unsigned_bigint_bitwise_shift_v6() {
     // bitwiseInverse(8): masked complement (2^256-1) XOR n, NOT signed !n.
     assert_eq!(
         ev(&call0(BigInt::from(0), 8)),
-        Value::UnsignedBigInt(max256.clone())
+        Value::UnsignedBigInt(max256.clone().into())
     );
     assert_eq!(
         ev(&call0(BigInt::from(1), 8)),
-        Value::UnsignedBigInt(&max256 - BigInt::from(1))
+        Value::UnsignedBigInt((&max256 - BigInt::from(1)).into())
     );
     assert_eq!(
         ev(&call0(BigInt::from(0xFF), 8)),
-        Value::UnsignedBigInt(&max256 - BigInt::from(0xFF))
+        Value::UnsignedBigInt((&max256 - BigInt::from(0xFF)).into())
     );
     // bitwiseOr(9)/And(10)/Xor(11): plain, stays in [0, 2^256).
     assert_eq!(
         ev(&call1(BigInt::from(0b1100), 9, ubig(BigInt::from(0b1010)))),
-        Value::UnsignedBigInt(BigInt::from(0b1110))
+        Value::UnsignedBigInt(BigInt::from(0b1110).into())
     );
     assert_eq!(
         ev(&call1(BigInt::from(0b1100), 10, ubig(BigInt::from(0b1010)))),
-        Value::UnsignedBigInt(BigInt::from(0b1000))
+        Value::UnsignedBigInt(BigInt::from(0b1000).into())
     );
     assert_eq!(
         ev(&call1(BigInt::from(0b1100), 11, ubig(BigInt::from(0b1010)))),
-        Value::UnsignedBigInt(BigInt::from(0b0110))
+        Value::UnsignedBigInt(BigInt::from(0b0110).into())
     );
     // shiftLeft(12): logical; max legal shiftLeft(1, 255) = 2^255.
     assert_eq!(
         ev(&call1(BigInt::from(1), 12, const_int(255))),
-        Value::UnsignedBigInt(BigInt::from(1) << 255)
+        Value::UnsignedBigInt(std::rc::Rc::new(BigInt::from(1) << 255))
     );
     // shiftRight(13): logical (receiver >= 0).
     assert_eq!(
         ev(&call1(BigInt::from(1) << 255, 13, const_int(1))),
-        Value::UnsignedBigInt(BigInt::from(1) << 254)
+        Value::UnsignedBigInt(std::rc::Rc::new(BigInt::from(1) << 254))
     );
 }
 
@@ -649,9 +634,9 @@ fn methodcall_unsigned_bigint_bitwise_fixed_cost_matches_v6_0_2() {
     let mut cx = ReductionContext::minimal(0, 0);
     cx.activated_script_version = 3;
     let mut env = Env::new();
-    let mut depth = 0usize;
+    let mut depth = EvalDepth::default();
     let mut trace = None;
-    let cost_of = |e: &Expr, env: &mut Env, depth: &mut usize, trace: &mut _| {
+    let cost_of = |e: &Expr, env: &mut Env, depth: &mut EvalDepth, trace: &mut _| {
         let mut acc = CostAccumulator::recording_only();
         eval_expr(e, &cx, &[], env, depth, &mut acc, trace).unwrap();
         acc.total().value()
@@ -730,14 +715,14 @@ fn methodcall_sbigint_to_unsigned_cost_matches_v6_0_0() {
     let mut cx = ReductionContext::minimal(0, 0);
     cx.activated_script_version = 3;
     let mut env = Env::new();
-    let mut depth = 0usize;
+    let mut depth = EvalDepth::default();
     let mut trace = None;
 
     let receiver = || Expr::Const {
         tpe: SigmaType::SBigInt,
         val: SigmaValue::BigInt(7u64.into()),
     };
-    let cost_of = |expr: &Expr, env: &mut Env, depth: &mut usize, trace: &mut _| {
+    let cost_of = |expr: &Expr, env: &mut Env, depth: &mut EvalDepth, trace: &mut _| {
         let mut acc = CostAccumulator::recording_only();
         eval_expr(expr, &cx, &[], env, depth, &mut acc, trace).unwrap();
         acc.total().value()
@@ -785,17 +770,16 @@ fn methodcall_sbigint_to_unsigned_cost_matches_v6_0_0() {
     );
 }
 
-/// Consensus cost pin for SGlobal.deserializeTo (v6). Anchored to
-/// sigmastate-interpreter v6.0.2: `deserializeCostKind = PerItemCost(
-/// baseCost = JitCost(100), perChunkCost = JitCost(32), chunkSize = 32)`.
-/// The pre-release 6.0-deserialize draft used (30, 20, 32), under-charging.
-/// One input byte => one chunk, so the method portion is 100 + 32 = 132.
+/// Consensus cost pin for SGlobal.deserializeTo (v6), from sigma-state 6.0.10:
+/// `DeserializeCostKind = PerItemCost(baseCost = JitCost(100), perChunkCost =
+/// DecodePoint.costKind.cost, chunkSize = 32)`.
+/// One input byte => one chunk, so the method portion is 100 + 300 = 400.
 #[test]
-fn methodcall_deserialize_to_cost_matches_v6_0_2() {
+fn global_deserialize_to_costs_what_the_reference_charges() {
     let mut cx = ReductionContext::minimal(0, 0);
     cx.activated_script_version = 3;
     let mut env = Env::new();
-    let mut depth = 0usize;
+    let mut depth = EvalDepth::default();
     let mut trace = None;
 
     // deserializeTo[Boolean](Coll[Byte](1)) -> true (DataSerializer reads one
@@ -817,16 +801,9 @@ fn methodcall_deserialize_to_cost_matches_v6_0_2() {
         Value::Bool(true),
         "deserializeTo[Boolean](Coll(1)) must yield true"
     );
-    // Total = method cost 132 (base 100 + one 32-chunk) + 14 shared overhead
-    // (SGlobal receiver + 0xDC dispatch + the Coll[Byte] arg const). A revert
-    // to the pre-release (30, 20, 32) would drop the method portion to 50
-    // (total 64), failing this pin.
-    assert_eq!(
-        acc.total().value(),
-        146,
-        "SGlobal.deserializeTo cost regressed (v6.0.2 = PerItemCost(100,32,32)); got {}",
-        acc.total().value(),
-    );
+    // Total = method cost 400 + 14 shared overhead (SGlobal receiver + 0xDC
+    // dispatch + the Coll[Byte] arg const).
+    assert_eq!(acc.total().value(), 414);
 }
 
 /// Negative companion to the registry sweep: V5+ method ids that

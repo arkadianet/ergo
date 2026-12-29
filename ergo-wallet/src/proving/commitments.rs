@@ -172,7 +172,8 @@ fn decompress_point(bytes: &[u8; 33]) -> Result<k256::ProjectivePoint, WalletErr
 /// For each input: builds the per-input `ReductionContext`, reduces the
 /// input's `ErgoTree` to a sigma proposition, generates commitments for
 /// that proposition, and stores the result in the `TransactionHintsBag`
-/// at the input's index.
+/// at the input's index. Reduction runs under the node's local script policy,
+/// as for signing.
 pub fn generate_commitments_for_tx(
     unsigned_tx: &ergo_ser::transaction::UnsignedTransaction,
     boxes_to_spend: &[ergo_ser::ergo_box::ErgoBox],
@@ -196,6 +197,9 @@ pub fn generate_commitments_for_tx(
         .collect();
 
     let mut tbag = crate::proving::hints::TransactionHintsBag::empty();
+    let _policy = ergo_sigma::policy::ScriptPolicyScope::local(
+        ergo_sigma::policy::LocalScriptPolicy::STANDARD,
+    );
 
     for (idx, (unsigned_input, input_box)) in unsigned_tx
         .inputs

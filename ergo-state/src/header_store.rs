@@ -22,15 +22,16 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 mod preflight;
+pub(crate) mod reconsider;
 pub(crate) mod repair;
 
 use crate::chain::{ChainStateMeta, HeaderAvailability, HeaderMeta};
 use crate::store::{
-    append_orphan_to_height_index, parse_height_index_bytes, promote_to_height_index_slot_0,
-    read_height_index_ids, rewrite_best_chain_into_index, rewrite_height_index_for_new_best,
-    StateError, BLOCK_SECTIONS, CHAIN_STATE_META, HEADERS, HEADERS_BY_HEIGHT, HEADER_CHAIN_INDEX,
-    HEADER_META, MINIMAL_FULL_BLOCK_HEIGHT_KEY, MODIFIER_TYPE_INDEX, POPOW_CHAIN_KEY,
-    SECTION_HEIGHT_INDEX, STATE_META,
+    append_orphan_to_height_index, header_ids_best_first, parse_height_index_bytes,
+    promote_to_height_index_slot_0, put_first_in_height_index, read_height_index_ids,
+    rewrite_best_chain_into_index, StateError, BLOCK_SECTIONS, CHAIN_STATE_META, HEADERS,
+    HEADERS_BY_HEIGHT, HEADER_CHAIN_INDEX, HEADER_META, MINIMAL_FULL_BLOCK_HEIGHT_KEY,
+    MODIFIER_TYPE_INDEX, POPOW_CHAIN_KEY, SECTION_HEIGHT_INDEX, STATE_META,
 };
 
 /// Header writers own only the header fields. The foreground full-block
@@ -77,7 +78,12 @@ pub(crate) struct HeaderSectionTables {
     /// `store_validated_header` on a buffered header doesn't bloat
     /// this list.
     pub(crate) batch_insert_order: Vec<[u8; 32]>,
+    /// How many buffered headers each height has.
+    batch_heights: HashMap<u32, usize>,
     pub(crate) batching: bool,
+    /// Set once a background writer makes deferred commits durable. Until
+    /// then every header commit is durable by itself.
+    pub(crate) deferred: Option<Arc<crate::persist::DeferredCommits>>,
 }
 
 const POPOW_CHAIN_RECORD: usize = 36;
@@ -124,6 +130,17 @@ pub(crate) fn encode_popow_chain(chain: &[(u32, [u8; 32])]) -> Vec<u8> {
     row
 }
 
+/// A header's id, height and cumulative score.
+pub type BestHeader = ([u8; 32], u32, Vec<u8>);
+
+/// Which stored branches the store may choose a new best header from.
+pub(crate) struct BranchLimits<'a> {
+    /// Lowest height the applied chain can be rolled back to.
+    pub(crate) reorg_floor: u32,
+    /// Blocks passed over for this session.
+    pub(crate) session_invalids: &'a HashSet<[u8; 32]>,
+}
+
 impl HeaderSectionTables {
     pub(crate) fn new(db: Arc<Database>) -> Self {
         Self {
@@ -131,7 +148,9 @@ impl HeaderSectionTables {
             batch_headers: HashMap::new(),
             batch_meta: HashMap::new(),
             batch_insert_order: Vec::new(),
+            batch_heights: HashMap::new(),
             batching: false,
+            deferred: None,
         }
     }
 
@@ -403,23 +422,131 @@ impl HeaderSectionTables {
         popow_chain_id_in_txn(&self.db.begin_read()?, height)
     }
 
-    /// Every header id known at `height`, canonical plus fork orphans
+    /// Every header id known at `height`, canonical first, then fork orphans
     /// (`HEADERS_BY_HEIGHT`). Scala `headerIdsAtHeight`.
     pub(crate) fn header_ids_at_height_all(
         &self,
         height: u32,
     ) -> Result<Vec<[u8; 32]>, StateError> {
-        let read_txn = self.db.begin_read()?;
-        let table = match read_txn.open_table(HEADERS_BY_HEIGHT) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
-            Err(e) => return Err(e.into()),
-        };
-        read_height_index_ids(&table, height)
+        header_ids_best_first(&self.db.begin_read()?, height)
     }
 
-    /// Durably invalidate `header_id` and every stored descendant, then
-    /// re-anchor the best header onto the highest surviving height. Returns
+    /// How many headers are stored or buffered at `height`, on any branch.
+    pub(crate) fn headers_at_height(&self, height: u32) -> Result<usize, StateError> {
+        let buffered = self.batch_heights.get(&height).copied().unwrap_or(0);
+        let read_txn = self.db.begin_read()?;
+        let stored = match read_txn.open_table(HEADERS_BY_HEIGHT) {
+            Ok(table) => table
+                .get(u64::from(height))?
+                .map_or(0, |row| row.value().len() / 32),
+            Err(redb::TableError::TableDoesNotExist(_)) => 0,
+            Err(e) => return Err(e.into()),
+        };
+        Ok(stored + buffered)
+    }
+
+    /// The unmarked stored header with the most total work on any branch that
+    /// leaves the applied chain at or above `limits.reorg_floor`, as
+    /// `(id, height, cumulative_score)`. The applied tip wins a tie, then the
+    /// lowest height and the first id stored at it.
+    ///
+    /// Walks upward from the floor and keeps one height's branches at a time,
+    /// so the cost follows the reorg window and the length of the branches
+    /// that remain, not the height of the chain. `None` when no stored
+    /// ancestry connects to the applied chain, as on a store that holds no
+    /// applied block and only the end of the header chain.
+    pub(crate) fn best_valid_header(
+        &self,
+        chain: &ChainStateMeta,
+        limits: &BranchLimits<'_>,
+        invalid: &HashSet<[u8; 32]>,
+    ) -> Result<Option<BestHeader>, StateError> {
+        self.best_header_among(chain, limits, |id, meta| {
+            meta.pow_validity == 1 && !invalid.contains(id)
+        })
+    }
+
+    /// [`Self::best_valid_header`] over the headers `allowed` admits. Session
+    /// marks exclude a header whatever it says.
+    fn best_header_among(
+        &self,
+        chain: &ChainStateMeta,
+        limits: &BranchLimits<'_>,
+        allowed: impl Fn(&[u8; 32], &HeaderMeta) -> bool,
+    ) -> Result<Option<BestHeader>, StateError> {
+        let read_txn = self.db.begin_read()?;
+        let meta_table = match read_txn.open_table(HEADER_META) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let height_idx = read_txn.open_table(HEADERS_BY_HEIGHT)?;
+        let headers = read_txn.open_table(HEADERS)?;
+        let usable = |id: &[u8; 32], meta: &HeaderMeta| {
+            allowed(id, meta) && !limits.session_invalids.contains(id)
+        };
+
+        // The applied chain's block at the floor, or its lowest stored one.
+        let tip = chain.best_full_block_id;
+        let mut anchor = (tip, chain.best_full_block_height);
+        let mut anchor_meta = get_meta_from_table(&meta_table, &tip)?;
+        while anchor.1 > limits.reorg_floor {
+            let Some(parent) = anchor_meta.as_ref().map(|m| m.parent_id) else {
+                break;
+            };
+            let parent_meta = get_meta_from_table(&meta_table, &parent)?;
+            if parent_meta.is_none() && anchor.1 > 1 {
+                break;
+            }
+            anchor = (parent, anchor.1 - 1);
+            anchor_meta = parent_meta;
+        }
+
+        let mut best: Option<(BigUint, BestHeader)> = None;
+        if let Some(meta) = anchor_meta {
+            if !usable(&anchor.0, &meta) {
+                return Ok(None);
+            }
+            best = Some((
+                BigUint::from_bytes_be(&meta.cumulative_score),
+                (anchor.0, anchor.1, meta.cumulative_score),
+            ));
+        }
+        let mut parents = HashSet::from([anchor.0]);
+        let mut height = anchor.1;
+        while let Some(next) = height.checked_add(1) {
+            height = next;
+            let mut children = HashSet::new();
+            for id in read_height_index_ids(&height_idx, height)? {
+                let Some(meta) = get_meta_from_table(&meta_table, &id)? else {
+                    continue;
+                };
+                if !parents.contains(&meta.parent_id)
+                    || !usable(&id, &meta)
+                    || headers.get(id.as_slice())?.is_none()
+                {
+                    continue;
+                }
+                children.insert(id);
+                let score = BigUint::from_bytes_be(&meta.cumulative_score);
+                let better = best
+                    .as_ref()
+                    .is_none_or(|(most, _)| score > *most || (score == *most && id == tip));
+                if better {
+                    best = Some((score, (id, height, meta.cumulative_score)));
+                }
+            }
+            if children.is_empty() {
+                break;
+            }
+            parents = children;
+        }
+        Ok(best.map(|(_, header)| header))
+    }
+
+    /// Durably invalidate `header_id` and every stored descendant, then move
+    /// the best header, if it was one of them, to the remaining header with
+    /// the most total work ([`Self::best_valid_header`]). Returns
     /// the invalidated ids (inclusive) and the updated chain state, which the
     /// caller mirrors onto its own in-memory copy.
     ///
@@ -428,7 +555,8 @@ impl HeaderSectionTables {
     /// `continuationHeaderChains(invalidatedHeader, _ => true).flatten.distinct`
     /// — the invalidated header plus every header reachable forward from it —
     /// writes `validityKey(id) -> 0` for each (durable), and re-points
-    /// `BestHeaderKey` via `loopHeightDown(headersHeight, !invalidatedIds.contains)`.
+    /// `BestHeaderKey` to a header outside that set. The marks are the same
+    /// here; the new best header is chosen by total work, not by height.
     /// A single rejection on live testnet invalidated ~3,100 descendant
     /// headers ("Going to invalidate <id> and Array(...)").
     ///
@@ -444,6 +572,7 @@ impl HeaderSectionTables {
         header_id: [u8; 32],
         reason: crate::RejectionReason,
         cs_before: &ChainStateMeta,
+        limits: &BranchLimits<'_>,
     ) -> Result<(Vec<[u8; 32]>, ChainStateMeta), StateError> {
         let start_meta = self.get_header_meta(&header_id)?.ok_or(
             // The header meta must exist before we can flag it. A missing row
@@ -494,11 +623,16 @@ impl HeaderSectionTables {
         // then re-anchor best_header — both in one write transaction so a
         // crash mid-invalidation cannot leave a re-anchored pointer above a
         // header that was never flagged (which would re-wedge on restart).
-        let new_best = self.loop_best_header_down(&invalid_set, top)?;
         let mut cs_after = cs_before.clone();
-        cs_after.best_header_id = new_best.0;
-        cs_after.best_header_height = new_best.1;
-        cs_after.best_header_score = new_best.2;
+        if invalid_set.contains(&cs_before.best_header_id) {
+            let new_best = match self.best_valid_header(cs_before, limits, &invalid_set)? {
+                Some(best) => best,
+                None => self.loop_best_header_down(&invalid_set, top)?,
+            };
+            cs_after.best_header_id = new_best.0;
+            cs_after.best_header_height = new_best.1;
+            cs_after.best_header_score = new_best.2;
+        }
         let write_txn = crate::begin_write_qr(&self.db)?;
         {
             let mut meta_table = write_txn.open_table(HEADER_META)?;
@@ -535,6 +669,29 @@ impl HeaderSectionTables {
             }
             let mut cs_table = write_txn.open_table(CHAIN_STATE_META)?;
             persist_header_chain_state(&mut cs_table, &cs_after)?;
+
+            // A best header on another branch needs that branch in the
+            // indexes. One on the indexed chain leaves the rows above it, which
+            // name the invalidated blocks.
+            let mut idx_table = write_txn.open_table(HEADER_CHAIN_INDEX)?;
+            let best_height = cs_after.best_header_height;
+            let indexed = best_height == 0
+                || idx_table
+                    .get(u64::from(best_height))?
+                    .is_some_and(|row| row.value() == cs_after.best_header_id.as_slice());
+            if !indexed {
+                remove_index_rows_above(&mut idx_table, best_height)?;
+                let mut height_idx = write_txn.open_table(HEADERS_BY_HEIGHT)?;
+                repoint_best_header_indexes(
+                    &mut idx_table,
+                    &mut height_idx,
+                    &meta_table,
+                    cs_after.best_header_id,
+                    best_height,
+                    top,
+                    dense_floor(cs_before),
+                )?;
+            }
         }
         write_txn.commit()?;
 
@@ -665,6 +822,7 @@ impl HeaderSectionTables {
         self.batch_headers.clear();
         self.batch_meta.clear();
         self.batch_insert_order.clear();
+        self.batch_heights.clear();
     }
 
     /// Flush all buffered header writes to redb in a single transaction.
@@ -688,7 +846,22 @@ impl HeaderSectionTables {
         self.batch_headers.clear();
         self.batch_meta.clear();
         self.batch_insert_order.clear();
+        self.batch_heights.clear();
         result
+    }
+
+    /// A transaction for validated headers. Its commit does not wait for the
+    /// disk if a background writer will: the next block makes it durable, or
+    /// the writer does after a while. A crash before that loses the newest
+    /// headers and all that was committed after them, and they are downloaded
+    /// again.
+    fn begin_header_write(&self) -> Result<redb::WriteTransaction, StateError> {
+        let mut write_txn = crate::begin_write_qr(&self.db)?;
+        if let Some(deferred) = &self.deferred {
+            write_txn.set_durability(redb::Durability::None)?;
+            deferred.mark();
+        }
+        Ok(write_txn)
     }
 
     fn flush_header_batch_inner(&mut self, cs_after: &ChainStateMeta) -> Result<(), StateError> {
@@ -726,7 +899,7 @@ impl HeaderSectionTables {
         let new_best_id = cs_after.best_header_id;
         let new_best_height = cs_after.best_header_height;
 
-        let write_txn = crate::begin_write_qr(&self.db)?;
+        let write_txn = self.begin_header_write()?;
         {
             let mut h_table = write_txn.open_table(HEADERS)?;
             let mut m_table = write_txn.open_table(HEADER_META)?;
@@ -812,19 +985,14 @@ impl HeaderSectionTables {
                 && (new_best_id != old_best_id || new_best_height != old_best_height);
             if best_changed {
                 let mut idx_table = write_txn.open_table(HEADER_CHAIN_INDEX)?;
-                rewrite_best_chain_into_index(
+                let new_chain = rewrite_best_chain_into_index(
                     &mut idx_table,
                     &m_table,
                     new_best_id,
                     new_best_height,
                     old_best_height,
                 )?;
-                rewrite_height_index_for_new_best(
-                    &mut height_idx,
-                    &m_table,
-                    new_best_id,
-                    new_best_height,
-                )?;
+                put_first_in_height_index(&mut height_idx, &new_chain)?;
             }
         }
         write_txn.commit()?;
@@ -855,6 +1023,7 @@ impl HeaderSectionTables {
             // `batch_meta` via `insert` — that's fine).
             if !self.batch_headers.contains_key(header_id) {
                 self.batch_insert_order.push(*header_id);
+                *self.batch_heights.entry(meta.height).or_default() += 1;
             }
             self.batch_headers.insert(*header_id, header_bytes.to_vec());
             self.batch_meta.insert(*header_id, meta.clone());
@@ -866,7 +1035,7 @@ impl HeaderSectionTables {
             return Ok(());
         }
 
-        let write_txn = crate::begin_write_qr(&self.db)?;
+        let write_txn = self.begin_header_write()?;
         {
             let mut headers = write_txn.open_table(HEADERS)?;
             headers.insert(header_id.as_slice(), header_bytes)?;
@@ -935,19 +1104,14 @@ impl HeaderSectionTables {
                 persist_header_chain_state(&mut chain_meta, &cs)?;
 
                 let mut idx_table = write_txn.open_table(HEADER_CHAIN_INDEX)?;
-                rewrite_best_chain_into_index(
+                let new_chain = rewrite_best_chain_into_index(
                     &mut idx_table,
                     &header_meta_table,
                     *header_id,
                     height,
                     old_best_height,
                 )?;
-                rewrite_height_index_for_new_best(
-                    &mut height_idx,
-                    &header_meta_table,
-                    *header_id,
-                    height,
-                )?;
+                put_first_in_height_index(&mut height_idx, &new_chain)?;
             }
         }
         write_txn.commit()?;
@@ -1048,6 +1212,27 @@ fn insert_block_section_in_txn(
         idx.insert(modifier_id.as_slice(), section_type)?;
     }
     Ok(())
+}
+
+/// Write the AD proof of a block in the transaction that applies the block.
+/// A proof the prune guard refuses is left out: the block does not need it.
+pub(crate) fn insert_ad_proofs_in_txn(
+    write_txn: &redb::WriteTransaction,
+    section_id: &[u8; 32],
+    section_bytes: &[u8],
+) -> Result<(), StateError> {
+    match insert_block_section_in_txn(
+        write_txn,
+        section_id,
+        section_bytes,
+        ergo_ser::modifier_id::TYPE_AD_PROOFS,
+    ) {
+        Err(error @ StateError::PrunedSection { .. }) => {
+            tracing::debug!(%error, "left out the AD proof of an applied block");
+            Ok(())
+        }
+        result => result,
+    }
 }
 
 /// One header entry in a [`ClearInvalidReport`].
@@ -1393,8 +1578,33 @@ fn plan_clear_invalid_in_read_txn(
     })
 }
 
+/// Remove the `HEADER_CHAIN_INDEX` rows above `height`.
+fn remove_index_rows_above(
+    idx: &mut redb::Table<'_, u64, &'static [u8]>,
+    height: u32,
+) -> Result<(), StateError> {
+    let stale: Vec<u64> = idx
+        .range((u64::from(height) + 1)..)?
+        .map(|entry| entry.map(|(k, _)| k.value()))
+        .collect::<Result<_, _>>()?;
+    for h in stale {
+        idx.remove(h)?;
+    }
+    Ok(())
+}
+
+/// Lowest height from which every header is stored.
+fn dense_floor(chain: &ChainStateMeta) -> u32 {
+    match chain.header_availability {
+        HeaderAvailability::Dense => 1,
+        HeaderAvailability::PoPowSparse {
+            dense_from_height, ..
+        } => dense_from_height.max(1),
+    }
+}
+
 /// Update `HEADER_CHAIN_INDEX` and `HEADERS_BY_HEIGHT` to point to the new
-/// best-header tip after clearing an invalidated branch.
+/// best-header tip after a branch was invalidated or cleared.
 ///
 /// Unlike `rewrite_best_chain_into_index` alone, callers first prune any stale
 /// `HEADER_CHAIN_INDEX` rows above `old_best_height` (left behind by
@@ -1580,20 +1790,7 @@ fn commit_clear(
             if new_best_height > 0 {
                 let mut idx_table = write_txn.open_table(HEADER_CHAIN_INDEX)?;
                 let mut height_idx = write_txn.open_table(HEADERS_BY_HEIGHT)?;
-                let stale_heights: Vec<u64> = idx_table
-                    .range((u64::from(plan.cs_before.best_header_height) + 1)..)?
-                    .map(|entry| entry.map(|(k, _)| k.value()))
-                    .collect::<Result<_, _>>()?;
-                for h in stale_heights {
-                    idx_table.remove(h)?;
-                }
-
-                let dense_floor = match plan.cs_before.header_availability {
-                    HeaderAvailability::Dense => 1,
-                    HeaderAvailability::PoPowSparse {
-                        dense_from_height, ..
-                    } => dense_from_height.max(1),
-                };
+                remove_index_rows_above(&mut idx_table, plan.cs_before.best_header_height)?;
                 repoint_best_header_indexes(
                     &mut idx_table,
                     &mut height_idx,
@@ -1601,7 +1798,7 @@ fn commit_clear(
                     new_best_id,
                     new_best_height,
                     plan.cs_before.best_header_height,
-                    dense_floor,
+                    dense_floor(&plan.cs_before),
                 )?;
             }
             committed_cs = Some(cs_after);
@@ -1610,13 +1807,7 @@ fn commit_clear(
             // left over from the invalidation and name no best-chain header.
             // Orphan records in HEADERS_BY_HEIGHT stay.
             let mut idx_table = write_txn.open_table(HEADER_CHAIN_INDEX)?;
-            let stale_heights: Vec<u64> = idx_table
-                .range((u64::from(new_best_height) + 1)..)?
-                .map(|entry| entry.map(|(k, _)| k.value()))
-                .collect::<Result<_, _>>()?;
-            for h in stale_heights {
-                idx_table.remove(h)?;
-            }
+            remove_index_rows_above(&mut idx_table, new_best_height)?;
         }
     }
     write_txn.commit()?;

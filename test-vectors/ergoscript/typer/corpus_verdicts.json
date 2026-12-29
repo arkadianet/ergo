@@ -45,7 +45,10 @@
     "verdict": "accept"
   },
   "crystalpool/sell-token-for-erg.es": {
-    "verdict": "accept"
+    "class": "TyperException",
+    "col": 6,
+    "line": 97,
+    "verdict": "reject"
   },
   "crystalpool/swap-tokens-denom.es": {
     "verdict": "accept"

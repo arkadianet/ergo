@@ -80,7 +80,7 @@ fn opcode_long_byte_array_roundtrip() {
 fn opcode_byte_array_to_bigint() {
     let expr = op(0x7B, Payload::One(Box::new(const_bytes(vec![0, 1]))));
     match run_eval(&expr) {
-        Value::BigInt(bi) => assert_eq!(bi, num_bigint::BigInt::from(1)),
+        Value::BigInt(bi) => assert_eq!(*bi, num_bigint::BigInt::from(1)),
         other => panic!("expected BigInt, got {other:?}"),
     }
 }
@@ -288,7 +288,7 @@ fn none_option_via_constant_encoding() {
     use ergo_ser::sigma_value::CollValue as _CollValue;
     let _ = _CollValue::Values; // keep import warning-free
     let expr = Expr::Const {
-        tpe: SigmaType::SOption(Box::new(SigmaType::SInt)),
+        tpe: SigmaType::option(SigmaType::SInt),
         val: SigmaValue::Opt(None),
     };
     assert_eq!(run_eval(&expr), Value::Opt(None));
@@ -308,8 +308,8 @@ fn opcode_prove_dlog() {
         )),
     };
     let expr = op(0xCD, Payload::One(Box::new(ge)));
-    match run_eval(&expr) {
-        Value::SigmaProp(SigmaBoolean::ProveDlog(_)) => {}
+    match run_prop(&expr) {
+        SigmaBoolean::ProveDlog(_) => {}
         other => panic!("expected SigmaProp(ProveDlog), got {other:?}"),
     }
 }
@@ -331,8 +331,8 @@ fn opcode_sigma_and_trivial() {
         op(0xD1, Payload::One(Box::new(const_bool(true)))),
     ];
     let expr = op(0xEA, Payload::SigmaCollection { items });
-    match run_eval(&expr) {
-        Value::SigmaProp(SigmaBoolean::TrivialProp(true)) => {}
+    match run_prop(&expr) {
+        SigmaBoolean::TrivialProp(true) => {}
         other => panic!("expected TrivialProp(true), got {other:?}"),
     }
 }
@@ -344,8 +344,8 @@ fn opcode_sigma_or_one_true() {
         op(0xD1, Payload::One(Box::new(const_bool(true)))),
     ];
     let expr = op(0xEB, Payload::SigmaCollection { items });
-    match run_eval(&expr) {
-        Value::SigmaProp(SigmaBoolean::TrivialProp(true)) => {}
+    match run_prop(&expr) {
+        SigmaBoolean::TrivialProp(true) => {}
         other => panic!("expected TrivialProp(true), got {other:?}"),
     }
 }
@@ -397,8 +397,8 @@ fn sigma_and_or_evaluate_all_operands_no_short_circuit() {
         },
     );
     assert!(matches!(
-        run_eval(&collapse),
-        Value::SigmaProp(SigmaBoolean::TrivialProp(false))
+        run_prop(&collapse),
+        SigmaBoolean::TrivialProp(false)
     ));
 }
 
@@ -585,7 +585,7 @@ fn opcode_getvar_present() {
     );
     assert_eq!(
         run_eval_ctx(&expr, &ctx),
-        Value::Opt(Some(Box::new(Value::Int(77))))
+        Value::Opt(Some(Value::Int(77).into()))
     );
 }
 
@@ -620,7 +620,7 @@ fn context_getvar_inline_works_methodcall_form_unsupported() {
     let inline = |var_id: u8, tpe: SigmaType| op(0xE3, Payload::GetVar { var_id, tpe });
     assert_eq!(
         run_eval_ctx(&inline(7, SigmaType::SInt), &ctx),
-        Value::Opt(Some(Box::new(Value::Int(123)))),
+        Value::Opt(Some(Value::Int(123).into())),
         "inline GetVar must read the present var",
     );
     // An ABSENT var id yields None...
@@ -715,12 +715,12 @@ fn methodcall_context_getvarfrominput_v6_reads_other_inputs() {
     // Input 0 var 7 as SInt → Some(11).
     assert_eq!(
         run_eval_ctx(&mk(0, 7, SigmaType::SInt), &ctx),
-        Value::Opt(Some(Box::new(Value::Int(11)))),
+        Value::Opt(Some(Value::Int(11).into())),
     );
     // Input 1 var 7 as SLong → Some(22).
     assert_eq!(
         run_eval_ctx(&mk(1, 7, SigmaType::SLong), &ctx),
-        Value::Opt(Some(Box::new(Value::Long(22)))),
+        Value::Opt(Some(Value::Long(22).into())),
     );
     // Type mismatch → None.
     assert_eq!(
@@ -777,23 +777,23 @@ fn zero_arg_v6_methods_resolve_via_property_call() {
     // bitwiseInverse: BigInt(6) -> ~x
     assert_eq!(
         run_eval(&prop(6, 8, bigint(0))),
-        Value::BigInt(num_bigint::BigInt::from(-1))
+        Value::BigInt(num_bigint::BigInt::from(-1).into())
     );
     // SUnsignedBigInt(9).bitwiseInverse -> (2^256-1) XOR n; for 0 -> 2^256-1
     let mask = (num_bigint::BigInt::from(1) << 256u32) - num_bigint::BigInt::from(1);
     assert_eq!(
         run_eval(&prop(9, 8, ubigint(0))),
-        Value::UnsignedBigInt(mask)
+        Value::UnsignedBigInt(mask.into())
     );
     // SBigInt(6).toUnsigned(14)
     assert_eq!(
         run_eval(&prop(6, 14, bigint(5))),
-        Value::UnsignedBigInt(num_bigint::BigInt::from(5))
+        Value::UnsignedBigInt(num_bigint::BigInt::from(5).into())
     );
     // SUnsignedBigInt(9).toSigned(19)
     assert_eq!(
         run_eval(&prop(9, 19, ubigint(7))),
-        Value::BigInt(num_bigint::BigInt::from(7))
+        Value::BigInt(num_bigint::BigInt::from(7).into())
     );
     // SColl(12).reverse(30) preserves the typed carrier
     assert_eq!(
@@ -878,7 +878,10 @@ fn methodcall_global_deserializeto_v6_header_roundtrip() {
             type_args: vec![SigmaType::SHeader],
         },
     });
-    let expected = Value::Header(Box::new(EvalHeader::from_header(&h, *id.as_bytes())));
+    let expected = Value::Header(std::rc::Rc::new(EvalHeader::from_header(
+        &h,
+        *id.as_bytes(),
+    )));
     assert_eq!(run_eval(&expr), expected);
 }
 
@@ -948,7 +951,7 @@ fn sheader_gate_is_value_based_not_type_based() {
     };
     // Empty Coll[Header] on a v<3 tree: NOT gated (no header materialized).
     let empty = SigmaValue::Coll(ergo_ser::sigma_value::CollValue::Values(vec![]));
-    let t = SigmaType::SColl(Box::new(SigmaType::SHeader));
+    let t = SigmaType::coll(SigmaType::SHeader);
     assert!(
         crate::evaluator::helpers::sigma_to_value_versioned(&t, &empty, &ctx_v2).is_ok(),
         "empty Coll[Header] must not be gated on a v<3 tree"
@@ -971,7 +974,7 @@ fn sheader_gate_is_value_based_not_type_based() {
             nonce: [0; 8],
         },
     };
-    let hv = SigmaValue::Header(Box::new(h), [0u8; 32], None);
+    let hv = SigmaValue::Header(Box::new(h), ([0u8; 32]).into(), None);
     assert!(
         crate::evaluator::helpers::sigma_to_value_versioned(&SigmaType::SHeader, &hv, &ctx_v2)
             .is_err(),
@@ -993,7 +996,7 @@ fn soption_materialization_gate_is_value_based_not_type_based() {
     };
     // Empty Coll[Option[Int]] on a v<3 tree: NOT gated (no Option materialized).
     let empty = SigmaValue::Coll(ergo_ser::sigma_value::CollValue::Values(vec![]));
-    let t = SigmaType::SColl(Box::new(SigmaType::SOption(Box::new(SigmaType::SInt))));
+    let t = SigmaType::coll(SigmaType::option(SigmaType::SInt));
     assert!(
         crate::evaluator::helpers::sigma_to_value_versioned(&t, &empty, &ctx_v2).is_ok(),
         "empty Coll[Option] must not be gated on a v<3 tree"
@@ -1001,7 +1004,7 @@ fn soption_materialization_gate_is_value_based_not_type_based() {
     // A materialized Some(5) on a v<3 tree IS gated, on the bare boundary that
     // registers / context vars / deserializeTo all funnel through.
     let some = SigmaValue::Opt(Some(Box::new(SigmaValue::Int(5))));
-    let ot = SigmaType::SOption(Box::new(SigmaType::SInt));
+    let ot = SigmaType::option(SigmaType::SInt);
     assert!(
         crate::evaluator::helpers::sigma_to_value_versioned(&ot, &some, &ctx_v2).is_err(),
         "a materialized Option value must be gated on a v<3 tree"
@@ -1061,7 +1064,7 @@ fn methodcall_global_frombigendianbytes_v6_typed_decode() {
     );
     // SBigInt: ≤ 32 bytes, signed
     let big = run_eval(&mk(SigmaType::SBigInt, vec![0x01, 0x00, 0x00]));
-    assert_eq!(big, Value::BigInt(num_bigint::BigInt::from(65536)));
+    assert_eq!(big, Value::BigInt(num_bigint::BigInt::from(65536).into()));
 }
 
 /// `SGlobal.xor` (MethodCall 106, 2) — V5+ method, same algorithm as
@@ -1118,7 +1121,7 @@ fn methodcall_global_serialize_roundtrips_via_deserializeto() {
         (SigmaType::SInt, const_int(0x4242), Value::Int(0x4242)),
         (SigmaType::SLong, const_long(-1), Value::Long(-1)),
         (
-            SigmaType::SColl(Box::new(SigmaType::SByte)),
+            SigmaType::coll(SigmaType::SByte),
             const_bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]),
             Value::CollBytes(vec![0xDE, 0xAD, 0xBE, 0xEF].into()),
         ),
@@ -1128,7 +1131,7 @@ fn methodcall_global_serialize_roundtrips_via_deserializeto() {
                 tpe: SigmaType::SBigInt,
                 val: SigmaValue::BigInt(signed_wide.clone()),
             },
-            Value::BigInt(signed_wide),
+            Value::BigInt(signed_wide.into()),
         ),
         (
             SigmaType::SUnsignedBigInt,
@@ -1136,12 +1139,12 @@ fn methodcall_global_serialize_roundtrips_via_deserializeto() {
                 tpe: SigmaType::SUnsignedBigInt,
                 val: SigmaValue::BigInt(unsigned_wide.clone()),
             },
-            Value::UnsignedBigInt(unsigned_wide),
+            Value::UnsignedBigInt(unsigned_wide.into()),
         ),
         (
-            SigmaType::SColl(Box::new(SigmaType::SBoolean)),
+            SigmaType::coll(SigmaType::SBoolean),
             Expr::Const {
-                tpe: SigmaType::SColl(Box::new(SigmaType::SBoolean)),
+                tpe: SigmaType::coll(SigmaType::SBoolean),
                 val: SigmaValue::Coll(ergo_ser::sigma_value::CollValue::BoolBits(bools.clone())),
             },
             Value::CollBool(bools.into()),
@@ -1151,39 +1154,33 @@ fn methodcall_global_serialize_roundtrips_via_deserializeto() {
         // Scala-anchored parse path. Mixed Int + Long widths so any
         // accidental width erasure or element reordering shows up.
         (
-            SigmaType::STuple(vec![SigmaType::SInt, SigmaType::SLong]),
+            SigmaType::tuple(vec![SigmaType::SInt, SigmaType::SLong]),
             Expr::Const {
-                tpe: SigmaType::STuple(vec![SigmaType::SInt, SigmaType::SLong]),
-                val: SigmaValue::Tuple(vec![SigmaValue::Int(0x4242), SigmaValue::Long(-1)]),
+                tpe: SigmaType::tuple(vec![SigmaType::SInt, SigmaType::SLong]),
+                val: SigmaValue::Tuple(vec![SigmaValue::Int(0x4242), SigmaValue::Long(-1)].into()),
             },
-            Value::Tuple(vec![Value::Int(0x4242), Value::Long(-1)]),
+            Value::Tuple(vec![Value::Int(0x4242), Value::Long(-1)].into()),
         ),
         // Coll[(Int, Long)] — boxed-element coll carrier post split.
         // Hits the `Value::CollGeneric` serialize-back arm with a
         // non-trivial element type (STuple). Inverse parity of
         // `sigma_to_value`'s `SColl(non-primitive)` fallback.
         (
-            SigmaType::SColl(Box::new(SigmaType::STuple(vec![
-                SigmaType::SInt,
-                SigmaType::SLong,
-            ]))),
+            SigmaType::coll(SigmaType::tuple(vec![SigmaType::SInt, SigmaType::SLong])),
             Expr::Const {
-                tpe: SigmaType::SColl(Box::new(SigmaType::STuple(vec![
-                    SigmaType::SInt,
-                    SigmaType::SLong,
-                ]))),
+                tpe: SigmaType::coll(SigmaType::tuple(vec![SigmaType::SInt, SigmaType::SLong])),
                 val: SigmaValue::Coll(ergo_ser::sigma_value::CollValue::Values(vec![
-                    SigmaValue::Tuple(vec![SigmaValue::Int(1), SigmaValue::Long(10)]),
-                    SigmaValue::Tuple(vec![SigmaValue::Int(2), SigmaValue::Long(20)]),
+                    SigmaValue::Tuple(vec![SigmaValue::Int(1), SigmaValue::Long(10)].into()),
+                    SigmaValue::Tuple(vec![SigmaValue::Int(2), SigmaValue::Long(20)].into()),
                 ])),
             },
             Value::CollGeneric(
                 vec![
-                    Value::Tuple(vec![Value::Int(1), Value::Long(10)]),
-                    Value::Tuple(vec![Value::Int(2), Value::Long(20)]),
+                    Value::Tuple(vec![Value::Int(1), Value::Long(10)].into()),
+                    Value::Tuple(vec![Value::Int(2), Value::Long(20)].into()),
                 ]
                 .into(),
-                Box::new(SigmaType::STuple(vec![SigmaType::SInt, SigmaType::SLong])),
+                SigmaType::tuple(vec![SigmaType::SInt, SigmaType::SLong]).into(),
             ),
         ),
         // Empty Coll[(Int, Long)] — the typed carrier preserves
@@ -1191,20 +1188,14 @@ fn methodcall_global_serialize_roundtrips_via_deserializeto() {
         // serialize-back path can emit the right `SColl(STuple(_))`
         // bytes instead of erroring on a missing element to probe.
         (
-            SigmaType::SColl(Box::new(SigmaType::STuple(vec![
-                SigmaType::SInt,
-                SigmaType::SLong,
-            ]))),
+            SigmaType::coll(SigmaType::tuple(vec![SigmaType::SInt, SigmaType::SLong])),
             Expr::Const {
-                tpe: SigmaType::SColl(Box::new(SigmaType::STuple(vec![
-                    SigmaType::SInt,
-                    SigmaType::SLong,
-                ]))),
+                tpe: SigmaType::coll(SigmaType::tuple(vec![SigmaType::SInt, SigmaType::SLong])),
                 val: SigmaValue::Coll(ergo_ser::sigma_value::CollValue::Values(vec![])),
             },
             Value::CollGeneric(
                 vec![].into(),
-                Box::new(SigmaType::STuple(vec![SigmaType::SInt, SigmaType::SLong])),
+                SigmaType::tuple(vec![SigmaType::SInt, SigmaType::SLong]).into(),
             ),
         ),
         // Coll[Option[Coll[Byte]]] with mixed `Some(_)` and `None` —
@@ -1213,13 +1204,9 @@ fn methodcall_global_serialize_roundtrips_via_deserializeto() {
         // `None`'s recovered `SOption(SAny)` survive uniformity
         // against the carrier's concrete `SOption(SColl(SByte))`.
         (
-            SigmaType::SColl(Box::new(SigmaType::SOption(Box::new(SigmaType::SColl(
-                Box::new(SigmaType::SByte),
-            ))))),
+            SigmaType::coll(SigmaType::option(SigmaType::coll(SigmaType::SByte))),
             Expr::Const {
-                tpe: SigmaType::SColl(Box::new(SigmaType::SOption(Box::new(SigmaType::SColl(
-                    Box::new(SigmaType::SByte),
-                ))))),
+                tpe: SigmaType::coll(SigmaType::option(SigmaType::coll(SigmaType::SByte))),
                 val: SigmaValue::Coll(ergo_ser::sigma_value::CollValue::Values(vec![
                     SigmaValue::Opt(Some(Box::new(SigmaValue::Coll(
                         ergo_ser::sigma_value::CollValue::Bytes(vec![0xAA; 4]),
@@ -1232,14 +1219,12 @@ fn methodcall_global_serialize_roundtrips_via_deserializeto() {
             },
             Value::CollGeneric(
                 vec![
-                    Value::Opt(Some(Box::new(Value::CollBytes(vec![0xAA; 4].into())))),
+                    Value::Opt(Some(Value::CollBytes(vec![0xAA; 4].into()).into())),
                     Value::Opt(None),
-                    Value::Opt(Some(Box::new(Value::CollBytes(vec![0xBB; 4].into())))),
+                    Value::Opt(Some(Value::CollBytes(vec![0xBB; 4].into()).into())),
                 ]
                 .into(),
-                Box::new(SigmaType::SOption(Box::new(SigmaType::SColl(Box::new(
-                    SigmaType::SByte,
-                ))))),
+                SigmaType::option(SigmaType::coll(SigmaType::SByte)).into(),
             ),
         ),
     ];
@@ -1327,13 +1312,13 @@ fn methodcall_global_serialize_works_without_type_args_byte_goldens() {
         eval_to_value(
             &Expr::Const {
                 tpe: SigmaType::SString,
-                val: SigmaValue::Str("hi".to_string()),
+                val: SigmaValue::Str("hi".into()),
             },
             &cx,
             &[],
         )
         .unwrap(),
-        Value::Str("hi".to_string()),
+        Value::Str("hi".into()),
     );
 }
 
@@ -1365,10 +1350,7 @@ fn serialize_put_cost_matches_v6_0_2_dynamiccost() {
     );
     // SColl: putUShort(3) + body (Byte/Bool: 3+n; else recurse).
     assert_eq!(
-        cost(
-            T::SColl(Box::new(T::SByte)),
-            Sv::Coll(CollValue::Bytes(vec![1, 2, 3]))
-        ),
+        cost(T::coll(T::SByte), Sv::Coll(CollValue::Bytes(vec![1, 2, 3]))),
         9
     );
     // SString uses a distinct Value::Str carrier (not Coll[Byte]), so it
@@ -1377,25 +1359,22 @@ fn serialize_put_cost_matches_v6_0_2_dynamiccost() {
     assert_eq!(cost(T::SString, Sv::Str("abc".to_string())), 6);
     assert_eq!(
         cost(
-            T::SColl(Box::new(T::SBoolean)),
+            T::coll(T::SBoolean),
             Sv::Coll(CollValue::BoolBits(vec![true, false, true]))
         ),
         9
     );
     // SOption: tag(1) + (Some? body).
-    assert_eq!(cost(T::SOption(Box::new(T::SInt)), Sv::Opt(None)), 1);
+    assert_eq!(cost(T::option(T::SInt), Sv::Opt(None)), 1);
     assert_eq!(
-        cost(
-            T::SOption(Box::new(T::SInt)),
-            Sv::Opt(Some(Box::new(Sv::Int(5))))
-        ),
+        cost(T::option(T::SInt), Sv::Opt(Some(Box::new(Sv::Int(5))))),
         4
     );
     // STuple: no prefix, sum of items.
     assert_eq!(
         cost(
-            T::STuple(vec![T::SInt, T::SLong]),
-            Sv::Tuple(vec![Sv::Int(1), Sv::Long(2)])
+            T::tuple(vec![T::SInt, T::SLong]),
+            Sv::Tuple(vec![Sv::Int(1), Sv::Long(2)].into())
         ),
         6
     );
@@ -1403,20 +1382,23 @@ fn serialize_put_cost_matches_v6_0_2_dynamiccost() {
     assert_eq!(
         cost(
             T::SSigmaProp,
-            Sv::SigmaProp(SigmaBoolean::TrivialProp(true))
+            Sv::SigmaProp(SigmaBoolean::TrivialProp(true).into())
         ),
         1
     );
     assert_eq!(
         cost(
             T::SSigmaProp,
-            Sv::SigmaProp(SigmaBoolean::Cand(
-                vec![
-                    SigmaBoolean::TrivialProp(true),
-                    SigmaBoolean::TrivialProp(false),
-                ]
+            Sv::SigmaProp(
+                SigmaBoolean::Cand(
+                    vec![
+                        SigmaBoolean::TrivialProp(true),
+                        SigmaBoolean::TrivialProp(false),
+                    ]
+                    .into()
+                )
                 .into()
-            ))
+            )
         ),
         6
     );

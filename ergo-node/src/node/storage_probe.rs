@@ -89,16 +89,70 @@ fn spawn_inner(
     let writer = Arc::downgrade(&live);
     let thread = std::thread::Builder::new()
         .name("storage-probe".into())
-        .spawn(move || loop {
-            let Some(writer) = writer.upgrade() else {
-                break;
-            };
-            writer.store_sample(sample(&paths));
-            drop(writer);
-            std::thread::sleep(every);
+        .spawn(move || {
+            let mut space = Space::Enough;
+            while let Some(writer) = writer.upgrade() {
+                let sample = sample(&paths);
+                writer.store_sample(sample);
+                drop(writer);
+                if let Some(free) = sample.disk_free_bytes {
+                    let now = space.next(free);
+                    if now != space {
+                        report_space(&paths, now, free);
+                        space = now;
+                    }
+                }
+                std::thread::sleep(every);
+            }
         })
         .expect("storage-probe thread spawn");
     (live, thread)
+}
+
+/// Free space below which the operator is told, and below which it is urgent.
+const LOW_SPACE: u64 = 5 << 30;
+const VERY_LOW_SPACE: u64 = 1 << 30;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Space {
+    Enough,
+    Low,
+    VeryLow,
+}
+
+impl Space {
+    /// The level at `free` bytes. It improves only once a fifth more than the
+    /// limit is free, so a value around the limit is not reported each time.
+    fn next(self, free: u64) -> Self {
+        let below =
+            |limit: u64, inside: bool| free < if inside { limit + limit / 5 } else { limit };
+        if below(VERY_LOW_SPACE, self == Self::VeryLow) {
+            Self::VeryLow
+        } else if below(LOW_SPACE, self != Self::Enough) {
+            Self::Low
+        } else {
+            Self::Enough
+        }
+    }
+}
+
+fn report_space(paths: &HostPaths, space: Space, free: u64) {
+    let data_dir = paths.data_dir.display();
+    let free_mib = free >> 20;
+    match space {
+        Space::Enough => tracing::info!(%data_dir, free_mib, "disk space is sufficient again"),
+        Space::Low => tracing::warn!(
+            %data_dir,
+            free_mib,
+            "disk space for the data directory is running low",
+        ),
+        Space::VeryLow => tracing::error!(
+            %data_dir,
+            free_mib,
+            "the disk with the data directory is almost full; the node stops when it cannot \
+             store a block",
+        ),
+    }
 }
 
 /// On-disk sizes of the two redb stores, read by the sampler. Plain
@@ -298,6 +352,28 @@ mod tests {
         };
         live.store_sample(next);
         assert_eq!(live.latest(), Some(next));
+    }
+
+    #[test]
+    fn space_levels_follow_the_free_bytes_without_flapping() {
+        let gib = 1u64 << 30;
+        let mut space = Space::Enough;
+        for (free, expected) in [
+            (100 * gib, Space::Enough),
+            (LOW_SPACE, Space::Enough),
+            (LOW_SPACE - 1, Space::Low),
+            (LOW_SPACE + 1, Space::Low),
+            (VERY_LOW_SPACE - 1, Space::VeryLow),
+            (VERY_LOW_SPACE + 1, Space::VeryLow),
+            (2 * gib, Space::Low),
+            (6 * gib, Space::Enough),
+            (LOW_SPACE + 1, Space::Enough),
+            (0, Space::VeryLow),
+            (100 * gib, Space::Enough),
+        ] {
+            space = space.next(free);
+            assert_eq!(space, expected, "{free}");
+        }
     }
 
     // ----- error paths -----

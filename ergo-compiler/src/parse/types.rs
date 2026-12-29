@@ -76,11 +76,11 @@ pub(crate) fn postfix_type(c: &mut Cursor) -> Result<SType, ParseError> {
         let r = type_(c, false)?;
         let dom = match d {
             SType::STuple(items) => items,
-            other => vec![other],
+            other => vec![other].into(),
         };
         Ok(SType::SFunc {
             dom,
-            range: Box::new(r),
+            range: r.into(),
             tpe_params: vec![],
         })
     } else {
@@ -134,7 +134,7 @@ pub(crate) fn build_infix(
         for (op, t) in tail.into_iter().rev() {
             acc = SType::STypeApply {
                 name: op,
-                args: vec![t, acc],
+                args: vec![t, acc].into(),
             };
             check_type_depth(&acc, start)?;
         }
@@ -147,7 +147,7 @@ pub(crate) fn build_infix(
         for (op, t) in tail {
             acc = SType::STypeApply {
                 name: op,
-                args: vec![acc, t],
+                args: vec![acc, t].into(),
             };
             check_type_depth(&acc, start)?;
         }
@@ -285,11 +285,11 @@ pub(crate) fn resolve_simple_type(
         if args.is_empty() && groups.len() == 1 && groups[0].len() == 1 {
             if name == "Coll" {
                 let inner = groups.pop().unwrap().pop().unwrap();
-                return Ok(SType::SColl(Box::new(inner)));
+                return Ok(SType::coll(inner));
             }
             if name == "Option" {
                 let inner = groups.pop().unwrap().pop().unwrap();
-                return Ok(SType::SOption(Box::new(inner)));
+                return Ok(SType::option(inner));
             }
         }
     }
@@ -319,7 +319,7 @@ pub(crate) fn tuple_type(c: &mut Cursor) -> Result<SType, ParseError> {
     c.expect(&TokenKind::LParen, "(")?;
     let items = type_list(c)?;
     c.expect(&TokenKind::RParen, ")")?;
-    Ok(SType::STuple(items))
+    Ok(SType::STuple(items.into()))
 }
 
 /// `TypeArgs` (Types.scala:117): `"[" ~/ Type.rep(0, ",") ~ TrailingComma ~ "]"`.
@@ -405,7 +405,7 @@ pub(crate) fn type_id(c: &mut Cursor) -> Result<SType, ParseError> {
         Some(t) => t,
         None => SType::STypeApply {
             name,
-            args: Vec::new(),
+            args: Vec::new().into(),
         },
     })
 }

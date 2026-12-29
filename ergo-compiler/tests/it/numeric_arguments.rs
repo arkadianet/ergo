@@ -14,10 +14,10 @@ fn numeric_constants_narrow_at_variable_argument_guards() {
         let mut env = ScriptEnv::new();
         env.insert("id", value);
         for (source, expected) in [
-            ("getVar[Int](id)", SType::SOption(Box::new(SType::SInt))),
+            ("getVar[Int](id)", SType::option(SType::SInt)),
             (
                 "CONTEXT.getVarFromInput[Int](0, id)",
-                SType::SOption(Box::new(SType::SInt)),
+                SType::option(SType::SInt),
             ),
             ("executeFromVar[Int](id)", SType::SInt),
         ] {

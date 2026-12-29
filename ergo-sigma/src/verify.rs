@@ -5,7 +5,7 @@ use super::schnorr;
 use super::{GROUP_SIZE, SOUNDNESS_BYTES};
 use crate::blake2b256;
 
-use ergo_ser::sigma_value::is_valid_cthreshold_shape;
+use ergo_ser::sigma_value::{is_valid_cthreshold_shape, SigmaChildren};
 
 pub use ergo_ser::sigma_value::SigmaBoolean;
 
@@ -297,7 +297,7 @@ pub fn extract_proof_leaves_with_cost(
     Ok(extract_proof_leaves(proposition, proof_bytes)?)
 }
 
-fn validate_cthreshold_shape(k: u16, children: &[SigmaBoolean]) -> Result<usize, SigmaVerifyError> {
+fn validate_cthreshold_shape(k: u16, children: &SigmaChildren) -> Result<usize, SigmaVerifyError> {
     let n = children.len();
     if is_valid_cthreshold_shape(k, n) {
         Ok(n)
@@ -386,7 +386,7 @@ fn parse_and_compute_challenges(
     }
     struct Frame<'a> {
         node: usize,
-        children: &'a [SigmaBoolean],
+        children: &'a SigmaChildren,
         next: usize,
         challenges: ChildChallenges,
     }

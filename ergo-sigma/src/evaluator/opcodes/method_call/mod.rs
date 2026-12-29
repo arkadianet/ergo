@@ -31,13 +31,17 @@ mod unsigned_bigint;
 // the path `crate::evaluator::opcodes::method_call::serialize_put_cost`; keep
 // that path stable by re-exporting it from its new home in `global`. The
 // re-export is consumed only under `cfg(test)`.
+pub(in crate::evaluator) use avl::with_own_digest;
 pub(in crate::evaluator) use coll::{
-    check_map_result_class, check_rebuilt_pairs, one_array_declared_pair, rebuilt_pairs,
-    with_declared_pair,
+    check_rebuilt_pairs, in_columns_throughout, one_array_declared_pair, with_declared_pair,
+    with_item_type, Rebuild,
 };
 #[cfg(test)]
 pub(in crate::evaluator) use global::{
     charge_expr_puts, expr_put_charges, serialize_put_cost, type_put_charges,
+};
+pub(in crate::evaluator) use global::{
+    pow_hit_cost, visit_constant_puts, write_constant_with_cost,
 };
 
 pub(in crate::evaluator) fn eval_method_call(
@@ -116,26 +120,27 @@ pub(in crate::evaluator) fn eval_method_call(
     // type is not `SGlobal`), or a function of more than one argument.
     // The recorded static type of this node is that specialized type (with
     // the explicit substitution applied again, which binds no variable the
-    // specialization left free). Where the typer could not determine it, the
-    // wire `[T]` is checked on its own, which refuses any type variable: so
-    // `some[Q](x)` is still refused here, where sigma-state accepts it, when
-    // the typer loses `x`'s binding, as it does after a box constant whose
-    // tree binds a value (see `record_evaluation_node_types`).
+    // specialization left free). A script that was read has one recorded for
+    // every node.
     // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/serialization/MethodCallSerializer.scala#L47-L97
     // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/ast/values.scala#L1361-L1374
     if (type_id, method_id) == (106, 9) {
         match crate::evaluator::static_types::op_type(node) {
             Some(result) => crate::evaluator::helpers::check_rtype(&result)?,
             None => {
-                for tpe in type_args {
+                for tpe in type_args.iter().filter(|tpe| !tpe.has_type_var()) {
                     crate::evaluator::helpers::check_rtype(tpe)?;
                 }
             }
         }
     }
+    let obj_val = match (type_id, method_id) {
+        (100, 9..=14 | 16) => avl::with_own_digest(obj_val),
+        _ => obj_val,
+    };
     let result = match (type_id, method_id) {
         (12, 2) => coll::get_or_else(obj_val, args, cx),
-        (12, 3) => coll::map(obj_val, args, cx),
+        (12, 3) => coll::map(node, obj_val, args, cx),
         (12, 10) => coll::apply(obj_val, args, cx),
         (12, 26) => coll::index_of(obj_val, args, cx),
         (12, 29) => coll::zip(obj_val, args, cx),
@@ -164,7 +169,7 @@ pub(in crate::evaluator) fn eval_method_call(
         (100, 14) => avl::remove(obj_val, args, cx),
         (100, 15) => avl::update_digest(obj_val, args, cx),
         (100, 8) => avl::update_operations(obj_val, args, cx),
-        (12, 15) => coll::flat_map(obj_val, args, cx),
+        (12, 15) => coll::flat_map(node, obj_val, args, cx),
         (12, 19..=21) => {
             // The result is built in the receiver's class.
             let class = crate::evaluator::helpers::receiver_class(&obj_val);
@@ -220,6 +225,10 @@ pub(in crate::evaluator) fn eval_method_call(
         },
     };
     let value = result?;
+    // The others that build a collection check their own.
+    if matches!((type_id, method_id), (12, 15 | 29)) {
+        crate::evaluator::helpers::check_pair_depth(&value)?;
+    }
     match receiver_error {
         Some(e) => Err(e),
         None => Ok(value),

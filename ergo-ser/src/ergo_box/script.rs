@@ -15,10 +15,8 @@
 //! - It was parsed against no earlier variable bindings, so every variable it
 //!   uses is one it binds itself (`read_box_script_in`).
 //! - No tree was kept unparsed during the parse, neither the script nor one
-//!   nested in a box it holds (`Before::finish`). The parser reads forward
-//!   only, except there: a size-delimited tree's body is parsed on whatever
-//!   bytes follow before the tree is given up, so that parse can depend on
-//!   bytes past the ones the script consumes.
+//!   nested in a box it holds (`Before::finish`): such a tree leaves reader
+//!   levels open and its constants on the reader.
 //!
 //! What a parse leaves on the reader besides the position (the group elements
 //! it recorded and the variable ids it bound) is kept with the script and put
@@ -106,17 +104,7 @@ pub fn script_sharing_report() -> ScriptSharingReport {
 /// Read the script of a box at the reader's position: the parse, the
 /// acceptance gates of an untrusted reader, and the canonical bytes.
 pub(super) fn read_box_script(r: &mut VlqReader) -> Result<BoxScript, ReadError> {
-    // The round-trip harness's generic writer mode writes canonical bytes no
-    // other read may share.
-    #[cfg(feature = "difftest")]
-    let mode = if crate::opcode::generic_relation2_operands() {
-        ScriptSharing::Off
-    } else {
-        script_sharing()
-    };
-    #[cfg(not(feature = "difftest"))]
-    let mode = script_sharing();
-    read_box_script_in(mode, kept(), r)
+    read_box_script_in(script_sharing(), kept(), r)
 }
 
 fn read_box_script_in(

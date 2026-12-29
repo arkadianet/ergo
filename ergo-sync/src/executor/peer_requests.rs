@@ -7,12 +7,22 @@
 
 use std::time::Instant;
 
-use ergo_p2p::peer::PeerId;
+use ergo_p2p::peer::{Direction, PeerId};
 use ergo_p2p::peer_manager::PeerManager;
 
 use crate::coordinator::{Action, ChainView, SyncCoordinator};
 
 use super::{SyncExecutor, DRAIN_WATERMARK, HOL_HEDGE_THRESHOLD};
+
+/// Tell the coordinator which peers this node dialed.
+fn note_dialed_peers(coordinator: &mut SyncCoordinator, peer_mgr: &PeerManager) {
+    let dialed: Vec<PeerId> = peer_mgr
+        .connected_peers()
+        .filter(|p| p.direction == Direction::Outbound)
+        .map(|p| p.addr)
+        .collect();
+    coordinator.set_dialed(&dialed);
+}
 
 impl SyncExecutor {
     /// Check for delivery timeouts and re-request from alternative peers.
@@ -29,8 +39,8 @@ impl SyncExecutor {
     }
 
     /// HOL hedge: early-reassign stuck sections for any in-window pending
-    /// block (inflight longer than `HOL_HEDGE_THRESHOLD`) to a *capable*
-    /// peer. Called every sync tick; acts only when a section is actually
+    /// block (their peer quiet for longer than `HOL_HEDGE_THRESHOLD`) to a
+    /// *capable* peer. Called every sync tick; acts only when a section is actually
     /// stuck.
     ///
     /// Hedge peers come from `block_section_capable_peers` (full archive), not
@@ -46,6 +56,7 @@ impl SyncExecutor {
         now: Instant,
     ) -> Vec<Action> {
         let peers = peer_mgr.block_section_capable_peers(now);
+        note_dialed_peers(coordinator, peer_mgr);
         coordinator.check_hol_hedges(best_full_block_height, HOL_HEDGE_THRESHOLD, now, &peers)
     }
 
@@ -103,6 +114,7 @@ impl SyncExecutor {
             }
             combined
         };
+        note_dialed_peers(coordinator, peer_mgr);
         coordinator.request_missing_sections_bucketed(chain, now, &peers)
     }
 

@@ -47,7 +47,7 @@
       "version": 3,
       "expected": {
         "valid": true,
-        "cost": 12131
+        "cost": 12139
       }
     },
     {
@@ -143,7 +143,7 @@
       "version": 3,
       "expected": {
         "valid": true,
-        "cost": 12131
+        "cost": 12139
       }
     },
     {
@@ -239,7 +239,7 @@
       "version": 3,
       "expected": {
         "valid": true,
-        "cost": 12131
+        "cost": 12146
       }
     },
     {
@@ -527,7 +527,7 @@
       "version": 3,
       "expected": {
         "valid": true,
-        "cost": 12126
+        "cost": 12206
       }
     },
     {
@@ -623,7 +623,7 @@
       "version": 3,
       "expected": {
         "valid": true,
-        "cost": 12122
+        "cost": 12176
       }
     },
     {
@@ -719,7 +719,7 @@
       "version": 3,
       "expected": {
         "valid": true,
-        "cost": 12127
+        "cost": 12207
       }
     },
     {
@@ -815,7 +815,7 @@
       "version": 3,
       "expected": {
         "valid": true,
-        "cost": 12127
+        "cost": 12207
       }
     },
     {
@@ -1103,7 +1103,7 @@
       "version": 3,
       "expected": {
         "valid": true,
-        "cost": 12140
+        "cost": 12328
       }
     },
     {
@@ -1151,7 +1151,7 @@
       "version": 3,
       "expected": {
         "valid": true,
-        "cost": 12131
+        "cost": 12178
       }
     },
     {

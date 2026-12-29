@@ -98,6 +98,12 @@ pub(super) fn build_tip_context(state: &NodeState) -> Option<OwnedTipContext> {
     })
 }
 
+/// The activated script version [`build_tip_context`] gives transactions, known
+/// also where no such context can be built yet.
+pub(super) fn activated_script_version(state: &NodeState) -> u8 {
+    ergo_validation::derive_activated_script_version(state.store.active_params().block_version)
+}
+
 #[cfg(test)]
 mod tests {
     use ergo_primitives::digest::{ADDigest, Digest32, ModifierId};

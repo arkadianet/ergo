@@ -44,6 +44,11 @@ ergo-chain-spec, gf2_192. No validation/state/node/runtime dependency.
 - `src/storage.rs` — encrypted-secret-file format (`EncryptedSecret`,
   `CipherParams`, `uuid_from_ciphertext`), `SecretStorage` lock/unlock
   state machine (requires `keystore`).
+- `src/storage/key_files.rs` — which file of a directory with several key files
+  is the wallet's: the caller judges each file the password opens (`Fit`). An
+  encrypted database belongs to the file that holds its key, a cleartext one to
+  the file whose seed derives its keys; without a database it is the first by
+  name. No file is changed.
 - `src/master.rs` — portable zeroized `UnlockedMaster`/`UnlockedSecret`,
   available without filesystem support. Storage compatibility reexports retain
   the existing import paths when `keystore` is enabled.

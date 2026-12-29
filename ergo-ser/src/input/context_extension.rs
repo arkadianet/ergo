@@ -10,7 +10,7 @@ use ergo_primitives::writer::VlqWriter;
 use crate::error::WriteError;
 use crate::opcode::{write_expr_versioned, Expr, IrNode, Payload};
 use crate::sigma_type::SigmaType;
-use crate::sigma_value::{write_constant, CollValue, SigmaValue};
+use crate::sigma_value::{write_constant_versioned, CollValue, SigmaValue};
 
 /// Context variables supplied to script evaluation alongside an input.
 ///
@@ -261,7 +261,7 @@ fn write_extension_value(
                 version,
             )
         }
-        _ => write_constant(w, tpe, val),
+        _ => write_constant_versioned(w, tpe, val, version),
     }
 }
 
@@ -462,7 +462,7 @@ mod tests {
         values.insert(
             0u8,
             (
-                SigmaType::SColl(Box::new(SigmaType::SInt)),
+                SigmaType::coll(SigmaType::SInt),
                 SigmaValue::ConcreteCollection {
                     elem_type: Box::new(SigmaType::SInt),
                     items: vec![SigmaValue::Int(1), SigmaValue::Int(2)],
@@ -495,7 +495,7 @@ mod tests {
         ext.values.insert(
             3,
             (
-                SigmaType::SColl(Box::new(SigmaType::SByte)),
+                SigmaType::coll(SigmaType::SByte),
                 SigmaValue::Coll(crate::sigma_value::CollValue::Bytes(vec![0xDE, 0xAD])),
             ),
         );
@@ -748,7 +748,7 @@ mod tests {
         values.insert(
             0u8,
             (
-                SigmaType::SColl(Box::new(SigmaType::SInt)),
+                SigmaType::coll(SigmaType::SInt),
                 SigmaValue::ConcreteCollection {
                     elem_type: Box::new(SigmaType::SBoolean),
                     items: vec![SigmaValue::Boolean(true)],
@@ -843,13 +843,13 @@ mod tests {
             SAvlTree,
             SBox,
             SUnit,
-            SColl(Box::new(SByte)),
-            SColl(Box::new(SInt)),
-            SColl(Box::new(SGroupElement)),
-            SColl(Box::new(SColl(Box::new(SByte)))),
-            STuple(vec![SInt, SLong]),
-            STuple(vec![SColl(Box::new(SByte)), SGroupElement, SSigmaProp]),
-            SColl(Box::new(STuple(vec![SInt, SByte]))),
+            SigmaType::coll(SByte),
+            SigmaType::coll(SInt),
+            SigmaType::coll(SGroupElement),
+            SigmaType::coll(SigmaType::coll(SByte)),
+            SigmaType::tuple(vec![SInt, SLong]),
+            SigmaType::tuple(vec![SigmaType::coll(SByte), SGroupElement, SSigmaProp]),
+            SigmaType::coll(SigmaType::tuple(vec![SInt, SByte])),
         ] {
             assert!(
                 !v6(&tpe),
@@ -869,19 +869,19 @@ mod tests {
             (SigmaType::SByte, SigmaValue::Byte(7)),
             (SigmaType::SBoolean, SigmaValue::Boolean(true)),
             (
-                SigmaType::SColl(Box::new(SigmaType::SByte)),
+                SigmaType::coll(SigmaType::SByte),
                 SigmaValue::Coll(crate::sigma_value::CollValue::Bytes(vec![0xDE, 0xAD])),
             ),
             (
-                SigmaType::SColl(Box::new(SigmaType::SInt)),
+                SigmaType::coll(SigmaType::SInt),
                 SigmaValue::Coll(crate::sigma_value::CollValue::Values(vec![
                     SigmaValue::Int(1),
                     SigmaValue::Int(2),
                 ])),
             ),
             (
-                SigmaType::STuple(vec![SigmaType::SInt, SigmaType::SLong]),
-                SigmaValue::Tuple(vec![SigmaValue::Int(3), SigmaValue::Long(4)]),
+                SigmaType::tuple(vec![SigmaType::SInt, SigmaType::SLong]),
+                SigmaValue::Tuple(vec![SigmaValue::Int(3), SigmaValue::Long(4)].into()),
             ),
         ];
         for (tpe, val) in cases {
@@ -952,7 +952,7 @@ mod tests {
         // collection. Scala `step` recurses `SCollection => step(elemType)`
         // and rejects. Verify the predicate and the full decode path agree.
         use crate::register::type_has_v6_only_type as v6;
-        let nested = SigmaType::SColl(Box::new(SigmaType::SUnsignedBigInt));
+        let nested = SigmaType::coll(SigmaType::SUnsignedBigInt);
         assert!(v6(&nested), "Coll[UnsignedBigInt] must trip the predicate");
 
         let bytes = ext_bytes_for(
@@ -973,18 +973,18 @@ mod tests {
         // (SInt, SOption[SByte]) — v6 type nested inside a tuple item. Scala
         // `step` recurses `STuple => items.foreach(step)` and rejects.
         use crate::register::type_has_v6_only_type as v6;
-        let nested = SigmaType::STuple(vec![
-            SigmaType::SInt,
-            SigmaType::SOption(Box::new(SigmaType::SByte)),
-        ]);
+        let nested = SigmaType::tuple(vec![SigmaType::SInt, SigmaType::option(SigmaType::SByte)]);
         assert!(v6(&nested), "(Int, Option[Byte]) must trip the predicate");
 
         let bytes = ext_bytes_for(
             nested,
-            SigmaValue::Tuple(vec![
-                SigmaValue::Int(1),
-                SigmaValue::Opt(Some(Box::new(SigmaValue::Byte(2)))),
-            ]),
+            SigmaValue::Tuple(
+                vec![
+                    SigmaValue::Int(1),
+                    SigmaValue::Opt(Some(Box::new(SigmaValue::Byte(2)))),
+                ]
+                .into(),
+            ),
         );
         let err = read_ext(&bytes).unwrap_err();
         let ReadError::InvalidData(m) = err else {
@@ -998,16 +998,16 @@ mod tests {
         // Pin the exact nested types the CheckV6Type `step` recursion names:
         // a collection of a v6 type and a tuple containing SHeader.
         use crate::register::type_has_v6_only_type as v6;
-        assert!(v6(&SigmaType::SColl(Box::new(SigmaType::SUnsignedBigInt))));
-        assert!(v6(&SigmaType::STuple(vec![
+        assert!(v6(&SigmaType::coll(SigmaType::SUnsignedBigInt)));
+        assert!(v6(&SigmaType::tuple(vec![
             SigmaType::SInt,
             SigmaType::SHeader
         ])));
         // Deep nesting: Coll[(Byte, Option[Int])].
-        assert!(v6(&SigmaType::SColl(Box::new(SigmaType::STuple(vec![
+        assert!(v6(&SigmaType::coll(SigmaType::tuple(vec![
             SigmaType::SByte,
-            SigmaType::SOption(Box::new(SigmaType::SInt)),
-        ])))));
+            SigmaType::option(SigmaType::SInt),
+        ]))));
     }
 
     // ----- oracle parity -----
@@ -1229,7 +1229,7 @@ mod tests {
         assert_eq!(
             ext.values.get(&1),
             Some(&(
-                SigmaType::STuple(vec![SigmaType::SInt, SigmaType::SInt]),
+                SigmaType::tuple(vec![SigmaType::SInt, SigmaType::SInt]),
                 SigmaValue::Coll(CollValue::Values(vec![
                     SigmaValue::Int(1),
                     SigmaValue::Int(2)
@@ -1239,7 +1239,7 @@ mod tests {
         assert_eq!(
             ext.values.get(&2),
             Some(&(
-                SigmaType::SColl(Box::new(SigmaType::SInt)),
+                SigmaType::coll(SigmaType::SInt),
                 SigmaValue::ConcreteCollection {
                     elem_type: Box::new(SigmaType::SInt),
                     items: vec![SigmaValue::Int(7), SigmaValue::Int(8)],
@@ -1306,7 +1306,7 @@ mod tests {
         assert_eq!(
             decode("0101850201"),
             (
-                SigmaType::SColl(Box::new(SigmaType::SBoolean)),
+                SigmaType::coll(SigmaType::SBoolean),
                 SigmaValue::ConcreteCollection {
                     elem_type: Box::new(SigmaType::SBoolean),
                     items: vec![SigmaValue::Boolean(true), SigmaValue::Boolean(false)],

@@ -238,7 +238,7 @@ fn opcode_fold_sum() {
         Payload::FuncValue {
             args: vec![(
                 1,
-                Some(SigmaType::STuple(vec![SigmaType::SInt, SigmaType::SInt])),
+                Some(SigmaType::tuple(vec![SigmaType::SInt, SigmaType::SInt])),
             )],
             body: Box::new(op(
                 0x9A,
@@ -315,7 +315,7 @@ fn eager_zip(xs: Value, ys: Value) -> Vec<Value> {
     let (_, b) = collection_to_values(ys, &ctx).unwrap();
     a.into_iter()
         .zip(b)
-        .map(|(a, b)| Value::Tuple(vec![a, b]))
+        .map(|(a, b)| Value::Tuple(vec![a, b].into()))
         .collect()
 }
 
@@ -392,7 +392,7 @@ fn zip_size_index_and_slice_read_the_columns() {
     let (value, index_cost) = eval_value_and_cost(&by_index, &ctx);
     assert_eq!(
         value.unwrap(),
-        Value::Tuple(vec![Value::Byte(99), Value::Int(99)])
+        Value::Tuple(vec![Value::Byte(99), Value::Int(99)].into())
     );
     // Both charge the zip on the receiver length (256 rows), not the pairs.
     assert_eq!(
@@ -415,8 +415,8 @@ fn zip_size_index_and_slice_read_the_columns() {
     assert_eq!(
         **zip_items(&sliced),
         vec![
-            Value::Tuple(vec![Value::Byte(98), Value::Int(98)]),
-            Value::Tuple(vec![Value::Byte(99), Value::Int(99)]),
+            Value::Tuple(vec![Value::Byte(98), Value::Int(98)].into()),
+            Value::Tuple(vec![Value::Byte(99), Value::Int(99)].into()),
         ]
     );
 }
@@ -427,16 +427,16 @@ fn coll_items_mutation_detaches_a_zip_from_its_columns() {
         const_coll_int(vec![1, 2]),
         const_coll_int(vec![3, 4]),
     ));
-    let Value::CollGeneric(mut items, _) = zipped.clone() else {
+    let Value::CollGeneric(items, _) = zipped.clone() else {
         panic!("zip result is a boxed-element collection");
     };
-    items[0] = Value::Int(0);
+    let items = items.with_item(0, Value::Int(0));
     assert!(items.is_materialized());
     assert_eq!(items.len(), 2);
     assert_eq!(items.item(0), Some(Value::Int(0)));
     // The original zip still reads its columns.
     assert_eq!(
         zip_items(&zipped).item(0),
-        Some(Value::Tuple(vec![Value::Int(1), Value::Int(3)]))
+        Some(Value::Tuple(vec![Value::Int(1), Value::Int(3)].into()))
     );
 }

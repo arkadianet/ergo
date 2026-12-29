@@ -61,8 +61,8 @@ def main():
                               'request': request})
 
     if args.family == 'tuple':
-        for arity in [2, 3, 4, 127]:
-            for field in sorted({1, min(arity, 2), min(arity, 127)}):
+        for arity in [2, 3, 4, 125]:
+            for field in sorted({1, 2, arity}):
                 target = b'\x8c\x86' + bytes([arity]) + b'\x04\x02' * arity + bytes([field])
                 add(f'tuple-arity{arity}-field{field}', target, {'arity': arity, 'field': field})
         destination = 'tuple-accessors.json.gz'

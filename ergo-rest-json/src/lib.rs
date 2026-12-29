@@ -13,6 +13,7 @@
 //! BigInt rejection; Q5: input-cap and depth-cap bounds).
 
 pub mod decode;
+pub mod encode;
 pub mod mining;
 pub mod mining_inspection;
 pub mod types;
@@ -27,6 +28,7 @@ pub use decode::{
     decode_scala_transaction, decode_scala_transaction_with_mode, DecodeError, DecodeMode,
     DecodedFullBlock, DESERIALIZE, NON_CANONICAL,
 };
+pub use encode::context_extension_entries;
 pub use types::{
     ScalaAdProofs, ScalaAsset, ScalaBlockSection, ScalaBlockTransactions, ScalaDataInput,
     ScalaExtension, ScalaFullBlock, ScalaHeader, ScalaInput, ScalaOutput, ScalaOutputInput,

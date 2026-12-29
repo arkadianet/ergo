@@ -1,4 +1,4 @@
-//! Mode 4 Phase 4b boot refusal + skip-path tests.
+//! Mode 4 boot refusal + skip-path tests.
 //!
 //! Three boot-time contracts:
 //! 1. `(utxo_bootstrap = true, marker = armed,
@@ -7,9 +7,8 @@
 //!    advances `best_full`. Boot refuses with a clear error.
 //! 2. `nipopow_bootstrap = true` against a `Dense` store with
 //!    `best_header_height > 0` AND `best_full_block_height = 0`
-//!    (PartialHeaderSync) is not a supported resume state.
-//!    Boot refuses rather than arm a reducer whose proof apply
-//!    would later silently abort bootstrap.
+//!    (PartialHeaderSync) arms no proof reducer; header sync
+//!    continues. Covered in `node::boot::sync_setup`.
 //! 3. The healthy post-install restart path:
 //!    `(utxo_bootstrap = true, marker = armed,
 //!    best_full_block_height > 0)` MUST boot cleanly and skip
@@ -109,21 +108,6 @@ async fn boot_refuses_corrupt_utxo_marker_without_full_block() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
-
-// NOTE: A boot-level integration test for the
-// PartialHeaderSync refusal row is intentionally omitted here.
-// Synthesizing the (Dense + best_header > 0 +
-// best_full_block_height = 0) state requires advancing the
-// in-memory `chain_state.best_header_height` mirror via either
-// (a) the production header-sync path (which needs a working
-// p2p surface in the test) or (b) a test helper that does not
-// disturb the `HEADER_CHAIN_INDEX` version sentinel
-// (`test_force_set_best_header_unsafe` clears it, which then
-// triggers HCI backfill against an unexpected table layout).
-// The pure-function refusal predicate is covered in
-// `ergo-node/src/node/tests.rs::nipopow_resume_*`; the
-// production refusal text is reviewed in code. Standing up the
-// fuller integration test is tracked as Phase 4d work.
 
 #[tokio::test]
 async fn boot_skips_install_when_marker_armed_and_full_block_present() {

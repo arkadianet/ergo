@@ -50,7 +50,11 @@ elif args[0] == "build":
     state["builds"] += 1
     programs = {file.name: file.read_text() for file in pathlib.Path(args[-1]).iterdir()}
     state["local"][option("-t")] = {"arch": os.environ["ARCH"], "build": state["builds"], "programs": programs}
-elif args[0] == "push": tags[args[1]] = store(state["local"][args[1]])
+elif args[0] == "push":
+    state["pushed"][args[1]] = store(state["local"][args[1]])
+    tags[args[1]] = state["moved"] or state["pushed"][args[1]]
+elif args[:2] == ["image", "inspect"]:
+    print(json.dumps([{"RepoDigests": ["ghcr.io/owner/other@sha256:other", args[2].rsplit(":", 1)[0] + "@" + state["pushed"][args[2]]]}]))
 elif args[0] == "create": print(find(args[1]))
 elif args[0] == "cp":
     pathlib.Path(args[2]).mkdir()
@@ -85,7 +89,7 @@ class ReleaseImage(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.state, self.artifacts, self.signings = self.root / "state.json", {}, []
-        self.change(images={}, tags={}, signed=[], local={}, builds=0, down="nothing", refs=[(SHA, "refs/tags/v1.2.3")])
+        self.change(images={}, tags={}, signed=[], local={}, pushed={}, builds=0, down="nothing", moved=None, refs=[(SHA, "refs/tags/v1.2.3")])
         (self.root / "bin").mkdir()
         (self.root / "stand-in.py").write_text(STAND_IN, encoding="utf-8")
         for name in ("docker", "git", "gh"):
@@ -221,6 +225,12 @@ class ReleaseImage(unittest.TestCase):
         self.run_job("image-index")
         published = json.loads(self.state.read_text())["images"][self.tag(VERSION)]
         self.assertEqual([image["digest"] for image in published["manifests"]], wanted)
+
+    def test_an_image_job_records_what_it_pushed(self):
+        self.change(images={"sha256:other": {"arch": "amd64"}}, moved="sha256:other")
+        self.run_job("image", "amd64")
+        pushed = json.loads(self.state.read_text())["pushed"][f"{IMAGE}:{VERSION}-amd64"]
+        self.assertEqual(self.artifacts["image-amd64"].strip(), pushed)
 
     def test_an_unclear_answer_about_the_version_stops_the_run(self):
         for arch in LEGS:

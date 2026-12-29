@@ -283,10 +283,10 @@ fn block(bindings: Vec<ValDef>, result: Expr) -> Expr {
 // ----- type constructors -----
 
 fn coll(t: SType) -> SType {
-    SType::SColl(Box::new(t))
+    SType::coll(t)
 }
 fn stuple(ts: Vec<SType>) -> SType {
-    SType::STuple(ts)
+    SType::STuple(ts.into())
 }
 fn tvar(n: &str) -> SType {
     SType::STypeVar(n.into())
@@ -1594,8 +1594,8 @@ fn zkproof() {
     let zk_callee = || Expr::Ident {
         name: "ZKProof".into(),
         tpe: SType::SFunc {
-            dom: vec![SSigmaProp],
-            range: Box::new(SBoolean),
+            dom: vec![SSigmaProp].into(),
+            range: SBoolean.into(),
             tpe_params: vec![],
         },
         pos: 0,
@@ -2804,8 +2804,8 @@ fn r6_leading_type_arrow_is_raw_only_at_the_top_level_entry() {
     check_type(" Int", SInt);
     // NESTED Type positions accept a gap before `=>` — the caller `~`/`~/` already
     // consumed it, so from Type's local view the arrow is adjacent.
-    check_type("Coll[ => Int]", SType::SColl(Box::new(SInt)));
-    check_type("Coll[=> Int]", SType::SColl(Box::new(SInt)));
+    check_type("Coll[ => Int]", SType::coll(SInt));
+    check_type("Coll[=> Int]", SType::coll(SInt));
     accept_type("( => Int) => Int"); // arrow-gap inside a tuple element
     accept_type("Int => => Int"); // arrow-gap on the `=>` RHS Type
 }
@@ -2860,14 +2860,14 @@ fn r7_unicode_arrow_in_type_is_an_infix_type_id_not_sfunc() {
         "Int ⇒ Int",
         SType::STypeApply {
             name: "\u{21D2}".to_string(),
-            args: vec![SInt, SInt],
+            args: vec![SInt, SInt].into(),
         },
     );
     check_type(
         "Int => Int",
         SType::SFunc {
-            dom: vec![SInt],
-            range: Box::new(SInt),
+            dom: vec![SInt].into(),
+            range: SInt.into(),
             tpe_params: vec![],
         },
     );

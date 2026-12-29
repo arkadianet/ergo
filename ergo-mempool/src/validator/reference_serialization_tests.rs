@@ -1,7 +1,9 @@
 use super::*;
 use ergo_primitives::cost::{CostAccumulator, JitCost};
+use ergo_primitives::reader::VlqReader;
 use ergo_ser::ergo_box::{read_ergo_box, serialize_ergo_box};
 use ergo_ser::header::read_header;
+use ergo_ser::transaction::read_transaction;
 use ergo_validation::{ProtocolParams, TransactionContext, TxValidationCtx, TxValidationRules};
 use serde_json::Value;
 
@@ -65,8 +67,19 @@ fn reference_serialization_mempool_identifiers() {
             );
             let tx_bytes = bytes(&entry["tx_bytes_hex"]);
             let mut cost = CostAccumulator::new(JitCost::from_block_cost(1_000_000).unwrap());
-            let result = ErgoValidator.validate(
-                &tx_bytes,
+            // The fixture judges the received form, as block validation does.
+            let mut reader = VlqReader::new(&tx_bytes).with_activated_script_version(3);
+            let Ok(received) = read_transaction(&mut reader) else {
+                assert!(!entry["expected"]["valid"].as_bool().unwrap());
+                continue;
+            };
+            let result = validate_parsed(
+                BlockFormTransaction {
+                    id: ergo_ser::transaction::transaction_id(&received).unwrap(),
+                    transaction: received,
+                    bytes: tx_bytes.clone(),
+                    group_elements: reader.take_group_elements(),
+                },
                 &inputs,
                 &Boxes(vec![]),
                 &mut TxValidationCtx {
@@ -86,7 +99,9 @@ fn reference_serialization_mempool_identifiers() {
                 validated.consumed_cost,
                 entry["expected"]["cost"].as_u64().unwrap()
             );
-            let peeked = ErgoValidator.peek_structure(&tx_bytes).unwrap();
+            let peeked = ErgoValidator
+                .peek_structure(&tx_bytes, ctx.activated_script_version)
+                .unwrap();
             assert_eq!(peeked.tx_id, validated.tx_id);
             assert_eq!(peeked.output_box_ids, validated.output_box_ids);
             let tx = read_transaction(&mut VlqReader::new(&tx_bytes)).unwrap();

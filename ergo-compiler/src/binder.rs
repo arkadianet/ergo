@@ -194,15 +194,15 @@ fn bind_expr(
                     pos: e.pos(),
                 },
                 "MinerPubkey" => TypedExpr::MinerPubkey {
-                    tpe: SType::SColl(Box::new(SType::SByte)),
+                    tpe: SType::coll(SType::SByte),
                     pos: e.pos(),
                 },
                 "INPUTS" => TypedExpr::Inputs {
-                    tpe: SType::SColl(Box::new(SType::SBox)),
+                    tpe: SType::coll(SType::SBox),
                     pos: e.pos(),
                 },
                 "OUTPUTS" => TypedExpr::Outputs {
-                    tpe: SType::SColl(Box::new(SType::SBox)),
+                    tpe: SType::coll(SType::SBox),
                     pos: e.pos(),
                 },
                 "LastBlockUtxoRootHash" => TypedExpr::LastBlockUtxoRootHash {
@@ -211,7 +211,7 @@ fn bind_expr(
                 },
                 "EmptyByteArray" => TypedExpr::Constant {
                     value: ConstPayload::ByteColl(vec![]),
-                    tpe: SType::SColl(Box::new(SType::SByte)),
+                    tpe: SType::coll(SType::SByte),
                     pos: e.pos(),
                 },
                 "SELF" => TypedExpr::Self_ {
@@ -341,7 +341,7 @@ fn bind_expr(
                 body: Some(Box::new(body_b)),
                 tpe: SType::SFunc {
                     dom: args.iter().map(|(_, t)| t.clone()).collect(),
-                    range: Box::new(range),
+                    range: range.into(),
                     tpe_params: vec![],
                 },
                 pos: e.pos(),
@@ -350,8 +350,7 @@ fn bind_expr(
 
         // Standalone Val (statement position outside a Block): NO strategy
         // rule matches a bare Val in Scala — children are bound, but the
-        // given-type fill and the duplicate-name check happen ONLY inside the
-        // Block rule (rule 8). tpe = givenType ?: body.tpe (values.scala:1152).
+        // duplicate-name check happens ONLY inside the Block rule (rule 8). tpe = givenType ?: body.tpe (values.scala:1152).
         Expr::Val(vd) => {
             let body_b = bind_expr(env, &vd.body, network, tree_version)?;
             let tpe = if vd.given_type == SType::NoType {
@@ -553,7 +552,7 @@ fn bind_apply(
             return Ok(TypedExpr::ConcreteCollection {
                 items: args,
                 elem_type: elem.clone(),
-                tpe: SType::SColl(Box::new(elem)),
+                tpe: SType::coll(elem),
                 pos: apply_pos,
             });
         }
@@ -573,7 +572,7 @@ fn bind_apply(
                 return Ok(TypedExpr::ConcreteCollection {
                     items: args,
                     elem_type: elem.clone(),
-                    tpe: SType::SColl(Box::new(elem)),
+                    tpe: SType::coll(elem),
                     pos: apply_pos,
                 });
             }
@@ -696,8 +695,8 @@ fn bind_pk(args: Vec<TypedExpr>, pos: Pos, network: NetworkPrefix) -> Result<Typ
 fn declared_select_tpe(obj_tpe: &SType, field: &str, tree_version: u8) -> SType {
     match get_method(obj_tpe, field, tree_version) {
         Some(m) => SType::SFunc {
-            dom: m.stype.dom.clone(),
-            range: Box::new(m.stype.range.clone()),
+            dom: m.stype.dom.clone().into(),
+            range: m.stype.range.clone().into(),
             tpe_params: m.stype.tpe_params.clone(),
         },
         None => SType::NoType,
@@ -740,7 +739,7 @@ fn bind_serialize(args: Vec<TypedExpr>, pos: Pos) -> Result<TypedExpr, BindError
         },
         args,
         type_subst: vec![],
-        tpe: SType::SColl(Box::new(SType::SByte)),
+        tpe: SType::coll(SType::SByte),
         pos,
     })
 }
@@ -750,8 +749,8 @@ fn bind_serialize(args: Vec<TypedExpr>, pos: Pos) -> Result<TypedExpr, BindError
 /// Children (all val bodies + the result) are bound FIRST — kiama order — so
 /// any child error fires before the duplicate-name checks. Then, per val in
 /// order: the OUTER-env duplicate check (`env.contains(n)` — sibling names in
-/// the same block are NOT checked; that is the typer's check), and the
-/// given-type fill `mkVal(n, if (t != NoType) t else b1.tpe, b1)`.
+/// the same block are NOT checked; that is the typer's check). The declared type
+/// stays as written, `NoType` when there is none (sigma 6.0.10).
 fn bind_block(
     env: &ScriptEnv,
     bindings: &[ValDef],
@@ -781,16 +780,16 @@ fn bind_block(
                 pos: vd.pos,
             });
         }
-        let filled = if vd.given_type != SType::NoType {
+        let tpe = if vd.given_type != SType::NoType {
             vd.given_type.clone()
         } else {
             node_tpe(&b1).clone()
         };
         new_binds.push(TypedExpr::ValNode {
             name: vd.name.clone(),
-            given_type: filled.clone(),
+            given_type: vd.given_type.clone(),
             body: Box::new(b1),
-            tpe: filled,
+            tpe,
             pos: vd.pos,
         });
     }
@@ -899,21 +898,21 @@ mod tests {
             (
                 "MinerPubkey",
                 TypedExpr::MinerPubkey {
-                    tpe: SType::SColl(Box::new(SType::SByte)),
+                    tpe: SType::coll(SType::SByte),
                     pos: 0,
                 },
             ),
             (
                 "INPUTS",
                 TypedExpr::Inputs {
-                    tpe: SType::SColl(Box::new(SType::SBox)),
+                    tpe: SType::coll(SType::SBox),
                     pos: 0,
                 },
             ),
             (
                 "OUTPUTS",
                 TypedExpr::Outputs {
-                    tpe: SType::SColl(Box::new(SType::SBox)),
+                    tpe: SType::coll(SType::SBox),
                     pos: 0,
                 },
             ),
@@ -958,7 +957,7 @@ mod tests {
             bind_src("EmptyByteArray"),
             TypedExpr::Constant {
                 value: ConstPayload::ByteColl(vec![]),
-                tpe: SType::SColl(Box::new(SType::SByte)),
+                tpe: SType::coll(SType::SByte),
                 pos: 0,
             }
         );
@@ -984,8 +983,8 @@ mod tests {
         let mut env = ScriptEnv::new();
         env.insert("ZKProof", EnvValue::Int(1));
         let sfunc = SType::SFunc {
-            dom: vec![SType::SSigmaProp],
-            range: Box::new(SType::SBoolean),
+            dom: vec![SType::SSigmaProp].into(),
+            range: SType::SBoolean.into(),
             tpe_params: vec![],
         };
         let e = Expr::Ident {
@@ -1012,7 +1011,7 @@ mod tests {
             TypedExpr::ConcreteCollection {
                 items: vec![int_const(1), int_const(2)],
                 elem_type: SType::SInt,
-                tpe: SType::SColl(Box::new(SType::SInt)),
+                tpe: SType::coll(SType::SInt),
                 pos: 0,
             }
         );
@@ -1048,7 +1047,7 @@ mod tests {
             TypedExpr::ConcreteCollection {
                 items: vec![long_const(1), long_const(2)],
                 elem_type: SType::SLong,
-                tpe: SType::SColl(Box::new(SType::SLong)),
+                tpe: SType::coll(SType::SLong),
                 pos: 0,
             }
         );
@@ -1062,7 +1061,7 @@ mod tests {
             TypedExpr::ConcreteCollection {
                 items: vec![],
                 elem_type: SType::NoType,
-                tpe: SType::SColl(Box::new(SType::NoType)),
+                tpe: SType::coll(SType::NoType),
                 pos: 0,
             }
         );
@@ -1170,8 +1169,8 @@ mod tests {
                 assert_eq!(
                     tpe,
                     SType::SFunc {
-                        dom: vec![SType::SInt],
-                        range: Box::new(SType::NoType),
+                        dom: vec![SType::SInt].into(),
+                        range: SType::NoType.into(),
                         tpe_params: vec![],
                     }
                 );
@@ -1208,15 +1207,15 @@ mod tests {
         );
     }
 
-    // Rule 8: unascribed val gets given_type filled from the bound body.
+    // Rule 8: an unascribed val has the type of its bound body, and no declared one.
     #[test]
-    fn rule8_block_val_type_filled_from_body() {
+    fn rule8_block_val_without_annotation_declares_no_type() {
         assert_eq!(
             bind_src("{ val x = HEIGHT; x }"),
             TypedExpr::Block {
                 bindings: vec![TypedExpr::ValNode {
                     name: "x".to_string(),
-                    given_type: SType::SInt,
+                    given_type: SType::NoType,
                     body: Box::new(TypedExpr::Height {
                         tpe: SType::SInt,
                         pos: 0
@@ -1314,7 +1313,7 @@ mod tests {
                 },
                 args: vec![int_const(1)],
                 type_subst: vec![],
-                tpe: SType::SColl(Box::new(SType::SByte)),
+                tpe: SType::coll(SType::SByte),
                 pos: 0,
             }
         );
@@ -1468,7 +1467,7 @@ mod tests {
                         pos: 0,
                     },
                 ],
-                tpe: SType::STuple(vec![SType::SInt, SType::SBoolean]),
+                tpe: SType::STuple(vec![SType::SInt, SType::SBoolean].into()),
                 pos: 0,
             }
         );
@@ -1488,8 +1487,8 @@ mod tests {
                 field: "toByte".to_string(),
                 res_type: None,
                 tpe: SType::SFunc {
-                    dom: vec![SType::SInt],
-                    range: Box::new(SType::SByte),
+                    dom: vec![SType::SInt].into(),
+                    range: SType::SByte.into(),
                     tpe_params: vec![],
                 },
                 pos: 0,
@@ -1701,13 +1700,13 @@ mod tests {
             TypedExpr::MethodCallLike {
                 obj: Box::new(TypedExpr::Constant {
                     value: ConstPayload::ByteColl(vec![1, 2]),
-                    tpe: SType::SColl(Box::new(SType::SByte)),
+                    tpe: SType::coll(SType::SByte),
                     pos: 0,
                 }),
                 name: "++".to_string(),
                 args: vec![TypedExpr::Constant {
                     value: ConstPayload::ByteColl(vec![3, 4]),
-                    tpe: SType::SColl(Box::new(SType::SByte)),
+                    tpe: SType::coll(SType::SByte),
                     pos: 0,
                 }],
                 tpe: SType::NoType,

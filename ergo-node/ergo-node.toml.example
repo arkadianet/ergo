@@ -5,6 +5,8 @@ network = "mainnet"
 # data_dir = "./ergo-data"  # default
 
 [node]
+# Peers see "ergo-rust" with the release of this node, such as ergo-rust/0.18.0.
+# Any other name is announced as it is.
 agent_name = "ergo-rust"
 node_name = "my-ergo-node"
 
@@ -196,7 +198,7 @@ peer_details.reverse_dns = false
 # max_tx_size_bytes = 98304  # matches Scala maxTransactionSize
 # max_tx_cost = 4900000      # matches Scala mainnet.conf maxTransactionCost
 # ibd_gate_block_lag = 10   # auto-pause mempool when > N blocks behind tip
-# rebroadcast_count = 3      # surviving unconfirmed txs re-advertised per tip-change recheck (Scala MempoolAuditor rebroadcastCount); 0 disables
+# rebroadcast_count = 3      # unconfirmed txs advertised again after each block, with their unconfirmed parents; 0 disables
 
 # Anti-DoS validation-cost budgets, per block. Node-local policy only —
 # they bound how much script evaluation the node will do, and never affect
@@ -208,7 +210,7 @@ peer_details.reverse_dns = false
 # Set the reserve to 0 for one shared pool (the pre-0.6 behaviour).
 # When set explicitly, per_peer must be <= global and the reserve <= 4x global.
 # global_cost_budget = 12000000        # the shared pool, per block
-# per_peer_cost_budget = 10000000      # a single peer's share of it
+# per_peer_cost_budget = 10000000      # one peer address's share of it
 # local_reserved_cost_budget = 4900000 # local-only slice; = one max_tx_cost
 
 # Invalidated-tx memory. Matches Scala invalidModifiersCacheSize /
