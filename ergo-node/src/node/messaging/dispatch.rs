@@ -35,6 +35,7 @@
 //! the cost of a slightly cheaper trickle.
 
 use crate::node::section_serving::{servable_section, serving_sentinel};
+use std::collections::HashSet;
 use std::time::Instant;
 
 use ergo_p2p::handshake::PeerSpec;
@@ -45,7 +46,7 @@ use ergo_p2p::throttle::LimiterVerdict;
 use ergo_p2p::types::{InvData, ModifierTypeId, ModifiersData};
 use ergo_primitives::digest::Digest32;
 use ergo_state::{ChainStateRead, HeaderSectionStore};
-use ergo_sync::coordinator::{Action, TxSource};
+use ergo_sync::coordinator::{Action, TxDelivery, TxSource};
 use tracing::{debug, info, warn};
 
 use super::super::{
@@ -865,11 +866,20 @@ fn handle_modifier_batch(
             // while the substituted bytes ride through under a false
             // identity. Mirrors the `verify_section_modifier_id`
             // check already applied to section types below.
+            //
+            // It was this peer's one answer for the id: another announcer is
+            // asked next.
             if expected
                 && bytes.len() <= max_size
                 && !claimed_tx_id_matches(&mod_id, &bytes, script_version)
             {
                 note_refused(state, type_id, &mod_id, &peer, now);
+                state.coordinator.on_transaction_outcome(
+                    peer,
+                    &mod_id,
+                    TxDelivery::TryAnotherPeer,
+                    now,
+                );
                 warn!(
                     peer = %peer,
                     modifier_id = %hex::encode(mod_id),
@@ -1228,15 +1238,17 @@ fn note_chunk_answer(
     message::deserialize_utxo_chunk(payload)
 }
 
-/// How many bytes of a frame answer requests this node sent to `peer`.
+/// How many bytes of a frame answer requests this node sent to `peer`. An id
+/// that comes more than once counts the first time.
 fn asked_bytes(state: &NodeState, peer: &PeerId, code: u8, payload: &[u8]) -> usize {
     match code {
         message::CODE_MODIFIER => {
             let delivery = state.coordinator.delivery();
             message::modifier_entries(payload).map_or(0, |(type_id, entries)| {
+                let mut seen = HashSet::with_capacity(entries.len());
                 entries
                     .iter()
-                    .filter(|(id, _)| delivery.owes(type_id, id, peer))
+                    .filter(|(id, _)| delivery.owes(type_id, id, peer) && seen.insert(*id))
                     .map(|(_, bytes)| bytes)
                     .sum()
             })

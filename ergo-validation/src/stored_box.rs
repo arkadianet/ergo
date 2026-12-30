@@ -22,44 +22,55 @@ use crate::tx::ge::validate_group_elements;
 /// <https://github.com/ergoplatform/ergo/blob/v6.0.8/src/main/scala/org/ergoplatform/nodeView/state/UtxoStateReader.scala#L122-L132>
 pub fn read_state_box(bytes: &[u8]) -> Option<ErgoBox> {
     let (read, points) = read_stored_ergo_box_with_points(bytes).ok()?;
+    are_valid_points(&points).then_some(read)
+}
+
+/// Whether [`validate_group_elements`] accepts the points of a box.
+fn are_valid_points(points: &[[u8; 33]]) -> bool {
     if points.len() < REMEMBERED_FROM {
         // The keys a spend needs are decoded here once: the decoder remembers
         // them.
-        return validate_group_elements(&points).is_ok().then_some(read);
+        return validate_group_elements(points).is_ok();
     }
-    let checked = CheckedBoxes::shared();
-    let hash = *blake2b256(bytes).as_bytes();
-    if !checked.contains(&hash) {
-        validate_group_elements(&points).ok()?;
+    let checked = CheckedPoints::shared();
+    let hash = *blake2b256(points.as_flattened()).as_bytes();
+    if checked.contains(&hash) {
+        return true;
+    }
+    let valid = validate_group_elements(points).is_ok();
+    if valid {
         checked.insert(hash);
     }
-    Some(read)
+    valid
 }
 
-/// Points from which on a box is remembered in [`CheckedBoxes`]. Hashing its
-/// bytes takes less time than decoding this many.
+/// Number of points from which on they are remembered in [`CheckedPoints`].
+/// Hashing them takes less time than decoding them.
 const REMEMBERED_FROM: usize = 4;
 
-/// Parts of [`CheckedBoxes`], each with its own lock.
+/// Parts of [`CheckedPoints`], each with its own lock.
 const CHECKED_PARTS: usize = 2048;
 
-/// Boxes remembered per part. Together 65,536 boxes, about two megabytes when
-/// full.
-const BOXES_PER_PART: usize = 32;
+/// Entries per part. Together 65,536, about two megabytes when full.
+const ENTRIES_PER_PART: usize = 32;
 
-/// Boxes whose points were checked, by the hash of their stored bytes.
+/// The points of boxes that were checked: one entry for all points of a box,
+/// in their order, by their hash.
 ///
-/// A table of fixed size: a box belongs to one part, and a full part gives up
-/// its oldest box for a new one. Only boxes with valid points are kept, so an
-/// answer from here is the answer of the check.
-struct CheckedBoxes {
+/// A table of fixed size: an entry belongs to one part, and a full part gives
+/// up its oldest entry for a new one. Only valid points are kept, so an answer
+/// from here is the answer of the check. Boxes with the same points share an
+/// entry, so an output read back when its transaction is validated
+/// ([`stored_outputs`](crate::tx::stored_outputs)) and the box read from the
+/// state later are checked once.
+struct CheckedPoints {
     /// Keyed per process.
     hasher: RandomState,
-    /// The oldest box of a part is at the front.
+    /// The oldest entry of a part is at the front.
     parts: Box<[Mutex<VecDeque<[u8; 32]>>]>,
 }
 
-impl CheckedBoxes {
+impl CheckedPoints {
     fn new(parts: usize) -> Self {
         Self {
             hasher: RandomState::new(),
@@ -68,13 +79,13 @@ impl CheckedBoxes {
     }
 
     fn shared() -> &'static Self {
-        static CHECKED: OnceLock<CheckedBoxes> = OnceLock::new();
+        static CHECKED: OnceLock<CheckedPoints> = OnceLock::new();
         CHECKED.get_or_init(|| Self::new(CHECKED_PARTS))
     }
 
     fn part(&self, hash: &[u8; 32]) -> MutexGuard<'_, VecDeque<[u8; 32]>> {
         let at = self.hasher.hash_one(hash) as usize % self.parts.len();
-        // A part holds hashes of checked boxes only, also after a panic.
+        // A part holds hashes of checked points only, also after a panic.
         self.parts[at]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -86,11 +97,11 @@ impl CheckedBoxes {
 
     fn insert(&self, hash: [u8; 32]) {
         let mut part = self.part(&hash);
-        // Two threads can check the same box at the same time.
+        // Two threads can check the same points at the same time.
         if part.contains(&hash) {
             return;
         }
-        if part.len() == BOXES_PER_PART {
+        if part.len() == ENTRIES_PER_PART {
             part.pop_front();
         }
         part.push_back(hash);
@@ -98,13 +109,15 @@ impl CheckedBoxes {
 }
 
 /// Whether the node relays and mines a transaction that creates `output`: the
-/// box is [within the relay limits](ergo_ser::ergo_box::ErgoBoxCandidate::within_relay_limits)
-/// and reads from its stored bytes as a box with the same id.
+/// box is [within the relay limits](ergo_ser::ergo_box::ErgoBoxCandidate::within_relay_limits),
+/// its [registers hold values](ergo_ser::ergo_box::ErgoBoxCandidate::registers_hold_values),
+/// and it reads from its stored bytes as a box with the same id.
 ///
 /// Local policy, at every height. For blocks, see
 /// [`stored_outputs`](crate::tx::stored_outputs).
 pub fn is_relayable_output(output: &ErgoBox) -> bool {
     output.candidate.within_relay_limits()
+        && output.candidate.registers_hold_values()
         && output.bytes().is_ok_and(|bytes| {
             read_state_box(&bytes)
                 .is_some_and(|read| read.box_id().is_ok_and(|id| id == blake2b256(&bytes)))
@@ -130,16 +143,21 @@ mod tests {
         stored("0008d3", &format!("0113{count:02x}{}", points.concat()))
     }
 
+    /// Whether these points are remembered.
+    fn is_remembered(points: &[String]) -> bool {
+        let points = hex::decode(points.concat()).unwrap();
+        CheckedPoints::shared().contains(blake2b256(&points).as_bytes())
+    }
+
     #[test]
     fn a_box_with_many_points_reads_the_same_every_time() {
         let points = vec![POINT.to_owned(); REMEMBERED_FROM];
         let bytes = stored_with_points(&points);
-        let hash = *blake2b256(&bytes).as_bytes();
         let first = read_state_box(&bytes).expect("valid points");
-        assert!(CheckedBoxes::shared().contains(&hash));
+        assert!(is_remembered(&points));
         let again = read_state_box(&bytes).expect("valid points");
         assert_eq!(first, again);
-        assert_eq!(*first.box_id().unwrap().as_bytes(), hash);
+        assert_eq!(first.box_id().unwrap(), blake2b256(&bytes));
     }
 
     #[test]
@@ -151,43 +169,46 @@ mod tests {
             for _ in 0..2 {
                 assert!(read_state_box(&bytes).is_none());
             }
-            assert!(!CheckedBoxes::shared().contains(blake2b256(&bytes).as_bytes()));
+            assert!(!is_remembered(&points));
         }
     }
 
     #[test]
-    fn bytes_after_the_box_are_remembered_on_their_own() {
-        let mut bytes = stored_with_points(&vec![POINT.to_owned(); REMEMBERED_FROM]);
-        let id = read_state_box(&bytes).unwrap().box_id().unwrap();
-        bytes.push(0);
-        for _ in 0..2 {
-            assert_eq!(read_state_box(&bytes).unwrap().box_id().unwrap(), id);
+    fn boxes_with_the_same_points_keep_their_own_ids() {
+        let points = vec![POINT.to_owned(); REMEMBERED_FROM + 1];
+        let mut bytes = stored_with_points(&points);
+        for index in 0..3 {
+            *bytes.last_mut().unwrap() = index;
+            let read = read_state_box(&bytes).expect("valid points");
+            assert_eq!(read.index, u16::from(index));
+            assert_eq!(read.box_id().unwrap(), blake2b256(&bytes));
         }
+        assert!(is_remembered(&points));
     }
 
     #[test]
-    fn a_full_part_gives_up_its_oldest_box() {
-        let table = CheckedBoxes::new(1);
+    fn a_full_part_gives_up_its_oldest_entry() {
+        let table = CheckedPoints::new(1);
         let hash = |n: usize| *blake2b256(&n.to_be_bytes()).as_bytes();
-        for n in 0..BOXES_PER_PART {
+        for n in 0..ENTRIES_PER_PART {
             assert!(!table.contains(&hash(n)));
             table.insert(hash(n));
             table.insert(hash(n));
         }
-        assert!((0..BOXES_PER_PART).all(|n| table.contains(&hash(n))));
-        table.insert(hash(BOXES_PER_PART));
+        assert!((0..ENTRIES_PER_PART).all(|n| table.contains(&hash(n))));
+        table.insert(hash(ENTRIES_PER_PART));
         assert!(!table.contains(&hash(0)));
-        assert!((1..=BOXES_PER_PART).all(|n| table.contains(&hash(n))));
-        assert_eq!(table.part(&hash(0)).len(), BOXES_PER_PART);
+        assert!((1..=ENTRIES_PER_PART).all(|n| table.contains(&hash(n))));
+        assert_eq!(table.part(&hash(0)).len(), ENTRIES_PER_PART);
     }
 
     #[test]
-    fn a_table_filled_to_six_tenths_keeps_nearly_every_box() {
-        let table = CheckedBoxes::new(CHECKED_PARTS);
-        let boxes = CHECKED_PARTS * BOXES_PER_PART * 6 / 10;
+    fn a_table_filled_to_six_tenths_keeps_nearly_every_entry() {
+        let table = CheckedPoints::new(CHECKED_PARTS);
+        let entries = CHECKED_PARTS * ENTRIES_PER_PART * 6 / 10;
         let hash = |n: usize| *blake2b256(&n.to_be_bytes()).as_bytes();
-        (0..boxes).for_each(|n| table.insert(hash(n)));
-        let kept = (0..boxes).filter(|n| table.contains(&hash(*n))).count();
-        assert!(kept * 100 >= boxes * 98, "{kept} of {boxes}");
+        (0..entries).for_each(|n| table.insert(hash(n)));
+        let kept = (0..entries).filter(|n| table.contains(&hash(*n))).count();
+        assert!(kept * 100 >= entries * 98, "{kept} of {entries}");
     }
 }

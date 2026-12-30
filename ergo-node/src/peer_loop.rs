@@ -47,6 +47,12 @@ pub enum PeerEvent {
     ConnectFailed {
         addr: SocketAddr,
     },
+    /// The peer sent as many bytes as a handshake may have, and they do not
+    /// read as one. It is dropped like after [`Self::ConnectFailed`], with a
+    /// penalty.
+    HandshakeUnreadable {
+        addr: SocketAddr,
+    },
     /// A peer dialed our listener. The action loop must call
     /// `register_inbound` to apply per-IP / per-subnet / max-inbound
     /// limits, then either spawn `accept_task` with the moved stream
@@ -306,7 +312,7 @@ pub async fn accept_task(
 
 async fn emit_handshake_outcome(
     addr: SocketAddr,
-    result: Result<(PeerSpec, u64, Connection), String>,
+    result: Result<(PeerSpec, u64, Connection), HandshakeError>,
     event_tx: &mpsc::Sender<PeerEvent>,
     role: &str,
 ) {
@@ -323,7 +329,11 @@ async fn emit_handshake_outcome(
         }
         Err(e) => {
             debug!(peer = %addr, role = role, error = %e, "handshake failed");
-            let _ = event_tx.send(PeerEvent::ConnectFailed { addr }).await;
+            let event = match e {
+                HandshakeError::Unreadable(_) => PeerEvent::HandshakeUnreadable { addr },
+                HandshakeError::Connection(_) => PeerEvent::ConnectFailed { addr },
+            };
+            let _ = event_tx.send(event).await;
         }
     }
 }
@@ -371,6 +381,20 @@ pub async fn inbound_listener_task(bind_addr: SocketAddr, event_tx: mpsc::Sender
     }
 }
 
+/// Bytes after which a handshake that does not read is given up.
+const MAX_HANDSHAKE_BYTES: usize = 8096;
+
+/// Why a handshake failed.
+#[derive(Debug, thiserror::Error)]
+enum HandshakeError {
+    /// The connection ended or took too long.
+    #[error("{0}")]
+    Connection(String),
+    /// [`MAX_HANDSHAKE_BYTES`] arrived that do not read as a handshake.
+    #[error("parse handshake: {0}")]
+    Unreadable(String),
+}
+
 /// Bidirectional handshake on an established stream. Used by both
 /// outbound (`do_dial`) and inbound (`accept_task`) paths.
 ///
@@ -384,7 +408,8 @@ async fn do_handshake(
     magic: [u8; 4],
     our_handshake: &Handshake,
     deadline: Duration,
-) -> Result<(PeerSpec, u64, Connection), String> {
+) -> Result<(PeerSpec, u64, Connection), HandshakeError> {
+    let failed = HandshakeError::Connection;
     // Single ABSOLUTE deadline for the whole handshake (send + read), matching
     // Scala's `scheduleOnce(handshakeTimeout)` in PeerConnectionHandler. The old
     // per-read 30s timer was reset by every byte, so a slow-loris peer trickling
@@ -396,7 +421,7 @@ async fn do_handshake(
         stream
             .write_all(&hs_bytes)
             .await
-            .map_err(|e| format!("send handshake: {e}"))?;
+            .map_err(|e| failed(format!("send handshake: {e}")))?;
 
         // Read peer's handshake as raw bytes. The TCP read may also contain
         // the start of subsequent framed messages — we must not discard those.
@@ -407,10 +432,10 @@ async fn do_handshake(
             let n = stream
                 .read(&mut buf[total_read..])
                 .await
-                .map_err(|e| format!("read handshake: {e}"))?;
+                .map_err(|e| failed(format!("read handshake: {e}")))?;
 
             if n == 0 {
-                return Err("connection closed during handshake".to_string());
+                return Err(failed("connection closed during handshake".to_string()));
             }
             total_read += n;
 
@@ -420,13 +445,13 @@ async fn do_handshake(
                     let conn = Connection::new_with_buffer(stream, magic, leftover);
                     return Ok((hs.peer_spec, hs.time, conn));
                 }
-                Err(_) if total_read < 8096 => continue,
-                Err(e) => return Err(format!("parse handshake: {e}")),
+                Err(_) if total_read < MAX_HANDSHAKE_BYTES => continue,
+                Err(e) => return Err(HandshakeError::Unreadable(e.to_string())),
             }
         }
     })
     .await
-    .map_err(|_| "handshake deadline exceeded".to_string())?
+    .map_err(|_| failed("handshake deadline exceeded".to_string()))?
 }
 
 /// How long the first message to a peer of this version waits, unless the peer
@@ -661,6 +686,7 @@ mod tests {
                 size_of::<(SocketAddr, PeerSpec, u64, Box<Connection>)>(),
             ),
             ("ConnectFailed", size_of::<SocketAddr>()),
+            ("HandshakeUnreadable", size_of::<SocketAddr>()),
             ("InboundConnect", size_of::<(SocketAddr, TcpStream)>()),
             (
                 "Disconnected",
@@ -1006,7 +1032,10 @@ mod tests {
         drip.abort();
 
         match result {
-            Err(e) => assert!(e.contains("deadline"), "expected deadline error, got: {e}"),
+            Err(HandshakeError::Connection(e)) => {
+                assert!(e.contains("deadline"), "expected deadline error, got: {e}")
+            }
+            Err(e) => panic!("expected deadline error, got: {e}"),
             Ok(_) => panic!("trickling peer should not complete a handshake"),
         }
         // It must actually wait for the deadline rather than failing instantly.
@@ -1014,6 +1043,56 @@ mod tests {
             elapsed >= deadline,
             "returned before deadline: {elapsed:?} < {deadline:?}",
         );
+    }
+
+    /// Bytes that are no handshake end the connection once a handshake could
+    /// not be longer; fewer say nothing about the peer.
+    #[tokio::test]
+    async fn only_a_handshake_of_full_size_is_unreadable() {
+        use ergo_p2p::handshake::{PeerSpec, Version};
+        let our = Handshake {
+            time: 1_700_000_000_000,
+            peer_spec: PeerSpec {
+                agent_name: "ergo-rust/test".into(),
+                version: Version {
+                    major: 5,
+                    minor: 0,
+                    patch: 13,
+                },
+                node_name: "t".into(),
+                declared_address: None,
+                features: vec![],
+            },
+        };
+        for (sent, full_size) in [
+            (MAX_HANDSHAKE_BYTES - 1, false),
+            (MAX_HANDSHAKE_BYTES, true),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (server, addr) = listener.accept().await.unwrap();
+            let (event_tx, mut events) = mpsc::channel(1);
+            let accepted = tokio::spawn(accept_task(
+                addr,
+                server,
+                MAINNET_MAGIC,
+                our.clone(),
+                event_tx,
+            ));
+            client.write_all(&vec![0xFF; sent]).await.unwrap();
+            if !full_size {
+                client.shutdown().await.unwrap();
+            }
+            let event = events.recv().await.unwrap();
+            assert_eq!(
+                matches!(event, PeerEvent::HandshakeUnreadable { addr: a } if a == addr),
+                full_size
+            );
+            assert_eq!(matches!(event, PeerEvent::ConnectFailed { .. }), !full_size);
+            accepted.await.unwrap();
+        }
     }
 
     /// M-5 accounting: a metered payload holds exactly its byte length

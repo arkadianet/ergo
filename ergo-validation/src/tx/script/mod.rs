@@ -46,6 +46,7 @@ use ergo_ser::ergo_box::ErgoBox;
 use ergo_ser::transaction::Transaction;
 use ergo_sigma::evaluator::{EvalBox, EvalError, EvalHeader, ReductionContext};
 use ergo_sigma::reduce::{verify_spending_proof_with_context_and_cost, VerifySpendingError};
+use ergo_sigma::verify::SigmaVerifyError;
 
 use crate::block::SharedBoxValues;
 use crate::error::ValidationError;
@@ -70,7 +71,7 @@ use storage_rent_check::{
 /// A local script policy limit (`EvalError::SigmaTreeDepthPolicy`,
 /// `EvalError::EvalDepthPolicy`, `EvalError::AvlProofHeightPolicy`,
 /// `EvalError::TypeSizePolicy`, `EvalError::WorkPolicy`,
-/// `EvalError::MemoryPolicy`) maps to
+/// `EvalError::MemoryPolicy`, `SigmaVerifyError::ProofLengthPolicy`) maps to
 /// `ValidationError::ScriptPolicy`, so callers can tell a policy decline from
 /// an invalid script.
 pub(crate) fn classify_verify_error(
@@ -92,6 +93,12 @@ pub(crate) fn classify_verify_error(
             index: input_index,
             reason: policy.to_string(),
         },
+        VerifySpendingError::Verification(policy @ SigmaVerifyError::ProofLengthPolicy { .. }) => {
+            ValidationError::ScriptPolicy {
+                index: input_index,
+                reason: policy.to_string(),
+            }
+        }
         other => ValidationError::ScriptError {
             index: input_index,
             reason: other.to_string(),

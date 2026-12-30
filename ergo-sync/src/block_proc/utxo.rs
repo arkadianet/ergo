@@ -2,25 +2,28 @@
 //! apply to the AVL+ box arena. Transaction application remains separate
 //! from the digest path in [`super::digest`].
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tracing::debug;
 
-use ergo_primitives::digest::{blake2b256, ModifierId};
+use ergo_primitives::digest::{blake2b256, Digest32, ModifierId};
 use ergo_primitives::reader::VlqReader;
 use ergo_primitives::writer::VlqWriter;
 use ergo_ser::ad_proofs::{read_ad_proofs, write_ad_proofs, ADProofs};
-use ergo_ser::block_transactions::read_block_transactions_with_group_elements;
-use ergo_ser::extension::read_extension;
-use ergo_ser::header::read_header;
+use ergo_ser::block_transactions::{
+    read_block_transactions_with_group_elements, BlockTransactions,
+};
+use ergo_ser::extension::{read_extension, Extension};
+use ergo_ser::header::{read_header, Header};
 use ergo_ser::modifier_id::{compute_section_id, ExpectedSections, TYPE_AD_PROOFS, TYPE_EXTENSION};
 use ergo_state::store::{StateError, StateStore};
 use ergo_validation::block::{
-    validate_full_block_parallel_with_group_elements, BlockValidationContext,
+    validate_full_block_parallel_with_group_elements, BlockValidationContext, BlockValidationError,
 };
 use ergo_validation::context::ProtocolParams;
 use ergo_validation::header::CheckedHeader;
 use ergo_validation::voting::validate_epoch_extension;
+use ergo_validation::ValidationError;
 
 use crate::perf::BlockPerfCounters;
 
@@ -83,10 +86,11 @@ pub(super) fn process_block_utxo(
     reemission: Option<&ergo_validation::ReemissionRuleInputs>,
     perf: Option<&BlockPerfCounters>,
 ) -> Result<ProcessedBlock, BlockProcessError> {
-    let mut run = |unproven: Option<&mut bool>| {
+    let block = StoredBlock::load(store, header_id)?;
+    let run = |store: &mut StateStore, unproven: Option<&mut bool>| {
         run_block_utxo(
             store,
-            header_id,
+            &block,
             cached_last_headers,
             script_validation_checkpoint,
             reemission,
@@ -95,15 +99,20 @@ pub(super) fn process_block_utxo(
         )
     };
     let mut unproven = false;
-    let result = run(Some(&mut unproven));
+    let result = run(store, Some(&mut unproven));
     match result {
         // The block's proof was not looked at, and it is checked before all
-        // that failed here. Start over in that order: a block is refused only
-        // after its proof was built from the parent state, and for the first
-        // reason that applies.
+        // that failed here: a block is refused only after its proof was built
+        // from the parent state, and for the first reason that applies.
+        Err(error) if unproven && verdict_stands(store, &error) => {
+            block.regenerate_proof(store)?;
+            Err(error)
+        }
+        // The changes could not be applied, or something could not be read.
+        // Start over in that order.
         Err(error) if unproven => {
             debug!(%error, "checking the block a second time");
-            let result = run(None);
+            let result = run(store, None);
             if result.is_ok() {
                 tracing::error!(
                     header_id = %hex::encode(header_id),
@@ -117,79 +126,155 @@ pub(super) fn process_block_utxo(
     }
 }
 
+/// Whether another validation of the block would end with this error. A failed
+/// read of the state looks like a missing box, so such a box is looked up again.
+fn verdict_stands(store: &StateStore, error: &BlockProcessError) -> bool {
+    let error = match error {
+        BlockProcessError::Validation(error)
+        | BlockProcessError::TransactionValidation { source: error, .. } => error,
+        BlockProcessError::EpochExtension(_) => return true,
+        _ => return false,
+    };
+    let BlockValidationError::Transaction { error, .. } = error else {
+        return true;
+    };
+    match error {
+        ValidationError::InputBoxNotFound { box_id }
+        | ValidationError::DataInputBoxNotFound { box_id } => hex::decode(box_id)
+            .ok()
+            .and_then(|id| id.try_into().ok())
+            .is_some_and(|id: [u8; 32]| store.get_box(&Digest32::from_bytes(id)).is_none()),
+        _ => true,
+    }
+}
+
+/// A block's header and sections as stored.
+struct StoredBlock {
+    header_id: [u8; 32],
+    header_bytes: Vec<u8>,
+    header: Header,
+    expected: ExpectedSections,
+    transactions: BlockTransactions,
+    /// The curve points of each transaction, noted while it was read.
+    group_elements: Vec<Vec<[u8; 33]>>,
+    extension: Extension,
+    started: Instant,
+    header_time: Duration,
+    sections_time: Duration,
+}
+
+impl StoredBlock {
+    fn load(store: &StateStore, header_id: &[u8; 32]) -> Result<Self, BlockProcessError> {
+        let started = Instant::now();
+        let header_bytes = store
+            .get_header(header_id)?
+            .ok_or(BlockProcessError::HeaderNotFound { id: *header_id })?;
+        let header_id_computed = *blake2b256(&header_bytes).as_bytes();
+        if header_id_computed != *header_id {
+            return Err(BlockProcessError::Deserialize(format!(
+                "stored header_id {} does not match blake2b256 of header bytes {}",
+                hex::encode(header_id),
+                hex::encode(header_id_computed),
+            )));
+        }
+        let mut r = VlqReader::new(&header_bytes);
+        let header = read_header(&mut r)
+            .map_err(|e| BlockProcessError::Deserialize(format!("header: {e:?}")))?;
+        tracing::Span::current().record("height", header.height);
+        let header_time = started.elapsed();
+
+        let sections_started = Instant::now();
+        let expected = ExpectedSections::from_header(
+            header_id,
+            header.transactions_root.as_bytes(),
+            header.extension_root.as_bytes(),
+            header.ad_proofs_root.as_bytes(),
+        );
+        let bt_bytes = store.get_block_section(&expected.transactions_id)?.ok_or(
+            BlockProcessError::SectionNotFound {
+                type_id: 102,
+                modifier_id: expected.transactions_id,
+            },
+        )?;
+        let mut r = VlqReader::new(&bt_bytes);
+        let (transactions, group_elements) = read_block_transactions_with_group_elements(&mut r)
+            .map_err(|e| BlockProcessError::Deserialize(format!("block_transactions: {e:?}")))?;
+        let ext_bytes = store.get_block_section(&expected.extension_id)?.ok_or(
+            BlockProcessError::SectionNotFound {
+                type_id: 108,
+                modifier_id: expected.extension_id,
+            },
+        )?;
+        let mut r = VlqReader::new(&ext_bytes);
+        let extension = read_extension(&mut r)
+            .map_err(|e| BlockProcessError::Deserialize(format!("extension: {e:?}")))?;
+        let sections_time = sections_started.elapsed();
+
+        Ok(Self {
+            header_id: *header_id,
+            header_bytes,
+            header,
+            expected,
+            transactions,
+            group_elements,
+            extension,
+            started,
+            header_time,
+            sections_time,
+        })
+    }
+
+    /// The AD proof of the block's transactions, built from the parent state
+    /// and equal to the one the header declares.
+    fn regenerate_proof(&self, store: &StateStore) -> Result<Vec<u8>, BlockProcessError> {
+        let proof = store
+            .regenerate_ad_proofs(&self.transactions.transactions)?
+            .1;
+        let computed_root = *blake2b256(&proof).as_bytes();
+        let declared_root = *self.header.ad_proofs_root.as_bytes();
+        if computed_root != declared_root {
+            return Err(BlockProcessError::AdProofsHashMismatch {
+                header_id: self.header_id,
+                declared_root,
+                computed_root,
+            });
+        }
+        Ok(proof)
+    }
+}
+
 /// One pass over a block. With `unproven`, the AD proof is checked while the
 /// block's changes are applied, which needs one walk over the tree in place of
 /// two. The flag is set while a failure says nothing about the proof.
-#[allow(clippy::too_many_arguments)]
 fn run_block_utxo(
     store: &mut StateStore,
-    header_id: &[u8; 32],
+    block: &StoredBlock,
     cached_last_headers: Option<&[CheckedHeader]>,
     script_validation_checkpoint: Option<(u32, [u8; 32])>,
     reemission: Option<&ergo_validation::ReemissionRuleInputs>,
     perf: Option<&BlockPerfCounters>,
     mut unproven: Option<&mut bool>,
 ) -> Result<ProcessedBlock, BlockProcessError> {
-    let t_total = Instant::now();
-
-    // 1. Load and parse header
-    let t0 = Instant::now();
-    let header_bytes = store
-        .get_header(header_id)?
-        .ok_or(BlockProcessError::HeaderNotFound { id: *header_id })?;
-    let header_id_computed = *blake2b256(&header_bytes).as_bytes();
-    if header_id_computed != *header_id {
-        return Err(BlockProcessError::Deserialize(format!(
-            "stored header_id {} does not match blake2b256 of header bytes {}",
-            hex::encode(header_id),
-            hex::encode(header_id_computed),
-        )));
-    }
-    let mut r = VlqReader::new(&header_bytes);
-    let header = read_header(&mut r)
-        .map_err(|e| BlockProcessError::Deserialize(format!("header: {e:?}")))?;
-    tracing::Span::current().record("height", header.height);
+    #[cfg(test)]
+    tests::PASSES.with(|passes| passes.set(passes.get() + 1));
+    let StoredBlock {
+        header_id,
+        header_bytes,
+        header,
+        expected,
+        transactions: block_txs,
+        group_elements: tx_group_elements,
+        extension,
+        ..
+    } = block;
     let height = header.height;
-    let state_root = header.state_root;
-    let t_header = t0.elapsed();
-
-    // 2. Compute expected section IDs + load/parse sections
-    let t0 = Instant::now();
-    let expected = ExpectedSections::from_header(
-        &header_id_computed,
-        header.transactions_root.as_bytes(),
-        header.extension_root.as_bytes(),
-        header.ad_proofs_root.as_bytes(),
-    );
-
-    let bt_bytes = store.get_block_section(&expected.transactions_id)?.ok_or(
-        BlockProcessError::SectionNotFound {
-            type_id: 102,
-            modifier_id: expected.transactions_id,
-        },
-    )?;
-    let mut r = VlqReader::new(&bt_bytes);
-    let (block_txs, tx_group_elements) = read_block_transactions_with_group_elements(&mut r)
-        .map_err(|e| BlockProcessError::Deserialize(format!("block_transactions: {e:?}")))?;
-
-    let ext_bytes = store.get_block_section(&expected.extension_id)?.ok_or(
-        BlockProcessError::SectionNotFound {
-            type_id: 108,
-            modifier_id: expected.extension_id,
-        },
-    )?;
-    let mut r = VlqReader::new(&ext_bytes);
-    let extension = read_extension(&mut r)
-        .map_err(|e| BlockProcessError::Deserialize(format!("extension: {e:?}")))?;
-
-    let t_sections = t0.elapsed();
 
     // 3. Genesis block (height 1): no parent exists.
     let parent_id = *header.parent_id.as_bytes();
     if height == 1 && parent_id == [0u8; 32] {
-        store.apply_genesis(&header_id_computed, &state_root, &block_txs.transactions)?;
+        store.apply_genesis(header_id, &header.state_root, &block_txs.transactions)?;
         return Ok(ProcessedBlock {
-            header_id: header_id_computed,
+            header_id: *header_id,
             height,
             checked_header: None,
         });
@@ -203,7 +288,7 @@ fn run_block_utxo(
         ergo_state::store::AdProofsApplyPolicy::VerifyShipped => {
             let section_bytes = store.get_block_section(&expected.ad_proofs_id)?.ok_or(
                 BlockProcessError::AdProofsUnavailable {
-                    header_id: header_id_computed,
+                    header_id: *header_id,
                     ad_proofs_id: expected.ad_proofs_id,
                 },
             )?;
@@ -220,17 +305,17 @@ fn run_block_utxo(
                     reader.remaining()
                 )));
             }
-            if ad_proofs.header_id.as_bytes() != &header_id_computed {
+            if ad_proofs.header_id.as_bytes() != header_id {
                 return Err(BlockProcessError::Deserialize(format!(
                     "ADProofs section carries header_id {} but is filed under header {}",
                     hex::encode(ad_proofs.header_id.as_bytes()),
-                    hex::encode(header_id_computed),
+                    hex::encode(header_id),
                 )));
             }
             let computed_proof_hash = *blake2b256(&ad_proofs.proof_bytes).as_bytes();
             if computed_proof_hash != *header.ad_proofs_root.as_bytes() {
                 return Err(BlockProcessError::AdProofsHashMismatch {
-                    header_id: header_id_computed,
+                    header_id: *header_id,
                     declared_root: *header.ad_proofs_root.as_bytes(),
                     computed_root: computed_proof_hash,
                 });
@@ -238,7 +323,7 @@ fn run_block_utxo(
             store.verify_shipped_ad_proofs(
                 expected.ad_proofs_id,
                 &ad_proofs.proof_bytes,
-                &header,
+                header,
                 &block_txs.transactions,
             )?;
             unproven = None;
@@ -251,18 +336,8 @@ fn run_block_utxo(
             None
         }
         ergo_state::store::AdProofsApplyPolicy::Regenerate => {
-            let regenerated = store.regenerate_ad_proofs(&block_txs.transactions)?;
-            let regenerated_root = *blake2b256(&regenerated.1).as_bytes();
-            if regenerated_root != *header.ad_proofs_root.as_bytes() {
-                return Err(BlockProcessError::AdProofsHashMismatch {
-                    header_id: header_id_computed,
-                    declared_root: *header.ad_proofs_root.as_bytes(),
-                    computed_root: regenerated_root,
-                });
-            }
-            store
-                .keeps_ad_proofs(height, regenerated.1.len())
-                .then_some(regenerated.1)
+            let proof = block.regenerate_proof(store)?;
+            store.keeps_ad_proofs(height, proof.len()).then_some(proof)
         }
     };
 
@@ -298,8 +373,8 @@ fn run_block_utxo(
         // retry if apply fails for any non-validator reason.
         let trust_extension_settings = store.is_mode2_trust_first_epoch_armed();
         let mut outcome = validate_epoch_extension(
-            &extension,
-            &header,
+            extension,
+            header,
             store.active_params(),
             store.validation_settings(),
             &epoch_votes,
@@ -390,7 +465,7 @@ fn run_block_utxo(
         .get_header_meta(header_id)?
         .ok_or(BlockProcessError::HeaderNotFound { id: *header_id })?;
     let checked_header = CheckedHeader::from_persisted_parts(
-        &header_bytes,
+        header_bytes,
         *header_id,
         block_meta.pow_validity,
         block_meta.height,
@@ -530,10 +605,10 @@ fn run_block_utxo(
     );
     let checked_block = validate_full_block_parallel_with_group_elements(
         checked_header,
-        &block_txs,
-        &extension,
+        block_txs,
+        extension,
         &ctx,
-        &tx_group_elements,
+        tx_group_elements,
     )
     .map_err(|error| BlockProcessError::with_transactions(error, &block_txs.transactions))?;
     drop(reads);
@@ -545,7 +620,7 @@ fn run_block_utxo(
         write_ad_proofs(
             &mut writer,
             &ADProofs {
-                header_id: ModifierId::from_bytes(header_id_computed),
+                header_id: ModifierId::from_bytes(*header_id),
                 proof_bytes,
             },
         );
@@ -590,7 +665,7 @@ fn run_block_utxo(
     }
     let t_apply = t0.elapsed();
 
-    let t_total_elapsed = t_total.elapsed();
+    let t_total_elapsed = block.started.elapsed();
 
     if let Some(p) = perf {
         p.proof_ns.fetch_add(
@@ -599,8 +674,8 @@ fn run_block_utxo(
         );
         p.add_block(
             tx_count as u64,
-            t_header.as_nanos() as u64,
-            t_sections.as_nanos() as u64,
+            block.header_time.as_nanos() as u64,
+            block.sections_time.as_nanos() as u64,
             t_parent_ctx.as_nanos() as u64,
             t_validate.as_nanos() as u64,
             t_apply.as_nanos() as u64,
@@ -613,8 +688,8 @@ fn run_block_utxo(
             height,
             tx_count,
             total_ms = t_total_elapsed.as_secs_f64() * 1000.0,
-            hdr_ms = t_header.as_secs_f64() * 1000.0,
-            sec_ms = t_sections.as_secs_f64() * 1000.0,
+            hdr_ms = block.header_time.as_secs_f64() * 1000.0,
+            sec_ms = block.sections_time.as_secs_f64() * 1000.0,
             proof_ms = t_proof.as_secs_f64() * 1000.0,
             pctx_ms = t_parent_ctx.as_secs_f64() * 1000.0,
             validate_ms = t_validate.as_secs_f64() * 1000.0,
@@ -625,7 +700,7 @@ fn run_block_utxo(
 
     let (validated_header, _) = checked_block.into_parts();
     Ok(ProcessedBlock {
-        header_id: header_id_computed,
+        header_id: *header_id,
         height,
         checked_header: Some(validated_header),
     })
@@ -647,6 +722,15 @@ mod tests {
     // ----- helpers -----
 
     const VEC_DIR: &str = "../test-vectors/mainnet";
+
+    thread_local! {
+        /// Passes over a block since the last [`passes`], on this thread.
+        pub(super) static PASSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    fn passes() -> u32 {
+        PASSES.with(|passes| passes.replace(0))
+    }
 
     #[derive(serde::Deserialize)]
     struct GenesisBoxJson {
@@ -1257,17 +1341,21 @@ mod tests {
     }
 
     /// Store block 2 with `tx` in place of its transaction and `proof_root`
-    /// (or the root of the proof `tx` has) in its header, and process it.
-    fn process_block_2_with(
+    /// (or the root of the proof `tx` has) in its header.
+    fn store_block_2_with(
         store: &mut StateStore,
         tx: ergo_ser::transaction::Transaction,
         proof_root: Option<[u8; 32]>,
-    ) -> (Result<ProcessedBlock, BlockProcessError>, ExpectedSections) {
-        use ergo_primitives::writer::VlqWriter;
-        use ergo_ser::block_transactions::{write_block_transactions, BlockTransactions};
-        use ergo_ser::extension::{write_extension, Extension, ExtensionField};
+    ) -> ([u8; 32], ExpectedSections) {
+        use ergo_ser::block_transactions::write_block_transactions;
+        use ergo_ser::extension::{write_extension, ExtensionField};
 
         let mut header = header_at(2);
+        let tx_id = ergo_ser::transaction::transaction_id(&tx).unwrap();
+        header.transactions_root = Digest32::from_bytes(ergo_crypto::merkle::transactions_root(
+            &[tx_id.as_bytes().as_slice()],
+            None,
+        ));
         let proof_root = proof_root.unwrap_or_else(|| {
             let proof = store
                 .regenerate_ad_proofs(std::slice::from_ref(&tx))
@@ -1276,50 +1364,60 @@ mod tests {
             *blake2b256(&proof).as_bytes()
         });
         header.ad_proofs_root = Digest32::from_bytes(proof_root);
-        let (header_bytes, header_id) = ergo_ser::header::serialize_header(&header).unwrap();
-        let header_id = *header_id.as_bytes();
-        store.store_header(&header_id, &header_bytes).unwrap();
+        let mut id = [0; 32];
+        for h in [header_at(1), header.clone()] {
+            let (bytes, header_id) = ergo_ser::header::serialize_header(&h).unwrap();
+            id = *header_id.as_bytes();
+            if store.get_header(&id).unwrap().is_some() {
+                continue;
+            }
+            let meta = ergo_state::chain::HeaderMeta {
+                parent_id: *h.parent_id.as_bytes(),
+                height: h.height,
+                cumulative_score: vec![h.height as u8],
+                pow_validity: 1,
+                timestamp: h.timestamp,
+            };
+            store
+                .store_validated_header(&id, &bytes, &meta, Some((h.height, vec![h.height as u8])))
+                .unwrap();
+        }
         let expected = ExpectedSections::from_header(
-            &header_id,
+            &id,
             header.transactions_root.as_bytes(),
             header.extension_root.as_bytes(),
             header.ad_proofs_root.as_bytes(),
         );
-        let mut writer = VlqWriter::new();
-        write_block_transactions(
-            &mut writer,
-            &BlockTransactions {
-                header_id: ModifierId::from_bytes(header_id),
-                transactions: vec![tx],
-            },
-        )
-        .unwrap();
-        store
-            .store_block_section(&expected.transactions_id, &writer.result())
-            .unwrap();
+        let header_id = ModifierId::from_bytes(id);
+        let mut transactions = VlqWriter::new();
+        let block = BlockTransactions {
+            header_id,
+            transactions: vec![tx],
+        };
+        write_block_transactions(&mut transactions, &block).unwrap();
         let mut value = vec![1];
         value.extend_from_slice(header.parent_id.as_bytes());
-        let mut writer = VlqWriter::new();
-        write_extension(
-            &mut writer,
-            &Extension {
-                header_id: ModifierId::from_bytes(header_id),
-                fields: vec![ExtensionField { key: [1, 0], value }],
-            },
-        )
-        .unwrap();
-        store
-            .store_block_section(&expected.extension_id, &writer.result())
-            .unwrap();
-        let result = process_block_utxo(
-            store,
-            &header_id,
-            &ProtocolParams::mainnet_default(),
-            None,
-            None,
-            None,
-            None,
-        );
+        let mut extension = VlqWriter::new();
+        let fields = vec![ExtensionField { key: [1, 0], value }];
+        write_extension(&mut extension, &Extension { header_id, fields }).unwrap();
+        for (section, bytes) in [
+            (expected.transactions_id, transactions.result()),
+            (expected.extension_id, extension.result()),
+        ] {
+            store.store_block_section(&section, &bytes).unwrap();
+        }
+        (id, expected)
+    }
+
+    /// Store the block of [`store_block_2_with`] and process it.
+    fn process_block_2_with(
+        store: &mut StateStore,
+        tx: ergo_ser::transaction::Transaction,
+        proof_root: Option<[u8; 32]>,
+    ) -> (Result<ProcessedBlock, BlockProcessError>, ExpectedSections) {
+        let (id, expected) = store_block_2_with(store, tx, proof_root);
+        let params = ProtocolParams::mainnet_default();
+        let result = process_block_utxo(store, &id, &params, None, None, None, None);
         (result, expected)
     }
 
@@ -1327,11 +1425,14 @@ mod tests {
     fn local_proof_validation_rejects_wrong_header_commitment() {
         let mut store = store_at_height_1();
         let parent_root = store.root_digest();
+        passes();
         let (result, expected) = process_block_2_with(&mut store, tx_at(2), Some([0xAA; 32]));
         assert!(
             matches!(result, Err(BlockProcessError::AdProofsHashMismatch { .. })),
             "{result:?}"
         );
+        // It failed while its changes were applied.
+        assert_eq!(passes(), 2);
         assert_eq!(store.height(), 1);
         assert_eq!(store.root_digest(), parent_root);
         assert!(store
@@ -1356,6 +1457,85 @@ mod tests {
             assert!(result.is_err());
             assert_eq!((store.height(), store.root_digest()), (1, parent_root));
         }
+    }
+
+    #[test]
+    fn a_failed_block_is_validated_once_and_gets_the_error_of_a_pass_that_starts_with_its_proof() {
+        use ergo_ser::input::DataInput;
+        use ergo_ser::transaction::Transaction;
+
+        fn absent() -> Digest32 {
+            Digest32::from_bytes([7; 32])
+        }
+        let changed = |change: fn(&mut Transaction)| {
+            let mut tx = tx_at(2);
+            change(&mut tx);
+            tx
+        };
+        let cases = [
+            ("no inputs", changed(|tx| tx.inputs.clear())),
+            ("no outputs", changed(|tx| tx.output_candidates.clear())),
+            ("value", changed(|tx| tx.output_candidates[0].value += 1)),
+            (
+                "script",
+                changed(|tx| {
+                    tx.output_candidates[0].value -= 1;
+                    tx.output_candidates[1].value += 1;
+                }),
+            ),
+            (
+                "data input that is not in the state",
+                changed(|tx| tx.data_inputs.push(DataInput { box_id: absent() })),
+            ),
+            (
+                "input that is not in the state",
+                changed(|tx| tx.inputs[0].box_id = absent()),
+            ),
+        ];
+        for (name, tx) in cases {
+            let own_proof = store_at_height_1()
+                .regenerate_ad_proofs(std::slice::from_ref(&tx))
+                .ok()
+                .map(|(_, proof)| *blake2b256(&proof).as_bytes());
+            for proof_root in [Some([0xAA; 32]), own_proof].into_iter().flatten() {
+                let mut store = store_at_height_1();
+                let parent_root = store.root_digest();
+                let (id, _) = store_block_2_with(&mut store, tx.clone(), Some(proof_root));
+                let params = ProtocolParams::mainnet_default();
+                passes();
+                let error = process_block_utxo(&mut store, &id, &params, None, None, None, None)
+                    .expect_err(name);
+                assert_eq!(passes(), 1, "{name}: {error}");
+
+                let block = StoredBlock::load(&store, &id).unwrap();
+                let proof_first = run_block_utxo(&mut store, &block, None, None, None, None, None)
+                    .expect_err(name);
+                assert_eq!(format!("{error:?}"), format!("{proof_first:?}"), "{name}");
+                assert_eq!((store.height(), store.root_digest()), (1, parent_root));
+            }
+        }
+    }
+
+    #[test]
+    fn a_box_that_can_be_read_again_takes_a_second_pass() {
+        let store = store_at_height_1();
+        let present = tx_at(2).inputs[0].box_id;
+        let missing = |id: &Digest32| BlockProcessError::TransactionValidation {
+            tx_id: [0; 32],
+            source: BlockValidationError::Transaction {
+                index: 0,
+                error: ValidationError::InputBoxNotFound {
+                    box_id: hex::encode(id.as_bytes()),
+                },
+            },
+        };
+        assert!(!verdict_stands(&store, &missing(&present)));
+        assert!(verdict_stands(
+            &store,
+            &missing(&Digest32::from_bytes([7; 32]))
+        ));
+        let storage = BlockProcessError::State(StateError::InternalInvariant { what: "read" });
+        assert!(!verdict_stands(&store, &storage));
     }
 
     #[test]

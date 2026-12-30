@@ -19,6 +19,7 @@
 - `src/traits.rs` — node-implemented reader/submit/admin/mempool/chain-params/wallet-chain traits + `Noop*` test impls; `PoolTxDetail` type alias.
 - `src/emission.rs` — Scala-compat `/emission/at/{height}` schedule view + `/emission/scripts` static P2S addresses; `EmissionSchedule` trait + `EmissionScriptsJson` type; public (no auth, mirrors Scala `EmissionApiRoute`).
 - `src/server/mod.rs` — transport entry points, infrastructure routes, shared node-service wiring, and final family-router merge.
+- `src/server/body_limit.rs` — the largest request body by route.
 - `src/server/services.rs` — per-node `ApiServices`, listener-owned background workers, retained shutdown joins, and the shared webhook blocking executor.
 - `src/v1/webhooks/{engine,blocking,worker,routes}.rs` — durable webhook state machine and storage trait, bounded off-runtime execution, signed outbound delivery, and operator management routes. The node supplies the private redb store; admitted delivery obligations survive restart, while source fanout remains best effort.
 - `src/server/scala_api.rs` — Scala API facade: compatibility reads/writes, extra index, retired wallet paths, mining, emission, script, utility, and Scala-auth routes.

@@ -50,7 +50,10 @@ pub(super) fn build_tree(
     rng: &mut dyn ProvingRng,
 ) -> Result<ProverTree, WalletError> {
     match prop {
-        SigmaBoolean::TrivialProp(_) => unreachable!("handled in prove_sigma"),
+        // `prove_sigma` answers for a constant at the root.
+        SigmaBoolean::TrivialProp(_) => Err(WalletError::TxBuild(
+            "nested trivial proposition is not in reduced normal form".into(),
+        )),
 
         SigmaBoolean::ProveDlog(ge) => {
             let pk = *ge.as_bytes();

@@ -2419,7 +2419,7 @@ async fn utxo_with_pool_by_ids_returns_only_resolved_boxes() {
 
 #[tokio::test]
 async fn utxo_with_pool_by_ids_answers_repeated_ids_once_and_caps_distinct_ids() {
-    let body = serde_json::json!(vec!["cc".repeat(32); 30_000]);
+    let body = serde_json::json!(vec!["cc".repeat(32); 3_000]);
     let (s, v) = json_post(build_compat_app(), "/utxo/withPool/byIds", &body).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v.as_array().expect("array").len(), 1);

@@ -222,13 +222,25 @@ async fn init_unlock_key_changes_and_lock_use_the_shared_engine() {
             Some(json!({"mnemonic":mnemonic})),
         )
     };
+    let check = || {
+        response(
+            &app,
+            Method::POST,
+            "/wallet/check",
+            Some(json!({"mnemonic":mnemonic,"mnemonicPass":""})),
+        )
+    };
     let (status, body) = verify().await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["reason"], "wallet_locked");
+    let (status, body) = check().await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["reason"], "wallet_locked");
     unlock(&app).await;
-    let (status, body) = verify().await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, json!({"matched":true}));
+    for (status, body) in [verify().await, check().await] {
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({"matched":true}));
+    }
     let (status, derived) = response(
         &app,
         Method::POST,

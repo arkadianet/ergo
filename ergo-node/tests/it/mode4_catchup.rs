@@ -34,6 +34,9 @@ use tokio::sync::mpsc;
 
 const WAIT: Duration = Duration::from_secs(30);
 
+/// A private network: on mainnet no snapshot is taken at height 9.
+const MAGIC: [u8; 4] = [9, 0, 0, 9];
+
 struct Chain {
     headers: Vec<(Header, [u8; 32], Vec<u8>)>,
     sections: HashMap<[u8; 32], (u8, Vec<u8>)>,
@@ -189,11 +192,7 @@ async fn handshake(mut stream: TcpStream) -> Connection {
         assert!(n > 0, "peer closed during handshake");
         total += n;
         if let Ok((_, consumed)) = deserialize_handshake_with_consumed(&buffer[..total]) {
-            return Connection::new_with_buffer(
-                stream,
-                ergo_p2p::framing::MAINNET_MAGIC,
-                buffer[consumed..total].to_vec(),
-            );
+            return Connection::new_with_buffer(stream, MAGIC, buffer[consumed..total].to_vec());
         }
     }
 }
@@ -309,6 +308,9 @@ async fn mode4_snapshot_waits_for_real_header_catchup_installs_applies_and_resta
         ));
     }
     let mut config = common::make_test_config(target.path().to_path_buf());
+    let spec = Arc::make_mut(&mut config.chain_spec);
+    spec.network_params.magic = MAGIC;
+    spec.reemission = None;
     config.utxo_bootstrap = true;
     config.nipopow_bootstrap = true;
     config.blocks_to_keep = 250;

@@ -47,6 +47,10 @@ use ergo_primitives::digest::ADDigest;
 /// that a slow-but-honest peer gets a fair chance.
 pub const MANIFEST_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a snapshot whose chunks did not arrive is left aside, so that
+/// peers can offer another one.
+pub const SNAPSHOT_REST: Duration = Duration::from_secs(2 * 60);
+
 /// Outcome of comparing a peer-supplied `manifest_id` against the
 /// header chain's `state_root` at the snapshot height. `Ok(())`
 /// means the peer's manifest is trustworthy — the trees the peer
@@ -239,6 +243,8 @@ pub struct SnapshotBootstrap {
     /// Quorum threshold. Default = [`MIN_MANIFEST_VOTES`].
     quorum: usize,
     rejected: HashSet<PeerVote>,
+    /// A snapshot left aside until then ([`Self::rest_current_manifest`]).
+    resting: Option<(PeerVote, Instant)>,
     /// Supplier exclusions survive reconnects and re-advertisements for this epoch.
     excluded_suppliers: HashMap<PeerVote, HashSet<PeerId>>,
     manifest_failures: HashMap<PeerVote, HashSet<PeerId>>,
@@ -302,6 +308,7 @@ impl SnapshotBootstrap {
             votes: HashMap::new(),
             quorum,
             rejected: HashSet::new(),
+            resting: None,
             excluded_suppliers: HashMap::new(),
             manifest_failures: HashMap::new(),
             retry_target: None,
@@ -715,6 +722,21 @@ impl SnapshotBootstrap {
         self.reopen_discovery_if_below_quorum();
     }
 
+    /// The chunks of the current manifest did not arrive: leave it aside for
+    /// `SNAPSHOT_REST` and ask every peer again for what it offers. Another
+    /// snapshot with a quorum is taken meanwhile; without one this is taken up
+    /// again afterwards.
+    pub fn rest_current_manifest(&mut self, now: Instant) {
+        self.resting = self
+            .latched_target()
+            .map(|target| (target, now + SNAPSHOT_REST));
+        self.retry_target = None;
+        self.pending_request = None;
+        self.verified = None;
+        self.recompute_selection();
+        self.reopen_discovery_if_below_quorum();
+    }
+
     /// Stop downloads after a local failure without rotating or blaming peers.
     pub fn halt(&mut self) {
         self.halted = true;
@@ -728,7 +750,13 @@ impl SnapshotBootstrap {
     /// `sync_tick` rotates to another voter (or falls back to
     /// `Querying` if the timeout dropped us below quorum).
     /// No-op when no request is pending.
+    ///
+    /// Also takes up a snapshot again that was left aside long enough.
     pub fn check_request_timeout(&mut self, now: Instant) {
+        if self.resting.is_some_and(|(_, until)| now >= until) {
+            self.resting = None;
+            self.recompute_selection();
+        }
         let Some(pending) = self.pending_request else {
             return;
         };
@@ -762,6 +790,7 @@ impl SnapshotBootstrap {
         self.selected = tally
             .into_iter()
             .filter(|(vote, count)| *count >= self.quorum && !self.rejected.contains(vote))
+            .filter(|(vote, _)| self.resting.is_none_or(|(resting, _)| resting != *vote))
             .map(|(vote, _)| vote)
             .max_by_key(|(h, _)| *h);
     }

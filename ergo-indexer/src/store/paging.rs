@@ -149,6 +149,8 @@ impl PageReader {
 /// Spills contain exactly SEGMENT_THRESHOLD entries. Unfiltered pages jump
 /// directly to their starting segment. Unspent pages scan in the requested
 /// direction, filtering before offset/limit and stopping once the page is full.
+/// They name a box once: a box that lists a token more than once has as many
+/// entries under it, one after the other.
 /// Only inspected rows are checked; this query is not a full history scrub.
 #[cfg(test)]
 fn collect_page(
@@ -204,6 +206,7 @@ fn collect_page_with_budget(
     // reserve memory proportional to the owner's complete history.
     let mut result = Vec::new();
     let mut scanned = 0u32;
+    let mut previous = None;
     while seg >= 0 && seg <= i64::from(count) {
         if unspent && scanned >= max_scan_rows {
             return Err(IndexerError::ScanLimitExceeded);
@@ -234,7 +237,7 @@ fn collect_page_with_budget(
                 }
                 scanned = scanned.saturating_add(1);
             }
-            if unspent && entry <= 0 {
+            if unspent && (entry <= 0 || previous.replace(entry) == Some(entry)) {
                 continue;
             }
             if skip != 0 {
@@ -370,6 +373,9 @@ mod tests {
                     if dir == SortDir::Desc {
                         expected.reverse();
                     }
+                    if unspent {
+                        expected.dedup();
+                    }
                     for offset in [0, 2, 255, 500, 513] {
                         let got = reader
                             .entries(owner, Page { offset, limit: 20 }, dir, unspent)
@@ -500,7 +506,7 @@ mod tests {
                 |_| {
                     reads += 1;
                     let mut entries = vec![-1; SEGMENT_THRESHOLD];
-                    entries[..5].copy_from_slice(&[0, 1, 1, 2, 3]);
+                    entries[..6].copy_from_slice(&[0, 1, 1, 2, 3, 4]);
                     Ok(entries)
                 },
             )
@@ -508,12 +514,30 @@ mod tests {
             assert_eq!(
                 got,
                 if dir == SortDir::Asc {
-                    vec![1, 2, 3]
+                    vec![2, 3, 4]
                 } else {
-                    vec![3, 2, 1]
+                    vec![4, 3, 2]
                 }
             );
             assert_eq!(reads, 1);
+        }
+    }
+
+    #[test]
+    fn unspent_pages_name_a_box_once() {
+        // Box 7 lists the token three times, across a spill and the head.
+        let mut spill = vec![-1; SEGMENT_THRESHOLD];
+        spill[SEGMENT_THRESHOLD - 3..].copy_from_slice(&[6, 7, 7]);
+        for (dir, expected) in [(SortDir::Asc, [6, 7, 8, 9]), (SortDir::Desc, [9, 8, 7, 6])] {
+            for offset in 0..5u32 {
+                for limit in 0..5u32 {
+                    let page = Page { offset, limit };
+                    let read = |_| Ok(spill.clone());
+                    let got = collect_page(&[7, 8, 9, 9], 1, page, dir, true, read).unwrap();
+                    let page = expected.iter().skip(offset as usize).take(limit as usize);
+                    assert_eq!(got, page.copied().collect::<Vec<_>>());
+                }
+            }
         }
     }
 

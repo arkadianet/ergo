@@ -22,6 +22,11 @@ pub const MAX_INFLIGHT_CHUNKS: usize = 16;
 /// slot is freed and re-tried against another quorum voter.
 pub const CHUNK_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Requests that time out in a row, without a chunk in between, before the
+/// download is given up ([`ChunkAssembly::is_stalled`]): fifteen minutes of
+/// silence on every slot.
+const MAX_MISSED_REQUESTS: usize = 30 * MAX_INFLIGHT_CHUNKS;
+
 /// Chunk-assembly state machine. Owns the bounded-inflight
 /// request set for a single bootstrap's chunk-download phase.
 ///
@@ -62,6 +67,8 @@ pub struct ChunkAssembly {
     inflight: HashMap<Digest32, ChunkRequestInflight>,
     /// Received bytes, validated by `on_chunk_received`.
     received: HashMap<Digest32, Vec<u8>>,
+    /// Requests that timed out since the last accepted chunk.
+    missed: usize,
     /// True after `take_chunks` is called. Subsequent state
     /// transitions are forbidden (the chunk-set was handed off).
     consumed: bool,
@@ -110,6 +117,7 @@ impl ChunkAssembly {
             expected_set,
             inflight: HashMap::new(),
             received: HashMap::new(),
+            missed: 0,
             consumed: false,
         }
     }
@@ -184,7 +192,14 @@ impl ChunkAssembly {
         }
         self.inflight.remove(&subtree_id);
         self.received.insert(subtree_id, bytes);
+        self.missed = 0;
         ChunkReceiveOutcome::Accepted
+    }
+
+    /// Whether the peers asked have not sent a chunk for so long that another
+    /// snapshot is worth looking for. Requests of peers that left do not count.
+    pub fn is_stalled(&self) -> bool {
+        self.missed >= MAX_MISSED_REQUESTS
     }
 
     /// Roll back in-flight chunk slots whose request is older than
@@ -210,6 +225,7 @@ impl ChunkAssembly {
         for id in &stale {
             self.inflight.remove(id);
         }
+        self.missed += stale.len();
         stale
     }
 

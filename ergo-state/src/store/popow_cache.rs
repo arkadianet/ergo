@@ -613,7 +613,29 @@ impl StateStore {
         m: u32,
         k: u32,
     ) -> Result<usize, StateError> {
-        let proof = self.prove_with_db(m, k, None)?;
+        self.cache_popow_proof(m, k, None)
+    }
+
+    /// Build and cache the proof whose last header is the best chain's at
+    /// `last_height`, or its newest one.
+    fn cache_popow_proof(
+        &mut self,
+        m: u32,
+        k: u32,
+        last_height: Option<u32>,
+    ) -> Result<usize, StateError> {
+        let suffix_head = match last_height {
+            None => None,
+            Some(last) => {
+                let height = (last + 1).saturating_sub(k);
+                let what = "NiPoPoW proof: no header at the height its suffix starts at";
+                Some(
+                    self.get_header_id_at_height(height)?
+                        .ok_or(StateError::InternalInvariantAt { what, height })?,
+                )
+            }
+        };
+        let proof = self.prove_with_db(m, k, suffix_head)?;
         let bytes = ergo_ser::popow_proof::serialize_nipopow_proof(&proof)
             .map_err(|e| StateError::Serialization(e.to_string()))?;
         self.set_cached_popow_proof_bytes(&bytes)?;
@@ -982,11 +1004,15 @@ impl StateStore {
     /// Apply-time snapshot-epoch hook for the NiPoPoW serve cache.
     /// Fires when
     /// `height % MAKE_SNAPSHOT_EVERY == MAKE_SNAPSHOT_EVERY - 1 - LAST_HEADERS_IN_CONTEXT`
-    /// (the same offset Scala uses at `HeadersProcessor.scala:179`).
+    /// (the same offset Scala uses at `HeadersProcessor.scala:179`). The
+    /// proof ends at `height`, however far the headers reach: a node that
+    /// starts from it needs the headers up to the snapshot, ten blocks later,
+    /// from ordinary sync.
     /// Mainnet `MAKE_SNAPSHOT_EVERY = 52224`, so triggers at heights
     /// 52213, 104437, 156661, ... (~once per ~3 days at 2-min blocks).
     ///
-    /// No-op on sparse-mode stores (no extension data available).
+    /// No-op on sparse-mode stores (no extension data available), and while a
+    /// later one of these heights is already on the best header chain.
     /// Failure is logged at warn but does NOT propagate — the block
     /// apply already committed.
     pub(super) fn maybe_recompute_popow_proof(&mut self, height: u32) {
@@ -1011,11 +1037,12 @@ impl StateStore {
         if !matches!(
             self.chain_state.header_availability,
             HeaderAvailability::Dense
-        ) {
+        ) || self.chain_state.best_header_height.saturating_sub(height) >= MAKE_SNAPSHOT_EVERY
+        {
             return;
         }
         let t0 = std::time::Instant::now();
-        match self.compute_and_cache_popow_proof_dense(PROVE_M, PROVE_K) {
+        match self.cache_popow_proof(PROVE_M, PROVE_K, Some(height)) {
             Ok(bytes) => {
                 info!(
                     height,
@@ -1032,6 +1059,104 @@ impl StateStore {
                     "NiPoPoW serve-side proof recompute failed (apply commit unaffected)",
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ergo_primitives::digest::{ADDigest, Digest32, ModifierId};
+    use ergo_primitives::group_element::GroupElement;
+    use ergo_primitives::writer::VlqWriter;
+    use ergo_ser::autolykos::AutolykosSolution;
+    use ergo_ser::extension::{write_extension, Extension, ExtensionField};
+    use ergo_ser::header::{serialize_header, Header};
+    use ergo_ser::modifier_id::ExpectedSections;
+    use ergo_validation::popow::algos::{pack_interlinks, update_interlinks};
+
+    use super::StateStore;
+
+    /// A store with a chain of `heights` headers and their extensions.
+    fn store_with_chain(heights: u32) -> (StateStore, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(&dir.path().join("state.redb")).unwrap();
+        let mut parent: Option<(Header, Vec<ModifierId>)> = None;
+        for height in 1..=heights {
+            let interlinks = parent.as_ref().map_or_else(Vec::new, |(header, links)| {
+                update_interlinks(header, links).unwrap()
+            });
+            let fields: Vec<ExtensionField> = pack_interlinks(&interlinks)
+                .into_iter()
+                .map(|(key, value)| ExtensionField {
+                    key: key.try_into().unwrap(),
+                    value,
+                })
+                .collect();
+            let pairs: Vec<_> = fields
+                .iter()
+                .map(|field| (&field.key[..], &field.value[..]))
+                .collect();
+            let root = ergo_crypto::merkle::extension_root(&pairs);
+            let parent_id = parent
+                .as_ref()
+                .map_or(ModifierId::from_bytes([0; 32]), |p| {
+                    serialize_header(&p.0).unwrap().1
+                });
+            let header = Header {
+                version: 2,
+                parent_id,
+                ad_proofs_root: Digest32::from_bytes([0; 32]),
+                transactions_root: Digest32::from_bytes([0; 32]),
+                state_root: ADDigest::from_bytes([0; 33]),
+                timestamp: u64::from(height),
+                extension_root: Digest32::from_bytes(root),
+                n_bits: 0x0101_0000,
+                height,
+                votes: [0; 3],
+                unparsed_bytes: Vec::new(),
+                solution: AutolykosSolution::V2 {
+                    pk: GroupElement::from_bytes([2; 33]),
+                    nonce: [0; 8],
+                },
+            };
+            let (bytes, id) = serialize_header(&header).unwrap();
+            let score = height.to_be_bytes().to_vec();
+            let meta = crate::chain::HeaderMeta {
+                parent_id: *header.parent_id.as_bytes(),
+                height,
+                cumulative_score: score.clone(),
+                pow_validity: 1,
+                timestamp: header.timestamp,
+            };
+            store
+                .store_validated_header(id.as_bytes(), &bytes, &meta, Some((height, score)))
+                .unwrap();
+            let sections = ExpectedSections::from_header(
+                id.as_bytes(),
+                header.transactions_root.as_bytes(),
+                header.extension_root.as_bytes(),
+                header.ad_proofs_root.as_bytes(),
+            );
+            let mut extension = VlqWriter::new();
+            let header_id = id;
+            write_extension(&mut extension, &Extension { header_id, fields }).unwrap();
+            store
+                .store_block_section(&sections.extension_id, &extension.result())
+                .unwrap();
+            parent = Some((header, interlinks));
+        }
+        (store, dir)
+    }
+
+    #[test]
+    fn a_stored_proof_ends_at_the_height_asked_for() {
+        let (mut store, _dir) = store_with_chain(60);
+        for (last_height, expected) in [(Some(40), 40), (Some(60), 60), (None, 60)] {
+            store.cache_popow_proof(6, 10, last_height).unwrap();
+            let bytes = store.get_cached_popow_proof_bytes().unwrap().unwrap();
+            let proof = ergo_ser::popow_proof::deserialize_nipopow_proof(&bytes).unwrap();
+            assert_eq!(proof.suffix_tail.last().unwrap().height, expected);
+            assert_eq!(proof.suffix_head.header.height, expected - 9);
         }
     }
 }

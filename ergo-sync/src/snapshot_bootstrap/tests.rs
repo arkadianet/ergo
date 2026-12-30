@@ -1143,3 +1143,83 @@ fn manifest_scala_bytes_changed_height_rejected() {
         }),
     );
 }
+
+#[test]
+fn a_download_without_chunks_stalls_and_a_chunk_starts_the_count_again() {
+    let ids: Vec<Digest32> = (0..MAX_INFLIGHT_CHUNKS as u8 + 1)
+        .map(|n| Digest32::from_bytes([n; 32]))
+        .collect();
+    let mut ca = ChunkAssembly::new(ids.clone());
+    let mut now = Instant::now();
+    // One round of requests nobody answers.
+    let mut silence = |ca: &mut ChunkAssembly| {
+        for id in ca.next_to_request() {
+            ca.mark_requested(id, peer(1), now);
+        }
+        now += CHUNK_REQUEST_TIMEOUT;
+        ca.check_timeouts(now);
+    };
+    for _ in 0..29 {
+        silence(&mut ca);
+        assert!(!ca.is_stalled());
+    }
+    // A peer that leaves says nothing about the snapshot.
+    for id in ca.next_to_request() {
+        ca.mark_requested(id, peer(1), Instant::now());
+    }
+    ca.drop_peer(&peer(1));
+    assert!(!ca.is_stalled());
+    // A chunk arrives.
+    ca.mark_requested(ids[0], peer(2), Instant::now());
+    assert_eq!(
+        ca.on_chunk_received(peer(2), ids[0], vec![1]),
+        ChunkReceiveOutcome::Accepted
+    );
+    for _ in 0..29 {
+        silence(&mut ca);
+        assert!(!ca.is_stalled());
+    }
+    silence(&mut ca);
+    assert!(ca.is_stalled());
+}
+
+#[test]
+fn a_snapshot_left_aside_makes_room_for_another_and_is_taken_up_again() {
+    let mut bs = SnapshotBootstrap::new();
+    let offer = |bs: &mut SnapshotBootstrap, ports: [u16; 3], vote: (i32, [u8; 32])| {
+        for port in ports {
+            bs.mark_queried(peer(port));
+            bs.on_snapshots_info(peer(port), &[vote]);
+        }
+    };
+    let verify = |bs: &mut SnapshotBootstrap, now| {
+        let (peer, height, id) = bs.should_request_manifest().unwrap();
+        bs.mark_manifest_requested(peer, height, id, now);
+        bs.accept_verified_manifest(vec![1]);
+        (height, id)
+    };
+    let now = Instant::now();
+    let (high, low) = ((200, mid(0xBB)), (100, mid(0xAA)));
+    offer(&mut bs, [1, 2, 3], high);
+    assert_eq!(verify(&mut bs, now), high);
+
+    bs.rest_current_manifest(now);
+    assert_eq!(bs.state(), BootstrapState::Querying);
+    // Every peer is asked again, and its answer counts.
+    assert!(bs.should_query(&peer(1)) && bs.should_query(&peer(4)));
+    offer(&mut bs, [1, 2, 3], high);
+    assert!(bs.should_request_manifest().is_none());
+    let mut with_another = SnapshotBootstrap::new();
+    offer(&mut with_another, [1, 2, 3], high);
+    verify(&mut with_another, now);
+    with_another.rest_current_manifest(now);
+    offer(&mut with_another, [4, 5, 6], low);
+    assert_eq!(verify(&mut with_another, now), low);
+
+    // Without another one it is taken up again.
+    let rest = super::manifest::SNAPSHOT_REST;
+    bs.check_request_timeout(now + rest - Duration::from_millis(1));
+    assert!(bs.should_request_manifest().is_none());
+    bs.check_request_timeout(now + rest);
+    assert_eq!(verify(&mut bs, now + rest), high);
+}

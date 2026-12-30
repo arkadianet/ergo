@@ -57,8 +57,9 @@ revalidates every transaction, so a requirement whose cost grew since
 admission can still miss the budget and be reported. Rent claims also avoid
 inputs reserved by private or required transactions.
 
-The final fee-collection transaction is measured and validated too. Assembly
-may trim transactions from the tail until the complete section fits. Required
+The final fee-collection transaction is measured and validated too. Selection
+keeps the cost of collecting the fees free, one input per fee output. Assembly
+may still trim transactions from the tail until the complete section fits. Required
 transactions are selected first, so they are trimmed only after every
 optional transaction. Candidate details contain exact retained categories,
 sizes, costs and exclusion reasons from that template rather than estimates

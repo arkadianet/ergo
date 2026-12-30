@@ -449,6 +449,13 @@ fn handle_event(state: &mut NodeState, event: PeerEvent) {
             state.peer_manager.mark_dial_failed(&addr, now);
         }
 
+        PeerEvent::HandshakeUnreadable { addr } => {
+            // The score stays with the address after the connection.
+            penalize_peer(state, addr, ergo_p2p::peer::Penalty::Misbehavior, now);
+            state.peer_manager.disconnect(&addr);
+            state.peer_manager.mark_dial_failed(&addr, now);
+        }
+
         PeerEvent::InboundConnect { peer_addr, stream } => {
             // Apply per-IP / per-subnet / max-inbound limits before
             // committing to the handshake. On reject, dropping `stream`

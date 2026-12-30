@@ -517,6 +517,15 @@ rent. On mainnet at the end of 2026 the defaults refuse the unspent page of the
 miner fee contract (over eight million boxes), storage-rent ranges reaching more
 than about a year ahead, and pages of many thousand transactions.
 
+#### Request bodies
+
+A request body may have 256 KiB. The routes that take transactions, blocks,
+scripts or lists of header ids take 2 MiB: `/transactions*` except the pool
+reads below `/transactions/unconfirmed`, `/blocks*`, `/blockchain/block/*`,
+`/mining/*`, and `transactions`, `mempool`, `chain`, `mining`, `script`, `batch`
+and `boxes/decode` below `/api/v1`. A larger body answers `413`. These are code
+defaults, not TOML keys.
+
 #### Batch-by-id routes
 
 These routes answer each distinct id once: repeated ids in one request
