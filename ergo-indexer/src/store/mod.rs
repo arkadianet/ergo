@@ -147,7 +147,7 @@ impl IndexerStore {
     /// | File present, `schema_version` key missing | Halt `SchemaCorruption`. |
     /// | File present, redb open / table / decode failure | Halt `DbCorruption`. |
     pub fn open(path: &Path) -> Result<(Self, OpenOutcome), IndexerError> {
-        Self::open_with_cache(path, ergo_state::DEFAULT_REDB_CACHE_BYTES)
+        Self::open_with_cache(path, ergo_state::DEFAULT_INDEXER_REDB_CACHE_BYTES)
     }
 
     /// Open, resume or rebuild using the same explicit redb page-cache budget.

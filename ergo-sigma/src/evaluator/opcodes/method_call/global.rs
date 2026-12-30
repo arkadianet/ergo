@@ -990,6 +990,7 @@ fn visit_serialization_puts(
                     let mut r = ergo_primitives::reader::VlqReader::new(bytes);
                     if let Some(read_store) = read_store {
                         r.replace_constant_store(read_store.store().cloned());
+                        r.set_ergo_tree_version(read_store.version());
                     }
                     read_again = ergo_ser::ergo_box::read_accepted_ergo_box_candidate(&mut r)
                         .map_err(|e| EvalError::TypeError {

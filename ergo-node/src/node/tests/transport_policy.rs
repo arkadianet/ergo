@@ -555,3 +555,24 @@ async fn handshake_complete_for_registered_address_keeps_existing_runtime() {
     );
     drop(client);
 }
+
+/// The score of an address whose handshake did not read stays with it, and it
+/// can connect again.
+#[test]
+fn an_unreadable_handshake_costs_the_address_a_penalty() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut state = make_state(&tmp.path().join("state.redb"));
+    let peer = test_peer();
+    let now = Instant::now();
+    for (event, score) in [
+        (PeerEvent::ConnectFailed { addr: peer }, None),
+        (PeerEvent::HandshakeUnreadable { addr: peer }, Some(10)),
+    ] {
+        state.peer_manager.register_inbound(peer, now).unwrap();
+        super::events::handle_event_batch(&mut state, vec![event]);
+        assert!(state.peer_manager.get(&peer).is_none());
+        assert_eq!(state.peer_manager.retained_score(peer.ip(), now), score);
+        assert!(!state.peer_manager.is_banned(&peer, now));
+    }
+    state.peer_manager.register_inbound(peer, now).unwrap();
+}

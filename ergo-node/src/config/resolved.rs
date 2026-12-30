@@ -11,6 +11,7 @@ use std::sync::Arc;
 use ergo_chain_spec::ChainSpec;
 use ergo_indexer::IndexerConfig;
 use ergo_mempool::MempoolConfig;
+use ergo_state::CacheBudget;
 
 use super::Network;
 
@@ -69,17 +70,18 @@ impl std::str::FromStr for StateType {
 /// nodes, queued jobs and the mining prover; they do not bound process RSS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RedbCacheBudgets {
-    pub state: usize,
-    pub indexer: usize,
+    pub state: CacheBudget,
+    pub indexer: CacheBudget,
     pub peers: usize,
 }
 
 impl Default for RedbCacheBudgets {
     fn default() -> Self {
         Self {
-            state: ergo_state::DEFAULT_STATE_REDB_CACHE_BYTES,
-            indexer: ergo_state::DEFAULT_REDB_CACHE_BYTES,
-            peers: ergo_state::DEFAULT_REDB_CACHE_BYTES,
+            state: CacheBudget::STATE,
+            indexer: CacheBudget::INDEXER,
+            // More than the 5,000 addresses of a full address book need.
+            peers: 16 * 1024 * 1024,
         }
     }
 }

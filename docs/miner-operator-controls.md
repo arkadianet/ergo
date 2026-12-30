@@ -27,7 +27,8 @@ transaction submitted directly through the API still goes through admission.
 
 Block assembly applies the mempool's local script policy: a transaction whose
 script goes over a limit of that policy under the candidate context is left out
-as `script_policy`. Ordinary scripts stay far below these limits. It can still
+as `script_policy`. Ordinary scripts stay far below these limits. The same goes
+for a proof longer than its check reads. It can still
 be valid in a block, so it is not a suspect; otherwise the
 builder treats it like a failure: later builds on the same parent leave it out
 without validating it again, it is tried after the other public transactions at

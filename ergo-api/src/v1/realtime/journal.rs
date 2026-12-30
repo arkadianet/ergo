@@ -228,7 +228,7 @@ impl EventJournal {
         let (sender, receiver) = mpsc::sync_channel::<Arc<RealtimeEvent>>(JOURNAL_QUEUE_CAP);
         let thread = std::thread::Builder::new().name("realtime-journal".into()).spawn(move || {
             let _failure_guard = ThreadFailureGuard(shared.clone());
-            let mut batch = Vec::with_capacity(JOURNAL_QUEUE_CAP + 1);
+            let mut batch = Vec::new();
             let mut pending = None;
             while let Some(first) = pending.take().or_else(|| receiver.recv().ok()) {
                 if shared.failed.load(Ordering::Acquire) {
@@ -287,7 +287,7 @@ impl EventJournal {
                 }
                 shared.complete_through_seq.store(complete, Ordering::Release);
                 shared.committed_seq.store(last, Ordering::Release);
-                batch.clear();
+                batch = Vec::new();
             }
             // All publishers are gone and the queue is drained. Releasing the
             // unused reservation avoids a restart gap on orderly shutdown.

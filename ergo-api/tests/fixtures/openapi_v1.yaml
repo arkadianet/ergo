@@ -5,7 +5,7 @@ info:
   license:
     name: MIT OR Apache-2.0
     identifier: MIT OR Apache-2.0
-  version: 0.18.0
+  version: 0.18.1
 paths:
   /api/v1/addresses/{address}/balance:
     get:
@@ -10401,6 +10401,7 @@ components:
       - query_too_complex
       - proof_too_large
       - token_too_large
+      - body_too_large
       - channel_limit
       - connection_limit
       - webhook_limit

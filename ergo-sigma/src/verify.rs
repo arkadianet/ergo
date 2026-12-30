@@ -247,6 +247,15 @@ pub enum SigmaVerifyError {
     /// consensus transaction-verification path.
     #[error("unexpected trivial proposition as conjecture child")]
     UnexpectedTrivialChild,
+    /// Only under a local policy ([`crate::policy`]): the proof is valid and
+    /// longer than what its check reads.
+    #[error("proof of {len} bytes, of which its check takes {max}")]
+    ProofLengthPolicy {
+        /// Bytes the check reads, or may leave unread.
+        max: usize,
+        /// Bytes of the proof.
+        len: usize,
+    },
 }
 
 /// Failure when metering a proposition before verification or hint extraction.
@@ -343,7 +352,7 @@ pub fn verify_sigma_proof(
 ) -> Result<bool, SigmaVerifyError> {
     // Trivial propositions don't need proof verification
     match proposition {
-        SigmaBoolean::TrivialProp(true) => return Ok(true),
+        SigmaBoolean::TrivialProp(true) => return accepted(UNREAD_PROOF_BYTES, proof_bytes),
         SigmaBoolean::TrivialProp(false) => return Ok(false),
         _ => {}
     }
@@ -368,7 +377,27 @@ pub fn verify_sigma_proof(
     let hash = blake2b256(&hash_input);
     let expected = &hash[..SOUNDNESS_BYTES];
 
-    Ok(with_commitments.challenge() == expected)
+    if with_commitments.challenge() != expected {
+        return Ok(false);
+    }
+    accepted(offset, proof_bytes)
+}
+
+/// Bytes a proof may have where none is needed. A script can reduce to `true`
+/// in a block and to a key while it was signed; its proof comes along. This
+/// holds the proof for one of 36 keys.
+const UNREAD_PROOF_BYTES: usize = 2_048;
+
+/// The answer for a valid proof of which the check takes `max` bytes. Consensus
+/// ignores the rest; a local policy declines a proof that has any.
+fn accepted(max: usize, proof: &[u8]) -> Result<bool, SigmaVerifyError> {
+    if max < proof.len() && crate::policy::active().is_some() {
+        return Err(SigmaVerifyError::ProofLengthPolicy {
+            max,
+            len: proof.len(),
+        });
+    }
+    Ok(true)
 }
 
 /// Parse proof bytes in Scala's depth-first order. OR frames retain the XOR

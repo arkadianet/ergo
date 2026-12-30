@@ -329,20 +329,15 @@ pub(crate) async fn mnemonic_verify(
     State(admin): State<Arc<WalletApi>>,
     StrictJson(req): StrictJson<dto::MnemonicVerifyRequest>,
 ) -> Result<NoStoreJson<dto::MnemonicVerifyResult>, NativeErr> {
-    // `check` returns `false` on an uninitialized and on a locked wallet; the
-    // native contract is `409 wallet_uninitialized` and `409 wallet_locked` (a
-    // bare `matched:false` would be misleading: the phrase may be right).
+    // `check` returns `false` without a wallet; the native contract is
+    // `409 wallet_uninitialized`. A locked wallet is an error on both surfaces:
+    // the phrase may be right.
     let status = admin.status().await.map_err(error::map_err)?;
     if !status.is_initialized {
         return Err(error::native_err(
             StatusCode::CONFLICT,
             "wallet_uninitialized",
             None,
-        ));
-    }
-    if !status.is_unlocked {
-        return Err(error::map_err(
-            ergo_wallet_protocol::WalletAdminError::Locked,
         ));
     }
     let matched = admin

@@ -134,6 +134,12 @@ impl AvlTree {
         self.arena.cache_capacity_bytes()
     }
 
+    // invariant: label-agnostic — cache-size setting; no consensus path.
+    /// Change the byte budget of the clean cache.
+    pub fn set_arena_cache_capacity_bytes(&mut self, bytes: usize) {
+        self.arena.set_cache_capacity_bytes(bytes);
+    }
+
     // invariant: label-agnostic — cache-statistics accessor; no consensus path.
     /// Number of nodes in the clean cache.
     pub fn arena_cache_clean_len(&self) -> usize {

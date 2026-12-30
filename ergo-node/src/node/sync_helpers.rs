@@ -303,7 +303,7 @@ fn pick_hedge_peers(state: &NodeState, exclude: PeerId, n: usize) -> Vec<PeerId>
 }
 
 /// Exit IBD durability mode once the full-block tip is close to the header
-/// tip.
+/// tip, and give back the memory that only a sync needs.
 ///
 /// IBD durability mode is a UTXO-arena flush-cadence knob; the digest
 /// backend commits per-apply and has no IBD concept, so `as_utxo_mut()`
@@ -322,6 +322,7 @@ pub(super) fn maybe_exit_ibd(store: &mut StateBackendKind, fb_before: u32, fb: u
                 tracing::error!(%error, "IBD durability boundary failed; retaining IBD mode");
                 return;
             }
+            u.shrink_node_cache();
             info!(gap = bh - fb, durability = "Immediate", "IBD complete",);
         }
     }

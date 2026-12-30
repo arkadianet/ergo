@@ -323,6 +323,9 @@ pub enum MiningApiError {
     /// the only realistic shape.
     #[error("{0}")]
     BadRequest(String),
+    /// The request body is over the size limit of its route. 413.
+    #[error("request body too large")]
+    BodyTooLarge,
     /// API key required but missing or wrong. 401.
     #[error("api key required")]
     Unauthorized,
@@ -341,6 +344,17 @@ struct ApiErrorBody {
     reason: &'static str,
 }
 
+impl MiningApiError {
+    /// The error for a request body that was not taken.
+    pub(crate) fn of_body(rejection: axum::extract::rejection::BytesRejection) -> Self {
+        if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            Self::BodyTooLarge
+        } else {
+            Self::BadRequest(rejection.to_string())
+        }
+    }
+}
+
 impl IntoResponse for MiningApiError {
     fn into_response(self) -> Response {
         let (status, reason): (StatusCode, &'static str) = match &self {
@@ -348,6 +362,7 @@ impl IntoResponse for MiningApiError {
             MiningApiError::StaleParent => (StatusCode::BAD_REQUEST, "stale_candidate"),
             MiningApiError::TemplateExpired => (StatusCode::BAD_REQUEST, "stale_candidate"),
             MiningApiError::BadRequest(_) => (StatusCode::BAD_REQUEST, "bad_request"),
+            MiningApiError::BodyTooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "body_too_large"),
             MiningApiError::Unavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
             MiningApiError::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
             MiningApiError::Timeout(_) => (StatusCode::GATEWAY_TIMEOUT, "timeout"),
@@ -447,7 +462,7 @@ async fn candidate_with_txs_handler(
     State(m): State<Arc<dyn NodeMining>>,
     body: Result<axum::body::Bytes, axum::extract::rejection::BytesRejection>,
 ) -> Result<Json<WorkMessageJson>, MiningApiError> {
-    let body = body.map_err(|e| MiningApiError::BadRequest(e.to_string()))?;
+    let body = body.map_err(MiningApiError::of_body)?;
     let txs = decode_candidate_transactions(&body)?;
     candidate_response(m.candidate_with_txs(txs, None).await?)
 }
@@ -456,7 +471,7 @@ async fn candidate_with_txs_and_pk_handler(
     State(m): State<Arc<dyn NodeMining>>,
     body: Result<axum::body::Bytes, axum::extract::rejection::BytesRejection>,
 ) -> Result<Json<WorkMessageJson>, MiningApiError> {
-    let body = body.map_err(|e| MiningApiError::BadRequest(e.to_string()))?;
+    let body = body.map_err(MiningApiError::of_body)?;
     let request = decode_candidate_with_pk(&body)?;
     candidate_response(m.candidate_with_txs(request.txs, Some(request.pk)).await?)
 }
@@ -832,12 +847,12 @@ mod tests {
             ]))
             .unwrap();
         let response = mining_router(spy.clone()).oneshot(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
         let error: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(error["reason"], "bad_request");
+        assert_eq!(error["reason"], "body_too_large");
         assert!(spy.seen.lock().unwrap().is_none());
     }
     // ----- solution reason mapping -----

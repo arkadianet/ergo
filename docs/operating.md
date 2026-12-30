@@ -1023,18 +1023,18 @@ followed by a climb on the new chain. A reorg approaching the ~200-block
 rollback window is unusual — investigate peer quality before assuming a
 node-side fault.
 
-**Memory.** The state caches are small by default: a 64 MiB AVL arena and a
-128 MiB `state.redb` page cache. To sync faster on a host with memory to spare,
-raise `[store] cache_bytes` and `state_redb_cache_bytes` (for example to 1 GiB
-each) and lower them at the tip; see
-[configuration.md](configuration.md#store) for the measurement. The indexer
-and peer redb databases each use a 1 GiB page-cache budget by default.
+**Memory.** The caches are small by default: while the node syncs, a 64 MiB AVL
+arena and page caches of 128 MiB for `state.redb` and 256 MiB for `indexer.redb`; at the
+tip a 16 MiB arena, and page caches of 64 MiB each if the node started there. To
+sync faster on a host with memory to spare, raise `[store] cache_bytes` and
+`state_redb_cache_bytes` (for example to 1 GiB each); see
+[configuration.md](configuration.md#store) for the measurement.
 When budgeting memory, account for `state.redb` plus, when enabled,
 `indexer.redb` and `peers.redb`. `[store] cache_bytes` (or `--cache-bytes`)
 tunes the AVL arena cache. Set `[store] state_redb_cache_bytes`,
 `indexer_redb_cache_bytes` and `peers_redb_cache_bytes` independently to tune
 redb page caches. The private webhook snapshot
-database uses a fixed 16 MiB clean-page cache. These limits exclude dirty and
+database uses a fixed 2 MiB clean-page cache. These limits exclude dirty and
 pinned nodes, queues and mining graphs, so their sum does not bound process RSS.
 Startup logs and CSV samples expose budgets, and per-database eviction counters
 are enabled. For IBD memory profiling, setting

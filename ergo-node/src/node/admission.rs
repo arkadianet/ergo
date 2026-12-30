@@ -160,11 +160,12 @@ pub(super) fn admit_delivered_transaction(
     now: Instant,
 ) -> Vec<Action> {
     let tip = state.store.chain_state_meta().best_full_block_id;
-    let bytes_hash = *ergo_primitives::digest::blake2b256(tx_bytes).as_bytes();
-    let (reason, actions) = if state
-        .coordinator
-        .is_failed_transaction_copy(&bytes_hash, &tip)
-    {
+    // Bytes over the size limit were not compared with the id they came under,
+    // so a failed copy is known by both.
+    let bytes_hash = ergo_primitives::digest::blake2b256(tx_bytes);
+    let copy = [&tx_id[..], bytes_hash.as_bytes()].concat();
+    let copy = *ergo_primitives::digest::blake2b256(&copy).as_bytes();
+    let (reason, actions) = if state.coordinator.is_failed_transaction_copy(&copy, &tip) {
         debug!(
             peer = %peer,
             tx = %hex::encode(tx_id),
@@ -188,9 +189,7 @@ pub(super) fn admit_delivered_transaction(
         .as_ref()
         .map_or(TxDelivery::TryAnotherPeer, delivery_after_rejection);
     if reason.as_ref().is_some_and(is_verdict_on_the_copy) {
-        state
-            .coordinator
-            .note_failed_transaction_copy(bytes_hash, tip);
+        state.coordinator.note_failed_transaction_copy(copy, tip);
     }
     state
         .coordinator
@@ -439,7 +438,8 @@ pub(super) fn reject_to_submit_error(reason: RejectReason) -> SubmitError {
             ValidationErr::ScriptPolicy => (
                 "script_policy",
                 Some(
-                    "Mempool policy declines a script that exceeds a local evaluation limit".into(),
+                    "Mempool policy declines a script over a local evaluation limit, or a proof longer than its check reads"
+                        .into(),
                 ),
             ),
             ValidationErr::SerializedForm => (

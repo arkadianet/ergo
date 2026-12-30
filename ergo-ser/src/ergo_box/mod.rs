@@ -21,6 +21,7 @@ use ergo_primitives::writer::VlqWriter;
 use crate::ergo_tree::{read_ergo_tree, write_ergo_tree, ErgoTree};
 use crate::error::WriteError;
 use crate::register::{read_registers, write_registers, AdditionalRegisters};
+use crate::sigma_value::{collection_node_has_value, SigmaValue};
 use crate::token::Token;
 
 mod candidate;
@@ -369,6 +370,26 @@ impl ErgoBoxCandidate {
             .iter()
             .map(|r| r.value.dataless_items())
             .fold(self.ergo_tree().dataless_items(), u64::saturating_add)
+    }
+
+    /// Whether every register holds a value. A pair or collection node can hold
+    /// an expression in place of an item.
+    pub fn registers_hold_values(&self) -> bool {
+        fn is_value(value: &SigmaValue) -> bool {
+            match value {
+                SigmaValue::Unevaluated(_) => false,
+                SigmaValue::ConcreteCollection { elem_type, items }
+                    if !collection_node_has_value(elem_type, items) =>
+                {
+                    false
+                }
+                _ => value.children().iter().all(is_value),
+            }
+        }
+        self.additional_registers
+            .registers
+            .iter()
+            .all(|register| is_value(&register.value))
     }
 
     /// Whether the box is within the local relay limits.

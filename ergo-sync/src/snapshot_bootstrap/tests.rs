@@ -1143,3 +1143,149 @@ fn manifest_scala_bytes_changed_height_rejected() {
         }),
     );
 }
+
+#[test]
+fn a_download_stalls_after_fifteen_minutes_whatever_the_number_of_requests() {
+    let minute = Duration::from_secs(60);
+    for missing in [1, 3, 2 * MAX_INFLIGHT_CHUNKS as u8] {
+        let ids: Vec<Digest32> = (0..=missing)
+            .map(|n| Digest32::from_bytes([n; 32]))
+            .collect();
+        let mut ca = ChunkAssembly::new(ids.clone());
+        let mut now = Instant::now();
+        // Minutes in which every request goes unanswered.
+        let mut wait = |ca: &mut ChunkAssembly, minutes: u32, has_supplier: bool| {
+            for _ in 0..minutes {
+                now += minute;
+                ca.count_silence(now, has_supplier);
+                ca.check_timeouts(now);
+                for id in ca.next_to_request() {
+                    ca.mark_requested(id, peer(1), now);
+                }
+            }
+        };
+        wait(&mut ca, 15, true);
+        assert!(!ca.is_stalled());
+        // Time without a peer that has the snapshot does not count.
+        wait(&mut ca, 60, false);
+        assert!(!ca.is_stalled());
+        // An accepted chunk starts the count again.
+        assert_eq!(
+            ca.on_chunk_received(peer(1), ids[0], vec![1]),
+            ChunkReceiveOutcome::Accepted
+        );
+        wait(&mut ca, 15, true);
+        assert!(!ca.is_stalled(), "{missing}");
+        wait(&mut ca, 1, true);
+        assert!(ca.is_stalled(), "{missing}");
+    }
+}
+
+#[test]
+fn while_a_snapshot_rests_peers_vote_for_their_next_offer() {
+    let (high, low, lowest) = ((300, mid(0xCC)), (200, mid(0xBB)), (100, mid(0xAA)));
+    let now = Instant::now();
+    let rest = super::manifest::SNAPSHOT_REST;
+    let resting = || {
+        let mut bs = SnapshotBootstrap::new();
+        for port in 1..=3 {
+            bs.mark_queried(peer(port));
+            bs.on_snapshots_info(peer(port), &[lowest, high, low]);
+        }
+        let (server, height, id) = bs.should_request_manifest().unwrap();
+        assert_eq!((height, id), high);
+        bs.mark_manifest_requested(server, height, id, now);
+        bs.accept_verified_manifest(vec![1]);
+        bs.rest_current_manifest(now);
+        bs
+    };
+    let mut bs = resting();
+    for port in 1..=3 {
+        bs.on_snapshots_info(peer(port), &[lowest, high, low]);
+    }
+    let (_, height, id) = bs.should_request_manifest().unwrap();
+    assert_eq!((height, id), low);
+
+    // Not enough votes for anything: all are asked again after the rest.
+    let mut bs = resting();
+    for (port, offers) in [
+        (1, vec![high, low]),
+        (2, vec![high, lowest]),
+        (3, vec![high]),
+    ] {
+        bs.mark_queried(peer(port));
+        bs.on_snapshots_info(peer(port), &offers);
+    }
+    assert_eq!(bs.distinct_votes(), [lowest, low, high]);
+    bs.check_request_timeout(now + rest - Duration::from_millis(1));
+    assert!((1..=3).all(|port| !bs.should_query(&peer(port))));
+    bs.check_request_timeout(now + rest);
+    assert!((1..=3).all(|port| bs.should_query(&peer(port))));
+    for port in 1..=3 {
+        bs.on_snapshots_info(peer(port), &[high, low]);
+    }
+    let (_, height, id) = bs.should_request_manifest().unwrap();
+    assert_eq!((height, id), high);
+}
+
+#[test]
+fn a_download_without_suppliers_asks_new_peers_for_the_same_snapshot() {
+    let (newer, chosen) = ((200, mid(0xBB)), (100, mid(0xAA)));
+    let mut bs = SnapshotBootstrap::new();
+    for port in 1..=3 {
+        bs.mark_queried(peer(port));
+        bs.on_snapshots_info(peer(port), &[chosen]);
+    }
+    let (server, height, id) = bs.should_request_manifest().unwrap();
+    bs.mark_manifest_requested(server, height, id, Instant::now());
+    bs.accept_verified_manifest(vec![1]);
+    assert!(!bs.should_query(&peer(4)));
+    for port in 1..=3 {
+        bs.on_peer_disconnect(&peer(port));
+    }
+    assert!(bs.should_query(&peer(1)) && bs.should_query(&peer(4)));
+    bs.on_snapshots_info(peer(1), &[newer, chosen]);
+    assert_eq!(bs.voters_for_selected_manifest(), [peer(1)]);
+    assert!(!bs.should_query(&peer(4)));
+}
+
+#[test]
+fn a_snapshot_left_aside_makes_room_for_another_and_is_taken_up_again() {
+    let mut bs = SnapshotBootstrap::new();
+    let offer = |bs: &mut SnapshotBootstrap, ports: [u16; 3], vote: (i32, [u8; 32])| {
+        for port in ports {
+            bs.mark_queried(peer(port));
+            bs.on_snapshots_info(peer(port), &[vote]);
+        }
+    };
+    let verify = |bs: &mut SnapshotBootstrap, now| {
+        let (peer, height, id) = bs.should_request_manifest().unwrap();
+        bs.mark_manifest_requested(peer, height, id, now);
+        bs.accept_verified_manifest(vec![1]);
+        (height, id)
+    };
+    let now = Instant::now();
+    let (high, low) = ((200, mid(0xBB)), (100, mid(0xAA)));
+    offer(&mut bs, [1, 2, 3], high);
+    assert_eq!(verify(&mut bs, now), high);
+
+    bs.rest_current_manifest(now);
+    assert_eq!(bs.state(), BootstrapState::Querying);
+    // Every peer is asked again, and its answer counts.
+    assert!(bs.should_query(&peer(1)) && bs.should_query(&peer(4)));
+    offer(&mut bs, [1, 2, 3], high);
+    assert!(bs.should_request_manifest().is_none());
+    let mut with_another = SnapshotBootstrap::new();
+    offer(&mut with_another, [1, 2, 3], high);
+    verify(&mut with_another, now);
+    with_another.rest_current_manifest(now);
+    offer(&mut with_another, [4, 5, 6], low);
+    assert_eq!(verify(&mut with_another, now), low);
+
+    // Without another one it is taken up again.
+    let rest = super::manifest::SNAPSHOT_REST;
+    bs.check_request_timeout(now + rest - Duration::from_millis(1));
+    assert!(bs.should_request_manifest().is_none());
+    bs.check_request_timeout(now + rest);
+    assert_eq!(verify(&mut bs, now + rest), high);
+}

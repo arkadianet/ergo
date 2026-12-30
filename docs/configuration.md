@@ -197,27 +197,37 @@ the fast clean-database boot path.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `cache_bytes` | usize | 64 MiB (`67108864`) | AVL arena clean-node LRU budget, in bytes. CLI flag `--cache-bytes` overrides this. Dirty/pinned nodes and redb's per-database caches are separate; this is not a process RSS limit. Raise it, with `state_redb_cache_bytes`, to sync faster (below). |
-| `state_redb_cache_bytes` | usize | 128 MiB (`134217728`) | redb page-cache budget for `state.redb`, including digest mode. Independent of `cache_bytes`; zero disables this cache. |
-| `indexer_redb_cache_bytes` | usize | 1 GiB | redb page-cache budget for the optional indexer database. Used on creation, resume and schema rebuild. |
-| `peers_redb_cache_bytes` | usize | 1 GiB | redb page-cache budget for `peers.redb`, including replacement after corruption. |
+| `cache_bytes` | usize | 64 MiB (`67108864`) | AVL arena clean-node LRU budget while the node syncs, in bytes. CLI flag `--cache-bytes` overrides this. Once the node is synced, the arena keeps at most 16 MiB of it, also when a larger value is set. Dirty/pinned nodes and redb's per-database caches are separate; this is not a process RSS limit. Raise it, with `state_redb_cache_bytes`, to sync faster (below). |
+| `state_redb_cache_bytes` | usize | 128 MiB, or 64 MiB for a node that starts at the tip | redb page-cache budget for `state.redb`, including digest mode. Independent of `cache_bytes`; zero disables this cache. |
+| `indexer_redb_cache_bytes` | usize | 256 MiB, or 64 MiB for a node that starts at the tip | redb page-cache budget for the optional indexer database. Used on creation, resume and schema rebuild. |
+| `peers_redb_cache_bytes` | usize | 16 MiB | redb page-cache budget for `peers.redb`, including replacement after corruption. |
+
+A node starts at the tip when its last block is at most a day old and, for the
+indexer, the index at most 1,000 blocks behind. A value you set applies in both
+cases. The page caches cannot shrink while the node runs, so a restart after a
+long sync frees some memory.
 
 **To sync faster on a host with memory to spare, raise `cache_bytes` and
-`state_redb_cache_bytes`**, for example to 1 GiB (`1073741824`) each, and lower
-them again once the node reaches the tip. The defaults favour memory. Syncing
+`state_redb_cache_bytes`**, for example to 1 GiB (`1073741824`) each, and remove
+`state_redb_cache_bytes` again once the node reaches the tip. The defaults favour
+memory. Syncing
 50,000 mainnet blocks from height 1,050,605 on a 32-core machine, 1 GiB each
 took 14% less time and 16% less CPU than the defaults, and peaked at 3.6 GB RSS
 where the defaults peaked at 0.9 GB. On a host limited to 4 GB of memory,
 1 GiB each synced about three times slower than the defaults, most likely
 because the caches left little of the limit for the operating system's file
-cache. At the tip, a mainnet node with
-the indexer and mining on, the default state caches and a 256 MiB indexer
-budget kept up and held about 0.95 GB after 21 hours. A UTXO node logs this
+cache. A UTXO node logs this
 suggestion at startup when its store is empty or more than 10,000 blocks behind
 its best header and neither cache is above its default.
 
-The indexer and peer budgets keep redb's 1 GiB default. Each redb budget covers
-its read/write page caches (approximately 90%/10%); it is neither a resident
+A larger indexer budget does not make indexing faster. Indexing 5,000 mainnet
+blocks from height 1,927,190 took no more time and CPU with 256 MiB than with
+1 GiB. It wrote 2.2 MB per block instead of 2.0 MB, and the node took 0.6 GB of
+memory instead of 1.7 GB.
+
+A redb page takes about a quarter more memory than the budget counts for it. Up
+to half of a budget holds changed pages before a commit. A budget is neither a
+resident
 memory measurement nor a process-wide hard limit. Startup logs report the
 requested budgets. `ERGO_MEM_CSV` samples append the effective per-database
 budgets, cumulative active eviction counters, and unpersisted pinned AVL bytes.
@@ -236,9 +246,8 @@ all three, and 200-block replays near the tip with a warm file cache showed none
 from 128 MiB to 1 GiB, while the 50,000-block sync above did.
 
 Reserve memory for redb caches, dirty/pinned AVL nodes, download/persist queues
-and enabled indexer, wallet and mining work. A live full-validation archive
-node with a 2 GiB AVL budget reached approximately 3.9 GiB RSS during the
-recorded window. Increasing the budget does not bound these other allocations.
+and enabled indexer, wallet and mining work. The budgets do not bound these other
+allocations.
 Use RSS/anonymous/file samples, AVL occupancy and queue observations together;
 raise the budget only if a matched replay improves performance and the host
 has headroom. The linked baseline includes commands for repeating that check.
@@ -385,8 +394,8 @@ If there is no prior data, the WebUI shows downloading or unavailable status.
 For offline setup, configure `geoip_db` and `asn_db` to files you install yourself,
 leaving both booleans false. Local overrides also support
 [MaxMind databases](https://dev.maxmind.com/geoip/geolite2-free-geolocation-data/)
-obtained under their terms. Overrides load at startup; restart after replacing
-them or changing config. An invalid override reports an error and does not fall
+obtained under their terms. Lookups read the file, so a replaced override is used
+from the next lookup on; restart after changing config. An invalid override reports an error and does not fall
 back to a network download. Local/special IPs are excluded from DNS and database
 lookups. Database type and build date appear in the peer drawer. Country and city
 describe an approximate network endpoint, not a verified operator location. An
@@ -507,6 +516,15 @@ partial page. Ask for a smaller `limit`, or a narrower height range for storage
 rent. On mainnet at the end of 2026 the defaults refuse the unspent page of the
 miner fee contract (over eight million boxes), storage-rent ranges reaching more
 than about a year ahead, and pages of many thousand transactions.
+
+#### Request bodies
+
+A request body may have 256 KiB. The routes that take transactions, blocks,
+scripts or lists of header ids take 2 MiB: `/transactions*` except the pool
+reads below `/transactions/unconfirmed`, `/blocks*`, `/blockchain/block/*`,
+`/mining/*`, and `transactions`, `mempool`, `chain`, `mining`, `script`, `batch`
+and `boxes/decode` below `/api/v1`. A larger body answers `413`. These are code
+defaults, not TOML keys.
 
 #### Batch-by-id routes
 

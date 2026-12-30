@@ -135,7 +135,8 @@ pub struct AvlTreeData {
 ///   constant store current where the box starts. A store that a script kept
 ///   unparsed left, or that the enclosing script named, is kept for the
 ///   later read, also where such a register is in a box value the script of
-///   the box holds.
+///   the box holds. The item also reads under the script version current
+///   where the box starts, which is kept with it.
 ///
 /// A register of the box itself that holds such an item matters to the reader
 /// too: printing the box
@@ -154,17 +155,20 @@ pub struct BoxReadStore(Option<Box<BoxRead>>);
 #[derive(Clone, Debug)]
 struct BoxRead {
     unevaluated_registers: bool,
+    version: u8,
     store: Option<ergo_primitives::reader::ConstantStore>,
     parsed: Option<crate::ergo_box::ErgoBox>,
 }
 
 impl BoxReadStore {
-    /// What a box read found: whether its registers hold an item that is not
-    /// an evaluated value; the store to keep for a later read (`None` where a
-    /// fresh reader reproduces the first read); and the box as parsed, where
-    /// a later read of its bytes could end differently.
+    /// What a box read under script version `version` found: whether its
+    /// registers hold an item that is not an evaluated value; the store to
+    /// keep for a later read (`None` where a fresh reader reproduces the first
+    /// read); and the box as parsed, where a later read of its bytes could end
+    /// differently.
     pub fn new(
         unevaluated_registers: bool,
+        version: u8,
         store: Option<ergo_primitives::reader::ConstantStore>,
         parsed: Option<crate::ergo_box::ErgoBox>,
     ) -> Self {
@@ -172,6 +176,7 @@ impl BoxReadStore {
         Self(differs.then(|| {
             Box::new(BoxRead {
                 unevaluated_registers,
+                version,
                 store,
                 parsed,
             })
@@ -189,6 +194,13 @@ impl BoxReadStore {
         self.0
             .as_deref()
             .is_some_and(|read| read.unevaluated_registers)
+    }
+
+    /// The script version to read the box again under, where its registers
+    /// hold an item that is not an evaluated value.
+    pub fn version(&self) -> Option<u8> {
+        let read = self.0.as_deref()?;
+        read.unevaluated_registers.then_some(read.version)
     }
 
     /// The box as first parsed, kept where reading its bytes again could end

@@ -28,7 +28,7 @@ use ergo_ser::register::AdditionalRegisters;
 use ergo_ser::token::Token;
 use ergo_ser::transaction::{bytes_to_sign, Transaction};
 use ergo_validation::tx::structural::serialized_box_size;
-use ergo_validation::{ProtocolParams, MAINNET_FEE_PROPOSITION_BYTES};
+use ergo_validation::{ProtocolParams, INTERPRETER_INIT_COST, MAINNET_FEE_PROPOSITION_BYTES};
 
 use crate::emission_rules::{miners_reward_at_height, MonetarySettings};
 use crate::error::MiningError;
@@ -219,6 +219,37 @@ pub fn build_fee_tx(
         data_inputs: Vec::new(),
         output_candidates: vec![miner_box],
     }))
+}
+
+/// Cost of the fee proposition's script for one fee box.
+fn fee_script_cost(params: &ProtocolParams) -> u64 {
+    if params.block_version < 3 {
+        89
+    } else {
+        99
+    }
+}
+
+/// Fee outputs of a transaction.
+pub(crate) fn fee_outputs(tx: &Transaction) -> usize {
+    tx.output_candidates
+        .iter()
+        .filter(|output| output.ergo_tree_bytes() == MAINNET_FEE_PROPOSITION_BYTES)
+        .count()
+}
+
+/// Block cost to leave free for the transaction of [`build_fee_tx`] over
+/// `fee_boxes` boxes without tokens, and one more: the block stays below its
+/// cost limit.
+pub(crate) fn fee_collection_cost(fee_boxes: usize, params: &ProtocolParams) -> u64 {
+    if fee_boxes == 0 {
+        return 0;
+    }
+    let per_box = params.input_cost.saturating_add(fee_script_cost(params));
+    INTERPRETER_INIT_COST
+        .saturating_add(params.output_cost)
+        .saturating_add(per_box.saturating_mul(fee_boxes as u64))
+        .saturating_add(1)
 }
 
 /// Merge `extra` into a copy of `base`: equal token ids sum their amounts,

@@ -455,7 +455,7 @@ pub(super) fn handle_sync_tick_at(state: &mut NodeState, now: Instant) {
 /// * we already have applied UTXO state (`best_full_block > 0`).
 ///
 /// The reducer suppresses discovery after selection unless an authenticated
-/// manifest retry has exhausted its voters and needs fresh suppliers.
+/// manifest has no voters left and needs fresh suppliers.
 fn request_snapshots_info_fan_out(state: &mut NodeState) {
     if !state.utxo_bootstrap_enabled {
         return;
@@ -810,6 +810,21 @@ fn drive_chunk_requests(state: &mut NodeState, now: Instant) {
         return;
     }
 
+    let has_supplier = !state
+        .snapshot_bootstrap
+        .voters_for_selected_manifest()
+        .is_empty();
+    if state.chunk_assembly.as_mut().is_some_and(|ca| {
+        ca.count_silence(now, has_supplier);
+        ca.is_stalled()
+    }) {
+        warn!("Mode 2: no peer sends the chunks of this snapshot; looking for another one");
+        state.chunk_assembly = None;
+        state.pending_manifest_bytes = None;
+        state.snapshot_bootstrap.rest_current_manifest(now);
+        return;
+    }
+
     // Steps 2 + 3: drive the assembly (split borrows below).
     let Some(to_request) = state.chunk_assembly.as_mut().map(|ca| {
         let stale = ca.check_timeouts(now);
@@ -990,8 +1005,8 @@ pub(crate) fn prune_conflicting_snapshot_votes(state: &mut NodeState) {
 }
 
 /// Whether a `SnapshotsInfo` entry `(height, manifest_id)` contradicts our
-/// header chain: a non-positive height, a best-chain header at that height
-/// whose state root does not start with `manifest_id`, a height in the
+/// header chain: a height at which no snapshot is taken, a best-chain header at
+/// that height whose state root does not start with `manifest_id`, a height in the
 /// unreachable NiPoPoW prefix, or a height above the best header once the
 /// header chain is synced. Entries the chain cannot judge yet (headers
 /// still syncing, or a store error) do not conflict.
@@ -1001,6 +1016,10 @@ pub(crate) fn snapshot_vote_conflicts(
     manifest_id: &[u8; 32],
 ) -> bool {
     if height <= 0 {
+        return true;
+    }
+    // Private networks can take snapshots at other heights.
+    if PUBLIC_NETWORK_MAGICS.contains(&state.magic) && !ends_snapshot_epoch(height as u32) {
         return true;
     }
     let Some(store) = state.store.as_utxo() else {
@@ -1473,13 +1492,23 @@ fn maybe_rebuild_serve_snapshot(state: &mut NodeState) {
 /// match them against its headers.
 const SNAPSHOT_EVERY: u32 = 52_224;
 
+/// The networks with [`SNAPSHOT_EVERY`] fixed: mainnet and testnet.
+const PUBLIC_NETWORK_MAGICS: [[u8; 4]; 2] = [
+    ergo_chain_spec::NetworkParams::MAINNET.magic,
+    ergo_chain_spec::NetworkParams::TESTNET.magic,
+];
+
+/// Whether `height` is the last block of a snapshot epoch.
+fn ends_snapshot_epoch(height: u32) -> bool {
+    height % SNAPSHOT_EVERY == SNAPSHOT_EVERY - 1
+}
+
 /// Whether a snapshot is taken after the block at `height`: the last block of
 /// a snapshot epoch, and only while the chain is within one epoch of the best
 /// known header (a node still catching up does not build snapshots for
 /// heights the network has long moved past).
 fn is_snapshot_height(height: u32, best_header_height: u32) -> bool {
-    height % SNAPSHOT_EVERY == SNAPSHOT_EVERY - 1
-        && best_header_height.saturating_sub(height) <= SNAPSHOT_EVERY
+    ends_snapshot_epoch(height) && best_header_height.saturating_sub(height) <= SNAPSHOT_EVERY
 }
 
 /// Rebuild `/api/v1/identity` from current store state and
@@ -2379,6 +2408,57 @@ mod tests {
         assert!(state.pending_manifest_bytes.is_none());
         assert!(state.reconstructed_tree.is_none());
         assert_eq!(state.snapshot_bootstrap.state(), BootstrapState::Halted);
+    }
+
+    #[test]
+    fn a_stalled_chunk_download_looks_for_another_snapshot() {
+        use ergo_sync::snapshot_bootstrap::CHUNK_SILENCE_LIMIT;
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = crate::node::tests::make_state(&dir.path().join("state.redb"));
+        state.utxo_bootstrap_enabled = true;
+        state.snapshot_bootstrap = verified_bootstrap(52_223, [0xAA; 32], 1);
+        let id = ergo_primitives::digest::Digest32::from_bytes([0x11; 32]);
+        let assembly = ergo_sync::snapshot_bootstrap::ChunkAssembly::new(vec![id]);
+        state.chunk_assembly = Some(assembly);
+        state.pending_manifest_bytes = Some(vec![1, 2, 3]);
+        let start = std::time::Instant::now();
+        let before = start + CHUNK_SILENCE_LIMIT - std::time::Duration::from_millis(1);
+        for now in [start, before] {
+            super::drive_chunk_download(&mut state, now);
+            assert!(state.chunk_assembly.is_some());
+        }
+
+        super::drive_chunk_download(&mut state, start + CHUNK_SILENCE_LIMIT);
+
+        assert!(state.chunk_assembly.is_none());
+        assert!(state.pending_manifest_bytes.is_none());
+        assert_eq!(state.snapshot_bootstrap.state(), BootstrapState::Querying);
+        assert!(state.snapshot_bootstrap.should_query(&synthetic_voter(1)));
+    }
+
+    #[test]
+    fn offers_on_public_networks_count_at_snapshot_heights() {
+        use ergo_chain_spec::NetworkParams;
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = crate::node::tests::make_state(&dir.path().join("state.redb"));
+        for (params, any_height) in [
+            (NetworkParams::MAINNET, false),
+            (NetworkParams::TESTNET, false),
+            (NetworkParams::DEVNET, true),
+        ] {
+            state.magic = params.magic;
+            for (height, taken) in [
+                (52_223, true),
+                (52_224, any_height),
+                (52_213, any_height),
+                (522_239, true),
+                (0, false),
+                (-1, false),
+            ] {
+                let conflicts = super::snapshot_vote_conflicts(&state, height, &[1; 32]);
+                assert_eq!(!conflicts, taken, "{params:?} {height}");
+            }
+        }
     }
 
     #[test]

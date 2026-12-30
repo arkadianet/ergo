@@ -674,11 +674,11 @@ fn candidate_metrics_describe_retained_transactions_and_collected_fees() {
     assert!(w.metrics.transactions_size_bytes > empty_w.metrics.transactions_size_bytes);
 }
 
-/// A required transaction that fits selection but not together with the fee
-/// transaction it creates is trimmed last and reported; the candidate is
-/// still built.
+/// A required transaction that fits the block but not together with the fee
+/// transaction it needs is left out and reported; the candidate is still
+/// built. A requested one refuses the candidate.
 #[test]
-fn required_transaction_trimmed_for_the_fee_transaction_is_reported_not_fatal() {
+fn required_transaction_without_room_for_the_fee_transaction_is_reported_not_fatal() {
     use ergo_mempool::{pool::Entry, types::TxSource};
     use ergo_mining::candidate::generate_candidate_with_transactions_cancellable;
     use ergo_ser::{
@@ -833,8 +833,8 @@ fn required_transaction_trimmed_for_the_fee_transaction_is_reported_not_fatal() 
     );
     let (emission, one, fees) = costs(1);
     let per_input = costs(2).1 - one;
-    // The largest requirement selection admits (launch cost limit minus the
-    // safety gap and emission) leaves no room for its fee transaction.
+    // The largest requirement that fits the budget by itself (launch cost limit
+    // minus the safety gap and emission) leaves no room for its fee transaction.
     let budget = 1_000_000 - 150_000 - emission;
     let n = 1 + ((budget - one) / per_input) as usize;
     assert!(per_input < fees && n < inputs.len());
@@ -849,11 +849,11 @@ fn required_transaction_trimmed_for_the_fee_transaction_is_reported_not_fatal() 
         .filter(|e| e.tx_id.as_bytes() == id.as_bytes())
         .map(|e| e.reason.as_str())
         .collect();
-    assert_eq!(reasons, ["required_final_fee_or_section_budget"]);
+    assert_eq!(reasons, ["required_cost_budget"]);
     let error = spend(n, true).unwrap_err();
     assert!(
         matches!(error, MiningError::InvalidRequest(ref reason)
-        if reason.contains("final fee transaction exceed the block budget")),
+        if reason.ends_with("cost_budget")),
         "{error}"
     );
 }
@@ -2333,68 +2333,32 @@ fn candidate_cancelled_after_completed_proof_preserves_pristine_base() {
     );
 }
 
-/// Warm synthetic engine benchmark: a fixed parent, fixed script-visible
-/// timestamp, 32 independent fee-paying true-script transactions, and a
-/// separately primed AVL base for each path. Timed regions include the engine
-/// build and publish; solution inspection and byte-parity checks are excluded.
-/// This measures repeated identical selection, not live mainnet workloads.
-#[test]
-#[ignore = "manual synthetic candidate-refresh benchmark"]
-fn benchmark_same_parent_full_refresh_proof_reuse() {
+/// `count` boxes and a pooled spend of each that pays its fee in one output.
+fn fee_paying_pool(
+    regime: &Regime,
+    count: usize,
+) -> (Vec<ErgoBox>, Vec<ergo_mempool::pool::Entry>) {
     use ergo_mempool::{pool::Entry, types::TxSource};
-    use ergo_mining::{
-        engine::build_and_publish_cached, solution::SolutionOutcome,
-        state_view::CandidateProofCache, work_message::MinerSolution,
-    };
-    use ergo_ser::{
-        ergo_tree::ErgoTree,
-        opcode::Expr,
-        sigma_type::SigmaType,
-        sigma_value::{SigmaBoolean, SigmaValue},
-        transaction::transaction_id,
-    };
+    use ergo_ser::transaction::transaction_id;
 
-    const COUNT: usize = 32;
-    const SAMPLES: usize = 31;
-    let regime = Regime::pre_eip27();
-    let tree = ErgoTree {
-        version: 0,
-        has_size: true,
-        constant_segregation: false,
-        reserved_header_bits: 0,
-        has_deserialize: Default::default(),
-        read_types: Default::default(),
-        constants: Vec::new(),
-        body: Expr::Const {
-            tpe: SigmaType::SSigmaProp,
-            val: SigmaValue::SigmaProp(SigmaBoolean::TrivialProp(true).into()),
-        },
-    };
-    let inputs: Vec<_> = (0..COUNT)
-        .map(|index| ErgoBox {
-            candidate: ErgoBoxCandidate::new(
-                100_000_000,
-                tree.clone(),
-                0,
-                Vec::new(),
-                AdditionalRegisters::empty(),
-            )
-            .unwrap(),
-            transaction_id: ModifierId::from_bytes([0xCC; 32]),
-            index: index as u16,
-        })
-        .collect();
-    let (_directory, store, tip) = synced_store_with_inputs(&regime, &inputs, |tip| {
-        pack_interlinks(&[ModifierId::from_bytes(*tip)])
-    });
+    const FEE: u64 = 1_100_000;
+    let tree = read_ergo_tree(&mut VlqReader::new(&[0x08, 0x02, 0x08, 0xd3])).unwrap();
     let fee_tree = read_ergo_tree(&mut VlqReader::new(
         ergo_mempool::validator::MAINNET_FEE_PROPOSITION_BYTES,
     ))
     .unwrap();
-    let entries: Vec<_> = inputs
-        .iter()
-        .map(|input| {
-            let fee = 1_100_000;
+    let output = |value, tree: &ergo_ser::ergo_tree::ErgoTree, height| {
+        let empty = AdditionalRegisters::empty();
+        ErgoBoxCandidate::new(value, tree.clone(), height, Vec::new(), empty).unwrap()
+    };
+    (0..count)
+        .map(|index| {
+            let input = ErgoBox {
+                candidate: output(100_000_000, &tree, 0),
+                transaction_id: ModifierId::from_bytes([0xCC; 32]),
+                index: index as u16,
+            };
+            let height = regime.candidate_height();
             let tx = Transaction {
                 inputs: vec![Input {
                     box_id: input.box_id().unwrap(),
@@ -2403,39 +2367,100 @@ fn benchmark_same_parent_full_refresh_proof_reuse() {
                 }],
                 data_inputs: Vec::new(),
                 output_candidates: vec![
-                    ErgoBoxCandidate::new(
-                        100_000_000 - fee,
-                        tree.clone(),
-                        regime.candidate_height(),
-                        Vec::new(),
-                        AdditionalRegisters::empty(),
-                    )
-                    .unwrap(),
-                    ErgoBoxCandidate::new(
-                        fee,
-                        fee_tree.clone(),
-                        regime.candidate_height(),
-                        Vec::new(),
-                        AdditionalRegisters::empty(),
-                    )
-                    .unwrap(),
+                    output(100_000_000 - FEE, &tree, height),
+                    output(FEE, &fee_tree, height),
                 ],
             };
             let bytes = serialize_txs(std::slice::from_ref(&tx)).pop().unwrap();
-            Entry::new(
+            let entry = Entry::new(
                 Digest32::from_bytes(*transaction_id(&tx).unwrap().as_bytes()),
                 Arc::from(bytes.clone()),
                 vec![input.box_id().unwrap()],
                 Vec::new(),
                 Vec::new(),
-                fee,
+                FEE,
                 1,
                 bytes.len() as u32,
                 0,
                 TxSource::Api,
-            )
+            );
+            (input, entry)
         })
-        .collect();
+        .unzip()
+}
+
+/// With more pooled work than a block holds, the block is full with its fee
+/// transaction in it, and no transaction is taken out again for that.
+#[test]
+fn a_full_block_has_room_for_its_fee_transaction() {
+    let regime = Regime::pre_eip27();
+    let mut launch = ergo_validation::scala_launch();
+    launch.max_block_cost = 400_000;
+    let (inputs, entries) = fee_paying_pool(&regime, 40);
+    let (_directory, store, _) = synced_store_with_launch(&regime, &inputs, launch, |tip| {
+        pack_interlinks(&[ModifierId::from_bytes(*tip)])
+    });
+    let snapshot = store.committed_snapshot().unwrap().unwrap();
+    let pool = MempoolReadSnapshot::from_entries(entries);
+    let candidate = ergo_mining::candidate::generate_candidate_with_transactions(
+        &snapshot,
+        ergo_chain_spec::Network::Mainnet,
+        BuildMode::Full,
+        &pool,
+        &[],
+        &MINER_PK,
+        &MonetarySettings::mainnet(),
+        None,
+        None,
+        &DifficultyParams::mainnet(),
+        &[],
+        &std::collections::BTreeMap::new(),
+        &ergo_validation::VotingSettings::mainnet(),
+        &[],
+        &mut Vec::new(),
+    )
+    .unwrap()
+    .unwrap()
+    .0;
+    let observation = &candidate.observation;
+    let cost: u64 = observation
+        .transactions
+        .iter()
+        .map(|tx| tx.validation_cost)
+        .sum();
+    assert!(cost < 400_000 && cost > 380_000, "{cost}");
+    let taken = observation
+        .transactions
+        .iter()
+        .filter(|tx| tx.category == "public")
+        .count();
+    assert_eq!(observation.excluded.len(), 40 - taken);
+    assert!(observation
+        .excluded
+        .iter()
+        .all(|e| e.reason == "cost_budget"));
+}
+
+/// Warm synthetic engine benchmark: a fixed parent, fixed script-visible
+/// timestamp, 32 independent fee-paying true-script transactions, and a
+/// separately primed AVL base for each path. Timed regions include the engine
+/// build and publish; solution inspection and byte-parity checks are excluded.
+/// This measures repeated identical selection, not live mainnet workloads.
+#[test]
+#[ignore = "manual synthetic candidate-refresh benchmark"]
+fn benchmark_same_parent_full_refresh_proof_reuse() {
+    use ergo_mining::{
+        engine::build_and_publish_cached, solution::SolutionOutcome,
+        state_view::CandidateProofCache, work_message::MinerSolution,
+    };
+
+    const COUNT: usize = 32;
+    const SAMPLES: usize = 31;
+    let regime = Regime::pre_eip27();
+    let (inputs, entries) = fee_paying_pool(&regime, COUNT);
+    let (_directory, store, tip) = synced_store_with_inputs(&regime, &inputs, |tip| {
+        pack_interlinks(&[ModifierId::from_bytes(*tip)])
+    });
     let pool = MempoolReadSnapshot::from_entries(entries);
     let expected = {
         let snapshot = store.committed_snapshot().unwrap().unwrap();

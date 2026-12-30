@@ -675,12 +675,20 @@ impl WalletEngine {
         Ok(())
     }
 
+    /// Whether the phrase belongs to the wallet, which has to be unlocked:
+    /// [`WalletAdminError::Locked`] otherwise. `false` without a wallet.
     pub fn check(
         &mut self,
         mnemonic: String,
         mnemonic_pass: String,
     ) -> Result<bool, WalletAdminError> {
         let (mnemonic, mnemonic_pass) = (Zeroizing::new(mnemonic), Zeroizing::new(mnemonic_pass));
+        if matches!(
+            self.storage.read().lock_state(),
+            ergo_wallet::storage::LockState::Locked
+        ) {
+            return Err(WalletAdminError::Locked);
+        }
         // `check` is a yes/no oracle over the recovery phrase — the same
         // brute-force surface as unlock, so it shares the failed-attempt
         // budget (a mismatch counts as a failure; a match resets it).

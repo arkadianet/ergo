@@ -16,6 +16,46 @@ infrastructure.
 
 ## [Unreleased]
 
+## [0.18.1] - 2026-12-30
+
+**This version contains fixes and needs much less memory. Everyone who runs a node should upgrade.**
+
+Upgrade notes:
+
+- Configurations and data directories of 0.18.0 keep working. No new sync and no new index is needed. Blocks an earlier version rejected are validated again once at the first start.
+- A node on 0.17.0 or older should go straight to this version. The upgrade notes of 0.18.0 below apply as well.
+- A client that sends more than 256 KiB in a request body gets `413` on routes that do not take transactions, blocks, scripts or lists of header ids. The [configuration reference](docs/configuration.md#request-bodies) lists the routes that still take 2 MiB.
+- `/wallet/check` answers `400` with the reason `wallet_locked` while the wallet is locked; it was `200` with `matched: false`, also for the right phrase.
+
+### Changed
+
+- **The page caches are smaller by default.** `[store] indexer_redb_cache_bytes` is 256 MiB (was 1 GiB). A node that starts with a last block at most a day old uses 64 MiB each for `state.redb` and the extra index. `peers_redb_cache_bytes` is 16 MiB (was 1 GiB). A size you set applies as before. Indexing blocks during a sync writes about a tenth more bytes to the index than with 1 GiB.
+- **The AVL node cache shrinks to 16 MiB once the node is synced**, also when `[store] cache_bytes` is larger. That setting now applies while the node syncs.
+- **The peer location databases are read from the file for each lookup.** A database that is replaced while the node runs is used from the next lookup on.
+- **The mempool and block assembly check two more limits of their own.** The reasons are `script_policy` and `output_policy`, and the sending peer is not penalized. No mainnet transaction up to block 1,948,374 would have been declined for them. This is local policy; blocks are judged as before.
+- **Request bodies are limited to 256 KiB on most API routes.** It was 2 MiB. A larger body answers `413`, on native JSON routes with the reason `body_too_large`. Routes that take mining candidates answered `400`.
+- **`/wallet/check` says when the wallet is locked**, as `/api/v1/wallet/mnemonic/verify` does since 0.18.0. A phrase can be compared only while the wallet is unlocked.
+- **A node that starts from a UTXO snapshot takes offers only for the heights at which snapshots are made**, on mainnet and testnet. When no part of the chosen snapshot arrives for 15 minutes although a peer that has it is connected, it asks all peers again and takes another one if there is one.
+- **A peer that answers a request for a transaction with other bytes is not listened to again for that transaction.** The next peer that announced it is asked at once, and not after a timeout.
+- **A handshake of full size that cannot be read costs the peer a penalty.** One that is only incomplete still does not.
+
+### Performance
+
+- **A node with the extra index takes less memory.** In our test it peaked near half of what 0.18.0 needs while it syncs, and stayed at about 240 MB in the first 50 minutes at the tip, where 0.18.0 went on rising above 300 MB.
+- `[api.peer_details]` with the city database no longer takes 135 MB of memory.
+- `ergo-node revalidate` of 10,000 recent blocks takes 0.3 GB of memory instead of 2.6 GB, in the same time.
+- A connected peer that sends nothing no longer holds a read buffer of up to 128 KiB.
+- **A block that fails validation is validated once.** Its AD proof is still compared first, so the recorded reason is the same.
+- **A block template from a full mempool is built faster.** The cost of the transaction that collects the fees is set aside while transactions are selected, so none has to be taken out again afterwards. The block holds as many as before.
+- **The curve points of a box with several of them are checked once**, when the output is created, and not again when the box is first read.
+
+### Fixed
+
+- **Scripts are judged as by the Scala node in more cases.** Results and costs were compared with the Scala node 6.0.9 on millions of generated inputs.
+- **The NiPoPoW proof a node stores for new nodes always ends ten blocks before the snapshot.** On a node that was still catching up it could end later.
+- **Lists of unspent boxes by token name a box once**, also when it holds the token in more than one entry.
+- **`ergo-wallet`: a condition with a constant inside is refused with an error when it is signed without the data of the next block.**
+
 ## [0.18.0] - 2026-12-29
 
 **This version contains security fixes and the rules that are new in the Scala node 6.0.9. Everyone who runs a node or the wallet daemon should upgrade.**

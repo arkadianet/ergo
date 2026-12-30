@@ -651,8 +651,7 @@ fn migrate_copy(source: &std::path::Path) -> tempfile::TempDir {
         path.display()
     );
     let open_start = Instant::now();
-    let (store, outcome) =
-        IndexerStore::open_for_boot(&path, ergo_state::DEFAULT_REDB_CACHE_BYTES).unwrap();
+    let (store, outcome) = IndexerStore::open_for_boot(&path, 1024 * 1024).unwrap();
     assert_eq!(
         outcome,
         OpenOutcome::MigrationPending,

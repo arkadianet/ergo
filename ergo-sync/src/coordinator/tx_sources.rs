@@ -69,7 +69,7 @@ pub(super) struct TxSources {
     deferred: Vec<TxId>,
     held_off: HashMap<TxId, Instant>,
     held_off_order: VecDeque<TxId>,
-    /// Hashes of transaction bytes that failed admission on `failed_tip`.
+    /// Hashes of the copies that failed admission on `failed_tip`.
     failed_copies: HashSet<TxId>,
     failed_tip: [u8; 32],
 }
@@ -169,18 +169,18 @@ impl TxSources {
         }
     }
 
-    pub(super) fn note_failed_copy(&mut self, bytes_hash: [u8; 32], tip: [u8; 32]) {
+    pub(super) fn note_failed_copy(&mut self, copy: [u8; 32], tip: [u8; 32]) {
         if self.failed_tip != tip {
             self.failed_copies.clear();
             self.failed_tip = tip;
         }
         if self.failed_copies.len() < MAX_FAILED_COPIES {
-            self.failed_copies.insert(bytes_hash);
+            self.failed_copies.insert(copy);
         }
     }
 
-    pub(super) fn is_failed_copy(&self, bytes_hash: &[u8; 32], tip: &[u8; 32]) -> bool {
-        self.failed_tip == *tip && self.failed_copies.contains(bytes_hash)
+    pub(super) fn is_failed_copy(&self, copy: &[u8; 32], tip: &[u8; 32]) -> bool {
+        self.failed_tip == *tip && self.failed_copies.contains(copy)
     }
 
     #[cfg(test)]

@@ -1,7 +1,7 @@
 //! Optional DB-IP Lite updates. This module never receives a peer IP.
 //! Downloads run off the API/P2P loops; only validated MMDBs replace the cache.
 
-use super::{Database, PeerLookupConfig, PeerResolver};
+use super::{Database, IpDatabase, PeerLookupConfig, PeerResolver};
 use maxminddb::Reader;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -158,7 +158,7 @@ async fn update_loop(resolver: Weak<PeerResolver>, cache_dir: PathBuf, kinds: Ve
                 return;
             };
             let minimum_epoch = match &*active.database(kind).read() {
-                Database::Loaded(reader) => Some(reader.metadata().build_epoch),
+                Database::Loaded(database) => Some(database.metadata().build_epoch),
                 _ => None,
             };
             drop(active);
@@ -184,8 +184,8 @@ async fn update_loop(resolver: Weak<PeerResolver>, cache_dir: PathBuf, kinds: Ve
                 return;
             };
             match result {
-                Ok(reader) => {
-                    active.install(kind, Database::Loaded(reader));
+                Ok(database) => {
+                    active.install(kind, Database::Loaded(database));
                     tracing::info!(database = kind.name(), %release, "installed DB-IP Lite peer database (CC BY 4.0; https://db-ip.com)");
                 }
                 Err(error) => {
@@ -206,7 +206,7 @@ async fn download(
     release: &str,
     minimum_epoch: Option<u64>,
     limits: (u64, u64),
-) -> Result<Reader<Vec<u8>>, Error> {
+) -> Result<IpDatabase, Error> {
     let mut response = client.get(url).send().await?.error_for_status()?;
     // error_for_status does not reject redirects. Never follow them or decode
     // their bodies as a dataset, including HTTPS -> HTTP redirects.
@@ -252,10 +252,12 @@ async fn download(
             return Err("download is older than the installed database".into());
         }
         reader.verify()?;
+        drop(reader);
         unpacked.as_file().sync_all()?;
         // NamedTempFile::persist atomically replaces the destination on Unix
         // and Windows. Failed or partial downloads never replace good data.
-        unpacked.persist(kind.path(&cache_dir))?;
+        let path = kind.path(&cache_dir);
+        unpacked.persist(&path)?;
         // A missing marker only causes an extra download, never lost data.
         let marker_result = (|| -> Result<(), Error> {
             let mut marker = tempfile::NamedTempFile::new_in(&cache_dir)?;
@@ -267,7 +269,7 @@ async fn download(
         if let Err(error) = marker_result {
             tracing::warn!(%error, "could not save peer database release marker");
         }
-        Ok(reader)
+        Ok(IpDatabase::open(&path)?)
     })
     .await?
 }
@@ -533,10 +535,9 @@ mod tests {
         assert_eq!(result.hostname_status, "disabled");
         // A hot reload must refresh existing peer cache entries immediately,
         // preserving DNS state, and later failure must retain the working data.
-        resolver.install(
-            Kind::Asn,
-            Database::Loaded(Reader::from_source(fixture(Kind::Asn, 101)).unwrap()),
-        );
+        let asn = dir.path().join("asn.mmdb");
+        std::fs::write(&asn, fixture(Kind::Asn, 101)).unwrap();
+        resolver.install(Kind::Asn, Database::Loaded(IpDatabase::open(&asn).unwrap()));
         resolver.failed_update(Kind::City);
         let result = resolver.resolve(ip);
         assert_eq!(result.country_code.as_deref(), Some("ZZ"));

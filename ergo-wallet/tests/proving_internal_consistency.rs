@@ -1370,3 +1370,91 @@ fn cand_chain_at_max_depth_proves_and_verifies() {
         .join()
         .unwrap();
 }
+
+/// A constant inside a condition is refused with an error, also beside a key
+/// the wallet holds.
+#[test]
+fn a_constant_inside_a_condition_is_an_error() {
+    use ergo_wallet::WalletError;
+
+    let secret = test_scalar(41);
+    let pk = pubkey_from_scalar(&secret);
+    let registry = registry_with_dlog(&pk, secret);
+    let key = || dlog_proposition(&pk);
+    for constant in [true, false] {
+        let constant = || SigmaBoolean::TrivialProp(constant);
+        for proposition in [
+            cand(vec![constant(), key()]),
+            cor(vec![constant(), key()]),
+            cor(vec![key(), constant()]),
+            cthreshold(2, vec![constant(), key(), key()]),
+            cand(vec![key(), cor(vec![constant(), key()])]),
+        ] {
+            let result = prove_sigma(
+                &proposition,
+                &registry,
+                b"message",
+                &HintsBag::empty(),
+                &mut deterministic_rng(b"constant"),
+            );
+            assert!(
+                matches!(
+                    result,
+                    Err(WalletError::TxBuild(_) | WalletError::MissingSecret(_))
+                ),
+                "{proposition:?}: {result:?}"
+            );
+        }
+    }
+}
+
+/// The pool takes the proofs of this wallet, whatever the condition: they end
+/// where their check ends.
+#[test]
+fn proofs_are_read_to_their_end() {
+    use ergo_sigma::policy::{LocalScriptPolicy, ScriptPolicyScope};
+    use ergo_sigma::verify::SigmaVerifyError;
+
+    let secrets: Vec<Scalar> = (50..55).map(test_scalar).collect();
+    let pairs: Vec<([u8; 33], Scalar)> = secrets
+        .iter()
+        .map(|s| (pubkey_from_scalar(s), *s))
+        .collect();
+    let own = |i: usize| dlog_proposition(&pairs[i].0);
+    let other = |seed: u8| dlog_proposition(&pubkey_from_scalar(&test_scalar(seed)));
+    let registry = registry_with_dlogs(&pairs);
+    for proposition in [
+        own(0),
+        cand(vec![own(0), own(1)]),
+        cor(vec![other(90), own(1), other(91)]),
+        cthreshold(2, vec![own(0), other(90), own(2), other(91), other(92)]),
+        cor(vec![
+            cand(vec![other(90), other(91)]),
+            cthreshold(1, vec![own(0), cand(vec![own(1), own(2)]), other(92)]),
+        ]),
+    ] {
+        let message = b"message";
+        let (proof, _) = prove_sigma(
+            &proposition,
+            &registry,
+            message,
+            &HintsBag::empty(),
+            &mut deterministic_rng(b"length"),
+        )
+        .unwrap();
+        let longer = [&proof[..], &[0]].concat();
+        let verify = |proof: &[u8]| verify_sigma_proof(&proposition, proof, message);
+        assert!(verify(&proof).unwrap());
+        assert!(verify(&longer).unwrap());
+        let _pool = ScriptPolicyScope::local(LocalScriptPolicy::STANDARD);
+        assert!(verify(&proof).unwrap(), "{proposition:?}");
+        assert!(
+            matches!(
+                verify(&longer),
+                Err(SigmaVerifyError::ProofLengthPolicy { max, len })
+                    if (max, len) == (proof.len(), proof.len() + 1)
+            ),
+            "{proposition:?}"
+        );
+    }
+}

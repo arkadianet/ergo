@@ -1,4 +1,8 @@
 //! Comparison-only Scala parity views. Never feed these views to a codec.
+use ergo_primitives::{
+    reader::{ReadError, VlqReader},
+    writer::VlqWriter,
+};
 use ergo_ser::{
     ad_proofs::ADProofs,
     autolykos::AutolykosSolution,
@@ -35,6 +39,11 @@ pub(super) trait ParityNormalize {
         false
     }
 
+    /// Whether an output this value holds is written past its size window.
+    fn has_box_past_window(&self) -> bool {
+        false
+    }
+
     /// Whether a type this value holds, nested box scripts and registers
     /// included, is written with more nested reads than the 8 a reader makes:
     /// a compact descriptor names two layers in one.
@@ -44,7 +53,8 @@ pub(super) trait ParityNormalize {
 
     /// A node at the deepest expression level reads one level deeper once
     /// written: a Boolean leaf, or a pre-v3 constant under a builder Upcast.
-    fn has_depth_expanding_write(&self) -> bool {
+    /// The value is taken to be read at reader level `floor`.
+    fn has_depth_expanding_write(&self, _floor: usize) -> bool {
         false
     }
 
@@ -155,16 +165,16 @@ impl ParityNormalize for SigmaType {
         self.clone()
     }
     fn has_type_depth_expansion(&self) -> bool {
-        let mut w = ergo_primitives::writer::VlqWriter::new();
+        let mut w = VlqWriter::new();
         if ergo_ser::sigma_type::write_type(&mut w, self).is_err() {
             return false;
         }
         let bytes = w.result();
-        let mut r = ergo_primitives::reader::VlqReader::new(&bytes);
+        let mut r = VlqReader::new(&bytes);
         r.set_ergo_tree_version(Some(3));
         matches!(
             ergo_ser::sigma_type::read_type(&mut r),
-            Err(ergo_primitives::reader::ReadError::DepthLimitExceeded { max: 8 })
+            Err(ReadError::DepthLimitExceeded { max: 8 })
         )
     }
 }
@@ -211,8 +221,8 @@ impl<A: ParityNormalize, B: ParityNormalize> ParityNormalize for (A, B) {
     fn has_pending_upcast_strip(&self) -> bool {
         self.0.has_pending_upcast_strip() || self.1.has_pending_upcast_strip()
     }
-    fn has_depth_expanding_write(&self) -> bool {
-        self.0.has_depth_expanding_write() || self.1.has_depth_expanding_write()
+    fn has_depth_expanding_write(&self, floor: usize) -> bool {
+        self.0.has_depth_expanding_write(floor) || self.1.has_depth_expanding_write(floor)
     }
     fn parity_normalized(&self, after_write: bool) -> impl PartialEq {
         (
@@ -233,8 +243,8 @@ impl<T: ParityNormalize> ParityNormalize for Vec<T> {
     fn has_pending_upcast_strip(&self) -> bool {
         self.iter().any(ParityNormalize::has_pending_upcast_strip)
     }
-    fn has_depth_expanding_write(&self) -> bool {
-        self.iter().any(ParityNormalize::has_depth_expanding_write)
+    fn has_depth_expanding_write(&self, floor: usize) -> bool {
+        self.iter().any(|x| x.has_depth_expanding_write(floor))
     }
     fn parity_normalized(&self, after_write: bool) -> impl PartialEq {
         self.iter()
@@ -304,11 +314,27 @@ fn normalize_value(value: &mut SigmaValue, version: u8, after_write: bool) {
     }
 }
 impl ParityNormalize for SigmaValue {
+    /// Only the scripts of box values have casts the writer strips: it writes
+    /// a register or extension value as a version 3 script does.
+    fn has_pending_upcast_strip(&self) -> bool {
+        match self {
+            SigmaValue::CanonicalBoxBytes { bytes, .. } => {
+                let mut r = VlqReader::new(bytes).with_activated_script_version(3);
+                ergo_ser::ergo_box::read_accepted_ergo_box(&mut r)
+                    .is_ok_and(|b| b.has_pending_upcast_strip())
+            }
+            SigmaValue::Opt(Some(inner)) => inner.has_pending_upcast_strip(),
+            SigmaValue::Unevaluated(expr) => expr_boxes_have_pending_strip(expr),
+            SigmaValue::Coll(_) | SigmaValue::Tuple(_) | SigmaValue::ConcreteCollection { .. } => {
+                self.children().iter().any(|v| v.has_pending_upcast_strip())
+            }
+            _ => false,
+        }
+    }
     fn has_type_depth_expansion(&self) -> bool {
         match self {
             SigmaValue::OpaqueBoxBytes(bytes) | SigmaValue::CanonicalBoxBytes { bytes, .. } => {
-                let mut r =
-                    ergo_primitives::reader::VlqReader::new(bytes).with_activated_script_version(3);
+                let mut r = VlqReader::new(bytes).with_activated_script_version(3);
                 ergo_ser::ergo_box::read_ergo_box(&mut r)
                     .is_ok_and(|b| b.has_type_depth_expansion())
             }
@@ -327,8 +353,8 @@ impl ParityNormalize for SigmaValue {
     /// A box in a standalone constant whose script, as the box is written,
     /// no longer reads within the limit at the box's level (see
     /// [`box_write_exceeds_depth`]). `write_constant` writes at version 3.
-    fn has_depth_expanding_write(&self) -> bool {
-        box_write_exceeds_depth(self, 0, 3)
+    fn has_depth_expanding_write(&self, floor: usize) -> bool {
+        box_write_exceeds_depth(self, floor, 3)
     }
     fn parity_normalized(&self, after_write: bool) -> impl PartialEq {
         let mut value = self.clone();
@@ -700,6 +726,13 @@ fn reinsert_operand_upcast(a: &mut Expr, b: &mut Expr, types: &OperandTypes) {
     });
 }
 
+/// Whether a box value in a constant of `expr` holds a script with a cast the
+/// writer strips.
+fn expr_boxes_have_pending_strip(expr: &Expr) -> bool {
+    ergo_ser::opcode::preorder(expr)
+        .any(|(_, node)| matches!(node, Expr::Const { val, .. } if val.has_pending_upcast_strip()))
+}
+
 fn has_pending_strip(expr: &Expr) -> bool {
     let Expr::Op(node) = expr else {
         return false; // Never inspect retained Expr::Unparsed bytes.
@@ -787,45 +820,21 @@ impl ParityNormalize for ErgoTree {
     ///   them (nightly_roundtrip_2026_12_04.tsv).
     /// - a box held in a constant whose script, in the form this tree writes
     ///   the box, no longer reads within the limit at the box's level.
-    fn has_depth_expanding_write(&self) -> bool {
-        // Segregated constants are read before the body, at level 0.
-        if self
-            .constants
+    fn has_depth_expanding_write(&self, floor: usize) -> bool {
+        // Segregated constants are read before the body, at the same level.
+        self.constants
             .iter()
-            .any(|(_, value)| box_write_exceeds_depth(value, 0, self.version))
-        {
-            return true;
-        }
-        let mut stack = vec![(&self.body, 0, false)];
-        while let Some((expr, depth, under_cast)) = stack.pop() {
-            match expr {
-                Expr::Const {
-                    tpe: SigmaType::SBoolean,
-                    ..
-                } if depth == 109 => return true,
-                // A constant node's value is read one level below the node.
-                Expr::Const { val, .. }
-                    if box_write_exceeds_depth(val, depth + 1, self.version) =>
-                {
-                    return true;
-                }
-                _ if self.version < 3 && under_cast && exceeds_depth(expr, depth, self.version) => {
-                    return true;
-                }
-                _ => {}
-            }
-            let is_cast = matches!(expr, Expr::Op(IrNode { opcode: 0x7e, .. }));
-            stack.extend(
-                ergo_ser::opcode::children(expr)
-                    .into_iter()
-                    .map(|c| (c, depth + 1, under_cast || is_cast)),
-            );
-        }
-        false
+            .any(|(_, value)| box_write_exceeds_depth(value, floor, self.version))
+            || expr_write_exceeds_depth(&self.body, floor, self.version)
     }
 
     fn has_pending_upcast_strip(&self) -> bool {
-        self.version < 3 && has_pending_strip(&self.body)
+        (self.version < 3 && has_pending_strip(&self.body))
+            || self
+                .constants
+                .iter()
+                .any(|(_, v)| v.has_pending_upcast_strip())
+            || expr_boxes_have_pending_strip(&self.body)
     }
 
     fn parity_normalized(&self, after_write: bool) -> impl PartialEq {
@@ -842,19 +851,56 @@ impl ParityNormalize for ErgoTree {
     }
 }
 
+/// `has_depth_expanding_write` for an expression read at `depth` under tree
+/// version `version`.
+fn expr_write_exceeds_depth(expr: &Expr, depth: usize, version: u8) -> bool {
+    let mut stack = vec![(expr, depth, false)];
+    while let Some((expr, depth, under_cast)) = stack.pop() {
+        match expr {
+            Expr::Const {
+                tpe: SigmaType::SBoolean,
+                ..
+            } if depth == 109 => return true,
+            // A constant node's value is read one level below the node.
+            Expr::Const { val, .. } if box_write_exceeds_depth(val, depth + 1, version) => {
+                return true;
+            }
+            _ if version < 3 && under_cast && exceeds_depth(expr, depth, version) => {
+                return true;
+            }
+            _ => {}
+        }
+        // Packed as bits, so these leaves are not written one by one.
+        let packed = matches!(expr, Expr::Op(node)
+            if ergo_ser::opcode::concrete_bool_collection(node).is_some()
+                || matches!(&node.payload, Payload::Two(a, b)
+                    if ergo_ser::opcode::relation2_bool_pair(node.opcode, a, b).is_some()));
+        if packed {
+            continue;
+        }
+        let is_cast = matches!(expr, Expr::Op(IrNode { opcode: 0x7e, .. }));
+        stack.extend(
+            ergo_ser::opcode::children(expr)
+                .into_iter()
+                .map(|c| (c, depth + 1, under_cast || is_cast)),
+        );
+    }
+    false
+}
+
 /// Whether `expr`, written as this tree version writes it and read back as an
 /// expression at `depth`, fails the expression depth limit. The reader itself
 /// decides, so its per-node level rules are not copied here.
 fn exceeds_depth(expr: &Expr, depth: usize, tree_version: u8) -> bool {
-    let mut w = ergo_primitives::writer::VlqWriter::new();
+    let mut w = VlqWriter::new();
     if ergo_ser::opcode::write_expr_versioned(&mut w, expr, tree_version).is_err() {
         return false;
     }
     let bytes = w.result();
-    let mut r = ergo_primitives::reader::VlqReader::new(&bytes).with_activated_script_version(3);
+    let mut r = VlqReader::new(&bytes).with_activated_script_version(3);
     matches!(
         ergo_ser::opcode::parse_expr(&mut r, depth, tree_version),
-        Err(ergo_primitives::reader::ReadError::DepthLimitExceeded { max: 110 })
+        Err(ReadError::DepthLimitExceeded { max: 110 })
     )
 }
 
@@ -881,15 +927,15 @@ fn box_write_exceeds_depth(value: &SigmaValue, level: usize, tree_version: u8) -
                 return false;
             };
             let read = |bytes: &[u8]| {
-                let mut r =
-                    ergo_primitives::reader::VlqReader::new(bytes).with_activated_script_version(3);
+                let mut r = VlqReader::new(bytes).with_activated_script_version(3);
                 r.set_nesting_depth_base(level);
+                r.set_ergo_tree_version(Some(tree_version));
                 ergo_ser::sigma_value::read_value(&mut r, &SigmaType::SBox)
             };
             read(bytes).is_ok()
                 && matches!(
                     read(written),
-                    Err(ergo_primitives::reader::ReadError::DepthLimitExceeded { max: 110 })
+                    Err(ReadError::DepthLimitExceeded { max: 110 })
                 )
         }
         // Collection, tuple and option items are read one level deeper.
@@ -902,56 +948,146 @@ fn box_write_exceeds_depth(value: &SigmaValue, level: usize, tree_version: u8) -
     }
 }
 
-/// Whether an extension value, read as the expression at `depth`, keeps an item
-/// as an expression with a Boolean leaf at depth 109. Written as a constant,
-/// that leaf's data read adds a level, as in a script (see the `ErgoTree`
-/// `has_depth_expanding_write`); sigma-state 6.0.7 writes the same bytes and
-/// rejects them at the same limit.
-fn stored_leaf_at_depth_limit(value: &SigmaValue, depth: usize) -> bool {
-    match value {
-        SigmaValue::Coll(_) | SigmaValue::Tuple(_) | SigmaValue::ConcreteCollection { .. } => value
-            .children()
+/// The same for a register or extension value of type `tpe`. Items of a tuple
+/// or collection node are expressions one level deeper, written as those of a
+/// version 3 script; any other value is a constant.
+fn value_write_exceeds_depth(tpe: &SigmaType, value: &SigmaValue, depth: usize) -> bool {
+    match (tpe, value) {
+        (_, SigmaValue::Unevaluated(expr)) => expr_write_exceeds_depth(expr, depth, 3),
+        (SigmaType::STuple(types), SigmaValue::Coll(CollValue::Values(items))) => types
             .iter()
-            .any(|item| stored_leaf_at_depth_limit(item, depth + 1)),
-        SigmaValue::Unevaluated(expr) => {
-            let mut stack = vec![(expr.as_ref(), depth)];
-            while let Some((expr, depth)) = stack.pop() {
-                if depth == 109
-                    && matches!(
-                        expr,
-                        Expr::Const {
-                            tpe: SigmaType::SBoolean,
-                            ..
-                        }
-                    )
-                {
-                    return true;
-                }
-                // Packed as bits, so these leaves are not written one by one.
-                let packed = matches!(expr, Expr::Op(node)
-                    if ergo_ser::opcode::concrete_bool_collection(node).is_some()
-                        || matches!(&node.payload, Payload::Two(a, b)
-                            if ergo_ser::opcode::relation2_bool_pair(node.opcode, a, b).is_some()));
-                if packed {
-                    continue;
-                }
-                stack.extend(
-                    ergo_ser::opcode::children(expr)
-                        .into_iter()
-                        .map(|child| (child, depth + 1)),
-                );
-            }
-            false
-        }
-        _ => false,
+            .zip(items)
+            .any(|(tpe, item)| value_write_exceeds_depth(tpe, item, depth + 1)),
+        (_, SigmaValue::ConcreteCollection { elem_type, items }) => items
+            .iter()
+            .any(|item| value_write_exceeds_depth(elem_type, item, depth + 1)),
+        // A constant node's value is read one level below the node.
+        _ => box_write_exceeds_depth(value, depth + 1, 3),
     }
+}
+
+/// The register block that `registers`, read from bytes the writer made, were
+/// read from: those bytes are what it writes, but for box values, which it
+/// keeps as received.
+fn received_registers(registers: &AdditionalRegisters) -> Vec<u8> {
+    let mut registers = registers.clone();
+    for register in &mut registers.registers {
+        normalize_value(&mut register.value, 3, false);
+    }
+    let mut w = VlqWriter::new();
+    match ergo_ser::register::write_registers(&mut w, &registers) {
+        Ok(()) => w.result(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// The same for the values of an extension.
+fn received_extension(extension: &ContextExtension) -> Vec<u8> {
+    let mut extension = extension.clone();
+    for (_, value) in extension.values.values_mut() {
+        normalize_value(value, 3, false);
+    }
+    let mut w = VlqWriter::new();
+    match ergo_ser::input::write_context_extension(&mut w, &extension) {
+        Ok(()) => w.result(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Whether an output is written past its size window. A transaction holds one
+/// index byte (at least) for each 32-byte token id.
+fn output_past_window(output: &ErgoBoxCandidate) -> bool {
+    let mut w = VlqWriter::new();
+    ergo_ser::ergo_box::write_ergo_box_candidate(&mut w, output).is_ok()
+        && w.result().len() - 31 * output.tokens.len() > 4096
+}
+
+/// The levels that reading `bytes` with `read` leaves open
+/// ([`VlqReader::leaked_levels`]).
+fn levels_left_open<T>(
+    bytes: &[u8],
+    read: impl Fn(&mut VlqReader) -> Result<T, ReadError>,
+) -> usize {
+    let mut r = VlqReader::new(bytes).with_activated_script_version(3);
+    let _ = read(&mut r);
+    r.leaked_levels()
+}
+
+/// [`value_write_exceeds_depth`] for register or extension values that one
+/// reader reads one after the other from reader level `floor` on.
+fn values_write_exceeds_depth<'a>(
+    values: impl Iterator<Item = (&'a SigmaType, &'a SigmaValue)>,
+    mut floor: usize,
+) -> bool {
+    for (tpe, value) in values {
+        if value_write_exceeds_depth(tpe, value, floor) {
+            return true;
+        }
+        floor += value_levels_left_open(tpe, value);
+    }
+    false
+}
+
+fn value_levels_left_open(tpe: &SigmaType, value: &SigmaValue) -> usize {
+    let register = AdditionalRegisters {
+        registers: vec![RegisterValue {
+            tpe: tpe.clone(),
+            value: value.clone(),
+        }],
+    };
+    let mut w = VlqWriter::new();
+    match ergo_ser::register::write_registers(&mut w, &register) {
+        Ok(()) => levels_left_open(&w.result(), ergo_ser::register::read_registers),
+        Err(_) => 0,
+    }
+}
+
+fn extension_levels_left_open(extension: &ContextExtension) -> usize {
+    let values = extension.values.values();
+    values.map(|(tpe, v)| value_levels_left_open(tpe, v)).sum()
+}
+
+fn script_levels_left_open(output: &ErgoBoxCandidate) -> usize {
+    levels_left_open(
+        output.ergo_tree_bytes(),
+        ergo_ser::ergo_tree::read_ergo_tree,
+    )
+}
+
+/// The same for the extensions and outputs of a transaction.
+fn transaction_write_exceeds_depth<'a>(
+    extensions: impl Iterator<Item = &'a ContextExtension>,
+    outputs: &[ErgoBoxCandidate],
+    mut floor: usize,
+) -> bool {
+    for extension in extensions {
+        if extension.has_depth_expanding_write(floor) {
+            return true;
+        }
+        floor += extension_levels_left_open(extension);
+    }
+    for output in outputs {
+        if output.has_depth_expanding_write(floor) {
+            return true;
+        }
+        let registers = output.additional_registers().registers.iter();
+        floor += script_levels_left_open(output)
+            + registers
+                .map(|reg| value_levels_left_open(&reg.tpe, &reg.value))
+                .sum::<usize>();
+    }
+    false
 }
 
 // Explicit views preserve every other field, including private wire caches.
 // No rebuilding via serializers: doing so would hide codec bugs.
 macro_rules! view {
-    ($ty:ty, $v:ident, $after_write:ident, $body:expr, $headers:expr, $pending:expr, $limit:expr, $bools:expr, $types:expr) => {
+    ($ty:ty, $v:ident, $after_write:ident, $body:expr, $headers:expr, $pending:expr, $limit:expr, $bools:expr, $types:expr $(, $past_window:expr)?) => {
         impl ParityNormalize for $ty {
+            $(fn has_box_past_window(&self) -> bool {
+                let $v = self;
+                $past_window
+            })?
             fn has_type_depth_expansion(&self) -> bool {
                 let $v = self;
                 $types
@@ -968,10 +1104,11 @@ macro_rules! view {
                 let _ = $v;
                 $pending
             }
-            fn has_depth_expanding_write(&self) -> bool {
+            fn has_depth_expanding_write(&self, floor: usize) -> bool {
                 let $v = self;
                 let _ = $v;
-                $bools
+                let exceeds: &dyn Fn(usize) -> bool = &$bools;
+                exceeds(floor)
             }
             fn header_values(&self) -> Vec<HeaderValue<'_>> {
                 let $v = self;
@@ -986,9 +1123,9 @@ view!(
     after_write,
     (v.tpe.clone(), v.value.parity_normalized(after_write)),
     v.value.header_values(),
-    false,
+    v.value.has_pending_upcast_strip(),
     None,
-    false,
+    |floor| value_write_exceeds_depth(&v.tpe, &v.value, floor),
     v.tpe.has_type_depth_expansion() || v.value.has_type_depth_expansion()
 );
 view!(
@@ -997,9 +1134,9 @@ view!(
     after_write,
     v.registers.parity_normalized(after_write),
     v.registers.header_values(),
-    false,
+    v.registers.has_pending_upcast_strip(),
     None,
-    false,
+    |floor| values_write_exceeds_depth(v.registers.iter().map(|reg| (&reg.tpe, &reg.value)), floor),
     v.registers.has_type_depth_expansion()
 );
 view!(
@@ -1020,11 +1157,11 @@ view!(
         .values()
         .flat_map(ParityNormalize::header_values)
         .collect(),
-    false,
-    None,
     v.values
         .values()
-        .any(|(_, value)| stored_leaf_at_depth_limit(value, 0)),
+        .any(|(_, value)| value.has_pending_upcast_strip()),
+    None,
+    |floor| values_write_exceeds_depth(v.values.values().map(|(tpe, value)| (tpe, value)), floor),
     v.values
         .values()
         .any(ParityNormalize::has_type_depth_expansion)
@@ -1036,12 +1173,16 @@ view!(
     (
         v.proof.clone(),
         v.extension().parity_normalized(after_write),
-        v.extension_bytes().to_vec()
+        if after_write {
+            v.extension_bytes().to_vec()
+        } else {
+            received_extension(v.extension())
+        }
     ),
     v.extension().header_values(),
-    false,
+    v.extension().has_pending_upcast_strip(),
     None,
-    v.extension().has_depth_expanding_write(),
+    |floor| v.extension().has_depth_expanding_write(floor),
     v.extension().has_type_depth_expansion()
 );
 view!(
@@ -1050,9 +1191,9 @@ view!(
     after_write,
     (v.box_id, v.spending_proof.parity_normalized(after_write)),
     v.spending_proof.header_values(),
-    false,
+    v.spending_proof.has_pending_upcast_strip(),
     None,
-    v.spending_proof.has_depth_expanding_write(),
+    |floor| v.spending_proof.has_depth_expanding_write(floor),
     v.spending_proof.has_type_depth_expansion()
 );
 view!(
@@ -1061,9 +1202,9 @@ view!(
     after_write,
     (v.box_id, v.extension.parity_normalized(after_write)),
     v.extension.header_values(),
-    false,
+    v.extension.has_pending_upcast_strip(),
     None,
-    v.extension.has_depth_expanding_write(),
+    |floor| v.extension.has_depth_expanding_write(floor),
     v.extension.has_type_depth_expansion()
 );
 view!(
@@ -1084,16 +1225,23 @@ view!(
         v.creation_height,
         v.tokens.clone(),
         v.additional_registers().parity_normalized(after_write),
-        v.register_bytes().to_vec()
+        // Likewise the registers.
+        if after_write {
+            v.register_bytes().to_vec()
+        } else {
+            received_registers(v.additional_registers())
+        }
     ),
     {
         let mut headers = v.ergo_tree().header_values();
         headers.extend(v.additional_registers().header_values());
         headers
     },
-    v.ergo_tree().has_pending_upcast_strip(),
+    v.ergo_tree().has_pending_upcast_strip() || v.additional_registers().has_pending_upcast_strip(),
     Some(4096),
-    v.ergo_tree().has_depth_expanding_write(),
+    |floor| v.ergo_tree().has_depth_expanding_write(floor)
+        || v.additional_registers()
+            .has_depth_expanding_write(floor + script_levels_left_open(v)),
     v.ergo_tree().has_type_depth_expansion() || v.additional_registers().has_type_depth_expansion()
 );
 view!(
@@ -1108,8 +1256,9 @@ view!(
     v.candidate.header_values(),
     v.candidate.has_pending_upcast_strip(),
     None,
-    v.candidate.has_depth_expanding_write(),
-    v.candidate.has_type_depth_expansion()
+    |floor| v.candidate.has_depth_expanding_write(floor),
+    v.candidate.has_type_depth_expansion(),
+    output_past_window(&v.candidate)
 );
 view!(
     Transaction,
@@ -1125,10 +1274,17 @@ view!(
         headers.extend(v.output_candidates.header_values());
         headers
     },
-    v.output_candidates.has_pending_upcast_strip(),
+    v.inputs.has_pending_upcast_strip() || v.output_candidates.has_pending_upcast_strip(),
     None,
-    v.inputs.has_depth_expanding_write() || v.output_candidates.has_depth_expanding_write(),
-    v.inputs.has_type_depth_expansion() || v.output_candidates.has_type_depth_expansion()
+    |floor| transaction_write_exceeds_depth(
+        v.inputs
+            .iter()
+            .map(|input| input.spending_proof.extension()),
+        &v.output_candidates,
+        floor
+    ),
+    v.inputs.has_type_depth_expansion() || v.output_candidates.has_type_depth_expansion(),
+    v.output_candidates.iter().any(output_past_window)
 );
 view!(
     UnsignedTransaction,
@@ -1144,10 +1300,15 @@ view!(
         headers.extend(v.output_candidates.header_values());
         headers
     },
-    v.output_candidates.has_pending_upcast_strip(),
+    v.inputs.has_pending_upcast_strip() || v.output_candidates.has_pending_upcast_strip(),
     None,
-    v.inputs.has_depth_expanding_write() || v.output_candidates.has_depth_expanding_write(),
-    v.inputs.has_type_depth_expansion() || v.output_candidates.has_type_depth_expansion()
+    |floor| transaction_write_exceeds_depth(
+        v.inputs.iter().map(|input| &input.extension),
+        &v.output_candidates,
+        floor
+    ),
+    v.inputs.has_type_depth_expansion() || v.output_candidates.has_type_depth_expansion(),
+    v.output_candidates.iter().any(output_past_window)
 );
 view!(
     BlockTransactions,
@@ -1157,8 +1318,9 @@ view!(
     v.transactions.header_values(),
     v.transactions.has_pending_upcast_strip(),
     None,
-    v.transactions.has_depth_expanding_write(),
-    v.transactions.has_type_depth_expansion()
+    |floor| v.transactions.has_depth_expanding_write(floor),
+    v.transactions.has_type_depth_expansion(),
+    v.transactions.iter().any(|tx| tx.has_box_past_window())
 );
 
 pub(super) fn normalized_tree(tree: &ErgoTree, after_write: bool) -> ErgoTree {
@@ -1199,7 +1361,7 @@ pub(super) fn header_ids_match_wire(
         .iter()
         .filter_map(|&(start, end)| {
             let bytes = reader.data_slice(start, end);
-            let mut r = ergo_primitives::reader::VlqReader::new(bytes);
+            let mut r = VlqReader::new(bytes);
             let header = ergo_ser::header::read_header(&mut r).ok()?;
             if !r.is_empty() {
                 return None;

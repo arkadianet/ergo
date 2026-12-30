@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use bytes::BufMut;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
@@ -253,13 +254,9 @@ struct FrameAdmission {
 pub struct Connection {
     stream: TcpStream,
     magic: [u8; 4],
+    /// Bytes read and not yet consumed. Has no allocation while the peer is
+    /// quiet between frames.
     read_buf: Vec<u8>,
-    /// Landing area for one socket read, reused for the life of the
-    /// connection. Owned rather than a local so it is neither zeroed per
-    /// read nor held inside the read future across an await; a cancelled
-    /// read leaves it untouched because nothing is committed to
-    /// `read_buf` until the read returns.
-    scratch: Box<[u8]>,
     body_idle_timeout: Duration,
     first_body_timeout: Duration,
     /// Absolute deadline for the frame being received, kept ACROSS reads.
@@ -320,7 +317,7 @@ pub enum ConnectionError {
 impl Connection {
     /// Wrap a TcpStream for P2P communication.
     pub fn new(stream: TcpStream, magic: [u8; 4]) -> Self {
-        Self::with_buf(stream, magic, Vec::with_capacity(READ_BUF_SIZE))
+        Self::with_buf(stream, magic, Vec::new())
     }
 
     /// Wrap a TcpStream with pre-existing buffered data.
@@ -336,7 +333,6 @@ impl Connection {
             stream,
             magic,
             read_buf,
-            scratch: vec![0u8; READ_BUF_SIZE].into_boxed_slice(),
             body_idle_timeout: BODY_IDLE_TIMEOUT,
             first_body_timeout: FIRST_BODY_TIMEOUT,
             frame_deadline: None,
@@ -484,9 +480,8 @@ impl Connection {
     /// The buffer grows the same way the budget is charged: never past
     /// what the frame needs, and never more than about twice what has
     /// been admitted, so a bare header cannot make the node reserve 8 MB.
-    /// On completion the buffer is released back to [`READ_BUF_SIZE`]
-    /// instead of keeping a maximal frame's allocation for the life of
-    /// the connection.
+    /// On completion the buffer is released, or cut back to
+    /// [`READ_BUF_SIZE`] when it holds the start of the next frame.
     pub async fn read_frame_body_metered(
         &mut self,
         budget: &ReadBudget,
@@ -568,7 +563,9 @@ impl Connection {
             match framing::deserialize_frame(&self.magic, &self.read_buf) {
                 Ok(Some((frame, consumed))) => {
                     self.read_buf.drain(..consumed);
-                    if self.read_buf.len() <= READ_BUF_SIZE {
+                    if self.read_buf.is_empty() {
+                        self.read_buf = Vec::new();
+                    } else if self.read_buf.len() <= READ_BUF_SIZE {
                         self.read_buf.shrink_to(READ_BUF_SIZE);
                     }
                     // This frame is done; the next one arms its own.
@@ -655,8 +652,7 @@ impl Connection {
     }
 
     fn discard_frame(&mut self) {
-        self.read_buf.clear();
-        self.read_buf.shrink_to(READ_BUF_SIZE);
+        self.read_buf = Vec::new();
         self.frame_deadline = None;
         self.admission = FrameAdmission::default();
     }
@@ -720,14 +716,35 @@ impl Connection {
     }
 
     /// Append one socket read of at most `limit` bytes to the read
-    /// buffer. A read of 0 bytes is a clean peer close.
+    /// buffer. A read of 0 bytes is a clean peer close. A cancelled read
+    /// has appended nothing.
     async fn fill(&mut self, limit: usize) -> Result<(), ConnectionError> {
         let cap = limit.clamp(1, READ_BUF_SIZE);
-        let n = self.stream.read(&mut self.scratch[..cap]).await?;
+        // Between frames, space is taken once there is something to read.
+        while self.read_buf.is_empty() {
+            self.stream.readable().await?;
+            self.read_buf = Vec::with_capacity(cap);
+            match self
+                .stream
+                .try_read_buf(&mut (&mut self.read_buf).limit(cap))
+            {
+                Ok(n) => return self.count_read(n),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    self.read_buf = Vec::new();
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        self.read_buf.reserve_exact(cap);
+        let mut room = (&mut self.read_buf).limit(cap);
+        let n = self.stream.read_buf(&mut room).await?;
+        self.count_read(n)
+    }
+
+    fn count_read(&self, n: usize) -> Result<(), ConnectionError> {
         if n == 0 {
             return Err(ConnectionError::Closed);
         }
-        self.read_buf.extend_from_slice(&self.scratch[..n]);
         if let Some(received) = &self.received {
             received.fetch_add(n as u64, Ordering::Relaxed);
         }
@@ -971,6 +988,10 @@ mod tests {
             "read buffer kept {} bytes of capacity after a 1 MiB frame",
             server.read_buf.capacity()
         );
+        // Waiting for the next frame takes no buffer at all.
+        let quiet = tokio::time::timeout(Duration::from_millis(50), server.read_frame_header());
+        assert!(quiet.await.is_err());
+        assert_eq!(server.read_buf.capacity(), 0);
 
         let _client = write.await.unwrap();
     }

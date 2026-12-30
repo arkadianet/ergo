@@ -106,11 +106,56 @@ struct SubEntry {
     lagged: Arc<AtomicBool>,
 }
 
+/// A retained event with its payload as JSON text: the parsed payload takes
+/// about four times as much memory, and few retained events are read again.
+struct Retained {
+    seq: u64,
+    emitted_at_unix_ms: u64,
+    previous_seq: Option<u64>,
+    height: Option<u32>,
+    confirmed: bool,
+    event: &'static str,
+    routes: Box<[Box<str>]>,
+    data: Box<str>,
+}
+
+impl Retained {
+    fn new(event: &RealtimeEvent) -> Self {
+        Self {
+            seq: event.seq,
+            emitted_at_unix_ms: event.emitted_at_unix_ms,
+            previous_seq: event.previous_seq,
+            height: event.height,
+            confirmed: event.confirmed,
+            event: event.event,
+            routes: event.routes.iter().map(|r| r.as_str().into()).collect(),
+            data: event.data.to_string().into(),
+        }
+    }
+
+    fn matches(&self, filter: &HashSet<String>) -> bool {
+        self.routes.iter().any(|r| filter.contains(&**r))
+    }
+
+    fn to_event(&self) -> RealtimeEvent {
+        RealtimeEvent {
+            seq: self.seq,
+            emitted_at_unix_ms: self.emitted_at_unix_ms,
+            routes: self.routes.iter().map(|r| r.to_string()).collect(),
+            event: self.event,
+            confirmed: self.confirmed,
+            height: self.height,
+            data: serde_json::from_str(&self.data).expect("written from a JSON value"),
+            previous_seq: self.previous_seq,
+        }
+    }
+}
+
 struct Inner {
     next_seq: u64,
     next_sub_id: u64,
     subs: HashMap<u64, SubEntry>,
-    backfill: VecDeque<Arc<RealtimeEvent>>,
+    backfill: VecDeque<Retained>,
 }
 
 /// The fan-out hub. `Arc`-shared between the feed task(s) and every socket.
@@ -188,7 +233,9 @@ impl RealtimeBus {
         let inner = bus.inner.get_mut().unwrap_or_else(|e| e.into_inner());
         inner.next_seq = recovery.next_seq;
         for event in recovery.events {
-            inner.backfill.push_back(Arc::new(event.into_event()?));
+            inner
+                .backfill
+                .push_back(Retained::new(&event.into_event()?));
         }
         bus.journal = Some(journal);
         Ok(bus)
@@ -353,7 +400,7 @@ impl RealtimeBus {
         if g.backfill.len() >= RESUME_WINDOW {
             g.backfill.pop_front();
         }
-        g.backfill.push_back(event.clone());
+        g.backfill.push_back(Retained::new(&event));
         if let Some(journal) = &self.journal {
             journal.enqueue(event.clone());
         }
@@ -425,7 +472,7 @@ impl RealtimeBus {
             .iter()
             .filter(|e| e.seq > since && filter.is_none_or(|filter| e.matches(filter)))
             .take(limit.saturating_add(1))
-            .cloned()
+            .map(|event| Arc::new(event.to_event()))
             .collect();
         let truncated = events.len() > limit;
         if truncated {
@@ -575,6 +622,36 @@ mod tests {
                 .map(|event| event.seq)
                 .collect::<Vec<_>>(),
             vec![18, 19]
+        );
+    }
+
+    #[test]
+    fn a_retained_event_reads_back_as_it_was_published() {
+        let bus = RealtimeBus::blocks_only();
+        let mut body = blk(7);
+        body.routes = vec!["blocks".into(), "address:9f\n\"\u{e9}".into()];
+        body.previous_seq = Some(3);
+        body.confirmed = false;
+        body.data = serde_json::json!({
+            "big": 9_223_372_036_854_775_807_i64, "float": 0.1, "none": null,
+            "text": "a \"quoted\" \u{1f600} line\n", "list": [1, {"deep": [true, "x"]}],
+        });
+        let live = serde_json::to_value(RealtimeEvent {
+            seq: 1,
+            emitted_at_unix_ms: body.emitted_at_unix_ms,
+            routes: body.routes.clone(),
+            event: body.event,
+            confirmed: body.confirmed,
+            height: body.height,
+            data: body.data.clone(),
+            previous_seq: body.previous_seq,
+        });
+        bus.publish(body);
+        let page = bus.backfill(&keyset(&["address:9f\n\"\u{e9}"]), 0, 10);
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(
+            serde_json::to_value(page.events[0].as_ref()).unwrap(),
+            live.unwrap()
         );
     }
 

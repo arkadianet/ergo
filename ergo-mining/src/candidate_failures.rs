@@ -159,7 +159,8 @@ impl ContextKey {
 /// block cost.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CostStop {
-    /// The admission cost already exceeded the remaining cost.
+    /// The admission cost already exceeded the remaining cost, or the
+    /// transaction passed and only the collection of its fee did not fit.
     Predicted,
     /// Predicted, in an otherwise empty candidate given the whole user budget:
     /// no candidate at this height can give it more.

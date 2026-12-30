@@ -77,7 +77,7 @@ use crate::candidate_failures::CandidateFailures;
 use crate::candidate_proof::upcoming_transactions_proof;
 use crate::candidate_selection::{
     rent_protection, select_requested_txs_recording_passes,
-    select_user_txs_with_policy_cancellable, CandidateOverlay, SelectionMemory,
+    select_user_txs_after_prefix_cancellable, CandidateOverlay, SelectionMemory,
 };
 use crate::coinbase::{build_fee_tx, build_pre_eip27_emission_tx};
 use crate::emission_box::lookup_emission_box_from_parent;
@@ -1214,7 +1214,7 @@ fn build_candidate<V: CandidateStateView>(
             .saturating_sub(rent_size)
             .saturating_sub(BLOCK_ASSEMBLY_SIZE_RESERVE);
 
-        let selected = select_user_txs_with_policy_cancellable(
+        let selected = select_user_txs_after_prefix_cancellable(
             &mut overlay,
             mempool,
             &ctx,
@@ -1229,6 +1229,7 @@ fn build_candidate<V: CandidateStateView>(
                 failures,
                 whole_budget: priority.total_cost == 0 && rent_cost == 0,
             }),
+            priority.fee_boxes,
             should_cancel,
         )?;
 
@@ -1241,10 +1242,10 @@ fn build_candidate<V: CandidateStateView>(
         //     tx (rebuilding the fee tx) until the assembled block fits BOTH the
         //     voted cost cap — emission + rent + user txs + the fee tx's OWN
         //     cost, under a safety gap — and the BlockTransactions size cap
-        //     (rule 306). `candidate_dry_run` checks neither, and the fee tx's
-        //     cost (one input per collected fee box) is otherwise unbudgeted, so
-        //     a block could pass the dry-run yet be rejected at submit on
-        //     `max_block_cost`. The fee tx is validated against a FRESH overlay
+        //     (rule 306). `candidate_dry_run` checks neither. Selection kept the
+        //     fee tx's cost free, so there is something to trim only when fee
+        //     boxes carry tokens or the section size does not fit. The fee tx is
+        //     validated against a FRESH overlay
         //     rebuilt from the kept set, so a trimmed tx never leaves a stale
         //     spend behind. A fee tx that fails validation trims the same way
         //     (reason `fee_collection_invalid`), at most MAX_FEE_TX_TRIMS

@@ -59,6 +59,7 @@ use ergo_indexer_types::IndexerQuery;
 use ergo_ser::address::NetworkPrefix;
 
 mod assets;
+mod body_limit;
 mod compat_limits;
 mod delivery;
 mod handlers;
@@ -1044,6 +1045,7 @@ fn router_with_mempool_and_security_and_inventory_and_wallet_moved(
     // Unmatched requests use a fixed label.
     let router = assembled
         .fallback(unknown_endpoint)
+        .layer(from_fn(body_limit::limit_body))
         .layer(from_fn(
             move |mut req: axum::extract::Request, next: axum::middleware::Next| {
                 // An extension installed further out (an embedder wrapping

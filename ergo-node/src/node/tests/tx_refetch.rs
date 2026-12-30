@@ -162,9 +162,19 @@ fn announce(node: &mut NodeState, n: u8, id: [u8; 32], now: Instant) -> Vec<Acti
 }
 
 fn deliver(node: &mut NodeState, n: u8, id: [u8; 32], tx: &[u8], now: Instant) -> Vec<Action> {
+    deliver_all(node, n, &[(id, tx)], now)
+}
+
+/// Deliver these transactions in one message.
+fn deliver_all(
+    node: &mut NodeState,
+    n: u8,
+    txs: &[([u8; 32], &[u8])],
+    now: Instant,
+) -> Vec<Action> {
     let payload = message::serialize_modifiers(&ModifiersData {
         type_id: TX,
-        modifiers: vec![(id, tx.to_vec())],
+        modifiers: txs.iter().map(|(id, tx)| (*id, tx.to_vec())).collect(),
     })
     .unwrap();
     handle_message(node, peer(n), message::CODE_MODIFIER, &payload, now)
@@ -238,28 +248,78 @@ fn a_copy_over_the_size_limit_is_refused_as_the_pool_refuses_it() {
 }
 
 #[test]
-fn a_copy_with_another_id_leaves_the_request_open() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut node = node_at_tip(dir.path());
+fn a_copy_with_another_id_is_the_peers_only_answer() {
     let now = Instant::now();
     let (id, good, _) = spendable_transaction();
     let (_, other, _) = transaction_copies(Digest32::from_bytes([0xEE; 32]));
     let limit = ergo_mempool::MempoolConfig::default().max_tx_size_bytes;
-    announce(&mut node, 1, id, now);
-    announce(&mut node, 2, id, now);
     for wrong in [other, vec![0xFF; limit]] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut node = node_at_tip(dir.path());
+        announce(&mut node, 1, id, now);
+        // Nobody else is known to have it: the id can be requested again.
+        let actions = deliver_all(&mut node, 1, &[(id, &wrong), (id, &wrong)], now);
         assert!(matches!(
-            deliver(&mut node, 1, id, &wrong, now).as_slice(),
+            actions.as_slice(),
             [Action::Penalize { peer: p, penalty: Penalty::Misbehavior }] if *p == peer(1)
         ));
         assert_eq!(
             node.coordinator.delivery().status(TX, &id),
-            ModifierStatus::Requested
+            ModifierStatus::Unknown
         );
+        // Not from the same peer, whose further copies are not read.
+        assert!(deliver(&mut node, 1, id, &good, now).is_empty());
+        assert!(announce(&mut node, 1, id, now).is_empty());
+        assert!(!node.mempool.contains(&Digest32::from_bytes(id)));
+        assert_eq!(node.mempool_peer_tx_rejected_total, 0);
+
+        // The next announcer is asked at once when there is one.
+        assert!(asks(&announce(&mut node, 2, id, now), 2, id));
+        announce(&mut node, 3, id, now);
+        let actions = deliver(&mut node, 2, id, &wrong, now);
+        assert!(matches!(actions[0], Action::Penalize { peer: p, .. } if p == peer(2)));
+        assert!(asks(&actions[1..], 3, id));
+        assert!(deliver(&mut node, 3, id, &good, now).is_empty());
+        assert!(node.mempool.contains(&Digest32::from_bytes(id)));
     }
-    assert_eq!(node.mempool_peer_tx_rejected_total, 0);
-    assert!(deliver(&mut node, 1, id, &good, now).is_empty());
-    assert!(node.mempool.contains(&Digest32::from_bytes(id)));
+}
+
+#[test]
+fn every_copy_over_the_size_limit_is_penalized() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut node = node_at_tip(dir.path());
+    let now = Instant::now();
+    let limit = ergo_mempool::MempoolConfig::default().max_tx_size_bytes;
+    let too_large = vec![0xFF; limit + 1];
+    let ids: Vec<[u8; 32]> = (1..=5).map(|n| [n; 32]).collect();
+    for id in &ids {
+        announce(&mut node, 1, *id, now);
+    }
+    let copies: Vec<_> = ids.iter().map(|id| (*id, &too_large[..])).collect();
+    let actions = deliver_all(&mut node, 1, &copies, now);
+    assert_eq!(actions.len(), ids.len());
+    assert!(actions.iter().all(|action| matches!(
+        action,
+        Action::Penalize { peer: p, penalty: Penalty::Misbehavior } if *p == peer(1)
+    )));
+}
+
+#[test]
+fn an_id_repeated_in_a_message_was_asked_for_once() {
+    let now = Instant::now();
+    let limit = ergo_mempool::MempoolConfig::default().max_tx_size_bytes;
+    let bytes = vec![0xFF; limit];
+    for (copies, taken) in [(1, true), (80, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut node = node_at_tip(dir.path());
+        announce(&mut node, 1, [1; 32], now);
+        // The peer has used up what it may send of its own accord.
+        node.throttle
+            .record_admitted_over_cap(peer(1), now, u32::MAX);
+        deliver_all(&mut node, 1, &vec![([1; 32], &bytes[..]); copies], now);
+        let owes = node.coordinator.delivery().owes(TX, &[1; 32], &peer(1));
+        assert_eq!(!owes, taken, "{copies}");
+    }
 }
 
 #[test]

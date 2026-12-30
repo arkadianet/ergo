@@ -1044,8 +1044,8 @@ impl SecretStorage {
     /// Verify the given (mnemonic, mnemonicPass) pair matches the
     /// currently-unlocked wallet by re-deriving the seed and comparing
     /// against the in-memory master key. Returns false if the wallet
-    /// is locked (Scala `JsonSecretStorage.scala:44` parity — NOT an
-    /// error).
+    /// is locked (Scala `JsonSecretStorage.scala:44` parity); the wallet
+    /// service reports a locked wallet as an error before it asks.
     ///
     /// The `mnemonic_pass` argument is required so callers can
     /// validate a passphrase-protected mnemonic; pass `""` for

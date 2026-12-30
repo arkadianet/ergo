@@ -193,16 +193,16 @@ impl SyncCoordinator {
         (actions, requested)
     }
 
-    /// Whether these exact transaction bytes already failed admission on
-    /// this full-block tip. Another peer relaying the same copy brings nothing
+    /// Whether this copy of a transaction (a hash of its bytes and the id they
+    /// came under) already failed admission on this full-block tip. Another peer relaying the same copy brings nothing
     /// new, and is not blamed for it a second time.
-    pub fn is_failed_transaction_copy(&self, bytes_hash: &[u8; 32], tip: &[u8; 32]) -> bool {
-        self.tx_sources.is_failed_copy(bytes_hash, tip)
+    pub fn is_failed_transaction_copy(&self, copy: &[u8; 32], tip: &[u8; 32]) -> bool {
+        self.tx_sources.is_failed_copy(copy, tip)
     }
 
-    /// Remember transaction bytes that failed admission on `tip`.
-    pub fn note_failed_transaction_copy(&mut self, bytes_hash: [u8; 32], tip: [u8; 32]) {
-        self.tx_sources.note_failed_copy(bytes_hash, tip);
+    /// Remember a copy that failed admission on `tip`.
+    pub fn note_failed_transaction_copy(&mut self, copy: [u8; 32], tip: [u8; 32]) {
+        self.tx_sources.note_failed_copy(copy, tip);
     }
 
     /// Gauge passthrough for the delivery tracker (see

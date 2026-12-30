@@ -73,8 +73,8 @@ pub mod store;
 pub mod wallet;
 
 pub use redb_util::{
-    begin_write_qr, open_with_repair_logging, open_with_repair_logging_and_cache,
-    DEFAULT_REDB_CACHE_BYTES, DEFAULT_STATE_REDB_CACHE_BYTES,
+    begin_write_qr, open_with_repair_logging, open_with_repair_logging_and_cache, CacheBudget,
+    DEFAULT_INDEXER_REDB_CACHE_BYTES, DEFAULT_REDB_CACHE_BYTES, DEFAULT_STATE_REDB_CACHE_BYTES,
 };
 
 /// The state-backend dispatch surface NodeState binds against: the

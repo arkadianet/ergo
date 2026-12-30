@@ -213,6 +213,7 @@ pub enum Reason {
     QueryTooComplex,
     ProofTooLarge,
     TokenTooLarge,
+    BodyTooLarge,
     ChannelLimit,
     ConnectionLimit,
     WebhookLimit,
@@ -375,7 +376,7 @@ impl Reason {
 
             // 413 — payload / complexity too large
             BatchTooLarge | TooManyIds | IntentTooLarge | QueryTooComplex | ProofTooLarge
-            | TokenTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            | TokenTooLarge | BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
 
             // 500 — internal
             InternalError => StatusCode::INTERNAL_SERVER_ERROR,
@@ -631,6 +632,7 @@ mod tests {
             (QueryTooComplex, "query_too_complex", pl),
             (ProofTooLarge, "proof_too_large", pl),
             (TokenTooLarge, "token_too_large", pl),
+            (BodyTooLarge, "body_too_large", pl),
             (ChannelLimit, "channel_limit", rl),
             (ConnectionLimit, "connection_limit", rl),
             (WebhookLimit, "webhook_limit", rl),
@@ -695,12 +697,12 @@ mod tests {
     }
 
     #[test]
-    fn contract_covers_exactly_one_hundred_thirty_five_reasons_no_duplicates() {
+    fn contract_covers_exactly_one_hundred_thirty_six_reasons_no_duplicates() {
         use std::collections::BTreeSet;
         let rows = contract();
-        assert_eq!(rows.len(), 135, "expected 135 canonical reasons");
+        assert_eq!(rows.len(), 136, "expected 136 canonical reasons");
         let wires: BTreeSet<&str> = rows.iter().map(|(_, w, _)| *w).collect();
-        assert_eq!(wires.len(), 135, "wire strings must be unique");
+        assert_eq!(wires.len(), 136, "wire strings must be unique");
     }
 
     /// The wallet daemon reads this reason by the protocol's name for it.

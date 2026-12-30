@@ -7,7 +7,8 @@ use std::path::Path;
 
 // One bounded snapshot table does not need another 1 GiB page cache. This
 // limits redb's clean-page cache, not JSON snapshot allocations or process RSS.
-const CACHE_BYTES: usize = 16 * 1024 * 1024;
+/// The file is written in order and read back once, at startup.
+const CACHE_BYTES: usize = 2 * 1024 * 1024;
 
 const SNAPSHOT: redb::TableDefinition<&str, &[u8]> =
     redb::TableDefinition::new("webhook_snapshot_v1");

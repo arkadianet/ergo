@@ -353,7 +353,7 @@ async fn node_boot_refuses_mixed_current_state_and_unsupported_peer_formats() {
         let mut config = super::common::make_test_config(dir.path().to_path_buf());
         config.auto_upgrade_legacy = false;
         config.cache_bytes = Some(1024 * 1024);
-        config.redb_cache_budgets.state = 1024 * 1024;
+        config.redb_cache_budgets.state = ergo_state::CacheBudget::fixed(1024 * 1024);
         config.redb_cache_budgets.peers = 1024 * 1024;
         let error = match ergo_node::run_inner(config).await {
             Err(error) => error,
@@ -631,7 +631,7 @@ async fn boot_hook_precedes_sentinel_peek_and_refuses_a_second_directory_owner()
     let mut config = super::common::make_test_config(dir.path().to_path_buf());
     config.indexer_config.db_filename = "archive-index.redb".into();
     config.cache_bytes = Some(1024 * 1024);
-    config.redb_cache_budgets.state = 1024 * 1024;
+    config.redb_cache_budgets.state = ergo_state::CacheBudget::fixed(1024 * 1024);
     config.redb_cache_budgets.peers = 1024 * 1024;
     // Current application schema fails later in boot: this test never binds or
     // dials a network socket, but runs the actual pre-open production ordering.
