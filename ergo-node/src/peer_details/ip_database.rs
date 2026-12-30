@@ -92,13 +92,19 @@ impl IpDatabase {
         u64::from(self.metadata.node_count) * self.node_bytes() + SEPARATOR
     }
 
-    /// The record of `ip`, if the database has one, and the network it is for.
-    pub fn lookup<T: DeserializeOwned>(&self, ip: IpAddr) -> Result<(Option<T>, String)> {
+    /// The file as it is now, for one lookup.
+    pub fn current(&self) -> Result<Current<'_>> {
         let file = File::open(&self.path)?;
-        if stamp(&file)? != self.stamp {
-            return Self::read(&self.path, &file)?.lookup_in(&file, ip);
-        }
-        self.lookup_in(&file, ip)
+        let replaced = if stamp(&file)? == self.stamp {
+            None
+        } else {
+            Some(Self::read(&self.path, &file)?)
+        };
+        Ok(Current {
+            file,
+            opened: self,
+            replaced,
+        })
     }
 
     fn lookup_in<T: DeserializeOwned>(
@@ -162,6 +168,29 @@ impl IpDatabase {
             (_, false) => number(&node[..4]),
             (_, true) => number(&node[4..]),
         })
+    }
+}
+
+/// An open database file with its own metadata.
+pub(super) struct Current<'a> {
+    file: File,
+    opened: &'a IpDatabase,
+    /// Set when the file is not the one `opened` was read from.
+    replaced: Option<IpDatabase>,
+}
+
+impl Current<'_> {
+    fn database(&self) -> &IpDatabase {
+        self.replaced.as_ref().unwrap_or(self.opened)
+    }
+
+    pub fn metadata(&self) -> &Metadata {
+        self.database().metadata()
+    }
+
+    /// The record of `ip`, if the database has one, and the network it is for.
+    pub fn lookup<T: DeserializeOwned>(&self, ip: IpAddr) -> Result<(Option<T>, String)> {
+        self.database().lookup_in(&self.file, ip)
     }
 }
 
@@ -474,7 +503,8 @@ mod tests {
                         let city = found.decode::<City>().unwrap();
                         (city, found.network().unwrap().to_string())
                     });
-                    assert_eq!(ours.lookup::<City>(ip).ok(), theirs, "{ip} {record_size}");
+                    let ours = ours.current().unwrap().lookup::<City>(ip);
+                    assert_eq!(ours.ok(), theirs, "{ip} {record_size}");
                 }
             }
         }
@@ -507,8 +537,15 @@ mod tests {
         let key = 0x0102_0300 << 96;
         let (_dir, path) = write(&database(24, 4, &[(key, 24, city("Before"))]));
         let ours = IpDatabase::open(&path).unwrap();
-        std::fs::write(&path, database(32, 4, &[(key, 16, city("Afterwards"))])).unwrap();
-        let (found, network) = ours.lookup::<City>(ip).unwrap();
+        let mut replacement = database(32, 4, &[(key, 16, city("Afterwards"))]);
+        let at = replacement.windows(9).position(|w| w == b"Test-City");
+        replacement[at.unwrap()..][..9].copy_from_slice(b"Next-City");
+        std::fs::write(&path, replacement).unwrap();
+        let current = ours.current().unwrap();
+        // The metadata is that of the file the record comes from.
+        assert_eq!(current.metadata().database_type, "Next-City");
+        assert_eq!(ours.metadata().database_type, "Test-City");
+        let (found, network) = current.lookup::<City>(ip).unwrap();
         assert_eq!(found.unwrap().city["names"]["en"], "Afterwards");
         assert_eq!(network, "1.2.0.0/16");
     }
@@ -530,7 +567,7 @@ mod tests {
                 let mut bytes = good.clone();
                 bytes[at] = wrong;
                 let (_dir, path) = write(&bytes);
-                let _ = IpDatabase::open(&path).map(|found| found.lookup::<Value>(ip));
+                let _ = IpDatabase::open(&path).map(|found| found.current()?.lookup::<Value>(ip));
             }
         }
     }

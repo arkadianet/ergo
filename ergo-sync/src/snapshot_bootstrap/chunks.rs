@@ -22,10 +22,9 @@ pub const MAX_INFLIGHT_CHUNKS: usize = 16;
 /// slot is freed and re-tried against another quorum voter.
 pub const CHUNK_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Requests that time out in a row, without a chunk in between, before the
-/// download is given up ([`ChunkAssembly::is_stalled`]): fifteen minutes of
-/// silence on every slot.
-const MAX_MISSED_REQUESTS: usize = 30 * MAX_INFLIGHT_CHUNKS;
+/// Time without an accepted chunk, while a peer with the snapshot is connected,
+/// before the download is given up ([`ChunkAssembly::is_stalled`]).
+pub const CHUNK_SILENCE_LIMIT: Duration = Duration::from_secs(15 * 60);
 
 /// Chunk-assembly state machine. Owns the bounded-inflight
 /// request set for a single bootstrap's chunk-download phase.
@@ -67,8 +66,10 @@ pub struct ChunkAssembly {
     inflight: HashMap<Digest32, ChunkRequestInflight>,
     /// Received bytes, validated by `on_chunk_received`.
     received: HashMap<Digest32, Vec<u8>>,
-    /// Requests that timed out since the last accepted chunk.
-    missed: usize,
+    /// Time since the last accepted chunk, as [`Self::count_silence`] counts it.
+    silence: Duration,
+    /// The last call of [`Self::count_silence`], if a peer had the snapshot.
+    silent_from: Option<Instant>,
     /// True after `take_chunks` is called. Subsequent state
     /// transitions are forbidden (the chunk-set was handed off).
     consumed: bool,
@@ -117,7 +118,8 @@ impl ChunkAssembly {
             expected_set,
             inflight: HashMap::new(),
             received: HashMap::new(),
-            missed: 0,
+            silence: Duration::ZERO,
+            silent_from: None,
             consumed: false,
         }
     }
@@ -192,14 +194,25 @@ impl ChunkAssembly {
         }
         self.inflight.remove(&subtree_id);
         self.received.insert(subtree_id, bytes);
-        self.missed = 0;
+        self.silence = Duration::ZERO;
         ChunkReceiveOutcome::Accepted
     }
 
-    /// Whether the peers asked have not sent a chunk for so long that another
-    /// snapshot is worth looking for. Requests of peers that left do not count.
+    /// Count the time since the previous call as time without a chunk. Call it
+    /// at every tick. Time counts only between two calls with `has_supplier`,
+    /// that is while a peer with the snapshot is connected.
+    pub fn count_silence(&mut self, now: Instant, has_supplier: bool) {
+        let counts = has_supplier && self.is_downloading();
+        let from = std::mem::replace(&mut self.silent_from, counts.then_some(now));
+        if let (true, Some(from)) = (counts, from) {
+            self.silence += now.saturating_duration_since(from);
+        }
+    }
+
+    /// Whether no chunk came for so long that another snapshot is worth
+    /// looking for.
     pub fn is_stalled(&self) -> bool {
-        self.missed >= MAX_MISSED_REQUESTS
+        self.silence >= CHUNK_SILENCE_LIMIT
     }
 
     /// Roll back in-flight chunk slots whose request is older than
@@ -225,7 +238,6 @@ impl ChunkAssembly {
         for id in &stale {
             self.inflight.remove(id);
         }
-        self.missed += stale.len();
         stale
     }
 

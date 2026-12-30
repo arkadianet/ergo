@@ -30,7 +30,7 @@ use crate::v1::cursor::{
 };
 use crate::v1::error::{v1_error, Reason, V1Error};
 use crate::v1::realtime::{parse_channel, RealtimeBus};
-use crate::v1::routes::extract::{V1Json, V1Query};
+use crate::v1::routes::extract::{json_rejection, V1Json, V1Query};
 
 /// The webhook subsystem handle threaded into [`WebhooksState`]: the store
 /// (engine) + the event source (bus, for channel-liveness at registration) +
@@ -176,9 +176,9 @@ pub(crate) async fn register(
     };
     let Json(raw) = match body {
         Ok(j) => j,
-        Err(_) => {
-            return v1_error(
-                Reason::BadRequest,
+        Err(rejection) => {
+            return json_rejection(
+                &rejection,
                 "request body must be a json object",
                 "send {url, channels, secret?, confirmations?}",
             )

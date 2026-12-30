@@ -33,9 +33,9 @@ Upgrade notes:
 - **The AVL node cache shrinks to 16 MiB once the node is synced**, also when `[store] cache_bytes` is larger. That setting now applies while the node syncs.
 - **The peer location databases are read from the file for each lookup.** A database that is replaced while the node runs is used from the next lookup on.
 - **The mempool and block assembly check two more limits of their own.** The reasons are `script_policy` and `output_policy`, and the sending peer is not penalized. No mainnet transaction up to block 1,948,374 would have been declined for them. This is local policy; blocks are judged as before.
-- **Request bodies are limited to 256 KiB on most API routes.** It was 2 MiB. A larger body answers `413`.
+- **Request bodies are limited to 256 KiB on most API routes.** It was 2 MiB. A larger body answers `413`, on native JSON routes with the reason `body_too_large`. Routes that take mining candidates answered `400`.
 - **`/wallet/check` says when the wallet is locked**, as `/api/v1/wallet/mnemonic/verify` does since 0.18.0. A phrase can be compared only while the wallet is unlocked.
-- **A node that starts from a UTXO snapshot takes offers only for the heights at which snapshots are made**, on mainnet and testnet. When no part of the chosen snapshot arrives for 15 minutes, it asks all peers again and takes another one if there is one.
+- **A node that starts from a UTXO snapshot takes offers only for the heights at which snapshots are made**, on mainnet and testnet. When no part of the chosen snapshot arrives for 15 minutes although a peer that has it is connected, it asks all peers again and takes another one if there is one.
 - **A peer that answers a request for a transaction with other bytes is not listened to again for that transaction.** The next peer that announced it is asked at once, and not after a timeout.
 - **A handshake of full size that cannot be read costs the peer a penalty.** One that is only incomplete still does not.
 

@@ -455,7 +455,7 @@ pub(super) fn handle_sync_tick_at(state: &mut NodeState, now: Instant) {
 /// * we already have applied UTXO state (`best_full_block > 0`).
 ///
 /// The reducer suppresses discovery after selection unless an authenticated
-/// manifest retry has exhausted its voters and needs fresh suppliers.
+/// manifest has no voters left and needs fresh suppliers.
 fn request_snapshots_info_fan_out(state: &mut NodeState) {
     if !state.utxo_bootstrap_enabled {
         return;
@@ -810,11 +810,14 @@ fn drive_chunk_requests(state: &mut NodeState, now: Instant) {
         return;
     }
 
-    if state
-        .chunk_assembly
-        .as_ref()
-        .is_some_and(|ca| ca.is_stalled())
-    {
+    let has_supplier = !state
+        .snapshot_bootstrap
+        .voters_for_selected_manifest()
+        .is_empty();
+    if state.chunk_assembly.as_mut().is_some_and(|ca| {
+        ca.count_silence(now, has_supplier);
+        ca.is_stalled()
+    }) {
         warn!("Mode 2: no peer sends the chunks of this snapshot; looking for another one");
         state.chunk_assembly = None;
         state.pending_manifest_bytes = None;
@@ -2409,23 +2412,23 @@ mod tests {
 
     #[test]
     fn a_stalled_chunk_download_looks_for_another_snapshot() {
-        use ergo_sync::snapshot_bootstrap::CHUNK_REQUEST_TIMEOUT;
+        use ergo_sync::snapshot_bootstrap::CHUNK_SILENCE_LIMIT;
         let dir = tempfile::tempdir().unwrap();
         let mut state = crate::node::tests::make_state(&dir.path().join("state.redb"));
         state.utxo_bootstrap_enabled = true;
         state.snapshot_bootstrap = verified_bootstrap(52_223, [0xAA; 32], 1);
         let id = ergo_primitives::digest::Digest32::from_bytes([0x11; 32]);
-        let mut assembly = ergo_sync::snapshot_bootstrap::ChunkAssembly::new(vec![id]);
-        let mut now = std::time::Instant::now();
-        while !assembly.is_stalled() {
-            assembly.mark_requested(id, synthetic_voter(1), now);
-            now += CHUNK_REQUEST_TIMEOUT;
-            assembly.check_timeouts(now);
-        }
+        let assembly = ergo_sync::snapshot_bootstrap::ChunkAssembly::new(vec![id]);
         state.chunk_assembly = Some(assembly);
         state.pending_manifest_bytes = Some(vec![1, 2, 3]);
+        let start = std::time::Instant::now();
+        let before = start + CHUNK_SILENCE_LIMIT - std::time::Duration::from_millis(1);
+        for now in [start, before] {
+            super::drive_chunk_download(&mut state, now);
+            assert!(state.chunk_assembly.is_some());
+        }
 
-        super::drive_chunk_download(&mut state, now);
+        super::drive_chunk_download(&mut state, start + CHUNK_SILENCE_LIMIT);
 
         assert!(state.chunk_assembly.is_none());
         assert!(state.pending_manifest_bytes.is_none());

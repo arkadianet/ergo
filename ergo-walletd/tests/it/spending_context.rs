@@ -1544,7 +1544,7 @@ fn node_reads_request_bodies_up_to_the_limit_and_refuses_malformed_ones() {
     let entries = (wire::MAX_SPENDING_CONTEXT_REQUEST_BYTES - 32) / 67;
     let over = box_id_body(entries, Some(wire::MAX_SPENDING_CONTEXT_REQUEST_BYTES + 1));
     assert_eq!(over.len(), wire::MAX_SPENDING_CONTEXT_REQUEST_BYTES + 1);
-    assert_eq!(post(over), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(post(over), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
     let at_limit = box_id_body(entries, Some(wire::MAX_SPENDING_CONTEXT_REQUEST_BYTES));
     assert_eq!(post(at_limit), reqwest::StatusCode::OK);
 

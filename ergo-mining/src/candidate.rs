@@ -77,9 +77,9 @@ use crate::candidate_failures::CandidateFailures;
 use crate::candidate_proof::upcoming_transactions_proof;
 use crate::candidate_selection::{
     rent_protection, select_requested_txs_recording_passes,
-    select_user_txs_with_policy_cancellable, CandidateOverlay, SelectionMemory,
+    select_user_txs_after_prefix_cancellable, CandidateOverlay, SelectionMemory,
 };
-use crate::coinbase::{build_fee_tx, build_pre_eip27_emission_tx, fee_collection_cost};
+use crate::coinbase::{build_fee_tx, build_pre_eip27_emission_tx};
 use crate::emission_box::lookup_emission_box_from_parent;
 use crate::emission_rules::{miners_reward_at_height, MonetarySettings};
 use crate::error::{check_build_cancelled, MiningError};
@@ -1207,7 +1207,6 @@ fn build_candidate<V: CandidateStateView>(
             .saturating_sub(safety_gap)
             .saturating_sub(emission_cost)
             .saturating_sub(priority.total_cost)
-            .saturating_sub(fee_collection_cost(priority.fee_boxes, &params))
             .saturating_sub(rent_cost);
         let size_budget = max_block_size
             .saturating_sub(emission_size)
@@ -1215,7 +1214,7 @@ fn build_candidate<V: CandidateStateView>(
             .saturating_sub(rent_size)
             .saturating_sub(BLOCK_ASSEMBLY_SIZE_RESERVE);
 
-        let selected = select_user_txs_with_policy_cancellable(
+        let selected = select_user_txs_after_prefix_cancellable(
             &mut overlay,
             mempool,
             &ctx,
@@ -1230,6 +1229,7 @@ fn build_candidate<V: CandidateStateView>(
                 failures,
                 whole_budget: priority.total_cost == 0 && rent_cost == 0,
             }),
+            priority.fee_boxes,
             should_cancel,
         )?;
 

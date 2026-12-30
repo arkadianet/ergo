@@ -22,6 +22,7 @@ use crate::types::{ApiMinerStat, ApiMinerStats, SyncStateLabel};
 use crate::v1::blocking::ReadLane;
 use crate::v1::error::{v1_error, Reason, V1Error};
 use crate::v1::routes::chain::chain_read_failed;
+use crate::v1::routes::extract::body_too_large;
 
 /// Map a [`MiningApiError`] onto the standard v1 error envelope. `unavailable`
 /// picks the endpoint-appropriate 503 reason (`candidate_unavailable` for the
@@ -52,6 +53,7 @@ pub(super) fn map_mining_error(e: MiningApiError, unavailable: Reason) -> Respon
         MiningApiError::BadRequest(detail) => {
             v1_error(Reason::BadRequest, "malformed mining request", detail)
         }
+        MiningApiError::BodyTooLarge => body_too_large(),
         MiningApiError::Unauthorized => v1_error(
             Reason::Unauthorized,
             "missing or invalid api_key",
@@ -468,10 +470,7 @@ pub(crate) async fn candidate_with_txs(
     let body = match body {
         Ok(body) => body,
         Err(e) => {
-            return map_mining_error(
-                MiningApiError::BadRequest(e.to_string()),
-                Reason::CandidateUnavailable,
-            )
+            return map_mining_error(MiningApiError::of_body(e), Reason::CandidateUnavailable)
         }
     };
     let request = if body.iter().copied().find(|b| !b.is_ascii_whitespace()) == Some(b'{') {

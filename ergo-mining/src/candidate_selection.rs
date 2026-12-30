@@ -50,7 +50,8 @@
 //!   before a validation, so a selection can go over it by at most one
 //!   transaction's validation, which is limited to the remaining cost:
 //!   - Consensus failures and stops the admission cost did not predict (it fit
-//!     what remained) share the failed-work budget. Once it is spent,
+//!     what remained) share the failed-work budget. A transaction that passes
+//!     but leaves too little to collect its fee is such a stop. Once it is spent,
 //!     transactions that would need script validation are left for later
 //!     builds (`failed_work_budget`), and the memory notes it so the engine
 //!     asks for another build on the same parent. Remembered results let each
@@ -249,8 +250,8 @@ pub struct Selected {
     pub total_cost: u64,
     /// Sum of selected transactions' serialized sizes (bytes).
     pub total_size: u64,
-    /// Fee outputs of the selected transactions. The cost of collecting them
-    /// is kept free (`fee_collection_cost`) and not part of `total_cost`.
+    /// Fee outputs of the selected transactions, without those of a requested
+    /// prefix. The cost of collecting them is kept free (`fee_collection_cost`) and not part of `total_cost`.
     pub fee_boxes: usize,
     /// Pooled txs whose CONSENSUS re-validation failed against the candidate's
     /// frozen tip+1 context (Component B's "suspect" feed). These are the only
@@ -414,6 +415,7 @@ pub(crate) fn select_requested_txs_recording_passes(
         size_budget,
         reemission_rules,
         passes.map(MemoryUse::PassesOnly),
+        0,
         should_cancel,
     )?;
     if atomic && selected.checked.len() != transactions.len() {
@@ -520,6 +522,42 @@ pub fn select_user_txs_with_policy_cancellable(
     memory: Option<SelectionMemory<'_>>,
     should_cancel: &dyn Fn() -> bool,
 ) -> Result<Selected, MiningError> {
+    select_user_txs_after_prefix_cancellable(
+        overlay,
+        snapshot,
+        ctx,
+        params,
+        last_headers,
+        cost_budget,
+        size_budget,
+        reemission_rules,
+        private_transactions,
+        policy,
+        memory,
+        0,
+        should_cancel,
+    )
+}
+
+/// [`select_user_txs_with_policy_cancellable`] for a candidate that already
+/// has `prefix_fee_boxes` fee outputs. One transaction collects them together
+/// with those of this selection; `cost_budget` still includes its cost.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select_user_txs_after_prefix_cancellable(
+    overlay: &mut CandidateOverlay,
+    snapshot: &MempoolReadSnapshot,
+    ctx: &TransactionContext,
+    params: &ProtocolParams,
+    last_headers: &[Header],
+    cost_budget: u64,
+    size_budget: u64,
+    reemission_rules: Option<&ReemissionRuleInputs>,
+    private_transactions: &[Entry],
+    policy: &BlockPolicy,
+    memory: Option<SelectionMemory<'_>>,
+    prefix_fee_boxes: usize,
+    should_cancel: &dyn Fn() -> bool,
+) -> Result<Selected, MiningError> {
     policy.validate()?;
     let mut plan = selection_plan(snapshot, private_transactions, policy)?;
     for entry in snapshot.iter().chain(private_transactions) {
@@ -541,6 +579,7 @@ pub fn select_user_txs_with_policy_cancellable(
         size_budget,
         reemission_rules,
         memory.map(MemoryUse::Selection),
+        prefix_fee_boxes,
         should_cancel,
     )
 }
@@ -564,6 +603,7 @@ fn select_ordered_entries_cancellable(
     size_budget: u64,
     reemission_rules: Option<&ReemissionRuleInputs>,
     memory: Option<MemoryUse<'_>>,
+    prefix_fee_boxes: usize,
     should_cancel: &dyn Fn() -> bool,
 ) -> Result<Selected, MiningError> {
     let (mut failures, whole_budget, mut passes) = match memory {
@@ -644,12 +684,14 @@ fn select_ordered_entries_cancellable(
     // (see the module docs).
     let failed_work_budget = params.max_block_cost;
     let predicted_stop_budget = params.max_block_cost;
+    // Kept free for the transaction that collects the fee outputs.
+    let collecting = |own: usize| fee_collection_cost(prefix_fee_boxes + own, params);
 
     for entry in ordered {
         check_build_cancelled(should_cancel)?;
         let remaining_cost = cost_budget
             .saturating_sub(sel.total_cost)
-            .saturating_sub(fee_collection_cost(sel.fee_boxes, params));
+            .saturating_sub(collecting(sel.fee_boxes));
         if remaining_cost < minimum_tx_cost {
             sel.exclude(entry.tx_id, "cost_budget");
             continue;
@@ -922,8 +964,15 @@ fn select_ordered_entries_cancellable(
         let tx_cost = cost.total_block_cost();
         let total_cost = sel.total_cost.saturating_add(tx_cost);
         let fee_boxes = sel.fee_boxes + fee_outputs(checked.transaction());
-        if total_cost.saturating_add(fee_collection_cost(fee_boxes, params)) > cost_budget {
-            sel.predicted_stop_work = sel.predicted_stop_work.saturating_add(tx_cost);
+        if total_cost.saturating_add(collecting(fee_boxes)) > cost_budget {
+            // Charged to the budget that was checked before this validation.
+            let work = if predicted_stop {
+                &mut sel.predicted_stop_work
+            } else {
+                &mut sel.failed_work
+            };
+            *work = work.saturating_add(tx_cost);
+            // It passed: neither counted as a failure nor demoted.
             if let Some(memory) = failures.as_deref_mut() {
                 memory.record_cost_stop(entry.tx_id, remaining_cost, CostStop::Predicted);
             }
@@ -1381,6 +1430,105 @@ mod tests {
             fee_collection_cost(0, &ProtocolParams::mainnet_default()),
             0
         );
+    }
+
+    #[test]
+    fn work_on_transactions_without_room_for_their_fee_is_bounded() {
+        let boxes: Vec<_> = (1..=10)
+            .map(|seed| box_at(100_000_000_000, HEIGHT, seed))
+            .collect();
+        let utxo = MapUtxo::new(&boxes);
+        // Each fits alone, but not with the transaction that collects its fee.
+        let budget = 15_000;
+        let params = ProtocolParams {
+            max_block_cost: 30_000,
+            ..ProtocolParams::mainnet_default()
+        };
+        for (admission_cost, reason) in [(0, "failed_work_budget"), (20_000, "cost_budget")] {
+            let entries = boxes.iter().map(|input| {
+                let mut entry = policy_entry(&fee_paying_tx(input, &[1_000_000]), 1_000_000);
+                entry.cost = admission_cost;
+                entry
+            });
+            let snapshot = MempoolReadSnapshot::from_entries(entries.collect());
+            let (selected, calls) = validations(|| {
+                select_user_txs(
+                    &mut CandidateOverlay::new(&utxo),
+                    &snapshot,
+                    &ctx(),
+                    &params,
+                    &[],
+                    budget,
+                    u64::MAX,
+                    None,
+                )
+                .unwrap()
+            });
+            assert!(selected.checked.is_empty() && selected.suspects.is_empty());
+            assert_eq!(selected.excluded.len(), 10);
+            assert_eq!(calls, 3, "{reason}");
+            assert_eq!(selected.excluded[2].reason, "cost_budget");
+            assert_eq!(selected.excluded[3].reason, reason);
+        }
+    }
+
+    #[test]
+    fn requested_and_pooled_fees_are_collected_once() {
+        let boxes: Vec<_> = (1..=20)
+            .map(|seed| box_at(100_000_000_000, HEIGHT, seed))
+            .collect();
+        let utxo = MapUtxo::new(&boxes);
+        let txs: Vec<_> = boxes
+            .iter()
+            .map(|input| fee_paying_tx(input, &[1_000_000]))
+            .collect();
+        let params = ProtocolParams::mainnet_default();
+        let (requested, pooled) = txs.split_at(3);
+        let entries = pooled.iter().map(|tx| policy_entry(tx, 1_000_000));
+        let snapshot = MempoolReadSnapshot::from_entries(entries.collect());
+        for budget in (100_000..200_000).step_by(3_001) {
+            let mut overlay = CandidateOverlay::new(&utxo);
+            let prefix = select_prioritized_txs_cancellable(
+                &mut overlay,
+                requested,
+                &ctx(),
+                &params,
+                &[],
+                budget,
+                u64::MAX,
+                None,
+                &|| false,
+            )
+            .unwrap();
+            assert_eq!((prefix.checked.len(), prefix.fee_boxes), (3, 3));
+            let selected = select_user_txs_after_prefix_cancellable(
+                &mut overlay,
+                &snapshot,
+                &ctx(),
+                &params,
+                &[],
+                budget - prefix.total_cost,
+                u64::MAX,
+                None,
+                &[],
+                &BlockPolicy::default(),
+                None,
+                prefix.fee_boxes,
+                &|| false,
+            )
+            .unwrap();
+            let taken: Vec<_> = prefix
+                .checked
+                .iter()
+                .chain(&selected.checked)
+                .map(|(checked, _)| checked.transaction().clone())
+                .collect();
+            let cost =
+                prefix.total_cost + selected.total_cost + collecting_cost(&boxes, &taken, &params);
+            assert!(cost < budget, "{cost} of {budget}");
+            // Nothing smaller than one more transaction with its fee is left.
+            assert!(cost + 15_000 > budget, "{cost} of {budget}");
+        }
     }
 
     #[test]

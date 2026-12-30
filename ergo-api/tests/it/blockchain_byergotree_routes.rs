@@ -115,6 +115,24 @@ async fn post_unspent_by_ergo_tree_400_on_unparsable_tree() {
     assert_eq!(body["reason"], "invalid-ergo-tree");
 }
 
+// ---------------- 413 body-too-large ---------------------------------------
+
+#[tokio::test]
+async fn an_oversized_body_is_a_413_on_both_kinds_of_route() {
+    let limit = 256 * 1024;
+    for (path, reason) in [
+        ("/api/v1/boxes/by-ergo-tree", Some("body_too_large")),
+        ("/blockchain/box/byErgoTree", None),
+    ] {
+        let app = build_app(Arc::new(StubIndexer::caught_up()));
+        let (status, _) = json_post(app.clone(), path, &" ".repeat(limit)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+        let (status, body) = json_post(app, path, &" ".repeat(limit + 1)).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+        assert_eq!(body["error"]["reason"].as_str(), reason, "{path}");
+    }
+}
+
 // ---------------- 400 bad-request: paging ----------------------------------
 
 #[tokio::test]

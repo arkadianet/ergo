@@ -10401,6 +10401,7 @@ components:
       - query_too_complex
       - proof_too_large
       - token_too_large
+      - body_too_large
       - channel_limit
       - connection_limit
       - webhook_limit

@@ -221,18 +221,24 @@ impl PeerResolver {
             return data;
         }
         if let Database::Loaded(database) = &*geo {
-            data.geo_database = Some(database.metadata().database_type.clone());
-            data.geo_database_built_at_unix_seconds = Some(database.metadata().build_epoch);
-            match database.lookup::<GeoRecord>(ip) {
+            let found = database.current().and_then(|current| {
+                data.geo_database = Some(current.metadata().database_type.clone());
+                data.geo_database_built_at_unix_seconds = Some(current.metadata().build_epoch);
+                current.lookup::<GeoRecord>(ip)
+            });
+            match found {
                 Ok((Some(record), _)) => record.apply(&mut data),
                 Ok((None, _)) => {}
                 Err(_) => data.geo_status = "error".into(),
             }
         }
         if let Database::Loaded(database) = &*asn {
-            data.asn_database = Some(database.metadata().database_type.clone());
-            data.asn_database_built_at_unix_seconds = Some(database.metadata().build_epoch);
-            match database.lookup::<AsnRecord>(ip) {
+            let found = database.current().and_then(|current| {
+                data.asn_database = Some(current.metadata().database_type.clone());
+                data.asn_database_built_at_unix_seconds = Some(current.metadata().build_epoch);
+                current.lookup::<AsnRecord>(ip)
+            });
+            match found {
                 Ok((Some(record), network)) => {
                     if record.autonomous_system_number.is_some()
                         || record.autonomous_system_organization.is_some()
