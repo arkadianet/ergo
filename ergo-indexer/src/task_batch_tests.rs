@@ -71,7 +71,10 @@ impl IndexerChainSource for Chain {
         let height = self.tip.load(Ordering::Relaxed);
         Ok(ChainTip {
             height,
-            header_id: self.headers.lock().unwrap()[height as usize - 1],
+            header_id: match height {
+                0 => ergo_primitives::digest::Digest32::from_bytes([0; 32]),
+                height => self.headers.lock().unwrap()[height as usize - 1],
+            },
         })
     }
     fn header_id_at(&self, h: u32) -> Result<Option<HeaderId>, crate::IndexerError> {
@@ -1111,6 +1114,34 @@ fn an_index_at_the_tip_gets_the_small_cache_once_and_goes_on() {
     chain.tip.store(41, Ordering::Relaxed);
     assert!(matches!(task.step_batch(), IndexerPoll::Applied(41)));
     assert_eq!(store.read_meta().unwrap().indexed_height, 41);
+}
+
+#[test]
+fn an_empty_index_keeps_the_cache_for_the_sync() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = crate::IndexerConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    let handle = IndexerHandle::boot_with_cache(&config, tmp.path(), BUDGET, None).unwrap();
+    let mut task = IndexerTask::new(handle.clone(), Arc::new(Chain::new(&[])));
+    assert!(matches!(task.step_batch(), IndexerPoll::Idle));
+    task.shrink_cache_at_tip(Duration::ZERO).unwrap();
+    assert_eq!(cache_of(&handle), SYNC_CACHE);
+    assert!(task.at_tip.unwrap().since.is_none());
+}
+
+#[test]
+fn many_missed_blocks_start_the_time_at_the_tip_again() {
+    let (_tmp, _handle, chain, mut task) = synced_index(BUDGET);
+    task.shrink_cache_at_tip(Duration::from_secs(600)).unwrap();
+    // A few new blocks belong to the time at the tip.
+    chain.best_header_tip.store(43, Ordering::Relaxed);
+    task.restart_tip_timer_if_behind();
+    assert!(task.at_tip.as_ref().unwrap().since.is_some());
+    chain.best_header_tip.store(1_000, Ordering::Relaxed);
+    task.restart_tip_timer_if_behind();
+    assert!(task.at_tip.as_ref().unwrap().since.is_none());
 }
 
 #[test]

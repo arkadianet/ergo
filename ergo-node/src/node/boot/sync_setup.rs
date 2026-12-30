@@ -19,6 +19,7 @@ use tracing::{info, warn};
 use crate::config::NodeConfig;
 use crate::indexer_chain::ChainReaderAdapter;
 
+use super::super::handle::StopRequest;
 use super::super::NodeError;
 
 fn report_sync_boot_failure(
@@ -169,7 +170,7 @@ pub(super) fn setup(
     store: &mut ergo_state::StateBackendKind,
     boot_sentinel: u32,
     at_tip: bool,
-    shutdown_notify: &Arc<tokio::sync::Notify>,
+    stop: &StopRequest,
 ) -> Result<SyncSetup, NodeError> {
     // Mode 6 (headers-only) — when `verify_transactions = false`, the
     // sync coordinator never requests block sections and never tracks
@@ -387,9 +388,9 @@ pub(super) fn setup(
                 );
                 let gate = store.as_utxo().and_then(|store| store.flush_gate());
                 let chain = ChainReaderAdapter::with_gate(store.reader_handle(), gate);
-                let stop = Arc::clone(shutdown_notify);
+                let stop = stop.clone();
                 let mut task = IndexerTask::new(handle.clone(), chain)
-                    .on_database_lost(move || stop.notify_one());
+                    .on_database_lost(move || stop.index_lost());
                 if config.api_bind.is_some() {
                     let observer = Arc::new(
                         crate::realtime_indexer_bridge::RealtimeIndexerObserver::new(

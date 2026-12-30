@@ -747,18 +747,30 @@ impl<C: IndexerChainSource> IndexerTask<C> {
         }
     }
 
+    /// Headers far above the last indexed block: the node still syncs, and the
+    /// index has more to do or waits for its next block.
+    fn headers_far_above(&self) -> bool {
+        u32::try_from(self.handle.indexed_height() + CATCHUP_TIP_MARGIN)
+            .is_ok_and(|above| !matches!(self.chain.best_header_id_at(above), Ok(None)))
+    }
+
+    /// Time spent on many missed blocks is not time at the tip.
+    fn restart_tip_timer_if_behind(&mut self) {
+        let running = self.at_tip.as_ref().is_some_and(|tip| tip.since.is_some());
+        if running && self.headers_far_above() {
+            self.at_tip = Some(AtTip::default());
+        }
+    }
+
     /// Once per run: after a sync the database needs less page cache. Call
     /// when there is nothing to index.
     fn shrink_cache_at_tip(&mut self, after: Duration) -> Result<(), IndexerError> {
+        // An empty chain has nothing to index either.
+        let syncing = !matches!(self.handle.status(), IndexerStatus::CaughtUp)
+            || self.handle.indexed_height() == 0
+            || self.headers_far_above();
         let Some(at_tip) = &mut self.at_tip else {
             return Ok(());
-        };
-        // Headers far above the last applied block: the node still syncs, and
-        // the index only waits for its next block.
-        let syncing = !matches!(self.handle.status(), IndexerStatus::CaughtUp) || {
-            let above = self.handle.indexed_height() + CATCHUP_TIP_MARGIN;
-            u32::try_from(above)
-                .is_ok_and(|above| !matches!(self.chain.best_header_id_at(above), Ok(None)))
         };
         if syncing {
             at_tip.since = None;
@@ -814,11 +826,24 @@ impl<C: IndexerChainSource> IndexerTask<C> {
             if cancel.load(Ordering::Acquire) {
                 return;
             }
+            self.restart_tip_timer_if_behind();
             match self.step_batch() {
                 IndexerPoll::Idle => {
                     section_retry_count = 0;
+                    let path = self
+                        .at_tip
+                        .as_ref()
+                        .and_then(|_| Some(self.handle.store()?.path().to_path_buf()));
                     if let Err(error) = self.shrink_cache_at_tip(self.at_tip_cache_after) {
                         tracing::error!(%error, "the index database did not open again");
+                        if error.is_storage_error() {
+                            crate::handle::report_indexer_storage_failure(
+                                path.as_deref(),
+                                "indexer_reopen",
+                                Some(self.handle.indexed_height()),
+                                &error,
+                            );
+                        }
                         self.handle
                             .set_status(IndexerStatus::Halted(error.halt_reason()));
                         if let Some(call) = self.on_database_lost.take() {

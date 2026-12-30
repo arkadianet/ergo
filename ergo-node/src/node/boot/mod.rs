@@ -52,7 +52,7 @@ use crate::genesis;
 use crate::peer_loop::{self, PeerEvent};
 
 use super::action_loop::action_loop;
-use super::handle::RunHandle;
+use super::handle::{RunHandle, StopRequest};
 use super::identity::validate_runtime_mode_support;
 use super::peer_actions::try_dial_peers;
 use super::state::{NodeState, PeerRegistry};
@@ -778,7 +778,11 @@ async fn run_inner_with_backend(
 
     // Phase 2: sync coordinator/executor, IBD/persist pipeline, indexer,
     // shadow validation, hydrate/recover, NiPoPoW resume classification.
-    let sync = sync_setup::setup(&config, &mut store, boot_sentinel, at_tip, &shutdown_notify)?;
+    let stop = StopRequest {
+        notify: Arc::clone(&shutdown_notify),
+        ..Default::default()
+    };
+    let sync = sync_setup::setup(&config, &mut store, boot_sentinel, at_tip, &stop)?;
     let coordinator = sync.coordinator;
     let executor = sync.executor;
 
@@ -1277,6 +1281,7 @@ async fn run_inner_with_backend(
         wallet_handoff_handle: Some(wallet_handoff_handle),
         mining_engine_cancel_tx,
         shutdown_notify,
+        index_lost: stop.index_lost,
     })
 }
 
