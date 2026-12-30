@@ -1,5 +1,6 @@
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use crate::config::IndexerConfig;
 use crate::error::IndexerError;
@@ -15,6 +16,10 @@ use ergo_state::CacheBudget;
 
 /// An index at most this many blocks behind is indexed as at the tip.
 const AT_TIP_BLOCKS: u64 = 1_000;
+
+/// Longest time [`IndexerHandle::use_at_tip_cache`] waits for running queries,
+/// and with it all new ones.
+const QUERY_WAIT: Duration = Duration::from_millis(100);
 
 /// Feed a genuine redb persist failure into the shared storage-error
 /// observability module (issue #281) — `ergo_node_storage_errors_indexer_total`
@@ -70,6 +75,8 @@ struct HandleInner {
     /// Retain observed read corruption until the handle is reopened. An
     /// unrelated successful query cannot establish that the index is healthy.
     read_error: RwLock<Option<IndexerReadError>>,
+    /// Page cache for a node at the tip, see [`IndexerHandle::use_at_tip_cache`].
+    at_tip_cache: OnceLock<usize>,
 }
 
 impl IndexerHandle {
@@ -195,7 +202,7 @@ impl IndexerHandle {
                         return Some(Self::halted(e.halt_reason()));
                     }
                 };
-                if outcome == OpenOutcome::MigrationPending {
+                let handle = if outcome == OpenOutcome::MigrationPending {
                     let handle = Self::syncing(meta.indexed_height);
                     handle.set_status(IndexerStatus::Migrating);
                     *handle
@@ -203,10 +210,12 @@ impl IndexerHandle {
                         .pending_migration
                         .write()
                         .unwrap_or_else(|p| p.into_inner()) = Some(store);
-                    Some(handle)
+                    handle
                 } else {
-                    Some(Self::with_store(store, meta.indexed_height))
-                }
+                    Self::with_store(store, meta.indexed_height)
+                };
+                let _ = handle.inner.at_tip_cache.set(cache.at_tip);
+                Some(handle)
             }
             Err(IndexerError::SchemaCorruption) => {
                 tracing::error!(
@@ -240,6 +249,7 @@ impl IndexerHandle {
                 store: RwLock::new(None),
                 pending_migration: RwLock::new(None),
                 read_error: RwLock::new(None),
+                at_tip_cache: OnceLock::new(),
             }),
         }
     }
@@ -255,6 +265,7 @@ impl IndexerHandle {
                 store: RwLock::new(None),
                 pending_migration: RwLock::new(None),
                 read_error: RwLock::new(None),
+                at_tip_cache: OnceLock::new(),
             }),
         }
     }
@@ -269,6 +280,7 @@ impl IndexerHandle {
                 store: RwLock::new(Some(Arc::new(store))),
                 pending_migration: RwLock::new(None),
                 read_error: RwLock::new(None),
+                at_tip_cache: OnceLock::new(),
             }),
         }
     }
@@ -281,6 +293,43 @@ impl IndexerHandle {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+
+    /// Give the database the page cache for a node at the tip, if it has
+    /// another one. redb cannot change it while the database is open, so this
+    /// closes and opens it; queries wait meanwhile. `Ok(false)`: a query still
+    /// reads, nothing was done. After an error there is no store.
+    pub(crate) fn use_at_tip_cache(&self) -> Result<bool, IndexerError> {
+        let Some(&bytes) = self.inner.at_tip_cache.get() else {
+            return Ok(true);
+        };
+        // No new query gets the store while this is held.
+        let mut slot = self.inner.store.write().unwrap_or_else(|p| p.into_inner());
+        let Some(shared) = slot.as_mut() else {
+            return Ok(true);
+        };
+        let before = shared.redb_cache_capacity_bytes();
+        if before == bytes {
+            return Ok(true);
+        }
+        let started = Instant::now();
+        while !Arc::get_mut(shared).is_some_and(IndexerStore::is_sole_user) {
+            if started.elapsed() >= QUERY_WAIT {
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let Some(store) = slot.take().and_then(Arc::into_inner) else {
+            return Err(redb::DatabaseError::DatabaseAlreadyOpen.into());
+        };
+        *slot = Some(Arc::new(store.reopen(bytes)?));
+        tracing::info!(
+            cache_bytes_before = before,
+            cache_bytes = bytes,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "index at the tip: database opened again with a smaller page cache",
+        );
+        Ok(true)
     }
 
     pub(crate) fn finish_boot(

@@ -771,9 +771,14 @@ async fn run_inner_with_backend(
     // Phase 1: peer manager + address book + known-peer seeding.
     let (session_id, peer_manager) = peers::setup(&config)?;
 
+    // Shared notify fired by `POST /node/shutdown`. Created before
+    // the index task and the API server, which capture clones; the
+    // outer `run()` waits on this alongside Ctrl+C / SIGTERM.
+    let shutdown_notify = Arc::new(tokio::sync::Notify::new());
+
     // Phase 2: sync coordinator/executor, IBD/persist pipeline, indexer,
     // shadow validation, hydrate/recover, NiPoPoW resume classification.
-    let sync = sync_setup::setup(&config, &mut store, boot_sentinel, at_tip)?;
+    let sync = sync_setup::setup(&config, &mut store, boot_sentinel, at_tip, &shutdown_notify)?;
     let coordinator = sync.coordinator;
     let executor = sync.executor;
 
@@ -1002,11 +1007,6 @@ async fn run_inner_with_backend(
     // signal it before awaiting the loop.
     // Constructed unconditionally; if the bind fails the receiver is
     // simply dropped and never observed.
-
-    // Shared notify fired by `POST /node/shutdown`. Created before
-    // the API server so the admin handle can capture a clone; the
-    // outer `run()` waits on this alongside Ctrl+C / SIGTERM.
-    let shutdown_notify = Arc::new(tokio::sync::Notify::new());
 
     // Phase 4: REST API bind.
     let api_bind = api_wiring::bind(

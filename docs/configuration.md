@@ -204,8 +204,9 @@ the fast clean-database boot path.
 
 A node starts at the tip when its last block is at most a day old and, for the
 indexer, the index at most 1,000 blocks behind. A value you set applies in both
-cases. The page caches cannot shrink while the node runs, so a restart after a
-long sync frees some memory.
+cases. Once a node that started with the larger caches has been at the tip for 10
+minutes, the indexer database is opened again with the smaller one. The cache for
+`state.redb` stays as it is until a restart.
 
 **To sync faster on a host with memory to spare, raise `cache_bytes` and
 `state_redb_cache_bytes`**, for example to 1 GiB (`1073741824`) each, and remove

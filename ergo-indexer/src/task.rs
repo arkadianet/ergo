@@ -174,6 +174,16 @@ pub struct IndexerTask<C: IndexerChainSource> {
     /// The last block whose transactions could not be read, to name it in the
     /// log only once.
     unread: std::cell::Cell<Option<HeaderId>>,
+    /// Since when the node and its index are at the tip. `None` once the
+    /// database has the page cache for it.
+    at_tip: Option<AtTip>,
+    at_tip_cache_after: Duration,
+    on_database_lost: Option<Box<dyn FnOnce() + Send>>,
+}
+
+#[derive(Default)]
+struct AtTip {
+    since: Option<Instant>,
 }
 
 #[cfg(test)]
@@ -219,7 +229,17 @@ impl<C: IndexerChainSource> IndexerTask<C> {
             cancel: Arc::new(AtomicBool::new(false)),
             hold_logged: false,
             unread: std::cell::Cell::new(None),
+            at_tip: Some(AtTip::default()),
+            at_tip_cache_after: AT_TIP_CACHE_AFTER,
+            on_database_lost: None,
         }
+    }
+
+    /// Called if the database, closed to change its page cache, does not open
+    /// again.
+    pub fn on_database_lost(mut self, call: impl FnOnce() + Send + 'static) -> Self {
+        self.on_database_lost = Some(Box::new(call));
+        self
     }
 
     /// Install a post-commit observer. Capturing box data is opt-in and does
@@ -727,6 +747,31 @@ impl<C: IndexerChainSource> IndexerTask<C> {
         }
     }
 
+    /// Once per run: after a sync the database needs less page cache. Call
+    /// when there is nothing to index.
+    fn shrink_cache_at_tip(&mut self, after: Duration) -> Result<(), IndexerError> {
+        let Some(at_tip) = &mut self.at_tip else {
+            return Ok(());
+        };
+        // Headers far above the last applied block: the node still syncs, and
+        // the index only waits for its next block.
+        let syncing = !matches!(self.handle.status(), IndexerStatus::CaughtUp) || {
+            let above = self.handle.indexed_height() + CATCHUP_TIP_MARGIN;
+            u32::try_from(above)
+                .is_ok_and(|above| !matches!(self.chain.best_header_id_at(above), Ok(None)))
+        };
+        if syncing {
+            at_tip.since = None;
+        } else if at_tip.since.get_or_insert_with(Instant::now).elapsed() >= after {
+            // With a query in progress, wait for as long again.
+            at_tip.since = None;
+            if self.handle.use_at_tip_cache()? {
+                self.at_tip = None;
+            }
+        }
+        Ok(())
+    }
+
     /// Long-running driver loop. Exits cleanly when `cancel` flips to
     /// `true`, halts on terminal errors (sets `IndexerStatus::Halted`
     /// and returns).
@@ -772,6 +817,15 @@ impl<C: IndexerChainSource> IndexerTask<C> {
             match self.step_batch() {
                 IndexerPoll::Idle => {
                     section_retry_count = 0;
+                    if let Err(error) = self.shrink_cache_at_tip(self.at_tip_cache_after) {
+                        tracing::error!(%error, "the index database did not open again");
+                        self.handle
+                            .set_status(IndexerStatus::Halted(error.halt_reason()));
+                        if let Some(call) = self.on_database_lost.take() {
+                            call();
+                        }
+                        return;
+                    }
                     if !sleep_or_cancel(poll_idle, &cancel) {
                         return;
                     }
@@ -857,6 +911,8 @@ const CATCHUP_MAX_BLOCKS: usize = 256;
 const CATCHUP_TIME_BUDGET: Duration = Duration::from_secs(1);
 const CATCHUP_BYTE_BUDGET: u64 = 32 * 1024 * 1024;
 const CATCHUP_TIP_MARGIN: u64 = 32;
+/// Time at the tip before the database gets a smaller page cache.
+const AT_TIP_CACHE_AFTER: Duration = Duration::from_secs(600);
 
 #[cfg(test)]
 #[path = "task_batch_tests.rs"]

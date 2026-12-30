@@ -4,10 +4,11 @@
 
 use redb::ReadableDatabase;
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use ergo_indexer_types::{IndexedBoxDto, IndexedTxDto, Page, SortDir};
 use ergo_primitives::digest::Digest32;
-use redb::ReadTransaction;
+use redb::{Database, ReadTransaction};
 
 use super::{address, boxes, numeric, segment, template, token, txs, IndexerStore};
 use crate::error::{IndexerError, SpillParentKind};
@@ -26,12 +27,15 @@ pub(crate) enum PageOwner {
 
 pub(crate) struct PageReader {
     txn: ReadTransaction,
+    /// The database is not closed below a reader, see `IndexerStore::reopen`.
+    _db: Arc<Database>,
 }
 
 impl IndexerStore {
     pub(crate) fn page_reader(&self) -> Result<PageReader, IndexerError> {
         Ok(PageReader {
             txn: self.db.begin_read()?,
+            _db: Arc::clone(&self.db),
         })
     }
 }

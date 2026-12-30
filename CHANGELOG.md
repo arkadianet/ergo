@@ -16,6 +16,12 @@ infrastructure.
 
 ## [Unreleased]
 
+## [0.18.2] - 2026-12-31
+
+### Changed
+
+- **A node that synced gives back most of the extra index's page cache by itself.** After 10 minutes at the tip it opens the index database again with 64 MiB instead of 256 MiB; until now that took a restart. Queries wait meanwhile. A configured `[store] indexer_redb_cache_bytes` still applies. If the database does not open again, the node stops.
+
 ## [0.18.1] - 2026-12-30
 
 **This version contains fixes and needs much less memory. Everyone who runs a node should upgrade.**
