@@ -16,8 +16,14 @@ infrastructure.
 
 ## [Unreleased]
 
+## [0.18.1] - 2026-12-30
+
+**This version contains fixes and needs much less memory. Everyone who runs a node should upgrade.**
+
 Upgrade notes:
 
+- Configurations and data directories of 0.18.0 keep working. No new sync and no new index is needed. Blocks an earlier version rejected are validated again once at the first start.
+- A node on 0.17.0 or older should go straight to this version. The upgrade notes of 0.18.0 below apply as well.
 - A client that sends more than 256 KiB in a request body gets `413` on routes that do not take transactions, blocks, scripts or lists of header ids. The [configuration reference](docs/configuration.md#request-bodies) lists the routes that still take 2 MiB.
 - `/wallet/check` answers `400` with the reason `wallet_locked` while the wallet is locked; it was `200` with `matched: false`, also for the right phrase.
 
@@ -45,6 +51,7 @@ Upgrade notes:
 
 ### Fixed
 
+- **Scripts are judged as by the Scala node in more cases.** Results and costs were compared with the Scala node 6.0.9 on millions of generated inputs.
 - **The NiPoPoW proof a node stores for new nodes always ends ten blocks before the snapshot.** On a node that was still catching up it could end later.
 - **Lists of unspent boxes by token name a box once**, also when it holds the token in more than one entry.
 - **`ergo-wallet`: a condition with a constant inside is refused with an error when it is signed without the data of the next block.**
