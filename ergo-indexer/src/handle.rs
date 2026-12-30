@@ -11,6 +11,10 @@ use ergo_indexer_types::{
     BalanceDto, IndexedBoxDto, IndexedTokenDto, IndexedTxDto, IndexerHaltReason, IndexerHealthDto,
     IndexerQuery, IndexerReadError, IndexerStatus, Page, SortDir, StorageRentEligibleDto,
 };
+use ergo_state::CacheBudget;
+
+/// An index at most this many blocks behind is indexed as at the tip.
+const AT_TIP_BLOCKS: u64 = 1_000;
 
 /// Feed a genuine redb persist failure into the shared storage-error
 /// observability module (issue #281) — `ergo_node_storage_errors_indexer_total`
@@ -138,21 +142,38 @@ impl IndexerHandle {
     /// to the caller (the node-startup wiring) which then spawns the
     /// task against the same store.
     pub fn boot(config: &IndexerConfig, datadir: &Path) -> Option<Self> {
-        Self::boot_with_cache(config, datadir, ergo_state::DEFAULT_REDB_CACHE_BYTES)
+        Self::boot_with_cache(config, datadir, CacheBudget::INDEXER, None)
     }
 
     /// Boot the optional indexer with a separate redb page-cache budget.
+    /// `tip` is the height of the applied chain if the node starts at the
+    /// tip. The index then gets the budget for it unless it is behind.
     pub fn boot_with_cache(
         config: &IndexerConfig,
         datadir: &Path,
-        cache_bytes: usize,
+        cache: CacheBudget,
+        tip: Option<u32>,
     ) -> Option<Self> {
         if !config.enabled {
             return None;
         }
 
         let path = datadir.join(&config.db_filename);
-        match IndexerStore::open_for_boot(&path, cache_bytes) {
+        let mut opened = IndexerStore::open_for_boot(&path, cache.bytes(tip.is_some()));
+        let behind = match (&opened, tip) {
+            (Ok((store, outcome)), Some(tip)) => {
+                *outcome == OpenOutcome::MigrationPending
+                    || store
+                        .read_meta()
+                        .is_ok_and(|meta| meta.indexed_height + AT_TIP_BLOCKS < u64::from(tip))
+            }
+            _ => false,
+        };
+        if behind && cache.syncing != cache.at_tip {
+            drop(opened);
+            opened = IndexerStore::open_for_boot(&path, cache.syncing);
+        }
+        match opened {
             Ok((mut store, outcome)) => {
                 store.set_rollback_window(config.rollback_window);
                 let meta = match store.read_meta() {

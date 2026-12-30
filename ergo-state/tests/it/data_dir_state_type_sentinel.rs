@@ -142,6 +142,27 @@ fn peek_on_fresh_dir_returns_none() {
 }
 
 #[test]
+fn peek_reads_the_time_of_the_last_applied_block() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("state.redb");
+    let store = StateStore::open(&path).unwrap();
+    store.verify_or_init_state_type("utxo").unwrap();
+    let last_block = |mut store: StateStore| {
+        store.shutdown_cleanly().unwrap();
+        drop(store);
+        StateStore::peek(&path).unwrap().last_block_unix_ms
+    };
+    assert_eq!(last_block(store), None, "no block applied");
+    let mut store = StateStore::open(&path).unwrap();
+    let ids = ergo_state::test_helpers::recovery_chain(&mut store);
+    // Five headers, two applied blocks.
+    let applied = store.get_header(&ids[1]).unwrap().unwrap();
+    let mut reader = ergo_primitives::reader::VlqReader::new(&applied);
+    let applied = ergo_ser::header::read_header(&mut reader).unwrap();
+    assert_eq!(last_block(store), Some(applied.timestamp));
+}
+
+#[test]
 fn invalid_expected_value_rejected() {
     let tmp = tempdir().unwrap();
     let store = StateStore::open(&tmp.path().join("state.redb")).unwrap();

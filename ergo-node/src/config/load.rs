@@ -11,6 +11,7 @@ use std::sync::Arc;
 use ergo_chain_spec::ChainSpec;
 use ergo_indexer::IndexerConfig;
 use ergo_mempool::{weight, MempoolConfig};
+use ergo_state::CacheBudget;
 use tracing_subscriber::EnvFilter;
 
 use super::toml_sections::*;
@@ -546,11 +547,11 @@ impl NodeConfig {
             state: toml_cfg
                 .store
                 .state_redb_cache_bytes
-                .unwrap_or(defaults.state),
+                .map_or(defaults.state, CacheBudget::fixed),
             indexer: toml_cfg
                 .store
                 .indexer_redb_cache_bytes
-                .unwrap_or(defaults.indexer),
+                .map_or(defaults.indexer, CacheBudget::fixed),
             peers: toml_cfg
                 .store
                 .peers_redb_cache_bytes

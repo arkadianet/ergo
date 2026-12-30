@@ -10,6 +10,7 @@ use ergo_indexer::{
     IndexerConfig, IndexerHaltReason, IndexerHandle, IndexerMeta, IndexerQuery, IndexerStatus,
 };
 use ergo_primitives::digest::Digest32;
+use ergo_state::CacheBudget;
 use redb::{Database, ReadableDatabase, TableDefinition};
 use tempfile::tempdir;
 
@@ -68,6 +69,28 @@ fn boot_enabled_resumes_persisted_height() {
     let h = IndexerHandle::boot(&cfg(true), dir.path()).expect("Some on enabled");
     assert_eq!(h.status(), IndexerStatus::Syncing);
     assert_eq!(h.indexed_height(), 42);
+}
+
+#[test]
+fn only_an_index_near_the_tip_gets_the_cache_for_it() {
+    let dir = tempdir().unwrap();
+    let cache = CacheBudget {
+        syncing: 2 << 20,
+        at_tip: 1 << 20,
+    };
+    let given = |cache: CacheBudget, tip| {
+        let handle = IndexerHandle::boot_with_cache(&cfg(true), dir.path(), cache, tip).unwrap();
+        assert_eq!(handle.status(), IndexerStatus::Syncing);
+        handle.store().unwrap().redb_cache_capacity_bytes()
+    };
+    // A new index at height 0.
+    assert_eq!(given(cache, None), cache.syncing);
+    assert_eq!(given(cache, Some(1_001)), cache.syncing);
+    assert_eq!(given(cache, Some(1_000)), cache.at_tip);
+    let configured = CacheBudget::fixed(3 << 20);
+    assert_eq!(given(configured, None), 3 << 20);
+    assert_eq!(given(configured, Some(5)), 3 << 20);
+    assert_eq!(given(configured, Some(5_000)), 3 << 20);
 }
 
 #[test]

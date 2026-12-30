@@ -277,10 +277,11 @@ pub async fn run_inner(config: NodeConfig) -> Result<RunHandle, NodeError> {
     // incompatible on-disk schemas), which the bare `state_type`
     // comparison would have let through.
     let want_sentinel = expected_sentinel(&config);
+    let mut at_tip = false;
     if db_path.exists() {
-        if let Some(recorded) = open_state(&db_path, "peek_state_type", || {
-            StateStore::peek_state_type(&db_path)
-        })? {
+        let found = open_state(&db_path, "peek_state_type", || StateStore::peek(&db_path))?;
+        at_tip = starts_at_tip(found.last_block_unix_ms, crate::snapshot::unix_now_ms());
+        if let Some(recorded) = found.state_type {
             if recorded != want_sentinel {
                 return Err(Box::new(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -327,10 +328,12 @@ pub async fn run_inner(config: NodeConfig) -> Result<RunHandle, NodeError> {
         }
         launch_parameters.max_block_cost = cap as i32;
     }
+    let state_redb_cache_bytes = config.redb_cache_budgets.state.bytes(at_tip);
     info!(
-        state_redb_cache_bytes = config.redb_cache_budgets.state,
+        at_tip,
+        state_redb_cache_bytes,
         indexer_redb_cache_bytes = if config.indexer_config.enabled {
-            config.redb_cache_budgets.indexer
+            config.redb_cache_budgets.indexer.bytes(at_tip)
         } else {
             0
         },
@@ -351,7 +354,7 @@ pub async fn run_inner(config: NodeConfig) -> Result<RunHandle, NodeError> {
                 launch_parameters,
                 config.chain_spec.voting,
                 ergo_chain_spec::GenesisParams::for_network(config.chain_spec.network).state_digest,
-                config.redb_cache_budgets.state,
+                state_redb_cache_bytes,
             )
         })?;
         store.set_keep_versions(config.keep_versions);
@@ -379,6 +382,7 @@ pub async fn run_inner(config: NodeConfig) -> Result<RunHandle, NodeError> {
             db_path,
             ergo_state::StateBackendKind::Digest(store),
             boot_sentinel,
+            at_tip,
             data_directory_lock,
         )
         .await;
@@ -390,7 +394,7 @@ pub async fn run_inner(config: NodeConfig) -> Result<RunHandle, NodeError> {
         StateStore::open_with_cache_budgets_launch_voting_without_wallet(
             &db_path,
             cache_bytes,
-            config.redb_cache_budgets.state,
+            state_redb_cache_bytes,
             launch_parameters,
             config.chain_spec.voting,
         )
@@ -459,11 +463,11 @@ pub async fn run_inner(config: NodeConfig) -> Result<RunHandle, NodeError> {
         store.height(),
         store.chain_state().best_header_height,
         cache_bytes,
-        config.redb_cache_budgets.state,
+        state_redb_cache_bytes,
     ) {
         info!(
             avl_arena_cache_mb = cache_bytes / (1024 * 1024),
-            state_redb_cache_mb = config.redb_cache_budgets.state / (1024 * 1024),
+            state_redb_cache_mb = state_redb_cache_bytes / (1024 * 1024),
             "syncing with small state caches; on a host with memory to spare, \
              raise [store] cache_bytes and state_redb_cache_bytes (for example to \
              1 GiB each) to sync faster, and lower them again at the tip",
@@ -701,6 +705,7 @@ pub async fn run_inner(config: NodeConfig) -> Result<RunHandle, NodeError> {
         db_path,
         ergo_state::StateBackendKind::Utxo(store),
         boot_sentinel,
+        at_tip,
         data_directory_lock,
     )
     .await
@@ -751,11 +756,13 @@ fn repair_hint(db: &redb::Database, dir: &std::path::Path) {
 ///
 /// `boot_sentinel` is the Mode-3 prune sentinel the UTXO arm reads at
 /// open; the digest backend never prunes, so it passes the inert floor.
+/// `at_tip`: the last applied block is recent, see [`starts_at_tip`].
 async fn run_inner_with_backend(
     config: NodeConfig,
     db_path: std::path::PathBuf,
     mut store: ergo_state::StateBackendKind,
     boot_sentinel: u32,
+    at_tip: bool,
     data_directory_lock: std::sync::Arc<crate::data_upgrade::DataDirectoryLock>,
 ) -> Result<RunHandle, NodeError> {
     recheck_earlier_rejections(&mut store);
@@ -766,7 +773,7 @@ async fn run_inner_with_backend(
 
     // Phase 2: sync coordinator/executor, IBD/persist pipeline, indexer,
     // shadow validation, hydrate/recover, NiPoPoW resume classification.
-    let sync = sync_setup::setup(&config, &mut store, boot_sentinel)?;
+    let sync = sync_setup::setup(&config, &mut store, boot_sentinel, at_tip)?;
     let coordinator = sync.coordinator;
     let executor = sync.executor;
 
@@ -1277,6 +1284,13 @@ async fn run_inner_with_backend(
 /// syncing for [`sync_cache_hint_due`].
 const SYNC_CACHE_HINT_GAP: u32 = 10_000;
 
+/// A node starts at the tip if its last block is at most a day old.
+const AT_TIP_MS: u64 = 24 * 3600 * 1000;
+
+fn starts_at_tip(last_block_unix_ms: Option<u64>, now_unix_ms: u64) -> bool {
+    last_block_unix_ms.is_some_and(|time| now_unix_ms.saturating_sub(time) <= AT_TIP_MS)
+}
+
 /// Whether startup should suggest larger caches: a UTXO node is syncing (an
 /// empty store, or one far behind its best header) and neither state cache
 /// was raised above its default.
@@ -1302,7 +1316,9 @@ fn api_publicly_bound(bind: Option<std::net::SocketAddr>, local_reverse_proxy: b
 
 #[cfg(test)]
 mod tests {
-    use super::{api_publicly_bound, sync_cache_hint_due, SYNC_CACHE_HINT_GAP};
+    use super::{
+        api_publicly_bound, starts_at_tip, sync_cache_hint_due, AT_TIP_MS, SYNC_CACHE_HINT_GAP,
+    };
     use ergo_state::store::StateStore;
     use ergo_state::DEFAULT_STATE_REDB_CACHE_BYTES;
 
@@ -1386,6 +1402,17 @@ mod tests {
             AVL / 2,
             0
         ));
+    }
+
+    #[test]
+    fn a_node_starts_at_the_tip_with_a_recent_last_block() {
+        let now = 1_800_000_000_000;
+        assert!(starts_at_tip(Some(now), now));
+        assert!(starts_at_tip(Some(now - AT_TIP_MS), now));
+        // A block may be a little ahead of this clock.
+        assert!(starts_at_tip(Some(now + 60_000), now));
+        assert!(!starts_at_tip(Some(now - AT_TIP_MS - 1), now));
+        assert!(!starts_at_tip(None, now));
     }
 
     #[test]

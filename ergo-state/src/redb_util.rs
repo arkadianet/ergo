@@ -85,19 +85,61 @@ pub(crate) fn test_durability(db: &Database, requested: redb::Durability) -> red
     }
 }
 
-/// Default page-cache budget for the indexer and peer databases: redb
-/// 2.6.3's own per-database default.
+/// Page-cache budget of [`open_with_repair_logging`]: redb's own default.
 pub const DEFAULT_REDB_CACHE_BYTES: usize = 1024 * 1024 * 1024;
 
 /// Default page-cache budget for `state.redb`: 128 MiB. A larger budget
 /// syncs faster on a host with memory to spare. Syncing 50,000 mainnet blocks
 /// from height 1,050,605, a 1 GiB budget with a 1 GiB AVL arena took 14% less
 /// time and 16% less CPU than this budget with the 64 MiB arena default, and
-/// peaked at 3.6 GB RSS instead of 0.9 GB. At the tip, a mainnet node with the
-/// indexer on, the small state budgets and a 256 MiB indexer budget kept up
-/// and held about 0.95 GB after 21 hours.
+/// peaked at 3.6 GB RSS instead of 0.9 GB.
 /// `[store] state_redb_cache_bytes` raises it.
 pub const DEFAULT_STATE_REDB_CACHE_BYTES: usize = 128 * 1024 * 1024;
+
+/// Default page-cache budget for the extra index: 256 MiB. Indexing 5,000
+/// mainnet blocks from height 1,927,190 took no more time and CPU than with
+/// 1 GiB, 1.0 GB less memory, and wrote 10% more bytes; 128 MiB wrote 21% more.
+pub const DEFAULT_INDEXER_REDB_CACHE_BYTES: usize = 256 * 1024 * 1024;
+
+/// Page-cache budgets of one database. redb keeps every page it wrote until
+/// the budget is used up, and the budget of an open database cannot change.
+/// A node that starts at the tip applies one block at a time and needs less
+/// than one that syncs: 700 mainnet blocks applied that way took the same
+/// time and CPU with 64 MiB for `state.redb` as with 128 MiB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheBudget {
+    pub syncing: usize,
+    pub at_tip: usize,
+}
+
+impl CacheBudget {
+    /// Default for `state.redb`.
+    pub const STATE: Self = Self {
+        syncing: DEFAULT_STATE_REDB_CACHE_BYTES,
+        at_tip: 64 * 1024 * 1024,
+    };
+
+    /// Default for the extra index.
+    pub const INDEXER: Self = Self {
+        syncing: DEFAULT_INDEXER_REDB_CACHE_BYTES,
+        at_tip: 64 * 1024 * 1024,
+    };
+
+    pub const fn fixed(bytes: usize) -> Self {
+        Self {
+            syncing: bytes,
+            at_tip: bytes,
+        }
+    }
+
+    pub const fn bytes(self, at_tip: bool) -> usize {
+        if at_tip {
+            self.at_tip
+        } else {
+            self.syncing
+        }
+    }
+}
 
 /// Open (or create) a redb database at `path`, emitting structured
 /// `redb_repair_*` events whenever the post-unclean-shutdown repair

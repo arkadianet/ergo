@@ -9,6 +9,7 @@ use redb::ReadableDatabase;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::hash::BuildHasherDefault;
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::Instant;
@@ -95,6 +96,10 @@ pub trait NodeArena {
     fn cache_capacity_bytes(&self) -> usize {
         0
     }
+
+    /// Change the byte budget of the clean cache. Nodes over a lower one are
+    /// evicted. No-op for arenas without a budget.
+    fn set_cache_capacity_bytes(&mut self, _bytes: usize) {}
 
     /// Number of nodes currently in the clean cache.
     fn cache_clean_len(&self) -> usize {
@@ -994,6 +999,23 @@ impl NodeArena for CachedDiskArena {
         self.byte_budget
     }
 
+    fn set_cache_capacity_bytes(&mut self, bytes: usize) {
+        let lower = bytes < self.byte_budget;
+        self.byte_budget = bytes;
+        self.enforce_budget();
+        if lower {
+            // The table of a cache does not get smaller with it. `resize` is
+            // what the crate offers to shrink it; the bound stays far away.
+            let cache = self.clean_cache.get_mut();
+            let unbounded = if cache.cap() == NonZeroUsize::MAX {
+                NonZeroUsize::new(usize::MAX - 1).expect("not zero")
+            } else {
+                NonZeroUsize::MAX
+            };
+            cache.resize(unbounded);
+        }
+    }
+
     fn cache_clean_len(&self) -> usize {
         self.clean_cache.borrow().len()
     }
@@ -1414,6 +1436,27 @@ mod tests {
         for (n, (id, _)) in nodes.iter().enumerate() {
             arena.get(*id).expect("cold read");
             assert_eq!(arena.cache_clean_len(), n + 1);
+        }
+    }
+
+    #[test]
+    fn a_lower_budget_evicts_and_a_higher_one_makes_room() {
+        let nodes: Vec<(NodeId, u8)> = (1..=10u64).map(|id| (id, id as u8)).collect();
+        let (_dir, db) = fixture(&nodes);
+        let one = node_byte_size(&leaf(1));
+        let mut arena = CachedDiskArena::new(db, 100 * one);
+        let read_all = |arena: &CachedDiskArena| {
+            for (id, tag) in &nodes {
+                assert_eq!(leaf_tag(&arena.get(*id).expect("stored node")), *tag);
+            }
+        };
+        read_all(&arena);
+        for (budget, kept) in [(4, 4), (2, 2), (6, 6), (100, 10)] {
+            arena.set_cache_capacity_bytes(budget * one);
+            assert!(arena.cache_clean_len() <= kept);
+            assert!(arena.cache_clean_bytes() <= budget * one);
+            read_all(&arena);
+            assert_eq!(arena.cache_clean_len(), kept);
         }
     }
 

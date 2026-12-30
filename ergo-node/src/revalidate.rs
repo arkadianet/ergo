@@ -56,6 +56,11 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 /// interruption is honoured between batches.
 const BATCH: u32 = 2_000;
 
+/// Page cache of each database. The blocks are read once and the boxes they
+/// spend are all over the index: 10,000 recent blocks took the same CPU time
+/// with 1 GiB, and 2.6 GB of memory instead of 0.3 GB.
+const CACHE_BYTES: usize = 64 * 1024 * 1024;
+
 /// Failures kept in the report. The count is always complete.
 const MAX_REPORTED_FAILURES: usize = 100;
 
@@ -178,15 +183,16 @@ pub fn revalidate(
         .into());
     }
     // `Database::open` takes the exclusive lock, so a running node is refused.
-    let database = redb::Database::open(&state_path)?;
+    let database = redb::Database::builder()
+        .set_cache_size(CACHE_BYTES)
+        .open(&state_path)?;
     let reader = ChainStoreReader::new_from_db(Arc::new(database));
     let (tip, _) = reader
         .committed_tip()?
         .ok_or("the chain store holds no applied block")?;
     // Read-only use: an index awaiting a schema migration is read as it is
     // and left for the node to migrate.
-    let index =
-        IndexerStore::open_existing_unmigrated(&index_path, ergo_state::DEFAULT_REDB_CACHE_BYTES)?;
+    let index = IndexerStore::open_existing_unmigrated(&index_path, CACHE_BYTES)?;
     let meta = index.read_meta()?;
     let indexed = meta.indexed_height;
     // The index follows the chain store and can be left on another branch.

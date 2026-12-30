@@ -583,6 +583,15 @@ pub(crate) struct ProofCheck {
 /// and the value every test that doesn't override sees.
 pub const ROLLBACK_WINDOW: u32 = 200;
 
+/// What [`StateStore::peek`] reads from a data directory.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct StorePeek {
+    /// The recorded state type; `None` in a fresh or old directory.
+    pub state_type: Option<String>,
+    /// Timestamp of the last applied block; `None` if it cannot be read.
+    pub last_block_unix_ms: Option<u64>,
+}
+
 /// Point-in-time read-only instrumentation gauges for a [`StateStore`].
 ///
 /// Grouped into one struct so the consensus-critical `StateStore` surface
@@ -771,6 +780,11 @@ impl StateStore {
     /// Raise it with `[store] cache_bytes` or `--cache-bytes` on a host with
     /// memory to spare; test fixtures still call `open_with_cache` explicitly.
     pub const DEFAULT_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+    /// AVL arena budget after [`shrink_node_cache`](Self::shrink_node_cache).
+    /// 1,000 mainnet blocks applied one by one from height 1,928,690 took the
+    /// same time and CPU as with 64 MiB.
+    const CACHE_BYTES_AT_TIP: usize = 16 * 1024 * 1024;
 
     /// Reload `cached_active_params` from `voted_params` at the current
     /// `best_full_block_height`. Called after open's reconcile, after
@@ -1093,6 +1107,14 @@ impl StateStore {
         self.ibd_flush_interval = flush_interval;
         self.ibd_blocks_since_flush = 0;
         Ok(())
+    }
+
+    /// Keep only as much of the AVL node cache as blocks at the tip use. A
+    /// block there needs the upper levels of the tree and few other nodes.
+    pub fn shrink_node_cache(&mut self) {
+        let bytes = self.tree.arena_cache_capacity_bytes();
+        let bytes = bytes.min(Self::CACHE_BYTES_AT_TIP);
+        self.tree.set_arena_cache_capacity_bytes(bytes);
     }
 
     /// Whether IBD durability mode is active.
@@ -1560,19 +1582,38 @@ impl StateStore {
     /// `reconcile_voted_params`, codec migrations) get a chance to
     /// mutate an incompatible data dir.
     pub fn peek_state_type(path: &Path) -> Result<Option<String>, StateError> {
+        Ok(Self::peek(path)?.state_type)
+    }
+
+    /// [`peek_state_type`](Self::peek_state_type) and the time of the last
+    /// applied block.
+    pub fn peek(path: &Path) -> Result<StorePeek, StateError> {
         // Open the DB read-only — no migrations, no recovery, just
-        // a single read txn on CHAIN_STATE_META. The DB is dropped
-        // before this function returns.
-        let db = Database::builder().create(path)?;
+        // a single read txn. The DB is dropped before this function
+        // returns.
+        let db = Database::builder()
+            .set_cache_size(crate::DEFAULT_STATE_REDB_CACHE_BYTES)
+            .create(path)?;
         let read_txn = db.begin_read()?;
-        let sentinel = match read_txn.open_table(CHAIN_STATE_META) {
-            Ok(table) => table
-                .get(DATA_DIR_STATE_TYPE_KEY)?
-                .map(|g| String::from_utf8_lossy(g.value()).to_string()),
-            Err(redb::TableError::TableDoesNotExist(_)) => None,
+        let table = match read_txn.open_table(CHAIN_STATE_META) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(StorePeek::default()),
             Err(e) => return Err(e.into()),
         };
-        Ok(sentinel)
+        let last_block = || {
+            let row = table.get("chain_state").ok()??;
+            let state = crate::chain::ChainStateMeta::deserialize(row.value()).ok()?;
+            let headers = read_txn.open_table(HEADERS).ok()?;
+            let header = headers.get(state.best_full_block_id.as_slice()).ok()??;
+            let mut reader = ergo_primitives::reader::VlqReader::new(header.value());
+            Some(ergo_ser::header::read_header(&mut reader).ok()?.timestamp)
+        };
+        Ok(StorePeek {
+            state_type: table
+                .get(DATA_DIR_STATE_TYPE_KEY)?
+                .map(|g| String::from_utf8_lossy(g.value()).to_string()),
+            last_block_unix_ms: last_block(),
+        })
     }
 
     /// Verify the data directory's `state_type` sentinel matches

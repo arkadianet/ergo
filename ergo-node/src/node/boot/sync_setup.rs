@@ -168,6 +168,7 @@ pub(super) fn setup(
     config: &NodeConfig,
     store: &mut ergo_state::StateBackendKind,
     boot_sentinel: u32,
+    at_tip: bool,
 ) -> Result<SyncSetup, NodeError> {
     // Mode 6 (headers-only) — when `verify_transactions = false`, the
     // sync coordinator never requests block sections and never tracks
@@ -375,6 +376,7 @@ pub(super) fn setup(
             &config.indexer_config,
             &config.data_dir,
             config.redb_cache_budgets.indexer,
+            at_tip.then(|| store.chain_state_meta().best_full_block_height),
         ) {
             Some(handle) if !matches!(handle.status(), ergo_indexer::IndexerStatus::Halted(_)) => {
                 info!(
@@ -704,7 +706,7 @@ mod tests {
         // The reference future remains unpolled; no service is contacted.
         config.shadow_config.reference_url = "http://127.0.0.1:1".into();
         let mut store = StateBackendKind::Utxo(store);
-        let sync = match setup(&config, &mut store, 0) {
+        let sync = match setup(&config, &mut store, 0, false) {
             Ok(sync) => sync,
             Err(error) => panic!("{error}"),
         };
@@ -729,7 +731,7 @@ mod tests {
         config.nipopow_bootstrap = true;
         config.indexer_config.enabled = false;
         let mut store = StateBackendKind::Utxo(store);
-        let sync = setup(&config, &mut store, 0).map_err(|e| e.to_string());
+        let sync = setup(&config, &mut store, 0, false).map_err(|e| e.to_string());
         assert!(sync.expect("boot must continue").popow_bootstrap.is_none());
     }
 
@@ -752,7 +754,7 @@ mod tests {
             config.utxo_bootstrap = utxo_bootstrap;
             config.blocks_to_keep = blocks_to_keep;
             let mut store = StateBackendKind::Utxo(store);
-            let sync = setup(&config, &mut store, 0).map_err(|e| e.to_string());
+            let sync = setup(&config, &mut store, 0, false).map_err(|e| e.to_string());
             assert_eq!(
                 sync.expect("boot must continue").popow_bootstrap.is_some(),
                 uses_proof,
@@ -857,7 +859,7 @@ mod tests {
                     .unwrap(),
                 )
             };
-            let setup = setup(&config, &mut store, 0).unwrap();
+            let setup = setup(&config, &mut store, 0, false).unwrap();
             assert_eq!(setup.coordinator.requires_proofs(), state_type == "digest");
             if let Some(utxo) = store.as_utxo() {
                 assert_eq!(

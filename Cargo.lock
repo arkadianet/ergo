@@ -1082,6 +1082,7 @@ dependencies = [
 name = "ergo-p2p"
 version = "0.18.0"
 dependencies = [
+ "bytes",
  "ergo-primitives",
  "ergo-ser",
  "hex",

@@ -7,6 +7,7 @@
 use super::toml_sections::TomlConfig;
 use super::*;
 use ergo_mempool::MempoolConfig;
+use ergo_state::CacheBudget;
 
 fn parse(toml_str: &str) -> TomlConfig {
     toml::from_str::<TomlConfig>(toml_str).expect("parse TOML")
@@ -2432,9 +2433,17 @@ fn redb_cache_budgets_default_independently_of_avl_and_cli() {
     // Small state caches by default; larger ones are an opt-in for faster sync.
     assert_eq!(cfg.cache_bytes, None);
     assert_eq!(ergo_state::store::StateStore::DEFAULT_CACHE_BYTES, 64 << 20);
-    assert_eq!(cfg.redb_cache_budgets.state, 128 << 20);
-    assert_eq!(cfg.redb_cache_budgets.indexer, 1 << 30);
-    assert_eq!(cfg.redb_cache_budgets.peers, 1 << 30);
+    let while_syncing_and_at_tip = CacheBudget {
+        syncing: 128 << 20,
+        at_tip: 64 << 20,
+    };
+    assert_eq!(cfg.redb_cache_budgets.state, while_syncing_and_at_tip);
+    let indexer = CacheBudget {
+        syncing: 256 << 20,
+        at_tip: 64 << 20,
+    };
+    assert_eq!(cfg.redb_cache_budgets.indexer, indexer);
+    assert_eq!(cfg.redb_cache_budgets.peers, 16 << 20);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("cache.toml");
     std::fs::write(&path, "[store]\ncache_bytes = 2097152\nstate_redb_cache_bytes = 16777216\nindexer_redb_cache_bytes = 33554432\npeers_redb_cache_bytes = 1048576\n").unwrap();
@@ -2445,8 +2454,8 @@ fn redb_cache_budgets_default_independently_of_avl_and_cli() {
     assert_eq!(
         cfg.redb_cache_budgets,
         RedbCacheBudgets {
-            state: 16777216,
-            indexer: 33554432,
+            state: CacheBudget::fixed(16777216),
+            indexer: CacheBudget::fixed(33554432),
             peers: 1048576
         }
     );
@@ -2458,15 +2467,12 @@ fn redb_cache_budgets_allow_disabled_cache_and_reject_negative_sizes() {
     let path = dir.path().join("cache.toml");
     std::fs::write(&path, "[store]\nstate_redb_cache_bytes = 0\n").unwrap();
     let cfg = NodeConfig::load(minimal_cli(Some(&path))).unwrap();
-    assert_eq!(cfg.redb_cache_budgets.state, 0);
+    assert_eq!(cfg.redb_cache_budgets.state, CacheBudget::fixed(0));
     assert_eq!(
         cfg.redb_cache_budgets.peers,
-        ergo_state::DEFAULT_REDB_CACHE_BYTES
+        RedbCacheBudgets::default().peers
     );
-    assert_eq!(
-        cfg.redb_cache_budgets.indexer,
-        ergo_state::DEFAULT_REDB_CACHE_BYTES
-    );
+    assert_eq!(cfg.redb_cache_budgets.indexer, CacheBudget::INDEXER);
     for field in [
         "state_redb_cache_bytes",
         "indexer_redb_cache_bytes",

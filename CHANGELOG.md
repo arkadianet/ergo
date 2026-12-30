@@ -16,6 +16,19 @@ infrastructure.
 
 ## [Unreleased]
 
+### Changed
+
+- **The page caches are smaller by default.** `[store] indexer_redb_cache_bytes` is 256 MiB (was 1 GiB). A node that starts with a last block at most a day old uses 64 MiB each for `state.redb` and the extra index. `peers_redb_cache_bytes` is 16 MiB (was 1 GiB). A size you set applies as before. Indexing blocks during a sync writes about a tenth more bytes to the index than with 1 GiB.
+- **The AVL node cache shrinks to 16 MiB once the node is synced**, also when `[store] cache_bytes` is larger. That setting now applies while the node syncs.
+- **The peer location databases are read from the file for each lookup.** A database that is replaced while the node runs is used from the next lookup on.
+
+### Performance
+
+- **A node with the extra index takes less memory.** In our test it peaked near half of what 0.18.0 needs while it syncs, and stayed at about 240 MB in the first 50 minutes at the tip, where 0.18.0 went on rising above 300 MB.
+- `[api.peer_details]` with the city database no longer takes 135 MB of memory.
+- `ergo-node revalidate` of 10,000 recent blocks takes 0.3 GB of memory instead of 2.6 GB, in the same time.
+- A connected peer that sends nothing no longer holds a read buffer of up to 128 KiB.
+
 ## [0.18.0] - 2026-12-29
 
 **This version contains security fixes and the rules that are new in the Scala node 6.0.9. Everyone who runs a node or the wallet daemon should upgrade.**

@@ -10,7 +10,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ergo_api::types::ApiPeerNetwork;
-use maxminddb::Reader;
 use parking_lot::{Mutex, RwLock};
 use serde::Deserialize;
 use tokio::sync::Semaphore;
@@ -21,6 +20,9 @@ const FAILURE_TTL: Duration = Duration::from_secs(15 * 60);
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 
 mod download;
+mod ip_database;
+
+use ip_database::IpDatabase;
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -39,7 +41,7 @@ enum Database {
     Unconfigured,
     Pending,
     Failed,
-    Loaded(Reader<Vec<u8>>),
+    Loaded(IpDatabase),
 }
 
 impl Database {
@@ -52,8 +54,8 @@ impl Database {
         } else {
             data_dir.join(path)
         };
-        match Reader::open_readfile(&path) {
-            Ok(reader) => Self::Loaded(reader),
+        match IpDatabase::open(&path) {
+            Ok(database) => Self::Loaded(database),
             Err(error) => {
                 tracing::warn!(path = %path.display(), %error, "peer IP database unavailable");
                 Self::Failed
@@ -218,24 +220,19 @@ impl PeerResolver {
             data.asn_status = "not_public".into();
             return data;
         }
-        if let Database::Loaded(reader) = &*geo {
-            data.geo_database = Some(reader.metadata().database_type.clone());
-            data.geo_database_built_at_unix_seconds = Some(reader.metadata().build_epoch);
-            match reader
-                .lookup(ip)
-                .and_then(|result| result.decode::<GeoRecord>())
-            {
-                Ok(Some(record)) => record.apply(&mut data),
-                Ok(None) => {}
+        if let Database::Loaded(database) = &*geo {
+            data.geo_database = Some(database.metadata().database_type.clone());
+            data.geo_database_built_at_unix_seconds = Some(database.metadata().build_epoch);
+            match database.lookup::<GeoRecord>(ip) {
+                Ok((Some(record), _)) => record.apply(&mut data),
+                Ok((None, _)) => {}
                 Err(_) => data.geo_status = "error".into(),
             }
         }
-        if let Database::Loaded(reader) = &*asn {
-            data.asn_database = Some(reader.metadata().database_type.clone());
-            data.asn_database_built_at_unix_seconds = Some(reader.metadata().build_epoch);
-            match reader.lookup(ip).and_then(|result| {
-                Ok((result.decode::<AsnRecord>()?, result.network()?.to_string()))
-            }) {
+        if let Database::Loaded(database) = &*asn {
+            data.asn_database = Some(database.metadata().database_type.clone());
+            data.asn_database_built_at_unix_seconds = Some(database.metadata().build_epoch);
+            match database.lookup::<AsnRecord>(ip) {
                 Ok((Some(record), network)) => {
                     if record.autonomous_system_number.is_some()
                         || record.autonomous_system_organization.is_some()
