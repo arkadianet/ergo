@@ -22,6 +22,7 @@ infrastructure.
 
 - **A node that synced gives back most of the extra index's page cache by itself.** After 10 minutes at the tip it opens the index database again with 64 MiB instead of 256 MiB; until now that took a restart. Queries wait meanwhile. A configured `[store] indexer_redb_cache_bytes` still applies. If the database does not open again, the node stops.
 - **The extra index catches up a little faster.** During a sync it writes up to 2 s of blocks at once, not 1 s: 6% faster over 22,000 mainnet blocks, with 3% fewer bytes written by the node and the same memory.
+- **A sync writes about 12% less to the disk.** `[store] state_redb_cache_bytes` is 208 MiB by default (was 128 MiB) and `cache_bytes` 16 MiB (was 64 MiB). In the same test the node peaked at 1,008 MB instead of 951 MB. A node that starts at the tip uses 64 MiB for `state.redb` as before.
 
 ## [0.18.1] - 2026-12-30
 
@@ -48,7 +49,7 @@ Upgrade notes:
 
 ### Performance
 
-- **A node with the extra index takes less memory.** In our test it peaked near half of what 0.18.0 needs while it syncs, and stayed at about 240 MB in the first 50 minutes at the tip, where 0.18.0 went on rising above 300 MB.
+- **A node with the extra index takes less memory.** In our test it peaked near half of what 0.18.0 needs while it syncs, and stayed at about 280 MB for two hours at the tip with one peer, where 0.18.0 went on rising above 300 MB.
 - `[api.peer_details]` with the city database no longer takes 135 MB of memory.
 - `ergo-node revalidate` of 10,000 recent blocks takes 0.3 GB of memory instead of 2.6 GB, in the same time.
 - A connected peer that sends nothing no longer holds a read buffer of up to 128 KiB.

@@ -88,13 +88,15 @@ pub(crate) fn test_durability(db: &Database, requested: redb::Durability) -> red
 /// Page-cache budget of [`open_with_repair_logging`]: redb's own default.
 pub const DEFAULT_REDB_CACHE_BYTES: usize = 1024 * 1024 * 1024;
 
-/// Default page-cache budget for `state.redb`: 128 MiB. A larger budget
+/// Default page-cache budget for `state.redb`: 208 MiB. With the 16 MiB arena
+/// default, syncing 22,000 mainnet blocks from height 1,927,190 wrote 12% less
+/// than with 128 MiB and 64 MiB, and peaked 6% higher. A larger budget
 /// syncs faster on a host with memory to spare. Syncing 50,000 mainnet blocks
 /// from height 1,050,605, a 1 GiB budget with a 1 GiB AVL arena took 14% less
-/// time and 16% less CPU than this budget with the 64 MiB arena default, and
+/// time and 16% less CPU than 128 MiB with a 64 MiB arena, and
 /// peaked at 3.6 GB RSS instead of 0.9 GB.
 /// `[store] state_redb_cache_bytes` raises it.
-pub const DEFAULT_STATE_REDB_CACHE_BYTES: usize = 128 * 1024 * 1024;
+pub const DEFAULT_STATE_REDB_CACHE_BYTES: usize = 208 * 1024 * 1024;
 
 /// Default page-cache budget for the extra index: 256 MiB. Indexing 5,000
 /// mainnet blocks from height 1,927,190 took no more time and CPU than with

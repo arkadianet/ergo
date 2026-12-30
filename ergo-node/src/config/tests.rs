@@ -2432,9 +2432,9 @@ fn redb_cache_budgets_default_independently_of_avl_and_cli() {
     assert_eq!(cfg.redb_cache_budgets, RedbCacheBudgets::default());
     // Small state caches by default; larger ones are an opt-in for faster sync.
     assert_eq!(cfg.cache_bytes, None);
-    assert_eq!(ergo_state::store::StateStore::DEFAULT_CACHE_BYTES, 64 << 20);
+    assert_eq!(ergo_state::store::StateStore::DEFAULT_CACHE_BYTES, 16 << 20);
     let while_syncing_and_at_tip = CacheBudget {
-        syncing: 128 << 20,
+        syncing: 208 << 20,
         at_tip: 64 << 20,
     };
     assert_eq!(cfg.redb_cache_budgets.state, while_syncing_and_at_tip);
