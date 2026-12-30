@@ -19,6 +19,7 @@ use tracing::{info, warn};
 use crate::config::NodeConfig;
 use crate::indexer_chain::ChainReaderAdapter;
 
+use super::super::handle::StopRequest;
 use super::super::NodeError;
 
 fn report_sync_boot_failure(
@@ -169,6 +170,7 @@ pub(super) fn setup(
     store: &mut ergo_state::StateBackendKind,
     boot_sentinel: u32,
     at_tip: bool,
+    stop: &StopRequest,
 ) -> Result<SyncSetup, NodeError> {
     // Mode 6 (headers-only) — when `verify_transactions = false`, the
     // sync coordinator never requests block sections and never tracks
@@ -386,7 +388,9 @@ pub(super) fn setup(
                 );
                 let gate = store.as_utxo().and_then(|store| store.flush_gate());
                 let chain = ChainReaderAdapter::with_gate(store.reader_handle(), gate);
-                let mut task = IndexerTask::new(handle.clone(), chain);
+                let stop = stop.clone();
+                let mut task = IndexerTask::new(handle.clone(), chain)
+                    .on_database_lost(move || stop.index_lost());
                 if config.api_bind.is_some() {
                     let observer = Arc::new(
                         crate::realtime_indexer_bridge::RealtimeIndexerObserver::new(
@@ -706,7 +710,7 @@ mod tests {
         // The reference future remains unpolled; no service is contacted.
         config.shadow_config.reference_url = "http://127.0.0.1:1".into();
         let mut store = StateBackendKind::Utxo(store);
-        let sync = match setup(&config, &mut store, 0, false) {
+        let sync = match setup(&config, &mut store, 0, false, &Default::default()) {
             Ok(sync) => sync,
             Err(error) => panic!("{error}"),
         };
@@ -731,7 +735,8 @@ mod tests {
         config.nipopow_bootstrap = true;
         config.indexer_config.enabled = false;
         let mut store = StateBackendKind::Utxo(store);
-        let sync = setup(&config, &mut store, 0, false).map_err(|e| e.to_string());
+        let sync =
+            setup(&config, &mut store, 0, false, &Default::default()).map_err(|e| e.to_string());
         assert!(sync.expect("boot must continue").popow_bootstrap.is_none());
     }
 
@@ -754,7 +759,8 @@ mod tests {
             config.utxo_bootstrap = utxo_bootstrap;
             config.blocks_to_keep = blocks_to_keep;
             let mut store = StateBackendKind::Utxo(store);
-            let sync = setup(&config, &mut store, 0, false).map_err(|e| e.to_string());
+            let sync = setup(&config, &mut store, 0, false, &Default::default())
+                .map_err(|e| e.to_string());
             assert_eq!(
                 sync.expect("boot must continue").popow_bootstrap.is_some(),
                 uses_proof,
@@ -859,7 +865,7 @@ mod tests {
                     .unwrap(),
                 )
             };
-            let setup = setup(&config, &mut store, 0, false).unwrap();
+            let setup = setup(&config, &mut store, 0, false, &Default::default()).unwrap();
             assert_eq!(setup.coordinator.requires_proofs(), state_type == "digest");
             if let Some(utxo) = store.as_utxo() {
                 assert_eq!(

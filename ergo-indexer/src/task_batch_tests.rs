@@ -51,6 +51,8 @@ struct Chain {
     blocks: Mutex<HashMap<HeaderId, IndexerFullBlock>>,
     headers: Mutex<Vec<HeaderId>>,
     tip: AtomicU32,
+    /// The best header chain has nothing above it.
+    best_header_tip: AtomicU32,
     hook: Mutex<Option<LoadHook>>,
 }
 impl Chain {
@@ -59,6 +61,7 @@ impl Chain {
             blocks: Mutex::new(blocks.iter().map(|b| (b.header_id, b.clone())).collect()),
             headers: Mutex::new(blocks.iter().map(|b| b.header_id).collect()),
             tip: AtomicU32::new(blocks.len() as u32),
+            best_header_tip: AtomicU32::new(u32::MAX),
             hook: Mutex::new(None),
         }
     }
@@ -68,7 +71,10 @@ impl IndexerChainSource for Chain {
         let height = self.tip.load(Ordering::Relaxed);
         Ok(ChainTip {
             height,
-            header_id: self.headers.lock().unwrap()[height as usize - 1],
+            header_id: match height {
+                0 => ergo_primitives::digest::Digest32::from_bytes([0; 32]),
+                height => self.headers.lock().unwrap()[height as usize - 1],
+            },
         })
     }
     fn header_id_at(&self, h: u32) -> Result<Option<HeaderId>, crate::IndexerError> {
@@ -78,6 +84,9 @@ impl IndexerChainSource for Chain {
     // Tests drop applied rows only to model State unwinding for a competing
     // branch, so the best-header chain names another block at those heights.
     fn best_header_id_at(&self, h: u32) -> Result<Option<HeaderId>, crate::IndexerError> {
+        if h > self.best_header_tip.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         Ok(Some(
             self.header_id_at(h)?
                 .unwrap_or(Digest32::from_bytes([0xF0; 32])),
@@ -1035,9 +1044,143 @@ fn adaptive_time_budget_includes_later_block_loading_and_keeps_the_prefix() {
     let (_tmp, handle, chain, mut task) = setup(&blocks);
     *chain.hook.lock().unwrap() = Some(Box::new(|height| match height {
         2 => std::thread::sleep(Duration::from_millis(100)),
-        3 => std::thread::sleep(Duration::from_millis(1000)),
+        3 => std::thread::sleep(CATCHUP_TIME_BUDGET),
         _ => {}
     }));
     assert!(matches!(task.step_batch(), IndexerPoll::Applied(2)));
     assert_eq!(handle.indexed_height(), 2);
+}
+
+const SYNC_CACHE: usize = 2 << 20;
+const TIP_CACHE: usize = 1 << 20;
+
+/// An index of 40 blocks that was opened with the page cache for a sync.
+fn synced_index(
+    cache: ergo_state::CacheBudget,
+) -> (
+    tempfile::TempDir,
+    IndexerHandle,
+    Arc<Chain>,
+    IndexerTask<Chain>,
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = crate::IndexerConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    let handle = IndexerHandle::boot_with_cache(&config, tmp.path(), cache, None).unwrap();
+    let chain = Arc::new(Chain::new(&corpus()[..40]));
+    chain.best_header_tip.store(40, Ordering::Relaxed);
+    let mut task = IndexerTask::new(handle.clone(), chain.clone());
+    while !matches!(task.step_batch(), IndexerPoll::Idle) {}
+    assert_eq!(handle.status(), IndexerStatus::CaughtUp);
+    (tmp, handle, chain, task)
+}
+
+fn cache_of(handle: &IndexerHandle) -> usize {
+    handle.store().unwrap().redb_cache_capacity_bytes()
+}
+
+const BUDGET: ergo_state::CacheBudget = ergo_state::CacheBudget {
+    syncing: SYNC_CACHE,
+    at_tip: TIP_CACHE,
+};
+
+#[test]
+fn an_index_at_the_tip_gets_the_small_cache_once_and_goes_on() {
+    let (tmp, handle, chain, mut task) = synced_index(BUDGET);
+    let before = handle.store().unwrap().read_meta().unwrap();
+
+    // Not long enough at the tip, then headers of blocks still to come.
+    task.shrink_cache_at_tip(Duration::from_secs(600)).unwrap();
+    assert_eq!(cache_of(&handle), SYNC_CACHE);
+    chain.best_header_tip.store(1_000, Ordering::Relaxed);
+    task.shrink_cache_at_tip(Duration::ZERO).unwrap();
+    assert_eq!(cache_of(&handle), SYNC_CACHE);
+
+    chain.best_header_tip.store(40, Ordering::Relaxed);
+    task.shrink_cache_at_tip(Duration::ZERO).unwrap();
+    assert_eq!(cache_of(&handle), TIP_CACHE);
+    assert!(task.at_tip.is_none());
+    let store = handle.store().unwrap();
+    assert_eq!(store.read_meta().unwrap(), before);
+    // The file is locked again.
+    assert!(redb::Database::open(tmp.path().join("indexer.redb")).is_err());
+
+    // The next block is indexed as before.
+    let next = corpus()[40].clone();
+    chain.headers.lock().unwrap().push(next.header_id);
+    chain.blocks.lock().unwrap().insert(next.header_id, next);
+    chain.tip.store(41, Ordering::Relaxed);
+    assert!(matches!(task.step_batch(), IndexerPoll::Applied(41)));
+    assert_eq!(store.read_meta().unwrap().indexed_height, 41);
+}
+
+#[test]
+fn an_empty_index_keeps_the_cache_for_the_sync() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = crate::IndexerConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    let handle = IndexerHandle::boot_with_cache(&config, tmp.path(), BUDGET, None).unwrap();
+    let mut task = IndexerTask::new(handle.clone(), Arc::new(Chain::new(&[])));
+    assert!(matches!(task.step_batch(), IndexerPoll::Idle));
+    task.shrink_cache_at_tip(Duration::ZERO).unwrap();
+    assert_eq!(cache_of(&handle), SYNC_CACHE);
+    assert!(task.at_tip.unwrap().since.is_none());
+}
+
+#[test]
+fn many_missed_blocks_start_the_time_at_the_tip_again() {
+    let (_tmp, _handle, chain, mut task) = synced_index(BUDGET);
+    task.shrink_cache_at_tip(Duration::from_secs(600)).unwrap();
+    // A few new blocks belong to the time at the tip.
+    chain.best_header_tip.store(43, Ordering::Relaxed);
+    task.restart_tip_timer_if_behind();
+    assert!(task.at_tip.as_ref().unwrap().since.is_some());
+    chain.best_header_tip.store(1_000, Ordering::Relaxed);
+    task.restart_tip_timer_if_behind();
+    assert!(task.at_tip.as_ref().unwrap().since.is_none());
+}
+
+#[test]
+fn the_cache_stays_while_a_query_reads() {
+    let (_tmp, handle, _chain, mut task) = synced_index(BUDGET);
+    let reader = handle.store().unwrap().page_reader().unwrap();
+    task.shrink_cache_at_tip(Duration::ZERO).unwrap();
+    assert_eq!(cache_of(&handle), SYNC_CACHE);
+    assert_eq!(reader.read_meta().unwrap().indexed_height, 40);
+    drop(reader);
+    task.shrink_cache_at_tip(Duration::ZERO).unwrap();
+    assert_eq!(cache_of(&handle), TIP_CACHE);
+}
+
+#[test]
+fn a_cache_size_of_the_operator_stays() {
+    let (_tmp, handle, _chain, mut task) = synced_index(ergo_state::CacheBudget::fixed(3 << 20));
+    let store = handle.store().unwrap();
+    task.shrink_cache_at_tip(Duration::ZERO).unwrap();
+    assert!(Arc::ptr_eq(&store, &handle.store().unwrap()));
+    assert_eq!(cache_of(&handle), 3 << 20);
+}
+
+#[test]
+fn an_index_that_does_not_open_again_halts_and_reports_it() {
+    let (tmp, handle, _chain, mut task) = synced_index(BUDGET);
+    let path = tmp.path().join("indexer.redb");
+    let moved = tmp.path().join("moved.redb");
+    std::fs::rename(&path, &moved).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    task.at_tip_cache_after = Duration::ZERO;
+    let lost = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&lost);
+    task.on_database_lost(move || seen.store(true, Ordering::Release))
+        .run(Arc::new(AtomicBool::new(false)), Duration::ZERO);
+    assert!(lost.load(Ordering::Acquire));
+    assert!(matches!(handle.status(), IndexerStatus::Halted(_)));
+    assert!(handle.store().is_none());
+    // Nothing is lost and the closed file is complete.
+    let (store, _) = IndexerStore::open(&moved).unwrap();
+    assert_eq!(store.read_meta().unwrap().indexed_height, 40);
 }

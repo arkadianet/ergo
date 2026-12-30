@@ -772,14 +772,14 @@ impl StateStore {
             reason: "applied block has no validated header metadata".to_owned(),
         })
     }
-    /// Default cache budget for the disk-backed AVL arena: 64 MiB.
+    /// Default cache budget for the disk-backed AVL arena: 16 MiB.
     /// Memory is the default; sync speed is the setting. Together with the
-    /// 128 MiB `state.redb` page cache ([`crate::DEFAULT_STATE_REDB_CACHE_BYTES`])
+    /// 208 MiB `state.redb` page cache ([`crate::DEFAULT_STATE_REDB_CACHE_BYTES`])
     /// a node syncs in a fraction of the memory a 1 GiB arena and page cache
     /// take, and somewhat slower: see that constant for the measurement.
     /// Raise it with `[store] cache_bytes` or `--cache-bytes` on a host with
     /// memory to spare; test fixtures still call `open_with_cache` explicitly.
-    pub const DEFAULT_CACHE_BYTES: usize = 64 * 1024 * 1024;
+    pub const DEFAULT_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
     /// AVL arena budget after [`shrink_node_cache`](Self::shrink_node_cache).
     /// 1,000 mainnet blocks applied one by one from height 1,928,690 took the

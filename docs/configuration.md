@@ -197,23 +197,24 @@ the fast clean-database boot path.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `cache_bytes` | usize | 64 MiB (`67108864`) | AVL arena clean-node LRU budget while the node syncs, in bytes. CLI flag `--cache-bytes` overrides this. Once the node is synced, the arena keeps at most 16 MiB of it, also when a larger value is set. Dirty/pinned nodes and redb's per-database caches are separate; this is not a process RSS limit. Raise it, with `state_redb_cache_bytes`, to sync faster (below). |
-| `state_redb_cache_bytes` | usize | 128 MiB, or 64 MiB for a node that starts at the tip | redb page-cache budget for `state.redb`, including digest mode. Independent of `cache_bytes`; zero disables this cache. |
+| `cache_bytes` | usize | 16 MiB (`16777216`) | AVL arena clean-node LRU budget while the node syncs, in bytes. CLI flag `--cache-bytes` overrides this. Once the node is synced, the arena keeps at most 16 MiB of it, also when a larger value is set. Dirty/pinned nodes and redb's per-database caches are separate; this is not a process RSS limit. Raise it, with `state_redb_cache_bytes`, to sync faster (below). |
+| `state_redb_cache_bytes` | usize | 208 MiB, or 64 MiB for a node that starts at the tip | redb page-cache budget for `state.redb`, including digest mode. Independent of `cache_bytes`; zero disables this cache. |
 | `indexer_redb_cache_bytes` | usize | 256 MiB, or 64 MiB for a node that starts at the tip | redb page-cache budget for the optional indexer database. Used on creation, resume and schema rebuild. |
 | `peers_redb_cache_bytes` | usize | 16 MiB | redb page-cache budget for `peers.redb`, including replacement after corruption. |
 
 A node starts at the tip when its last block is at most a day old and, for the
 indexer, the index at most 1,000 blocks behind. A value you set applies in both
-cases. The page caches cannot shrink while the node runs, so a restart after a
-long sync frees some memory.
+cases. Once a node that started with the larger caches has been at the tip for 10
+minutes, the indexer database is opened again with the smaller one. The cache for
+`state.redb` stays as it is until a restart.
 
 **To sync faster on a host with memory to spare, raise `cache_bytes` and
 `state_redb_cache_bytes`**, for example to 1 GiB (`1073741824`) each, and remove
 `state_redb_cache_bytes` again once the node reaches the tip. The defaults favour
 memory. Syncing
 50,000 mainnet blocks from height 1,050,605 on a 32-core machine, 1 GiB each
-took 14% less time and 16% less CPU than the defaults, and peaked at 3.6 GB RSS
-where the defaults peaked at 0.9 GB. On a host limited to 4 GB of memory,
+took 14% less time and 16% less CPU than the defaults of 0.18.1, and peaked at
+3.6 GB RSS where those peaked at 0.9 GB. On a host limited to 4 GB of memory,
 1 GiB each synced about three times slower than the defaults, most likely
 because the caches left little of the limit for the operating system's file
 cache. A UTXO node logs this

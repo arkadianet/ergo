@@ -52,7 +52,7 @@ use crate::genesis;
 use crate::peer_loop::{self, PeerEvent};
 
 use super::action_loop::action_loop;
-use super::handle::RunHandle;
+use super::handle::{RunHandle, StopRequest};
 use super::identity::validate_runtime_mode_support;
 use super::peer_actions::try_dial_peers;
 use super::state::{NodeState, PeerRegistry};
@@ -771,9 +771,18 @@ async fn run_inner_with_backend(
     // Phase 1: peer manager + address book + known-peer seeding.
     let (session_id, peer_manager) = peers::setup(&config)?;
 
+    // Shared notify fired by `POST /node/shutdown`. Created before
+    // the index task and the API server, which capture clones; the
+    // outer `run()` waits on this alongside Ctrl+C / SIGTERM.
+    let shutdown_notify = Arc::new(tokio::sync::Notify::new());
+
     // Phase 2: sync coordinator/executor, IBD/persist pipeline, indexer,
     // shadow validation, hydrate/recover, NiPoPoW resume classification.
-    let sync = sync_setup::setup(&config, &mut store, boot_sentinel, at_tip)?;
+    let stop = StopRequest {
+        notify: Arc::clone(&shutdown_notify),
+        ..Default::default()
+    };
+    let sync = sync_setup::setup(&config, &mut store, boot_sentinel, at_tip, &stop)?;
     let coordinator = sync.coordinator;
     let executor = sync.executor;
 
@@ -1002,11 +1011,6 @@ async fn run_inner_with_backend(
     // signal it before awaiting the loop.
     // Constructed unconditionally; if the bind fails the receiver is
     // simply dropped and never observed.
-
-    // Shared notify fired by `POST /node/shutdown`. Created before
-    // the API server so the admin handle can capture a clone; the
-    // outer `run()` waits on this alongside Ctrl+C / SIGTERM.
-    let shutdown_notify = Arc::new(tokio::sync::Notify::new());
 
     // Phase 4: REST API bind.
     let api_bind = api_wiring::bind(
@@ -1277,6 +1281,7 @@ async fn run_inner_with_backend(
         wallet_handoff_handle: Some(wallet_handoff_handle),
         mining_engine_cancel_tx,
         shutdown_notify,
+        index_lost: stop.index_lost,
     })
 }
 

@@ -204,6 +204,26 @@ impl IndexerStore {
         })
     }
 
+    /// Whether this handle is the only user of the database: no other clone
+    /// and no [`paging::PageReader`].
+    pub(crate) fn is_sole_user(&mut self) -> bool {
+        Arc::get_mut(&mut self.db).is_some()
+    }
+
+    /// Close the database and open it with another page cache. The caller has
+    /// checked [`Self::is_sole_user`].
+    pub(crate) fn reopen(self, cache_bytes: usize) -> Result<Self, IndexerError> {
+        let db = Arc::into_inner(self.db).ok_or(redb::DatabaseError::DatabaseAlreadyOpen)?;
+        db.close()?;
+        let db =
+            ergo_state::open_with_repair_logging_and_cache(&self.path, "indexer", cache_bytes)?;
+        Ok(Self {
+            db: Arc::new(db),
+            redb_cache_bytes: cache_bytes,
+            ..self
+        })
+    }
+
     pub(crate) fn open_for_boot(
         path: &Path,
         cache_bytes: usize,

@@ -1023,9 +1023,10 @@ followed by a climb on the new chain. A reorg approaching the ~200-block
 rollback window is unusual — investigate peer quality before assuming a
 node-side fault.
 
-**Memory.** The caches are small by default: while the node syncs, a 64 MiB AVL
-arena and page caches of 128 MiB for `state.redb` and 256 MiB for `indexer.redb`; at the
-tip a 16 MiB arena, and page caches of 64 MiB each if the node started there. To
+**Memory.** The caches are small by default: while the node syncs, a 16 MiB AVL
+arena and page caches of 208 MiB for `state.redb` and 256 MiB for `indexer.redb`; at the
+tip a 16 MiB arena, and page caches of 64 MiB each if the node started there; the
+indexer also gets the smaller one 10 minutes after a sync. To
 sync faster on a host with memory to spare, raise `[store] cache_bytes` and
 `state_redb_cache_bytes` (for example to 1 GiB each); see
 [configuration.md](configuration.md#store) for the measurement.

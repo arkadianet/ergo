@@ -126,11 +126,11 @@ secret. See [API authentication](docs/configuration.md#apisecurity).
   access behind an authenticated reverse proxy. See [API security](docs/configuration.md#security-notes-for-the-api).
 - The explorer index roughly doubles disk usage. For scale, one mainnet archival
   node in December 2026 used about 45 GB for state and 50 GB for the index.
-- At the tip, a mainnet node with the indexer and mining on held about 0.95 GB of
-  RAM after 21 hours, with the default state caches (a 64 MiB tree cache and
-  128 MiB for the state database) and a 256 MiB indexer cache. The default
-  indexer cache budget is 1 GiB, and larger caches that speed up a first sync use
-  more. The budgets do not limit total memory use; see
+- We recommend **4 GB of RAM**. With the indexer and mining on and default
+  settings, a full mainnet sync on x86_64 Linux took about 1.1 GB, briefly up to
+  1.5 GB. At the tip, a node with about 64 peers held about 340 MB after 15 hours.
+  No setting is needed: after a sync the node gives most of the memory back by
+  itself, and a restart frees the rest. See
   [store caches](docs/configuration.md#store).
 
 ### Run as a service
