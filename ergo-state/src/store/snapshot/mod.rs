@@ -18,7 +18,10 @@
 //! self-verifies the resulting proof. No node graph survives a build. Full
 //! hydration remains available as an oracle and for the opt-in base cache.
 
+mod file;
 mod lazy;
+
+pub use file::{SnapshotFile, SnapshotFileError};
 
 use redb::ReadableDatabase;
 use std::collections::VecDeque;

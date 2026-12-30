@@ -1425,63 +1425,69 @@ fn install_reconstructed_snapshot(state: &mut NodeState) {
     }
 }
 
-/// Mode 2 serve-side: rebuild the cached `SnapshotServer` when
-/// the tip crosses a Scala-aligned snapshot boundary. Replaces
-/// the previous cache (only one snapshot held at a time, matching
-/// Scala's `SnapshotsDb` retention).
+/// Mode 2 serve-side: when the tip is at a snapshot height, start to write the
+/// state after that block into a file. Blocks go on meanwhile, see
+/// [`super::snapshot_state`].
 ///
-/// Build is `O(N)` in tree size — for mainnet's million-leaf
-/// UTXO state this is non-trivial (seconds). It runs synchronously
-/// on the sync_tick task. A real production deployment would
-/// move this to a background worker; the MVP accepts the
-/// blocking cost since snapshot heights are 52,224 blocks apart
-/// (~5-7 days at mainnet block times).
+/// A tick that applies the block at that height and the next one leaves this
+/// node without a snapshot until the next such height.
 fn maybe_rebuild_serve_snapshot(state: &mut NodeState) {
-    // Mode-2 snapshot serving is UTXO-only: the digest backend has no AVL+
-    // box arena to build a manifest from. Gate on the backend KIND (not the
-    // `state_type` config) and BEFORE the tip checks, so a digest-backend node
-    // returns here on every tick — covered by `mode_5_survives_a_sync_tick` —
-    // rather than ever reaching the UTXO-only `build_snapshot_at_tip` below.
-    if state.store.as_utxo().is_none() {
+    // UTXO-only: the digest backend has no box tree to build a manifest from.
+    // Gate on the backend KIND, not the `state_type` config — covered by
+    // `mode_5_survives_a_sync_tick`.
+    let Some(store) = state.store.as_utxo_mut() else {
+        return;
+    };
+    state
+        .snapshot_state
+        .poll(|id| snapshot_is_on_chain(store, id));
+    let chain = store.chain_state_meta();
+    let tip = chain.best_full_block_height;
+    if is_snapshot_height(tip, chain.best_header_height) {
+        start_snapshot(store, &mut state.snapshot_state);
+    }
+}
+
+/// Start to write the state of the tip into a file, unless that was tried.
+fn start_snapshot(
+    store: &mut ergo_state::store::StateStore,
+    snapshots: &mut super::snapshot_state::SnapshotState,
+) {
+    let tip = store.height();
+    let mut root = [0; 32];
+    root.copy_from_slice(&store.root_digest().as_bytes()[..32]);
+    if snapshots.knows((tip, root)) {
         return;
     }
-    let tip = state.store.chain_state_meta().best_full_block_height;
-    if tip == 0 {
-        return;
-    }
-    let best_header_height = state.store.chain_state_meta().best_header_height;
-    if !is_snapshot_height(tip, best_header_height) {
-        return;
-    }
-    if state.snapshot_state.cached_height() == Some(tip) {
-        return;
-    }
-    let phase = state.executor.apply_phase_metrics();
-    let _apply = phase.begin();
-    match state
-        .store
-        .as_utxo()
-        .expect("utxo-only: gated by the as_utxo().is_none() early-return at fn top")
-        .build_snapshot_at_tip(ergo_state::avl::snapshot_codec::MAINNET_MANIFEST_DEPTH)
-    {
-        Ok(server) => {
-            info!(
-                height = tip,
-                manifest_id = %hex::encode(server.manifest_id.as_bytes()),
-                chunk_count = server.chunks.len(),
-                manifest_bytes = server.manifest_bytes.len(),
-                "Mode 2 serve: snapshot rebuilt at tip",
-            );
-            state.snapshot_state.set(server);
+    // The transaction the file is written from has to hold exactly this block.
+    let snapshot = store
+        .flush_persist_pipeline()
+        .and_then(|()| store.committed_snapshot());
+    match snapshot {
+        Ok(Some(snapshot)) if snapshot.height_and_root() == (tip, root) => {
+            snapshots.start(snapshot);
         }
-        Err(e) => {
-            warn!(
-                height = tip,
-                error = %e,
-                "Mode 2 serve: snapshot build failed",
-            );
-        }
+        Ok(_) => warn!(
+            height = tip,
+            "no state snapshot: the stored state is of another block"
+        ),
+        Err(error) => warn!(height = tip, %error, "no state snapshot"),
     }
+}
+
+/// Whether the state after the applied block at this height has this root.
+pub(super) fn snapshot_is_on_chain(
+    store: &ergo_state::store::StateStore,
+    (height, root): (u32, [u8; 32]),
+) -> bool {
+    let state_root = || -> Option<ergo_primitives::digest::ADDigest> {
+        let reader = store.reader_handle();
+        let id = reader.get_applied_header_id_at_height(height).ok()??;
+        let bytes = reader.get_header(&id).ok()??;
+        let mut reader = ergo_primitives::reader::VlqReader::new(&bytes);
+        Some(ergo_ser::header::read_header(&mut reader).ok()?.state_root)
+    };
+    state_root().is_some_and(|found| found.as_bytes()[..32] == root)
 }
 
 /// Snapshot cadence. Mainnet takes a snapshot every 52,224 blocks, on the
@@ -1503,12 +1509,13 @@ fn ends_snapshot_epoch(height: u32) -> bool {
     height % SNAPSHOT_EVERY == SNAPSHOT_EVERY - 1
 }
 
+/// Headers above the applied blocks from which on the node counts as syncing.
+const SNAPSHOT_SYNC_GAP: u32 = 10;
+
 /// Whether a snapshot is taken after the block at `height`: the last block of
-/// a snapshot epoch, and only while the chain is within one epoch of the best
-/// known header (a node still catching up does not build snapshots for
-/// heights the network has long moved past).
+/// a snapshot epoch, unless the node is still syncing.
 fn is_snapshot_height(height: u32, best_header_height: u32) -> bool {
-    ends_snapshot_epoch(height) && best_header_height.saturating_sub(height) <= SNAPSHOT_EVERY
+    ends_snapshot_epoch(height) && best_header_height.saturating_sub(height) < SNAPSHOT_SYNC_GAP
 }
 
 /// Rebuild `/api/v1/identity` from current store state and
@@ -1617,15 +1624,15 @@ mod tests {
     #[test]
     fn snapshots_are_taken_on_the_last_block_of_an_epoch() {
         // Mainnet makeSnapshotEvery = 52224: heights 52223, 104447, ...
-        assert!(is_snapshot_height(52_223, 52_300));
+        assert!(is_snapshot_height(52_223, 52_225));
         assert!(is_snapshot_height(104_447, 104_447));
         // Epoch boundaries themselves and neighbours are not snapshot heights.
-        assert!(!is_snapshot_height(52_224, 52_300));
-        assert!(!is_snapshot_height(52_222, 52_300));
-        assert!(!is_snapshot_height(0, 100));
-        // A node more than one epoch behind the best header builds nothing.
-        assert!(is_snapshot_height(52_223, 52_223 + 52_224));
-        assert!(!is_snapshot_height(52_223, 52_223 + 52_225));
+        assert!(!is_snapshot_height(52_224, 52_225));
+        assert!(!is_snapshot_height(52_222, 52_225));
+        assert!(!is_snapshot_height(0, 0));
+        // A node that is still syncing builds nothing.
+        assert!(is_snapshot_height(52_223, 52_223 + 9));
+        assert!(!is_snapshot_height(52_223, 52_223 + 10));
     }
 
     use super::{
@@ -1641,6 +1648,55 @@ mod tests {
     use ergo_sync::snapshot_bootstrap::BootstrapState;
     use ergo_validation::popow::algos::{build_popow_header, pack_interlinks, update_interlinks};
     use ergo_validation::popow::proof::check_popow_header_interlinks_proof;
+
+    #[test]
+    fn the_state_of_the_tip_is_written_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(&dir.path().join("state.redb")).unwrap();
+        store.initialize_genesis(&[([1; 32], vec![1])]).unwrap();
+        store.enable_persist_pipeline(4).unwrap();
+        let load = || crate::node::snapshot_state::SnapshotState::load(dir.path(), |_| true);
+        let mut snapshots = load();
+        super::start_snapshot(&mut store, &mut snapshots);
+        let id = store
+            .committed_snapshot()
+            .unwrap()
+            .unwrap()
+            .height_and_root();
+        assert!(snapshots.knows(id));
+        while snapshots.available_manifests().is_empty() {
+            snapshots.poll(|found| found == id);
+        }
+        // Neither the next tick nor a restart at the same block does it again.
+        let path = dir.path().join("state-snapshot/0.snapshot");
+        std::fs::remove_file(&path).unwrap();
+        super::start_snapshot(&mut store, &mut snapshots);
+        snapshots.stop_build();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_snapshot_is_on_the_chain_if_the_applied_block_has_its_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = popow_sparse_store(&dir);
+        let id = store.get_header_id_at_height(8).unwrap().unwrap();
+        let header = store.get_header(&id).unwrap().unwrap();
+        let header = read_header(&mut VlqReader::new(&header)).unwrap();
+        let root = header.state_root.as_bytes()[..32].try_into().unwrap();
+        // Known, but not applied.
+        assert!(!super::snapshot_is_on_chain(&store, (8, root)));
+        let applied: redb::TableDefinition<u64, &[u8]> = redb::TableDefinition::new("chain_index");
+        let write = store.db_arc().begin_write().unwrap();
+        write
+            .open_table(applied)
+            .unwrap()
+            .insert(8, id.as_slice())
+            .unwrap();
+        write.commit().unwrap();
+        assert!(super::snapshot_is_on_chain(&store, (8, root)));
+        assert!(!super::snapshot_is_on_chain(&store, (8, [7; 32])));
+        assert!(!super::snapshot_is_on_chain(&store, (7, root)));
+    }
 
     // ----- helpers -----
 

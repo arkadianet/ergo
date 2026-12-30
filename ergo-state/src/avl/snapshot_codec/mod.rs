@@ -111,6 +111,7 @@ mod manifest;
 mod node_codec;
 mod server;
 
+pub(crate) use manifest::validate_manifest_depth;
 pub use manifest::{
     enumerate_chunk_roots, enumerate_expected_chunk_ids, manifest_tree_height,
     recompute_chunk_root_label, recompute_manifest_root_label, reconstruct_tree, serialize_chunk,

@@ -74,7 +74,7 @@ ergo-wallet-service, ergo-wallet-protocol
   and resolves its first-address reward key for an unpinned miner.
 - `src/node/heartbeat.rs` — per-tick operator stderr heartbeat (diagnostics).
 - `src/node/snapshot_emit/mod.rs` / `snapshot_state.rs` — assemble `SnapshotParts`
-  from `NodeState`; Mode-2 snapshot-server cache state.
+  from `NodeState`; the Mode-2 state snapshot file and its writer.
 - `src/node/tip_context.rs` / `sync_helpers.rs` / `util.rs` / `memory_sampler.rs`
   — admission tip context, anchor sync-info helpers, misc, mem sampling.
 - `src/api_bridge.rs` (+ `scala_compat.rs`, `block_reassembly.rs`, `compat.rs`,

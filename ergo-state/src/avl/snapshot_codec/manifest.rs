@@ -95,7 +95,7 @@ pub(super) fn compute_node_label(tree: &AvlTree, node_id: NodeId) -> Result<Dige
 /// the two sides would also disagree. Gating both producer and consumer on
 /// the same range keeps them consistent and gives a peer-supplied manifest a
 /// single, early rejection point.
-fn validate_manifest_depth(manifest_depth: u8) -> Result<(), StateError> {
+pub(crate) fn validate_manifest_depth(manifest_depth: u8) -> Result<(), StateError> {
     if !(1..=MAINNET_MANIFEST_DEPTH).contains(&manifest_depth) {
         return Err(StateError::Serialization(format!(
             "snapshot codec: manifest_depth {manifest_depth} outside 1..={MAINNET_MANIFEST_DEPTH}",

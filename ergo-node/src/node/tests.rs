@@ -194,7 +194,7 @@ fn make_state_with_backend(
         sync_interval_stable: ergo_p2p::sync::DEFAULT_SYNC_INTERVAL_STABLE,
         last_sync_broadcast: Instant::now(),
         anchor_tip_cursor: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
-        snapshot_state: super::snapshot_state::SnapshotState::new(),
+        snapshot_state: super::snapshot_state::SnapshotState::disabled(),
         snapshot_bootstrap: ergo_sync::snapshot_bootstrap::SnapshotBootstrap::new(),
         popow_bootstrap: None,
         utxo_bootstrap_enabled: false,

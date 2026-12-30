@@ -531,7 +531,9 @@ pub(crate) use height_index::{
     rewrite_best_chain_into_index,
 };
 use meta::StateMeta;
-pub use snapshot::{BaseDisposition, CommittedSnapshot, DryRunBase};
+pub use snapshot::{
+    BaseDisposition, CommittedSnapshot, DryRunBase, SnapshotFile, SnapshotFileError,
+};
 pub(crate) use undo::undo_log_key;
 pub use undo::UndoEntry;
 use votes::compute_epoch_votes_via_txn;
@@ -1517,17 +1519,12 @@ impl StateStore {
         Ok(())
     }
 
-    /// Build a serve-ready snapshot at the current
-    /// `best_full_block_height`. Returns a
-    /// [`crate::avl::snapshot_codec::SnapshotServer`] holding the
-    /// manifest, chunks, and the (height, manifest_id) pair to
-    /// advertise via `SnapshotsInfo`.
+    /// Build the state snapshot at the current `best_full_block_height` in
+    /// memory: the manifest, the chunks, and the (height, manifest_id) pair.
     ///
-    /// Walks the full AVL+ tree — `O(N)` in tree size — so callers
-    /// should only invoke this when:
-    /// 1. The tip is at a Scala-aligned snapshot boundary
-    ///    (`best_full_block_height % SNAPSHOT_EVERY == SNAPSHOT_EVERY - 1`), AND
-    /// 2. We don't already have a snapshot cached at this height.
+    /// For small states and as a reference. It needs the whole state in memory
+    /// (about 1 GB on mainnet) and blocks the caller; the node writes
+    /// [`CommittedSnapshot::write_snapshot_file`] instead.
     ///
     /// Mainnet uses `manifest_depth = 14`
     /// ([`crate::avl::snapshot_codec::MAINNET_MANIFEST_DEPTH`]).
