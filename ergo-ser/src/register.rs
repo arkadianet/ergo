@@ -178,6 +178,13 @@ pub(crate) fn type_has_v6_only_type(tpe: &SigmaType) -> bool {
     tpe.has_v6_only_type()
 }
 
+/// The script version an expression in a register reads under.
+pub(crate) fn expression_version(r: &VlqReader) -> u8 {
+    r.ergo_tree_version()
+        .or(r.activated_script_version())
+        .unwrap_or(1)
+}
+
 /// Read a single register value. Handles both plain Constants (type <= 0x70)
 /// and expression opcodes (> 0x70) like CreateTuple.
 pub(crate) fn read_register_value(r: &mut VlqReader) -> Result<(SigmaType, SigmaValue), ReadError> {
@@ -198,10 +205,7 @@ pub(crate) fn read_register_value(r: &mut VlqReader) -> Result<(SigmaType, Sigma
         // Headerless values use Scala's ambient VersionContext, including
         // MethodCall's v3 nonempty-args assert and numeric builder upcasts.
         // https://github.com/ergoplatform/sigmastate-interpreter/blob/v6.0.7/data/shared/src/main/scala/sigma/serialization/MethodCallSerializer.scala
-        let version = r
-            .ergo_tree_version()
-            .or(r.activated_script_version())
-            .unwrap_or(1);
+        let version = expression_version(r);
         // Outside any tree, sigma-state's reader holds an empty constant store
         // (`SigmaSerializer.startReader`, `ErgoTransactionSerializer.parse`),
         // so a placeholder there throws ArrayIndexOutOfBoundsException. Model

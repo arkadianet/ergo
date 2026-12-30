@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 /// 1: the rules of 0.17.0.
 /// 2: not used by a release.
 /// 3: with the rules that are new in the Scala node 6.0.9.
-pub const VALIDATION_RULES_EPOCH: u32 = 3;
+/// 4: with the reading of box values of 0.18.1.
+pub const VALIDATION_RULES_EPOCH: u32 = 4;
 
 const VALIDATION_REJECTIONS: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("validation_rejections");

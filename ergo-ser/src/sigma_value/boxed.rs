@@ -322,6 +322,7 @@ fn read_opaque_box_inner(r: &mut VlqReader) -> Result<SigmaValue, ReadError> {
     // The store current where the box starts: a later read of the box from
     // its bytes alone reproduces a placeholder's type only under it.
     let start_store = r.constant_store().cloned();
+    let version = crate::register::expression_version(r);
     let degraded_before = r.degraded_trees();
     let store_reads_before = r.left_store_reads();
     let binding_reads_before = r.outer_binding_reads();
@@ -455,7 +456,7 @@ fn read_opaque_box_inner(r: &mut VlqReader) -> Result<SigmaValue, ReadError> {
                 canonical_bytes,
                 legacy_bytes,
             }),
-            read_store: super::BoxReadStore::new(unevaluated, read_store, parsed),
+            read_store: super::BoxReadStore::new(unevaluated, version, read_store, parsed),
         })
     }
 }
@@ -1060,6 +1061,26 @@ mod tests {
                 read_store.parsed_box().expect("box kept as parsed")
             }
             other => panic!("expected a box kept as parsed, got {other:?}"),
+        }
+    }
+
+    /// A box value keeps the script version it was read under, and so does a
+    /// box value inside it.
+    #[test]
+    fn a_box_value_keeps_the_version_it_was_read_under() {
+        let script = hex::decode("080208d3").unwrap();
+        let inner = box_with(&script, &hex::decode("018602a30402").unwrap());
+        let outer = box_with(&script, &[&[1, 0x63][..], &inner].concat());
+        for box_bytes in [inner, outer] {
+            for version in 0..=3 {
+                let mut r = VlqReader::new(&box_bytes);
+                r.set_ergo_tree_version(Some(version));
+                let value = read_value(&mut r, &SigmaType::SBox).unwrap();
+                let SigmaValue::CanonicalBoxBytes { read_store, .. } = &value else {
+                    panic!("{value:?}");
+                };
+                assert_eq!(read_store.version(), Some(version));
+            }
         }
     }
 

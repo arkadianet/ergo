@@ -162,7 +162,7 @@ versions and epochs alike.
 
 After a mark is cleared, the node validates the block again and asks peers for
 its transactions where it needs to. Rules epoch 3 contains the rules that are
-new in the Scala node 6.0.9.
+new in the Scala node 6.0.9, and epoch 4 the correction in 0.18.1.
 
 Use `--apply` only when the finding is understood. There is no prompt. The
 command can select a single eligible heavier root automatically. For multiple

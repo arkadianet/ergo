@@ -718,9 +718,11 @@ pub fn sigma_to_value(tpe: &SigmaType, val: &SigmaValue) -> Result<Value, EvalEr
                     }
                     // These bytes were accepted when the tree holding the
                     // constant was read, under that tree's version; this
-                    // second read only rebuilds the box and applies no
-                    // version gate of its own.
-                    r.set_ergo_tree_version(Some(3));
+                    // second read only rebuilds the box, under the version
+                    // kept for its registers, and applies no version gate of
+                    // its own.
+                    let version = read_store.and_then(|read| read.version());
+                    r.set_ergo_tree_version(Some(version.unwrap_or(3)));
                     read_again =
                         ergo_ser::ergo_box::read_accepted_ergo_box(&mut r).map_err(|e| {
                             EvalError::TypeError {

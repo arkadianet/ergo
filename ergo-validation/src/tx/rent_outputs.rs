@@ -5,9 +5,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use ergo_primitives::reader::VlqReader;
+use ergo_primitives::digest::blake2b256;
 use ergo_primitives::writer::VlqWriter;
-use ergo_ser::ergo_box::read_accepted_ergo_box;
 use ergo_ser::sigma_type::{write_type, SigmaType, TypeList, TypeRef};
 use ergo_ser::sigma_value::{
     collection_node_has_value, write_constant, CollValue, SigmaValue, SECP256K1_GENERATOR,
@@ -189,21 +188,10 @@ fn runtime_key(
         SigmaValue::Int(n) => RuntimeKey::Number(i64::from(*n)),
         SigmaValue::Long(n) => RuntimeKey::Number(*n),
         SigmaValue::Header(_, id, _) => RuntimeKey::Header(**id),
-        SigmaValue::CanonicalBoxBytes { read_store, .. } if read_store.parsed_box().is_some() => {
-            // Reading the bytes alone could end differently; see `BoxReadStore`.
-            let box_value = read_store
-                .parsed_box()
-                .ok_or(ValidationError::InternalInvariantViolated("kept box"))?;
-            RuntimeKey::Box(*box_value.box_id().map_err(fail)?.as_bytes())
-        }
         SigmaValue::OpaqueBoxBytes(bytes) | SigmaValue::CanonicalBoxBytes { bytes, .. } => {
-            // CBox equality/hash use the parsed ErgoBox id, not the input
-            // encoding. Read an already-accepted nested box without resetting
-            // its binding scope; allow all supported script versions here.
-            let mut reader = VlqReader::new(bytes).with_activated_script_version(3);
-            let box_value = read_accepted_ergo_box(&mut reader)
-                .map_err(|e| ValidationError::Deserialization(e.to_string()))?;
-            RuntimeKey::Box(*box_value.box_id().map_err(fail)?.as_bytes())
+            // Box values compare by id, the hash of the bytes they were read
+            // from.
+            RuntimeKey::Box(*blake2b256(bytes).as_bytes())
         }
         SigmaValue::GroupGenerator => runtime_key(
             &SigmaType::SGroupElement,
@@ -311,6 +299,7 @@ fn java_runtime_key(
 mod tests {
     use super::*;
     use ergo_primitives::digest::Digest32;
+    use ergo_primitives::reader::VlqReader;
     use ergo_ser::input::{ContextExtension, Input, SpendingProof};
 
     fn transaction(values: Vec<Option<(SigmaType, SigmaValue)>>, proof: Vec<u8>) -> Transaction {
@@ -363,6 +352,21 @@ mod tests {
             vec![],
         );
         assert!(validate_rent_output_indices(&tx, height).is_ok());
+    }
+
+    /// Box values compare by the bytes they were read from.
+    #[test]
+    fn rent_distinct_box_values_compare_by_id() {
+        let boxed =
+            |bytes: &[u8]| Some((SigmaType::SBox, SigmaValue::OpaqueBoxBytes(bytes.into())));
+        let height = DISTINCT_RENT_OUTPUTS_ACTIVATION_HEIGHT;
+        let equal = transaction(vec![boxed(&[1, 2]), boxed(&[1, 2])], vec![]);
+        assert!(matches!(
+            validate_rent_output_indices(&equal, height),
+            Err(ValidationError::DuplicateStorageRentOutput { index: 1 })
+        ));
+        let different = transaction(vec![boxed(&[1, 2]), boxed(&[1, 3])], vec![]);
+        assert!(validate_rent_output_indices(&different, height).is_ok());
     }
 
     #[test]
