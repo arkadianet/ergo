@@ -21,6 +21,7 @@ infrastructure.
 ### Changed
 
 - **A node that synced gives back most of the extra index's page cache by itself.** After 10 minutes at the tip it opens the index database again with 64 MiB instead of 256 MiB; until now that took a restart. Queries wait meanwhile. A configured `[store] indexer_redb_cache_bytes` still applies. If the database does not open again, the node stops.
+- **The extra index catches up a little faster.** During a sync it writes up to 2 s of blocks at once, not 1 s: 6% faster over 22,000 mainnet blocks, with 3% fewer bytes written by the node and the same memory.
 
 ## [0.18.1] - 2026-12-30
 

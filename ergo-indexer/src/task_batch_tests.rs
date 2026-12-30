@@ -1041,7 +1041,7 @@ fn adaptive_time_budget_includes_later_block_loading_and_keeps_the_prefix() {
     let (_tmp, handle, chain, mut task) = setup(&blocks);
     *chain.hook.lock().unwrap() = Some(Box::new(|height| match height {
         2 => std::thread::sleep(Duration::from_millis(100)),
-        3 => std::thread::sleep(Duration::from_millis(1000)),
+        3 => std::thread::sleep(CATCHUP_TIME_BUDGET),
         _ => {}
     }));
     assert!(matches!(task.step_batch(), IndexerPoll::Applied(2)));

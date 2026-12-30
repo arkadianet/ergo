@@ -908,7 +908,9 @@ const SECTION_RETRY_DELAY: Duration = Duration::from_secs(1);
 const UNREAD_BLOCK_DELAY: Duration = Duration::from_secs(5);
 const MIN_POLL_DELAY: Duration = Duration::from_millis(50);
 const CATCHUP_MAX_BLOCKS: usize = 256;
-const CATCHUP_TIME_BUDGET: Duration = Duration::from_secs(1);
+/// 22,000 mainnet blocks from height 1,927,190: 2 s indexed 6% faster than 1 s
+/// and wrote 3% less with the same memory. 4 s took 60 MB more.
+const CATCHUP_TIME_BUDGET: Duration = Duration::from_secs(2);
 const CATCHUP_BYTE_BUDGET: u64 = 32 * 1024 * 1024;
 const CATCHUP_TIP_MARGIN: u64 = 32;
 /// Time at the tip before the database gets a smaller page cache.
