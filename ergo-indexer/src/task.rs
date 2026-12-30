@@ -33,6 +33,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ergo_ser::transaction::Transaction;
+use ergo_state::persist::TIP_BLOCKS_PER_DURABLE_COMMIT;
 
 use crate::apply::{apply_block_in_transaction, record_received_scripts, IndexerBlock};
 use crate::error::{HeightOverflowContext, IndexerError};
@@ -95,6 +96,13 @@ pub trait IndexerChainSource: Send + Sync {
     /// [`IndexerError::BlockUnread`] when the transactions are stored but
     /// cannot be read — driver waits until the chain has another block there.
     fn full_block(&self, header_id: &HeaderId) -> Result<Option<IndexerFullBlock>, IndexerError>;
+
+    /// Put the blocks read so far on disk where the chain is stored. Called
+    /// before the index keeps blocks near the tip durably: only a chain that
+    /// still has a replaced block can roll the index back.
+    fn make_durable(&self) -> Result<(), IndexerError> {
+        Ok(())
+    }
 }
 
 /// Outcome of one `step` iteration. The blocking [`IndexerTask::run`]
@@ -179,6 +187,8 @@ pub struct IndexerTask<C: IndexerChainSource> {
     at_tip: Option<AtTip>,
     at_tip_cache_after: Duration,
     on_database_lost: Option<Box<dyn FnOnce() + Send>>,
+    /// Commits since the last one that waited for the disk.
+    not_durable: u32,
 }
 
 #[derive(Default)]
@@ -232,6 +242,7 @@ impl<C: IndexerChainSource> IndexerTask<C> {
             at_tip: Some(AtTip::default()),
             at_tip_cache_after: AT_TIP_CACHE_AFTER,
             on_database_lost: None,
+            not_durable: 0,
         }
     }
 
@@ -459,12 +470,9 @@ impl<C: IndexerChainSource> IndexerTask<C> {
         // Only one decoded block and one block's scratch are retained; redb's
         // transaction growth and optional observer backlog have the same budgets.
         // A single large block can exceed the byte or time budget.
-        let max_blocks =
-            if adaptive && u64::from(tip.height) - meta.indexed_height <= CATCHUP_TIP_MARGIN {
-                1
-            } else {
-                max_blocks
-            };
+        let near_tip =
+            adaptive && u64::from(tip.height) - meta.indexed_height <= CATCHUP_TIP_MARGIN;
+        let max_blocks = if near_tip { 1 } else { max_blocks };
 
         let next_h32 = match u32::try_from(next_height) {
             Ok(h) => h,
@@ -514,9 +522,16 @@ impl<C: IndexerChainSource> IndexerTask<C> {
             Ok(write) => write,
             Err(error) => return IndexerPoll::Halted(error),
         };
-        // Same quick-repair transaction and Immediate durability as single-block
-        // apply. A crash exposes the old checkpoint or the whole committed batch.
-        if let Err(error) = write.set_durability(redb::Durability::Immediate) {
+        // A crash exposes the last durable commit, and the blocks above it are
+        // indexed again. Each durable commit writes redb's whole page allocator,
+        // whose size follows the file, so a single block does not get its own.
+        let durable = !near_tip || self.not_durable + 1 >= TIP_BLOCKS_PER_DURABLE_COMMIT;
+        let durability = if durable {
+            redb::Durability::Immediate
+        } else {
+            redb::Durability::None
+        };
+        if let Err(error) = write.set_durability(durability) {
             return IndexerPoll::Halted(error.into());
         }
         let start = Instant::now();
@@ -599,9 +614,13 @@ impl<C: IndexerChainSource> IndexerTask<C> {
         }
         #[cfg(test)]
         let commit_started = Instant::now();
+        if near_tip && durable {
+            chain_read!(self.chain.make_durable());
+        }
         if let Err(error) = write.commit() {
             return IndexerPoll::Halted(error.into());
         }
+        self.not_durable = if durable { 0 } else { self.not_durable + 1 };
         #[cfg(test)]
         {
             self.profile.commit += commit_started.elapsed();
@@ -777,6 +796,7 @@ impl<C: IndexerChainSource> IndexerTask<C> {
         } else if at_tip.since.get_or_insert_with(Instant::now).elapsed() >= after {
             // With a query in progress, wait for as long again.
             at_tip.since = None;
+            self.make_durable();
             if self.handle.use_at_tip_cache()? {
                 self.at_tip = None;
             }
@@ -801,6 +821,27 @@ impl<C: IndexerChainSource> IndexerTask<C> {
     /// - `BlockUnread`: the same pause, without a limit.
     /// - `Halted`: set status, exit.
     pub fn run(mut self, cancel: Arc<AtomicBool>, poll_idle: Duration) {
+        self.drive(cancel, poll_idle);
+        self.make_durable();
+    }
+
+    /// Put the commits since the last durable one on disk. Without it the next
+    /// start indexes their blocks again.
+    fn make_durable(&mut self) {
+        let Some(store) = self.handle.store().filter(|_| self.not_durable > 0) else {
+            return;
+        };
+        let result = self
+            .chain
+            .make_durable()
+            .and_then(|()| Ok(store.begin_write()?.commit()?));
+        match result {
+            Ok(()) => self.not_durable = 0,
+            Err(error) => tracing::warn!(%error, "the last indexed blocks are not on disk yet"),
+        }
+    }
+
+    fn drive(&mut self, cancel: Arc<AtomicBool>, poll_idle: Duration) {
         // Share the driver's cancel flag with `step` so an in-progress
         // secondary-index rebuild can drain promptly on shutdown.
         self.cancel = cancel.clone();

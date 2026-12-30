@@ -397,6 +397,11 @@ pub(crate) struct DeferredCommits {
     since: Mutex<Option<Instant>>,
 }
 
+/// Near the tip, one commit in this many waits for the disk. Each of those
+/// writes redb's whole page allocator, whose size follows the file. A crash
+/// costs at most as many blocks, which are downloaded and applied again.
+pub const TIP_BLOCKS_PER_DURABLE_COMMIT: u32 = 8;
+
 /// Longest time a deferred commit waits. A crash loses at most this much of
 /// the headers, which are then downloaded again.
 const MAX_DEFERRED: Duration = Duration::from_secs(10);

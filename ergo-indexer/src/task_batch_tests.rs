@@ -952,6 +952,18 @@ fn abrupt_catchup_child() {
         IndexerPoll::Applied(16)
     ));
     let stage = std::env::var("INDEXER_CRASH_STAGE").unwrap();
+    if stage.starts_with("near tip") {
+        // A batch up to 32 blocks below the tip, then 22 commits of one block.
+        chain.tip.store(60, Ordering::Relaxed);
+        assert!(matches!(task.step_batch(), IndexerPoll::Applied(28)));
+        for height in 29..=50 {
+            assert!(matches!(task.step_batch(), IndexerPoll::Applied(h) if h == height));
+        }
+        if stage == "near tip, stopped" {
+            task.make_durable();
+        }
+        std::process::exit(0);
+    }
     if stage == "uncommitted" {
         *chain.hook.lock().unwrap() = Some(Box::new(|height| {
             if height == 80 {
@@ -969,7 +981,7 @@ fn abrupt_catchup_child() {
 #[cfg(target_os = "linux")]
 #[test]
 fn abrupt_catchup_reopens_old_or_committed_checkpoint_and_resumes_all_rows() {
-    for stage in ["uncommitted", "committed"] {
+    for stage in ["uncommitted", "committed", "near tip", "near tip, stopped"] {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("crash.redb");
         let child = std::process::Command::new(std::env::current_exe().unwrap())
@@ -990,10 +1002,11 @@ fn abrupt_catchup_reopens_old_or_committed_checkpoint_and_resumes_all_rows() {
         );
         let (store, _) = IndexerStore::open(&path).unwrap();
         let height = store.read_meta().unwrap().indexed_height;
-        if stage == "uncommitted" {
-            assert_eq!(height, 16);
-        } else {
-            assert!(height > 16);
+        match stage {
+            "uncommitted" => assert_eq!(height, 16),
+            "near tip" => assert_eq!(height, 44),
+            "near tip, stopped" => assert_eq!(height, 50),
+            _ => assert!(height > 16),
         }
         let handle = IndexerHandle::with_store(store, height);
         let blocks = corpus();
@@ -1183,4 +1196,19 @@ fn an_index_that_does_not_open_again_halts_and_reports_it() {
     // Nothing is lost and the closed file is complete.
     let (store, _) = IndexerStore::open(&moved).unwrap();
     assert_eq!(store.read_meta().unwrap().indexed_height, 40);
+}
+
+#[test]
+fn near_the_tip_one_commit_in_a_few_is_durable() {
+    let blocks = empty_blocks(100);
+    let (_tmp, _handle, chain, mut task) = setup(&blocks);
+    let mut durable = vec![];
+    for height in 1..=100 {
+        chain.tip.store(height, Ordering::Relaxed);
+        assert!(matches!(task.step_batch(), IndexerPoll::Applied(h) if h == u64::from(height)));
+        if task.not_durable == 0 {
+            durable.push(height);
+        }
+    }
+    assert_eq!(durable, [8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96]);
 }
