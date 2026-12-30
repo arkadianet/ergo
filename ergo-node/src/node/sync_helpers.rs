@@ -15,6 +15,7 @@
 
 use ergo_p2p::message;
 use ergo_p2p::peer::{PeerId, SyncVersion};
+use ergo_state::persist::TIP_BLOCKS_PER_DURABLE_COMMIT;
 use ergo_state::{ChainStateRead, StateBackendKind};
 use ergo_sync::coordinator::Action;
 use std::time::Instant;
@@ -318,12 +319,16 @@ fn pick_hedge_peers(state: &NodeState, exclude: PeerId, n: usize) -> Vec<PeerId>
 pub(super) fn maybe_exit_ibd(store: &mut StateBackendKind, fb_before: u32, fb: u32, bh: u32) {
     if let Some(u) = store.as_utxo_mut() {
         if fb > fb_before && u.ibd_mode() && bh > 0 && bh.saturating_sub(fb) < 10 {
-            if let Err(error) = u.set_ibd_mode(false, 0) {
+            if let Err(error) = u.set_ibd_mode(false, TIP_BLOCKS_PER_DURABLE_COMMIT) {
                 tracing::error!(%error, "IBD durability boundary failed; retaining IBD mode");
                 return;
             }
             u.shrink_node_cache();
-            info!(gap = bh - fb, durability = "Immediate", "IBD complete",);
+            info!(
+                gap = bh - fb,
+                blocks_per_flush = TIP_BLOCKS_PER_DURABLE_COMMIT,
+                "IBD complete"
+            );
         }
     }
 }

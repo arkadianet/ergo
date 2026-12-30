@@ -851,8 +851,8 @@ impl HeaderSectionTables {
     }
 
     /// A transaction for validated headers. Its commit does not wait for the
-    /// disk if a background writer will: the next block makes it durable, or
-    /// the writer does after a while. A crash before that loses the newest
+    /// disk if a background writer will: one of the next blocks makes it
+    /// durable, or the writer does after a while. A crash before that loses the newest
     /// headers and all that was committed after them, and they are downloaded
     /// again.
     fn begin_header_write(&self) -> Result<redb::WriteTransaction, StateError> {

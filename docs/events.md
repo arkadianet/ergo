@@ -132,6 +132,10 @@ integer token for WebSocket messages. Send REST `since` parameters as exact
 decimal text. Compare and store cursors without floating-point conversion.
 
 
+- After a crash the node applies up to 8 blocks again, and the extra index
+  indexes them again. Their events are published again with a new `seq`, and
+  webhooks deliver them again as new deliveries. Recognize a repeated block by
+  its header id, and a repeated box or transaction change by its id and height.
 - Every bus event has a global, monotonically increasing `seq`. Production
   restores retained realtime records from `webhooks.redb` before activating
   publishers. Orderly shutdown drains the journal and releases unused cursor

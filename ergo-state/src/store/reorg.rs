@@ -442,6 +442,7 @@ impl StateStore {
 
         write_txn.commit()?;
         // Mutation after successful commit.
+        self.durable_to = self.chain_state.best_full_block_height + 1;
         self.chain_state.best_full_block_height = target_height;
         self.chain_state.best_full_block_id = new_tip_id;
         Ok(())

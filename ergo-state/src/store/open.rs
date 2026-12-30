@@ -396,6 +396,8 @@ impl StateStore {
             ibd_mode: false,
             ibd_blocks_since_flush: 0,
             ibd_flush_interval: 0,
+            next_block_durable: Default::default(),
+            durable_to: 0,
             ad_proofs_apply_policy: super::AdProofsApplyPolicy::Regenerate,
             ad_proofs_suffix_length: Some(super::ad_proofs::DEFAULT_AD_PROOFS_SUFFIX_LENGTH),
             ad_proof_removal: Default::default(),

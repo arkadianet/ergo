@@ -6,6 +6,7 @@
 use redb::ReadableDatabase;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use ergo_primitives::digest::{ADDigest, Digest32};
@@ -667,6 +668,10 @@ pub struct StateStore {
     ibd_mode: bool,
     ibd_blocks_since_flush: u32,
     ibd_flush_interval: u32,
+    /// The next block is one of this node, or was handed to it whole.
+    next_block_durable: AtomicBool,
+    /// After a rollback, blocks up to this height replace others.
+    durable_to: u32,
     /// Header commits that wait for a durable one.
     deferred_commits: Arc<crate::persist::DeferredCommits>,
     /// Background persist pipeline. When Some, persist_apply sends jobs
@@ -951,7 +956,8 @@ impl StateStore {
     /// [`FlushGate`](crate::persist::FlushGate). `None` without a background
     /// writer: blocks are then on disk before anyone can read them.
     pub fn flush_gate(&self) -> Option<crate::persist::FlushGate> {
-        Some(self.persist_pipeline.as_ref()?.flush_gate())
+        let pipeline = self.persist_pipeline.as_ref()?;
+        Some(pipeline.flush_gate(Arc::clone(&self.db), Arc::clone(&self.deferred_commits)))
     }
 
     /// Install a pending result to exercise callers' preservation of apply errors.
@@ -991,12 +997,16 @@ impl StateStore {
     }
 
     /// Wait for all queued persist jobs to complete.
-    /// Must be called before rollback/reorg or on shutdown.
+    /// Must be called before rollback/reorg or on shutdown. At the tip the
+    /// blocks are on disk afterwards; while the node syncs they are committed.
     pub fn flush_persist_pipeline(&self) -> Result<(), StateError> {
         self.drain_persist_results()?;
         if let Some(ref pipeline) = self.persist_pipeline {
             if let Some(crate::persist::PersistResult::Err { height, error }) = pipeline.flush() {
                 return Err(StateError::PersistFailed { height, error });
+            }
+            if self.deferred_commits.tip_blocks() > 0 && pipeline.waits_for_durable() {
+                self.force_durable_flush()?;
             }
         }
         Ok(())
@@ -1093,7 +1103,9 @@ impl StateStore {
     ///
     /// When enabled, block commits use `Durability::None` except every
     /// `flush_interval` blocks. On disable, forces a durable flush of
-    /// any pending non-durable commits.
+    /// any pending non-durable commits; after that, the background writer
+    /// makes one commit in `flush_interval` blocks durable, or every one if it
+    /// is 0. Blocks of this node and those that replace others never wait.
     pub fn set_ibd_mode(&mut self, enabled: bool, flush_interval: u32) -> Result<(), StateError> {
         self.drain_persist_results()?;
         if self.ibd_mode && !enabled {
@@ -1103,6 +1115,9 @@ impl StateStore {
             self.flush_persist_pipeline()?;
             self.force_durable_flush()?;
         }
+        self.flush_persist_pipeline()?;
+        self.deferred_commits
+            .set_tip_blocks(if enabled { 0 } else { flush_interval });
         self.ibd_mode = enabled;
         self.ibd_flush_interval = flush_interval;
         self.ibd_blocks_since_flush = 0;
@@ -2556,7 +2571,9 @@ impl StateStore {
                 kept.push((id, bytes, section_type));
             }
         }
-        self.headers.store_block_sections_durable(&kept)
+        self.headers.store_block_sections_durable(&kept)?;
+        self.next_block_durable.store(true, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Read the persistent UTXO-bootstrap provenance marker. Returns
@@ -4110,6 +4127,8 @@ impl StateStore {
 
         let durable_this_block = if self.ibd_mode && self.ibd_flush_interval > 0 {
             self.ibd_blocks_since_flush.saturating_add(1) >= self.ibd_flush_interval
+        } else if self.persist_pipeline.is_some() && self.deferred_commits.tip_blocks() > 0 {
+            self.next_block_durable.swap(false, Ordering::Relaxed) || height <= self.durable_to
         } else {
             true
         };
@@ -4652,6 +4671,57 @@ mod tests {
             4
         );
         assert!(!store.ibd_mode());
+    }
+
+    #[test]
+    fn at_the_tip_a_crash_costs_fewer_blocks_than_one_durable_commit_is_for() {
+        let (mut store, directory) = fresh_store();
+        store.initialize_genesis(&[]).unwrap();
+        let root = store.root_digest();
+        store.enable_persist_pipeline(4).unwrap();
+        store.set_ibd_mode(true, 500).unwrap();
+        store.set_ibd_mode(false, 8).unwrap();
+        // The file as a killed process leaves it, opened like at a start.
+        let after_crash = |store: &StateStore| {
+            let copy = directory.path().join("crash.redb");
+            std::fs::copy(store.database_path(), &copy).unwrap();
+            StateStore::open(&copy).unwrap().height()
+        };
+        let apply = |store: &mut StateStore, height: u32, id: u8| {
+            store
+                .apply_block_unchecked(height, &[id; 32], &root, &[])
+                .unwrap();
+            let pipeline = store.persist_pipeline.as_ref().unwrap();
+            assert!(pipeline.flush().is_none());
+            store.flush_gate().unwrap().wait().unwrap();
+            assert_eq!(
+                store.reader_handle().committed_tip().unwrap().unwrap().0,
+                height
+            );
+            after_crash(store)
+        };
+        let mut found = vec![];
+        for height in 1..=20 {
+            found.push(apply(&mut store, height, height as u8));
+        }
+        let expected: Vec<_> = (1..=20).map(|height| height / 8 * 8).collect();
+        assert_eq!(found, expected);
+        // The block after sections of its own is on disk at once.
+        store.store_block_sections_durable(&[]).unwrap();
+        assert_eq!(apply(&mut store, 21, 21), 21);
+        assert_eq!(apply(&mut store, 22, 22), 21);
+        // So are blocks that replace others, and what a caller flushes.
+        store.rollback_to(20).unwrap();
+        assert_eq!(after_crash(&store), 20);
+        for height in 21..=23 {
+            assert_eq!(apply(&mut store, height, 100 + height as u8), height);
+        }
+        assert_eq!(apply(&mut store, 24, 24), 23);
+        store.flush_persist_pipeline().unwrap();
+        assert_eq!(after_crash(&store), 24);
+        assert_eq!(apply(&mut store, 25, 25), 24);
+        store.shutdown_cleanly().unwrap();
+        assert_eq!(after_crash(&store), 25);
     }
 
     #[cfg(feature = "test-utils")]

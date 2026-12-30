@@ -32,9 +32,9 @@ impl ChainReaderAdapter {
         Self::with_gate(reader, None)
     }
 
-    /// With the gate of the store that writes the chain, a new tip is reported
-    /// only once it is on disk, so that a crash cannot leave the index with a
-    /// block that State and its peers no longer have.
+    /// With the gate of the store that writes the chain, blocks are put on disk
+    /// there before the index keeps them durably, so that a crash cannot leave
+    /// the index with a block that State and its peers no longer have.
     pub fn with_gate(reader: ChainStoreReader, gate: Option<FlushGate>) -> Arc<Self> {
         Arc::new(Self { reader, gate })
     }
@@ -71,6 +71,15 @@ impl IndexerChainSource for ChainReaderAdapter {
                 header_id: Digest32::ZERO,
             },
         })
+    }
+
+    fn make_durable(&self) -> Result<(), IndexerError> {
+        match &self.gate {
+            Some(gate) => gate
+                .make_durable()
+                .map_err(|e| source_error("durable tip", e)),
+            None => Ok(()),
+        }
     }
 
     // Header-only fork choice does not establish validated transaction bodies.

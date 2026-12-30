@@ -690,6 +690,8 @@ fn main() -> Result<()> {
             };
             remove_above(&path, from, None)?;
             let mut node = Node::boot(&cli, &source, None)?;
+            let blocks_per_flush = ergo_state::persist::TIP_BLOCKS_PER_DURABLE_COMMIT;
+            node.utxo()?.set_ibd_mode(false, blocks_per_flush)?;
             let reader = node.utxo()?.reader_handle();
             let usage = Usage::now();
             let mut last_header = Vec::new();

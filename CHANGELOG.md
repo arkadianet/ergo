@@ -16,6 +16,12 @@ infrastructure.
 
 ## [Unreleased]
 
+## [0.18.3] - YYYY-MM-DD
+
+### Changed
+
+- **A node at the tip writes much less to the disk.** The node and its extra index now wait for the disk once in 8 blocks, not at every block. With mainnet blocks both together wrote about 8 MB per block instead of about 20. After a crash or a power cut the node goes back up to 8 blocks, fetches them again and sends their events and webhooks again. It starts as fast as before. After a clean shutdown nothing is repeated, and a block that this node mined is still on disk at once. With `--ibd-flush-interval 0` every block of the state is on disk at once, as before.
+
 ## [0.18.2] - 2026-12-31
 
 ### Changed
