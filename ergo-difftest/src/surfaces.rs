@@ -111,7 +111,9 @@ where
             // serialize past MaxPropositionSize and fail rule 1014 on re-read.
             // Restrict this to a tree that grew from within its size window;
             // other validation errors and surfaces remain Bugs.
-            if matches!(e, ReadError::SigmaValidation { rule_id: 1014, .. }) && outgrew_window {
+            if matches!(e, ReadError::SigmaValidation { rule_id: 1014, .. })
+                && (outgrew_window || v1.has_box_past_window())
+            {
                 return Outcome::WriteRejected;
             }
             if fails_deeper_once_written(&e, &v1) {
@@ -228,7 +230,7 @@ where
 ///   type-depth error and an existing type whose canonical descriptor
 ///   independently fails that same bound.
 fn fails_deeper_once_written<T: ParityNormalize>(error: &ReadError, value: &T) -> bool {
-    (is_expr_depth_limit_error(error) && value.has_depth_expanding_write())
+    (is_expr_depth_limit_error(error) && value.has_depth_expanding_write(0))
         || (is_depth_limit_error(error, 8) && value.has_type_depth_expansion())
 }
 
