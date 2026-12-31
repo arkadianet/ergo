@@ -45,6 +45,7 @@ use crate::v1::auth::{require_tier, Tier, V1AuthConfig};
 use crate::v1::cursor::{clamp_limit, decode_opt_cursor, encode_cursor, Page};
 use crate::v1::error::{v1_error, Reason};
 use crate::v1::governor::{governor_mw, Governor, RouteClass};
+use crate::v1::query_names::known_names_only;
 
 /// Shared state for the operator/control group. Every node-capability handle is
 /// `Option` where the subsystem may be absent, so a handler answers the honest
@@ -231,104 +232,114 @@ pub fn operator_router(
     auth: Arc<V1AuthConfig>,
 ) -> Router {
     // ----- T0: public, governor-bounded reads -----
-    let t0: Router<OperatorState> = Router::new()
-        // node/*
-        .route("/api/v1/node/info", get(node::info))
-        .route("/api/v1/node/sync", get(node::sync))
-        .route("/api/v1/node/host", get(node::host))
-        // network/*
-        .route("/api/v1/network/peers", get(network::peers))
-        // mining/*
-        .route("/api/v1/mining/status", get(mining::status))
-        // voting/*
-        .route("/api/v1/voting/votes", get(voting::votes))
-        .route_layer(axum::middleware::from_fn_with_state(
-            governor.state(RouteClass::CheapRead),
-            governor_mw,
-        ));
+    let t0: Router<OperatorState> = known_names_only(
+        Router::new()
+            // node/*
+            .route("/api/v1/node/info", get(node::info))
+            .route("/api/v1/node/sync", get(node::sync))
+            .route("/api/v1/node/host", get(node::host))
+            // network/*
+            .route("/api/v1/network/peers", get(network::peers))
+            // mining/*
+            .route("/api/v1/mining/status", get(mining::status))
+            // voting/*
+            .route("/api/v1/voting/votes", get(voting::votes)),
+    )
+    .route_layer(axum::middleware::from_fn_with_state(
+        governor.state(RouteClass::CheapRead),
+        governor_mw,
+    ));
 
     // Public too, but these read the whole of their history.
-    let heavy: Router<OperatorState> = Router::new()
-        .route("/api/v1/mining/miner-stats", get(mining::miner_stats))
-        .route("/api/v1/voting/history", get(voting::history))
-        .route_layer(axum::middleware::from_fn_with_state(
-            governor.state(RouteClass::HeavyRead),
-            governor_mw,
-        ));
+    let heavy: Router<OperatorState> = known_names_only(
+        Router::new()
+            .route("/api/v1/mining/miner-stats", get(mining::miner_stats))
+            .route("/api/v1/voting/history", get(voting::history)),
+    )
+    .route_layer(axum::middleware::from_fn_with_state(
+        governor.state(RouteClass::HeavyRead),
+        governor_mw,
+    ));
 
-    let probes: Router<OperatorState> = Router::new()
-        .route("/api/v1/node/liveness", get(node::liveness))
-        .route("/api/v1/node/readiness", get(node::readiness));
+    let probes: Router<OperatorState> = known_names_only(
+        Router::new()
+            .route("/api/v1/node/liveness", get(node::liveness))
+            .route("/api/v1/node/readiness", get(node::readiness)),
+    );
 
     // ----- T1: operator (api_key) controls -----
-    let t1: Router<OperatorState> = Router::new()
-        .route("/api/v1/diagnostics/activity", get(node::activity))
-        // node config read (mutation is T2, below)
-        .route("/api/v1/node/config", get(node::config_get))
-        // network controls
-        .route("/api/v1/network/connect", post(network::connect))
-        .route("/api/v1/network/disconnect", post(network::disconnect))
-        .route(
-            "/api/v1/network/peers/{addr}",
-            axum::routing::delete(network::remove),
-        )
-        .route("/api/v1/network/blacklist", post(network::blacklist_add))
-        .route(
-            "/api/v1/network/blacklist/{addr}",
-            axum::routing::delete(network::blacklist_remove),
-        )
-        // mining controls
-        .route("/api/v1/mining/candidate", get(mining::candidate))
-        .route(
-            "/api/v1/mining/policy",
-            get(mining_policy::get).put(mining_policy::set),
-        )
-        .route(
-            "/api/v1/mining/candidate-details",
-            get(mining::candidate_details),
-        )
-        .route("/api/v1/mining/history", get(mining::history))
-        .route("/api/v1/mining/solution", post(mining::solution))
-        .route("/api/v1/mining/reward-address", get(mining::reward_address))
-        .route(
-            "/api/v1/mining/candidate-with-txs",
-            post(mining::candidate_with_txs),
-        )
-        .route(
-            "/api/v1/mining/private-transactions",
-            get(private_mining::list).post(private_mining::submit),
-        )
-        .route(
-            "/api/v1/mining/private-transactions/{tx_id}/cancel",
-            post(private_mining::cancel),
-        )
-        // voting operator writes/reads
-        .route(
-            "/api/v1/voting/operator-votes",
-            get(voting::operator_votes_get).post(voting::operator_votes_set),
-        )
-        .route_layer(axum::middleware::from_fn_with_state(
-            auth.state(Tier::Operator),
-            require_tier,
-        ));
+    let t1: Router<OperatorState> = known_names_only(
+        Router::new()
+            .route("/api/v1/diagnostics/activity", get(node::activity))
+            // node config read (mutation is T2, below)
+            .route("/api/v1/node/config", get(node::config_get))
+            // network controls
+            .route("/api/v1/network/connect", post(network::connect))
+            .route("/api/v1/network/disconnect", post(network::disconnect))
+            .route(
+                "/api/v1/network/peers/{addr}",
+                axum::routing::delete(network::remove),
+            )
+            .route("/api/v1/network/blacklist", post(network::blacklist_add))
+            .route(
+                "/api/v1/network/blacklist/{addr}",
+                axum::routing::delete(network::blacklist_remove),
+            )
+            // mining controls
+            .route("/api/v1/mining/candidate", get(mining::candidate))
+            .route(
+                "/api/v1/mining/policy",
+                get(mining_policy::get).put(mining_policy::set),
+            )
+            .route(
+                "/api/v1/mining/candidate-details",
+                get(mining::candidate_details),
+            )
+            .route("/api/v1/mining/history", get(mining::history))
+            .route("/api/v1/mining/solution", post(mining::solution))
+            .route("/api/v1/mining/reward-address", get(mining::reward_address))
+            .route(
+                "/api/v1/mining/candidate-with-txs",
+                post(mining::candidate_with_txs),
+            )
+            .route(
+                "/api/v1/mining/private-transactions",
+                get(private_mining::list).post(private_mining::submit),
+            )
+            .route(
+                "/api/v1/mining/private-transactions/{tx_id}/cancel",
+                post(private_mining::cancel),
+            )
+            // voting operator writes/reads
+            .route(
+                "/api/v1/voting/operator-votes",
+                get(voting::operator_votes_get).post(voting::operator_votes_set),
+            ),
+    )
+    .route_layer(axum::middleware::from_fn_with_state(
+        auth.state(Tier::Operator),
+        require_tier,
+    ));
 
     // ----- T2: admin (api_key + loopback-preferred) -----
-    let t2: Router<OperatorState> = Router::new()
-        .route("/api/v1/node/shutdown", post(node::shutdown))
-        .route("/api/v1/node/credentials", get(node::credentials))
-        .route(
-            "/api/v1/node/credentials/{id}",
-            axum::routing::delete(node::revoke_credential),
-        )
-        // config mutation is the more dangerous half of node/config → T2
-        .route(
-            "/api/v1/node/config",
-            axum::routing::patch(node::config_patch),
-        )
-        .route_layer(axum::middleware::from_fn_with_state(
-            auth.state(Tier::Admin),
-            require_tier,
-        ));
+    let t2: Router<OperatorState> = known_names_only(
+        Router::new()
+            .route("/api/v1/node/shutdown", post(node::shutdown))
+            .route("/api/v1/node/credentials", get(node::credentials))
+            .route(
+                "/api/v1/node/credentials/{id}",
+                axum::routing::delete(node::revoke_credential),
+            )
+            // config mutation is the more dangerous half of node/config → T2
+            .route(
+                "/api/v1/node/config",
+                axum::routing::patch(node::config_patch),
+            ),
+    )
+    .route_layer(axum::middleware::from_fn_with_state(
+        auth.state(Tier::Admin),
+        require_tier,
+    ));
 
     t0.merge(heavy)
         .merge(probes)

@@ -27,6 +27,7 @@ use super::model::{validate_url, UrlPolicy, UrlReject};
 use crate::v1::auth::{require_tier, Tier, V1AuthConfig};
 use crate::v1::cursor::{clamp_limit, decode_opt_cursor, Page, DEFAULT_LIMIT, MAX_LIMIT};
 use crate::v1::error::{v1_error, Reason, V1Error};
+use crate::v1::query_names::known_names_only;
 use crate::v1::realtime::{parse_channel, RealtimeBus};
 use crate::v1::routes::extract::{json_rejection, V1Json, V1Query};
 
@@ -482,18 +483,20 @@ fn webhook_not_found() -> Response {
 /// api-key (`require_tier(Tier::Operator)`), mounted as a `route_layer` — the
 /// same pattern the wallet + votes surfaces use.
 pub fn webhooks_router(state: WebhooksState, auth: Arc<V1AuthConfig>) -> Router {
-    Router::new()
-        .route("/api/v1/webhooks", get(list).post(register))
-        .route(
-            "/api/v1/webhooks/{webhook_id}",
-            get(detail).patch(patch_active).delete(delete),
-        )
-        .route("/api/v1/webhooks/{webhook_id}/deliveries", get(deliveries))
-        .route_layer(axum::middleware::from_fn_with_state(
-            auth.state(Tier::Operator),
-            require_tier,
-        ))
-        .with_state(state)
+    known_names_only(
+        Router::new()
+            .route("/api/v1/webhooks", get(list).post(register))
+            .route(
+                "/api/v1/webhooks/{webhook_id}",
+                get(detail).patch(patch_active).delete(delete),
+            )
+            .route("/api/v1/webhooks/{webhook_id}/deliveries", get(deliveries)),
+    )
+    .route_layer(axum::middleware::from_fn_with_state(
+        auth.state(Tier::Operator),
+        require_tier,
+    ))
+    .with_state(state)
 }
 
 #[cfg(test)]

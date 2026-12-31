@@ -14,6 +14,7 @@ use crate::traits::{WalletChain, WalletChainError};
 use crate::v1::auth::{require_tier, Tier, V1AuthConfig};
 use crate::v1::error::{v1_error, Reason, V1Error};
 use crate::v1::governor::{governor_mw, Governor, RouteClass};
+use crate::v1::query_names::known_names_only;
 
 #[path = "wallet_chain_spending_schema.rs"]
 mod spending_schema;
@@ -644,31 +645,35 @@ pub fn wallet_chain_router(
     governor: Arc<Governor>,
     auth: Arc<V1AuthConfig>,
 ) -> Router {
-    let reads: Router<WalletChainState> = Router::new()
-        .route("/api/v1/wallet-sync/tip", get(tip))
-        .route("/api/v1/wallet-sync/snapshot", get(snapshot))
-        .route(
-            "/api/v1/wallet-sync/spending-context",
-            get(spending_context)
-                .post(spending_context_for)
-                .layer(DefaultBodyLimit::max(
-                    wire::MAX_SPENDING_CONTEXT_REQUEST_BYTES,
-                )),
-        )
-        .route("/api/v1/wallet-sync/boxes/{id}", get(box_lookup))
-        .route("/api/v1/wallet-sync/blocks-since", get(blocks_since))
-        .route("/api/v1/wallet-sync/wallet-blocks/{height}", get(block_at))
-        .route_layer(axum::middleware::from_fn_with_state(
-            governor.state(RouteClass::HeavyRead),
-            governor_mw,
-        ));
-    let writes: Router<WalletChainState> = Router::new()
-        .route("/api/v1/wallet-sync/transactions", post(submit))
-        .route("/api/v1/wallet-sync/admission", post(admit_transaction))
-        .route_layer(axum::middleware::from_fn_with_state(
-            governor.state(RouteClass::Compute),
-            governor_mw,
-        ));
+    let reads: Router<WalletChainState> = known_names_only(
+        Router::new()
+            .route("/api/v1/wallet-sync/tip", get(tip))
+            .route("/api/v1/wallet-sync/snapshot", get(snapshot))
+            .route(
+                "/api/v1/wallet-sync/spending-context",
+                get(spending_context)
+                    .post(spending_context_for)
+                    .layer(DefaultBodyLimit::max(
+                        wire::MAX_SPENDING_CONTEXT_REQUEST_BYTES,
+                    )),
+            )
+            .route("/api/v1/wallet-sync/boxes/{id}", get(box_lookup))
+            .route("/api/v1/wallet-sync/blocks-since", get(blocks_since))
+            .route("/api/v1/wallet-sync/wallet-blocks/{height}", get(block_at)),
+    )
+    .route_layer(axum::middleware::from_fn_with_state(
+        governor.state(RouteClass::HeavyRead),
+        governor_mw,
+    ));
+    let writes: Router<WalletChainState> = known_names_only(
+        Router::new()
+            .route("/api/v1/wallet-sync/transactions", post(submit))
+            .route("/api/v1/wallet-sync/admission", post(admit_transaction)),
+    )
+    .route_layer(axum::middleware::from_fn_with_state(
+        governor.state(RouteClass::Compute),
+        governor_mw,
+    ));
     reads
         .merge(writes)
         .route_layer(axum::middleware::from_fn_with_state(

@@ -48,6 +48,7 @@ use crate::traits::NodeReadState;
 use crate::v1::auth::{require_tier, Tier, V1AuthConfig};
 use crate::v1::error::{v1_error, Reason};
 use crate::v1::governor::{governor_mw, Governor, RouteClass};
+use crate::v1::query_names::known_names_only;
 
 use axum::response::Response;
 
@@ -152,19 +153,21 @@ pub fn script_router(
     } else {
         Tier::Public
     };
-    Router::new()
-        .route("/api/v1/script/compile", post(handlers::compile))
-        .route("/api/v1/script/execute", post(handlers::execute))
-        .route("/api/v1/script/explain", post(handlers::explain))
-        .route_layer(axum::middleware::from_fn_with_state(
-            governor.state(RouteClass::Compute),
-            governor_mw,
-        ))
-        .route_layer(axum::middleware::from_fn_with_state(
-            auth.state(tier),
-            require_tier,
-        ))
-        .with_state(state)
+    known_names_only(
+        Router::new()
+            .route("/api/v1/script/compile", post(handlers::compile))
+            .route("/api/v1/script/execute", post(handlers::execute))
+            .route("/api/v1/script/explain", post(handlers::explain)),
+    )
+    .route_layer(axum::middleware::from_fn_with_state(
+        governor.state(RouteClass::Compute),
+        governor_mw,
+    ))
+    .route_layer(axum::middleware::from_fn_with_state(
+        auth.state(tier),
+        require_tier,
+    ))
+    .with_state(state)
 }
 
 // ==========================================================================

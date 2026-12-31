@@ -2,25 +2,40 @@
 //! documentation does not list is refused, so a typing error does not pass for
 //! an answer to another question. Only the probes take any: load balancers add
 //! names of their own, and a refused probe would take the node out of service.
+//!
+//! The rule is the innermost layer of every router: a request pays its budget
+//! and shows its key first.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::LazyLock;
 
 use axum::body::Body;
-use axum::extract::{MatchedPath, Query, State};
+use axum::extract::{MatchedPath, Query};
 use axum::http::{Method, Request};
 use axum::middleware::Next;
 use axum::response::Response;
+use axum::Router;
 
 use super::error::{v1_error, Reason};
 
 const PROBES: [&str; 2] = ["/api/v1/node/liveness", "/api/v1/node/readiness"];
 
 /// The documented query names by path and method.
-pub(crate) struct QueryNames(HashMap<(String, String), Vec<String>>);
+struct QueryNames(HashMap<(String, String), Vec<String>>);
+
+static NAMES: LazyLock<QueryNames> =
+    LazyLock::new(|| QueryNames::of(&crate::v1::openapi::document()));
+
+/// `router` with the rule on every route it has so far.
+pub(crate) fn known_names_only<S>(router: Router<S>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    router.route_layer(axum::middleware::from_fn(refuse_unknown_names))
+}
 
 impl QueryNames {
-    pub(crate) fn of(document: &utoipa::openapi::OpenApi) -> Arc<Self> {
+    fn of(document: &utoipa::openapi::OpenApi) -> Self {
         let paths = serde_json::to_value(&document.paths).expect("OpenAPI paths serialize");
         let mut names = HashMap::new();
         let paths = paths.as_object().into_iter().flatten();
@@ -37,7 +52,7 @@ impl QueryNames {
                 names.insert((path.clone(), method.clone()), query.collect());
             }
         }
-        Arc::new(Self(names))
+        Self(names)
     }
 
     /// The first name `req` sends that its route does not take, and those it
@@ -55,12 +70,8 @@ impl QueryNames {
     }
 }
 
-pub(crate) async fn refuse_unknown_names(
-    State(names): State<Arc<QueryNames>>,
-    req: Request<Body>,
-    next: Next,
-) -> Response {
-    if let Some((name, known)) = names.unknown(&req) {
+async fn refuse_unknown_names(req: Request<Body>, next: Next) -> Response {
+    if let Some((name, known)) = NAMES.unknown(&req) {
         let name: String = name.chars().take(64).collect();
         let known = if known.is_empty() {
             "this address takes no query parameters".to_owned()

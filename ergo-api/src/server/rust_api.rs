@@ -90,11 +90,6 @@ pub(super) fn product_router(state: ProductRouterState) -> FamilyRouter {
             state.auth.clone(),
         ))
         .merge(crate::v1::webhooks_router(state.webhooks, state.auth));
-    let document = crate::v1::openapi::document();
-    let router = router.route_layer(axum::middleware::from_fn_with_state(
-        crate::v1::query_names::QueryNames::of(&document),
-        crate::v1::query_names::refuse_unknown_names,
-    ));
-    let operations = super::openapi_operations(&document);
+    let operations = super::openapi_operations(&crate::v1::openapi::document());
     FamilyRouter::new(ApiFamily::Rust).merge_documented(router, operations)
 }

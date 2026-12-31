@@ -32,6 +32,7 @@ use super::governor::{governor_mw, Governor, RouteClass};
 use super::routes::extract::{body_too_large, V1Query};
 use super::script::ScriptConfig;
 use super::ComputePool;
+use crate::v1::query_names::known_names_only;
 
 /// Largest transaction the route looks at.
 const MAX_TRANSACTION_BYTES: usize = 512 * 1024;
@@ -93,8 +94,7 @@ pub(crate) fn tx_check_router(
     } else {
         Tier::Public
     };
-    Router::new()
-        .route("/api/v1/transactions/check", post(check))
+    known_names_only(Router::new().route("/api/v1/transactions/check", post(check)))
         .route_layer(axum::middleware::from_fn_with_state(
             governor.state(RouteClass::Compute),
             governor_mw,

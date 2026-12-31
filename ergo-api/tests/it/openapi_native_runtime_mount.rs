@@ -1475,6 +1475,9 @@ async fn every_native_route_refuses_an_unknown_query_name() {
             .uri(format!("{}?limmit=1", probe_path(&operation.path)))
             .header(API_KEY_HEADER, "hello")
             .header("content-type", "application/json")
+            .extension(axum::extract::ConnectInfo(
+                "127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap(),
+            ))
             .body(Body::from("{}"))
             .unwrap();
         let response = app.clone().oneshot(request).await.unwrap();
@@ -1503,7 +1506,11 @@ async fn every_documented_query_name_is_taken() {
             }
             let name = parameter["name"].as_str().unwrap();
             let uri = format!("{}?{name}=1", probe_path(path));
-            let request = Request::get(&uri).header(API_KEY_HEADER, "hello");
+            let request = Request::get(&uri)
+                .header(API_KEY_HEADER, "hello")
+                .extension(axum::extract::ConnectInfo(
+                    "127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap(),
+                ));
             let response = app
                 .clone()
                 .oneshot(request.body(Body::empty()).unwrap())
@@ -1516,4 +1523,30 @@ async fn every_documented_query_name_is_taken() {
             assert!(!refused, "{uri}: {body}");
         }
     }
+}
+
+/// The rule comes after the key and the budget: it tells a stranger nothing of
+/// a closed route, and a refused request is paid for.
+#[tokio::test]
+async fn an_unknown_query_name_does_not_pass_the_key_or_the_budget() {
+    let app = router_with_mempool_and_security(fully_wired_ctx(), Some(admin()), Some(security()));
+    let ask = |uri: &str, from: [u8; 4]| {
+        let from = std::net::SocketAddr::from((from, 12345));
+        let request = Request::get(uri).extension(axum::extract::ConnectInfo(from));
+        app.clone().oneshot(request.body(Body::empty()).unwrap())
+    };
+    let document = serde_json::to_value(native_openapi().unwrap()).unwrap();
+    for (path, item) in document["paths"].as_object().unwrap() {
+        if item["get"]["security"].is_array() {
+            let uri = format!("{}?limmit=1", probe_path(path));
+            let status = ask(&uri, [127, 0, 0, 1]).await.unwrap().status();
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
+        }
+    }
+    let mut last = StatusCode::OK;
+    for _ in 0..60 {
+        let answer = ask("/api/v1/node/sync?limmit=1", [203, 0, 113, 7]).await;
+        last = answer.unwrap().status();
+    }
+    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
 }
