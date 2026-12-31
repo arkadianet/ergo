@@ -1006,15 +1006,31 @@ impl PersistPipeline {
     /// While the node syncs, give the next blocks a moment to come along. Each
     /// commit writes some pages whatever is in it, and a node that several
     /// blocks change is written once. A caller that waits ends this.
-    fn wait_for_more(rx: &Receiver<PersistJob>, watch: &CommitWatch, batch: &mut Vec<PersistJob>) {
+    fn wait_for_more(
+        rx: &Receiver<PersistJob>,
+        watch: &CommitWatch,
+        batch: &mut Vec<PersistJob>,
+        max_nodes: usize,
+    ) {
+        if batch.iter().any(|job| job.durable) {
+            return;
+        }
+        let mut nodes: usize = batch.iter().map(PersistJob::node_count).sum();
         let started = Instant::now();
         while batch.len() < BLOCKS_WORTH_WAITING_FOR
+            && nodes < max_nodes
             && started.elapsed() < MAX_WAIT_FOR_BLOCKS
-            && !batch.last().is_some_and(|job| job.durable)
             && !watch.is_wanted()
         {
             match rx.recv_timeout(Duration::from_millis(5)) {
-                Ok(job) => batch.push(job),
+                Ok(job) => {
+                    let durable = job.durable;
+                    nodes += job.node_count();
+                    batch.push(job);
+                    if durable {
+                        break;
+                    }
+                }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
@@ -1102,7 +1118,7 @@ impl PersistPipeline {
             }
 
             if deferred.tip_blocks() == 0 {
-                Self::wait_for_more(&rx, &watch, &mut batch);
+                Self::wait_for_more(&rx, &watch, &mut batch, max_nodes);
             }
 
             // Capture per-job heights / write counts before consuming the batch.
@@ -2169,6 +2185,50 @@ mod tests {
                 synchronously_durable_jobs: 2
             }
         );
+    }
+
+    #[test]
+    fn a_durable_job_anywhere_in_a_batch_ends_the_wait() {
+        // The durable job may already have been drained, or it may arrive
+        // while the worker waits. In either case leave the next job queued.
+        for already_drained in [true, false] {
+            let (tx, rx) = crossbeam_channel::unbounded();
+            let mut batch = vec![minimal_job(1)];
+            let mut durable = minimal_job(2);
+            durable.durable = true;
+            if already_drained {
+                batch.push(durable);
+                batch.push(minimal_job(3));
+            } else {
+                tx.send(durable).unwrap();
+            }
+            tx.send(minimal_job(4)).unwrap();
+            drop(tx);
+            PersistPipeline::wait_for_more(&rx, &CommitWatch::new(None), &mut batch, usize::MAX);
+            assert_eq!(batch.len(), if already_drained { 3 } else { 2 });
+            assert_eq!(rx.try_recv().unwrap().height, 4);
+        }
+    }
+
+    #[test]
+    fn waiting_for_more_blocks_obeys_the_same_node_limit_as_draining() {
+        for (max_nodes, expected) in [(0, 1), (3, 1), (4, 2), (6, 2), (7, 3)] {
+            let job = |height| {
+                let mut job = minimal_job(height);
+                job.avl_writes = vec![(1, vec![1]), (2, vec![2])];
+                job.avl_deletes = vec![3];
+                job
+            };
+            let (tx, rx) = crossbeam_channel::unbounded();
+            let mut batch = vec![job(1)];
+            for height in 2..=4 {
+                tx.send(job(height)).unwrap();
+            }
+            drop(tx);
+            PersistPipeline::wait_for_more(&rx, &CommitWatch::new(None), &mut batch, max_nodes);
+            assert_eq!(batch.len(), expected, "limit {max_nodes}");
+            assert_eq!(rx.len(), 4 - expected);
+        }
     }
 
     #[test]
