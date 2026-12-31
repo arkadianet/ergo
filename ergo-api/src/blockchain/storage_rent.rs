@@ -7,10 +7,10 @@
 use std::sync::Arc;
 
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Path, Query},
     http::StatusCode,
     response::{IntoResponse, Response},
-    Json,
+    Extension, Json,
 };
 use ergo_indexer_types::{IndexerQuery, Page, SortDir, StorageRentEligibleDto};
 use serde::{Deserialize, Serialize};
@@ -144,7 +144,7 @@ pub enum ExpectedConsensusBranch {
 /// `height - StoragePeriod` and the indexer scans
 /// `unspent_by_creation_height` for matching rows.
 pub async fn storage_rent_eligible_handler(
-    State(state): State<BlockchainState>,
+    Extension(state): Extension<BlockchainState>,
     Path(height): Path<u32>,
     Query(q): Query<StorageRentEligibleQuery>,
 ) -> Response {
@@ -230,7 +230,7 @@ pub async fn storage_rent_eligible_handler(
 /// `creation_height = height − StoragePeriod`. Empty for `height <
 /// StoragePeriod` (no box can yet mature at heights below the period).
 pub async fn storage_rent_matures_at_handler(
-    State(state): State<BlockchainState>,
+    Extension(state): Extension<BlockchainState>,
     Path(height): Path<u32>,
     Query(q): Query<StorageRentEligibleQuery>,
 ) -> Response {
@@ -280,7 +280,7 @@ pub struct StorageRentMaturesInRangeQuery {
 /// Empty when `fromHeight > toHeight` or when the range falls below
 /// the StoragePeriod entirely.
 pub async fn storage_rent_matures_in_range_handler(
-    State(state): State<BlockchainState>,
+    Extension(state): Extension<BlockchainState>,
     Query(q): Query<StorageRentMaturesInRangeQuery>,
 ) -> Response {
     let chain_params = match state.chain_params.clone() {

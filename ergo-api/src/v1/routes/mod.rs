@@ -351,6 +351,26 @@ pub(super) fn index_page(limit: u32, next: Option<u64>) -> CursorPage {
     }
 }
 
+/// Axum extracts `State<V1State>` once per request. Keep router clones
+/// independent of request views, and share the extracted view with the
+/// blocking worker and all helpers used by the handler.
+#[derive(Clone)]
+struct RouterState(V1State);
+
+impl axum::extract::FromRef<RouterState> for V1State {
+    fn from_ref(router: &RouterState) -> Self {
+        let mut state = router.0.clone();
+        if let Some(view) = state
+            .indexer
+            .as_ref()
+            .and_then(|index| index.request_view())
+        {
+            state.indexer = Some(view);
+        }
+        state
+    }
+}
+
 /// Build the router of the native read groups — `chain`, `transactions`,
 /// `boxes`, `tokens`, `addresses`, `mempool`, `stats`, `diagnostics`, `events`
 /// and `indexer` — state-erased for merging.
@@ -362,7 +382,7 @@ pub(super) fn index_page(limit: u32, next: Option<u64>) -> CursorPage {
 /// same per-IP budget. No key is needed:
 /// the governor bounds these routes, not auth.
 pub fn v1_router(state: V1State, governor: Arc<Governor>) -> Router {
-    let cheap: Router<V1State> = known_names_only(
+    let cheap: Router<RouterState> = known_names_only(
         Router::new()
             .route("/api/v1/boxes/{box_id}", get(boxes::box_by_id))
             .route("/api/v1/tokens/{token_id}", get(tokens::token_by_id))
@@ -377,7 +397,7 @@ pub fn v1_router(state: V1State, governor: Arc<Governor>) -> Router {
         governor_mw,
     ));
 
-    let heavy: Router<V1State> = known_names_only(
+    let heavy: Router<RouterState> = known_names_only(
         Router::new()
             .route(
                 "/api/v1/events/replay",
@@ -455,7 +475,7 @@ pub fn v1_router(state: V1State, governor: Arc<Governor>) -> Router {
         governor_mw,
     ));
 
-    let compute: Router<V1State> = known_names_only(
+    let compute: Router<RouterState> = known_names_only(
         Router::new()
             .route("/api/v1/transactions/build", post(tx_intel::build))
             .route("/api/v1/transactions/submit", post(transactions::submit)),
@@ -468,14 +488,14 @@ pub fn v1_router(state: V1State, governor: Arc<Governor>) -> Router {
     // A WebSocket is a long-lived connection, not a read: its cost is bounded
     // by the connection limits checked before the upgrade and by the limits of
     // each socket.
-    let realtime: Router<V1State> =
+    let realtime: Router<RouterState> =
         known_names_only(Router::new().route("/api/v1/ws", get(crate::v1::realtime::ws_handler)));
 
     heavy
         .merge(cheap)
         .merge(compute)
         .merge(realtime)
-        .with_state(state)
+        .with_state(RouterState(state))
 }
 
 /// `GET /api/v1/indexer/status` — how far the extra index is, and whether it is

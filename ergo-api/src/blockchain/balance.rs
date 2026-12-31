@@ -16,9 +16,10 @@
 //! `pub(super)` so the byAddress / unspent-byAddress route families can
 //! reuse them when those modules land.
 
-use axum::extract::{Path, State};
+use axum::extract::Path;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
+use axum::Extension;
 use axum::Json;
 use ergo_indexer_types::{BalanceDto, IndexerQuery, TokenId, TreeHash};
 use ergo_primitives::digest::blake2b256;
@@ -70,7 +71,7 @@ pub struct TokenAmountEntry {
 /// type:string`). 400 on parse failure, 200 with all-zero confirmed
 /// balance for an unindexed address.
 pub async fn balance_post_handler(
-    State(state): State<BlockchainState>,
+    Extension(state): Extension<BlockchainState>,
     JsonOrPlain(address): JsonOrPlain,
 ) -> Response {
     render_balance(&state, &address)
@@ -80,7 +81,7 @@ pub async fn balance_post_handler(
 /// to the POST form; differs only in how the address arrives. 400 on
 /// parse failure with the pinned error envelope.
 pub async fn balance_for_address_handler(
-    State(state): State<BlockchainState>,
+    Extension(state): Extension<BlockchainState>,
     Path(address): Path<String>,
 ) -> Response {
     render_balance(&state, &address)

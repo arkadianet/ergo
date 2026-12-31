@@ -25,8 +25,9 @@ pub(crate) enum PageOwner {
     Token(Digest32),
 }
 
+#[derive(Debug)]
 pub(crate) struct PageReader {
-    txn: ReadTransaction,
+    pub(super) txn: ReadTransaction,
     /// The database is not closed below a reader, see `IndexerStore::reopen`.
     _db: Arc<Database>,
 }

@@ -156,6 +156,32 @@ and `cargo metadata --locked` on every PR; the longer libFuzzer campaigns remain
 scheduled. See [the fuzz workflow](ergo-difftest/fuzz/README.md) for the update
 and validation commands.
 
+### Checking index answers across versions
+
+Use two copies of the same archival chain on disconnected test nodes. Enable
+the API and extra index, wait for the index to catch up and start with an
+empty mempool. Record on the old node before changing the reader. Check the
+second node at the same applied block and state root.
+
+```bash
+python3 scripts/index_answers.py record /tmp/old-answers.json --port 19063
+python3 scripts/index_answers.py check /tmp/old-answers.json --port 19064
+python3 -m unittest discover -s scripts -p 'test_index_answers.py'
+```
+
+The tool connects to loopback and issues read queries. It covers both verbs
+of the range routes, owner histories and balances, spent and unspent boxes,
+transactions, tokens, storage rent and the native index routes. It checks the
+HTTP status, media type and complete response bodies. JSON object key order
+can differ. Array order, missing fields, numbers, strings, nulls and error
+bodies matter. The check uses the recorded keys and continuation tokens.
+
+By default the recorder looks in the newest 100 boxes for an unspent P2PK
+box with a token. To select one yourself, pass `--box-id` when recording.
+Use a box whose creating transaction has an indexed input. The recording
+contains addresses and transaction data. Keep it outside the repository.
+This samples the routes and page boundaries. It does not check every row.
+
 ### Test profiles
 
 Defined in the workspace [`Cargo.toml`](./Cargo.toml):

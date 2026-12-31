@@ -4,7 +4,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use ergo_indexer_types::{IndexerQuery, TokenId};
+use ergo_indexer_types::{HeaderId, IndexerQuery, TokenId};
 
 use super::routes::dto::V1BlockSummary;
 use super::routes::{FeesPoint, HolderScan};
@@ -21,6 +21,7 @@ const MAX_HOLDER_SCANS: usize = 4;
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct IndexState {
     height: u64,
+    header: HeaderId,
     boxes: u64,
     txs: u64,
 }
@@ -109,8 +110,12 @@ impl SharedResults {
     ) -> Result<Arc<HolderScan>, E> {
         let state = || {
             let health = indexer.health().ok()?;
+            // A reorganization can preserve height and both counters.
+            // Without a known header there is no safe cross-request key.
+            let (height, header) = indexer.indexed_tip().ok()??;
             Some(IndexState {
-                height: indexer.indexed_height(),
+                height,
+                header,
                 boxes: health.global_boxes,
                 txs: health.global_txs,
             })
@@ -124,7 +129,7 @@ impl SharedResults {
             return Ok(scan);
         }
         let scan = Arc::new(compute()?);
-        // A block that arrived meanwhile may be in some of the pages read.
+        // Recheck health before sharing a result with later requests.
         if let Some(at) = before.filter(|_| state() == before) {
             let mut holders = lock(&self.holders);
             holders.retain(|(id, _, _)| id != token);

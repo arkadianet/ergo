@@ -21,8 +21,9 @@
 //! parity), as are header-misses and reassembly failures.
 
 use crate::compat::types::{ScalaAdProofs, ScalaExtension, ScalaFullBlock, ScalaHeader};
-use axum::extract::{Path, State};
+use axum::extract::Path;
 use axum::response::{IntoResponse, Response};
+use axum::Extension;
 use axum::Json;
 use ergo_indexer_types::TxId;
 use serde::Serialize;
@@ -52,7 +53,7 @@ pub struct IndexedBlockTransactionsResponse {
 }
 
 pub async fn block_by_header_id_handler(
-    State(state): State<BlockchainState>,
+    Extension(state): Extension<BlockchainState>,
     Path(header_id_hex): Path<String>,
 ) -> Response {
     if parse_modifier_id(&header_id_hex).is_none() {
@@ -88,7 +89,7 @@ pub async fn block_by_header_id_handler(
 /// Blocks are assembled and serialized one at a time, so an oversized
 /// request stops at the block that crosses the budget.
 pub async fn blocks_by_header_ids_handler(
-    State(state): State<BlockchainState>,
+    Extension(state): Extension<BlockchainState>,
     limits: Option<axum::Extension<crate::batch_ids::BlockBatchLimits>>,
     Json(ids): Json<Vec<String>>,
 ) -> Response {
