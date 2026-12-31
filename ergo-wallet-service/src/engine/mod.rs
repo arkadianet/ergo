@@ -78,7 +78,7 @@ mod sign;
 pub mod submit;
 mod sweep;
 
-pub use admin::{AttemptJournal, AttemptRecord, UnlockThrottle};
+pub use admin::{AttemptJournal, AttemptRecord, StatusReader, UnlockThrottle};
 pub use chain::{
     map_chain_error, ChainAccessError, MempoolCandidate, SigningView, StoreCursorChain,
     WalletChainAccess,

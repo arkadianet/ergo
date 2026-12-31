@@ -17,8 +17,8 @@ use ergo_wallet_protocol::scala::admin_advanced::{
 use ergo_wallet_protocol::scala::types::WalletStatus;
 use ergo_wallet_protocol::WalletAdminError;
 use ergo_wallet_service::engine::{
-    MempoolOverlay, NoopMempoolOverlay, RescanCoordinator, TxSubmitError, TxSubmitter,
-    WalletChainAccess, WalletEngine, WalletEngineConfig, WalletEngineParts,
+    MempoolOverlay, NoopMempoolOverlay, RescanCoordinator, StatusReader, TxSubmitError,
+    TxSubmitter, WalletChainAccess, WalletEngine, WalletEngineConfig, WalletEngineParts,
 };
 use ergo_wallet_service::state::WalletState;
 use ergo_wallet_service::wallet::hydration::HydrationSnapshot;
@@ -120,6 +120,7 @@ impl ergo_wallet_service::engine::AttemptJournal for FileAttemptJournal {
 
 struct Inner {
     engine: Mutex<WalletEngine>,
+    status: StatusReader,
     store: Arc<dyn WalletStore>,
     closing: AtomicBool,
     admission: Arc<Semaphore>,
@@ -308,6 +309,7 @@ impl WalletHost {
             .map_err(|error| HostError::Hydration(error.to_string()))?;
         Ok(Self {
             inner: Arc::new(Inner {
+                status: engine.status_reader(),
                 engine: Mutex::new(engine),
                 store,
                 closing: AtomicBool::new(false),
@@ -486,8 +488,16 @@ impl WalletHost {
         .await
     }
 
+    /// The status, also while a sync pass or a command holds the engine and
+    /// waits for the node.
     pub async fn status(&self) -> Result<WalletStatus, WalletAdminError> {
-        self.call_inner(|engine| engine.status(), true).await
+        if self.inner.closing.load(Ordering::SeqCst) {
+            return Err(WalletAdminError::ShuttingDown);
+        }
+        let status = self.inner.status.clone();
+        tokio::task::spawn_blocking(move || status.status())
+            .await
+            .map_err(|error| WalletAdminError::Internal(format!("wallet status failed: {error}")))?
     }
 
     pub async fn native_status(
@@ -820,11 +830,14 @@ mod tests {
     #[derive(Default)]
     struct TestChain {
         calls: AtomicUsize,
+        /// While held, the node takes a request and does not answer it.
+        silent: Mutex<()>,
     }
 
     impl ChainClient for TestChain {
         fn committed_tip(&self) -> Result<CommittedTip, ChainClientError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            let _silent = self.silent.lock();
             Ok(CommittedTip::new(3, [3; 32]))
         }
 
@@ -923,6 +936,42 @@ mod tests {
             .await
             .unwrap();
         host.unlock("test".to_string()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn status_does_not_wait_for_a_silent_node() {
+        let fixture = Fixture::new();
+        let host = fixture.host().unwrap();
+        restore_and_unlock(&host).await;
+        let asked = fixture.chain.calls.load(Ordering::SeqCst);
+
+        let (hold, held) = std::sync::mpsc::channel::<()>();
+        let (ready, is_silent) = std::sync::mpsc::channel();
+        let chain = fixture.chain.clone();
+        let silence = std::thread::spawn(move || {
+            let _silent = chain.silent.lock();
+            ready.send(()).unwrap();
+            let _ = held.recv();
+        });
+        is_silent.recv().unwrap();
+        let (worker, syncer) = (host.clone(), fixture.syncer());
+        let sync = std::thread::spawn(move || worker.sync_once(&syncer));
+        while fixture.chain.calls.load(Ordering::SeqCst) == asked {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // The pass now holds the engine and waits for the node.
+        assert!(host.inner.engine.try_lock().is_none());
+        let status = tokio::time::timeout(Duration::from_secs(20), host.status()).await;
+        drop(hold);
+        silence.join().unwrap();
+        sync.join().unwrap().unwrap();
+        assert!(
+            status
+                .expect("status waited for the node")
+                .unwrap()
+                .is_unlocked
+        );
+        host.shutdown().await.unwrap();
     }
 
     #[tokio::test]
