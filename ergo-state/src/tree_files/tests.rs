@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -765,6 +765,11 @@ fn old_rows_go_in_steps() {
 // ----- a process that is killed -----
 
 const CHILD_DIR: &str = "ERGO_TREE_TEST_DIR";
+/// With this the child only opens the store, which converts an old one.
+const CHILD_ONLY_OPENS: &str = "ERGO_TREE_TEST_ONLY_OPEN";
+/// The fixture has no headers, which the store asks for at the first epoch
+/// start (1,024). A fast machine gets there within seconds.
+const LAST_HEIGHT: u32 = 1_000;
 
 /// Open the store and compare it with the blocks up to its height.
 fn check_store(path: &Path) -> u32 {
@@ -797,6 +802,13 @@ fn child_that_applies_blocks() {
     };
     let path = PathBuf::from(dir).join("state.redb");
     let mut store = StateStore::open(&path).unwrap();
+    let wait_for_the_end = || loop {
+        std::thread::sleep(Duration::from_secs(1));
+    };
+    if std::env::var_os(CHILD_ONLY_OPENS).is_some() {
+        fs::write(path.with_file_name("started"), b"").unwrap();
+        wait_for_the_end();
+    }
     if !store.genesis_committed() {
         store.initialize_genesis(&genesis()).unwrap();
     }
@@ -808,7 +820,7 @@ fn child_that_applies_blocks() {
     let mut model = Model::new();
     (1..=store.height()).for_each(|height| drop(model.next(height, 0)));
     fs::write(path.with_file_name("started"), b"").unwrap();
-    for height in store.height() + 1..1_000_000 {
+    for height in store.height() + 1..=LAST_HEIGHT {
         apply(&mut store, height, 0, model.next(height, 0));
         if height % 97 == 0 {
             // A reorganization that ends on the same chain.
@@ -820,48 +832,66 @@ fn child_that_applies_blocks() {
             }
         }
     }
+    wait_for_the_end();
 }
 
-fn run_and_kill(dir: &Path, after: Duration, wait_for_start: bool) {
+/// Start the child, and kill it some time after its start, or after it has
+/// opened the store. Returns how long that took.
+fn run_and_kill(dir: &Path, only_open: bool, wait: bool, after: Duration) -> Duration {
     let started = dir.join("started");
     let _ = fs::remove_file(&started);
-    let mut child = Command::new(std::env::current_exe().unwrap())
+    let output = tempfile::tempfile().unwrap();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    if only_open {
+        command.env(CHILD_ONLY_OPENS, "1");
+    }
+    let mut child = command
         .args(["--exact", "tree_files::tests::child_that_applies_blocks"])
+        .arg("--nocapture")
         .env(CHILD_DIR, dir)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(output.try_clone().unwrap())
+        .stderr(output.try_clone().unwrap())
         .spawn()
         .unwrap();
+    let mut check = |child: &mut std::process::Child| {
+        if let Some(status) = child.try_wait().unwrap() {
+            use std::io::{Read, Seek};
+            let mut text = String::new();
+            let mut output = &output;
+            output.rewind().unwrap();
+            output.read_to_string(&mut text).unwrap();
+            panic!("the child ended by itself ({status}):\n{text}");
+        }
+    };
     let begin = Instant::now();
-    while wait_for_start && !started.exists() {
+    while wait && !started.exists() {
         assert!(begin.elapsed() < Duration::from_secs(60));
-        assert!(child.try_wait().unwrap().is_none(), "the child failed");
+        check(&mut child);
         std::thread::sleep(Duration::from_millis(1));
     }
+    let opened = begin.elapsed();
     std::thread::sleep(after);
-    assert!(child.try_wait().unwrap().is_none(), "the child failed");
+    check(&mut child);
     child.kill().unwrap();
     child.wait().unwrap();
+    opened
 }
 
 #[test]
 fn a_killed_node_comes_back_to_one_block() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("state.redb");
+    let mut dir = tempfile::tempdir().unwrap();
     let mut rng = StdRng::seed_from_u64(1);
-    let (mut interrupted, mut cut, mut last) = (0, 0, 0);
-    // On a busy machine a round gets little done.
+    let (mut interrupted, mut cut, mut blocks, mut before) = (0, 0, 0, 0);
+    // On a busy machine a round gets little done, on a fast one a lot.
     let begin = Instant::now();
-    let enough = |last, cut, interrupted| last > 300 && cut > 3 && interrupted > 0;
     for round in 0..200 {
-        if round >= 20 && (enough(last, cut, interrupted) || begin.elapsed().as_secs() > 60) {
+        let enough = blocks > 300 && cut > 3 && interrupted > 0;
+        if round >= 20 && (enough || begin.elapsed().as_secs() > 60) {
             break;
         }
-        run_and_kill(
-            dir.path(),
-            Duration::from_millis(rng.random_range(0..400)),
-            true,
-        );
+        let path = dir.path().join("state.redb");
+        let after = Duration::from_millis(rng.random_range(0..400));
+        run_and_kill(dir.path(), false, true, after);
         let trees = fs::read_dir(root_of(&path)).unwrap();
         let files: Vec<_> = trees
             .flat_map(|tree| fs::read_dir(tree.unwrap().path()).unwrap())
@@ -876,38 +906,40 @@ fn a_killed_node_comes_back_to_one_block() {
                 .map(|file| fs::metadata(file).map_or(0, |m| m.len()))
                 .sum()
         };
-        let before = len(&files);
-        last = last.max(check_store(&path));
-        cut += usize::from(len(&files) < before);
+        let long = len(&files);
+        let height = check_store(&path);
+        cut += usize::from(len(&files) < long);
+        blocks += height.saturating_sub(before);
+        before = height;
+        if height > LAST_HEIGHT * 2 / 3 {
+            dir = tempfile::tempdir().unwrap();
+            before = 0;
+        }
     }
-    eprintln!("height {last}, {interrupted} checkpoints interrupted, {cut} journals cut");
-    assert!(last > 20 && cut > 0);
+    eprintln!("{blocks} blocks, {interrupted} checkpoints interrupted, {cut} journals cut");
+    assert!(blocks > 20 && cut > 0);
 }
 
 #[test]
 fn a_killed_conversion_begins_again() {
     let (dir, path, root) = old_directory(200);
     let mut rng = StdRng::seed_from_u64(2);
+    // How long a child takes from its start to the end of the conversion.
+    let whole = run_and_kill(dir.path(), true, true, Duration::ZERO);
     let mut unfinished = 0;
-    for _ in 0..25 {
-        let after = Duration::from_micros(rng.random_range(3_000..60_000));
-        run_and_kill(dir.path(), after, false);
+    for _ in 0..30 {
         if recorded_type(&path) == STATE_TYPE {
             let store = StateStore::open(&path).unwrap();
-            let (height, found) = computed_root(&store);
-            let mut model = Model::new();
-            (1..=height).for_each(|height| drop(model.next(height, 0)));
-            assert_eq!(&found, model.tree.root_digest().as_bytes());
+            assert_eq!(computed_root(&store), (200, root));
             drop(store);
             // Once more from the start.
             testing::to_old_format(&path);
-        } else {
-            unfinished += 1;
         }
+        let after = whole.mul_f64(rng.random_range(0.2..1.1));
+        run_and_kill(dir.path(), true, false, after);
+        unfinished += usize::from(recorded_type(&path) != STATE_TYPE);
     }
     eprintln!("{unfinished} conversions ended early");
     let store = StateStore::open(&path).unwrap();
-    if store.height() == 200 {
-        assert_eq!(computed_root(&store), (200, root));
-    }
+    assert_eq!(computed_root(&store), (200, root));
 }
