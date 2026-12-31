@@ -151,11 +151,8 @@ pub struct ServerCtx {
 
 /// Bind a TCP listener for the API server without starting axum.
 ///
-/// Splits the bind step out of [`serve`] so callers that need to know
-/// the actual bound address before constructing dependent state (e.g.
-/// the Scala-compat `rest_api_url` field) can resolve `:0` to a real
-/// port first, build their bridges with that address, then hand the
-/// listener to [`serve_on`] to start serving.
+/// Splits the bind step out of [`serve`] so callers can resolve `:0` to
+/// the assigned port before handing the listener to [`serve_on`].
 pub async fn bind(addr: SocketAddr) -> std::io::Result<(SocketAddr, tokio::net::TcpListener)> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let actual = listener.local_addr()?;

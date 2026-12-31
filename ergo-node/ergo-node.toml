@@ -47,6 +47,10 @@ max_connections = 384
 disabled = false
 bind = "127.0.0.1:9099"          # loopback only. To expose on the network add
                                  # `public_bind = true` (and read the note below).
+# To advertise a reachable REST service in the peer handshake and /info,
+# set its public address here. Omit the trailing slash. This leaves bind unchanged.
+# public_url = "https://node.example.org"
+
 # Peer enrichment makes no external requests by default. Native peer details
 # and installed local IP databases remain available in the Peers dashboard.
 # Set auto_download = true to fetch/update free DB-IP Lite City + ASN datasets

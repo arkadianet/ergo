@@ -207,6 +207,8 @@ pub struct NodeConfig {
     /// Operator HTTP API bind address. `None` disables the API server.
     /// Default: `127.0.0.1:9099`.
     pub api_bind: Option<SocketAddr>,
+    /// Public HTTP(S) origin for the handshake and `/info`, if configured.
+    pub api_public_url: Option<super::PublicRestUrl>,
     /// Optional local IP databases and background reverse DNS for peer details.
     pub peer_details: crate::peer_details::PeerLookupConfig,
     /// `[api.security].api_key_hash` — lowercase Base16 (hex) of the

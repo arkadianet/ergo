@@ -168,6 +168,8 @@ pub(super) struct TomlApi {
     pub(super) peer_details: crate::peer_details::PeerLookupConfig,
     /// Bind address for the HTTP API. Default `127.0.0.1:9099`.
     pub(super) bind: Option<String>,
+    /// Public REST address advertised to peers. Never inferred from the bind.
+    pub(super) public_url: Option<String>,
     /// Disable the API server entirely.
     pub(super) disabled: Option<bool>,
     /// Permit binding a non-loopback address. Default false. Setting

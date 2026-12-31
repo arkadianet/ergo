@@ -272,6 +272,7 @@ beyond loopback.
 |---|---|---|---|
 | `bind` | string (socket addr) | `"127.0.0.1:9099"` | HTTP API bind address. Parsed at load; a malformed value is rejected. A non-loopback bind is rejected unless `public_bind = true`. |
 | `disabled` | bool | `false` | When `true`, the API server is not started. Both shipped templates use `false`. |
+| `public_url` | string | unset | Public HTTP or HTTPS address announced to peers and returned as `restApiUrl` in `GET /info`. |
 | `public_bind` | bool | `false` | Permits binding a non-loopback address. A non-loopback `bind` without `public_bind = true` is rejected at load. See the security note below. |
 | `local_reverse_proxy` | bool | `false` | Declares a reverse proxy terminating on loopback in front of the API. When `true`, loopback peers lose the rate-limit exemption, Admin requests use the remote warn-and-allow policy, and API transaction submissions use the public mempool budget. Proxied clients share limits by peer IP; see the security notes below. `X-Forwarded-For` is not trusted. |
 | `local_reverse_proxy_compat_budget` | bool | `false` | With `local_reverse_proxy = true`, also charge the proxy's clients, as one address, for the Scala-compatible routes. Off by default: the proxy can limit each client, the node cannot tell them apart. |
@@ -281,6 +282,23 @@ beyond loopback.
 | `max_index_scan_rows` | integer | `5000000` | Index entries one `/blockchain/box/unspent/*` page may examine. Finding the unspent boxes of an address, ErgoTree, template or token walks its history from the requested end until the page is full, spent boxes included. |
 | `max_storage_rent_rows` | integer | `1000000` | Unspent boxes the height range of one `/blockchain/storageRent/*` request may hold. The `total` counts all of them, so this applies whatever the `limit`. |
 | `max_index_response_bytes` | integer | `67108864` | Serialized response budget, in bytes, for one page of boxes or transactions from `/blockchain/*` (64 MiB). |
+
+To let wallets discover your REST service, set `public_url` under `[api]` to
+the address clients can actually reach. For example, if you run an HTTPS
+reverse proxy, use its public address, such as `https://node.example.org`,
+and keep `bind` on loopback. This setting leaves the listener, allowed hosts,
+TLS and access controls unchanged.
+
+Use a public IP or a fully qualified hostname, with an optional port.
+Omit credentials, paths (including a trailing slash), queries and fragments.
+The URL must fit in 255 bytes. At startup the node checks every address
+returned by the system resolver. A lookup failure or any local, private or
+otherwise unroutable address rejects the setting, even with
+`[peers] allow_local = true`.
+
+With no `public_url`, the handshake and `/info` both omit the address,
+including on a public bind. If the API is disabled or fails to bind, the
+node sends no REST address to peers.
 
 ### `[api.http]`
 
@@ -561,7 +579,7 @@ The API distinguishes public routes from privileged routes:
 | `/wallet/*`, `/scan/*`, `/api/v1/wallet/*` (answer `410 wallet_moved` after the key check) | Dashboard `/`, swagger |
 | `POST /node/shutdown`, `POST /api/v1/node/shutdown`, `POST /peers/connect`, `POST /api/v1/voting/operator-votes`, `POST /blocks` | Read REST, including `GET /api/v1/voting/votes`, `/info`, `/blocks/*`, `/peers/*`, `/blockchain/*` |
 | `/mining/*` (including supplied-transaction candidates; the four legacy routes can be explicitly opened as above) | Transaction submission and checks via `POST /transactions`, `/transactions/bytes`, `/transactions/check`, `/transactions/checkBytes` and `/api/v1/transactions/submit`. `POST /api/v1/transactions/check` is public unless `[api.script] require_api_key = true`, which requires an operator key. |
-| v1 Operator/Admin routes (node config, network controls, mining controls, operator votes, scans, account management/PSBT, watch reads and writes, private-key export, webhooks); script compute when configured to require a key | Public v1 queries, `/emission/*`, `/utils/*`, `/metrics` |
+| v1 Operator/Admin routes (node config, network controls, mining controls, operator votes, scans, account management/PSBT, watch reads and writes, private-key export, webhooks); script compute when configured to require a key | Public v1 queries, `/emission/*`, `/utils/*`, `/metrics`, and box proofs via `POST /utxo/getBoxesBinaryProof` and `POST /api/v1/boxes/proofs` |
 
 The whole wallet, scan and node prefixes are gated, including unknown subpaths;
 other unmatched paths return `404`. Public means no API-key authentication;

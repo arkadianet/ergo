@@ -69,6 +69,36 @@ fn hex_id(byte: u8) -> String {
 }
 
 #[tokio::test]
+async fn get_boxes_binary_proof_is_public_with_a_configured_api_key() {
+    let chain = Arc::new(Chain::default());
+    let mut ctx = crate::openapi_native_runtime_mount::ctx(None);
+    ctx.compat = Some(chain.clone());
+    let app = ergo_api::server::router_with_mempool_and_security(
+        ctx,
+        None,
+        Some(crate::auth::security()),
+    );
+    // Check the same router enforces the key on a protected route.
+    let protected = Request::get("/wallet/status").body(Body::empty()).unwrap();
+    let denied = app.clone().oneshot(protected).await.unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+    let request = Request::post(SCALA)
+        .header("content-type", "application/json")
+        .body(Body::from(json!([hex_id(2)]).to_string()))
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[HEADER], hex_id(0xab).as_str());
+    let proof = to_bytes(response.into_body(), 1024).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<String>(&proof).unwrap(),
+        "0300ff04"
+    );
+    assert_eq!(*chain.asked.lock().unwrap(), [[2; 32]]);
+}
+
+#[tokio::test]
 async fn the_scala_answer_is_the_proof_and_a_header_names_the_block() {
     let chain = Arc::new(Chain::default());
     let ids = json!([hex_id(3), hex_id(2).to_uppercase(), hex_id(3)]).to_string();

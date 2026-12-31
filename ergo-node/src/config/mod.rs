@@ -22,10 +22,12 @@ pub use ergo_chain_spec::Network;
 
 mod cli;
 mod load;
+mod public_url;
 mod resolved;
 mod toml_sections;
 
 pub use cli::{ApiKeyCommand, Cli, Command};
+pub use public_url::PublicRestUrl;
 pub use resolved::{
     LoggingConfig, LoggingFileConfig, LoggingFormat, NodeConfig, RedbCacheBudgets, StateType,
 };

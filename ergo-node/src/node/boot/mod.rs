@@ -799,7 +799,7 @@ async fn run_inner_with_backend(
             port: sock.port() as u32,
         }
     });
-    let our_handshake = Handshake {
+    let mut our_handshake = Handshake {
         time: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -1034,6 +1034,16 @@ async fn run_inner_with_backend(
     )
     .await?;
     let api_addr = api_bind.api_addr;
+    // A failed HTTP bind leaves P2P running. Advertise the configured
+    // REST origin only once we know this node is serving the API.
+    if let (Some(_), Some(url)) = (api_addr, &config.api_public_url) {
+        our_handshake
+            .peer_spec
+            .features
+            .push(PeerFeature::RestApiUrl {
+                url: url.as_str().to_owned(),
+            });
+    }
     let api_handle = api_bind.api_handle;
     let api_shutdown_tx = api_bind.api_shutdown_tx;
     let api_services = api_bind.api_services;

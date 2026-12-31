@@ -58,6 +58,7 @@ pub(super) fn cfg_with_mode(
         header_checkpoint: None,
         genesis_id: None,
         api_bind: None,
+        api_public_url: None,
         peer_details: Default::default(),
         api_key_hash: None,
         allow_unauthenticated_legacy_mining: false,
