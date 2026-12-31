@@ -363,35 +363,54 @@ impl HttpChainClient {
     }
 
     /// Map a non-success response onto the typed error. Consumes the response
-    /// because a `404` or `410` is told apart by its body. The body is parsed into a typed
-    /// shape and never surfaced as text, so a node cannot smuggle a body into a
-    /// log line.
+    /// because a refusal is told apart by its body: what the node itself says is
+    /// an answer, and anything else, such as the page of a proxy, a fault that
+    /// passes ([`ChainClientError::Unavailable`]). The body is parsed into a
+    /// typed shape and never surfaced as text, so a node cannot smuggle a body
+    /// into a log line.
     fn status_error(&self, response: Response) -> Result<ChainClientError, ChainClientError> {
         let status = response.status();
-        if matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE)
-            && response.url().path().contains(wire::WALLET_SYNC_PATH)
-        {
-            let body = read_body(response, self.max_response_body_bytes)
-                .map_err(ChainClientError::from)?;
-            return Ok(match status {
-                StatusCode::GONE if !no_such_address(&body) => pruned_history(&body)?,
-                _ => unexpected_not_found(&body),
-            });
-        }
-        Ok(match status {
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => ChainClientError::Unauthorized,
-            StatusCode::CONFLICT => ChainClientError::Conflict,
-            StatusCode::TOO_MANY_REQUESTS => ChainClientError::Overloaded {
-                detail: "the node limits the requests of this daemon".into(),
-                retry_after: retry_after(&response),
-            },
-            StatusCode::REQUEST_TIMEOUT
-            | StatusCode::BAD_GATEWAY
-            | StatusCode::SERVICE_UNAVAILABLE
-            | StatusCode::GATEWAY_TIMEOUT => {
-                ChainClientError::Unavailable(format!("node returned HTTP {status}"))
+        match status {
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                return Ok(ChainClientError::Unauthorized)
             }
-            _ => ChainClientError::Protocol(format!("node returned HTTP {status}")),
+            StatusCode::CONFLICT => return Ok(ChainClientError::Conflict),
+            StatusCode::TOO_MANY_REQUESTS => {
+                return Ok(ChainClientError::Overloaded {
+                    detail: "the node limits the requests of this daemon".into(),
+                    retry_after: retry_after(&response),
+                })
+            }
+            StatusCode::REQUEST_TIMEOUT => {
+                return Ok(ChainClientError::Unavailable(format!(
+                    "node returned HTTP {status}"
+                )))
+            }
+            _ => {}
+        }
+        let of_the_node = response.url().path().contains(wire::WALLET_SYNC_PATH);
+        let body =
+            read_body(response, self.max_response_body_bytes).map_err(ChainClientError::from)?;
+        if status.is_server_error() {
+            let reason = native_reason(&body).filter(|reason| is_reason(reason));
+            return Ok(ChainClientError::Unavailable(match reason {
+                Some(reason) => format!("node returned HTTP {status}: {reason}"),
+                None => format!("node returned HTTP {status}"),
+            }));
+        }
+        if of_the_node && status == StatusCode::NOT_FOUND {
+            return Ok(unexpected_not_found(&body));
+        }
+        if of_the_node && status == StatusCode::GONE {
+            return pruned_history(&body);
+        }
+        // Only the node's own refusal says that the request was wrong. Its
+        // reason is a code of ours, never free text.
+        Ok(match native_reason(&body) {
+            Some(reason) if is_reason(&reason) => {
+                ChainClientError::Protocol(format!("the node refused with {status}: {reason}"))
+            }
+            _ => foreign(status),
         })
     }
 
@@ -1065,12 +1084,26 @@ fn retry_after(response: &Response) -> Option<Duration> {
 /// it asks for ends before `until`. Blocks.
 pub(crate) fn ask_patiently<T>(
     until: Instant,
+    ask: impl FnMut() -> Result<T, ChainClientError>,
+) -> Result<T, ChainClientError> {
+    let limited = |error: &ChainClientError| matches!(error, ChainClientError::Overloaded { .. });
+    ask_while(limited, until, ask)
+}
+
+/// Ask again after an error that `passes`, with growing waits, as long as the
+/// next one ends before `until`. Blocks.
+pub(crate) fn ask_while<T>(
+    passes: impl Fn(&ChainClientError) -> bool,
+    until: Instant,
     mut ask: impl FnMut() -> Result<T, ChainClientError>,
 ) -> Result<T, ChainClientError> {
     let mut own = Duration::from_millis(200);
     loop {
         let error = match ask() {
-            Err(error @ ChainClientError::Overloaded { .. }) => error,
+            Err(ChainClientError::ShuttingDown(reason)) => {
+                return Err(ChainClientError::ShuttingDown(reason))
+            }
+            Err(error) if passes(&error) => error,
             answer => return answer,
         };
         let wait = error.retry_after().unwrap_or(own).clamp(own, LONGEST_WAIT);
@@ -1123,7 +1156,7 @@ impl From<BodyError> for ChainClientError {
     fn from(error: BodyError) -> Self {
         match error {
             BodyError::TooLarge { limit } => {
-                Self::Protocol(format!("chain response body exceeds the {limit}-byte cap"))
+                Self::Unavailable(format!("chain response body exceeds the {limit}-byte cap"))
             }
             BodyError::Incomplete => Self::Transport("chain response read failed".to_string()),
         }
@@ -1189,25 +1222,33 @@ fn read_page(response: Response, limit: usize, blocks: u32) -> Result<Vec<u8>, C
 /// state it was asked for.
 const NO_SUCH_BOX: &str = "box_not_found";
 
-/// The reason in a native error, `{"error": {"reason", "message", "detail"}}`
-/// with exactly these members.
+/// The reason in a native error, `{"error": {"reason": …}}`. Other members are
+/// for people, and a newer node may add some.
 fn native_reason(body: &[u8]) -> Option<String> {
     #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
     struct Envelope {
         error: Inner,
     }
     #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
     struct Inner {
         reason: String,
-        #[serde(rename = "message")]
-        _message: String,
-        #[serde(rename = "detail")]
-        _detail: String,
     }
     let envelope: Envelope = serde_json::from_slice(body).ok()?;
     Some(envelope.error.reason)
+}
+
+/// Whether a text is a reason code of the node's API.
+pub(crate) fn is_reason(text: &str) -> bool {
+    (1..=64).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+}
+
+/// An answer that cannot be read as the node's: it says nothing about what was
+/// asked, and passes when whatever gave it does.
+fn foreign(status: StatusCode) -> ChainClientError {
+    ChainClientError::Unavailable(format!(
+        "HTTP {status} with a body that cannot be read as the node's; is there a proxy before \
+         it, or is it of another version?"
+    ))
 }
 
 /// A `404` that is no answer to what was asked: from a node of another version,
@@ -1239,12 +1280,19 @@ fn no_such_address(body: &[u8]) -> bool {
     matches!(reason.as_str(), Some("not-found"))
 }
 
-/// The error of a `410`: the node no longer has the blocks asked for.
+/// The error of a `410`: the node no longer has the blocks asked for. It says so
+/// for a page of blocks with its lowest height, and for one block as an error.
 fn pruned_history(body: &[u8]) -> Result<ChainClientError, ChainClientError> {
-    let wire::BlocksSinceResponse::Pruned(pruned) = parse_json(body)? else {
-        return Ok(ChainClientError::Protocol(
-            "410 response was not a pruned-history response".to_string(),
-        ));
+    if no_such_address(body) {
+        return Ok(ChainClientError::VersionMismatch);
+    }
+    if native_reason(body).as_deref() == Some("history_pruned") {
+        return Ok(ChainClientError::HistoryPruned {
+            minimum_height: None,
+        });
+    }
+    let Ok(wire::BlocksSinceResponse::Pruned(pruned)) = serde_json::from_slice(body) else {
+        return Ok(foreign(StatusCode::GONE));
     };
     let tip = neutral_tip(pruned.tip)?;
     if pruned.minimum_height > tip.height {
@@ -1257,9 +1305,11 @@ fn pruned_history(body: &[u8]) -> Result<ChainClientError, ChainClientError> {
     })
 }
 
+/// Read a successful answer. An empty body, one that was cut off and the page of
+/// a proxy are not the node's answer. One that reads but contradicts itself or
+/// the request is a [`ChainClientError::Protocol`], which its callers find.
 fn parse_json<T: DeserializeOwned>(body: &[u8]) -> Result<T, ChainClientError> {
-    serde_json::from_slice(body)
-        .map_err(|_| ChainClientError::Protocol("invalid chain JSON response".to_string()))
+    serde_json::from_slice(body).map_err(|_| foreign(StatusCode::OK))
 }
 
 pub(crate) fn decode_id(value: &str, field: &str) -> Result<[u8; 32], ChainClientError> {
@@ -2404,7 +2454,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             client.committed_tip(),
-            Err(ChainClientError::Protocol(_))
+            Err(ChainClientError::Unavailable(_))
         ));
         handle.join().unwrap();
 
@@ -2430,7 +2480,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             client.committed_tip(),
-            Err(ChainClientError::Protocol(_))
+            Err(ChainClientError::Unavailable(_))
         ));
         handle.join().unwrap();
     }

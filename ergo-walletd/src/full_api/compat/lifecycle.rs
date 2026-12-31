@@ -27,7 +27,16 @@ pub(crate) struct Nothing {}
 pub(crate) async fn status(
     State(admin): State<Arc<WalletApi>>,
 ) -> Result<Json<types::WalletStatus>, ScalaError> {
-    Ok(Json(admin.status().await?))
+    let mut status = admin.status().await?;
+    // A pass that runs or has ended for good is named already; one that waits
+    // for the node is not.
+    if let (Some(fault), false) = (admin.reads.tip.fault(), status.error.starts_with("rescan_")) {
+        if !status.error.is_empty() {
+            status.error.push_str("; ");
+        }
+        status.error.push_str(&fault);
+    }
+    Ok(Json(status))
 }
 
 pub(crate) async fn init(

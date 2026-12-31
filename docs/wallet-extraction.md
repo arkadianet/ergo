@@ -384,7 +384,9 @@ for each of them. These differences are deliberate:
 - **Unconfirmed transactions.** With `includeUnconfirmed=true` the pool's come
   after the confirmed ones, and `offset` and `limit` count both. While the node's
   pool is too large for one answer to the daemon, only those related to the
-  wallet's boxes and scans are known, and some can be missing.
+  wallet's boxes and scans are known, and some can be missing. The list is that
+  of one block: it waits up to 16 seconds until the wallet has read the node's
+  newest one, and is refused with `stale_chain_tip` when it has not by then.
 - **Issuing a token.** Without `ergValue` the box holds 0.001 ERG, not the
   smallest amount possible. Additional `registers` are refused.
 - **Fee.** Without `fee`, `/wallet/transaction/*` pays the minimum fee. The Scala

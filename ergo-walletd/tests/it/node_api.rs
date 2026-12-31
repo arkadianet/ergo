@@ -664,7 +664,7 @@ fn real_node_tip_blocks_since_and_sync_against_a_seeded_state_store() {
 
     // A cursor at a real height whose header id the node has never seen is not
     // a reorg: there is no ancestor walk to do, so the node reports the history
-    // as unavailable and the client surfaces a protocol failure. The genuine
+    // as unavailable with a 500, as it does when it fails. The genuine
     // reorg case (a header the node *did* commit, later replaced) is driven in
     // `real_node_reorg_returns_the_common_ancestor_and_the_daemon_follows_it`.
     assert!(matches!(
@@ -675,7 +675,7 @@ fn real_node_tip_blocks_since_and_sync_against_a_seeded_state_store() {
             },
             limit: 4,
         }),
-        Err(ChainClientError::Protocol(_))
+        Err(ChainClientError::Unavailable(detail)) if detail.contains("internal_error")
     ));
 
     // A cursor ahead of the tip is the real 409, mapped to the real typed

@@ -17,6 +17,8 @@ use crate::chain_http::{LONGEST_WAIT, MAX_RESPONSE_BODY_BYTES};
 use crate::tip::CachedNodeTip;
 
 const MAX_RETRY_ATTEMPTS: usize = 4;
+/// Passes that may end at the address index before a rebuild goes by the blocks.
+const MAX_INDEX_FAULTS: u32 = 3;
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(8);
 
 /// Consecutive ancestor (reorg) responses tolerated *without a single forward
@@ -140,6 +142,8 @@ pub struct StandaloneSyncer {
     /// `config.page`. Shared by every pass so a learned size survives the gap
     /// between passes.
     page: AtomicU32,
+    /// Passes that the address index ended.
+    index_faults: AtomicU32,
     #[cfg(test)]
     panic_next_commit: AtomicBool,
 }
@@ -163,6 +167,7 @@ impl StandaloneSyncer {
             response_cap: MAX_RESPONSE_BODY_BYTES,
             network: None,
             page,
+            index_faults: AtomicU32::new(0),
             #[cfg(test)]
             panic_next_commit: AtomicBool::new(false),
         }
@@ -219,8 +224,30 @@ impl StandaloneSyncer {
         Ok(!read.tracked_pubkeys_with_paths()?.is_empty() || read.registered_scan_count()? > 0)
     }
 
+    /// One pass. A fault that passes leaves the durable state as it was, for the
+    /// next pass; the status names it meanwhile. Anything else is recorded as
+    /// [`RescanState::Failed`] and ends the sync:
+    ///
+    /// | Error | Then |
+    /// |---|---|
+    /// | no connection, timeout, `429`, any `5xx`, an answer that is not the node's, a refused key, a node of another version or without a block | again |
+    /// | the tip moved, the node is shutting down | again |
+    /// | the node says it pruned the blocks | stop, a new wallet history is needed |
+    /// | the node refuses the request as wrong; its answer contradicts the request, itself, the proof of work or the chain read so far | stop |
+    /// | one block larger than the response cap | stop |
+    /// | the wallet's own database or configuration | stop |
     pub fn sync_once(&self) -> Result<SyncReport, SyncError> {
-        match self.sync_once_inner() {
+        let pass = self.sync_once_inner();
+        match &pass {
+            Err(SyncError::Chain(
+                ChainClientError::StaleTip { .. }
+                | ChainClientError::Conflict
+                | ChainClientError::ShuttingDown(_),
+            )) => {}
+            Err(error) if error.retryable() => self.tip.note_fault(Some(error.to_string())),
+            _ => self.tip.note_fault(None),
+        }
+        match pass {
             Ok(report) => Ok(report),
             Err(_) if self.is_cancelled() => {
                 self.clear_running()?;
@@ -634,7 +661,12 @@ impl StandaloneSyncer {
         ) {
             Ok(report) => report,
             Err(AddressIndexError::Cancelled) => return Err(SyncError::Cancelled),
-            Err(AddressIndexError::Chain(error)) if is_retryable(&error) => {
+            // The node answered for its tip just before. When only the index
+            // keeps failing, the blocks have to do.
+            Err(AddressIndexError::Chain(error))
+                if is_retryable(&error)
+                    && self.index_faults.fetch_add(1, Ordering::SeqCst) < MAX_INDEX_FAULTS =>
+            {
                 return Err(SyncError::Chain(error));
             }
             Err(error) => {
@@ -870,9 +902,9 @@ fn map_chain_error(error: ChainClientError) -> SyncError {
         } => SyncError::Protocol(
             "chain reported pruned history without a minimum height".to_string(),
         ),
-        // A protocol failure — a malformed page, a response over the byte cap,
-        // a continuity break — is this daemon's own invariant vocabulary, not
-        // a transport condition, so it is terminal in the same way either way
+        // A protocol failure — an answer of the node that contradicts the
+        // request, itself or the chain — is this daemon's own invariant
+        // vocabulary, not a transport condition, so it is terminal in the same way either way
         // and reads without the doubled "chain failure: chain protocol
         // failure:" prefix. It is never retried: `Protocol` has no retryable
         // arm, and a smaller page is not something the daemon will ask for.
@@ -887,7 +919,8 @@ fn map_chain_error(error: ChainClientError) -> SyncError {
     }
 }
 
-fn is_retryable(error: &ChainClientError) -> bool {
+/// Whether a fault can pass without a change to the wallet or this daemon.
+pub(crate) fn is_retryable(error: &ChainClientError) -> bool {
     matches!(
         error,
         ChainClientError::Transport(_)
@@ -897,8 +930,10 @@ fn is_retryable(error: &ChainClientError) -> bool {
             | ChainClientError::ShuttingDown(_)
             | ChainClientError::Conflict
             | ChainClientError::StaleTip { .. }
-            // It passes when the node is updated too.
+            | ChainClientError::NotReady(_)
+            // These pass when the node is updated, or knows the key.
             | ChainClientError::VersionMismatch
+            | ChainClientError::Unauthorized
     )
 }
 

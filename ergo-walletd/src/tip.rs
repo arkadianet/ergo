@@ -32,6 +32,8 @@ struct Observation {
 pub struct CachedNodeTip {
     chain: Arc<dyn ChainClient>,
     latest: Mutex<Option<Observation>>,
+    /// Why the last sync pass did not get through, if it did not.
+    fault: Mutex<Option<String>>,
 }
 
 impl std::fmt::Debug for CachedNodeTip {
@@ -48,7 +50,25 @@ impl CachedNodeTip {
         Self {
             chain,
             latest: Mutex::new(None),
+            fault: Mutex::new(None),
         }
+    }
+
+    /// Record what kept a sync pass from the node, or `None` after one that got
+    /// through. The text comes from this daemon, never from an answer.
+    pub fn note_fault(&self, fault: Option<String>) {
+        *self
+            .fault
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = fault;
+    }
+
+    /// What keeps the sync from the node now.
+    pub fn fault(&self) -> Option<String> {
+        self.fault
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Record a tip observed by the sync loop. Monotonic by observation time:

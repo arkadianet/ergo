@@ -34,14 +34,17 @@ use reqwest::StatusCode;
 use serde::Deserialize;
 
 use crate::chain_http::{
-    ask_patiently, chain_box, decode_hex, decode_id, neutral_tip, rpc_status_error, HttpChainClient,
+    ask_patiently, ask_while, chain_box, decode_hex, decode_id, is_reason, neutral_tip,
+    rpc_status_error, HttpChainClient,
 };
 use crate::config::Network;
 use crate::host::SpendingPreparation;
 use crate::tip::PROBE_TIMEOUT;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a rescan waits for one block while the node limits its requests.
+/// How long a rescan waits for one block while the node limits its requests or
+/// does not answer. A rescan that ends then is continued by the sync, which
+/// waits as long as it takes.
 const BLOCK_PATIENCE: Duration = Duration::from_secs(30);
 
 struct OwnedContext {
@@ -388,13 +391,12 @@ impl WalletChainAccess for RemoteSpendingAccess {
             .map_err(|source| RescanReadError::Chain { height: 1, source })
     }
     fn read_block_at(&self, height: u32) -> Result<Option<RescanBlock>, RescanReadError> {
-        let tip = self.node_tip().map_err(|e| RescanReadError::Corrupt {
-            height,
-            reason: e.to_string(),
-        })?;
         let until = Instant::now() + BLOCK_PATIENCE;
-        let block = ask_patiently(until, || self.chain.block_at(height, tip.clone()))
-            .map_err(|source| RescanReadError::Chain { height, source })?;
+        let block = ask_while(crate::sync::is_retryable, until, || {
+            let tip = self.chain.committed_tip_within(PROBE_TIMEOUT)?;
+            self.chain.block_at(height, tip)
+        })
+        .map_err(|source| RescanReadError::Chain { height, source })?;
         let txs = block
             .transactions
             .into_iter()
@@ -529,6 +531,9 @@ impl MempoolOverlay for RemoteSpendingAccess {
             .read()
             .as_ref()
             .and_then(|ctx| ctx.inputs.get(id).copied())
+    }
+    fn listed_at(&self) -> Option<CommittedTip> {
+        self.context.read().as_ref().map(|ctx| ctx.tip.clone())
     }
     fn pool_transaction(&self, id: &Digest32) -> Option<Arc<[u8]>> {
         let context = self.context.read();
@@ -829,10 +834,6 @@ fn private_queue_error(status: StatusCode, body: &[u8]) -> TxSubmitError {
         }
         _ => submit_chain_error(rpc_status_error(status)),
     }
-}
-
-fn is_reason(text: &str) -> bool {
-    (1..=64).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
 }
 
 fn submit_chain_error(error: ChainClientError) -> TxSubmitError {

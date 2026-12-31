@@ -44,6 +44,12 @@ pub trait MempoolOverlay: Send + Sync {
         None
     }
 
+    /// The block after which the node listed this pool, when the overlay is such
+    /// a listing. `None` when the wallet and the pool are of one process.
+    fn listed_at(&self) -> Option<crate::CommittedTip> {
+        None
+    }
+
     /// False when this overlay lists only part of the node's pool, so a pool
     /// output or spend absent here may still exist. The default is a
     /// complete pool.

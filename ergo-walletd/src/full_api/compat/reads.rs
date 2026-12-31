@@ -9,6 +9,7 @@ use ergo_wallet_protocol::scala::scan::{ScanBoxEntry, ScanBoxFilter, FIRST_USER_
 use ergo_wallet_protocol::scala::types::{self, WalletTransactionEntry};
 use ergo_wallet_protocol::WalletAdminError;
 use ergo_wallet_service::engine::mempool::PoolTransaction;
+use ergo_wallet_service::engine::ScanListing;
 use serde::Serialize;
 
 use super::super::facade::WalletApi;
@@ -100,10 +101,19 @@ impl WalletApi {
         self: &Arc<Self>,
         entries: Vec<WalletTransactionEntry>,
     ) -> Result<Vec<WalletTransactionJson>, ScalaError> {
+        let height = self.status().await?.wallet_height;
+        self.render_transactions_at(height, entries).await
+    }
+
+    /// Render transactions with the confirmations they have at `height`.
+    async fn render_transactions_at(
+        self: &Arc<Self>,
+        height: u32,
+        entries: Vec<WalletTransactionEntry>,
+    ) -> Result<Vec<WalletTransactionJson>, ScalaError> {
         let wanted: Vec<_> = entries.iter().map(json::wanted).collect::<Result<_, _>>()?;
         let ids: Vec<_> = wanted.iter().map(|wanted| wanted.id).collect();
         let bytes = self.past(wanted).await?;
-        let height = self.status().await?.wallet_height;
         let network = self.reads.network.prefix();
         entries
             .into_iter()
@@ -114,14 +124,15 @@ impl WalletApi {
 
     /// Render pool transactions of a registered scan: with no confirmation, and
     /// at the wallet's height.
-    async fn render_pool_transactions(
+    fn render_pool_transactions(
         &self,
+        height: u32,
         scan_id: u16,
-        transactions: impl Iterator<Item = PoolTransaction>,
+        transactions: Vec<PoolTransaction>,
     ) -> Result<Vec<WalletTransactionJson>, ScalaError> {
-        let height = self.status().await?.wallet_height;
         let network = self.reads.network.prefix();
         transactions
+            .into_iter()
             .map(|(id, bytes)| {
                 let entry = WalletTransactionEntry {
                     tx_id: id,
@@ -193,17 +204,21 @@ pub(crate) async fn transactions_by_scan_id(
     ScanId(scan_id): ScanId,
     ScalaQuery(query): ScalaQuery<TransactionsQuery>,
 ) -> Result<Json<Vec<WalletTransactionJson>>, ScalaError> {
-    let listed = admin
-        .transactions_by_scan_id(u32::from(scan_id), page(&query), query.filter())
-        .await?;
-    let mut transactions = admin.render_transactions(listed.items).await?;
+    let (page, filter) = (page(&query), query.filter());
     if query.include_unconfirmed && scan_id >= FIRST_USER_SCAN_ID {
-        // The pool's come after the confirmed ones, and a page is one of both.
-        let pool = admin.scan_pool_transactions(scan_id).await?;
-        let skipped = query.offset.saturating_sub(listed.total) as usize;
-        let room = (query.limit as usize).saturating_sub(transactions.len());
-        let pool = pool.into_iter().skip(skipped).take(room);
-        transactions.extend(admin.render_pool_transactions(scan_id, pool).await?);
+        let ScanListing {
+            height,
+            confirmed,
+            pool,
+        } = admin
+            .scan_transactions_with_pool(scan_id, page, filter)
+            .await?;
+        let mut transactions = admin.render_transactions_at(height, confirmed).await?;
+        transactions.extend(admin.render_pool_transactions(height, scan_id, pool)?);
+        return Ok(Json(transactions));
     }
-    Ok(Json(transactions))
+    let listed = admin
+        .transactions_by_scan_id(u32::from(scan_id), page, filter)
+        .await?;
+    admin.render_transactions(listed.items).await.map(Json)
 }
