@@ -2,7 +2,13 @@
 
 use super::CredentialScope;
 
-/// Unknown operations deny every scoped key, including scoped administrators.
+/// The caller can check its own key without reading any operator data.
+pub(super) fn accepts_any_scope(method: &str, path: &str) -> bool {
+    matches!(method, "GET" | "HEAD") && path == "/api/v1/node/credentials/self"
+}
+
+/// Returns the specific scope a route needs, if any. Only the caller's own
+/// key check takes any active scope. Unknown operations deny all scoped keys.
 ///
 /// `path` is a route template (`/wallet/boxes/:id`) or a concrete request
 /// path (`/wallet/boxes/ab12…`); a template's placeholder segment matches any
@@ -459,6 +465,19 @@ mod tests {
         ] {
             assert_eq!(required_scope(method, path), scope, "{method} {path}");
         }
+    }
+
+    #[test]
+    fn only_the_key_check_accepts_any_scope() {
+        let path = "/api/v1/node/credentials/self";
+        assert!(accepts_any_scope("GET", path));
+        assert!(accepts_any_scope("HEAD", path));
+        assert!(!accepts_any_scope("GET", "/api/v1/node/credentials"));
+        assert!(!accepts_any_scope("GET", "/api/v1/node/credentials/other"));
+        assert!(!accepts_any_scope("GET", "/api/v1/node/credentials/self/"));
+        assert!(!accepts_any_scope("POST", path));
+        assert!(!accepts_any_scope("DELETE", path));
+        assert_eq!(required_scope("DELETE", path), Some(CredentialScope::Admin));
     }
 
     #[test]

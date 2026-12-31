@@ -487,7 +487,8 @@ fn code_from_a_variable_is_followed() {
     assert!(!explanation.available && explanation.note.is_some());
 }
 
-/// Wherever the budget ends, the report says so and claims nothing else.
+/// The first evaluation decides. A smaller condition is available only if
+/// it fits in what is left after validation.
 #[test]
 fn an_explanation_may_not_fit_the_budget() {
     let mut world = World::new();
@@ -498,7 +499,7 @@ fn an_explanation_may_not_fit_the_budget() {
         data_inputs: vec![],
         output_candidates: vec![out(&anyone(), ERG - FEE), fee()],
     };
-    let (mut undecided, mut unexplained, mut explained) = (0, 0, 0);
+    let (mut undecided, mut whole, mut detailed) = (0, 0, 0);
     for max_cost in (12_000..13_000).step_by(3) {
         let mut asked = request(bytes_of(&tx));
         asked.max_cost = max_cost;
@@ -509,12 +510,18 @@ fn an_explanation_may_not_fit_the_budget() {
             continue;
         };
         assert_eq!(report.valid, Some(false));
-        match &problem.explanation {
-            Some(found) if found.available => explained += 1,
-            _ => unexplained += 1,
+        assert_eq!(problem.code, "script_false");
+        let explanation = problem.explanation.as_ref().unwrap();
+        assert!(explanation.available);
+        if let Some(note) = &explanation.note {
+            assert!(note.contains("whole script"), "{note}");
+            assert!(explanation.conditions[0].condition.contains("forall"));
+            whole += 1;
+        } else {
+            detailed += 1;
         }
     }
-    assert!(undecided > 0 && unexplained > 0 && explained > 0);
+    assert!(undecided > 0 && whole > 0 && detailed > 0);
 }
 
 /// Names that double at every step would be 2^40 characters written out.
@@ -1199,6 +1206,108 @@ fn laborious(count: u16, last: &str) -> (World, Transaction) {
         output_candidates: vec![out(&anyone(), value), fee()],
     };
     (world, tx)
+}
+
+// The two byte collections give the input 4,096 inexpensive comparisons,
+// more work than the fixed charge for the transaction.
+const COSTLY: &str = "(SELF.id ++ SELF.id).forall({ (a: Byte) => (SELF.id ++ SELF.id).forall({ (b: Byte) => a.toInt * b.toInt < 20000 }) })";
+
+fn one_contract(source: &str) -> (World, Transaction, u64) {
+    let mut world = World::new();
+    let spent = held(out(&contract(source), ERG), 0);
+    let tx = Transaction {
+        inputs: vec![input(world.utxo.add(spent.clone()), &[])],
+        data_inputs: vec![],
+        output_candidates: vec![out(&anyone(), ERG - FEE), fee()],
+    };
+    let init = compute_tx_init_cost(&tx, &[spent], &world.chain.params);
+    (world, tx, init)
+}
+
+#[test]
+fn a_costly_refusal_keeps_the_verdict_and_explanation() {
+    let (world, tx, init) = one_contract(&format!("sigmaProp({COSTLY} && HEIGHT < 0)"));
+    assert!(!world.judge(&tx));
+    let original = check(&world, &tx);
+    let cost = original.cost.unwrap();
+    let script = cost - init;
+    // The evaluator checks its JIT limit before rounding the final charge
+    // down to block units. Allow the fractional unit needed to finish it.
+    let limit = cost + 1;
+    assert!(script > limit / 2, "script {script}, limit {limit}");
+    for signed in [true, false] {
+        let mut asked = request(bytes_of(&tx));
+        asked.signed = Some(signed);
+        asked.max_cost = limit;
+        let report = world.check(asked);
+        assert_eq!(report.valid, Some(false));
+        assert_eq!(report.cost, original.cost);
+        assert_eq!(codes(&report.problems), ["script_false"]);
+        assert_eq!(report.inputs[0].status, TxCheckInputStatus::ScriptFalse);
+        assert!(report.notes.iter().all(|s| !s.contains("not all of them")));
+        let explanation = report.problems[0].explanation.as_ref().unwrap();
+        assert!(explanation.available);
+        assert!(explanation
+            .note
+            .as_deref()
+            .unwrap()
+            .contains("whole script"));
+        assert!(conditions(&report)[0].contains("HEIGHT < 0"));
+        assert!(explanation.conditions[0].values.is_empty());
+        assert!(explanation.conditions[0].path.is_empty());
+    }
+}
+
+#[test]
+fn a_costly_input_preserves_what_the_proof_must_prove() {
+    let (world, mut tx, _) = one_contract(&format!("sigmaProp({COSTLY}) && {KEY}"));
+    for (proof, expected, status) in [
+        (vec![], "proof_missing", TxCheckInputStatus::ProofMissing),
+        (vec![1], "proof_wrong", TxCheckInputStatus::ProofWrong),
+    ] {
+        tx.inputs[0].spending_proof = SpendingProof::new(proof, ContextExtension::empty()).unwrap();
+        assert!(!world.judge(&tx));
+        let original = check(&world, &tx);
+        let mut asked = request(bytes_of(&tx));
+        // Proof verification consumes the last unit of the request.
+        asked.max_cost = original.cost.unwrap();
+        let report = world.check(asked);
+        assert_eq!(report.valid, Some(false));
+        assert_eq!(report.cost, original.cost);
+        assert_eq!(codes(&report.problems), [expected]);
+        assert_eq!(report.inputs[0].status, status);
+        assert!(report.inputs[0]
+            .needs
+            .as_ref()
+            .unwrap()
+            .starts_with("proveDlog("));
+        assert!(report.problems[0].explanation.is_none());
+    }
+}
+
+#[test]
+fn a_costly_evaluator_error_is_kept_without_guessing_the_failed_operation() {
+    let (world, valid, _) = one_contract(&format!("sigmaProp({COSTLY} && HEIGHT > 0)"));
+    let limit = check(&world, &valid).cost.unwrap() + 100;
+    let (world, failing, _) =
+        one_contract(&format!("sigmaProp({COSTLY} && SELF.R4[Long].get > 0L)"));
+    assert!(!world.judge(&failing));
+    let mut asked = request(bytes_of(&failing));
+    asked.max_cost = limit;
+    let report = world.check(asked);
+    assert_eq!(report.valid, Some(false));
+    assert_eq!(report.cost, None);
+    assert_eq!(codes(&report.problems), ["script_error"]);
+    assert_eq!(report.inputs[0].status, TxCheckInputStatus::ScriptError);
+    let explanation = report.problems[0].explanation.as_ref().unwrap();
+    assert!(explanation.available);
+    assert!(explanation
+        .note
+        .as_deref()
+        .unwrap()
+        .contains("whole script"));
+    assert!(explanation.conditions[0].error.is_some());
+    assert!(explanation.conditions[0].path.is_empty());
 }
 
 /// Inputs validation has passed are not evaluated again for the report, so a

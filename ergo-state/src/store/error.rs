@@ -344,6 +344,10 @@ pub enum StateError {
     /// triage.
     #[error("invalid precondition: {what}")]
     InvalidPrecondition { what: &'static str },
+    /// A public box proof reached its bounded read budget. Older nodes can
+    /// need extra reads to recover child labels missing from the stored tree.
+    #[error("box proof exceeded the node read limit")]
+    BoxProofReadLimit,
     /// Internal invariant we expected to hold has been observed to
     /// fail. Treat as a bug in this codebase, not as bad input or DB
     /// corruption. `what` is a static label so the operator-facing

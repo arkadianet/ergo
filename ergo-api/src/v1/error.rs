@@ -94,6 +94,8 @@ pub enum Reason {
     /// 400: the documented `unsupported_intent` shape flips 422→200
     /// additively as new intents ship, without ever changing meaning.
     UnsupportedIntent,
+    /// The requested proof exceeds the public route's state read budget.
+    BoxProofReadLimit,
     NotHotReloadable,
     NotVotable,
     OutOfRange,
@@ -301,7 +303,7 @@ impl Reason {
             OriginNotAllowed => StatusCode::FORBIDDEN,
 
             // 422 — well-formed but unsupported intent (additive path)
-            UnsupportedIntent => StatusCode::UNPROCESSABLE_ENTITY,
+            UnsupportedIntent | BoxProofReadLimit => StatusCode::UNPROCESSABLE_ENTITY,
 
             // 409 — subsystem-off (config) + state-conflict
             IndexerDisabled | IndexerSyncing | IndexerHalted | SubmitDisabled
@@ -509,7 +511,12 @@ mod tests {
                 "origin_not_allowed",
                 StatusCode::FORBIDDEN,
             ),
-            // unsupported intent (422)
+            // valid request that cannot be fulfilled (422)
+            (
+                BoxProofReadLimit,
+                "box_proof_read_limit",
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
             (
                 UnsupportedIntent,
                 "unsupported_intent",
@@ -665,9 +672,9 @@ mod tests {
     fn contract_covers_every_reason_once_no_duplicates() {
         use std::collections::BTreeSet;
         let rows = contract();
-        assert_eq!(rows.len(), 128, "expected 128 canonical reasons");
+        assert_eq!(rows.len(), 129, "expected 129 canonical reasons");
         let wires: BTreeSet<&str> = rows.iter().map(|(_, w, _)| *w).collect();
-        assert_eq!(wires.len(), 128, "wire strings must be unique");
+        assert_eq!(wires.len(), rows.len(), "wire strings must be unique");
     }
 
     /// The wallet daemon reads this reason by the protocol's name for it.

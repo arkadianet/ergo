@@ -43,6 +43,11 @@ pub(crate) fn chain_read_failed(error: ChainReadError) -> Response {
             "the chain store could not be read",
             "retry the request shortly",
         ),
+        ChainReadError::BoxProofReadLimit => v1_error(
+            Reason::BoxProofReadLimit,
+            "this proof needs too many state reads",
+            "request fewer boxes or use another node",
+        ),
         ChainReadError::Corrupt(detail) => block_unserialisable(detail),
     }
 }

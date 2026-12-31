@@ -18,38 +18,19 @@ use crate::snapshot::RecentBlocksCache;
 /// bound on the chain walk that builds it.
 const RECENT_BLOCKS_CAP: usize = 32;
 
-/// Return the recent-blocks tail for `tip_id`, reusing the cached `Arc`
-/// when the full-block tip is unchanged.
-///
-/// Walking the full-block ancestor chain (header parse + section reads)
-/// is too heavy to redo on every `sync_tick`; the tail only changes when
-/// the full-block tip advances, so we recompute only when `tip_id` differs
-/// from the cached entry and otherwise hand back the cached allocation.
-/// On a changed tip, reuse observations for immutable ancestors by header ID;
-/// only newly encountered canonical blocks require section parsing and sizing.
-/// Takes the cache and store as separate borrows (disjoint `NodeState`
-/// fields) so the call site can hold a `&mut` to the cache without aliasing
-/// the rest of `state`.
-///
-/// Caching keyed on `tip_id` alone (no per-tick section re-validation) is
-/// sound because a *committed* block is immutable: its header and sections
-/// never change once written, so a tail that was contiguous when cached stays
-/// correct until the tip advances. Re-reading all 32 sections every tick to
-/// detect post-commit corruption would reintroduce exactly the hot-path cost
-/// this cache exists to avoid; such corruption is an apply-path fault, not a
-/// dashboard concern.
+/// Return the recent-blocks tail. The block id fixes its contents, but
+/// `size_bytes` counts only sections still on disk. A configured proof suffix
+/// can cause the background sweep to remove a proof between two ticks, even
+/// at an unchanged tip. Remeasure only blocks the sweep has passed since
+/// their last observation. The usual tick does no section reads.
 ///
 /// `tip_id`/`tip_height` are the *committed* full-block tip (the caller reads
 /// it from `ChainStoreReader::committed_tip`), whose sections are durably
 /// stored, so the walk normally reaches it.
 ///
-/// The result is cached only when the tail is a *contiguous* run anchored at
-/// the tip — heights `tip, tip-1, tip-2, …` with no gaps. `build_recent_blocks`
-/// walks past a faulted ancestor section (leaving a gap) rather than
-/// truncating, and such a fault is usually transient; caching a gappy or
-/// tip-short tail would pin it until the next tip change. Requiring contiguity
-/// means a one-tick read fault recomputes next tick instead (cheap and brief),
-/// filling the tail back in once the section reads cleanly.
+/// Cache only a complete walk down to the cap, prune floor or genesis.
+/// A missing oldest block still leaves a contiguous prefix. Retaining the
+/// previous scan position retries that height on the next tick at this tip.
 pub(super) fn recent_blocks_for_tip(
     cache: &mut Option<RecentBlocksCache>,
     store: &StateBackendKind,
@@ -57,27 +38,30 @@ pub(super) fn recent_blocks_for_tip(
     tip_height: u32,
     network: NetworkPrefix,
 ) -> Arc<Vec<ApiRecentBlock>> {
+    let proof_scan = store.as_utxo().map_or(1, |s| s.ad_proof_scan_position());
+    let mut swept = 0..0;
     if let Some(c) = cache {
-        if c.tip_id == tip_id {
+        // A rollback can rewind the scan. In that case take a fresh reading.
+        swept = if proof_scan < c.proof_scan {
+            0..u32::MAX
+        } else {
+            c.proof_scan..proof_scan
+        };
+        if c.tip_id == tip_id
+            && (swept.is_empty() || !c.blocks.iter().any(|block| swept.contains(&block.height)))
+        {
+            c.proof_scan = proof_scan;
             return c.blocks.clone();
         }
     }
     let previous = cache.as_ref().map_or(&[][..], |c| c.blocks.as_slice());
-    let blocks = Arc::new(build_recent_blocks_reusing(
-        store, tip_id, tip_height, network, previous,
-    ));
-    // Contiguous-from-tip: `blocks[i]` must be height `tip_height - i`. This
-    // implies the tip itself was emitted (i = 0) and that no ancestor inside
-    // the window was skipped on a transient fault. An empty tail (tip block
-    // unreadable this tick) is therefore not cached — it retries next tick.
-    let contiguous = !blocks.is_empty()
-        && blocks
-            .iter()
-            .enumerate()
-            .all(|(i, b)| Some(b.height) == tip_height.checked_sub(i as u32));
-    if contiguous {
+    let (blocks, complete) =
+        build_recent_blocks_reusing(store, tip_id, tip_height, network, previous, swept);
+    let blocks = Arc::new(blocks);
+    if complete && !blocks.is_empty() {
         *cache = Some(RecentBlocksCache {
             tip_id,
+            proof_scan,
             blocks: blocks.clone(),
         });
     }
@@ -88,7 +72,7 @@ pub(super) fn recent_blocks_for_tip(
 /// committed (tip-cached) recent-blocks tail.
 ///
 /// The tip-keyed `recent_blocks` cache holds committed-state only — its
-/// `Arc` is reused across ticks until the full-block tip advances. The
+/// `Arc` is reused until the full-block tip advances or a proof expires. The
 /// first deliverer of a block, by contrast, is a live P2P observation
 /// that can be recorded AFTER the tip was cached, so it is merged in here
 /// at serve-build time rather than baked into the cache (which would pin a
@@ -138,7 +122,7 @@ fn decode_header_id(hex_id: &str) -> Option<[u8; 32]> {
 }
 
 /// Walk the canonical full-block chain backwards from the best full block,
-/// newest-first, building up to [`RECENT_BLOCKS_CAP`] entries.
+/// newest-first. Return the rows read and whether every expected height was read.
 ///
 /// The walk follows each header's `parent_id` rather than the best-*header*
 /// height index (`get_header_id_at_height`): a heavier header-only fork can
@@ -174,24 +158,26 @@ fn build_recent_blocks_reusing(
     tip_height: u32,
     network: NetworkPrefix,
     previous: &[ApiRecentBlock],
-) -> Vec<ApiRecentBlock> {
+    swept: std::ops::Range<u32>,
+) -> (Vec<ApiRecentBlock>, bool) {
     let mut out = Vec::new();
     if tip_height == 0 || store.as_utxo().is_none() {
-        return out; // no full block applied yet, or a non-UTXO backend
+        return (out, false); // no full block applied yet, or a non-UTXO backend
     }
     // Sections below the prune floor are evicted, or were never downloaded
     // when the node started from a snapshot. Their absence is expected.
-    let floor = store.read_minimal_full_block_height().unwrap_or_else(|e| {
-        tracing::warn!(error = %e, "recent_blocks: prune floor read failed");
-        1
-    });
+    let (floor, floor_known) = match store.read_minimal_full_block_height() {
+        Ok(height) => (height.max(1), true),
+        Err(e) => {
+            tracing::warn!(error = %e, "recent_blocks: prune floor read failed");
+            (1, false)
+        }
+    };
+    let expected = RECENT_BLOCKS_CAP.min(tip_height.saturating_sub(floor - 1) as usize);
     let sections = ChainStoreReader::new_from_db(store.db_arc());
     let mut id = tip_id;
     let mut height = tip_height;
-    for _ in 0..RECENT_BLOCKS_CAP {
-        if height < floor {
-            break;
-        }
+    for _ in 0..expected {
         // The header is the walk anchor: we need its `parent_id` to step
         // back, and an applied full block always retains its header. A
         // miss or parse fault here means we cannot continue the walk
@@ -216,7 +202,11 @@ fn build_recent_blocks_reusing(
         };
         let parent = *header.parent_id.as_bytes();
         let id_hex = hex::encode(id);
-        if let Some(cached) = previous.iter().find(|block| block.header_id == id_hex) {
+        if let Some(cached) = previous
+            .iter()
+            .find(|block| block.height == height && block.header_id == id_hex)
+            .filter(|_| !swept.contains(&height))
+        {
             out.push(cached.clone());
         } else if let Some(block) =
             try_recent_block(&sections, &id, height, &header, header_bytes.len(), network)
@@ -232,7 +222,9 @@ fn build_recent_blocks_reusing(
         id = parent;
         height -= 1;
     }
-    out
+    // Each step visits one height and can contribute at most one row.
+    let complete = floor_known && out.len() == expected;
+    (out, complete)
 }
 
 #[cfg(test)]
@@ -242,7 +234,7 @@ fn build_recent_blocks(
     tip_height: u32,
     network: NetworkPrefix,
 ) -> Vec<ApiRecentBlock> {
-    build_recent_blocks_reusing(store, tip_id, tip_height, network, &[])
+    build_recent_blocks_reusing(store, tip_id, tip_height, network, &[], 0..0).0
 }
 
 /// Build one recent-blocks entry from a parsed header plus its on-disk
@@ -663,11 +655,12 @@ mod tests {
         }
         store.write_minimal_full_block_height(3).unwrap();
         let store = StateBackendKind::Utxo(store);
-        let heights: Vec<u32> = build_recent_blocks(&store, parent, 4, NetworkPrefix::Mainnet)
-            .iter()
-            .map(|block| block.height)
-            .collect();
+        let mut cache = None;
+        let tail = recent_blocks_for_tip(&mut cache, &store, parent, 4, NetworkPrefix::Mainnet);
+        let heights: Vec<u32> = tail.iter().map(|block| block.height).collect();
         assert_eq!(heights, vec![4, 3]);
+        let next = recent_blocks_for_tip(&mut cache, &store, parent, 4, NetworkPrefix::Mainnet);
+        assert!(Arc::ptr_eq(&tail, &next));
     }
 
     /// The walk is bounded to `RECENT_BLOCKS_CAP` headers even when more
@@ -921,7 +914,7 @@ mod tests {
     }
 
     /// A transient fault on an *ancestor* section leaves a gap in the tail;
-    /// the contiguity guard refuses to cache it, so the next tick (same tip)
+    /// the completeness check refuses to cache it, so the next tick (same tip)
     /// recomputes and self-heals once the section reads cleanly — no tip
     /// advance required.
     #[test]

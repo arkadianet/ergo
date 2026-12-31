@@ -95,9 +95,8 @@ fn header_meta_or_default(
 /// path for the heartbeat above), one `get_header_meta` lookup each for
 /// the best-header and best-full-block tips, a priority-ordered mempool
 /// walk capped by `MempoolConfig::max_pool_size`, and the recent-blocks
-/// tail — which is cached by the full-block tip id and rebuilt only when
-/// the tip advances (`recent_blocks::recent_blocks_for_tip`), so steady-state
-/// ticks pay a single id comparison rather than 32 header + section reads.
+/// tail. Its cache tracks the full-block tip and AD proof cleanup so
+/// steady-state ticks need no additional section reads.
 pub(super) fn publish_snapshot(state: &mut NodeState, now: Instant) {
     let now_unix_ms = unix_now_ms();
     let bootstrap = bootstrap_panel::build_bootstrap_status(state, now_unix_ms);

@@ -122,6 +122,106 @@ fn node_without_ad_proofs_mines_serves_and_answers_without_them() {
 }
 
 #[test]
+fn recent_block_sizes_follow_the_removal_of_ad_proofs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut state, handle) = named_devnet_node(dir.path(), "sizes");
+    let blocks: Vec<_> = (0..4)
+        .map(|_| mine_and_apply(&mut state, &handle))
+        .collect();
+    let proof_len = |state: &NodeState, height: usize| {
+        let proof = ad_proof_section(state, blocks[height - 1]);
+        state
+            .store
+            .get_block_section(&proof)
+            .unwrap()
+            .unwrap()
+            .len() as u64
+    };
+    let sizes = |state: &NodeState| {
+        state
+            .recent_blocks_cache
+            .as_ref()
+            .unwrap()
+            .blocks
+            .iter()
+            .map(|b| (b.height, b.size_bytes))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    handle_sync_tick_at(&mut state, Instant::now());
+    let before = sizes(&state);
+    let proofs: Vec<_> = (1..=4).map(|h| proof_len(&state, h)).collect();
+    assert!(proofs.iter().all(|n| *n > 0));
+    set_suffix(&mut state, Some(1));
+    // Proofs at heights 1 and 2 leave the store without the tip moving.
+    handle_sync_tick_at(&mut state, Instant::now());
+    let same_tip = sizes(&state);
+    for h in 1..=4 {
+        let removed = if h < 3 { proofs[h as usize - 1] } else { 0 };
+        assert_eq!(same_tip[&h], before[&h] - removed, "height {h}");
+    }
+    // A new tip normally reuses its ancestors. Height 3 just lost its proof.
+    mine_and_apply(&mut state, &handle);
+    handle_sync_tick_at(&mut state, Instant::now());
+    let advanced = sizes(&state);
+    assert_eq!(advanced[&3], before[&3] - proofs[2]);
+    assert_eq!(advanced[&4], before[&4]);
+    assert_eq!(advanced[&2], same_tip[&2]);
+}
+
+#[test]
+fn recent_blocks_retry_the_oldest_height_after_a_proof_sweep() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut state, handle) = named_devnet_node(dir.path(), "retry");
+    let first = mine_and_apply(&mut state, &handle);
+    for _ in 2..=4 {
+        mine_and_apply(&mut state, &handle);
+    }
+    handle_sync_tick_at(&mut state, Instant::now());
+    let cached = state.recent_blocks_cache.as_ref().unwrap();
+    let original = cached.blocks.clone();
+    let scan = cached.proof_scan;
+    assert_eq!(original.len(), 4);
+    let proof = ad_proof_section(&state, first);
+    let proof_len = state
+        .store
+        .get_block_section(&proof)
+        .unwrap()
+        .unwrap()
+        .len() as u64;
+
+    // The sweep remeasures height 1 while its extension is unavailable.
+    // The remaining [4, 3, 2] is contiguous but incomplete.
+    let kind = ModifierTypeId::Extension.as_byte();
+    let (_, ids) = stored_inventory(&state, first)
+        .into_iter()
+        .find(|(ty, _)| *ty == kind)
+        .unwrap();
+    let id = ids[0];
+    let ext = state.store.get_block_section(&id).unwrap().unwrap();
+    assert!(state.store.delete_block_section(&id).unwrap());
+    set_suffix(&mut state, Some(2));
+    handle_sync_tick_at(&mut state, Instant::now());
+    assert!(!has_ad_proof(&state, first));
+    let retained = state.recent_blocks_cache.as_ref().unwrap();
+    assert_eq!(retained.proof_scan, scan);
+    assert!(std::sync::Arc::ptr_eq(&retained.blocks, &original));
+
+    state
+        .store
+        .store_block_section_typed(&id, &ext, kind)
+        .unwrap();
+    handle_sync_tick_at(&mut state, Instant::now());
+    let refreshed = state.recent_blocks_cache.as_ref().unwrap();
+    assert!(refreshed.proof_scan > scan);
+    assert_eq!(refreshed.blocks.len(), 4);
+    assert_eq!(refreshed.blocks[3].height, 1);
+    assert_eq!(
+        refreshed.blocks[3].size_bytes,
+        original[3].size_bytes - proof_len
+    );
+}
+
+#[test]
 fn ad_proofs_that_leave_the_suffix_are_removed_by_the_sync_tick() {
     let dir = tempfile::tempdir().unwrap();
     let (mut state, handle) = named_devnet_node(dir.path(), "node");

@@ -65,9 +65,7 @@ struct SnapshotNodes<'a> {
 impl SnapshotNodes<'_> {
     fn read(&mut self, id: NodeId) -> Result<AvlNode, StateError> {
         if self.reads == self.max_reads {
-            return Err(StateError::InternalInvariant {
-                what: "snapshot prover: too many nodes to read",
-            });
+            return Err(StateError::BoxProofReadLimit);
         }
         self.reads += 1;
         let bytes = self
@@ -244,7 +242,26 @@ mod tests {
         let (_, proof, reads) = prove(&snap, &ids, &none, &Default::default()).unwrap();
         let within = |max| prove_within(&snap, &ids, &none, &Default::default(), max);
         assert_eq!(within(reads).unwrap().1, proof);
-        assert!(within(reads - 1).is_err());
+        assert!(matches!(
+            within(reads - 1),
+            Err(StateError::BoxProofReadLimit)
+        ));
+    }
+
+    #[test]
+    fn legacy_sibling_reads_are_bounded_and_report_a_proof_limit() {
+        let (_tmp, store) = legacy_fixture(128);
+        let snap = store.committed_snapshot().unwrap().unwrap();
+        let ids = [key(42)];
+        let within = |max| prove_within(&snap, &ids, &Default::default(), &Default::default(), max);
+        // A single path fits. Recovering the missing labels of its siblings
+        // takes more reads, even if the exact same request is repeated.
+        for _ in 0..2 {
+            assert!(matches!(within(64), Err(StateError::BoxProofReadLimit)));
+        }
+        let (_, proof, reads) = within(512).unwrap();
+        assert!(reads > 64);
+        assert_eq!(proof, snap.prove_boxes(&ids).unwrap());
     }
 
     #[test]

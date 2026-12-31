@@ -97,6 +97,34 @@ pub struct Explanation {
     pub conditions: Vec<FailedCondition>,
     /// There are more than the limit allows.
     pub more: bool,
+    /// Only the result of the whole script is known.
+    pub whole_script: bool,
+}
+
+impl Explanation {
+    /// Show a known false result or evaluator error without executing any
+    /// part of the script. The printer bounds both work and output. Do not
+    /// infer which arm of a branch ran or which subexpression failed.
+    pub fn whole_script(tree: &ErgoTree, ctx: &ReductionContext<'_>, error: Option<&str>) -> Self {
+        let (text, _) = text::expression(
+            &tree.body,
+            &Names::default(),
+            &Place::default().names,
+            &tree.constants,
+            ctx,
+            EXPRESSION_CHARS,
+        );
+        Self {
+            conditions: vec![FailedCondition {
+                text,
+                values: Vec::new(),
+                path: Vec::new(),
+                error: error.map(str::to_owned),
+            }],
+            whole_script: true,
+            more: false,
+        }
+    }
 }
 
 /// Why there is no explanation.
@@ -318,6 +346,16 @@ impl<'t> Search<'_, 't> {
             Ok(_) => return Ok(Ok(None)),
             Err(error) => return Ok(Err(error)),
         };
+        Ok(Ok(self.resolve_callee(func, place, closure)))
+    }
+
+    /// Find the source of a function that has already been evaluated.
+    fn resolve_callee(
+        &self,
+        func: &'t Expr,
+        place: &Place,
+        closure: Rc<Closure>,
+    ) -> Option<Callee<'t>> {
         let (mut expr, mut names) = (func, place.names.clone());
         for _ in 0..4 {
             let Expr::Op(IrNode { payload, .. }) = expr else {
@@ -326,11 +364,11 @@ impl<'t> Search<'_, 't> {
             match payload {
                 Payload::FuncValue { body, .. } => {
                     let env = closure.captured_env.clone();
-                    return Ok(Ok(Some(Callee {
+                    return Some(Callee {
                         closure,
                         body,
                         place: Place { env, names },
-                    })));
+                    });
                 }
                 Payload::ValUse { id } => match self.names.definition(&names, *id) {
                     Some((rhs, defined_at)) => {
@@ -342,7 +380,7 @@ impl<'t> Search<'_, 't> {
                 _ => break,
             }
         }
-        Ok(Ok(None))
+        None
     }
 
     /// The place at which the body of `callee` runs for `arg`. The error is that
@@ -810,11 +848,14 @@ impl<'t> Search<'_, 't> {
                 Ok(_) => Ok(false),
             },
             (_, Payload::FuncApply { func, args }) => {
-                if self.descend(func, place)? {
-                    return Ok(true);
-                }
-                // A function takes one argument; it refuses more before it
-                // evaluates them.
+                // FuncApply checks the callee and arity before evaluating any
+                // argument. Resolving a closure's source is only needed later,
+                // when the failure could be in its body.
+                let closure = match self.eval(func, place)? {
+                    Err(error) => return self.find_failure(func, place, &error).map(|()| true),
+                    Ok(Value::Func(closure)) if closure.params.len() == args.len() => closure,
+                    Ok(_) => return Ok(false),
+                };
                 let [arg] = args.as_slice() else {
                     return Ok(false);
                 };
@@ -824,7 +865,7 @@ impl<'t> Search<'_, 't> {
                         return self.find_failure(arg, place, &error).map(|()| true);
                     }
                 };
-                let Ok(Some(callee)) = self.callee(func, place)? else {
+                let Some(callee) = self.resolve_callee(func, place, closure) else {
                     return Ok(false);
                 };
                 let name = self.short_name(arg, place);

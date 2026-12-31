@@ -287,6 +287,27 @@ pub(crate) async fn activity(
     }
 }
 
+#[derive(Serialize, ToSchema)]
+pub(crate) struct CredentialCheck {
+    authenticated: bool,
+}
+
+/// Check the supplied key without returning an id, scopes or key material.
+#[utoipa::path(get, path = "/api/v1/node/credentials/self", tag = "node",
+    responses((status = 200, description = "Active API key of any scope", body = CredentialCheck),
+        (status = 401, description = "Missing, invalid, revoked or unconfigured key", body = V1Error),
+        (status = 429, description = "Too many wrong keys", body = V1Error)),
+    security(("ApiKeyAuth" = [])))]
+pub(crate) async fn credential_self() -> Response {
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(CredentialCheck {
+            authenticated: true,
+        }),
+    )
+        .into_response()
+}
+
 #[utoipa::path(get, path = "/api/v1/node/credentials", tag = "node",
     responses((status = 200, description = "Named credential scopes and revocation flags; no hashes", body = Collection<crate::auth::CredentialInfo>)),
     security(("ApiKeyAuth" = [])))]

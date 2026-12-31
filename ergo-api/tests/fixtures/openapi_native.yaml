@@ -565,6 +565,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/V1Error'
+        '422':
+          description: The proof exceeds the state read limit (box_proof_read_limit)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1Error'
         '503':
           description: 'No UTXO set on this node (state_unavailable), chain reader unavailable; overloaded (Retry-After: 1) or shutting_down'
           content:
@@ -2213,6 +2219,33 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Collection_CredentialInfo'
+      security:
+      - ApiKeyAuth: []
+  /api/v1/node/credentials/self:
+    get:
+      tags:
+      - node
+      summary: Check the supplied key without returning an id, scopes or key material.
+      operationId: credential_self
+      responses:
+        '200':
+          description: Active API key of any scope
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CredentialCheck'
+        '401':
+          description: Missing, invalid, revoked or unconfigured key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1Error'
+        '429':
+          description: Too many wrong keys
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1Error'
       security:
       - ApiKeyAuth: []
   /api/v1/node/credentials/{id}:
@@ -7274,6 +7307,13 @@ components:
           - $ref: '#/components/schemas/SelfBoxDto'
           - type: 'null'
       additionalProperties: false
+    CredentialCheck:
+      type: object
+      required:
+      - authenticated
+      properties:
+        authenticated:
+          type: boolean
     CredentialInfo:
       type: object
       required:
@@ -8648,6 +8688,7 @@ components:
       - bad_encoding
       - unsupported_hash_algo
       - unsupported_intent
+      - box_proof_read_limit
       - not_hot_reloadable
       - not_votable
       - out_of_range

@@ -15,6 +15,12 @@ fn config(path: &std::path::Path) -> ergo_node::config::NodeConfig {
             revoked: false,
         },
         ScopedCredentialConfig {
+            id: "self".into(),
+            hash: ApiSecurity::hash_key(b"wallet-key"),
+            scopes: vec![CredentialScope::Wallet],
+            revoked: false,
+        },
+        ScopedCredentialConfig {
             id: "pool".into(),
             hash: ApiSecurity::hash_key(b"pool-key"),
             scopes: vec![CredentialScope::Mining],
@@ -60,6 +66,89 @@ async fn controls_are_authenticated_atomic_and_survive_restart_where_promised() 
             .unwrap()
             .status(),
         StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    let check_url = format!("{base}/api/v1/node/credentials/self");
+    for key in ["hello", "pool-key", "wallet-key", "observer-key"] {
+        let response = client
+            .get(&check_url)
+            .header("api_key", key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(
+            response.json::<Value>().await.unwrap(),
+            json!({"authenticated": true})
+        );
+    }
+    let wallet = |r: reqwest::RequestBuilder| r.header("api_key", "wallet-key");
+    let head = wallet(client.head(&check_url)).send().await.unwrap();
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(head.bytes().await.unwrap().len(), 0);
+    assert_eq!(
+        wallet(client.get(format!("{base}/api/v1/node/credentials")))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        wallet(client.delete(&check_url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    // DELETE on the literal GET path has the same query guard as DELETE by id.
+    let invalid = client
+        .delete(format!("{check_url}?limmit=1"))
+        .header("api_key", "hello")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        invalid.json::<Value>().await.unwrap()["error"]["reason"],
+        "invalid_params"
+    );
+    assert_eq!(
+        wallet(client.get(&check_url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    // The GET path must not shadow DELETE for a credential named "self".
+    assert_eq!(
+        client
+            .delete(&check_url)
+            .header("api_key", "hello")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        wallet(client.get(&check_url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        wallet(client.head(&check_url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
     );
 
     let config_url = format!("{base}/api/v1/node/config");
@@ -246,6 +335,14 @@ async fn controls_are_authenticated_atomic_and_survive_restart_where_promised() 
 
     let restarted = spawn_node(config(directory.path())).await;
     let base = format!("http://{}", restarted.api_addr.unwrap());
+    assert_eq!(
+        wallet(client.get(format!("{base}/api/v1/node/credentials/self")))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
     assert_eq!(
         client
             .get(format!("{base}/api/v1/node/config"))

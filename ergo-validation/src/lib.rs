@@ -109,6 +109,7 @@ pub mod test_helpers {
             &Default::default(),
             cx,
             Some((index, tree)),
+            None,
         )
     }
 

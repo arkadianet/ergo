@@ -171,15 +171,14 @@ pub struct DeliveryCounters {
     pub failed: u32,
 }
 
-/// Tip-keyed cache for the dashboard recent-blocks tail. The publisher
-/// recomputes the tail only when the full-block tip id changes; on every
-/// other `sync_tick` it hands back this cached `Arc` unchanged. See
-/// `node::snapshot_emit::recent_blocks::recent_blocks_for_tip`.
+/// The dashboard reuses this tail until the tip changes or the removal
+/// of expired AD proofs reaches a cached block.
 pub(crate) struct RecentBlocksCache {
     /// Full-block tip id the cached tail was built from.
     pub(crate) tip_id: [u8; 32],
-    /// Newest-first recent-blocks tail, shared with each snapshot built
-    /// while the tip is unchanged.
+    /// Position of AD proof cleanup when the sizes were measured.
+    pub(crate) proof_scan: u32,
+    /// Newest-first recent-blocks tail shared with snapshots.
     pub(crate) blocks: Arc<Vec<ApiRecentBlock>>,
 }
 

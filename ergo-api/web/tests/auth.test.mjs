@@ -57,7 +57,7 @@ test('auth_no_server_hash_shows_guidance_before_key_entry', async () => {
 test('auth_configured_valid_key_authorizes_and_clear_revokes', async () => {
   const { auth, guidance } = await setup('invalid.api-key');
   assert.equal(auth.authState(), 'none');
-  globalThis.fetch = async () => ({ status: 200, redirected: false, json: async () => ({}) });
+  globalThis.fetch = async () => ({ status: 200, redirected: false, json: async () => ({ authenticated: true }) });
   await auth.setApiKey('secret');
   assert.equal(auth.authState(), 'authorized');
   assert.equal(guidance.hidden, true);
@@ -76,9 +76,10 @@ test('auth_configured_wrong_key_retains_invalid_label', async () => {
 });
 
 test('auth_stale_or_unrelated_errors_do_not_relabel_key', async () => {
-  const { auth } = await setup('invalid.api-key');
-  globalThis.fetch = async () => ({ status: 200, redirected: false, json: async () => ({}) });
+  const { auth, chip } = await setup('invalid.api-key');
+  globalThis.fetch = async () => ({ status: 200, redirected: false, json: async () => ({ authenticated: true }) });
   await auth.setApiKey('current');
+  assert.match(chip.title, /scope/);
   auth.report(403, true, 'old', 'api-key-not-configured');
   assert.equal(auth.authState(), 'authorized');
   auth.report(403, true, 'current', 'private_key_export_disabled');
@@ -97,7 +98,7 @@ test('auth_key_change_during_probe_ignores_stale_configuration_response', async 
   });
   const pending = auth.setApiKey('old');
   await new Promise(setImmediate);
-  globalThis.fetch = async () => ({ status: 200, redirected: false, json: async () => ({}) });
+  globalThis.fetch = async () => ({ status: 200, redirected: false, json: async () => ({ authenticated: true }) });
   await auth.setApiKey('new');
   resolveBody({ reason: 'api-key-not-configured' });
   await pending;

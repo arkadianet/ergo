@@ -139,6 +139,28 @@ async fn a_list_that_cannot_be_proved_is_refused() {
 }
 
 #[tokio::test]
+async fn a_proof_over_the_read_limit_is_not_a_transient_outage() {
+    let chain = Arc::new(Chain {
+        answer: Some(Err(ChainReadError::BoxProofReadLimit)),
+        ..Default::default()
+    });
+    let ids = json!([hex_id(1)]);
+    for (path, request) in [(SCALA, ids.clone()), (NATIVE, json!({ "box_ids": ids }))] {
+        let (status, headers, body) = post(chain.clone(), path, &request.to_string()).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(!headers.contains_key("retry-after"));
+        assert!(!headers.contains_key(HEADER));
+        assert!(!body.to_string().contains("retry"));
+        if path == SCALA {
+            assert_eq!(body["error"], 422);
+            assert_eq!(body["reason"], "box-proof-read-limit");
+        } else {
+            assert_eq!(body["error"]["reason"], "box_proof_read_limit");
+        }
+    }
+}
+
+#[tokio::test]
 async fn without_a_readable_state_the_answer_is_503() {
     for answer in [Ok(None), Err(ChainReadError::Unavailable("disk".into()))] {
         let chain = Arc::new(Chain {

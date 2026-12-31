@@ -22,6 +22,39 @@ use crate::context::{ProtocolParams, TransactionContext};
 use crate::error::ValidationError;
 use crate::stored_box::read_state_box;
 
+/// Run the ordinary parsed transaction validator. Also keep the first
+/// refused input's actual result, if any, so reporting it costs no second
+/// reduction. `group_elements` must come from the same parse as `tx`, as for
+/// [`super::validate_transaction_parsed_with_group_elements`].
+pub fn validate_for_diagnosis(
+    tx: Transaction,
+    original_bytes: &[u8],
+    group_elements: &[[u8; 33]],
+    inputs: Vec<ErgoBox>,
+    data: Vec<ErgoBox>,
+    skip_scripts: bool,
+    cx: &mut super::TxValidationCtx<'_>,
+) -> (Result<(), ValidationError>, Option<InputOutcome>) {
+    let mut report = ScriptReport::default();
+    let result = super::validate_parsed(
+        tx,
+        original_bytes,
+        Some(group_elements),
+        inputs,
+        data,
+        skip_scripts,
+        &Default::default(),
+        cx,
+        Some(&mut report),
+    );
+    (result.map(drop), report.refused)
+}
+
+#[derive(Default)]
+pub(crate) struct ScriptReport {
+    pub(super) refused: Option<InputOutcome>,
+}
+
 /// Findings of one kind that are listed.
 const MAX_OF_ONE_KIND: usize = 20;
 /// Findings of all kinds that are listed; past it only the first of a kind is.

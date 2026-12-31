@@ -16,7 +16,7 @@ use ergo_sigma::evaluator::explain::{explain_script, ExplainLimits, Explanation,
 use ergo_sigma::evaluator::{EvalBox, EvalError, EvalHeader, ReductionContext};
 use ergo_sigma::reduce::{
     reduce_ergo_tree_with_context_and_cost, verify_spending_proof_with_context_and_cost,
-    VerifySpendingError,
+    verify_spending_proof_with_refusal, VerifySpendingError,
 };
 
 use super::storage_rent_check::{
@@ -88,15 +88,14 @@ pub fn pays_rent(
         )
 }
 
-/// What is known of an input's proof before its script is looked at.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Proof {
-    /// To be checked.
-    Check,
-    /// There is none yet, so what the script leaves to prove is the answer.
-    Absent,
-    /// Validation checked it, and refused.
-    Refused,
+impl InputOutcome {
+    pub(super) fn refused(left: SigmaBoolean, empty_proof: bool) -> Self {
+        match left {
+            SigmaBoolean::TrivialProp(false) => Self::ScriptFalse,
+            _ if empty_proof => Self::ProofMissing(left),
+            _ => Self::ProofWrong(left),
+        }
+    }
 }
 
 /// The evaluation contexts of the inputs of one transaction, built once.
@@ -206,30 +205,18 @@ impl<'a> EachInput<'a> {
         check_proof: bool,
         cost: &mut CostAccumulator,
     ) -> (InputOutcome, u64) {
-        let proof = if check_proof {
-            Proof::Check
-        } else {
-            Proof::Absent
-        };
         let before = cost.total_block_cost();
         let mut counted = None;
-        let outcome = self.outcome(index, proof, cost, &mut counted);
+        let outcome = self.outcome(index, check_proof, cost, &mut counted);
         let counted = counted.unwrap_or_else(|| cost.total_block_cost());
         (outcome, counted.saturating_sub(before))
-    }
-
-    /// What input `index` came to, given that validation refused its script or
-    /// proof: the script is reduced once more for what it leaves to prove, and
-    /// the proof is not checked a second time.
-    pub fn refusal(&self, index: usize, cost: &mut CostAccumulator) -> InputOutcome {
-        self.outcome(index, Proof::Refused, cost, &mut None)
     }
 
     /// `counted` is set where work follows that validation does not do.
     fn outcome(
         &self,
         index: usize,
-        state: Proof,
+        check_proof: bool,
         cost: &mut CostAccumulator,
         counted: &mut Option<u64>,
     ) -> InputOutcome {
@@ -276,22 +263,29 @@ impl<'a> EachInput<'a> {
                 script,
             }
         };
-        let mut bad_proof = None;
-        if state == Proof::Check {
-            match verify_spending_proof_with_context_and_cost(
+        if check_proof {
+            let mut left = None;
+            let verified = verify_spending_proof_with_refusal(
                 tree,
                 &proof.proof,
                 self.message,
                 &context,
                 cost,
-            ) {
-                Ok(true) => return InputOutcome::Verified,
-                Ok(false) => {}
-                // The script itself was fine; what it leaves to prove follows.
-                Err(error @ VerifySpendingError::Verification(_)) => bad_proof = Some(error),
-                Err(error) => return failed(error),
-            }
-            *counted = Some(cost.total_block_cost());
+                |p| left = Some(p),
+            );
+            return match verified {
+                Ok(true) => InputOutcome::Verified,
+                Err(
+                    error @ VerifySpendingError::Verification(
+                        ergo_sigma::verify::SigmaVerifyError::ProofLengthPolicy { .. },
+                    ),
+                ) => failed(error),
+                Ok(false) | Err(VerifySpendingError::Verification(_)) => InputOutcome::refused(
+                    left.expect("proof checked after reduction"),
+                    proof.proof.is_empty(),
+                ),
+                Err(error) => failed(error),
+            };
         }
         let start = cost.total_block_cost();
         let mut reduced = reduce_ergo_tree_with_context_and_cost(tree, &context, cost);
@@ -299,7 +293,7 @@ impl<'a> EachInput<'a> {
             reduced,
             Err(VerifySpendingError::Eval(EvalError::RuntimeException(_)))
         );
-        if failed_to_run && state == Proof::Absent {
+        if failed_to_run {
             // A script that validation accepts without running it, because a
             // later version replaced a rule it breaks, cannot be reduced. No
             // proof matters for it, so an empty one shows the acceptance.
@@ -322,7 +316,7 @@ impl<'a> EachInput<'a> {
                 Err(error) => reduced = Err(error),
             }
         }
-        if let (Ok(left), Proof::Absent) = (&reduced, state) {
+        if let Ok(left) = &reduced {
             // What checking the proof will cost.
             let proof = JitCost::from_jit_block_aligned(estimate_crypto_cost(left));
             if let Err(error) = cost.add(proof) {
@@ -330,18 +324,8 @@ impl<'a> EachInput<'a> {
             }
         }
         match reduced {
-            Ok(SigmaBoolean::TrivialProp(true)) if state == Proof::Absent => InputOutcome::Verified,
-            Ok(SigmaBoolean::TrivialProp(false)) => InputOutcome::ScriptFalse,
-            Ok(left) if proof.proof.is_empty() || state == Proof::Absent => {
-                InputOutcome::ProofMissing(left)
-            }
-            Ok(left) => match bad_proof.map(|e| classify_verify_error(e, index)) {
-                Some(error @ ValidationError::ScriptPolicy { .. }) => InputOutcome::Failed {
-                    error,
-                    script: None,
-                },
-                _ => InputOutcome::ProofWrong(left),
-            },
+            Ok(SigmaBoolean::TrivialProp(true)) => InputOutcome::Verified,
+            Ok(left) => InputOutcome::refused(left, true),
             Err(error) => failed(error),
         }
     }
@@ -366,6 +350,19 @@ impl<'a> EachInput<'a> {
             _ => return Err(NotExplained::NothingFound),
         };
         let tree = self.resolved[index].candidate.ergo_tree();
-        explain_script(tree, &self.context(index), real, cost, limits)
+        let ctx = self.context(index);
+        let explanation = explain_script(tree, &ctx, real, cost, limits);
+        // When the next charge would exceed the request budget, the result
+        // already obtained from validation still describes the whole script.
+        // Do not claim a false condition for a missing or invalid proof.
+        if matches!(explanation, Err(NotExplained::Budget))
+            && cost.remaining().is_some_and(|left| left.value() == 0)
+            && limits.max_conditions > 0
+            && std::time::Instant::now() < limits.deadline
+            && matches!(real, Ok(SigmaBoolean::TrivialProp(false)) | Err(_))
+        {
+            return Ok(Explanation::whole_script(tree, &ctx, real.err()));
+        }
+        explanation
     }
 }

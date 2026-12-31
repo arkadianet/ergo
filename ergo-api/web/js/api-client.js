@@ -232,11 +232,13 @@ async function ownVotes() {
 }
 
 async function getVotes() {
+  const key = getApiKey();
   const [votes, own] = await Promise.all([
     getJson('/api/v1/voting/votes'),
-    getApiKey() ? ownVotes() : null,
+    key ? ownVotes() : null,
   ]);
-  return votes && { ...votes, configured_votes: own };
+  // The public read can finish after the operator has changed or cleared the key.
+  return votes && { ...votes, configured_votes: key === getApiKey() ? own : null };
 }
 
 export const api = {

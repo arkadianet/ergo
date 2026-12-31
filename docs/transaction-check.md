@@ -205,9 +205,10 @@ full and takes it only if it pays more than another one there.
 
 ## How conditions are found
 
-The verdict comes from the node's validation. The explanation is a second
-evaluation beside it, which follows the false parts of the script down to the
-smallest ones: through `&&`, `||`, `allOf`, `anyOf`, `atLeast`, `if`, `forall`,
+The verdict comes from the node's validation. The check keeps the result of
+a failing input, including the proposition a missing or wrong proof must
+prove. With the remaining budget it follows the false parts of the script
+down to the smallest ones through `&&`, `||`, `allOf`, `anyOf`, `atLeast`, `if`, `forall`,
 `exists`, functions and `val`s, and through code that the script loads with
 `executeFromVar`. When an operation fails, it names that operation:
 
@@ -230,6 +231,10 @@ What to know when you read it:
 - Scripts need all boxes of the transaction. If one is unknown and the request
   does not bring its data, no script is evaluated, and `notes` says so.
 
+When the cost budget runs out during this search, a false script or an
+evaluation error can still be shown for the whole script. In that case
+`note` says so. The check does not guess which branch failed.
+
 If `explanation.available` is `false`, the script fails, but its condition
 could not be named; `note` has the reason.
 
@@ -238,9 +243,11 @@ could not be named; `note` has the reason.
 The check shares its cost and memory limits (`max_cost` and `max_eval_bytes`
 in [`[api.script]`](configuration.md#apiscript)), its worker slots and its rate limit
 with `/api/v1/script/*`. All scripts evaluated for one answer draw on one
-budget, explanations included. When it ends before the verdict, or a script
-needs more memory than `max_eval_bytes`, `valid` is `null`. A transaction may have 512 KiB; boxes and scripts are only looked at up
-to the size that this node's pool takes. Of a transaction larger than a block
+budget, explanations included. If the cost or memory limit stops evaluation,
+`valid` is `null` unless a network-rule violation already establishes that the
+transaction is invalid. In that case `valid` stays `false`. A transaction may
+have 512 KiB. Boxes and scripts are only checked up to the size that this
+node's pool takes. Of a transaction larger than a block
 only that is said. At most 8 inputs are explained, with 12 conditions each.
 
 The answer has a largest size, 256 KiB. `problems` has at most 20 problems of

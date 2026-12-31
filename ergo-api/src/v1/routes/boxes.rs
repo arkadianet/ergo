@@ -643,6 +643,7 @@ pub struct V1BoxPresence {
         (status = 200, description = "The proof, the state it belongs to and what it shows", body = V1BoxProofs),
         (status = 400, description = "Malformed box id", body = V1Error),
         (status = 413, description = "More than 200 ids (too_many_ids)", body = V1Error),
+        (status = 422, description = "The proof exceeds the state read limit (box_proof_read_limit)", body = V1Error),
         (status = 503, description = "No UTXO set on this node (state_unavailable), chain reader unavailable; overloaded (Retry-After: 1) or shutting_down", body = V1Error),
         (status = 504, description = "Read timed out (timeout)", body = V1Error),
     ),

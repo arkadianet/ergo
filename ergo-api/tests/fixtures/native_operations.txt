@@ -38,6 +38,7 @@ get /api/v1/mining/status
 get /api/v1/network/peers
 get /api/v1/node/config
 get /api/v1/node/credentials
+get /api/v1/node/credentials/self
 get /api/v1/node/host
 get /api/v1/node/info
 get /api/v1/node/liveness

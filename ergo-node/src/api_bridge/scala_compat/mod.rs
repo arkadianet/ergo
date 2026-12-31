@@ -1400,7 +1400,10 @@ impl NodeChainQuery for ScalaCompatBridge {
         else {
             return Ok(None);
         };
-        let proof = state.prove_boxes(box_ids).map_err(unavailable)?;
+        let proof = state.prove_boxes(box_ids).map_err(|error| match error {
+            ergo_state::store::StateError::BoxProofReadLimit => ChainReadError::BoxProofReadLimit,
+            other => unavailable(other),
+        })?;
         let present = box_ids
             .iter()
             .map(|id| Ok(state.lookup_box(id)?.is_some()))
