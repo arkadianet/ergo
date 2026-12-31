@@ -16,7 +16,7 @@ infrastructure.
 
 ## [Unreleased]
 
-## [0.18.3] - YYYY-MM-DD
+## [0.18.3] - 2026-12-31
 
 ### Added
 
