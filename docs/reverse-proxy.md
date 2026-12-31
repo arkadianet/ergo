@@ -93,7 +93,7 @@ Use SSH or a VPN for operator access. These stay public:
   use, disk space and database sizes, and `node/info` whether the node mines;
 - the addresses of your peers, in `/peers/all`, `/peers/connected`,
   `/api/v1/network/peers`;
-- script tools under `/api/v1/script`, unless you set `require_api_key` for them;
+- script tools under `/api/v1/script` and `/api/v1/transactions/check`, unless you set `require_api_key` for them;
 - the dashboard at `/`, without the figures that come from refused routes.
 
 To hide one of them, add a `location` that returns `403`.

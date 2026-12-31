@@ -4,7 +4,8 @@
 contract why the transaction fails. It lists everything that is wrong, not
 only the first thing, and for a script that is false it names the conditions
 that are false, with their values. Nothing is sent to the network and nothing
-is kept. No key is needed.
+is kept. No key is needed, unless `[api.script]
+require_api_key = true` is set.
 
 ```sh
 curl -s http://127.0.0.1:9099/api/v1/transactions/check -d @transaction.json

@@ -488,7 +488,7 @@ change authentication on the Scala-compatible `/script/p2sAddress` and
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `require_api_key` | bool | `false` | Require a configured API credential for all seven native script endpoints. When enabled without a configured hash, those endpoints fail closed. |
+| `require_api_key` | bool | `false` | Require a configured API credential for `/api/v1/script/*` and `/api/v1/transactions/check`, which run scripts the caller sends. When enabled without a configured hash, those endpoints fail closed. |
 | `max_cost` | u64 | `1000000` | Maximum native reduction cost; accepts `1..=8001091`. A request can lower the limit, and cannot raise it above this policy. Invalid values reject configuration even when the API is disabled. The default matches the reference node's default per-transaction cost limit; raise it to dry-run scripts that cost more. |
 | `max_eval_bytes` | u64 | `67108864` | Limit, in bytes, on the values one reduction may hold at a time (64 MiB). A collection that several values share counts once; a reduction above the limit answers `400 cost_limit`. Accepts `1024..=4294967296`. Applies only to the playground; block and mempool validation are not affected. |
 
