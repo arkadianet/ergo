@@ -1240,6 +1240,23 @@ impl NodeChainQuery for ScalaCompatBridge {
         .map_err(|e| ChainReadError::Corrupt(format!("pool output encode: {e}")))
     }
 
+    fn pool_output_boxes(&self) -> Result<Vec<ScalaOutput>, ChainReadError> {
+        let snap = self.handle.load();
+        let mut boxes = Vec::new();
+        for (id, bytes) in snap.pool_full_txs.iter() {
+            let tx = parse_pool_tx(bytes)
+                .and_then(|tx| encode_pool_tx(id, bytes, &tx))
+                .ok_or_else(|| {
+                    ChainReadError::Corrupt(format!(
+                        "pool transaction {} does not encode",
+                        hex::encode(id.as_bytes())
+                    ))
+                })?;
+            boxes.extend(tx.outputs);
+        }
+        Ok(boxes)
+    }
+
     fn pool_input_by_box_id(
         &self,
         box_id: &[u8; 32],

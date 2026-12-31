@@ -641,6 +641,15 @@ pub trait NodeChainQuery: Send + Sync {
         Ok(None)
     }
 
+    /// Every box the pooled transactions create, in pool order and, within a
+    /// transaction, in output order. The unconfirmed `outputs/byErgoTree`,
+    /// `outputs/byTokenId` and `outputs/byRegisters` routes filter this list
+    /// (`TransactionsApiRoute.scala:363-405`). A pool transaction that cannot
+    /// be encoded is an error, never skipped.
+    fn pool_output_boxes(&self) -> Result<Vec<ScalaOutput>, ChainReadError> {
+        Ok(Vec::new())
+    }
+
     /// `POST /transactions/unconfirmed/byTokenId` — pool txs that
     /// reference the supplied 32-byte token id in any output's
     /// `tokens` list. Bridge implementations should NOT chase

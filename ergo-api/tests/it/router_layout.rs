@@ -685,6 +685,36 @@ impl NodeChainQuery for StubCompat {
         )))
     }
 
+    /// Three pool boxes: `a1` and `a2` pay to script `aa01`, `c3` to `bb02`;
+    /// `a1` and `c3` hold token `11..`; `a1` and `a2` have register R4.
+    fn pool_output_boxes(&self) -> Result<Vec<ScalaOutput>, ChainReadError> {
+        let pool_box = |id: &str, tree: &str, token: bool, regs: &[(&str, &str)]| ScalaOutput {
+            box_id: id.repeat(32),
+            value: 1,
+            ergo_tree: tree.into(),
+            assets: if token {
+                vec![ScalaAsset {
+                    token_id: "11".repeat(32),
+                    amount: 5,
+                }]
+            } else {
+                Vec::new()
+            },
+            creation_height: 0,
+            additional_registers: regs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            transaction_id: "00".repeat(32),
+            index: 0,
+        };
+        Ok(vec![
+            pool_box("a1", "aa01", true, &[("R4", "0e01aa")]),
+            pool_box("a2", "aa01", false, &[("R4", "0e01aa"), ("R5", "0e01bb")]),
+            pool_box("c3", "bb02", true, &[]),
+        ])
+    }
+
     /// The pool creates the box `aa..` only; `ee..` cannot be encoded.
     fn pool_output_by_box_id(
         &self,
@@ -2697,6 +2727,118 @@ async fn pool_output_by_box_id_returns_the_pool_output() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["boxId"], "aa".repeat(32));
     assert_eq!(v["value"], 500_000_000u64);
+}
+
+async fn post_json(path: &str, body: &str) -> (StatusCode, serde_json::Value) {
+    let resp = build_compat_app()
+        .oneshot(
+            Request::builder()
+                .method(axum::http::Method::POST)
+                .uri(path)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or_default())
+}
+
+fn box_ids(v: &serde_json::Value) -> Vec<String> {
+    v.as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["boxId"].as_str().unwrap()[..2].to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn pool_outputs_by_ergo_tree_found_not_found_and_paged() {
+    let path = "/transactions/unconfirmed/outputs/byErgoTree";
+    let (s, v) = post_json(path, "\"aa01\"").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(box_ids(&v), ["a1", "a2"]);
+    assert_eq!(v[0]["ergoTree"], "aa01");
+    let (s, v) = post_json(path, "\"cc03\"").await;
+    assert_eq!((s, box_ids(&v)), (StatusCode::OK, Vec::<String>::new()));
+    let (_, v) = post_json(&format!("{path}?offset=1"), "\"aa01\"").await;
+    assert_eq!(box_ids(&v), ["a2"]);
+    let (_, v) = post_json(&format!("{path}?limit=1"), "\"aa01\"").await;
+    assert_eq!(box_ids(&v), ["a1"]);
+    let (_, v) = post_json(&format!("{path}?offset=5&limit=1"), "\"aa01\"").await;
+    assert!(box_ids(&v).is_empty());
+    let (_, v) = post_json(&format!("{path}?limit=0"), "\"aa01\"").await;
+    assert!(box_ids(&v).is_empty());
+    let (_, v) = post_json(&format!("{path}?offset=-1&limit=-1"), "\"aa01\"").await;
+    assert!(box_ids(&v).is_empty());
+    let (_, v) = post_json(&format!("{path}?offset=-1&limit=3"), "\"aa01\"").await;
+    assert_eq!(box_ids(&v), ["a1", "a2"]);
+}
+
+#[tokio::test]
+async fn pool_outputs_by_ergo_tree_rejects_bad_input() {
+    let path = "/transactions/unconfirmed/outputs/byErgoTree";
+    for body in ["12", "{}", "not json", ""] {
+        let (s, v) = post_json(path, body).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(v["error"], 400, "{body}");
+    }
+    let (s, _) = post_json(&format!("{path}?offset=x"), "\"aa01\"").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn pool_outputs_by_token_id_found_not_found_and_bad_id() {
+    let base = "/transactions/unconfirmed/outputs/byTokenId";
+    let (s, v) = json_get(build_compat_app(), &format!("{base}/{}", "11".repeat(32))).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(box_ids(&v), ["a1", "c3"]);
+    let (s, v) = json_get(build_compat_app(), &format!("{base}/{}", "22".repeat(32))).await;
+    assert_eq!((s, box_ids(&v)), (StatusCode::OK, Vec::<String>::new()));
+    for id in ["00", "zz", &"11".repeat(33)] {
+        let (s, v) = json_get(build_compat_app(), &format!("{base}/{id}")).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{id}");
+        assert_eq!(
+            v["detail"],
+            format!("tokenId {id} is invalid, it should be 64 chars long hex string")
+        );
+    }
+}
+
+#[tokio::test]
+async fn pool_outputs_by_registers_found_not_found_and_paged() {
+    let path = "/transactions/unconfirmed/outputs/byRegisters";
+    let (s, v) = post_json(path, r#"{"R4": "0e01aa"}"#).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(box_ids(&v), ["a1", "a2"]);
+    let (_, v) = post_json(path, r#"{"R4": "0e01aa", "R5": "0e01bb"}"#).await;
+    assert_eq!(box_ids(&v), ["a2"]);
+    let (s, v) = post_json(path, r#"{"R4": "0e01ff"}"#).await;
+    assert_eq!((s, box_ids(&v)), (StatusCode::OK, Vec::<String>::new()));
+    let (_, v) = post_json(&format!("{path}?offset=1&limit=1"), r#"{"R4": "0e01aa"}"#).await;
+    assert_eq!(box_ids(&v), ["a2"]);
+}
+
+#[tokio::test]
+async fn pool_outputs_by_registers_rejects_bad_input() {
+    let path = "/transactions/unconfirmed/outputs/byRegisters";
+    for body in [
+        "{}",
+        r#"{"R3": "0e01aa"}"#,
+        r#"{"R4": "zz"}"#,
+        r#"{"R4": ""}"#,
+        r#"{"R4": 1}"#,
+        r#""aa""#,
+        "nope",
+    ] {
+        let (s, v) = post_json(path, body).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(v["error"], 400, "{body}");
+    }
+    let (_, v) = post_json(path, "{}").await;
+    assert_eq!(v["detail"], "Registers filter cannot be empty");
 }
 
 #[tokio::test]

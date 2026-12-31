@@ -18,6 +18,10 @@ infrastructure.
 
 ## [0.18.3] - YYYY-MM-DD
 
+### Added
+
+- **`POST /transactions/unconfirmed/outputs/byErgoTree`, `GET /transactions/unconfirmed/outputs/byTokenId/{tokenId}` and `POST /transactions/unconfirmed/outputs/byRegisters`.** They answer the boxes that pooled transactions create, as a list in pool order. The two POST routes take `offset` (default 0) and `limit` (default 50); the token route is not paged. A body of the wrong type, a token id that is not 64 hex characters, and an empty or unreadable register map are `400`.
+
 ### Changed
 
 - **A node at the tip writes much less to the disk.** The node and its extra index now wait for the disk once in 8 blocks, not at every block. With mainnet blocks both together wrote about 8 MB per block instead of about 20. After a crash or a power cut the node goes back up to 8 blocks, fetches them again and sends their events and webhooks again. It starts as fast as before. After a clean shutdown nothing is repeated, and a block that this node mined is still on disk at once. With `--ibd-flush-interval 0` every block of the state is on disk at once, as before.

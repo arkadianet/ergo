@@ -466,6 +466,18 @@ pub(super) fn compat_read_router(
             get(crate::compat::handlers::pool_output_by_box_id_handler),
         )
         .route(
+            "/transactions/unconfirmed/outputs/byErgoTree",
+            post(crate::compat::handlers::pool_outputs_by_ergo_tree_handler),
+        )
+        .route(
+            "/transactions/unconfirmed/outputs/byTokenId/{token_id}",
+            get(crate::compat::handlers::pool_outputs_by_token_id_handler),
+        )
+        .route(
+            "/transactions/unconfirmed/outputs/byRegisters",
+            post(crate::compat::handlers::pool_outputs_by_registers_handler),
+        )
+        .route(
             "/transactions/unconfirmed/byTokenId",
             post(crate::compat::handlers::pool_txs_by_token_id_handler),
         )
