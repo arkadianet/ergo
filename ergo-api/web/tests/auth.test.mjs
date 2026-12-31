@@ -28,7 +28,7 @@ async function setup(reason) {
   const requests = [];
   globalThis.fetch = async (_url, options) => {
     requests.push(options);
-    return { status: 403, json: async () => ({ reason }) };
+    return { status: 403, redirected: false, json: async () => ({ reason }) };
   };
   const auth = await import('data:text/javascript;base64,' +
     Buffer.from(source + '\n// instance ' + instance++).toString('base64'));
@@ -57,11 +57,11 @@ test('auth_no_server_hash_shows_guidance_before_key_entry', async () => {
 test('auth_configured_valid_key_authorizes_and_clear_revokes', async () => {
   const { auth, guidance } = await setup('invalid.api-key');
   assert.equal(auth.authState(), 'none');
-  globalThis.fetch = async () => ({ status: 200 });
+  globalThis.fetch = async () => ({ status: 200, redirected: false, json: async () => ({}) });
   await auth.setApiKey('secret');
   assert.equal(auth.authState(), 'authorized');
   assert.equal(guidance.hidden, true);
-  globalThis.fetch = async () => ({ status: 403, json: async () => ({ reason: 'invalid.api-key' }) });
+  globalThis.fetch = async () => ({ status: 403, redirected: false, json: async () => ({ reason: 'invalid.api-key' }) });
   await auth.setApiKey('');
   assert.equal(auth.authState(), 'none');
 });
@@ -77,7 +77,7 @@ test('auth_configured_wrong_key_retains_invalid_label', async () => {
 
 test('auth_stale_or_unrelated_errors_do_not_relabel_key', async () => {
   const { auth } = await setup('invalid.api-key');
-  globalThis.fetch = async () => ({ status: 200 });
+  globalThis.fetch = async () => ({ status: 200, redirected: false, json: async () => ({}) });
   await auth.setApiKey('current');
   auth.report(403, true, 'old', 'api-key-not-configured');
   assert.equal(auth.authState(), 'authorized');
@@ -92,11 +92,12 @@ test('auth_key_change_during_probe_ignores_stale_configuration_response', async 
   let resolveBody;
   globalThis.fetch = async () => ({
     status: 403,
+    redirected: false,
     json: () => new Promise(resolve => { resolveBody = resolve; }),
   });
   const pending = auth.setApiKey('old');
   await new Promise(setImmediate);
-  globalThis.fetch = async () => ({ status: 200 });
+  globalThis.fetch = async () => ({ status: 200, redirected: false, json: async () => ({}) });
   await auth.setApiKey('new');
   resolveBody({ reason: 'api-key-not-configured' });
   await pending;
