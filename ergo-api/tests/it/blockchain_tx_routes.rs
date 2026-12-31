@@ -929,6 +929,7 @@ async fn tx_detail_looks_again_when_the_index_opens_during_the_lookup() {
     let indexer = StubIndexer {
         tx,
         opening: true.into(),
+        tip: None,
     };
     let mempool = Arc::new(ergo_api::traits::NoopMempoolView::new());
     let app = build_app_with_mempool_and_chain(indexer, mempool, chain);

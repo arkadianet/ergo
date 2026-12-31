@@ -275,6 +275,74 @@ pub(crate) fn indexing_the_tip(
         && indexer.health().is_ok_and(|health| !health.repair_pending)
 }
 
+/// Longest way back to the block a replaced branch started from. The node
+/// itself follows no deeper reorganization.
+const MAX_BRANCH: u32 = 1_024;
+
+/// The header id of the applied chain at `height`; `None` above its tip.
+/// `Err(None)`: this node adapter does not say.
+fn applied_id(
+    chain: &dyn crate::compat::NodeChainQuery,
+    height: u32,
+) -> Result<Option<String>, Option<String>> {
+    let found = chain
+        .applied_chain_at_heights(&[height])
+        .map_err(|error| Some(error.to_string()))?
+        .ok_or(None)?;
+    Ok(found.blocks.into_iter().next().and_then(|(_, id)| id))
+}
+
+/// Up to which height the index holds blocks of the applied chain. That is all
+/// it holds (`u32::MAX`), except while it follows a reorganization: then the
+/// blocks above are of the branch that was replaced, and so is what the index
+/// says of them. Ask after reading from the index, not before.
+pub(crate) fn agreed_height(
+    indexer: &dyn IndexerQuery,
+    chain: Option<&dyn crate::compat::NodeChainQuery>,
+) -> Result<u32, String> {
+    let Some(chain) = chain else {
+        return Ok(u32::MAX);
+    };
+    let (height, id) = match indexer.indexed_tip() {
+        Ok(Some(tip)) => tip,
+        Ok(None) => return Ok(u32::MAX),
+        // Then nothing was read from it either.
+        Err(error) if error.is_store_unavailable() => return Ok(u32::MAX),
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut height = u32::try_from(height).unwrap_or(u32::MAX);
+    let mut id = hex::encode(id.as_bytes());
+    for walked in 0..MAX_BRANCH {
+        match applied_id(chain, height) {
+            Ok(Some(applied)) if applied == id => {
+                return Ok(if walked == 0 { u32::MAX } else { height });
+            }
+            Ok(_) => {}
+            Err(None) => return Ok(u32::MAX),
+            Err(Some(error)) => return Err(error),
+        }
+        let header = chain.try_header_by_id(&id).map_err(|e| e.to_string())?;
+        match header {
+            Some(header) if height > 1 => {
+                id = header.parent_id;
+                height -= 1;
+            }
+            _ => break,
+        }
+    }
+    Ok(0)
+}
+
+/// The refusal of what the index says of a block at `height` when that block
+/// is of a replaced branch.
+fn replaced(state: &BlockchainState, height: i32) -> Option<Response> {
+    match agreed_height(state.indexer.as_ref(), state.chain.as_deref()) {
+        Ok(agreed) if u32::try_from(height).unwrap_or(0) <= agreed => None,
+        Ok(_) => Some(syncing_envelope(state)),
+        Err(detail) => Some(internal_error(&detail)),
+    }
+}
+
 /// Seconds after which a refused read is worth another try.
 const SYNC_RETRY_SECS: u64 = 1;
 const MIGRATION_RETRY_SECS: u64 = 30;

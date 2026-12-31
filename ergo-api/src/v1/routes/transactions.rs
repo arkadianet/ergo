@@ -75,9 +75,14 @@ pub async fn tx_by_id(State(state): State<V1State>, Path(tx_id_hex): Path<String
         .run(ReadLane::Point, move || {
             // The index wins over a pool entry with the same id. What it holds
             // is right also while it is still catching up.
+            let mut replaced = false;
             let unopened = match indexed_tx(&state, &tx_id) {
                 Indexed::Answer(answer) => return answer,
                 Indexed::Absent => false,
+                Indexed::Replaced => {
+                    replaced = true;
+                    false
+                }
                 Indexed::NotOpen => true,
             };
 
@@ -93,14 +98,21 @@ pub async fn tx_by_id(State(state): State<V1State>, Path(tx_id_hex): Path<String
                 };
             }
 
+            // Its block was replaced, and where it goes is not known yet.
+            if replaced {
+                return super::following_a_reorganization();
+            }
+
             // Not found counts only with an index that knows every block.
             if let Err(unusable) = state.indexer() {
                 return *unusable;
             }
             // It opened since the lookup above, so that one says nothing.
             if unopened {
-                if let Indexed::Answer(answer) = indexed_tx(&state, &tx_id) {
-                    return answer;
+                match indexed_tx(&state, &tx_id) {
+                    Indexed::Answer(answer) => return answer,
+                    Indexed::Replaced => return super::following_a_reorganization(),
+                    Indexed::Absent | Indexed::NotOpen => {}
                 }
             }
             if let Some(not_yet) = state.may_be_in_the_newest_block() {
@@ -265,6 +277,8 @@ enum Indexed {
     Absent,
     /// There is no index, or its store is not open yet.
     NotOpen,
+    /// It is in a block that a reorganization replaced.
+    Replaced,
 }
 
 fn indexed_tx(state: &V1State, tx_id: &TxId) -> Indexed {
@@ -277,6 +291,11 @@ fn indexed_tx(state: &V1State, tx_id: &TxId) -> Indexed {
         Err(error) if error.is_store_unavailable() => return Indexed::NotOpen,
         Err(error) => return Indexed::Answer(crate::v1::routes::indexer_read_failed(error)),
     };
+    match state.agreed_height(indexer.as_ref()) {
+        Ok(agreed) if u32::try_from(tx.height).unwrap_or(0) > agreed => return Indexed::Replaced,
+        Ok(_) => {}
+        Err(response) => return Indexed::Answer(*response),
+    }
     Indexed::Answer(
         match build_indexed_tx_response(&state.blockchain_state(indexer), &tx) {
             Ok(resp) => {

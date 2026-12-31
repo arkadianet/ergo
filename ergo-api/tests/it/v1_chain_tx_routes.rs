@@ -277,6 +277,52 @@ impl NodeChainQuery for StubChain {
     }
 }
 
+/// The chain right after a reorganization of one block: `block_id()` replaced
+/// the block `ee..` at `HEIGHT`, below which both branches are the same.
+struct ReorganizedChain;
+impl NodeChainQuery for ReorganizedChain {
+    fn applied_chain_at_heights(
+        &self,
+        heights: &[u32],
+    ) -> Result<
+        Option<ergo_rest_json::mining_inspection::MiningAppliedChainJson>,
+        ergo_api::compat::ChainReadError,
+    > {
+        use ergo_rest_json::mining_inspection::{MiningAppliedChainJson, MiningChainTipJson};
+        let id = |height: u32| match height {
+            HEIGHT => Some(block_id()),
+            height if height < HEIGHT => Some(format!("{height:064x}")),
+            _ => None,
+        };
+        Ok(Some(MiningAppliedChainJson {
+            tip: MiningChainTipJson {
+                height: HEIGHT,
+                block_id: block_id(),
+            },
+            blocks: heights
+                .iter()
+                .map(|height| (*height, id(*height)))
+                .collect(),
+        }))
+    }
+    fn info(&self) -> ergo_api::compat::types::ScalaInfo {
+        unreachable!()
+    }
+    /// The best headers are of a third branch, whose blocks have not come.
+    fn header_ids_at_height(&self, _height: u32) -> Vec<String> {
+        vec!["dd".repeat(32)]
+    }
+    fn full_block_by_id(&self, _header_id_hex: &str) -> Option<ScalaFullBlock> {
+        None
+    }
+    fn header_by_id(&self, header_id_hex: &str) -> Option<ScalaHeader> {
+        Some(ScalaHeader {
+            id: header_id_hex.to_owned(),
+            ..scala_header()
+        })
+    }
+}
+
 /// Headers dense at every height `1..=HEIGHT` (per-height synthetic ids), but
 /// a body only at `HEIGHT` — models a node whose older block bodies are
 /// pruned/missing while the header chain stays complete.
@@ -1083,8 +1129,15 @@ pub(crate) struct StubIndexer {
     pub(crate) tx: IndexedErgoTransaction,
     /// The store opens after the first transaction lookup.
     pub(crate) opening: std::sync::atomic::AtomicBool,
+    /// Header id of the block at `HEIGHT` the index stands at.
+    pub(crate) tip: Option<[u8; 32]>,
 }
 impl IndexerQuery for StubIndexer {
+    fn indexed_tip(&self) -> Result<Option<(u64, BoxId)>, IndexerReadError> {
+        Ok(self
+            .tip
+            .map(|id| (u64::from(HEIGHT), BoxId::from_bytes(id))))
+    }
     fn indexed_height(&self) -> u64 {
         self.tx.height.max(0) as u64
     }
@@ -1327,6 +1380,7 @@ async fn status_confirmed_reports_inclusion_height() {
         indexer: Some(Arc::new(StubIndexer {
             tx: confirmed_tx_fixture(),
             opening: false.into(),
+            tip: None,
         })),
         ..Deps::default()
     };
@@ -1352,6 +1406,41 @@ async fn status_unknown_id_is_a_200_unknown() {
     assert_eq!(body["tx_id"], id);
 }
 
+/// While the index still stands at a replaced block, a transaction of that
+/// block is not called confirmed; one below the fork is, in the block that
+/// holds it, whatever the best header says.
+#[tokio::test]
+async fn a_transaction_of_a_replaced_block_is_not_confirmed() {
+    let deps = |below: i32, tip: [u8; 32]| {
+        let mut tx = confirmed_tx_fixture();
+        tx.height -= below;
+        Deps {
+            chain: Some(Arc::new(ReorganizedChain)),
+            indexer: Some(Arc::new(StubIndexer {
+                tx,
+                opening: false.into(),
+                tip: Some(tip),
+            })),
+            ..Deps::default()
+        }
+    };
+    let new: [u8; 32] = hex::decode(block_id()).unwrap().try_into().unwrap();
+    for path in ["", "/status"] {
+        let uri = format!("/api/v1/transactions/{}{path}", "2a".repeat(32));
+        let (status, body) = get(deps(0, [0xee; 32]), &uri).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path} {body}");
+        assert_eq!(reason(&body), "overloaded");
+        for (below, tip, header) in [
+            (1, [0xee; 32], format!("{:064x}", HEIGHT - 1)),
+            (0, new, block_id()),
+        ] {
+            let (status, body) = get(deps(below, tip), &uri).await;
+            assert_eq!(status, StatusCode::OK, "{path} {body}");
+            assert_eq!(body["header_id"], header);
+        }
+    }
+}
+
 /// The transaction left the pool with a block the index has not taken in yet:
 /// neither "unknown" nor "not found" is true of it.
 #[tokio::test]
@@ -1364,6 +1453,7 @@ async fn a_transaction_of_the_newest_block_is_not_called_unknown() {
                 indexer: Some(Arc::new(StubIndexer {
                     tx,
                     opening: false.into(),
+                    tip: None,
                 })),
                 ..Deps::default()
             }
@@ -1598,4 +1688,32 @@ async fn chain_block_transactions_header_read_failure_is_503_not_null_height() {
         &format!("/api/v1/chain/blocks/{}/transactions", block_id()),
     )
     .await;
+}
+
+/// A request heavier than the bucket is served from a full one and empties it,
+/// so nothing is out of reach of a client that waits, and nothing is cheap.
+#[tokio::test]
+async fn the_heaviest_request_takes_the_whole_budget() {
+    let app = app(Deps::default());
+    let ids = format!("[{}]", vec![format!("\"{}\"", block_id()); 200].join(","));
+    let ask = |method, uri: &str, body: String| {
+        let from = ConnectInfo(SocketAddr::from(([203, 0, 113, 9], 40_000)));
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .header(axum::http::header::CONTENT_LENGTH, body.len())
+            .extension(from);
+        app.clone().oneshot(request.body(Body::from(body)).unwrap())
+    };
+    let blocks = "/api/v1/chain/blocks/by-ids";
+    let served = ask(Method::POST, blocks, ids.clone()).await.unwrap();
+    assert_eq!(served.status(), StatusCode::OK);
+    let refused = ask(Method::POST, blocks, ids).await.unwrap();
+    assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+    let headers = ask(Method::GET, "/api/v1/chain/headers", String::new());
+    assert_eq!(
+        headers.await.unwrap().status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
 }

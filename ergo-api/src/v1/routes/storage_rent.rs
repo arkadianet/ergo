@@ -224,6 +224,9 @@ pub async fn storage_rent(
                     )
                 }
             };
+            if let Some(refusal) = state.index_is_replaced(idx.as_ref()) {
+                return refusal;
+            }
             let items = entries.into_iter().map(rent_box).collect();
             let next_cursor = last.map(|(creation_height, global_index)| {
                 encode_cursor(&RentCursor {

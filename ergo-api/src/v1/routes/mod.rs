@@ -48,6 +48,7 @@ use crate::v1::blocking::ReadLane;
 use crate::v1::cursor::{decode_opt_cursor, encode_cursor, Page as CursorPage};
 use crate::v1::error::{v1_error, Reason};
 use crate::v1::governor::{governor_mw, Governor, RouteClass};
+use crate::v1::query_names::known_names_only;
 
 /// Shared state for the `chain/*` + `transactions/*` route group.
 ///
@@ -157,18 +158,31 @@ impl V1State {
             IndexerStatus::Syncing | IndexerStatus::CaughtUp
         ) && indexer.indexed_height() < tip
             && self.indexing_the_tip(indexer.as_ref());
-        indexing.then(|| {
-            let mut response = v1_error(
-                Reason::Overloaded,
-                "the extra index is taking in the newest block",
-                "retry in a second",
-            );
-            response.headers_mut().insert(
-                axum::http::header::RETRY_AFTER,
-                axum::http::HeaderValue::from_static("1"),
-            );
-            response
+        indexing.then(|| not_yet("the extra index is taking in the newest block"))
+    }
+
+    /// Up to which height the index holds the blocks this node has applied, see
+    /// [`crate::blockchain::agreed_height`]. A database read, for a blocking
+    /// thread, and after the reads it is about.
+    fn agreed_height(&self, indexer: &dyn IndexerQuery) -> Result<u32, Box<Response>> {
+        crate::blockchain::agreed_height(indexer, self.chain.as_deref()).map_err(|detail| {
+            tracing::warn!(%detail, "v1 index and chain could not be compared");
+            Box::new(v1_error(
+                Reason::InternalError,
+                "the chain store could not be read",
+                "retry the request shortly",
+            ))
         })
+    }
+
+    /// The refusal of a list while the index follows a reorganization: it holds
+    /// boxes that a replaced block created and lacks those it spent.
+    fn index_is_replaced(&self, indexer: &dyn IndexerQuery) -> Option<Response> {
+        match self.agreed_height(indexer) {
+            Ok(u32::MAX) => None,
+            Ok(_) => Some(following_a_reorganization()),
+            Err(response) => Some(*response),
+        }
     }
 
     /// The per-height emission schedule, or `503 state_unavailable` when the
@@ -348,108 +362,114 @@ pub(super) fn index_page(limit: u32, next: Option<u64>) -> CursorPage {
 /// same per-IP budget. No key is needed:
 /// the governor bounds these routes, not auth.
 pub fn v1_router(state: V1State, governor: Arc<Governor>) -> Router {
-    let cheap: Router<V1State> = Router::new()
-        .route("/api/v1/boxes/{box_id}", get(boxes::box_by_id))
-        .route("/api/v1/tokens/{token_id}", get(tokens::token_by_id))
-        .route("/api/v1/mempool/summary", get(mempool::summary))
-        .route("/api/v1/diagnostics", get(diagnostics::composite))
-        .route("/api/v1/diagnostics/reorgs", get(diagnostics::reorgs))
-        .route("/api/v1/events", get(crate::v1::realtime::history::events))
-        .route("/api/v1/indexer/status", get(indexer_status))
-        .route_layer(axum::middleware::from_fn_with_state(
-            governor.state(RouteClass::CheapRead),
-            governor_mw,
-        ));
+    let cheap: Router<V1State> = known_names_only(
+        Router::new()
+            .route("/api/v1/boxes/{box_id}", get(boxes::box_by_id))
+            .route("/api/v1/tokens/{token_id}", get(tokens::token_by_id))
+            .route("/api/v1/mempool/summary", get(mempool::summary))
+            .route("/api/v1/diagnostics", get(diagnostics::composite))
+            .route("/api/v1/diagnostics/reorgs", get(diagnostics::reorgs))
+            .route("/api/v1/events", get(crate::v1::realtime::history::events))
+            .route("/api/v1/indexer/status", get(indexer_status)),
+    )
+    .route_layer(axum::middleware::from_fn_with_state(
+        governor.state(RouteClass::CheapRead),
+        governor_mw,
+    ));
 
-    let heavy: Router<V1State> = Router::new()
-        .route(
-            "/api/v1/events/replay",
-            get(crate::v1::realtime::history::replay),
-        )
-        .route("/api/v1/chain/blocks", get(chain::list_blocks))
-        .route("/api/v1/chain/blocks/by-ids", post(chain::blocks_by_ids))
-        .route("/api/v1/chain/blocks/{header_id}", get(chain::block_by_id))
-        .route(
-            "/api/v1/chain/blocks/{header_id}/transactions",
-            get(chain::block_transactions),
-        )
-        .route("/api/v1/chain/headers", get(chain::list_headers))
-        .route(
-            "/api/v1/chain/headers/{header_id}",
-            get(chain::header_by_id),
-        )
-        .route(
-            "/api/v1/chain/proofs/{header_id}",
-            get(chain::block_ad_proofs),
-        )
-        .route(
-            "/api/v1/chain/proofs/{header_id}/transactions/{tx_id}",
-            get(chain::proof_for_tx),
-        )
-        .route("/api/v1/transactions/{tx_id}", get(transactions::tx_by_id))
-        .route("/api/v1/transactions/{tx_id}/status", get(tx_intel::status))
-        .route("/api/v1/mempool/transactions", get(mempool::transactions))
-        .route(
-            "/api/v1/mempool/transactions/{tx_id}",
-            get(mempool::transaction_by_id),
-        )
-        .route("/api/v1/mempool/fee-histogram", get(mempool::fee_histogram))
-        .route("/api/v1/mempool/fee-estimate", get(mempool::fee_estimate))
-        .route("/api/v1/boxes/decode", post(decode::decode_off_chain_box))
-        .route(
-            "/api/v1/boxes/by-address/{address}",
-            get(boxes::boxes_by_address),
-        )
-        .route(
-            "/api/v1/boxes/by-ergo-tree",
-            post(boxes::boxes_by_ergo_tree),
-        )
-        .route("/api/v1/boxes/proofs", post(boxes::box_proofs))
-        .route(
-            "/api/v1/boxes/by-template/{template_hash}",
-            get(boxes::boxes_by_template),
-        )
-        .route(
-            "/api/v1/boxes/by-token/{token_id}",
-            get(boxes::boxes_by_token),
-        )
-        .route(
-            "/api/v1/boxes/storage-rent",
-            get(storage_rent::storage_rent),
-        )
-        .route(
-            "/api/v1/tokens/{token_id}/holders",
-            get(tokens::token_holders),
-        )
-        .route(
-            "/api/v1/addresses/{address}/balance",
-            get(addresses::balance),
-        )
-        .route(
-            "/api/v1/addresses/{address}/transactions",
-            get(addresses::transactions),
-        )
-        .route("/api/v1/stats/supply", get(stats::supply))
-        .route("/api/v1/stats/difficulty", get(stats::difficulty))
-        .route("/api/v1/stats/fees", get(stats::fees))
-        .route_layer(axum::middleware::from_fn_with_state(
-            governor.state(RouteClass::HeavyRead),
-            governor_mw,
-        ));
+    let heavy: Router<V1State> = known_names_only(
+        Router::new()
+            .route(
+                "/api/v1/events/replay",
+                get(crate::v1::realtime::history::replay),
+            )
+            .route("/api/v1/chain/blocks", get(chain::list_blocks))
+            .route("/api/v1/chain/blocks/by-ids", post(chain::blocks_by_ids))
+            .route("/api/v1/chain/blocks/{header_id}", get(chain::block_by_id))
+            .route(
+                "/api/v1/chain/blocks/{header_id}/transactions",
+                get(chain::block_transactions),
+            )
+            .route("/api/v1/chain/headers", get(chain::list_headers))
+            .route(
+                "/api/v1/chain/headers/{header_id}",
+                get(chain::header_by_id),
+            )
+            .route(
+                "/api/v1/chain/proofs/{header_id}",
+                get(chain::block_ad_proofs),
+            )
+            .route(
+                "/api/v1/chain/proofs/{header_id}/transactions/{tx_id}",
+                get(chain::proof_for_tx),
+            )
+            .route("/api/v1/transactions/{tx_id}", get(transactions::tx_by_id))
+            .route("/api/v1/transactions/{tx_id}/status", get(tx_intel::status))
+            .route("/api/v1/mempool/transactions", get(mempool::transactions))
+            .route(
+                "/api/v1/mempool/transactions/{tx_id}",
+                get(mempool::transaction_by_id),
+            )
+            .route("/api/v1/mempool/fee-histogram", get(mempool::fee_histogram))
+            .route("/api/v1/mempool/fee-estimate", get(mempool::fee_estimate))
+            .route("/api/v1/boxes/decode", post(decode::decode_off_chain_box))
+            .route(
+                "/api/v1/boxes/by-address/{address}",
+                get(boxes::boxes_by_address),
+            )
+            .route(
+                "/api/v1/boxes/by-ergo-tree",
+                post(boxes::boxes_by_ergo_tree),
+            )
+            .route("/api/v1/boxes/proofs", post(boxes::box_proofs))
+            .route(
+                "/api/v1/boxes/by-template/{template_hash}",
+                get(boxes::boxes_by_template),
+            )
+            .route(
+                "/api/v1/boxes/by-token/{token_id}",
+                get(boxes::boxes_by_token),
+            )
+            .route(
+                "/api/v1/boxes/storage-rent",
+                get(storage_rent::storage_rent),
+            )
+            .route(
+                "/api/v1/tokens/{token_id}/holders",
+                get(tokens::token_holders),
+            )
+            .route(
+                "/api/v1/addresses/{address}/balance",
+                get(addresses::balance),
+            )
+            .route(
+                "/api/v1/addresses/{address}/transactions",
+                get(addresses::transactions),
+            )
+            .route("/api/v1/stats/supply", get(stats::supply))
+            .route("/api/v1/stats/difficulty", get(stats::difficulty))
+            .route("/api/v1/stats/fees", get(stats::fees)),
+    )
+    .route_layer(axum::middleware::from_fn_with_state(
+        governor.state(RouteClass::HeavyRead),
+        governor_mw,
+    ));
 
-    let compute: Router<V1State> = Router::new()
-        .route("/api/v1/transactions/build", post(tx_intel::build))
-        .route("/api/v1/transactions/submit", post(transactions::submit))
-        .route_layer(axum::middleware::from_fn_with_state(
-            governor.state(RouteClass::Compute),
-            governor_mw,
-        ));
+    let compute: Router<V1State> = known_names_only(
+        Router::new()
+            .route("/api/v1/transactions/build", post(tx_intel::build))
+            .route("/api/v1/transactions/submit", post(transactions::submit)),
+    )
+    .route_layer(axum::middleware::from_fn_with_state(
+        governor.state(RouteClass::Compute),
+        governor_mw,
+    ));
 
     // A WebSocket is a long-lived connection, not a read: its cost is bounded
     // by the connection limits checked before the upgrade and by the limits of
     // each socket.
     let realtime: Router<V1State> =
-        Router::new().route("/api/v1/ws", get(crate::v1::realtime::ws_handler));
+        known_names_only(Router::new().route("/api/v1/ws", get(crate::v1::realtime::ws_handler)));
 
     heavy
         .merge(cheap)
@@ -510,6 +530,20 @@ fn render_indexer_status(state: &V1State, indexer: &Arc<dyn IndexerQuery>) -> Re
         },
     })
     .into_response()
+}
+
+/// `503` that is over in a moment.
+fn not_yet(message: &str) -> Response {
+    let mut response = v1_error(Reason::Overloaded, message, "retry in a second");
+    response.headers_mut().insert(
+        axum::http::header::RETRY_AFTER,
+        axum::http::HeaderValue::from_static("1"),
+    );
+    response
+}
+
+pub(super) fn following_a_reorganization() -> Response {
+    not_yet("the extra index is following a reorganization")
 }
 
 fn indexer_disabled() -> Response {

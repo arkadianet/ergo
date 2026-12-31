@@ -109,6 +109,9 @@ pub async fn balance(State(state): State<V1State>, Path(address): Path<String>) 
                 },
                 Err(error) => return super::indexer_read_failed(error),
             };
+            if let Some(refusal) = state.index_is_replaced(idx.as_ref()) {
+                return refusal;
+            }
             let unconfirmed = balance_entry_from_info(unconfirmed_balance_for_tree(
                 state.mempool.as_ref(),
                 &tree_hash,
@@ -177,6 +180,9 @@ pub async fn transactions(
                 Ok(part) => part,
                 Err(error) => return crate::v1::routes::indexer_read_failed(error),
             };
+            if let Some(refusal) = state.index_is_replaced(idx.as_ref()) {
+                return refusal;
+            }
             // Building tx summaries resolves inputs via the chain reader — but only when
             // there ARE txs; an empty result is authoritative from the index and needs
             // no chain. Guard the non-empty case so a missing reader is an honest

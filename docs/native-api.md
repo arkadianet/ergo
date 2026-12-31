@@ -83,7 +83,9 @@ from it: 400 for a wrong request, 401 without a valid `api_key`, 404 for an
 unknown thing (`box_not_found`), 409 for something switched off (`*_disabled`)
 or an extra index that is not ready (`indexer_syncing`),
 429 with `Retry-After` for too many requests, 503 for something not available at
-the moment, 504 for a timeout.
+the moment, 504 for a timeout. After a reorganization the extra index stands at a
+replaced block for a moment; until it has followed, what it says of that block is
+`503 overloaded` with `Retry-After: 1`, not an answer that is no longer true.
 
 ## Access
 

@@ -260,6 +260,9 @@ pub async fn token_holders(
                 Ok(count) => count,
                 Err(error) => return super::indexer_read_failed(error),
             };
+            if let Some(refusal) = state.index_is_replaced(idx.as_ref()) {
+                return refusal;
+            }
             let total = scan.circulating.max(1);
             let start = after.as_ref().map_or(0, |(amount, address)| {
                 scan.holders

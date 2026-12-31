@@ -1,6 +1,6 @@
 use crate::status::IndexerStatus;
 use crate::types::{IndexedErgoBox, IndexedErgoTransaction};
-use crate::{BoxId, TemplateHash, TokenId, TreeHash, TxId};
+use crate::{BoxId, HeaderId, TemplateHash, TokenId, TreeHash, TxId};
 
 /// Page descriptor matching Scala's `(offset, limit)` paging
 /// (`BlockchainApiRoute.scala:41`). `MaxItems = 16384` per route is
@@ -124,6 +124,12 @@ pub trait IndexerQuery: Send + Sync + 'static {
     /// the real meta reads.
     fn health(&self) -> Result<IndexerHealthDto, IndexerReadError> {
         Ok(IndexerHealthDto::default())
+    }
+
+    /// The block the index stands at: height and header id. `None` before the
+    /// first one, and where it is not known (default impl, for fixtures).
+    fn indexed_tip(&self) -> Result<Option<(u64, HeaderId)>, IndexerReadError> {
+        Ok(None)
     }
 
     /// Convenience wrapper for non-router callers (metrics, logs,

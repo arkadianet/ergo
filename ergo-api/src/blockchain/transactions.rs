@@ -82,6 +82,9 @@ pub async fn tx_by_index_handler(
 }
 
 fn render_indexed_tx(state: &BlockchainState, tx: &IndexedErgoTransaction) -> Response {
+    if let Some(refusal) = super::replaced(state, tx.height) {
+        return refusal;
+    }
     match build_indexed_tx_response(state, tx) {
         Ok(resp) => Json(resp).into_response(),
         Err(detail) => internal_error(&detail),
@@ -114,11 +117,14 @@ pub(crate) fn build_indexed_tx_response(
         return Err(format!("tx height is negative: {height}"));
     }
     let height_u32 = height as u32;
-    let header_ids = chain.header_ids_at_height(height_u32);
-    let block_id = header_ids
-        .into_iter()
-        .next()
-        .ok_or_else(|| format!("no canonical header at indexed tx height {height_u32}"))?;
+    // The index follows the applied chain. The best header there can already be
+    // of another branch, whose blocks are still to come.
+    let block_id = match super::applied_id(chain.as_ref(), height_u32) {
+        Ok(applied) => applied,
+        Err(None) => chain.header_ids_at_height(height_u32).into_iter().next(),
+        Err(Some(error)) => return Err(error),
+    }
+    .ok_or_else(|| format!("no canonical header at indexed tx height {height_u32}"))?;
     let header = chain.header_by_id(&block_id).ok_or_else(|| {
         format!("header {block_id} missing despite indexed tx at height {height_u32}")
     })?;

@@ -449,6 +449,14 @@ impl IndexerQuery for IndexerHandle {
         })
     }
 
+    fn indexed_tip(&self) -> Result<Option<(u64, crate::HeaderId)>, IndexerReadError> {
+        self.read(|| {
+            let reader = self.query_store()?.page_reader().map_err(read_error)?;
+            let meta = reader.read_meta().map_err(read_error)?;
+            Ok(meta.indexed_header_id.map(|id| (meta.indexed_height, id)))
+        })
+    }
+
     fn box_by_id(&self, id: &BoxId) -> Result<Option<IndexedBoxDto>, IndexerReadError> {
         self.read(|| self.query_store()?.read_box(id).map_err(read_error))
     }

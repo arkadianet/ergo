@@ -225,6 +225,9 @@ async fn render_box_page(
                 Ok(part) => part,
                 Err(error) => return super::indexer_read_failed(error),
             };
+            if let Some(refusal) = state.index_is_replaced(idx.as_ref()) {
+                return refusal;
+            }
             match project_boxes(&state, part.rows, decode) {
                 Ok(items) => Json(Collection {
                     items,
@@ -269,7 +272,8 @@ enum SurvivorScanError {
 
 /// Up to `limit` rows after `after` that `keep` lets through, from as many
 /// reads as that takes, within `scan_budget` inspected entries. `next` resumes
-/// after the last row, or after the last entry looked at when that is further.
+/// after the last row. It is there when another row follows, or when the budget
+/// ended before that was known.
 fn confirmed_survivors<T>(
     mut after: Option<u64>,
     limit: u32,
@@ -283,13 +287,13 @@ fn confirmed_survivors<T>(
     let mut work = scan_budget.max(limit.saturating_add(1));
     let mut ask = limit;
     loop {
-        let part = fetch(after, ask, work).map_err(|error| {
-            if error.is_scan_limit() {
-                SurvivorScanError::WorkLimit
-            } else {
-                SurvivorScanError::Read(error)
-            }
-        })?;
+        let full = kept.len() as u64 == u64::from(limit);
+        let part = match fetch(after, ask, work) {
+            Ok(part) => part,
+            Err(error) if error.is_scan_limit() && full => return Ok((kept, after)),
+            Err(error) if error.is_scan_limit() => return Err(SurvivorScanError::WorkLimit),
+            Err(error) => return Err(SurvivorScanError::Read(error)),
+        };
         for row in part.rows {
             if !keep(&row) {
                 continue;
@@ -303,13 +307,15 @@ fn confirmed_survivors<T>(
         let Some(next) = part.next else {
             return Ok((kept, None));
         };
-        if kept.len() as u64 == u64::from(limit) {
-            return Ok((kept, Some(next)));
-        }
         after = Some(next);
         work = work.saturating_sub(part.scanned);
         if work == 0 {
-            return Err(SurvivorScanError::WorkLimit);
+            let full = kept.len() as u64 == u64::from(limit);
+            return if full {
+                Ok((kept, after))
+            } else {
+                Err(SurvivorScanError::WorkLimit)
+            };
         }
         // Many dropped rows in a row are not worth a read each.
         ask = ask.saturating_mul(2).min(work);
@@ -375,19 +381,24 @@ async fn render_unspent_page(
             let room = if pool_first { size - pool.len() } else { size };
             let mut next_c = after.c;
             let mut confirmed = Vec::new();
-            // A full page of pool boxes still says whether confirmed ones follow.
-            let found = confirmed_survivors(
-                after.c,
-                room.max(1) as u32,
-                scan_budget,
-                |after, rows, work| idx.boxes_after(owner, true, after, rows, dir, work),
-                |b| b.global_index.unsigned_abs(),
-                |b| match b.box_data.box_id() {
-                    Ok(id) => !exclude_spent || !state.mempool.is_spent_by_pool(&id),
-                    // Kept, so that the projection answers for it.
-                    Err(_) => true,
-                },
-            );
+            // A page full of pool boxes needs the confirmed ones only to say
+            // whether any follow.
+            let found = if room == 0 && more {
+                Ok((Vec::new(), after.c))
+            } else {
+                confirmed_survivors(
+                    after.c,
+                    room.max(1) as u32,
+                    scan_budget,
+                    |after, rows, work| idx.boxes_after(owner, true, after, rows, dir, work),
+                    |b| b.global_index.unsigned_abs(),
+                    |b| match b.box_data.box_id() {
+                        Ok(id) => !exclude_spent || !state.mempool.is_spent_by_pool(&id),
+                        // Kept, so that the projection answers for it.
+                        Err(_) => true,
+                    },
+                )
+            };
             match found {
                 Ok((rows, next)) if room > 0 => {
                     let last = rows.last().map(|b| b.global_index.unsigned_abs());
@@ -395,7 +406,9 @@ async fn render_unspent_page(
                     more |= next.is_some();
                     confirmed = rows;
                 }
-                Ok((rows, next)) => more |= !rows.is_empty() || next.is_some(),
+                Ok((rows, _)) => more |= !rows.is_empty(),
+                // The next page finds out.
+                Err(SurvivorScanError::WorkLimit) if room == 0 => more = true,
                 Err(SurvivorScanError::WorkLimit) => return scan_budget_exceeded(),
                 Err(SurvivorScanError::Read(error)) => return super::indexer_read_failed(error),
             }
@@ -412,6 +425,9 @@ async fn render_unspent_page(
             } else {
                 confirmed.into_iter().chain(pool).collect()
             };
+            if let Some(refusal) = state.index_is_replaced(idx.as_ref()) {
+                return refusal;
+            }
             match project_boxes(&state, rows, decode) {
                 Ok(items) => {
                     let next_cursor = more.then(|| {
@@ -497,6 +513,12 @@ pub async fn box_by_id(
         .run(ReadLane::Point, move || match idx.try_box_by_id(&box_id) {
             Err(error) => super::indexer_read_failed(error),
             Ok(Some(b)) => {
+                let newest = b.inclusion_height.max(b.spending_height.unwrap_or(0));
+                match state.agreed_height(idx.as_ref()) {
+                    Ok(agreed) if u32::try_from(newest).unwrap_or(0) <= agreed => {}
+                    Ok(_) => return super::following_a_reorganization(),
+                    Err(response) => return *response,
+                }
                 let best = state.read.sync().best_full_block_height;
                 match v1box_from_indexed_box(state.network, &b, best, q.decode.unwrap_or(false)) {
                     Ok(v) => Json(v).into_response(),
@@ -844,6 +866,17 @@ mod tests {
         assert_eq!((rows, next), (vec![2, 4, 6], Some(6)));
         let (rows, next) = PLAIN.page(Some(96), 3, 100, |n| n % 2 == 0).unwrap();
         assert_eq!((rows, next), (vec![98, 100], None));
+    }
+
+    /// Behind a full page only rows the pool spends are left.
+    #[test]
+    fn no_cursor_leads_to_an_empty_page() {
+        let (rows, next) = PLAIN.page(Some(90), 3, 100, |n| *n <= 93).unwrap();
+        assert_eq!((rows, next), (vec![91, 92, 93], None));
+        // The budget ends before that is known: the page is there all the same.
+        let (rows, next) = PLAIN.page(None, 3, 20, |n| *n <= 3).unwrap();
+        assert_eq!(rows, [1, 2, 3]);
+        assert!(next.is_some());
     }
 
     #[test]

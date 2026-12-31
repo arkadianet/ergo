@@ -56,12 +56,25 @@ fn halted() -> Arc<dyn IndexerQuery> {
 // ----- harness ------------------------------------------------------------
 
 fn app(indexer: Option<Arc<dyn IndexerQuery>>) -> Router {
-    let mempool: Arc<dyn MempoolView> = Arc::new(NoopMempoolView::new());
+    app_with(
+        indexer,
+        None,
+        Arc::new(NoopMempoolView::new()),
+        Default::default(),
+    )
+}
+
+fn app_with(
+    indexer: Option<Arc<dyn IndexerQuery>>,
+    chain: Option<Arc<dyn ergo_api::compat::NodeChainQuery>>,
+    mempool: Arc<dyn MempoolView>,
+    limits: ergo_api::resource_limits::ApiResourceLimits,
+) -> Router {
     let state = V1State {
         chain_params: None,
         blocking: ergo_api::v1::BlockingReads::new(Default::default()).unwrap(),
         read: Arc::new(StubRead),
-        chain: None,
+        chain,
         indexer,
         submit: None,
         wallet_chain: None,
@@ -70,7 +83,7 @@ fn app(indexer: Option<Arc<dyn IndexerQuery>>) -> Router {
         mempool_depth: Arc::new(ergo_api::v1::MempoolDepthRing::new()),
         emission: None,
         realtime: None,
-        resource_limits: Default::default(),
+        resource_limits: Arc::new(std::sync::RwLock::new(limits)),
         network: NetworkPrefix::Mainnet,
     };
     let governor =
@@ -604,5 +617,208 @@ async fn a_new_block_does_not_move_the_next_page() {
         let (status, body) = get(Some(index.clone()), &uri).await;
         assert_eq!(status, StatusCode::OK, "{list} {body}");
         assert_eq!(shown(&body), expected.map(String::as_str), "{list}");
+    }
+}
+
+struct PoolOf(std::collections::HashMap<ergo_indexer_types::BoxId, ergo_ser::ergo_box::ErgoBox>);
+impl MempoolView for PoolOf {
+    fn is_spent_by_pool(&self, _: &ergo_indexer_types::BoxId) -> bool {
+        false
+    }
+    fn pool_spending_tx(&self, _: &ergo_indexer_types::BoxId) -> Option<ergo_indexer_types::TxId> {
+        None
+    }
+    fn pool_outputs(
+        &self,
+    ) -> Arc<std::collections::HashMap<ergo_indexer_types::BoxId, ergo_ser::ergo_box::ErgoBox>>
+    {
+        Arc::new(self.0.clone())
+    }
+}
+
+/// The pool fills the page, so the confirmed boxes, all spent and more than may
+/// be scanned, are not asked. The page after them says that it is too much.
+#[tokio::test]
+async fn a_page_full_of_pool_boxes_needs_no_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = ergo_indexer::IndexerStore::open(&dir.path().join("index.redb")).unwrap();
+    let handle = IndexerHandle::with_store(store, HEIGHT as u64);
+    handle.set_status(IndexerStatus::CaughtUp);
+    let created = payments(6, 1);
+    let mut spending = payments(1, 11);
+    spending[0].inputs = created.iter().map(|tx| spend(only_output(tx))).collect();
+    spending[0].output_candidates[0] = ergo_ser::ergo_box::ErgoBoxCandidate::new(
+        1_000_000,
+        ergo_ser::ergo_tree::read_ergo_tree(&mut ergo_primitives::reader::VlqReader::new(
+            &hex::decode("10010101d17300").unwrap(),
+        ))
+        .unwrap(),
+        1,
+        vec![],
+        ergo_ser::register::AdditionalRegisters::empty(),
+    )
+    .unwrap();
+    let mut meta = ergo_indexer::IndexerMeta::empty();
+    for (height, transactions) in [(1, &created), (2, &spending)] {
+        let block = ergo_indexer::IndexerBlock {
+            height,
+            header_id: ergo_primitives::digest::Digest32::from_bytes([height as u8; 32]),
+            transactions,
+        };
+        meta = ergo_indexer::apply_block(&handle.store().unwrap(), &meta, &block).unwrap();
+    }
+    let pool = payments(3, 21).into_iter().map(|tx| {
+        let id = only_output(&tx);
+        let made = ergo_ser::ergo_box::ErgoBox {
+            candidate: tx.output_candidates[0].clone(),
+            transaction_id: ergo_ser::transaction::transaction_id(&tx).unwrap(),
+            index: 0,
+        };
+        (id, made)
+    });
+    let limits = ergo_api::resource_limits::ApiResourceLimits {
+        max_filtered_scan_rows: 1,
+        ..Default::default()
+    };
+    let app = app_with(
+        Some(Arc::new(handle)),
+        None,
+        Arc::new(PoolOf(pool.collect())),
+        limits,
+    );
+    let uri = format!(
+        "/api/v1/boxes/by-address/{}?state=unspent&include_unconfirmed=true&limit=",
+        mainnet_address()
+    );
+    for (limit, expected) in [
+        (2, StatusCode::OK),
+        (3, StatusCode::OK),
+        (4, StatusCode::PAYLOAD_TOO_LARGE),
+    ] {
+        let (status, body) = send(
+            app.clone(),
+            Method::GET,
+            &format!("{uri}{limit}"),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(status, expected, "{limit} {body}");
+        if status == StatusCode::OK {
+            assert_eq!(body["items"].as_array().unwrap().len(), limit);
+            assert_eq!(body["page"]["has_more"], true);
+        }
+    }
+}
+
+/// The chain after block `02..` at height 2 was replaced by `09..`.
+struct ReorganizedChain;
+impl ergo_api::compat::NodeChainQuery for ReorganizedChain {
+    fn applied_chain_at_heights(
+        &self,
+        heights: &[u32],
+    ) -> Result<
+        Option<ergo_rest_json::mining_inspection::MiningAppliedChainJson>,
+        ergo_api::compat::ChainReadError,
+    > {
+        use ergo_rest_json::mining_inspection::{MiningAppliedChainJson, MiningChainTipJson};
+        let id = |height| match height {
+            1 => Some("01".repeat(32)),
+            2 => Some("09".repeat(32)),
+            _ => None,
+        };
+        Ok(Some(MiningAppliedChainJson {
+            tip: MiningChainTipJson {
+                height: 2,
+                block_id: "09".repeat(32),
+            },
+            blocks: heights
+                .iter()
+                .map(|height| (*height, id(*height)))
+                .collect(),
+        }))
+    }
+    fn info(&self) -> ergo_api::compat::types::ScalaInfo {
+        unreachable!()
+    }
+    fn header_ids_at_height(&self, _: u32) -> Vec<String> {
+        Vec::new()
+    }
+    fn full_block_by_id(&self, _: &str) -> Option<ergo_rest_json::types::ScalaFullBlock> {
+        None
+    }
+    fn header_by_id(&self, id: &str) -> Option<ergo_api::compat::types::ScalaHeader> {
+        assert_eq!(id, "02".repeat(32));
+        Some(ergo_api::compat::types::ScalaHeader {
+            parent_id: "01".repeat(32),
+            ..crate::v1_light_stats_diag_routes::scala_header(2)
+        })
+    }
+}
+
+/// What the index holds of a replaced block is no answer: neither the boxes it
+/// created, nor that it spent one. Boxes it did not touch are.
+#[tokio::test]
+async fn an_index_at_a_replaced_block_asks_for_patience() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = ergo_indexer::IndexerStore::open(&dir.path().join("index.redb")).unwrap();
+    let handle = IndexerHandle::with_store(store, HEIGHT as u64);
+    handle.set_status(IndexerStatus::CaughtUp);
+    let created = payments(2, 1);
+    let mut replaced = payments(1, 11);
+    replaced[0].inputs = vec![spend(only_output(&created[1]))];
+    let mut meta = ergo_indexer::IndexerMeta::empty();
+    for (height, transactions) in [(1, &created), (2, &replaced)] {
+        let block = ergo_indexer::IndexerBlock {
+            height,
+            header_id: ergo_primitives::digest::Digest32::from_bytes([height as u8; 32]),
+            transactions,
+        };
+        meta = ergo_indexer::apply_block(&handle.store().unwrap(), &meta, &block).unwrap();
+    }
+    let app = app_with(
+        Some(Arc::new(handle)),
+        Some(Arc::new(ReorganizedChain)),
+        Arc::new(NoopMempoolView::new()),
+        Default::default(),
+    );
+    let id = |tx| hex::encode(only_output(tx).as_bytes());
+    let address = mainnet_address();
+    for (path, expected) in [
+        (format!("boxes/{}", id(&created[0])), StatusCode::OK),
+        (
+            format!("boxes/{}", id(&created[1])),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            format!("boxes/{}", id(&replaced[0])),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            format!("boxes/by-address/{address}"),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            format!("boxes/by-address/{address}?state=unspent"),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            format!("addresses/{address}/balance"),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            format!("addresses/{address}/transactions"),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            format!("tokens/{}/holders", "01".repeat(32)),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+    ] {
+        let uri = format!("/api/v1/{path}");
+        let (status, body) = send(app.clone(), Method::GET, &uri, Body::empty()).await;
+        assert_eq!(status, expected, "{path} {body}");
+        if status != StatusCode::OK {
+            assert_eq!(reason(&body), "overloaded", "{path}");
+        }
     }
 }

@@ -39,7 +39,7 @@ fn id(n: u32) -> String {
     format!("{n:064x}")
 }
 
-fn scala_header(height: u32) -> ScalaHeader {
+pub(crate) fn scala_header(height: u32) -> ScalaHeader {
     ScalaHeader {
         extension_id: id(0xe1),
         difficulty: "1200000".to_string(),
