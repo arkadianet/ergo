@@ -590,9 +590,10 @@ fn old_directory(blocks: u32) -> (tempfile::TempDir, PathBuf, [u8; 33]) {
         {
             let mut undo = write.open_table(crate::store::UNDO_LOG).unwrap();
             let key = |id: [u8; 32]| [&blocks.to_be_bytes()[..], &id].concat();
-            let old = undo.remove(&*key(header_id(blocks, 0))).unwrap();
-            let row = old.unwrap().value().to_vec();
-            undo.insert(&*key(id), &*row).unwrap();
+            let old = key(header_id(blocks, 0));
+            let row = crate::store::undo::read_undo(&undo, &old).unwrap();
+            // One row, as versions before 0.20 stored it.
+            undo.insert(&*key(id), &*row.unwrap()).unwrap();
         }
         write.commit().unwrap();
     }

@@ -80,6 +80,8 @@ struct CommitState {
     /// far. Strictly monotonic on success — independent of block height,
     /// so it remains correct across rollback / reorg branch swaps.
     committed_count: u64,
+    /// The highest count that a caller has waited for.
+    wanted_count: u64,
     /// `committed_count` after the commit in progress. Readers can see its
     /// blocks shortly before they are counted.
     begun_count: u64,
@@ -158,6 +160,12 @@ impl CommitWatch {
     fn record_begun(&self, n: u64) {
         let mut state = self.take_lock();
         state.begun_count = state.committed_count + n;
+    }
+
+    /// Whether a caller waits for jobs that are not committed.
+    fn is_wanted(&self) -> bool {
+        let state = self.take_lock();
+        state.wanted_count > state.committed_count
     }
 
     /// The number of jobs a durable commit would surely cover, if readers can
@@ -244,6 +252,7 @@ impl CommitWatch {
     /// so the barrier never lies.
     fn wait_for(&self, target_count: u64) -> Result<(), (u32, String)> {
         let mut s = self.take_lock();
+        s.wanted_count = s.wanted_count.max(target_count);
         loop {
             if let Some((h, e)) = &s.error {
                 return Err((*h, e.clone()));
@@ -582,6 +591,10 @@ pub(crate) const MAX_BATCH_BLOCKS: usize = 50;
 /// are more than a small part of it, the cache writes them to the disk for
 /// nothing.
 const CACHE_BYTES_PER_BATCH_NODE: usize = 2 << 10;
+
+/// See [`PersistPipeline::wait_for_more`].
+const BLOCKS_WORTH_WAITING_FOR: usize = 16;
+const MAX_WAIT_FOR_BLOCKS: Duration = Duration::from_millis(500);
 
 /// Rows of the table that held the state tree before 0.20 to remove with one
 /// commit. The 6.3 million of mainnet take about 1,600 commits.
@@ -954,6 +967,24 @@ impl PersistPipeline {
         );
     }
 
+    /// While the node syncs, give the next blocks a moment to come along. Each
+    /// commit writes some pages whatever is in it, and a node that several
+    /// blocks change is written once. A caller that waits ends this.
+    fn wait_for_more(rx: &Receiver<PersistJob>, watch: &CommitWatch, batch: &mut Vec<PersistJob>) {
+        let started = Instant::now();
+        while batch.len() < BLOCKS_WORTH_WAITING_FOR
+            && started.elapsed() < MAX_WAIT_FOR_BLOCKS
+            && !batch.last().is_some_and(|job| job.durable)
+            && !watch.is_wanted()
+        {
+            match rx.recv_timeout(Duration::from_millis(5)) {
+                Ok(job) => batch.push(job),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    }
+
     /// Wait for the next jobs to write in one transaction. `None` once the
     /// channel is closed and empty. Empty when there is no job, but a deferred
     /// commit has waited for long enough.
@@ -1020,6 +1051,10 @@ impl PersistPipeline {
                 }
                 watch.record_durable();
                 continue;
+            }
+
+            if deferred.tip_blocks() == 0 {
+                Self::wait_for_more(&rx, &watch, &mut batch);
             }
 
             // Capture per-job heights / write counts before consuming the batch.
@@ -1292,8 +1327,7 @@ impl PersistPipeline {
                 .map_err(|e| {
                     PersistBatchError::unobserved_with_source("emission_identity", e.to_string(), e)
                 })?;
-                undo_table
-                    .insert(job.undo_key.as_slice(), job.undo_bytes.as_slice())
+                crate::store::undo::insert_undo(&mut undo_table, &job.undo_key, &job.undo_bytes)
                     .observe_persist_error(failure_context, "background_persist_batch")?;
             }
         }

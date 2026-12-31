@@ -540,7 +540,7 @@ mod rebuild;
 mod reorg;
 mod snapshot;
 mod test_support;
-mod undo;
+pub(crate) mod undo;
 mod votes;
 mod wallet_tx_bridge;
 
@@ -4292,7 +4292,7 @@ impl StateStore {
         let t0 = std::time::Instant::now();
         {
             let mut undo_table = write_txn.open_table(UNDO_LOG)?;
-            undo_table.insert(undo_key.as_slice(), undo_bytes.as_slice())?;
+            undo::insert_undo(&mut undo_table, &undo_key, &undo_bytes)?;
             emission::persist_transition(&write_txn, header_id, emission)?;
         }
         let t_undo = t0.elapsed();

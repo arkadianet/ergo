@@ -236,12 +236,8 @@ impl StateStore {
                     id
                 };
                 let key = undo_log_key(h, &header_id);
-                let undo_bytes = {
-                    let guard = undo_table
-                        .get(key.as_slice())?
-                        .ok_or(StateError::NoCommittedState)?;
-                    guard.value().to_vec()
-                };
+                let undo_bytes = super::undo::read_undo(&undo_table, &key)?
+                    .ok_or(StateError::NoCommittedState)?;
                 let undo_entry = UndoEntry::deserialize(&undo_bytes).map_err(|e| {
                     warn!(
                         height = h,
@@ -349,7 +345,7 @@ impl StateStore {
     /// undo_log above target. Uses the undo entries' change_logs to
     /// determine which AVL nodes need writing/deletion rather than
     /// snapshotting all live nodes. Single write transaction —
-    /// AVL_NODES, CHAIN_INDEX, UNDO_LOG, STATE_META, CHAIN_STATE_META,
+    /// the tree's row, CHAIN_INDEX, UNDO_LOG, STATE_META, CHAIN_STATE_META,
     /// and voted_params all update before `commit()`.
     fn persist_rollback(
         &mut self,
@@ -390,7 +386,7 @@ impl StateStore {
             for &(h, ref hid, _) in undo_entries {
                 chain_table.remove(h as u64)?;
                 let key = undo_log_key(h, hid);
-                undo_table.remove(key.as_slice())?;
+                super::undo::remove_undo(&mut undo_table, &key)?;
                 write_txn
                     .open_table(super::emission::EMISSION_IDENTITIES)?
                     .remove(hid.as_slice())?;
