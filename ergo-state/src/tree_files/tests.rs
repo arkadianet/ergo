@@ -637,6 +637,7 @@ fn nothing_is_written_after_a_failure() {
     files.writer.lock().unwrap().failed = Some("no space left".into());
     let error = crate::begin_write_qr(&db).map(drop).unwrap_err();
     assert!(error.to_string().contains("no space left"), "{error}");
+    assert!(crate::storage_observability::ErrorDiagnostics::from_error(&error).is_poisoned());
     assert!(files.append(block(11), &Changes::new()).is_err());
     drop((store, files, db));
     let store = StateStore::open(&path).unwrap();
@@ -938,6 +939,26 @@ fn an_old_directory_is_converted_once_and_then_refused_by_old_versions() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(computed_root(&store).0, 55);
+}
+
+#[test]
+fn a_stale_marker_cannot_discard_a_tree_that_another_database_names() {
+    let (_dir, path, root) = old_directory(3);
+    let away = path.with_file_name("away.redb");
+    let store = StateStore::open(&path).unwrap();
+    let files = crate::redb_util::tree_files_of(&store.db_arc()).unwrap();
+    let tree = files.current().unwrap().dir.clone();
+    drop((store, files));
+    // A previous version could lose the unlink after the database commit.
+    fs::write(tree.join("unnamed.new"), []).unwrap();
+    fs::rename(&path, &away).unwrap();
+    let mut other = StateStore::open(&path).unwrap();
+    other.initialize_genesis(&[]).unwrap();
+    drop(other);
+    assert!(tree.join(CURRENT).exists());
+    fs::rename(&away, &path).unwrap();
+    let store = StateStore::open(&path).unwrap();
+    assert_eq!(computed_root(&store), (3, root));
 }
 
 #[test]

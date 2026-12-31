@@ -67,8 +67,6 @@ pub(crate) const STATE_TYPE: &str = "utxo (state tree in files: needs ergo-node 
 const FORMAT_VERSION: u32 = 1;
 const TIP_LEN: usize = 8 + 4 + 32 + 33;
 const CURRENT: &str = "CURRENT";
-/// In the directory of a tree that `state.redb` does not name yet.
-const UNNAMED: &str = "unnamed.new";
 const CURRENT_MAGIC: &[u8; 8] = b"ERGOCURR";
 const CURRENT_LEN: usize = 8 + 4 + 16 + 8 + 4;
 
@@ -805,12 +803,21 @@ impl TreeFiles {
             if !is_tree || current == Some(dir.as_path()) {
                 continue;
             }
-            if !dir.join(UNNAMED).exists() && dir.join(CURRENT).exists() {
-                warn!(
-                    path = %dir.display(),
-                    "a state tree of another state.redb; it can be deleted if that is gone",
-                );
-                continue;
+            // An interrupted commit can leave a complete tree on either side
+            // of the switch. Even a leftover unnamed.new proves nothing.
+            match dir.join(CURRENT).try_exists() {
+                Ok(false) => {}
+                Ok(true) => {
+                    warn!(
+                        path = %dir.display(),
+                        "a complete state tree may belong to another state.redb; check before deleting it",
+                    );
+                    continue;
+                }
+                Err(error) => {
+                    warn!(path = %dir.display(), %error, "cannot check another state tree");
+                    continue;
+                }
             }
             if let Err(error) = fs::remove_tree(&dir) {
                 warn!(path = %dir.display(), %error, "cannot remove a state tree");
@@ -1129,11 +1136,6 @@ impl TreeFiles {
             store: None,
             dir: dir.clone(),
         };
-        let unnamed = dir.join(UNNAMED);
-        create_file(&unnamed)?;
-        if sync {
-            sync_dir(&dir)?;
-        }
         let tip = TreeTip { seq: 1, block };
         let mut progress = || Ok(());
         let path = dir.join(format!("{:08}.checkpoint", 1));
@@ -1154,12 +1156,6 @@ impl TreeFiles {
         };
         let layer = store.new_layer(1, tip, sync)?;
         store.index_mut().layers.push(Arc::new(layer));
-        store.write_current(1, sync)?;
-        if sync {
-            sync_dir(&self.root)?;
-            // Empty for a bare name: the current directory.
-            sync_dir(self.root.parent().unwrap_or(Path::new("")))?;
-        }
         new.store = Some(Arc::new(store));
         Ok(new)
     }
@@ -1168,13 +1164,14 @@ impl TreeFiles {
     pub(crate) fn replace(&self, txn: WriteTransaction, new: NewTree) -> Result<(), StateError> {
         let mut writer = self.lock_writer()?;
         new.row().write(&txn)?;
-        if let Some(old) = self.current() {
-            // If the process ends before the old tree is removed, the next
-            // start does it.
-            create_file(&old.dir.join(UNNAMED))?;
-            if self.syncs() {
-                sync_dir(&old.dir)?;
-            }
+        // Only now is the new tree checked and complete. Publish CURRENT
+        // before the database can name it. Never mark the old tree as
+        // disposable while a failed commit could leave it in use.
+        new.store().write_current(1, self.syncs())?;
+        if self.syncs() {
+            sync_dir(&self.root)?;
+            // Empty for a bare name: the current directory.
+            sync_dir(self.root.parent().unwrap_or(Path::new("")))?;
         }
         // Readers wait for the end of the commit, so that they find the tree
         // the transaction they open names.
@@ -1185,7 +1182,6 @@ impl TreeFiles {
             std::mem::forget(new);
             return Err(error.into());
         }
-        let _ = fs::remove_file(&new.dir.join(UNNAMED));
         let old = std::mem::replace(&mut *current, new.into_store());
         drop(current);
         writer.not_synced = false;
@@ -1200,7 +1196,7 @@ impl TreeFiles {
     }
 }
 
-/// A complete tree that `state.redb` does not name yet. Dropped, it is removed.
+/// A staged tree without `CURRENT`. Dropping it removes its files.
 pub(crate) struct NewTree {
     store: Option<Arc<Store>>,
     dir: PathBuf,

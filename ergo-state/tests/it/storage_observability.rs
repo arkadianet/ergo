@@ -246,6 +246,38 @@ fn direct_tree_io_preserves_the_errno_and_counts_one_failure() {
 }
 
 #[test]
+fn tree_sync_errors_wrapped_for_redb_keep_the_cause_and_poisoned_state() {
+    let wrap = |error| redb::Error::Io(io::Error::other(error));
+    let first = wrap(StateError::TreeFilesIo {
+        path: "00000001.journal".into(),
+        what: "sync",
+        error: io::Error::from_raw_os_error(IO_ERRNO),
+    });
+    let stopped = wrap(StateError::TreeFilesStopped {
+        reason: "earlier sync failed".into(),
+    });
+
+    let failure = ErrorDiagnostics::from_error(&first);
+    assert_eq!(failure.raw_os_error, Some(IO_ERRNO));
+    assert_eq!(failure.io_kind, Some(io_errno_kind()));
+    assert_eq!(failure.chain.matches("io::Error(kind=").count(), 1);
+    assert!(failure.chain.contains("00000001.journal"));
+    let refusal = ErrorDiagnostics::from_error(&stopped);
+    assert!(refusal.is_poisoned());
+    assert_eq!(refusal.io_kind, None);
+    assert_eq!(refusal.raw_os_error, None);
+    assert!(refusal.display.contains("earlier sync failed"));
+
+    let reporter = StorageFailureReporter::new(Duration::from_secs(30));
+    reporter.record_at(&context("sync"), &first, UNIX_EPOCH);
+    reporter.record_at(&context("begin_write"), &stopped, UNIX_EPOCH);
+    let health = reporter.health_snapshot();
+    assert_eq!(health.io_failures_total, 1);
+    assert_eq!(health.previous_io_failures_total, 1);
+    assert_eq!(health.health, StorageHealth::Poisoned);
+}
+
+#[test]
 fn diagnostics_nested_previous_io_classifies_poisoned_handle() {
     let diagnostics = ErrorDiagnostics::from_error(&previous_io_incident());
 

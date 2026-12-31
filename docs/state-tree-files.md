@@ -139,11 +139,13 @@ At its first start with a data directory of an older version, the node
 4. names the new tree in `state.redb`, with one durable commit.
 
 This takes about 10 seconds on an SSD and needs about 1 GB of free space and
-400 MB of memory. Until the last step the
-directory is as it was: a node that is stopped or killed begins again at the
-next start and removes what the first try left. If the nodes do not lead to the
-state root, nothing is switched and the node stops with an error. A complete tree
-that another `state.redb` names is never removed, only mentioned in the log.
+400 MB of memory. Until the last step the database still uses the old table.
+If the nodes do not lead to the state root, the node stops with an error.
+On restart the node cleans up incomplete trees and repeats the conversion if
+necessary. It writes `CURRENT` only after verification, just before committing
+the new tree. A crash between those operations can leave a complete extra tree.
+The node reports such a tree and keeps it because a database moved elsewhere
+could still need it.
 
 A node that only follows headers has the state of the genesis, which is converted
 in the same way; its recorded state type stays.

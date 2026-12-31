@@ -302,9 +302,21 @@ enum StorageFailure<'a> {
     PreviousIo,
 }
 
+// begin_write_qr carries a tree sync error through redb as io::Error::other.
+// redb exposes no source chain here. Inspect the payload before classifying
+// the wrapper so the real OS error is recorded only once.
+fn classify_io(error: &io::Error) -> StorageFailure<'_> {
+    use crate::store::StateError;
+    match error.get_ref().and_then(|e| e.downcast_ref::<StateError>()) {
+        Some(StateError::TreeFilesIo { error, .. }) => StorageFailure::Io(error),
+        Some(StateError::TreeFilesStopped { .. }) => StorageFailure::PreviousIo,
+        _ => StorageFailure::Io(error),
+    }
+}
+
 fn classify_storage_error(error: &redb::StorageError) -> Option<StorageFailure<'_>> {
     match error {
-        redb::StorageError::Io(io_error) => Some(StorageFailure::Io(io_error)),
+        redb::StorageError::Io(io_error) => Some(classify_io(io_error)),
         redb::StorageError::PreviousIo => Some(StorageFailure::PreviousIo),
         _ => None,
     }
@@ -312,7 +324,7 @@ fn classify_storage_error(error: &redb::StorageError) -> Option<StorageFailure<'
 
 fn classify_storage_failure<'a>(error: &'a (dyn Error + 'static)) -> Option<StorageFailure<'a>> {
     if let Some(error) = error.downcast_ref::<io::Error>() {
-        return Some(StorageFailure::Io(error));
+        return Some(classify_io(error));
     }
     if let Some(error) = error.downcast_ref::<redb::StorageError>() {
         return classify_storage_error(error);
@@ -360,7 +372,7 @@ fn classify_storage_failure<'a>(error: &'a (dyn Error + 'static)) -> Option<Stor
 
 fn classify_general_redb_error(error: &redb::Error) -> Option<StorageFailure<'_>> {
     match error {
-        redb::Error::Io(io_error) => Some(StorageFailure::Io(io_error)),
+        redb::Error::Io(io_error) => Some(classify_io(io_error)),
         redb::Error::PreviousIo => Some(StorageFailure::PreviousIo),
         _ => None,
     }
