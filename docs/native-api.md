@@ -160,7 +160,7 @@ All addresses are below `/api/v1`.
 | `/network/track-info` | `/network/peers` |
 | `/node/health` | `/node/readiness` |
 | `/node/identity` | `/node/info` |
-| `/node/startup` | `/node/readiness` |
+| `/node/startup` | `/node/liveness` (and `started` in `/node/readiness`; readiness answers 503 while the node syncs, so it does not fit a Kubernetes `startupProbe`) |
 | `/node/status` | `/node/sync` |
 | `/node/tip` | `/node/sync` |
 | `/node/version` | `/node/info` |

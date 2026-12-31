@@ -749,11 +749,10 @@ To validate a transaction, signed or not, against current state **without
 broadcasting**, use `POST /api/v1/transactions/check` — it runs the real
 validation (current UTXO + mempool context) and lists everything that is
 wrong, down to the false conditions of a contract. See
-[checking a transaction](transaction-check.md). `fee-estimate` and `status`
-live beside it.
+[checking a transaction](transaction-check.md). `GET /api/v1/mempool/fee-estimate`
+and `GET /api/v1/transactions/{tx_id}/status` are the neighbouring reads.
 
-The `/api/v1/script/*` playground (compile / execute / cost / explain /
-diff) is the CONTRACT-developer surface: single-script reduction with
+The `/api/v1/script/*` playground (compile / execute / explain) is the CONTRACT-developer surface: single-script reduction with
 traces, not whole-transaction validation. If you hold a full unsigned tx,
 `transactions/check` is the path; reach for `script/*` when iterating on
 a guard script itself. Typed event push for consumers is documented in
@@ -815,7 +814,7 @@ Work the list in order; stop at the first decisive answer.
    that also presents as a stall. The last rejection and session counter are
    retained after processing resumes. Once `best_full_block_height` exceeds
    the rejected block's nonzero height, the dashboard labels it historical
-   and `/health` returns to its sync-derived status. Header progress or elapsed
+   and `/api/v1/node/readiness` returns to its sync-derived status. Header progress or elapsed
    time alone never clears the rejection alarm. This indicates local chain
    progress, not independent confirmation that the rejected block was invalid.
 3. **`header_mismatch`: ask a third node.** The event names `height`,
