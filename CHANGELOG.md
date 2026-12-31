@@ -36,12 +36,13 @@ The node's own routes outside `/api/v1` did not change.
 
 ### Changed
 
-- **The native API has one address per question.** 148 addresses became 86, 8 of them only for the wallet daemon. Answers that overlapped are now one: `node/sync` for status, tips and progress, `node/info` for version and identity, `node/readiness` for health, `boxes/by-*?state=unspent`, `mempool/transactions` with filters, `network/peers?state=`, `tokens/{token_id}/holders` with all token figures, `script/explain` with cost and structure.
+- **The native API has one address per question.** 148 addresses became 82, 8 of them only for the wallet daemon. Answers that overlapped are now one: `node/sync` for status, tips and progress, `node/info` for version and identity, `node/readiness` for health, `boxes/by-*?state=unspent`, `mempool/transactions` with filters, `network/peers?state=`, `tokens/{token_id}/holders` with all token figures, `script/explain` with cost and structure.
 - **All native answers have one style.** Field names in `snake_case`, amounts as strings, lists as `items` and `page`, one error envelope, and the query names `limit`, `cursor`, `state` and `order`. An unknown query name is an error.
 - **A block height works wherever a block's header id does**, as in `chain/blocks/1800000`.
 - **The operator's own votes need the API key.** `/api/v1/votes` showed them to everybody.
 - **There is one document for the native API**, `/api-docs/openapi-native.yaml`. The former addresses of its parts lead there.
 - **`POST /api/v1/transactions/check` says everything that is wrong with a transaction.** It takes the usual transaction JSON or `{"bytes": "<hex>"}`, signed or not, and answers all broken rules at once with their place and numbers, by whom a missing input was spent, and for a contract the conditions that are false with their values, such as `OUTPUTS(0).value >= 5000000: 4000000`. What only this node's pool declines is listed apart. A malformed body is refused with the exact place. It replaces `POST /api/v1/transactions/simulate`; before, it took raw bytes and gave one reason. See [checking a transaction](docs/transaction-check.md).
+- **The status of `ergo-walletd` answers at once while the node does not.** `/wallet/status` and `/api/v1/wallet/lifecycle/status` could wait until the requests of a sync pass to the node had failed.
 - **The wallet and scan routes of `ergo-walletd` follow the JSON of the Scala node 6.0.9.** Many had shapes of their own. The native routes under `/api/v1/` and the wallet page are unchanged. What is different:
   - `/wallet/transaction/generate`, `generateUnsigned` and `sign` answer the transaction as JSON, not `{"transaction": {"bytes": …}}`. `sign` takes `tx`, `secrets`, `hints`, `inputsRaw` and `dataInputsRaw`; `generateCommitments` and `extractHints` take and give Scala's `tx` and hints.
   - `/wallet/payment/send` and `/wallet/transaction/send` answer the id as a JSON string, not `{"txId": …}`. The `requests` of `/wallet/transaction/*` can also issue and burn tokens.
@@ -55,7 +56,7 @@ The node's own routes outside `/api/v1` did not change.
 
 ### Removed
 
-- **Native routes nobody used, or that are not the job of a node:** `batch`, `light/*`, `prices`, `protocols/*`, `script/diff`, `boxes/range` and `chain/modifiers`.
+- **Native routes nobody used, or that are not the job of a node:** `batch`, `light/*`, `prices`, `protocols/*`, `script/diff`, `boxes/range` and `chain/modifiers`; also `tokens` without an id, which answered `503` in every version.
 
 ## [0.18.3] - 2026-12-31
 
