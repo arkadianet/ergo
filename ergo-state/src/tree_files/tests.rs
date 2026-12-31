@@ -122,7 +122,7 @@ impl Sample {
             nodes.insert(id, node.to_vec());
             Ok(())
         })?;
-        let reader = NodeReader::Files(view);
+        let reader = NodeReader::files(view);
         for id in (0..700).step_by(9) {
             assert_eq!(reader.get(id)?.as_ref(), nodes.get(&id));
         }
@@ -240,7 +240,7 @@ fn random_changes_give_the_same_as_the_old_table() {
         let mut views = Vec::new();
         let mut checkpoints = 0;
         let same = |(txn, reader): &(redb::ReadTransaction, NodeReader)| {
-            let table = NodeReader::Table(txn.open_table(AVL_NODES).unwrap());
+            let table = NodeReader::from_table(txn).unwrap();
             let nodes = all(reader);
             assert_eq!(nodes, all(&table));
             for id in (0..450).step_by(7) {
@@ -800,7 +800,7 @@ fn child_that_applies_blocks() {
     let mut model = Model::new();
     (1..=store.height()).for_each(|height| drop(model.next(height, 0)));
     fs::write(path.with_file_name("started"), b"").unwrap();
-    for height in store.height() + 1.. {
+    for height in store.height() + 1..1_000_000 {
         apply(&mut store, height, 0, model.next(height, 0));
         if height % 97 == 0 {
             // A reorganization that ends on the same chain.

@@ -257,7 +257,7 @@ impl Base {
         }
         let mut first_ids = Vec::with_capacity(blocks as usize);
         let mut pages = Vec::with_capacity(blocks as usize + 1);
-        for entry in index[..index.len() - 4].chunks_exact(ENTRY) {
+        for entry in index[..index.len() - 4].as_chunks::<ENTRY>().0 {
             first_ids.push(u64_at(entry, 0));
             pages.push(u32_at(entry, 8));
         }
@@ -302,7 +302,7 @@ impl Base {
         let count = usize::from(u16::from_le_bytes([bytes[4], bytes[5]]));
         let entries = &bytes[BLOCK_HEADER..BLOCK_HEADER + count * ENTRY];
         let mut at = BLOCK_HEADER + count * ENTRY;
-        entries.chunks_exact(ENTRY).map(move |entry| {
+        entries.as_chunks::<ENTRY>().0.iter().map(move |entry| {
             let start = at;
             at += u32_at(entry, 8) as usize;
             (u64_at(entry, 0), &bytes[start..at])

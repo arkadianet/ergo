@@ -106,6 +106,9 @@ def run(args):
                     with tempfile.TemporaryDirectory(prefix='owned-replay-', dir=output) as scratch:
                         directory = Path(scratch).resolve()
                         shutil.copyfile(snapshot, directory / 'state.redb')
+                        tree = snapshot.with_suffix('.tree')
+                        if tree.is_dir():
+                            shutil.copytree(tree, directory / 'state.tree')
                         (directory / '.ergo-replay-copy').write_text(MARKER)
                         environment = {**os.environ, 'ERGO_MEM_CSV': str(csv_path)}
                         argv = [str(binary), 'replay', str(directory), '--blocks', str(args.blocks),

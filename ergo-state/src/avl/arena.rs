@@ -3,7 +3,7 @@
 //! Crate-private trait that decouples tree logic from storage backend.
 //! Two implementations:
 //! - `MemoryArena`: HashMap-backed, used by tests and genesis init.
-//! - `CachedDiskArena`: Three-tier (dirty + LRU + redb), used in production.
+//! - `CachedDiskArena`: Three-tier (dirty + LRU + tree files), used in production.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -56,13 +56,13 @@ pub trait NodeArena {
     /// the bounded-memory story while running.
     fn iter_all(&self) -> Vec<(NodeId, AvlNode)>;
 
-    /// Flush dirty state once its bytes are (or will be) in redb.
+    /// Flush dirty state once its bytes are (or will be) in the files.
     /// For MemoryArena: no-op. For CachedDiskArena: moves dirty → clean.
     ///
     /// `durability` says whether the caller has already written those
-    /// bytes to redb or merely queued them — see [`CommitDurability`].
+    /// bytes to the files or merely queued them — see [`CommitDurability`].
     /// Getting it wrong is a correctness bug, not a performance one: a
-    /// clean node is evictable, and evicting a node redb does not yet
+    /// clean node is evictable, and evicting a node the files do not yet
     /// hold makes the next cold read serve pre-commit bytes.
     fn commit(&mut self, durability: CommitDurability);
 
@@ -71,7 +71,7 @@ pub trait NodeArena {
     fn abort(&mut self);
 
     /// Take the set of node IDs whose labels were computed since last commit.
-    /// Labels are derived cache data — they are written to redb in the same
+    /// Labels are derived cache data — they are written to the files in the same
     /// transaction as the block commit but are NOT part of the undo log.
     /// Safe to lose on abort (deterministically recomputable).
     fn take_label_dirty(&mut self) -> NodeSet;
@@ -110,7 +110,7 @@ pub trait NodeArena {
         0
     }
 
-    /// Bytes held in the clean cache that redb does not hold yet, because
+    /// Bytes held in the clean cache that the files do not hold yet, because
     /// the persist job carrying them has not committed. These are pinned
     /// against eviction, so this is the amount by which the cache may
     /// legitimately exceed its byte budget. Default 0.
@@ -128,8 +128,8 @@ pub trait NodeArena {
     /// Open a snapshot read session for a bulk cold-read walk.
     ///
     /// While the returned guard is alive, every cache miss reads through
-    /// one already-open redb read transaction and one already-open table
-    /// handle instead of opening its own. Closing is by `Drop`.
+    /// one already-open view of the tree files
+    /// instead of the newest state. Closing is by `Drop`.
     ///
     /// Arenas with no disk tier (e.g. [`MemoryArena`]) return an inert
     /// guard.
@@ -197,10 +197,10 @@ impl Below {
 // Commit durability
 // ============================================================================
 
-/// Whether the bytes being moved dirty → clean are already in redb.
+/// Whether the bytes being moved dirty → clean are already in the files.
 ///
-/// The clean cache is evictable and its backstop is redb, so a clean node
-/// is only sound once redb can serve it. The synchronous persist path
+/// The clean cache is evictable and its backstop is the files, so a clean node
+/// is only sound once the files can serve it. The synchronous persist path
 /// commits its write transaction before calling [`NodeArena::commit`] and
 /// passes [`CommitDurability::Durable`]. The pipeline path only *queues* a
 /// `PersistJob`, and the worker commits it later — it passes
@@ -240,7 +240,7 @@ type SessionSlot = Arc<Mutex<Option<SessionState>>>;
 
 /// Lock a session slot, tolerating poisoning.
 ///
-/// The slot holds a redb read handle and nothing else — a panic elsewhere
+/// The slot holds a view of the tree files and nothing else — a panic elsewhere
 /// cannot leave it half-updated, so there is no invariant for poisoning to
 /// protect.
 fn lock_session(slot: &SessionSlot) -> MutexGuard<'_, Option<SessionState>> {
@@ -249,9 +249,9 @@ fn lock_session(slot: &SessionSlot) -> MutexGuard<'_, Option<SessionState>> {
 
 /// RAII handle for an open snapshot read session.
 ///
-/// A session pins one redb snapshot. On the persist-pipeline path that
+/// A session pins the tree at one block. On the persist-pipeline path that
 /// snapshot can lag the committed database: `NodeArena::commit` is NOT the
-/// redb write boundary there — it only queues a job, and the worker thread
+/// write boundary there — it only queues a job, and the worker thread
 /// commits it later and advances the durable watermark. Two rules keep a
 /// lagging snapshot harmless:
 ///
@@ -266,7 +266,7 @@ fn lock_session(slot: &SessionSlot) -> MutexGuard<'_, Option<SessionState>> {
 ///   a fast path for reads that hit, never the authority on absence.
 ///
 /// Callers still scope the guard to a single walk (one hydration, or one
-/// block's pre-persist mutation walk): a session defers redb page reuse and
+/// block's pre-persist mutation walk): a session keeps replaced nodes and
 /// holds pins past their natural release for as long as it lives, and
 /// [`NodeArena::commit`] / [`NodeArena::abort`] close any guard a panicking
 /// walk leaked so neither cost outlives the block boundary.
@@ -380,7 +380,7 @@ impl NodeArena for MemoryArena {
     }
 
     fn commit(&mut self, _durability: CommitDurability) {
-        // No disk tier: nothing is ever read back from redb, so
+        // No disk tier: nothing is ever read back from the files, so
         // durability of the caller's write is irrelevant here.
         self.flush_labels();
     }
@@ -462,9 +462,9 @@ pub struct CachedDiskArena {
     dirty: RefCell<NodeMap<AvlNode>>,
     /// IDs of nodes removed from the tree this block (in dirty or was in clean).
     /// Tracked so that `contains()` returns false for removed nodes even though
-    /// they still exist in redb.
+    /// they still exist in the files.
     removed: RefCell<NodeSet>,
-    /// Clean committed nodes — byte-budgeted LRU eviction to redb.
+    /// Clean committed nodes — byte-budgeted LRU eviction to the files.
     clean_cache: RefCell<LruCache<NodeId, AvlNode, BuildHasherDefault<NodeIdHasher>>>,
     /// The files for cold reads.
     files: Arc<TreeFiles>,
@@ -473,7 +473,7 @@ pub struct CachedDiskArena {
     /// Byte budget for the clean cache only.
     byte_budget: usize,
     clean_bytes: Cell<usize>,
-    /// Clean nodes whose bytes redb does not hold yet: node id → the
+    /// Clean nodes whose bytes the files do not hold yet: node id → the
     /// persist job sequence carrying them, and their cached byte size.
     /// Pinned against eviction until `durable_seq` reaches that sequence.
     /// Empty on the synchronous persist path.
@@ -487,7 +487,7 @@ pub struct CachedDiskArena {
     /// Running sum of the sizes in `unpersisted`, so the hot eviction
     /// path can tell "nothing is evictable" without walking the map.
     unpersisted_bytes: Cell<usize>,
-    /// Sequence number of the last persist job whose redb commit
+    /// Sequence number of the last persist job whose commit
     /// completed. Written by the persist worker, read here. Monotonic;
     /// stays 0 when no pipeline is attached (and then nothing is ever
     /// pinned, because commits pass `Durable`).
@@ -498,7 +498,7 @@ pub struct CachedDiskArena {
     /// Nodes with newly-computed labels (derived cache, not in undo log).
     label_dirty: RefCell<NodeSet>,
     read_count: AtomicU64,
-    /// Running mean of the time one read from redb takes, in nanoseconds.
+    /// Running mean of the time one read from the files takes, in nanoseconds.
     read_nanos: Cell<u64>,
 }
 
@@ -536,8 +536,8 @@ static READERS: LazyLock<Sender<ReadTask>> = LazyLock::new(|| {
 // CachedDiskArena uses `RefCell` for interior mutation, which forbids
 // shared (`&self`) cross-thread access. Owning the arena IS safe to
 // move between threads (e.g. spawning the node action loop with
-// `tokio::spawn`); all interior types (HashMap, LruCache, redb's
-// Database/ReadTransaction, AtomicU64, Cell) are themselves `Send`.
+// `tokio::spawn`); all interior types (HashMap, LruCache,
+// `TreeFiles`, AtomicU64, Cell) are themselves `Send`.
 // The `+ Send` bound on `Box<dyn NodeArena + Send>` in `AvlTree`
 // surfaces this.
 
@@ -683,11 +683,11 @@ impl CachedDiskArena {
     }
 
     /// Evict LRU entries from clean_cache until clean_bytes <= byte_budget,
-    /// skipping nodes redb cannot serve yet.
+    /// skipping nodes the files cannot serve yet.
     ///
     /// A pinned node (one whose persist job has not committed) is never
     /// evicted: its only copy outside the in-flight job is right here, so
-    /// dropping it would make the next cold read fall through to redb and
+    /// dropping it would make the next cold read fall through to the files and
     /// return pre-commit bytes — or nothing at all, for a node created in
     /// the window. When the pins alone exceed the budget the cache
     /// deliberately over-runs; that over-run is bounded by the persist
@@ -806,7 +806,7 @@ impl NodeArena for CachedDiskArena {
                 return Some(node.clone());
             }
         }
-        // 3. Fall through to redb.
+        // 3. Fall through to the files.
         let started = Instant::now();
         let node = self.load_from_files(id)?;
         self.note_read_time(started.elapsed().as_nanos() as u64, 1);
@@ -857,7 +857,7 @@ impl NodeArena for CachedDiskArena {
         if self.clean_cache.borrow_mut().contains(&id) {
             return true;
         }
-        // Fall through to redb.
+        // Fall through to the files.
         self.load_from_files(id).is_some()
     }
 
@@ -884,7 +884,7 @@ impl NodeArena for CachedDiskArena {
     }
 
     fn len(&self) -> usize {
-        // Approximate: dirty + clean (doesn't count redb-only nodes).
+        // Approximate: dirty + clean (doesn't count stored-only nodes).
         self.dirty.borrow().len() + self.clean_cache.borrow_mut().len()
     }
 
@@ -894,7 +894,7 @@ impl NodeArena for CachedDiskArena {
         // the snapshot or genesis seed silently wrong.
         let mut result = NodeMap::default();
         if let Some(view) = self.files.view() {
-            NodeReader::Files(view)
+            NodeReader::files(view)
                 .scan(|id, node| {
                     result.insert(id, crate::store::node_from_bytes(node)?);
                     Ok(())
@@ -917,7 +917,7 @@ impl NodeArena for CachedDiskArena {
         // must not carry its pin floor and snapshot past the block
         // boundary, so close it here.
         self.clear_session();
-        // Move dirty → clean. On the synchronous path redb already holds
+        // Move dirty → clean. On the synchronous path the files already hold
         // these bytes; on the pipeline path it does not yet, so each node
         // is pinned to the job that carries it and stays unevictable until
         // that job's commit is acknowledged.
@@ -952,7 +952,7 @@ impl NodeArena for CachedDiskArena {
         self.clean_bytes.set(0);
         // The clean cache is gone, so there is nothing left to pin.
         // Callers must flush the persist pipeline before aborting — the
-        // rebuild that follows reads redb, which lags any in-flight job.
+        // rebuild that follows reads the files, which lag any in-flight job.
         self.unpersisted.get_mut().clear();
         self.pins_by_job.get_mut().clear();
         self.unpersisted_bytes.set(0);
@@ -1044,7 +1044,7 @@ impl NodeArena for CachedDiskArena {
             return ReadSession::inert();
         };
         *slot = Some(SessionState {
-            table: Arc::new(NodeReader::Files(view)),
+            table: Arc::new(NodeReader::files(view)),
             durable_floor,
         });
         ReadSession {

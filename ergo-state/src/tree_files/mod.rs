@@ -1,15 +1,15 @@
 //! The nodes of the state tree, in their own files next to `state.redb`.
 //!
-//! A checkpoint file holds the whole tree at one moment ([`base`]); a journal
-//! holds what each commit changed since ([`journal`]). A node is read from the
+//! A checkpoint file holds the whole tree at one moment (`base.rs`); a journal
+//! holds what each commit changed since (`journal.rs`). A node is read from the
 //! journal if it changed, from the checkpoint otherwise. When a journal is long
 //! enough, a thread writes the next checkpoint and the old files are removed.
 //!
 //! `state.redb` decides what counts. Each of its commits that belongs to a
-//! block names the journal record with the block's changes ([`TreeRow`]). A
+//! block names the journal record with the block's changes (`TreeRow`). A
 //! record is written before the commit that names it, and is on disk before
 //! that commit is. So after a crash the journal can hold more than
-//! `state.redb` knows of, never less: [`TreeFiles::open`] cuts it off after the
+//! `state.redb` knows of, never less: `TreeFiles::open` cuts it off after the
 //! named record. `docs/state-tree-files.md` describes the format and the rules.
 
 mod base;
@@ -167,11 +167,11 @@ impl StoreId {
     fn new() -> Self {
         // Two trees of one directory must differ; nothing else relies on it.
         let mut id = [0; 16];
-        for half in id.chunks_exact_mut(8) {
+        for half in id.as_chunks_mut::<8>().0 {
             let mut hasher = std::hash::RandomState::new().build_hasher();
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
             hasher.write_u128(now.map_or(0, |now| now.as_nanos()));
-            half.copy_from_slice(&hasher.finish().to_le_bytes());
+            *half = hasher.finish().to_le_bytes();
         }
         Self(id)
     }

@@ -138,23 +138,26 @@ impl Drop for TreeView {
 }
 
 /// The nodes of the state tree at the block of one `state.redb` transaction.
-pub enum NodeReader {
-    #[doc(hidden)]
+pub struct NodeReader(Source);
+
+enum Source {
     Files(TreeView),
     /// The table that versions before 0.20 used, in a directory that no newer
     /// node has opened yet.
-    #[doc(hidden)]
     Table(ReadOnlyTable<u64, &'static [u8]>),
     /// There is no state yet.
-    #[doc(hidden)]
     Empty,
 }
 
 impl NodeReader {
-    fn from_table(txn: &ReadTransaction) -> Result<Self, StateError> {
+    pub(crate) fn files(view: TreeView) -> Self {
+        Self(Source::Files(view))
+    }
+
+    pub(super) fn from_table(txn: &ReadTransaction) -> Result<Self, StateError> {
         match txn.open_table(AVL_NODES) {
-            Ok(table) => Ok(Self::Table(table)),
-            Err(redb::TableError::TableDoesNotExist(_)) => Ok(Self::Empty),
+            Ok(table) => Ok(Self(Source::Table(table))),
+            Err(redb::TableError::TableDoesNotExist(_)) => Ok(Self(Source::Empty)),
             Err(error) => Err(error.into()),
         }
     }
@@ -183,7 +186,7 @@ impl NodeReader {
             if let Some(mut view) = view {
                 let same = view.registered.as_ref().map(|(store, _)| store.id) == Some(row.store);
                 if same && view.advance(row.seq) {
-                    return Ok((txn, Self::Files(view)));
+                    return Ok((txn, Self::files(view)));
                 }
             }
             std::thread::yield_now();
@@ -201,15 +204,15 @@ impl NodeReader {
         };
         let expected = expected_state(txn)?;
         let store = TreeFiles::open_store(&root_of(database), row, expected, true)?;
-        Ok(Self::Files(TreeView::newest(&Arc::new(store))))
+        Ok(Self::files(TreeView::newest(&Arc::new(store))))
     }
 
     /// The bytes of a node, checked against their checksum.
     pub fn get(&self, id: u64) -> Result<Option<Vec<u8>>, StateError> {
-        match self {
-            Self::Files(view) => view.get(id),
-            Self::Table(table) => Ok(table.get(id)?.map(|node| node.value().to_vec())),
-            Self::Empty => Ok(None),
+        match &self.0 {
+            Source::Files(view) => view.get(id),
+            Source::Table(table) => Ok(table.get(id)?.map(|node| node.value().to_vec())),
+            Source::Empty => Ok(None),
         }
     }
 
@@ -218,16 +221,16 @@ impl NodeReader {
         &self,
         mut visit: impl FnMut(u64, &[u8]) -> Result<(), StateError>,
     ) -> Result<(), StateError> {
-        match self {
-            Self::Files(view) => view.scan(visit),
-            Self::Table(table) => {
+        match &self.0 {
+            Source::Files(view) => view.scan(visit),
+            Source::Table(table) => {
                 for row in table.iter()? {
                     let (id, node) = row?;
                     visit(id.value(), node.value())?;
                 }
                 Ok(())
             }
-            Self::Empty => Ok(()),
+            Source::Empty => Ok(()),
         }
     }
 }
