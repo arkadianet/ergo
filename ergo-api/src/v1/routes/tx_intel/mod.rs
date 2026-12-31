@@ -1,24 +1,16 @@
-//! `transactions/*` intelligence group: intent-based `build`, non-mutating
-//! `simulate`, the mempool `fee-estimate` oracle, and lifecycle `status`.
+//! `transactions/*` intelligence group: intent-based `build`, the mempool
+//! `fee-estimate` oracle, and lifecycle `status`. The check of a finished
+//! transaction is in [`crate::v1::tx_check`].
 //!
-//! These are the "help me transact" endpoints. Two are honestly backed by
-//! existing node hooks today — `fee-estimate` (the chain reader's
+//! `fee-estimate` (the chain reader's
 //! `pool_recommended_fee`/`pool_expected_wait_time_ms`) and `status` (the pool
-//! snapshot + the extra index) — and two ride net-new node seams that ship
-//! honest-unavailable until the node wires them:
+//! snapshot + the extra index) are backed by existing node hooks. `build`
+//! delegates to [`crate::traits::NodeTxBuilder`] — the ONE keyless builder.
+//! `V1State::tx_builder` is `None` until the extracted core is wired, and the
+//! endpoint answers `route_unavailable` (never fake coin selection).
 //!
-//! - `build` delegates to [`crate::traits::NodeTxBuilder`] — the ONE keyless
-//!   builder. `V1State::tx_builder` is `None` until the extracted core is
-//!   wired, and the endpoint answers `route_unavailable` (never fake coin
-//!   selection).
-//! - `simulate` delegates to [`crate::traits::NodeSubmit::simulate`], a
-//!   **non-mutating** validate entrypoint. It must never use
-//!   [`SubmitMode::CheckOnly`], which still mutates the mempool anti-DoS
-//!   bookkeeping (mempool invariant #7); the default impl is unavailable so a
-//!   node without the read-only validator answers `route_unavailable`.
-//!
-//! `build`/`simulate` sit at the governor's `Compute` class (they run coin
-//! selection / validation); `fee-estimate`/`status` sit at `HeavyRead`.
+//! `build` sits at the governor's `Compute` class (it runs coin selection);
+//! `fee-estimate`/`status` sit at `HeavyRead`.
 
 use axum::response::Response;
 
@@ -26,15 +18,12 @@ use crate::v1::error::{v1_error, Reason};
 
 pub(crate) mod build;
 pub(crate) mod fee_estimate;
-pub(crate) mod simulate;
 pub(crate) mod status;
 
 pub(crate) use build::BuildResponse;
 pub use build::{build, BuildBody};
 pub use fee_estimate::fee_estimate;
 pub(crate) use fee_estimate::FeeEstimateResponse;
-pub(crate) use simulate::SimulateResponse;
-pub use simulate::{simulate, SimulateBody};
 pub use status::status;
 pub(crate) use status::StatusResponse;
 
@@ -44,8 +33,6 @@ pub(crate) use status::StatusResponse;
 const MAX_OUTPUTS: usize = 128;
 /// Max explicit inputs (box ids / select universe) an intent may name.
 const MAX_INPUTS: usize = 256;
-/// Max assembled-tx body accepted by `simulate` (bytes).
-const MAX_SIMULATE_BYTES: usize = 512 * 1024;
 /// Default assumed tx size (bytes) for `fee-estimate` when the caller omits it.
 const DEFAULT_TX_SIZE_BYTES: u32 = 200;
 /// The fee tiers `fee-estimate` always reports, in target-blocks.

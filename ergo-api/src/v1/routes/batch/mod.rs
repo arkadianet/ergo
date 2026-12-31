@@ -22,7 +22,7 @@
 //! any dispatch — `forbidden_target`, never proxied, never a bare 404. The
 //! submit-domain routes (`transactions/{submit,check}` — `check` also
 //! mutates mempool bookkeeping, not a pure read), the keyless builder
-//! (`transactions/build`), the compute-class `transactions/simulate`, and
+//! (`transactions/build`), the compute-class `transactions/check`, and
 //! the whole `script/*` playground are deliberately absent from the table:
 //! batch is read-only by hard invariant, not by convention.
 //!

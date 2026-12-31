@@ -1,0 +1,1105 @@
+use std::time::{Duration, Instant};
+
+use ergo_ser::ergo_box::ErgoBoxCandidate;
+use ergo_ser::ergo_tree::{read_ergo_tree, write_ergo_tree};
+use ergo_ser::input::{ContextExtension, DataInput, Input, SpendingProof};
+use ergo_ser::register::{AdditionalRegisters, RegisterValue};
+use ergo_ser::sigma_type::SigmaType;
+use ergo_ser::sigma_value::{CollValue, SigmaValue};
+use ergo_ser::token::Token;
+use ergo_ser::transaction::write_transaction;
+
+use super::*;
+
+// ----- helpers -----
+
+const HEIGHT: u32 = 1_900_000;
+const ERG: u64 = 1_000_000_000;
+const FEE: u64 = 1_100_000;
+
+#[derive(Default)]
+struct Boxes(HashMap<Digest32, ErgoBox>);
+
+impl UtxoView for Boxes {
+    fn get_box(&self, id: &Digest32) -> Option<ErgoBox> {
+        self.0.get(id).cloned()
+    }
+}
+
+impl Boxes {
+    fn add(&mut self, held: ErgoBox) -> Digest32 {
+        let id = held.box_id().unwrap();
+        self.0.insert(id, held);
+        id
+    }
+}
+
+fn chain() -> Chain {
+    Chain {
+        ctx: TransactionContext {
+            height: HEIGHT,
+            miner_pubkey: ergo_ser::sigma_value::SECP256K1_GENERATOR,
+            pre_header_timestamp: 1_700_000_000_000,
+            activated_script_version: 3,
+            pre_header_version: 4,
+            pre_header_parent_id: [0; 32],
+            pre_header_n_bits: 0,
+            pre_header_votes: [0; 3].into(),
+        },
+        params: ProtocolParams {
+            block_version: 4,
+            ..ProtocolParams::mainnet_default()
+        },
+        last_headers: Vec::new(),
+        reemission: None,
+    }
+}
+
+fn contract(source: &str) -> Vec<u8> {
+    let env = ergo_compiler::ScriptEnv::new();
+    let tree = ergo_compiler::compile(&env, source, 0, ergo_ser::address::NetworkPrefix::Mainnet)
+        .unwrap_or_else(|e| panic!("{source}: {e:?}"))
+        .ergo_tree;
+    let mut w = ergo_primitives::writer::VlqWriter::new();
+    write_ergo_tree(&mut w, &tree).unwrap();
+    w.result()
+}
+
+fn out(script: &[u8], value: u64) -> ErgoBoxCandidate {
+    let tree = read_ergo_tree(&mut VlqReader::new(script)).unwrap();
+    ErgoBoxCandidate::from_trusted_raw_parts(
+        value,
+        tree,
+        script.to_vec(),
+        HEIGHT - 10,
+        Vec::new(),
+        AdditionalRegisters::empty(),
+        vec![0],
+    )
+}
+
+fn with(
+    base: ErgoBoxCandidate,
+    tokens: &[([u8; 32], u64)],
+    registers: &[(SigmaType, SigmaValue)],
+) -> ErgoBoxCandidate {
+    let registers = AdditionalRegisters {
+        registers: registers
+            .iter()
+            .map(|(tpe, value)| RegisterValue {
+                tpe: tpe.clone(),
+                value: value.clone(),
+            })
+            .collect(),
+    };
+    let mut raw = ergo_primitives::writer::VlqWriter::new();
+    ergo_ser::register::write_registers(&mut raw, &registers).unwrap();
+    ErgoBoxCandidate::from_trusted_raw_parts(
+        base.value,
+        base.ergo_tree().clone(),
+        base.ergo_tree_bytes().to_vec(),
+        base.creation_height,
+        tokens
+            .iter()
+            .map(|(id, amount)| Token {
+                token_id: Digest32::from_bytes(*id),
+                amount: *amount,
+            })
+            .collect(),
+        registers,
+        raw.result(),
+    )
+}
+
+fn held(candidate: ErgoBoxCandidate, index: u16) -> ErgoBox {
+    ErgoBox {
+        candidate,
+        transaction_id: ModifierId::from_bytes([7; 32]),
+        index,
+    }
+}
+
+fn input(id: Digest32, variables: &[(u8, SigmaType, SigmaValue)]) -> Input {
+    let mut extension = ContextExtension::empty();
+    for (key, tpe, value) in variables {
+        extension.values.insert(*key, (tpe.clone(), value.clone()));
+    }
+    Input {
+        box_id: id,
+        spending_proof: SpendingProof::new(Vec::new(), extension).unwrap(),
+    }
+}
+
+fn fee() -> ErgoBoxCandidate {
+    out(MAINNET_FEE_PROPOSITION_BYTES, FEE)
+}
+
+fn anyone() -> Vec<u8> {
+    contract("sigmaProp(HEIGHT > 0)")
+}
+
+fn bytes_of(tx: &Transaction) -> Vec<u8> {
+    let mut w = ergo_primitives::writer::VlqWriter::new();
+    write_transaction(&mut w, tx).unwrap();
+    w.result()
+}
+
+fn request(bytes: Vec<u8>) -> TxCheckRequest {
+    TxCheckRequest {
+        bytes,
+        boxes: HashMap::new(),
+        signed: Some(true),
+        use_mempool: true,
+        max_cost: 1_000_000,
+        max_eval_bytes: 64 * 1024 * 1024,
+        deadline: Instant::now() + Duration::from_secs(20),
+    }
+}
+
+struct World {
+    chain: Chain,
+    utxo: Boxes,
+    pool: Pool,
+    config: MempoolConfig,
+    history: HashMap<Digest32, History>,
+}
+
+impl World {
+    fn new() -> Self {
+        Self {
+            chain: chain(),
+            utxo: Boxes::default(),
+            pool: Pool::default(),
+            config: MempoolConfig::default(),
+            history: HashMap::new(),
+        }
+    }
+
+    fn check(&self, request: TxCheckRequest) -> TxCheckReport {
+        Check {
+            chain: &self.chain,
+            utxo: &self.utxo,
+            pool: &self.pool,
+            config: &self.config,
+            history: &|id| self.history.get(id).cloned().unwrap_or(History::Unknown),
+        }
+        .run(request)
+        .unwrap()
+    }
+
+    /// The verdict of validation alone, with no limit of this module.
+    fn judge(&self, tx: &Transaction) -> bool {
+        let bytes = bytes_of(tx);
+        let mut cost = CostAccumulator::new(
+            JitCost::from_block_cost(self.chain.params.max_block_cost).unwrap(),
+        );
+        ergo_validation::validate_transaction(
+            &bytes,
+            &self.utxo,
+            &ergo_validation::LocalPolicy::default_policy(),
+            &mut TxValidationCtx {
+                ctx: &self.chain.ctx,
+                params: &self.chain.params,
+                cost: &mut cost,
+                last_headers: &self.chain.last_headers,
+                rules: TxValidationRules::default(),
+            },
+        )
+        .is_ok()
+    }
+}
+
+fn codes(problems: &[TxCheckProblem]) -> Vec<&'static str> {
+    problems.iter().map(|p| p.code).collect()
+}
+
+/// Spend one box with the script `source`, and return the report.
+fn spend(
+    source: &str,
+    registers: &[(SigmaType, SigmaValue)],
+    variables: &[(u8, SigmaType, SigmaValue)],
+) -> TxCheckReport {
+    let mut world = World::new();
+    let own = with(out(&contract(source), ERG), &[([9; 32], 50)], registers);
+    let id = world.utxo.add(held(own, 0));
+    let tx = Transaction {
+        inputs: vec![input(id, variables)],
+        data_inputs: vec![],
+        output_candidates: vec![
+            with(out(&anyone(), 4_000_000), &[([9; 32], 50)], &[]),
+            out(&anyone(), ERG - 4_000_000 - FEE),
+            fee(),
+        ],
+    };
+    let report = world.check(request(bytes_of(&tx)));
+    assert_eq!(report.valid, Some(world.judge(&tx)), "{source}");
+    report
+}
+
+const KEY: &str = "proveDlog(decodePoint(fromBase16(\"0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798\")))";
+
+/// The texts of the conditions found for the one script of `report`.
+fn conditions(report: &TxCheckReport) -> Vec<&str> {
+    let explanation = report.problems[0].explanation.as_ref().unwrap();
+    assert!(explanation.available, "{:?}", explanation.note);
+    explanation
+        .conditions
+        .iter()
+        .map(|c| c.text.as_str())
+        .collect()
+}
+
+fn paths(report: &TxCheckReport) -> Vec<Vec<String>> {
+    let explanation = report.problems[0].explanation.as_ref().unwrap();
+    explanation
+        .conditions
+        .iter()
+        .map(|c| c.path.clone())
+        .collect()
+}
+
+fn long(n: i64) -> (SigmaType, SigmaValue) {
+    (SigmaType::SLong, SigmaValue::Long(n))
+}
+
+fn bytes(b: &[u8]) -> (SigmaType, SigmaValue) {
+    (
+        SigmaType::SColl(SigmaType::SByte.into()),
+        SigmaValue::Coll(CollValue::Bytes(b.to_vec())),
+    )
+}
+
+/// A world with one box anyone can spend, and a transaction that spends it.
+fn plain() -> (World, Transaction) {
+    let mut world = World::new();
+    let id = world.utxo.add(held(out(&anyone(), ERG), 0));
+    let tx = Transaction {
+        inputs: vec![input(id, &[])],
+        data_inputs: vec![],
+        output_candidates: vec![out(&anyone(), ERG - FEE), fee()],
+    };
+    (world, tx)
+}
+
+/// What the check says must be what validation says.
+fn check(world: &World, tx: &Transaction) -> TxCheckReport {
+    let report = world.check(request(bytes_of(tx)));
+    assert_eq!(report.valid, Some(world.judge(tx)), "{:?}", report.problems);
+    report
+}
+
+// ----- contracts -----
+
+#[test]
+fn a_false_script_names_its_conditions() {
+    for (source, expected) in [
+        (
+            "sigmaProp(OUTPUTS(0).value >= 5000000L)",
+            vec!["OUTPUTS(0).value >= 5000000: 4000000"],
+        ),
+        (
+            "sigmaProp(HEIGHT > 2000000)",
+            vec!["HEIGHT > 2000000: 1900000"],
+        ),
+        (
+            "{ def enough(b: Box) = b.value >= 5000000L; sigmaProp(enough(OUTPUTS(0)) && enough(OUTPUTS(1))) }",
+            vec!["OUTPUTS(0).value >= 5000000: 4000000"],
+        ),
+        (
+            "sigmaProp(!(OUTPUTS.size == 3))",
+            vec!["!(OUTPUTS.size == 3): 3"],
+        ),
+        (
+            "sigmaProp(OUTPUTS.forall({ (b: Box) => b.value > 3000000L }))",
+            vec!["OUTPUTS(2).value > 3000000: 1100000"],
+        ),
+        (
+            "sigmaProp(allOf(Coll(HEIGHT < 5, OUTPUTS.size == 3, SELF.value < 7L)))",
+            vec!["HEIGHT < 5: 1900000", "SELF.value < 7: 1000000000"],
+        ),
+        (
+            "sigmaProp(SELF.R4[Long].isDefined && SELF.R4[Long].get > 5L)",
+            vec!["SELF.R4[Long].isDefined: None"],
+        ),
+        (
+            "sigmaProp(false)",
+            vec!["false: the script says false here whatever the transaction is"],
+        ),
+    ] {
+        let report = spend(source, &[], &[]);
+        assert_eq!(codes(&report.problems), ["script_false"], "{source}");
+        assert_eq!(conditions(&report), expected, "{source}");
+        assert_eq!(report.inputs[0].status, TxCheckInputStatus::ScriptFalse);
+    }
+}
+
+#[test]
+fn alternatives_and_branches_are_told() {
+    let nested = "{ val a = HEIGHT > 100
+        val b = OUTPUTS(0).value >= SELF.value
+        val c = OUTPUTS.size == 7
+        sigmaProp(allOf(Coll(a, anyOf(Coll(b, c)), OUTPUTS(0).tokens(0)._2 >= 60L))) }";
+    let report = spend(nested, &[], &[]);
+    assert_eq!(
+        conditions(&report),
+        [
+            "OUTPUTS(0).value >= SELF.value: OUTPUTS(0).value is 4000000, SELF.value is 1000000000",
+            "OUTPUTS.size == 7: 3",
+            "OUTPUTS(0).tokens(0)._2 >= 60: 50",
+        ]
+    );
+    assert_eq!(
+        paths(&report),
+        [
+            vec!["alternative 1 of 2"],
+            vec!["alternative 2 of 2"],
+            vec![]
+        ]
+    );
+    let branch = "sigmaProp(if (HEIGHT > 100) OUTPUTS(0).value == 1L else OUTPUTS.size == 1)";
+    let report = spend(branch, &[], &[]);
+    assert_eq!(conditions(&report), ["OUTPUTS(0).value == 1: 4000000"]);
+    assert_eq!(paths(&report), [["because (HEIGHT > 100) is true"]]);
+}
+
+#[test]
+fn conditions_beside_a_signature() {
+    // The key alone cannot help: the other part is false.
+    let report = spend(&format!("{KEY} && sigmaProp(HEIGHT > 2000000)"), &[], &[]);
+    assert_eq!(codes(&report.problems), ["script_false"]);
+    assert_eq!(conditions(&report), ["HEIGHT > 2000000: 1900000"]);
+
+    // The key would do; the way around it is closed.
+    let report = spend(&format!("{KEY} || sigmaProp(HEIGHT > 2000000)"), &[], &[]);
+    assert_eq!(codes(&report.problems), ["proof_missing"]);
+    assert_eq!(conditions(&report), ["HEIGHT > 2000000: 1900000"]);
+    assert!(report.inputs[0]
+        .needs
+        .as_ref()
+        .unwrap()
+        .starts_with("proveDlog(0279be"));
+
+    let two =
+        format!("atLeast(2, Coll({KEY}, sigmaProp(HEIGHT < 5), sigmaProp(OUTPUTS.size > 9)))");
+    let report = spend(&two, &[], &[]);
+    assert_eq!(codes(&report.problems), ["script_false"]);
+    assert_eq!(
+        conditions(&report),
+        ["HEIGHT < 5: 1900000", "OUTPUTS.size > 9: 3"]
+    );
+    assert_eq!(paths(&report)[0], ["atLeast(2), member 2 of 3"]);
+
+    let report = spend(KEY, &[], &[]);
+    assert_eq!(codes(&report.problems), ["proof_missing"]);
+    assert!(report.problems[0].explanation.is_none());
+}
+
+#[test]
+fn a_failed_read_is_named() {
+    let register = "sigmaProp(SELF.R4[Long].get > 5L)";
+    let variable = "sigmaProp(getVar[Long](1).get == 7L)";
+    let folded =
+        "sigmaProp(OUTPUTS.fold(0L, { (sum: Long, b: Box) => sum + b.R4[Long].get }) > 1L)";
+    let (x, y) = bytes(b"x");
+    for (source, registers, variables, expected) in [
+        (
+            register,
+            vec![],
+            vec![],
+            "SELF.R4[Long].get: register R4 of SELF is not set",
+        ),
+        (
+            register,
+            vec![bytes(b"abc")],
+            vec![],
+            "SELF.R4[Long]: register R4 of SELF holds Coll[Byte], the script reads Long",
+        ),
+        (
+            variable,
+            vec![],
+            vec![],
+            "getVar[Long](1).get: context variable 1 of this input is not set",
+        ),
+        (
+            variable,
+            vec![],
+            vec![(1, x, y)],
+            "getVar[Long](1): context variable 1 holds Coll[Byte], the script reads Long",
+        ),
+        (
+            "sigmaProp(OUTPUTS(1).tokens(0)._2 > 0L)",
+            vec![],
+            vec![],
+            "OUTPUTS(1).tokens(0): there is no element 0, the collection is empty",
+        ),
+        (
+            "sigmaProp(OUTPUTS(3).value > 0L)",
+            vec![],
+            vec![],
+            "OUTPUTS(3): there is no element 3, the collection has 3",
+        ),
+        (
+            "sigmaProp(SELF.value / (OUTPUTS.size - 3) > 1L)",
+            vec![],
+            vec![],
+            "SELF.value / (OUTPUTS.size - 3).toLong: division by zero",
+        ),
+        (
+            folded,
+            vec![],
+            vec![],
+            "OUTPUTS(0).R4[Long].get: register R4 of OUTPUTS(0) is not set",
+        ),
+    ] {
+        let report = spend(source, &registers, &variables);
+        assert_eq!(codes(&report.problems), ["script_error"], "{source}");
+        assert_eq!(conditions(&report), [expected]);
+        assert_eq!(report.cost, None);
+        assert_eq!(
+            report.problems[0].message,
+            format!("The script of input 0 failed: {expected}.")
+        );
+    }
+    // A variable that is there and has another value.
+    let (tpe, value) = long(8);
+    let report = spend(variable, &[], &[(1, tpe, value)]);
+    assert_eq!(conditions(&report), ["getVar[Long](1).get == 7: 8"]);
+}
+
+#[test]
+fn code_from_a_variable_is_followed() {
+    let source = "sigmaProp(executeFromVar[Boolean](5) && HEIGHT > 7)";
+    let report = spend(source, &[], &[]);
+    let missing = "executeFromVar[Boolean](5): context variable 5 of this input is not set";
+    assert_eq!(conditions(&report), [missing]);
+
+    // HEIGHT < 3, as the serialized expression.
+    let code = [0x8f, 0xa3, 0x04, 0x06];
+    let (tpe, value) = bytes(&code);
+    let report = spend(source, &[], &[(5, tpe, value)]);
+    assert_eq!(conditions(&report), ["HEIGHT < 3: 1900000"]);
+
+    // Bytes that are no expression.
+    let (tpe, value) = bytes(&[0x8f]);
+    let report = spend(source, &[], &[(5, tpe, value)]);
+    assert_eq!(codes(&report.problems), ["script_error"]);
+    let explanation = report.problems[0].explanation.as_ref().unwrap();
+    assert!(!explanation.available && explanation.note.is_some());
+}
+
+/// Wherever the budget ends, the report says so and claims nothing else.
+#[test]
+fn an_explanation_may_not_fit_the_budget() {
+    let mut world = World::new();
+    let source = "sigmaProp(OUTPUTS.forall({ (b: Box) => b.value > 3000000L }))";
+    let id = world.utxo.add(held(out(&contract(source), ERG), 0));
+    let tx = Transaction {
+        inputs: vec![input(id, &[])],
+        data_inputs: vec![],
+        output_candidates: vec![out(&anyone(), ERG - FEE), fee()],
+    };
+    let (mut undecided, mut unexplained, mut explained) = (0, 0, 0);
+    for max_cost in (12_000..13_000).step_by(3) {
+        let mut asked = request(bytes_of(&tx));
+        asked.max_cost = max_cost;
+        let report = world.check(asked);
+        let Some(problem) = report.problems.first() else {
+            assert_eq!(report.valid, None);
+            undecided += 1;
+            continue;
+        };
+        assert_eq!(report.valid, Some(false));
+        match &problem.explanation {
+            Some(found) if found.available => explained += 1,
+            _ => unexplained += 1,
+        }
+    }
+    assert!(undecided > 0 && unexplained > 0 && explained > 0);
+}
+
+/// Names that double at every step would be 2^40 characters written out.
+#[test]
+fn a_text_stays_short() {
+    let mut source = String::from("{ val a0 = OUTPUTS(0).value + SELF.value\n");
+    for i in 1..40 {
+        source.push_str(&format!(
+            "val a{i} = max(a{p}, a{p} % {}L)\n",
+            i + 90,
+            p = i - 1
+        ));
+    }
+    source.push_str("sigmaProp(a39 < 0L && a39 + a38 < 1L) }");
+    let started = Instant::now();
+    let report = spend(&source, &[], &[]);
+    assert_eq!(codes(&report.problems), ["script_false"]);
+    let text = serde_json::to_string(&report).unwrap();
+    assert!(text.len() < 20_000, "{}", text.len());
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+// ----- rules -----
+
+#[test]
+fn a_valid_transaction_has_no_problems() {
+    let (world, tx) = plain();
+    let report = check(&world, &tx);
+    assert_eq!(report.valid, Some(true));
+    assert_eq!(report.pool.accepted, Some(true));
+    assert!(report.problems.is_empty() && report.pool.problems.is_empty());
+    assert_eq!(report.inputs[0].status, TxCheckInputStatus::Ok);
+    assert_eq!(report.fee, FEE.to_string());
+    assert_eq!(report.size, bytes_of(&tx).len());
+    assert_eq!(report.balance.erg.input, report.balance.erg.output);
+}
+
+#[test]
+fn every_broken_rule_is_reported_at_once() {
+    let (mut world, mut tx) = plain();
+    let old = with(
+        out(&contract("sigmaProp(HEIGHT < 7)"), ERG),
+        &[([9; 32], 5)],
+        &[],
+    );
+    tx.inputs.push(input(world.utxo.add(held(old, 1)), &[]));
+    tx.data_inputs.push(DataInput {
+        box_id: Digest32::from_bytes([5; 32]),
+    });
+    let mut late = out(&anyone(), 10);
+    late.creation_height = HEIGHT + 1;
+    let mut early = with(out(&anyone(), ERG), &[([9; 32], 8), ([8; 32], 1)], &[]);
+    early.creation_height = 3;
+    tx.output_candidates.extend([late, early]);
+    // The data box is missing, so scripts wait for it.
+    let report = check(&world, &tx);
+    assert_eq!(
+        codes(&report.problems),
+        [
+            "data_input_missing",
+            "value_below_minimum",
+            "creation_height_too_high",
+            "creation_height_too_low",
+            "erg_not_balanced",
+            "token_not_balanced",
+            "token_not_balanced",
+        ]
+    );
+    assert_eq!(report.inputs[1].status, TxCheckInputStatus::NotChecked);
+    assert_eq!(report.pool.accepted, Some(false));
+    let found = &report.problems;
+    assert_eq!(found[0].data_input, Some(0));
+    assert_eq!((found[1].output, found[3].output), (Some(2), Some(3)));
+    assert_eq!(found[4].details["missing"], "10");
+    assert_eq!(found[6].details["missing"], "3");
+
+    // With it, the false script is one more.
+    tx.data_inputs.clear();
+    let report = check(&world, &tx);
+    let found = codes(&report.problems);
+    assert_eq!(found.len(), 7, "{found:?}");
+    assert_eq!(found.last(), Some(&"script_false"));
+    assert_eq!(report.inputs[0].status, TxCheckInputStatus::Ok);
+    let token = report
+        .balance
+        .tokens
+        .iter()
+        .find(|t| t.id == "09".repeat(32));
+    assert_eq!(token.unwrap().output, "8");
+}
+
+#[test]
+fn single_rules() {
+    let (world, tx) = plain();
+    let with_outputs = |outputs: Vec<ErgoBoxCandidate>| Transaction {
+        output_candidates: outputs,
+        ..tx.clone()
+    };
+    let new_token = *tx.inputs[0].box_id.as_bytes();
+    let whole = |c: ErgoBoxCandidate| vec![c, fee()];
+    let mut twice = tx.clone();
+    twice.inputs.push(tx.inputs[0].clone());
+    let mut twice_read = tx.clone();
+    twice_read.data_inputs = vec![
+        DataInput {
+            box_id: tx.inputs[0].box_id
+        };
+        3
+    ];
+    for (tx, expected) in [
+        (with_outputs(vec![]), "no_outputs"),
+        (twice, "duplicate_input"),
+        (twice_read, "duplicate_data_inputs"),
+        (
+            with_outputs(whole(with(out(&anyone(), ERG - FEE), &[([1; 32], 1)], &[]))),
+            "token_not_balanced",
+        ),
+        (
+            with_outputs(whole(with(
+                out(&anyone(), ERG - FEE),
+                &[(new_token, 0)],
+                &[],
+            ))),
+            "token_amount_not_positive",
+        ),
+        (
+            with_outputs(whole(with(
+                out(&anyone(), ERG - FEE),
+                &[],
+                &[bytes(&[1; 4090])],
+            ))),
+            "box_too_large",
+        ),
+        (
+            with_outputs(vec![out(&anyone(), ERG - 1)]),
+            "erg_not_balanced",
+        ),
+    ] {
+        let report = check(&world, &tx);
+        assert!(
+            codes(&report.problems).contains(&expected),
+            "{expected}: {:?}",
+            report.problems
+        );
+    }
+    // Minting under the id of the first input is no problem.
+    let minted = whole(with(out(&anyone(), ERG - FEE), &[(new_token, 7)], &[]));
+    let report = check(&world, &with_outputs(minted));
+    assert_eq!(report.valid, Some(true));
+    assert_eq!(report.balance.tokens[0].minted, "7");
+}
+
+#[test]
+fn a_spent_input_says_by_whom() {
+    let (mut world, tx) = plain();
+    let id = tx.inputs[0].box_id;
+    let gone = world.utxo.0.remove(&id).unwrap();
+    let report = check(&world, &tx);
+    assert_eq!(codes(&report.problems), ["input_missing"]);
+    assert_eq!(report.inputs[0].status, TxCheckInputStatus::Missing);
+    assert!(!report.balance.complete);
+
+    let spent = History::SpentBy {
+        transaction: "ab".repeat(32),
+        height: 123,
+    };
+    world.history.insert(id, spent);
+    let report = check(&world, &tx);
+    assert_eq!(report.problems[0].details["spent_at_height"], 123);
+    assert!(report.problems[0].message.contains("spent at height 123"));
+
+    // With the box in the request its script is checked all the same.
+    let mut asked = request(bytes_of(&tx));
+    asked.boxes.insert(*id.as_bytes(), gone);
+    let report = world.check(asked);
+    assert_eq!(report.valid, Some(false));
+    assert_eq!(codes(&report.problems), ["input_missing"]);
+    assert_eq!(report.inputs[0].source, Some(TxCheckBoxSource::Request));
+    assert!(report.cost.is_some() && report.balance.complete);
+}
+
+#[test]
+fn an_unsigned_transaction_is_reduced() {
+    let mut world = World::new();
+    let id = world.utxo.add(held(out(&contract(KEY), ERG), 0));
+    let tx = Transaction {
+        inputs: vec![input(id, &[])],
+        data_inputs: vec![],
+        output_candidates: vec![out(&anyone(), ERG - FEE), fee()],
+    };
+    let mut asked = request(bytes_of(&tx));
+    asked.signed = None;
+    let report = world.check(asked);
+    assert_eq!((report.valid, report.signed), (Some(true), false));
+    assert_eq!(report.inputs[0].status, TxCheckInputStatus::NeedsSignature);
+    assert_eq!(report.pool.accepted, None);
+    assert!(report.notes[0].contains("signatures were not checked"));
+    assert!(report.cost.unwrap() > 10_000);
+
+    let report = check(&world, &tx);
+    assert_eq!(codes(&report.problems), ["proof_missing"]);
+}
+
+#[test]
+fn storage_rent() {
+    let mut world = World::new();
+    let mut old = out(&contract(KEY), ERG);
+    old.creation_height = 1000;
+    let id = world.utxo.add(held(old.clone(), 0));
+    let claim = |mut kept: ErgoBoxCandidate, height| {
+        kept.creation_height = height;
+        let paid = ERG - kept.value;
+        Transaction {
+            inputs: vec![input(id, &[(127, SigmaType::SShort, SigmaValue::Short(0))])],
+            data_inputs: vec![],
+            output_candidates: vec![kept, out(&anyone(), paid)],
+        }
+    };
+    let keep = |value| out(&contract(KEY), value);
+    let report = check(&world, &claim(keep(ERG - 100_000), HEIGHT));
+    assert_eq!(report.valid, Some(true));
+    assert_eq!(report.inputs[0].status, TxCheckInputStatus::StorageRent);
+
+    let report = check(&world, &claim(keep(ERG / 2), HEIGHT - 1));
+    assert_eq!(codes(&report.problems), ["storage_rent_refused"]);
+    assert_eq!(
+        report.problems[0].details["wrong"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    world.config.reject_storage_rent_txs = true;
+    let report = check(&world, &claim(keep(ERG - 100_000), HEIGHT));
+    assert_eq!(report.valid, Some(true));
+    assert!(codes(&report.pool.problems).contains(&"storage_rent_policy"));
+    assert_eq!(report.pool.accepted, Some(false));
+}
+
+#[test]
+fn the_pool_has_its_own_rules() {
+    let (mut world, tx) = plain();
+    let id = Digest32::from_bytes(*blake2b256(&bytes_to_sign(&tx).unwrap()).as_bytes());
+
+    world.config.min_relay_fee_nano_erg = FEE + 1;
+    world.config.max_tx_cost = 10;
+    let report = check(&world, &tx);
+    assert_eq!(report.valid, Some(true));
+    assert_eq!(
+        codes(&report.pool.problems),
+        ["fee_too_low", "too_costly_for_pool"]
+    );
+    assert!(report.pool.problems[0]
+        .message
+        .starts_with("Valid in a block, but this node's pool declines it because it pays a fee"));
+    assert_eq!(report.pool.accepted, Some(false));
+    world.config = MempoolConfig::default();
+
+    let spender = Digest32::from_bytes([3; 32]);
+    world.pool.inputs = Arc::new([(tx.inputs[0].box_id, spender)].into());
+    let report = check(&world, &tx);
+    assert_eq!(report.valid, Some(true));
+    assert_eq!(codes(&report.pool.problems), ["spent_in_pool"]);
+    assert_eq!(report.pool.problems[0].details["spent_by"], "03".repeat(32));
+    assert_eq!(report.pool.accepted, None);
+
+    world.pool.transactions = Arc::new(vec![(id, Arc::from(bytes_of(&tx)))]);
+    let report = check(&world, &tx);
+    assert_eq!(codes(&report.pool.problems), ["already_in_pool"]);
+
+    // A transaction over the pool's size limit is not looked into.
+    world.config.max_tx_size_bytes = 10;
+    let report = world.check(request(bytes_of(&tx)));
+    assert_eq!(report.valid, None);
+    assert!(codes(&report.pool.problems).contains(&"too_large_for_pool"));
+}
+
+#[test]
+fn an_output_of_a_pool_transaction() {
+    let (mut world, tx) = plain();
+    let id = tx.inputs[0].box_id;
+    let parent = world.utxo.0.remove(&id).unwrap();
+    world.pool.outputs = Arc::new([(id, parent)].into());
+    let report = world.check(request(bytes_of(&tx)));
+    assert_eq!(report.valid, Some(true));
+    assert_eq!(report.inputs[0].source, Some(TxCheckBoxSource::Pool));
+    assert!(report.notes[0].contains("only after that one"));
+}
+
+// ----- limits -----
+
+/// All evaluations for one report share one budget, and the report does not
+/// call a transaction invalid because the budget ended.
+#[test]
+fn the_budget_is_no_verdict() {
+    let (world, tx) = plain();
+    let mut asked = request(bytes_of(&tx));
+    asked.max_cost = 100;
+    let report = world.check(asked);
+    assert_eq!(report.valid, None);
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    assert!(report
+        .notes
+        .iter()
+        .any(|n| n.contains("100 block cost units")));
+    assert_eq!(report.pool.accepted, None);
+}
+
+#[test]
+fn the_cost_of_a_block_is_a_rule() {
+    let (mut world, tx) = plain();
+    world.chain.params.max_block_cost = 5_000;
+    let report = check(&world, &tx);
+    assert_eq!(codes(&report.problems), ["cost_limit"]);
+}
+
+#[test]
+fn bytes_that_are_no_transaction() {
+    let (world, tx) = plain();
+    let all = Check {
+        chain: &world.chain,
+        utxo: &world.utxo,
+        pool: &world.pool,
+        config: &world.config,
+        history: &|_| History::Unknown,
+    };
+    let whole = bytes_of(&tx);
+    let mut longer = whole.clone();
+    longer.extend([1, 2]);
+    for (bytes, expected) in [
+        (whole[..40].to_vec(), "near byte"),
+        (longer, "2 more follow"),
+        (vec![], "near byte 0"),
+    ] {
+        match all.run(request(bytes)) {
+            Err(TxCheckError::Unreadable(detail)) => {
+                assert!(detail.contains(expected), "{detail}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+// ----- a real store -----
+
+/// The checker of a node, over its database and its published pool.
+#[test]
+fn the_checker_reads_the_committed_state() {
+    use ergo_ser::header::serialize_header;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = ergo_state::store::StateStore::open(&directory.path().join("state.redb"))
+        .unwrap()
+        .with_non_durable_commits_for_test();
+    let mut own = out(&anyone(), ERG);
+    own.creation_height = 1;
+    let own = held(own, 0);
+    let id = own.box_id().unwrap();
+    store
+        .initialize_genesis(&[(*id.as_bytes(), own.bytes().unwrap())])
+        .unwrap();
+    let publisher = crate::snapshot::SnapshotPublisher::new(
+        ergo_api::types::ApiInfo {
+            agent_name: "test".into(),
+            node_name: "test".into(),
+            network: "mainnet".into(),
+            version: "0.0.0".into(),
+            started_at_unix_ms: 0,
+            uptime_seconds: 0,
+            target_block_interval_ms: 120_000,
+        },
+        Instant::now(),
+        ergo_api::types::ApiWeightFunction::Cost,
+    );
+    let checker = TxChecker::new(
+        store.reader_handle(),
+        None,
+        publisher.handle(),
+        MempoolConfig::default(),
+        None,
+    );
+    let tx = |value| {
+        let mut outputs = vec![out(&anyone(), value), fee()];
+        for output in &mut outputs {
+            output.creation_height = 2;
+        }
+        bytes_of(&Transaction {
+            inputs: vec![input(id, &[])],
+            data_inputs: vec![],
+            output_candidates: outputs,
+        })
+    };
+    assert!(matches!(
+        checker.check(request(tx(ERG - FEE))),
+        Err(TxCheckError::Unavailable(_))
+    ));
+
+    let mut parent = ModifierId::from_bytes([0; 32]);
+    for height in 1..=3u32 {
+        let header = Header {
+            version: 3,
+            parent_id: parent,
+            ad_proofs_root: Digest32::from_bytes([0; 32]),
+            transactions_root: Digest32::from_bytes([0; 32]),
+            state_root: ergo_primitives::digest::ADDigest::from_bytes([0; 33]),
+            timestamp: 1_700_000_000 + u64::from(height),
+            extension_root: Digest32::from_bytes([0; 32]),
+            n_bits: 16842752,
+            height,
+            votes: [0; 3],
+            unparsed_bytes: Vec::new(),
+            solution: ergo_ser::autolykos::AutolykosSolution::V2 {
+                pk: ergo_primitives::group_element::GroupElement::from([3; 33]),
+                nonce: [0; 8],
+            },
+        };
+        let (bytes, header_id) = serialize_header(&header).unwrap();
+        store.store_header(header_id.as_bytes(), &bytes).unwrap();
+        let root = store.root_digest();
+        store
+            .apply_block_unchecked_for_test(height, header_id.as_bytes(), &root, &[])
+            .unwrap();
+        parent = header_id;
+    }
+    let report = checker.check(request(tx(ERG - FEE))).unwrap();
+    assert_eq!((report.valid, report.height), (Some(true), 4));
+    assert_eq!(report.pool.accepted, Some(true));
+    let report = checker.check(request(tx(ERG))).unwrap();
+    assert_eq!(codes(&report.problems), ["erg_not_balanced"]);
+    assert_eq!(report.problems[0].details["missing"], FEE.to_string());
+}
+
+// ----- mainnet -----
+
+#[derive(serde::Deserialize)]
+struct Mined {
+    headers: HashMap<String, MinedHeader>,
+    transactions: Vec<MinedTransaction>,
+}
+
+#[derive(serde::Deserialize)]
+struct MinedHeader {
+    timestamp: u64,
+    n_bits: u64,
+    version: u8,
+    miner_pk_hex: String,
+}
+
+#[derive(serde::Deserialize)]
+struct MinedTransaction {
+    tx_id: String,
+    height: u32,
+    block_cost: u64,
+    tx_bytes: String,
+}
+
+/// The transactions of two mainnet blocks, each with a world it is valid in.
+fn mined() -> Vec<(World, MinedTransaction)> {
+    let read = |path: &str| std::fs::read_to_string(format!("../test-vectors/{path}")).unwrap();
+    let mined: Mined =
+        serde_json::from_str(&read("ergo-sigma/cost-total/mainnet_700000_700001.json")).unwrap();
+    let boxes: Vec<serde_json::Value> =
+        serde_json::from_str(&read("mainnet/input_boxes_700000_700010.json")).unwrap();
+    let boxes: Vec<ErgoBox> = boxes
+        .iter()
+        .map(|b| ergo_rest_json::decode::decode_on_chain_ergo_box_json(b).unwrap())
+        .collect();
+    let headers = mined.headers;
+    mined
+        .transactions
+        .into_iter()
+        .map(|tx| {
+            let mut world = World::new();
+            for held in &boxes {
+                world.utxo.add(held.clone());
+            }
+            let header = &headers[&tx.height.to_string()];
+            world.chain.params = ProtocolParams::mainnet_default();
+            world.chain.ctx = TransactionContext {
+                height: tx.height,
+                miner_pubkey: hex::decode(&header.miner_pk_hex)
+                    .unwrap()
+                    .try_into()
+                    .unwrap(),
+                pre_header_timestamp: header.timestamp,
+                activated_script_version: header.version - 1,
+                pre_header_version: header.version,
+                pre_header_parent_id: [0; 32],
+                pre_header_n_bits: header.n_bits,
+                pre_header_votes: [0; 3].into(),
+            };
+            (world, tx)
+        })
+        .collect()
+}
+
+/// The transactions of eleven blocks in the context of one of them, and some
+/// changes of each: the check never says anything else than validation.
+#[test]
+fn the_verdict_is_that_of_validation() {
+    let blocks = std::fs::read_to_string("../test-vectors/mainnet/blocks_700000_700010.json");
+    let blocks: Vec<serde_json::Value> = serde_json::from_str(&blocks.unwrap()).unwrap();
+    let (mut world, _) = mined().pop().unwrap();
+    let all: Vec<Transaction> = blocks
+        .iter()
+        .flat_map(|block| block["transactions"].as_array().unwrap())
+        .map(|tx| hex::decode(tx["bytes"].as_str().unwrap()).unwrap())
+        .map(|bytes| read_transaction(&mut VlqReader::new(&bytes)).unwrap())
+        .collect();
+    // Some spend outputs of others.
+    for tx in &all {
+        let id = ModifierId::from_bytes(*blake2b256(&bytes_to_sign(tx).unwrap()).as_bytes());
+        for (index, candidate) in tx.output_candidates.iter().enumerate() {
+            world.utxo.add(ErgoBox {
+                candidate: candidate.clone(),
+                transaction_id: id,
+                index: index as u16,
+            });
+        }
+    }
+    world.chain.ctx.height = 700_010;
+    let (mut valid, mut wrong_proofs, mut explained) = (0, 0, 0);
+    for tx in &all {
+        valid += usize::from(check(&world, tx).valid == Some(true));
+        let mut later = tx.clone();
+        later.output_candidates[0].creation_height ^= 1;
+        let mut moved = tx.clone();
+        moved.output_candidates.rotate_left(1);
+        let mut poorer = tx.clone();
+        poorer.output_candidates[0].value -= 1;
+        for changed in [later, moved, poorer] {
+            let report = check(&world, &changed);
+            for p in &report.problems {
+                wrong_proofs += usize::from(p.code == "proof_wrong");
+                explained += usize::from(p.explanation.as_ref().is_some_and(|e| e.available));
+                let known = p.explanation.as_ref().is_none_or(|e| {
+                    e.available || e.note.as_ref().unwrap().starts_with("Only the first 8")
+                });
+                assert!(known, "{p:?}");
+            }
+        }
+    }
+    println!(
+        "{} transactions, {valid} valid, {wrong_proofs} wrong proofs, {explained} explained",
+        all.len()
+    );
+    assert!(valid >= 30 && wrong_proofs >= 50 && explained >= 10);
+}
+
+#[test]
+fn mined_transactions_are_valid_at_their_cost() {
+    let mined = mined();
+    assert!(mined.len() >= 5, "{}", mined.len());
+    for (world, tx) in mined {
+        let report = world.check(request(hex::decode(&tx.tx_bytes).unwrap()));
+        assert_eq!(
+            report.valid,
+            Some(true),
+            "{}: {:?}",
+            tx.tx_id,
+            report.problems
+        );
+        assert_eq!(report.id, tx.tx_id);
+        assert_eq!(report.cost, Some(tx.block_cost), "{}", tx.tx_id);
+    }
+}
+
+/// These five have contracts only; without proofs nothing about them changes.
+#[test]
+fn a_changed_contract_transaction_says_what_changed() {
+    for (world, mined) in mined() {
+        let bytes = hex::decode(&mined.tx_bytes).unwrap();
+        let mut tx = read_transaction(&mut VlqReader::new(&bytes)).unwrap();
+        let mut asked = request(bytes);
+        asked.signed = Some(false);
+        let report = world.check(asked);
+        assert_eq!(
+            (report.valid, report.cost),
+            (Some(true), Some(mined.block_cost))
+        );
+
+        tx.output_candidates[0].value += 1;
+        let report = check(&world, &tx);
+        let found = codes(&report.problems);
+        assert!(found.contains(&"erg_not_balanced"), "{found:?}");
+    }
+}

@@ -1003,6 +1003,11 @@ fn router_with_mempool_and_security_and_inventory_and_wallet_moved(
         config: script_config,
         compute: services.compute.clone(),
     };
+    let tx_check_state = crate::v1::tx_check::TxCheckState {
+        node: services.tx_check(),
+        compute: services.compute.clone(),
+        limits: script_state.config.clone(),
+    };
     // Operator/control group (`node/*`, `network/*`, `mining/*`, `voting/*`).
     // Mixed tiers over one `OperatorState`: T0 reads share the same
     // per-node governor (`CheapRead`); T1/T2 controls ride the v1 api-key gate
@@ -1029,6 +1034,7 @@ fn router_with_mempool_and_security_and_inventory_and_wallet_moved(
         &mut inventory,
         rust_api::product_router(rust_api::ProductRouterState {
             script: script_state,
+            tx_check: tx_check_state,
             api: v1_state,
             wallet_chain: v1_wallet_chain,
             operator: v1_operator_state,

@@ -1,4 +1,4 @@
-//! `transactions/*` reads + submit/check. `GET /transactions/{tx_id}` unifies
+//! `transactions/*` reads + submit. `GET /transactions/{tx_id}` unifies
 //! the confirmed (extra-index) and unconfirmed (mempool overlay) views behind
 //! one shape; `POST /transactions/{submit,check}` are the canonical submit
 //! paths (`mempool/{submit,check}` stays a documented alias, added by the
@@ -389,27 +389,6 @@ fn unconfirmed_tx(
     ),
 )]
 pub async fn submit(State(state): State<V1State>, body: Bytes) -> Response {
-    submit_inner(state, body, SubmitMode::Broadcast).await
-}
-
-/// `POST /api/v1/transactions/check` — validate raw tx bytes without
-/// broadcasting. Also mounted at `POST /api/v1/mempool/check` (Overlap O1).
-#[utoipa::path(
-    post, path = "/api/v1/transactions/check", tag = "transactions",
-    request_body = RawTransactionBytes,
-    responses(
-        (status = 200, description = "Would be admitted — `{ tx_id }`", body = serde_json::Value),
-        (status = 400, description = "Would be rejected by admission", body = V1Error),
-        (status = 409, description = "Already in the pool (duplicate), or the node takes no transactions (submit_disabled)", body = V1Error),
-        (status = 503, description = "Node still syncing (node_not_ready) or busy (overloaded), both with Retry-After; or shutting down", body = V1Error),
-        (status = 504, description = "Admission timed out", body = V1Error),
-    ),
-)]
-pub async fn check(State(state): State<V1State>, body: Bytes) -> Response {
-    submit_inner(state, body, SubmitMode::CheckOnly).await
-}
-
-async fn submit_inner(state: V1State, body: Bytes, mode: SubmitMode) -> Response {
     let Some(submit) = state.submit.clone() else {
         return v1_error(
             Reason::SubmitDisabled,
@@ -417,7 +396,10 @@ async fn submit_inner(state: V1State, body: Bytes, mode: SubmitMode) -> Response
             "the submit channel is unavailable in this configuration",
         );
     };
-    match submit.submit_transaction(body.to_vec(), mode).await {
+    match submit
+        .submit_transaction(body.to_vec(), SubmitMode::Broadcast)
+        .await
+    {
         Ok(tx_id) => (axum::http::StatusCode::OK, Json(json!({ "tx_id": tx_id }))).into_response(),
         Err(error) => submit_refused(error),
     }

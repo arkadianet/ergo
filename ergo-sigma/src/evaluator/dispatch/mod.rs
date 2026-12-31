@@ -22,6 +22,7 @@ mod pre_checks;
 // router the opcode handlers recurse through; `expr_has_deserialize` and
 // `pre_reduction_checks` are consumed by `crate::reduce`.
 use ast_walk::reads_deserialize_node;
+pub(in crate::evaluator) use ast_walk::{inline_placeholders, substitute_deserialize};
 pub(in crate::evaluator) use eval::eval_expr;
 pub(crate) use pre_checks::pre_reduction_checks;
 pub use pre_checks::validate_group_element;

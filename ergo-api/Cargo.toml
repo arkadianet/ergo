@@ -20,6 +20,7 @@ futures-util       = { workspace = true }
 serde              = { workspace = true, features = ["derive"] }
 serde_json         = { workspace = true }
 hex                = { workspace = true }
+indexmap           = { workspace = true }
 k256               = { workspace = true }
 blake2             = { workspace = true }
 # gzip for the dashboard's own traffic (`server/delivery.rs`).

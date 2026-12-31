@@ -251,6 +251,7 @@ pub(super) async fn bind(
     let is_pruned = config.blocks_to_keep != -1;
     let reemission_rules =
         super::build_reemission_rules(&config.chain_spec, config.check_reemission_rules);
+    let tx_check_reemission = reemission_rules.clone();
     let reemission_inputs = reemission_rules
         .as_ref()
         .map(|rules| {
@@ -398,6 +399,16 @@ pub(super) async fn bind(
     api_services
         .set_resource_limits(config.api_resource_limits.clone())
         .map_err(|e| e.to_string())?;
+    // A digest node has no boxes to check a transaction against.
+    if store.as_utxo().is_some() {
+        api_services.set_tx_check(Arc::new(crate::tx_check::TxChecker::new(
+            store.reader_handle(),
+            tx_check_reemission,
+            snapshot_publisher.handle(),
+            config.mempool_config.clone(),
+            indexer_for_api.clone(),
+        )));
+    }
     if api_services.realtime.bus.is_enabled() {
         mempool.set_observer(Some(Arc::new(
             crate::realtime_mempool_bridge::RealtimeMempoolObserver::new(

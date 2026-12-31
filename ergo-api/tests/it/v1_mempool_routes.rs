@@ -640,19 +640,17 @@ async fn fee_histogram_is_mempool_view_disabled_without_chain_bridge() {
     );
 }
 
-// ----- O1 submit/check aliases -----
+// ----- O1 submit alias -----
 
 #[tokio::test]
-async fn submit_and_check_aliases_match_the_canonical_routes() {
+async fn submit_alias_matches_the_canonical_route() {
     let tx_id = "cd".repeat(32);
     let submit: Arc<dyn NodeSubmit> = Arc::new(StubSubmit {
         tx_id: tx_id.clone(),
     });
 
-    for (alias, canonical) in [
-        ("/api/v1/mempool/submit", "/api/v1/transactions/submit"),
-        ("/api/v1/mempool/check", "/api/v1/transactions/check"),
-    ] {
+    {
+        let (alias, canonical) = ("/api/v1/mempool/submit", "/api/v1/transactions/submit");
         let ring = Arc::new(MempoolDepthRing::new());
         let a = app_full(
             Some(Arc::new(StubChain)),

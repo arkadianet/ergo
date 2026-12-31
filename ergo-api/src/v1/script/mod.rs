@@ -111,7 +111,7 @@ impl ScriptConfig {
     /// The effective per-request cost ceiling: the group ceiling, optionally
     /// lowered by a caller-supplied `max_cost` (never raised above the group
     /// ceiling), clamped to at least 1 block-cost unit.
-    fn effective_cost_limit(&self, requested: Option<u64>) -> u64 {
+    pub(crate) fn effective_cost_limit(&self, requested: Option<u64>) -> u64 {
         let group = self.max_cost.clamp(1, MAX_BLOCK_COST);
         match requested {
             Some(r) => r.clamp(1, group),

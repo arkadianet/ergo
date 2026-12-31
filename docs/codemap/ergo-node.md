@@ -69,6 +69,8 @@ ergo-wallet-service, ergo-wallet-protocol
 - `src/node/wallet_bridge/chain_client.rs` — in-process chain protocol adapter
   behind the `/api/v1/chain/*` routes the daemon syncs from.
 - `src/node/wallet_bridge/chain_snapshot.rs` — committed signing snapshot adapter.
+- `src/tx_check/` — the judgement behind `POST /api/v1/transactions/check`: validation's
+  verdict on a database snapshot, all broken rules, each input on its own, the pool's limits.
 - `src/node/legacy_wallet.rs` — the legacy wallet an earlier release left in
   `state.redb`: publishes the verified handoff copy at `data_dir/wallet-handoff/`
   and resolves its first-address reward key for an unpinned miner.

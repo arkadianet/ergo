@@ -319,17 +319,13 @@ async fn mempool_submit_alias_returns_tx_id() {
     );
 }
 
+/// The check does not go through the submission bridge.
 #[tokio::test]
-async fn mempool_check_alias_returns_tx_id() {
-    let tx_id = "ef".repeat(32);
-    let leaked: &'static str = Box::leak(tx_id.clone().into_boxed_str());
-    let app = build_app(Some(StubSubmit::ok(leaked)));
+async fn mempool_check_does_not_submit() {
+    let app = build_app(Some(StubSubmit::ok("ef")));
     let (status, body) = post(app, "/api/v1/mempool/check", b"raw".to_vec()).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        body.get("tx_id").and_then(|x| x.as_str()),
-        Some(tx_id.as_str())
-    );
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(v1_reason(&body), "submit_disabled");
 }
 
 #[tokio::test]
@@ -367,7 +363,7 @@ async fn mempool_submit_without_bridge_is_submit_disabled_409() {
 }
 
 #[tokio::test]
-async fn mempool_submit_and_check_dispatch_correct_mode() {
+async fn mempool_submit_broadcasts() {
     use std::sync::atomic::{AtomicU8, Ordering};
     static SAW_BROADCAST: AtomicU8 = AtomicU8::new(0);
     static SAW_CHECK_ONLY: AtomicU8 = AtomicU8::new(0);
@@ -384,12 +380,9 @@ async fn mempool_submit_and_check_dispatch_correct_mode() {
         }),
     });
 
-    let app = build_app(Some(recording.clone()));
+    let app = build_app(Some(recording));
     let (s1, _) = post(app, "/api/v1/mempool/submit", b"x".to_vec()).await;
     assert_eq!(s1, StatusCode::OK);
-    let app = build_app(Some(recording));
-    let (s2, _) = post(app, "/api/v1/mempool/check", b"x".to_vec()).await;
-    assert_eq!(s2, StatusCode::OK);
 
     assert_eq!(
         SAW_BROADCAST.load(Ordering::SeqCst),
@@ -398,8 +391,8 @@ async fn mempool_submit_and_check_dispatch_correct_mode() {
     );
     assert_eq!(
         SAW_CHECK_ONLY.load(Ordering::SeqCst),
-        1,
-        "/check → CheckOnly"
+        0,
+        "/submit is no check"
     );
 }
 

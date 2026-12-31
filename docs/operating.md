@@ -744,16 +744,17 @@ every other snapshot-fed field.
 
 ## Dry-running a transaction (the one recommended path)
 
-To validate an unsigned transaction against current state **without
-broadcasting**, use `POST /api/v1/transactions/simulate` — it runs the real
-validation pipeline (current UTXO + mempool context) and returns structured
-failure detail (cost, failing input, reason). `fee-estimate` and `status`
+To validate a transaction, signed or not, against current state **without
+broadcasting**, use `POST /api/v1/transactions/check` — it runs the real
+validation (current UTXO + mempool context) and lists everything that is
+wrong, down to the false conditions of a contract. See
+[checking a transaction](transaction-check.md). `fee-estimate` and `status`
 live beside it.
 
 The `/api/v1/script/*` playground (compile / execute / cost / explain /
 diff) is the CONTRACT-developer surface: single-script reduction with
 traces, not whole-transaction validation. If you hold a full unsigned tx,
-`transactions/simulate` is the path; reach for `script/*` when iterating on
+`transactions/check` is the path; reach for `script/*` when iterating on
 a guard script itself. Typed event push for consumers is documented in
 [events.md](events.md).
 

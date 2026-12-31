@@ -3,6 +3,7 @@ mod deep;
 mod dispatch;
 mod env;
 mod eval_ctx;
+pub mod explain;
 mod helpers;
 mod items;
 mod lowered;

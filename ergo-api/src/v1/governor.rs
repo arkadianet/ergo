@@ -54,14 +54,14 @@ const UNKNOWN_IP: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
 /// Cost class of a route. The weight (tokens
 /// consumed per request) grows with server-side work: a cheap snapshot read,
 /// a heavier indexed/scan read, or attacker-driven compute (script execute,
-/// tx build/simulate).
+/// tx build/check).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteClass {
     /// Snapshot-backed constant-work reads (`node/*`, `diagnostics`, tips).
     CheapRead,
     /// Indexed / paginated / bounded-scan reads (`boxes/*`, `holders`, chain lists).
     HeavyRead,
-    /// Attacker-influenced compute (`script/*`, tx build/simulate, `graphql`).
+    /// Attacker-influenced compute (`script/*`, tx build/check, `graphql`).
     Compute,
 }
 

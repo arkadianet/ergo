@@ -40,7 +40,7 @@ impl utoipa::Modify for V1SecurityAddon {
     info(
         title = "Ergo Rust Node — RUST API",
         description = "Compatibility fragment for RUST API product routes under `/api/v1/*`: chain/boxes/tokens/addresses/mempool/transactions \
-reads, tx-intelligence (build/simulate/fee-estimate/status), the ErgoScript playground (`script/*`), semantic decode \
+reads, tx-intelligence (check/build/fee-estimate/status), the ErgoScript playground (`script/*`), semantic decode \
 (`protocols/*`, `boxes/decode`), light-client trustless-sync proofs (`light/*`), time-series analytics (`stats/*`), \
 operator diagnostics, webhooks, real-time WebSocket subscriptions, and node/network/mining/voting \
 operator controls. The canonical complete document is served at `/api-docs/openapi-rust.yaml`. \
@@ -146,9 +146,8 @@ Use BigInt with a lossless parser and send cursor query parameters as decimal te
         crate::v1::routes::mempool::fee_estimate,
         crate::v1::routes::transactions::tx_by_id,
         crate::v1::routes::transactions::submit,
-        crate::v1::routes::transactions::check,
         crate::v1::routes::tx_intel::build::build,
-        crate::v1::routes::tx_intel::simulate::simulate,
+        crate::v1::tx_check::check,
         crate::v1::routes::tx_intel::fee_estimate::fee_estimate,
         crate::v1::routes::tx_intel::status::status,
         crate::v1::routes::decode::list_protocols,
@@ -318,8 +317,6 @@ Use BigInt with a lossless parser and send cursor query parameters as decimal te
             crate::v1::routes::tx_intel::BuildBody,
             crate::v1::routes::tx_intel::BuildResponse,
             crate::v1::routes::tx_intel::FeeEstimateResponse,
-            crate::v1::routes::tx_intel::SimulateBody,
-            crate::v1::routes::tx_intel::SimulateResponse,
             crate::v1::routes::tx_intel::StatusResponse,
             crate::v1::script::handlers::CompileBody,
             crate::v1::script::handlers::CompileResponse,
