@@ -236,7 +236,7 @@ pub(crate) fn derive_events(
             // tip was replaced on the way up — surface the reorg before its
             // replacement blocks. (Deeper reorgs than the 32-block tail
             // can't be distinguished from plain advances and are reported
-            // as blockApplied only — documented at the API level.)
+            // as block_applied only — documented at the API level.)
             if !prev.tip_id.is_empty() {
                 if let Some((_, id, ..)) = obs.recent.iter().find(|(h, ..)| *h == prev.tip_height) {
                     if *id != prev.tip_id {
@@ -317,7 +317,7 @@ pub(crate) fn derive_events(
         // Deep-fork wedge transition: the wedge is a standing condition
         // re-observed every tick, so emit once per distinct stuck tip.
         // Recovery needs no counterpart event — block apply resuming shows
-        // up as blockApplied entries.
+        // up as block_applied entries.
         match &obs.sync_wedged {
             Some((height, id)) if prev.sync_wedged.as_deref() != Some(id.as_str()) => {
                 ring.push(

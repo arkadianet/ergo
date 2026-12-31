@@ -150,7 +150,7 @@ fn resident_kb(status: &str) -> Option<u64> {
 
 #[cfg(not(target_os = "linux"))]
 fn read_rss_kb() -> u64 {
-    // Same resident-memory source as /api/v1/host. On Windows this
+    // Same resident-memory source as /api/v1/node/host. On Windows this
     // is the working set, not private/committed bytes. Refresh only this
     // process; never enumerate the machine's processes on every tick.
     let mut system = sysinfo::System::new();

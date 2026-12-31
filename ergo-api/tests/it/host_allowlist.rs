@@ -319,7 +319,7 @@ async fn container_probes_accept_pod_and_load_balancer_hosts_only_on_probe_route
         "lb-health.example:9099",
         "[fd00::17]:9099",
     ] {
-        for route in ["startup", "liveness", "readiness"] {
+        for route in ["liveness", "readiness"] {
             for method in [Method::GET, Method::HEAD] {
                 let response = app
                     .clone()
@@ -342,7 +342,7 @@ async fn container_probes_accept_pod_and_load_balancer_hosts_only_on_probe_route
             }
         }
         for path in [
-            "/api/v1/node/status",
+            "/api/v1/node/sync",
             "/api/v1/node/config",
             "/api/v1/node/liveness/extra",
             "/api/v1/node/liveness/",

@@ -9,7 +9,7 @@
 //!   reopens cleanly with `nipopow_bootstrap = true`, boot
 //!   classifies `ProofCommitted` and skips reducer construction.
 //! - **Live identity refresh after apply_popow_proof** — the
-//!   `/api/v1/identity` projection reflects the NiPoPoW
+//!   `/api/v1/node/info` projection reflects the NiPoPoW
 //!   provenance after reopen, with sentinel pinned at
 //!   `dense_from_height`.
 //! - **Row A (UTXO-only install)** — a REAL snapshot install

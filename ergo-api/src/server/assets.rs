@@ -8,12 +8,8 @@ use axum::{
     response::{Html, IntoResponse, Response},
     Json,
 };
-use utoipa::OpenApi;
 
-use super::openapi::{
-    native_openapi_yaml, rust_openapi_json, rust_openapi_yaml, scala_openapi_yaml,
-};
-use super::NativeOpenApi;
+use super::openapi::{native_openapi_yaml, scala_openapi_yaml};
 use crate::web::{
     index_html, rust_swagger_html, scala_swagger_html, COMPONENTS_CSS, DASHBOARD_CSS,
     INTER_VARIABLE_WOFF2, JETBRAINS_MONO_WOFF2, OPENAPI_YAML, TOKENS_CSS,
@@ -28,10 +24,6 @@ pub(super) async fn swagger() -> Html<&'static str> {
 }
 
 pub(super) async fn swagger_native() -> Html<&'static str> {
-    Html(rust_swagger_html())
-}
-
-pub(super) async fn swagger_v1() -> Html<&'static str> {
     Html(rust_swagger_html())
 }
 
@@ -58,22 +50,7 @@ pub(super) async fn openapi_scala_yaml(allow_legacy_mining: bool) -> Response {
     ([(header::CONTENT_TYPE, "application/yaml")], yaml).into_response()
 }
 
-pub(super) async fn openapi_rust_yaml() -> Response {
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/yaml")],
-        rust_openapi_yaml(),
-    )
-        .into_response()
-}
-
-pub(super) async fn openapi_rust_json() -> Response {
-    (StatusCode::OK, Json(rust_openapi_json())).into_response()
-}
-
-/// Rust-native `/api/v1/*` OpenAPI spec as YAML, generated from the
-/// [`NativeOpenApi`] derive. A separate surface from the Scala-parity
-/// [`openapi_yaml`] above; both mounts coexist.
+/// The native API's document as YAML.
 pub(super) async fn openapi_native_yaml() -> Response {
     (
         StatusCode::OK,
@@ -83,30 +60,9 @@ pub(super) async fn openapi_native_yaml() -> Response {
         .into_response()
 }
 
-/// Rust-native `/api/v1/*` OpenAPI spec as JSON.
+/// The native API's document as JSON.
 pub(super) async fn openapi_native_json() -> Response {
-    (StatusCode::OK, Json(NativeOpenApi::openapi())).into_response()
-}
-
-/// The v1 product-API OpenAPI spec as YAML, generated from
-/// [`crate::v1::openapi::V1OpenApi`]. A separate document from
-/// [`openapi_native_yaml`] above — see that derive's module docs for why.
-pub(super) async fn openapi_v1_yaml_handler() -> Response {
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/yaml")],
-        crate::v1::openapi::v1_openapi_yaml(),
-    )
-        .into_response()
-}
-
-/// The v1 product-API OpenAPI spec as JSON.
-pub(super) async fn openapi_v1_json() -> Response {
-    (
-        StatusCode::OK,
-        Json(crate::v1::openapi::V1OpenApi::openapi()),
-    )
-        .into_response()
+    Json(super::openapi::native_openapi_json()).into_response()
 }
 
 pub(super) async fn jetbrains_mono_woff2() -> Response {

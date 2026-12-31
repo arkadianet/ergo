@@ -28,7 +28,7 @@ use crate::types::{
 /// time a read method is added — they are **not** a valid production shape. Any
 /// operator-facing implementation MUST override every defaulted method: a
 /// missing override compiles cleanly but then silently serves empty data on a
-/// live endpoint (e.g. `GET /api/v1/votes`). The production `SnapshotReadState`
+/// live endpoint (e.g. `GET /api/v1/voting/votes`). The production `SnapshotReadState`
 /// in `ergo-node` overrides all of them. When adding a method here, make it
 /// required unless test fixtures genuinely never exercise the route.
 pub trait NodeReadState: Send + Sync {
@@ -107,7 +107,7 @@ pub trait NodeReadState: Send + Sync {
         ApiHost::default()
     }
     /// Most-recent full blocks, newest-first, for the dashboard's recent
-    /// list (`GET /api/v1/blocks/recent`). Snapshot-precomputed as a
+    /// list (`GET /api/v1/chain/blocks`). Snapshot-precomputed as a
     /// bounded tail; `n` is clamped to what the snapshot holds. Default
     /// empty so test fixtures needn't override; the production
     /// `SnapshotReadState` serves the precomputed tail.
@@ -115,7 +115,7 @@ pub trait NodeReadState: Send + Sync {
         Vec::new()
     }
     /// Operator-facing voting view: the votable parameters + bounds and the
-    /// operator's configured votes (`GET /api/v1/votes`). Default empty so test
+    /// operator's configured votes (`GET /api/v1/voting/votes`). Default empty so test
     /// fixtures needn't override; the production `SnapshotReadState` serves the
     /// live votable set from the snapshot's active params.
     fn votes(&self) -> ApiVotes {
@@ -613,7 +613,7 @@ pub struct TxBuildError {
 /// `request_shutdown` is non-blocking and idempotent. The handler
 /// returns 202 immediately; the actual drain happens asynchronously
 /// in the action loop's existing shutdown path. Callers that want to
-/// confirm shutdown completed should poll `GET /api/v1/health` until
+/// confirm shutdown completed should poll `GET /api/v1/node/readiness` until
 /// the connection refuses.
 pub trait NodeAdmin: Send + Sync {
     fn request_shutdown(&self);
@@ -673,7 +673,7 @@ pub trait NodeAdmin: Send + Sync {
     fn connect_to_peer(&self, _addr: std::net::SocketAddr) {}
 
     /// Replace the operator's on-chain voting targets (the auth-gated
-    /// `POST /api/v1/votes` write). `targets` is the FULL desired set of
+    /// `POST /api/v1/voting/operator-votes` write). `targets` is the FULL desired set of
     /// `(parameter_id, target_value)` pairs and REPLACES the current set —
     /// an empty slice clears all votes. The implementation validates that each
     /// `parameter_id` is operator-votable and applies the set to the shared
@@ -687,7 +687,7 @@ pub trait NodeAdmin: Send + Sync {
     }
 }
 
-/// Why an operator `POST /api/v1/votes` write was rejected. The handler maps
+/// Why an operator `POST /api/v1/voting/operator-votes` write was rejected. The handler maps
 /// these to HTTP status + a Scala-parity JSON error envelope.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VotingControlError {

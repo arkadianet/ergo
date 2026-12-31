@@ -1,4 +1,4 @@
-//! Mode-label projection, `/api/v1/identity` payload builder, and the
+//! Mode-label projection, `/api/v1/node/info` payload builder, and the
 //! runtime-side activation gate that refuses to start with a config
 //! combo the rest of the runtime doesn't yet support. Pure functions
 //! over [`NodeConfig`].
@@ -35,7 +35,7 @@ pub enum BootstrapKind {
     Both,
 }
 
-/// Compose the human-readable mode label exposed via `/api/v1/identity`
+/// Compose the human-readable mode label exposed via `/api/v1/node/info`
 /// from the three protocol-visible dimensions: `state_type`,
 /// `verify_transactions`, and `blocks_to_keep`.
 ///
@@ -47,7 +47,7 @@ pub(crate) fn mode_label_for(config: &NodeConfig) -> String {
     mode_label_for_inputs(&IdentityInputs::from_config(config), 1, BootstrapKind::None)
 }
 
-/// Cached `NodeConfig` fields the `/api/v1/identity` builder
+/// Cached `NodeConfig` fields the `/api/v1/node/info` builder
 /// reads. Held on `NodeState` so the post-bootstrap refresh
 /// path can rebuild identity without holding the full
 /// `NodeConfig` (which is consumed at boot and not Clone-able
@@ -417,7 +417,7 @@ pub fn rebuild_and_publish_identity(
 /// current store-derived sentinel and bootstrap provenance.
 /// Called from the action loop on bootstrap transitions
 /// (post-`install_snapshot_state`, post-`apply_popow_proof`) so
-/// `/api/v1/identity` reflects live state instead of the
+/// `/api/v1/node/info` reflects live state instead of the
 /// boot-time snapshot.
 pub(crate) fn build_api_identity_from_inputs(
     inputs: &IdentityInputs,

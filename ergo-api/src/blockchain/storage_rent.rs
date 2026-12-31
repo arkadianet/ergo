@@ -368,6 +368,35 @@ fn render_rent_page(
     page_response(state, items, Some(total))
 }
 
+/// One page of the boxes created between `lowest` and `highest`, with their
+/// rent, and the number of such boxes. For `/api/v1/boxes/storage-rent`.
+pub(crate) fn rent_entries(
+    indexer: &dyn IndexerQuery,
+    (lowest, highest): (u32, u32),
+    page: Page,
+    dir: SortDir,
+    factor: i32,
+    chain_params: &dyn ChainParamsView,
+    max_rows: u32,
+) -> Result<(Vec<StorageRentEligibleEntry>, u64), RentPageError> {
+    let (rows, total) = indexer
+        .storage_rent_page_with_budget(lowest, highest, page, dir, max_rows)
+        .map_err(RentPageError::Index)?;
+    let entries = rows
+        .into_iter()
+        .filter_map(|row| build_item(row, factor, chain_params, indexer).transpose())
+        .collect::<Result<_, _>>()
+        .map_err(RentPageError::Box)?;
+    Ok((entries, total))
+}
+
+/// Why a page of rent could not be read.
+pub(crate) enum RentPageError {
+    Index(ergo_indexer_types::IndexerReadError),
+    /// A listed box could not be shown.
+    Box(String),
+}
+
 fn chain_params_unavailable() -> Response {
     (
         StatusCode::SERVICE_UNAVAILABLE,

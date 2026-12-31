@@ -12,7 +12,7 @@ use utoipa::ToSchema;
 
 use super::dto::{address_tx_summary_from_indexed, Collection, V1Asset, V1Balance, V1BalanceEntry};
 use super::extract::V1Query;
-use super::{offset_from_cursor, offset_page, parse_sort, V1State};
+use super::{offset_from_cursor, offset_page, parse_direction, V1State};
 use crate::blockchain::{
     address_to_tree_hash, build_indexed_tx_response, unconfirmed_balance_for_tree, BalanceInfoEntry,
 };
@@ -25,13 +25,14 @@ const DEFAULT_LIMIT: u32 = 20;
 const MAX_LIMIT: u32 = 500;
 
 #[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AddressTxQuery {
     #[serde(default)]
     limit: Option<u32>,
     #[serde(default)]
     cursor: Option<String>,
     #[serde(default)]
-    sort: Option<String>,
+    order: Option<String>,
 }
 
 fn invalid_address(detail: &str) -> Response {
@@ -70,8 +71,8 @@ fn balance_entry_from_info(e: BalanceInfoEntry) -> V1BalanceEntry {
     responses(
         (status = 200, description = "Confirmed + unconfirmed balance", body = V1Balance),
         (status = 400, description = "Invalid address", body = V1Error),
-        (status = 409, description = "Extra index disabled", body = V1Error),
-        (status = 503, description = "Extra index syncing/halted; overloaded (Retry-After: 1) or shutting_down", body = V1Error),
+        (status = 409, description = "Extra index disabled, syncing or halted", body = V1Error),
+        (status = 503, description = "Overloaded (Retry-After: 1) or shutting_down", body = V1Error),
         (status = 500, description = "Internal read failure (internal_error)", body = V1Error),
         (status = 504, description = "Read timed out (timeout)", body = V1Error),
     ),
@@ -133,14 +134,14 @@ pub async fn balance(State(state): State<V1State>, Path(address): Path<String>) 
         ("address" = String, Path, description = "Base58 address"),
         ("limit" = Option<u32>, Query, description = "Page size (default 20, cap 500)"),
         ("cursor" = Option<String>, Query, description = "Opaque page cursor from a prior response"),
-        ("sort" = Option<String>, Query, description = "`desc` (default) or `asc`"),
+        ("order" = Option<String>, Query, description = "`desc` (default) or `asc`"),
     ),
     responses(
         (status = 200, description = "Address transaction history", body = Collection<V1AddressTxSummary>),
-        (status = 400, description = "Invalid address/sort/cursor", body = V1Error),
-        (status = 409, description = "Extra index disabled", body = V1Error),
+        (status = 400, description = "Invalid address/order/cursor", body = V1Error),
+        (status = 409, description = "Extra index disabled, syncing or halted", body = V1Error),
         (status = 500, description = "Failed to assemble the address transaction summary; internal_error on read failure", body = V1Error),
-        (status = 503, description = "Chain reader unavailable, or extra index syncing/halted; overloaded (Retry-After: 1) or shutting_down", body = V1Error),
+        (status = 503, description = "Chain reader unavailable; overloaded (Retry-After: 1) or shutting_down", body = V1Error),
         (status = 504, description = "Read timed out (timeout)", body = V1Error),
     ),
 )]
@@ -157,7 +158,7 @@ pub async fn transactions(
         Ok(h) => h,
         Err(e) => return invalid_address(&e),
     };
-    let dir = match parse_sort(q.sort.as_deref()) {
+    let dir = match parse_direction(q.order.as_deref()) {
         Ok(d) => d,
         Err(e) => return *e,
     };

@@ -1,18 +1,14 @@
 //! `mempool/*` reads.
 //!
-//! Summary (+ derived utilization, active weight-function, and the depth
-//! `history`), the cursor-paginated pool listing, the four `by-*` filtered
-//! views, single pooled-tx detail with resolved `io_box`, and the fee
-//! histogram. `mempool/{submit,check}` are NOT here: per Overlap O1 they are
-//! documented aliases of the canonical `transactions/{submit,check}` handlers,
-//! dual-mounted at the mempool path in [`super::v1_router`] — one handler, two
-//! mounts, no duplicated logic.
+//! Summary (utilization, the active weight function and the depth history), the
+//! paged pool listing with its filters, one pooled transaction with resolved
+//! boxes, the fee histogram and the fee estimate. Sending and checking
+//! transactions is `transactions/{submit,check}`.
 //!
-//! Rich rows come from [`crate::traits::NodeReadState::mempool_transactions`]
-//! (the pre-projected snapshot list). The `by-*` views use a bounded pool-id
-//! scan to learn which txs match, then re-hydrate those ids from the rich list
-//! so every collection shares the ONE `mempool_tx` shape and the keyset
-//! `(priority_weight, tx_id)` cursor.
+//! Rows come from [`crate::traits::NodeReadState::mempool_transactions`], the
+//! pre-projected snapshot list. A filter is a bounded scan of the pool for the
+//! matching ids, which are then looked up in that list, so every row has the
+//! one `mempool_tx` shape.
 
 use std::collections::HashSet;
 use utoipa::ToSchema;
@@ -35,168 +31,124 @@ use super::dto::{
     V1MempoolDepthPoint, V1MempoolSummary, V1MempoolTx, V1MempoolTxDetail, V1MempoolUtilization,
 };
 use super::extract::V1Query;
-use super::{parse_id32, V1State};
+use super::{parse_id32, Order as Direction, V1State};
 use crate::blockchain::build_indexed_box_response;
 use crate::compat::traits::{PoolScanOutcome, PoolTxFilter};
 use crate::compat::NodeChainQuery;
 use crate::types::ApiMempoolTransaction;
 use crate::v1::blocking::ReadLane;
-use crate::v1::cursor::{clamp_limit, decode_opt_cursor, encode_cursor, Page};
+use crate::v1::cursor::{clamp_limit, decode_opt_cursor, Page};
 use crate::v1::error::{v1_error, Reason, V1Error};
 
 // ----- caps (§2.2) --------------------------------------------------------
 
-/// `mempool/transactions` default page + hard cap.
-const LIST_DEFAULT_LIMIT: u32 = 50;
-const LIST_MAX_LIMIT: u32 = 200;
-/// `by-*` views are tighter (server-side filtering work per §2.2).
-const BY_DEFAULT_LIMIT: u32 = 50;
-const BY_MAX_LIMIT: u32 = 100;
 /// `fee-histogram` bins.
 const HIST_DEFAULT_BINS: u32 = 12;
 const HIST_MAX_BINS: u32 = 64;
 /// Depth `history` samples returnable through `mempool/summary`.
 const HISTORY_MAX: u32 = crate::v1::mempool_depth::DEPTH_RING_CAP as u32;
 
+const LIST_DEFAULT_LIMIT: u32 = 50;
+const LIST_MAX_LIMIT: u32 = 200;
+
 // ----- shared: ordering + keyset cursor -----------------------------------
 
-/// Sort key for the pool collections (`?order=`), all descending — the mining
-/// order for `weight`, newest-first for `first_seen`.
+/// What the listing is sorted by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Order {
+enum SortBy {
     Weight,
     FeePerByte,
     FirstSeen,
 }
 
-fn parse_order(raw: Option<&str>) -> Result<Order, Box<Response>> {
+fn parse_sort_by(raw: Option<&str>) -> Result<SortBy, Box<Response>> {
     match raw {
-        None | Some("weight") => Ok(Order::Weight),
-        Some("fee_per_byte") => Ok(Order::FeePerByte),
-        Some("first_seen") => Ok(Order::FirstSeen),
+        None | Some("weight") => Ok(SortBy::Weight),
+        Some("fee_per_byte") => Ok(SortBy::FeePerByte),
+        Some("first_seen") => Ok(SortBy::FirstSeen),
         Some(_) => Err(Box::new(v1_error(
             Reason::InvalidParams,
-            "order must be `weight`, `fee_per_byte`, or `first_seen`",
-            "omit `order` for the default priority-weight (mining) order",
+            "sort_by must be `weight`, `fee_per_byte`, or `first_seen`",
+            "omit `sort_by` for the default priority weight (the mining order)",
         ))),
     }
 }
 
-/// The u64 sort value for a row under the active order.
-fn order_key(t: &ApiMempoolTransaction, order: Order) -> u64 {
-    match order {
-        Order::Weight => t.priority_weight,
-        Order::FeePerByte => t.fee_per_byte_nano_erg,
-        Order::FirstSeen => t.first_seen_unix_ms,
+/// The value of the sort key.
+fn sort_key(t: &ApiMempoolTransaction, sort_by: SortBy) -> u64 {
+    match sort_by {
+        SortBy::Weight => t.priority_weight,
+        SortBy::FeePerByte => t.fee_per_byte_nano_erg,
+        SortBy::FirstSeen => t.first_seen_unix_ms,
     }
 }
 
-/// Keyset cursor payload: `(order, scope, key, tx_id)` of the last row served,
-/// where `key` is the active order's sort value, `order` pins which `?order=`
-/// the cursor was issued under, and `scope` pins which collection/filter
-/// minted it. Opaque to clients (§1.5); the field names mirror the design's
-/// `{w, t}` mempool-keyset example (`o`/`s` added so a cursor replayed against
-/// a different order or a different view fails closed instead of mid-stream
-/// seeking it).
+/// Keyset cursor: resume strictly after `(w, t)`. `s` names the order and the
+/// filters it was issued for, so a cursor cannot be replayed on another view.
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 struct MempoolCursor {
-    o: u8,
     s: String,
     w: u64,
     t: String,
 }
 
-/// Stable wire tag for an [`Order`], embedded in the cursor so a replay against
-/// a different `?order=` is rejected (`invalid_cursor`) instead of mis-seeking.
-fn order_tag(order: Order) -> u8 {
-    match order {
-        Order::Weight => 0,
-        Order::FeePerByte => 1,
-        Order::FirstSeen => 2,
-    }
-}
-
-/// Short collection-scope tag (route family + filter key, hashed) baked into
-/// the cursor so a cursor minted by one view cannot be replayed against
-/// another (`invalid_cursor`), including the same `by-*` route with a
-/// different filter value.
-fn scope_tag(kind: &str, key: &str) -> String {
+/// Short digest of the order and the filters of a listing.
+fn scope_tag(parts: &[&str]) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
-    h.update(kind.as_bytes());
-    h.update([0u8]);
-    h.update(key.as_bytes());
+    for part in parts {
+        h.update((part.len() as u64).to_be_bytes());
+        h.update(part.as_bytes());
+    }
     hex::encode(&h.finalize()[..8])
 }
 
-/// Order rows into the stable total order (`key` DESC, then `tx_id` ASC), then
-/// keyset-paginate them from `cursor` with an overfetch-by-one page, and render
-/// the `mempool_tx` collection. `rows` is the full candidate set (already
-/// filtered for the `by-*` views); the pool is bounded, so the in-memory sort
-/// is cheap and the resulting cursor is genuinely stable under a moving pool.
+/// Sort by `(key, tx_id)`, resume after the cursor and cut one page.
 fn render_mempool_page(
     mut rows: Vec<&ApiMempoolTransaction>,
-    order: Order,
+    sort_by: SortBy,
+    order: Direction,
     limit: u32,
     cursor: Option<&str>,
     scope: String,
 ) -> Response {
     let after = match decode_opt_cursor::<MempoolCursor>(cursor) {
         Ok(c) => c,
-        Err(e) => return e.into_response(),
+        Err(e) => return *e,
     };
-    if let Some(cur) = after.as_ref() {
-        if cur.o != order_tag(order) {
-            return v1_error(
-                Reason::InvalidCursor,
-                "pagination cursor was issued for a different order",
-                "restart from the first page (drop `cursor`) when changing `order`",
-            );
-        }
-        if cur.s != scope {
-            return v1_error(
-                Reason::InvalidCursor,
-                "pagination cursor was issued for a different mempool view",
-                "restart from the first page (drop `cursor`) when changing route or filter",
-            );
-        }
+    if after.as_ref().is_some_and(|cur| cur.s != scope) {
+        return v1_error(
+            Reason::InvalidCursor,
+            "pagination cursor was issued for another order or filter",
+            "restart from the first page (drop `cursor`) when changing them",
+        );
     }
-
+    let place = |key: u64, tx_id: &str, other_key: u64, other_id: &str| {
+        let by_key = match order {
+            Direction::Desc => other_key.cmp(&key),
+            Direction::Asc => key.cmp(&other_key),
+        };
+        by_key.then_with(|| tx_id.cmp(other_id))
+    };
     rows.sort_by(|a, b| {
-        order_key(b, order)
-            .cmp(&order_key(a, order))
-            .then_with(|| a.tx_id.cmp(&b.tx_id))
+        place(
+            sort_key(a, sort_by),
+            &a.tx_id,
+            sort_key(b, sort_by),
+            &b.tx_id,
+        )
     });
-
     if let Some(cur) = after.as_ref() {
-        rows.retain(|t| {
-            let k = order_key(t, order);
-            k < cur.w || (k == cur.w && t.tx_id > cur.t)
-        });
+        rows.retain(|t| place(sort_key(t, sort_by), &t.tx_id, cur.w, &cur.t).is_gt());
     }
-
-    let has_more = rows.len() as u64 > u64::from(limit);
-    rows.truncate(limit as usize);
-    let next_cursor = has_more.then(|| rows.last()).flatten().map(|last| {
-        encode_cursor(&MempoolCursor {
-            o: order_tag(order),
-            s: scope.clone(),
-            w: order_key(last, order),
-            t: last.tx_id.clone(),
-        })
+    rows.truncate(limit as usize + 1);
+    let (rows, page) = Page::from_overfetch(rows, limit, |last| MempoolCursor {
+        s: scope.clone(),
+        w: sort_key(last, sort_by),
+        t: last.tx_id.clone(),
     });
-    let has_more = next_cursor.is_some();
-
-    let items: Vec<V1MempoolTx> = rows.iter().copied().map(mempool_tx_from_api).collect();
-    Json(Collection {
-        items,
-        page: Page {
-            limit,
-            next_cursor,
-            has_more,
-        },
-    })
-    .into_response()
+    let items: Vec<V1MempoolTx> = rows.into_iter().map(mempool_tx_from_api).collect();
+    Json(Collection { items, page }).into_response()
 }
 
 /// Filter the rich pool list down to the `matched` tx ids (learned from a
@@ -336,48 +288,126 @@ fn ratio(used: u64, cap: u64) -> f64 {
 
 // ----- GET /mempool/transactions ------------------------------------------
 
+/// Query of the pool listing. Several filters narrow it together.
 #[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ListQuery {
-    #[serde(default)]
-    limit: Option<u32>,
-    #[serde(default)]
-    cursor: Option<String>,
-    #[serde(default)]
+    address: Option<String>,
+    ergo_tree: Option<String>,
+    token: Option<String>,
+    r#box: Option<String>,
+    sort_by: Option<String>,
     order: Option<String>,
+    limit: Option<u32>,
+    cursor: Option<String>,
 }
 
-/// `GET /api/v1/mempool/transactions` — cursor-paginated pool listing,
-/// priority-weight descending by default (mining order).
+/// The ids of the transactions every filter of `q` matches; `None` without a
+/// filter.
+fn filtered_ids(state: &V1State, q: &ListQuery) -> Result<Option<HashSet<String>>, Box<Response>> {
+    let mut matched: Option<HashSet<String>> = None;
+    let mut narrow = |filter: PoolTxFilter<'_>| -> Result<(), Box<Response>> {
+        let ids = matched_ids_bounded(state, chain(state)?, filter)?;
+        matched = Some(match matched.take() {
+            Some(so_far) => so_far.intersection(&ids).cloned().collect(),
+            None => ids,
+        });
+        Ok(())
+    };
+    if let Some(address) = &q.address {
+        let tree = decode_address_to_tree_bytes(address, state.network).map_err(|e| {
+            Box::new(v1_error(
+                Reason::InvalidAddress,
+                "address is not valid base58 for this network",
+                e.to_string(),
+            ))
+        })?;
+        narrow(PoolTxFilter::ErgoTree(&tree))?;
+    }
+    if let Some(ergo_tree) = &q.ergo_tree {
+        let tree = hex::decode(ergo_tree.trim()).map_err(|e| {
+            Box::new(v1_error(
+                Reason::InvalidErgoTree,
+                "ergo_tree is not valid hex",
+                format!("hex decode: {e}"),
+            ))
+        })?;
+        narrow(PoolTxFilter::ErgoTree(&tree))?;
+    }
+    if let Some(box_id) = &q.r#box {
+        let id = parse_id32(box_id).ok_or_else(|| {
+            Box::new(v1_error(
+                Reason::InvalidBoxId,
+                "box is not a 64-character lowercase hex string",
+                "supply an unprefixed lowercase hex box id",
+            ))
+        })?;
+        narrow(PoolTxFilter::BoxId(&id))?;
+    }
+    if let Some(token_id) = &q.token {
+        let id = parse_id32(token_id).ok_or_else(|| {
+            Box::new(v1_error(
+                Reason::InvalidTokenId,
+                "token is not a 64-character lowercase hex string",
+                "supply an unprefixed lowercase hex token id",
+            ))
+        })?;
+        narrow(PoolTxFilter::TokenId(&id))?;
+    }
+    Ok(matched)
+}
+
+/// `GET /api/v1/mempool/transactions` — the pool, whole or filtered.
 #[utoipa::path(
     get, path = "/api/v1/mempool/transactions",
     operation_id = "v1_mempool_transactions_get", tag = "mempool",
     params(
-        ("order" = Option<String>, Query, description = "`weight` (default), `fee_per_byte`, or `first_seen`"),
+        ("address" = Option<String>, Query, description = "Only transactions paying this address"),
+        ("ergo_tree" = Option<String>, Query, description = "Only transactions paying this ErgoTree (unprefixed hex)"),
+        ("token" = Option<String>, Query, description = "Only transactions with this token id"),
+        ("box" = Option<String>, Query, description = "Only transactions spending this box id (several are double-spend candidates)"),
+        ("sort_by" = Option<String>, Query, description = "`weight` (default, the mining order), `fee_per_byte`, or `first_seen`"),
+        ("order" = Option<String>, Query, description = "`desc` (default) or `asc`"),
         ("limit" = Option<u32>, Query, description = "Page size (default 50, cap 200)"),
         ("cursor" = Option<String>, Query, description = "Opaque page cursor from a prior response"),
     ),
     responses(
-        (status = 200, description = "Pooled transactions", body = Collection<V1MempoolTx>),
-        (status = 400, description = "Invalid order/cursor", body = V1Error),
+        (status = 200, description = "Pooled transactions matching every filter given", body = Collection<V1MempoolTx>),
+        (status = 400, description = "Invalid filter, sort_by, order or cursor", body = V1Error),
+        (status = 409, description = "Mempool filtering not wired on this node", body = V1Error),
+        (status = 413, description = "Mempool filter scan or result budget exceeded", body = V1Error),
     ),
 )]
 pub async fn transactions(
     State(state): State<V1State>,
     V1Query(q): V1Query<ListQuery>,
 ) -> Response {
-    let order = match parse_order(q.order.as_deref()) {
+    let sort_by = match parse_sort_by(q.sort_by.as_deref()) {
+        Ok(s) => s,
+        Err(e) => return *e,
+    };
+    let order = match super::parse_order(q.order.as_deref()) {
         Ok(o) => o,
+        Err(e) => return *e,
+    };
+    let matched = match filtered_ids(&state, &q) {
+        Ok(matched) => matched,
         Err(e) => return *e,
     };
     let limit = clamp_limit(q.limit, LIST_DEFAULT_LIMIT, LIST_MAX_LIMIT);
     let pool = state.read.mempool_transactions_shared();
-    render_mempool_page(
-        pool.transactions.iter().collect(),
-        order,
-        limit,
-        q.cursor.as_deref(),
-        scope_tag("transactions", ""),
-    )
+    let rows = match &matched {
+        Some(matched) => rehydrate(&pool.transactions, matched),
+        None => pool.transactions.iter().collect(),
+    };
+    let scope = scope_tag(&[
+        &format!("{sort_by:?} {order:?}"),
+        q.address.as_deref().unwrap_or_default(),
+        q.ergo_tree.as_deref().unwrap_or_default(),
+        q.r#box.as_deref().unwrap_or_default(),
+        q.token.as_deref().unwrap_or_default(),
+    ]);
+    render_mempool_page(rows, sort_by, order, limit, q.cursor.as_deref(), scope)
 }
 
 // ----- GET /mempool/transactions/{tx_id} ----------------------------------
@@ -557,194 +587,6 @@ fn io_box_from_ergo_box(net: NetworkPrefix, b: &ErgoBox) -> Result<V1IoBox, Stri
     })
 }
 
-// ----- GET /mempool/by-* --------------------------------------------------
-
-#[derive(Debug, Default, Deserialize, ToSchema)]
-pub struct ByQuery {
-    #[serde(default)]
-    limit: Option<u32>,
-    #[serde(default)]
-    cursor: Option<String>,
-}
-
-/// Shared tail for the `by-*` views: filter the rich list to `matched`, then
-/// render the keyset page in priority-weight order. `scope` is the minting
-/// view's [`scope_tag`] (route family + filter value).
-fn render_by(state: &V1State, matched: HashSet<String>, q: &ByQuery, scope: String) -> Response {
-    let limit = clamp_limit(q.limit, BY_DEFAULT_LIMIT, BY_MAX_LIMIT);
-    let pool = state.read.mempool_transactions_shared();
-    let rows = rehydrate(&pool.transactions, &matched);
-    render_mempool_page(rows, Order::Weight, limit, q.cursor.as_deref(), scope)
-}
-
-/// `GET /api/v1/mempool/by-address/{address}` — pooled txs paying a P2PK/P2S
-/// address (output side). The address decodes to its ergo_tree; P2S addresses
-/// map through the same ergo_tree path.
-#[utoipa::path(
-    get, path = "/api/v1/mempool/by-address/{address}", tag = "mempool",
-    params(
-        ("address" = String, Path, description = "Base58 address"),
-        ("limit" = Option<u32>, Query, description = "Page size (default 50, cap 100)"),
-        ("cursor" = Option<String>, Query, description = "Opaque page cursor from a prior response"),
-    ),
-    responses(
-        (status = 200, description = "Pooled txs paying this address", body = Collection<V1MempoolTx>),
-        (status = 400, description = "Invalid address/cursor", body = V1Error),
-        (status = 409, description = "Mempool filtering not wired on this node", body = V1Error),
-        (status = 413, description = "Mempool filter scan or result budget exceeded", body = V1Error),
-    ),
-)]
-pub async fn by_address(
-    State(state): State<V1State>,
-    Path(address): Path<String>,
-    V1Query(q): V1Query<ByQuery>,
-) -> Response {
-    let chain = match chain(&state) {
-        Ok(c) => c,
-        Err(e) => return *e,
-    };
-    let tree_bytes = match decode_address_to_tree_bytes(&address, state.network) {
-        Ok(b) => b,
-        Err(e) => {
-            return v1_error(
-                Reason::InvalidAddress,
-                "address is not valid base58 for this network",
-                e.to_string(),
-            )
-        }
-    };
-    let matched = match matched_ids_bounded(&state, chain, PoolTxFilter::ErgoTree(&tree_bytes)) {
-        Ok(matched) => matched,
-        Err(response) => return *response,
-    };
-    render_by(&state, matched, &q, scope_tag("by-address", &address))
-}
-
-/// `GET /api/v1/mempool/by-ergo-tree/{ergo_tree}` — pooled txs paying the given
-/// ergo_tree (output side). The tree is unprefixed wire hex.
-#[utoipa::path(
-    get, path = "/api/v1/mempool/by-ergo-tree/{ergo_tree}", tag = "mempool",
-    params(
-        ("ergo_tree" = String, Path, description = "Unprefixed hex ErgoTree"),
-        ("limit" = Option<u32>, Query, description = "Page size (default 50, cap 100)"),
-        ("cursor" = Option<String>, Query, description = "Opaque page cursor from a prior response"),
-    ),
-    responses(
-        (status = 200, description = "Pooled txs paying this ErgoTree", body = Collection<V1MempoolTx>),
-        (status = 400, description = "Invalid ergo_tree/cursor", body = V1Error),
-        (status = 409, description = "Mempool filtering not wired on this node", body = V1Error),
-        (status = 413, description = "Mempool filter scan or result budget exceeded", body = V1Error),
-    ),
-)]
-pub async fn by_ergo_tree(
-    State(state): State<V1State>,
-    Path(ergo_tree): Path<String>,
-    V1Query(q): V1Query<ByQuery>,
-) -> Response {
-    let chain = match chain(&state) {
-        Ok(c) => c,
-        Err(e) => return *e,
-    };
-    let tree_bytes = match hex::decode(ergo_tree.trim()) {
-        Ok(b) => b,
-        Err(e) => {
-            return v1_error(
-                Reason::InvalidErgoTree,
-                "ergo_tree is not valid hex",
-                format!("hex decode: {e}"),
-            )
-        }
-    };
-    let matched = match matched_ids_bounded(&state, chain, PoolTxFilter::ErgoTree(&tree_bytes)) {
-        Ok(matched) => matched,
-        Err(response) => return *response,
-    };
-    render_by(
-        &state,
-        matched,
-        &q,
-        scope_tag("by-ergo-tree", ergo_tree.trim()),
-    )
-}
-
-/// `GET /api/v1/mempool/by-box-id/{box_id}` — pooled tx(s) that SPEND the given
-/// box (input side): the pending-spend / double-spend question (0..n rows).
-#[utoipa::path(
-    get, path = "/api/v1/mempool/by-box-id/{box_id}", tag = "mempool",
-    params(
-        ("box_id" = String, Path, description = "64-char lowercase hex box id"),
-        ("limit" = Option<u32>, Query, description = "Page size (default 50, cap 100)"),
-        ("cursor" = Option<String>, Query, description = "Opaque page cursor from a prior response"),
-    ),
-    responses(
-        (status = 200, description = "Pooled txs spending this box (0..n — double-spend candidates)", body = Collection<V1MempoolTx>),
-        (status = 400, description = "Invalid box_id/cursor", body = V1Error),
-        (status = 409, description = "Mempool filtering not wired on this node", body = V1Error),
-        (status = 413, description = "Mempool filter scan or result budget exceeded", body = V1Error),
-    ),
-)]
-pub async fn by_box_id(
-    State(state): State<V1State>,
-    Path(box_id): Path<String>,
-    V1Query(q): V1Query<ByQuery>,
-) -> Response {
-    let chain = match chain(&state) {
-        Ok(c) => c,
-        Err(e) => return *e,
-    };
-    let Some(raw) = parse_id32(&box_id) else {
-        return v1_error(
-            Reason::InvalidBoxId,
-            "box_id is not a 64-character lowercase hex string",
-            "supply an unprefixed lowercase hex box id",
-        );
-    };
-    let matched = match matched_ids_bounded(&state, chain, PoolTxFilter::BoxId(&raw)) {
-        Ok(matched) => matched,
-        Err(response) => return *response,
-    };
-    render_by(&state, matched, &q, scope_tag("by-box-id", &box_id))
-}
-
-/// `GET /api/v1/mempool/by-token-id/{token_id}` — pooled txs that reference the
-/// given token id (output side).
-#[utoipa::path(
-    get, path = "/api/v1/mempool/by-token-id/{token_id}", tag = "mempool",
-    params(
-        ("token_id" = String, Path, description = "64-char lowercase hex token id"),
-        ("limit" = Option<u32>, Query, description = "Page size (default 50, cap 100)"),
-        ("cursor" = Option<String>, Query, description = "Opaque page cursor from a prior response"),
-    ),
-    responses(
-        (status = 200, description = "Pooled txs referencing this token", body = Collection<V1MempoolTx>),
-        (status = 400, description = "Invalid token_id/cursor", body = V1Error),
-        (status = 409, description = "Mempool filtering not wired on this node", body = V1Error),
-        (status = 413, description = "Mempool filter scan or result budget exceeded", body = V1Error),
-    ),
-)]
-pub async fn by_token_id(
-    State(state): State<V1State>,
-    Path(token_id): Path<String>,
-    V1Query(q): V1Query<ByQuery>,
-) -> Response {
-    let chain = match chain(&state) {
-        Ok(c) => c,
-        Err(e) => return *e,
-    };
-    let Some(raw) = parse_id32(&token_id) else {
-        return v1_error(
-            Reason::InvalidTokenId,
-            "token_id is not a 64-character lowercase hex string",
-            "supply an unprefixed lowercase hex token id",
-        );
-    };
-    let matched = match matched_ids_bounded(&state, chain, PoolTxFilter::TokenId(&raw)) {
-        Ok(matched) => matched,
-        Err(response) => return *response,
-    };
-    render_by(&state, matched, &q, scope_tag("by-token-id", &token_id))
-}
-
 // ----- GET /mempool/fee-histogram -----------------------------------------
 
 #[derive(Debug, Default, Deserialize, ToSchema)]
@@ -801,6 +643,150 @@ pub async fn fee_histogram(
     .into_response()
 }
 
+// ----- GET /mempool/fee-estimate ------------------------------------------
+
+/// The waits, in blocks, `tiers` always covers.
+const FEE_TIERS: [u32; 3] = [1, 3, 10];
+/// A wait past every fee bucket: its fee is the least the node relays.
+const FLOOR_HORIZON_MINUTES: u32 = 24 * 60;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FeeEstimateQuery {
+    target_wait_seconds: Option<u32>,
+    tx_size_bytes: Option<u32>,
+    tx_cost_units: Option<u64>,
+}
+
+/// The fee the pool's recent waits suggest for one number of blocks.
+#[derive(Debug, Serialize, ToSchema)]
+struct FeeTier {
+    target_blocks: u32,
+    recommended_fee: String,
+    fee_per_byte: String,
+}
+
+/// The forecast for the wait asked for, and the pool's fee for the usual ones.
+#[derive(Debug, Serialize, ToSchema)]
+pub(crate) struct FeeEstimate {
+    /// Whether the node has seen enough blocks for a forecast.
+    available: bool,
+    confidence: String,
+    /// Why there is no forecast, or what limits it.
+    reason: Option<String>,
+    sample_blocks: u32,
+    confirmed_fee_paying_transactions: u32,
+    observed_block_interval_ms: Option<u64>,
+    block_byte_capacity: Option<u64>,
+    block_cost_capacity: Option<u64>,
+    observed_fee_per_byte_median: Option<String>,
+    target_wait_ms: u64,
+    target_feasible: bool,
+    tx_size_bytes: u32,
+    tx_cost_units: u64,
+    recommended_fee: Option<String>,
+    estimated_wait_ms: Option<u64>,
+    estimate_capped: bool,
+    /// Fees from the waits of recent pool transactions, for 1, 3 and 10
+    /// blocks. Always there, also without a forecast.
+    tiers: Vec<FeeTier>,
+    /// The least fee per byte the node relays.
+    floor_fee_per_byte: String,
+    pool_size: u32,
+}
+
+/// `GET /api/v1/mempool/fee-estimate`.
+#[utoipa::path(
+    get, path = "/api/v1/mempool/fee-estimate", operation_id = "v1_mempool_fee_estimate_get", tag = "mempool",
+    params(
+        ("target_wait_seconds" = Option<u32>, Query, description = "Desired wait, default 120; 1..=86400"),
+        ("tx_size_bytes" = Option<u32>, Query, description = "Signed transaction size, default 1000; 1..=1048576"),
+        ("tx_cost_units" = Option<u64>, Query, description = "Optional validation cost, default 0 (unknown); pool competition still includes observed costs"),
+    ),
+    responses(
+        (status = 200, description = "Forecast for the wait asked for (or `available: false` with the reason), and `tiers` for 1, 3 and 10 blocks", body = FeeEstimate),
+        (status = 400, description = "Invalid query parameters", body = V1Error),
+        (status = 503, description = "Chain reader or estimate capability unavailable", body = V1Error),
+    ),
+)]
+pub(crate) async fn fee_estimate(
+    State(s): State<V1State>,
+    V1Query(q): V1Query<FeeEstimateQuery>,
+) -> Response {
+    let seconds = q.target_wait_seconds.unwrap_or(120);
+    let size = q.tx_size_bytes.unwrap_or(1000);
+    if !(1..=86400).contains(&seconds) || !(1..=1_048_576).contains(&size) {
+        return v1_error(
+            Reason::InvalidParams,
+            "fee estimate parameters outside bounds",
+            "target_wait_seconds must be 1..=86400 and tx_size_bytes 1..=1048576",
+        );
+    }
+    let chain = match s.chain() {
+        Ok(chain) => chain.clone(),
+        Err(error) => return *error,
+    };
+    s.blocking
+        .clone()
+        .run(ReadLane::Scan, move || {
+            match chain.pool_fee_estimate(
+                u64::from(seconds) * 1000,
+                size,
+                q.tx_cost_units.unwrap_or(0),
+            ) {
+                Some(estimate) => {
+                    let interval_ms = s.read.info().target_block_interval_ms.max(1);
+                    let fee = |minutes| chain.pool_recommended_fee(minutes, size);
+                    let per_byte = |fee: u64| (fee / u64::from(size)).to_string();
+                    let tiers = FEE_TIERS.map(|target_blocks| {
+                        let fee = fee(tier_minutes(target_blocks, interval_ms));
+                        FeeTier {
+                            target_blocks,
+                            recommended_fee: fee.to_string(),
+                            fee_per_byte: per_byte(fee),
+                        }
+                    });
+                    Json(FeeEstimate {
+                        available: estimate.available,
+                        confidence: estimate.confidence,
+                        reason: estimate.reason,
+                        sample_blocks: estimate.sample_blocks,
+                        confirmed_fee_paying_transactions: estimate
+                            .confirmed_fee_paying_transactions,
+                        observed_block_interval_ms: estimate.observed_block_interval_ms,
+                        block_byte_capacity: estimate.block_byte_capacity,
+                        block_cost_capacity: estimate.block_cost_capacity,
+                        observed_fee_per_byte_median: estimate
+                            .observed_median_fee_per_byte_nano_erg,
+                        target_wait_ms: estimate.target_wait_ms,
+                        target_feasible: estimate.target_feasible,
+                        tx_size_bytes: estimate.tx_size_bytes,
+                        tx_cost_units: estimate.tx_cost_units,
+                        recommended_fee: estimate.recommended_fee_nano_erg,
+                        estimated_wait_ms: estimate.estimated_wait_ms,
+                        estimate_capped: estimate.estimate_capped,
+                        tiers: tiers.into(),
+                        floor_fee_per_byte: per_byte(fee(FLOOR_HORIZON_MINUTES)),
+                        pool_size: s.read.mempool_summary().size,
+                    })
+                    .into_response()
+                }
+                None => v1_error(
+                    Reason::RouteUnavailable,
+                    "fee estimate capability unavailable",
+                    "this node adapter does not supply observed fee estimates",
+                ),
+            }
+        })
+        .await
+}
+
+/// Whole minutes for `target_blocks`, at least one.
+fn tier_minutes(target_blocks: u32, interval_ms: u64) -> u32 {
+    let minutes = (u64::from(target_blocks) * interval_ms).div_ceil(60_000);
+    u32::try_from(minutes.max(1)).unwrap_or(u32::MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -832,15 +818,18 @@ mod tests {
     // ----- happy path -----
 
     #[test]
-    fn parse_order_maps_variants_and_rejects_unknown() {
-        assert_eq!(parse_order(None).unwrap(), Order::Weight);
-        assert_eq!(parse_order(Some("weight")).unwrap(), Order::Weight);
+    fn parse_sort_by_maps_variants_and_rejects_unknown() {
+        assert_eq!(parse_sort_by(None).unwrap(), SortBy::Weight);
+        assert_eq!(parse_sort_by(Some("weight")).unwrap(), SortBy::Weight);
         assert_eq!(
-            parse_order(Some("fee_per_byte")).unwrap(),
-            Order::FeePerByte
+            parse_sort_by(Some("fee_per_byte")).unwrap(),
+            SortBy::FeePerByte
         );
-        assert_eq!(parse_order(Some("first_seen")).unwrap(), Order::FirstSeen);
-        assert!(parse_order(Some("bogus")).is_err());
+        assert_eq!(
+            parse_sort_by(Some("first_seen")).unwrap(),
+            SortBy::FirstSeen
+        );
+        assert!(parse_sort_by(Some("bogus")).is_err());
     }
 
     #[test]
@@ -861,68 +850,18 @@ mod tests {
     // ----- ordering / keyset -----
 
     #[test]
-    fn order_key_selects_the_active_field() {
+    fn sort_key_selects_the_active_field() {
         let t = tx("aa", 100, 50, 9);
-        assert_eq!(order_key(&t, Order::Weight), 100);
-        assert_eq!(order_key(&t, Order::FeePerByte), 50);
-        assert_eq!(order_key(&t, Order::FirstSeen), 9);
+        assert_eq!(sort_key(&t, SortBy::Weight), 100);
+        assert_eq!(sort_key(&t, SortBy::FeePerByte), 50);
+        assert_eq!(sort_key(&t, SortBy::FirstSeen), 9);
     }
-}
 
-#[derive(Debug, Deserialize)]
-pub(crate) struct FeeEstimateQuery {
-    target_wait_seconds: Option<u32>,
-    tx_size_bytes: Option<u32>,
-    tx_cost_units: Option<u64>,
-}
-
-/// Read-only fee forecast with coverage. Unknown data yields a 200 response
-/// with available=false and null amounts; this does not pretend confirmation.
-#[utoipa::path(
-    get, path = "/api/v1/mempool/fee-estimate", operation_id = "v1_mempool_fee_estimate_get", tag = "mempool",
-    params(
-        ("target_wait_seconds" = Option<u32>, Query, description = "Desired wait, default 120; 1..=86400"),
-        ("tx_size_bytes" = Option<u32>, Query, description = "Signed transaction size, default 1000; 1..=1048576"),
-        ("tx_cost_units" = Option<u64>, Query, description = "Optional validation cost, default 0 (unknown); pool competition still includes observed costs"),
-    ),
-    responses(
-        (status = 200, description = "Observed capacity forecast or explicit insufficient_data", body = crate::types::ApiFeeEstimate),
-        (status = 400, description = "Invalid query parameters", body = V1Error),
-        (status = 503, description = "Chain reader or estimate capability unavailable", body = V1Error),
-    ),
-)]
-pub(crate) async fn fee_estimate(
-    State(s): State<V1State>,
-    V1Query(q): V1Query<FeeEstimateQuery>,
-) -> Response {
-    let seconds = q.target_wait_seconds.unwrap_or(120);
-    let size = q.tx_size_bytes.unwrap_or(1000);
-    if !(1..=86400).contains(&seconds) || !(1..=1_048_576).contains(&size) {
-        return v1_error(
-            Reason::InvalidParams,
-            "fee estimate parameters outside bounds",
-            "target_wait_seconds must be 1..=86400 and tx_size_bytes 1..=1048576",
-        );
+    #[test]
+    fn tier_minutes_rounds_up_and_floors_at_one() {
+        assert_eq!(tier_minutes(1, 120_000), 2);
+        assert_eq!(tier_minutes(3, 120_000), 6);
+        assert_eq!(tier_minutes(10, 120_000), 20);
+        assert_eq!(tier_minutes(1, 1_000), 1);
     }
-    let chain = match s.chain() {
-        Ok(chain) => chain.clone(),
-        Err(error) => return *error,
-    };
-    s.blocking
-        .clone()
-        .run(ReadLane::Scan, move || {
-            match chain.pool_fee_estimate(
-                u64::from(seconds) * 1000,
-                size,
-                q.tx_cost_units.unwrap_or(0),
-            ) {
-                Some(estimate) => Json(estimate).into_response(),
-                None => v1_error(
-                    Reason::RouteUnavailable,
-                    "fee estimate capability unavailable",
-                    "this node adapter does not supply observed fee estimates",
-                ),
-            }
-        })
-        .await
 }

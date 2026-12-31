@@ -1,10 +1,8 @@
 //! `transactions/*` intelligence group: intent-based `build`, non-mutating
-//! `simulate`, the mempool `fee-estimate` oracle, and lifecycle `status`.
+//! `simulate`, and lifecycle `status`.
 //!
-//! These are the "help me transact" endpoints. Two are honestly backed by
-//! existing node hooks today — `fee-estimate` (the chain reader's
-//! `pool_recommended_fee`/`pool_expected_wait_time_ms`) and `status` (the pool
-//! snapshot + the extra index) — and two ride net-new node seams that ship
+//! These are the "help me transact" endpoints. `status` reads the pool
+//! snapshot and the extra index; the other two ride node seams that answer
 //! honest-unavailable until the node wires them:
 //!
 //! - `build` delegates to [`crate::traits::NodeTxBuilder`] — the ONE keyless
@@ -18,21 +16,18 @@
 //!   node without the read-only validator answers `route_unavailable`.
 //!
 //! `build`/`simulate` sit at the governor's `Compute` class (they run coin
-//! selection / validation); `fee-estimate`/`status` sit at `HeavyRead`.
+//! selection / validation); `status` sits at `HeavyRead`.
 
 use axum::response::Response;
 
 use crate::v1::error::{v1_error, Reason};
 
 pub(crate) mod build;
-pub(crate) mod fee_estimate;
 pub(crate) mod simulate;
 pub(crate) mod status;
 
 pub(crate) use build::BuildResponse;
 pub use build::{build, BuildBody};
-pub use fee_estimate::fee_estimate;
-pub(crate) use fee_estimate::FeeEstimateResponse;
 pub(crate) use simulate::SimulateResponse;
 pub use simulate::{simulate, SimulateBody};
 pub use status::status;
@@ -46,14 +41,6 @@ const MAX_OUTPUTS: usize = 128;
 const MAX_INPUTS: usize = 256;
 /// Max assembled-tx body accepted by `simulate` (bytes).
 const MAX_SIMULATE_BYTES: usize = 512 * 1024;
-/// Default assumed tx size (bytes) for `fee-estimate` when the caller omits it.
-const DEFAULT_TX_SIZE_BYTES: u32 = 200;
-/// The fee tiers `fee-estimate` always reports, in target-blocks.
-const FEE_TIERS: [u32; 3] = [1, 3, 10];
-/// Long horizon (minutes) whose recommended fee converges to the protocol
-/// floor — the node's `pool_recommended_fee` returns the size-scaled minimum
-/// once the wait exceeds the fee buckets.
-const FLOOR_HORIZON_MINUTES: u32 = 24 * 60;
 
 // ----- shared helpers -----------------------------------------------------
 

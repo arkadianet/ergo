@@ -1237,7 +1237,7 @@ fn status_overlays_live_telemetry_values() {
     assert_eq!(s.uptime_seconds_live, Some(7_800));
     assert_eq!(s.apply_age_ms, Some(900_000));
     assert!(s.apply_wedged);
-    // /api/v1/info overlays the live uptime once a sample exists
+    // /api/v1/node/info overlays the live uptime once a sample exists
     // (review of #267, second round).
     assert_eq!(read.info().uptime_seconds, 7_800);
 }
@@ -1445,8 +1445,8 @@ fn votes_reports_configured_operator_votes() {
     );
 }
 
-/// A runtime `POST /api/v1/votes` write (via `NodeAdmin::set_voting_targets`)
-/// updates the SHARED slot, and `GET /api/v1/votes` (the read state on the same
+/// A runtime `POST /api/v1/voting/operator-votes` write (via `NodeAdmin::set_voting_targets`)
+/// updates the SHARED slot, and `GET /api/v1/voting/votes` (the read state on the same
 /// slot) reflects it live — REPLACE semantics, with non-votable ids rejected
 /// atomically and an empty set clearing all votes.
 #[test]

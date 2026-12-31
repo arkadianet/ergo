@@ -436,7 +436,7 @@ impl RealtimeEventBody {
         }
     }
 
-    /// `peer_connected` on the `peers` channel — mirrors coarse `peerConnected`.
+    /// `peer_connected` on the `peers` channel — mirrors coarse `peer_connected`.
     pub fn peer_connected(unix_ms: u64, addr: String) -> Self {
         RealtimeEventBody {
             emitted_at_unix_ms: unix_ms,
@@ -450,7 +450,7 @@ impl RealtimeEventBody {
     }
 
     /// `peer_disconnected` on the `peers` channel — mirrors coarse
-    /// `peerDisconnected`.
+    /// `peer_disconnected`.
     pub fn peer_disconnected(unix_ms: u64, addr: String) -> Self {
         RealtimeEventBody {
             emitted_at_unix_ms: unix_ms,

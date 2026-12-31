@@ -502,6 +502,7 @@ impl Default for Deps {
 fn app(deps: Deps) -> Router {
     let mempool: Arc<dyn MempoolView> = Arc::new(NoopMempoolView::new());
     let state = V1State {
+        chain_params: None,
         blocking: ergo_api::v1::BlockingReads::new(Default::default()).unwrap(),
         read: deps.read,
         chain: deps.chain,
@@ -703,15 +704,20 @@ async fn list_blocks_tampered_cursor_is_invalid_cursor() {
 }
 
 #[tokio::test]
-async fn blocks_at_height_is_single_page_id_collection() {
-    let (status, body) = get(
-        Deps::default(),
-        &format!("/api/v1/chain/blocks/at-height/{HEIGHT}"),
-    )
-    .await;
+async fn block_by_height_is_the_best_block_with_every_id_there() {
+    let (status, body) = get(Deps::default(), &format!("/api/v1/chain/blocks/{HEIGHT}")).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["items"][0], serde_json::json!(block_id()));
-    assert_eq!(body["page"]["has_more"], serde_json::json!(false));
+    assert_eq!(body["header_id"], serde_json::json!(block_id()));
+    assert_eq!(
+        body["header_ids_at_height"][0],
+        serde_json::json!(block_id())
+    );
+    for path in ["transactions", ""] {
+        let uri = format!("/api/v1/chain/blocks/123456789012/{path}");
+        let (status, body) = get(Deps::default(), uri.trim_end_matches('/')).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(reason(&body), "invalid_hex");
+    }
 }
 
 #[tokio::test]
@@ -780,29 +786,17 @@ async fn header_by_id_unknown_is_header_not_found() {
 }
 
 #[tokio::test]
-async fn headers_at_height_returns_full_header_objects() {
-    let (status, body) = get(
-        Deps::default(),
-        &format!("/api/v1/chain/headers/at-height/{HEIGHT}"),
-    )
-    .await;
+async fn header_by_height_returns_the_full_header() {
+    let (status, body) = get(Deps::default(), &format!("/api/v1/chain/headers/{HEIGHT}")).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["items"][0]["header_id"], serde_json::json!(block_id()));
+    assert_eq!(body["header_id"], serde_json::json!(block_id()));
+    assert_eq!(
+        body["header_ids_at_height"][0],
+        serde_json::json!(block_id())
+    );
 }
 
 // ----- chain/modifiers + proofs ------------------------------------------
-
-#[tokio::test]
-async fn modifier_by_id_carries_kind_discriminant() {
-    let (status, body) = get(
-        Deps::default(),
-        &format!("/api/v1/chain/modifiers/{}", block_id()),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["kind"], serde_json::json!("header"));
-    assert_eq!(body["data"]["header_id"], serde_json::json!(block_id()));
-}
 
 #[tokio::test]
 async fn block_ad_proofs_present() {
@@ -1410,49 +1404,6 @@ async fn simulate_bad_hex_is_deserialize() {
 
 // ----- fee-estimate -------------------------------------------------------
 
-#[tokio::test]
-async fn fee_estimate_reports_string_tiers_and_floor() {
-    let (status, body) = get(Deps::default(), "/api/v1/transactions/fee-estimate").await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["target_blocks"], 3);
-    assert_eq!(body["tx_size_bytes"], 200);
-    // 3-block horizon: 6 min → (10000/6)*200 = 333200; fpb 333200/200 = 1666.
-    assert_eq!(body["recommended_fee"], "333200");
-    assert_eq!(body["fee_per_byte"], "1666");
-    let tiers = body["tiers"].as_array().unwrap();
-    assert_eq!(tiers.len(), 3);
-    assert_eq!(tiers[0]["target_blocks"], 1);
-    assert_eq!(tiers[1]["target_blocks"], 3);
-    assert_eq!(tiers[2]["target_blocks"], 10);
-    // Every fee field is a string (§1.1).
-    assert!(tiers[0]["recommended_fee"].is_string());
-    assert!(tiers[0]["fee_per_byte"].is_string());
-    assert!(body["floor_fee_per_byte"].is_string());
-    assert_eq!(body["pool_size"], 0);
-}
-
-#[tokio::test]
-async fn fee_estimate_invalid_target_blocks_is_invalid_params() {
-    let (status, body) = get(
-        Deps::default(),
-        "/api/v1/transactions/fee-estimate?target_blocks=2",
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(reason(&body), "invalid_params");
-}
-
-#[tokio::test]
-async fn fee_estimate_without_chain_is_mempool_view_disabled() {
-    let deps = Deps {
-        chain: None,
-        ..Deps::default()
-    };
-    let (status, body) = get(deps, "/api/v1/transactions/fee-estimate").await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(reason(&body), "mempool_view_disabled");
-}
-
 // ----- status -------------------------------------------------------------
 
 #[tokio::test]
@@ -1671,16 +1622,7 @@ async fn chain_headers_list_store_read_failure_is_503_not_short_page() {
 async fn chain_blocks_at_height_store_read_failure_is_503_not_empty() {
     assert_unavailable(
         unreadable(UnreadableChain::default()),
-        &format!("/api/v1/chain/blocks/at-height/{HEIGHT}"),
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn chain_modifier_by_id_store_read_failure_is_503_not_block_not_found() {
-    assert_unavailable(
-        unreadable(UnreadableChain::default()),
-        &format!("/api/v1/chain/modifiers/{}", block_id()),
+        &format!("/api/v1/chain/blocks/{HEIGHT}"),
     )
     .await;
 }
@@ -1721,14 +1663,9 @@ async fn chain_store_read_failure_detail_does_not_echo_store_error() {
 async fn chain_remaining_routes_store_read_failure_is_503() {
     for uri in [
         "/api/v1/chain/blocks".to_string(),
-        format!("/api/v1/chain/headers/at-height/{HEIGHT}"),
+        format!("/api/v1/chain/headers/{HEIGHT}"),
         format!("/api/v1/chain/blocks/{}/transactions", block_id()),
         format!("/api/v1/chain/proofs/{}", block_id()),
-        format!(
-            "/api/v1/light/membership-proof?header_id={}&tx_id={}",
-            block_id(),
-            tx_id()
-        ),
     ] {
         assert_unavailable(unreadable(UnreadableChain::default()), &uri).await;
     }
@@ -1769,7 +1706,7 @@ async fn chain_lists_row_store_read_failure_is_503_not_omitted() {
     for uri in [
         "/api/v1/chain/headers",
         "/api/v1/chain/blocks",
-        "/api/v1/chain/headers/at-height/5",
+        "/api/v1/chain/headers/5",
     ] {
         assert_unavailable(
             unreadable(UnreadableChain {

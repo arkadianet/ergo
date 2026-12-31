@@ -237,7 +237,7 @@ async fn tx_by_id_500_when_chain_header_missing_at_indexed_height() {
     assert_eq!(body["error"], 500);
 }
 
-// ---------- /api/v1/transactions/{id}/detail (resolved drawer) -----------
+// ---------- /api/v1/transactions/{id} (resolved drawer) -----------
 
 #[tokio::test]
 async fn tx_detail_404_when_absent_from_index_and_pool() {
@@ -246,17 +246,17 @@ async fn tx_detail_404_when_absent_from_index_and_pool() {
     // NoopMempoolView, so `pool_tx_detail` returns None) → the resolved
     // detail endpoint 404s with the canonical not-found envelope.
     let app = build_app(indexer.clone(), Some(empty_chain()));
-    let (status, body) = json_get(app, &format!("/api/v1/transactions/{HEX_64_AA}/detail")).await;
+    let (status, body) = json_get(app, &format!("/api/v1/transactions/{HEX_64_AA}")).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["reason"], "not-found");
+    assert_eq!(body["error"]["reason"], "tx_not_found");
 }
 
 #[tokio::test]
-async fn tx_detail_404_on_malformed_hex() {
+async fn tx_detail_400_on_malformed_hex() {
     let (_directory, indexer) = caught_up_handle();
     let app = build_app(indexer.clone(), Some(empty_chain()));
-    let (status, _) = json_get(app, "/api/v1/transactions/aabbcc/detail").await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = json_get(app, "/api/v1/transactions/aabbcc").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -264,23 +264,20 @@ async fn tx_detail_200_confirmed_reuses_indexed_shape() {
     // A confirmed (extra-indexed) tx resolves through the same renderer as
     // `/blockchain/transaction/byId`. The fixture carries empty io, so the
     // arrays are empty; what this pins is the DTO shape — `tx_id` present,
-    // `inputs`/`outputs` arrays, and NO `confirmed` field (dropped so the
-    // endpoint never emits a false extra-index-vs-chain label).
+    // `inputs`/`outputs` arrays, and where it is on the chain.
     let tx = fixture_tx(700_000);
     let app = build_app_with_indexer(
         Arc::new(StubIndexer::with_tx(tx.clone(), IndexerStatus::CaughtUp)),
         Some(stub_chain_at_height(700_000, HEX_64_BB, 1_700_000_000_000)),
     );
     let id_hex = hex::encode(tx.id.as_bytes());
-    let (status, body) = json_get(app, &format!("/api/v1/transactions/{id_hex}/detail")).await;
+    let (status, body) = json_get(app, &format!("/api/v1/transactions/{id_hex}")).await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
     assert_eq!(body["tx_id"], id_hex);
     assert!(body["inputs"].is_array() && body["inputs"].as_array().unwrap().is_empty());
     assert!(body["outputs"].is_array() && body["outputs"].as_array().unwrap().is_empty());
-    assert!(
-        body.get("confirmed").is_none(),
-        "confirmed flag must be dropped (extra-index != chain): {body}"
-    );
+    assert_eq!(body["confirmed"], true);
+    assert_eq!(body["inclusion_height"], 700_000);
 }
 
 // ---------- helpers ------------------------------------------------------
@@ -714,7 +711,7 @@ impl NodeReadState for StubReadState {
     }
 }
 
-// ---------- /api/v1/transactions/{id}/detail — UNCONFIRMED (pool) -------
+// ---------- /api/v1/transactions/{id} — UNCONFIRMED (pool) -------
 //
 // The unconfirmed path: the indexer misses (a real empty `CaughtUp` store),
 // so the handler resolves the tx from the mempool overlay via
@@ -858,30 +855,30 @@ async fn tx_detail_200_unconfirmed_resolves_pool_overlay_and_nulls_unknown() {
     let app = build_app_with_mempool(indexer.clone(), mempool);
 
     let id_hex = hex::encode(tx_id.as_bytes());
-    let (status, body) = json_get(app, &format!("/api/v1/transactions/{id_hex}/detail")).await;
+    let (status, body) = json_get(app, &format!("/api/v1/transactions/{id_hex}")).await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
     assert_eq!(body["tx_id"], id_hex);
 
     // Output resolves: value + a non-null address + the token.
     let outs = body["outputs"].as_array().expect("outputs array");
     assert_eq!(outs.len(), 1);
-    assert_eq!(outs[0]["value"].as_u64(), Some(5_000_000));
+    assert_eq!(outs[0]["value"], "5000000");
     assert!(outs[0]["address"].is_string(), "output address: {body}");
-    let toks = outs[0]["tokens"].as_array().expect("tokens array");
+    let toks = outs[0]["assets"].as_array().expect("assets array");
     assert_eq!(toks.len(), 1);
-    assert_eq!(toks[0]["amount"].as_u64(), Some(42));
+    assert_eq!(toks[0]["amount"], "42");
 
     // Input A resolves via the pool overlay → value + address present.
     let ins = body["inputs"].as_array().expect("inputs array");
     assert_eq!(ins.len(), 2);
-    assert_eq!(ins[0]["value"].as_u64(), Some(3_000_000));
+    assert_eq!(ins[0]["value"], "3000000");
     assert!(ins[0]["address"].is_string(), "input A address: {body}");
 
     // Input B resolves against neither surface → every projected field is
     // null (the null-honesty contract: "unknown" must not read as "[]").
     assert!(ins[1]["address"].is_null(), "input B address: {body}");
     assert!(ins[1]["value"].is_null(), "input B value: {body}");
-    assert!(ins[1]["tokens"].is_null(), "input B tokens: {body}");
+    assert!(ins[1]["assets"].is_null(), "input B tokens: {body}");
 }
 
 #[tokio::test]
@@ -904,17 +901,17 @@ async fn tx_detail_without_an_open_index_answers_from_the_pool_and_keeps_health(
     let app = build_app_with_mempool(indexer, mempool);
 
     let pooled = hex::encode(tx_id.as_bytes());
-    let path = format!("/api/v1/transactions/{pooled}/detail");
+    let path = format!("/api/v1/transactions/{pooled}");
     let (status, body) = json_get(app.clone(), &path).await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
-    assert_eq!(body["outputs"][0]["value"], 5_000_000);
+    assert_eq!(body["outputs"][0]["value"], "5000000");
     assert!(body["inputs"][0]["value"].is_null());
 
     // An id the pool does not hold may still be in the index: not a 404.
-    let path = format!("/api/v1/transactions/{HEX_64_AA}/detail");
+    let path = format!("/api/v1/transactions/{HEX_64_AA}");
     let (status, body) = json_get(app.clone(), &path).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(body["reason"], "indexer-migrating");
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["reason"], "indexer_syncing");
 
     // Neither read counts as an index fault.
     let (status, body) = json_get(app, "/api/v1/indexer/status").await;
@@ -927,10 +924,7 @@ async fn tx_detail_looks_again_when_the_index_opens_during_the_lookup() {
     use crate::v1_chain_tx_routes::{confirmed_tx_fixture, StubIndexer};
 
     let tx = confirmed_tx_fixture();
-    let path = format!(
-        "/api/v1/transactions/{}/detail",
-        hex::encode(tx.id.as_bytes())
-    );
+    let path = format!("/api/v1/transactions/{}", hex::encode(tx.id.as_bytes()));
     let chain = stub_chain_at_height(tx.height as u32, HEX_64_AA, 0);
     let indexer = StubIndexer {
         tx,
@@ -964,7 +958,7 @@ async fn tx_detail_unconfirmed_404_for_non_matching_tx_id() {
     let app = build_app_with_mempool(indexer.clone(), mempool);
 
     // Query a different id than the stub holds.
-    let (status, body) = json_get(app, &format!("/api/v1/transactions/{HEX_64_AA}/detail")).await;
+    let (status, body) = json_get(app, &format!("/api/v1/transactions/{HEX_64_AA}")).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["reason"], "not-found");
+    assert_eq!(body["error"]["reason"], "tx_not_found");
 }

@@ -23,9 +23,7 @@ use ergo_api::types::{
     ApiMempoolTransactions, ApiPeer, ApiStatus, ApiSyncStatus, ApiTip, ApiWeightFunction,
     HealthStatus, SyncStateLabel,
 };
-use ergo_api::v1::{
-    script_router, OracleVerdict, ScalaOracle, ScriptConfig, ScriptState, V1AuthConfig,
-};
+use ergo_api::v1::{script_router, ScriptConfig, ScriptState, V1AuthConfig};
 use ergo_ser::address::{decode_address_to_tree_bytes, NetworkPrefix};
 use tower::ServiceExt;
 
@@ -34,21 +32,17 @@ const HEX_64: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 
 // ----- harness ------------------------------------------------------------
 
-fn app(oracle: Option<Arc<dyn ScalaOracle>>) -> Router {
-    app_with_compute(oracle, Default::default())
+fn app() -> Router {
+    app_with_compute(Default::default())
 }
 
-fn app_with_compute(
-    oracle: Option<Arc<dyn ScalaOracle>>,
-    compute: ergo_api::v1::ComputePool,
-) -> Router {
+fn app_with_compute(compute: ergo_api::v1::ComputePool) -> Router {
     let state = ScriptState {
         read: Arc::new(StubRead),
         // Chain reader intentionally None: the chain-backed paths answer
         // `chain_reader_unavailable`, which is what these tests assert.
         chain: None,
         network: NetworkPrefix::Mainnet,
-        oracle,
         config: ScriptConfig::default(),
         compute,
     };
@@ -59,7 +53,7 @@ fn app_with_compute(
 }
 
 async fn post(uri: &str, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
-    post_via(app(None), uri, body).await
+    post_via(app(), uri, body).await
 }
 
 async fn post_via(
@@ -91,19 +85,15 @@ fn reason(v: &serde_json::Value) -> &str {
 #[tokio::test]
 async fn script_admission_failures_match_the_published_contract() {
     let document: serde_json::Value =
-        serde_norway::from_str(&ergo_api::v1::openapi::v1_openapi_yaml()).unwrap();
+        serde_norway::from_str(ergo_api::server::native_openapi_yaml()).unwrap();
     let compute = ergo_api::v1::ComputePool::default();
     compute.close();
-    let router = app_with_compute(Some(Arc::new(AcceptOracle)), compute);
+    let router = app_with_compute(compute);
 
     for (name, body) in [
         ("compile", serde_json::json!({"source": "sigmaProp(true)"})),
-        ("inspect", serde_json::json!({"ergo_tree": "000801"})),
         ("execute", serde_json::json!({"source": "sigmaProp(true)"})),
-        ("cost", serde_json::json!({"source": "sigmaProp(true)"})),
-        ("simulate", serde_json::json!({"box_id": HEX_64})),
         ("explain", serde_json::json!({"box_id": HEX_64})),
-        ("diff", serde_json::json!({"source": "sigmaProp(true)"})),
     ] {
         let path = format!("/api/v1/script/{name}");
         let responses = &document["paths"][&path]["post"]["responses"];
@@ -122,8 +112,8 @@ async fn script_admission_failures_match_the_published_contract() {
 
 #[tokio::test]
 async fn oversized_script_sources_use_the_documented_resource_limit_status() {
-    let router = app(Some(Arc::new(AcceptOracle)));
-    for name in ["compile", "execute", "cost", "diff"] {
+    let router = app();
+    for name in ["compile", "execute", "explain"] {
         let path = format!("/api/v1/script/{name}");
         let (status, body) = post_via(
             router.clone(),
@@ -170,7 +160,7 @@ async fn compile_known_source_produces_roundtrippable_address() {
 }
 
 #[tokio::test]
-async fn compile_and_inspect_give_the_same_p2sh_address_or_the_reason() {
+async fn compile_and_explain_give_the_same_p2sh_address_or_the_reason() {
     for (source, version, spendable) in [
         ("sigmaProp(HEIGHT > 100)", 0, true),
         ("sigmaProp(HEIGHT > 100)", 3, true),
@@ -185,16 +175,19 @@ async fn compile_and_inspect_give_the_same_p2sh_address_or_the_reason() {
         assert_eq!(compiled["p2sh_address"].is_string(), spendable, "{source}");
         assert_eq!(compiled["p2sh_unavailable"].is_string(), !spendable);
         let (status, inspected) = post(
-            "/api/v1/script/inspect",
+            "/api/v1/script/explain",
             serde_json::json!({ "ergo_tree": compiled["ergo_tree"] }),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "body: {inspected}");
         assert_eq!(
-            inspected["p2sh_address"], compiled["p2sh_address"],
+            inspected["script"]["p2sh_address"], compiled["p2sh_address"],
             "{source}"
         );
-        assert_eq!(inspected["p2sh_unavailable"].is_string(), !spendable);
+        assert_eq!(
+            inspected["script"]["p2sh_unavailable"].is_string(),
+            !spendable
+        );
     }
 }
 
@@ -235,22 +228,6 @@ async fn execute_trivial_height_guard_reduces_true() {
 }
 
 #[tokio::test]
-async fn cost_trivial_reports_within_block_limit() {
-    let (status, body) = post(
-        "/api/v1/script/cost",
-        serde_json::json!({
-            "source": "sigmaProp(HEIGHT > 100)",
-            "context": { "height": 200 }
-        }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "body: {body}");
-    assert_eq!(body["within_block_limit"], serde_json::json!(true));
-    assert!(body["total_cost"].is_u64());
-    assert!(body["breakdown"].is_array());
-}
-
-#[tokio::test]
 async fn execute_cost_cap_rejects_expensive_script_not_hang() {
     // A per-request `max_cost` of 1 block-cost unit (10 JIT) is smaller than
     // any real reduction — the enforcing CostAccumulator rejects with
@@ -271,7 +248,7 @@ async fn execute_cost_cap_rejects_expensive_script_not_hang() {
 // ----- inspect ------------------------------------------------------------
 
 #[tokio::test]
-async fn inspect_ergo_tree_returns_structured_view() {
+async fn explain_describes_the_script_and_runs_it() {
     // First compile a tree, then inspect its bytes.
     let (_, compiled) = post(
         "/api/v1/script/compile",
@@ -281,24 +258,66 @@ async fn inspect_ergo_tree_returns_structured_view() {
     let ergo_tree = compiled["ergo_tree"].as_str().unwrap().to_string();
 
     let (status, body) = post(
-        "/api/v1/script/inspect",
+        "/api/v1/script/explain",
         serde_json::json!({ "ergo_tree": ergo_tree }),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
-    assert_eq!(body["constant_segregation"], serde_json::json!(true));
-    assert!(body["constants"].is_array());
-    assert!(body["opcode_count"].as_u64().unwrap() >= 1);
-    assert!(body["p2s_address"].as_str().is_some());
+    let script = &body["script"];
+    assert_eq!(script["ergo_tree"], ergo_tree);
+    assert_eq!(script["constant_segregation"], serde_json::json!(true));
+    assert!(script["constants"].is_array());
+    assert!(script["opcode_count"].as_u64().unwrap() >= 1);
+    assert!(script["p2s_address"].as_str().is_some());
+    let evaluation = &body["evaluation"];
+    assert!(evaluation["cost"].as_u64().unwrap() > 0);
+    assert_eq!(evaluation["within_block_limit"], true);
+    assert!(!evaluation["reduction_trace"].as_array().unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn inspect_oversized_hex_is_capped_before_decode() {
+async fn explain_gives_the_verdict_at_the_height_asked_for() {
+    for (height, spendable) in [(100, false), (101, true)] {
+        let (status, body) = post(
+            "/api/v1/script/explain",
+            serde_json::json!({ "source": "sigmaProp(HEIGHT > 100)", "context": { "height": height } }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert_eq!(body["evaluation"]["at_height"], height);
+        assert_eq!(body["evaluation"]["result"], spendable);
+        assert_eq!(body["evaluation"]["spendable"], spendable);
+    }
+}
+
+#[tokio::test]
+async fn explain_can_leave_the_script_unrun_and_wants_one_script() {
+    let (status, body) = post(
+        "/api/v1/script/explain",
+        serde_json::json!({ "source": "sigmaProp(true)", "evaluate": false }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert!(body["script"].is_object());
+    assert!(body["evaluation"].is_null());
+    for body in [
+        serde_json::json!({}),
+        serde_json::json!({ "source": "sigmaProp(true)", "ergo_tree": "00" }),
+        serde_json::json!({ "box_id": HEX_64, "context": { "self": {} } }),
+    ] {
+        let (status, answer) = post("/api/v1/script/explain", body.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {answer}");
+        assert_eq!(reason(&answer), "bad_request");
+    }
+}
+
+#[tokio::test]
+async fn explain_oversized_hex_is_capped_before_decode() {
     // One char past the cap → refused as `limit_exceeded` BEFORE any decode
     // allocation (the same guard every other ergo_tree hex path enforces).
     let oversized = "aa".repeat(64 * 1024) + "aa";
     let (status, body) = post(
-        "/api/v1/script/inspect",
+        "/api/v1/script/explain",
         serde_json::json!({ "ergo_tree": oversized }),
     )
     .await;
@@ -308,61 +327,12 @@ async fn inspect_oversized_hex_is_capped_before_decode() {
 
 // ----- diff (oracle unconfigured) -----------------------------------------
 
-#[tokio::test]
-async fn diff_without_oracle_is_oracle_unavailable() {
-    let (status, body) = post(
-        "/api/v1/script/diff",
-        serde_json::json!({
-            "source": "sigmaProp(HEIGHT > 100)",
-            "context": { "height": 200 }
-        }),
-    )
-    .await;
-    // The canonical `Reason` enum maps `oracle_unavailable` to 501.
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "body: {body}");
-    assert_eq!(reason(&body), "oracle_unavailable");
-}
-
-/// Always-accepting oracle stub: lets the diff tests exercise the RUST side's
-/// classification without a Scala transport.
-struct AcceptOracle;
-#[async_trait::async_trait]
-impl ScalaOracle for AcceptOracle {
-    async fn reduce_tree(&self, _tree_bytes: &[u8], _height: u32) -> Result<OracleVerdict, String> {
-        Ok(OracleVerdict {
-            accept: true,
-            reduced_to: None,
-            cost: None,
-        })
-    }
-}
-
-#[tokio::test]
-async fn diff_cost_refusal_is_cost_limit_not_a_fabricated_verdict() {
-    // The Rust side hitting ITS request-scoped cost bound is a resource
-    // refusal, not a semantic reject — pre-fix this answered 200 with a
-    // fabricated `reject` verdict (a false divergence against an accepting
-    // oracle).
-    let (status, body) = post_via(
-        app(Some(Arc::new(AcceptOracle))),
-        "/api/v1/script/diff",
-        serde_json::json!({
-            "source": "sigmaProp(HEIGHT > 100 && HEIGHT > 101 && HEIGHT > 102 && HEIGHT > 103)",
-            "context": { "height": 200 },
-            "max_cost": 1
-        }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
-    assert_eq!(reason(&body), "cost_limit");
-}
-
 // ----- simulate (chain reader unwired) ------------------------------------
 
 #[tokio::test]
-async fn simulate_without_chain_is_chain_reader_unavailable() {
+async fn explain_box_without_chain_is_chain_reader_unavailable() {
     let (status, body) = post(
-        "/api/v1/script/simulate",
+        "/api/v1/script/explain",
         serde_json::json!({ "box_id": HEX_64 }),
     )
     .await;

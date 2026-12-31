@@ -167,7 +167,7 @@ pub(crate) struct BuildResponse {
         (status = 200, description = "Unsigned tx + summary", body = BuildResponse),
         (status = 400, description = "Invalid intent (bad address/amount/too many inputs)", body = V1Error),
         (status = 404, description = "No spendable inputs found", body = V1Error),
-        (status = 409, description = "Extra index disabled", body = V1Error),
+        (status = 409, description = "Extra index disabled, syncing or halted", body = V1Error),
         (status = 422, description = "Well-formed but not-yet-supported intent (mint/burn/registers/raw boxes)", body = V1Error),
         (status = 500, description = "Build failed", body = V1Error),
         (status = 503, description = "Keyless builder not wired on this node", body = V1Error),

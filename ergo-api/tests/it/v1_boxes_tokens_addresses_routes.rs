@@ -60,6 +60,7 @@ fn halted() -> Arc<dyn IndexerQuery> {
 fn app(indexer: Option<Arc<dyn IndexerQuery>>) -> Router {
     let mempool: Arc<dyn MempoolView> = Arc::new(NoopMempoolView::new());
     let state = V1State {
+        chain_params: None,
         blocking: ergo_api::v1::BlockingReads::new(Default::default()).unwrap(),
         read: Arc::new(StubRead),
         chain: None,
@@ -195,12 +196,12 @@ async fn boxes_by_address_invalid_address_is_invalid_address() {
 }
 
 #[tokio::test]
-async fn boxes_by_address_bad_sort_is_invalid_sort_direction() {
+async fn boxes_by_address_bad_order_is_invalid_sort_direction() {
     let (_directory, indexer) = empty_index();
     let (status, body) = get(
         Some(indexer.clone()),
         &format!(
-            "/api/v1/boxes/by-address/{}?sort=sideways",
+            "/api/v1/boxes/by-address/{}?order=sideways",
             mainnet_address()
         ),
     )
@@ -267,15 +268,6 @@ async fn boxes_by_token_unknown_is_empty_page_not_404() {
     assert_page_envelope(&body);
 }
 
-#[tokio::test]
-async fn box_range_is_id_collection_with_range_cap_limit() {
-    let (_directory, indexer) = empty_index();
-    let (status, body) = get(Some(indexer.clone()), "/api/v1/boxes/range").await;
-    assert_eq!(status, StatusCode::OK);
-    assert_page_envelope(&body);
-    assert_eq!(body["page"]["limit"].as_u64(), Some(100)); // range default
-}
-
 // ----- tokens -------------------------------------------------------------
 
 #[tokio::test]
@@ -300,38 +292,6 @@ async fn tokens_list_is_honest_state_unavailable_not_faked() {
     let (status, body) = get(Some(indexer.clone()), "/api/v1/tokens").await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(reason(&body), "state_unavailable");
-}
-
-#[tokio::test]
-async fn token_holders_empty_is_collection_with_meta() {
-    let (_directory, indexer) = empty_index();
-    let (status, body) = get(
-        Some(indexer.clone()),
-        &format!("/api/v1/tokens/{HEX_64}/holders"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_page_envelope(&body);
-    // Part D: the whole-result scalars live under `meta`, not as top-level siblings.
-    for key in ["as_of_height", "scanned_boxes", "scan_capped"] {
-        assert!(
-            body["meta"].get(key).is_some(),
-            "meta missing {key}: {body}"
-        );
-    }
-    assert!(
-        body.get("scanned_boxes").is_none(),
-        "no ad-hoc top-level siblings"
-    );
-    assert_eq!(body["meta"]["scan_capped"], serde_json::json!(false));
-}
-
-#[tokio::test]
-async fn token_stats_unknown_token_is_token_not_found() {
-    let (_dir, indexer) = empty_index();
-    let (status, body) = get(Some(indexer), &format!("/api/v1/tokens/{HEX_64}/stats")).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(reason(&body), "token_not_found");
 }
 
 // ----- addresses ----------------------------------------------------------
@@ -365,129 +325,10 @@ async fn address_transactions_is_collection_envelope() {
     assert_page_envelope(&body);
 }
 
-#[tokio::test]
-async fn addresses_boxes_is_dual_mount_of_boxes_by_address() {
-    let (_directory, indexer) = empty_index();
-    let addr = mainnet_address();
-    let (s1, b1) = get(
-        Some(indexer.clone()),
-        &format!("/api/v1/boxes/by-address/{addr}"),
-    )
-    .await;
-    let (s2, b2) = get(
-        Some(indexer.clone()),
-        &format!("/api/v1/addresses/{addr}/boxes"),
-    )
-    .await;
-    assert_eq!(s1, StatusCode::OK);
-    assert_eq!(s2, StatusCode::OK);
-    // ONE handler, two mounts (O10) — byte-identical responses.
-    assert_eq!(b1, b2);
-}
-
-#[tokio::test]
-async fn addresses_unspent_is_dual_mount_of_boxes_unspent_by_address() {
-    let (_directory, indexer) = empty_index();
-    let addr = mainnet_address();
-    let (s1, b1) = get(
-        Some(indexer.clone()),
-        &format!("/api/v1/boxes/unspent/by-address/{addr}"),
-    )
-    .await;
-    let (s2, b2) = get(
-        Some(indexer.clone()),
-        &format!("/api/v1/addresses/{addr}/unspent"),
-    )
-    .await;
-    assert_eq!(s1, StatusCode::OK);
-    assert_eq!(s2, StatusCode::OK);
-    assert_eq!(b1, b2);
-}
-
 // ----- semantic decode / protocol registry (§4.3) -------------------------
 
 // SigmaUSD v2 identifying tokens (grounded vs mainnet token metadata).
 const SIGUSD_BANK_NFT: &str = "7d672d1def471720ca5782fd6473e47e796d9ac0c138d9911346f118b2f6d9d9";
-
-#[tokio::test]
-async fn protocols_list_advertises_registry_capabilities() {
-    let (status, body) = get(None, "/api/v1/protocols").await;
-    assert_eq!(status, StatusCode::OK);
-    assert_page_envelope(&body);
-    // SigmaUSD is present and fully decodable.
-    let sigusd = body["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|p| p["protocol_id"] == "sigmausd")
-        .expect("sigmausd registered");
-    assert_eq!(sigusd["decodable"], serde_json::json!(true));
-    assert_eq!(sigusd["family"], "bank");
-    // Spectrum N2T v1 is available through one exact-tree matcher.
-    let spectrum = body["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|p| p["protocol_id"] == "spectrum")
-        .expect("spectrum registered");
-    assert_eq!(spectrum["decodable"], serde_json::json!(true));
-    assert_eq!(spectrum["matcher_count"], serde_json::json!(1));
-}
-
-#[tokio::test]
-async fn protocol_detail_exposes_matchers_for_client_precompute() {
-    let (status, body) = get(None, "/api/v1/protocols/sigmausd").await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["protocol_id"], "sigmausd");
-    let matchers = body["matchers"].as_array().unwrap();
-    assert!(matchers
-        .iter()
-        .any(|m| m["kind"] == "identifying_token" && m["key"] == SIGUSD_BANK_NFT));
-}
-
-#[tokio::test]
-async fn protocol_detail_unknown_is_protocol_not_found() {
-    let (status, body) = get(None, "/api/v1/protocols/nope").await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(reason(&body), "protocol_not_found");
-}
-
-#[tokio::test]
-async fn protocol_state_unknown_protocol_is_protocol_not_found() {
-    let (_directory, indexer) = empty_index();
-    let (status, body) = get(Some(indexer.clone()), "/api/v1/protocols/nope/state").await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(reason(&body), "protocol_not_found");
-}
-
-#[tokio::test]
-async fn protocol_state_mismatched_box_role_names_the_real_role() {
-    let (_directory, indexer) = empty_index();
-    // A wrong `box_role` on a singleton protocol is a client error naming the
-    // actual role — NOT the many-instance `not_a_singleton_protocol` answer.
-    let (status, body) = get(
-        Some(indexer.clone()),
-        "/api/v1/protocols/sigmausd/state?box_role=nope",
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
-    assert_eq!(reason(&body), "invalid_params");
-    let detail = body["error"]["detail"].as_str().unwrap_or_default();
-    assert!(
-        detail.contains("bank"),
-        "detail names the real role: {detail}"
-    );
-}
-
-#[tokio::test]
-async fn protocol_state_unresolved_nft_is_state_unavailable() {
-    let (_directory, indexer) = empty_index();
-    // The store-less caught-up handle holds no boxes, so the singleton NFT
-    // cannot resolve — the honest `state_unavailable`, not a 500.
-    let (status, body) = get(Some(indexer.clone()), "/api/v1/protocols/sigmausd/state").await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "body: {body}");
-    assert_eq!(reason(&body), "state_unavailable");
-}
 
 #[tokio::test]
 async fn boxes_decode_sigmausd_structured_box_populates_state() {
