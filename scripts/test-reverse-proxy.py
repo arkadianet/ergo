@@ -109,8 +109,9 @@ def privileged_routes():
     """Every (method, path) that needs an API key, from the node's own scope table."""
     table = (ROOT / "ergo-api/src/auth/scopes.rs").read_text(encoding="utf-8").split("const SCOPES")[1]
     routes = re.findall(r'\(\s*"([A-Z]+)",\s*"(/[^"]+)",\s*CredentialScope::', table)
-    # Script routes are public unless the operator asks for a key.
-    return [(method, re.sub(r"\{\w+\}", "x", path)) for method, path in routes if "/api/v1/script/" not in path]
+    # These are public unless the operator asks for a key with [api.script] require_api_key.
+    optional = ("/api/v1/script/", "/api/v1/transactions/check")
+    return [(method, re.sub(r"\{\w+\}", "x", path)) for method, path in routes if not path.startswith(optional)]
 
 
 def tls_version(version):
