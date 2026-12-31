@@ -53,9 +53,6 @@ reqwest            = { workspace = true, features = ["rustls-tls"] }
 # The HTTP server drives the router through `tower::ServiceExt`.
 tower              = { workspace = true, features = ["util"] }
 serde_norway       = { workspace = true }
-num-bigint          = { workspace = true }
-num-integer         = { workspace = true }
-num-traits          = { workspace = true }
 
 [dev-dependencies]
 http-body-util  = { workspace = true }
