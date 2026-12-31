@@ -16,9 +16,12 @@ power-cuts = ["dep:rand"]
 blake2b_simd = { workspace = true }
 crc32fast = { workspace = true }
 rand = { workspace = true, optional = true }
+zstd = { workspace = true }
 
 [dev-dependencies]
+hex = { workspace = true }
 rand = { workspace = true }
+serde_json = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]

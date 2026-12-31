@@ -6,10 +6,12 @@
 
 use std::io;
 
+pub mod block;
 pub mod fs;
 #[cfg(any(test, feature = "power-cuts"))]
 pub mod power;
 pub mod seal;
+pub mod wire;
 
 /// Fixed data-page size for both file families.
 pub const PAGE: usize = 4096;
