@@ -1,0 +1,245 @@
+# Index files, draft 1
+
+The [block storage draft](storage-format.md) defines the integers, hashes,
+checksums, padding, error handling and seal used here. This format is
+provisional until independent review and the release candidate.
+
+The optional index is derived from the applied chain. It owns a directory
+named `index-v1` beside the node's existing index database. Only the
+manifest names live files. Each request holds one view of the manifest,
+recent layers and the matching applied chain. A header-only fork cannot
+change the header ID returned by that view.
+
+## Manifest
+
+`MANIFEST.A` and `MANIFEST.B` are complete copies, written successively.
+There is no native serialization. The bytes before the final digest are
+as follows.
+
+| Offset | Field | Encoding |
+| ---: | --- | --- |
+| 0 | Magic | `"ERGOIDX1"` |
+| 8 | Version | `u16 = 1` |
+| 10 | Reserved | `[2]` |
+| 12 | Generation | `u64`, begins at 1 |
+| 20 | Last sealed height | `u32` |
+| 24 | Applied header ID there | `[32]` |
+| 56 | Next transaction number | `u64` |
+| 64 | Next box number | `u64` |
+| 72 | File count F | `u32` |
+| 76 | Descriptors | F entries of 48 bytes |
+| 76+48F | Manifest digest | `H(all preceding bytes)[32]` |
+
+A descriptor is `u8 kind, [3] reserved, u32 first, u32 last, u32 N,
+H(sealed file)[32]`. Kind 1 means directory, kind 2 sorted run. N counts
+data pages only. The names are `d-<file hash>.idx` and `r-<file hash>.idx`.
+The hash is the 64 hex digits of the descriptor's final field.
+Descriptors are in strictly increasing (kind, first) order. For each
+kind, the inclusive intervals cover heights 1 through the sealed height
+exactly once. Check the exact length `108 + 48*F` before decoding them.
+The whole manifest is at most 64 MiB. At height 0 the ID, both counters
+and F are zero. A new, empty index can start without a manifest.
+
+### Publishing a generation
+
+1. Resolve the durable applied height **and header ID**. Persist only
+   complete, aligned groups of 512 blocks strictly outside the retained
+   rollback window and no higher than the durable chain. Catch-up can
+   seal four groups together. A directory always covers one group.
+   A run covers `512 * 2^k` blocks, beginning at one plus a multiple
+   of its span. The small [fixtures](../test-vectors/storage-v1/README.md)
+   use short intervals solely to exercise the byte encodings.
+2. Stream new files to temporary names. Check, sync and rename each
+   complete file. Sync the directory. Write a complete new manifest to
+   a temporary file, sync it, rename to A, sync the directory. Repeat for B
+   with identical bytes. Advance the view and retire old files only after
+   both copies are durable and the old readers have finished.
+3. On restart, check the hashes, bounds, coverage, referenced files and
+   anchor of each candidate. Pick the greatest valid generation anchored
+   in the recovered applied chain. Equal generations must agree. Restore
+   the second copy before reclaiming files, including any retained by
+   the other manifest. With no usable copy, report the index unavailable
+   and rebuild it. Never treat a damaged manifest as an empty result.
+4. Replay recent heights into memory. For a live sync, pass the applied
+   block and its exact section bytes directly to the index, in applied
+   order. Check the parent, height and applied header. A missed handoff,
+   restart or changed branch requires reconciliation with the state.
+   Drop displaced layers. If a seal cannot proceed within the disk or
+   memory limit, let the node continue and recover the gap from storage.
+   A partially rebuilt index returns HTTP 503 on `/blockchain/...`.
+
+## Page layout
+
+Both file kinds use the shared seal. Data pages have this layout.
+
+| Offset | Field | Encoding |
+| ---: | --- | --- |
+| 0 | Magic | `"EIP1"` |
+| 4 | Page number | `u32`, zero based, equal to the physical position |
+| 8 | Page kind | `u8` |
+| 9 | Flags | `u8 = 0` |
+| 10 | Payload size L | `u16`, at most 4,080 |
+| 12 | Payload | `[L]` |
+| 12+L | Padding | `[4080-L]` |
+| 4092 | Check | `C(bytes[0..4092])` |
+
+Verify the page number and CRC on each read. The seal table covers **all**
+4,096 bytes per page, including its CRC. The first page has kind 0,
+L = 88 and this payload.
+
+| Offset in payload | Field | Encoding |
+| ---: | --- | --- |
+| 0 | Version | `u16 = 1` |
+| 2 | File kind | `u8`, same as descriptor |
+| 3 | Reserved | `u8` |
+| 4 | First and last heights | `u32 first, u32 last` |
+| 12 | Applied header ID at last | `[32]` |
+| 44 | Transaction numbers | `u64 first_tx, u64 tx_count` |
+| 60 | Box numbers | `u64 first_box, u64 box_count` |
+| 76 | Root page | `u32` |
+| 80 | Records | `u64` |
+
+Both number sequences start at 0 and must be contiguous across each
+kind of file. Counts are for the height interval. The manifests and file
+headers must agree with the corresponding directory entries. In a
+directory the root is zero and records counts heights. In a run it counts
+physical leaf entries, including removals. Only the header page has kind 0.
+
+## Directory and input numbers
+
+Directory files cover at most 512 heights. Starting at page 1, kind 1
+pages contain one 12-byte locator per block, in height order. Pack 340
+locators per page except on the last. A locator is `u32 offset, u32
+previous_txs, u32 previous_boxes`. The latter two fields count transactions
+and boxes **earlier in this file**. Add the file's first number to obtain
+the block's first number. All three locator fields start at zero.
+
+Kind 2 pages follow the locators and hold one logical byte stream. Pack
+4,080 bytes per page except on the last. Offsets count payload bytes from
+the start of this stream, excluding page headers and checks. Each record
+ends at the next offset or the stream end. An integer or record may cross
+a page boundary. The stream fits a `u32` length. Require strictly increasing
+offsets, agreement with all counts and exact consumption of each record.
+
+A block record begins with `header_id[32], u8 block_version, V preamble,
+V transaction_count`. Preamble counts the bytes before the first
+transaction in the original transactions section, including the header
+ID, version marker if present and transaction count. Then, in wire order,
+each transaction is encoded as follows.
+
+| Field | Encoding |
+| --- | --- |
+| Size in the original section | `V` |
+| Size returned by the index API | `V`, the existing transaction serializer's size |
+| Transaction ID | full `[32]` |
+| Number of distinct tokens in the wire table | `V` |
+| Output count O | `V` |
+| Lengths of the O indexed output candidates | O unsigned `V` values |
+| Input count I | `V` |
+| Lengths of the I serialized inputs | I unsigned `V` values |
+| Global box numbers of those inputs | I unsigned `V` values |
+
+I and O fit `u16`. The two sizes, token count and lengths fit `u32`.
+Input and output lengths are positive. A genesis input retains the existing
+visible number 0. Only a recognized protocol-genesis ID permits this
+exception. No genesis output is inserted before global box 0.
+
+### Reading one output and its spending proof
+
+Sum preceding wire sizes after the preamble to locate the transaction.
+Let E be its exclusive end, `v(n)` the length of the canonical V encoding
+of n, and T its token count. The first output begins at
+`E - sum(output lengths)`. The T raw token IDs occupy the 32T bytes ending
+`v(O)` bytes before that position. The token count immediately precedes
+them. Input 0 begins `v(I)` bytes after the transaction start. Prefix
+sums give the individual ranges. The bytes between the end of the inputs
+and the token count contain the data-input count and data-input IDs.
+Require all ranges to be disjoint, in bounds and consistent with the
+observed wire layout. Use a checked full transaction read for exceptional
+wire encodings. Reject inconsistent data.
+
+Decode the selected candidate in the context of this block version and
+header. Expand token indices using its token table. Serialize a standalone
+box with the full originating transaction ID and zero-based output index.
+Compare H of those bytes to the full live ID or to the box ID in the
+referenced spending input. Also compare with the caller's full ID where
+supplied. A short lookup prefix cannot establish a match. For a spent
+box read the spending input by ordinal, checking its full ID before using
+its proof. The hash of a box does not cover that proof. Check the containing
+frames and verify the source transactions at indexing and during inspection.
+
+## Sorted runs
+
+Keys are nonempty byte strings of at most 65 bytes, ordered by unsigned
+lexicographic order. A key occurs once per run. Comparisons include the
+table tag. The root is page zero only for an empty run, whose sole page
+is the header. Otherwise it is the final non-overflow tree page.
+
+A leaf (kind 3) begins with a `u16` entry count. Each entry has
+`V common, blob suffix, V code`. Its key is the first `common` bytes
+of the previous key plus the suffix. Use the longest common prefix,
+starting from an empty key on every page. Code 0 means removal. Otherwise
+the value length is `code - 1`, with a maximum of 16 MiB. An empty value
+has code 1. Lengths through 3,072 are followed by that many bytes.
+Larger lengths are followed instead by a `u32` first overflow page.
+
+Overflow pages (kind 5) follow the leaf in the order of the large values
+in it. Each value starts on a fresh page. Concatenate their payloads
+using exactly 4,080 bytes per page except for that value's last page.
+The final length must agree. No overflow page is shared.
+
+Branches (kind 4) start with a `u16` child count. Each entry has
+`blob first_key, u32 child_page, u64 child_records`. Store each child's
+exact first key and its total number of leaf entries. This supports
+counting or skipping a range without visiting every key. Children are
+nonempty, strictly ordered, disjoint and at the same depth. References
+go to lower page numbers. The tree is at most 32 levels deep.
+
+Pack leaves greedily in key order, beginning each next leaf after any
+overflow pages. Then pack each branch level greedily from left to right
+until there is exactly one root. Do not split an entry between pages.
+Reject zero counts, out-of-order keys, incorrect separators or counts,
+bad child types, unreachable pages, overlapping ranges or multiple parents.
+
+### Table definitions
+
+Tags below are hexadecimal bytes. Unless specified otherwise, `n` means
+a zero-based global box number, `t` a transaction number, `a` the full
+address tree hash, `s` the template hash and `k` a token ID. Hashes and
+IDs occupy 32 bytes. `empty` means a present zero-length value.
+
+| Tag | Key after tag | Value |
+| --- | --- | --- |
+| `01` | first 8 box ID bytes, `V n` | empty |
+| `02` | first 8 transaction ID bytes, `V t` | empty |
+| `03` | `be64 n` | `V t, V input_ordinal` of the spend |
+| `10` | `a, be64 n` | empty, address boxes |
+| `11` | `a, be64 t` | empty, once per touched address and transaction |
+| `12` | `s, be64 n` | empty, template boxes |
+| `13` | `k, be64 n` | empty, token boxes |
+| `20` | full box ID | live box record below |
+| `21` | `a, be64 n` | empty, unspent by address |
+| `22` | `s, be64 n` | empty, unspent by template |
+| `23` | `k, be64 n` | empty, unspent by token |
+| `24` | `be32 creation_height, be64 n` | `box_id[32], V value, V standalone_length` |
+| `25` | `a` | `V nano_ergs` |
+| `26` | `a, k` | `V amount, be64 first_box, be32 token_ordinal` |
+| `27` | `k` | `creating_box_id[32], V emission_amount, text name, text description, i32 decimals` |
+
+A live record contains `V n, V value, V inclusion_height, V creation_height,
+V standalone_length, a, u8 has_template`, then s only if the flag is 1,
+then `V token_count` and that many `k, V amount` pairs in original order.
+The flag is 0 or 1. Use the same address, template, rent and token
+derivations as on the original accepted box. Preserve the order of
+address tokens by sorting their first positive (box, token ordinal)
+positions. Remove a zero balance from the token list. A later positive
+balance gets a new position.
+
+Prefix-ID lookup enumerates all matching candidates and checks full IDs.
+History entries are immutable. The newest occurrence of a live key or
+removal wins, including unsealed layers. When merging adjacent equal
+aligned spans, retain removals that can still mask an older value. A
+removal can be dropped at height 1 or when the key's only possible
+creation is in the merged interval. Do not expose a spent live row from
+an older file. Merges keep all history in number order and never copy
+whole boxes, transactions or spending proofs.
