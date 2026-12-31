@@ -18,6 +18,10 @@ infrastructure.
 
 ## [0.20.0] - YYYY-MM-DD
 
+**If you use the blockchain index, plan for downtime on `/blockchain/...`.** During the upgrade the node rebuilds the index from its own blocks. These requests can return HTTP 503 until the rebuild finishes.
+
+<!-- Before release, add measured index rebuild times with the chain height, hardware and memory limit. -->
+
 **The first start changes the data directory, and older versions cannot open it afterwards. Make a backup first if you may want to go back.**
 
 ### Added
