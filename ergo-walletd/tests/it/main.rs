@@ -9,6 +9,7 @@ mod http_client;
 mod index_restore;
 mod lifecycle;
 mod node_api;
+mod one_address;
 mod routes;
 mod scan_registry_rewind;
 mod seed_daemon_boot;

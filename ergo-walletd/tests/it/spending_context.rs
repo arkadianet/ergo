@@ -43,7 +43,7 @@ fn serve_node_client(client: Arc<dyn ChainClient>) -> super::node_api::NodeApi {
     )
 }
 
-struct SnapshotRead(SnapshotHandle);
+pub(super) struct SnapshotRead(pub(super) SnapshotHandle);
 impl ergo_api::NodeReadState for SnapshotRead {
     fn info(&self) -> ergo_api::types::ApiInfo {
         self.0.load().info.clone()
@@ -114,11 +114,11 @@ fn serve_node_with_stored_queue(
     super::node_api::serve_node_router(router.merge(operator))
 }
 
-const PHRASE: &str =
+pub(super) const PHRASE: &str =
     "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 const LOCAL_KEY: &str = "daemon-spending-local-credential";
 
-fn phrase_key() -> [u8; 33] {
+pub(super) fn phrase_key() -> [u8; 33] {
     let mnemonic = ergo_wallet::mnemonic::Mnemonic::import(PHRASE).unwrap();
     let seed = mnemonic.to_seed("");
     let master =
@@ -130,10 +130,10 @@ fn phrase_key() -> [u8; 33] {
         .compressed_bytes()
 }
 
-struct VerifyingSubmit {
-    pk: [u8; 33],
-    input: [u8; 32],
-    signed: std::sync::Mutex<Vec<Vec<u8>>>,
+pub(super) struct VerifyingSubmit {
+    pub(super) pk: [u8; 33],
+    pub(super) input: [u8; 32],
+    pub(super) signed: std::sync::Mutex<Vec<Vec<u8>>>,
 }
 
 #[async_trait::async_trait]
@@ -285,7 +285,7 @@ fn fund_wallet(wallet: &dyn ergo_wallet_service::WalletStore, input: &ErgoBox, t
     );
 }
 
-fn transaction() -> Transaction {
+pub(super) fn transaction() -> Transaction {
     let tree = read_ergo_tree(&mut VlqReader::new(
         &hex::decode("0008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
             .unwrap(),
@@ -315,12 +315,21 @@ fn bytes(tx: &Transaction) -> Vec<u8> {
 }
 
 fn apply_empty_block(store: &mut StateStore, height: u32, parent: [u8; 32]) -> [u8; 32] {
+    apply_block(store, height, parent, vec![transaction()])
+}
+
+/// Apply a block that lists `transactions`. The state stays as it is.
+pub(super) fn apply_block(
+    store: &mut StateStore,
+    height: u32,
+    parent: [u8; 32],
+    transactions: Vec<Transaction>,
+) -> [u8; 32] {
     let miner: [u8; 33] =
         hex::decode("0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
             .unwrap()
             .try_into()
             .unwrap();
-    let transactions = vec![transaction()];
     let header = Header {
         version: 2,
         parent_id: ModifierId::from_bytes(parent),
@@ -364,7 +373,7 @@ fn apply_empty_block(store: &mut StateStore, height: u32, parent: [u8; 32]) -> [
     *id.as_bytes()
 }
 
-fn publication(store: &StateStore, tx: &Transaction, sequence: u64) -> NodeSnapshot {
+pub(super) fn publication(store: &StateStore, tx: &Transaction, sequence: u64) -> NodeSnapshot {
     let info = ApiInfo {
         agent_name: "test".into(),
         node_name: "test".into(),
@@ -1113,7 +1122,7 @@ fn tx_id(tx: &Transaction) -> Digest32 {
     Digest32::from_bytes(*transaction_id(tx).unwrap().as_bytes())
 }
 
-fn first_output(tx: &Transaction) -> ErgoBox {
+pub(super) fn first_output(tx: &Transaction) -> ErgoBox {
     ErgoBox::new(
         tx.output_candidates[0].clone(),
         ModifierId::from_bytes(*tx_id(tx).as_bytes()),

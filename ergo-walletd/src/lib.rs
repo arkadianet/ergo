@@ -13,6 +13,7 @@ pub mod host;
 mod host_guard;
 pub mod lifecycle_api;
 pub mod migration;
+pub mod node_routes;
 pub mod onboard;
 mod ownership;
 pub mod seal;
@@ -82,6 +83,8 @@ pub struct Daemon {
     context: seal::OpenContext,
     opened: Option<seal::Opened>,
     local_api_key: ApiKey,
+    /// Set with `[api] serve_node_api`.
+    node_routes: Option<node_routes::NodeRoutes>,
 }
 
 impl Daemon {
@@ -117,6 +120,7 @@ impl From<TestDaemon> for Daemon {
                 host: parts.host,
             }),
             local_api_key: parts.local_api_key,
+            node_routes: None,
         }
     }
 }
@@ -159,11 +163,29 @@ pub fn prepare(config: LoadedConfig) -> Result<Daemon, DaemonError> {
     }
     ownership::claim(&config.config.data_dir, config.config.mode)?;
     ownership::claim_network(&config.config.data_dir, config.config.network)?;
-    let chain = Arc::new(match &config.config.node_ca_file {
-        Some(path) => HttpChainClient::with_trusted_roots(
+    let roots = config
+        .config
+        .node_ca_file
+        .as_deref()
+        .map(config::read_ca_file)
+        .transpose()?;
+    let node_routes = config
+        .config
+        .serve_node_api
+        .then(|| {
+            node_routes::NodeRoutes::new(
+                config.config.node_url.clone(),
+                roots.clone(),
+                Default::default(),
+            )
+        })
+        .transpose()
+        .map_err(|error| DaemonError::Server(error.to_string()))?;
+    let chain = Arc::new(match roots {
+        Some(roots) => HttpChainClient::with_trusted_roots(
             config.config.node_url.clone(),
             config.api_key.clone(),
-            config::read_ca_file(path)?,
+            roots,
         )?,
         None => HttpChainClient::new(config.config.node_url.clone(), config.api_key.clone())?,
     });
@@ -184,6 +206,7 @@ pub fn prepare(config: LoadedConfig) -> Result<Daemon, DaemonError> {
         context,
         opened,
         local_api_key: config.local_api_key,
+        node_routes,
     })
 }
 
@@ -252,6 +275,7 @@ where
         context,
         opened,
         local_api_key,
+        node_routes,
     } = daemon;
     let config = context.config.clone();
     let tip = context.tip.clone();
@@ -281,6 +305,10 @@ where
     let router = axum::Router::new()
         .fallback(dispatch)
         .with_state(current.clone());
+    let router = match node_routes {
+        Some(node) => node.in_front_of(router),
+        None => router,
+    };
     let (api_shutdown_tx, api_shutdown_rx) = tokio::sync::watch::channel(());
     let mut listeners = tokio::task::JoinSet::new();
     let tcp_listener = if let Some(address) = config.tcp_fallback {
@@ -750,6 +778,7 @@ mod review_tests {
                 unseal_key_file: None,
                 multisig_nonces: crate::config::NonceHolder::Daemon,
                 message_signing: false,
+                serve_node_api: false,
             },
             service,
             syncer,

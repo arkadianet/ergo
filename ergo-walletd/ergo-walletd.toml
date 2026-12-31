@@ -75,3 +75,7 @@ unix_socket = "./ergo-walletd.sock"
 # Extra Host header values accepted on tcp_fallback besides its own loopback
 # names (DNS-rebinding protection), e.g. ["wallet.lan:3033"].
 # allowed_hosts = []
+# Also answer the node's public Scala-compatible routes (/info, /blocks,
+# /transactions, ...) by passing them on to node_url, so an application written
+# for the Scala node needs one address. They need no api_key.
+# serve_node_api = false

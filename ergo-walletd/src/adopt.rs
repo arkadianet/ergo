@@ -285,6 +285,7 @@ mod tests {
             unseal_key_file: None,
             multisig_nonces: crate::config::NonceHolder::Daemon,
             message_signing: false,
+            serve_node_api: false,
         };
         let daemon = crate::prepare(crate::config::LoadedConfig {
             config,

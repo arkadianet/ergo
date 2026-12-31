@@ -14,8 +14,8 @@ use serde_json::{json, Value};
 use crate::node_api::{seeded_node, serve_node_api, NODE_API_KEY, TIP_HEIGHT};
 use crate::support::PATIENCE;
 
-const LOCAL_KEY: &str = "wallet-daemon-boot-local-credential";
-const PASSWORD: &str = "seed-boot-password";
+pub(super) const LOCAL_KEY: &str = "wallet-daemon-boot-local-credential";
+pub(super) const PASSWORD: &str = "seed-boot-password";
 const LIFECYCLE_STATUS: &str = "/api/v1/wallet/lifecycle/status";
 const DESCRIPTORS: &str = concat!(
     "version = 1\n",
@@ -37,7 +37,7 @@ fn quote_path(path: &Path) -> String {
     serde_json::to_string(path.to_str().expect("temporary paths are UTF-8")).unwrap()
 }
 
-fn write_config(
+pub(super) fn write_config(
     root: &Path,
     data_dir: &Path,
     mode: &str,
@@ -71,7 +71,7 @@ fn write_config(
     path
 }
 
-fn load(path: &Path) -> LoadedConfig {
+pub(super) fn load(path: &Path) -> LoadedConfig {
     Config::load(Cli {
         command: None,
         config: path.to_path_buf(),
@@ -92,21 +92,21 @@ fn load(path: &Path) -> LoadedConfig {
     .unwrap()
 }
 
-fn free_address() -> SocketAddr {
+pub(super) fn free_address() -> SocketAddr {
     TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
         .unwrap()
 }
 
-struct RunningDaemon {
-    url: String,
+pub(super) struct RunningDaemon {
+    pub(super) url: String,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     worker: Option<std::thread::JoinHandle<Result<(), String>>>,
 }
 
 impl RunningDaemon {
-    fn start(daemon: Daemon, address: SocketAddr, client: &Client) -> Self {
+    pub(super) fn start(daemon: Daemon, address: SocketAddr, client: &Client) -> Self {
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let worker = std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -157,7 +157,7 @@ impl RunningDaemon {
         }
     }
 
-    fn stop(mut self) {
+    pub(super) fn stop(mut self) {
         self.stop.take().unwrap().send(()).unwrap();
         self.worker
             .take()
@@ -179,7 +179,7 @@ impl Drop for RunningDaemon {
     }
 }
 
-fn request(
+pub(super) fn request(
     client: &Client,
     base_url: &str,
     method: Method,
@@ -211,7 +211,7 @@ fn local_response(
     response
 }
 
-fn json_body(response: Response) -> Value {
+pub(super) fn json_body(response: Response) -> Value {
     assert_eq!(response.status(), StatusCode::OK);
     serde_json::from_slice(&response.bytes().unwrap()).unwrap()
 }
