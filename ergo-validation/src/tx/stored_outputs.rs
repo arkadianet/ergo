@@ -16,7 +16,7 @@ use crate::stored_box::read_state_box;
 pub const STORED_OUTPUTS_ACTIVATION_HEIGHT: u32 = 1_948_240;
 
 /// `SigmaConstants.MaxBoxSize`.
-const MAX_BOX_SIZE: usize = 4096;
+pub(super) const MAX_BOX_SIZE: usize = 4096;
 
 /// Refuse an output that cannot be written, or that the state could not read
 /// back, from the activation height on and while the rule is active.
