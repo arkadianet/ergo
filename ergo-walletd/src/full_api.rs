@@ -12,6 +12,8 @@ mod native;
 mod private;
 pub mod ui;
 
+pub(crate) use native::error::log_server_error;
+
 /// Bound transactions and scan-box payloads independently of small seed bodies.
 pub const MAX_WALLET_BODY_BYTES: usize = 8 * 1024 * 1024;
 
@@ -35,6 +37,7 @@ pub fn seed_router(context: ApiContext, host: WalletHost, key: ApiKey) -> Router
     let admin = Arc::new(facade::WalletApi {
         host: host.clone(),
         reads: context.clone(),
+        history: Default::default(),
     });
     let api = crate::api::short_router(context)
         .layer(middleware::from_fn(

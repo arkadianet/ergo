@@ -95,7 +95,7 @@ async function verify() {
     const body = r.status === 403 ? await r.json() : null;
     if (probeKey !== getApiKey()) return;
     if (r.status === 200) setState(probeKey ? 'authorized' : 'none');
-    else if (r.status === 403) report(r.status, true, probeKey, body?.reason);
+    else if (r.status === 403) report(r.status, true, probeKey, body?.code || body?.reason);
     else setState('unverified');
   } catch {
     if (probeKey === getApiKey()) setState('unverified');

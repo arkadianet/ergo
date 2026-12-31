@@ -20,7 +20,20 @@ infrastructure.
 
 ### Added
 
-- **`POST /api/v1/transactions/check` says everything that is wrong with a transaction.** It takes the usual transaction JSON or `{"bytes": "<hex>"}`, signed or not, and answers all broken rules at once with their place and numbers, by whom a missing input was spent, and for a contract the conditions that are false with their values, such as `OUTPUTS(0).value >= 5000000: 4000000`. What only this node's pool declines is listed apart. A malformed body is refused with the exact place. It replaces `POST /api/v1/transactions/simulate`; before, it took raw bytes and gave one reason. See [checking a transaction](docs/transaction-check.md).
+- **One address for applications written for the Scala node.** With `[api] serve_node_api = true`, `ergo-walletd` also answers the node's public Scala-compatible routes by passing them on to `node_url`: public reads, and sending and checking transactions. It is off by default, because these routes need no `api_key`. See [wallet extraction](docs/wallet-extraction.md#one-address-for-applications-written-for-the-scala-node).
+
+### Changed
+
+- **`/wallet/*` and `/scan/*` of `ergo-walletd` have other request and answer shapes.** Many had shapes of their own; they now follow the JSON of the Scala node 6.0.9. **If a program of yours uses these routes, check it before you upgrade**; the native routes under `/api/v1/` and the wallet page are unchanged. What is different:
+  - `/wallet/transaction/generate`, `generateUnsigned` and `sign` answer the transaction as JSON, not `{"transaction": {"bytes": …}}`. `sign` takes `tx`, `secrets`, `hints`, `inputsRaw` and `dataInputsRaw`; `generateCommitments` and `extractHints` take and give Scala's `tx` and hints.
+  - `/wallet/payment/send` and `/wallet/transaction/send` answer the id as a JSON string, not `{"txId": …}`. The `requests` of `/wallet/transaction/*` can also issue and burn tokens.
+  - `/wallet/boxes`, `/wallet/boxes/unspent`, `/scan/unspentBoxes`, `/scan/spentBoxes` and the three transaction reads answer lists of whole boxes and transactions, not `{"total", "items"}` with ids. They take Scala's filters. Without `limit` the transaction lists are whole.
+  - `assets` of `/wallet/balances` and `targetAssets` of `/wallet/boxes/collect` are objects from token id to amount. `boxes/collect` answers whole boxes and the change with its tokens.
+  - `/wallet/unlock`, `restore` and `rescan` answer `"OK"`, `lock` and `updateChangeAddress` `{}`; they had no body.
+  - Errors are `{"error": 400, "reason": "bad.request", "detail": …, "code": …}`. The former `reason`, such as `wallet_locked`, is now `code`. A wrong password, too little funds and other causes on the caller's side are `400`, not `401` or `422`; a missing or wrong `api_key` is `403`, not `401`.
+  - `/wallet/status` of a daemon that has just started answers a locked wallet, not `503`.
+
+  Where the daemon differs from the Scala node on purpose is listed in [wallet extraction](docs/wallet-extraction.md#differences-from-the-scala-nodes-wallet-api).
 
 ## [0.18.3] - 2026-12-31
 

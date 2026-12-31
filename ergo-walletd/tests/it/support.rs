@@ -1,3 +1,4 @@
+use crate::node_api::small_transaction;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -64,6 +65,22 @@ impl FakeChain {
 }
 
 impl ChainClient for FakeChain {
+    /// A block of any height with [`small_transaction`] of that height.
+    fn block_at(&self, height: u32, _tip: CommittedTip) -> Result<ChainBlock, ChainClientError> {
+        self.reachable()?;
+        let transaction = small_transaction(height);
+        let mut bytes = ergo_primitives::writer::VlqWriter::new();
+        ergo_ser::transaction::write_transaction(&mut bytes, &transaction).unwrap();
+        let mut block = block(height);
+        block.transactions = vec![ergo_wallet_service::ChainTransaction {
+            tx_id: small_transaction_id(height),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            bytes: Some(bytes.result()),
+        }];
+        Ok(block)
+    }
+
     fn committed_tip(&self) -> Result<CommittedTip, ChainClientError> {
         self.reachable()?;
         Ok(self.tip.clone())
@@ -110,6 +127,13 @@ impl ChainClient for FakeChain {
     fn submit(&self, _request: SubmitRequest) -> Result<SubmitResponse, ChainClientError> {
         Err(ChainClientError::Unsupported)
     }
+}
+
+pub fn small_transaction_id(height: u32) -> [u8; 32] {
+    let transaction = small_transaction(height);
+    *ergo_ser::transaction::transaction_id(&transaction)
+        .unwrap()
+        .as_bytes()
 }
 
 pub fn block(height: u32) -> ChainBlock {

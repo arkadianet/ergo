@@ -1,15 +1,20 @@
-//! Scala-compatible wallet and scan adapters using shared protocol DTOs.
+//! `/wallet/*` and `/scan/*` in the shapes of the Scala node 6.0.9, over the same
+//! engine as the native routes.
 use super::facade::WalletApi;
 use std::sync::Arc;
 mod admin_advanced;
+mod extract;
+mod hints;
+mod history;
 mod lifecycle;
 mod multi_sig;
 mod reads;
 mod scan;
 mod sending;
 mod state_mut;
+mod transactions;
 
-pub(super) use lifecycle::restored;
+pub(super) use history::History;
 
 pub(super) fn router(admin: Arc<WalletApi>) -> axum::Router {
     use axum::routing::{get, post};

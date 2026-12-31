@@ -8,23 +8,19 @@
 //! coupling — sibling helpers in `api_bridge.rs` (`load_and_encode_*`,
 //! `assemble_full_block`, etc.) supply the bytes and call into these.
 
-use std::collections::BTreeMap;
-
 use ergo_api::compat::types::{
-    ScalaAdProofs, ScalaAsset, ScalaBlockTransactions, ScalaDataInput, ScalaExtension, ScalaHeader,
-    ScalaInput, ScalaOutput, ScalaPowSolutions, ScalaSpendingProof, ScalaTransaction,
+    ScalaAdProofs, ScalaBlockTransactions, ScalaExtension, ScalaHeader, ScalaInput, ScalaOutput,
+    ScalaPowSolutions, ScalaTransaction,
 };
 use ergo_primitives::reader::VlqReader;
-use ergo_rest_json::context_extension_entries;
+use ergo_rest_json::encode;
 use ergo_ser::ad_proofs::read_ad_proofs;
 use ergo_ser::autolykos::AutolykosSolution;
 use ergo_ser::block_transactions::read_stored_block_transactions;
 use ergo_ser::difficulty::decode_compact_bits;
-use ergo_ser::ergo_box::ErgoBox;
 use ergo_ser::extension::read_extension;
 use ergo_ser::header::{read_header, Header};
 use ergo_ser::modifier_id::ExpectedSections;
-use ergo_ser::transaction::transaction_id;
 
 use super::error::BridgeError;
 
@@ -158,81 +154,12 @@ pub(super) fn encode_block_transactions(
 pub(super) fn encode_transaction(
     tx: &ergo_ser::transaction::Transaction,
 ) -> Result<ScalaTransaction, BridgeError> {
-    let tx_id = transaction_id(tx).map_err(|source| BridgeError::Encode {
-        what: "tx_id",
-        source,
-    })?;
-    let tx_id_hex = hex::encode(tx_id.as_bytes());
-
-    let mut inputs = Vec::with_capacity(tx.inputs.len());
-    for input in &tx.inputs {
-        inputs.push(encode_input(input)?);
-    }
-    let data_inputs = tx
-        .data_inputs
-        .iter()
-        .map(|di| ScalaDataInput {
-            box_id: hex::encode(di.box_id.as_bytes()),
-        })
-        .collect();
-    let mut outputs = Vec::with_capacity(tx.output_candidates.len());
-    for (idx, candidate) in tx.output_candidates.iter().enumerate() {
-        let ergo_box = ErgoBox {
-            candidate: candidate.clone(),
-            transaction_id: tx_id,
-            index: idx as u16,
-        };
-        let box_id = ergo_box.box_id().map_err(|source| BridgeError::Encode {
-            what: "box_id",
-            source,
-        })?;
-        outputs.push(encode_output(
-            candidate,
-            hex::encode(box_id.as_bytes()),
-            tx_id_hex.clone(),
-            idx as u16,
-        )?);
-    }
-
-    let size = tx_size(tx)?;
-    Ok(ScalaTransaction {
-        id: tx_id_hex,
-        inputs,
-        data_inputs,
-        outputs,
-        size,
-    })
-}
-
-fn tx_size(tx: &ergo_ser::transaction::Transaction) -> Result<u32, BridgeError> {
-    let mut w = ergo_primitives::writer::VlqWriter::new();
-    ergo_ser::transaction::write_transaction(&mut w, tx).map_err(|source| BridgeError::Encode {
-        what: "transaction",
-        source,
-    })?;
-    Ok(w.result().len() as u32)
+    Ok(encode::transaction(tx)?)
 }
 
 pub(super) fn encode_input(input: &ergo_ser::input::Input) -> Result<ScalaInput, BridgeError> {
-    let entries =
-        context_extension_entries(&input.spending_proof).map_err(|source| BridgeError::Parse {
-            what: "spending_proof_extension",
-            source,
-        })?;
-    let extension: indexmap::IndexMap<String, String> = entries
-        .into_iter()
-        .map(|(k, v)| (k.to_string(), hex::encode(v)))
-        .collect();
-    Ok(ScalaInput {
-        box_id: hex::encode(input.box_id.as_bytes()),
-        spending_proof: ScalaSpendingProof {
-            proof_bytes: hex::encode(&input.spending_proof.proof),
-            extension,
-        },
-    })
+    Ok(encode::input(input)?)
 }
-
-pub(super) const REGISTER_NAMES: [&str; 6] = ["R4", "R5", "R6", "R7", "R8", "R9"];
 
 pub(super) fn encode_output(
     candidate: &ergo_ser::ergo_box::ErgoBoxCandidate,
@@ -240,43 +167,12 @@ pub(super) fn encode_output(
     transaction_id_hex: String,
     index: u16,
 ) -> Result<ScalaOutput, BridgeError> {
-    let assets = candidate
-        .tokens
-        .iter()
-        .map(|t| ScalaAsset {
-            token_id: hex::encode(t.token_id.as_bytes()),
-            amount: t.amount,
-        })
-        .collect();
-
-    // Emit the wire-form register bytes the parser preserved, not a
-    // round-trip through `write_registers`. The parser
-    // captures the original encoding verbatim (Const vs expr form,
-    // padding, ordering), which `split_registers` walks back out into
-    // per-register slices.
-    let slices = candidate
-        .split_registers()
-        .map_err(|source| BridgeError::Parse {
-            what: "registers",
-            source,
-        })?;
-    let additional_registers: BTreeMap<String, String> = slices
-        .into_iter()
-        .enumerate()
-        .map(|(i, bytes)| (REGISTER_NAMES[i].to_string(), hex::encode(bytes)))
-        .collect();
-
-    Ok(ScalaOutput {
-        box_id: box_id_hex,
-        value: candidate.value,
-        // As the box is written, like the registers.
-        ergo_tree: hex::encode(candidate.serialized_ergo_tree_bytes()),
-        assets,
-        creation_height: candidate.creation_height,
-        additional_registers,
-        transaction_id: transaction_id_hex,
+    Ok(encode::output(
+        candidate,
+        box_id_hex,
+        transaction_id_hex,
         index,
-    })
+    )?)
 }
 
 pub(super) fn encode_extension(

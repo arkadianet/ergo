@@ -131,7 +131,7 @@ fn apply_block(
 /// A structurally valid transaction that the chain API can parse and serve.
 /// Its input is synthetic, as in the full-size fixture; consensus validation
 /// and UTXO application are outside these transport tests.
-fn small_transaction(height: u32) -> Transaction {
+pub(crate) fn small_transaction(height: u32) -> Transaction {
     let tree = ErgoTree {
         version: 0,
         reserved_header_bits: 0,

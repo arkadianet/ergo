@@ -1,6 +1,7 @@
 use super::*;
 use ergo_api::compat::types::ScalaTransaction;
 use ergo_rest_json::decode::{decode_output, decode_registers};
+use ergo_rest_json::encode::REGISTER_NAMES;
 use ergo_ser::transaction::{transaction_id, write_transaction};
 use std::collections::BTreeMap;
 

@@ -117,7 +117,9 @@ wallet lifecycle, signing, and private-key routes unmounted. Seed mode retains
 short diagnostic reads and projects native wallet routes through the full engine.
 `api::watch_router` and the seed router both authenticate every read and write
 with the local credential, and the TCP listener additionally checks `Host`
-(`host_guard`).
+(`host_guard`). With `[api] serve_node_api`, `node_routes` stands in front of
+both routers and passes the operations in `PASSED_ON` on to the node; they need
+no credential.
 
 | Route | Response |
 |---|---|
@@ -380,6 +382,12 @@ The backing store supports scan registries, and the read API returns persisted
 registrations. The descriptor schema accepts public keys, derivation paths and
 labels, but no tracking rules. A fresh descriptor-only store therefore has no
 registered scans. A watch-only daemon has no registration or mutation route.
+The `/wallet/*` and `/scan/*` routes are in `full_api/compat`: `extract` reads the
+requests, `transactions` and `hints` turn the engine's bytes and hints into the
+Scala node's JSON and back, `history` fetches past transactions from the node's
+blocks, and `scala_error` is their error body. The deliberate differences are
+listed in [wallet extraction](../wallet-extraction.md#differences-from-the-scala-nodes-wallet-api).
+
 A seed daemon serves the Scala-compatible management routes (`/scan/register`,
 `/scan/deregister`, `/scan/stopTracking`, `/scan/addBox`, and the box reads),
 and its registrations persist in the same store. `sync::scan_records` applies
@@ -400,6 +408,8 @@ and `WALLET_SCAN_TXS`.
 | `tests/it/seed_daemon_boot.rs` | Config → real seed TCP API → authenticated real-node sync; distinct node/local credentials, locked restart with persisted addresses, mode ownership, and refusal of implicit watch/seed migration. |
 | `tests/it/lifecycle.rs` | Real hosted engine through seed routes: authentication before parsing, native errors, secret response policy, lifecycle/key persistence, wrong-password budget, and unchanged default watch routes. |
 | `tests/it/index_restore.rs` (with `tests/it/sim_chain.rs`) | Where the wallet starts, on a simulated chain with a real address index computed from the same blocks: `init` at the tip and no block request below it, a keyless daemon making no request, restore from the index equal to a plain block scan (balances, boxes, transaction history, tracked keys, change address), an index that lags or disagrees or a registered scan falling back to the scan, a derived key never seen / with history (backfilled, equal to a scan) / with an unusable index (invalidates) / declared fresh (no rescan), and the declared start. |
+| `src/node_routes/tests.rs`, `tests/it/one_address.rs` | Passing on the node's public routes: every operation in `ergo-api`'s Scala fixture is passed on or refused by name, headers in both directions, path forms, other sites, size and time limits, slots, a node that is down; and one application over the real node API and the whole daemon with a single base URL. |
+| `tests/it/scala_shapes.rs` | Every `/wallet/*` and `/scan/*` operation over the real node API: one request and the answer in the Scala node's shape, member by member. An operation without a case fails the test. |
 | `src/host.rs` unit tests | Locked boot/restart, atomic first-key replay reset, no-key sync pause, shared command/sync writer, bounded admission, shutdown queue rejection and panic key erasure. |
 | `src/engine_chain.rs`, `src/ownership.rs` unit tests | Local lifecycle during node outage, bounded tip capability, unsupported signing/replay, mode markers and seed directory permissions. |
 | `src/supervision_tests.rs` | A seed terminal failure stays parked until a key reset permits replay; idle Unix keep-alive connections close on shutdown and release redb for immediate reopen. The real seed TCP boot test also holds pooled connections across shutdown before restarting. |

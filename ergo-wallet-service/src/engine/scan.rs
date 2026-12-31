@@ -25,7 +25,7 @@ use crate::scan::{
 use crate::wallet::store::WalletStoreError;
 #[cfg(test)]
 use crate::wallet::tables::*;
-use crate::wallet::types::ScanBoxStatus;
+use crate::wallet::types::{BoxProvenance, BoxStatus, ScanBoxStatus};
 #[cfg(test)]
 use crate::wallet::types::{ScanTrackedBox, ScanTxRecord};
 #[cfg(test)]
@@ -103,6 +103,55 @@ impl WalletEngine {
             &filter,
             Some(self.mempool.as_ref()),
         )
+    }
+
+    /// The wallet's own boxes, unspent ones only or all.
+    pub fn wallet_boxes(
+        &self,
+        unspent_only: bool,
+        filter: ScanBoxFilter,
+    ) -> Result<Vec<ScanBoxEntry>, WalletAdminError> {
+        self.require_valid_scan()?;
+        read_wallet_boxes(
+            self.store.as_ref(),
+            unspent_only,
+            &filter,
+            self.mempool.as_ref(),
+        )
+    }
+
+    /// The given wallet boxes in the given order.
+    pub fn wallet_boxes_by_id(
+        &self,
+        box_ids: &[String],
+    ) -> Result<Vec<ScanBoxEntry>, WalletAdminError> {
+        let every = ScanBoxFilter {
+            limit: i32::MAX,
+            ..Default::default()
+        };
+        let mut boxes: std::collections::HashMap<_, _> = self
+            .wallet_boxes(true, every)?
+            .into_iter()
+            .map(|entry| (entry.box_id.clone(), entry))
+            .collect();
+        box_ids
+            .iter()
+            .map(|id| boxes.remove(id).ok_or(WalletAdminError::BoxNotFound))
+            .collect()
+    }
+
+    /// Ids of the pool transactions with an output that a registered scan
+    /// matches.
+    pub fn scan_pool_transactions(&self, scan_id: u16) -> Result<Vec<String>, WalletAdminError> {
+        let registry = load_registry(self.store.as_ref())?;
+        let ids: std::collections::BTreeSet<String> = self
+            .mempool
+            .pool_outputs()
+            .values()
+            .filter(|output| registry.matching_scan_ids(output).contains(&scan_id))
+            .map(|output| hex::encode(output.transaction_id.as_bytes()))
+            .collect();
+        Ok(ids.into_iter().collect())
     }
 
     pub fn scan_stop_tracking(
@@ -558,6 +607,19 @@ fn p2s_rule_impl(
     p2s_rule_impl_with_store(db, network, p2s)
 }
 
+pub(super) fn scan_tx_to_entry(
+    row: crate::wallet::types::ScanTxRecord,
+) -> ergo_wallet_protocol::scala::types::WalletTransactionEntry {
+    ergo_wallet_protocol::scala::types::WalletTransactionEntry {
+        tx_id: hex::encode(row.tx_id),
+        block_height: row.block_height,
+        block_id: hex::encode(row.block_id),
+        wallet_outputs: row.created.iter().map(hex::encode).collect(),
+        wallet_inputs: row.spent.iter().map(hex::encode).collect(),
+        scan_ids: row.scan_ids,
+    }
+}
+
 /// Transactions associated with a user scan, from `WALLET_SCAN_TXS` —
 /// Scala's `getScanTransactions` filters all wallet txs by scan-id membership;
 /// here the rows are pre-tagged at block apply and filtered the same way.
@@ -596,20 +658,90 @@ pub(crate) fn scan_transactions_impl(
         let in_window = match_count >= offset && items.len() < limit;
         match_count += 1;
         if in_window {
-            items.push(ergo_wallet_protocol::scala::types::WalletTransactionEntry {
-                tx_id: hex::encode(rec.tx_id),
-                block_height: rec.block_height,
-                block_id: hex::encode(rec.block_id),
-                wallet_outputs: rec.created.iter().map(hex::encode).collect(),
-                wallet_inputs: rec.spent.iter().map(hex::encode).collect(),
-                scan_ids: rec.scan_ids,
-            });
+            items.push(scan_tx_to_entry(rec));
         }
     }
     Ok(ergo_wallet_protocol::scala::types::WalletTransactionsPage {
         total: match_count as u32,
         items,
     })
+}
+
+/// Every scan a box belongs to: 9 for a mining reward of the wallet, 10 for its
+/// other boxes, then the registered scans that track it.
+pub(super) fn scans_of(
+    read: &dyn crate::wallet::store::WalletRead,
+    box_id: &[u8; 32],
+) -> Result<Vec<u16>, WalletAdminError> {
+    let own = read
+        .box_by_id(box_id)
+        .map_err(internal)?
+        .map(|own| match own.provenance {
+            BoxProvenance::MinerReward => MINING_SCAN_ID,
+            _ => PAYMENTS_SCAN_ID,
+        });
+    let mut scans: Vec<u16> = own.into_iter().collect();
+    scans.extend(read.scans_of_box(box_id).map_err(internal)?);
+    Ok(scans)
+}
+
+/// The wallet's own boxes for `/wallet/boxes` and `/wallet/boxes/unspent`:
+/// payments, and mining rewards that can be spent. Immature rewards are listed
+/// by scan 9 only, as in the Scala node.
+fn read_wallet_boxes(
+    store: &dyn crate::wallet::WalletStore,
+    unspent_only: bool,
+    filter: &ScanBoxFilter,
+    mempool: &dyn MempoolOverlay,
+) -> Result<Vec<ScanBoxEntry>, WalletAdminError> {
+    let whole = ScanBoxFilter {
+        limit: i32::MAX,
+        offset: 0,
+        ..filter.clone()
+    };
+    let mut entries = Vec::new();
+    for want_spent in [false, true] {
+        if want_spent && unspent_only {
+            continue;
+        }
+        for mining in [false, true] {
+            entries.extend(read_reserved_scan_boxes(
+                store,
+                None,
+                mining,
+                want_spent,
+                &whole,
+                Some(mempool),
+            )?);
+        }
+    }
+    entries.retain(|entry| !entry.immature);
+    if unspent_only && filter.min_confirmations == -1 {
+        // As when the wallet picks inputs: not what the pool already spends.
+        entries.retain(|entry| {
+            let id = hex::decode(&entry.box_id).ok();
+            id.and_then(|id| <[u8; 32]>::try_from(id).ok())
+                .is_none_or(|id| {
+                    !mempool.is_spent_by_pool(&ergo_primitives::digest::Digest32::from_bytes(id))
+                })
+        });
+    }
+    sort_boxes(&mut entries);
+    Ok(page_of(entries, filter))
+}
+
+fn sort_boxes(entries: &mut [ScanBoxEntry]) {
+    entries.sort_by(|a, b| {
+        a.inclusion_height
+            .cmp(&b.inclusion_height)
+            .then_with(|| a.box_id.cmp(&b.box_id))
+    });
+}
+
+fn page_of(entries: Vec<ScanBoxEntry>, filter: &ScanBoxFilter) -> Vec<ScanBoxEntry> {
+    let offset = filter.offset.max(0) as usize;
+    let limit = filter.limit.max(0) as usize;
+    entries.into_iter().skip(offset).take(limit).collect()
 }
 
 /// Read a scan's boxes (unspent if `want_spent` is false, spent if true),
@@ -706,7 +838,18 @@ fn read_scan_boxes(
             inclusion_height: Some(tb.inclusion_height),
             confirmations_num: Some(confirmations),
             spent,
+            onchain: true,
+            spent_in: match &tb.status {
+                ScanBoxStatus::Spent {
+                    spent_in_tx,
+                    spent_at,
+                } => Some((hex::encode(spent_in_tx), *spent_at)),
+                ScanBoxStatus::Unspent => None,
+            },
+            immature: false,
+            scans: scans_of(read.as_ref(), &tb.box_id)?,
             bytes: hex::encode(&tb.box_bytes),
+            origin: None,
         });
     }
 
@@ -754,7 +897,12 @@ fn read_scan_boxes(
                     inclusion_height: None,
                     confirmations_num: None,
                     spent: false,
+                    onchain: false,
+                    spent_in: None,
+                    immature: false,
+                    scans: scan_ids,
                     bytes: hex::encode(&bytes),
+                    origin: None,
                 });
             }
         }
@@ -764,15 +912,8 @@ fn read_scan_boxes(
     // `getScanUnspentBoxes`/`...SpentBoxes` (`sortBy(inclusionHeightOpt)`); box
     // id breaks ties deterministically (table order is by box id, not height).
     // `Option` orders None first, so off-chain boxes lead, matching Scala.
-    entries.sort_by(|a, b| {
-        a.inclusion_height
-            .cmp(&b.inclusion_height)
-            .then_with(|| a.box_id.cmp(&b.box_id))
-    });
-
-    let offset = filter.offset.max(0) as usize;
-    let limit = filter.limit.max(0) as usize;
-    Ok(entries.into_iter().skip(offset).take(limit).collect())
+    sort_boxes(&mut entries);
+    Ok(page_of(entries, filter))
 }
 
 /// Reserved-scan-id read bridge: `/scan/{unspent,spent}Boxes/9|10` over the
@@ -830,7 +971,21 @@ fn read_reserved_scan_boxes(
             inclusion_height,
             confirmations_num: confirmations,
             spent: want_spent,
+            onchain: true,
+            spent_in: match &wb.status {
+                BoxStatus::Spent {
+                    spent_in_tx,
+                    spent_at,
+                } => Some((hex::encode(spent_in_tx), *spent_at)),
+                _ => None,
+            },
+            immature: matches!(wb.status, BoxStatus::Immature { .. }),
+            scans: scans_of(read.as_ref(), &wb.box_id)?,
             bytes: hex::encode(&rb.box_bytes),
+            origin: rb
+                .box_bytes
+                .is_empty()
+                .then(|| (hex::encode(wb.creation_tx_id), wb.creation_output_index)),
         });
     }
 
@@ -887,20 +1042,23 @@ fn read_reserved_scan_boxes(
                     inclusion_height: None,
                     confirmations_num: None,
                     spent: false,
+                    onchain: false,
+                    spent_in: None,
+                    immature: mining,
+                    scans: vec![if mining {
+                        MINING_SCAN_ID
+                    } else {
+                        PAYMENTS_SCAN_ID
+                    }],
                     bytes: hex::encode(&bytes),
+                    origin: None,
                 });
             }
         }
     }
 
-    entries.sort_by(|a, b| {
-        a.inclusion_height
-            .cmp(&b.inclusion_height)
-            .then_with(|| a.box_id.cmp(&b.box_id))
-    });
-    let offset = filter.offset.max(0) as usize;
-    let limit = filter.limit.max(0) as usize;
-    Ok(entries.into_iter().skip(offset).take(limit).collect())
+    sort_boxes(&mut entries);
+    Ok(page_of(entries, filter))
 }
 
 #[cfg(test)]
@@ -2568,9 +2726,6 @@ mod reserved_scan_read_tests {
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].inclusion_height, None);
             assert_eq!(rows[0].confirmations_num, None);
-            let wire = serde_json::to_value(&rows[0]).unwrap();
-            assert!(wire["inclusionHeight"].is_null());
-            assert!(wire["confirmationsNum"].is_null());
             // Removing only the discovery marker restores normal filtering.
             let txn = db.begin_write().unwrap();
             txn.open_table(crate::wallet::tables::WALLET_DISCOVERED_BOXES)

@@ -1,101 +1,88 @@
 use std::sync::Arc;
 
-use super::super::native::StrictJson;
-use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::extract::State;
 use axum::Json;
+use ergo_wallet_protocol::WalletAdminError;
 
 pub use ergo_wallet_protocol::scala::scan::*;
 
 use super::super::facade::WalletApi;
-use super::lifecycle::map_err;
+use super::extract::{ScalaJson, ScalaQuery, ScanId};
+use super::transactions::WalletBoxJson;
+use crate::scala_error::ScalaError;
 
 pub(crate) async fn register(
     State(admin): State<Arc<WalletApi>>,
-    StrictJson(request): StrictJson<ScanRequestDto>,
-) -> Result<Json<ScanIdJson>, (StatusCode, Json<serde_json::Value>)> {
-    let scan_id = admin.register_scan(request).await.map_err(map_err)?;
+    ScalaJson(request): ScalaJson<ScanRequestDto>,
+) -> Result<Json<ScanIdJson>, ScalaError> {
+    let scan_id = admin.register_scan(request).await?;
     Ok(Json(ScanIdJson { scan_id }))
 }
 
 pub(crate) async fn deregister(
     State(admin): State<Arc<WalletApi>>,
-    StrictJson(body): StrictJson<ScanIdJson>,
-) -> Result<Json<ScanIdJson>, (StatusCode, Json<serde_json::Value>)> {
-    admin.deregister_scan(body.scan_id).await.map_err(map_err)?;
-    Ok(Json(ScanIdJson {
-        scan_id: body.scan_id,
-    }))
+    ScalaJson(body): ScalaJson<ScanIdJson>,
+) -> Result<Json<ScanIdJson>, ScalaError> {
+    admin.deregister_scan(body.scan_id).await?;
+    Ok(Json(body))
 }
 
 pub(crate) async fn list_all(
     State(admin): State<Arc<WalletApi>>,
-) -> Result<Json<Vec<ScanDto>>, (StatusCode, Json<serde_json::Value>)> {
-    let scans = admin.list_scans().await.map_err(map_err)?;
-    Ok(Json(scans))
+) -> Result<Json<Vec<ScanDto>>, ScalaError> {
+    Ok(Json(admin.list_scans().await?))
 }
 
 pub(crate) async fn stop_tracking(
     State(admin): State<Arc<WalletApi>>,
-    StrictJson(body): StrictJson<ScanIdBoxIdDto>,
-) -> Result<Json<ScanIdBoxIdDto>, (StatusCode, Json<serde_json::Value>)> {
+    ScalaJson(body): ScalaJson<ScanIdBoxIdDto>,
+) -> Result<Json<ScanIdBoxIdDto>, ScalaError> {
     admin
         .scan_stop_tracking(body.scan_id, body.box_id.clone())
-        .await
-        .map_err(map_err)?;
+        .await?;
     Ok(Json(body))
 }
 
 pub(crate) async fn add_box(
     State(admin): State<Arc<WalletApi>>,
-    StrictJson(body): StrictJson<AddBoxRequestDto>,
-) -> Result<Json<String>, (StatusCode, Json<serde_json::Value>)> {
-    let box_id = admin
-        .scan_add_box(body.scan_ids, body.box_json)
-        .await
-        .map_err(map_err)?;
-    Ok(Json(box_id))
+    ScalaJson(body): ScalaJson<AddBoxRequestDto>,
+) -> Result<Json<String>, ScalaError> {
+    Ok(Json(
+        admin.scan_add_box(body.scan_ids, body.box_json).await?,
+    ))
 }
 
 pub(crate) async fn p2s_rule(
     State(admin): State<Arc<WalletApi>>,
     body: String,
-) -> Result<Json<ScanIdJson>, (StatusCode, Json<serde_json::Value>)> {
+) -> Result<Json<ScanIdJson>, ScalaError> {
     let p2s = serde_json::from_str::<String>(&body).unwrap_or_else(|_| body.trim().to_string());
     let scan_id = admin
         .scan_p2s_rule(p2s)
         .await
         .map_err(|error| match error {
-            ergo_wallet_protocol::WalletAdminError::BadRequest(_) => map_err(
-                ergo_wallet_protocol::WalletAdminError::BadRequest("invalid P2S address".into()),
-            ),
-            error => map_err(error),
+            WalletAdminError::BadRequest(_) => ScalaError::bad_request("invalid P2S address"),
+            error => error.into(),
         })?;
     Ok(Json(ScanIdJson { scan_id }))
 }
 
 pub(crate) async fn unspent_boxes(
     State(admin): State<Arc<WalletApi>>,
-    Path(scan_id): Path<u16>,
-    Query(filter): Query<ScanBoxFilter>,
-) -> Result<Json<Vec<ScanBoxEntry>>, (StatusCode, Json<serde_json::Value>)> {
-    filter.validate().map_err(map_err)?;
-    let boxes = admin
-        .scan_unspent_boxes(scan_id, filter)
-        .await
-        .map_err(map_err)?;
-    Ok(Json(boxes))
+    ScanId(scan_id): ScanId,
+    ScalaQuery(filter): ScalaQuery<ScanBoxFilter>,
+) -> Result<Json<Vec<WalletBoxJson>>, ScalaError> {
+    filter.validate()?;
+    let entries = admin.scan_unspent_boxes(scan_id, filter).await?;
+    admin.render_boxes(entries).await
 }
 
 pub(crate) async fn spent_boxes(
     State(admin): State<Arc<WalletApi>>,
-    Path(scan_id): Path<u16>,
-    Query(filter): Query<ScanBoxFilter>,
-) -> Result<Json<Vec<ScanBoxEntry>>, (StatusCode, Json<serde_json::Value>)> {
-    filter.validate().map_err(map_err)?;
-    let boxes = admin
-        .scan_spent_boxes(scan_id, filter)
-        .await
-        .map_err(map_err)?;
-    Ok(Json(boxes))
+    ScanId(scan_id): ScanId,
+    ScalaQuery(filter): ScalaQuery<ScanBoxFilter>,
+) -> Result<Json<Vec<WalletBoxJson>>, ScalaError> {
+    filter.validate()?;
+    let entries = admin.scan_spent_boxes(scan_id, filter).await?;
+    admin.render_boxes(entries).await
 }

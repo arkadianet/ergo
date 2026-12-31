@@ -1046,6 +1046,7 @@ right place.
 | `unix_socket` | string (path) | none | Same as the top-level key. |
 | `tcp_fallback` | string (socket addr) | none | Same as the top-level key (alias `tcp_addr`). |
 | `allowed_hosts` | array of strings | `[]` | Extra `Host` header values (`host:port`) accepted on `tcp_fallback`, besides the listener's own loopback names (`localhost:<port>` and its IP). Any other `Host` is refused with `403 host_not_allowed` before routing, which stops DNS-rebinding requests from a browser. |
+| `serve_node_api` | bool | `false` | Also answer the node's public Scala-compatible routes, by passing them on to `node_url`, so an application needs only the daemon's address (see [One address](wallet-extraction.md#one-address-for-applications-written-for-the-scala-node)). These routes need no `api_key`, as on the node, which is why this is off by default. The daemon connects to `node_url` directly and ignores `HTTP_PROXY` for them. A `node_url` that is the daemon's own `tcp_fallback` is refused at load. |
 
 For the listener keys, `[api]` is an *alternative spelling* of the top-level
 keys: specifying a listener in both places is a load error, so a half-edited
@@ -1083,8 +1084,8 @@ clear:
 
 A daemon that restarts is **sealed**: it holds no key, does not open the
 database and does not sync. Lifecycle status reports
-`{initialized, locked, sealed: true}`; other wallet routes answer
-`503 wallet_sealed`. To resume:
+`{initialized, locked, sealed: true}`, and Scala's `/wallet/status` a locked
+wallet with `sealed: true`; other wallet routes answer `503 wallet_sealed`. To resume:
 
 - `POST /api/v1/wallet/unlock` (or Scala `/wallet/unlock`) with the wallet
   password unseals the database, starts sync and unlocks spending.
@@ -1256,7 +1257,8 @@ Both daemon modes restrict their listener addresses and socket permissions:
   and accepts only its own loopback `Host` names plus `[api] allowed_hosts`.
 - Both modes require the independent local `api_key` credential for every read
   and write, in addition to socket permissions or loopback binding. The daemon
-  does not provide TLS or bind non-loopback TCP.
+  does not provide TLS or bind non-loopback TCP. Only the node's public routes
+  need no credential, when `[api] serve_node_api` is on.
 - The data directory is owner-only (`0700`) in both modes, as is a socket
   directory the daemon creates.
 

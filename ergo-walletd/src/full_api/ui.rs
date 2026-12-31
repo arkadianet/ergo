@@ -44,7 +44,7 @@ static AUTH: LazyLock<String> = LazyLock::new(|| {
         .replace("const KEY = 'ergo.apikey';", "const KEY = 'ergo.walletd.apikey';")
         .replace("const LEGACY = 'ergo_api_key';", "const LEGACY = 'ergo_walletd_api_key';")
         .replace("Configure [api.security] api_key_hash, then restart", "Configure local_api_key_file in the wallet daemon, then restart")
-        .replace("status === 403 && reason === 'invalid.api-key'", "(status === 403 && reason === 'invalid.api-key') || (status === 401 && reason === 'unauthorized')")
+        .replace("status === 403 && reason === 'invalid.api-key'", "(status === 403 && reason === 'invalid.api-key') || ((status === 401 || status === 403) && reason === 'unauthorized')")
         .replace("r.status === 403 ? await r.json() : null", "(r.status === 403 || r.status === 401) ? await r.json() : null")
         .replace("else if (r.status === 403) report", "else if (r.status === 403 || r.status === 401) report")
         .replace("api_key rejected (403)", "api_key rejected")

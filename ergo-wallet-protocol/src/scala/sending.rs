@@ -391,10 +391,18 @@ pub struct BoxesCollectRequest {
     pub target_balance: u64,
 }
 
-/// Response to `POST /wallet/boxes/collect`: selected boxes + change boxes.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+/// What `POST /wallet/boxes/collect` selected. The transport renders the boxes.
+#[derive(Debug, Clone)]
 pub struct BoxesCollectResponse {
+    /// Ids of the selected boxes.
     pub boxes: Vec<String>,
-    pub change_boxes: Vec<String>,
+    pub change_boxes: Vec<ChangeBoxDto>,
+}
+
+/// What a selection holds beyond the target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ChangeBoxDto {
+    pub value: u64,
+    /// Token id to amount.
+    pub tokens: std::collections::BTreeMap<String, u64>,
 }

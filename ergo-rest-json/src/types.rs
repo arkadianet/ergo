@@ -351,6 +351,35 @@ pub struct ScalaAsset {
     pub amount: u64,
 }
 
+/// `unsignedErgoLikeTransactionEncoder` shape: inputs carry their context
+/// extension and no proof, and there is no `size`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ScalaUnsignedTransaction {
+    pub id: String,
+    pub inputs: Vec<ScalaUnsignedInput>,
+    #[serde(rename = "dataInputs")]
+    pub data_inputs: Vec<ScalaDataInput>,
+    pub outputs: Vec<ScalaOutput>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ScalaUnsignedInput {
+    #[serde(rename = "boxId")]
+    pub box_id: String,
+    /// As in [`ScalaSpendingProof::extension`].
+    pub extension: IndexMap<String, String>,
+}
+
+/// Input variant of [`ScalaUnsignedTransaction`]; derived fields are accepted
+/// and ignored, as in [`ScalaTransactionInput`].
+#[derive(Clone, Debug, Deserialize)]
+pub struct ScalaUnsignedTransactionInput {
+    pub inputs: Vec<ScalaUnsignedInput>,
+    #[serde(rename = "dataInputs")]
+    pub data_inputs: Vec<ScalaDataInput>,
+    pub outputs: Vec<ScalaOutputInput>,
+}
+
 /// Input variant of [`ScalaTransaction`] used by the JSON submit
 /// handlers (`POST /transactions[/check]`).
 ///

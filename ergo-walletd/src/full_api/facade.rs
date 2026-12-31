@@ -8,6 +8,7 @@ use ergo_wallet_protocol::WalletAdminError;
 pub(crate) struct WalletApi {
     pub host: WalletHost,
     pub reads: crate::api::ApiContext,
+    pub history: super::compat::History,
 }
 impl WalletApi {
     pub async fn status(&self) -> Result<types::WalletStatus, WalletAdminError> {
@@ -82,18 +83,27 @@ impl WalletApi {
     pub async fn addresses(&self) -> Result<types::WalletAddressList, WalletAdminError> {
         self.host.call(move |engine| engine.addresses()).await
     }
-    pub async fn boxes(
+    pub async fn wallet_boxes(
         &self,
-        page: types::Page,
-    ) -> Result<types::WalletBoxesPage, WalletAdminError> {
-        self.host.call(move |engine| engine.boxes(page)).await
+        unspent_only: bool,
+        filter: scan::ScanBoxFilter,
+    ) -> Result<Vec<scan::ScanBoxEntry>, WalletAdminError> {
+        if filter.min_confirmations == -1 {
+            self.host
+                .call_spending(move |engine| engine.wallet_boxes(unspent_only, filter))
+                .await
+        } else {
+            self.host
+                .call(move |engine| engine.wallet_boxes(unspent_only, filter))
+                .await
+        }
     }
-    pub async fn boxes_unspent(
+    pub async fn wallet_boxes_by_id(
         &self,
-        page: types::Page,
-    ) -> Result<types::WalletBoxesPage, WalletAdminError> {
+        box_ids: Vec<String>,
+    ) -> Result<Vec<scan::ScanBoxEntry>, WalletAdminError> {
         self.host
-            .call(move |engine| engine.boxes_unspent(page))
+            .call(move |engine| engine.wallet_boxes_by_id(&box_ids))
             .await
     }
     pub async fn transactions(
@@ -269,6 +279,14 @@ impl WalletApi {
     ) -> Result<Vec<scan::ScanBoxEntry>, WalletAdminError> {
         self.host
             .call(move |engine| engine.scan_spent_boxes(scan_id, filter))
+            .await
+    }
+    pub async fn scan_pool_transactions(
+        &self,
+        scan_id: u16,
+    ) -> Result<Vec<String>, WalletAdminError> {
+        self.host
+            .call_spending(move |engine| engine.scan_pool_transactions(scan_id))
             .await
     }
     pub async fn scan_stop_tracking(
