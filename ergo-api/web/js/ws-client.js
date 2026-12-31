@@ -48,12 +48,18 @@ export function createChannelSub(opts) {
       if (opts.onOpen) opts.onOpen();
     });
     ws.addEventListener('message', (ev) => {
-      if (!opts.onEvent) return;
+      let frame;
       try {
-        opts.onEvent(JSON.parse(ev.data));
+        frame = JSON.parse(ev.data);
       } catch {
-        /* ignore malformed frames */
+        return; // ignore malformed frames
       }
+      // The node closes a socket that stays silent for two heartbeat periods
+      // (`idle_timeout`); answering each heartbeat with a ping keeps it open.
+      if (frame?.type === 'heartbeat') {
+        try { ws.send(JSON.stringify({ op: 'ping' })); } catch { /* the close handler reconnects */ }
+      }
+      if (opts.onEvent) opts.onEvent(frame);
     });
     ws.addEventListener('close', () => {
       // Ignore close from a socket that `stop()`/`connect()` already replaced.

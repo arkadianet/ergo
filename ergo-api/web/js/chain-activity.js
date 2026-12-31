@@ -171,8 +171,9 @@ export function eventDescription(event) {
     }
     case 'peer_connected': return { title: 'Peer connected', detail: event.addr || 'Address unavailable', tone: 'neutral' };
     case 'peer_disconnected': return { title: 'Peer disconnected', detail: event.addr || 'Address unavailable', tone: 'neutral' };
+    // The event feed may name the state `caughtUp` (the node's own spelling) or `caught_up`.
     case 'indexer_status': return { title: 'Search index', tone: event.detail === 'halted' ? 'error' : 'neutral',
-      detail: ({ caught_up: 'Caught up with the applied blocks', syncing: 'Indexing newly applied blocks', halted: 'Stopped. Review the index diagnostics.' })[event.detail] || event.detail || 'An index status change was recorded.' };
+      detail: ({ caughtUp: 'Caught up with the applied blocks', caught_up: 'Caught up with the applied blocks', syncing: 'Indexing newly applied blocks', halted: 'Stopped. Review the index diagnostics.' })[event.detail] || event.detail || 'An index status change was recorded.' };
     case 'sync_wedged': return { title: 'Chain sync blocked', detail: event.detail || 'Review the node logs and recovery procedure.', tone: 'error' };
     case 'shadow_divergence': return { title: 'Validation divergence', detail: event.detail || 'Shadow validation differs from the reference node.', tone: 'error' };
     default: return { title: event.kind || 'Node event', detail: event.detail || '', tone: 'neutral' };

@@ -74,33 +74,37 @@ export function tokenName(tid) {
   return Array.from(m.name.trim()).slice(0, 32).join('');
 }
 
-// Bare (no thousands separator) decimal-string shift — round-trips through
-// parseTokenAmount, unlike decimalize()'s locale-formatted output. Used to
-// prefill an editable amount field (e.g. a "max" button) with the exact
-// available balance.
+// An amount is a base-10 string on the native API (exact above 2^53), a number
+// on the Scala-compatible routes. Returns the exact BigInt, or null when the
+// value is not an integer that is known exactly.
+export function exactAmount(v) {
+  if (typeof v === 'bigint') return v;
+  if (typeof v === 'string' && /^-?\d+$/.test(v.trim())) return BigInt(v.trim());
+  if (typeof v === 'number' && Number.isSafeInteger(v)) return BigInt(v);
+  return null;
+}
+
+function shifted(big, d) {
+  const neg = big < 0n;
+  const s = (neg ? -big : big).toString().padStart(d + 1, '0');
+  return { neg, whole: s.slice(0, s.length - d), frac: s.slice(s.length - d).replace(/0+$/, '') };
+}
+
 function rawDecimalString(amount, d) {
-  if (!Number.isSafeInteger(amount)) return String(amount / 10 ** d);
-  const neg = amount < 0;
-  const s = BigInt(Math.abs(amount))
-    .toString()
-    .padStart(d + 1, '0');
-  const whole = s.slice(0, s.length - d);
-  const frac = s.slice(s.length - d).replace(/0+$/, '');
+  const big = exactAmount(amount);
+  if (big == null) return String(Number(amount) / 10 ** d);
+  const { neg, whole, frac } = shifted(big, d);
   return `${neg ? '-' : ''}${whole}${frac ? `.${frac}` : ''}`;
 }
 
-// Integer-exact decimal shift (string math via BigInt) for safe integers;
-// unsafe magnitudes fall back to an approximate float shift, marked ≈.
+// Integer-exact decimal shift (BigInt string math) for every exact amount;
+// only an inexact JSON number falls back to an approximate shift, marked ≈.
 export function decimalize(amount, d) {
   if (amount == null) return '—';
-  if (!Number.isSafeInteger(amount)) return `≈${num(amount / 10 ** d)}`;
-  const neg = amount < 0;
-  const s = BigInt(Math.abs(amount))
-    .toString()
-    .padStart(d + 1, '0');
-  const whole = num(Number(s.slice(0, s.length - d)));
-  const frac = s.slice(s.length - d).replace(/0+$/, '');
-  return `${neg ? '-' : ''}${whole}${frac ? `.${frac}` : ''}`;
+  const big = exactAmount(amount);
+  if (big == null) return `≈${num(Number(amount) / 10 ** d)}`;
+  const { neg, whole, frac } = shifted(big, d);
+  return `${neg ? '-' : ''}${BigInt(whole).toLocaleString('en-US')}${frac ? `.${frac}` : ''}`;
 }
 
 // Exact decimal-string form of an amount, suitable for prefilling an
@@ -110,11 +114,11 @@ export function maxDecimalString(amount, d) {
 }
 
 // Cache-driven amount display: decimal-adjusted when the token's EIP-4
-// decimals are known and non-zero, raw otherwise. `amt` mirrors explorer.js's
-// bare-number formatter (u64 wire, not yet BigInt-safe server-side).
+// decimals are known and non-zero, raw otherwise. `amt` formats a bare amount exactly.
 export function amt(v) {
   if (v == null) return '—';
-  return Number.isSafeInteger(v) ? num(v) : `≈${num(v)}`;
+  const big = exactAmount(v);
+  return big != null ? big.toLocaleString('en-US') : `≈${num(v)}`;
 }
 
 export function tokenAmt(tid, amount) {
