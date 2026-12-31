@@ -50,6 +50,15 @@ pub struct ScalaCompatBridge {
     indexer: Option<ergo_indexer::IndexerHandle>,
 }
 
+/// One state of the pool, with its ranking when there is a fee model.
+struct FeeView {
+    snap: Arc<crate::snapshot::NodeSnapshot>,
+    model: Option<(
+        pool_fee_stats::FeeCapacityModel,
+        Arc<[pool_fee_stats::PoolFeeEntry]>,
+    )>,
+}
+
 impl ScalaCompatBridge {
     pub fn new(
         handle: SnapshotHandle,
@@ -108,6 +117,86 @@ impl ScalaCompatBridge {
             return None;
         }
         fee_model(snap, self.store_reader.committed_tip().ok().flatten())
+    }
+
+    /// The pool and the recent blocks as fees are judged by.
+    fn fee_view(&self) -> FeeView {
+        let snap = self.handle.load_full();
+        let model = self.observed_fee_model(&snap);
+        FeeView {
+            model: model.map(|model| (model, self.ranked_pool(&snap))),
+            snap,
+        }
+    }
+
+    /// The fee to get in within `minutes`, the relay floor without a forecast.
+    fn fee_within(&self, pool: &FeeView, minutes: u32, tx_size_bytes: u32) -> u64 {
+        let wait_ms = u64::from(minutes).saturating_mul(60_000);
+        self.fee_estimate(pool, wait_ms, tx_size_bytes, 0)
+            .recommended_fee_nano_erg
+            .and_then(|fee| fee.parse().ok())
+            .unwrap_or(self.static_cfg.min_relay_fee_nano_erg)
+            .min(i64::MAX as u64)
+    }
+
+    fn fee_estimate(
+        &self,
+        pool: &FeeView,
+        target_wait_ms: u64,
+        tx_size_bytes: u32,
+        tx_cost_units: u64,
+    ) -> ergo_api::types::ApiFeeEstimate {
+        let target_wait_ms = target_wait_ms.min(pool_fee_stats::MAX_ESTIMATE_WAIT_MS);
+        let floor = self.static_cfg.min_relay_fee_nano_erg;
+        let mut estimate = ergo_api::types::ApiFeeEstimate {
+            available: false, confidence: "insufficient_data".into(),
+            reason: Some("need at least four fresh contiguous canonical blocks, three valid timestamp intervals and three confirmed fee-paying transactions".into()),
+            sample_blocks: pool.snap.recent_blocks.len() as u32,
+            confirmed_fee_paying_transactions: pool.snap.recent_blocks.iter().filter_map(|b| b.fee_observation.as_ref())
+                .fold(0u32, |count, sample| count.saturating_add(sample.fee_paying_transactions)),
+            observed_block_interval_ms: None, block_byte_capacity: None, block_cost_capacity: None,
+            observed_median_fee_per_byte_nano_erg: None,
+            target_wait_ms, target_feasible: false, tx_size_bytes, tx_cost_units,
+            recommended_fee_nano_erg: None, estimated_wait_ms: None, estimate_capped: false,
+        };
+        if self.static_cfg.state_type != crate::config::StateType::Utxo {
+            estimate.reason = Some("observed fee estimates require UTXO state".into());
+            return estimate;
+        }
+        if tx_size_bytes == 0 {
+            estimate.reason = Some("transaction size must be nonzero".into());
+            return estimate;
+        }
+        let Some((model, ranked)) = &pool.model else {
+            return estimate;
+        };
+        if u64::from(tx_size_bytes) > model.bytes_per_block || tx_cost_units > model.cost_per_block
+        {
+            estimate.reason = Some("transaction exceeds the projected per-block capacity".into());
+            return estimate;
+        }
+        let fee = model.recommendation(ranked, target_wait_ms, tx_size_bytes, tx_cost_units, floor);
+        let (wait_ms, capped) = model.wait_for_fee(ranked, fee, tx_size_bytes, tx_cost_units);
+        estimate.available = true;
+        estimate.confidence = if model.sample_blocks >= 16 && model.confirmed_transactions >= 32 {
+            "medium"
+        } else {
+            "low"
+        }
+        .into();
+        estimate.reason = None;
+        estimate.sample_blocks = model.sample_blocks;
+        estimate.confirmed_fee_paying_transactions = model.confirmed_transactions;
+        estimate.observed_block_interval_ms = Some(model.interval_ms);
+        estimate.block_byte_capacity = Some(model.bytes_per_block);
+        estimate.block_cost_capacity = Some(model.cost_per_block);
+        estimate.observed_median_fee_per_byte_nano_erg =
+            model.median_fee_rate.map(|rate| rate.to_string());
+        estimate.target_feasible = target_wait_ms >= model.interval_ms;
+        estimate.recommended_fee_nano_erg = Some(fee.to_string());
+        estimate.estimated_wait_ms = Some(wait_ms);
+        estimate.estimate_capped = capped;
+        estimate
     }
 
     pub fn into_dyn(self) -> Arc<dyn NodeChainQuery> {
@@ -993,18 +1082,7 @@ impl NodeChainQuery for ScalaCompatBridge {
     }
 
     fn pool_recommended_fee(&self, wait_time_minutes: u32, tx_size_bytes: u32) -> u64 {
-        self.pool_fee_estimate(
-            u64::from(wait_time_minutes).saturating_mul(60_000),
-            tx_size_bytes,
-            0,
-        )
-        .and_then(|estimate| {
-            estimate
-                .recommended_fee_nano_erg
-                .and_then(|fee| fee.parse().ok())
-        })
-        .unwrap_or(self.static_cfg.min_relay_fee_nano_erg)
-        .min(i64::MAX as u64)
+        self.fee_within(&self.fee_view(), wait_time_minutes, tx_size_bytes)
     }
 
     fn pool_expected_wait_time_ms(&self, fee: u64, tx_size_bytes: u32) -> u64 {
@@ -1027,60 +1105,24 @@ impl NodeChainQuery for ScalaCompatBridge {
         tx_size_bytes: u32,
         tx_cost_units: u64,
     ) -> Option<ergo_api::types::ApiFeeEstimate> {
-        let snap = self.handle.load();
-        let target_wait_ms = target_wait_ms.min(pool_fee_stats::MAX_ESTIMATE_WAIT_MS);
-        let floor = self.static_cfg.min_relay_fee_nano_erg;
-        let mut estimate = ergo_api::types::ApiFeeEstimate {
-            available: false, confidence: "insufficient_data".into(),
-            reason: Some("need at least four fresh contiguous canonical blocks, three valid timestamp intervals and three confirmed fee-paying transactions".into()),
-            sample_blocks: snap.recent_blocks.len() as u32,
-            confirmed_fee_paying_transactions: snap.recent_blocks.iter().filter_map(|b| b.fee_observation.as_ref())
-                .fold(0u32, |count, sample| count.saturating_add(sample.fee_paying_transactions)),
-            observed_block_interval_ms: None, block_byte_capacity: None, block_cost_capacity: None,
-            observed_median_fee_per_byte_nano_erg: None,
-            target_wait_ms, target_feasible: false, tx_size_bytes, tx_cost_units,
-            recommended_fee_nano_erg: None, estimated_wait_ms: None, estimate_capped: false,
-        };
-        if self.static_cfg.state_type != crate::config::StateType::Utxo {
-            estimate.reason = Some("observed fee estimates require UTXO state".into());
-            return Some(estimate);
-        }
-        if tx_size_bytes == 0 {
-            estimate.reason = Some("transaction size must be nonzero".into());
-            return Some(estimate);
-        }
-        let Some(model) = self.observed_fee_model(&snap) else {
-            return Some(estimate);
-        };
-        if u64::from(tx_size_bytes) > model.bytes_per_block || tx_cost_units > model.cost_per_block
-        {
-            estimate.reason = Some("transaction exceeds the projected per-block capacity".into());
-            return Some(estimate);
-        }
-        let ranked = self.ranked_pool(&snap);
-        let fee =
-            model.recommendation(&ranked, target_wait_ms, tx_size_bytes, tx_cost_units, floor);
-        let (wait_ms, capped) = model.wait_for_fee(&ranked, fee, tx_size_bytes, tx_cost_units);
-        estimate.available = true;
-        estimate.confidence = if model.sample_blocks >= 16 && model.confirmed_transactions >= 32 {
-            "medium"
-        } else {
-            "low"
-        }
-        .into();
-        estimate.reason = None;
-        estimate.sample_blocks = model.sample_blocks;
-        estimate.confirmed_fee_paying_transactions = model.confirmed_transactions;
-        estimate.observed_block_interval_ms = Some(model.interval_ms);
-        estimate.block_byte_capacity = Some(model.bytes_per_block);
-        estimate.block_cost_capacity = Some(model.cost_per_block);
-        estimate.observed_median_fee_per_byte_nano_erg =
-            model.median_fee_rate.map(|rate| rate.to_string());
-        estimate.target_feasible = target_wait_ms >= model.interval_ms;
-        estimate.recommended_fee_nano_erg = Some(fee.to_string());
-        estimate.estimated_wait_ms = Some(wait_ms);
-        estimate.estimate_capped = capped;
-        Some(estimate)
+        let pool = self.fee_view();
+        Some(self.fee_estimate(&pool, target_wait_ms, tx_size_bytes, tx_cost_units))
+    }
+
+    fn pool_fee_forecast(
+        &self,
+        target_wait_ms: u64,
+        tx_size_bytes: u32,
+        tx_cost_units: u64,
+        waits_minutes: &[u32],
+    ) -> Option<(ergo_api::types::ApiFeeEstimate, Vec<u64>)> {
+        let pool = self.fee_view();
+        let fees = waits_minutes
+            .iter()
+            .map(|minutes| self.fee_within(&pool, *minutes, tx_size_bytes))
+            .collect();
+        let estimate = self.fee_estimate(&pool, target_wait_ms, tx_size_bytes, tx_cost_units);
+        Some((estimate, fees))
     }
 
     fn pool_txs_by_registers(

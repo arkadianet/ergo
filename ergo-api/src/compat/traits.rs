@@ -600,6 +600,23 @@ pub trait NodeChainQuery: Send + Sync {
         None
     }
 
+    /// [`Self::pool_fee_estimate`], and [`Self::pool_recommended_fee`] for each
+    /// of `waits_minutes`. An implementation answers all from one state of the
+    /// pool, read once.
+    fn pool_fee_forecast(
+        &self,
+        target_wait_ms: u64,
+        tx_size_bytes: u32,
+        tx_cost_units: u64,
+        waits_minutes: &[u32],
+    ) -> Option<(crate::types::ApiFeeEstimate, Vec<u64>)> {
+        let estimate = self.pool_fee_estimate(target_wait_ms, tx_size_bytes, tx_cost_units)?;
+        let fees = waits_minutes
+            .iter()
+            .map(|minutes| self.pool_recommended_fee(*minutes, tx_size_bytes));
+        Some((estimate, fees.collect()))
+    }
+
     /// `POST /transactions/unconfirmed/byBoxId` — pool txs that
     /// spend the supplied 32-byte box id (input side). The handler
     /// owns the hex+length validation; this method receives the
