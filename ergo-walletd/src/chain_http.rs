@@ -1156,7 +1156,7 @@ fn read_page(response: Response, limit: usize, blocks: u32) -> Result<Vec<u8>, C
     })
 }
 
-/// Whether a `404` or `410` body says the node has no such address, rather than
+/// Whether a `404` body says the node has no such address, rather than
 /// that it has no such box or block: a node of another version.
 fn no_such_address(body: &[u8]) -> bool {
     let Ok(body) = serde_json::from_slice::<serde_json::Value>(body) else {
@@ -1168,7 +1168,7 @@ fn no_such_address(body: &[u8]) -> bool {
         serde_json::Value::Number(_) => &body["reason"],
         error => &error["reason"],
     };
-    matches!(reason.as_str(), Some("not-found" | "moved" | "removed"))
+    matches!(reason.as_str(), Some("not-found"))
 }
 
 /// The error of a `410`: the node no longer has the blocks asked for.

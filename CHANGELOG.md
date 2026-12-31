@@ -22,8 +22,8 @@ infrastructure.
 
 - **Upgrade the node and `ergo-walletd` together.** A daemon and a node of different versions do not work with each other, because the addresses between them moved. The coins are safe: the wallet only stops following the chain, and goes on once both are on 0.19.0.
   - A daemon of 0.19.0 with an older node says "the node does not serve /api/v1/wallet-sync/: update ergo-walletd and the node together".
-  - An older daemon with a node of 0.19.0 cannot say it as clearly. Its log and its status show `chain protocol failure: invalid chain JSON response`, and it stops syncing. The node logs that an `ergo-walletd` older than 0.19.0 asked for data. Upgrade the daemon and start it again.
-- **Many addresses under `/api/v1` moved.** An old address answers `410` and names the new one. [docs/native-api.md](docs/native-api.md) has the whole table and the answers that changed. Monitors that used `/api/v1/health` need a change: its successor `node/readiness` is `503` while the node syncs.
+  - An older daemon with a node of 0.19.0 cannot say it as clearly. Its first request, for the chain tip, fails with `chain protocol failure: node returned HTTP 404`, and it stops syncing and reads no box as missing. Upgrade the daemon and start it again.
+- **Many addresses under `/api/v1` moved.** The old addresses are gone and answer `404` like any unknown address. [docs/native-api.md](docs/native-api.md) has the whole table and the answers that changed. Monitors that used `/api/v1/health` need a change: its successor `node/readiness` is `503` while the node syncs.
 - **`/wallet/*` and `/scan/*` of `ergo-walletd` have other request and answer shapes.** Check a program of yours that uses them; the list is below.
 
 The node's own routes outside `/api/v1` did not change.
@@ -35,7 +35,7 @@ The node's own routes outside `/api/v1` did not change.
 
 ### Changed
 
-- **The native API has one address per question.** 148 addresses became 83, 8 of them only for the wallet daemon. Answers that overlapped are now one: `node/sync` for status, tips and progress, `node/info` for version and identity, `node/readiness` for health, `boxes/by-*?state=unspent`, `mempool/transactions` with filters, `network/peers?state=`, `tokens/{token_id}/holders` with all token figures, `script/explain` with cost and structure.
+- **The native API has one address per question.** 148 addresses became 86, 8 of them only for the wallet daemon. Answers that overlapped are now one: `node/sync` for status, tips and progress, `node/info` for version and identity, `node/readiness` for health, `boxes/by-*?state=unspent`, `mempool/transactions` with filters, `network/peers?state=`, `tokens/{token_id}/holders` with all token figures, `script/explain` with cost and structure.
 - **All native answers have one style.** Field names in `snake_case`, amounts as strings, lists as `items` and `page`, one error envelope, and the query names `limit`, `cursor`, `state` and `order`. An unknown query name is an error.
 - **A block height works wherever a block's header id does**, as in `chain/blocks/1800000`.
 - **The operator's own votes need the API key.** `/api/v1/votes` showed them to everybody.

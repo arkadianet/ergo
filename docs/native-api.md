@@ -88,8 +88,9 @@ key they stay closed.
 
 ## Addresses that changed in 0.19.0
 
-An old address answers `410` with the reason `moved` and the new address in
-`error.use`, or `removed` and the reason in `error.detail`. All addresses are below `/api/v1`.
+The old addresses are gone: each answers `404`, like any unknown address. The
+table names the address that answers the same question now, or why none does.
+All addresses are below `/api/v1`.
 
 | Until 0.18 | Now |
 |---|---|

@@ -8639,8 +8639,6 @@ components:
       - secret_not_recoverable
       - change_address_untracked
       - wallet_moved
-      - moved
-      - removed
       - rate_limited
       - limit_exceeded
       - too_many_ids
@@ -10174,11 +10172,6 @@ components:
         reason:
           $ref: '#/components/schemas/Reason'
           description: Stable machine-readable enum a client switches on.
-        use:
-          type:
-          - string
-          - 'null'
-          description: 'With `moved`: the address to use instead.'
     V1Extension:
       type: object
       required:

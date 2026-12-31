@@ -93,12 +93,9 @@ fn client(url: &str) -> HttpChainClient {
 /// a box lookup included, whose 404 otherwise means "no such box".
 #[test]
 fn a_node_of_another_version_is_named_as_the_cause() {
-    // The answer of a node up to 0.18 to a path it does not know, and of a
-    // later one that moved the protocol again.
+    // The answer of a node up to 0.18 to a path it does not know.
     let unknown = r#"{"error":404,"reason":"not-found","detail":"The requested resource/endpoint could not be found."}"#;
-    let moved =
-        r#"{"error":{"reason":"moved","message":"","detail":"","use":"/api/v1/elsewhere"}}"#;
-    for (status, body) in [(404, unknown), (410, moved)] {
+    for (status, body) in [(404, unknown)] {
         let tip = || CommittedTip {
             height: 9,
             header_id: [9; 32],

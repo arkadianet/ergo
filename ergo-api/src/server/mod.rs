@@ -836,8 +836,6 @@ fn router_with_mempool_and_security_and_inventory_and_wallet_moved(
         &mut inventory,
         scala_api::admin_router(admin.clone(), security.clone()),
     );
-    let operator =
-        route_registry::merge_family_router(operator, &mut inventory, rust_api::retired_router());
 
     let compat_limits = compat_limits::CompatLimits {
         governor: compat_governor.unwrap_or_else(|| {

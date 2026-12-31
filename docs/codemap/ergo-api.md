@@ -24,7 +24,7 @@
 - `src/v1/tx_check/` — `POST /api/v1/transactions/check`: reads the body and names the place of what is malformed (`body.rs`), the report's shape (`report.rs`), and `NodeTxCheck`, which the node implements.
 - `src/v1/webhooks/{engine,blocking,worker,routes}.rs` — durable webhook state machine and storage trait, bounded off-runtime execution, signed outbound delivery, and operator management routes. The node supplies the private redb store; admitted delivery obligations survive restart, while source fanout remains best effort.
 - `src/server/scala_api.rs` — Scala API facade: compatibility reads/writes, extra index, retired wallet paths, mining, emission, script, utility, and Scala-auth routes.
-- `src/server/rust_api.rs` — RUST API facade: the `/api/v1` route groups, the `/blockchain/storageRent` routes, the retired native wallet paths, and the retired addresses of `src/v1/retired.rs`, which answer `410`.
+- `src/server/rust_api.rs` — RUST API facade: the `/api/v1` route groups, the `/blockchain/storageRent` routes and the retired native wallet paths.
 - `src/server/route_registry.rs` — production router composition paired with per-family operation descriptors; capability-gated mounts contribute descriptors only when mounted.
 - `src/server/openapi.rs` — the native document (`src/v1/openapi.rs` plus the storage-rent routes), operation inventories, and Scala-only spec filtering.
 - `src/auth.rs` — `api_key`-header middleware (`require_api_key`), `ApiSecurity` (Blake2b-256 hex, constant-time compare), Scala-parity 403 envelope.

@@ -27,7 +27,6 @@ pub mod openapi;
 pub mod operator;
 pub mod realtime;
 mod results;
-pub mod retired;
 pub mod routes;
 pub mod script;
 pub mod tx_check;

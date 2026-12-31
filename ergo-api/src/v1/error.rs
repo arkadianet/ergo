@@ -195,12 +195,6 @@ pub enum Reason {
     ChangeAddressUntracked,
     WalletMoved,
 
-    // ----- retired addresses (410, see `v1::retired`) -----
-    /// The question is answered at another address, named in `use`.
-    Moved,
-    /// No address of the native API answers the question any more.
-    Removed,
-
     // ----- caps / rate (429 / 413) -----
     RateLimited,
     LimitExceeded,
@@ -314,7 +308,7 @@ impl Reason {
             | MiningDisabled | SensitiveOpDisabled | AlreadyBlacklisted | StaleTip
             | ConfigConflict | Duplicate => StatusCode::CONFLICT,
 
-            HistoryPruned | WalletMoved | Moved | Removed => StatusCode::GONE,
+            HistoryPruned | WalletMoved => StatusCode::GONE,
 
             // 501 — built-without / not-configured
             CompilerUnavailable => StatusCode::NOT_IMPLEMENTED,
@@ -375,9 +369,6 @@ pub struct V1ErrorInner {
     pub message: String,
     /// Actionable remediation hint (may be empty when none applies).
     pub detail: String,
-    /// With `moved`: the address to use instead.
-    #[serde(rename = "use", skip_serializing_if = "Option::is_none")]
-    pub use_instead: Option<String>,
 }
 
 /// The v1 error envelope: `{ "error": { reason, message, detail } }`.
@@ -402,7 +393,6 @@ impl V1Error {
                 reason,
                 message: message.into(),
                 detail: detail.into(),
-                use_instead: None,
             },
         }
     }
@@ -598,8 +588,6 @@ mod tests {
             (SecretNotRecoverable, "secret_not_recoverable", cf),
             (ChangeAddressUntracked, "change_address_untracked", cf),
             (WalletMoved, "wallet_moved", StatusCode::GONE),
-            (Moved, "moved", StatusCode::GONE),
-            (Removed, "removed", StatusCode::GONE),
             // caps / rate
             (RateLimited, "rate_limited", rl),
             (LimitExceeded, "limit_exceeded", rl),
@@ -675,9 +663,9 @@ mod tests {
     fn contract_covers_every_reason_once_no_duplicates() {
         use std::collections::BTreeSet;
         let rows = contract();
-        assert_eq!(rows.len(), 129, "expected 129 canonical reasons");
+        assert_eq!(rows.len(), 127, "expected 127 canonical reasons");
         let wires: BTreeSet<&str> = rows.iter().map(|(_, w, _)| *w).collect();
-        assert_eq!(wires.len(), 129, "wire strings must be unique");
+        assert_eq!(wires.len(), 127, "wire strings must be unique");
     }
 
     /// The wallet daemon reads this reason by the protocol's name for it.

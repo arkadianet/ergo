@@ -40,12 +40,6 @@ pub(super) fn storage_rent_router(state: BlockchainState) -> FamilyRouter {
         .with_state(state)
 }
 
-/// Every retired native address, answering `410`. Undocumented, like the
-/// wallet's.
-pub(super) fn retired_router() -> FamilyRouter {
-    FamilyRouter::new(ApiFamily::Rust).merge_documented(crate::v1::retired::retired_router(), [])
-}
-
 /// The retired native `/api/v1/wallet/*` paths, which answer `410
 /// wallet_moved`. Undocumented: the wallet's API is `ergo-walletd`'s.
 pub(super) fn wallet_router(
