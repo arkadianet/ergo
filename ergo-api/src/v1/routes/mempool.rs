@@ -483,17 +483,17 @@ pub async fn transaction_by_id(
     let Some(raw) = parse_id32(&tx_id_hex) else {
         return invalid_tx_id();
     };
-    let Some(row) = state.read.mempool_transaction(&tx_id_hex) else {
-        return v1_error(
-            Reason::TxNotFound,
-            "no pooled transaction with that id",
-            "the id is well-formed but not in this node's mempool",
-        );
-    };
     state
         .blocking
         .clone()
         .run(ReadLane::Point, move || {
+            let Some(row) = state.read.mempool_transaction(&tx_id_hex) else {
+                return v1_error(
+                    Reason::TxNotFound,
+                    "no pooled transaction with that id",
+                    "the id is well-formed but not in this node's mempool",
+                );
+            };
             let tx = mempool_tx_from_api(&row);
             let tx_id = TxId::from_bytes(raw);
 
