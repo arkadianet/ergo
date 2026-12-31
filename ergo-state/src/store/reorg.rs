@@ -378,6 +378,7 @@ impl StateStore {
             })
             .collect();
 
+        self.tree_files.make_room()?;
         let write_txn = crate::begin_write_qr(&self.db)?;
         let (new_tip_id, root) = {
             // Prune chain_index and undo_log entries for the rolled-back blocks

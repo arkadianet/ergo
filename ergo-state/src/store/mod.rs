@@ -788,7 +788,17 @@ impl Drop for StateStore {
         // The last database handle makes its commits durable when it closes,
         // so the writer has to be done and the tree on disk before that.
         drop(self.persist_pipeline.take());
-        self.tree_files.close();
+        if !self.tree_files.close() {
+            // Then its last commits would name records that may not be there.
+            // Without the close, as after a crash, it goes back to its last
+            // durable one. The lock of the file ends with the process.
+            tracing::error!(
+                "the state tree journal is not on disk; the last blocks are applied again after \
+                 the next start"
+            );
+            std::mem::forget(Arc::clone(&self.db));
+            std::mem::forget(Arc::clone(&self.tree_files));
+        }
     }
 }
 
@@ -1204,7 +1214,8 @@ impl StateStore {
         // Flush the last successfully committed state even on failure, while
         // preserving the original error rather than masking it with cleanup.
         let durable = self.force_durable_flush();
-        self.tree_files.close();
+        // Whether this works matters when the database is closed.
+        let _ = self.tree_files.close();
         persisted.and(durable)?;
         self.ibd_blocks_since_flush = 0;
         Ok(())
@@ -4268,6 +4279,7 @@ impl StateStore {
 
         // --- Synchronous fallback ---
         let t0 = std::time::Instant::now();
+        self.tree_files.make_room()?;
         let write_txn = if durable_this_block {
             crate::begin_write_qr(&self.db)?
         } else {

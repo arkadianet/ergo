@@ -48,21 +48,17 @@ impl TreeView {
     /// Go on to record `seq`, which was committed after this view was made.
     /// `false` if this view cannot; a new one can.
     fn advance(&mut self, seq: u64) -> bool {
-        let Some((store, from)) = &self.registered else {
+        let Some((_, from)) = &self.registered else {
             return false;
         };
         if seq < *from {
             return false;
         }
+        // A new journal was started in between. It does not keep what this
+        // reader would need.
         let last = self.layers.last().expect("one journal");
         if seq > last.last.load(Ordering::Acquire) {
-            // A new journal was started in between.
-            let index = store.index();
-            if index.base.tip.seq > seq {
-                return false;
-            }
-            self.base = Arc::clone(&index.base);
-            self.layers.clone_from(&index.layers);
+            return false;
         }
         self.seq = seq;
         true

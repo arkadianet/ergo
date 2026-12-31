@@ -14,7 +14,12 @@
 
 mod base;
 mod convert;
+mod fs;
 mod journal;
+#[cfg(test)]
+mod power;
+#[cfg(test)]
+mod power_cases;
 mod reader;
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)]
@@ -24,7 +29,7 @@ mod tests;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -44,6 +49,12 @@ use journal::Slot;
 pub(crate) use reader::expected_state;
 pub use reader::NodeReader;
 use reader::TreeView;
+
+/// For tests that record what is written to `state.redb`.
+#[cfg(test)]
+pub(crate) fn recording_backend(path: &Path) -> Option<impl redb::StorageBackend> {
+    power::backend(path)
+}
 
 /// `STATE_META` key of the [`TreeRow`].
 pub(crate) const TREE_ROW_KEY: &str = "tree_files";
@@ -76,64 +87,16 @@ fn damaged(path: &Path, reason: impl Into<Cow<'static, str>>) -> StateError {
     }
 }
 
-fn read_exact_at(file: &File, buffer: &mut [u8], at: u64) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::FileExt::read_exact_at(file, buffer, at)
-    }
-    #[cfg(windows)]
-    {
-        let mut done = 0;
-        while done < buffer.len() {
-            let read = std::os::windows::fs::FileExt::seek_read(
-                file,
-                &mut buffer[done..],
-                at + done as u64,
-            )?;
-            if read == 0 {
-                return Err(std::io::ErrorKind::UnexpectedEof.into());
-            }
-            done += read;
-        }
-        Ok(())
-    }
-}
-
-fn write_all_at(file: &File, bytes: &[u8], at: u64) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::FileExt::write_all_at(file, bytes, at)
-    }
-    #[cfg(windows)]
-    {
-        let mut done = 0;
-        while done < bytes.len() {
-            done +=
-                std::os::windows::fs::FileExt::seek_write(file, &bytes[done..], at + done as u64)?;
-        }
-        Ok(())
-    }
-}
-
-/// An empty file that only this user can read, as `state.redb` is.
 fn create_file(path: &Path) -> Result<File, StateError> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options
-        .open(path)
-        .map_err(|error| io_error(path, "create", error))
+    fs::create(path).map_err(|error| io_error(path, "create", error))
+}
+
+fn write_all_at(file: &File, path: &Path, bytes: &[u8], at: u64) -> Result<(), StateError> {
+    fs::write_all_at(file, path, bytes, at).map_err(|error| io_error(path, "write", error))
 }
 
 fn sync_dir(path: &Path) -> Result<(), StateError> {
-    #[cfg(unix)]
-    File::open(path)
-        .and_then(|dir| dir.sync_all())
-        .map_err(|error| io_error(path, "sync", error))?;
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
+    fs::sync_dir(path).map_err(|error| io_error(path, "sync", error))
 }
 
 fn check_file_header(
@@ -380,9 +343,7 @@ impl Layer {
     }
 
     fn sync(&self) -> Result<(), StateError> {
-        self.file
-            .sync_data()
-            .map_err(|error| io_error(&self.path, "sync", error))
+        fs::sync_data(&self.file, &self.path).map_err(|error| io_error(&self.path, "sync", error))
     }
 }
 
@@ -437,7 +398,8 @@ impl Store {
     fn get(&self, id: u64) -> Result<Option<Vec<u8>>, StateError> {
         let index = self.index();
         for layer in index.layers.iter().rev() {
-            let slot = layer.slots().newest.get(&id).copied();
+            // Not what is still to be committed, or never will be.
+            let slot = layer.slots().at(index.tip.seq, id);
             if let Some(slot) = slot {
                 let layer = Arc::clone(layer);
                 drop(index);
@@ -461,10 +423,9 @@ impl Store {
         let path = self.dir.join(CURRENT);
         let new = self.dir.join("CURRENT.new");
         let file = create_file(&new)?;
-        write_all_at(&file, &bytes, 0).map_err(|error| io_error(&new, "write", error))?;
+        write_all_at(&file, &new, &bytes, 0)?;
         if sync {
-            file.sync_all()
-                .map_err(|error| io_error(&new, "sync", error))?;
+            fs::sync(&file, &new).map_err(|error| io_error(&new, "sync", error))?;
         }
         drop(file);
         fs::rename(&new, &path).map_err(|error| io_error(&path, "replace", error))?;
@@ -476,7 +437,7 @@ impl Store {
 
     fn read_current(dir: &Path, id: &StoreId) -> Result<u64, StateError> {
         let path = dir.join(CURRENT);
-        let bytes = fs::read(&path).map_err(|error| io_error(&path, "read", error))?;
+        let bytes = std::fs::read(&path).map_err(|error| io_error(&path, "read", error))?;
         if bytes.len() != CURRENT_LEN {
             return Err(damaged(&path, "the file has another length"));
         }
@@ -490,10 +451,9 @@ impl Store {
         let path = self.journal_path(generation);
         let file = create_file(&path)?;
         let header = journal::file_header(&self.id, after.seq);
-        write_all_at(&file, &header, 0).map_err(|error| io_error(&path, "write", error))?;
+        write_all_at(&file, &path, &header, 0)?;
         if sync {
-            file.sync_all()
-                .map_err(|error| io_error(&path, "sync", error))?;
+            fs::sync(&file, &path).map_err(|error| io_error(&path, "sync", error))?;
             sync_dir(&self.dir)?;
         }
         Ok(Layer {
@@ -508,13 +468,13 @@ impl Store {
     }
 
     /// Stop a checkpoint that is being written and wait until it has ended.
+    /// The store writes no other one.
     fn stop_checkpoint(&self) {
         self.stop.store(true, Ordering::Release);
         let thread = self.checkpoints().thread.take();
         if let Some(thread) = thread {
             let _ = thread.join();
         }
-        self.stop.store(false, Ordering::Release);
     }
 
     /// Write the first journal and all before it into a new checkpoint. No
@@ -589,6 +549,9 @@ struct Writer {
     not_synced: bool,
     /// Why nothing can be written any more.
     failed: Option<String>,
+    /// A sync failed. What the kernel dropped then cannot be told, and another
+    /// sync would not say either.
+    sync_failed: bool,
     record: Vec<u8>,
 }
 
@@ -646,6 +609,9 @@ impl TreeFiles {
         };
         let store = Self::open_store(&files.root, row, expected, false)?;
         files.remove_others(Some(&store));
+        // An empty journal that a crash left must not come back when there are
+        // records with the numbers it goes on from.
+        sync_dir(&store.dir)?;
         *files.store.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(store));
         Ok(files)
     }
@@ -708,11 +674,15 @@ impl TreeFiles {
                 .write(!read_only)
                 .open(&path)
                 .map_err(|error| io_error(&path, "open", error))?;
+            // The next journal, if there is anything in it, says where this one
+            // ended. After a power cut, a record that was taken back can still
+            // follow here.
+            let next = journal::goes_on_from(&store.journal_path(generation + 1), &store.id)?;
+            let end = next.map_or(row.seq, |next| next.min(row.seq));
             let mut slots = Slots::default();
-            let replayed =
-                journal::replay(&file, &path, &store.id, tip.seq, row.seq, |id, slot| {
-                    slots.newest.insert(id, slot);
-                })?;
+            let replayed = journal::replay(&file, &path, &store.id, tip.seq, end, |id, slot| {
+                slots.newest.insert(id, slot);
+            })?;
             let after = tip;
             tip = replayed.tip.unwrap_or(tip);
             index.layers.push(Arc::new(Layer {
@@ -730,7 +700,7 @@ impl TreeFiles {
             let ended = index.layers.last().expect("one journal");
             ended.last.store(tip.seq, Ordering::Release);
             generation += 1;
-            if !store.journal_path(generation).exists() {
+            if next != Some(tip.seq) {
                 let path = &index.layers.last().expect("one journal").path;
                 return Err(damaged(
                     path,
@@ -764,8 +734,8 @@ impl TreeFiles {
                     bytes = len - end,
                     "the state tree journal is cut back to the last block of state.redb",
                 );
-                last.file.set_len(end).map_err(failed)?;
-                last.file.sync_all().map_err(failed)?;
+                fs::set_len(&last.file, &last.path, end).map_err(failed)?;
+                fs::sync(&last.file, &last.path).map_err(failed)?;
             }
         }
         index.tip = tip;
@@ -786,7 +756,7 @@ impl TreeFiles {
             keep.extend(index.layers.iter().map(|layer| layer.path.clone()));
         }
         let entries = |dir: &Path| {
-            fs::read_dir(dir)
+            std::fs::read_dir(dir)
                 .into_iter()
                 .flatten()
                 .flatten()
@@ -819,15 +789,18 @@ impl TreeFiles {
                 );
                 continue;
             }
+            if !current {
+                if let Err(error) = fs::remove_tree(&dir) {
+                    warn!(path = %dir.display(), %error, "cannot remove a state tree");
+                }
+                continue;
+            }
             for path in entries(&dir) {
                 if is_ours(&path) && !keep.contains(&path) {
                     if let Err(error) = fs::remove_file(&path) {
                         warn!(path = %path.display(), %error, "cannot remove a state tree file");
                     }
                 }
-            }
-            if !current {
-                let _ = fs::remove_dir(&dir);
             }
         }
     }
@@ -869,7 +842,7 @@ impl TreeFiles {
         self.sync.load(Ordering::Acquire)
     }
 
-    /// The last version of a node, also if its commit is not done yet.
+    /// A node as the last commit left it.
     pub(crate) fn get(&self, id: u64) -> Result<Option<Vec<u8>>, StateError> {
         match self.current() {
             Some(store) => store.get(id),
@@ -898,8 +871,8 @@ impl TreeFiles {
         if let Some(store) = self.current().filter(|_| self.syncs()) {
             let layer = Arc::clone(store.index().layers.last().expect("one journal"));
             if let Err(error) = layer.sync() {
-                // What the kernel dropped cannot be told, so do not try again.
                 writer.failed = Some(error.to_string());
+                writer.sync_failed = true;
                 return Err(error);
             }
         }
@@ -919,7 +892,6 @@ impl TreeFiles {
         let store = self.current().ok_or(StateError::InternalInvariant {
             what: "state tree files: changes before there is a tree",
         })?;
-        self.wait_for_checkpoint(&store)?;
         let (layer, seq) = {
             let index = store.index();
             let layer = Arc::clone(index.layers.last().expect("one journal"));
@@ -928,9 +900,9 @@ impl TreeFiles {
         let start = layer.end.load(Ordering::Acquire);
         let tip = TreeTip { seq, block };
         let slots = journal::encode(&mut writer.record, &tip, changes)?;
-        if let Err(error) = write_all_at(&layer.file, &writer.record, start) {
-            let _ = layer.file.set_len(start);
-            return Err(io_error(&layer.path, "write", error));
+        if let Err(error) = write_all_at(&layer.file, &layer.path, &writer.record, start) {
+            Self::cut(&mut writer, &layer, start);
+            return Err(error);
         }
         let end = start + writer.record.len() as u64;
         if writer.record.capacity() > 4 << 20 {
@@ -939,7 +911,8 @@ impl TreeFiles {
         let slots = slots
             .into_iter()
             .map(|(id, slot)| Ok((id, slot.shifted(start)?)))
-            .collect::<Result<Vec<_>, StateError>>()?;
+            .collect::<Result<Vec<_>, StateError>>()
+            .inspect_err(|_| Self::cut(&mut writer, &layer, start))?;
         {
             let mut held = layer.slots_mut();
             for (id, slot) in slots {
@@ -958,19 +931,34 @@ impl TreeFiles {
         })
     }
 
-    /// Bound the memory and the journal when checkpoints cannot keep up.
-    fn wait_for_checkpoint(&self, store: &Arc<Store>) -> Result<(), StateError> {
+    /// Take back what was written behind `end`. A new journal does not start,
+    /// and nothing is committed durably, before that is on disk as well.
+    fn cut(writer: &mut Writer, layer: &Layer, end: u64) {
+        writer.not_synced = true;
+        if let Err(error) = fs::set_len(&layer.file, &layer.path, end) {
+            writer.failed = Some(io_error(&layer.path, "cut", error).to_string());
+        }
+    }
+
+    /// Bound the memory and the journal when checkpoints cannot keep up, or
+    /// cannot be written. Call before each write transaction that adds a
+    /// block: others must be able to write while this waits.
+    pub(crate) fn make_room(&self) -> Result<(), StateError> {
+        let Some(store) = self.current() else {
+            return Ok(());
+        };
         let limits = self.limits();
         let is_full = || {
             let index = store.index();
             let last = index.layers.last().expect("one journal");
-            index.layers.len() > 1
-                && (last.end.load(Ordering::Acquire) > 2 * limits.journal_bytes
-                    || last.slots().newest.len() > 2 * limits.changed_nodes)
+            last.end.load(Ordering::Acquire) > 2 * limits.journal_bytes
+                || last.slots().newest.len() > 2 * limits.changed_nodes
         };
         if !is_full() {
             return Ok(());
         }
+        // One that a crash interrupted may not have been started again yet.
+        self.checkpoint_if_due(&*self.lock_writer()?, None);
         let mut state = store.checkpoints();
         while state.running {
             state = store
@@ -996,13 +984,15 @@ impl TreeFiles {
     /// checkpoint when it is due.
     pub(crate) fn durable_up_to(self: &Arc<Self>, seq: u64) {
         if let Ok(writer) = self.lock_writer() {
-            self.checkpoint_if_due(&writer, seq);
+            self.checkpoint_if_due(&writer, Some(seq));
         }
     }
 
-    fn checkpoint_if_due(&self, writer: &Writer, durable: u64) {
+    /// Start the next checkpoint, or one that did not get to its end. A new one
+    /// needs all records on disk, and `state.redb` with them, up to `durable`.
+    fn checkpoint_if_due(&self, writer: &Writer, durable: Option<u64>) {
         let Some(store) = self.current() else { return };
-        if self.closed.load(Ordering::Acquire) || writer.not_synced {
+        if self.closed.load(Ordering::Acquire) {
             return;
         }
         let mut state = store.checkpoints();
@@ -1022,7 +1012,7 @@ impl TreeFiles {
         if count == 1 {
             let due = last.end.load(Ordering::Acquire) >= limits.journal_bytes
                 || last.slots().newest.len() >= limits.changed_nodes;
-            if !due || tip.seq != durable {
+            if !due || Some(tip.seq) != durable || writer.not_synced {
                 return;
             }
             match store.new_layer(last.generation + 1, tip, self.syncs()) {
@@ -1048,14 +1038,17 @@ impl TreeFiles {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     target.write_checkpoint(limits, sync)
                 }));
+                let finished = matches!(result, Ok(Ok(())));
                 let failed = match result {
                     Ok(Ok(())) => None,
                     Ok(Err(StateError::OperatorInterrupted)) => None,
                     Ok(Err(error)) => Some(error.to_string()),
                     Err(_) => Some("the checkpoint thread panicked".to_string()),
                 };
+                if !finished {
+                    let _ = fs::remove_file(&target.dir.join("checkpoint.new"));
+                }
                 if let Some(error) = &failed {
-                    let _ = fs::remove_file(target.dir.join("checkpoint.new"));
                     warn!(%error, "cannot write a state tree checkpoint; trying again later");
                 }
                 let mut state = target.checkpoints();
@@ -1085,15 +1078,25 @@ impl TreeFiles {
     }
 
     /// Put the journal on disk and end the checkpoint thread. Closing the
-    /// database makes its last commits durable, so this comes before.
-    pub(crate) fn close(&self) {
+    /// database makes its last commits durable, so this comes before. `false`
+    /// if the journal is not on disk: then the database must not be closed.
+    #[must_use]
+    pub(crate) fn close(&self) -> bool {
         self.closed.store(true, Ordering::Release);
+        // Who holds this may be about to start a checkpoint, for the last time.
+        let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        if !writer.sync_failed {
+            // Also after another failure: earlier commits need their records.
+            if let Err(error) = self.sync_locked(&mut writer) {
+                warn!(%error, "cannot sync the state tree journal");
+            }
+        }
+        let synced = !writer.not_synced;
+        drop(writer);
         if let Some(store) = self.current() {
             store.stop_checkpoint();
         }
-        if let Err(error) = self.sync() {
-            warn!(%error, "cannot sync the state tree journal");
-        }
+        synced
     }
 
     /// Write a new tree of `nodes`, in the order of their ids, beside the
@@ -1106,11 +1109,8 @@ impl TreeFiles {
         let sync = self.syncs();
         let id = StoreId::new();
         let dir = self.root.join(id.dir_name());
-        fs::create_dir_all(&dir).map_err(|error| io_error(&dir, "create", error))?;
-        #[cfg(unix)]
         for dir in [&self.root, &dir] {
-            let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
-            fs::set_permissions(dir, mode).map_err(|error| io_error(dir, "create", error))?;
+            fs::create_dir(dir).map_err(|error| io_error(dir, "create", error))?;
         }
         let mut new = NewTree {
             store: None,
@@ -1144,9 +1144,8 @@ impl TreeFiles {
         store.write_current(1, sync)?;
         if sync {
             sync_dir(&self.root)?;
-            if let Some(parent) = self.root.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-                sync_dir(parent)?;
-            }
+            // Empty for a bare name: the current directory.
+            sync_dir(self.root.parent().unwrap_or(Path::new("")))?;
         }
         new.store = Some(Arc::new(store));
         Ok(new)
@@ -1156,6 +1155,14 @@ impl TreeFiles {
     pub(crate) fn replace(&self, txn: WriteTransaction, new: NewTree) -> Result<(), StateError> {
         let mut writer = self.lock_writer()?;
         new.row().write(&txn)?;
+        if let Some(old) = self.current() {
+            // If the process ends before the old tree is removed, the next
+            // start does it.
+            create_file(&old.dir.join(UNNAMED))?;
+            if self.syncs() {
+                sync_dir(&old.dir)?;
+            }
+        }
         // Readers wait for the end of the commit, so that they find the tree
         // the transaction they open names.
         let mut current = self.store.write().unwrap_or_else(|e| e.into_inner());
@@ -1165,14 +1172,14 @@ impl TreeFiles {
             std::mem::forget(new);
             return Err(error.into());
         }
-        let _ = fs::remove_file(new.dir.join(UNNAMED));
+        let _ = fs::remove_file(&new.dir.join(UNNAMED));
         let old = std::mem::replace(&mut *current, new.into_store());
         drop(current);
         writer.not_synced = false;
         drop(writer);
         if let Some(old) = old {
             old.stop_checkpoint();
-            if let Err(error) = fs::remove_dir_all(&old.dir) {
+            if let Err(error) = fs::remove_tree(&old.dir) {
                 warn!(path = %old.dir.display(), %error, "cannot remove the old state tree");
             }
         }
@@ -1207,7 +1214,7 @@ impl NewTree {
 impl Drop for NewTree {
     fn drop(&mut self) {
         if !self.dir.as_os_str().is_empty() {
-            let _ = fs::remove_dir_all(&self.dir);
+            let _ = fs::remove_tree(&self.dir);
         }
     }
 }
@@ -1229,6 +1236,10 @@ impl Pending<'_> {
     /// be on disk first; for another, [`TreeFiles::sync`] does it before the
     /// next durable one.
     pub fn commit(mut self, txn: WriteTransaction, durable: bool) -> Result<(), StateError> {
+        #[cfg(test)]
+        if power::no_commit(&self.layer.path) {
+            return Err(StateError::NoCommittedState);
+        }
         let row = TreeRow {
             store: self.store.id,
             seq: self.tip.seq,
@@ -1248,13 +1259,15 @@ impl Pending<'_> {
         let first_reader = {
             let mut index = self.store.index_mut();
             index.tip = self.tip;
-            index.readers.keys().next().copied()
+            // Readers from before this journal do not look into it.
+            let mut readers = index.readers.range(self.layer.after.seq..);
+            readers.next().map(|(seq, _)| *seq)
         };
         let seq = self.tip.seq;
         let needed = first_reader.map_or(seq, |reader| reader.min(seq));
         self.layer.slots_mut().forget_before(needed);
         if durable {
-            self.files.checkpoint_if_due(&self.writer, seq);
+            self.files.checkpoint_if_due(&self.writer, Some(seq));
         }
         Ok(())
     }
@@ -1267,8 +1280,6 @@ impl Drop for Pending<'_> {
         }
         self.layer.slots_mut().undo(self.tip.seq);
         self.layer.end.store(self.start, Ordering::Release);
-        if let Err(error) = self.layer.file.set_len(self.start) {
-            self.writer.failed = Some(io_error(&self.layer.path, "cut", error).to_string());
-        }
+        TreeFiles::cut(&mut self.writer, &self.layer, self.start);
     }
 }

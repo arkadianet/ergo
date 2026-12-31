@@ -1302,6 +1302,9 @@ impl PersistPipeline {
         }
 
         let batch_start = std::time::Instant::now();
+        files
+            .make_room()
+            .observe_persist_error(failure_context, "background_persist_batch")?;
         let mut write_txn = crate::redb_util::begin_write_deferred(db)
             .observe_persist_error(failure_context, "background_persist_begin_write")?;
         let writer_wait_ms = batch_start.elapsed().as_secs_f64() * 1000.0;

@@ -62,8 +62,9 @@ writes the old checkpoint and the old journal into a new checkpoint, at up to
 
 For these seconds the disk needs room for the tree twice. If a checkpoint cannot
 be written, the node logs a warning, goes on with the journal and tries again
-after a minute. Only when the new journal has become twice as long as it should
-be does the node stop, with the reason.
+after a minute. The same goes for a new journal that cannot be started. Only when
+the last journal has become twice as long as it should be does the node stop, with
+the reason. Headers and block sections are written meanwhile.
 
 ## After a crash
 
@@ -96,6 +97,24 @@ does not cut the journal. It adds a record with the nodes from the
 undo data, so it can go behind a checkpoint, up to `keep_versions` blocks as
 before.
 
+If the disk reports that a journal could not be synced, nobody can tell what is on
+it. The node then writes nothing more. It also does not close `state.redb`, since
+closing makes the last commits durable, so the next start goes back to the last
+durable block as after a crash.
+
+A record that was written but never committed is cut off again, and that is on
+disk before the next durable commit. Should it still be there after a power cut,
+the start does not take it for the next one: where a newer journal has records,
+that one says where the older one ended.
+
+The tests in `power_cases.rs` record every write, change of length, sync, rename
+and removal of the tree files and of `state.redb`, and cut the power after each.
+What was not synced is then lost, kept or torn in many combinations, and the store
+has to start from each of them at a block whose nodes lead to its state root. They
+cover new blocks, blocks that fail, rollbacks, checkpoints, a clean stop, the
+conversion, an installed snapshot, and disks that fail. `ERGO_POWER_CUTS=all` runs
+more combinations.
+
 The lock of `state.redb` covers these files too. A second node, or a command that
 needs the node to be stopped, is refused before it touches them.
 
@@ -123,7 +142,11 @@ next start and removes what the first try left. If the nodes do not lead to the
 state root, nothing is switched and the node stops with an error. A complete tree
 that another `state.redb` names is never removed, only mentioned in the log.
 
-**There is no way back.** The same commit changes the recorded state type from
+A node that only follows headers has the state of the genesis, which is converted
+in the same way; its recorded state type stays.
+
+**There is no way back.** For all others the same commit changes the recorded
+state type from
 `utxo` to `utxo (state tree in files: needs ergo-node 0.20 or newer)`. Versions
 before 0.20 compare this text with `utxo` before they write anything, refuse to
 start and show it. Their `backup`, `doctor` and similar commands refuse the
