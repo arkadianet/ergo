@@ -22,7 +22,7 @@ infrastructure.
 
 ### Changed
 
-- **The state tree is in files of its own.** The nodes of the UTXO state move from `state.redb` to `state.tree/`: a journal with the changes of each block, and a file with the whole tree that is written again every few thousand blocks. In a test with 20,500 mainnet blocks the state wrote 0.8 MB per block instead of 2.4 MB and used a third less CPU time; the tree was the same byte for byte. A sync of 22,000 blocks with the extra index wrote 63 GB instead of 94 GB. See [state tree files](docs/state-tree-files.md).
+- **The state tree is in files of its own.** The nodes of the UTXO state move from `state.redb` to `state.tree/`: a journal with the changes of each block, and a file with the whole tree that is written again every few thousand blocks. In a test with 20,500 mainnet blocks the state wrote 0.8 MB per block instead of 2.4 MB and used a third less CPU time; the tree was the same byte for byte. In two runs of 22,000 blocks with the extra index, writes averaged 58 GB instead of 94 GB. Disk reads averaged 18 GB instead of 14 GB. See [state tree files](docs/state-tree-files.md).
 - **An older data directory is converted at the first start.** The node copies the tree, checks it against the state root in the header of the last block, and only then switches to it. That takes some seconds and about 1 GB of free space; a node that is stopped meanwhile begins again. The place of the old table in `state.redb` is used for new blocks, the file does not get smaller. Versions before 0.20 refuse the directory with a message that says why.
 - **`state.redb` and `state.tree/` belong together.** A backup or a copy needs both; `ergo-node backup` takes both.
 
