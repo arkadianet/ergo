@@ -37,6 +37,7 @@ POST /api/v1/node/shutdown admin
 POST /api/v1/script/compile operator
 POST /api/v1/script/execute operator
 POST /api/v1/script/explain operator
+POST /api/v1/transactions/check operator
 POST /api/v1/voting/operator-votes operator
 POST /api/v1/wallet-sync/admission wallet
 POST /api/v1/wallet-sync/spending-context wallet

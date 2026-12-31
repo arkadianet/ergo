@@ -319,6 +319,11 @@ const SCOPES: &[(&str, &str, CredentialScope)] = &[
     ),
     (
         "POST",
+        "/api/v1/transactions/check",
+        CredentialScope::Operator,
+    ),
+    (
+        "POST",
         "/api/v1/voting/operator-votes",
         CredentialScope::Operator,
     ),
