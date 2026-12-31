@@ -549,7 +549,8 @@ are code defaults rather than TOML keys.
 
 Box proofs (`POST /utxo/getBoxesBinaryProof` and `POST /api/v1/boxes/proofs`)
 take 200 ids. Repeated ids count and stay in the proof, because a client checks
-it by looking up exactly the ids it asked for.
+it by looking up exactly the ids it asked for. A proof needing more than
+200,000 state node reads gets [HTTP 422](native-api.md#box-proofs).
 
 ### Security notes for the API
 

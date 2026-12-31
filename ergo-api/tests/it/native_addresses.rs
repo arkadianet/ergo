@@ -30,7 +30,7 @@ fn the_native_addresses_are_exactly_the_list() {
         .collect();
     assert_eq!(
         addresses.len(),
-        86,
+        87,
         "the list has {} addresses",
         addresses.len()
     );

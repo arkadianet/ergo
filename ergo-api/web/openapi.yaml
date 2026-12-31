@@ -6055,6 +6055,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+        '422':
+          description: The proof needs more than 200,000 state node reads (box-proof-read-limit)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
         '503':
           description: The node keeps no UTXO set (stateType=digest), or has none yet
           content:

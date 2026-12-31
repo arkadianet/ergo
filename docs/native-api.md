@@ -111,6 +111,11 @@ need the key too, since both run scripts the caller sends. Operator and admin ro
 `api_key` header; a named key needs the scope of the route. Without a configured
 key they stay closed.
 
+To check a key of any scope, send it to `GET /api/v1/node/credentials/self`.
+A valid key gets `200` and only `{"authenticated":true}`. A missing, invalid
+or revoked key gets `401`. After too many wrong keys, wait for the number
+of seconds in the `Retry-After` header of the `429` response.
+
 ## Box proofs
 
 `POST /api/v1/boxes/proofs` with `{"box_ids": [...]}`, at most 200 ids, proves
@@ -128,6 +133,13 @@ that header. `present` and `state_root` only repeat what the proof and the
 header say. `POST /utxo/getBoxesBinaryProof` gives the same proof in the form of
 the Scala node: the request is the list of ids, the answer the proof as a hex
 string, and the response header `X-Ergo-Header-Id` names the block.
+
+Both routes limit a proof to 200,000 state node reads. An older database can
+need extra reads to recover missing child labels, even for a single box. When
+the limit is reached the native route returns HTTP 422 with
+`box_proof_read_limit`. The compatibility route returns HTTP 422 with
+`box-proof-read-limit`. Try fewer boxes or a different node. Repeating the
+same request against the same state can hit the limit again.
 
 ## Addresses that changed in 0.19.0
 

@@ -5,12 +5,8 @@
 // NOT the wallet password — that unlocks the wallet server-side and stays in
 // the wallet flow.
 //
-// Verification: a key carries one scope, so verify() asks one api_key-gated read
-// per scope (see PROBES) — a 2xx or the node's 410 `wallet_moved` => valid; a
-// key is invalid only when every probe refused it. Other gated calls confirm/deny opportunistically via
-// report(). Public reads return 200 even with a bad key, so a 200 from them is
-// NOT treated as proof; only an auth rejection or a 2xx from a *gated*
-// call flips the state.
+// The key check accepts every active scope. Other gated calls confirm the
+// key opportunistically via report(). A public read proves nothing.
 const KEY = 'ergo.apikey';
 export const CONFIGURE_API_KEY = 'Configure [api.security] api_key_hash, then restart';
 const LEGACY = 'ergo_api_key'; // pre-unification wallet slot
@@ -79,7 +75,7 @@ export function report(status, gated = false, keyUsed, reason) {
     if (state === 'unconfigured') return;
     if (!key) { setState('none'); return; }
     // A key of one scope is refused like a wrong key on a route of another, so
-    // a refusal alone proves nothing: ask a route of every scope before saying so.
+    // check the key itself before marking it invalid.
     if (state === 'invalid' || state === 'wait') return;
     if (!rechecking) { rechecking = true; verify(true).finally(() => { rechecking = false; }); }
     return;
@@ -90,61 +86,38 @@ export function report(status, gated = false, keyUsed, reason) {
   }
 }
 
-// A key may carry one scope only (master, operator, mining, wallet), and the
-// node answers a key outside the route's scope like a wrong key. So each probe
-// is a cheap read of another scope, and a key is `invalid` only when every one
-// of them refused it. `/wallet/status` goes first: on a node it answers 410
-// `wallet_moved` once the key is accepted (the wallet lives in ergo-walletd).
-const PROBES = ['/api/v1/node/config', '/api/v1/mining/policy', '/api/v1/wallet/status'];
-
-// An answer counts only when it is the node's own: no redirect (a redirect with
-// the key would hand it to another site), a JSON object, and for 410 and 409 the
-// node's reason. A proxy's login page or its own 409/410 proves nothing.
-async function probe(path, probeKey) {
-  const r = await fetch(path, { cache: 'no-store', redirect: 'error', headers: probeKey ? { api_key: probeKey } : {} });
-  const body = await r.json().catch(() => null);
-  const own = !r.redirected && body !== null && typeof body === 'object' && !Array.isArray(body);
-  const reason = body?.error?.reason ?? body?.reason ?? body?.code;
-  const message = body?.error?.message ?? body?.message ?? body?.detail ?? '';
-  const retry = Number(r.headers?.get?.('retry-after'));
-  return { status: r.status, own, reason, message, retry: Number.isFinite(retry) && retry > 0 ? retry : null };
-}
-
 let waitSeconds = null;
 
-// The probes of one check are asked one after the other, and the first answer
-// that proves the key ends it: every wrong key the node sees uses one of the
-// few tries it allows an address.
+// One attempt regardless of scope. Never forward the key to a redirect or
+// treat a proxy's login page as confirmation.
 async function verify(quiet = false) {
   const probeKey = getApiKey();
   if (probeKey && !quiet) setState('checking');
   try {
-    let refusals = 0;
-    for (const path of PROBES) {
-      const { status, own, reason, message, retry } = await probe(path, probeKey);
-      if (probeKey !== getApiKey()) return; // a newer setApiKey superseded this probe
-      if (status === 429) { // too many wrong keys: another probe would only extend the wait
-        waitSeconds = retry;
-        setState('wait');
-        return;
-      }
-      if (!own) { setState('unverified'); return; } // not the node's answer
-      // The server has no key configured: nothing to verify against.
-      if ((status === 403 || status === 401) && (reason === 'api-key-not-configured' || /API key not configured/i.test(message))) {
-        setState('unconfigured');
-        return;
-      }
-      const accepted = (status >= 200 && status < 300)
-        || (status === 410 && reason === 'wallet_moved')
-        || (status === 409 && typeof reason === 'string');
-      if (accepted) {
-        setState(probeKey ? 'authorized' : 'none');
-        return;
-      }
-      if (status === 401 || status === 403) refusals++;
-      else { setState('unverified'); return; } // 404, 5xx: no verdict
+    const r = await fetch('/api/v1/node/credentials/self', {
+      cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(12000),
+      headers: probeKey ? { api_key: probeKey } : {},
+    });
+    const body = await r.json().catch(() => null);
+    if (probeKey !== getApiKey()) return;
+    if (r.redirected) { setState('unverified'); return; }
+    if (r.status === 429) {
+      const retry = Number(r.headers?.get?.('retry-after'));
+      waitSeconds = Number.isFinite(retry) && retry > 0 ? retry : null;
+      setState('wait');
+      return;
     }
-    setState(refusals > 0 ? 'invalid' : 'unverified');
+    const reason = body?.error?.reason ?? body?.reason;
+    if ((r.status === 401 || r.status === 403) && (reason === 'api-key-not-configured'
+      || /API key not configured/i.test(body?.error?.message ?? ''))) {
+      setState('unconfigured');
+    } else if (r.status === 200 && body?.authenticated === true) {
+      setState(probeKey ? 'authorized' : 'none');
+    } else if ((r.status === 401 && reason === 'unauthorized') || (r.status === 403 && reason === 'invalid.api-key')) {
+      setState(probeKey ? 'invalid' : 'none');
+    } else {
+      setState('unverified');
+    }
   } catch {
     if (probeKey === getApiKey()) setState('unverified');
   }
@@ -185,9 +158,9 @@ const TITLES = {
   unconfigured: CONFIGURE_API_KEY,
   none: 'No api_key set — click to authorize operator actions',
   checking: 'Verifying the api_key…',
-  authorized: 'api_key verified — operator actions enabled',
-  invalid: 'api_key rejected (403) — click to re-enter',
-  unverified: 'api_key set but unverified (status probe unreachable)',
+  authorized: 'api_key verified — permissions depend on its scope',
+  invalid: 'api_key rejected — click to re-enter',
+  unverified: 'The node could not confirm this api_key',
   wait: 'Too many wrong keys from this address. Wait before the next try.',
 };
 

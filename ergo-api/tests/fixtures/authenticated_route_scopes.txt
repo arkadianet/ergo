@@ -11,6 +11,7 @@ GET /api/v1/mining/private-transactions operator
 GET /api/v1/mining/reward-address mining
 GET /api/v1/node/config operator
 GET /api/v1/node/credentials admin
+GET /api/v1/node/credentials/self any
 GET /api/v1/voting/operator-votes operator
 GET /api/v1/wallet-sync/blocks-since wallet
 GET /api/v1/wallet-sync/boxes/{id} wallet

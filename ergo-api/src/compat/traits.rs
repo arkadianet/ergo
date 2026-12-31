@@ -19,6 +19,9 @@ pub enum ChainReadError {
     /// Store could not be read: v1 responds with 503 chain_reader_unavailable.
     #[error("{0}")]
     Unavailable(String),
+    /// The state is readable but constructing this proof requires too many reads.
+    #[error("box proof exceeded the node read limit")]
+    BoxProofReadLimit,
     /// Stored record could not be decoded or encoded: v1 responds with 500.
     #[error("{0}")]
     Corrupt(String),

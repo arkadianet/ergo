@@ -129,6 +129,10 @@ the same scopes. Named keys require a master hash; identifiers are unique
 1..64-character ASCII letters/digits/underscore/hyphen strings. At most 128 keys
 may be configured, with distinct hashes and nonempty scopes.
 
+`GET /api/v1/node/credentials/self` accepts the master key and any active named
+key. It returns only `{"authenticated":true}`. It uses the same limit on wrong
+keys as other protected routes. A revoked key gets the same 401 as a wrong key.
+
 Admin callers can inspect `GET /api/v1/node/credentials` (IDs, scopes and revoked
 flags only) and revoke a named key with
 `DELETE /api/v1/node/credentials/{id}`. HTTP 204 means the revocation ledger was

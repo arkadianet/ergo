@@ -28,7 +28,7 @@ test('the native 409 index gate is a verdict, not a failed lookup', () => {
 });
 
 // ---- 2: the key check fits every scope, cheaply, and trusts only the node ----
-const PROBES = ['/api/v1/node/config', '/api/v1/mining/policy', '/api/v1/wallet/status'];
+const SELF = '/api/v1/node/credentials/self';
 async function check(answers, key = 'k') {
   const asked = [];
   const seen = [];
@@ -48,37 +48,35 @@ async function check(answers, key = 'k') {
   return { state: auth.authState(), asked, seen };
 }
 const refuse = [401, { error: { reason: 'unauthorized', message: 'bad key' } }];
-test('a valid key of any scope is authorized, and 410 wallet_moved counts', async () => {
-  const wallet = [410, { error: { reason: 'wallet_moved' } }];
-  assert.equal((await check({ '/api/v1/wallet/status': wallet, '/api/v1/node/config': refuse, '/api/v1/mining/policy': refuse })).state, 'authorized');
-  const first = await check({ '/api/v1/node/config': [200, {}] });
-  assert.equal(first.state, 'authorized');
-  assert.deepEqual(first.asked, ['/api/v1/node/config']);
-  assert.equal((await check({ '/api/v1/node/config': refuse, '/api/v1/mining/policy': [200, {}] })).state, 'authorized');
-  assert.equal((await check({ '/api/v1/node/config': refuse, '/api/v1/mining/policy': [409, { error: { reason: 'mining_disabled' } }] })).state, 'authorized');
+test('a key of any scope takes a single request with no redirect or caching', async () => {
+  const run = await check({ [SELF]: [200, { authenticated: true }] });
+  assert.equal(run.state, 'authorized');
+  assert.deepEqual(run.asked, [SELF]);
+  assert.ok(run.seen.every((o) => o.redirect === 'error' && o.cache === 'no-store'));
+  assert.deepEqual(run.seen.at(-1).headers, { api_key: 'k' });
 });
-test('a key is wrong only when every probe refused it, with at most three tries', async () => {
-  const all = Object.fromEntries(PROBES.map((p) => [p, refuse]));
-  const wrong = await check(all);
+test('a wrong key takes just one attempt', async () => {
+  const wrong = await check({ [SELF]: refuse });
   assert.equal(wrong.state, 'invalid');
-  assert.equal(wrong.asked.length, 3);
-  assert.equal((await check({ ...all, '/api/v1/mining/policy': [503, {}] })).state, 'unverified');
+  assert.deepEqual(wrong.asked, [SELF]);
 });
 test('a 429 stops the check and tells the user to wait', async () => {
-  const limited = await check({ '/api/v1/node/config': refuse, '/api/v1/mining/policy': [429, { error: 429 }, { headers: { 'retry-after': '42' } }] });
+  const limited = await check({ [SELF]: [429, { error: 429 }, { headers: { 'retry-after': '42' } }] });
   assert.equal(limited.state, 'wait');
-  assert.deepEqual(limited.asked, ['/api/v1/node/config', '/api/v1/mining/policy']);
+  assert.deepEqual(limited.asked, [SELF]);
 });
 test('a node without a key hash is reported as not configured', async () => {
-  assert.equal((await check({ '/api/v1/node/config': [401, { error: { reason: 'unauthorized', message: 'API key not configured: set it' } }] })).state, 'unconfigured');
+  assert.equal((await check({ [SELF]: [401, { error: { reason: 'unauthorized', message: 'API key not configured: set it' } }] })).state, 'unconfigured');
 });
-test('a key is never sent along a redirect, and only the node answers prove it', async () => {
-  const run = await check({ '/api/v1/node/config': [200, {}] });
-  assert.ok(run.seen.every((o) => o.redirect === 'error'));
-  assert.equal((await check({ '/api/v1/node/config': [200, {}, { redirected: true }] })).state, 'unverified');
-  assert.equal((await check({ '/api/v1/node/config': [200, undefined] })).state, 'unverified'); // a login page
-  assert.equal((await check({ '/api/v1/node/config': refuse, '/api/v1/mining/policy': refuse, '/api/v1/wallet/status': [410, undefined] })).state, 'unverified');
-  assert.equal((await check({ '/api/v1/node/config': [410, { error: { reason: 'gone' } }] })).state, 'unverified');
+test('only the expected node response proves the key', async () => {
+  for (const response of [
+    [200, { authenticated: true }, { redirected: true }],
+    [200, undefined], [200, {}], [200, { authenticated: false }], [200, { authenticated: 'true' }],
+    [404, {}], [409, { error: { reason: 'mining_disabled' } }],
+    [410, { error: { reason: 'wallet_moved' } }], [503, {}],
+  ]) {
+    assert.equal((await check({ [SELF]: response })).state, 'unverified');
+  }
   globalThis.fetch = async () => { throw new TypeError('redirect'); };
   await auth.setApiKey('x');
   assert.equal(auth.authState(), 'unverified');

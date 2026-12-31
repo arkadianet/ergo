@@ -483,8 +483,10 @@ impl CommittedSnapshot {
     /// what `UtxoStateReader.generateBatchProofForBoxes` of the Scala node
     /// returns, and it verifies against [`Self::state_root`].
     ///
-    /// Loads only the paths to the boxes. The ids of 32 zero bytes and of 32
-    /// `0xff` bytes are the ends of the key space; no proof exists for them.
+    /// Reads the paths to the boxes and any missing sibling labels. On old
+    /// stores rebuilding labels may exceed the work bound and return
+    /// [`StateError::BoxProofReadLimit`]. The ids of 32 zero bytes and of 32
+    /// `0xff` bytes are the ends of the key space and have no proof.
     pub fn prove_boxes(&self, box_ids: &[[u8; 32]]) -> Result<Vec<u8>, StateError> {
         let (_root, proof, nodes_read) = lazy::prove_within(
             self,

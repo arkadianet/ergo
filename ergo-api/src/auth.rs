@@ -143,6 +143,9 @@ impl ApiSecurity {
     }
 
     pub fn authorize(&self, presented_key: &[u8], method: &str, path: &str, admin: bool) -> bool {
+        if !admin && scopes::accepts_any_scope(method, path) {
+            return self.recognizes(presented_key);
+        }
         if self.verify(presented_key) {
             return true;
         }
