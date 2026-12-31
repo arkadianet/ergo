@@ -217,7 +217,8 @@ pub(super) fn keyed_page<T>(
 /// Build the operator/control router (`node/*`, `network/*`, `mining/*`,
 /// `voting/*`). Three tier layers over one [`OperatorState`]:
 ///
-/// * a **T0** sub-router fronted by the shared [`Governor`] at `CheapRead` (no
+/// * two **T0** sub-routers fronted by the shared [`Governor`] at `CheapRead`
+///   and `HeavyRead` (no
 ///   auth — bounded by the governor, like every other v1 read);
 /// * a **T1** sub-router gated by `require_tier(Tier::Operator)`;
 /// * a **T2** sub-router gated by `require_tier(Tier::Admin)` (loopback-preferred).
@@ -238,13 +239,20 @@ pub fn operator_router(
         // network/*
         .route("/api/v1/network/peers", get(network::peers))
         // mining/*
-        .route("/api/v1/mining/miner-stats", get(mining::miner_stats))
         .route("/api/v1/mining/status", get(mining::status))
         // voting/*
         .route("/api/v1/voting/votes", get(voting::votes))
-        .route("/api/v1/voting/history", get(voting::history))
         .route_layer(axum::middleware::from_fn_with_state(
             governor.state(RouteClass::CheapRead),
+            governor_mw,
+        ));
+
+    // Public too, but these read the whole of their history.
+    let heavy: Router<OperatorState> = Router::new()
+        .route("/api/v1/mining/miner-stats", get(mining::miner_stats))
+        .route("/api/v1/voting/history", get(voting::history))
+        .route_layer(axum::middleware::from_fn_with_state(
+            governor.state(RouteClass::HeavyRead),
             governor_mw,
         ));
 
@@ -322,7 +330,11 @@ pub fn operator_router(
             require_tier,
         ));
 
-    t0.merge(probes).merge(t1).merge(t2).with_state(state)
+    t0.merge(heavy)
+        .merge(probes)
+        .merge(t1)
+        .merge(t2)
+        .with_state(state)
 }
 
 fn control_error(error: crate::operator_control::OperatorControlError) -> Response {

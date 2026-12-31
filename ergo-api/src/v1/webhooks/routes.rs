@@ -95,6 +95,7 @@ where
 
 /// `POST /api/v1/webhooks` body.
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct RegisterRequest {
     url: String,
     channels: Vec<String>,
@@ -106,12 +107,14 @@ pub(crate) struct RegisterRequest {
 
 /// `PATCH /api/v1/webhooks/{id}` body (pause / resume).
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct PatchRequest {
     active: bool,
 }
 
 /// Cursor + limit query for the paginated list endpoints.
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ListQuery {
     limit: Option<u32>,
     cursor: Option<String>,

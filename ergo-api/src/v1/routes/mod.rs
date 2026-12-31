@@ -286,14 +286,6 @@ fn candidate_heights(cursor_h: Option<u32>, order: Order, tip: u32, n: u32) -> V
 
 // ----- shared box/token/address helpers -----------------------------------
 
-/// Offset-alias opaque cursor for the indexed collections. A thin shim over
-/// the offset-based `IndexerQuery`; opaque to clients so a future
-/// stable-seek key can replace it without a wire break.
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-pub(super) struct OffsetCursor {
-    pub off: u32,
-}
-
 /// Parse an unprefixed 64-char hex id to its 32 raw bytes. `None` (wrong
 /// length or non-hex) lets a handler answer the typed `invalid_*` reason before
 /// touching the store.
@@ -349,21 +341,17 @@ pub(super) fn index_page(limit: u32, next: Option<u64>) -> CursorPage {
 /// `boxes`, `tokens`, `addresses`, `mempool`, `stats`, `diagnostics`, `events`
 /// and `indexer` — state-erased for merging.
 ///
-/// Single lookups are `CheapRead`; lists, scans and whole blocks are
-/// `HeavyRead`; building and judging transactions is `Compute`. One shared
-/// [`Governor`] charges them all to the same per-IP budget. No key is needed:
+/// Single lookups are `CheapRead`; lists, scans, passes over the pool, whole
+/// blocks and transactions with their inputs are `HeavyRead`; building, judging
+/// and submitting transactions is `Compute`. What a request reads beyond that
+/// is in [`crate::v1::budget`]. One shared [`Governor`] charges them all to the
+/// same per-IP budget. No key is needed:
 /// the governor bounds these routes, not auth.
 pub fn v1_router(state: V1State, governor: Arc<Governor>) -> Router {
     let cheap: Router<V1State> = Router::new()
         .route("/api/v1/boxes/{box_id}", get(boxes::box_by_id))
         .route("/api/v1/tokens/{token_id}", get(tokens::token_by_id))
         .route("/api/v1/mempool/summary", get(mempool::summary))
-        .route(
-            "/api/v1/mempool/transactions/{tx_id}",
-            get(mempool::transaction_by_id),
-        )
-        .route("/api/v1/mempool/fee-histogram", get(mempool::fee_histogram))
-        .route("/api/v1/mempool/fee-estimate", get(mempool::fee_estimate))
         .route("/api/v1/diagnostics", get(diagnostics::composite))
         .route("/api/v1/diagnostics/reorgs", get(diagnostics::reorgs))
         .route("/api/v1/events", get(crate::v1::realtime::history::events))
@@ -399,9 +387,14 @@ pub fn v1_router(state: V1State, governor: Arc<Governor>) -> Router {
             get(chain::proof_for_tx),
         )
         .route("/api/v1/transactions/{tx_id}", get(transactions::tx_by_id))
-        .route("/api/v1/transactions/submit", post(transactions::submit))
         .route("/api/v1/transactions/{tx_id}/status", get(tx_intel::status))
         .route("/api/v1/mempool/transactions", get(mempool::transactions))
+        .route(
+            "/api/v1/mempool/transactions/{tx_id}",
+            get(mempool::transaction_by_id),
+        )
+        .route("/api/v1/mempool/fee-histogram", get(mempool::fee_histogram))
+        .route("/api/v1/mempool/fee-estimate", get(mempool::fee_estimate))
         .route("/api/v1/boxes/decode", post(decode::decode_off_chain_box))
         .route(
             "/api/v1/boxes/by-address/{address}",
@@ -446,6 +439,7 @@ pub fn v1_router(state: V1State, governor: Arc<Governor>) -> Router {
 
     let compute: Router<V1State> = Router::new()
         .route("/api/v1/transactions/build", post(tx_intel::build))
+        .route("/api/v1/transactions/submit", post(transactions::submit))
         .route_layer(axum::middleware::from_fn_with_state(
             governor.state(RouteClass::Compute),
             governor_mw,
