@@ -37,12 +37,12 @@ The node's own routes outside `/api/v1` did not change.
 
 ### Changed
 
-- **The native API has one address per question.** 148 addresses became 82, 8 of them only for the wallet daemon. Answers that overlapped are now one: `node/sync` for status, tips and progress, `node/info` for version and identity, `node/readiness` for health, `boxes/by-*?state=unspent`, `mempool/transactions` with filters, `network/peers?state=`, `tokens/{token_id}/holders` with all token figures, `script/explain` with cost and structure.
-- **All native answers have one style.** Field names in `snake_case`, amounts as strings, lists as `items` and `page`, one error envelope, and the query names `limit`, `cursor`, `state` and `order`. An unknown query name is an error.
+- **The native API has one address per question.** 148 addresses became 83, 8 of them only for the wallet daemon. Answers that overlapped are now one: `node/sync` for status, tips and progress, `node/info` for version and identity, `node/readiness` for health, `boxes/by-*?state=unspent`, `mempool/transactions` with filters, `network/peers?state=`, `tokens/{token_id}/holders` with all token figures, `script/explain` with cost and structure.
+- **All native answers have one style.** Field names in `snake_case`, amounts as strings, lists as `items` and `page`, one error envelope, and the query names `limit`, `cursor`, `state` and `order`. Every address but the two probes refuses a query name it does not take with `400`; some ignored it.
 - **A block height works wherever a block's header id does**, as in `chain/blocks/1800000`.
 - **The operator's own votes need the API key.** `/api/v1/votes` showed them to everybody.
 - **There is one document for the native API**, `/api-docs/openapi-native.yaml`. The former addresses of its parts lead there.
-- **`POST /api/v1/transactions/check` says everything that is wrong with a transaction.** It takes the usual transaction JSON or `{"bytes": "<hex>"}`, signed or not, and answers all broken rules at once with their place and numbers, by whom a missing input was spent, and for a contract the conditions that are false with their values, such as `OUTPUTS(0).value >= 5000000: 4000000`. What only this node's pool declines is listed apart. A malformed body is refused with the exact place. It replaces `POST /api/v1/transactions/simulate`; before, it took raw bytes and gave one reason. See [checking a transaction](docs/transaction-check.md).
+- **`POST /api/v1/transactions/check` says everything that is wrong with a transaction.** It takes the usual transaction JSON or `{"bytes": "<hex>"}`, signed or not, and answers all broken rules at once with their place and numbers, by whom a missing input was spent, and for a contract the conditions that are false with their values, such as `OUTPUTS(0).value >= 5000000: 4000000`. What only this node's pool declines is listed apart. A malformed body is refused with the exact place. It replaces `POST /api/v1/transactions/simulate`; before, it took raw bytes and gave one reason. It needs the key when `[api.script] require_api_key = true`, as `script/*` does. See [checking a transaction](docs/transaction-check.md).
 - **`ergo-walletd` takes a box for missing only when the node says so.** Any other `404`, such as that of a proxy, is an error, and the daemon asks again. A proxy in front of the node has to pass on `/api/v1/wallet-sync`.
 - **The status of `ergo-walletd` answers at once while the node does not.** `/wallet/status` and `/api/v1/wallet/lifecycle/status` could wait until the requests of a sync pass to the node had failed.
 - **The wallet and scan routes of `ergo-walletd` follow the JSON of the Scala node 6.0.9.** Many had shapes of their own. The native routes under `/api/v1/` and the wallet page are unchanged. What is different:
@@ -57,10 +57,8 @@ The node's own routes outside `/api/v1` did not change.
   Where the daemon differs from the Scala node on purpose is listed in [wallet extraction](docs/wallet-extraction.md#differences-from-the-scala-nodes-wallet-api).
 
 - **Index events in `/api/v1/events` say `caught_up`, as the REST routes do;** it was `caughtUp`. WebSocket channels and webhooks never carried this event.
-- **Lists of `/api/v1` go on after the last row, not at a count of rows.** A block between two pages repeated or hid boxes, transactions and holders, and a box that does not read ended `boxes/storage-rent`.
+- **Lists of `/api/v1` go on after the last row, not at a count of rows.** A block between two pages repeated or hid boxes, transactions and holders.
 - **`stats/difficulty`, `stats/fees` and `stats/supply` with `resolution=hour` or `day` end at the tip** when no start is given. The first two answered blocks of years ago. A page has at most 1,024 points then.
-- **Every address of `/api/v1` refuses a query name it does not take** with `400`, except the two probes. Some ignored it.
-- **`/api/v1/transactions/check` needs the key when `[api.script] require_api_key = true`,** as `script/*` does. For a signed transaction that fails, inputs that were right are no longer evaluated a second time, so the report reaches further within the same `max_cost`.
 - **Large requests cost more of the budget per client.** See [the native API](docs/native-api.md#access).
 
 ### Removed
