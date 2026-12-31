@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender};
 use redb::{Database, ReadableTable};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::store::{
     StateError, CHAIN_INDEX, CHAIN_STATE_META, HEADER_CHAIN_INDEX, HEADER_META, STATE_META,
@@ -596,9 +596,45 @@ const CACHE_BYTES_PER_BATCH_NODE: usize = 2 << 10;
 const BLOCKS_WORTH_WAITING_FOR: usize = 16;
 const MAX_WAIT_FOR_BLOCKS: Duration = Duration::from_millis(500);
 
-/// Rows of the table that held the state tree before 0.20 to remove with one
-/// commit. The 6.3 million of mainnet take about 1,600 commits.
-const OLD_TREE_ROWS_PER_COMMIT: usize = 4_000;
+/// Removes the table that held the state tree before 0.20, a few rows at a
+/// time, while a node at the tip has nothing else to write. A sync would share
+/// the disk with it.
+struct OldTree<'a> {
+    db: &'a Database,
+    left: bool,
+}
+
+impl OldTree<'_> {
+    /// The 6.3 million rows of mainnet take about half an hour.
+    const ROWS: usize = 4_000;
+    const PAUSE: Duration = Duration::from_millis(if cfg!(test) { 5 } else { 1_000 });
+
+    fn is_due(&self, deferred: &DeferredCommits) -> bool {
+        self.left && deferred.tip_blocks() > 0
+    }
+
+    fn remove_some(&mut self, deferred: &DeferredCommits) {
+        let removed = || -> Result<bool, StateError> {
+            let mut txn = crate::begin_write_qr(self.db)?;
+            txn.set_durability(redb::Durability::None)?;
+            let done = crate::tree_files::remove_old_rows(&txn, Self::ROWS)?;
+            txn.commit()?;
+            deferred.mark();
+            Ok(done)
+        };
+        match removed() {
+            Ok(done) => self.left = !done,
+            Err(error) => {
+                // The next start tries again.
+                self.left = false;
+                warn!(%error, "cannot remove the old table of the state tree");
+            }
+        }
+        if !self.left {
+            debug!("the old table of the state tree is gone");
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct PersistFailureContext<'a> {
@@ -992,11 +1028,19 @@ impl PersistPipeline {
         rx: &Receiver<PersistJob>,
         deferred: &DeferredCommits,
         max_nodes: usize,
+        old_tree: &mut OldTree<'_>,
     ) -> Option<Vec<PersistJob>> {
         let first = loop {
-            match rx.recv_timeout(MAX_DEFERRED / 2) {
+            let pause = match old_tree.is_due(deferred) {
+                true => OldTree::PAUSE,
+                false => MAX_DEFERRED / 2,
+            };
+            match rx.recv_timeout(pause) {
                 Ok(job) => break job,
                 Err(RecvTimeoutError::Timeout) if deferred.overdue() => return Some(Vec::new()),
+                Err(RecvTimeoutError::Timeout) if old_tree.is_due(deferred) => {
+                    old_tree.remove_some(deferred);
+                }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return None,
             }
@@ -1037,9 +1081,13 @@ impl PersistPipeline {
         } = options;
         let max_nodes = redb_cache_bytes / CACHE_BYTES_PER_BATCH_NODE;
         let mut committed_heights = None;
+        let mut old_tree = OldTree {
+            db: &db,
+            left: true,
+        };
 
         loop {
-            let Some(mut batch) = Self::next_batch(&rx, &deferred, max_nodes) else {
+            let Some(mut batch) = Self::next_batch(&rx, &deferred, max_nodes, &mut old_tree) else {
                 return;
             };
             if batch.is_empty() {
@@ -1299,8 +1347,6 @@ impl PersistPipeline {
                 .append(block, &nodes)
                 .observe_persist_error(failure_context, "background_persist_batch")?
         };
-        crate::tree_files::remove_old_rows(&write_txn, OLD_TREE_ROWS_PER_COMMIT)
-            .observe_persist_error(failure_context, "background_persist_batch")?;
 
         // 2. UNDO_LOG — one entry per job. Required for rollback granularity:
         //    rollback_to(target) walks undo entries by height, so each block
@@ -1969,7 +2015,7 @@ mod tests {
         let write_txn = db.begin_write().unwrap();
         {
             let wrong_schema: redb::TableDefinition<&str, &str> =
-                redb::TableDefinition::new("avl_nodes");
+                redb::TableDefinition::new("undo_log");
             write_txn.open_table(wrong_schema).unwrap();
         }
         write_txn.commit().unwrap();
@@ -2132,8 +2178,15 @@ mod tests {
             tx.send(job).unwrap();
         }
         let deferred = DeferredCommits::default();
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::create(dir.path().join("batch.redb")).unwrap();
         let batch = |max_nodes| {
-            let jobs = PersistPipeline::next_batch(&rx, &deferred, max_nodes).unwrap();
+            let mut old_tree = OldTree {
+                db: &db,
+                left: false,
+            };
+            let jobs =
+                PersistPipeline::next_batch(&rx, &deferred, max_nodes, &mut old_tree).unwrap();
             jobs.iter().map(|job| job.height).collect::<Vec<_>>()
         };
         assert_eq!(batch(0), [1]);

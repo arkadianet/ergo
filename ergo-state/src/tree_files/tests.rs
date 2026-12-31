@@ -633,7 +633,7 @@ fn an_old_directory_is_converted_once_and_then_refused_by_old_versions() {
     let peek = StateStore::peek(&path).unwrap();
     assert_eq!(peek.state_type.as_deref(), Some("utxo"));
 
-    // The undo data is still there, and new blocks empty the old table.
+    // The undo data is still there. A node at the tip empties the old table.
     let mut store = StateStore::open(&path).unwrap();
     store.enable_persist_pipeline(4).unwrap();
     store.rollback_to(50).unwrap();
@@ -644,11 +644,18 @@ fn an_old_directory_is_converted_once_and_then_refused_by_old_versions() {
         apply(&mut store, height, 3, model.next(height, 3));
     }
     store.flush_persist_pipeline().unwrap();
-    let txn = store.db_arc().begin_read().unwrap();
-    assert!(matches!(
-        txn.open_table(AVL_NODES),
-        Err(redb::TableError::TableDoesNotExist(_))
-    ));
+    let has_table = |store: &StateStore| {
+        let txn = store.db_arc().begin_read().unwrap();
+        txn.open_table(AVL_NODES).is_ok()
+    };
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(has_table(&store), "a sync leaves it alone");
+    store.set_ibd_mode(false, 8).unwrap();
+    let begin = Instant::now();
+    while has_table(&store) {
+        assert!(begin.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert_eq!(computed_root(&store).0, 55);
 }
 

@@ -129,6 +129,7 @@ before 0.20 compare this text with `utxo` before they write anything, refuse to
 start and show it. Their `backup`, `doctor` and similar commands refuse the
 directory too. To return to an older version, restore a backup that it made.
 
-The old table is emptied after that, 4,000 rows with each commit, which takes
-about 1,600 commits. `state.redb` does not get smaller. The 1.7 GB become free
-pages inside it, and the next blocks use them before the file grows again.
+The old table stays during a sync. Once the node is at the tip, it removes 4,000
+rows in each second in which it has no block to write, which takes about half an
+hour. `state.redb` does not get smaller. The 1.7 GB become free pages inside it,
+and the next blocks use them before the file grows again.
