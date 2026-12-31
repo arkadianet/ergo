@@ -72,6 +72,7 @@ ergo-state = { workspace = true, features = ["test-helpers"] }
 ergo-mining = { workspace = true }
 ergo-mempool = { workspace = true }
 bincode = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 
 [[test]]
 name = "it"

@@ -13,7 +13,7 @@ function answer(status, body, headers = {}) {
 }
 
 test('a polled read waits as long as a 429 says; a lookup does not', async () => {
-  const asked = answer(429, { reason: 'rate-limited' }, { 'retry-after': '60' });
+  const asked = answer(429, { error: { reason: 'rate_limited' } }, { 'retry-after': '60' });
   assert.equal(await api.indexedHeight(), null);
   assert.equal(await api.indexedHeight(), null);
   assert.deepEqual(asked, ['/blockchain/indexedHeight']);
@@ -21,12 +21,12 @@ test('a polled read waits as long as a 429 says; a lookup does not', async () =>
   // Another route has its own answer to wait for.
   await api.emissionAt(1);
   assert.equal(asked.length, 2);
-  await assert.rejects(lookupJson('/blockchain/indexedHeight'), { status: 429, message: 'rate-limited' });
+  await assert.rejects(lookupJson('/blockchain/indexedHeight'), { status: 429, message: 'rate_limited' });
   assert.equal(asked.length, 3);
 });
 
 test('an index status the reader asked for is sent in spite of the wait', async () => {
-  answer(429, { reason: 'rate-limited' }, { 'retry-after': '60' });
+  answer(429, { error: { reason: 'rate_limited' } }, { 'retry-after': '60' });
   await api.indexedHeight(true);
   const asked = answer(200, { status: 'caughtUp' });
   assert.equal(await api.indexedHeight(), null);
@@ -36,20 +36,20 @@ test('an index status the reader asked for is sent in spite of the wait', async 
 });
 
 test('an operator key ends the wait of polled reads and the note about it', async () => {
-  answer(429, { reason: 'rate-limited' }, { 'retry-after': '300' });
-  await api.tip();
+  answer(429, { error: { reason: 'rate_limited' } }, { 'retry-after': '300' });
+  await api.sync();
   key = 'operator-key';
   assert.equal(requestsLimited(), false);
   // A refusal that was on its way when the key was entered says nothing about it.
   let refuse;
   globalThis.fetch = () => new Promise((resolve) => { refuse = () => resolve(new Response('{}', { status: 429, headers: { 'retry-after': '300' } })); });
   key = null;
-  const late = lookupJson('/api/v1/tip').catch(() => null);
+  const late = lookupJson('/api/v1/node/sync').catch(() => null);
   key = 'operator-key';
   refuse();
   await late;
   const asked = answer(200, { best_full_block: null });
-  assert.deepEqual(await api.tip(), { best_full_block: null });
+  assert.deepEqual(await api.sync(), { best_full_block: null });
   assert.equal(asked.length, 1);
   key = null;
 });
@@ -65,12 +65,12 @@ test('an answer ends the wait, and an old refusal is not reported for ever', () 
 });
 
 test('storage-rent pages report the limit instead of a failure', async () => {
-  answer(429, { reason: 'rate-limited' }, { 'retry-after': '1' });
-  assert.equal((await api.storageRentMatures(1, 2, 0, 10)).status, 429);
+  answer(429, { error: { reason: 'rate_limited' } }, { 'retry-after': '1' });
+  assert.equal((await api.storageRentMatures(1, 2, null, 10)).status, 429);
 });
 
 test('a failed status read rejects with its code', async () => {
-  answer(500, { reason: 'internal-error' });
+  answer(500, { error: { reason: 'internal_error' } });
   await assert.rejects(api.status(), { status: 500 });
   // A proxy or another program that has no such route is not a node.
   answer(404, { reason: 'not-found' });
@@ -78,7 +78,7 @@ test('a failed status read rejects with its code', async () => {
 });
 
 test('a node without a search index is not asked about it on every tick', async () => {
-  const asked = answer(404, { error: 404 });
+  const asked = answer(409, { error: { reason: 'indexer_disabled' } });
   assert.equal(await api.indexerStatus(), null);
   assert.equal(await api.indexerStatus(), null);
   assert.deepEqual(asked, ['/api/v1/indexer/status']);

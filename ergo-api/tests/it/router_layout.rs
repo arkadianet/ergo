@@ -21,7 +21,7 @@ use ergo_api::compat::types::{
     ScalaFullBlock, ScalaHeader, ScalaInfo, ScalaMerkleProof, ScalaOutput, ScalaPeer,
     ScalaPeersStatus, ScalaPowSolutions, ScalaSyncInfoEntry, ScalaTrackInfo, ScalaTransaction,
 };
-use ergo_api::server::{native_openapi_yaml, router, rust_openapi_yaml};
+use ergo_api::server::{native_openapi_yaml, router};
 use ergo_api::traits::NodeReadState;
 use ergo_api::types::{
     ApiFullBlockRef, ApiHeaderRef, ApiHealth, ApiInfo, ApiMempoolSummary, ApiMempoolTransaction,
@@ -884,7 +884,7 @@ async fn merged_router_serves_both_surfaces_with_distinct_dtos() {
         ergo_ser::address::NetworkPrefix::Mainnet,
     );
 
-    let (s1, v1) = json_get(app.clone(), "/api/v1/info").await;
+    let (s1, v1) = json_get(app.clone(), "/api/v1/node/info").await;
     assert_eq!(s1, StatusCode::OK);
     let o1 = v1.as_object().expect("operator /info is an object");
     assert!(o1.contains_key("agent_name"), "operator surface");
@@ -918,7 +918,7 @@ async fn bare_info_is_404_when_compat_disabled() {
     assert_eq!(
         s,
         StatusCode::NOT_FOUND,
-        "without compat, /info must not alias to /api/v1/info",
+        "without compat, /info must not alias to /api/v1/node/info",
     );
 }
 
@@ -1006,32 +1006,38 @@ async fn api_docs_present_only_scala_and_rust_api_families() {
     assert!(scala_swagger.contains("<title>ergo-rust-node — Scala API Swagger</title>"));
     assert!(scala_swagger.contains("<strong>Scala API:</strong>"));
 
-    for path in ["/swagger/native", "/swagger/v1"] {
-        let rust_swagger = text_get(app.clone(), path).await;
-        assert!(
-            rust_swagger.contains("<title>ergo-rust-node — RUST API Swagger</title>"),
-            "{path} must use the RUST API title"
-        );
-        assert!(
-            rust_swagger.contains("<strong>RUST API:</strong>"),
-            "{path} must use the RUST API heading"
-        );
-        assert!(!rust_swagger.contains("Native API"));
-        assert!(!rust_swagger.contains("<strong>v1 API:</strong>"));
+    for (former, now) in [
+        ("/swagger/v1", "/swagger/native"),
+        (
+            "/api-docs/openapi-rust.yaml",
+            "/api-docs/openapi-native.yaml",
+        ),
+        ("/api-docs/openapi-v1.json", "/api-docs/openapi-native.json"),
+    ] {
+        let request = Request::builder().uri(former).body(Body::empty()).unwrap();
+        let answer = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(answer.status(), StatusCode::PERMANENT_REDIRECT, "{former}");
+        assert_eq!(answer.headers()["location"], now, "{former}");
     }
+    let rust_swagger = text_get(app.clone(), "/swagger/native").await;
+    assert!(
+        rust_swagger.contains("<title>ergo-rust-node — RUST API Swagger</title>"),
+        "the native Swagger page keeps its title"
+    );
+    assert!(
+        rust_swagger.contains("<strong>RUST API:</strong>"),
+        "the native Swagger page keeps its heading"
+    );
+    assert!(!rust_swagger.contains("Native API"));
+    assert!(!rust_swagger.contains("<strong>v1 API:</strong>"));
 
     let scala_spec = text_get(app.clone(), "/api-docs/openapi-scala.yaml").await;
     assert!(scala_spec.contains("title: Ergo Node — Scala API"));
 
     let native_spec = text_get(app.clone(), "/api-docs/openapi-native.yaml").await;
     assert_eq!(native_spec, native_openapi_yaml());
-    let v1_spec = text_get(app.clone(), "/api-docs/openapi-v1.yaml").await;
-    assert_eq!(v1_spec, ergo_api::v1::openapi::v1_openapi_yaml());
-
-    let rust_yaml = text_get(app.clone(), "/api-docs/openapi-rust.yaml").await;
-    assert_eq!(rust_yaml, rust_openapi_yaml());
-    assert!(rust_yaml.contains("title: Ergo Rust Node — RUST API"));
-    let rust_json = text_get(app, "/api-docs/openapi-rust.json").await;
+    assert!(native_spec.contains("title: Ergo Rust Node — RUST API"));
+    let rust_json = text_get(app, "/api-docs/openapi-native.json").await;
     let rust_json: serde_json::Value = serde_json::from_str(&rust_json).unwrap();
     assert_eq!(rust_json["info"]["title"], "Ergo Rust Node — RUST API");
 }
@@ -1049,9 +1055,9 @@ async fn served_openapi_yaml_has_no_private_number_mappings() {
 
     let mut malformed_specs = Vec::new();
     for path in [
-        "/api-docs/openapi-v1.yaml",
         "/api-docs/openapi-native.yaml",
-        "/api-docs/openapi-rust.yaml",
+        "/api-docs/openapi-native.yaml",
+        "/api-docs/openapi-native.yaml",
     ] {
         let yaml = text_get(app.clone(), path).await;
         if yaml.contains("serde_json::private") {
@@ -1076,16 +1082,11 @@ async fn canonical_family_docs_are_unified_and_disjoint() {
     );
 
     let rust_native = text_get(app.clone(), "/swagger/native").await;
-    let rust_v1 = text_get(app.clone(), "/swagger/v1").await;
-    assert_eq!(
-        rust_native, rust_v1,
-        "both compatibility URLs must serve the same RUST API page"
-    );
-    assert!(rust_native.contains(r#"url: "/api-docs/openapi-rust.yaml""#));
+    assert!(rust_native.contains(r#"url: "/api-docs/openapi-native.yaml""#));
 
-    let rust_spec = text_get(app.clone(), "/api-docs/openapi-rust.yaml").await;
+    let rust_spec = text_get(app.clone(), "/api-docs/openapi-native.yaml").await;
     assert!(rust_spec.contains("title: Ergo Rust Node — RUST API"));
-    assert!(rust_spec.contains("/api/v1/info:"));
+    assert!(rust_spec.contains("/api/v1/node/info:"));
     assert!(rust_spec.contains("/api/v1/chain/blocks:"));
     assert!(rust_spec.contains("/blockchain/storageRent/eligibleAt/{height}:"));
 
@@ -2493,7 +2494,7 @@ async fn utxo_with_pool_by_ids_404s_when_compat_disabled() {
 // ---- /utxo/* mode-aware predicate (Mode 5 digest backend) ----------
 
 /// Build the compat app with the digest backend's
-/// `utxo_reads_supported = false`. The seven `/utxo/*` Scala routes
+/// `utxo_reads_supported = false`. The eight `/utxo/*` Scala routes
 /// are replaced with a single wildcard returning
 /// 503 + Scala-parity body.
 fn build_compat_app_digest_backend() -> axum::Router {
@@ -2554,6 +2555,15 @@ async fn utxo_with_pool_by_ids_returns_503_under_digest_backend() {
     .await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(v.get("error").and_then(|x| x.as_u64()), Some(503));
+}
+
+#[tokio::test]
+async fn utxo_box_proofs_return_503_under_digest_backend() {
+    let path = "/utxo/getBoxesBinaryProof";
+    let body = serde_json::json!([]);
+    let (s, v) = json_post(build_compat_app_digest_backend(), path, &body).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(v["error"], 503);
 }
 
 #[tokio::test]
@@ -2688,9 +2698,9 @@ async fn served_openapi_yaml_has_no_duplicate_keys() {
     for path in [
         "/api-docs/openapi.yaml",
         "/api-docs/openapi-scala.yaml",
-        "/api-docs/openapi-rust.yaml",
         "/api-docs/openapi-native.yaml",
-        "/api-docs/openapi-v1.yaml",
+        "/api-docs/openapi-native.yaml",
+        "/api-docs/openapi-native.yaml",
     ] {
         let yaml = text_get(app.clone(), path).await;
         // A YAML mapping value rejects duplicate keys, like Swagger UI's

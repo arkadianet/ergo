@@ -17,17 +17,16 @@ pub(super) const LARGE_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 /// Routes, and all below them, that take transactions, blocks, scripts or as
 /// many header ids as `[api] max_blocks_per_request` allows.
-const LARGE_BODY_ROUTES: [&str; 11] = [
+const LARGE_BODY_ROUTES: [&str; 10] = [
     "/transactions",
     "/blocks",
     "/blockchain/block",
     "/mining",
     "/api/v1/transactions",
-    "/api/v1/mempool",
     "/api/v1/chain",
+    "/api/v1/wallet-sync",
     "/api/v1/mining",
     "/api/v1/script",
-    "/api/v1/batch",
     "/api/v1/boxes/decode",
 ];
 
@@ -74,14 +73,14 @@ mod tests {
             .route("/blocks", length())
             .route("/blocks/headerIds", length())
             .route("/transactions/unconfirmed/byErgoTree", length())
-            .route("/api/v1/chain/spending-context", own)
+            .route("/api/v1/wallet-sync/spending-context", own)
             .layer(axum::middleware::from_fn(limit_body));
         for (path, limit) in [
             ("/blockchain/tokens", ORDINARY_BODY_BYTES),
             ("/blocks", LARGE_BODY_BYTES),
             ("/blocks/headerIds", LARGE_BODY_BYTES),
             ("/transactions/unconfirmed/byErgoTree", ORDINARY_BODY_BYTES),
-            ("/api/v1/chain/spending-context", 3 * 1024 * 1024),
+            ("/api/v1/wallet-sync/spending-context", 3 * 1024 * 1024),
         ] {
             for (size, expected) in [
                 (limit, StatusCode::OK),

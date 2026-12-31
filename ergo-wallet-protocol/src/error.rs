@@ -158,23 +158,14 @@ impl WalletErrorSurface {
                 WalletAdminError::ShuttingDown
                 | WalletAdminError::NodeUnavailable(_)
                 | WalletAdminError::SubmissionUnanswered(_) => 503,
-                WalletAdminError::ScanInvalidated => 409,
-                WalletAdminError::WrongPassword => 401,
-                WalletAdminError::StaleChainTip(_) | WalletAdminError::RescanUnavailable(_) => 409,
+                // No counterpart in the Scala node: its wallet never refuses for
+                // these.
+                WalletAdminError::ScanInvalidated | WalletAdminError::StaleChainTip(_) => 409,
+                WalletAdminError::RateLimited => 429,
                 WalletAdminError::Internal(_) => 500,
                 WalletAdminError::Forbidden(_) | WalletAdminError::SensitiveOpDisabled => 403,
-                WalletAdminError::AddressNotTracked
-                | WalletAdminError::BoxNotFound
-                | WalletAdminError::BoxNotFoundIncompletePool
-                | WalletAdminError::TxNotFound => 404,
-                WalletAdminError::RateLimited => 429,
-                WalletAdminError::UnsupportedScript
-                | WalletAdminError::MissingSecret
-                | WalletAdminError::UnsupportedIntent
-                | WalletAdminError::ReemissionObligationUnmet(_)
-                | WalletAdminError::InsufficientFunds(_)
-                | WalletAdminError::ReemissionSpendNotAllowed(_)
-                | WalletAdminError::TokenBurnNotAllowed(_) => 422,
+                WalletAdminError::AddressNotTracked | WalletAdminError::TxNotFound => 404,
+                // Everything the caller or the state of the wallet causes.
                 _ => 400,
             },
             Self::NativeV1 => match error {
@@ -368,7 +359,11 @@ mod tests {
             let plain = surface.map(&WalletAdminError::BoxNotFound);
             let noted = surface.map(&WalletAdminError::BoxNotFoundIncompletePool);
             assert_eq!((noted.status, noted.reason), (plain.status, plain.reason));
-            assert_eq!((plain.status, plain.detail), (404, None));
+            let not_found = match surface {
+                WalletErrorSurface::Scala => 400,
+                WalletErrorSurface::NativeV1 => 404,
+            };
+            assert_eq!((plain.status, plain.detail), (not_found, None));
             assert_eq!(noted.detail.as_deref(), Some(INCOMPLETE_POOL_NOTE));
         }
         assert_eq!(

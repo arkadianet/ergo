@@ -984,7 +984,6 @@ pub async fn tick(ctx: &mut WalletEngine) -> Result<(), WalletAdminError> {
                         .await
                     {
                         Ok(()) => {}
-                        Err(error) if error.reason == "not_found" => {}
                         Err(error) => {
                             record.job.detail = error.detail.or(Some(error.reason));
                             save(ctx.store.as_ref(), job_id, &record)?;

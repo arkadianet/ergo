@@ -16,29 +16,29 @@ export class ActivityBuffer {
     this.gap = false; this.restarted = false; this.trimmed = false;
   }
   ingest(page) {
-    if (!page || typeof page.sessionId !== 'string' || !page.sessionId ||
-      !decimal(page.nextSeq) || !decimal(page.latestSeq) || !decimal(page.oldestSeq) || !decimal(page.droppedTotal) ||
-      !Array.isArray(page.records) || page.records.length > 500 ||
-      BigInt(page.nextSeq) > BigInt(page.latestSeq) ||
-      page.records.some(r => !r || !decimal(r.seq) || typeof r.message !== 'string' || typeof r.target !== 'string' ||
-        !['INFO', 'WARN', 'ERROR'].includes(r.level) || !Number.isSafeInteger(r.unixMs) || r.unixMs < 0 || r.unixMs > 8640000000000000 ||
-        !r.fields || typeof r.fields !== 'object' || Array.isArray(r.fields) || BigInt(r.seq) > BigInt(page.nextSeq))) {
+    if (!page || typeof page.session_id !== 'string' || !page.session_id ||
+      !decimal(page.next_seq) || !decimal(page.latest_seq) || !decimal(page.oldest_seq) || !decimal(page.dropped_total) ||
+      !Array.isArray(page.items) || page.items.length > 500 ||
+      BigInt(page.next_seq) > BigInt(page.latest_seq) ||
+      page.items.some(r => !r || !decimal(r.seq) || typeof r.message !== 'string' || typeof r.target !== 'string' ||
+        !['INFO', 'WARN', 'ERROR'].includes(r.level) || !Number.isSafeInteger(r.unix_ms) || r.unix_ms < 0 || r.unix_ms > 8640000000000000 ||
+        !r.fields || typeof r.fields !== 'object' || Array.isArray(r.fields) || BigInt(r.seq) > BigInt(page.next_seq))) {
       throw new Error('The node returned an invalid activity page. Retained evidence has not been replaced.');
     }
-    const changed = this.session && this.session !== page.sessionId;
+    const changed = this.session && this.session !== page.session_id;
     if (changed || page.reset) {
       this.records = []; this.cursor = '0'; this.gap = false; this.trimmed = false;
       this.restarted = true;
     }
     // A late/replayed page must never wind the cursor backwards.
-    if (!changed && !page.reset && BigInt(page.nextSeq) < BigInt(this.cursor)) return 0;
-    this.session = page.sessionId;
+    if (!changed && !page.reset && BigInt(page.next_seq) < BigInt(this.cursor)) return 0;
+    this.session = page.session_id;
     const seen = new Set(this.records.map(r => r.seq));
-    const fresh = page.records.filter(r => !seen.has(r.seq) && seen.add(r.seq));
+    const fresh = page.items.filter(r => !seen.has(r.seq) && seen.add(r.seq));
     this.records = [...this.records, ...fresh].sort(compare);
     this.gap ||= !!page.gap;
-    this.cursor = page.nextSeq;
-    this.meta = { ...page, records: undefined };
+    this.cursor = page.next_seq;
+    this.meta = { ...page, items: undefined };
     // Bound browser memory independently of server retention and pagination.
     let bytes = 0;
     let start = this.records.length;
@@ -100,11 +100,11 @@ export function groupRecords(records) {
     let group = latest.get(key);
     // Never merge across a backwards wall clock or a lifecycle transition.
     if (!group || description.state !== 'recorded' || record.truncated || group.truncated ||
-      record.unixMs < group.last || record.unixMs - group.first > GROUP_WINDOW_MS) {
-      group = { ...description, id: record.seq, first: record.unixMs, last: record.unixMs, lastSeq: record.seq, records: [], truncated: !!record.truncated };
+      record.unix_ms < group.last || record.unix_ms - group.first > GROUP_WINDOW_MS) {
+      group = { ...description, id: record.seq, first: record.unix_ms, last: record.unix_ms, lastSeq: record.seq, records: [], truncated: !!record.truncated };
       groups.push(group); latest.set(key, group);
     }
-    group.records.push(record); group.last = record.unixMs; group.lastSeq = record.seq;
+    group.records.push(record); group.last = record.unix_ms; group.lastSeq = record.seq;
   }
   return groups.sort((a, b) => BigInt(a.lastSeq) > BigInt(b.lastSeq) ? -1 : 1);
 }
@@ -117,7 +117,7 @@ export function filterRecords(records, filters, now = Date.now()) {
     return (!filters.level || (filters.level === 'highlights' ? d.level !== 'INFO' || d.state === 'recovered' : filters.level === 'attention' ? d.level !== 'INFO' : d.level === filters.level)) &&
       (!filters.subsystem || d.subsystem === filters.subsystem) &&
       (filters.routine || !d.routine) &&
-      (!minutes || record.unixMs >= now - minutes * 60000) &&
+      (!minutes || record.unix_ms >= now - minutes * 60000) &&
       (!query || `${d.title} ${d.code} ${record.target} ${JSON.stringify(record.fields)}`.toLowerCase().includes(query));
   });
 }
@@ -134,7 +134,7 @@ export function currentIssues(status, indexer, stall = status?.sync_state === 's
   if (blockRejectionState(status) === 'unresolved') add('rejection', 'Block rejection needs review', status.last_block_apply_error.reason || 'The applied chain has not advanced beyond the rejected height.', 'Inspect the rejected block and its reason. Recovery requires applied blocks beyond the rejected height.');
   if (!isConnecting(status) && (status.peer_count === 0 || status.sync_state === 'disconnected')) add('network', 'No peer connections', 'The node cannot follow the network without connected peers.', 'Check the Peers page, network connectivity and configured peer addresses.', 'warn');
   if (stall === 'stopped') add('sync', 'Chain sync has stalled', 'No recent sync progress has been seen.', 'Check peer connectivity and block-processing warnings.', 'warn');
-  if (indexer?.status === 'halted') add('index', 'Search indexing is halted', indexer.haltReason || 'Chain search may be incomplete.', 'Inspect index errors and repair state. Block sync and indexing recover separately.');
+  if (indexer?.status === 'halted') add('index', 'Search indexing is halted', indexer.halt_reason || 'Chain search may be incomplete.', 'Inspect index errors and repair state. Block sync and indexing recover separately.');
   if (indexer?.repair?.pending) add('repair', 'Search index repair is running', 'Indexed results may be incomplete while repair is pending.', 'Watch index progress and retain any repair errors.', 'warn');
   if (indexer?.repair?.skipped > 0) add('skipped', 'Index repair skipped entries', `${indexer.repair.skipped} boxes were skipped.`, 'Inspect index diagnostics before relying on complete search results.', 'warn');
   return issues;

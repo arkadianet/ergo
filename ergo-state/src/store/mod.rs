@@ -317,7 +317,7 @@ pub(crate) const MODE2_TRUST_FIRST_EPOCH_KEY: &str = "mode2_trust_first_epoch";
 /// from `MODE2_TRUST_FIRST_EPOCH_KEY` (which arms the first
 /// post-install voting-epoch validation reconcile and is consumed
 /// at that block). The marker survives every subsequent
-/// reorg / reopen / archive-flag toggle so the `/api/v1/identity`
+/// reorg / reopen / archive-flag toggle so the `/api/v1/node/info`
 /// projection can distinguish a real UTXO-snapshot install from a
 /// store that was archive-then-pruned and now happens to have
 /// `sentinel > 1`. Without this marker, the BootstrapKind heuristic
@@ -1508,7 +1508,7 @@ impl StateStore {
             // Persistent UTXO-bootstrap provenance marker. One
             // byte, never cleared. Distinguishes a true Mode 2
             // install from a Mode 3 archive-then-pruned restart
-            // for /api/v1/identity projection downstream.
+            // for /api/v1/node/info projection downstream.
             meta_table.insert(UTXO_BOOTSTRAP_INSTALLED_V1_KEY, &[1u8][..])?;
 
             // Persist the staged chain_state. Headers up to
@@ -2660,7 +2660,7 @@ impl StateStore {
     /// `true` iff `install_snapshot_state` ever committed a snapshot
     /// to this store. Distinguishes a true Mode 2 install from a
     /// Mode 3 archive-then-pruned restart at boot — used to refine
-    /// the `/api/v1/identity` mode label and nothing else (storage
+    /// the `/api/v1/node/info` mode label and nothing else (storage
     /// gates fire on the sentinel, not the marker).
     pub fn was_utxo_bootstrapped(&self) -> Result<bool, StateError> {
         let read_txn = self.db.begin_read()?;

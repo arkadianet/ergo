@@ -892,6 +892,20 @@ impl IndexerStore {
         dir: ergo_indexer_types::SortDir,
         max_rows: u32,
     ) -> Result<(Vec<ergo_indexer_types::StorageRentEligibleDto>, u64), IndexerError> {
+        self.read_storage_rent_after(height_lo, height_hi, None, page, dir, max_rows)
+    }
+
+    /// As [`Self::read_storage_rent_page`], with the page counted from the row
+    /// `after` (creation height, global index). The total is that of the range.
+    pub fn read_storage_rent_after(
+        &self,
+        height_lo: u32,
+        height_hi: u32,
+        after: Option<(u32, i64)>,
+        page: ergo_indexer_types::Page,
+        dir: ergo_indexer_types::SortDir,
+        max_rows: u32,
+    ) -> Result<(Vec<ergo_indexer_types::StorageRentEligibleDto>, u64), IndexerError> {
         use ergo_indexer_types::{SortDir, StorageRentEligibleDto};
         if height_lo > height_hi {
             return Ok((Vec::new(), 0));
@@ -906,6 +920,7 @@ impl IndexerStore {
         let wanted = u64::from(page.offset)..u64::from(page.offset) + u64::from(page.limit);
         let mut rows = Vec::new();
         let mut total = 0u64;
+        let mut following = 0u64;
         while let Some(entry) = match dir {
             SortDir::Asc => range.next(),
             SortDir::Desc => range.next_back(),
@@ -914,8 +929,13 @@ impl IndexerStore {
                 return Err(IndexerError::ScanLimitExceeded);
             }
             let (key, value) = entry?;
-            if wanted.contains(&total) {
-                let (creation_height, global_box_index) = key.value();
+            total += 1;
+            let key = key.value();
+            if after.is_some_and(|after| !dir.follows(&key, &after)) {
+                continue;
+            }
+            if wanted.contains(&following) {
+                let (creation_height, global_box_index) = key;
                 let (box_id, box_value, box_bytes_len) = storage_rent::decode_value(value.value())?;
                 rows.push(StorageRentEligibleDto {
                     creation_height,
@@ -925,7 +945,7 @@ impl IndexerStore {
                     box_bytes_len,
                 });
             }
-            total += 1;
+            following += 1;
         }
         Ok((rows, total))
     }

@@ -6,12 +6,15 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use ergo_indexer_types::{IndexerQuery, TokenId};
 
+use super::routes::dto::V1BlockSummary;
 use super::routes::{FeesPoint, HolderScan};
 
 /// Fee points kept: about two and a half full spans of the series at a few
 /// hundred bytes each.
 const MAX_FEE_POINTS: usize = 8_192;
 /// Holder rankings kept. One can list 50,000 addresses.
+/// Block summaries kept; a page of `chain/blocks` has at most 200.
+const MAX_BLOCK_SUMMARIES: usize = 512;
 const MAX_HOLDER_SCANS: usize = 4;
 
 /// What the index held when a result was computed. A new block changes it.
@@ -22,15 +25,55 @@ struct IndexState {
     txs: u64,
 }
 
-#[derive(Default)]
-struct FeePoints {
-    by_header: HashMap<String, FeesPoint>,
+/// Values that never change for a header id, the oldest dropped first.
+struct ByHeader<T> {
+    by_header: HashMap<String, T>,
     oldest_first: VecDeque<String>,
+}
+
+impl<T> Default for ByHeader<T> {
+    fn default() -> Self {
+        Self {
+            by_header: HashMap::new(),
+            oldest_first: VecDeque::new(),
+        }
+    }
+}
+
+/// The value kept for `header_id`, else what `compute` finds.
+fn kept_or<T: Clone, E>(
+    kept: &Mutex<ByHeader<T>>,
+    most: usize,
+    header_id: &str,
+    compute: impl FnOnce() -> Result<Option<T>, E>,
+) -> Result<Option<T>, E> {
+    if let Some(value) = lock(kept).by_header.get(header_id) {
+        return Ok(Some(value.clone()));
+    }
+    let value = compute()?;
+    if let Some(value) = &value {
+        let mut kept = lock(kept);
+        if kept
+            .by_header
+            .insert(header_id.to_owned(), value.clone())
+            .is_none()
+        {
+            kept.oldest_first.push_back(header_id.to_owned());
+        }
+        while kept.by_header.len() > most {
+            let Some(oldest) = kept.oldest_first.pop_front() else {
+                break;
+            };
+            kept.by_header.remove(&oldest);
+        }
+    }
+    Ok(value)
 }
 
 #[derive(Default)]
 pub(crate) struct SharedResults {
-    fees: Mutex<FeePoints>,
+    fees: Mutex<ByHeader<FeesPoint>>,
+    summaries: Mutex<ByHeader<V1BlockSummary>>,
     holders: Mutex<VecDeque<(TokenId, IndexState, Arc<HolderScan>)>>,
 }
 
@@ -45,27 +88,16 @@ impl SharedResults {
         header_id: &str,
         compute: impl FnOnce() -> Result<Option<FeesPoint>, E>,
     ) -> Result<Option<FeesPoint>, E> {
-        if let Some(point) = lock(&self.fees).by_header.get(header_id) {
-            return Ok(Some(point.clone()));
-        }
-        let point = compute()?;
-        if let Some(point) = &point {
-            let mut fees = lock(&self.fees);
-            if fees
-                .by_header
-                .insert(header_id.to_owned(), point.clone())
-                .is_none()
-            {
-                fees.oldest_first.push_back(header_id.to_owned());
-            }
-            while fees.by_header.len() > MAX_FEE_POINTS {
-                let Some(oldest) = fees.oldest_first.pop_front() else {
-                    break;
-                };
-                fees.by_header.remove(&oldest);
-            }
-        }
-        Ok(point)
+        kept_or(&self.fees, MAX_FEE_POINTS, header_id, compute)
+    }
+
+    /// The summary of a block, which its header id fixes.
+    pub(crate) fn summary_of<E>(
+        &self,
+        header_id: &str,
+        compute: impl FnOnce() -> Result<Option<V1BlockSummary>, E>,
+    ) -> Result<Option<V1BlockSummary>, E> {
+        kept_or(&self.summaries, MAX_BLOCK_SUMMARIES, header_id, compute)
     }
 
     /// The holders of a token, computed once for each state of the index.

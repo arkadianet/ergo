@@ -1132,3 +1132,163 @@ fn a_page_over_the_cap_at_one_block_is_terminal_whatever_the_client_reports() {
     assert!(error.to_string().contains("4096-byte"), "{error}");
     assert_eq!(chain.calls.load(Ordering::SeqCst), 1, "no retry");
 }
+
+/// Sync a new wallet against a node whose tip is at 5 and that gives `answer`
+/// for the blocks. Returns the error of the pass, the state it left and what the
+/// status names as the fault, then those of a pass with the node in order.
+fn pass_with(answer: (u16, String)) -> (SyncError, RescanState, Option<String>, bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(RedbWalletStore::open_standalone(dir.path().join("wallet.redb")).unwrap());
+    let in_order = Arc::new(AtomicBool::new(false));
+    let node = in_order.clone();
+    let (url, _) = crate::http_client::serve_many(usize::MAX, move |path| {
+        let (height, id) = match node.load(Ordering::SeqCst) {
+            true => (0, "00".repeat(32)),
+            false => (5, "05".repeat(32)),
+        };
+        match path.contains("blocks-since") {
+            true => answer.clone(),
+            false => (200, format!(r#"{{"height":{height},"headerId":"{id}"}}"#)),
+        }
+    });
+    let chain: Arc<dyn ChainClient> = Arc::new(crate::http_client::client(&url));
+    let tip = Arc::new(CachedNodeTip::new(chain.clone()));
+    let service = Arc::new(WalletService::new(store.clone(), chain));
+    let syncer = StandaloneSyncer::new(service, config(8, 8), tip.clone());
+
+    let error = syncer.sync_once().unwrap_err();
+    let state = store.read().unwrap().rescan_state().unwrap();
+    let fault = tip.fault();
+    in_order.store(true, Ordering::SeqCst);
+    let recovered = syncer.sync_once().is_ok_and(|report| report.completed);
+    assert!(!recovered || tip.fault().is_none(), "the fault has passed");
+    (error, state, fault, recovered)
+}
+
+/// What a proxy says, or a node that is starting or overloaded, passes. The sync
+/// goes on after it, and the status names it meanwhile.
+#[test]
+fn a_fault_that_passes_does_not_end_the_sync() {
+    let html = "<html>gone</html>";
+    for (status, body, named) in [
+        (500, "", "HTTP 500"),
+        (
+            500,
+            r#"{"error":{"reason":"internal_error"}}"#,
+            "internal_error",
+        ),
+        (502, html, "HTTP 502"),
+        (410, html, "HTTP 410"),
+        (410, "", "HTTP 410"),
+        (404, html, "HTTP 404"),
+        (400, html, "HTTP 400"),
+        (200, "", "HTTP 200"),
+        (200, html, "HTTP 200"),
+        (200, r#"{"type":"forward","tip":{"hei"#, "HTTP 200"),
+        (401, "", "unauthorized"),
+    ] {
+        let (error, state, fault, recovered) = pass_with((status, body.into()));
+        assert!(error.retryable(), "{status} {body}: {error}");
+        assert_eq!(state, RescanState::Idle, "{status} {body}");
+        let fault = fault.unwrap_or_default();
+        assert!(fault.contains(named), "{status} {body}: {fault}");
+        assert!(recovered, "{status} {body}");
+    }
+}
+
+/// What the node itself says and what contradicts the chain ends the sync, with
+/// the reason in the durable state.
+#[test]
+fn a_contradiction_ends_the_sync_and_is_named() {
+    let tip = format!(r#""tip":{{"height":5,"headerId":"{}"}}"#, "05".repeat(32));
+    for (status, body, named) in [
+        (
+            410,
+            format!(r#"{{"type":"pruned",{tip},"minimumHeight":3}}"#),
+            "pruned",
+        ),
+        (
+            400,
+            r#"{"error":{"reason":"invalid_cursor","message":"m"}}"#.into(),
+            "invalid_cursor",
+        ),
+        // Of the genesis cursor nothing is further back.
+        (
+            404,
+            r#"{"error":{"reason":"unknown_block","message":"m"}}"#.into(),
+            "rescan from height 0",
+        ),
+        (
+            200,
+            format!(r#"{{"type":"forward",{tip},"blocks":[]}}"#),
+            "empty page",
+        ),
+    ] {
+        let (error, state, fault, _) = pass_with((status, body.clone()));
+        assert!(!error.retryable(), "{body}: {error}");
+        let RescanState::Failed { reason, .. } = state else {
+            panic!("{body}: {state:?}");
+        };
+        assert!(reason.contains(named), "{body}: {reason}");
+        assert_eq!(fault, None, "{body}");
+    }
+}
+
+/// The node lost the wallet's last blocks to another branch and never saw them,
+/// as with a new data directory: the wallet goes on from the last block both
+/// have. Without one it stops and names the way out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_branch_the_node_never_saw_is_left_at_the_last_common_block() {
+    let chain = crate::sim_chain::SimChain::new();
+    chain.push_empty(40);
+    let rig = crate::sim_chain::Rig::new(chain.clone());
+    rig.restore_and_unlock(
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+    )
+    .await;
+    rig.sync();
+    assert_eq!(rig.cursor().unwrap().0, 40);
+
+    chain.replace_from(35, 1);
+    let before = chain.blocks_since_log.lock().unwrap().len();
+    let report = rig.sync();
+    assert_eq!((report.wallet_height, report.tip), (41, chain.tip()));
+    let asked: Vec<u32> = chain.blocks_since_log.lock().unwrap()[before..]
+        .iter()
+        .map(|(height, _)| *height)
+        .collect();
+    assert!(asked.iter().all(|height| *height > 20), "{asked:?}");
+    assert!(!rig.invalidated());
+
+    chain.replace_from(1, 2);
+    let error = rig.syncer.sync_once().unwrap_err();
+    assert!(!error.retryable(), "{error}");
+    let RescanState::Failed { reason, .. } = rig.read().rescan_state().unwrap() else {
+        panic!("{error}");
+    };
+    assert!(reason.contains("rescan from height 0"), "{reason}");
+}
+
+/// A rescan that a passing fault ended is no end of the sync either.
+#[test]
+fn the_sync_continues_a_failed_rescan() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new(CommittedTip::new(7, [7; 32]));
+    let store = Arc::new(RedbWalletStore::open_standalone(dir.path().join("wallet.redb")).unwrap());
+    let syncer = build_syncer(chain, store.clone(), 16);
+    assert!(syncer.sync_once().unwrap().completed);
+    for invalidated in [false, true] {
+        let mut write = store.begin_write().unwrap();
+        let reason = "chain client failure at height 5".to_string();
+        write
+            .set_rescan_state(&RescanState::Failed { height: 5, reason })
+            .unwrap();
+        write.set_scan_invalidated(invalidated).unwrap();
+        write.commit().unwrap();
+        assert!(syncer.sync_once().unwrap().completed);
+        let read = store.read().unwrap();
+        assert_eq!(read.rescan_state().unwrap(), RescanState::Idle);
+        assert!(!read.scan_invalidated().unwrap());
+    }
+}

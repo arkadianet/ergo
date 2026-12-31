@@ -94,7 +94,7 @@ test('an answered id probe routes even when another probe fails', async () => {
   assert.equal(status(), 'not found — searched blocks + mempool only (search index still syncing)');
 
   // No hit and an unanswered probe: absence is not established.
-  serve([['/blockchain/indexedHeight', CAUGHT_UP], [`/api/v1/transactions/${ID}/detail`, FAILED]]);
+  serve([['/blockchain/indexedHeight', CAUGHT_UP], [`/api/v1/transactions/${ID}`, FAILED]]);
   await explorer.searchQuery(ID);
   assert.equal(status(), 'Search unavailable — a node lookup failed. Try again.');
 });
@@ -126,7 +126,7 @@ test('entity views keep invalid and index-gate explanations', async () => {
 
 test('a search from the page itself checks the index again', async () => {
   // A polled read found no index; the node has been restarted with one since.
-  serve([['/api/v1/blocks/recent?n=32', [200, []]]]);
+  serve([['/api/v1/chain/blocks?limit=32', [200, { items: [] }]]]);
   await explorer.onSlow();
   serve([['/blockchain/indexedHeight', CAUGHT_UP], [`/blockchain/token/byId/${ID}`, [200, { id: ID }]]]);
   const form = root.querySelector('[data-omni]');

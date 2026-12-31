@@ -11,8 +11,8 @@
 //! * **no evaluation** — pure deserialization + register reads + ≤3 hash probes;
 //! * **fail-soft** — a malformed tree or ill-typed register never errors the
 //!   box, it yields `contract: null` / `confidence: heuristic`;
-//! * **honest** — an unrecognized box gets `contract: null`; a recognized-but-
-//!   not-yet-verified protocol is a discoverable stub, never fabricated state.
+//! * **honest** — an unrecognized box gets `contract: null`, never a
+//!   fabricated state.
 //!
 //! Extending: add a `decoders/<family>.rs` renderer + one
 //! [`registry::ProtocolEntry`] + a `test-vectors/decode/` oracle. No route or
@@ -23,6 +23,6 @@ pub mod registry;
 pub mod service;
 pub mod value;
 
-pub use registry::{entry_by_id, ProtocolEntry, REGISTRY};
+pub use registry::{ProtocolEntry, REGISTRY};
 pub use service::{decode_box, decode_box_bytes};
 pub use value::decode_value;

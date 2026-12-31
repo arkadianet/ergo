@@ -56,6 +56,8 @@ pub struct SimChain {
     pub index_lag: AtomicU32,
     /// The index names a different block than the chain holds.
     pub index_lies: AtomicBool,
+    /// The route of the index fails, whatever else the node serves.
+    pub index_faulty: AtomicBool,
     /// `(cursor height, limit)` of every `blocks-since` call.
     pub blocks_since_log: Mutex<Vec<(u32, u32)>>,
     /// Height of every `block_at` call.
@@ -77,6 +79,7 @@ impl SimChain {
             indexed: AtomicBool::new(true),
             index_lag: AtomicU32::new(0),
             index_lies: AtomicBool::new(false),
+            index_faulty: AtomicBool::new(false),
             blocks_since_log: Mutex::new(Vec::new()),
             block_at_log: Mutex::new(Vec::new()),
             history_calls: AtomicUsize::new(0),
@@ -138,6 +141,22 @@ impl SimChain {
             txs: sim_txs,
         });
         created
+    }
+
+    /// Replace the blocks from `height` on with empty ones of `branch`, and add
+    /// one. The node remembers nothing of the old ones.
+    pub fn replace_from(&self, height: u32, branch: u8) {
+        let mut inner = self.inner.lock().unwrap();
+        let above = inner.blocks.len() as u32 + 1;
+        inner.blocks.truncate(height as usize - 1);
+        for height in height..=above {
+            let mut id = block_id(height);
+            id[1] = branch;
+            inner.blocks.push(SimBlock {
+                block_id: id,
+                txs: Vec::new(),
+            });
+        }
     }
 
     /// Every transaction at or below `limit` that pays to or spends from one
@@ -295,9 +314,9 @@ impl ChainClient for SimChain {
                 && inner.blocks[cursor.height as usize - 1].block_id == cursor.header_id
         };
         if !on_chain {
-            return Err(ChainClientError::Failure(
-                "the simulated chain does not reorg".into(),
-            ));
+            return Err(ChainClientError::UnsupportedHistory {
+                reason: "a block of another branch".into(),
+            });
         }
         let last = tip.height.min(cursor.height.saturating_add(request.limit));
         let blocks = (cursor.height + 1..=last)
@@ -332,6 +351,11 @@ impl ChainClient for SimChain {
     ) -> Result<Option<AddressHistory>, ChainClientError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.history_calls.fetch_add(1, Ordering::SeqCst);
+        if self.index_faulty.load(Ordering::SeqCst) {
+            return Err(ChainClientError::Unavailable(
+                "node returned HTTP 500".into(),
+            ));
+        }
         if !self.indexed.load(Ordering::SeqCst) {
             return Ok(None);
         }

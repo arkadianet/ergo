@@ -33,6 +33,8 @@ admission and block validation call to check whether an input may be spent.
   `mod.rs` re-exports `dispatch::*`, `types::*`, and `sigma_to_value`.
 - `src/evaluator/dispatch/mod.rs` — top-level `reduce_expr*` drivers, depth-guarded
   `eval_expr`, and the `eval_op` opcode jump table; also `reduce_expr_traced*`.
+- `src/evaluator/explain/` — names the false conditions of a script whose
+  verdict is known, for people; no part of validation.
 - `src/evaluator/types.rs` — `Value`, `ReductionContext`, `EvalBox`,
   `EvalHeader`, `BoxSource`, `EvalError`, `Env` and the shared value
   storage: `src/evaluator/items.rs` (items of tuples, options and boxed

@@ -27,7 +27,7 @@ async fn indexer_worker_shutdown_releases_database_for_restart() {
                     .await
                     .unwrap();
                 assert_ne!(status["status"], "halted", "{status}");
-                if status["status"] == "caughtUp" {
+                if status["status"] == "caught_up" {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;

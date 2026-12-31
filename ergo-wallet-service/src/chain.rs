@@ -382,8 +382,13 @@ pub enum ChainClientError {
     Transport(String),
     #[error("chain protocol failure: {0}")]
     Protocol(String),
-    #[error("chain client overloaded: {0}")]
-    Overloaded(String),
+    /// The node is busy, or limits the requests of this client.
+    #[error("chain client overloaded: {detail}")]
+    Overloaded {
+        detail: String,
+        /// How long the node asks to wait.
+        retry_after: Option<Duration>,
+    },
     #[error("chain client shutting down: {0}")]
     ShuttingDown(String),
     #[error("chain client submission timed out: {0}")]
@@ -407,6 +412,13 @@ pub enum ChainClientError {
     PageTooLarge { blocks: u32, limit: usize },
     #[error("chain history is unavailable: {reason}")]
     UnsupportedHistory { reason: String },
+    /// The node does not serve the chain data of this wallet's version.
+    #[error(
+        "the node does not serve {}: update ergo-walletd and the node together, \
+         both to 0.19.0 or later",
+        ergo_wallet_protocol::chain::WALLET_SYNC_PATH
+    )]
+    VersionMismatch,
     #[error("chain client failure: {0}")]
     Failure(String),
 }
@@ -414,6 +426,14 @@ pub enum ChainClientError {
 impl ChainClientError {
     pub fn stale_tip(expected: CommittedTip, actual: CommittedTip) -> Self {
         Self::StaleTip { expected, actual }
+    }
+
+    /// How long the node asks to wait before the next request.
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::Overloaded { retry_after, .. } => *retry_after,
+            _ => None,
+        }
     }
 }
 

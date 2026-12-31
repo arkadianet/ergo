@@ -142,7 +142,7 @@ Without a browser, repeat this command; the heights should rise until `sync_stat
 is `at_tip`:
 
 ```sh
-curl -s http://127.0.0.1:9099/api/v1/status
+curl -s http://127.0.0.1:9099/api/v1/node/sync
 ```
 
 `peer_count` stays above zero on a connected node. `best_header_height` rises first

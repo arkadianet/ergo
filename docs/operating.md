@@ -259,7 +259,7 @@ first, then downloads block sections and applies blocks, advancing the best
 full-block height behind the best header height. The best header tip and the
 best full-block tip are tracked independently, so during IBD you will see
 headers run ahead while full blocks catch up. Watch progress via the logs or
-`GET /api/v1/sync` (see [Monitoring](#monitoring)).
+`GET /api/v1/node/sync` (see [Monitoring](#monitoring)).
 
 A first run with `utxo_bootstrap` and/or `nipopow_bootstrap` set installs
 the snapshot / applies the proof instead of replaying from genesis — see
@@ -588,26 +588,27 @@ scrape_configs:
 [Metrics, alerts and dashboard](metrics.md) lists every metric and describes the
 alert rules and the Grafana dashboard in `deploy/`.
 
-**Health.** `GET /api/v1/health` returns `503` when the node is stalled,
-disconnected, rejecting a block or wedged, and `200` otherwise, with a JSON body
-either way. `200` does not prove progress: a node whose blocks are within two of
-its header tip is not called stalled, however old that tip is. It also returns `200` during the initial
-sync, when the node serves an old tip or none; `behind` is the distance from its
-header tip to its full-block tip. Poll [`/api/v1/node/readiness`](operator-controls.md) to decide whether
-to send traffic to the node and `/api/v1/node/liveness` to decide whether to
-restart it. `health` also confirms that a shutdown has completed: the connection
-refuses once the process exits.
+**Health.** `GET /api/v1/node/readiness` answers `200` when the node is synced
+and fresh, and `503` otherwise, with a JSON body either way: `reasons` says what
+is missing and `started` whether the runtime runs. Its `health.status` looks at
+block progress alone and is `ok`, `stalled`, `disconnected`, `rejecting` or
+`wedged`. It stays `ok` during the initial sync, when `ready` is still false;
+`health.behind` is the distance from the header tip to the full-block tip. `ok`
+does not prove progress: a node whose blocks are within two of its header tip is
+not called stalled, however old that tip is. Poll
+[`/api/v1/node/readiness`](operator-controls.md) to decide whether to send
+traffic to the node and `/api/v1/node/liveness` to decide whether to restart it.
+Both also confirm that a shutdown has completed: the connection refuses once the
+process exits.
 
-**Sync progress (JSON).** For ad-hoc inspection, `GET /api/v1/sync`,
-`/api/v1/status`, `/api/v1/info`, and `/api/v1/tip` return JSON views of the
-same data the metrics project. During IBD, watch `best_header_height` and
+**Sync progress (JSON).** For ad-hoc inspection, `GET /api/v1/node/sync` and
+`/api/v1/node/info` return JSON views of the same data the metrics project. During IBD, watch `best_header_height` and
 `best_full_block_height` climb and the gap between them close.
 
 **Web UIs.** The node serves a single-page operator dashboard at `/` with
 eight sections — Overview, Explorer, Peers, Mempool, Mining, Voting, Wallet
 and Activity — Scala API docs at `/swagger`, and RUST API docs for the `/api/v1/*`
-and Rust-only `/blockchain/*` surface at `/swagger/native`. `/swagger/v1`
-serves the same RUST API page for compatibility. These pages are public; the
+and Rust-only `/blockchain/*` surface at `/swagger/native`, explained in [native-api.md](native-api.md). These pages are public; the
 dashboard reads the public `/api/v1/*` endpoints. The node hosts no wallet: the wallet UI
 is served by `ergo-walletd`. The dashboard's Wallet section links to the
 daemon at `[wallet] daemon_address`, which it reads from the public
@@ -638,7 +639,7 @@ its scripts and stylesheets are sent again only after an update. Notable endpoin
 the dashboard surfaces and operators can poll directly:
 `GET /api/v1/events` (the bounded node event ring, up to 512 buffered
 entries), `GET /api/v1/indexer/status` (indexer self-repair progress), and
-`GET /api/v1/mining/minerStats` (per-miner block attribution).
+`GET /api/v1/mining/miner-stats` (per-miner block attribution).
 
 **Logs.** The node logs via `tracing` to stderr by default, plus an optional
 rolling file appender when `[logging.file]` is configured. `[logging] format`
@@ -693,7 +694,7 @@ The regular `node_heartbeat` event includes `storage_health`,
 storage failure — state store, indexer store, or peer address book — also
 increments one of `ergo_node_storage_errors_state_total` /
 `_indexer_total` / `_peers_total` and updates `last_storage_error` in
-`GET /api/v1/node/status`. The state/indexer events above (`storage_io_failure`
+`GET /api/v1/node/sync`. The state/indexer events above (`storage_io_failure`
 etc.) carry a `store` field (`state` / `indexer`) and a stable `code` field
 (`storage_error:<store>`) so the incident-snapshot trigger dedupes correctly;
 the peer address book, which does not share this module, logs its own
@@ -729,7 +730,7 @@ within one process's lifetime.
 **Live vs. snapshot-sourced (why this survives the wedge that motivated
 it).** `storage_errors_state_total`, `storage_errors_indexer_total`, and
 the state/indexer half of `last_storage_error` are read LIVE — straight
-from process-global atomics — on every `/api/v1/node/status` and
+from process-global atomics — on every `/api/v1/node/sync` and
 `/metrics` call, the same way the starvation-free telemetry fields
 (`rss_kb_live` etc., issue #266) are. This is deliberate, not
 incidental: the exact failure this counter exists to catch (a poisoned
@@ -746,16 +747,16 @@ every other snapshot-fed field.
 
 ## Dry-running a transaction (the one recommended path)
 
-To validate an unsigned transaction against current state **without
-broadcasting**, use `POST /api/v1/transactions/simulate` — it runs the real
-validation pipeline (current UTXO + mempool context) and returns structured
-failure detail (cost, failing input, reason). `fee-estimate` and `status`
-live beside it.
+To validate a transaction, signed or not, against current state **without
+broadcasting**, use `POST /api/v1/transactions/check` — it runs the real
+validation (current UTXO + mempool context) and lists everything that is
+wrong, down to the false conditions of a contract. See
+[checking a transaction](transaction-check.md). `GET /api/v1/mempool/fee-estimate`
+and `GET /api/v1/transactions/{tx_id}/status` are the neighbouring reads.
 
-The `/api/v1/script/*` playground (compile / execute / cost / explain /
-diff) is the CONTRACT-developer surface: single-script reduction with
+The `/api/v1/script/*` playground (compile / execute / explain) is the CONTRACT-developer surface: single-script reduction with
 traces, not whole-transaction validation. If you hold a full unsigned tx,
-`transactions/simulate` is the path; reach for `script/*` when iterating on
+`transactions/check` is the path; reach for `script/*` when iterating on
 a guard script itself. Typed event push for consumers is documented in
 [events.md](events.md).
 
@@ -785,7 +786,7 @@ block-apply path):
 | `header_mismatch` | different canonical header id at a depth-floored height | accept-invalid (we kept a branch the reference refused) |
 | `tip_stall` | the reference's full-block tip advances while ours does not | reject-valid (we refused a block the network accepted) |
 
-Surfaces: `ApiStatus.shadow` on `GET /api/v1/node/status`, `shadowDivergence` on
+Surfaces: `ApiStatus.shadow` on `GET /api/v1/node/sync`, `shadow_divergence` on
 `GET /api/v1/events` + the WS bus, and four `/metrics` series
 (`ergo_node_shadow_divergence_total`, `_last_compared_height`,
 `_reference_unreachable`, `_diverged`) — emitted only when the mode is
@@ -803,11 +804,11 @@ divergence fires one event per incident.
 
 Work the list in order; stop at the first decisive answer.
 
-1. **Is it still active?** `curl :9099/api/v1/node/status | jq .shadow`. If `diverged`
+1. **Is it still active?** `curl :9099/api/v1/node/sync | jq .shadow`. If `diverged`
    is null again, it was a transient the latch already cleared (deep
    cross-node reorg race). Note it, don't page.
 2. **`tip_stall`: look at OUR apply path first.**
-   `curl -s :9099/api/v1/node/status | jq '.last_block_apply_error, .block_apply_errors_total'` and
+   `curl -s :9099/api/v1/node/sync | jq '.last_block_apply_error, .block_apply_errors_total'` and
    `journalctl | grep block_apply`. A rejection loop on one block = WE are
    probably rejecting something valid (reject-valid). Capture the block id
    + rejection reason — that pair is the bug report. Check
@@ -815,7 +816,7 @@ Work the list in order; stop at the first decisive answer.
    that also presents as a stall. The last rejection and session counter are
    retained after processing resumes. Once `best_full_block_height` exceeds
    the rejected block's nonzero height, the dashboard labels it historical
-   and `/health` returns to its sync-derived status. Header progress or elapsed
+   and `/api/v1/node/readiness` returns to its sync-derived status. Header progress or elapsed
    time alone never clears the rejection alarm. This indicates local chain
    progress, not independent confirmation that the rejected block was invalid.
 3. **`header_mismatch`: ask a third node.** The event names `height`,
@@ -844,18 +845,18 @@ valuable debugging artifact this node can produce.
 ### Runbook: "it looks stuck" — query these first
 
 Symptom → the signals that decide it — Prometheus series on `GET /metrics`
-plus the JSON status fields on `GET /api/v1/node/status` where noted. The
+plus the JSON status fields on `GET /api/v1/node/sync` where noted. The
 point is that no false "height 0 / stalled" signal exists without a
 companion gauge explaining it.
 
 | Symptom | Decisive metrics | Reading |
 |---|---|---|
 | Height not moving | `ergo_node_apply_in_progress`, `ergo_node_last_apply_duration_ms`, `ergo_node_last_apply_age_ms` | `apply_in_progress 1` with a growing duration = a big block mid-apply, not a stall. Old `last_apply_age_ms` with `apply_in_progress 0` = genuinely not applying → next row. |
-| Not applying, headers advancing | `ergo_node_sync_gap`, `ergo_node_block_apply_errors_total`, `/api/v1/node/status .last_block_apply_error` | Rising errors on one block = rejection loop (capture the block id + reason). Zero errors + growing gap = download starvation → peers row. |
-| Frozen, all apply/sync counters flat at zero | `ergo_node_storage_errors_state_total` / `_indexer_total` / `_peers_total`, `/api/v1/node/status .last_storage_error` | Non-zero after an I/O event = a poisoned redb handle (persist-layer failure, not a validation rejection — `block_apply_errors_total` cannot see this). Restart the node. |
+| Not applying, headers advancing | `ergo_node_sync_gap`, `ergo_node_block_apply_errors_total`, `/api/v1/node/sync .last_block_apply_error` | Rising errors on one block = rejection loop (capture the block id + reason). Zero errors + growing gap = download starvation → peers row. |
+| Frozen, all apply/sync counters flat at zero | `ergo_node_storage_errors_state_total` / `_indexer_total` / `_peers_total`, `/api/v1/node/sync .last_storage_error` | Non-zero after an I/O event = a poisoned redb handle (persist-layer failure, not a validation rejection — `block_apply_errors_total` cannot see this). Restart the node. |
 | Suspected network isolation | `ergo_node_peer_count`, peer events on `/api/v1/events` | Low/zero peers or churn = connectivity, not consensus. |
 | Chain disagreement suspected | `ergo_node_shadow_diverged`, `ergo_node_shadow_divergence_total`, `_reference_unreachable` | See the Shadow validation triage below — do NOT wipe the data dir first. |
-| Tip frozen forever, headers far ahead | `/api/v1/node/status .sync_wedged` | Deep-fork wedge: below the rollback window only a resync recovers (see Troubleshooting). |
+| Tip frozen forever, headers far ahead | `/api/v1/node/sync .sync_wedged` | Deep-fork wedge: below the rollback window only a resync recovers (see Troubleshooting). |
 | Mempool looks dead | `ergo_node_mempool_size`, admit/reject counters | Rejections climbing = admission policy at work, not a hang. |
 
 ## Optional peer location and network details
@@ -940,9 +941,10 @@ curl -s -X POST -H 'api_key: <your-secret>' \
 ```
 
 `POST /node/shutdown` (and `/api/v1/node/shutdown`) is `api_key`-gated. It
-returns `202` with the body `shutdown_requested` **immediately**; the actual
+returns `202` **immediately** (`{"status": "shutdown_requested"}` from the
+native address, the plain text from the other); the actual
 drain proceeds asynchronously. Confirm completion by polling
-`GET /api/v1/health` until the connection refuses.
+`GET /api/v1/node/readiness` until the connection refuses.
 
 The drain fires the action-loop shutdown signal, stops indexer and anchor work,
 drains accepted API compute and tracked service tasks, drains the persistence
@@ -995,7 +997,7 @@ takes longer. To try a proof again, clear the `data_dir` and restart.
 **Sync stuck** (`best_header_height` not increasing during IBD):
 
 ```bash
-curl -s http://127.0.0.1:9099/api/v1/sync | jq .
+curl -s http://127.0.0.1:9099/api/v1/node/sync | jq .
 ```
 
 If the connected peer count is `0`, the node is not dialing — check
@@ -1004,7 +1006,7 @@ The built-in peer ceilings are `target_outbound = 96` (outbound goal),
 `max_inbound = 256` (inbound cap), and `max_connections = 384` (hard total);
 tune them under `[peers]` if your host cannot sustain that many file
 descriptors. If peers are connected but the gap is not shrinking, peers may
-be stale or on a fork; inspect `GET /api/v1/peers` to see what heights they
+be stale or on a fork; inspect `GET /api/v1/network/peers` to see what heights they
 advertise.
 
 **Headers ahead of full blocks.** During IBD the node downloads headers

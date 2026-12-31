@@ -11,7 +11,7 @@
 //! peers, recent blocks, identity). Where a signal's input is not plumbed
 //! through to the API layer yet — the aggregate delivery counters, the banned
 //! set, per-peer chain-status, the node's own reward pk, and the
-//! candidate-build latency ring, all ASSUMED-new in the design — the field is
+//! candidate-build latency — the field is
 //! reported as `null` (unknown), **never a fabricated green**. The `unknown`
 //! vector on each signal names those gaps explicitly.
 
@@ -21,8 +21,10 @@ use axum::Json;
 use serde::Serialize;
 use utoipa::ToSchema;
 
+use super::dto::{Collection, CollectionMeta};
 use super::V1State;
-use crate::types::{ApiPeer, ApiPeerDirection, ApiPeerState, HealthStatus};
+use crate::traits::NodeReadState;
+use crate::types::{ApiPeer, ApiPeerDirection, ApiPeerState, ApiSyncStatus, HealthStatus};
 
 /// A tip is "stuck" once full-block progress has been frozen this long while a
 /// header gap remains (the headers-advance-but-full-frozen signature).
@@ -113,8 +115,7 @@ pub struct ChainPosition {
     pub unknown: Vec<String>,
 }
 
-fn chain_position_of(state: &V1State, fold: &PeerFold) -> ChainPosition {
-    let sync = state.read.sync();
+fn chain_position_of(sync: &ApiSyncStatus, fold: &PeerFold) -> ChainPosition {
     let self_full = sync.best_full_block_height;
     let (lead, lag, status, mut unknown) = match fold.max_height {
         _ if fold.peer_count == 0 => (0, 0, "isolated".to_string(), Vec::new()),
@@ -163,16 +164,11 @@ fn chain_position_of(state: &V1State, fold: &PeerFold) -> ChainPosition {
     }
 }
 
-/// `GET /api/v1/diagnostics/chain-position`.
-#[utoipa::path(
-    get, path = "/api/v1/diagnostics/chain-position", tag = "diagnostics",
-    responses((status = 200, description = "Position vs peers: majority/behind/ahead_suspicious/isolated/unknown", body = ChainPosition)),
-)]
-pub async fn chain_position(State(state): State<V1State>) -> Response {
-    let peers = state.read.peers();
-    let self_full = state.read.sync().best_full_block_height;
-    let fold = fold_peers(&peers, self_full);
-    Json(chain_position_of(&state, &fold)).into_response()
+/// This node's height against its peers', for `node/sync`.
+pub(crate) fn chain_position(read: &dyn NodeReadState) -> ChainPosition {
+    let sync = read.sync();
+    let fold = fold_peers(&read.peers(), sync.best_full_block_height);
+    chain_position_of(&sync, &fold)
 }
 
 // ----- C3 fork-risk -------------------------------------------------------
@@ -228,19 +224,6 @@ fn fork_risk_of(state: &V1State, chain_pos: &ChainPosition) -> ForkRisk {
     }
 }
 
-/// `GET /api/v1/diagnostics/fork-risk`.
-#[utoipa::path(
-    get, path = "/api/v1/diagnostics/fork-risk", tag = "diagnostics",
-    responses((status = 200, description = "Fork-risk verdict: none/watch/forking", body = ForkRisk)),
-)]
-pub async fn fork_risk(State(state): State<V1State>) -> Response {
-    let peers = state.read.peers();
-    let self_full = state.read.sync().best_full_block_height;
-    let fold = fold_peers(&peers, self_full);
-    let cp = chain_position_of(&state, &fold);
-    Json(fork_risk_of(&state, &cp)).into_response()
-}
-
 // ----- C4 tip-health ------------------------------------------------------
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -288,15 +271,6 @@ fn tip_health_of(state: &V1State) -> TipHealth {
                 .to_string(),
         ],
     }
-}
-
-/// `GET /api/v1/diagnostics/tip-health`.
-#[utoipa::path(
-    get, path = "/api/v1/diagnostics/tip-health", tag = "diagnostics",
-    responses((status = 200, description = "Tip progress verdict: advancing/slow/stuck", body = TipHealth)),
-)]
-pub async fn tip_health(State(state): State<V1State>) -> Response {
-    Json(tip_health_of(&state)).into_response()
 }
 
 // ----- C5 peer-quality ----------------------------------------------------
@@ -396,77 +370,6 @@ fn peer_quality_of(peers: &[ApiPeer], fold: &PeerFold) -> PeerQuality {
     }
 }
 
-/// `GET /api/v1/diagnostics/peer-quality`.
-#[utoipa::path(
-    get, path = "/api/v1/diagnostics/peer-quality", tag = "diagnostics",
-    responses((status = 200, description = "Peer-set verdict + worst-scoring peers: healthy/thin/degraded", body = PeerQuality)),
-)]
-pub async fn peer_quality(State(state): State<V1State>) -> Response {
-    let peers = state.read.peers();
-    let self_full = state.read.sync().best_full_block_height;
-    let fold = fold_peers(&peers, self_full);
-    Json(peer_quality_of(&peers, &fold)).into_response()
-}
-
-// ----- C6 candidate-build -------------------------------------------------
-
-#[derive(Debug, Serialize, ToSchema)]
-pub struct CandidateBuild {
-    /// `unknown | disabled` today (`ok | slow | stalled` once the build-latency
-    /// telemetry is plumbed — without it a health verdict would be fabricated).
-    pub status: String,
-    pub mining_enabled: bool,
-    /// `null`: base-cache flag not plumbed to the API layer.
-    pub base_cache_enabled: Option<bool>,
-    /// `null`: the latency is logged (`mining_engine.rs:489`) but not persisted
-    /// as a snapshot gauge/ring (ASSUMED-new).
-    pub last_build_ms: Option<u64>,
-    pub p50_build_ms: Option<u64>,
-    pub p90_build_ms: Option<u64>,
-    pub last_built_at_unix_ms: Option<u64>,
-    pub builds_sampled: u32,
-    /// `null`: candidate availability not plumbed to the API layer.
-    pub candidate_available: Option<bool>,
-    pub unknown: Vec<String>,
-}
-
-fn candidate_build_of(state: &V1State) -> CandidateBuild {
-    let mining_enabled = state.read.identity().mining;
-    // With no latency ring plumbed, we can only honestly report
-    // enabled-but-unmeasured / disabled — never a fake "ok" (or "slow")
-    // latency verdict. `unknown` is severity-neutral in the composite.
-    let status = if mining_enabled {
-        "unknown".to_string()
-    } else {
-        "disabled".to_string()
-    };
-    CandidateBuild {
-        status,
-        mining_enabled,
-        base_cache_enabled: None,
-        last_build_ms: None,
-        p50_build_ms: None,
-        p90_build_ms: None,
-        last_built_at_unix_ms: None,
-        builds_sampled: 0,
-        candidate_available: None,
-        unknown: vec![
-            "last_build_ms/p50/p90/builds_sampled: candidate-build latency ring is ASSUMED-new \
-             (logged today, not persisted)"
-                .to_string(),
-        ],
-    }
-}
-
-/// `GET /api/v1/diagnostics/candidate-build`.
-#[utoipa::path(
-    get, path = "/api/v1/diagnostics/candidate-build", tag = "diagnostics",
-    responses((status = 200, description = "Mining candidate-build health (unknown/disabled until latency telemetry is plumbed)", body = CandidateBuild)),
-)]
-pub async fn candidate_build(State(state): State<V1State>) -> Response {
-    Json(candidate_build_of(&state)).into_response()
-}
-
 // ----- C1 composite -------------------------------------------------------
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -477,7 +380,6 @@ pub struct Diagnostics {
     pub fork_risk: ForkRisk,
     pub tip_health: TipHealth,
     pub peer_quality: PeerQuality,
-    pub candidate_build: CandidateBuild,
     pub generated_at_unix_ms: u64,
 }
 
@@ -506,23 +408,24 @@ fn verdict_str(worst: u8) -> &'static str {
     get, path = "/api/v1/diagnostics", tag = "diagnostics",
     responses((status = 200, description = "Composite verdict (worst of every sub-signal): ok/degraded/critical", body = Diagnostics)),
 )]
-pub async fn composite(State(state): State<V1State>) -> Response {
+pub async fn composite(State(mut state): State<V1State>) -> Response {
+    if let Some(pinned) = state.read.pinned() {
+        state.read = pinned;
+    }
     let peers = state.read.peers();
-    let self_full = state.read.sync().best_full_block_height;
-    let fold = fold_peers(&peers, self_full);
+    let sync = state.read.sync();
+    let fold = fold_peers(&peers, sync.best_full_block_height);
 
-    let chain_position = chain_position_of(&state, &fold);
+    let chain_position = chain_position_of(&sync, &fold);
     let fork_risk = fork_risk_of(&state, &chain_position);
     let tip_health = tip_health_of(&state);
     let peer_quality = peer_quality_of(&peers, &fold);
-    let candidate_build = candidate_build_of(&state);
 
     let worst = [
         severity(&chain_position.status),
         severity(&fork_risk.status),
         severity(&tip_health.status),
         severity(&peer_quality.summary.status),
-        severity(&candidate_build.status),
     ]
     .into_iter()
     .max()
@@ -539,7 +442,6 @@ pub async fn composite(State(state): State<V1State>) -> Response {
         fork_risk,
         tip_health,
         peer_quality,
-        candidate_build,
         generated_at_unix_ms,
     })
     .into_response()
@@ -549,10 +451,32 @@ pub async fn composite(State(state): State<V1State>) -> Response {
 #[utoipa::path(
     get, path = "/api/v1/diagnostics/reorgs", tag = "diagnostics",
     responses(
-        (status = 200, description = "Retained tip-replacement reorgs (newest first)",
-         body = crate::types::ApiReorgHistory)
+        (status = 200, description = "Retained tip-replacement reorgs (newest first, one page), with the counters of the ring in `meta`",
+         body = CollectionMeta<crate::types::ApiReorgRecord, ReorgsMeta>)
     )
 )]
 pub async fn reorgs(State(state): State<V1State>) -> Response {
-    Json(state.read.reorgs()).into_response()
+    let history = state.read.reorgs();
+    let Collection { items, page } = Collection::single_page(history.reorgs);
+    Json(CollectionMeta {
+        items,
+        page,
+        meta: ReorgsMeta {
+            total: history.total,
+            cap: history.cap,
+            max_age_ms: history.max_age_ms,
+        },
+    })
+    .into_response()
+}
+
+/// What the reorg ring counts and keeps.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ReorgsMeta {
+    /// Reorgs since the node started, evicted ones included.
+    pub total: u64,
+    /// How many the ring keeps.
+    pub cap: u32,
+    /// How long the ring keeps one.
+    pub max_age_ms: u64,
 }

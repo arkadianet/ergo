@@ -3,14 +3,15 @@
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde_json::json;
 
 use super::OperatorState;
 use crate::mining::PrivateTransactionRequest;
+use crate::v1::routes::dto::Collection;
+use crate::v1::routes::extract::V1Json;
 
 #[utoipa::path(get, path = "/api/v1/mining/private-transactions",
     operation_id = "v1_mining_private_transactions_get", tag = "mining",
-    responses((status = 200, description = "Owner-only private queue")), security(("ApiKeyAuth" = [])))]
+    responses((status = 200, description = "Owner-only private queue (one page)", body = Collection<crate::mining::PrivateTransactionEntry>)), security(("ApiKeyAuth" = [])))]
 pub(crate) async fn list(State(s): State<OperatorState>) -> Response {
     let m = match s.private_queue() {
         Ok(m) => m,
@@ -19,7 +20,7 @@ pub(crate) async fn list(State(s): State<OperatorState>) -> Response {
     match m.private_transactions().await {
         Ok(items) => (
             [(axum::http::header::CACHE_CONTROL, "no-store")],
-            Json(json!({"items":items})),
+            Json(Collection::single_page(items)),
         )
             .into_response(),
         Err(e) => {
@@ -34,7 +35,7 @@ pub(crate) async fn list(State(s): State<OperatorState>) -> Response {
     responses((status = 200, description = "Durably queued without relay", body = crate::mining::PrivateTransactionEntry)), security(("ApiKeyAuth" = [])))]
 pub(crate) async fn submit(
     State(s): State<OperatorState>,
-    Json(req): Json<PrivateTransactionRequest>,
+    V1Json(req): V1Json<PrivateTransactionRequest>,
 ) -> Response {
     let m = match s.mining() {
         Ok(m) => m,

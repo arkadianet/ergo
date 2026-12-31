@@ -1,6 +1,7 @@
 use super::*;
 use ergo_api::compat::types::ScalaTransaction;
 use ergo_rest_json::decode::{decode_output, decode_registers};
+use ergo_rest_json::encode::REGISTER_NAMES;
 use ergo_ser::transaction::{transaction_id, write_transaction};
 use std::collections::BTreeMap;
 
@@ -1237,9 +1238,22 @@ fn status_overlays_live_telemetry_values() {
     assert_eq!(s.uptime_seconds_live, Some(7_800));
     assert_eq!(s.apply_age_ms, Some(900_000));
     assert!(s.apply_wedged);
-    // /api/v1/info overlays the live uptime once a sample exists
+    // /api/v1/node/info overlays the live uptime once a sample exists
     // (review of #267, second round).
     assert_eq!(read.info().uptime_seconds, 7_800);
+
+    // An answer of several reads keeps to the state it began with.
+    let pinned = read.pinned().unwrap();
+    let mut later = crate::snapshot::NodeSnapshot::empty(
+        publisher.handle().load().info.clone(),
+        ergo_api::types::ApiWeightFunction::Cost,
+    );
+    later.tip.best_full_block.height = 7;
+    later.sync.best_full_block_height = 7;
+    publisher.handle().store(std::sync::Arc::new(later));
+    assert_eq!(read.tip().best_full_block.height, 7);
+    assert_eq!(pinned.tip().best_full_block.height, 0);
+    assert_eq!(pinned.sync().best_full_block_height, 0);
 }
 
 /// Issue #281 P0 fix: `storage_errors_state_total` / `_indexer_total` and
@@ -1445,8 +1459,8 @@ fn votes_reports_configured_operator_votes() {
     );
 }
 
-/// A runtime `POST /api/v1/votes` write (via `NodeAdmin::set_voting_targets`)
-/// updates the SHARED slot, and `GET /api/v1/votes` (the read state on the same
+/// A runtime `POST /api/v1/voting/operator-votes` write (via `NodeAdmin::set_voting_targets`)
+/// updates the SHARED slot, and `GET /api/v1/voting/votes` (the read state on the same
 /// slot) reflects it live — REPLACE semantics, with non-votable ids rejected
 /// atomically and an empty set clearing all votes.
 #[test]

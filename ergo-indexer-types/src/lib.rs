@@ -12,8 +12,8 @@ pub mod types;
 
 pub use protocol_genesis::{is_protocol_genesis_box, PROTOCOL_GENESIS_BOX_IDS_MAINNET};
 pub use query::{
-    BalanceDto, IndexedBlockDto, IndexedBoxDto, IndexedTokenDto, IndexedTxDto, IndexerHealthDto,
-    IndexerQuery, IndexerReadError, Page, SortDir, StorageRentEligibleDto,
+    BalanceDto, BoxOwner, IndexedBlockDto, IndexedBoxDto, IndexedTokenDto, IndexedTxDto,
+    IndexerHealthDto, IndexerQuery, IndexerReadError, Page, Slice, SortDir, StorageRentEligibleDto,
 };
 pub use status::{IndexerHaltReason, IndexerStatus};
 pub use types::{IndexedErgoBox, IndexedErgoTransaction};

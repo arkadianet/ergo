@@ -29,7 +29,7 @@ members = [
 exclude = ["target/santa"]
 
 [workspace.package]
-version    = "0.18.3"
+version    = "0.19.0"
 edition    = "2021"
 rust-version = "1.99.0"
 license    = "MIT OR Apache-2.0"
@@ -170,7 +170,7 @@ tracing-log        = "0.2"
 tracing-appender   = "0.2"
 
 # OS / host metrics — read-only system info for the operator dashboard's
-# `/api/v1/host` endpoint (RSS, DB sizes, disk space). Pinned at a stable
+# `/api/v1/node/host` endpoint (RSS, DB sizes, disk space). Pinned at a stable
 # minor; default features only.
 fs4 = { version = "1.1", default-features = false }
 sysinfo = { version = "0.32", default-features = false, features = ["system", "disk"] }

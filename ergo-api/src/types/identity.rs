@@ -38,7 +38,7 @@ fn default_block_interval_ms() -> u64 {
 /// `mining` mirrors the node's mining configuration (whether the
 /// `/mining/*` work-serving routes are wired).
 ///
-/// Backs `GET /api/v1/identity`; consumed by the operator dashboard's
+/// Backs `GET /api/v1/node/info`; consumed by the operator dashboard's
 /// identity strip. Rust-native — Scala's `/info` has no equivalent.
 ///
 /// Field contract:
@@ -110,7 +110,7 @@ pub enum ApiHistoryMode {
     /// `utxo_bootstrap = true`. Operator opted into the Mode 2 UTXO
     /// snapshot bootstrap path. The `kind` wires regardless of whether
     /// the snapshot has been applied — observe `fullHeight > 0` on
-    /// `/info` or `/api/v1/tip` for that.
+    /// `/info` or `/api/v1/node/sync` for that.
     UtxoBootstrapped,
     /// Canonical Mode 6 combo: `state_type = Digest`,
     /// `verify_transactions = false`, `blocks_to_keep = 0`. Boots

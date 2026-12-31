@@ -21,16 +21,20 @@ use ergo_ser::block_transactions::{write_block_transactions_with_version, BlockT
 use ergo_ser::ergo_box::{ErgoBox, ErgoBoxCandidate};
 use ergo_ser::ergo_tree::{read_ergo_tree, ErgoTree};
 use ergo_ser::extension::{write_extension, Extension, ExtensionField};
-use ergo_ser::input::{read_context_extension, ContextExtension, DataInput, Input, SpendingProof};
+use ergo_ser::input::{
+    read_context_extension, ContextExtension, DataInput, Input, SpendingProof, UnsignedInput,
+};
 use ergo_ser::opcode::Expr;
 use ergo_ser::register::{read_registers, write_registers, AdditionalRegisters};
 use ergo_ser::token::{Token, TokenId};
-use ergo_ser::transaction::{write_transaction, Transaction};
+use ergo_ser::transaction::{
+    write_transaction, write_unsigned_transaction, Transaction, UnsignedTransaction,
+};
 
 use crate::types::{
     ScalaAdProofs, ScalaBatchMerkleProof, ScalaBlockTransactions, ScalaDataInput,
     ScalaErgoBoxInput, ScalaExtension, ScalaFullBlock, ScalaHeader, ScalaInput, ScalaNipopowProof,
-    ScalaOutputInput, ScalaPopowHeader, ScalaTransactionInput,
+    ScalaOutputInput, ScalaPopowHeader, ScalaTransactionInput, ScalaUnsignedTransactionInput,
 };
 
 pub const NON_CANONICAL: &str = "non_canonical";
@@ -105,6 +109,47 @@ fn build_transaction_from_input(
         data_inputs,
         output_candidates,
     })
+}
+
+/// Decode an unsigned transaction to its serialized bytes, reading trees and
+/// registers as [`DecodeMode::Submit`] does.
+pub fn decode_scala_unsigned_transaction(
+    input: &ScalaUnsignedTransactionInput,
+) -> Result<Vec<u8>, DecodeError> {
+    let at = |field: &str, index: usize, (reason, detail): DecodeError| {
+        (reason, format!("{field}[{index}]: {detail}"))
+    };
+    let mut tx = UnsignedTransaction {
+        inputs: Vec::with_capacity(input.inputs.len()),
+        data_inputs: Vec::with_capacity(input.data_inputs.len()),
+        output_candidates: Vec::with_capacity(input.outputs.len()),
+    };
+    for (index, input) in input.inputs.iter().enumerate() {
+        let decode = || {
+            Ok(UnsignedInput {
+                box_id: decode_digest32(&input.box_id, "boxId")?,
+                extension: decode_context_extension_with_mode(
+                    &input.extension,
+                    DecodeMode::Submit,
+                )?
+                .0,
+            })
+        };
+        tx.inputs
+            .push(decode().map_err(|error| at("inputs", index, error))?);
+    }
+    for (index, input) in input.data_inputs.iter().enumerate() {
+        tx.data_inputs
+            .push(decode_data_input(input).map_err(|error| at("dataInputs", index, error))?);
+    }
+    for (index, output) in input.outputs.iter().enumerate() {
+        tx.output_candidates
+            .push(decode_output(output).map_err(|error| at("outputs", index, error))?);
+    }
+    let mut w = VlqWriter::new();
+    write_unsigned_transaction(&mut w, &tx)
+        .map_err(|e| (DESERIALIZE, format!("tx serialize: {e}")))?;
+    Ok(w.result())
 }
 
 /// Defaults to [`DecodeMode::Submit`]. See [`decode_input_with_mode`]

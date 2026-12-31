@@ -75,6 +75,10 @@ fn render_txs_by_address(state: &BlockchainState, address: &str, q: PagedQuery) 
             return crate::blockchain::internal_error(&format!("indexer read failed: {error}"))
         }
     };
+    let newest = txs.iter().map(|tx| tx.height).max().unwrap_or(0);
+    if let Some(refusal) = super::replaced(state, newest) {
+        return refusal;
+    }
     let items = txs.iter().map(|tx| build_indexed_tx_response(state, tx));
     page_response(state, items, Some(total))
 }

@@ -219,8 +219,8 @@ fn exact_unsigned_decimal(decimal: &str, max_digits: usize) -> Result<BigUint, D
 }
 
 /// Read a nonnegative Scala `Long` named `field` from a JSON number or numeric
-/// string, with the same exact decimal forms as [`unsigned_bigint_from_json`].
-fn nonnegative_long_from_json(field: &str, value: &JsonValue) -> Result<u64, String> {
+/// string. Exact decimal forms such as `1e9` count, too.
+pub fn nonnegative_long_from_json(field: &str, value: &JsonValue) -> Result<u64, String> {
     let decimal = json_decimal(field, value)?;
     let out_of_range = || {
         // Received spellings can be long; keep the error bounded.
@@ -349,6 +349,35 @@ pub struct ScalaAsset {
     pub token_id: String,
     #[serde(deserialize_with = "deserialize_amount")]
     pub amount: u64,
+}
+
+/// `unsignedErgoLikeTransactionEncoder` shape: inputs carry their context
+/// extension and no proof, and there is no `size`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ScalaUnsignedTransaction {
+    pub id: String,
+    pub inputs: Vec<ScalaUnsignedInput>,
+    #[serde(rename = "dataInputs")]
+    pub data_inputs: Vec<ScalaDataInput>,
+    pub outputs: Vec<ScalaOutput>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ScalaUnsignedInput {
+    #[serde(rename = "boxId")]
+    pub box_id: String,
+    /// As in [`ScalaSpendingProof::extension`].
+    pub extension: IndexMap<String, String>,
+}
+
+/// Input variant of [`ScalaUnsignedTransaction`]; derived fields are accepted
+/// and ignored, as in [`ScalaTransactionInput`].
+#[derive(Clone, Debug, Deserialize)]
+pub struct ScalaUnsignedTransactionInput {
+    pub inputs: Vec<ScalaUnsignedInput>,
+    #[serde(rename = "dataInputs")]
+    pub data_inputs: Vec<ScalaDataInput>,
+    pub outputs: Vec<ScalaOutputInput>,
 }
 
 /// Input variant of [`ScalaTransaction`] used by the JSON submit

@@ -211,7 +211,7 @@ async fn received_tree_query_finds_native_index_rows_without_normalizing_key() {
             2,
         ),
         (
-            "/api/v1/boxes/unspent/by-ergo-tree",
+            "/api/v1/boxes/by-ergo-tree?state=unspent",
             serde_json::json!({"ergo_tree":tree_hex}),
             1,
         ),

@@ -35,7 +35,7 @@ pub struct ParamDescriptor {
 /// Inclusive `[min, max]` target bounds for a votable numeric parameter id, or
 /// `None` for ids outside the votable set. The recompute's min/max gates do not
 /// depend on a parameter's current value, so these bounds are constant per id —
-/// callers that only need to validate a target (the runtime `POST /api/v1/votes`
+/// callers that only need to validate a target (the runtime `POST /api/v1/voting/operator-votes`
 /// write and the `[voting.targets]` config loader) can check it without an
 /// active-parameter table. A target beyond the returned range can never be a
 /// settling value (recompute stops further movement once current is at/over the

@@ -123,7 +123,7 @@ pub struct NodeSnapshot {
     /// `Arc`-shared so per-request reads pay no copy.
     pub banned_ips: Arc<Vec<std::net::IpAddr>>,
     /// Bounded tail of the most-recent full blocks (newest-first),
-    /// precomputed each tick. Serves `GET /api/v1/blocks/recent` as a pure
+    /// precomputed each tick. Serves `GET /api/v1/chain/blocks` as a pure
     /// snapshot clone — no live store read on the request path.
     pub recent_blocks: Arc<Vec<ApiRecentBlock>>,
     /// Operator event feed tail (bounded ring projection) + newest seq.
@@ -390,7 +390,7 @@ pub struct SnapshotParts<'a> {
     /// Bounded tail of recent full blocks (newest-first), from the
     /// canonical full-block chain. `Arc`-shared with the publisher's
     /// per-tip cache so an unchanged full-block tip re-publishes the same
-    /// allocation. Drives `GET /api/v1/blocks/recent`.
+    /// allocation. Drives `GET /api/v1/chain/blocks`.
     pub recent_blocks: Arc<Vec<ApiRecentBlock>>,
     /// Operator event feed tail (bounded ring projection) + newest seq.
     pub events: Arc<ergo_api::types::ApiNodeEvents>,

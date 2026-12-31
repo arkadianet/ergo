@@ -405,7 +405,7 @@ pub(super) fn publish_snapshot(state: &mut NodeState, now: Instant) {
             match h.status() {
                 IndexerStatus::Migrating => ("migrating".to_string(), None),
                 IndexerStatus::Syncing => ("syncing".to_string(), None),
-                IndexerStatus::CaughtUp => ("caughtUp".to_string(), None),
+                IndexerStatus::CaughtUp => ("caught_up".to_string(), None),
                 IndexerStatus::Halted(r) => {
                     ("halted".to_string(), Some(r.as_kebab_case().to_string()))
                 }

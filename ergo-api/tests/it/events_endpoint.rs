@@ -24,8 +24,8 @@ fn event(seq: u64, kind: &str) -> ApiNodeEvent {
         seq,
         unix_ms: 1_000 + seq,
         kind: kind.to_string(),
-        height: matches!(kind, "blockApplied" | "reorg").then_some(100 + seq as u32),
-        header_id: matches!(kind, "blockApplied" | "reorg").then(|| format!("{seq:064x}")),
+        height: matches!(kind, "block_applied" | "reorg").then_some(100 + seq as u32),
+        header_id: matches!(kind, "block_applied" | "reorg").then(|| format!("{seq:064x}")),
         depth: (kind == "reorg").then_some(2),
         returned_tx_ids: (kind == "reorg").then(|| vec![format!("tx-{seq}")]),
         returned_txs_total: (kind == "reorg").then_some(7),
@@ -36,9 +36,9 @@ fn event(seq: u64, kind: &str) -> ApiNodeEvent {
                 format!("old-{}", seq.saturating_sub(1)),
             ]
         }),
-        txs: (kind == "blockApplied").then_some(3),
-        size_bytes: (kind == "blockApplied").then_some(4_096),
-        addr: (kind == "peerConnected").then(|| "10.0.0.9:9030".to_string()),
+        txs: (kind == "block_applied").then_some(3),
+        size_bytes: (kind == "block_applied").then_some(4_096),
+        addr: (kind == "peer_connected").then(|| "10.0.0.9:9030".to_string()),
         detail: None,
     }
 }
@@ -57,18 +57,18 @@ impl NodeReadState for FeedStub {
         assert_eq!(since, 4);
         assert_eq!(limit, 10);
         Some(serde_json::from_value(serde_json::json!({
-            "sessionId": "fixture", "oldestSeq": "1", "latestSeq": "5", "nextSeq": "5", "hasMore": false,
-            "gap": false, "reset": false, "capacity": 2048, "byteCapacity": 4194304, "retained": 5, "droppedTotal": "0",
-            "records": [{"seq":"5", "unixMs": 123, "level":"WARN", "target":"ergo_node", "message":"fixture evidence", "fields":{"code":"test"}, "truncated":false}]
+            "session_id": "fixture", "oldest_seq": "1", "latest_seq": "5", "next_seq": "5", "has_more": false,
+            "gap": false, "reset": false, "capacity": 2048, "byte_capacity": 4194304, "retained": 5, "dropped_total": "0",
+            "items": [{"seq":"5", "unix_ms": 123, "level":"WARN", "target":"ergo_node", "message":"fixture evidence", "fields":{"code":"test"}, "truncated":false}]
         })).unwrap())
     }
     fn events(&self) -> ApiNodeEvents {
         ApiNodeEvents {
             latest_seq: 3,
             events: vec![
-                event(1, "peerConnected"),
-                event(2, "blockApplied"),
-                event(3, "indexerStatus"),
+                event(1, "peer_connected"),
+                event(2, "block_applied"),
+                event(3, "indexer_status"),
             ],
         }
     }
@@ -205,7 +205,7 @@ async fn activity_requires_a_configured_valid_operator_key() {
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         assert!(!String::from_utf8_lossy(&bytes).contains("fixture evidence"));
     }
@@ -227,8 +227,8 @@ async fn activity_forwards_exact_resume_and_never_caches_evidence() {
     assert_eq!(response.headers()["cache-control"], "no-store");
     let body: serde_json::Value =
         serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(body["records"][0]["seq"], "5");
-    assert_eq!(body["nextSeq"], "5");
+    assert_eq!(body["items"][0]["seq"], "5");
+    assert_eq!(body["next_seq"], "5");
 }
 
 #[tokio::test]
@@ -289,13 +289,13 @@ fn app(read: Arc<dyn NodeReadState>) -> axum::Router {
 #[tokio::test]
 async fn events_returns_full_tail_without_since() {
     let body = get_json(app(Arc::new(FeedStub)), "/api/v1/events").await;
-    assert_eq!(body["latestSeq"], 3);
-    let evs = body["events"].as_array().unwrap();
+    assert_eq!(body["latest_seq"], 3);
+    let evs = body["items"].as_array().unwrap();
     assert_eq!(evs.len(), 3);
     assert_eq!(evs[0]["seq"], 1);
-    assert_eq!(evs[0]["kind"], "peerConnected");
+    assert_eq!(evs[0]["kind"], "peer_connected");
     assert_eq!(evs[0]["addr"], "10.0.0.9:9030");
-    assert_eq!(evs[1]["kind"], "blockApplied");
+    assert_eq!(evs[1]["kind"], "block_applied");
     assert_eq!(evs[1]["height"], 102);
     assert_eq!(evs[1]["txs"], 3);
     assert!(evs[0].get("height").is_none(), "absent optionals omitted");
@@ -345,25 +345,25 @@ async fn events_reorg_serializes_enrichment_fields() {
         }
     }
     let body = get_json(app(Arc::new(ReorgFeed)), "/api/v1/events").await;
-    let ev = &body["events"][0];
+    let ev = &body["items"][0];
     assert_eq!(ev["kind"], "reorg");
-    assert_eq!(ev["returnedTxIds"], serde_json::json!(["tx-1"]));
-    assert_eq!(ev["returnedTxsTotal"], 7);
-    assert_eq!(ev["deliveredBy"], "5.6.7.8:9030");
+    assert_eq!(ev["returned_tx_ids"], serde_json::json!(["tx-1"]));
+    assert_eq!(ev["returned_txs_total"], 7);
+    assert_eq!(ev["delivered_by"], "5.6.7.8:9030");
     // Non-reorg kinds omit the reorg-only optionals entirely.
     let other = get_json(app(Arc::new(FeedStub)), "/api/v1/events").await;
-    assert!(other["events"][0].get("returnedTxIds").is_none());
-    assert!(other["events"][0].get("deliveredBy").is_none());
+    assert!(other["items"][0].get("returned_tx_ids").is_none());
+    assert!(other["items"][0].get("delivered_by").is_none());
 }
 
 #[tokio::test]
 async fn events_since_filters_strictly_greater() {
     let body = get_json(app(Arc::new(FeedStub)), "/api/v1/events?since=2").await;
     assert_eq!(
-        body["latestSeq"], 3,
+        body["latest_seq"], 3,
         "latestSeq reflects the ring, not the filter"
     );
-    let evs = body["events"].as_array().unwrap();
+    let evs = body["items"].as_array().unwrap();
     assert_eq!(evs.len(), 1);
     assert_eq!(evs[0]["seq"], 3);
 }
@@ -371,16 +371,16 @@ async fn events_since_filters_strictly_greater() {
 #[tokio::test]
 async fn events_since_beyond_latest_returns_empty_list() {
     let body = get_json(app(Arc::new(FeedStub)), "/api/v1/events?since=99").await;
-    assert_eq!(body["latestSeq"], 3);
-    assert!(body["events"].as_array().unwrap().is_empty());
+    assert_eq!(body["latest_seq"], 3);
+    assert!(body["items"].as_array().unwrap().is_empty());
 }
 
 #[tokio::test]
 async fn events_default_impl_serves_empty_feed() {
     // A read state that never overrides events() — the trait default.
     let body = get_json(app(Arc::new(DefaultStub)), "/api/v1/events").await;
-    assert_eq!(body["latestSeq"], 0);
-    assert!(body["events"].as_array().unwrap().is_empty());
+    assert_eq!(body["latest_seq"], 0);
+    assert!(body["items"].as_array().unwrap().is_empty());
 }
 
 /// Same stub bodies, but relying on the DEFAULT events() impl.
@@ -522,8 +522,8 @@ async fn replay_history_pages_shared_cursors_and_preserves_inverse_links() {
         "/api/v1/events/replay?channels=blocks&since=0&limit=2",
     )
     .await;
-    assert_eq!(first["events"][0]["seq"], 1);
-    assert_eq!(first["events"][1]["seq"], 2);
+    assert_eq!(first["items"][0]["seq"], 1);
+    assert_eq!(first["items"][1]["seq"], 2);
     assert_eq!(first["next_seq"], 2);
     assert_eq!(first["has_more"], true);
     assert_eq!(first["gap"], false);
@@ -534,11 +534,11 @@ async fn replay_history_pages_shared_cursors_and_preserves_inverse_links() {
         "/api/v1/events/replay?channels=blocks&since=2&limit=2",
     )
     .await;
-    assert_eq!(last["events"][1]["previous_seq"], 3);
+    assert_eq!(last["items"][1]["previous_seq"], 3);
     assert_eq!(last["next_seq"], 4);
     assert_eq!(last["has_more"], false);
     let empty = get_json(app, "/api/v1/events/replay?channels=peers&since=0").await;
-    assert!(empty["events"].as_array().unwrap().is_empty());
+    assert!(empty["items"].as_array().unwrap().is_empty());
     assert_eq!(empty["next_seq"], 4);
 }
 

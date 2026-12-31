@@ -43,7 +43,7 @@ fn serve_node_client(client: Arc<dyn ChainClient>) -> super::node_api::NodeApi {
     )
 }
 
-struct SnapshotRead(SnapshotHandle);
+pub(super) struct SnapshotRead(pub(super) SnapshotHandle);
 impl ergo_api::NodeReadState for SnapshotRead {
     fn info(&self) -> ergo_api::types::ApiInfo {
         self.0.load().info.clone()
@@ -114,11 +114,11 @@ fn serve_node_with_stored_queue(
     super::node_api::serve_node_router(router.merge(operator))
 }
 
-const PHRASE: &str =
+pub(super) const PHRASE: &str =
     "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 const LOCAL_KEY: &str = "daemon-spending-local-credential";
 
-fn phrase_key() -> [u8; 33] {
+pub(super) fn phrase_key() -> [u8; 33] {
     let mnemonic = ergo_wallet::mnemonic::Mnemonic::import(PHRASE).unwrap();
     let seed = mnemonic.to_seed("");
     let master =
@@ -130,10 +130,10 @@ fn phrase_key() -> [u8; 33] {
         .compressed_bytes()
 }
 
-struct VerifyingSubmit {
-    pk: [u8; 33],
-    input: [u8; 32],
-    signed: std::sync::Mutex<Vec<Vec<u8>>>,
+pub(super) struct VerifyingSubmit {
+    pub(super) pk: [u8; 33],
+    pub(super) input: [u8; 32],
+    pub(super) signed: std::sync::Mutex<Vec<Vec<u8>>>,
 }
 
 #[async_trait::async_trait]
@@ -160,13 +160,11 @@ impl ergo_api::NodeSubmit for VerifyingSubmit {
     }
     async fn submit_transaction_json(
         &self,
-        _input: ergo_api::compat::types::ScalaTransactionInput,
-        _mode: SubmitMode,
+        input: ergo_api::compat::types::ScalaTransactionInput,
+        mode: SubmitMode,
     ) -> Result<String, SubmitError> {
-        Err(SubmitError {
-            reason: "unsupported".into(),
-            detail: None,
-        })
+        let bytes = ergo_node::api_bridge::decode_scala_transaction(&input).unwrap();
+        self.submit_transaction(bytes, mode).await
     }
 }
 
@@ -285,7 +283,7 @@ fn fund_wallet(wallet: &dyn ergo_wallet_service::WalletStore, input: &ErgoBox, t
     );
 }
 
-fn transaction() -> Transaction {
+pub(super) fn transaction() -> Transaction {
     let tree = read_ergo_tree(&mut VlqReader::new(
         &hex::decode("0008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
             .unwrap(),
@@ -315,12 +313,21 @@ fn bytes(tx: &Transaction) -> Vec<u8> {
 }
 
 fn apply_empty_block(store: &mut StateStore, height: u32, parent: [u8; 32]) -> [u8; 32] {
+    apply_block(store, height, parent, vec![transaction()])
+}
+
+/// Apply a block that lists `transactions`. The state stays as it is.
+pub(super) fn apply_block(
+    store: &mut StateStore,
+    height: u32,
+    parent: [u8; 32],
+    transactions: Vec<Transaction>,
+) -> [u8; 32] {
     let miner: [u8; 33] =
         hex::decode("0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
             .unwrap()
             .try_into()
             .unwrap();
-    let transactions = vec![transaction()];
     let header = Header {
         version: 2,
         parent_id: ModifierId::from_bytes(parent),
@@ -364,7 +371,7 @@ fn apply_empty_block(store: &mut StateStore, height: u32, parent: [u8; 32]) -> [
     *id.as_bytes()
 }
 
-fn publication(store: &StateStore, tx: &Transaction, sequence: u64) -> NodeSnapshot {
+pub(super) fn publication(store: &StateStore, tx: &Transaction, sequence: u64) -> NodeSnapshot {
     let info = ApiInfo {
         agent_name: "test".into(),
         node_name: "test".into(),
@@ -616,7 +623,7 @@ fn context_response_retains_its_admission_until_body_is_dropped() {
     );
     let request = || {
         axum::http::Request::builder()
-            .uri("/api/v1/chain/spending-context")
+            .uri("/api/v1/wallet-sync/spending-context")
             .header("api_key", std::str::from_utf8(NODE_API_KEY).unwrap())
             .body(axum::body::Body::empty())
             .unwrap()
@@ -635,7 +642,7 @@ fn context_response_retains_its_admission_until_body_is_dropped() {
         let malformed = || {
             axum::http::Request::builder()
                 .method("POST")
-                .uri("/api/v1/chain/spending-context")
+                .uri("/api/v1/wallet-sync/spending-context")
                 .header("api_key", std::str::from_utf8(NODE_API_KEY).unwrap())
                 .header("content-type", "application/json")
                 .body(axum::body::Body::from("{"))
@@ -862,12 +869,14 @@ fn daemon_and_in_process_engine_build_same_transaction_and_remote_send_verifies_
             ("/wallet/payment/send", payment.clone()),
         ] {
             let (status, body) = runtime.block_on(daemon_request(&app, path, body));
-            assert_eq!(
-                status,
-                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
-                "{body}"
-            );
-            assert_eq!(body["reason"], "insufficient_funds");
+            // The Scala-compatible route has Scala's status, and the cause in
+            // `code`.
+            let (refused, cause) = match path.starts_with("/api/v1/") {
+                true => (axum::http::StatusCode::UNPROCESSABLE_ENTITY, "reason"),
+                false => (axum::http::StatusCode::BAD_REQUEST, "code"),
+            };
+            assert_eq!(status, refused, "{body}");
+            assert_eq!(body[cause], "insufficient_funds");
         }
     };
     refused_while_pending();
@@ -1113,7 +1122,7 @@ fn tx_id(tx: &Transaction) -> Digest32 {
     Digest32::from_bytes(*transaction_id(tx).unwrap().as_bytes())
 }
 
-fn first_output(tx: &Transaction) -> ErgoBox {
+pub(super) fn first_output(tx: &Transaction) -> ErgoBox {
     ErgoBox::new(
         tx.output_candidates[0].clone(),
         ModifierId::from_bytes(*tx_id(tx).as_bytes()),
@@ -1181,7 +1190,7 @@ fn spending_node(store: &StateStore, pool: SnapshotHandle) -> InProcessChainClie
 
 fn raw_context(url: &str, request: Option<&wire::SpendingContextRequest>) -> serde_json::Value {
     let http = reqwest::blocking::Client::new();
-    let url = format!("{url}api/v1/chain/spending-context");
+    let url = format!("{url}api/v1/wallet-sync/spending-context");
     let builder = match request {
         Some(request) => http.post(url).json(request),
         None => http.get(url),
@@ -1215,7 +1224,7 @@ async fn count_spending_requests(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    if request.uri().path() == "/api/v1/chain/spending-context" {
+    if request.uri().path() == "/api/v1/wallet-sync/spending-context" {
         let counter = match *request.method() {
             axum::http::Method::GET => Some(&counts.gets),
             axum::http::Method::POST => Some(&counts.posts),
@@ -1384,7 +1393,7 @@ fn over_budget_pool_lists_the_transactions_relevant_to_the_request() {
     ));
     // Older daemons see the same 503; the reason names the budget.
     let refused = reqwest::blocking::Client::new()
-        .get(format!("{}api/v1/chain/spending-context", node.url()))
+        .get(format!("{}api/v1/wallet-sync/spending-context", node.url()))
         .header("api_key", std::str::from_utf8(NODE_API_KEY).unwrap())
         .send()
         .unwrap();
@@ -1526,7 +1535,7 @@ fn node_reads_request_bodies_up_to_the_limit_and_refuses_malformed_ones() {
     let pool = pool_publication(&store, None, &[(&tx, bytes(&tx))]);
     let node = serve_node_client(Arc::new(spending_node(&store, pool)));
     let http = reqwest::blocking::Client::new();
-    let url = format!("{}api/v1/chain/spending-context", node.url());
+    let url = format!("{}api/v1/wallet-sync/spending-context", node.url());
     let key = std::str::from_utf8(NODE_API_KEY).unwrap();
     let post = |body: String| {
         http.post(&url)
@@ -1610,7 +1619,7 @@ fn node_with_get_answer(
     let auth = ergo_api::v1::V1AuthConfig::new(Some(Arc::new(keys))).into_shared();
     let mut router = axum::Router::new()
         .route(
-            "/api/v1/chain/spending-context",
+            "/api/v1/wallet-sync/spending-context",
             axum::routing::get(move || async move {
                 use ergo_api::v1::{v1_error, Reason};
                 match get_answer {
@@ -1678,7 +1687,7 @@ fn daemon_keeps_the_get_answer_when_the_request_form_fails() {
         let (node, counts) =
             node_without_request_form(&dir.path().join(format!("ledger-{case}")), post_status);
         let raw = reqwest::blocking::Client::new()
-            .post(format!("{}api/v1/chain/spending-context", node.url()))
+            .post(format!("{}api/v1/wallet-sync/spending-context", node.url()))
             .header("api_key", std::str::from_utf8(WALLET_SCOPED_KEY).unwrap())
             .header("content-type", "application/json")
             .body("{}")

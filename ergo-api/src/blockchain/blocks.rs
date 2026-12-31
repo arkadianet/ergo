@@ -68,8 +68,12 @@ pub async fn block_by_header_id_handler(
         Some(b) => b,
         None => return not_found("block not found"),
     };
+    let height = scala_block.header.height as i32;
     match build_indexed_full_block_response(&state, scala_block) {
-        Ok(Some(resp)) => Json(resp).into_response(),
+        Ok(Some(resp)) => match super::replaced(&state, height) {
+            Some(refusal) => refusal,
+            None => Json(resp).into_response(),
+        },
         // Reassembly failure (indexer lag or data inconsistency) presents
         // to the client as a clean miss — same observable shape as Scala
         // when `IndexedBlock.fromOption` returns None.
@@ -121,6 +125,9 @@ pub async fn blocks_by_header_ids_handler(
             Ok(None) => {}
             Err(error) => return internal_error(&error),
         }
+    }
+    if let Some(refusal) = super::replaced(&state, i32::MAX) {
+        return refusal;
     }
     match out.finish() {
         Ok(bytes) => crate::batch_ids::json_bytes_response(bytes),

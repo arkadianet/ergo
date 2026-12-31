@@ -40,6 +40,7 @@ impl IndexerQuery for HealthStub {
         IndexerStatus::CaughtUp
     }
     fn health(&self) -> Result<IndexerHealthDto, IndexerReadError> {
+        crate::assert_off_runtime();
         Ok(self.0.clone())
     }
     fn box_by_id(&self, _: &BoxId) -> Result<Option<IndexedBoxDto>, IndexerReadError> {
@@ -155,10 +156,10 @@ async fn indexer_status_reports_syncing_with_default_health() {
 
     let body = get_json(app, "/api/v1/indexer/status").await;
     assert_eq!(body["status"], "syncing");
-    assert_eq!(body["indexedHeight"], 500);
-    assert_eq!(body["fullHeight"], 1234);
+    assert_eq!(body["indexed_height"], 500);
+    assert_eq!(body["full_height"], 1234);
     assert!(
-        body.get("haltReason").is_none(),
+        body.get("halt_reason").is_none(),
         "no haltReason while syncing"
     );
     // Storeless handle → healthy-default repair block. `driftSkips` is a
@@ -170,7 +171,7 @@ async fn indexer_status_reports_syncing_with_default_health() {
         body["repair"].get("nextGi").is_none(),
         "nextGi omitted when no rebuild is running"
     );
-    assert!(body["repair"]["driftSkips"].is_u64());
+    assert!(body["repair"]["drift_skips"].is_u64());
     assert_eq!(body["totals"]["boxes"], 0);
     assert_eq!(body["totals"]["txs"], 0);
 }
@@ -189,8 +190,8 @@ async fn indexer_status_reports_halted_with_reason() {
 
     let body = get_json(app, "/api/v1/indexer/status").await;
     assert_eq!(body["status"], "halted");
-    assert_eq!(body["haltReason"], "db-corruption");
-    assert_eq!(body["indexedHeight"], 0);
+    assert_eq!(body["halt_reason"], "db-corruption");
+    assert_eq!(body["indexed_height"], 0);
     // A halted (storeless) handle still serves the health block — the
     // endpoint must not error exactly when the operator needs it most.
     assert_eq!(body["repair"]["pending"], false);
@@ -215,8 +216,8 @@ async fn indexer_status_reports_caught_up() {
     );
 
     let body = get_json(app, "/api/v1/indexer/status").await;
-    assert_eq!(body["status"], "caughtUp");
-    assert!(body.get("haltReason").is_none());
+    assert_eq!(body["status"], "caught_up");
+    assert!(body.get("halt_reason").is_none());
 }
 
 /// Pin the full wire contract for a degraded index: an in-flight rebuild
@@ -246,16 +247,16 @@ async fn indexer_status_pins_degraded_health_wire_shape() {
 
     let body = get_json(app, "/api/v1/indexer/status").await;
     assert_eq!(
-        body["status"], "caughtUp",
+        body["status"], "caught_up",
         "caught up yet degraded — the whole point"
     );
     assert_eq!(body["repair"]["pending"], true);
     assert_eq!(
-        body["repair"]["nextGi"], 12_345,
-        "rebuild cursor surfaces as nextGi"
+        body["repair"]["next_gi"], 12_345,
+        "rebuild cursor surfaces as next_gi"
     );
     assert_eq!(body["repair"]["skipped"], 7);
-    assert_eq!(body["repair"]["driftSkips"], 3);
+    assert_eq!(body["repair"]["drift_skips"], 3);
     assert_eq!(body["totals"]["boxes"], 56_000_000_u64);
     assert_eq!(body["totals"]["txs"], 9_500_000_u64);
 }
@@ -290,7 +291,7 @@ async fn indexer_status_omits_next_gi_during_wipe_phase() {
 }
 
 #[tokio::test]
-async fn indexer_status_404s_when_indexer_not_plumbed() {
+async fn indexer_status_says_so_without_an_indexer() {
     let read: Arc<dyn NodeReadState> = Arc::new(StubReadState { full_height: 0 });
     let app = router(
         read,
@@ -311,8 +312,8 @@ async fn indexer_status_404s_when_indexer_not_plumbed() {
         .unwrap();
     assert_eq!(
         resp.status(),
-        StatusCode::NOT_FOUND,
-        "the route must be unmounted on indexer-less wiring (UI reads 404 as disabled)",
+        StatusCode::CONFLICT,
+        "409 indexer_disabled, which the dashboard reads as switched off",
     );
 }
 

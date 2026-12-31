@@ -1518,7 +1518,7 @@ fn is_snapshot_height(height: u32, best_header_height: u32) -> bool {
     ends_snapshot_epoch(height) && best_header_height.saturating_sub(height) < SNAPSHOT_SYNC_GAP
 }
 
-/// Rebuild `/api/v1/identity` from current store state and
+/// Rebuild `/api/v1/node/info` from current store state and
 /// publish into the lock-free slot the API bridge reads. Called
 /// after each bootstrap transition that changes the prune
 /// sentinel or bootstrap provenance. Errors are logged at
@@ -1535,7 +1535,7 @@ fn refresh_api_identity(state: &mut NodeState) {
     ) {
         warn!(
             error = %e,
-            "Mode 3: failed to refresh /api/v1/identity after bootstrap transition; \
+            "Mode 3: failed to refresh /api/v1/node/info after bootstrap transition; \
              API may report stale state until the next successful refresh",
         );
     }

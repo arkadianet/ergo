@@ -113,6 +113,11 @@ pub struct ApiSection {
     /// addition to its own loopback names. Each is `host:port`.
     #[serde(default)]
     pub allowed_hosts: Vec<String>,
+    /// Pass the node's public Scala-compatible routes on to `node_url`, so an
+    /// application written for the Scala node needs one address. They need no
+    /// credential. Off by default.
+    #[serde(default)]
+    pub serve_node_api: bool,
 }
 
 /// Seed-wallet lock policy and process memory protection.
@@ -413,6 +418,8 @@ pub struct Config {
     pub unix_socket: Option<PathBuf>,
     pub tcp_fallback: Option<SocketAddr>,
     pub allowed_hosts: Vec<String>,
+    /// `[api] serve_node_api`.
+    pub serve_node_api: bool,
     pub lock_policy: LockPolicy,
     pub lock_memory: bool,
     pub unseal_key_file: Option<PathBuf>,
@@ -615,6 +622,17 @@ impl Config {
                 )));
             }
         }
+        let serve_node_api = file.api.as_ref().is_some_and(|api| api.serve_node_api);
+        if serve_node_api
+            && file
+                .tcp_fallback
+                .is_some_and(|address| names_listener(&node_url, address))
+        {
+            return Err(ConfigError::Invalid(
+                "serve_node_api needs a node_url other than the daemon's own tcp_fallback"
+                    .to_string(),
+            ));
+        }
         Ok(Self {
             mode: file.mode,
             network: file.network,
@@ -631,6 +649,7 @@ impl Config {
             unix_socket: file.unix_socket,
             tcp_fallback: file.tcp_fallback,
             allowed_hosts,
+            serve_node_api,
             lock_policy: LockPolicy::from_section(&file.security),
             lock_memory: file.security.lock_memory,
             unseal_key_file: file.security.unseal_key_file.clone(),
@@ -662,6 +681,14 @@ pub(crate) fn merge_api_section(mut file: FileConfig) -> Result<FileConfig, Conf
         }
     }
     Ok(file)
+}
+
+/// Whether a URL leads to the daemon's own loopback listener.
+fn names_listener(url: &Url, listener: SocketAddr) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    url.port_or_known_default() == Some(listener.port())
+        && (host.eq_ignore_ascii_case("localhost") || host.parse() == Ok(listener.ip()))
 }
 
 fn is_loopback_host(url: &Url) -> bool {
@@ -897,6 +924,33 @@ mod tests {
         let config = Config::from_file(toml::from_str(text).unwrap()).unwrap();
         assert_eq!(config.lock_policy.idle, Some(Duration::from_secs(300)));
         assert_eq!(config.lock_policy.max_unlocked, None);
+    }
+
+    #[test]
+    fn the_nodes_routes_are_served_only_when_asked() {
+        let load = |node_url: &str, setting: &str| {
+            let text = format!(
+                r#"
+                data_dir = "/tmp/wallet"
+                node_url = "{node_url}"
+                api_key_file = "/tmp/key"
+                local_api_key_file = "/tmp/local-key"
+                descriptor_file = "/tmp/desc"
+                [api]
+                tcp_fallback = "127.0.0.1:3033"
+                {setting}
+                "#
+            );
+            Config::from_file(merge_api_section(toml::from_str(&text).unwrap()).unwrap())
+        };
+        let node = "http://127.0.0.1:9053";
+        assert!(!load(node, "").unwrap().serve_node_api);
+        let on = "serve_node_api = true";
+        assert!(load(node, on).unwrap().serve_node_api);
+        // A daemon that passes requests on to itself.
+        for own in ["http://127.0.0.1:3033", "http://localhost:3033/"] {
+            assert!(load(own, on).is_err(), "{own}");
+        }
     }
 
     #[test]

@@ -45,45 +45,6 @@ pub struct ApiMempoolTransaction {
     pub last_checked_age_ms: u64,
 }
 
-/// A single resolved input or output box for the tx-detail drawer.
-/// `box_id`/`address`/`value`/`tokens` are all `Option` because an
-/// unconfirmed tx's spent input may not resolve against the extra-index
-/// or the pool-output overlay (dangling, or an indexer-lag miss). When a
-/// box is unresolved the wire emits `null` for every projected field —
-/// including `tokens` — so a consumer cannot mistake "unknown" for
-/// "known to have no tokens" (`null` ≠ `[]`).
-#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
-pub struct ApiIoBox {
-    pub box_id: Option<String>,
-    pub address: Option<String>,
-    pub value: Option<u64>,
-    pub tokens: Option<Vec<ApiAsset>>,
-}
-
-/// `{tokenId, amount}` asset entry on an [`ApiIoBox`].
-#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
-pub struct ApiAsset {
-    pub token_id: String,
-    pub amount: u64,
-}
-
-/// Inputs/outputs of a transaction resolved to addresses + values for the
-/// UI detail drawer, backing `GET /api/v1/transactions/{tx_id}/detail`.
-///
-/// No `confirmed` flag: the endpoint resolves a tx found in either the
-/// extra-index or the mempool, but the extra-index is not chain-state, so
-/// during indexer lag a chain-confirmed tx could be indistinguishable
-/// from a pooled one — rather than emit a label that can be wrong, the
-/// caller relies on its own context (the page it opened the drawer from).
-/// Fee is intentionally omitted: it's shown on the mempool row already,
-/// and recomputing it from possibly-unresolved inputs would be unreliable.
-#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
-pub struct ApiTxDetail {
-    pub tx_id: String,
-    pub inputs: Vec<ApiIoBox>,
-    pub outputs: Vec<ApiIoBox>,
-}
-
 /// Active mempool priority-weight function. Wire strings match
 /// `ergo_mempool::WeightFunction::name()` exactly: `"cost"`, `"size"`,
 /// `"min"`. Boot-time `TryFrom<&str>` rejects unknown names.
@@ -167,12 +128,6 @@ pub struct SubmitError {
     pub detail: Option<String>,
 }
 
-/// 200 body for `POST /api/v1/mempool/{submit,check}`.
-#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
-pub struct ApiSubmitResponse {
-    pub tx_id: String,
-}
-
 /// 4xx/5xx body for the Scala-compat submit endpoints
 /// (`POST /transactions`, `/transactions/bytes`, `/transactions/checkBytes`).
 /// Shape matches Scala's `ApiError` (`{error, reason, detail}`) where
@@ -186,28 +141,8 @@ pub struct ApiSubmitError {
     pub detail: Option<String>,
 }
 
-/// 4xx/5xx body for `POST /api/v1/mempool/{submit,check}`. Identical to
-/// [`ApiSubmitError`] minus the `error` field — Rust-native clients have
-/// the HTTP status from the response line, so duplicating it in the body
-/// is just bytes on the wire.
-#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
-pub struct ApiNativeSubmitError {
-    pub reason: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
-}
-
-impl From<ApiSubmitError> for ApiNativeSubmitError {
-    fn from(e: ApiSubmitError) -> Self {
-        Self {
-            reason: e.reason,
-            detail: e.detail,
-        }
-    }
-}
-
 /// OpenAPI request-body schema for the raw transaction bytes accepted by
-/// `POST /api/v1/mempool/{submit,check}`. The handlers take an opaque
+/// `POST /api/v1/transactions/{submit,check}`. The handlers take an opaque
 /// `axum::body::Bytes` and forward it verbatim; this renders that body as
 /// `application/octet-stream` binary (`type: string, format: binary`) in
 /// the generated spec. Documentation only — never constructed at runtime.
@@ -377,61 +312,6 @@ mod tests {
     #[test]
     fn api_weight_function_default_is_cost() {
         assert_eq!(ApiWeightFunction::default(), ApiWeightFunction::Cost);
-    }
-
-    #[test]
-    fn api_native_submit_error_omits_redundant_http_status_field() {
-        // Rust-native clients have the HTTP status from the response line
-        // already; duplicating it in the body is just bytes on the wire.
-        // Pin the absence so a future refactor cannot accidentally
-        // reintroduce the `error` field on the native shape.
-        let e = ApiNativeSubmitError {
-            reason: "non_canonical".to_string(),
-            detail: Some("amount mismatch".to_string()),
-        };
-        let v = serde_json::to_value(&e).unwrap();
-        let obj = v.as_object().expect("object");
-        assert!(
-            !obj.contains_key("error"),
-            "native shape must not duplicate the HTTP status code as `error`"
-        );
-        assert_eq!(
-            obj.get("reason").and_then(|x| x.as_str()),
-            Some("non_canonical"),
-        );
-        assert_eq!(
-            obj.get("detail").and_then(|x| x.as_str()),
-            Some("amount mismatch"),
-        );
-    }
-
-    #[test]
-    fn api_native_submit_error_omits_detail_when_none() {
-        let v = serde_json::to_value(ApiNativeSubmitError {
-            reason: "pool_full".to_string(),
-            detail: None,
-        })
-        .unwrap();
-        let obj = v.as_object().expect("object");
-        assert!(
-            !obj.contains_key("detail"),
-            "absent detail must omit the key, not serialize as null"
-        );
-    }
-
-    #[test]
-    fn api_native_submit_error_projects_from_scala_compat_shape() {
-        // The `From<ApiSubmitError>` impl drops `.error` and keeps
-        // `reason` / `detail`. Pin field-by-field so a future expansion
-        // of either type can't silently lose data.
-        let compat = ApiSubmitError {
-            error: 503,
-            reason: "overloaded".to_string(),
-            detail: Some("retry".to_string()),
-        };
-        let native: ApiNativeSubmitError = compat.into();
-        assert_eq!(native.reason, "overloaded");
-        assert_eq!(native.detail.as_deref(), Some("retry"));
     }
 
     #[test]

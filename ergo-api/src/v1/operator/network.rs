@@ -1,98 +1,70 @@
-//! `network/*` handlers. Reads (T0) project the same
-//! peer/sync state the compat `/peers/*` routes read, reshaped into the
-//! standard collection envelope + snake_case. `connect` (T1) reuses
-//! [`NodeAdmin::connect_to_peer`](crate::traits::NodeAdmin). Manual ban/unban,
-//! disconnect and saved-peer removal are acknowledged by the node action loop.
+//! `network/*` handlers. The peer list is public; `connect`, `disconnect`, bans
+//! and the removal of saved peers need the operator key and are acknowledged by
+//! the node action loop.
 
 use std::net::SocketAddr;
 use utoipa::ToSchema;
 
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Path, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::{keyed_collection, ListQuery, OperatorState};
+use super::{keyed_page, ListQuery, OperatorState};
 use crate::types::{ApiPeer, ApiPeerState};
 use crate::v1::error::{v1_error, Reason, V1Error};
-use crate::v1::routes::dto::Collection;
+use crate::v1::routes::dto::CollectionMeta;
+use crate::v1::routes::extract::V1Query;
 
-/// Default/hard page size for the peer list (node-bounded, so the
-/// default is generous and `has_more:false` in the common case).
+/// Default/hard page size for the peer list (node-bounded, so the default is
+/// generous and one page is the common case).
 const PEERS_DEFAULT_LIMIT: u32 = 256;
 const PEERS_MAX_LIMIT: u32 = 1024;
-/// Default/hard page size for the smaller network lists (blacklist / sync-info).
-const NET_DEFAULT_LIMIT: u32 = 100;
-const NET_MAX_LIMIT: u32 = 500;
 
-/// `GET /api/v1/network/peers` — T0. Collection of `ApiPeer` (reused verbatim,
-/// already snake_case) — a superset view (every tracked entry, any state).
-#[utoipa::path(
-    get, path = "/api/v1/network/peers", tag = "network",
-    params(
-        ("limit" = Option<u32>, Query, description = "Page size (default 256, cap 1024)"),
-        ("cursor" = Option<String>, Query, description = "Opaque stable keyset cursor from this list; resumes after the last address in byte-wise order"),
-    ),
-    responses(
-        (status = 200, description = "Every tracked peer (any state)", body = Collection<ApiPeer>),
-        (status = 400, description = "Invalid cursor", body = V1Error),
-    ),
-)]
-pub(crate) async fn peers(State(s): State<OperatorState>, Query(q): Query<ListQuery>) -> Response {
-    keyed_collection(
-        s.read.peers(),
-        "peers",
-        |p| &p.addr,
-        &q,
-        PEERS_DEFAULT_LIMIT,
-        PEERS_MAX_LIMIT,
-    )
+#[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PeersQuery {
+    state: Option<String>,
+    limit: Option<u32>,
+    cursor: Option<String>,
 }
 
-/// `GET /api/v1/network/connected` — T0. Server-side filter of the same
-/// `peers()` data down to handshake-complete (`state == active`) peers — no
-/// new trait method.
-#[utoipa::path(
-    get, path = "/api/v1/network/connected", tag = "network",
-    params(
-        ("limit" = Option<u32>, Query, description = "Page size (default 256, cap 1024)"),
-        ("cursor" = Option<String>, Query, description = "Opaque stable keyset cursor from this list; resumes after the last address in byte-wise order"),
-    ),
-    responses(
-        (status = 200, description = "Handshake-complete peers only", body = Collection<ApiPeer>),
-        (status = 400, description = "Invalid cursor", body = V1Error),
-    ),
-)]
-pub(crate) async fn connected(
-    State(s): State<OperatorState>,
-    Query(q): Query<ListQuery>,
-) -> Response {
-    let active: Vec<_> = s
-        .read
-        .peers()
-        .into_iter()
-        .filter(|p| p.state == ApiPeerState::Active)
-        .collect();
-    keyed_collection(
-        active,
-        "connected",
-        |p| &p.addr,
-        &q,
-        PEERS_DEFAULT_LIMIT,
-        PEERS_MAX_LIMIT,
-    )
-}
-
-/// One blacklisted-peer entry. `addr` is the clean canonical
-/// `ip[:port]` — the compat path keeps the ugly Java `InetAddress.toString()`
-/// `hostname/ip` double-form for byte-parity; v1 strips it.
+/// A row of the peer list.
 #[derive(Serialize, ToSchema)]
-pub(crate) struct BlacklistedPeer {
-    addr: String,
+#[serde(untagged)]
+pub(crate) enum NetworkPeer {
+    /// A peer this node tracks.
+    Tracked(Box<ApiPeer>),
+    /// A banned address; `state` is `blacklisted`.
+    Blacklisted { addr: String, state: &'static str },
+}
+
+impl NetworkPeer {
+    fn addr(&self) -> &str {
+        match self {
+            Self::Tracked(peer) => &peer.addr,
+            Self::Blacklisted { addr, .. } => addr,
+        }
+    }
+}
+
+/// Counters over all peers.
+#[derive(Serialize, ToSchema)]
+pub(crate) struct PeersMeta {
+    /// `null` when this node has no chain reader.
+    modifiers: Option<ModifierCounts>,
+}
+
+/// Blocks, headers and transactions asked of peers.
+#[derive(Serialize, ToSchema)]
+pub(crate) struct ModifierCounts {
+    requested: u32,
+    received: u32,
+    failed: u32,
 }
 
 /// Strip the Java `InetAddress.toString()` decoration (`hostname/1.2.3.4:9030`
@@ -104,129 +76,87 @@ fn clean_blacklist_addr(raw: &str) -> String {
     }
 }
 
-/// `GET /api/v1/network/blacklisted` — T0. Collection `{items:[{addr}], page}`
-/// over [`NodeChainQuery::peers_blacklisted`](crate::compat::NodeChainQuery),
-/// addresses cleaned to canonical form. `503 chain_reader_unavailable` when no
-/// chain reader is wired.
+/// `GET /api/v1/network/peers` — public.
 #[utoipa::path(
-    get, path = "/api/v1/network/blacklisted", tag = "network",
+    get, path = "/api/v1/network/peers", tag = "network",
     params(
-        ("limit" = Option<u32>, Query, description = "Page size (default 100, cap 500)"),
-        ("cursor" = Option<String>, Query, description = "Opaque stable keyset cursor from this list; resumes after the last address in byte-wise order"),
+        ("state" = Option<String>, Query, description = "Only peers in this state: `active` (handshake complete), `connecting`, `handshaking`, `degraded` or `disconnected`; or `blacklisted` for the banned addresses. Default: every tracked peer"),
+        ("limit" = Option<u32>, Query, description = "Page size (default 256, cap 1024)"),
+        ("cursor" = Option<String>, Query, description = "Opaque page cursor from a prior response of the same `state`"),
     ),
     responses(
-        (status = 200, description = "Blacklisted peer addresses", body = Collection<BlacklistedPeer>),
-        (status = 400, description = "Invalid cursor", body = V1Error),
-        (status = 503, description = "Chain reader unavailable", body = V1Error),
+        (status = 200, description = "Peers by address, each with its height and, in `details`, its chain status; `meta` counts what was asked of all peers", body = CollectionMeta<NetworkPeer, PeersMeta>),
+        (status = 400, description = "Invalid state or cursor", body = V1Error),
+        (status = 503, description = "Chain reader unavailable (only for `state=blacklisted`)", body = V1Error),
     ),
 )]
-pub(crate) async fn blacklisted(
+pub(crate) async fn peers(
     State(s): State<OperatorState>,
-    Query(q): Query<ListQuery>,
+    V1Query(q): V1Query<PeersQuery>,
 ) -> Response {
-    let chain = match s.chain() {
-        Ok(c) => c,
-        Err(e) => return *e,
+    let tracked = |keep: Option<ApiPeerState>| -> Vec<NetworkPeer> {
+        s.read
+            .peers()
+            .into_iter()
+            .filter(|peer| keep.is_none_or(|state| peer.state == state))
+            .map(|peer| NetworkPeer::Tracked(Box::new(peer)))
+            .collect()
     };
-    let items: Vec<BlacklistedPeer> = chain
-        .peers_blacklisted()
-        .addresses
-        .iter()
-        .map(|a| BlacklistedPeer {
-            addr: clean_blacklist_addr(a),
+    let (scope, rows) = match q.state.as_deref() {
+        None => ("tracked", tracked(None)),
+        Some("connecting") => ("connecting", tracked(Some(ApiPeerState::Connecting))),
+        Some("handshaking") => ("handshaking", tracked(Some(ApiPeerState::Handshaking))),
+        Some("active") => ("active", tracked(Some(ApiPeerState::Active))),
+        Some("degraded") => ("degraded", tracked(Some(ApiPeerState::Degraded))),
+        Some("disconnected") => ("disconnected", tracked(Some(ApiPeerState::Disconnected))),
+        Some("blacklisted") => {
+            let chain = match s.chain() {
+                Ok(c) => c,
+                Err(e) => return *e,
+            };
+            let banned = chain.peers_blacklisted().addresses;
+            let rows = banned.iter().map(|addr| NetworkPeer::Blacklisted {
+                addr: clean_blacklist_addr(addr),
+                state: "blacklisted",
+            });
+            ("blacklisted", rows.collect())
+        }
+        Some(_) => {
+            return v1_error(
+                Reason::InvalidParams,
+                "unknown peer state",
+                "use active, connecting, handshaking, degraded, disconnected or blacklisted",
+            )
+        }
+    };
+    let modifiers = s.chain.as_ref().map(|chain| {
+        let counts = chain.peers_track_info();
+        ModifierCounts {
+            requested: counts.num_requested,
+            received: counts.num_received,
+            failed: counts.num_failed,
+        }
+    });
+    let page = ListQuery {
+        limit: q.limit,
+        cursor: q.cursor,
+    };
+    match keyed_page(
+        rows,
+        scope,
+        NetworkPeer::addr,
+        &page,
+        PEERS_DEFAULT_LIMIT,
+        PEERS_MAX_LIMIT,
+    ) {
+        Ok((items, page)) => Json(CollectionMeta {
+            items,
+            page,
+            meta: PeersMeta { modifiers },
         })
-        .collect();
-    keyed_collection(
-        items,
-        "blacklisted",
-        |p| &p.addr,
-        &q,
-        NET_DEFAULT_LIMIT,
-        NET_MAX_LIMIT,
-    )
-}
-
-/// One per-peer sync-info entry. `peer_height` (not bare `height`)
-/// disambiguates whose height; `status` is the lowercased Scala
-/// `PeerChainStatus` set (`equal|younger|older|fork|unknown|nonsense`).
-#[derive(Serialize, ToSchema)]
-pub(crate) struct SyncInfoEntry {
-    addr: String,
-    peer_height: u32,
-    status: String,
-}
-
-/// `GET /api/v1/network/sync-info` — T0. Collection reshape of
-/// [`NodeChainQuery::peers_sync_info`](crate::compat::NodeChainQuery).
-#[utoipa::path(
-    get, path = "/api/v1/network/sync-info", tag = "network",
-    params(
-        ("limit" = Option<u32>, Query, description = "Page size (default 100, cap 500)"),
-        ("cursor" = Option<String>, Query, description = "Opaque stable keyset cursor from this list; resumes after the last address in byte-wise order"),
-    ),
-    responses(
-        (status = 200, description = "Per-peer sync status", body = Collection<SyncInfoEntry>),
-        (status = 400, description = "Invalid cursor", body = V1Error),
-        (status = 503, description = "Chain reader unavailable", body = V1Error),
-    ),
-)]
-pub(crate) async fn sync_info(
-    State(s): State<OperatorState>,
-    Query(q): Query<ListQuery>,
-) -> Response {
-    let chain = match s.chain() {
-        Ok(c) => c,
-        Err(e) => return *e,
-    };
-    let items: Vec<SyncInfoEntry> = chain
-        .peers_sync_info()
-        .into_iter()
-        .map(|e| SyncInfoEntry {
-            addr: e.address,
-            peer_height: e.height,
-            status: e.status.to_lowercase(),
-        })
-        .collect();
-    keyed_collection(
-        items,
-        "sync_info",
-        |p| &p.addr,
-        &q,
-        NET_DEFAULT_LIMIT,
-        NET_MAX_LIMIT,
-    )
-}
-
-/// The `network/track-info` aggregate counters. Bare object, not a
-/// collection.
-#[derive(Serialize, ToSchema)]
-pub(crate) struct TrackInfo {
-    num_requested: u32,
-    num_received: u32,
-    num_failed: u32,
-}
-
-/// `GET /api/v1/network/track-info` — T0. Bare-object reshape of
-/// [`NodeChainQuery::peers_track_info`](crate::compat::NodeChainQuery).
-#[utoipa::path(
-    get, path = "/api/v1/network/track-info", tag = "network",
-    responses(
-        (status = 200, description = "Aggregate modifier-tracking counters", body = TrackInfo),
-        (status = 503, description = "Chain reader unavailable", body = V1Error),
-    ),
-)]
-pub(crate) async fn track_info(State(s): State<OperatorState>) -> Response {
-    let chain = match s.chain() {
-        Ok(c) => c,
-        Err(e) => return *e,
-    };
-    let t = chain.peers_track_info();
-    Json(TrackInfo {
-        num_requested: t.num_requested,
-        num_received: t.num_received,
-        num_failed: t.num_failed,
-    })
-    .into_response()
+        .into_response(),
+        Err(error) => *error,
+    }
 }
 
 /// `POST /api/v1/network/connect` — T1. Body: JSON string `"host:port"`. Reuses
