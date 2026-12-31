@@ -4,7 +4,7 @@
 //!
 //! Sibling of `mod.rs`.
 
-use super::{OwnedBlockOutput, OwnedBlockTxData, StateError, BLOCK_SECTIONS, CHAIN_INDEX, HEADERS};
+use super::{sections, OwnedBlockOutput, OwnedBlockTxData, StateError, CHAIN_INDEX, HEADERS};
 use crate::wallet::scan::RescanReadError;
 use crate::wallet::WalletStoreError;
 use redb::ReadableDatabase;
@@ -53,15 +53,8 @@ pub(crate) fn build_wallet_block_txs_from_read_txn_classified(
     );
 
     // Read the block-transactions section bytes.
-    let bt_bytes = match read_txn.open_table(BLOCK_SECTIONS) {
-        Ok(t) => match t.get(bt_id.as_slice())? {
-            Some(g) => g.value().to_vec(),
-            None => return Ok(WalletBlockSections::MissingBlockTransactions),
-        },
-        Err(redb::TableError::TableDoesNotExist(_)) => {
-            return Ok(WalletBlockSections::MissingBlockTransactions);
-        }
-        Err(e) => return Err(e.into()),
+    let Some(bt_bytes) = sections::read(read_txn, &bt_id)? else {
+        return Ok(WalletBlockSections::MissingBlockTransactions);
     };
 
     // Parse the block transactions. Trusted: these are the node's own applied

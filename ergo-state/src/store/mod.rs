@@ -188,30 +188,6 @@ pub(crate) const CHAIN_INDEX: TableDefinition<u64, &[u8]> = TableDefinition::new
 /// Written after PoW validation. Never deleted.
 pub(crate) const HEADERS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("headers");
 
-/// Block sections: modifier_id (32 bytes) → section bytes.
-/// Keyed by the section's own computed ID (not header_id).
-/// Section ID = blake2b256_prefixed(type_id, header_id, section_digest).
-pub(crate) const BLOCK_SECTIONS: TableDefinition<&[u8], &[u8]> =
-    TableDefinition::new("block_sections");
-
-/// Modifier type index: modifier_id (32 bytes) → type_byte (1 byte).
-///
-/// Lets `/blocks/modifier/{id}` dispatch from id alone without re-parsing
-/// the value. Populated at section/header write time. Type bytes:
-///
-/// - 101 (`Header`)              → value lives in `HEADERS`
-/// - 102 (`BlockTransactions`)   → value lives in `BLOCK_SECTIONS`
-/// - 104 (`ADProofs`)            → value lives in `BLOCK_SECTIONS`
-/// - 108 (`Extension`)           → value lives in `BLOCK_SECTIONS`
-///
-/// Pre-existing data (from before this index) is back-filled
-/// deterministically by walking known headers and computing each header's
-/// expected three section ids; sections whose id matches one of those
-/// triples is tagged with the matching type byte. See
-/// `back_fill_modifier_type_index`.
-pub(crate) const MODIFIER_TYPE_INDEX: TableDefinition<&[u8], u8> =
-    TableDefinition::new("modifier_type_index");
-
 /// Section-height index: section modifier_id (32 bytes) → parent
 /// header height (u32). Powers Mode 3 serve gating: a peer
 /// requesting a section at height < `minimal_full_block_height`
@@ -513,6 +489,7 @@ mod apply;
 mod block_copies;
 mod pruned_sections;
 mod section_removal;
+pub(crate) mod sections;
 pub use section_removal::SectionRemovalLimits;
 
 pub mod emission;
@@ -2270,16 +2247,7 @@ impl StateStore {
         // height" for the lifetime of the store. Count freed
         // bytes (BLOCK_SECTIONS removals) so eviction telemetry
         // tracks reclaimed storage, not stale index entries.
-        let mut deleted = 0u32;
-        {
-            let mut sections = write_txn.open_table(BLOCK_SECTIONS)?;
-            for id in &section_ids {
-                if sections.remove(id.as_slice())?.is_some() {
-                    deleted += 1;
-                }
-            }
-        }
-        Ok(deleted)
+        sections::prune(write_txn, &section_ids)
     }
 
     /// Mode 3 prune low-water-mark advance — in-txn variant for
@@ -2756,14 +2724,7 @@ impl StateStore {
     /// value pre-dates the type-index back-fill.
     pub fn get_modifier_type(&self, id: &[u8; 32]) -> Result<Option<u8>, StateError> {
         let read_txn = self.db.begin_read()?;
-        match read_txn.open_table(MODIFIER_TYPE_INDEX) {
-            Ok(table) => match table.get(id.as_slice())? {
-                Some(g) => Ok(Some(g.value())),
-                None => Ok(None),
-            },
-            Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
-            Err(e) => Err(e.into()),
-        }
+        sections::modifier_type(&read_txn, id)
     }
 
     /// Retrieve a block section by its computed modifier ID.
@@ -3647,14 +3608,15 @@ impl StateStore {
             );
 
             let extension_bytes: Vec<u8> = {
-                let sec_table = write_txn.open_table(BLOCK_SECTIONS)?;
-                let guard = sec_table.get(section_id.as_slice())?.ok_or(
-                    StateError::VotedParamsMissingExtension {
-                        height: h,
-                        section_id: hex::encode(section_id),
-                    },
-                )?;
-                guard.value().to_vec()
+                let sec_table = sections::in_write(&write_txn)?;
+                let guard =
+                    sec_table
+                        .get(&section_id)?
+                        .ok_or(StateError::VotedParamsMissingExtension {
+                            height: h,
+                            section_id: hex::encode(section_id),
+                        })?;
+                guard.to_vec()
             };
             let extension = {
                 let mut r = VlqReader::new(&extension_bytes);
@@ -3808,14 +3770,14 @@ impl StateStore {
                     header.extension_root.as_bytes(),
                 );
                 let extension_bytes: Vec<u8> = {
-                    let sec_table = write_txn.open_table(BLOCK_SECTIONS)?;
-                    let guard = sec_table.get(section_id.as_slice())?.ok_or(
+                    let sec_table = sections::in_write(&write_txn)?;
+                    let guard = sec_table.get(&section_id)?.ok_or(
                         StateError::VotedParamsMissingExtension {
                             height: h,
                             section_id: hex::encode(section_id),
                         },
                     )?;
-                    guard.value().to_vec()
+                    guard.to_vec()
                 };
                 let extension = {
                     let mut r = VlqReader::new(&extension_bytes);
@@ -4463,7 +4425,7 @@ impl StateStore {
         }
 
         if let Some((id, bytes)) = &ad_proofs_section {
-            crate::header_store::insert_ad_proofs_in_txn(&write_txn, id, bytes)?;
+            sections::insert_ad_proofs(&write_txn, id, bytes)?;
         }
 
         let t0 = std::time::Instant::now();

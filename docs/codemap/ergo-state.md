@@ -72,8 +72,11 @@ migration before the handoff, offline UTXO discovery).
 - `src/active_params.rs` — `voted_params` redb table read/write helpers
   (`VOTED_PARAMS`); the `ActiveProtocolParameters` type itself lives in
   `ergo-validation`.
-- `src/header_store.rs` — `HeaderSectionTables`: the header/section tables +
-  buffered-write overlay shared by both backends.
+- `src/header_store.rs` — `HeaderSectionTables` manages the header tables
+  and buffers pending header writes for both backends.
+- `src/store/sections.rs` — reads and writes block sections and modifier
+  tags in the caller’s transaction. Height eviction keeps the height
+  tombstone so a late delivery still passes through the prune check.
 - `src/digest_store/mod.rs` — `DigestStateStore`: Mode 5 persistence sibling to
   `StateStore` (digest + chain-state history ledgers, no arena).
 - `src/digest_apply.rs` — `DigestProofVerifier`, `DigestApplyError`,

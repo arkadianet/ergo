@@ -42,7 +42,7 @@ use redb::{Database, ReadTransaction, ReadableTable};
 
 use super::meta::StateMeta;
 use super::{
-    StateError, StateStore, BLOCK_SECTIONS, CHAIN_STATE_META, HEADERS, HEADER_CHAIN_INDEX,
+    sections, StateError, StateStore, CHAIN_STATE_META, HEADERS, HEADER_CHAIN_INDEX,
     MODE2_TRUST_FIRST_EPOCH_KEY, STATE_META,
 };
 use crate::active_params;
@@ -278,15 +278,7 @@ impl CommittedSnapshot {
     /// `StateStore::get_block_section`. Used by the candidate builder for
     /// the parent extension and the emission-box lookup.
     pub fn block_section(&self, modifier_id: &[u8; 32]) -> Result<Option<Vec<u8>>, StateError> {
-        let table = match self.txn.open_table(BLOCK_SECTIONS) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-        match table.get(modifier_id.as_slice())? {
-            Some(g) => Ok(Some(g.value().to_vec())),
-            None => Ok(None),
-        }
+        sections::read(&self.txn, modifier_id)
     }
 
     /// Look up the serialized bytes of an unspent box by id within this

@@ -11,7 +11,7 @@ use crate::store::dry_run::{
     apply_change_set_to_prover, apply_change_set_via_prover, DryRunInsertMap, DryRunRemoveMap,
 };
 use crate::store::{
-    BaseDisposition, StateError, StateStore, BLOCK_SECTIONS, HEADER_CHAIN_INDEX, STATE_META,
+    sections, BaseDisposition, StateError, StateStore, HEADER_CHAIN_INDEX, STATE_META,
 };
 
 // ----- helpers -----
@@ -163,10 +163,7 @@ fn new_reads_match_store_oracle() {
     let hci_id = box_id(0x7C);
     {
         let wt = crate::begin_write_qr(&store.db).unwrap();
-        {
-            let mut t = wt.open_table(BLOCK_SECTIONS).unwrap();
-            t.insert(sec_id.as_slice(), sec_bytes.as_slice()).unwrap();
-        }
+        sections::insert_untagged(&wt, &sec_id, &sec_bytes).unwrap();
         {
             let mut t = wt.open_table(HEADER_CHAIN_INDEX).unwrap();
             t.insert(hci_height as u64, hci_id.as_slice()).unwrap();

@@ -1689,15 +1689,13 @@ impl PersistPipeline {
 
         // 9. AD proofs of the blocks that keep one.
         for (id, bytes) in jobs.iter().filter_map(|job| job.ad_proofs_section.as_ref()) {
-            crate::header_store::insert_ad_proofs_in_txn(&write_txn, id, bytes).map_err(
-                |error| {
-                    PersistBatchError::unobserved_with_source(
-                        "background_persist_ad_proofs",
-                        error.to_string(),
-                        error,
-                    )
-                },
-            )?;
+            crate::store::sections::insert_ad_proofs(&write_txn, id, bytes).map_err(|error| {
+                PersistBatchError::unobserved_with_source(
+                    "background_persist_ad_proofs",
+                    error.to_string(),
+                    error,
+                )
+            })?;
         }
 
         let commit_start = std::time::Instant::now();
