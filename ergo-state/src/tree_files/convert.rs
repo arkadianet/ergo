@@ -76,9 +76,17 @@ pub(crate) fn convert(db: &Database, files: &TreeFiles) -> Result<(), StateError
     drop(table);
     drop(txn);
     let write = crate::begin_write_qr(db)?;
-    write
-        .open_table(CHAIN_STATE_META)?
-        .insert(DATA_DIR_STATE_TYPE_KEY, STATE_TYPE.as_bytes())?;
+    {
+        // A node without blocks has a state as well, that of the genesis. It
+        // stays what it is; only `utxo`, or nothing, becomes the new type.
+        let mut chain = write.open_table(CHAIN_STATE_META)?;
+        let other = chain
+            .get(DATA_DIR_STATE_TYPE_KEY)?
+            .is_some_and(|kind| kind.value() != b"utxo");
+        if !other {
+            chain.insert(DATA_DIR_STATE_TYPE_KEY, STATE_TYPE.as_bytes())?;
+        }
+    }
     files.replace(write, new)?;
     info!(
         height,
