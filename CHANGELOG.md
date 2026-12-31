@@ -16,7 +16,7 @@ infrastructure.
 
 ## [Unreleased]
 
-## [0.19.0] - YYYY-MM-DD
+## [0.19.0] - 2026-12-31
 
 **Read this before you upgrade if you use `ergo-walletd` or `/api/v1`.**
 
