@@ -1,0 +1,130 @@
+# State tree files
+
+Since 0.20.0 the nodes of the UTXO state tree are not in `state.redb` any more
+but in files of their own, in `state.tree/` next to it. This page describes the
+files, what happens after a crash, and how an older data directory is converted.
+The code is `ergo-state/src/tree_files/`.
+
+The tree is small (about 1 GB on mainnet), and a block changes about 1,100 of
+its 6.3 million nodes, or 140 KB. In a B-tree those nodes are spread over as many
+4 KiB pages, and all of these were written for each commit. Now each commit
+appends its changes to a journal, and the whole tree is written once in several
+thousand blocks.
+
+`state.redb` keeps everything else: headers, block sections, chain index, undo
+data, voted parameters and the metadata of the state. Digest mode has no state
+tree and no such files.
+
+## Files
+
+```text
+state.redb
+state.tree/
+  <32 hex digits>/          one tree; the name is its random id
+    CURRENT                 number of the checkpoint to start from
+    00000007.checkpoint     the whole tree after one commit
+    00000007.journal        what the commits after it changed
+    00000008.journal        only while checkpoint 8 is being written
+```
+
+All numbers are little-endian, all checksums CRC-32. The exact layout is at the
+top of `base.rs` (checkpoint) and `journal.rs`.
+
+- **Journal.** One record for each commit of `state.redb` that belongs to blocks:
+  its length, a number that grows by one, the height, header id and state root
+  of the last block, and the nodes it leaves changed or removed. At the tip a
+  commit is one block. During a sync it is up to 50, and a node that several of
+  them change is written once. There is a checksum over the record and one for
+  each node, so that a single node can be checked when it is read.
+- **Checkpoint.** All nodes by id, in blocks of 4 KiB with a checksum each, and
+  an index of the first id of each block. The index is kept in memory (3 MB on
+  mainnet), so that reading a node takes one read of 4 KiB.
+- **CURRENT** is replaced with a rename, so it is always the old or the new one.
+- **`state.redb`** has a row that names the tree and the number of its last
+  record.
+
+A node is looked up in the journal first (an index in memory, about 20 bytes for
+each changed node) and in the checkpoint otherwise. A reader that needs one
+block for longer, such as a mining candidate, an API request or a state
+snapshot, stays at its record: what later records replace is kept in the index,
+and the files stay open, until it has finished.
+
+## Checkpoints
+
+When the journal holds 1.6 million different nodes (some 6,000 blocks) or 512 MB, the next durable commit of `state.redb` starts a new journal, and a thread
+writes the old checkpoint and the old journal into a new checkpoint, at up to
+200 MB/s. Blocks go on meanwhile. The order is:
+
+1. The new file is written under a temporary name, synced and renamed.
+2. `CURRENT` is replaced and synced.
+3. The old checkpoint and the old journal are removed.
+
+For these seconds the disk needs room for the tree twice. If a checkpoint cannot
+be written, the node logs a warning, goes on with the journal and tries again
+after a minute. Only when the new journal has become twice as long as it should
+be does the node stop, with the reason.
+
+## After a crash
+
+Three rules hold at every moment:
+
+1. **`state.redb` decides.** A block counts when the commit that has it is on
+   disk. That commit names the record with the block's changes.
+2. **The record is on disk first.** It is written before the commit. A commit
+   that does not wait for the disk can be lost in a crash, so its record need
+   not be on disk either; but every write transaction that could reach the disk
+   syncs the journal before it starts (`begin_write_qr`), and there is only one
+   write transaction at a time.
+3. **A checkpoint never passes `state.redb`.** It only covers records whose
+   commits are on disk, so nothing has to go back behind it.
+
+So after a crash the tree can be ahead of `state.redb`, never behind. The start
+reads the journal up to the named record, checks each on the way, cuts off what
+follows, and compares height and state root with those in `state.redb`. Blocks
+that were lost are fetched and applied again, as before: up to 8 at the tip.
+
+A record that is damaged or missing before that point cannot come from a crash
+but only from a damaged disk, or from files that do not belong together. The
+node then stops and names the file and the reason. It never goes on with an
+older or a partial tree. A damaged block of a checkpoint is found when it is
+read, with the same result. `ergo-node doctor` reads and checks every node.
+
+A rollback does not cut the journal. It adds a record with the nodes from the
+undo data, so it can go behind a checkpoint, up to `keep_versions` blocks as
+before.
+
+The lock of `state.redb` covers these files too. A second node, or a command that
+needs the node to be stopped, is refused before it touches them.
+
+## Backup
+
+`state.redb` and `state.tree/` belong together, and one is of no use without the
+other. `ergo-node backup` copies both while the database is locked; a snapshot of
+the file system works as well, because it has both at one moment. Copying the
+two one after the other while the node runs does not work.
+
+## Conversion
+
+At its first start with a data directory of an older version, the node
+
+1. checks the metadata of the state against the header of the last block,
+2. copies the nodes from the table `avl_nodes` into a first checkpoint,
+3. reads that file back, computes the label of every node from the leaves up,
+   and compares the result with the state root in the header,
+4. names the new tree in `state.redb`, with one durable commit.
+
+This takes some seconds and needs about 1 GB of free space. Until the last step the
+directory is as it was: a node that is stopped or killed begins again at the
+next start and removes what the first try left. If the nodes do not lead to the
+state root, nothing is switched and the node stops with an error. A complete tree
+that another `state.redb` names is never removed, only mentioned in the log.
+
+**There is no way back.** The same commit changes the recorded state type from
+`utxo` to `utxo (state tree in files: needs ergo-node 0.20 or newer)`. Versions
+before 0.20 compare this text with `utxo` before they write anything, refuse to
+start and show it. Their `backup`, `doctor` and similar commands refuse the
+directory too. To return to an older version, restore a backup that it made.
+
+The old table is emptied after that, 4,000 rows with each commit, which takes
+about 1,600 commits. `state.redb` does not get smaller. The 1.7 GB become free
+pages inside it, and the next blocks use them before the file grows again.

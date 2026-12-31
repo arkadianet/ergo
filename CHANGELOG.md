@@ -16,6 +16,16 @@ infrastructure.
 
 ## [Unreleased]
 
+## [0.20.0] - YYYY-MM-DD
+
+**The first start changes the data directory, and older versions cannot open it afterwards. Make a backup first if you may want to go back.**
+
+### Changed
+
+- **The state tree is in files of its own.** The nodes of the UTXO state move from `state.redb` to `state.tree/`: a journal with the changes of each block, and a file with the whole tree that is written again every few thousand blocks. RESULT. See [state tree files](docs/state-tree-files.md).
+- **An older data directory is converted at the first start.** The node copies the tree, checks it against the state root in the header of the last block, and only then switches to it. That takes some seconds and about 1 GB of free space; a node that is stopped meanwhile begins again. The place of the old table in `state.redb` is used for new blocks, the file does not get smaller. Versions before 0.20 refuse the directory with a message that says why.
+- **`state.redb` and `state.tree/` belong together.** A backup or a copy needs both; `ergo-node backup` takes both.
+
 ## [0.18.3] - 2026-12-31
 
 ### Added
