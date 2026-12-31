@@ -118,6 +118,13 @@ pub enum SyncError {
     Protocol(String),
     #[error("chain history is pruned at minimum height {0}")]
     Pruned(u32),
+    /// None of the blocks this wallet remembers is on the node's chain.
+    #[error(
+        "the node has never seen the last blocks of this wallet, down to height {0}: it follows \
+         another chain. Check that it is the right node; if it is, rescan from height 0: \
+         POST /wallet/rescan with {{\"fromHeight\": 0}}"
+    )]
+    UnknownHistory(u32),
 }
 
 impl SyncError {
@@ -232,6 +239,7 @@ impl StandaloneSyncer {
     /// |---|---|
     /// | no connection, timeout, `429`, any `5xx`, an answer that is not the node's, a refused key, a node of another version or without a block | again |
     /// | the tip moved, the node is shutting down | again |
+    /// | the node has never seen the wallet's last block | go on from an earlier one it has; stop if it has none |
     /// | the node says it pruned the blocks | stop, a new wallet history is needed |
     /// | the node refuses the request as wrong; its answer contradicts the request, itself, the proof of work or the chain read so far | stop |
     /// | one block larger than the response cap | stop |
@@ -345,7 +353,7 @@ impl StandaloneSyncer {
                 .min(self.page_limit())
                 .min(self.config.batch - processed);
             let response = if cursor.height > tip.height {
-                match self.probe_ancestor(&tip, limit, &mut rewinds_without_progress)? {
+                match self.probe_ancestor(tip.height, limit, &mut rewinds_without_progress)? {
                     Some(response) => response,
                     None => {
                         if full_rebuilds > 0 {
@@ -363,9 +371,25 @@ impl StandaloneSyncer {
                     }
                 }
             } else {
-                let (response, used) = self.blocks_since_adaptive(cursor.clone(), limit)?;
-                limit = used;
-                response
+                match self.blocks_since_adaptive(cursor.clone(), limit) {
+                    Ok((response, used)) => {
+                        limit = used;
+                        response
+                    }
+                    // A branch that was replaced while this daemon or the node
+                    // was away, or before this node had its data.
+                    Err(SyncError::Chain(ChainClientError::UnsupportedHistory { reason })) => {
+                        tracing::warn!(
+                            wallet_height = cursor.height,
+                            reason,
+                            "the node has never seen the wallet's last block; looking for an earlier one"
+                        );
+                        let below = cursor.height.saturating_sub(1);
+                        self.probe_ancestor(below, limit, &mut rewinds_without_progress)?
+                            .ok_or(SyncError::UnknownHistory(cursor.height))?
+                    }
+                    Err(error) => return Err(error),
+                }
             };
             self.check_cancelled()?;
             match response {
@@ -504,17 +528,20 @@ impl StandaloneSyncer {
         }
     }
 
-    // A node cannot resolve an above-tip cursor. Probe our own retained
-    // headers instead; a Forward answer proves that probe is canonical.
+    // A node cannot resolve a cursor above its tip or of a branch it never saw.
+    // Probe our own retained headers from `ceiling` down instead; a Forward
+    // answer proves that probe is canonical.
     fn probe_ancestor(
         &self,
-        tip: &CommittedTip,
+        mut ceiling: u32,
         limit: u32,
         attempts: &mut u32,
     ) -> Result<Option<ergo_wallet_service::BlocksSinceResponse>, SyncError> {
         use ergo_wallet_service::{AncestorBlocksSince, BlocksSinceResponse};
-        let mut ceiling = tip.height;
-        let mut rejected = false;
+        // Blocks further back with every refusal, so that a long branch does
+        // not take a request for each of its blocks.
+        let mut step = 1u32;
+        let mut rejected = None;
         loop {
             self.check_cancelled()?;
             let header = self
@@ -523,12 +550,10 @@ impl StandaloneSyncer {
                 .read()?
                 .applied_header_at_or_below(ceiling)?;
             let Some((height, header_id)) = header else {
-                if rejected {
-                    return Err(SyncError::Protocol(
-                        "node rejected all retained ancestor probes".to_string(),
-                    ));
-                }
-                return Ok(None);
+                return match rejected {
+                    Some(height) => Err(SyncError::UnknownHistory(height)),
+                    None => Ok(None),
+                };
             };
             *attempts = attempts.saturating_add(1);
             if *attempts > MAX_UNPROGRESSIVE_REWINDS {
@@ -557,13 +582,12 @@ impl StandaloneSyncer {
                     return Ok(Some(BlocksSinceResponse::Ancestor(ancestor)));
                 }
                 Err(SyncError::Chain(ChainClientError::UnsupportedHistory { .. })) => {
-                    rejected = true;
+                    rejected = Some(height);
                     if height == 0 {
-                        return Err(SyncError::Protocol(
-                            "node rejected all retained ancestor probes".to_string(),
-                        ));
+                        return Err(SyncError::UnknownHistory(height));
                     }
-                    ceiling = height - 1;
+                    ceiling = height.saturating_sub(step);
+                    step = step.saturating_mul(2);
                 }
                 other => return other.map(|(response, _)| Some(response)),
             }
@@ -1474,11 +1498,11 @@ mod tests {
             }),
         );
         seed_wallet(&syncer, 66);
-        assert!(matches!(syncer.sync_once(), Err(SyncError::Protocol(_))));
-        assert_eq!(
-            requests.lock().unwrap().len(),
-            MAX_UNPROGRESSIVE_REWINDS as usize
-        );
+        let error = syncer.sync_once().unwrap_err();
+        assert!(matches!(error, SyncError::UnknownHistory(_)), "{error}");
+        assert!(error.to_string().contains("rescan"), "{error}");
+        let heights: Vec<u32> = requests.lock().unwrap().iter().map(|r| r.0).collect();
+        assert_eq!(heights, [65, 64, 62, 58, 50, 34, 2]);
         let read = syncer.service.store().read().unwrap();
         assert_eq!(read.scan_cursor().unwrap().unwrap().height, 66);
         assert!(matches!(
@@ -1633,7 +1657,7 @@ mod tests {
         assert!(status["rescan"]["reason"]
             .as_str()
             .unwrap()
-            .contains("ancestor"));
+            .contains("rescan from height 0"));
     }
 
     #[test]

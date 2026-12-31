@@ -143,6 +143,22 @@ impl SimChain {
         created
     }
 
+    /// Replace the blocks from `height` on with empty ones of `branch`, and add
+    /// one. The node remembers nothing of the old ones.
+    pub fn replace_from(&self, height: u32, branch: u8) {
+        let mut inner = self.inner.lock().unwrap();
+        let above = inner.blocks.len() as u32 + 1;
+        inner.blocks.truncate(height as usize - 1);
+        for height in height..=above {
+            let mut id = block_id(height);
+            id[1] = branch;
+            inner.blocks.push(SimBlock {
+                block_id: id,
+                txs: Vec::new(),
+            });
+        }
+    }
+
     /// Every transaction at or below `limit` that pays to or spends from one
     /// of `trees`.
     fn touching(&self, limit: u32, trees: &[Vec<u8>]) -> Vec<IndexedTransaction> {
@@ -298,9 +314,9 @@ impl ChainClient for SimChain {
                 && inner.blocks[cursor.height as usize - 1].block_id == cursor.header_id
         };
         if !on_chain {
-            return Err(ChainClientError::Failure(
-                "the simulated chain does not reorg".into(),
-            ));
+            return Err(ChainClientError::UnsupportedHistory {
+                reason: "a block of another branch".into(),
+            });
         }
         let last = tip.height.min(cursor.height.saturating_add(request.limit));
         let blocks = (cursor.height + 1..=last)

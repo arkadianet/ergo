@@ -393,6 +393,11 @@ fn map_chain_error(error: WalletChainError) -> Response {
             "the requested chain history is no longer retained",
             format!("minimum available height: {minimum_height}"),
         ),
+        WalletChainError::UnknownBlock(detail) => v1_error(
+            Reason::UnknownBlock,
+            "this node has never seen that block",
+            detail,
+        ),
         WalletChainError::BoxNotFound => v1_error(
             Reason::BoxNotFound,
             "the requested box is not in the committed UTXO set",
@@ -531,6 +536,7 @@ pub(crate) async fn box_lookup(
     responses(
         (status = 200, description = "Forward or ancestor result", body = WalletChainBlocksSinceResponse),
         (status = 400, description = "Malformed cursor, cursor/height identity mismatch, or invalid limit", body = V1Error),
+        (status = 404, description = "This node has never seen the cursor's block (unknown_block): go on from an earlier one", body = V1Error),
         (status = 409, description = "Committed tip changed", body = V1Error),
         (status = 410, description = "Requested history is pruned", body = WalletChainPrunedBlocksSinceResponse),
         (status = 503, description = "Wallet chain adapter unavailable", body = V1Error),

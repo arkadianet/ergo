@@ -3421,6 +3421,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/V1Error'
+        '404':
+          description: 'This node has never seen the cursor''s block (unknown_block): go on from an earlier one'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1Error'
         '409':
           description: Committed tip changed
           content:
@@ -8608,6 +8614,7 @@ components:
       - tx_not_found
       - token_not_found
       - header_not_found
+      - unknown_block
       - block_not_found
       - scan_not_found
       - webhook_not_found

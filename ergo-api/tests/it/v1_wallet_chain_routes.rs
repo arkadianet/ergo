@@ -120,6 +120,7 @@ enum Mode {
     Stale,
     Pruned,
     PrunedError,
+    UnknownBlock,
     Missing,
     Unsupported,
     RejectedInvalid,
@@ -233,6 +234,7 @@ impl WalletChain for FakeChain {
                 minimum_height: 7,
             })),
             Mode::PrunedError => Err(WalletChainError::history_pruned(7)),
+            Mode::UnknownBlock => Err(WalletChainError::UnknownBlock("no parent".into())),
             Mode::Unsupported => Err(WalletChainError::Unsupported),
             _ => Ok(wire::BlocksSinceResponse::Forward(
                 wire::ForwardBlocksSince {
@@ -655,6 +657,15 @@ async fn semantic_chain_errors_map_to_v1_statuses() {
     assert_eq!(status, StatusCode::GONE);
     assert_eq!(body["type"], "pruned");
     assert_eq!(body["minimumHeight"], 7);
+
+    let (chain, _) = fake(Mode::UnknownBlock);
+    let uri = format!(
+        "/api/v1/wallet-sync/blocks-since?height=1&id={}",
+        "a".repeat(64)
+    );
+    let (status, body) = get(app(Some(chain)), &uri, Some(key)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["reason"], "unknown_block");
 
     let (chain, _) = fake(Mode::Missing);
     let (status, body) = get(

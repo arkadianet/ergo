@@ -1213,6 +1213,12 @@ fn a_contradiction_ends_the_sync_and_is_named() {
             r#"{"error":{"reason":"invalid_cursor","message":"m"}}"#.into(),
             "invalid_cursor",
         ),
+        // Of the genesis cursor nothing is further back.
+        (
+            404,
+            r#"{"error":{"reason":"unknown_block","message":"m"}}"#.into(),
+            "rescan from height 0",
+        ),
         (
             200,
             format!(r#"{{"type":"forward",{tip},"blocks":[]}}"#),
@@ -1227,6 +1233,41 @@ fn a_contradiction_ends_the_sync_and_is_named() {
         assert!(reason.contains(named), "{body}: {reason}");
         assert_eq!(fault, None, "{body}");
     }
+}
+
+/// The node lost the wallet's last blocks to another branch and never saw them,
+/// as with a new data directory: the wallet goes on from the last block both
+/// have. Without one it stops and names the way out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_branch_the_node_never_saw_is_left_at_the_last_common_block() {
+    let chain = crate::sim_chain::SimChain::new();
+    chain.push_empty(40);
+    let rig = crate::sim_chain::Rig::new(chain.clone());
+    rig.restore_and_unlock(
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+    )
+    .await;
+    rig.sync();
+    assert_eq!(rig.cursor().unwrap().0, 40);
+
+    chain.replace_from(35, 1);
+    let before = chain.blocks_since_log.lock().unwrap().len();
+    let report = rig.sync();
+    assert_eq!((report.wallet_height, report.tip), (41, chain.tip()));
+    let asked: Vec<u32> = chain.blocks_since_log.lock().unwrap()[before..]
+        .iter()
+        .map(|(height, _)| *height)
+        .collect();
+    assert!(asked.iter().all(|height| *height > 20), "{asked:?}");
+    assert!(!rig.invalidated());
+
+    chain.replace_from(1, 2);
+    let error = rig.syncer.sync_once().unwrap_err();
+    assert!(!error.retryable(), "{error}");
+    let RescanState::Failed { reason, .. } = rig.read().rescan_state().unwrap() else {
+        panic!("{error}");
+    };
+    assert!(reason.contains("rescan from height 0"), "{reason}");
 }
 
 /// A rescan that a passing fault ended is no end of the sync either.

@@ -686,9 +686,7 @@ fn map_service_error(error: ChainClientError) -> WalletChainError {
         } => WalletChainError::Failure(
             "chain history is unavailable without a minimum height".to_string(),
         ),
-        ChainClientError::UnsupportedHistory { reason } => {
-            WalletChainError::Failure(format!("chain history is unavailable: {reason}"))
-        }
+        ChainClientError::UnsupportedHistory { reason } => WalletChainError::UnknownBlock(reason),
         ChainClientError::Failure(message) => WalletChainError::Failure(message),
     }
 }
@@ -1868,6 +1866,47 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    /// Whoever names a block this node has never seen gets an answer that says
+    /// so: `unknown_block` where the block is where to go on from, and a moved
+    /// tip where it is the tip the caller expects.
+    #[test]
+    fn a_block_the_node_never_saw_has_its_own_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = StateStore::open(&dir.path().join("state.redb")).unwrap();
+        store.initialize_genesis(&[]).unwrap();
+        apply_empty_blocks(&mut store, 3);
+        let adapter = WalletChainAdapter::new(Arc::new(InProcessChainClient::from_reader(
+            ChainStoreReader::new_from_db(store.db_arc()),
+        )));
+        let stranger = "ee".repeat(32);
+        for height in [2, 3] {
+            let answer = adapter.blocks_since(wire::BlocksSinceRequest {
+                height,
+                id: stranger.clone(),
+                limit: 10,
+            });
+            assert!(
+                matches!(answer, Err(WalletChainError::UnknownBlock(_))),
+                "{answer:?}"
+            );
+        }
+        let tip = wire::ChainTip::new(3, stranger.clone()).unwrap();
+        let answer = adapter.block_at(2, tip);
+        assert!(
+            matches!(answer, Err(WalletChainError::StaleTip { .. })),
+            "{answer:?}"
+        );
+        let answer = adapter.box_lookup(wire::BoxLookupRequest {
+            box_id: "11".repeat(32),
+            tip: Some(stranger),
+            height: Some(3),
+        });
+        assert!(
+            matches!(answer, Err(WalletChainError::StaleTip { .. })),
+            "{answer:?}"
+        );
     }
 
     #[test]

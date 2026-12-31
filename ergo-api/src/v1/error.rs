@@ -51,6 +51,8 @@ pub enum Reason {
     TxNotFound,
     TokenNotFound,
     HeaderNotFound,
+    /// `wallet-sync`: the caller stands at a block this node has never seen.
+    UnknownBlock,
     BlockNotFound,
     ScanNotFound,
     WebhookNotFound,
@@ -227,11 +229,10 @@ impl Reason {
         use Reason::*;
         match self {
             // 404 — real not-found
-            BoxNotFound | TxNotFound | TokenNotFound | HeaderNotFound | BlockNotFound
-            | ScanNotFound | WebhookNotFound | AccountNotFound | CredentialNotFound
-            | AddressNotWatched | TxNotInBlock | NotBlacklisted | TemplateNotFound => {
-                StatusCode::NOT_FOUND
-            }
+            BoxNotFound | TxNotFound | TokenNotFound | HeaderNotFound | UnknownBlock
+            | BlockNotFound | ScanNotFound | WebhookNotFound | AccountNotFound
+            | CredentialNotFound | AddressNotWatched | TxNotInBlock | NotBlacklisted
+            | TemplateNotFound => StatusCode::NOT_FOUND,
 
             // 400 — invalid input + the frozen submit-domain bare verbs
             // (`map_submit_error` maps every submit verb except the transient
@@ -461,6 +462,7 @@ mod tests {
             (TxNotFound, "tx_not_found", nf),
             (TokenNotFound, "token_not_found", nf),
             (HeaderNotFound, "header_not_found", nf),
+            (UnknownBlock, "unknown_block", nf),
             (BlockNotFound, "block_not_found", nf),
             (ScanNotFound, "scan_not_found", nf),
             (WebhookNotFound, "webhook_not_found", nf),
@@ -663,9 +665,9 @@ mod tests {
     fn contract_covers_every_reason_once_no_duplicates() {
         use std::collections::BTreeSet;
         let rows = contract();
-        assert_eq!(rows.len(), 127, "expected 127 canonical reasons");
+        assert_eq!(rows.len(), 128, "expected 128 canonical reasons");
         let wires: BTreeSet<&str> = rows.iter().map(|(_, w, _)| *w).collect();
-        assert_eq!(wires.len(), 127, "wire strings must be unique");
+        assert_eq!(wires.len(), 128, "wire strings must be unique");
     }
 
     /// The wallet daemon reads this reason by the protocol's name for it.

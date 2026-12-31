@@ -156,6 +156,10 @@ pub enum WalletChainError {
     },
     #[error("chain history is pruned")]
     HistoryPruned { minimum_height: u32 },
+    /// The block the caller stands at is none this node has seen, so there is
+    /// no common block to name.
+    #[error("the block is unknown to this node: {0}")]
+    UnknownBlock(String),
     #[error("the requested box is not in the committed UTXO set")]
     BoxNotFound,
     #[error("the chain request is invalid: {0}")]

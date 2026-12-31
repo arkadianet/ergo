@@ -399,7 +399,12 @@ impl HttpChainClient {
             }));
         }
         if of_the_node && status == StatusCode::NOT_FOUND {
-            return Ok(unexpected_not_found(&body));
+            return Ok(match native_reason(&body).as_deref() {
+                Some(UNKNOWN_BLOCK) => ChainClientError::UnsupportedHistory {
+                    reason: "the node has never seen that block".into(),
+                },
+                _ => unexpected_not_found(&body),
+            });
         }
         if of_the_node && status == StatusCode::GONE {
             return pruned_history(&body);
@@ -1221,6 +1226,8 @@ fn read_page(response: Response, limit: usize, blocks: u32) -> Result<Vec<u8>, C
 /// The reason with which the node's native API says that a box is not in the
 /// state it was asked for.
 const NO_SUCH_BOX: &str = "box_not_found";
+/// The reason of a `404` for a block to go on from that the node never saw.
+const UNKNOWN_BLOCK: &str = "unknown_block";
 
 /// The reason in a native error, `{"error": {"reason": …}}`. Other members are
 /// for people, and a newer node may add some.
