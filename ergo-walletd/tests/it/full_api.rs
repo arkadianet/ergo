@@ -237,6 +237,20 @@ fn app_with_mempool(
     message_signing: bool,
     mempool: Arc<dyn MempoolOverlay>,
 ) -> (Router, Arc<SpendingSpy>, Arc<dyn WalletStore>) {
+    let (app, spy, store, _) = app_with_tip(dir, message_signing, mempool);
+    (app, spy, store)
+}
+
+fn app_with_tip(
+    dir: &tempfile::TempDir,
+    message_signing: bool,
+    mempool: Arc<dyn MempoolOverlay>,
+) -> (
+    Router,
+    Arc<SpendingSpy>,
+    Arc<dyn WalletStore>,
+    Arc<CachedNodeTip>,
+) {
     let store: Arc<dyn WalletStore> = Arc::new(
         RedbWalletStore::open_standalone(dir.path().join("wallet.redb"))
             .unwrap()
@@ -261,12 +275,53 @@ fn app_with_mempool(
     if message_signing {
         host.allow_message_signing();
     }
+    let tip = context.tip.clone();
     (
         seed_router(context, host, ApiKey::from_test(KEY.as_bytes().to_vec())),
         spy,
         store,
+        tip,
     )
 }
+
+/// While the sync does not get through to the node, both statuses say why.
+#[tokio::test]
+async fn the_status_names_what_keeps_the_sync_from_the_node() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _, store, tip) = app_with_tip(&dir, false, Arc::new(NoopMempoolOverlay::new()));
+    let status = async || {
+        let (_, native) = request(&app, "GET", "/status", Some(KEY), "").await;
+        let (_, scala) = request(&app, "GET", "/wallet/status", Some(KEY), "").await;
+        (native["sync"].clone(), scala["error"].clone())
+    };
+    let set = |state: ergo_wallet_service::RescanState| {
+        let mut write = store.begin_write().unwrap();
+        write.set_scan_invalidated(false).unwrap();
+        write.set_rescan_state(&state).unwrap();
+        write.commit().unwrap();
+    };
+    set(ergo_wallet_service::RescanState::Idle);
+    assert_eq!(status().await.1, "");
+    tip.note_fault(Some("node returned HTTP 500".into()));
+    let (native, scala) = status().await;
+    let expected = json!({"type": "unavailable", "detail": "node returned HTTP 500"});
+    assert_eq!(native, expected);
+    assert_eq!(scala, "node returned HTTP 500");
+    // A pass that runs is past it, and one that stopped has its own reason.
+    set(ergo_wallet_service::RescanState::Running { from_height: 1 });
+    assert_eq!(
+        status().await,
+        (json!({"type": "syncing"}), json!("rescan_running"))
+    );
+    let reason = "contradiction".to_string();
+    set(ergo_wallet_service::RescanState::Failed { height: 1, reason });
+    let failed = (
+        json!({"type": "failed"}),
+        json!("rescan_failed: contradiction"),
+    );
+    assert_eq!(status().await, failed);
+}
+
 async fn request(
     app: &Router,
     method: &str,

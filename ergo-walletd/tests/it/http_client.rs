@@ -79,7 +79,7 @@ where
     (format!("http://{address}/"), handle)
 }
 
-fn client(url: &str) -> HttpChainClient {
+pub(crate) fn client(url: &str) -> HttpChainClient {
     HttpChainClient::with_timeouts(
         Url::parse(url).unwrap(),
         ApiKey::from_test(b"secret".to_vec()),
@@ -178,6 +178,21 @@ fn not_found_box_lookup_is_an_explicit_absent_utxo() {
     handle.join().unwrap();
 }
 
+/// A newer node may say more than this one, and an older one less: the reason is
+/// what counts.
+#[test]
+fn a_missing_box_is_known_by_the_reason_alone() {
+    for body in [
+        r#"{"error":{"reason":"box_not_found"}}"#,
+        r#"{"error":{"reason":"box_not_found","message":"","detail":"","hint":"x"},"requestId":7}"#,
+    ] {
+        let (url, handle) = serve_once(move |_, _| (404, body.to_string()));
+        let answer = client(&url).lookup_utxo([3; 32], CommittedTip::new(1, [1; 32]));
+        assert!(answer.expect(body).utxo.is_none());
+        handle.join().unwrap();
+    }
+}
+
 /// A box is missing only when the node says so in its own words. What a proxy,
 /// another service or another version answers says nothing about it, and taking
 /// it for "spent" would hide coins.
@@ -193,7 +208,7 @@ fn no_other_answer_makes_a_box_missing() {
         (404, r#"{"message":"no Route matched with those values"}"#),
         (404, r#"{"error":"box_not_found"}"#),
         (404, r#"{"error":404,"reason":"box_not_found","detail":""}"#),
-        (404, r#"{"error":{"reason":"box_not_found"}}"#),
+        (404, r#"{"error":{"message":"box_not_found"}}"#),
         (
             404,
             r#"{"error":{"reason":"tx_not_found","message":"","detail":""}}"#,
@@ -218,8 +233,8 @@ fn no_other_answer_makes_a_box_missing() {
     }
 }
 
-/// The other requests fail as well on an answer that is not the node's. A `404`
-/// of a proxy is an outage, which the sync waits out.
+/// The other requests fail as well on an answer that is not the node's. That is
+/// an outage, which the sync waits out.
 #[test]
 fn answers_that_are_not_the_nodes_are_errors() {
     use ergo_wallet_service::{BlocksSinceRequest, ChainCursor, SubmitRequest};
@@ -258,13 +273,20 @@ fn answers_that_are_not_the_nodes_are_errors() {
             (404, NO_SUCH_BOX),
             (200, "<html>welcome</html>"),
             (200, "{}"),
+            (200, ""),
+            (200, r#"{"tip":{"height":1,"#),
+            (400, "<html>400</html>"),
+            (410, "<html>410</html>"),
+            (410, ""),
+            (500, ""),
+            (500, NO_SUCH_BOX),
+            (501, "{}"),
+            (520, "<html>520</html>"),
         ] {
             let (url, handle) = serve_once(move |_, _| (status, body.to_string()));
             let error = ask(&client(&url)).unwrap_or_else(|| panic!("{name}: {status} {body}"));
-            if status == 404 {
-                let outage = matches!(error, ChainClientError::Unavailable(_));
-                assert!(outage, "{name}: {body}: {error:?}");
-            }
+            let outage = matches!(error, ChainClientError::Unavailable(_));
+            assert!(outage, "{name}: {status} {body}: {error:?}");
             handle.join().unwrap();
         }
         let unknown = r#"{"error":404,"reason":"not-found","detail":""}"#;
@@ -299,7 +321,7 @@ fn canonical_box_identity_and_forward_tip_identity_are_checked() {
         (
             200,
             format!(
-                r#"{{"type":"forward","tip":{{"height":1,"headerId":"{}"}},"blocks":[{{"blockId":"{}","height":1,"parentId":"{}","transactions":[]}}]}}"#,
+                r#"{{"type":"forward","tip":{{"height":1,"headerId":"{}"}},"blocks":[{{"blockId":"{}","height":1,"parentId":"{}","headerBytes":"00","transactions":[]}}]}}"#,
                 id(2),
                 id(1),
                 id(0)
@@ -320,7 +342,10 @@ fn canonical_box_identity_and_forward_tip_identity_are_checked() {
 
 /// Serve `requests` requests, one connection each, answering from `handler`
 /// with `(status, body)` for the request path.
-fn serve_many<F>(requests: usize, handler: F) -> (String, thread::JoinHandle<Vec<String>>)
+pub(crate) fn serve_many<F>(
+    requests: usize,
+    handler: F,
+) -> (String, thread::JoinHandle<Vec<String>>)
 where
     F: Fn(&str) -> (u16, String) + Send + 'static,
 {

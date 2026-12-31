@@ -478,7 +478,10 @@ and `WALLET_SCAN_TXS`.
   the writer gate while parked; an actual key change permits replay without
   restarting, even if recording the failure metadata had failed.
   The watch worker stops on terminal failure. A sync-worker panic stops the daemon. A reorg that *does* rewind is a warn and
-  a continue — the old fixed "8 rebuilds per batch" cap is gone. Terminal and
+  a continue — the old fixed "8 rebuilds per batch" cap is gone. A `5xx`, a body
+  that cannot be read as the node's and a refused key are faults that pass, and
+  `/status` and `/wallet/status` name them (`StandaloneSyncer::sync_once` has the
+  list). Terminal and
   retryable failures log at `error`/`warn` with locally generated text only.
 - **Bounded reads.** `/status` never blocks on an unbounded node request: it
   serves the tip the sync loop last observed and only probes when that
@@ -493,8 +496,8 @@ and `WALLET_SCAN_TXS`.
   `idle` write per tick instead of `running` followed by `idle`.
 
 A pass that exhausts its block budget continues immediately. Completed passes,
-seed passes with no keys, and retryable errors wait for `sync_interval`;
-terminal errors suspend syncing while `/status` remains available. Seed workers
+and seed passes with no keys wait for `sync_interval`. After a fault that passes
+the wait doubles with each further one, up to two minutes; terminal errors suspend syncing while `/status` remains available. Seed workers
 remain parked until committed tracked-key rows change.
 `shutdown_timeout_secs` (default 5) bounds shutdown waiting, with cancellation
 checked between blocks, retries, and HTTP requests. An in-flight blocking HTTP

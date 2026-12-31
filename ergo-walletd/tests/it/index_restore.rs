@@ -327,6 +327,23 @@ async fn an_index_that_disagrees_with_the_chain_is_not_trusted() {
     assert!(!rig.invalidated());
 }
 
+/// A node that is in order but for its index must not hold a restore up for ever.
+#[tokio::test]
+async fn an_index_that_keeps_failing_gives_way_to_the_blocks() {
+    let (baseline, _rig) = scanned_baseline(false).await;
+    let keys = Keys::from_phrase(PHRASE);
+    let chain = busy_chain(&keys, false);
+    chain.index_faulty.store(true, Ordering::SeqCst);
+    let rig = Rig::new(chain.clone());
+    rig.restore_and_unlock(PHRASE).await;
+    for _ in 0..3 {
+        let error = rig.host.sync_once(&rig.syncer).unwrap_err();
+        assert!(error.retryable(), "{error}");
+    }
+    rig.sync();
+    assert_eq!(rig.summary(), baseline);
+}
+
 #[tokio::test]
 async fn registered_scans_keep_the_wallet_on_the_block_scan() {
     let keys = Keys::from_phrase(PHRASE);
