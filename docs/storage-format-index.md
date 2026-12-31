@@ -100,8 +100,10 @@ L = 88 and this payload.
 | 80 | Records | `u64` |
 
 Both number sequences start at 0 and must be contiguous across each
-kind of file. Counts are for the height interval. The manifests and file
-headers must agree with the corresponding directory entries. In a
+kind of file, ending at the manifest's next numbers. Check the descriptor
+against the file kind, interval and physical page count. Check each file's
+last header ID, first numbers and counts against the directory records
+in its interval. The final ID must match the manifest. In a
 directory the root is zero and records counts heights. In a run it counts
 physical leaf entries, including removals. Only the header page has kind 0.
 
@@ -124,25 +126,35 @@ offsets, agreement with all counts and exact consumption of each record.
 A block record begins with `header_id[32], u8 block_version, V preamble,
 V transaction_count`. Preamble counts the bytes before the first
 transaction in the original transactions section, including the header
-ID, version marker if present and transaction count. Then, in wire order,
-each transaction is encoded as follows.
+ID, version marker if present and transaction count. Use the version
+carried by the transactions section. Read the first unsigned integer
+after its header ID. If this exceeds 10,000,000, take the low byte of
+its difference from 10,000,000. Otherwise use 1. Neither the header
+version nor a current voting parameter replaces this wire version.
+Then, in wire order, each transaction is encoded as follows.
 
 | Field | Encoding |
 | --- | --- |
 | Size in the original section | `V` |
 | Size returned by the index API | `V`, the existing transaction serializer's size |
 | Transaction ID | full `[32]` |
+| Layout | `u8`, 0 requires whole-transaction decoding, 1 permits direct reads |
 | Number of distinct tokens in the wire table | `V` |
 | Output count O | `V` |
-| Lengths of the O indexed output candidates | O unsigned `V` values |
+| Lengths of the O indexed output candidates in the original section | O unsigned `V` values |
 | Input count I | `V` |
-| Lengths of the I serialized inputs | I unsigned `V` values |
+| Lengths of the I inputs in the original section | I unsigned `V` values |
 | Global box numbers of those inputs | I unsigned `V` values |
 
 I and O fit `u16`. The two sizes, token count and lengths fit `u32`.
-Input and output lengths are positive. A genesis input retains the existing
-visible number 0. Only a recognized protocol-genesis ID permits this
-exception. No genesis output is inserted before global box 0.
+Input and output lengths are positive. Always store all input lengths,
+including at height 1. A protocol-genesis input has placeholder number
+0. Identify it by its full wire box ID in the active network's genesis
+set. A number alone is insufficient. Such an input never spends a live
+row or emits a tag 03 entry. No genesis output is inserted before global
+box 0. Preserve the existing API behavior. Height 1 has an empty input
+number list. For a later protocol-genesis spend the list contains the
+placeholder 0. A real spend of global box 0 must match that box's ID.
 
 ### Reading one output and its spending proof
 
@@ -152,17 +164,38 @@ of n, and T its token count. The first output begins at
 `E - sum(output lengths)`. The T raw token IDs occupy the 32T bytes ending
 `v(O)` bytes before that position. The token count immediately precedes
 them. Input 0 begins `v(I)` bytes after the transaction start. Prefix
-sums give the individual ranges. The bytes between the end of the inputs
-and the token count contain the data-input count and data-input IDs.
-Require all ranges to be disjoint, in bounds and consistent with the
-observed wire layout. Use a checked full transaction read for exceptional
-wire encodings. Reject inconsistent data.
+sums give the individual ranges. Let A be the transaction start, B the
+end of the inputs, C the start of the token count, K the start of the
+token IDs and P the first output. Use checked arithmetic throughout.
+
+When indexing and inspecting, parse the complete accepted transaction
+in its original scope. Require the counts, lengths and positions to
+agree with this parse. Set layout 1 exactly when the following hold.
+
+* The count bytes at `[A,A+v(I))`, `[C,K)` and `[P-v(O),P)` are exactly
+  `V(I)`, `V(T)` and `V(O)`.
+* `[B,C)` consists of a minimal `V(D)` and exactly D data-input IDs of
+  32 bytes. All ranges are disjoint and inside the transaction.
+* Each input and indexed output decodes independently, consuming its
+  entire original slice, with the same result as in the full parse.
+  Use the same wire version and token table. Earlier elements can
+  leave bindings, constants or nesting state on the transaction reader.
+
+Otherwise set layout 0. This byte avoids reading distant count fields
+or earlier elements on every lookup. Layout 0, a failed direct parse,
+a layout mismatch or an ID mismatch requires a checked full transaction
+read in its original scope. Consume exactly the recorded wire size,
+check the transaction ID and positions against the directory and repeat
+all required identity checks. Reject any remaining discrepancy.
 
 Decode the selected candidate in the context of this block version and
 header. Expand token indices using its token table. Serialize a standalone
-box with the full originating transaction ID and zero-based output index.
+box using the existing standalone serializer's version-1 register
+encoding, the full originating transaction ID and zero-based output index.
 Compare H of those bytes to the full live ID or to the box ID in the
-referenced spending input. Also compare with the caller's full ID where
+referenced spending input. For a live box found by number require a
+tag 20 entry under that hash with the same global number. Also compare
+with the caller's full ID where
 supplied. A short lookup prefix cannot establish a match. For a spent
 box read the spending input by ordinal, checking its full ID before using
 its proof. The hash of a box does not cover that proof. Check the containing
@@ -183,8 +216,9 @@ the value length is `code - 1`, with a maximum of 16 MiB. An empty value
 has code 1. Lengths through 3,072 are followed by that many bytes.
 Larger lengths are followed instead by a `u32` first overflow page.
 
-Overflow pages (kind 5) follow the leaf in the order of the large values
-in it. Each value starts on a fresh page. Concatenate their payloads
+Overflow pages (kind 5) immediately follow the leaf in the order of
+the large values in it. Each value starts on a fresh page and occupies
+exactly `ceil(length / 4080)` consecutive pages. Concatenate their payloads
 using exactly 4,080 bytes per page except for that value's last page.
 The final length must agree. No overflow page is shared.
 
@@ -193,7 +227,8 @@ Branches (kind 4) start with a `u16` child count. Each entry has
 exact first key and its total number of leaf entries. This supports
 counting or skipping a range without visiting every key. Children are
 nonempty, strictly ordered, disjoint and at the same depth. References
-go to lower page numbers. The tree is at most 32 levels deep.
+go to lower page numbers. A branch root has at least two children.
+A non-root branch may have one. The tree is at most 32 levels deep.
 
 Pack leaves greedily in key order, beginning each next leaf after any
 overflow pages. Then pack each branch level greedily from left to right
@@ -232,14 +267,19 @@ then `V token_count` and that many `k, V amount` pairs in original order.
 The flag is 0 or 1. Use the same address, template, rent and token
 derivations as on the original accepted box. Preserve the order of
 address tokens by sorting their first positive (box, token ordinal)
-positions. Remove a zero balance from the token list. A later positive
-balance gets a new position.
+positions, both zero based. In each transaction process all inputs
+before all outputs, in wire order. Zero ERG and zero token balances
+are removals for tags 25 and 26 respectively. A later positive token
+balance gets a new position, even within the same transaction. An
+address with history and no ERG row has balance zero.
 
 Prefix-ID lookup enumerates all matching candidates and checks full IDs.
 History entries are immutable. The newest occurrence of a live key or
-removal wins, including unsealed layers. When merging adjacent equal
-aligned spans, retain removals that can still mask an older value. A
-removal can be dropped at height 1 or when the key's only possible
-creation is in the merged interval. Do not expose a spent live row from
-an older file. Merges keep all history in number order and never copy
-whole boxes, transactions or spending proofs.
+removal wins, including unsealed layers. Use the same rules when sealing
+and when merging adjacent equal aligned spans. Reduce in chronological
+order. For tags 20 through 24, a creation followed by a removal of the
+same key in this interval cancels both. Retain every other removal,
+including those for tags 25 and 26, unless the interval starts at
+height 1. In that case discard all remaining removals. Merges preserve
+history in number order and never copy whole boxes, transactions or
+spending proofs.

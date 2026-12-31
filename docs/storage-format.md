@@ -96,6 +96,11 @@ not excuse a damaged local copy. Keep one immutable dictionary in memory
 per store, shared by both streams and all readers. Check additional copies
 by streaming them through the hash. Use the embedded bytes as the Zstd
 dictionary. Its Zstd identifier alone does not establish identity.
+Use Zstd's automatic dictionary mode. A dictionary with the formatted
+dictionary magic must parse as such. Otherwise use the bytes as raw
+content. If the catalog has no files, a writer may choose a new dictionary
+when publishing the next file. Change the store hash in that transaction
+and keep the number sequence. With any files present the hash is fixed.
 
 ### Frames
 
@@ -125,10 +130,13 @@ within these bounds.** The current writing targets of 64 KiB for stream 1
 and 128 KiB for stream 2 are policy. They may change between frames in
 one file. Neither target is needed for decoding or locating a frame.
 
-Codec 0 requires `S = U`. Codec 1 is exactly one standard Zstd frame,
-with window at most 1 MiB and the file dictionary. Reject skippable frames,
-concatenation, an inconsistent declared content size, extra input or an
-output other than U bytes. Check the frame CRC before decompression, then
+Codec 0 requires `S = U`. Codec 1 is exactly one standard Zstd frame using
+the file dictionary. Require the **exact** decoded window size, including
+the mantissa, to be at most 1,048,576 bytes. A dictionary ID may be absent
+or zero. A nonzero ID must match the formatted dictionary. The content
+size and Zstd content checksum are optional. Check each if present.
+Reject skippable frames, concatenation, extra input or an output other
+than U bytes. Check the frame CRC before decompression, then
 the content CRC. The catalog hash is `H(the exact stored frame including
 the 32-byte header and table)`. Verify it on read-back, inspection, backup
 verification and repair. A section ID alone cannot detect every change
@@ -151,6 +159,7 @@ lengths sum to U. The starting position in this payload is the sum of
 preceding lengths. Each part fits the original length. The parts of one
 section agree on identity, kind, height and original length. In section
 order they cover exactly `[0, original length)` without overlap or gaps.
+Within a frame each section ID occurs at most once.
 Only an empty section can have a zero-length part, exactly one at offset
 zero. A zero-length frame is literal with one such part. Stream 1 contains
 102 and 108, stream 2 contains 104. A preserved untyped legacy section
@@ -182,14 +191,24 @@ after its last committed frame, or just after its padded prefix. At seal,
 pad the last page, set `sealed = 1` and set end to `4096*N`. The hash
 then covers all data, the checksum table and parity. Sealed length is
 derived from end by the shared rule. End never includes the table or parity.
+Require `1 <= number < next_number` for every file, even after pruning.
+Require `next_number >= 1` and at most one active file per stream.
+For either status, `padded_prefix <= end <= 67,108,864`. A sealed end
+must be divisible by 4,096. Every location must start at or after the
+padded prefix and end at or before the pinned end, in the stream of the
+corresponding kind. Reference lists follow increasing (number, offset)
+order with no overlaps.
 
-An applied row covers an inclusive height interval. Seek to the first key
-for the stream with `last >= height`, continuing over all matching rows,
-including ties and continuations. The interval is the portion still on
-the applied branch. A rollback can shorten the upper bound of a frame
-spanning the fork. Move displaced sections to the full-ID lookup in
-the same transaction. A frame can consequently have both kinds of
-reference. The physical part table never changes.
+An applied row covers the inclusive portion of a frame still on the
+applied branch. Require `lowest <= first <= last <= highest` and
+`first >= 1`. In key order within one stream, adjacent rows must satisfy
+`previous.last <= next.first`. Equality allows continuations. A writer
+filling a gap must stop at a neighboring interval boundary. A late
+section may instead be stored by ID. Check the full-ID table first.
+Otherwise seek to `(stream, height, 0, 0)` and visit rows until the
+stream changes or `first > height`. Include ties and continuations.
+Use only matching IDs at the requested height. Only after these two
+lookups miss may the reader consult the legacy source.
 
 Status 0 is a one-byte deletion marker. Status 1 is followed by
 `u8 kind, u32 height, u32 original_length, V count` and that many
@@ -200,6 +219,30 @@ Keep submitted, side and displaced sections readable this way. Preserve
 the header-derived section-height catalog and its pruning tombstones.
 Deleting one section must not hide neighbors sharing a frame.
 
+### Changing the applied interval
+
+* On rollback to height R, visit rows with `last > R`. For each displaced
+  section in their logical intervals, gather all its locations. Install
+  a status-1 row only if no by-ID row already exists. Preserve deletions
+  and replacements. Drop rows with `first > R`, otherwise change their
+  last height to R. Commit all changes together. The physical part table
+  stays unchanged. A frame may have references of both kinds.
+* When applying a section already stored by ID, a matching status-1 row
+  can remain its sole reference. To change to a height lookup, publish
+  all its locations and remove its override in one transaction. A
+  deletion can be replaced only by an explicit, verified write permitted
+  by the pruning floor.
+* Pruning advances one persistent floor, the greatest of all contiguous
+  prefixes requested for removal plus one. Drop rows ending below it,
+  raise `first` on straddling rows, and evict by-ID sections of known
+  lower heights including those of side headers. Suppress legacy reads
+  below the floor. For isolated deletions use status 0. Coalesce touching
+  or overlapping pending deletion intervals, preserving every disjoint
+  interval until processed. A deletion marker can be discarded only
+  when neither a physical interval reachable by height nor a legacy
+  source can expose that section. An unknown height alone never justifies
+  deletion.
+
 ### Publication and recovery
 
 1. Append data before referring to it in the same state transaction
@@ -209,11 +252,15 @@ Deleting one section must not hide neighbors sharing a frame.
    Stop publication and prevent a later close from committing if sync fails.
 2. Once a prefix is durable, leave the whole last page untouched.
    Pad to the next page before syncing and resume on that boundary.
-   A sealed file is immutable. On restart the recovered state rows determine
-   the valid ends. Check referenced lengths and identities. Ignore uncommitted
-   tails, truncate them before reuse and preserve the last published page.
-   Never silently shorten a committed prefix.
+   The active catalog end excludes this padding. On restart compute
+   `padded = 4096 * ceil(end / 4096)` for each committed active file.
+   Require at least `padded` bytes and verify that `[end, padded)` is
+   all zero. Truncate only the tail beyond `padded` before reuse, then
+   append at `padded`. For the example proof file this means 8,192,
+   even though the row stores 4,229. Missing or damaged promised bytes
+   are an error. A sealed file is immutable and must have its exact
+   sealed length.
 3. Remove references durably before unlinking a file. Wait for old snapshots
-   to release it and sync the directory after unlink. Merge every pruned
-   range. Reclaim only files without surviving references. A new store
+   to release it and sync the directory after unlink. Reclaim only
+   files without surviving references. A new store
    never adopts or cleans another store's directory.

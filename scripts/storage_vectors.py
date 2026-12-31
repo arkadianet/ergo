@@ -45,13 +45,14 @@ def page(i, kind, payload):
 
 
 def seal(pages):
-    # Each example fits in a single parity lane.
-    assert 0 < len(pages) <= 64
-    parity = 0
-    for p in pages:
+    # All examples fit in a single group. One deliberately needs two lanes.
+    assert 0 < len(pages) <= 16384
+    parity = [0] * ((len(pages) + 63) // 64)
+    for i, p in enumerate(pages):
         assert len(p) == PAGE
-        parity ^= int.from_bytes(p, "little")
-    return b"".join(pages) + b"".join(map(crc, pages)) + parity.to_bytes(PAGE, "little")
+        parity[i % len(parity)] ^= int.from_bytes(p, "little")
+    checks = b"".join(map(crc, pages))
+    return b"".join(pages) + checks + b"".join(p.to_bytes(PAGE, "little") for p in parity)
 
 
 def block_header(stream, number):
@@ -68,12 +69,17 @@ def part(kind, height, header, root, data, start=0, end=None):
     return entry, chunk, height
 
 
-def frame(stream, parts, zstd=False):
+def frame(stream, parts, zstd=False, backref=False):
     table = b"".join(p[0] for p in parts)
     plain = b"".join(p[1] for p in parts)
     heights = [p[2] for p in parts]
     encoded = plain
-    if zstd:
+    if backref:
+        # A fixed standard frame with one match against the raw dictionary.
+        # zstd -3 --no-check --stream-size=128 -D dictionary
+        assert zstd and plain == DICTIONARY
+        encoded = bytes.fromhex("28b52ffd20803d00000001007da40a08")
+    elif zstd:
         # Standard single-segment Zstd frame with one final literal block.
         # No dependency on the compressor build or its choice of matches.
         assert 0 < len(plain) < 256
@@ -84,8 +90,9 @@ def frame(stream, parts, zstd=False):
     return prefix + crc(prefix + table + encoded) + table + encoded
 
 
-def index_header(kind, head, root, count):
-    data = le("HBBII32sQQQQIQ", 1, kind, 0, 1, 2, head, 0, 2, 0, 4, root, count)
+def index_header(kind, head, root, count, first=1):
+    data = le("HBBII32sQQQQIQ", 1, kind, 0, first, first + 1, head,
+              first - 1, 2, 2 * (first - 1), 4, root, count)
     assert len(data) == 88
     return page(0, 0, data)
 
@@ -129,9 +136,33 @@ def branches(head):
     second = le("H", 1) + entry(0, key(3), short) + short
     root = (le("H", 2) + v(33) + gone + le("IQ", 1, 3)
             + v(33) + key(3) + le("IQ", 4, 1))
-    return seal([index_header(2, head, 5, 4), page(1, 3, first),
+    return seal([index_header(2, head, 5, 4, first=3), page(1, 3, first),
                  page(2, 5, long[:4080]), page(3, 5, long[4080:]),
                  page(4, 3, second), page(5, 4, root)])
+
+
+def tokens(head):
+    """Structural fixture for token history, live listings and ordering."""
+    a, k, box = h(b"address"), h(b"token"), h(b"box")
+    number = (2).to_bytes(8, "big")
+    rows = {
+        b"\x13" + k + number: b"",
+        b"\x20" + box: fields(2, 1000000, 2, 1, 150) + a + fields(0, 1) + k + v(300),
+        b"\x23" + k + number: b"",
+        b"\x26" + a + k: v(300) + number + bytes(4),
+    }
+    return seal([index_header(2, head, 1, len(rows)), leaf(rows)])
+
+
+def two_lanes():
+    """One full literal section and a dictionary-dependent legacy section."""
+    data = block_header(1, 3)
+    literal = bytes(range(256)) * 1008  # 63 pages
+    data += frame(1, [part(0, 0, bytes(32), h(literal), literal)])
+    copied = part(0, 0, bytes(32), h(DICTIONARY), DICTIONARY)
+    data += frame(1, [copied], zstd=True, backref=True)
+    data = data.ljust(65 * PAGE, b"\0")
+    return seal([data[i:i + PAGE] for i in range(0, len(data), PAGE)])
 
 
 def mainnet():
@@ -206,12 +237,13 @@ def examples():
         stream += head + bytes([1]) + fields(33, 1, len(wire), len(wire))
         # Transaction ID, token table count, output count and lengths,
         # input count and length, input box number (genesis at height 1).
-        stream += h(wire) + fields(0, 2, 240, 63, 1, 34, 0)
+        stream += h(wire) + fields(1, 0, 2, 240, 63, 1, 34, 0)
     directory = seal([index_header(1, head, 0, 2), page(1, 1, offsets), page(2, 2, stream)])
     run = seal([index_header(2, head, 1, len(entries)), leaf(entries)])
     fixture = {"directory.idx": directory, "run.idx": run,
                "manifest.bin": manifest(head, directory, run),
-               "branches.idx": branches(head)}
+               "branches.idx": branches(head), "tokens.idx": tokens(head),
+               "two-lanes.blk": two_lanes()}
     proof = b"example"
     proof_data = head + v(len(proof)) + proof
     part_p = part(104, 2, head, h(proof), proof_data)
@@ -222,6 +254,14 @@ def examples():
         "block_files_v1": {}, "block_frames_v1": {},
         "block_by_id_v1": {"ff" * 32: "00"},
     }
+    # A by-ID override of the split transaction, as during a fork.
+    refs = b""
+    offset = PAGE
+    for _, raw in body_frames[:2]:
+        refs += le("QII", 1, offset, len(raw)) + h(raw)
+        offset += len(raw)
+    override = le("BBII", 1, 102, 1, 374) + v(2) + refs
+    catalog["block_by_id_v1"][first[0][:32].hex()] = override.hex()
     for number, frames in [(1, body_frames), (2, p_frames)]:
         data = block_header(number, number)
         for height, raw in frames:

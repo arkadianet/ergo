@@ -20,15 +20,26 @@ after reviewing a change to the draft. All names here are short aliases.
 * [catalog.json](catalog.json) lists the corresponding state rows
   and four complete box IDs. File numbers are decimal redb integers.
   Frame keys and values are hex. The all-ff key demonstrates a deletion
-  marker. The box IDs are test expectations.
+  marker. The status-1 override names both frames of the first transactions
+  section. The box IDs are test expectations.
 * [directory.idx](directory.idx), [run.idx](run.idx) and
   [manifest.bin](manifest.bin) are a two-height example of the numbered
   directory, 34 sorted entries and either manifest copy. Use a two-height
-  test interval in place of the production 512-height interval.
+  test interval in place of the production 512-height interval. Both
+  directory records allow direct reads (layout 1).
 * [branches.idx](branches.idx) is an independent tree-structure fixture
   outside the manifest. It has two leaves, a removal and three synthetic
   token rows. The middle row's description occupies 4,200 bytes. Its
-  value spans pages 2 and 3. Page 5 is the root.
+  value spans pages 2 and 3. Page 5 is the root. Its artificial interval
+  starts at 3 so a removal can mask a value from a previous interval.
+* [tokens.idx](tokens.idx) is a separate structural fixture for a token
+  history entry, a live box with one token, its unspent listing and
+  its balance position. The synthetic rows exercise the encodings.
+* [two-lanes.blk](two-lanes.blk) is a separate sealed file numbered 3.
+  It has 65 data pages, 260 checksum bytes and two parity pages. The
+  first frame contains 63 pages of repeating byte values 0 through 255.
+  The second starts at 262,228. Its 16-byte Zstd payload requires a
+  dictionary match and expands to exactly the 128 dictionary bytes.
 
 ## Reassemble an output
 
@@ -49,4 +60,5 @@ output index. The 273-byte result hashes to
 This equals bytes `[34, 66)` of the second transaction section. Its
 spending proof is `00 00`. That transaction's input number is 0 because
 it spends box 0. The preceding transaction also has an input number 0,
-this time for the protocol-genesis exception.
+this time for the protocol-genesis exception. The directory retains
+that wire input. The height-1 API input number list stays empty.
