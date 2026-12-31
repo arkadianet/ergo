@@ -548,7 +548,7 @@ fn a_valid_transaction_has_no_problems() {
     assert!(report.problems.is_empty() && report.pool.problems.is_empty());
     assert_eq!(report.inputs[0].status, TxCheckInputStatus::Ok);
     assert_eq!(report.fee, FEE.to_string());
-    assert_eq!(report.size, bytes_of(&tx).len());
+    assert_eq!(report.size_bytes, bytes_of(&tx).len());
     assert_eq!(report.balance.erg.input, report.balance.erg.output);
 }
 
@@ -602,7 +602,7 @@ fn every_broken_rule_is_reported_at_once() {
         .balance
         .tokens
         .iter()
-        .find(|t| t.id == "09".repeat(32));
+        .find(|t| t.token_id == "09".repeat(32));
     assert_eq!(token.unwrap().output, "8");
 }
 
@@ -1078,7 +1078,7 @@ fn mined_transactions_are_valid_at_their_cost() {
             tx.tx_id,
             report.problems
         );
-        assert_eq!(report.id, tx.tx_id);
+        assert_eq!(report.tx_id, tx.tx_id);
         assert_eq!(report.cost, Some(tx.block_cost), "{}", tx.tx_id);
     }
 }

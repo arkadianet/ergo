@@ -25,8 +25,8 @@ pub struct AssetIn {
     amount: String,
 }
 
-/// `POST /api/v1/boxes/decode` body — a structured box (the shape `tx/build` and
-/// `tx/simulate` emit). `value` and asset `amount`s are strings (§1.1).
+/// `POST /api/v1/boxes/decode` body — a structured box, in the shape
+/// `transactions/build` emits. `value` and asset `amount`s are strings (§1.1).
 ///
 /// Raw `box_bytes` decoding is intentionally not offered here: the box parser is
 /// tree-boundary-dependent for non-size-delimited contract trees (the exact

@@ -50,9 +50,9 @@ Status `200` for every transaction that could be read, valid or not.
 | Field | Meaning |
 | --- | --- |
 | `valid` | Whether the next block could hold the transaction. `null`: a limit of the check came first. |
-| `id`, `size`, `fee`, `height` | The transaction id, its bytes, the fee in nanoERG, and the height it was checked for. |
+| `tx_id`, `size_bytes`, `fee`, `height` | The transaction id, its bytes, the fee in nanoERG, and the height it was checked for. |
 | `cost`, `cost_limit` | Block cost units, and the most a block may cost. `cost` is `null` when a script did not run to its end. |
-| `balance` | ERG and each token: in, out, minted, burned. `complete` is `false` when an input box is not known. |
+| `balance` | ERG and each token (`token_id`): in, out, minted, burned. `complete` is `false` when an input box is not known. |
 | `inputs` | For each input: box id, value, where the box was found, and a status. `needs` is what has to be proven. |
 | `problems` | The rules of the network that are broken. |
 | `pool` | What this node's own pool declines. None of it makes the transaction invalid. |

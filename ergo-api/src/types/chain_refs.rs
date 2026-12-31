@@ -99,7 +99,7 @@ pub struct ApiBlockFeeObservation {
     pub median_fee_per_byte_nano_erg: Option<u64>,
 }
 
-/// One miner's aggregate over the `minerStats` window.
+/// One miner's aggregate over the `miner-stats` window.
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
 pub struct ApiMinerStat {
     /// Miner public key (33-byte compressed point, hex) from the folded

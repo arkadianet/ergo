@@ -434,10 +434,10 @@ impl Check<'_> {
         };
         Ok(TxCheckReport {
             valid,
-            id: hex::encode(id.as_bytes()),
+            tx_id: hex::encode(id.as_bytes()),
             signed,
             height: ctx.height,
-            size,
+            size_bytes: size,
             fee: fee.to_string(),
             cost,
             cost_limit: params.max_block_cost,
@@ -1064,7 +1064,7 @@ fn balance(tx: &Transaction, inputs: &[Resolved]) -> TxCheckBalance {
         tokens: tokens
             .into_iter()
             .map(|(id, sum)| TxCheckToken {
-                id: hex::encode(id),
+                token_id: hex::encode(id),
                 input: sum.input.to_string(),
                 output: sum.output.to_string(),
                 minted: if new_token == Some(id) {

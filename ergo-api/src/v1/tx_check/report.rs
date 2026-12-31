@@ -9,14 +9,13 @@ pub struct TxCheckReport {
     /// Whether the next block could hold the transaction. `null` when the
     /// check ended on a limit of its own before it could tell.
     pub valid: Option<bool>,
-    pub id: String,
+    pub tx_id: String,
     /// `false`: no input has a proof, so the scripts were evaluated and the
     /// signatures were not checked. `valid` then means "valid once signed".
     pub signed: bool,
     /// The height of the block the transaction was checked for: the next one.
     pub height: u32,
-    /// Bytes of the transaction.
-    pub size: usize,
+    pub size_bytes: usize,
     /// NanoERG paid to the miner's fee contract.
     pub fee: String,
     /// Block cost units; `null` when not every script ran to its end.
@@ -52,7 +51,7 @@ pub struct TxCheckErg {
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct TxCheckToken {
-    pub id: String,
+    pub token_id: String,
     #[serde(rename = "in")]
     pub input: String,
     #[serde(rename = "out")]

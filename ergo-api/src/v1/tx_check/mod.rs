@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::State;
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
@@ -27,7 +28,7 @@ pub use report::*;
 
 use super::error::{v1_error, Reason, V1Error};
 use super::governor::{governor_mw, Governor, RouteClass};
-use super::routes::extract::V1Query;
+use super::routes::extract::{body_too_large, V1Query};
 use super::script::ScriptConfig;
 use super::ComputePool;
 
@@ -146,9 +147,12 @@ pub(crate) async fn check(
 ) -> Response {
     let body = match body {
         Ok(body) => body,
+        Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return body_too_large()
+        }
         Err(rejection) => {
             return v1_error(
-                Reason::IntentTooLarge,
+                Reason::BadRequest,
                 "the body could not be taken",
                 rejection.body_text(),
             )
@@ -206,11 +210,11 @@ fn answer(
     };
     match node.check(request) {
         Ok(mut report) => {
-            if let Some(claimed) = read.claimed_id.filter(|id| *id != report.id) {
+            if let Some(claimed) = read.claimed_id.filter(|id| *id != report.tx_id) {
                 let claimed: String = claimed.chars().take(80).collect();
                 report.notes.push(format!(
                     "The body gives the id {claimed}, but this transaction has the id {}.",
-                    report.id
+                    report.tx_id
                 ));
             }
             report.notes.extend(read.notes);

@@ -78,10 +78,8 @@ pub(crate) struct WindowQuery {
     window: Option<u32>,
 }
 
-/// `GET /api/v1/mining/miner-stats` — T0. Bare `ApiMinerStats` (already
-/// snake_case; the only compat violation was the `minerStats` camelCase path).
-/// Folds [`NodeChainQuery::last_headers`](crate::compat::NodeChainQuery) by
-/// miner pk, same logic as the compat `miner_stats_handler`.
+/// `GET /api/v1/mining/miner-stats` — T0. Folds [`NodeChainQuery::last_headers`](crate::compat::NodeChainQuery) by
+/// miner pk.
 #[utoipa::path(
     get, path = "/api/v1/mining/miner-stats", tag = "mining",
     params(("window" = Option<u32>, Query, description = "Trailing headers to fold (default 720, clamped 1..=16384)")),

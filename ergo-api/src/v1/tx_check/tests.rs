@@ -56,10 +56,10 @@ impl NodeTxCheck for Stub {
         self.asked.lock().unwrap().push(request);
         self.answer.clone().map(|()| TxCheckReport {
             valid: Some(true),
-            id: "ab".repeat(32),
+            tx_id: "ab".repeat(32),
             signed: true,
             height: 5,
-            size: 1,
+            size_bytes: 1,
             fee: "0".into(),
             cost: None,
             cost_limit: 9,
@@ -310,28 +310,26 @@ fn a_misspelt_field_is_noted() {
 
 #[tokio::test]
 async fn the_node_is_asked_within_the_limits_of_scripts() {
-    for path in ["/api/v1/transactions/check"] {
-        let stub = stub(Ok(()));
-        let mut body = small();
-        body["id"] = json!("cd".repeat(32));
-        let uri = format!("{path}?mempool=false&signed=true");
-        let (status, answer) = post_to(Some(stub.clone()), &uri, body.to_string()).await;
-        assert_eq!(status, StatusCode::OK, "{answer}");
-        assert_eq!(answer["valid"], true);
-        // The id in the body is not that of the transaction.
-        assert!(answer["notes"][0]
-            .as_str()
-            .unwrap()
-            .contains("has the id abab"));
-        let asked = stub.asked.lock().unwrap();
-        assert!(!asked[0].use_mempool);
-        assert_eq!(asked[0].signed, Some(true));
-        assert_eq!(asked[0].max_cost, crate::v1::script::DEFAULT_MAX_COST);
-        assert_eq!(
-            asked[0].max_eval_bytes,
-            crate::v1::script::DEFAULT_MAX_EVAL_BYTES
-        );
-    }
+    let stub = stub(Ok(()));
+    let mut body = small();
+    body["id"] = json!("cd".repeat(32));
+    let uri = "/api/v1/transactions/check?mempool=false&signed=true";
+    let (status, answer) = post_to(Some(stub.clone()), uri, body.to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["valid"], true);
+    // The id in the body is not that of the transaction.
+    assert!(answer["notes"][0]
+        .as_str()
+        .unwrap()
+        .contains("has the id abab"));
+    let asked = stub.asked.lock().unwrap();
+    assert!(!asked[0].use_mempool);
+    assert_eq!(asked[0].signed, Some(true));
+    assert_eq!(asked[0].max_cost, crate::v1::script::DEFAULT_MAX_COST);
+    assert_eq!(
+        asked[0].max_eval_bytes,
+        crate::v1::script::DEFAULT_MAX_EVAL_BYTES
+    );
 }
 
 #[tokio::test]
@@ -339,10 +337,13 @@ async fn refusals() {
     let path = "/api/v1/transactions/check";
     let body = small().to_string();
     let too_large = json!({"bytes": "00".repeat(MAX_TRANSACTION_BYTES + 1)}).to_string();
+    // Axum's own limit of 2 MiB holds without the server's body limit.
+    let body_too_large = "x".repeat(2 * 1024 * 1024 + 1);
     for (node, uri, body, status, reason) in [
         (None, path, body.clone(), 409, "submit_disabled"),
         (Some(Ok(())), path, "{}".to_owned(), 400, "deserialize"),
         (Some(Ok(())), path, too_large, 413, "intent_too_large"),
+        (Some(Ok(())), path, body_too_large, 413, "body_too_large"),
         (
             Some(Err(TxCheckError::Unavailable("why".into()))),
             path,
