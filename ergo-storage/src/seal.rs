@@ -15,7 +15,7 @@ const STRANDS: u32 = 64;
 const CHUNK: usize = 256 * PAGE;
 
 /// The independently published identity of a file including its parity bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Seal {
     pages: u32,
     hash: [u8; 32],
