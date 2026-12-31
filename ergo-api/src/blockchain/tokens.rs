@@ -18,8 +18,9 @@
 //! yields zero entries when the parent record is missing rather than
 //! 404'ing the request.
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query};
 use axum::response::{IntoResponse, Response};
+use axum::Extension;
 use axum::Json;
 use ergo_indexer_types::types::IndexedErgoBox;
 use ergo_indexer_types::{IndexedTokenDto, TokenId};
@@ -73,7 +74,7 @@ fn build_indexed_token_response(t: &IndexedTokenDto) -> IndexedTokenResponse {
 
 /// `GET /blockchain/token/byId/{tokenId}`. 404 on miss.
 pub async fn token_by_id_handler(
-    State(state): State<BlockchainState>,
+    Extension(state): Extension<BlockchainState>,
     Path(token_id_hex): Path<String>,
 ) -> Response {
     let token_id = match parse_modifier_id(&token_id_hex) {
@@ -93,7 +94,7 @@ pub async fn token_by_id_handler(
 /// `flatMap` semantics. The empty-input case returns
 /// `200 []`.
 pub async fn tokens_by_ids_handler(
-    State(state): State<BlockchainState>,
+    Extension(state): Extension<BlockchainState>,
     Json(ids_hex): Json<Vec<String>>,
 ) -> Response {
     let ids_hex = match crate::batch_ids::dedupe_and_cap(ids_hex, crate::batch_ids::MAX_LOOKUP_IDS)
@@ -121,7 +122,7 @@ pub async fn tokens_by_ids_handler(
 /// `path(modifierId)` parity). Unknown tokens return the empty envelope
 /// (Scala `IndexedToken.boxes` slicing fallback).
 pub async fn boxes_by_token_id_handler(
-    State(state): State<BlockchainState>,
+    Extension(state): Extension<BlockchainState>,
     Path(token_id_hex): Path<String>,
     Query(q): Query<PagedQuery>,
 ) -> Response {
@@ -158,7 +159,7 @@ pub async fn boxes_by_token_id_handler(
 /// The overlay is strictly orthogonal — flags don't gate, they alter
 /// behavior.
 pub async fn boxes_unspent_by_token_id_handler(
-    State(state): State<BlockchainState>,
+    Extension(state): Extension<BlockchainState>,
     Path(token_id_hex): Path<String>,
     Query(q): Query<UnspentByAddressQuery>,
 ) -> Response {

@@ -110,6 +110,15 @@ impl std::error::Error for IndexerReadError {}
 /// Optional methods explicitly document their default behavior so other
 /// implementations cannot silently claim support for a missing query.
 pub trait IndexerQuery: Send + Sync + 'static {
+    /// A reader for the lifetime of one request. A changing index must
+    /// keep all reads from this reader on the same commit, including
+    /// lookups made through clones of its Arc. Opening the snapshot may
+    /// wait until the first database read. Readers that are already fixed
+    /// (for example fixtures) can return `None` to keep using themselves.
+    fn request_view(&self) -> Option<std::sync::Arc<dyn IndexerQuery>> {
+        None
+    }
+
     fn indexed_height(&self) -> u64;
     fn status(&self) -> IndexerStatus;
 

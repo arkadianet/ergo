@@ -227,14 +227,20 @@ pub(super) struct ErrorEnvelope {
 /// `/blockchain/indexedHeight` is mounted on a separate router that
 /// does not carry this layer — see [`crate::server::router`] in `server.rs`.
 pub async fn enforce_status_gate(
-    State(state): State<BlockchainState>,
-    req: Request,
+    State(mut state): State<BlockchainState>,
+    mut req: Request,
     next: Next,
 ) -> Response {
+    // The gate can be the first reader (repair status near the tip).
+    // Give the handler the same view, even if a block arrives in between.
+    if let Some(view) = state.indexer.request_view() {
+        state.indexer = view;
+    }
     if let Some(refusal) = not_caught_up(&state) {
         return refusal;
     }
     let behind = !state.indexer.is_caught_up();
+    req.extensions_mut().insert(state.clone());
     let response = next.run(req).await;
     if behind && response.status() == StatusCode::NOT_FOUND {
         return syncing_envelope(&state);
@@ -273,6 +279,9 @@ pub(crate) fn indexing_the_tip(
     let tip = u64::from(read.status().best_full_block_height);
     indexer.indexed_height().abs_diff(tip) <= MAX_SERVED_LAG
         && indexer.health().is_ok_and(|health| !health.repair_pending)
+        // Reading health may have pinned a different tip than the cached
+        // height, for example if the index just rolled back.
+        && indexer.indexed_height().abs_diff(tip) <= MAX_SERVED_LAG
 }
 
 /// Longest way back to the block a replaced branch started from. The node

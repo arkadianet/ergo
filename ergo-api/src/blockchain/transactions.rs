@@ -6,8 +6,9 @@
 //! per `openapi.yaml`, so build failures surface as 500 rather than
 //! emitting a sparsely populated DTO.
 
-use axum::extract::{Path, State};
+use axum::extract::Path;
 use axum::response::{IntoResponse, Response};
+use axum::Extension;
 use axum::Json;
 use ergo_indexer_types::types::IndexedErgoTransaction;
 use ergo_indexer_types::TxId;
@@ -52,7 +53,7 @@ pub struct DataInputEntry {
 
 /// `GET /blockchain/transaction/byId/{tx_id}`. 404 on miss.
 pub async fn tx_by_id_handler(
-    State(state): State<BlockchainState>,
+    Extension(state): Extension<BlockchainState>,
     Path(tx_id_hex): Path<String>,
 ) -> Response {
     let Some(raw) = parse_modifier_id(&tx_id_hex) else {
@@ -68,7 +69,7 @@ pub async fn tx_by_id_handler(
 
 /// `GET /blockchain/transaction/byIndex/{n}`. 404 on miss / negative `n`.
 pub async fn tx_by_index_handler(
-    State(state): State<BlockchainState>,
+    Extension(state): Extension<BlockchainState>,
     Path(n): Path<i64>,
 ) -> Response {
     if n < 0 {

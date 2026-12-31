@@ -5,8 +5,9 @@
 //! `{items, total}` envelope. Validation order mirrors the Scala
 //! directive chain: paging → address parse → indexer read.
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query};
 use axum::response::Response;
+use axum::Extension;
 use ergo_indexer_types::SortDir;
 
 use super::{
@@ -17,7 +18,7 @@ use super::{
 /// `POST /blockchain/transaction/byAddress`. Body is a bare JSON-string
 /// address; query-string carries `offset` / `limit`.
 pub async fn txs_by_address_post_handler(
-    State(state): State<BlockchainState>,
+    Extension(state): Extension<BlockchainState>,
     Query(q): Query<PagedQuery>,
     JsonOrPlain(address): JsonOrPlain,
 ) -> Response {
@@ -26,7 +27,7 @@ pub async fn txs_by_address_post_handler(
 
 /// `GET /blockchain/transaction/byAddress/{address}`. GET twin of #6.
 pub async fn txs_by_address_get_handler(
-    State(state): State<BlockchainState>,
+    Extension(state): Extension<BlockchainState>,
     Path(address): Path<String>,
     Query(q): Query<PagedQuery>,
 ) -> Response {
@@ -35,7 +36,7 @@ pub async fn txs_by_address_get_handler(
 
 /// `POST /blockchain/box/byAddress`. Body + query mirror the tx variant.
 pub async fn boxes_by_address_post_handler(
-    State(state): State<BlockchainState>,
+    Extension(state): Extension<BlockchainState>,
     Query(q): Query<PagedQuery>,
     JsonOrPlain(address): JsonOrPlain,
 ) -> Response {
@@ -44,7 +45,7 @@ pub async fn boxes_by_address_post_handler(
 
 /// `GET /blockchain/box/byAddress/{address}`. GET twin of #9.
 pub async fn boxes_by_address_get_handler(
-    State(state): State<BlockchainState>,
+    Extension(state): Extension<BlockchainState>,
     Path(address): Path<String>,
     Query(q): Query<PagedQuery>,
 ) -> Response {

@@ -6,8 +6,9 @@
 //! schema. Validation order mirrors the Scala directive chain: paging →
 //! sortDirection → address parse → indexer read + mempool overlay merge.
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query};
 use axum::response::Response;
+use axum::Extension;
 use ergo_indexer_types::types::IndexedErgoBox;
 use ergo_indexer_types::{IndexerReadError, Page, SortDir, TreeHash};
 use serde::Deserialize;
@@ -40,7 +41,7 @@ pub struct UnspentByAddressQuery {
 /// address; query carries paging + sortDirection + the two pre-P5
 /// mempool flags.
 pub async fn boxes_unspent_by_address_post_handler(
-    State(state): State<BlockchainState>,
+    Extension(state): Extension<BlockchainState>,
     Query(q): Query<UnspentByAddressQuery>,
     JsonOrPlain(address): JsonOrPlain,
 ) -> Response {
@@ -49,7 +50,7 @@ pub async fn boxes_unspent_by_address_post_handler(
 
 /// `GET /blockchain/box/unspent/byAddress/{address}`. GET twin of #11.
 pub async fn boxes_unspent_by_address_get_handler(
-    State(state): State<BlockchainState>,
+    Extension(state): Extension<BlockchainState>,
     Path(address): Path<String>,
     Query(q): Query<UnspentByAddressQuery>,
 ) -> Response {
