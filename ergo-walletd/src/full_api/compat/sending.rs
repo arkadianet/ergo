@@ -17,6 +17,7 @@ use ergo_wallet_protocol::scala::sending::{
     UnsignedTxDto,
 };
 use ergo_wallet_protocol::WalletAdminError;
+use ergo_wallet_service::engine::named_boxes;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::super::facade::WalletApi;
@@ -140,18 +141,14 @@ impl WalletApi {
                 data_inputs_raw: holder.data_inputs_raw,
             }));
         }
-        let named = |ids: &Option<Vec<String>>, raw: &Option<Vec<String>>| {
-            let given = |list: &Option<Vec<String>>| list.as_ref().is_some_and(|l| !l.is_empty());
-            if given(ids) && given(raw) {
-                return Err(ScalaError::bad_request(
-                    "give boxes by id or by their bytes, not both",
-                ));
-            }
-            Ok(())
+        let named = |ids, raw| -> Result<Vec<String>, ScalaError> {
+            Ok(named_boxes(ids, raw)?.unwrap_or_default())
         };
-        named(&holder.inputs, &holder.inputs_raw)?;
-        named(&holder.data_inputs, &holder.data_inputs_raw)?;
-        let filled = |list: Option<Vec<String>>| list.filter(|list| !list.is_empty());
+        let inputs = named(("inputs", holder.inputs), ("inputsRaw", holder.inputs_raw))?;
+        let data_inputs = named(
+            ("dataInputs", holder.data_inputs),
+            ("dataInputsRaw", holder.data_inputs_raw),
+        )?;
         let mut outputs = Vec::with_capacity(holder.requests.len());
         for request in holder.requests {
             outputs.push(self.output(request).await?);
@@ -162,15 +159,12 @@ impl WalletApi {
                 .any(|output| matches!(output, OutputIntent::Burn { .. })),
             outputs,
             fee: holder.fee.map(|fee| fee.to_string()),
-            inputs: match (filled(holder.inputs), filled(holder.inputs_raw)) {
-                (Some(box_ids), _) => InputSource::BoxIds { box_ids },
-                (_, Some(boxes_hex)) => InputSource::Boxes { boxes_hex },
-                _ => InputSource::default(),
+            inputs: match inputs.is_empty() {
+                true => InputSource::default(),
+                false => InputSource::BoxIds { box_ids: inputs },
             },
-            data_inputs: match (filled(holder.data_inputs), filled(holder.data_inputs_raw)) {
-                (Some(box_ids), _) => DataInputSource::BoxIds { box_ids },
-                (_, Some(boxes_hex)) => DataInputSource::Boxes { boxes_hex },
-                _ => DataInputSource::default(),
+            data_inputs: DataInputSource::BoxIds {
+                box_ids: data_inputs,
             },
             change_address: None,
             allow_reemission_spend: false,

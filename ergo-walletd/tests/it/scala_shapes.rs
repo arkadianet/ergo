@@ -5,13 +5,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
+use ergo_primitives::digest::ModifierId;
+use ergo_ser::ergo_box::{serialize_ergo_box, ErgoBox};
 use reqwest::blocking::Client;
 use reqwest::Method;
 use serde_json::{json, Value};
 
-use super::one_address::{node, node_with_pool, start, Node, FUNDS, TOKENS};
+use super::one_address::{funding, node, node_with_pool, start, Node, FUNDS, TOKENS};
 use super::seed_daemon_boot::{request, RunningDaemon, LOCAL_KEY, PASSWORD};
-use super::spending_context::{phrase_key, transaction, PHRASE};
+use super::spending_context::{first_output, phrase_key, transaction, PHRASE};
 use super::support::PATIENCE;
 
 /// One request and the answer Scala gives. In `answer`, `"<id>"` stands for 32
@@ -218,6 +220,21 @@ fn restored() -> Vec<Case> {
     ]
 }
 
+/// A box as `inputsRaw` and `dataInputsRaw` take it.
+fn raw(ergo_box: &ErgoBox) -> String {
+    hex::encode(serialize_ergo_box(ergo_box).unwrap())
+}
+
+/// The one box of the wallet.
+fn wallet_funds() -> ErgoBox {
+    first_output(&funding())
+}
+
+fn issue() -> Value {
+    json!({"amount": 50, "name": "T", "description": "test", "decimals": 2,
+           "ergValue": 2_000_000})
+}
+
 fn dlog() -> Value {
     json!({"op": -51, "h": hex::encode(phrase_key())})
 }
@@ -278,6 +295,17 @@ fn every_operation_answers_in_the_shape_of_the_scala_node() {
                 "insufficient_funds",
             ),
         ]);
+    }));
+
+    // Issuing with the box given as bytes, up to the node.
+    seen.extend(with_wallet(&quiet, |wallet| {
+        wallet.check(restored());
+        wallet.wait_for_scan();
+        wallet.check(vec![post(
+            "/wallet/transaction/send",
+            json!({"requests": [issue()], "fee": 1_000_000, "inputsRaw": [raw(&wallet_funds())]}),
+            json!("<id>"),
+        )]);
     }));
 
     let busy = node_with_pool(dirs[1].path(), vec![transaction()]);
@@ -520,22 +548,45 @@ fn sending(wallet: &mut Wallet) {
             "fee": fee, "inputsRaw": [], "dataInputsRaw": null,
         })
     };
-    let issue = json!({
-        "requests": [{"amount": 50, "name": "T", "description": "test", "decimals": 2,
-                      "ergValue": 2_000_000}],
+    let burning = || json!({"assetsToBurn": [{"tokenId": token(), "amount": 1}]});
+    let issued = json!({"requests": [issue()], "fee": 1_000_000});
+    let burn = json!({"requests": [burning()], "fee": 1_000_000});
+    // The wallet's box and, as data input, the output of the pool transaction.
+    let both = json!({
+        "requests": [issue(), burning()],
         "fee": 1_000_000,
+        "inputsRaw": [raw(&wallet_funds())],
+        "dataInputsRaw": [raw(&first_output(&transaction()))],
     });
-    let burn = json!({
-        "requests": [{"assetsToBurn": [{"tokenId": token(), "amount": 1}]}],
-        "fee": 1_000_000,
-    });
+    let with_data = |signed| {
+        let mut tx = built(signed, 3);
+        tx["dataInputs"] = json!([{"boxId": "<id>"}]);
+        tx
+    };
     let commitment = |kind: &str| json!({"hint": kind, "pubkey": dlog(), "position": "<str>", "type": "dlog", "a": "<hex>"});
     let mut own = commitment("cmtWithSecret");
     own["secret"] = json!("<str>");
-    let hints = json!({"secretHints": {"0": [own]}, "publicHints": {"0": [commitment("cmtReal")]}});
+    let hints =
+        || json!({"secretHints": {"0": [own]}, "publicHints": {"0": [commitment("cmtReal")]}});
     let proof = json!({"hint": "proofReal", "challenge": "<hex>", "pubkey": dlog(),
                        "proof": "<hex>", "position": "<str>"});
+    let extracted = || {
+        json!({"secretHints": {"0": []},
+               "publicHints": {"0": [commitment("cmtReal"), proof]}})
+    };
     let extraction = json!({"tx": "$signed", "real": [dlog()], "simulated": []});
+    let mut foreign = wallet_funds();
+    foreign.transaction_id = ModifierId::from_bytes([0x77; 32]);
+    foreign.candidate.tokens.clear();
+    let output = &foreign.candidate;
+    let elsewhere = &json!({
+        "inputs": [{"boxId": hex::encode(foreign.box_id().unwrap().as_bytes()), "extension": {}}],
+        "dataInputs": [],
+        "outputs": [{
+            "value": output.value, "ergoTree": hex::encode(output.ergo_tree_bytes()),
+            "assets": [], "creationHeight": 2, "additionalRegisters": {},
+        }],
+    });
     wallet.check(vec![
         post(
             "/wallet/transaction/generateUnsigned",
@@ -552,7 +603,7 @@ fn sending(wallet: &mut Wallet) {
         post(
             "/wallet/generateCommitments",
             json!({"tx": "$unsigned", "secrets": {}}),
-            hints,
+            hints(),
         )
         .keep("hints"),
         post(
@@ -560,11 +611,39 @@ fn sending(wallet: &mut Wallet) {
             json!({"tx": "$unsigned", "secrets": {}, "hints": "$hints", "inputsRaw": null}),
             built(true, 3),
         ),
+        post("/wallet/extractHints", extraction, extracted()),
+        // A box that neither the chain nor the pool has, as `foreign`.
+        post(
+            "/wallet/generateCommitments",
+            json!({"tx": elsewhere, "secrets": {}}),
+            Value::Null,
+        )
+        .refused(400, "bad.request", "box_not_found"),
+        post(
+            "/wallet/generateCommitments",
+            json!({"tx": elsewhere, "secrets": {}, "inputsRaw": [raw(&foreign)],
+                   "dataInputsRaw": []}),
+            hints(),
+        )
+        .keep("foreignHints"),
+        post(
+            "/wallet/generateCommitments",
+            json!({"tx": elsewhere, "secrets": {}, "inputsRaw": [raw(&wallet_funds())]}),
+            Value::Null,
+        )
+        .refused(400, "bad.request", "bad_request"),
+        post(
+            "/wallet/transaction/sign",
+            json!({"tx": elsewhere, "secrets": {}, "hints": "$foreignHints",
+                   "inputsRaw": [raw(&foreign)], "dataInputsRaw": []}),
+            built(true, 1),
+        )
+        .keep("foreignSigned"),
         post(
             "/wallet/extractHints",
-            extraction,
-            json!({"secretHints": {"0": []},
-                   "publicHints": {"0": [commitment("cmtReal"), proof]}}),
+            json!({"tx": "$foreignSigned", "real": [dlog()], "simulated": [],
+                   "inputsRaw": [raw(&foreign)], "dataInputsRaw": []}),
+            extracted(),
         ),
         post("/wallet/transaction/sign", json!({"tx": {}}), Value::Null).refused(
             400,
@@ -576,7 +655,24 @@ fn sending(wallet: &mut Wallet) {
             payment(1_000_000),
             built(true, 3),
         ),
-        post("/wallet/transaction/generate", issue, built(true, 3)).keep("issue"),
+        post("/wallet/transaction/generate", issued, built(true, 3)).keep("issue"),
+        post(
+            "/wallet/transaction/generate",
+            both.clone(),
+            with_data(true),
+        ),
+        post(
+            "/wallet/transaction/generateUnsigned",
+            both,
+            with_data(false),
+        )
+        .keep("both"),
+        post(
+            "/wallet/transaction/generate",
+            json!({"requests": [burning()], "inputsRaw": ["00ff"]}),
+            Value::Null,
+        )
+        .refused(400, "bad.request", "bad_request"),
         post(
             "/wallet/transaction/generateUnsigned",
             burn,
@@ -607,6 +703,13 @@ fn sending(wallet: &mut Wallet) {
         kept["issue"]["inputs"][0]["boxId"]
     );
     assert_eq!(issued["additionalRegisters"].as_object().unwrap().len(), 3);
+    let both = &kept["both"];
+    let id = |ergo_box: ErgoBox| json!(hex::encode(ergo_box.box_id().unwrap().as_bytes()));
+    assert_eq!(both["inputs"][0]["boxId"], id(wallet_funds()));
+    assert_eq!(
+        both["dataInputs"][0]["boxId"],
+        id(first_output(&transaction()))
+    );
     let tokens = kept["burn"]["outputs"].as_array().unwrap().iter();
     let left = tokens.filter_map(|output| output["assets"][0]["amount"].as_u64());
     assert_eq!(left.sum::<u64>(), TOKENS - 1);

@@ -400,6 +400,7 @@ fn multisig_host_uses_same_context_selection_as_signing() {
         &storage,
         &store,
         &ControlledChain(view.clone()),
+        &crate::engine::NoopMempoolOverlay::new(),
         None,
     )
     .unwrap();
@@ -427,6 +428,7 @@ fn multisig_host_uses_same_context_selection_as_signing() {
         &extraction,
         &storage,
         &ControlledChain(view.clone()),
+        &crate::engine::NoopMempoolOverlay::new(),
     )
     .unwrap();
     assert!(!hints.hints.public_hints["0"].is_empty());
@@ -446,6 +448,7 @@ fn multisig_host_uses_same_context_selection_as_signing() {
             &storage,
             &store,
             &ControlledChain(synthetic.clone()),
+            &crate::engine::NoopMempoolOverlay::new(),
             None,
         ),
         Err(WalletAdminError::UnsupportedScript),
@@ -455,9 +458,104 @@ fn multisig_host_uses_same_context_selection_as_signing() {
             &extraction,
             &storage,
             &ControlledChain(synthetic),
+            &crate::engine::NoopMempoolOverlay::new(),
         ),
         Err(WalletAdminError::UnsupportedScript),
     ));
+}
+
+/// A pool with these boxes among its outputs.
+struct Pool(Arc<HashMap<Digest32, ErgoBox>>);
+
+impl crate::engine::MempoolOverlay for Pool {
+    fn is_spent_by_pool(&self, _: &Digest32) -> bool {
+        false
+    }
+    fn pool_spending_tx(&self, _: &Digest32) -> Option<Digest32> {
+        None
+    }
+    fn pool_outputs(&self) -> Arc<HashMap<Digest32, ErgoBox>> {
+        self.0.clone()
+    }
+}
+
+/// The multisig calls take the boxes of a transaction from the chain, from the
+/// pool, or as the caller gives them, serialized. A given box is known by the id
+/// its content has.
+#[test]
+fn multisig_takes_boxes_that_are_not_on_the_chain() {
+    let fixture = fixture();
+    let (reduced, view) = case(&fixture["cases"][10]);
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(redb::Database::create(dir.path().join("wallet.redb")).unwrap());
+    let store = RedbWalletStore::new(db);
+    let storage = RwLock::new(ergo_wallet::storage::SecretStorage::open(
+        dir.path().join("wallet"),
+    ));
+    let boxes = view.utxos.clone();
+    let mut empty = view.clone();
+    empty.utxos.clear();
+    let chain = ControlledChain(empty);
+    let raw = |id: &Digest32| {
+        let ergo_box = &boxes[id.as_bytes()];
+        hex::encode(ergo_ser::ergo_box::serialize_ergo_box(ergo_box).unwrap())
+    };
+    let tx = &reduced.unsigned_transaction;
+    let inputs: Vec<_> = tx.inputs.iter().map(|input| raw(&input.box_id)).collect();
+    let data: Vec<_> = tx.data_inputs.iter().map(|i| raw(&i.box_id)).collect();
+    let nothing = crate::engine::NoopMempoolOverlay::new();
+    let pool = Pool(Arc::new(
+        boxes
+            .iter()
+            .map(|(id, ergo_box)| (Digest32::from_bytes(*id), ergo_box.clone()))
+            .collect(),
+    ));
+    let commit = |inputs: Option<Vec<String>>, pool: &dyn crate::engine::MempoolOverlay| {
+        let request = GenerateCommitmentsRequest {
+            unsigned_tx: hex::encode(serialize_unsigned_tx(tx).unwrap()),
+            external_secrets: Some(external_dtos()),
+            data_inputs: inputs.is_some().then(|| data.clone()),
+            inputs,
+        };
+        crate::engine::multisig::generate_commitments_impl(
+            &request, &storage, &store, &chain, pool, None,
+        )
+    };
+    assert!(matches!(
+        commit(None, &nothing),
+        Err(WalletAdminError::BoxNotFound)
+    ));
+    assert!(!commit(None, &pool).unwrap().hints.secret_hints["0"].is_empty());
+    let hints = commit(Some(inputs.clone()), &nothing).unwrap().hints;
+    assert!(!hints.secret_hints["0"].is_empty());
+
+    // Another value makes it another box, which the transaction does not spend.
+    let mut claimed = boxes[tx.inputs[0].box_id.as_bytes()].clone();
+    claimed.candidate.value += 1;
+    let claimed = hex::encode(ergo_ser::ergo_box::serialize_ergo_box(&claimed).unwrap());
+    for wrong in [vec![claimed], vec!["00ff".into()], vec!["no hex".into()]] {
+        assert!(matches!(
+            commit(Some(wrong), &nothing),
+            Err(WalletAdminError::BadRequest(_))
+        ));
+    }
+
+    let bag = crate::engine::hints_codec::tx_hints_bag_from_dto(&hints, Default::default());
+    let signed = sign_with_hints(tx, &view, &bag.unwrap()).unwrap();
+    let extract = |inputs: Option<Vec<String>>, pool: &dyn crate::engine::MempoolOverlay| {
+        let request = HintExtractionRequest {
+            tx: hex::encode(serialize_signed_tx(&signed).unwrap()),
+            real: vec![hex::encode(point(1))],
+            simulated: vec![],
+            data_inputs: inputs.is_some().then(|| data.clone()),
+            inputs,
+        };
+        crate::engine::multisig::extract_hints_impl(&request, &storage, &chain, pool)
+    };
+    assert!(extract(None, &nothing).is_err());
+    for extracted in [extract(Some(inputs), &nothing), extract(None, &pool)] {
+        assert!(!extracted.unwrap().hints.public_hints["0"].is_empty());
+    }
 }
 
 /// Custodian for engine tests: the single-use, bound contract of the

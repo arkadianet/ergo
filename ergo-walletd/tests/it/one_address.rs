@@ -49,7 +49,7 @@ pub(super) struct Node {
 }
 
 /// The transaction of block 1, which pays the first key of [`PHRASE`].
-fn funding() -> Transaction {
+pub(super) fn funding() -> Transaction {
     let mut tree = vec![0x00, 0x08, 0xcd];
     tree.extend(phrase_key());
     let mut funding = transaction();
