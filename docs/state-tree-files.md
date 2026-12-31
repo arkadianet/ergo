@@ -33,8 +33,9 @@ top of `base.rs` (checkpoint) and `journal.rs`.
 - **Journal.** One record for each commit of `state.redb` that belongs to blocks:
   its length, a number that grows by one, the height, header id and state root
   of the last block, and the nodes it leaves changed or removed. At the tip a
-  commit is one block. During a sync it is up to 50, and a node that several of
-  them change is written once. There is a checksum over the record and one for
+  commit is one block. During a sync the node waits up to half a second for 16
+  blocks (at most 50 go together), and a node that several of them change is
+  written once. There is a checksum over the record and one for
   each node, so that a single node can be checked when it is read.
 - **Checkpoint.** All nodes by id, in blocks of 4 KiB with a checksum each, and
   an index of the first id of each block. The index is kept in memory (3 MB on
@@ -89,7 +90,9 @@ node then stops and names the file and the reason. It never goes on with an
 older or a partial tree. A damaged block of a checkpoint is found when it is
 read, with the same result. `ergo-node doctor` reads and checks every node.
 
-A rollback does not cut the journal. It adds a record with the nodes from the
+The undo data of the last `keep_versions` blocks stays in `state.redb`, in rows of
+one page each; rows that an older version wrote whole are still read. A rollback
+does not cut the journal. It adds a record with the nodes from the
 undo data, so it can go behind a checkpoint, up to `keep_versions` blocks as
 before.
 
@@ -113,7 +116,8 @@ At its first start with a data directory of an older version, the node
    and compares the result with the state root in the header,
 4. names the new tree in `state.redb`, with one durable commit.
 
-This takes some seconds and needs about 1 GB of free space. Until the last step the
+This takes about 10 seconds on an SSD and needs about 1 GB of free space and
+400 MB of memory. Until the last step the
 directory is as it was: a node that is stopped or killed begins again at the
 next start and removes what the first try left. If the nodes do not lead to the
 state root, nothing is switched and the node stops with an error. A complete tree
