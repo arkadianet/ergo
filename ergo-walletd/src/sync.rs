@@ -894,6 +894,8 @@ fn is_retryable(error: &ChainClientError) -> bool {
             | ChainClientError::ShuttingDown(_)
             | ChainClientError::Conflict
             | ChainClientError::StaleTip { .. }
+            // It passes when the node is updated too.
+            | ChainClientError::VersionMismatch
     )
 }
 

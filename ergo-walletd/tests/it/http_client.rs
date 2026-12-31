@@ -89,10 +89,44 @@ fn client(url: &str) -> HttpChainClient {
     .unwrap()
 }
 
+/// A node of another version has no `wallet-sync` routes. Every request says so,
+/// a box lookup included, whose 404 otherwise means "no such box".
+#[test]
+fn a_node_of_another_version_is_named_as_the_cause() {
+    // The answer of a node up to 0.18 to a path it does not know, and of a
+    // later one that moved the protocol again.
+    let unknown = r#"{"error":404,"reason":"not-found","detail":"The requested resource/endpoint could not be found."}"#;
+    let moved =
+        r#"{"error":{"reason":"moved","message":"","detail":"","use":"/api/v1/elsewhere"}}"#;
+    for (status, body) in [(404, unknown), (410, moved)] {
+        let tip = || CommittedTip {
+            height: 9,
+            header_id: [9; 32],
+        };
+        let requests: [fn(&HttpChainClient, CommittedTip) -> Option<ChainClientError>; 4] = [
+            |client, _| client.committed_tip().err(),
+            |client, _| client.snapshot().err(),
+            |client, tip| client.lookup_utxo([1; 32], tip).err(),
+            |client, tip| client.block_at(9, tip).err(),
+        ];
+        for request in requests {
+            let (url, handle) = serve_once(move |path, _| {
+                assert!(path.starts_with("/api/v1/wallet-sync/"));
+                (status, body.to_string())
+            });
+            let error = request(&client(&url), tip()).expect("the node does not serve it");
+            assert_eq!(error, ChainClientError::VersionMismatch);
+            let message = error.to_string();
+            assert!(message.contains("update ergo-walletd and the node together"));
+            handle.join().unwrap();
+        }
+    }
+}
+
 #[test]
 fn auth_header_is_sent_and_status_mapping_is_typed() {
     let (url, handle) = serve_once(|path, header| {
-        assert!(path.starts_with("/api/v1/chain/tip"));
+        assert!(path.starts_with("/api/v1/wallet-sync/tip"));
         assert!(header.to_ascii_lowercase().contains("secret"));
         (200, format!(r#"{{"height":1,"headerId":"{}"}}"#, id(1)))
     });
@@ -133,7 +167,7 @@ fn auth_header_is_sent_and_status_mapping_is_typed() {
 #[test]
 fn not_found_box_lookup_is_an_explicit_absent_utxo() {
     let (url, handle) = serve_once(|path, _| {
-        assert!(path.starts_with("/api/v1/chain/boxes/"));
+        assert!(path.starts_with("/api/v1/wallet-sync/boxes/"));
         (404, "not found".to_string())
     });
     let lookup = client(&url)

@@ -21,7 +21,7 @@ network  = "mainnet"             # "mainnet" | "testnet" (required identity;
 data_dir = "./ergo-walletd-data" # Holds wallet.redb, the daemon's only
                                  # database. Created on first start.
 node_url = "http://127.0.0.1:9099" # The node's operator API base URL. The daemon
-                                 # reads /api/v1/chain/* from it and nothing
+                                 # reads /api/v1/wallet-sync/* from it and nothing
                                  # else. http(s) only, no credentials, query,
                                  # or fragment. Plain http only for a loopback
                                  # host; a remote node needs https.

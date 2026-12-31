@@ -10,7 +10,7 @@
 //! * the real `ergo_node` in-process chain adapter over that store, wrapped in
 //!   the real `WalletChainAdapter` (the exact adapter the node hands to
 //!   `ergo-api`);
-//! * the real `ergo_api` `/api/v1/chain/*` router, including the real
+//! * the real `ergo_api` `/api/v1/wallet-sync/*` router, including the real
 //!   `ApiSecurity` (Blake2b-256 + constant-time) `api_key` gate and the real
 //!   `Governor` rate limiter;
 //! * the real `ergo_walletd::chain_http::HttpChainClient` and the real
@@ -546,7 +546,7 @@ fn raw_status(url: &str, path: &str, key: Option<&[u8]>) -> u16 {
 }
 
 fn blocks_since_path(height: u32, id: &str, limit: u32) -> String {
-    format!("/api/v1/chain/blocks-since?height={height}&id={id}&limit={limit}")
+    format!("/api/v1/wallet-sync/blocks-since?height={height}&id={id}&limit={limit}")
 }
 
 // ----- tests -----
@@ -865,19 +865,22 @@ fn real_node_api_key_gate_is_wired_and_enforced() {
     let node = serve_node_api(&store);
 
     assert_eq!(
-        raw_status(&node.url(), "/api/v1/chain/tip", Some(NODE_API_KEY)),
+        raw_status(&node.url(), "/api/v1/wallet-sync/tip", Some(NODE_API_KEY)),
         200
     );
-    assert_eq!(raw_status(&node.url(), "/api/v1/chain/tip", None), 401);
     assert_eq!(
-        raw_status(&node.url(), "/api/v1/chain/tip", Some(b"wrong-key")),
+        raw_status(&node.url(), "/api/v1/wallet-sync/tip", None),
+        401
+    );
+    assert_eq!(
+        raw_status(&node.url(), "/api/v1/wallet-sync/tip", Some(b"wrong-key")),
         401
     );
     // The write path sits behind the same gate.
     assert_eq!(
         raw_status(
             &node.url(),
-            "/api/v1/chain/transactions",
+            "/api/v1/wallet-sync/transactions",
             Some(b"wrong-key")
         ),
         401

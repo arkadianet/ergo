@@ -5,6 +5,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 mod spending;
 pub use spending::*;
 
+/// Where the node serves this protocol. It has no compatibility promise: the
+/// node and the wallet daemon are of the same version.
+pub const WALLET_SYNC_PATH: &str = "/api/v1/wallet-sync/";
 pub const CHAIN_API_VERSION: u16 = 1;
 pub const CHAIN_WIRE_VERSION: u16 = CHAIN_API_VERSION;
 pub type ChainApiVersion = u16;
