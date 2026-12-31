@@ -524,8 +524,10 @@ A request body may have 256 KiB. The routes that take transactions, blocks,
 scripts or lists of header ids take 2 MiB: `/transactions*` except the pool
 reads below `/transactions/unconfirmed`, `/blocks*`, `/blockchain/block/*`,
 `/mining/*`, and `transactions`, `chain`, `wallet-sync`, `mining`, `script`
-and `boxes/decode` below `/api/v1`. A larger body answers `413`. These are code
-defaults, not TOML keys.
+and `boxes/decode` below `/api/v1`. One route has a larger limit.
+`POST /api/v1/wallet-sync/spending-context` accepts up to 4 MiB. Allow that
+much at a reverse proxy too. A body over the route's limit gets `413`.
+The limits are fixed in code.
 
 #### Batch-by-id routes
 
@@ -557,7 +559,7 @@ The API distinguishes public routes from privileged routes:
 |---|---|
 | `/wallet/*`, `/scan/*`, `/api/v1/wallet/*` (answer `410 wallet_moved` after the key check) | Dashboard `/`, swagger |
 | `POST /node/shutdown`, `POST /api/v1/node/shutdown`, `POST /peers/connect`, `POST /api/v1/voting/operator-votes`, `POST /blocks` | Read REST, including `GET /api/v1/voting/votes`, `/info`, `/blocks/*`, `/peers/*`, `/blockchain/*` |
-| `/mining/*` (including supplied-transaction candidates; the four legacy routes can be explicitly opened as above) | Transaction submission/checks: `POST /transactions`, `/transactions/bytes`, `/transactions/check`, `/transactions/checkBytes`, `/api/v1/transactions/{submit,check}` |
+| `/mining/*` (including supplied-transaction candidates; the four legacy routes can be explicitly opened as above) | Transaction submission and checks via `POST /transactions`, `/transactions/bytes`, `/transactions/check`, `/transactions/checkBytes` and `/api/v1/transactions/submit`. `POST /api/v1/transactions/check` is public unless `[api.script] require_api_key = true`, which requires an operator key. |
 | v1 Operator/Admin routes (node config, network controls, mining controls, operator votes, scans, account management/PSBT, watch reads and writes, private-key export, webhooks); script compute when configured to require a key | Public v1 queries, `/emission/*`, `/utils/*`, `/metrics` |
 
 The whole wallet, scan and node prefixes are gated, including unknown subpaths;

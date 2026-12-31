@@ -238,9 +238,11 @@ could not be named; `note` has the reason.
 The check shares its cost and memory limits (`max_cost` and `max_eval_bytes`
 in [`[api.script]`](configuration.md#apiscript)), its worker slots and its rate limit
 with `/api/v1/script/*`. All scripts evaluated for one answer draw on one
-budget, explanations included. When it ends before the verdict, or a script
-needs more memory than `max_eval_bytes`, `valid` is `null`. A transaction may have 512 KiB; boxes and scripts are only looked at up
-to the size that this node's pool takes. Of a transaction larger than a block
+budget, explanations included. If the cost or memory limit stops evaluation,
+`valid` is `null` unless a network-rule violation already establishes that the
+transaction is invalid. In that case `valid` stays `false`. A transaction may
+have 512 KiB. Boxes and scripts are only checked up to the size that this
+node's pool takes. Of a transaction larger than a block
 only that is said. At most 8 inputs are explained, with 12 conditions each.
 
 The answer has a largest size, 256 KiB. `problems` has at most 20 problems of
