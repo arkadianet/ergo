@@ -112,6 +112,22 @@ impl RealtimeIndexerObserver {
 }
 
 impl IndexerObserver for RealtimeIndexerObserver {
+    fn observes(&self, height: u32, tip: u32, rollback: Option<&Digest32>) -> bool {
+        let Some(bus) = self.bus.get() else {
+            return false;
+        };
+        if crate::node::recent_for_events(height, tip) {
+            return true;
+        }
+        // Headers may have advanced since we announced a replaced block.
+        // Only scan the bounded ledger on a distant rollback.
+        rollback.is_some_and(|header| {
+            let mut originals = self.originals.lock().unwrap_or_else(|e| e.into_inner());
+            originals.prune(bus.latest_seq().saturating_add(1));
+            originals.entries.keys().any(|key| key.header == *header)
+        })
+    }
+
     fn on_committed(&self, changes: BlockChanges) {
         let Some(bus) = self.bus.get() else {
             return;
@@ -396,6 +412,7 @@ mod tests {
     struct Chain {
         blocks: Vec<IndexerFullBlock>,
         tip: AtomicU32,
+        headers: AtomicU32,
     }
     impl IndexerChainSource for Chain {
         fn committed_tip(&self) -> Result<ChainTip, ergo_indexer::IndexerError> {
@@ -404,6 +421,11 @@ mod tests {
                 height,
                 header_id: self.blocks[height as usize - 1].header_id,
             })
+        }
+        fn committed_tip_and_header_height(
+            &self,
+        ) -> Result<(ChainTip, u32), ergo_indexer::IndexerError> {
+            Ok((self.committed_tip()?, self.headers.load(Ordering::Relaxed)))
         }
         fn header_id_at(
             &self,
@@ -433,8 +455,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn real_indexer_commit_mint_spend_and_rollback_reach_shared_bus() {
+    fn mint_chain() -> (Arc<Chain>, Digest32) {
         // Synthetic indexer inputs exercise the real writer/observer pipeline;
         // this test makes no new consensus/hash oracle claim.
         let seed = Transaction {
@@ -492,7 +513,50 @@ mod tests {
                 })
                 .collect(),
             tip: AtomicU32::new(3),
+            headers: AtomicU32::new(3),
         });
+        (chain, token_id)
+    }
+
+    #[test]
+    fn distant_sync_does_not_advance_the_bus_and_short_catch_up_still_publishes() {
+        let (chain, token_id) = mint_chain();
+        let filter = [format!("token:{}", hex::encode(token_id.as_bytes()))].into();
+        chain.headers.store(202, Ordering::Relaxed);
+        let directory = tempfile::tempdir().unwrap();
+        let (store, _) = IndexerStore::open(&directory.path().join("indexer.redb")).unwrap();
+        let handle = IndexerHandle::with_store(store, 0);
+        let (bus, observer) = setup();
+        let mut task =
+            IndexerTask::new(handle.clone(), chain.clone()).with_observer(Arc::new(observer));
+        // Full blocks are close to the index but headers are far ahead.
+        task.step();
+        task.step();
+        assert_eq!(handle.indexed_height(), 2);
+        assert_eq!(bus.latest_seq(), 0); // exactly 200 behind
+        task.step();
+        assert_eq!(handle.indexed_height(), 3);
+        let events = bus.backfill(&filter, 0, 100).events;
+        assert_eq!(events.len(), 2); // 199 behind, spend and create
+        assert!(events.iter().all(|e| e.height == Some(3)));
+
+        // An old block we actually announced still needs its retractions.
+        chain.headers.store(1_000, Ordering::Relaxed);
+        chain.tip.store(1, Ordering::Relaxed);
+        task.step();
+        let seq = bus.latest_seq();
+        let events = bus.backfill(&filter, 0, 100).events;
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[2].previous_seq, Some(events[1].seq));
+        assert_eq!(events[3].previous_seq, Some(events[0].seq));
+        task.step();
+        assert_eq!(handle.indexed_height(), 1);
+        assert_eq!(bus.latest_seq(), seq);
+    }
+
+    #[test]
+    fn real_indexer_commit_mint_spend_and_rollback_reach_shared_bus() {
+        let (chain, token_id) = mint_chain();
         let directory = tempfile::tempdir().unwrap();
         let (store, _) = IndexerStore::open(&directory.path().join("indexer.redb")).unwrap();
         let handle = IndexerHandle::with_store(store, 0);

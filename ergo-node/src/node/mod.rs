@@ -60,6 +60,7 @@ pub mod wallet_bridge;
 
 pub(in crate::node) use self::admission::admit_delivered_transaction;
 pub use self::boot::{run, run_inner};
+pub(crate) use self::event_feed::recent_for_events;
 pub use self::handle::RunHandle;
 #[cfg(test)]
 pub(super) use self::identity::mode_label_for;

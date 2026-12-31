@@ -168,6 +168,35 @@ fn commit_observer(handle: &IndexerHandle) -> Arc<CommitObserver> {
 }
 
 #[test]
+fn observer_boundary_in_one_commit_does_not_filter_index_rows() {
+    #[derive(Default)]
+    struct Tail(Mutex<Vec<u32>>);
+    impl IndexerObserver for Tail {
+        fn observes(&self, height: u32, tip: u32, _rollback: Option<&HeaderId>) -> bool {
+            tip.saturating_sub(height) < 2
+        }
+        fn on_committed(&self, changes: BlockChanges) {
+            assert!(!changes.boxes.is_empty());
+            self.0.lock().unwrap().push(changes.height);
+        }
+    }
+    let blocks = corpus();
+    let (_tmp, handle, _chain, task) = setup(&blocks[..4]);
+    let tail = Arc::new(Tail::default());
+    let mut task = task.with_observer(tail.clone());
+    assert!(matches!(
+        unlimited_time(&mut task, 16),
+        IndexerPoll::Applied(4)
+    ));
+    assert_eq!(*tail.0.lock().unwrap(), [3, 4]);
+    let store = handle.store().unwrap();
+    assert_eq!(store.read_meta().unwrap().indexed_height, 4);
+    for height in 1..=4 {
+        assert!(store.read_undo(height).unwrap().is_some());
+    }
+}
+
+#[test]
 fn observed_mainnet_batch_and_rollback_publish_only_committed_row_changes() {
     use crate::events::BoxChangeKind;
     let blocks = corpus();

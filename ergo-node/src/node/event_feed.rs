@@ -104,11 +104,20 @@ const MAX_BLOCK_EVENTS_PER_TICK: usize = 4;
 const MAX_PEER_EVENTS_PER_TICK: usize = 16;
 const RECENT_BLOCKS_CAP: usize = 32;
 
+/// Both the block feed and the index announce the tip and its 199
+/// predecessors, about 6 h 40 min at two minutes per block. This window
+/// is independent of the operator's undo retention.
+pub(crate) fn recent_for_events(height: u32, tip: u32) -> bool {
+    tip.saturating_sub(height) < 200
+}
+
 /// One tick's worth of observations, all already collected on the
 /// snapshot-emit hot path — deriving events costs set-diffs only.
 pub(crate) struct FeedObservation<'a> {
     pub(crate) unix_ms: u64,
     pub(crate) tip_height: u32,
+    /// Used only to filter old blocks, never to advance the committed cursor.
+    pub(crate) header_height: u32,
     /// Hex id of the best FULL block ("" when no tip yet).
     pub(crate) tip_id: String,
     /// Recent committed blocks, newest first: (height, header_id_hex, txs, size).
@@ -245,10 +254,13 @@ pub(crate) fn derive_events(
                 }
             }
             let advance = (obs.tip_height - prev.tip_height) as usize;
+            let event_tip = obs.header_height.max(obs.tip_height);
             let mut newly: Vec<_> = obs
                 .recent
                 .iter()
-                .filter(|(h, ..)| *h > prev.tip_height && *h <= obs.tip_height)
+                .filter(|(h, ..)| {
+                    *h > prev.tip_height && *h <= obs.tip_height && recent_for_events(*h, event_tip)
+                })
                 .collect();
             newly.sort_by_key(|(h, ..)| *h); // oldest first for feed order
             let skip = newly
@@ -522,6 +534,7 @@ mod tests {
         FeedObservation {
             unix_ms: 1_000,
             tip_height: tip.0,
+            header_height: tip.0,
             tip_id: tip.1.to_string(),
             recent,
             peers: peers.iter().map(|s| s.to_string()).collect(),
@@ -573,6 +586,35 @@ mod tests {
         assert!(kinds(&ring).is_empty());
         assert_eq!(prev.tip_height, 100);
         assert!(prev.primed);
+    }
+
+    #[test]
+    fn historical_blocks_advance_the_cursor_without_announcements() {
+        let mut ring = EventFeedRing::new();
+        let mut prev = FeedPrev::default();
+        let first = [blk(798, "a")];
+        derive_events(&mut ring, &mut prev, obs((798, "a"), &first, &[], None));
+        let past = [blk(799, "b"), blk(798, "a")];
+        let mut tick = obs((799, "b"), &past, &["peer"], None);
+        tick.header_height = 1_000;
+        derive_events(&mut ring, &mut prev, tick);
+        assert_eq!(kinds(&ring), ["peer+:peer"]);
+        assert_eq!(prev.tip_height, 799);
+
+        // The first of three new blocks falls outside the last 200.
+        let crossing = [blk(802, "e"), blk(801, "d"), blk(800, "c"), blk(799, "b")];
+        let mut tick = obs((802, "e"), &crossing, &["peer"], None);
+        tick.header_height = 1_000;
+        derive_events(&mut ring, &mut prev, tick);
+        assert_eq!(kinds(&ring), ["peer+:peer", "block:801", "block:802"]);
+        assert_eq!(prev.tip_height, 802);
+        // A header rollback alone does not replay the skipped blocks.
+        derive_events(
+            &mut ring,
+            &mut prev,
+            obs((802, "e"), &crossing, &["peer"], None),
+        );
+        assert_eq!(ring.latest_seq(), 3);
     }
 
     /// The deep-fork wedge is a standing condition re-observed every tick:

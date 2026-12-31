@@ -24,7 +24,7 @@ plus kind-specific fields. Absent optionals are omitted, never null.
 
 | `kind` | Fields | Meaning |
 |---|---|---|
-| `block_applied` | `height`, `header_id`, `txs`, `size_bytes` | A full block reached the committed tip. |
+| `block_applied` | `height`, `header_id`, `txs`, `size_bytes` | A recent full block reached the committed tip. |
 | `reorg` | `height`, `header_id`, `depth`, `dropped_header_ids`, `returned_tx_ids` (≤128), `returned_txs_total`, `delivered_by?` | Tip replaced. Orphan ids are best-effort from the 32-block committed tail; returned txs and the winning-tip deliverer come from the tip-change diff. |
 | `peer_connected` / `peer_disconnected` | `addr` | Handshaked peer set changed. |
 | `indexer_status` | `detail` | Extra-index status transition (incl. halt reason). |
@@ -88,11 +88,20 @@ feed is active. Rollbacks during downtime do not generate inverses on restart,
 and `tx_confirmed` has no inverse event. Reconcile transaction and chain state
 from REST after downtime even if retained replay reports no cursor gap.
 
-These feeds follow successful indexer commits and may trail the consensus tip
-or replay an indexer catch-up interval. The payload height names the indexed
-change. They are bounded observations, not a chain audit log: boot catch-up
-before API activation and changes outside retained undo history are not
-fabricated. Reorg events include `previous_seq` only when this observer
+During catch-up, `block_applied` and the address, box and token events cover
+only the **last 200 heights**, including the tip. Each snapshot tick or indexer
+poll uses the higher of the best header and applied block heights. At height
+1,000, for example, blocks 801 through 1,000 qualify, even after a short
+outage. The block feed still has its four-per-tick cap. Older blocks still
+update the index but their application consumes no event sequence numbers
+and sends no webhooks. Reorg and peer notifications continue.
+
+Address, box and token events follow successful indexer commits after API
+activation. A rollback can still retract an older block if the observer
+retains an event for it. The payload height names the indexed change.
+
+Reconcile from REST after a long sync or downtime, including catch-up before
+API activation. Reorg events include `previous_seq` only when this observer
 published the original and retains it in its bounded recent-event ledger.
 The ledger holds at most 8192 entries and prunes against the bus cursor;
 otherwise `previous_seq` is null. Concurrent publishers can advance bus
