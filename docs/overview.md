@@ -14,7 +14,7 @@ See also: [`../ARCHITECTURE.md`](../ARCHITECTURE.md) (cross-crate design),
 
 ```text
 .
-├── Cargo.toml                         workspace manifest (22 members, resolver v2)
+├── Cargo.toml                         workspace manifest (resolver v2)
 ├── rust-toolchain.toml                pinned toolchain (1.99.0, rustfmt + clippy)
 ├── deny.toml                          cargo-deny policy
 ├── ARCHITECTURE.md                    cross-crate architecture spec
@@ -22,13 +22,13 @@ See also: [`../ARCHITECTURE.md`](../ARCHITECTURE.md) (cross-crate design),
 ├── CONTRIBUTING.md                    contribution guide, test conventions, audit tooling
 ├── SECURITY.md                        scope + disclosure process
 ├── CODE_OF_CONDUCT.md                 community expectations
-├── ergo-{primitives,ser,…}/           22 workspace crates (see docs/codemap.md)
+├── ergo-{primitives,ser,…}/           workspace crates (see docs/codemap.md)
 ├── ergo-node/ergo-node.toml           default config (full archival + extra index)
 ├── ergo-node/ergo-node.toml.example   operator template
 ├── ergo-walletd/ergo-walletd.toml     reference config for the watch-only daemon
 ├── docs/
 │   ├── overview.md                    this handbook
-│   ├── codemap.md + codemap/          per-crate codebase map (index + 22 pages)
+│   ├── codemap.md + codemap/          per-crate codebase map (index and crate pages)
 │   ├── configuration.md               every config field, by type
 │   ├── operating.md                   running, modes, observability
 │   └── compatibility.md               consensus-compatibility + versioning policy
@@ -49,8 +49,7 @@ See also: [`../ARCHITECTURE.md`](../ARCHITECTURE.md) (cross-crate design),
 
 ## Crates and architecture
 
-The workspace is 22 crates in a strict, acyclic dependency DAG. Rather than
-duplicate per-crate descriptions here (which drift), see:
+The workspace crates form an acyclic dependency graph. These two guides describe the boundaries.
 
 - [`codemap.md`](./codemap.md) — the layered crate table, the dependency graph,
   a "where do I find X" index, and a landmark page per crate (purpose, modules,

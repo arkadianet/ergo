@@ -23,6 +23,7 @@ test-helpers = ["dep:tracing-subscriber"]
 recompute-oracle = []
 
 [dependencies]
+ergo-storage      = { workspace = true }
 ergo-primitives   = { workspace = true }
 ergo-ser          = { workspace = true }
 ergo-chain-spec   = { workspace = true }
@@ -52,6 +53,7 @@ tracing           = { workspace = true }
 tracing-subscriber = { workspace = true, optional = true }
 
 [dev-dependencies]
+ergo-storage      = { workspace = true, features = ["power-cuts"] }
 ergo-state        = { path = ".", features = ["test-helpers", "recompute-oracle", "test-utils"] }
 ergo-validation   = { workspace = true, features = ["test-helpers"] }
 hex               = { workspace = true }

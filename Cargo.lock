@@ -1175,6 +1175,7 @@ dependencies = [
  "ergo-ser",
  "ergo-sigma",
  "ergo-state",
+ "ergo-storage",
  "ergo-validation",
  "ergo-wallet",
  "ergo-wallet-service",
@@ -1192,6 +1193,16 @@ dependencies = [
  "thiserror 2.0.24",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "ergo-storage"
+version = "0.19.0"
+dependencies = [
+ "blake2b_simd",
+ "crc32fast",
+ "rand 0.10.2",
+ "tempfile",
 ]
 
 [[package]]

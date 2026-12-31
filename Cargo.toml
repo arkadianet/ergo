@@ -13,6 +13,7 @@ members = [
     "ergo-wallet-service",
     "ergo-walletd",
     "ergo-wallet-protocol",
+    "ergo-storage",
     "ergo-state",
     "ergo-p2p",
     "ergo-sync",
@@ -62,6 +63,7 @@ ergo-wallet        = { path = "ergo-wallet" }
 ergo-wallet-service = { path = "ergo-wallet-service" }
 ergo-walletd         = { path = "ergo-walletd" }
 ergo-wallet-protocol = { path = "ergo-wallet-protocol" }
+ergo-storage       = { path = "ergo-storage" }
 ergo-state         = { path = "ergo-state" }
 ergo-p2p           = { path = "ergo-p2p" }
 ergo-sync          = { path = "ergo-sync" }
