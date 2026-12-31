@@ -38,9 +38,8 @@ function mountedPage() {
     page: new Element(),
     subscribe() {}, CONFIGURE_API_KEY: '', miningGuide: () => ({ steps: [] }), copyBtn: () => new Element(), getApiKey: () => 'key', groupMiners: () => [],
     api: {
-      identity: async () => ({ mining: node.mining }),
-      tip: async () => null,
-      info: async () => node.network && { network: node.network },
+      sync: async () => null,
+      info: async () => ({ mining: node.mining, network: node.network ?? undefined }),
       miningCandidate: async () => node.candidate,
       miningRewardAddress: async () => ({ rewardAddress: await node.reward }),
     },

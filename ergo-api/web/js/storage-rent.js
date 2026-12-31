@@ -2,7 +2,7 @@ import { ergText, num, counted } from './format.js';
 
 const STORAGE_PERIOD = 1_051_200;
 export const RENT_WINDOW = 720;
-const PAGE_SIZE = 1_024;
+const PAGE_SIZE = 1_000;
 const MAX_BOXES = 16_384;
 const RETRY_MS = 30_000;
 const REFRESH_MS = 600_000;
@@ -14,15 +14,15 @@ export function rentAccess({ tip, indexer, identity, reachable }) {
   if (reachable === false) return 'offline';
   if (identity?.extra_index_enabled === false) return 'disabled';
   if (indexer?.status === 'halted') return 'halted';
-  if (indexer?.repair?.pending || indexer?.repair?.skipped > 0 || indexer?.repair?.driftSkips > 0) return 'degraded';
+  if (indexer?.repair?.pending || indexer?.repair?.skipped > 0 || indexer?.repair?.drift_skips > 0) return 'degraded';
   if (indexer?.status === 'syncing') return 'syncing';
-  if (indexer?.status !== 'caughtUp' || !Number.isSafeInteger(tip?.height) || tip.height < 0 || tip.height > 0xffff_ffff - RENT_WINDOW ||
-      !idPattern.test(tip.header_id ?? '') || indexer.indexedHeight !== tip.height ||
-      indexer.fullHeight !== tip.height) return 'unavailable';
+  if (indexer?.status !== 'caught_up' || !Number.isSafeInteger(tip?.height) || tip.height < 0 || tip.height > 0xffff_ffff - RENT_WINDOW ||
+      !idPattern.test(tip.header_id ?? '') || indexer.indexed_height !== tip.height ||
+      indexer.full_height !== tip.height) return 'unavailable';
   return null;
 }
 
-// Sum the node's consensus-aware rentOwed, never box balances or fee × size.
+// Sum the node's consensus-aware rent_owed, never box balances or fee × size.
 // Token IDs describe holdings in maturing boxes, not a miner token payout.
 export function summarizeRent(items, height) {
   const next = { rent: 0n, boxes: 0, tokens: new Set() };
@@ -30,21 +30,21 @@ export function summarizeRent(items, height) {
   const seen = new Set();
   let excluded = 0;
   for (const box of items) {
-    const boxId = String(box.boxId ?? '').toLowerCase();
-    const maturity = box.creationHeight + STORAGE_PERIOD;
+    const boxId = String(box.box_id ?? '').toLowerCase();
+    const maturity = box.creation_height + STORAGE_PERIOD;
     if (!idPattern.test(boxId) || seen.has(boxId) ||
-        !Number.isSafeInteger(box.creationHeight) || box.creationHeight < 0 ||
+        !Number.isSafeInteger(box.creation_height) || box.creation_height < 0 ||
         maturity < height + 1 || maturity > height + RENT_WINDOW ||
-        !Number.isSafeInteger(box.rentOwed) || box.rentOwed < 0 ||
-        typeof box.practicallyCollectable !== 'boolean' || !Array.isArray(box.assets) ||
-        box.assets.some((asset) => !idPattern.test(asset.tokenId ?? '')) ||
-        (!box.practicallyCollectable && box.rentOwed !== 0)) throw new Error('invalid-rent-data');
+        !/^\d+$/.test(box.rent_owed ?? '') ||
+        typeof box.collectable !== 'boolean' || !Array.isArray(box.assets) ||
+        box.assets.some((asset) => !idPattern.test(asset.token_id ?? '')) ||
+        (!box.collectable && box.rent_owed !== '0')) throw new Error('invalid-rent-data');
     seen.add(boxId);
-    if (!box.practicallyCollectable) excluded++;
+    if (!box.collectable) excluded++;
     for (const bucket of maturity === height + 1 ? [next, window] : [window]) {
-      bucket.rent += BigInt(box.rentOwed);
+      bucket.rent += BigInt(box.rent_owed);
       bucket.boxes++;
-      box.assets.forEach((asset) => bucket.tokens.add(asset.tokenId.toLowerCase()));
+      box.assets.forEach((asset) => bucket.tokens.add(asset.token_id.toLowerCase()));
     }
   }
   return {
@@ -57,25 +57,28 @@ export function summarizeRent(items, height) {
 export async function loadRentForecast(api, tip) {
   const rows = [];
   let total = null;
+  let cursor = null;
   const started = Date.now();
   do {
     if (Date.now() - started > 20_000) return { state: 'busy' };
-    const response = await api.storageRentMatures(tip.height + 1, tip.height + RENT_WINDOW, rows.length, PAGE_SIZE);
+    const response = await api.storageRentMatures(tip.height + 1, tip.height + RENT_WINDOW, cursor, PAGE_SIZE);
     if (!response?.ok) {
       const reason = response?.reason;
-      return { state: reason === 'indexer-syncing' ? 'syncing' : reason === 'indexer-halted' ? 'halted' : response?.status === 404 ? 'unsupported' : response?.status === 429 ? 'limited' : 'unavailable' };
+      return { state: reason === 'indexer_syncing' ? 'syncing' : reason === 'indexer_halted' ? 'halted' : response?.status === 404 ? 'unsupported' : response?.status === 429 ? 'limited' : 'unavailable' };
     }
     const page = response.data;
-    if (!Array.isArray(page?.items) || !Number.isSafeInteger(page.total) || page.total < 0 ||
-        (total != null && page.total !== total) || page.items.length > PAGE_SIZE) return { state: 'changed' };
-    total = page.total;
+    if (!Array.isArray(page?.items) || !Number.isSafeInteger(page.meta?.total) || page.meta.total < 0 ||
+        (total != null && page.meta.total !== total) || page.items.length > PAGE_SIZE) return { state: 'changed' };
+    total = page.meta.total;
     if (total > MAX_BOXES) return { state: 'large', boxes: total };
     if (rows.length + page.items.length > total || (page.items.length === 0 && rows.length < total)) return { state: 'changed' };
     rows.push(...page.items);
+    cursor = page.page?.next_cursor ?? null;
+    if (!cursor && rows.length < total) return { state: 'changed' };
   } while (rows.length < total);
   // Offset pages and token lookups are separate database reads. Reject a
   // moving chain (including a same-height reorg), rather than mix snapshots.
-  const [after, indexer] = await Promise.all([api.tip(), api.indexerStatus()]);
+  const [after, indexer] = await Promise.all([api.sync(), api.indexerStatus()]);
   if (tipKey(after?.best_full_block) !== tipKey(tip)) return { state: 'changed' };
   const blocked = rentAccess({ tip, indexer });
   if (blocked) return { state: blocked };
@@ -87,8 +90,8 @@ export async function loadRentForecast(api, tip) {
 // reads can fail. Neither makes totals for an earlier block wrong.
 function passing(blocked, { tip, indexer }) {
   if (blocked !== 'syncing' && blocked !== 'unavailable') return false;
-  return !Number.isSafeInteger(tip?.height) || !Number.isSafeInteger(indexer?.indexedHeight) ||
-    Math.abs(tip.height - indexer.indexedHeight) <= INDEX_LAG;
+  return !Number.isSafeInteger(tip?.height) || !Number.isSafeInteger(indexer?.indexed_height) ||
+    Math.abs(tip.height - indexer.indexed_height) <= INDEX_LAG;
 }
 
 // A completed scan is good for `refreshMs`; the totals name their block. A

@@ -69,7 +69,7 @@ pub(super) async fn action_loop(
     mut peer_connect_rx: mpsc::Receiver<std::net::SocketAddr>,
     mut peer_control_rx: mpsc::Receiver<crate::runtime_control::PeerControlRequest>,
     runtime_control: std::sync::Arc<crate::runtime_control::RuntimeControl>,
-    // Operator vote changes (POST /api/v1/votes) — each `()` forces an
+    // Operator vote changes (POST /api/v1/voting/operator-votes) — each `()` forces an
     // immediate same-tip mining candidate rebuild so the new votes take effect.
     mut votes_changed_rx: mpsc::Receiver<()>,
     // Mining wiring (handle + off-loop engine intent channel). `Some` exactly

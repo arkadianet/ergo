@@ -167,7 +167,7 @@ async fn compat_routes_share_a_budget_per_client_and_mining_has_none() {
 /// Every read of `UnusedReadState` panics.
 #[tokio::test]
 async fn handler_panic_answers_500_without_its_message() {
-    for (path, v1) in [("/api/v1/status", true), ("/metrics", false)] {
+    for (path, v1) in [("/api/v1/node/sync", true), ("/metrics", false)] {
         let request = Request::builder().uri(path).body(Body::empty()).unwrap();
         let response = app(false).oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);

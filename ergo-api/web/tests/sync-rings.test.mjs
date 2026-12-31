@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { syncLayers, networkHeight, syncPhase, ProgressMeter, timeLeft, percentText, stallState, tipCopy } from '../js/sync-rings.js';
 import { nodeGuidance } from '../js/node-guidance.js';
 
-const ready = { reachable: true, status: { sync_state: 'at_tip', best_full_block_height: 100, best_header_height: 100 }, sync: { headers_chain_synced: true }, indexerHealth: { status: 'caughtUp' }, indexer: { status: 'caughtUp', indexedHeight: 100, fullHeight: 100 } };
+const ready = { reachable: true, status: { sync_state: 'at_tip', best_full_block_height: 100, best_header_height: 100 }, sync: { headers_chain_synced: true }, indexerHealth: { status: 'caught_up' }, indexer: { status: 'caughtUp', indexedHeight: 100, fullHeight: 100 } };
 
 test('the three bands only form a ready ring when all stages are ready', () => {
   assert.deepEqual(syncLayers(ready).map((r) => r.state), ['done', 'done', 'done']);
@@ -91,7 +91,7 @@ test('blocks follow headers, then the search index, then the tip', () => {
   assert.equal(syncPhase({ status: tip, sync: { headers_chain_synced: true }, ...index }).id, 'index');
   assert.equal(syncPhase({ status: tip, sync: { headers_chain_synced: true } }).id, 'tip');
   // One block behind right after a new block is not a phase of its own.
-  const step = { indexer: { status: 'syncing', indexedHeight: 999, fullHeight: 1000 }, indexerHealth: { status: 'syncing', indexedHeight: 999 } };
+  const step = { indexer: { status: 'syncing', indexedHeight: 999, fullHeight: 1000 }, indexerHealth: { status: 'syncing', indexed_height: 999 } };
   assert.equal(syncPhase({ status: tip, sync: { headers_chain_synced: true }, ...step }).id, 'tip');
   assert.equal(syncPhase({}), null);
 });
@@ -237,7 +237,7 @@ test('a node that installs a snapshot sends no status and is not called stopped'
 });
 
 test('at the tip, the index is called current only once it is', () => {
-  const state = (indexed, status = 'caughtUp') => ({ applied: 100, indexer: { status, indexedHeight: indexed, fullHeight: 100 }, indexerHealth: { status, indexedHeight: indexed } });
+  const state = (indexed, status = 'caughtUp') => ({ applied: 100, indexer: { status, indexedHeight: indexed, fullHeight: 100 }, indexerHealth: { status: status === 'caughtUp' ? 'caught_up' : status, indexed_height: indexed } });
   assert.equal(tipCopy(state(100)), 'Blocks and search index are current.');
   // The tip step allows the index three blocks. That is not "current".
   for (const indexed of [97, 99]) {

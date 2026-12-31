@@ -68,7 +68,7 @@ pub fn select_candidate_votes_seeded(
             Some(t) => *t,
             None => continue,
         };
-        // Defence-in-depth: the operator-facing setters (`POST /api/v1/votes`
+        // Defence-in-depth: the operator-facing setters (`POST /api/v1/voting/operator-votes`
         // and the `[voting]` config loader) already reject any target outside
         // `[min, max]`, so a stored target is always in range. Re-check here so
         // the invariant does not rest solely on every writer remembering — an

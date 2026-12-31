@@ -1,15 +1,8 @@
 use serde::Deserialize;
 
-#[derive(Deserialize, Default)]
-pub struct PageQuery {
-    #[serde(default)]
-    pub offset: u32,
-    #[serde(default = "default_limit")]
-    pub limit: u32,
-}
-
-/// The page and the filters of the two transaction listings. A filter that is
-/// left out, or has the value the Scala node uses for that, does not filter.
+/// The filters of the two transaction listings. One that is left out, or has the
+/// value the Scala node uses for that, does not filter. `offset` and `limit` are
+/// an addition; without them a listing is whole, as in the Scala node.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TransactionsQuery {
@@ -17,22 +10,26 @@ pub struct TransactionsQuery {
     pub offset: u32,
     #[serde(default = "default_limit")]
     pub limit: u32,
+    /// A negative lower bound does not filter, as in the Scala node.
     #[serde(default)]
-    pub min_inclusion_height: u32,
+    pub min_inclusion_height: i32,
     #[serde(default = "unbounded")]
     pub max_inclusion_height: u32,
     #[serde(default)]
-    pub min_confirmations: u32,
+    pub min_confirmations: i32,
     #[serde(default = "unbounded")]
     pub max_confirmations: u32,
+    /// `transactionsByScanId` only: also the pool transactions of the scan.
+    #[serde(default)]
+    pub include_unconfirmed: bool,
 }
 
 impl TransactionsQuery {
     pub fn filter(&self) -> TransactionFilter {
         TransactionFilter {
-            min_inclusion_height: self.min_inclusion_height,
+            min_inclusion_height: self.min_inclusion_height.max(0).unsigned_abs(),
             max_inclusion_height: self.max_inclusion_height,
-            min_confirmations: self.min_confirmations,
+            min_confirmations: self.min_confirmations.max(0).unsigned_abs(),
             max_confirmations: self.max_confirmations,
         }
     }
@@ -83,6 +80,13 @@ impl TransactionFilter {
         };
         Ok(oldest..=newest)
     }
+
+    /// Whether the listing takes transactions that are in no block yet, as the
+    /// Scala node decides it: they count as newer than every block, so only the
+    /// bounds for the newest exclude them.
+    pub fn takes_unconfirmed(&self, current: u32) -> bool {
+        self.min_confirmations == 0 && self.max_inclusion_height > current
+    }
 }
 
 #[allow(clippy::reversed_empty_ranges)]
@@ -96,12 +100,12 @@ fn unbounded() -> u32 {
 }
 
 fn default_limit() -> u32 {
-    50
+    u32::MAX
 }
 
 #[derive(Deserialize)]
 pub struct TxIdQuery {
-    pub id: String,
+    pub id: Option<String>,
 }
 
 #[cfg(test)]

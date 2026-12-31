@@ -113,7 +113,7 @@ pub trait NodeChainQuery: Send + Sync {
     /// not change after boot.
     fn info(&self) -> ScalaInfo;
 
-    /// `GET /api/v1/votes/history` — the protocol-parameter change timeline,
+    /// `GET /api/v1/voting/history` — the protocol-parameter change timeline,
     /// reconstructed from the node's stored per-epoch parameter rows. Native
     /// (`/api/v1/*`), not a Scala route, but it rides this store-backed trait
     /// because the history comes from `voted_params`, not the snapshot.
@@ -600,6 +600,23 @@ pub trait NodeChainQuery: Send + Sync {
         None
     }
 
+    /// [`Self::pool_fee_estimate`], and [`Self::pool_recommended_fee`] for each
+    /// of `waits_minutes`. An implementation answers all from one state of the
+    /// pool, read once.
+    fn pool_fee_forecast(
+        &self,
+        target_wait_ms: u64,
+        tx_size_bytes: u32,
+        tx_cost_units: u64,
+        waits_minutes: &[u32],
+    ) -> Option<(crate::types::ApiFeeEstimate, Vec<u64>)> {
+        let estimate = self.pool_fee_estimate(target_wait_ms, tx_size_bytes, tx_cost_units)?;
+        let fees = waits_minutes
+            .iter()
+            .map(|minutes| self.pool_recommended_fee(*minutes, tx_size_bytes));
+        Some((estimate, fees.collect()))
+    }
+
     /// `POST /transactions/unconfirmed/byBoxId` — pool txs that
     /// spend the supplied 32-byte box id (input side). The handler
     /// owns the hex+length validation; this method receives the
@@ -780,6 +797,27 @@ pub trait NodeChainQuery: Send + Sync {
     fn utxo_with_pool_boxes_by_ids(&self, _box_ids_hex: &[String]) -> Vec<ScalaOutput> {
         Vec::new()
     }
+
+    /// `POST /utxo/getBoxesBinaryProof` — prove for each id that its box is,
+    /// or is not, in the committed UTXO set, all against one state. `None`
+    /// when the node holds no UTXO set. The caller bounds the number of ids
+    /// and refuses those [`crate::batch_ids::provable_box_id`] refuses.
+    fn prove_boxes(&self, _box_ids: &[[u8; 32]]) -> Result<Option<BoxProof>, ChainReadError> {
+        Ok(None)
+    }
+}
+
+/// A batch proof that boxes are, or are not, in the UTXO set of one block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoxProof {
+    /// The last applied block; `state_root` is the one in its header.
+    pub header_id: [u8; 32],
+    pub height: u32,
+    pub state_root: [u8; 33],
+    /// Lookups of the ids in the order of the request, repeated ones included.
+    pub proof: Vec<u8>,
+    /// For each id of the request, whether the box is there.
+    pub present: Vec<bool>,
 }
 
 /// `/utxo/byIdBinary` envelope: `{boxId, bytes}`. The `bytes` field is

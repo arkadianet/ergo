@@ -22,6 +22,8 @@ pub struct ApiServices {
     /// Store reads of the Scala-compatible routes.
     pub(super) compat_reads: crate::v1::BlockingReads,
     pub mempool_depth: Arc<MempoolDepthRing>,
+    /// Who judges transactions for `transactions/check`.
+    tx_check: std::sync::OnceLock<Arc<dyn crate::v1::tx_check::NodeTxCheck>>,
     pub webhooks: Option<WebhooksHandle>,
     /// Node-local HTTP resource budgets. Clone the shared handle into route
     /// state; configure it before serving with [`Self::set_resource_limits`].
@@ -84,6 +86,16 @@ impl ApiServices {
         Ok(Self::with_realtime(engine, realtime))
     }
 
+    /// Let `transactions/check` judge transactions with `node`. To be called
+    /// once, before serving; without it the route answers `submit_disabled`.
+    pub fn set_tx_check(&self, node: Arc<dyn crate::v1::tx_check::NodeTxCheck>) {
+        let _ = self.tx_check.set(node);
+    }
+
+    pub(super) fn tx_check(&self) -> Option<Arc<dyn crate::v1::tx_check::NodeTxCheck>> {
+        self.tx_check.get().cloned()
+    }
+
     fn with_realtime(engine: Option<Arc<WebhookEngine>>, realtime: RealtimeHandle) -> Self {
         if let Some(engine) = &engine {
             realtime.bus.advance_cursor_to(
@@ -111,6 +123,7 @@ impl ApiServices {
         Self {
             realtime,
             compute: Default::default(),
+            tx_check: Default::default(),
             reads: crate::v1::BlockingReads::new(Default::default())
                 .expect("default read bounds are valid"),
             compat_reads: crate::v1::BlockingReads::for_compat(),
@@ -420,7 +433,7 @@ mod tests {
         let first = ApiServices::new();
         let second = ApiServices::new();
         let limits = ApiResourceLimits {
-            max_batch_response_bytes: 1024,
+            max_index_response_bytes: 1024,
             ..Default::default()
         };
         first.set_resource_limits(limits.clone()).unwrap();

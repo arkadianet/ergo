@@ -9,8 +9,9 @@ use crate::store::paging::{PageOwner, PageReader};
 use crate::store::{IndexerStore, OpenOutcome};
 use crate::{BoxId, TemplateHash, TokenId, TreeHash, TxId};
 use ergo_indexer_types::{
-    BalanceDto, IndexedBoxDto, IndexedTokenDto, IndexedTxDto, IndexerHaltReason, IndexerHealthDto,
-    IndexerQuery, IndexerReadError, IndexerStatus, Page, SortDir, StorageRentEligibleDto,
+    BalanceDto, BoxOwner, IndexedBoxDto, IndexedTokenDto, IndexedTxDto, IndexerHaltReason,
+    IndexerHealthDto, IndexerQuery, IndexerReadError, IndexerStatus, Page, Slice, SortDir,
+    StorageRentEligibleDto,
 };
 use ergo_state::CacheBudget;
 
@@ -130,6 +131,14 @@ impl IndexerHandle {
                 .unwrap_or_default();
             list_boxes(&reader, entries.into_iter().map(i64::unsigned_abs))
         })
+    }
+
+    fn owner(owner: BoxOwner) -> PageOwner {
+        match owner {
+            BoxOwner::Address(id) => PageOwner::AddressBoxes(id),
+            BoxOwner::Template(id) => PageOwner::Template(id),
+            BoxOwner::Token(id) => PageOwner::Token(id),
+        }
     }
 
     /// Apply the boot contract:
@@ -440,6 +449,14 @@ impl IndexerQuery for IndexerHandle {
         })
     }
 
+    fn indexed_tip(&self) -> Result<Option<(u64, crate::HeaderId)>, IndexerReadError> {
+        self.read(|| {
+            let reader = self.query_store()?.page_reader().map_err(read_error)?;
+            let meta = reader.read_meta().map_err(read_error)?;
+            Ok(meta.indexed_header_id.map(|id| (meta.indexed_height, id)))
+        })
+    }
+
     fn box_by_id(&self, id: &BoxId) -> Result<Option<IndexedBoxDto>, IndexerReadError> {
         self.read(|| self.query_store()?.read_box(id).map_err(read_error))
     }
@@ -706,6 +723,77 @@ impl IndexerQuery for IndexerHandle {
                 .map_err(read_error)?
                 .map(|t| total_count(t.segment.box_segment_count, t.segment.boxes.len()))
                 .unwrap_or(0))
+        })
+    }
+
+    fn boxes_after(
+        &self,
+        owner: BoxOwner,
+        unspent: bool,
+        after: Option<u64>,
+        limit: u32,
+        dir: SortDir,
+        max_scan_rows: u32,
+    ) -> Result<Slice<IndexedBoxDto>, IndexerReadError> {
+        self.read(|| {
+            let reader = self.query_store()?.page_reader().map_err(read_error)?;
+            let found = reader
+                .entries_after(
+                    Self::owner(owner),
+                    after,
+                    limit,
+                    dir,
+                    unspent,
+                    max_scan_rows,
+                )
+                .map_err(read_error)?;
+            Ok(Slice {
+                next: found.entries.last().copied().filter(|_| found.more),
+                rows: list_boxes(&reader, found.entries.into_iter())?,
+                scanned: found.scanned,
+            })
+        })
+    }
+
+    fn address_txs_after(
+        &self,
+        hash: &TreeHash,
+        after: Option<u64>,
+        limit: u32,
+        dir: SortDir,
+    ) -> Result<Slice<IndexedTxDto>, IndexerReadError> {
+        self.read(|| {
+            let reader = self.query_store()?.page_reader().map_err(read_error)?;
+            let owner = PageOwner::AddressTxs(*hash);
+            let found = reader
+                .entries_after(owner, after, limit, dir, false, u32::MAX)
+                .map_err(read_error)?;
+            Ok(Slice {
+                next: found.entries.last().copied().filter(|_| found.more),
+                rows: found
+                    .entries
+                    .into_iter()
+                    .map(|n| try_global_tx(&reader, n))
+                    .collect::<Result<_, _>>()?,
+                scanned: found.scanned,
+            })
+        })
+    }
+
+    fn storage_rent_after(
+        &self,
+        lo: u32,
+        hi: u32,
+        after: Option<(u32, i64)>,
+        limit: u32,
+        dir: SortDir,
+        max_rows: u32,
+    ) -> Result<(Vec<StorageRentEligibleDto>, u64), IndexerReadError> {
+        let page = Page { offset: 0, limit };
+        self.read(|| {
+            self.query_store()?
+                .read_storage_rent_after(lo, hi, after, page, dir, max_rows)
+                .map_err(read_error)
         })
     }
 

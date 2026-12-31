@@ -61,6 +61,16 @@ pub(super) enum BridgeError {
     Storage(#[from] StateError),
 }
 
+impl From<ergo_rest_json::encode::EncodeError> for BridgeError {
+    fn from(error: ergo_rest_json::encode::EncodeError) -> Self {
+        use ergo_rest_json::encode::EncodeError;
+        match error {
+            EncodeError::Parse { what, source } => Self::Parse { what, source },
+            EncodeError::Write { what, source } => Self::Encode { what, source },
+        }
+    }
+}
+
 fn is_store_corruption(e: &StateError) -> bool {
     match e {
         StateError::DbCorruption { .. }

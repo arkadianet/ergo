@@ -5,7 +5,7 @@ production wire codecs. Parsing JSON does not establish transaction validity,
 proof validity or authenticated chain provenance.
 
 **Workspace dependencies:** ergo-primitives and ergo-ser.
-**Consumers:** ergo-api, ergo-node, ergo-difftest and validation tests.
+**Consumers:** ergo-api, ergo-node, ergo-walletd, ergo-difftest and validation tests.
 
 ## Start here
 
@@ -14,6 +14,8 @@ proof validity or authenticated chain provenance.
   nonnegative numeric conversion. Derived IDs and sizes on submit DTOs are ignored.
 - `src/decode.rs` defines `DecodeMode`, field validation, independent value
   framing, section conversion and full-block header-ID consistency checks.
+- `src/encode.rs` turns parsed transactions, unsigned transactions and boxes into
+  these DTOs, for the node's reads and the wallet daemon.
 - `src/mining.rs` defines work messages, PoW solutions, reward responses and the
   decimal BigInt helpers shared with header decoding.
 

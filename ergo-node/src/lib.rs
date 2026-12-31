@@ -31,6 +31,7 @@ pub mod realtime_mempool_bridge;
 pub mod revalidate;
 pub mod runtime_control;
 pub mod snapshot;
+pub mod tx_check;
 
 pub use node::{run, run_inner, RunHandle};
 

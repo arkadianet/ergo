@@ -1,101 +1,93 @@
 use std::sync::Arc;
 
-use super::super::native::StrictJson;
 use axum::extract::State;
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
 use axum::Json;
 use ergo_wallet_protocol::password::weak_password_warning;
+use ergo_wallet_protocol::scala::types;
 
 pub(crate) use ergo_wallet_protocol::scala::lifecycle::{
     CheckBody, CheckResponse, InitBody, InitResponse, RestoreBody, UnlockBody,
 };
 
 use super::super::facade::WalletApi;
-use ergo_wallet_protocol::scala::types;
+use super::extract::ScalaJson;
+use crate::scala_error::ScalaError;
 
-pub(crate) fn map_err(
-    e: ergo_wallet_protocol::WalletAdminError,
-) -> (StatusCode, Json<serde_json::Value>) {
-    let mapped = ergo_wallet_protocol::WalletErrorSurface::Scala.map(&e);
-    let status = StatusCode::from_u16(mapped.status).expect("protocol wallet status is valid");
-    super::super::native::error::log_server_error(status, mapped.reason, &e);
-    let detail = if status.is_server_error() && !e.detail_is_public() {
-        None
-    } else {
-        Some(e.to_string())
-    };
-    let body = serde_json::json!({ "reason": mapped.reason, "detail": detail });
-    (status, Json(body))
+/// The answer of an operation that returns nothing: the JSON string `"OK"`.
+pub(crate) type Done = Json<&'static str>;
+
+pub(crate) fn done() -> Done {
+    Json("OK")
 }
+
+/// The answer where Scala encodes its unit value: `{}`.
+#[derive(serde::Serialize)]
+pub(crate) struct Nothing {}
 
 pub(crate) async fn status(
     State(admin): State<Arc<WalletApi>>,
-) -> Result<Json<types::WalletStatus>, (StatusCode, Json<serde_json::Value>)> {
-    let s = admin.status().await.map_err(map_err)?;
-    Ok(Json(s))
+) -> Result<Json<types::WalletStatus>, ScalaError> {
+    let mut status = admin.status().await?;
+    // A pass that runs or has ended for good is named already; one that waits
+    // for the node is not.
+    if let (Some(fault), false) = (admin.reads.tip.fault(), status.error.starts_with("rescan_")) {
+        if !status.error.is_empty() {
+            status.error.push_str("; ");
+        }
+        status.error.push_str(&fault);
+    }
+    Ok(Json(status))
 }
 
 pub(crate) async fn init(
     State(admin): State<Arc<WalletApi>>,
-    StrictJson(body): StrictJson<InitBody>,
-) -> Result<Json<InitResponse>, (StatusCode, Json<serde_json::Value>)> {
+    ScalaJson(body): ScalaJson<InitBody>,
+) -> Result<Json<InitResponse>, ScalaError> {
     let warning = weak_password_warning(&body.pass);
     let mnemonic = admin
-        .init(body.pass, body.mnemonic_pass, body.strength)
-        .await
-        .map_err(map_err)?;
+        .init(
+            body.pass,
+            body.mnemonic_pass.unwrap_or_default(),
+            body.strength,
+        )
+        .await?;
     Ok(Json(InitResponse { mnemonic, warning }))
 }
 
 pub(crate) async fn restore(
     State(admin): State<Arc<WalletApi>>,
-    StrictJson(body): StrictJson<RestoreBody>,
-) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
-    let warning = weak_password_warning(&body.pass);
+    ScalaJson(body): ScalaJson<RestoreBody>,
+) -> Result<Done, ScalaError> {
     admin
         .restore(
             body.mnemonic,
-            body.mnemonic_pass,
+            body.mnemonic_pass.unwrap_or_default(),
             body.pass,
             body.use_pre_1627_key_derivation,
         )
-        .await
-        .map_err(map_err)?;
-    Ok(restored(warning))
-}
-
-/// `200` for a restored wallet: without a body, or with the advice about a
-/// weak password.
-pub(crate) fn restored(warning: Option<String>) -> Response {
-    match warning {
-        Some(warning) => Json(serde_json::json!({ "warning": warning })).into_response(),
-        None => StatusCode::OK.into_response(),
-    }
+        .await?;
+    Ok(done())
 }
 
 pub(crate) async fn unlock(
     State(admin): State<Arc<WalletApi>>,
-    StrictJson(body): StrictJson<UnlockBody>,
-) -> Result<StatusCode, (StatusCode, Json<serde_json::Value>)> {
-    admin.unlock(body.pass).await.map_err(map_err)?;
-    Ok(StatusCode::OK)
+    ScalaJson(body): ScalaJson<UnlockBody>,
+) -> Result<Done, ScalaError> {
+    admin.unlock(body.pass).await?;
+    Ok(done())
 }
 
-pub(crate) async fn lock(
-    State(admin): State<Arc<WalletApi>>,
-) -> Result<StatusCode, (StatusCode, Json<serde_json::Value>)> {
-    admin.lock().await.map_err(map_err)?;
-    Ok(StatusCode::OK)
+pub(crate) async fn lock(State(admin): State<Arc<WalletApi>>) -> Result<Json<Nothing>, ScalaError> {
+    admin.lock().await?;
+    Ok(Json(Nothing {}))
 }
 
 pub(crate) async fn check(
     State(admin): State<Arc<WalletApi>>,
-    StrictJson(body): StrictJson<CheckBody>,
-) -> Result<Json<CheckResponse>, (StatusCode, Json<serde_json::Value>)> {
+    ScalaJson(body): ScalaJson<CheckBody>,
+) -> Result<Json<CheckResponse>, ScalaError> {
     let matched = admin
-        .check(body.mnemonic, body.mnemonic_pass)
-        .await
-        .map_err(map_err)?;
+        .check(body.mnemonic, body.mnemonic_pass.unwrap_or_default())
+        .await?;
     Ok(Json(CheckResponse { matched }))
 }

@@ -1,15 +1,29 @@
 //! Read-side wallet queries: the compat balances / addresses / boxes /
 //! transactions reads and the native `/api/v1/wallet` reads.
 
+use std::collections::BTreeSet;
+
 use ergo_wallet_protocol::scala::query::TransactionFilter;
 use ergo_wallet_protocol::scala::types::{
-    Page, TokenBalance, WalletAddressList, WalletBalances, WalletBoxesPage, WalletTransactionEntry,
+    Page, TokenBalance, WalletAddressList, WalletBalances, WalletTransactionEntry,
     WalletTransactionsPage,
 };
 use ergo_wallet_protocol::WalletAdminError;
 
 use super::dto::tx_to_summary;
 use super::WalletEngine;
+use crate::wallet::types::BoxProvenance;
+
+fn internal(error: impl std::fmt::Display) -> WalletAdminError {
+    WalletAdminError::Internal(error.to_string())
+}
+
+fn tx_id(hex: &str) -> Result<[u8; 32], WalletAdminError> {
+    let id = hex::decode(hex).ok().and_then(|id| id.try_into().ok());
+    id.ok_or_else(|| {
+        WalletAdminError::BadRequest("transaction id must be 64 hex characters".into())
+    })
+}
 
 impl WalletEngine {
     pub fn balances(&self) -> Result<WalletBalances, WalletAdminError> {
@@ -305,40 +319,6 @@ impl WalletEngine {
         Ok(WalletAddressList(addrs))
     }
 
-    pub fn boxes(&self, page: Page) -> Result<WalletBoxesPage, WalletAdminError> {
-        self.require_valid_scan()?;
-        let all = if let Some(service) = self.service.as_deref() {
-            service
-                .boxes()
-                .map_err(|e| WalletAdminError::Internal(e.to_string()))?
-        } else {
-            let read = self
-                .store
-                .read()
-                .map_err(|e| WalletAdminError::Internal(e.to_string()))?;
-            read.all_boxes()
-                .map_err(|e| WalletAdminError::Internal(e.to_string()))?
-        };
-        Ok(super::dto::paginate_boxes(all, page))
-    }
-
-    pub fn boxes_unspent(&self, page: Page) -> Result<WalletBoxesPage, WalletAdminError> {
-        self.require_valid_scan()?;
-        let unspent = if let Some(service) = self.service.as_deref() {
-            service
-                .confirmed_boxes()
-                .map_err(|e| WalletAdminError::Internal(e.to_string()))?
-        } else {
-            let read = self
-                .store
-                .read()
-                .map_err(|e| WalletAdminError::Internal(e.to_string()))?;
-            read.unspent_boxes()
-                .map_err(|e| WalletAdminError::Internal(e.to_string()))?
-        };
-        Ok(super::dto::paginate_boxes(unspent, page))
-    }
-
     /// The inclusion heights `filter` asks for at the height the wallet has
     /// scanned.
     fn listed_heights(
@@ -354,6 +334,7 @@ impl WalletEngine {
             .map_err(|e| WalletAdminError::BadRequest(e.into()))
     }
 
+    /// The wallet's own transactions, the newest first.
     pub fn transactions(
         &self,
         page: Page,
@@ -361,50 +342,98 @@ impl WalletEngine {
     ) -> Result<WalletTransactionsPage, WalletAdminError> {
         self.require_valid_scan()?;
         let heights = self.listed_heights(&filter)?;
-        let mut all = if let Some(service) = self.service.as_deref() {
-            service
-                .transactions()
-                .map_err(|e| WalletAdminError::Internal(e.to_string()))?
-        } else {
-            let read = self
-                .store
-                .read()
-                .map_err(|e| WalletAdminError::Internal(e.to_string()))?;
-            read.all_transactions()
-                .map_err(|e| WalletAdminError::Internal(e.to_string()))?
-        };
-        all.retain(|tx| heights.contains(&tx.block_height));
+        let all = self.wallet_transactions(|height| heights.contains(&height))?;
         Ok(super::dto::paginate_transactions(all, page))
     }
 
+    fn wallet_transactions(
+        &self,
+        listed: impl Fn(u32) -> bool,
+    ) -> Result<Vec<WalletTransactionEntry>, WalletAdminError> {
+        let read = self.store.read().map_err(internal)?;
+        let mut rows = read.all_transactions().map_err(internal)?;
+        rows.retain(|row| listed(row.block_height));
+        rows.sort_by(|a, b| {
+            b.block_height
+                .cmp(&a.block_height)
+                .then_with(|| a.tx_id.cmp(&b.tx_id))
+        });
+        let mut entries: Vec<_> = rows
+            .into_iter()
+            .map(super::dto::wallet_tx_to_entry)
+            .collect();
+        self.tag_scans(read.as_ref(), &mut entries)?;
+        Ok(entries)
+    }
+
+    /// Fill in the scans of the wallet's own transactions: those of the wallet
+    /// boxes a transaction creates or spends, and the registered scans it
+    /// matches.
+    fn tag_scans(
+        &self,
+        read: &dyn crate::wallet::store::WalletRead,
+        entries: &mut [WalletTransactionEntry],
+    ) -> Result<(), WalletAdminError> {
+        let registered = self.registered_scans()?;
+        for entry in entries {
+            let mut scans = BTreeSet::new();
+            for id in entry.wallet_outputs.iter().chain(&entry.wallet_inputs) {
+                let id = hex::decode(id).ok().and_then(|id| id.try_into().ok());
+                let own = match id {
+                    Some(id) => read.box_by_id(&id).map_err(internal)?,
+                    None => None,
+                };
+                scans.insert(match own.map(|own| own.provenance) {
+                    Some(BoxProvenance::MinerReward) => crate::scan::MINING_SCAN_ID,
+                    _ => crate::scan::PAYMENTS_SCAN_ID,
+                });
+            }
+            if !registered.is_empty() {
+                let id = tx_id(&entry.tx_id)?;
+                let row = read.scan_transaction(entry.block_height, &id);
+                let matched = row.map_err(internal)?.map(|row| row.scan_ids);
+                let matched = matched.into_iter().flatten();
+                scans.extend(matched.filter(|scan| registered.contains(scan)));
+            }
+            entry.scan_ids = scans.into_iter().collect();
+        }
+        Ok(())
+    }
+
+    /// A transaction of the wallet or of a registered scan.
     pub fn transaction_by_id(
         &self,
         tx_id_hex: String,
     ) -> Result<Option<WalletTransactionEntry>, WalletAdminError> {
         self.require_valid_scan()?;
-        let tx_bytes = hex::decode(&tx_id_hex)
-            .map_err(|_| WalletAdminError::Internal("tx_id_hex is not valid hex".to_string()))
-            .and_then(|v| {
-                v.try_into()
-                    .map_err(|_| WalletAdminError::Internal("tx_id must be 32 bytes".to_string()))
-            })?;
-        let entry = if let Some(service) = self.service.as_deref() {
-            service
-                .transaction_by_id(&tx_bytes)
-                .map_err(|e| WalletAdminError::Internal(e.to_string()))?
-                .map(super::dto::wallet_tx_to_entry)
-        } else {
-            let read = self
-                .store
-                .read()
-                .map_err(|e| WalletAdminError::Internal(e.to_string()))?;
-            read.transaction_by_id(&tx_bytes)
-                .map_err(|e| WalletAdminError::Internal(e.to_string()))?
-                .map(super::dto::wallet_tx_to_entry)
-        };
-        Ok(entry)
+        let id = tx_id(&tx_id_hex)?;
+        let read = self.store.read().map_err(internal)?;
+        if let Some(row) = read.transaction_by_id(&id).map_err(internal)? {
+            let mut entry = [super::dto::wallet_tx_to_entry(row)];
+            self.tag_scans(read.as_ref(), &mut entry)?;
+            let [entry] = entry;
+            return Ok(Some(entry));
+        }
+        let registered = self.registered_scans()?;
+        if registered.is_empty() {
+            return Ok(None);
+        }
+        let row = read.find_scan_transaction(&id).map_err(internal)?;
+        Ok(row
+            .map(super::scan::scan_tx_to_entry)
+            .and_then(|mut entry| {
+                entry.scan_ids.retain(|scan| registered.contains(scan));
+                (!entry.scan_ids.is_empty()).then_some(entry)
+            }))
     }
 
+    fn registered_scans(&self) -> Result<BTreeSet<u16>, WalletAdminError> {
+        let scans = self.list_scans()?;
+        Ok(scans.into_iter().map(|scan| scan.scan_id).collect())
+    }
+
+    /// The transactions of a scan. The reserved scans 9 (mining rewards) and 10
+    /// (payments) list the wallet's own.
     pub fn transactions_by_scan_id(
         &self,
         scan_id: u32,
@@ -413,31 +442,15 @@ impl WalletEngine {
     ) -> Result<WalletTransactionsPage, WalletAdminError> {
         self.require_valid_scan()?;
         let heights = self.listed_heights(&filter)?;
-        // Payments scan (10): the wallet's own transactions, served from
-        // WALLET_TXS. (Approximate Scala parity: Scala filters by per-tx scan
-        // tags, where pure miner-reward receipts carry MiningScanId (9), not 10 —
-        // our wallet rows carry no tags, so the id-10 listing includes them.)
-        // Anything else routes to the scan-tx rows written at block apply (user
-        // scans; reserved 9 + unknown ids read as empty — Scala serves mining-scan
-        // txs at id 9, a documented parity gap).
-        if scan_id == u32::from(crate::scan::PAYMENTS_SCAN_ID) {
-            let read = self
-                .store
-                .read()
-                .map_err(|e| WalletAdminError::Internal(e.to_string()))?;
-            let mut all = read
-                .all_transactions()
-                .map_err(|e| WalletAdminError::Internal(e.to_string()))?;
-            all.retain(|tx| heights.contains(&tx.block_height));
-            Ok(super::dto::paginate_transactions(all, page))
-        } else {
-            match u16::try_from(scan_id) {
-                Ok(id) => {
-                    super::scan::scan_transactions_impl(self.store.as_ref(), id, page, &heights)
-                }
-                // Scan ids are u16 (Scala Short); anything larger can't match.
-                Err(_) => Ok(WalletTransactionsPage::default()),
+        match u16::try_from(scan_id) {
+            Ok(id @ (crate::scan::MINING_SCAN_ID | crate::scan::PAYMENTS_SCAN_ID)) => {
+                let mut all = self.wallet_transactions(|height| heights.contains(&height))?;
+                all.retain(|entry| entry.scan_ids.contains(&id));
+                Ok(super::dto::paginate_transactions(all, page))
             }
+            Ok(id) => super::scan::scan_transactions_impl(self.store.as_ref(), id, page, &heights),
+            // Scan ids are u16 (Scala Short); anything larger can't match.
+            Err(_) => Ok(WalletTransactionsPage::default()),
         }
     }
 

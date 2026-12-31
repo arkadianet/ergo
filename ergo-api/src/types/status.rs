@@ -238,7 +238,7 @@ pub struct ApiSyncWedged {
 /// Shadow-validation status (`[shadow]`): the outcome of the live
 /// cross-check against the configured Scala reference node. Sourced from
 /// the watch task's shared state at snapshot publish; backs the
-/// `ergo_node_shadow_*` Prometheus series and the `shadowDivergence`
+/// `ergo_node_shadow_*` Prometheus series and the `shadow_divergence`
 /// operator event.
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
 pub struct ApiShadowStatus {

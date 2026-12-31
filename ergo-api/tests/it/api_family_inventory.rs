@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 
 use ergo_api::api_family::{ApiFamily, API_FAMILIES};
 use ergo_api::server::{
-    legacy_rust_openapi, merge_openapi_checked, openapi_operations, rust_openapi,
-    scala_openapi_operations, v1_openapi_fragment, OpenApiMergeError, RouteOperation,
+    merge_openapi_checked, native_openapi, openapi_operations, scala_openapi_operations,
+    OpenApiMergeError, RouteOperation,
 };
 use utoipa::openapi::{
     path::{HttpMethod, Operation},
@@ -12,7 +12,7 @@ use utoipa::openapi::{
 };
 
 fn canonical_json() -> serde_json::Value {
-    serde_json::to_value(rust_openapi().expect("canonical RUST OpenAPI")).unwrap()
+    serde_json::to_value(native_openapi().expect("canonical RUST OpenAPI")).unwrap()
 }
 
 #[test]
@@ -93,7 +93,7 @@ fn public_api_family_model_has_exactly_two_families() {
     assert_eq!(API_FAMILIES[1].family, ApiFamily::Rust);
     assert_eq!(API_FAMILIES[1].label, "RUST API");
     assert_eq!(API_FAMILIES[1].swagger_url, "/swagger/native");
-    assert_eq!(API_FAMILIES[1].openapi_url, "/api-docs/openapi-rust.yaml");
+    assert_eq!(API_FAMILIES[1].openapi_url, "/api-docs/openapi-native.yaml");
 }
 
 #[test]
@@ -158,62 +158,47 @@ fn checked_openapi_merge_rejects_reused_ids_before_mutation() {
 }
 
 #[test]
-fn published_rust_documents_have_globally_unique_operation_ids() {
-    for document in [
-        legacy_rust_openapi(),
-        v1_openapi_fragment(),
-        rust_openapi().unwrap(),
-    ] {
-        let json = serde_json::to_value(document).unwrap();
-        let mut ids = BTreeSet::new();
-        for item in json["paths"].as_object().unwrap().values() {
-            for method in [
-                "get", "put", "post", "delete", "options", "head", "patch", "trace",
-            ] {
-                if let Some(id) = item[method]["operationId"].as_str() {
-                    assert!(ids.insert(id), "duplicate operationId {id}");
-                }
+fn the_native_document_has_globally_unique_operation_ids() {
+    let json = canonical_json();
+    let mut ids = BTreeSet::new();
+    for item in json["paths"].as_object().unwrap().values() {
+        for method in [
+            "get", "put", "post", "delete", "options", "head", "patch", "trace",
+        ] {
+            if let Some(id) = item[method]["operationId"].as_str() {
+                assert!(ids.insert(id), "duplicate operationId {id}");
             }
         }
-        assert!(!ids.is_empty());
     }
+    assert!(!ids.is_empty());
 }
 
 #[test]
-fn canonical_rust_openapi_is_the_union_of_both_fragments_and_known_aliases() {
-    let canonical = rust_openapi().expect("canonical RUST OpenAPI must merge");
+fn the_native_document_has_the_wallet_protocol_and_no_wallet_route() {
+    let canonical = native_openapi().expect("canonical RUST OpenAPI must merge");
     let operations = openapi_operations(&canonical);
-    let legacy = openapi_operations(&legacy_rust_openapi());
-    let v1 = openapi_operations(&v1_openapi_fragment());
-
-    assert!(legacy.is_subset(&operations));
-    assert!(v1.is_subset(&operations));
-
     let required = BTreeSet::from([
-        operation("/api/v1/transactions/{txId}/detail", "get"),
         operation("/blockchain/storageRent/eligibleAt/{height}", "get"),
         operation("/blockchain/storageRent/maturesAt/{height}", "get"),
         operation("/blockchain/storageRent/maturesInRange", "get"),
-        operation("/api/v1/mempool/submit", "post"),
-        operation("/api/v1/mempool/check", "post"),
-        operation("/api/v1/addresses/{address}/boxes", "get"),
-        operation("/api/v1/addresses/{address}/unspent", "get"),
-        operation("/api/v1/chain/tip", "get"),
-        operation("/api/v1/chain/snapshot", "get"),
-        operation("/api/v1/chain/spending-context", "get"),
-        operation("/api/v1/chain/spending-context", "post"),
-        operation("/api/v1/chain/boxes/{id}", "get"),
-        operation("/api/v1/chain/blocks-since", "get"),
-        operation("/api/v1/chain/wallet-blocks/{height}", "get"),
-        operation("/api/v1/chain/admission", "post"),
-        operation("/api/v1/chain/transactions", "post"),
+        operation("/api/v1/transactions/submit", "post"),
+        operation("/api/v1/transactions/check", "post"),
+        operation("/api/v1/wallet-sync/tip", "get"),
+        operation("/api/v1/wallet-sync/snapshot", "get"),
+        operation("/api/v1/wallet-sync/spending-context", "get"),
+        operation("/api/v1/wallet-sync/spending-context", "post"),
+        operation("/api/v1/wallet-sync/boxes/{id}", "get"),
+        operation("/api/v1/wallet-sync/blocks-since", "get"),
+        operation("/api/v1/wallet-sync/wallet-blocks/{height}", "get"),
+        operation("/api/v1/wallet-sync/admission", "post"),
+        operation("/api/v1/wallet-sync/transactions", "post"),
     ]);
     assert!(required.is_subset(&operations));
     // The wallet runs in `ergo-walletd`: the node documents none of its
     // wallet, scan, account or PSBT operations.
     for op in &operations {
         for prefix in [
-            "/api/v1/wallet",
+            "/api/v1/wallet/",
             "/api/v1/scan",
             "/api/v1/accounts",
             "/api/v1/transactions-psbt",
@@ -227,31 +212,47 @@ fn canonical_rust_openapi_is_the_union_of_both_fragments_and_known_aliases() {
 fn wallet_chain_operations_have_unique_ids_and_runtime_error_schemas() {
     let document = canonical_json();
     let operations = [
-        ("/api/v1/chain/tip", "get", "wallet_chain_tip"),
-        ("/api/v1/chain/snapshot", "get", "wallet_chain_snapshot"),
+        ("/api/v1/wallet-sync/tip", "get", "wallet_chain_tip"),
         (
-            "/api/v1/chain/spending-context",
+            "/api/v1/wallet-sync/snapshot",
+            "get",
+            "wallet_chain_snapshot",
+        ),
+        (
+            "/api/v1/wallet-sync/spending-context",
             "get",
             "wallet_spending_context",
         ),
         (
-            "/api/v1/chain/spending-context",
+            "/api/v1/wallet-sync/spending-context",
             "post",
             "wallet_spending_context_for",
         ),
         (
-            "/api/v1/chain/wallet-blocks/{height}",
+            "/api/v1/wallet-sync/wallet-blocks/{height}",
             "get",
             "wallet_chain_block_at",
         ),
-        ("/api/v1/chain/admission", "post", "wallet_chain_admission"),
-        ("/api/v1/chain/boxes/{id}", "get", "wallet_chain_box_lookup"),
         (
-            "/api/v1/chain/blocks-since",
+            "/api/v1/wallet-sync/admission",
+            "post",
+            "wallet_chain_admission",
+        ),
+        (
+            "/api/v1/wallet-sync/boxes/{id}",
+            "get",
+            "wallet_chain_box_lookup",
+        ),
+        (
+            "/api/v1/wallet-sync/blocks-since",
             "get",
             "wallet_chain_blocks_since",
         ),
-        ("/api/v1/chain/transactions", "post", "wallet_chain_submit"),
+        (
+            "/api/v1/wallet-sync/transactions",
+            "post",
+            "wallet_chain_submit",
+        ),
     ];
     let expected_ids = operations
         .iter()
@@ -281,7 +282,7 @@ fn wallet_chain_operations_have_unique_ids_and_runtime_error_schemas() {
         );
     }
 
-    let submit = get_operation(&document, "/api/v1/chain/transactions", "post");
+    let submit = get_operation(&document, "/api/v1/wallet-sync/transactions", "post");
     assert_eq!(
         response_statuses(submit),
         BTreeSet::from(["200", "400", "409", "500", "503", "504"])
@@ -305,23 +306,27 @@ fn wallet_chain_operations_have_unique_ids_and_runtime_error_schemas() {
         ])
     );
 
-    let blocks_since = get_operation(&document, "/api/v1/chain/blocks-since", "get");
+    let blocks_since = get_operation(&document, "/api/v1/wallet-sync/blocks-since", "get");
     assert_eq!(
         response_schema_ref(blocks_since, "410"),
         "#/components/schemas/WalletChainPrunedBlocksSinceResponse"
     );
-    let block_at = get_operation(&document, "/api/v1/chain/wallet-blocks/{height}", "get");
+    let block_at = get_operation(
+        &document,
+        "/api/v1/wallet-sync/wallet-blocks/{height}",
+        "get",
+    );
     assert_eq!(
         response_schema_ref(block_at, "410"),
         "#/components/schemas/WalletChainPrunedBlocksSinceResponse"
     );
-    let admission = get_operation(&document, "/api/v1/chain/admission", "post");
+    let admission = get_operation(&document, "/api/v1/wallet-sync/admission", "post");
     assert_eq!(
         response_schema_ref(admission, "200"),
         "#/components/schemas/WalletChainAdmissionResponse"
     );
     for method in ["get", "post"] {
-        let spending = get_operation(&document, "/api/v1/chain/spending-context", method);
+        let spending = get_operation(&document, "/api/v1/wallet-sync/spending-context", method);
         assert_eq!(
             response_schema_ref(spending, "200"),
             "#/components/schemas/WalletSpendingContext"
@@ -339,92 +344,6 @@ fn wallet_chain_operations_have_unique_ids_and_runtime_error_schemas() {
     let required = reemission["required"].as_array().unwrap();
     assert!(!required.iter().any(|field| field == "boxIds"));
     assert!(reemission["properties"]["boxIds"].is_object());
-}
-
-#[test]
-fn canonical_rust_openapi_preserves_prices_contract() {
-    let document = canonical_json();
-    let operations = openapi_operations(&rust_openapi().expect("canonical RUST OpenAPI"));
-    assert_eq!(
-        operations
-            .iter()
-            .filter(|operation| operation.path == "/api/v1/prices" && operation.method == "get")
-            .count(),
-        1
-    );
-
-    let operation = get_operation(&document, "/api/v1/prices", "get");
-    assert_eq!(operation["tags"], serde_json::json!(["prices"]));
-
-    let token_id = parameter(operation, "token_id");
-    assert_eq!(token_id["in"], "query");
-    assert_eq!(token_id["required"], true);
-    assert_eq!(token_id["schema"]["type"], "string");
-
-    let quote = parameter(operation, "quote");
-    assert_eq!(quote["in"], "query");
-    assert!(!quote["required"].as_bool().unwrap_or(false));
-    assert_eq!(quote["schema"]["type"], "string");
-
-    assert_eq!(
-        response_statuses(operation),
-        BTreeSet::from(["200", "400", "409", "500", "503", "504"])
-    );
-    assert_eq!(
-        response_schema_ref(operation, "200"),
-        "#/components/schemas/PricesResponse"
-    );
-    for status in ["400", "409", "500", "503", "504"] {
-        assert_eq!(
-            response_schema_ref(operation, status),
-            "#/components/schemas/V1Error"
-        );
-    }
-
-    let schemas = &document["components"]["schemas"];
-    for schema in [
-        "PriceItem",
-        "PricePathHop",
-        "PriceSource",
-        "PriceValue",
-        "PricesQuery",
-        "PricesResponse",
-        "RawPrice",
-    ] {
-        assert!(
-            schemas[schema].is_object(),
-            "missing prices schema {schema}"
-        );
-    }
-}
-
-#[test]
-fn canonical_rust_openapi_preserves_transaction_detail_contract() {
-    let document = canonical_json();
-    let operation = get_operation(&document, "/api/v1/transactions/{txId}/detail", "get");
-    let tx_id = parameter(operation, "txId");
-    assert_eq!(tx_id["in"], "path");
-    assert_eq!(tx_id["required"], true);
-    assert_eq!(tx_id["schema"]["type"], "string");
-    assert_eq!(
-        response_statuses(operation),
-        BTreeSet::from(["200", "404", "default"])
-    );
-    assert_eq!(
-        response_schema_ref(operation, "200"),
-        "#/components/schemas/ApiTxDetail"
-    );
-    assert_eq!(
-        response_schema_ref(operation, "404"),
-        "#/components/schemas/ApiError"
-    );
-    assert_eq!(
-        response_schema_ref(operation, "default"),
-        "#/components/schemas/ApiError"
-    );
-    assert!(document["components"]["schemas"]["ApiTxDetail"].is_object());
-    assert!(document["components"]["schemas"]["ApiIoBox"].is_object());
-    assert!(document["components"]["schemas"]["ApiAsset"].is_object());
 }
 
 fn assert_storage_paging_contract(operation: &serde_json::Value) {
@@ -470,7 +389,7 @@ fn assert_storage_responses(operation: &serde_json::Value, has_bad_request: bool
 }
 
 #[test]
-fn canonical_rust_openapi_preserves_all_storage_rent_contracts() {
+fn canonical_native_openapi_preserves_all_storage_rent_contracts() {
     let document = canonical_json();
     let eligible = get_operation(
         &document,
@@ -552,8 +471,8 @@ fn assert_operation_inventory_matches_fixture(
 #[test]
 fn canonical_scala_and_rust_operation_inventories_are_disjoint() {
     let scala = scala_openapi_operations();
-    let rust = openapi_operations(&rust_openapi().expect("canonical RUST OpenAPI must merge"));
-    assert_eq!(scala.len(), 97);
+    let rust = openapi_operations(&native_openapi().expect("canonical RUST OpenAPI must merge"));
+    assert_eq!(scala.len(), 98);
     assert_eq!(
         rust.len(),
         include_str!("../fixtures/api_family_rust_operations.txt")
@@ -572,9 +491,9 @@ fn canonical_scala_and_rust_operation_inventories_are_disjoint() {
     assert!(!scala
         .iter()
         .any(|op| op.path.starts_with("/blockchain/storageRent/")));
-    for unmounted in ["/utxo/getBoxesBinaryProof", "/script/executeWithContext"] {
-        assert!(!scala.iter().any(|op| op.path == unmounted));
-    }
+    assert!(!scala
+        .iter()
+        .any(|op| op.path == "/script/executeWithContext"));
 
     let document: serde_json::Value =
         serde_norway::from_str(ergo_api::server::scala_openapi_yaml()).unwrap();
@@ -616,7 +535,7 @@ fn regenerate_operation_inventories() {
         ),
         (
             "api_family_rust_operations.txt",
-            openapi_operations(&rust_openapi().expect("canonical RUST OpenAPI must merge")),
+            openapi_operations(&native_openapi().expect("canonical RUST OpenAPI must merge")),
         ),
     ];
     for (name, operations) in fixtures {

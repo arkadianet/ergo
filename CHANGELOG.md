@@ -26,6 +26,56 @@ infrastructure.
 - **An older data directory is converted at the first start.** The node copies the tree, checks it against the state root in the header of the last block, and only then switches to it. That takes some seconds and about 1 GB of free space; a node that is stopped meanwhile begins again. The place of the old table in `state.redb` is used for new blocks, the file does not get smaller. Versions before 0.20 refuse the directory with a message that says why.
 - **`state.redb` and `state.tree/` belong together.** A backup or a copy needs both; `ergo-node backup` takes both.
 
+## [0.19.0] - 2026-12-31
+
+**Read this before you upgrade if you use `ergo-walletd` or `/api/v1`.**
+
+- **Upgrade the node and `ergo-walletd` together.** A daemon and a node of different versions do not work with each other, because the addresses between them moved. The coins are safe: the wallet only stops following the chain, and goes on once both are on 0.19.0.
+  - A daemon of 0.19.0 with an older node says "the node does not serve /api/v1/wallet-sync/: update ergo-walletd and the node together".
+  - An older daemon with a node of 0.19.0 cannot say it as clearly. Its first request, for the chain tip, fails with `chain protocol failure: node returned HTTP 404`, and it stops syncing and reads no box as missing. Upgrade the daemon and start it again.
+- **Many addresses under `/api/v1` moved.** The old addresses are gone and answer `404` like any unknown address. [docs/native-api.md](docs/native-api.md) has the whole table and the answers that changed. Monitors that used `/api/v1/health` need a change: its successor `node/readiness` is `503` while the node syncs.
+- **Update your nginx file if it comes from `deploy/nginx/ergo-node.conf` of an older version.** The file of 0.19.0 has new rules, for two reasons. The addresses for the wallet daemon moved to `/api/v1/wallet-sync`, and the old file lets the public reach them. `/api/v1/transactions/check` runs scripts and costs the node ten times an ordinary request; the old file gives it the looser limit of block and transaction reads. See [the proxy guide](docs/reverse-proxy.md#after-an-upgrade-to-0190).
+- **`/wallet/*` and `/scan/*` of `ergo-walletd` have other request and answer shapes.** Check a program of yours that uses them; the list is below.
+
+The node's own routes outside `/api/v1` did not change.
+
+### Added
+
+- **One address for applications written for the Scala node.** With `[api] serve_node_api = true`, `ergo-walletd` also answers the node's public Scala-compatible routes by passing them on to `node_url`: public reads, and sending and checking transactions. It is off by default, because these routes need no `api_key`. See [wallet extraction](docs/wallet-extraction.md#one-address-for-applications-written-for-the-scala-node).
+- **`POST /utxo/getBoxesBinaryProof`** proves to a light wallet that boxes are, or are not, in the UTXO set, as the Scala node does; the response header `X-Ergo-Header-Id` names the block whose state root the proof belongs to. `POST /api/v1/boxes/proofs` answers the same with the block in the body. Both take at most 200 ids.
+- **`GET /api/v1/boxes/storage-rent`** lists boxes whose storage rent matures in a range of heights. The three `/blockchain/storageRent` addresses still work.
+
+### Changed
+
+- **The native API has one address per question.** 148 addresses became 83, 8 of them only for the wallet daemon. Answers that overlapped are now one: `node/sync` for status, tips and progress, `node/info` for version and identity, `node/readiness` for health, `boxes/by-*?state=unspent`, `mempool/transactions` with filters, `network/peers?state=`, `tokens/{token_id}/holders` with all token figures, `script/explain` with cost and structure.
+- **All native answers have one style.** Field names in `snake_case`, amounts as strings, lists as `items` and `page`, one error envelope, and the query names `limit`, `cursor`, `state` and `order`. Every address but the two probes refuses a query name it does not take with `400`; some ignored it.
+- **A block height works wherever a block's header id does**, as in `chain/blocks/1800000`.
+- **The operator's own votes need the API key.** `/api/v1/votes` showed them to everybody.
+- **There is one document for the native API**, `/api-docs/openapi-native.yaml`. The former addresses of its parts lead there.
+- **`POST /api/v1/transactions/check` says everything that is wrong with a transaction.** It takes the usual transaction JSON or `{"bytes": "<hex>"}`, signed or not, and answers all broken rules at once with their place and numbers, by whom a missing input was spent, and for a contract the conditions that are false with their values, such as `OUTPUTS(0).value >= 5000000: 4000000`. What only this node's pool declines is listed apart. A malformed body is refused with the exact place. It replaces `POST /api/v1/transactions/simulate`; before, it took raw bytes and gave one reason. It needs the key when `[api.script] require_api_key = true`, as `script/*` does. See [checking a transaction](docs/transaction-check.md).
+- **`ergo-walletd` takes a box for missing only when the node says so.** Any other `404`, such as that of a proxy, is an error, and the daemon asks again. A proxy in front of the node has to pass on `/api/v1/wallet-sync`.
+- **A fault that passes no longer ends the sync of `ergo-walletd`.** After an HTTP 500, the page of a proxy, an answer that was cut off or a refused key it asks again, with waits that grow to two minutes, and `/status` and `/wallet/status` say what is wrong. It still stops when the node's answer contradicts the chain. When the node has never seen the wallet's last block, the wallet goes on from an earlier one that both have; without one it stops and says that it needs a rescan.
+- **The status of `ergo-walletd` answers at once while the node does not.** `/wallet/status` and `/api/v1/wallet/lifecycle/status` could wait until the requests of a sync pass to the node had failed.
+- **The wallet and scan routes of `ergo-walletd` follow the JSON of the Scala node 6.0.9.** Many had shapes of their own. The native routes under `/api/v1/` and the wallet page are unchanged. What is different:
+  - `/wallet/transaction/generate`, `generateUnsigned` and `sign` answer the transaction as JSON, not `{"transaction": {"bytes": …}}`. `sign` takes `tx`, `secrets`, `hints`, `inputsRaw` and `dataInputsRaw`; `generateCommitments` and `extractHints` take and give Scala's `tx` and hints.
+  - `/wallet/payment/send` and `/wallet/transaction/send` answer the id as a JSON string, not `{"txId": …}`. The `requests` of `/wallet/transaction/*` can also issue and burn tokens.
+  - `/wallet/boxes`, `/wallet/boxes/unspent`, `/scan/unspentBoxes`, `/scan/spentBoxes` and the three transaction reads answer lists of whole boxes and transactions, not `{"total", "items"}` with ids. They take Scala's filters. Without `limit` the transaction lists are whole.
+  - `assets` of `/wallet/balances` and `targetAssets` of `/wallet/boxes/collect` are objects from token id to amount. `boxes/collect` answers whole boxes and the change with its tokens.
+  - `/wallet/unlock`, `restore` and `rescan` answer `"OK"`, `lock` and `updateChangeAddress` `{}`; they had no body.
+  - Errors are `{"error": 400, "reason": "bad.request", "detail": …, "code": …}`. The former `reason`, such as `wallet_locked`, is now `code`. A wrong password, too little funds and other causes on the caller's side are `400`, not `401` or `422`; a missing or wrong `api_key` is `403`, not `401`.
+  - `/wallet/status` of a daemon that has just started answers a locked wallet, not `503`.
+
+  Where the daemon differs from the Scala node on purpose is listed in [wallet extraction](docs/wallet-extraction.md#differences-from-the-scala-nodes-wallet-api).
+
+- **Index events in `/api/v1/events` say `caught_up`, as the REST routes do;** it was `caughtUp`. WebSocket channels and webhooks never carried this event.
+- **Lists of `/api/v1` go on after the last row, not at a count of rows.** A block between two pages repeated or hid boxes, transactions and holders.
+- **`stats/difficulty`, `stats/fees` and `stats/supply` with `resolution=hour` or `day` end at the tip** when no start is given. The first two answered blocks of years ago. A page has at most 1,024 points then.
+- **Large requests cost more of the budget per client.** See [the native API](docs/native-api.md#access).
+
+### Removed
+
+- **Native routes nobody used, or that are not the job of a node:** `batch`, `light/*`, `prices`, `protocols/*`, `script/diff`, `boxes/range` and `chain/modifiers`; also `tokens` without an id, which answered `503` in every version.
+
 ## [0.18.3] - 2026-12-31
 
 ### Added

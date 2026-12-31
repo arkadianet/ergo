@@ -110,7 +110,7 @@ impl NodeReadState for StubReadState {
     }
 }
 
-struct StubCompat;
+pub(crate) struct StubCompat;
 impl NodeChainQuery for StubCompat {
     fn info(&self) -> ScalaInfo {
         ScalaInfo {

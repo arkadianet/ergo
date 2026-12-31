@@ -1,21 +1,19 @@
 use std::sync::Arc;
 
-use super::super::native::StrictJson;
 use axum::extract::State;
-use axum::http::StatusCode;
 use axum::Json;
 
 pub use ergo_wallet_protocol::scala::admin_advanced::*;
 
 use super::super::facade::WalletApi;
+use super::extract::{ScalaJson, ScalaQuery};
+use crate::scala_error::ScalaError;
 
 pub(crate) async fn derive_key(
     State(admin): State<Arc<WalletApi>>,
-    StrictJson(body): StrictJson<DeriveKeyRequest>,
-) -> Result<Json<DeriveKeyResponse>, (StatusCode, Json<serde_json::Value>)> {
-    use super::lifecycle::map_err;
-    let resp = admin.derive_key(body).await.map_err(map_err)?;
-    Ok(Json(resp))
+    ScalaJson(body): ScalaJson<DeriveKeyRequest>,
+) -> Result<Json<DeriveKeyResponse>, ScalaError> {
+    Ok(Json(admin.derive_key(body).await?))
 }
 
 /// Optional query of `deriveNextKey`. `fresh=true` declares the new key never
@@ -28,18 +26,15 @@ pub(crate) struct DeriveNextKeyQuery {
 
 pub(crate) async fn derive_next_key(
     State(admin): State<Arc<WalletApi>>,
-    axum::extract::Query(query): axum::extract::Query<DeriveNextKeyQuery>,
-) -> Result<Json<DeriveNextKeyResponse>, (StatusCode, Json<serde_json::Value>)> {
-    use super::lifecycle::map_err;
-    let resp = admin.derive_next_key(query.fresh).await.map_err(map_err)?;
-    Ok(Json(resp))
+    ScalaQuery(query): ScalaQuery<DeriveNextKeyQuery>,
+) -> Result<Json<DeriveNextKeyResponse>, ScalaError> {
+    Ok(Json(admin.derive_next_key(query.fresh).await?))
 }
 
+/// The key as one hex string.
 pub(crate) async fn get_private_key(
     State(admin): State<Arc<WalletApi>>,
-    StrictJson(body): StrictJson<GetPrivateKeyRequest>,
-) -> Result<Json<GetPrivateKeyResponse>, (StatusCode, Json<serde_json::Value>)> {
-    use super::lifecycle::map_err;
-    let resp = admin.get_private_key(body).await.map_err(map_err)?;
-    Ok(Json(resp))
+    ScalaJson(body): ScalaJson<GetPrivateKeyRequest>,
+) -> Result<Json<String>, ScalaError> {
+    Ok(Json(admin.get_private_key(body).await?.w))
 }

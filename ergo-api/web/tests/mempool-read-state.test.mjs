@@ -31,7 +31,7 @@ function mountedView(enabled) {
     host, mempoolView, Date, setTimeout, clearTimeout,
     document: { createElement: () => new Element() },
     api: {
-      identity: async () => ({ mempool_enabled: response.enabled }),
+      info: async () => ({ mempool_enabled: response.enabled }),
       mempoolSummary: async () => response.failed ? null : {
         size: 0, capacity_count: 100, capacity_bytes: 1000,
         total_bytes: 0, revalidation_pending: 0,

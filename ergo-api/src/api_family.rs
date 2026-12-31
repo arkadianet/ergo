@@ -27,7 +27,7 @@ pub const RUST_API: ApiFamilyDescriptor = ApiFamilyDescriptor {
     family: ApiFamily::Rust,
     label: "RUST API",
     swagger_url: "/swagger/native",
-    openapi_url: "/api-docs/openapi-rust.yaml",
+    openapi_url: "/api-docs/openapi-native.yaml",
 };
 
 pub const API_FAMILIES: [ApiFamilyDescriptor; 2] = [SCALA_API, RUST_API];

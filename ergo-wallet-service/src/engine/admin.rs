@@ -2,6 +2,10 @@
 //! and the change-address update, plus the failed-attempt budget that guards
 //! the password and seed oracles.
 
+use std::sync::Arc;
+
+use ergo_wallet::storage::SecretStorage;
+use parking_lot::RwLock;
 use tracing::{debug, info, warn};
 use zeroize::Zeroizing;
 
@@ -9,7 +13,9 @@ use ergo_wallet_protocol::scala::types::WalletStatus;
 use ergo_wallet_protocol::WalletAdminError;
 
 use super::keys::WalletBootService;
-use super::WalletEngine;
+use super::{WalletChainAccess, WalletEngine};
+use crate::state::WalletState;
+use crate::wallet::WalletStore;
 
 /// Durable state of the engine's unlock failed-attempt budget, in seconds
 /// since the Unix epoch.
@@ -195,7 +201,19 @@ fn warn_about_weak_password(pass: &str) {
     }
 }
 
-impl WalletEngine {
+/// Reads [`WalletStatus`] without the engine. A host keeps the engine for
+/// itself while a command runs or a sync pass waits for the node; the status
+/// has to be there all the same. It waits for a password check, never for the
+/// node.
+#[derive(Clone)]
+pub struct StatusReader {
+    storage: Arc<RwLock<SecretStorage>>,
+    state: Arc<RwLock<WalletState>>,
+    store: Arc<dyn WalletStore>,
+    chain: Arc<dyn WalletChainAccess>,
+}
+
+impl StatusReader {
     pub fn status(&self) -> Result<WalletStatus, WalletAdminError> {
         let storage = self.storage.read();
         let state = self.state.read();
@@ -236,6 +254,23 @@ impl WalletEngine {
                 crate::wallet::RescanState::Idle => String::new(),
             },
         })
+    }
+}
+
+impl WalletEngine {
+    /// The wallet's status, see [`StatusReader`].
+    pub fn status(&self) -> Result<WalletStatus, WalletAdminError> {
+        self.status_reader().status()
+    }
+
+    /// Reads the status beside the engine.
+    pub fn status_reader(&self) -> StatusReader {
+        StatusReader {
+            storage: self.storage.clone(),
+            state: self.state.clone(),
+            store: self.store.clone(),
+            chain: self.chain.clone(),
+        }
     }
 
     pub fn init(

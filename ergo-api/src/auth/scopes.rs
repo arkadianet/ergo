@@ -89,18 +89,30 @@ const SCOPES: &[(&str, &str, CredentialScope)] = &[
         "/api/v1/accounts/{account_id}/balance",
         CredentialScope::Wallet,
     ),
-    ("GET", "/api/v1/chain/blocks-since", CredentialScope::Wallet),
-    ("GET", "/api/v1/chain/boxes/{id}", CredentialScope::Wallet),
-    ("GET", "/api/v1/chain/snapshot", CredentialScope::Wallet),
     (
         "GET",
-        "/api/v1/chain/spending-context",
+        "/api/v1/wallet-sync/blocks-since",
         CredentialScope::Wallet,
     ),
-    ("GET", "/api/v1/chain/tip", CredentialScope::Wallet),
     (
         "GET",
-        "/api/v1/chain/wallet-blocks/{height}",
+        "/api/v1/wallet-sync/boxes/{id}",
+        CredentialScope::Wallet,
+    ),
+    (
+        "GET",
+        "/api/v1/wallet-sync/snapshot",
+        CredentialScope::Wallet,
+    ),
+    (
+        "GET",
+        "/api/v1/wallet-sync/spending-context",
+        CredentialScope::Wallet,
+    ),
+    ("GET", "/api/v1/wallet-sync/tip", CredentialScope::Wallet),
+    (
+        "GET",
+        "/api/v1/wallet-sync/wallet-blocks/{height}",
         CredentialScope::Wallet,
     ),
     (
@@ -124,11 +136,6 @@ const SCOPES: &[(&str, &str, CredentialScope)] = &[
     (
         "GET",
         "/api/v1/mining/reward-address",
-        CredentialScope::Mining,
-    ),
-    (
-        "GET",
-        "/api/v1/mining/reward-pubkey",
         CredentialScope::Mining,
     ),
     ("GET", "/api/v1/node/config", CredentialScope::Operator),
@@ -242,15 +249,19 @@ const SCOPES: &[(&str, &str, CredentialScope)] = &[
         CredentialScope::Admin,
     ),
     ("POST", "/api/v1/accounts/watch", CredentialScope::Wallet),
-    ("POST", "/api/v1/chain/admission", CredentialScope::Wallet),
     (
         "POST",
-        "/api/v1/chain/spending-context",
+        "/api/v1/wallet-sync/admission",
         CredentialScope::Wallet,
     ),
     (
         "POST",
-        "/api/v1/chain/transactions",
+        "/api/v1/wallet-sync/spending-context",
+        CredentialScope::Wallet,
+    ),
+    (
+        "POST",
+        "/api/v1/wallet-sync/transactions",
         CredentialScope::Wallet,
     ),
     (
@@ -293,12 +304,8 @@ const SCOPES: &[(&str, &str, CredentialScope)] = &[
         CredentialScope::Wallet,
     ),
     ("POST", "/api/v1/script/compile", CredentialScope::Operator),
-    ("POST", "/api/v1/script/cost", CredentialScope::Operator),
-    ("POST", "/api/v1/script/diff", CredentialScope::Operator),
     ("POST", "/api/v1/script/execute", CredentialScope::Operator),
     ("POST", "/api/v1/script/explain", CredentialScope::Operator),
-    ("POST", "/api/v1/script/inspect", CredentialScope::Operator),
-    ("POST", "/api/v1/script/simulate", CredentialScope::Operator),
     ("POST", "/api/v1/transactions-psbt", CredentialScope::Wallet),
     (
         "POST",
@@ -310,7 +317,11 @@ const SCOPES: &[(&str, &str, CredentialScope)] = &[
         "/api/v1/transactions-psbt/{psbt_id}/finalize",
         CredentialScope::Wallet,
     ),
-    ("POST", "/api/v1/votes", CredentialScope::Operator),
+    (
+        "POST",
+        "/api/v1/transactions/check",
+        CredentialScope::Operator,
+    ),
     (
         "POST",
         "/api/v1/voting/operator-votes",

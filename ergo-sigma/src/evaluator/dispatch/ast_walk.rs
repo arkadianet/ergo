@@ -125,7 +125,10 @@ fn box_reads_deserialize_node(bytes: &[u8]) -> bool {
 /// evaluation exactly like the placeholder path. Exhaustive over
 /// `Payload` (no wildcard) for the same reason as
 /// [`expr_has_deserialize`].
-pub(super) fn inline_placeholders(expr: &Expr, constants: &[(SigmaType, SigmaValue)]) -> Expr {
+pub(in crate::evaluator) fn inline_placeholders(
+    expr: &Expr,
+    constants: &[(SigmaType, SigmaValue)],
+) -> Expr {
     let node = match expr {
         // Nothing to inline in a constant or an unparsed (verbatim) body.
         Expr::Const { .. } | Expr::Unparsed(_) => return expr.clone(),
@@ -245,7 +248,7 @@ pub(super) fn inline_placeholders(expr: &Expr, constants: &[(SigmaType, SigmaVal
 
 /// Substitute bottom-up, visiting dead branches and defaults before their parent.
 /// Inserted scripts are not revisited, matching Scala `everywherebu`.
-pub(super) fn substitute_deserialize(
+pub(in crate::evaluator) fn substitute_deserialize(
     expr: &mut Expr,
     ctx: &super::ReductionContext<'_>,
     cost: &mut ergo_primitives::cost::CostAccumulator,

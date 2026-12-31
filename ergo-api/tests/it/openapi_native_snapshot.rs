@@ -50,7 +50,7 @@ fn openapi_native_matches_snapshot() {
             "native OpenAPI spec drifted from the checked-in golden file.\n{}\n\
              If this change is intentional, regenerate the golden file:\n  \
              cargo test -p ergo-api openapi_native_snapshot -- --ignored --nocapture regenerate",
-            first_difference(&expected, &actual),
+            first_difference(&expected, actual),
         );
     }
 }
@@ -64,7 +64,7 @@ fn openapi_native_matches_snapshot() {
 #[ignore = "writes the golden fixture; run explicitly to regenerate after an intentional spec change"]
 fn regenerate() {
     let actual = native_openapi_yaml();
-    std::fs::write(FIXTURE_PATH, &actual)
+    std::fs::write(FIXTURE_PATH, actual)
         .unwrap_or_else(|e| panic!("could not write golden file {FIXTURE_PATH}: {e}"));
     eprintln!("regenerated {FIXTURE_PATH} ({} bytes)", actual.len());
 }

@@ -48,7 +48,7 @@ mod byaddress;
 mod byergotree;
 mod bytemplate;
 mod range;
-mod storage_rent;
+pub(crate) mod storage_rent;
 mod tokens;
 mod transactions;
 mod unspent_byaddress;
@@ -91,8 +91,7 @@ pub use tokens::{
 };
 pub(crate) use transactions::build_indexed_tx_response;
 pub use transactions::{
-    tx_by_id_handler, tx_by_index_handler, tx_detail_handler, DataInputEntry,
-    IndexedErgoTransactionResponse,
+    tx_by_id_handler, tx_by_index_handler, DataInputEntry, IndexedErgoTransactionResponse,
 };
 pub(crate) use unspent_byaddress::pool_unspent_for_tree;
 pub use unspent_byaddress::{
@@ -199,64 +198,6 @@ pub async fn indexed_height_handler(State(state): State<BlockchainState>) -> Res
 // /api/v1/indexer/status — operator health surface
 // ---------------------------------------------------------------------------
 
-/// `GET /api/v1/indexer/status`. Never gated (like
-/// `indexedHeight`, this must keep answering while the index is syncing,
-/// repairing, or halted — that is exactly when the operator needs it).
-/// `/blockchain/indexedHeight` stays pinned to its Scala-parity shape;
-/// the self-repair markers and totals live here instead. Failed database
-/// snapshots or previously observed read corruption return 500. Offline
-/// syncing/halted handles still report their explicit status.
-///
-/// Mounted only when an indexer handle is plumbed — on indexer-less wiring
-/// the route 404s, which the UI reads as "extra-index disabled".
-#[utoipa::path(
-    get,
-    path = "/api/v1/indexer/status",
-    tag = "node",
-    responses(
-        (status = 200,
-         description = "Extra-index health: sync status, self-repair markers \
-(rebuild pending / progress cursor / honestly-skipped boxes), and running totals. \
-Conditional: mounted only when the node is wired with an extra-index; 404 means \
-the index is disabled.",
-         body = crate::types::ApiIndexerStatus, content_type = "application/json"),
-        (status = 500, description = "Indexer health snapshot failed or read corruption was observed"),
-    ),
-)]
-pub async fn indexer_status_handler(State(state): State<BlockchainState>) -> Response {
-    let status = state.indexer.status();
-    let halt_reason = match &status {
-        IndexerStatus::Halted(reason) => Some(reason.as_kebab_case().to_string()),
-        _ => None,
-    };
-    let health = match state.indexer.health() {
-        Ok(health) => health,
-        Err(error) => return internal_error(&format!("indexer health read failed: {error}")),
-    };
-    let body = crate::types::ApiIndexerStatus {
-        status: match &status {
-            IndexerStatus::Migrating => "migrating".to_string(),
-            IndexerStatus::Syncing => "syncing".to_string(),
-            IndexerStatus::CaughtUp => "caughtUp".to_string(),
-            IndexerStatus::Halted(_) => "halted".to_string(),
-        },
-        halt_reason,
-        indexed_height: state.indexer.indexed_height(),
-        full_height: state.read.status().best_full_block_height,
-        repair: crate::types::ApiIndexerRepair {
-            pending: health.repair_pending,
-            next_gi: health.repair_next_gi,
-            skipped: health.repair_skipped,
-            drift_skips: health.drift_skips,
-        },
-        totals: crate::types::ApiIndexerTotals {
-            boxes: health.global_boxes,
-            txs: health.global_txs,
-        },
-    };
-    Json(body).into_response()
-}
-
 // ---------------------------------------------------------------------------
 // Status gate middleware
 // ---------------------------------------------------------------------------
@@ -332,6 +273,74 @@ pub(crate) fn indexing_the_tip(
     let tip = u64::from(read.status().best_full_block_height);
     indexer.indexed_height().abs_diff(tip) <= MAX_SERVED_LAG
         && indexer.health().is_ok_and(|health| !health.repair_pending)
+}
+
+/// Longest way back to the block a replaced branch started from. The node
+/// itself follows no deeper reorganization.
+const MAX_BRANCH: u32 = 1_024;
+
+/// The header id of the applied chain at `height`; `None` above its tip.
+/// `Err(None)`: this node adapter does not say.
+fn applied_id(
+    chain: &dyn crate::compat::NodeChainQuery,
+    height: u32,
+) -> Result<Option<String>, Option<String>> {
+    let found = chain
+        .applied_chain_at_heights(&[height])
+        .map_err(|error| Some(error.to_string()))?
+        .ok_or(None)?;
+    Ok(found.blocks.into_iter().next().and_then(|(_, id)| id))
+}
+
+/// Up to which height the index holds blocks of the applied chain. That is all
+/// it holds (`u32::MAX`), except while it follows a reorganization: then the
+/// blocks above are of the branch that was replaced, and so is what the index
+/// says of them. Ask after reading from the index, not before.
+pub(crate) fn agreed_height(
+    indexer: &dyn IndexerQuery,
+    chain: Option<&dyn crate::compat::NodeChainQuery>,
+) -> Result<u32, String> {
+    let Some(chain) = chain else {
+        return Ok(u32::MAX);
+    };
+    let (height, id) = match indexer.indexed_tip() {
+        Ok(Some(tip)) => tip,
+        Ok(None) => return Ok(u32::MAX),
+        // Then nothing was read from it either.
+        Err(error) if error.is_store_unavailable() => return Ok(u32::MAX),
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut height = u32::try_from(height).unwrap_or(u32::MAX);
+    let mut id = hex::encode(id.as_bytes());
+    for walked in 0..MAX_BRANCH {
+        match applied_id(chain, height) {
+            Ok(Some(applied)) if applied == id => {
+                return Ok(if walked == 0 { u32::MAX } else { height });
+            }
+            Ok(_) => {}
+            Err(None) => return Ok(u32::MAX),
+            Err(Some(error)) => return Err(error),
+        }
+        let header = chain.try_header_by_id(&id).map_err(|e| e.to_string())?;
+        match header {
+            Some(header) if height > 1 => {
+                id = header.parent_id;
+                height -= 1;
+            }
+            _ => break,
+        }
+    }
+    Ok(0)
+}
+
+/// The refusal of what the index says of a block at `height` when that block
+/// is of a replaced branch.
+fn replaced(state: &BlockchainState, height: i32) -> Option<Response> {
+    match agreed_height(state.indexer.as_ref(), state.chain.as_deref()) {
+        Ok(agreed) if u32::try_from(height).unwrap_or(0) <= agreed => None,
+        Ok(_) => Some(syncing_envelope(state)),
+        Err(detail) => Some(internal_error(&detail)),
+    }
 }
 
 /// Seconds after which a refused read is worth another try.

@@ -151,6 +151,8 @@ Read the [0.11 upgrade guide](CHANGELOG.md#upgrading-from-011) and [operating in
   Mining, Voting, and Wallet. See [monitoring](docs/operating.md#monitoring).
 - **REST APIs:** Scala-compatible routes plus the native `/api/v1/*` API.
   Browse `/swagger` and `/swagger/native` on your node; see [API coverage](docs/compatibility.md).
+- **Transaction check:** everything that is wrong with a transaction, down to the false conditions
+  of a contract and their values. See [checking a transaction](docs/transaction-check.md).
 - **Events and webhooks:** polling, realtime WebSocket subscriptions, replay, and delivery.
   See the [events guide](docs/events.md).
 - **Mining:** external-miner candidates and solutions, exact candidate inspection,
@@ -229,7 +231,7 @@ Read [contribution rules](CONTRIBUTING.md#test-conventions) and [compatibility p
 - [Release quickstart](docs/release-quickstart.md) · [Configuration](docs/configuration.md)
 - [Operating and modes](docs/operating.md) · [Deployment](docs/deployment.md)
 - [Metrics, alerts and dashboard](docs/metrics.md) · [Public API behind a proxy](docs/reverse-proxy.md)
-- [Offline recovery](docs/operator-recovery.md) · [Operator controls](docs/operator-controls.md)
+- [Offline recovery](docs/operator-recovery.md) · [Operator controls](docs/operator-controls.md) · [Native API](docs/native-api.md)
 - [Mining](docs/operator-mining.md) · [Lithos](docs/lithos.md) · [Wallet mining jobs](docs/miner-wallet-jobs.md)
 - [Events and webhooks](docs/events.md) · [Logging](docs/logging.md) · [Release notes](CHANGELOG.md)
 

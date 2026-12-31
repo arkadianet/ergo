@@ -2,6 +2,7 @@
 use crate::api::ApiContext;
 use crate::config::ApiKey;
 use crate::host::WalletHost;
+use crate::scala_error::ScalaError;
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::Next;
@@ -44,6 +45,8 @@ pub(crate) async fn authenticate(
     });
     let mut response = if authorized {
         next.run(request).await
+    } else if ScalaError::applies_to(request.uri().path()) {
+        ScalaError::unauthorized().into_response()
     } else {
         native_error(StatusCode::UNAUTHORIZED, "unauthorized", None).into_response()
     };

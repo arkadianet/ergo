@@ -6,7 +6,7 @@
 //! uses the same bounded transaction-candidate seam as the Scala API.
 
 use axum::{
-    extract::{Query, State},
+    extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
@@ -22,7 +22,7 @@ use crate::types::{ApiMinerStat, ApiMinerStats, SyncStateLabel};
 use crate::v1::blocking::ReadLane;
 use crate::v1::error::{v1_error, Reason, V1Error};
 use crate::v1::routes::chain::chain_read_failed;
-use crate::v1::routes::extract::body_too_large;
+use crate::v1::routes::extract::{body_too_large, V1Query};
 
 /// Map a [`MiningApiError`] onto the standard v1 error envelope. `unavailable`
 /// picks the endpoint-appropriate 503 reason (`candidate_unavailable` for the
@@ -73,14 +73,13 @@ pub(super) fn map_mining_error(e: MiningApiError, unavailable: Reason) -> Respon
 /// `?window=<u32>` for `miner-stats` (default 720 ≈ 1 day at 120s; clamp
 /// `[1, 16384]`).
 #[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct WindowQuery {
     window: Option<u32>,
 }
 
-/// `GET /api/v1/mining/miner-stats` — T0. Bare `ApiMinerStats` (already
-/// snake_case; the only compat violation was the `minerStats` camelCase path).
-/// Folds [`NodeChainQuery::last_headers`](crate::compat::NodeChainQuery) by
-/// miner pk, same logic as the compat `miner_stats_handler`.
+/// `GET /api/v1/mining/miner-stats` — T0. Folds [`NodeChainQuery::last_headers`](crate::compat::NodeChainQuery) by
+/// miner pk.
 #[utoipa::path(
     get, path = "/api/v1/mining/miner-stats", tag = "mining",
     params(("window" = Option<u32>, Query, description = "Trailing headers to fold (default 720, clamped 1..=16384)")),
@@ -93,7 +92,7 @@ pub(crate) struct WindowQuery {
 )]
 pub(crate) async fn miner_stats(
     State(s): State<OperatorState>,
-    Query(q): Query<WindowQuery>,
+    V1Query(q): V1Query<WindowQuery>,
 ) -> Response {
     let chain = match s.chain() {
         Ok(c) => c.clone(),
@@ -204,6 +203,7 @@ pub(crate) async fn status(State(s): State<OperatorState>) -> Response {
 
 /// `?longpoll=<hex msg>` for `candidate` (getblocktemplate-style bounded block).
 #[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct CandidateQuery {
     longpoll: Option<String>,
 }
@@ -226,7 +226,7 @@ pub(crate) struct CandidateQuery {
 )]
 pub(crate) async fn candidate(
     State(s): State<OperatorState>,
-    Query(q): Query<CandidateQuery>,
+    V1Query(q): V1Query<CandidateQuery>,
 ) -> Response {
     let mining = match s.mining() {
         Ok(m) => m,
@@ -245,6 +245,7 @@ pub(crate) async fn candidate(
 
 /// Select a retained template precisely; combining selectors is an AND.
 #[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct InspectionQuery {
     msg: Option<String>,
     template_seq: Option<u64>,
@@ -260,7 +261,7 @@ pub(crate) struct InspectionQuery {
 )]
 pub(crate) async fn candidate_details(
     State(s): State<OperatorState>,
-    Query(q): Query<InspectionQuery>,
+    V1Query(q): V1Query<InspectionQuery>,
 ) -> Response {
     let mining = match s.mining() {
         Ok(m) => m,
@@ -385,29 +386,20 @@ pub(crate) async fn solution(State(s): State<OperatorState>, body: axum::body::B
     }
 }
 
-/// Fresh snake_case reward-address DTO (the compat
-/// `RewardAddressResponse` is hard-renamed camelCase + pinned by a unit test, so
-/// a new DTO is required).
+/// Where the block reward goes.
 #[derive(Serialize, ToSchema)]
 pub(crate) struct RewardAddress {
     reward_address: String,
-}
-
-/// Fresh snake_case reward-pubkey DTO (same rationale).
-#[derive(Serialize, ToSchema)]
-pub(crate) struct RewardPubkey {
     reward_pubkey: String,
 }
 
-/// `GET /api/v1/mining/reward-address` — T1. Reuses
-/// [`NodeMining::reward_address`] into a fresh snake_case DTO.
-/// `503 reward_unavailable` while the wallet-resolved key isn't ready.
+/// `GET /api/v1/mining/reward-address` — operator.
 #[utoipa::path(
     get, path = "/api/v1/mining/reward-address", tag = "mining",
     responses(
-        (status = 200, description = "Miner reward address", body = RewardAddress),
+        (status = 200, description = "Miner reward address and its public key", body = RewardAddress),
         (status = 409, description = "Mining disabled on this node", body = V1Error),
-        (status = 503, description = "Wallet-resolved reward key not yet ready", body = V1Error),
+        (status = 503, description = "Reward key not yet ready", body = V1Error),
     ),
     security(("ApiKeyAuth" = [])),
 )]
@@ -416,30 +408,18 @@ pub(crate) async fn reward_address(State(s): State<OperatorState>) -> Response {
         Ok(m) => m,
         Err(e) => return *e,
     };
-    match mining.reward_address().await {
-        Ok(reward_address) => Json(RewardAddress { reward_address }).into_response(),
-        Err(e) => map_mining_error(e, Reason::RewardUnavailable),
-    }
-}
-
-/// `GET /api/v1/mining/reward-pubkey` — T1. Reuses [`NodeMining::reward_pubkey`]
-/// into a fresh snake_case DTO.
-#[utoipa::path(
-    get, path = "/api/v1/mining/reward-pubkey", tag = "mining",
-    responses(
-        (status = 200, description = "Miner reward pubkey", body = RewardPubkey),
-        (status = 409, description = "Mining disabled on this node", body = V1Error),
-        (status = 503, description = "Wallet-resolved reward key not yet ready", body = V1Error),
-    ),
-    security(("ApiKeyAuth" = [])),
-)]
-pub(crate) async fn reward_pubkey(State(s): State<OperatorState>) -> Response {
-    let mining = match s.mining() {
-        Ok(m) => m,
-        Err(e) => return *e,
+    let reward = match mining.reward_address().await {
+        Ok(reward_address) => mining
+            .reward_pubkey()
+            .await
+            .map(|reward_pubkey| RewardAddress {
+                reward_address,
+                reward_pubkey,
+            }),
+        Err(e) => Err(e),
     };
-    match mining.reward_pubkey().await {
-        Ok(reward_pubkey) => Json(RewardPubkey { reward_pubkey }).into_response(),
+    match reward {
+        Ok(reward) => Json(reward).into_response(),
         Err(e) => map_mining_error(e, Reason::RewardUnavailable),
     }
 }

@@ -2,12 +2,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ActivityBuffer, describeRecord, groupRecords, filterRecords, currentIssues, exportEvidence } from '../js/activity-model.js';
 
-const record = (seq, overrides = {}) => ({ seq: String(seq), unixMs: 1000000 + Number(seq) % 100000, level: 'WARN', target: 'ergo_p2p::delivery', message: 'request timed out', fields: { peer: '127.0.0.1:9030', code: 'timeout' }, truncated: false, ...overrides });
-const page = (records, overrides = {}) => ({ sessionId: 'a', nextSeq: records.at(-1)?.seq || '0', latestSeq: records.at(-1)?.seq || '0', oldestSeq: records[0]?.seq || '0', records, gap: false, reset: false, hasMore: false, droppedTotal: '0', retained: records.length, capacity: 2048, byteCapacity: 4194304, ...overrides });
+const record = (seq, overrides = {}) => ({ seq: String(seq), unix_ms: 1000000 + Number(seq) % 100000, level: 'WARN', target: 'ergo_p2p::delivery', message: 'request timed out', fields: { peer: '127.0.0.1:9030', code: 'timeout' }, truncated: false, ...overrides });
+const page = (records, overrides = {}) => ({ session_id: 'a', next_seq: records.at(-1)?.seq || '0', latest_seq: records.at(-1)?.seq || '0', oldest_seq: records[0]?.seq || '0', items: records, gap: false, reset: false, has_more: false, dropped_total: '0', retained: records.length, capacity: 2048, byteCapacity: 4194304, ...overrides });
 
 test('paginated resume uses exact cursors and deduplicates overlapping polls', () => {
   const buffer = new ActivityBuffer();
-  buffer.ingest(page([record('9007199254740993')], { latestSeq: '9007199254740994', hasMore: true }));
+  buffer.ingest(page([record('9007199254740993')], { latest_seq: '9007199254740994', has_more: true }));
   assert.equal(buffer.cursor, '9007199254740993');
   buffer.ingest(page([record('9007199254740993'), record('9007199254740994')]));
   assert.equal(buffer.records.length, 2);
@@ -20,7 +20,7 @@ test('restart replaces prior session, gaps persist, clear removes all evidence',
   buffer.ingest(page([record(12)], { gap: true }));
   buffer.ingest(page([record(13)]));
   assert.equal(buffer.gap, true);
-  buffer.ingest(page([record(1)], { sessionId: 'b', reset: true }));
+  buffer.ingest(page([record(1)], { session_id: 'b', reset: true }));
   assert.deepEqual(buffer.records.map(r => r.seq), ['1']);
   assert.equal(buffer.restarted, true);
   assert.equal(buffer.gap, false);
@@ -31,7 +31,7 @@ test('restart replaces prior session, gaps persist, clear removes all evidence',
 
 test('invalid pages leave retained evidence and cursor intact', () => {
   const buffer = new ActivityBuffer(); buffer.ingest(page([record(1)]));
-  for (const bad of [page([record('not-a-seq')]), page([record(2)], { nextSeq: '3', latestSeq: '2' }), page([record(2, { fields: null })])]) {
+  for (const bad of [page([record('not-a-seq')]), page([record(2)], { next_seq: '3', latest_seq: '2' }), page([record(2, { fields: null })])]) {
     assert.throws(() => buffer.ingest(bad));
     assert.equal(buffer.cursor, '1'); assert.equal(buffer.records.length, 1);
   }
@@ -51,12 +51,12 @@ test('repeats share a five-minute group, retaining all original fields', () => {
   const groups = groupRecords([b, a]);
   assert.equal(groups.length, 1); assert.equal(groups[0].records.length, 2);
   assert.equal(groups[0].records[1].fields.latency_ms, 400);
-  const outside = record(3, { ...b, seq: '3', unixMs: a.unixMs + 300001 });
+  const outside = record(3, { ...b, seq: '3', unix_ms: a.unix_ms + 300001 });
   assert.equal(groupRecords([a, b, outside]).length, 2);
 });
 
 test('different peers, block IDs, reasons, severities and truncated records stay separate', () => {
-  const variants = [record(1), record(2, { fields: { peer: 'other' } }), record(3, { fields: { block: 'a' } }), record(4, { fields: { block: 'b' } }), record(5, { fields: { reason: 'unrelated failure' } }), record(6, { level: 'ERROR' }), record(7, { truncated: true }), record(8, { unixMs: 1 })];
+  const variants = [record(1), record(2, { fields: { peer: 'other' } }), record(3, { fields: { block: 'a' } }), record(4, { fields: { block: 'b' } }), record(5, { fields: { reason: 'unrelated failure' } }), record(6, { level: 'ERROR' }), record(7, { truncated: true }), record(8, { unix_ms: 1 })];
   assert.equal(groupRecords(variants).length, variants.length);
 });
 
@@ -68,7 +68,7 @@ test('lifecycle records are explicit and never collapsed across recovery', () =>
 });
 
 test('filters operate on occurrences before aggregation and preserve hidden raw records', () => {
-  const records = [record(1), record(2, { unixMs: 600000 }), record(3, { level: 'INFO', message: 'heartbeat tick' }), record(4, { level: 'ERROR', target: 'ergo_state', fields: { block: 'ABC123' } })];
+  const records = [record(1), record(2, { unix_ms: 600000 }), record(3, { level: 'INFO', message: 'heartbeat tick' }), record(4, { level: 'ERROR', target: 'ergo_state', fields: { block: 'ABC123' } })];
   assert.equal(filterRecords(records, {}).length, 3);
   assert.equal(filterRecords(records, { routine: true }).length, 4);
   const recovery = record(5, { level: 'INFO', fields: { code: 'node_condition', condition: 'network', state: 'recovered' } });
@@ -98,7 +98,7 @@ test('a stall label becomes a condition only once the page has seen the stop', (
 
 test('evidence export round-trips hostile messages and includes scope metadata', () => {
   const records = [record(1, { message: '<img src=x onerror=alert(1)>\nnew line' })];
-  const lines = exportEvidence(records, { sessionId: 'session', gap: true }).trim().split('\n').map(JSON.parse);
+  const lines = exportEvidence(records, { session_id: 'session', gap: true }).trim().split('\n').map(JSON.parse);
   assert.equal(lines.length, 2);
   assert.equal(lines[0].recordCount, 1); assert.equal(lines[0].gap, true);
   assert.equal(lines[1].message, records[0].message);

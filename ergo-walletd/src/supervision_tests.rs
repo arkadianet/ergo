@@ -132,6 +132,7 @@ fn seed_daemon(dir: &Path, chain: Arc<RecoverableChain>) -> TestDaemon {
             unseal_key_file: None,
             multisig_nonces: crate::config::NonceHolder::Daemon,
             message_signing: false,
+            serve_node_api: false,
         },
         service,
         syncer,

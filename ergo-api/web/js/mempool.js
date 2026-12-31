@@ -79,8 +79,8 @@ function srcNode(t) {
 const COLS = [
   { key: 'tx_id', label: 'Transaction', primary: true, render: txidNode, sort: (r) => r.tx_id },
   // v1 amounts are base-10 strings (§1.1) — erg() takes the string exactly
-  // (BigInt); sorting/stats coerce with Number().
-  { key: 'fee', label: 'Fee, ERG', width: 84, primary: true, align: 'right', render: (r) => erg(r.fee), sort: (r) => Number(r.fee) },
+  // (BigInt), and so does sorting by it.
+  { key: 'fee', label: 'Fee, ERG', width: 84, primary: true, align: 'right', render: (r) => erg(r.fee), sort: (r) => BigInt(r.fee) },
   { key: 'feeb', label: 'Fee per byte', width: 76, primary: true, align: 'right', render: (r) => num(Number(r.fee_per_byte)), sort: (r) => Number(r.fee_per_byte) },
   { key: 'size', label: 'Size', width: 70, align: 'right', render: (r) => bytes(r.size_bytes), sort: (r) => r.size_bytes },
   { key: 'io', label: 'In/Out', width: 54, align: 'right', render: (r) => `${r.input_count}/${r.output_count}`, sort: (r) => r.input_count },
@@ -99,8 +99,8 @@ function ioRow(boxLike, withTokens) {
   r.append(a, v);
   const frag = document.createDocumentFragment();
   frag.append(r);
-  if (withTokens && Array.isArray(boxLike.tokens)) {
-    for (const tk of boxLike.tokens) {
+  if (withTokens && Array.isArray(boxLike.assets)) {
+    for (const tk of boxLike.assets) {
       const tl = document.createElement('div');
       tl.className = 'mp-token';
       tl.textContent = `+ ${num(tk.amount)} ${truncMiddle(tk.token_id, 6, 4)}`;
@@ -259,7 +259,7 @@ async function fullRefresh() {
   refresh.disabled = true;
   refresh.textContent = 'Refreshing…';
   try {
-    identity = await api.identity();
+    identity = await api.info();
     const view = mempoolView(identity, syncState);
     root.querySelector('[data-empty] h2').textContent = view.title;
     root.querySelector('[data-empty-copy]').textContent = view.copy;

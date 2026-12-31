@@ -13,8 +13,10 @@ pub mod host;
 mod host_guard;
 pub mod lifecycle_api;
 pub mod migration;
+pub mod node_routes;
 pub mod onboard;
 mod ownership;
+mod scala_error;
 pub mod seal;
 #[cfg(unix)]
 pub mod socket;
@@ -82,6 +84,8 @@ pub struct Daemon {
     context: seal::OpenContext,
     opened: Option<seal::Opened>,
     local_api_key: ApiKey,
+    /// Set with `[api] serve_node_api`.
+    node_routes: Option<node_routes::NodeRoutes>,
 }
 
 impl Daemon {
@@ -117,6 +121,7 @@ impl From<TestDaemon> for Daemon {
                 host: parts.host,
             }),
             local_api_key: parts.local_api_key,
+            node_routes: None,
         }
     }
 }
@@ -159,11 +164,29 @@ pub fn prepare(config: LoadedConfig) -> Result<Daemon, DaemonError> {
     }
     ownership::claim(&config.config.data_dir, config.config.mode)?;
     ownership::claim_network(&config.config.data_dir, config.config.network)?;
-    let chain = Arc::new(match &config.config.node_ca_file {
-        Some(path) => HttpChainClient::with_trusted_roots(
+    let roots = config
+        .config
+        .node_ca_file
+        .as_deref()
+        .map(config::read_ca_file)
+        .transpose()?;
+    let node_routes = config
+        .config
+        .serve_node_api
+        .then(|| {
+            node_routes::NodeRoutes::new(
+                config.config.node_url.clone(),
+                roots.clone(),
+                Default::default(),
+            )
+        })
+        .transpose()
+        .map_err(|error| DaemonError::Server(error.to_string()))?;
+    let chain = Arc::new(match roots {
+        Some(roots) => HttpChainClient::with_trusted_roots(
             config.config.node_url.clone(),
             config.api_key.clone(),
-            config::read_ca_file(path)?,
+            roots,
         )?,
         None => HttpChainClient::new(config.config.node_url.clone(), config.api_key.clone())?,
     });
@@ -184,6 +207,7 @@ pub fn prepare(config: LoadedConfig) -> Result<Daemon, DaemonError> {
         context,
         opened,
         local_api_key: config.local_api_key,
+        node_routes,
     })
 }
 
@@ -252,6 +276,7 @@ where
         context,
         opened,
         local_api_key,
+        node_routes,
     } = daemon;
     let config = context.config.clone();
     let tip = context.tip.clone();
@@ -281,6 +306,10 @@ where
     let router = axum::Router::new()
         .fallback(dispatch)
         .with_state(current.clone());
+    let router = match node_routes {
+        Some(node) => node.in_front_of(router),
+        None => router,
+    };
     let (api_shutdown_tx, api_shutdown_rx) = tokio::sync::watch::channel(());
     let mut listeners = tokio::task::JoinSet::new();
     let tcp_listener = if let Some(address) = config.tcp_fallback {
@@ -380,6 +409,14 @@ where
     result
 }
 
+/// How long the sync waits after `faults` passes in a row that did not get
+/// through: the interval, doubled each time up to two minutes.
+fn wait_after(faults: u32, interval: std::time::Duration) -> std::time::Duration {
+    const LONGEST: std::time::Duration = std::time::Duration::from_secs(120);
+    let doubled = interval.saturating_mul(1 << faults.saturating_sub(1).min(16));
+    doubled.min(LONGEST.max(interval))
+}
+
 async fn supervise_sync<F>(
     syncer: Arc<StandaloneSyncer>,
     config: &Config,
@@ -424,6 +461,7 @@ where
     let mut worker = tokio::task::spawn_blocking(move || {
         let syncer = worker_syncer;
         let mut terminal_tracking = None;
+        let mut faults = 0;
         loop {
             if syncer.is_cancelled() {
                 return;
@@ -440,6 +478,7 @@ where
             };
             match pass {
                 Ok(Some(report)) => {
+                    faults = 0;
                     tracing::info!(
                         wallet_height = report.wallet_height,
                         blocks_processed = report.blocks_processed,
@@ -450,10 +489,15 @@ where
                         continue;
                     }
                 }
-                Ok(None) => {}
+                Ok(None) => faults = 0,
                 Err(SyncError::Cancelled) => return,
                 Err(error) if error.retryable() => {
-                    tracing::warn!(error = %error, "wallet sync transport unavailable; retrying");
+                    faults += 1;
+                    tracing::warn!(
+                        %error,
+                        next_in_secs = wait_after(faults, interval).as_secs(),
+                        "the wallet sync did not get through to the node; trying again"
+                    );
                 }
                 Err(error) => {
                     tracing::error!(%error, "wallet sync stopped; inspect /status for the terminal failure");
@@ -466,7 +510,7 @@ where
                     // new replay; stale failure metadata cannot do so.
                 }
             }
-            match shutdown_rx.recv_timeout(interval) {
+            match shutdown_rx.recv_timeout(wait_after(faults, interval)) {
                 Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             }
@@ -648,6 +692,9 @@ mod review_tests {
         block: bool,
         release_on_cancel: bool,
         panic_on_blocks: AtomicBool,
+        /// Whether every request for the tip fails, and how many there were.
+        faulty: AtomicBool,
+        asked: std::sync::atomic::AtomicU32,
     }
 
     impl TestChain {
@@ -658,6 +705,8 @@ mod review_tests {
                 block,
                 release_on_cancel: true,
                 panic_on_blocks: AtomicBool::new(false),
+                faulty: AtomicBool::new(false),
+                asked: Default::default(),
             })
         }
     }
@@ -670,6 +719,12 @@ mod review_tests {
             }
         }
         fn committed_tip(&self) -> Result<CommittedTip, ChainClientError> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            if self.faulty.load(Ordering::SeqCst) {
+                return Err(ChainClientError::Unavailable(
+                    "node returned HTTP 500".into(),
+                ));
+            }
             Ok(CommittedTip::new(3, [3; 32]))
         }
         fn snapshot(&self) -> Result<ChainSnapshot, ChainClientError> {
@@ -750,6 +805,7 @@ mod review_tests {
                 unseal_key_file: None,
                 multisig_nonces: crate::config::NonceHolder::Daemon,
                 message_signing: false,
+                serve_node_api: false,
             },
             service,
             syncer,
@@ -891,6 +947,8 @@ mod review_tests {
             block: true,
             release_on_cancel: false,
             panic_on_blocks: AtomicBool::new(false),
+            faulty: AtomicBool::new(false),
+            asked: Default::default(),
         });
         let mut daemon = tracked_daemon(&dir, chain.clone());
         daemon.config.shutdown_timeout = Duration::from_millis(25);
@@ -946,6 +1004,55 @@ mod review_tests {
                 .height,
             0
         );
+    }
+
+    /// A node that fails for ever is asked ever less often, and one that comes
+    /// back is followed again.
+    #[tokio::test]
+    async fn a_faulty_node_is_asked_with_growing_waits() {
+        let interval = Duration::from_secs(15);
+        let waits: Vec<_> = (0..7).map(|n| wait_after(n, interval).as_secs()).collect();
+        assert_eq!(waits, [15, 15, 30, 60, 120, 120, 120]);
+        assert_eq!(wait_after(u32::MAX, interval).as_secs(), 120);
+        assert_eq!(wait_after(9, Duration::from_secs(600)).as_secs(), 600);
+
+        let dir = tempfile::tempdir().unwrap();
+        let chain = TestChain::new(false);
+        chain.faulty.store(true, Ordering::SeqCst);
+        let mut daemon = tracked_daemon(&dir, chain.clone());
+        daemon.config.sync_interval = Duration::from_millis(5);
+        daemon.syncer = Arc::new(StandaloneSyncer::new(
+            daemon.service.clone(),
+            SyncConfig {
+                retry_delay: Duration::ZERO,
+                ..SyncConfig::default()
+            },
+            daemon.tip.clone(),
+        ));
+        let (service, tip) = (daemon.service.clone(), daemon.tip.clone());
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(run_without_binding(daemon, async {
+            shutdown_rx.await.unwrap();
+            Ok(())
+        }));
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        // Passes at 0, 5, 15, 35, 75, 155 and 315 ms, each with three retries.
+        let asked = chain.asked.load(Ordering::SeqCst);
+        assert!((1..=7 * 4).contains(&asked), "asked {asked} times");
+        assert!(tip.fault().unwrap().contains("HTTP 500"));
+
+        chain.faulty.store(false, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while tip.fault().is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let state = service.store().read().unwrap().rescan_state().unwrap();
+        assert_eq!(state, ergo_wallet_service::RescanState::Idle);
+        shutdown_tx.send(()).unwrap();
+        task.await.unwrap().unwrap();
     }
 
     #[tokio::test]

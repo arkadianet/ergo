@@ -148,6 +148,17 @@ pub fn json_bytes_response(bytes: Vec<u8>) -> axum::response::Response {
 /// request. Tokens and boxes are at most a few kilobytes of JSON each.
 pub const MAX_LOOKUP_IDS: usize = 1000;
 
+/// Ids per box proof, repeated ones included: a client looks up exactly the
+/// ids it asked for. The answer grows with the paths to the boxes and their
+/// bytes, up to about 5 KiB of proof for one id.
+pub const MAX_BOX_PROOF_IDS: usize = 200;
+
+/// Whether a proof for this id exists. The first and the last key are the ends
+/// of the tree's key space, which no box id can be looked up at.
+pub fn provable_box_id(id: &[u8; 32]) -> bool {
+    *id != [0; 32] && *id != [0xff; 32]
+}
+
 /// Fold repeated ids (first occurrence wins, original spelling kept) and
 /// check the distinct count against `cap`. The error string is the `detail`
 /// the caller returns in its 400.

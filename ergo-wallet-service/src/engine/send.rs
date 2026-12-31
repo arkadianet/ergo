@@ -4,12 +4,13 @@
 //! and the reward sweep — plus the shared build → sign → submit paths behind
 //! the compat routes.
 
+use ergo_primitives::digest::{blake2b256, Digest32};
 use parking_lot::RwLock;
 
 use ergo_wallet_protocol::native::dto as ndto;
 use ergo_wallet_protocol::scala::sending::{
-    BoxesCollectRequest, BoxesCollectResponse, PaymentRequestDto, TransactionGenerateRequest,
-    TransactionGenerateResponse, TransactionGenerateUnsignedRequest,
+    BoxesCollectRequest, BoxesCollectResponse, ChangeBoxDto, PaymentRequestDto,
+    TransactionGenerateRequest, TransactionGenerateResponse, TransactionGenerateUnsignedRequest,
     TransactionGenerateUnsignedResponse, TransactionSendRequest, TransactionSignRequest,
     TransactionSignResponse,
 };
@@ -260,17 +261,23 @@ pub(crate) fn transaction_sign_impl(
             })
         })
         .transpose()?;
-    // Inputs resolve from the committed UTXO set, then from the pool (an
-    // unconfirmed parent, as the native sign does), then from boxes the caller
-    // supplied in `inputs` / `dataInputs` (Scala's `inputsRaw`).
-    let supplied = supplied_boxes(unsigned_tx_hex, supplied_inputs, supplied_data_inputs)?;
-    let snapshot = super::chain::PoolSigningView::new(
-        Box::new(super::chain::PoolSigningView::new(
-            chain.signing_view().map_err(map_chain_error)?,
-            mempool.box_snapshot(&[]).outputs,
-        )),
-        std::sync::Arc::new(supplied),
-    );
+    let snapshot = view_with_supplied_boxes(
+        chain,
+        mempool,
+        || {
+            let bytes = hex::decode(unsigned_tx_hex).ok()?;
+            let mut reader = ergo_primitives::reader::VlqReader::new(&bytes);
+            let tx = ergo_ser::transaction::read_unsigned_transaction(&mut reader).ok()?;
+            let inputs = tx.inputs.iter().map(|input| input.box_id);
+            Some(
+                inputs
+                    .chain(tx.data_inputs.iter().map(|input| input.box_id))
+                    .collect(),
+            )
+        },
+        supplied_inputs,
+        supplied_data_inputs,
+    )?;
     transaction_sign_impl_with_snapshot(
         unsigned_tx_hex,
         external_secret_dtos,
@@ -283,37 +290,40 @@ pub(crate) fn transaction_sign_impl(
 }
 
 /// A box list entry of a compat request: `None` for 32 bytes, which are a box
-/// id, else the serialized box in it and its id.
+/// id, else the serialized box in it and its id. The same bytes can read as
+/// different boxes under different script versions; the reading with a `known`
+/// id counts.
 fn read_box_entry(
     field: &str,
     entry: &str,
-) -> Result<
-    Option<(
-        ergo_primitives::digest::Digest32,
-        ergo_ser::ergo_box::ErgoBox,
-    )>,
-    WalletAdminError,
-> {
+    known: impl Fn(&Digest32, &[u8]) -> bool,
+) -> Result<Option<(Digest32, ergo_ser::ergo_box::ErgoBox)>, WalletAdminError> {
     let bytes = hex::decode(entry)
         .map_err(|_| WalletAdminError::BadRequest(format!("{field}: bad hex")))?;
     if bytes.len() == 32 {
         return Ok(None);
     }
-    let mut reader = ergo_primitives::reader::VlqReader::new(&bytes);
-    let ergo_box = ergo_ser::ergo_box::read_ergo_box(&mut reader)
-        .ok()
-        .filter(|_| reader.is_empty())
-        .ok_or_else(|| WalletAdminError::BadRequest(format!("{field}: not a serialized box")))?;
-    let id = ergo_box
-        .box_id()
-        .map_err(|e| WalletAdminError::BadRequest(format!("{field}: box id: {e:?}")))?;
-    Ok(Some((id, ergo_box)))
+    let readings = [None, Some(ergo_ser::transaction::NEWEST_SCRIPT_VERSION)].map(|version| {
+        let mut reader = ergo_primitives::reader::VlqReader::new(&bytes);
+        reader.set_activated_script_version(version);
+        let ergo_box = ergo_ser::ergo_box::read_ergo_box(&mut reader).ok()?;
+        let id = ergo_box.box_id().ok()?;
+        reader.is_empty().then_some((id, ergo_box))
+    });
+    let mut readings: Vec<_> = readings.into_iter().flatten().collect();
+    if readings.is_empty() {
+        return Err(WalletAdminError::BadRequest(format!(
+            "{field}: not a serialized box"
+        )));
+    }
+    let matching = readings.iter().position(|(id, _)| known(id, &bytes));
+    Ok(Some(readings.swap_remove(matching.unwrap_or(0))))
 }
 
 /// The box ids a build request names: `ids` as they are, or those of the
 /// serialized boxes in `raw`, the Scala node's form. An empty `raw` names
 /// nothing, as there. The build looks every id up on the chain or in the pool.
-fn named_boxes(
+pub fn named_boxes(
     (id_field, ids): (&str, Option<Vec<String>>),
     (raw_field, raw): (&str, Option<Vec<String>>),
 ) -> Result<Option<Vec<String>>, WalletAdminError> {
@@ -327,7 +337,9 @@ fn named_boxes(
     }
     raw.into_iter()
         .map(|entry| {
-            Ok(match read_box_entry(raw_field, &entry)? {
+            // A box id is the hash of the box.
+            let known = |id: &Digest32, bytes: &[u8]| *id == blake2b256(bytes);
+            Ok(match read_box_entry(raw_field, &entry, known)? {
                 Some((id, _)) => hex::encode(id.as_bytes()),
                 None => entry,
             })
@@ -336,56 +348,47 @@ fn named_boxes(
         .map(Some)
 }
 
-/// The serialized boxes a `transaction/sign` caller supplied, keyed by box id.
-/// An entry of 32 bytes is a box id (resolved from the chain or the pool, as
-/// without it); a longer entry is a serialized box, which must be one of the
-/// transaction's inputs or data inputs. A box id is the hash of the box's
-/// bytes, so a supplied box is the real box or it matches no input.
-fn supplied_boxes(
-    unsigned_tx_hex: &str,
+/// What a transaction's boxes resolve from: the committed UTXO set, then the
+/// pool (an unconfirmed parent), then the serialized boxes the caller supplied,
+/// the Scala node's `inputsRaw` and `dataInputsRaw`.
+///
+/// An entry of 32 bytes is a box id, resolved as without it. A longer entry is a
+/// box, which must be one of the transaction's, `wanted`. Its id is the hash of
+/// its content, so a supplied box is the real one or matches no input, and what
+/// is signed is what the box holds.
+pub(crate) fn view_with_supplied_boxes(
+    chain: &dyn WalletChainAccess,
+    mempool: &dyn crate::engine::MempoolOverlay,
+    wanted: impl FnOnce() -> Option<std::collections::HashSet<Digest32>>,
     inputs: &[String],
     data_inputs: &[String],
-) -> Result<
-    std::collections::HashMap<ergo_primitives::digest::Digest32, ergo_ser::ergo_box::ErgoBox>,
-    WalletAdminError,
-> {
+) -> Result<super::chain::PoolSigningView, WalletAdminError> {
     let mut supplied = std::collections::HashMap::new();
-    let entries: Vec<(&str, &String)> = inputs
-        .iter()
-        .map(|e| ("inputs", e))
-        .chain(data_inputs.iter().map(|e| ("dataInputs", e)))
-        .collect();
-    if entries.is_empty() {
-        return Ok(supplied);
-    }
-    let unsigned_tx = hex::decode(unsigned_tx_hex)
-        .ok()
-        .and_then(|bytes| {
-            ergo_ser::transaction::read_unsigned_transaction(
-                &mut ergo_primitives::reader::VlqReader::new(&bytes),
-            )
-            .ok()
-        })
-        .ok_or_else(|| WalletAdminError::BadRequest("unsigned_tx decode failed".into()))?;
-    let wanted: std::collections::HashSet<_> = unsigned_tx
-        .inputs
-        .iter()
-        .map(|i| i.box_id)
-        .chain(unsigned_tx.data_inputs.iter().map(|d| d.box_id))
-        .collect();
-    for (field, entry) in entries {
-        let Some((id, ergo_box)) = read_box_entry(field, entry)? else {
-            continue; // a box id
-        };
-        if !wanted.contains(&id) {
-            return Err(WalletAdminError::BadRequest(format!(
-                "{field}: box {} is not an input of this transaction",
-                hex::encode(id.as_bytes())
-            )));
+    if !inputs.is_empty() || !data_inputs.is_empty() {
+        let wanted =
+            wanted().ok_or_else(|| WalletAdminError::BadRequest("tx decode failed".into()))?;
+        let entries = inputs.iter().map(|entry| ("inputs", entry));
+        for (field, entry) in entries.chain(data_inputs.iter().map(|entry| ("dataInputs", entry))) {
+            let known = |id: &Digest32, _: &[u8]| wanted.contains(id);
+            let Some((id, ergo_box)) = read_box_entry(field, entry, known)? else {
+                continue; // a box id
+            };
+            if !wanted.contains(&id) {
+                return Err(WalletAdminError::BadRequest(format!(
+                    "{field}: box {} is not an input of this transaction",
+                    hex::encode(id.as_bytes())
+                )));
+            }
+            supplied.insert(id, ergo_box);
         }
-        supplied.insert(id, ergo_box);
     }
-    Ok(supplied)
+    Ok(super::chain::PoolSigningView::new(
+        Box::new(super::chain::PoolSigningView::new(
+            chain.signing_view().map_err(map_chain_error)?,
+            mempool.box_snapshot(&[]).outputs,
+        )),
+        std::sync::Arc::new(supplied),
+    ))
 }
 
 /// The public image a caller-supplied secret proves. A DH tuple counts only
@@ -506,9 +509,14 @@ pub(crate) fn boxes_collect_impl(
 
     let boxes = selection.selected_ids.iter().map(hex::encode).collect();
     let change_boxes = if selection.change_erg > 0 || !selection.change_tokens.is_empty() {
-        // There is change; the actual change box will be built at tx-construction time.
-        // For now report the ERG change amount as a synthetic hex-encoded placeholder.
-        vec![hex::encode(selection.change_erg.to_be_bytes())]
+        vec![ChangeBoxDto {
+            value: selection.change_erg,
+            tokens: selection
+                .change_tokens
+                .iter()
+                .map(|(id, amount)| (hex::encode(id), *amount))
+                .collect(),
+        }]
     } else {
         vec![]
     };

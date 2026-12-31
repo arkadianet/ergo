@@ -7,20 +7,18 @@
 
 use std::sync::Arc;
 
-use super::super::native::StrictJson;
 use axum::extract::State;
-use axum::http::StatusCode;
 use axum::Json;
 
 use super::super::facade::WalletApi;
-use super::lifecycle::map_err;
+use super::extract::ScalaJson;
+use super::lifecycle::{done, Done, Nothing};
+use crate::scala_error::ScalaError;
 
-/// Per spec §6 + §8.1: rescan body is `{ "fromHeight": u32 }`.
-/// Optional; defaults to 0 (full from-genesis replay). Handler
-/// returns 200 immediately; the rebuild runs in the background via
-/// the writer task. `noActivityBefore` (default false) lets an invalidated
-/// scan restart at `fromHeight` on the caller's word that the wallet had no
-/// activity before it.
+/// `{ "fromHeight": u32 }`; without it the rescan starts at the first block.
+/// The answer does not wait for the rescan. `noActivityBefore` (default false)
+/// lets an invalidated scan restart at `fromHeight` on the caller's word that
+/// the wallet had no activity before it.
 #[derive(serde::Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub(super) struct RescanBody {
@@ -30,28 +28,23 @@ pub(super) struct RescanBody {
 
 pub(super) async fn rescan(
     State(admin): State<Arc<WalletApi>>,
-    StrictJson(body): StrictJson<RescanBody>,
-) -> Result<StatusCode, (StatusCode, Json<serde_json::Value>)> {
+    ScalaJson(body): ScalaJson<RescanBody>,
+) -> Result<Done, ScalaError> {
     admin
         .rescan_declaring(body.from_height, body.no_activity_before)
-        .await
-        .map_err(map_err)?;
-    Ok(StatusCode::OK)
+        .await?;
+    Ok(done())
 }
 
 #[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub(super) struct UpdateChangeAddressBody {
     address: String,
 }
 
 pub(super) async fn update_change_address(
     State(admin): State<Arc<WalletApi>>,
-    StrictJson(body): StrictJson<UpdateChangeAddressBody>,
-) -> Result<StatusCode, (StatusCode, Json<serde_json::Value>)> {
-    admin
-        .update_change_address(body.address)
-        .await
-        .map_err(map_err)?;
-    Ok(StatusCode::OK)
+    ScalaJson(body): ScalaJson<UpdateChangeAddressBody>,
+) -> Result<Json<Nothing>, ScalaError> {
+    admin.update_change_address(body.address).await?;
+    Ok(Json(Nothing {}))
 }

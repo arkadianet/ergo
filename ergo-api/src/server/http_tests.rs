@@ -233,7 +233,7 @@ fn one_trailing_slash_is_dropped_on_compatible_routes_only() {
         ("/blocks//", "/blocks//"),
         ("/", "/"),
         ("/wallet/status/", "/wallet/status/"),
-        ("/api/v1/tip/", "/api/v1/tip/"),
+        ("/api/v1/node/sync/", "/api/v1/node/sync/"),
         ("/informal/", "/informal/"),
     ] {
         let mut uri: Uri = given.parse().unwrap();

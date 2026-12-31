@@ -38,14 +38,31 @@ that file and checks the behavior described here.
 Block port 9099 in the firewall even though it listens only on loopback. Port
 9030 stays open for peers and does not go through the proxy.
 
+## After an upgrade to 0.19.0
+
+An nginx file that you took from an older version needs the new rules of
+[`deploy/nginx/ergo-node.conf`](../deploy/nginx/ergo-node.conf). Two of them
+matter most:
+
+- **`location ~ ^/api/v1/wallet-sync`** answers `403`. The addresses that only
+  `ergo-walletd` needs moved there from `/api/v1/chain/…`. The rule of an older
+  file does not match them, so the public can reach them.
+- **`location ~ ^/api/v1/(script|transactions/(build|check))`** has the limit for
+  script runs. `transactions/check` replaced `transactions/simulate` and costs as
+  much. With an older file it falls under the looser limit for reading
+  transactions, and one client can use up the budget that all of them share.
+
+Take over the whole file, put your host name and certificate paths in, and test
+it with `sudo nginx -t` before you reload nginx.
+
 ## What the example limits
 
 | Limit | Value |
 |---|---|
 | Ordinary requests per client | 10 per second, bursts of 40 |
 | Heavy Scala-compatible requests per client: header ranges, `/blockchain/*`, `/nipopow/*`, `/script/*` | 1 per second, bursts of 10 |
-| `/api/v1` blocks, transactions, boxes, tokens, addresses, prices, statistics and mempool lists, per client | 1 per second, bursts of 5 |
-| `/api/v1` script runs and transaction building, per client | 1 per second, bursts of 2 |
+| `/api/v1` blocks, transactions, boxes, tokens, addresses, statistics and mempool lists, per client | 1 per second, bursts of 5 |
+| `/api/v1` script runs, and building and checking transactions, per client | 1 per second, bursts of 2 |
 | Parallel requests per client | 20 |
 | Parallel requests in total | 400 |
 | WebSockets per client, and in total | 2, and 12 |
@@ -65,19 +82,18 @@ The example answers `403` to:
   `/mining`, `/peers/connect`, webhooks, node configuration and peer control.
   The test compares this with the node's own list. It also removes the
   `api_key` header, so no privileged route works through the public name;
-- `/metrics`, `/api/v1/host`, `/api/v1/diagnostics` and all of
+- `/metrics`, `/api/v1/node/host`, `/api/v1/diagnostics` and all of
   `/api/v1/mining`, which describe your machine and your mining;
-- `/api/v1/batch`, which reads other routes in one request, `/api/v1/diagnostics`
-  included, and can use up the shared budget described below.
+- `/api/v1/wallet-sync`, which only `ergo-walletd` needs.
 
 Use SSH or a VPN for operator access. These stay public:
 
 - chain, mempool, index and transaction routes, including sending a transaction;
-- node status, identity, version, tip and votes. The status shows memory use, disk
-  space and database sizes, and the identity shows whether the node mines;
+- `/api/v1/node/info`, `/api/v1/node/sync` and the votes. `node/sync` shows memory
+  use, disk space and database sizes, and `node/info` whether the node mines;
 - the addresses of your peers, in `/peers/all`, `/peers/connected`,
-  `/api/v1/peers` and `/api/v1/network/*`;
-- script tools under `/api/v1/script`, unless you set `require_api_key` for them;
+  `/api/v1/network/peers`;
+- script tools under `/api/v1/script` and `/api/v1/transactions/check`, unless you set `require_api_key` for them;
 - the dashboard at `/`, without the figures that come from refused routes.
 
 To hide one of them, add a `location` that returns `403`.

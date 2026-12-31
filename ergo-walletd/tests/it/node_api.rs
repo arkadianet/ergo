@@ -10,7 +10,7 @@
 //! * the real `ergo_node` in-process chain adapter over that store, wrapped in
 //!   the real `WalletChainAdapter` (the exact adapter the node hands to
 //!   `ergo-api`);
-//! * the real `ergo_api` `/api/v1/chain/*` router, including the real
+//! * the real `ergo_api` `/api/v1/wallet-sync/*` router, including the real
 //!   `ApiSecurity` (Blake2b-256 + constant-time) `api_key` gate and the real
 //!   `Governor` rate limiter;
 //! * the real `ergo_walletd::chain_http::HttpChainClient` and the real
@@ -131,7 +131,7 @@ fn apply_block(
 /// A structurally valid transaction that the chain API can parse and serve.
 /// Its input is synthetic, as in the full-size fixture; consensus validation
 /// and UTXO application are outside these transport tests.
-fn small_transaction(height: u32) -> Transaction {
+pub(crate) fn small_transaction(height: u32) -> Transaction {
     let tree = ErgoTree {
         version: 0,
         reserved_header_bits: 0,
@@ -546,7 +546,7 @@ fn raw_status(url: &str, path: &str, key: Option<&[u8]>) -> u16 {
 }
 
 fn blocks_since_path(height: u32, id: &str, limit: u32) -> String {
-    format!("/api/v1/chain/blocks-since?height={height}&id={id}&limit={limit}")
+    format!("/api/v1/wallet-sync/blocks-since?height={height}&id={id}&limit={limit}")
 }
 
 // ----- tests -----
@@ -573,6 +573,25 @@ fn real_node_snapshot_preserves_newest_first_headers() {
 /// The daemon's real HTTP client reads the real node tip and real forward
 /// pages, and the real sync loop carries a standalone wallet from genesis to
 /// the node tip through that same HTTP path.
+/// The daemon takes a box for missing only in the node's own words, which are
+/// these.
+#[test]
+fn real_node_says_that_a_box_is_missing() {
+    let node_dir = tempfile::tempdir().unwrap();
+    let (store, ids) = seeded_node(node_dir.path());
+    let node = serve_node_api(&store);
+    let client = daemon_client(&node.url(), NODE_API_KEY);
+    let tip = client.committed_tip().unwrap();
+    let missing = client.lookup_utxo([0xee; 32], tip.clone()).unwrap();
+    assert_eq!((missing.tip, missing.utxo), (tip, None));
+    // At another tip than the node's it says nothing about the box.
+    let older = CommittedTip::new(1, ids[0]);
+    assert!(matches!(
+        client.lookup_utxo([0xee; 32], older),
+        Err(ChainClientError::StaleTip { .. })
+    ));
+}
+
 #[test]
 fn real_node_tip_blocks_since_and_sync_against_a_seeded_state_store() {
     let node_dir = tempfile::tempdir().unwrap();
@@ -644,8 +663,8 @@ fn real_node_tip_blocks_since_and_sync_against_a_seeded_state_store() {
     assert_eq!(empty.tip, tip);
 
     // A cursor at a real height whose header id the node has never seen is not
-    // a reorg: there is no ancestor walk to do, so the node reports the history
-    // as unavailable and the client surfaces a protocol failure. The genuine
+    // a reorg: there is no ancestor walk to do, so the node says that it does not
+    // know the block, which is no fault that passes. The genuine
     // reorg case (a header the node *did* commit, later replaced) is driven in
     // `real_node_reorg_returns_the_common_ancestor_and_the_daemon_follows_it`.
     assert!(matches!(
@@ -656,7 +675,7 @@ fn real_node_tip_blocks_since_and_sync_against_a_seeded_state_store() {
             },
             limit: 4,
         }),
-        Err(ChainClientError::Protocol(_))
+        Err(ChainClientError::UnsupportedHistory { .. })
     ));
 
     // A cursor ahead of the tip is the real 409, mapped to the real typed
@@ -865,19 +884,22 @@ fn real_node_api_key_gate_is_wired_and_enforced() {
     let node = serve_node_api(&store);
 
     assert_eq!(
-        raw_status(&node.url(), "/api/v1/chain/tip", Some(NODE_API_KEY)),
+        raw_status(&node.url(), "/api/v1/wallet-sync/tip", Some(NODE_API_KEY)),
         200
     );
-    assert_eq!(raw_status(&node.url(), "/api/v1/chain/tip", None), 401);
     assert_eq!(
-        raw_status(&node.url(), "/api/v1/chain/tip", Some(b"wrong-key")),
+        raw_status(&node.url(), "/api/v1/wallet-sync/tip", None),
+        401
+    );
+    assert_eq!(
+        raw_status(&node.url(), "/api/v1/wallet-sync/tip", Some(b"wrong-key")),
         401
     );
     // The write path sits behind the same gate.
     assert_eq!(
         raw_status(
             &node.url(),
-            "/api/v1/chain/transactions",
+            "/api/v1/wallet-sync/transactions",
             Some(b"wrong-key")
         ),
         401

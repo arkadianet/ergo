@@ -382,7 +382,7 @@ fn handle_event(state: &mut NodeState, event: PeerEvent) {
             // record post-handshake framed bytes. complete_handshake just
             // succeeded and mutates the PeerInfo in place, so this `get`
             // yields the same instance the snapshot projection reads — the
-            // task increments exactly the Arcs `/api/v1/peers` surfaces.
+            // task increments exactly the Arcs `/api/v1/network/peers` surfaces.
             let (peer_bytes_in, peer_bytes_out) = state
                 .peer_manager
                 .get(&addr)

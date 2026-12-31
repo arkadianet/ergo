@@ -184,6 +184,11 @@ async fn status(State(state): State<ApiState>) -> Result<Json<WatchOnlyWalletSta
     let rescan = rescan_dto(&local.1);
     let sync = if matches!(local.1, RescanState::Failed { .. }) {
         SyncStateDto::Failed
+    } else if let (Some(detail), false) = (
+        context.tip.fault(),
+        matches!(local.1, RescanState::Running { .. }),
+    ) {
+        SyncStateDto::Unavailable { detail }
     } else if tip.is_none() {
         SyncStateDto::Unavailable {
             detail: "node tip is unavailable".to_string(),

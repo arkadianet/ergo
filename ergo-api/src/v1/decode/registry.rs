@@ -12,11 +12,8 @@
 //! Adding a protocol = append one [`ProtocolEntry`] with its matchers (+ a
 //! family decoder + a `test-vectors/decode/` oracle). No route or envelope
 //! change. **Honesty rule:** an entry is only marked `decodable` when it has a
-//! verified matcher key AND a real family decoder. Protocols whose exact
-//! register/token layout is not yet verified from source are registered as
-//! discoverable stubs (`matchers: &[]`, `decodable: false`) — they appear in
-//! `GET /api/v1/protocols` for roadmap visibility but never falsely match a box
-//! or emit fabricated state.
+//! verified matcher key AND a real family decoder. A box no
+//! matcher knows is not decoded.
 
 use super::decoders::spectrum::SPECTRUM_N2T_V1_TREE_HASH_HEX;
 
@@ -47,10 +44,6 @@ impl MatchKind {
 pub enum ProtocolFamily {
     Bank,
     AmmPool,
-    Lending,
-    Rent,
-    Insurance,
-    OptionContract,
 }
 
 impl ProtocolFamily {
@@ -59,10 +52,6 @@ impl ProtocolFamily {
         match self {
             ProtocolFamily::Bank => "bank",
             ProtocolFamily::AmmPool => "amm_pool",
-            ProtocolFamily::Lending => "lending",
-            ProtocolFamily::Rent => "rent",
-            ProtocolFamily::Insurance => "insurance",
-            ProtocolFamily::OptionContract => "option",
         }
     }
 }
@@ -100,8 +89,6 @@ pub struct ProtocolEntry {
     /// `true` iff this protocol has a verified matcher AND a real decoder.
     /// `false` for discoverable stubs (layout not yet verified from source).
     pub decodable: bool,
-    /// Honest status note — spells out what "recognized" means for a stub.
-    pub note: &'static str,
 }
 
 // ----- verified matcher keys (grounded 2026-07 vs mainnet token metadata) ----
@@ -130,9 +117,7 @@ const SPECTRUM_MATCHERS: &[ContractMatcher] = &[ContractMatcher {
     decoder: DecoderId::SpectrumN2T,
 }];
 
-/// The static registry. Order is stable (it is the `GET /api/v1/protocols`
-/// listing order). SigmaUSD and Spectrum N2T v1 are fully decodable; the
-/// remaining entries are stubs until their layouts are verified and tested.
+/// The static registry.
 pub static REGISTRY: &[ProtocolEntry] = &[
     ProtocolEntry {
         id: "sigmausd",
@@ -142,9 +127,6 @@ pub static REGISTRY: &[ProtocolEntry] = &[
         matchers: SIGUSD_MATCHERS,
         reference: "https://sigmausd.io",
         decodable: true,
-        note: "bank reserve + circulating counts decoded from value/R4/R5; \
-               oracle-rate-derived prices are intentionally omitted (they \
-               require the ERG/USD oracle-pool data-input, not a single box)",
     },
     ProtocolEntry {
         id: "spectrum",
@@ -154,52 +136,6 @@ pub static REGISTRY: &[ProtocolEntry] = &[
         matchers: SPECTRUM_MATCHERS,
         reference: "https://spectrum.fi",
         decodable: true,
-        note: "Spectrum N2T v1 pools are matched by exact deployed tree hash; \
-               reserves and fee decode only after strict token, R4, and value validation",
-    },
-    ProtocolEntry {
-        id: "dexy",
-        name: "Dexy",
-        family: ProtocolFamily::Bank,
-        version: "v1",
-        matchers: &[],
-        reference: "https://github.com/kushti/dexy",
-        decodable: false,
-        note: "recognized; full bank/LP decode TODO (bank NFT + register \
-               layout not yet verified from source)",
-    },
-    ProtocolEntry {
-        id: "duckpools",
-        name: "Duckpools",
-        family: ProtocolFamily::Lending,
-        version: "v1",
-        matchers: &[],
-        reference: "https://duckpools.io",
-        decodable: false,
-        note: "recognized; full lending-pool decode TODO (pool token + \
-               register layout not yet verified from source)",
-    },
-    ProtocolEntry {
-        id: "rent",
-        name: "Storage Rent Collector",
-        family: ProtocolFamily::Rent,
-        version: "v1",
-        matchers: &[],
-        reference: "docs/miner-operator-controls.md",
-        decodable: false,
-        note: "recognized; rent-maturity decode TODO (reuse the storage-rent \
-               math surface so numbers agree with /state/storage-rent/*)",
-    },
-    ProtocolEntry {
-        id: "hillberger",
-        name: "Hillberger Capital",
-        family: ProtocolFamily::Insurance,
-        version: "v1",
-        matchers: &[],
-        reference: "internal",
-        decodable: false,
-        note: "recognized; policy/option decode TODO (layouts come from the \
-               contracts-first repo, not verified here)",
     },
 ];
 
@@ -269,9 +205,4 @@ pub fn match_box(
         }
     }
     None
-}
-
-/// Find a registry entry by its stable slug (backs `GET /protocols/{id}`).
-pub fn entry_by_id(id: &str) -> Option<&'static ProtocolEntry> {
-    REGISTRY.iter().find(|e| e.id == id)
 }
