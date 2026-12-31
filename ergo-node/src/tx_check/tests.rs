@@ -859,6 +859,82 @@ fn the_budget_is_no_verdict() {
     assert_eq!(report.pool.accepted, None);
 }
 
+/// `count` boxes whose script takes a while, `last` in place of the last one's
+/// condition.
+fn laborious(count: u16, last: &str) -> (World, Transaction) {
+    let work = "SELF.id.forall({ (a: Byte) => SELF.id.forall({ (b: Byte) => a.toInt * b.toInt < 20000 }) })";
+    let mut world = World::new();
+    let inputs = (0..count).map(|i| {
+        let condition = if i + 1 == count { last } else { "HEIGHT > 0" };
+        let source = format!("sigmaProp({work} && {condition})");
+        input(world.utxo.add(held(out(&contract(&source), ERG), i)), &[])
+    });
+    let inputs: Vec<Input> = inputs.collect();
+    let value = ERG * u64::from(count) - FEE;
+    let tx = Transaction {
+        inputs,
+        data_inputs: vec![],
+        output_candidates: vec![out(&anyone(), value), fee()],
+    };
+    (world, tx)
+}
+
+/// Inputs validation has passed are not evaluated again for the report, so a
+/// transaction that fails gets as far as a valid one within the same budget.
+#[test]
+fn a_failing_input_does_not_charge_the_others_twice() {
+    let (world, valid) = laborious(8, "HEIGHT > 0");
+    let cost = check(&world, &valid).cost.unwrap();
+    let (world, failing) = laborious(8, "HEIGHT < 0");
+    let ask = |max_cost| {
+        let mut asked = request(bytes_of(&failing));
+        asked.max_cost = max_cost;
+        world.check(asked)
+    };
+    let whole = ask(50_000_000);
+    assert_eq!(codes(&whole.problems), ["script_false"]);
+    assert!(whole.cost.unwrap().abs_diff(cost) < cost / 100);
+
+    // Room for the scripts once, and for the failing one again.
+    let report = ask(cost + cost / 2);
+    assert_eq!(report.valid, Some(false));
+    assert_eq!(report.cost, whole.cost);
+    assert_eq!(codes(&report.problems), ["script_false"]);
+    assert!(report.problems[0].explanation.as_ref().unwrap().available);
+    let statuses: Vec<_> = report.inputs.iter().map(|input| input.status).collect();
+    assert_eq!(statuses[..7], [TxCheckInputStatus::Ok; 7]);
+    assert_eq!(statuses[7], TxCheckInputStatus::ScriptFalse);
+}
+
+/// The inputs behind a failing one are evaluated too, each once, and the cost
+/// is that of all of them.
+#[test]
+fn every_input_counts_once_wherever_validation_stopped() {
+    let (mut world, tx) = laborious(4, "HEIGHT > 0");
+    let cost = check(&world, &tx).cost.unwrap();
+    let wrong = world
+        .utxo
+        .add(held(out(&contract("sigmaProp(HEIGHT < 0)"), ERG), 9));
+    let alone = {
+        let mut tx = tx.clone();
+        tx.inputs = vec![input(wrong, &[])];
+        tx.output_candidates[0] = out(&anyone(), ERG - FEE);
+        check(&world, &tx).cost.unwrap()
+    };
+    let mut costs = Vec::new();
+    for at in 0..=4 {
+        let mut tx = tx.clone();
+        tx.inputs.insert(at, input(wrong, &[]));
+        tx.output_candidates[0] = out(&anyone(), 5 * ERG - FEE);
+        let report = check(&world, &tx);
+        assert_eq!(codes(&report.problems), ["script_false"], "{at}");
+        assert_eq!(report.problems[0].input, Some(at));
+        costs.push(report.cost.unwrap());
+    }
+    assert!(costs.iter().all(|c| *c == costs[0]), "{costs:?}");
+    assert!(costs[0] > cost && costs[0] < cost + alone, "{costs:?}");
+}
+
 #[test]
 fn the_cost_of_a_block_is_a_rule() {
     let (mut world, tx) = plain();
