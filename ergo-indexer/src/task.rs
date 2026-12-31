@@ -80,6 +80,12 @@ pub trait IndexerChainSource: Send + Sync {
     /// State rolls all applied blocks back. It has no height-zero header.
     fn committed_tip(&self) -> Result<ChainTip, IndexerError>;
 
+    /// Read the applied tip and best header height together. Only observers
+    /// use the latter. Sources without a separate header chain use the former.
+    fn committed_tip_and_header_height(&self) -> Result<(ChainTip, u32), IndexerError> {
+        self.committed_tip().map(|tip| (tip, tip.height))
+    }
+
     /// Header ID on the committed fully applied block chain at `height`, or
     /// `None` if past that tip, unwritten, or pruned. A best-header-only index
     /// is insufficient: section presence does not establish block validation.
@@ -260,7 +266,6 @@ impl<C: IndexerChainSource> IndexerTask<C> {
     /// Install a post-commit observer. Capturing box data is opt-in and does
     /// not change indexer writes or chain validation.
     pub fn with_observer(mut self, observer: Arc<dyn IndexerObserver>) -> Self {
-        self.scratch.capture_changes = true;
         self.observer = Some(observer);
         self
     }
@@ -353,7 +358,8 @@ impl<C: IndexerChainSource> IndexerTask<C> {
             Err(e) => return IndexerPoll::Halted(e),
         };
 
-        let tip = chain_read!(self.chain.committed_tip());
+        let (tip, header_height) = chain_read!(self.chain.committed_tip_and_header_height());
+        let observation_tip = header_height.max(tip.height);
 
         // Self-repair gate — MUST run before the reorg + forward-apply paths.
         // If a tolerated drift flagged the derived template/token index degraded
@@ -442,7 +448,7 @@ impl<C: IndexerChainSource> IndexerTask<C> {
                     return IndexerPoll::Idle;
                 }
                 self.hold_logged = false;
-                return self.do_rollback(&store, &meta, prev_id);
+                return self.do_rollback(&store, &meta, prev_id, observation_tip);
             }
             self.hold_logged = false;
         }
@@ -543,6 +549,10 @@ impl<C: IndexerChainSource> IndexerTask<C> {
         let mut bytes = 0_u64;
         let mut observations = Vec::new();
         for applied_count in 1..=max_blocks {
+            // A single commit can cross the observer's catch-up boundary.
+            self.scratch.capture_changes = self.observer.as_ref().is_some_and(|observer| {
+                observer.observes(block.height as u32, observation_tip, None)
+            });
             #[cfg(test)]
             let apply_started = Instant::now();
             let indexed = IndexerBlock {
@@ -568,7 +578,7 @@ impl<C: IndexerChainSource> IndexerTask<C> {
                 self.profile.apply += apply_started.elapsed();
             }
             next = applied.meta;
-            if self.observer.is_some() {
+            if self.scratch.capture_changes {
                 observations.push(BlockChanges {
                     header_id: block.header_id,
                     height: block.height as u32,
@@ -707,11 +717,14 @@ impl<C: IndexerChainSource> IndexerTask<C> {
         store: &IndexerStore,
         meta: &IndexerMeta,
         prev_id: HeaderId,
+        observation_tip: u32,
     ) -> IndexerPoll {
         self.handle.set_status(IndexerStatus::Syncing);
 
         let prev_height = meta.indexed_height;
-        let capture = self.observer.is_some();
+        let capture = self.observer.as_ref().is_some_and(|observer| {
+            observer.observes(prev_height as u32, observation_tip, Some(&prev_id))
+        });
         let block = match self.chain.full_block(&prev_id) {
             Ok(Some(block)) => Ok(block),
             Ok(None) => Err(IndexerPoll::SectionRetry {

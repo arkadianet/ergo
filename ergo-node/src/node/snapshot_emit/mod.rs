@@ -416,6 +416,7 @@ pub(super) fn publish_snapshot(state: &mut NodeState, now: Instant) {
             &mut state.event_feed_prev,
             super::event_feed::FeedObservation {
                 unix_ms: now_unix_ms,
+                header_height: cs_best_header_height,
                 // COMMITTED tip — the newest entry of the committed tail
                 // itself, NOT the in-memory chain_state tip. During the
                 // async-persist window the in-memory tip runs ahead of the
