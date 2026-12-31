@@ -22,6 +22,9 @@ pub struct MempoolBoxSnapshot {
     pub complete: bool,
 }
 
+/// Id, as hex, and bytes of a pool transaction.
+pub type PoolTransaction = (String, Arc<[u8]>);
+
 /// Read-only pool access supplied by the embedding process.
 pub trait MempoolOverlay: Send + Sync {
     /// True if any pool tx spends the given committed-box id.
@@ -34,6 +37,12 @@ pub trait MempoolOverlay: Send + Sync {
     /// snapshot allocation, so a caller iterating it sees one coherent pool
     /// even if the pool is rebuilt mid-iteration.
     fn pool_outputs(&self) -> Arc<HashMap<Digest32, ErgoBox>>;
+
+    /// The bytes of a pool transaction that creates one of
+    /// [`Self::pool_outputs`], from the same publication.
+    fn pool_transaction(&self, _tx_id: &Digest32) -> Option<Arc<[u8]>> {
+        None
+    }
 
     /// False when this overlay lists only part of the node's pool, so a pool
     /// output or spend absent here may still exist. The default is a

@@ -24,15 +24,15 @@
 - `src/v1/tx_check/` — `POST /api/v1/transactions/check`: reads the body and names the place of what is malformed (`body.rs`), the report's shape (`report.rs`), and `NodeTxCheck`, which the node implements.
 - `src/v1/webhooks/{engine,blocking,worker,routes}.rs` — durable webhook state machine and storage trait, bounded off-runtime execution, signed outbound delivery, and operator management routes. The node supplies the private redb store; admitted delivery obligations survive restart, while source fanout remains best effort.
 - `src/server/scala_api.rs` — Scala API facade: compatibility reads/writes, extra index, retired wallet paths, mining, emission, script, utility, and Scala-auth routes.
-- `src/server/rust_api.rs` — RUST API facade: legacy operator routes, Rust-only indexer/storage-rent routes, retired native wallet paths, and versioned product modules.
+- `src/server/rust_api.rs` — RUST API facade: the `/api/v1` route groups, the `/blockchain/storageRent` routes and the retired native wallet paths.
 - `src/server/route_registry.rs` — production router composition paired with per-family operation descriptors; capability-gated mounts contribute descriptors only when mounted.
-- `src/server/openapi.rs` — checked RUST fragment merge, established-contract migration with referenced schemas, canonical operation inventories, and Scala-only spec filtering.
+- `src/server/openapi.rs` — the native document (`src/v1/openapi.rs` plus the storage-rent routes), operation inventories, and Scala-only spec filtering.
 - `src/auth.rs` — `api_key`-header middleware (`require_api_key`), `ApiSecurity` (Blake2b-256 hex, constant-time compare), Scala-parity 403 envelope.
 - `src/mining.rs` — `/mining/*` sub-router + `NodeMining` trait + `MiningApiError`→HTTP mapping; `mining_router`, `NoopNodeMining`.
 - `src/utils.rs` — stateless `/utils/*` helpers (seed, blake2b hash, address ⇄ raw, address validation, ergoTree→address); pure functions of input + `NetworkPrefix`.
 - `src/web.rs` — compile-time-embedded static assets (dashboard HTML/CSS/JS, Swagger pages, openapi.yaml, JetBrains Mono font, wallet UI bundle).
-- `src/types/activity.rs`, `server/handlers.rs::activity_handler` — operator-key-gated, no-store structured log pagination at `/api/v1/diagnostics/activity`; `NodeReadState::activity` reads the bounded node capture ring. `web/js/activity{,-model}.js` render current conditions and grouped/filterable history with evidence export. See [logging](../logging.md#dashboard-activity-and-logs) for retention and cursor semantics.
-- `src/types/mod.rs` — node-native wire DTOs (`Api*`, `SubmitError`/`SubmitMode`, `RawTransactionBytes`, difficulty series) with `utoipa::ToSchema` for the RUST API OpenAPI spec.
+- `src/types/activity.rs`, `v1/operator/node.rs::activity` — operator-key-gated, no-store structured log pagination at `/api/v1/diagnostics/activity`; `NodeReadState::activity` reads the bounded node capture ring. `web/js/activity{,-model}.js` render current conditions and grouped/filterable history with evidence export. See [logging](../logging.md#dashboard-activity-and-logs) for retention and cursor semantics.
+- `src/types/mod.rs` — node-native wire DTOs (`Api*`, `SubmitError`/`SubmitMode`, `RawTransactionBytes`) with `utoipa::ToSchema` for the RUST API OpenAPI spec.
 - `src/compat/` — Scala API surface mounted at bare paths.
   - `compat/traits.rs` — `NodeChainQuery` live-read trait + `UtxoBoxBytes` envelope.
   - `compat/types.rs` — `ScalaInfo` / `Parameters` + re-exports of the shared `ergo-rest-json` Scala DTOs; `ScalaUnconfirmedTransaction` adds a measured `cost` (null when unknown) to the Scala transaction shape for unconfirmed responses only.

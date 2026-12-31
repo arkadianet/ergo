@@ -13,7 +13,7 @@ use ergo_ser::sigma_value::{AvlTreeData, SigmaBoolean, SigmaValue};
 use ergo_ser::transaction::Transaction;
 use ergo_sigma::crypto_cost::estimate_crypto_cost;
 use ergo_sigma::evaluator::explain::{explain_script, ExplainLimits, Explanation, NotExplained};
-use ergo_sigma::evaluator::{EvalBox, EvalHeader, ReductionContext};
+use ergo_sigma::evaluator::{EvalBox, EvalError, EvalHeader, ReductionContext};
 use ergo_sigma::reduce::{
     reduce_ergo_tree_with_context_and_cost, verify_spending_proof_with_context_and_cost,
     VerifySpendingError,
@@ -51,6 +51,52 @@ pub enum InputOutcome {
         /// The interpreter's own words, if the script failed.
         script: Option<String>,
     },
+}
+
+/// Whether input `index`, which spends `held`, asks for storage rent instead of
+/// a proof.
+fn claims_rent(
+    tx: &Transaction,
+    index: usize,
+    held: &ErgoBox,
+    ctx: &TransactionContext,
+    params: &ProtocolParams,
+) -> bool {
+    let proof = &tx.inputs[index].spending_proof;
+    is_storage_rent_eligible(
+        ctx.height.saturating_sub(held.candidate.creation_height),
+        params.storage_period,
+        proof.proof.is_empty(),
+        proof.extension().values.contains_key(&STORAGE_INDEX_VAR_ID),
+    )
+}
+
+/// Whether validation accepts input `index` for the storage rent it pays. If it
+/// names no output, validation runs the script of the box instead.
+pub fn pays_rent(
+    tx: &Transaction,
+    index: usize,
+    held: &ErgoBox,
+    ctx: &TransactionContext,
+    params: &ProtocolParams,
+) -> bool {
+    let extension = tx.inputs[index].spending_proof.extension();
+    claims_rent(tx, index, held, ctx, params)
+        && matches!(
+            check_storage_rent(held, extension, tx, ctx.height, params),
+            StorageRentCheck::Accepted
+        )
+}
+
+/// What is known of an input's proof before its script is looked at.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Proof {
+    /// To be checked.
+    Check,
+    /// There is none yet, so what the script leaves to prove is the answer.
+    Absent,
+    /// Validation checked it, and refused.
+    Refused,
 }
 
 /// The evaluation contexts of the inputs of one transaction, built once.
@@ -151,19 +197,6 @@ impl<'a> EachInput<'a> {
         }
     }
 
-    /// Whether input `index` asks for storage rent instead of a proof.
-    pub fn claims_rent(&self, index: usize) -> bool {
-        let proof = &self.tx.inputs[index].spending_proof;
-        is_storage_rent_eligible(
-            self.ctx
-                .height
-                .saturating_sub(self.resolved[index].candidate.creation_height),
-            self.params.storage_period,
-            proof.proof.is_empty(),
-            proof.extension().values.contains_key(&STORAGE_INDEX_VAR_ID),
-        )
-    }
-
     /// Evaluate input `index`; returns also the block cost validation counts
     /// for it. Without `check_proof` the script is reduced and what it leaves
     /// to prove is reported as [`InputOutcome::ProofMissing`].
@@ -173,24 +206,36 @@ impl<'a> EachInput<'a> {
         check_proof: bool,
         cost: &mut CostAccumulator,
     ) -> (InputOutcome, u64) {
+        let proof = if check_proof {
+            Proof::Check
+        } else {
+            Proof::Absent
+        };
         let before = cost.total_block_cost();
         let mut counted = None;
-        let outcome = self.outcome(index, check_proof, cost, &mut counted);
+        let outcome = self.outcome(index, proof, cost, &mut counted);
         let counted = counted.unwrap_or_else(|| cost.total_block_cost());
         (outcome, counted.saturating_sub(before))
+    }
+
+    /// What input `index` came to, given that validation refused its script or
+    /// proof: the script is reduced once more for what it leaves to prove, and
+    /// the proof is not checked a second time.
+    pub fn refusal(&self, index: usize, cost: &mut CostAccumulator) -> InputOutcome {
+        self.outcome(index, Proof::Refused, cost, &mut None)
     }
 
     /// `counted` is set where work follows that validation does not do.
     fn outcome(
         &self,
         index: usize,
-        check_proof: bool,
+        state: Proof,
         cost: &mut CostAccumulator,
         counted: &mut Option<u64>,
     ) -> InputOutcome {
         let resolved = &self.resolved[index];
         let proof = &self.tx.inputs[index].spending_proof;
-        if self.claims_rent(index) {
+        if claims_rent(self.tx, index, resolved, self.ctx, self.params) {
             let rent = check_storage_rent(
                 resolved,
                 proof.extension(),
@@ -232,7 +277,7 @@ impl<'a> EachInput<'a> {
             }
         };
         let mut bad_proof = None;
-        if check_proof {
+        if state == Proof::Check {
             match verify_spending_proof_with_context_and_cost(
                 tree,
                 &proof.proof,
@@ -248,8 +293,36 @@ impl<'a> EachInput<'a> {
             }
             *counted = Some(cost.total_block_cost());
         }
-        let reduced = reduce_ergo_tree_with_context_and_cost(tree, &context, cost);
-        if let (Ok(left), false) = (&reduced, check_proof) {
+        let start = cost.total_block_cost();
+        let mut reduced = reduce_ergo_tree_with_context_and_cost(tree, &context, cost);
+        let failed_to_run = matches!(
+            reduced,
+            Err(VerifySpendingError::Eval(EvalError::RuntimeException(_)))
+        );
+        if failed_to_run && state == Proof::Absent {
+            // A script that validation accepts without running it, because a
+            // later version replaced a rule it breaks, cannot be reduced. No
+            // proof matters for it, so an empty one shows the acceptance.
+            let tried = cost.total_block_cost();
+            let verified = verify_spending_proof_with_context_and_cost(
+                tree,
+                &[],
+                self.message,
+                &context,
+                cost,
+            );
+            match verified {
+                Ok(true) => {
+                    let used = cost.total_block_cost().saturating_sub(tried);
+                    *counted = Some(start.saturating_add(used));
+                    return InputOutcome::Verified;
+                }
+                Ok(false) => {}
+                // A limit here leaves open whether the script is accepted.
+                Err(error) => reduced = Err(error),
+            }
+        }
+        if let (Ok(left), Proof::Absent) = (&reduced, state) {
             // What checking the proof will cost.
             let proof = JitCost::from_jit_block_aligned(estimate_crypto_cost(left));
             if let Err(error) = cost.add(proof) {
@@ -257,9 +330,11 @@ impl<'a> EachInput<'a> {
             }
         }
         match reduced {
-            Ok(SigmaBoolean::TrivialProp(true)) if !check_proof => InputOutcome::Verified,
+            Ok(SigmaBoolean::TrivialProp(true)) if state == Proof::Absent => InputOutcome::Verified,
             Ok(SigmaBoolean::TrivialProp(false)) => InputOutcome::ScriptFalse,
-            Ok(left) if proof.proof.is_empty() || !check_proof => InputOutcome::ProofMissing(left),
+            Ok(left) if proof.proof.is_empty() || state == Proof::Absent => {
+                InputOutcome::ProofMissing(left)
+            }
             Ok(left) => match bad_proof.map(|e| classify_verify_error(e, index)) {
                 Some(error @ ValidationError::ScriptPolicy { .. }) => InputOutcome::Failed {
                     error,

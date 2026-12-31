@@ -146,8 +146,8 @@ export function mount(elRoot) {
     els.recent,
     [
       { key: 'height', label: 'Height', width: 90, render: (b) => blockLink(b, num(b.height)), sort: (b) => b.height },
-      { key: 'age', label: 'Mined', width: 116, align: 'right', render: (b) => blockTime(b.ts_unix_ms), sort: (b) => -b.ts_unix_ms },
-      { key: 'txs', label: 'Txs', width: 60, align: 'right', sort: (b) => b.txs },
+      { key: 'age', label: 'Mined', width: 116, align: 'right', render: (b) => blockTime(b.timestamp_unix_ms), sort: (b) => -b.timestamp_unix_ms },
+      { key: 'transaction_count', label: 'Txs', width: 60, align: 'right', sort: (b) => b.transaction_count },
       { key: 'size', label: 'Size', width: 80, align: 'right', render: (b) => bytes(b.size_bytes), sort: (b) => b.size_bytes },
       { key: 'miner', label: 'Miner', width: 150, render: (b) => minerNode(b.miner_address, b.miner_pk), sort: (b) => poolLabel(b.miner_address) || b.miner_address || '' },
       { key: 'id', label: 'Block ID', wideOnly: true, render: (b) => blockLink(b, truncMiddle(b.header_id, 8, 8)), sort: (b) => b.header_id },
@@ -190,18 +190,17 @@ export function onFast({ status, info: node }) {
 }
 
 export async function onSlow() {
-  identity = await api.identity();
+  const askedAt = restarts;
+  identity = await api.info();
   const miningOn = !!identity?.mining;
   if (miningOn) fetchOwnPk(true);
-  const askedAt = restarts;
-  const [tipNow, infoNow, cand, rew] = await Promise.all([
-    api.tip(),
-    info ? null : api.info(),
+  const [tipNow, cand, rew] = await Promise.all([
+    api.sync(),
     miningOn ? api.miningCandidate() : null,
     miningOn && !rewardAddr ? api.miningRewardAddress() : null,
   ]);
   if (tipNow) tip = tipNow;
-  if (infoNow) info = infoNow;
+  if (!info && identity?.network) info = identity;
   if (rew?.rewardAddress && askedAt === restarts) rewardAddr = rew.rewardAddress;
   // Work fetched while mining was enabled is retired once it is disabled.
   candidate = miningOn ? cand : null;

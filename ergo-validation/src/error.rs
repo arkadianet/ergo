@@ -361,4 +361,10 @@ impl ValidationError {
             _ => false,
         }
     }
+
+    /// Whether a script held more memory than the local script policy allows.
+    /// Told from the other limits of that policy by its reason.
+    pub fn is_memory_limit(&self) -> bool {
+        matches!(self, Self::ScriptPolicy { reason, .. } if reason.contains("script values exceed"))
+    }
 }

@@ -133,6 +133,22 @@ pub trait WalletRead {
         spent: bool,
     ) -> Result<(u32, Vec<ReservedScanBox>), WalletStoreError>;
     fn scan_transactions(&self, scan_id: u16) -> Result<Vec<ScanTxRecord>, WalletStoreError>;
+    /// What the registered scans recorded of a transaction in the block at
+    /// `height`.
+    fn scan_transaction(
+        &self,
+        _height: u32,
+        _tx_id: &[u8; 32],
+    ) -> Result<Option<ScanTxRecord>, WalletStoreError> {
+        Ok(None)
+    }
+    /// [`Self::scan_transaction`] for a transaction of unknown height.
+    fn find_scan_transaction(
+        &self,
+        _tx_id: &[u8; 32],
+    ) -> Result<Option<ScanTxRecord>, WalletStoreError> {
+        Ok(None)
+    }
     fn resolve_reward_key(&self) -> Result<RewardKeyResolution, WalletStoreError>;
     fn registered_scan_count(&self) -> Result<usize, WalletStoreError>;
     fn scan_registry(&self) -> Result<ScanRegistrySnapshot, WalletStoreError>;
@@ -442,6 +458,11 @@ impl RedbWalletRead {
     fn reader(&self) -> WalletReader<'_> {
         WalletReader::new(&self.txn)
     }
+}
+
+fn decode_scan_transaction(row: &[u8]) -> Result<ScanTxRecord, WalletStoreError> {
+    bincode::deserialize(row)
+        .map_err(|error| WalletStoreError::Decode(format!("scan transaction decode: {error}")))
 }
 
 impl WalletRead for RedbWalletRead {
@@ -768,15 +789,46 @@ impl WalletRead for RedbWalletRead {
         let mut transactions = Vec::new();
         for entry in table.iter()? {
             let (_, value) = entry?;
-            let record: ScanTxRecord =
-                bincode::deserialize(value.value().as_slice()).map_err(|error| {
-                    WalletStoreError::Decode(format!("scan transaction decode: {error}"))
-                })?;
+            let record = decode_scan_transaction(&value.value())?;
             if record.scan_ids.contains(&scan_id) {
                 transactions.push(record);
             }
         }
         Ok(transactions)
+    }
+
+    fn scan_transaction(
+        &self,
+        height: u32,
+        tx_id: &[u8; 32],
+    ) -> Result<Option<ScanTxRecord>, WalletStoreError> {
+        let table = match self.txn.open_table(crate::wallet::tables::WALLET_SCAN_TXS) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let row = table.get(crate::wallet::tables::wallet_tx_key(height, tx_id))?;
+        row.map(|row| decode_scan_transaction(&row.value()))
+            .transpose()
+    }
+
+    fn find_scan_transaction(
+        &self,
+        tx_id: &[u8; 32],
+    ) -> Result<Option<ScanTxRecord>, WalletStoreError> {
+        let table = match self.txn.open_table(crate::wallet::tables::WALLET_SCAN_TXS) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        for entry in table.iter()? {
+            let (key, value) = entry?;
+            // The key is the height, then the id.
+            if key.value()[4..] == tx_id[..] {
+                return decode_scan_transaction(&value.value()).map(Some);
+            }
+        }
+        Ok(None)
     }
 
     fn change_address_pubkey(&self) -> Result<Option<[u8; 33]>, WalletStoreError> {

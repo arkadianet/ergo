@@ -19,6 +19,16 @@ pub enum SortDir {
     Desc,
 }
 
+impl SortDir {
+    /// Whether `key` comes after `other` in this direction.
+    pub fn follows<K: Ord>(self, key: &K, other: &K) -> bool {
+        match self {
+            SortDir::Asc => key > other,
+            SortDir::Desc => key < other,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexerReadError {
     message: String,
@@ -258,6 +268,65 @@ pub trait IndexerQuery: Send + Sync + 'static {
     }
     fn token_total_boxes(&self, token_id: &TokenId) -> Result<u64, IndexerReadError>;
 
+    /// Up to `limit` boxes of `owner` that follow the box with global index
+    /// `after`, or the first ones. A box is listed once, also if it lists a
+    /// token twice. At most `max_scan_rows` entries are inspected for a list of
+    /// unspent boxes.
+    ///
+    /// Default impl reads the whole list and cuts it, for fixtures.
+    fn boxes_after(
+        &self,
+        owner: BoxOwner,
+        unspent: bool,
+        after: Option<u64>,
+        limit: u32,
+        dir: SortDir,
+        max_scan_rows: u32,
+    ) -> Result<Slice<IndexedBoxDto>, IndexerReadError> {
+        let all = Page {
+            offset: 0,
+            limit: u32::MAX,
+        };
+        let rows = match (owner, unspent) {
+            (BoxOwner::Address(id), false) => self.address_boxes_paged(&id, all, dir),
+            (BoxOwner::Address(id), true) => {
+                self.address_unspent_paged_with_budget(&id, all, dir, max_scan_rows)
+            }
+            (BoxOwner::Template(id), false) => self.template_boxes_paged(&id, all),
+            (BoxOwner::Template(id), true) => {
+                self.template_unspent_paged_with_budget(&id, all, dir, max_scan_rows)
+            }
+            (BoxOwner::Token(id), false) => self.token_boxes_paged(&id, all),
+            (BoxOwner::Token(id), true) => {
+                self.token_unspent_paged_with_budget(&id, all, dir, max_scan_rows)
+            }
+        }?;
+        Ok(Slice::cut(rows, after, limit, dir, |row| {
+            row.global_index.unsigned_abs()
+        }))
+    }
+
+    /// Up to `limit` transactions of an address that follow the one with
+    /// global index `after`, or the first ones.
+    ///
+    /// Default impl reads the whole list and cuts it, for fixtures.
+    fn address_txs_after(
+        &self,
+        tree_hash: &TreeHash,
+        after: Option<u64>,
+        limit: u32,
+        dir: SortDir,
+    ) -> Result<Slice<IndexedTxDto>, IndexerReadError> {
+        let all = Page {
+            offset: 0,
+            limit: u32::MAX,
+        };
+        let rows = self.address_txs_paged(tree_hash, all, dir)?;
+        Ok(Slice::cut(rows, after, limit, dir, |row| {
+            row.global_index.unsigned_abs()
+        }))
+    }
+
     /// Paged scan of `unspent_by_creation_height` for boxes whose
     /// `creationHeight ≤ height_cutoff`. Sort direction picks the
     /// scan side: `Asc` returns oldest-first, `Desc` returns
@@ -337,6 +406,35 @@ pub trait IndexerQuery: Send + Sync + 'static {
         ))
     }
 
+    /// Up to `limit` boxes with `creationHeight ∈ [height_lo, height_hi]` that
+    /// follow the row `after` (creation height, global index), and how many
+    /// boxes the whole range holds. Bounded like
+    /// [`Self::storage_rent_page_with_budget`].
+    ///
+    /// Default impl reads the whole range and cuts it, for fixtures.
+    fn storage_rent_after(
+        &self,
+        height_lo: u32,
+        height_hi: u32,
+        after: Option<(u32, i64)>,
+        limit: u32,
+        dir: SortDir,
+        max_rows: u32,
+    ) -> Result<(Vec<StorageRentEligibleDto>, u64), IndexerReadError> {
+        let all = Page {
+            offset: 0,
+            limit: u32::MAX,
+        };
+        let (mut rows, total) =
+            self.storage_rent_page_with_budget(height_lo, height_hi, all, dir, max_rows)?;
+        rows.retain(|row| {
+            let key = (row.creation_height, row.global_box_index);
+            after.is_none_or(|after| dir.follows(&key, &after))
+        });
+        rows.truncate(limit as usize);
+        Ok((rows, total))
+    }
+
     /// Total count of rows whose `creationHeight ∈ [height_lo, height_hi]`.
     /// Drives the page envelope's `total` for `maturesAt` /
     /// `maturesInRange`.
@@ -348,6 +446,49 @@ pub trait IndexerQuery: Send + Sync + 'static {
         _height_hi: u32,
     ) -> Result<u64, IndexerReadError> {
         Ok(0)
+    }
+}
+
+/// Whose boxes a list holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoxOwner {
+    Address(TreeHash),
+    Template(TemplateHash),
+    Token(TokenId),
+}
+
+/// A part of a list in chain order. The next part starts after a row, not at a
+/// count of rows, so rows that come or go meanwhile neither repeat nor hide
+/// others.
+#[derive(Debug, Clone)]
+pub struct Slice<T> {
+    /// May be fewer than asked for although more follow: a box that does not
+    /// read is left out.
+    pub rows: Vec<T>,
+    /// Global index of the last entry looked at, when more entries follow.
+    pub next: Option<u64>,
+    /// Entries inspected.
+    pub scanned: u32,
+}
+
+impl<T> Slice<T> {
+    fn cut(
+        mut rows: Vec<T>,
+        after: Option<u64>,
+        limit: u32,
+        dir: SortDir,
+        index: impl Fn(&T) -> u64,
+    ) -> Self {
+        let scanned = u32::try_from(rows.len()).unwrap_or(u32::MAX);
+        rows.retain(|row| after.is_none_or(|after| dir.follows(&index(row), &after)));
+        let more = rows.len() > limit as usize;
+        rows.truncate(limit as usize);
+        let next = rows.last().map(index).filter(|_| more);
+        Self {
+            rows,
+            next,
+            scanned,
+        }
     }
 }
 

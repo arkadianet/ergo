@@ -369,6 +369,21 @@ mod tests {
 
     // ----- error paths -----
 
+    /// The reasons that stand for a limit are those the evaluator gives.
+    #[test]
+    fn the_memory_limit_is_told_from_other_limits() {
+        for (error, memory) in [
+            (EvalError::MemoryPolicy { max: 9 }, true),
+            (EvalError::WorkPolicy { max: 9 }, false),
+            (EvalError::TypeSizePolicy { size: 10, max: 9 }, false),
+            (EvalError::EvalDepthPolicy { depth: 10, max: 9 }, false),
+        ] {
+            let error = classify_verify_error(VerifySpendingError::Eval(error), 3);
+            assert!(matches!(error, ValidationError::ScriptPolicy { .. }));
+            assert_eq!(error.is_memory_limit(), memory, "{error}");
+        }
+    }
+
     #[test]
     fn jit_cost_overflow_inside_eval_routes_to_typed_validation_variant() {
         // The load-bearing claim of the typed-error pass: a JitCost

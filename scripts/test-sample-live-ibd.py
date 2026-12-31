@@ -24,7 +24,7 @@ class LiveSamplerTest(unittest.TestCase):
         def fetch(url, endpoint):
             if endpoint == '/info':
                 return json.dumps(next(infos))
-            if endpoint == '/api/v1/sync':
+            if endpoint == '/api/v1/node/sync':
                 return json.dumps({'pending_blocks': 2})
             if endpoint == '/metrics':
                 return 'ergo_node_last_apply_duration_ms 3\n'

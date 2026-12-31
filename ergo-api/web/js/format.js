@@ -55,7 +55,10 @@ export function ageMs(ms) {
 }
 
 export function num(n) {
-  return n == null ? '—' : Number(n).toLocaleString('en-US');
+  if (n == null) return '—';
+  // An integer string or BigInt keeps every digit; a Number cannot above 2^53.
+  if (typeof n === 'bigint' || (typeof n === 'string' && /^-?\d+$/.test(n.trim()))) return BigInt(typeof n === 'string' ? n.trim() : n).toLocaleString('en-US');
+  return Number(n).toLocaleString('en-US');
 }
 
 // Historical blocks are easier to place by date than by thousands of days.

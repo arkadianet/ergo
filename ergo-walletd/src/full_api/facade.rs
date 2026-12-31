@@ -284,7 +284,7 @@ impl WalletApi {
     pub async fn scan_pool_transactions(
         &self,
         scan_id: u16,
-    ) -> Result<Vec<String>, WalletAdminError> {
+    ) -> Result<Vec<ergo_wallet_service::engine::mempool::PoolTransaction>, WalletAdminError> {
         self.host
             .call_spending(move |engine| engine.scan_pool_transactions(scan_id))
             .await

@@ -13,6 +13,7 @@
 
 mod text;
 
+use std::rc::Rc;
 use std::time::Instant;
 
 use ergo_primitives::cost::CostAccumulator;
@@ -24,10 +25,15 @@ use ergo_ser::sigma_value::{SigmaBoolean, SigmaValue};
 use super::dispatch::{
     eval_expr, inline_placeholders, substitute_deserialize, tree_has_deserialize,
 };
-use super::helpers::{resolve_box, Elements};
-use super::opcodes::binding::block_item;
+use super::eval_ctx::EvalCtx;
+use super::helpers::{reject_sstring, resolve_box, Elements};
+use super::opcodes::binding::{
+    bind_block_item, block_item, check_closure_arg, check_closure_result,
+};
 use super::types::*;
-use text::{is_constant, shorten, strict_children_of, type_text, value_text, Names};
+use text::{
+    is_constant, shorten, strict_children_of, type_text, value_text, Meaning, Names, Place,
+};
 
 pub use text::proposition_text;
 
@@ -143,17 +149,18 @@ pub fn explain_script(
         names: Names::default(),
         path: Vec::new(),
         level: 0,
+        failure: real.err(),
         found: Explanation::default(),
     };
-    let mut env = Env::new();
-    let value = search.eval(body, &mut env)?;
+    let root = Place::default();
+    let value = search.eval(body, &root)?;
     match (&value, real) {
         (Ok(Value::SigmaProp(ours)), Ok(real)) if **ours == *real => {
             let value = Value::SigmaProp(ours.clone());
-            search.follow(body, &env, &value)?;
+            search.follow(body, &root, &value)?;
         }
         (Err(ours), Err(real)) if ours.to_string() == real => {
-            search.find_failure(body, &env, ours)?;
+            search.find_failure(body, &root, ours)?;
         }
         _ => return Err(NotExplained::Differs),
     }
@@ -243,18 +250,26 @@ struct Search<'s, 't> {
     names: Names<'t>,
     path: Vec<String>,
     level: usize,
+    /// The error that ended the script, if one did.
+    failure: Option<&'s str>,
     found: Explanation,
 }
 
+/// A function the script writes out, evaluated.
+struct Callee<'t> {
+    closure: Rc<Closure>,
+    body: &'t Expr,
+    /// Where the function is defined: a call sees the variables of that place,
+    /// not those of the caller.
+    place: Place,
+}
+
 type Found = Result<(), NotExplained>;
-type Params = [(u32, Option<SigmaType>)];
+/// The outer error ends the search, the inner one is the script's.
+type Evaluated<T> = Result<Result<T, EvalError>, NotExplained>;
 
 impl<'t> Search<'_, 't> {
-    fn eval(
-        &mut self,
-        expr: &Expr,
-        env: &mut Env,
-    ) -> Result<Result<Value, EvalError>, NotExplained> {
+    fn eval(&mut self, expr: &Expr, place: &Place) -> Evaluated<Value> {
         if Instant::now() > self.limits.deadline {
             return Err(NotExplained::Budget);
         }
@@ -265,7 +280,7 @@ impl<'t> Search<'_, 't> {
             expr,
             self.ctx,
             self.constants,
-            env,
+            &mut place.env.clone(),
             &mut depth,
             self.cost,
             &mut None,
@@ -273,16 +288,93 @@ impl<'t> Search<'_, 't> {
         if depth.needs_more_stack() {
             return Err(NotExplained::TooDeep);
         }
-        match result {
-            Err(error) if is_bound(&error) => Err(NotExplained::Budget),
-            result => Ok(result),
-        }
+        within_bounds(result)
     }
 
-    fn text(&self, expr: &Expr) -> (String, Vec<u32>) {
+    /// Bind the `val` `id` of a block in `place`, with the checks of the
+    /// interpreter.
+    fn bind(&mut self, place: &mut Place, id: u32, rhs: &'t Expr, value: Value) -> Evaluated<()> {
+        let defined_at = place.clone();
+        let mut cx = EvalCtx {
+            ctx: self.ctx,
+            constants: self.constants,
+            env: &mut place.env,
+            depth: &mut EvalDepth::own_stack(),
+            cost: self.cost,
+            trace: &mut None,
+        };
+        let bound = bind_block_item(id, rhs, value, &mut cx, &mut Vec::new());
+        if bound.is_ok() {
+            place.names.bind(id, self.names.define(rhs, defined_at));
+        }
+        within_bounds(bound)
+    }
+
+    /// The function that `func` evaluates to; `None` if the script does not
+    /// write it out at one place.
+    fn callee(&mut self, func: &'t Expr, place: &Place) -> Evaluated<Option<Callee<'t>>> {
+        let closure = match self.eval(func, place)? {
+            Ok(Value::Func(closure)) => closure,
+            Ok(_) => return Ok(Ok(None)),
+            Err(error) => return Ok(Err(error)),
+        };
+        let (mut expr, mut names) = (func, place.names.clone());
+        for _ in 0..4 {
+            let Expr::Op(IrNode { payload, .. }) = expr else {
+                break;
+            };
+            match payload {
+                Payload::FuncValue { body, .. } => {
+                    let env = closure.captured_env.clone();
+                    return Ok(Ok(Some(Callee {
+                        closure,
+                        body,
+                        place: Place { env, names },
+                    })));
+                }
+                Payload::ValUse { id } => match self.names.definition(&names, *id) {
+                    Some((rhs, defined_at)) => {
+                        let outer = defined_at.names.clone();
+                        (expr, names) = (rhs, outer);
+                    }
+                    None => break,
+                },
+                _ => break,
+            }
+        }
+        Ok(Ok(None))
+    }
+
+    /// The place at which the body of `callee` runs for `arg`. The error is that
+    /// of the interpreter's check of the argument.
+    fn enter(
+        &mut self,
+        callee: &Callee<'t>,
+        arg: Value,
+        meaning: impl FnOnce(&Names<'t>, u32) -> Meaning<'t>,
+    ) -> Result<Place, EvalError> {
+        check_closure_arg(&callee.closure.param_types, &arg, self.ctx)?;
+        let mut place = callee.place.clone();
+        // The interpreter makes functions of one parameter only.
+        if let Some(id) = callee.closure.params.first() {
+            let meaning = meaning(&self.names, *id);
+            place.env.insert(*id, arg);
+            place.names.bind(*id, self.names.add(meaning));
+        }
+        Ok(place)
+    }
+
+    /// What the call returns whose body gave `value`.
+    fn returned(&self, callee: &Callee<'t>, value: Value) -> Result<Value, EvalError> {
+        let value = reject_sstring(value)?;
+        check_closure_result(&callee.closure.body, value, self.ctx)
+    }
+
+    fn text(&self, expr: &Expr, place: &Place) -> (String, Vec<u32>) {
         text::expression(
             expr,
             &self.names,
+            &place.names,
             self.constants,
             self.ctx,
             EXPRESSION_CHARS,
@@ -317,9 +409,17 @@ impl<'t> Search<'_, 't> {
         result
     }
 
-    /// Look into `expr`, whose value in `env` is `value`, for what makes it
+    /// Run `look`, and forget the names that it binds.
+    fn scoped<T>(&mut self, look: impl FnOnce(&mut Self) -> T) -> T {
+        let open = self.names.len();
+        let result = look(self);
+        self.names.truncate(open);
+        result
+    }
+
+    /// Look into `expr`, whose value at `place` is `value`, for what makes it
     /// false, or for the false alternatives of what it leaves to prove.
-    fn follow(&mut self, expr: &'t Expr, env: &Env, value: &Value) -> Found {
+    fn follow(&mut self, expr: &'t Expr, place: &Place, value: &Value) -> Found {
         let Some(state) = truth(value).filter(|t| *t != Truth::True) else {
             return Ok(());
         };
@@ -329,115 +429,122 @@ impl<'t> Search<'_, 't> {
         self.level += 1;
         let before = self.found.conditions.len();
         if self.level <= MAX_LEVEL {
-            self.follow_node(expr, env, value, state)?;
+            self.scoped(|s| s.follow_node(expr, place, value, state))?;
         }
         if state == Truth::False && self.found.conditions.len() == before && !self.found.more {
-            self.report_false(expr, env)?;
+            self.report_false(expr, place)?;
         }
         self.level -= 1;
         Ok(())
     }
 
-    fn follow_node(&mut self, expr: &'t Expr, env: &Env, value: &Value, state: Truth) -> Found {
+    fn follow_node(&mut self, expr: &'t Expr, place: &Place, value: &Value, state: Truth) -> Found {
         let Expr::Op(node) = expr else {
             return Ok(());
         };
         match (node.opcode, &node.payload) {
             (_, Payload::BlockValue { items, result }) => {
-                let mut env = env.clone();
+                let mut place = place.clone();
                 for item in items {
                     let Ok((id, rhs)) = block_item(item) else {
                         return Ok(());
                     };
-                    self.names.define(id, rhs);
-                    let Ok(bound) = self.eval(rhs, &mut env)? else {
+                    let Ok(bound) = self.eval(rhs, &place)? else {
                         return Ok(());
                     };
-                    env.insert(id, bound);
+                    if self.bind(&mut place, id, rhs, bound)?.is_err() {
+                        return Ok(());
+                    }
                 }
-                self.follow(result, &env, value)
+                self.follow(result, &place, value)
             }
-            (_, Payload::ValUse { id }) => match self.names.definition(*id) {
-                Some(definition) => self.follow(definition, env, value),
+            (_, Payload::ValUse { id }) => match self.definition(*id, place) {
+                Some((definition, defined_at)) => self.follow(definition, &defined_at, value),
                 None => Ok(()),
             },
             (0x95, Payload::Three(condition, then, other)) => {
-                let Ok(Value::Bool(taken)) = self.eval(condition, &mut env.clone())? else {
+                let Ok(Value::Bool(taken)) = self.eval(condition, place)? else {
                     return Ok(());
                 };
-                let step = format!("because ({}) is {taken}", self.text(condition).0);
+                let step = format!("because ({}) is {taken}", self.text(condition, place).0);
                 let branch = if taken { then } else { other };
-                self.within(step, |s| s.follow(branch, env, value))
+                self.within(step, |s| s.follow(branch, place, value))
             }
             (0xD1, Payload::One(inner)) => {
-                let Ok(value) = self.eval(inner, &mut env.clone())? else {
+                let Ok(value) = self.eval(inner, place)? else {
                     return Ok(());
                 };
-                self.follow(inner, env, &value)
+                self.follow(inner, place, &value)
             }
-            (0x96, Payload::One(list)) => match self.items_of(list) {
-                Some(items) => self.follow_all(&items, env, state),
+            (0x96, Payload::One(list)) => match self.items_of(list, place) {
+                Some((items, place)) => self.follow_all(&items, &place, state),
                 None => Ok(()),
             },
             (0xEA, Payload::SigmaCollection { items }) => {
-                self.follow_all(&items.iter().collect::<Vec<_>>(), env, state)
+                self.follow_all(&items.iter().collect::<Vec<_>>(), place, state)
             }
-            (0xED, Payload::Two(left, right)) => self.follow_all(&[left, right], env, state),
-            (0x97, Payload::One(list)) => match self.items_of(list) {
-                Some(items) => self.follow_any(&items, env, "alternative"),
+            (0xED, Payload::Two(left, right)) => self.follow_all(&[left, right], place, state),
+            (0x97, Payload::One(list)) => match self.items_of(list, place) {
+                Some((items, place)) => self.follow_any(&items, &place, "alternative"),
                 None => Ok(()),
             },
             (0xEB, Payload::SigmaCollection { items }) => {
-                self.follow_any(&items.iter().collect::<Vec<_>>(), env, "alternative")
+                self.follow_any(&items.iter().collect::<Vec<_>>(), place, "alternative")
             }
             (0xEC, Payload::Two(left, right)) => {
                 let mut items = Vec::new();
                 flatten_or(left, &mut items);
                 flatten_or(right, &mut items);
-                self.follow_any(&items, env, "alternative")
+                self.follow_any(&items, place, "alternative")
             }
             (0x98, Payload::Two(needed, list)) => {
-                let needed = match self.eval(needed, &mut env.clone())? {
+                let needed = match self.eval(needed, place)? {
                     Ok(value) => value_text(&value, self.ctx),
                     Err(_) => return Ok(()),
                 };
-                match self.items_of(list) {
-                    Some(items) => {
-                        self.follow_any(&items, env, &format!("atLeast({needed}), member"))
+                match self.items_of(list, place) {
+                    Some((items, place)) => {
+                        self.follow_any(&items, &place, &format!("atLeast({needed}), member"))
                     }
                     None => Ok(()),
                 }
             }
             (_, Payload::FuncApply { func, args }) => {
-                let Some((params, body)) = self.function(func) else {
+                let (Ok(Some(callee)), [arg]) = (self.callee(func, place)?, args.as_slice()) else {
                     return Ok(());
                 };
-                let Ok(call_env) = self.bind_args(params, args, env)? else {
+                let Ok(value_of_arg) = self.eval(arg, place)? else {
                     return Ok(());
                 };
-                self.follow(body, &call_env, value)
+                let name = self.short_name(arg, place);
+                match self.enter(&callee, value_of_arg, |_, _| Meaning::Parameter(name)) {
+                    Ok(inside) => self.follow(callee.body, &inside, value),
+                    Err(_) => Ok(()),
+                }
             }
             (0xAF, Payload::Two(list, func)) => {
-                self.each_element(list, func, env, "element", |s, body, env, step, _| {
-                    let Ok(value) = s.eval(body, &mut env.clone())? else {
+                self.each_element(list, func, place, |s, callee, inside, step, _| {
+                    let Ok(value) = s.eval(callee.body, inside)? else {
                         return Ok(false);
                     };
                     if truth(&value) != Some(Truth::False) {
                         return Ok(true);
                     }
-                    s.within(step, |s| s.follow(body, env, &value))?;
+                    s.within(step, |s| s.follow(callee.body, inside, &value))?;
                     Ok(false)
                 })
             }
             (0xAE, Payload::Two(list, func)) => {
-                self.each_element(list, func, env, "element", |s, body, env, step, len| {
+                self.each_element(list, func, place, |s, callee, inside, step, len| {
                     if len > MAX_EXISTS_ITEMS {
                         return Ok(false);
                     }
-                    let Ok(value) = s.eval(body, &mut env.clone())? else {
+                    let Ok(value) = s.eval(callee.body, inside)? else {
                         return Ok(false);
                     };
-                    s.within(format!("exists, {step}"), |s| s.follow(body, env, &value))?;
+                    s.within(format!("exists, {step}"), |s| {
+                        s.follow(callee.body, inside, &value)
+                    })?;
                     Ok(true)
                 })
             }
@@ -446,70 +553,62 @@ impl<'t> Search<'_, 't> {
     }
 
     /// Every part has to hold.
-    fn follow_all(&mut self, items: &[&'t Expr], env: &Env, state: Truth) -> Found {
+    fn follow_all(&mut self, items: &[&'t Expr], place: &Place, state: Truth) -> Found {
         for item in items {
             // A lazy `&&` may guard its right side, which can fail then.
-            let Ok(value) = self.eval(item, &mut env.clone())? else {
+            let Ok(value) = self.eval(item, place)? else {
                 continue;
             };
             if truth(&value) == Some(state) {
-                self.follow(item, env, &value)?;
+                self.follow(item, place, &value)?;
             }
         }
         Ok(())
     }
 
     /// One part, or some of them, would be enough.
-    fn follow_any(&mut self, items: &[&'t Expr], env: &Env, name: &str) -> Found {
+    fn follow_any(&mut self, items: &[&'t Expr], place: &Place, name: &str) -> Found {
         for (i, item) in items.iter().enumerate() {
-            let Ok(value) = self.eval(item, &mut env.clone())? else {
+            let Ok(value) = self.eval(item, place)? else {
                 continue;
             };
             let step = format!("{name} {} of {}", i + 1, items.len());
-            self.within(step, |s| s.follow(item, env, &value))?;
+            self.within(step, |s| s.follow(item, place, &value))?;
         }
         Ok(())
     }
 
-    /// The items of a collection written out in the script.
-    fn items_of(&self, list: &'t Expr) -> Option<Vec<&'t Expr>> {
-        let Expr::Op(IrNode { payload, .. }) = list else {
-            return None;
-        };
-        match payload {
-            Payload::ConcreteCollection { items, .. } => Some(items.iter().collect()),
-            Payload::ValUse { id } => {
-                let definition = self.names.definition(*id)?;
-                // One step is enough: the compiler does not chain names.
-                match definition {
-                    Expr::Op(IrNode {
-                        payload: Payload::ConcreteCollection { items, .. },
-                        ..
-                    }) => Some(items.iter().collect()),
-                    _ => None,
-                }
-            }
+    /// The right side of the `val` that variable `id` is, and the place at which
+    /// it was evaluated.
+    fn definition(&self, id: u32, place: &Place) -> Option<(&'t Expr, Place)> {
+        let (rhs, defined_at) = self.names.definition(&place.names, id)?;
+        Some((rhs, defined_at.clone()))
+    }
+
+    /// The items of a collection written out in the script, and the place at
+    /// which it is.
+    fn items_of(&self, list: &'t Expr, place: &Place) -> Option<(Vec<&'t Expr>, Place)> {
+        let written = |expr: &'t Expr| match expr {
+            Expr::Op(IrNode {
+                payload: Payload::ConcreteCollection { items, .. },
+                ..
+            }) => Some(items.iter().collect()),
             _ => None,
+        };
+        if let Expr::Op(IrNode {
+            payload: Payload::ValUse { id },
+            ..
+        }) = list
+        {
+            // One step is enough: the compiler does not chain names.
+            let (definition, defined_at) = self.definition(*id, place)?;
+            return Some((written(definition)?, defined_at));
         }
+        Some((written(list)?, place.clone()))
     }
 
-    fn function(&self, func: &'t Expr) -> Option<(&'t Params, &'t Expr)> {
-        let mut expr = func;
-        for _ in 0..4 {
-            let Expr::Op(IrNode { payload, .. }) = expr else {
-                return None;
-            };
-            match payload {
-                Payload::FuncValue { args, body } => return Some((args, body)),
-                Payload::ValUse { id } => expr = self.names.definition(*id)?,
-                _ => return None,
-            }
-        }
-        None
-    }
-
-    fn short_name(&self, expr: &Expr) -> Option<String> {
-        let (text, named) = self.text(expr);
+    fn short_name(&self, expr: &Expr, place: &Place) -> Option<String> {
+        let (text, named) = self.text(expr, place);
         let short = text.chars().count() <= 60 && named.is_empty() && !text.contains('…');
         short.then(|| {
             if text.contains(' ') {
@@ -520,271 +619,375 @@ impl<'t> Search<'_, 't> {
         })
     }
 
-    /// The environment of a call, or the argument that failed.
-    #[allow(clippy::type_complexity)]
-    fn bind_args(
-        &mut self,
-        params: &Params,
-        args: &'t [Expr],
-        env: &Env,
-    ) -> Result<Result<Env, (&'t Expr, EvalError)>, NotExplained> {
-        let mut call_env = env.clone();
-        let mut names = Vec::new();
-        for ((id, _), arg) in params.iter().zip(args) {
-            match self.eval(arg, &mut env.clone())? {
-                Ok(value) => call_env.insert(*id, value),
-                Err(error) => return Ok(Err((arg, error))),
-            };
-            names.push((*id, self.short_name(arg)));
-        }
-        for (id, name) in names {
-            self.names.name_arg(id, name);
-        }
-        Ok(Ok(call_env))
-    }
-
-    /// Run `look` on the body of `func` for the elements of `list` until it
-    /// says to stop.
+    /// Run `look` at the place of each call of `func` for the elements of
+    /// `list`, in order, until it says to stop or a call takes no such element.
     fn each_element(
         &mut self,
         list: &'t Expr,
         func: &'t Expr,
-        env: &Env,
-        word: &str,
-        mut look: impl FnMut(&mut Self, &'t Expr, &Env, String, usize) -> Result<bool, NotExplained>,
+        place: &Place,
+        mut look: impl FnMut(
+            &mut Self,
+            &Callee<'t>,
+            &Place,
+            String,
+            usize,
+        ) -> Result<bool, NotExplained>,
     ) -> Found {
-        let Some((params, body)) = self.function(func) else {
+        let Ok(coll) = self.eval(list, place)? else {
             return Ok(());
         };
-        let Some((id, _)) = params.first() else {
-            return Ok(());
-        };
-        let Ok(coll) = self.eval(list, &mut env.clone())? else {
-            return Ok(());
-        };
-        let Ok((_, elements)) = Elements::of(coll.clone(), self.ctx) else {
+        let Ok(Some(callee)) = self.callee(func, place)? else {
             return Ok(());
         };
         let len = super::cost::collection_len(&coll, self.ctx);
-        let name = self.short_name(list);
+        let Ok((_, elements)) = Elements::of(coll, self.ctx) else {
+            return Ok(());
+        };
+        let name = self.short_name(list, place);
         for (i, element) in elements.enumerate() {
-            if self.elements_left == 0 {
-                return Err(NotExplained::Budget);
-            }
-            self.elements_left -= 1;
-            let mut env = env.clone();
-            env.insert(*id, element);
-            let before = self
-                .names
-                .name_arg(*id, name.as_ref().map(|name| format!("{name}({i})")));
-            let step = format!("{word} {i} of {len}");
-            let go_on = look(self, body, &env, step, len);
-            self.names.name_arg(*id, before);
-            if !go_on? {
+            self.take_element()?;
+            let name = name.as_ref().map(|name| format!("{name}({i})"));
+            let go_on = self.scoped(|s| {
+                match s.enter(&callee, element, |_, _| Meaning::Parameter(name)) {
+                    Ok(inside) => look(s, &callee, &inside, format!("element {i} of {len}"), len),
+                    Err(_) => Ok(false),
+                }
+            })?;
+            if !go_on {
                 break;
             }
         }
         Ok(())
     }
 
+    fn take_element(&mut self) -> Found {
+        self.elements_left = self
+            .elements_left
+            .checked_sub(1)
+            .ok_or(NotExplained::Budget)?;
+        Ok(())
+    }
+
     /// The values of the parts of `expr` that do not say their own value.
-    fn values(&mut self, expr: &Expr, env: &Env) -> Result<Vec<(String, String)>, NotExplained> {
+    fn values(
+        &mut self,
+        expr: &Expr,
+        place: &Place,
+    ) -> Result<Vec<(String, String)>, NotExplained> {
         let Expr::Op(node) = expr else {
             return Ok(Vec::new());
         };
         // `!(a == b)`: the sides say more than the comparison.
         if let (0xEF, Payload::One(inner)) = (node.opcode, &node.payload) {
-            return self.values(inner, env);
+            return self.values(inner, place);
         }
         let mut values = Vec::new();
         for part in strict_children_of(&node.payload).into_iter().take(4) {
             if is_constant(part) || says_itself(part) {
                 continue;
             }
-            if let Ok(value) = self.eval(part, &mut env.clone())? {
+            if let Ok(value) = self.eval(part, place)? {
                 if matches!(value, Value::Func(_)) {
                     continue;
                 }
                 let value = value_text(&value, self.ctx);
-                values.push((self.text(part).0, value));
+                values.push((self.text(part, place).0, value));
             }
         }
         Ok(values)
     }
 
-    /// Say what the names in a text stand for.
-    fn add_named(&mut self, named: &[u32], env: &Env, values: &mut Vec<(String, String)>) {
+    /// Say what the names in `text` stand for.
+    fn add_named(
+        &self,
+        text: &str,
+        named: &[u32],
+        place: &Place,
+        values: &mut Vec<(String, String)>,
+    ) {
         for id in named.iter().take(4) {
-            let name = format!("v{id}");
-            let Some(value) = env.get(id).map(|v| value_text(v, self.ctx)) else {
-                continue;
-            };
-            values.retain(|(expression, _)| *expression != name);
-            let meaning = self
-                .names
-                .definition(*id)
-                .map(|definition| shorten(&self.text(definition).0, 120));
-            let expression = match meaning {
-                Some(meaning) if meaning != name => format!("{name} = {meaning}"),
-                _ => name,
-            };
-            values.push((expression, value));
+            for (name, value) in self.names.values_in(text, *id, place) {
+                let value = value_text(&value, self.ctx);
+                values.retain(|(expression, _)| *expression != name);
+                let expression = match self.meaning(*id, place) {
+                    Some(meaning) if meaning != name => format!("{name} = {meaning}"),
+                    _ => name,
+                };
+                values.push((expression, value));
+            }
         }
     }
 
-    fn report_false(&mut self, expr: &Expr, env: &Env) -> Found {
-        let (text, named) = self.text(expr);
-        let mut values = self.values(expr, env)?;
-        self.add_named(&named, env, &mut values);
-        if is_constant(expr) {
-            self.report(
-                text,
-                values,
-                Some("the script says false here whatever the transaction is".into()),
-            );
-            return Ok(());
+    /// The definition of variable `id` as text, if the names in it mean at
+    /// `place` what they mean there.
+    fn meaning(&self, id: u32, place: &Place) -> Option<String> {
+        let (rhs, defined_at) = self.names.definition(&place.names, id)?;
+        let (text, named) = self.text(rhs, defined_at);
+        let same = |id: &u32| defined_at.names.agrees(&place.names, *id);
+        named.iter().all(same).then(|| shorten(&text, 120))
+    }
+
+    fn report_false(&mut self, expr: &Expr, place: &Place) -> Found {
+        // What is quoted must be false on its own, too.
+        match self.eval(expr, place)? {
+            Ok(value) if truth(&value) == Some(Truth::False) => {}
+            _ => return Err(NotExplained::Differs),
         }
-        self.report(text, values, None);
+        let (text, named) = self.text(expr, place);
+        let mut values = self.values(expr, place)?;
+        self.add_named(&text, &named, place, &mut values);
+        let always = "the script says false here whatever the transaction is";
+        let error = is_constant(expr).then(|| always.to_owned());
+        self.report(text, values, error);
         Ok(())
     }
 
+    /// If `part` fails at `place`, find the smallest part of it that does.
+    fn descend(&mut self, part: &'t Expr, place: &Place) -> Result<bool, NotExplained> {
+        match self.eval(part, place)? {
+            Err(error) => self.find_failure(part, place, &error).map(|()| true),
+            Ok(_) => Ok(false),
+        }
+    }
+
     /// Find the smallest part of `expr` that fails, given that it fails with
-    /// `error` in `env`.
-    fn find_failure(&mut self, expr: &'t Expr, env: &Env, error: &EvalError) -> Found {
+    /// `error` at `place`. The parts are tried in the interpreter's order, and
+    /// one that it leaves out is not tried.
+    fn find_failure(&mut self, expr: &'t Expr, place: &Place, error: &EvalError) -> Found {
         self.level += 1;
         if self.level > MAX_LEVEL {
             return Err(NotExplained::TooDeep);
         }
+        if self.failure != Some(error.to_string().as_str()) {
+            return Err(NotExplained::Differs);
+        }
+        let found = self.scoped(|s| s.failing_part(expr, place))?;
+        if !found {
+            let reason = self.known_failure(expr, place)?;
+            self.report_failure(expr, place, error, reason)?;
+        }
+        Ok(())
+    }
+
+    /// Look for a failing part of `expr`; `false` if `expr` fails itself.
+    fn failing_part(&mut self, expr: &'t Expr, place: &Place) -> Result<bool, NotExplained> {
         let Expr::Op(node) = expr else {
-            return self.report_failure(expr, env, error);
+            return Ok(false);
         };
         match (node.opcode, &node.payload) {
             (_, Payload::BlockValue { items, result }) => {
-                let mut env = env.clone();
+                let mut place = place.clone();
                 for item in items {
                     let Ok((id, rhs)) = block_item(item) else {
-                        return self.report_failure(expr, &env, error);
+                        return Ok(false);
                     };
-                    match self.eval(rhs, &mut env)? {
-                        Ok(value) => {
-                            self.names.define(id, rhs);
-                            env.insert(id, value);
+                    let value = match self.eval(rhs, &place)? {
+                        Ok(value) => value,
+                        Err(error) => {
+                            return self.find_failure(rhs, &place, &error).map(|()| true);
                         }
-                        Err(error) => return self.find_failure(rhs, &env, &error),
+                    };
+                    let defined_at = place.clone();
+                    if let Err(error) = self.bind(&mut place, id, rhs, value)? {
+                        // The right side has a value, but no `val` can hold it.
+                        self.report_failure(rhs, &defined_at, &error, None)?;
+                        return Ok(true);
                     }
                 }
-                self.find_failure(result, &env, error)
+                self.descend(result, &place)
             }
-            (0x95, Payload::Three(condition, then, other)) => {
-                match self.eval(condition, &mut env.clone())? {
-                    Err(error) => self.find_failure(condition, env, &error),
-                    Ok(Value::Bool(taken)) => {
-                        let step = format!("because ({}) is {taken}", self.text(condition).0);
-                        let branch = if taken { then } else { other };
-                        self.within(step, |s| s.find_failure(branch, env, error))
-                    }
-                    Ok(_) => self.report_failure(expr, env, error),
+            (0x95, Payload::Three(condition, then, other)) => match self.eval(condition, place)? {
+                Err(error) => self.find_failure(condition, place, &error).map(|()| true),
+                Ok(Value::Bool(taken)) => {
+                    let step = format!("because ({}) is {taken}", self.text(condition, place).0);
+                    let branch = if taken { then } else { other };
+                    self.path.push(step);
+                    let found = self.descend(branch, place);
+                    self.path.pop();
+                    found
                 }
-            }
-            (0xEC | 0xED, Payload::Two(left, right)) => match self.eval(left, &mut env.clone())? {
-                Err(error) => self.find_failure(left, env, &error),
-                Ok(_) => self.find_failure(right, env, error),
+                Ok(_) => Ok(false),
             },
             (_, Payload::FuncApply { func, args }) => {
-                let Some((params, body)) = self.function(func) else {
-                    return self.report_failure(expr, env, error);
+                if self.descend(func, place)? {
+                    return Ok(true);
+                }
+                // A function takes one argument; it refuses more before it
+                // evaluates them.
+                let [arg] = args.as_slice() else {
+                    return Ok(false);
                 };
-                match self.bind_args(params, args, env)? {
-                    Err((arg, error)) => self.find_failure(arg, env, &error),
-                    Ok(call_env) => match self.eval(body, &mut call_env.clone())? {
-                        Err(error) => self.find_failure(body, &call_env, &error),
-                        Ok(_) => self.report_failure(expr, env, error),
-                    },
+                let value = match self.eval(arg, place)? {
+                    Ok(value) => value,
+                    Err(error) => {
+                        return self.find_failure(arg, place, &error).map(|()| true);
+                    }
+                };
+                let Ok(Some(callee)) = self.callee(func, place)? else {
+                    return Ok(false);
+                };
+                let name = self.short_name(arg, place);
+                match self.enter(&callee, value, |_, _| Meaning::Parameter(name)) {
+                    Ok(inside) => self.descend(callee.body, &inside),
+                    Err(_) => Ok(false),
                 }
             }
             (0xAD | 0xAE | 0xAF | 0xB5, Payload::Two(list, func)) => {
-                if let Err(error) = self.eval(list, &mut env.clone())? {
-                    return self.find_failure(list, env, &error);
+                if self.descend(list, place)? || self.descend(func, place)? {
+                    return Ok(true);
                 }
-                let before = self.found.conditions.len();
-                self.each_element(list, func, env, "element", |s, body, env, step, _| match s
-                    .eval(body, &mut env.clone())?
-                {
-                    Err(error) => {
-                        s.within(step, |s| s.find_failure(body, env, &error))?;
-                        Ok(false)
-                    }
-                    Ok(_) => Ok(true),
-                })?;
-                if self.found.conditions.len() == before {
-                    return self.report_failure(expr, env, error);
-                }
-                Ok(())
-            }
-            (0xB0, Payload::Three(list, zero, func)) => {
-                for part in [list, zero] {
-                    if let Err(error) = self.eval(part, &mut env.clone())? {
-                        return self.find_failure(part, env, &error);
-                    }
-                }
-                let Ok(mut acc) = self.eval(zero, &mut env.clone())? else {
-                    return self.report_failure(expr, env, error);
-                };
-                let Some((id, _)) = self.function(func).and_then(|(params, _)| params.first())
-                else {
-                    return self.report_failure(expr, env, error);
-                };
-                let id = *id;
-                let before = self.found.conditions.len();
-                self.each_element(list, func, env, "element", |s, body, env, step, _| {
-                    let mut env = env.clone();
-                    let element = env.get(&id).cloned().unwrap_or(Value::Unit);
-                    env.insert(id, Value::Tuple(vec![acc.clone(), element].into()));
-                    let element = s.names.name_arg(id, None);
-                    s.names.name_folded(id, element);
-                    match s.eval(body, &mut env.clone())? {
+                let mut found = false;
+                self.each_element(list, func, place, |s, callee, inside, step, _| {
+                    match s.eval(callee.body, inside)? {
                         Err(error) => {
-                            s.within(format!("fold, {step}"), |s| {
-                                s.find_failure(body, &env, &error)
-                            })?;
+                            found = true;
+                            s.within(step, |s| s.find_failure(callee.body, inside, &error))?;
                             Ok(false)
                         }
-                        Ok(value) => {
-                            acc = value;
-                            Ok(true)
-                        }
+                        Ok(value) => Ok(s.returned(callee, value).is_ok()),
                     }
                 })?;
-                if self.found.conditions.len() == before {
-                    return self.report_failure(expr, env, error);
-                }
-                Ok(())
+                Ok(found)
             }
-            (_, payload) => {
-                for part in strict_children_of(payload) {
-                    if let Err(error) = self.eval(part, &mut env.clone())? {
-                        return self.find_failure(part, env, &error);
+            (0xB0, Payload::Three(list, zero, func)) => {
+                for part in [list, zero, func] {
+                    if self.descend(part, place)? {
+                        return Ok(true);
                     }
                 }
-                self.report_failure(expr, env, error)
+                self.failing_fold(list, zero, func, place)
+            }
+            (
+                _,
+                Payload::ByIndex {
+                    input,
+                    index,
+                    default,
+                },
+            ) => {
+                if self.descend(input, place)? || self.descend(index, place)? {
+                    return Ok(true);
+                }
+                let Some(default) = default else {
+                    return Ok(false);
+                };
+                // Before version 3 a default is evaluated in any case.
+                let used =
+                    !self.ctx.is_v3_ergo_tree() || self.outside(input, index, place)?.is_some();
+                Ok(used && self.descend(default, place)?)
+            }
+            (0xE5, Payload::Two(option, default)) => {
+                if self.descend(option, place)? {
+                    return Ok(true);
+                }
+                let used = !self.ctx.is_v3_ergo_tree()
+                    || matches!(self.eval(option, place)?, Ok(Value::Opt(None)));
+                Ok(used && self.descend(default, place)?)
+            }
+            // The right side of `&&` and `||` fails only if it is evaluated:
+            // the left side did not fail, and it decides nothing.
+            (_, payload) => {
+                for part in strict_children_of(payload) {
+                    if self.descend(part, place)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
             }
         }
     }
 
-    fn report_failure(&mut self, expr: &Expr, env: &Env, error: &EvalError) -> Found {
-        let (text, named) = self.text(expr);
-        let mut values = self.values(expr, env)?;
-        self.add_named(&named, env, &mut values);
-        let reason = match self.known_failure(expr, env)? {
-            Some(reason) => reason,
-            None => shorten(&error.to_string(), 300),
+    fn failing_fold(
+        &mut self,
+        list: &'t Expr,
+        zero: &'t Expr,
+        func: &'t Expr,
+        place: &Place,
+    ) -> Result<bool, NotExplained> {
+        let (Ok(coll), Ok(mut so_far)) = (self.eval(list, place)?, self.eval(zero, place)?) else {
+            return Ok(false);
         };
+        let Ok(Some(callee)) = self.callee(func, place)? else {
+            return Ok(false);
+        };
+        let len = super::cost::collection_len(&coll, self.ctx);
+        let Ok((_, elements)) = Elements::of(coll, self.ctx) else {
+            return Ok(false);
+        };
+        let name = self.short_name(list, place);
+        for (i, element) in elements.enumerate() {
+            self.take_element()?;
+            let open = self.names.len();
+            let arg = Value::Tuple(vec![so_far, element].into());
+            let element = name.as_ref().map(|name| format!("{name}({i})"));
+            let inside = self.enter(&callee, arg, |names, id| Meaning::Folded {
+                element,
+                so_far: names.so_far(id),
+            });
+            let Ok(inside) = inside else {
+                return Ok(false);
+            };
+            match self.eval(callee.body, &inside)? {
+                Err(error) => {
+                    let step = format!("fold, element {i} of {len}");
+                    self.within(step, |s| s.find_failure(callee.body, &inside, &error))?;
+                    return Ok(true);
+                }
+                Ok(value) => match self.returned(&callee, value) {
+                    Ok(value) => so_far = value,
+                    Err(_) => return Ok(false),
+                },
+            }
+            self.names.truncate(open);
+        }
+        Ok(false)
+    }
+
+    /// Say that `expr` fails with `error`, in the words of `reason` if there are.
+    fn report_failure(
+        &mut self,
+        expr: &Expr,
+        place: &Place,
+        error: &EvalError,
+        reason: Option<String>,
+    ) -> Found {
+        let error = error.to_string();
+        if self.failure != Some(error.as_str()) {
+            return Err(NotExplained::Differs);
+        }
+        let (text, named) = self.text(expr, place);
+        let mut values = self.values(expr, place)?;
+        self.add_named(&text, &named, place, &mut values);
+        let reason = reason.unwrap_or_else(|| shorten(&error, 300));
         self.report(text, values, Some(reason));
         Ok(())
     }
 
-    /// A plain sentence for the failures contract authors meet most.
-    fn known_failure(&mut self, expr: &Expr, env: &Env) -> Result<Option<String>, NotExplained> {
+    /// The index and the length of the collection, if the index is outside.
+    fn outside(
+        &mut self,
+        input: &Expr,
+        index: &Expr,
+        place: &Place,
+    ) -> Result<Option<(i32, usize)>, NotExplained> {
+        let (Ok(coll), Ok(Value::Int(index))) =
+            (self.eval(input, place)?, self.eval(index, place)?)
+        else {
+            return Ok(None);
+        };
+        let len = super::cost::collection_len(&coll, self.ctx);
+        let outside = usize::try_from(index).map_or(true, |i| i >= len);
+        Ok(outside.then_some((index, len)))
+    }
+
+    /// A plain sentence for the failures contract authors meet most. The parts
+    /// of `expr` did not fail.
+    fn known_failure(
+        &mut self,
+        expr: &Expr,
+        place: &Place,
+    ) -> Result<Option<String>, NotExplained> {
         let Expr::Op(node) = expr else {
             return Ok(None);
         };
@@ -797,11 +1000,17 @@ impl<'t> Search<'_, 't> {
         };
         Ok(match (node.opcode, &node.payload) {
             (0xE4, Payload::One(option)) => {
+                if !matches!(self.eval(option, place)?, Ok(Value::Opt(None))) {
+                    return Ok(None);
+                }
                 let what = match &**option {
                     Expr::Op(IrNode {
                         payload: Payload::ExtractRegisterAs { input, reg_id, .. },
                         ..
-                    }) => format!("register R{reg_id} of {} is not set", self.box_name(input)),
+                    }) => format!(
+                        "register R{reg_id} of {} is not set",
+                        self.box_name(input, place)
+                    ),
                     Expr::Op(IrNode {
                         payload: Payload::GetVar { var_id, .. },
                         ..
@@ -811,7 +1020,7 @@ impl<'t> Search<'_, 't> {
                 Some(what)
             }
             (_, Payload::ExtractRegisterAs { input, reg_id, tpe }) => {
-                let Ok(value) = self.eval(input, &mut env.clone())? else {
+                let Ok(value) = self.eval(input, place)? else {
                     return Ok(None);
                 };
                 let stored = usize::from(*reg_id)
@@ -819,7 +1028,7 @@ impl<'t> Search<'_, 't> {
                     .zip(resolve_box(&value, self.ctx).ok())
                     .and_then(|(at, held)| held.registers.get(at)?.as_ref())
                     .map(|register| register.tpe.clone());
-                let name = self.box_name(input);
+                let name = self.box_name(input, place);
                 stored
                     .filter(|stored| stored != tpe)
                     .map(|stored| holds(format!("register R{reg_id} of {name}"), &stored, tpe))
@@ -830,40 +1039,43 @@ impl<'t> Search<'_, 't> {
                 .get(var_id)
                 .filter(|(stored, _)| stored != tpe)
                 .map(|(stored, _)| holds(format!("context variable {var_id}"), stored, tpe)),
-            (_, Payload::ByIndex { input, index, .. }) => {
-                let coll = self.eval(input, &mut env.clone())?;
-                let index = self.eval(index, &mut env.clone())?;
-                match (coll, index) {
-                    (Ok(coll), Ok(Value::Int(index))) => {
-                        let len = super::cost::collection_len(&coll, self.ctx);
-                        let outside = usize::try_from(index).map_or(true, |i| i >= len);
-                        outside.then(|| match len {
-                            0 => format!("there is no element {index}, the collection is empty"),
-                            1 => format!("there is no element {index}, the collection has 1"),
-                            _ => format!("there is no element {index}, the collection has {len}"),
-                        })
-                    }
-                    _ => None,
-                }
-            }
+            (
+                _,
+                Payload::ByIndex {
+                    input,
+                    index,
+                    default: None,
+                },
+            ) => self
+                .outside(input, index, place)?
+                .map(|(index, len)| match len {
+                    0 => format!("there is no element {index}, the collection is empty"),
+                    1 => format!("there is no element {index}, the collection has 1"),
+                    _ => format!("there is no element {index}, the collection has {len}"),
+                }),
             (_, Payload::DeserializeContext { id, .. }) if !self.ctx.extension.contains_key(id) => {
                 Some(format!("context variable {id} of this input is not set"))
             }
-            (0x9D | 0x9E, Payload::Two(_, divisor)) => {
-                match self.eval(divisor, &mut env.clone())? {
-                    Ok(Value::Byte(0) | Value::Short(0) | Value::Int(0) | Value::Long(0)) => {
-                        Some("division by zero".to_owned())
-                    }
-                    _ => None,
+            (0x9D | 0x9E, Payload::Two(_, divisor)) => match self.eval(divisor, place)? {
+                Ok(Value::Byte(0) | Value::Short(0) | Value::Int(0) | Value::Long(0)) => {
+                    Some("division by zero".to_owned())
                 }
-            }
+                _ => None,
+            },
             _ => None,
         })
     }
 
-    fn box_name(&self, input: &Expr) -> String {
-        self.short_name(input)
+    fn box_name(&self, input: &Expr, place: &Place) -> String {
+        self.short_name(input, place)
             .unwrap_or_else(|| "the box".to_owned())
+    }
+}
+
+fn within_bounds<T>(result: Result<T, EvalError>) -> Evaluated<T> {
+    match result {
+        Err(error) if is_bound(&error) => Err(NotExplained::Budget),
+        result => Ok(result),
     }
 }
 
@@ -891,3 +1103,6 @@ fn says_itself(expr: &Expr) -> bool {
         })
     )
 }
+
+#[cfg(test)]
+mod tests;

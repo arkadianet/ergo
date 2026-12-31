@@ -78,7 +78,7 @@ mod sign;
 pub mod submit;
 mod sweep;
 
-pub use admin::{AttemptJournal, AttemptRecord, UnlockThrottle};
+pub use admin::{AttemptJournal, AttemptRecord, StatusReader, UnlockThrottle};
 pub use chain::{
     map_chain_error, ChainAccessError, MempoolCandidate, SigningView, StoreCursorChain,
     WalletChainAccess,
@@ -90,6 +90,7 @@ pub use nonce_custody::{NonceBinding, NonceCustody, NonceRefusal, NONCE_HANDLE_P
 pub use rescan::{
     recover_interrupted_rescan, BeginRescanError, RescanCoordinator, RescanJob, WalletRescanGuard,
 };
+pub use send::named_boxes;
 pub(crate) use submit::map_send_error;
 pub use submit::{map_submit_error, TxSubmitError, TxSubmitter};
 

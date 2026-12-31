@@ -40,6 +40,50 @@ impl IndexerStore {
     }
 }
 
+/// The list of one owner: the entries of its head and the way to its spills.
+struct History<'a> {
+    txn: &'a ReadTransaction,
+    id: Digest32,
+    spill_parent: Digest32,
+    kind: SpillParentKind,
+    tx_entries: bool,
+    head: Vec<i64>,
+    count: i32,
+}
+
+impl History<'_> {
+    fn spill(&self, seg_num: i32) -> Result<Vec<i64>, IndexerError> {
+        let spill = match self.kind {
+            SpillParentKind::Address if self.tx_entries => segment::read_spill_in::<AddressSpills>(
+                self.txn,
+                &tx_segment_id(&self.spill_parent, seg_num),
+            )?,
+            SpillParentKind::Address => segment::read_spill_in::<AddressSpills>(
+                self.txn,
+                &AddressSpills::box_key(&self.spill_parent, seg_num),
+            )?,
+            SpillParentKind::Template => segment::read_spill_in::<TemplateSpills>(
+                self.txn,
+                &TemplateSpills::box_key(&self.spill_parent, seg_num),
+            )?,
+            SpillParentKind::Token => segment::read_spill_in::<TokenSpills>(
+                self.txn,
+                &TokenSpills::box_key(&self.spill_parent, seg_num),
+            )?,
+        };
+        let spill = spill.ok_or_else(|| IndexerError::SpillMissingFromParent {
+            parent_id: hex::encode(self.id.as_bytes()),
+            seg_num,
+            parent_kind: self.kind,
+        })?;
+        Ok(if self.tx_entries {
+            spill.txs
+        } else {
+            spill.boxes
+        })
+    }
+}
+
 impl PageReader {
     pub(crate) fn read_meta(&self) -> Result<super::IndexerMeta, IndexerError> {
         super::meta::read_meta(&self.txn)
@@ -55,14 +99,8 @@ impl PageReader {
         self.entries_with_budget(owner, page, dir, unspent, u32::MAX)
     }
 
-    pub(crate) fn entries_with_budget(
-        &self,
-        owner: PageOwner,
-        page: Page,
-        dir: SortDir,
-        unspent: bool,
-        max_scan_rows: u32,
-    ) -> Result<Option<Vec<i64>>, IndexerError> {
+    /// The entries and segments of `owner`, `None` when it has none.
+    fn history(&self, owner: PageOwner) -> Result<Option<History<'_>>, IndexerError> {
         let (id, spill_parent, kind, head, tx_entries) = match owner {
             PageOwner::AddressBoxes(id) | PageOwner::AddressTxs(id) => {
                 let Some(rec) = address::read_address_in(&self.txn, &id)? else {
@@ -89,48 +127,68 @@ impl PageReader {
                 (id, id, SpillParentKind::Token, rec.segment, false)
             }
         };
-        let (head_entries, count) = if tx_entries {
-            (&head.txs, head.tx_segment_count)
+        let (head, count) = if tx_entries {
+            (head.txs, head.tx_segment_count)
         } else {
-            (&head.boxes, head.box_segment_count)
+            (head.boxes, head.box_segment_count)
+        };
+        Ok(Some(History {
+            txn: &self.txn,
+            id,
+            spill_parent,
+            kind,
+            tx_entries,
+            head,
+            count,
+        }))
+    }
+
+    pub(crate) fn entries_with_budget(
+        &self,
+        owner: PageOwner,
+        page: Page,
+        dir: SortDir,
+        unspent: bool,
+        max_scan_rows: u32,
+    ) -> Result<Option<Vec<i64>>, IndexerError> {
+        let Some(history) = self.history(owner)? else {
+            return Ok(None);
         };
         collect_page_with_budget(
-            head_entries,
-            count,
+            &history.head,
+            history.count,
             page,
             dir,
             unspent,
             max_scan_rows,
-            |seg_num| {
-                let spill = match kind {
-                    SpillParentKind::Address if tx_entries => {
-                        segment::read_spill_in::<AddressSpills>(
-                            &self.txn,
-                            &tx_segment_id(&spill_parent, seg_num),
-                        )?
-                    }
-                    SpillParentKind::Address => segment::read_spill_in::<AddressSpills>(
-                        &self.txn,
-                        &AddressSpills::box_key(&spill_parent, seg_num),
-                    )?,
-                    SpillParentKind::Template => segment::read_spill_in::<TemplateSpills>(
-                        &self.txn,
-                        &TemplateSpills::box_key(&spill_parent, seg_num),
-                    )?,
-                    SpillParentKind::Token => segment::read_spill_in::<TokenSpills>(
-                        &self.txn,
-                        &TokenSpills::box_key(&spill_parent, seg_num),
-                    )?,
-                };
-                let spill = spill.ok_or_else(|| IndexerError::SpillMissingFromParent {
-                    parent_id: hex::encode(id.as_bytes()),
-                    seg_num,
-                    parent_kind: kind,
-                })?;
-                Ok(if tx_entries { spill.txs } else { spill.boxes })
-            },
+            |seg_num| history.spill(seg_num),
         )
         .map(Some)
+    }
+
+    /// Up to `limit` entries of `owner` after global index `after`.
+    pub(crate) fn entries_after(
+        &self,
+        owner: PageOwner,
+        after: Option<u64>,
+        limit: u32,
+        dir: SortDir,
+        unspent: bool,
+        max_scan_rows: u32,
+    ) -> Result<Found, IndexerError> {
+        let Some(history) = self.history(owner)? else {
+            return Ok(Found::default());
+        };
+        collect_after(
+            &history.head,
+            history.count,
+            after,
+            limit,
+            dir,
+            unspent,
+            max_scan_rows,
+            |seg_num| history.spill(seg_num),
+        )
     }
 
     pub(crate) fn read_numeric_box(&self, n: u64) -> Result<Option<BoxId>, IndexerError> {
@@ -261,6 +319,118 @@ fn collect_page_with_budget(
     Ok(result)
 }
 
+/// Entries of a part of a list, by global index.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Found {
+    pub entries: Vec<u64>,
+    /// Whether more entries follow the last one.
+    pub more: bool,
+    pub scanned: u32,
+}
+
+/// Entries of a list ascend, so the segment the next part starts in is found
+/// by halving, and only entries from there on are inspected. Of a list with
+/// `unspent`, spent ones are passed over, at most `max_scan_rows` in all.
+#[allow(clippy::too_many_arguments)]
+fn collect_after(
+    head: &[i64],
+    count: i32,
+    after: Option<u64>,
+    limit: u32,
+    dir: SortDir,
+    unspent: bool,
+    max_scan_rows: u32,
+    mut read_spill: impl FnMut(i32) -> Result<Vec<i64>, IndexerError>,
+) -> Result<Found, IndexerError> {
+    if count < 0 || head.len() > SEGMENT_THRESHOLD {
+        return Err(IndexerError::SegmentTopologyError {
+            detail: format!("invalid page head: {count} spills, {} entries", head.len()),
+        });
+    }
+    let mut found = Found::default();
+    if limit == 0 {
+        return Ok(found);
+    }
+    let mut segment = |seg: i32| -> Result<Cow<'_, [i64]>, IndexerError> {
+        if seg == count {
+            return Ok(Cow::Borrowed(head));
+        }
+        let entries = read_spill(seg)?;
+        if entries.len() != SEGMENT_THRESHOLD {
+            return Err(IndexerError::SegmentTopologyError {
+                detail: format!(
+                    "page spill {seg} has {} entries, expected {SEGMENT_THRESHOLD}",
+                    entries.len()
+                ),
+            });
+        }
+        Ok(Cow::Owned(entries))
+    };
+    let mut seg = match dir {
+        SortDir::Asc => 0,
+        SortDir::Desc => count,
+    };
+    let head_follows = |after: &u64| {
+        head.first()
+            .is_some_and(|entry| dir.follows(&entry.unsigned_abs(), after))
+    };
+    if let Some(after) = after.filter(|after| dir == SortDir::Asc || !head_follows(after)) {
+        // Spills below `low` lie on the near side of `after`, those from
+        // `high` on on the far side.
+        let (mut low, mut high) = (0, count);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            let entries = segment(middle)?;
+            let edge = match dir {
+                SortDir::Asc => entries.last(),
+                SortDir::Desc => entries.first(),
+            };
+            let follows = edge.is_some_and(|entry| dir.follows(&entry.unsigned_abs(), &after));
+            if follows == (dir == SortDir::Asc) {
+                high = middle;
+            } else {
+                low = middle + 1;
+            }
+        }
+        seg = match dir {
+            SortDir::Asc => low,
+            SortDir::Desc => low - 1,
+        };
+    }
+    let mut previous = None;
+    while (0..=count).contains(&seg) {
+        let entries = segment(seg)?;
+        for i in 0..entries.len() {
+            let entry = entries[match dir {
+                SortDir::Asc => i,
+                SortDir::Desc => entries.len() - 1 - i,
+            }];
+            let index = entry.unsigned_abs();
+            if after.is_some_and(|after| !dir.follows(&index, &after)) {
+                continue;
+            }
+            if unspent && found.scanned >= max_scan_rows {
+                return Err(IndexerError::ScanLimitExceeded);
+            }
+            found.scanned = found.scanned.saturating_add(1);
+            // The rule for spent boxes is that of `collect_page_with_budget`.
+            if (unspent && entry <= 0) || previous.replace(index) == Some(index) {
+                continue;
+            }
+            if found.entries.len() as u64 == u64::from(limit) {
+                found.more = true;
+                return Ok(found);
+            }
+            found.entries.push(index);
+        }
+        seg += match dir {
+            SortDir::Asc => 1,
+            SortDir::Desc => -1,
+        };
+    }
+    Ok(found)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -268,6 +438,70 @@ mod tests {
     use crate::segment::Segment;
     use crate::segment_id::{box_segment_id, token_unique_id};
     use crate::store::tables::{ADDRESS_SEGMENTS, INDEXED_ADDRESS, INDEXED_TX, NUMERIC_TX};
+
+    /// A list of 3 spills and a head: every entry a multiple of 3, each
+    /// multiple of 9 spent, 300 twice (a token listed twice).
+    fn long_list() -> (Vec<Vec<i64>>, Vec<i64>) {
+        let mut entries: Vec<i64> = (1..=1_600)
+            .map(|n| n * 3)
+            .flat_map(|n| if n == 300 { vec![n, n] } else { vec![n] })
+            .map(|n| if n % 9 == 0 { -n } else { n })
+            .collect();
+        let head = entries.split_off(3 * SEGMENT_THRESHOLD);
+        let spills = entries.chunks(SEGMENT_THRESHOLD).map(<[i64]>::to_vec);
+        (spills.collect(), head)
+    }
+
+    #[test]
+    fn parts_after_a_row_join_to_the_whole_list() {
+        let (spills, head) = long_list();
+        for dir in [SortDir::Asc, SortDir::Desc] {
+            for unspent in [false, true] {
+                let mut whole: Vec<u64> = (1..=1_600u64)
+                    .map(|n| n * 3)
+                    .filter(|n| !unspent || n % 9 != 0)
+                    .collect();
+                if dir == SortDir::Desc {
+                    whole.reverse();
+                }
+                for limit in [1, 7, 511, 512, 5_000] {
+                    let (mut joined, mut after) = (Vec::<u64>::new(), None);
+                    loop {
+                        let part =
+                            collect_after(&head, 3, after, limit, dir, unspent, u32::MAX, |seg| {
+                                Ok(spills[seg as usize].clone())
+                            })
+                            .unwrap();
+                        joined.extend(&part.entries);
+                        after = part.entries.last().copied();
+                        if !part.more {
+                            break;
+                        }
+                    }
+                    assert_eq!(joined, whole, "{dir:?} {unspent} {limit}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_part_deep_in_a_list_inspects_only_its_own_rows() {
+        let (spills, head) = long_list();
+        let part = |after, limit, most| {
+            let read = |seg: i32| Ok(spills[seg as usize].clone());
+            collect_after(&head, 3, after, limit, SortDir::Asc, true, most, read)
+        };
+        let deep = part(Some(4_000), 10, 20).unwrap();
+        assert_eq!(deep.entries[..2], [4_002, 4_008]);
+        assert!(deep.more && deep.scanned <= 20);
+        assert!(matches!(
+            part(None, 1_000, 20),
+            Err(IndexerError::ScanLimitExceeded)
+        ));
+        // Past the end, and in a gap between two entries.
+        assert!(part(Some(9_999), 10, 20).unwrap().entries.is_empty());
+        assert_eq!(part(Some(4_001), 1, 20).unwrap().entries, [4_002]);
+    }
 
     #[test]
     fn all_owner_types_read_their_own_spills_and_preserve_page_order() {

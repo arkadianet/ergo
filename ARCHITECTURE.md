@@ -68,7 +68,7 @@ chain apply writes no wallet rows. The reverse edge is forbidden.
 
 `ergo-walletd` is the wallet runtime. It runs as its own process with its own
 single-writer sync thread over its own encrypted redb store, pulls chain data
-from a node's `/api/v1/chain/*` HTTP surface (verifying every header's proof
+from a node's `/api/v1/wallet-sync/*` HTTP surface (verifying every header's proof
 of work and every block's transactions root), and serves an authenticated
 local API. In the default watch-only mode it never holds a secret key; seed
 mode hosts the shared `WalletEngine` to sign and send. Every local request
@@ -168,7 +168,7 @@ of full-block validation (header-first sync).
 
 ### Mempool admission
 
-A submitted transaction (`POST /transactions` or `/api/v1/mempool/submit`)
+A submitted transaction (`POST /transactions` or `/api/v1/transactions/submit`)
 crosses `NodeSubmit::submit_transaction` → a channel `SubmitRequest` into the
 action loop → `Mempool::process`. Admission is a 17-step pipeline (parse → fee
 → structural → monetary → script via `ergo-validation` → cost-budget → insert)

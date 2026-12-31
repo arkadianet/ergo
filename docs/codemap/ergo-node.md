@@ -51,7 +51,7 @@ ergo-wallet-service, ergo-wallet-protocol
   observations; served lock-free via `GET /api/v1/events`.
 - `src/node/first_deliverer.rs` — bounded `header_id → FirstDeliverer`
   ring; records the first peer to deliver each validated header for miner
-  attribution (served via mining UI and `GET /api/v1/mining/minerStats`).
+  attribution (served via mining UI and `GET /api/v1/mining/miner-stats`).
 - `src/node/messaging/mod.rs` — inbound per-frame `message::CODE_*` dispatcher
   (throttle → deserialize → coordinator/executor/mempool routing).
 - `src/node/admission.rs` — peer + API tx admission through `Mempool::process`;
@@ -67,7 +67,7 @@ ergo-wallet-service, ergo-wallet-protocol
   `ChainStateAccessorImpl` (committed chain reads), the stored private mining
   queue API, and the submodules below.
 - `src/node/wallet_bridge/chain_client.rs` — in-process chain protocol adapter
-  behind the `/api/v1/chain/*` routes the daemon syncs from.
+  behind the `/api/v1/wallet-sync/*` routes the daemon syncs from.
 - `src/node/wallet_bridge/chain_snapshot.rs` — committed signing snapshot adapter.
 - `src/tx_check/` — the judgement behind `POST /api/v1/transactions/check`: validation's
   verdict on a database snapshot, all broken rules, each input on its own, the pool's limits.

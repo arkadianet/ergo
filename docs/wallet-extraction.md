@@ -126,7 +126,7 @@ empty pool or default consensus settings.
 The node lists each pool transaction in its own encoding. The received
 encoding may differ from it while the transaction id, signed bytes and box ids
 are the same, and the daemon derives pool inputs, outputs and ids from the
-parsed transactions. The daemon asks with `GET /api/v1/chain/spending-context`,
+parsed transactions. The daemon asks with `GET /api/v1/wallet-sync/spending-context`,
 which lists the whole pool, or answers HTTP 503 with the reason
 `spending_context_over_budget` when the context is over the 8 MiB response
 budget. The daemon reads that reason for at most two seconds. Only on that
@@ -353,8 +353,9 @@ them as local clients, which have no request budget.
 ### Differences from the Scala node's wallet API
 
 The daemon's `/wallet/*` and `/scan/*` routes follow the Scala node 6.0.9 in
-their field names, types, `null`s, status codes and error body. `ergo-walletd/tests/it/scala_shapes.rs` holds one request and the
-expected answer for each of them. These differences are deliberate:
+their field names, types, `null`s, status codes and error body.
+`ergo-walletd/tests/it/scala_shapes.rs` holds a request and the expected answer
+for each of them. These differences are deliberate:
 
 - **Private keys stay in the daemon.** `/wallet/getPrivateKey` is always `403`.
 - **Signing nonces.** `/wallet/generateCommitments` gives a single-use handle as
@@ -375,6 +376,15 @@ expected answer for each of them. These differences are deliberate:
   `limit` shorten it. If the node has pruned such a block, the answer is `503`.
 - **Mining rewards.** Scan 9 lists every reward, also after it matured, and
   `scans` of such a box stays `[9]`. The Scala node moves it to scan 10.
+- **Boxes given as bytes.** `inputsRaw` and `dataInputsRaw` may name boxes that
+  neither the chain nor the pool has in `/wallet/transaction/sign`,
+  `/wallet/generateCommitments` and `/wallet/extractHints`. Requests that build a
+  transaction need boxes the node knows. A box that the transaction does not use
+  is refused.
+- **Unconfirmed transactions.** With `includeUnconfirmed=true` the pool's come
+  after the confirmed ones, and `offset` and `limit` count both. While the node's
+  pool is too large for one answer to the daemon, only those related to the
+  wallet's boxes and scans are known, and some can be missing.
 - **Issuing a token.** Without `ergValue` the box holds 0.001 ERG, not the
   smallest amount possible. Additional `registers` are refused.
 - **Fee.** Without `fee`, `/wallet/transaction/*` pays the minimum fee. The Scala

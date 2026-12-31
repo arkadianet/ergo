@@ -62,7 +62,7 @@ groups:
         labels: {severity: warning}
         annotations:
           summary: "{{ $labels.instance }} rejected a block"
-          description: Read last_block_apply_error in /api/v1/node/status. Repeats of one block need attention.
+          description: Read last_block_apply_error in /api/v1/node/sync. Repeats of one block need attention.
 
       - alert: ErgoNodeSyncWedged
         expr: ergo_node_sync_wedged == 1

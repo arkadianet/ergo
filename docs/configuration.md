@@ -435,8 +435,8 @@ and `readiness`.
 Each client address has two token buckets. `refill_per_sec` and `burst` size the
 one of `/api/v1/*`; `compat_refill_per_sec` and `compat_burst` size the one of the
 Scala-compatible routes (`/info`, `/blocks*`, `/blockchain/*`, `/transactions*`,
-`/utxo/*`, `/peers/*`, `/nipopow/*`, `/script/*`, `/utils/*`, `/emission/*`,
-`GET /api/v1/indexer/status` and `GET /api/v1/transactions/{txId}/detail`). The
+`/utxo/*`, `/peers/*`, `/nipopow/*`, `/script/*`, `/utils/*` and `/emission/*`;
+`GET /api/v1/indexer/status` and `GET /api/v1/transactions/{tx_id}` use the `/api/v1/*` one). The
 weights apply to both. An empty bucket answers `429` with `Retry-After`.
 
 | Limit key | Default | Meaning |
@@ -454,8 +454,8 @@ weights apply to both. An empty bucket answers `429` with `Retry-After`.
 On the Scala-compatible routes, lookups are cheap reads, paged and header-range
 reads are heavy reads, and transaction submission, checks and script compilation
 are compute. A read that returns many rows also pays one token per 64 rows it asks
-for: a header, box or token is one row, a resolved transaction eight, a full block
-64. A 16,384-header `/blocks/chainSlice` therefore costs 260 tokens. No request
+for: a header, box or token is one row, a box to prove two, a resolved transaction
+eight, a full block 64. A 16,384-header `/blocks/chainSlice` therefore costs 260 tokens. No request
 costs more than a full bucket.
 
 Not charged on those routes: loopback clients, a reverse proxy included (unless
@@ -488,7 +488,7 @@ change authentication on the Scala-compatible `/script/p2sAddress` and
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `require_api_key` | bool | `false` | Require a configured API credential for all seven native script endpoints. When enabled without a configured hash, those endpoints fail closed. |
+| `require_api_key` | bool | `false` | Require a configured API credential for `/api/v1/script/*` and `/api/v1/transactions/check`, which run scripts the caller sends. When enabled without a configured hash, those endpoints fail closed. |
 | `max_cost` | u64 | `1000000` | Maximum native reduction cost; accepts `1..=8001091`. A request can lower the limit, and cannot raise it above this policy. Invalid values reject configuration even when the API is disabled. The default matches the reference node's default per-transaction cost limit; raise it to dry-run scripts that cost more. |
 | `max_eval_bytes` | u64 | `67108864` | Limit, in bytes, on the values one reduction may hold at a time (64 MiB). A collection that several values share counts once; a reduction above the limit answers `400 cost_limit`. Accepts `1024..=4294967296`. Applies only to the playground; block and mempool validation are not affected. |
 
@@ -501,7 +501,7 @@ timeout or a disconnect: it retains its slot until execution finishes, and
 shutdown drains accepted jobs. Point and scan read lanes use
 sixteen/four running jobs and sixty-four/sixteen waiting jobs respectively.
 The Scala-compatible routes have their own lanes: sixteen indexer lookups and
-eight paged, header-range or full-block batch reads run at once, up to 1,024 of
+eight paged, header-range, full-block batch or box-proof reads run at once, up to 1,024 of
 each wait at most ten seconds, and a read that takes over thirty seconds answers
 `504`.
 These resource limits are code defaults rather than TOML keys.
@@ -523,7 +523,7 @@ than about a year ahead, and pages of many thousand transactions.
 A request body may have 256 KiB. The routes that take transactions, blocks,
 scripts or lists of header ids take 2 MiB: `/transactions*` except the pool
 reads below `/transactions/unconfirmed`, `/blocks*`, `/blockchain/block/*`,
-`/mining/*`, and `transactions`, `mempool`, `chain`, `mining`, `script`, `batch`
+`/mining/*`, and `transactions`, `chain`, `wallet-sync`, `mining`, `script`
 and `boxes/decode` below `/api/v1`. A larger body answers `413`. These are code
 defaults, not TOML keys.
 
@@ -545,6 +545,10 @@ are code defaults rather than TOML keys.
 | `POST /utxo/withPool/byIds` | 1000 |
 | `POST /api/v1/chain/blocks/by-ids` | 200 (unchanged; repeated ids now answered once) |
 
+Box proofs (`POST /utxo/getBoxesBinaryProof` and `POST /api/v1/boxes/proofs`)
+take 200 ids. Repeated ids count and stay in the proof, because a client checks
+it by looking up exactly the ids it asked for.
+
 ### Security notes for the API
 
 The API distinguishes public routes from privileged routes:
@@ -552,8 +556,8 @@ The API distinguishes public routes from privileged routes:
 | Privileged (require a configured hash and valid `api_key`) | Public (no key required) |
 |---|---|
 | `/wallet/*`, `/scan/*`, `/api/v1/wallet/*` (answer `410 wallet_moved` after the key check) | Dashboard `/`, swagger |
-| `POST /node/shutdown`, `POST /api/v1/node/shutdown`, `POST /peers/connect`, `POST /api/v1/votes`, `POST /blocks` | Read REST, including `GET /api/v1/votes`, `/info`, `/blocks/*`, `/peers/*`, `/blockchain/*` |
-| `/mining/*` (including supplied-transaction candidates; the four legacy routes can be explicitly opened as above) | Transaction submission/checks: `POST /transactions`, `/transactions/bytes`, `/transactions/check`, `/transactions/checkBytes`, `/api/v1/mempool/{submit,check}` |
+| `POST /node/shutdown`, `POST /api/v1/node/shutdown`, `POST /peers/connect`, `POST /api/v1/voting/operator-votes`, `POST /blocks` | Read REST, including `GET /api/v1/voting/votes`, `/info`, `/blocks/*`, `/peers/*`, `/blockchain/*` |
+| `/mining/*` (including supplied-transaction candidates; the four legacy routes can be explicitly opened as above) | Transaction submission/checks: `POST /transactions`, `/transactions/bytes`, `/transactions/check`, `/transactions/checkBytes`, `/api/v1/transactions/{submit,check}` |
 | v1 Operator/Admin routes (node config, network controls, mining controls, operator votes, scans, account management/PSBT, watch reads and writes, private-key export, webhooks); script compute when configured to require a key | Public v1 queries, `/emission/*`, `/utils/*`, `/metrics` |
 
 The whole wallet, scan and node prefixes are gated, including unknown subpaths;
@@ -713,7 +717,7 @@ slice only TRUSTED local submissions can reach, and which they spend first.
 The per-block total is therefore bounded at the sum of the two.
 
 "Trusted local" here means `TxSource::Wallet` and, for the API path,
-`TxSource::Api` — a `POST /transactions*` / `/api/v1/mempool/{submit,check}`
+`TxSource::Api` — a `POST /transactions*` / `/api/v1/transactions/{submit,check}`
 request that arrived while `[api] bind` is loopback. That last qualifier
 matters: the `api_key` gate never covers submission routes (see the `[api]`
 security note above — they are unauthenticated by design), so the only
@@ -818,8 +822,9 @@ first block cast it, so blocks inside an epoch vote only for parameters that
 block seeded. Soft-fork voting and `blockVersion` (123) are **not**
 operator-settable here.
 
-`GET /api/v1/votes` shows the live votable set with each parameter's current
-value, step, and bounds, plus the votes this node is configured to cast.
+`GET /api/v1/voting/votes` shows the live votable set with each parameter's current
+value, step, and bounds. The votes this node is configured to cast are at
+`GET /api/v1/voting/operator-votes`, which needs the key.
 
 Non-empty targets require `[mining] enabled = true` — configuring voting with
 mining off is a startup error (the votes would never be cast).
@@ -978,7 +983,7 @@ confirmed-only.
 | `mode` | string | `"watch_only"` | `"watch_only"` requires a public `descriptor_file`. `"seed"` rejects `descriptor_file`. Both require `local_api_key_file`. CLI: `--mode <watch-only\|seed>`. |
 | `network` | string | `"mainnet"` | Required network identity: `"mainnet"` or `"testnet"`. Any other value (including `devnet`) is a load error. It selects the base58 address prefix used for descriptor validation and for every address the local API returns, so it **must** match the network the configured `node_url` serves — the daemon cannot infer that from the node. CLI: `--network`. |
 | `data_dir` | string (path) | none (required) | Directory holding `wallet.redb`. Seed mode also stores encrypted secret files under `wallet/`. Use a fresh, separate directory when creating a seed wallet; there is no automatic migration from an embedded or descriptor wallet. Created on first start. |
-| `node_url` | string (URL) | none (required) | Base URL of the node API. Watch-only mode reads `/api/v1/chain/{tip,snapshot,blocks-since,boxes/:id}`. When the node runs its extra index, restore and key backfill also read `/blockchain/{indexedHeight,transaction/byAddress}` and `/api/v1/indexer/status`, which the wallet's node key must be allowed to read (unreadable health means the index is not used); a node without it is simply scanned. Seed mode also uses coherent spending context, tip-bound block replay, transaction admission/submission and `/api/v1/mining/private-transactions` queue operations. Must be `http`/`https` with a host and no credentials, query, or fragment. Plain `http` is accepted only for a loopback host (`localhost`, `127.0.0.0/8`, `::1`), because the node credential travels in a header; a remote node needs `https`. CLI: `--node-url`. |
+| `node_url` | string (URL) | none (required) | Base URL of the node API. Watch-only mode reads `/api/v1/wallet-sync/{tip,snapshot,blocks-since,boxes/:id}`. When the node runs its extra index, restore and key backfill also read `/blockchain/{indexedHeight,transaction/byAddress}` and `/api/v1/indexer/status`, which the wallet's node key must be allowed to read (unreadable health means the index is not used); a node without it is simply scanned. Seed mode also uses coherent spending context, tip-bound block replay, transaction admission/submission and `/api/v1/mining/private-transactions` queue operations. Must be `http`/`https` with a host and no credentials, query, or fragment. Plain `http` is accepted only for a loopback host (`localhost`, `127.0.0.0/8`, `::1`), because the node credential travels in a header; a remote node needs `https`. CLI: `--node-url`. |
 | `node_ca_file` | string (path) | none | PEM bundle of the certificate authorities trusted for an `https` `node_url`. When set, the system roots are not trusted, so only a node certificate chaining to these CAs is accepted. Requires an `https` `node_url`; validated at load. |
 | `api_key_file` | string (path) | none (required) | File containing the node's `api_key` request-header value. Scoped credentials need `wallet`; seed private mining jobs additionally need `operator`. An `admin` credential or the legacy master key also authorizes these requests. Must be a regular file that is **not** group- or other-readable (`chmod 600`); anything else aborts startup. Unix only; see [Windows](#socket-permissions). The value is held in a `Debug`-redacted type, sent only as a header, and never logged. Size-capped at 4 KiB, and the content must be a single header-safe line. CLI: `--api-key-file`. |
 | `descriptor_file` | string (path) | none | Required in `watch_only` mode and rejected in `seed` mode. Public descriptor file (see [Descriptor file](#descriptor-file)); size-capped at 16 MiB and validated at load. CLI: `--descriptor-file`. |

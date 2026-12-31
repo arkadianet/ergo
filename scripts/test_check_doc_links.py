@@ -178,5 +178,18 @@ class TrackedRepository(unittest.TestCase):
         self.assertIn("all targets exist", result.stdout)
 
 
+
+class RemovedAddresses(unittest.TestCase):
+    def test_removed_addresses_come_from_the_migration_table(self):
+        removed = checker.removed_addresses(checker.ROOT)
+        self.assertIn(checker.shape("/api/v1/script/cost"), removed)
+        self.assertNotIn(checker.shape("/api/v1/script/compile"), removed)
+        self.assertNotIn(checker.shape("/api/v1/node/readiness"), removed)
+
+    def test_repository_names_no_removed_address(self):
+        tracked = subprocess.check_output(["git", "ls-files"], cwd=checker.ROOT, text=True).split()
+        self.assertEqual(checker.check_removed_addresses(checker.ROOT, tracked), [])
+
+
 if __name__ == "__main__":
     unittest.main()
