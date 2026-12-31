@@ -119,7 +119,11 @@ fn plan(route: &str, params: &Params, header_tip: impl FnOnce() -> u32) -> Plan 
         | "/transactions/unconfirmed/byErgoTree"
         | "/transactions/unconfirmed/byBoxId"
         | "/transactions/unconfirmed/byTokenId"
-        | "/transactions/unconfirmed/byRegisters" => plan(HeavyRead, 0, None),
+        | "/transactions/unconfirmed/byRegisters"
+        // Each reads the outputs of the whole pool.
+        | "/transactions/unconfirmed/outputs/byErgoTree"
+        | "/transactions/unconfirmed/outputs/byTokenId/{token_id}"
+        | "/transactions/unconfirmed/outputs/byRegisters" => plan(HeavyRead, 0, None),
         "/blockchain/block/byHeaderId/{header_id}" => scan(ROWS_PER_BLOCK),
         "/blockchain/indexedHeight" | "/api/v1/indexer/status" => plan(CheapRead, 0, None),
         "/api/v1/transactions/{tx_id}/detail" => point,
@@ -334,6 +338,20 @@ mod tests {
             assert_eq!(plan.class, RouteClass::HeavyRead, "{route}");
             assert!(matches!(plan.lane, Some(ReadLane::Scan)), "{route}");
         }
+    }
+
+    #[test]
+    fn scans_of_the_pool_are_no_cheap_reads() {
+        for route in [
+            "/transactions/unconfirmed/byErgoTree",
+            "/transactions/unconfirmed/outputs/byErgoTree",
+            "/transactions/unconfirmed/outputs/byTokenId/{token_id}",
+            "/transactions/unconfirmed/outputs/byRegisters",
+        ] {
+            assert_eq!(plan_for(route, &[]).class, RouteClass::HeavyRead, "{route}");
+        }
+        let one = plan_for("/transactions/unconfirmed/outputs/byBoxId/{box_id}", &[]);
+        assert_eq!(one.class, RouteClass::CheapRead);
     }
 
     #[test]

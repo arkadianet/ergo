@@ -535,11 +535,7 @@ fn exclude_from_scala_openapi(path: &str) -> bool {
         || path.starts_with("/scan/")
         || matches!(
             path,
-            "/transactions/unconfirmed/outputs/byErgoTree"
-                | "/transactions/unconfirmed/outputs/byTokenId/{tokenId}"
-                | "/transactions/unconfirmed/outputs/byRegisters"
-                | "/utxo/getBoxesBinaryProof"
-                | "/script/executeWithContext"
+            "/utxo/getBoxesBinaryProof" | "/script/executeWithContext"
         )
 }
 

@@ -1039,9 +1039,14 @@ mod tests {
         }
         fn store_block_sections_durable(
             &self,
+            header_id: &[u8; 32],
             sections: &[(&[u8; 32], &[u8], u8)],
         ) -> Result<(), StateError> {
-            ergo_state::store::StateStore::store_block_sections_durable(&self.inner, sections)
+            ergo_state::store::StateStore::store_block_sections_durable(
+                &self.inner,
+                header_id,
+                sections,
+            )
         }
         fn begin_header_batch(&mut self) {
             ergo_state::store::StateStore::begin_header_batch(&mut self.inner)

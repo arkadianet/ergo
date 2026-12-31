@@ -507,6 +507,8 @@ pub(super) async fn action_loop(
     );
     shutdown_log!("[node] closing peer channels");
     state.registry.peers.clear();
+    // Not waited for: an unfinished snapshot is dropped.
+    state.snapshot_state.stop_build();
     shutdown_log!("[node] draining persist pipeline and forcing durable DB close…");
     // Surface, don't swallow: if the persist pipeline fails to
     // drain or the final durable flush errors, the consensus state

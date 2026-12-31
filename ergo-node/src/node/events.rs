@@ -754,7 +754,10 @@ fn inject_local_full_block(
             ModifierTypeId::ADProofs.as_byte(),
         ));
     }
-    if let Err(e) = state.store.store_block_sections_durable(&sections) {
+    if let Err(e) = state
+        .store
+        .store_block_sections_durable(&header_id_bytes, &sections)
+    {
         let chain = state.store.chain_state_meta();
         ergo_state::storage_observability::report_storage_failure(
             &ergo_state::storage_observability::StorageFailureContext {

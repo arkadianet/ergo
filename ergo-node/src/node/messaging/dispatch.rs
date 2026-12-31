@@ -399,7 +399,7 @@ pub(in crate::node) fn handle_message(
                     message::CODE_MANIFEST,
                     |state| {
                         let bytes = state.snapshot_state.manifest_bytes(&manifest_id)?;
-                        Some(message::serialize_manifest(bytes))
+                        Some(message::serialize_manifest(&bytes))
                     },
                     now,
                 );
@@ -454,7 +454,7 @@ pub(in crate::node) fn handle_message(
                     message::CODE_UTXO_CHUNK,
                     |state| {
                         let bytes = state.snapshot_state.chunk_bytes(&subtree_id)?;
-                        Some(message::serialize_utxo_chunk(bytes))
+                        Some(message::serialize_utxo_chunk(&bytes))
                     },
                     now,
                 );

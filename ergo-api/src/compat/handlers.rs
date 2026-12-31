@@ -860,6 +860,131 @@ pub async fn pool_output_by_box_id_handler(
     }
 }
 
+/// Query of the paged pool-output routes: `offset` default 0, `limit`
+/// default 50, both signed 32-bit as in `txPaging`
+/// (`TransactionsApiRoute.scala:36`). Other values are rejected with 400.
+#[derive(Deserialize, Default)]
+pub struct PoolOutputPaging {
+    pub offset: Option<i32>,
+    pub limit: Option<i32>,
+}
+
+impl PoolOutputPaging {
+    /// Scala's `slice(offset, offset + limit)`: a negative offset counts as 0,
+    /// and an end before the start leaves nothing.
+    fn page<T>(&self, items: Vec<T>) -> Vec<T> {
+        let offset = i64::from(self.offset.unwrap_or(0));
+        let limit = i64::from(self.limit.unwrap_or(50));
+        let from = offset.max(0);
+        let to = (offset + limit).max(0);
+        if to <= from {
+            return Vec::new();
+        }
+        let skip = usize::try_from(from).unwrap_or(usize::MAX);
+        let take = usize::try_from(to - from).unwrap_or(usize::MAX);
+        items.into_iter().skip(skip).take(take).collect()
+    }
+}
+
+/// The pool boxes passing `keep`, or the 500 for a pool that cannot be read.
+fn pool_boxes_where(
+    q: &dyn NodeChainQuery,
+    keep: impl Fn(&crate::compat::types::ScalaOutput) -> bool,
+) -> Result<Vec<crate::compat::types::ScalaOutput>, Box<Response>> {
+    match q.pool_output_boxes() {
+        Ok(boxes) => Ok(boxes.into_iter().filter(|b| keep(b)).collect()),
+        Err(error) => Err(Box::new(internal_error(&format!(
+            "pool outputs could not be read: {error}"
+        )))),
+    }
+}
+
+/// `POST /transactions/unconfirmed/outputs/byErgoTree` — pool outputs whose
+/// script hex equals the body, a JSON string (`TransactionsApiRoute.scala:
+/// 366-378`). Paged by `offset` and `limit`. A body that is not a JSON string
+/// is 400; a string that is no script of the pool is an empty list.
+pub async fn pool_outputs_by_ergo_tree_handler(
+    State(q): State<Arc<dyn NodeChainQuery>>,
+    axum::extract::Query(paging): axum::extract::Query<PoolOutputPaging>,
+    body: Bytes,
+) -> Response {
+    let tree = match serde_json::from_slice::<serde_json::Value>(&body) {
+        Ok(serde_json::Value::String(tree)) => tree,
+        Ok(_) => return bad_request("Got value in the body with wrong type, expecting string"),
+        Err(e) => return bad_request(&format!("invalid JSON body: {e}")),
+    };
+    match pool_boxes_where(q.as_ref(), |b| b.ergo_tree == tree) {
+        Ok(boxes) => Json(paging.page(boxes)).into_response(),
+        Err(response) => *response,
+    }
+}
+
+/// `GET /transactions/unconfirmed/outputs/byTokenId/{tokenId}` — every pool
+/// output that holds the token, unpaged (`TransactionsApiRoute.scala:381-387`).
+/// A token id that is not 64 hex characters is 400.
+pub async fn pool_outputs_by_token_id_handler(
+    State(q): State<Arc<dyn NodeChainQuery>>,
+    Path(token_id): Path<String>,
+) -> Response {
+    let Some(id) = hex::decode(&token_id)
+        .ok()
+        .filter(|bytes| bytes.len() == 32)
+    else {
+        return bad_request(&format!(
+            "tokenId {token_id} is invalid, it should be 64 chars long hex string"
+        ));
+    };
+    let id = hex::encode(id);
+    match pool_boxes_where(q.as_ref(), |b| {
+        b.assets
+            .iter()
+            .any(|a| a.token_id.eq_ignore_ascii_case(&id))
+    }) {
+        Ok(boxes) => Json(boxes).into_response(),
+        Err(response) => *response,
+    }
+}
+
+/// `POST /transactions/unconfirmed/outputs/byRegisters` — pool outputs that
+/// hold every register of the body, `{"R4": "<hex>", ...}`
+/// (`TransactionsApiRoute.scala:390-405`). Paged by `offset` and `limit`. A body
+/// that is no map of `R4..R9` to hex, or an empty map, is 400. Values are
+/// compared as the bytes the register is stored with.
+pub async fn pool_outputs_by_registers_handler(
+    State(q): State<Arc<dyn NodeChainQuery>>,
+    axum::extract::Query(paging): axum::extract::Query<PoolOutputPaging>,
+    body: Bytes,
+) -> Response {
+    let registers: BTreeMap<String, String> = match serde_json::from_slice(&body) {
+        Ok(m) => m,
+        Err(e) => return bad_request(&format!("invalid registers map: {e}")),
+    };
+    if registers.is_empty() {
+        return bad_request("Registers filter cannot be empty");
+    }
+    let mut wanted = Vec::with_capacity(registers.len());
+    for (name, value) in &registers {
+        if !matches!(name.as_str(), "R4" | "R5" | "R6" | "R7" | "R8" | "R9") {
+            return bad_request(&format!("{name} is not a non-mandatory register id"));
+        }
+        match hex::decode(value) {
+            Ok(bytes) if !bytes.is_empty() => wanted.push((name.as_str(), hex::encode(bytes))),
+            _ => return bad_request(&format!("register {name} is not a hex serialized value")),
+        }
+    }
+    let held = |b: &crate::compat::types::ScalaOutput| {
+        wanted.iter().all(|(name, hex)| {
+            b.additional_registers
+                .get(*name)
+                .is_some_and(|actual| actual.eq_ignore_ascii_case(hex))
+        })
+    };
+    match pool_boxes_where(q.as_ref(), held) {
+        Ok(boxes) => Json(paging.page(boxes)).into_response(),
+        Err(response) => *response,
+    }
+}
+
 /// `POST /transactions/unconfirmed/byTokenId` — pool txs whose
 /// outputs include the supplied 32-byte token id (either as a new
 /// asset entry or carried through from an input). DEX UIs use

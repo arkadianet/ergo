@@ -192,7 +192,8 @@ pub struct Cli {
     /// Default 500 — empirically reduces durable-flush spikes >500ms by
     /// ~75% vs the old 100, with no measurable loss in apply throughput.
     /// On hard crash, up to N blocks of work replays from peers.
-    /// Automatically disabled when near chain tip. 0 = always durable.
+    /// Near the chain tip every 8th block is durable instead. 0 = every
+    /// block of the state is durable, also at the tip.
     #[arg(long, default_value = "500")]
     pub ibd_flush_interval: u32,
 

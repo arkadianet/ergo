@@ -16,6 +16,17 @@ infrastructure.
 
 ## [Unreleased]
 
+## [0.18.3] - 2026-12-31
+
+### Added
+
+- **`POST /transactions/unconfirmed/outputs/byErgoTree`, `GET /transactions/unconfirmed/outputs/byTokenId/{tokenId}` and `POST /transactions/unconfirmed/outputs/byRegisters`.** They answer the boxes that pooled transactions create, as a list in pool order. The two POST routes take `offset` (default 0) and `limit` (default 50); the token route is not paged. A body of the wrong type, a token id that is not 64 hex characters, and an empty or unreadable register map are `400`.
+
+### Changed
+
+- **A node at the tip writes much less to the disk.** The node and its extra index now wait for the disk once in 8 blocks, not at every block. With mainnet blocks both together wrote about 8 MB per block instead of about 20. After a crash or a power cut the node goes back up to 8 blocks, fetches them again and sends their events and webhooks again. It starts as fast as before. After a clean shutdown nothing is repeated, and a block that this node mined is still on disk at once. With `--ibd-flush-interval 0` every block of the state is on disk at once, as before.
+- **The state snapshot for other nodes is a file.** Every 52,224 blocks (the next time at 1,984,511) a node wrote the whole state into memory: no block was applied for about 40 seconds, and about 900 MB stayed in use until a restart. It now writes the file `state-snapshot/<height>.snapshot` in the data directory while blocks go on, and serves it also after a restart. **This needs about 1 GB of disk, twice that for about a minute when a new one replaces the old one.** With less than 2 GiB free there is no snapshot; the node itself goes on. A node that is still syncing no longer makes snapshots.
+
 ## [0.18.2] - 2026-12-31
 
 ### Changed

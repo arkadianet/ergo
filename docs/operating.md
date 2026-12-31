@@ -280,6 +280,15 @@ often, in blocks, IBD forces a durable flush. A larger interval trades crash
 recovery work for IBD throughput. Exiting IBD forces a durable flush of any
 pending non-durable commits.
 
+At the tip the node and its extra index wait for the disk once in 8 blocks, or
+after 30 minutes. A crash, a `kill -9` or a power cut therefore takes the node
+up to 8 blocks back. It starts as fast as usual, fetches those blocks from its
+peers and applies them again; the extra index is never ahead of the state. A
+clean shutdown, a reorganization, and a block mined by this node or handed to
+it with `POST /blocks` are on disk at once. With `--ibd-flush-interval 0` every
+block of the state is, also at the tip. Events for blocks that are applied again
+are sent again, see [events](events.md#sequence--resume-semantics).
+
 ## Data directory layout and backup
 
 `data_dir` defaults to `./ergo-data`. Override it with `--data-dir <path>`
@@ -288,6 +297,7 @@ or the top-level `data_dir` key. The node creates the following under it:
 | Path | Holds | When present |
 |---|---|---|
 | `state.redb` | Consensus state: AVL+ UTXO tree, undo log, chain index, state meta, headers, block sections, voted params (plus any wallet tables an earlier release left) — the load-bearing DB | Always |
+| `state-snapshot/` | The state snapshot this node serves to nodes that bootstrap from one, about 1 GB on mainnet | From the first snapshot height (every 52,224 blocks) the node reaches at the tip; UTXO mode only |
 | `peers.redb` | Peer address book (known peers + bans); independent of the consensus DB. A damaged one is renamed and started anew | Always |
 | `wallet/` | Encrypted wallet secret storage an earlier release left; the node never opens it | Until `ergo-node wallet-legacy-purge --remove-keystore` |
 | `wallet-handoff/` | Verified copy of that legacy wallet for `ergo-walletd adopt` ([wallet setup](wallet-setup.md)) | From the first start with a legacy wallet until it is adopted |
@@ -303,6 +313,13 @@ directory, writes no wallet tables, and returns `410 wallet_moved` with
 Each redb file is updated under its own transactions; the consensus state DB
 applies every block under a single atomic commit (undo log + AVL mutations +
 chain index + state meta land together or not at all).
+
+**State snapshot.** At a snapshot height the node writes the file in the
+background while blocks go on, then removes the previous one, so for about a
+minute it needs the space twice. It keeps 2 GiB of the disk free: with less, or
+after a write error, it logs that there is no snapshot and goes on without one.
+A restart finds a complete file again and removes an unfinished one. The folder
+can be deleted while the node is stopped, and a backup does not need it.
 
 **Backup.** Back up the redb files together so they stay mutually
 consistent. The `peers.redb` address book is not consensus-critical and is

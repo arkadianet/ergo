@@ -553,7 +553,7 @@ fn assert_operation_inventory_matches_fixture(
 fn canonical_scala_and_rust_operation_inventories_are_disjoint() {
     let scala = scala_openapi_operations();
     let rust = openapi_operations(&rust_openapi().expect("canonical RUST OpenAPI must merge"));
-    assert_eq!(scala.len(), 94);
+    assert_eq!(scala.len(), 97);
     assert_eq!(
         rust.len(),
         include_str!("../fixtures/api_family_rust_operations.txt")
@@ -572,13 +572,7 @@ fn canonical_scala_and_rust_operation_inventories_are_disjoint() {
     assert!(!scala
         .iter()
         .any(|op| op.path.starts_with("/blockchain/storageRent/")));
-    for unmounted in [
-        "/transactions/unconfirmed/outputs/byErgoTree",
-        "/transactions/unconfirmed/outputs/byTokenId/{tokenId}",
-        "/transactions/unconfirmed/outputs/byRegisters",
-        "/utxo/getBoxesBinaryProof",
-        "/script/executeWithContext",
-    ] {
+    for unmounted in ["/utxo/getBoxesBinaryProof", "/script/executeWithContext"] {
         assert!(!scala.iter().any(|op| op.path == unmounted));
     }
 

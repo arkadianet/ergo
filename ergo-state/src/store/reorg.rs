@@ -442,6 +442,9 @@ impl StateStore {
 
         write_txn.commit()?;
         // Mutation after successful commit.
+        // An earlier rollback can have been from a higher tip.
+        let replaced = self.chain_state.best_full_block_height + 1;
+        self.durable_to = self.durable_to.max(replaced);
         self.chain_state.best_full_block_height = target_height;
         self.chain_state.best_full_block_id = new_tip_id;
         Ok(())

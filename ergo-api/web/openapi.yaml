@@ -30,15 +30,10 @@ info:
     - `POST /utxo/getBoxesBinaryProof` — batch AD-proof for a set of
       box ids; not mounted.
 
-    **Unconfirmed box lookups (Scala path shape):**
-
-    - `GET /transactions/unconfirmed/inputs/byBoxId/{boxId}`
-    - `GET /transactions/unconfirmed/outputs/byBoxId/{boxId}`
-    - `POST /transactions/unconfirmed/outputs/byErgoTree`
-    - `GET /transactions/unconfirmed/outputs/byTokenId/{tokenId}`
-    - `POST /transactions/unconfirmed/outputs/byRegisters`
-
-    (Related tx-filter routes ARE mounted:
+    (The unconfirmed box lookups
+    `GET /transactions/unconfirmed/{inputs,outputs}/byBoxId/{boxId}`,
+    `POST /transactions/unconfirmed/outputs/{byErgoTree,byRegisters}` and
+    `GET /transactions/unconfirmed/outputs/byTokenId/{tokenId}` ARE mounted.
     `POST /transactions/unconfirmed/by{BoxId,ErgoTree,TokenId,Registers}`
     return matching pool *transactions*, not individual boxes.)
 
@@ -4285,12 +4280,10 @@ paths:
       - in: query
         name: limit
         required: false
-        description: The number of items in list to return
+        description: The largest number of boxes to return. 0 or less returns none; there is no upper limit
         schema:
           type: integer
           format: int32
-          minimum: 10
-          maximum: 100
           default: 50
       - in: query
         name: offset
@@ -4364,12 +4357,10 @@ paths:
       - in: query
         name: limit
         required: false
-        description: The number of items in list to return
+        description: The largest number of boxes to return. 0 or less returns none; there is no upper limit
         schema:
           type: integer
           format: int32
-          minimum: 10
-          maximum: 100
           default: 50
       - in: query
         name: offset

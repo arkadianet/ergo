@@ -6,7 +6,7 @@
 use redb::ReadableDatabase;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use ergo_primitives::digest::{ADDigest, Digest32};
 use ergo_validation::CheckedTransaction;
@@ -75,6 +75,9 @@ pub(crate) const AVL_NODES: TableDefinition<u64, &[u8]> = TableDefinition::new("
 pub(crate) const UNDO_LOG: TableDefinition<&[u8], &[u8]> = TableDefinition::new("undo_log");
 
 /// State metadata: fixed key "root" → serialized StateMeta
+/// Submitted blocks to remember until they are applied.
+const MAX_SUBMITTED_BLOCKS: usize = 16;
+
 pub(crate) const STATE_META: TableDefinition<&str, &[u8]> = TableDefinition::new("state_meta");
 
 /// Sentinel marking the *writer capability* of the last process to
@@ -530,7 +533,9 @@ pub(crate) use height_index::{
     rewrite_best_chain_into_index,
 };
 use meta::StateMeta;
-pub use snapshot::{BaseDisposition, CommittedSnapshot, DryRunBase};
+pub use snapshot::{
+    BaseDisposition, CommittedSnapshot, DryRunBase, SnapshotFile, SnapshotFileError,
+};
 pub(crate) use undo::undo_log_key;
 pub use undo::UndoEntry;
 use votes::compute_epoch_votes_via_txn;
@@ -667,6 +672,11 @@ pub struct StateStore {
     ibd_mode: bool,
     ibd_blocks_since_flush: u32,
     ibd_flush_interval: u32,
+    /// Blocks of this node, or handed to it whole, that are not applied yet.
+    /// Their commit does not wait for later blocks.
+    submitted_blocks: Mutex<Vec<[u8; 32]>>,
+    /// After a rollback, blocks up to this height replace others.
+    durable_to: u32,
     /// Header commits that wait for a durable one.
     deferred_commits: Arc<crate::persist::DeferredCommits>,
     /// Background persist pipeline. When Some, persist_apply sends jobs
@@ -951,7 +961,8 @@ impl StateStore {
     /// [`FlushGate`](crate::persist::FlushGate). `None` without a background
     /// writer: blocks are then on disk before anyone can read them.
     pub fn flush_gate(&self) -> Option<crate::persist::FlushGate> {
-        Some(self.persist_pipeline.as_ref()?.flush_gate())
+        let pipeline = self.persist_pipeline.as_ref()?;
+        Some(pipeline.flush_gate(Arc::clone(&self.db), Arc::clone(&self.deferred_commits)))
     }
 
     /// Install a pending result to exercise callers' preservation of apply errors.
@@ -991,12 +1002,16 @@ impl StateStore {
     }
 
     /// Wait for all queued persist jobs to complete.
-    /// Must be called before rollback/reorg or on shutdown.
+    /// Must be called before rollback/reorg or on shutdown. At the tip the
+    /// blocks are on disk afterwards; while the node syncs they are committed.
     pub fn flush_persist_pipeline(&self) -> Result<(), StateError> {
         self.drain_persist_results()?;
         if let Some(ref pipeline) = self.persist_pipeline {
             if let Some(crate::persist::PersistResult::Err { height, error }) = pipeline.flush() {
                 return Err(StateError::PersistFailed { height, error });
+            }
+            if self.deferred_commits.tip_blocks() > 0 && pipeline.waits_for_durable() {
+                self.force_durable_flush()?;
             }
         }
         Ok(())
@@ -1093,7 +1108,9 @@ impl StateStore {
     ///
     /// When enabled, block commits use `Durability::None` except every
     /// `flush_interval` blocks. On disable, forces a durable flush of
-    /// any pending non-durable commits.
+    /// any pending non-durable commits; after that, the background writer
+    /// makes one commit in `flush_interval` blocks durable, or every one if it
+    /// is 0. Blocks of this node and those that replace others never wait.
     pub fn set_ibd_mode(&mut self, enabled: bool, flush_interval: u32) -> Result<(), StateError> {
         self.drain_persist_results()?;
         if self.ibd_mode && !enabled {
@@ -1103,6 +1120,9 @@ impl StateStore {
             self.flush_persist_pipeline()?;
             self.force_durable_flush()?;
         }
+        self.flush_persist_pipeline()?;
+        self.deferred_commits
+            .set_tip_blocks(if enabled { 0 } else { flush_interval });
         self.ibd_mode = enabled;
         self.ibd_flush_interval = flush_interval;
         self.ibd_blocks_since_flush = 0;
@@ -1502,17 +1522,12 @@ impl StateStore {
         Ok(())
     }
 
-    /// Build a serve-ready snapshot at the current
-    /// `best_full_block_height`. Returns a
-    /// [`crate::avl::snapshot_codec::SnapshotServer`] holding the
-    /// manifest, chunks, and the (height, manifest_id) pair to
-    /// advertise via `SnapshotsInfo`.
+    /// Build the state snapshot at the current `best_full_block_height` in
+    /// memory: the manifest, the chunks, and the (height, manifest_id) pair.
     ///
-    /// Walks the full AVL+ tree — `O(N)` in tree size — so callers
-    /// should only invoke this when:
-    /// 1. The tip is at a Scala-aligned snapshot boundary
-    ///    (`best_full_block_height % SNAPSHOT_EVERY == SNAPSHOT_EVERY - 1`), AND
-    /// 2. We don't already have a snapshot cached at this height.
+    /// For small states and as a reference. It needs the whole state in memory
+    /// (about 1 GB on mainnet) and blocks the caller; the node writes
+    /// [`CommittedSnapshot::write_snapshot_file`] instead.
     ///
     /// Mainnet uses `manifest_depth = 14`
     /// ([`crate::avl::snapshot_codec::MAINNET_MANIFEST_DEPTH`]).
@@ -2546,8 +2561,11 @@ impl StateStore {
     /// cannot recover these. Their header is stored first, durably,
     /// and without them it can stand as the best header with a body
     /// no node can serve.
+    ///
+    /// `header_id` is their block: once applied, it is on disk at once.
     pub fn store_block_sections_durable(
         &self,
+        header_id: &[u8; 32],
         sections: &[(&[u8; 32], &[u8], u8)],
     ) -> Result<(), StateError> {
         let mut kept = Vec::with_capacity(sections.len());
@@ -2556,7 +2574,23 @@ impl StateStore {
                 kept.push((id, bytes, section_type));
             }
         }
-        self.headers.store_block_sections_durable(&kept)
+        self.headers.store_block_sections_durable(&kept)?;
+        let mut submitted = self.submitted_blocks.lock().expect("no panic with it");
+        if !submitted.contains(header_id) {
+            // Some are never applied; only the last few are of interest.
+            if submitted.len() == MAX_SUBMITTED_BLOCKS {
+                submitted.remove(0);
+            }
+            submitted.push(*header_id);
+        }
+        Ok(())
+    }
+
+    /// Whether the block was submitted here. Asked once, when it is applied.
+    fn take_submitted(&self, header_id: &[u8; 32]) -> bool {
+        let mut submitted = self.submitted_blocks.lock().expect("no panic with it");
+        let at = submitted.iter().position(|id| id == header_id);
+        at.map(|at| submitted.remove(at)).is_some()
     }
 
     /// Read the persistent UTXO-bootstrap provenance marker. Returns
@@ -4108,8 +4142,12 @@ impl StateStore {
         }
         let chain_state_bytes = cs.serialize();
 
-        let durable_this_block = if self.ibd_mode && self.ibd_flush_interval > 0 {
+        let durable_this_block = if self.take_submitted(header_id) {
+            true
+        } else if self.ibd_mode && self.ibd_flush_interval > 0 {
             self.ibd_blocks_since_flush.saturating_add(1) >= self.ibd_flush_interval
+        } else if self.persist_pipeline.is_some() && self.deferred_commits.tip_blocks() > 0 {
+            height <= self.durable_to
         } else {
             true
         };
@@ -4652,6 +4690,98 @@ mod tests {
             4
         );
         assert!(!store.ibd_mode());
+    }
+
+    /// The height a start finds after a process did these steps and ended
+    /// without closing anything: `a<height>[.<id>]` apply, `s<id>` store the
+    /// sections of a submitted block, `r<height>` roll back, `f` flush, `c`
+    /// close. A process of its own, because Windows locks the open database.
+    fn height_after_crash(steps: &str) -> u32 {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.redb");
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "store::tests::crash_child", "--ignored"])
+            .env("STATE_CRASH_DB", &path)
+            .env("STATE_CRASH_STEPS", steps)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&child.stderr);
+        assert_eq!(child.status.code(), Some(7), "{steps}: {stderr}");
+        StateStore::open(&path).unwrap().height()
+    }
+
+    #[test]
+    #[ignore = "subprocess helper of height_after_crash"]
+    fn crash_child() {
+        let Some(path) = std::env::var_os("STATE_CRASH_DB") else {
+            return;
+        };
+        let mut store = StateStore::open(Path::new(&path)).unwrap();
+        store.initialize_genesis(&[]).unwrap();
+        let root = store.root_digest();
+        store.enable_persist_pipeline(4).unwrap();
+        store.set_ibd_mode(true, 500).unwrap();
+        store.set_ibd_mode(false, 8).unwrap();
+        for step in std::env::var("STATE_CRASH_STEPS").unwrap().split(' ') {
+            let (step, at) = step.split_at(1);
+            let (at, id) = at.split_once('.').unwrap_or((at, at));
+            let id = [id.parse().unwrap_or(0); 32];
+            match step {
+                "a" => {
+                    let height = at.parse().unwrap();
+                    store
+                        .apply_block_unchecked(height, &id, &root, &[])
+                        .unwrap();
+                    let pipeline = store.persist_pipeline.as_ref().unwrap();
+                    assert!(pipeline.flush().is_none());
+                    store.flush_gate().unwrap().wait().unwrap();
+                    let tip = store.reader_handle().committed_tip().unwrap();
+                    assert_eq!(tip, Some((height, id)));
+                }
+                "s" => store.store_block_sections_durable(&id, &[]).unwrap(),
+                "r" => store.rollback_to(at.parse().unwrap()).unwrap(),
+                "f" => store.flush_persist_pipeline().unwrap(),
+                "c" => store.shutdown_cleanly().unwrap(),
+                _ => panic!("{step}"),
+            }
+        }
+        std::process::exit(7);
+    }
+
+    #[test]
+    fn at_the_tip_a_crash_costs_fewer_blocks_than_one_durable_commit_is_for() {
+        let mut steps = String::from("a1");
+        for height in 2..=17 {
+            if [2, 8, 9, 16, 17].contains(&height) {
+                assert_eq!(height_after_crash(&steps), (height - 1) / 8 * 8);
+            }
+            steps += &format!(" a{height}");
+        }
+        assert_eq!(height_after_crash(&steps), 16);
+        // What a caller flushes or closes is on disk.
+        assert_eq!(height_after_crash("a1 a2 a3 f"), 3);
+        assert_eq!(height_after_crash("a1 a2 a3 c"), 3);
+    }
+
+    #[test]
+    fn a_submitted_block_is_on_disk_once_it_is_applied() {
+        // Block 3 comes before its parent, which does not count as submitted.
+        // Storing its sections puts block 1 on disk.
+        assert_eq!(height_after_crash("a1 s3 a2"), 1);
+        assert_eq!(height_after_crash("a1 s3 a2 a3"), 3);
+        assert_eq!(height_after_crash("a1 s3 a2 a3 a4"), 3);
+        // Another block at its height is not it.
+        assert_eq!(height_after_crash("a1 s3 a2 a3.103"), 1);
+    }
+
+    #[test]
+    fn blocks_that_replace_others_are_on_disk_at_once() {
+        assert_eq!(height_after_crash("a1 a2 a3 r1"), 1);
+        assert_eq!(height_after_crash("a1 a2 a3 r1 a2.102 a3.103 a4 a5"), 4);
+        // The second rollback is from a lower tip than the first.
+        let twice = "a1 a2 a3 a4 a5 a6 r3 a4.104 r2 a3.103 a4.105 a5.105 a6.106";
+        assert_eq!(height_after_crash(twice), 6);
+        assert_eq!(height_after_crash(&format!("{twice} a7 a8")), 7);
     }
 
     #[cfg(feature = "test-utils")]

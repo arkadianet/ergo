@@ -1053,6 +1053,13 @@ async fn run_inner_with_backend(
         None
     };
 
+    let snapshot_state = match store.as_utxo() {
+        Some(utxo) => super::snapshot_state::SnapshotState::load(&config.data_dir, |id| {
+            super::sync_tick::snapshot_is_on_chain(utxo, id)
+        }),
+        None => super::snapshot_state::SnapshotState::disabled(),
+    };
+
     let mut state = NodeState {
         store,
         coordinator,
@@ -1138,7 +1145,7 @@ async fn run_inner_with_backend(
             .checked_sub(config.sync_interval)
             .unwrap_or_else(Instant::now),
         anchor_tip_cursor: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
-        snapshot_state: super::snapshot_state::SnapshotState::new(),
+        snapshot_state,
         snapshot_bootstrap: ergo_sync::snapshot_bootstrap::SnapshotBootstrap::new(),
         // Pre-resolved above to avoid the partial-move conflict
         // with `store` (the condition needs &store; the field-init

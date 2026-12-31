@@ -237,7 +237,7 @@ pub fn store_mined_sections(
         .each_ref()
         .map(|section| (&section.id, section.bytes.as_slice(), section.type_id));
     state
-        .store_block_sections_durable(&sections)
+        .store_block_sections_durable(&mined.header_id, &sections)
         .map_err(MiningSubmitError::PersistSection)
 }
 
