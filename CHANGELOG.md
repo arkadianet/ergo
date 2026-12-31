@@ -24,6 +24,7 @@ infrastructure.
   - A daemon of 0.19.0 with an older node says "the node does not serve /api/v1/wallet-sync/: update ergo-walletd and the node together".
   - An older daemon with a node of 0.19.0 cannot say it as clearly. Its log and its status show `chain protocol failure: invalid chain JSON response`, and it stops syncing. The node logs that an `ergo-walletd` older than 0.19.0 asked for data. Upgrade the daemon and start it again.
 - **Many addresses under `/api/v1` moved.** An old address answers `410` and names the new one. [docs/native-api.md](docs/native-api.md) has the whole table and the answers that changed. Monitors that used `/api/v1/health` need a change: its successor `node/readiness` is `503` while the node syncs.
+- **Update your nginx file if it comes from `deploy/nginx/ergo-node.conf` of an older version.** The file of 0.19.0 has new rules, for two reasons. The addresses for the wallet daemon moved to `/api/v1/wallet-sync`, and the old file lets the public reach them. `/api/v1/transactions/check` runs scripts and costs the node ten times an ordinary request; the old file gives it the looser limit of block and transaction reads. See [the proxy guide](docs/reverse-proxy.md#after-an-upgrade-to-0190).
 - **`/wallet/*` and `/scan/*` of `ergo-walletd` have other request and answer shapes.** Check a program of yours that uses them; the list is below.
 
 The node's own routes outside `/api/v1` did not change.
