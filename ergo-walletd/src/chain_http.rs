@@ -879,7 +879,7 @@ impl ChainClient for HttpChainClient {
         if actual != tip {
             return Err(ChainClientError::stale_tip(tip, actual));
         }
-        let block = neutral_block(response.block)?;
+        let block = neutral_block(response.block, true)?;
         if block.height != height {
             return Err(ChainClientError::Protocol(
                 "block-at returned wrong height".into(),
@@ -1494,7 +1494,11 @@ fn bind_transactions(
     Ok(())
 }
 
-fn neutral_block(block: wire::ChainBlock) -> Result<ChainBlock, ChainClientError> {
+/// `keep_bytes` keeps the serialized transactions, which a scan does not need.
+fn neutral_block(
+    block: wire::ChainBlock,
+    keep_bytes: bool,
+) -> Result<ChainBlock, ChainClientError> {
     let block_id = decode_id(&block.block_id, "block_id")?;
     if block.height > 0 && block_id == [0; 32] {
         return Err(ChainClientError::Protocol(
@@ -1575,8 +1579,11 @@ fn neutral_block(block: wire::ChainBlock) -> Result<ChainBlock, ChainClientError
             tx_id,
             inputs,
             outputs,
-            // Verified above; the wallet service does not need the bytes.
-            bytes: None,
+            bytes: transaction
+                .bytes
+                .filter(|_| keep_bytes)
+                .map(|bytes| decode_hex(&bytes, "transaction bytes"))
+                .transpose()?,
         });
     }
     Ok(ChainBlock {
@@ -1611,7 +1618,7 @@ fn neutral_blocks_since(
             let mut block_ids = std::collections::BTreeSet::new();
             let mut blocks = Vec::with_capacity(forward.blocks.len());
             for block in forward.blocks {
-                let block = neutral_block(block)?;
+                let block = neutral_block(block, false)?;
                 if block.height != expected_height {
                     return Err(ChainClientError::Protocol(format!(
                         "chain block height {} does not match expected {expected_height}",

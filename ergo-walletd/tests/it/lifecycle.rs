@@ -125,7 +125,12 @@ async fn seed_routes_require_the_local_key_before_parsing_every_request() {
             .oneshot(Request::builder().uri(&route).body(Body::empty()).unwrap())
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{route}");
+        // The Scala node answers 403 on its routes.
+        let refused = match route.starts_with("/scan/") {
+            true => StatusCode::FORBIDDEN,
+            false => StatusCode::UNAUTHORIZED,
+        };
+        assert_eq!(response.status(), refused, "{route}");
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     }
     for (method, route) in LIFECYCLE_ROUTE_INVENTORY {
@@ -235,7 +240,7 @@ async fn init_unlock_key_changes_and_lock_use_the_shared_engine() {
     assert_eq!(body["reason"], "wallet_locked");
     let (status, body) = check().await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["reason"], "wallet_locked");
+    assert_eq!(body["code"], "wallet_locked");
     unlock(&app).await;
     for (status, body) in [verify().await, check().await] {
         assert_eq!(status, StatusCode::OK);
@@ -411,33 +416,29 @@ async fn watch_mode_stays_secret_free() {
     assert!(!dir.path().join("wallet").exists());
 }
 
-/// A short password is accepted on all four routes and the answer says that it
+/// A short password is accepted on the routes and the answer says that it
 /// is weak, without repeating it. A longer one gets the answers clients know.
 #[tokio::test]
 async fn a_weak_password_is_accepted_with_a_warning() {
-    let restore = |pass: &str, native: bool| {
-        if native {
-            json!({"mnemonic": MNEMONIC, "pass": pass, "derivation": {"type": "eip3"}})
-        } else {
-            json!({"mnemonic": MNEMONIC, "pass": pass})
-        }
-    };
-    for (route, body) in [
-        ("/api/v1/wallet/init", None),
-        ("/wallet/init", None),
-        ("/api/v1/wallet/restore", Some(true)),
-        ("/wallet/restore", Some(false)),
+    let restore =
+        |pass: &str| json!({"mnemonic": MNEMONIC, "pass": pass, "derivation": {"type": "eip3"}});
+    for (route, restoring) in [
+        ("/api/v1/wallet/init", false),
+        ("/wallet/init", false),
+        ("/api/v1/wallet/restore", true),
     ] {
         for (pass, weak) in [("q7#", true), (PASSWORD, false)] {
             let dir = tempfile::tempdir().unwrap();
             let app = app(&dir, Arc::new(NoChain));
-            let body = body.map_or_else(|| json!({"pass": pass}), |native| restore(pass, native));
+            let body = match restoring {
+                true => restore(pass),
+                false => json!({"pass": pass}),
+            };
             let (status, answer) = response(&app, Method::POST, route, Some(body)).await;
             assert_eq!(status, StatusCode::OK, "{route}: {answer}");
             let warning = answer.get("warning").and_then(Value::as_str);
             assert_eq!(warning.is_some(), weak, "{route}: {answer}");
             assert!(!warning.unwrap_or_default().contains(pass));
-            let restoring = route.ends_with("restore");
             assert_eq!(answer.get("mnemonic").is_some(), !restoring, "{route}");
             assert!(weak || !restoring || answer.is_null(), "{route}: {answer}");
         }

@@ -16,6 +16,7 @@ pub mod migration;
 pub mod node_routes;
 pub mod onboard;
 mod ownership;
+mod scala_error;
 pub mod seal;
 #[cfg(unix)]
 pub mod socket;

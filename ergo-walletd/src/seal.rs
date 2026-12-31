@@ -36,6 +36,7 @@ use crate::chain_http::HttpChainClient;
 use crate::config::{ApiKey, Config, ConfigError, WalletMode};
 use crate::encrypted_db::{self, DataKey, EncryptedDbError};
 use crate::host::{FileAttemptJournal, SpendingCapabilities, WalletHost, UNLOCK_ATTEMPTS_FILE};
+use crate::scala_error::ScalaError;
 use crate::spending::RemoteSpendingAccess;
 use crate::sync::{StandaloneSyncer, SyncConfig};
 use crate::tip::CachedNodeTip;
@@ -671,19 +672,6 @@ fn native_error(error: &WalletAdminError) -> Response {
     )
 }
 
-fn scala_error(error: &WalletAdminError) -> Response {
-    let mapped = WalletErrorSurface::Scala.map(error);
-    let status = StatusCode::from_u16(mapped.status).expect("protocol status is valid");
-    let detail = (!status.is_server_error()).then(|| error.to_string());
-    no_store(
-        (
-            status,
-            Json(serde_json::json!({"reason": mapped.reason, "detail": detail})),
-        )
-            .into_response(),
-    )
-}
-
 fn sealed_response() -> Response {
     no_store(
         (
@@ -726,30 +714,49 @@ async fn status(State(gate): State<Arc<Gate>>) -> Response {
 }
 
 /// Unseal, then (seed mode) unlock the engine with the same password.
-async fn unlock_with(gate: Arc<Gate>, body: axum::body::Bytes, scala: bool) -> Response {
-    let render = if scala { scala_error } else { native_error };
+async fn unlock_with(gate: &Arc<Gate>, secret: Zeroizing<String>) -> Result<(), WalletAdminError> {
+    let opened = gate.unseal(secret.clone()).await?;
+    match opened.host {
+        Some(host) => host.unlock(secret.to_string()).await,
+        None => Ok(()),
+    }
+}
+
+async fn unlock_native(State(gate): State<Arc<Gate>>, body: axum::body::Bytes) -> Response {
     let secret = match parse_secret(&body) {
         Ok(secret) => secret,
         Err(response) => return response,
     };
-    let opened = match gate.unseal(secret.clone()).await {
-        Ok(opened) => opened,
-        Err(error) => return render(&error),
-    };
-    if let Some(host) = opened.host {
-        if let Err(error) = host.unlock(secret.to_string()).await {
-            return render(&error);
-        }
+    match unlock_with(&gate, secret).await {
+        Ok(()) => no_store(StatusCode::OK.into_response()),
+        Err(error) => native_error(&error),
     }
-    no_store(StatusCode::OK.into_response())
-}
-
-async fn unlock_native(State(gate): State<Arc<Gate>>, body: axum::body::Bytes) -> Response {
-    unlock_with(gate, body, false).await
 }
 
 async fn unlock_scala(State(gate): State<Arc<Gate>>, body: axum::body::Bytes) -> Response {
-    unlock_with(gate, body, true).await
+    let Ok(secret) = parse_secret(&body) else {
+        return ScalaError::bad_request("expected {\"pass\": string}").into_response();
+    };
+    match unlock_with(&gate, secret).await {
+        Ok(()) => no_store(Json("OK").into_response()),
+        Err(error) => ScalaError::from(error).into_response(),
+    }
+}
+
+/// `/wallet/status` of a sealed daemon: an initialized, locked wallet, so an
+/// application goes on to unlock it. `sealed` is an addition.
+async fn status_scala() -> Response {
+    no_store(
+        Json(serde_json::json!({
+            "isInitialized": true,
+            "isUnlocked": false,
+            "changeAddress": "",
+            "walletHeight": 0,
+            "error": "",
+            "sealed": true,
+        }))
+        .into_response(),
+    )
 }
 
 /// Unseal without unlocking: sync resumes, spending stays locked.
@@ -770,7 +777,12 @@ async fn seal(State(gate): State<Arc<Gate>>) -> Response {
     no_store(StatusCode::ACCEPTED.into_response())
 }
 
-async fn sealed_fallback() -> Response {
+async fn sealed_fallback(uri: axum::http::Uri) -> Response {
+    if ScalaError::applies_to(uri.path()) {
+        let detail = "The wallet is sealed since the daemon started; unlock it first";
+        return ScalaError::new(StatusCode::SERVICE_UNAVAILABLE, "wallet_sealed", detail)
+            .into_response();
+    }
     sealed_response()
 }
 
@@ -781,6 +793,12 @@ pub(crate) fn sealed_router(gate: Arc<Gate>, key: ApiKey) -> Router {
         .route("/api/v1/wallet/unlock", post(unlock_native))
         .route("/wallet/unlock", post(unlock_scala))
         .layer(DefaultBodyLimit::max(MAX_SECRET_BODY));
+    let scala_status = Router::new()
+        .route("/wallet/status", get(status_scala))
+        .layer(axum::middleware::from_fn_with_state(
+            key.clone(),
+            crate::lifecycle_api::authenticate,
+        ));
     let api = Router::new()
         .route("/api/v1/wallet/lifecycle/status", get(status))
         .route("/api/v1/wallet/seal", post(seal))
@@ -792,6 +810,7 @@ pub(crate) fn sealed_router(gate: Arc<Gate>, key: ApiKey) -> Router {
             crate::lifecycle_api::authenticate,
         ));
     if gate.context.config.mode == WalletMode::Seed {
+        let api = api.merge(scala_status);
         crate::full_api::ui::router().merge(api)
     } else {
         api

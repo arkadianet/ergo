@@ -64,18 +64,31 @@ pub struct AddBoxRequestDto {
     pub box_json: serde_json::Value,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+/// A box of a listing as the engine returns it. The transport renders it; it
+/// is not a wire shape.
+#[derive(Clone, Debug)]
 pub struct ScanBoxEntry {
     pub box_id: String,
     pub value: u64,
     pub inclusion_height: Option<u32>,
     pub confirmations_num: Option<i64>,
     pub spent: bool,
+    /// False for an output of a pool transaction.
+    pub onchain: bool,
+    /// The spending transaction and the height of its block.
+    pub spent_in: Option<(String, u32)>,
+    /// A mining reward that cannot be spent yet.
+    pub immature: bool,
+    /// Every scan the box belongs to, the reserved ones included.
+    pub scans: Vec<u16>,
+    /// The serialized box as hex. Empty for a box an earlier version stored
+    /// without its bytes.
     pub bytes: String,
+    /// Creating transaction and output index of a box without `bytes`.
+    pub origin: Option<(String, u16)>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScanBoxFilter {
     #[serde(default)]
@@ -90,6 +103,19 @@ pub struct ScanBoxFilter {
     pub limit: i32,
     #[serde(default)]
     pub offset: i32,
+}
+
+impl Default for ScanBoxFilter {
+    fn default() -> Self {
+        Self {
+            min_confirmations: 0,
+            max_confirmations: neg_one(),
+            min_inclusion_height: 0,
+            max_inclusion_height: neg_one(),
+            limit: default_limit(),
+            offset: 0,
+        }
+    }
 }
 
 fn neg_one() -> i32 {

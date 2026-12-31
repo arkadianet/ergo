@@ -385,7 +385,11 @@ pub(crate) async fn restore(
         .restore(req.mnemonic, req.mnemonic_pass, req.pass, use_pre_1627)
         .await
         .map_err(error::map_err)?;
-    Ok(super::compat::restored(warning))
+    use axum::response::IntoResponse;
+    Ok(match warning {
+        Some(warning) => Json(serde_json::json!({ "warning": warning })).into_response(),
+        None => StatusCode::OK.into_response(),
+    })
 }
 
 /// Address index = the last derivation-path component (e.g. `5` in

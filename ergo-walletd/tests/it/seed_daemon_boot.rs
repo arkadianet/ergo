@@ -363,6 +363,19 @@ fn seed_daemon_loads_separate_credentials_syncs_and_restarts_locked() {
         )),
         json!({"initialized": true, "locked": true, "sealed": true})
     );
+    // An application for the Scala node sees a locked wallet, which it unlocks,
+    // and Scala's error body elsewhere.
+    let status = local_response(&client, &restarted, Method::GET, "/wallet/status", None);
+    assert_eq!(
+        json_body(status),
+        json!({"isInitialized": true, "isUnlocked": false, "changeAddress": "",
+               "walletHeight": 0, "error": "", "sealed": true})
+    );
+    let refused = local_response(&client, &restarted, Method::GET, "/wallet/balances", None);
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let refused: Value = serde_json::from_slice(&refused.bytes().unwrap()).unwrap();
+    assert_eq!(refused["error"], 503);
+    assert_eq!(refused["code"], "wallet_sealed");
     // Sealed: no wallet data is served, and the database on disk is ciphertext.
     let sealed = local_response(
         &client,

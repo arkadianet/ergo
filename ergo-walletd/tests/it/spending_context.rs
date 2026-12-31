@@ -160,13 +160,11 @@ impl ergo_api::NodeSubmit for VerifyingSubmit {
     }
     async fn submit_transaction_json(
         &self,
-        _input: ergo_api::compat::types::ScalaTransactionInput,
-        _mode: SubmitMode,
+        input: ergo_api::compat::types::ScalaTransactionInput,
+        mode: SubmitMode,
     ) -> Result<String, SubmitError> {
-        Err(SubmitError {
-            reason: "unsupported".into(),
-            detail: None,
-        })
+        let bytes = ergo_node::api_bridge::decode_scala_transaction(&input).unwrap();
+        self.submit_transaction(bytes, mode).await
     }
 }
 
@@ -871,12 +869,14 @@ fn daemon_and_in_process_engine_build_same_transaction_and_remote_send_verifies_
             ("/wallet/payment/send", payment.clone()),
         ] {
             let (status, body) = runtime.block_on(daemon_request(&app, path, body));
-            assert_eq!(
-                status,
-                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
-                "{body}"
-            );
-            assert_eq!(body["reason"], "insufficient_funds");
+            // The Scala-compatible route has Scala's status, and the cause in
+            // `code`.
+            let (refused, cause) = match path.starts_with("/api/v1/") {
+                true => (axum::http::StatusCode::UNPROCESSABLE_ENTITY, "reason"),
+                false => (axum::http::StatusCode::BAD_REQUEST, "code"),
+            };
+            assert_eq!(status, refused, "{body}");
+            assert_eq!(body[cause], "insufficient_funds");
         }
     };
     refused_while_pending();

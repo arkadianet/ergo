@@ -327,11 +327,6 @@ else is `403 not-passed-on`: `/mining/*`, `/node/shutdown`, `/peers/connect`,
 `/api/v1/*` is always the daemon's own; the node's native routes are at the node
 only.
 
-The daemon's own answers can differ from the Scala node's:
-`/wallet/transaction/generate` and `/wallet/transaction/sign` answer
-`{"transaction": {"bytes": "<hex>"}}`, not the transaction as JSON. Send that hex
-string to `/transactions/bytes`.
-
 - **Credentials.** The node sees the path, the query, the body and the
   `Accept`, `Accept-Encoding` and `Content-Type` headers. `api_key`,
   `Authorization` and cookies stay at the daemon. The node never passes
@@ -350,9 +345,46 @@ string to `/transactions/bytes`.
   With `node-no-answer` or `504 node-timeout` the node may have received the
   request, so look for a transaction before sending it again.
 
-Whoever reaches the daemon's address reaches these routes. Behind a reverse
+Whoever reaches the daemon's address reaches the routes that `serve_node_api`
+adds. Behind a reverse
 proxy that is everyone the proxy lets in, and a node on the same host counts
 them as local clients, which have no request budget.
+
+### Differences from the Scala node's wallet API
+
+The daemon's `/wallet/*` and `/scan/*` routes follow the Scala node 6.0.9 in
+their field names, types, `null`s, status codes and error body. `ergo-walletd/tests/it/scala_shapes.rs` holds one request and the
+expected answer for each of them. These differences are deliberate:
+
+- **Private keys stay in the daemon.** `/wallet/getPrivateKey` is always `403`.
+- **Signing nonces.** `/wallet/generateCommitments` gives a single-use handle as
+  `secret`, not the nonce. Pass the hints back unchanged. See
+  [`multisig_nonces`](configuration.md#ergo-walletdtoml-security).
+- **Errors.** The body has one more member, `code`, which names the cause, such
+  as `wallet_locked` or `insufficient_funds`. Three statuses have no counterpart
+  in the Scala node: `409` while the wallet has to read blocks again
+  (`scan_invalidated`) or the chain moved during a request (`stale_chain_tip`),
+  `429` after too many wrong passwords, and `503` when the node does not answer.
+- **A daemon that has just started is sealed.** `/wallet/status` then answers a
+  locked wallet, with `"sealed": true` added, and `/wallet/unlock` opens it. Every
+  other route is `503` until then.
+- **Past transactions come from the node.** The wallet keeps which transactions
+  are its own, not their content. `/wallet/transactions`, `transactionById` and
+  `transactionsByScanId` read them from the node's blocks, check them and keep
+  them in memory. The first listing of a long history takes a while; `offset` and
+  `limit` shorten it. If the node has pruned such a block, the answer is `503`.
+- **Mining rewards.** Scan 9 lists every reward, also after it matured, and
+  `scans` of such a box stays `[9]`. The Scala node moves it to scan 10.
+- **Issuing a token.** Without `ergValue` the box holds 0.001 ERG, not the
+  smallest amount possible. Additional `registers` are refused.
+- **Fee.** Without `fee`, `/wallet/transaction/*` pays the minimum fee. The Scala
+  node builds a transaction without one.
+- **Scans.** A removed scan lists nothing, and `/scan/p2sRule` refuses P2SH
+  addresses.
+- **Additions.** `/wallet/init` takes `strength` and adds a `warning` about a weak
+  password; `/wallet/rescan` takes `noActivityBefore`; `/wallet/deriveKey` and
+  `deriveNextKey` take `fresh`; the `/wallet/transaction/*` requests take
+  `inputs` and `dataInputs`, boxes by id.
 
 ## Parallel library work
 

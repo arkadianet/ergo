@@ -32,13 +32,16 @@ use super::spending_context::{
 };
 use super::support::PATIENCE;
 
-const FUNDS: u64 = 100_000_000;
+pub(super) const FUNDS: u64 = 100_000_000;
 
 /// Path and `api_key` of every request the node saw.
 type Seen = Arc<Mutex<Vec<(String, Option<String>)>>>;
 
-struct Node {
-    api: NodeApi,
+/// Amount of the token in the same box.
+pub(super) const TOKENS: u64 = 1_000;
+
+pub(super) struct Node {
+    pub(super) api: NodeApi,
     submitted: Arc<VerifyingSubmit>,
     seen: Seen,
     /// The block that pays the test wallet.
@@ -54,7 +57,11 @@ fn funding() -> Transaction {
         FUNDS,
         read_ergo_tree(&mut VlqReader::new(&tree)).unwrap(),
         1,
-        Vec::new(),
+        // Issued by this transaction, so it has the id of the first input.
+        vec![ergo_ser::token::Token {
+            token_id: ergo_ser::token::TokenId::from_bytes(*funding.inputs[0].box_id.as_bytes()),
+            amount: TOKENS,
+        }],
         ergo_ser::register::AdditionalRegisters::empty(),
     )
     .unwrap()];
@@ -62,7 +69,11 @@ fn funding() -> Transaction {
 }
 
 /// The node's whole API over a real store.
-fn node(dir: &Path) -> Node {
+pub(super) fn node(dir: &Path) -> Node {
+    node_with_pool(dir, Vec::new())
+}
+
+pub(super) fn node_with_pool(dir: &Path, transactions: Vec<Transaction>) -> Node {
     let funding = funding();
     let funds = first_output(&funding);
     let box_id = *funds.box_id().unwrap().as_bytes();
@@ -74,7 +85,14 @@ fn node(dir: &Path) -> Node {
     apply_block(&mut store, 2, block, vec![transaction()]);
 
     let mut snapshot = publication(&store, &transaction(), 1);
-    snapshot.pool_full_txs = Arc::new(Vec::new());
+    let transactions = transactions.iter().map(|tx| {
+        let id = *transaction_id(tx).unwrap().as_bytes();
+        let mut bytes = ergo_primitives::writer::VlqWriter::new();
+        ergo_ser::transaction::write_transaction(&mut bytes, tx).unwrap();
+        let bytes: Arc<[u8]> = Arc::from(bytes.result());
+        (ergo_primitives::digest::Digest32::from_bytes(id), bytes)
+    });
+    snapshot.pool_full_txs = Arc::new(transactions.collect());
     let pool = SnapshotPublisher::new(snapshot.info.clone(), Instant::now(), Default::default());
     let pool = pool.handle();
     pool.store(Arc::new(snapshot));
@@ -153,7 +171,7 @@ fn node(dir: &Path) -> Node {
     }
 }
 
-fn start(dir: &Path, node_url: &str, api: &str, client: &Client) -> RunningDaemon {
+pub(super) fn start(dir: &Path, node_url: &str, api: &str, client: &Client) -> RunningDaemon {
     let address = free_address();
     let config = write_config(dir, &dir.join("data"), "seed", node_url, address);
     let mut file = std::fs::OpenOptions::new()
@@ -254,7 +272,7 @@ fn an_application_needs_only_the_daemons_address() {
         let status = answer.status();
         let body: Value = serde_json::from_slice(&answer.bytes().unwrap()).unwrap();
         assert!(
-            status == StatusCode::OK || body["reason"] == "scan_invalidated",
+            status == StatusCode::OK || body["code"] == "scan_invalidated",
             "{status} {body}"
         );
         body
@@ -270,14 +288,13 @@ fn an_application_needs_only_the_daemons_address() {
         "/wallet/transaction/generate",
         json!({"requests": [{"address": address, "value": 10_000_000}], "fee": 1_000_000}),
     );
-    let signed = signed["transaction"]["bytes"].clone();
     assert!(node.submitted.signed.lock().unwrap().is_empty());
-    let id = application.post("/transactions/bytes", signed.clone());
+    let id = application.post("/transactions", signed.clone());
     let sent = node.submitted.signed.lock().unwrap().clone();
     assert_eq!(sent.len(), 1);
-    assert_eq!(signed, hex::encode(&sent[0]));
     let sent = read_transaction(&mut VlqReader::new(&sent[0])).unwrap();
     assert_eq!(id, hex::encode(transaction_id(&sent).unwrap().as_bytes()));
+    assert_eq!(id, signed["id"]);
 
     // The node's operator routes stay closed, with the daemon's credential and
     // with the node's.
@@ -304,7 +321,7 @@ fn an_application_needs_only_the_daemons_address() {
     let mut passed_on = 0;
     for (path, key) in node.seen.lock().unwrap().iter() {
         assert_ne!(key.as_deref(), Some(LOCAL_KEY), "{path}");
-        if ["/info", "/blocks/", "/transactions/"]
+        if ["/info", "/blocks/", "/transactions"]
             .iter()
             .any(|asked| path.starts_with(asked))
         {

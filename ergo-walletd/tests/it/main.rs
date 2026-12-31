@@ -11,6 +11,7 @@ mod lifecycle;
 mod node_api;
 mod one_address;
 mod routes;
+mod scala_shapes;
 mod scan_registry_rewind;
 mod seed_daemon_boot;
 mod sim_chain;

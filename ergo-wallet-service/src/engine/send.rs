@@ -8,8 +8,8 @@ use parking_lot::RwLock;
 
 use ergo_wallet_protocol::native::dto as ndto;
 use ergo_wallet_protocol::scala::sending::{
-    BoxesCollectRequest, BoxesCollectResponse, PaymentRequestDto, TransactionGenerateRequest,
-    TransactionGenerateResponse, TransactionGenerateUnsignedRequest,
+    BoxesCollectRequest, BoxesCollectResponse, ChangeBoxDto, PaymentRequestDto,
+    TransactionGenerateRequest, TransactionGenerateResponse, TransactionGenerateUnsignedRequest,
     TransactionGenerateUnsignedResponse, TransactionSendRequest, TransactionSignRequest,
     TransactionSignResponse,
 };
@@ -506,9 +506,14 @@ pub(crate) fn boxes_collect_impl(
 
     let boxes = selection.selected_ids.iter().map(hex::encode).collect();
     let change_boxes = if selection.change_erg > 0 || !selection.change_tokens.is_empty() {
-        // There is change; the actual change box will be built at tx-construction time.
-        // For now report the ERG change amount as a synthetic hex-encoded placeholder.
-        vec![hex::encode(selection.change_erg.to_be_bytes())]
+        vec![ChangeBoxDto {
+            value: selection.change_erg,
+            tokens: selection
+                .change_tokens
+                .iter()
+                .map(|(id, amount)| (hex::encode(id), *amount))
+                .collect(),
+        }]
     } else {
         vec![]
     };

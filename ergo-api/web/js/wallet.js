@@ -900,11 +900,11 @@ function renderJobNotice(items) {
 
 // ── refresh ──────────────────────────────────────────────────────────────────
 // A wallet daemon starts sealed after a restart: its database stays closed
-// until the wallet password unlocks it, and every wallet route answers
-// `503 wallet_sealed`. Only an existing wallet starts sealed, so it is shown
-// as locked, which offers the unlock form.
+// until the wallet password unlocks it, and its status says `sealed`. Only an
+// existing wallet starts sealed, so it is shown as locked, which offers the
+// unlock form.
 export function sealedWalletStatus(res) {
-  if (res.status !== 503 || res.data?.reason !== 'wallet_sealed') return null;
+  if (!res.ok || !res.data?.sealed) return null;
   return { isInitialized: true, isUnlocked: false, walletHeight: null, changeAddress: '', error: 'Sealed since the wallet daemon started. Unlock with the wallet password to open the wallet.' };
 }
 

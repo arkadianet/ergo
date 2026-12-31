@@ -1084,8 +1084,8 @@ clear:
 
 A daemon that restarts is **sealed**: it holds no key, does not open the
 database and does not sync. Lifecycle status reports
-`{initialized, locked, sealed: true}`; other wallet routes answer
-`503 wallet_sealed`. To resume:
+`{initialized, locked, sealed: true}`, and Scala's `/wallet/status` a locked
+wallet with `sealed: true`; other wallet routes answer `503 wallet_sealed`. To resume:
 
 - `POST /api/v1/wallet/unlock` (or Scala `/wallet/unlock`) with the wallet
   password unseals the database, starts sync and unlocks spending.

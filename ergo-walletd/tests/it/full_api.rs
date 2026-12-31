@@ -335,12 +335,12 @@ fn app_with_transactions(dir: &tempfile::TempDir) -> Router {
     drop(RedbWalletStore::open_standalone(&path).unwrap());
     let db = redb::Database::open(&path).unwrap();
     let write = db.begin_write().unwrap();
-    for height in [3u8, 7, 8] {
+    for height in [3, 7, 8] {
         let row = ergo_wallet_service::WalletTransaction {
-            tx_id: [height; 32],
-            block_height: height.into(),
+            tx_id: crate::support::small_transaction_id(height),
+            block_height: height,
             block_id: [0; 32],
-            wallet_outputs: vec![],
+            wallet_outputs: vec![[1; 32]],
             wallet_inputs: vec![],
         };
         write
@@ -372,6 +372,7 @@ async fn compat_transaction_lists_filter_by_height_or_confirmations() {
             ("", vec![3, 7, 8]),
             // A transaction in the newest scanned block has no confirmations.
             ("?minConfirmations=0", vec![3, 7, 8]),
+            ("?minConfirmations=-1", vec![3, 7, 8]),
             ("?minConfirmations=1", vec![3, 7]),
             ("?minConfirmations=2", vec![3]),
             ("?minConfirmations=9", vec![]),
@@ -388,19 +389,19 @@ async fn compat_transaction_lists_filter_by_height_or_confirmations() {
             let path = format!("{list}{query}");
             let (status, body) = request(&app, "GET", &path, Some(KEY), "").await;
             assert_eq!(status, StatusCode::OK, "{path}: {body}");
-            assert_eq!(body["total"], expected.len(), "{path}");
-            let listed: Vec<_> = body["items"]
+            let listed: Vec<_> = body
                 .as_array()
                 .unwrap()
                 .iter()
-                .map(|tx| tx["blockHeight"].as_u64().unwrap())
+                .rev()
+                .map(|tx| tx["inclusionHeight"].as_u64().unwrap())
                 .collect();
             assert_eq!(listed, expected, "{path}");
         }
         for query in [
             "?minConfirmations=1&minInclusionHeight=1",
             "?maxConfirmations=5&maxInclusionHeight=5",
-            "?minConfirmations=-1",
+            "?maxConfirmations=-1",
             "?minConfirmations=many",
         ] {
             let path = format!("{list}{query}");
@@ -410,8 +411,9 @@ async fn compat_transaction_lists_filter_by_height_or_confirmations() {
         // The page is taken from the filtered list.
         let path = format!("{list}?minConfirmations=1&offset=1&limit=1");
         let (_, body) = request(&app, "GET", &path, Some(KEY), "").await;
-        assert_eq!(body["total"], 2);
-        assert_eq!(body["items"][0]["blockHeight"], 7);
+        assert_eq!(body.as_array().unwrap().len(), 1);
+        assert_eq!(body[0]["inclusionHeight"], 3);
+        assert_eq!(body[0]["numConfirmations"], 5);
     }
 }
 
@@ -427,8 +429,13 @@ async fn native_and_compat_inventory_is_mounted_and_auth_precedes_payload_parsin
     for (method, path) in operations {
         for key in [None, Some("outbound-node-only-key")] {
             let (status, body) = request(&app, &method, &path, key, "{secret-not-json").await;
-            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
-            assert_eq!(body, json!({"reason":"unauthorized"}));
+            if path.starts_with("/api/v1/") {
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
+                assert_eq!(body, json!({"reason":"unauthorized"}));
+            } else {
+                assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
+                assert_eq!(body["code"], "unauthorized");
+            }
         }
         // Authenticate the same operation too: a nonexistent route can also
         // reject at the outer middleware, so its authorized surface matters.
@@ -617,7 +624,7 @@ async fn locked_wallet_send_uses_the_engine_and_never_submits() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["reason"], "wallet_locked");
+    assert_eq!(body["code"], "wallet_locked");
     assert_eq!(spy.refreshes.load(Ordering::SeqCst), 2);
     assert_eq!(spy.submissions.load(Ordering::SeqCst), 0);
 }
@@ -716,7 +723,7 @@ async fn wallet_shell_is_public_but_every_wallet_operation_is_private() {
         }
         if path == "/js/auth.js" {
             let source = std::str::from_utf8(&bytes).unwrap();
-            assert!(source.contains("status === 401 && reason === 'unauthorized'"));
+            assert!(source.contains("status === 403) && reason === 'unauthorized'"));
             assert!(source.contains("local_api_key_file"));
             assert!(source.contains("ergo.walletd.apikey"));
             assert!(source.contains("wallet operations"));
@@ -742,7 +749,7 @@ async fn wallet_shell_is_public_but_every_wallet_operation_is_private() {
                 .contains("Authorize with the contents of the <code>wallet-api-key</code> file"));
             assert!(!source.contains("Keys remain on your node"));
             // A sealed daemon must offer the unlock form, not a reconnect loop.
-            assert!(source.contains("reason !== 'wallet_sealed'"));
+            assert!(source.contains("res.data?.sealed"));
         }
         if path == "/js/wallet-transaction.js" {
             let source = std::str::from_utf8(&bytes).unwrap();
@@ -753,7 +760,7 @@ async fn wallet_shell_is_public_but_every_wallet_operation_is_private() {
         }
     }
     let (status, _) = request(&app, "GET", "/wallet/status", None, "").await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
@@ -970,7 +977,8 @@ async fn compat_unconfirmed_balance_is_unavailable_while_the_pool_read_is_partia
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
             assert_eq!(
                 body,
-                json!({"reason": "node_unavailable", "detail": null}),
+                json!({"error": 503, "reason": "service.unavailable", "detail": null,
+                       "code": "node_unavailable"}),
                 "{body}"
             );
         }

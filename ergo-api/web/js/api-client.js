@@ -181,12 +181,13 @@ async function walletReq(path, opts = {}) {
     if (text) {
       try {
         data = JSON.parse(text);
-        reason = data.reason || data.detail || null;
+        // The Scala-compatible routes name the cause in `code`.
+        reason = data.code || data.reason || data.detail || null;
       } catch {
         /* non-JSON body */
       }
     }
-    report(r.status, true, key, data?.reason);
+    report(r.status, true, key, data?.code || data?.reason);
     if (key !== getApiKey()) return { ok: false, status: 0, data: null, reason: 'Authorization changed. Try again.' };
     return { ok: r.ok, status: r.status, data, reason };
   } catch (e) {

@@ -1442,6 +1442,7 @@ pub(crate) fn build_transaction_impl_with_snapshot(
                 name,
                 decimals,
                 description,
+                value,
             } => {
                 if mint_output.is_some() {
                     return Err(WalletAdminError::BadRequest(
@@ -1457,7 +1458,7 @@ pub(crate) fn build_transaction_impl_with_snapshot(
                 mint_output = Some((payment_reqs.len(), amount));
                 payment_reqs.push(PaymentRequestDto {
                     address: address.clone(),
-                    value: MIN_BOX_VALUE,
+                    value: value.unwrap_or(MIN_BOX_VALUE),
                     ..Default::default()
                 });
                 options.registers.push(eip4_registers(
@@ -1941,6 +1942,7 @@ mod tests {
             name: None,
             description: None,
             decimals: None,
+            value: None,
         }];
         assert!(matches!(
             build_transaction_impl(
