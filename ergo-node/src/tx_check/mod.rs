@@ -12,6 +12,7 @@ mod rules;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use ergo_api::v1::tx_check::*;
 use ergo_indexer::{BoxId, IndexerQuery, IndexerStatus};
@@ -35,7 +36,7 @@ use ergo_validation::{
 use rules::{of_rule, problem, Place};
 use serde_json::json;
 
-use crate::snapshot::SnapshotHandle;
+use crate::snapshot::{NodeSnapshot, SnapshotHandle};
 
 /// Conditions named for one input.
 const MAX_CONDITIONS: usize = 12;
@@ -53,6 +54,10 @@ const MAX_VALUES: usize = 8;
 const POOL_EVAL_BYTES: u64 = LocalScriptPolicy::STANDARD.max_live_bytes as u64;
 /// Context variable that names the output of a storage rent claim.
 const RENT_VARIABLE: u8 = 127;
+
+/// How long a check waits for the pool to follow a new block.
+const POOL_WAIT: Duration = Duration::from_secs(2);
+const POOL_POLL: Duration = Duration::from_millis(20);
 
 /// The committed chain a transaction is checked against.
 struct Chain {
@@ -131,18 +136,48 @@ impl NodeTxCheck for TxChecker {
         }
         let no_block =
             || TxCheckError::Unavailable("the node has not applied a block yet".to_owned());
-        let committed = self
-            .reader
-            .committed_snapshot()
-            .map_err(failed)?
-            .ok_or_else(no_block)?;
-        let height = committed.best_full_block_height();
-        if height == 0 {
-            return Err(no_block());
-        }
-        let headers = committed
-            .last_ancestor_header_window_with_ids()
-            .map_err(failed)?;
+        let asked = Instant::now();
+        let (committed, height, headers, pool) = loop {
+            let published = request.use_mempool.then(|| self.snapshot.load_full());
+            let committed = self
+                .reader
+                .committed_snapshot()
+                .map_err(failed)?
+                .ok_or_else(no_block)?;
+            let height = committed.best_full_block_height();
+            if height == 0 {
+                return Err(no_block());
+            }
+            let headers = committed
+                .last_ancestor_header_window_with_ids()
+                .map_err(failed)?;
+            let (_, tip_id) = headers.first().ok_or_else(no_block)?;
+            // The pool is published after a block, and until then it holds boxes
+            // that block spent, or that came with a transaction it ruled out.
+            let of_this_block = |published: &NodeSnapshot| {
+                published.pool_full_txs.is_empty()
+                    || published.tip.best_full_block.header_id == hex::encode(tip_id)
+            };
+            let pool =
+                match published {
+                    None => Pool::default(),
+                    Some(published) if of_this_block(&published) => Pool {
+                        outputs: published.pool_outputs.clone(),
+                        inputs: published.pool_inputs.clone(),
+                        transactions: published.pool_full_txs.clone(),
+                    },
+                    Some(_) if asked.elapsed() < POOL_WAIT => {
+                        std::thread::sleep(POOL_POLL);
+                        continue;
+                    }
+                    Some(_) => return Err(TxCheckError::Unavailable(
+                        "the pool has not taken in the newest block yet; retry in a second, or \
+                         check without the pool with ?mempool=false"
+                            .to_owned(),
+                    )),
+                };
+            break (committed, height, headers, pool);
+        };
         let (tip, tip_id) = headers.first().ok_or_else(no_block)?;
         let params = ProtocolParams::from_active_with_settings(
             &committed.active_params().map_err(failed)?,
@@ -160,16 +195,6 @@ impl NodeTxCheck for TxChecker {
                 .map(|(header, _)| header)
                 .collect(),
             reemission: self.reemission.clone(),
-        };
-        let pool = if request.use_mempool {
-            let published = self.snapshot.load_full();
-            Pool {
-                outputs: published.pool_outputs.clone(),
-                inputs: published.pool_inputs.clone(),
-                transactions: published.pool_full_txs.clone(),
-            }
-        } else {
-            Pool::default()
         };
         let behind = committed.best_header_height().saturating_sub(height);
         let mut report = Check {

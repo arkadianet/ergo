@@ -1379,6 +1379,55 @@ fn the_checker_reads_the_committed_state() {
     let report = checker.check(request(tx(ERG))).unwrap();
     assert_eq!(codes(&report.problems), ["erg_not_balanced"]);
     assert_eq!(report.problems[0].details["missing"], FEE.to_string());
+
+    // A pool still published as of the block before may hold boxes that are
+    // gone, so nothing is said until it has followed.
+    let mut own = out(&anyone(), ERG);
+    own.creation_height = 1;
+    let of_pool = held(own, 3);
+    let pool_id = of_pool.box_id().unwrap();
+    let mut spending = Transaction {
+        inputs: vec![input(pool_id, &[])],
+        data_inputs: vec![],
+        output_candidates: vec![out(&anyone(), ERG - FEE), fee()],
+    };
+    for output in &mut spending.output_candidates {
+        output.creation_height = 2;
+    }
+    let publish = {
+        let handle = publisher.handle();
+        let whole = tx(ERG - FEE);
+        move |header_id: String| {
+            let mut snapshot = crate::snapshot::NodeSnapshot::empty(
+                handle.load().info.clone(),
+                ergo_api::types::ApiWeightFunction::Cost,
+            );
+            snapshot.tip.best_full_block.header_id = header_id;
+            snapshot.pool_outputs = Arc::new([(pool_id, of_pool.clone())].into());
+            let row = (Digest32::from_bytes([8; 32]), Arc::from(whole.clone()));
+            snapshot.pool_full_txs = Arc::new(vec![row]);
+            handle.store(Arc::new(snapshot));
+        }
+    };
+    publish("00".repeat(32));
+    match checker.check(request(bytes_of(&spending))) {
+        Err(TxCheckError::Unavailable(why)) => assert!(why.contains("newest block"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    let without = TxCheckRequest {
+        use_mempool: false,
+        ..request(bytes_of(&spending))
+    };
+    let report = checker.check(without).unwrap();
+    assert_eq!(codes(&report.problems), ["input_missing"]);
+    let tip = hex::encode(parent.as_bytes());
+    let late = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        publish(tip);
+    });
+    let report = checker.check(request(bytes_of(&spending))).unwrap();
+    late.join().unwrap();
+    assert_eq!(report.valid, Some(true), "{:?}", report.problems);
 }
 
 // ----- mainnet -----
