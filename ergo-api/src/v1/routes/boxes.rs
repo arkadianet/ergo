@@ -8,24 +8,24 @@
 //! (`pool_unspent_for_*`) into the v1 envelope + cursor, gating every read on
 //! the extra index (`indexer_disabled` / `_syncing` / `_halted`).
 
+use std::sync::Arc;
+
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use ergo_indexer_types::types::IndexedErgoBox;
-use ergo_indexer_types::{
-    BoxId, IndexerQuery, Page as IdxPage, SortDir, TemplateHash, TokenId, TreeHash,
-};
+use ergo_indexer_types::{BoxId, BoxOwner, IndexerQuery, Slice, SortDir, TemplateHash, TokenId};
+use ergo_ser::address::decode_address_to_tree_bytes;
 use ergo_ser::ergo_tree::tree_hash_from_bytes;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use super::dto::{v1box_from_indexed_box, Collection, V1Box};
 use super::extract::{V1Json, V1Query};
-use super::{offset_from_cursor, offset_page, parse_direction, parse_id32, V1State};
+use super::{index_from_cursor, index_page, parse_direction, parse_id32, V1State};
 use crate::batch_ids::{provable_box_id, too_many, MAX_BOX_PROOF_IDS};
 use crate::blockchain::{
-    address_to_tree_hash, pool_unspent_for_template, pool_unspent_for_token, pool_unspent_for_tree,
-    script_key,
+    pool_unspent_for_template, pool_unspent_for_token, pool_unspent_for_tree, script_key,
 };
 use crate::v1::blocking::ReadLane;
 use crate::v1::cursor::{clamp_limit, decode_opt_cursor, encode_cursor, Page};
@@ -39,6 +39,7 @@ const MAX_LIMIT: u32 = 500;
 // ----- query payloads -----------------------------------------------------
 
 #[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SingleBoxQuery {
     #[serde(default)]
     decode: Option<bool>,
@@ -47,6 +48,7 @@ pub struct SingleBoxQuery {
 /// POST body for the by-ergo-tree routes (a tree is too long for a path
 /// segment — Scala made the same call).
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ErgoTreeBody {
     ergo_tree: String,
 }
@@ -149,13 +151,13 @@ fn assemble_failed(detail: String) -> Response {
     )
 }
 
-/// The key the index files the boxes of a hex-encoded ErgoTree under,
-/// mapping both hex-decode and parse failures to `400 invalid_ergo_tree`.
-fn decode_ergo_tree(indexer: &dyn IndexerQuery, hex_str: &str) -> Result<TreeHash, Box<Response>> {
+/// The bytes of a hex-encoded ErgoTree that parses; `400 invalid_ergo_tree`
+/// otherwise.
+fn decode_ergo_tree(hex_str: &str) -> Result<Vec<u8>, Box<Response>> {
     let bytes = hex::decode(hex_str.trim())
         .map_err(|e| Box::new(invalid_ergo_tree(format!("hex decode: {e}"))))?;
     match tree_hash_from_bytes(&bytes) {
-        Ok(_) => Ok(script_key(indexer, &bytes)),
+        Ok(_) => Ok(bytes),
         Err(e) => Err(Box::new(invalid_ergo_tree(e.to_string()))),
     }
 }
@@ -175,24 +177,40 @@ fn project_boxes(
         .collect()
 }
 
-/// A cursor-paginated box collection over an offset-aliased reader
-/// (`by-address`, `by-ergo-tree`, `by-template`, `by-token`).
+/// The boxes a list holds, resolved off the runtime: the key of a script is
+/// looked up in the index.
+type OwnerOf = Box<dyn FnOnce(&dyn IndexerQuery) -> BoxOwner + Send>;
+
+fn script_owner(script: Vec<u8>) -> OwnerOf {
+    Box::new(move |indexer| BoxOwner::Address(script_key(indexer, &script)))
+}
+
+/// One page of a box list, whole or with `state=unspent`.
+async fn render_boxes(
+    state: &V1State,
+    idx: Arc<dyn IndexerQuery>,
+    q: &BoxListQuery,
+    owner: OwnerOf,
+) -> Response {
+    match q.unspent_only() {
+        Err(e) => *e,
+        Ok(true) => render_unspent_page(state, idx, q, owner).await,
+        Ok(false) => render_box_page(state, idx, q, owner).await,
+    }
+}
+
 async fn render_box_page(
     state: &V1State,
+    idx: Arc<dyn IndexerQuery>,
     q: &BoxListQuery,
-    fetch: impl FnOnce(
-            IdxPage,
-            SortDir,
-        ) -> Result<Vec<IndexedErgoBox>, ergo_indexer_types::IndexerReadError>
-        + Send
-        + 'static,
+    owner: OwnerOf,
 ) -> Response {
     let dir = match parse_direction(q.order.as_deref()) {
         Ok(d) => d,
         Err(e) => return *e,
     };
-    let start = match offset_from_cursor(q.cursor.as_deref()) {
-        Ok(o) => o,
+    let after = match index_from_cursor(q.cursor.as_deref()) {
+        Ok(after) => after,
         Err(e) => return *e,
     };
     let limit = clamp_limit(q.limit, DEFAULT_LIMIT, MAX_LIMIT);
@@ -202,36 +220,30 @@ async fn render_box_page(
         .blocking
         .clone()
         .run(ReadLane::Scan, move || {
-            let rows = match fetch(
-                IdxPage {
-                    offset: start,
-                    limit: limit + 1,
-                },
-                dir,
-            ) {
-                Ok(rows) => rows,
+            let owner = owner(idx.as_ref());
+            let part = match idx.boxes_after(owner, false, after, limit, dir, u32::MAX) {
+                Ok(part) => part,
                 Err(error) => return super::indexer_read_failed(error),
             };
-            match project_boxes(&state, rows, decode) {
-                Ok(items) => {
-                    let (items, page) = offset_page(items, start, limit);
-                    Json(Collection { items, page }).into_response()
-                }
+            match project_boxes(&state, part.rows, decode) {
+                Ok(items) => Json(Collection {
+                    items,
+                    page: index_page(limit, part.next),
+                })
+                .into_response(),
                 Err(d) => assemble_failed(d),
             }
         })
         .await
 }
 
-/// Two-axis resume cursor for the unspent listings with the pool overlay:
-/// `c` = the confirmed reader offset, `p` = overlay (pool) rows already
-/// emitted. BOTH must advance or a page the overlay alone fills would repeat
-/// forever (the overlay livelock); `p` indexes the volatile pool snapshot —
-/// the same documented offset-alias drift the overlay always carried (§1.5).
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+/// Resume key of an unspent list with the pool overlay: `c` is the global
+/// index of the last confirmed entry looked at, `p` the id of the last pool box
+/// shown. A box that leaves either side moves no other.
+#[derive(Debug, Default, Serialize, Deserialize, ToSchema)]
 struct UnspentCursor {
-    c: u32,
-    p: u32,
+    c: Option<u64>,
+    p: Option<String>,
 }
 
 /// Reject `sort=asc` on the listings whose reader has ONE fixed (DESC-keyed)
@@ -255,209 +267,154 @@ enum SurvivorScanError {
     WorkLimit,
 }
 
-/// Read at most the configured indexer work budget, then apply the pool-spend
-/// filter locally. A single bounded reader call avoids repeatedly rescanning a
-/// sparse unspent history at increasing offsets.
+/// Up to `limit` rows after `after` that `keep` lets through, from as many
+/// reads as that takes, within `scan_budget` inspected entries. `next` resumes
+/// after the last row, or after the last entry looked at when that is further.
 fn confirmed_survivors<T>(
-    start: u32,
+    mut after: Option<u64>,
     limit: u32,
-    dir: SortDir,
     scan_budget: u32,
-    filter_active: bool,
-    fetch: impl Fn(IdxPage, SortDir, u32) -> Result<Vec<T>, ergo_indexer_types::IndexerReadError>
-        + Send
-        + 'static,
+    fetch: impl Fn(Option<u64>, u32, u32) -> Result<Slice<T>, ergo_indexer_types::IndexerReadError>,
+    index: impl Fn(&T) -> u64,
     keep: impl Fn(&T) -> bool,
-) -> Result<Vec<(T, u32)>, SurvivorScanError> {
-    let target = limit as usize + 1;
-    if filter_active && scan_budget < target as u32 {
-        return Err(SurvivorScanError::WorkLimit);
-    }
-    // The reader charges every history entry it inspects, spent entries and
-    // those skipped for the offset included, so its work allowance is the
-    // scan budget whatever the number of rows asked for (and never less than
-    // the rows of one page).
-    let work = scan_budget.max(target as u32);
-    let read = |rows: u32| {
-        fetch(
-            IdxPage {
-                offset: start,
-                limit: rows,
-            },
-            dir,
-            work,
-        )
-        .map_err(|error| {
+) -> Result<(Vec<T>, Option<u64>), SurvivorScanError> {
+    let mut kept: Vec<T> = Vec::new();
+    // Never less than the rows of one page, and the entry behind it.
+    let mut work = scan_budget.max(limit.saturating_add(1));
+    let mut ask = limit;
+    loop {
+        let part = fetch(after, ask, work).map_err(|error| {
             if error.is_scan_limit() {
                 SurvivorScanError::WorkLimit
             } else {
                 SurvivorScanError::Read(error)
             }
-        })
-    };
-    if !filter_active {
-        let batch = read(target as u32)?;
-        return Ok(batch
-            .into_iter()
-            .enumerate()
-            .map(|(i, row)| (row, start.saturating_add(i as u32).saturating_add(1)))
-            .collect());
-    }
-    // With a filter, ask for no more rows than the page needs and widen the
-    // request only while survivors are missing, so a page whose first rows
-    // survive is not refused for the rows after them.
-    let mut rows = (target as u32).min(scan_budget);
-    loop {
-        let batch = read(rows)?;
-        let exhausted = batch.len() < rows as usize;
-        let mut survivors: Vec<(T, u32)> = Vec::with_capacity(target.min(batch.len()));
-        for (i, row) in batch.into_iter().enumerate() {
-            if keep(&row) {
-                let off_after = start.saturating_add(i as u32).saturating_add(1);
-                survivors.push((row, off_after));
-                if survivors.len() >= target {
-                    return Ok(survivors);
-                }
+        })?;
+        for row in part.rows {
+            if !keep(&row) {
+                continue;
             }
+            if kept.len() as u64 == u64::from(limit) {
+                let last = kept.last().map(&index);
+                return Ok((kept, last));
+            }
+            kept.push(row);
         }
-        if exhausted {
-            return Ok(survivors);
+        let Some(next) = part.next else {
+            return Ok((kept, None));
+        };
+        if kept.len() as u64 == u64::from(limit) {
+            return Ok((kept, Some(next)));
         }
-        if rows >= scan_budget {
+        after = Some(next);
+        work = work.saturating_sub(part.scanned);
+        if work == 0 {
             return Err(SurvivorScanError::WorkLimit);
         }
-        rows = rows.saturating_mul(2).min(scan_budget);
+        // Many dropped rows in a row are not worth a read each.
+        ask = ask.saturating_mul(2).min(work);
     }
 }
 
-/// The unspent variants: confirmed page (overfetched to fill past
-/// `exclude_mempool_spent` drops) + the optional pool-output overlay, merged in
-/// the Scala order, then **re-capped to `limit`** (v1 fixes the compat quirk
-/// where `include_unconfirmed=true` could exceed `limit`). The two-axis
-/// [`UnspentCursor`] advances the confirmed window AND the overlay window by
-/// exactly the rows the page emitted — no repeats when the overlay fills a
-/// page, no confirmed skips when it pushes rows out; the overlay axis is an
-/// offset into the volatile pool snapshot (documented drift, §1.5).
+fn scan_budget_exceeded() -> Response {
+    v1_error(
+        Reason::QueryTooComplex,
+        "filtered page exceeds the configured scan work budget",
+        "reduce limit or increase the node's filtered scan budget",
+    )
+}
+
+/// The unspent lists: confirmed boxes, without those the pool spends if asked,
+/// and the pool's own outputs if asked, in the Scala order: newest first has
+/// the pool's before the confirmed ones, oldest first after them. The pool's
+/// are in the order of their ids.
 async fn render_unspent_page(
     state: &V1State,
+    idx: Arc<dyn IndexerQuery>,
     q: &BoxListQuery,
-    fetch_confirmed: impl Fn(
-            IdxPage,
-            SortDir,
-            u32,
-        ) -> Result<Vec<IndexedErgoBox>, ergo_indexer_types::IndexerReadError>
-        + Send
-        + 'static,
-    pool: impl FnOnce(bool) -> Vec<IndexedErgoBox> + Send + 'static,
+    owner: OwnerOf,
 ) -> Response {
     let dir = match parse_direction(q.order.as_deref()) {
         Ok(d) => d,
         Err(e) => return *e,
     };
-    let (c_start, p_start) = match decode_opt_cursor::<UnspentCursor>(q.cursor.as_deref()) {
-        Ok(Some(cur)) => (cur.c, cur.p),
-        Ok(None) => (0, 0),
+    let after = match decode_opt_cursor::<UnspentCursor>(q.cursor.as_deref()) {
+        Ok(after) => after.unwrap_or_default(),
         Err(e) => return *e,
     };
     let limit = clamp_limit(q.limit, DEFAULT_LIMIT, MAX_LIMIT);
-    let limit_us = limit as usize;
     let include_unconfirmed = q.include_unconfirmed.unwrap_or(false);
     let exclude_spent = q.exclude_mempool_spent.unwrap_or(false);
     let scan_budget =
         crate::resource_limits::snapshot(&state.resource_limits).max_filtered_scan_rows;
     if exclude_spent && scan_budget < limit + 1 {
-        return v1_error(
-            Reason::QueryTooComplex,
-            "filtered page exceeds the configured scan work budget",
-            "reduce limit or increase the node's filtered scan budget",
-        );
+        return scan_budget_exceeded();
     }
-
     let decode = q.decode.unwrap_or(false);
     let state = state.clone();
     state
         .blocking
         .clone()
         .run(ReadLane::Scan, move || {
-            let confirmed = match confirmed_survivors(
-                c_start,
-                limit,
-                dir,
-                scan_budget,
-                exclude_spent,
-                fetch_confirmed,
-                |b| {
-                    match b.box_data.box_id() {
-                        // Short-circuits when `exclude_spent` is false: every row is kept
-                        // and `is_spent_by_pool` is never consulted.
-                        Ok(id) => !exclude_spent || !state.mempool.is_spent_by_pool(&id),
-                        // Keep an un-canonicalizable row so the downstream projection
-                        // surfaces the same 500 rather than silently dropping it.
-                        Err(_) => true,
-                    }
-                },
-            ) {
-                Ok(confirmed) => confirmed,
-                Err(SurvivorScanError::WorkLimit) => {
-                    return v1_error(
-                        Reason::QueryTooComplex,
-                        "filtered page exceeds the configured scan work budget",
-                        "reduce limit or increase the node's filtered scan budget",
-                    )
+            let owner = owner(idx.as_ref());
+            let mut pool = if include_unconfirmed {
+                match pool_boxes(&state, owner, exclude_spent, after.p.as_deref()) {
+                    Ok(pool) => pool,
+                    Err(d) => return assemble_failed(d),
                 }
-                Err(SurvivorScanError::Read(error)) if error.is_scan_limit() => {
-                    return v1_error(
-                        Reason::QueryTooComplex,
-                        "filtered page exceeds the configured scan work budget",
-                        "reduce limit or increase the node's filtered scan budget",
-                    )
-                }
-                Err(SurvivorScanError::Read(error)) => return super::indexer_read_failed(error),
-            };
-            // The overlay resumes past the `p` rows earlier pages already emitted, so
-            // an overlay bigger than one page pages THROUGH rather than repeating.
-            let pool_rows: Vec<IndexedErgoBox> = if include_unconfirmed {
-                pool(exclude_spent)
-                    .into_iter()
-                    .skip(p_start as usize)
-                    .take(limit_us + 1)
-                    .collect()
             } else {
                 Vec::new()
             };
-
-            // How many of each side the re-capped page actually emits — the cursor
-            // advances EXACTLY past those rows on both axes (no skips, no repeats).
-            let total = pool_rows.len() + confirmed.len();
-            let has_more = total > limit_us;
-            let emitted_total = total.min(limit_us);
-            let (pool_emitted, confirmed_emitted) = match dir {
-                // Scala parity: DESC → unconfirmed first; ASC → confirmed first.
-                SortDir::Desc => {
-                    let pe = pool_rows.len().min(limit_us);
-                    (pe, emitted_total - pe)
+            let size = limit as usize;
+            let pool_first = dir == SortDir::Desc;
+            let mut more = false;
+            if pool_first && pool.len() > size {
+                pool.truncate(size);
+                more = true;
+            }
+            let room = if pool_first { size - pool.len() } else { size };
+            let mut next_c = after.c;
+            let mut confirmed = Vec::new();
+            // A full page of pool boxes still says whether confirmed ones follow.
+            let found = confirmed_survivors(
+                after.c,
+                room.max(1) as u32,
+                scan_budget,
+                |after, rows, work| idx.boxes_after(owner, true, after, rows, dir, work),
+                |b| b.global_index.unsigned_abs(),
+                |b| match b.box_data.box_id() {
+                    Ok(id) => !exclude_spent || !state.mempool.is_spent_by_pool(&id),
+                    // Kept, so that the projection answers for it.
+                    Err(_) => true,
+                },
+            );
+            match found {
+                Ok((rows, next)) if room > 0 => {
+                    let last = rows.last().map(|b| b.global_index.unsigned_abs());
+                    next_c = next.or(last).or(after.c);
+                    more |= next.is_some();
+                    confirmed = rows;
                 }
-                SortDir::Asc => {
-                    let ce = confirmed.len().min(limit_us);
-                    (emitted_total - ce, ce)
-                }
+                Ok((rows, next)) => more |= !rows.is_empty() || next.is_some(),
+                Err(SurvivorScanError::WorkLimit) => return scan_budget_exceeded(),
+                Err(SurvivorScanError::Read(error)) => return super::indexer_read_failed(error),
+            }
+            if !pool_first {
+                // The pool's follow the last confirmed one.
+                let room = if more { 0 } else { size - confirmed.len() };
+                more |= pool.len() > room;
+                pool.truncate(room);
+            }
+            let next_p = pool.last().map(|(id, _)| id.clone()).or(after.p);
+            let pool = pool.into_iter().map(|(_, b)| b);
+            let rows = if pool_first {
+                pool.chain(confirmed).collect()
+            } else {
+                confirmed.into_iter().chain(pool).collect()
             };
-            let next_c = confirmed_emitted
-                .checked_sub(1)
-                .and_then(|i| confirmed.get(i))
-                .map(|(_, off_after)| *off_after)
-                .unwrap_or(c_start);
-            let next_p = p_start.saturating_add(pool_emitted as u32);
-
-            let confirmed_rows = confirmed.into_iter().map(|(b, _)| b);
-            let mut merged: Vec<IndexedErgoBox> = match dir {
-                SortDir::Desc => pool_rows.into_iter().chain(confirmed_rows).collect(),
-                SortDir::Asc => confirmed_rows.chain(pool_rows).collect(),
-            };
-            merged.truncate(limit_us);
-            match project_boxes(&state, merged, decode) {
+            match project_boxes(&state, rows, decode) {
                 Ok(items) => {
-                    let next_cursor = has_more.then(|| {
+                    let next_cursor = more.then(|| {
                         encode_cursor(&UnspentCursor {
                             c: next_c,
                             p: next_p,
@@ -465,7 +422,7 @@ async fn render_unspent_page(
                     });
                     let page = Page {
                         limit,
-                        has_more: next_cursor.is_some(),
+                        has_more: more,
                         next_cursor,
                     };
                     Json(Collection { items, page }).into_response()
@@ -474,6 +431,30 @@ async fn render_unspent_page(
             }
         })
         .await
+}
+
+/// The pool's unspent outputs of `owner` with an id after `after`, by id.
+fn pool_boxes(
+    state: &V1State,
+    owner: BoxOwner,
+    exclude_spent: bool,
+    after: Option<&str>,
+) -> Result<Vec<(String, IndexedErgoBox)>, String> {
+    let mempool = state.mempool.as_ref();
+    let mut boxes = match owner {
+        BoxOwner::Address(id) => pool_unspent_for_tree(mempool, &id, exclude_spent),
+        BoxOwner::Template(id) => pool_unspent_for_template(mempool, &id, exclude_spent),
+        BoxOwner::Token(id) => pool_unspent_for_token(mempool, &id, exclude_spent),
+    }
+    .into_iter()
+    .map(|b| {
+        let id = b.box_data.box_id().map_err(|e| format!("box_id: {e}"))?;
+        Ok((hex::encode(id.as_bytes()), b))
+    })
+    .collect::<Result<Vec<_>, String>>()?;
+    boxes.retain(|(id, _)| after.is_none_or(|after| id.as_str() > after));
+    boxes.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(boxes)
 }
 
 // ----- boxes/{box_id} (cheap) ---------------------------------------------
@@ -559,31 +540,11 @@ pub async fn boxes_by_address(
         Ok(i) => i.clone(),
         Err(e) => return *e,
     };
-    let tree_hash = match address_to_tree_hash(&*idx, &address, state.network) {
-        Ok(h) => h,
-        Err(e) => return invalid_address(&e),
+    let script = match decode_address_to_tree_bytes(&address, state.network) {
+        Ok(script) => script,
+        Err(e) => return invalid_address(&e.to_string()),
     };
-    match q.unspent_only() {
-        Err(e) => *e,
-        Ok(true) => {
-            let mempool = state.mempool.clone();
-            render_unspent_page(
-                &state,
-                &q,
-                move |page, dir, budget| {
-                    idx.address_unspent_paged_with_budget(&tree_hash, page, dir, budget)
-                },
-                move |excl| pool_unspent_for_tree(mempool.as_ref(), &tree_hash, excl),
-            )
-            .await
-        }
-        Ok(false) => {
-            render_box_page(&state, &q, move |page, dir| {
-                idx.address_boxes_paged(&tree_hash, page, dir)
-            })
-            .await
-        }
-    }
+    render_boxes(&state, idx, &q, script_owner(script)).await
 }
 
 #[utoipa::path(
@@ -616,31 +577,11 @@ pub async fn boxes_by_ergo_tree(
         Ok(i) => i.clone(),
         Err(e) => return *e,
     };
-    let tree_hash = match decode_ergo_tree(&*idx, &body.ergo_tree) {
-        Ok(h) => h,
+    let script = match decode_ergo_tree(&body.ergo_tree) {
+        Ok(script) => script,
         Err(e) => return *e,
     };
-    match q.unspent_only() {
-        Err(e) => *e,
-        Ok(true) => {
-            let mempool = state.mempool.clone();
-            render_unspent_page(
-                &state,
-                &q,
-                move |page, dir, budget| {
-                    idx.address_unspent_paged_with_budget(&tree_hash, page, dir, budget)
-                },
-                move |excl| pool_unspent_for_tree(mempool.as_ref(), &tree_hash, excl),
-            )
-            .await
-        }
-        Ok(false) => {
-            render_box_page(&state, &q, move |page, dir| {
-                idx.address_boxes_paged(&tree_hash, page, dir)
-            })
-            .await
-        }
-    }
+    render_boxes(&state, idx, &q, script_owner(script)).await
 }
 
 /// Body of `boxes/proofs`.
@@ -766,31 +707,13 @@ pub async fn boxes_by_template(
         return invalid_template_hash();
     };
     let th = TemplateHash::from_bytes(raw);
-    match q.unspent_only() {
-        Err(e) => *e,
-        Ok(true) => {
-            let mempool = state.mempool.clone();
-            render_unspent_page(
-                &state,
-                &q,
-                move |page, dir, budget| {
-                    idx.template_unspent_paged_with_budget(&th, page, dir, budget)
-                },
-                move |excl| pool_unspent_for_template(mempool.as_ref(), &th, excl),
-            )
-            .await
-        }
-        Ok(false) => {
-            // This index is stored newest first and has no other direction.
-            if let Err(e) = reject_asc_fixed_order(q.order.as_deref()) {
-                return *e;
-            }
-            render_box_page(&state, &q, move |page, _dir| {
-                idx.template_boxes_paged(&th, page)
-            })
-            .await
+    // This index is stored newest first and has no other direction.
+    if matches!(q.unspent_only(), Ok(false)) {
+        if let Err(e) = reject_asc_fixed_order(q.order.as_deref()) {
+            return *e;
         }
     }
+    render_boxes(&state, idx, &q, Box::new(move |_| BoxOwner::Template(th))).await
 }
 
 #[utoipa::path(
@@ -827,194 +750,130 @@ pub async fn boxes_by_token(
         return invalid_token_id();
     };
     let tid = TokenId::from_bytes(raw);
-    match q.unspent_only() {
-        Err(e) => *e,
-        Ok(true) => {
-            let mempool = state.mempool.clone();
-            render_unspent_page(
-                &state,
-                &q,
-                move |page, dir, budget| {
-                    idx.token_unspent_paged_with_budget(&tid, page, dir, budget)
-                },
-                move |excl| pool_unspent_for_token(mempool.as_ref(), &tid, excl),
-            )
-            .await
-        }
-        Ok(false) => {
-            // This index is stored newest first and has no other direction.
-            if let Err(e) = reject_asc_fixed_order(q.order.as_deref()) {
-                return *e;
-            }
-            render_box_page(&state, &q, move |page, _dir| {
-                idx.token_boxes_paged(&tid, page)
-            })
-            .await
+    // This index is stored newest first and has no other direction.
+    if matches!(q.unspent_only(), Ok(false)) {
+        if let Err(e) = reject_asc_fixed_order(q.order.as_deref()) {
+            return *e;
         }
     }
+    render_boxes(&state, idx, &q, Box::new(move |_| BoxOwner::Token(tid))).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // ----- helpers -----
-
-    /// A `fetch` closure over a fixed backing slice `0..n`, honoring the page
-    /// window and scan budget (ASC only).
-    fn windowed_reader(
-        n: u32,
-    ) -> impl Fn(IdxPage, SortDir, u32) -> Result<Vec<u32>, ergo_indexer_types::IndexerReadError>
-    {
-        move |page: IdxPage, dir: SortDir, budget: u32| {
-            assert_eq!(dir, SortDir::Asc);
-            assert!(page.limit <= budget);
-            Ok((page.offset..n)
-                .take(page.limit as usize)
-                .collect::<Vec<u32>>())
-        }
+    /// A list of entries `1..=n` read as the index does it: work is charged for
+    /// each entry inspected, `spent` ones are passed over and `unreadable` ones
+    /// left out of the rows.
+    struct List {
+        n: u64,
+        spent: fn(u64) -> bool,
+        unreadable: fn(u64) -> bool,
     }
 
-    /// A `fetch` closure that charges work as the indexer does: every entry
-    /// it inspects counts, spent (non-positive) entries and those skipped for
-    /// the offset included, and the read fails once the allowance is used up.
-    fn charging_reader(
-        history: Vec<i64>,
-    ) -> impl Fn(IdxPage, SortDir, u32) -> Result<Vec<i64>, ergo_indexer_types::IndexerReadError>
-    {
-        move |page: IdxPage, _dir: SortDir, budget: u32| {
-            let mut skip = page.offset;
-            let mut rows = Vec::new();
-            for (inspected, entry) in history.iter().enumerate() {
-                if inspected as u32 >= budget {
+    impl List {
+        fn after(
+            &self,
+            after: Option<u64>,
+            limit: u32,
+            work: u32,
+        ) -> Result<Slice<u64>, ergo_indexer_types::IndexerReadError> {
+            let mut found = Vec::new();
+            let mut scanned = 0;
+            let mut more = false;
+            for entry in after.unwrap_or(0) + 1..=self.n {
+                if scanned == work {
                     return Err(ergo_indexer_types::IndexerReadError::scan_limit_exceeded());
                 }
-                if *entry <= 0 {
+                scanned += 1;
+                if (self.spent)(entry) {
                     continue;
                 }
-                if skip > 0 {
-                    skip -= 1;
-                    continue;
-                }
-                rows.push(*entry);
-                if rows.len() as u32 == page.limit {
+                if found.len() as u32 == limit {
+                    more = true;
                     break;
                 }
+                found.push(entry);
             }
-            Ok(rows)
+            Ok(Slice {
+                next: found.last().copied().filter(|_| more),
+                rows: found
+                    .into_iter()
+                    .filter(|n| !(self.unreadable)(*n))
+                    .collect(),
+                scanned,
+            })
+        }
+
+        fn page(
+            &self,
+            after: Option<u64>,
+            limit: u32,
+            budget: u32,
+            keep: fn(&u64) -> bool,
+        ) -> Result<(Vec<u64>, Option<u64>), SurvivorScanError> {
+            let read = |after, rows, work| self.after(after, rows, work);
+            confirmed_survivors(after, limit, budget, read, |n| *n, keep)
         }
     }
 
+    const PLAIN: List = List {
+        n: 100,
+        spent: |_| false,
+        unreadable: |_| false,
+    };
+
     #[test]
-    fn a_filtered_page_stops_once_enough_rows_survive() {
-        // 21 unspent entries, then 80 spent ones: a page of 20 needs 21
-        // inspections, well inside a budget of 100.
-        let history: Vec<i64> = (1..=21).chain((22..=101).map(|n: i64| -n)).collect();
-        let rows = confirmed_survivors(
-            0,
-            20,
-            SortDir::Asc,
-            100,
-            true,
-            charging_reader(history),
-            |_| true,
-        )
-        .unwrap();
-        assert_eq!(rows.len(), 21);
+    fn a_page_resumes_after_its_last_row() {
+        let (rows, next) = PLAIN.page(None, 3, 100, |_| true).unwrap();
+        assert_eq!((rows, next), (vec![1, 2, 3], Some(3)));
+        let (rows, next) = PLAIN.page(Some(97), 3, 100, |_| true).unwrap();
+        assert_eq!((rows, next), (vec![98, 99, 100], None));
     }
 
     #[test]
-    fn an_unfiltered_second_page_reads_within_the_scan_budget() {
-        // The offset's 20 entries are inspected too, so the allowance cannot
-        // be the 21 rows asked for.
-        let rows = confirmed_survivors(
-            20,
-            20,
-            SortDir::Asc,
-            100,
-            false,
-            charging_reader((1..=100).collect()),
-            |_| true,
-        )
-        .unwrap();
-        assert_eq!(rows.len(), 21);
-        assert_eq!(rows[0], (21, 21));
-    }
-
-    // ----- happy path -----
-
-    fn rows_of(survivors: &[(u32, u32)]) -> Vec<u32> {
-        survivors.iter().map(|(v, _)| *v).collect()
+    fn a_page_needs_no_budget_beyond_its_own_rows() {
+        let (rows, _) = PLAIN.page(Some(50), 3, 0, |_| true).unwrap();
+        assert_eq!(rows, [51, 52, 53]);
     }
 
     #[test]
-    fn confirmed_survivors_no_filter_reads_one_overfetch_window() {
-        // limit=3, no filter: exactly limit+1 survivors, each carrying the
-        // reader offset just past it.
-        let rows =
-            confirmed_survivors(0, 3, SortDir::Asc, 4, false, windowed_reader(100), |_| true)
-                .unwrap();
-        assert_eq!(rows_of(&rows), vec![0, 1, 2, 3]);
-        // The limit-th (3rd) survivor sat at reader offset 2 → resumes at 3.
-        assert_eq!(rows[2].1, 3);
+    fn rows_the_pool_spends_are_replaced_by_later_ones() {
+        let (rows, next) = PLAIN.page(None, 3, 100, |n| n % 2 == 0).unwrap();
+        assert_eq!((rows, next), (vec![2, 4, 6], Some(6)));
+        let (rows, next) = PLAIN.page(Some(96), 3, 100, |n| n % 2 == 0).unwrap();
+        assert_eq!((rows, next), (vec![98, 100], None));
     }
 
     #[test]
-    fn confirmed_survivors_no_filter_ignores_filtered_scan_budget() {
-        let rows =
-            confirmed_survivors(0, 3, SortDir::Asc, 0, false, windowed_reader(100), |_| true)
-                .unwrap();
-        assert_eq!(rows_of(&rows), vec![0, 1, 2, 3]);
+    fn a_box_that_does_not_read_does_not_end_the_list() {
+        let list = List {
+            unreadable: |n| n % 3 == 0,
+            ..PLAIN
+        };
+        let (mut all, mut after) = (Vec::new(), None);
+        loop {
+            let (rows, next) = list.page(after, 3, 100, |_| true).unwrap();
+            all.extend(rows);
+            after = next;
+            if after.is_none() {
+                break;
+            }
+        }
+        let expected: Vec<u64> = (1..=100).filter(|n| n % 3 != 0).collect();
+        assert_eq!(all, expected);
     }
 
     #[test]
-    fn confirmed_survivors_start_offset_advances_by_limit() {
-        let rows =
-            confirmed_survivors(10, 2, SortDir::Asc, 12, false, windowed_reader(100), |_| {
-                true
-            })
-            .unwrap();
-        assert_eq!(rows_of(&rows), vec![10, 11, 12]);
-        assert_eq!(rows[1].1, 12);
-    }
-
-    // ----- error paths / underfill regression -----
-
-    #[test]
-    fn confirmed_survivors_filter_fills_page_within_work_budget() {
-        // Keep only evens (simulating exclude_mempool_spent dropping half). The
-        // bounded reader window still yields limit+1 survivors, each with the
-        // offset past the rows read to reach it.
-        let keep_even = |v: &u32| v.is_multiple_of(2);
-        let rows =
-            confirmed_survivors(0, 3, SortDir::Asc, 7, true, windowed_reader(100), keep_even)
-                .unwrap();
-        // limit+1 = 4 survivors: 0,2,4,6.
-        assert_eq!(rows_of(&rows), vec![0, 2, 4, 6]);
-        // 3rd survivor (value 4) sat at reader offset 4 → resumes at offset 5.
-        assert_eq!(rows[2].1, 5);
-        // If the overlay pushes a row out and only 2 survivors are emitted,
-        // the cursor from the 2nd survivor resumes at offset 3 (after value 2)
-        // — the row-loss regression the per-survivor offsets exist to prevent.
-        assert_eq!(rows[1].1, 3);
-    }
-
-    #[test]
-    fn confirmed_survivors_exhaustion_yields_short_page() {
-        // Only 3 evens in 0..5 — short of limit+1; every survivor still
-        // carries its own resume offset.
-        let keep_even = |v: &u32| v.is_multiple_of(2);
-        let rows =
-            confirmed_survivors(0, 10, SortDir::Asc, 20, true, windowed_reader(5), keep_even)
-                .unwrap();
-        assert_eq!(rows_of(&rows), vec![0, 2, 4]);
-        assert_eq!(rows[2].1, 5);
-    }
-
-    #[test]
-    fn confirmed_survivors_rejects_work_beyond_budget() {
-        let err = confirmed_survivors(0, 3, SortDir::Asc, 5, true, windowed_reader(100), |_| false)
-            .unwrap_err();
-        assert!(matches!(err, SurvivorScanError::WorkLimit));
+    fn dropped_and_spent_rows_are_paid_from_one_budget() {
+        let refused = PLAIN.page(None, 3, 20, |_| false).unwrap_err();
+        assert!(matches!(refused, SurvivorScanError::WorkLimit));
+        let list = List {
+            spent: |n| n > 1,
+            ..PLAIN
+        };
+        let refused = list.page(None, 3, 20, |_| true).unwrap_err();
+        assert!(matches!(refused, SurvivorScanError::WorkLimit));
     }
 }

@@ -368,26 +368,37 @@ fn render_rent_page(
     page_response(state, items, Some(total))
 }
 
-/// One page of the boxes created between `lowest` and `highest`, with their
-/// rent, and the number of such boxes. For `/api/v1/boxes/storage-rent`.
+/// The row a page of rent goes on after: creation height and global index.
+pub(crate) type RentKey = (u32, i64);
+
+/// Up to `limit` boxes created between `lowest` and `highest` after the row
+/// `after`, with their rent, the number of boxes in the range, and the last row
+/// looked at when more follow. For `/api/v1/boxes/storage-rent`.
 pub(crate) fn rent_entries(
     indexer: &dyn IndexerQuery,
     (lowest, highest): (u32, u32),
-    page: Page,
+    (after, limit): (Option<RentKey>, u32),
     dir: SortDir,
     factor: i32,
     chain_params: &dyn ChainParamsView,
     max_rows: u32,
-) -> Result<(Vec<StorageRentEligibleEntry>, u64), RentPageError> {
-    let (rows, total) = indexer
-        .storage_rent_page_with_budget(lowest, highest, page, dir, max_rows)
+) -> Result<(Vec<StorageRentEligibleEntry>, u64, Option<RentKey>), RentPageError> {
+    let (mut rows, total) = indexer
+        .storage_rent_after(lowest, highest, after, limit + 1, dir, max_rows)
         .map_err(RentPageError::Index)?;
+    let more = rows.len() > limit as usize;
+    rows.truncate(limit as usize);
+    // Of the rows read, not of those shown: one that does not read is left out.
+    let last = rows
+        .last()
+        .map(|row| (row.creation_height, row.global_box_index))
+        .filter(|_| more);
     let entries = rows
         .into_iter()
         .filter_map(|row| build_item(row, factor, chain_params, indexer).transpose())
         .collect::<Result<_, _>>()
         .map_err(RentPageError::Box)?;
-    Ok((entries, total))
+    Ok((entries, total, last))
 }
 
 /// Why a page of rent could not be read.

@@ -44,6 +44,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::compat::NodeChainQuery;
 use crate::traits::{MempoolView, NodeReadState, NodeSubmit, NodeTxBuilder};
+use crate::v1::blocking::ReadLane;
 use crate::v1::cursor::{decode_opt_cursor, encode_cursor, Page as CursorPage};
 use crate::v1::error::{v1_error, Reason};
 use crate::v1::governor::{governor_mw, Governor, RouteClass};
@@ -324,44 +325,24 @@ pub(super) fn parse_direction(
     }
 }
 
-/// Decode the opaque offset cursor to its start offset (`0` for the first
-/// page); tamper answers `400 invalid_cursor`.
-pub(super) fn offset_from_cursor(cursor: Option<&str>) -> Result<u32, Box<Response>> {
-    Ok(decode_opt_cursor::<OffsetCursor>(cursor)?
-        .map(|c| c.off)
-        .unwrap_or(0))
+/// Resume key of the lists in chain order: the global index of the last entry
+/// looked at. Rows that come or go before it do not move the next page.
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct IndexCursor {
+    i: u64,
 }
 
-/// Build the `page` object for an offset-aliased collection from an
-/// overfetched-by-one item list: trim the sentinel, set `has_more`, and mint
-/// the next offset cursor (`start + limit`).
-pub(super) fn offset_page<T>(items: Vec<T>, start: u32, limit: u32) -> (Vec<T>, CursorPage) {
-    offset_page_at(items, limit, start.saturating_add(limit))
+pub(super) fn index_from_cursor(cursor: Option<&str>) -> Result<Option<u64>, Box<Response>> {
+    Ok(decode_opt_cursor::<IndexCursor>(cursor)?.map(|c| c.i))
 }
 
-/// Like [`offset_page`] but with an explicit next-page offset. Used where the
-/// window consumed a *variable* number of reader rows (e.g. an
-/// `exclude_mempool_spent` overfetch that loops until `limit + 1` survivors), so
-/// the cursor must resume past the rows actually read, not the naive
-/// `start + limit`.
-pub(super) fn offset_page_at<T>(
-    mut items: Vec<T>,
-    limit: u32,
-    next_off: u32,
-) -> (Vec<T>, CursorPage) {
-    let has_more = items.len() as u64 > u64::from(limit);
-    if has_more {
-        items.truncate(limit as usize);
+/// The `page` object that goes on after global index `next`, if there is one.
+pub(super) fn index_page(limit: u32, next: Option<u64>) -> CursorPage {
+    CursorPage {
+        limit,
+        next_cursor: next.map(|i| encode_cursor(&IndexCursor { i })),
+        has_more: next.is_some(),
     }
-    let next_cursor = has_more.then(|| encode_cursor(&OffsetCursor { off: next_off }));
-    (
-        items,
-        CursorPage {
-            limit,
-            next_cursor,
-            has_more,
-        },
-    )
 }
 
 /// Build the router of the native read groups — `chain`, `transactions`,
@@ -494,9 +475,19 @@ pub fn v1_router(state: V1State, governor: Arc<Governor>) -> Router {
     ),
 )]
 pub(crate) async fn indexer_status(State(state): State<V1State>) -> Response {
-    let Some(indexer) = &state.indexer else {
+    let Some(indexer) = state.indexer.clone() else {
         return indexer_disabled();
     };
+    state
+        .blocking
+        .clone()
+        .run(ReadLane::Point, move || {
+            render_indexer_status(&state, &indexer)
+        })
+        .await
+}
+
+fn render_indexer_status(state: &V1State, indexer: &Arc<dyn IndexerQuery>) -> Response {
     let status = indexer.status();
     let health = match indexer.health() {
         Ok(health) => health,

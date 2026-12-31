@@ -14,13 +14,13 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use ergo_indexer_types::{IndexerQuery, Page as IdxPage, SortDir, TokenId};
 use ergo_ser::address::{encode_address, NetworkPrefix};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::dto::{token_from_dto, CollectionMeta, HoldersMeta, V1Token, V1TokenHolder};
 use super::extract::V1Query;
-use super::{offset_from_cursor, offset_page, parse_id32, V1State};
+use super::{parse_id32, V1State};
 use crate::v1::blocking::ReadLane;
-use crate::v1::cursor::clamp_limit;
+use crate::v1::cursor::{clamp_limit, decode_opt_cursor, Page};
 use crate::v1::error::{v1_error, Reason, V1Error};
 
 /// Hard cap on UNSPENT boxes walked per holder/stats scan (§2.2). When the
@@ -39,6 +39,14 @@ pub struct HoldersQuery {
     limit: Option<u32>,
     #[serde(default)]
     cursor: Option<String>,
+}
+
+/// Resume key: the last holder shown, by the order of the ranking. A new block
+/// may move single holders, never the place the next page starts at.
+#[derive(Debug, Serialize, Deserialize)]
+struct HolderCursor {
+    amount: String,
+    address: String,
 }
 
 fn invalid_token_id() -> Response {
@@ -224,9 +232,14 @@ pub async fn token_holders(
         return invalid_token_id();
     };
     let tid = TokenId::from_bytes(raw);
-    let start = match offset_from_cursor(q.cursor.as_deref()) {
-        Ok(o) => o,
+    let after = match decode_opt_cursor::<HolderCursor>(q.cursor.as_deref()) {
+        Ok(after) => after,
         Err(e) => return *e,
+    };
+    let after = match after.map(|c| (c.amount.parse::<u128>(), c.address)) {
+        Some((Ok(amount), address)) => Some((amount, address)),
+        Some((Err(_), _)) => return crate::v1::CursorError::Payload.into_response(),
+        None => None,
     };
     let limit = clamp_limit(q.limit, HOLDERS_DEFAULT_LIMIT, HOLDERS_MAX_LIMIT);
 
@@ -248,10 +261,12 @@ pub async fn token_holders(
                 Err(error) => return super::indexer_read_failed(error),
             };
             let total = scan.circulating.max(1);
-            let rows = scan
-                .holders
+            let start = after.as_ref().map_or(0, |(amount, address)| {
+                scan.holders
+                    .partition_point(|(a, n)| (amount, a) <= (n, address))
+            });
+            let rows = scan.holders[start..]
                 .iter()
-                .skip(start as usize)
                 .take(limit as usize + 1)
                 .map(|(address, amount)| V1TokenHolder {
                     address: address.clone(),
@@ -259,7 +274,11 @@ pub async fn token_holders(
                     share_pct: pct(*amount, total),
                 })
                 .collect();
-            let (items, page) = offset_page(rows, start, limit);
+            let (items, page) =
+                Page::from_overfetch(rows, limit, |last: &V1TokenHolder| HolderCursor {
+                    amount: last.amount.clone(),
+                    address: last.address.clone(),
+                });
             let top10: u128 = scan.holders.iter().take(10).map(|(_, a)| *a).sum();
             let meta = HoldersMeta {
                 as_of_height: idx.indexed_height(),
