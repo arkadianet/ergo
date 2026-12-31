@@ -54,6 +54,15 @@ fn reject_during_scan_rebuild(rescan: &RescanCoordinator) -> Result<(), WalletAd
     Ok(())
 }
 
+/// See [`WalletEngine::scan_transactions_with_pool`].
+#[derive(Debug)]
+pub struct ScanListing {
+    /// The wallet's height, for which the listing holds.
+    pub height: u32,
+    pub confirmed: Vec<ergo_wallet_protocol::scala::types::WalletTransactionEntry>,
+    pub pool: Vec<PoolTransaction>,
+}
+
 impl WalletEngine {
     pub fn register_scan(&mut self, request: ScanRequestDto) -> Result<u16, WalletAdminError> {
         reject_during_scan_rebuild(&self.rescan)?;
@@ -141,33 +150,76 @@ impl WalletEngine {
             .collect()
     }
 
-    /// Id and bytes of the pool transactions with an output that a registered
-    /// scan matches, by id. One the scan already has in a block is left out.
-    pub fn scan_pool_transactions(
+    /// One page of a registered scan's transactions: those in blocks, then those
+    /// in the node's pool, both as of one block. `None` while the wallet has
+    /// not read the block the pool was listed at, or the node replaced the
+    /// wallet's: a transaction could then be in neither, or in both.
+    pub fn scan_transactions_with_pool(
         &self,
         scan_id: u16,
+        page: ergo_wallet_protocol::scala::types::Page,
+        filter: ergo_wallet_protocol::scala::query::TransactionFilter,
+    ) -> Result<Option<ScanListing>, WalletAdminError> {
+        let read = self.store.read().map_err(internal)?;
+        let cursor = read.scan_cursor().map_err(internal)?;
+        drop(read);
+        let height = cursor.as_ref().map_or(0, |cursor| cursor.height);
+        let at = (height, cursor.and_then(|cursor| cursor.header_id));
+        if self
+            .mempool
+            .listed_at()
+            .is_some_and(|tip| at != (tip.height, Some(tip.header_id)))
+        {
+            return Ok(None);
+        }
+        let confirmed = self.transactions_by_scan_id(u32::from(scan_id), page, filter)?;
+        let pool = if filter.takes_unconfirmed(height) {
+            let skipped = page.offset.saturating_sub(confirmed.total) as usize;
+            let room = (page.limit as usize).saturating_sub(confirmed.items.len());
+            self.scan_pool_transactions(scan_id, skipped, room)?
+        } else {
+            Vec::new()
+        };
+        Ok(Some(ScanListing {
+            height,
+            confirmed: confirmed.items,
+            pool,
+        }))
+    }
+
+    /// Id and bytes of the pool transactions with an output that a registered
+    /// scan matches, by id. One this scan already has in a block is left out.
+    fn scan_pool_transactions(
+        &self,
+        scan_id: u16,
+        skipped: usize,
+        room: usize,
     ) -> Result<Vec<PoolTransaction>, WalletAdminError> {
         let registry = load_registry(self.store.as_ref())?;
-        let read = self.store.read().map_err(internal)?;
-        let ids: std::collections::BTreeSet<[u8; 32]> = self
+        let mut ids: std::collections::BTreeSet<[u8; 32]> = self
             .mempool
             .pool_outputs()
             .values()
             .filter(|output| registry.matching_scan_ids(output).contains(&scan_id))
             .map(|output| *output.transaction_id.as_bytes())
             .collect();
-        let mut transactions = Vec::with_capacity(ids.len());
-        for id in ids {
-            if read.find_scan_transaction(&id).map_err(internal)?.is_some() {
-                continue;
+        if !ids.is_empty() {
+            let read = self.store.read().map_err(internal)?;
+            for row in read.scan_transactions(scan_id).map_err(internal)? {
+                ids.remove(&row.tx_id);
             }
-            let digest = ergo_primitives::digest::Digest32::from_bytes(id);
-            let bytes = self.mempool.pool_transaction(&digest).ok_or_else(|| {
-                WalletAdminError::NodeUnavailable("a pool transaction without its bytes".into())
-            })?;
-            transactions.push((hex::encode(id), bytes));
         }
-        Ok(transactions)
+        ids.into_iter()
+            .skip(skipped)
+            .take(room)
+            .map(|id| {
+                let digest = ergo_primitives::digest::Digest32::from_bytes(id);
+                let bytes = self.mempool.pool_transaction(&digest).ok_or_else(|| {
+                    WalletAdminError::NodeUnavailable("a pool transaction without its bytes".into())
+                })?;
+                Ok((hex::encode(id), bytes))
+            })
+            .collect()
     }
 
     pub fn scan_stop_tracking(

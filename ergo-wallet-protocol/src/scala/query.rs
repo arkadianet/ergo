@@ -80,6 +80,13 @@ impl TransactionFilter {
         };
         Ok(oldest..=newest)
     }
+
+    /// Whether the listing takes transactions that are in no block yet, as the
+    /// Scala node decides it: they count as newer than every block, so only the
+    /// bounds for the newest exclude them.
+    pub fn takes_unconfirmed(&self, current: u32) -> bool {
+        self.min_confirmations == 0 && self.max_inclusion_height > current
+    }
 }
 
 #[allow(clippy::reversed_empty_ranges)]

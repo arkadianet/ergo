@@ -530,6 +530,9 @@ impl MempoolOverlay for RemoteSpendingAccess {
             .as_ref()
             .and_then(|ctx| ctx.inputs.get(id).copied())
     }
+    fn listed_at(&self) -> Option<CommittedTip> {
+        self.context.read().as_ref().map(|ctx| ctx.tip.clone())
+    }
     fn pool_transaction(&self, id: &Digest32) -> Option<Arc<[u8]>> {
         let context = self.context.read();
         context.as_ref()?.transactions.get(id).cloned()

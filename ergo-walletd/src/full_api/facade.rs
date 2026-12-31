@@ -281,13 +281,28 @@ impl WalletApi {
             .call(move |engine| engine.scan_spent_boxes(scan_id, filter))
             .await
     }
-    pub async fn scan_pool_transactions(
+    /// A page of a registered scan's transactions with those of the node's pool.
+    /// The sync reads a new block some seconds after the node has it, by default
+    /// up to 15; the listing waits for it.
+    pub async fn scan_transactions_with_pool(
         &self,
         scan_id: u16,
-    ) -> Result<Vec<ergo_wallet_service::engine::mempool::PoolTransaction>, WalletAdminError> {
-        self.host
-            .call_spending(move |engine| engine.scan_pool_transactions(scan_id))
-            .await
+        page: types::Page,
+        filter: TransactionFilter,
+    ) -> Result<ergo_wallet_service::engine::ScanListing, WalletAdminError> {
+        let list = move |engine: &mut ergo_wallet_service::engine::WalletEngine| {
+            engine.scan_transactions_with_pool(scan_id, page, filter)
+        };
+        for wait in [500, 1_000, 2_000, 4_000, 8_000, 0] {
+            if let Some(listing) = self.host.call_spending(list).await? {
+                return Ok(listing);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+        }
+        Err(WalletAdminError::StaleChainTip(
+            "the wallet has not read the node's newest block; retry, or list without the pool"
+                .into(),
+        ))
     }
     pub async fn scan_stop_tracking(
         &self,

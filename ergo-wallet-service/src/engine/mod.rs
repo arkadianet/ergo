@@ -72,6 +72,7 @@ mod nonce_vault;
 mod reads;
 pub mod rescan;
 mod scan;
+pub use scan::ScanListing;
 mod scan_guard;
 mod send;
 mod sign;
