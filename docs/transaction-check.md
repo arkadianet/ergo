@@ -57,6 +57,7 @@ Status `200` for every transaction that could be read, valid or not.
 | `problems` | The rules of the network that are broken. |
 | `pool` | What this node's own pool declines. None of it makes the transaction invalid. |
 | `notes` | Remarks that are no problems. |
+| `truncated` | `true`: a list was cut, and there are more problems, inputs or tokens than it has. `valid` does not depend on it. |
 
 A problem has a stable `code`, the number of the `input`, `data_input` or
 `output` it is about, one sentence in `message`, and the numbers in `details`.
@@ -237,5 +238,11 @@ in [`[api.script]`](configuration.md#apiscript)), its worker slots and its rate 
 with `/api/v1/script/*`. All scripts evaluated for one answer draw on one
 budget, explanations included. When it ends before the verdict, `valid` is
 `null`. A transaction may have 512 KiB; boxes and scripts are only looked at up
-to the size that this node's pool takes. At most 8 inputs are explained, with
-12 conditions each.
+to the size that this node's pool takes. Of a transaction larger than a block
+only that is said. At most 8 inputs are explained, with 12 conditions each.
+
+The answer has a largest size, 256 KiB. `problems` has at most 20 problems of
+one kind and about 100 in all, but always the first of every kind. `inputs` has
+the first 100 inputs, and `balance.tokens` 100 tokens, first those that change.
+A text longer than 1,000 bytes ends in `…`. When anything is left out of a list,
+`truncated` is `true`.

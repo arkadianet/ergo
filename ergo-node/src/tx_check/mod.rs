@@ -26,7 +26,7 @@ use ergo_ser::header::Header;
 use ergo_ser::transaction::{bytes_to_sign, read_transaction, Transaction};
 use ergo_sigma::evaluator::explain::{proposition_text, ExplainLimits, Explanation};
 use ergo_state::reader::ChainStoreReader;
-use ergo_validation::tx::diagnosis::{broken_rules, EachInput, InputOutcome};
+use ergo_validation::tx::diagnosis::{broken_rules, EachInput, InputOutcome, Quota};
 use ergo_validation::{
     compute_tx_init_cost, is_relayable_output, validate_transaction_parsed_with_group_elements,
     LocalScriptPolicy, ProtocolParams, ReemissionRuleInputs, ScriptPolicyScope, TransactionContext,
@@ -43,6 +43,12 @@ const MAX_CONDITIONS: usize = 12;
 const MAX_ELEMENTS: usize = 1_000;
 /// Inputs whose script is explained.
 const MAX_EXPLAINED: usize = 8;
+/// Entries of the lists of inputs and of tokens.
+const MAX_LISTED: usize = 100;
+/// Notes about inputs that the pool creates.
+const MAX_POOL_NOTES: usize = 20;
+/// Values told for one condition.
+const MAX_VALUES: usize = 8;
 /// Context variable that names the output of a storage rent claim.
 const RENT_VARIABLE: u8 = 127;
 
@@ -194,11 +200,41 @@ struct Check<'a> {
 
 type Resolved = Option<(ErgoBox, TxCheckBoxSource)>;
 
-/// What the scripts of the inputs came to.
+/// The problems of a report, as many as a [`Quota`] admits, each cut to a
+/// bounded size.
+#[derive(Default)]
+struct Problems {
+    listed: Vec<TxCheckProblem>,
+    quota: Quota<&'static str>,
+    more: bool,
+}
+
+impl Problems {
+    /// List what `build` gives; it is not called if there is no room.
+    fn add(&mut self, code: &'static str, build: impl FnOnce() -> TxCheckProblem) {
+        if self.quota.take(code) {
+            let mut problem = build();
+            problem.cut();
+            self.listed.push(problem);
+        } else {
+            self.more = true;
+        }
+    }
+
+    fn push(&mut self, problem: TxCheckProblem) {
+        self.add(problem.code, || problem);
+    }
+
+    fn has(&self, code: &str) -> bool {
+        self.listed.iter().any(|problem| problem.code == code)
+    }
+}
+
+/// What the scripts of the inputs came to, besides their problems.
 #[derive(Default)]
 struct Scripts {
-    problems: Vec<TxCheckProblem>,
-    policy: Vec<TxCheckProblem>,
+    /// A limit of this node ended a script.
+    declined: bool,
     /// Block cost units of the inputs, if all ran to the end.
     cost: Option<u64>,
     out_of_budget: bool,
@@ -249,9 +285,32 @@ impl Check<'_> {
             });
         }
 
+        let mut problems = Problems::default();
+        let mut pool_problems = Problems::default();
+        let fee = tx
+            .output_candidates
+            .iter()
+            .filter(|c| c.ergo_tree_bytes() == MAINNET_FEE_PROPOSITION_BYTES)
+            .fold(0u64, |sum, c| sum.saturating_add(c.value));
+        let too_large = size > params.max_block_size as usize;
+        if too_large {
+            problems.push(problem(
+                "too_large",
+                Place::Whole,
+                format!(
+                    "The transaction has {size} bytes, a whole block at most {}.",
+                    params.max_block_size
+                ),
+                json!({"size": size, "maximum": params.max_block_size}),
+            ));
+            notes.push(
+                "Nothing else was checked, because no block can hold the transaction.".to_owned(),
+            );
+        }
+
         // The boxes of a transaction no pool takes are not looked up: their
         // number is only bounded by its size.
-        let look_up = size <= self.config.max_tx_size_bytes;
+        let look_up = !too_large && size <= self.config.max_tx_size_bytes;
         let resolve = |id: &Digest32| {
             if look_up {
                 self.resolve(id, &request)
@@ -262,22 +321,9 @@ impl Check<'_> {
         let inputs: Vec<Resolved> = tx.inputs.iter().map(|i| resolve(&i.box_id)).collect();
         let data: Vec<Resolved> = tx.data_inputs.iter().map(|i| resolve(&i.box_id)).collect();
 
-        let mut problems = Vec::new();
-        let mut pool_problems = Vec::new();
-        if size > params.max_block_size as usize {
-            problems.push(problem(
-                "too_large",
-                Place::Whole,
-                format!(
-                    "The transaction has {size} bytes, a whole block at most {}.",
-                    params.max_block_size
-                ),
-                json!({"size": size, "maximum": params.max_block_size}),
-            ));
-        }
         if look_up {
             self.missing(&tx, &inputs, &data, &mut problems);
-        } else {
+        } else if !too_large {
             notes.push("The transaction is larger than this node's pool takes, so its boxes were not looked up and its scripts not evaluated.".to_owned());
         }
 
@@ -285,6 +331,7 @@ impl Check<'_> {
             .inputs
             .iter()
             .zip(&inputs)
+            .take(MAX_LISTED)
             .enumerate()
             .map(|(index, (input, held))| TxCheckInput {
                 index,
@@ -336,18 +383,34 @@ impl Check<'_> {
             verdict = Some(result);
         }
         let accepted = matches!(verdict, Some(Ok(())));
-        if !(accepted && signed) {
-            let resolved: Vec<Option<ErgoBox>> = inputs
+        if !(too_large || accepted && signed) {
+            let newest_input = inputs
                 .iter()
-                .map(|held| held.as_ref().map(|(b, _)| b.clone()))
-                .collect();
-            let mut broken = broken_rules(&tx, &points, &resolved, ctx, params, self.rules());
+                .flatten()
+                .map(|(b, _)| b.candidate.creation_height)
+                .max();
+            let mut broken = broken_rules(
+                &tx,
+                &points,
+                known.as_deref(),
+                newest_input,
+                ctx,
+                params,
+                self.rules(),
+            );
             if accepted {
                 // Validation without scripts leaves this rule out, and has the
                 // last word on the others.
-                broken.retain(|error| matches!(error, ValidationError::UnreadableOutput { .. }));
+                let unreadable = |error: &ValidationError| {
+                    matches!(error, ValidationError::UnreadableOutput { .. })
+                };
+                broken.errors.retain(unreadable);
             }
-            problems.extend(broken.iter().map(of_rule));
+            problems.more |= broken.more;
+            broken
+                .errors
+                .iter()
+                .for_each(|error| problems.push(of_rule(error)));
         }
         if !(accepted && signed) {
             match (&known, &known_data) {
@@ -361,6 +424,8 @@ impl Check<'_> {
                         &request,
                         &mut budget,
                         &mut report_inputs,
+                        &mut problems,
+                        &mut pool_problems,
                     );
                     if let Some(of_scripts) = scripts.cost {
                         let total =
@@ -370,15 +435,13 @@ impl Check<'_> {
                             problems.push(over_block_cost(Some(total), params.max_block_cost));
                         }
                     }
-                    undecided |= scripts.out_of_budget || !scripts.policy.is_empty();
+                    undecided |= scripts.out_of_budget || scripts.declined;
                     if scripts.out_of_budget {
                         notes.push(format!(
                             "The scripts cost more than this route spends on one request ({} block cost units), so not all of them were evaluated.",
                             request.max_cost
                         ));
                     }
-                    problems.extend(scripts.problems);
-                    pool_problems.extend(scripts.policy);
                 }
                 _ if look_up && !tx.inputs.is_empty() => {
                     notes.push("Scripts were not evaluated, because they may read any box of the transaction and some are not known. Send the data of a missing box with its input (value, ergoTree, assets, additionalRegisters, creationHeight, transactionId, index) to have them evaluated all the same.".to_owned());
@@ -389,17 +452,12 @@ impl Check<'_> {
         if let Some(Err(error)) = &verdict {
             self.reconcile(error, own_limit, &mut problems, &mut undecided);
         }
-        let valid = match (problems.is_empty(), undecided) {
+        let valid = match (problems.listed.is_empty(), undecided) {
             (false, _) => Some(false),
             (true, true) => None,
             (true, false) => Some(true),
         };
 
-        let fee = tx
-            .output_candidates
-            .iter()
-            .filter(|c| c.ergo_tree_bytes() == MAINNET_FEE_PROPOSITION_BYTES)
-            .fold(0u64, |sum, c| sum.saturating_add(c.value));
         self.pool_rules(
             &tx,
             &id,
@@ -411,17 +469,42 @@ impl Check<'_> {
             valid,
             &mut pool_problems,
         );
-        for (i, held) in inputs.iter().enumerate() {
-            if let Some((held, TxCheckBoxSource::Pool)) = held {
-                notes.push(format!(
-                    "Input {i} is an output of pool transaction {}; a block can hold this transaction only after that one.",
-                    hex::encode(held.transaction_id.as_bytes())
-                ));
-            }
-            if notes.len() > 20 {
-                break;
-            }
+        let of_pool = inputs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, held)| match held {
+                Some((held, TxCheckBoxSource::Pool)) => Some((i, held)),
+                _ => None,
+            });
+        for (i, held) in of_pool.take(MAX_POOL_NOTES) {
+            notes.push(format!(
+                "Input {i} is an output of pool transaction {}; a block can hold this transaction only after that one.",
+                hex::encode(held.transaction_id.as_bytes())
+            ));
         }
+        let balance = balance(&tx, &inputs);
+        let mut truncated = false;
+        let mut cut = |more: bool, note: String| {
+            if more {
+                truncated = true;
+                notes.push(note);
+            }
+        };
+        cut(
+            problems.more || pool_problems.more,
+            "There are more problems than listed. The first of every kind is.".to_owned(),
+        );
+        let count = tx.inputs.len();
+        cut(
+            count > report_inputs.len(),
+            format!("Only the first {MAX_LISTED} of {count} inputs are listed."),
+        );
+        let (balance, count) = balance;
+        cut(
+            count > balance.tokens.len(),
+            format!("Only {MAX_LISTED} of {count} tokens are listed."),
+        );
+        let pool_problems = pool_problems.listed;
         let competes_only = pool_problems.iter().all(|p| p.code == "spent_in_pool");
         let pool = TxCheckPool {
             accepted: match (valid, pool_problems.is_empty()) {
@@ -441,11 +524,12 @@ impl Check<'_> {
             fee: fee.to_string(),
             cost,
             cost_limit: params.max_block_cost,
-            balance: balance(&tx, &inputs),
+            balance,
             inputs: report_inputs,
-            problems,
+            problems: problems.listed,
             pool,
             notes,
+            truncated,
         })
     }
 
@@ -490,7 +574,7 @@ impl Check<'_> {
         tx: &Transaction,
         inputs: &[Resolved],
         data: &[Resolved],
-        problems: &mut Vec<TxCheckProblem>,
+        problems: &mut Problems,
     ) {
         let gone =
             |held: &Resolved| !matches!(held, Some((_, s)) if *s != TxCheckBoxSource::Request);
@@ -509,29 +593,31 @@ impl Check<'_> {
                 Place::Input(i) => ("input_missing", format!("Input {i} spends")),
                 _ => continue,
             };
-            let box_id = hex::encode(id.as_bytes());
-            problems.push(match (self.history)(&id) {
-                History::SpentBy {
-                    transaction,
-                    height,
-                } => problem(
-                    code,
-                    place,
-                    format!("{name} box {box_id}, which transaction {transaction} spent at height {height}."),
-                    json!({"box_id": box_id, "spent_by": transaction, "spent_at_height": height}),
-                ),
-                other => {
-                    let reason = if other == History::Unheard {
-                        "the extra index knows no such box"
-                    } else {
-                        "it is not in the UTXO set: it was spent already or never created"
-                    };
-                    problem(
+            problems.add(code, || {
+                let box_id = hex::encode(id.as_bytes());
+                match (self.history)(&id) {
+                    History::SpentBy {
+                        transaction,
+                        height,
+                    } => problem(
                         code,
                         place,
-                        format!("{name} box {box_id}, which is not there; {reason}."),
-                        json!({"box_id": box_id}),
-                    )
+                        format!("{name} box {box_id}, which transaction {transaction} spent at height {height}."),
+                        json!({"box_id": box_id, "spent_by": transaction, "spent_at_height": height}),
+                    ),
+                    other => {
+                        let reason = if other == History::Unheard {
+                            "the extra index knows no such box"
+                        } else {
+                            "it is not in the UTXO set: it was spent already or never created"
+                        };
+                        problem(
+                            code,
+                            place,
+                            format!("{name} box {box_id}, which is not there; {reason}."),
+                            json!({"box_id": box_id}),
+                        )
+                    }
                 }
             });
         }
@@ -591,6 +677,8 @@ impl Check<'_> {
         request: &TxCheckRequest,
         budget: &mut Budget,
         inputs: &mut [TxCheckInput],
+        problems: &mut Problems,
+        pool_problems: &mut Problems,
     ) -> Scripts {
         let mut scripts = Scripts::default();
         let Chain {
@@ -602,13 +690,13 @@ impl Check<'_> {
         let each = match EachInput::new(tx, message, held, data, ctx, params, last_headers) {
             Ok(each) => each,
             Err(error) => {
-                scripts.problems.push(of_rule(&error));
+                problems.push(of_rule(&error));
                 return scripts;
             }
         };
         let mut total = Some(0u64);
         let mut explained = 0;
-        for (index, input) in inputs.iter_mut().enumerate() {
+        for index in 0..tx.inputs.len() {
             if budget.left() == 0 {
                 scripts.out_of_budget = true;
                 total = None;
@@ -616,14 +704,17 @@ impl Check<'_> {
             }
             let (outcome, cost) = each.check(index, signed, &mut budget.0);
             total = total.map(|total| total.saturating_add(cost));
-            // A box that only the request has stays missing.
-            let missing = input.status == TxCheckInputStatus::Missing;
+            let mut input = inputs.get_mut(index);
             let mut status = |status| {
-                if !missing {
-                    input.status = status;
+                // A box that only the request has stays missing.
+                match &mut input {
+                    Some(input) if input.status != TxCheckInputStatus::Missing => {
+                        input.status = status;
+                    }
+                    _ => {}
                 }
             };
-            let mut found = match &outcome {
+            let code = match &outcome {
                 InputOutcome::Verified => {
                     status(TxCheckInputStatus::Ok);
                     continue;
@@ -632,49 +723,32 @@ impl Check<'_> {
                     status(TxCheckInputStatus::StorageRent);
                     continue;
                 }
-                InputOutcome::ProofMissing(left) if !signed => {
-                    status(TxCheckInputStatus::NeedsSignature);
-                    input.needs = Some(proposition_text(left));
-                    continue;
-                }
                 InputOutcome::RentRefused => {
                     status(TxCheckInputStatus::StorageRentRefused);
-                    self.refused_rent(tx, index, &held[index])
+                    problems.add("storage_rent_refused", || {
+                        self.refused_rent(tx, index, &held[index])
+                    });
+                    continue;
                 }
                 InputOutcome::ScriptFalse => {
                     status(TxCheckInputStatus::ScriptFalse);
-                    problem(
-                        "script_false",
-                        Place::Input(index),
-                        format!("The script of input {index} is false"),
-                        json!({}),
-                    )
+                    "script_false"
                 }
-                InputOutcome::ProofMissing(left) => {
-                    status(TxCheckInputStatus::ProofMissing);
-                    let left = proposition_text(left);
-                    input.needs = Some(left.clone());
-                    problem(
-                        "proof_missing",
-                        Place::Input(index),
-                        format!(
-                            "Input {index} has no proof, and its script asks for one of {left}"
-                        ),
-                        json!({"needs": left}),
-                    )
-                }
-                InputOutcome::ProofWrong(left) => {
-                    status(TxCheckInputStatus::ProofWrong);
-                    let left = proposition_text(left);
-                    input.needs = Some(left.clone());
-                    problem(
-                        "proof_wrong",
-                        Place::Input(index),
-                        format!(
-                            "The proof of input {index} does not prove {left} for this transaction"
-                        ),
-                        json!({"needs": left}),
-                    )
+                InputOutcome::ProofMissing(left) | InputOutcome::ProofWrong(left) => {
+                    let missing = matches!(outcome, InputOutcome::ProofMissing(_));
+                    status(match (missing, signed) {
+                        (true, false) => TxCheckInputStatus::NeedsSignature,
+                        (true, true) => TxCheckInputStatus::ProofMissing,
+                        (false, _) => TxCheckInputStatus::ProofWrong,
+                    });
+                    if let Some(input) = input {
+                        input.needs = Some(proposition_text(left));
+                    }
+                    match missing {
+                        true if !signed => continue,
+                        true => "proof_missing",
+                        false => "proof_wrong",
+                    }
                 }
                 InputOutcome::Failed { error, .. } => {
                     total = None;
@@ -684,16 +758,16 @@ impl Check<'_> {
                         continue;
                     }
                     if matches!(error, ValidationError::ScriptPolicy { .. }) {
-                        scripts.policy.push(of_rule(error));
+                        scripts.declined = true;
+                        pool_problems.push(of_rule(error));
                         continue;
                     }
                     status(TxCheckInputStatus::ScriptError);
-                    let mut found = of_rule(error);
-                    found.message = format!("The script of input {index} failed");
-                    found
+                    of_rule(error).code
                 }
             };
-            if !matches!(outcome, InputOutcome::RentRefused) {
+            problems.add(code, || {
+                let mut found = failed_script(code, index, &outcome);
                 explained += 1;
                 let explanation = if explained > MAX_EXPLAINED {
                     Err(format!(
@@ -709,8 +783,8 @@ impl Check<'_> {
                         .map_err(|reason| format!("The condition cannot be named: {reason}."))
                 };
                 explain(&mut found, &outcome, explanation);
-            }
-            scripts.problems.push(found);
+                found
+            });
         }
         scripts.cost = total;
         scripts
@@ -777,7 +851,7 @@ impl Check<'_> {
         &self,
         error: &ValidationError,
         own_limit: bool,
-        problems: &mut Vec<TxCheckProblem>,
+        problems: &mut Problems,
         undecided: &mut bool,
     ) {
         if matches!(error, ValidationError::ScriptPolicy { .. }) {
@@ -789,7 +863,7 @@ impl Check<'_> {
             if own_limit {
                 // The route's budget ended it, not that of a block.
                 *undecided = true;
-            } else if !problems.iter().any(|p| p.code == "cost_limit") {
+            } else if !problems.has("cost_limit") {
                 problems.push(over_block_cost(None, max));
             }
             return;
@@ -799,7 +873,7 @@ impl Check<'_> {
             error,
             ValidationError::ScriptError { .. } | ValidationError::ProofFailed { .. }
         );
-        let reported = problems.iter().any(|p| {
+        let reported = problems.listed.iter().any(|p| {
             p.input == same.input && p.output == same.output && (p.code == same.code || of_script)
         });
         if !reported {
@@ -819,7 +893,7 @@ impl Check<'_> {
         fee: u64,
         cost: Option<u64>,
         valid: Option<bool>,
-        problems: &mut Vec<TxCheckProblem>,
+        problems: &mut Problems,
     ) {
         let declines = if valid == Some(true) {
             "Valid in a block, but this node's pool declines it because"
@@ -828,7 +902,9 @@ impl Check<'_> {
         };
         let config = self.config;
         let mut decline = |code, place, why: String, details| {
-            problems.push(problem(code, place, format!("{declines} {why}."), details));
+            problems.add(code, || {
+                problem(code, place, format!("{declines} {why}."), details)
+            });
         };
         if !config.enabled {
             let why = "it takes no transactions at all".to_owned();
@@ -851,6 +927,10 @@ impl Check<'_> {
                 format!("it pays a fee of {fee} nanoERG, less than {min}"),
                 json!({"fee": fee.to_string(), "minimum": min.to_string()}),
             );
+        }
+        if size > max {
+            // The rest takes time that grows with the size.
+            return;
         }
         if let Some(cost) = cost.filter(|cost| *cost > config.max_tx_cost) {
             let max = config.max_tx_cost;
@@ -877,20 +957,16 @@ impl Check<'_> {
                 }
             }
         }
-        let held: Vec<ErgoBox> = inputs
-            .iter()
-            .chain(data)
-            .flatten()
-            .map(|(b, _)| b.clone())
-            .collect();
-        let dataless = held.iter().fold(tx.dataless_items(), |sum, b| {
+        let held = || inputs.iter().chain(data).flatten().map(|(b, _)| b);
+        let dataless = held().fold(tx.dataless_items(), |sum, b| {
             sum.saturating_add(b.candidate.dataless_items())
         });
         if dataless > MAX_RELAY_DATALESS_ITEMS {
             let why = "its constants hold too many items without data".to_owned();
             decline("script_policy", Place::Whole, why, json!({}));
         }
-        if spends_unknown_script_version(&held, self.chain.ctx.activated_script_version) {
+        let activated = self.chain.ctx.activated_script_version;
+        if held().any(|b| spends_unknown_script_version(std::slice::from_ref(b), activated)) {
             let why = "it spends a script of a version this node does not know".to_owned();
             decline("script_policy", Place::Whole, why, json!({}));
         }
@@ -928,16 +1004,43 @@ impl Check<'_> {
         }
         for (i, input) in tx.inputs.iter().enumerate() {
             if let Some(spender) = self.pool.inputs.get(&input.box_id) {
-                let spender = hex::encode(spender.as_bytes());
-                problems.push(problem(
-                    "spent_in_pool",
-                    Place::Input(i),
-                    format!("Pool transaction {spender} spends the box of input {i} already; the pool replaces it only for a transaction that pays more."),
-                    json!({"box_id": hex::encode(input.box_id.as_bytes()), "spent_by": spender}),
-                ));
+                problems.add("spent_in_pool", || {
+                    let spender = hex::encode(spender.as_bytes());
+                    problem(
+                        "spent_in_pool",
+                        Place::Input(i),
+                        format!("Pool transaction {spender} spends the box of input {i} already; the pool replaces it only for a transaction that pays more."),
+                        json!({"box_id": hex::encode(input.box_id.as_bytes()), "spent_by": spender}),
+                    )
+                });
             }
         }
     }
+}
+
+/// The problem of an input whose script or proof fails. [`explain`] ends its
+/// sentence.
+fn failed_script(code: &'static str, index: usize, outcome: &InputOutcome) -> TxCheckProblem {
+    let (message, details) = match outcome {
+        InputOutcome::ProofMissing(left) => {
+            let left = proposition_text(left);
+            let message =
+                format!("Input {index} has no proof, and its script asks for one of {left}");
+            (message, json!({"needs": left}))
+        }
+        InputOutcome::ProofWrong(left) => {
+            let left = proposition_text(left);
+            let message =
+                format!("The proof of input {index} does not prove {left} for this transaction");
+            (message, json!({"needs": left}))
+        }
+        InputOutcome::Failed { error, .. } => {
+            let message = format!("The script of input {index} failed");
+            (message, of_rule(error).details)
+        }
+        _ => (format!("The script of input {index} is false"), json!({})),
+    };
+    problem(code, Place::Input(index), message, details)
 }
 
 fn over_block_cost(cost: Option<u64>, max: u64) -> TxCheckProblem {
@@ -1003,6 +1106,7 @@ fn explain(
                         values: c
                             .values
                             .into_iter()
+                            .take(MAX_VALUES)
                             .map(|(expression, value)| TxCheckValue { expression, value })
                             .collect(),
                         path: c.path,
@@ -1033,7 +1137,8 @@ fn explain(
     }
 }
 
-fn balance(tx: &Transaction, inputs: &[Resolved]) -> TxCheckBalance {
+/// The balance, and of how many tokens; [`MAX_LISTED`] are listed.
+fn balance(tx: &Transaction, inputs: &[Resolved]) -> (TxCheckBalance, usize) {
     #[derive(Default)]
     struct Sum {
         input: u128,
@@ -1055,19 +1160,22 @@ fn balance(tx: &Transaction, inputs: &[Resolved]) -> TxCheckBalance {
         }
     }
     let new_token = tx.inputs.first().map(|input| *input.box_id.as_bytes());
-    TxCheckBalance {
+    let count = tokens.len();
+    let (changed, kept): (Vec<_>, Vec<_>) =
+        tokens.iter().partition(|(_, sum)| sum.input != sum.output);
+    let listed = changed.into_iter().chain(kept).take(MAX_LISTED);
+    let balance = TxCheckBalance {
         complete: inputs.iter().all(Option::is_some),
         erg: TxCheckErg {
             input: erg.input.to_string(),
             output: erg.output.to_string(),
         },
-        tokens: tokens
-            .into_iter()
+        tokens: listed
             .map(|(id, sum)| TxCheckToken {
                 token_id: hex::encode(id),
                 input: sum.input.to_string(),
                 output: sum.output.to_string(),
-                minted: if new_token == Some(id) {
+                minted: if new_token.as_ref() == Some(id) {
                     sum.output.saturating_sub(sum.input).to_string()
                 } else {
                     "0".to_owned()
@@ -1075,7 +1183,8 @@ fn balance(tx: &Transaction, inputs: &[Resolved]) -> TxCheckBalance {
                 burned: sum.input.saturating_sub(sum.output).to_string(),
             })
             .collect(),
-    }
+    };
+    (balance, count)
 }
 
 #[cfg(test)]

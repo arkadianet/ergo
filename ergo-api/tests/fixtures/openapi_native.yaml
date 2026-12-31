@@ -9524,6 +9524,7 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/TxCheckToken'
+          description: Up to 100 tokens, first those of which `in` and `out` differ.
     TxCheckBody:
       type: object
       description: |-
@@ -9736,6 +9737,7 @@ components:
       - problems
       - pool
       - notes
+      - truncated
       properties:
         balance:
           $ref: '#/components/schemas/TxCheckBalance'
@@ -9763,6 +9765,7 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/TxCheckInput'
+          description: The first 100 inputs.
         notes:
           type: array
           items:
@@ -9776,8 +9779,9 @@ components:
           items:
             $ref: '#/components/schemas/TxCheckProblem'
           description: |-
-            Every rule of the network the transaction breaks, as far as it could
-            be checked.
+            The rules of the network the transaction breaks, as far as they could
+            be checked: up to 20 problems of one kind and about 100 in all, and of
+            every kind the first.
         signed:
           type: boolean
           description: |-
@@ -9786,6 +9790,12 @@ components:
         size_bytes:
           type: integer
           minimum: 0
+        truncated:
+          type: boolean
+          description: |-
+            `true`: a list was cut to keep the answer short; there are more
+            problems, inputs or tokens than it has. `valid` and `pool.accepted` are
+            not affected.
         tx_id:
           type: string
         valid:

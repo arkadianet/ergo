@@ -5,7 +5,8 @@
 //! constants and the same helpers. It decides nothing: whoever reports the
 //! result must take the verdict from validation itself.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 
 use ergo_ser::ergo_box::ErgoBox;
 use ergo_ser::transaction::Transaction;
@@ -20,69 +21,160 @@ use crate::context::{ProtocolParams, TransactionContext};
 use crate::error::ValidationError;
 use crate::stored_box::read_state_box;
 
-/// Every rule `tx` breaks, scripts and missing boxes aside. `resolved` holds
-/// the input boxes in order, `None` for a missing one; the rules about sums
-/// need all of them and are left out otherwise.
+/// Findings of one kind that are listed.
+const MAX_OF_ONE_KIND: usize = 20;
+/// Findings of all kinds that are listed; past it only the first of a kind is.
+const MAX_FINDINGS: usize = 100;
+
+/// Which findings have a place in a list of bounded length. A transaction can
+/// break one rule 100,000 times. The first finding of a kind always has a
+/// place, so none hides another kind, and whether there is any finding at all
+/// does not depend on the bound.
+#[derive(Debug)]
+pub struct Quota<K> {
+    listed: HashMap<K, usize>,
+    total: usize,
+    more: bool,
+}
+
+impl<K> Default for Quota<K> {
+    fn default() -> Self {
+        Self {
+            listed: HashMap::new(),
+            total: 0,
+            more: false,
+        }
+    }
+}
+
+impl<K: Eq + Hash> Quota<K> {
+    /// Whether another finding of this kind has a place, which it then takes.
+    /// Ask before the finding is built.
+    pub fn take(&mut self, kind: K) -> bool {
+        let of_kind = self.listed.entry(kind).or_default();
+        let room = *of_kind == 0 || (*of_kind < MAX_OF_ONE_KIND && self.total < MAX_FINDINGS);
+        if room {
+            *of_kind += 1;
+            self.total += 1;
+        } else {
+            self.more = true;
+        }
+        room
+    }
+
+    /// Whether a finding was left out.
+    pub fn more(&self) -> bool {
+        self.more
+    }
+}
+
+/// The rules a transaction breaks, as many as a [`Quota`] admits.
+#[derive(Debug, Default)]
+pub struct BrokenRules {
+    pub errors: Vec<ValidationError>,
+    /// Some were left out.
+    pub more: bool,
+}
+
+/// [`BrokenRules`] while they are collected.
+#[derive(Default)]
+struct Broken {
+    errors: Vec<ValidationError>,
+    quota: Quota<&'static str>,
+}
+
+impl Broken {
+    /// Add the error of `rule`; `false` if there is no place for another one.
+    fn add(&mut self, rule: &'static str, error: impl FnOnce() -> ValidationError) -> bool {
+        let room = self.quota.take(rule);
+        if room {
+            self.errors.push(error());
+        }
+        room
+    }
+
+    /// Add the one error a rule gives for the whole transaction.
+    fn check(&mut self, rule: &'static str, result: Result<(), ValidationError>) {
+        if let Err(error) = result {
+            self.add(rule, || error);
+        }
+    }
+}
+
+/// The rules `tx` breaks, scripts and missing boxes aside. `inputs` holds the
+/// input boxes in order if all are known; the rules about sums need them and are
+/// left out otherwise. `newest_input` is the largest creation height of the
+/// input boxes that are known.
 pub fn broken_rules(
     tx: &Transaction,
     group_elements: &[[u8; 33]],
-    resolved: &[Option<ErgoBox>],
+    inputs: Option<&[ErgoBox]>,
+    newest_input: Option<u32>,
     ctx: &TransactionContext,
     params: &ProtocolParams,
     rules: TxValidationRules<'_>,
-) -> Vec<ValidationError> {
-    let mut broken = Vec::new();
-    broken.extend(ge::validate_group_elements(group_elements).err());
+) -> BrokenRules {
+    let mut broken = Broken::default();
+    broken.check("points", ge::validate_group_elements(group_elements));
     counts(tx, &mut broken);
-    let newest_input = resolved
-        .iter()
-        .flatten()
-        .map(|b| b.candidate.creation_height)
-        .max();
     outputs(tx, ctx, params, newest_input, &mut broken);
     if params.is_rule_active(110) {
-        broken.extend(data_inputs::validate_data_inputs_unique(tx, ctx.height).err());
+        let unique = data_inputs::validate_data_inputs_unique(tx, ctx.height);
+        broken.check("data_inputs", unique);
     }
     if params.is_rule_active(125) {
-        broken.extend(rent_outputs::validate_rent_output_indices(tx, ctx.height).err());
+        let indices = rent_outputs::validate_rent_output_indices(tx, ctx.height);
+        broken.check("rent_outputs", indices);
     }
-    let known: Option<Vec<&ErgoBox>> = resolved.iter().map(Option::as_ref).collect();
-    if let Some(known) = known {
-        balance(tx, &known, &mut broken);
+    if let Some(inputs) = inputs {
+        balance(tx, inputs, &mut broken);
         if let Some(reemission) = rules.reemission.filter(|_| params.is_rule_active(123)) {
-            let known: Vec<ErgoBox> = known.into_iter().cloned().collect();
-            let result =
-                super::reemission::verify_reemission_spending(tx, &known, ctx.height, reemission);
-            broken.extend(result.err());
+            let spending =
+                super::reemission::verify_reemission_spending(tx, inputs, ctx.height, reemission);
+            broken.check("reemission", spending);
         }
     }
-    broken
+    BrokenRules {
+        more: broken.quota.more(),
+        errors: broken.errors,
+    }
 }
 
-fn counts(tx: &Transaction, broken: &mut Vec<ValidationError>) {
+fn counts(tx: &Transaction, broken: &mut Broken) {
     let max = SCALA_SHORT_MAX;
     if tx.inputs.is_empty() {
-        broken.push(ValidationError::NoInputs);
+        broken.add("no_inputs", || ValidationError::NoInputs);
     }
     if tx.output_candidates.is_empty() {
-        broken.push(ValidationError::NoOutputs);
+        broken.add("no_outputs", || ValidationError::NoOutputs);
     }
     let count = tx.inputs.len();
     if count > max {
-        broken.push(ValidationError::TooManyInputs { count, max });
+        broken.add("many_inputs", || ValidationError::TooManyInputs {
+            count,
+            max,
+        });
     }
     let count = tx.data_inputs.len();
     if count > max {
-        broken.push(ValidationError::TooManyDataInputs { count, max });
+        broken.add("many_data_inputs", || ValidationError::TooManyDataInputs {
+            count,
+            max,
+        });
     }
     let count = tx.output_candidates.len();
     if count > max {
-        broken.push(ValidationError::TooManyOutputs { count, max });
+        broken.add("many_outputs", || ValidationError::TooManyOutputs {
+            count,
+            max,
+        });
     }
     let mut seen = HashSet::new();
     for (index, input) in tx.inputs.iter().enumerate() {
         if !seen.insert(input.box_id) {
-            broken.push(ValidationError::DuplicateInput { index });
+            broken.add("duplicate_input", || ValidationError::DuplicateInput {
+                index,
+            });
         }
     }
 }
@@ -92,7 +184,7 @@ fn outputs(
     ctx: &TransactionContext,
     params: &ProtocolParams,
     newest_input: Option<u32>,
-    broken: &mut Vec<ValidationError>,
+    broken: &mut Broken,
 ) {
     let monotonic =
         params.is_rule_active(124) && ctx.block_version() as i8 > heights::HARDENING_VERSION as i8;
@@ -101,19 +193,32 @@ fn outputs(
     for (index, out) in tx.output_candidates.iter().enumerate() {
         if out.value > i64::MAX as u64 {
             let value = out.value;
-            broken.push(ValidationError::OutputValueTooHigh { index, value });
+            broken.add("value_high", || ValidationError::OutputValueTooHigh {
+                index,
+                value,
+            });
         }
         match serialized_box_size(out, index as u16) {
-            Err(error) => broken.push(error),
+            Err(error) => {
+                broken.add("serialization", || error);
+            }
             Ok(size) => {
                 if params.is_rule_active(120) && size > params.max_box_size as usize {
                     let max = params.max_box_size;
-                    broken.push(ValidationError::BoxTooLarge { index, size, max });
+                    broken.add("box_size", || ValidationError::BoxTooLarge {
+                        index,
+                        size,
+                        max,
+                    });
                 }
                 let min = (size as u64).saturating_mul(params.min_value_per_byte);
                 if params.is_rule_active(111) && out.value < min {
                     let value = out.value;
-                    broken.push(ValidationError::OutputValueTooLow { index, value, min });
+                    broken.add("value_low", || ValidationError::OutputValueTooLow {
+                        index,
+                        value,
+                        min,
+                    });
                 }
                 if stored {
                     let readable = stored_output_bytes(out, index as u16).is_ok_and(|bytes| {
@@ -121,7 +226,7 @@ fn outputs(
                             || read_state_box(&bytes).is_some()
                     });
                     if !readable {
-                        broken.push(ValidationError::UnreadableOutput { index });
+                        broken.add("unreadable", || ValidationError::UnreadableOutput { index });
                     }
                 }
             }
@@ -129,48 +234,68 @@ fn outputs(
         let size = out.ergo_tree_bytes().len();
         if params.is_rule_active(121) && size > MAX_PROPOSITION_BYTES {
             let max = MAX_PROPOSITION_BYTES;
-            broken.push(ValidationError::PropositionTooLarge { index, size, max });
+            broken.add("script_size", || ValidationError::PropositionTooLarge {
+                index,
+                size,
+                max,
+            });
         }
         let count = out.tokens.len();
         if count > params.max_tokens_per_box as usize {
             let max = params.max_tokens_per_box;
-            broken.push(ValidationError::TooManyTokens { index, count, max });
+            broken.add("many_tokens", || ValidationError::TooManyTokens {
+                index,
+                count,
+                max,
+            });
         }
         for token in out.tokens.iter().filter(|t| t.amount as i64 <= 0) {
-            broken.push(ValidationError::NonPositiveTokenAmount {
+            let room = broken.add("token_amount", || ValidationError::NonPositiveTokenAmount {
                 index,
                 token_id: hex::encode(token.token_id.as_bytes()),
                 amount: token.amount as i64,
             });
+            if !room {
+                break;
+            }
         }
         let creation_height = out.creation_height;
         if creation_height > ctx.height {
-            broken.push(ValidationError::OutputFromFuture {
+            broken.add("height_high", || ValidationError::OutputFromFuture {
                 index,
                 creation_height,
                 block_height: ctx.height,
             });
         }
         if let Some(max_input_height) = newest_input.filter(|h| monotonic && creation_height < *h) {
-            broken.push(ValidationError::OutputCreationHeightBelowInputs {
-                index,
-                creation_height,
-                max_input_height,
+            broken.add("height_low", || {
+                ValidationError::OutputCreationHeightBelowInputs {
+                    index,
+                    creation_height,
+                    max_input_height,
+                }
             });
         }
     }
 }
 
-fn balance(tx: &Transaction, inputs: &[&ErgoBox], broken: &mut Vec<ValidationError>) {
+fn balance(tx: &Transaction, inputs: &[ErgoBox], broken: &mut Broken) {
     let erg_in = sum_values_i64(inputs.iter().map(|b| b.candidate.value));
     let erg_out = sum_values_i64(tx.output_candidates.iter().map(|c| c.value));
     match (erg_in, erg_out) {
         (Some(inputs), Some(outputs)) if inputs != outputs => {
-            broken.push(ValidationError::ErgNotConserved { inputs, outputs });
+            broken.add("erg", || ValidationError::ErgNotConserved {
+                inputs,
+                outputs,
+            });
         }
         (Some(_), Some(_)) => {}
-        (None, _) => broken.push(ValidationError::InputSumTooHigh),
-        (_, None) => broken.push(ValidationError::OutputSumTooHigh),
+        (None, _) => {
+            broken.add("input_sum", || ValidationError::InputSumTooHigh);
+        }
+        (_, None) => {
+            broken.add("output_sum", || ValidationError::OutputSumTooHigh);
+        }
     }
     let sums = monetary::token_sums(&tx.output_candidates).and_then(|out| {
         Ok((
@@ -181,8 +306,10 @@ fn balance(tx: &Transaction, inputs: &[&ErgoBox], broken: &mut Vec<ValidationErr
     let (tokens_in, tokens_out) = match sums {
         Ok(sums) => sums,
         Err(id) => {
-            let token_id = hex::encode(id.as_bytes());
-            return broken.push(ValidationError::TokenSumTooHigh { token_id });
+            broken.add("token_sum", || ValidationError::TokenSumTooHigh {
+                token_id: hex::encode(id.as_bytes()),
+            });
+            return;
         }
     };
     let new_token = tx.inputs.first().map(|input| *input.box_id.as_bytes());
@@ -195,14 +322,19 @@ fn balance(tx: &Transaction, inputs: &[&ErgoBox], broken: &mut Vec<ValidationErr
         .collect();
     unbalanced.sort_by_key(|(id, _)| *id.as_bytes());
     for (id, &output) in unbalanced {
-        let token_id = hex::encode(id.as_bytes());
-        broken.push(match tokens_in.get(id).copied() {
-            Some(input) => ValidationError::TokenNotConserved {
-                token_id,
-                input,
-                output,
-            },
-            None => ValidationError::InvalidMinting { token_id },
+        let room = broken.add("token_balance", || {
+            let token_id = hex::encode(id.as_bytes());
+            match tokens_in.get(id).copied() {
+                Some(input) => ValidationError::TokenNotConserved {
+                    token_id,
+                    input,
+                    output,
+                },
+                None => ValidationError::InvalidMinting { token_id },
+            }
         });
+        if !room {
+            break;
+        }
     }
 }

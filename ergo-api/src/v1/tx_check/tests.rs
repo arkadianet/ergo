@@ -78,6 +78,7 @@ impl NodeTxCheck for Stub {
                 problems: vec![],
             },
             notes: vec![],
+            truncated: false,
         })
     }
 }
@@ -373,4 +374,109 @@ async fn refusals() {
     }
     let (status, _) = post_to(Some(stub(Ok(()))), &format!("{path}?mempol=false"), body).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+// ----- the size of an answer -----
+
+/// A report with `count` problems of each of three kinds, every text `text`.
+fn long_report(count: usize, text: &str) -> TxCheckReport {
+    let Ok(mut report) = stub(Ok(())).check(TxCheckRequest {
+        bytes: vec![],
+        boxes: HashMap::new(),
+        signed: None,
+        use_mempool: true,
+        max_cost: 1,
+        max_eval_bytes: 1,
+        deadline: Instant::now(),
+    }) else {
+        panic!("a report")
+    };
+    let text = text.to_owned();
+    let condition = TxCheckCondition {
+        text: text.clone(),
+        condition: text.clone(),
+        values: vec![
+            TxCheckValue {
+                expression: text.clone(),
+                value: text.clone(),
+            };
+            50
+        ],
+        path: vec![text.clone(); 50],
+        error: Some(text.clone()),
+    };
+    let problems = ["a", "b", "c"].into_iter().flat_map(|code| {
+        let problem = TxCheckProblem {
+            code,
+            input: Some(1),
+            data_input: None,
+            output: None,
+            message: text.clone(),
+            details: json!({"reason": text, "wrong": vec![text.clone(); 50]}),
+            explanation: Some(TxCheckExplanation {
+                available: true,
+                conditions: vec![condition.clone(); 50],
+                note: Some(text.clone()),
+            }),
+        };
+        vec![problem; count]
+    });
+    report.problems = problems.collect();
+    report.pool.problems = report.problems.clone();
+    report.notes = vec![text.clone(); 30];
+    report
+}
+
+/// Whatever a node reports, the answer has a largest size, and it keeps the
+/// verdict and one problem of every kind as long as they fit.
+#[test]
+fn an_answer_has_a_largest_size() {
+    for (count, text) in [
+        (1, "short".to_owned()),
+        (40, "x".repeat(5_000)),
+        (40, "\u{1}\u{1F600}".repeat(2_000)),
+        (150, "y".repeat(300)),
+    ] {
+        let report = long_report(count, &text);
+        let json = report.into_json();
+        assert!(json.len() <= MAX_ANSWER_BYTES, "{}", json.len());
+        let answer: Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(answer["valid"], true);
+        assert_eq!(answer["truncated"], count > 1);
+        for list in [&answer["problems"], &answer["pool"]["problems"]] {
+            let codes: std::collections::BTreeSet<_> = list
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|problem| problem["code"].as_str().unwrap())
+                .collect();
+            assert_eq!(codes.len(), 3, "{count} {}", json.len());
+        }
+        let message = answer["problems"][0]["message"].as_str().unwrap();
+        assert!(message.len() <= 1_000 && message.ends_with('…') == (text.len() > 1_000));
+    }
+}
+
+#[tokio::test]
+async fn the_route_cuts_its_answer() {
+    struct Long;
+    impl NodeTxCheck for Long {
+        fn check(&self, _: TxCheckRequest) -> Result<TxCheckReport, TxCheckError> {
+            Ok(long_report(40, &"x".repeat(5_000)))
+        }
+    }
+    let state = TxCheckState {
+        node: Some(Arc::new(Long)),
+        compute: ComputePool::default(),
+        limits: ScriptConfig::default(),
+    };
+    let router = tx_check_router(state, Governor::new(Default::default()).unwrap());
+    let request = Request::post("/api/v1/transactions/check")
+        .body(Body::from(small().to_string()))
+        .unwrap();
+    let response = router.oneshot(request).await.unwrap();
+    assert_eq!(response.headers()["content-type"], "application/json");
+    let body = to_bytes(response.into_body(), MAX_ANSWER_BYTES).await;
+    let answer: Value = serde_json::from_slice(&body.unwrap()).unwrap();
+    assert_eq!(answer["truncated"], true);
 }
