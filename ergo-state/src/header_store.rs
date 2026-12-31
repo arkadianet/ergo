@@ -275,8 +275,7 @@ impl HeaderSectionTables {
         modifier_id: &[u8; 32],
         section_bytes: &[u8],
     ) -> Result<(), StateError> {
-        let mut write_txn = crate::begin_write_qr(&self.db)?;
-        write_txn.set_durability(redb::Durability::None)?;
+        let write_txn = crate::redb_util::begin_write_light(&self.db)?;
         {
             let mut table = write_txn.open_table(BLOCK_SECTIONS)?;
             table.insert(modifier_id.as_slice(), section_bytes)?;
@@ -310,8 +309,7 @@ impl HeaderSectionTables {
         section_bytes: &[u8],
         section_type: u8,
     ) -> Result<(), StateError> {
-        let mut write_txn = crate::begin_write_qr(&self.db)?;
-        write_txn.set_durability(redb::Durability::None)?;
+        let write_txn = crate::redb_util::begin_write_light(&self.db)?;
         insert_block_section_in_txn(&write_txn, modifier_id, section_bytes, section_type)?;
         write_txn.commit()?;
         Ok(())
@@ -856,11 +854,11 @@ impl HeaderSectionTables {
     /// headers and all that was committed after them, and they are downloaded
     /// again.
     fn begin_header_write(&self) -> Result<redb::WriteTransaction, StateError> {
-        let mut write_txn = crate::begin_write_qr(&self.db)?;
-        if let Some(deferred) = &self.deferred {
-            write_txn.set_durability(redb::Durability::None)?;
-            deferred.mark();
-        }
+        let Some(deferred) = &self.deferred else {
+            return Ok(crate::begin_write_qr(&self.db)?);
+        };
+        let write_txn = crate::redb_util::begin_write_light(&self.db)?;
+        deferred.mark();
         Ok(write_txn)
     }
 
