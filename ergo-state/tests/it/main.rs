@@ -6,6 +6,7 @@ mod avl_root_digest_reads;
 mod before_image_undo;
 mod block_sections_durable;
 mod bootstrap_pruning_sentinel;
+mod box_proofs;
 mod branch_invalidation;
 mod cached_disk_arena;
 mod chain_storage_reorg;
