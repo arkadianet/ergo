@@ -20,11 +20,22 @@ infrastructure.
 
 **The first start changes the data directory, and older versions cannot open it afterwards. Make a backup first if you may want to go back.**
 
+### Added
+
+- `GET /api/v1/node/credentials/self` checks a key of any scope. The dashboard now checks a key in one request.
+
 ### Changed
 
 - **The state tree is in files of its own.** The nodes of the UTXO state move from `state.redb` to `state.tree/`: a journal with the changes of each block, and a file with the whole tree that is written again every few thousand blocks. In a test with 20,500 mainnet blocks the state wrote 0.8 MB per block instead of 2.4 MB and used a third less CPU time; the tree was the same byte for byte. In two catch-up runs per version, the node wrote an average of 58 GB instead of 94 GB and read 18 GB from disk instead of 14 GB by the time the extra index had processed 20,000 blocks. See [state tree files](docs/state-tree-files.md).
 - **An older data directory is converted at the first start.** The node copies the tree, checks it against the state root in the header of the last block, and only then switches to it. That takes some seconds and about 1 GB of free space; a node that is stopped meanwhile begins again. The place of the old table in `state.redb` is used for new blocks, the file does not get smaller. Versions before 0.20 refuse the directory with a message that says why.
 - **`state.redb` and `state.tree/` belong together.** A backup or a copy needs both; `ergo-node backup` takes both.
+
+### Fixed
+
+- The dashboard discards configured votes received after the key changes. Recent block sizes follow the removal of expired AD proofs.
+- Transaction checks keep the result of a failed input. When the remaining budget cannot cover a detailed explanation, the report can show the whole script and its result. An invalid function call no longer points to an argument the interpreter never evaluated.
+- Box proof requests that exceed the state read limit return HTTP 422 with a specific reason. Retrying the same request immediately will not help.
+- Wallet history listings stop waiting for another listing's block fetch at their own deadline.
 
 ## [0.19.0] - 2026-12-31
 
