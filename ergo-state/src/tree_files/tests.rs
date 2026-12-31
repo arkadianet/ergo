@@ -324,6 +324,57 @@ fn random_changes_give_the_same_as_the_old_table() {
     }
 }
 
+#[test]
+fn a_commit_that_can_reach_the_disk_comes_after_the_records_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.redb");
+    let mut store = StateStore::open(&path).unwrap();
+    store.initialize_genesis(&genesis()).unwrap();
+    let db = store.db_arc();
+    let files = crate::redb_util::tree_files_of(&db).unwrap();
+    let waits = || files.writer.lock().unwrap().not_synced;
+    let commit = |durability| {
+        let mut write = crate::redb_util::begin_write_deferred(&db).unwrap();
+        write.set_durability(durability).unwrap();
+        let block = files.current().unwrap().index().tip.block;
+        let record = files.append(block, &Changes::new()).unwrap();
+        let durable = matches!(durability, redb::Durability::Immediate);
+        record.commit(write, durable).unwrap();
+    };
+    commit(redb::Durability::None);
+    assert!(waits());
+    // Any other transaction, whoever opens it and whatever it is for.
+    drop(crate::begin_write_qr(&db).unwrap());
+    assert!(!waits());
+    commit(redb::Durability::None);
+    assert!(waits());
+    commit(redb::Durability::Immediate);
+    assert!(!waits());
+}
+
+/// A disk error ends all writing; the next start asks the database.
+#[test]
+fn nothing_is_written_after_a_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.redb");
+    let mut store = StateStore::open(&path).unwrap();
+    store.initialize_genesis(&genesis()).unwrap();
+    let mut model = Model::new();
+    for height in 1..=10 {
+        apply(&mut store, height, 0, model.next(height, 0));
+    }
+    let root = store.root_digest();
+    let db = store.db_arc();
+    let files = crate::redb_util::tree_files_of(&db).unwrap();
+    files.writer.lock().unwrap().failed = Some("no space left".into());
+    let error = crate::begin_write_qr(&db).map(drop).unwrap_err();
+    assert!(error.to_string().contains("no space left"), "{error}");
+    assert!(files.append(block(11), &Changes::new()).is_err());
+    drop((store, files, db));
+    let store = StateStore::open(&path).unwrap();
+    assert_eq!(computed_root(&store), (10, *root.as_bytes()));
+}
+
 // ----- a whole store -----
 
 fn key(n: u32) -> [u8; 32] {
@@ -643,6 +694,43 @@ fn a_damaged_old_tree_is_not_converted() {
 }
 
 #[test]
+fn the_old_table_is_copied_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create(dir.path().join("rows.redb")).unwrap();
+    let mut rng = StdRng::seed_from_u64(3);
+    for rows in [0, 1, 2, 17, 5_000, 90_000] {
+        let write = crate::begin_write_qr(&db).unwrap();
+        let mut expected = Nodes::new();
+        {
+            let mut table = write.open_table(AVL_NODES).unwrap();
+            table.retain(|_, _| false).unwrap();
+            let mut id = rng.random_range(0..100);
+            for n in 0..rows {
+                // Few ids are left of the old ones.
+                id += 1 + rng.random_range(0..if n < rows / 2 { 300 } else { 3 });
+                let node = vec![n as u8; n % 50];
+                table.insert(id, node.as_slice()).unwrap();
+                expected.insert(id, node);
+            }
+        }
+        write.commit().unwrap();
+        let table = db.begin_read().unwrap().open_table(AVL_NODES).unwrap();
+        let mut found = Vec::new();
+        convert::copy_rows(&table, |id, node| {
+            found.push((id, node.to_vec()));
+            Ok(())
+        })
+        .unwrap();
+        assert!(found.into_iter().eq(expected));
+        // A visitor that fails ends the readers.
+        let error = StateError::NoCommittedState;
+        let mut error = Some(error);
+        let stopped = convert::copy_rows(&table, |_, _| error.take().map_or(Ok(()), Err));
+        assert_eq!(stopped.is_err(), rows > 0);
+    }
+}
+
+#[test]
 fn old_rows_go_in_steps() {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::create(dir.path().join("rows.redb")).unwrap();
@@ -669,6 +757,29 @@ fn old_rows_go_in_steps() {
 // ----- a process that is killed -----
 
 const CHILD_DIR: &str = "ERGO_TREE_TEST_DIR";
+
+/// Open the store and compare it with the blocks up to its height.
+fn check_store(path: &Path) -> u32 {
+    let store = StateStore::open(path).unwrap();
+    let height = store.height();
+    let mut model = Model::new();
+    (1..=height).for_each(|height| drop(model.next(height, 0)));
+    let root = *model.tree.root_digest().as_bytes();
+    assert_eq!(computed_root(&store), (height, root));
+    height
+}
+
+/// Not a test of its own: with a directory in the environment, checks what
+/// `child_that_applies_blocks` left there. For runs by hand on a full disk.
+#[test]
+fn child_that_checks_a_directory() {
+    if let Some(dir) = std::env::var_os("ERGO_TREE_CHECK_DIR") {
+        eprintln!(
+            "height {}",
+            check_store(&PathBuf::from(dir).join("state.redb"))
+        );
+    }
+}
 
 /// Not a test of its own: the process that the tests below kill.
 #[test]
@@ -758,14 +869,8 @@ fn a_killed_node_comes_back_to_one_block() {
                 .sum()
         };
         let before = len(&files);
-        let store = StateStore::open(&path).unwrap();
+        last = last.max(check_store(&path));
         cut += usize::from(len(&files) < before);
-        let height = store.height();
-        let mut model = Model::new();
-        (1..=height).for_each(|height| drop(model.next(height, 0)));
-        let root = *model.tree.root_digest().as_bytes();
-        assert_eq!(computed_root(&store), (height, root), "round {round}");
-        last = last.max(height);
     }
     eprintln!("height {last}, {interrupted} checkpoints interrupted, {cut} journals cut");
     assert!(last > 20 && cut > 0);

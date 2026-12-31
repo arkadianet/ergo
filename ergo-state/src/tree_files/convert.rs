@@ -12,7 +12,7 @@ use super::base::Base;
 use super::reader::expected_state;
 use super::{BlockState, TreeFiles, STATE_TYPE};
 use crate::avl::digest::{internal_label, leaf_label, root_digest};
-use crate::avl::node::AvlNode;
+use crate::avl::node::{AvlNode, NULL_NODE};
 use crate::store::{
     node_from_bytes, StateError, AVL_NODES, CHAIN_STATE_META, DATA_DIR_STATE_TYPE_KEY,
 };
@@ -56,11 +56,7 @@ pub(crate) fn convert(db: &Database, files: &TreeFiles) -> Result<(), StateError
     };
     let root_id = crate::store::committed_root_id(&txn)?;
     let new = files.create(block, |writer| {
-        for row in table.iter()? {
-            let (id, node) = row?;
-            writer.push(id.value(), node.value())?;
-        }
-        Ok(())
+        copy_rows(&table, |id, node| writer.push(id, node))
     })?;
     let copied = started.elapsed();
     let (nodes, bytes) = {
@@ -97,13 +93,71 @@ pub(crate) fn convert(db: &Database, files: &TreeFiles) -> Result<(), StateError
     Ok(())
 }
 
+/// How many reads of the old table wait for the disk at the same time.
+const READERS: usize = 16;
+/// Nodes that one of them reads in a row.
+const ROWS_AT_ONCE: u64 = 4_000;
+
+/// Visit all rows of the old table in order. Its pages lie anywhere in
+/// `state.redb`, so one read after the other takes a minute on a disk that has
+/// to find each. Several threads read parts of the table instead, a little
+/// ahead of the visitor.
+pub(super) fn copy_rows(
+    table: &redb::ReadOnlyTable<u64, &'static [u8]>,
+    mut visit: impl FnMut(u64, &[u8]) -> Result<(), StateError>,
+) -> Result<(), StateError> {
+    type Rows = Result<Vec<(u64, Vec<u8>)>, StateError>;
+    let (Some(first), Some(last)) = (table.first()?, table.last()?) else {
+        return Ok(());
+    };
+    let (first, last) = (first.0.value(), last.0.value());
+    // Ids are not dense: a part of the same number of ids can hold fewer rows.
+    let step = ((last - first) / (table.len()? / ROWS_AT_ONCE + 1)).max(1);
+    let parts = (last - first) / step + 1;
+    std::thread::scope(|scope| {
+        let mut readers = Vec::new();
+        for reader in 0..READERS as u64 {
+            // Each reader has every 16th part, so their order is known.
+            let (send, receive) = std::sync::mpsc::sync_channel::<Rows>(2);
+            readers.push(receive);
+            scope.spawn(move || {
+                for part in (reader..parts).step_by(READERS) {
+                    let from = first + part * step;
+                    let rows = || -> Rows {
+                        table
+                            .range(from..=from.saturating_add(step - 1).min(last))?
+                            .map(|row| {
+                                let (id, node) = row?;
+                                Ok((id.value(), node.value().to_vec()))
+                            })
+                            .collect()
+                    };
+                    if send.send(rows()).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        for part in 0..parts {
+            let rows = readers[part as usize % READERS].recv();
+            let rows = rows.map_err(|_| wrong("a thread that reads the old table ended"))??;
+            for (id, node) in rows {
+                visit(id, &node)?;
+            }
+        }
+        Ok(())
+    })
+}
+
 struct Checked {
     ids: Vec<u64>,
-    /// Label of each node, computed from its own bytes. A node of an old
-    /// format does not have the labels of its children, which come first then.
-    labels: Vec<Option<Digest32>>,
-    /// Children and balance; a leaf has none.
-    children: Vec<Option<(u64, u64, i8)>>,
+    /// Label of each node, computed from its own bytes.
+    labels: Vec<Digest32>,
+    /// Children; a leaf has none.
+    children: Vec<(u64, u64)>,
+    /// Balance, and whether there is a label. A node of an old format does not
+    /// have the labels of its children, which have to come first then.
+    kinds: Vec<(i8, bool)>,
 }
 
 /// Check that the nodes below `root_id` hash to `root` and are all there.
@@ -113,19 +167,26 @@ fn check_tree(base: &Base, root_id: u64, root: &[u8; 33]) -> Result<u64, StateEr
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
     let part = blocks.div_ceil(threads).max(1);
     let read = |range: std::ops::Range<usize>| -> Result<Checked, StateError> {
+        // About as many as there are; the vectors would grow to twice that.
+        let share = base.node_count * range.len() as u64 / blocks.max(1) as u64;
+        let nodes = (share + share / 16) as usize;
         let mut checked = Checked {
-            ids: Vec::new(),
-            labels: Vec::new(),
-            children: Vec::new(),
+            ids: Vec::with_capacity(nodes),
+            labels: Vec::with_capacity(nodes),
+            children: Vec::with_capacity(nodes),
+            kinds: Vec::with_capacity(nodes),
         };
         base.scan(range, |id, node| {
-            let (label, children) = match node_from_bytes(node)? {
+            let ((label, children), kind) = match node_from_bytes(node)? {
                 AvlNode::Leaf {
                     key,
                     value,
                     next_key,
                     ..
-                } => (Some(leaf_label(&key, &value, &next_key)), None),
+                } => (
+                    (leaf_label(&key, &value, &next_key), (NULL_NODE, NULL_NODE)),
+                    (0, true),
+                ),
                 AvlNode::Internal {
                     balance,
                     left,
@@ -133,16 +194,23 @@ fn check_tree(base: &Base, root_id: u64, root: &[u8; 33]) -> Result<u64, StateEr
                     left_label,
                     right_label,
                     ..
-                } => (
-                    left_label
+                } => {
+                    if left == NULL_NODE || right == NULL_NODE {
+                        return Err(wrong(format!("node {id} has a child without an id")));
+                    }
+                    let label = left_label
                         .zip(right_label)
-                        .map(|(left, right)| internal_label(balance, &left, &right)),
-                    Some((left, right, balance)),
-                ),
+                        .map(|(left, right)| internal_label(balance, &left, &right));
+                    (
+                        (label.unwrap_or(Digest32::ZERO), (left, right)),
+                        (balance, label.is_some()),
+                    )
+                }
             };
             checked.ids.push(id);
             checked.labels.push(label);
             checked.children.push(children);
+            checked.kinds.push(kind);
             Ok(())
         })?;
         Ok(checked)
@@ -190,24 +258,21 @@ fn check_tree(base: &Base, root_id: u64, root: &[u8; 33]) -> Result<u64, StateEr
                     return Err(wrong("the tree has a cycle"));
                 }
                 match parts[part].children[at] {
-                    Some((left, right, _)) => {
+                    (NULL_NODE, _) => done.push((parts[part].labels[at], 0)),
+                    (left, right) => {
                         todo.push(Step::Join(id));
                         todo.push(Step::Visit(right));
                         todo.push(Step::Visit(left));
-                    }
-                    None => {
-                        let label = parts[part].labels[at].expect("a leaf has a label");
-                        done.push((label, 0));
                     }
                 }
             }
             Step::Join(id) => {
                 let (part, at) = find(id)?;
-                let (_, _, balance) = parts[part].children[at].expect("an internal node");
+                let (balance, has_label) = parts[part].kinds[at];
                 let (right, right_height) = done.pop().expect("the right child is done");
                 let (left, left_height) = done.pop().expect("the left child is done");
                 let label = internal_label(balance, &left, &right);
-                if parts[part].labels[at].is_some_and(|own| own != label) {
+                if has_label && parts[part].labels[at] != label {
                     return Err(wrong(format!("a child of node {id} has another label")));
                 }
                 if i16::from(right_height) - i16::from(left_height) != i16::from(balance) {
