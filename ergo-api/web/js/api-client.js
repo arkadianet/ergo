@@ -48,7 +48,7 @@ export async function lookupJson(path) {
   if (key) headers['api_key'] = key;
   let r;
   try {
-    r = await fetch(path, { cache: 'no-store', headers, signal: AbortSignal.timeout(12000) });
+    r = await fetch(path, { cache: 'no-store', redirect: 'error', headers, signal: AbortSignal.timeout(12000) });
   } catch {
     throw new ReadError(0, 'request failed');
   }
@@ -136,7 +136,7 @@ async function getMiningCandidate() {
   if (known) return known;
   try {
     const r = await fetch('/mining/candidate', {
-      cache: 'no-store', headers: key ? { api_key: key } : {}, signal: AbortSignal.timeout(12000),
+      cache: 'no-store', redirect: 'error', headers: key ? { api_key: key } : {}, signal: AbortSignal.timeout(12000),
     });
     const data = await r.json().catch(() => null);
     report(r.status, true, key, data?.reason);
@@ -158,7 +158,7 @@ async function postJson(path, body) {
     const headers = { 'content-type': 'application/json' };
     const key = getApiKey();
     if (key) headers['api_key'] = key;
-    const r = await fetch(path, { method: 'POST', headers, body: JSON.stringify(body) });
+    const r = await fetch(path, { method: 'POST', redirect: 'error', headers, body: JSON.stringify(body) });
     const error = r.ok ? null : await r.clone().json().catch(() => null);
     report(r.status, true, key, reasonOf(error));
     if (r.ok) return { ok: true, status: r.status };
@@ -183,7 +183,7 @@ async function walletReq(path, opts = {}) {
   const key = getApiKey();
   if (key) headers['api_key'] = key;
   try {
-    const r = await fetch(path, { cache: 'no-store', ...(opts.method ? {} : { signal: AbortSignal.timeout(12000) }), ...opts, headers });
+    const r = await fetch(path, { cache: 'no-store', redirect: 'error', ...(opts.method ? {} : { signal: AbortSignal.timeout(12000) }), ...opts, headers });
     let data = null;
     let reason = null;
     const text = await r.text();
@@ -195,7 +195,8 @@ async function walletReq(path, opts = {}) {
         /* non-JSON body */
       }
     }
-    report(r.status, true, key, reasonOf(data));
+    // A 2xx whose body is not JSON is not the node's answer (a proxy's page), so it proves no key.
+    if (!(r.ok && text && data === null)) report(r.status, true, key, reasonOf(data));
     if (key !== getApiKey()) return { ok: false, status: 0, data: null, reason: 'Authorization changed. Try again.' };
     return { ok: r.ok, status: r.status, data, reason };
   } catch (e) {
