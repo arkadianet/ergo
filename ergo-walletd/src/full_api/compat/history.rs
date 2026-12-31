@@ -152,9 +152,12 @@ impl History {
     /// The wanted transactions of one block, asked for by one listing at a
     /// time: the others find them in memory.
     fn block(&self, node: &Node<'_>, height: u32, ids: &[Id]) -> Result<Fetched, ScalaError> {
+        let expired = || unavailable(format!("The wallet timed out waiting for block {height}"));
         let mut asked = self.asked.lock();
         while asked.contains(&height) {
-            self.answered.wait(&mut asked);
+            if self.answered.wait_until(&mut asked, node.until).timed_out() {
+                return Err(expired());
+            }
         }
         {
             let kept = self.kept.lock();
@@ -164,6 +167,11 @@ impl History {
             if let Some(all) = kept.collect::<Option<Fetched>>() {
                 return Ok(all);
             }
+        }
+        // A previous fetch may have failed, or another worker might have
+        // exhausted the listing's time while this height was queued.
+        if Instant::now() >= node.until {
+            return Err(expired());
         }
         asked.insert(height);
         drop(asked);
@@ -206,21 +214,49 @@ impl<'a> Node<'a> {
         })
     }
 
+    fn expired() -> ChainClientError {
+        ChainClientError::Timeout("the wallet history request timed out".into())
+    }
+
+    /// A wait for another worker or a retry can use the last of our time.
+    fn ask<T>(
+        &self,
+        mut request: impl FnMut() -> Result<T, ChainClientError>,
+    ) -> Result<T, ChainClientError> {
+        ask_patiently(self.until, || {
+            if Instant::now() >= self.until {
+                return Err(Self::expired());
+            }
+            request()
+        })
+    }
+
     fn block(&self, height: u32) -> Result<ChainBlock, ChainClientError> {
         let mut tried = 0;
         loop {
-            let tip = self.tip.lock().clone();
-            match ask_patiently(self.until, || self.chain.block_at(height, tip.clone())) {
+            let tip = self
+                .tip
+                .try_lock_until(self.until)
+                .ok_or_else(Self::expired)?
+                .clone();
+            match self.ask(|| self.chain.block_at(height, tip.clone())) {
                 Err(error @ (ChainClientError::StaleTip { .. } | ChainClientError::Conflict))
                     if tried < TRIES =>
                 {
                     tracing::debug!(height, %error, "asking for the block again");
                     tried += 1;
-                    std::thread::sleep(Duration::from_millis(100 << tried));
-                    let mut current = self.tip.lock();
+                    let wait = Duration::from_millis(100 << tried);
+                    if Instant::now() + wait >= self.until {
+                        return Err(error);
+                    }
+                    std::thread::sleep(wait);
+                    let mut current = self
+                        .tip
+                        .try_lock_until(self.until)
+                        .ok_or_else(Self::expired)?;
                     // Another worker may have asked already.
                     if *current == tip {
-                        *current = ask_patiently(self.until, || self.chain.committed_tip())?;
+                        *current = self.ask(|| self.chain.committed_tip())?;
                     }
                 }
                 answer => return answer,
@@ -402,16 +438,68 @@ mod tests {
     #[test]
     fn a_refused_block_is_asked_for_again() {
         let chain = Chain {
-            limited: u32::MAX,
+            limited: 1,
             ..Chain::default()
         };
         let history = History::default();
         let node = Node {
+            until: Instant::now() + Duration::from_millis(150),
+            ..Node::new(&chain).unwrap()
+        };
+        let ids = [transaction(1).0];
+        assert!(history.block(&node, 1, &ids).is_err());
+        assert!(history.asked.lock().is_empty());
+        let next = Node::new(&chain).unwrap();
+        assert!(history.block(&next, 1, &ids).is_ok());
+        assert_eq!(chain.blocks.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_history_waiter_times_out_without_starting_a_second_fetch() {
+        let history = History::default();
+        let chain = Chain::default();
+        let id = transaction(1).0;
+        history.asked.lock().insert(1);
+        let owner = Asking {
+            history: &history,
+            height: 1,
+        };
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (history, chain) = (&history, &chain);
+            scope.spawn(move || {
+                let node = Node {
+                    until: Instant::now() + Duration::from_millis(50),
+                    ..Node::new(chain).unwrap()
+                };
+                tx.send(history.block(&node, 1, &[id])).unwrap();
+            });
+            // Release the owner even if the waiter missed its deadline.
+            let answer = rx.recv_timeout(Duration::from_secs(3));
+            assert!(history.asked.lock().contains(&1));
+            drop(owner);
+            let err = answer.unwrap().unwrap_err();
+            assert_eq!(
+                axum::response::IntoResponse::into_response(err).status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        });
+        assert_eq!(chain.blocks.load(Ordering::SeqCst), 0);
+        assert!(history.asked.lock().is_empty());
+    }
+
+    #[test]
+    fn a_listing_past_its_deadline_neither_claims_a_height_nor_retries() {
+        let chain = Chain::default();
+        let history = History::default();
+        let node = Node {
             until: Instant::now(),
-            ..Node::new(&chain).ok().unwrap()
+            ..Node::new(&chain).unwrap()
         };
         assert!(history.block(&node, 1, &[transaction(1).0]).is_err());
+        assert!(matches!(node.block(1), Err(ChainClientError::Timeout(_))));
         assert!(history.asked.lock().is_empty());
+        assert_eq!(chain.blocks.load(Ordering::SeqCst), 0);
     }
 
     /// What is shown is the reading that has the id the block commits to: for a
