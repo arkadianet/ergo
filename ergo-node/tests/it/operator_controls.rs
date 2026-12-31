@@ -103,6 +103,26 @@ async fn controls_are_authenticated_atomic_and_survive_restart_where_promised() 
             .status(),
         StatusCode::UNAUTHORIZED
     );
+    // DELETE on the literal GET path has the same query guard as DELETE by id.
+    let invalid = client
+        .delete(format!("{check_url}?limmit=1"))
+        .header("api_key", "hello")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        invalid.json::<Value>().await.unwrap()["error"]["reason"],
+        "invalid_params"
+    );
+    assert_eq!(
+        wallet(client.get(&check_url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
     // The GET path must not shadow DELETE for a credential named "self".
     assert_eq!(
         client
