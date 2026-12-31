@@ -45,6 +45,9 @@ pub(super) enum Op {
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Fault {
     Sync(&'static str, usize),
+    SyncDir(&'static str, usize),
+    /// Match the destination of the rename.
+    Rename(&'static str, usize),
     /// Half of the bytes are written.
     Write(&'static str, usize),
     Remove(&'static str, usize),
@@ -177,6 +180,8 @@ impl Watched {
         let due = self.faults.iter_mut().position(|fault| {
             let (path, end, skip) = match (op, fault) {
                 (Op::Sync(path), Fault::Sync(end, skip))
+                | (Op::SyncDir(path), Fault::SyncDir(end, skip))
+                | (Op::Rename(_, path), Fault::Rename(end, skip))
                 | (Op::Write(path, ..), Fault::Write(end, skip))
                 | (Op::Remove(path), Fault::Remove(end, skip))
                 | (Op::SetLen(path, _), Fault::SetLen(end, skip))
@@ -307,9 +312,13 @@ enum Fate {
     Kept,
     /// Only the first half of the bytes.
     Torn,
+    /// The second half reached disk first.
+    Tail,
     /// The file got its length, but not the bytes.
     Zeros,
 }
+
+const FATES: [Fate; 5] = [Fate::Lost, Fate::Kept, Fate::Torn, Fate::Tail, Fate::Zeros];
 
 type Files = BTreeMap<PathBuf, Option<Vec<u8>>>;
 
@@ -426,7 +435,7 @@ impl Disk {
             for (change, status) in &self.inodes[n].changes {
                 match (change, status) {
                     (_, Status::Synced) => {}
-                    (Change::Write(..), _) => open.push(4),
+                    (Change::Write(..), _) => open.push(FATES.len()),
                     (Change::SetLen(_), _) => open.push(2),
                 }
             }
@@ -503,6 +512,10 @@ fn make(file: &mut Vec<u8>, change: &Change, fate: Fate) {
         (Change::Write(at, bytes), Fate::Torn) => {
             put(file, *at as usize, &bytes[..bytes.len() / 2]);
         }
+        (Change::Write(at, bytes), Fate::Tail) => {
+            let middle = bytes.len() / 2;
+            put(file, *at as usize + middle, &bytes[middle..]);
+        }
         (Change::Write(at, bytes), Fate::Zeros) => {
             // Bytes that were there before stay.
             let end = *at as usize + bytes.len();
@@ -510,6 +523,16 @@ fn make(file: &mut Vec<u8>, change: &Change, fate: Fate) {
                 file.resize(end, 0);
             }
         }
+    }
+}
+
+#[test]
+fn either_half_of_an_overwrite_can_reach_the_disk_first() {
+    let change = Change::Write(1, b"1234".to_vec());
+    for (fate, expected) in [(Fate::Torn, b"a12def"), (Fate::Tail, b"abc34f")] {
+        let mut file = b"abcdef".to_vec();
+        make(&mut file, &change, fate);
+        assert_eq!(&file, expected);
     }
 }
 
@@ -535,7 +558,6 @@ fn combinations(
     rng: &mut StdRng,
     (all_of, ends, random): (usize, usize, usize),
 ) -> Vec<Vec<Fate>> {
-    const FATES: [Fate; 4] = [Fate::Lost, Fate::Kept, Fate::Torn, Fate::Zeros];
     let count = open.iter().try_fold(1usize, |all, n| all.checked_mul(*n));
     if let Some(count) = count.filter(|count| *count <= all_of) {
         return (0..count)
@@ -672,6 +694,8 @@ fn hash_of(value: impl Hash) -> u64 {
 pub(super) struct Found {
     pub cuts: usize,
     pub states: usize,
+    /// Cuts followed by a full store restart and a second round of cuts.
+    pub restarted: Vec<usize>,
     /// Different heights and forms the database had.
     pub said: usize,
     pub problems: Vec<String>,
@@ -689,11 +713,18 @@ pub(super) fn explore(
     before: &Path,
     log: &[Op],
     seed: u64,
-    restart: Restart<'_>,
+    restart: Option<(usize, Restart<'_>)>,
 ) -> Found {
     let mut rng = StdRng::seed_from_u64(seed);
     // What redb leaves is its own matter; here it only has to say what it says.
     let of_redb = if thorough() { (64, 6, 6) } else { (8, 1, 3) };
+    // Reserve the last restart for the durable state after the whole log.
+    // Pick one of the distinct, readable states in each interval of cuts,
+    // giving later checkpoints and rollbacks the same chance as startup.
+    let intervals = restart.as_ref().map_or(0, |(n, _)| n - 1);
+    let mut choose = StdRng::seed_from_u64(!seed);
+    let mut counts = vec![0_usize; intervals];
+    let mut samples = vec![None; intervals];
     let mut disk = Disk::read(before);
     let move_root = |map: BTreeMap<PathBuf, Entry>| -> BTreeMap<PathBuf, Entry> {
         let moved = |path: PathBuf| root.join(path.strip_prefix(before).unwrap());
@@ -765,12 +796,12 @@ pub(super) fn explore(
                          {error}",
                         said.row.map(|row| row.seq)
                     ));
-                } else if rng.random_ratio(1, 10) {
-                    let write = |to: &Path| {
-                        write_files(root, to, redb);
-                        write_files(root, to, &files);
-                    };
-                    restart(&write, said);
+                } else if intervals > 0 && cut < log.len() {
+                    let i = cut * intervals / log.len();
+                    counts[i] += 1;
+                    if choose.random_range(0..counts[i]) == 0 {
+                        samples[i] = Some((cut, redb.clone(), files.clone(), said.clone()));
+                    }
                 }
             }
         }
@@ -779,6 +810,25 @@ pub(super) fn explore(
     let files = disk.files(&database, &lost);
     let bytes = files.get(&database).cloned().flatten().unwrap_or_default();
     found.last = read_database(bytes).ok();
+    if let Some((_, restart)) = restart {
+        let mut again = |cut, redb: &Files, tree: &Files, said: &Said| {
+            found.restarted.push(cut);
+            restart(
+                &|to| {
+                    write_files(root, to, redb);
+                    write_files(root, to, tree);
+                },
+                said,
+            );
+        };
+        for (cut, redb, tree, said) in samples.into_iter().flatten() {
+            again(cut, &redb, &tree, &said);
+        }
+        if let Some(said) = &found.last {
+            let lost = vec![Fate::Lost; disk.open_changes(&tree).len()];
+            again(log.len(), &files, &disk.files(&tree, &lost), said);
+        }
+    }
     found.said = read
         .values()
         .filter_map(|said| said.row)

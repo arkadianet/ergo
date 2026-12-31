@@ -112,11 +112,13 @@ again, restart the node.
 
 The tests in `power_cases.rs` record every write, change of length, sync, rename
 and removal of the tree files and of `state.redb`, and cut the power after each.
-What was not synced is then lost, kept or torn in many combinations, and the store
-has to start from each of them at a block whose nodes lead to its state root. They
-cover new blocks, blocks that fail, rollbacks, checkpoints, a clean stop, the
-conversion, an installed snapshot, and disks that fail. `ERGO_POWER_CUTS=all` runs
-more combinations.
+Unsynced writes can be lost, kept, or torn with either half reaching disk first.
+The tests check the tree against the state root for each distinct state they
+sample. They also restart the node's state store at intervals throughout the log
+and from the final durable state, then cut the power again. They cover new blocks,
+failed commits, rollbacks, checkpoints, a clean stop, conversion, an installed
+snapshot, and faults including failed renames and directory syncs.
+`ERGO_POWER_CUTS=all` runs more combinations and restarts.
 
 The lock of `state.redb` covers these files too. A second node, or a command that
 needs the node to be stopped, is refused before it touches them.

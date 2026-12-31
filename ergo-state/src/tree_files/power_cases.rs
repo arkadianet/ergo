@@ -126,7 +126,7 @@ fn cut_everywhere(
     prepare: impl Fn(&Path),
     faults: &[Fault],
     work: impl Fn(&Path),
-) -> (Found, usize) {
+) -> Found {
     let before = tempfile::tempdir().unwrap();
     prepare(&before.path().join("state.redb"));
     let dir = tempfile::tempdir().unwrap();
@@ -139,18 +139,13 @@ fn cut_everywhere(
     work(&path);
     assert_eq!(watch.faults_left(), 0, "{name}: a fault did not happen");
     let log = watch.log();
-    let mut second = 0;
+    let most = match (thorough(), faults.is_empty()) {
+        (true, _) => 40,
+        (false, true) => 6,
+        (false, false) => 2,
+    };
     let mut problems = Vec::new();
     let mut again = |write: &dyn Fn(&Path), said: &Said| {
-        let most = match (thorough(), faults.is_empty()) {
-            (true, _) => 40,
-            (false, true) => 6,
-            (false, false) => 2,
-        };
-        if second >= most {
-            return;
-        }
-        second += 1;
         let (left, next) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         write(left.path());
         write(next.path());
@@ -178,28 +173,34 @@ fn cut_everywhere(
             Ok(Err(error)) => problems.push(format!("cannot go on from {said:?}: {error}")),
             Err(_) => problems.push(format!("a panic after {said:?}")),
         }
-        let nothing = &mut |_: &dyn Fn(&Path), _: &Said| {};
         let log = watch.log();
-        let found = explore(next.path(), left.path(), &log, 2, nothing);
+        let found = explore(next.path(), left.path(), &log, 2, None);
         problems.extend(found.problems);
     };
-    let mut found = explore(dir.path(), before.path(), &log, 1, &mut again);
+    let mut found = explore(dir.path(), before.path(), &log, 1, Some((most, &mut again)));
+    assert_eq!(
+        found.restarted.last(),
+        Some(&log.len()),
+        "{name}: the last durable state must restart, even after a fault"
+    );
+    assert!(found.restarted.len() <= most);
     found.problems.append(&mut problems);
     eprintln!(
-        "{name}: {} operations, {} states, {} records, {second} started again, {} problems",
+        "{name}: {} operations, {} states, {} records, restarted at {:?}, {} problems",
         found.cuts,
         found.states,
         found.said,
+        found.restarted,
         found.problems.len()
     );
     for problem in found.problems.iter().take(6) {
         eprintln!("  {}", problem.chars().take(700).collect::<String>());
     }
-    (found, second)
+    found
 }
 
 fn sound(name: &str, prepare: impl Fn(&Path), faults: &[Fault], work: impl Fn(&Path)) -> Found {
-    let (found, _) = cut_everywhere(name, prepare, faults, work);
+    let found = cut_everywhere(name, prepare, faults, work);
     assert!(found.problems.is_empty(), "{name}");
     found
 }
@@ -289,6 +290,12 @@ fn blocks_checkpoints_a_rollback_and_a_clean_stop() {
     });
     assert_eq!(height_of(&found), 26, "a clean stop loses nothing");
     assert!(found.said > 5);
+    // Also exercise an intermediate state in the later half, before shutdown.
+    let last = found.cuts - 1;
+    assert!(found
+        .restarted
+        .iter()
+        .any(|&cut| cut > last / 2 && cut < last));
 }
 
 /// A block whose commit fails after its record is in the journal.
@@ -352,6 +359,10 @@ fn a_conversion_that_fails() {
         Fault::Sync(".checkpoint", 0),
         Fault::Create(".journal", 0),
         Fault::Sync("CURRENT.new", 0),
+        Fault::Rename("CURRENT", 0),
+        Fault::SyncDir("", 0), // first journal
+        Fault::SyncDir("", 1), // CURRENT
+        Fault::SyncDir("state.tree", 0),
     ] {
         let found = sound(
             &format!("conversion, {fault:?}"),
@@ -388,12 +399,46 @@ fn a_journal_that_was_removed_stays_away() {
         let end = layer.end.load(Ordering::Acquire);
         write_all_at(&layer.file, &layer.path, &record, end).unwrap();
     };
+    let failed = sound(
+        "sync after removal",
+        prepare,
+        &[Fault::SyncDir("", 0)],
+        |path| {
+            assert!(StateStore::open(path).is_err());
+        },
+    );
+    assert_eq!(height_of(&failed), 3);
     let found = sound("removed", prepare, &[], |path| {
         let mut store = open(path);
         store.set_ibd_mode(true, 0).unwrap();
         apply(&mut store, Chain { fork: 100 }, 0, 4..=6).unwrap();
     });
     assert_eq!(height_of(&found), 6);
+}
+
+#[test]
+fn a_checkpoint_that_cannot_publish_its_files() {
+    for fault in [
+        Fault::SyncDir("", 1), // new journal, after the sync on open
+        Fault::Rename(".checkpoint", 0),
+        Fault::SyncDir("", 2), // checkpoint
+        Fault::Rename("CURRENT", 0),
+        Fault::SyncDir("", 3), // CURRENT
+    ] {
+        let found = sound(
+            &format!("checkpoint, {fault:?}"),
+            new_store,
+            &[fault],
+            |path| {
+                let mut store = open(path);
+                files(&store).set_limits_for_test(1, 1 << 20);
+                store.set_ibd_mode(true, 0).unwrap();
+                apply(&mut store, Chain { fork: 100 }, 0, 4..=4).unwrap();
+                files(&store).wait_for_idle_checkpoint();
+            },
+        );
+        assert_eq!(height_of(&found), 4);
+    }
 }
 
 #[test]
