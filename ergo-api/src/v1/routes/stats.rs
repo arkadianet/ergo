@@ -4,6 +4,8 @@
 //! not wired (no emission view, no chain reader) the handler answers the
 //! honest `*_unavailable` reason rather than make up a series.
 
+use std::collections::HashMap;
+
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -15,6 +17,7 @@ use super::dto::unix_ms_to_iso;
 use super::extract::V1Query;
 use super::transactions::fee_from_hex_values;
 use super::V1State;
+use crate::compat::types::ScalaHeader;
 use crate::compat::ChainReadError;
 use crate::v1::blocking::ReadLane;
 use crate::v1::cursor::{clamp_limit, decode_opt_cursor, encode_cursor, Page};
@@ -31,9 +34,18 @@ const FEES_MAX_LIMIT: u32 = 1_024;
 
 // ----- shared window + cursor ---------------------------------------------
 
-/// The most heights one page of `difficulty` or `fees` may span: both read
-/// every header between the first and the last.
-const MAX_SPAN: u32 = 16_384;
+/// Max points per series with a distance between them: each is looked up by
+/// itself, where neighbours are read as one range.
+const SPARSE_MAX_LIMIT: u32 = 1_024;
+
+fn points_limit(asked: Option<u32>, stride: u32, max: u32) -> u32 {
+    let max = if stride > 1 {
+        max.min(SPARSE_MAX_LIMIT)
+    } else {
+        max
+    };
+    clamp_limit(asked, SERIES_DEFAULT_LIMIT, max)
+}
 
 /// Query shared by the height series.
 #[derive(Debug, Default, Deserialize, ToSchema)]
@@ -85,8 +97,7 @@ fn check_range(from: Option<u32>, to: Option<u32>) -> Result<(), Box<Response>> 
     }
 }
 
-/// The window of a series of recorded blocks: it ends at the tip at the latest
-/// and spans at most [`MAX_SPAN`] heights.
+/// The window of a series of recorded blocks: it ends at the tip at the latest.
 fn resolve_window(
     q: &SeriesQuery,
     tip: u32,
@@ -96,39 +107,33 @@ fn resolve_window(
     check_range(q.from_height, q.to_height)?;
     let stride = resolution_stride(q.resolution.as_deref(), interval_ms)?;
     let end = q.to_height.unwrap_or(tip).min(tip);
-    let limit = clamp_limit(q.limit, SERIES_DEFAULT_LIMIT, max_limit);
-    walk_window(
-        q.from_height,
-        end,
-        limit,
-        q.cursor.as_deref(),
-        stride,
-        MAX_SPAN,
-    )
+    let limit = points_limit(q.limit, stride, max_limit);
+    walk_window(q.from_height, end, limit, q.cursor.as_deref(), stride)
 }
 
 /// Heights from the cursor, else `from`, else far enough back that the page
-/// ends at `end`; `stride` apart, at most `limit` of them within `max_span`.
+/// ends at `end`; `stride` apart, at most `limit` of them.
 fn walk_window(
     from: Option<u32>,
     end: u32,
     limit: u32,
     cursor: Option<&str>,
     stride: u32,
-    max_span: u32,
 ) -> Result<Window, Box<Response>> {
     let start = match (decode_opt_cursor::<SeriesCursor>(cursor)?, from) {
         (Some(c), _) => c.next_height,
         (None, Some(from)) => from.max(1),
-        (None, None) => end
-            .saturating_sub((limit - 1).saturating_mul(stride))
-            .max(1),
+        (None, None) => {
+            // Whole steps back from the end, which is the last point.
+            let steps = (end.max(1) - 1) / stride;
+            end.max(1) - steps.min(limit - 1) * stride
+        }
     };
     // A start above the end is an empty page: the next block has not come yet.
     let mut heights = Vec::new();
     let mut next = (start <= end).then_some(start);
     while let Some(h) = next {
-        if heights.len() as u32 >= limit || h - start >= max_span {
+        if heights.len() as u32 >= limit {
             break;
         }
         heights.push(h);
@@ -138,6 +143,7 @@ fn walk_window(
         heights,
         next_height: next,
         limit,
+        stride,
     })
 }
 
@@ -154,6 +160,8 @@ struct Window {
     /// Height that resumes the next page, when `has_more`.
     next_height: Option<u32>,
     limit: u32,
+    /// Blocks between two points.
+    stride: u32,
 }
 
 /// Build the `{items, page}` envelope from a resolved window.
@@ -202,7 +210,7 @@ pub struct SupplyPoint {
         ("to_height" = Option<u32>, Query, description = "End height (default tip); above the tip the points are `projected`"),
         ("resolution" = Option<String>, Query, description = "`block` (default), `hour`, or `day`"),
         ("step" = Option<u32>, Query, minimum = 1, description = "Blocks between two points, instead of `resolution`"),
-        ("limit" = Option<u32>, Query, description = "Page size (default 720, cap 16384)"),
+        ("limit" = Option<u32>, Query, description = "Page size (default 720, cap 16384, or 1024 with a distance between points)"),
         ("cursor" = Option<String>, Query, description = "Opaque page cursor from a prior response"),
     ),
     responses(
@@ -234,21 +242,13 @@ pub async fn supply(State(state): State<V1State>, V1Query(q): V1Query<SupplyQuer
         (Some(step), None) => Ok(step),
         (None, resolution) => resolution_stride(resolution, interval_ms),
     };
-    let limit = clamp_limit(q.limit, SERIES_DEFAULT_LIMIT, SERIES_MAX_LIMIT);
     let window = stride.and_then(|stride| {
         check_range(q.from_height, q.to_height)?;
         let end = q.to_height.unwrap_or(tip);
-        let window = walk_window(
-            q.from_height,
-            end,
-            limit,
-            q.cursor.as_deref(),
-            stride,
-            u32::MAX,
-        )?;
-        Ok((window, stride))
+        let limit = points_limit(q.limit, stride, SERIES_MAX_LIMIT);
+        walk_window(q.from_height, end, limit, q.cursor.as_deref(), stride)
     });
-    let (window, stride) = match window {
+    let window = match window {
         Ok(w) => w,
         Err(e) => return *e,
     };
@@ -262,8 +262,12 @@ pub async fn supply(State(state): State<V1State>, V1Query(q): V1Query<SupplyQuer
                 .copied()
                 .filter(|h| *h <= tip)
                 .collect();
-            let timestamps = match timestamps_of(&state, &recorded, stride) {
-                Ok(timestamps) => timestamps,
+            let headers = match &state.chain {
+                Some(chain) => headers_at(chain.as_ref(), &recorded, window.stride),
+                None => Ok(HashMap::new()),
+            };
+            let headers = match headers {
+                Ok(headers) => headers,
                 Err(error) => return chain_read_failed(error),
             };
             let items: Vec<SupplyPoint> = window
@@ -271,7 +275,7 @@ pub async fn supply(State(state): State<V1State>, V1Query(q): V1Query<SupplyQuer
                 .iter()
                 .map(|&h| {
                     let info = emission.emission_info_at(h);
-                    let t = timestamps.get(&h).copied();
+                    let t = headers.get(&h).map(|header| header.timestamp);
                     SupplyPoint {
                         height: h,
                         timestamp_unix_ms: t,
@@ -288,43 +292,30 @@ pub async fn supply(State(state): State<V1State>, V1Query(q): V1Query<SupplyQuer
         .await
 }
 
-/// Block times of `heights`. Neighbouring heights are read as one range, points
-/// further apart one by one. Empty without a chain reader.
-fn timestamps_of(
-    state: &V1State,
+/// The canonical headers at `heights`, which ascend by `stride`. Neighbours are
+/// read as one range, points further apart one by one.
+fn headers_at(
+    chain: &dyn crate::compat::NodeChainQuery,
     heights: &[u32],
     stride: u32,
-) -> Result<std::collections::HashMap<u32, u64>, ChainReadError> {
-    let mut found = std::collections::HashMap::new();
-    let (Some(&first), Some(&last), Some(chain)) =
-        (heights.first(), heights.last(), state.chain.as_ref())
-    else {
-        return Ok(found);
+) -> Result<HashMap<u32, ScalaHeader>, ChainReadError> {
+    let (Some(&first), Some(&last)) = (heights.first(), heights.last()) else {
+        return Ok(HashMap::new());
     };
     if stride == 1 {
-        let headers = headers_in_range(chain.as_ref(), first, last)?;
-        found.extend(headers.into_iter().map(|h| (h.height, h.timestamp)));
-        return Ok(found);
+        // `chain_slice` leaves out its lower bound (Scala `chainSlice` parity).
+        let headers = chain.try_chain_slice(first.saturating_sub(1), last)?;
+        return Ok(headers.into_iter().map(|h| (h.height, h)).collect());
     }
+    let mut found = HashMap::new();
     for &height in heights {
         if let Some(id) = chain.try_header_ids_at_height(height)?.first() {
             if let Some(header) = chain.try_header_by_id(id)? {
-                found.insert(height, header.timestamp);
+                found.insert(height, header);
             }
         }
     }
     Ok(found)
-}
-
-/// Canonical headers for the inclusive height range `[first, last]`.
-/// `chain_slice` excludes its lower bound (Scala `chainSlice` parity), so the
-/// range is requested from one below `first`.
-fn headers_in_range(
-    chain: &dyn crate::compat::NodeChainQuery,
-    first: u32,
-    last: u32,
-) -> Result<Vec<crate::compat::types::ScalaHeader>, ChainReadError> {
-    chain.try_chain_slice(first.saturating_sub(1), last)
 }
 
 // ----- stats/difficulty (B3, O8 canonical) --------------------------------
@@ -347,7 +338,7 @@ pub struct DifficultyPoint {
     params(
         ("from_height" = Option<u32>, Query, description = "Start height"),
         ("to_height" = Option<u32>, Query, description = "End height (default tip)"),
-        ("limit" = Option<u32>, Query, description = "Page size (default 720, cap 16384)"),
+        ("limit" = Option<u32>, Query, description = "Page size (default 720, cap 16384, or 1024 with a distance between points)"),
         ("cursor" = Option<String>, Query, description = "Opaque page cursor from a prior response"),
         ("resolution" = Option<String>, Query, description = "`block` (default), `hour`, or `day`"),
     ),
@@ -378,18 +369,10 @@ pub async fn difficulty(
         .blocking
         .clone()
         .run(ReadLane::Scan, move || {
-            let (Some(&first), Some(&last)) = (window.heights.first(), window.heights.last())
-            else {
-                return series_response(Vec::<DifficultyPoint>::new(), &window);
+            let by_height = match headers_at(chain.as_ref(), &window.heights, window.stride) {
+                Ok(headers) => headers,
+                Err(error) => return chain_read_failed(error),
             };
-            let by_height: std::collections::HashMap<u32, _> =
-                match headers_in_range(chain.as_ref(), first, last) {
-                    Ok(headers) => headers,
-                    Err(error) => return chain_read_failed(error),
-                }
-                .into_iter()
-                .map(|h| (h.height, h))
-                .collect();
             let items: Vec<DifficultyPoint> = window
                 .heights
                 .iter()
@@ -466,27 +449,19 @@ pub async fn fees(State(state): State<V1State>, V1Query(q): V1Query<SeriesQuery>
         .blocking
         .clone()
         .run(ReadLane::Scan, move || {
-            let (Some(&first), Some(&last)) = (window.heights.first(), window.heights.last())
-            else {
-                return series_response(Vec::<FeesPoint>::new(), &window);
+            let headers = match headers_at(chain.as_ref(), &window.heights, window.stride) {
+                Ok(headers) => headers,
+                Err(error) => return chain_read_failed(error),
             };
-            let headers: std::collections::HashMap<u32, (String, u64)> =
-                match headers_in_range(chain.as_ref(), first, last) {
-                    Ok(headers) => headers,
-                    Err(error) => return chain_read_failed(error),
-                }
-                .into_iter()
-                .map(|h| (h.height, (h.id, h.timestamp)))
-                .collect();
             let items: Result<Vec<FeesPoint>, ChainReadError> = window
                 .heights
                 .iter()
                 .filter_map(|h| headers.get(h).map(|hdr| (*h, hdr)))
-                .map(|(height, (header_id, timestamp))| {
-                    state.blocking.results().fees_of(header_id, || {
+                .map(|(height, header)| {
+                    state.blocking.results().fees_of(&header.id, || {
                         Ok(chain
-                            .try_block_transactions_by_id(header_id)?
-                            .map(|section| fees_point(height, *timestamp, &section)))
+                            .try_block_transactions_by_id(&header.id)?
+                            .map(|section| fees_point(height, header.timestamp, &section)))
                     })
                 })
                 .filter_map(Result::transpose)
