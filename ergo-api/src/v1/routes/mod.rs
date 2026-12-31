@@ -344,7 +344,7 @@ pub(super) fn index_page(limit: u32, next: Option<u64>) -> CursorPage {
 /// Single lookups are `CheapRead`; lists, scans, passes over the pool, whole
 /// blocks and transactions with their inputs are `HeavyRead`; building, judging
 /// and submitting transactions is `Compute`. What a request reads beyond that
-/// is in [`crate::v1::budget`]. One shared [`Governor`] charges them all to the
+/// is in `v1::budget`. One shared [`Governor`] charges them all to the
 /// same per-IP budget. No key is needed:
 /// the governor bounds these routes, not auth.
 pub fn v1_router(state: V1State, governor: Arc<Governor>) -> Router {
