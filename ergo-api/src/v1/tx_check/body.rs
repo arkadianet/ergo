@@ -5,10 +5,13 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 use ergo_primitives::digest::ModifierId;
-use ergo_rest_json::decode::{decode_context_extension, decode_output, decode_scala_transaction};
+use ergo_rest_json::decode::{
+    decode_context_extension, decode_output, decode_output_with_mode, decode_scala_transaction,
+    DecodeMode,
+};
 use ergo_rest_json::types::{
-    ScalaAsset, ScalaDataInput, ScalaInput, ScalaOutputInput, ScalaSpendingProof,
-    ScalaTransactionInput,
+    nonnegative_long_from_json, ScalaAsset, ScalaDataInput, ScalaInput, ScalaOutputInput,
+    ScalaSpendingProof, ScalaTransactionInput,
 };
 use ergo_ser::ergo_box::ErgoBox;
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
@@ -20,7 +23,8 @@ enum Json {
     Null,
     Bool,
     Integer(i128),
-    Fraction,
+    /// A number of any other form, as it was written.
+    Decimal(String),
     Text(String),
     List(Vec<Json>),
     Object(Vec<(String, Json)>),
@@ -46,8 +50,8 @@ impl<'de> Deserialize<'de> for Json {
             fn visit_u64<E>(self, n: u64) -> Result<Json, E> {
                 Ok(Json::Integer(n.into()))
             }
-            fn visit_f64<E>(self, _: f64) -> Result<Json, E> {
-                Ok(Json::Fraction)
+            fn visit_f64<E>(self, n: f64) -> Result<Json, E> {
+                Ok(Json::Decimal(n.to_string()))
             }
             fn visit_str<E>(self, s: &str) -> Result<Json, E> {
                 Ok(Json::Text(s.to_owned()))
@@ -68,7 +72,10 @@ impl<'de> Deserialize<'de> for Json {
                 // integer (its feature `arbitrary_precision`).
                 if let [(key, Json::Text(number))] = members.as_slice() {
                     if key == "$serde_json::private::Number" {
-                        return Ok(number.parse().map_or(Json::Fraction, Json::Integer));
+                        return Ok(match number.parse() {
+                            Ok(n) => Json::Integer(n),
+                            Err(_) => Json::Decimal(number.clone()),
+                        });
                     }
                 }
                 Ok(Json::Object(members))
@@ -84,7 +91,7 @@ impl Json {
             Json::Null => "null",
             Json::Bool => "a boolean",
             Json::Integer(_) => "a number",
-            Json::Fraction => "a number with a fraction or out of range",
+            Json::Decimal(_) => "a number with a fraction or out of range",
             Json::Text(_) => "a string",
             Json::List(_) => "an array",
             Json::Object(_) => "an object",
@@ -212,6 +219,18 @@ fn number(place: &str, json: &Json, max: u64) -> Read<u64> {
         .ok()
         .filter(|n| *n <= max)
         .ok_or_else(|| format!("{place}: {n} is larger than {max}"))
+}
+
+/// An amount of nanoERG or of a token: also in the exact decimal forms that
+/// submission takes, such as `1e9`.
+fn amount(place: &str, json: &Json) -> Read<u64> {
+    if let Json::Text(text) | Json::Decimal(text) = json {
+        let decimal = serde_json::Value::String(text.clone());
+        if let Ok(amount) = nonnegative_long_from_json("", &decimal) {
+            return Ok(amount);
+        }
+    }
+    number(place, json, i64::MAX as u64)
 }
 
 fn shown(text: &str) -> String {
@@ -352,8 +371,9 @@ impl Reader {
             }
         }
         let output = self.output(object)?;
-        let candidate =
-            decode_output(&output).map_err(|(_, detail)| placed(&object.place, &detail))?;
+        // A box that exists may hold a script that a new output may not.
+        let candidate = decode_output_with_mode(&output, DecodeMode::Preserve)
+            .map_err(|(_, detail)| placed(&object.place, &detail))?;
         let transaction_id = hex(
             &object.place_of("transactionId"),
             object.need("transactionId")?,
@@ -386,8 +406,7 @@ impl Reader {
 
     fn output(&mut self, object: &Object<'_>) -> Read<ScalaOutputInput> {
         self.unknown(object, BOX);
-        let long = i64::MAX as u64;
-        let value = number(&object.place_of("value"), object.need("value")?, long)?;
+        let value = amount(&object.place_of("value"), object.need("value")?)?;
         let ergo_tree = hex(&object.place_of("ergoTree"), object.need("ergoTree")?, None)?;
         let creation_height = number(
             &object.place_of("creationHeight"),
@@ -398,7 +417,7 @@ impl Reader {
         for (i, json) in object.list("assets")?.iter().enumerate() {
             let asset = Object::at(format!("{}[{i}]", object.place_of("assets")), json)?;
             let token_id = hex(&asset.place_of("tokenId"), asset.need("tokenId")?, Some(64))?;
-            let amount = number(&asset.place_of("amount"), asset.need("amount")?, long)?;
+            let amount = amount(&asset.place_of("amount"), asset.need("amount")?)?;
             assets.push(ScalaAsset {
                 token_id: token_id.to_owned(),
                 amount,

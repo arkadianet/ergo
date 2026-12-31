@@ -113,13 +113,13 @@ pub struct TxCheckBody {
     /// With the data of the box as well (`value`, `ergoTree`, `assets`,
     /// `additionalRegisters`, `creationHeight`, `transactionId`, `index`) a
     /// box the node does not know can still have its script checked.
-    #[schema(value_type = Vec<Object>)]
+    #[schema(value_type = Option<Vec<Object>>)]
     inputs: Option<Vec<serde_json::Value>>,
-    #[schema(rename = "dataInputs", value_type = Vec<Object>)]
+    #[schema(rename = "dataInputs", value_type = Option<Vec<Object>>)]
     data_inputs: Option<Vec<serde_json::Value>>,
     /// `value`, `ergoTree`, `creationHeight`, `assets`, `additionalRegisters`.
     /// Amounts are numbers or strings.
-    #[schema(value_type = Vec<Object>)]
+    #[schema(value_type = Option<Vec<Object>>)]
     outputs: Option<Vec<serde_json::Value>>,
 }
 

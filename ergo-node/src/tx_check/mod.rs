@@ -26,7 +26,7 @@ use ergo_ser::header::Header;
 use ergo_ser::transaction::{bytes_to_sign, read_transaction, Transaction};
 use ergo_sigma::evaluator::explain::{proposition_text, ExplainLimits, Explanation};
 use ergo_state::reader::ChainStoreReader;
-use ergo_validation::tx::diagnosis::{broken_rules, EachInput, InputOutcome, Quota};
+use ergo_validation::tx::diagnosis::{broken_rules, pays_rent, EachInput, InputOutcome, Quota};
 use ergo_validation::{
     compute_tx_init_cost, is_relayable_output, validate_transaction_parsed_with_group_elements,
     LocalScriptPolicy, ProtocolParams, ReemissionRuleInputs, ScriptPolicyScope, TransactionContext,
@@ -49,6 +49,8 @@ const MAX_LISTED: usize = 100;
 const MAX_POOL_NOTES: usize = 20;
 /// Values told for one condition.
 const MAX_VALUES: usize = 8;
+/// Bytes the pool lets the scripts of a transaction hold.
+const POOL_EVAL_BYTES: u64 = LocalScriptPolicy::STANDARD.max_live_bytes as u64;
 /// Context variable that names the output of a storage rent claim.
 const RENT_VARIABLE: u8 = 127;
 
@@ -211,14 +213,16 @@ struct Problems {
 
 impl Problems {
     /// List what `build` gives; it is not called if there is no room.
-    fn add(&mut self, code: &'static str, build: impl FnOnce() -> TxCheckProblem) {
-        if self.quota.take(code) {
+    /// Returns whether it is listed, then as the last one.
+    fn add(&mut self, code: &'static str, build: impl FnOnce() -> TxCheckProblem) -> bool {
+        let room = self.quota.take(code);
+        if room {
             let mut problem = build();
             problem.cut();
             self.listed.push(problem);
-        } else {
-            self.more = true;
         }
+        self.more |= !room;
+        room
     }
 
     fn push(&mut self, problem: TxCheckProblem) {
@@ -235,6 +239,8 @@ impl Problems {
 struct Scripts {
     /// A limit of this node ended a script.
     declined: bool,
+    /// The memory limit of the route ended a script.
+    out_of_memory: bool,
     /// Block cost units of the inputs, if all ran to the end.
     cost: Option<u64>,
     out_of_budget: bool,
@@ -263,10 +269,6 @@ impl Budget {
 impl Check<'_> {
     fn run(&self, request: TxCheckRequest) -> Result<TxCheckReport, TxCheckError> {
         let Chain { ctx, params, .. } = self.chain;
-        let _policy = ScriptPolicyScope::local(LocalScriptPolicy {
-            max_live_bytes: usize::try_from(request.max_eval_bytes).unwrap_or(usize::MAX),
-            ..LocalScriptPolicy::STANDARD
-        });
         let (tx, points) = self.read(&request.bytes)?;
         let message = bytes_to_sign(&tx).map_err(|e| TxCheckError::Unreadable(e.to_string()))?;
         let id = Digest32::from_bytes(*blake2b256(&message).as_bytes());
@@ -368,12 +370,13 @@ impl Check<'_> {
                 held_data.clone(),
                 !signed,
                 budget.left(),
+                request.max_eval_bytes,
             );
             budget.take(&used);
             if result.is_ok() && signed {
                 cost = Some(used.total_block_cost());
                 for (i, input) in report_inputs.iter_mut().enumerate() {
-                    input.status = if self.pays_rent(&tx, i, &held[i]) {
+                    input.status = if pays_rent(&tx, i, &held[i], ctx, params) {
                         TxCheckInputStatus::StorageRent
                     } else {
                         TxCheckInputStatus::Ok
@@ -435,7 +438,13 @@ impl Check<'_> {
                             problems.push(over_block_cost(Some(total), params.max_block_cost));
                         }
                     }
-                    undecided |= scripts.out_of_budget || scripts.declined;
+                    undecided |= scripts.out_of_budget || scripts.out_of_memory || scripts.declined;
+                    if scripts.out_of_memory {
+                        notes.push(format!(
+                            "A script needs more memory than this route gives to one request ({} bytes), so it was not evaluated to its end.",
+                            request.max_eval_bytes
+                        ));
+                    }
                     if scripts.out_of_budget {
                         notes.push(format!(
                             "The scripts cost more than this route spends on one request ({} block cost units), so not all of them were evaluated.",
@@ -506,11 +515,15 @@ impl Check<'_> {
         );
         let pool_problems = pool_problems.listed;
         let competes_only = pool_problems.iter().all(|p| p.code == "spent_in_pool");
+        let full = request.use_mempool && self.pool_is_full(size);
+        if full && valid != Some(false) {
+            notes.push("The pool of this node is full: it takes a transaction only if it pays more than another one there.".to_owned());
+        }
         let pool = TxCheckPool {
             accepted: match (valid, pool_problems.is_empty()) {
                 (Some(false), _) => Some(false),
                 (_, false) if !competes_only => Some(false),
-                (Some(true), true) if signed && request.use_mempool => Some(true),
+                (Some(true), true) if signed && request.use_mempool && !full => Some(true),
                 _ => None,
             },
             problems: pool_problems,
@@ -623,15 +636,6 @@ impl Check<'_> {
         }
     }
 
-    fn pays_rent(&self, tx: &Transaction, index: usize, held: &ErgoBox) -> bool {
-        let age = self
-            .chain
-            .ctx
-            .height
-            .saturating_sub(held.candidate.creation_height);
-        age >= self.chain.params.storage_period && claims_rent(tx, index)
-    }
-
     /// Validation itself, with the cost it took. Without scripts the rules of
     /// the transaction are judged and its inputs are left to [`Self::scripts`].
     #[allow(clippy::too_many_arguments)]
@@ -644,7 +648,9 @@ impl Check<'_> {
         data: Vec<ErgoBox>,
         skip_scripts: bool,
         budget: u64,
+        max_eval_bytes: u64,
     ) -> (Result<(), ValidationError>, CostAccumulator) {
+        let _policy = script_policy(max_eval_bytes);
         let limit = budget.min(self.chain.params.max_block_cost);
         let mut cost = Budget::new(limit).0;
         let result = validate_transaction_parsed_with_group_elements(
@@ -695,8 +701,9 @@ impl Check<'_> {
             }
         };
         let mut total = Some(0u64);
-        let mut explained = 0;
-        for index in 0..tx.inputs.len() {
+        let mut to_explain = Vec::new();
+        let policy = script_policy(request.max_eval_bytes);
+        for (index, spent) in held.iter().enumerate() {
             if budget.left() == 0 {
                 scripts.out_of_budget = true;
                 total = None;
@@ -726,7 +733,7 @@ impl Check<'_> {
                 InputOutcome::RentRefused => {
                     status(TxCheckInputStatus::StorageRentRefused);
                     problems.add("storage_rent_refused", || {
-                        self.refused_rent(tx, index, &held[index])
+                        self.refused_rent(tx, index, spent)
                     });
                     continue;
                 }
@@ -750,11 +757,21 @@ impl Check<'_> {
                         false => "proof_wrong",
                     }
                 }
-                InputOutcome::Failed { error, .. } => {
+                InputOutcome::Failed {
+                    error,
+                    out_of_memory,
+                    ..
+                } => {
                     total = None;
                     if error.is_cost_limit() {
                         // The block limit is judged by the sum below.
                         scripts.out_of_budget = true;
+                        continue;
+                    }
+                    // The pool gives a script more memory than this route.
+                    let of_route = request.max_eval_bytes < POOL_EVAL_BYTES;
+                    if *out_of_memory && of_route {
+                        scripts.out_of_memory = true;
                         continue;
                     }
                     if matches!(error, ValidationError::ScriptPolicy { .. }) {
@@ -766,25 +783,32 @@ impl Check<'_> {
                     of_rule(error).code
                 }
             };
-            problems.add(code, || {
-                let mut found = failed_script(code, index, &outcome);
-                explained += 1;
-                let explanation = if explained > MAX_EXPLAINED {
-                    Err(format!(
-                        "Only the first {MAX_EXPLAINED} inputs that fail are explained."
-                    ))
-                } else {
-                    let limits = ExplainLimits {
-                        max_conditions: MAX_CONDITIONS,
-                        max_elements: MAX_ELEMENTS,
-                        deadline: request.deadline,
-                    };
-                    each.explain(index, &outcome, &mut budget.0, limits)
-                        .map_err(|reason| format!("The condition cannot be named: {reason}."))
-                };
-                explain(&mut found, &outcome, explanation);
-                found
-            });
+            if !problems.add(code, || failed_script(code, index, &outcome)) {
+                continue;
+            }
+            let listed = problems.listed.len() - 1;
+            if to_explain.len() < MAX_EXPLAINED {
+                to_explain.push((listed, index, outcome));
+            } else {
+                let note =
+                    format!("Only the first {MAX_EXPLAINED} inputs that fail are explained.");
+                explain(&mut problems.listed[listed], &outcome, Err(note));
+            }
+        }
+        drop(policy);
+        // Last, so that they take nothing from the verdict: neither of the
+        // budget nor of the work the policy allows to one transaction.
+        let _policy = script_policy(request.max_eval_bytes);
+        for (listed, index, outcome) in to_explain {
+            let limits = ExplainLimits {
+                max_conditions: MAX_CONDITIONS,
+                max_elements: MAX_ELEMENTS,
+                deadline: request.deadline,
+            };
+            let explanation = each
+                .explain(index, &outcome, &mut budget.0, limits)
+                .map_err(|reason| format!("The condition cannot be named: {reason}."));
+            explain(&mut problems.listed[listed], &outcome, explanation);
         }
         scripts.cost = total;
         scripts
@@ -879,6 +903,15 @@ impl Check<'_> {
         if !reported {
             problems.push(same);
         }
+    }
+
+    /// Whether the pool has to drop a transaction to take one of `size` bytes. It
+    /// does so by weight, which is not published.
+    fn pool_is_full(&self, size: usize) -> bool {
+        let held = &self.pool.transactions;
+        let bytes: usize = held.iter().map(|(_, bytes)| bytes.len()).sum();
+        held.len() >= self.config.max_pool_size
+            || bytes.saturating_add(size) > self.config.max_pool_bytes
     }
 
     /// What this node's pool declines beyond the rules of the network.
@@ -1052,6 +1085,14 @@ fn over_block_cost(cost: Option<u64>, max: u64) -> TxCheckProblem {
     problem("cost_limit", Place::Whole, message, details)
 }
 
+/// The limits of the pool for scripts, with the memory of this route.
+fn script_policy(max_eval_bytes: u64) -> ScriptPolicyScope {
+    ScriptPolicyScope::local(LocalScriptPolicy {
+        max_live_bytes: usize::try_from(max_eval_bytes).unwrap_or(usize::MAX),
+        ..LocalScriptPolicy::STANDARD
+    })
+}
+
 fn claims_rent(tx: &Transaction, index: usize) -> bool {
     let proof = &tx.inputs[index].spending_proof;
     proof.proof.is_empty() && proof.extension().values.contains_key(&RENT_VARIABLE)
@@ -1067,6 +1108,15 @@ fn boxes(resolved: &[Resolved]) -> Option<Vec<ErgoBox>> {
 /// End the sentence of a problem with the first condition found, and attach
 /// all of them.
 fn explain(
+    problem: &mut TxCheckProblem,
+    outcome: &InputOutcome,
+    explanation: Result<Explanation, String>,
+) {
+    end_sentence(problem, outcome, explanation);
+    problem.cut();
+}
+
+fn end_sentence(
     problem: &mut TxCheckProblem,
     outcome: &InputOutcome,
     explanation: Result<Explanation, String>,

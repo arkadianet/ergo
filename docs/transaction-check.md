@@ -199,7 +199,8 @@ An unsigned transaction with a fee of 500,000 nanoERG, on a node that asks for
 ```
 
 `pool.accepted` is `null` when the answer is open: the transaction still has
-to be signed, or it competes with a pool transaction for a box.
+to be signed, it competes with a pool transaction for a box, or the pool is
+full and takes it only if it pays more than another one there.
 
 ## How conditions are found
 
@@ -236,8 +237,8 @@ could not be named; `note` has the reason.
 The check shares its cost and memory limits (`max_cost` and `max_eval_bytes`
 in [`[api.script]`](configuration.md#apiscript)), its worker slots and its rate limit
 with `/api/v1/script/*`. All scripts evaluated for one answer draw on one
-budget, explanations included. When it ends before the verdict, `valid` is
-`null`. A transaction may have 512 KiB; boxes and scripts are only looked at up
+budget, explanations included. When it ends before the verdict, or a script
+needs more memory than `max_eval_bytes`, `valid` is `null`. A transaction may have 512 KiB; boxes and scripts are only looked at up
 to the size that this node's pool takes. Of a transaction larger than a block
 only that is said. At most 8 inputs are explained, with 12 conditions each.
 

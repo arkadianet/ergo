@@ -111,7 +111,7 @@ pub(super) fn of_rule(error: &ValidationError) -> TxCheckProblem {
         E::DuplicateStorageRentOutput { index } => problem(
             "duplicate_rent_output",
             Input(*index),
-            format!("Input {index} names an output in context variable 127 that another input names already."),
+            format!("Input {index} has the same value in context variable 127 as an input before it."),
             json!({}),
         ),
         E::DuplicateDataInputs { count, distinct } => problem(

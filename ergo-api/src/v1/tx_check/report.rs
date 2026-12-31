@@ -182,8 +182,9 @@ pub struct TxCheckValue {
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct TxCheckPool {
     /// Whether the pool would take the transaction; `null` when that is open:
-    /// it is not signed yet, it competes with a pool transaction, or the pool
-    /// was left out of the check.
+    /// it is not signed yet, it competes with a pool transaction, the pool is
+    /// full and takes only transactions that pay more than another one there, a
+    /// limit of the check came first, or the pool was left out of the check.
     pub accepted: Option<bool>,
     /// Why it would not. None of these make the transaction invalid.
     pub problems: Vec<TxCheckProblem>,

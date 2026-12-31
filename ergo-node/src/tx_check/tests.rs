@@ -667,6 +667,26 @@ fn single_rules() {
     assert_eq!(report.balance.tokens[0].minted, "7");
 }
 
+/// The sums of the outputs need no input box.
+#[test]
+fn outputs_that_hold_too_much_beside_a_missing_input() {
+    let (mut world, mut tx) = plain();
+    world.utxo.0.clear();
+    let much = |id| {
+        with(
+            out(&anyone(), i64::MAX as u64),
+            &[(id, i64::MAX as u64)],
+            &[],
+        )
+    };
+    tx.output_candidates = vec![much([9; 32]), much([9; 32])];
+    let report = check(&world, &tx);
+    assert_eq!(
+        codes(&report.problems),
+        ["input_missing", "value_too_high", "token_amount_too_high"]
+    );
+}
+
 #[test]
 fn a_spent_input_says_by_whom() {
     let (mut world, tx) = plain();
@@ -783,11 +803,107 @@ fn storage_rent() {
         2
     );
 
+    // Two claims with one value of the variable, whatever its type.
+    let mut twice = claim(keep(ERG - 100_000), HEIGHT);
+    twice.inputs = vec![input(id, &[(127, SigmaType::SInt, SigmaValue::Int(9))]); 2];
+    let report = check(&world, &twice);
+    let found = report.problems.iter();
+    let messages: Vec<_> = found
+        .filter(|p| p.code == "duplicate_rent_output")
+        .map(|p| p.message.as_str())
+        .collect();
+    assert_eq!(
+        messages,
+        ["Input 1 has the same value in context variable 127 as an input before it."]
+    );
+
     world.config.reject_storage_rent_txs = true;
     let report = check(&world, &claim(keep(ERG - 100_000), HEIGHT));
     assert_eq!(report.valid, Some(true));
     assert!(codes(&report.pool.problems).contains(&"storage_rent_policy"));
     assert_eq!(report.pool.accepted, Some(false));
+}
+
+/// A claim that names no output runs the script of the box, and an input that
+/// the script lets through has paid no rent.
+#[test]
+fn a_script_that_runs_instead_of_a_rent_claim() {
+    let mut world = World::new();
+    let mut old = out(&anyone(), ERG);
+    old.creation_height = 1000;
+    let id = world.utxo.add(held(old, 0));
+    let mut kept = out(&anyone(), ERG - FEE);
+    kept.creation_height = HEIGHT;
+    let claim = |index| Transaction {
+        inputs: vec![input(
+            id,
+            &[(127, SigmaType::SShort, SigmaValue::Short(index))],
+        )],
+        data_inputs: vec![],
+        output_candidates: vec![kept.clone(), fee()],
+    };
+    for (index, status) in [
+        (0, TxCheckInputStatus::StorageRent),
+        (5, TxCheckInputStatus::Ok),
+    ] {
+        let report = check(&world, &claim(index));
+        assert_eq!(report.valid, Some(true));
+        assert_eq!(report.inputs[0].status, status, "output {index}");
+    }
+}
+
+/// A full pool takes only what pays more than something in it, and the weights
+/// of its transactions are not published.
+#[test]
+fn a_full_pool_leaves_its_answer_open() {
+    let (mut world, tx) = plain();
+    let size = bytes_of(&tx).len();
+    let other = (Digest32::from_bytes([4; 32]), Arc::from(vec![0; 1_000]));
+    world.pool.transactions = Arc::new(vec![other]);
+    for (transactions, bytes, expected) in [
+        (2, 1_000 + size, Some(true)),
+        (1, 1_000 + size, None),
+        (2, 999 + size, None),
+    ] {
+        world.config.max_pool_size = transactions;
+        world.config.max_pool_bytes = bytes;
+        let report = check(&world, &tx);
+        assert_eq!(report.valid, Some(true));
+        assert_eq!(report.pool.accepted, expected);
+        assert!(report.pool.problems.is_empty());
+        let told = report.notes.iter().any(|n| n.contains("is full"));
+        assert_eq!(told, expected.is_none());
+    }
+}
+
+/// The pool gives scripts more memory than a request does, so running out of it
+/// here is no answer of the pool.
+#[test]
+fn the_memory_of_a_request_is_no_limit_of_the_pool() {
+    let list = (0..200).map(|i| i.to_string()).collect::<Vec<_>>();
+    let script = format!(
+        "sigmaProp(Coll({}).map({{ (i: Int) => i.toLong + 1L }}).size == 200)",
+        list.join(", ")
+    );
+    let mut world = World::new();
+    let id = world.utxo.add(held(out(&contract(&script), ERG), 0));
+    let tx = Transaction {
+        inputs: vec![input(id, &[])],
+        data_inputs: vec![],
+        output_candidates: vec![out(&anyone(), ERG - FEE), fee()],
+    };
+    let report = check(&world, &tx);
+    assert_eq!(report.pool.accepted, Some(true), "{:?}", report.problems);
+    for signed in [None, Some(true)] {
+        let report = world.check(TxCheckRequest {
+            max_eval_bytes: 100,
+            signed,
+            ..request(bytes_of(&tx))
+        });
+        assert_eq!((report.valid, report.pool.accepted), (None, None));
+        assert!(report.problems.is_empty() && report.pool.problems.is_empty());
+        assert!(report.notes.iter().any(|n| n.contains("(100 bytes)")));
+    }
 }
 
 #[test]

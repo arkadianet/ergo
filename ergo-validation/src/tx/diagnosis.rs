@@ -8,10 +8,11 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
-use ergo_ser::ergo_box::ErgoBox;
+use ergo_primitives::digest::Digest32;
+use ergo_ser::ergo_box::{ErgoBox, ErgoBoxCandidate};
 use ergo_ser::transaction::Transaction;
 
-pub use super::script::each_input::{EachInput, InputOutcome};
+pub use super::script::each_input::{pays_rent, EachInput, InputOutcome};
 use super::structural::{
     serialized_box_size, stored_output_bytes, sum_values_i64, MAX_PROPOSITION_BYTES,
     SCALA_SHORT_MAX,
@@ -126,8 +127,9 @@ pub fn broken_rules(
         let indices = rent_outputs::validate_rent_output_indices(tx, ctx.height);
         broken.check("rent_outputs", indices);
     }
+    let sums = output_sums(tx, &mut broken);
     if let Some(inputs) = inputs {
-        balance(tx, inputs, &mut broken);
+        balance(tx, inputs, sums, &mut broken);
         if let Some(reemission) = rules.reemission.filter(|_| params.is_rule_active(123)) {
             let spending =
                 super::reemission::verify_reemission_spending(tx, inputs, ctx.height, reemission);
@@ -279,38 +281,58 @@ fn outputs(
     }
 }
 
-fn balance(tx: &Transaction, inputs: &[ErgoBox], broken: &mut Broken) {
-    let erg_in = sum_values_i64(inputs.iter().map(|b| b.candidate.value));
-    let erg_out = sum_values_i64(tx.output_candidates.iter().map(|c| c.value));
-    match (erg_in, erg_out) {
+/// What the outputs hold, `None` where it is more than there can be.
+struct OutputSums {
+    erg: Option<i64>,
+    tokens: Option<TokenSums>,
+}
+
+type TokenSums = HashMap<Digest32, i64>;
+
+/// The rules about the sums of the outputs alone; they need no input box.
+fn output_sums(tx: &Transaction, broken: &mut Broken) -> OutputSums {
+    let erg = sum_values_i64(tx.output_candidates.iter().map(|c| c.value));
+    if erg.is_none() {
+        broken.add("output_sum", || ValidationError::OutputSumTooHigh);
+    }
+    OutputSums {
+        erg,
+        tokens: token_sums(&tx.output_candidates, broken),
+    }
+}
+
+fn token_sums<'a>(
+    boxes: impl IntoIterator<Item = &'a ErgoBoxCandidate>,
+    broken: &mut Broken,
+) -> Option<TokenSums> {
+    let sums = monetary::token_sums(boxes);
+    if let Err(id) = &sums {
+        broken.add("token_sum", || ValidationError::TokenSumTooHigh {
+            token_id: hex::encode(id.as_bytes()),
+        });
+    }
+    sums.ok()
+}
+
+fn balance(tx: &Transaction, inputs: &[ErgoBox], outputs: OutputSums, broken: &mut Broken) {
+    match (
+        sum_values_i64(inputs.iter().map(|b| b.candidate.value)),
+        outputs.erg,
+    ) {
         (Some(inputs), Some(outputs)) if inputs != outputs => {
             broken.add("erg", || ValidationError::ErgNotConserved {
                 inputs,
                 outputs,
             });
         }
-        (Some(_), Some(_)) => {}
         (None, _) => {
             broken.add("input_sum", || ValidationError::InputSumTooHigh);
         }
-        (_, None) => {
-            broken.add("output_sum", || ValidationError::OutputSumTooHigh);
-        }
+        _ => {}
     }
-    let sums = monetary::token_sums(&tx.output_candidates).and_then(|out| {
-        Ok((
-            monetary::token_sums(inputs.iter().map(|b| &b.candidate))?,
-            out,
-        ))
-    });
-    let (tokens_in, tokens_out) = match sums {
-        Ok(sums) => sums,
-        Err(id) => {
-            broken.add("token_sum", || ValidationError::TokenSumTooHigh {
-                token_id: hex::encode(id.as_bytes()),
-            });
-            return;
-        }
+    let tokens_in = token_sums(inputs.iter().map(|b| &b.candidate), broken);
+    let (Some(tokens_in), Some(tokens_out)) = (tokens_in, outputs.tokens) else {
+        return;
     };
     let new_token = tx.inputs.first().map(|input| *input.box_id.as_bytes());
     let mut unbalanced: Vec<_> = tokens_out
