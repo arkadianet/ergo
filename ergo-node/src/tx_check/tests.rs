@@ -906,6 +906,77 @@ fn the_memory_of_a_request_is_no_limit_of_the_pool() {
     }
 }
 
+/// The same where validation stops at the limit after an input it passed: that
+/// one stays right, and the limit is still the request's own.
+#[test]
+fn a_limit_behind_a_passed_input_is_told_as_such() {
+    let list = (0..200).map(|i| i.to_string()).collect::<Vec<_>>();
+    let script = format!(
+        "sigmaProp(Coll({}).map({{ (i: Int) => i.toLong + 1L }}).size == 200)",
+        list.join(", ")
+    );
+    let mut world = World::new();
+    let first = world.utxo.add(held(out(&anyone(), ERG), 0));
+    let second = world.utxo.add(held(out(&contract(&script), ERG), 1));
+    let tx = Transaction {
+        inputs: vec![input(first, &[]), input(second, &[])],
+        data_inputs: vec![],
+        output_candidates: vec![out(&anyone(), 2 * ERG - FEE), fee()],
+    };
+    let report = world.check(TxCheckRequest {
+        max_eval_bytes: 100,
+        ..request(bytes_of(&tx))
+    });
+    assert_eq!((report.valid, report.pool.accepted), (None, None));
+    assert!(report.problems.is_empty() && report.pool.problems.is_empty());
+    assert!(report.notes.iter().any(|n| n.contains("(100 bytes)")));
+    let statuses: Vec<_> = report.inputs.iter().map(|input| input.status).collect();
+    let expected = [TxCheckInputStatus::Ok, TxCheckInputStatus::NotChecked];
+    assert_eq!(statuses, expected);
+}
+
+/// Inputs behind the listed ones are checked too, passed or not, and none of
+/// them twice.
+#[test]
+fn a_failure_behind_the_listed_inputs_is_found() {
+    let mut world = World::new();
+    let wrong = contract("sigmaProp(HEIGHT < 0)");
+    let inputs = (0..150u16).map(|i| {
+        let script = if i < 120 { anyone() } else { wrong.clone() };
+        input(world.utxo.add(held(out(&script, ERG), i)), &[])
+    });
+    let mut tx = Transaction {
+        inputs: inputs.collect(),
+        data_inputs: vec![],
+        output_candidates: vec![out(&anyone(), 150 * ERG - FEE), fee()],
+    };
+    let ask = |tx: &Transaction, max_cost| {
+        world.check(TxCheckRequest {
+            max_cost,
+            ..request(bytes_of(tx))
+        })
+    };
+    let report = ask(&tx, 50_000_000);
+    assert_eq!(report.valid, Some(false));
+    assert_eq!(count(&report.problems, "script_false"), 20);
+    assert_eq!(report.problems[0].input, Some(120));
+    assert!(report.truncated && report.cost.is_some());
+    assert_eq!(report.inputs.len(), 100);
+    let right = |i: &TxCheckInput| i.status == TxCheckInputStatus::Ok;
+    assert!(report.inputs.iter().all(right));
+    assert!(report.into_json().len() < 256 * 1024);
+
+    // With one false input the budget of a valid transaction, and a little for
+    // that input, is enough.
+    tx.inputs.truncate(121);
+    tx.output_candidates[0] = out(&anyone(), 121 * ERG - FEE);
+    let whole = ask(&tx, 50_000_000);
+    let cost = whole.cost.unwrap();
+    let report = ask(&tx, cost + 1_000);
+    assert_eq!((report.valid, report.cost), (Some(false), Some(cost)));
+    assert_eq!(codes(&report.problems), ["script_false"]);
+}
+
 #[test]
 fn the_pool_has_its_own_rules() {
     let (mut world, tx) = plain();
