@@ -161,11 +161,14 @@ fn auth_header_is_sent_and_status_mapping_is_typed() {
     handle.join().unwrap();
 }
 
+/// The node's own answer for a box it does not have.
+const NO_SUCH_BOX: &str = r#"{"error":{"reason":"box_not_found","message":"the requested box is not in the committed UTXO set","detail":"the box may be spent or unknown to this node"}}"#;
+
 #[test]
 fn not_found_box_lookup_is_an_explicit_absent_utxo() {
     let (url, handle) = serve_once(|path, _| {
         assert!(path.starts_with("/api/v1/wallet-sync/boxes/"));
-        (404, "not found".to_string())
+        (404, NO_SUCH_BOX.to_string())
     });
     let lookup = client(&url)
         .lookup_utxo([3; 32], CommittedTip::new(1, [1; 32]))
@@ -173,6 +176,102 @@ fn not_found_box_lookup_is_an_explicit_absent_utxo() {
     assert!(lookup.utxo.is_none());
     assert_eq!(lookup.tip, CommittedTip::new(1, [1; 32]));
     handle.join().unwrap();
+}
+
+/// A box is missing only when the node says so in its own words. What a proxy,
+/// another service or another version answers says nothing about it, and taking
+/// it for "spent" would hide coins.
+#[test]
+fn no_other_answer_makes_a_box_missing() {
+    let html = "<html><body>404 Not Found</body></html>";
+    for (status, body) in [
+        (404, ""),
+        (404, "not found"),
+        (404, html),
+        (404, "null"),
+        (404, "{}"),
+        (404, r#"{"message":"no Route matched with those values"}"#),
+        (404, r#"{"error":"box_not_found"}"#),
+        (404, r#"{"error":404,"reason":"box_not_found","detail":""}"#),
+        (404, r#"{"error":{"reason":"box_not_found"}}"#),
+        (
+            404,
+            r#"{"error":{"reason":"tx_not_found","message":"","detail":""}}"#,
+        ),
+        (
+            404,
+            r#"{"error":{"reason":"not_found","message":"","detail":""}}"#,
+        ),
+        (200, NO_SUCH_BOX),
+        (410, NO_SUCH_BOX),
+        (500, NO_SUCH_BOX),
+        (200, ""),
+        (200, html),
+        (200, "null"),
+        (200, "{}"),
+        (204, ""),
+    ] {
+        let (url, handle) = serve_once(move |_, _| (status, body.to_string()));
+        let answer = client(&url).lookup_utxo([3; 32], CommittedTip::new(1, [1; 32]));
+        assert!(answer.is_err(), "{status} {body}: {answer:?}");
+        handle.join().unwrap();
+    }
+}
+
+/// The other requests fail as well on an answer that is not the node's. A `404`
+/// of a proxy is an outage, which the sync waits out.
+#[test]
+fn answers_that_are_not_the_nodes_are_errors() {
+    use ergo_wallet_service::{BlocksSinceRequest, ChainCursor, SubmitRequest};
+    type Ask = fn(&HttpChainClient) -> Option<ChainClientError>;
+    let asks: [(&str, Ask); 7] = [
+        ("tip", |c| c.committed_tip().err()),
+        ("bounded tip", |c| c.committed_tip_within(PATIENCE).err()),
+        ("snapshot", |c| c.snapshot().err()),
+        ("block", |c| {
+            c.block_at(9, CommittedTip::new(9, [9; 32])).err()
+        }),
+        ("blocks", |c| {
+            let cursor = ChainCursor::genesis();
+            c.blocks_since(BlocksSinceRequest { cursor, limit: 1 })
+                .err()
+        }),
+        ("submit", |c| {
+            let request = SubmitRequest {
+                transaction: vec![1],
+                snapshot_id: None,
+            };
+            c.submit(request).err()
+        }),
+        ("admission", |c| {
+            let request = ergo_wallet_protocol::chain::SubmitRequest {
+                transaction: "01".into(),
+                snapshot_id: None,
+            };
+            c.admit_transaction(request).err()
+        }),
+    ];
+    for (name, ask) in asks {
+        for (status, body) in [
+            (404, "<html>404</html>"),
+            (404, ""),
+            (404, NO_SUCH_BOX),
+            (200, "<html>welcome</html>"),
+            (200, "{}"),
+        ] {
+            let (url, handle) = serve_once(move |_, _| (status, body.to_string()));
+            let error = ask(&client(&url)).unwrap_or_else(|| panic!("{name}: {status} {body}"));
+            if status == 404 {
+                let outage = matches!(error, ChainClientError::Unavailable(_));
+                assert!(outage, "{name}: {body}: {error:?}");
+            }
+            handle.join().unwrap();
+        }
+        let unknown = r#"{"error":404,"reason":"not-found","detail":""}"#;
+        let (url, handle) = serve_once(move |_, _| (404, unknown.to_string()));
+        assert_eq!(ask(&client(&url)), Some(ChainClientError::VersionMismatch));
+        handle.join().unwrap();
+    }
 }
 
 #[test]

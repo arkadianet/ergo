@@ -816,8 +816,13 @@ fn private_queue_error(status: StatusCode, body: &[u8]) -> TxSubmitError {
     struct FailureInner {
         reason: String,
     }
-    // A refusal by the node's rate limit says nothing about the transaction.
-    let of_node = status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS;
+    // A refusal by the node's rate limit says nothing about the transaction, and
+    // the queue answers nothing with `404`: that one is not from the node.
+    let of_node = status.is_server_error()
+        || matches!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::NOT_FOUND
+        );
     match serde_json::from_slice::<Failure>(body) {
         Ok(Failure { error }) if !of_node && is_reason(&error.reason) => {
             submit_error(&error.reason)
@@ -1246,6 +1251,10 @@ mod tests {
             "fee_too_low"
         );
         assert_eq!(reason(StatusCode::BAD_REQUEST, "No <b>"), "node_rpc_failed");
+        assert_eq!(
+            reason(StatusCode::NOT_FOUND, "not_found"),
+            "node_rpc_failed"
+        );
     }
 
     #[test]

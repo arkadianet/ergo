@@ -261,17 +261,7 @@ impl HttpChainClient {
     }
 
     fn get_bytes(&self, path: &str) -> Result<Vec<u8>, ChainClientError> {
-        self.get_bytes_optional(path, false)?.ok_or_else(|| {
-            ChainClientError::Protocol("chain endpoint returned no body".to_string())
-        })
-    }
-
-    fn get_bytes_optional(
-        &self,
-        path: &str,
-        allow_not_found: bool,
-    ) -> Result<Option<Vec<u8>>, ChainClientError> {
-        self.request_bytes(path, allow_not_found, None)
+        self.request_bytes(path, None)
     }
 
     /// `deadline` overrides the client's total timeout for this one request.
@@ -280,30 +270,37 @@ impl HttpChainClient {
     fn request_bytes(
         &self,
         path: &str,
-        allow_not_found: bool,
         deadline: Option<Duration>,
-    ) -> Result<Option<Vec<u8>>, ChainClientError> {
-        self.outside_runtime(|| self.request_bytes_blocking(path, allow_not_found, deadline))
+    ) -> Result<Vec<u8>, ChainClientError> {
+        self.outside_runtime(|| {
+            let response = self.send(path, deadline)?;
+            if response.status().is_success() {
+                return read_body(response, self.max_response_body_bytes).map_err(Into::into);
+            }
+            Err(self.status_error(response)?)
+        })
     }
 
-    fn request_bytes_blocking(
-        &self,
-        path: &str,
-        allow_not_found: bool,
-        deadline: Option<Duration>,
-    ) -> Result<Option<Vec<u8>>, ChainClientError> {
-        let response = self.send(path, deadline)?;
-        if response.status().is_success() {
-            return read_body(response, self.max_response_body_bytes)
-                .map_err(ChainClientError::from)
-                .map(Some);
-        }
-        let not_found = response.status() == StatusCode::NOT_FOUND;
-        match self.status_error(response)? {
-            ChainClientError::VersionMismatch => Err(ChainClientError::VersionMismatch),
-            _ if allow_not_found && not_found => Ok(None),
-            error => Err(error),
-        }
+    /// The answer to a box lookup. `None` only when the node itself says that it
+    /// has no such box: any other `404`, such as that of a proxy which does not
+    /// know the address, says nothing about the box.
+    fn box_answer(&self, path: &str) -> Result<Option<Vec<u8>>, ChainClientError> {
+        self.outside_runtime(|| {
+            let response = self.send(path, None)?;
+            let status = response.status();
+            if !status.is_success() && status != StatusCode::NOT_FOUND {
+                return Err(self.status_error(response)?);
+            }
+            let body = read_body(response, self.max_response_body_bytes)
+                .map_err(ChainClientError::from)?;
+            if status.is_success() {
+                return Ok(Some(body));
+            }
+            match native_reason(&body).as_deref() {
+                Some(NO_SUCH_BOX) => Ok(None),
+                _ => Err(unexpected_not_found(&body)),
+            }
+        })
     }
 
     /// Send one GET and hand back the raw response, so callers that need a
@@ -377,9 +374,8 @@ impl HttpChainClient {
             let body = read_body(response, self.max_response_body_bytes)
                 .map_err(ChainClientError::from)?;
             return Ok(match status {
-                _ if no_such_address(&body) => ChainClientError::VersionMismatch,
-                StatusCode::GONE => pruned_history(&body)?,
-                _ => ChainClientError::Protocol(format!("node returned HTTP {status}")),
+                StatusCode::GONE if !no_such_address(&body) => pruned_history(&body)?,
+                _ => unexpected_not_found(&body),
             });
         }
         Ok(match status {
@@ -510,15 +506,6 @@ impl HttpChainClient {
                 .join()
                 .map_err(|_| ChainClientError::Transport("HTTP worker failed".into()))?
         })
-    }
-
-    fn get_json_optional<T: DeserializeOwned>(
-        &self,
-        path: &str,
-    ) -> Result<Option<T>, ChainClientError> {
-        self.get_bytes_optional(path, true)?
-            .map(|body| parse_json(&body))
-            .transpose()
     }
 
     /// One GET against the node's address index. `Ok(None)` is the node saying
@@ -919,11 +906,7 @@ impl ChainClient for HttpChainClient {
     }
 
     fn committed_tip_within(&self, timeout: Duration) -> Result<CommittedTip, ChainClientError> {
-        let body = self
-            .request_bytes("api/v1/wallet-sync/tip", false, Some(timeout))?
-            .ok_or_else(|| {
-                ChainClientError::Protocol("chain endpoint returned no body".to_string())
-            })?;
+        let body = self.request_bytes("api/v1/wallet-sync/tip", Some(timeout))?;
         let tip: wire::ChainTip = parse_json(&body)?;
         neutral_tip(tip)
     }
@@ -975,7 +958,7 @@ impl ChainClient for HttpChainClient {
             .strip_prefix(self.base_url.as_str())
             .ok_or_else(|| ChainClientError::Protocol("box endpoint URL escaped base".to_string()))?
             .to_string();
-        let response = match self.get_json_optional::<wire::BoxLookupResponse>(&path) {
+        let answer = match self.box_answer(&path) {
             Err(ChainClientError::Conflict) => {
                 let actual = self.committed_tip_within(Duration::from_secs(5))?;
                 if actual != expected_tip {
@@ -985,12 +968,15 @@ impl ChainClient for HttpChainClient {
             }
             result => result?,
         };
-        let Some(response) = response else {
+        // The node looks at its tip before and after the box, and answers `409`
+        // unless it is the one asked for: a missing box is missing there.
+        let Some(answer) = answer else {
             return Ok(UtxoLookup {
                 tip: expected_tip,
                 utxo: None,
             });
         };
+        let response: wire::BoxLookupResponse = parse_json(&answer)?;
         let tip = neutral_tip(response.tip)?;
         if tip != expected_tip {
             return Err(ChainClientError::stale_tip(expected_tip, tip));
@@ -1018,7 +1004,11 @@ impl ChainClient for HttpChainClient {
             Duration::from_secs(10),
         )?;
         if !status.is_success() && status != StatusCode::BAD_REQUEST {
-            return Err(rpc_status_error(status));
+            return Err(if no_such_address(&bytes) {
+                ChainClientError::VersionMismatch
+            } else {
+                rpc_status_error(status)
+            });
         }
         let response: wire::SubmitResponse = parse_json(&bytes)?;
         match response {
@@ -1195,8 +1185,47 @@ fn read_page(response: Response, limit: usize, blocks: u32) -> Result<Vec<u8>, C
     })
 }
 
-/// Whether a `404` body says the node has no such address, rather than
-/// that it has no such box or block: a node of another version.
+/// The reason with which the node's native API says that a box is not in the
+/// state it was asked for.
+const NO_SUCH_BOX: &str = "box_not_found";
+
+/// The reason in a native error, `{"error": {"reason", "message", "detail"}}`
+/// with exactly these members.
+fn native_reason(body: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Envelope {
+        error: Inner,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Inner {
+        reason: String,
+        #[serde(rename = "message")]
+        _message: String,
+        #[serde(rename = "detail")]
+        _detail: String,
+    }
+    let envelope: Envelope = serde_json::from_slice(body).ok()?;
+    Some(envelope.error.reason)
+}
+
+/// A `404` that is no answer to what was asked: from a node of another version,
+/// or from something between it and the daemon. The latter passes, as an outage
+/// does, so the sync tries again.
+fn unexpected_not_found(body: &[u8]) -> ChainClientError {
+    if no_such_address(body) {
+        return ChainClientError::VersionMismatch;
+    }
+    ChainClientError::Unavailable(
+        "HTTP 404 that is not the node's answer; a proxy before the node has to pass on \
+         /api/v1/wallet-sync"
+            .into(),
+    )
+}
+
+/// Whether a `404` body says the node has no such address: a node of another
+/// version.
 fn no_such_address(body: &[u8]) -> bool {
     let Ok(body) = serde_json::from_slice::<serde_json::Value>(body) else {
         return false;

@@ -573,6 +573,25 @@ fn real_node_snapshot_preserves_newest_first_headers() {
 /// The daemon's real HTTP client reads the real node tip and real forward
 /// pages, and the real sync loop carries a standalone wallet from genesis to
 /// the node tip through that same HTTP path.
+/// The daemon takes a box for missing only in the node's own words, which are
+/// these.
+#[test]
+fn real_node_says_that_a_box_is_missing() {
+    let node_dir = tempfile::tempdir().unwrap();
+    let (store, ids) = seeded_node(node_dir.path());
+    let node = serve_node_api(&store);
+    let client = daemon_client(&node.url(), NODE_API_KEY);
+    let tip = client.committed_tip().unwrap();
+    let missing = client.lookup_utxo([0xee; 32], tip.clone()).unwrap();
+    assert_eq!((missing.tip, missing.utxo), (tip, None));
+    // At another tip than the node's it says nothing about the box.
+    let older = CommittedTip::new(1, ids[0]);
+    assert!(matches!(
+        client.lookup_utxo([0xee; 32], older),
+        Err(ChainClientError::StaleTip { .. })
+    ));
+}
+
 #[test]
 fn real_node_tip_blocks_since_and_sync_against_a_seeded_state_store() {
     let node_dir = tempfile::tempdir().unwrap();
