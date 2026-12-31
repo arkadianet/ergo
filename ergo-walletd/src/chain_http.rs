@@ -862,11 +862,13 @@ impl ChainClient for HttpChainClient {
     }
 
     fn block_at(&self, height: u32, tip: CommittedTip) -> Result<ChainBlock, ChainClientError> {
-        let response: wire::BlockAtResponse = self.get_json(&format!(
+        let path = format!(
             "api/v1/wallet-sync/wallet-blocks/{height}?tip={}&tipHeight={}",
             hex::encode(tip.header_id),
             tip.height
-        ))?;
+        );
+        // As large as a page of one block, so what the sync reads is read here.
+        let response: wire::BlockAtResponse = parse_json(&self.page_bytes(&path, 1)?)?;
         let actual = neutral_tip(response.tip)?;
         if actual != tip {
             return Err(ChainClientError::stale_tip(tip, actual));
@@ -2450,6 +2452,40 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("2-block page"), "{text}");
+    }
+
+    /// A block may be as large here as in a page of one block: what the sync
+    /// has read can be read again.
+    #[test]
+    fn one_block_is_read_up_to_the_limit_of_a_one_block_page() {
+        let (url, handle) = serve_once(|path, _| {
+            assert!(path.starts_with("/api/v1/wallet-sync/wallet-blocks/7?"));
+            // Of another tip, which is looked at before the block itself.
+            let answer = serde_json::json!({
+                "tip": {"height": 8, "headerId": id(8)},
+                "block": {"blockId": id(7), "height": 7, "parentId": id(6),
+                          "headerBytes": "00", "transactions": []},
+            });
+            format!(
+                "{answer}{}",
+                " ".repeat(MAX_RESPONSE_BODY_BYTES + 1024 * 1024)
+            )
+        });
+        let client = HttpChainClient::with_timeouts(
+            Url::parse(&url).unwrap(),
+            ApiKey::from_test(b"secret".to_vec()),
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let error = client
+            .block_at(7, CommittedTip::new(9, [9; 32]))
+            .unwrap_err();
+        assert!(
+            matches!(error, ChainClientError::StaleTip { .. }),
+            "{error}"
+        );
+        handle.join().unwrap();
     }
 
     // ----- construction context -----

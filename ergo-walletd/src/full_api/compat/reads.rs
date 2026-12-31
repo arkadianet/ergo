@@ -8,6 +8,7 @@ use ergo_wallet_protocol::scala::query::{TransactionsQuery, TxIdQuery};
 use ergo_wallet_protocol::scala::scan::{ScanBoxEntry, ScanBoxFilter, FIRST_USER_SCAN_ID};
 use ergo_wallet_protocol::scala::types::{self, WalletTransactionEntry};
 use ergo_wallet_protocol::WalletAdminError;
+use ergo_wallet_service::engine::mempool::PoolTransaction;
 use serde::Serialize;
 
 use super::super::facade::WalletApi;
@@ -111,31 +112,16 @@ impl WalletApi {
             .collect()
     }
 
-    /// The pool transactions a registered scan matches, with no confirmation
-    /// and the wallet's height.
-    async fn pool_transactions(
-        self: &Arc<Self>,
+    /// Render pool transactions of a registered scan: with no confirmation, and
+    /// at the wallet's height.
+    async fn render_pool_transactions(
+        &self,
         scan_id: u16,
+        transactions: impl Iterator<Item = PoolTransaction>,
     ) -> Result<Vec<WalletTransactionJson>, ScalaError> {
-        let ids = self.scan_pool_transactions(scan_id).await?;
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let chain = self.reads.service.chain().clone();
-        let pool = tokio::task::spawn_blocking(move || chain.spending_context())
-            .await
-            .map_err(|error| WalletAdminError::Internal(error.to_string()))?
-            .map_err(|error| WalletAdminError::NodeUnavailable(error.to_string()))?;
         let height = self.status().await?.wallet_height;
         let network = self.reads.network.prefix();
-        pool.mempool_transactions
-            .iter()
-            .filter_map(|transaction| {
-                let bytes = hex::decode(transaction).ok()?;
-                let id = hex::encode(json::id_of(&bytes).ok()?);
-                // One that has left the pool in between is not there any more.
-                ids.contains(&id).then_some((id, bytes))
-            })
+        transactions
             .map(|(id, bytes)| {
                 let entry = WalletTransactionEntry {
                     tx_id: id,
@@ -212,7 +198,12 @@ pub(crate) async fn transactions_by_scan_id(
         .await?;
     let mut transactions = admin.render_transactions(listed.items).await?;
     if query.include_unconfirmed && scan_id >= FIRST_USER_SCAN_ID {
-        transactions.extend(admin.pool_transactions(scan_id).await?);
+        // The pool's come after the confirmed ones, and a page is one of both.
+        let pool = admin.scan_pool_transactions(scan_id).await?;
+        let skipped = query.offset.saturating_sub(listed.total) as usize;
+        let room = (query.limit as usize).saturating_sub(transactions.len());
+        let pool = pool.into_iter().skip(skipped).take(room);
+        transactions.extend(admin.render_pool_transactions(scan_id, pool).await?);
     }
     Ok(Json(transactions))
 }

@@ -2,16 +2,18 @@
 //!
 //! The wallet keeps which transactions concern it, not their bytes, so a
 //! listing in the Scala shape asks the node for the blocks that hold them. The
-//! client binds a block to its header, and the id is checked here. What has been fetched stays in
-//! memory, so a client that polls its history costs the node nothing.
+//! client binds a block to its header, and the id is checked here. What has been
+//! fetched stays in memory, so a client that polls its history costs the node
+//! nothing, and listings at the same time ask for a block once.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
+use ergo_ser::transaction::read_transaction_with_id;
 use ergo_wallet_service::{ChainBlock, ChainClient, ChainClientError, CommittedTip};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 
 use crate::chain_http::ask_patiently;
 use crate::scala_error::ScalaError;
@@ -66,6 +68,22 @@ impl Kept {
 #[derive(Default)]
 pub(crate) struct History {
     kept: Mutex<Kept>,
+    /// Heights that a listing is asking for now.
+    asked: Mutex<HashSet<u32>>,
+    answered: Condvar,
+}
+
+/// The right to ask for a block; its end lets the listings that wait go on.
+struct Asking<'a> {
+    history: &'a History,
+    height: u32,
+}
+
+impl Drop for Asking<'_> {
+    fn drop(&mut self) {
+        self.history.asked.lock().remove(&self.height);
+        self.history.answered.notify_all();
+    }
 }
 
 impl History {
@@ -104,13 +122,7 @@ impl History {
                     let Some((height, ids)) = queue.lock().next() else {
                         return;
                     };
-                    let block = node.transactions_of(height, &ids);
-                    if let Ok(block) = &block {
-                        let mut kept = self.kept.lock();
-                        for (id, bytes) in block {
-                            kept.insert(*id, bytes.clone());
-                        }
-                    }
+                    let block = self.block(&node, height, &ids);
                     let mut fetched = fetched.lock();
                     match (block, fetched.as_mut()) {
                         (Ok(block), Ok(all)) => all.extend(block),
@@ -135,6 +147,36 @@ impl History {
             ));
         }
         Ok(found)
+    }
+
+    /// The wanted transactions of one block, asked for by one listing at a
+    /// time: the others find them in memory.
+    fn block(&self, node: &Node<'_>, height: u32, ids: &[Id]) -> Result<Fetched, ScalaError> {
+        let mut asked = self.asked.lock();
+        while asked.contains(&height) {
+            self.answered.wait(&mut asked);
+        }
+        {
+            let kept = self.kept.lock();
+            let kept = ids
+                .iter()
+                .map(|id| Some((*id, kept.by_id.get(id)?.clone())));
+            if let Some(all) = kept.collect::<Option<Fetched>>() {
+                return Ok(all);
+            }
+        }
+        asked.insert(height);
+        drop(asked);
+        let _asking = Asking {
+            history: self,
+            height,
+        };
+        let block = node.transactions_of(height, ids)?;
+        let mut kept = self.kept.lock();
+        for (id, bytes) in &block {
+            kept.insert(*id, bytes.clone());
+        }
+        Ok(block)
     }
 }
 
@@ -211,9 +253,7 @@ impl<'a> Node<'a> {
                     .iter()
                     .find(|transaction| transaction.tx_id == *id)
                     .and_then(|transaction| transaction.bytes.as_deref())
-                    .filter(|bytes| {
-                        super::transactions::id_of(bytes).is_ok_and(|actual| actual == *id)
-                    })
+                    .filter(|bytes| read_transaction_with_id(bytes, id).is_ok())
                     .map(|bytes| (*id, Arc::from(bytes)))
                     .ok_or_else(|| {
                         unavailable(format!(
@@ -232,7 +272,7 @@ mod tests {
 
     use ergo_primitives::writer::VlqWriter;
     use ergo_ser::input::{ContextExtension, Input, SpendingProof};
-    use ergo_ser::transaction::{write_transaction, Transaction};
+    use ergo_ser::transaction::{transaction_id, write_transaction, Transaction};
     use ergo_wallet_service::{
         BlocksSinceRequest, BlocksSinceResponse, ChainSnapshot, ChainTransaction, SubmitRequest,
         SubmitResponse, UtxoLookup,
@@ -254,8 +294,7 @@ mod tests {
         };
         let mut w = VlqWriter::new();
         write_transaction(&mut w, &tx).unwrap();
-        let bytes = w.result();
-        (super::super::transactions::id_of(&bytes).unwrap(), bytes)
+        (*transaction_id(&tx).unwrap().as_bytes(), w.result())
     }
 
     /// A node with one transaction in each block. It refuses the first
@@ -264,6 +303,10 @@ mod tests {
     struct Chain {
         limited: u32,
         moved: Option<u32>,
+        /// How long a block takes.
+        slow: Duration,
+        /// In every block in the place of its own transaction.
+        other: Option<(Id, Vec<u8>)>,
         tips: AtomicU32,
         blocks: AtomicU32,
     }
@@ -285,7 +328,9 @@ mod tests {
             if self.moved.is_some_and(|moved| asked >= moved) && tip.height == 100 {
                 return Err(ChainClientError::Conflict);
             }
-            let (tx_id, bytes) = transaction(height as u8);
+            std::thread::sleep(self.slow);
+            let own = || transaction(height as u8);
+            let (tx_id, bytes) = self.other.clone().unwrap_or_else(own);
             Ok(ChainBlock {
                 block_id: [2; 32],
                 height,
@@ -327,6 +372,95 @@ mod tests {
                 height,
             })
             .collect()
+    }
+
+    // ----- blocks -----
+
+    /// A client that gave up on a long listing asks again while the first one
+    /// still runs.
+    #[test]
+    fn listings_at_the_same_time_ask_for_a_block_once() {
+        let chain = Chain {
+            slow: Duration::from_millis(20),
+            ..Chain::default()
+        };
+        let history = History::default();
+        std::thread::scope(|scope| {
+            for blocks in [12, 12, 8] {
+                let (history, chain) = (&history, &chain);
+                scope.spawn(move || {
+                    let found = history.fetch(chain, &listing(blocks)).ok().unwrap();
+                    assert_eq!(found.len(), blocks as usize);
+                });
+            }
+        });
+        assert_eq!(chain.blocks.load(Ordering::SeqCst), 12);
+        assert!(history.asked.lock().is_empty());
+    }
+
+    /// A listing that fails does not leave the others waiting.
+    #[test]
+    fn a_refused_block_is_asked_for_again() {
+        let chain = Chain {
+            limited: u32::MAX,
+            ..Chain::default()
+        };
+        let history = History::default();
+        let node = Node {
+            until: Instant::now(),
+            ..Node::new(&chain).ok().unwrap()
+        };
+        assert!(history.block(&node, 1, &[transaction(1).0]).is_err());
+        assert!(history.asked.lock().is_empty());
+    }
+
+    /// What is shown is the reading that has the id the block commits to: for a
+    /// script that is written back in another form than it was sent in, and for
+    /// one of a version that the newest script version does not read.
+    #[test]
+    fn a_transaction_is_read_as_its_block_reads_it() {
+        for tree in ["0b09d801d701007fd17201", "0c09d1c77d2f3d38da6410"] {
+            let bytes = hex::decode(format!("0000000101{tree}010000")).unwrap();
+            let mut reader =
+                ergo_primitives::reader::VlqReader::new(&bytes).with_activated_script_version(1);
+            let committed = ergo_ser::transaction::read_transaction(&mut reader).unwrap();
+            let id = *transaction_id(&committed).unwrap().as_bytes();
+            let chain = Chain {
+                other: Some((id, bytes)),
+                ..Chain::default()
+            };
+            let wanted = [Wanted { id, height: 1 }];
+            let found = History::default().fetch(&chain, &wanted).ok().unwrap();
+            let entry = ergo_wallet_protocol::scala::types::WalletTransactionEntry {
+                tx_id: hex::encode(id),
+                block_height: 1,
+                block_id: String::new(),
+                wallet_outputs: vec![],
+                wallet_inputs: vec![],
+                scan_ids: vec![10],
+            };
+            let network = ergo_ser::address::NetworkPrefix::Mainnet;
+            let shown =
+                super::super::transactions::wallet_transaction(entry, &found[&id], 1, network);
+            let shown = serde_json::to_value(shown.ok().unwrap()).unwrap();
+            let expected = ergo_rest_json::encode::transaction(&committed).unwrap();
+            assert_eq!(shown["id"], expected.id);
+            assert_eq!(shown["size"], expected.size);
+            assert_eq!(
+                shown["outputs"][0]["ergoTree"],
+                expected.outputs[0].ergo_tree
+            );
+        }
+        // Bytes with another id than the block names are not shown.
+        let chain = Chain {
+            other: Some(([5; 32], transaction(1).1)),
+            ..Chain::default()
+        };
+        let wanted = [Wanted {
+            id: [5; 32],
+            height: 1,
+        }];
+        assert!(History::default().fetch(&chain, &wanted).is_err());
     }
 
     // ----- the node's limits -----

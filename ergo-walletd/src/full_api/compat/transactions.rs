@@ -11,7 +11,8 @@ use ergo_rest_json::{decode_scala_transaction, decode_scala_unsigned_transaction
 use ergo_ser::address::{encode_address_from_tree_bytes, NetworkPrefix};
 use ergo_ser::ergo_box::{read_stored_ergo_box, ErgoBox};
 use ergo_ser::transaction::{
-    read_transaction_of_any_version, read_unsigned_transaction, transaction_id, Transaction,
+    read_transaction_of_any_version, read_transaction_with_id, read_unsigned_transaction,
+    Transaction,
 };
 use ergo_wallet_protocol::scala::scan::ScanBoxEntry;
 use ergo_wallet_protocol::scala::types::WalletTransactionEntry;
@@ -27,20 +28,16 @@ fn internal(error: impl std::fmt::Display) -> ScalaError {
     WalletAdminError::Internal(error.to_string()).into()
 }
 
-fn parse(bytes: &[u8]) -> Result<Transaction, ScalaError> {
-    read_transaction_of_any_version(bytes)
-        .map(|(tx, _)| tx)
-        .map_err(internal)
-}
-
-pub(super) fn id_of(bytes: &[u8]) -> Result<Id, ScalaError> {
-    let id = transaction_id(&parse(bytes)?).map_err(internal)?;
-    Ok(*id.as_bytes())
+/// Read a transaction under the script version that gives it its id. Under
+/// another one the same bytes can be another transaction.
+fn parse(id: &Id, bytes: &[u8]) -> Result<Transaction, ScalaError> {
+    read_transaction_with_id(bytes, id).map_err(internal)
 }
 
 pub(super) fn signed_json(hex: &str) -> Result<ScalaTransaction, ScalaError> {
     let bytes = hex::decode(hex).map_err(internal)?;
-    encode::transaction(&parse(&bytes)?).map_err(internal)
+    let (tx, _) = read_transaction_of_any_version(&bytes).map_err(internal)?;
+    encode::transaction(&tx).map_err(internal)
 }
 
 pub(super) fn unsigned_json(hex: &str) -> Result<ScalaUnsignedTransaction, ScalaError> {
@@ -108,7 +105,7 @@ fn box_of(entry: &ScanBoxEntry, origins: &Fetched) -> Result<ErgoBox, ScalaError
         .ok()
         .and_then(|id| id.try_into().ok())
         .ok_or_else(unknown)?;
-    let mut creating = parse(origins.get(&id).ok_or_else(unknown)?)?;
+    let mut creating = parse(&id, origins.get(&id).ok_or_else(unknown)?)?;
     if usize::from(*index) >= creating.output_candidates.len() {
         return Err(unknown());
     }
@@ -180,12 +177,15 @@ struct WalletOutputJson {
     additional_registers: BTreeMap<String, String>,
 }
 
+fn id(hex: &str) -> Result<Id, ScalaError> {
+    let id = hex::decode(hex).map_err(internal)?;
+    id.try_into()
+        .map_err(|_| internal("a transaction id of another length"))
+}
+
 pub(super) fn wanted(entry: &WalletTransactionEntry) -> Result<Wanted, ScalaError> {
-    let id = hex::decode(&entry.tx_id).map_err(internal)?;
     Ok(Wanted {
-        id: id
-            .try_into()
-            .map_err(|_| internal("stored transaction id"))?,
+        id: id(&entry.tx_id)?,
         height: entry.block_height,
     })
 }
@@ -196,7 +196,8 @@ pub(super) fn wallet_transaction(
     current_height: u32,
     network: NetworkPrefix,
 ) -> Result<WalletTransactionJson, ScalaError> {
-    let tx = encode::transaction(&parse(bytes)?).map_err(internal)?;
+    let id = id(&entry.tx_id)?;
+    let tx = encode::transaction(&parse(&id, bytes)?).map_err(internal)?;
     Ok(WalletTransactionJson {
         id: tx.id,
         inputs: tx.inputs,

@@ -330,6 +330,15 @@ fn operation_paths() -> Vec<(String, String)> {
 /// A wallet that scanned to height 8, with one transaction each at heights 3, 7
 /// and 8.
 fn app_with_transactions(dir: &tempfile::TempDir) -> Router {
+    app_with_rows(dir, Arc::new(NoopMempoolOverlay::new()), |_| {})
+}
+
+/// The same wallet with further rows, over a pool.
+fn app_with_rows(
+    dir: &tempfile::TempDir,
+    mempool: Arc<dyn MempoolOverlay>,
+    more: impl FnOnce(&redb::WriteTransaction),
+) -> Router {
     use ergo_wallet_service::wallet::tables::{wallet_tx_key, WALLET_TXS};
     let path = dir.path().join("wallet.redb");
     drop(RedbWalletStore::open_standalone(&path).unwrap());
@@ -352,9 +361,10 @@ fn app_with_transactions(dir: &tempfile::TempDir) -> Router {
             )
             .unwrap();
     }
+    more(&write);
     write.commit().unwrap();
     drop(db);
-    let (app, _, store) = app(dir);
+    let (app, _, store) = app_with_mempool(dir, false, mempool);
     // The start of the host left the scan marked as invalid at height 0.
     let mut write = store.begin_write().unwrap();
     write.set_scan_invalidated(false).unwrap();
@@ -415,6 +425,168 @@ async fn compat_transaction_lists_filter_by_height_or_confirmations() {
         assert_eq!(body[0]["inclusionHeight"], 3);
         assert_eq!(body[0]["numConfirmations"], 5);
     }
+}
+
+/// The row of a transaction of the block at `height` that `scans` matched.
+fn put_scan_transaction(write: &redb::WriteTransaction, height: u32, scans: &[u16]) {
+    use ergo_wallet_service::wallet::tables::{wallet_tx_key, WALLET_SCAN_TXS};
+    let row = ergo_wallet_service::ScanTxRecord {
+        tx_id: crate::support::small_transaction_id(height),
+        block_height: height,
+        block_id: [0; 32],
+        scan_ids: scans.to_vec(),
+        created: vec![],
+        spent: vec![],
+    };
+    write
+        .open_table(WALLET_SCAN_TXS)
+        .unwrap()
+        .insert(
+            wallet_tx_key(height, &row.tx_id),
+            bincode::serialize(&row).unwrap(),
+        )
+        .unwrap();
+}
+
+/// Register the scan 11, for outputs with the script of [`small_transaction`]
+/// ([`crate::node_api::small_transaction`]).
+async fn register_scan(app: &Router) {
+    let tree = crate::node_api::small_transaction(1).output_candidates[0]
+        .ergo_tree_bytes()
+        .to_vec();
+    let mut value = vec![0x0e, tree.len() as u8];
+    value.extend(tree);
+    let rule = json!({"predicate": "equals", "register": "R1", "value": hex::encode(value)});
+    let body = json!({"scanName": "s", "trackingRule": rule}).to_string();
+    let (status, body) = request(app, "POST", "/scan/register", Some(KEY), &body).await;
+    assert_eq!((status, &body["scanId"]), (StatusCode::OK, &json!(11)));
+}
+
+/// Each transaction's scans are looked up by its key. The rows of the others are
+/// not read: one that cannot be read is at a height nobody asks for.
+#[tokio::test]
+async fn listed_transactions_do_not_read_every_scan_row() {
+    use ergo_wallet_service::wallet::tables::{wallet_tx_key, WALLET_SCAN_TXS};
+    let dir = tempfile::tempdir().unwrap();
+    let app = app_with_rows(&dir, Arc::new(NoopMempoolOverlay::new()), |write| {
+        // Scan 12 is not registered.
+        put_scan_transaction(write, 7, &[11, 12]);
+        put_scan_transaction(write, 5, &[11]);
+        put_scan_transaction(write, 6, &[12]);
+        let mut table = write.open_table(WALLET_SCAN_TXS).unwrap();
+        let key = wallet_tx_key(2, &[0xee; 32]);
+        table.insert(key, vec![0xff]).unwrap();
+    });
+    register_scan(&app).await;
+    let (status, body) = request(&app, "GET", "/wallet/transactions", Some(KEY), "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let scans: Vec<_> = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tx| &tx["scans"])
+        .collect();
+    assert_eq!(scans, [&json!([10]), &json!([10, 11]), &json!([10])]);
+    for (height, expected) in [
+        (7, Some(json!([10, 11]))),
+        (5, Some(json!([11]))),
+        (6, None),
+    ] {
+        let id = hex::encode(crate::support::small_transaction_id(height));
+        let path = format!("/wallet/transactionById?id={id}");
+        let (status, body) = request(&app, "GET", &path, Some(KEY), "").await;
+        match expected {
+            Some(expected) => assert_eq!(body["scans"], expected, "{height}: {body}"),
+            None => assert_eq!(status, StatusCode::NOT_FOUND, "{body}"),
+        }
+    }
+}
+
+/// A pool of [`small_transaction`](crate::node_api::small_transaction)s, by the
+/// height each has as its number.
+struct PoolOf(Vec<u32>);
+
+impl MempoolOverlay for PoolOf {
+    fn is_spent_by_pool(&self, _: &ergo_primitives::digest::Digest32) -> bool {
+        false
+    }
+    fn pool_spending_tx(
+        &self,
+        _: &ergo_primitives::digest::Digest32,
+    ) -> Option<ergo_primitives::digest::Digest32> {
+        None
+    }
+    fn pool_outputs(
+        &self,
+    ) -> Arc<
+        std::collections::HashMap<ergo_primitives::digest::Digest32, ergo_ser::ergo_box::ErgoBox>,
+    > {
+        let outputs = self.0.iter().map(|number| {
+            let ergo_box = ergo_ser::ergo_box::ErgoBox {
+                candidate: crate::node_api::small_transaction(*number)
+                    .output_candidates
+                    .remove(0),
+                transaction_id: ergo_primitives::digest::ModifierId::from_bytes(
+                    crate::support::small_transaction_id(*number),
+                ),
+                index: 0,
+            };
+            (ergo_box.box_id().unwrap(), ergo_box)
+        });
+        Arc::new(outputs.collect())
+    }
+    fn pool_transaction(&self, id: &ergo_primitives::digest::Digest32) -> Option<Arc<[u8]>> {
+        let is_it =
+            |number: &&u32| crate::support::small_transaction_id(**number) == *id.as_bytes();
+        let transaction = crate::node_api::small_transaction(*self.0.iter().find(is_it)?);
+        let mut bytes = ergo_primitives::writer::VlqWriter::new();
+        ergo_ser::transaction::write_transaction(&mut bytes, &transaction).unwrap();
+        Some(Arc::from(bytes.result()))
+    }
+}
+
+/// The pool's transactions come from the pool that was read for the listing, not
+/// from a further request to the node, which this chain refuses as a node does
+/// whose pool is too large. A page is one of the confirmed and the pool's
+/// together: no page is longer than `limit`, and none repeats another.
+#[tokio::test]
+async fn a_scan_listing_with_pool_transactions_is_paged_as_one_list() {
+    let dir = tempfile::tempdir().unwrap();
+    // 7 is in a block of the wallet already.
+    let pool = Arc::new(PoolOf(vec![7, 20, 21]));
+    let app = app_with_rows(&dir, pool, |write| {
+        put_scan_transaction(write, 3, &[11]);
+        put_scan_transaction(write, 7, &[11]);
+    });
+    register_scan(&app).await;
+    let list = async |query: String| {
+        let path = format!("/wallet/transactionsByScanId/11?{query}");
+        let (status, body) = request(&app, "GET", &path, Some(KEY), "").await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        let Value::Array(transactions) = body else {
+            panic!("{path}: {body}")
+        };
+        transactions
+    };
+    let all = list("includeUnconfirmed=true".into()).await;
+    let confirmations: Vec<_> = all.iter().map(|tx| &tx["numConfirmations"]).collect();
+    assert_eq!(confirmations, [5, 1, 0, 0]);
+    let id = |tx: &Value| tx["id"].as_str().unwrap().to_owned();
+    let ids: std::collections::BTreeSet<_> = all.iter().map(id).collect();
+    let expected = [3, 7, 20, 21].map(crate::support::small_transaction_id);
+    assert_eq!(ids, expected.map(hex::encode).into());
+
+    for limit in 1..=5 {
+        let mut joined = Vec::new();
+        for offset in (0..6).step_by(limit) {
+            let query = format!("includeUnconfirmed=true&offset={offset}&limit={limit}");
+            let page = list(query).await;
+            assert!(page.len() <= limit);
+            joined.extend(page);
+        }
+        assert_eq!(joined, all, "pages of {limit}");
+    }
+    assert_eq!(list("limit=9".into()).await.len(), 2);
 }
 
 #[tokio::test]

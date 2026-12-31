@@ -31,6 +31,7 @@ use crate::wallet::types::{ScanTrackedBox, ScanTxRecord};
 #[cfg(test)]
 use redb::ReadableTable;
 
+use super::mempool::PoolTransaction;
 use super::{MempoolOverlay, RescanCoordinator, WalletEngine};
 
 fn internal(e: impl std::fmt::Display) -> WalletAdminError {
@@ -140,18 +141,33 @@ impl WalletEngine {
             .collect()
     }
 
-    /// Ids of the pool transactions with an output that a registered scan
-    /// matches.
-    pub fn scan_pool_transactions(&self, scan_id: u16) -> Result<Vec<String>, WalletAdminError> {
+    /// Id and bytes of the pool transactions with an output that a registered
+    /// scan matches, by id. One the scan already has in a block is left out.
+    pub fn scan_pool_transactions(
+        &self,
+        scan_id: u16,
+    ) -> Result<Vec<PoolTransaction>, WalletAdminError> {
         let registry = load_registry(self.store.as_ref())?;
-        let ids: std::collections::BTreeSet<String> = self
+        let read = self.store.read().map_err(internal)?;
+        let ids: std::collections::BTreeSet<[u8; 32]> = self
             .mempool
             .pool_outputs()
             .values()
             .filter(|output| registry.matching_scan_ids(output).contains(&scan_id))
-            .map(|output| hex::encode(output.transaction_id.as_bytes()))
+            .map(|output| *output.transaction_id.as_bytes())
             .collect();
-        Ok(ids.into_iter().collect())
+        let mut transactions = Vec::with_capacity(ids.len());
+        for id in ids {
+            if read.find_scan_transaction(&id).map_err(internal)?.is_some() {
+                continue;
+            }
+            let digest = ergo_primitives::digest::Digest32::from_bytes(id);
+            let bytes = self.mempool.pool_transaction(&digest).ok_or_else(|| {
+                WalletAdminError::NodeUnavailable("a pool transaction without its bytes".into())
+            })?;
+            transactions.push((hex::encode(id), bytes));
+        }
+        Ok(transactions)
     }
 
     pub fn scan_stop_tracking(
@@ -685,6 +701,46 @@ pub(super) fn scans_of(
     Ok(scans)
 }
 
+/// The wallet's keys, to classify a pool box the way a block's boxes are.
+struct OwnKeys {
+    pubkeys: Vec<[u8; 33]>,
+    trees: std::collections::HashSet<Vec<u8>>,
+}
+
+impl OwnKeys {
+    fn read(read: &dyn crate::wallet::store::WalletRead) -> Result<Self, WalletAdminError> {
+        let tracked = read.tracked_pubkeys_with_paths().map_err(internal)?;
+        let pubkeys: Vec<_> = tracked.into_iter().map(|(_, pk, _)| pk).collect();
+        let trees = pubkeys
+            .iter()
+            .filter_map(|pk| ergo_ser::address::build_p2pk_tree_bytes(pk).ok())
+            .collect();
+        Ok(Self { pubkeys, trees })
+    }
+
+    /// The reserved scan of a box that is the wallet's.
+    fn reserved_scan(&self, ergo_box: &ergo_ser::ergo_box::ErgoBox) -> Option<u16> {
+        let tree = ergo_box.candidate.ergo_tree_bytes();
+        if self.trees.contains(tree) {
+            return Some(PAYMENTS_SCAN_ID);
+        }
+        ergo_wallet::proving::miner_reward::extract_miner_reward_pubkey(tree)
+            .filter(|pk| self.pubkeys.contains(pk))
+            .map(|_| MINING_SCAN_ID)
+    }
+
+    /// As [`scans_of`] answers once the box is in a block.
+    fn scans_of_pool_box(
+        &self,
+        registry: &ScanRegistry,
+        ergo_box: &ergo_ser::ergo_box::ErgoBox,
+    ) -> Vec<u16> {
+        let mut scans: Vec<u16> = self.reserved_scan(ergo_box).into_iter().collect();
+        scans.extend(registry.matching_scan_ids(ergo_box));
+        scans
+    }
+}
+
 /// The wallet's own boxes for `/wallet/boxes` and `/wallet/boxes/unspent`:
 /// payments, and mining rewards that can be spent. Immature rewards are listed
 /// by scan 9 only, as in the Scala node.
@@ -862,8 +918,9 @@ fn read_scan_boxes(
     if !want_spent && filter.min_confirmations == -1 {
         if let Some(mp) = mempool {
             let registry = load_registry(store)?;
+            let own = OwnKeys::read(read.as_ref())?;
             for (box_id, b) in mp.pool_outputs().iter() {
-                let scan_ids = registry.matching_scan_ids(b);
+                let scan_ids = own.scans_of_pool_box(&registry, b);
                 if !scan_ids.contains(&scan_id) {
                     continue;
                 }
@@ -999,16 +1056,13 @@ fn read_reserved_scan_boxes(
     // retains only multi-scan / user-scan boxes).
     if !want_spent && filter.min_confirmations == -1 {
         if let Some(mp) = mempool {
-            let tracked_pubkeys: Vec<[u8; 33]> = read
-                .tracked_pubkeys_with_paths()
-                .map_err(internal)?
-                .into_iter()
-                .map(|(_, pk, _)| pk)
-                .collect();
-            let tracked_trees: std::collections::HashSet<Vec<u8>> = tracked_pubkeys
-                .iter()
-                .filter_map(|pk| ergo_ser::address::build_p2pk_tree_bytes(pk).ok())
-                .collect();
+            let own = OwnKeys::read(read.as_ref())?;
+            let registry = load_registry(store)?;
+            let reserved = if mining {
+                MINING_SCAN_ID
+            } else {
+                PAYMENTS_SCAN_ID
+            };
             // Dedup against EVERY wallet box (any provenance/status), not just
             // the want_spent-filtered `entries`: a box already in WALLET_BOXES
             // is on-chain and must never be re-surfaced from a stale pool
@@ -1020,15 +1074,7 @@ fn read_reserved_scan_boxes(
                 .map(|wb| hex::encode(wb.box_id))
                 .collect();
             for (box_id, b) in mp.pool_outputs().iter() {
-                let tree_bytes = b.candidate.ergo_tree_bytes();
-                let matches = if mining {
-                    ergo_wallet::proving::miner_reward::extract_miner_reward_pubkey(tree_bytes)
-                        .map(|pk| tracked_pubkeys.contains(&pk))
-                        .unwrap_or(false)
-                } else {
-                    tracked_trees.contains(tree_bytes)
-                };
-                if !matches || mp.is_spent_by_pool(box_id) {
+                if own.reserved_scan(b) != Some(reserved) || mp.is_spent_by_pool(box_id) {
                     continue;
                 }
                 let hex_id = hex::encode(box_id.as_bytes());
@@ -1045,11 +1091,7 @@ fn read_reserved_scan_boxes(
                     onchain: false,
                     spent_in: None,
                     immature: mining,
-                    scans: vec![if mining {
-                        MINING_SCAN_ID
-                    } else {
-                        PAYMENTS_SCAN_ID
-                    }],
+                    scans: own.scans_of_pool_box(&registry, b),
                     bytes: hex::encode(&bytes),
                     origin: None,
                 });
@@ -2905,6 +2947,27 @@ mod reserved_scan_read_tests {
             r.is_empty(),
             "a wallet box already on-chain must not re-appear off-chain under 10"
         );
+    }
+
+    /// A pool box shows every scan it will belong to once it is in a block, in
+    /// the wallet's listing and in that of the registered scan.
+    #[test]
+    fn a_pool_box_shows_all_its_scans() {
+        let (_d, db) = temp_db();
+        let pk = tracked_pk();
+        track_pubkey(&db, 0, pk);
+        let network = ergo_ser::address::NetworkPrefix::Mainnet;
+        let address = ergo_ser::address::encode_p2pk_from_pubkey(network, &pk).unwrap();
+        assert_eq!(p2s_rule_impl(&db, network, &address).unwrap(), 11);
+        let tree = ergo_ser::address::build_p2pk_tree_bytes(&pk).unwrap();
+        let pool = pool_of(pool_box_from_tree(&tree, 4_000_000));
+        let mut f = filter();
+        f.min_confirmations = -1;
+        for scan in [PAYMENTS_SCAN_ID, 11] {
+            let rows = read_scan_boxes(&db, Some(200), scan, false, &f, Some(&pool)).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].scans, [PAYMENTS_SCAN_ID, 11], "listed by {scan}");
+        }
     }
 
     #[test]

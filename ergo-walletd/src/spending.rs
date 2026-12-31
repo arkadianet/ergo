@@ -58,6 +58,8 @@ struct OwnedContext {
     reemission: Option<ReemissionRuleInputs>,
     outputs: Arc<HashMap<Digest32, ErgoBox>>,
     inputs: HashMap<Digest32, Digest32>,
+    /// The bytes of the transactions behind `outputs` and `inputs`.
+    transactions: HashMap<Digest32, Arc<[u8]>>,
     /// False when the node's pool was over the wire budget and it listed only
     /// the transactions relevant to this wallet's hints. The overlay then
     /// still has every pool spend of the wallet's own boxes (confirmed,
@@ -98,6 +100,7 @@ struct SentTransactions(Vec<SentTransaction>);
 struct SentTransaction {
     at: Instant,
     id: Digest32,
+    bytes: Arc<[u8]>,
     spends: Vec<Digest32>,
     creates: Vec<(Digest32, ErgoBox)>,
 }
@@ -105,7 +108,7 @@ struct SentTransaction {
 impl SentTransactions {
     const HOLD: Duration = Duration::from_secs(10);
 
-    fn remember(&mut self, tx: Transaction) {
+    fn remember(&mut self, tx: Transaction, bytes: Arc<[u8]>) {
         let Ok(id) = transaction_id(&tx) else { return };
         let spends: Vec<_> = tx.inputs.iter().map(|input| input.box_id).collect();
         let Ok(creates) = created_boxes(id, tx.output_candidates) else {
@@ -117,6 +120,7 @@ impl SentTransactions {
         self.0.push(SentTransaction {
             at: Instant::now(),
             id: Digest32::from_bytes(*id.as_bytes()),
+            bytes,
             spends,
             creates,
         });
@@ -128,6 +132,7 @@ impl SentTransactions {
         &mut self,
         inputs: &mut HashMap<Digest32, Digest32>,
         outputs: &mut Arc<HashMap<Digest32, ErgoBox>>,
+        transactions: &mut HashMap<Digest32, Arc<[u8]>>,
     ) {
         if self.0.is_empty() {
             return;
@@ -142,6 +147,7 @@ impl SentTransactions {
         for sent in &self.0 {
             inputs.extend(sent.spends.iter().map(|id| (*id, sent.id)));
             outputs.extend(sent.creates.iter().cloned());
+            transactions.insert(sent.id, sent.bytes.clone());
         }
     }
 }
@@ -269,9 +275,11 @@ impl SpendingPreparation for RemoteSpendingAccess {
         let wire = self.fetch_context().map_err(preparation_error)?;
         let mut context = decode_context(wire, self.network)
             .map_err(|error| WalletAdminError::Internal(error.to_string()))?;
-        self.sent
-            .lock()
-            .add_to(&mut context.inputs, &mut context.outputs);
+        self.sent.lock().add_to(
+            &mut context.inputs,
+            &mut context.outputs,
+            &mut context.transactions,
+        );
         let context = Arc::new(context);
         if !context.mempool_complete {
             tracing::info!(
@@ -522,6 +530,10 @@ impl MempoolOverlay for RemoteSpendingAccess {
             .as_ref()
             .and_then(|ctx| ctx.inputs.get(id).copied())
     }
+    fn pool_transaction(&self, id: &Digest32) -> Option<Arc<[u8]>> {
+        let context = self.context.read();
+        context.as_ref()?.transactions.get(id).cloned()
+    }
     fn pool_outputs(&self) -> Arc<HashMap<Digest32, ErgoBox>> {
         self.context
             .read()
@@ -560,6 +572,8 @@ impl TxSubmitter for RemoteSpendingAccess {
         let chain = self.chain.clone();
         let (expected, transaction) = outgoing_transaction(&bytes, context.active.block_version)
             .map_err(|_| submit_error("unreadable_transaction"))?;
+        let bytes: Arc<[u8]> = Arc::from(bytes);
+        let sent = bytes.clone();
         let response = tokio::task::spawn_blocking(move || {
             chain.admit_transaction(wire::SubmitRequest {
                 transaction: hex::encode(bytes),
@@ -575,7 +589,7 @@ impl TxSubmitter for RemoteSpendingAccess {
                 if tx_id != expected {
                     return Err(submit_error("invalid_node_transaction_id"));
                 }
-                self.sent.lock().remember(transaction);
+                self.sent.lock().remember(transaction, sent);
                 Ok(tx_id)
             }
             wire::AdmissionResponse::Rejected { reason, detail } => {
@@ -1045,7 +1059,7 @@ fn decode_context(
         .transpose()?;
     let mut outputs = HashMap::new();
     let mut inputs = HashMap::new();
-    let mut tx_ids = HashSet::new();
+    let mut transactions = HashMap::new();
     for encoded in wire.mempool_transactions {
         let bytes = decode_hex(&encoded, "pool transaction")?;
         let tx = read_versioned_transaction(&bytes, active.block_version)?;
@@ -1056,7 +1070,7 @@ fn decode_context(
         let tx_id =
             transaction_id(&tx).map_err(|_| protocol_error("pool transaction id failed"))?;
         let digest = Digest32::from_bytes(*tx_id.as_bytes());
-        if !tx_ids.insert(digest) {
+        if transactions.insert(digest, Arc::from(bytes)).is_some() {
             return Err(protocol_error("duplicate pool transaction"));
         }
         for input in tx.inputs {
@@ -1117,6 +1131,7 @@ fn decode_context(
         reemission,
         outputs: Arc::new(outputs),
         inputs,
+        transactions,
         mempool_complete: wire.mempool_complete,
         private_inputs,
         private_configured: wire.private_mining_configured,
@@ -1328,6 +1343,7 @@ mod tests {
             Some(&tx_id)
         );
         assert_eq!(context.outputs.len(), 1);
+        assert_eq!(context.transactions[&tx_id][..], received[..]);
         assert!(context.mempool_complete);
 
         // Structural checks still hold for differently encoded entries.
@@ -1352,35 +1368,40 @@ mod tests {
         let tx_id =
             |tx: &Transaction| Digest32::from_bytes(*transaction_id(tx).unwrap().as_bytes());
         let (first, second) = (spending(0x10), spending(0x20));
+        let bytes = |byte: u8| Arc::<[u8]>::from([byte]);
         let mut sent = SentTransactions::default();
         // Another transaction took the place of this one in the pool.
-        sent.remember(spending(0x30));
-        sent.remember(first.clone());
-        sent.remember(second.clone());
+        sent.remember(spending(0x30), bytes(1));
+        sent.remember(first.clone(), bytes(1));
+        sent.remember(second.clone(), bytes(1));
         let mut inputs = HashMap::from([(id(0x30), id(3))]);
         let mut outputs = Arc::default();
-        sent.add_to(&mut inputs, &mut outputs);
+        let mut transactions = HashMap::new();
+        sent.add_to(&mut inputs, &mut outputs, &mut transactions);
+        // Each output has the bytes of its transaction, also here.
+        assert_eq!(transactions.len(), 2);
+        assert_eq!(transactions[&tx_id(&first)], bytes(1));
         assert_eq!(inputs.len(), 3);
         assert_eq!(inputs[&id(0x10)], tx_id(&first));
         assert_eq!(outputs.len(), 2);
         // The pool shows the first one now, and from then on speaks for it.
         let mut shown = HashMap::from([(id(0x10), tx_id(&first))]);
-        sent.add_to(&mut shown, &mut Arc::default());
+        sent.add_to(&mut shown, &mut Arc::default(), &mut HashMap::new());
         assert_eq!(shown[&id(0x20)], tx_id(&second));
         let mut inputs = HashMap::new();
         let mut outputs = Arc::default();
-        sent.add_to(&mut inputs, &mut outputs);
+        sent.add_to(&mut inputs, &mut outputs, &mut HashMap::new());
         assert_eq!(inputs, HashMap::from([(id(0x20), tx_id(&second))]));
         assert_eq!(outputs.len(), 1);
         // The same transaction, or one that replaces it, is held once.
-        sent.remember(second.clone());
+        sent.remember(second.clone(), bytes(1));
         assert_eq!(sent.0.len(), 1);
         // The second never appears.
         sent.0[0].at = Instant::now()
             .checked_sub(SentTransactions::HOLD)
             .expect("the machine has been up for longer");
         let mut later = HashMap::new();
-        sent.add_to(&mut later, &mut Arc::default());
+        sent.add_to(&mut later, &mut Arc::default(), &mut HashMap::new());
         assert!(later.is_empty());
     }
 
