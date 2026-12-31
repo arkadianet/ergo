@@ -382,8 +382,13 @@ pub enum ChainClientError {
     Transport(String),
     #[error("chain protocol failure: {0}")]
     Protocol(String),
-    #[error("chain client overloaded: {0}")]
-    Overloaded(String),
+    /// The node is busy, or limits the requests of this client.
+    #[error("chain client overloaded: {detail}")]
+    Overloaded {
+        detail: String,
+        /// How long the node asks to wait.
+        retry_after: Option<Duration>,
+    },
     #[error("chain client shutting down: {0}")]
     ShuttingDown(String),
     #[error("chain client submission timed out: {0}")]
@@ -421,6 +426,14 @@ pub enum ChainClientError {
 impl ChainClientError {
     pub fn stale_tip(expected: CommittedTip, actual: CommittedTip) -> Self {
         Self::StaleTip { expected, actual }
+    }
+
+    /// How long the node asks to wait before the next request.
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::Overloaded { retry_after, .. } => *retry_after,
+            _ => None,
+        }
     }
 }
 

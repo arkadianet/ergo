@@ -81,6 +81,8 @@ const SPENDING_ERROR_BODY_BYTES: usize = 16 * 1024;
 /// How long the body of a `503` spending-context answer is read to find its
 /// reason. A body that does not arrive by then leaves the answer unavailable.
 const SPENDING_ERROR_BODY_DEADLINE: Duration = Duration::from_secs(2);
+/// Longest wait before a request is repeated, whatever `Retry-After` says.
+pub(crate) const LONGEST_WAIT: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -383,8 +385,11 @@ impl HttpChainClient {
         Ok(match status {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => ChainClientError::Unauthorized,
             StatusCode::CONFLICT => ChainClientError::Conflict,
-            StatusCode::TOO_MANY_REQUESTS
-            | StatusCode::REQUEST_TIMEOUT
+            StatusCode::TOO_MANY_REQUESTS => ChainClientError::Overloaded {
+                detail: "the node limits the requests of this daemon".into(),
+                retry_after: retry_after(&response),
+            },
+            StatusCode::REQUEST_TIMEOUT
             | StatusCode::BAD_GATEWAY
             | StatusCode::SERVICE_UNAVAILABLE
             | StatusCode::GATEWAY_TIMEOUT => {
@@ -1057,6 +1062,35 @@ fn names_over_budget(body: &[u8]) -> bool {
         .is_ok_and(|envelope| envelope.error.reason == wire::SPENDING_CONTEXT_OVER_BUDGET_REASON)
 }
 
+/// The seconds of `Retry-After`. Its other form, a date, is not used by nodes.
+fn retry_after(response: &Response) -> Option<Duration> {
+    let value = response.headers().get(reqwest::header::RETRY_AFTER)?;
+    let seconds = value.to_str().ok()?.trim().parse().ok()?;
+    Some(Duration::from_secs(seconds))
+}
+
+/// Ask again while the node limits this daemon's requests, as long as the wait
+/// it asks for ends before `until`. Blocks.
+pub(crate) fn ask_patiently<T>(
+    until: Instant,
+    mut ask: impl FnMut() -> Result<T, ChainClientError>,
+) -> Result<T, ChainClientError> {
+    let mut own = Duration::from_millis(200);
+    loop {
+        let error = match ask() {
+            Err(error @ ChainClientError::Overloaded { .. }) => error,
+            answer => return answer,
+        };
+        let wait = error.retry_after().unwrap_or(own).clamp(own, LONGEST_WAIT);
+        if Instant::now() + wait > until {
+            return Err(error);
+        }
+        tracing::debug!(%error, wait_ms = wait.as_millis() as u64, "asking the node again");
+        std::thread::sleep(wait);
+        own = (own * 2).min(LONGEST_WAIT);
+    }
+}
+
 pub(crate) fn rpc_status_error(status: StatusCode) -> ChainClientError {
     match status {
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => ChainClientError::Unauthorized,
@@ -1064,7 +1098,10 @@ pub(crate) fn rpc_status_error(status: StatusCode) -> ChainClientError {
         StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => {
             ChainClientError::Timeout("node RPC timed out".into())
         }
-        StatusCode::TOO_MANY_REQUESTS => ChainClientError::Overloaded("node RPC overloaded".into()),
+        StatusCode::TOO_MANY_REQUESTS => ChainClientError::Overloaded {
+            detail: "node RPC overloaded".into(),
+            retry_after: None,
+        },
         _ => ChainClientError::Unavailable(format!("node RPC returned HTTP {status}")),
     }
 }
@@ -1913,6 +1950,7 @@ mod tests {
         for (status, expected) in [
             (401u16, "unauthorized"),
             (409, "conflict"),
+            (429, "overloaded"),
             (503, "unavailable"),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1923,7 +1961,7 @@ mod tests {
                 let _ = stream.read(&mut buffer).unwrap();
                 let body = "secret-value-that-must-not-escape";
                 let response = format!(
-                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status} X\r\nRetry-After: 2\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = stream.write_all(response.as_bytes());
@@ -1935,7 +1973,10 @@ mod tests {
                 Duration::from_secs(1),
             )
             .unwrap();
-            let error = client.committed_tip().unwrap_err().to_string();
+            let error = client.committed_tip().unwrap_err();
+            let asked = (status == 429).then_some(Duration::from_secs(2));
+            assert_eq!(error.retry_after(), asked);
+            let error = error.to_string();
             assert!(error.contains(expected), "{error}");
             assert!(!error.contains("secret-value"));
             handle.join().unwrap();

@@ -30,16 +30,19 @@ use ergo_wallet_service::engine::{
 use ergo_wallet_service::wallet::scan::{OwnedBlockOutput, RescanBlock, RescanReadError, RescanTx};
 use ergo_wallet_service::{ChainClient, ChainClientError, CommittedTip, WalletStore};
 use parking_lot::{Mutex, RwLock};
+use reqwest::StatusCode;
 use serde::Deserialize;
 
 use crate::chain_http::{
-    chain_box, decode_hex, decode_id, neutral_tip, rpc_status_error, HttpChainClient,
+    ask_patiently, chain_box, decode_hex, decode_id, neutral_tip, rpc_status_error, HttpChainClient,
 };
 use crate::config::Network;
 use crate::host::SpendingPreparation;
 use crate::tip::PROBE_TIMEOUT;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a rescan waits for one block while the node limits its requests.
+const BLOCK_PATIENCE: Duration = Duration::from_secs(30);
 
 struct OwnedContext {
     tip: CommittedTip,
@@ -206,7 +209,7 @@ impl RemoteSpendingAccess {
             Err(ChainClientError::Unsupported) => Err(over_budget),
             Err(
                 error @ (ChainClientError::Unavailable(_)
-                | ChainClientError::Overloaded(_)
+                | ChainClientError::Overloaded { .. }
                 | ChainClientError::SpendingContextOverBudget(_)),
             ) => {
                 tracing::debug!(
@@ -251,30 +254,7 @@ impl RemoteSpendingAccess {
                 .rpc(method, &path, body, RPC_TIMEOUT)
                 .map_err(submit_chain_error)?;
             if !status.is_success() {
-                if status.is_server_error() {
-                    return Err(submit_chain_error(rpc_status_error(status)));
-                }
-                #[derive(Deserialize)]
-                struct Failure {
-                    error: FailureInner,
-                }
-                #[derive(Deserialize)]
-                struct FailureInner {
-                    reason: String,
-                }
-                if let Ok(failure) = serde_json::from_slice::<Failure>(&bytes) {
-                    if !failure.error.reason.is_empty()
-                        && failure.error.reason.len() <= 64
-                        && failure
-                            .error
-                            .reason
-                            .bytes()
-                            .all(|b| b.is_ascii_lowercase() || b == b'_')
-                    {
-                        return Err(submit_error(&failure.error.reason));
-                    }
-                }
-                return Err(submit_chain_error(rpc_status_error(status)));
+                return Err(private_queue_error(status, &bytes));
             }
             serde_json::from_slice(&bytes).map_err(|_| submit_error("invalid_node_response"))
         })
@@ -336,7 +316,7 @@ fn preparation_error(error: ChainClientError) -> WalletAdminError {
         ChainClientError::Unavailable(_)
         | ChainClientError::NotReady(_)
         | ChainClientError::SpendingContextOverBudget(_)
-        | ChainClientError::Overloaded(_)
+        | ChainClientError::Overloaded { .. }
         | ChainClientError::Transport(_)
         | ChainClientError::HistoryPruned { .. } => {
             WalletAdminError::NodeUnavailable("node signing context unavailable".into())
@@ -394,8 +374,8 @@ impl WalletChainAccess for RemoteSpendingAccess {
         if tip.height == 0 {
             return Ok(true);
         }
-        self.chain
-            .block_at(1, tip)
+        let until = Instant::now() + BLOCK_PATIENCE;
+        ask_patiently(until, || self.chain.block_at(1, tip.clone()))
             .map(|_| true)
             .map_err(|source| RescanReadError::Chain { height: 1, source })
     }
@@ -404,9 +384,8 @@ impl WalletChainAccess for RemoteSpendingAccess {
             height,
             reason: e.to_string(),
         })?;
-        let block = self
-            .chain
-            .block_at(height, tip)
+        let until = Instant::now() + BLOCK_PATIENCE;
+        let block = ask_patiently(until, || self.chain.block_at(height, tip.clone()))
             .map_err(|source| RescanReadError::Chain { height, source })?;
         let txs = block
             .transactions
@@ -812,12 +791,37 @@ fn submit_error(reason: &str) -> TxSubmitError {
         detail: None,
     }
 }
+/// Why the node refused a request about its private transactions: the reason in
+/// its answer, unless the node itself is the reason.
+fn private_queue_error(status: StatusCode, body: &[u8]) -> TxSubmitError {
+    #[derive(Deserialize)]
+    struct Failure {
+        error: FailureInner,
+    }
+    #[derive(Deserialize)]
+    struct FailureInner {
+        reason: String,
+    }
+    // A refusal by the node's rate limit says nothing about the transaction.
+    let of_node = status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS;
+    match serde_json::from_slice::<Failure>(body) {
+        Ok(Failure { error }) if !of_node && is_reason(&error.reason) => {
+            submit_error(&error.reason)
+        }
+        _ => submit_chain_error(rpc_status_error(status)),
+    }
+}
+
+fn is_reason(text: &str) -> bool {
+    (1..=64).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+}
+
 fn submit_chain_error(error: ChainClientError) -> TxSubmitError {
     let reason = match error {
         ChainClientError::Unauthorized => "unauthorized",
         ChainClientError::Conflict | ChainClientError::StaleTip { .. } => "stale_chain_tip",
         ChainClientError::Timeout(_) => "timeout",
-        ChainClientError::Overloaded(_) => "overloaded",
+        ChainClientError::Overloaded { .. } => "overloaded",
         ChainClientError::ShuttingDown(_) => "shutting_down",
         _ => "node_rpc_failed",
     };
@@ -1211,6 +1215,22 @@ mod tests {
             private_queue_revision: None,
             private_reserved_inputs: Vec::new(),
         }
+    }
+
+    /// The node's rate limit is not a fault of the transaction.
+    #[test]
+    fn the_nodes_rate_limit_is_no_refusal_of_a_private_transaction() {
+        let reason = |status, reason: &str| {
+            let body = serde_json::json!({"error": {"reason": reason}}).to_string();
+            private_queue_error(status, body.as_bytes()).reason
+        };
+        let limited = StatusCode::TOO_MANY_REQUESTS;
+        assert_eq!(reason(limited, "rate_limited"), "overloaded");
+        assert_eq!(
+            reason(StatusCode::BAD_REQUEST, "fee_too_low"),
+            "fee_too_low"
+        );
+        assert_eq!(reason(StatusCode::BAD_REQUEST, "No <b>"), "node_rpc_failed");
     }
 
     #[test]
