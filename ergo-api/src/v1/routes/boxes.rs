@@ -22,6 +22,7 @@ use utoipa::ToSchema;
 use super::dto::{v1box_from_indexed_box, Collection, V1Box};
 use super::extract::{V1Json, V1Query};
 use super::{offset_from_cursor, offset_page, parse_direction, parse_id32, V1State};
+use crate::batch_ids::{provable_box_id, too_many, MAX_BOX_PROOF_IDS};
 use crate::blockchain::{
     address_to_tree_hash, pool_unspent_for_template, pool_unspent_for_token, pool_unspent_for_tree,
     script_key,
@@ -640,6 +641,95 @@ pub async fn boxes_by_ergo_tree(
             .await
         }
     }
+}
+
+/// Body of `boxes/proofs`.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BoxProofsBody {
+    /// At most 200 box ids.
+    #[schema(max_items = 200)]
+    box_ids: Vec<String>,
+}
+
+/// A batch proof against the state after one block.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct V1BoxProofs {
+    /// The block whose state root the proof belongs to.
+    header_id: String,
+    height: u32,
+    state_root: String,
+    /// Serialized AVL+ proof: one lookup per id, in the order of `boxes`.
+    proof: String,
+    boxes: Vec<V1BoxPresence>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct V1BoxPresence {
+    box_id: String,
+    /// Whether the box is in the UTXO set.
+    present: bool,
+}
+
+/// `POST /api/v1/boxes/proofs` — prove that boxes are, or are not, in the UTXO
+/// set. The proof is the one `POST /utxo/getBoxesBinaryProof` answers.
+#[utoipa::path(
+    post, path = "/api/v1/boxes/proofs", tag = "boxes",
+    request_body = BoxProofsBody,
+    responses(
+        (status = 200, description = "The proof, the state it belongs to and what it shows", body = V1BoxProofs),
+        (status = 400, description = "Malformed box id", body = V1Error),
+        (status = 413, description = "More than 200 ids (too_many_ids)", body = V1Error),
+        (status = 503, description = "No UTXO set on this node (state_unavailable), chain reader unavailable; overloaded (Retry-After: 1) or shutting_down", body = V1Error),
+        (status = 504, description = "Read timed out (timeout)", body = V1Error),
+    ),
+)]
+pub async fn box_proofs(
+    State(state): State<V1State>,
+    V1Json(BoxProofsBody { box_ids }): V1Json<BoxProofsBody>,
+) -> Response {
+    let chain = match state.chain() {
+        Ok(chain) => chain.clone(),
+        Err(e) => return *e,
+    };
+    if box_ids.len() > MAX_BOX_PROOF_IDS {
+        return v1_error(
+            Reason::TooManyIds,
+            too_many(MAX_BOX_PROOF_IDS),
+            "split the request",
+        );
+    }
+    let keys: Option<Vec<_>> = box_ids
+        .iter()
+        .map(|id| parse_id32(id).filter(provable_box_id))
+        .collect();
+    let Some(keys) = keys else {
+        return invalid_box_id();
+    };
+    state
+        .blocking
+        .clone()
+        .run(ReadLane::Scan, move || match chain.prove_boxes(&keys) {
+            Ok(Some(found)) => Json(V1BoxProofs {
+                header_id: hex::encode(found.header_id),
+                height: found.height,
+                state_root: hex::encode(found.state_root),
+                proof: hex::encode(found.proof),
+                boxes: box_ids
+                    .into_iter()
+                    .zip(found.present)
+                    .map(|(box_id, present)| V1BoxPresence { box_id, present })
+                    .collect(),
+            })
+            .into_response(),
+            Ok(None) => v1_error(
+                Reason::StateUnavailable,
+                "this node has no UTXO set",
+                "it runs in digest mode, or its state is not there yet",
+            ),
+            Err(error) => super::chain::chain_read_failed(error),
+        })
+        .await
 }
 
 #[utoipa::path(

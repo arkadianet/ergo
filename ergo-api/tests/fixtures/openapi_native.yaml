@@ -532,6 +532,51 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/V1Error'
+  /api/v1/boxes/proofs:
+    post:
+      tags:
+      - boxes
+      summary: |-
+        `POST /api/v1/boxes/proofs` — prove that boxes are, or are not, in the UTXO
+        set. The proof is the one `POST /utxo/getBoxesBinaryProof` answers.
+      operationId: box_proofs
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BoxProofsBody'
+        required: true
+      responses:
+        '200':
+          description: The proof, the state it belongs to and what it shows
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1BoxProofs'
+        '400':
+          description: Malformed box id
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1Error'
+        '413':
+          description: More than 200 ids (too_many_ids)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1Error'
+        '503':
+          description: 'No UTXO set on this node (state_unavailable), chain reader unavailable; overloaded (Retry-After: 1) or shutting_down'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1Error'
+        '504':
+          description: Read timed out (timeout)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1Error'
   /api/v1/boxes/storage-rent:
     get:
       tags:
@@ -6054,6 +6099,19 @@ components:
           format: int64
           minimum: 0
       additionalProperties: false
+    BoxProofsBody:
+      type: object
+      description: Body of `boxes/proofs`.
+      required:
+      - box_ids
+      properties:
+        box_ids:
+          type: array
+          items:
+            type: string
+          description: At most 200 box ids.
+          maxItems: 200
+      additionalProperties: false
     BuildBody:
       type: object
       required:
@@ -10116,6 +10174,43 @@ components:
           type:
           - string
           - 'null'
+    V1BoxPresence:
+      type: object
+      required:
+      - box_id
+      - present
+      properties:
+        box_id:
+          type: string
+        present:
+          type: boolean
+          description: Whether the box is in the UTXO set.
+    V1BoxProofs:
+      type: object
+      description: A batch proof against the state after one block.
+      required:
+      - header_id
+      - height
+      - state_root
+      - proof
+      - boxes
+      properties:
+        boxes:
+          type: array
+          items:
+            $ref: '#/components/schemas/V1BoxPresence'
+        header_id:
+          type: string
+          description: The block whose state root the proof belongs to.
+        height:
+          type: integer
+          format: int32
+          minimum: 0
+        proof:
+          type: string
+          description: 'Serialized AVL+ proof: one lookup per id, in the order of `boxes`.'
+        state_root:
+          type: string
     V1Error:
       type: object
       description: |-

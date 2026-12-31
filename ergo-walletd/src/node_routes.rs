@@ -159,6 +159,7 @@ pub const PASSED_ON: &[PassedOn] = &[
     get("/utxo/byId/{boxId}"),
     get("/utxo/byIdBinary/{boxId}"),
     get("/utxo/genesis"),
+    post("/utxo/getBoxesBinaryProof", ORDINARY),
     get("/utxo/getSnapshotsInfo"),
     get("/utxo/withPool/byId/{boxId}"),
     get("/utxo/withPool/byIdBinary/{boxId}"),
@@ -193,13 +194,15 @@ const REQUEST_HEADERS: [HeaderName; 3] = [
 ];
 
 /// Headers of the node's answer the client sees.
-const ANSWER_HEADERS: [HeaderName; 6] = [
+const ANSWER_HEADERS: [HeaderName; 7] = [
     header::CONTENT_TYPE,
     header::CONTENT_ENCODING,
     header::CACHE_CONTROL,
     header::ETAG,
     header::RETRY_AFTER,
     header::VARY,
+    // The block a box proof belongs to.
+    HeaderName::from_static("x-ergo-header-id"),
 ];
 
 /// Bounds on the passed-on requests as a whole and on each of them.

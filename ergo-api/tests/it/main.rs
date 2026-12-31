@@ -19,6 +19,7 @@ mod blocks_id_parity;
 mod blocks_modifier_parity;
 mod blocks_proof_for_tx_parity;
 mod boundary;
+mod box_proof_routes;
 mod compat_blocks_submit_route;
 mod compat_submit_routes;
 mod dashboard_assets;

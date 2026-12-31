@@ -99,6 +99,8 @@ fn plan(route: &str, params: &Params, header_tip: impl FnOnce() -> u32) -> Plan 
             by_ids(ROWS_PER_BLOCK, ReadLane::Scan)
         }
         "/blockchain/tokens" | "/utxo/withPool/byIds" => by_ids(1, ReadLane::Point),
+        // The path to a box and its bytes, both in hex.
+        "/utxo/getBoxesBinaryProof" => by_ids(2, ReadLane::Scan),
         "/blocks/{header_id}"
         | "/blocks/{header_id}/transactions"
         | "/blocks/modifier/{modifier_id}" => plan(HeavyRead, 0, None),
@@ -511,6 +513,14 @@ mod tests {
         assert_eq!(text(first).await, "600");
         let second = call(&app, REMOTE, post()).await;
         assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[test]
+    fn a_box_proof_costs_by_the_ids_it_proves() {
+        let plan = plan_for("/utxo/getBoxesBinaryProof", &[]);
+        assert_eq!(plan.class, RouteClass::HeavyRead);
+        assert_eq!(plan.rows_per_body_id, 2);
+        assert!(matches!(plan.lane, Some(ReadLane::Scan)));
     }
 
     #[tokio::test]

@@ -665,7 +665,7 @@ async fn canonical_family_inventories_are_bidirectional_and_fully_mounted() {
             .lines()
             .count()
     );
-    assert_eq!(inventory.scala.len(), 97);
+    assert_eq!(inventory.scala.len(), 98);
     assert!(inventory.rust.is_disjoint(&inventory.scala));
 
     let app = app.layer(axum::middleware::from_fn(mark_matched_route));

@@ -38,6 +38,7 @@ use crate::blockchain::BlockchainState;
 use crate::compat::handlers::{
     utxo_box_by_id_handler as scala_utxo_box_by_id_handler,
     utxo_box_bytes_by_id_handler as scala_utxo_box_bytes_by_id_handler,
+    utxo_boxes_binary_proof_handler as scala_utxo_boxes_binary_proof_handler,
     utxo_genesis_handler as scala_utxo_genesis_handler,
     utxo_with_pool_box_by_id_handler as scala_utxo_with_pool_box_by_id_handler,
     utxo_with_pool_box_bytes_by_id_handler as scala_utxo_with_pool_box_bytes_by_id_handler,
@@ -129,7 +130,7 @@ pub struct ServerCtx {
     /// pending an oracle capture). Public like the rest of `/emission`.
     pub emission_scripts: Option<Arc<crate::emission::EmissionScriptsJson>>,
     /// Whether the node's state backend retains UTXO box bytes. When
-    /// `true` (default — Mode 1 UTXO backend), the seven `/utxo/*`
+    /// `true` (default — Mode 1 UTXO backend), the eight `/utxo/*`
     /// routes mount the real handlers. When `false` (Mode 5 digest
     /// backend), the routes are replaced with a `503 Service
     /// Unavailable` carrying Scala's "lookup not supported in this
@@ -417,7 +418,7 @@ pub async fn serve(
     Ok((actual, handle))
 }
 
-/// Handler mounted in place of the seven live `/utxo/*` Scala-compat
+/// Handler mounted in place of the eight live `/utxo/*` Scala-compat
 /// handlers whenever the node's state backend does not retain UTXO
 /// box bytes. Returns `503 Service Unavailable` with a JSON body
 /// describing the limitation. Mounted by
@@ -461,7 +462,7 @@ async fn scala_utxo_snapshots_info_handler(
 
 /// Build the Scala-compat `/utxo/*` subtree, typed to match the
 /// surrounding Scala-compat router's state. When the state backend
-/// retains UTXO box bytes (Mode 1), mount the seven live handlers.
+/// retains UTXO box bytes (Mode 1), mount the eight live handlers.
 /// When it does not (Mode 5 digest backend), mount the same
 /// path+method shapes with the 503 handler, which takes no state and
 /// so sits in the same `Router<Arc<dyn NodeChainQuery>>` shape and
@@ -488,11 +489,15 @@ fn scala_utxo_subtree(utxo_reads_supported: bool) -> Router<Arc<dyn NodeChainQue
                 post(scala_utxo_with_pool_boxes_by_ids_handler),
             )
             .route(
+                "/utxo/getBoxesBinaryProof",
+                post(scala_utxo_boxes_binary_proof_handler),
+            )
+            .route(
                 "/utxo/getSnapshotsInfo",
                 get(scala_utxo_snapshots_info_handler),
             )
     } else {
-        // Mount the SAME seven path+method shapes the live router
+        // Mount the SAME eight path+method shapes the live router
         // mounts, but with the 503 handler. This keeps Scala-compat
         // behavior intact for the surface that doesn't exist under
         // the digest backend — unknown paths still get axum's
@@ -518,6 +523,10 @@ fn scala_utxo_subtree(utxo_reads_supported: bool) -> Router<Arc<dyn NodeChainQue
             )
             .route(
                 "/utxo/withPool/byIds",
+                post(utxo_lookup_unsupported_in_digest_mode),
+            )
+            .route(
+                "/utxo/getBoxesBinaryProof",
                 post(utxo_lookup_unsupported_in_digest_mode),
             )
             // getSnapshotsInfo needs no box store, but the digest arm

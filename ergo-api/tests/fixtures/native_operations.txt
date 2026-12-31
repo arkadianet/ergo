@@ -70,6 +70,7 @@ patch /api/v1/node/config
 patch /api/v1/webhooks/{webhook_id}
 post /api/v1/boxes/by-ergo-tree
 post /api/v1/boxes/decode
+post /api/v1/boxes/proofs
 post /api/v1/chain/blocks/by-ids
 post /api/v1/mining/candidate-with-txs
 post /api/v1/mining/private-transactions

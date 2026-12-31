@@ -91,6 +91,7 @@ get /utils/seed/{length}
 get /utxo/byId/{boxId}
 get /utxo/byIdBinary/{boxId}
 get /utxo/genesis
+post /utxo/getBoxesBinaryProof
 get /utxo/getSnapshotsInfo
 get /utxo/withPool/byId/{boxId}
 get /utxo/withPool/byIdBinary/{boxId}

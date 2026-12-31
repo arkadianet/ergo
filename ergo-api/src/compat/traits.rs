@@ -780,6 +780,27 @@ pub trait NodeChainQuery: Send + Sync {
     fn utxo_with_pool_boxes_by_ids(&self, _box_ids_hex: &[String]) -> Vec<ScalaOutput> {
         Vec::new()
     }
+
+    /// `POST /utxo/getBoxesBinaryProof` — prove for each id that its box is,
+    /// or is not, in the committed UTXO set, all against one state. `None`
+    /// when the node holds no UTXO set. The caller bounds the number of ids
+    /// and refuses those [`crate::batch_ids::provable_box_id`] refuses.
+    fn prove_boxes(&self, _box_ids: &[[u8; 32]]) -> Result<Option<BoxProof>, ChainReadError> {
+        Ok(None)
+    }
+}
+
+/// A batch proof that boxes are, or are not, in the UTXO set of one block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoxProof {
+    /// The last applied block; `state_root` is the one in its header.
+    pub header_id: [u8; 32],
+    pub height: u32,
+    pub state_root: [u8; 33],
+    /// Lookups of the ids in the order of the request, repeated ones included.
+    pub proof: Vec<u8>,
+    /// For each id of the request, whether the box is there.
+    pub present: Vec<bool>,
 }
 
 /// `/utxo/byIdBinary` envelope: `{boxId, bytes}`. The `bytes` field is

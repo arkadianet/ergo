@@ -454,8 +454,8 @@ weights apply to both. An empty bucket answers `429` with `Retry-After`.
 On the Scala-compatible routes, lookups are cheap reads, paged and header-range
 reads are heavy reads, and transaction submission, checks and script compilation
 are compute. A read that returns many rows also pays one token per 64 rows it asks
-for: a header, box or token is one row, a resolved transaction eight, a full block
-64. A 16,384-header `/blocks/chainSlice` therefore costs 260 tokens. No request
+for: a header, box or token is one row, a box to prove two, a resolved transaction
+eight, a full block 64. A 16,384-header `/blocks/chainSlice` therefore costs 260 tokens. No request
 costs more than a full bucket.
 
 Not charged on those routes: loopback clients, a reverse proxy included (unless
@@ -501,7 +501,7 @@ timeout or a disconnect: it retains its slot until execution finishes, and
 shutdown drains accepted jobs. Point and scan read lanes use
 sixteen/four running jobs and sixty-four/sixteen waiting jobs respectively.
 The Scala-compatible routes have their own lanes: sixteen indexer lookups and
-eight paged, header-range or full-block batch reads run at once, up to 1,024 of
+eight paged, header-range, full-block batch or box-proof reads run at once, up to 1,024 of
 each wait at most ten seconds, and a read that takes over thirty seconds answers
 `504`.
 These resource limits are code defaults rather than TOML keys.
@@ -544,6 +544,10 @@ are code defaults rather than TOML keys.
 | `POST /blockchain/tokens` | 1000 |
 | `POST /utxo/withPool/byIds` | 1000 |
 | `POST /api/v1/chain/blocks/by-ids` | 200 (unchanged; repeated ids now answered once) |
+
+Box proofs (`POST /utxo/getBoxesBinaryProof` and `POST /api/v1/boxes/proofs`)
+take 200 ids. Repeated ids count and stay in the proof, because a client checks
+it by looking up exactly the ids it asked for.
 
 ### Security notes for the API
 

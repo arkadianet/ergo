@@ -1340,6 +1340,38 @@ impl NodeChainQuery for ScalaCompatBridge {
             .filter_map(|id| self.utxo_with_pool_box_by_id(id))
             .collect()
     }
+
+    fn prove_boxes(
+        &self,
+        box_ids: &[[u8; 32]],
+    ) -> Result<Option<ergo_api::compat::traits::BoxProof>, ChainReadError> {
+        if self.static_cfg.state_type != crate::config::StateType::Utxo {
+            return Ok(None);
+        }
+        let unavailable = |e| ChainReadError::Unavailable(format!("box proof: {e}"));
+        // One read transaction: the proof, its root and its block belong
+        // together, and blocks go on being applied beside it.
+        let Some(state) = self
+            .store_reader
+            .committed_snapshot()
+            .map_err(unavailable)?
+        else {
+            return Ok(None);
+        };
+        let proof = state.prove_boxes(box_ids).map_err(unavailable)?;
+        let present = box_ids
+            .iter()
+            .map(|id| Ok(state.lookup_box(id)?.is_some()))
+            .collect::<Result<_, _>>()
+            .map_err(unavailable)?;
+        Ok(Some(ergo_api::compat::traits::BoxProof {
+            header_id: state.best_full_block_id(),
+            height: state.best_full_block_height(),
+            state_root: *state.state_root().as_bytes(),
+            proof,
+            present,
+        }))
+    }
 }
 
 /// Project an internal `ApiPeer` (operator-surface DTO) into the Scala

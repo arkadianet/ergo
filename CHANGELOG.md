@@ -32,6 +32,7 @@ The node's own routes outside `/api/v1` did not change.
 ### Added
 
 - **One address for applications written for the Scala node.** With `[api] serve_node_api = true`, `ergo-walletd` also answers the node's public Scala-compatible routes by passing them on to `node_url`: public reads, and sending and checking transactions. It is off by default, because these routes need no `api_key`. See [wallet extraction](docs/wallet-extraction.md#one-address-for-applications-written-for-the-scala-node).
+- **`POST /utxo/getBoxesBinaryProof`** proves to a light wallet that boxes are, or are not, in the UTXO set, as the Scala node does; the response header `X-Ergo-Header-Id` names the block whose state root the proof belongs to. `POST /api/v1/boxes/proofs` answers the same with the block in the body. Both take at most 200 ids.
 - **`GET /api/v1/boxes/storage-rent`** lists boxes whose storage rent matures in a range of heights. The three `/blockchain/storageRent` addresses still work.
 
 ### Changed

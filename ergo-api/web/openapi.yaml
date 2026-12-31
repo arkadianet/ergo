@@ -25,11 +25,6 @@ info:
       decode-only `/script/addressToTree` and `/script/addressToBytes`
       routes are mounted too.)
 
-    **UTXO:**
-
-    - `POST /utxo/getBoxesBinaryProof` — batch AD-proof for a set of
-      box ids; not mounted.
-
     (The unconfirmed box lookups
     `GET /transactions/unconfirmed/{inputs,outputs}/byBoxId/{boxId}`,
     `POST /transactions/unconfirmed/outputs/{byErgoTree,byRegisters}` and
@@ -6023,9 +6018,13 @@ paths:
 
   /utxo/getBoxesBinaryProof:
     post:
-      security:
-        -  ApiKeyAuth: []
       summary: Get serialized batch proof for given set of boxes
+      description: |
+        Proves for each box id that the box is, or is not, in the UTXO set
+        after one block. The proof holds one lookup per id, in the order of the
+        list and with repeated ids; an empty list gives a proof of the root
+        alone. It verifies against the `stateRoot` of the block that the
+        response header `X-Ergo-Header-Id` names. At most 200 ids.
       operationId: getBoxesBinaryProof
       tags:
         - utxo
@@ -6035,17 +6034,29 @@ paths:
           application/json:
             schema:
               type: array
+              maxItems: 200
               items:
                 $ref: '#/components/schemas/TransactionBoxId'
       responses:
         '200':
           description: Serialized batch proof
+          headers:
+            X-Ergo-Header-Id:
+              description: Id of the block whose state root the proof belongs to
+              schema:
+                type: string
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/SerializedAdProof'
         '400':
-          description: Prove error
+          description: Not a list of box ids, or more than 200
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '503':
+          description: The node keeps no UTXO set (stateType=digest), or has none yet
           content:
             application/json:
               schema:

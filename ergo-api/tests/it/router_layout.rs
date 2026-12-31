@@ -2494,7 +2494,7 @@ async fn utxo_with_pool_by_ids_404s_when_compat_disabled() {
 // ---- /utxo/* mode-aware predicate (Mode 5 digest backend) ----------
 
 /// Build the compat app with the digest backend's
-/// `utxo_reads_supported = false`. The seven `/utxo/*` Scala routes
+/// `utxo_reads_supported = false`. The eight `/utxo/*` Scala routes
 /// are replaced with a single wildcard returning
 /// 503 + Scala-parity body.
 fn build_compat_app_digest_backend() -> axum::Router {
@@ -2555,6 +2555,15 @@ async fn utxo_with_pool_by_ids_returns_503_under_digest_backend() {
     .await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(v.get("error").and_then(|x| x.as_u64()), Some(503));
+}
+
+#[tokio::test]
+async fn utxo_box_proofs_return_503_under_digest_backend() {
+    let path = "/utxo/getBoxesBinaryProof";
+    let body = serde_json::json!([]);
+    let (s, v) = json_post(build_compat_app_digest_backend(), path, &body).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(v["error"], 503);
 }
 
 #[tokio::test]

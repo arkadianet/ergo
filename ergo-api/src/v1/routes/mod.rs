@@ -430,6 +430,7 @@ pub fn v1_router(state: V1State, governor: Arc<Governor>) -> Router {
             "/api/v1/boxes/by-ergo-tree",
             post(boxes::boxes_by_ergo_tree),
         )
+        .route("/api/v1/boxes/proofs", post(boxes::box_proofs))
         .route(
             "/api/v1/boxes/by-template/{template_hash}",
             get(boxes::boxes_by_template),
