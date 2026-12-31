@@ -46,6 +46,13 @@ impl StateStore {
         self.ad_proof_removal.enabled = remove_expired;
     }
 
+    /// First height the background proof-removal pass has not checked yet.
+    /// Consumers of stored section sizes must account for the actual sweep,
+    /// which can take many ticks to reach the configured retention boundary.
+    pub fn ad_proof_scan_position(&self) -> u32 {
+        self.ad_proof_removal.next.unwrap_or(1)
+    }
+
     /// Lowest height whose AD proof is kept, `None` when none is.
     fn lowest_kept_ad_proof(&self) -> Option<u32> {
         let length = self.ad_proofs_suffix_length?;

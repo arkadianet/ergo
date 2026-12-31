@@ -122,6 +122,53 @@ fn node_without_ad_proofs_mines_serves_and_answers_without_them() {
 }
 
 #[test]
+fn recent_block_sizes_follow_the_removal_of_ad_proofs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut state, handle) = named_devnet_node(dir.path(), "sizes");
+    let blocks: Vec<_> = (0..4)
+        .map(|_| mine_and_apply(&mut state, &handle))
+        .collect();
+    let proof_len = |state: &NodeState, height: usize| {
+        let proof = ad_proof_section(state, blocks[height - 1]);
+        state
+            .store
+            .get_block_section(&proof)
+            .unwrap()
+            .unwrap()
+            .len() as u64
+    };
+    let sizes = |state: &NodeState| {
+        state
+            .recent_blocks_cache
+            .as_ref()
+            .unwrap()
+            .blocks
+            .iter()
+            .map(|b| (b.height, b.size_bytes))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    handle_sync_tick_at(&mut state, Instant::now());
+    let before = sizes(&state);
+    let proofs: Vec<_> = (1..=4).map(|h| proof_len(&state, h)).collect();
+    assert!(proofs.iter().all(|n| *n > 0));
+    set_suffix(&mut state, Some(1));
+    // Proofs at heights 1 and 2 leave the store without the tip moving.
+    handle_sync_tick_at(&mut state, Instant::now());
+    let same_tip = sizes(&state);
+    for h in 1..=4 {
+        let removed = if h < 3 { proofs[h as usize - 1] } else { 0 };
+        assert_eq!(same_tip[&h], before[&h] - removed, "height {h}");
+    }
+    // A new tip normally reuses its ancestors. Height 3 just lost its proof.
+    mine_and_apply(&mut state, &handle);
+    handle_sync_tick_at(&mut state, Instant::now());
+    let advanced = sizes(&state);
+    assert_eq!(advanced[&3], before[&3] - proofs[2]);
+    assert_eq!(advanced[&4], before[&4]);
+    assert_eq!(advanced[&2], same_tip[&2]);
+}
+
+#[test]
 fn ad_proofs_that_leave_the_suffix_are_removed_by_the_sync_tick() {
     let dir = tempfile::tempdir().unwrap();
     let (mut state, handle) = named_devnet_node(dir.path(), "node");

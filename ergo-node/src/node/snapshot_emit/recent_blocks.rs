@@ -18,26 +18,11 @@ use crate::snapshot::RecentBlocksCache;
 /// bound on the chain walk that builds it.
 const RECENT_BLOCKS_CAP: usize = 32;
 
-/// Return the recent-blocks tail for `tip_id`, reusing the cached `Arc`
-/// when the full-block tip is unchanged.
-///
-/// Walking the full-block ancestor chain (header parse + section reads)
-/// is too heavy to redo on every `sync_tick`; the tail only changes when
-/// the full-block tip advances, so we recompute only when `tip_id` differs
-/// from the cached entry and otherwise hand back the cached allocation.
-/// On a changed tip, reuse observations for immutable ancestors by header ID;
-/// only newly encountered canonical blocks require section parsing and sizing.
-/// Takes the cache and store as separate borrows (disjoint `NodeState`
-/// fields) so the call site can hold a `&mut` to the cache without aliasing
-/// the rest of `state`.
-///
-/// Caching keyed on `tip_id` alone (no per-tick section re-validation) is
-/// sound because a *committed* block is immutable: its header and sections
-/// never change once written, so a tail that was contiguous when cached stays
-/// correct until the tip advances. Re-reading all 32 sections every tick to
-/// detect post-commit corruption would reintroduce exactly the hot-path cost
-/// this cache exists to avoid; such corruption is an apply-path fault, not a
-/// dashboard concern.
+/// Return the recent-blocks tail. The block id fixes its contents, but
+/// `size_bytes` counts only sections still on disk. A configured proof suffix
+/// can cause the background sweep to remove a proof between two ticks, even
+/// at an unchanged tip. Remeasure only blocks the sweep has passed since
+/// their last observation. The usual tick does no section reads.
 ///
 /// `tip_id`/`tip_height` are the *committed* full-block tip (the caller reads
 /// it from `ChainStoreReader::committed_tip`), whose sections are durably
@@ -57,14 +42,25 @@ pub(super) fn recent_blocks_for_tip(
     tip_height: u32,
     network: NetworkPrefix,
 ) -> Arc<Vec<ApiRecentBlock>> {
+    let proof_scan = store.as_utxo().map_or(1, |s| s.ad_proof_scan_position());
+    let mut swept = 0..0;
     if let Some(c) = cache {
-        if c.tip_id == tip_id {
+        // A rollback can rewind the scan. In that case take a fresh reading.
+        swept = if proof_scan < c.proof_scan {
+            0..u32::MAX
+        } else {
+            c.proof_scan..proof_scan
+        };
+        if c.tip_id == tip_id
+            && (swept.is_empty() || !c.blocks.iter().any(|block| swept.contains(&block.height)))
+        {
+            c.proof_scan = proof_scan;
             return c.blocks.clone();
         }
     }
     let previous = cache.as_ref().map_or(&[][..], |c| c.blocks.as_slice());
     let blocks = Arc::new(build_recent_blocks_reusing(
-        store, tip_id, tip_height, network, previous,
+        store, tip_id, tip_height, network, previous, swept,
     ));
     // Contiguous-from-tip: `blocks[i]` must be height `tip_height - i`. This
     // implies the tip itself was emitted (i = 0) and that no ancestor inside
@@ -78,6 +74,7 @@ pub(super) fn recent_blocks_for_tip(
     if contiguous {
         *cache = Some(RecentBlocksCache {
             tip_id,
+            proof_scan,
             blocks: blocks.clone(),
         });
     }
@@ -88,7 +85,7 @@ pub(super) fn recent_blocks_for_tip(
 /// committed (tip-cached) recent-blocks tail.
 ///
 /// The tip-keyed `recent_blocks` cache holds committed-state only — its
-/// `Arc` is reused across ticks until the full-block tip advances. The
+/// `Arc` is reused until the full-block tip advances or a proof expires. The
 /// first deliverer of a block, by contrast, is a live P2P observation
 /// that can be recorded AFTER the tip was cached, so it is merged in here
 /// at serve-build time rather than baked into the cache (which would pin a
@@ -174,6 +171,7 @@ fn build_recent_blocks_reusing(
     tip_height: u32,
     network: NetworkPrefix,
     previous: &[ApiRecentBlock],
+    swept: std::ops::Range<u32>,
 ) -> Vec<ApiRecentBlock> {
     let mut out = Vec::new();
     if tip_height == 0 || store.as_utxo().is_none() {
@@ -216,7 +214,11 @@ fn build_recent_blocks_reusing(
         };
         let parent = *header.parent_id.as_bytes();
         let id_hex = hex::encode(id);
-        if let Some(cached) = previous.iter().find(|block| block.header_id == id_hex) {
+        if let Some(cached) = previous
+            .iter()
+            .find(|block| block.header_id == id_hex)
+            .filter(|_| !swept.contains(&height))
+        {
             out.push(cached.clone());
         } else if let Some(block) =
             try_recent_block(&sections, &id, height, &header, header_bytes.len(), network)
@@ -242,7 +244,7 @@ fn build_recent_blocks(
     tip_height: u32,
     network: NetworkPrefix,
 ) -> Vec<ApiRecentBlock> {
-    build_recent_blocks_reusing(store, tip_id, tip_height, network, &[])
+    build_recent_blocks_reusing(store, tip_id, tip_height, network, &[], 0..0)
 }
 
 /// Build one recent-blocks entry from a parsed header plus its on-disk
