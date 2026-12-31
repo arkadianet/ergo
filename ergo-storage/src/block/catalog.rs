@@ -65,7 +65,7 @@ pub struct FileInfo {
 }
 
 impl FileInfo {
-    fn check(self) -> Result<()> {
+    pub(super) fn check(self) -> Result<()> {
         if !(PAGE as u32..=MAX_FILE_DATA).contains(&self.end)
             || self
                 .seal

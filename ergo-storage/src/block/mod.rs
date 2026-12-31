@@ -6,6 +6,9 @@
 
 pub mod catalog;
 mod dictionary;
+mod file;
+#[cfg(test)]
+mod file_tests;
 mod frame;
 mod range;
 #[cfg(test)]
@@ -15,6 +18,7 @@ use std::io::Result;
 
 use crate::invalid;
 pub use dictionary::{Dictionary, MAX_DICTIONARY};
+pub use file::{ActiveFile, BlockFile};
 pub use frame::{
     Decoder, Encoder, Frame, Packed, Part, HEADER, MAX_FRAME, MAX_PARTS, MAX_RAW, MAX_STORED,
     MIN_FRAME,
