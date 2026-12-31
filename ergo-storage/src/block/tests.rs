@@ -318,7 +318,23 @@ fn independent_catalog_pins_both_streams_and_their_exact_frame_hashes() -> Resul
     for (id, val) in data["block_by_id_v1"].as_object().unwrap() {
         let key = hex::decode(id).unwrap().try_into().unwrap();
         let entry = ById::decode(key, &binary(val))?;
-        assert_eq!(entry, ById::Deleted);
+        if key == [0xff; 32] {
+            assert_eq!(entry, ById::Deleted);
+        } else {
+            let ById::Present { section, frames } = &entry else {
+                panic!("expected split section");
+            };
+            let dict = dictionary();
+            let mut decoder = Decoder::new(&dict)?;
+            assert_eq!(frames.len(), 2);
+            let mut request = Assembly::whole(*section, 374)?;
+            for f in frames {
+                let bytes = &BODY[f.offset as usize..(f.offset + f.length) as usize];
+                assert_eq!(hash(bytes), f.hash);
+                assert!(request.add(&decoder.decode(Stream::Body, bytes)?)?);
+            }
+            assert_eq!(request.finish()?.len(), 374);
+        }
         assert_eq!(entry.encode()?, binary(val));
     }
     Ok(())
@@ -380,5 +396,40 @@ fn bad_catalog_rows_cannot_drive_allocation_or_read_past_a_pinned_end() -> Resul
     }
     .encode()
     .is_err());
+    Ok(())
+}
+
+#[test]
+fn decoder_needs_the_embedded_dictionary_and_validates_every_copy() -> Result<()> {
+    let data = include_bytes!("../../../test-vectors/storage-v1/two-lanes.blk");
+    let file = decoder_bytes(data)?;
+    let dict = Dictionary::load(&file, Stream::Body, 3, dictionary().hash())?;
+    Seal::new(65, hash(data))?.verify(&file)?;
+    let mut decoder = Decoder::new(&dict)?;
+    let start = 4096 + Frame::encoded_len(Stream::Body, &data[4096..])?;
+    assert_eq!(start, 262228);
+    let frame = &data[start..start + 100];
+    let parsed = decoder.decode(Stream::Body, frame)?;
+    assert_eq!(parsed.pieces().next().unwrap().1, &data[64..192]);
+    let wrong = Dictionary::new(vec![0; 128].into_boxed_slice())?;
+    assert!(Decoder::new(&wrong)?.decode(Stream::Body, frame).is_err());
+    assert!(wrong.verify_copy(&file, Stream::Body, 3).is_err());
+    Ok(())
+}
+
+#[test]
+fn one_reference_per_section_in_a_frame() -> Result<()> {
+    let dict = dictionary();
+    let mut encoder = Encoder::new(&dict, Stream::Body, MAX_RAW)?;
+    for _ in 0..2 {
+        encoder.push([1; 32], 108, 1, b"abc", &mut |_| Ok(()))?;
+    }
+    assert!(encoder.flush(&mut |_| Ok(())).is_err());
+    let mut duplicate = BODY[4328..4732].to_vec();
+    duplicate.copy_within(32..64, 84);
+    update_check(&mut duplicate);
+    assert!(Decoder::new(&dict)?
+        .decode(Stream::Body, &duplicate)
+        .is_err());
     Ok(())
 }

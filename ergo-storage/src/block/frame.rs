@@ -63,10 +63,18 @@ impl Part {
     }
 }
 
-fn bounds(parts: &[Part]) -> (u32, u32) {
-    parts.iter().fold((u32::MAX, 0), |(a, b), p| {
-        (a.min(p.section.height), b.max(p.section.height))
-    })
+fn bounds(parts: &[Part]) -> Result<(u32, u32)> {
+    let mut first = u32::MAX;
+    let mut last = 0;
+    let mut ids = std::collections::HashSet::new();
+    for part in parts {
+        if parts.len() > 1 && !ids.insert(&part.section.id) {
+            return Err(invalid("duplicate section ID in one block frame"));
+        }
+        first = first.min(part.section.height);
+        last = last.max(part.section.height);
+    }
+    Ok((first, last))
 }
 
 fn frame_crc(bytes: &[u8]) -> u32 {
@@ -158,7 +166,7 @@ impl Encoder {
         if self.parts.is_empty() {
             return Ok(());
         }
-        let (first, last) = bounds(&self.parts);
+        let (first, last) = bounds(&self.parts)?;
         let compressed = self.compressor.compress(&self.plain)?;
         let (codec, stored) = if compressed.len() < self.plain.len() {
             (1, &compressed)
@@ -299,7 +307,7 @@ impl<'a> Decoder<'a> {
             position += part.length;
             parts.push(part);
         }
-        if position as usize != h.raw || bounds(&parts) != (h.first, h.last) {
+        if position as usize != h.raw || bounds(&parts)? != (h.first, h.last) {
             return Err(invalid("block frame table disagrees with header"));
         }
         let stored = c.take(h.stored)?;
