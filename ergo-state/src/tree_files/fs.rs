@@ -120,6 +120,7 @@ pub(super) fn create_dir(path: &Path) -> Result<()> {
     }
     change!(path, Op::CreateDir(path.into()), {
         let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder.create(path)
