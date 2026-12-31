@@ -1,13 +1,29 @@
 //! For tests that build or damage a tree by hand.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 use redb::Database;
 
 use super::{BlockState, TreeFiles};
 use crate::avl::arena::CachedDiskArena;
 use crate::avl::node::{AvlNode, NodeId};
+
+/// Files that no store holds, with their databases.
+static HELD: Mutex<Vec<(Weak<Database>, Arc<TreeFiles>)>> = Mutex::new(Vec::new());
+
+fn attach(db: &Arc<Database>, files: &Arc<TreeFiles>) {
+    crate::redb_util::attach_tree_files(db, files);
+    let mut held = HELD.lock().unwrap();
+    held.retain(|(db, _)| db.strong_count() > 0);
+    held.push((Arc::downgrade(db), Arc::clone(files)));
+}
+
+/// Keep the tree of an open store for a test that goes on with only the
+/// database.
+pub fn hold(db: &Arc<Database>) {
+    attach(db, &files_of(db));
+}
 
 /// Give a database without a state an empty tree.
 pub fn new_tree(db: &Arc<Database>, path: &Path) -> Arc<TreeFiles> {
@@ -21,7 +37,7 @@ pub fn new_tree(db: &Arc<Database>, path: &Path) -> Arc<TreeFiles> {
     files
         .replace(crate::begin_write_qr(db).unwrap(), tree)
         .unwrap();
-    crate::redb_util::attach_tree_files(db, &files);
+    attach(db, &files);
     files
 }
 
@@ -143,6 +159,6 @@ pub fn open_database(path: &Path) -> Arc<Database> {
     let db = Arc::new(Database::open(path).unwrap());
     let row = super::TreeRow::read(&db.begin_read().unwrap()).unwrap();
     let files = Arc::new(TreeFiles::open(path, row, None).unwrap());
-    crate::redb_util::attach_tree_files(&db, &files);
+    attach(&db, &files);
     db
 }

@@ -46,6 +46,7 @@ fn fixture_of(boxes: &[([u8; 32], Vec<u8>)], height: u32) -> (tempfile::TempDir,
     let mut store = StateStore::open(&dir.path().join("state.redb")).unwrap();
     store.initialize_genesis(boxes).unwrap();
     let db = store.db_arc();
+    testing::hold(&db);
     drop(store);
     if height > 0 {
         crate::maintenance::test_set_tip(&db, height);

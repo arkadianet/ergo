@@ -11,10 +11,10 @@
 //! first ids is in memory (12 bytes for about 27 nodes).
 
 use std::fs::File;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use super::{damaged, io_error, read_exact_at, StoreId, TreeTip, FORMAT_VERSION, TIP_LEN};
+use super::fs::{self, read_exact_at};
+use super::{damaged, io_error, StoreId, TreeTip, FORMAT_VERSION, TIP_LEN};
 use crate::store::StateError;
 
 pub(super) const PAGE: usize = 4096;
@@ -45,6 +45,8 @@ pub(crate) struct BaseWriter<'a> {
     file: File,
     path: PathBuf,
     out: Vec<u8>,
+    /// Where `out` goes in the file.
+    offset: u64,
     not_synced: usize,
     sync: bool,
     progress: Progress<'a>,
@@ -80,6 +82,7 @@ impl<'a> BaseWriter<'a> {
             file,
             path: path.to_path_buf(),
             out: header,
+            offset: 0,
             not_synced: 0,
             sync,
             progress,
@@ -150,12 +153,13 @@ impl<'a> BaseWriter<'a> {
 
     fn write_out(&mut self) -> Result<(), StateError> {
         let failed = |error| io_error(&self.path, "write", error);
-        self.file.write_all(&self.out).map_err(failed)?;
+        fs::write_all_at(&self.file, &self.path, &self.out, self.offset).map_err(failed)?;
+        self.offset += self.out.len() as u64;
         self.not_synced += self.out.len();
         self.out.clear();
         if self.not_synced >= SYNC_BYTES {
             if self.sync {
-                self.file.sync_data().map_err(failed)?;
+                fs::sync_data(&self.file, &self.path).map_err(failed)?;
             }
             self.not_synced = 0;
             (self.progress)()?;
@@ -188,8 +192,7 @@ impl<'a> BaseWriter<'a> {
         self.out = index;
         self.write_out()?;
         if self.sync {
-            self.file
-                .sync_all()
+            fs::sync(&self.file, &self.path)
                 .map_err(|error| io_error(&self.path, "sync", error))?;
         }
         self.first_ids.shrink_to_fit();
@@ -262,8 +265,14 @@ impl Base {
             pages.push(u32_at(entry, 8));
         }
         pages.push(u32_at(&index, index.len() - 4));
-        if u64::from(*pages.last().expect("one page")) * PAGE as u64 != index_at {
-            return Err(short());
+        let grows = pages.is_sorted_by(|a, b| a < b) && first_ids.is_sorted_by(|a, b| a < b);
+        let node_count = u64_at(&footer, 16);
+        if pages[0] != 1
+            || !grows
+            || u64::from(*pages.last().expect("one page")) * PAGE as u64 != index_at
+            || node_count > index_at / ENTRY as u64
+        {
+            return Err(damaged(path, "the index of the checkpoint makes no sense"));
         }
         Ok(Self {
             file,
@@ -271,7 +280,7 @@ impl Base {
             tip,
             first_ids,
             pages,
-            node_count: u64_at(&footer, 16),
+            node_count,
         })
     }
 
@@ -296,17 +305,41 @@ impl Base {
         ))
     }
 
-    /// The nodes of a block. Its checksum has been checked, so the lengths are
-    /// what the writer put there.
-    fn nodes(bytes: &[u8]) -> impl Iterator<Item = (u64, &[u8])> {
+    /// The nodes of a block, after its checksum has been checked. Lengths that
+    /// do not fit are an error all the same.
+    fn nodes<'a>(
+        &self,
+        block: usize,
+        bytes: &'a [u8],
+    ) -> Result<impl Iterator<Item = (u64, &'a [u8])>, StateError> {
         let count = usize::from(u16::from_le_bytes([bytes[4], bytes[5]]));
-        let entries = &bytes[BLOCK_HEADER..BLOCK_HEADER + count * ENTRY];
-        let mut at = BLOCK_HEADER + count * ENTRY;
-        entries.as_chunks::<ENTRY>().0.iter().map(move |entry| {
+        let start = BLOCK_HEADER + count * ENTRY;
+        let entries = bytes
+            .get(BLOCK_HEADER..start)
+            .unwrap_or_default()
+            .as_chunks::<ENTRY>()
+            .0;
+        let len: u64 = entries.iter().map(|e| u64::from(u32_at(e, 8))).sum();
+        let ids = || entries.iter().map(|entry| u64_at(entry, 0));
+        let next = self.first_ids.get(block + 1);
+        let in_order = ids().next() == Some(self.first_ids[block])
+            && ids().is_sorted_by(|a, b| a < b)
+            && next.is_none_or(|next| ids().next_back() < Some(*next));
+        if entries.len() != count || start as u64 + len > bytes.len() as u64 || !in_order {
+            return Err(damaged(
+                &self.path,
+                format!(
+                    "the nodes at byte {} do not fit their block or its place",
+                    u64::from(self.pages[block]) * PAGE as u64
+                ),
+            ));
+        }
+        let mut at = start;
+        Ok(entries.iter().map(move |entry| {
             let start = at;
             at += u32_at(entry, 8) as usize;
             (u64_at(entry, 0), &bytes[start..at])
-        })
+        }))
     }
 
     pub fn get(&self, id: u64) -> Result<Option<Vec<u8>>, StateError> {
@@ -326,7 +359,8 @@ impl Base {
         )
         .map_err(|error| io_error(&self.path, "read", error))?;
         self.check_block(block, &bytes)?;
-        let found = Self::nodes(&bytes)
+        let found = self
+            .nodes(block, &bytes)?
             .find(|(found, _)| *found == id)
             .map(|(_, node)| node.to_vec());
         Ok(found)
@@ -353,7 +387,7 @@ impl Base {
                 let at = |page: u32| (page - start) as usize * PAGE;
                 let block_bytes = &bytes[at(self.pages[block])..at(self.pages[block + 1])];
                 self.check_block(block, block_bytes)?;
-                for (id, node) in Self::nodes(block_bytes) {
+                for (id, node) in self.nodes(block, block_bytes)? {
                     visit(id, node)?;
                 }
             }

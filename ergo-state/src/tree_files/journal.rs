@@ -14,7 +14,8 @@ use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use super::{damaged, io_error, read_exact_at, StoreId, TreeTip, FORMAT_VERSION, TIP_LEN};
+use super::fs::read_exact_at;
+use super::{damaged, io_error, StoreId, TreeTip, FORMAT_VERSION, TIP_LEN};
 use crate::store::StateError;
 
 const MAGIC: &[u8; 8] = b"ERGOJRNL";
@@ -152,6 +153,32 @@ pub(super) struct Replayed {
     pub tip: Option<TreeTip>,
 }
 
+/// The number of the record that the journal at `path` goes on from, if it has
+/// the next one. An empty journal can be left from a start of it that failed;
+/// then the one before has gone on, and this says `None`.
+pub(super) fn goes_on_from(path: &Path, id: &StoreId) -> Result<Option<u64>, StateError> {
+    let failed = |error| io_error(path, "read", error);
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(failed(error)),
+    };
+    if file.metadata().map_err(failed)?.len() < FILE_HEADER_LEN as u64 {
+        return Ok(None);
+    }
+    let mut header = [0; FILE_HEADER_LEN];
+    read_exact_at(&file, &mut header, 0).map_err(failed)?;
+    if super::check_file_header(path, &header, MAGIC, id).is_err() {
+        return Ok(None);
+    }
+    let before = u64::from_le_bytes(header[28..36].try_into().expect("8 bytes"));
+    match replay(&file, path, id, before, before.saturating_add(1), |_, _| ()) {
+        Ok(first) => Ok(first.tip.map(|_| before)),
+        Err(StateError::TreeFilesDamaged { .. }) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Read the records after number `before`, up to number `last`, which
 /// `state.redb` relies on. Whatever follows it is not read. A record that is
 /// incomplete or damaged before that is an error; the end of the file is not,
@@ -227,15 +254,22 @@ pub(super) fn replay(
         }
         let mut at = RECORD_HEADER_LEN;
         for _ in 0..count {
-            let id = u64::from_le_bytes(record[at..at + 8].try_into().expect("8 bytes"));
-            let len = u32::from_le_bytes(record[at + 8..at + 12].try_into().expect("4 bytes"));
-            if len == REMOVED {
-                change(id, Slot::GONE);
-                at += ENTRY;
-            } else {
-                change(id, Slot::new(start + at as u64, len as usize)?);
-                at += ENTRY + len as usize;
+            let entry = record[..body_end].get(at..at + ENTRY);
+            let entry = entry.ok_or_else(|| bad("has fewer nodes than it says"))?;
+            let id = u64::from_le_bytes(entry[..8].try_into().expect("8 bytes"));
+            let len = u32::from_le_bytes(entry[8..12].try_into().expect("4 bytes"));
+            let slot = match len {
+                REMOVED => Slot::GONE,
+                len => Slot::new(start + at as u64, len as usize)?,
+            };
+            at += ENTRY + slot.len();
+            if at > body_end {
+                return Err(bad("has a node that does not fit"));
             }
+            change(id, slot);
+        }
+        if at != body_end {
+            return Err(bad("has more in it than its nodes"));
         }
         replayed.end = start + len;
         replayed.tip = Some(tip);

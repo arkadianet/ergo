@@ -57,13 +57,13 @@ pub(crate) fn begin_write_deferred(db: &Database) -> Result<WriteTransaction, re
 }
 
 /// The state tree files of each open `state.redb`. Everything that has the
-/// database finds them here, and an entry ends with its database.
-static TREE_FILES: RwLock<Vec<(Weak<Database>, Arc<TreeFiles>)>> = RwLock::new(Vec::new());
+/// database finds them here, as long as its store, or a reader, holds them.
+static TREE_FILES: RwLock<Vec<(Weak<Database>, Weak<TreeFiles>)>> = RwLock::new(Vec::new());
 
 pub(crate) fn attach_tree_files(db: &Arc<Database>, files: &Arc<TreeFiles>) {
     let mut all = TREE_FILES.write().unwrap_or_else(|e| e.into_inner());
-    all.retain(|(db, _)| db.strong_count() > 0);
-    all.push((Arc::downgrade(db), Arc::clone(files)));
+    all.retain(|(db, files)| db.strong_count() > 0 && files.strong_count() > 0);
+    all.push((Arc::downgrade(db), Arc::downgrade(files)));
 }
 
 /// The state tree files that belong to `db`, if it is a `state.redb` with them.
@@ -71,7 +71,7 @@ pub(crate) fn tree_files_of(db: &Database) -> Option<Arc<TreeFiles>> {
     let all = TREE_FILES.read().unwrap_or_else(|e| e.into_inner());
     all.iter()
         .find(|(attached, _)| std::ptr::eq(attached.as_ptr(), db))
-        .map(|(_, files)| Arc::clone(files))
+        .and_then(|(_, files)| files.upgrade())
 }
 
 /// Why `db` refuses every write, if it does. redb keeps refusing them after an
@@ -225,7 +225,8 @@ pub fn open_with_repair_logging_and_cache(
 
     create_private(path).map_err(redb::StorageError::Io)?;
     let t0 = Instant::now();
-    let db = Database::builder()
+    let mut builder = Database::builder();
+    builder
         .set_cache_size(cache_bytes)
         .set_repair_callback(move |session| {
             let was_started = cb_started.swap(true, Ordering::SeqCst);
@@ -247,8 +248,14 @@ pub fn open_with_repair_logging_and_cache(
                     "redb repair progress",
                 );
             }
-        })
-        .create(path)?;
+        });
+    #[cfg(test)]
+    let db = match crate::tree_files::recording_backend(path) {
+        Some(backend) => builder.create_with_backend(backend)?,
+        None => builder.create(path)?,
+    };
+    #[cfg(not(test))]
+    let db = builder.create(path)?;
     crate::storage_observability::database_opened(path);
 
     if repair_started.load(Ordering::SeqCst) {
