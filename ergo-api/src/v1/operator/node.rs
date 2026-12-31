@@ -1,8 +1,7 @@
-//! `node/*` handlers. Reads (T0) reuse
-//! [`NodeReadState`](crate::traits::NodeReadState) verbatim (its DTOs are
-//! already snake_case, no reshape); `shutdown` (T2) reuses
-//! [`NodeAdmin::request_shutdown`](crate::traits::NodeAdmin). Operational config
-//! and probes use explicit node-side control and heartbeat bridges.
+//! `node/*` handlers and the node's log page. Reads take
+//! [`NodeReadState`](crate::traits::NodeReadState), the lock-free snapshot;
+//! `shutdown`, `config` and `credentials` go through
+//! [`NodeAdmin`](crate::traits::NodeAdmin).
 
 use axum::{
     extract::State,
@@ -10,118 +9,88 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use super::OperatorState;
+use crate::operator_control::ProbeReport;
 use crate::types::{
-    ApiHealth, ApiHost, ApiIdentity, ApiInfo, ApiStatus, ApiSyncStatus, ApiTip, HealthStatus,
+    ApiActivityPage, ApiFullBlockRef, ApiHeaderRef, ApiHealth, ApiHost, ApiIdentity, ApiInfo,
+    ApiStatus,
 };
 use crate::v1::error::{v1_error, Reason, V1Error};
+use crate::v1::routes::diagnostics::{chain_position, ChainPosition};
+use crate::v1::routes::dto::Collection;
+use crate::v1::routes::extract::V1Query;
 
-/// `GET /api/v1/node/info` — T0. Bare `ApiInfo` (reused verbatim).
+/// What this node is: software, network, mode and features.
+#[derive(Serialize, ToSchema)]
+pub(crate) struct NodeInfo {
+    #[serde(flatten)]
+    info: ApiInfo,
+    #[serde(flatten)]
+    identity: ApiIdentity,
+    /// The block version in force.
+    activated_protocol_version: u8,
+}
+
+/// `GET /api/v1/node/info` — public.
 #[utoipa::path(
     get, path = "/api/v1/node/info", tag = "node",
-    responses((status = 200, description = "Node info", body = ApiInfo)),
+    responses((status = 200, description = "Software version, network, mode, features and start time", body = NodeInfo)),
 )]
 pub(crate) async fn info(State(s): State<OperatorState>) -> Response {
-    Json(s.read.info()).into_response()
+    Json(NodeInfo {
+        info: s.read.info(),
+        identity: s.read.identity(),
+        activated_protocol_version: s.read.votes().block_version,
+    })
+    .into_response()
 }
 
-/// `GET /api/v1/node/status` — T0. Bare `ApiStatus` (reused verbatim).
-#[utoipa::path(
-    get, path = "/api/v1/node/status",
-    operation_id = "v1_node_status_get", tag = "node",
-    responses((status = 200, description = "Dashboard status snapshot", body = ApiStatus)),
-)]
-pub(crate) async fn status(State(s): State<OperatorState>) -> Response {
-    Json(s.read.status()).into_response()
+/// Where this node is on the chain, and how it gets on.
+#[derive(Serialize, ToSchema)]
+pub(crate) struct NodeSync {
+    #[serde(flatten)]
+    status: ApiStatus,
+    best_header: ApiHeaderRef,
+    best_full_block: ApiFullBlockRef,
+    headers_chain_synced: bool,
+    download_window: u32,
+    pending_blocks: u32,
+    recovery_done: bool,
+    /// This node's height against its peers'.
+    chain_position: ChainPosition,
 }
 
-/// `GET /api/v1/node/sync` — T0. Bare `ApiSyncStatus` (reused verbatim).
+/// `GET /api/v1/node/sync` — public.
 #[utoipa::path(
     get, path = "/api/v1/node/sync", tag = "node",
-    responses((status = 200, description = "Sync status", body = ApiSyncStatus)),
+    responses((status = 200, description = "Sync state, best header and best full block, download progress, block-apply and storage errors, position against the peers", body = NodeSync)),
 )]
 pub(crate) async fn sync(State(s): State<OperatorState>) -> Response {
-    Json(s.read.sync()).into_response()
+    let tip = s.read.tip();
+    let sync = s.read.sync();
+    Json(NodeSync {
+        status: s.read.status(),
+        best_header: tip.best_header,
+        best_full_block: tip.best_full_block,
+        headers_chain_synced: sync.headers_chain_synced,
+        download_window: sync.download_window,
+        pending_blocks: sync.pending_blocks,
+        recovery_done: sync.recovery_done,
+        chain_position: chain_position(s.read.as_ref()),
+    })
+    .into_response()
 }
 
-/// `GET /api/v1/node/tip` — T0. Bare `ApiTip` (reused verbatim).
-#[utoipa::path(
-    get, path = "/api/v1/node/tip", tag = "node",
-    responses((status = 200, description = "Chain tip", body = ApiTip)),
-)]
-pub(crate) async fn tip(State(s): State<OperatorState>) -> Response {
-    Json(s.read.tip()).into_response()
-}
-
-/// `GET /api/v1/node/identity` — T0. Bare `ApiIdentity` (reused verbatim).
-#[utoipa::path(
-    get, path = "/api/v1/node/identity", tag = "node",
-    responses((status = 200, description = "Node identity", body = ApiIdentity)),
-)]
-pub(crate) async fn identity(State(s): State<OperatorState>) -> Response {
-    Json(s.read.identity()).into_response()
-}
-
-/// `GET /api/v1/node/host` — T0. Bare `ApiHost` (reused verbatim). Fold of the
-/// pre-existing flat `/api/v1/host` (design gap G1) into the `node/*` group.
+/// `GET /api/v1/node/host` — public.
 #[utoipa::path(
     get, path = "/api/v1/node/host", tag = "node",
     responses((status = 200, description = "Host info", body = ApiHost)),
 )]
 pub(crate) async fn host(State(s): State<OperatorState>) -> Response {
     Json(s.read.host()).into_response()
-}
-
-/// `GET /api/v1/node/health` — T0, dual status. `200` when `status = ok`; `503`
-/// for `stalled|disconnected|rejecting|wedged`, WITH the full typed body
-/// (never a bare error). Same mapping as the compat `health_handler`.
-#[utoipa::path(
-    get, path = "/api/v1/node/health", tag = "node",
-    responses(
-        (status = 200, description = "Healthy", body = ApiHealth),
-        (status = 503, description = "Stalled, disconnected, rejecting a block, or wedged", body = ApiHealth),
-    ),
-)]
-pub(crate) async fn health(State(s): State<OperatorState>) -> Response {
-    let h = s.read.health();
-    let code = match h.status {
-        HealthStatus::Ok => StatusCode::OK,
-        HealthStatus::Stalled
-        | HealthStatus::Disconnected
-        | HealthStatus::Rejecting
-        | HealthStatus::Wedged => StatusCode::SERVICE_UNAVAILABLE,
-    };
-    let body = serde_json::to_vec(&h).unwrap_or_else(|_| b"{}".to_vec());
-    (code, [(header::CONTENT_TYPE, "application/json")], body).into_response()
-}
-
-/// The `node/version` probe body: an ultra-cheap liveness/version
-/// read, distinct from `info`. `activated_protocol_version` is the currently
-/// active block-format version — sourced from the same snapshot's votes view
-/// (`ApiVotes.block_version`), the one place the node already surfaces it.
-#[derive(Serialize, ToSchema)]
-pub(crate) struct NodeVersion {
-    software_version: String,
-    api_versions: Vec<&'static str>,
-    activated_protocol_version: u8,
-}
-
-/// `GET /api/v1/node/version` — T0. Composed from existing snapshot reads
-/// (`info().version` + `votes().block_version`); no new read path.
-#[utoipa::path(
-    get, path = "/api/v1/node/version", tag = "node",
-    responses((status = 200, description = "Version + activated protocol version", body = NodeVersion)),
-)]
-pub(crate) async fn version(State(s): State<OperatorState>) -> Response {
-    Json(NodeVersion {
-        software_version: s.read.info().version,
-        api_versions: vec!["v1"],
-        activated_protocol_version: s.read.votes().block_version,
-    })
-    .into_response()
 }
 
 /// `GET /api/v1/node/config` — authenticated allowlisted effective settings.
@@ -175,50 +144,149 @@ pub(crate) async fn config_patch(
     }
 }
 
-fn probe_response(s: OperatorState, kind: &str) -> Response {
-    let Some(probes) = s.read.probes() else {
-        return v1_error(
+/// Whether the node can serve, with what the answer rests on.
+#[derive(Serialize, ToSchema)]
+pub(crate) struct NodeReadiness {
+    #[serde(flatten)]
+    probe: ProbeReport,
+    /// The runtime has started; false only during boot and after shutdown.
+    started: bool,
+    /// How block progress looks. It stays `ok` while the node syncs, when
+    /// `ready` is still false.
+    health: ApiHealth,
+}
+
+fn probes(s: &OperatorState) -> Result<crate::operator_control::NodeProbes, Box<Response>> {
+    s.read.probes().ok_or_else(|| {
+        Box::new(v1_error(
             Reason::RouteUnavailable,
             "runtime probes are unavailable",
             "use a node with a runtime heartbeat bridge",
-        );
-    };
-    let report = match kind {
-        "startup" => probes.startup,
-        "liveness" => probes.liveness,
-        _ => probes.readiness,
-    };
-    let code = if report.ready {
+        ))
+    })
+}
+
+fn probe_status(ready: bool) -> StatusCode {
+    if ready {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE
-    };
-    (code, Json(report)).into_response()
-}
-
-#[utoipa::path(get, path = "/api/v1/node/startup", tag = "node",
-    responses((status = 200, description = "Runtime started", body = crate::operator_control::ProbeReport),
-        (status = 503, description = "Runtime not started or stopped", body = crate::operator_control::ProbeReport)))]
-pub(crate) async fn startup(State(s): State<OperatorState>) -> Response {
-    probe_response(s, "startup")
+    }
 }
 
 #[utoipa::path(get, path = "/api/v1/node/liveness", tag = "node",
-    responses((status = 200, description = "Runtime heartbeat fresh", body = crate::operator_control::ProbeReport),
-        (status = 503, description = "Runtime stopped or heartbeat stale", body = crate::operator_control::ProbeReport)))]
+    responses((status = 200, description = "Runtime heartbeat fresh", body = ProbeReport),
+        (status = 503, description = "Runtime stopped or heartbeat stale", body = ProbeReport)))]
 pub(crate) async fn liveness(State(s): State<OperatorState>) -> Response {
-    probe_response(s, "liveness")
+    match probes(&s) {
+        Ok(probes) => (probe_status(probes.liveness.ready), Json(probes.liveness)).into_response(),
+        Err(error) => *error,
+    }
 }
 
 #[utoipa::path(get, path = "/api/v1/node/readiness", tag = "node",
-    responses((status = 200, description = "Chain service ready", body = crate::operator_control::ProbeReport),
-        (status = 503, description = "Sync, freshness or dependency checks failed", body = crate::operator_control::ProbeReport)))]
+    responses((status = 200, description = "Started, synced and fresh", body = NodeReadiness),
+        (status = 503, description = "Still starting or syncing, stale, or a dependency check failed: `reasons` says which", body = NodeReadiness)))]
 pub(crate) async fn readiness(State(s): State<OperatorState>) -> Response {
-    probe_response(s, "readiness")
+    match probes(&s) {
+        Ok(probes) => (
+            probe_status(probes.readiness.ready),
+            Json(NodeReadiness {
+                probe: probes.readiness,
+                started: probes.startup.ready,
+                health: s.read.health(),
+            }),
+        )
+            .into_response(),
+        Err(error) => *error,
+    }
+}
+
+/// The answer to an accepted shutdown.
+#[derive(Serialize, ToSchema)]
+pub(crate) struct ShutdownAccepted {
+    status: &'static str,
+}
+
+/// `POST /api/v1/node/shutdown` — admin.
+#[utoipa::path(
+    post, path = "/api/v1/node/shutdown", tag = "node",
+    responses(
+        (status = 202, description = "Shutdown accepted; the node drains and stops", body = ShutdownAccepted),
+        (status = 401, description = "Missing or invalid api_key", body = V1Error),
+        (status = 503, description = "Control bridge unavailable", body = V1Error),
+    ),
+    security(("ApiKeyAuth" = [])),
+)]
+pub(crate) async fn shutdown(State(s): State<OperatorState>) -> Response {
+    match s.admin() {
+        Ok(admin) => {
+            admin.request_shutdown();
+            let accepted = ShutdownAccepted {
+                status: "shutdown_requested",
+            };
+            (StatusCode::ACCEPTED, Json(accepted)).into_response()
+        }
+        Err(error) => *error,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ActivityQuery {
+    session: Option<String>,
+    #[serde(default)]
+    since: u64,
+    limit: Option<usize>,
+}
+
+/// `GET /api/v1/diagnostics/activity` — operator: the log of this session.
+#[utoipa::path(
+    get, path = "/api/v1/diagnostics/activity", tag = "diagnostics",
+    params(
+        ("session" = Option<String>, Query, description = "`session_id` of the previous page; required with a nonzero `since`"),
+        ("since" = Option<u64>, Query, description = "Only records with a greater sequence number (decimal); default 0"),
+        ("limit" = Option<usize>, Query, minimum = 1, maximum = 500, description = "Records per page, 1..500; default 256"),
+    ),
+    responses(
+        (status = 200, description = "Log records of this session, oldest first. Continue at `next_seq` while `has_more`; `gap`, `reset` and `dropped_total` say what is missing. Not the log files", body = ApiActivityPage),
+        (status = 400, description = "Invalid session, sequence number or limit", body = V1Error),
+        (status = 401, description = "Missing or invalid api_key", body = V1Error),
+        (status = 503, description = "Capture unavailable or busy", body = V1Error),
+    ),
+    security(("ApiKeyAuth" = [])),
+)]
+pub(crate) async fn activity(
+    State(s): State<OperatorState>,
+    V1Query(query): V1Query<ActivityQuery>,
+) -> Response {
+    let limit = query.limit.unwrap_or(256);
+    let session_ok = match query.session.as_deref() {
+        Some(session) => !session.is_empty() && session.len() <= 128,
+        None => query.since == 0,
+    };
+    if !(1..=500).contains(&limit) || !session_ok {
+        return v1_error(
+            Reason::InvalidParams,
+            "invalid activity page",
+            "use a session with since, and a limit from 1 to 500",
+        );
+    }
+    match s
+        .read
+        .activity(query.session.as_deref(), query.since, limit)
+    {
+        Some(page) => ([(header::CACHE_CONTROL, "no-store")], Json(page)).into_response(),
+        None => v1_error(
+            Reason::StateUnavailable,
+            "the log capture cannot answer right now",
+            "retry shortly",
+        ),
+    }
 }
 
 #[utoipa::path(get, path = "/api/v1/node/credentials", tag = "node",
-    responses((status = 200, description = "Named credential scopes and revocation flags; no hashes", body = Vec<crate::auth::CredentialInfo>)),
+    responses((status = 200, description = "Named credential scopes and revocation flags; no hashes", body = Collection<crate::auth::CredentialInfo>)),
     security(("ApiKeyAuth" = [])))]
 pub(crate) async fn credentials(State(s): State<OperatorState>) -> Response {
     let admin = match s.admin() {
@@ -226,7 +294,11 @@ pub(crate) async fn credentials(State(s): State<OperatorState>) -> Response {
         Err(error) => return *error,
     };
     match admin.credentials() {
-        Some(keys) => ([(header::CACHE_CONTROL, "no-store")], Json(keys)).into_response(),
+        Some(keys) => (
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(Collection::single_page(keys)),
+        )
+            .into_response(),
         None => v1_error(
             Reason::RouteUnavailable,
             "credential control unavailable",

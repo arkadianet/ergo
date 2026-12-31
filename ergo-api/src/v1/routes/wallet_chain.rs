@@ -65,6 +65,7 @@ impl WalletChainState {
 pub type V1ChainState = WalletChainState;
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BlocksSinceQuery {
     height: Option<u32>,
     id: Option<String>,
@@ -72,8 +73,10 @@ pub struct BlocksSinceQuery {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BoxQuery {
     tip: Option<String>,
+    height: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -428,7 +431,7 @@ fn render_submit(response: wire::SubmitResponse) -> Response {
 }
 
 #[utoipa::path(
-    get, path = "/api/v1/chain/tip", tag = "chain", operation_id = "wallet_chain_tip",
+    get, path = "/api/v1/wallet-sync/tip", tag = "wallet-sync", operation_id = "wallet_chain_tip",
     responses(
         (status = 200, description = "Committed full-block tip", body = WalletChainTip),
         (status = 503, description = "Wallet chain adapter unavailable", body = V1Error),
@@ -448,7 +451,7 @@ pub(crate) async fn tip(State(state): State<WalletChainState>) -> Response {
 }
 
 #[utoipa::path(
-    get, path = "/api/v1/chain/snapshot", tag = "chain", operation_id = "wallet_chain_snapshot",
+    get, path = "/api/v1/wallet-sync/snapshot", tag = "wallet-sync", operation_id = "wallet_chain_snapshot",
     responses(
         (status = 200, description = "Committed signing snapshot", body = WalletChainSnapshot),
         (status = 503, description = "Wallet chain adapter unavailable, or no block applied yet (reason node_not_ready)", body = V1Error),
@@ -468,9 +471,12 @@ pub(crate) async fn snapshot(State(state): State<WalletChainState>) -> Response 
 }
 
 #[utoipa::path(
-    get, path = "/api/v1/chain/boxes/{id}", tag = "chain", operation_id = "wallet_chain_box_lookup",
+    get, path = "/api/v1/wallet-sync/boxes/{id}", tag = "wallet-sync", operation_id = "wallet_chain_box_lookup",
     params(("id" = String, Path, description = "64-character lowercase hex box id")),
-    params(("tip" = String, Query, description = "64-character lowercase hex committed tip id")),
+    params(
+        ("tip" = String, Query, description = "64-character lowercase hex committed tip id"),
+        ("height" = Option<u32>, Query, description = "Height of that tip, named in a `stale_tip` answer"),
+    ),
     responses(
         (status = 200, description = "Committed box", body = WalletChainBoxLookupResponse),
         (status = 400, description = "Malformed box id or missing tip", body = V1Error),
@@ -505,7 +511,7 @@ pub(crate) async fn box_lookup(
     let request = wire::BoxLookupRequest {
         box_id: id,
         tip: Some(tip),
-        height: None,
+        height: query.height,
     };
     match run_chain(chain, move |chain| chain.lookup_box(request)).await {
         Ok(response) => Json(response).into_response(),
@@ -514,7 +520,7 @@ pub(crate) async fn box_lookup(
 }
 
 #[utoipa::path(
-    get, path = "/api/v1/chain/blocks-since", tag = "chain", operation_id = "wallet_chain_blocks_since",
+    get, path = "/api/v1/wallet-sync/blocks-since", tag = "wallet-sync", operation_id = "wallet_chain_blocks_since",
     params(
         ("height" = u32, Query, description = "Committed cursor height (0 is the genesis cursor)"),
         ("id" = String, Query, description = "64-character lowercase hex cursor header id (all-zero exactly at height 0)"),
@@ -578,7 +584,7 @@ pub(crate) async fn blocks_since(
 }
 
 #[utoipa::path(
-    post, path = "/api/v1/chain/transactions", tag = "chain", operation_id = "wallet_chain_submit",
+    post, path = "/api/v1/wallet-sync/transactions", tag = "wallet-sync", operation_id = "wallet_chain_submit",
     request_body = WalletChainSubmitRequest,
     responses(
         (status = 200, description = "Accepted or duplicate transaction", body = WalletChainSubmitResponse),
@@ -639,26 +645,26 @@ pub fn wallet_chain_router(
     auth: Arc<V1AuthConfig>,
 ) -> Router {
     let reads: Router<WalletChainState> = Router::new()
-        .route("/api/v1/chain/tip", get(tip))
-        .route("/api/v1/chain/snapshot", get(snapshot))
+        .route("/api/v1/wallet-sync/tip", get(tip))
+        .route("/api/v1/wallet-sync/snapshot", get(snapshot))
         .route(
-            "/api/v1/chain/spending-context",
+            "/api/v1/wallet-sync/spending-context",
             get(spending_context)
                 .post(spending_context_for)
                 .layer(DefaultBodyLimit::max(
                     wire::MAX_SPENDING_CONTEXT_REQUEST_BYTES,
                 )),
         )
-        .route("/api/v1/chain/boxes/{id}", get(box_lookup))
-        .route("/api/v1/chain/blocks-since", get(blocks_since))
-        .route("/api/v1/chain/wallet-blocks/{height}", get(block_at))
+        .route("/api/v1/wallet-sync/boxes/{id}", get(box_lookup))
+        .route("/api/v1/wallet-sync/blocks-since", get(blocks_since))
+        .route("/api/v1/wallet-sync/wallet-blocks/{height}", get(block_at))
         .route_layer(axum::middleware::from_fn_with_state(
             governor.state(RouteClass::HeavyRead),
             governor_mw,
         ));
     let writes: Router<WalletChainState> = Router::new()
-        .route("/api/v1/chain/transactions", post(submit))
-        .route("/api/v1/chain/admission", post(admit_transaction))
+        .route("/api/v1/wallet-sync/transactions", post(submit))
+        .route("/api/v1/wallet-sync/admission", post(admit_transaction))
         .route_layer(axum::middleware::from_fn_with_state(
             governor.state(RouteClass::Compute),
             governor_mw,
@@ -678,7 +684,7 @@ pub fn wallet_chain_router(
 /// `spending_context_over_budget`; the `POST` form may then list the part of
 /// the pool that concerns the caller.
 #[utoipa::path(
-    get, path = "/api/v1/chain/spending-context", tag = "chain", operation_id = "wallet_spending_context",
+    get, path = "/api/v1/wallet-sync/spending-context", tag = "wallet-sync", operation_id = "wallet_spending_context",
     responses(
         (status = 200, description = "Versioned owned signing and complete mempool context, bounded to 8 MiB", body = WalletSpendingContext),
         (status = 503, description = "Context unavailable: over the 8 MiB budget (reason spending_context_over_budget), another spending-context request in progress (reason overloaded), or no block applied yet (reason node_not_ready)", body = V1Error),
@@ -707,7 +713,7 @@ pub(crate) async fn spending_context(State(state): State<WalletChainState>) -> R
 /// does not fit. The body is limited to 4 MiB and must arrive within 10
 /// seconds.
 #[utoipa::path(
-    post, path = "/api/v1/chain/spending-context", tag = "chain", operation_id = "wallet_spending_context_for",
+    post, path = "/api/v1/wallet-sync/spending-context", tag = "wallet-sync", operation_id = "wallet_spending_context_for",
     request_body = WalletSpendingContextRequest,
     responses(
         (status = 200, description = "Versioned owned signing context with the whole pool, or the relevant part of a pool over the 8 MiB budget", body = WalletSpendingContext),
@@ -844,7 +850,7 @@ pub struct BlockAtQuery {
 }
 
 #[utoipa::path(
-    get, path = "/api/v1/chain/wallet-blocks/{height}", tag = "chain", operation_id = "wallet_chain_block_at",
+    get, path = "/api/v1/wallet-sync/wallet-blocks/{height}", tag = "wallet-sync", operation_id = "wallet_chain_block_at",
     params(("height" = u32, Path, description = "Committed block height"),
         ("tip" = String, Query, description = "Expected committed header id"),
         ("tipHeight" = u32, Query, description = "Expected committed tip height")),
@@ -898,7 +904,7 @@ pub(crate) async fn block_at(
 }
 
 #[utoipa::path(
-    post, path = "/api/v1/chain/admission", tag = "chain", operation_id = "wallet_chain_admission",
+    post, path = "/api/v1/wallet-sync/admission", tag = "wallet-sync", operation_id = "wallet_chain_admission",
     request_body = WalletChainSubmitRequest,
     responses(
         (status = 200, description = "Exact node admission outcome with structured rejection reason", body = WalletChainAdmissionResponse),

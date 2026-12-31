@@ -6,24 +6,19 @@
 //! per `openapi.yaml`, so build failures surface as 500 rather than
 //! emitting a sparsely populated DTO.
 
-use std::collections::HashMap;
-
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use ergo_indexer_types::types::IndexedErgoTransaction;
-use ergo_indexer_types::{BoxId, TxId};
-use ergo_ser::address::{encode_address, encode_p2s, NetworkPrefix};
-use ergo_ser::ergo_box::{ErgoBox, ErgoBoxCandidate};
-use ergo_ser::transaction::read_transaction_of_any_version;
+use ergo_indexer_types::TxId;
+use ergo_ser::address::{encode_p2s, NetworkPrefix};
 use serde::Serialize;
 
 use super::{
-    build_indexed_box_response, internal_error, not_caught_up, not_found, parse_modifier_id,
-    AssetEntry, BlockchainState, IndexedErgoBoxResponse, SpendingProofEntry,
+    build_indexed_box_response, internal_error, not_found, parse_modifier_id, AssetEntry,
+    BlockchainState, IndexedErgoBoxResponse, SpendingProofEntry,
 };
 use crate::compat::types::ScalaFullBlock;
-use crate::types::{ApiAsset, ApiIoBox, ApiTxDetail};
 
 /// JSON wire shape for `IndexedErgoTransaction` per `openapi.yaml`. All
 /// fields are `required` per the schema, so none of the `Option` fields
@@ -262,172 +257,5 @@ fn box_of_block(
             extension: proof.extension.clone().into_iter().collect(),
         }),
         global_index,
-    })
-}
-
-// ---------------------------------------------------------------------------
-// /api/v1/transactions/{tx_id}/detail — resolved inputs/outputs for the UI
-// ---------------------------------------------------------------------------
-
-/// `GET /api/v1/transactions/{tx_id}/detail`. Returns each input/output
-/// resolved to `{address, value, tokens}` for the UI detail drawer.
-/// A confirmed (extra-indexed) tx wins over an unconfirmed pool tx of the
-/// same id (turnover can briefly leave a tx in both). 404 when neither
-/// surface has it. Mounted ungated so the unconfirmed drawer works while
-/// the indexer is still syncing. While no index store is open, a pool tx is
-/// still answered and any other id gets the status gate's 503.
-pub async fn tx_detail_handler(
-    State(state): State<BlockchainState>,
-    Path(tx_id_hex): Path<String>,
-) -> Response {
-    let Some(raw) = parse_modifier_id(&tx_id_hex) else {
-        return not_found("transaction not found");
-    };
-    let tx_id = TxId::from_bytes(raw);
-
-    let confirmed = |tx: &IndexedErgoTransaction| match build_tx_detail_confirmed(&state, tx) {
-        Ok(d) => Json(d).into_response(),
-        Err(detail) => internal_error(&detail),
-    };
-    let read_failed = |error| internal_error(&format!("indexer read failed: {error}"));
-    let index_open = match state.indexer.tx_by_id(&tx_id) {
-        Ok(Some(tx)) => return confirmed(&tx),
-        Ok(None) => true,
-        Err(error) if error.is_store_unavailable() => false,
-        Err(error) => return read_failed(error),
-    };
-    if let Some((bytes, pool_outputs)) = state.mempool.pool_tx_detail(&tx_id) {
-        return match build_tx_detail_unconfirmed(&state, &tx_id_hex, &bytes, &pool_outputs) {
-            Ok(d) => Json(d).into_response(),
-            Err(detail) => internal_error(&detail),
-        };
-    }
-    if !index_open {
-        if let Some(refusal) = not_caught_up(&state) {
-            return refusal;
-        }
-        // The store opened since the lookup above, so that one says nothing.
-        match state.indexer.tx_by_id(&tx_id) {
-            Ok(Some(tx)) => return confirmed(&tx),
-            Ok(None) => {}
-            Err(error) => return read_failed(error),
-        }
-    }
-    not_found("transaction not found")
-}
-
-/// Map a fully-resolved confirmed box projection to the drawer DTO.
-fn io_from_indexed(b: IndexedErgoBoxResponse) -> ApiIoBox {
-    ApiIoBox {
-        box_id: Some(b.box_id),
-        address: Some(b.address),
-        value: Some(b.value),
-        tokens: Some(
-            b.assets
-                .into_iter()
-                .map(|a| ApiAsset {
-                    token_id: a.token_id,
-                    amount: a.amount,
-                })
-                .collect(),
-        ),
-    }
-}
-
-/// Confirmed path: reuse the extra-index tx renderer so input/output box
-/// projection (and its address/value/token resolution) never drifts from
-/// `/blockchain/transaction/byId`.
-fn build_tx_detail_confirmed(
-    state: &BlockchainState,
-    tx: &IndexedErgoTransaction,
-) -> Result<ApiTxDetail, String> {
-    let resp = build_indexed_tx_response(state, tx)?;
-    Ok(ApiTxDetail {
-        tx_id: resp.id,
-        inputs: resp.inputs.into_iter().map(io_from_indexed).collect(),
-        outputs: resp.outputs.into_iter().map(io_from_indexed).collect(),
-    })
-}
-
-/// Project an output candidate (or a resolved source box) to the drawer
-/// DTO. Uses the shared `encode_address` — no serializer fork.
-fn io_from_candidate(
-    network: NetworkPrefix,
-    box_id: Option<String>,
-    c: &ErgoBoxCandidate,
-) -> ApiIoBox {
-    ApiIoBox {
-        box_id,
-        address: Some(encode_address(
-            network,
-            c.ergo_tree(),
-            c.serialized_ergo_tree_bytes(),
-        )),
-        value: Some(c.value),
-        tokens: Some(
-            c.tokens
-                .iter()
-                .map(|t| ApiAsset {
-                    token_id: hex::encode(t.token_id.as_bytes()),
-                    amount: t.amount,
-                })
-                .collect(),
-        ),
-    }
-}
-
-/// Unconfirmed path: parse the pooled tx bytes and resolve each spent
-/// input against the confirmed UTXO set first, then the (same-snapshot)
-/// pool-output overlay. Inputs that resolve to neither emit `null`
-/// address/value rather than a fabricated figure. Outputs always resolve
-/// (the candidate carries value + ergoTree + tokens).
-fn build_tx_detail_unconfirmed(
-    state: &BlockchainState,
-    tx_id_hex: &str,
-    bytes: &[u8],
-    pool_outputs: &HashMap<BoxId, ErgoBox>,
-) -> Result<ApiTxDetail, String> {
-    let (tx, _) =
-        read_transaction_of_any_version(bytes).map_err(|e| format!("pool tx parse: {e}"))?;
-
-    let outputs = tx
-        .output_candidates
-        .iter()
-        .map(|c| io_from_candidate(state.network, None, c))
-        .collect();
-
-    let inputs = tx
-        .inputs
-        .iter()
-        .map(|input| -> Result<ApiIoBox, String> {
-            let box_id_hex = hex::encode(input.box_id.as_bytes());
-            Ok(
-                if let Some(b) = match state.indexer.box_by_id(&input.box_id) {
-                    Ok(found) => found,
-                    Err(error) if error.is_store_unavailable() => None,
-                    Err(error) => return Err(error.to_string()),
-                } {
-                    io_from_candidate(state.network, Some(box_id_hex), &b.box_data.candidate)
-                } else if let Some(eb) = pool_outputs.get(&input.box_id) {
-                    io_from_candidate(state.network, Some(box_id_hex), &eb.candidate)
-                } else {
-                    // Unresolved: emit null for every projected field —
-                    // including tokens — so "unknown" can't read as
-                    // "known to have none".
-                    ApiIoBox {
-                        box_id: Some(box_id_hex),
-                        address: None,
-                        value: None,
-                        tokens: None,
-                    }
-                },
-            )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    Ok(ApiTxDetail {
-        tx_id: tx_id_hex.to_string(),
-        inputs,
-        outputs,
     })
 }

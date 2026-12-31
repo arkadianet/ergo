@@ -17,6 +17,7 @@ use crate::v1::error::{v1_error, Reason};
 use crate::v1::routes::{extract::V1Query, V1State};
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ReplayQuery {
     channels: String,
     since: Option<u64>,
@@ -25,6 +26,7 @@ pub(crate) struct ReplayQuery {
 
 #[derive(Serialize, ToSchema)]
 pub(crate) struct ReplayPage {
+    #[serde(rename = "items")]
     events: Vec<ReplayEvent>,
     /// Unsigned 64-bit cursor; use lossless JSON parsing, never JavaScript Number.
     latest_seq: u64,
@@ -120,4 +122,38 @@ pub(crate) async fn replay(
         persistence: realtime.bus.journal_status(),
     })
     .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EventsQuery {
+    since: Option<u64>,
+}
+
+/// `GET /api/v1/events` — the coarse operator feed.
+#[utoipa::path(
+    get, path = "/api/v1/events", operation_id = "v1_events", tag = "realtime",
+    description = "Operator event feed, oldest first: block applies, reorgs, peer \
+connects/disconnects, extra-index status transitions. Backed by a bounded ring \
+(512 events) whose whole retained tail is in the lock-free snapshot, so a cold \
+poll returns up to 512 events. `seq` rises by one per event; a gap between two \
+polls means the ring dropped events in between. Reorg detection is derived from \
+the last 32 blocks, so a deeper reorg shows as `block_applied` events only.",
+    params(
+        ("since" = Option<u64>, Query, description = "Only events with a greater `seq`. Poll with the last answer's `latest_seq` to get only what is new; omitted = the whole retained tail"),
+    ),
+    responses(
+        (status = 200, description = "Retained events after `since`, oldest first", body = crate::types::ApiNodeEvents),
+        (status = 400, description = "Invalid query", body = crate::v1::V1Error),
+    ),
+)]
+pub(crate) async fn events(
+    State(state): State<V1State>,
+    V1Query(query): V1Query<EventsQuery>,
+) -> Response {
+    let mut feed = state.read.events();
+    if let Some(since) = query.since {
+        feed.events.retain(|event| event.seq > since);
+    }
+    Json(feed).into_response()
 }

@@ -586,10 +586,11 @@ impl InProcessChainClient {
                 reason: ergo_wallet_service::chain::SubmitError::Invalid,
                 detail,
             }),
-            SubmitFailureClass::Overloaded => Err(ChainClientError::Overloaded(
-                source_detail
+            SubmitFailureClass::Overloaded => Err(ChainClientError::Overloaded {
+                detail: source_detail
                     .unwrap_or_else(|| "node submission channel is overloaded".to_string()),
-            )),
+                retry_after: None,
+            }),
             SubmitFailureClass::ShuttingDown => Err(ChainClientError::ShuttingDown(
                 source_detail.unwrap_or_else(|| "node is shutting down".to_string()),
             )),
@@ -659,12 +660,12 @@ fn map_service_error(error: ChainClientError) -> WalletChainError {
             WalletChainError::Overloaded(detail)
         }
         ChainClientError::Protocol(detail) => WalletChainError::Failure(detail),
-        // Raised only by a remote client's response cap; this in-process
-        // client never produces it.
-        error @ ChainClientError::PageTooLarge { .. } => {
+        // Raised only by a remote client: its response cap, or a node of
+        // another version. This in-process client never produces them.
+        error @ (ChainClientError::PageTooLarge { .. } | ChainClientError::VersionMismatch) => {
             WalletChainError::Failure(error.to_string())
         }
-        ChainClientError::Overloaded(detail) => WalletChainError::Overloaded(detail),
+        ChainClientError::Overloaded { detail, .. } => WalletChainError::Overloaded(detail),
         ChainClientError::NotReady(detail) => WalletChainError::NotReady(detail),
         ChainClientError::SpendingContextOverBudget(detail) => {
             WalletChainError::SpendingContextOverBudget(detail)

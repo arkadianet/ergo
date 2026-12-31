@@ -1,7 +1,7 @@
 //! `/api/v1/*` route groups mounted on the shared v1 primitives.
 //!
 //! This module mounts every native read group — `chain/*`, `transactions/*`,
-//! `boxes/*`, `tokens/*`, `addresses/*`, and `mempool/*`. Everything here
+//! `boxes/*`, `tokens/*`, `addresses/*`, `mempool/*`, and more. Everything here
 //! consumes the shared primitives (`error` envelope + [`Reason`], `cursor`
 //! page builder, `governor`, `auth` tiers) rather than inventing parallel
 //! mechanisms; later groups copy this shape.
@@ -14,31 +14,29 @@
 pub mod dto;
 
 pub(crate) mod addresses;
-pub(crate) mod batch;
 pub(crate) mod boxes;
 pub(crate) mod chain;
 pub(crate) mod decode;
 pub(crate) mod diagnostics;
 pub(crate) mod extract;
-pub(crate) mod light;
 pub(crate) mod mempool;
-pub(crate) mod prices;
 pub(crate) mod stats;
+pub(crate) mod storage_rent;
 pub(crate) mod tokens;
 pub(crate) mod transactions;
 pub(crate) mod tx_intel;
 pub mod wallet_chain;
 
-pub use batch::batch_router;
 pub use wallet_chain::{wallet_chain_router, V1ChainState, WalletChainState};
 
 use std::sync::Arc;
 use utoipa::ToSchema;
 
 use axum::{
-    response::Response,
+    extract::State,
+    response::{IntoResponse, Response},
     routing::{get, post},
-    Router,
+    Json, Router,
 };
 use ergo_indexer_types::{IndexerQuery, IndexerStatus};
 use ergo_ser::address::NetworkPrefix;
@@ -46,6 +44,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::compat::NodeChainQuery;
 use crate::traits::{MempoolView, NodeReadState, NodeSubmit, NodeTxBuilder};
+use crate::v1::blocking::ReadLane;
 use crate::v1::cursor::{decode_opt_cursor, encode_cursor, Page as CursorPage};
 use crate::v1::error::{v1_error, Reason};
 use crate::v1::governor::{governor_mw, Governor, RouteClass};
@@ -76,13 +75,13 @@ pub struct V1State {
     /// Mempool overlay — the unconfirmed side of `transactions/{tx_id}`.
     pub mempool: Arc<dyn MempoolView>,
     /// Shared mempool-depth sample ring — the source for
-    /// `mempool/summary?history=` and (future) `stats/mempool-depth`.
+    /// `mempool/summary?history=`.
     pub mempool_depth: Arc<crate::v1::mempool_depth::MempoolDepthRing>,
-    /// Per-height emission schedule — backs `stats/supply` (realized curve) and
-    /// `stats/emission-schedule` (projected). `None` on a node wired without the
-    /// schedule view → both series answer the honest `state_unavailable` (§1.4)
-    /// rather than fabricate a supply curve.
+    /// Per-height emission schedule — backs `stats/supply`. `None` on a node
+    /// wired without it, where the series answers `state_unavailable`.
     pub emission: Option<Arc<dyn crate::emission::EmissionSchedule>>,
+    /// Voted parameters by height — backs `boxes/storage-rent`.
+    pub chain_params: Option<Arc<dyn crate::traits::ChainParamsView>>,
     /// Real-time subscriptions (`WS /api/v1/ws`) — the shared `RealtimeBus` +
     /// connection limiter. `None` ⇒ the WS route answers `realtime_disabled`
     /// (never a bare 404), per the subsystem-off rule (§4.1).
@@ -115,13 +114,10 @@ impl V1State {
     /// `Halted` → `503 indexer_halted`. v1 mounts unconditionally and answers
     /// the honest reason instead of the compat bare-404 when the index is off.
     fn indexer(&self) -> Result<&Arc<dyn IndexerQuery>, Box<Response>> {
-        let idx = self.indexer.as_ref().ok_or_else(|| {
-            Box::new(v1_error(
-                Reason::IndexerDisabled,
-                "box/token/address queries require the extra index",
-                "start the node with [indexer] enabled = true",
-            ))
-        })?;
+        let idx = self
+            .indexer
+            .as_ref()
+            .ok_or_else(|| Box::new(indexer_disabled()))?;
         match idx.status() {
             IndexerStatus::CaughtUp => Ok(idx),
             // A new block has just arrived; see `indexing_the_tip`.
@@ -176,8 +172,7 @@ impl V1State {
     }
 
     /// The per-height emission schedule, or `503 state_unavailable` when the
-    /// node was wired without it. Backs the two `stats/*` supply series
-    /// (`stats/supply`, `stats/emission-schedule`).
+    /// node was wired without it. Backs `stats/supply`.
     fn emission(&self) -> Result<&Arc<dyn crate::emission::EmissionSchedule>, Box<Response>> {
         self.emission.as_ref().ok_or_else(|| {
             Box::new(v1_error(
@@ -198,7 +193,7 @@ impl V1State {
             network: self.network,
             chain: self.chain.clone(),
             mempool: self.mempool.clone(),
-            chain_params: None,
+            chain_params: self.chain_params.clone(),
             resource_limits: self.resource_limits.clone(),
         }
     }
@@ -221,6 +216,7 @@ struct HeightCursor {
 
 /// Common `?limit=&cursor=&order=` query for the chain list endpoints.
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ListQuery {
     limit: Option<u32>,
     cursor: Option<String>,
@@ -259,16 +255,6 @@ fn parse_order(raw: Option<&str>) -> Result<Order, Box<Response>> {
     }
 }
 
-fn parse_height(raw: &str) -> Result<u32, Box<Response>> {
-    raw.parse::<u32>().map_err(|_| {
-        Box::new(v1_error(
-            Reason::InvalidParams,
-            "height must be a non-negative integer",
-            "supply the block height as a decimal number",
-        ))
-    })
-}
-
 /// Descending or ascending candidate heights for a cursor page: at most `n`
 /// heights (the caller passes `limit + 1` for overfetch-by-one), clamped to
 /// `[1, tip]`.
@@ -300,21 +286,6 @@ fn candidate_heights(cursor_h: Option<u32>, order: Order, tip: u32, n: u32) -> V
 
 // ----- shared box/token/address helpers -----------------------------------
 
-/// Offset-alias opaque cursor for the indexed collections. A thin shim over
-/// the offset-based `IndexerQuery`; opaque to clients so a future
-/// stable-seek key can replace it without a wire break.
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-pub(super) struct OffsetCursor {
-    pub off: u32,
-}
-
-/// Global-index cursor for `boxes/range` — genuinely stable/monotonic
-/// (append-only global index), not an offset alias.
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-pub(super) struct GiCursor {
-    pub gi: u64,
-}
-
 /// Parse an unprefixed 64-char hex id to its 32 raw bytes. `None` (wrong
 /// length or non-hex) lets a handler answer the typed `invalid_*` reason before
 /// touching the store.
@@ -329,151 +300,83 @@ pub(super) fn parse_id32(s: &str) -> Option<[u8; 32]> {
     hex::decode(s).ok()?.try_into().ok()
 }
 
-/// `?sort=asc|desc` (default `desc`). A malformed value is
+/// `?order=asc|desc` (default `desc`) for the indexed lists. A malformed value is
 /// `400 invalid_sort_direction` (§1.4).
-pub(super) fn parse_sort(raw: Option<&str>) -> Result<ergo_indexer_types::SortDir, Box<Response>> {
+pub(super) fn parse_direction(
+    raw: Option<&str>,
+) -> Result<ergo_indexer_types::SortDir, Box<Response>> {
     use ergo_indexer_types::SortDir;
     match raw {
         None | Some("desc") => Ok(SortDir::Desc),
         Some("asc") => Ok(SortDir::Asc),
         Some(_) => Err(Box::new(v1_error(
             Reason::InvalidSortDirection,
-            "sort must be `desc` or `asc`",
-            "omit `sort` for the default newest-first (desc)",
+            "order must be `desc` or `asc`",
+            "omit `order` for the default newest-first (desc)",
         ))),
     }
 }
 
-/// Decode the opaque offset cursor to its start offset (`0` for the first
-/// page); tamper answers `400 invalid_cursor`.
-pub(super) fn offset_from_cursor(cursor: Option<&str>) -> Result<u32, Box<Response>> {
-    Ok(decode_opt_cursor::<OffsetCursor>(cursor)?
-        .map(|c| c.off)
-        .unwrap_or(0))
+/// Resume key of the lists in chain order: the global index of the last entry
+/// looked at. Rows that come or go before it do not move the next page.
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct IndexCursor {
+    i: u64,
 }
 
-/// Build the `page` object for an offset-aliased collection from an
-/// overfetched-by-one item list: trim the sentinel, set `has_more`, and mint
-/// the next offset cursor (`start + limit`).
-pub(super) fn offset_page<T>(items: Vec<T>, start: u32, limit: u32) -> (Vec<T>, CursorPage) {
-    offset_page_at(items, limit, start.saturating_add(limit))
+pub(super) fn index_from_cursor(cursor: Option<&str>) -> Result<Option<u64>, Box<Response>> {
+    Ok(decode_opt_cursor::<IndexCursor>(cursor)?.map(|c| c.i))
 }
 
-/// Like [`offset_page`] but with an explicit next-page offset. Used where the
-/// window consumed a *variable* number of reader rows (e.g. an
-/// `exclude_mempool_spent` overfetch that loops until `limit + 1` survivors), so
-/// the cursor must resume past the rows actually read, not the naive
-/// `start + limit`.
-pub(super) fn offset_page_at<T>(
-    mut items: Vec<T>,
-    limit: u32,
-    next_off: u32,
-) -> (Vec<T>, CursorPage) {
-    let has_more = items.len() as u64 > u64::from(limit);
-    if has_more {
-        items.truncate(limit as usize);
+/// The `page` object that goes on after global index `next`, if there is one.
+pub(super) fn index_page(limit: u32, next: Option<u64>) -> CursorPage {
+    CursorPage {
+        limit,
+        next_cursor: next.map(|i| encode_cursor(&IndexCursor { i })),
+        has_more: next.is_some(),
     }
-    let next_cursor = has_more.then(|| encode_cursor(&OffsetCursor { off: next_off }));
-    (
-        items,
-        CursorPage {
-            limit,
-            next_cursor,
-            has_more,
-        },
-    )
 }
 
-/// Build the native `/api/v1/*` product-API router: the `chain/*` +
-/// `transactions/*` reads group, the `boxes/*` + `tokens/*` + `addresses/*`
-/// reads group, AND the `mempool/*` group (summary, listing, `by-*` filters,
-/// single-tx detail, fee histogram, and the `submit/check` aliases), all
-/// consuming the shared primitives (error envelope, cursor page builder,
-/// per-IP governor) and state-erased for merging under `/api/v1`.
+/// Build the router of the native read groups — `chain`, `transactions`,
+/// `boxes`, `tokens`, `addresses`, `mempool`, `stats`, `diagnostics`, `events`
+/// and `indexer` — state-erased for merging.
 ///
-/// Route classes: the single by-id lookups (`boxes/{id}`, `tokens/{id}`) sit
-/// at `CheapRead`; every paginated / scan / range surface (and the whole
-/// chain+tx group) sits at `HeavyRead`. The shared [`Governor`] is one per node
-/// so all classes draw on the same per-IP budget. No tier gate: T0 is bounded
-/// by the governor, not by auth.
+/// Single lookups are `CheapRead`; lists, scans, passes over the pool, whole
+/// blocks and transactions with their inputs are `HeavyRead`; building, judging
+/// and submitting transactions is `Compute`. What a request reads beyond that
+/// is in `v1::budget`. One shared [`Governor`] charges them all to the
+/// same per-IP budget. No key is needed:
+/// the governor bounds these routes, not auth.
 pub fn v1_router(state: V1State, governor: Arc<Governor>) -> Router {
-    // Cheap point reads — a single by-id lookup.
     let cheap: Router<V1State> = Router::new()
         .route("/api/v1/boxes/{box_id}", get(boxes::box_by_id))
         .route("/api/v1/tokens/{token_id}", get(tokens::token_by_id))
-        // ----- mempool/* light point reads -----
         .route("/api/v1/mempool/summary", get(mempool::summary))
-        .route(
-            "/api/v1/mempool/transactions/{tx_id}",
-            get(mempool::transaction_by_id),
-        )
-        .route("/api/v1/mempool/fee-histogram", get(mempool::fee_histogram))
-        .route("/api/v1/mempool/fee-estimate", get(mempool::fee_estimate))
-        // ----- protocols/* registry discovery (static, indexer-free) -----
-        .route("/api/v1/protocols", get(decode::list_protocols))
-        .route(
-            "/api/v1/protocols/{protocol_id}",
-            get(decode::protocol_by_id),
-        )
-        // ----- light/* capability advertisement (trivial) -----
-        .route("/api/v1/light/status", get(light::status))
-        // ----- diagnostics/* (§3.15) — snapshot re-projections, all cheap -----
         .route("/api/v1/diagnostics", get(diagnostics::composite))
-        .route(
-            "/api/v1/diagnostics/chain-position",
-            get(diagnostics::chain_position),
-        )
-        .route("/api/v1/diagnostics/fork-risk", get(diagnostics::fork_risk))
-        .route(
-            "/api/v1/diagnostics/tip-health",
-            get(diagnostics::tip_health),
-        )
-        .route(
-            "/api/v1/diagnostics/peer-quality",
-            get(diagnostics::peer_quality),
-        )
-        .route(
-            "/api/v1/diagnostics/candidate-build",
-            get(diagnostics::candidate_build),
-        )
         .route("/api/v1/diagnostics/reorgs", get(diagnostics::reorgs))
+        .route("/api/v1/events", get(crate::v1::realtime::history::events))
+        .route("/api/v1/indexer/status", get(indexer_status))
         .route_layer(axum::middleware::from_fn_with_state(
             governor.state(RouteClass::CheapRead),
             governor_mw,
         ));
 
-    // Heavy reads — full-block payloads, paginated / scan / range surfaces.
     let heavy: Router<V1State> = Router::new()
         .route(
             "/api/v1/events/replay",
             get(crate::v1::realtime::history::replay),
         )
-        // ----- chain/blocks -----
         .route("/api/v1/chain/blocks", get(chain::list_blocks))
         .route("/api/v1/chain/blocks/by-ids", post(chain::blocks_by_ids))
-        .route(
-            "/api/v1/chain/blocks/at-height/{height}",
-            get(chain::blocks_at_height),
-        )
         .route("/api/v1/chain/blocks/{header_id}", get(chain::block_by_id))
         .route(
             "/api/v1/chain/blocks/{header_id}/transactions",
             get(chain::block_transactions),
         )
-        // ----- chain/headers -----
         .route("/api/v1/chain/headers", get(chain::list_headers))
-        .route(
-            "/api/v1/chain/headers/at-height/{height}",
-            get(chain::headers_at_height),
-        )
         .route(
             "/api/v1/chain/headers/{header_id}",
             get(chain::header_by_id),
-        )
-        // ----- chain/modifiers + proofs -----
-        .route(
-            "/api/v1/chain/modifiers/{modifier_id}",
-            get(chain::modifier_by_id),
         )
         .route(
             "/api/v1/chain/proofs/{header_id}",
@@ -483,87 +386,41 @@ pub fn v1_router(state: V1State, governor: Arc<Governor>) -> Router {
             "/api/v1/chain/proofs/{header_id}/transactions/{tx_id}",
             get(chain::proof_for_tx),
         )
-        // ----- transactions reads + submit -----
         .route("/api/v1/transactions/{tx_id}", get(transactions::tx_by_id))
-        .route("/api/v1/transactions/submit", post(transactions::submit))
-        // ----- transactions/* intelligence reads -----
-        .route(
-            "/api/v1/transactions/fee-estimate",
-            get(tx_intel::fee_estimate),
-        )
         .route("/api/v1/transactions/{tx_id}/status", get(tx_intel::status))
-        // ----- mempool/* lists + submit/check aliases -----
         .route("/api/v1/mempool/transactions", get(mempool::transactions))
         .route(
-            "/api/v1/mempool/by-address/{address}",
-            get(mempool::by_address),
+            "/api/v1/mempool/transactions/{tx_id}",
+            get(mempool::transaction_by_id),
         )
-        .route(
-            "/api/v1/mempool/by-ergo-tree/{ergo_tree}",
-            get(mempool::by_ergo_tree),
-        )
-        .route(
-            "/api/v1/mempool/by-box-id/{box_id}",
-            get(mempool::by_box_id),
-        )
-        .route(
-            "/api/v1/mempool/by-token-id/{token_id}",
-            get(mempool::by_token_id),
-        )
-        // O1: aliases of the canonical transactions/{submit,check} — SAME
-        // handler, second mount (no duplicated logic).
-        .route(
-            super::MEMPOOL_SUBMIT_ALIAS.axum_path,
-            post(transactions::submit),
-        )
-        // ----- boxes/* -----
-        .route("/api/v1/boxes/range", get(boxes::box_range))
-        // Off-chain semantic decode (stateless) + the singleton state one-shot.
+        .route("/api/v1/mempool/fee-histogram", get(mempool::fee_histogram))
+        .route("/api/v1/mempool/fee-estimate", get(mempool::fee_estimate))
         .route("/api/v1/boxes/decode", post(decode::decode_off_chain_box))
-        .route(
-            "/api/v1/protocols/{protocol_id}/state",
-            get(decode::protocol_state),
-        )
         .route(
             "/api/v1/boxes/by-address/{address}",
             get(boxes::boxes_by_address),
         )
         .route(
-            "/api/v1/boxes/unspent/by-address/{address}",
-            get(boxes::boxes_unspent_by_address),
-        )
-        .route(
             "/api/v1/boxes/by-ergo-tree",
             post(boxes::boxes_by_ergo_tree),
         )
-        .route(
-            "/api/v1/boxes/unspent/by-ergo-tree",
-            post(boxes::boxes_unspent_by_ergo_tree),
-        )
+        .route("/api/v1/boxes/proofs", post(boxes::box_proofs))
         .route(
             "/api/v1/boxes/by-template/{template_hash}",
             get(boxes::boxes_by_template),
-        )
-        .route(
-            "/api/v1/boxes/unspent/by-template/{template_hash}",
-            get(boxes::boxes_unspent_by_template),
         )
         .route(
             "/api/v1/boxes/by-token/{token_id}",
             get(boxes::boxes_by_token),
         )
         .route(
-            "/api/v1/boxes/unspent/by-token/{token_id}",
-            get(boxes::boxes_unspent_by_token),
+            "/api/v1/boxes/storage-rent",
+            get(storage_rent::storage_rent),
         )
-        // ----- tokens/* -----
-        .route("/api/v1/tokens", get(tokens::tokens_list))
         .route(
             "/api/v1/tokens/{token_id}/holders",
             get(tokens::token_holders),
         )
-        .route("/api/v1/tokens/{token_id}/stats", get(tokens::token_stats))
-        // ----- addresses/* (boxes/unspent are dual mounts of boxes::*) -----
         .route(
             "/api/v1/addresses/{address}/balance",
             get(addresses::balance),
@@ -572,56 +429,25 @@ pub fn v1_router(state: V1State, governor: Arc<Governor>) -> Router {
             "/api/v1/addresses/{address}/transactions",
             get(addresses::transactions),
         )
-        .route(
-            super::ADDRESS_BOXES_ALIAS.axum_path,
-            get(boxes::boxes_by_address),
-        )
-        .route(
-            super::ADDRESS_UNSPENT_ALIAS.axum_path,
-            get(boxes::boxes_unspent_by_address),
-        )
-        // ----- light/* trustless-sync proofs -----
-        .route("/api/v1/light/bootstrap-proof", get(light::bootstrap_proof))
-        .route(
-            "/api/v1/light/headers-interlinks",
-            get(light::headers_interlinks),
-        )
-        // Dual mount of the chain/proofs membership-proof core (query params).
-        .route(
-            "/api/v1/light/membership-proof",
-            get(light::membership_proof),
-        )
-        // ----- prices -----
-        .route("/api/v1/prices", get(prices::get_prices))
-        // ----- stats/* time-series analytics (§3.14) -----
         .route("/api/v1/stats/supply", get(stats::supply))
-        .route(
-            "/api/v1/stats/emission-schedule",
-            get(stats::emission_schedule),
-        )
         .route("/api/v1/stats/difficulty", get(stats::difficulty))
         .route("/api/v1/stats/fees", get(stats::fees))
-        .route("/api/v1/stats/mempool-depth", get(stats::mempool_depth))
-        .route("/api/v1/stats/holders", get(stats::holders))
         .route_layer(axum::middleware::from_fn_with_state(
             governor.state(RouteClass::HeavyRead),
             governor_mw,
         ));
 
-    // Compute — attacker-influenced coin selection (§2.2): the load-bearing
-    // bound is the cost governor's `Compute` weight, not auth.
     let compute: Router<V1State> = Router::new()
         .route("/api/v1/transactions/build", post(tx_intel::build))
+        .route("/api/v1/transactions/submit", post(transactions::submit))
         .route_layer(axum::middleware::from_fn_with_state(
             governor.state(RouteClass::Compute),
             governor_mw,
         ));
 
-    // Real-time subscriptions (§3.16 / §4.1). The WS upgrade is a long-lived
-    // socket, not a per-request read, so it is NOT fronted by the token-bucket
-    // governor route-class; its cost is bounded by the connection limiter
-    // (per-IP / global caps, checked pre-upgrade) and the per-socket control-op
-    // rate limit + bounded send queue inside the handler.
+    // A WebSocket is a long-lived connection, not a read: its cost is bounded
+    // by the connection limits checked before the upgrade and by the limits of
+    // each socket.
     let realtime: Router<V1State> =
         Router::new().route("/api/v1/ws", get(crate::v1::realtime::ws_handler));
 
@@ -630,6 +456,68 @@ pub fn v1_router(state: V1State, governor: Arc<Governor>) -> Router {
         .merge(compute)
         .merge(realtime)
         .with_state(state)
+}
+
+/// `GET /api/v1/indexer/status` — how far the extra index is, and whether it is
+/// complete.
+#[utoipa::path(
+    get, path = "/api/v1/indexer/status", tag = "indexer",
+    responses(
+        (status = 200, description = "Status (`migrating`, `syncing`, `caught_up` or `halted`), heights, repair state and totals", body = crate::types::ApiIndexerStatus),
+        (status = 409, description = "Extra index disabled, syncing or halted", body = crate::v1::V1Error),
+        (status = 500, description = "The index's own health could not be read", body = crate::v1::V1Error),
+    ),
+)]
+pub(crate) async fn indexer_status(State(state): State<V1State>) -> Response {
+    let Some(indexer) = state.indexer.clone() else {
+        return indexer_disabled();
+    };
+    state
+        .blocking
+        .clone()
+        .run(ReadLane::Point, move || {
+            render_indexer_status(&state, &indexer)
+        })
+        .await
+}
+
+fn render_indexer_status(state: &V1State, indexer: &Arc<dyn IndexerQuery>) -> Response {
+    let status = indexer.status();
+    let health = match indexer.health() {
+        Ok(health) => health,
+        Err(error) => return indexer_read_failed(error),
+    };
+    let (name, halt_reason) = match &status {
+        IndexerStatus::Migrating => ("migrating", None),
+        IndexerStatus::Syncing => ("syncing", None),
+        IndexerStatus::CaughtUp => ("caught_up", None),
+        IndexerStatus::Halted(reason) => ("halted", Some(reason.as_kebab_case().to_string())),
+    };
+    Json(crate::types::ApiIndexerStatus {
+        status: name.to_string(),
+        halt_reason,
+        indexed_height: indexer.indexed_height(),
+        full_height: state.read.status().best_full_block_height,
+        repair: crate::types::ApiIndexerRepair {
+            pending: health.repair_pending,
+            next_gi: health.repair_next_gi,
+            skipped: health.repair_skipped,
+            drift_skips: health.drift_skips,
+        },
+        totals: crate::types::ApiIndexerTotals {
+            boxes: health.global_boxes,
+            txs: health.global_txs,
+        },
+    })
+    .into_response()
+}
+
+fn indexer_disabled() -> Response {
+    v1_error(
+        Reason::IndexerDisabled,
+        "this question needs the extra index",
+        "start the node with [indexer] enabled = true",
+    )
 }
 
 /// An indexer store read failed. `IndexerReadError` does not distinguish a

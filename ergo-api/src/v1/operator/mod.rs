@@ -1,29 +1,23 @@
 //! `/api/v1/{node,network,mining,voting}/*` — the operator/control group.
 //! Mixed tiers:
 //!
-//! * **T0 reads** — `node/{info,status,sync,tip,identity,health,version,host}`,
-//!   `network/{peers,connected,blacklisted,sync-info,track-info}`,
-//!   `mining/{miner-stats,status}`, `voting/{votes,history,candidate}`. Bounded
-//!   by the shared [`Governor`](crate::v1::governor) (route-class `CheapRead`),
-//!   not by auth — same posture as [`crate::v1::v1_router`]'s T0 reads.
-//! * **T1 controls** — `network/connect`, `network/blacklist`,
-//!   `mining/{candidate,solution,reward-address,reward-pubkey,candidate-with-txs}`,
-//!   `voting/operator-votes` (GET+POST), `node/config` GET. Gated by
-//!   [`require_tier`] at `Tier::Operator`.
-//! * **T2 admin** — `node/config` PATCH (mutation). Gated at `Tier::Admin`
-//!   (`api_key` + loopback-preferred). `node/shutdown` is the canonical T2
-//!   endpoint but stays on the frozen compat mount (see the T2 note in
-//!   [`operator_router`]); this group does not re-mount it.
+//! * **T0 reads** — `node/{info,sync,host,liveness,readiness}`,
+//!   `network/peers`, `mining/{miner-stats,status}`, `voting/{votes,history}`.
+//!   Bounded by the shared [`Governor`](crate::v1::governor) (route-class
+//!   `CheapRead`; the two probes are exempt), not by auth.
+//! * **T1 controls** — bans and connections, the mining controls,
+//!   `voting/operator-votes`, `node/config` GET and `diagnostics/activity`.
+//!   Gated by [`require_tier`] at `Tier::Operator`.
+//! * **T2 admin** — `node/shutdown`, `node/credentials` and `node/config` PATCH.
+//!   Gated at `Tier::Admin` (`api_key` + loopback-preferred).
 //!
 //! Every endpoint **reuses an existing node capability** — the same
 //! [`NodeReadState`] /
 //! [`NodeChainQuery`] /
 //! [`NodeAdmin`] /
 //! [`NodeMining`] traits the compat surface reads —
-//! reshaped into the standard envelope + snake_case glossary. Where a
-//! capability has no trait seam yet (manual peer-ban, config read/patch,
-//! next-block vote preview), the endpoint mounts and
-//! answers the honest `route_unavailable` rather than a bare 404.
+//! reshaped into the standard envelope + snake_case glossary. A capability
+//! the node was wired without answers `route_unavailable`, not a bare 404.
 
 pub(crate) mod mining;
 pub(crate) mod mining_policy;
@@ -135,6 +129,7 @@ impl OperatorState {
 
 /// `?limit=&cursor=` query for the bounded operator list endpoints.
 #[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ListQuery {
     pub limit: Option<u32>,
     pub cursor: Option<String>,
@@ -190,27 +185,22 @@ struct AddrCursor {
 
 /// Sort a bounded snapshot by its unique wire address keys and resume strictly
 /// after the last served key, independent of snapshot iteration order or churn.
-pub(super) fn keyed_collection<T: Serialize>(
+pub(super) fn keyed_page<T>(
     mut all: Vec<T>,
     scope: &'static str,
     key: impl Fn(&T) -> &str,
     q: &ListQuery,
     default_limit: u32,
     max_limit: u32,
-) -> Response {
+) -> Result<(Vec<T>, Page), Box<Response>> {
     let limit = clamp_limit(q.limit, default_limit, max_limit);
-    let after = match decode_opt_cursor::<AddrCursor>(q.cursor.as_deref()) {
-        Ok(c) => c,
-        Err(e) => return *e,
-    };
-    if let Some(cur) = after.as_ref() {
-        if cur.s != scope {
-            return v1_error(
-                Reason::InvalidCursor,
-                "pagination cursor was issued for a different network list",
-                "restart from the first page (drop `cursor`) when changing route",
-            );
-        }
+    let after = decode_opt_cursor::<AddrCursor>(q.cursor.as_deref())?;
+    if after.as_ref().is_some_and(|cur| cur.s != scope) {
+        return Err(Box::new(v1_error(
+            Reason::InvalidCursor,
+            "pagination cursor was issued for a different network list",
+            "restart from the first page (drop `cursor`) when changing the filter",
+        )));
     }
     all.sort_by(|a, b| key(a).cmp(key(b)));
     let window = all
@@ -218,17 +208,17 @@ pub(super) fn keyed_collection<T: Serialize>(
         .filter(|row| after.as_ref().is_none_or(|cur| key(row) > cur.a.as_str()))
         .take(limit as usize + 1)
         .collect();
-    let (items, page) = Page::from_overfetch(window, limit, |last| AddrCursor {
+    Ok(Page::from_overfetch(window, limit, |last| AddrCursor {
         s: scope.to_owned(),
         a: key(last).to_owned(),
-    });
-    Json(json!({ "items": items, "page": page })).into_response()
+    }))
 }
 
 /// Build the operator/control router (`node/*`, `network/*`, `mining/*`,
 /// `voting/*`). Three tier layers over one [`OperatorState`]:
 ///
-/// * a **T0** sub-router fronted by the shared [`Governor`] at `CheapRead` (no
+/// * two **T0** sub-routers fronted by the shared [`Governor`] at `CheapRead`
+///   and `HeavyRead` (no
 ///   auth — bounded by the governor, like every other v1 read);
 /// * a **T1** sub-router gated by `require_tier(Tier::Operator)`;
 /// * a **T2** sub-router gated by `require_tier(Tier::Admin)` (loopback-preferred).
@@ -244,38 +234,35 @@ pub fn operator_router(
     let t0: Router<OperatorState> = Router::new()
         // node/*
         .route("/api/v1/node/info", get(node::info))
-        .route("/api/v1/node/status", get(node::status))
         .route("/api/v1/node/sync", get(node::sync))
-        .route("/api/v1/node/tip", get(node::tip))
-        .route("/api/v1/node/identity", get(node::identity))
-        .route("/api/v1/node/health", get(node::health))
-        .route("/api/v1/node/version", get(node::version))
         .route("/api/v1/node/host", get(node::host))
         // network/*
         .route("/api/v1/network/peers", get(network::peers))
-        .route("/api/v1/network/connected", get(network::connected))
-        .route("/api/v1/network/blacklisted", get(network::blacklisted))
-        .route("/api/v1/network/sync-info", get(network::sync_info))
-        .route("/api/v1/network/track-info", get(network::track_info))
         // mining/*
-        .route("/api/v1/mining/miner-stats", get(mining::miner_stats))
         .route("/api/v1/mining/status", get(mining::status))
         // voting/*
         .route("/api/v1/voting/votes", get(voting::votes))
-        .route("/api/v1/voting/history", get(voting::history))
-        .route("/api/v1/voting/candidate", get(voting::candidate))
         .route_layer(axum::middleware::from_fn_with_state(
             governor.state(RouteClass::CheapRead),
             governor_mw,
         ));
 
+    // Public too, but these read the whole of their history.
+    let heavy: Router<OperatorState> = Router::new()
+        .route("/api/v1/mining/miner-stats", get(mining::miner_stats))
+        .route("/api/v1/voting/history", get(voting::history))
+        .route_layer(axum::middleware::from_fn_with_state(
+            governor.state(RouteClass::HeavyRead),
+            governor_mw,
+        ));
+
     let probes: Router<OperatorState> = Router::new()
-        .route("/api/v1/node/startup", get(node::startup))
         .route("/api/v1/node/liveness", get(node::liveness))
         .route("/api/v1/node/readiness", get(node::readiness));
 
     // ----- T1: operator (api_key) controls -----
     let t1: Router<OperatorState> = Router::new()
+        .route("/api/v1/diagnostics/activity", get(node::activity))
         // node config read (mutation is T2, below)
         .route("/api/v1/node/config", get(node::config_get))
         // network controls
@@ -303,7 +290,6 @@ pub fn operator_router(
         .route("/api/v1/mining/history", get(mining::history))
         .route("/api/v1/mining/solution", post(mining::solution))
         .route("/api/v1/mining/reward-address", get(mining::reward_address))
-        .route("/api/v1/mining/reward-pubkey", get(mining::reward_pubkey))
         .route(
             "/api/v1/mining/candidate-with-txs",
             post(mining::candidate_with_txs),
@@ -327,16 +313,8 @@ pub fn operator_router(
         ));
 
     // ----- T2: admin (api_key + loopback-preferred) -----
-    //
-    // `POST /api/v1/node/shutdown` is deliberately NOT mounted here: it already
-    // exists at that exact path on the frozen compat admin block
-    // (`server.rs`, `require_api_key`-gated), and its 404/202/403 mount-matrix is
-    // pinned by `tests/openapi_native_runtime_mount.rs`. Re-mounting it would be
-    // a route collision, and relocating it to this stricter T2 (fail-closed +
-    // loopback-preferred) gate would change that pinned behavior. That hardening
-    // is a separately-reviewable behavior change, deferred out of this additive
-    // group. `config` PATCH (mutation) is the T2 control this group carries.
     let t2: Router<OperatorState> = Router::new()
+        .route("/api/v1/node/shutdown", post(node::shutdown))
         .route("/api/v1/node/credentials", get(node::credentials))
         .route(
             "/api/v1/node/credentials/{id}",
@@ -352,7 +330,11 @@ pub fn operator_router(
             require_tier,
         ));
 
-    t0.merge(probes).merge(t1).merge(t2).with_state(state)
+    t0.merge(heavy)
+        .merge(probes)
+        .merge(t1)
+        .merge(t2)
+        .with_state(state)
 }
 
 fn control_error(error: crate::operator_control::OperatorControlError) -> Response {
@@ -381,16 +363,14 @@ mod tests {
     // ----- helpers -----
 
     async fn page(rows: Vec<&str>, q: ListQuery) -> serde_json::Value {
-        let response = keyed_collection(rows, "peers", |row| row, &q, 2, 3);
-        assert_eq!(response.status(), StatusCode::OK);
-        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        serde_json::from_slice(&bytes).unwrap()
+        let (items, page) = keyed_page(rows, "peers", |row| row, &q, 2, 3).unwrap();
+        json!({ "items": items, "page": page })
     }
 
     // ----- happy path -----
 
     #[tokio::test]
-    async fn keyed_collection_last_page_has_no_next_cursor() {
+    async fn keyed_page_last_page_has_no_next_cursor() {
         for rows in [vec![], vec!["b"], vec!["b", "a"]] {
             let result = page(rows, ListQuery::default()).await;
             assert_eq!(result["page"]["limit"], 2);
@@ -402,7 +382,7 @@ mod tests {
     // ----- round-trips -----
 
     #[tokio::test]
-    async fn keyed_collection_resumes_strictly_after_last_key() {
+    async fn keyed_page_resumes_strictly_after_last_key() {
         // Wire strings use byte order, so .10 sorts before .2.
         let first = page(
             vec!["10.0.0.3:9030", "10.0.0.2:9030", "10.0.0.10:9030"],
@@ -440,13 +420,13 @@ mod tests {
     // ----- error paths -----
 
     #[tokio::test]
-    async fn keyed_collection_tampered_cursor_is_invalid_cursor() {
+    async fn keyed_page_tampered_cursor_is_invalid_cursor() {
         let mut cursor = encode_cursor(&AddrCursor {
             s: "peers".into(),
             a: "10.0.0.2:9030".into(),
         });
         cursor.push('!');
-        let response = keyed_collection(
+        let response = keyed_page(
             vec!["10.0.0.3:9030"],
             "peers",
             |row| row,
@@ -456,7 +436,8 @@ mod tests {
             },
             2,
             3,
-        );
+        )
+        .unwrap_err();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();

@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-/// `GET /api/v1/votes` — what the node operator can vote on. Native operator
+/// `GET /api/v1/voting/votes` — what the node operator can vote on. Native operator
 /// endpoint (no Scala equivalent; ungated like the other `/api/v1/*` reads).
 /// The votable set + per-parameter bounds come from the same table the
 /// consensus vote-recompute uses, so an operator (and the candidate-vote
@@ -22,7 +22,7 @@ pub struct ApiVotes {
     /// vote must respect. Excludes blockVersion (soft-fork driven, not voted).
     pub votable_parameters: Vec<ApiVotableParam>,
     /// The operator's configured voting targets — the boot `[voting]` config
-    /// plus any successful runtime `POST /api/v1/votes` edits (the live policy).
+    /// plus any successful runtime `POST /api/v1/voting/operator-votes` edits (the live policy).
     /// Empty when no targets are configured.
     pub configured_votes: Vec<ApiConfiguredVote>,
 }
@@ -59,29 +59,7 @@ pub struct ApiConfiguredVote {
     pub target: i64,
 }
 
-/// Request body for `POST /api/v1/votes` (auth-gated operator write). The
-/// `votes` list is the FULL desired set and REPLACES the node's current voting
-/// targets — an empty list clears all votes.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct ApiSetVotesRequest {
-    /// The operator's desired votes, one entry per parameter to target.
-    pub votes: Vec<ApiVoteTarget>,
-}
-
-/// One desired vote in a `POST /api/v1/votes` request.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct ApiVoteTarget {
-    /// Votable parameter id (1..=8, or 9 = subblocksPerBlock). `blockVersion`
-    /// (123) and soft-fork (120) are not operator-votable and are rejected.
-    pub parameter_id: u8,
-    /// Desired value; the node votes up/down one step per voting epoch toward it
-    /// (consistent with `ApiVotableParam` above and the per-epoch history rows).
-    pub target: i64,
-}
-
-/// Response for `GET /api/v1/votes/history` — the protocol-parameter change
+/// Response for `GET /api/v1/voting/history` — the protocol-parameter change
 /// timeline reconstructed from the node's stored per-epoch parameter rows.
 /// Each entry is an epoch boundary at which one or more parameters actually
 /// changed (boundaries with no change are omitted), so this reads as the

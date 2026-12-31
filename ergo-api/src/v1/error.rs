@@ -53,14 +53,12 @@ pub enum Reason {
     HeaderNotFound,
     BlockNotFound,
     ScanNotFound,
-    ProtocolNotFound,
     WebhookNotFound,
     AccountNotFound,
     CredentialNotFound,
     AddressNotWatched,
     TxNotInBlock,
     NotBlacklisted,
-    NotASingletonProtocol,
     /// No retained mining template matches the inspection selectors.
     TemplateNotFound,
 
@@ -90,7 +88,6 @@ pub enum Reason {
     BadPubkeyLength,
     BadEncoding,
     UnsupportedHashAlgo,
-    UnsupportedQuote,
     /// Well-formed but not-yet-supported tx intent. Maps to **422**, not
     /// 400: the documented `unsupported_intent` shape flips 422→200
     /// additively as new intents ship, without ever changing meaning.
@@ -100,7 +97,6 @@ pub enum Reason {
     OutOfRange,
     UnknownKind,
     UnknownOp,
-    EmptyBatch,
     BinaryUnsupported,
     InsecureUrl,
     ForbiddenTarget,
@@ -161,7 +157,6 @@ pub enum Reason {
     ChainParamsUnavailable,
     VotedParamsUnavailable,
     StateUnavailable,
-    NipopowUnavailable,
     AdProofsUnavailable,
     ChannelUnavailable,
     CandidateUnavailable,
@@ -171,9 +166,6 @@ pub enum Reason {
     /// spelling the script group chose but is semantically subsystem-off →
     /// **501 Not Implemented**, not 503.
     CompilerUnavailable,
-    /// Built-without / not-configured: `_unavailable` spelling,
-    /// **501 Not Implemented** status. See [`Reason::CompilerUnavailable`].
-    OracleUnavailable,
     Overloaded,
     /// The node still syncs, or has not built its view of the tip: it cannot
     /// judge a transaction yet.
@@ -185,7 +177,6 @@ pub enum Reason {
     /// mirroring the frozen compat `route_disabled`→503 mapping in
     /// `server::map_submit_error`.
     RouteUnavailable,
-    PricingUnavailable,
     /// The wallet spending context does not fit its wire budget (**503**, as
     /// for any other unavailable context). A caller may ask again naming what
     /// it tracks.
@@ -207,11 +198,9 @@ pub enum Reason {
     // ----- caps / rate (429 / 413) -----
     RateLimited,
     LimitExceeded,
-    BatchTooLarge,
     TooManyIds,
     IntentTooLarge,
     QueryTooComplex,
-    ProofTooLarge,
     TokenTooLarge,
     BodyTooLarge,
     ChannelLimit,
@@ -238,21 +227,11 @@ impl Reason {
         use Reason::*;
         match self {
             // 404 — real not-found
-            BoxNotFound
-            | TxNotFound
-            | TokenNotFound
-            | HeaderNotFound
-            | BlockNotFound
-            | ScanNotFound
-            | ProtocolNotFound
-            | WebhookNotFound
-            | AccountNotFound
-            | CredentialNotFound
-            | AddressNotWatched
-            | TxNotInBlock
-            | NotBlacklisted
-            | NotASingletonProtocol
-            | TemplateNotFound => StatusCode::NOT_FOUND,
+            BoxNotFound | TxNotFound | TokenNotFound | HeaderNotFound | BlockNotFound
+            | ScanNotFound | WebhookNotFound | AccountNotFound | CredentialNotFound
+            | AddressNotWatched | TxNotInBlock | NotBlacklisted | TemplateNotFound => {
+                StatusCode::NOT_FOUND
+            }
 
             // 400 — invalid input + the frozen submit-domain bare verbs
             // (`map_submit_error` maps every submit verb except the transient
@@ -280,13 +259,11 @@ impl Reason {
             | BadPubkeyLength
             | BadEncoding
             | UnsupportedHashAlgo
-            | UnsupportedQuote
             | NotHotReloadable
             | NotVotable
             | OutOfRange
             | UnknownKind
             | UnknownOp
-            | EmptyBatch
             | BinaryUnsupported
             | InsecureUrl
             | ForbiddenTarget
@@ -334,7 +311,7 @@ impl Reason {
             HistoryPruned | WalletMoved => StatusCode::GONE,
 
             // 501 — built-without / not-configured
-            CompilerUnavailable | OracleUnavailable => StatusCode::NOT_IMPLEMENTED,
+            CompilerUnavailable => StatusCode::NOT_IMPLEMENTED,
 
             // 504 — timeout (frozen `map_submit_error` parity)
             Timeout => StatusCode::GATEWAY_TIMEOUT,
@@ -344,7 +321,6 @@ impl Reason {
             | ChainParamsUnavailable
             | VotedParamsUnavailable
             | StateUnavailable
-            | NipopowUnavailable
             | AdProofsUnavailable
             | ChannelUnavailable
             | CandidateUnavailable
@@ -354,7 +330,6 @@ impl Reason {
             | NodeNotReady
             | ShuttingDown
             | RouteUnavailable
-            | PricingUnavailable
             | SpendingContextOverBudget => StatusCode::SERVICE_UNAVAILABLE,
 
             // 401 — authentication required / wrong credential
@@ -375,8 +350,9 @@ impl Reason {
             IdleTimeout => StatusCode::REQUEST_TIMEOUT,
 
             // 413 — payload / complexity too large
-            BatchTooLarge | TooManyIds | IntentTooLarge | QueryTooComplex | ProofTooLarge
-            | TokenTooLarge | BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            TooManyIds | IntentTooLarge | QueryTooComplex | TokenTooLarge | BodyTooLarge => {
+                StatusCode::PAYLOAD_TOO_LARGE
+            }
 
             // 500 — internal
             InternalError => StatusCode::INTERNAL_SERVER_ERROR,
@@ -487,14 +463,12 @@ mod tests {
             (HeaderNotFound, "header_not_found", nf),
             (BlockNotFound, "block_not_found", nf),
             (ScanNotFound, "scan_not_found", nf),
-            (ProtocolNotFound, "protocol_not_found", nf),
             (WebhookNotFound, "webhook_not_found", nf),
             (AccountNotFound, "account_not_found", nf),
             (CredentialNotFound, "credential_not_found", nf),
             (AddressNotWatched, "address_not_watched", nf),
             (TxNotInBlock, "tx_not_in_block", nf),
             (NotBlacklisted, "not_blacklisted", nf),
-            (NotASingletonProtocol, "not_a_singleton_protocol", nf),
             (TemplateNotFound, "template_not_found", nf),
             // invalid input (400)
             (BadRequest, "bad_request", br),
@@ -520,13 +494,11 @@ mod tests {
             (BadPubkeyLength, "bad_pubkey_length", br),
             (BadEncoding, "bad_encoding", br),
             (UnsupportedHashAlgo, "unsupported_hash_algo", br),
-            (UnsupportedQuote, "unsupported_quote", br),
             (NotHotReloadable, "not_hot_reloadable", br),
             (NotVotable, "not_votable", br),
             (OutOfRange, "out_of_range", br),
             (UnknownKind, "unknown_kind", br),
             (UnknownOp, "unknown_op", br),
-            (EmptyBatch, "empty_batch", br),
             (BinaryUnsupported, "binary_unsupported", br),
             (InsecureUrl, "insecure_url", br),
             (ForbiddenTarget, "forbidden_target", br),
@@ -587,7 +559,6 @@ mod tests {
             (ChainParamsUnavailable, "chain_params_unavailable", su),
             (VotedParamsUnavailable, "voted_params_unavailable", su),
             (StateUnavailable, "state_unavailable", su),
-            (NipopowUnavailable, "nipopow_unavailable", su),
             (AdProofsUnavailable, "ad_proofs_unavailable", su),
             (ChannelUnavailable, "channel_unavailable", su),
             (CandidateUnavailable, "candidate_unavailable", su),
@@ -598,16 +569,10 @@ mod tests {
                 "compiler_unavailable",
                 StatusCode::NOT_IMPLEMENTED,
             ),
-            (
-                OracleUnavailable,
-                "oracle_unavailable",
-                StatusCode::NOT_IMPLEMENTED,
-            ),
             (Overloaded, "overloaded", su),
             (NodeNotReady, "node_not_ready", su),
             (ShuttingDown, "shutting_down", su),
             (RouteUnavailable, "route_unavailable", su),
-            (PricingUnavailable, "pricing_unavailable", su),
             (
                 SpendingContextOverBudget,
                 "spending_context_over_budget",
@@ -626,11 +591,9 @@ mod tests {
             // caps / rate
             (RateLimited, "rate_limited", rl),
             (LimitExceeded, "limit_exceeded", rl),
-            (BatchTooLarge, "batch_too_large", pl),
             (TooManyIds, "too_many_ids", pl),
             (IntentTooLarge, "intent_too_large", pl),
             (QueryTooComplex, "query_too_complex", pl),
-            (ProofTooLarge, "proof_too_large", pl),
             (TokenTooLarge, "token_too_large", pl),
             (BodyTooLarge, "body_too_large", pl),
             (ChannelLimit, "channel_limit", rl),
@@ -697,12 +660,12 @@ mod tests {
     }
 
     #[test]
-    fn contract_covers_exactly_one_hundred_thirty_six_reasons_no_duplicates() {
+    fn contract_covers_every_reason_once_no_duplicates() {
         use std::collections::BTreeSet;
         let rows = contract();
-        assert_eq!(rows.len(), 136, "expected 136 canonical reasons");
+        assert_eq!(rows.len(), 127, "expected 127 canonical reasons");
         let wires: BTreeSet<&str> = rows.iter().map(|(_, w, _)| *w).collect();
-        assert_eq!(wires.len(), 136, "wire strings must be unique");
+        assert_eq!(wires.len(), 127, "wire strings must be unique");
     }
 
     /// The wallet daemon reads this reason by the protocol's name for it.

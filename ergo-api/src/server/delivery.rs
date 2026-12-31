@@ -323,7 +323,7 @@ mod tests {
             "/",
             "/js/app.js",
             "/tokens.css",
-            "/api/v1/peers",
+            "/api/v1/network/peers",
             "/blockchain/storageRent/maturesInRange",
         ] {
             assert!(is_compressible(yes), "{yes}");

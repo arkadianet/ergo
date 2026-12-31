@@ -27,12 +27,6 @@ pub const DEFAULT_MAX_INDEX_SCAN_ROWS: u32 = 5_000_000;
 pub const DEFAULT_MAX_STORAGE_RENT_ROWS: u32 = 1_000_000;
 /// Default serialized-output budget for one `/blockchain` page.
 pub const DEFAULT_MAX_INDEX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
-/// Default aggregate request-body budget for `POST /api/v1/batch`.
-pub const DEFAULT_MAX_BATCH_REQUEST_BYTES: usize = 1024 * 1024;
-/// Default aggregate serialized-output budget for `POST /api/v1/batch`.
-pub const DEFAULT_MAX_BATCH_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
-/// Default response-body budget for one batch sub-request.
-pub const DEFAULT_MAX_BATCH_ITEM_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// Resource budgets applied by one API node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,12 +50,6 @@ pub struct ApiResourceLimits {
     /// Maximum serialized bytes of one `/blockchain` page
     /// (`[api] max_index_response_bytes`).
     pub max_index_response_bytes: usize,
-    /// Maximum aggregate request-body bytes accepted by one batch call.
-    pub max_batch_request_bytes: usize,
-    /// Maximum aggregate serialized-response bytes returned by one batch call.
-    pub max_batch_response_bytes: usize,
-    /// Maximum response-body bytes accepted from one batch sub-request.
-    pub max_batch_item_response_bytes: usize,
     /// Additional browser origins permitted to open `/api/v1/ws`. Origins use
     /// the standard `http://host[:port]` or `https://host[:port]` form.
     pub websocket_allowed_origins: Vec<String>,
@@ -78,9 +66,6 @@ impl Default for ApiResourceLimits {
             max_index_scan_rows: DEFAULT_MAX_INDEX_SCAN_ROWS,
             max_storage_rent_rows: DEFAULT_MAX_STORAGE_RENT_ROWS,
             max_index_response_bytes: DEFAULT_MAX_INDEX_RESPONSE_BYTES,
-            max_batch_request_bytes: DEFAULT_MAX_BATCH_REQUEST_BYTES,
-            max_batch_response_bytes: DEFAULT_MAX_BATCH_RESPONSE_BYTES,
-            max_batch_item_response_bytes: DEFAULT_MAX_BATCH_ITEM_RESPONSE_BYTES,
             websocket_allowed_origins: Vec::new(),
         }
     }
@@ -119,12 +104,6 @@ impl ApiResourceLimits {
             ("max_index_scan_rows", self.max_index_scan_rows as usize),
             ("max_storage_rent_rows", self.max_storage_rent_rows as usize),
             ("max_index_response_bytes", self.max_index_response_bytes),
-            ("max_batch_request_bytes", self.max_batch_request_bytes),
-            ("max_batch_response_bytes", self.max_batch_response_bytes),
-            (
-                "max_batch_item_response_bytes",
-                self.max_batch_item_response_bytes,
-            ),
         ] {
             if value == 0 {
                 return Err(ApiResourceLimitsError::Zero { field });
@@ -269,13 +248,13 @@ mod tests {
     #[test]
     fn rejects_zero_budgets_and_invalid_origins() {
         let limits = ApiResourceLimits {
-            max_batch_response_bytes: 0,
+            max_index_response_bytes: 0,
             ..Default::default()
         };
         assert!(matches!(
             limits.validate(),
             Err(ApiResourceLimitsError::Zero {
-                field: "max_batch_response_bytes"
+                field: "max_index_response_bytes"
             })
         ));
         let limits = ApiResourceLimits {

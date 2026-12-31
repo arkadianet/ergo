@@ -433,7 +433,7 @@ mod tests {
         let first = ApiServices::new();
         let second = ApiServices::new();
         let limits = ApiResourceLimits {
-            max_batch_response_bytes: 1024,
+            max_index_response_bytes: 1024,
             ..Default::default()
         };
         first.set_resource_limits(limits.clone()).unwrap();

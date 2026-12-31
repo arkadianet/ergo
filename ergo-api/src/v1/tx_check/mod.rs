@@ -16,18 +16,20 @@ use std::time::{Duration, Instant};
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::State;
+use axum::http::{header::CONTENT_TYPE, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use axum::{Json, Router};
+use axum::Router;
 use ergo_ser::ergo_box::ErgoBox;
 use serde::Deserialize;
 use utoipa::{IntoParams, ToSchema};
 
 pub use report::*;
 
+use super::auth::{require_tier, Tier, V1AuthConfig};
 use super::error::{v1_error, Reason, V1Error};
 use super::governor::{governor_mw, Governor, RouteClass};
-use super::routes::extract::V1Query;
+use super::routes::extract::{body_too_large, V1Query};
 use super::script::ScriptConfig;
 use super::ComputePool;
 
@@ -79,13 +81,27 @@ pub(crate) struct TxCheckState {
     pub limits: ScriptConfig,
 }
 
-pub(crate) fn tx_check_router(state: TxCheckState, governor: Arc<Governor>) -> Router {
+/// Public like `script/*`, or for operators with `[api.script]
+/// require_api_key = true`: the body can bring boxes with scripts of its own.
+pub(crate) fn tx_check_router(
+    state: TxCheckState,
+    governor: Arc<Governor>,
+    auth: Arc<V1AuthConfig>,
+) -> Router {
+    let tier = if state.limits.require_api_key {
+        Tier::Operator
+    } else {
+        Tier::Public
+    };
     Router::new()
         .route("/api/v1/transactions/check", post(check))
-        .route("/api/v1/mempool/check", post(check))
         .route_layer(axum::middleware::from_fn_with_state(
             governor.state(RouteClass::Compute),
             governor_mw,
+        ))
+        .route_layer(axum::middleware::from_fn_with_state(
+            auth.state(tier),
+            require_tier,
         ))
         .with_state(state)
 }
@@ -113,20 +129,19 @@ pub struct TxCheckBody {
     /// With the data of the box as well (`value`, `ergoTree`, `assets`,
     /// `additionalRegisters`, `creationHeight`, `transactionId`, `index`) a
     /// box the node does not know can still have its script checked.
-    #[schema(value_type = Vec<Object>)]
+    #[schema(value_type = Option<Vec<Object>>)]
     inputs: Option<Vec<serde_json::Value>>,
-    #[schema(rename = "dataInputs", value_type = Vec<Object>)]
+    #[schema(rename = "dataInputs", value_type = Option<Vec<Object>>)]
     data_inputs: Option<Vec<serde_json::Value>>,
     /// `value`, `ergoTree`, `creationHeight`, `assets`, `additionalRegisters`.
     /// Amounts are numbers or strings.
-    #[schema(value_type = Vec<Object>)]
+    #[schema(value_type = Option<Vec<Object>>)]
     outputs: Option<Vec<serde_json::Value>>,
 }
 
 /// `POST /api/v1/transactions/check` — what is wrong with a transaction: all
 /// broken rules at once, and for a script that is false the conditions that
-/// are, with their values. Nothing is sent or kept. Also mounted at
-/// `POST /api/v1/mempool/check`.
+/// are, with their values. Nothing is sent or kept.
 #[utoipa::path(
     post, path = "/api/v1/transactions/check", tag = "transactions",
     params(TxCheckQuery),
@@ -134,6 +149,7 @@ pub struct TxCheckBody {
     responses(
         (status = 200, description = "The report, for valid and invalid transactions alike", body = TxCheckReport),
         (status = 400, description = "The body is no transaction (deserialize); the detail names the place", body = V1Error),
+        (status = 401, description = "API key required when [api.script] require_api_key = true", body = V1Error),
         (status = 409, description = "This node holds no UTXO set to check against (submit_disabled)", body = V1Error),
         (status = 413, description = "The body or the transaction is too large", body = V1Error),
         (status = 429, description = "Rate limited", body = V1Error),
@@ -148,9 +164,12 @@ pub(crate) async fn check(
 ) -> Response {
     let body = match body {
         Ok(body) => body,
+        Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return body_too_large()
+        }
         Err(rejection) => {
             return v1_error(
-                Reason::IntentTooLarge,
+                Reason::BadRequest,
                 "the body could not be taken",
                 rejection.body_text(),
             )
@@ -176,7 +195,8 @@ fn answer(
     query: TxCheckQuery,
     body: &[u8],
 ) -> Response {
-    let unreadable = |detail: String| {
+    let unreadable = |mut detail: String| {
+        report::cut_text(&mut detail);
         v1_error(
             Reason::Deserialize,
             "the transaction cannot be read",
@@ -208,15 +228,15 @@ fn answer(
     };
     match node.check(request) {
         Ok(mut report) => {
-            if let Some(claimed) = read.claimed_id.filter(|id| *id != report.id) {
+            if let Some(claimed) = read.claimed_id.filter(|id| *id != report.tx_id) {
                 let claimed: String = claimed.chars().take(80).collect();
                 report.notes.push(format!(
                     "The body gives the id {claimed}, but this transaction has the id {}.",
-                    report.id
+                    report.tx_id
                 ));
             }
             report.notes.extend(read.notes);
-            Json(report).into_response()
+            ([(CONTENT_TYPE, "application/json")], report.into_json()).into_response()
         }
         Err(TxCheckError::Unreadable(detail)) => unreadable(detail),
         Err(TxCheckError::Unavailable(detail)) => v1_error(

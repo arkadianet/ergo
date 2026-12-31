@@ -366,7 +366,7 @@ fn project_tick(
             continue;
         }
         match ev.kind.as_str() {
-            "blockApplied" => {
+            "block_applied" => {
                 bus.publish(super::model::RealtimeEventBody::block_applied(
                     ev.unix_ms,
                     ev.header_id.clone().unwrap_or_default(),
@@ -389,13 +389,13 @@ fn project_tick(
                     },
                 ));
             }
-            "peerConnected" => {
+            "peer_connected" => {
                 bus.publish(super::model::RealtimeEventBody::peer_connected(
                     ev.unix_ms,
                     ev.addr.clone().unwrap_or_default(),
                 ));
             }
-            "peerDisconnected" => {
+            "peer_disconnected" => {
                 bus.publish(super::model::RealtimeEventBody::peer_disconnected(
                     ev.unix_ms,
                     ev.addr.clone().unwrap_or_default(),
@@ -440,7 +440,7 @@ mod tests {
         ApiNodeEvent {
             seq,
             unix_ms: 1_000,
-            kind: "blockApplied".into(),
+            kind: "block_applied".into(),
             height: Some(height),
             header_id: Some(format!("h{height}")),
             depth: None,
@@ -607,7 +607,7 @@ mod tests {
                     ApiNodeEvent {
                         seq: 1,
                         unix_ms: 3_000,
-                        kind: "peerConnected".into(),
+                        kind: "peer_connected".into(),
                         height: None,
                         header_id: None,
                         depth: None,
@@ -623,7 +623,7 @@ mod tests {
                     ApiNodeEvent {
                         seq: 2,
                         unix_ms: 4_000,
-                        kind: "peerDisconnected".into(),
+                        kind: "peer_disconnected".into(),
                         height: None,
                         header_id: None,
                         depth: None,

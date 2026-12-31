@@ -43,7 +43,7 @@ pub(super) fn build_events_projection(
                     txs,
                     size_bytes,
                 } => {
-                    ev.kind = "blockApplied".into();
+                    ev.kind = "block_applied".into();
                     ev.height = Some(height);
                     ev.header_id = Some(header_id);
                     ev.txs = Some(txs);
@@ -68,15 +68,15 @@ pub(super) fn build_events_projection(
                     ev.delivered_by = delivered_by;
                 }
                 K::PeerConnected { addr } => {
-                    ev.kind = "peerConnected".into();
+                    ev.kind = "peer_connected".into();
                     ev.addr = Some(addr);
                 }
                 K::PeerDisconnected { addr } => {
-                    ev.kind = "peerDisconnected".into();
+                    ev.kind = "peer_disconnected".into();
                     ev.addr = Some(addr);
                 }
                 K::IndexerStatus { status, detail } => {
-                    ev.kind = "indexerStatus".into();
+                    ev.kind = "indexer_status".into();
                     ev.detail = Some(match detail {
                         Some(d) => format!("{status} ({d})"),
                         None => status,
@@ -88,7 +88,7 @@ pub(super) fn build_events_projection(
                     ours,
                     theirs,
                 } => {
-                    ev.kind = "shadowDivergence".into();
+                    ev.kind = "shadow_divergence".into();
                     ev.height = Some(height);
                     ev.detail = Some(if ours.is_empty() {
                         kind
@@ -97,7 +97,7 @@ pub(super) fn build_events_projection(
                     });
                 }
                 K::SyncWedged { height, header_id } => {
-                    ev.kind = "syncWedged".into();
+                    ev.kind = "sync_wedged".into();
                     ev.height = Some(height);
                     ev.header_id = Some(header_id);
                     ev.detail = Some(
@@ -142,15 +142,15 @@ mod tests {
             event,
             serde_json::json!({
                 "seq": 1,
-                "unixMs": 1_700_000_000_000u64,
+                "unix_ms": 1_700_000_000_000u64,
                 "kind": "reorg",
                 "height": 100,
-                "headerId": "new-tip",
+                "header_id": "new-tip",
                 "depth": 2,
-                "droppedHeaderIds": ["old-100", "old-99"],
-                "returnedTxIds": ["aa11"],
-                "returnedTxsTotal": 1,
-                "deliveredBy": "1.2.3.4:9030",
+                "dropped_header_ids": ["old-100", "old-99"],
+                "returned_tx_ids": ["aa11"],
+                "returned_txs_total": 1,
+                "delivered_by": "1.2.3.4:9030",
             })
         );
     }
