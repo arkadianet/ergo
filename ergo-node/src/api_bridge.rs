@@ -59,6 +59,7 @@ use error::BridgeError;
 /// bridge reads via `load()` per request. Cheap to clone (Arc).
 pub type IdentitySlot = Arc<arc_swap::ArcSwap<ApiIdentity>>;
 
+#[derive(Clone)]
 pub struct SnapshotReadState {
     handle: SnapshotHandle,
     peer_details: Option<Arc<crate::peer_details::PeerResolver>>,
@@ -382,6 +383,12 @@ impl SnapshotReadState {
 }
 
 impl NodeReadState for SnapshotReadState {
+    fn pinned(&self) -> Option<Arc<dyn NodeReadState>> {
+        let mut still = self.clone();
+        still.handle = Arc::new(arc_swap::ArcSwap::new(self.handle.load_full()));
+        Some(Arc::new(still))
+    }
+
     fn probes(&self) -> Option<ergo_api::operator_control::NodeProbes> {
         self.runtime_control.as_ref().map(|control| {
             // Overlay live starvation/storage alarms onto the immutable snapshot

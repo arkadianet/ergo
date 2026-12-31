@@ -40,10 +40,11 @@ pub(crate) struct NodeInfo {
     responses((status = 200, description = "Software version, network, mode, features and start time", body = NodeInfo)),
 )]
 pub(crate) async fn info(State(s): State<OperatorState>) -> Response {
+    let read = s.read.pinned().unwrap_or(s.read);
     Json(NodeInfo {
-        info: s.read.info(),
-        identity: s.read.identity(),
-        activated_protocol_version: s.read.votes().block_version,
+        info: read.info(),
+        identity: read.identity(),
+        activated_protocol_version: read.votes().block_version,
     })
     .into_response()
 }
@@ -69,17 +70,18 @@ pub(crate) struct NodeSync {
     responses((status = 200, description = "Sync state, best header and best full block, download progress, block-apply and storage errors, position against the peers", body = NodeSync)),
 )]
 pub(crate) async fn sync(State(s): State<OperatorState>) -> Response {
-    let tip = s.read.tip();
-    let sync = s.read.sync();
+    let read = s.read.pinned().unwrap_or(s.read);
+    let tip = read.tip();
+    let sync = read.sync();
     Json(NodeSync {
-        status: s.read.status(),
+        status: read.status(),
         best_header: tip.best_header,
         best_full_block: tip.best_full_block,
         headers_chain_synced: sync.headers_chain_synced,
         download_window: sync.download_window,
         pending_blocks: sync.pending_blocks,
         recovery_done: sync.recovery_done,
-        chain_position: chain_position(s.read.as_ref()),
+        chain_position: chain_position(read.as_ref()),
     })
     .into_response()
 }

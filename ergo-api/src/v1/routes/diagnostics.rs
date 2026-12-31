@@ -408,7 +408,10 @@ fn verdict_str(worst: u8) -> &'static str {
     get, path = "/api/v1/diagnostics", tag = "diagnostics",
     responses((status = 200, description = "Composite verdict (worst of every sub-signal): ok/degraded/critical", body = Diagnostics)),
 )]
-pub async fn composite(State(state): State<V1State>) -> Response {
+pub async fn composite(State(mut state): State<V1State>) -> Response {
+    if let Some(pinned) = state.read.pinned() {
+        state.read = pinned;
+    }
     let peers = state.read.peers();
     let sync = state.read.sync();
     let fold = fold_peers(&peers, sync.best_full_block_height);

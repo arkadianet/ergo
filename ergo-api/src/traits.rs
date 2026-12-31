@@ -32,6 +32,11 @@ use crate::types::{
 /// in `ergo-node` overrides all of them. When adding a method here, make it
 /// required unless test fixtures genuinely never exercise the route.
 pub trait NodeReadState: Send + Sync {
+    /// The same reads, all from the state published last, for an answer made of
+    /// several of them. `None`: this one never changes.
+    fn pinned(&self) -> Option<std::sync::Arc<dyn NodeReadState>> {
+        None
+    }
     fn info(&self) -> ApiInfo;
     fn status(&self) -> ApiStatus;
     fn tip(&self) -> ApiTip;

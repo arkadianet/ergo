@@ -604,6 +604,63 @@ async fn node_info_t0_bare_snake_case() {
     assert!(v["activated_protocol_version"].is_number());
 }
 
+/// Changes with every read, so an answer has to ask it for a pinned state.
+struct Moving;
+impl NodeReadState for Moving {
+    fn pinned(&self) -> Option<Arc<dyn NodeReadState>> {
+        Some(Arc::new(StubRead))
+    }
+    fn info(&self) -> ApiInfo {
+        unreachable!()
+    }
+    fn status(&self) -> ApiStatus {
+        unreachable!()
+    }
+    fn tip(&self) -> ApiTip {
+        unreachable!()
+    }
+    fn sync(&self) -> ApiSyncStatus {
+        unreachable!()
+    }
+    fn peers(&self) -> Vec<ApiPeer> {
+        unreachable!()
+    }
+    fn mempool_summary(&self) -> ApiMempoolSummary {
+        unreachable!()
+    }
+    fn mempool_transactions(&self) -> ApiMempoolTransactions {
+        unreachable!()
+    }
+    fn mempool_transaction(&self, _tx_id_hex: &str) -> Option<ApiMempoolTransaction> {
+        unreachable!()
+    }
+    fn health(&self) -> ApiHealth {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn an_answer_of_several_reads_is_of_one_state() {
+    let state = OperatorState {
+        blocking: ergo_api::v1::BlockingReads::new(Default::default()).unwrap(),
+        read: Arc::new(Moving),
+        chain: Some(Arc::new(StubChain)),
+        admin: None,
+        mining: None,
+        private_queue: None,
+        network: NetworkPrefix::Mainnet,
+    };
+    let app = operator_router(
+        state,
+        ergo_api::v1::Governor::new(Default::default()).unwrap(),
+        default_auth(),
+    );
+    for uri in ["/api/v1/node/sync", "/api/v1/node/info"] {
+        let (status, _) = send(app.clone(), req(Method::GET, uri, None, None, None)).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+    }
+}
+
 #[tokio::test]
 async fn node_sync_answers_status_tips_progress_and_position_together() {
     let (status, v) = send(
