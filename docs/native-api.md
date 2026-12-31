@@ -161,6 +161,7 @@ All addresses are below `/api/v1`.
 | `/status` | `/node/sync` |
 | `/sync` | `/node/sync` |
 | `/tip` | `/node/sync` |
+| `/tokens` | removed: it never listed any token; read one by its id |
 | `/tokens/{token_id}/stats` | `/tokens/{token_id}/holders` |
 | `/transactions/fee-estimate` | `/mempool/fee-estimate` |
 | `/transactions/simulate` | `/transactions/check` |

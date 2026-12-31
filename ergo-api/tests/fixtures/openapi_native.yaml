@@ -2725,30 +2725,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/V1Error'
-  /api/v1/tokens:
-    get:
-      tags:
-      - tokens
-      summary: |-
-        `GET /api/v1/tokens` — mint-order list. `INDEXED_TOKEN`
-        is hash-keyed with no mint-sequence enumeration index, so there is no honest
-        way to enumerate every token in mint order today. Answers `503
-        state_unavailable` (never fabricated data) once the index is confirmed
-        present-but-disabled by the gate.
-      operationId: tokens_list
-      responses:
-        '409':
-          description: Extra index disabled, syncing or halted
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/V1Error'
-        '503':
-          description: Mint-order enumeration not available on this node (design gap)
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/V1Error'
   /api/v1/tokens/{token_id}:
     get:
       tags:

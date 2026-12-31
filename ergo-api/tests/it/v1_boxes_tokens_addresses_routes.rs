@@ -286,14 +286,6 @@ async fn token_by_id_malformed_is_invalid_token_id() {
     assert_eq!(reason(&body), "invalid_token_id");
 }
 
-#[tokio::test]
-async fn tokens_list_is_honest_state_unavailable_not_faked() {
-    let (_directory, indexer) = empty_index();
-    let (status, body) = get(Some(indexer.clone()), "/api/v1/tokens").await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(reason(&body), "state_unavailable");
-}
-
 // ----- addresses ----------------------------------------------------------
 
 #[tokio::test]

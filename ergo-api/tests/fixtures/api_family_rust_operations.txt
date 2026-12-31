@@ -61,7 +61,6 @@ post /api/v1/script/explain
 get /api/v1/stats/difficulty
 get /api/v1/stats/fees
 get /api/v1/stats/supply
-get /api/v1/tokens
 get /api/v1/tokens/{token_id}
 get /api/v1/tokens/{token_id}/holders
 post /api/v1/transactions/build

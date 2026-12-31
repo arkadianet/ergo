@@ -30,7 +30,7 @@ fn the_native_addresses_are_exactly_the_list() {
         .collect();
     assert_eq!(
         addresses.len(),
-        86,
+        85,
         "the list has {} addresses",
         addresses.len()
     );
@@ -47,6 +47,7 @@ async fn an_address_of_0_18_answers_like_any_unknown_one() {
     for path in [
         "/api/v1/chain/tip",
         "/api/v1/batch",
+        "/api/v1/tokens",
         "/api/v1/addresses/9f/boxes",
         "/api/v1/not-an-address",
     ] {

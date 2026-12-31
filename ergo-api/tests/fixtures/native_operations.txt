@@ -46,7 +46,6 @@ get /api/v1/node/sync
 get /api/v1/stats/difficulty
 get /api/v1/stats/fees
 get /api/v1/stats/supply
-get /api/v1/tokens
 get /api/v1/tokens/{token_id}
 get /api/v1/tokens/{token_id}/holders
 get /api/v1/transactions/{tx_id}

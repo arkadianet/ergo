@@ -105,7 +105,6 @@ Use BigInt with a lossless parser and send them in queries as decimal text."
         crate::v1::routes::boxes::boxes_by_template,
         crate::v1::routes::boxes::boxes_by_token,
         crate::v1::routes::tokens::token_by_id,
-        crate::v1::routes::tokens::tokens_list,
         crate::v1::routes::tokens::token_holders,
         crate::v1::routes::addresses::balance,
         crate::v1::routes::addresses::transactions,

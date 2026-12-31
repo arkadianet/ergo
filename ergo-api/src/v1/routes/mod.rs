@@ -442,7 +442,6 @@ pub fn v1_router(state: V1State, governor: Arc<Governor>) -> Router {
             "/api/v1/boxes/storage-rent",
             get(storage_rent::storage_rent),
         )
-        .route("/api/v1/tokens", get(tokens::tokens_list))
         .route(
             "/api/v1/tokens/{token_id}/holders",
             get(tokens::token_holders),

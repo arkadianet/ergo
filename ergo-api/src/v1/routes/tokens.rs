@@ -1,11 +1,9 @@
-//! `tokens/*` reads — by-id, list, holders.
+//! `tokens/*` reads — by-id, holders.
 //!
 //! `by-id` is a cheap point lookup. `holders` is a bounded full scan —
 //! walk the token's unspent boxes up to a hard cap, aggregate
 //! per address, and surface `scan_capped` honestly rather than return a
-//! silently-partial ranking. The mint-order `list` needs an enumeration
-//! index that does not exist yet, so it answers an honest
-//! `state_unavailable` instead of faking data.
+//! silently-partial ranking.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -93,34 +91,6 @@ pub async fn token_by_id(State(state): State<V1State>, Path(token_hex): Path<Str
             Ok(None) => token_not_found(),
         })
         .await
-}
-
-// ----- tokens (list) — honest gap ------------------------------------------
-
-/// `GET /api/v1/tokens` — mint-order list. `INDEXED_TOKEN`
-/// is hash-keyed with no mint-sequence enumeration index, so there is no honest
-/// way to enumerate every token in mint order today. Answers `503
-/// state_unavailable` (never fabricated data) once the index is confirmed
-/// present-but-disabled by the gate.
-#[utoipa::path(
-    get, path = "/api/v1/tokens", tag = "tokens",
-    responses(
-        (status = 409, description = "Extra index disabled, syncing or halted", body = V1Error),
-        (status = 503, description = "Mint-order enumeration not available on this node (design gap)", body = V1Error),
-    ),
-)]
-pub async fn tokens_list(State(state): State<V1State>) -> Response {
-    // Gate first so a disabled index reads `indexer_disabled`, not the
-    // capability gap.
-    if let Err(e) = state.indexer() {
-        return *e;
-    }
-    v1_error(
-        Reason::StateUnavailable,
-        "token mint-order enumeration is not available on this node",
-        "listing every minted token needs a mint-sequence index that is not \
-         built; query a known token by id instead",
-    )
 }
 
 // ----- tokens/{token_id}/holders (bounded scan) ---------------
