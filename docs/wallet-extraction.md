@@ -302,6 +302,58 @@ A miner without a configured reward key keeps the first-address key of a
 wallet an earlier release left in `state.redb`; otherwise `[mining]` needs
 `miner_reward_address` or `miner_public_key_hex`.
 
+### One address for applications written for the Scala node
+
+The node answers `/wallet/*` and `/scan/*` with `410 wallet_moved`, so an
+application that expects both APIs at one address needs a second base URL. To
+use one, point it at the daemon and set in the daemon's configuration:
+
+```toml
+[api]
+serve_node_api = true
+```
+
+The daemon answers `/wallet/*` and `/scan/*` itself and passes these on to
+`node_url`, without a credential, as the node serves them:
+
+- `GET /info`, and the reads below `/blocks`, `/blockchain`, `/transactions`,
+  `/utxo`, `/utils`, `/script`, `/emission`, `/nipopow` and `/peers`;
+- `POST /transactions`, `/transactions/bytes`, `/transactions/check` and
+  `/transactions/checkBytes`.
+
+The exact list is `PASSED_ON` in `ergo-walletd/src/node_routes.rs`. Everything
+else is `403 not-passed-on`: `/mining/*`, `/node/shutdown`, `/peers/connect`,
+`POST /blocks`, the node's dashboard, and routes neither side knows.
+`/api/v1/*` is always the daemon's own; the node's native routes are at the node
+only.
+
+The daemon's own answers can differ from the Scala node's:
+`/wallet/transaction/generate` and `/wallet/transaction/sign` answer
+`{"transaction": {"bytes": "<hex>"}}`, not the transaction as JSON. Send that hex
+string to `/transactions/bytes`.
+
+- **Credentials.** The node sees the path, the query, the body and the
+  `Accept`, `Accept-Encoding` and `Content-Type` headers. `api_key`,
+  `Authorization` and cookies stay at the daemon. The node never passes
+  requests on to the daemon, because it would then see the wallet password.
+- **Answers.** Status, body and content type are the node's. Redirects are not
+  followed. The daemon adds headers that keep a browser from running an answer
+  as a page.
+- **Browsers.** The `Host` check applies. A request that a browser sends for a
+  page of another site is `403 origin-not-allowed`.
+- **Limits.** Request bodies have the node's limits. An answer may have 64 MiB
+  and take 60 seconds, and one that is cut off ends the connection. 16 requests
+  run at the same time; one that waits 5 seconds for its turn is `503 busy`. The
+  daemon's own routes are not counted. A passed-on request does not reset the
+  idle lock.
+- **Node down.** `503` with `{"error": 503, "reason": "node-unreachable", …}`.
+  With `node-no-answer` or `504 node-timeout` the node may have received the
+  request, so look for a transaction before sending it again.
+
+Whoever reaches the daemon's address reaches these routes. Behind a reverse
+proxy that is everyone the proxy lets in, and a node on the same host counts
+them as local clients, which have no request budget.
+
 ## Parallel library work
 
 [#612](https://github.com/arkadianet/ergo/issues/612) follows Phase 3 as two

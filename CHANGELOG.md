@@ -16,6 +16,12 @@ infrastructure.
 
 ## [Unreleased]
 
+## [0.19.0] - YYYY-MM-DD
+
+### Added
+
+- **One address for applications written for the Scala node.** With `[api] serve_node_api = true`, `ergo-walletd` also answers the node's public Scala-compatible routes by passing them on to `node_url`: public reads, and sending and checking transactions. It is off by default, because these routes need no `api_key`. See [wallet extraction](docs/wallet-extraction.md#one-address-for-applications-written-for-the-scala-node).
+
 ## [0.18.3] - 2026-12-31
 
 ### Added
