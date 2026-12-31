@@ -395,6 +395,41 @@ impl Store {
         self.dir.join(format!("{generation:08}.journal"))
     }
 
+    /// A later journal can still hold records whose numbers are about to be
+    /// reused. We must find and remove it before accepting another commit.
+    fn remove_unused_files(&self) -> Result<(), StateError> {
+        let index = self.index();
+        let last = index.layers.last().expect("one journal").generation;
+        let failed = |error| io_error(&self.dir, "list", error);
+        let entries = std::fs::read_dir(&self.dir)
+            .map_err(failed)?
+            .collect::<std::io::Result<Vec<_>>>()
+            .map_err(failed)?;
+        for entry in entries {
+            let path = entry.path();
+            if path == index.base.path || index.layers.iter().any(|layer| layer.path == path) {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let journal = name.strip_suffix(".journal");
+            if journal.is_none() && !name.ends_with(".checkpoint") && !name.ends_with(".new") {
+                continue;
+            }
+            if let Err(error) = fs::remove_file(&path) {
+                if journal
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .is_some_and(|n| n > last)
+                {
+                    return Err(io_error(&path, "remove", error));
+                }
+                warn!(path = %path.display(), %error, "cannot remove a state tree file");
+            }
+        }
+        Ok(())
+    }
+
     fn get(&self, id: u64) -> Result<Option<Vec<u8>>, StateError> {
         let index = self.index();
         for layer in index.layers.iter().rev() {
@@ -608,7 +643,8 @@ impl TreeFiles {
             return Ok(files);
         };
         let store = Self::open_store(&files.root, row, expected, false)?;
-        files.remove_others(Some(&store));
+        store.remove_unused_files()?;
+        files.remove_others(Some(&store.dir));
         // An empty journal that a crash left must not come back when there are
         // records with the numbers it goes on from.
         sync_dir(&store.dir)?;
@@ -743,64 +779,41 @@ impl TreeFiles {
         Ok(store)
     }
 
-    /// Remove files of an unfinished checkpoint, and trees that no `state.redb`
-    /// was ever made to name. Another complete tree is left alone: its database
-    /// may only have been moved away.
-    fn remove_others(&self, store: Option<&Store>) {
-        let mut keep = Vec::new();
-        if let Some(store) = store {
-            let index = store.index();
-            keep.push(store.dir.clone());
-            keep.push(store.dir.join(CURRENT));
-            keep.push(index.base.path.clone());
-            keep.extend(index.layers.iter().map(|layer| layer.path.clone()));
-        }
-        let entries = |dir: &Path| {
-            std::fs::read_dir(dir)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|entry| entry.path())
-                .collect::<Vec<_>>()
+    /// Remove trees that no `state.redb` was ever made to name. Another
+    /// complete tree is left alone: its database may only have been moved away.
+    fn remove_others(&self, current: Option<&Path>) {
+        let entries = match std::fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => {
+                warn!(path = %self.root.display(), %error, "cannot list other state trees");
+                return;
+            }
         };
-        let is_ours = |path: &Path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| {
-                    [".checkpoint", ".journal", ".new"]
-                        .iter()
-                        .any(|end| name.ends_with(end))
-                        || name == CURRENT
-                })
-        };
-        for dir in entries(&self.root) {
+        for entry in entries {
+            let dir = match entry {
+                Ok(entry) => entry.path(),
+                Err(error) => {
+                    warn!(path = %self.root.display(), %error, "cannot list a state tree");
+                    continue;
+                }
+            };
             let is_tree = dir
                 .file_name()
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| name.len() == 32 && hex::decode(name).is_ok());
-            if !is_tree {
+            if !is_tree || current == Some(dir.as_path()) {
                 continue;
             }
-            let current = keep.contains(&dir);
-            if !current && !dir.join(UNNAMED).exists() && dir.join(CURRENT).exists() {
+            if !dir.join(UNNAMED).exists() && dir.join(CURRENT).exists() {
                 warn!(
                     path = %dir.display(),
                     "a state tree of another state.redb; it can be deleted if that is gone",
                 );
                 continue;
             }
-            if !current {
-                if let Err(error) = fs::remove_tree(&dir) {
-                    warn!(path = %dir.display(), %error, "cannot remove a state tree");
-                }
-                continue;
-            }
-            for path in entries(&dir) {
-                if is_ours(&path) && !keep.contains(&path) {
-                    if let Err(error) = fs::remove_file(&path) {
-                        warn!(path = %path.display(), %error, "cannot remove a state tree file");
-                    }
-                }
+            if let Err(error) = fs::remove_tree(&dir) {
+                warn!(path = %dir.display(), %error, "cannot remove a state tree");
             }
         }
     }

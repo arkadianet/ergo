@@ -47,6 +47,7 @@ pub(super) enum Fault {
     Sync(&'static str, usize),
     /// Half of the bytes are written.
     Write(&'static str, usize),
+    Remove(&'static str, usize),
     SetLen(&'static str, usize),
     Create(&'static str, usize),
     /// The record is in the journal, but its commit does not come.
@@ -177,6 +178,7 @@ impl Watched {
             let (path, end, skip) = match (op, fault) {
                 (Op::Sync(path), Fault::Sync(end, skip))
                 | (Op::Write(path, ..), Fault::Write(end, skip))
+                | (Op::Remove(path), Fault::Remove(end, skip))
                 | (Op::SetLen(path, _), Fault::SetLen(end, skip))
                 | (Op::Create(path), Fault::Create(end, skip)) => (path, end, skip),
                 _ => return false,

@@ -67,12 +67,44 @@ async fn a_damaged_state_database_is_named_with_the_next_step() {
         assert!(
             error.contains("state.redb cannot be used")
                 && error.contains("ergo-node restore")
-                && error.contains("move the file away"),
+                && error.contains("move `state.redb`")
+                && error.contains("`state.tree/`"),
             "{error}"
         );
         // Nothing is thrown away on the operator's behalf.
         assert_eq!(std::fs::metadata(&path).unwrap().len(), bytes.len() as u64);
     }
+}
+
+#[tokio::test]
+async fn tree_damage_includes_recovery_advice_for_both_parts_of_the_state() {
+    let dir = tempfile::tempdir().unwrap();
+    spawn_node(make_test_config(dir.path().to_path_buf()))
+        .await
+        .shutdown()
+        .await
+        .unwrap();
+    let checkpoint = std::fs::read_dir(dir.path().join("state.tree"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join("00000001.checkpoint");
+    let mut bytes = std::fs::read(&checkpoint).unwrap();
+    bytes[28] ^= 1;
+    std::fs::write(&checkpoint, &bytes).unwrap();
+
+    let error = start_error(dir.path()).await;
+    for part in [
+        "00000001.checkpoint",
+        "state.redb cannot be used",
+        "state.tree/",
+        "ergo-node restore",
+    ] {
+        assert!(error.contains(part), "{error}");
+    }
+    assert_eq!(std::fs::read(checkpoint).unwrap(), bytes);
 }
 
 #[cfg(unix)]

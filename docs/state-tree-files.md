@@ -105,7 +105,10 @@ durable block as after a crash.
 A record that was written but never committed is cut off again, and that is on
 disk before the next durable commit. Should it still be there after a power cut,
 the start does not take it for the next one: where a newer journal has records,
-that one says where the older one ended.
+that one says where the older one ended. Before it can reuse any record numbers,
+the node must list the current tree and remove all later journals. If either
+operation fails, startup stops. After the file or directory becomes accessible
+again, restart the node.
 
 The tests in `power_cases.rs` record every write, change of length, sync, rename
 and removal of the tree files and of `state.redb`, and cut the power after each.

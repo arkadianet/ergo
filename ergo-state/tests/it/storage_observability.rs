@@ -216,8 +216,33 @@ fn diagnostics_nested_redb_io_retains_errno_kind_and_chain() {
     );
     assert_eq!(diagnostics.raw_os_error, Some(IO_ERRNO));
     assert!(diagnostics.chain.contains("state persistence incident"));
+    assert_eq!(diagnostics.chain.matches("io::Error(kind=").count(), 1);
     assert!(diagnostics.chain.contains("redb transaction error"));
     assert!(diagnostics.chain.contains(&io_errno_message()));
+}
+
+#[test]
+fn direct_tree_io_preserves_the_errno_and_counts_one_failure() {
+    let error = IncidentError {
+        source: StateError::TreeFilesIo {
+            path: "00000001.journal".into(),
+            what: "write",
+            error: io::Error::from_raw_os_error(IO_ERRNO),
+        },
+    };
+    let diagnostics = ErrorDiagnostics::from_error(&error);
+    assert_eq!(diagnostics.class, StorageErrorClass::Io);
+    assert_eq!(diagnostics.raw_os_error, Some(IO_ERRNO));
+    assert_eq!(diagnostics.io_kind, Some(io_errno_kind()));
+    assert!(diagnostics.chain.contains("00000001.journal"));
+    assert_eq!(diagnostics.chain.matches("io::Error(kind=").count(), 1);
+
+    let reporter = StorageFailureReporter::new(Duration::from_secs(30));
+    reporter.record_at(&context("write_journal"), &error, UNIX_EPOCH);
+    let health = reporter.health_snapshot();
+    assert_eq!(health.health, StorageHealth::IoFailed);
+    assert_eq!(health.io_failures_total, 1);
+    assert_eq!(health.previous_io_failures_total, 0);
 }
 
 #[test]

@@ -294,6 +294,76 @@ fn files_that_do_not_belong_to_the_database_are_refused() {
     assert_eq!(len, sample.states[2].1);
 }
 
+#[test]
+fn current_tree_listing_failure_is_an_io_error() {
+    let sample = Sample::new();
+    let root = root_of(&sample.dir.path().join("state.redb"));
+    let mut store = TreeFiles::open_store(&root, sample.row, None, false).unwrap();
+    // A file in place of a directory fails even for a privileged test user.
+    store.dir = sample.file(CURRENT);
+    assert!(matches!(
+        store.remove_unused_files(),
+        Err(StateError::TreeFilesIo { what: "list", .. })
+    ));
+}
+
+#[test]
+fn a_later_journal_must_go_before_reusing_its_record_numbers() {
+    use super::power::{Fault, Watch};
+
+    let sample = Sample::new();
+    let path = sample.dir.path().join("state.redb");
+    let later = sample.file("00000002.journal");
+    // The database kept record 3. A later journal already holds record 4.
+    let bytes = fs::read(sample.file("00000001.journal")).unwrap();
+    let mut abandoned = journal::file_header(&sample.row.store, 3).to_vec();
+    abandoned.extend_from_slice(&bytes[sample.states[2].1 as usize..]);
+    fs::write(&later, abandoned).unwrap();
+    assert_eq!(
+        journal::goes_on_from(&later, &sample.row.store).unwrap(),
+        Some(3)
+    );
+    let open = || {
+        TreeFiles::open(
+            &path,
+            Some(TreeRow {
+                seq: 3,
+                ..sample.row
+            }),
+            Some((3, [3; 33])),
+        )
+    };
+    let watch = Watch::start(sample.dir.path());
+    watch.fail(Fault::Remove("00000002.journal", 0));
+    let error = open().err().expect("must not reuse record 4");
+    assert!(
+        matches!(&error, StateError::TreeFilesIo { path, what: "remove", .. } if path.ends_with("00000002.journal")),
+        "{error}"
+    );
+    assert!(!error.is_damage());
+    assert!(later.exists());
+    assert_eq!(watch.faults_left(), 0);
+
+    // Failure to remove an older journal or a partial checkpoint is harmless.
+    for name in ["00000000.journal", "checkpoint.new"] {
+        fs::write(sample.file(name), []).unwrap();
+        watch.fail(Fault::Remove(name, 0));
+    }
+    let files = open().unwrap();
+    assert!(!later.exists());
+    assert_eq!(watch.faults_left(), 0);
+    let db = Database::open(&path).unwrap();
+    let write = crate::begin_write_qr(&db).unwrap();
+    files
+        .append(block(14), &Changes::new())
+        .unwrap()
+        .commit(write, true)
+        .unwrap();
+    drop(files);
+    // A restart must see the replacement, not the abandoned record.
+    TreeFiles::open(&path, Some(sample.row), Some((14, [14; 33]))).unwrap();
+}
+
 // ----- the same as the table -----
 
 /// Changes go to the files and, with the same commits, to the old table.
@@ -806,6 +876,19 @@ fn recorded_type(path: &Path) -> String {
     let table = txn.open_table(CHAIN_STATE_META).unwrap();
     let row = table.get(DATA_DIR_STATE_TYPE_KEY).unwrap().unwrap();
     String::from_utf8(row.value().to_vec()).unwrap()
+}
+
+#[test]
+fn a_genesis_only_utxo_directory_converts_and_reopens() {
+    let (_dir, path, root) = old_directory(0);
+    assert_eq!(recorded_type(&path), "utxo");
+    for _ in 0..2 {
+        let store = StateStore::open(&path).unwrap();
+        store.verify_or_init_state_type("utxo").unwrap();
+        assert_eq!(computed_root(&store), (0, root));
+        drop(store);
+        assert_eq!(recorded_type(&path), STATE_TYPE);
+    }
 }
 
 #[test]
