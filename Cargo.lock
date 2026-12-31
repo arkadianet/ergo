@@ -1168,6 +1168,7 @@ dependencies = [
  "bincode",
  "blake2 0.10.6",
  "bytes",
+ "crc32fast",
  "crossbeam-channel",
  "ergo-avltree",
  "ergo-chain-spec",

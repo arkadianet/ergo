@@ -125,7 +125,7 @@ fn durable_checkpoint_resumes_after_database_reopen() {
             .is_empty()
     );
     drop(db);
-    let db = Database::open(dir.path().join("state.redb")).unwrap();
+    let db = testing::open_database(&dir.path().join("state.redb"));
     assert_eq!(discover(&db, false).unwrap().matched_boxes, 39);
     assert!(db
         .begin_read()
@@ -467,8 +467,8 @@ fn discovery_persists_key_coverage_and_flags_new_keys_until_rediscovery() {
     assert!(store.begin_read().unwrap().scan_invalidated().unwrap());
     drop(store);
     drop(db);
-    let db = Database::open(dir.path().join("state.redb")).unwrap();
-    let read = redb::ReadableDatabase::begin_read(&db).unwrap();
+    let db = testing::open_database(&dir.path().join("state.redb"));
+    let read = redb::ReadableDatabase::begin_read(&*db).unwrap();
     let meta = coverage(&read).unwrap().unwrap();
     assert_eq!(meta.covered_pubkeys, vec![PK.to_string()]);
     assert_eq!(
@@ -477,7 +477,7 @@ fn discovery_persists_key_coverage_and_flags_new_keys_until_rediscovery() {
     );
     drop(read);
     assert_eq!(discover(&db, false).unwrap().matched_boxes, 4);
-    assert!(!requires_discovery(&redb::ReadableDatabase::begin_read(&db).unwrap()).unwrap());
+    assert!(!requires_discovery(&redb::ReadableDatabase::begin_read(&*db).unwrap()).unwrap());
 }
 
 #[test]
@@ -584,6 +584,12 @@ fn external_wallet() -> (tempfile::TempDir, Database) {
     (dir, db)
 }
 
+use crate::tree_files::testing;
+
+fn nodes_of(dir: &tempfile::TempDir, snapshot: &redb::ReadTransaction) -> NodeReader {
+    NodeReader::open_offline(&dir.path().join("state.redb"), snapshot).unwrap()
+}
+
 #[test]
 fn external_discovery_writes_only_the_wallet_target_and_preserves_honest_coverage() {
     let (source_dir, source, _) = fixture(5);
@@ -593,7 +599,8 @@ fn external_discovery_writes_only_the_wallet_target_and_preserves_honest_coverag
     let source = redb::ReadOnlyDatabase::open(&source_path).unwrap();
     let (_target_dir, target) = external_wallet();
     let snapshot = source.begin_read().unwrap();
-    let result = discover_into(&snapshot, &target, false).unwrap();
+    let result =
+        discover_into(&snapshot, &nodes_of(&source_dir, &snapshot), &target, false).unwrap();
     assert_eq!(result.matched_boxes, 4);
     assert!(!result.history_complete);
     assert!(coverage(&snapshot).unwrap().is_none());
@@ -619,7 +626,7 @@ fn external_discovery_writes_only_the_wallet_target_and_preserves_honest_coverag
 
 #[test]
 fn external_discovery_checkpoint_uses_source_anchor_and_target_keys() {
-    let (_source_dir, source, boxes) = fixture(40);
+    let (source_dir, source, boxes) = fixture(40);
     let (_target_dir, target) = external_wallet();
     let snapshot = source.begin_read().unwrap();
     let mut job = Job {
@@ -640,7 +647,7 @@ fn external_discovery_checkpoint_uses_source_anchor_and_target_keys() {
     }
     checkpoint(&target, &job, &mut pending).unwrap();
     assert_eq!(
-        discover_into(&snapshot, &target, false)
+        discover_into(&snapshot, &nodes_of(&source_dir, &snapshot), &target, false)
             .unwrap()
             .matched_boxes,
         39
@@ -650,12 +657,14 @@ fn external_discovery_checkpoint_uses_source_anchor_and_target_keys() {
     drop(snapshot);
     crate::maintenance::test_set_tip(&source, 1001);
     let snapshot = source.begin_read().unwrap();
-    assert!(discover_into(&snapshot, &target, false)
-        .unwrap_err()
-        .to_string()
-        .contains("checkpoint tip"));
+    assert!(
+        discover_into(&snapshot, &nodes_of(&source_dir, &snapshot), &target, false)
+            .unwrap_err()
+            .to_string()
+            .contains("checkpoint tip")
+    );
     assert_eq!(
-        discover_into(&snapshot, &target, true)
+        discover_into(&snapshot, &nodes_of(&source_dir, &snapshot), &target, true)
             .unwrap()
             .anchor_height,
         1001
@@ -667,7 +676,7 @@ fn external_discovery_refuses_pending_jobs_before_mutating_target() {
     use ergo_wallet_service::wallet::mining_jobs::JOURNAL;
     use redb::TableHandle;
 
-    let (_source_dir, source, _) = fixture(5);
+    let (source_dir, source, _) = fixture(5);
     let (_target_dir, target) = external_wallet();
     let txn = crate::begin_write_qr(&target).unwrap();
     txn.open_table(JOURNAL)
@@ -717,9 +726,11 @@ fn external_discovery_refuses_pending_jobs_before_mutating_target() {
     };
     let before = target_contents();
     let snapshot = source.begin_read().unwrap();
-    assert!(discover_into(&snapshot, &target, false)
-        .unwrap_err()
-        .to_string()
-        .contains("non-terminal wallet mining jobs"));
+    assert!(
+        discover_into(&snapshot, &nodes_of(&source_dir, &snapshot), &target, false)
+            .unwrap_err()
+            .to_string()
+            .contains("non-terminal wallet mining jobs")
+    );
     assert_eq!(target_contents(), before);
 }

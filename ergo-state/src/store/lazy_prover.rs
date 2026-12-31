@@ -484,18 +484,10 @@ mod tests {
         for index in 0..4096 {
             tree.insert(key(index), vec![42; 32]);
         }
-        let write = db.begin_write().unwrap();
-        {
-            let mut table = write.open_table(crate::store::AVL_NODES).unwrap();
-            for (id, node) in tree.all_nodes() {
-                table
-                    .insert(id, crate::store::node_to_bytes(&node).as_slice())
-                    .unwrap();
-            }
-        }
-        write.commit().unwrap();
+        crate::tree_files::testing::put(&db, tree.all_nodes());
+        let files = crate::tree_files::testing::files_of(&db);
         let mut disk_tree = AvlTree::new_with_arena(
-            Box::new(CachedDiskArena::new(db, 4096)),
+            Box::new(CachedDiskArena::new(files, 4096)),
             tree.root_id(),
             tree.tree_height(),
             tree.next_id(),

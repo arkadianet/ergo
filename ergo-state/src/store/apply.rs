@@ -523,7 +523,7 @@ impl StateStore {
     /// On error, rebuilds in-memory state from disk via
     /// `rebuild_from_committed`.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn apply_utxo_changes(
+    pub(crate) fn apply_utxo_changes(
         &mut self,
         height: u32,
         header_id: &[u8; 32],

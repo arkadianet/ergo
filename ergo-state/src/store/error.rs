@@ -313,6 +313,21 @@ pub enum StateError {
     /// configured value (from the current run's config) are
     /// preserved so operators can identify the misconfiguration
     /// without parsing Display strings.
+    /// A file of the state tree could not be read or written.
+    #[error("cannot {what} the state tree file {path}: {error}")]
+    TreeFilesIo {
+        path: String,
+        what: &'static str,
+        #[source]
+        error: std::io::Error,
+    },
+    /// The state tree files are damaged, or belong to another `state.redb`.
+    /// The node must not go on with them.
+    #[error("the state tree files are damaged or do not belong here: {path}: {reason}")]
+    TreeFilesDamaged { path: String, reason: String },
+    /// An earlier failure, after which no block can be written any more.
+    #[error("the state tree cannot be written any more: {reason}")]
+    TreeFilesStopped { reason: String },
     #[error(
         "state_type mismatch: data_dir initialized for {recorded:?}, config requests {configured:?} \
          (use a fresh data_dir for the new mode)"

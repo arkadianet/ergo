@@ -15,12 +15,12 @@ use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use ergo_primitives::digest::{blake2b256, Digest32};
-use redb::ReadOnlyTable;
 
-use super::{CommittedSnapshot, StateError, AVL_NODES};
+use super::{CommittedSnapshot, StateError};
 use crate::avl::digest::{internal_label, leaf_label};
 use crate::avl::node::{AvlNode, NodeId};
 use crate::avl::snapshot_codec::{serialize_prover_node, ChildLabels, KEY_SIZE, LABEL_SIZE};
+use crate::tree_files::NodeReader;
 
 const MAGIC: &[u8; 16] = b"ergo utxo snap 1";
 const EXTENSION: &str = "snapshot";
@@ -276,7 +276,7 @@ impl ChildLabels for NoLabels {
 }
 
 struct Walk<'a> {
-    nodes: ReadOnlyTable<u64, &'static [u8]>,
+    nodes: &'a NodeReader,
     out: Output,
     manifest_depth: u16,
     chunks: Vec<u8>,
@@ -303,7 +303,7 @@ impl Walk<'_> {
             return Err(corrupt("the tree is higher than it can be").into());
         }
         let node = match self.nodes.get(id)? {
-            Some(row) => crate::store::node_from_bytes(row.value())?,
+            Some(row) => crate::store::node_from_bytes(&row)?,
             None => return Err(corrupt("missing node during a state snapshot").into()),
         };
         bytes.extend_from_slice(&serialize_prover_node(&node, &NoLabels)?);
@@ -382,7 +382,7 @@ impl CommittedSnapshot {
         let file = File::create(&partial_path)?;
         let mut partial = Partial(Some(partial_path.clone()));
         let mut walk = Walk {
-            nodes: self.txn.open_table(AVL_NODES)?,
+            nodes: &self.nodes,
             out: Output {
                 file: BufWriter::with_capacity(1 << 20, file),
                 offset: 0,

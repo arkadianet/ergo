@@ -20,9 +20,10 @@ use crate::avl::node::NULL_NODE;
 use crate::chain::{ChainStateMeta, HeaderMeta};
 use crate::store::{
     difficulty_headers_needed, header_ids_best_first, CommittedSnapshot, PopowByIdLookup,
-    PopowMissingAt, StateError, AVL_NODES, BLOCK_SECTIONS, CHAIN_INDEX, CHAIN_STATE_META, HEADERS,
+    PopowMissingAt, StateError, BLOCK_SECTIONS, CHAIN_INDEX, CHAIN_STATE_META, HEADERS,
     HEADER_CHAIN_INDEX, HEADER_META, MODIFIER_TYPE_INDEX, STATE_META,
 };
+use crate::tree_files::{NodeReader, TreeFiles};
 
 pub(crate) fn applied_header_id_in_txn(
     txn: &redb::ReadTransaction,
@@ -54,6 +55,8 @@ pub(crate) fn applied_header_id_in_txn(
 #[derive(Clone)]
 pub struct ChainStoreReader {
     db: Arc<Database>,
+    /// The state tree of `db`; not there if only the database was opened.
+    tree_files: Option<Arc<TreeFiles>>,
 }
 
 /// Committed best-full-block tip `(height, id)` decoded from `chain_state_meta`,
@@ -162,7 +165,7 @@ impl ChainStoreReader {
     /// [`crate::store::StateStore`]. Crate-private so external callers
     /// always go through `StateStore::reader()`.
     pub(crate) fn new(db: Arc<Database>) -> Self {
-        Self { db }
+        Self::new_from_db(db)
     }
 
     /// Read the committed [`ChainStateMeta`] row — `None` before the
@@ -194,7 +197,8 @@ impl ChainStoreReader {
     /// (e.g. the wallet writer task's `ChainStateAccessorImpl`, which holds
     /// `Arc<redb::Database>` from `StateStore::db_arc()`).
     pub fn new_from_db(db: Arc<Database>) -> Self {
-        Self { db }
+        let tree_files = crate::redb_util::tree_files_of(&db);
+        Self { db, tree_files }
     }
 
     /// Open a [`CommittedSnapshot`] over the committed (durable) state — the
@@ -899,11 +903,11 @@ impl ChainStoreReader {
     }
 
     /// Lookup a box by box_id from the committed UTXO set, walking the
-    /// AVL+ tree directly via redb. Returns the canonical serialized box
+    /// AVL+ tree directly. Returns the canonical serialized box
     /// bytes (no reserialization) or `None` if the box isn't committed.
     ///
-    /// Uses a single `ReadTransaction` for both `STATE_META` and
-    /// `AVL_NODES` so the walk is snapshot-consistent: mixing a newer
+    /// Reads `STATE_META` and the tree at the same block, so that the walk is
+    /// snapshot-consistent: mixing a newer
     /// tree's meta with an older snapshot's nodes (or vice versa) could
     /// otherwise produce false hits or false misses across a commit
     /// boundary.
@@ -911,14 +915,13 @@ impl ChainStoreReader {
     /// Returns `Ok(None)` when there is no committed state, the tree
     /// root is `NULL_NODE`, or the key is absent. Returns `Err` only on
     /// physical corruption: malformed `StateMeta` row, malformed AVL
-    /// node bytes, unknown node tag, an internal node referencing a
-    /// missing or null child, or a missing `AVL_NODES` table when
-    /// `STATE_META` advertises a non-zero root.
+    /// node bytes, unknown node tag, or an internal node referencing a
+    /// missing or null child.
     ///
     /// Does NOT consult the mempool — that overlay belongs to a
     /// higher-level seam.
     pub fn lookup_box(&self, box_id: &[u8; 32]) -> Result<Option<Vec<u8>>, StateError> {
-        let read_txn = self.db.begin_read()?;
+        let (read_txn, nodes) = NodeReader::begin_read(&self.db, self.tree_files.as_deref())?;
 
         let meta_table = match read_txn.open_table(STATE_META) {
             Ok(t) => t,
@@ -937,11 +940,11 @@ impl ChainStoreReader {
             });
         }
         let root_node_id = u64::from_be_bytes(meta_bytes[38..46].try_into().unwrap());
-        lookup_box_in_txn(&read_txn, root_node_id, box_id)
+        lookup_box_at(&nodes, root_node_id, box_id)
     }
 }
 
-/// Single-box descent over the committed AVL+ within ONE read transaction.
+/// Single-box descent over the committed AVL+ at ONE block.
 ///
 /// Shared by [`ChainStoreReader::lookup_box`] (fresh per-call txn) and
 /// `CommittedSnapshot::lookup_box` (the snapshot's one held txn) so both
@@ -952,38 +955,22 @@ impl ChainStoreReader {
 /// path still walks). `root_node_id` is the committed AVL root for the view.
 /// `Ok(None)` for an empty tree or absent key; `Err(DbCorruption)` for a
 /// missing/malformed node or a null internal child.
-pub(crate) fn lookup_box_in_txn(
-    read_txn: &redb::ReadTransaction,
+pub(crate) fn lookup_box_at(
+    nodes: &NodeReader,
     root_node_id: u64,
     box_id: &[u8; 32],
 ) -> Result<Option<Vec<u8>>, StateError> {
     if root_node_id == NULL_NODE {
         return Ok(None);
     }
-    let nodes_table = match read_txn.open_table(AVL_NODES) {
-        Ok(t) => t,
-        Err(redb::TableError::TableDoesNotExist(_)) => {
-            return Err(StateError::DbCorruption {
-                table: "avl_nodes",
-                key: hex::encode(root_node_id.to_be_bytes()),
-                reason: format!(
-                    "table missing but state_meta advertises root_node_id={root_node_id}"
-                ),
-            });
-        }
-        Err(e) => return Err(e.into()),
-    };
     let mut id = root_node_id;
     loop {
-        let guard = nodes_table
-            .get(id)?
-            .ok_or_else(|| StateError::DbCorruption {
-                table: "avl_nodes",
-                key: hex::encode(id.to_be_bytes()),
-                reason: format!("missing node id {id} during walk"),
-            })?;
-        let node = parse_walk_node(guard.value())?;
-        drop(guard);
+        let node = nodes.get(id)?.ok_or_else(|| StateError::DbCorruption {
+            table: "avl_nodes",
+            key: hex::encode(id.to_be_bytes()),
+            reason: format!("missing node id {id} during walk"),
+        })?;
+        let node = parse_walk_node(&node)?;
         match node {
             WalkNode::Leaf {
                 key: leaf_key,
@@ -1106,6 +1093,7 @@ fn parse_walk_node(data: &[u8]) -> Result<WalkNode, StateError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tree_files::testing;
     use redb::Database;
     use tempfile::TempDir;
 
@@ -1157,12 +1145,7 @@ mod tests {
     }
 
     fn write_node(db: &Arc<Database>, id: u64, bytes: &[u8]) {
-        let txn = crate::begin_write_qr(db).unwrap();
-        {
-            let mut t = txn.open_table(AVL_NODES).unwrap();
-            t.insert(id, bytes).unwrap();
-        }
-        txn.commit().unwrap();
+        testing::change(db, &[(id, Some(bytes.to_vec()))]);
     }
 
     fn leaf_bytes(key: &[u8; 32], value: &[u8]) -> Vec<u8> {
@@ -1276,16 +1259,12 @@ mod tests {
         let v_hi = b"high".to_vec();
 
         write_state_meta(&db, 1);
-        // One write txn so all three nodes commit together.
-        let txn = crate::begin_write_qr(&db).unwrap();
-        {
-            let mut t = txn.open_table(AVL_NODES).unwrap();
-            t.insert(1u64, internal_v2_bytes(&k_hi, 2, 3).as_slice())
-                .unwrap();
-            t.insert(2u64, leaf_bytes(&k_lo, &v_lo).as_slice()).unwrap();
-            t.insert(3u64, leaf_bytes(&k_hi, &v_hi).as_slice()).unwrap();
-        }
-        txn.commit().unwrap();
+        let nodes = [
+            (1, Some(internal_v2_bytes(&k_hi, 2, 3))),
+            (2, Some(leaf_bytes(&k_lo, &v_lo))),
+            (3, Some(leaf_bytes(&k_hi, &v_hi))),
+        ];
+        testing::change(&db, &nodes);
 
         let reader = ChainStoreReader::new(db);
         assert_eq!(reader.lookup_box(&k_lo).unwrap(), Some(v_lo));
@@ -1386,7 +1365,7 @@ mod tests {
     }
 
     #[test]
-    fn avl_table_missing_with_root_returns_err() {
+    fn missing_tree_with_root_returns_err() {
         let (_dir, db) = fresh_db();
         write_state_meta(&db, 7);
         let reader = ChainStoreReader::new(db);
@@ -1394,7 +1373,7 @@ mod tests {
             reader.lookup_box(&[0xAA; 32]),
             "avl_nodes",
             hex::encode(7u64.to_be_bytes()),
-            "table missing",
+            "missing node id 7",
         );
     }
 
@@ -1402,12 +1381,8 @@ mod tests {
     fn missing_avl_node_returns_err() {
         let (_dir, db) = fresh_db();
         write_state_meta(&db, 42);
-        // Materialize the table but leave id=42 absent.
-        let txn = crate::begin_write_qr(&db).unwrap();
-        {
-            let _ = txn.open_table(AVL_NODES).unwrap();
-        }
-        txn.commit().unwrap();
+        // There is a tree, but id=42 is absent.
+        testing::change(&db, &[]);
         let reader = ChainStoreReader::new(db);
         assert_db_corruption(
             reader.lookup_box(&[0xAA; 32]),

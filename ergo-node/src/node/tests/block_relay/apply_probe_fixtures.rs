@@ -87,7 +87,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ApplyEntryProbe {
         });
         ARMED_CRASH_IMAGE.with(|armed| {
             if let Some((database, image)) = armed.borrow_mut().take() {
-                std::fs::copy(database, image).expect("copy the state database");
+                ergo_state::tree_files::testing::copy_store(&database, &image);
             }
         });
     }

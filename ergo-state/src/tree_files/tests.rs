@@ -1,0 +1,800 @@
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use ergo_primitives::digest::blake2b256;
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
+use redb::{Database, ReadableDatabase, ReadableTable};
+
+use super::*;
+use crate::avl::tree::AvlTree;
+use crate::store::{StateStore, AVL_NODES};
+
+thread_local! {
+    static STOP_AT: Cell<Option<&'static str>> = const { Cell::new(None) };
+}
+
+/// Lets a test end a call at a certain point.
+pub(super) fn reached(point: &'static str) {
+    if STOP_AT.get() == Some(point) {
+        panic!("stopped at: {point}");
+    }
+}
+
+// ----- helpers -----
+
+type Nodes = BTreeMap<u64, Vec<u8>>;
+
+fn block(height: u32) -> BlockState {
+    BlockState {
+        height,
+        header_id: [height as u8; 32],
+        root: [height as u8; 33],
+    }
+}
+
+fn all(reader: &NodeReader) -> Nodes {
+    let mut nodes = Nodes::new();
+    reader
+        .scan(|id, node| {
+            assert!(nodes.insert(id, node.to_vec()).is_none(), "node {id} twice");
+            Ok(())
+        })
+        .unwrap();
+    nodes
+}
+
+/// A checkpoint with some blocks, and three records after it.
+struct Sample {
+    dir: tempfile::TempDir,
+    row: TreeRow,
+    /// The nodes after records 1 to 4, and the end of each in the journal.
+    states: Vec<(Nodes, u64)>,
+}
+
+impl Sample {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.redb");
+        let db = Arc::new(Database::create(&path).unwrap());
+        let files = TreeFiles::empty(&path);
+        let mut nodes: Nodes = (1..100).map(|id| (id * 3, vec![id as u8; 90])).collect();
+        nodes.insert(500, vec![7; 9000]);
+        nodes.insert(501, vec![]);
+        let tree = files.create(block(1), |tree| {
+            nodes.iter().try_for_each(|(id, node)| tree.push(*id, node))
+        });
+        let write = crate::begin_write_qr(&db).unwrap();
+        files.replace(write, tree.unwrap()).unwrap();
+        let end = |files: &TreeFiles| {
+            let store = files.current().unwrap();
+            let layer = Arc::clone(&store.index().layers[0]);
+            layer.end.load(Ordering::Acquire)
+        };
+        let mut states = vec![(nodes.clone(), end(&files))];
+        for (height, changes) in [
+            (
+                2,
+                vec![(3, Some(vec![2; 40])), (4, Some(vec![2; 5])), (500, None)],
+            ),
+            (3, vec![(4, None), (600, Some(vec![3; 30]))]),
+            (
+                4,
+                vec![(4, Some(vec![4; 8])), (6, None), (601, Some(vec![]))],
+            ),
+        ] {
+            let write = crate::begin_write_qr(&db).unwrap();
+            let slices = changes.iter().map(|(id, node)| (*id, node.as_deref()));
+            let record = files.append(block(height), &slices.collect()).unwrap();
+            record.commit(write, true).unwrap();
+            for (id, node) in changes {
+                match node {
+                    Some(node) => nodes.insert(id, node),
+                    None => nodes.remove(&id),
+                };
+            }
+            states.push((nodes.clone(), end(&files)));
+        }
+        let row = TreeRow::read(&db.begin_read().unwrap()).unwrap().unwrap();
+        assert_eq!(row.seq, 4);
+        Self { dir, row, states }
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        let root = root_of(&self.dir.path().join("state.redb"));
+        root.join(self.row.store.dir_name()).join(name)
+    }
+
+    /// Open at record `seq` and read everything.
+    fn read(&self, seq: u64) -> Result<Nodes, StateError> {
+        let row = TreeRow { seq, ..self.row };
+        let root = root_of(&self.dir.path().join("state.redb"));
+        let state = block(seq as u32);
+        let expected = Some((state.height, state.root));
+        let store = TreeFiles::open_store(&root, row, expected, true)?;
+        let view = TreeView::newest(&Arc::new(store));
+        let mut nodes = Nodes::new();
+        view.scan(|id, node| {
+            nodes.insert(id, node.to_vec());
+            Ok(())
+        })?;
+        let reader = NodeReader::Files(view);
+        for id in (0..700).step_by(9) {
+            assert_eq!(reader.get(id)?.as_ref(), nodes.get(&id));
+        }
+        Ok(nodes)
+    }
+}
+
+// ----- the format -----
+
+#[test]
+fn a_journal_cut_anywhere_gives_every_complete_record_or_an_error() {
+    let sample = Sample::new();
+    let journal = sample.file("00000001.journal");
+    let whole = fs::read(&journal).unwrap();
+    assert_eq!(whole.len() as u64, sample.states[3].1);
+    for len in (0..whole.len()).rev() {
+        fs::write(&journal, &whole[..len]).unwrap();
+        for seq in 1..=4u64 {
+            let (nodes, end) = &sample.states[seq as usize - 1];
+            match sample.read(seq) {
+                Ok(found) => assert!(found == *nodes && *end <= len as u64),
+                Err(StateError::TreeFilesDamaged { reason, .. }) => {
+                    assert!(*end > len as u64, "{len} {seq}: {reason}");
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn a_changed_bit_anywhere_is_found_or_does_not_matter() {
+    let sample = Sample::new();
+    for name in ["00000001.journal", "00000001.checkpoint", CURRENT] {
+        let path = sample.file(name);
+        let whole = fs::read(&path).unwrap();
+        let mut found = 0;
+        for at in 0..whole.len() {
+            // Every byte at the start and the end of a page, a part of the rest.
+            if name.ends_with("checkpoint") && (40..4060).contains(&(at % 4096)) && at % 31 != 0 {
+                continue;
+            }
+            let mut bytes = whole.clone();
+            bytes[at] ^= 1 << (at % 8);
+            fs::write(&path, &bytes).unwrap();
+            for seq in [1, 2, 4] {
+                let (nodes, end) = &sample.states[seq - 1];
+                let matters = match name {
+                    "00000001.journal" => (at as u64) < *end,
+                    // Unused bytes of the first page.
+                    "00000001.checkpoint" => !(109..4096).contains(&at),
+                    _ => true,
+                };
+                match sample.read(seq as u64) {
+                    Ok(read) => assert!(read == *nodes && !matters, "{name} {at} {seq}"),
+                    Err(StateError::TreeFilesDamaged { .. }) => found += 1,
+                    Err(error) => panic!("{name} {at}: {error}"),
+                }
+            }
+        }
+        assert!(found > 40);
+        fs::write(&path, &whole).unwrap();
+    }
+    assert_eq!(sample.read(4).unwrap(), sample.states[3].0);
+}
+
+#[test]
+fn files_that_do_not_belong_to_the_database_are_refused() {
+    let sample = Sample::new();
+    let open = |row, expected| {
+        let path = sample.dir.path().join("state.redb");
+        TreeFiles::open(&path, Some(row), Some(expected)).map(drop)
+    };
+    let says = |result: Result<(), StateError>, text: &str| {
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(text), "{error}");
+    };
+    // The database is older than the checkpoint, newer than the journal, at
+    // another block, or belongs to another tree.
+    let row = |seq| TreeRow { seq, ..sample.row };
+    says(open(row(0), (0, [0; 33])), "older record 0");
+    says(open(row(5), (5, [5; 33])), "needs it up to 5");
+    says(open(row(4), (4, [9; 33])), "different state roots");
+    let other = TreeRow {
+        store: StoreId::new(),
+        seq: 4,
+    };
+    says(open(other, (4, [4; 33])), "is missing");
+    // Nothing was changed by that. A record too many is cut off.
+    assert_eq!(sample.read(4).unwrap(), sample.states[3].0);
+    open(row(3), (3, [3; 33])).unwrap();
+    assert_eq!(sample.read(3).unwrap(), sample.states[2].0);
+    let len = fs::metadata(sample.file("00000001.journal")).unwrap().len();
+    assert_eq!(len, sample.states[2].1);
+}
+
+// ----- the same as the table -----
+
+/// Changes go to the files and, with the same commits, to the old table.
+#[test]
+fn random_changes_give_the_same_as_the_old_table() {
+    for seed in 0..5 {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.redb");
+        let mut db = Arc::new(Database::create(&path).unwrap());
+        let mut files = Arc::new(TreeFiles::empty(&path));
+        files.disable_sync_for_test();
+        let tree = files.create(block(0), |_| Ok(())).unwrap();
+        let write = crate::begin_write_qr(&db).unwrap();
+        drop(write.open_table(AVL_NODES).unwrap());
+        files.replace(write, tree).unwrap();
+        crate::redb_util::attach_tree_files(&db, &files);
+        files.set_limits_for_test(150, 1 << 20);
+        let mut views = Vec::new();
+        let mut checkpoints = 0;
+        let same = |(txn, reader): &(redb::ReadTransaction, NodeReader)| {
+            let table = NodeReader::Table(txn.open_table(AVL_NODES).unwrap());
+            let nodes = all(reader);
+            assert_eq!(nodes, all(&table));
+            for id in (0..450).step_by(7) {
+                assert_eq!(reader.get(id).unwrap().as_ref(), nodes.get(&id));
+            }
+        };
+        for height in 1..300u32 {
+            let nodes: BTreeMap<u64, Option<Vec<u8>>> = (0..rng.random_range(0..12))
+                .map(|_| {
+                    let len = match rng.random_range(0..40) {
+                        0 => rng.random_range(4000..12000),
+                        _ => rng.random_range(0..200),
+                    };
+                    let node = vec![rng.random(); len];
+                    (
+                        rng.random_range(0..400),
+                        rng.random_bool(0.7).then_some(node),
+                    )
+                })
+                .collect();
+            let durable = rng.random_bool(0.3);
+            let mut write = match durable {
+                true => crate::begin_write_qr(&db).unwrap(),
+                false => crate::redb_util::begin_write_deferred(&db).unwrap(),
+            };
+            if !durable {
+                write.set_durability(redb::Durability::None).unwrap();
+            }
+            {
+                let mut table = write.open_table(AVL_NODES).unwrap();
+                for (id, node) in &nodes {
+                    match node {
+                        Some(node) => drop(table.insert(id, node.as_slice()).unwrap()),
+                        None => drop(table.remove(id).unwrap()),
+                    }
+                }
+            }
+            let changes = nodes.iter().map(|(id, node)| (*id, node.as_deref()));
+            let record = files.append(block(height), &changes.collect()).unwrap();
+            if rng.random_bool(0.1) {
+                // The commit does not happen.
+                drop(record);
+                drop(write);
+            } else {
+                record.commit(write, durable).unwrap();
+            }
+            match rng.random_range(0..12) {
+                0..3 => views.push(NodeReader::begin_read(&db, Some(&files)).unwrap()),
+                3 if !views.is_empty() => {
+                    let n = rng.random_range(0..views.len());
+                    same(&views.swap_remove(n));
+                }
+                4 => files.wait_for_idle_checkpoint(),
+                5 => {
+                    views.drain(..).for_each(|view| same(&view));
+                    let row = TreeRow::read(&db.begin_read().unwrap()).unwrap().unwrap();
+                    checkpoints += files.current().unwrap().index().base.tip.seq;
+                    files.close();
+                    drop(files);
+                    // The registry holds the files as long as the database.
+                    drop(db);
+                    db = Arc::new(Database::open(&path).unwrap());
+                    files = Arc::new(TreeFiles::open(&path, Some(row), None).unwrap());
+                    crate::redb_util::attach_tree_files(&db, &files);
+                    files.set_limits_for_test(150, 1 << 20);
+                }
+                _ => {}
+            }
+            same(&NodeReader::begin_read(&db, Some(&files)).unwrap());
+        }
+        views.iter().for_each(same);
+        assert!(checkpoints > 0);
+        drop(views);
+        files.wait_for_idle_checkpoint();
+        // Without readers, the next record lets go of what they needed.
+        testing::change(&db, &[]);
+        let slots = files.current().unwrap();
+        let index = slots.index();
+        assert!(index.readers.is_empty());
+        assert_eq!(index.layers.last().unwrap().slots().older.len(), 0);
+    }
+}
+
+// ----- a whole store -----
+
+fn key(n: u32) -> [u8; 32] {
+    *blake2b256(&n.to_be_bytes()).as_bytes()
+}
+
+/// What the block at `height` on `branch` spends and creates. Known without
+/// the state, so that another process can check it.
+fn changes_at(height: u32, branch: u8) -> (Vec<u32>, Vec<(u32, Vec<u8>)>) {
+    let created = (0..6).map(|i| {
+        let n = 1000 + height * 8 + i;
+        (n, vec![branch ^ n as u8; 40 + (n % 90) as usize])
+    });
+    let spent = match height {
+        1..=20 => vec![],
+        _ => vec![1000 + (height - 20) * 8, 1000 + (height - 20) * 8 + 3],
+    };
+    (spent, created.collect())
+}
+
+struct Model {
+    tree: AvlTree,
+}
+
+fn genesis() -> Vec<([u8; 32], Vec<u8>)> {
+    (0..300).map(|n| (key(n), vec![n as u8; 100])).collect()
+}
+
+impl Model {
+    fn new() -> Self {
+        let mut tree = AvlTree::new();
+        for (key, value) in genesis() {
+            tree.insert(key, value);
+        }
+        Self { tree }
+    }
+
+    /// The changes of a block, in the order a block applies them, and the root.
+    fn next(&mut self, height: u32, branch: u8) -> Changed {
+        let (spent, created) = changes_at(height, branch);
+        let spent: BTreeMap<_, _> = spent.into_iter().map(|n| (key(n), ())).collect();
+        let created: BTreeMap<_, _> = created.into_iter().map(|(n, v)| (key(n), v)).collect();
+        for key in spent.keys() {
+            self.tree.remove(key).unwrap();
+        }
+        for (key, value) in &created {
+            self.tree.insert(*key, value.clone());
+        }
+        (spent, created, self.tree.root_digest())
+    }
+}
+
+type Changed = (
+    BTreeMap<[u8; 32], ()>,
+    BTreeMap<[u8; 32], Vec<u8>>,
+    ergo_primitives::digest::ADDigest,
+);
+
+fn header_id(height: u32, branch: u8) -> [u8; 32] {
+    let mut id = [branch; 32];
+    id[..4].copy_from_slice(&height.to_be_bytes());
+    id
+}
+
+fn apply(store: &mut StateStore, height: u32, branch: u8, (spent, created, root): Changed) {
+    let id = header_id(height, branch);
+    let changes = (spent, created, Default::default());
+    store
+        .apply_utxo_changes(height, &id, &root, changes, None, None)
+        .unwrap();
+}
+
+/// Read the whole tree of a stopped or running store and compute its root.
+fn computed_root(store: &StateStore) -> (u32, [u8; 33]) {
+    let snapshot = store.committed_snapshot().unwrap().unwrap();
+    let prover = snapshot.hydrate_prover().unwrap();
+    drop(prover);
+    let dir = tempfile::tempdir().unwrap();
+    // Writing the snapshot file computes every label from the leaves up.
+    snapshot
+        .write_snapshot_file(dir.path(), 4, &mut || Ok(()))
+        .unwrap();
+    (
+        snapshot.best_full_block_height(),
+        *snapshot.state_root().as_bytes(),
+    )
+}
+
+#[test]
+fn rollbacks_go_across_checkpoints() {
+    for pipeline in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.redb");
+        let mut store = StateStore::open(&path).unwrap();
+        if !pipeline {
+            store = store.with_non_durable_commits_for_test();
+        }
+        store.initialize_genesis(&genesis()).unwrap();
+        let files = crate::redb_util::tree_files_of(&store.db_arc()).unwrap();
+        files.set_limits_for_test(700, 1 << 30);
+        if pipeline {
+            store.enable_persist_pipeline(8).unwrap();
+        }
+        let base = |files: &TreeFiles| files.current().unwrap().index().base.tip.block.height;
+        let mut model = Model::new();
+        let mut roots = vec![model.tree.root_digest()];
+        for height in 1..=500 {
+            let changed = model.next(height, 0);
+            roots.push(changed.2);
+            apply(&mut store, height, 0, changed);
+            if height == 300 {
+                store.flush_persist_pipeline().unwrap();
+                files.wait_for_idle_checkpoint();
+            }
+        }
+        store.flush_persist_pipeline().unwrap();
+        files.wait_for_idle_checkpoint();
+        let old = store.committed_snapshot().unwrap().unwrap();
+        assert!(base(&files) > 300, "checkpoint at {}", base(&files));
+        // Behind the checkpoint, which has the blocks that are taken back.
+        store.rollback_to(300).unwrap();
+        assert_eq!(store.root_digest(), roots[300]);
+        assert_eq!(computed_root(&store), (300, *roots[300].as_bytes()));
+        // Another branch, longer than the old one, and further checkpoints.
+        let write = crate::begin_write_qr(&store.db_arc()).unwrap();
+        for height in 301..=620 {
+            let parent_branch = if height == 301 { 0 } else { 9 };
+            let meta = crate::chain::HeaderMeta {
+                parent_id: header_id(height - 1, parent_branch),
+                height,
+                cumulative_score: vec![1],
+                pow_validity: 1,
+                timestamp: 1,
+            };
+            let mut table = write.open_table(crate::store::HEADER_META).unwrap();
+            table
+                .insert(header_id(height, 9).as_slice(), &*meta.serialize())
+                .unwrap();
+        }
+        write.commit().unwrap();
+        let mut model = Model::new();
+        (1..=300).for_each(|height| drop(model.next(height, 0)));
+        for height in 301..=620 {
+            let changed = model.next(height, 9);
+            apply(&mut store, height, 9, changed);
+        }
+        store.flush_persist_pipeline().unwrap();
+        files.wait_for_idle_checkpoint();
+        assert!(base(&files) > 500, "checkpoint at {}", base(&files));
+        let root = model.tree.root_digest();
+        assert_eq!(computed_root(&store), (620, *root.as_bytes()));
+        // The reader from before is still at its block.
+        assert_eq!(old.best_full_block_height(), 500);
+        let kept = tempfile::tempdir().unwrap();
+        old.write_snapshot_file(kept.path(), 4, &mut || Ok(()))
+            .unwrap();
+        drop(old);
+        store.shutdown_cleanly().unwrap();
+        drop(store);
+        let mut store = StateStore::open(&path).unwrap();
+        assert_eq!(store.root_digest(), root);
+        assert_eq!(computed_root(&store), (620, *root.as_bytes()));
+        store.rollback_to(450).unwrap();
+        assert_eq!(computed_root(&store).0, 450);
+    }
+}
+
+#[test]
+fn a_second_node_is_refused_and_touches_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.redb");
+    let mut store = StateStore::open(&path).unwrap();
+    store.initialize_genesis(&genesis()).unwrap();
+    let mut model = Model::new();
+    for height in 1..=30 {
+        apply(&mut store, height, 0, model.next(height, 0));
+    }
+    let list = || {
+        let id = fs::read_dir(root_of(&path)).unwrap().next().unwrap();
+        let mut names: Vec<_> = fs::read_dir(id.unwrap().path())
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .map(|entry| (entry.file_name(), entry.metadata().unwrap().len()))
+            .collect();
+        names.sort();
+        names
+    };
+    let before = list();
+    assert!(StateStore::open(&path).is_err());
+    assert_eq!(list(), before);
+    for height in 31..=40 {
+        apply(&mut store, height, 0, model.next(height, 0));
+    }
+    assert_eq!(computed_root(&store).0, 40);
+}
+
+// ----- conversion -----
+
+/// A directory as a version before 0.20 leaves it.
+fn old_directory(blocks: u32) -> (tempfile::TempDir, PathBuf, [u8; 33]) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.redb");
+    let mut store = StateStore::open(&path).unwrap();
+    store.initialize_genesis(&genesis()).unwrap();
+    let mut model = Model::new();
+    for height in 1..=blocks {
+        apply(&mut store, height, 0, model.next(height, 0));
+    }
+    if blocks > 0 {
+        let id = crate::maintenance::test_set_tip(&store.db_arc(), blocks);
+        // The header has another id than the block was applied with.
+        let write = crate::begin_write_qr(&store.db_arc()).unwrap();
+        {
+            let mut undo = write.open_table(crate::store::UNDO_LOG).unwrap();
+            let key = |id: [u8; 32]| [&blocks.to_be_bytes()[..], &id].concat();
+            let old = undo.remove(&*key(header_id(blocks, 0))).unwrap();
+            let row = old.unwrap().value().to_vec();
+            undo.insert(&*key(id), &*row).unwrap();
+        }
+        write.commit().unwrap();
+    }
+    drop(store);
+    testing::to_old_format(&path);
+    (dir, path, *model.tree.root_digest().as_bytes())
+}
+
+fn recorded_type(path: &Path) -> String {
+    let db = Database::open(path).unwrap();
+    let txn = db.begin_read().unwrap();
+    let table = txn.open_table(CHAIN_STATE_META).unwrap();
+    let row = table.get(DATA_DIR_STATE_TYPE_KEY).unwrap().unwrap();
+    String::from_utf8(row.value().to_vec()).unwrap()
+}
+
+#[test]
+fn an_old_directory_is_converted_once_and_then_refused_by_old_versions() {
+    let (_dir, path, root) = old_directory(60);
+    assert_eq!(recorded_type(&path), "utxo");
+    // Stopped after everything is written, but before the commit.
+    STOP_AT.set(Some("converted, not named"));
+    let stopped = std::panic::catch_unwind(|| StateStore::open(&path).map(drop));
+    STOP_AT.set(None);
+    assert!(stopped.is_err());
+    assert_eq!(recorded_type(&path), "utxo", "still an old directory");
+
+    let mut store = StateStore::open(&path).unwrap();
+    assert_eq!(store.root_digest().as_bytes(), &root);
+    assert_eq!(computed_root(&store), (60, root));
+    store.verify_or_init_state_type("utxo").unwrap();
+    let trees = fs::read_dir(root_of(&path)).unwrap().count();
+    assert_eq!(trees, 1, "what the first try left is gone");
+    drop(store);
+    // What versions before 0.20 compare with "utxo", and show.
+    assert_eq!(recorded_type(&path), STATE_TYPE);
+    let peek = StateStore::peek(&path).unwrap();
+    assert_eq!(peek.state_type.as_deref(), Some("utxo"));
+
+    // The undo data is still there, and new blocks empty the old table.
+    let mut store = StateStore::open(&path).unwrap();
+    store.enable_persist_pipeline(4).unwrap();
+    store.rollback_to(50).unwrap();
+    let mut model = Model::new();
+    (1..=50).for_each(|height| drop(model.next(height, 0)));
+    assert_eq!(store.root_digest(), model.tree.root_digest());
+    for height in 51..=55 {
+        apply(&mut store, height, 3, model.next(height, 3));
+    }
+    store.flush_persist_pipeline().unwrap();
+    let txn = store.db_arc().begin_read().unwrap();
+    assert!(matches!(
+        txn.open_table(AVL_NODES),
+        Err(redb::TableError::TableDoesNotExist(_))
+    ));
+    assert_eq!(computed_root(&store).0, 55);
+}
+
+#[test]
+fn the_tree_of_a_database_that_was_moved_away_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.redb");
+    let away = dir.path().join("away.redb");
+    let mut store = StateStore::open(&path).unwrap();
+    store.initialize_genesis(&genesis()).unwrap();
+    let root = store.root_digest();
+    drop(store);
+    fs::rename(&path, &away).unwrap();
+    let mut other = StateStore::open(&path).unwrap();
+    other.initialize_genesis(&[]).unwrap();
+    assert_ne!(other.root_digest(), root);
+    drop(other);
+    fs::rename(&away, &path).unwrap();
+    let store = StateStore::open(&path).unwrap();
+    assert_eq!(computed_root(&store), (0, *root.as_bytes()));
+}
+
+#[test]
+fn a_damaged_old_tree_is_not_converted() {
+    let (_dir, path, _) = old_directory(30);
+    let db = Database::open(&path).unwrap();
+    let write = crate::begin_write_qr(&db).unwrap();
+    {
+        let mut table = write.open_table(AVL_NODES).unwrap();
+        let (id, mut node) = {
+            let row = table.iter().unwrap().nth(200).unwrap().unwrap();
+            (row.0.value(), row.1.value().to_vec())
+        };
+        let last = node.len() - 40;
+        node[last] ^= 1;
+        table.insert(id, node.as_slice()).unwrap();
+    }
+    write.commit().unwrap();
+    drop(db);
+    let error = StateStore::open(&path).map(drop).unwrap_err().to_string();
+    assert!(error.contains("conversion to tree files"), "{error}");
+    assert_eq!(recorded_type(&path), "utxo", "nothing was switched");
+    assert_eq!(fs::read_dir(root_of(&path)).unwrap().count(), 0);
+}
+
+#[test]
+fn old_rows_go_in_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create(dir.path().join("rows.redb")).unwrap();
+    let write = crate::begin_write_qr(&db).unwrap();
+    assert!(remove_old_rows(&write, 10).unwrap(), "there is no table");
+    {
+        let mut table = write.open_table(AVL_NODES).unwrap();
+        for id in 0..25 {
+            table.insert(id * 7, [1].as_slice()).unwrap();
+        }
+    }
+    let left = |write: &WriteTransaction| {
+        let table = write.open_table(AVL_NODES).unwrap();
+        table.iter().unwrap().count()
+    };
+    assert!(!remove_old_rows(&write, 10).unwrap());
+    assert_eq!(left(&write), 15);
+    assert!(!remove_old_rows(&write, 10).unwrap());
+    assert_eq!(left(&write), 5);
+    assert!(remove_old_rows(&write, 10).unwrap());
+    assert!(write.list_tables().unwrap().next().is_none());
+}
+
+// ----- a process that is killed -----
+
+const CHILD_DIR: &str = "ERGO_TREE_TEST_DIR";
+
+/// Not a test of its own: the process that the tests below kill.
+#[test]
+fn child_that_applies_blocks() {
+    let Some(dir) = std::env::var_os(CHILD_DIR) else {
+        return;
+    };
+    let path = PathBuf::from(dir).join("state.redb");
+    let mut store = StateStore::open(&path).unwrap();
+    if !store.genesis_committed() {
+        store.initialize_genesis(&genesis()).unwrap();
+    }
+    let files = crate::redb_util::tree_files_of(&store.db_arc()).unwrap();
+    files.set_limits_for_test(600, 1 << 30);
+    // Like a node at the tip: one commit in 8 waits for the disk.
+    store.enable_persist_pipeline(8).unwrap();
+    store.set_ibd_mode(false, 8).unwrap();
+    let mut model = Model::new();
+    (1..=store.height()).for_each(|height| drop(model.next(height, 0)));
+    fs::write(path.with_file_name("started"), b"").unwrap();
+    for height in store.height() + 1.. {
+        apply(&mut store, height, 0, model.next(height, 0));
+        if height % 97 == 0 {
+            // A reorganization that ends on the same chain.
+            store.rollback_to(height - 30).unwrap();
+            let mut again = Model::new();
+            (1..=height - 30).for_each(|h| drop(again.next(h, 0)));
+            for h in height - 29..=height {
+                apply(&mut store, h, 0, again.next(h, 0));
+            }
+        }
+    }
+}
+
+fn run_and_kill(dir: &Path, after: Duration, wait_for_start: bool) {
+    let started = dir.join("started");
+    let _ = fs::remove_file(&started);
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "tree_files::tests::child_that_applies_blocks"])
+        .env(CHILD_DIR, dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let begin = Instant::now();
+    while wait_for_start && !started.exists() {
+        assert!(begin.elapsed() < Duration::from_secs(60));
+        assert!(child.try_wait().unwrap().is_none(), "the child failed");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(after);
+    assert!(child.try_wait().unwrap().is_none(), "the child failed");
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+#[test]
+fn a_killed_node_comes_back_to_one_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.redb");
+    let mut rng = StdRng::seed_from_u64(1);
+    let (mut interrupted, mut cut, mut last) = (0, 0, 0);
+    // On a busy machine a round gets little done.
+    let begin = Instant::now();
+    let enough = |last, cut, interrupted| last > 300 && cut > 3 && interrupted > 0;
+    for round in 0..200 {
+        if round >= 20 && (enough(last, cut, interrupted) || begin.elapsed().as_secs() > 60) {
+            break;
+        }
+        run_and_kill(
+            dir.path(),
+            Duration::from_millis(rng.random_range(0..400)),
+            true,
+        );
+        let trees = fs::read_dir(root_of(&path)).unwrap();
+        let files: Vec<_> = trees
+            .flat_map(|tree| fs::read_dir(tree.unwrap().path()).unwrap())
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        interrupted += usize::from(files.iter().any(|file| file.ends_with("checkpoint.new")));
+        let len = |files: &[PathBuf]| -> u64 {
+            let journals = files
+                .iter()
+                .filter(|file| file.extension() == Some("journal".as_ref()));
+            journals
+                .map(|file| fs::metadata(file).map_or(0, |m| m.len()))
+                .sum()
+        };
+        let before = len(&files);
+        let store = StateStore::open(&path).unwrap();
+        cut += usize::from(len(&files) < before);
+        let height = store.height();
+        let mut model = Model::new();
+        (1..=height).for_each(|height| drop(model.next(height, 0)));
+        let root = *model.tree.root_digest().as_bytes();
+        assert_eq!(computed_root(&store), (height, root), "round {round}");
+        last = last.max(height);
+    }
+    eprintln!("height {last}, {interrupted} checkpoints interrupted, {cut} journals cut");
+    assert!(last > 20 && cut > 0);
+}
+
+#[test]
+fn a_killed_conversion_begins_again() {
+    let (dir, path, root) = old_directory(200);
+    let mut rng = StdRng::seed_from_u64(2);
+    let mut unfinished = 0;
+    for _ in 0..25 {
+        let after = Duration::from_micros(rng.random_range(3_000..60_000));
+        run_and_kill(dir.path(), after, false);
+        if recorded_type(&path) == STATE_TYPE {
+            let store = StateStore::open(&path).unwrap();
+            let (height, found) = computed_root(&store);
+            let mut model = Model::new();
+            (1..=height).for_each(|height| drop(model.next(height, 0)));
+            assert_eq!(&found, model.tree.root_digest().as_bytes());
+            drop(store);
+            // Once more from the start.
+            testing::to_old_format(&path);
+        } else {
+            unfinished += 1;
+        }
+    }
+    eprintln!("{unfinished} conversions ended early");
+    let store = StateStore::open(&path).unwrap();
+    if store.height() == 200 {
+        assert_eq!(computed_root(&store), (200, root));
+    }
+}

@@ -13,7 +13,6 @@
 //! Backpressure: bounded channel. When full, the main thread blocks on
 //! send. This bounds memory from in-flight dirty sets.
 
-use std::collections::BTreeMap;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -26,9 +25,10 @@ use redb::{Database, ReadableTable};
 use tracing::debug;
 
 use crate::store::{
-    StateError, AVL_NODES, CHAIN_INDEX, CHAIN_STATE_META, HEADER_CHAIN_INDEX, HEADER_META,
-    STATE_META, UNDO_LOG,
+    StateError, CHAIN_INDEX, CHAIN_STATE_META, HEADER_CHAIN_INDEX, HEADER_META, STATE_META,
+    UNDO_LOG,
 };
+use crate::tree_files::{BlockState, Changes, TreeFiles};
 
 /// Shared commit progress + error state used as a real barrier between the
 /// persist worker and any caller of `flush()`.
@@ -287,6 +287,8 @@ pub(crate) struct PersistJob {
     pub undo_key: Vec<u8>,
     /// Serialized UndoEntry.
     pub undo_bytes: Vec<u8>,
+    /// State root after the block.
+    pub state_root: [u8; 33],
     /// Serialized StateMeta (for "root" key).
     pub state_meta_bytes: Vec<u8>,
     /// Serialized AllocMeta (for "allocator" key).
@@ -457,7 +459,12 @@ impl DeferredCommits {
         let write_txn = crate::begin_write_qr(db)?;
         // Earlier commits are finished once this transaction holds the lock.
         *self.since.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let files = crate::redb_util::tree_files_of(db);
+        let record = files.as_ref().map(|files| files.committed());
         write_txn.commit()?;
+        if let Some((files, record)) = files.zip(record) {
+            files.durable_up_to(record);
+        }
         Ok(())
     }
 }
@@ -469,6 +476,7 @@ pub(crate) struct WorkerOptions {
     pub blocks_to_keep: i32,
     pub redb_cache_bytes: usize,
     pub deferred: Arc<DeferredCommits>,
+    pub files: Arc<TreeFiles>,
 }
 
 /// Lets a store in another file follow the chain without getting ahead of what
@@ -543,10 +551,15 @@ pub struct PersistPipeline {
 /// path to the existing `ibd_flush_interval` durability strategy.
 pub(crate) const MAX_BATCH_BLOCKS: usize = 50;
 
-/// Database cache a batch needs per tree node it writes. The pages a
-/// transaction replaces stay in the cache until its commit. When they are more
-/// than a small part of it, the cache writes them to the disk for nothing.
-const CACHE_BYTES_PER_BATCH_NODE: usize = 160 << 10;
+/// Database cache a batch needs per tree node it changes, for the undo data.
+/// The pages a transaction writes stay in the cache until its commit. When they
+/// are more than a small part of it, the cache writes them to the disk for
+/// nothing.
+const CACHE_BYTES_PER_BATCH_NODE: usize = 2 << 10;
+
+/// Rows of the table that held the state tree before 0.20 to remove with one
+/// commit. The 6.3 million of mainnet take about 1,600 commits.
+const OLD_TREE_ROWS_PER_COMMIT: usize = 4_000;
 
 #[derive(Clone, Copy)]
 struct PersistFailureContext<'a> {
@@ -963,6 +976,7 @@ impl PersistPipeline {
             blocks_to_keep,
             redb_cache_bytes,
             deferred,
+            files,
         } = options;
         let max_nodes = redb_cache_bytes / CACHE_BYTES_PER_BATCH_NODE;
         let mut committed_heights = None;
@@ -1010,6 +1024,7 @@ impl PersistPipeline {
 
             match Self::execute_batch_with_committed_heights(
                 &db,
+                &files,
                 &db_path,
                 batch,
                 voting_length,
@@ -1111,15 +1126,17 @@ impl PersistPipeline {
     /// Durability: Immediate iff ANY job in the batch is durable.
     #[cfg(test)]
     fn execute_batch(
-        db: &Database,
+        db: &Arc<Database>,
         db_path: &Path,
         jobs: Vec<PersistJob>,
         voting_length: u32,
         blocks_to_keep: i32,
     ) -> Result<f64, String> {
         let committed_heights = jobs.first().map(CommittedHeights::before);
+        let files = crate::tree_files::testing::files_of(db);
         Self::execute_batch_with_committed_heights(
             db,
+            &files,
             db_path,
             jobs,
             voting_length,
@@ -1130,6 +1147,7 @@ impl PersistPipeline {
 
     fn execute_batch_with_committed_heights(
         db: &Database,
+        files: &TreeFiles,
         db_path: &Path,
         jobs: Vec<PersistJob>,
         voting_length: u32,
@@ -1142,16 +1160,23 @@ impl PersistPipeline {
             committed_header_height: committed_heights.map(|heights| heights.header),
             attempted_height: jobs.last().map(|job| job.height),
         };
-        Self::execute_batch_inner(db, jobs, voting_length, blocks_to_keep, failure_context).map_err(
-            |error| {
-                error.report_if_needed(failure_context);
-                error.to_string()
-            },
+        Self::execute_batch_inner(
+            db,
+            files,
+            jobs,
+            voting_length,
+            blocks_to_keep,
+            failure_context,
         )
+        .map_err(|error| {
+            error.report_if_needed(failure_context);
+            error.to_string()
+        })
     }
 
     fn execute_batch_inner(
         db: &Database,
+        files: &TreeFiles,
         jobs: Vec<PersistJob>,
         voting_length: u32,
         blocks_to_keep: i32,
@@ -1162,7 +1187,7 @@ impl PersistPipeline {
         }
 
         let batch_start = std::time::Instant::now();
-        let mut write_txn = crate::begin_write_qr(db)
+        let mut write_txn = crate::redb_util::begin_write_deferred(db)
             .observe_persist_error(failure_context, "background_persist_begin_write")?;
         let writer_wait_ms = batch_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -1184,25 +1209,31 @@ impl PersistPipeline {
             .set_durability(durability)
             .observe_persist_error(failure_context, "background_persist_set_durability")?;
 
-        // 1. AVL_NODES — only what the last block of the batch left of each
-        //    node, in id order: neighbours share a page.
-        {
-            let mut nodes = BTreeMap::new();
+        // 1. State tree — only what the last block of the batch left of each
+        //    node. The record goes to the journal now and counts with the
+        //    commit below; if this function fails before it, it is taken back.
+        let tree_record = {
+            let mut nodes = Changes::new();
             for job in &jobs {
-                nodes.extend(job.avl_writes.iter().map(|(id, node)| (*id, Some(node))));
+                nodes.extend(
+                    job.avl_writes
+                        .iter()
+                        .map(|(id, node)| (*id, Some(node.as_slice()))),
+                );
                 nodes.extend(job.avl_deletes.iter().map(|id| (*id, None)));
             }
-            let mut avl_table = write_txn
-                .open_table(AVL_NODES)
-                .observe_persist_error(failure_context, "background_persist_batch")?;
-            for (id, node) in nodes {
-                match node {
-                    Some(bytes) => avl_table.insert(id, bytes.as_slice()).map(drop),
-                    None => avl_table.remove(id).map(drop),
-                }
-                .observe_persist_error(failure_context, "background_persist_batch")?;
-            }
-        }
+            let last = jobs.last().expect("non-empty checked above");
+            let block = BlockState {
+                height: last.height,
+                header_id: last.header_id,
+                root: last.state_root,
+            };
+            files
+                .append(block, &nodes)
+                .observe_persist_error(failure_context, "background_persist_batch")?
+        };
+        crate::tree_files::remove_old_rows(&write_txn, OLD_TREE_ROWS_PER_COMMIT)
+            .observe_persist_error(failure_context, "background_persist_batch")?;
 
         // 2. UNDO_LOG — one entry per job. Required for rollback granularity:
         //    rollback_to(target) walks undo entries by height, so each block
@@ -1541,8 +1572,8 @@ impl PersistPipeline {
         let commit_start = std::time::Instant::now();
         let write_ms =
             commit_start.duration_since(batch_start).as_secs_f64() * 1000.0 - writer_wait_ms;
-        write_txn
-            .commit()
+        tree_record
+            .commit(write_txn, any_durable)
             .observe_persist_error(failure_context, "background_persist_commit")?;
         let commit_ms = commit_start.elapsed().as_secs_f64() * 1000.0;
         // Log single-job batches too: they dominate when proof generation is
@@ -1593,12 +1624,13 @@ mod tests {
 
     // ----- helpers -----
 
-    fn test_options() -> WorkerOptions {
+    fn test_options(db: &Arc<Database>) -> WorkerOptions {
         WorkerOptions {
             voting_length: 1024,
             blocks_to_keep: -1,
             redb_cache_bytes: crate::DEFAULT_STATE_REDB_CACHE_BYTES,
             deferred: Default::default(),
+            files: crate::tree_files::testing::files_of(db),
         }
     }
 
@@ -1616,6 +1648,7 @@ mod tests {
             avl_deletes: Vec::new(),
             undo_key,
             undo_bytes: vec![0u8; 1],
+            state_root: [0; 33],
             state_meta_bytes: vec![0u8; 1],
             alloc_meta_bytes: vec![0u8; 1],
             chain_state_bytes: crate::chain::ChainStateMeta {
@@ -1643,7 +1676,7 @@ mod tests {
         for current_height in [10, 11] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("persist.redb");
-            let db = Database::create(&path).unwrap();
+            let db = Arc::new(Database::create(&path).unwrap());
             let mut current = crate::chain::ChainState::empty().to_persisted();
             current.best_header_height = current_height;
             current.best_header_id = [0xbb; 32];
@@ -1685,7 +1718,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("persist.redb");
         let db = Arc::new(Database::create(&path).unwrap());
-        let mut pipeline = PersistPipeline::new(db.clone(), path, 1, test_options(), None);
+        let mut pipeline = PersistPipeline::new(db.clone(), path, 1, test_options(&db), None);
         for height in 1..=2 {
             pipeline.send(minimal_job(height)).unwrap();
             assert!(pipeline.flush().is_none());
@@ -1734,12 +1767,12 @@ mod tests {
         // voting_length is a safe default — the gate only fires on jobs
         // that carry `voted_params_row = Some(_)`, which the unit tests
         // here don't synthesize.
-        let p = PersistPipeline::new(db, path, queue_depth, test_options(), None);
+        let p = PersistPipeline::new(db.clone(), path, queue_depth, test_options(&db), None);
         (dir, p)
     }
 
     fn capture_batch_failure(
-        db: &Database,
+        db: &Arc<Database>,
         path: &Path,
         jobs: Vec<PersistJob>,
         voting_length: u32,
@@ -1791,7 +1824,7 @@ mod tests {
     fn corrupt_prune_sentinel_batch_failure_emits_one_diagnostic() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("persist.redb");
-        let db = Database::create(&path).unwrap();
+        let db = Arc::new(Database::create(&path).unwrap());
         let write_txn = db.begin_write().unwrap();
         {
             let mut table = write_txn.open_table(crate::store::STATE_META).unwrap();
@@ -1853,7 +1886,7 @@ mod tests {
         for (job, operation, expected_error) in cases {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("persist.redb");
-            let db = Database::create(&path).unwrap();
+            let db = Arc::new(Database::create(&path).unwrap());
             let (error, events) = capture_batch_failure(&db, &path, vec![job], 1024, -1);
 
             assert!(error.contains(expected_error), "{error}");
@@ -1866,7 +1899,7 @@ mod tests {
     fn typed_redb_batch_failure_is_not_reported_twice() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("persist.redb");
-        let db = Database::create(&path).unwrap();
+        let db = Arc::new(Database::create(&path).unwrap());
         let write_txn = db.begin_write().unwrap();
         {
             let wrong_schema: redb::TableDefinition<&str, &str> =
@@ -1885,7 +1918,7 @@ mod tests {
     fn batch_failure_reports_committed_and_attempted_heights() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("persist.redb");
-        let db = Database::create(&path).unwrap();
+        let db = Arc::new(Database::create(&path).unwrap());
 
         let mut first = minimal_job(701);
         first.old_best_full_block_height = 700;
@@ -1924,6 +1957,7 @@ mod tests {
         let watch = CommitWatch::new(None);
         let worker_db = Arc::clone(&db);
         let worker_path = path.clone();
+        let options = test_options(&db);
         let worker = std::thread::spawn(move || {
             tracing::dispatcher::with_default(&dispatch, || {
                 PersistPipeline::persist_loop(
@@ -1932,7 +1966,7 @@ mod tests {
                     job_rx,
                     result_tx,
                     watch,
-                    test_options(),
+                    options,
                 );
             });
         });
@@ -2046,7 +2080,7 @@ mod tests {
     fn the_last_block_of_a_batch_decides_about_a_node() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nodes.redb");
-        let db = Database::create(&path).unwrap();
+        let db = Arc::new(Database::create(&path).unwrap());
         let job = |height: u32, writes: &[(u64, u8)], deletes: &[u64]| {
             let mut job = minimal_job(height);
             job.avl_writes = writes.iter().map(|(id, node)| (*id, vec![*node])).collect();
@@ -2059,11 +2093,9 @@ mod tests {
             job(3, &[(4, 3)], &[9, 8]),
         ];
         PersistPipeline::execute_batch(&db, &path, jobs, 1024, -1).unwrap();
-        let table = db.begin_read().unwrap().open_table(AVL_NODES).unwrap();
-        let rows: Vec<_> = table
-            .iter()
-            .unwrap()
-            .map(|row| row.map(|(id, node)| (id.value(), node.value()[0])).unwrap())
+        let rows: Vec<_> = crate::tree_files::testing::nodes(&db)
+            .into_iter()
+            .map(|(id, node)| (id, node[0]))
             .collect();
         assert_eq!(rows, [(3, 2), (4, 3), (7, 2)]);
     }
@@ -2073,7 +2105,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("listener.redb");
         let db = Arc::new(Database::create(&path).unwrap());
-        let pipeline = PersistPipeline::new(db.clone(), path, 4, test_options(), None);
+        let pipeline = PersistPipeline::new(db.clone(), path, 4, test_options(&db), None);
         let (tx, seen) = crossbeam_channel::unbounded();
         pipeline.set_commit_listener(Arc::new(move || {
             let read = db.begin_read().unwrap();
@@ -2094,7 +2126,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gate.redb");
         let db = Arc::new(Database::create(&path).unwrap());
-        let options = test_options();
+        let options = test_options(&db);
         let deferred = Arc::clone(&options.deferred);
         let mut pipeline = PersistPipeline::new(Arc::clone(&db), path, 4, options, None);
         let gate = pipeline.flush_gate(db, Arc::clone(&deferred));

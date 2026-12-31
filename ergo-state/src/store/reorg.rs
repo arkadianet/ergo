@@ -17,9 +17,10 @@ use tracing::{info, warn};
 use super::meta::StateMeta;
 use super::undo::undo_log_key;
 use super::{
-    node_to_bytes, StateError, StateStore, UndoEntry, AVL_NODES, CHAIN_INDEX, CHAIN_STATE_META,
+    node_to_bytes, StateError, StateStore, UndoEntry, CHAIN_INDEX, CHAIN_STATE_META,
     NODE_FORMAT_V2, NODE_FORMAT_VERSION_KEY, STATE_META, UNDO_LOG,
 };
+use crate::tree_files::{BlockState, Changes};
 
 impl StateStore {
     /// Lowest height [`Self::rollback_to`] can reach from the applied tip: the
@@ -368,18 +369,21 @@ impl StateStore {
             }
         }
 
-        let write_txn = crate::begin_write_qr(&self.db)?;
-        let new_tip_id = {
-            // Write/delete only nodes that were touched during the rolled-back blocks
-            let mut avl_table = write_txn.open_table(AVL_NODES)?;
-            for id in &touched_ids {
-                if let Some(node) = self.tree.get_node(*id) {
-                    avl_table.insert(*id, node_to_bytes(&node).as_slice())?;
-                } else {
-                    avl_table.remove(*id)?;
-                }
-            }
+        // Write/delete only nodes that were touched during the rolled-back
+        // blocks. The journal of the tree is never cut back by a rollback: it
+        // gets one more record.
+        let nodes: Vec<_> = touched_ids
+            .iter()
+            .map(|id| {
+                (
+                    *id,
+                    self.tree.get_node(*id).map(|node| node_to_bytes(&node)),
+                )
+            })
+            .collect();
 
+        let write_txn = crate::begin_write_qr(&self.db)?;
+        let (new_tip_id, root) = {
             // Prune chain_index and undo_log entries for the rolled-back blocks
             let mut chain_table = write_txn.open_table(CHAIN_INDEX)?;
             let mut undo_table = write_txn.open_table(UNDO_LOG)?;
@@ -420,8 +424,15 @@ impl StateStore {
             cs.best_full_block_id = tip_id;
             let mut cs_table = write_txn.open_table(CHAIN_STATE_META)?;
             cs_table.insert("chain_state", cs.serialize().as_slice())?;
-            tip_id
+            (tip_id, meta.root_digest)
         };
+        let block = BlockState {
+            height: target_height,
+            header_id: new_tip_id,
+            root,
+        };
+        let changes: Changes<'_> = nodes.iter().map(|(id, n)| (*id, n.as_deref())).collect();
+        let tree_record = self.tree_files.append(block, &changes)?;
 
         // Legacy databases may lack the restored tip row even after startup
         // recovered the newer tip. Recover before publishing the rollback.
@@ -440,7 +451,7 @@ impl StateStore {
             }
         })?;
 
-        write_txn.commit()?;
+        tree_record.commit(write_txn, true)?;
         // Mutation after successful commit.
         self.durable_to = self.chain_state.best_full_block_height + 1;
         self.chain_state.best_full_block_height = target_height;
