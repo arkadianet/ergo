@@ -16,10 +16,10 @@ use std::time::{Duration, Instant};
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{header::CONTENT_TYPE, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use axum::{Json, Router};
+use axum::Router;
 use ergo_ser::ergo_box::ErgoBox;
 use serde::Deserialize;
 use utoipa::{IntoParams, ToSchema};
@@ -113,13 +113,13 @@ pub struct TxCheckBody {
     /// With the data of the box as well (`value`, `ergoTree`, `assets`,
     /// `additionalRegisters`, `creationHeight`, `transactionId`, `index`) a
     /// box the node does not know can still have its script checked.
-    #[schema(value_type = Vec<Object>)]
+    #[schema(value_type = Option<Vec<Object>>)]
     inputs: Option<Vec<serde_json::Value>>,
-    #[schema(rename = "dataInputs", value_type = Vec<Object>)]
+    #[schema(rename = "dataInputs", value_type = Option<Vec<Object>>)]
     data_inputs: Option<Vec<serde_json::Value>>,
     /// `value`, `ergoTree`, `creationHeight`, `assets`, `additionalRegisters`.
     /// Amounts are numbers or strings.
-    #[schema(value_type = Vec<Object>)]
+    #[schema(value_type = Option<Vec<Object>>)]
     outputs: Option<Vec<serde_json::Value>>,
 }
 
@@ -178,7 +178,8 @@ fn answer(
     query: TxCheckQuery,
     body: &[u8],
 ) -> Response {
-    let unreadable = |detail: String| {
+    let unreadable = |mut detail: String| {
+        report::cut_text(&mut detail);
         v1_error(
             Reason::Deserialize,
             "the transaction cannot be read",
@@ -218,7 +219,7 @@ fn answer(
                 ));
             }
             report.notes.extend(read.notes);
-            Json(report).into_response()
+            ([(CONTENT_TYPE, "application/json")], report.into_json()).into_response()
         }
         Err(TxCheckError::Unreadable(detail)) => unreadable(detail),
         Err(TxCheckError::Unavailable(detail)) => v1_error(

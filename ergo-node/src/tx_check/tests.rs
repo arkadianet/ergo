@@ -667,6 +667,26 @@ fn single_rules() {
     assert_eq!(report.balance.tokens[0].minted, "7");
 }
 
+/// The sums of the outputs need no input box.
+#[test]
+fn outputs_that_hold_too_much_beside_a_missing_input() {
+    let (mut world, mut tx) = plain();
+    world.utxo.0.clear();
+    let much = |id| {
+        with(
+            out(&anyone(), i64::MAX as u64),
+            &[(id, i64::MAX as u64)],
+            &[],
+        )
+    };
+    tx.output_candidates = vec![much([9; 32]), much([9; 32])];
+    let report = check(&world, &tx);
+    assert_eq!(
+        codes(&report.problems),
+        ["input_missing", "value_too_high", "token_amount_too_high"]
+    );
+}
+
 #[test]
 fn a_spent_input_says_by_whom() {
     let (mut world, tx) = plain();
@@ -783,11 +803,107 @@ fn storage_rent() {
         2
     );
 
+    // Two claims with one value of the variable, whatever its type.
+    let mut twice = claim(keep(ERG - 100_000), HEIGHT);
+    twice.inputs = vec![input(id, &[(127, SigmaType::SInt, SigmaValue::Int(9))]); 2];
+    let report = check(&world, &twice);
+    let found = report.problems.iter();
+    let messages: Vec<_> = found
+        .filter(|p| p.code == "duplicate_rent_output")
+        .map(|p| p.message.as_str())
+        .collect();
+    assert_eq!(
+        messages,
+        ["Input 1 has the same value in context variable 127 as an input before it."]
+    );
+
     world.config.reject_storage_rent_txs = true;
     let report = check(&world, &claim(keep(ERG - 100_000), HEIGHT));
     assert_eq!(report.valid, Some(true));
     assert!(codes(&report.pool.problems).contains(&"storage_rent_policy"));
     assert_eq!(report.pool.accepted, Some(false));
+}
+
+/// A claim that names no output runs the script of the box, and an input that
+/// the script lets through has paid no rent.
+#[test]
+fn a_script_that_runs_instead_of_a_rent_claim() {
+    let mut world = World::new();
+    let mut old = out(&anyone(), ERG);
+    old.creation_height = 1000;
+    let id = world.utxo.add(held(old, 0));
+    let mut kept = out(&anyone(), ERG - FEE);
+    kept.creation_height = HEIGHT;
+    let claim = |index| Transaction {
+        inputs: vec![input(
+            id,
+            &[(127, SigmaType::SShort, SigmaValue::Short(index))],
+        )],
+        data_inputs: vec![],
+        output_candidates: vec![kept.clone(), fee()],
+    };
+    for (index, status) in [
+        (0, TxCheckInputStatus::StorageRent),
+        (5, TxCheckInputStatus::Ok),
+    ] {
+        let report = check(&world, &claim(index));
+        assert_eq!(report.valid, Some(true));
+        assert_eq!(report.inputs[0].status, status, "output {index}");
+    }
+}
+
+/// A full pool takes only what pays more than something in it, and the weights
+/// of its transactions are not published.
+#[test]
+fn a_full_pool_leaves_its_answer_open() {
+    let (mut world, tx) = plain();
+    let size = bytes_of(&tx).len();
+    let other = (Digest32::from_bytes([4; 32]), Arc::from(vec![0; 1_000]));
+    world.pool.transactions = Arc::new(vec![other]);
+    for (transactions, bytes, expected) in [
+        (2, 1_000 + size, Some(true)),
+        (1, 1_000 + size, None),
+        (2, 999 + size, None),
+    ] {
+        world.config.max_pool_size = transactions;
+        world.config.max_pool_bytes = bytes;
+        let report = check(&world, &tx);
+        assert_eq!(report.valid, Some(true));
+        assert_eq!(report.pool.accepted, expected);
+        assert!(report.pool.problems.is_empty());
+        let told = report.notes.iter().any(|n| n.contains("is full"));
+        assert_eq!(told, expected.is_none());
+    }
+}
+
+/// The pool gives scripts more memory than a request does, so running out of it
+/// here is no answer of the pool.
+#[test]
+fn the_memory_of_a_request_is_no_limit_of_the_pool() {
+    let list = (0..200).map(|i| i.to_string()).collect::<Vec<_>>();
+    let script = format!(
+        "sigmaProp(Coll({}).map({{ (i: Int) => i.toLong + 1L }}).size == 200)",
+        list.join(", ")
+    );
+    let mut world = World::new();
+    let id = world.utxo.add(held(out(&contract(&script), ERG), 0));
+    let tx = Transaction {
+        inputs: vec![input(id, &[])],
+        data_inputs: vec![],
+        output_candidates: vec![out(&anyone(), ERG - FEE), fee()],
+    };
+    let report = check(&world, &tx);
+    assert_eq!(report.pool.accepted, Some(true), "{:?}", report.problems);
+    for signed in [None, Some(true)] {
+        let report = world.check(TxCheckRequest {
+            max_eval_bytes: 100,
+            signed,
+            ..request(bytes_of(&tx))
+        });
+        assert_eq!((report.valid, report.pool.accepted), (None, None));
+        assert!(report.problems.is_empty() && report.pool.problems.is_empty());
+        assert!(report.notes.iter().any(|n| n.contains("(100 bytes)")));
+    }
 }
 
 #[test]
@@ -857,6 +973,141 @@ fn the_budget_is_no_verdict() {
         .iter()
         .any(|n| n.contains("100 block cost units")));
     assert_eq!(report.pool.accepted, None);
+}
+
+fn count(problems: &[TxCheckProblem], code: &str) -> usize {
+    problems.iter().filter(|p| p.code == code).count()
+}
+
+/// `n` tokens of amount 0; each costs 2 bytes and breaks a rule.
+fn empty_tokens(n: usize) -> ErgoBoxCandidate {
+    with(out(&anyone(), 1), &vec![([9; 32], 0); n], &[])
+}
+
+/// One rule broken 90,000 times fills neither the answer nor hides the other
+/// problems.
+#[test]
+fn a_long_row_of_problems_is_cut() {
+    let mut world = World::new();
+    let id = world
+        .utxo
+        .add(held(out(&contract("sigmaProp(HEIGHT < 7)"), ERG), 0));
+    let gone = Digest32::from_bytes([1; 32]);
+    let mut late = out(&anyone(), ERG);
+    late.creation_height = HEIGHT + 1;
+    let mut outputs = vec![empty_tokens(120); 370];
+    outputs.push(late);
+    let mut tx = Transaction {
+        inputs: vec![input(id, &[])],
+        data_inputs: vec![],
+        output_candidates: outputs,
+    };
+    assert!(bytes_of(&tx).len() < world.config.max_tx_size_bytes);
+    let report = check(&world, &tx);
+    assert!(report.truncated);
+    assert!(report.notes.iter().any(|n| n.contains("more problems")));
+    let found = &report.problems;
+    assert!(found.len() <= 120, "{}", found.len());
+    assert_eq!(count(found, "token_amount_not_positive"), 20);
+    for code in [
+        "value_below_minimum",
+        "creation_height_too_high",
+        "erg_not_balanced",
+        "script_false",
+    ] {
+        assert!(count(found, code) >= 1, "{code}");
+    }
+    assert!(report.into_json().len() < 100_000);
+
+    // Larger than the pool takes: only what needs no boxes.
+    tx.inputs.push(input(gone, &[]));
+    tx.output_candidates = vec![empty_tokens(122); 1000];
+    let started = Instant::now();
+    let report = check(&world, &tx);
+    assert!(report.size_bytes > 250_000);
+    assert_eq!(report.valid, Some(false));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(
+        codes(&report.pool.problems),
+        ["too_large_for_pool", "fee_too_low"]
+    );
+    assert!(report.into_json().len() < 50_000);
+
+    // Larger than a block: only that.
+    world.chain.params.max_block_size = 200_000;
+    let report = world.check(request(bytes_of(&tx)));
+    assert_eq!(codes(&report.problems), ["too_large"]);
+    assert_eq!(report.valid, Some(false));
+}
+
+/// The lists of inputs and tokens are cut, the sums and the verdict are not,
+/// and the index is not asked about boxes that are not listed.
+#[test]
+fn long_lists_are_cut() {
+    let mut world = World::new();
+    let id_of = |i: u32| {
+        let mut id = [0; 32];
+        id[..4].copy_from_slice(&i.to_be_bytes());
+        id
+    };
+    let mut inputs = Vec::new();
+    for i in 0..300u32 {
+        let tokens: Vec<_> = (0..10).map(|t| (id_of(i * 10 + t), 5)).collect();
+        let own = with(out(&contract(KEY), ERG), &tokens, &[]);
+        inputs.push(input(world.utxo.add(held(own, i as u16)), &[]));
+    }
+    let sum = 300 * ERG;
+    let all: Vec<_> = (0..3000).map(|t| (id_of(t), 5)).collect();
+    let mut outputs: Vec<_> = all
+        .chunks(100)
+        .map(|tokens| with(out(&anyone(), ERG), tokens, &[]))
+        .collect();
+    outputs.extend([out(&anyone(), sum - 30 * ERG - FEE), fee()]);
+    let mut tx = Transaction {
+        inputs,
+        data_inputs: vec![],
+        output_candidates: outputs,
+    };
+    world.config.max_tx_size_bytes = 1 << 20;
+    world.chain.params.max_block_cost = 100_000_000;
+    let unsigned = |world: &World, tx: &Transaction| {
+        world.check(TxCheckRequest {
+            signed: None,
+            max_cost: 100_000_000,
+            ..request(bytes_of(tx))
+        })
+    };
+    let report = unsigned(&world, &tx);
+    assert_eq!(report.valid, Some(true), "{:?}", report.problems);
+    assert!(report.truncated && report.cost.is_some());
+    assert_eq!(
+        (report.inputs.len(), report.balance.tokens.len()),
+        (100, 100)
+    );
+    assert_eq!(report.balance.erg.input, sum.to_string());
+
+    // A token that is burned is listed before those that are kept.
+    let burned = &mut tx.output_candidates[29];
+    *burned = with(out(&anyone(), ERG), &[(id_of(2900), 5)], &[]);
+    let report = unsigned(&world, &tx);
+    assert_eq!(report.valid, Some(true));
+    assert!(report.balance.tokens[..99].iter().all(|t| t.burned == "5"));
+
+    let asked = std::cell::Cell::new(0);
+    let report = Check {
+        chain: &world.chain,
+        utxo: &Boxes::default(),
+        pool: &world.pool,
+        config: &world.config,
+        history: &|_| {
+            asked.set(asked.get() + 1);
+            History::Unheard
+        },
+    }
+    .run(request(bytes_of(&tx)))
+    .unwrap();
+    assert_eq!((report.valid, asked.get()), (Some(false), 20));
+    assert_eq!(count(&report.problems, "input_missing"), 20);
 }
 
 #[test]

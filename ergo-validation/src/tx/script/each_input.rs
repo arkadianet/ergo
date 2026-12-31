@@ -50,7 +50,44 @@ pub enum InputOutcome {
         error: ValidationError,
         /// The interpreter's own words, if the script failed.
         script: Option<String>,
+        /// The memory limit of the local script policy ended it.
+        out_of_memory: bool,
     },
+}
+
+/// Whether input `index`, which spends `held`, asks for storage rent instead of
+/// a proof.
+fn claims_rent(
+    tx: &Transaction,
+    index: usize,
+    held: &ErgoBox,
+    ctx: &TransactionContext,
+    params: &ProtocolParams,
+) -> bool {
+    let proof = &tx.inputs[index].spending_proof;
+    is_storage_rent_eligible(
+        ctx.height.saturating_sub(held.candidate.creation_height),
+        params.storage_period,
+        proof.proof.is_empty(),
+        proof.extension().values.contains_key(&STORAGE_INDEX_VAR_ID),
+    )
+}
+
+/// Whether validation accepts input `index` for the storage rent it pays. If it
+/// names no output, validation runs the script of the box instead.
+pub fn pays_rent(
+    tx: &Transaction,
+    index: usize,
+    held: &ErgoBox,
+    ctx: &TransactionContext,
+    params: &ProtocolParams,
+) -> bool {
+    let extension = tx.inputs[index].spending_proof.extension();
+    claims_rent(tx, index, held, ctx, params)
+        && matches!(
+            check_storage_rent(held, extension, tx, ctx.height, params),
+            StorageRentCheck::Accepted
+        )
 }
 
 /// The evaluation contexts of the inputs of one transaction, built once.
@@ -151,19 +188,6 @@ impl<'a> EachInput<'a> {
         }
     }
 
-    /// Whether input `index` asks for storage rent instead of a proof.
-    pub fn claims_rent(&self, index: usize) -> bool {
-        let proof = &self.tx.inputs[index].spending_proof;
-        is_storage_rent_eligible(
-            self.ctx
-                .height
-                .saturating_sub(self.resolved[index].candidate.creation_height),
-            self.params.storage_period,
-            proof.proof.is_empty(),
-            proof.extension().values.contains_key(&STORAGE_INDEX_VAR_ID),
-        )
-    }
-
     /// Evaluate input `index`; returns also the block cost validation counts
     /// for it. Without `check_proof` the script is reduced and what it leaves
     /// to prove is reported as [`InputOutcome::ProofMissing`].
@@ -190,7 +214,7 @@ impl<'a> EachInput<'a> {
     ) -> InputOutcome {
         let resolved = &self.resolved[index];
         let proof = &self.tx.inputs[index].spending_proof;
-        if self.claims_rent(index) {
+        if claims_rent(self.tx, index, resolved, self.ctx, self.params) {
             let rent = check_storage_rent(
                 resolved,
                 proof.extension(),
@@ -212,6 +236,7 @@ impl<'a> EachInput<'a> {
                         Err(error) => InputOutcome::Failed {
                             error,
                             script: None,
+                            out_of_memory: false,
                         },
                     };
                 }
@@ -226,7 +251,9 @@ impl<'a> EachInput<'a> {
                 VerifySpendingError::Eval(error) => Some(error.to_string()),
                 _ => None,
             };
+            let memory = |error: &EvalError| matches!(error, EvalError::MemoryPolicy { .. });
             InputOutcome::Failed {
+                out_of_memory: matches!(&error, VerifySpendingError::Eval(e) if memory(e)),
                 error: classify_verify_error(error, index),
                 script,
             }
@@ -292,6 +319,7 @@ impl<'a> EachInput<'a> {
                 Some(error @ ValidationError::ScriptPolicy { .. }) => InputOutcome::Failed {
                     error,
                     script: None,
+                    out_of_memory: false,
                 },
                 _ => InputOutcome::ProofWrong(left),
             },

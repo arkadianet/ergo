@@ -31,6 +31,12 @@ await vm.runInContext('load()',context);
 await vm.runInContext('save()',context);
 assert.equal(saved.length,0,'an unread target set is not replaced');
 assert.match(messages.at(-1),/not been read/);
+// The parameters are public, the saved targets need the key: null until read.
+context.response={votable_parameters:params,configured_votes:null};
+await vm.runInContext('load()',context);
+await vm.runInContext('save()',context);
+assert.equal(saved.length,0,'parameters without the saved targets do not replace them');
+assert.match(messages.at(-1),/not been read/);
 context.response={votable_parameters:params,configured_votes:[{parameter_id:1,target:20},{parameter_id:2,target:30}]};
 await vm.runInContext('load()',context);
 vm.runInContext("testInputs[0].value='40'",context);

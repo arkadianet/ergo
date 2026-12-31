@@ -104,7 +104,7 @@ impl History {
                     let Some((height, ids)) = queue.lock().next() else {
                         return;
                     };
-                    let block = node.fetch_from_block(height, &ids);
+                    let block = node.transactions_of(height, &ids);
                     if let Ok(block) = &block {
                         let mut kept = self.kept.lock();
                         for (id, bytes) in block {
@@ -186,7 +186,7 @@ impl<'a> Node<'a> {
         }
     }
 
-    fn fetch_from_block(&self, height: u32, ids: &[Id]) -> Result<Fetched, ScalaError> {
+    fn transactions_of(&self, height: u32, ids: &[Id]) -> Result<Fetched, ScalaError> {
         let block = self.block(height).map_err(|error| {
             tracing::warn!(height, %error, "the node gave no block for the wallet's history");
             unavailable(match error {

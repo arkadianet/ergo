@@ -3,7 +3,7 @@
 //! The text is for people. It follows ErgoScript where the tree still says
 //! what the source said, and it is bounded in length and in work.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -13,6 +13,7 @@ use ergo_ser::sigma_type::SigmaType;
 use ergo_ser::sigma_value::{SigmaBoolean, SigmaValue};
 
 use crate::evaluator::helpers::{resolve_box, sigma_to_value_versioned};
+use crate::evaluator::opcodes::binding::block_item;
 use crate::evaluator::types::*;
 
 /// A definition longer than this is shown by its name.
@@ -25,46 +26,130 @@ const MAX_NESTING: usize = 40;
 const MAX_BYTES: usize = 40;
 const MAX_ITEMS: usize = 6;
 
-/// What the variables of a script stand for at one point of it.
-#[derive(Default)]
-pub(super) struct Names<'t> {
-    defs: HashMap<u32, &'t Expr>,
-    args: HashMap<u32, String>,
-    /// The element a `fold` is at, by the parameter that holds it.
-    folded: HashMap<u32, String>,
-    short: RefCell<HashMap<u32, Option<Rc<str>>>>,
+/// A point of the script: the values of its variables, and what they stand for.
+/// Both follow the interpreter's scopes, so a variable that a block or a call
+/// binds again keeps its former value and name everywhere else.
+#[derive(Clone, Default)]
+pub(super) struct Place {
+    pub env: Env,
+    pub names: Scope,
 }
 
+/// The [`Meaning`] each visible variable has: the interpreter's environment as
+/// a map from ids to places in [`Names`].
+#[derive(Clone, Default)]
+pub(super) struct Scope(Env);
+
+impl Scope {
+    pub fn bind(&mut self, id: u32, meaning: i32) {
+        self.0.insert(id, Value::Int(meaning));
+    }
+
+    fn get(&self, id: u32) -> Option<i32> {
+        match self.0.get(&id) {
+            Some(Value::Int(meaning)) => Some(*meaning),
+            _ => None,
+        }
+    }
+
+    /// Whether variable `id` is the same one at both points.
+    pub fn agrees(&self, other: &Self, id: u32) -> bool {
+        self.get(id) == other.get(id)
+    }
+}
+
+/// What a variable stands for.
+pub(super) enum Meaning<'t> {
+    /// A `val`, and the point it is defined at, where the variables of its
+    /// right side have their values.
+    Defined {
+        rhs: &'t Expr,
+        place: Place,
+        short: OnceCell<Option<Short>>,
+    },
+    /// A parameter, and the text of its argument if that is short.
+    Parameter(Option<String>),
+    /// The parameter of a `fold`: a pair of the result so far and an element.
+    Folded {
+        /// The text of the element.
+        element: Option<String>,
+        /// The name of the result so far.
+        so_far: String,
+    },
+}
+
+/// The text of a short definition, and the parameters it names.
+pub(super) struct Short {
+    text: Rc<str>,
+    named: Vec<u32>,
+}
+
+/// The meanings of the variables of all open scopes, the innermost last.
+#[derive(Default)]
+pub(super) struct Names<'t>(Vec<Meaning<'t>>);
+
 impl<'t> Names<'t> {
-    pub fn define(&mut self, id: u32, rhs: &'t Expr) {
-        self.defs.insert(id, rhs);
-        self.args.remove(&id);
-        self.short.borrow_mut().clear();
+    pub fn add(&mut self, meaning: Meaning<'t>) -> i32 {
+        self.0.push(meaning);
+        i32::try_from(self.0.len() - 1).unwrap_or(-1)
     }
 
-    /// Name a function's parameter; returns the name it had.
-    pub fn name_arg(&mut self, id: u32, text: Option<String>) -> Option<String> {
-        self.short.borrow_mut().clear();
-        match text {
-            Some(text) => self.args.insert(id, text),
-            None => self.args.remove(&id),
+    pub fn define(&mut self, rhs: &'t Expr, place: Place) -> i32 {
+        self.add(Meaning::Defined {
+            rhs,
+            place,
+            short: OnceCell::new(),
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Forget the meanings that were added since the length was `len`.
+    pub fn truncate(&mut self, len: usize) {
+        self.0.truncate(len);
+    }
+
+    fn get(&self, scope: &Scope, id: u32) -> Option<&Meaning<'t>> {
+        self.0.get(usize::try_from(scope.get(id)?).ok()?)
+    }
+
+    /// The name of the result so far for the next `fold` on parameter `id`. It
+    /// has the parameter's id if the `fold` is inside another one.
+    pub fn so_far(&self, id: u32) -> String {
+        let folded = |meaning: &Meaning<'_>| matches!(meaning, Meaning::Folded { .. });
+        if self.0.iter().any(folded) {
+            format!("<result so far of x{id}>")
+        } else {
+            "<result so far>".to_owned()
         }
     }
 
-    /// Name the second part of a `fold` parameter.
-    pub fn name_folded(&mut self, id: u32, element: Option<String>) {
-        self.short.borrow_mut().clear();
-        match element {
-            Some(element) => self.folded.insert(id, element),
-            None => self.folded.remove(&id),
+    /// The names under which `text` has variable `id`, and the values of them
+    /// in `place`.
+    pub fn values_in(&self, text: &str, id: u32, place: &Place) -> Vec<(String, Value)> {
+        let Some(value) = place.env.get(&id) else {
+            return Vec::new();
         };
+        match (self.get(&place.names, id), value) {
+            (Some(Meaning::Defined { .. }), _) => vec![(format!("v{id}"), value.clone())],
+            (Some(Meaning::Folded { so_far, .. }), Value::Tuple(pair))
+                if text.contains(so_far.as_str()) =>
+            {
+                vec![(so_far.clone(), pair[0].clone())]
+            }
+            _ => vec![(format!("x{id}"), value.clone())],
+        }
     }
 
-    pub fn definition(&self, id: u32) -> Option<&'t Expr> {
-        if self.args.contains_key(&id) {
-            return None;
+    /// The right side of the `val` that variable `id` is, and where it is
+    /// defined.
+    pub fn definition(&self, scope: &Scope, id: u32) -> Option<(&'t Expr, &Place)> {
+        match self.get(scope, id)? {
+            Meaning::Defined { rhs, place, .. } => Some((rhs, place)),
+            _ => None,
         }
-        self.defs.get(&id).copied()
     }
 }
 
@@ -81,6 +166,10 @@ enum Binds {
 
 struct Printer<'p, 't> {
     names: &'p Names<'t>,
+    scope: &'p Scope,
+    /// Variables that the text itself binds, in a lambda or a block; and `v`
+    /// or `x`.
+    own: Vec<(u32, char)>,
     constants: &'p [(SigmaType, SigmaValue)],
     ctx: &'p ReductionContext<'p>,
     out: String,
@@ -96,6 +185,7 @@ struct Printer<'p, 't> {
 pub(super) fn expression(
     expr: &Expr,
     names: &Names<'_>,
+    scope: &Scope,
     constants: &[(SigmaType, SigmaValue)],
     ctx: &ReductionContext<'_>,
     cap: usize,
@@ -103,6 +193,8 @@ pub(super) fn expression(
     let steps = RefCell::new(MAX_STEPS);
     let mut printer = Printer {
         names,
+        scope,
+        own: Vec::new(),
         constants,
         ctx,
         out: String::new(),
@@ -213,17 +305,24 @@ impl Printer<'_, '_> {
     }
 
     fn variable(&mut self, id: u32, outer: Binds) {
-        if let Some(text) = self.names.args.get(&id) {
-            let text = text.clone();
-            return self.push(&text);
+        if let Some(name) = self.own_name(id) {
+            return self.push(&name);
         }
-        let Some(definition) = self.names.defs.get(&id).copied() else {
-            return self.push(&format!("x{id}"));
+        let names = self.names;
+        let (rhs, place, short) = match names.get(self.scope, id) {
+            None => return self.push(&format!("x{id}")),
+            Some(Meaning::Parameter(Some(text))) => return self.push(text),
+            Some(Meaning::Parameter(None) | Meaning::Folded { .. }) => {
+                self.named.push(id);
+                return self.push(&format!("x{id}"));
+            }
+            Some(Meaning::Defined { rhs, place, short }) => (rhs, place, short),
         };
-        let known = self.names.short.borrow().get(&id).cloned();
-        let short = known.unwrap_or_else(|| {
+        let short = short.get_or_init(|| {
             let mut inner = Printer {
-                names: self.names,
+                names,
+                scope: &place.names,
+                own: Vec::new(),
                 constants: self.constants,
                 ctx: self.ctx,
                 out: String::new(),
@@ -233,20 +332,29 @@ impl Printer<'_, '_> {
                 named: Vec::new(),
                 full: false,
             };
-            inner.expr(definition, Binds::Any);
+            inner.expr(rhs, Binds::Any);
+            let is_val = |id: &u32| names.definition(&place.names, *id).is_some();
             let fits = !inner.full
-                && inner.named.is_empty()
+                && !inner.named.iter().any(is_val)
                 && !inner.out.contains('…')
                 && inner.out.chars().count() <= INLINE_CHARS;
-            let short = fits.then(|| Rc::from(inner.out.as_str()));
-            self.names.short.borrow_mut().insert(id, short.clone());
-            short
+            fits.then(|| Short {
+                text: Rc::from(inner.out.as_str()),
+                named: inner.named,
+            })
         });
-        match short {
-            Some(text) if outer > Binds::Any && text.contains(' ') => {
-                self.push(&format!("({text})"));
+        // A parameter in the definition may have another meaning here.
+        let readable =
+            |short: &&Short| (short.named.iter()).all(|id| place.names.agrees(self.scope, *id));
+        match short.as_ref().filter(readable) {
+            Some(Short { text, named }) => {
+                self.named.extend(named);
+                if outer > Binds::Any && text.contains(' ') {
+                    self.push(&format!("({text})"));
+                } else {
+                    self.push(text);
+                }
             }
-            Some(text) => self.push(&text),
             None => {
                 self.named.push(id);
                 self.push(&format!("v{id}"));
@@ -254,11 +362,29 @@ impl Printer<'_, '_> {
         }
     }
 
+    /// The name of a variable that the text itself binds. A mark tells it from
+    /// one outside with the same id.
+    fn own_name(&self, id: u32) -> Option<String> {
+        let (_, kind) = self.own.iter().rfind(|(own, _)| *own == id)?;
+        let mark = if self.scope.get(id).is_some() {
+            "'"
+        } else {
+            ""
+        };
+        Some(format!("{kind}{id}{mark}"))
+    }
+
     fn lambda(&mut self, args: &[(u32, Option<SigmaType>)], body: &Expr) {
-        let params: Vec<String> = args.iter().map(|(id, _)| format!("x{id}")).collect();
+        let outside = self.own.len();
+        self.own.extend(args.iter().map(|(id, _)| (*id, 'x')));
+        let params: Vec<String> = args
+            .iter()
+            .filter_map(|(id, _)| self.own_name(*id))
+            .collect();
         self.push(&format!("{{ ({}) => ", params.join(", ")));
         self.expr(body, Binds::Any);
         self.push(" }");
+        self.own.truncate(outside);
     }
 
     fn node(&mut self, node: &IrNode, outer: Binds) {
@@ -377,10 +503,17 @@ impl Printer<'_, '_> {
                     ..
                 }) = &**input
                 {
-                    match (self.names.folded.get(id), field_idx) {
-                        (Some(element), 2) => return self.push(&element.clone()),
-                        (Some(_), 1) => return self.push("<result so far>"),
-                        _ => {}
+                    if let (None, Some(Meaning::Folded { element, so_far })) =
+                        (self.own_name(*id), self.names.get(self.scope, *id))
+                    {
+                        match (field_idx, element) {
+                            (1, _) => {
+                                self.named.push(*id);
+                                return self.push(so_far);
+                            }
+                            (2, Some(element)) => return self.push(element),
+                            _ => {}
+                        }
                     }
                 }
                 self.property(input, &format!("_{field_idx}"));
@@ -409,10 +542,14 @@ impl Printer<'_, '_> {
                 self.expr(b, Any);
                 self.push(")");
             }
-            (_, Payload::BlockValue { result, .. }) => {
+            (_, Payload::BlockValue { items, result }) => {
+                let outside = self.own.len();
+                let ids = items.iter().filter_map(|item| block_item(item).ok());
+                self.own.extend(ids.map(|(id, _)| (id, 'v')));
                 self.push("{ … ");
                 self.expr(result, Any);
                 self.push(" }");
+                self.own.truncate(outside);
             }
             (_, Payload::FuncValue { args, body }) => self.lambda(args, body),
             (_, Payload::FuncApply { func, args }) => {
