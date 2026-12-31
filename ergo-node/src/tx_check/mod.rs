@@ -27,11 +27,13 @@ use ergo_ser::header::Header;
 use ergo_ser::transaction::{bytes_to_sign, read_transaction, Transaction};
 use ergo_sigma::evaluator::explain::{proposition_text, ExplainLimits, Explanation};
 use ergo_state::reader::ChainStoreReader;
-use ergo_validation::tx::diagnosis::{broken_rules, pays_rent, EachInput, InputOutcome, Quota};
+use ergo_validation::tx::diagnosis::{
+    broken_rules, pays_rent, validate_for_diagnosis, EachInput, InputOutcome, Quota,
+};
 use ergo_validation::{
-    compute_tx_init_cost, is_relayable_output, validate_transaction_parsed_with_group_elements,
-    LocalScriptPolicy, ProtocolParams, ReemissionRuleInputs, ScriptPolicyScope, TransactionContext,
-    TxValidationCtx, TxValidationRules, UtxoView, ValidationError, MAINNET_FEE_PROPOSITION_BYTES,
+    compute_tx_init_cost, is_relayable_output, LocalScriptPolicy, ProtocolParams,
+    ReemissionRuleInputs, ScriptPolicyScope, TransactionContext, TxValidationCtx,
+    TxValidationRules, UtxoView, ValidationError, MAINNET_FEE_PROPOSITION_BYTES,
 };
 use rules::{of_rule, problem, Place};
 use serde_json::json;
@@ -297,12 +299,20 @@ struct Validated<'a> {
     passed: usize,
     /// Why input `passed` is not, if that is the reason of the refusal.
     refused: Option<&'a ValidationError>,
+    /// What that input reduced to, or where its evaluation ended.
+    outcome: Option<InputOutcome>,
     /// Block cost units of the inputs evaluated, the refused one included.
     cost: u64,
 }
 
 impl<'a> Validated<'a> {
-    fn of(error: &'a ValidationError, used: &CostAccumulator, init: u64, inputs: usize) -> Self {
+    fn of(
+        error: &'a ValidationError,
+        used: &CostAccumulator,
+        init: u64,
+        inputs: usize,
+        outcome: Option<InputOutcome>,
+    ) -> Self {
         // Nothing is charged before the scripts, and at a limit it is not
         // known how much of the cost is that of the input it ended in.
         if used.total().value() == 0 || error.is_cost_limit() {
@@ -318,6 +328,7 @@ impl<'a> Validated<'a> {
         Self {
             passed: refused.unwrap_or(inputs),
             refused: refused.map(|_| error),
+            outcome,
             cost: used.total_block_cost().saturating_sub(init),
         }
     }
@@ -440,7 +451,7 @@ impl Check<'_> {
         let mut validated = Validated::default();
         let own_limit = budget.left() < params.max_block_cost;
         if let (true, Some(held), Some(held_data)) = (all_live, &known, &known_data) {
-            let (result, used) = self.validate(
+            let (result, used, outcome) = self.validate(
                 &tx,
                 &request.bytes,
                 &points,
@@ -464,7 +475,7 @@ impl Check<'_> {
             verdict = Some(result);
             if let (Some(Err(error)), true) = (&verdict, signed) {
                 let init = compute_tx_init_cost(&tx, held, params);
-                validated = Validated::of(error, &used, init, held.len());
+                validated = Validated::of(error, &used, init, held.len(), outcome);
             }
         }
         let accepted = matches!(verdict, Some(Ok(())));
@@ -732,11 +743,15 @@ impl Check<'_> {
         skip_scripts: bool,
         budget: u64,
         max_eval_bytes: u64,
-    ) -> (Result<(), ValidationError>, CostAccumulator) {
+    ) -> (
+        Result<(), ValidationError>,
+        CostAccumulator,
+        Option<InputOutcome>,
+    ) {
         let _policy = script_policy(max_eval_bytes);
         let limit = budget.min(self.chain.params.max_block_cost);
         let mut cost = Budget::new(limit).0;
-        let result = validate_transaction_parsed_with_group_elements(
+        let (result, outcome) = validate_for_diagnosis(
             tx.clone(),
             bytes,
             points,
@@ -751,7 +766,7 @@ impl Check<'_> {
                 rules: self.rules(),
             },
         );
-        (result.map(|_| ()), cost)
+        (result, cost, outcome)
     }
 
     /// Every input on its own, but for those validation came to.
@@ -799,19 +814,23 @@ impl Check<'_> {
                 continue;
             }
             let refused = validated.refused.take();
+            let observed = validated.outcome.take();
             if let Some(error @ ValidationError::ScriptPolicy { .. }) = refused {
                 total = None;
                 scripts.stopped(error, request, pool_problems);
                 continue;
             }
-            if budget.left() == 0 {
-                scripts.out_of_budget = true;
-                total = None;
-                break;
-            }
-            let (outcome, cost) = match refused {
-                Some(_) => (each.refusal(index, &mut budget.0), 0),
-                None => each.check(index, signed, &mut budget.0),
+            let (outcome, cost) = if let Some(outcome) = observed {
+                // This input was already charged. Even if it spent the last
+                // unit, its verdict and the proposition it needs are known.
+                (outcome, 0)
+            } else {
+                if budget.left() == 0 {
+                    scripts.out_of_budget = true;
+                    total = None;
+                    break;
+                }
+                each.check(index, signed, &mut budget.0)
             };
             total = total.map(|total| total.saturating_add(cost));
             let mut input = inputs.get_mut(index);
@@ -1233,6 +1252,9 @@ fn end_sentence(
             }
             problem.message.push('.');
             let note = match (of_proof, found.more) {
+                _ if found.whole_script => Some(
+                    "The remaining cost budget could not isolate a smaller condition. This is the result of the whole script.".to_owned()
+                ),
                 (true, _) => Some("The script has other ways to spend the box; these conditions of them are false.".to_owned()),
                 (false, true) => Some("There are more; only the first are listed.".to_owned()),
                 (false, false) => None,

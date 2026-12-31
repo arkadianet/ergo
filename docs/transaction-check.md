@@ -205,9 +205,10 @@ full and takes it only if it pays more than another one there.
 
 ## How conditions are found
 
-The verdict comes from the node's validation. The explanation is a second
-evaluation beside it, which follows the false parts of the script down to the
-smallest ones: through `&&`, `||`, `allOf`, `anyOf`, `atLeast`, `if`, `forall`,
+The verdict comes from the node's validation. The check keeps the result of
+a failing input, including the proposition a missing or wrong proof must
+prove. With the remaining budget it follows the false parts of the script
+down to the smallest ones through `&&`, `||`, `allOf`, `anyOf`, `atLeast`, `if`, `forall`,
 `exists`, functions and `val`s, and through code that the script loads with
 `executeFromVar`. When an operation fails, it names that operation:
 
@@ -229,6 +230,10 @@ What to know when you read it:
   with its value. The search does not look into it unless an operation fails.
 - Scripts need all boxes of the transaction. If one is unknown and the request
   does not bring its data, no script is evaluated, and `notes` says so.
+
+When the cost budget runs out during this search, a false script or an
+evaluation error can still be shown for the whole script. In that case
+`note` says so. The check does not guess which branch failed.
 
 If `explanation.available` is `false`, the script fails, but its condition
 could not be named; `note` has the reason.

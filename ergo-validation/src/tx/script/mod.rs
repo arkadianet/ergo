@@ -42,11 +42,13 @@ pub use cost::{compute_tx_init_cost, compute_tx_init_cost_with_costs, INTERPRETE
 // out to eval_box.rs doesn't require touching that call site.
 pub(crate) use eval_box::{candidate_to_eval_box, ergo_box_to_eval_box};
 
+use super::diagnosis::ScriptReport;
+use each_input::InputOutcome;
 use ergo_primitives::digest::{blake2b256, ModifierId};
 use ergo_ser::ergo_box::ErgoBox;
 use ergo_ser::transaction::Transaction;
 use ergo_sigma::evaluator::{EvalBox, EvalError, EvalHeader, ReductionContext};
-use ergo_sigma::reduce::{verify_spending_proof_with_context_and_cost, VerifySpendingError};
+use ergo_sigma::reduce::{verify_spending_proof_with_refusal, VerifySpendingError};
 use ergo_sigma::verify::SigmaVerifyError;
 
 use crate::block::SharedBoxValues;
@@ -130,10 +132,12 @@ pub(crate) fn validate_scripts(
         shared,
         cx,
         None,
+        None,
     )
 }
 
 /// Run the production script path for all inputs or one oracle-selected input.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn validate_scripts_at_index(
     tx: &Transaction,
     resolved_inputs: &[ErgoBox],
@@ -142,6 +146,7 @@ pub(crate) fn validate_scripts_at_index(
     shared: &SharedBoxValues,
     cx: &mut TxValidationCtx<'_>,
     only: Option<(usize, &ergo_ser::ergo_tree::ErgoTree)>,
+    mut report: Option<&mut ScriptReport>,
 ) -> Result<(), ValidationError> {
     // A context header's id is the hash of the node codec's bytes. sigma-state
     // builds it with `Header.toSigma`, whose `CHeader` has no received bytes
@@ -283,6 +288,9 @@ pub(crate) fn validate_scripts_at_index(
                     STORAGE_CONTRACT_COST * 10,
                     cx.cost.total().value(),
                 );
+                if let Some(report) = report {
+                    report.refused = Some(InputOutcome::RentRefused);
+                }
                 return Err(ValidationError::ProofFailed { index: i });
             }
             // `ScriptFallback`: Scala's `Try` threw, and
@@ -334,14 +342,42 @@ pub(crate) fn validate_scripts_at_index(
             ergo_tree_version: ergo_tree.version,
         };
 
-        let verified = verify_spending_proof_with_context_and_cost(
+        let verified = verify_spending_proof_with_refusal(
             ergo_tree,
             &input.spending_proof.proof,
             message,
             &reduction_ctx,
             cx.cost,
+            |left| {
+                if let Some(report) = &mut report {
+                    report.refused = Some(InputOutcome::refused(
+                        left,
+                        input.spending_proof.proof.is_empty(),
+                    ));
+                }
+            },
         )
-        .map_err(|e| classify_verify_error(e, i))?;
+        .map_err(|e| {
+            let script = match &e {
+                VerifySpendingError::Eval(error) if report.is_some() => Some(error.to_string()),
+                _ => None,
+            };
+            let error = classify_verify_error(e, i);
+            if let (Some(report), ValidationError::ScriptError { index, reason }) =
+                (&mut report, &error)
+            {
+                // A malformed proof follows a successful reduction. Keep its
+                // proposition, and only record a script error if none exists.
+                report.refused.get_or_insert_with(|| InputOutcome::Failed {
+                    error: ValidationError::ScriptError {
+                        index: *index,
+                        reason: reason.clone(),
+                    },
+                    script,
+                });
+            }
+            error
+        })?;
 
         #[cfg(feature = "cost-trace")]
         ergo_sigma::cost_trace::record(format!("InputEnd:{i}"), 0, cx.cost.total().value());

@@ -657,6 +657,31 @@ fn a_call_sees_the_place_of_its_function() {
 }
 
 #[test]
+fn a_non_function_fails_before_its_argument_is_evaluated() {
+    let expression = call(ints(vec![int(1)]), two(0x9D, int(1), int(0)));
+    let (real, explanation) = explained(expression, 0);
+    let error = real.unwrap_err();
+    assert!(error.contains("Func for FuncApply"), "{error}");
+    let [condition] = explanation.conditions.as_slice() else {
+        panic!("{explanation:?}")
+    };
+    assert_eq!(condition.error.as_deref(), Some(error.as_str()));
+}
+
+#[test]
+fn an_argument_can_fail_even_when_the_function_has_no_single_definition() {
+    let function = || lambda(1, SigmaType::SInt, two(0x93, var(1), int(0)));
+    let choice = three(
+        0x95,
+        two(0x93, height(), int(HEIGHT)),
+        function(),
+        function(),
+    );
+    let expression = call(choice, two(0x9D, int(1), int(0)));
+    assert_eq!(lines(expression, 0), ["1 / 0: division by zero"]);
+}
+
+#[test]
 fn a_binding_that_no_val_can_hold() {
     let text = Expr::Const {
         tpe: SigmaType::SString,
