@@ -436,7 +436,7 @@ Each client address has two token buckets. `refill_per_sec` and `burst` size the
 one of `/api/v1/*`; `compat_refill_per_sec` and `compat_burst` size the one of the
 Scala-compatible routes (`/info`, `/blocks*`, `/blockchain/*`, `/transactions*`,
 `/utxo/*`, `/peers/*`, `/nipopow/*`, `/script/*`, `/utils/*`, `/emission/*`,
-`GET /api/v1/indexer/status` and `GET /api/v1/transactions/{txId}/detail`). The
+`GET /api/v1/indexer/status` and `GET /api/v1/transactions/{tx_id}`). The
 weights apply to both. An empty bucket answers `429` with `Retry-After`.
 
 | Limit key | Default | Meaning |
@@ -552,7 +552,7 @@ The API distinguishes public routes from privileged routes:
 | Privileged (require a configured hash and valid `api_key`) | Public (no key required) |
 |---|---|
 | `/wallet/*`, `/scan/*`, `/api/v1/wallet/*` (answer `410 wallet_moved` after the key check) | Dashboard `/`, swagger |
-| `POST /node/shutdown`, `POST /api/v1/node/shutdown`, `POST /peers/connect`, `POST /api/v1/votes`, `POST /blocks` | Read REST, including `GET /api/v1/votes`, `/info`, `/blocks/*`, `/peers/*`, `/blockchain/*` |
+| `POST /node/shutdown`, `POST /api/v1/node/shutdown`, `POST /peers/connect`, `POST /api/v1/voting/operator-votes`, `POST /blocks` | Read REST, including `GET /api/v1/voting/votes`, `/info`, `/blocks/*`, `/peers/*`, `/blockchain/*` |
 | `/mining/*` (including supplied-transaction candidates; the four legacy routes can be explicitly opened as above) | Transaction submission/checks: `POST /transactions`, `/transactions/bytes`, `/transactions/check`, `/transactions/checkBytes`, `/api/v1/mempool/{submit,check}` |
 | v1 Operator/Admin routes (node config, network controls, mining controls, operator votes, scans, account management/PSBT, watch reads and writes, private-key export, webhooks); script compute when configured to require a key | Public v1 queries, `/emission/*`, `/utils/*`, `/metrics` |
 
@@ -818,7 +818,7 @@ first block cast it, so blocks inside an epoch vote only for parameters that
 block seeded. Soft-fork voting and `blockVersion` (123) are **not**
 operator-settable here.
 
-`GET /api/v1/votes` shows the live votable set with each parameter's current
+`GET /api/v1/voting/votes` shows the live votable set with each parameter's current
 value, step, and bounds, plus the votes this node is configured to cast.
 
 Non-empty targets require `[mining] enabled = true` — configuring voting with
@@ -978,7 +978,7 @@ confirmed-only.
 | `mode` | string | `"watch_only"` | `"watch_only"` requires a public `descriptor_file`. `"seed"` rejects `descriptor_file`. Both require `local_api_key_file`. CLI: `--mode <watch-only\|seed>`. |
 | `network` | string | `"mainnet"` | Required network identity: `"mainnet"` or `"testnet"`. Any other value (including `devnet`) is a load error. It selects the base58 address prefix used for descriptor validation and for every address the local API returns, so it **must** match the network the configured `node_url` serves — the daemon cannot infer that from the node. CLI: `--network`. |
 | `data_dir` | string (path) | none (required) | Directory holding `wallet.redb`. Seed mode also stores encrypted secret files under `wallet/`. Use a fresh, separate directory when creating a seed wallet; there is no automatic migration from an embedded or descriptor wallet. Created on first start. |
-| `node_url` | string (URL) | none (required) | Base URL of the node API. Watch-only mode reads `/api/v1/chain/{tip,snapshot,blocks-since,boxes/:id}`. When the node runs its extra index, restore and key backfill also read `/blockchain/{indexedHeight,transaction/byAddress}` and `/api/v1/indexer/status`, which the wallet's node key must be allowed to read (unreadable health means the index is not used); a node without it is simply scanned. Seed mode also uses coherent spending context, tip-bound block replay, transaction admission/submission and `/api/v1/mining/private-transactions` queue operations. Must be `http`/`https` with a host and no credentials, query, or fragment. Plain `http` is accepted only for a loopback host (`localhost`, `127.0.0.0/8`, `::1`), because the node credential travels in a header; a remote node needs `https`. CLI: `--node-url`. |
+| `node_url` | string (URL) | none (required) | Base URL of the node API. Watch-only mode reads `/api/v1/wallet-sync/{tip,snapshot,blocks-since,boxes/:id}`. When the node runs its extra index, restore and key backfill also read `/blockchain/{indexedHeight,transaction/byAddress}` and `/api/v1/indexer/status`, which the wallet's node key must be allowed to read (unreadable health means the index is not used); a node without it is simply scanned. Seed mode also uses coherent spending context, tip-bound block replay, transaction admission/submission and `/api/v1/mining/private-transactions` queue operations. Must be `http`/`https` with a host and no credentials, query, or fragment. Plain `http` is accepted only for a loopback host (`localhost`, `127.0.0.0/8`, `::1`), because the node credential travels in a header; a remote node needs `https`. CLI: `--node-url`. |
 | `node_ca_file` | string (path) | none | PEM bundle of the certificate authorities trusted for an `https` `node_url`. When set, the system roots are not trusted, so only a node certificate chaining to these CAs is accepted. Requires an `https` `node_url`; validated at load. |
 | `api_key_file` | string (path) | none (required) | File containing the node's `api_key` request-header value. Scoped credentials need `wallet`; seed private mining jobs additionally need `operator`. An `admin` credential or the legacy master key also authorizes these requests. Must be a regular file that is **not** group- or other-readable (`chmod 600`); anything else aborts startup. Unix only; see [Windows](#socket-permissions). The value is held in a `Debug`-redacted type, sent only as a header, and never logged. Size-capped at 4 KiB, and the content must be a single header-safe line. CLI: `--api-key-file`. |
 | `descriptor_file` | string (path) | none | Required in `watch_only` mode and rejected in `seed` mode. Public descriptor file (see [Descriptor file](#descriptor-file)); size-capped at 16 MiB and validated at load. CLI: `--descriptor-file`. |

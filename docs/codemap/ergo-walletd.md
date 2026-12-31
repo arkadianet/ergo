@@ -81,7 +81,7 @@ as described above.
   the apply budget and `SyncConfig::page` the per-request page budget; see "Two
   sync budgets".
 - `src/chain_http.rs` — blocking `reqwest` client for
-  `api/v1/chain/{tip,snapshot,blocks-since,boxes/:id}` with body-size caps,
+  `api/v1/wallet-sync/{tip,snapshot,blocks-since,boxes/:id}` with body-size caps,
   timeouts, and status-code → typed-error mapping. It authenticates every
   block and snapshot header against its raw bytes and re-derives every box —
   see "What the daemon verifies".
@@ -395,7 +395,7 @@ and `WALLET_SCAN_TXS`.
 | File | What it pins |
 |---|---|
 | `tests/it/http_client.rs` | `HttpChainClient` wire parsing and status→error mapping against a one-shot TCP responder (the `api_key` header, `410` pruning, `404`, canonical box/tip identity). |
-| `tests/it/node_api.rs` | The **real** node chain API in-process: a seeded `ergo-state` `StateStore`, the real `ergo-node` `InProcessChainClient` + `WalletChainAdapter`, the real `ergo-api` `/api/v1/chain/*` router with its real `ApiSecurity` gate, driven by the real daemon client and `StandaloneSyncer` over real HTTP. Covers tip, forward/bounded/empty `blocks-since`, the genesis-cursor wire contract, the `api_key` gate (present/wrong/absent), a daemon restart against an existing database, and a real `rollback_to` + re-apply reorg the daemon rewinds and follows. Also the **paging contract on realistic blocks**: ~1.5 MiB blocks of real ErgoBoxes where a three-block page cannot fit the 8 MiB cap, so the adaptive page is refused once for size, halves, and completes the pass, and a ceiling of one block keeps the fixed one-block page. |
+| `tests/it/node_api.rs` | The **real** node chain API in-process: a seeded `ergo-state` `StateStore`, the real `ergo-node` `InProcessChainClient` + `WalletChainAdapter`, the real `ergo-api` `/api/v1/wallet-sync/*` router with its real `ApiSecurity` gate, driven by the real daemon client and `StandaloneSyncer` over real HTTP. Covers tip, forward/bounded/empty `blocks-since`, the genesis-cursor wire contract, the `api_key` gate (present/wrong/absent), a daemon restart against an existing database, and a real `rollback_to` + re-apply reorg the daemon rewinds and follows. Also the **paging contract on realistic blocks**: ~1.5 MiB blocks of real ErgoBoxes where a three-block page cannot fit the 8 MiB cap, so the adaptive page is refused once for size, halves, and completes the pass, and a ceiling of one block keeps the fixed one-block page. |
 | `tests/it/daemon_boot.rs` | The full production startup shape — config + 0600 api-key file + descriptor file, `prepare` on a non-runtime thread, runtime + `run_until` on another — then the read API over the real Unix socket, the sync loop reaching the real node tip, the `0400`/`0600` socket mode, the empty `/scans`, the `404` write routes, and the socket-guard cleanup on shutdown. Plus the api-key permission gate and `Debug` redaction. |
 | `tests/it/seed_daemon_boot.rs` | Config → real seed TCP API → authenticated real-node sync; distinct node/local credentials, locked restart with persisted addresses, mode ownership, and refusal of implicit watch/seed migration. |
 | `tests/it/lifecycle.rs` | Real hosted engine through seed routes: authentication before parsing, native errors, secret response policy, lifecycle/key persistence, wrong-password budget, and unchanged default watch routes. |

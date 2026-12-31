@@ -89,10 +89,8 @@ project:
   `ergo-difftest` differential harness with an 80 % generator-coverage gate
   (hermetic — no JVM oracle required).
 - **Generated API specs, inventory-tested.** `/api-docs/openapi-scala.yaml`
-  contains only Scala API operations. `/api-docs/openapi-rust.yaml` safely
-  merges the legacy operator and versioned RUST API fragments; merge tests
-  reject method collisions and unequal duplicate components. The original
-  `openapi-native` and `openapi-v1` URLs remain available for compatibility.
+  contains only Scala API operations. `/api-docs/openapi-native.yaml`
+  is the native API; [native-api.md](native-api.md) explains it.
 - **Supply-chain auditors.** CI runs `cargo-audit` (RustSec advisories),
   `cargo-deny` (licenses/duplicates/advisories per
   [`../deny.toml`](../deny.toml)), and `cargo-machete` (unused deps).
@@ -216,7 +214,6 @@ With the bundled default config the node:
   `/swagger` and RUST API docs at `/swagger/native`. The wallet page lives in
   `ergo-walletd`; the node answers `/wallet/ui` with `410 wallet_moved` after the
   API-key check.
-  `/swagger/v1` is a compatibility URL for the same RUST API page.
 - Uses the bundled mainnet seed list plus any `[peers].known`.
 
 The first run performs an Initial Block Download (IBD) from genesis; subsequent
@@ -233,7 +230,7 @@ flows:
 ## Running the watch-only wallet daemon
 
 `ergo-walletd` is a separate process from the node: it owns
-`<data_dir>/wallet.redb`, syncs by reading the node's `/api/v1/chain/*` API, and
+`<data_dir>/wallet.redb`, syncs by reading the node's `/api/v1/wallet-sync/*` API, and
 serves a **read-only** local API. It holds no signing key — there is no send,
 sign, or unlock route, and every balance, box, and transaction it reports comes
 from confirmed blocks it has applied. For a signing (seed) wallet, mining

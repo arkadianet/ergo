@@ -208,7 +208,7 @@ ports:
     containerPort: 9099
 startupProbe:
   httpGet:
-    path: /api/v1/node/startup
+    path: /api/v1/node/liveness
     port: http
   periodSeconds: 10
   failureThreshold: 60
