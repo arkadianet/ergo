@@ -5,18 +5,17 @@
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use ergo_indexer_types::Page as IdxPage;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use super::dto::{CollectionMeta, V1Asset};
 use super::extract::V1Query;
-use super::{offset_from_cursor, offset_page, parse_direction, V1State};
+use super::{parse_direction, V1State};
 use crate::blockchain::storage_rent::{
     rent_entries, ExpectedConsensusBranch, RentPageError, StorageRentEligibleEntry, STORAGE_PERIOD,
 };
 use crate::v1::blocking::ReadLane;
-use crate::v1::cursor::clamp_limit;
+use crate::v1::cursor::{clamp_limit, decode_opt_cursor, encode_cursor, Page};
 use crate::v1::error::{v1_error, Reason, V1Error};
 
 const DEFAULT_LIMIT: u32 = 100;
@@ -76,6 +75,15 @@ pub struct StorageRentMeta {
     pub to_height: u32,
     /// The voted storage fee per byte at `to_height`, used for every box.
     pub storage_fee_factor: i32,
+}
+
+/// Resume key: the last row looked at, and the range's end when the caller left
+/// it to the node. A block that arrives between two pages does not move it.
+#[derive(Debug, Serialize, Deserialize)]
+struct RentCursor {
+    to_height: u32,
+    creation_height: u32,
+    global_index: i64,
 }
 
 fn rent_box(entry: StorageRentEligibleEntry) -> StorageRentBox {
@@ -142,8 +150,23 @@ pub async fn storage_rent(
             "storage rent needs the voted storage fee",
         );
     };
+    let after = match decode_opt_cursor::<RentCursor>(q.cursor.as_deref()) {
+        Ok(after) => after,
+        Err(e) => return *e,
+    };
     let next_block = state.read.sync().best_full_block_height.saturating_add(1);
-    let to_height = q.to_height.unwrap_or(next_block);
+    let to_height = match (&after, q.to_height) {
+        (Some(after), Some(to_height)) if after.to_height != to_height => {
+            return v1_error(
+                Reason::InvalidCursor,
+                "pagination cursor was issued for another to_height",
+                "restart from the first page (drop `cursor`) when changing the range",
+            )
+        }
+        (Some(after), _) => after.to_height,
+        (None, to_height) => to_height.unwrap_or(next_block),
+    };
+    let after = after.map(|after| (after.creation_height, after.global_index));
     let from_height = q.from_height.unwrap_or(0);
     if from_height > to_height {
         return v1_error(
@@ -156,40 +179,34 @@ pub async fn storage_rent(
         Ok(d) => d,
         Err(e) => return *e,
     };
-    let start = match offset_from_cursor(q.cursor.as_deref()) {
-        Ok(o) => o,
-        Err(e) => return *e,
-    };
     let limit = clamp_limit(q.limit, DEFAULT_LIMIT, MAX_LIMIT);
     let max_rows = crate::resource_limits::snapshot(&state.resource_limits).max_storage_rent_rows;
-    let Some(factor) = chain_params.storage_fee_factor_for_validation_at(to_height.max(1)) else {
-        return v1_error(
-            Reason::VotedParamsUnavailable,
-            "no voted parameters are known for that height",
-            format!("to_height is {to_height}"),
-        );
-    };
     state
         .blocking
         .clone()
         .run(ReadLane::Scan, move || {
+            let Some(factor) = chain_params.storage_fee_factor_for_validation_at(to_height.max(1))
+            else {
+                return v1_error(
+                    Reason::VotedParamsUnavailable,
+                    "no voted parameters are known for that height",
+                    format!("to_height is {to_height}"),
+                );
+            };
             // No box is old enough before the first storage period has passed.
             let found = match to_height.checked_sub(STORAGE_PERIOD) {
-                None => Ok((Vec::new(), 0)),
+                None => Ok((Vec::new(), 0, None)),
                 Some(newest) => rent_entries(
                     idx.as_ref(),
                     (from_height.saturating_sub(STORAGE_PERIOD), newest),
-                    IdxPage {
-                        offset: start,
-                        limit: limit + 1,
-                    },
+                    (after, limit),
                     dir,
                     factor,
                     chain_params.as_ref(),
                     max_rows,
                 ),
             };
-            let (entries, total) = match found {
+            let (entries, total, last) = match found {
                 Ok(found) => found,
                 Err(RentPageError::Index(error)) if error.is_scan_limit() => {
                     return v1_error(
@@ -208,7 +225,18 @@ pub async fn storage_rent(
                 }
             };
             let items = entries.into_iter().map(rent_box).collect();
-            let (items, page) = offset_page(items, start, limit);
+            let next_cursor = last.map(|(creation_height, global_index)| {
+                encode_cursor(&RentCursor {
+                    to_height,
+                    creation_height,
+                    global_index,
+                })
+            });
+            let page = Page {
+                limit,
+                has_more: next_cursor.is_some(),
+                next_cursor,
+            };
             Json(CollectionMeta {
                 items,
                 page,

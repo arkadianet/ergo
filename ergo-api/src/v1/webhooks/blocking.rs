@@ -727,7 +727,7 @@ mod tests {
         let rows = executor
             .run(move |engine| {
                 assert_eq!(engine.inflight_count(), 0);
-                engine.deliveries_for(&id, 0, 1)
+                engine.deliveries_for(&id, None, 1)
             })
             .await
             .unwrap();
@@ -783,7 +783,7 @@ mod tests {
         executor.shutdown().await;
         let recovered = WebhookEngine::durable(Default::default(), store).unwrap();
         assert_eq!(recovered.delivery_count(), MAX_INFLIGHT_GLOBAL);
-        let row = recovered.deliveries_for(&id, 0, 1).remove(0);
+        let row = recovered.deliveries_for(&id, None, 1).remove(0);
         assert_eq!(row.attempts, 1);
         assert!(row.next_retry_at_unix_ms.is_some());
     }
@@ -815,7 +815,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let recovered = WebhookEngine::durable(Default::default(), store).unwrap();
-        let row = recovered.deliveries_for(&id, 0, 1).remove(0);
+        let row = recovered.deliveries_for(&id, None, 1).remove(0);
         assert_eq!(row.status, super::super::model::DeliveryStatus::Delivered);
         assert_eq!(row.attempts, 1);
         assert_eq!(row.response_code, Some(204));

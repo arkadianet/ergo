@@ -225,6 +225,7 @@ fn matched_ids_bounded(
 // ----- GET /mempool/summary -----------------------------------------------
 
 #[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SummaryQuery {
     /// Number of trailing O4 depth samples to include as `history`
     /// (oldest-first). Absent/`0` ⇒ the field is omitted.
@@ -302,57 +303,86 @@ pub struct ListQuery {
     cursor: Option<String>,
 }
 
-/// The ids of the transactions every filter of `q` matches; `None` without a
-/// filter.
-fn filtered_ids(state: &V1State, q: &ListQuery) -> Result<Option<HashSet<String>>, Box<Response>> {
+/// The filters of a listing, read.
+#[derive(Default)]
+struct Filters {
+    trees: Vec<Vec<u8>>,
+    box_id: Option<[u8; 32]>,
+    token_id: Option<[u8; 32]>,
+}
+
+impl Filters {
+    fn of(q: &ListQuery, network: NetworkPrefix) -> Result<Self, Box<Response>> {
+        let mut filters = Self::default();
+        if let Some(address) = &q.address {
+            let tree = decode_address_to_tree_bytes(address, network).map_err(|e| {
+                Box::new(v1_error(
+                    Reason::InvalidAddress,
+                    "address is not valid base58 for this network",
+                    e.to_string(),
+                ))
+            })?;
+            filters.trees.push(tree);
+        }
+        if let Some(ergo_tree) = &q.ergo_tree {
+            let invalid = |detail: String| {
+                Box::new(v1_error(
+                    Reason::InvalidErgoTree,
+                    "ergo_tree is not the hex of an ErgoTree",
+                    detail,
+                ))
+            };
+            let tree =
+                hex::decode(ergo_tree.trim()).map_err(|e| invalid(format!("hex decode: {e}")))?;
+            if tree.is_empty() {
+                return Err(invalid("it is empty; drop the filter instead".to_owned()));
+            }
+            filters.trees.push(tree);
+        }
+        if let Some(box_id) = &q.r#box {
+            let id = parse_id32(box_id).ok_or_else(|| {
+                Box::new(v1_error(
+                    Reason::InvalidBoxId,
+                    "box is not a 64-character lowercase hex string",
+                    "supply an unprefixed lowercase hex box id",
+                ))
+            })?;
+            filters.box_id = Some(id);
+        }
+        if let Some(token_id) = &q.token {
+            let id = parse_id32(token_id).ok_or_else(|| {
+                Box::new(v1_error(
+                    Reason::InvalidTokenId,
+                    "token is not a 64-character lowercase hex string",
+                    "supply an unprefixed lowercase hex token id",
+                ))
+            })?;
+            filters.token_id = Some(id);
+        }
+        Ok(filters)
+    }
+
+    fn each(&self) -> impl Iterator<Item = PoolTxFilter<'_>> {
+        let trees = self.trees.iter().map(|tree| PoolTxFilter::ErgoTree(tree));
+        let boxes = self.box_id.iter().map(PoolTxFilter::BoxId);
+        let tokens = self.token_id.iter().map(PoolTxFilter::TokenId);
+        trees.chain(boxes).chain(tokens)
+    }
+}
+
+/// The ids of the transactions every filter matches; `None` without a filter.
+/// Each filter reads the whole pool.
+fn filtered_ids(
+    state: &V1State,
+    filters: &Filters,
+) -> Result<Option<HashSet<String>>, Box<Response>> {
     let mut matched: Option<HashSet<String>> = None;
-    let mut narrow = |filter: PoolTxFilter<'_>| -> Result<(), Box<Response>> {
+    for filter in filters.each() {
         let ids = matched_ids_bounded(state, chain(state)?, filter)?;
         matched = Some(match matched.take() {
             Some(so_far) => so_far.intersection(&ids).cloned().collect(),
             None => ids,
         });
-        Ok(())
-    };
-    if let Some(address) = &q.address {
-        let tree = decode_address_to_tree_bytes(address, state.network).map_err(|e| {
-            Box::new(v1_error(
-                Reason::InvalidAddress,
-                "address is not valid base58 for this network",
-                e.to_string(),
-            ))
-        })?;
-        narrow(PoolTxFilter::ErgoTree(&tree))?;
-    }
-    if let Some(ergo_tree) = &q.ergo_tree {
-        let tree = hex::decode(ergo_tree.trim()).map_err(|e| {
-            Box::new(v1_error(
-                Reason::InvalidErgoTree,
-                "ergo_tree is not valid hex",
-                format!("hex decode: {e}"),
-            ))
-        })?;
-        narrow(PoolTxFilter::ErgoTree(&tree))?;
-    }
-    if let Some(box_id) = &q.r#box {
-        let id = parse_id32(box_id).ok_or_else(|| {
-            Box::new(v1_error(
-                Reason::InvalidBoxId,
-                "box is not a 64-character lowercase hex string",
-                "supply an unprefixed lowercase hex box id",
-            ))
-        })?;
-        narrow(PoolTxFilter::BoxId(&id))?;
-    }
-    if let Some(token_id) = &q.token {
-        let id = parse_id32(token_id).ok_or_else(|| {
-            Box::new(v1_error(
-                Reason::InvalidTokenId,
-                "token is not a 64-character lowercase hex string",
-                "supply an unprefixed lowercase hex token id",
-            ))
-        })?;
-        narrow(PoolTxFilter::TokenId(&id))?;
     }
     Ok(matched)
 }
@@ -376,6 +406,8 @@ fn filtered_ids(state: &V1State, q: &ListQuery) -> Result<Option<HashSet<String>
         (status = 400, description = "Invalid filter, sort_by, order or cursor", body = V1Error),
         (status = 409, description = "Mempool filtering not wired on this node", body = V1Error),
         (status = 413, description = "Mempool filter scan or result budget exceeded", body = V1Error),
+        (status = 503, description = "Read capacity busy (overloaded, Retry-After: 1) or shutting_down", body = V1Error),
+        (status = 504, description = "Read timed out (timeout)", body = V1Error),
     ),
 )]
 pub async fn transactions(
@@ -390,16 +422,11 @@ pub async fn transactions(
         Ok(o) => o,
         Err(e) => return *e,
     };
-    let matched = match filtered_ids(&state, &q) {
-        Ok(matched) => matched,
+    let filters = match Filters::of(&q, state.network) {
+        Ok(filters) => filters,
         Err(e) => return *e,
     };
     let limit = clamp_limit(q.limit, LIST_DEFAULT_LIMIT, LIST_MAX_LIMIT);
-    let pool = state.read.mempool_transactions_shared();
-    let rows = match &matched {
-        Some(matched) => rehydrate(&pool.transactions, matched),
-        None => pool.transactions.iter().collect(),
-    };
     let scope = scope_tag(&[
         &format!("{sort_by:?} {order:?}"),
         q.address.as_deref().unwrap_or_default(),
@@ -407,7 +434,28 @@ pub async fn transactions(
         q.r#box.as_deref().unwrap_or_default(),
         q.token.as_deref().unwrap_or_default(),
     ]);
-    render_mempool_page(rows, sort_by, order, limit, q.cursor.as_deref(), scope)
+    // Without a filter the rows are in memory already; one reads every
+    // transaction of the pool.
+    let lane = match filters.each().next() {
+        Some(_) => ReadLane::Scan,
+        None => ReadLane::Point,
+    };
+    state
+        .blocking
+        .clone()
+        .run(lane, move || {
+            let matched = match filtered_ids(&state, &filters) {
+                Ok(matched) => matched,
+                Err(e) => return *e,
+            };
+            let pool = state.read.mempool_transactions_shared();
+            let rows = match &matched {
+                Some(matched) => rehydrate(&pool.transactions, matched),
+                None => pool.transactions.iter().collect(),
+            };
+            render_mempool_page(rows, sort_by, order, limit, q.cursor.as_deref(), scope)
+        })
+        .await
 }
 
 // ----- GET /mempool/transactions/{tx_id} ----------------------------------
@@ -590,6 +638,7 @@ fn io_box_from_ergo_box(net: NetworkPrefix, b: &ErgoBox) -> Result<V1IoBox, Stri
 // ----- GET /mempool/fee-histogram -----------------------------------------
 
 #[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct HistogramQuery {
     #[serde(default)]
     bins: Option<u32>,
@@ -611,6 +660,8 @@ pub struct HistogramQuery {
     responses(
         (status = 200, description = "Wait-time fee histogram", body = V1FeeHistogram),
         (status = 409, description = "Mempool filtering not wired on this node", body = V1Error),
+        (status = 503, description = "Read capacity busy (overloaded, Retry-After: 1) or shutting_down", body = V1Error),
+        (status = 504, description = "Read timed out (timeout)", body = V1Error),
     ),
 )]
 pub async fn fee_histogram(
@@ -618,29 +669,35 @@ pub async fn fee_histogram(
     V1Query(q): V1Query<HistogramQuery>,
 ) -> Response {
     let chain = match chain(&state) {
-        Ok(c) => c,
+        Ok(c) => c.clone(),
         Err(e) => return *e,
     };
     let bins = clamp_limit(q.bins, HIST_DEFAULT_BINS, HIST_MAX_BINS);
     let max_wait_ms = q.max_wait_ms.unwrap_or(0);
-    let raw = chain.pool_fee_histogram(bins, max_wait_ms);
-    let bins_out = raw
-        .into_iter()
-        .enumerate()
-        .map(|(i, b)| V1FeeHistogramBin {
-            index: i as u32,
-            n_txns: b.n_txns,
-            total_fee: b.total_fee.to_string(),
-            fee_per_byte_min: None,
-            fee_per_byte_max: None,
+    state
+        .blocking
+        .clone()
+        .run(ReadLane::Point, move || {
+            let bins = chain
+                .pool_fee_histogram(bins, max_wait_ms)
+                .into_iter()
+                .enumerate()
+                .map(|(i, b)| V1FeeHistogramBin {
+                    index: i as u32,
+                    n_txns: b.n_txns,
+                    total_fee: b.total_fee.to_string(),
+                    fee_per_byte_min: None,
+                    fee_per_byte_max: None,
+                })
+                .collect();
+            Json(V1FeeHistogram {
+                weight_function: state.read.mempool_weight_function(),
+                max_wait_ms,
+                bins,
+            })
+            .into_response()
         })
-        .collect();
-    Json(V1FeeHistogram {
-        weight_function: state.read.mempool_weight_function(),
-        max_wait_ms,
-        bins: bins_out,
-    })
-    .into_response()
+        .await
 }
 
 // ----- GET /mempool/fee-estimate ------------------------------------------
@@ -729,22 +786,26 @@ pub(crate) async fn fee_estimate(
     s.blocking
         .clone()
         .run(ReadLane::Scan, move || {
-            match chain.pool_fee_estimate(
+            let interval_ms = s.read.info().target_block_interval_ms.max(1);
+            let mut waits: Vec<u32> = FEE_TIERS
+                .iter()
+                .map(|blocks| tier_minutes(*blocks, interval_ms))
+                .collect();
+            waits.push(FLOOR_HORIZON_MINUTES);
+            match chain.pool_fee_forecast(
                 u64::from(seconds) * 1000,
                 size,
                 q.tx_cost_units.unwrap_or(0),
+                &waits,
             ) {
-                Some(estimate) => {
-                    let interval_ms = s.read.info().target_block_interval_ms.max(1);
-                    let fee = |minutes| chain.pool_recommended_fee(minutes, size);
+                Some((estimate, fees)) => {
                     let per_byte = |fee: u64| (fee / u64::from(size)).to_string();
-                    let tiers = FEE_TIERS.map(|target_blocks| {
-                        let fee = fee(tier_minutes(target_blocks, interval_ms));
-                        FeeTier {
-                            target_blocks,
-                            recommended_fee: fee.to_string(),
-                            fee_per_byte: per_byte(fee),
-                        }
+                    let floor = fees.get(FEE_TIERS.len()).copied().unwrap_or_default();
+                    let tiers = FEE_TIERS.iter().zip(&fees);
+                    let tiers = tiers.map(|(target_blocks, fee)| FeeTier {
+                        target_blocks: *target_blocks,
+                        recommended_fee: fee.to_string(),
+                        fee_per_byte: per_byte(*fee),
                     });
                     Json(FeeEstimate {
                         available: estimate.available,
@@ -765,8 +826,8 @@ pub(crate) async fn fee_estimate(
                         recommended_fee: estimate.recommended_fee_nano_erg,
                         estimated_wait_ms: estimate.estimated_wait_ms,
                         estimate_capped: estimate.estimate_capped,
-                        tiers: tiers.into(),
-                        floor_fee_per_byte: per_byte(fee(FLOOR_HORIZON_MINUTES)),
+                        tiers: tiers.collect(),
+                        floor_fee_per_byte: per_byte(floor),
                         pool_size: s.read.mempool_summary().size,
                     })
                     .into_response()

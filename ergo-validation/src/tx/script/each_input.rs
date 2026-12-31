@@ -50,8 +50,6 @@ pub enum InputOutcome {
         error: ValidationError,
         /// The interpreter's own words, if the script failed.
         script: Option<String>,
-        /// The memory limit of the local script policy ended it.
-        out_of_memory: bool,
     },
 }
 
@@ -88,6 +86,17 @@ pub fn pays_rent(
             check_storage_rent(held, extension, tx, ctx.height, params),
             StorageRentCheck::Accepted
         )
+}
+
+/// What is known of an input's proof before its script is looked at.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Proof {
+    /// To be checked.
+    Check,
+    /// There is none yet, so what the script leaves to prove is the answer.
+    Absent,
+    /// Validation checked it, and refused.
+    Refused,
 }
 
 /// The evaluation contexts of the inputs of one transaction, built once.
@@ -197,18 +206,30 @@ impl<'a> EachInput<'a> {
         check_proof: bool,
         cost: &mut CostAccumulator,
     ) -> (InputOutcome, u64) {
+        let proof = if check_proof {
+            Proof::Check
+        } else {
+            Proof::Absent
+        };
         let before = cost.total_block_cost();
         let mut counted = None;
-        let outcome = self.outcome(index, check_proof, cost, &mut counted);
+        let outcome = self.outcome(index, proof, cost, &mut counted);
         let counted = counted.unwrap_or_else(|| cost.total_block_cost());
         (outcome, counted.saturating_sub(before))
+    }
+
+    /// What input `index` came to, given that validation refused its script or
+    /// proof: the script is reduced once more for what it leaves to prove, and
+    /// the proof is not checked a second time.
+    pub fn refusal(&self, index: usize, cost: &mut CostAccumulator) -> InputOutcome {
+        self.outcome(index, Proof::Refused, cost, &mut None)
     }
 
     /// `counted` is set where work follows that validation does not do.
     fn outcome(
         &self,
         index: usize,
-        check_proof: bool,
+        state: Proof,
         cost: &mut CostAccumulator,
         counted: &mut Option<u64>,
     ) -> InputOutcome {
@@ -236,7 +257,6 @@ impl<'a> EachInput<'a> {
                         Err(error) => InputOutcome::Failed {
                             error,
                             script: None,
-                            out_of_memory: false,
                         },
                     };
                 }
@@ -251,15 +271,13 @@ impl<'a> EachInput<'a> {
                 VerifySpendingError::Eval(error) => Some(error.to_string()),
                 _ => None,
             };
-            let memory = |error: &EvalError| matches!(error, EvalError::MemoryPolicy { .. });
             InputOutcome::Failed {
-                out_of_memory: matches!(&error, VerifySpendingError::Eval(e) if memory(e)),
                 error: classify_verify_error(error, index),
                 script,
             }
         };
         let mut bad_proof = None;
-        if check_proof {
+        if state == Proof::Check {
             match verify_spending_proof_with_context_and_cost(
                 tree,
                 &proof.proof,
@@ -281,7 +299,7 @@ impl<'a> EachInput<'a> {
             reduced,
             Err(VerifySpendingError::Eval(EvalError::RuntimeException(_)))
         );
-        if failed_to_run && !check_proof {
+        if failed_to_run && state == Proof::Absent {
             // A script that validation accepts without running it, because a
             // later version replaced a rule it breaks, cannot be reduced. No
             // proof matters for it, so an empty one shows the acceptance.
@@ -304,7 +322,7 @@ impl<'a> EachInput<'a> {
                 Err(error) => reduced = Err(error),
             }
         }
-        if let (Ok(left), false) = (&reduced, check_proof) {
+        if let (Ok(left), Proof::Absent) = (&reduced, state) {
             // What checking the proof will cost.
             let proof = JitCost::from_jit_block_aligned(estimate_crypto_cost(left));
             if let Err(error) = cost.add(proof) {
@@ -312,14 +330,15 @@ impl<'a> EachInput<'a> {
             }
         }
         match reduced {
-            Ok(SigmaBoolean::TrivialProp(true)) if !check_proof => InputOutcome::Verified,
+            Ok(SigmaBoolean::TrivialProp(true)) if state == Proof::Absent => InputOutcome::Verified,
             Ok(SigmaBoolean::TrivialProp(false)) => InputOutcome::ScriptFalse,
-            Ok(left) if proof.proof.is_empty() || !check_proof => InputOutcome::ProofMissing(left),
+            Ok(left) if proof.proof.is_empty() || state == Proof::Absent => {
+                InputOutcome::ProofMissing(left)
+            }
             Ok(left) => match bad_proof.map(|e| classify_verify_error(e, index)) {
                 Some(error @ ValidationError::ScriptPolicy { .. }) => InputOutcome::Failed {
                     error,
                     script: None,
-                    out_of_memory: false,
                 },
                 _ => InputOutcome::ProofWrong(left),
             },

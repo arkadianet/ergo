@@ -472,7 +472,7 @@ fn assert_operation_inventory_matches_fixture(
 fn canonical_scala_and_rust_operation_inventories_are_disjoint() {
     let scala = scala_openapi_operations();
     let rust = openapi_operations(&native_openapi().expect("canonical RUST OpenAPI must merge"));
-    assert_eq!(scala.len(), 97);
+    assert_eq!(scala.len(), 98);
     assert_eq!(
         rust.len(),
         include_str!("../fixtures/api_family_rust_operations.txt")
@@ -491,9 +491,9 @@ fn canonical_scala_and_rust_operation_inventories_are_disjoint() {
     assert!(!scala
         .iter()
         .any(|op| op.path.starts_with("/blockchain/storageRent/")));
-    for unmounted in ["/utxo/getBoxesBinaryProof", "/script/executeWithContext"] {
-        assert!(!scala.iter().any(|op| op.path == unmounted));
-    }
+    assert!(!scala
+        .iter()
+        .any(|op| op.path == "/script/executeWithContext"));
 
     let document: serde_json::Value =
         serde_norway::from_str(ergo_api::server::scala_openapi_yaml()).unwrap();

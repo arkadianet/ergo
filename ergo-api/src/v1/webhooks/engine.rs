@@ -469,15 +469,18 @@ impl WebhookEngine {
         self.lock().subs.get(webhook_id).cloned()
     }
 
-    /// List subscriptions, newest-first (stable id order), offset-paginated.
+    /// List subscriptions, newest-first (stable id order), those after `after`.
     /// Returns `limit + 1` when more exist so the caller can set `has_more`.
-    pub fn list(&self, offset: usize, limit_plus_one: usize) -> Vec<Subscription> {
+    pub fn list(&self, after: Option<&str>, limit_plus_one: usize) -> Vec<Subscription> {
         let g = self.lock();
         let mut all: Vec<Subscription> = g.subs.values().cloned().collect();
         // Stable, deterministic ordering: by creation counter embedded in the
         // id (newest first).
         all.sort_by(|a, b| b.webhook_id.cmp(&a.webhook_id));
-        all.into_iter().skip(offset).take(limit_plus_one).collect()
+        all.into_iter()
+            .filter(|s| after.is_none_or(|after| s.webhook_id.as_str() < after))
+            .take(limit_plus_one)
+            .collect()
     }
 
     /// Total registered subscriptions.
@@ -539,7 +542,7 @@ impl WebhookEngine {
     pub fn deliveries_for(
         &self,
         webhook_id: &str,
-        offset: usize,
+        before_seq: Option<u64>,
         limit_plus_one: usize,
     ) -> Vec<Delivery> {
         let g = self.lock();
@@ -547,7 +550,7 @@ impl WebhookEngine {
             .iter()
             .rev() // newest first
             .filter(|d| d.webhook_id == webhook_id)
-            .skip(offset)
+            .filter(|d| before_seq.is_none_or(|before| d.event_seq < before))
             .take(limit_plus_one)
             .cloned()
             .collect()
@@ -1159,7 +1162,7 @@ mod tests {
         event.previous_seq = Some(1);
         assert_eq!(engine.enqueue_matches(&event, 0), 1);
         let delivery = engine
-            .deliveries_for(&subscription.webhook_id, 0, 1)
+            .deliveries_for(&subscription.webhook_id, None, 1)
             .remove(0);
         let body: serde_json::Value = serde_json::from_str(&delivery.body).unwrap();
         assert_eq!(body["previous_seq"], 1);
@@ -1211,11 +1214,13 @@ mod tests {
         assert!(!engine.admit_page(std::slice::from_ref(&event), event.seq, 0));
         assert_eq!(
             engine
-                .deliveries_for(&first.webhook_id, 0, DELIVERY_RING_CAP)
+                .deliveries_for(&first.webhook_id, None, DELIVERY_RING_CAP)
                 .len(),
             DELIVERY_RING_CAP - 1
         );
-        assert!(engine.deliveries_for(&second.webhook_id, 0, 10).is_empty());
+        assert!(engine
+            .deliveries_for(&second.webhook_id, None, 10)
+            .is_empty());
         assert_eq!(engine.replay_seq(), event.seq - 1);
         drop(engine);
         let engine = durable(store.clone());
@@ -1223,20 +1228,20 @@ mod tests {
         engine.record_result(&due.delivery_id, DeliveryOutcome::Success(204), 1);
         assert!(engine.admit_page(std::slice::from_ref(&event), event.seq, 2));
         assert_eq!(engine.replay_seq(), event.seq);
-        let first_delivery = engine.deliveries_for(&first.webhook_id, 0, 1).remove(0);
-        let second_delivery = engine.deliveries_for(&second.webhook_id, 0, 1).remove(0);
+        let first_delivery = engine.deliveries_for(&first.webhook_id, None, 1).remove(0);
+        let second_delivery = engine.deliveries_for(&second.webhook_id, None, 1).remove(0);
         drop(engine);
         let engine = durable(store);
         assert_eq!(
-            engine.deliveries_for(&first.webhook_id, 0, 1)[0].delivery_id,
+            engine.deliveries_for(&first.webhook_id, None, 1)[0].delivery_id,
             first_delivery.delivery_id
         );
         assert_eq!(
-            engine.deliveries_for(&second.webhook_id, 0, 1)[0].delivery_id,
+            engine.deliveries_for(&second.webhook_id, None, 1)[0].delivery_id,
             second_delivery.delivery_id
         );
         assert!(engine.admit_page(std::slice::from_ref(&event), event.seq, 3));
-        assert_eq!(engine.deliveries_for(&second.webhook_id, 0, 10).len(), 1);
+        assert_eq!(engine.deliveries_for(&second.webhook_id, None, 10).len(), 1);
     }
 
     #[test]
@@ -1268,7 +1273,7 @@ mod tests {
             engine.get(&sub.webhook_id).unwrap().auto_disabled_reason,
             Some(AutoDisabledReason::SourceGap)
         );
-        assert_eq!(engine.deliveries_for(&sub.webhook_id, 0, 10).len(), 1);
+        assert_eq!(engine.deliveries_for(&sub.webhook_id, None, 10).len(), 1);
     }
 
     #[test]
@@ -1314,7 +1319,7 @@ mod tests {
         let recovered = durable(store);
         assert!(recovered.take_due(u64::MAX).is_empty());
         assert_eq!(
-            recovered.deliveries_for(&subscription.webhook_id, 0, 1)[0].status,
+            recovered.deliveries_for(&subscription.webhook_id, None, 1)[0].status,
             DeliveryStatus::Delivered
         );
         assert_eq!(
@@ -1336,7 +1341,7 @@ mod tests {
             let request = engine.take_due(u64::MAX).remove(0);
             engine.record_result(&request.delivery_id, DeliveryOutcome::HttpError(503), 0);
             assert_eq!(
-                engine.deliveries_for(&subscription.webhook_id, 0, 1)[0].attempts,
+                engine.deliveries_for(&subscription.webhook_id, None, 1)[0].attempts,
                 attempt
             );
             // Keep this subscription active while testing the per-delivery cap.
@@ -1348,7 +1353,7 @@ mod tests {
         let recovered = durable(store.clone());
         assert!(recovered.take_due(u64::MAX).is_empty());
         assert_eq!(
-            recovered.deliveries_for(&subscription.webhook_id, 0, 1)[0].status,
+            recovered.deliveries_for(&subscription.webhook_id, None, 1)[0].status,
             DeliveryStatus::Failed
         );
         drop(recovered);
@@ -1420,7 +1425,7 @@ mod tests {
         engine.record_result(&first.delivery_id, DeliveryOutcome::Success(204), 1);
         assert!(!engine.is_available());
         assert_eq!(
-            engine.deliveries_for(&subscription.webhook_id, 0, 1)[0].status,
+            engine.deliveries_for(&subscription.webhook_id, None, 1)[0].status,
             DeliveryStatus::Retrying
         );
         drop(engine);
@@ -1721,7 +1726,7 @@ mod tests {
         let req = e.take_due(0).remove(0);
         // First attempt fails (500) → Retrying, next_retry = now + base.
         e.record_result(&req.delivery_id, DeliveryOutcome::HttpError(500), 10);
-        let d = e.deliveries_for(&e.get_any_id(), 0, 10).remove(0);
+        let d = e.deliveries_for(&e.get_any_id(), None, 10).remove(0);
         assert_eq!(d.status, DeliveryStatus::Retrying);
         assert_eq!(d.attempts, 1);
         assert_eq!(d.response_code, Some(500));
@@ -1732,7 +1737,7 @@ mod tests {
         let req2 = e.take_due(10 + BASE_BACKOFF_MS).remove(0);
         assert_eq!(req2.delivery_id, req.delivery_id, "stable delivery id");
         e.record_result(&req2.delivery_id, DeliveryOutcome::Success(200), 99);
-        let d2 = e.deliveries_for(&e.get_any_id(), 0, 10).remove(0);
+        let d2 = e.deliveries_for(&e.get_any_id(), None, 10).remove(0);
         assert_eq!(d2.status, DeliveryStatus::Delivered);
         assert_eq!(d2.attempts, 2);
         assert_eq!(d2.response_code, Some(200));
@@ -1753,7 +1758,7 @@ mod tests {
             e.record_result(&last_id, DeliveryOutcome::TransportError, now);
             now += MAX_BACKOFF_MS; // jump past any backoff
         }
-        let d = e.deliveries_for(&e.get_any_id(), 0, 10).remove(0);
+        let d = e.deliveries_for(&e.get_any_id(), None, 10).remove(0);
         assert_eq!(d.attempts, MAX_ATTEMPTS);
         assert_eq!(d.status, DeliveryStatus::Failed);
         assert_eq!(d.next_retry_at_unix_ms, None);

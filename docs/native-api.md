@@ -25,7 +25,7 @@ Before 1.0 a minor version may change the native API; the changelog says so.
 | `node` | What the node is (`info`), where it is on the chain (`sync`), its machine (`host`), probes (`liveness`, `readiness`), and with a key `config`, `credentials`, `shutdown` |
 | `chain` | Blocks, headers and proofs. `{header_id}` also takes a block height; the answer lists every header id known at that height |
 | `transactions` | One transaction and its status, build, submit, and [check](transaction-check.md), which says everything that is wrong with one |
-| `boxes`, `tokens`, `addresses` | The extra index: boxes by address, ErgoTree, template or token, storage rent, token holders, balances |
+| `boxes`, `tokens`, `addresses` | The extra index: boxes by address, ErgoTree, template or token, storage rent, token holders, balances. Without that index: `boxes/proofs`, which [proves](#box-proofs) that boxes are unspent |
 | `mempool` | Summary with history, the listing with filters, fee histogram, fee estimate |
 | `stats` | Series by height: supply, difficulty, fees |
 | `diagnostics` | Whether something is wrong: a verdict with its reasons, reorgs, and with a key the log |
@@ -45,7 +45,8 @@ Before 1.0 a minor version may change the native API; the changelog says so.
 - Query names mean the same everywhere: `limit`, `cursor`, `state`, and `order`,
   which is `asc` or `desc`. Where a list can be sorted by several things, `sort_by`
   chooses. An unknown query name is `400 invalid_params`, so a typing error does
-  not go unnoticed.
+  not go unnoticed. Only the two probes, `node/liveness` and `node/readiness`,
+  take any name, because load balancers add their own.
 
 ## Paging
 
@@ -59,6 +60,11 @@ list:
 Send `next_cursor` back as `cursor`, with the same other parameters, until it is
 `null`. A cursor has no meaning of its own and belongs to the list, order and
 filter it came from. A `limit` above the cap is lowered to it.
+
+The next page starts after the last row of this one, not at a count of rows, so
+a block that arrives between two pages neither repeats a row nor hides one. A
+page can hold fewer rows than `limit` and still have a next one: go by
+`next_cursor`.
 
 Feeds with sequence numbers (`events`, `events/replay`, `diagnostics/activity`)
 are read differently, because they never end: send the last number you have as
@@ -82,9 +88,36 @@ the moment, 504 for a timeout.
 ## Access
 
 Reads are public and share a budget per client address
-([configuration.md](configuration.md)). Operator and admin routes need the
+([configuration.md](configuration.md)). A request costs the weight of its class:
+a point lookup is a cheap read, a list, a pass over the pool or a whole block a
+heavy one, and running scripts or judging a transaction is compute. A request
+that reads much costs more on top: one token for every 64 rows beyond the first
+64, at most a full budget. So a large page costs more than a small one, and so
+do filters of `mempool/transactions`, `tokens/{token_id}/holders` and long
+series.
+
+With `[api.script] require_api_key = true`, `script/*` and `transactions/check`
+need the key too, since both run scripts the caller sends. Operator and admin routes need the
 `api_key` header; a named key needs the scope of the route. Without a configured
 key they stay closed.
+
+## Box proofs
+
+`POST /api/v1/boxes/proofs` with `{"box_ids": [...]}`, at most 200 ids, proves
+for each box that it is, or is not, in the UTXO set:
+
+```json
+{ "header_id": "…", "height": 1928400, "state_root": "…", "proof": "…",
+  "boxes": [{ "box_id": "…", "present": true }] }
+```
+
+`proof` is a batch AVL+ proof with one lookup per id, in the order of the
+request. A client that has the header `header_id` needs no trust in the node: it
+does the same lookups with a batch verifier that starts from the `stateRoot` of
+that header. `present` and `state_root` only repeat what the proof and the
+header say. `POST /utxo/getBoxesBinaryProof` gives the same proof in the form of
+the Scala node: the request is the list of ids, the answer the proof as a hex
+string, and the response header `X-Ergo-Header-Id` names the block.
 
 ## Addresses that changed in 0.19.0
 
@@ -142,7 +175,7 @@ All addresses are below `/api/v1`.
 | `/network/track-info` | `/network/peers` |
 | `/node/health` | `/node/readiness` |
 | `/node/identity` | `/node/info` |
-| `/node/startup` | `/node/readiness` |
+| `/node/startup` | `/node/liveness` (and `started` in `/node/readiness`; readiness answers 503 while the node syncs, so it does not fit a Kubernetes `startupProbe`) |
 | `/node/status` | `/node/sync` |
 | `/node/tip` | `/node/sync` |
 | `/node/version` | `/node/info` |

@@ -56,7 +56,7 @@ pub(crate) enum FeedEventKind {
     PeerDisconnected {
         addr: String,
     },
-    /// The extra-index status label changed (syncing/caughtUp/halted).
+    /// The extra-index status label changed (syncing/caught_up/halted).
     IndexerStatus {
         status: String,
         detail: Option<String>,
@@ -567,7 +567,7 @@ mod tests {
                 (100, "aa"),
                 &recent,
                 &["1.1.1.1:1"],
-                Some(("caughtUp", None)),
+                Some(("caught_up", None)),
             ),
         );
         assert!(kinds(&ring).is_empty());
@@ -859,14 +859,14 @@ mod tests {
         derive_events(
             &mut ring,
             &mut prev,
-            obs((0, ""), &[], &[], Some(("caughtUp", None))),
+            obs((0, ""), &[], &[], Some(("caught_up", None))),
         );
         derive_events(
             &mut ring,
             &mut prev,
-            obs((0, ""), &[], &[], Some(("caughtUp", None))),
+            obs((0, ""), &[], &[], Some(("caught_up", None))),
         );
-        assert_eq!(kinds(&ring), vec!["index:caughtUp"]);
+        assert_eq!(kinds(&ring), vec!["index:caught_up"]);
     }
 
     /// Committed-tail lag safety: with the tip fed from the SAME source as

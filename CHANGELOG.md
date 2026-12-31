@@ -32,6 +32,7 @@ The node's own routes outside `/api/v1` did not change.
 ### Added
 
 - **One address for applications written for the Scala node.** With `[api] serve_node_api = true`, `ergo-walletd` also answers the node's public Scala-compatible routes by passing them on to `node_url`: public reads, and sending and checking transactions. It is off by default, because these routes need no `api_key`. See [wallet extraction](docs/wallet-extraction.md#one-address-for-applications-written-for-the-scala-node).
+- **`POST /utxo/getBoxesBinaryProof`** proves to a light wallet that boxes are, or are not, in the UTXO set, as the Scala node does; the response header `X-Ergo-Header-Id` names the block whose state root the proof belongs to. `POST /api/v1/boxes/proofs` answers the same with the block in the body. Both take at most 200 ids.
 - **`GET /api/v1/boxes/storage-rent`** lists boxes whose storage rent matures in a range of heights. The three `/blockchain/storageRent` addresses still work.
 
 ### Changed
@@ -54,6 +55,13 @@ The node's own routes outside `/api/v1` did not change.
   - `/wallet/status` of a daemon that has just started answers a locked wallet, not `503`.
 
   Where the daemon differs from the Scala node on purpose is listed in [wallet extraction](docs/wallet-extraction.md#differences-from-the-scala-nodes-wallet-api).
+
+- **Index events in `/api/v1/events` say `caught_up`, as the REST routes do;** it was `caughtUp`. WebSocket channels and webhooks never carried this event.
+- **Lists of `/api/v1` go on after the last row, not at a count of rows.** A block between two pages repeated or hid boxes, transactions and holders, and a box that does not read ended `boxes/storage-rent`.
+- **`stats/difficulty`, `stats/fees` and `stats/supply` with `resolution=hour` or `day` end at the tip** when no start is given. The first two answered blocks of years ago. A page has at most 1,024 points then.
+- **Every address of `/api/v1` refuses a query name it does not take** with `400`, except the two probes. Some ignored it.
+- **`/api/v1/transactions/check` needs the key when `[api.script] require_api_key = true`,** as `script/*` does. For a signed transaction that fails, inputs that were right are no longer evaluated a second time, so the report reaches further within the same `max_cost`.
+- **Large requests cost more of the budget per client.** See [the native API](docs/native-api.md#access).
 
 ### Removed
 

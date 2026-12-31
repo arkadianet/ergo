@@ -532,6 +532,51 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/V1Error'
+  /api/v1/boxes/proofs:
+    post:
+      tags:
+      - boxes
+      summary: |-
+        `POST /api/v1/boxes/proofs` — prove that boxes are, or are not, in the UTXO
+        set. The proof is the one `POST /utxo/getBoxesBinaryProof` answers.
+      operationId: box_proofs
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BoxProofsBody'
+        required: true
+      responses:
+        '200':
+          description: The proof, the state it belongs to and what it shows
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1BoxProofs'
+        '400':
+          description: Malformed box id
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1Error'
+        '413':
+          description: More than 200 ids (too_many_ids)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1Error'
+        '503':
+          description: 'No UTXO set on this node (state_unavailable), chain reader unavailable; overloaded (Retry-After: 1) or shutting_down'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1Error'
+        '504':
+          description: Read timed out (timeout)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1Error'
   /api/v1/boxes/storage-rent:
     get:
       tags:
@@ -1389,6 +1434,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/V1Error'
+        '503':
+          description: 'Read capacity busy (overloaded, Retry-After: 1) or shutting_down'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1Error'
+        '504':
+          description: Read timed out (timeout)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1Error'
   /api/v1/mempool/summary:
     get:
       tags:
@@ -1491,6 +1548,18 @@ paths:
                 $ref: '#/components/schemas/V1Error'
         '413':
           description: Mempool filter scan or result budget exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1Error'
+        '503':
+          description: 'Read capacity busy (overloaded, Retry-After: 1) or shutting_down'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1Error'
+        '504':
+          description: Read timed out (timeout)
           content:
             application/json:
               schema:
@@ -2514,7 +2583,7 @@ paths:
           minimum: 0
       - name: limit
         in: query
-        description: Page size (default 720, cap 16384)
+        description: Page size (default 720, cap 16384, or 1024 with a distance between points)
         required: false
         schema:
           type: integer
@@ -2682,7 +2751,7 @@ paths:
           minimum: 1
       - name: limit
         in: query
-        description: Page size (default 720, cap 16384)
+        description: Page size (default 720, cap 16384, or 1024 with a distance between points)
         required: false
         schema:
           type: integer
@@ -2951,6 +3020,12 @@ paths:
                 $ref: '#/components/schemas/TxCheckReport'
         '400':
           description: The body is no transaction (deserialize); the detail names the place
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1Error'
+        '401':
+          description: API key required when [api.script] require_api_key = true
           content:
             application/json:
               schema:
@@ -3384,6 +3459,14 @@ paths:
         required: true
         schema:
           type: string
+      - name: height
+        in: query
+        description: Height of that tip, named in a `stale_tip` answer
+        required: false
+        schema:
+          type: integer
+          format: int32
+          minimum: 0
       - name: id
         in: path
         required: true
@@ -6054,6 +6137,19 @@ components:
           format: int64
           minimum: 0
       additionalProperties: false
+    BoxProofsBody:
+      type: object
+      description: Body of `boxes/proofs`.
+      required:
+      - box_ids
+      properties:
+        box_ids:
+          type: array
+          items:
+            type: string
+          description: At most 200 box ids.
+          maxItems: 200
+      additionalProperties: false
     BuildBody:
       type: object
       required:
@@ -7318,6 +7414,7 @@ components:
       properties:
         ergo_tree:
           type: string
+      additionalProperties: false
     EvaluationView:
       type: object
       description: |-
@@ -8108,6 +8205,7 @@ components:
       properties:
         active:
           type: boolean
+      additionalProperties: false
     PeerControlResult:
       type: object
       properties:
@@ -8656,6 +8754,7 @@ components:
           - 'null'
         url:
           type: string
+      additionalProperties: false
     RentCollection:
       type: string
       description: How a block would collect the rent of a box.
@@ -9091,6 +9190,7 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/VoteTarget'
+      additionalProperties: false
     ShutdownAccepted:
       type: object
       description: The answer to an accepted shutdown.
@@ -10129,6 +10229,43 @@ components:
           type:
           - string
           - 'null'
+    V1BoxPresence:
+      type: object
+      required:
+      - box_id
+      - present
+      properties:
+        box_id:
+          type: string
+        present:
+          type: boolean
+          description: Whether the box is in the UTXO set.
+    V1BoxProofs:
+      type: object
+      description: A batch proof against the state after one block.
+      required:
+      - header_id
+      - height
+      - state_root
+      - proof
+      - boxes
+      properties:
+        boxes:
+          type: array
+          items:
+            $ref: '#/components/schemas/V1BoxPresence'
+        header_id:
+          type: string
+          description: The block whose state root the proof belongs to.
+        height:
+          type: integer
+          format: int32
+          minimum: 0
+        proof:
+          type: string
+          description: 'Serialized AVL+ proof: one lookup per id, in the order of `boxes`.'
+        state_root:
+          type: string
     V1Error:
       type: object
       description: |-
@@ -10790,6 +10927,7 @@ components:
         target:
           type: integer
           format: int64
+      additionalProperties: false
     VotesHistory:
       type: object
       description: |-

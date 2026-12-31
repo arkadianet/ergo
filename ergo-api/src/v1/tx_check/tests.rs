@@ -7,6 +7,7 @@ use tower::ServiceExt;
 
 use super::body::read_body;
 use super::*;
+use crate::auth::ApiSecurity;
 
 // ----- helpers -----
 
@@ -88,18 +89,31 @@ async fn post_to(
     path: &str,
     body: impl Into<Body>,
 ) -> (StatusCode, Value) {
+    post_with(ScriptConfig::default(), None, stub, path, body).await
+}
+
+async fn post_with(
+    limits: ScriptConfig,
+    key: Option<&str>,
+    stub: Option<Arc<Stub>>,
+    path: &str,
+    body: impl Into<Body>,
+) -> (StatusCode, Value) {
+    let security = ApiSecurity::new(ApiSecurity::hash_key(b"hello")).unwrap();
     let router = tx_check_router(
         TxCheckState {
             node: stub.map(|stub| stub as Arc<dyn NodeTxCheck>),
             compute: ComputePool::default(),
-            limits: ScriptConfig::default(),
+            limits,
         },
         Governor::new(Default::default()).unwrap(),
+        V1AuthConfig::new(Some(Arc::new(security))).into_shared(),
     );
-    let request = Request::post(path)
-        .header("content-type", "application/json")
-        .body(body.into())
-        .unwrap();
+    let mut request = Request::post(path).header("content-type", "application/json");
+    if let Some(key) = key {
+        request = request.header(crate::auth::API_KEY_HEADER, key);
+    }
+    let request = request.body(body.into()).unwrap();
     let response = router.oneshot(request).await.unwrap();
     let status = response.status();
     let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
@@ -111,6 +125,31 @@ fn stub(answer: Result<(), TxCheckError>) -> Arc<Stub> {
         asked: Mutex::default(),
         answer,
     })
+}
+
+// ----- access -----
+
+/// The body can bring boxes with scripts of its own, so the setting that closes
+/// `script/*` to the public closes this route too.
+#[tokio::test]
+async fn the_key_of_the_script_routes_is_asked_here_too() {
+    let path = "/api/v1/transactions/check";
+    let closed = ScriptConfig {
+        require_api_key: true,
+        ..ScriptConfig::default()
+    };
+    for (limits, key, expected) in [
+        (ScriptConfig::default(), None, StatusCode::OK),
+        (closed.clone(), None, StatusCode::UNAUTHORIZED),
+        (closed.clone(), Some("wrong"), StatusCode::UNAUTHORIZED),
+        (closed, Some("hello"), StatusCode::OK),
+    ] {
+        let node = stub(Ok(()));
+        let (status, body) =
+            post_with(limits, key, Some(node.clone()), path, small().to_string()).await;
+        assert_eq!(status, expected, "{key:?} {body}");
+        assert_eq!(node.asked.lock().unwrap().len() == 1, expected.is_success());
+    }
 }
 
 // ----- bodies -----
@@ -508,7 +547,11 @@ async fn the_route_cuts_its_answer() {
         compute: ComputePool::default(),
         limits: ScriptConfig::default(),
     };
-    let router = tx_check_router(state, Governor::new(Default::default()).unwrap());
+    let router = tx_check_router(
+        state,
+        Governor::new(Default::default()).unwrap(),
+        V1AuthConfig::new(None).into_shared(),
+    );
     let request = Request::post("/api/v1/transactions/check")
         .body(Body::from(small().to_string()))
         .unwrap();

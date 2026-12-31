@@ -535,7 +535,9 @@ pub async fn governor_mw(
     }
 
     let key = client_key(&req);
-    let cost = cfg.weight(state.class);
+    // One request never costs more than a full bucket, so a client that waits is
+    // served.
+    let cost = (cfg.weight(state.class) + super::budget::extra_tokens(&req)).min(cfg.burst);
     match state.governor.try_charge(key, cost) {
         Ok(()) => next.run(req).await,
         Err(retry_after_secs) => {

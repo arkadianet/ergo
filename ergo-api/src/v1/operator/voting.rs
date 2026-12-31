@@ -195,6 +195,7 @@ pub(crate) async fn operator_votes_get(
 
 /// One desired vote in a `POST /voting/operator-votes` body, snake_case.
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 struct VoteTarget {
     parameter_id: u8,
     target: i64,
@@ -203,6 +204,7 @@ struct VoteTarget {
 /// `POST /api/v1/voting/operator-votes` body — the FULL desired set (REPLACES;
 /// an empty list clears all votes), snake_case.
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct SetVotesRequest {
     votes: Vec<VoteTarget>,
 }

@@ -17,6 +17,7 @@
 
 pub mod auth;
 pub mod blocking;
+pub(crate) mod budget;
 pub mod compute;
 pub mod cursor;
 pub mod decode;
@@ -25,6 +26,7 @@ pub mod governor;
 pub mod mempool_depth;
 pub mod openapi;
 pub mod operator;
+pub(crate) mod query_names;
 pub mod realtime;
 mod results;
 pub mod routes;

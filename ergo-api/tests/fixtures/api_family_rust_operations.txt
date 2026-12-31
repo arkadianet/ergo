@@ -5,6 +5,7 @@ post /api/v1/boxes/by-ergo-tree
 get /api/v1/boxes/by-template/{template_hash}
 get /api/v1/boxes/by-token/{token_id}
 post /api/v1/boxes/decode
+post /api/v1/boxes/proofs
 get /api/v1/boxes/storage-rent
 get /api/v1/boxes/{box_id}
 get /api/v1/chain/blocks

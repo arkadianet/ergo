@@ -246,6 +246,58 @@ struct Scripts {
     out_of_budget: bool,
 }
 
+impl Scripts {
+    /// The local script policy ended a script, here or in validation.
+    fn stopped(
+        &mut self,
+        error: &ValidationError,
+        request: &TxCheckRequest,
+        pool_problems: &mut Problems,
+    ) {
+        // The pool gives a script more memory than this route.
+        if error.is_memory_limit() && request.max_eval_bytes < POOL_EVAL_BYTES {
+            self.out_of_memory = true;
+        } else {
+            self.declined = true;
+            pool_problems.push(of_rule(error));
+        }
+    }
+}
+
+/// What validation found out about the scripts before it refused the
+/// transaction, so that no input is evaluated twice for the same answer.
+#[derive(Default)]
+struct Validated<'a> {
+    /// Inputs `0..passed` are right.
+    passed: usize,
+    /// Why input `passed` is not, if that is the reason of the refusal.
+    refused: Option<&'a ValidationError>,
+    /// Block cost units of the inputs evaluated, the refused one included.
+    cost: u64,
+}
+
+impl<'a> Validated<'a> {
+    fn of(error: &'a ValidationError, used: &CostAccumulator, init: u64, inputs: usize) -> Self {
+        // Nothing is charged before the scripts, and at a limit it is not
+        // known how much of the cost is that of the input it ended in.
+        if used.total().value() == 0 || error.is_cost_limit() {
+            return Self::default();
+        }
+        let refused = match error {
+            ValidationError::ScriptError { index, .. }
+            | ValidationError::ScriptPolicy { index, .. }
+            | ValidationError::ProofFailed { index } => Some(*index),
+            // A rule that comes after all scripts.
+            _ => None,
+        };
+        Self {
+            passed: refused.unwrap_or(inputs),
+            refused: refused.map(|_| error),
+            cost: used.total_block_cost().saturating_sub(init),
+        }
+    }
+}
+
 /// The cost all evaluations for one report may add up to.
 struct Budget(CostAccumulator);
 
@@ -360,6 +412,7 @@ impl Check<'_> {
         let mut cost = None;
         // The verdict of validation, where it can judge.
         let mut verdict = None;
+        let mut validated = Validated::default();
         let own_limit = budget.left() < params.max_block_cost;
         if let (true, Some(held), Some(held_data)) = (all_live, &known, &known_data) {
             let (result, used) = self.validate(
@@ -384,6 +437,10 @@ impl Check<'_> {
                 }
             }
             verdict = Some(result);
+            if let (Some(Err(error)), true) = (&verdict, signed) {
+                let init = compute_tx_init_cost(&tx, held, params);
+                validated = Validated::of(error, &used, init, held.len());
+            }
         }
         let accepted = matches!(verdict, Some(Ok(())));
         if !(too_large || accepted && signed) {
@@ -425,6 +482,7 @@ impl Check<'_> {
                         held_data,
                         signed,
                         &request,
+                        validated,
                         &mut budget,
                         &mut report_inputs,
                         &mut problems,
@@ -671,7 +729,7 @@ impl Check<'_> {
         (result.map(|_| ()), cost)
     }
 
-    /// Every input on its own.
+    /// Every input on its own, but for those validation came to.
     #[allow(clippy::too_many_arguments)]
     fn scripts(
         &self,
@@ -681,6 +739,7 @@ impl Check<'_> {
         data: &[ErgoBox],
         signed: bool,
         request: &TxCheckRequest,
+        mut validated: Validated<'_>,
         budget: &mut Budget,
         inputs: &mut [TxCheckInput],
         problems: &mut Problems,
@@ -700,16 +759,35 @@ impl Check<'_> {
                 return scripts;
             }
         };
-        let mut total = Some(0u64);
+        let mut total = Some(validated.cost);
         let mut to_explain = Vec::new();
         let policy = script_policy(request.max_eval_bytes);
         for (index, spent) in held.iter().enumerate() {
+            if index < validated.passed {
+                if let Some(input) = inputs.get_mut(index) {
+                    input.status = if pays_rent(tx, index, spent, ctx, params) {
+                        TxCheckInputStatus::StorageRent
+                    } else {
+                        TxCheckInputStatus::Ok
+                    };
+                }
+                continue;
+            }
+            let refused = validated.refused.take();
+            if let Some(error @ ValidationError::ScriptPolicy { .. }) = refused {
+                total = None;
+                scripts.stopped(error, request, pool_problems);
+                continue;
+            }
             if budget.left() == 0 {
                 scripts.out_of_budget = true;
                 total = None;
                 break;
             }
-            let (outcome, cost) = each.check(index, signed, &mut budget.0);
+            let (outcome, cost) = match refused {
+                Some(_) => (each.refusal(index, &mut budget.0), 0),
+                None => each.check(index, signed, &mut budget.0),
+            };
             total = total.map(|total| total.saturating_add(cost));
             let mut input = inputs.get_mut(index);
             let mut status = |status| {
@@ -757,26 +835,15 @@ impl Check<'_> {
                         false => "proof_wrong",
                     }
                 }
-                InputOutcome::Failed {
-                    error,
-                    out_of_memory,
-                    ..
-                } => {
+                InputOutcome::Failed { error, .. } => {
                     total = None;
                     if error.is_cost_limit() {
                         // The block limit is judged by the sum below.
                         scripts.out_of_budget = true;
                         continue;
                     }
-                    // The pool gives a script more memory than this route.
-                    let of_route = request.max_eval_bytes < POOL_EVAL_BYTES;
-                    if *out_of_memory && of_route {
-                        scripts.out_of_memory = true;
-                        continue;
-                    }
                     if matches!(error, ValidationError::ScriptPolicy { .. }) {
-                        scripts.declined = true;
-                        pool_problems.push(of_rule(error));
+                        scripts.stopped(error, request, pool_problems);
                         continue;
                     }
                     status(TxCheckInputStatus::ScriptError);

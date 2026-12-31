@@ -6,15 +6,15 @@
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use ergo_indexer_types::Page as IdxPage;
+use ergo_ser::address::decode_address_to_tree_bytes;
 use serde::Deserialize;
 use utoipa::ToSchema;
 
 use super::dto::{address_tx_summary_from_indexed, Collection, V1Asset, V1Balance, V1BalanceEntry};
 use super::extract::V1Query;
-use super::{offset_from_cursor, offset_page, parse_direction, V1State};
+use super::{index_from_cursor, index_page, parse_direction, V1State};
 use crate::blockchain::{
-    address_to_tree_hash, build_indexed_tx_response, unconfirmed_balance_for_tree, BalanceInfoEntry,
+    build_indexed_tx_response, script_key, unconfirmed_balance_for_tree, BalanceInfoEntry,
 };
 use crate::v1::blocking::ReadLane;
 use crate::v1::cursor::clamp_limit;
@@ -82,14 +82,15 @@ pub async fn balance(State(state): State<V1State>, Path(address): Path<String>) 
         Ok(i) => i.clone(),
         Err(e) => return *e,
     };
-    let tree_hash = match address_to_tree_hash(&*idx, &address, state.network) {
-        Ok(h) => h,
-        Err(e) => return invalid_address(&e),
+    let script = match decode_address_to_tree_bytes(&address, state.network) {
+        Ok(script) => script,
+        Err(e) => return invalid_address(&e.to_string()),
     };
     state
         .blocking
         .clone()
         .run(ReadLane::Point, move || {
+            let tree_hash = script_key(idx.as_ref(), &script);
             let confirmed = match idx.address_balance(&tree_hash) {
                 Ok(Some(dto)) => V1BalanceEntry {
                     value: dto.nano_ergs.to_string(),
@@ -154,16 +155,16 @@ pub async fn transactions(
         Ok(i) => i.clone(),
         Err(e) => return *e,
     };
-    let tree_hash = match address_to_tree_hash(&*idx, &address, state.network) {
-        Ok(h) => h,
-        Err(e) => return invalid_address(&e),
+    let script = match decode_address_to_tree_bytes(&address, state.network) {
+        Ok(script) => script,
+        Err(e) => return invalid_address(&e.to_string()),
     };
     let dir = match parse_direction(q.order.as_deref()) {
         Ok(d) => d,
         Err(e) => return *e,
     };
-    let start = match offset_from_cursor(q.cursor.as_deref()) {
-        Ok(o) => o,
+    let after = match index_from_cursor(q.cursor.as_deref()) {
+        Ok(after) => after,
         Err(e) => return *e,
     };
     let limit = clamp_limit(q.limit, DEFAULT_LIMIT, MAX_LIMIT);
@@ -171,15 +172,9 @@ pub async fn transactions(
         .blocking
         .clone()
         .run(ReadLane::Scan, move || {
-            let txs = match idx.address_txs_paged(
-                &tree_hash,
-                IdxPage {
-                    offset: start,
-                    limit: limit + 1,
-                },
-                dir,
-            ) {
-                Ok(value) => value,
+            let tree_hash = script_key(idx.as_ref(), &script);
+            let part = match idx.address_txs_after(&tree_hash, after, limit, dir) {
+                Ok(part) => part,
                 Err(error) => return crate::v1::routes::indexer_read_failed(error),
             };
             // Building tx summaries resolves inputs via the chain reader — but only when
@@ -187,13 +182,14 @@ pub async fn transactions(
             // no chain. Guard the non-empty case so a missing reader is an honest
             // `chain_reader_unavailable`, not a 500 from the downstream
             // `build_indexed_tx_response`.
-            if !txs.is_empty() {
+            if !part.rows.is_empty() {
                 if let Err(e) = state.chain() {
                     return *e;
                 }
             }
             let bstate = state.blockchain_state(&idx);
-            let built: Result<Vec<_>, String> = txs
+            let built: Result<Vec<_>, String> = part
+                .rows
                 .iter()
                 .map(|tx| build_indexed_tx_response(&bstate, tx))
                 .collect();
@@ -208,7 +204,7 @@ pub async fn transactions(
                 }
             };
             let items: Vec<_> = resps.iter().map(address_tx_summary_from_indexed).collect();
-            let (items, page) = offset_page(items, start, limit);
+            let page = index_page(limit, part.next);
             Json(Collection { items, page }).into_response()
         })
         .await

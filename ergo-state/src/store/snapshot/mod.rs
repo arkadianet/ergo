@@ -51,6 +51,11 @@ use crate::avl::hydrate::{batch_avl_prover_from_tree, hydrate_tree_from_fetch};
 use crate::avl::node::{AvlNode, NodeId, NULL_NODE};
 use crate::chain::ChainStateMeta;
 
+/// Nodes [`CommittedSnapshot::prove_boxes`] reads at most. A path has about 30
+/// of them; more are read only below nodes that an old version stored without
+/// the labels of their children.
+const MAX_BOX_PROOF_READS: usize = 200_000;
+
 /// One redb-read-transaction-backed committed view, for off-loop
 /// candidate generation. See the module docs for why a single
 /// transaction is load-bearing.
@@ -469,6 +474,25 @@ impl CommittedSnapshot {
         )?;
         tracing::debug!(nodes_read, "candidate proof loaded committed AVL paths");
         Ok((new_root, proof, self.chain_state.best_full_block_id))
+    }
+
+    /// The batch proof that each of `box_ids` is, or is not, in this state:
+    /// one lookup per id, in the given order, repeated ids included. It is
+    /// what `UtxoStateReader.generateBatchProofForBoxes` of the Scala node
+    /// returns, and it verifies against [`Self::state_root`].
+    ///
+    /// Loads only the paths to the boxes. The ids of 32 zero bytes and of 32
+    /// `0xff` bytes are the ends of the key space; no proof exists for them.
+    pub fn prove_boxes(&self, box_ids: &[[u8; 32]]) -> Result<Vec<u8>, StateError> {
+        let (_root, proof, nodes_read) = lazy::prove_within(
+            self,
+            box_ids,
+            &Default::default(),
+            &Default::default(),
+            MAX_BOX_PROOF_READS,
+        )?;
+        tracing::debug!(boxes = box_ids.len(), nodes_read, "proved boxes");
+        Ok(proof)
     }
 
     /// Test-only uncached oracle taking pre-built change-maps. Byte-identical

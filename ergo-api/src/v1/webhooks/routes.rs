@@ -25,9 +25,7 @@ use super::blocking::WebhookExecutor;
 use super::engine::{generate_secret, RegisterError, WebhookEngine};
 use super::model::{validate_url, UrlPolicy, UrlReject};
 use crate::v1::auth::{require_tier, Tier, V1AuthConfig};
-use crate::v1::cursor::{
-    clamp_limit, decode_opt_cursor, encode_cursor, Page, DEFAULT_LIMIT, MAX_LIMIT,
-};
+use crate::v1::cursor::{clamp_limit, decode_opt_cursor, Page, DEFAULT_LIMIT, MAX_LIMIT};
 use crate::v1::error::{v1_error, Reason, V1Error};
 use crate::v1::realtime::{parse_channel, RealtimeBus};
 use crate::v1::routes::extract::{json_rejection, V1Json, V1Query};
@@ -97,6 +95,7 @@ where
 
 /// `POST /api/v1/webhooks` body.
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct RegisterRequest {
     url: String,
     channels: Vec<String>,
@@ -108,27 +107,30 @@ pub(crate) struct RegisterRequest {
 
 /// `PATCH /api/v1/webhooks/{id}` body (pause / resume).
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct PatchRequest {
     active: bool,
 }
 
 /// Cursor + limit query for the paginated list endpoints.
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ListQuery {
     limit: Option<u32>,
     cursor: Option<String>,
 }
 
-/// Opaque offset cursor for the webhook + delivery lists.
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-struct OffsetCursor {
-    off: usize,
+/// Resume key of the webhook list: the last id shown.
+#[derive(Debug, Serialize, Deserialize)]
+struct WebhookCursor {
+    id: String,
 }
 
-fn offset_from(cursor: Option<&str>) -> Result<usize, Box<Response>> {
-    Ok(decode_opt_cursor::<OffsetCursor>(cursor)?
-        .map(|c| c.off)
-        .unwrap_or(0))
+/// Resume key of a delivery log: the event of the last delivery shown. New
+/// deliveries come before it.
+#[derive(Debug, Serialize, Deserialize)]
+struct DeliveryCursor {
+    seq: u64,
 }
 
 fn url_reject_response(rej: UrlReject) -> Response {
@@ -307,25 +309,20 @@ pub(crate) async fn list(
         Err(e) => return *e,
     };
     let limit = clamp_limit(q.limit, DEFAULT_LIMIT, MAX_LIMIT);
-    let off = match offset_from(q.cursor.as_deref()) {
-        Ok(o) => o,
+    let after = match decode_opt_cursor::<WebhookCursor>(q.cursor.as_deref()) {
+        Ok(after) => after,
         Err(e) => return *e,
     };
     run_operation(handle, move |engine| {
-        let mut rows = engine.list(off, limit as usize + 1);
-        let has_more = rows.len() > limit as usize;
-        if has_more {
-            rows.truncate(limit as usize);
-        }
-        let items: Vec<serde_json::Value> = rows.iter().map(|s| s.to_dto()).collect();
-        let next_cursor = has_more.then(|| {
-            encode_cursor(&OffsetCursor {
-                off: off + limit as usize,
-            })
+        let after = after.as_ref().map(|c| c.id.as_str());
+        let rows = engine.list(after, limit as usize + 1);
+        let (rows, page) = Page::from_overfetch(rows, limit, |last| WebhookCursor {
+            id: last.webhook_id.clone(),
         });
+        let items: Vec<serde_json::Value> = rows.iter().map(|s| s.to_dto()).collect();
         Json(json!({
             "items": items,
-            "page": Page { limit, next_cursor, has_more },
+            "page": page,
         }))
         .into_response()
     })
@@ -451,28 +448,22 @@ pub(crate) async fn deliveries(
         Err(e) => return *e,
     };
     let limit = clamp_limit(q.limit, DEFAULT_LIMIT, MAX_LIMIT);
-    let off = match offset_from(q.cursor.as_deref()) {
-        Ok(o) => o,
+    let after = match decode_opt_cursor::<DeliveryCursor>(q.cursor.as_deref()) {
+        Ok(after) => after,
         Err(e) => return *e,
     };
     run_operation(handle, move |engine| {
         if engine.get(&id).is_none() {
             return webhook_not_found();
         }
-        let mut rows = engine.deliveries_for(&id, off, limit as usize + 1);
-        let has_more = rows.len() > limit as usize;
-        if has_more {
-            rows.truncate(limit as usize);
-        }
-        let items: Vec<serde_json::Value> = rows.iter().map(|d| d.to_dto()).collect();
-        let next_cursor = has_more.then(|| {
-            encode_cursor(&OffsetCursor {
-                off: off + limit as usize,
-            })
+        let rows = engine.deliveries_for(&id, after.map(|c| c.seq), limit as usize + 1);
+        let (rows, page) = Page::from_overfetch(rows, limit, |last| DeliveryCursor {
+            seq: last.event_seq,
         });
+        let items: Vec<serde_json::Value> = rows.iter().map(|d| d.to_dto()).collect();
         Json(json!({
             "items": items,
-            "page": Page { limit, next_cursor, has_more },
+            "page": page,
         }))
         .into_response()
     })

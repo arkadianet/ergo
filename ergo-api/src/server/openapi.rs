@@ -280,10 +280,7 @@ fn exclude_from_scala_openapi(path: &str) -> bool {
         // paths with `410 wallet_moved`.
         || path.starts_with("/wallet/")
         || path.starts_with("/scan/")
-        || matches!(
-            path,
-            "/utxo/getBoxesBinaryProof" | "/script/executeWithContext"
-        )
+        || path == "/script/executeWithContext"
 }
 
 pub(super) fn mining_policy_openapi_yaml(source: &'static str) -> String {

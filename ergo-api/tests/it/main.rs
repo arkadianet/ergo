@@ -19,6 +19,7 @@ mod blocks_id_parity;
 mod blocks_modifier_parity;
 mod blocks_proof_for_tx_parity;
 mod boundary;
+mod box_proof_routes;
 mod compat_blocks_submit_route;
 mod compat_submit_routes;
 mod dashboard_assets;
@@ -60,3 +61,15 @@ mod wallet_ui_headers;
 mod optional_api_key;
 mod v1_blocking_reads;
 mod v1_remaining_read_errors;
+
+/// For stubs of what reads a database or the whole pool: a handler must call it
+/// from a blocking thread. A test's runtime polls handlers on the test's own
+/// thread, which has the test's name.
+fn assert_off_runtime() {
+    let thread = std::thread::current();
+    assert_eq!(
+        thread.name(),
+        Some("tokio-rt-worker"),
+        "read on the runtime"
+    );
+}

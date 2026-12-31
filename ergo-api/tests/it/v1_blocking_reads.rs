@@ -261,7 +261,7 @@ impl IndexerQuery for StubIndexer {
     ) -> Result<Vec<IndexedBoxDto>, IndexerReadError> {
         Ok({
             assert_eq!(hex::encode(id.as_bytes()), format!("{HEIGHT:064x}"));
-            assert_eq!((page.offset, page.limit), (0, 2));
+            assert_eq!((page.offset, page.limit), (0, u32::MAX));
             Vec::new()
         })
     }

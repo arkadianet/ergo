@@ -23,7 +23,7 @@ import { loadTransaction } from './transaction-source.js';
 import { makeTable, copyBtn } from './table.js';
 import { erg, num, bytes, truncMiddle, blockTime, agoText, plainText } from './format.js';
 import { minerNode, pkToAddress, fetchOwnPk, poolLabel } from './miners.js';
-import { fetchTokenMeta, tokenName, tokenAmt, decimalize, amt, saneDecimals } from './token-meta.js';
+import { fetchTokenMeta, tokenName, tokenAmt, decimalize, amt, saneDecimals, exactAmount } from './token-meta.js';
 
 let root = null;
 let body = null;
@@ -182,7 +182,10 @@ function gatedMiss() {
 // answer yet. Any other failure leaves the lookup unanswered.
 export function lookupVerdict(error) {
   if (error?.status === 400) return 'invalid';
+  // The Scala-compatible routes answer 503 `indexer-syncing|halted`; the native
+  // ones 409 `indexer_disabled|syncing|halted`.
   if (error?.status === 503 && /^indexer-(syncing|halted)$/.test(error.message)) return 'gated';
+  if (error?.status === 409 && /^indexer_(disabled|syncing|halted)$/.test(error.message)) return 'gated';
   return null;
 }
 
@@ -611,7 +614,8 @@ async function renderTx(id, mySeq) {
   if (status === 'unavailable' && failures.every((e) => lookupVerdict(e) === 'gated')) {
     return notFoundGated('transaction', mySeq, null, 'gated');
   }
-  if (status === 'unavailable') throw new Error('transaction lookup unavailable');
+  // The first failure keeps its status, so a 429 reads as rate limiting.
+  if (status === 'unavailable') throw failures[0] ?? new Error('transaction lookup unavailable');
   if (status === 'absent') return notFoundGated('transaction', mySeq);
   body.replaceChildren();
 
@@ -900,7 +904,7 @@ async function renderToken(id, mySeq) {
             const raw = (b.assets || []).find((a) => a.tokenId === id)?.amount;
             return tokenD > 0 ? decimalize(raw, tokenD) : amt(raw);
           },
-          sort: (b) => Number((b.assets || []).find((a) => a.tokenId === id)?.amount ?? 0),
+          sort: (b) => exactAmount((b.assets || []).find((a) => a.tokenId === id)?.amount ?? 0) ?? 0n,
         },
         { key: 'state', label: 'State', width: 90, render: (b) => spentPill(b.spentTransactionId), sort: (b) => (b.spentTransactionId ? 1 : 0) },
         { key: 'height', label: 'Created', width: 90, align: 'right', render: (b) => num(b.inclusionHeight), sort: (b) => b.inclusionHeight },

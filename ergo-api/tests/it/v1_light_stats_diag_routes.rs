@@ -275,6 +275,10 @@ impl NodeChainQuery for StubChain {
     fn header_ids_at_height(&self, height: u32) -> Vec<String> {
         vec![id(height)]
     }
+    fn header_by_id(&self, id: &str) -> Option<ScalaHeader> {
+        let height = u32::from_str_radix(id, 16).unwrap();
+        self.slice.then(|| scala_header(height))
+    }
     fn full_block_by_id(
         &self,
         _header_id_hex: &str,
@@ -704,4 +708,55 @@ async fn stats_supply_refuses_contradicting_queries() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
         assert_eq!(reason(&body), expected, "{query}");
     }
+}
+
+/// Without a start a series ends at the tip, also when its points are a day
+/// apart.
+#[tokio::test]
+async fn a_series_with_a_resolution_ends_at_the_tip() {
+    let tip = 700_000;
+    for path in ["difficulty", "fees", "supply"] {
+        for (resolution, stride) in [("hour", 30), ("day", 720)] {
+            let deps = Deps {
+                chain: Some(StubChain {
+                    slice: true,
+                    block_txs: true,
+                    ..Default::default()
+                }),
+                read: Some(StubRead {
+                    self_full: tip,
+                    ..Default::default()
+                }),
+                emission: true,
+            };
+            let uri = format!("/api/v1/stats/{path}?resolution={resolution}");
+            let (status, body) = get(deps, &uri).await;
+            assert_eq!(status, StatusCode::OK, "{uri} {body}");
+            let items = body["items"].as_array().unwrap();
+            let heights: Vec<u64> = items
+                .iter()
+                .map(|i| i["height"].as_u64().unwrap())
+                .collect();
+            assert_eq!(heights.last(), Some(&u64::from(tip)), "{uri}");
+            assert_eq!(heights.len(), 720, "{uri}");
+            assert!(heights.windows(2).all(|w| w[1] - w[0] == stride), "{uri}");
+            assert_eq!(body["page"]["has_more"], false, "{uri}");
+        }
+    }
+}
+
+/// Points with a distance between them are looked up one by one, so a page
+/// holds fewer of them.
+#[tokio::test]
+async fn a_sparse_series_has_a_smaller_page() {
+    let deps = Deps {
+        emission: true,
+        ..Default::default()
+    };
+    let uri = "/api/v1/stats/supply?from_height=1&to_height=400000&step=2&limit=16384";
+    let (status, body) = get(deps, uri).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["items"].as_array().unwrap().len(), 1_024);
+    assert_eq!(body["page"]["limit"], 1_024);
+    assert_eq!(body["page"]["has_more"], true);
 }

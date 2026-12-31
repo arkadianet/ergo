@@ -26,6 +26,7 @@ use utoipa::{IntoParams, ToSchema};
 
 pub use report::*;
 
+use super::auth::{require_tier, Tier, V1AuthConfig};
 use super::error::{v1_error, Reason, V1Error};
 use super::governor::{governor_mw, Governor, RouteClass};
 use super::routes::extract::{body_too_large, V1Query};
@@ -80,12 +81,27 @@ pub(crate) struct TxCheckState {
     pub limits: ScriptConfig,
 }
 
-pub(crate) fn tx_check_router(state: TxCheckState, governor: Arc<Governor>) -> Router {
+/// Public like `script/*`, or for operators with `[api.script]
+/// require_api_key = true`: the body can bring boxes with scripts of its own.
+pub(crate) fn tx_check_router(
+    state: TxCheckState,
+    governor: Arc<Governor>,
+    auth: Arc<V1AuthConfig>,
+) -> Router {
+    let tier = if state.limits.require_api_key {
+        Tier::Operator
+    } else {
+        Tier::Public
+    };
     Router::new()
         .route("/api/v1/transactions/check", post(check))
         .route_layer(axum::middleware::from_fn_with_state(
             governor.state(RouteClass::Compute),
             governor_mw,
+        ))
+        .route_layer(axum::middleware::from_fn_with_state(
+            auth.state(tier),
+            require_tier,
         ))
         .with_state(state)
 }
@@ -133,6 +149,7 @@ pub struct TxCheckBody {
     responses(
         (status = 200, description = "The report, for valid and invalid transactions alike", body = TxCheckReport),
         (status = 400, description = "The body is no transaction (deserialize); the detail names the place", body = V1Error),
+        (status = 401, description = "API key required when [api.script] require_api_key = true", body = V1Error),
         (status = 409, description = "This node holds no UTXO set to check against (submit_disabled)", body = V1Error),
         (status = 413, description = "The body or the transaction is too large", body = V1Error),
         (status = 429, description = "Rate limited", body = V1Error),

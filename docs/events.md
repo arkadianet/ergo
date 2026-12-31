@@ -189,10 +189,10 @@ the current indexer writer is disabled. `limit` is 1–1024, default 100;
 `since` is an exclusive bus cursor, default 0. Invalid or future cursors return
 400. This public read carries the shared heavy-read governor.
 
-The response contains oldest-first `events`, `oldest_seq`, `latest_seq`,
-`next_seq`, `has_more`, `gap`, and `persistence`. Each event preserves its
+The response contains oldest-first `items`, `oldest_seq`, `latest_seq`,
+`next_seq`, `has_more`, `gap`, and `persistence`. Each item preserves its
 `routes`, `seq`, `event`, `confirmed`, `height`, `data`, `previous_seq`, and
-source timestamp. Continue with `since=next_seq`, including after an empty
+source timestamp (`emitted_at_unix_ms`). Continue with `since=next_seq`, including after an empty
 page; filtered-out observations still advance the cursor. `has_more` allows
 REST clients to page past the WebSocket resume limit without pretending a
 partial page is complete. A true `gap` requires reconciliation from current

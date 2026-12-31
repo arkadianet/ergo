@@ -65,6 +65,7 @@ impl WalletChainState {
 pub type V1ChainState = WalletChainState;
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BlocksSinceQuery {
     height: Option<u32>,
     id: Option<String>,
@@ -72,8 +73,10 @@ pub struct BlocksSinceQuery {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BoxQuery {
     tip: Option<String>,
+    height: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -470,7 +473,10 @@ pub(crate) async fn snapshot(State(state): State<WalletChainState>) -> Response 
 #[utoipa::path(
     get, path = "/api/v1/wallet-sync/boxes/{id}", tag = "wallet-sync", operation_id = "wallet_chain_box_lookup",
     params(("id" = String, Path, description = "64-character lowercase hex box id")),
-    params(("tip" = String, Query, description = "64-character lowercase hex committed tip id")),
+    params(
+        ("tip" = String, Query, description = "64-character lowercase hex committed tip id"),
+        ("height" = Option<u32>, Query, description = "Height of that tip, named in a `stale_tip` answer"),
+    ),
     responses(
         (status = 200, description = "Committed box", body = WalletChainBoxLookupResponse),
         (status = 400, description = "Malformed box id or missing tip", body = V1Error),
@@ -505,7 +511,7 @@ pub(crate) async fn box_lookup(
     let request = wire::BoxLookupRequest {
         box_id: id,
         tip: Some(tip),
-        height: None,
+        height: query.height,
     };
     match run_chain(chain, move |chain| chain.lookup_box(request)).await {
         Ok(response) => Json(response).into_response(),
