@@ -623,7 +623,7 @@ fn context_response_retains_its_admission_until_body_is_dropped() {
     );
     let request = || {
         axum::http::Request::builder()
-            .uri("/api/v1/chain/spending-context")
+            .uri("/api/v1/wallet-sync/spending-context")
             .header("api_key", std::str::from_utf8(NODE_API_KEY).unwrap())
             .body(axum::body::Body::empty())
             .unwrap()
@@ -642,7 +642,7 @@ fn context_response_retains_its_admission_until_body_is_dropped() {
         let malformed = || {
             axum::http::Request::builder()
                 .method("POST")
-                .uri("/api/v1/chain/spending-context")
+                .uri("/api/v1/wallet-sync/spending-context")
                 .header("api_key", std::str::from_utf8(NODE_API_KEY).unwrap())
                 .header("content-type", "application/json")
                 .body(axum::body::Body::from("{"))
@@ -1190,7 +1190,7 @@ fn spending_node(store: &StateStore, pool: SnapshotHandle) -> InProcessChainClie
 
 fn raw_context(url: &str, request: Option<&wire::SpendingContextRequest>) -> serde_json::Value {
     let http = reqwest::blocking::Client::new();
-    let url = format!("{url}api/v1/chain/spending-context");
+    let url = format!("{url}api/v1/wallet-sync/spending-context");
     let builder = match request {
         Some(request) => http.post(url).json(request),
         None => http.get(url),
@@ -1224,7 +1224,7 @@ async fn count_spending_requests(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    if request.uri().path() == "/api/v1/chain/spending-context" {
+    if request.uri().path() == "/api/v1/wallet-sync/spending-context" {
         let counter = match *request.method() {
             axum::http::Method::GET => Some(&counts.gets),
             axum::http::Method::POST => Some(&counts.posts),
@@ -1393,7 +1393,7 @@ fn over_budget_pool_lists_the_transactions_relevant_to_the_request() {
     ));
     // Older daemons see the same 503; the reason names the budget.
     let refused = reqwest::blocking::Client::new()
-        .get(format!("{}api/v1/chain/spending-context", node.url()))
+        .get(format!("{}api/v1/wallet-sync/spending-context", node.url()))
         .header("api_key", std::str::from_utf8(NODE_API_KEY).unwrap())
         .send()
         .unwrap();
@@ -1535,7 +1535,7 @@ fn node_reads_request_bodies_up_to_the_limit_and_refuses_malformed_ones() {
     let pool = pool_publication(&store, None, &[(&tx, bytes(&tx))]);
     let node = serve_node_client(Arc::new(spending_node(&store, pool)));
     let http = reqwest::blocking::Client::new();
-    let url = format!("{}api/v1/chain/spending-context", node.url());
+    let url = format!("{}api/v1/wallet-sync/spending-context", node.url());
     let key = std::str::from_utf8(NODE_API_KEY).unwrap();
     let post = |body: String| {
         http.post(&url)
@@ -1619,7 +1619,7 @@ fn node_with_get_answer(
     let auth = ergo_api::v1::V1AuthConfig::new(Some(Arc::new(keys))).into_shared();
     let mut router = axum::Router::new()
         .route(
-            "/api/v1/chain/spending-context",
+            "/api/v1/wallet-sync/spending-context",
             axum::routing::get(move || async move {
                 use ergo_api::v1::{v1_error, Reason};
                 match get_answer {
@@ -1687,7 +1687,7 @@ fn daemon_keeps_the_get_answer_when_the_request_form_fails() {
         let (node, counts) =
             node_without_request_form(&dir.path().join(format!("ledger-{case}")), post_status);
         let raw = reqwest::blocking::Client::new()
-            .post(format!("{}api/v1/chain/spending-context", node.url()))
+            .post(format!("{}api/v1/wallet-sync/spending-context", node.url()))
             .header("api_key", std::str::from_utf8(WALLET_SCOPED_KEY).unwrap())
             .header("content-type", "application/json")
             .body("{}")

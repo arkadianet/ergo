@@ -68,7 +68,7 @@ info:
 
     - `GET /peers/trackInfo` — aggregate delivery counters
       `{numRequested, numReceived, numFailed}` (as
-      `/api/v1/network/track-info`), not Scala's per-modifier
+      `meta.modifiers` of `/api/v1/network/peers`), not Scala's per-modifier
       `{invalidModifierApproxSize, requested, received}` object.
 
     ## Wallet (integrated)
@@ -103,16 +103,7 @@ info:
     These paths are not in the Scala spec — they're a small
     operator overlay built on top of consensus state.
 
-    - `/api/v1/*` — full operator read surface (info, status, tip,
-      sync, peers, health, host, identity, blocks/recent,
-      mempool {summary, transactions, transactions/{id}},
-      transactions/{id}/detail, difficulty/history, votes,
-      votes/history, node/shutdown).
-      Loopback by default; returns the same data as the Scala-compat
-      surface in a flatter schema with Rust-typed fields. Write routes
-      `POST /api/v1/mempool/{submit, check}` are always mounted; the
-      auth-gated `POST /api/v1/votes` (operator vote targets) mounts
-      with the admin handle.
+    - `/api/v1/*` — the node's own API, documented at `/swagger/native`.
     - `/metrics` — Prometheus exposition (gauges) projected from
       the snapshot's `info()`, `status()`, and `mempool_summary()`
       reads — chain tip, peer state, mempool sizing,
@@ -414,99 +405,6 @@ components:
                 $ref: '#/components/schemas/TransactionBoxId'
 
 
-    ApiRecentBlock:
-      type: object
-      description: >-
-        One recent full block for the dashboard cockpit's "recent blocks" list
-        (newest-first). Snake_case (RUST API). `size_bytes` sums the
-        on-disk section byte lengths — header + blockTransactions + extension,
-        plus adProofs when the node retains it (adProofs is optional in UTXO
-        mode). A block whose required sections are missing, or whose any
-        section read errors, is omitted rather than reported with a silently
-        undercounted size.
-      required:
-        - height
-        - header_id
-        - ts_unix_ms
-        - txs
-        - size_bytes
-      properties:
-        height:
-          type: integer
-          format: int32
-          minimum: 0
-        header_id:
-          type: string
-        ts_unix_ms:
-          type: integer
-          format: int64
-          minimum: 0
-        txs:
-          type: integer
-          format: int32
-          minimum: 0
-        size_bytes:
-          type: integer
-          format: int64
-          minimum: 0
-    ApiTxDetail:
-      type: object
-      description: >-
-        Inputs/outputs of a transaction resolved to addresses + values for the
-        UI detail drawer. Snake_case (RUST API). No `confirmed` flag
-        (extra-index is not chain-state); fee omitted (shown on the mempool
-        row).
-      required:
-        - tx_id
-        - inputs
-        - outputs
-      properties:
-        tx_id:
-          type: string
-        inputs:
-          type: array
-          items:
-            $ref: '#/components/schemas/ApiIoBox'
-        outputs:
-          type: array
-          items:
-            $ref: '#/components/schemas/ApiIoBox'
-    ApiIoBox:
-      type: object
-      description: >-
-        A resolved input/output box. address/value/tokens are nullable: an
-        unconfirmed tx's spent input may not resolve against the extra-index
-        or the pool overlay, in which case all three are null (null tokens
-        means "unknown", distinct from [] = "known to have none").
-      required:
-        - box_id
-      properties:
-        box_id:
-          type: string
-          nullable: true
-        address:
-          type: string
-          nullable: true
-        value:
-          type: integer
-          format: int64
-          nullable: true
-        tokens:
-          type: array
-          nullable: true
-          items:
-            $ref: '#/components/schemas/ApiAsset'
-    ApiAsset:
-      type: object
-      required:
-        - token_id
-        - amount
-      properties:
-        token_id:
-          type: string
-        amount:
-          type: integer
-          format: int64
     IndexedErgoBox:
       allOf:
         - $ref: '#/components/schemas/ErgoTransactionOutput'
@@ -4661,7 +4559,7 @@ paths:
       description: >-
         Divergence: this build serves aggregate delivery counters
         `{numRequested, numReceived, numFailed}` (non-negative integers, the
-        same counters as `/api/v1/network/track-info`), not the Scala
+        same counters as `meta.modifiers` of `/api/v1/network/peers`), not the Scala
         per-modifier object documented here.
       operationId: getPeersTrackInfo
       tags:
@@ -7287,92 +7185,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
-        default:
-          description: Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ApiError'
-
-  /api/v1/transactions/{txId}/detail:
-    get:
-      summary: Resolved inputs/outputs of a transaction for the UI detail drawer
-      description: >-
-        Resolves a transaction — confirmed in the extra-index, or unconfirmed
-        in the mempool — to its inputs and outputs with addresses, values and
-        tokens. Ungated so the unconfirmed path works while the indexer is
-        still syncing. 404 when the id is present in neither surface. Field
-        names are snake_case (RUST API convention), not the camelCase
-        used by the Scala API schemas above. No `confirmed` flag is emitted
-        (the extra-index is not chain-state); fee is omitted (shown on the
-        mempool row). Unresolved inputs emit null address/value/tokens.
-      operationId: getTxDetail
-      tags:
-        - blockchain
-      parameters:
-        - in: path
-          name: txId
-          required: true
-          description: hex-encoded transaction id
-          schema:
-            type: string
-      responses:
-        '200':
-          description: resolved transaction detail
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ApiTxDetail'
-        '404':
-          description: transaction not found in the extra-index or the mempool
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ApiError'
-        default:
-          description: Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ApiError'
-
-  /api/v1/blocks/recent:
-    get:
-      summary: Most-recent full blocks for the dashboard cockpit
-      description: >-
-        Newest-first tail of the committed full-block chain, precomputed on
-        the snapshot path (no live store read per request). Walks the
-        canonical chain by parent id from the committed full-block tip, so it
-        only ever surfaces applied full blocks. Because it reads durably-stored
-        section bytes while `/api/v1/tip` reads the in-memory tip, during the
-        async-persist window this list may briefly trail `/tip` by a block or
-        two; it never advertises a block whose sections are not yet committed,
-        and self-heals as they commit. Field names are snake_case (RUST API).
-        See `ApiRecentBlock` for `size_bytes` semantics.
-      operationId: getRecentBlocks
-      tags:
-        - blockchain
-      parameters:
-        - in: query
-          name: n
-          required: false
-          description: >-
-            Number of most-recent full blocks, newest first. Defaults to 10.
-            Out-of-range numeric values are clamped to [1, 32], not rejected.
-          schema:
-            type: integer
-            format: int32
-            minimum: 1
-            maximum: 32
-      responses:
-        '200':
-          description: most-recent full blocks, newest first
-          content:
-            application/json:
-              schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/ApiRecentBlock'
         default:
           description: Error
           content:

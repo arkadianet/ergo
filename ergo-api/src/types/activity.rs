@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
 pub struct ApiActivityRecord {
     pub seq: String,
     pub unix_ms: u64,
@@ -17,7 +16,6 @@ pub struct ApiActivityRecord {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
 pub struct ApiActivityPage {
     /// Changes on process restart. Cursors are meaningful only in this session.
     pub session_id: String,
@@ -35,5 +33,6 @@ pub struct ApiActivityPage {
     pub retained: usize,
     /// Capture never waits on a reader; contention losses are explicit.
     pub dropped_total: String,
+    #[serde(rename = "items")]
     pub records: Vec<ApiActivityRecord>,
 }

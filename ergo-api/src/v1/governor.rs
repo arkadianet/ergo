@@ -468,9 +468,8 @@ impl Governor {
     }
 
     /// The token cost of a request in `class` under this governor's
-    /// configured weights — the ONE weight table [`routes::batch`](crate::v1::routes::batch)
-    /// and any other non-middleware caller draws from, rather than inventing
-    /// a second per-endpoint cost vocabulary.
+    /// configured weights — the one weight table every caller outside the
+    /// middleware draws from.
     pub(crate) fn class_weight(&self, class: RouteClass) -> f64 {
         self.config
             .read()
@@ -486,10 +485,7 @@ impl Governor {
     /// Charge `cost` tokens against `ip`'s bucket right now, returning the
     /// whole-second `Retry-After` hint (seconds) on throttle. The one
     /// non-middleware entry point into the SAME per-IP bucket
-    /// [`governor_mw`] draws from — `routes::batch` charges once, up front,
-    /// for its members' summed weight rather than re-entering the bucket
-    /// once per dispatched item (which would double-charge every item
-    /// against both batch's own charge and a per-route middleware layer).
+    /// [`governor_mw`] draws from, for a caller that sets its own cost.
     pub(crate) fn try_charge(&self, ip: IpAddr, cost: f64) -> Result<(), u64> {
         match self.charge(ip, cost) {
             Charge::Allowed => Ok(()),
@@ -498,10 +494,8 @@ impl Governor {
     }
 
     /// Whether `req`'s peer is the trusted-loopback exemption under this
-    /// governor's config — the exact policy [`governor_mw`] applies, reused
-    /// (never forked) so a non-middleware caller like `batch`'s upfront
-    /// charge agrees with what the per-route middleware would have decided
-    /// for the same peer.
+    /// governor's config — the exact policy [`governor_mw`] applies, so a caller
+    /// outside the middleware treats a peer the same.
     pub(crate) fn exempt_loopback(&self, req: &Request<Body>) -> bool {
         let config = self.config.read().expect("governor config poisoned");
         config.exempt_loopback && is_trusted_loopback(req, config.local_reverse_proxy)

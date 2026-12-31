@@ -95,7 +95,7 @@ async fn corrupt_webhook_snapshot_disables_hooks_while_api_remains_available() {
     let value: serde_json::Value = response.json().await.unwrap();
     assert_eq!(value["error"]["reason"], "webhooks_disabled");
     client
-        .get(format!("http://{address}/api/v1/info"))
+        .get(format!("http://{address}/api/v1/node/info"))
         .send()
         .await
         .unwrap()

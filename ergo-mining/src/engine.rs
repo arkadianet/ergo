@@ -53,7 +53,7 @@ pub enum BuildReason {
     WalletReady,
     /// First build once `synced(tip)` first holds.
     Startup,
-    /// Operator changed the voting targets (auth-gated `POST /api/v1/votes`);
+    /// Operator changed the voting targets (auth-gated `POST /api/v1/voting/operator-votes`);
     /// force a same-tip rebuild so the new header votes take effect on the next
     /// mined block instead of waiting for the next tip / mempool change.
     VotesChanged,

@@ -457,7 +457,7 @@ async fn http_post_in_flight_during_shutdown_drains_gracefully() {
     // shutdown closes the channel.
     let body = br#"{"id":"00","inputs":[],"dataInputs":[],"outputs":[]}"#.to_vec();
     let headers = format!(
-        "POST /api/v1/mempool/submit HTTP/1.1\r\nHost: {addr}\r\n\
+        "POST /api/v1/transactions/submit HTTP/1.1\r\nHost: {addr}\r\n\
          Content-Type: application/json\r\nContent-Length: {len}\r\n\
          Connection: close\r\n\r\n",
         addr = addr,
@@ -614,40 +614,16 @@ bind_addr = "127.0.0.1:0"
             "Failed to deserialize the JSON body into the target type",
         ),
         (
-            "inspect",
-            StatusCode::BAD_REQUEST,
-            "bad_request",
-            "one input is required",
-        ),
-        (
             "execute",
             StatusCode::BAD_REQUEST,
             "bad_request",
             "one script input is required",
         ),
         (
-            "cost",
-            StatusCode::BAD_REQUEST,
-            "bad_request",
-            "one script input is required",
-        ),
-        (
-            "simulate",
-            StatusCode::BAD_REQUEST,
-            "bad_request",
-            "Failed to deserialize the JSON body into the target type",
-        ),
-        (
             "explain",
             StatusCode::BAD_REQUEST,
             "bad_request",
-            "Failed to deserialize the JSON body into the target type",
-        ),
-        (
-            "diff",
-            StatusCode::NOT_IMPLEMENTED,
-            "oracle_unavailable",
-            "configure a Scala node or bundled reducer to enable script/diff",
+            "they name the script to explain",
         ),
     ] {
         for key in [None, Some("hello")] {

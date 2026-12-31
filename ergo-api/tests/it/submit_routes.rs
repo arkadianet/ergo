@@ -1,14 +1,10 @@
 //! Operator submission surface.
 //!
 //! Two layers:
-//! - DTO wire-shape unit tests for the frozen `ApiSubmitError` /
-//!   `ApiSubmitResponse` types (still used by the Scala-compat submit path).
-//! - Integration tests for `POST /api/v1/mempool/{submit,check}`, which are
-//!   now Overlap-O1 **aliases** of the canonical `transactions/{submit,check}`
-//!   v1 handlers: same handler, second mount. They therefore emit the v1 error
-//!   envelope `{error:{reason,message,detail}}` (not the old flat native shape)
-//!   and mount unconditionally, answering `409 submit_disabled` when no submit
-//!   bridge is wired rather than a bare 404.
+//! - DTO wire-shape unit tests for the frozen `ApiSubmitError`.
+//! - Integration tests for `POST /api/v1/transactions/{submit,check}`: the v1
+//!   error envelope, and `409 submit_disabled` rather than a bare 404 when no
+//!   submit bridge is wired.
 //!
 //! No tokio runtime contention: every test drives the router via
 //! `tower::ServiceExt::oneshot` and asserts on the response shape
@@ -23,8 +19,8 @@ use ergo_api::server::router;
 use ergo_api::traits::{NodeReadState, NodeSubmit};
 use ergo_api::types::{
     ApiFullBlockRef, ApiHeaderRef, ApiHealth, ApiInfo, ApiMempoolSummary, ApiMempoolTransaction,
-    ApiMempoolTransactions, ApiPeer, ApiStatus, ApiSubmitError, ApiSubmitResponse, ApiSyncStatus,
-    ApiTip, ApiWeightFunction, HealthStatus, SubmitError, SubmitMode, SyncStateLabel,
+    ApiMempoolTransactions, ApiPeer, ApiStatus, ApiSubmitError, ApiSyncStatus, ApiTip,
+    ApiWeightFunction, HealthStatus, SubmitError, SubmitMode, SyncStateLabel,
 };
 use tower::ServiceExt;
 
@@ -259,20 +255,6 @@ fn api_submit_error_round_trips_through_json() {
 }
 
 #[test]
-fn api_submit_response_is_plain_object_with_tx_id() {
-    let r = ApiSubmitResponse {
-        tx_id: "ab".repeat(32),
-    };
-    let v = serde_json::to_value(&r).expect("serialize");
-    let o = v.as_object().expect("object");
-    assert_eq!(o.len(), 1, "200 body must be exactly {{tx_id}}");
-    assert_eq!(
-        o.get("tx_id").and_then(|x| x.as_str()).map(str::len),
-        Some(64),
-    );
-}
-
-#[test]
 fn submit_mode_serializes_snake_case() {
     // The DTO is used internally (handler arg) but we still pin its
     // serde shape: any future wire surface (e.g. a `?mode=` query param
@@ -290,7 +272,7 @@ fn submit_mode_serializes_snake_case() {
 // ---- v1 alias integration tests ----
 //
 // `mempool/{submit,check}` are the SAME v1 handler as
-// `transactions/{submit,check}`; these tests assert the alias mounts and
+// `transactions/{submit,check}`; these tests assert the route mounts and
 // emits the v1 envelope. The reason→status mapping itself is exhaustively
 // covered by the canonical routes in `v1_chain_tx_routes.rs`.
 
@@ -302,11 +284,11 @@ fn v1_reason(v: &serde_json::Value) -> String {
 }
 
 #[tokio::test]
-async fn mempool_submit_alias_returns_tx_id() {
+async fn submit_returns_tx_id() {
     let tx_id = "cd".repeat(32);
     let leaked: &'static str = Box::leak(tx_id.clone().into_boxed_str());
     let app = build_app(Some(StubSubmit::ok(leaked)));
-    let (status, body) = post(app, "/api/v1/mempool/submit", b"raw".to_vec()).await;
+    let (status, body) = post(app, "/api/v1/transactions/submit", b"raw".to_vec()).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         body.get("tx_id").and_then(|x| x.as_str()),
@@ -319,22 +301,13 @@ async fn mempool_submit_alias_returns_tx_id() {
     );
 }
 
-/// The check does not go through the submission bridge.
 #[tokio::test]
-async fn mempool_check_does_not_submit() {
-    let app = build_app(Some(StubSubmit::ok("ef")));
-    let (status, body) = post(app, "/api/v1/mempool/check", b"raw".to_vec()).await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(v1_reason(&body), "submit_disabled");
-}
-
-#[tokio::test]
-async fn mempool_submit_rejection_is_v1_envelope() {
+async fn submit_rejection_is_v1_envelope() {
     let app = build_app(Some(StubSubmit::fail(
         "double_spend",
         Some("box already spent"),
     )));
-    let (status, body) = post(app, "/api/v1/mempool/submit", b"x".to_vec()).await;
+    let (status, body) = post(app, "/api/v1/transactions/submit", b"x".to_vec()).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(v1_reason(&body), "double_spend");
     assert_eq!(
@@ -345,25 +318,25 @@ async fn mempool_submit_rejection_is_v1_envelope() {
 }
 
 #[tokio::test]
-async fn mempool_submit_overloaded_is_503() {
+async fn submit_overloaded_is_503() {
     let app = build_app(Some(StubSubmit::fail("overloaded", None)));
-    let (status, body) = post(app, "/api/v1/mempool/submit", b"x".to_vec()).await;
+    let (status, body) = post(app, "/api/v1/transactions/submit", b"x".to_vec()).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(v1_reason(&body), "overloaded");
 }
 
 #[tokio::test]
-async fn mempool_submit_without_bridge_is_submit_disabled_409() {
-    // The v1 posture: the alias mounts unconditionally and answers the honest
+async fn submit_without_bridge_is_submit_disabled_409() {
+    // The v1 posture: the route mounts unconditionally and answers the honest
     // `409 submit_disabled` reason, never a bare 404.
     let app = build_app(None);
-    let (status, body) = post(app, "/api/v1/mempool/submit", b"x".to_vec()).await;
+    let (status, body) = post(app, "/api/v1/transactions/submit", b"x".to_vec()).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(v1_reason(&body), "submit_disabled");
 }
 
 #[tokio::test]
-async fn mempool_submit_broadcasts() {
+async fn submit_broadcasts() {
     use std::sync::atomic::{AtomicU8, Ordering};
     static SAW_BROADCAST: AtomicU8 = AtomicU8::new(0);
     static SAW_CHECK_ONLY: AtomicU8 = AtomicU8::new(0);
@@ -381,7 +354,7 @@ async fn mempool_submit_broadcasts() {
     });
 
     let app = build_app(Some(recording));
-    let (s1, _) = post(app, "/api/v1/mempool/submit", b"x".to_vec()).await;
+    let (s1, _) = post(app, "/api/v1/transactions/submit", b"x".to_vec()).await;
     assert_eq!(s1, StatusCode::OK);
 
     assert_eq!(
@@ -397,9 +370,9 @@ async fn mempool_submit_broadcasts() {
 }
 
 #[tokio::test]
-async fn mempool_submit_and_check_reject_get() {
+async fn submit_and_check_reject_get() {
     let app = build_app(Some(StubSubmit::ok("aa")));
-    for path in ["/api/v1/mempool/submit", "/api/v1/mempool/check"] {
+    for path in ["/api/v1/transactions/submit", "/api/v1/transactions/check"] {
         let resp = app
             .clone()
             .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())

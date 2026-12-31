@@ -1,25 +1,8 @@
-//! OpenAPI fragments and canonical family documents.
+//! The native and the Scala-compatible OpenAPI document.
 
 use std::collections::BTreeSet;
 
-use utoipa::openapi::{
-    path::{HttpMethod, Operation},
-    Components, Info, OpenApi as OpenApiDocument, Paths,
-};
-use utoipa::OpenApi;
-
-use crate::api_family::RUST_API;
-
-use crate::types::{
-    ApiBlockApplyError, ApiBootstrapStatus, ApiConfiguredVote, ApiDifficultyPoint,
-    ApiDifficultySeries, ApiFullBlockRef, ApiHeaderRef, ApiHealth, ApiHistoryMode, ApiHost,
-    ApiIdentity, ApiInfo, ApiMempoolSummary, ApiMempoolTransaction, ApiMempoolTransactions,
-    ApiMinerStat, ApiMinerStats, ApiNativeSubmitError, ApiParamChange, ApiPeer, ApiRecentBlock,
-    ApiSetVotesRequest, ApiStatus, ApiSubmitError, ApiSubmitResponse, ApiSyncStatus, ApiTip,
-    ApiTxSource, ApiVotableParam, ApiVoteChangeEvent, ApiVoteTarget, ApiVotes, ApiVotesHistory,
-    ApiWeightFunction, HealthStatus, RawTransactionBytes, SyncStateLabel,
-};
-
+use utoipa::openapi::{Components, Info, OpenApi as OpenApiDocument, Paths};
 pub(crate) fn serialize_openapi_yaml(spec: &OpenApiDocument) -> String {
     // JSON text preserves field order and normalizes arbitrary-precision numbers
     // before YAML serialization can expose serde_json's private Number mapping.
@@ -27,126 +10,6 @@ pub(crate) fn serialize_openapi_yaml(spec: &OpenApiDocument) -> String {
     let value: serde_norway::Value =
         serde_norway::from_str(&json).expect("OpenAPI JSON parse as YAML");
     serde_norway::to_string(&value).expect("OpenAPI YAML serialize")
-}
-
-/// OpenAPI aggregator for the Rust-native `/api/v1/*` surface.
-///
-/// Defined here in `server.rs` so the derive can name the private handler
-/// functions directly without widening their visibility. The Scala-parity
-/// `openapi.yaml` and its `/swagger` mount are a separate surface,
-/// untouched by this type.
-#[derive(OpenApi)]
-#[openapi(
-    info(
-        title = "Ergo Rust Node — RUST API",
-        description = "Compatibility fragment for the original RUST API operator routes. \
-The canonical complete RUST API document is served at `/api-docs/openapi-rust.yaml`. \
-This fragment describes the production-superset route set: the conditional routes \
-(`/api/v1/node/shutdown`, \
-`/api/v1/difficulty/history`, `/api/v1/mining/minerStats`, `/api/v1/votes/history`) are mounted only when the node is wired with the matching \
-admin / chain-reader handles, so a given process may serve fewer routes than \
-appear here. Query `GET /api/v1/health` to confirm a running node's state."
-    ),
-    paths(
-        super::handlers::info_handler,
-        super::handlers::difficulty_history_handler,
-        super::handlers::miner_stats_handler,
-        super::handlers::votes_history_handler,
-        crate::blockchain::indexer_status_handler,
-        super::handlers::identity_handler,
-        super::handlers::host_handler,
-        super::handlers::status_handler,
-        super::handlers::votes_handler,
-        super::handlers::set_votes_handler,
-        super::handlers::tip_handler,
-        super::handlers::recent_blocks_handler,
-        super::handlers::events_handler,
-        super::handlers::activity_handler,
-        super::handlers::sync_handler,
-        super::handlers::peers_handler,
-        super::handlers::health_handler,
-        super::handlers::shutdown_handler,
-    ),
-    components(schemas(
-        crate::types::ApiActivityRecord,
-        crate::types::ApiActivityPage,
-        ApiInfo,
-        ApiIdentity,
-        ApiHost,
-        ApiStatus,
-        ApiVotes,
-        ApiVotableParam,
-        ApiConfiguredVote,
-        ApiSetVotesRequest,
-        ApiVoteTarget,
-        ApiVotesHistory,
-        ApiVoteChangeEvent,
-        ApiParamChange,
-        ApiTip,
-        ApiRecentBlock,
-        ApiSyncStatus,
-        ApiPeer,
-        ApiMempoolSummary,
-        ApiMempoolTransactions,
-        ApiMempoolTransaction,
-        ApiHealth,
-        ApiSubmitResponse,
-        ApiSubmitError,
-        ApiNativeSubmitError,
-        RawTransactionBytes,
-        ApiHistoryMode,
-        ApiBootstrapStatus,
-        ApiBlockApplyError,
-        ApiHeaderRef,
-        ApiFullBlockRef,
-        ApiDifficultyPoint,
-        ApiDifficultySeries,
-        ApiMinerStat,
-        ApiMinerStats,
-        crate::types::ApiNodeEvent,
-        crate::types::ApiNodeEvents,
-        crate::types::ApiIndexerStatus,
-        crate::types::ApiIndexerRepair,
-        crate::types::ApiIndexerTotals,
-        ApiWeightFunction,
-        ApiTxSource,
-        SyncStateLabel,
-        HealthStatus,
-        crate::mining::PrivateTransactionOptions,
-    )),
-    tags(
-        (name = "node", description = "Node identity, host, status"),
-        (name = "chain", description = "Tip, sync progress"),
-        (name = "peers", description = "Peer manager view"),
-        (name = "mempool", description = "Mempool overlay + submission"),
-        (name = "admin", description = "API-key-gated operator routes"),
-        (name = "health", description = "Liveness + readiness"),
-    ),
-    modifiers(&SecurityAddon),
-)]
-pub(crate) struct NativeOpenApi;
-
-/// Registers the `ApiKeyAuth` security scheme on the native spec so Swagger UI
-/// renders an Authorize control (and a per-operation padlock) for the
-/// api-key-gated routes. The scheme matches the runtime gate exactly: the secret
-/// rides the `api_key` request header ([`crate::auth::API_KEY_HEADER`]), which is
-/// what [`crate::auth::require_api_key`] checks. Individual gated operations opt
-/// in via `security(("ApiKeyAuth" = []))` on their `#[utoipa::path]`.
-struct SecurityAddon;
-
-impl utoipa::Modify for SecurityAddon {
-    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
-        use utoipa::openapi::security::{ApiKey, ApiKeyValue, SecurityScheme};
-        let components = openapi
-            .components
-            .get_or_insert_with(utoipa::openapi::Components::new);
-        components.add_security_scheme(
-            "ApiKeyAuth",
-            SecurityScheme::ApiKey(ApiKey::Header(ApiKeyValue::new(
-                crate::auth::API_KEY_HEADER,
-            ))),
-        );
-    }
 }
 
 /// A documented HTTP operation in one API family.
@@ -174,29 +37,14 @@ pub enum OpenApiMergeError {
     DuplicateOperationId { operation_id: String },
     #[error("OpenAPI component conflict in {section}.{name}")]
     ComponentConflict { section: String, name: String },
-    #[error("OpenAPI alias source is missing: {method} {path}")]
-    MissingSourceOperation { path: String, method: String },
 }
 
 const HTTP_METHODS: [&str; 8] = [
     "get", "put", "post", "delete", "options", "head", "patch", "trace",
 ];
 
-fn http_method_name(method: &HttpMethod) -> &'static str {
-    match method {
-        HttpMethod::Get => "get",
-        HttpMethod::Put => "put",
-        HttpMethod::Post => "post",
-        HttpMethod::Delete => "delete",
-        HttpMethod::Options => "options",
-        HttpMethod::Head => "head",
-        HttpMethod::Patch => "patch",
-        HttpMethod::Trace => "trace",
-    }
-}
-
 // OpenAPI 3.1 requires operation IDs to be unique across the whole document,
-// including independently generated fragments and supplemental aliases.
+// including independently written parts.
 fn check_operation_ids(documents: &[&OpenApiDocument]) -> Result<(), OpenApiMergeError> {
     let mut ids = BTreeSet::new();
     for document in documents {
@@ -283,52 +131,6 @@ pub fn merge_openapi_checked(
     Ok(())
 }
 
-pub fn legacy_rust_openapi() -> OpenApiDocument {
-    NativeOpenApi::openapi()
-}
-
-pub fn v1_openapi_fragment() -> OpenApiDocument {
-    crate::v1::openapi::V1OpenApi::openapi()
-}
-
-fn operation_for(
-    api: &OpenApiDocument,
-    path: &str,
-    method: HttpMethod,
-) -> Result<Operation, OpenApiMergeError> {
-    let item = api.paths.paths.get(path);
-    let operation = item.and_then(|item| match method {
-        HttpMethod::Get => item.get.as_ref(),
-        HttpMethod::Put => item.put.as_ref(),
-        HttpMethod::Post => item.post.as_ref(),
-        HttpMethod::Delete => item.delete.as_ref(),
-        HttpMethod::Options => item.options.as_ref(),
-        HttpMethod::Head => item.head.as_ref(),
-        HttpMethod::Patch => item.patch.as_ref(),
-        HttpMethod::Trace => item.trace.as_ref(),
-    });
-    operation
-        .cloned()
-        .ok_or_else(|| OpenApiMergeError::MissingSourceOperation {
-            path: path.to_string(),
-            method: http_method_name(&method).to_string(),
-        })
-}
-
-fn add_alias(
-    api: &mut OpenApiDocument,
-    source_path: &str,
-    target_path: &str,
-    method: HttpMethod,
-    operation_id: &str,
-) -> Result<(), OpenApiMergeError> {
-    let mut operation = operation_for(api, source_path, method.clone())?;
-    operation.operation_id = Some(operation_id.to_string());
-    api.paths
-        .add_path_operation(target_path, vec![method], operation);
-    Ok(())
-}
-
 fn collect_schema_references(value: &serde_json::Value, references: &mut BTreeSet<String>) {
     match value {
         serde_json::Value::String(value) => {
@@ -376,9 +178,10 @@ pub fn established_openapi_operations() -> BTreeSet<RouteOperation> {
     operations
 }
 
-fn established_rust_contracts() -> OpenApiDocument {
-    const PATHS: [&str; 4] = [
-        "/api/v1/transactions/{txId}/detail",
+/// The `/blockchain/storageRent/*` routes, written down in the Scala-compatible
+/// document's source.
+fn storage_rent_contracts() -> OpenApiDocument {
+    const PATHS: [&str; 3] = [
         "/blockchain/storageRent/eligibleAt/{height}",
         "/blockchain/storageRent/maturesAt/{height}",
         "/blockchain/storageRent/maturesInRange",
@@ -425,86 +228,30 @@ fn established_rust_contracts() -> OpenApiDocument {
         components.schemas.insert(name, schema);
     }
 
-    let mut fragment = OpenApiDocument::new(
-        Info::new("Established RUST API contracts", "compatibility"),
-        paths,
-    );
+    let mut fragment = OpenApiDocument::new(Info::new("Storage rent", "compatibility"), paths);
     fragment.components = Some(components);
     fragment
 }
 
-pub(crate) fn supplemental_rust_operations() -> BTreeSet<RouteOperation> {
-    crate::v1::SUPPLEMENTAL_ROUTES
-        .iter()
-        .flat_map(|route| {
-            route
-                .methods
-                .iter()
-                .map(|method| RouteOperation::new(route.openapi_path, method))
-        })
-        .collect()
-}
-
-fn add_rust_only_operations(api: &mut OpenApiDocument) -> Result<(), OpenApiMergeError> {
-    add_alias(
-        api,
-        "/api/v1/transactions/submit",
-        crate::v1::MEMPOOL_SUBMIT_ALIAS.openapi_path,
-        HttpMethod::Post,
-        "mempool_submit",
-    )?;
-    add_alias(
-        api,
-        "/api/v1/transactions/check",
-        crate::v1::MEMPOOL_CHECK_ALIAS.openapi_path,
-        HttpMethod::Post,
-        "mempool_check",
-    )?;
-    add_alias(
-        api,
-        "/api/v1/boxes/by-address/{address}",
-        crate::v1::ADDRESS_BOXES_ALIAS.openapi_path,
-        HttpMethod::Get,
-        "address_boxes",
-    )?;
-    add_alias(
-        api,
-        "/api/v1/boxes/unspent/by-address/{address}",
-        crate::v1::ADDRESS_UNSPENT_ALIAS.openapi_path,
-        HttpMethod::Get,
-        "address_unspent_boxes",
-    )?;
-
-    Ok(())
-}
-
-/// One canonical OpenAPI document for every RUST API operation.
-pub fn rust_openapi() -> Result<OpenApiDocument, OpenApiMergeError> {
-    let mut openapi = legacy_rust_openapi();
-    merge_openapi_checked(&mut openapi, v1_openapi_fragment())?;
-    merge_openapi_checked(&mut openapi, established_rust_contracts())?;
-    add_rust_only_operations(&mut openapi)?;
+/// The one document of the native API.
+pub fn native_openapi() -> Result<OpenApiDocument, OpenApiMergeError> {
+    let mut openapi = crate::v1::openapi::document();
+    merge_openapi_checked(&mut openapi, storage_rent_contracts())?;
     check_operation_ids(&[&openapi])?;
-    openapi.info.title = format!("Ergo Rust Node — {}", RUST_API.label);
-    openapi.info.description = Some(
-        "The complete Rust-native API, including legacy operator routes and all \
-         versioned `/api/v1/*` operations."
-            .to_string(),
-    );
     Ok(openapi)
 }
 
-pub fn rust_openapi_json() -> &'static OpenApiDocument {
-    static RUST_OPENAPI: std::sync::LazyLock<OpenApiDocument> = std::sync::LazyLock::new(|| {
-        rust_openapi().expect("RUST API OpenAPI fragments must merge without conflicts")
+pub fn native_openapi_json() -> &'static OpenApiDocument {
+    static DOCUMENT: std::sync::LazyLock<OpenApiDocument> = std::sync::LazyLock::new(|| {
+        native_openapi().expect("the native OpenAPI parts must merge without conflicts")
     });
-    &RUST_OPENAPI
+    &DOCUMENT
 }
 
-pub fn rust_openapi_yaml() -> &'static str {
-    static RUST_OPENAPI_YAML: std::sync::LazyLock<String> =
-        std::sync::LazyLock::new(|| serialize_openapi_yaml(rust_openapi_json()));
-    RUST_OPENAPI_YAML.as_str()
+pub fn native_openapi_yaml() -> &'static str {
+    static YAML: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| serialize_openapi_yaml(native_openapi_json()));
+    YAML.as_str()
 }
 
 pub fn openapi_operations(openapi: &OpenApiDocument) -> BTreeSet<RouteOperation> {
@@ -611,7 +358,7 @@ pub fn scala_openapi_yaml() -> &'static str {
         let description_source = "OpenAPI spec inherited from the Scala reference node. The Rust\n    node implements most of the Scala wire surface plus a small\n    Rust-exclusive operator overlay. This page is the authoritative\n    map of what this build serves: the sections below enumerate every\n    route that returns **404**, every config-gated route, and every\n    Rust-exclusive addition. Anything not called out here matches the\n    Scala wire shape (see **Everything else**).";
         let description = title.replace(
             description_source,
-            "OpenAPI spec for the Scala-compatible operations served by this node.\n    Rust-native operations are documented separately as the RUST API.",
+            "OpenAPI spec for the Scala-compatible operations served by this node.\n    The node's own API is documented separately as the native API.",
         );
         assert_ne!(
             description, title,
@@ -644,15 +391,6 @@ pub fn scala_openapi_operations() -> BTreeSet<RouteOperation> {
             operations
         });
     OPERATIONS.clone()
-}
-
-/// Serialise the native OpenAPI document to YAML.
-///
-/// Serialisation is deterministic in-memory work; a failure would be a
-/// bug rather than a runtime condition, so this panics instead of serving
-/// an empty spec.
-pub fn native_openapi_yaml() -> String {
-    serialize_openapi_yaml(&NativeOpenApi::openapi())
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-//! `/api/v1/host` schema regression guard.
+//! `/api/v1/node/host` schema regression guard.
 //!
 //! Pins the `Option<u64>` wire shape for `ApiHost` byte fields:
 //! `None` serializes as JSON `null` (not as `0`, not as an absent
@@ -137,7 +137,7 @@ async fn get_host() -> (StatusCode, serde_json::Value) {
         .oneshot(
             Request::builder()
                 .method(Method::GET)
-                .uri("/api/v1/host")
+                .uri("/api/v1/node/host")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -157,7 +157,7 @@ async fn host_returns_200_with_object_body() {
     assert_eq!(status, StatusCode::OK);
     assert!(
         body.is_object(),
-        "/api/v1/host body must be a JSON object, got {body}",
+        "/api/v1/node/host body must be a JSON object, got {body}",
     );
 }
 

@@ -199,6 +199,42 @@ async fn eligible_box_without_tokens_emits_empty_assets() {
 }
 
 #[tokio::test]
+async fn native_route_answers_all_three_questions_in_the_native_style() {
+    let (boxed, row) = make_box_and_row(1_000_000_000, 0, vec![token(0xaa, 7)]);
+    let id = hex::encode(row.box_id.as_bytes());
+    let indexer = || StubIndexer::new(vec![(boxed.clone(), row.clone())]);
+    // Created at height 1, so its rent matures at 1 + 1_051_200.
+    let matures = 1_051_201;
+    for query in [
+        format!("to_height={matures}"),
+        format!("from_height={matures}&to_height={matures}"),
+        format!("from_height=5&to_height={}", matures + 10),
+    ] {
+        let uri = format!("/api/v1/boxes/storage-rent?{query}");
+        let (status, body) = json_get(build_app(indexer()), &uri).await;
+        assert_eq!(status, StatusCode::OK, "{query}: {body}");
+        let item = &body["items"][0];
+        assert_eq!(item["box_id"], id);
+        assert_eq!(item["value"], "1000000000");
+        assert_eq!(item["matures_at_height"], matures);
+        assert_eq!(item["assets"][0]["amount"], "7");
+        assert_eq!(item["collection"], "recreate_with_fee");
+        assert_eq!(item["collectable"], true);
+        assert!(item["rent_owed"].is_string());
+        assert_eq!(body["meta"]["total"], 1);
+        assert_eq!(body["page"]["has_more"], false);
+    }
+    let uri = "/api/v1/boxes/storage-rent?to_height=100";
+    let (status, body) = json_get(build_app(indexer()), uri).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["items"], serde_json::json!([]));
+    let uri = "/api/v1/boxes/storage-rent?from_height=9&to_height=8";
+    let (status, body) = json_get(build_app(indexer()), uri).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["reason"], "invalid_range");
+}
+
+#[tokio::test]
 async fn matures_at_route_shares_asset_rendering() {
     let (boxed, row) = make_box_and_row(1_000_000, 0, vec![token(0x09, 7)]);
     let indexer = StubIndexer::new(vec![(boxed, row)]);

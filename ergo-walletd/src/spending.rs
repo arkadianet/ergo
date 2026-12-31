@@ -329,6 +329,7 @@ fn preparation_error(error: ChainClientError) -> WalletAdminError {
         ChainClientError::Timeout(_) => {
             WalletAdminError::NodeUnavailable("node signing context timed out".into())
         }
+        ChainClientError::VersionMismatch => WalletAdminError::NodeUnavailable(error.to_string()),
         ChainClientError::Unsupported | ChainClientError::UnsupportedHistory { .. } => {
             WalletAdminError::NodeUnavailable("node spending capability unavailable".into())
         }

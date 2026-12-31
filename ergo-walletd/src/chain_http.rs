@@ -67,7 +67,7 @@ const SINGLE_BLOCK_BODY_FACTOR: usize = 8;
 const INDEX_PAGE: usize = 50;
 /// Times an address listing is re-read when the index moves under it.
 const INDEX_READ_ATTEMPTS: usize = 3;
-const SPENDING_CONTEXT_PATH: &str = "api/v1/chain/spending-context";
+const SPENDING_CONTEXT_PATH: &str = "api/v1/wallet-sync/spending-context";
 /// How long a node that answered the spending-context `POST` with `404` or
 /// `405` is assumed to still lack that form before it is asked again.
 pub const SPENDING_REQUEST_FORM_RETRY: Duration = Duration::from_secs(60 * 60);
@@ -296,10 +296,12 @@ impl HttpChainClient {
                 .map_err(ChainClientError::from)
                 .map(Some);
         }
-        if allow_not_found && response.status() == StatusCode::NOT_FOUND {
-            return Ok(None);
+        let not_found = response.status() == StatusCode::NOT_FOUND;
+        match self.status_error(response)? {
+            ChainClientError::VersionMismatch => Err(ChainClientError::VersionMismatch),
+            _ if allow_not_found && not_found => Ok(None),
+            error => Err(error),
         }
-        Err(self.status_error(response)?)
     }
 
     /// Send one GET and hand back the raw response, so callers that need a
@@ -362,40 +364,25 @@ impl HttpChainClient {
     }
 
     /// Map a non-success response onto the typed error. Consumes the response
-    /// because the `410` arm reads its body. The body is parsed into a typed
+    /// because a `404` or `410` is told apart by its body. The body is parsed into a typed
     /// shape and never surfaced as text, so a node cannot smuggle a body into a
     /// log line.
     fn status_error(&self, response: Response) -> Result<ChainClientError, ChainClientError> {
         let status = response.status();
-        if status == StatusCode::NOT_FOUND {
-            return Ok(ChainClientError::Protocol(format!(
-                "node returned HTTP {status}"
-            )));
+        if matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE)
+            && response.url().path().contains(wire::WALLET_SYNC_PATH)
+        {
+            let body = read_body(response, self.max_response_body_bytes)
+                .map_err(ChainClientError::from)?;
+            return Ok(match status {
+                _ if no_such_address(&body) => ChainClientError::VersionMismatch,
+                StatusCode::GONE => pruned_history(&body)?,
+                _ => ChainClientError::Protocol(format!("node returned HTTP {status}")),
+            });
         }
         Ok(match status {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => ChainClientError::Unauthorized,
             StatusCode::CONFLICT => ChainClientError::Conflict,
-            StatusCode::GONE => {
-                let body = read_body(response, self.max_response_body_bytes)
-                    .map_err(ChainClientError::from)?;
-                let parsed: wire::BlocksSinceResponse = parse_json(&body)?;
-                match parsed {
-                    wire::BlocksSinceResponse::Pruned(pruned) => {
-                        let tip = neutral_tip(pruned.tip)?;
-                        if pruned.minimum_height > tip.height {
-                            return Err(ChainClientError::Protocol(
-                                "410 response has a pruned floor above its tip".to_string(),
-                            ));
-                        }
-                        ChainClientError::HistoryPruned {
-                            minimum_height: Some(pruned.minimum_height),
-                        }
-                    }
-                    _ => ChainClientError::Protocol(
-                        "410 response was not a pruned-history response".to_string(),
-                    ),
-                }
-            }
             StatusCode::TOO_MANY_REQUESTS
             | StatusCode::REQUEST_TIMEOUT
             | StatusCode::BAD_GATEWAY
@@ -871,7 +858,7 @@ impl ChainClient for HttpChainClient {
 
     fn block_at(&self, height: u32, tip: CommittedTip) -> Result<ChainBlock, ChainClientError> {
         let response: wire::BlockAtResponse = self.get_json(&format!(
-            "api/v1/chain/wallet-blocks/{height}?tip={}&tipHeight={}",
+            "api/v1/wallet-sync/wallet-blocks/{height}?tip={}&tipHeight={}",
             hex::encode(tip.header_id),
             tip.height
         ))?;
@@ -894,7 +881,7 @@ impl ChainClient for HttpChainClient {
     ) -> Result<wire::AdmissionResponse, ChainClientError> {
         let (status, bytes) = self.rpc(
             reqwest::Method::POST,
-            "api/v1/chain/admission",
+            "api/v1/wallet-sync/admission",
             Some(
                 serde_json::to_value(request)
                     .map_err(|_| ChainClientError::Protocol("invalid admission request".into()))?,
@@ -902,7 +889,11 @@ impl ChainClient for HttpChainClient {
             Duration::from_secs(10),
         )?;
         if !status.is_success() {
-            return Err(rpc_status_error(status));
+            return Err(if no_such_address(&bytes) {
+                ChainClientError::VersionMismatch
+            } else {
+                rpc_status_error(status)
+            });
         }
         parse_json(&bytes)
     }
@@ -911,18 +902,18 @@ impl ChainClient for HttpChainClient {
     }
 
     fn committed_tip(&self) -> Result<CommittedTip, ChainClientError> {
-        let tip: wire::ChainTip = self.get_json("api/v1/chain/tip")?;
+        let tip: wire::ChainTip = self.get_json("api/v1/wallet-sync/tip")?;
         neutral_tip(tip)
     }
 
     fn snapshot(&self) -> Result<ChainSnapshot, ChainClientError> {
-        let snapshot: wire::ChainSnapshot = self.get_json("api/v1/chain/snapshot")?;
+        let snapshot: wire::ChainSnapshot = self.get_json("api/v1/wallet-sync/snapshot")?;
         neutral_snapshot(snapshot)
     }
 
     fn committed_tip_within(&self, timeout: Duration) -> Result<CommittedTip, ChainClientError> {
         let body = self
-            .request_bytes("api/v1/chain/tip", false, Some(timeout))?
+            .request_bytes("api/v1/wallet-sync/tip", false, Some(timeout))?
             .ok_or_else(|| {
                 ChainClientError::Protocol("chain endpoint returned no body".to_string())
             })?;
@@ -941,7 +932,7 @@ impl ChainClient for HttpChainClient {
         }
         let mut url = self
             .base_url
-            .join("api/v1/chain/blocks-since")
+            .join("api/v1/wallet-sync/blocks-since")
             .map_err(|_| ChainClientError::Protocol("invalid chain endpoint URL".to_string()))?;
         {
             let mut query = url.query_pairs_mut();
@@ -965,7 +956,7 @@ impl ChainClient for HttpChainClient {
     ) -> Result<UtxoLookup, ChainClientError> {
         let mut url = self
             .base_url
-            .join(&format!("api/v1/chain/boxes/{}", hex::encode(box_id)))
+            .join(&format!("api/v1/wallet-sync/boxes/{}", hex::encode(box_id)))
             .map_err(|_| ChainClientError::Protocol("invalid box endpoint URL".to_string()))?;
         {
             let mut query = url.query_pairs_mut();
@@ -1012,7 +1003,7 @@ impl ChainClient for HttpChainClient {
     fn submit(&self, request: SubmitRequest) -> Result<SubmitResponse, ChainClientError> {
         let (status, bytes) = self.rpc(
             reqwest::Method::POST,
-            "api/v1/chain/transactions",
+            "api/v1/wallet-sync/transactions",
             Some(
                 serde_json::json!({"transaction": hex::encode(request.transaction),
                 "snapshotId": request.snapshot_id.map(hex::encode)}),
@@ -1162,6 +1153,39 @@ fn read_page(response: Response, limit: usize, blocks: u32) -> Result<Vec<u8>, C
     read_body(response, limit).map_err(|error| match error {
         BodyError::TooLarge { limit } => ChainClientError::PageTooLarge { blocks, limit },
         other => other.into(),
+    })
+}
+
+/// Whether a `404` or `410` body says the node has no such address, rather than
+/// that it has no such box or block: a node of another version.
+fn no_such_address(body: &[u8]) -> bool {
+    let Ok(body) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    // `{"error": 404, "reason": "not-found"}` is a path no route serves; the
+    // native API names a missing value in `error.reason`.
+    let reason = match &body["error"] {
+        serde_json::Value::Number(_) => &body["reason"],
+        error => &error["reason"],
+    };
+    matches!(reason.as_str(), Some("not-found" | "moved" | "removed"))
+}
+
+/// The error of a `410`: the node no longer has the blocks asked for.
+fn pruned_history(body: &[u8]) -> Result<ChainClientError, ChainClientError> {
+    let wire::BlocksSinceResponse::Pruned(pruned) = parse_json(body)? else {
+        return Ok(ChainClientError::Protocol(
+            "410 response was not a pruned-history response".to_string(),
+        ));
+    };
+    let tip = neutral_tip(pruned.tip)?;
+    if pruned.minimum_height > tip.height {
+        return Err(ChainClientError::Protocol(
+            "410 response has a pruned floor above its tip".to_string(),
+        ));
+    }
+    Ok(ChainClientError::HistoryPruned {
+        minimum_height: Some(pruned.minimum_height),
     })
 }
 
@@ -1786,7 +1810,7 @@ mod tests {
         body: String,
     ) -> Result<ergo_wallet_service::BlocksSinceResponse, ChainClientError> {
         let (url, handle) = serve_once(move |path, _| {
-            assert!(path.starts_with("/api/v1/chain/blocks-since"));
+            assert!(path.starts_with("/api/v1/wallet-sync/blocks-since"));
             body
         });
         let client = HttpChainClient::with_timeouts(
@@ -1869,7 +1893,7 @@ mod tests {
     #[test]
     fn sends_api_key_and_rejects_unauthorized() {
         let (url, handle) = serve_once(|path, header| {
-            assert!(path.starts_with("/api/v1/chain/tip"));
+            assert!(path.starts_with("/api/v1/wallet-sync/tip"));
             assert!(header.to_ascii_lowercase().contains("secret"));
             format!(r#"{{"height":1,"headerId":"{}"}}"#, id(1))
         });
@@ -2183,7 +2207,7 @@ mod tests {
     #[test]
     fn parses_snapshot_and_box_lookup() {
         let (url, handle) = serve_once(|path, _| {
-            assert_eq!(path, "/api/v1/chain/snapshot");
+            assert_eq!(path, "/api/v1/wallet-sync/snapshot");
             format!(
                 r#"{{"tip":{{"height":1,"headerId":"{}"}},"headers":[],"activeParameters":{{}},"reemissionInputs":[],"snapshotId":"{}"}}"#,
                 id(1),
@@ -2202,7 +2226,7 @@ mod tests {
 
         let (box_bytes, box_id) = sample_box([4; 32], 0);
         let (url, handle) = serve_once(move |path, _| {
-            assert!(path.starts_with("/api/v1/chain/boxes/"));
+            assert!(path.starts_with("/api/v1/wallet-sync/boxes/"));
             format!(
                 r#"{{"tip":{{"height":1,"headerId":"{}"}},"box":{{"boxId":"{}","bytes":"{}","value":"1","assets":[],"creationTxId":"{}","creationOutputIndex":0,"creationHeight":1}}}}"#,
                 id(1),
@@ -2260,7 +2284,7 @@ mod tests {
                 }
             };
             let headers = std::str::from_utf8(&request[..header_end]).unwrap();
-            assert!(headers.starts_with("POST /api/v1/chain/transactions HTTP/1.1\r\n"));
+            assert!(headers.starts_with("POST /api/v1/wallet-sync/transactions HTTP/1.1\r\n"));
             assert!(headers
                 .lines()
                 .any(|line| line.eq_ignore_ascii_case("api_key: secret")));
@@ -2462,7 +2486,7 @@ mod tests {
                 assert!(count > 0, "request must contain headers");
                 request.extend_from_slice(&buffer[..count]);
             }
-            assert!(request.starts_with(b"GET /api/v1/chain/spending-context HTTP/1.1\r\n"));
+            assert!(request.starts_with(b"GET /api/v1/wallet-sync/spending-context HTTP/1.1\r\n"));
             stream
                 .write_all(
                     b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 200\r\n\r\n{\"error\":",
@@ -2520,7 +2544,7 @@ mod tests {
         let handle = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let request = read_request_head(&mut stream);
-            assert!(request.starts_with(b"POST /api/v1/chain/spending-context HTTP/1.1\r\n"));
+            assert!(request.starts_with(b"POST /api/v1/wallet-sync/spending-context HTTP/1.1\r\n"));
             stream
                 .write_all(
                     b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 200\r\n\r\n{\"tip\":",
@@ -2554,7 +2578,7 @@ mod tests {
         let handle = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let request = read_request_head(&mut stream);
-            assert!(request.starts_with(b"POST /api/v1/chain/spending-context HTTP/1.1\r\n"));
+            assert!(request.starts_with(b"POST /api/v1/wallet-sync/spending-context HTTP/1.1\r\n"));
             // Close with most of the body unread and no answer.
             drop(stream);
         });

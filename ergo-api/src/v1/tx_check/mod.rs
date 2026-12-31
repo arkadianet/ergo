@@ -82,7 +82,6 @@ pub(crate) struct TxCheckState {
 pub(crate) fn tx_check_router(state: TxCheckState, governor: Arc<Governor>) -> Router {
     Router::new()
         .route("/api/v1/transactions/check", post(check))
-        .route("/api/v1/mempool/check", post(check))
         .route_layer(axum::middleware::from_fn_with_state(
             governor.state(RouteClass::Compute),
             governor_mw,
@@ -125,8 +124,7 @@ pub struct TxCheckBody {
 
 /// `POST /api/v1/transactions/check` — what is wrong with a transaction: all
 /// broken rules at once, and for a script that is false the conditions that
-/// are, with their values. Nothing is sent or kept. Also mounted at
-/// `POST /api/v1/mempool/check`.
+/// are, with their values. Nothing is sent or kept.
 #[utoipa::path(
     post, path = "/api/v1/transactions/check", tag = "transactions",
     params(TxCheckQuery),

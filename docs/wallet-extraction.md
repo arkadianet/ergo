@@ -126,7 +126,7 @@ empty pool or default consensus settings.
 The node lists each pool transaction in its own encoding. The received
 encoding may differ from it while the transaction id, signed bytes and box ids
 are the same, and the daemon derives pool inputs, outputs and ids from the
-parsed transactions. The daemon asks with `GET /api/v1/chain/spending-context`,
+parsed transactions. The daemon asks with `GET /api/v1/wallet-sync/spending-context`,
 which lists the whole pool, or answers HTTP 503 with the reason
 `spending_context_over_budget` when the context is over the 8 MiB response
 budget. The daemon reads that reason for at most two seconds. Only on that

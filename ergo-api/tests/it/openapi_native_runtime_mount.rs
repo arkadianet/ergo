@@ -25,10 +25,10 @@ use ergo_api::compat::NodeChainQuery;
 use ergo_api::emission::{EmissionInfoJson, EmissionSchedule, EmissionScriptsJson};
 use ergo_api::mining::{MiningApiError, NodeMining};
 use ergo_api::server::{
-    established_openapi_operations, legacy_rust_openapi, openapi_operations, router,
+    established_openapi_operations, native_openapi, openapi_operations, router,
     router_with_mempool, router_with_mempool_and_security,
-    router_with_mempool_and_security_and_inventory, rust_openapi, scala_openapi_operations,
-    v1_openapi_fragment, RouteOperation, ServerCtx,
+    router_with_mempool_and_security_and_inventory, scala_openapi_operations, RouteOperation,
+    ServerCtx,
 };
 use ergo_api::traits::{
     ChainParamsView, NodeAdmin, NodeReadState, NodeSubmit, NoopMempoolView, NoopNodeAdmin,
@@ -425,33 +425,23 @@ impl EmissionSchedule for StubEmission {
 
 // ----- route inventory -----
 
-/// The always-on native derive-mounted GET routes. The `mempool/*` reads moved
-/// to the v1 product router (`crate::v1::v1_router`) and are covered by
-/// `v1_mempool_routes` / `mempool_source_schema`.
+/// Reads that need nothing but the node's snapshot.
 const GET_ROUTES: &[&str] = &[
-    "/api/v1/info",
-    "/api/v1/identity",
-    "/api/v1/host",
-    "/api/v1/status",
-    "/api/v1/tip",
-    "/api/v1/sync",
-    "/api/v1/peers",
-    "/api/v1/health",
+    "/api/v1/node/info",
+    "/api/v1/node/host",
+    "/api/v1/node/sync",
+    "/api/v1/network/peers",
+    "/api/v1/events",
 ];
 
-/// `mempool/{submit,check}` are Overlap-O1 aliases owned by the v1 product
-/// router: they mount UNCONDITIONALLY and answer `409 submit_disabled` (not a
-/// 404) when no submit bridge is wired.
-const SUBMIT_ROUTES: &[&str] = &["/api/v1/mempool/submit", "/api/v1/mempool/check"];
+/// Mounted whatever is wired: without a submit bridge they answer
+/// `409 submit_disabled`, not 404.
+const SUBMIT_ROUTES: &[&str] = &["/api/v1/transactions/submit", "/api/v1/transactions/check"];
 const SHUTDOWN_ROUTE: &str = "/api/v1/node/shutdown";
-// Native, but gated on the Scala-compat chain reader (`compat`), which no
-// constructor in this file wires — so it is always absent here. The
-// wired-reachable + behavioural cases live in `difficulty_history_route.rs`.
-const DIFFICULTY_HISTORY_ROUTE: &str = "/api/v1/difficulty/history";
 
 // ----- helpers -----
 
-fn read() -> Arc<dyn NodeReadState> {
+pub(crate) fn read() -> Arc<dyn NodeReadState> {
     Arc::new(StubReadState)
 }
 
@@ -665,7 +655,7 @@ async fn probe_operation(app: &axum::Router, operation: &RouteOperation) -> Resp
 async fn canonical_family_inventories_are_bidirectional_and_fully_mounted() {
     let (app, inventory) =
         router_with_mempool_and_security_and_inventory(fully_wired_ctx(), Some(admin()), None);
-    let rust_documented = openapi_operations(&rust_openapi().expect("canonical RUST OpenAPI"));
+    let rust_documented = openapi_operations(&native_openapi().expect("canonical RUST OpenAPI"));
     let scala_documented = scala_openapi_operations();
     assert_eq!(inventory.rust, rust_documented);
     assert_eq!(inventory.scala, scala_documented);
@@ -709,8 +699,7 @@ async fn canonical_family_inventories_are_bidirectional_and_fully_mounted() {
     }
 
     let mut candidates = established_openapi_operations();
-    candidates.extend(openapi_operations(&legacy_rust_openapi()));
-    candidates.extend(openapi_operations(&v1_openapi_fragment()));
+    candidates.extend(openapi_operations(&native_openapi().unwrap()));
     for operation in candidates {
         let response = probe_operation(&app, &operation).await;
         let matched = response
@@ -789,7 +778,7 @@ async fn scala_blockchain_inventory_tracks_chain_capability() {
 }
 
 #[test]
-fn production_inventory_tracks_aliases_and_all_conditional_rust_routes() {
+fn only_the_storage_rent_routes_depend_on_the_wiring() {
     let (_, base) = router_with_mempool_and_security_and_inventory(ctx(None), None, None);
     let (_, full) =
         router_with_mempool_and_security_and_inventory(fully_wired_ctx(), Some(admin()), None);
@@ -800,13 +789,6 @@ fn production_inventory_tracks_aliases_and_all_conditional_rust_routes() {
         .cloned()
         .collect::<std::collections::BTreeSet<_>>();
     let expected = [
-        ("/api/v1/node/shutdown", "post"),
-        ("/api/v1/votes", "post"),
-        ("/api/v1/difficulty/history", "get"),
-        ("/api/v1/votes/history", "get"),
-        ("/api/v1/mining/minerStats", "get"),
-        ("/api/v1/indexer/status", "get"),
-        ("/api/v1/transactions/{txId}/detail", "get"),
         ("/blockchain/storageRent/eligibleAt/{height}", "get"),
         ("/blockchain/storageRent/maturesAt/{height}", "get"),
         ("/blockchain/storageRent/maturesInRange", "get"),
@@ -815,17 +797,6 @@ fn production_inventory_tracks_aliases_and_all_conditional_rust_routes() {
     .map(|(path, method)| ergo_api::server::RouteOperation::new(path, method))
     .collect();
     assert_eq!(conditionals, expected);
-
-    for (path, method) in [
-        ("/api/v1/mempool/submit", "post"),
-        ("/api/v1/mempool/check", "post"),
-        ("/api/v1/addresses/{address}/boxes", "get"),
-        ("/api/v1/addresses/{address}/unspent", "get"),
-    ] {
-        assert!(full
-            .rust
-            .contains(&ergo_api::server::RouteOperation::new(path, method)));
-    }
 }
 
 // ----- mount matrix -----
@@ -843,13 +814,8 @@ async fn runtime_mount_no_handles_mounts_only_unconditional_gets() {
     }
     assert_eq!(
         post(&app, SHUTDOWN_ROUTE, None).await.0,
-        StatusCode::NOT_FOUND,
-        "shutdown must 404 when no admin handle is wired",
-    );
-    assert_eq!(
-        get(&app, DIFFICULTY_HISTORY_ROUTE).await,
-        StatusCode::NOT_FOUND,
-        "difficulty/history must 404 when no chain reader is wired",
+        StatusCode::UNAUTHORIZED,
+        "shutdown needs the operator's key before anything else",
     );
 }
 
@@ -866,8 +832,8 @@ async fn runtime_mount_submit_wired_mounts_submit_and_check() {
     }
     assert_eq!(
         post(&app, SHUTDOWN_ROUTE, None).await.0,
-        StatusCode::NOT_FOUND,
-        "shutdown still 404 without an admin handle",
+        StatusCode::UNAUTHORIZED,
+        "shutdown needs a key without an admin handle too",
     );
 }
 
@@ -886,10 +852,10 @@ async fn runtime_mount_admin_wired_unconfigured_shutdown_denied() {
     let (status, body) = post(&app, SHUTDOWN_ROUTE, None).await;
     assert_eq!(
         status,
-        StatusCode::FORBIDDEN,
+        StatusCode::UNAUTHORIZED,
         "shutdown stays closed without a configured key"
     );
-    assert!(body.contains("api-key-not-configured"));
+    assert!(body.contains("unauthorized"));
 }
 
 #[tokio::test]
@@ -907,8 +873,8 @@ async fn runtime_mount_all_wired_gates_shutdown_on_api_key() {
     // Shutdown is admin + api_key gated.
     assert_eq!(
         post(&app, SHUTDOWN_ROUTE, None).await.0,
-        StatusCode::FORBIDDEN,
-        "shutdown 403 without api_key when security is wired",
+        StatusCode::UNAUTHORIZED,
+        "shutdown 401 without api_key when security is wired",
     );
     let (status, body) = post(&app, SHUTDOWN_ROUTE, Some("hello")).await;
     assert_eq!(
@@ -917,8 +883,8 @@ async fn runtime_mount_all_wired_gates_shutdown_on_api_key() {
         "shutdown 202 with a valid api_key"
     );
     assert_eq!(
-        body, "shutdown_requested",
-        "202 body is the literal shutdown_requested"
+        body, r#"{"status":"shutdown_requested"}"#,
+        "202 body says the shutdown was requested"
     );
 }
 
@@ -1013,7 +979,7 @@ async fn peers_connect_malformed_body_is_400() {
     assert_eq!(*recorder.connected.lock().unwrap(), None);
 }
 
-// ----- POST /api/v1/votes (admin-wired, api_key-gated operator write) -----
+// ----- POST /api/v1/voting/operator-votes (admin-wired, api_key-gated operator write) -----
 
 /// Admin that mirrors the production `set_voting_targets` shape: rejects when
 /// `mining` is off (MiningDisabled), rejects non-votable ids (NotVotable), else
@@ -1059,11 +1025,11 @@ fn voting_app(mining: bool) -> (axum::Router, Arc<RecordingVotingAdmin>) {
 #[tokio::test]
 async fn votes_post_is_api_key_gated_and_records_targets() {
     let (app, admin) = voting_app(true);
-    let body = "{\"votes\":[{\"parameterId\":3,\"target\":600000}]}";
-    // Auth-gated: no key → 403, the handler never runs.
+    let body = "{\"votes\":[{\"parameter_id\":3,\"target\":600000}]}";
+    // Auth-gated: no key → 401, the handler never runs.
     assert_eq!(
-        post_body(&app, "/api/v1/votes", None, body).await,
-        StatusCode::FORBIDDEN,
+        post_body(&app, "/api/v1/voting/operator-votes", None, body).await,
+        StatusCode::UNAUTHORIZED,
         "voting write must reject without the api_key",
     );
     assert!(
@@ -1072,7 +1038,7 @@ async fn votes_post_is_api_key_gated_and_records_targets() {
     );
     // With the key → 204 and the parsed targets reach the admin.
     assert_eq!(
-        post_body(&app, "/api/v1/votes", Some("hello"), body).await,
+        post_body(&app, "/api/v1/voting/operator-votes", Some("hello"), body).await,
         StatusCode::NO_CONTENT,
     );
     assert_eq!(*admin.last.lock().unwrap(), Some(vec![(3u8, 600_000i64)]));
@@ -1084,9 +1050,9 @@ async fn votes_post_mining_disabled_is_409() {
     assert_eq!(
         post_body(
             &app,
-            "/api/v1/votes",
+            "/api/v1/voting/operator-votes",
             Some("hello"),
-            "{\"votes\":[{\"parameterId\":3,\"target\":600000}]}",
+            "{\"votes\":[{\"parameter_id\":3,\"target\":600000}]}",
         )
         .await,
         StatusCode::CONFLICT,
@@ -1101,9 +1067,9 @@ async fn votes_post_non_votable_id_is_400() {
     assert_eq!(
         post_body(
             &app,
-            "/api/v1/votes",
+            "/api/v1/voting/operator-votes",
             Some("hello"),
-            "{\"votes\":[{\"parameterId\":123,\"target\":4}]}",
+            "{\"votes\":[{\"parameter_id\":123,\"target\":4}]}",
         )
         .await,
         StatusCode::BAD_REQUEST,
@@ -1115,7 +1081,7 @@ async fn votes_post_malformed_body_is_400() {
     let (app, _admin) = voting_app(true);
     for body in ["not json", "{}", "{\"votes\":\"x\"}"] {
         assert_eq!(
-            post_body(&app, "/api/v1/votes", Some("hello"), body).await,
+            post_body(&app, "/api/v1/voting/operator-votes", Some("hello"), body).await,
             StatusCode::BAD_REQUEST,
             "malformed body {body} must 400",
         );

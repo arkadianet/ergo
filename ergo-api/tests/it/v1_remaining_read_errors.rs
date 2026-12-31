@@ -161,7 +161,6 @@ enum Failure {
     Range,
     Transactions,
     Votes,
-    Interlinks,
     Miners,
     Corrupt,
 }
@@ -583,16 +582,6 @@ async fn stats_supply_store_read_failure_is_503_not_null_timestamps() {
     .await;
 }
 #[tokio::test]
-async fn light_headers_interlinks_store_read_failure_is_503_not_nipopow_unavailable() {
-    assert_error(
-        Failure::Interlinks,
-        "/api/v1/light/headers-interlinks?from_height=1",
-        StatusCode::SERVICE_UNAVAILABLE,
-        "chain_reader_unavailable",
-    )
-    .await;
-}
-#[tokio::test]
 async fn mining_miner_stats_store_read_failure_is_503_not_empty() {
     assert_error(
         Failure::Miners,
@@ -623,18 +612,14 @@ async fn tokens_by_id_indexer_read_failure_is_error_not_404() {
     .await;
 }
 #[tokio::test]
-async fn tokens_stats_indexer_read_failure_is_error_not_404() {
+async fn tokens_holders_indexer_read_failure_is_error_not_404() {
     assert_error(
         Failure::Votes,
-        "/api/v1/tokens/0000000000000000000000000000000000000000000000000000000000000001/stats",
+        "/api/v1/tokens/0000000000000000000000000000000000000000000000000000000000000001/holders",
         StatusCode::INTERNAL_SERVER_ERROR,
         "internal_error",
     )
     .await;
-}
-#[tokio::test]
-async fn stats_holders_indexer_read_failure_is_error_not_404() {
-    assert_error(Failure::Votes,"/api/v1/stats/holders?token_id=0000000000000000000000000000000000000000000000000000000000000001",StatusCode::INTERNAL_SERVER_ERROR,"internal_error").await;
 }
 
 #[tokio::test]
@@ -645,7 +630,6 @@ async fn remaining_chain_routes_corrupt_row_is_500() {
         "/api/v1/stats/fees?from_height=0&to_height=3",
         "/api/v1/stats/supply?from_height=0&to_height=3",
         "/api/v1/mining/miner-stats?window=3",
-        "/api/v1/light/headers-interlinks?from_height=1",
     ] {
         assert_error(
             Failure::Corrupt,
@@ -688,7 +672,7 @@ async fn mempool_input_indexer_read_failure_is_error_not_unresolved() {
 async fn boxes_unspent_template_indexer_read_failure_is_error_not_empty() {
     assert_error(
         Failure::Votes,
-        &format!("/api/v1/boxes/unspent/by-template/{}", id(1)),
+        &format!("/api/v1/boxes/by-template/{}?state=unspent", id(1)),
         StatusCode::INTERNAL_SERVER_ERROR,
         "internal_error",
     )
@@ -696,15 +680,6 @@ async fn boxes_unspent_template_indexer_read_failure_is_error_not_empty() {
 }
 
 // ----- oracle parity -----
-#[tokio::test]
-async fn legacy_votes_history_store_read_failure_stays_200_empty() {
-    let (status, body) = get(Failure::Votes, "/api/v1/votes/history").await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        body,
-        serde_json::json!({"epochLength":1024,"currentHeight":HEIGHT,"changes":[]})
-    );
-}
 #[tokio::test]
 async fn compat_chain_slice_store_read_failure_stays_best_effort() {
     let (status, body) = get(Failure::Range, "/blocks/chainSlice?fromHeight=0&toHeight=3").await;

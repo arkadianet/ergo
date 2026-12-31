@@ -136,7 +136,7 @@ const ROUTES: &[(&str, &str, &str, StatusCode)] = &[
     ("POST", "/api/v1/node/shutdown", "", StatusCode::ACCEPTED),
     (
         "POST",
-        "/api/v1/votes",
+        "/api/v1/voting/operator-votes",
         r#"{"votes":[]}"#,
         StatusCode::NO_CONTENT,
     ),
@@ -204,7 +204,7 @@ async fn public_routes_unconfigured_remain_available() {
         "/",
         "/info",
         "/blocks",
-        "/api/v1/votes",
+        "/api/v1/voting/votes",
         "/swagger",
         "/swagger/native",
     ] {
@@ -257,16 +257,22 @@ async fn privileged_mounts_unconfigured_deny_without_dispatch() {
                 .oneshot(request(method, path, &body, key))
                 .await
                 .unwrap();
-            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method} {path}");
+            let status = resp.status();
             let bytes = to_bytes(resp.into_body(), 16384).await.unwrap();
             let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(
-                json,
-                serde_json::json!({
-                    "error": 403, "reason": "api-key-not-configured", "detail": GUIDANCE,
-                }),
-                "{method} {path}"
-            );
+            if path.starts_with("/api/v1/") {
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
+                assert_eq!(json["error"]["reason"], "unauthorized", "{method} {path}");
+            } else {
+                assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
+                assert_eq!(
+                    json,
+                    serde_json::json!({
+                        "error": 403, "reason": "api-key-not-configured", "detail": GUIDANCE,
+                    }),
+                    "{method} {path}"
+                );
+            }
             assert_eq!(dispatch.calls(), 0, "{method} {path} must not dispatch");
         }
     }
@@ -281,16 +287,22 @@ async fn privileged_mounts_configured_wrong_or_missing_key_deny_without_dispatch
                 .oneshot(request(method, path, &body, key))
                 .await
                 .unwrap();
-            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method} {path}");
+            let status = resp.status();
             let bytes = to_bytes(resp.into_body(), 16384).await.unwrap();
             let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(
-                json,
-                serde_json::json!({
-                    "error": 403, "reason": "invalid.api-key", "detail": null,
-                }),
-                "{method} {path}"
-            );
+            if path.starts_with("/api/v1/") {
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
+                assert_eq!(json["error"]["reason"], "unauthorized", "{method} {path}");
+            } else {
+                assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
+                assert_eq!(
+                    json,
+                    serde_json::json!({
+                        "error": 403, "reason": "invalid.api-key", "detail": null,
+                    }),
+                    "{method} {path}"
+                );
+            }
             assert_eq!(dispatch.calls(), 0, "{method} {path} must not dispatch");
         }
     }

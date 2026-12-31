@@ -138,13 +138,13 @@ def check_example():
                  "/peers/connect", "/api/v1/wallet/addresses", "/api/v1/webhooks", "/api/v1/node/config",
                  "/api/v1/node/shutdown", "//metrics", "/x/../metrics", "/%6detrics"):
         check(f"{path} is refused", request(path, "127.0.0.3")[0], 403)
-    for path in ("/api/v1/host", "/api/v1/node/host", "/api/v1/diagnostics", "/api/v1/diagnostics/reorgs", "/api/v1/batch"):
+    for path in ("/api/v1/node/host", "/api/v1/diagnostics", "/api/v1/diagnostics/reorgs", "/api/v1/wallet-sync/tip"):
         check(f"{path} is refused", request(path, "127.0.0.3")[0], 403)
     routes = privileged_routes()
     check("the scope table was read", len(routes) > 100, True)
     reached = [route for route in routes if request(route[1], "127.0.0.3", method=route[0])[0] != 403]
     check(f"all {len(routes)} routes that need a key are refused", reached, [])
-    for path in ("/api/v1/node/status", "/api/v1/node/tip", "/api/v1/votes", "/api/v1/network/peers", "/blocks",
+    for path in ("/api/v1/node/sync", "/api/v1/node/info", "/api/v1/network/peers", "/blocks",
                  "/api/v1/chain/blocks", "/api/v1/transactions/x/status", "/api/v1/voting/votes"):
         check(f"{path} stays public", request(path, "127.0.0.3")[0], 200)
     check("a transaction can be sent", request("/api/v1/transactions/submit", "127.0.0.3", method="POST")[0], 200)
@@ -154,7 +154,7 @@ def check_example():
 
     result = statuses("/blocks/lastHeaders/10", "127.0.0.5", 20)
     check("a heavy burst is limited", (result[0], 429 in result), (200, True))
-    for index, path in enumerate(("/api/v1/prices", "/api/v1/transactions/simulate", "/api/v1/chain/blocks",
+    for index, path in enumerate(("/api/v1/boxes/storage-rent", "/api/v1/transactions/build", "/api/v1/chain/blocks",
                                   "/api/v1/mempool/transactions")):
         check(f"{path} is a heavy request", 429 in statuses(path, f"127.0.2.{index}", 10), True)
     check("the same client can still make light reads", request("/info", "127.0.0.5")[0], 200)
@@ -202,7 +202,7 @@ def busy_client():
         busy = pool.submit(hammer)
         seen = []
         while time.monotonic() < stop:
-            seen.append(request("/api/v1/node/tip", "127.0.1.6")[0])
+            seen.append(request("/api/v1/node/sync", "127.0.1.6")[0])
             time.sleep(0.5)
         busy.result()
     return set(seen) == {200}
@@ -221,7 +221,7 @@ def check_node(binary, work):
                     raise SystemExit(f"FAIL the node did not answer:\n{(work / 'node.log').read_text()[-4000:]}")
                 time.sleep(1)
             check("real node: /info", "appVersion" in json.loads(request("/info", "127.0.1.2")[1]), True)
-            check("real node: v1 status", request("/api/v1/node/status", "127.0.1.2")[0], 200)
+            check("real node: v1 sync", request("/api/v1/node/sync", "127.0.1.2")[0], 200)
             check("real node: dashboard", request("/", "127.0.1.2")[0], 200)
             result = statuses("/blocks/lastHeaders/10", "127.0.1.3", 20)
             check("real node: heavy burst is limited", (result[0], 429 in result), (200, True))

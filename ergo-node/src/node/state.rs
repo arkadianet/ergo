@@ -136,7 +136,7 @@ pub(crate) struct NodeState {
     // Built once per sync_tick; the API task reads via a lock-free
     // ArcSwap. Construction is bounded — see snapshot::build_snapshot.
     pub(super) snapshot_publisher: Option<SnapshotPublisher>,
-    // --- `/api/v1/identity` live-refresh slot ---
+    // --- `/api/v1/node/info` live-refresh slot ---
     // The action loop rebuilds `ApiIdentity` from `identity_inputs`
     // plus current store state whenever a bootstrap transition
     // (install_snapshot_state, apply_popow_proof) changes the

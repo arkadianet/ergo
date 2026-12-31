@@ -2,11 +2,11 @@
 
 These controls change service availability, request budgets and local peer
 administration. They do not change transaction/block validation or chain selection.
-The existing `/api/v1/node/health` and Scala-compatible routes retain their behavior.
+The Scala-compatible routes retain their behavior.
 
-## Startup, liveness and readiness
+## Liveness and readiness
 
-All three probes return a JSON report with `ready`, machine-readable `reasons`,
+Both probes return a JSON report with `ready`, machine-readable `reasons`,
 heartbeat/snapshot/tip ages and heights only for required dependencies. Success is HTTP 200;
 a failed check is HTTP 503. They are public and exempt from the request governor, so shared proxy budgets
 cannot turn supervision probes into HTTP 429 responses. GET/HEAD requests to
@@ -16,11 +16,10 @@ the configured allowlist.
 
 | Endpoint | Meaning |
 | --- | --- |
-| `GET /api/v1/node/startup` | The action loop started and has not stopped. |
 | `GET /api/v1/node/liveness` | The action loop's monotonic heartbeat remains fresh. Syncing is live. |
 | `GET /api/v1/node/readiness` | Heartbeat and runtime snapshot are fresh, headers/blocks are synchronized, state recovery has finished, the chain tip is recent, and no active runtime/storage fault is reported. |
 
-Use startup for startup probes, liveness for process supervision and readiness
+Use liveness for startup probes and process supervision, and readiness
 for removing a node from a load balancer during sync or stale-state conditions.
 Applies and snapshot rebuild/install operations below the 600-second stuck
 threshold remain live even with an old heartbeat. Idle stale loops and stuck

@@ -310,7 +310,7 @@ fn a_misspelt_field_is_noted() {
 
 #[tokio::test]
 async fn the_node_is_asked_within_the_limits_of_scripts() {
-    for path in ["/api/v1/transactions/check", "/api/v1/mempool/check"] {
+    for path in ["/api/v1/transactions/check"] {
         let stub = stub(Ok(()));
         let mut body = small();
         body["id"] = json!("cd".repeat(32));

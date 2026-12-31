@@ -274,7 +274,7 @@ export function onHide() {
 // Settings of the node change only with a restart, so its process answers once.
 const oncePerProcess = (name, read) => every(name, Infinity, state.info?.started_at_unix_ms, read);
 async function fetchIdentity() {
-  const id = await oncePerProcess('identity', api.identity);
+  const id = await oncePerProcess('identity', api.info);
   if (!id || id === state.identity) return;
   state.identity = id;
   renderIdentity();
@@ -396,10 +396,10 @@ function paintAlerts(guidance) {
   setText('[data-diagnostic-applied]', num(s?.best_full_block_height));
   setText('[data-diagnostic-peers]', num(s?.peer_count));
   const index = state._slow?.indexerHealth;
-  setText('[data-diagnostic-index]', index ? `${index.status === 'caughtUp' ? 'Ready' : index.status} · ${num(index.indexedHeight)} / ${num(index.fullHeight)} blocks` : 'Unavailable');
+  setText('[data-diagnostic-index]', index ? `${index.status === 'caught_up' ? 'Ready' : index.status} · ${num(index.indexed_height)} / ${num(index.full_height)} blocks` : 'Unavailable');
   const indexIssues = [];
-  if (index?.haltReason) indexIssues.push(`Index halt reason: ${index.haltReason}.`);
-  if (index?.repair?.pending) indexIssues.push(`Index repair in progress · ${num(index.repair.nextGi)} boxes processed.`);
+  if (index?.halt_reason) indexIssues.push(`Index halt reason: ${index.halt_reason}.`);
+  if (index?.repair?.pending) indexIssues.push(`Index repair in progress · ${num(index.repair.next_gi)} boxes processed.`);
   if (index?.repair?.skipped > 0) indexIssues.push(`Index repair skipped ${num(index.repair.skipped)} boxes. Review the indexer logs.`);
   setText('[data-diagnostic-index-issues]', indexIssues.join(' '));
   root.querySelector('[data-diagnostic-index-issues]').hidden = !indexIssues.length;
@@ -593,11 +593,9 @@ export async function onSlow() {
   if (miningOn) fetchOwnPk(true);
   const atTip = state.status?.sync_state === 'at_tip';
   const chain = chainVersion();
-  const [tip, position, sync, indexer, indexerHealth, mempool, recent, host, events, candidate, rewardAddr] =
+  const [sync, indexer, indexerHealth, mempool, recent, host, events, candidate, rewardAddr] =
     await Promise.all([
-      every('tip', atTip ? 30_000 : 3_000, chain, api.tip),
-      every('position', atTip ? 60_000 : 8_000, null, api.chainPosition),
-      api.sync(),
+      every('sync', atTip ? 30_000 : 3_000, chain, api.sync),
       api.indexedHeight(),
       api.indexerStatus(),
       every('mempool', 8_000, state.status?.mempool_size, api.mempoolSummary),
@@ -607,8 +605,8 @@ export async function onSlow() {
       miningOn ? api.miningCandidate() : null,
       miningOn ? oncePerProcess('reward', api.miningRewardAddress) : null,
     ]);
-  if (position) state.position = position;
-  if (tip) state.tip = tip;
+  const tip = sync;
+  if (sync) { state.position = sync.chain_position; state.tip = sync; }
   if (rewardAddr?.rewardAddress) state.miningReward = rewardAddr.rewardAddress;
   if (miningOn) state.miningWork = candidate;
   if (candidate?.ok && candidate.data) {
@@ -795,10 +793,10 @@ function renderBody() {
   const ih = slow.indexerHealth;
   if (ih?.status === 'halted' || ih?.repair?.pending || ih?.repair?.skipped > 0) {
     const { panel: p, body } = panel('Search index maintenance');
-    if (ih.status === 'halted') body.append(kv('Halted', ih.haltReason || 'Unknown reason', 'var(--red)'));
+    if (ih.status === 'halted') body.append(kv('Halted', ih.halt_reason || 'Unknown reason', 'var(--red)'));
     if (ih.repair?.pending) {
       const total = ih.totals?.boxes ?? 0;
-      const done = ih.repair.nextGi;
+      const done = ih.repair.next_gi;
       body.append(done != null && total > 0
         ? pipeRow('Repair', `${num(done)} / ${num(total)}`, done / total, 'var(--yellow)')
         : kv('Repair', 'Queued; clearing old entries', 'var(--yellow)'));
@@ -937,9 +935,9 @@ async function refreshChartData() {
       needSeries ? api.difficultyHistory(720) : null,
       api.poolHistogram(12, 3_600_000),
     ]);
-    if (series?.points?.length) {
+    if (series?.length) {
       charts.lastFetchHeight = tipH;
-      const pts = series.points;
+      const pts = series;
       // difficulty is a STRING on the wire because it can exceed 2^53 —
       // Number() here is a DELIBERATE approximate parse: charts are visual,
       // a sub-ppm rounding above 2^53 is invisible at pixel scale. Exact

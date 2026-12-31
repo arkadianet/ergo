@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 use utoipa::ToSchema;
 
 use ergo_rest_json::types::{
-    ScalaAdProofs, ScalaBlockSection, ScalaExtension, ScalaFullBlock, ScalaHeader, ScalaInput,
-    ScalaOutput, ScalaTransaction,
+    ScalaAdProofs, ScalaExtension, ScalaFullBlock, ScalaHeader, ScalaInput, ScalaOutput,
+    ScalaTransaction,
 };
 use ergo_ser::address::{encode_address_from_tree_bytes, encode_p2pk_from_pubkey, NetworkPrefix};
 use serde::Serialize;
@@ -21,7 +21,7 @@ use super::common::{confirmations, unix_ms_to_iso};
 
 /// Glossary-renamed header fields shared by the standalone header object,
 /// the full block, and a block summary (`serde(flatten)`ed into each).
-#[derive(Debug, Serialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct V1HeaderBase {
     pub header_id: String,
     pub height: u32,
@@ -55,7 +55,7 @@ pub struct V1Header {
 }
 
 /// One item of the `GET /chain/blocks` list — a block summary.
-#[derive(Debug, Serialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct V1BlockSummary {
     #[serde(flatten)]
     pub base: V1HeaderBase,
@@ -64,6 +64,9 @@ pub struct V1BlockSummary {
     /// First-deliverer peer — only known inside the near-tip live ring;
     /// `null` for any block outside it (documented capability gap).
     pub delivered_by: Option<String>,
+    /// Fee statistics of the block's transactions, for a block among the last
+    /// 32; `null` for an older one (see `/api/v1/stats/fees`).
+    pub fee_observation: Option<V1FeeObservation>,
 }
 
 /// Full block (`GET /chain/blocks/{header_id}`).
@@ -96,25 +99,6 @@ pub struct V1BlockAdProofs {
     pub header_id: String,
     pub proof_bytes: String,
     pub digest: String,
-    pub size_bytes: u32,
-}
-
-/// `GET /chain/modifiers/{modifier_id}` — v1 adds the explicit `kind`
-/// discriminant the untagged Scala `BlockSection` lacks.
-#[derive(Debug, Serialize, ToSchema)]
-#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
-pub enum V1Modifier {
-    Header(Box<V1Header>),
-    BlockTransactions(V1BlockTransactions),
-    Extension(V1Extension),
-    AdProofs(V1BlockAdProofs),
-}
-
-/// The block-transactions section as a modifier `data` payload.
-#[derive(Debug, Serialize, ToSchema)]
-pub struct V1BlockTransactions {
-    pub header_id: String,
-    pub transactions: Vec<V1BlockTx>,
     pub size_bytes: u32,
 }
 
@@ -350,36 +334,26 @@ pub(crate) fn block_summary_from_scala(
         size_bytes: fb.size,
         transaction_count: fb.block_transactions.transactions.len() as u32,
         delivered_by: None,
+        fee_observation: None,
     }
 }
 
-/// Wrap a Scala block section in the v1 tagged modifier.
-pub(crate) fn modifier_from_scala(
-    network: NetworkPrefix,
-    section: &ScalaBlockSection,
-    best_full_block_height: u32,
-) -> V1Modifier {
-    match section {
-        ScalaBlockSection::Header(h) => V1Modifier::Header(Box::new(header_from_scala(network, h))),
-        ScalaBlockSection::BlockTransactions(bt) => {
-            V1Modifier::BlockTransactions(V1BlockTransactions {
-                header_id: bt.header_id.clone(),
-                transactions: bt
-                    .transactions
-                    .iter()
-                    .map(|tx| block_tx_from_scala(network, tx, None, best_full_block_height))
-                    .collect(),
-                size_bytes: bt.size,
-            })
-        }
-        ScalaBlockSection::Extension(e) => V1Modifier::Extension(extension_from_scala(e)),
-        ScalaBlockSection::AdProofs(p) => V1Modifier::AdProofs(V1BlockAdProofs {
-            header_id: p.header_id.clone(),
-            proof_bytes: p.proof_bytes.clone(),
-            digest: p.digest.clone(),
-            size_bytes: p.size,
-        }),
-    }
+/// Fees paid in one block.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct V1FeeObservation {
+    pub transactions_size_bytes: u64,
+    pub fee_paying_transactions: u32,
+    pub fee_paying_size_bytes: u64,
+    pub fee_per_byte_median: Option<String>,
+}
+
+/// One block or header, with every header id this node knows at its height:
+/// the one on the best chain first, forks after it.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AtHeight<T> {
+    #[serde(flatten)]
+    pub record: T,
+    pub header_ids_at_height: Vec<String>,
 }
 
 #[cfg(test)]

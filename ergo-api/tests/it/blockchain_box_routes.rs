@@ -136,12 +136,19 @@ async fn token_holders_are_read_once_and_within_the_budget() {
     for route in [
         format!("/api/v1/tokens/{token}/holders"),
         format!("/api/v1/tokens/{token}/holders?limit=1"),
-        format!("/api/v1/stats/holders?token_id={token}"),
     ] {
         let (status, body) = json_get(app.clone(), &route).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["items"][0]["amount"], "15000");
-        assert!(body.to_string().contains(r#""scan_capped":true"#), "{body}");
+        assert_eq!(body["items"][0]["share_pct"], "100.0");
+        let meta = &body["meta"];
+        assert_eq!(meta["scan_capped"], true);
+        assert_eq!(meta["holder_count"], 1);
+        assert_eq!(meta["circulating_supply"], "15000");
+        assert_eq!(meta["box_count"], 9);
+        assert_eq!(meta["top10_share_pct"], "100.0");
+        assert!(meta["emission_amount"].is_string());
+        assert!(meta["gini"].is_string());
         assert_eq!(pages.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }
@@ -448,7 +455,7 @@ impl IndexerQuery for StoredBox {
         unimplemented!()
     }
     fn token_total_boxes(&self, _token_id: &TokenId) -> Result<u64, IndexerReadError> {
-        unimplemented!()
+        Ok(9)
     }
     fn health(&self) -> Result<IndexerHealthDto, IndexerReadError> {
         Ok(IndexerHealthDto {

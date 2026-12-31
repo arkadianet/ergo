@@ -82,6 +82,8 @@ pub struct V1Token {
 pub struct V1TokenHolder {
     pub address: String,
     pub amount: String,
+    /// Share of the supply the scan saw, in percent with one decimal.
+    pub share_pct: String,
 }
 
 /// Whole-result scalars for `tokens/{token_id}/holders`, carried under the
@@ -93,19 +95,18 @@ pub struct HoldersMeta {
     pub as_of_height: u64,
     pub scanned_boxes: u64,
     pub scan_capped: bool,
-}
-
-/// `tokens/{token_id}/stats` — bare object (not a collection). `box_count` is
-/// exact/cheap; `circulating_supply` / `holder_count` come from the same
-/// bounded scan as `/holders` and inherit its `scan_capped` honesty flag.
-#[derive(Debug, Serialize, ToSchema)]
-pub struct V1TokenStats {
-    pub token_id: String,
-    pub emission_amount: String,
-    pub circulating_supply: String,
+    /// Distinct addresses holding the token.
     pub holder_count: u64,
+    /// Sum of the amounts in unspent boxes.
+    pub circulating_supply: String,
+    /// Amount minted.
+    pub emission_amount: String,
+    /// Boxes that ever held the token, spent ones included.
     pub box_count: u64,
-    pub scan_capped: bool,
+    /// Share of the ten largest holders, in percent with one decimal.
+    pub top10_share_pct: String,
+    /// Gini coefficient of the distribution, with two decimals.
+    pub gini: String,
 }
 
 /// One confirmed/unconfirmed side of an `addresses/{address}/balance`. The

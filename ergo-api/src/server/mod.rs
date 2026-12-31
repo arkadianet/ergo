@@ -26,7 +26,7 @@ use axum::{
     extract::{MatchedPath, Request, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware::{from_fn, Next},
-    response::{IntoResponse, Response},
+    response::{IntoResponse, Redirect, Response},
     routing::{get, post},
     Json, Router,
 };
@@ -74,20 +74,17 @@ pub use http::HttpLimits;
 pub use services::ApiServices;
 
 pub use openapi::{
-    established_openapi_operations, legacy_rust_openapi, merge_openapi_checked,
-    native_openapi_yaml, openapi_operations, rust_openapi, rust_openapi_json, rust_openapi_yaml,
-    scala_openapi_operations, scala_openapi_yaml, v1_openapi_fragment, OpenApiMergeError,
-    RouteOperation,
+    established_openapi_operations, merge_openapi_checked, native_openapi, native_openapi_json,
+    native_openapi_yaml, openapi_operations, scala_openapi_operations, scala_openapi_yaml,
+    OpenApiMergeError, RouteOperation,
 };
-pub(crate) use openapi::{serialize_openapi_yaml, NativeOpenApi};
 pub use route_registry::ApiRouteInventory;
 pub(crate) use shared::{map_submit_error, submit_via_node};
 
 use assets::{
     components_css, dashboard_css, index, inter_variable_woff2, jetbrains_mono_woff2, js,
-    openapi_native_json, openapi_native_yaml, openapi_rust_json, openapi_rust_yaml,
-    openapi_scala_yaml, openapi_v1_json, openapi_v1_yaml_handler, openapi_yaml, swagger,
-    swagger_native, swagger_v1, tokens_css,
+    openapi_native_json, openapi_native_yaml, openapi_scala_yaml, openapi_yaml, swagger,
+    swagger_native, tokens_css,
 };
 use handlers::metrics_handler;
 
@@ -385,7 +382,7 @@ pub fn serve_on_with_mempool_and_security_and_hosts_and_wallet_moved(
 /// distinct state and DTOs.
 ///
 /// `submit` is optional. When `Some`, the submission routes
-/// (`POST /api/v1/mempool/{submit,check}`, `POST /transactions[/bytes]
+/// (`POST /transactions[/bytes]
 /// [/check[Bytes]]`, `POST /blocks`, plus
 /// `GET /api/v1/mempool/transactions/{tx_id}`) are mounted. `None`
 /// keeps the API read-only — in production the node always passes
@@ -817,7 +814,10 @@ fn router_with_mempool_and_security_and_inventory_and_wallet_moved(
         .route("/js/ws-client.js", get(|| async { js(JS_WS_CLIENT) }))
         .route("/swagger", get(swagger))
         .route("/swagger/native", get(swagger_native))
-        .route("/swagger/v1", get(swagger_v1))
+        .route(
+            "/swagger/v1",
+            get(|| async { Redirect::permanent("/swagger/native") }),
+        )
         .route(
             "/api-docs/openapi.yaml",
             get(move || openapi_yaml(allow_legacy_mining)),
@@ -826,36 +826,18 @@ fn router_with_mempool_and_security_and_inventory_and_wallet_moved(
             "/api-docs/openapi-scala.yaml",
             get(move || openapi_scala_yaml(allow_legacy_mining)),
         )
-        .route("/api-docs/openapi-rust.yaml", get(openapi_rust_yaml))
-        .route("/api-docs/openapi-rust.json", get(openapi_rust_json))
         .route("/api-docs/openapi-native.yaml", get(openapi_native_yaml))
         .route("/api-docs/openapi-native.json", get(openapi_native_json))
-        .route("/api-docs/openapi-v1.yaml", get(openapi_v1_yaml_handler))
-        .route("/api-docs/openapi-v1.json", get(openapi_v1_json))
+        .merge(former_documents())
         .route("/metrics", get(metrics_handler))
         .with_state(read.clone());
     let operator = route_registry::merge_family_router(
         operator,
         &mut inventory,
-        rust_api::legacy_router(read.clone()),
-    );
-
-    let operator = route_registry::merge_family_router(
-        operator,
-        &mut inventory,
-        rust_api::activity_router(read.clone(), security.clone()),
-    );
-
-    let operator = route_registry::merge_family_router(
-        operator,
-        &mut inventory,
         scala_api::admin_router(admin.clone(), security.clone()),
     );
-    let operator = route_registry::merge_family_router(
-        operator,
-        &mut inventory,
-        rust_api::admin_router(admin.clone(), security.clone()),
-    );
+    let operator =
+        route_registry::merge_family_router(operator, &mut inventory, rust_api::retired_router());
 
     let compat_limits = compat_limits::CompatLimits {
         governor: compat_governor.unwrap_or_else(|| {
@@ -886,11 +868,14 @@ fn router_with_mempool_and_security_and_inventory_and_wallet_moved(
             &mut inventory,
             compat_limits.apply(scala_api::indexer_router(state.clone())),
         );
-        route_registry::merge_family_router(
-            operator,
-            &mut inventory,
-            compat_limits.apply(rust_api::indexer_router(state)),
-        )
+        match state.chain_params {
+            Some(_) => route_registry::merge_family_router(
+                operator,
+                &mut inventory,
+                compat_limits.apply(rust_api::storage_rent_router(state)),
+            ),
+            None => operator,
+        }
     } else {
         operator
     };
@@ -925,12 +910,6 @@ fn router_with_mempool_and_security_and_inventory_and_wallet_moved(
         }
         None => operator,
     };
-    let assembled = route_registry::merge_family_router(
-        assembled,
-        &mut inventory,
-        rust_api::conditional_chain_router(v1_chain.clone(), network),
-    );
-
     let assembled = route_registry::merge_family_router(
         assembled,
         &mut inventory,
@@ -978,6 +957,7 @@ fn router_with_mempool_and_security_and_inventory_and_wallet_moved(
         mempool: v1_mempool,
         mempool_depth: v1_mempool_depth,
         emission: v1_emission,
+        chain_params,
         realtime: v1_realtime,
         resource_limits: resource_limits.clone(),
         network,
@@ -993,13 +973,11 @@ fn router_with_mempool_and_security_and_inventory_and_wallet_moved(
     // at the `Compute` class — the load-bearing anti-DoS control) and the
     // one v1 auth config (so `[api.script] require_api_key` can flip the group
     // to T1). Clone both before they move into the reads router / webhooks
-    // router below. The Scala oracle for `script/diff` is unconfigured here, so
-    // `diff` answers `oracle_unavailable` until a transport is wired.
+    // router below.
     let script_state = crate::v1::script::ScriptState {
         read: v1_script_read,
         chain: v1_script_chain,
         network,
-        oracle: None,
         config: script_config,
         compute: services.compute.clone(),
     };
@@ -1012,8 +990,6 @@ fn router_with_mempool_and_security_and_inventory_and_wallet_moved(
     // Mixed tiers over one `OperatorState`: T0 reads share the same
     // per-node governor (`CheapRead`); T1/T2 controls ride the v1 api-key gate
     // (`require_tier`), T2 (config-mutate) additionally loopback-preferred.
-    // `node/shutdown` is NOT on this router's T2 gate — it stays on the frozen
-    // compat admin mount (see the T2 note in `operator_router`).
     let v1_operator_state = crate::v1::OperatorState {
         blocking: v1_blocking,
         read: v1_op_read,
@@ -1023,12 +999,6 @@ fn router_with_mempool_and_security_and_inventory_and_wallet_moved(
         private_queue,
         network,
     };
-    // `POST /api/v1/batch` — a bounded read-only multiplexer over
-    // the SAME `chain/*`/`boxes/*`/`tokens/*`/`addresses/*`/`mempool/*`/
-    // `transactions/*`(reads)/`stats/*`/`diagnostics`/`light/*`/`protocols/*`
-    // handlers just mounted above, dispatched in-process (never HTTP-to-
-    // itself) through a second, restricted router built from the same
-    // `V1State` + the same shared per-node governor.
     let assembled = route_registry::merge_family_router(
         assembled,
         &mut inventory,
@@ -1137,6 +1107,21 @@ async fn answer_panic(req: Request, next: Next) -> Response {
         })),
     )
         .into_response()
+}
+
+/// The former parts of the native document lead to the whole one.
+fn former_documents<S: Clone + Send + Sync + 'static>() -> Router<S> {
+    ["rust", "v1"]
+        .into_iter()
+        .fold(Router::new(), |router, name| {
+            ["yaml", "json"].into_iter().fold(router, |router, kind| {
+                let whole = format!("/api-docs/openapi-native.{kind}");
+                router.route(
+                    &format!("/api-docs/openapi-{name}.{kind}"),
+                    get(move || async move { Redirect::permanent(&whole) }),
+                )
+            })
+        })
 }
 
 /// A path no route serves. The JSON body lets a caller tell an endpoint this
@@ -1278,7 +1263,7 @@ mod logging_tests {
             .finish();
         let request = Request::builder()
             .method("POST")
-            .uri("/api/v1/mempool/submit/wallet-seed?api_key=query-secret")
+            .uri("/api/v1/transactions/submit/wallet-seed?api_key=query-secret")
             .header("api_key", "header-secret")
             .body(Body::from("wallet-seed-and-full-transaction-payload"))
             .unwrap();

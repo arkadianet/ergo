@@ -99,7 +99,7 @@ fn mode_label_archive_default() {
 /// Pin the default-mode tuple that both the handshake construction
 /// at `run_inner()` and `ApiIdentity` source from `NodeConfig`. If
 /// any of these defaults drift, the wire `Mode` peer-feature and
-/// `/api/v1/identity` would silently disagree with downstream
+/// `/api/v1/node/info` would silently disagree with downstream
 /// expectations. This test makes the contract explicit so future
 /// changes break loudly.
 #[test]
@@ -300,7 +300,7 @@ fn build_api_identity_rejects_unreachable_combo() {
 }
 
 /// On a sentinel-active archive boot whose store carries the
-/// `BootstrapKind::Utxo` provenance marker, `/api/v1/identity`
+/// `BootstrapKind::Utxo` provenance marker, `/api/v1/node/info`
 /// reports the truthful effective state: `history_mode = Archive`
 /// (config-driven, mirrors the wire-handshake field) AND
 /// `utxo_bootstrap = true` (provenance), with the operator-

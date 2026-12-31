@@ -1,9 +1,8 @@
 //! `transactions/*` reads + submit. `GET /transactions/{tx_id}` unifies
 //! the confirmed (extra-index) and unconfirmed (mempool overlay) views behind
 //! one shape; `POST /transactions/{submit,check}` are the canonical submit
-//! paths (`mempool/{submit,check}` stays a documented alias, added by the
-//! mempool group). The tx-intelligence members (build / simulate /
-//! fee-estimate / status) are a separate group and are not here.
+//! paths. The tx-intelligence members (build / simulate / status) are a separate
+//! group and are not here.
 
 use std::collections::HashMap;
 
@@ -12,7 +11,7 @@ use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 
-use ergo_indexer_types::{IndexerQuery, IndexerStatus, TxId};
+use ergo_indexer_types::TxId;
 use ergo_primitives::digest::ModifierId;
 use ergo_ser::address::encode_address;
 use ergo_ser::address::NetworkPrefix;
@@ -58,9 +57,9 @@ fn invalid_tx_id() -> Response {
         (status = 200, description = "Transaction (confirmed or pooled)", body = V1Tx),
         (status = 400, description = "Malformed tx id", body = V1Error),
         (status = 404, description = "Unknown, confirmed or pooled", body = V1Error),
-        (status = 409, description = "Extra index disabled", body = V1Error),
+        (status = 409, description = "Extra index disabled, syncing or halted", body = V1Error),
         (status = 500, description = "Failed to assemble the transaction response; internal_error on read failure", body = V1Error),
-        (status = 503, description = "Extra index syncing/halted; overloaded (Retry-After: 1) or shutting_down", body = V1Error),
+        (status = 503, description = "Overloaded (Retry-After: 1) or shutting_down", body = V1Error),
         (status = 504, description = "Read timed out (timeout)", body = V1Error),
     ),
 )]
@@ -70,67 +69,21 @@ pub async fn tx_by_id(State(state): State<V1State>, Path(tx_id_hex): Path<String
     };
     let tx_id = TxId::from_bytes(raw);
 
-    let Some(indexer) = state.indexer.clone() else {
-        return v1_error(
-            Reason::IndexerDisabled,
-            "transaction reads require the extra index",
-            "start the node with [indexer] enabled = true",
-        );
-    };
-    match indexer.status() {
-        IndexerStatus::CaughtUp => {}
-        IndexerStatus::Syncing if state.indexing_the_tip(indexer.as_ref()) => {}
-        IndexerStatus::Migrating => {
-            return v1_error(
-                Reason::IndexerSyncing,
-                "the extra index is migrating",
-                "retry once GET /api/v1/indexer/status reports caught up",
-            )
-        }
-        IndexerStatus::Syncing => {
-            return v1_error(
-                Reason::IndexerSyncing,
-                "the extra index is still syncing",
-                "retry once GET /api/v1/indexer/status reports caught up",
-            )
-        }
-        IndexerStatus::Halted(reason) => {
-            return v1_error(
-                Reason::IndexerHalted,
-                "the extra index is halted",
-                format!("halt reason: {reason:?}"),
-            )
-        }
-    }
-
     state
         .blocking
         .clone()
         .run(ReadLane::Point, move || {
-            // Confirmed path: extra-index wins over a same-id pool entry.
-            let indexed_tx = match indexer.tx_by_id(&tx_id) {
-                Ok(value) => value,
-                Err(error) => return crate::v1::routes::indexer_read_failed(error),
+            // The index wins over a pool entry with the same id. What it holds
+            // is right also while it is still catching up.
+            let unopened = match indexed_tx(&state, &tx_id) {
+                Indexed::Answer(answer) => return answer,
+                Indexed::Absent => false,
+                Indexed::NotOpen => true,
             };
-            if let Some(itx) = indexed_tx {
-                let bstate = state.blockchain_state(&indexer);
-                return match build_indexed_tx_response(&bstate, &itx) {
-                    Ok(resp) => {
-                        let best = state.read.sync().best_full_block_height;
-                        Json(confirmed_tx(resp, best)).into_response()
-                    }
-                    Err(detail) => v1_error(
-                        Reason::InternalError,
-                        "failed to assemble the confirmed transaction",
-                        detail,
-                    ),
-                };
-            }
 
-            // Unconfirmed path: coherent single-snapshot pool read.
+            // Unconfirmed: one coherent snapshot of the pool.
             if let Some((bytes, pool_outputs)) = state.mempool.pool_tx_detail(&tx_id) {
-                return match unconfirmed_tx(&state, indexer.as_ref(), &tx_id, &bytes, &pool_outputs)
-                {
+                return match unconfirmed_tx(&state, &tx_id, &bytes, &pool_outputs) {
                     Ok(tx) => Json(tx).into_response(),
                     Err(detail) => v1_error(
                         Reason::InternalError,
@@ -140,6 +93,16 @@ pub async fn tx_by_id(State(state): State<V1State>, Path(tx_id_hex): Path<String
                 };
             }
 
+            // Not found counts only with an index that knows every block.
+            if let Err(unusable) = state.indexer() {
+                return *unusable;
+            }
+            // It opened since the lookup above, so that one says nothing.
+            if unopened {
+                if let Indexed::Answer(answer) = indexed_tx(&state, &tx_id) {
+                    return answer;
+                }
+            }
             if let Some(not_yet) = state.may_be_in_the_newest_block() {
                 return not_yet;
             }
@@ -295,9 +258,42 @@ fn v1box_unresolved(box_id_hex: String) -> V1Box {
     }
 }
 
+/// What the extra index says about a transaction.
+enum Indexed {
+    /// The transaction, or the error of reading it.
+    Answer(Response),
+    Absent,
+    /// There is no index, or its store is not open yet.
+    NotOpen,
+}
+
+fn indexed_tx(state: &V1State, tx_id: &TxId) -> Indexed {
+    let Some(indexer) = &state.indexer else {
+        return Indexed::NotOpen;
+    };
+    let tx = match indexer.tx_by_id(tx_id) {
+        Ok(Some(tx)) => tx,
+        Ok(None) => return Indexed::Absent,
+        Err(error) if error.is_store_unavailable() => return Indexed::NotOpen,
+        Err(error) => return Indexed::Answer(crate::v1::routes::indexer_read_failed(error)),
+    };
+    Indexed::Answer(
+        match build_indexed_tx_response(&state.blockchain_state(indexer), &tx) {
+            Ok(resp) => {
+                let best = state.read.sync().best_full_block_height;
+                Json(confirmed_tx(resp, best)).into_response()
+            }
+            Err(detail) => v1_error(
+                Reason::InternalError,
+                "failed to assemble the confirmed transaction",
+                detail,
+            ),
+        },
+    )
+}
+
 fn unconfirmed_tx(
     state: &V1State,
-    indexer: &dyn IndexerQuery,
     tx_id: &TxId,
     bytes: &[u8],
     pool_outputs: &HashMap<ergo_indexer_types::BoxId, ErgoBox>,
@@ -331,10 +327,17 @@ fn unconfirmed_tx(
         .iter()
         .map(|input| {
             let box_id_hex = hex::encode(input.box_id.as_bytes());
-            if let Some(b) = indexer.try_box_by_id(&input.box_id).map_err(|error| {
-                tracing::warn!(%error, "v1 indexer input read failed");
-                "the indexer store could not be read".to_string()
-            })? {
+            let indexed = match &state.indexer {
+                Some(indexer) => match indexer.try_box_by_id(&input.box_id) {
+                    Err(error) if !error.is_store_unavailable() => {
+                        tracing::warn!(%error, "v1 indexer input read failed");
+                        return Err("the indexer store could not be read".to_string());
+                    }
+                    found => found.ok().flatten(),
+                },
+                None => None,
+            };
+            if let Some(b) = indexed {
                 let resp = build_indexed_box_response(network, &b)?;
                 Ok(v1box_from_indexed(
                     resp,
@@ -375,8 +378,6 @@ fn unconfirmed_tx(
 // ----- POST /transactions/{submit,check} ---------------------------------
 
 /// `POST /api/v1/transactions/submit` — broadcast raw tx bytes into the pool.
-/// Also mounted at `POST /api/v1/mempool/submit` (Overlap O1 — same handler,
-/// documented alias, not a second implementation).
 #[utoipa::path(
     post, path = "/api/v1/transactions/submit", tag = "transactions",
     request_body = RawTransactionBytes,

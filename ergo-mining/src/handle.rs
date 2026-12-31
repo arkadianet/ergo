@@ -507,11 +507,11 @@ pub struct MiningHandle {
     /// Operator-configured on-chain voting targets, keyed by signed-i8
     /// parameter id (stored as `u8`). Empty by default (no voting); seeded from
     /// the `[voting]` config and updatable at runtime via the auth-gated
-    /// `POST /api/v1/votes` endpoint. The candidate builder reads a snapshot per
+    /// `POST /api/v1/voting/operator-votes` endpoint. The candidate builder reads a snapshot per
     /// build ([`MiningHandle::voting_targets`]) and reduces it to a
     /// `header.votes` triple through `select_candidate_votes`. The slot is a
     /// SHARED `Arc<RwLock<…>>`: boot hands the SAME lock to this handle, the
-    /// API read state (so `GET /api/v1/votes` reflects live edits), and the
+    /// API read state (so `GET /api/v1/voting/votes` reflects live edits), and the
     /// admin write path — so a runtime change is seen by all three at once.
     voting_targets: Arc<RwLock<std::collections::BTreeMap<u8, i64>>>,
     /// Operator-configured custom extension fields injected into every
@@ -1205,8 +1205,8 @@ impl MiningHandle {
 
     /// Share the operator's on-chain voting-targets slot with this handle.
     /// Boot creates ONE `Arc<RwLock<…>>` and hands the same lock here and to the
-    /// API read state + admin write path, so a runtime `POST /api/v1/votes`
-    /// edit is reflected in the candidate builder and `GET /api/v1/votes`
+    /// API read state + admin write path, so a runtime `POST /api/v1/voting/operator-votes`
+    /// edit is reflected in the candidate builder and `GET /api/v1/voting/votes`
     /// together. Builder-style; existing constructors default to an empty slot.
     pub fn with_voting_targets(
         mut self,

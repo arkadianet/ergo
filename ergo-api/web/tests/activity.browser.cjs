@@ -11,7 +11,7 @@ const root = path.resolve(__dirname, '..');
 const output = process.env.ACTIVITY_SCREENSHOT_DIR || fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'ergo-activity-'));
 const now = Date.now();
 let session = 'qa-session', fail = 0, delay = 0, badKey = false, requests = 0;
-const makeRecord = (seq, extra = {}) => ({seq:String(seq), unixMs:now - (90 - seq)*6000, level:'INFO', target:'ergo_node::node', message:'Node started', fields:{code:'node_started'}, truncated:false, ...extra});
+const makeRecord = (seq, extra = {}) => ({seq:String(seq), unix_ms:now - (90 - seq)*6000, level:'INFO', target:'ergo_node::node', message:'Node started', fields:{code:'node_started'}, truncated:false, ...extra});
 let records = [
   makeRecord(1, {level:'ERROR', target:'ergo_indexer', message:'Index repair requires attention', fields:{code:'index_repair', height:1865720, reason:'An expected entry could not be read'}}),
   ...Array.from({length:12}, (_,i)=>makeRecord(i+2, {level:'WARN', target:'ergo_p2p::delivery', message:'Peer request timed out; retry scheduled', fields:{code:'peer_timeout',peer:'192.0.2.14:9030',latency_ms:4000+i,attempt:i+1}})),
@@ -21,7 +21,7 @@ let records = [
   ...Array.from({length:45}, (_,i)=>makeRecord(17+i, {message: i%3 ? 'Peer connected' : 'Mining candidate prepared', target:i%3?'ergo_p2p':'ergo_mining', fields:i%3 ? {peer:`192.0.2.${i+20}:9030`} : {height:1865700+i,transactions:i+1}})),
 ];
 let status = {peer_count:14,sync_state:'at_tip', best_full_block_height:1865721,best_header_height:1865721,snapshot_age_ms:30,last_block_apply_error:{height:1865712,block_id:'ab'.repeat(32),reason:'Fixture validation rejection',age_ms:600000}};
-let indexer = {status:'halted',indexedHeight:1865720,fullHeight:1865721,haltReason:'Fixture index read failed'};
+let indexer = {status:'halted',indexed_height:1865720,full_height:1865721,halt_reason:'Fixture index read failed'};
 const server = http.createServer(async (req,res)=>{
   const u = new URL(req.url,'http://127.0.0.1');
   function json(data,code=200){res.writeHead(code,{'content-type':'application/json','cache-control':'no-store'});res.end(JSON.stringify(data));}
@@ -30,17 +30,17 @@ const server = http.createServer(async (req,res)=>{
     requests++;
     const snapshot = records.slice(), oldSession=session, requestedKey=req.headers.api_key;
     if(delay) await new Promise(r=>setTimeout(r,delay));
-    if(badKey||requestedKey!=='fixture-key') return json({reason:'invalid.api-key'},403);
-    if(fail) return json({reason:'fixture-unavailable'},fail);
+    if(badKey||requestedKey!=='fixture-key') return json({error:{reason:'unauthorized'}},401);
+    if(fail) return json({error:{reason:'state_unavailable'}},fail);
     const reset = u.searchParams.has('session') && u.searchParams.get('session')!==oldSession;
     const since = reset ? 0n : BigInt(u.searchParams.get('since')||'0');
     const after = snapshot.filter(r=>BigInt(r.seq)>since); const result=after.slice(0,256);
-    return json({sessionId:oldSession,oldestSeq:snapshot[0]?.seq||'0',latestSeq:snapshot.at(-1)?.seq||'0',nextSeq:result.at(-1)?.seq||String(since),reset,gap:false,hasMore:after.length>256,capacity:2048,byteCapacity:4194304,retained:snapshot.length,droppedTotal:'0',records:result});
+    return json({session_id:oldSession,oldest_seq:snapshot[0]?.seq||'0',latest_seq:snapshot.at(-1)?.seq||'0',next_seq:result.at(-1)?.seq||String(since),reset,gap:false,has_more:after.length>256,capacity:2048,byte_capacity:4194304,retained:snapshot.length,dropped_total:'0',items:result});
   }
-  if(u.pathname==='/api/v1/status') return json(status);
-  if(u.pathname==='/api/v1/info') return json({network:'mainnet',version:'0.9.0',started_at_unix_ms:now-500000,target_block_interval_ms:120000});
-  if(u.pathname==='/api/v1/indexer/status') return indexer ? json(indexer) : json({},503);
-  if(u.pathname==='/wallet/status') return req.headers.api_key==='fixture-key'?json({isInitialized:false,isUnlocked:false}):json({reason:'invalid.api-key'},403);
+  if(u.pathname==='/api/v1/node/sync') return json(status);
+  if(u.pathname==='/api/v1/node/info') return json({network:'mainnet',version:'0.9.0',started_at_unix_ms:now-500000,target_block_interval_ms:120000});
+  if(u.pathname==='/api/v1/indexer/status') return indexer ? json(indexer) : json({error:{reason:'indexer_disabled'}},409);
+  if(u.pathname==='/wallet/status') return req.headers.api_key==='fixture-key'?json({isInitialized:false,isUnlocked:false}):json({error:{reason:'unauthorized'}},401);
   if(u.pathname.startsWith('/api/')||u.pathname.startsWith('/wallet/')) return json({},404);
   const file=path.resolve(root,u.pathname==='/'?'index.html':'.'+u.pathname);
   if(!file.startsWith(root+path.sep)||!fs.existsSync(file))return json({},404);

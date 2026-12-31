@@ -366,6 +366,7 @@ fn app(deps: Deps) -> Router {
         e
     });
     let state = V1State {
+        chain_params: None,
         blocking: ergo_api::v1::BlockingReads::new(Default::default()).unwrap(),
         read,
         chain,
@@ -407,124 +408,6 @@ fn reason(v: &serde_json::Value) -> &str {
 
 // ===== light/* ============================================================
 
-#[tokio::test]
-async fn light_status_advertises_caps_and_flags() {
-    let (status, body) = get(Deps::default(), "/api/v1/light/status").await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["nipopow_bootstrap"], true);
-    assert_eq!(body["serves_bootstrap_proof"], true);
-    assert_eq!(body["serves_membership_proof"], true);
-    assert_eq!(body["interlinks_available"], true);
-    assert_eq!(body["max_proof_m"], 100);
-    assert_eq!(body["max_proof_k"], 100);
-}
-
-#[tokio::test]
-async fn light_bootstrap_proof_returns_snake_case_proof() {
-    let deps = Deps {
-        chain: Some(StubChain {
-            proof: Some(Ok(ScalaNipopowProof {
-                m: 6,
-                k: 6,
-                prefix: vec![scala_popow_header(1)],
-                suffix_head: scala_popow_header(2),
-                suffix_tail: vec![scala_header(3)],
-                continuous: true,
-            })),
-            ..StubChain::default()
-        }),
-        ..Deps::default()
-    };
-    let (status, body) = get(deps, "/api/v1/light/bootstrap-proof?m=6&k=6").await;
-    assert_eq!(status, StatusCode::OK);
-    // snake_case field names, prefix/suffix_head/suffix/params.
-    assert_eq!(body["prefix"][0]["header"]["header_id"], id(1));
-    assert!(body["prefix"][0]["interlinks"].is_array());
-    assert!(body["prefix"][0]["interlinks_proof"]["indices"].is_array());
-    // Odd-trailing empty sibling surfaces as null (not "").
-    assert!(body["prefix"][0]["interlinks_proof"]["proofs"][1]["digest"].is_null());
-    assert_eq!(body["suffix_head"]["header"]["header_id"], id(2));
-    assert_eq!(body["suffix"][0]["header_id"], id(3));
-    assert_eq!(body["params"]["m"], 6);
-    assert_eq!(body["params"]["k"], 6);
-}
-
-#[tokio::test]
-async fn light_bootstrap_proof_pruned_is_nipopow_unavailable() {
-    // Default StubChain: prover Err path (pruned / no extension data).
-    let (status, body) = get(Deps::default(), "/api/v1/light/bootstrap-proof").await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(reason(&body), "nipopow_unavailable");
-}
-
-#[tokio::test]
-async fn light_bootstrap_proof_out_of_range_m_is_invalid_params() {
-    let (status, body) = get(Deps::default(), "/api/v1/light/bootstrap-proof?m=0").await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(reason(&body), "invalid_params");
-    let (status, _) = get(Deps::default(), "/api/v1/light/bootstrap-proof?m=101").await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-}
-
-#[tokio::test]
-async fn light_headers_interlinks_pages_popow_headers() {
-    let deps = Deps {
-        chain: Some(StubChain {
-            popow_headers: true,
-            ..StubChain::default()
-        }),
-        ..Deps::default()
-    };
-    let (status, body) = get(
-        deps,
-        "/api/v1/light/headers-interlinks?from_height=1&limit=3",
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["items"].as_array().unwrap().len(), 3);
-    assert_eq!(body["items"][0]["header"]["header_id"], id(1));
-    assert!(body["items"][0]["interlinks_proof"]["proofs"].is_array());
-    assert_eq!(body["page"]["limit"], 3);
-    assert_eq!(body["page"]["has_more"], true);
-    assert!(body["page"]["next_cursor"].is_string());
-}
-
-#[tokio::test]
-async fn light_headers_interlinks_requires_from_height() {
-    let (status, body) = get(Deps::default(), "/api/v1/light/headers-interlinks").await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(reason(&body), "invalid_params");
-}
-
-#[tokio::test]
-async fn light_membership_proof_dual_mount_matches_chain_proof() {
-    let deps = Deps {
-        chain: Some(StubChain {
-            merkle: true,
-            ..StubChain::default()
-        }),
-        ..Deps::default()
-    };
-    let uri = format!(
-        "/api/v1/light/membership-proof?header_id={}&tx_id={}",
-        id(5),
-        id(42)
-    );
-    let (status, body) = get(deps, &uri).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["tx_id"], id(42));
-    assert_eq!(body["levels"][0]["sibling"], "11");
-    assert_eq!(body["levels"][0]["side"], "left");
-    assert_eq!(body["levels"][1]["side"], "right");
-}
-
-#[tokio::test]
-async fn light_membership_proof_requires_both_ids() {
-    let (status, body) = get(Deps::default(), "/api/v1/light/membership-proof").await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(reason(&body), "invalid_params");
-}
-
 // ===== stats/* ============================================================
 
 #[tokio::test]
@@ -559,14 +442,14 @@ async fn stats_supply_without_emission_is_state_unavailable() {
 }
 
 #[tokio::test]
-async fn stats_emission_schedule_projects_forward() {
+async fn stats_supply_projects_forward() {
     let deps = Deps {
         emission: true,
         ..Deps::default()
     };
     let (status, body) = get(
         deps,
-        "/api/v1/stats/emission-schedule?from_height=100&to_height=104&step=2",
+        "/api/v1/stats/supply?from_height=100&to_height=104&step=2",
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -574,12 +457,14 @@ async fn stats_emission_schedule_projects_forward() {
     assert_eq!(items.len(), 3); // 100, 102, 104
     assert_eq!(items[0]["height"], 100);
     assert_eq!(items[1]["height"], 102);
-    // Projected: no timestamps.
-    assert!(items[0]["timestamp_unix_ms"].is_null());
+    // The tip of this node is at 100: what follows is the schedule's.
+    assert_eq!(items[0]["projected"], false);
+    assert_eq!(items[1]["projected"], true);
+    assert!(items[1]["timestamp_unix_ms"].is_null());
 }
 
 #[tokio::test]
-async fn stats_emission_schedule_cursor_round_trips() {
+async fn stats_supply_cursor_round_trips() {
     let deps = || Deps {
         emission: true,
         ..Deps::default()
@@ -587,7 +472,7 @@ async fn stats_emission_schedule_cursor_round_trips() {
     // Page 1: limit 2 of the 100..=104 step-2 walk → 100, 102 + a cursor.
     let (status, body) = get(
         deps(),
-        "/api/v1/stats/emission-schedule?from_height=100&to_height=104&step=2&limit=2",
+        "/api/v1/stats/supply?from_height=100&to_height=104&step=2&limit=2",
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -596,7 +481,7 @@ async fn stats_emission_schedule_cursor_round_trips() {
     let cur = body["page"]["next_cursor"].as_str().unwrap().to_string();
 
     // Page 2: the handler's own cursor round-trips (supersedes from_height).
-    let uri = format!("/api/v1/stats/emission-schedule?to_height=104&step=2&limit=2&cursor={cur}");
+    let uri = format!("/api/v1/stats/supply?to_height=104&step=2&limit=2&cursor={cur}");
     let (status, body) = get(deps(), &uri).await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
     let items = body["items"].as_array().unwrap();
@@ -607,7 +492,7 @@ async fn stats_emission_schedule_cursor_round_trips() {
 }
 
 #[tokio::test]
-async fn stats_emission_schedule_saturated_walk_terminates_without_duplicates() {
+async fn stats_supply_saturated_walk_terminates_without_duplicates() {
     let deps = Deps {
         emission: true,
         ..Deps::default()
@@ -616,7 +501,7 @@ async fn stats_emission_schedule_saturated_walk_terminates_without_duplicates() 
     // cursor that never terminates.
     let (status, body) = get(
         deps,
-        "/api/v1/stats/emission-schedule?from_height=4294967290&to_height=4294967295&step=3&limit=50",
+        "/api/v1/stats/supply?from_height=4294967290&to_height=4294967295&step=3&limit=50",
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -626,20 +511,9 @@ async fn stats_emission_schedule_saturated_walk_terminates_without_duplicates() 
         .iter()
         .map(|i| i["height"].as_u64().unwrap())
         .collect();
-    assert_eq!(heights, vec![4294967290, 4294967293, 4294967295]);
+    assert_eq!(heights, vec![4294967290, 4294967293]);
     assert_eq!(body["page"]["has_more"], serde_json::json!(false));
     assert!(body["page"]["next_cursor"].is_null());
-}
-
-#[tokio::test]
-async fn stats_emission_schedule_requires_to_height() {
-    let deps = Deps {
-        emission: true,
-        ..Deps::default()
-    };
-    let (status, body) = get(deps, "/api/v1/stats/emission-schedule?from_height=1").await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(reason(&body), "invalid_params");
 }
 
 #[tokio::test]
@@ -666,51 +540,17 @@ async fn stats_difficulty_series_shape_with_hashrate() {
     assert_eq!(items[0]["hashrate"], "10000");
 }
 
-#[tokio::test]
-async fn stats_mempool_depth_serves_current_point_on_fresh_node() {
-    let (status, body) = get(Deps::default(), "/api/v1/stats/mempool-depth").await;
-    assert_eq!(status, StatusCode::OK);
-    let items = body["items"].as_array().unwrap();
-    assert_eq!(items.len(), 1);
-    assert!(items[0]["timestamp_unix_ms"].is_number());
-    assert!(items[0]["min_fee_per_byte"].is_string());
-    assert_eq!(body["page"]["has_more"], false);
-}
-
-#[tokio::test]
-async fn stats_holders_without_indexer_is_indexer_disabled() {
-    let uri = format!("/api/v1/stats/holders?token_id={}", id(9));
-    let (status, body) = get(Deps::default(), &uri).await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(reason(&body), "indexer_disabled");
-}
-
 // ===== diagnostics ========================================================
 
 #[tokio::test]
-async fn diagnostics_composite_has_all_five_signals() {
+async fn diagnostics_composite_has_every_signal() {
     let (status, body) = get(Deps::default(), "/api/v1/diagnostics").await;
     assert_eq!(status, StatusCode::OK);
     assert!(body["verdict"].is_string());
-    for k in [
-        "chain_position",
-        "fork_risk",
-        "tip_health",
-        "peer_quality",
-        "candidate_build",
-    ] {
+    for k in ["chain_position", "fork_risk", "tip_health", "peer_quality"] {
         assert!(body[k].is_object(), "missing signal {k}");
     }
     assert!(body["generated_at_unix_ms"].is_number());
-}
-
-#[tokio::test]
-async fn diagnostics_chain_position_isolated_with_no_peers() {
-    let (status, body) = get(Deps::default(), "/api/v1/diagnostics/chain-position").await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["status"], "isolated");
-    assert_eq!(body["self_full_height"], SELF_HEIGHT);
-    assert!(body["max_peer_height"].is_null());
 }
 
 #[tokio::test]
@@ -737,8 +577,9 @@ async fn diagnostics_chain_position_ahead_suspicious_is_the_lone_fork_tell() {
         read: Some(read),
         ..Deps::default()
     };
-    let (status, body) = get(deps, "/api/v1/diagnostics/chain-position").await;
+    let (status, body) = get(deps, "/api/v1/diagnostics").await;
     assert_eq!(status, StatusCode::OK);
+    let body = &body["chain_position"];
     assert_eq!(body["status"], "ahead_suspicious");
     assert_eq!(body["lead"], 10);
     assert_eq!(body["max_peer_height"], 90);
@@ -766,8 +607,9 @@ async fn diagnostics_fork_risk_forking_when_mining_and_ahead() {
         read: Some(read),
         ..Deps::default()
     };
-    let (status, body) = get(deps, "/api/v1/diagnostics/fork-risk").await;
+    let (status, body) = get(deps, "/api/v1/diagnostics").await;
     assert_eq!(status, StatusCode::OK);
+    let body = &body["fork_risk"];
     assert_eq!(body["lone_producer"], true);
     assert_eq!(body["status"], "forking");
     // self_mined_fraction is honestly null (reward pk not at the API layer).
@@ -785,8 +627,9 @@ async fn diagnostics_tip_health_stuck_when_gap_and_stale() {
         read: Some(read),
         ..Deps::default()
     };
-    let (status, body) = get(deps, "/api/v1/diagnostics/tip-health").await;
+    let (status, body) = get(deps, "/api/v1/diagnostics").await;
     assert_eq!(status, StatusCode::OK);
+    let body = &body["tip_health"];
     assert_eq!(body["status"], "stuck");
     assert_eq!(body["gap"], 5);
     assert_eq!(body["stall_threshold_ms"], 120_000);
@@ -809,22 +652,13 @@ async fn diagnostics_peer_quality_thin_below_outbound_floor() {
         read: Some(read),
         ..Deps::default()
     };
-    let (status, body) = get(deps, "/api/v1/diagnostics/peer-quality").await;
+    let (status, body) = get(deps, "/api/v1/diagnostics").await;
     assert_eq!(status, StatusCode::OK);
+    let body = &body["peer_quality"];
     assert_eq!(body["summary"]["status"], "thin");
     assert_eq!(body["summary"]["min_outbound_healthy"], false);
     assert!(body["summary"]["banned_count"].is_null());
     assert!(body["worst_peers"].is_array());
-}
-
-#[tokio::test]
-async fn diagnostics_candidate_build_disabled_when_not_mining() {
-    let (status, body) = get(Deps::default(), "/api/v1/diagnostics/candidate-build").await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["status"], "disabled");
-    assert_eq!(body["mining_enabled"], false);
-    assert_eq!(body["builds_sampled"], 0);
-    assert!(body["last_build_ms"].is_null());
 }
 
 #[tokio::test]
@@ -852,4 +686,22 @@ async fn stats_fees_series_shape() {
     assert!(items[0]["fee_per_byte_p10"].is_string());
     assert!(items[0]["fee_per_byte_p90"].is_string());
     assert!(items[0]["min_fee"].is_string());
+}
+
+#[tokio::test]
+async fn stats_supply_refuses_contradicting_queries() {
+    for (query, expected) in [
+        ("step=0", "invalid_params"),
+        ("step=2&resolution=day", "invalid_params"),
+        ("from_height=9&to_height=3", "invalid_range"),
+        ("until=3", "invalid_params"),
+    ] {
+        let deps = Deps {
+            emission: true,
+            ..Deps::default()
+        };
+        let (status, body) = get(deps, &format!("/api/v1/stats/supply?{query}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+        assert_eq!(reason(&body), expected, "{query}");
+    }
 }

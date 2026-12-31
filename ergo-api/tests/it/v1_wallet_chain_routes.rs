@@ -415,12 +415,12 @@ async fn all_wallet_chain_routes_return_protocol_shapes() {
     let app = app(Some(chain));
     let key = std::str::from_utf8(KEY).expect("utf8 key");
 
-    let (status, body) = get(app.clone(), "/api/v1/chain/tip", Some(key)).await;
+    let (status, body) = get(app.clone(), "/api/v1/wallet-sync/tip", Some(key)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["height"], 10);
     assert_eq!(body["headerId"], "a".repeat(64));
 
-    let (status, body) = get(app.clone(), "/api/v1/chain/snapshot", Some(key)).await;
+    let (status, body) = get(app.clone(), "/api/v1/wallet-sync/snapshot", Some(key)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["snapshotId"], "a".repeat(64));
     assert_eq!(body["headers"][0]["headerBytes"], "0a0b");
@@ -431,7 +431,7 @@ async fn all_wallet_chain_routes_return_protocol_shapes() {
     let (status, body) = get(
         app.clone(),
         &format!(
-            "/api/v1/chain/blocks-since?height=10&id={}&limit=1",
+            "/api/v1/wallet-sync/blocks-since?height=10&id={}&limit=1",
             "a".repeat(64)
         ),
         Some(key),
@@ -445,7 +445,7 @@ async fn all_wallet_chain_routes_return_protocol_shapes() {
     let (status, body) = get(
         app.clone(),
         &format!(
-            "/api/v1/chain/boxes/{}?tip={}",
+            "/api/v1/wallet-sync/boxes/{}?tip={}",
             "1".repeat(64),
             "a".repeat(64)
         ),
@@ -460,7 +460,7 @@ async fn all_wallet_chain_routes_return_protocol_shapes() {
     let (status, body) = send(
         app,
         Method::POST,
-        "/api/v1/chain/transactions",
+        "/api/v1/wallet-sync/transactions",
         Body::from(r#"{"transaction":"00ff"}"#),
         Some(key),
     )
@@ -475,19 +475,27 @@ async fn wallet_chain_routes_require_the_v1_api_key() {
     let (chain, _) = fake(Mode::Good);
     let app = app(Some(chain));
     let cases = [
-        (Method::GET, "/api/v1/chain/tip", Body::empty()),
-        (Method::GET, "/api/v1/chain/snapshot", Body::empty()),
-        (Method::GET, "/api/v1/chain/spending-context", Body::empty()),
+        (Method::GET, "/api/v1/wallet-sync/tip", Body::empty()),
+        (Method::GET, "/api/v1/wallet-sync/snapshot", Body::empty()),
+        (
+            Method::GET,
+            "/api/v1/wallet-sync/spending-context",
+            Body::empty(),
+        ),
         (
             Method::POST,
-            "/api/v1/chain/spending-context",
+            "/api/v1/wallet-sync/spending-context",
             Body::from("{}"),
         ),
-        (Method::GET, "/api/v1/chain/wallet-blocks/1", Body::empty()),
+        (
+            Method::GET,
+            "/api/v1/wallet-sync/wallet-blocks/1",
+            Body::empty(),
+        ),
         (
             Method::GET,
             &format!(
-                "/api/v1/chain/blocks-since?height=0&id={}&limit=1",
+                "/api/v1/wallet-sync/blocks-since?height=0&id={}&limit=1",
                 "0".repeat(64)
             ),
             Body::empty(),
@@ -495,7 +503,7 @@ async fn wallet_chain_routes_require_the_v1_api_key() {
         (
             Method::GET,
             &format!(
-                "/api/v1/chain/boxes/{}?tip={}",
+                "/api/v1/wallet-sync/boxes/{}?tip={}",
                 "1".repeat(64),
                 "a".repeat(64)
             ),
@@ -503,12 +511,12 @@ async fn wallet_chain_routes_require_the_v1_api_key() {
         ),
         (
             Method::POST,
-            "/api/v1/chain/transactions",
+            "/api/v1/wallet-sync/transactions",
             Body::from(r#"{"transaction":"00"}"#),
         ),
         (
             Method::POST,
-            "/api/v1/chain/admission",
+            "/api/v1/wallet-sync/admission",
             Body::from("{malformed private transaction"),
         ),
     ];
@@ -556,24 +564,24 @@ async fn wallet_chain_routes_accept_only_wallet_or_admin_scoped_credentials() {
         security.clone(),
     );
     let cases = [
-        (Method::GET, "/api/v1/chain/tip".to_string()),
-        (Method::GET, "/api/v1/chain/snapshot".to_string()),
+        (Method::GET, "/api/v1/wallet-sync/tip".to_string()),
+        (Method::GET, "/api/v1/wallet-sync/snapshot".to_string()),
         (
             Method::GET,
             format!(
-                "/api/v1/chain/blocks-since?height=10&id={}&limit=1",
+                "/api/v1/wallet-sync/blocks-since?height=10&id={}&limit=1",
                 "a".repeat(64)
             ),
         ),
         (
             Method::GET,
             format!(
-                "/api/v1/chain/boxes/{}?tip={}",
+                "/api/v1/wallet-sync/boxes/{}?tip={}",
                 "1".repeat(64),
                 "a".repeat(64)
             ),
         ),
-        (Method::POST, "/api/v1/chain/transactions".to_string()),
+        (Method::POST, "/api/v1/wallet-sync/transactions".to_string()),
     ];
     for scope in scopes {
         let key = format!("{scope:?}");
@@ -607,7 +615,7 @@ async fn wallet_chain_routes_accept_only_wallet_or_admin_scoped_credentials() {
     }
     security.revoke_credential("Wallet").unwrap();
     calls.lock().unwrap().clear();
-    let (status, _) = get(app, "/api/v1/chain/tip", Some("Wallet")).await;
+    let (status, _) = get(app, "/api/v1/wallet-sync/tip", Some("Wallet")).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert!(calls.lock().unwrap().is_empty());
 }
@@ -616,7 +624,7 @@ async fn wallet_chain_routes_accept_only_wallet_or_admin_scoped_credentials() {
 async fn semantic_chain_errors_map_to_v1_statuses() {
     let key = std::str::from_utf8(KEY).expect("utf8 key");
     let (chain, _) = fake(Mode::Stale);
-    let (status, body) = get(app(Some(chain)), "/api/v1/chain/tip", Some(key)).await;
+    let (status, body) = get(app(Some(chain)), "/api/v1/wallet-sync/tip", Some(key)).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["error"]["reason"], "stale_tip");
 
@@ -624,7 +632,7 @@ async fn semantic_chain_errors_map_to_v1_statuses() {
     let (status, body) = get(
         app(Some(chain)),
         &format!(
-            "/api/v1/chain/blocks-since?height=1&id={}&limit=1",
+            "/api/v1/wallet-sync/blocks-since?height=1&id={}&limit=1",
             "a".repeat(64)
         ),
         Some(key),
@@ -638,7 +646,7 @@ async fn semantic_chain_errors_map_to_v1_statuses() {
     let (status, body) = get(
         app(Some(chain)),
         &format!(
-            "/api/v1/chain/blocks-since?height=1&id={}&limit=1",
+            "/api/v1/wallet-sync/blocks-since?height=1&id={}&limit=1",
             "a".repeat(64)
         ),
         Some(key),
@@ -652,7 +660,7 @@ async fn semantic_chain_errors_map_to_v1_statuses() {
     let (status, body) = get(
         app(Some(chain)),
         &format!(
-            "/api/v1/chain/boxes/{}?tip={}",
+            "/api/v1/wallet-sync/boxes/{}?tip={}",
             "1".repeat(64),
             "a".repeat(64)
         ),
@@ -663,11 +671,11 @@ async fn semantic_chain_errors_map_to_v1_statuses() {
     assert_eq!(body["error"]["reason"], "box_not_found");
 
     let (chain, _) = fake(Mode::Unsupported);
-    let (status, body) = get(app(Some(chain)), "/api/v1/chain/tip", Some(key)).await;
+    let (status, body) = get(app(Some(chain)), "/api/v1/wallet-sync/tip", Some(key)).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body["error"]["reason"], "route_unavailable");
 
-    let (status, body) = get(app(None), "/api/v1/chain/snapshot", Some(key)).await;
+    let (status, body) = get(app(None), "/api/v1/wallet-sync/snapshot", Some(key)).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body["error"]["reason"], "route_unavailable");
 }
@@ -702,7 +710,7 @@ async fn submit_failure_classes_map_to_protocol_statuses() {
         let (status, body) = send(
             app(Some(chain)),
             Method::POST,
-            "/api/v1/chain/transactions",
+            "/api/v1/wallet-sync/transactions",
             Body::from(r#"{"transaction":"00"}"#),
             Some(key),
         )
@@ -725,50 +733,53 @@ async fn malformed_inputs_are_rejected_before_the_chain_call() {
     let cases = [
         (
             Method::GET,
-            "/api/v1/chain/blocks-since?height=1",
-            Body::empty(),
-        ),
-        (
-            Method::GET,
-            &format!("/api/v1/chain/blocks-since?height=1&id={}", "A".repeat(64)),
+            "/api/v1/wallet-sync/blocks-since?height=1",
             Body::empty(),
         ),
         (
             Method::GET,
             &format!(
-                "/api/v1/chain/blocks-since?height=1&id={}&limit=0",
+                "/api/v1/wallet-sync/blocks-since?height=1&id={}",
+                "A".repeat(64)
+            ),
+            Body::empty(),
+        ),
+        (
+            Method::GET,
+            &format!(
+                "/api/v1/wallet-sync/blocks-since?height=1&id={}&limit=0",
                 "a".repeat(64)
             ),
             Body::empty(),
         ),
         (
             Method::GET,
-            &format!("/api/v1/chain/boxes/{}", "A".repeat(64)),
+            &format!("/api/v1/wallet-sync/boxes/{}", "A".repeat(64)),
             Body::empty(),
         ),
         (
             Method::GET,
-            &format!("/api/v1/chain/boxes/{}", "1".repeat(64)),
+            &format!("/api/v1/wallet-sync/boxes/{}", "1".repeat(64)),
             Body::empty(),
         ),
         (
             Method::POST,
-            "/api/v1/chain/transactions",
+            "/api/v1/wallet-sync/transactions",
             Body::from(r#"{"transaction":"0G"}"#),
         ),
         (
             Method::POST,
-            "/api/v1/chain/admission",
+            "/api/v1/wallet-sync/admission",
             Body::from(r#"{"transaction":"0G"}"#),
         ),
         (
             Method::POST,
-            "/api/v1/chain/admission",
+            "/api/v1/wallet-sync/admission",
             Body::from(r#"{"transaction":"AB"}"#),
         ),
         (
             Method::POST,
-            "/api/v1/chain/admission",
+            "/api/v1/wallet-sync/admission",
             Body::from(r#"{"transaction":"00","snapshotId":"not-a-snapshot"}"#),
         ),
     ];
@@ -787,7 +798,7 @@ async fn blocks_since_caps_large_limits_and_passes_the_cursor() {
     let (status, _) = get(
         app(Some(chain)),
         &format!(
-            "/api/v1/chain/blocks-since?height=7&id={}&limit=99999",
+            "/api/v1/wallet-sync/blocks-since?height=7&id={}&limit=99999",
             "a".repeat(64)
         ),
         Some(key),
@@ -810,7 +821,7 @@ async fn blocks_since_rejects_semantic_cursor_mismatches_before_the_chain_call()
     let cases = [
         (
             "height 0 with the all-zero genesis id",
-            format!("/api/v1/chain/blocks-since?height=0&id={zero}&limit=1"),
+            format!("/api/v1/wallet-sync/blocks-since?height=0&id={zero}&limit=1"),
             StatusCode::OK,
             None,
             Some("forward"),
@@ -818,7 +829,10 @@ async fn blocks_since_rejects_semantic_cursor_mismatches_before_the_chain_call()
         ),
         (
             "height 0 with a real header id",
-            format!("/api/v1/chain/blocks-since?height=0&id={}", "a".repeat(64)),
+            format!(
+                "/api/v1/wallet-sync/blocks-since?height=0&id={}",
+                "a".repeat(64)
+            ),
             StatusCode::BAD_REQUEST,
             Some("invalid_params"),
             None,
@@ -826,7 +840,7 @@ async fn blocks_since_rejects_semantic_cursor_mismatches_before_the_chain_call()
         ),
         (
             "positive height with the all-zero id",
-            format!("/api/v1/chain/blocks-since?height=7&id={zero}&limit=1"),
+            format!("/api/v1/wallet-sync/blocks-since?height=7&id={zero}&limit=1"),
             StatusCode::BAD_REQUEST,
             Some("invalid_params"),
             None,
@@ -835,7 +849,7 @@ async fn blocks_since_rejects_semantic_cursor_mismatches_before_the_chain_call()
         (
             "positive height with a real header id",
             format!(
-                "/api/v1/chain/blocks-since?height=7&id={}&limit=1",
+                "/api/v1/wallet-sync/blocks-since?height=7&id={}&limit=1",
                 "a".repeat(64)
             ),
             StatusCode::OK,
@@ -911,7 +925,7 @@ async fn duplicate_submit_is_a_tagged_200() {
     let (status, body) = send(
         app(Some(Arc::new(DuplicateChain))),
         Method::POST,
-        "/api/v1/chain/transactions",
+        "/api/v1/wallet-sync/transactions",
         Body::from(r#"{"transaction":"00"}"#),
         Some(key),
     )
@@ -925,7 +939,7 @@ async fn production_router_keeps_chain_routes_available_without_embedded_wallet(
     let (chain, _) = fake(Mode::Good);
     let (status, body) = get(
         production_app(Some(chain), Some("http://127.0.0.1:19090")),
-        "/api/v1/chain/tip",
+        "/api/v1/wallet-sync/tip",
         Some(std::str::from_utf8(KEY).expect("utf8 key")),
     )
     .await;
@@ -937,7 +951,7 @@ async fn production_router_keeps_chain_routes_available_without_embedded_wallet(
 async fn production_router_returns_503_when_chain_port_is_absent() {
     let (status, body) = get(
         production_app(None, Some("http://127.0.0.1:19090")),
-        "/api/v1/chain/tip",
+        "/api/v1/wallet-sync/tip",
         Some(std::str::from_utf8(KEY).expect("utf8 key")),
     )
     .await;
@@ -962,12 +976,17 @@ async fn stalled_spending_context_body_releases_the_permit_at_the_read_deadline(
     let post = tokio::spawn(send(
         app.clone(),
         Method::POST,
-        "/api/v1/chain/spending-context",
+        "/api/v1/wallet-sync/spending-context",
         stalled,
         Some(key),
     ));
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-    let (status, body) = get(app.clone(), "/api/v1/chain/spending-context", Some(key)).await;
+    let (status, body) = get(
+        app.clone(),
+        "/api/v1/wallet-sync/spending-context",
+        Some(key),
+    )
+    .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["error"]["reason"], "overloaded");
 
@@ -980,7 +999,7 @@ async fn stalled_spending_context_body_releases_the_permit_at_the_read_deadline(
 
     // The permit is free again: the next request reaches the chain adapter,
     // which has no spending context here.
-    let (status, body) = get(app, "/api/v1/chain/spending-context", Some(key)).await;
+    let (status, body) = get(app, "/api/v1/wallet-sync/spending-context", Some(key)).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["error"]["reason"], "route_unavailable");
 }

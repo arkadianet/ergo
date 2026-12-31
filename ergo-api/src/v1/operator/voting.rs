@@ -5,7 +5,7 @@
 //! [`NodeAdmin::set_voting_targets`](crate::traits::NodeAdmin).
 
 use axum::{
-    extract::{Query, State},
+    extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
@@ -19,6 +19,7 @@ use crate::v1::blocking::ReadLane;
 use crate::v1::error::{v1_error, Reason, V1Error};
 use crate::v1::routes::chain::chain_read_failed;
 use crate::v1::routes::dto::Collection;
+use crate::v1::routes::extract::V1Query;
 
 /// A votable parameter + bounds, snake_case (reshape of the camelCase
 /// `ApiVotableParam`).
@@ -150,23 +151,6 @@ pub(crate) async fn history(State(s): State<OperatorState>) -> Response {
         .await
 }
 
-/// `GET /api/v1/voting/candidate` — T0, seam-deferred. The next-block vote-byte
-/// preview has no projection in `ergo-api` and needs a read threaded
-/// through the candidate-builder crate; until then it answers the honest
-/// `route_unavailable` rather than fabricating vote bytes.
-#[utoipa::path(
-    get, path = "/api/v1/voting/candidate",
-    operation_id = "v1_voting_candidate_get", tag = "voting",
-    responses((status = 503, description = "Next-block vote-byte preview not wired on this node", body = V1Error)),
-)]
-pub(crate) async fn candidate(State(_s): State<OperatorState>) -> Response {
-    v1_error(
-        Reason::RouteUnavailable,
-        "the next-block vote preview is not wired on this node",
-        "GET /voting/candidate needs a candidate-builder vote-byte projection (Phase-2)",
-    )
-}
-
 /// One configured operator vote, snake_case (reshape of the camelCase
 /// `ApiConfiguredVote`).
 #[derive(Serialize, ToSchema)]
@@ -193,7 +177,7 @@ pub(crate) struct ConfiguredVote {
 )]
 pub(crate) async fn operator_votes_get(
     State(s): State<OperatorState>,
-    Query(q): Query<ListQuery>,
+    V1Query(q): V1Query<ListQuery>,
 ) -> Response {
     let items: Vec<ConfiguredVote> = s
         .read

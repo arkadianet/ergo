@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use super::OperatorState;
 use crate::v1::error::{Reason, V1Error};
+use crate::v1::routes::extract::V1Json;
 
 #[utoipa::path(
     get, path = "/api/v1/mining/policy",
@@ -39,7 +40,10 @@ pub(crate) async fn get(State(state): State<OperatorState>) -> Response {
     ),
     security(("ApiKeyAuth" = [])),
 )]
-pub(crate) async fn set(State(state): State<OperatorState>, Json(policy): Json<Value>) -> Response {
+pub(crate) async fn set(
+    State(state): State<OperatorState>,
+    V1Json(policy): V1Json<Value>,
+) -> Response {
     let mining = match state.mining() {
         Ok(mining) => mining,
         Err(error) => return *error,

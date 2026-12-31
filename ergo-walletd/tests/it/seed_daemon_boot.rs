@@ -274,7 +274,7 @@ fn seed_daemon_loads_separate_credentials_syncs_and_restarts_locked() {
             &client,
             &node.url(),
             Method::GET,
-            "/api/v1/chain/tip",
+            "/api/v1/wallet-sync/tip",
             Some(LOCAL_KEY),
             None
         )

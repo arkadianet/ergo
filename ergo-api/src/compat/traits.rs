@@ -113,7 +113,7 @@ pub trait NodeChainQuery: Send + Sync {
     /// not change after boot.
     fn info(&self) -> ScalaInfo;
 
-    /// `GET /api/v1/votes/history` — the protocol-parameter change timeline,
+    /// `GET /api/v1/voting/history` — the protocol-parameter change timeline,
     /// reconstructed from the node's stored per-epoch parameter rows. Native
     /// (`/api/v1/*`), not a Scala route, but it rides this store-backed trait
     /// because the history comes from `voted_params`, not the snapshot.

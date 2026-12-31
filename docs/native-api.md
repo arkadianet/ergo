@@ -1,0 +1,184 @@
+# The native API
+
+The node answers two families of routes on one address:
+
+- **`/api/v1/*`, this page:** the node's own API, called RUST API in the
+  dashboard. Its document is at
+  `/api-docs/openapi-native.yaml` and `/swagger/native`.
+- **Everything else** (`/info`, `/blocks`, `/transactions`, `/blockchain`,
+  `/mining`, …): routes with the addresses and shapes of the Scala node, for
+  programs written for it. Their document is at `/api-docs/openapi-scala.yaml`
+  and `/swagger`. They keep their own field names (`headerId`), numbers for
+  amounts and error bodies.
+
+Use the native API for a new program. It has one address per question, one style
+in all answers, and it says why something is not available: a node without the
+extra index answers `indexer_disabled`, not a bare 404. Use the other family for
+a tool that already speaks it, and for NiPoPoW proofs.
+
+Before 1.0 a minor version may change the native API; the changelog says so.
+
+## Groups
+
+| Group | Questions |
+|---|---|
+| `node` | What the node is (`info`), where it is on the chain (`sync`), its machine (`host`), probes (`liveness`, `readiness`), and with a key `config`, `credentials`, `shutdown` |
+| `chain` | Blocks, headers and proofs. `{header_id}` also takes a block height; the answer lists every header id known at that height |
+| `transactions` | One transaction and its status, build, check, submit |
+| `boxes`, `tokens`, `addresses` | The extra index: boxes by address, ErgoTree, template or token, storage rent, token holders, balances |
+| `mempool` | Summary with history, the listing with filters, fee histogram, fee estimate |
+| `stats` | Series by height: supply, difficulty, fees |
+| `diagnostics` | Whether something is wrong: a verdict with its reasons, reorgs, and with a key the log |
+| `network` | Peers, and with a key connections and bans |
+| `mining`, `voting` | Work, policy, rewards and votes; most of it needs a key |
+| `script` | Compile, run and explain ErgoScript |
+| `events`, `ws`, `webhooks` | What happens, polled, streamed or posted; see [events.md](events.md) |
+| `indexer` | How far the extra index is |
+| `wallet-sync` | **Internal.** The protocol between the node and `ergo-walletd`. It changes without notice; both programs must have the same version |
+
+## Conventions
+
+- Field names are `snake_case`, and so are values of fixed sets (`at_tip`).
+- Amounts of nanoERG and tokens are decimal strings, since they can exceed what a
+  JavaScript number holds exactly. Ids and bytes are lower-case hex without a prefix.
+- Times are `*_unix_ms`, often with a readable `*_iso` beside it.
+- Query names mean the same everywhere: `limit`, `cursor`, `state`, and `order`,
+  which is `asc` or `desc`. Where a list can be sorted by several things, `sort_by`
+  chooses. An unknown query name is `400 invalid_params`, so a typing error does
+  not go unnoticed.
+
+## Paging
+
+A list answers `items` and `page`, some also `meta` with facts about the whole
+list:
+
+```json
+{ "items": [], "page": { "limit": 50, "next_cursor": "AXsi…", "has_more": true } }
+```
+
+Send `next_cursor` back as `cursor`, with the same other parameters, until it is
+`null`. A cursor has no meaning of its own and belongs to the list, order and
+filter it came from. A `limit` above the cap is lowered to it.
+
+Feeds with sequence numbers (`events`, `events/replay`, `diagnostics/activity`)
+are read differently, because they never end: send the last number you have as
+`since`. They answer `items` too.
+
+## Errors
+
+Every error has the same envelope:
+
+```json
+{ "error": { "reason": "indexer_disabled", "message": "…", "detail": "…" } }
+```
+
+`reason` is stable: program against it, not against the text. The status follows
+from it: 400 for a wrong request, 401 without a valid `api_key`, 404 for an
+unknown thing (`box_not_found`), 409 for something switched off (`*_disabled`)
+or an extra index that is not ready (`indexer_syncing`),
+429 with `Retry-After` for too many requests, 503 for something not available at
+the moment, 504 for a timeout.
+
+## Access
+
+Reads are public and share a budget per client address
+([configuration.md](configuration.md)). Operator and admin routes need the
+`api_key` header; a named key needs the scope of the route. Without a configured
+key they stay closed.
+
+## Addresses that changed in 0.19.0
+
+An old address answers `410` with the reason `moved` and the new address in
+`error.use`, or `removed` and the reason in `error.detail`. All addresses are below `/api/v1`.
+
+| Until 0.18 | Now |
+|---|---|
+| `/addresses/{address}/boxes` | `/boxes/by-address/{address}` |
+| `/addresses/{address}/unspent` | `/boxes/by-address/{address}?state=unspent` |
+| `/batch` | removed: nobody used it; send the requests one by one |
+| `/blocks/recent` | `/chain/blocks` |
+| `/boxes/range` | removed: the Scala-compatible route GET /blockchain/box/range lists boxes by global index |
+| `/boxes/unspent/by-address/{address}` | `/boxes/by-address/{address}?state=unspent` |
+| `/boxes/unspent/by-ergo-tree` | `/boxes/by-ergo-tree?state=unspent` |
+| `/boxes/unspent/by-template/{template_hash}` | `/boxes/by-template/{template_hash}?state=unspent` |
+| `/boxes/unspent/by-token/{token_id}` | `/boxes/by-token/{token_id}?state=unspent` |
+| `/chain/admission` | `/wallet-sync/admission` |
+| `/chain/blocks-since` | `/wallet-sync/blocks-since` |
+| `/chain/blocks/at-height/{height}` | `/chain/blocks/{height}` |
+| `/chain/boxes/{id}` | `/wallet-sync/boxes/{id}` |
+| `/chain/headers/at-height/{height}` | `/chain/headers/{height}` |
+| `/chain/modifiers/{modifier_id}` | removed: the Scala-compatible route GET /blocks/modifier/{id} answers it |
+| `/chain/snapshot` | `/wallet-sync/snapshot` |
+| `/chain/spending-context` | `/wallet-sync/spending-context` |
+| `/chain/tip` | `/wallet-sync/tip` |
+| `/chain/transactions` | `/wallet-sync/transactions` |
+| `/chain/wallet-blocks/{height}` | `/wallet-sync/wallet-blocks/{height}` |
+| `/diagnostics/candidate-build` | `/mining/status` |
+| `/diagnostics/chain-position` | `/node/sync` |
+| `/diagnostics/fork-risk` | `/diagnostics` |
+| `/diagnostics/peer-quality` | `/diagnostics` |
+| `/diagnostics/tip-health` | `/diagnostics` |
+| `/difficulty/history` | `/stats/difficulty` |
+| `/health` | `/node/readiness` |
+| `/host` | `/node/host` |
+| `/identity` | `/node/info` |
+| `/info` | `/node/info` |
+| `/light/bootstrap-proof` | removed: nobody used it; the Scala-compatible /nipopow routes serve NiPoPoW proofs |
+| `/light/headers-interlinks` | removed: nobody used it; the Scala-compatible /nipopow routes serve NiPoPoW proofs |
+| `/light/membership-proof` | removed: the same proof is at /api/v1/chain/proofs/{header_id}/transactions/{tx_id} |
+| `/light/status` | removed: nobody used it; the Scala-compatible /nipopow routes serve NiPoPoW proofs |
+| `/mempool/by-address/{address}` | `/mempool/transactions?address={address}` |
+| `/mempool/by-box-id/{box_id}` | `/mempool/transactions?box={box_id}` |
+| `/mempool/by-ergo-tree/{ergo_tree}` | `/mempool/transactions?ergo_tree={ergo_tree}` |
+| `/mempool/by-token-id/{token_id}` | `/mempool/transactions?token={token_id}` |
+| `/mempool/check` | `/transactions/check` |
+| `/mempool/submit` | `/transactions/submit` |
+| `/mining/minerStats` | `/mining/miner-stats` |
+| `/mining/reward-pubkey` | `/mining/reward-address` |
+| `/network/blacklisted` | `/network/peers?state=blacklisted` |
+| `/network/connected` | `/network/peers?state=active` |
+| `/network/sync-info` | `/network/peers` |
+| `/network/track-info` | `/network/peers` |
+| `/node/health` | `/node/readiness` |
+| `/node/identity` | `/node/info` |
+| `/node/startup` | `/node/readiness` |
+| `/node/status` | `/node/sync` |
+| `/node/tip` | `/node/sync` |
+| `/node/version` | `/node/info` |
+| `/peers` | `/network/peers` |
+| `/prices` | removed: it knew one exchange only, and prices are not the job of a node |
+| `/protocols` | removed: a list of a few known protocols is not the job of a node; ?decode=true still decodes their boxes |
+| `/protocols/{protocol_id}` | removed: a list of a few known protocols is not the job of a node; ?decode=true still decodes their boxes |
+| `/protocols/{protocol_id}/state` | removed: a list of a few known protocols is not the job of a node; ?decode=true still decodes their boxes |
+| `/script/cost` | `/script/explain` |
+| `/script/diff` | removed: it was a development tool that needed a second node |
+| `/script/inspect` | `/script/explain` |
+| `/script/simulate` | `/script/explain` |
+| `/stats/emission-schedule` | `/stats/supply` |
+| `/stats/holders` | `/tokens/{token_id}/holders` |
+| `/stats/mempool-depth` | `/mempool/summary?history=720` |
+| `/status` | `/node/sync` |
+| `/sync` | `/node/sync` |
+| `/tip` | `/node/sync` |
+| `/tokens/{token_id}/stats` | `/tokens/{token_id}/holders` |
+| `/transactions/fee-estimate` | `/mempool/fee-estimate` |
+| `/transactions/simulate` | `/transactions/check` |
+| `/transactions/{tx_id}/detail` | `/transactions/{tx_id}` |
+| `POST /votes` | `/voting/operator-votes` |
+| `/votes` | `/voting/votes` |
+| `/votes/history` | `/voting/history` |
+| `/voting/candidate` | `/voting/votes` |
+
+Some answers changed with their address:
+
+- `node/readiness` is `503` while the node syncs. A monitor that used `health`
+  reads `health.status` in the body, or asks `node/liveness`.
+- `voting/votes` no longer shows the operator's own votes. They are at
+  `voting/operator-votes`, which needs the key.
+- `sort=asc` is now `order=asc`; in `mempool/transactions` the former `order` is `sort_by`.
+- `events`, `indexer/status`, `diagnostics/activity` and `diagnostics/reorgs` use
+  `snake_case`, and their lists are called `items`.
+- `node/shutdown` and `diagnostics/activity` answer `401` in the envelope above
+  without a valid key; they answered `403` in the shape of the Scala node.
+- `stats/fees` stays: it lists the fees of blocks by height, which is a different
+  question from the pool's `mempool/fee-histogram`.

@@ -65,15 +65,15 @@ pub struct SnapshotReadState {
     /// Lock-free slot the action loop publishes to whenever
     /// boot, `install_snapshot_state`, or `apply_popow_proof`
     /// changes the bootstrap-derived identity fields. Each
-    /// `/api/v1/identity` request reads the current value via
+    /// `/api/v1/node/info` request reads the current value via
     /// `load()`; no allocation on the hot path.
     identity: IdentitySlot,
     /// Latest background storage sample; requests never probe the filesystem.
     storage: Arc<LiveStorage>,
     /// Operator voting targets (param id → target value), seeded from
     /// `[voting.targets]` at boot. This is the SAME `Arc<RwLock<…>>` slot the
-    /// `MiningHandle` reads and the auth-gated `POST /api/v1/votes` writes, so
-    /// `GET /api/v1/votes` always reports the LIVE policy (config + any runtime
+    /// `MiningHandle` reads and the auth-gated `POST /api/v1/voting/operator-votes` writes, so
+    /// `GET /api/v1/voting/votes` always reports the LIVE policy (config + any runtime
     /// edits). Empty ⇒ neutral.
     voting_targets: std::sync::Arc<std::sync::RwLock<std::collections::BTreeMap<u8, i64>>>,
     /// Live apply-phase gauges from `SyncExecutor` (not snapshot-stale).
@@ -106,7 +106,7 @@ pub struct ShutdownAdmin {
     peer_connect_tx: Option<tokio::sync::mpsc::Sender<std::net::SocketAddr>>,
     /// Shared voting-targets slot (the SAME `Arc<RwLock<…>>` the `MiningHandle`
     /// reads and the API read state reports). `Some` only when mining is
-    /// enabled — `POST /api/v1/votes` returns `MiningDisabled` when `None`,
+    /// enabled — `POST /api/v1/voting/operator-votes` returns `MiningDisabled` when `None`,
     /// since votes have no effect without a candidate builder.
     voting_targets: Option<std::sync::Arc<std::sync::RwLock<std::collections::BTreeMap<u8, i64>>>>,
     /// Wakes the action loop to force a same-tip candidate rebuild after a vote
@@ -136,7 +136,7 @@ impl ShutdownAdmin {
         }
     }
 
-    /// Wire the shared voting-targets slot so `POST /api/v1/votes` can update
+    /// Wire the shared voting-targets slot so `POST /api/v1/voting/operator-votes` can update
     /// it. Call only when mining is enabled; otherwise the write is rejected
     /// with `MiningDisabled`.
     pub fn with_voting_targets(
@@ -299,7 +299,7 @@ impl NodeAdmin for ShutdownAdmin {
         // won't step past it), so a target beyond the bound can never be a
         // settling value — it would just pin the parameter at the bound forever
         // while silently misleading the operator. The bounds are constant per id
-        // (the same `[min, max]` `GET /api/v1/votes` reports), so no active-param
+        // (the same `[min, max]` `GET /api/v1/voting/votes` reports), so no active-param
         // table is needed. Votable-name check above already rejected non-votable
         // ids, so `votable_param_bounds` is `Some` for every id here.
         for (id, target) in &targets {
@@ -326,7 +326,10 @@ impl NodeAdmin for ShutdownAdmin {
         if let Some(tx) = &self.votes_changed_tx {
             let _ = tx.try_send(());
         }
-        info!(count, "voting targets replaced via POST /api/v1/votes");
+        info!(
+            count,
+            "voting targets replaced via POST /api/v1/voting/operator-votes"
+        );
         Ok(())
     }
 }
@@ -394,7 +397,7 @@ impl NodeReadState for SnapshotReadState {
 
     fn info(&self) -> ApiInfo {
         let mut info = self.handle.load().info.clone();
-        // Issue #266 review: `/api/v1/info` must not report starved
+        // Issue #266 review: `/api/v1/node/info` must not report starved
         // uptime — overlay the live sample when one has landed, same
         // guard as `status()`. The compat Scala-parity `/info`
         // (`NodeChainQuery`) path is intentionally left on its own
@@ -425,7 +428,7 @@ impl NodeReadState for SnapshotReadState {
                 })
                 .collect(),
             // The operator's LIVE voting policy (config + any runtime
-            // `POST /api/v1/votes` edits), read under the shared lock, ascending
+            // `POST /api/v1/voting/operator-votes` edits), read under the shared lock, ascending
             // by id (BTreeMap order). Reported as configured, independent of
             // whether a parameter would cast a vote this block (that depends on
             // the live value vs the target). Every id was validated votable when

@@ -25,9 +25,9 @@ pub mod governor;
 pub mod mempool_depth;
 pub mod openapi;
 pub mod operator;
-pub mod pricing;
 pub mod realtime;
 mod results;
+pub mod retired;
 pub mod routes;
 pub mod script;
 pub mod tx_check;
@@ -42,7 +42,7 @@ pub use cursor::{
     clamp_limit, decode_cursor, decode_opt_cursor, encode_cursor, CursorError, CursorPayload, Page,
     CURSOR_VERSION, DEFAULT_LIMIT, MAX_LIMIT,
 };
-pub use decode::{decode_box, entry_by_id, ProtocolEntry, REGISTRY};
+pub use decode::{decode_box, ProtocolEntry, REGISTRY};
 pub use error::{v1_error, Reason, V1Error, V1ErrorInner};
 pub use governor::{Governor, GovernorConfig, GovernorConfigError, GovernorState, RouteClass};
 pub use mempool_depth::{
@@ -53,63 +53,12 @@ pub use operator::{operator_router, OperatorState};
 pub use realtime::{spawn_event_bridge, ConnLimiter, RealtimeBus, RealtimeHandle};
 #[doc(hidden)]
 pub use routes::transactions::submit_reason;
-pub use routes::{
-    batch_router, v1_router, wallet_chain_router, V1ChainState, V1State, WalletChainState,
-};
-pub use script::{script_router, OracleVerdict, ScalaOracle, ScriptConfig, ScriptState};
+pub use routes::{v1_router, wallet_chain_router, V1ChainState, V1State, WalletChainState};
+pub use script::{script_router, ScriptConfig, ScriptState};
 pub use webhooks::{
     spawn_webhook_worker, webhooks_router, ReqwestSink, WebhookEngine, WebhookSink, WebhooksHandle,
     WebhooksState,
 };
-
-#[derive(Clone, Copy)]
-pub(crate) struct SupplementalRoute {
-    pub axum_path: &'static str,
-    pub openapi_path: &'static str,
-    pub methods: &'static [&'static str],
-}
-
-macro_rules! supplemental_route {
-    ($name:ident, $axum:literal, $openapi:literal, [$($method:literal),+ $(,)?]) => {
-        pub(crate) const $name: SupplementalRoute = SupplementalRoute {
-            axum_path: $axum,
-            openapi_path: $openapi,
-            methods: &[$($method),+],
-        };
-    };
-}
-
-supplemental_route!(
-    MEMPOOL_SUBMIT_ALIAS,
-    "/api/v1/mempool/submit",
-    "/api/v1/mempool/submit",
-    ["post"]
-);
-supplemental_route!(
-    MEMPOOL_CHECK_ALIAS,
-    "/api/v1/mempool/check",
-    "/api/v1/mempool/check",
-    ["post"]
-);
-supplemental_route!(
-    ADDRESS_BOXES_ALIAS,
-    "/api/v1/addresses/{address}/boxes",
-    "/api/v1/addresses/{address}/boxes",
-    ["get"]
-);
-supplemental_route!(
-    ADDRESS_UNSPENT_ALIAS,
-    "/api/v1/addresses/{address}/unspent",
-    "/api/v1/addresses/{address}/unspent",
-    ["get"]
-);
-
-pub(crate) const SUPPLEMENTAL_ROUTES: &[SupplementalRoute] = &[
-    MEMPOOL_SUBMIT_ALIAS,
-    MEMPOOL_CHECK_ALIAS,
-    ADDRESS_BOXES_ALIAS,
-    ADDRESS_UNSPENT_ALIAS,
-];
 
 use axum::extract::ConnectInfo;
 use axum::http::Request;

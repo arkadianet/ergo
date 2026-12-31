@@ -238,7 +238,7 @@ pub async fn require_allowed_host(
         axum::http::Method::GET | axum::http::Method::HEAD
     ) && matches!(
         req.uri().path(),
-        "/api/v1/node/startup" | "/api/v1/node/liveness" | "/api/v1/node/readiness"
+        "/api/v1/node/liveness" | "/api/v1/node/readiness"
     );
     if allowlist.enforce() && !probe {
         match req.headers().get(header::HOST) {

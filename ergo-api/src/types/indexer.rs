@@ -12,7 +12,6 @@ use utoipa::ToSchema;
 /// `pending=false` means knowingly incomplete); `driftSkips` = cumulative
 /// process-lifetime live-apply skips (diagnostic; resets on restart).
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
 pub struct ApiIndexerRepair {
     pub pending: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -40,7 +39,6 @@ pub struct ApiIndexerTotals {
 /// camelCase label set as indexedHeight (`syncing` / `caughtUp` /
 /// `halted`); `haltReason` is the kebab-case reason when halted.
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
 pub struct ApiIndexerStatus {
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]

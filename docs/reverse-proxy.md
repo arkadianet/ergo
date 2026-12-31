@@ -65,18 +65,17 @@ The example answers `403` to:
   `/mining`, `/peers/connect`, webhooks, node configuration and peer control.
   The test compares this with the node's own list. It also removes the
   `api_key` header, so no privileged route works through the public name;
-- `/metrics`, `/api/v1/host`, `/api/v1/diagnostics` and all of
+- `/metrics`, `/api/v1/node/host`, `/api/v1/diagnostics` and all of
   `/api/v1/mining`, which describe your machine and your mining;
-- `/api/v1/batch`, which reads other routes in one request, `/api/v1/diagnostics`
-  included, and can use up the shared budget described below.
+- `/api/v1/wallet-sync`, which only `ergo-walletd` needs.
 
 Use SSH or a VPN for operator access. These stay public:
 
 - chain, mempool, index and transaction routes, including sending a transaction;
-- node status, identity, version, tip and votes. The status shows memory use, disk
-  space and database sizes, and the identity shows whether the node mines;
+- `/api/v1/node/info`, `/api/v1/node/sync` and the votes. `node/sync` shows memory
+  use, disk space and database sizes, and `node/info` whether the node mines;
 - the addresses of your peers, in `/peers/all`, `/peers/connected`,
-  `/api/v1/peers` and `/api/v1/network/*`;
+  `/api/v1/network/peers`;
 - script tools under `/api/v1/script`, unless you set `require_api_key` for them;
 - the dashboard at `/`, without the figures that come from refused routes.
 

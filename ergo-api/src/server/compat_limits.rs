@@ -126,7 +126,6 @@ fn plan(route: &str, params: &Params, header_tip: impl FnOnce() -> u32) -> Plan 
         | "/transactions/unconfirmed/outputs/byRegisters" => plan(HeavyRead, 0, None),
         "/blockchain/block/byHeaderId/{header_id}" => scan(ROWS_PER_BLOCK),
         "/blockchain/indexedHeight" | "/api/v1/indexer/status" => plan(CheapRead, 0, None),
-        "/api/v1/transactions/{tx_id}/detail" => point,
         _ if route.starts_with("/blockchain/storageRent/") => scan(params.rows(100)),
         _ if route.starts_with("/blockchain/transaction/byAddress") => {
             scan(params.rows(5) * ROWS_PER_TX)

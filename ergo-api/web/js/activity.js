@@ -118,8 +118,8 @@ function currentStall() {
 async function readSyncContext() {
   if (status?.sync_state === 'at_tip' || Date.now() - syncContextAt < 8000) return;
   syncContextAt = Date.now();
-  const [sync, position, tip] = await Promise.all([api.sync(), api.chainPosition(), api.tip()]);
-  syncContext = { ...syncContext, sync: sync ?? syncContext.sync, position: position ?? syncContext.position, tip: tip ?? syncContext.tip };
+  const sync = await api.sync();
+  if (sync) syncContext = { ...syncContext, sync, position: sync.chain_position, tip: sync };
 }
 
 export async function onSlow() {
@@ -127,7 +127,7 @@ export async function onSlow() {
   inFlight = true;
   const ticket = generation;
   try {
-    const [capability] = await Promise.all([api.identity().then((identity) => readIndexerCapability(api, identity)), readSyncContext()]);
+    const [capability] = await Promise.all([api.info().then((identity) => readIndexerCapability(api, identity)), readSyncContext()]);
     const index = capability.index;
     if (!active || ticket !== generation) return;
     indexDisabled = capability.disabled;
@@ -140,7 +140,7 @@ export async function onSlow() {
       const response = await api.activity(buffer.session, buffer.cursor);
       if (!active || ticket !== generation) return;
       if (!response?.ok) {
-        authError = response?.status === 403;
+        authError = response?.status === 401;
         if (authError) scrub();
         error = response?.status === 404 ? 'This node version does not provide log history.' : authError ? 'Authorize with the operator API key to view logs.' : 'Log history is unavailable. Retained records are shown; the page will retry.';
         break;
@@ -156,7 +156,7 @@ export async function onSlow() {
       }
       if (paused) pending += added;
       logAt = Date.now();
-      if (!response.data.hasMore) break;
+      if (!response.data.has_more) break;
     }
   } catch (e) { error = e.message || 'Log history could not be read.'; }
   finally { inFlight = false; if (active) renderHistory(); }
@@ -239,12 +239,12 @@ function renderHistory() {
   const m = meta(); const notes = [];
   if (m) {
     const records = view();
-    notes.push(`${count(records.length)} records held in this view${records.length ? ` · ${utc(Math.min(...records.map(r => r.unixMs)))} to ${utc(Math.max(...records.map(r => r.unixMs)))}` : ''}.`);
-    if (BigInt(m.oldestSeq) > 1n || buffer.trimmed) notes.push('Older records have left the bounded history. Full evidence may remain in the file logs.');
+    notes.push(`${count(records.length)} records held in this view${records.length ? ` · ${utc(Math.min(...records.map(r => r.unix_ms)))} to ${utc(Math.max(...records.map(r => r.unix_ms)))}` : ''}.`);
+    if (BigInt(m.oldest_seq) > 1n || buffer.trimmed) notes.push('Older records have left the bounded history. Full evidence may remain in the file logs.');
     if (buffer.gap) notes.push('History gap: some records were evicted between requests.');
-    if (BigInt(m.droppedTotal || '0') > 0n) notes.push(`${m.droppedTotal} records were not captured while the history buffer was busy.`);
+    if (BigInt(m.dropped_total || '0') > 0n) notes.push(`${m.dropped_total} records were not captured while the history buffer was busy.`);
     if (buffer.restarted) notes.push('The node session changed or its cursor reset; previous-session records were cleared.');
-    if (m.hasMore) notes.push('Catching up with retained history…');
+    if (m.has_more) notes.push('Catching up with retained history…');
   }
   if (logAt) notes.push(`Last successful history read: ${utc(logAt)}.`);
   text('[data-retention]', notes.join(' '));

@@ -18,13 +18,30 @@ infrastructure.
 
 ## [0.19.0] - YYYY-MM-DD
 
+**Read this before you upgrade if you use `ergo-walletd` or `/api/v1`.**
+
+- **Upgrade the node and `ergo-walletd` together.** A daemon and a node of different versions do not work with each other, because the addresses between them moved. The coins are safe: the wallet only stops following the chain, and goes on once both are on 0.19.0.
+  - A daemon of 0.19.0 with an older node says "the node does not serve /api/v1/wallet-sync/: update ergo-walletd and the node together".
+  - An older daemon with a node of 0.19.0 cannot say it as clearly. Its log and its status show `chain protocol failure: invalid chain JSON response`, and it stops syncing. The node logs that an `ergo-walletd` older than 0.19.0 asked for data. Upgrade the daemon and start it again.
+- **Many addresses under `/api/v1` moved.** An old address answers `410` and names the new one. [docs/native-api.md](docs/native-api.md) has the whole table and the answers that changed. Monitors that used `/api/v1/health` need a change: its successor `node/readiness` is `503` while the node syncs.
+- **`/wallet/*` and `/scan/*` of `ergo-walletd` have other request and answer shapes.** Check a program of yours that uses them; the list is below.
+
+The node's own routes outside `/api/v1` did not change.
+
 ### Added
 
 - **One address for applications written for the Scala node.** With `[api] serve_node_api = true`, `ergo-walletd` also answers the node's public Scala-compatible routes by passing them on to `node_url`: public reads, and sending and checking transactions. It is off by default, because these routes need no `api_key`. See [wallet extraction](docs/wallet-extraction.md#one-address-for-applications-written-for-the-scala-node).
+- **`GET /api/v1/boxes/storage-rent`** lists boxes whose storage rent matures in a range of heights. The three `/blockchain/storageRent` addresses still work.
 
 ### Changed
 
-- **`/wallet/*` and `/scan/*` of `ergo-walletd` have other request and answer shapes.** Many had shapes of their own; they now follow the JSON of the Scala node 6.0.9. **If a program of yours uses these routes, check it before you upgrade**; the native routes under `/api/v1/` and the wallet page are unchanged. What is different:
+- **The native API has one address per question.** 148 addresses became 83, 8 of them only for the wallet daemon. Answers that overlapped are now one: `node/sync` for status, tips and progress, `node/info` for version and identity, `node/readiness` for health, `boxes/by-*?state=unspent`, `mempool/transactions` with filters, `network/peers?state=`, `tokens/{token_id}/holders` with all token figures, `script/explain` with cost and structure.
+- **All native answers have one style.** Field names in `snake_case`, amounts as strings, lists as `items` and `page`, one error envelope, and the query names `limit`, `cursor`, `state` and `order`. An unknown query name is an error.
+- **A block height works wherever a block's header id does**, as in `chain/blocks/1800000`.
+- **The operator's own votes need the API key.** `/api/v1/votes` showed them to everybody.
+- **There is one document for the native API**, `/api-docs/openapi-native.yaml`. The former addresses of its parts lead there.
+- **`POST /api/v1/transactions/check` says everything that is wrong with a transaction.** It takes the usual transaction JSON or `{"bytes": "<hex>"}`, signed or not, and answers all broken rules at once with their place and numbers, by whom a missing input was spent, and for a contract the conditions that are false with their values, such as `OUTPUTS(0).value >= 5000000: 4000000`. What only this node's pool declines is listed apart. A malformed body is refused with the exact place. It replaces `POST /api/v1/transactions/simulate`; before, it took raw bytes and gave one reason. See [checking a transaction](docs/transaction-check.md).
+- **The wallet and scan routes of `ergo-walletd` follow the JSON of the Scala node 6.0.9.** Many had shapes of their own. The native routes under `/api/v1/` and the wallet page are unchanged. What is different:
   - `/wallet/transaction/generate`, `generateUnsigned` and `sign` answer the transaction as JSON, not `{"transaction": {"bytes": …}}`. `sign` takes `tx`, `secrets`, `hints`, `inputsRaw` and `dataInputsRaw`; `generateCommitments` and `extractHints` take and give Scala's `tx` and hints.
   - `/wallet/payment/send` and `/wallet/transaction/send` answer the id as a JSON string, not `{"txId": …}`. The `requests` of `/wallet/transaction/*` can also issue and burn tokens.
   - `/wallet/boxes`, `/wallet/boxes/unspent`, `/scan/unspentBoxes`, `/scan/spentBoxes` and the three transaction reads answer lists of whole boxes and transactions, not `{"total", "items"}` with ids. They take Scala's filters. Without `limit` the transaction lists are whole.
@@ -34,7 +51,10 @@ infrastructure.
   - `/wallet/status` of a daemon that has just started answers a locked wallet, not `503`.
 
   Where the daemon differs from the Scala node on purpose is listed in [wallet extraction](docs/wallet-extraction.md#differences-from-the-scala-nodes-wallet-api).
-- **`POST /api/v1/transactions/check` says everything that is wrong with a transaction.** It takes the usual transaction JSON or `{"bytes": "<hex>"}`, signed or not, and answers all broken rules at once with their place and numbers, by whom a missing input was spent, and for a contract the conditions that are false with their values, such as `OUTPUTS(0).value >= 5000000: 4000000`. What only this node's pool declines is listed apart. A malformed body is refused with the exact place. It replaces `POST /api/v1/transactions/simulate`; before, it took raw bytes and gave one reason. See [checking a transaction](docs/transaction-check.md).
+
+### Removed
+
+- **Native routes nobody used, or that are not the job of a node:** `batch`, `light/*`, `prices`, `protocols/*`, `script/diff`, `boxes/range` and `chain/modifiers`.
 
 ## [0.18.3] - 2026-12-31
 

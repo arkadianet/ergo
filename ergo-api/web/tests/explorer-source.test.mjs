@@ -32,12 +32,14 @@ test('transaction status requires a source response, including when another sour
   assert.equal((await loadTransaction('id', read)).status, 'absent');
   values[0] = new Error('index unavailable');
   assert.equal((await loadTransaction('id', read)).status, 'unavailable');
-  values[2] = { inputs: [], outputs: [] };
-  assert.equal((await loadTransaction('id', read)).status, 'unknown');
-  values[1] = { id: 'id' };
+  values[2] = { confirmed: false, inputs: [], outputs: [] };
+  assert.equal((await loadTransaction('id', read)).status, 'unconfirmed');
+  values[2] = { confirmed: true, inputs: [], outputs: [] };
+  assert.equal((await loadTransaction('id', read)).status, 'confirmed');
+  values[1] = { id: 'id' }; values[2] = null;
   assert.equal((await loadTransaction('id', read)).status, 'unconfirmed');
   values[0] = { blockId: 'block' };
   assert.equal((await loadTransaction('id', read)).status, 'confirmed');
   values[0] = null; values[1] = new Error('pool failed');
-  assert.equal((await loadTransaction('id', read)).status, 'unknown');
+  assert.equal((await loadTransaction('id', read)).status, 'unavailable');
 });

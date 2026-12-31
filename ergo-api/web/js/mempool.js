@@ -99,8 +99,8 @@ function ioRow(boxLike, withTokens) {
   r.append(a, v);
   const frag = document.createDocumentFragment();
   frag.append(r);
-  if (withTokens && Array.isArray(boxLike.tokens)) {
-    for (const tk of boxLike.tokens) {
+  if (withTokens && Array.isArray(boxLike.assets)) {
+    for (const tk of boxLike.assets) {
       const tl = document.createElement('div');
       tl.className = 'mp-token';
       tl.textContent = `+ ${num(tk.amount)} ${truncMiddle(tk.token_id, 6, 4)}`;
@@ -259,7 +259,7 @@ async function fullRefresh() {
   refresh.disabled = true;
   refresh.textContent = 'Refreshing…';
   try {
-    identity = await api.identity();
+    identity = await api.info();
     const view = mempoolView(identity, syncState);
     root.querySelector('[data-empty] h2').textContent = view.title;
     root.querySelector('[data-empty-copy]').textContent = view.copy;

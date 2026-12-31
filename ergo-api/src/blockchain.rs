@@ -48,7 +48,7 @@ mod byaddress;
 mod byergotree;
 mod bytemplate;
 mod range;
-mod storage_rent;
+pub(crate) mod storage_rent;
 mod tokens;
 mod transactions;
 mod unspent_byaddress;
@@ -91,8 +91,7 @@ pub use tokens::{
 };
 pub(crate) use transactions::build_indexed_tx_response;
 pub use transactions::{
-    tx_by_id_handler, tx_by_index_handler, tx_detail_handler, DataInputEntry,
-    IndexedErgoTransactionResponse,
+    tx_by_id_handler, tx_by_index_handler, DataInputEntry, IndexedErgoTransactionResponse,
 };
 pub(crate) use unspent_byaddress::pool_unspent_for_tree;
 pub use unspent_byaddress::{
@@ -198,64 +197,6 @@ pub async fn indexed_height_handler(State(state): State<BlockchainState>) -> Res
 // ---------------------------------------------------------------------------
 // /api/v1/indexer/status — operator health surface
 // ---------------------------------------------------------------------------
-
-/// `GET /api/v1/indexer/status`. Never gated (like
-/// `indexedHeight`, this must keep answering while the index is syncing,
-/// repairing, or halted — that is exactly when the operator needs it).
-/// `/blockchain/indexedHeight` stays pinned to its Scala-parity shape;
-/// the self-repair markers and totals live here instead. Failed database
-/// snapshots or previously observed read corruption return 500. Offline
-/// syncing/halted handles still report their explicit status.
-///
-/// Mounted only when an indexer handle is plumbed — on indexer-less wiring
-/// the route 404s, which the UI reads as "extra-index disabled".
-#[utoipa::path(
-    get,
-    path = "/api/v1/indexer/status",
-    tag = "node",
-    responses(
-        (status = 200,
-         description = "Extra-index health: sync status, self-repair markers \
-(rebuild pending / progress cursor / honestly-skipped boxes), and running totals. \
-Conditional: mounted only when the node is wired with an extra-index; 404 means \
-the index is disabled.",
-         body = crate::types::ApiIndexerStatus, content_type = "application/json"),
-        (status = 500, description = "Indexer health snapshot failed or read corruption was observed"),
-    ),
-)]
-pub async fn indexer_status_handler(State(state): State<BlockchainState>) -> Response {
-    let status = state.indexer.status();
-    let halt_reason = match &status {
-        IndexerStatus::Halted(reason) => Some(reason.as_kebab_case().to_string()),
-        _ => None,
-    };
-    let health = match state.indexer.health() {
-        Ok(health) => health,
-        Err(error) => return internal_error(&format!("indexer health read failed: {error}")),
-    };
-    let body = crate::types::ApiIndexerStatus {
-        status: match &status {
-            IndexerStatus::Migrating => "migrating".to_string(),
-            IndexerStatus::Syncing => "syncing".to_string(),
-            IndexerStatus::CaughtUp => "caughtUp".to_string(),
-            IndexerStatus::Halted(_) => "halted".to_string(),
-        },
-        halt_reason,
-        indexed_height: state.indexer.indexed_height(),
-        full_height: state.read.status().best_full_block_height,
-        repair: crate::types::ApiIndexerRepair {
-            pending: health.repair_pending,
-            next_gi: health.repair_next_gi,
-            skipped: health.repair_skipped,
-            drift_skips: health.drift_skips,
-        },
-        totals: crate::types::ApiIndexerTotals {
-            boxes: health.global_boxes,
-            txs: health.global_txs,
-        },
-    };
-    Json(body).into_response()
-}
 
 // ---------------------------------------------------------------------------
 // Status gate middleware

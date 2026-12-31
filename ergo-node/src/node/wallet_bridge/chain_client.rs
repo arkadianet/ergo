@@ -659,9 +659,9 @@ fn map_service_error(error: ChainClientError) -> WalletChainError {
             WalletChainError::Overloaded(detail)
         }
         ChainClientError::Protocol(detail) => WalletChainError::Failure(detail),
-        // Raised only by a remote client's response cap; this in-process
-        // client never produces it.
-        error @ ChainClientError::PageTooLarge { .. } => {
+        // Raised only by a remote client: its response cap, or a node of
+        // another version. This in-process client never produces them.
+        error @ (ChainClientError::PageTooLarge { .. } | ChainClientError::VersionMismatch) => {
             WalletChainError::Failure(error.to_string())
         }
         ChainClientError::Overloaded(detail) => WalletChainError::Overloaded(detail),

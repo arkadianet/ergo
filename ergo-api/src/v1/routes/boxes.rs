@@ -1,5 +1,5 @@
-//! `boxes/*` reads — by-id, by-address, by-ergo-tree, by-template, by-token,
-//! their unspent variants, and the global-index range.
+//! `boxes/*` reads — by-id, by-address, by-ergo-tree, by-template and by-token;
+//! `state=unspent` selects the unspent boxes of a list.
 //!
 //! This group OWNS the canonical box shape: every response converges on the ONE
 //! [`V1Box`](super::dto::V1Box) the transactions group defined. Handlers adapt
@@ -21,7 +21,7 @@ use utoipa::ToSchema;
 
 use super::dto::{v1box_from_indexed_box, Collection, V1Box};
 use super::extract::{V1Json, V1Query};
-use super::{offset_from_cursor, offset_page, parse_id32, parse_sort, GiCursor, V1State};
+use super::{offset_from_cursor, offset_page, parse_direction, parse_id32, V1State};
 use crate::blockchain::{
     address_to_tree_hash, pool_unspent_for_template, pool_unspent_for_token, pool_unspent_for_tree,
     script_key,
@@ -34,10 +34,6 @@ use crate::v1::error::{v1_error, Reason, V1Error};
 /// tightening vs the compat `MAX_ITEMS = 16384`).
 const DEFAULT_LIMIT: u32 = 20;
 const MAX_LIMIT: u32 = 500;
-/// `boxes/range` returns bare ids, so its per-item payload is far lighter — a
-/// looser cap is justified (§2.2).
-const RANGE_DEFAULT_LIMIT: u32 = 100;
-const RANGE_MAX_LIMIT: u32 = 2000;
 
 // ----- query payloads -----------------------------------------------------
 
@@ -47,47 +43,51 @@ pub struct SingleBoxQuery {
     decode: Option<bool>,
 }
 
-#[derive(Debug, Default, Deserialize, ToSchema)]
-pub struct BoxListQuery {
-    #[serde(default)]
-    limit: Option<u32>,
-    #[serde(default)]
-    cursor: Option<String>,
-    #[serde(default)]
-    sort: Option<String>,
-    #[serde(default)]
-    decode: Option<bool>,
-}
-
-#[derive(Debug, Default, Deserialize, ToSchema)]
-pub struct UnspentQuery {
-    #[serde(default)]
-    limit: Option<u32>,
-    #[serde(default)]
-    cursor: Option<String>,
-    #[serde(default)]
-    sort: Option<String>,
-    #[serde(default)]
-    decode: Option<bool>,
-    #[serde(default)]
-    include_unconfirmed: Option<bool>,
-    #[serde(default)]
-    exclude_mempool_spent: Option<bool>,
-}
-
-#[derive(Debug, Default, Deserialize, ToSchema)]
-pub struct RangeQuery {
-    #[serde(default)]
-    limit: Option<u32>,
-    #[serde(default)]
-    cursor: Option<String>,
-}
-
 /// POST body for the by-ergo-tree routes (a tree is too long for a path
 /// segment — Scala made the same call).
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct ErgoTreeBody {
     ergo_tree: String,
+}
+
+/// Query of the box lists. `state=unspent` answers from the unspent index and
+/// alone accepts the two mempool options.
+#[derive(Debug, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BoxListQuery {
+    limit: Option<u32>,
+    cursor: Option<String>,
+    order: Option<String>,
+    decode: Option<bool>,
+    state: Option<String>,
+    include_unconfirmed: Option<bool>,
+    exclude_mempool_spent: Option<bool>,
+}
+
+impl BoxListQuery {
+    /// Whether only unspent boxes are asked for.
+    fn unspent_only(&self) -> Result<bool, Box<Response>> {
+        let unspent = match self.state.as_deref() {
+            None | Some("all") => false,
+            Some("unspent") => true,
+            Some(_) => {
+                return Err(Box::new(v1_error(
+                    Reason::InvalidParams,
+                    "state must be `all` or `unspent`",
+                    "omit `state` for every box, spent ones included",
+                )))
+            }
+        };
+        if !unspent && (self.include_unconfirmed.is_some() || self.exclude_mempool_spent.is_some())
+        {
+            return Err(Box::new(v1_error(
+                Reason::InvalidParams,
+                "include_unconfirmed and exclude_mempool_spent need state=unspent",
+                "add `state=unspent`, or drop the mempool options",
+            )));
+        }
+        Ok(unspent)
+    }
 }
 
 // ----- error helpers ------------------------------------------------------
@@ -178,10 +178,7 @@ fn project_boxes(
 /// (`by-address`, `by-ergo-tree`, `by-template`, `by-token`).
 async fn render_box_page(
     state: &V1State,
-    limit: Option<u32>,
-    cursor: Option<&str>,
-    sort: Option<&str>,
-    decode: bool,
+    q: &BoxListQuery,
     fetch: impl FnOnce(
             IdxPage,
             SortDir,
@@ -189,15 +186,16 @@ async fn render_box_page(
         + Send
         + 'static,
 ) -> Response {
-    let dir = match parse_sort(sort) {
+    let dir = match parse_direction(q.order.as_deref()) {
         Ok(d) => d,
         Err(e) => return *e,
     };
-    let start = match offset_from_cursor(cursor) {
+    let start = match offset_from_cursor(q.cursor.as_deref()) {
         Ok(o) => o,
         Err(e) => return *e,
     };
-    let limit = clamp_limit(limit, DEFAULT_LIMIT, MAX_LIMIT);
+    let limit = clamp_limit(q.limit, DEFAULT_LIMIT, MAX_LIMIT);
+    let decode = q.decode.unwrap_or(false);
     let state = state.clone();
     state
         .blocking
@@ -239,12 +237,12 @@ struct UnspentCursor {
 /// order — accepting it and answering desc data would silently mislabel the
 /// result. `desc`/absent passes; malformed values keep the shared
 /// `invalid_sort_direction` answer.
-fn reject_asc_fixed_order(sort: Option<&str>) -> Result<(), Box<Response>> {
-    match parse_sort(sort)? {
+fn reject_asc_fixed_order(order: Option<&str>) -> Result<(), Box<Response>> {
+    match parse_direction(order)? {
         SortDir::Desc => Ok(()),
         SortDir::Asc => Err(Box::new(v1_error(
             Reason::InvalidParams,
-            "this listing only supports sort=desc",
+            "this listing only supports order=desc",
             "the by-template / by-token box index is stored newest-first; `asc` is not available",
         ))),
     }
@@ -341,7 +339,7 @@ fn confirmed_survivors<T>(
 /// offset into the volatile pool snapshot (documented drift, §1.5).
 async fn render_unspent_page(
     state: &V1State,
-    q: &UnspentQuery,
+    q: &BoxListQuery,
     fetch_confirmed: impl Fn(
             IdxPage,
             SortDir,
@@ -351,7 +349,7 @@ async fn render_unspent_page(
         + 'static,
     pool: impl FnOnce(bool) -> Vec<IndexedErgoBox> + Send + 'static,
 ) -> Response {
-    let dir = match parse_sort(q.sort.as_deref()) {
+    let dir = match parse_direction(q.order.as_deref()) {
         Ok(d) => d,
         Err(e) => return *e,
     };
@@ -492,9 +490,9 @@ async fn render_unspent_page(
         (status = 200, description = "The box", body = V1Box),
         (status = 400, description = "Malformed box id", body = V1Error),
         (status = 404, description = "No box with that id", body = V1Error),
-        (status = 409, description = "Extra index disabled", body = V1Error),
+        (status = 409, description = "Extra index disabled, syncing or halted", body = V1Error),
         (status = 500, description = "Failed to assemble the box response; internal_error on read failure", body = V1Error),
-        (status = 503, description = "Extra index syncing/halted; overloaded (Retry-After: 1) or shutting_down", body = V1Error),
+        (status = 503, description = "Overloaded (Retry-After: 1) or shutting_down", body = V1Error),
         (status = 504, description = "Read timed out (timeout)", body = V1Error),
     ),
 )]
@@ -528,26 +526,26 @@ pub async fn box_by_id(
         .await
 }
 
-// ----- boxes/by-address (+ unspent), dual-mounted at addresses/* ----------
+// ----- boxes/by-* ---------------------------------------------------------
 
-/// `GET /api/v1/boxes/by-address/{address}` (also mounted at
-/// `addresses/{address}/boxes`) — full history (spent + unspent). v1 drops the
-/// Scala `.reverse` DESC-page quirk: strict requested-sort order.
 #[utoipa::path(
     get, path = "/api/v1/boxes/by-address/{address}", tag = "boxes",
     params(
         ("address" = String, Path, description = "Base58 address"),
+        ("state" = Option<String>, Query, description = "`all` (default, spent boxes included) or `unspent`"),
+        ("order" = Option<String>, Query, description = "`desc` (default, newest first) or `asc`"),
         ("limit" = Option<u32>, Query, description = "Page size (default 20, cap 500)"),
         ("cursor" = Option<String>, Query, description = "Opaque page cursor from a prior response"),
-        ("sort" = Option<String>, Query, description = "`desc` (default) or `asc`"),
         ("decode" = Option<bool>, Query, description = "Semantic-decode each box's contract"),
+        ("include_unconfirmed" = Option<bool>, Query, description = "With `state=unspent`: merge in unspent mempool outputs"),
+        ("exclude_mempool_spent" = Option<bool>, Query, description = "With `state=unspent`: drop confirmed boxes already spent in the mempool"),
     ),
     responses(
-        (status = 200, description = "Boxes at this address (full history)", body = Collection<V1Box>),
-        (status = 400, description = "Invalid address/sort/cursor", body = V1Error),
-        (status = 409, description = "Extra index disabled", body = V1Error),
-        (status = 503, description = "Extra index syncing/halted; overloaded (Retry-After: 1) or shutting_down", body = V1Error),
+        (status = 200, description = "Boxes at this address", body = Collection<V1Box>),
+        (status = 400, description = "Invalid address, state, order or cursor", body = V1Error),
+        (status = 409, description = "Extra index disabled, syncing or halted", body = V1Error),
         (status = 500, description = "Internal read failure (internal_error)", body = V1Error),
+        (status = 503, description = "Overloaded (Retry-After: 1) or shutting_down", body = V1Error),
         (status = 504, description = "Read timed out (timeout)", body = V1Error),
     ),
 )]
@@ -564,82 +562,47 @@ pub async fn boxes_by_address(
         Ok(h) => h,
         Err(e) => return invalid_address(&e),
     };
-    render_box_page(
-        &state,
-        q.limit,
-        q.cursor.as_deref(),
-        q.sort.as_deref(),
-        q.decode.unwrap_or(false),
-        move |page, dir| idx.address_boxes_paged(&tree_hash, page, dir),
-    )
-    .await
+    match q.unspent_only() {
+        Err(e) => *e,
+        Ok(true) => {
+            let mempool = state.mempool.clone();
+            render_unspent_page(
+                &state,
+                &q,
+                move |page, dir, budget| {
+                    idx.address_unspent_paged_with_budget(&tree_hash, page, dir, budget)
+                },
+                move |excl| pool_unspent_for_tree(mempool.as_ref(), &tree_hash, excl),
+            )
+            .await
+        }
+        Ok(false) => {
+            render_box_page(&state, &q, move |page, dir| {
+                idx.address_boxes_paged(&tree_hash, page, dir)
+            })
+            .await
+        }
+    }
 }
 
-/// `GET /api/v1/boxes/unspent/by-address/{address}` (also mounted at
-/// `addresses/{address}/unspent`).
-#[utoipa::path(
-    get, path = "/api/v1/boxes/unspent/by-address/{address}", tag = "boxes",
-    params(
-        ("address" = String, Path, description = "Base58 address"),
-        ("limit" = Option<u32>, Query, description = "Page size (default 20, cap 500)"),
-        ("cursor" = Option<String>, Query, description = "Opaque page cursor from a prior response"),
-        ("sort" = Option<String>, Query, description = "`desc` (default) or `asc`"),
-        ("decode" = Option<bool>, Query, description = "Semantic-decode each box's contract"),
-        ("include_unconfirmed" = Option<bool>, Query, description = "Merge in unspent mempool outputs"),
-        ("exclude_mempool_spent" = Option<bool>, Query, description = "Drop confirmed boxes already spent in the mempool"),
-    ),
-    responses(
-        (status = 200, description = "Unspent boxes at this address", body = Collection<V1Box>),
-        (status = 400, description = "Invalid address/sort/cursor", body = V1Error),
-        (status = 409, description = "Extra index disabled", body = V1Error),
-        (status = 503, description = "Extra index syncing/halted; overloaded (Retry-After: 1) or shutting_down", body = V1Error),
-        (status = 500, description = "Internal read failure (internal_error)", body = V1Error),
-        (status = 504, description = "Read timed out (timeout)", body = V1Error),
-    ),
-)]
-pub async fn boxes_unspent_by_address(
-    State(state): State<V1State>,
-    Path(address): Path<String>,
-    V1Query(q): V1Query<UnspentQuery>,
-) -> Response {
-    let idx = match state.indexer() {
-        Ok(i) => i.clone(),
-        Err(e) => return *e,
-    };
-    let tree_hash = match address_to_tree_hash(&*idx, &address, state.network) {
-        Ok(h) => h,
-        Err(e) => return invalid_address(&e),
-    };
-    let mempool = state.mempool.clone();
-    render_unspent_page(
-        &state,
-        &q,
-        move |page, dir, budget| {
-            idx.address_unspent_paged_with_budget(&tree_hash, page, dir, budget)
-        },
-        move |excl| pool_unspent_for_tree(mempool.as_ref(), &tree_hash, excl),
-    )
-    .await
-}
-
-// ----- boxes/by-ergo-tree (+ unspent) -------------------------------------
-
-/// `POST /api/v1/boxes/by-ergo-tree` — body `{ "ergo_tree": "<hex>" }`.
 #[utoipa::path(
     post, path = "/api/v1/boxes/by-ergo-tree", tag = "boxes",
     params(
+        ("state" = Option<String>, Query, description = "`all` (default, spent boxes included) or `unspent`"),
+        ("order" = Option<String>, Query, description = "`desc` (default, newest first) or `asc`"),
         ("limit" = Option<u32>, Query, description = "Page size (default 20, cap 500)"),
         ("cursor" = Option<String>, Query, description = "Opaque page cursor from a prior response"),
-        ("sort" = Option<String>, Query, description = "`desc` (default) or `asc`"),
         ("decode" = Option<bool>, Query, description = "Semantic-decode each box's contract"),
+        ("include_unconfirmed" = Option<bool>, Query, description = "With `state=unspent`: merge in unspent mempool outputs"),
+        ("exclude_mempool_spent" = Option<bool>, Query, description = "With `state=unspent`: drop confirmed boxes already spent in the mempool"),
     ),
     request_body = ErgoTreeBody,
     responses(
-        (status = 200, description = "Boxes for this ErgoTree (full history)", body = Collection<V1Box>),
-        (status = 400, description = "Invalid ergo_tree/sort/cursor", body = V1Error),
-        (status = 409, description = "Extra index disabled", body = V1Error),
-        (status = 503, description = "Extra index syncing/halted; overloaded (Retry-After: 1) or shutting_down", body = V1Error),
+        (status = 200, description = "Boxes with this ErgoTree", body = Collection<V1Box>),
+        (status = 400, description = "Invalid ergo_tree, state, order or cursor", body = V1Error),
+        (status = 409, description = "Extra index disabled, syncing or halted", body = V1Error),
         (status = 500, description = "Internal read failure (internal_error)", body = V1Error),
+        (status = 503, description = "Overloaded (Retry-After: 1) or shutting_down", body = V1Error),
         (status = 504, description = "Read timed out (timeout)", body = V1Error),
     ),
 )]
@@ -656,82 +619,47 @@ pub async fn boxes_by_ergo_tree(
         Ok(h) => h,
         Err(e) => return *e,
     };
-    render_box_page(
-        &state,
-        q.limit,
-        q.cursor.as_deref(),
-        q.sort.as_deref(),
-        q.decode.unwrap_or(false),
-        move |page, dir| idx.address_boxes_paged(&tree_hash, page, dir),
-    )
-    .await
+    match q.unspent_only() {
+        Err(e) => *e,
+        Ok(true) => {
+            let mempool = state.mempool.clone();
+            render_unspent_page(
+                &state,
+                &q,
+                move |page, dir, budget| {
+                    idx.address_unspent_paged_with_budget(&tree_hash, page, dir, budget)
+                },
+                move |excl| pool_unspent_for_tree(mempool.as_ref(), &tree_hash, excl),
+            )
+            .await
+        }
+        Ok(false) => {
+            render_box_page(&state, &q, move |page, dir| {
+                idx.address_boxes_paged(&tree_hash, page, dir)
+            })
+            .await
+        }
+    }
 }
 
-/// `POST /api/v1/boxes/unspent/by-ergo-tree`.
-#[utoipa::path(
-    post, path = "/api/v1/boxes/unspent/by-ergo-tree", tag = "boxes",
-    params(
-        ("limit" = Option<u32>, Query, description = "Page size (default 20, cap 500)"),
-        ("cursor" = Option<String>, Query, description = "Opaque page cursor from a prior response"),
-        ("sort" = Option<String>, Query, description = "`desc` (default) or `asc`"),
-        ("decode" = Option<bool>, Query, description = "Semantic-decode each box's contract"),
-        ("include_unconfirmed" = Option<bool>, Query, description = "Merge in unspent mempool outputs"),
-        ("exclude_mempool_spent" = Option<bool>, Query, description = "Drop confirmed boxes already spent in the mempool"),
-    ),
-    request_body = ErgoTreeBody,
-    responses(
-        (status = 200, description = "Unspent boxes for this ErgoTree", body = Collection<V1Box>),
-        (status = 400, description = "Invalid ergo_tree/sort/cursor", body = V1Error),
-        (status = 409, description = "Extra index disabled", body = V1Error),
-        (status = 503, description = "Extra index syncing/halted; overloaded (Retry-After: 1) or shutting_down", body = V1Error),
-        (status = 500, description = "Internal read failure (internal_error)", body = V1Error),
-        (status = 504, description = "Read timed out (timeout)", body = V1Error),
-    ),
-)]
-pub async fn boxes_unspent_by_ergo_tree(
-    State(state): State<V1State>,
-    V1Query(q): V1Query<UnspentQuery>,
-    V1Json(body): V1Json<ErgoTreeBody>,
-) -> Response {
-    let idx = match state.indexer() {
-        Ok(i) => i.clone(),
-        Err(e) => return *e,
-    };
-    let tree_hash = match decode_ergo_tree(&*idx, &body.ergo_tree) {
-        Ok(h) => h,
-        Err(e) => return *e,
-    };
-    let mempool = state.mempool.clone();
-    render_unspent_page(
-        &state,
-        &q,
-        move |page, dir, budget| {
-            idx.address_unspent_paged_with_budget(&tree_hash, page, dir, budget)
-        },
-        move |excl| pool_unspent_for_tree(mempool.as_ref(), &tree_hash, excl),
-    )
-    .await
-}
-
-// ----- boxes/by-template (+ unspent) --------------------------------------
-
-/// `GET /api/v1/boxes/by-template/{template_hash}`. Unknown template → `200`
-/// empty page (Scala parity), never 404.
 #[utoipa::path(
     get, path = "/api/v1/boxes/by-template/{template_hash}", tag = "boxes",
     params(
         ("template_hash" = String, Path, description = "64-char lowercase hex blake2b256 template hash"),
+        ("state" = Option<String>, Query, description = "`all` (default, spent boxes included) or `unspent`"),
+        ("order" = Option<String>, Query, description = "`desc` (default, newest first); `asc` only with `state=unspent`"),
         ("limit" = Option<u32>, Query, description = "Page size (default 20, cap 500)"),
         ("cursor" = Option<String>, Query, description = "Opaque page cursor from a prior response"),
-        ("sort" = Option<String>, Query, description = "Only `desc` (fixed reader order) is supported"),
         ("decode" = Option<bool>, Query, description = "Semantic-decode each box's contract"),
+        ("include_unconfirmed" = Option<bool>, Query, description = "With `state=unspent`: merge in unspent mempool outputs"),
+        ("exclude_mempool_spent" = Option<bool>, Query, description = "With `state=unspent`: drop confirmed boxes already spent in the mempool"),
     ),
     responses(
         (status = 200, description = "Boxes matching this template (empty page if unknown)", body = Collection<V1Box>),
-        (status = 400, description = "Invalid template_hash/cursor, or sort=asc (unsupported)", body = V1Error),
-        (status = 409, description = "Extra index disabled", body = V1Error),
-        (status = 503, description = "Extra index syncing/halted; overloaded (Retry-After: 1) or shutting_down", body = V1Error),
+        (status = 400, description = "Invalid template_hash, state, order or cursor", body = V1Error),
+        (status = 409, description = "Extra index disabled, syncing or halted", body = V1Error),
         (status = 500, description = "Internal read failure (internal_error)", body = V1Error),
+        (status = 503, description = "Overloaded (Retry-After: 1) or shutting_down", body = V1Error),
         (status = 504, description = "Read timed out (timeout)", body = V1Error),
     ),
 )]
@@ -748,84 +676,51 @@ pub async fn boxes_by_template(
         return invalid_template_hash();
     };
     let th = TemplateHash::from_bytes(raw);
-    // `template_boxes_paged` has ONE fixed (DESC-keyed) order — an honest 400
-    // for `sort=asc` rather than silently answering desc data labeled asc.
-    if let Err(e) = reject_asc_fixed_order(q.sort.as_deref()) {
-        return *e;
+    match q.unspent_only() {
+        Err(e) => *e,
+        Ok(true) => {
+            let mempool = state.mempool.clone();
+            render_unspent_page(
+                &state,
+                &q,
+                move |page, dir, budget| {
+                    idx.template_unspent_paged_with_budget(&th, page, dir, budget)
+                },
+                move |excl| pool_unspent_for_template(mempool.as_ref(), &th, excl),
+            )
+            .await
+        }
+        Ok(false) => {
+            // This index is stored newest first and has no other direction.
+            if let Err(e) = reject_asc_fixed_order(q.order.as_deref()) {
+                return *e;
+            }
+            render_box_page(&state, &q, move |page, _dir| {
+                idx.template_boxes_paged(&th, page)
+            })
+            .await
+        }
     }
-    render_box_page(
-        &state,
-        q.limit,
-        q.cursor.as_deref(),
-        q.sort.as_deref(),
-        q.decode.unwrap_or(false),
-        move |page, _dir| idx.template_boxes_paged(&th, page),
-    )
-    .await
 }
 
-/// `GET /api/v1/boxes/unspent/by-template/{template_hash}`.
-#[utoipa::path(
-    get, path = "/api/v1/boxes/unspent/by-template/{template_hash}", tag = "boxes",
-    params(
-        ("template_hash" = String, Path, description = "64-char lowercase hex blake2b256 template hash"),
-        ("limit" = Option<u32>, Query, description = "Page size (default 20, cap 500)"),
-        ("cursor" = Option<String>, Query, description = "Opaque page cursor from a prior response"),
-        ("sort" = Option<String>, Query, description = "`desc` (default) or `asc`"),
-        ("decode" = Option<bool>, Query, description = "Semantic-decode each box's contract"),
-        ("include_unconfirmed" = Option<bool>, Query, description = "Merge in unspent mempool outputs"),
-        ("exclude_mempool_spent" = Option<bool>, Query, description = "Drop confirmed boxes already spent in the mempool"),
-    ),
-    responses(
-        (status = 200, description = "Unspent boxes matching this template (empty page if unknown)", body = Collection<V1Box>),
-        (status = 400, description = "Invalid template_hash/sort/cursor", body = V1Error),
-        (status = 409, description = "Extra index disabled", body = V1Error),
-        (status = 503, description = "Extra index syncing/halted; overloaded (Retry-After: 1) or shutting_down", body = V1Error),
-        (status = 500, description = "Internal read failure (internal_error)", body = V1Error),
-        (status = 504, description = "Read timed out (timeout)", body = V1Error),
-    ),
-)]
-pub async fn boxes_unspent_by_template(
-    State(state): State<V1State>,
-    Path(hash_hex): Path<String>,
-    V1Query(q): V1Query<UnspentQuery>,
-) -> Response {
-    let idx = match state.indexer() {
-        Ok(i) => i.clone(),
-        Err(e) => return *e,
-    };
-    let Some(raw) = parse_id32(&hash_hex) else {
-        return invalid_template_hash();
-    };
-    let th = TemplateHash::from_bytes(raw);
-    let mempool = state.mempool.clone();
-    render_unspent_page(
-        &state,
-        &q,
-        move |page, dir, budget| idx.template_unspent_paged_with_budget(&th, page, dir, budget),
-        move |excl| pool_unspent_for_template(mempool.as_ref(), &th, excl),
-    )
-    .await
-}
-
-// ----- boxes/by-token (+ unspent) -----------------------------------------
-
-/// `GET /api/v1/boxes/by-token/{token_id}`. Unknown token → `200` empty page.
 #[utoipa::path(
     get, path = "/api/v1/boxes/by-token/{token_id}", tag = "boxes",
     params(
         ("token_id" = String, Path, description = "64-char lowercase hex token id"),
+        ("state" = Option<String>, Query, description = "`all` (default, spent boxes included) or `unspent`"),
+        ("order" = Option<String>, Query, description = "`desc` (default, newest first); `asc` only with `state=unspent`"),
         ("limit" = Option<u32>, Query, description = "Page size (default 20, cap 500)"),
         ("cursor" = Option<String>, Query, description = "Opaque page cursor from a prior response"),
-        ("sort" = Option<String>, Query, description = "Only `desc` (fixed reader order) is supported"),
         ("decode" = Option<bool>, Query, description = "Semantic-decode each box's contract"),
+        ("include_unconfirmed" = Option<bool>, Query, description = "With `state=unspent`: merge in unspent mempool outputs"),
+        ("exclude_mempool_spent" = Option<bool>, Query, description = "With `state=unspent`: drop confirmed boxes already spent in the mempool"),
     ),
     responses(
-        (status = 200, description = "Boxes carrying this token (empty page if unknown)", body = Collection<V1Box>),
-        (status = 400, description = "Invalid token_id/cursor, or sort=asc (unsupported)", body = V1Error),
-        (status = 409, description = "Extra index disabled", body = V1Error),
-        (status = 503, description = "Extra index syncing/halted; overloaded (Retry-After: 1) or shutting_down", body = V1Error),
+        (status = 200, description = "Boxes holding this token (empty page if unknown)", body = Collection<V1Box>),
+        (status = 400, description = "Invalid token_id, state, order or cursor", body = V1Error),
+        (status = 409, description = "Extra index disabled, syncing or halted", body = V1Error),
         (status = 500, description = "Internal read failure (internal_error)", body = V1Error),
+        (status = 503, description = "Overloaded (Retry-After: 1) or shutting_down", body = V1Error),
         (status = 504, description = "Read timed out (timeout)", body = V1Error),
     ),
 )]
@@ -842,122 +737,31 @@ pub async fn boxes_by_token(
         return invalid_token_id();
     };
     let tid = TokenId::from_bytes(raw);
-    // Same fixed-order contract as `boxes_by_template`.
-    if let Err(e) = reject_asc_fixed_order(q.sort.as_deref()) {
-        return *e;
+    match q.unspent_only() {
+        Err(e) => *e,
+        Ok(true) => {
+            let mempool = state.mempool.clone();
+            render_unspent_page(
+                &state,
+                &q,
+                move |page, dir, budget| {
+                    idx.token_unspent_paged_with_budget(&tid, page, dir, budget)
+                },
+                move |excl| pool_unspent_for_token(mempool.as_ref(), &tid, excl),
+            )
+            .await
+        }
+        Ok(false) => {
+            // This index is stored newest first and has no other direction.
+            if let Err(e) = reject_asc_fixed_order(q.order.as_deref()) {
+                return *e;
+            }
+            render_box_page(&state, &q, move |page, _dir| {
+                idx.token_boxes_paged(&tid, page)
+            })
+            .await
+        }
     }
-    render_box_page(
-        &state,
-        q.limit,
-        q.cursor.as_deref(),
-        q.sort.as_deref(),
-        q.decode.unwrap_or(false),
-        move |page, _dir| idx.token_boxes_paged(&tid, page),
-    )
-    .await
-}
-
-/// `GET /api/v1/boxes/unspent/by-token/{token_id}`.
-#[utoipa::path(
-    get, path = "/api/v1/boxes/unspent/by-token/{token_id}", tag = "boxes",
-    params(
-        ("token_id" = String, Path, description = "64-char lowercase hex token id"),
-        ("limit" = Option<u32>, Query, description = "Page size (default 20, cap 500)"),
-        ("cursor" = Option<String>, Query, description = "Opaque page cursor from a prior response"),
-        ("sort" = Option<String>, Query, description = "`desc` (default) or `asc`"),
-        ("decode" = Option<bool>, Query, description = "Semantic-decode each box's contract"),
-        ("include_unconfirmed" = Option<bool>, Query, description = "Merge in unspent mempool outputs"),
-        ("exclude_mempool_spent" = Option<bool>, Query, description = "Drop confirmed boxes already spent in the mempool"),
-    ),
-    responses(
-        (status = 200, description = "Unspent boxes carrying this token (empty page if unknown)", body = Collection<V1Box>),
-        (status = 400, description = "Invalid token_id/sort/cursor", body = V1Error),
-        (status = 409, description = "Extra index disabled", body = V1Error),
-        (status = 503, description = "Extra index syncing/halted; overloaded (Retry-After: 1) or shutting_down", body = V1Error),
-        (status = 500, description = "Internal read failure (internal_error)", body = V1Error),
-        (status = 504, description = "Read timed out (timeout)", body = V1Error),
-    ),
-)]
-pub async fn boxes_unspent_by_token(
-    State(state): State<V1State>,
-    Path(token_hex): Path<String>,
-    V1Query(q): V1Query<UnspentQuery>,
-) -> Response {
-    let idx = match state.indexer() {
-        Ok(i) => i.clone(),
-        Err(e) => return *e,
-    };
-    let Some(raw) = parse_id32(&token_hex) else {
-        return invalid_token_id();
-    };
-    let tid = TokenId::from_bytes(raw);
-    let mempool = state.mempool.clone();
-    render_unspent_page(
-        &state,
-        &q,
-        move |page, dir, budget| idx.token_unspent_paged_with_budget(&tid, page, dir, budget),
-        move |excl| pool_unspent_for_token(mempool.as_ref(), &tid, excl),
-    )
-    .await
-}
-
-// ----- boxes/range --------------------------------------------------------
-
-/// `GET /api/v1/boxes/range` — bare box-id list over a global-index range.
-/// Cursor `{gi}` is genuinely stable (append-only global index).
-#[utoipa::path(
-    get, path = "/api/v1/boxes/range", tag = "boxes",
-    params(
-        ("limit" = Option<u32>, Query, description = "Page size (default 100, cap 2000)"),
-        ("cursor" = Option<String>, Query, description = "Opaque page cursor from a prior response"),
-    ),
-    responses(
-        (status = 200, description = "Box ids in global-index order", body = Collection<String>),
-        (status = 400, description = "Invalid cursor", body = V1Error),
-        (status = 409, description = "Extra index disabled", body = V1Error),
-        (status = 503, description = "Extra index syncing/halted; overloaded (Retry-After: 1) or shutting_down", body = V1Error),
-        (status = 500, description = "Internal read failure (internal_error)", body = V1Error),
-        (status = 504, description = "Read timed out (timeout)", body = V1Error),
-    ),
-)]
-pub async fn box_range(State(state): State<V1State>, V1Query(q): V1Query<RangeQuery>) -> Response {
-    let idx = match state.indexer() {
-        Ok(i) => i.clone(),
-        Err(e) => return *e,
-    };
-    let start_gi = match decode_opt_cursor::<GiCursor>(q.cursor.as_deref()) {
-        Ok(c) => c.map(|c| c.gi).unwrap_or(0),
-        Err(e) => return *e,
-    };
-    let limit = clamp_limit(q.limit, RANGE_DEFAULT_LIMIT, RANGE_MAX_LIMIT);
-    let lo = start_gi;
-    let hi = lo.saturating_add(u64::from(limit) + 1);
-    state
-        .blocking
-        .clone()
-        .run(ReadLane::Scan, move || {
-            let boxes = match idx.boxes_by_global_range(lo, hi) {
-                Ok(boxes) => boxes,
-                Err(error) => return super::indexer_read_failed(error),
-            };
-            let rows: Result<Vec<(String, u64)>, String> = boxes
-                .iter()
-                .map(|b| {
-                    b.box_data
-                        .box_id()
-                        .map(|id| (hex::encode(id.as_bytes()), b.global_index as u64))
-                        .map_err(|e| format!("box_id derivation failed: {e}"))
-                })
-                .collect();
-            let rows = match rows {
-                Ok(r) => r,
-                Err(d) => return assemble_failed(d),
-            };
-            let (rows, page) = Page::from_overfetch(rows, limit, |row| GiCursor { gi: row.1 + 1 });
-            let items: Vec<String> = rows.into_iter().map(|(id, _)| id).collect();
-            Json(Collection { items, page }).into_response()
-        })
-        .await
 }
 
 #[cfg(test)]

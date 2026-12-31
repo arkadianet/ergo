@@ -6,13 +6,12 @@ use utoipa::ToSchema;
 
 /// One operator event for `GET /api/v1/events` — flat shape with optional
 /// per-kind fields so the feed renders without a type registry. `kind` is
-/// one of `blockApplied` / `reorg` / `peerConnected` / `peerDisconnected` /
-/// `indexerStatus` / `syncWedged` / `shadowDivergence`. Reorg-only fields
+/// one of `block_applied` / `reorg` / `peer_connected` / `peer_disconnected` /
+/// `indexer_status` / `sync_wedged` / `shadow_divergence`. Reorg-only fields
 /// (`depth`, `dropped_header_ids`, `returned_tx_ids`, `returned_txs_total`,
 /// `delivered_by`) are best-effort from the node's 32-block committed tail
 /// and the tip-change enrichment; deeper orphan ids are not fabricated.
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
 pub struct ApiNodeEvent {
     /// Monotonic sequence number (gaps = ring eviction).
     pub seq: u64,
@@ -48,16 +47,15 @@ pub struct ApiNodeEvent {
 /// Event-feed page for `GET /api/v1/events`: the retained tail (bounded by
 /// the node-side ring) plus the newest sequence number for `?since=` polls.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
 pub struct ApiNodeEvents {
     pub latest_seq: u64,
+    #[serde(rename = "items")]
     pub events: Vec<ApiNodeEvent>,
 }
 
 /// One retained reorg for `GET /api/v1/diagnostics/reorgs` — postmortem
 /// ring (last 64 **or** 7 days), not the coarse glanceable event feed.
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
 pub struct ApiReorgRecord {
     pub unix_ms: u64,
     pub height: u32,
@@ -77,7 +75,6 @@ pub struct ApiReorgRecord {
 
 /// Envelope for the diagnostics reorg history.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
 pub struct ApiReorgHistory {
     /// Session-total reorgs detected (not reset by age/count prune).
     pub total: u64,
@@ -116,12 +113,12 @@ mod tests {
             v,
             serde_json::json!({
                 "seq": 1,
-                "unixMs": 1_700_000_000_000u64,
+                "unix_ms": 1_700_000_000_000u64,
                 "kind": "reorg",
                 "height": 100,
-                "headerId": "new-tip",
+                "header_id": "new-tip",
                 "depth": 2,
-                "droppedHeaderIds": ["old-100", "old-99"],
+                "dropped_header_ids": ["old-100", "old-99"],
             })
         );
     }
@@ -131,7 +128,7 @@ mod tests {
         let event = ApiNodeEvent {
             seq: 1,
             unix_ms: 1_700_000_000_000,
-            kind: "peerConnected".to_string(),
+            kind: "peer_connected".to_string(),
             height: None,
             header_id: None,
             depth: None,
@@ -149,6 +146,6 @@ mod tests {
         let obj = v.as_object().expect("object");
 
         assert!(!obj.contains_key("depth"));
-        assert!(!obj.contains_key("droppedHeaderIds"));
+        assert!(!obj.contains_key("dropped_header_ids"));
     }
 }

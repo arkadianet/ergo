@@ -407,6 +407,13 @@ pub enum ChainClientError {
     PageTooLarge { blocks: u32, limit: usize },
     #[error("chain history is unavailable: {reason}")]
     UnsupportedHistory { reason: String },
+    /// The node does not serve the chain data of this wallet's version.
+    #[error(
+        "the node does not serve {}: update ergo-walletd and the node together, \
+         both to 0.19.0 or later",
+        ergo_wallet_protocol::chain::WALLET_SYNC_PATH
+    )]
+    VersionMismatch,
     #[error("chain client failure: {0}")]
     Failure(String),
 }
