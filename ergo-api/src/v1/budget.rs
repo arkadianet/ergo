@@ -51,18 +51,22 @@ impl Asked {
         Some(value)
     }
 
+    /// A number in any spelling the handler takes: `01` is 1 there too.
+    fn number(&self, name: &str) -> Option<u64> {
+        self.get(name)?.parse().ok()
+    }
+
     /// The page size the handler comes to.
     fn page(&self, name: &str, default: u64, most: u64) -> u64 {
-        self.get(name)
-            .and_then(|value| value.parse::<u64>().ok())
-            .map_or(default, |asked| asked.clamp(1, most))
+        let asked = self.number(name);
+        asked.map_or(default, |asked| asked.clamp(1, most))
     }
 
     /// Rows of a height series: neighbours are read as one range, points with
     /// a distance between them one by one.
     fn series(&self, most: u64) -> u64 {
         let apart = matches!(self.get("resolution"), Some("hour" | "day"))
-            || self.get("step").is_some_and(|step| step != "1");
+            || self.number("step").is_some_and(|step| step != 1);
         if apart {
             self.page("limit", 720, most.min(1_024))
         } else {
@@ -148,6 +152,14 @@ mod tests {
             ("stats/supply", vec![("limit", "16384")], 63),
             // At most 1024 points are looked up one by one.
             ("stats/supply", vec![("step", "2"), ("limit", "16384")], 15),
+            // The handler reads a number, however it is written.
+            ("stats/supply", vec![("step", "01"), ("limit", "16384")], 63),
+            (
+                "stats/supply",
+                vec![("step", "+1"), ("limit", "016384")],
+                63,
+            ),
+            ("mining/miner-stats", vec![("window", "016384")], 63),
             ("stats/difficulty", vec![("resolution", "day")], 10),
             ("stats/fees", vec![], 13),
             ("mining/miner-stats", vec![], 1),
