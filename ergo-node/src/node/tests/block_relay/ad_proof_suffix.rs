@@ -169,6 +169,59 @@ fn recent_block_sizes_follow_the_removal_of_ad_proofs() {
 }
 
 #[test]
+fn recent_blocks_retry_the_oldest_height_after_a_proof_sweep() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut state, handle) = named_devnet_node(dir.path(), "retry");
+    let first = mine_and_apply(&mut state, &handle);
+    for _ in 2..=4 {
+        mine_and_apply(&mut state, &handle);
+    }
+    handle_sync_tick_at(&mut state, Instant::now());
+    let cached = state.recent_blocks_cache.as_ref().unwrap();
+    let original = cached.blocks.clone();
+    let scan = cached.proof_scan;
+    assert_eq!(original.len(), 4);
+    let proof = ad_proof_section(&state, first);
+    let proof_len = state
+        .store
+        .get_block_section(&proof)
+        .unwrap()
+        .unwrap()
+        .len() as u64;
+
+    // The sweep remeasures height 1 while its extension is unavailable.
+    // The remaining [4, 3, 2] is contiguous but incomplete.
+    let kind = ModifierTypeId::Extension.as_byte();
+    let (_, ids) = stored_inventory(&state, first)
+        .into_iter()
+        .find(|(ty, _)| *ty == kind)
+        .unwrap();
+    let id = ids[0];
+    let ext = state.store.get_block_section(&id).unwrap().unwrap();
+    assert!(state.store.delete_block_section(&id).unwrap());
+    set_suffix(&mut state, Some(2));
+    handle_sync_tick_at(&mut state, Instant::now());
+    assert!(!has_ad_proof(&state, first));
+    let retained = state.recent_blocks_cache.as_ref().unwrap();
+    assert_eq!(retained.proof_scan, scan);
+    assert!(std::sync::Arc::ptr_eq(&retained.blocks, &original));
+
+    state
+        .store
+        .store_block_section_typed(&id, &ext, kind)
+        .unwrap();
+    handle_sync_tick_at(&mut state, Instant::now());
+    let refreshed = state.recent_blocks_cache.as_ref().unwrap();
+    assert!(refreshed.proof_scan > scan);
+    assert_eq!(refreshed.blocks.len(), 4);
+    assert_eq!(refreshed.blocks[3].height, 1);
+    assert_eq!(
+        refreshed.blocks[3].size_bytes,
+        original[3].size_bytes - proof_len
+    );
+}
+
+#[test]
 fn ad_proofs_that_leave_the_suffix_are_removed_by_the_sync_tick() {
     let dir = tempfile::tempdir().unwrap();
     let (mut state, handle) = named_devnet_node(dir.path(), "node");
