@@ -25,12 +25,14 @@ pub use decode::{
     decode_input_with_mode, decode_nipopow_proof_json, decode_output_with_mode, decode_registers,
     decode_registers_with_mode, decode_scala_full_block, decode_scala_header,
     decode_scala_header_struct, decode_scala_nipopow_proof, decode_scala_popow_header,
-    decode_scala_transaction, decode_scala_transaction_with_mode, DecodeError, DecodeMode,
-    DecodedFullBlock, DESERIALIZE, NON_CANONICAL,
+    decode_scala_transaction, decode_scala_transaction_with_mode,
+    decode_scala_unsigned_transaction, DecodeError, DecodeMode, DecodedFullBlock, DESERIALIZE,
+    NON_CANONICAL,
 };
 pub use encode::context_extension_entries;
 pub use types::{
     ScalaAdProofs, ScalaAsset, ScalaBlockSection, ScalaBlockTransactions, ScalaDataInput,
     ScalaExtension, ScalaFullBlock, ScalaHeader, ScalaInput, ScalaOutput, ScalaOutputInput,
     ScalaPowSolutions, ScalaSpendingProof, ScalaTransaction, ScalaTransactionInput,
+    ScalaUnsignedInput, ScalaUnsignedTransaction, ScalaUnsignedTransactionInput,
 };
