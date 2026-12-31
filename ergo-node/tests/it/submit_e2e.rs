@@ -116,47 +116,81 @@ async fn api_unconfigured_boot_serves_reads_and_denies_shutdown() {
         .expect("shutdown request was not dispatched");
 }
 
-/// Scala `/info` `restApiUrl` must reflect the actually-bound socket,
-/// not the requested bind string. Regression guard for the bind →
-/// serve_on split: when `api_bind = 127.0.0.1:0`, the kernel assigns an
-/// ephemeral port and `ScalaCompatStatic` must be constructed with the
-/// resolved address so wallets and explorers see a dialable URL.
-///
-/// Drives the real TCP socket (not the in-memory router) because the
-/// risk being guarded is in the construction order of `rest_api_url`,
-/// which is invisible from a router-only test.
+/// The listener belongs to the test. No external host is contacted.
+async fn peer_rest_urls(listener: &tokio::net::TcpListener) -> Vec<String> {
+    use ergo_p2p::handshake::{
+        deserialize_handshake_with_consumed, PeerFeature, MAX_HANDSHAKE_SIZE,
+    };
+    use tokio::io::AsyncReadExt;
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut bytes = vec![0; MAX_HANDSHAKE_SIZE];
+        let mut len = 0;
+        let spec = loop {
+            let n = socket.read(&mut bytes[len..]).await.unwrap();
+            assert_ne!(n, 0, "incomplete handshake");
+            len += n;
+            if let Ok((handshake, _)) = deserialize_handshake_with_consumed(&bytes[..len]) {
+                break handshake.peer_spec;
+            }
+        };
+        assert!(spec
+            .features
+            .iter()
+            .any(|f| matches!(f, PeerFeature::SessionId { .. })));
+        assert!(spec
+            .features
+            .iter()
+            .any(|f| matches!(f, PeerFeature::Mode { .. })));
+        spec.features
+            .into_iter()
+            .filter_map(|f| match f {
+                PeerFeature::RestApiUrl { url } => Some(url),
+                _ => None,
+            })
+            .collect()
+    })
+    .await
+    .expect("the node should send its handshake to the configured peer")
+}
+
 #[tokio::test]
-async fn rest_api_url_reflects_actual_bound_port() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let config = make_test_config(tmp.path().to_path_buf());
-    let handle = spawn_node(config).await;
-
-    let addr = handle.api_addr.expect("api should be bound");
-
-    let mut stream = tokio::net::TcpStream::connect(addr)
-        .await
-        .expect("connect to bound port");
-    let req = format!("GET /info HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
-    stream
-        .write_all(req.as_bytes())
-        .await
-        .expect("write request");
-    let mut response = Vec::new();
-    stream
-        .read_to_end(&mut response)
-        .await
-        .expect("read response");
-    let text = String::from_utf8(response).expect("utf-8 response");
-
-    let expected = format!("\"restApiUrl\":\"http://{addr}\"");
-    assert!(
-        text.contains(&expected),
-        "Scala /info must publish the actual bound URL ({expected}), got body:\n{text}",
-    );
-
-    handle.shutdown().await.expect("clean shutdown");
+async fn public_rest_url_is_opt_in_and_matches_info_and_handshake() {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap();
+    for public in [None, Some("https://1.1.1.1:9443")] {
+        let tmp = tempfile::tempdir().unwrap();
+        let peer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = make_test_config(tmp.path().to_owned());
+        config.known_peers = vec![peer.local_addr().unwrap()];
+        config.api_public_url = public.map(|url| url.parse().unwrap());
+        let handle = spawn_node(config).await;
+        let addr = handle.api_addr.expect("API listener");
+        assert!(addr.ip().is_loopback());
+        let info: serde_json::Value = client
+            .get(format!("http://{addr}/info"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            info.get("restApiUrl"),
+            public.map(serde_json::Value::from).as_ref()
+        );
+        assert_eq!(
+            peer_rest_urls(&peer).await,
+            public.into_iter().collect::<Vec<_>>()
+        );
+        handle.shutdown().await.unwrap();
+    }
 }
 
 /// Voted-params boundary: the params snapshot read inside
@@ -339,7 +373,10 @@ async fn api_bind_failure_degrades_to_no_api() {
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let mut config = make_test_config(tmp.path().to_path_buf());
+    let peer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    config.known_peers = vec![peer.local_addr().unwrap()];
     config.api_bind = Some(blocked);
+    config.api_public_url = Some("https://1.1.1.1".parse().unwrap());
 
     let handle = spawn_node(config).await;
     assert!(
@@ -351,6 +388,7 @@ async fn api_bind_failure_degrades_to_no_api() {
         handle.api_addr,
     );
 
+    assert!(peer_rest_urls(&peer).await.is_empty());
     handle.shutdown().await.expect("clean shutdown");
     drop(blocker);
 }

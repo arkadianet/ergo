@@ -290,9 +290,6 @@ pub(super) async fn bind(
 
     let (api_shutdown_tx, api_shutdown_rx) = oneshot::channel::<()>();
 
-    // Bind first so `rest_api_url` reflects the actual port (matters
-    // for `:0` ephemeral binds in tests and embedders).
-    //
     // Bind failure is logged-and-degraded, not fatal: REST is an
     // operator surface, not a prerequisite for sync / validation
     // availability. A test or embedder that needs strict bind
@@ -334,7 +331,10 @@ pub(super) async fn bind(
         state_type: config.state_type,
         voting_length: config.chain_spec.voting.voting_length,
         launch_time_unix_ms: api_info.started_at_unix_ms,
-        rest_api_url: Some(format!("http://{actual}")),
+        rest_api_url: config
+            .api_public_url
+            .as_ref()
+            .map(|url| url.as_str().to_owned()),
         min_relay_fee_nano_erg: config.mempool_config.min_relay_fee_nano_erg,
     };
     let scala_compat_bridge_arc = Arc::new(

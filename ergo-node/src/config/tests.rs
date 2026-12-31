@@ -327,11 +327,51 @@ fn load_dedupes_user_peer_matching_seed() {
 }
 
 #[test]
+fn public_rest_url_is_independent_of_the_bind_and_local_peer_policy() {
+    let cfg = write_toml(
+        r#"
+        [api]
+        public_url = "https://1.1.1.1:9443"
+    "#,
+    );
+    let node = NodeConfig::load(minimal_cli(Some(&cfg))).unwrap();
+    assert_eq!(
+        node.api_public_url.unwrap().as_str(),
+        "https://1.1.1.1:9443"
+    );
+    assert!(node.api_bind.unwrap().ip().is_loopback());
+
+    let cfg = write_toml(
+        r#"
+        [api]
+        public_bind = true
+        bind = "0.0.0.0:9099"
+    "#,
+    );
+    assert!(NodeConfig::load(minimal_cli(Some(&cfg)))
+        .unwrap()
+        .api_public_url
+        .is_none());
+
+    let cfg = write_toml(
+        r#"
+        [peers]
+        allow_local = true
+        [api]
+        public_url = "http://10.1.2.3:9099"
+    "#,
+    );
+    let err = NodeConfig::load(minimal_cli(Some(&cfg))).unwrap_err();
+    assert!(err.contains("[api] public_url"), "{err}");
+}
+
+#[test]
 fn default_api_bind_is_loopback() {
     let toml = default_toml();
     let cli = minimal_cli(Some(&toml));
     let cfg = NodeConfig::load(cli).expect("load");
     let addr = cfg.api_bind.expect("default bind set");
+    assert!(cfg.api_public_url.is_none());
     assert!(!cfg.peer_details.reverse_dns);
     assert!(!cfg.peer_details.auto_download);
     assert!(cfg.peer_details.geoip_db.is_none());
@@ -410,10 +450,13 @@ fn api_local_reverse_proxy_explicit_true() {
 
 #[test]
 fn api_disabled_yields_none() {
-    let path = write_toml("[api]\ndisabled = true\n\n[peers]\nknown = [\"127.0.0.1:9030\"]\n");
+    let path = write_toml(
+        "[api]\ndisabled = true\npublic_url = \"https://node.invalid\"\n\n[peers]\nknown = [\"127.0.0.1:9030\"]\n",
+    );
     let cli = minimal_cli(Some(&path));
     let cfg = NodeConfig::load(cli).expect("load");
     assert!(cfg.api_bind.is_none());
+    assert!(cfg.api_public_url.is_none());
 }
 
 #[test]

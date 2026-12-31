@@ -26,6 +26,7 @@ infrastructure.
 
 ### Added
 
+- `[api] public_url` lets wallets discover the public REST address through the peer handshake. `GET /info` now reports this address as `restApiUrl` and omits the field when unset. The default is unset.
 - `GET /api/v1/node/credentials/self` checks a key of any scope. The dashboard now checks a key in one request.
 
 ### Changed

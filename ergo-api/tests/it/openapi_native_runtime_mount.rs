@@ -460,7 +460,7 @@ fn security() -> Arc<ApiSecurity> {
     Arc::new(ApiSecurity::new(hash).expect("valid 64-char hex hash"))
 }
 
-fn ctx(submit: Option<Arc<dyn NodeSubmit>>) -> ServerCtx {
+pub(crate) fn ctx(submit: Option<Arc<dyn NodeSubmit>>) -> ServerCtx {
     ServerCtx {
         read: read(),
         compat: None,
