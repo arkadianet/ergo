@@ -38,6 +38,23 @@ that file and checks the behavior described here.
 Block port 9099 in the firewall even though it listens only on loopback. Port
 9030 stays open for peers and does not go through the proxy.
 
+## After an upgrade to 0.19.0
+
+An nginx file that you took from an older version needs the new rules of
+[`deploy/nginx/ergo-node.conf`](../deploy/nginx/ergo-node.conf). Two of them
+matter most:
+
+- **`location ~ ^/api/v1/wallet-sync`** answers `403`. The addresses that only
+  `ergo-walletd` needs moved there from `/api/v1/chain/…`. The rule of an older
+  file does not match them, so the public can use them.
+- **`location ~ ^/api/v1/(script|transactions/(build|check))`** has the limit for
+  script runs. `transactions/check` replaced `transactions/simulate` and costs as
+  much. With an older file it falls under the looser limit for reading
+  transactions, and one client can use up the budget that all of them share.
+
+Take over the whole file, put your host name and certificate paths in, and test
+it with `sudo nginx -t` before you reload nginx.
+
 ## What the example limits
 
 | Limit | Value |
