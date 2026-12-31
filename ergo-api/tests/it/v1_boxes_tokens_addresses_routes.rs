@@ -4,9 +4,7 @@
 //! Convention-lock tests: the honest `indexer_disabled` / `_syncing` /
 //! `_halted` gating (v1 mounts unconditionally, never a bare 404 for a disabled
 //! subsystem), the `{items, page}` collection envelope, the canonical typed
-//! `invalid_*` reasons, the `addresses/{addr}/{boxes,unspent}` ≡
-//! `boxes/{by-address,unspent/by-address}` dual mount (O10), and the honest
-//! `state_unavailable` for the not-yet-indexable mint-order token list (G3).
+//! `invalid_*` reasons, and pages that a new block does not move.
 //! Handlers are driven via `oneshot`. Successful missing-data reads use
 //! a real empty store; storeless handles model only syncing/halted gating.
 
@@ -491,4 +489,120 @@ async fn malformed_json_body_is_v1_bad_request_envelope() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(reason(&body), "bad_request");
+}
+
+// ----- paging -------------------------------------------------------------
+
+/// Boxes with one token at the test's address, one transaction each.
+fn payments(count: u8, first: u8) -> Vec<ergo_ser::transaction::Transaction> {
+    use ergo_ser::ergo_box::ErgoBoxCandidate;
+    let script =
+        ergo_ser::address::decode_address_to_tree_bytes(&mainnet_address(), NetworkPrefix::Mainnet)
+            .unwrap();
+    let tree =
+        ergo_ser::ergo_tree::read_ergo_tree(&mut ergo_primitives::reader::VlqReader::new(&script))
+            .unwrap();
+    let token = ergo_ser::token::Token {
+        token_id: ergo_primitives::digest::Digest32::from_bytes([1; 32]),
+        amount: 5,
+    };
+    (first..first + count)
+        .map(|n| ergo_ser::transaction::Transaction {
+            inputs: vec![spend(ergo_primitives::digest::Digest32::from_bytes(
+                [n; 32],
+            ))],
+            data_inputs: vec![],
+            output_candidates: vec![ErgoBoxCandidate::new(
+                1_000_000 + u64::from(n),
+                tree.clone(),
+                1,
+                vec![token.clone()],
+                ergo_ser::register::AdditionalRegisters::empty(),
+            )
+            .unwrap()],
+        })
+        .collect()
+}
+
+fn spend(box_id: ergo_indexer_types::BoxId) -> ergo_ser::input::Input {
+    use ergo_ser::input::{ContextExtension, Input, SpendingProof};
+    Input {
+        box_id,
+        spending_proof: SpendingProof::new(vec![1], ContextExtension::empty()).unwrap(),
+    }
+}
+
+fn only_output(tx: &ergo_ser::transaction::Transaction) -> ergo_indexer_types::BoxId {
+    let made = ergo_ser::ergo_box::ErgoBox {
+        candidate: tx.output_candidates[0].clone(),
+        transaction_id: ergo_ser::transaction::transaction_id(tx).unwrap(),
+        index: 0,
+    };
+    made.box_id().unwrap()
+}
+
+/// A block between two pages adds boxes in front of the list and spends one
+/// that was still to come: nothing is shown twice and nothing is left out.
+#[tokio::test]
+async fn a_new_block_does_not_move_the_next_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = ergo_indexer::IndexerStore::open(&dir.path().join("index.redb")).unwrap();
+    let handle = IndexerHandle::with_store(store, HEIGHT as u64);
+    handle.set_status(IndexerStatus::CaughtUp);
+    let index: Arc<dyn IndexerQuery> = Arc::new(handle.clone());
+    let apply = |meta: &ergo_indexer::IndexerMeta, height: i32, txs: &[_]| {
+        let block = ergo_indexer::IndexerBlock {
+            height,
+            header_id: ergo_primitives::digest::Digest32::from_bytes([height as u8; 32]),
+            transactions: txs,
+        };
+        ergo_indexer::apply_block(&handle.store().unwrap(), meta, &block).unwrap()
+    };
+    let older = payments(6, 1);
+    let ids: Vec<String> = older
+        .iter()
+        .map(|tx| hex::encode(only_output(tx).as_bytes()))
+        .collect();
+    let meta = apply(&ergo_indexer::IndexerMeta::empty(), 1, &older);
+
+    let address = mainnet_address();
+    let token = "01".repeat(32);
+    let lists = [
+        (format!("by-address/{address}?limit=2"), [&ids[3], &ids[2]]),
+        (format!("by-token/{token}?limit=2"), [&ids[3], &ids[2]]),
+        (
+            format!("by-address/{address}?limit=2&state=unspent"),
+            [&ids[2], &ids[1]],
+        ),
+        (
+            format!("by-token/{token}?limit=2&state=unspent"),
+            [&ids[2], &ids[1]],
+        ),
+    ];
+    let shown = |body: &serde_json::Value| -> Vec<String> {
+        let items = body["items"].as_array().unwrap().iter();
+        items
+            .map(|b| b["box_id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let mut cursors = Vec::new();
+    for (list, _) in &lists {
+        let (status, body) = get(Some(index.clone()), &format!("/api/v1/boxes/{list}")).await;
+        assert_eq!(status, StatusCode::OK, "{list} {body}");
+        assert_eq!(shown(&body), [ids[5].as_str(), ids[4].as_str()], "{list}");
+        cursors.push(body["page"]["next_cursor"].as_str().unwrap().to_owned());
+    }
+    let mut newer = payments(1, 11);
+    newer[0].inputs = vec![spend(only_output(&older[3]))];
+    let more = payments(2, 12)
+        .into_iter()
+        .flat_map(|tx| tx.output_candidates);
+    newer[0].output_candidates.extend(more);
+    apply(&meta, 2, &newer);
+    for ((list, expected), cursor) in lists.iter().zip(&cursors) {
+        let uri = format!("/api/v1/boxes/{list}&cursor={cursor}");
+        let (status, body) = get(Some(index.clone()), &uri).await;
+        assert_eq!(status, StatusCode::OK, "{list} {body}");
+        assert_eq!(shown(&body), expected.map(String::as_str), "{list}");
+    }
 }

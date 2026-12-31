@@ -1434,6 +1434,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/V1Error'
+        '503':
+          description: 'Read capacity busy (overloaded, Retry-After: 1) or shutting_down'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1Error'
+        '504':
+          description: Read timed out (timeout)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1Error'
   /api/v1/mempool/summary:
     get:
       tags:
@@ -1536,6 +1548,18 @@ paths:
                 $ref: '#/components/schemas/V1Error'
         '413':
           description: Mempool filter scan or result budget exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1Error'
+        '503':
+          description: 'Read capacity busy (overloaded, Retry-After: 1) or shutting_down'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1Error'
+        '504':
+          description: Read timed out (timeout)
           content:
             application/json:
               schema:
@@ -2559,7 +2583,7 @@ paths:
           minimum: 0
       - name: limit
         in: query
-        description: Page size (default 720, cap 16384)
+        description: Page size (default 720, cap 16384, or 1024 with a distance between points)
         required: false
         schema:
           type: integer
@@ -2727,7 +2751,7 @@ paths:
           minimum: 1
       - name: limit
         in: query
-        description: Page size (default 720, cap 16384)
+        description: Page size (default 720, cap 16384, or 1024 with a distance between points)
         required: false
         schema:
           type: integer
@@ -2996,6 +3020,12 @@ paths:
                 $ref: '#/components/schemas/TxCheckReport'
         '400':
           description: The body is no transaction (deserialize); the detail names the place
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1Error'
+        '401':
+          description: API key required when [api.script] require_api_key = true
           content:
             application/json:
               schema:
@@ -3429,6 +3459,14 @@ paths:
         required: true
         schema:
           type: string
+      - name: height
+        in: query
+        description: Height of that tip, named in a `stale_tip` answer
+        required: false
+        schema:
+          type: integer
+          format: int32
+          minimum: 0
       - name: id
         in: path
         required: true
@@ -7376,6 +7414,7 @@ components:
       properties:
         ergo_tree:
           type: string
+      additionalProperties: false
     EvaluationView:
       type: object
       description: |-
@@ -8166,6 +8205,7 @@ components:
       properties:
         active:
           type: boolean
+      additionalProperties: false
     PeerControlResult:
       type: object
       properties:
@@ -8714,6 +8754,7 @@ components:
           - 'null'
         url:
           type: string
+      additionalProperties: false
     RentCollection:
       type: string
       description: How a block would collect the rent of a box.
@@ -9149,6 +9190,7 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/VoteTarget'
+      additionalProperties: false
     ShutdownAccepted:
       type: object
       description: The answer to an accepted shutdown.
@@ -10872,6 +10914,7 @@ components:
         target:
           type: integer
           format: int64
+      additionalProperties: false
     VotesHistory:
       type: object
       description: |-

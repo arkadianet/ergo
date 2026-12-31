@@ -40,6 +40,7 @@ impl IndexerQuery for HealthStub {
         IndexerStatus::CaughtUp
     }
     fn health(&self) -> Result<IndexerHealthDto, IndexerReadError> {
+        crate::assert_off_runtime();
         Ok(self.0.clone())
     }
     fn box_by_id(&self, _: &BoxId) -> Result<Option<IndexedBoxDto>, IndexerReadError> {

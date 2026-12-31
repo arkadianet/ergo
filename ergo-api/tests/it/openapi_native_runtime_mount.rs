@@ -1457,3 +1457,63 @@ async fn authenticated_route_scope_inventory() {
         include_str!("../fixtures/authenticated_route_scopes.txt")
     );
 }
+
+/// The documentation promises `400 invalid_params` for a query name an address
+/// does not take. Asked of every native address, with a key.
+#[tokio::test]
+async fn every_native_route_refuses_an_unknown_query_name() {
+    let app = router_with_mempool_and_security(fully_wired_ctx(), Some(admin()), Some(security()));
+    let mut asked = 0;
+    for operation in openapi_operations(&native_openapi().unwrap()) {
+        // Load balancers add names of their own to a probe.
+        let probe = ["/api/v1/node/liveness", "/api/v1/node/readiness"];
+        if !operation.path.starts_with("/api/v1/") || probe.contains(&operation.path.as_str()) {
+            continue;
+        }
+        let request = Request::builder()
+            .method(Method::from_bytes(operation.method.to_uppercase().as_bytes()).unwrap())
+            .uri(format!("{}?limmit=1", probe_path(&operation.path)))
+            .header(API_KEY_HEADER, "hello")
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{operation:?} {body}");
+        assert_eq!(body["error"]["reason"], "invalid_params", "{operation:?}");
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.contains("`limmit`"), "{operation:?} {message}");
+        asked += 1;
+    }
+    assert!(asked > 85, "{asked}");
+}
+
+/// The names the documentation does list get past that rule.
+#[tokio::test]
+async fn every_documented_query_name_is_taken() {
+    let app = router_with_mempool_and_security(fully_wired_ctx(), Some(admin()), Some(security()));
+    let document = serde_json::to_value(native_openapi().unwrap()).unwrap();
+    for (path, item) in document["paths"].as_object().unwrap() {
+        let parameters = item["get"]["parameters"].as_array();
+        for parameter in parameters.into_iter().flatten() {
+            if parameter["in"] != "query" || !path.starts_with("/api/v1/") {
+                continue;
+            }
+            let name = parameter["name"].as_str().unwrap();
+            let uri = format!("{}?{name}=1", probe_path(path));
+            let request = Request::get(&uri).header(API_KEY_HEADER, "hello");
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let body = to_bytes(response.into_body(), 1 << 24).await.unwrap();
+            let body = String::from_utf8_lossy(&body);
+            let refused =
+                body.contains("unknown query parameter") || body.contains("unknown field");
+            assert!(!refused, "{uri}: {body}");
+        }
+    }
+}

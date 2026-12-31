@@ -222,6 +222,15 @@ fn unconfirmed_cost_matches_all_views_and_unknown_is_null() {
             .unwrap()
             .available
     );
+    let (estimate, fees) = bridge
+        .pool_fee_forecast(120_000, 1000, 0, &[2, 1440])
+        .unwrap();
+    let alone = bridge.pool_fee_estimate(120_000, 1000, 0).unwrap();
+    assert_eq!(format!("{estimate:?}"), format!("{alone:?}"));
+    assert_eq!(
+        fees,
+        [2, 1440].map(|m| bridge.pool_recommended_fee(m, 1000))
+    );
     assert_eq!(bridge.pool_wait_estimate_ms(2_500_000, 10_000), None);
     assert_eq!(bridge.pool_expected_wait_time_ms(2_500_000, 0), 0);
     let mut digest = bridge;

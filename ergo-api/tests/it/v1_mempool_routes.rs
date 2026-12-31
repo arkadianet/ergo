@@ -241,6 +241,7 @@ impl NodeChainQuery for StubChain {
         filter: Option<&PoolTxFilter<'_>>,
         visit: &mut dyn FnMut(String) -> bool,
     ) -> PoolScanOutcome {
+        crate::assert_off_runtime();
         let rows = match filter {
             Some(PoolTxFilter::ErgoTree(_)) => self.pool_txs_by_ergo_tree(&[]),
             Some(PoolTxFilter::BoxId(_)) => self.pool_txs_by_box_id(&[0; 32]),
@@ -295,7 +296,24 @@ impl NodeChainQuery for StubChain {
             estimate_capped: false,
         })
     }
+    fn pool_recommended_fee(&self, _minutes: u32, _tx_size_bytes: u32) -> u64 {
+        unreachable!("the estimate and its tiers come from one look at the pool")
+    }
+    fn pool_fee_forecast(
+        &self,
+        target_wait_ms: u64,
+        tx_size_bytes: u32,
+        tx_cost_units: u64,
+        waits_minutes: &[u32],
+    ) -> Option<(ergo_api::types::ApiFeeEstimate, Vec<u64>)> {
+        let estimate = self.pool_fee_estimate(target_wait_ms, tx_size_bytes, tx_cost_units)?;
+        let fees = waits_minutes
+            .iter()
+            .map(|minutes| 9_000_000 / u64::from(*minutes));
+        Some((estimate, fees.collect()))
+    }
     fn pool_fee_histogram(&self, _bins: u32, _maxtime_ms: u64) -> Vec<ScalaFeeHistogramBin> {
+        crate::assert_off_runtime();
         vec![
             ScalaFeeHistogramBin {
                 n_txns: 2,
@@ -818,6 +836,32 @@ async fn detail_with_populated_view_renders_real_io_boxes() {
     assert_eq!(ins.len(), 1);
     assert_eq!(ins[0]["value"].as_str(), Some("3000000"));
     assert!(ins[0]["address"].is_string(), "input address: {body}");
+}
+
+/// It goes over the pool, so it costs more than a point lookup: a client with
+/// the default budget of 40 tokens gets 10 at once, not 40.
+#[tokio::test]
+async fn fee_estimate_is_charged_as_a_heavy_read() {
+    let app = app();
+    let mut answered = 0;
+    for _ in 0..16 {
+        let request = Request::get("/api/v1/mempool/fee-estimate").extension(
+            axum::extract::ConnectInfo(std::net::SocketAddr::from(([203, 0, 113, 5], 40_000))),
+        );
+        let request = request.body(Body::empty()).unwrap();
+        match app.clone().oneshot(request).await.unwrap().status() {
+            StatusCode::OK => answered += 1,
+            status => assert_eq!(status, StatusCode::TOO_MANY_REQUESTS),
+        }
+    }
+    assert!((10..16).contains(&answered), "{answered}");
+}
+
+#[tokio::test]
+async fn an_empty_ergo_tree_is_no_filter() {
+    let (status, body) = get(app(), "/api/v1/mempool/transactions?ergo_tree=").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["reason"], "invalid_ergo_tree");
 }
 
 #[tokio::test]
