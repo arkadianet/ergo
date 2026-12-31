@@ -134,8 +134,13 @@ decimal text. Compare and store cursors without floating-point conversion.
 
 - After a crash the node applies up to 8 blocks again, and the extra index
   indexes them again. Their events are published again with a new `seq`, and
-  webhooks deliver them again as new deliveries. Recognize a repeated block by
-  its header id, and a repeated box or transaction change by its id and height.
+  webhooks deliver them again as new deliveries. An event is a repetition only
+  if its kind, its `header_id` and the box, token or transaction it is about
+  are all the same as before; the height does not replace the `header_id`, since
+  another block can have it. `box_reverted`, `box_unspent` and `token_reverted`
+  are events of their own that take back an earlier one with the same ids: apply
+  them, and forget the event they take back, so that it counts when it comes
+  again.
 - Every bus event has a global, monotonically increasing `seq`. Production
   restores retained realtime records from `webhooks.redb` before activating
   publishers. Orderly shutdown drains the journal and releases unused cursor

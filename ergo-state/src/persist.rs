@@ -62,6 +62,9 @@ use crate::store::{
 struct CommitWatch {
     state: Mutex<CommitState>,
     cond: Condvar,
+    /// Runs when a commit is done and its jobs are not counted yet.
+    #[cfg(test)]
+    before_count: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 #[derive(Default)]
@@ -77,6 +80,9 @@ struct CommitState {
     /// far. Strictly monotonic on success — independent of block height,
     /// so it remains correct across rollback / reorg branch swaps.
     committed_count: u64,
+    /// `committed_count` after the commit in progress. Readers can see its
+    /// blocks shortly before they are counted.
+    begun_count: u64,
     synchronously_durable_count: u64,
     /// First persist error since pipeline start, if any. Sticky:
     /// subsequent `wait_for` calls keep returning it until the pipeline
@@ -97,6 +103,8 @@ impl CommitWatch {
                 ..CommitState::default()
             }),
             cond: Condvar::new(),
+            #[cfg(test)]
+            before_count: Mutex::default(),
         })
     }
 
@@ -113,6 +121,10 @@ impl CommitWatch {
     }
 
     fn record_committed_jobs(&self, n: u64, synchronously_durable: bool) {
+        #[cfg(test)]
+        if let Some(call) = &*self.before_count.lock().unwrap() {
+            call();
+        }
         let mut s = self.take_lock();
         s.committed_count = s.committed_count.saturating_add(n);
         if synchronously_durable {
@@ -140,6 +152,20 @@ impl CommitWatch {
             seq.store(state.committed_count, Ordering::Release);
         }
         state.durable_seq = durable_seq;
+    }
+
+    /// A commit of `n` jobs begins.
+    fn record_begun(&self, n: u64) {
+        let mut state = self.take_lock();
+        state.begun_count = state.committed_count + n;
+    }
+
+    /// The number of jobs a durable commit would surely cover, if readers can
+    /// have seen one that is not durable.
+    fn jobs_to_flush(&self) -> Option<u64> {
+        let state = self.take_lock();
+        let visible = state.begun_count.max(state.committed_count);
+        (visible > state.synchronously_durable_count).then_some(state.committed_count)
     }
 
     /// The next commit will be made durable right after it.
@@ -424,7 +450,7 @@ const MAX_DEFERRED: Duration = Duration::from_secs(10);
 
 /// The same at the tip, where the next blocks make the headers durable. Longer
 /// than [`TIP_BLOCKS_PER_DURABLE_COMMIT`] blocks usually take.
-const MAX_DEFERRED_AT_TIP: Duration = Duration::from_secs(30 * 60);
+pub const MAX_DEFERRED_AT_TIP: Duration = Duration::from_secs(30 * 60);
 
 impl DeferredCommits {
     /// Call with the write transaction open, so that a durable commit on
@@ -496,8 +522,8 @@ impl FlushGate {
         if self.deferred.tip_blocks() == 0 {
             return Ok(());
         }
-        let jobs = self.watch.take_lock().committed_count;
-        if self.watch.jobs_not_durable() > 0 {
+        if let Some(jobs) = self.watch.jobs_to_flush() {
+            // Waits for a commit in progress, whose blocks may be visible.
             self.deferred.make_durable(&self.db)?;
             self.watch.record_durable_jobs(jobs);
         }
@@ -997,6 +1023,7 @@ impl PersistPipeline {
             for job in &mut batch {
                 job.durable = false;
             }
+            watch.record_begun(batch_size as u64);
             if durable {
                 watch.record_flushing();
             }
@@ -1027,6 +1054,11 @@ impl PersistPipeline {
                             commit_ms,
                             "persist batch",
                         );
+                    }
+                    // After the commit: a durable one before it did not cover
+                    // it. A sync has its own interval instead.
+                    if !durable && tip_blocks > 0 {
+                        deferred.mark();
                     }
                     // Authoritative commit barrier: bump the watch FIRST,
                     // then emit per-job result events. Any waiter in
@@ -2141,6 +2173,56 @@ mod tests {
         assert!(gate.wait().is_err());
         pipeline.commit_watch.record_error(6, "disk full".into());
         assert!(matches!(gate.wait(), Err(StateError::PersistFailed { .. })));
+    }
+
+    #[test]
+    fn the_gate_covers_a_visible_block_that_is_not_counted_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gate.redb");
+        let db = Arc::new(Database::create(&path).unwrap());
+        let options = test_options();
+        let deferred = Arc::clone(&options.deferred);
+        deferred.set_tip_blocks(8);
+        let mut pipeline = PersistPipeline::new(Arc::clone(&db), path, 4, options, None);
+        let gate = pipeline.flush_gate(db, Arc::clone(&deferred));
+        let (send, durable) = std::sync::mpsc::channel();
+        let before_count = &pipeline.commit_watch.before_count;
+        *before_count.lock().unwrap() = Some(Box::new(move || {
+            // A durable commit takes the mark away.
+            deferred.mark();
+            gate.make_durable().unwrap();
+            send.send(deferred.since.lock().unwrap().is_none()).unwrap();
+        }));
+        pipeline.send(minimal_job(1)).unwrap();
+        assert!(durable.recv().unwrap());
+        assert!(pipeline.flush().is_none());
+        *pipeline.commit_watch.before_count.lock().unwrap() = None;
+        pipeline.shutdown().unwrap();
+    }
+
+    #[test]
+    fn a_block_at_the_tip_waits_for_the_disk_only_for_a_while() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mark.redb");
+        let db = Arc::new(Database::create(&path).unwrap());
+        let options = test_options();
+        let deferred = Arc::clone(&options.deferred);
+        let mut pipeline = PersistPipeline::new(Arc::clone(&db), path, 4, options, None);
+        let gate = pipeline.flush_gate(db, Arc::clone(&deferred));
+        let waits_after = |height| {
+            pipeline.send(minimal_job(height)).unwrap();
+            assert!(pipeline.flush().is_none());
+            deferred.since.lock().unwrap().is_some()
+        };
+        // While the node syncs, only `--ibd-flush-interval` counts.
+        assert!(!waits_after(1));
+        deferred.set_tip_blocks(8);
+        assert!(waits_after(2));
+        // No header comes between the durable commit and the next block.
+        gate.make_durable().unwrap();
+        assert!(deferred.since.lock().unwrap().is_none());
+        assert!(waits_after(3));
+        pipeline.shutdown().unwrap();
     }
 
     #[test]

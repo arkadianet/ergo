@@ -1668,11 +1668,10 @@ mod tests {
             snapshots.poll(|found| found == id);
         }
         // Neither the next tick nor a restart at the same block does it again.
-        let path = dir.path().join("state-snapshot/0.snapshot");
-        std::fs::remove_file(&path).unwrap();
-        super::start_snapshot(&mut store, &mut snapshots);
-        snapshots.stop_build();
-        assert!(!path.exists());
+        for mut snapshots in [snapshots, load()] {
+            super::start_snapshot(&mut store, &mut snapshots);
+            assert!(!snapshots.is_building());
+        }
     }
 
     #[test]

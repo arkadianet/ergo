@@ -239,6 +239,8 @@ impl crate::backend::HeaderSectionStore for DigestStateStore {
     }
     fn store_block_sections_durable(
         &self,
+        // Every block of this backend is on disk at once.
+        _header_id: &[u8; 32],
         sections: &[(&[u8; 32], &[u8], u8)],
     ) -> Result<(), StateError> {
         self.headers.store_block_sections_durable(sections)

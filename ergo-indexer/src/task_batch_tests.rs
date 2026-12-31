@@ -54,6 +54,8 @@ struct Chain {
     /// The best header chain has nothing above it.
     best_header_tip: AtomicU32,
     hook: Mutex<Option<LoadHook>>,
+    /// Calls of `make_durable`.
+    flushes: AtomicU32,
 }
 impl Chain {
     fn new(blocks: &[IndexerFullBlock]) -> Self {
@@ -63,6 +65,7 @@ impl Chain {
             tip: AtomicU32::new(blocks.len() as u32),
             best_header_tip: AtomicU32::new(u32::MAX),
             hook: Mutex::new(None),
+            flushes: AtomicU32::new(0),
         }
     }
 }
@@ -100,6 +103,10 @@ impl IndexerChainSource for Chain {
             hook(block.height as u32);
         }
         Ok(Some(block))
+    }
+    fn make_durable(&self) -> Result<(), crate::IndexerError> {
+        self.flushes.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 }
 
@@ -1211,4 +1218,33 @@ fn near_the_tip_one_commit_in_a_few_is_durable() {
         }
     }
     assert_eq!(durable, [8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96]);
+}
+
+#[test]
+fn a_block_without_a_next_one_gets_on_disk_after_a_while() {
+    let blocks = empty_blocks(3);
+    let (_tmp, handle, chain, mut task) = setup(&blocks);
+    chain.tip.store(1, Ordering::Relaxed);
+    assert!(matches!(task.step_batch(), IndexerPoll::Applied(1)));
+    task.make_durable_if_overdue();
+    assert_eq!(task.not_durable, 1);
+    // The page cache was made smaller before, with its only flush.
+    task.at_tip = None;
+    task.durable_after = Duration::ZERO;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stop = Arc::clone(&cancel);
+    let worker = std::thread::spawn(move || task.run(stop, Duration::ZERO));
+    // Each new block again, and before the thread stops.
+    for height in 1..=3 {
+        chain.tip.store(height, Ordering::Relaxed);
+        let started = Instant::now();
+        while chain.flushes.load(Ordering::Relaxed) < height {
+            assert!(started.elapsed() < Duration::from_secs(20), "no flush");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    cancel.store(true, Ordering::Release);
+    worker.join().unwrap();
+    assert_eq!(handle.indexed_height(), 3);
+    assert_eq!(chain.flushes.load(Ordering::Relaxed), 3);
 }

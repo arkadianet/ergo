@@ -286,8 +286,8 @@ up to 8 blocks back. It starts as fast as usual, fetches those blocks from its
 peers and applies them again; the extra index is never ahead of the state. A
 clean shutdown, a reorganization, and a block mined by this node or handed to
 it with `POST /blocks` are on disk at once. With `--ibd-flush-interval 0` every
-block of the state is, also at the tip. Events for blocks that are applied again are sent
-again, see [events](events.md#sequence--resume-semantics).
+block of the state is, also at the tip. Events for blocks that are applied again
+are sent again, see [events](events.md#sequence--resume-semantics).
 
 ## Data directory layout and backup
 
