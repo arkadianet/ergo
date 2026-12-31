@@ -24,7 +24,7 @@ Before 1.0 a minor version may change the native API; the changelog says so.
 |---|---|
 | `node` | What the node is (`info`), where it is on the chain (`sync`), its machine (`host`), probes (`liveness`, `readiness`), and with a key `config`, `credentials`, `shutdown` |
 | `chain` | Blocks, headers and proofs. `{header_id}` also takes a block height; the answer lists every header id known at that height |
-| `transactions` | One transaction and its status, build, check, submit |
+| `transactions` | One transaction and its status, build, submit, and [check](transaction-check.md), which says everything that is wrong with one |
 | `boxes`, `tokens`, `addresses` | The extra index: boxes by address, ErgoTree, template or token, storage rent, token holders, balances |
 | `mempool` | Summary with history, the listing with filters, fee histogram, fee estimate |
 | `stats` | Series by height: supply, difficulty, fees |
@@ -173,6 +173,8 @@ Some answers changed with their address:
 
 - `node/readiness` is `503` while the node syncs. A monitor that used `health`
   reads `health.status` in the body, or asks `node/liveness`.
+- `transactions/check` takes the transaction as JSON or `{"bytes": "<hex>"}`, not raw
+  bytes, and answers a report with status `200` for an invalid transaction too.
 - `voting/votes` no longer shows the operator's own votes. They are at
   `voting/operator-votes`, which needs the key.
 - `sort=asc` is now `order=asc`; in `mempool/transactions` the former `order` is `sort_by`.

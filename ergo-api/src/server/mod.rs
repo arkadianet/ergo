@@ -722,7 +722,7 @@ fn router_with_mempool_and_security_and_inventory_and_wallet_moved(
     let v1_mempool = mempool.clone();
     // Same up-front-clone rationale for the `script/*` group: `compat` is
     // moved into the Scala-compat `match` further down, so the chain reader for
-    // `simulate`/`explain` box lookups (and the tip-height reader) are captured
+    // the box lookups of `explain` (and the tip-height reader) are captured
     // here before that move.
     let v1_script_read = read.clone();
     let v1_script_chain = compat.clone();

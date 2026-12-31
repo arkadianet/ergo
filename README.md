@@ -231,7 +231,7 @@ Read [contribution rules](CONTRIBUTING.md#test-conventions) and [compatibility p
 - [Release quickstart](docs/release-quickstart.md) · [Configuration](docs/configuration.md)
 - [Operating and modes](docs/operating.md) · [Deployment](docs/deployment.md)
 - [Metrics, alerts and dashboard](docs/metrics.md) · [Public API behind a proxy](docs/reverse-proxy.md)
-- [Offline recovery](docs/operator-recovery.md) · [Operator controls](docs/operator-controls.md)
+- [Offline recovery](docs/operator-recovery.md) · [Operator controls](docs/operator-controls.md) · [Native API](docs/native-api.md)
 - [Mining](docs/operator-mining.md) · [Lithos](docs/lithos.md) · [Wallet mining jobs](docs/miner-wallet-jobs.md)
 - [Events and webhooks](docs/events.md) · [Logging](docs/logging.md) · [Release notes](CHANGELOG.md)
 

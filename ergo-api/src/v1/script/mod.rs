@@ -2,18 +2,16 @@
 //!
 //! The developer-facing surface over the node's TWO node-only assets: the
 //! byte-parity compiler ([`ergo_compiler::compile`]) and the consensus-exact
-//! interpreter ([`ergo_sigma`]'s reduce/cost path). Seven `POST` endpoints —
-//! `compile` / `inspect` / `execute` / `cost` / `simulate` / `explain` /
-//! `diff` — each a **thin adapter** over one of those primitives; this module
-//! owns NO reduction / cost / compile logic.
+//! interpreter ([`ergo_sigma`]'s reduce/cost path). Three `POST` endpoints —
+//! `compile` / `execute` / `explain` — each a **thin adapter** over those
+//! primitives; this module owns NO reduction / cost / compile logic.
 //!
 //! **Tier.** The whole group is **T0 public-but-BOUNDED**,
 //! gated not by an api-key but by the shared per-IP [`Governor`] at the
 //! `Compute` route class, a hard per-request cost cap, and the shared bounded
 //! blocking compute lane. The combined controls are
-//! the anti-DoS boundary: `execute` / `cost` /
-//! `simulate` / `explain` run attacker-supplied code, and every reduction is
-//! bounded by [`ScriptConfig::max_cost`] through an enforcing
+//! the anti-DoS boundary: `execute` and `explain` run attacker-supplied code,
+//! and every reduction is bounded by [`ScriptConfig::max_cost`] through an enforcing
 //! [`CostAccumulator`] — a script that would exceed it answers
 //! `400 cost_limit`, it never hangs. A paranoid operator can flip the whole
 //! group to T1 with `[api.script] require_api_key = true`

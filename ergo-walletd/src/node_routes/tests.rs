@@ -339,7 +339,7 @@ async fn only_listed_operations_in_plain_form_reach_the_node() {
         "/wallet/../info",
         "/wallet/%2e%2e/info",
         "/scan/..%2finfo",
-        "/api/v1/info",
+        "/api/v1/node/info",
         "/api/v1/../../info",
         "/js/../info",
     ] {
