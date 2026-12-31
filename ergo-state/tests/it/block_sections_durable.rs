@@ -96,7 +96,9 @@ fn block_sections_durable_crash_image_holds_every_section() {
         .zip(&payloads)
         .map(|((id, kind), payload)| (id, payload.as_slice(), *kind))
         .collect();
-    store.store_block_sections_durable(&writes).unwrap();
+    store
+        .store_block_sections_durable(&[0; 32], &writes)
+        .unwrap();
     let image = crash_image(&store, dir.path());
     for (id, kind) in &sections {
         assert_eq!(
@@ -138,11 +140,14 @@ fn block_sections_durable_unindexed_section_writes_none() {
     let [(bt, bt_kind), (ext, ext_kind), _] = store_header(&mut store, 5);
     let unindexed = [0x77; 32];
     let err = store
-        .store_block_sections_durable(&[
-            (&bt, [1].as_slice(), bt_kind),
-            (&ext, [2].as_slice(), ext_kind),
-            (&unindexed, [3].as_slice(), TYPE_AD_PROOFS),
-        ])
+        .store_block_sections_durable(
+            &[0; 32],
+            &[
+                (&bt, [1].as_slice(), bt_kind),
+                (&ext, [2].as_slice(), ext_kind),
+                (&unindexed, [3].as_slice(), TYPE_AD_PROOFS),
+            ],
+        )
         .expect_err("an unindexed section is refused");
     assert!(
         matches!(

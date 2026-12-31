@@ -4280,12 +4280,10 @@ paths:
       - in: query
         name: limit
         required: false
-        description: The number of items in list to return
+        description: The largest number of boxes to return. 0 or less returns none; there is no upper limit
         schema:
           type: integer
           format: int32
-          minimum: 10
-          maximum: 100
           default: 50
       - in: query
         name: offset
@@ -4359,12 +4357,10 @@ paths:
       - in: query
         name: limit
         required: false
-        description: The number of items in list to return
+        description: The largest number of boxes to return. 0 or less returns none; there is no upper limit
         schema:
           type: integer
           format: int32
-          minimum: 10
-          maximum: 100
           default: 50
       - in: query
         name: offset

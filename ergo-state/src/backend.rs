@@ -104,9 +104,11 @@ pub trait HeaderSectionStore {
     ) -> Result<(), StateError>;
     /// Store `(modifier id, bytes, modifier type)` sections in one durable
     /// transaction: all of them or none. For the sections of a block this
-    /// node mined or was handed whole, which no peer holds yet.
+    /// node mined or was handed whole, which no peer holds yet. The block
+    /// itself, `header_id`, is on disk at once when it is applied.
     fn store_block_sections_durable(
         &self,
+        header_id: &[u8; 32],
         sections: &[(&[u8; 32], &[u8], u8)],
     ) -> Result<(), StateError>;
     fn begin_header_batch(&mut self);
@@ -286,9 +288,10 @@ impl HeaderSectionStore for StateStore {
     }
     fn store_block_sections_durable(
         &self,
+        header_id: &[u8; 32],
         sections: &[(&[u8; 32], &[u8], u8)],
     ) -> Result<(), StateError> {
-        StateStore::store_block_sections_durable(self, sections)
+        StateStore::store_block_sections_durable(self, header_id, sections)
     }
     fn begin_header_batch(&mut self) {
         StateStore::begin_header_batch(self)
@@ -624,11 +627,12 @@ impl HeaderSectionStore for StateBackendKind {
     }
     fn store_block_sections_durable(
         &self,
+        header_id: &[u8; 32],
         sections: &[(&[u8; 32], &[u8], u8)],
     ) -> Result<(), StateError> {
         match self {
-            StateBackendKind::Utxo(s) => s.store_block_sections_durable(sections),
-            StateBackendKind::Digest(d) => d.store_block_sections_durable(sections),
+            StateBackendKind::Utxo(s) => s.store_block_sections_durable(header_id, sections),
+            StateBackendKind::Digest(d) => d.store_block_sections_durable(header_id, sections),
         }
     }
     fn begin_header_batch(&mut self) {

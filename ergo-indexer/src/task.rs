@@ -33,7 +33,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ergo_ser::transaction::Transaction;
-use ergo_state::persist::TIP_BLOCKS_PER_DURABLE_COMMIT;
+use ergo_state::persist::{MAX_DEFERRED_AT_TIP, TIP_BLOCKS_PER_DURABLE_COMMIT};
 
 use crate::apply::{apply_block_in_transaction, record_received_scripts, IndexerBlock};
 use crate::error::{HeightOverflowContext, IndexerError};
@@ -187,8 +187,10 @@ pub struct IndexerTask<C: IndexerChainSource> {
     at_tip: Option<AtTip>,
     at_tip_cache_after: Duration,
     on_database_lost: Option<Box<dyn FnOnce() + Send>>,
-    /// Commits since the last one that waited for the disk.
+    /// Commits since the last one that waited for the disk, and since when.
     not_durable: u32,
+    not_durable_since: Option<Instant>,
+    durable_after: Duration,
 }
 
 #[derive(Default)]
@@ -243,6 +245,8 @@ impl<C: IndexerChainSource> IndexerTask<C> {
             at_tip_cache_after: AT_TIP_CACHE_AFTER,
             on_database_lost: None,
             not_durable: 0,
+            not_durable_since: None,
+            durable_after: MAX_DEFERRED_AT_TIP,
         }
     }
 
@@ -620,7 +624,13 @@ impl<C: IndexerChainSource> IndexerTask<C> {
         if let Err(error) = write.commit() {
             return IndexerPoll::Halted(error.into());
         }
-        self.not_durable = if durable { 0 } else { self.not_durable + 1 };
+        if durable {
+            self.not_durable = 0;
+            self.not_durable_since = None;
+        } else {
+            self.not_durable += 1;
+            self.not_durable_since.get_or_insert_with(Instant::now);
+        }
         #[cfg(test)]
         {
             self.profile.commit += commit_started.elapsed();
@@ -836,8 +846,22 @@ impl<C: IndexerChainSource> IndexerTask<C> {
             .make_durable()
             .and_then(|()| Ok(store.begin_write()?.commit()?));
         match result {
-            Ok(()) => self.not_durable = 0,
+            Ok(()) => {
+                self.not_durable = 0;
+                self.not_durable_since = None;
+            }
             Err(error) => tracing::warn!(%error, "the last indexed blocks are not on disk yet"),
+        }
+    }
+
+    /// Blocks can be rare. The last ones do not wait for the next without a
+    /// limit.
+    fn make_durable_if_overdue(&mut self) {
+        let since = self.not_durable_since;
+        if since.is_some_and(|since| since.elapsed() >= self.durable_after) {
+            // After a failure, wait for as long again.
+            self.not_durable_since = Some(Instant::now());
+            self.make_durable();
         }
     }
 
@@ -868,6 +892,7 @@ impl<C: IndexerChainSource> IndexerTask<C> {
                 return;
             }
             self.restart_tip_timer_if_behind();
+            self.make_durable_if_overdue();
             match self.step_batch() {
                 IndexerPoll::Idle => {
                     section_retry_count = 0;

@@ -379,8 +379,9 @@ impl CommittedSnapshot {
         std::fs::create_dir_all(dir)?;
         let path = dir.join(format!("{height}.{EXTENSION}"));
         let partial_path = dir.join(format!("{height}.{PARTIAL_EXTENSION}"));
-        let file = File::create(&partial_path)?;
+        // Declared before the file: closed first, then removed.
         let mut partial = Partial(Some(partial_path.clone()));
+        let file = File::create(&partial_path)?;
         let mut walk = Walk {
             nodes: &self.nodes,
             out: Output {

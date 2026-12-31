@@ -119,6 +119,11 @@ impl SnapshotState {
                 .is_some_and(|file| (file.height(), *file.manifest_id()) == id)
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_building(&self) -> bool {
+        self.build.is_some()
+    }
+
     /// Write this state into a file, in the background. It replaces a build
     /// still in progress, and the served snapshot once it is complete.
     pub(crate) fn start(&mut self, snapshot: CommittedSnapshot) {
@@ -401,11 +406,13 @@ mod tests {
         state.start(snapshot(&store));
         finish(&mut state, true);
         let path = state.served.as_ref().unwrap().path().to_owned();
+        drop(state);
         std::fs::write(path.with_extension("partial"), b"x").unwrap();
         let state = SnapshotState::load(tmp.path(), |_| true);
         assert_eq!(files(tmp.path()), ["0.snapshot"]);
         // The manifest is the first part after the 16 bytes of the format.
         let id = state.available_manifests()[0].1;
+        drop(state);
         let mut bytes = std::fs::read(&path).unwrap();
         bytes[20] ^= 1;
         std::fs::write(&path, &bytes).unwrap();
