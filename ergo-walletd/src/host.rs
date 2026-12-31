@@ -33,6 +33,9 @@ use crate::sync::{StandaloneSyncer, SyncError, SyncReport};
 /// Includes the running command and commands waiting for the writer. A burst
 /// of password guesses cannot create an unbounded blocking-thread backlog.
 const MAX_ADMITTED_COMMANDS: usize = 32;
+/// Status reads at a time. They have their own limit, so that waiting commands
+/// do not use it up.
+const MAX_STATUS_READS: usize = 32;
 
 /// Called under the writer immediately before a command consumes node state.
 /// Implementations replace their chain, pool and reservation views together,
@@ -121,6 +124,7 @@ impl ergo_wallet_service::engine::AttemptJournal for FileAttemptJournal {
 struct Inner {
     engine: Mutex<WalletEngine>,
     status: StatusReader,
+    status_reads: Arc<Semaphore>,
     store: Arc<dyn WalletStore>,
     closing: AtomicBool,
     admission: Arc<Semaphore>,
@@ -310,6 +314,7 @@ impl WalletHost {
         Ok(Self {
             inner: Arc::new(Inner {
                 status: engine.status_reader(),
+                status_reads: Arc::new(Semaphore::new(MAX_STATUS_READS)),
                 engine: Mutex::new(engine),
                 store,
                 closing: AtomicBool::new(false),
@@ -494,10 +499,19 @@ impl WalletHost {
         if self.inner.closing.load(Ordering::SeqCst) {
             return Err(WalletAdminError::ShuttingDown);
         }
+        let permit = self
+            .inner
+            .status_reads
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| WalletAdminError::RateLimited)?;
         let status = self.inner.status.clone();
-        tokio::task::spawn_blocking(move || status.status())
-            .await
-            .map_err(|error| WalletAdminError::Internal(format!("wallet status failed: {error}")))?
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            status.status()
+        })
+        .await
+        .map_err(|error| WalletAdminError::Internal(format!("wallet status failed: {error}")))?
     }
 
     pub async fn native_status(
@@ -1292,7 +1306,9 @@ mod tests {
         let mut queued = Vec::new();
         for _ in 1..MAX_ADMITTED_COMMANDS {
             let queued_host = host.clone();
-            queued.push(tokio::spawn(async move { queued_host.status().await }));
+            queued.push(tokio::spawn(async move {
+                queued_host.call(|engine| engine.status()).await
+            }));
         }
         tokio::time::timeout(Duration::from_secs(5), async {
             while host.inner.admission.available_permits() != 0 {
@@ -1305,6 +1321,8 @@ mod tests {
             host.lock().await,
             Err(WalletAdminError::RateLimited)
         ));
+        // The status has its own limit and does not wait for the queue.
+        assert!(host.status().await.unwrap().is_unlocked);
         host.begin_shutdown();
         assert!(matches!(
             host.lock().await,
