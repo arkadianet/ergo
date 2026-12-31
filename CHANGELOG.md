@@ -55,6 +55,13 @@ The node's own routes outside `/api/v1` did not change.
 
   Where the daemon differs from the Scala node on purpose is listed in [wallet extraction](docs/wallet-extraction.md#differences-from-the-scala-nodes-wallet-api).
 
+- **Index events in `/api/v1/events` say `caught_up`, as the REST routes do;** it was `caughtUp`. WebSocket channels and webhooks never carried this event.
+- **Lists of `/api/v1` go on after the last row, not at a count of rows.** A block between two pages repeated or hid boxes, transactions and holders, and a box that does not read ended `boxes/storage-rent`.
+- **`stats/difficulty`, `stats/fees` and `stats/supply` with `resolution=hour` or `day` end at the tip** when no start is given. The first two answered blocks of years ago. A page has at most 1,024 points then.
+- **Every address of `/api/v1` refuses a query name it does not take** with `400`, except the two probes. Some ignored it.
+- **`/api/v1/transactions/check` needs the key when `[api.script] require_api_key = true`,** as `script/*` does. For a signed transaction that fails, inputs that were right are no longer evaluated a second time, so the report reaches further within the same `max_cost`.
+- **Large requests cost more of the budget per client.** See [the native API](docs/native-api.md#access).
+
 ### Removed
 
 - **Native routes nobody used, or that are not the job of a node:** `batch`, `light/*`, `prices`, `protocols/*`, `script/diff`, `boxes/range` and `chain/modifiers`; also `tokens` without an id, which answered `503` in every version.

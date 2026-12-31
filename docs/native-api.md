@@ -45,7 +45,8 @@ Before 1.0 a minor version may change the native API; the changelog says so.
 - Query names mean the same everywhere: `limit`, `cursor`, `state`, and `order`,
   which is `asc` or `desc`. Where a list can be sorted by several things, `sort_by`
   chooses. An unknown query name is `400 invalid_params`, so a typing error does
-  not go unnoticed.
+  not go unnoticed. Only the two probes, `node/liveness` and `node/readiness`,
+  take any name, because load balancers add their own.
 
 ## Paging
 
@@ -59,6 +60,11 @@ list:
 Send `next_cursor` back as `cursor`, with the same other parameters, until it is
 `null`. A cursor has no meaning of its own and belongs to the list, order and
 filter it came from. A `limit` above the cap is lowered to it.
+
+The next page starts after the last row of this one, not at a count of rows, so
+a block that arrives between two pages neither repeats a row nor hides one. A
+page can hold fewer rows than `limit` and still have a next one: go by
+`next_cursor`.
 
 Feeds with sequence numbers (`events`, `events/replay`, `diagnostics/activity`)
 are read differently, because they never end: send the last number you have as
@@ -82,7 +88,16 @@ the moment, 504 for a timeout.
 ## Access
 
 Reads are public and share a budget per client address
-([configuration.md](configuration.md)). Operator and admin routes need the
+([configuration.md](configuration.md)). A request costs the weight of its class:
+a point lookup is a cheap read, a list, a pass over the pool or a whole block a
+heavy one, and running scripts or judging a transaction is compute. A request
+that reads much costs more on top: one token for every 64 rows beyond the first
+64, at most a full budget. So a large page costs more than a small one, and so
+do filters of `mempool/transactions`, `tokens/{token_id}/holders` and long
+series.
+
+With `[api.script] require_api_key = true`, `script/*` and `transactions/check`
+need the key too, since both run scripts the caller sends. Operator and admin routes need the
 `api_key` header; a named key needs the scope of the route. Without a configured
 key they stay closed.
 
