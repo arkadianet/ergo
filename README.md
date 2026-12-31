@@ -151,6 +151,8 @@ Read the [0.11 upgrade guide](CHANGELOG.md#upgrading-from-011) and [operating in
   Mining, Voting, and Wallet. See [monitoring](docs/operating.md#monitoring).
 - **REST APIs:** Scala-compatible routes plus the native `/api/v1/*` API.
   Browse `/swagger` and `/swagger/native` on your node; see [API coverage](docs/compatibility.md).
+- **Transaction check:** everything that is wrong with a transaction, down to the false conditions
+  of a contract and their values. See [checking a transaction](docs/transaction-check.md).
 - **Events and webhooks:** polling, realtime WebSocket subscriptions, replay, and delivery.
   See the [events guide](docs/events.md).
 - **Mining:** external-miner candidates and solutions, exact candidate inspection,
