@@ -875,10 +875,13 @@ impl TreeFiles {
         self.current().map(|store| TreeView::newest(&store))
     }
 
-    /// Put everything the committed transactions name on disk. Every write
-    /// transaction of `state.redb` does this first, except the one that adds
-    /// the next block without waiting for the disk itself. So a commit that is
-    /// on disk never names a record that is not.
+    /// Even a commit that need not sync must stop after a journal failure.
+    pub(crate) fn ensure_writable(&self) -> Result<(), StateError> {
+        self.lock_writer().map(drop)
+    }
+
+    /// Put everything the committed transactions name on disk. A durable
+    /// commit of `state.redb` must never name a record that is missing there.
     pub(crate) fn sync(&self) -> Result<(), StateError> {
         let mut writer = self.lock_writer()?;
         self.sync_locked(&mut writer)

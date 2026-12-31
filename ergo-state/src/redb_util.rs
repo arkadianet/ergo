@@ -1,7 +1,7 @@
 //! redb write-transaction helper.
 //!
-//! Every production write transaction MUST go through [`begin_write_qr`]
-//! rather than calling `db.begin_write()` directly. The helper sets
+//! Every production write transaction goes through the helpers below
+//! rather than calling `db.begin_write()` directly. Each helper sets
 //! `quick_repair = true` on the transaction so that, after an unclean
 //! shutdown (`kill -9`, OS crash, power loss), the next `Database::open`
 //! finds the allocator state already serialized and skips the
@@ -11,8 +11,7 @@
 //! leaves the database needing full repair on the next dirty open,
 //! defeating the purpose for every preceding quick-repair commit. The
 //! audit rule is therefore mechanical — `grep "db.begin_write()"` over
-//! production code should return zero results; every site goes through
-//! this helper.
+//! production code should only find the common implementation here.
 //!
 //! Test code is held to the same rule for uniformity — the quick-repair
 //! flag is set on every redb commit, production and test alike. The
@@ -43,10 +42,23 @@ pub fn begin_write_qr(db: &Database) -> Result<WriteTransaction, redb::Error> {
     Ok(txn)
 }
 
-/// Like [`begin_write_qr`], but only for a transaction that adds the next
-/// block to the state tree with [`crate::tree_files::TreeFiles::append`]. It
-/// does not wait for the tree's journal to be on disk; [`begin_write_qr`] does,
-/// so that a commit which may reach the disk never names more than is there.
+/// A header or section that can be downloaded again. Its commit cannot
+/// publish a new root on disk. The next durable writer syncs the journal
+/// under the same redb writer lock before publishing this and earlier work.
+pub(crate) fn begin_write_light(
+    db: &Database,
+) -> Result<WriteTransaction, crate::store::StateError> {
+    let mut txn = begin_write_deferred(db)?;
+    txn.set_durability(redb::Durability::None)?;
+    if let Some(files) = tree_files_of(db) {
+        files.ensure_writable()?;
+    }
+    Ok(txn)
+}
+
+/// Acquire the redb writer and set quick repair. The caller must sync the
+/// journal before a durable commit, either here in [`begin_write_qr`] or
+/// when appending a state change. Use [`begin_write_light`] for downloads.
 #[allow(clippy::result_large_err)] // redb's error shape is fixed upstream
 pub(crate) fn begin_write_deferred(db: &Database) -> Result<WriteTransaction, redb::Error> {
     let mut txn = db.begin_write()?;

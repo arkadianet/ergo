@@ -257,6 +257,84 @@ fn a_durable_commit_that_newer_blocks_have_overtaken() {
     assert_eq!(height_of(&found), 5);
 }
 
+/// A downloaded section and a header waiting for the background writer
+/// may be lost together with the block. Neither may sync its journal early.
+/// A submitted section and a header without a background writer must sync it.
+#[test]
+fn light_commits_between_blocks_and_the_next_durable_commit() {
+    use ergo_ser::modifier_id::TYPE_BLOCK_TRANSACTIONS as TXS;
+
+    for fail in [false, true] {
+        let faults = [Fault::Sync(JOURNAL, 0)];
+        let found = sound(
+            "light commits",
+            new_store,
+            if fail { &faults } else { &[] },
+            |path| {
+                let mut store = open(path);
+                let tree = files(&store);
+                tree.set_limits_for_test(1000, 1 << 20);
+                let pending = || tree.writer.lock().unwrap().not_synced;
+                let chain = Chain { fork: 100 };
+                store.set_ibd_mode(true, 100).unwrap();
+                apply(&mut store, chain, 0, 4..=4).unwrap();
+                assert!(pending());
+                store
+                    .store_block_section_typed(&key(40), b"download", TXS)
+                    .unwrap();
+                assert_eq!(
+                    store.get_block_section(&key(40)).unwrap().unwrap(),
+                    b"download"
+                );
+                assert!(pending(), "a downloaded section synced the journal");
+
+                // The same header tables as the writer uses, with no timer racing
+                // the test to make these commits durable.
+                let mut headers = crate::header_store::HeaderSectionTables::new(store.db_arc());
+                headers.deferred = Some(Default::default());
+                let meta = crate::chain::HeaderMeta {
+                    parent_id: header_id(4, 0),
+                    height: 5,
+                    cumulative_score: vec![5],
+                    pow_validity: 1,
+                    timestamp: 1,
+                };
+                headers
+                    .store_validated_header(
+                        &key(50),
+                        b"header",
+                        &meta,
+                        None,
+                        &mut store.chain_state().to_persisted(),
+                    )
+                    .unwrap();
+                assert_eq!(store.get_header(&key(50)).unwrap().unwrap(), b"header");
+                assert!(pending(), "a deferred header synced the journal");
+                let saved =
+                    store.store_block_sections_durable(&key(50), &[(&key(51), b"submitted", TXS)]);
+                if fail {
+                    assert!(saved.is_err());
+                    assert!(store.get_block_section(&key(51)).unwrap().is_none());
+                    assert!(matches!(
+                        store.store_block_section_typed(&key(52), b"later", TXS),
+                        Err(StateError::TreeFilesStopped { .. })
+                    ));
+                    return;
+                }
+                saved.unwrap();
+                assert!(!pending());
+                apply(&mut store, chain, 0, 5..=5).unwrap();
+                assert!(pending());
+                store
+                    .store_validated_header(&key(53), b"other header", &meta, None)
+                    .unwrap();
+                assert!(!pending(), "a durable header did not sync the journal");
+            },
+        );
+        assert_eq!(height_of(&found), if fail { 3 } else { 5 });
+    }
+}
+
 /// The database file itself is there, whatever else a new node has done.
 fn empty_file(path: &Path) {
     std::fs::write(path, []).unwrap();

@@ -75,8 +75,11 @@ Three rules hold at every moment:
 2. **The record is on disk first.** It is written before the commit. A commit
    that does not wait for the disk can be lost in a crash, so its record need
    not be on disk either; but every write transaction that could reach the disk
-   syncs the journal before it starts (`begin_write_qr`), and there is only one
-   write transaction at a time.
+   syncs the journal while it holds the only redb writer lock. Downloaded
+   sections and headers deferred to the background writer commit with
+   `Durability::None`. They check for a failed journal without flushing it.
+   A submitted block, a header without that writer, and the next durable
+   commit still wait for all preceding journal records.
 3. **A checkpoint never passes `state.redb`.** It only covers records whose
    commits are on disk, so nothing has to go back behind it.
 
