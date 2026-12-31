@@ -1,0 +1,219 @@
+use super::read::Request;
+use super::*;
+use crate::header_store::HeaderSectionTables;
+use crate::store::{sections, MINIMAL_FULL_BLOCK_HEIGHT_KEY, SECTION_HEIGHT_INDEX};
+use ergo_storage::power::{Fault, Op, Watch};
+use tempfile::tempdir;
+
+fn attach(path: &Path) -> (Arc<Database>, Arc<BlockFiles>) {
+    let db = Arc::new(Database::create(path).unwrap());
+    let files = BlockFiles::attach(&db, path).unwrap();
+    (db, files)
+}
+
+fn section(id: u8, kind: u8, height: u32, bytes: &[u8]) -> Input<'_> {
+    Input {
+        id: [id; 32],
+        kind,
+        height,
+        bytes,
+    }
+}
+
+fn apply(db: &Database, files: &BlockFiles, inputs: &[Input<'_>]) -> Result<()> {
+    let tx = crate::begin_write_qr(db)?;
+    for s in inputs {
+        tx.open_table(SECTION_HEIGHT_INDEX)?
+            .insert(s.id.as_slice(), s.height)?;
+    }
+    let batch = sections::publish(&tx, Some(files), inputs.iter().copied(), true, true)?.unwrap();
+    tx.commit()?;
+    batch.committed();
+    Ok(())
+}
+
+#[test]
+fn one_snapshot_resolves_ranges_across_frames_by_height_and_by_id() -> Result<()> {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("state.redb");
+    let big: Vec<_> = (0..200_123).map(|i| (i % 241) as u8).collect();
+    let first = section(1, 102, 1, b"first");
+    let body = section(2, 102, 2, &big);
+    let extension = section(3, 108, 2, b"extension");
+    let proof = section(4, 104, 2, b"proof");
+    {
+        let (db, files) = attach(&path);
+        let before = db.begin_read()?;
+        apply(&db, &files, &[first, body, extension, proof])?;
+        assert_eq!(files.read(&before, &first.id)?, Lookup::Legacy);
+        let current = db.begin_read()?;
+        let rows = catalog::at_height(&current, Stream::Body, 2)?;
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].first, 1);
+        assert_eq!(catalog::at_height(&current, Stream::Proof, 2)?.len(), 1);
+        let tx = crate::begin_write_qr(&db)?;
+        files.rollback(&tx, 1)?;
+        tx.commit()?;
+        let after = db.begin_read()?;
+        assert_eq!(catalog::by_id(&current, &body.id)?, None);
+        assert!(matches!(catalog::by_id(&after, &body.id)?,
+            Some(ById::Present {frames, ..}) if frames.len() == 4));
+        assert!(catalog::at_height(&after, Stream::Body, 2)?.is_empty());
+        assert!(catalog::at_height(&after, Stream::Proof, 2)?.is_empty());
+        assert_eq!(catalog::at_height(&after, Stream::Body, 1)?[0].last, 1);
+        let query = Request {
+            id: body.id,
+            expected: Some((2, 102)),
+            range: Some(65_529..131_087),
+        };
+        for tx in [&current, &after] {
+            let results = files.read_many(
+                tx,
+                &[
+                    query.clone(),
+                    Request::whole(first.id),
+                    Request::whole(extension.id),
+                    Request::whole(proof.id),
+                    Request::whole(body.id),
+                ],
+                true,
+            )?;
+            for (answer, (s, expected)) in results.into_iter().zip([
+                (body, &big[65_529..131_087]),
+                (first, first.bytes),
+                (extension, extension.bytes),
+                (proof, proof.bytes),
+                (body, body.bytes),
+            ]) {
+                let Lookup::Stored(found, bytes) = answer else {
+                    panic!("missing section")
+                };
+                assert_eq!(found.id, s.id);
+                assert_eq!(bytes, expected);
+            }
+            assert!(files
+                .read_many(
+                    tx,
+                    &[Request {
+                        expected: Some((3, 102)),
+                        ..query.clone()
+                    }],
+                    true
+                )
+                .is_err());
+        }
+        // A new branch at the same height cannot take over the displaced ID.
+        apply(&db, &files, &[section(5, 102, 2, b"alternative")])?;
+    }
+    let (db, files) = attach(&path);
+    let current = db.begin_read()?;
+    assert_eq!(
+        sections::read_with(&current, Some(&files), &body.id)?.unwrap(),
+        big
+    );
+    assert_eq!(
+        sections::read_with(&current, Some(&files), &[5; 32])?.unwrap(),
+        b"alternative"
+    );
+    Ok(())
+}
+
+#[test]
+fn rollback_respects_deletions_and_newer_bytes_in_shared_frames() -> Result<()> {
+    let dir = tempdir().unwrap();
+    let (db, files) = attach(&dir.path().join("state.redb"));
+    let tables = HeaderSectionTables::new(db.clone());
+    let tx = crate::begin_write_qr(&db)?;
+    sections::insert_untagged(&tx, &[1; 32], b"legacy")?;
+    sections::insert_untagged(&tx, &[3; 32], b"untouched")?;
+    tx.commit()?;
+    let old = db.begin_read()?;
+    apply(
+        &db,
+        &files,
+        &[section(1, 102, 3, b"first"), section(2, 108, 3, b"second")],
+    )?;
+    let pinned = db.begin_read()?;
+    tables.store_block_section_typed(&[2; 32], b"replacement", 108)?;
+    assert!(tables.delete_block_section(&[1; 32])?);
+    assert!(!tables.delete_block_section(&[1; 32])?);
+    let tx = crate::begin_write_qr(&db)?;
+    files.rollback(&tx, 0)?;
+    tx.commit()?;
+    assert_eq!(
+        sections::read_with(&old, Some(&files), &[1; 32])?.unwrap(),
+        b"legacy"
+    );
+    assert_eq!(
+        sections::read_with(&pinned, Some(&files), &[1; 32])?.unwrap(),
+        b"first"
+    );
+    assert_eq!(tables.get_block_section(&[1; 32])?, None);
+    assert_eq!(tables.get_block_section(&[2; 32])?.unwrap(), b"replacement");
+    assert_eq!(tables.get_block_section(&[3; 32])?.unwrap(), b"untouched");
+    assert_eq!(sections::modifier_type(&db.begin_read()?, &[1; 32])?, None);
+    Ok(())
+}
+
+#[test]
+fn all_inputs_pass_the_guard_before_append_and_unrelated_writers_sync() -> Result<()> {
+    let dir = tempdir().unwrap();
+    let (db, files) = attach(&dir.path().join("state.redb"));
+    let tables = HeaderSectionTables::new(db.clone());
+    let tx = crate::begin_write_qr(&db)?;
+    tx.open_table(STATE_META)?
+        .insert(MINIMAL_FULL_BLOCK_HEIGHT_KEY, 7u32.to_le_bytes().as_slice())?;
+    tx.open_table(SECTION_HEIGHT_INDEX)?
+        .insert([1u8; 32].as_slice(), 8)?;
+    tx.commit()?;
+    let watch = Watch::start(dir.path());
+    assert!(matches!(
+        tables
+            .store_block_sections_durable(
+                &[(&[1; 32], b"kept", 102), (&[2; 32], b"unknown", 108),]
+            ),
+        Err(StateError::PrunedSection { .. })
+    ));
+    assert!(!files.dir.exists());
+    assert_eq!(tables.get_block_section(&[1; 32])?, None);
+    tables.store_block_section_typed(&[1; 32], b"kept", 102)?;
+    assert!(!watch.log().iter().any(|op| matches!(op, Op::Sync(_))));
+    crate::begin_write_qr(&db)?.commit()?;
+    let log = watch.log();
+    let data = log.iter().position(|op| matches!(op, Op::Sync(_))).unwrap();
+    assert!(log[data + 1..]
+        .iter()
+        .any(|op| matches!(op, Op::SyncDir(d) if d == &files.dir)));
+    crate::begin_write_qr(&db)?.commit()?;
+    assert_eq!(watch.log().len(), log.len());
+    Ok(())
+}
+
+#[test]
+fn failed_sync_stops_every_writer_and_recovery_clears_only_owned_orphans() -> Result<()> {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("state.redb");
+    let (db, files) = attach(&path);
+    let tables = HeaderSectionTables::new(db.clone());
+    let watch = Watch::start(dir.path());
+    watch.fail(Fault::Sync(".blk", 0));
+    assert!(matches!(
+        tables.store_block_sections_durable(&[(&[1; 32], b"lost", 102)]),
+        Err(StateError::BlockFilesIo { .. })
+    ));
+    assert_eq!(watch.faults_left(), 0);
+    assert!(crate::begin_write_qr(&db).is_err());
+    assert!(crate::redb_util::begin_write_light(&db).is_err());
+    assert!(files.sync().is_err());
+    let orphan = files.dir.join(Stream::Body.name(1));
+    assert!(orphan.exists());
+    let other = files.dir.join("notes.blk");
+    std::fs::write(&other, b"other").unwrap();
+    drop((tables, files, db));
+    let (db, files) = attach(&path);
+    assert!(!orphan.exists());
+    assert!(other.exists());
+    assert_eq!(files.read(&db.begin_read()?, &[1; 32])?, Lookup::Legacy);
+    apply(&db, &files, &[section(2, 102, 2, b"new")])?;
+    Ok(())
+}

@@ -73,6 +73,7 @@ pub struct CommittedSnapshot {
     txn: ReadTransaction,
     /// The state tree at the block of `txn`.
     nodes: NodeReader,
+    block_files: Option<Arc<crate::block_files::BlockFiles>>,
     chain_state: ChainStateMeta,
     state_meta: StateMeta,
 }
@@ -131,6 +132,7 @@ impl CommittedSnapshot {
                 let state_meta = StateMeta::deserialize(&sm)?;
                 Ok(Some(Self {
                     db: db.clone(),
+                    block_files: crate::block_files::of(db),
                     txn,
                     nodes,
                     chain_state,
@@ -278,7 +280,7 @@ impl CommittedSnapshot {
     /// `StateStore::get_block_section`. Used by the candidate builder for
     /// the parent extension and the emission-box lookup.
     pub fn block_section(&self, modifier_id: &[u8; 32]) -> Result<Option<Vec<u8>>, StateError> {
-        sections::read(&self.txn, modifier_id)
+        sections::read_with(&self.txn, self.block_files.as_deref(), modifier_id)
     }
 
     /// Look up the serialized bytes of an unspent box by id within this

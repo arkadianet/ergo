@@ -162,6 +162,7 @@ impl DigestStateStore {
                 }
             })?;
         }
+        self.block_files.rollback(&write_txn, target_height)?;
         write_txn.commit()?;
 
         self.root_digest = restored_root;

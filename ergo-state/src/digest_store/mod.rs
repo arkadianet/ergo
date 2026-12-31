@@ -131,6 +131,7 @@ pub(crate) const EMPTY_AVL_DIGEST: [u8; 33] = [0u8; 33];
 #[derive(Debug)]
 pub struct DigestStateStore {
     db: Arc<Database>,
+    block_files: Arc<crate::block_files::BlockFiles>,
     redb_cache_bytes: usize,
     db_path: PathBuf,
     root_digest: [u8; 33],
@@ -173,6 +174,16 @@ mod rollback;
 mod voted_params;
 
 pub(crate) use voted_params::has_digest_verifier_markers;
+
+impl Drop for DigestStateStore {
+    fn drop(&mut self) {
+        if let Err(error) = self.block_files.sync() {
+            tracing::error!(%error, "digest block files are not on disk, skipping database close");
+            std::mem::forget(self.db.clone());
+            std::mem::forget(self.block_files.clone());
+        }
+    }
+}
 
 impl DigestStateStore {
     /// Configure header admission independently of digest history retention.

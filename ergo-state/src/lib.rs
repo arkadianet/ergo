@@ -40,6 +40,7 @@ pub mod avl;
 /// persistence backends so the action loop can dispatch on
 /// `state_type`. `pub(crate)` until the boot dispatch wires it in.
 pub(crate) mod backend;
+mod block_files;
 pub mod chain;
 pub mod diff;
 /// Mode 5 (digest-verifier) apply seam. `pub(crate)` until the

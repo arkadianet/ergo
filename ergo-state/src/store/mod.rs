@@ -642,6 +642,7 @@ pub struct StateStore {
     /// The nodes of the state tree. Every commit of `db` that belongs to a
     /// block names the record there that goes with it.
     tree_files: Arc<TreeFiles>,
+    block_files: Arc<crate::block_files::BlockFiles>,
     db_path: PathBuf,
     redb_cache_bytes: usize,
     tree: AvlTree,
@@ -765,16 +766,18 @@ impl Drop for StateStore {
         // The last database handle makes its commits durable when it closes,
         // so the writer has to be done and the tree on disk before that.
         drop(self.persist_pipeline.take());
-        if !self.tree_files.close() {
+        let blocks = self.block_files.sync();
+        if let Err(error) = &blocks {
+            tracing::error!(%error, "block files are not on disk, skipping database close");
+        }
+        if !self.tree_files.close() || blocks.is_err() {
             // Then its last commits would name records that may not be there.
             // Without the close, as after a crash, it goes back to its last
             // durable one. The lock of the file ends with the process.
-            tracing::error!(
-                "the state tree journal is not on disk; the last blocks are applied again after \
-                 the next start"
-            );
+            tracing::error!("state files are not on disk, replaying the last blocks on restart");
             std::mem::forget(Arc::clone(&self.db));
             std::mem::forget(Arc::clone(&self.tree_files));
+            std::mem::forget(Arc::clone(&self.block_files));
         }
     }
 }
@@ -2069,7 +2072,13 @@ impl StateStore {
         let txn = crate::begin_write_qr(&self.db)?;
         let cleared = emission::clear_if_other_network(&txn, network)?;
         if cleared {
-            emission::recover_identity(&txn, &self.chain_state.best_full_block_id, 4096, network)?;
+            emission::recover_identity(
+                &self.block_files,
+                &txn,
+                &self.chain_state.best_full_block_id,
+                4096,
+                network,
+            )?;
         }
         txn.commit()?;
         // Recovery is best effort: missing, pruned or too-distant history
@@ -2177,6 +2186,7 @@ impl StateStore {
     /// chain advance until the operator investigates.
     pub(crate) fn delete_block_sections_at_height_in_txn(
         write_txn: &redb::WriteTransaction,
+        files: Option<&crate::block_files::BlockFiles>,
         height: u32,
     ) -> Result<u32, StateError> {
         use ergo_ser::modifier_id::{
@@ -2247,7 +2257,7 @@ impl StateStore {
         // height" for the lifetime of the store. Count freed
         // bytes (BLOCK_SECTIONS removals) so eviction telemetry
         // tracks reclaimed storage, not stale index entries.
-        sections::prune(write_txn, &section_ids)
+        sections::prune(write_txn, files, &section_ids)
     }
 
     /// Mode 3 prune low-water-mark advance — in-txn variant for
@@ -3608,7 +3618,7 @@ impl StateStore {
             );
 
             let extension_bytes: Vec<u8> = {
-                let sec_table = sections::in_write(&write_txn)?;
+                let sec_table = sections::in_write_with(&write_txn, Some(&self.block_files))?;
                 let guard =
                     sec_table
                         .get(&section_id)?
@@ -3770,7 +3780,7 @@ impl StateStore {
                     header.extension_root.as_bytes(),
                 );
                 let extension_bytes: Vec<u8> = {
-                    let sec_table = sections::in_write(&write_txn)?;
+                    let sec_table = sections::in_write_with(&write_txn, Some(&self.block_files))?;
                     let guard = sec_table.get(&section_id)?.ok_or(
                         StateError::VotedParamsMissingExtension {
                             height: h,
@@ -4403,8 +4413,11 @@ impl StateStore {
                 let advance = height.saturating_sub(old_best_full_block_height);
                 for h in pruned_heights(stored_min, new_min, advance, voting_length) {
                     prune_range_len += 1;
-                    sections_evicted +=
-                        Self::delete_block_sections_at_height_in_txn(&write_txn, h)?;
+                    sections_evicted += Self::delete_block_sections_at_height_in_txn(
+                        &write_txn,
+                        Some(&self.block_files),
+                        h,
+                    )?;
                 }
                 Self::advance_minimal_full_block_height_in_txn(&write_txn, new_min)?;
             }
@@ -4424,12 +4437,27 @@ impl StateStore {
             })?;
         }
 
-        if let Some((id, bytes)) = &ad_proofs_section {
-            sections::insert_ad_proofs(&write_txn, id, bytes)?;
-        }
+        let inputs = ad_proofs_section
+            .iter()
+            .map(|(id, bytes)| crate::block_files::Input {
+                id: *id,
+                bytes,
+                kind: ergo_ser::modifier_id::TYPE_AD_PROOFS,
+                height,
+            });
+        let appended = sections::publish(
+            &write_txn,
+            Some(&self.block_files),
+            inputs,
+            true,
+            durable_this_block,
+        )?;
 
         let t0 = std::time::Instant::now();
         tree_record.commit(write_txn, durable_this_block)?;
+        if let Some(appended) = appended {
+            appended.committed();
+        }
         let t_commit = t0.elapsed();
 
         // Update IBD flush counter after successful commit

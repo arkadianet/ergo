@@ -57,6 +57,7 @@ pub struct ChainStoreReader {
     db: Arc<Database>,
     /// The state tree of `db`; not there if only the database was opened.
     tree_files: Option<Arc<TreeFiles>>,
+    block_files: Option<Arc<crate::block_files::BlockFiles>>,
 }
 
 /// Committed best-full-block tip `(height, id)` decoded from `chain_state_meta`,
@@ -149,7 +150,7 @@ impl ChainStoreReader {
     /// Check full-block availability in one snapshot without copying payloads.
     pub fn block_sections_exist(&self, ids: &[[u8; 32]]) -> Result<bool, StateError> {
         let txn = self.db.begin_read()?;
-        let table = match sections::open(&txn) {
+        let table = match sections::open_with(&txn, self.block_files.as_deref()) {
             Ok(table) => table,
             Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
             Err(error) => return Err(error.into()),
@@ -198,7 +199,12 @@ impl ChainStoreReader {
     /// `Arc<redb::Database>` from `StateStore::db_arc()`).
     pub fn new_from_db(db: Arc<Database>) -> Self {
         let tree_files = crate::redb_util::tree_files_of(&db);
-        Self { db, tree_files }
+        let block_files = crate::block_files::of(&db);
+        Self {
+            db,
+            tree_files,
+            block_files,
+        }
     }
 
     /// Open a [`CommittedSnapshot`] over the committed (durable) state — the
@@ -287,7 +293,11 @@ impl ChainStoreReader {
                 crate::wallet::WalletStoreError::from(error),
             )
         })?;
-        crate::store::block_txs_for_wallet_at_height_in_read_txn(&read_txn, height)
+        crate::store::block_txs_for_wallet_at_height_in_read_txn(
+            &read_txn,
+            self.block_files.as_deref(),
+            height,
+        )
     }
 
     /// Every header id known at a given height — best chain plus any
@@ -416,7 +426,7 @@ impl ChainStoreReader {
     /// Section IDs come from `ergo_ser::modifier_id::ExpectedSections`.
     pub fn get_block_section(&self, modifier_id: &[u8; 32]) -> Result<Option<Vec<u8>>, StateError> {
         let read_txn = self.db.begin_read()?;
-        sections::read(&read_txn, modifier_id)
+        sections::read_with(&read_txn, self.block_files.as_deref(), modifier_id)
     }
 
     /// Scan a contiguous slice of `(height, header_id)` from the canonical

@@ -33,6 +33,12 @@ use crate::tree_files::TreeFiles;
 #[allow(clippy::result_large_err)] // redb's error shape is fixed upstream
 pub fn begin_write_qr(db: &Database) -> Result<WriteTransaction, redb::Error> {
     let txn = begin_write_deferred(db)?;
+    // The same transaction can make a previous light block commit durable.
+    if let Some(files) = crate::block_files::of(db) {
+        files
+            .sync()
+            .map_err(|error| redb::Error::Io(std::io::Error::other(error)))?;
+    }
     if let Some(files) = tree_files_of(db) {
         // No other commit can come in between: there is one writer at a time.
         files
@@ -50,6 +56,9 @@ pub(crate) fn begin_write_light(
 ) -> Result<WriteTransaction, crate::store::StateError> {
     let mut txn = begin_write_deferred(db)?;
     txn.set_durability(redb::Durability::None)?;
+    if let Some(files) = crate::block_files::of(db) {
+        files.ensure_writable()?;
+    }
     if let Some(files) = tree_files_of(db) {
         files.ensure_writable()?;
     }

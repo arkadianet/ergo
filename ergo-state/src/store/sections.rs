@@ -4,6 +4,7 @@
 //! particular, block application can store a proof alongside the state,
 //! and a sweep can advance its cursor alongside the removals.
 
+use crate::block_files::{Batch, BlockFiles, Input, Lookup, Tables};
 use ergo_ser::modifier_id::TYPE_HEADER;
 use redb::{ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 
@@ -31,35 +32,78 @@ const BLOCK_SECTIONS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("bloc
 /// `back_fill_modifier_type_index`.
 const MODIFIER_TYPE_INDEX: TableDefinition<&[u8], u8> = TableDefinition::new("modifier_type_index");
 
-/// Keep the table open across a batch of lookups. Reading a section's
-/// length or checking its presence need not allocate a copy of the bytes.
-pub(crate) struct Sections<T>(T);
-
-type ReadSections = Sections<redb::ReadOnlyTable<&'static [u8], &'static [u8]>>;
-type WriteSections<'a> = Sections<redb::Table<'a, &'static [u8], &'static [u8]>>;
-
-pub(crate) fn open(txn: &ReadTransaction) -> Result<ReadSections, redb::TableError> {
-    txn.open_table(BLOCK_SECTIONS).map(Sections)
+/// The caller chooses the snapshot. Keep the old table open while it still
+/// supplies rows. A deletion in the file catalog takes precedence.
+pub(crate) struct Sections<'a, Tx, T> {
+    txn: &'a Tx,
+    files: Option<&'a BlockFiles>,
+    legacy: Option<T>,
 }
 
-/// Used by startup recovery and migrations that must see pending writes.
+type ReadSections<'a> =
+    Sections<'a, ReadTransaction, redb::ReadOnlyTable<&'static [u8], &'static [u8]>>;
+type WriteSections<'a> =
+    Sections<'a, WriteTransaction, redb::Table<'a, &'static [u8], &'static [u8]>>;
+
+pub(crate) fn open_with<'a>(
+    txn: &'a ReadTransaction,
+    files: Option<&'a BlockFiles>,
+) -> Result<ReadSections<'a>, redb::TableError> {
+    let legacy = match txn.open_table(BLOCK_SECTIONS) {
+        Ok(t) => Some(t),
+        Err(redb::TableError::TableDoesNotExist(_)) if files.is_some() => None,
+        Err(e) => return Err(e),
+    };
+    Ok(Sections { txn, files, legacy })
+}
+
+pub(crate) fn open(txn: &ReadTransaction) -> Result<ReadSections<'_>, redb::TableError> {
+    open_with(txn, None)
+}
+
+pub(super) fn in_write_with<'a>(
+    txn: &'a WriteTransaction,
+    files: Option<&'a BlockFiles>,
+) -> Result<WriteSections<'a>, StateError> {
+    Ok(Sections {
+        txn,
+        files,
+        legacy: Some(txn.open_table(BLOCK_SECTIONS)?),
+    })
+}
+
 pub(super) fn in_write(txn: &WriteTransaction) -> Result<WriteSections<'_>, StateError> {
-    Ok(Sections(txn.open_table(BLOCK_SECTIONS)?))
+    in_write_with(txn, None)
 }
 
-pub(crate) struct SectionBytes<'a>(redb::AccessGuard<'a, &'static [u8]>);
+pub(crate) enum SectionBytes<'a> {
+    Legacy(redb::AccessGuard<'a, &'static [u8]>),
+    File(Vec<u8>),
+}
 
 impl std::ops::Deref for SectionBytes<'_> {
     type Target = [u8];
-
     fn deref(&self) -> &[u8] {
-        self.0.value()
+        match self {
+            Self::Legacy(g) => g.value(),
+            Self::File(v) => v,
+        }
     }
 }
 
-impl<T: ReadableTable<&'static [u8], &'static [u8]>> Sections<T> {
+impl<Tx: Tables, T: ReadableTable<&'static [u8], &'static [u8]>> Sections<'_, Tx, T> {
     pub(crate) fn get(&self, id: &[u8; 32]) -> Result<Option<SectionBytes<'_>>, StateError> {
-        Ok(self.0.get(id.as_slice())?.map(SectionBytes))
+        if let Some(files) = self.files {
+            match files.read(self.txn, id)? {
+                Lookup::Legacy => {}
+                Lookup::Deleted => return Ok(None),
+                Lookup::Stored(_, bytes) => return Ok(Some(SectionBytes::File(bytes))),
+            }
+        }
+        let Some(legacy) = &self.legacy else {
+            return Ok(None);
+        };
+        Ok(legacy.get(id.as_slice())?.map(SectionBytes::Legacy))
     }
 
     pub(crate) fn contains(&self, id: &[u8; 32]) -> Result<bool, StateError> {
@@ -67,27 +111,41 @@ impl<T: ReadableTable<&'static [u8], &'static [u8]>> Sections<T> {
     }
 }
 
-/// An empty store need not have either table yet.
-pub(crate) fn read(txn: &ReadTransaction, id: &[u8; 32]) -> Result<Option<Vec<u8>>, StateError> {
-    let table = match open(txn) {
+pub(crate) fn read_with(
+    txn: &ReadTransaction,
+    files: Option<&BlockFiles>,
+    id: &[u8; 32],
+) -> Result<Option<Vec<u8>>, StateError> {
+    let table = match open_with(txn, files) {
         Ok(table) => table,
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    let bytes = table.get(id)?.map(|row| row.to_vec());
+    let bytes = table.get(id)?.map(|row| match row {
+        SectionBytes::Legacy(g) => g.value().to_vec(),
+        SectionBytes::File(v) => v,
+    });
     Ok(bytes)
+}
+
+#[cfg(test)]
+fn read(txn: &ReadTransaction, id: &[u8; 32]) -> Result<Option<Vec<u8>>, StateError> {
+    read_with(txn, None, id)
 }
 
 pub(crate) fn modifier_type(
     txn: &ReadTransaction,
     id: &[u8; 32],
 ) -> Result<Option<u8>, StateError> {
-    let tags = match txn.open_table(MODIFIER_TYPE_INDEX) {
-        Ok(table) => table,
-        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
-        Err(e) => return Err(e.into()),
+    tag_of(txn, id)
+}
+
+pub(crate) fn tag_of(txn: &impl Tables, id: &[u8; 32]) -> Result<Option<u8>, StateError> {
+    let Some(tags) = txn.table(MODIFIER_TYPE_INDEX)? else {
+        return Ok(None);
     };
-    Ok(tags.get(id.as_slice())?.map(|tag| tag.value()))
+    let tag = tags.get(id.as_slice())?.map(|tag| tag.value());
+    Ok(tag)
 }
 
 pub(crate) fn tag_header(txn: &WriteTransaction, id: &[u8; 32]) -> Result<(), StateError> {
@@ -110,20 +168,31 @@ pub(crate) fn insert_untagged(
 
 /// Height eviction retains the modifier tag and the section's height
 /// tombstone. A late delivery still has to pass the prune guard.
-pub(super) fn prune(txn: &WriteTransaction, ids: &[[u8; 32]]) -> Result<u32, StateError> {
+pub(super) fn prune(
+    txn: &WriteTransaction,
+    files: Option<&BlockFiles>,
+    ids: &[[u8; 32]],
+) -> Result<u32, StateError> {
     let mut table = txn.open_table(BLOCK_SECTIONS)?;
     let mut removed = 0;
     for id in ids {
-        if table.remove(id.as_slice())?.is_some() {
-            removed += 1;
-        }
+        let legacy = table.remove(id.as_slice())?.is_some();
+        let present = match files {
+            Some(f) => f.hide(txn, id, legacy)?,
+            None => legacy,
+        };
+        removed += u32::from(present);
     }
     Ok(removed)
 }
 
 /// Refetch, expiry and duplicate removal clear tags even for missing bytes.
-pub(crate) fn remove(txn: &WriteTransaction, ids: &[[u8; 32]]) -> Result<u32, StateError> {
-    let removed = prune(txn, ids)?;
+pub(crate) fn remove(
+    txn: &WriteTransaction,
+    files: Option<&BlockFiles>,
+    ids: &[[u8; 32]],
+) -> Result<u32, StateError> {
+    let removed = prune(txn, files, ids)?;
     let mut tags = txn.open_table(MODIFIER_TYPE_INDEX)?;
     for id in ids {
         tags.remove(id.as_slice())?;
@@ -158,17 +227,9 @@ impl<'a> Backfill<'a> {
     }
 }
 
-/// The prune-guarded insert behind every typed section write: the section
-/// bytes into `BLOCK_SECTIONS` and its type into `MODIFIER_TYPE_INDEX`,
-/// unless the sentinel is above one and the section's
-/// `SECTION_HEIGHT_INDEX` height is missing or below it
-/// ([`StateError::PrunedSection`]).
-pub(crate) fn insert(
-    write_txn: &redb::WriteTransaction,
-    modifier_id: &[u8; 32],
-    section_bytes: &[u8],
-    section_type: u8,
-) -> Result<(), StateError> {
+/// Check inside the writer, including on the second check at application.
+/// Downloads accepted before pruning advanced may no longer be admissible.
+fn checked_height(write_txn: &WriteTransaction, modifier_id: &[u8; 32]) -> Result<u32, StateError> {
     // Sentinel guard — read sentinel + section-height INSIDE
     // the write_txn so a concurrent persist worker that's
     // advancing the sentinel can't race the check-then-write.
@@ -204,68 +265,116 @@ pub(crate) fn insert(
             None => 1,
         }
     };
-    if sentinel > 1 {
-        // Section height — tombstone-retained by eviction so
-        // sub-sentinel resurrection attempts are detected
-        // post-eviction (see delete_block_sections_at_height_in_txn).
-        // Fail-CLOSED on Ok(None): the boot backfill gate
-        // makes SECTION_HEIGHT_INDEX complete
-        // when sentinel > 1, so an unindexed section is
-        // either an orphan or an attacker direct-write
-        // attempt — either way, reject.
-        let section_height: Option<u32> = match write_txn.open_table(SECTION_HEIGHT_INDEX) {
-            Ok(t) => t.get(modifier_id.as_slice())?.map(|g| g.value()),
-            Err(redb::TableError::TableDoesNotExist(_)) => None,
-            Err(e) => return Err(e.into()),
+    let height = write_txn
+        .open_table(SECTION_HEIGHT_INDEX)?
+        .get(modifier_id.as_slice())?
+        .map_or(0, |g| g.value());
+    if sentinel > 1 && height < sentinel {
+        return Err(StateError::PrunedSection {
+            section_id: hex::encode(modifier_id),
+            section_height: height,
+            sentinel,
+        });
+    }
+    Ok(height)
+}
+
+/// Validate the whole batch before appending. A rejected delivery must
+/// leave the writer usable and the transaction free to abort.
+pub(crate) fn publish<'f, 'b>(
+    txn: &WriteTransaction,
+    files: Option<&'f BlockFiles>,
+    inputs: impl IntoIterator<Item = Input<'b>>,
+    applied: bool,
+    durable: bool,
+) -> Result<Option<Batch<'f>>, StateError> {
+    use ergo_ser::modifier_id::{TYPE_AD_PROOFS, TYPE_BLOCK_TRANSACTIONS, TYPE_EXTENSION};
+    let mut checked = Vec::new();
+    for mut input in inputs {
+        if !matches!(
+            input.kind,
+            TYPE_BLOCK_TRANSACTIONS | TYPE_EXTENSION | TYPE_AD_PROOFS
+        ) || input.bytes.len() > 64 << 20
+        {
+            return Err(StateError::InvalidPrecondition {
+                what: "invalid section kind or length",
+            });
+        }
+        let height = match checked_height(txn, &input.id) {
+            Err(error @ StateError::PrunedSection { .. }) if applied => {
+                tracing::debug!(%error, "left out a section below the pruning floor");
+                continue;
+            }
+            result => result?,
         };
-        match section_height {
-            Some(height) if height >= sentinel => {}
-            Some(height) => {
-                return Err(StateError::PrunedSection {
-                    section_id: hex::encode(modifier_id),
-                    section_height: height,
-                    sentinel,
-                });
-            }
-            None => {
-                return Err(StateError::PrunedSection {
-                    section_id: hex::encode(modifier_id),
-                    section_height: 0,
-                    sentinel,
-                });
-            }
+        if height != 0 && input.height != 0 && height != input.height {
+            return Err(StateError::InvalidPrecondition {
+                what: "applied section height mismatch",
+            });
+        }
+        input.height = height;
+        checked.push(input);
+    }
+    if !checked.is_empty() {
+        let mut tags = txn.open_table(MODIFIER_TYPE_INDEX)?;
+        for s in &checked {
+            tags.insert(s.id.as_slice(), s.kind)?;
         }
     }
-    {
-        let mut table = write_txn.open_table(BLOCK_SECTIONS)?;
-        table.insert(modifier_id.as_slice(), section_bytes)?;
+    let Some(files) = files else {
+        // Standalone table users without a section store (including fixtures).
+        if !checked.is_empty() {
+            let mut legacy = txn.open_table(BLOCK_SECTIONS)?;
+            for s in checked {
+                legacy.insert(s.id.as_slice(), s.bytes)?;
+            }
+        }
+        return Ok(None);
+    };
+    let mut batch = files.batch()?;
+    if applied {
+        batch.apply_checked(txn, &checked)?;
+    } else {
+        for section in checked {
+            batch.by_id(txn, section)?;
+        }
     }
-    {
-        let mut idx = write_txn.open_table(MODIFIER_TYPE_INDEX)?;
-        idx.insert(modifier_id.as_slice(), section_type)?;
-    }
+    batch.prepare(durable)?;
+    Ok(Some(batch))
+}
+
+#[cfg(test)]
+fn insert(tx: &WriteTransaction, id: &[u8; 32], bytes: &[u8], kind: u8) -> Result<(), StateError> {
+    publish(
+        tx,
+        None,
+        [Input {
+            id: *id,
+            bytes,
+            kind,
+            height: 0,
+        }],
+        false,
+        false,
+    )?;
     Ok(())
 }
 
-/// Write the AD proof of a block in the transaction that applies the block.
-/// A proof the prune guard refuses is left out: the block does not need it.
-pub(crate) fn insert_ad_proofs(
-    write_txn: &redb::WriteTransaction,
-    section_id: &[u8; 32],
-    section_bytes: &[u8],
-) -> Result<(), StateError> {
-    match insert(
-        write_txn,
-        section_id,
-        section_bytes,
-        ergo_ser::modifier_id::TYPE_AD_PROOFS,
-    ) {
-        Err(error @ StateError::PrunedSection { .. }) => {
-            tracing::debug!(%error, "left out the AD proof of an applied block");
-            Ok(())
-        }
-        result => result,
-    }
+#[cfg(test)]
+fn insert_ad_proofs(tx: &WriteTransaction, id: &[u8; 32], bytes: &[u8]) -> Result<(), StateError> {
+    publish(
+        tx,
+        None,
+        [Input {
+            id: *id,
+            bytes,
+            kind: ergo_ser::modifier_id::TYPE_AD_PROOFS,
+            height: 0,
+        }],
+        true,
+        false,
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -322,7 +431,7 @@ mod tests {
         txn.commit()?;
         let second = db.begin_read()?;
         let txn = db.begin_write()?;
-        assert_eq!(remove(&txn, &[id, id])?, 1);
+        assert_eq!(remove(&txn, None, &[id, id])?, 1);
         txn.commit()?;
         let last = db.begin_read()?;
         assert_eq!(read(&first, &id)?.unwrap(), b"original");
@@ -343,7 +452,7 @@ mod tests {
         txn.open_table(SECTION_HEIGHT_INDEX)?
             .insert(id.as_slice(), 6)?;
         insert_ad_proofs(&txn, &id, b"proof")?;
-        assert_eq!(prune(&txn, &[id])?, 1);
+        assert_eq!(prune(&txn, None, &[id])?, 1);
         txn.open_table(STATE_META)?
             .insert(MINIMAL_FULL_BLOCK_HEIGHT_KEY, 7u32.to_le_bytes().as_slice())?;
         for (key, height) in [(id, 6), ([4; 32], 0)] {
@@ -361,7 +470,7 @@ mod tests {
 
         // Removing a stale tag must not remove the height tombstone.
         let txn = db.begin_write()?;
-        assert_eq!(remove(&txn, &[id])?, 0);
+        assert_eq!(remove(&txn, None, &[id])?, 0);
         txn.commit()?;
         let after = db.begin_read()?;
         assert_eq!(modifier_type(&after, &id)?, None);

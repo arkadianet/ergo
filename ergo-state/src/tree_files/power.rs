@@ -23,6 +23,7 @@ use super::reader::expected_state;
 use super::{NodeReader, TreeFiles, TreeRow};
 use crate::avl::digest::{internal_label, leaf_label, root_digest};
 use crate::avl::node::AvlNode;
+use crate::block_files::power::Promises;
 use crate::store::{committed_root_id, node_from_bytes};
 
 use ergo_storage::power::{combinations, write_files, Disk, Fate, Files, Op};
@@ -105,6 +106,7 @@ pub(super) struct Said {
     pub row: Option<TreeRow>,
     pub state: Option<(u32, [u8; 33])>,
     root_id: u64,
+    blocks: Promises,
 }
 
 /// Open the database as the next start does. A tree in the old table must be
@@ -115,6 +117,7 @@ fn read_database(bytes: Vec<u8>) -> std::result::Result<Said, String> {
             row: None,
             state: None,
             root_id: 0,
+            blocks: Promises::default(),
         });
     }
     let image = Image(Mutex::new(bytes));
@@ -126,6 +129,7 @@ fn read_database(bytes: Vec<u8>) -> std::result::Result<Said, String> {
         row: TreeRow::read(&txn).map_err(|e| e.to_string())?,
         state,
         root_id: state.map_or(0, |_| committed_root_id(&txn).unwrap()),
+        blocks: Promises::read(&txn).map_err(|e| e.to_string())?,
     };
     if said.row.is_none() && state.is_some() {
         let mut nodes = Nodes::new();
@@ -223,7 +227,45 @@ pub(super) fn explore(
     let mut samples = vec![None; intervals];
     let mut disk = Disk::from_copy(before, root);
     let database = root.join("state.redb");
-    let tree = root.join("state.tree");
+    // Combine changes from all of the database's file stores. Keep redb
+    // separate because it has many more independent page writes.
+    let mut dirs = vec![root.join("state.tree")];
+    for entry in std::fs::read_dir(before).unwrap() {
+        let name = entry.unwrap().file_name();
+        if name.to_string_lossy().starts_with("blocks-") {
+            dirs.push(root.join(name));
+        }
+    }
+    for op in log {
+        if let Op::CreateDir(path) = op {
+            if path.parent() == Some(root)
+                && path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("blocks-")
+            {
+                dirs.push(path.clone());
+            }
+        }
+    }
+    dirs.sort();
+    dirs.dedup();
+    let changes = |disk: &Disk| {
+        dirs.iter()
+            .flat_map(|d| disk.open_changes(d))
+            .collect::<Vec<_>>()
+    };
+    let stores = |disk: &Disk, mut fates: &[Fate]| {
+        let mut all = Files::new();
+        for dir in &dirs {
+            let n = disk.open_changes(dir).len();
+            all.extend(disk.files(dir, &fates[..n]));
+            fates = &fates[n..];
+        }
+        assert!(fates.is_empty());
+        all
+    };
     let mut found = Found::default();
     let mut read: HashMap<u64, Said> = HashMap::new();
     let mut said: Vec<(Said, Files)> = Vec::new();
@@ -268,12 +310,12 @@ pub(super) fn explore(
             }
         }
         found.cuts += 1;
-        for fates in combinations(&disk.open_changes(&tree), &mut rng, (64, 6, 12)) {
-            let files = disk.files(&tree, &fates);
+        for fates in combinations(&changes(&disk), &mut rng, (64, 6, 12)) {
+            let files = stores(&disk, &fates);
             let key = hash_of(&files);
             for (said, redb) in &said {
                 let rows = said.row.map(TreeRow::to_bytes);
-                if !seen.insert(hash_of((key, rows, said.state.map(|s| s.0)))) {
+                if !seen.insert(hash_of((key, rows, said.state.map(|s| s.0), &said.blocks))) {
                     continue;
                 }
                 found.states += 1;
@@ -315,8 +357,8 @@ pub(super) fn explore(
             again(cut, &redb, &tree, &said);
         }
         if let Some(said) = &found.last {
-            let lost = vec![Fate::Lost; disk.open_changes(&tree).len()];
-            again(log.len(), &files, &disk.files(&tree, &lost), said);
+            let lost = vec![Fate::Lost; changes(&disk).len()];
+            again(log.len(), &files, &stores(&disk, &lost), said);
         }
     }
     found.said = read
@@ -346,6 +388,9 @@ fn start(
     let dir = tempfile::tempdir().unwrap();
     let _quiet = Watch::start(dir.path());
     write_files(from, dir.path(), files);
+    said.blocks
+        .check(dir.path())
+        .map_err(|e| format!("block files: {e}"))?;
     let path = dir.path().join("state.redb");
     let opened = std::panic::catch_unwind(|| TreeFiles::open(&path, said.row, said.state));
     let tree = opened

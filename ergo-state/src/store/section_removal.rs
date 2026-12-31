@@ -50,6 +50,7 @@ pub(super) struct StoredSections {
 /// the lowest height up and at least one. `None` when the store has no block
 /// tables yet.
 pub(super) fn find(
+    files: &crate::block_files::BlockFiles,
     read_txn: &redb::ReadTransaction,
     heights: Range<u32>,
     types: &[u8],
@@ -60,7 +61,7 @@ pub(super) fn find(
     let (index, headers, sections) = match (
         read_txn.open_table(HEADERS_BY_HEIGHT),
         read_txn.open_table(HEADERS),
-        sections::open(read_txn),
+        sections::open_with(read_txn, Some(files)),
     ) {
         (Ok(index), Ok(headers), Ok(sections)) => (index, headers, sections),
         (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) if missing_table(&e) => return Ok(None),
@@ -115,7 +116,7 @@ pub(super) fn remove(
 ) -> Result<(), StateError> {
     let mut write_txn = crate::begin_write_qr(db)?;
     write_txn.set_durability(redb::Durability::None)?;
-    sections::remove(&write_txn, ids)?;
+    sections::remove(&write_txn, crate::block_files::of(db).as_deref(), ids)?;
     write_txn
         .open_table(STATE_META)?
         .insert(position_key, next.to_le_bytes().as_slice())?;

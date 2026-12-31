@@ -308,8 +308,12 @@ enum StorageFailure<'a> {
 fn classify_io(error: &io::Error) -> StorageFailure<'_> {
     use crate::store::StateError;
     match error.get_ref().and_then(|e| e.downcast_ref::<StateError>()) {
-        Some(StateError::TreeFilesIo { error, .. }) => StorageFailure::Io(error),
-        Some(StateError::TreeFilesStopped { .. }) => StorageFailure::PreviousIo,
+        Some(StateError::TreeFilesIo { error, .. } | StateError::BlockFilesIo { error, .. }) => {
+            StorageFailure::Io(error)
+        }
+        Some(StateError::TreeFilesStopped { .. } | StateError::BlockFilesStopped(_)) => {
+            StorageFailure::PreviousIo
+        }
         _ => StorageFailure::Io(error),
     }
 }

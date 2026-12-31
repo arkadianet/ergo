@@ -297,9 +297,11 @@ impl HeaderSectionTables {
         section_type: u8,
     ) -> Result<(), StateError> {
         let write_txn = crate::redb_util::begin_write_light(&self.db)?;
-        sections::insert(&write_txn, modifier_id, section_bytes, section_type)?;
-        write_txn.commit()?;
-        Ok(())
+        self.publish_sections(
+            write_txn,
+            &[(modifier_id, section_bytes, section_type)],
+            false,
+        )
     }
 
     /// Store several typed block sections in one transaction that
@@ -319,10 +321,29 @@ impl HeaderSectionTables {
         sections: &[(&[u8; 32], &[u8], u8)],
     ) -> Result<(), StateError> {
         let write_txn = crate::begin_write_qr(&self.db)?;
-        for &(modifier_id, section_bytes, section_type) in sections {
-            sections::insert(&write_txn, modifier_id, section_bytes, section_type)?;
-        }
+        self.publish_sections(write_txn, sections, true)
+    }
+
+    fn publish_sections(
+        &self,
+        write_txn: redb::WriteTransaction,
+        sections: &[(&[u8; 32], &[u8], u8)],
+        durable: bool,
+    ) -> Result<(), StateError> {
+        let files = crate::block_files::of(&self.db);
+        let inputs = sections
+            .iter()
+            .map(|&(id, bytes, kind)| crate::block_files::Input {
+                id: *id,
+                bytes,
+                kind,
+                height: 0,
+            });
+        let batch = sections::publish(&write_txn, files.as_deref(), inputs, false, durable)?;
         write_txn.commit()?;
+        if let Some(batch) = batch {
+            batch.committed();
+        }
         Ok(())
     }
 
@@ -330,7 +351,11 @@ impl HeaderSectionTables {
     /// can be downloaded again. Returns whether a section was stored.
     pub(crate) fn delete_block_section(&self, modifier_id: &[u8; 32]) -> Result<bool, StateError> {
         let write_txn = crate::begin_write_qr(&self.db)?;
-        let removed = sections::remove(&write_txn, std::slice::from_ref(modifier_id))? != 0;
+        let removed = sections::remove(
+            &write_txn,
+            crate::block_files::of(&self.db).as_deref(),
+            std::slice::from_ref(modifier_id),
+        )? != 0;
         write_txn.commit()?;
         Ok(removed)
     }
@@ -345,7 +370,11 @@ impl HeaderSectionTables {
         modifier_id: &[u8; 32],
     ) -> Result<Option<Vec<u8>>, StateError> {
         let read_txn = self.db.begin_read()?;
-        sections::read(&read_txn, modifier_id)
+        sections::read_with(
+            &read_txn,
+            crate::block_files::of(&self.db).as_deref(),
+            modifier_id,
+        )
     }
 
     /// Retrieve header metadata by header ID. Checks the batch buffer first.
