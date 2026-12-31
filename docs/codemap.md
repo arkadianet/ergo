@@ -116,7 +116,7 @@ graph TD
   workspace dependencies are `ergo-wallet`, `ergo-wallet-service`,
   `ergo-wallet-protocol`, `ergo-primitives`, and `ergo-ser`. It must not depend
   on `ergo-node`, `ergo-api`, `ergo-state`, `ergo-mempool`, `ergo-sync`, or
-  `ergo-chain-spec`: it reaches a node over `/api/v1/chain/*` HTTP, and its
+  `ergo-chain-spec`: it reaches a node over `/api/v1/wallet-sync/*` HTTP, and its
   network identity is config, not a chain-spec lookup. `ergo-node`, `ergo-api`,
   `ergo-state`, `ergo-mining` and `ergo-mempool` **are** `[dev-dependencies]`,
   for the integration tests alone: they stand the real node chain API up

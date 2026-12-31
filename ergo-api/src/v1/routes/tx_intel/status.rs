@@ -83,6 +83,7 @@ pub async fn status(State(state): State<V1State>, Path(tx_id_hex): Path<String>)
         .clone()
         .run(ReadLane::Point, move || {
             // Confirmed path (extra index, when caught up).
+            let mut replaced = false;
             if let Some(indexer) = state.indexer.as_ref() {
                 let ready = match indexer.status() {
                     IndexerStatus::CaughtUp => true,
@@ -94,7 +95,13 @@ pub async fn status(State(state): State<V1State>, Path(tx_id_hex): Path<String>)
                         Ok(value) => value,
                         Err(error) => return crate::v1::routes::indexer_read_failed(error),
                     };
-                    if let Some(itx) = indexed_tx {
+                    if let Some(itx) = &indexed_tx {
+                        replaced = match state.agreed_height(indexer.as_ref()) {
+                            Ok(agreed) => u32::try_from(itx.height).unwrap_or(0) > agreed,
+                            Err(response) => return *response,
+                        };
+                    }
+                    if let Some(itx) = indexed_tx.filter(|_| !replaced) {
                         let bstate = state.blockchain_state(indexer);
                         return match crate::blockchain::build_indexed_tx_response(&bstate, &itx) {
                             Ok(resp) => Json(StatusResponse {
@@ -121,6 +128,10 @@ pub async fn status(State(state): State<V1State>, Path(tx_id_hex): Path<String>)
             // Pooled path.
             if let Some(row) = state.read.mempool_transaction(&tx_id_hex) {
                 return Json(pooled_status(&state, row)).into_response();
+            }
+
+            if replaced {
+                return super::super::following_a_reorganization();
             }
 
             // It left the pool with the newest block, perhaps: ask again.

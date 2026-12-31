@@ -18,14 +18,14 @@ export function summarizeBlocks(recent) {
   const intervals = [];
   for (let i = 1; i < blocks.length; i++) {
     const newer = blocks[i - 1], older = blocks[i];
-    if (newer.height - older.height !== 1 || !timestamp(newer.ts_unix_ms) || !timestamp(older.ts_unix_ms)) continue;
-    const delta = newer.ts_unix_ms - older.ts_unix_ms;
+    if (newer.height - older.height !== 1 || !timestamp(newer.timestamp_unix_ms) || !timestamp(older.timestamp_unix_ms)) continue;
+    const delta = newer.timestamp_unix_ms - older.timestamp_unix_ms;
     if (delta >= 0) intervals.push(delta / 1000);
   }
   const size = total('size_bytes');
   return {
     blocks,
-    transactions: total('txs'),
+    transactions: total('transaction_count'),
     averageSize: size == null ? null : size / blocks.length,
     averageInterval: intervals.length ? intervals.reduce((a, b) => a + b, 0) / intervals.length : null,
     intervalCount: intervals.length,
@@ -76,7 +76,7 @@ export function recentChain(recent, { reachable } = {}) {
   const caption = element('figcaption', 'ov-block-chart__caption');
   caption.append(element('strong', '', 'Transactions per block'), element('span', '', reachable === false ? 'Last known sample' : 'Oldest → newest'));
   const plot = element('div', 'ov-block-chart__plot');
-  const max = Math.max(1, ...blocks.map((b) => count(b.txs) ? b.txs : 0));
+  const max = Math.max(1, ...blocks.map((b) => count(b.transaction_count) ? b.transaction_count : 0));
   const scale = element('div', 'ov-block-chart__scale');
   scale.setAttribute('aria-hidden', 'true');
   scale.append(element('span', '', num(max)), element('span', '', '0'));
@@ -84,17 +84,17 @@ export function recentChain(recent, { reachable } = {}) {
   bars.style.gridTemplateColumns = `repeat(${blocks.length}, minmax(0, 1fr))`;
   const readout = element('div', 'ov-block-chart__readout');
   const readBlock = (b) => {
-    readout.replaceChildren(element('strong', '', `#${num(b.height)}`), element('span', '', `${num(b.txs)} tx · ${bytes(b.size_bytes)} · ${poolLabel(b.miner_address) || 'Miner not labeled'}`));
+    readout.replaceChildren(element('strong', '', `#${num(b.height)}`), element('span', '', `${num(b.transaction_count)} tx · ${bytes(b.size_bytes)} · ${poolLabel(b.miner_address) || 'Miner not labeled'}`));
   };
   readBlock(blocks[0]);
   for (const b of [...blocks].reverse()) {
     const bar = blockLink(b, 'ov-block-bar');
-    const label = `Block ${num(b.height)}: ${num(b.txs)} ${b.txs === 1 ? 'transaction' : 'transactions'}, ${bytes(b.size_bytes)}, mined ${blockTime(b.ts_unix_ms)}`;
+    const label = `Block ${num(b.height)}: ${num(b.transaction_count)} ${b.transaction_count === 1 ? 'transaction' : 'transactions'}, ${bytes(b.size_bytes)}, mined ${blockTime(b.timestamp_unix_ms)}`;
     bar.setAttribute('aria-label', label);
     bar.title = label;
     bar.dataset.latest = String(b === blocks[0]);
     const ink = element('span', 'ov-block-bar__ink');
-    ink.style.height = `${count(b.txs) ? b.txs / max * 100 : 0}%`;
+    ink.style.height = `${count(b.transaction_count) ? b.transaction_count / max * 100 : 0}%`;
     ink.setAttribute('aria-hidden', 'true');
     bar.append(ink);
     bar.addEventListener('mouseenter', () => readBlock(b));
@@ -124,13 +124,13 @@ export function recentChain(recent, { reachable } = {}) {
     height.scope = 'row';
     height.append(blockLink(b, 'ex-link', num(b.height)));
     const mined = element('td', 'ov-block-table__mined');
-    const time = element('time', '', blockTime(b.ts_unix_ms));
-    if (timestamp(b.ts_unix_ms)) {
-      time.dateTime = new Date(b.ts_unix_ms).toISOString();
-      time.title = new Date(b.ts_unix_ms).toLocaleString();
+    const time = element('time', '', blockTime(b.timestamp_unix_ms));
+    if (timestamp(b.timestamp_unix_ms)) {
+      time.dateTime = new Date(b.timestamp_unix_ms).toISOString();
+      time.title = new Date(b.timestamp_unix_ms).toLocaleString();
     }
     mined.append(time);
-    const txs = element('td', 'ov-block-table__number', num(b.txs));
+    const txs = element('td', 'ov-block-table__number', num(b.transaction_count));
     const size = element('td', 'ov-block-table__number', bytes(b.size_bytes));
     const miner = element('td', 'ov-block-table__miner');
     miner.append(minerNode(b.miner_address, b.miner_pk, { head: 4, tail: 4 }));
@@ -151,10 +151,10 @@ export function createEventFeed(read) {
   let kept = null, keptOf = null;
   return async (process) => {
     const known = keptOf === process ? kept : null;
-    let feed = await read(known?.latestSeq || 0);
+    let feed = await read(known?.latest_seq || 0);
     if (feed && known) {
-      feed = feed.latestSeq < known.latestSeq ? await read(0)
-        : { ...feed, events: [...known.events, ...(feed.events || []).filter((e) => e.seq > known.latestSeq)].slice(-256) };
+      feed = feed.latest_seq < known.latest_seq ? await read(0)
+        : { ...feed, items: [...known.items, ...(feed.items || []).filter((e) => e.seq > known.latest_seq)].slice(-256) };
     }
     if (feed) { kept = feed; keptOf = process; }
     return feed;
@@ -166,15 +166,16 @@ export function eventDescription(event) {
     case 'reorg': {
       const facts = [`New tip at ${num(event.height)}`];
       if (event.depth != null) facts.push(`${num(event.depth)} ${event.depth === 1 ? 'block' : 'blocks'} rolled back`);
-      if (event.returnedTxsTotal != null) facts.push(`${num(event.returnedTxsTotal)} ${event.returnedTxsTotal === 1 ? 'transaction' : 'transactions'} returned to mempool`);
+      if (event.returned_txs_total != null) facts.push(`${num(event.returned_txs_total)} ${event.returned_txs_total === 1 ? 'transaction' : 'transactions'} returned to mempool`);
       return { title: 'Chain reorganized', detail: facts.join(' · '), tone: 'warn' };
     }
-    case 'peerConnected': return { title: 'Peer connected', detail: event.addr || 'Address unavailable', tone: 'neutral' };
-    case 'peerDisconnected': return { title: 'Peer disconnected', detail: event.addr || 'Address unavailable', tone: 'neutral' };
-    case 'indexerStatus': return { title: 'Search index', tone: event.detail === 'halted' ? 'error' : 'neutral',
-      detail: ({ caughtUp: 'Caught up with the applied blocks', syncing: 'Indexing newly applied blocks', halted: 'Stopped. Review the index diagnostics.' })[event.detail] || event.detail || 'An index status change was recorded.' };
-    case 'syncWedged': return { title: 'Chain sync blocked', detail: event.detail || 'Review the node logs and recovery procedure.', tone: 'error' };
-    case 'shadowDivergence': return { title: 'Validation divergence', detail: event.detail || 'Shadow validation differs from the reference node.', tone: 'error' };
+    case 'peer_connected': return { title: 'Peer connected', detail: event.addr || 'Address unavailable', tone: 'neutral' };
+    case 'peer_disconnected': return { title: 'Peer disconnected', detail: event.addr || 'Address unavailable', tone: 'neutral' };
+    // The event feed may name the state `caughtUp` (the node's own spelling) or `caught_up`.
+    case 'indexer_status': return { title: 'Search index', tone: event.detail === 'halted' ? 'error' : 'neutral',
+      detail: ({ caughtUp: 'Caught up with the applied blocks', caught_up: 'Caught up with the applied blocks', syncing: 'Indexing newly applied blocks', halted: 'Stopped. Review the index diagnostics.' })[event.detail] || event.detail || 'An index status change was recorded.' };
+    case 'sync_wedged': return { title: 'Chain sync blocked', detail: event.detail || 'Review the node logs and recovery procedure.', tone: 'error' };
+    case 'shadow_divergence': return { title: 'Validation divergence', detail: event.detail || 'Shadow validation differs from the reference node.', tone: 'error' };
     default: return { title: event.kind || 'Node event', detail: event.detail || '', tone: 'neutral' };
   }
 }
@@ -183,11 +184,11 @@ export function eventDescription(event) {
 export function nodeEvents(feed, { reachable, hasBlocks } = {}) {
   const where = hasBlocks ? 'Blocks are listed under recent chain activity.' : '';
   const host = element('div', 'ov-node-events');
-  const known = Array.isArray(feed?.events);
+  const known = Array.isArray(feed?.items);
   // The index reports "syncing" and "caught up" around every block; only its
   // latest state is news.
-  const lastIndex = known ? feed.events.findLast((e) => e.kind === 'indexerStatus') : null;
-  const events = known ? feed.events.filter((e) => e.kind !== 'blockApplied' && (e.kind !== 'indexerStatus' || e === lastIndex)).slice(-6).reverse() : [];
+  const lastIndex = known ? feed.items.findLast((e) => e.kind === 'indexer_status') : null;
+  const events = known ? feed.items.filter((e) => e.kind !== 'block_applied' && (e.kind !== 'indexer_status' || e === lastIndex)).slice(-6).reverse() : [];
   if (!events.length) {
     const title = !known ? 'Event history unavailable' : reachable === false ? 'Last known event history' : 'No other events in the retained history';
     host.append(element('p', 'ov-node-events__quiet', title),
@@ -199,10 +200,10 @@ export function nodeEvents(feed, { reachable, hasBlocks } = {}) {
     const row = element('div', 'ov-node-event');
     row.dataset.tone = info.tone;
     const title = element('strong', '', info.title);
-    const time = element('time', '', blockTime(event.unixMs));
-    if (timestamp(event.unixMs)) time.dateTime = new Date(event.unixMs).toISOString();
+    const time = element('time', '', blockTime(event.unix_ms));
+    if (timestamp(event.unix_ms)) time.dateTime = new Date(event.unix_ms).toISOString();
     row.append(title, time, element('p', '', info.detail));
-    if (event.kind === 'reorg' && event.headerId) row.append(blockLink({ header_id: event.headerId }, 'ex-link', 'Inspect new tip ↗'));
+    if (event.kind === 'reorg' && event.header_id) row.append(blockLink({ header_id: event.header_id }, 'ex-link', 'Inspect new tip ↗'));
     host.append(row);
   }
   const note = [reachable === false ? 'Last known data.' : '', where].filter(Boolean).join(' ');

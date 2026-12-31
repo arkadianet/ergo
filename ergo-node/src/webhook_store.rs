@@ -511,7 +511,7 @@ mod tests {
             .await
             .unwrap();
         tokio::time::timeout(Duration::from_secs(3), async {
-            while engine.deliveries_for(&subscription.webhook_id, 0, 1)[0].status
+            while engine.deliveries_for(&subscription.webhook_id, None, 1)[0].status
                 != ergo_api::v1::webhooks::model::DeliveryStatus::Delivered
             {
                 tokio::task::yield_now().await;
@@ -533,7 +533,9 @@ mod tests {
         .unwrap();
         assert!(engine.take_due(u64::MAX).is_empty());
         assert_eq!(
-            engine.deliveries_for(&subscription.webhook_id, 0, 10).len(),
+            engine
+                .deliveries_for(&subscription.webhook_id, None, 10)
+                .len(),
             1
         );
     }
@@ -557,7 +559,7 @@ mod tests {
         let first = engine.take_due(0).remove(0);
         engine.record_result(&first.delivery_id, DeliveryOutcome::HttpError(503), 10);
         let delivery = engine
-            .deliveries_for(&subscription.webhook_id, 0, 1)
+            .deliveries_for(&subscription.webhook_id, None, 1)
             .remove(0);
         let due_at = delivery.next_retry_at_unix_ms.unwrap();
         drop(engine);
@@ -675,7 +677,7 @@ mod tests {
             .await
             .unwrap();
         let pending = engine
-            .deliveries_for(&subscription.webhook_id, 0, 1)
+            .deliveries_for(&subscription.webhook_id, None, 1)
             .remove(0);
         assert_eq!(pending.attempts, 1);
         drop(engine);
@@ -1035,8 +1037,8 @@ mod tests {
         let store = Arc::new(RedbWebhookStore::open(&path).unwrap());
         let before_gap = store.load_events().unwrap().next_seq - 1;
         let engine = Arc::new(WebhookEngine::durable(Default::default(), store.clone()).unwrap());
-        let hook = engine.list(0, 1).remove(0).webhook_id;
-        let original = engine.deliveries_for(&hook, 0, 20);
+        let hook = engine.list(None, 1).remove(0).webhook_id;
+        let original = engine.deliveries_for(&hook, None, 20);
         assert_eq!(original.len(), 5);
         let bus = Arc::new(
             RealtimeBus::durable(
@@ -1065,7 +1067,7 @@ mod tests {
         stop.send(()).unwrap();
         worker.await.unwrap();
         bus.shutdown_journal().await;
-        let admitted = engine.deliveries_for(&hook, 0, 20);
+        let admitted = engine.deliveries_for(&hook, None, 20);
         assert_eq!(
             admitted.len(),
             10,
@@ -1086,7 +1088,7 @@ mod tests {
         drop(engine);
         let recovered = WebhookEngine::durable(Default::default(), store).unwrap();
         assert_eq!(recovered.replay_seq(), before_gap);
-        assert_eq!(recovered.deliveries_for(&hook, 0, 20).len(), 10);
+        assert_eq!(recovered.deliveries_for(&hook, None, 20).len(), 10);
     }
 
     #[test]
@@ -1140,7 +1142,7 @@ mod tests {
         let retried = engine.take_due(u64::MAX).remove(0);
         assert_eq!(retried.delivery_id, "dl_0000000000000001");
         assert_eq!(
-            engine.deliveries_for("wh_0000000000000001", 0, 1)[0].attempts,
+            engine.deliveries_for("wh_0000000000000001", None, 1)[0].attempts,
             2
         );
         assert_eq!(engine.highest_event_seq(), 17);

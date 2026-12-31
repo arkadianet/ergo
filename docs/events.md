@@ -19,29 +19,27 @@ fields are backward-compatible additions.
 
 ## Coarse feed kinds (`GET /api/v1/events`)
 
-Every entry carries `seq` (monotonic, session-scoped), `unixMs`, `kind`,
+The answer is `{ "latest_seq", "items": [...] }`. Every entry carries `seq` (monotonic, session-scoped), `unix_ms`, `kind`,
 plus kind-specific fields. Absent optionals are omitted, never null.
 
 | `kind` | Fields | Meaning |
 |---|---|---|
-| `blockApplied` | `height`, `headerId`, `txs`, `sizeBytes` | A full block reached the committed tip. |
-| `reorg` | `height`, `headerId`, `depth`, `droppedHeaderIds`, `returnedTxIds` (≤128), `returnedTxsTotal`, `deliveredBy?` | Tip replaced. Orphan ids are best-effort from the 32-block committed tail; returned txs and the winning-tip deliverer come from the tip-change diff. |
-| `peerConnected` / `peerDisconnected` | `addr` | Handshaked peer set changed. |
-| `indexerStatus` | `detail` | Extra-index status transition (incl. halt reason). |
-| `syncWedged` | `height`, `headerId` | Terminal deep-fork wedge — the network's chain forks below the rollback window. One event per distinct stuck tip. |
-| `shadowDivergence` | `height`, `detail` (`header_mismatch ours=… theirs=…` or `tip_stall`) | Shadow validation confirmed a divergence vs the configured reference node. One event per incident. |
+| `block_applied` | `height`, `header_id`, `txs`, `size_bytes` | A full block reached the committed tip. |
+| `reorg` | `height`, `header_id`, `depth`, `dropped_header_ids`, `returned_tx_ids` (≤128), `returned_txs_total`, `delivered_by?` | Tip replaced. Orphan ids are best-effort from the 32-block committed tail; returned txs and the winning-tip deliverer come from the tip-change diff. |
+| `peer_connected` / `peer_disconnected` | `addr` | Handshaked peer set changed. |
+| `indexer_status` | `detail` | Extra-index status transition (incl. halt reason). |
+| `sync_wedged` | `height`, `header_id` | Terminal deep-fork wedge — the network's chain forks below the rollback window. One event per distinct stuck tip. |
+| `shadow_divergence` | `height`, `detail` (`header_mismatch ours=… theirs=…` or `tip_stall`) | Shadow validation confirmed a divergence vs the configured reference node. One event per incident. |
 
 Ring caps: newest-4 block events and 16 peer events per tick; the ring is a
 glanceable, not an audit log — durable signals live on `/metrics` and
-`/api/v1/node/status` (e.g. a `shadowDivergence` may age out of the ring
+`/api/v1/node/sync` (e.g. a `shadow_divergence` may age out of the ring
 under heavy block flow while `ergo_node_shadow_diverged` stays latched).
 
 The dashboard's **Activity & logs** page also provides the separate operator-key
 protected structured log history at `GET /api/v1/diagnostics/activity`. Its
 session/cursor and retention contract is documented in [Logging](logging.md#dashboard-activity-and-logs).
-It does not share coarse-feed or WebSocket sequence numbers. The public coarse
-feed remains unchanged.
-
+It does not share coarse-feed or WebSocket sequence numbers. 
 ## WebSocket channels (`GET /api/v1/ws`)
 
 Subscribe with `{"op":"subscribe","channels":[…]}`. Channels:
@@ -191,10 +189,10 @@ the current indexer writer is disabled. `limit` is 1–1024, default 100;
 `since` is an exclusive bus cursor, default 0. Invalid or future cursors return
 400. This public read carries the shared heavy-read governor.
 
-The response contains oldest-first `events`, `oldest_seq`, `latest_seq`,
-`next_seq`, `has_more`, `gap`, and `persistence`. Each event preserves its
+The response contains oldest-first `items`, `oldest_seq`, `latest_seq`,
+`next_seq`, `has_more`, `gap`, and `persistence`. Each item preserves its
 `routes`, `seq`, `event`, `confirmed`, `height`, `data`, `previous_seq`, and
-source timestamp. Continue with `since=next_seq`, including after an empty
+source timestamp (`emitted_at_unix_ms`). Continue with `since=next_seq`, including after an empty
 page; filtered-out observations still advance the cursor. `has_more` allows
 REST clients to page past the WebSocket resume limit without pretending a
 partial page is complete. A true `gap` requires reconciliation from current

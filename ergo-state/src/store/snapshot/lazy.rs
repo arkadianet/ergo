@@ -16,6 +16,17 @@ pub(super) fn prove(
     to_remove: &DryRunRemoveMap,
     to_insert: &DryRunInsertMap,
 ) -> Result<(ADDigest, Vec<u8>, usize), StateError> {
+    prove_within(snapshot, to_lookup, to_remove, to_insert, usize::MAX)
+}
+
+/// As [`prove`], but fails instead of reading more than `max_reads` nodes.
+pub(super) fn prove_within(
+    snapshot: &CommittedSnapshot,
+    to_lookup: &[[u8; 32]],
+    to_remove: &DryRunRemoveMap,
+    to_insert: &DryRunInsertMap,
+    max_reads: usize,
+) -> Result<(ADDigest, Vec<u8>, usize), StateError> {
     let meta = &snapshot.state_meta;
     if meta.root_node_id == NULL_NODE || meta.root_digest[32] != meta.tree_height {
         return Err(StateError::InternalInvariant {
@@ -25,6 +36,7 @@ pub(super) fn prove(
     let mut nodes = SnapshotNodes {
         table: snapshot.txn.open_table(AVL_NODES)?,
         reads: 0,
+        max_reads,
         labels: HashMap::new(),
     };
     let mut label = [0; 32];
@@ -44,6 +56,7 @@ pub(super) fn prove(
 struct SnapshotNodes {
     table: ReadOnlyTable<u64, &'static [u8]>,
     reads: usize,
+    max_reads: usize,
     /// Labels derived for legacy children during this proof. The held
     /// transaction is immutable, so a row's label cannot change while cached.
     labels: HashMap<NodeId, Digest32>,
@@ -51,6 +64,11 @@ struct SnapshotNodes {
 
 impl SnapshotNodes {
     fn read(&mut self, id: NodeId) -> Result<AvlNode, StateError> {
+        if self.reads == self.max_reads {
+            return Err(StateError::InternalInvariant {
+                what: "snapshot prover: too many nodes to read",
+            });
+        }
         self.reads += 1;
         let bytes = self
             .table
@@ -218,6 +236,18 @@ mod tests {
             &DryRunInsertMap::from([(key(9000), vec![7; 32])]),
         );
         assert!(reads < 256, "read {reads} nodes for three operation paths");
+    }
+
+    #[test]
+    fn a_proof_reads_no_more_nodes_than_allowed() {
+        let (_tmp, store) = fixture(1024);
+        let snap = store.committed_snapshot().unwrap().unwrap();
+        let ids = [key(3), key(700), key(9000)];
+        let none = Default::default();
+        let (_, proof, reads) = prove(&snap, &ids, &none, &Default::default()).unwrap();
+        let within = |max| prove_within(&snap, &ids, &none, &Default::default(), max);
+        assert_eq!(within(reads).unwrap().1, proof);
+        assert!(within(reads - 1).is_err());
     }
 
     #[test]

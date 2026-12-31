@@ -1,6 +1,7 @@
 //! Multi-sig commands: `generateCommitments` / `extractHints`, and the
-//! input/data-input resolution they share.
+//! box resolution they share.
 
+use ergo_primitives::digest::Digest32;
 use parking_lot::RwLock;
 
 use ergo_wallet_protocol::scala::multi_sig::{
@@ -9,8 +10,9 @@ use ergo_wallet_protocol::scala::multi_sig::{
 };
 
 use super::hints_codec::tx_hints_bag_to_dto;
+use super::send::view_with_supplied_boxes;
 use super::sign::decode_external_secret;
-use crate::engine::{map_chain_error, SigningView, WalletChainAccess, WalletEngine};
+use crate::engine::{SigningView, WalletChainAccess, WalletEngine};
 use ergo_wallet_protocol::WalletAdminError;
 
 /// Collect all `SigmaBoolean` propositions the registry can prove.
@@ -127,147 +129,18 @@ pub(crate) fn hex_pk_to_sigma_boolean(
     Ok(SigmaBoolean::ProveDlog(GroupElement::from_bytes(bytes)))
 }
 
-fn lookup_snapshot_utxo(
-    snapshot: &dyn SigningView,
-    box_id: &[u8; 32],
-    label: &str,
-) -> Result<ergo_ser::ergo_box::ErgoBox, WalletAdminError> {
-    snapshot
-        .lookup_utxo(box_id)
-        .map_err(|error| WalletAdminError::Internal(format!("{label} snapshot read: {error}")))?
-        .ok_or(WalletAdminError::BoxNotFound)
-}
-
-/// Resolve input box IDs: use `override_ids` if supplied, else look up every
-/// input in the unsigned transaction from the UTXO set via `chain`.
-pub(crate) fn resolve_inputs_for_unsigned(
-    unsigned_tx: &ergo_ser::transaction::UnsignedTransaction,
-    override_ids: Option<&[String]>,
-    snapshot: &dyn SigningView,
-    label: &str,
-) -> Result<Vec<ergo_ser::ergo_box::ErgoBox>, WalletAdminError> {
-    match override_ids {
-        Some(ids) => ids
-            .iter()
-            .enumerate()
-            .map(|(i, hex_id)| {
-                let id: [u8; 32] = hex::decode(hex_id)
-                    .ok()
-                    .and_then(|v| v.try_into().ok())
-                    .ok_or_else(|| {
-                        WalletAdminError::BadRequest(format!(
-                            "{label} override[{i}]: bad box id hex"
-                        ))
-                    })?;
-                lookup_snapshot_utxo(snapshot, &id, "input")
-            })
-            .collect(),
-        None => unsigned_tx
-            .inputs
-            .iter()
-            .map(|ui| {
-                let box_id = ui.box_id.as_bytes();
-                lookup_snapshot_utxo(snapshot, box_id, "input")
-            })
-            .collect(),
-    }
-}
-
-/// Resolve data-input box IDs (same logic, from `unsigned_tx.data_inputs`).
-pub(crate) fn resolve_data_inputs_for_unsigned(
-    unsigned_tx: &ergo_ser::transaction::UnsignedTransaction,
-    override_ids: Option<&[String]>,
+/// The boxes of a transaction's inputs or data inputs, in its order.
+fn resolve_boxes<'a>(
+    ids: impl Iterator<Item = &'a Digest32>,
     snapshot: &dyn SigningView,
 ) -> Result<Vec<ergo_ser::ergo_box::ErgoBox>, WalletAdminError> {
-    match override_ids {
-        Some(ids) => ids
-            .iter()
-            .enumerate()
-            .map(|(i, hex_id)| {
-                let id: [u8; 32] = hex::decode(hex_id)
-                    .ok()
-                    .and_then(|v| v.try_into().ok())
-                    .ok_or_else(|| {
-                        WalletAdminError::BadRequest(format!(
-                            "data_input override[{i}]: bad box id hex"
-                        ))
-                    })?;
-                lookup_snapshot_utxo(snapshot, &id, "data_input")
-            })
-            .collect(),
-        None => unsigned_tx
-            .data_inputs
-            .iter()
-            .map(|di| {
-                let box_id = di.box_id.as_bytes();
-                lookup_snapshot_utxo(snapshot, box_id, "data_input")
-            })
-            .collect(),
-    }
-}
-
-/// Resolve input box IDs for a signed transaction.
-pub(crate) fn resolve_inputs_for_signed(
-    tx: &ergo_ser::transaction::Transaction,
-    override_ids: Option<&[String]>,
-    snapshot: &dyn SigningView,
-) -> Result<Vec<ergo_ser::ergo_box::ErgoBox>, WalletAdminError> {
-    match override_ids {
-        Some(ids) => ids
-            .iter()
-            .enumerate()
-            .map(|(i, hex_id)| {
-                let id: [u8; 32] = hex::decode(hex_id)
-                    .ok()
-                    .and_then(|v| v.try_into().ok())
-                    .ok_or_else(|| {
-                        WalletAdminError::BadRequest(format!("input override[{i}]: bad box id hex"))
-                    })?;
-                lookup_snapshot_utxo(snapshot, &id, "input")
-            })
-            .collect(),
-        None => tx
-            .inputs
-            .iter()
-            .map(|inp| {
-                let box_id = inp.box_id.as_bytes();
-                lookup_snapshot_utxo(snapshot, box_id, "input")
-            })
-            .collect(),
-    }
-}
-
-/// Resolve data-input boxes for a signed transaction.
-pub(crate) fn resolve_data_inputs_for_signed(
-    tx: &ergo_ser::transaction::Transaction,
-    override_ids: Option<&[String]>,
-    snapshot: &dyn SigningView,
-) -> Result<Vec<ergo_ser::ergo_box::ErgoBox>, WalletAdminError> {
-    match override_ids {
-        Some(ids) => ids
-            .iter()
-            .enumerate()
-            .map(|(i, hex_id)| {
-                let id: [u8; 32] = hex::decode(hex_id)
-                    .ok()
-                    .and_then(|v| v.try_into().ok())
-                    .ok_or_else(|| {
-                        WalletAdminError::BadRequest(format!(
-                            "data_input override[{i}]: bad box id hex"
-                        ))
-                    })?;
-                lookup_snapshot_utxo(snapshot, &id, "data_input")
-            })
-            .collect(),
-        None => tx
-            .data_inputs
-            .iter()
-            .map(|di| {
-                let box_id = di.box_id.as_bytes();
-                lookup_snapshot_utxo(snapshot, box_id, "data_input")
-            })
-            .collect(),
-    }
+    ids.map(|id| {
+        let found = snapshot.lookup_utxo(id.as_bytes());
+        found
+            .map_err(|error| WalletAdminError::Internal(format!("box read: {error}")))?
+            .ok_or(WalletAdminError::BoxNotFound)
+    })
+    .collect()
 }
 
 /// `POST /wallet/generateCommitments` writer-task implementation.
@@ -280,6 +153,7 @@ pub(crate) fn generate_commitments_impl(
     storage: &RwLock<ergo_wallet::storage::SecretStorage>,
     store: &dyn crate::wallet::WalletStore,
     chain: &dyn WalletChainAccess,
+    mempool: &dyn crate::engine::MempoolOverlay,
     custody: Option<&dyn super::NonceCustody>,
 ) -> Result<ergo_wallet_protocol::scala::multi_sig::GenerateCommitmentsResponse, WalletAdminError> {
     use ergo_wallet_protocol::scala::multi_sig::GenerateCommitmentsResponse;
@@ -306,20 +180,19 @@ pub(crate) fn generate_commitments_impl(
     let generate_for = collect_generate_for(&storage_guard, store, &externals)?;
     drop(storage_guard);
 
-    let snapshot = chain.signing_view().map_err(map_chain_error)?;
-    let boxes_to_spend = resolve_inputs_for_unsigned(
-        &unsigned_tx,
-        request.inputs.as_deref(),
-        snapshot.as_ref(),
-        "input",
+    let inputs = || unsigned_tx.inputs.iter().map(|input| &input.box_id);
+    let data_inputs = || unsigned_tx.data_inputs.iter().map(|input| &input.box_id);
+    let snapshot = view_with_supplied_boxes(
+        chain,
+        mempool,
+        || Some(inputs().chain(data_inputs()).copied().collect()),
+        request.inputs.as_deref().unwrap_or(&[]),
+        request.data_inputs.as_deref().unwrap_or(&[]),
     )?;
-    let data_boxes = resolve_data_inputs_for_unsigned(
-        &unsigned_tx,
-        request.data_inputs.as_deref(),
-        snapshot.as_ref(),
-    )?;
+    let boxes_to_spend = resolve_boxes(inputs(), &snapshot)?;
+    let data_boxes = resolve_boxes(data_inputs(), &snapshot)?;
 
-    let intended = super::chain::intended_signing_context(snapshot.as_ref())?;
+    let intended = super::chain::intended_signing_context(&snapshot)?;
     let mut rng = ergo_wallet::proving::randomness::OsRngBackend;
     let tbag = match intended.as_ref() {
         Some(context) => {
@@ -368,6 +241,7 @@ pub(crate) fn extract_hints_impl(
     request: &ergo_wallet_protocol::scala::multi_sig::HintExtractionRequest,
     _storage: &RwLock<ergo_wallet::storage::SecretStorage>,
     chain: &dyn WalletChainAccess,
+    mempool: &dyn crate::engine::MempoolOverlay,
 ) -> Result<ergo_wallet_protocol::scala::multi_sig::HintExtractionResponse, WalletAdminError> {
     use ergo_wallet_protocol::scala::multi_sig::HintExtractionResponse;
 
@@ -391,13 +265,19 @@ pub(crate) fn extract_hints_impl(
         .map(|s| hex_pk_to_sigma_boolean(s))
         .collect::<Result<_, _>>()?;
 
-    let snapshot = chain.signing_view().map_err(map_chain_error)?;
-    let boxes_to_spend =
-        resolve_inputs_for_signed(&tx, request.inputs.as_deref(), snapshot.as_ref())?;
-    let data_boxes =
-        resolve_data_inputs_for_signed(&tx, request.data_inputs.as_deref(), snapshot.as_ref())?;
+    let inputs = || tx.inputs.iter().map(|input| &input.box_id);
+    let data_inputs = || tx.data_inputs.iter().map(|input| &input.box_id);
+    let snapshot = view_with_supplied_boxes(
+        chain,
+        mempool,
+        || Some(inputs().chain(data_inputs()).copied().collect()),
+        request.inputs.as_deref().unwrap_or(&[]),
+        request.data_inputs.as_deref().unwrap_or(&[]),
+    )?;
+    let boxes_to_spend = resolve_boxes(inputs(), &snapshot)?;
+    let data_boxes = resolve_boxes(data_inputs(), &snapshot)?;
 
-    let intended = super::chain::intended_signing_context(snapshot.as_ref())?;
+    let intended = super::chain::intended_signing_context(&snapshot)?;
     let tbag = match intended.as_ref() {
         Some(context) => {
             let unsigned = ergo_ser::transaction::UnsignedTransaction {
@@ -460,6 +340,7 @@ impl WalletEngine {
             &self.storage,
             self.store.as_ref(),
             self.chain.as_ref(),
+            self.mempool.as_ref(),
             self.nonce_custody.as_deref(),
         )
     }
@@ -469,6 +350,11 @@ impl WalletEngine {
         request: HintExtractionRequest,
     ) -> Result<HintExtractionResponse, WalletAdminError> {
         self.require_valid_scan()?;
-        super::multisig::extract_hints_impl(&request, &self.storage, self.chain.as_ref())
+        super::multisig::extract_hints_impl(
+            &request,
+            &self.storage,
+            self.chain.as_ref(),
+            self.mempool.as_ref(),
+        )
     }
 }

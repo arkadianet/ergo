@@ -222,6 +222,15 @@ fn unconfirmed_cost_matches_all_views_and_unknown_is_null() {
             .unwrap()
             .available
     );
+    let (estimate, fees) = bridge
+        .pool_fee_forecast(120_000, 1000, 0, &[2, 1440])
+        .unwrap();
+    let alone = bridge.pool_fee_estimate(120_000, 1000, 0).unwrap();
+    assert_eq!(format!("{estimate:?}"), format!("{alone:?}"));
+    assert_eq!(
+        fees,
+        [2, 1440].map(|m| bridge.pool_recommended_fee(m, 1000))
+    );
     assert_eq!(bridge.pool_wait_estimate_ms(2_500_000, 10_000), None);
     assert_eq!(bridge.pool_expected_wait_time_ms(2_500_000, 0), 0);
     let mut digest = bridge;
@@ -489,6 +498,28 @@ fn empty_snapshot() -> crate::snapshot::NodeSnapshot {
         },
         ApiWeightFunction::Cost,
     )
+}
+
+#[test]
+fn a_box_proof_names_its_state_and_needs_a_utxo_set() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut store = ergo_state::store::StateStore::open(&tmp.path().join("state.redb")).unwrap();
+    let mut bridge = bridge_over(empty_snapshot(), &store);
+    assert_eq!(bridge.prove_boxes(&[[1; 32]]), Ok(None), "no state yet");
+
+    let genesis = crate::genesis::mainnet_genesis_boxes();
+    store.initialize_genesis(&genesis).unwrap();
+    let ids = [genesis[1].0, [1; 32], genesis[1].0];
+    let found = bridge.prove_boxes(&ids).unwrap().unwrap();
+    let state = store.committed_snapshot().unwrap().unwrap();
+    assert_eq!(found.header_id, state.best_full_block_id());
+    assert_eq!(found.height, 0);
+    assert_eq!(found.state_root, *store.root_digest().as_bytes());
+    assert_eq!(found.proof, state.prove_boxes(&ids).unwrap());
+    assert_eq!(found.present, [true, false, true]);
+
+    Arc::get_mut(&mut bridge.static_cfg).unwrap().state_type = crate::config::StateType::Digest;
+    assert_eq!(bridge.prove_boxes(&ids), Ok(None), "digest mode");
 }
 
 #[test]

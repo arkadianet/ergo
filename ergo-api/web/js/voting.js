@@ -8,7 +8,8 @@
 // more than two parameters are targeted the node votes lowest-id-first and
 // skips any already at target or at a bound, so the rest follow in later epochs.
 //
-// Reads `GET /api/v1/votes` (open). Writes `POST /api/v1/votes` (auth-gated by
+// Reads `GET /api/v1/voting/votes` (open) and, with the operator key,
+// `voting/operator-votes`. Writes `POST /api/v1/voting/operator-votes` (auth-gated by
 // the operator's api_key; rejected 409 when the node is not mining). The write
 // REPLACES the full target set.
 import { api } from './api-client.js';
@@ -33,26 +34,26 @@ const displayName = (name) => ({ storageFeeFactor: 'Storage rent', minValuePerBy
 function refreshSummary() {
   if (!root || !latestVotes) return;
   const v = latestVotes;
-  root.querySelector('[data-epoch-start]').textContent = num(v.epochStartHeight);
-  root.querySelector('[data-saved-count]').textContent = num((v.configuredVotes || []).length);
-  root.querySelector('[data-param-count]').textContent = `${num((v.votableParameters || []).length)} available parameters`;
-  const elapsed = epochLength ? Math.max(0, Math.min(epochLength, v.blockHeight - v.epochStartHeight)) : null;
+  root.querySelector('[data-epoch-start]').textContent = num(v.epoch_start_height);
+  root.querySelector('[data-saved-count]').textContent = v.configured_votes ? num(v.configured_votes.length) : '—';
+  root.querySelector('[data-param-count]').textContent = `${num((v.votable_parameters || []).length)} available parameters`;
+  const elapsed = epochLength ? Math.max(0, Math.min(epochLength, v.block_height - v.epoch_start_height)) : null;
   root.querySelector('[data-epoch-progress]').textContent = elapsed == null ? 'Loading epoch length…' : `${num(elapsed)} / ${num(epochLength)} blocks`;
   root.querySelector('[data-epoch-fill]').style.width = `${elapsed == null ? 0 : elapsed / epochLength * 100}%`;
-  root.querySelector('[data-epoch-next]').textContent = epochLength ? `Next boundary at ${num(v.epochStartHeight + epochLength)}` : 'Epoch boundary unavailable';
+  root.querySelector('[data-epoch-next]').textContent = epochLength ? `Next boundary at ${num(v.epoch_start_height + epochLength)}` : 'Epoch boundary unavailable';
   root.querySelector('[data-threshold]').textContent = epochLength ? `${num(Math.floor(epochLength / 2) + 1)} blocks` : 'More than half';
   refreshDraft();
 }
 
 function refreshDraft() {
   if (!root) return;
-  const saved = new Map((latestVotes?.configuredVotes || []).map(v => [v.parameterId, String(v.target)]));
+  const saved = new Map((latestVotes?.configured_votes || []).map(v => [v.parameter_id, String(v.target)]));
   let changes = 0;
   for (const input of root.querySelectorAll('.vt-input')) {
     const changed = input.value.trim() !== (saved.get(Number(input.dataset.id)) ?? '');
     input.closest('tr').classList.toggle('vt-row--edited', changed);
     if (changed) changes++;
-    const parameter = latestVotes?.votableParameters?.find(p => p.id === Number(input.dataset.id));
+    const parameter = latestVotes?.votable_parameters?.find(p => p.id === Number(input.dataset.id));
     const preview = input.closest('tr').querySelector('.vt-vote-preview');
     if (preview) {
       const result = desiredPolicy(parameter, input.value.trim());
@@ -146,8 +147,8 @@ function unionRows(params, configured) {
     votable: true,
   }));
   for (const c of configured) {
-    if (!byId.has(c.parameterId)) {
-      rows.push({ id: c.parameterId, name: c.name, votable: false });
+    if (!byId.has(c.parameter_id)) {
+      rows.push({ id: c.parameter_id, name: c.name, votable: false });
     }
   }
   return rows;
@@ -167,7 +168,7 @@ function rowsKey(params, configured) {
 function buildRows(params, configured) {
   const tbody = root.querySelector('[data-rows]');
   tbody.replaceChildren();
-  const cfg = new Map(configured.map((c) => [c.parameterId, c.target]));
+  const cfg = new Map(configured.map((c) => [c.parameter_id, c.target]));
   for (const r of unionRows(params, configured)) {
     const hasConfiguredVote = cfg.has(r.id);
     const tr = document.createElement('tr');
@@ -245,7 +246,7 @@ function buildRows(params, configured) {
       button.setAttribute('aria-label', direction === 0 ? `${label}: clear the ${displayName(r.name)} desired value` : `${label}: ${direction > 0 ? 'increase' : 'decrease'} ${displayName(r.name)} from its current value`);
       if (direction) button.dataset.voteStep = String(direction);
       button.addEventListener('click', () => {
-        const p = latestVotes?.votableParameters?.find(p => p.id === r.id);
+        const p = latestVotes?.votable_parameters?.find(p => p.id === r.id);
         if (!direction) input.value = '';
         else if (p) {
           const next = p.current + direction * p.step;
@@ -275,7 +276,7 @@ function paintLiveCell(cellEl, active, value) {
 // Light per-poll refresh: update the read-only current + live-target cells
 // without touching the operator's in-progress input edits.
 function refreshCells(params, configured) {
-  const cfg = new Map(configured.map((c) => [c.parameterId, c.target]));
+  const cfg = new Map(configured.map((c) => [c.parameter_id, c.target]));
   const curById = new Map(params.map((p) => [p.id, p.current]));
   for (const tr of root.querySelectorAll('tr[data-id]')) {
     const id = Number(tr.dataset.id);
@@ -295,8 +296,8 @@ async function save() {
     setStatus('Set your api_key via the Authorize chip to change votes.', 'err');
     return;
   }
-  // Without the table there are no inputs, and saving none clears every target.
-  if (!latestVotes) {
+  // Without the saved targets the inputs are blank, and saving them clears every target.
+  if (!latestVotes?.configured_votes) {
     setStatus('The saved targets have not been read from the node yet, so nothing was saved. Try again in a moment.', 'err');
     return;
   }
@@ -327,7 +328,7 @@ async function save() {
       invalid.push(`${label} must be ${num(min)} – ${num(max)}`);
       continue;
     }
-    votes.push({ parameterId: Number(input.dataset.id), target });
+    votes.push({ parameter_id: Number(input.dataset.id), target });
   }
   if (invalid.length) {
     setStatus(`Out of allowable range — ${invalid.join('; ')}.`, 'err');
@@ -340,8 +341,8 @@ async function save() {
     await load();
     return;
   }
-  if (res.status === 403) {
-    setStatus(authState() === 'unconfigured' ? CONFIGURE_API_KEY : 'Rejected (403): missing or invalid api_key — use the Authorize chip.', 'err');
+  if (res.status === 401) {
+    setStatus(authState() === 'unconfigured' ? CONFIGURE_API_KEY : 'Rejected: missing or invalid api_key — use the Authorize chip.', 'err');
   } else if (res.status === 409) {
     setStatus('Node is not mining — vote targets have no effect until mining is enabled.', 'err');
   } else {
@@ -440,7 +441,7 @@ export function mount(el) {
     filterParameters();
   });
   el.querySelector('[data-reset]').addEventListener('click', () => {
-    const saved = new Map((latestVotes?.configuredVotes || []).map(v => [v.parameterId, v.target]));
+    const saved = new Map((latestVotes?.configured_votes || []).map(v => [v.parameter_id, v.target]));
     for (const input of root.querySelectorAll('.vt-input')) input.value = saved.get(Number(input.dataset.id)) ?? '';
     refreshDraft();
     setStatus('Draft restored to the latest saved targets.', 'muted');
@@ -509,10 +510,10 @@ async function loadHistoryInner(host) {
     return;
   }
   historyLoaded = true;
-  epochLength = h.epochLength || null;
+  epochLength = h.epoch_length || null;
   refreshSummary();
   const meta = root.querySelector('[data-hist-meta]');
-  if (meta) meta.textContent = h.epochLength ? `epoch ${num(h.epochLength)} blocks` : '';
+  if (meta) meta.textContent = h.epoch_length ? `epoch ${num(h.epoch_length)} blocks` : '';
   const changes = h.changes || [];
   if (changes.length === 0) {
     host.replaceChildren(
@@ -683,23 +684,23 @@ async function load() {
   }
   const meta = root.querySelector('[data-meta]');
   if (meta) {
-    meta.textContent = `block ${num(v.blockHeight)} · v${v.blockVersion} · epoch start ${num(v.epochStartHeight)}`;
+    meta.textContent = `block ${num(v.block_height)} · v${v.block_version} · epoch start ${num(v.epoch_start_height)}`;
   }
-  const params = v.votableParameters || [];
-  const previousSaved = new Map((latestVotes?.configuredVotes || []).map(c => [c.parameterId, String(c.target)]));
+  const params = v.votable_parameters || [];
+  const previousSaved = new Map((latestVotes?.configured_votes || []).map(c => [c.parameter_id, String(c.target)]));
   const drafts = new Map();
   for (const input of root.querySelectorAll('.vt-input')) {
     if (input.value.trim() !== (previousSaved.get(Number(input.dataset.id)) ?? '')) drafts.set(input.dataset.id, input.value);
   }
   latestVotes = v;
-  const configured = v.configuredVotes || [];
+  const configured = v.configured_votes || [];
   // Rebuild when the rendered id set (votable ∪ configured) changes; otherwise
   // a light cell refresh that leaves the operator's in-progress edits intact.
   if (rowsKey(params, configured) !== builtKey) {
     buildRows(params, configured);
   }
   else refreshCells(params, configured);
-  const currentSaved = new Map(configured.map(c => [c.parameterId, String(c.target)]));
+  const currentSaved = new Map(configured.map(c => [c.parameter_id, String(c.target)]));
   for (const input of root.querySelectorAll('.vt-input')) {
     input.value = drafts.has(input.dataset.id) ? drafts.get(input.dataset.id) : currentSaved.get(Number(input.dataset.id)) ?? '';
   }

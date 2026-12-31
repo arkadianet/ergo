@@ -85,10 +85,10 @@ pub(super) fn build_scaffold(
         data_dir: config.data_dir.clone(),
     };
     // ONE shared voting-targets slot, seeded from `[voting.targets]`. The SAME
-    // `Arc<RwLock<…>>` is handed to the API read state (so `GET /api/v1/votes`
+    // `Arc<RwLock<…>>` is handed to the API read state (so `GET /api/v1/voting/votes`
     // reports the live policy), the mining handle (candidate building reads it
     // per build), and — only when mining is enabled — the admin write path (so
-    // the auth-gated `POST /api/v1/votes` updates all three at once).
+    // the auth-gated `POST /api/v1/voting/operator-votes` updates all three at once).
     let voting_targets_slot =
         std::sync::Arc::new(std::sync::RwLock::new(config.voting_targets.clone()));
     // Starvation-free telemetry thread (issue #266): samples process RSS,
@@ -251,6 +251,7 @@ pub(super) async fn bind(
     let is_pruned = config.blocks_to_keep != -1;
     let reemission_rules =
         super::build_reemission_rules(&config.chain_spec, config.check_reemission_rules);
+    let tx_check_reemission = reemission_rules.clone();
     let reemission_inputs = reemission_rules
         .as_ref()
         .map(|rules| {
@@ -324,7 +325,7 @@ pub(super) async fn bind(
         // operators override it) — so ours must be the configured
         // node_name too, not a synthesized network/version string. This
         // is also the same value the handshake PeerSpec and the native
-        // /api/v1/info already advertise; it was the only surface that
+        // /api/v1/node/info already advertise; it was the only surface that
         // ignored it, so a configured name couldn't survive an upgrade
         // (v0.5.3 soak finding).
         name: config.node_name.clone(),
@@ -398,6 +399,16 @@ pub(super) async fn bind(
     api_services
         .set_resource_limits(config.api_resource_limits.clone())
         .map_err(|e| e.to_string())?;
+    // A digest node has no boxes to check a transaction against.
+    if store.as_utxo().is_some() {
+        api_services.set_tx_check(Arc::new(crate::tx_check::TxChecker::new(
+            store.reader_handle(),
+            tx_check_reemission,
+            snapshot_publisher.handle(),
+            config.mempool_config.clone(),
+            indexer_for_api.clone(),
+        )));
+    }
     if api_services.realtime.bus.is_enabled() {
         mempool.set_observer(Some(Arc::new(
             crate::realtime_mempool_bridge::RealtimeMempoolObserver::new(
@@ -419,7 +430,7 @@ pub(super) async fn bind(
     .with_operator_control(runtime_control, peer_control_tx.clone(), security.clone());
     // Expose the runtime voting write only when mining is enabled —
     // votes have no effect without a candidate builder, so
-    // `POST /api/v1/votes` otherwise returns `MiningDisabled`.
+    // `POST /api/v1/voting/operator-votes` otherwise returns `MiningDisabled`.
     if config.mining_config.enabled {
         admin = admin.with_voting_targets(voting_targets_slot.clone());
     }
@@ -583,7 +594,7 @@ mod tests {
         let status = response.status();
         let value: serde_json::Value = response.json().await.unwrap();
         client
-            .get(format!("http://{address}/api/v1/info"))
+            .get(format!("http://{address}/api/v1/node/info"))
             .send()
             .await
             .unwrap()

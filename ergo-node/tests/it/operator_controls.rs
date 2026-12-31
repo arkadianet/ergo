@@ -35,25 +35,23 @@ async fn controls_are_authenticated_atomic_and_survive_restart_where_promised() 
 
     // Startup and liveness are meaningful even though this isolated fixture is
     // disconnected and cannot be ready to serve a current network chain.
-    for route in ["startup", "liveness"] {
-        let mut response = None;
-        for _ in 0..40 {
-            let current = client
-                .get(format!("{base}/api/v1/node/{route}"))
-                .send()
-                .await
-                .unwrap();
-            if current.status() == StatusCode::OK {
-                response = Some(current);
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    let mut response = None;
+    for _ in 0..40 {
+        let current = client
+            .get(format!("{base}/api/v1/node/liveness"))
+            .send()
+            .await
+            .unwrap();
+        if current.status() == StatusCode::OK {
+            response = Some(current);
+            break;
         }
-        assert!(
-            response.is_some(),
-            "runtime must start and produce a heartbeat"
-        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
+    assert!(
+        response.is_some(),
+        "runtime must start and produce a heartbeat"
+    );
     assert_eq!(
         client
             .get(format!("{base}/api/v1/node/readiness"))
@@ -285,7 +283,7 @@ async fn controls_are_authenticated_atomic_and_survive_restart_where_promised() 
     let mut restored = false;
     for _ in 0..60 {
         let bans: Value = client
-            .get(format!("{base}/api/v1/network/blacklisted"))
+            .get(format!("{base}/api/v1/network/peers?state=blacklisted"))
             .send()
             .await
             .unwrap()

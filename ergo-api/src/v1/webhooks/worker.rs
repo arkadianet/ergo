@@ -693,7 +693,7 @@ mod tests {
             let engine =
                 Arc::new(WebhookEngine::durable(Default::default(), store.clone()).unwrap());
             register_blocks(&engine);
-            let id = engine.list(0, 1).remove(0).webhook_id;
+            let id = engine.list(None, 1).remove(0).webhook_id;
             let bus = Arc::new(RealtimeBus::blocks_only());
             let filter = Arc::new(std::sync::RwLock::new(std::collections::HashSet::new()));
             engine.attach_filter(filter.clone());
@@ -721,10 +721,10 @@ mod tests {
                 .unwrap();
             catch_up(&bus, &filter, &executor).await.unwrap();
             assert!(engine.get(&id).unwrap().active);
-            assert_eq!(engine.deliveries_for(&id, 0, 10).len(), 1);
+            assert_eq!(engine.deliveries_for(&id, None, 10).len(), 1);
             bus.publish(block(10_001));
             catch_up(&bus, &filter, &executor).await.unwrap();
-            assert_eq!(engine.deliveries_for(&id, 0, 10).len(), 2);
+            assert_eq!(engine.deliveries_for(&id, None, 10).len(), 2);
             executor.shutdown().await;
             drop(engine);
             let recovered = WebhookEngine::durable(Default::default(), store).unwrap();
@@ -803,17 +803,17 @@ mod tests {
             catch_up(&bus, &filter, &executor).await.unwrap();
         }
         assert_eq!(engine.replay_seq(), 1000);
-        let subscription = engine.list(0, 1).remove(0);
+        let subscription = engine.list(None, 1).remove(0);
         assert_eq!(
             engine
-                .deliveries_for(&subscription.webhook_id, 0, 1100)
+                .deliveries_for(&subscription.webhook_id, None, 1100)
                 .len(),
             1000
         );
         catch_up(&bus, &filter, &executor).await.unwrap();
         assert_eq!(
             engine
-                .deliveries_for(&subscription.webhook_id, 0, 1100)
+                .deliveries_for(&subscription.webhook_id, None, 1100)
                 .len(),
             1000
         );
@@ -837,12 +837,12 @@ mod tests {
             }
             catch_up(&bus, &filter, &executor).await.unwrap();
             assert_eq!(engine.replay_seq(), u64::from(end));
-            assert!(engine.list(0, 1)[0].active);
+            assert!(engine.list(None, 1)[0].active);
         }
         bus.publish(block(12001));
         catch_up(&bus, &filter, &executor).await.unwrap();
-        let id = engine.list(0, 1).remove(0).webhook_id;
-        assert_eq!(engine.deliveries_for(&id, 0, 10).len(), 1);
+        let id = engine.list(None, 1).remove(0).webhook_id;
+        assert_eq!(engine.deliveries_for(&id, None, 10).len(), 1);
         assert_eq!(engine.replay_seq(), 12001);
         executor.shutdown().await;
     }
@@ -880,7 +880,7 @@ mod tests {
         let store = Arc::new(CountingStore::default());
         let engine = WebhookEngine::durable(Default::default(), store.clone()).unwrap();
         register_blocks(&engine);
-        let old = engine.list(0, 1).remove(0).webhook_id;
+        let old = engine.list(None, 1).remove(0).webhook_id;
         let bus = Arc::new(
             RealtimeBus::durable(
                 [crate::v1::realtime::ChannelClass::Blocks]
@@ -913,7 +913,7 @@ mod tests {
         catch_up(&bus, &filter, &executor).await.unwrap();
 
         assert_eq!(engine.replay_seq(), 999);
-        assert_eq!(engine.deliveries_for(&old, 0, 300).len(), 260);
+        assert_eq!(engine.deliveries_for(&old, None, 300).len(), 260);
         assert!(!engine.get(&old).unwrap().active);
         assert!(
             engine.get(&fresh.webhook_id).unwrap().active,
@@ -923,7 +923,7 @@ mod tests {
         drop(engine);
         let recovered = WebhookEngine::durable(Default::default(), store).unwrap();
         assert_eq!(recovered.replay_seq(), 999);
-        assert_eq!(recovered.deliveries_for(&old, 0, 300).len(), 260);
+        assert_eq!(recovered.deliveries_for(&old, None, 300).len(), 260);
     }
 
     #[tokio::test]
@@ -948,7 +948,7 @@ mod tests {
         engine.record_result(&first.delivery_id, DeliveryOutcome::Success(204), u64::MAX);
         catch_up(&bus, &filter, &executor).await.unwrap();
         assert_eq!(engine.replay_seq(), u64::from(limit + 1));
-        assert!(engine.list(0, 1)[0].active);
+        assert!(engine.list(None, 1)[0].active);
         executor.shutdown().await;
     }
 
@@ -964,7 +964,7 @@ mod tests {
         }
         let executor = Arc::new(WebhookExecutor::new(engine.clone()));
         catch_up(&bus, &filter, &executor).await.unwrap();
-        let paused = engine.list(0, 1).remove(0);
+        let paused = engine.list(None, 1).remove(0);
         assert!(!paused.active);
         assert_eq!(
             paused.auto_disabled_reason,
@@ -982,10 +982,12 @@ mod tests {
             .unwrap();
         catch_up(&bus, &filter, &executor).await.unwrap();
         assert!(engine.get(&fresh.webhook_id).unwrap().active);
-        assert!(engine.deliveries_for(&fresh.webhook_id, 0, 10).is_empty());
+        assert!(engine
+            .deliveries_for(&fresh.webhook_id, None, 10)
+            .is_empty());
         bus.publish(block(99999));
         catch_up(&bus, &filter, &executor).await.unwrap();
-        assert_eq!(engine.deliveries_for(&fresh.webhook_id, 0, 10).len(), 1);
+        assert_eq!(engine.deliveries_for(&fresh.webhook_id, None, 10).len(), 1);
         executor.shutdown().await;
     }
 
@@ -1018,7 +1020,7 @@ mod tests {
             result.unwrap();
         }
         let id = {
-            let d = engine.deliveries_for(&engine.list(0, 1).remove(0).webhook_id, 0, 1);
+            let d = engine.deliveries_for(&engine.list(None, 1).remove(0).webhook_id, None, 1);
             d[0].clone()
         };
         assert_eq!(id.status, super::super::model::DeliveryStatus::Delivered);
@@ -1062,9 +1064,9 @@ mod tests {
         executor.drain().await.unwrap();
         assert!(sink.seen.lock().unwrap().is_empty());
         assert_eq!(engine.inflight_count(), 0);
-        let subscription = engine.list(0, 1).remove(0);
+        let subscription = engine.list(None, 1).remove(0);
         let delivery = engine
-            .deliveries_for(&subscription.webhook_id, 0, 1)
+            .deliveries_for(&subscription.webhook_id, None, 1)
             .remove(0);
         assert_eq!(
             delivery.status,

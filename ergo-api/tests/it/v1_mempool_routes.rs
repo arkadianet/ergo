@@ -11,9 +11,8 @@
 use ergo_api::compat::types::ScalaUnconfirmedTransaction;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use axum::body::{to_bytes, Body};
-use axum::http::{Method, Request, StatusCode};
+use axum::http::{Request, StatusCode};
 use axum::Router;
 use ergo_api::compat::traits::{PoolScanOutcome, PoolTxFilter};
 use ergo_api::compat::types::{ScalaFeeHistogramBin, ScalaInfo, ScalaMerkleProof};
@@ -22,7 +21,7 @@ use ergo_api::traits::{MempoolView, NodeReadState, NodeSubmit, NoopMempoolView, 
 use ergo_api::types::{
     ApiFullBlockRef, ApiHeaderRef, ApiHealth, ApiInfo, ApiMempoolSummary, ApiMempoolTransaction,
     ApiMempoolTransactions, ApiPeer, ApiStatus, ApiSyncStatus, ApiTip, ApiTxSource,
-    ApiWeightFunction, HealthStatus, SubmitError, SubmitMode, SyncStateLabel,
+    ApiWeightFunction, HealthStatus, SyncStateLabel,
 };
 use ergo_api::v1::{v1_router, MempoolDepthRing, V1State};
 use ergo_indexer_types::{BoxId, TxId};
@@ -242,6 +241,7 @@ impl NodeChainQuery for StubChain {
         filter: Option<&PoolTxFilter<'_>>,
         visit: &mut dyn FnMut(String) -> bool,
     ) -> PoolScanOutcome {
+        crate::assert_off_runtime();
         let rows = match filter {
             Some(PoolTxFilter::ErgoTree(_)) => self.pool_txs_by_ergo_tree(&[]),
             Some(PoolTxFilter::BoxId(_)) => self.pool_txs_by_box_id(&[0; 32]),
@@ -296,7 +296,24 @@ impl NodeChainQuery for StubChain {
             estimate_capped: false,
         })
     }
+    fn pool_recommended_fee(&self, _minutes: u32, _tx_size_bytes: u32) -> u64 {
+        unreachable!("the estimate and its tiers come from one look at the pool")
+    }
+    fn pool_fee_forecast(
+        &self,
+        target_wait_ms: u64,
+        tx_size_bytes: u32,
+        tx_cost_units: u64,
+        waits_minutes: &[u32],
+    ) -> Option<(ergo_api::types::ApiFeeEstimate, Vec<u64>)> {
+        let estimate = self.pool_fee_estimate(target_wait_ms, tx_size_bytes, tx_cost_units)?;
+        let fees = waits_minutes
+            .iter()
+            .map(|minutes| 9_000_000 / u64::from(*minutes));
+        Some((estimate, fees.collect()))
+    }
     fn pool_fee_histogram(&self, _bins: u32, _maxtime_ms: u64) -> Vec<ScalaFeeHistogramBin> {
+        crate::assert_off_runtime();
         vec![
             ScalaFeeHistogramBin {
                 n_txns: 2,
@@ -310,26 +327,6 @@ impl NodeChainQuery for StubChain {
     }
 }
 
-struct StubSubmit {
-    tx_id: String,
-}
-#[async_trait]
-impl NodeSubmit for StubSubmit {
-    async fn submit_transaction(&self, _b: Vec<u8>, _m: SubmitMode) -> Result<String, SubmitError> {
-        Ok(self.tx_id.clone())
-    }
-    async fn submit_transaction_json(
-        &self,
-        _i: ergo_api::compat::types::ScalaTransactionInput,
-        _m: SubmitMode,
-    ) -> Result<String, SubmitError> {
-        Err(SubmitError {
-            reason: "internal_error".into(),
-            detail: None,
-        })
-    }
-}
-
 // ----- harness ------------------------------------------------------------
 
 fn app_full(
@@ -339,6 +336,7 @@ fn app_full(
 ) -> Router {
     let mempool: Arc<dyn MempoolView> = Arc::new(NoopMempoolView::new());
     let state = V1State {
+        chain_params: None,
         blocking: ergo_api::v1::BlockingReads::new(Default::default()).unwrap(),
         read: Arc::new(StubRead),
         chain,
@@ -370,24 +368,6 @@ fn app() -> Router {
 async fn get(app: Router, uri: &str) -> (StatusCode, serde_json::Value) {
     let resp = app
         .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    let status = resp.status();
-    let bytes = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
-    let value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
-    (status, value)
-}
-
-async fn post(app: Router, uri: &str) -> (StatusCode, serde_json::Value) {
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(uri)
-                .header("content-type", "application/octet-stream")
-                .body(Body::from(b"raw".to_vec()))
-                .unwrap(),
-        )
         .await
         .unwrap();
     let status = resp.status();
@@ -472,7 +452,7 @@ async fn list_is_collection_of_mempool_tx_in_weight_order() {
 
 #[tokio::test]
 async fn list_order_first_seen_sorts_newest_first() {
-    let (_s, body) = get(app(), "/api/v1/mempool/transactions?order=first_seen").await;
+    let (_s, body) = get(app(), "/api/v1/mempool/transactions?sort_by=first_seen").await;
     // first_seen DESC: C(3000) > B(2000) > A(1000).
     assert_eq!(ids(&body["items"]), vec![id_c(), id_b(), id_a()]);
 }
@@ -496,9 +476,15 @@ async fn list_keyset_cursor_walks_without_gaps_or_dupes() {
 
 #[tokio::test]
 async fn list_rejects_bad_order_and_bad_cursor() {
-    let (status, body) = get(app(), "/api/v1/mempool/transactions?order=nope").await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"]["reason"].as_str(), Some("invalid_params"));
+    for (query, reason) in [
+        ("sort_by=nope", "invalid_params"),
+        ("order=weight", "invalid_sort_direction"),
+        ("sort=weight", "invalid_params"),
+    ] {
+        let (status, body) = get(app(), &format!("/api/v1/mempool/transactions?{query}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+        assert_eq!(body["error"]["reason"].as_str(), Some(reason), "{query}");
+    }
 
     let (status, body) = get(app(), "/api/v1/mempool/transactions?cursor=%21%21bad").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -538,7 +524,11 @@ async fn detail_absent_is_tx_not_found_and_bad_id_is_invalid_tx_id() {
 
 #[tokio::test]
 async fn by_ergo_tree_filters_the_pool() {
-    let (status, body) = get(app(), &format!("/api/v1/mempool/by-ergo-tree/{TREE_HEX}")).await;
+    let (status, body) = get(
+        app(),
+        &format!("/api/v1/mempool/transactions?ergo_tree={TREE_HEX}"),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     // Matches {A, C}, rendered in weight order.
     assert_eq!(ids(&body["items"]), vec![id_a(), id_c()]);
@@ -548,7 +538,11 @@ async fn by_ergo_tree_filters_the_pool() {
 async fn by_address_filters_the_pool() {
     let tree = hex::decode(TREE_HEX).unwrap();
     let addr = encode_address_from_tree_bytes(NetworkPrefix::Mainnet, &tree).unwrap();
-    let (status, body) = get(app(), &format!("/api/v1/mempool/by-address/{addr}")).await;
+    let (status, body) = get(
+        app(),
+        &format!("/api/v1/mempool/transactions?address={addr}"),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(ids(&body["items"]), vec![id_a(), id_c()]);
 }
@@ -557,34 +551,64 @@ async fn by_address_filters_the_pool() {
 async fn by_box_id_and_by_token_id_filter_the_pool() {
     let (_s, box_body) = get(
         app(),
-        &format!("/api/v1/mempool/by-box-id/{}", "1".repeat(64)),
+        &format!("/api/v1/mempool/transactions?box={}", "1".repeat(64)),
     )
     .await;
     assert_eq!(ids(&box_body["items"]), vec![id_b()]);
 
     let (_s, tok_body) = get(
         app(),
-        &format!("/api/v1/mempool/by-token-id/{}", "2".repeat(64)),
+        &format!("/api/v1/mempool/transactions?token={}", "2".repeat(64)),
     )
     .await;
     assert_eq!(ids(&tok_body["items"]), vec![id_a()]);
 }
 
 #[tokio::test]
+async fn several_filters_narrow_the_pool_together() {
+    let token = "2".repeat(64);
+    let both = format!("/api/v1/mempool/transactions?ergo_tree={TREE_HEX}&token={token}");
+    let (_s, body) = get(app(), &both).await;
+    assert_eq!(ids(&body["items"]), vec![id_a()]);
+    let spent = "1".repeat(64);
+    let none = format!("/api/v1/mempool/transactions?box={spent}&token={token}");
+    let (status, body) = get(app(), &none).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ids(&body["items"]), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn ascending_order_pages_like_descending() {
+    let mut seen = Vec::new();
+    let mut cursor = String::new();
+    loop {
+        let uri =
+            format!("/api/v1/mempool/transactions?sort_by=first_seen&order=asc&limit=1{cursor}");
+        let (_s, body) = get(app(), &uri).await;
+        seen.extend(ids(&body["items"]));
+        match body["page"]["next_cursor"].as_str() {
+            Some(next) => cursor = format!("&cursor={next}"),
+            None => break,
+        }
+    }
+    assert_eq!(seen, vec![id_a(), id_b(), id_c()]);
+}
+
+#[tokio::test]
 async fn by_star_validates_inputs() {
-    let (status, body) = get(app(), "/api/v1/mempool/by-box-id/xyz").await;
+    let (status, body) = get(app(), "/api/v1/mempool/transactions?box=xyz").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["error"]["reason"].as_str(), Some("invalid_box_id"));
 
-    let (status, body) = get(app(), "/api/v1/mempool/by-token-id/xyz").await;
+    let (status, body) = get(app(), "/api/v1/mempool/transactions?token=xyz").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["error"]["reason"].as_str(), Some("invalid_token_id"));
 
-    let (status, body) = get(app(), "/api/v1/mempool/by-ergo-tree/zz").await;
+    let (status, body) = get(app(), "/api/v1/mempool/transactions?ergo_tree=zz").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["error"]["reason"].as_str(), Some("invalid_ergo_tree"));
 
-    let (status, body) = get(app(), "/api/v1/mempool/by-address/not-base58").await;
+    let (status, body) = get(app(), "/api/v1/mempool/transactions?address=not-base58").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["error"]["reason"].as_str(), Some("invalid_address"));
 }
@@ -595,7 +619,7 @@ async fn by_star_is_mempool_view_disabled_without_chain_bridge() {
     let app = app_full(None, None, ring);
     let (status, body) = get(
         app,
-        &format!("/api/v1/mempool/by-box-id/{}", "1".repeat(64)),
+        &format!("/api/v1/mempool/transactions?box={}", "1".repeat(64)),
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
@@ -640,46 +664,7 @@ async fn fee_histogram_is_mempool_view_disabled_without_chain_bridge() {
     );
 }
 
-// ----- O1 submit/check aliases -----
-
-#[tokio::test]
-async fn submit_and_check_aliases_match_the_canonical_routes() {
-    let tx_id = "cd".repeat(32);
-    let submit: Arc<dyn NodeSubmit> = Arc::new(StubSubmit {
-        tx_id: tx_id.clone(),
-    });
-
-    for (alias, canonical) in [
-        ("/api/v1/mempool/submit", "/api/v1/transactions/submit"),
-        ("/api/v1/mempool/check", "/api/v1/transactions/check"),
-    ] {
-        let ring = Arc::new(MempoolDepthRing::new());
-        let a = app_full(
-            Some(Arc::new(StubChain)),
-            Some(submit.clone()),
-            ring.clone(),
-        );
-        let (sa, ba) = post(a, alias).await;
-        let c = app_full(Some(Arc::new(StubChain)), Some(submit.clone()), ring);
-        let (sc, bc) = post(c, canonical).await;
-        assert_eq!(sa, StatusCode::OK);
-        assert_eq!(sa, sc, "{alias} status must match {canonical}");
-        assert_eq!(ba, bc, "{alias} body must match {canonical}");
-        assert_eq!(ba["tx_id"].as_str(), Some(tx_id.as_str()));
-    }
-}
-
-#[tokio::test]
-async fn submit_alias_without_bridge_is_submit_disabled() {
-    let ring = Arc::new(MempoolDepthRing::new());
-    let (status, body) = post(
-        app_full(Some(Arc::new(StubChain)), None, ring),
-        "/api/v1/mempool/submit",
-    )
-    .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(body["error"]["reason"].as_str(), Some("submit_disabled"));
-}
+// ----- O1 submit alias -----
 
 // ----- cursor/order fail-closed (CodeRabbit #171 finding 4) ----------------
 
@@ -688,12 +673,12 @@ async fn cursor_from_one_order_is_rejected_when_replayed_against_another() {
     // A page-1 cursor issued under `weight` carries the order it was minted
     // for. Replaying it against a different `?order=` must fail closed with
     // `invalid_cursor` (not silently skip/dupe under the new sort).
-    let (_s, p1) = get(app(), "/api/v1/mempool/transactions?limit=2&order=weight").await;
+    let (_s, p1) = get(app(), "/api/v1/mempool/transactions?limit=2&sort_by=weight").await;
     let cursor = p1["page"]["next_cursor"].as_str().unwrap().to_string();
 
     let (status, body) = get(
         app(),
-        &format!("/api/v1/mempool/transactions?limit=2&order=fee_per_byte&cursor={cursor}"),
+        &format!("/api/v1/mempool/transactions?limit=2&sort_by=fee_per_byte&cursor={cursor}"),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -702,7 +687,7 @@ async fn cursor_from_one_order_is_rejected_when_replayed_against_another() {
     // Same order replays cleanly.
     let (status, _b) = get(
         app(),
-        &format!("/api/v1/mempool/transactions?limit=2&order=weight&cursor={cursor}"),
+        &format!("/api/v1/mempool/transactions?limit=2&sort_by=weight&cursor={cursor}"),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -736,6 +721,7 @@ impl MempoolView for StubMempool {
 
 fn app_with_mempool(mempool: Arc<dyn MempoolView>) -> Router {
     let state = V1State {
+        chain_params: None,
         blocking: ergo_api::v1::BlockingReads::new(Default::default()).unwrap(),
         read: Arc::new(StubRead),
         chain: Some(Arc::new(StubChain)),
@@ -852,6 +838,32 @@ async fn detail_with_populated_view_renders_real_io_boxes() {
     assert!(ins[0]["address"].is_string(), "input address: {body}");
 }
 
+/// It goes over the pool, so it costs more than a point lookup: a client with
+/// the default budget of 40 tokens gets 10 at once, not 40.
+#[tokio::test]
+async fn fee_estimate_is_charged_as_a_heavy_read() {
+    let app = app();
+    let mut answered = 0;
+    for _ in 0..16 {
+        let request = Request::get("/api/v1/mempool/fee-estimate").extension(
+            axum::extract::ConnectInfo(std::net::SocketAddr::from(([203, 0, 113, 5], 40_000))),
+        );
+        let request = request.body(Body::empty()).unwrap();
+        match app.clone().oneshot(request).await.unwrap().status() {
+            StatusCode::OK => answered += 1,
+            status => assert_eq!(status, StatusCode::TOO_MANY_REQUESTS),
+        }
+    }
+    assert!((10..16).contains(&answered), "{answered}");
+}
+
+#[tokio::test]
+async fn an_empty_ergo_tree_is_no_filter() {
+    let (status, body) = get(app(), "/api/v1/mempool/transactions?ergo_tree=").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["reason"], "invalid_ergo_tree");
+}
+
 #[tokio::test]
 async fn fee_estimate_returns_explicit_unknowns_and_validates_query_bounds() {
     let (status, body) = get(
@@ -862,11 +874,22 @@ async fn fee_estimate_returns_explicit_unknowns_and_validates_query_bounds() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["available"], false);
     assert_eq!(body["confidence"], "insufficient_data");
-    assert!(body["recommended_fee_nano_erg"].is_null());
+    assert!(body["recommended_fee"].is_null());
     assert!(body["estimated_wait_ms"].is_null());
     assert_eq!(body["target_wait_ms"], 240_000);
     assert_eq!(body["tx_size_bytes"], 150);
     assert_eq!(body["tx_cost_units"], 50);
+    // The fees for the usual waits are there without a forecast.
+    let waits: Vec<_> = body["tiers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tier| tier["target_blocks"].as_u64().unwrap())
+        .collect();
+    assert_eq!(waits, [1, 3, 10]);
+    assert!(body["tiers"][0]["recommended_fee"].is_string());
+    assert!(body["floor_fee_per_byte"].is_string());
+    assert!(body["pool_size"].is_number());
     for query in [
         "tx_size_bytes=0",
         "tx_size_bytes=1048577",

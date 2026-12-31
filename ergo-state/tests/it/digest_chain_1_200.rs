@@ -77,7 +77,7 @@ fn parse_genesis_box(json: &GenesisBoxJson) -> ErgoBox {
     }
 }
 
-fn init_genesis(store: &mut StateStore) {
+pub(crate) fn init_genesis(store: &mut StateStore) {
     let genesis_data =
         std::fs::read_to_string("../test-vectors/mainnet/genesis_boxes.json").unwrap();
     let genesis_boxes: Vec<GenesisBoxJson> = serde_json::from_str(&genesis_data).unwrap();
@@ -99,14 +99,14 @@ fn parse_block_tx(tx_hex: &str) -> Transaction {
     read_transaction(&mut r).unwrap()
 }
 
-struct TestFixtures {
+pub(crate) struct TestFixtures {
     digests: Vec<DigestJson>,
     txs: Vec<serde_json::Value>,
     headers: Vec<serde_json::Value>,
 }
 
 impl TestFixtures {
-    fn load() -> Self {
+    pub(crate) fn load() -> Self {
         Self {
             digests: serde_json::from_str(
                 &std::fs::read_to_string("../test-vectors/mainnet/utxo_digests_1_200.json")
@@ -125,7 +125,7 @@ impl TestFixtures {
         }
     }
 
-    fn apply_block(&self, store: &mut StateStore, height: u32) {
+    pub(crate) fn apply_block(&self, store: &mut StateStore, height: u32) {
         let expected = self.digests.iter().find(|d| d.height == height).unwrap();
         let expected_digest = ADDigest::from_bytes(
             hex::decode(&expected.state_root)
@@ -139,21 +139,41 @@ impl TestFixtures {
             .find(|t| t["height"].as_u64().unwrap() == height as u64)
             .unwrap();
         let tx = parse_block_tx(tx_entry["bytes"].as_str().unwrap());
-        let header = self
-            .headers
-            .iter()
-            .find(|h| h["height"].as_u64().unwrap() == height as u64)
-            .unwrap();
-        let header_id: [u8; 32] = hex::decode(header["id"].as_str().unwrap())
-            .unwrap()
-            .try_into()
-            .unwrap();
+        let header_id = self.header_id(height);
         store
             .apply_block_unchecked_for_test(height, &header_id, &expected_digest, &[tx])
             .unwrap_or_else(|e| panic!("apply_block failed at height {height}: {e}"));
     }
 
-    fn expected_digest(&self, height: u32) -> ADDigest {
+    pub(crate) fn header_id(&self, height: u32) -> [u8; 32] {
+        let header = self
+            .headers
+            .iter()
+            .find(|h| h["height"].as_u64().unwrap() == height as u64)
+            .unwrap();
+        hex::decode(header["id"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap()
+    }
+
+    /// The boxes the transactions of the 200 blocks make.
+    pub(crate) fn output_ids(&self) -> impl Iterator<Item = [u8; 32]> + '_ {
+        self.txs.iter().flat_map(|entry| {
+            let tx = parse_block_tx(entry["bytes"].as_str().unwrap());
+            let tx_id = ergo_ser::transaction::transaction_id(&tx).unwrap();
+            tx.output_candidates
+                .into_iter()
+                .enumerate()
+                .map(move |(index, candidate)| {
+                    let output = ErgoBox::new(candidate, tx_id, index as u16);
+                    *output.box_id().unwrap().as_bytes()
+                })
+                .collect::<Vec<_>>()
+        })
+    }
+
+    pub(crate) fn expected_digest(&self, height: u32) -> ADDigest {
         let d = self.digests.iter().find(|d| d.height == height).unwrap();
         ADDigest::from_bytes(hex::decode(&d.state_root).unwrap().try_into().unwrap())
     }

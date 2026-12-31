@@ -19,10 +19,10 @@ mod blocks_id_parity;
 mod blocks_modifier_parity;
 mod blocks_proof_for_tx_parity;
 mod boundary;
+mod box_proof_routes;
 mod compat_blocks_submit_route;
 mod compat_submit_routes;
 mod dashboard_assets;
-mod difficulty_history_route;
 mod events_endpoint;
 mod extra_index_router_walk;
 mod host_allowlist;
@@ -33,14 +33,12 @@ mod local_reverse_proxy;
 mod mempool_overlay_oracle;
 mod mempool_source_schema;
 mod metrics_gauges;
-mod miner_stats_route;
 mod mining_auth_gate;
+mod native_addresses;
 mod nipopow_routes_parity;
 mod openapi_native_runtime_mount;
 mod openapi_native_snapshot;
-mod openapi_v1_snapshot;
 mod published_schema;
-mod recent_blocks_route;
 mod router_layout;
 mod scala_parity;
 mod script_address_routes;
@@ -50,13 +48,11 @@ mod storage_rent_assets_route;
 mod submit_routes;
 mod track_b_touch_surface;
 mod utils_routes;
-mod v1_batch_routes;
 mod v1_boxes_tokens_addresses_routes;
 mod v1_chain_tx_routes;
 mod v1_light_stats_diag_routes;
 mod v1_mempool_routes;
 mod v1_operator_routes;
-mod v1_prices_routes;
 mod v1_script_routes;
 mod v1_wallet_chain_routes;
 mod wallet_moved;
@@ -65,3 +61,15 @@ mod wallet_ui_headers;
 mod optional_api_key;
 mod v1_blocking_reads;
 mod v1_remaining_read_errors;
+
+/// For stubs of what reads a database or the whole pool: a handler must call it
+/// from a blocking thread. A test's runtime polls handlers on the test's own
+/// thread, which has the test's name.
+fn assert_off_runtime() {
+    let thread = std::thread::current();
+    assert_eq!(
+        thread.name(),
+        Some("tokio-rt-worker"),
+        "read on the runtime"
+    );
+}

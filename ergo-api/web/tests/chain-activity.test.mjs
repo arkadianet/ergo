@@ -5,7 +5,7 @@ globalThis.location = { search: '' };
 const { summarizeBlocks, eventDescription, nodeEvents, createEventFeed } = await import('../js/chain-activity.js');
 const { groupMiners } = await import('../js/miners.js');
 const { ergText, difficultyText, hashrateText, agoText } = await import('../js/format.js');
-const block = (height, ts = height * 120000) => ({ height, ts_unix_ms: ts, txs: 2, size_bytes: 1000 });
+const block = (height, ts = height * 120000) => ({ height, timestamp_unix_ms: ts, transaction_count: 2, size_bytes: 1000 });
 
 test('sample totals and intervals describe the applied blocks', () => {
   const sample = summarizeBlocks([block(12), block(10), block(11)]);
@@ -23,10 +23,10 @@ test('missing data is not rendered as zero activity', () => {
     assert.equal(sample.averageSize, null);
     assert.equal(sample.averageInterval, null);
   }
-  const sample = summarizeBlocks([{ ...block(10), txs: null, size_bytes: null }, block(9)]);
+  const sample = summarizeBlocks([{ ...block(10), transaction_count: null, size_bytes: null }, block(9)]);
   assert.equal(sample.transactions, null);
   assert.equal(sample.averageSize, null);
-  assert.equal(summarizeBlocks([{ ...block(10), txs: 0, size_bytes: 0 }]).transactions, 0);
+  assert.equal(summarizeBlocks([{ ...block(10), transaction_count: 0, size_bytes: 0 }]).transactions, 0);
 });
 
 test('gaps, duplicate heights and backwards timestamps do not invent intervals', () => {
@@ -40,18 +40,18 @@ test('gaps, duplicate heights and backwards timestamps do not invent intervals',
 });
 
 test('reorg details retain their meaning and diagnostic events remain explicit', () => {
-  const reorg = eventDescription({ kind: 'reorg', height: 123, depth: 2, returnedTxsTotal: 0 });
+  const reorg = eventDescription({ kind: 'reorg', height: 123, depth: 2, returned_txs_total: 0 });
   assert.match(reorg.detail, /2 blocks rolled back/);
   assert.match(reorg.detail, /0 transactions returned/);
   assert.doesNotMatch(eventDescription({ kind: 'reorg', height: 123 }).detail, /rolled back/);
-  assert.equal(eventDescription({ kind: 'syncWedged' }).tone, 'error');
-  assert.equal(eventDescription({ kind: 'shadowDivergence' }).tone, 'error');
+  assert.equal(eventDescription({ kind: 'sync_wedged' }).tone, 'error');
+  assert.equal(eventDescription({ kind: 'shadow_divergence' }).tone, 'error');
 });
 
 test('index events are worded and unknown details pass through', () => {
-  assert.doesNotMatch(eventDescription({ kind: 'indexerStatus', detail: 'caughtUp' }).detail, /caughtUp/);
-  assert.equal(eventDescription({ kind: 'indexerStatus', detail: 'halted' }).tone, 'error');
-  assert.equal(eventDescription({ kind: 'indexerStatus', detail: 'repairing 5' }).detail, 'repairing 5');
+  assert.doesNotMatch(eventDescription({ kind: 'indexer_status', detail: 'caught_up' }).detail, /caught_up/);
+  assert.equal(eventDescription({ kind: 'indexer_status', detail: 'halted' }).tone, 'error');
+  assert.equal(eventDescription({ kind: 'indexer_status', detail: 'repairing 5' }).detail, 'repairing 5');
 });
 
 test('addresses of one pool count as one miner', () => {
@@ -82,12 +82,12 @@ test('the event panel points to the block list only where there is one', () => {
   const element = () => ({ children: [], dataset: {}, textContent: '', append(...kids) { this.children.push(...kids); } });
   globalThis.document = { createElement: element };
   const text = (node) => [node.textContent, ...node.children.map(text)].join(' ');
-  const event = { kind: 'peerConnected', addr: '203.0.113.7:9030', unixMs: 1, seq: 1 };
-  for (const feed of [{ events: [] }, { events: [event] }]) {
+  const event = { kind: 'peer_connected', addr: '203.0.113.7:9030', unix_ms: 1, seq: 1 };
+  for (const feed of [{ items: [] }, { items: [event] }]) {
     assert.match(text(nodeEvents(feed, { hasBlocks: true })), /recent chain activity/);
     assert.doesNotMatch(text(nodeEvents(feed, { hasBlocks: false })), /shown above|listed under/);
   }
-  assert.match(text(nodeEvents({ events: [event] }, { reachable: false })), /Last known data/);
+  assert.match(text(nodeEvents({ items: [event] }, { reachable: false })), /Last known data/);
   delete globalThis.document;
 });
 
@@ -96,9 +96,9 @@ test('the event feed starts over with another node process', async () => {
   const cursors = [];
   const read = createEventFeed(async (since) => {
     cursors.push(since);
-    return history && { latestSeq: history.at(-1).seq, events: history.filter((e) => e.seq > since) };
+    return history && { latest_seq: history.at(-1).seq, items: history.filter((e) => e.seq > since) };
   });
-  const kinds = (feed) => feed.events.map((e) => e.kind).join('');
+  const kinds = (feed) => feed.items.map((e) => e.kind).join('');
   assert.equal(kinds(await read(1000)), 'ab');
   history.push({ seq: 3, kind: 'c' });
   assert.equal(kinds(await read(1000)), 'abc');

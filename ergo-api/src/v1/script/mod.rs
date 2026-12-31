@@ -2,18 +2,16 @@
 //!
 //! The developer-facing surface over the node's TWO node-only assets: the
 //! byte-parity compiler ([`ergo_compiler::compile`]) and the consensus-exact
-//! interpreter ([`ergo_sigma`]'s reduce/cost path). Seven `POST` endpoints —
-//! `compile` / `inspect` / `execute` / `cost` / `simulate` / `explain` /
-//! `diff` — each a **thin adapter** over one of those primitives; this module
-//! owns NO reduction / cost / compile logic.
+//! interpreter ([`ergo_sigma`]'s reduce/cost path). Three `POST` endpoints —
+//! `compile` / `execute` / `explain` — each a **thin adapter** over those
+//! primitives; this module owns NO reduction / cost / compile logic.
 //!
 //! **Tier.** The whole group is **T0 public-but-BOUNDED**,
 //! gated not by an api-key but by the shared per-IP [`Governor`] at the
 //! `Compute` route class, a hard per-request cost cap, and the shared bounded
 //! blocking compute lane. The combined controls are
-//! the anti-DoS boundary: `execute` / `cost` /
-//! `simulate` / `explain` run attacker-supplied code, and every reduction is
-//! bounded by [`ScriptConfig::max_cost`] through an enforcing
+//! the anti-DoS boundary: `execute` and `explain` run attacker-supplied code,
+//! and every reduction is bounded by [`ScriptConfig::max_cost`] through an enforcing
 //! [`CostAccumulator`] — a script that would exceed it answers
 //! `400 cost_limit`, it never hangs. A paranoid operator can flip the whole
 //! group to T1 with `[api.script] require_api_key = true`
@@ -50,6 +48,7 @@ use crate::traits::NodeReadState;
 use crate::v1::auth::{require_tier, Tier, V1AuthConfig};
 use crate::v1::error::{v1_error, Reason};
 use crate::v1::governor::{governor_mw, Governor, RouteClass};
+use crate::v1::query_names::known_names_only;
 
 use axum::response::Response;
 
@@ -111,7 +110,7 @@ impl ScriptConfig {
     /// The effective per-request cost ceiling: the group ceiling, optionally
     /// lowered by a caller-supplied `max_cost` (never raised above the group
     /// ceiling), clamped to at least 1 block-cost unit.
-    fn effective_cost_limit(&self, requested: Option<u64>) -> u64 {
+    pub(crate) fn effective_cost_limit(&self, requested: Option<u64>) -> u64 {
         let group = self.max_cost.clamp(1, MAX_BLOCK_COST);
         match requested {
             Some(r) => r.clamp(1, group),
@@ -120,56 +119,26 @@ impl ScriptConfig {
     }
 }
 
-/// Config-gated Scala reference oracle for `script/diff`.
-/// Transport-agnostic: a live Scala node OR
-/// a bundled scala-cli reducer implements this trait. **Unconfigured
-/// (`None`) ⇒ `diff` answers `oracle_unavailable`** — the trait is never
-/// required to exist.
-#[async_trait::async_trait]
-pub trait ScalaOracle: Send + Sync {
-    /// Reduce `tree_bytes` against a minimal context at `height` on the Scala
-    /// reference, returning its verdict. Bounded / pooled / timeout-guarded is
-    /// the implementation's responsibility — a diff request
-    /// must never spawn one process per call.
-    async fn reduce_tree(&self, tree_bytes: &[u8], height: u32) -> Result<OracleVerdict, String>;
-}
-
-/// A Scala-oracle reduction verdict.
-#[derive(Debug, Clone)]
-pub struct OracleVerdict {
-    /// `true` = the reference accepted (reduced without error), `false` = it
-    /// rejected.
-    pub accept: bool,
-    /// Rendered sigma proposition the tree reduced to (`None` on reject).
-    pub reduced_to: Option<String>,
-    /// Block-cost the reference charged (`None` when the transport does not
-    /// surface it).
-    pub cost: Option<u64>,
-}
-
 /// Shared state for the `script/*` group. Every reduce/compile primitive is a
 /// free function; the only state is the read seams (`read` for the tip height,
-/// `chain` for `simulate`/`explain` box lookups), the address network, the
-/// optional Scala `oracle`, and the operator `config`.
+/// `chain` for `explain` box lookups), the address network and the operator
+/// `config`.
 #[derive(Clone)]
 pub struct ScriptState {
-    /// Snapshot reader — the default `height` for `execute`/`cost` contexts and
-    /// `simulate`'s `at_height`.
+    /// Snapshot reader — the default `height`.
     pub read: Arc<dyn NodeReadState>,
-    /// Live-store chain reader — backs `simulate`/`explain` real-box lookups.
-    /// `None` ⇒ those answer the honest `chain_reader_unavailable`.
+    /// Live-store chain reader — backs `explain` box lookups.
+    /// `None` ⇒ it answers the honest `chain_reader_unavailable`.
     pub chain: Option<Arc<dyn NodeChainQuery>>,
     /// Address-encoding network prefix.
     pub network: NetworkPrefix,
-    /// Scala reference oracle for `diff`. `None` ⇒ `oracle_unavailable` (D3).
-    pub oracle: Option<Arc<dyn ScalaOracle>>,
     /// Operator knobs (tier switch + cost ceiling).
     pub config: ScriptConfig,
     /// Node-wide compiler/interpreter concurrency admission.
     pub compute: crate::v1::ComputePool,
 }
 
-/// Build the `/api/v1/script/*` router. All seven routes sit at
+/// Build the `/api/v1/script/*` router. Its routes sit at
 /// the governor's [`RouteClass::Compute`] weight — the load-bearing bound — and
 /// carry the tier gate the operator selected via `require_api_key` (T0
 /// [`Tier::Public`] by default, T1 [`Tier::Operator`] when set). State-erased
@@ -184,23 +153,21 @@ pub fn script_router(
     } else {
         Tier::Public
     };
-    Router::new()
-        .route("/api/v1/script/compile", post(handlers::compile))
-        .route("/api/v1/script/inspect", post(handlers::inspect))
-        .route("/api/v1/script/execute", post(handlers::execute))
-        .route("/api/v1/script/cost", post(handlers::cost))
-        .route("/api/v1/script/simulate", post(handlers::simulate))
-        .route("/api/v1/script/explain", post(handlers::explain))
-        .route("/api/v1/script/diff", post(handlers::diff))
-        .route_layer(axum::middleware::from_fn_with_state(
-            governor.state(RouteClass::Compute),
-            governor_mw,
-        ))
-        .route_layer(axum::middleware::from_fn_with_state(
-            auth.state(tier),
-            require_tier,
-        ))
-        .with_state(state)
+    known_names_only(
+        Router::new()
+            .route("/api/v1/script/compile", post(handlers::compile))
+            .route("/api/v1/script/execute", post(handlers::execute))
+            .route("/api/v1/script/explain", post(handlers::explain)),
+    )
+    .route_layer(axum::middleware::from_fn_with_state(
+        governor.state(RouteClass::Compute),
+        governor_mw,
+    ))
+    .route_layer(axum::middleware::from_fn_with_state(
+        auth.state(tier),
+        require_tier,
+    ))
+    .with_state(state)
 }
 
 // ==========================================================================
@@ -371,8 +338,7 @@ fn compile_error_phase(e: &CompileError) -> &'static str {
 
 // ----- the ONE bounded reduce primitive -----------------------------------
 
-/// The outcome of a bounded reduction (`execute`/`cost`/`simulate`/`explain`
-/// all funnel through [`bounded_reduce`]).
+/// The outcome of a bounded reduction (`execute` and `explain`).
 pub(crate) struct ReduceOutput {
     /// The sigma proposition the tree reduced to.
     pub reduced_to: SigmaBoolean,
@@ -381,6 +347,20 @@ pub(crate) struct ReduceOutput {
     pub result: Option<bool>,
     /// Consumed cost, block-cost units.
     pub block_cost: u64,
+}
+
+impl ReduceOutput {
+    fn new(reduced_to: SigmaBoolean, cost: &CostAccumulator) -> Self {
+        let result = match reduced_to {
+            SigmaBoolean::TrivialProp(b) => Some(b),
+            _ => None,
+        };
+        Self {
+            reduced_to,
+            result,
+            block_cost: cost.total_block_cost(),
+        }
+    }
 }
 
 /// Reduce `tree` against a minimal context on the EXACT interpreter path
@@ -404,15 +384,7 @@ pub(crate) fn bounded_reduce(
     let (mut cost, ctx) = reduction_env(tree, height, self_box, limit_block_cost);
     let _policy = ScriptPolicyScope::local(request_policy(max_eval_bytes));
     let reduced_to = reduce_expr_with_cost(&tree.body, &ctx, &tree.constants, &mut cost)?;
-    let result = match reduced_to {
-        SigmaBoolean::TrivialProp(b) => Some(b),
-        _ => None,
-    };
-    Ok(ReduceOutput {
-        reduced_to,
-        result,
-        block_cost: cost.total_block_cost(),
-    })
+    Ok(ReduceOutput::new(reduced_to, &cost))
 }
 
 /// [`bounded_reduce`]'s traced sibling for `script/explain`: the SAME
@@ -424,10 +396,13 @@ pub(crate) fn bounded_reduce_traced(
     self_box: Option<&EvalBox>,
     limit_block_cost: u64,
     max_eval_bytes: u64,
-) -> (Result<SigmaBoolean, EvalError>, Vec<TraceEntry>) {
+) -> (Result<ReduceOutput, EvalError>, Vec<TraceEntry>) {
     let (mut cost, ctx) = reduction_env(tree, height, self_box, limit_block_cost);
     let _policy = ScriptPolicyScope::local(request_policy(max_eval_bytes));
-    reduce_expr_traced_with_cost(&tree.body, &ctx, &tree.constants, &mut cost)
+    let (reduced, trace) =
+        reduce_expr_traced_with_cost(&tree.body, &ctx, &tree.constants, &mut cost);
+    let output = reduced.map(|reduced_to| ReduceOutput::new(reduced_to, &cost));
+    (output, trace)
 }
 
 /// The node's script policy with the memory limit of the `[api.script]`

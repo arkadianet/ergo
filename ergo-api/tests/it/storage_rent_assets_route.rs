@@ -199,6 +199,83 @@ async fn eligible_box_without_tokens_emits_empty_assets() {
 }
 
 #[tokio::test]
+async fn native_route_answers_all_three_questions_in_the_native_style() {
+    let (boxed, row) = make_box_and_row(1_000_000_000, 0, vec![token(0xaa, 7)]);
+    let id = hex::encode(row.box_id.as_bytes());
+    let indexer = || StubIndexer::new(vec![(boxed.clone(), row.clone())]);
+    // Created at height 1, so its rent matures at 1 + 1_051_200.
+    let matures = 1_051_201;
+    for query in [
+        format!("to_height={matures}"),
+        format!("from_height={matures}&to_height={matures}"),
+        format!("from_height=5&to_height={}", matures + 10),
+    ] {
+        let uri = format!("/api/v1/boxes/storage-rent?{query}");
+        let (status, body) = json_get(build_app(indexer()), &uri).await;
+        assert_eq!(status, StatusCode::OK, "{query}: {body}");
+        let item = &body["items"][0];
+        assert_eq!(item["box_id"], id);
+        assert_eq!(item["value"], "1000000000");
+        assert_eq!(item["matures_at_height"], matures);
+        assert_eq!(item["assets"][0]["amount"], "7");
+        assert_eq!(item["collection"], "recreate_with_fee");
+        assert_eq!(item["collectable"], true);
+        assert!(item["rent_owed"].is_string());
+        assert_eq!(body["meta"]["total"], 1);
+        assert_eq!(body["page"]["has_more"], false);
+    }
+    let uri = "/api/v1/boxes/storage-rent?to_height=100";
+    let (status, body) = json_get(build_app(indexer()), uri).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["items"], serde_json::json!([]));
+    let uri = "/api/v1/boxes/storage-rent?from_height=9&to_height=8";
+    let (status, body) = json_get(build_app(indexer()), uri).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["reason"], "invalid_range");
+}
+
+/// Neither a box that does not read nor a block between two pages ends the
+/// list or moves it.
+#[tokio::test]
+async fn native_pages_go_on_over_an_unreadable_box_and_a_new_block() {
+    let ids: Vec<String> = (0..5)
+        .map(|i| hex::encode(make_box_and_row(1_000_000, i, vec![]).1.box_id.as_bytes()))
+        .collect();
+    // The first of the two boxes of the first page does not read; before the
+    // second page a block spends a box already shown.
+    let indexer = |spent: &[u16]| {
+        let left = (0..5).filter(|i| !spent.contains(i));
+        let mut indexer = StubIndexer::new(
+            left.map(|i| make_box_and_row(1_000_000, i, vec![]))
+                .collect(),
+        );
+        indexer.unreadable = Some(make_box_and_row(1_000_000, 0, vec![]).1.box_id);
+        build_app(indexer)
+    };
+    let shown = |body: &serde_json::Value| -> Vec<String> {
+        let items = body["items"].as_array().unwrap().iter();
+        items
+            .map(|b| b["box_id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let uri = "/api/v1/boxes/storage-rent?order=asc&limit=2";
+    let (status, first) = json_get(indexer(&[]), uri).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(shown(&first), ids[1..2]);
+    assert_eq!(first["page"]["has_more"], true, "{first}");
+    let cursor = first["page"]["next_cursor"].as_str().unwrap();
+    let next = format!("{uri}&cursor={cursor}");
+    let (_, second) = json_get(indexer(&[1]), &next).await;
+    assert_eq!(shown(&second), ids[2..4]);
+    // The end of the range is that of the first page, whatever the tip is now.
+    assert_eq!(second["meta"]["to_height"], first["meta"]["to_height"]);
+    let moved = first["meta"]["to_height"].as_u64().unwrap() + 1;
+    let (status, body) = json_get(indexer(&[]), &format!("{next}&to_height={moved}")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"]["reason"], "invalid_cursor");
+}
+
+#[tokio::test]
 async fn matures_at_route_shares_asset_rendering() {
     let (boxed, row) = make_box_and_row(1_000_000, 0, vec![token(0x09, 7)]);
     let indexer = StubIndexer::new(vec![(boxed, row)]);
@@ -342,6 +419,7 @@ struct StubChainParams;
 
 impl ChainParamsView for StubChainParams {
     fn storage_fee_factor_for_validation_at(&self, _h: u32) -> Option<i32> {
+        crate::assert_off_runtime();
         Some(1_250_000)
     }
     fn compute_storage_fee(&self, box_bytes_len: i32, storage_fee_factor: i32) -> i32 {
@@ -604,7 +682,7 @@ impl NodeReadState for StubReadState {
         ApiSyncStatus {
             headers_chain_synced: true,
             best_header_height: 0,
-            best_full_block_height: 0,
+            best_full_block_height: QUERY_HEIGHT,
             gap: 0,
             download_window: 0,
             pending_blocks: 0,

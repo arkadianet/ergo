@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 pub struct InitBody {
     pub pass: String,
     #[serde(default)]
-    pub mnemonic_pass: String,
+    pub mnemonic_pass: Option<String>,
     #[serde(default = "default_strength")]
     pub strength: u8,
 }
@@ -28,7 +28,7 @@ pub struct InitResponse {
 pub struct RestoreBody {
     pub mnemonic: String,
     #[serde(default)]
-    pub mnemonic_pass: String,
+    pub mnemonic_pass: Option<String>,
     pub pass: String,
     #[serde(default = "default_use_pre_1627_true")]
     pub use_pre_1627_key_derivation: bool,
@@ -48,7 +48,7 @@ pub struct UnlockBody {
 pub struct CheckBody {
     pub mnemonic: String,
     #[serde(default)]
-    pub mnemonic_pass: String,
+    pub mnemonic_pass: Option<String>,
 }
 
 #[derive(Serialize)]

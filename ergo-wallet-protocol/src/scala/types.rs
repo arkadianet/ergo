@@ -1,11 +1,5 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TxIdResponse {
-    pub tx_id: String,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct WalletStatus {
@@ -47,22 +41,6 @@ impl Default for Page {
             limit: 50,
         }
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct WalletBoxesPage {
-    pub total: u32,
-    pub items: Vec<WalletBoxEntry>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WalletBoxEntry {
-    pub box_id: String,
-    pub value: u64,
-    pub creation_height: u32,
-    pub status: String,
-    pub provenance: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

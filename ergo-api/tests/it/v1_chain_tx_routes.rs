@@ -22,7 +22,7 @@ use ergo_api::compat::types::ScalaMerkleProof;
 use ergo_api::compat::NodeChainQuery;
 use ergo_api::traits::{
     BuiltChange, BuiltUnsigned, KeylessAsset, KeylessBuildRequest, MempoolView, NodeReadState,
-    NodeSubmit, NodeTxBuilder, NoopMempoolView, SimulateConflict, SimulateOutcome, TxBuildError,
+    NodeSubmit, NodeTxBuilder, NoopMempoolView, TxBuildError,
 };
 use ergo_api::types::{
     ApiFullBlockRef, ApiHeaderRef, ApiHealth, ApiInfo, ApiMempoolSummary, ApiMempoolTransaction,
@@ -277,6 +277,52 @@ impl NodeChainQuery for StubChain {
     }
 }
 
+/// The chain right after a reorganization of one block: `block_id()` replaced
+/// the block `ee..` at `HEIGHT`, below which both branches are the same.
+struct ReorganizedChain;
+impl NodeChainQuery for ReorganizedChain {
+    fn applied_chain_at_heights(
+        &self,
+        heights: &[u32],
+    ) -> Result<
+        Option<ergo_rest_json::mining_inspection::MiningAppliedChainJson>,
+        ergo_api::compat::ChainReadError,
+    > {
+        use ergo_rest_json::mining_inspection::{MiningAppliedChainJson, MiningChainTipJson};
+        let id = |height: u32| match height {
+            HEIGHT => Some(block_id()),
+            height if height < HEIGHT => Some(format!("{height:064x}")),
+            _ => None,
+        };
+        Ok(Some(MiningAppliedChainJson {
+            tip: MiningChainTipJson {
+                height: HEIGHT,
+                block_id: block_id(),
+            },
+            blocks: heights
+                .iter()
+                .map(|height| (*height, id(*height)))
+                .collect(),
+        }))
+    }
+    fn info(&self) -> ergo_api::compat::types::ScalaInfo {
+        unreachable!()
+    }
+    /// The best headers are of a third branch, whose blocks have not come.
+    fn header_ids_at_height(&self, _height: u32) -> Vec<String> {
+        vec!["dd".repeat(32)]
+    }
+    fn full_block_by_id(&self, _header_id_hex: &str) -> Option<ScalaFullBlock> {
+        None
+    }
+    fn header_by_id(&self, header_id_hex: &str) -> Option<ScalaHeader> {
+        Some(ScalaHeader {
+            id: header_id_hex.to_owned(),
+            ..scala_header()
+        })
+    }
+}
+
 /// Headers dense at every height `1..=HEIGHT` (per-height synthetic ids), but
 /// a body only at `HEIGHT` — models a node whose older block bodies are
 /// pruned/missing while the header chain stays complete.
@@ -502,6 +548,7 @@ impl Default for Deps {
 fn app(deps: Deps) -> Router {
     let mempool: Arc<dyn MempoolView> = Arc::new(NoopMempoolView::new());
     let state = V1State {
+        chain_params: None,
         blocking: ergo_api::v1::BlockingReads::new(Default::default()).unwrap(),
         read: deps.read,
         chain: deps.chain,
@@ -703,15 +750,20 @@ async fn list_blocks_tampered_cursor_is_invalid_cursor() {
 }
 
 #[tokio::test]
-async fn blocks_at_height_is_single_page_id_collection() {
-    let (status, body) = get(
-        Deps::default(),
-        &format!("/api/v1/chain/blocks/at-height/{HEIGHT}"),
-    )
-    .await;
+async fn block_by_height_is_the_best_block_with_every_id_there() {
+    let (status, body) = get(Deps::default(), &format!("/api/v1/chain/blocks/{HEIGHT}")).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["items"][0], serde_json::json!(block_id()));
-    assert_eq!(body["page"]["has_more"], serde_json::json!(false));
+    assert_eq!(body["header_id"], serde_json::json!(block_id()));
+    assert_eq!(
+        body["header_ids_at_height"][0],
+        serde_json::json!(block_id())
+    );
+    for path in ["transactions", ""] {
+        let uri = format!("/api/v1/chain/blocks/123456789012/{path}");
+        let (status, body) = get(Deps::default(), uri.trim_end_matches('/')).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(reason(&body), "invalid_hex");
+    }
 }
 
 #[tokio::test]
@@ -780,29 +832,17 @@ async fn header_by_id_unknown_is_header_not_found() {
 }
 
 #[tokio::test]
-async fn headers_at_height_returns_full_header_objects() {
-    let (status, body) = get(
-        Deps::default(),
-        &format!("/api/v1/chain/headers/at-height/{HEIGHT}"),
-    )
-    .await;
+async fn header_by_height_returns_the_full_header() {
+    let (status, body) = get(Deps::default(), &format!("/api/v1/chain/headers/{HEIGHT}")).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["items"][0]["header_id"], serde_json::json!(block_id()));
+    assert_eq!(body["header_id"], serde_json::json!(block_id()));
+    assert_eq!(
+        body["header_ids_at_height"][0],
+        serde_json::json!(block_id())
+    );
 }
 
 // ----- chain/modifiers + proofs ------------------------------------------
-
-#[tokio::test]
-async fn modifier_by_id_carries_kind_discriminant() {
-    let (status, body) = get(
-        Deps::default(),
-        &format!("/api/v1/chain/modifiers/{}", block_id()),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["kind"], serde_json::json!("header"));
-    assert_eq!(body["data"]["header_id"], serde_json::json!(block_id()));
-}
 
 #[tokio::test]
 async fn block_ad_proofs_present() {
@@ -937,7 +977,7 @@ async fn submit_rejection_maps_to_v1_envelope() {
     let (status, body) = send(
         app(deps),
         Method::POST,
-        "/api/v1/transactions/check",
+        "/api/v1/transactions/submit",
         Body::from(vec![9]),
     )
     .await;
@@ -952,7 +992,7 @@ async fn submit_rejection_maps_to_v1_envelope() {
 
 // ===== tx-intelligence group (§3.6 Phase-2) ===============================
 //
-// build (stub keyless builder), simulate (stub non-mutating validate),
+// build (stub keyless builder),
 // fee-estimate (StubChain fee oracle), status (pooled / confirmed / unknown).
 
 /// A valid mainnet P2PK address derived from the fixture pubkey — used as the
@@ -1024,61 +1064,6 @@ fn send_intent() -> serde_json::Value {
     })
 }
 
-// ----- stub non-mutating simulate -----------------------------------------
-
-struct StubSimulate {
-    outcome: Result<SimulateOutcome, SubmitError>,
-}
-#[async_trait]
-impl NodeSubmit for StubSimulate {
-    async fn submit_transaction(&self, _b: Vec<u8>, _m: SubmitMode) -> Result<String, SubmitError> {
-        Err(SubmitError {
-            reason: "internal_error".to_string(),
-            detail: None,
-        })
-    }
-    async fn submit_transaction_json(
-        &self,
-        _i: ergo_api::compat::types::ScalaTransactionInput,
-        _m: SubmitMode,
-    ) -> Result<String, SubmitError> {
-        Err(SubmitError {
-            reason: "internal_error".to_string(),
-            detail: None,
-        })
-    }
-    async fn simulate(&self, _b: Vec<u8>, _h: Option<u32>) -> Result<SimulateOutcome, SubmitError> {
-        self.outcome.clone()
-    }
-}
-
-fn canned_sim(valid: bool) -> SimulateOutcome {
-    SimulateOutcome {
-        tx_id: tx_id(),
-        valid,
-        cost_units: 84_213,
-        max_block_cost: 8_000_000,
-        size_bytes: 1240,
-        fee_nano_erg: 1_100_000,
-        min_fee_required_nano_erg: 1_088_000,
-        fee_sufficient: valid,
-        spends_unknown_inputs: false,
-        conflicts: if valid {
-            Vec::new()
-        } else {
-            vec![SimulateConflict {
-                box_id: format!("{:064x}", 7u32),
-                conflicting_tx_id: tx_id(),
-            }]
-        },
-        warnings: Vec::new(),
-    }
-}
-
-fn sim_body() -> serde_json::Value {
-    serde_json::json!({ "tx": { "type": "bytes", "bytes": "00" } })
-}
-
 // ----- read stub that surfaces a pooled row -------------------------------
 
 struct PoolRead {
@@ -1144,8 +1129,15 @@ pub(crate) struct StubIndexer {
     pub(crate) tx: IndexedErgoTransaction,
     /// The store opens after the first transaction lookup.
     pub(crate) opening: std::sync::atomic::AtomicBool,
+    /// Header id of the block at `HEIGHT` the index stands at.
+    pub(crate) tip: Option<[u8; 32]>,
 }
 impl IndexerQuery for StubIndexer {
+    fn indexed_tip(&self) -> Result<Option<(u64, BoxId)>, IndexerReadError> {
+        Ok(self
+            .tip
+            .map(|id| (u64::from(HEIGHT), BoxId::from_bytes(id))))
+    }
     fn indexed_height(&self) -> u64 {
         self.tx.height.max(0) as u64
     }
@@ -1332,126 +1324,7 @@ async fn build_invalid_change_address_is_invalid_address() {
     assert_eq!(reason(&body), "invalid_address");
 }
 
-// ----- simulate -----------------------------------------------------------
-
-#[tokio::test]
-async fn simulate_accept_returns_valid_cost_report() {
-    let deps = Deps {
-        submit: Some(Arc::new(StubSimulate {
-            outcome: Ok(canned_sim(true)),
-        })),
-        ..Deps::default()
-    };
-    let (status, body) = post_json(deps, "/api/v1/transactions/simulate", sim_body()).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["valid"], true);
-    assert_eq!(body["tx_id"], tx_id());
-    assert_eq!(body["cost_units"], 84_213);
-    assert_eq!(body["max_block_cost"], 8_000_000);
-    assert_eq!(body["fee"], "1100000");
-    assert_eq!(body["min_fee_required"], "1088000");
-    assert_eq!(body["fee_sufficient"], true);
-    assert_eq!(body["spends_unknown_inputs"], false);
-    assert!(body["conflicts"].as_array().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn simulate_reject_is_a_200_with_valid_false() {
-    let deps = Deps {
-        submit: Some(Arc::new(StubSimulate {
-            outcome: Ok(canned_sim(false)),
-        })),
-        ..Deps::default()
-    };
-    let (status, body) = post_json(deps, "/api/v1/transactions/simulate", sim_body()).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["valid"], false);
-    assert_eq!(body["fee_sufficient"], false);
-    assert_eq!(body["conflicts"][0]["box_id"], format!("{:064x}", 7u32));
-    assert_eq!(body["conflicts"][0]["conflicting_tx_id"], tx_id());
-}
-
-#[tokio::test]
-async fn simulate_without_submit_is_submit_disabled() {
-    let (status, body) =
-        post_json(Deps::default(), "/api/v1/transactions/simulate", sim_body()).await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(reason(&body), "submit_disabled");
-}
-
-#[tokio::test]
-async fn simulate_default_impl_is_route_unavailable() {
-    // A submit bridge that does NOT override `simulate` falls through to the
-    // trait default (route_disabled) → the honest 503 (G8 deferral).
-    let deps = Deps {
-        submit: Some(Arc::new(StubSubmit {
-            result: Ok(tx_id()),
-        })),
-        ..Deps::default()
-    };
-    let (status, body) = post_json(deps, "/api/v1/transactions/simulate", sim_body()).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(reason(&body), "route_unavailable");
-}
-
-#[tokio::test]
-async fn simulate_bad_hex_is_deserialize() {
-    let deps = Deps {
-        submit: Some(Arc::new(StubSimulate {
-            outcome: Ok(canned_sim(true)),
-        })),
-        ..Deps::default()
-    };
-    let body = serde_json::json!({ "tx": { "type": "bytes", "bytes": "zz" } });
-    let (status, body) = post_json(deps, "/api/v1/transactions/simulate", body).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(reason(&body), "deserialize");
-}
-
 // ----- fee-estimate -------------------------------------------------------
-
-#[tokio::test]
-async fn fee_estimate_reports_string_tiers_and_floor() {
-    let (status, body) = get(Deps::default(), "/api/v1/transactions/fee-estimate").await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["target_blocks"], 3);
-    assert_eq!(body["tx_size_bytes"], 200);
-    // 3-block horizon: 6 min → (10000/6)*200 = 333200; fpb 333200/200 = 1666.
-    assert_eq!(body["recommended_fee"], "333200");
-    assert_eq!(body["fee_per_byte"], "1666");
-    let tiers = body["tiers"].as_array().unwrap();
-    assert_eq!(tiers.len(), 3);
-    assert_eq!(tiers[0]["target_blocks"], 1);
-    assert_eq!(tiers[1]["target_blocks"], 3);
-    assert_eq!(tiers[2]["target_blocks"], 10);
-    // Every fee field is a string (§1.1).
-    assert!(tiers[0]["recommended_fee"].is_string());
-    assert!(tiers[0]["fee_per_byte"].is_string());
-    assert!(body["floor_fee_per_byte"].is_string());
-    assert_eq!(body["pool_size"], 0);
-}
-
-#[tokio::test]
-async fn fee_estimate_invalid_target_blocks_is_invalid_params() {
-    let (status, body) = get(
-        Deps::default(),
-        "/api/v1/transactions/fee-estimate?target_blocks=2",
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(reason(&body), "invalid_params");
-}
-
-#[tokio::test]
-async fn fee_estimate_without_chain_is_mempool_view_disabled() {
-    let deps = Deps {
-        chain: None,
-        ..Deps::default()
-    };
-    let (status, body) = get(deps, "/api/v1/transactions/fee-estimate").await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(reason(&body), "mempool_view_disabled");
-}
 
 // ----- status -------------------------------------------------------------
 
@@ -1507,6 +1380,7 @@ async fn status_confirmed_reports_inclusion_height() {
         indexer: Some(Arc::new(StubIndexer {
             tx: confirmed_tx_fixture(),
             opening: false.into(),
+            tip: None,
         })),
         ..Deps::default()
     };
@@ -1532,6 +1406,41 @@ async fn status_unknown_id_is_a_200_unknown() {
     assert_eq!(body["tx_id"], id);
 }
 
+/// While the index still stands at a replaced block, a transaction of that
+/// block is not called confirmed; one below the fork is, in the block that
+/// holds it, whatever the best header says.
+#[tokio::test]
+async fn a_transaction_of_a_replaced_block_is_not_confirmed() {
+    let deps = |below: i32, tip: [u8; 32]| {
+        let mut tx = confirmed_tx_fixture();
+        tx.height -= below;
+        Deps {
+            chain: Some(Arc::new(ReorganizedChain)),
+            indexer: Some(Arc::new(StubIndexer {
+                tx,
+                opening: false.into(),
+                tip: Some(tip),
+            })),
+            ..Deps::default()
+        }
+    };
+    let new: [u8; 32] = hex::decode(block_id()).unwrap().try_into().unwrap();
+    for path in ["", "/status"] {
+        let uri = format!("/api/v1/transactions/{}{path}", "2a".repeat(32));
+        let (status, body) = get(deps(0, [0xee; 32]), &uri).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path} {body}");
+        assert_eq!(reason(&body), "overloaded");
+        for (below, tip, header) in [
+            (1, [0xee; 32], format!("{:064x}", HEIGHT - 1)),
+            (0, new, block_id()),
+        ] {
+            let (status, body) = get(deps(below, tip), &uri).await;
+            assert_eq!(status, StatusCode::OK, "{path} {body}");
+            assert_eq!(body["header_id"], header);
+        }
+    }
+}
+
 /// The transaction left the pool with a block the index has not taken in yet:
 /// neither "unknown" nor "not found" is true of it.
 #[tokio::test]
@@ -1544,6 +1453,7 @@ async fn a_transaction_of_the_newest_block_is_not_called_unknown() {
                 indexer: Some(Arc::new(StubIndexer {
                     tx,
                     opening: false.into(),
+                    tip: None,
                 })),
                 ..Deps::default()
             }
@@ -1671,16 +1581,7 @@ async fn chain_headers_list_store_read_failure_is_503_not_short_page() {
 async fn chain_blocks_at_height_store_read_failure_is_503_not_empty() {
     assert_unavailable(
         unreadable(UnreadableChain::default()),
-        &format!("/api/v1/chain/blocks/at-height/{HEIGHT}"),
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn chain_modifier_by_id_store_read_failure_is_503_not_block_not_found() {
-    assert_unavailable(
-        unreadable(UnreadableChain::default()),
-        &format!("/api/v1/chain/modifiers/{}", block_id()),
+        &format!("/api/v1/chain/blocks/{HEIGHT}"),
     )
     .await;
 }
@@ -1721,14 +1622,9 @@ async fn chain_store_read_failure_detail_does_not_echo_store_error() {
 async fn chain_remaining_routes_store_read_failure_is_503() {
     for uri in [
         "/api/v1/chain/blocks".to_string(),
-        format!("/api/v1/chain/headers/at-height/{HEIGHT}"),
+        format!("/api/v1/chain/headers/{HEIGHT}"),
         format!("/api/v1/chain/blocks/{}/transactions", block_id()),
         format!("/api/v1/chain/proofs/{}", block_id()),
-        format!(
-            "/api/v1/light/membership-proof?header_id={}&tx_id={}",
-            block_id(),
-            tx_id()
-        ),
     ] {
         assert_unavailable(unreadable(UnreadableChain::default()), &uri).await;
     }
@@ -1769,7 +1665,7 @@ async fn chain_lists_row_store_read_failure_is_503_not_omitted() {
     for uri in [
         "/api/v1/chain/headers",
         "/api/v1/chain/blocks",
-        "/api/v1/chain/headers/at-height/5",
+        "/api/v1/chain/headers/5",
     ] {
         assert_unavailable(
             unreadable(UnreadableChain {
@@ -1792,4 +1688,32 @@ async fn chain_block_transactions_header_read_failure_is_503_not_null_height() {
         &format!("/api/v1/chain/blocks/{}/transactions", block_id()),
     )
     .await;
+}
+
+/// A request heavier than the bucket is served from a full one and empties it,
+/// so nothing is out of reach of a client that waits, and nothing is cheap.
+#[tokio::test]
+async fn the_heaviest_request_takes_the_whole_budget() {
+    let app = app(Deps::default());
+    let ids = format!("[{}]", vec![format!("\"{}\"", block_id()); 200].join(","));
+    let ask = |method, uri: &str, body: String| {
+        let from = ConnectInfo(SocketAddr::from(([203, 0, 113, 9], 40_000)));
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .header(axum::http::header::CONTENT_LENGTH, body.len())
+            .extension(from);
+        app.clone().oneshot(request.body(Body::from(body)).unwrap())
+    };
+    let blocks = "/api/v1/chain/blocks/by-ids";
+    let served = ask(Method::POST, blocks, ids.clone()).await.unwrap();
+    assert_eq!(served.status(), StatusCode::OK);
+    let refused = ask(Method::POST, blocks, ids).await.unwrap();
+    assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+    let headers = ask(Method::GET, "/api/v1/chain/headers", String::new());
+    assert_eq!(
+        headers.await.unwrap().status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
 }

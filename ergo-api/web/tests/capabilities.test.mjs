@@ -26,8 +26,8 @@ test('disabled index is not polled or reported as unavailable; missing intent st
   await readIndexerCapability(client, {});
   assert.equal(calls, 1);
   assert.match(indexStatusCopy(false, true, null), /unavailable/);
-  assert.match(indexStatusCopy(false, false, { status: 'caughtUp' }), /caught up/);
-  assert.match(indexStatusCopy(false, false, { status: 'caughtUp', fullHeight: 0 }), /waiting for the first/);
+  assert.match(indexStatusCopy(false, false, { status: 'caught_up' }), /caught up/);
+  assert.match(indexStatusCopy(false, false, { status: 'caught_up', full_height: 0 }), /waiting for the first/);
 });
 
 test('the mining guide is a pasteable [mining] table with a reward address', () => {
@@ -40,11 +40,11 @@ test('the mining guide is a pasteable [mining] table with a reward address', () 
 });
 
 test('an index with nothing to index is waiting, not ready', () => {
-  const caughtUp = (height) => ({ indexer: { status: 'caughtUp', indexedHeight: height, fullHeight: height }, health: { status: 'caughtUp' }, applied: height });
+  const caughtUp = (height) => ({ indexer: { status: 'caughtUp', indexedHeight: height, fullHeight: height }, health: { status: 'caught_up' }, applied: height });
   assert.equal(indexView(caughtUp(0)).state, 'waiting');
   assert.equal(indexView(caughtUp(100)).state, 'done');
   assert.equal(indexView({ ...caughtUp(100), health: null }).state, 'unknown');
   assert.equal(indexView({ ...caughtUp(100), identity: { extra_index_enabled: false } }).state, 'disabled');
-  assert.equal(indexView({ ...caughtUp(100), health: { status: 'halted', haltReason: 'x' } }).state, 'error');
+  assert.equal(indexView({ ...caughtUp(100), health: { status: 'halted', halt_reason: 'x' } }).state, 'error');
   assert.equal(indexView({}).state, 'unknown');
 });

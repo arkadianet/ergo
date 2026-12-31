@@ -23,7 +23,7 @@ import { loadTransaction } from './transaction-source.js';
 import { makeTable, copyBtn } from './table.js';
 import { erg, num, bytes, truncMiddle, blockTime, agoText, plainText } from './format.js';
 import { minerNode, pkToAddress, fetchOwnPk, poolLabel } from './miners.js';
-import { fetchTokenMeta, tokenName, tokenAmt, decimalize, amt, saneDecimals } from './token-meta.js';
+import { fetchTokenMeta, tokenName, tokenAmt, decimalize, amt, saneDecimals, exactAmount } from './token-meta.js';
 
 let root = null;
 let body = null;
@@ -182,7 +182,10 @@ function gatedMiss() {
 // answer yet. Any other failure leaves the lookup unanswered.
 export function lookupVerdict(error) {
   if (error?.status === 400) return 'invalid';
+  // The Scala-compatible routes answer 503 `indexer-syncing|halted`; the native
+  // ones 409 `indexer_disabled|syncing|halted`.
   if (error?.status === 503 && /^indexer-(syncing|halted)$/.test(error.message)) return 'gated';
+  if (error?.status === 409 && /^indexer_(disabled|syncing|halted)$/.test(error.message)) return 'gated';
   return null;
 }
 
@@ -262,17 +265,14 @@ async function probeSearch(q) {
 
   // 64-hex: could be a block, tx, box, or token id — probe all four in
   // parallel and route by precedence (the id domains don't collide in
-  // practice). The tx probe uses the ungated detail route so mempool txs and
-  // syncing-indexer nodes still resolve.
+  // practice). The tx probe also answers for mempool txs, and while the
+  // index is syncing.
   if (HEX64.test(query)) {
     const id = query.toLowerCase();
     // Settled, not Promise.all: a failed probe cannot discard another's hit.
     const settled = await Promise.allSettled([
       getJson(`/blocks/${id}/header`),
-      getJson(`/api/v1/transactions/${id}/detail`),
-      // Mempool-only probe: the slim detail route above mounts only when an
-      // indexer is plumbed, so this keeps mempool txs searchable on
-      // indexer-less nodes too.
+      getJson(`/api/v1/transactions/${id}`),
       getJson(`/transactions/unconfirmed/byTransactionId/${id}`),
       indexerReady() ? getJson(`/blockchain/box/byId/${id}`) : null,
       indexerReady() ? getJson(`/blockchain/token/byId/${id}`) : null,
@@ -462,8 +462,8 @@ async function renderHome(mySeq) {
         render: (b) => link(`block/${b.header_id}`, num(b.height)),
         sort: (b) => b.height,
       },
-      { key: 'age', label: 'Mined', width: 116, align: 'right', render: (b) => blockTime(b.ts_unix_ms), sort: (b) => -b.ts_unix_ms },
-      { key: 'txs', label: 'Txs', width: 60, align: 'right', sort: (b) => b.txs },
+      { key: 'age', label: 'Mined', width: 116, align: 'right', render: (b) => blockTime(b.timestamp_unix_ms), sort: (b) => -b.timestamp_unix_ms },
+      { key: 'transaction_count', label: 'Txs', width: 60, align: 'right', sort: (b) => b.transaction_count },
       { key: 'size', label: 'Size', width: 80, align: 'right', render: (b) => bytes(b.size_bytes), sort: (b) => b.size_bytes },
       {
         key: 'miner',
@@ -580,8 +580,8 @@ async function renderBlock(id, mySeq) {
 
 // One input/output row shared by the confirmed and unconfirmed tx views.
 // Accepts either the rich IndexedErgoBoxResponse (boxId/address/value/assets)
-// or the slim ApiIoBox (box_id/address/value/tokens, nullable when a pool
-// input can't be resolved).
+// or the native box (box_id/address/value/assets, null when a pool input
+// can't be resolved).
 function ioLine(b) {
   const row = el('div', 'ex-io');
   const boxId = b.boxId || b.box_id;
@@ -614,7 +614,8 @@ async function renderTx(id, mySeq) {
   if (status === 'unavailable' && failures.every((e) => lookupVerdict(e) === 'gated')) {
     return notFoundGated('transaction', mySeq, null, 'gated');
   }
-  if (status === 'unavailable') throw new Error('transaction lookup unavailable');
+  // The first failure keeps its status, so a 429 reads as rate limiting.
+  if (status === 'unavailable') throw failures[0] ?? new Error('transaction lookup unavailable');
   if (status === 'absent') return notFoundGated('transaction', mySeq);
   body.replaceChildren();
 
@@ -633,26 +634,15 @@ async function renderTx(id, mySeq) {
   } else if (status === 'unconfirmed') {
     kvRow(grid, 'status', el('span', 'pill pill--warn', 'unconfirmed'));
   } else {
-    kvRow(grid, 'status', el('span', 'pill pill--warn', 'confirmation status unavailable · limited detail'));
+    kvRow(grid, 'block', hashNode(slim.header_id, `block/${slim.header_id}`));
+    kvRow(grid, 'height', num(slim.inclusion_height));
   }
   pb.append(grid);
   body.append(p);
 
-  // IO source: rich is complete. For an unconfirmed tx MERGE the two partial
-  // sources instead of picking one: slim resolves input/output address+value+
-  // tokens but its outputs carry box_id null (the server builds them from
-  // candidates), while the pool tx authoritatively carries every output boxId
-  // plus the dataInputs slim lacks. Zip by index — both are the tx's ordered
-  // IO lists.
-  let io = rich;
-  if (!io && slim && pool) {
-    io = {
-      inputs: (slim.inputs || []).map((inp, i) => ({ ...inp, box_id: inp.box_id ?? pool.inputs?.[i]?.boxId })),
-      outputs: (slim.outputs || []).map((out, i) => ({ ...out, box_id: out.box_id ?? pool.outputs?.[i]?.boxId })),
-      dataInputs: pool.dataInputs || [],
-    };
-  }
-  if (!io) io = slim || pool;
+  // Both `rich` and `slim` resolve the boxes the transaction spends; the pool's
+  // own transaction names them only.
+  const io = rich || slim || pool;
   // Warm the EIP-4 cache for every asset in view, then render (ioLine reads
   // the cache synchronously). Bail if the route moved on during the fetch.
   const ioTokenIds = [...(io.inputs || []), ...(io.outputs || [])].flatMap((b) =>
@@ -672,7 +662,8 @@ async function renderTx(id, mySeq) {
   grid2.append(colOf('Inputs', inputs), colOf('Outputs', outputs));
   body.append(grid2);
 
-  const dataInputs = io.dataInputs || [];
+  // The native answer lists data inputs as plain ids.
+  const dataInputs = io.dataInputs || (io.data_inputs || []).map((box_id) => ({ box_id }));
   if (dataInputs.length) {
     const { panel: dp, body: db } = panel(`Data inputs · ${dataInputs.length}`);
     for (const d of dataInputs) {
@@ -913,7 +904,7 @@ async function renderToken(id, mySeq) {
             const raw = (b.assets || []).find((a) => a.tokenId === id)?.amount;
             return tokenD > 0 ? decimalize(raw, tokenD) : amt(raw);
           },
-          sort: (b) => Number((b.assets || []).find((a) => a.tokenId === id)?.amount ?? 0),
+          sort: (b) => exactAmount((b.assets || []).find((a) => a.tokenId === id)?.amount ?? 0) ?? 0n,
         },
         { key: 'state', label: 'State', width: 90, render: (b) => spentPill(b.spentTransactionId), sort: (b) => (b.spentTransactionId ? 1 : 0) },
         { key: 'height', label: 'Created', width: 90, align: 'right', render: (b) => num(b.inclusionHeight), sort: (b) => b.inclusionHeight },

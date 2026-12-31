@@ -1,4 +1,4 @@
-//! `chain/*` reads — blocks, headers, modifiers, proofs. Every route is T0
+//! `chain/*` reads — blocks, headers, proofs. Every route is T0
 //! and rides the live-store
 //! [`NodeChainQuery`](crate::compat::NodeChainQuery) trait; none needs the
 //! indexer or the compiler. Handlers project the frozen Scala-compat DTOs into
@@ -10,16 +10,16 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 
 use super::dto::{
-    block_from_scala, block_summary_from_scala, block_tx_from_scala, header_from_scala,
-    modifier_from_scala, Collection, MerkleSide, V1Block, V1BlockAdProofs, V1BlockSummary,
-    V1BlockTx, V1Header, V1MerkleLevel, V1MerkleProof, V1Modifier,
+    block_from_scala, block_summary_from_scala, block_tx_from_scala, header_from_scala, AtHeight,
+    Collection, MerkleSide, V1Block, V1BlockAdProofs, V1BlockSummary, V1BlockTx, V1FeeObservation,
+    V1Header, V1MerkleLevel, V1MerkleProof,
 };
 use super::extract::{V1Json, V1Query};
 use super::{
-    candidate_heights, invalid_hex, parse_height, parse_order, valid_modifier_id, HeightCursor,
-    ListQuery, V1State,
+    candidate_heights, invalid_hex, parse_order, valid_modifier_id, HeightCursor, ListQuery,
+    V1State,
 };
-use crate::compat::ChainReadError;
+use crate::compat::{ChainReadError, NodeChainQuery};
 use crate::v1::blocking::ReadLane;
 use crate::v1::cursor::{clamp_limit, decode_opt_cursor, encode_cursor, Page};
 use crate::v1::error::V1Error;
@@ -63,6 +63,54 @@ fn header_not_found() -> Response {
     )
 }
 
+/// The header id a `{header_id}` path segment names: the id itself, or for a
+/// decimal height the block of the best chain there. `not_found` answers a
+/// height without one.
+fn header_id_of(
+    chain: &dyn NodeChainQuery,
+    segment: &BlockRef,
+    not_found: fn() -> Response,
+) -> Result<String, Box<Response>> {
+    match segment {
+        BlockRef::Id(id) => Ok(id.clone()),
+        BlockRef::Height(height) => match chain.try_header_ids_at_height(*height) {
+            Ok(ids) => ids.into_iter().next().ok_or_else(|| Box::new(not_found())),
+            Err(error) => Err(Box::new(chain_read_failed(error))),
+        },
+    }
+}
+
+/// A block named by its header id or by its height.
+enum BlockRef {
+    Id(String),
+    Height(u32),
+}
+
+impl BlockRef {
+    fn parse(segment: String) -> Result<Self, Box<Response>> {
+        if valid_modifier_id(&segment) {
+            return Ok(Self::Id(segment));
+        }
+        // An id is 64 characters long, a height at most 10.
+        match segment.parse() {
+            Ok(height) if segment.bytes().all(|b| b.is_ascii_digit()) => Ok(Self::Height(height)),
+            _ => Err(Box::new(invalid_hex())),
+        }
+    }
+}
+
+/// `record` of the block `id` at `height`, with every header id there.
+fn at_height<T: serde::Serialize>(chain: &dyn NodeChainQuery, height: u32, record: T) -> Response {
+    match chain.try_header_ids_at_height(height) {
+        Ok(header_ids_at_height) => Json(AtHeight {
+            record,
+            header_ids_at_height,
+        })
+        .into_response(),
+        Err(error) => chain_read_failed(error),
+    }
+}
+
 /// Page assembly for the height-walk lists: `has_more`/`next_cursor` derive
 /// from the height window scanned, NOT the collected row count — a height
 /// whose row is missing (e.g. a pruned block body) must yield a short page
@@ -97,6 +145,20 @@ fn height_window_page(
             has_more,
         },
     ))
+}
+
+/// Blocks whose delivery and fees the node still remembers.
+const RECENT_BLOCKS: u32 = 32;
+
+/// What this node saw of a recent block beyond the block itself.
+fn add_observations(summary: &mut V1BlockSummary, seen: &crate::types::ApiRecentBlock) {
+    summary.delivered_by = seen.delivered_by.clone();
+    summary.fee_observation = seen.fee_observation.as_ref().map(|fees| V1FeeObservation {
+        transactions_size_bytes: fees.transactions_size_bytes,
+        fee_paying_transactions: fees.fee_paying_transactions,
+        fee_paying_size_bytes: fees.fee_paying_size_bytes,
+        fee_per_byte_median: fees.median_fee_per_byte_nano_erg.map(|fee| fee.to_string()),
+    });
 }
 
 // ----- chain/blocks -------------------------------------------------------
@@ -145,18 +207,28 @@ pub async fn list_blocks(State(state): State<V1State>, V1Query(q): V1Query<ListQ
                 Ok(page) => page,
                 Err(error) => return chain_read_failed(error),
             };
+            let recent = state.read.recent_blocks(RECENT_BLOCKS);
             let mut items = Vec::new();
             for &h in &heights[..window_len] {
                 let ids = match chain.try_header_ids_at_height(h) {
                     Ok(ids) => ids,
                     Err(error) => return chain_read_failed(error),
                 };
-                if let Some(id) = ids.first() {
-                    match chain.try_full_block_by_id(id) {
-                        Ok(Some(fb)) => items.push(block_summary_from_scala(state.network, &fb)),
-                        Ok(None) => {}
-                        Err(error) => return chain_read_failed(error),
+                let Some(id) = ids.first() else { continue };
+                let summary = state.blocking.results().summary_of(id, || {
+                    Ok(chain
+                        .try_full_block_by_id(id)?
+                        .map(|fb| block_summary_from_scala(state.network, &fb)))
+                });
+                match summary {
+                    Ok(Some(mut summary)) => {
+                        if let Some(block) = recent.iter().find(|b| b.header_id == *id) {
+                            add_observations(&mut summary, block);
+                        }
+                        items.push(summary);
                     }
+                    Ok(None) => {}
+                    Err(error) => return chain_read_failed(error),
                 }
             }
             Json(Collection { items, page }).into_response()
@@ -164,15 +236,15 @@ pub async fn list_blocks(State(state): State<V1State>, V1Query(q): V1Query<ListQ
         .await
 }
 
-/// `GET /api/v1/chain/blocks/{header_id}` — single full block.
+/// `GET /api/v1/chain/blocks/{header_id}` — one block by header id or by height.
 #[utoipa::path(
     get, path = "/api/v1/chain/blocks/{header_id}", tag = "chain",
-    params(("header_id" = String, Path, description = "64-char lowercase hex header id")),
+    params(("header_id" = String, Path, description = "64-char lowercase hex header id, or a block height for the best chain's block there")),
     responses(
-        (status = 200, description = "Full block", body = V1Block),
-        (status = 400, description = "Malformed header id", body = V1Error),
-        (status = 404, description = "No block with that header id", body = V1Error),
-        (status = 500, description = "Block is stored but could not be serialised; internal_error on read failure", body = V1Error),
+        (status = 200, description = "Full block, with every header id known at its height (best chain first)", body = AtHeight<V1Block>),
+        (status = 400, description = "Neither a header id nor a height", body = V1Error),
+        (status = 404, description = "No block with that id or at that height", body = V1Error),
+        (status = 500, description = "Internal read failure (internal_error)", body = V1Error),
         (status = 503, description = "Chain reader unavailable; overloaded (Retry-After: 1) or shutting_down", body = V1Error),
         (status = 504, description = "Read timed out (timeout)", body = V1Error),
     ),
@@ -182,16 +254,25 @@ pub async fn block_by_id(State(state): State<V1State>, Path(id): Path<String>) -
         Ok(c) => c.clone(),
         Err(e) => return *e,
     };
-    if !valid_modifier_id(&id) {
-        return invalid_hex();
-    }
+    let named = match BlockRef::parse(id) {
+        Ok(named) => named,
+        Err(e) => return *e,
+    };
     state
         .blocking
         .clone()
         .run(ReadLane::Point, move || {
+            let id = match header_id_of(chain.as_ref(), &named, block_not_found) {
+                Ok(id) => id,
+                Err(e) => return *e,
+            };
             let tip = state.read.sync().best_full_block_height;
             match chain.try_full_block_by_id(&id) {
-                Ok(Some(fb)) => Json(block_from_scala(state.network, &fb, tip)).into_response(),
+                Ok(Some(fb)) => at_height(
+                    chain.as_ref(),
+                    fb.header.height,
+                    block_from_scala(state.network, &fb, tip),
+                ),
                 Ok(None) => block_not_found(),
                 Err(error) => chain_read_failed(error),
             }
@@ -203,7 +284,7 @@ pub async fn block_by_id(State(state): State<V1State>, Path(id): Path<String>) -
 /// section (single-page collection; a block never spans pages).
 #[utoipa::path(
     get, path = "/api/v1/chain/blocks/{header_id}/transactions", tag = "chain",
-    params(("header_id" = String, Path, description = "64-char lowercase hex header id")),
+    params(("header_id" = String, Path, description = "64-char lowercase hex header id, or a block height on the best chain")),
     responses(
         (status = 200, description = "Block transactions (single page)", body = Collection<V1BlockTx>),
         (status = 400, description = "Malformed header id", body = V1Error),
@@ -218,13 +299,18 @@ pub async fn block_transactions(State(state): State<V1State>, Path(id): Path<Str
         Ok(c) => c.clone(),
         Err(e) => return *e,
     };
-    if !valid_modifier_id(&id) {
-        return invalid_hex();
-    }
+    let named = match BlockRef::parse(id) {
+        Ok(named) => named,
+        Err(e) => return *e,
+    };
     state
         .blocking
         .clone()
         .run(ReadLane::Point, move || {
+            let id = match header_id_of(chain.as_ref(), &named, block_not_found) {
+                Ok(id) => id,
+                Err(e) => return *e,
+            };
             match chain.try_block_transactions_by_id(&id) {
                 Ok(Some(bt)) => {
                     let tip = state.read.sync().best_full_block_height;
@@ -242,45 +328,6 @@ pub async fn block_transactions(State(state): State<V1State>, Path(id): Path<Str
                 Ok(None) => block_not_found(),
                 Err(error) => chain_read_failed(error),
             }
-        })
-        .await
-}
-
-/// `GET /api/v1/chain/blocks/at-height/{height}` — every header id known at a
-/// height, replaced forks included. The first is on the best header chain,
-/// except above its tip (single-page collection).
-#[utoipa::path(
-    get, path = "/api/v1/chain/blocks/at-height/{height}", tag = "chain",
-    params(("height" = u32, Path, description = "Block height")),
-    responses(
-        (status = 200, description = "Header ids at height (single page)", body = Collection<String>),
-        (status = 400, description = "Height is not a non-negative integer", body = V1Error),
-        (status = 500, description = "Stored chain record could not be serialised; internal_error on read failure", body = V1Error),
-        (status = 503, description = "Chain reader unavailable; overloaded (Retry-After: 1) or shutting_down", body = V1Error),
-        (status = 504, description = "Read timed out (timeout)", body = V1Error),
-    ),
-)]
-pub async fn blocks_at_height(
-    State(state): State<V1State>,
-    Path(height): Path<String>,
-) -> Response {
-    let chain = match state.chain() {
-        Ok(c) => c.clone(),
-        Err(e) => return *e,
-    };
-    let height = match parse_height(&height) {
-        Ok(h) => h,
-        Err(e) => return *e,
-    };
-    state
-        .blocking
-        .clone()
-        .run(ReadLane::Point, move || {
-            let ids = match chain.try_header_ids_at_height(height) {
-                Ok(ids) => ids,
-                Err(error) => return chain_read_failed(error),
-            };
-            Json(Collection::single_page(ids)).into_response()
         })
         .await
 }
@@ -405,15 +452,15 @@ pub async fn list_headers(
         .await
 }
 
-/// `GET /api/v1/chain/headers/{header_id}` — single header object.
+/// `GET /api/v1/chain/headers/{header_id}` — one header by header id or by height.
 #[utoipa::path(
     get, path = "/api/v1/chain/headers/{header_id}", tag = "chain",
-    params(("header_id" = String, Path, description = "64-char lowercase hex header id")),
+    params(("header_id" = String, Path, description = "64-char lowercase hex header id, or a block height for the best chain's header there")),
     responses(
-        (status = 200, description = "Header object", body = V1Header),
-        (status = 400, description = "Malformed header id", body = V1Error),
-        (status = 404, description = "No header with that id", body = V1Error),
-        (status = 500, description = "Stored chain record could not be serialised; internal_error on read failure", body = V1Error),
+        (status = 200, description = "Header object, with every header id known at its height (best chain first)", body = AtHeight<V1Header>),
+        (status = 400, description = "Neither a header id nor a height", body = V1Error),
+        (status = 404, description = "No header with that id or at that height", body = V1Error),
+        (status = 500, description = "Internal read failure (internal_error)", body = V1Error),
         (status = 503, description = "Chain reader unavailable; overloaded (Retry-After: 1) or shutting_down", body = V1Error),
         (status = 504, description = "Read timed out (timeout)", body = V1Error),
     ),
@@ -423,116 +470,39 @@ pub async fn header_by_id(State(state): State<V1State>, Path(id): Path<String>) 
         Ok(c) => c.clone(),
         Err(e) => return *e,
     };
-    if !valid_modifier_id(&id) {
-        return invalid_hex();
-    }
-    state
-        .blocking
-        .clone()
-        .run(ReadLane::Point, move || match chain.try_header_by_id(&id) {
-            Ok(Some(h)) => Json(header_from_scala(state.network, &h)).into_response(),
-            Ok(None) => header_not_found(),
-            Err(error) => chain_read_failed(error),
-        })
-        .await
-}
-
-/// `GET /api/v1/chain/headers/at-height/{height}` — every header known at a
-/// height, replaced forks included. The first is on the best header chain,
-/// except above its tip (single-page collection).
-#[utoipa::path(
-    get, path = "/api/v1/chain/headers/at-height/{height}", tag = "chain",
-    params(("height" = u32, Path, description = "Block height")),
-    responses(
-        (status = 200, description = "Header objects at height (single page)", body = Collection<V1Header>),
-        (status = 400, description = "Height is not a non-negative integer", body = V1Error),
-        (status = 500, description = "Stored chain record could not be serialised; internal_error on read failure", body = V1Error),
-        (status = 503, description = "Chain reader unavailable; overloaded (Retry-After: 1) or shutting_down", body = V1Error),
-        (status = 504, description = "Read timed out (timeout)", body = V1Error),
-    ),
-)]
-pub async fn headers_at_height(
-    State(state): State<V1State>,
-    Path(height): Path<String>,
-) -> Response {
-    let chain = match state.chain() {
-        Ok(c) => c.clone(),
-        Err(e) => return *e,
-    };
-    let height = match parse_height(&height) {
-        Ok(h) => h,
+    let named = match BlockRef::parse(id) {
+        Ok(named) => named,
         Err(e) => return *e,
     };
     state
         .blocking
         .clone()
         .run(ReadLane::Point, move || {
-            let ids = match chain.try_header_ids_at_height(height) {
-                Ok(ids) => ids,
-                Err(error) => return chain_read_failed(error),
+            let id = match header_id_of(chain.as_ref(), &named, header_not_found) {
+                Ok(id) => id,
+                Err(e) => return *e,
             };
-            let mut items = Vec::new();
-            for id in &ids {
-                match chain.try_header_by_id(id) {
-                    Ok(Some(header)) => items.push(header_from_scala(state.network, &header)),
-                    Ok(None) => {}
-                    Err(error) => return chain_read_failed(error),
-                }
-            }
-            Json(Collection::single_page(items)).into_response()
-        })
-        .await
-}
-
-// ----- chain/modifiers + proofs ------------------------------------------
-
-/// `GET /api/v1/chain/modifiers/{modifier_id}` — generic-by-id lookup across
-/// headers + the three non-header block sections, tagged with an explicit
-/// `kind` discriminant.
-#[utoipa::path(
-    get, path = "/api/v1/chain/modifiers/{modifier_id}", tag = "chain",
-    params(("modifier_id" = String, Path, description = "64-char lowercase hex modifier id")),
-    responses(
-        (status = 200, description = "The modifier, tagged by kind", body = V1Modifier),
-        (status = 400, description = "Malformed modifier id", body = V1Error),
-        (status = 404, description = "No modifier with that id (block_not_found)", body = V1Error),
-        (status = 500, description = "Stored chain record could not be serialised; internal_error on read failure", body = V1Error),
-        (status = 503, description = "Chain reader unavailable; overloaded (Retry-After: 1) or shutting_down", body = V1Error),
-        (status = 504, description = "Read timed out (timeout)", body = V1Error),
-    ),
-)]
-pub async fn modifier_by_id(State(state): State<V1State>, Path(id): Path<String>) -> Response {
-    let chain = match state.chain() {
-        Ok(c) => c.clone(),
-        Err(e) => return *e,
-    };
-    if !valid_modifier_id(&id) {
-        return invalid_hex();
-    }
-    state
-        .blocking
-        .clone()
-        .run(ReadLane::Point, move || {
-            let tip = state.read.sync().best_full_block_height;
-            match chain.try_modifier_by_id(&id) {
-                Ok(Some(section)) => {
-                    Json(modifier_from_scala(state.network, &section, tip)).into_response()
-                }
-                // No `modifier_not_found` in the canonical enum; a missing block-graph
-                // object answers `block_not_found`.
-                Ok(None) => block_not_found(),
+            match chain.try_header_by_id(&id) {
+                Ok(Some(h)) => at_height(
+                    chain.as_ref(),
+                    h.height,
+                    header_from_scala(state.network, &h),
+                ),
+                Ok(None) => header_not_found(),
                 Err(error) => chain_read_failed(error),
             }
         })
         .await
 }
 
+// ----- chain/proofs ----------------------------------------------------
+
 /// `GET /api/v1/chain/proofs/{header_id}` — the block's AD-proofs section.
 /// Distinguishes "block unknown" (`block_not_found`) from "block known, proof
 /// section absent / pruned" (`ad_proofs_unavailable`).
 #[utoipa::path(
     get, path = "/api/v1/chain/proofs/{header_id}", tag = "chain",
-    params(("header_id" = String, Path, description = "64-char lowercase hex header id")),
+    params(("header_id" = String, Path, description = "64-char lowercase hex header id, or a block height on the best chain")),
     responses(
         (status = 200, description = "AD-proofs section", body = V1BlockAdProofs),
         (status = 400, description = "Malformed header id", body = V1Error),
@@ -547,13 +517,18 @@ pub async fn block_ad_proofs(State(state): State<V1State>, Path(id): Path<String
         Ok(c) => c.clone(),
         Err(e) => return *e,
     };
-    if !valid_modifier_id(&id) {
-        return invalid_hex();
-    }
+    let named = match BlockRef::parse(id) {
+        Ok(named) => named,
+        Err(e) => return *e,
+    };
     state
         .blocking
         .clone()
         .run(ReadLane::Point, move || {
+            let id = match header_id_of(chain.as_ref(), &named, block_not_found) {
+                Ok(id) => id,
+                Err(e) => return *e,
+            };
             match chain.try_full_block_by_id(&id) {
                 Ok(Some(fb)) => match fb.ad_proofs {
                     Some(p) => Json(V1BlockAdProofs {
@@ -581,7 +556,7 @@ pub async fn block_ad_proofs(State(state): State<V1State>, Path(id): Path<String
 #[utoipa::path(
     get, path = "/api/v1/chain/proofs/{header_id}/transactions/{tx_id}", tag = "chain",
     params(
-        ("header_id" = String, Path, description = "64-char lowercase hex header id"),
+        ("header_id" = String, Path, description = "64-char lowercase hex header id, or a block height on the best chain"),
         ("tx_id" = String, Path, description = "64-char lowercase hex transaction id"),
     ),
     responses(
@@ -598,28 +573,13 @@ pub async fn proof_for_tx(
     Path((header_id, tx_id)): Path<(String, String)>,
 ) -> Response {
     let chain = match state.chain() {
-        Ok(c) => c,
+        Ok(c) => c.clone(),
         Err(e) => return *e,
     };
-    merkle_membership_proof(&state.blocking, chain.clone(), header_id, tx_id).await
-}
-
-/// Shared Merkle membership-proof core (Overlap O2): the ONE implementation
-/// behind both `chain/proofs/{header_id}/transactions/{tx_id}` (path params,
-/// [`proof_for_tx`]) and `light/membership-proof` (query params,
-/// [`super::light::membership_proof`]). Identical proof semantics — wraps
-/// [`NodeChainQuery::try_proof_for_tx`](crate::compat::NodeChainQuery::try_proof_for_tx),
-/// validating both ids and mapping the `None` return (header unknown OR tx not
-/// in that block) to the honest `tx_not_in_block` 404.
-pub(super) async fn merkle_membership_proof(
-    blocking: &crate::v1::BlockingReads,
-    chain: std::sync::Arc<dyn crate::compat::NodeChainQuery>,
-    header_id: String,
-    tx_id: String,
-) -> Response {
-    if !valid_modifier_id(&header_id) {
-        return invalid_hex();
-    }
+    let named = match BlockRef::parse(header_id) {
+        Ok(named) => named,
+        Err(e) => return *e,
+    };
     if !valid_modifier_id(&tx_id) {
         return v1_error(
             Reason::InvalidTxId,
@@ -627,8 +587,13 @@ pub(super) async fn merkle_membership_proof(
             "supply an unprefixed lowercase hex transaction id",
         );
     }
-    blocking
+    state
+        .blocking
         .run(ReadLane::Point, move || {
+            let header_id = match header_id_of(chain.as_ref(), &named, block_not_found) {
+                Ok(id) => id,
+                Err(e) => return *e,
+            };
             match chain.try_proof_for_tx(&header_id, &tx_id) {
                 Ok(Some(mp)) => {
                     let levels = mp

@@ -1,8 +1,8 @@
-//! `/api/v1/identity` schema regression guard.
+//! `/api/v1/node/info` schema regression guard.
 //!
 //! Tripwire for the deliberate `submission_enabled` field removal
 //! that landed alongside the `[api] enable_submission` gate removal.
-//! Asserts the field is absent from `/api/v1/identity`; any silent
+//! Asserts the field is absent from `/api/v1/node/info`; any silent
 //! re-introduction via merge or copy-paste flips this test red.
 //!
 //! Drives the router via `tower::ServiceExt::oneshot` against the same
@@ -126,7 +126,7 @@ async fn get_identity() -> (StatusCode, serde_json::Value) {
         .oneshot(
             Request::builder()
                 .method(Method::GET)
-                .uri("/api/v1/identity")
+                .uri("/api/v1/node/info")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -146,7 +146,7 @@ async fn identity_returns_200_with_object_body() {
     assert_eq!(status, StatusCode::OK);
     assert!(
         body.is_object(),
-        "/api/v1/identity body must be a JSON object, got {body}",
+        "/api/v1/node/info body must be a JSON object, got {body}",
     );
 }
 
@@ -164,7 +164,7 @@ async fn submission_enabled_field_is_absent_post_gate_removal() {
     let obj = body.as_object().expect("identity body is an object");
     assert!(
         !obj.contains_key("submission_enabled"),
-        "`submission_enabled` must not be present in /api/v1/identity \
+        "`submission_enabled` must not be present in /api/v1/node/info \
          after gate removal. Re-introducing this field is a breaking \
          schema delta. body keys = {:?}",
         obj.keys().collect::<Vec<_>>(),

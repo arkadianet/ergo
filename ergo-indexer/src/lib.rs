@@ -67,8 +67,8 @@ pub use task::{
 };
 
 pub use ergo_indexer_types::{
-    BalanceDto, BoxId, HeaderId, IndexedBlockDto, IndexedBoxDto, IndexedErgoBox,
+    BalanceDto, BoxId, BoxOwner, HeaderId, IndexedBlockDto, IndexedBoxDto, IndexedErgoBox,
     IndexedErgoTransaction, IndexedTokenDto, IndexedTxDto, IndexerHaltReason, IndexerHealthDto,
-    IndexerQuery, IndexerStatus, Page, SortDir, StorageRentEligibleDto, TemplateHash, TokenId,
-    TreeHash, TxId,
+    IndexerQuery, IndexerStatus, Page, Slice, SortDir, StorageRentEligibleDto, TemplateHash,
+    TokenId, TreeHash, TxId,
 };

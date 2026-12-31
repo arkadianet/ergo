@@ -107,13 +107,13 @@ returns `Cache-Control: no-store`. It does not read arbitrary files. Query:
 
 - `limit`: 1–500, default 256; records are oldest first.
 - `since`: exclusive decimal sequence cursor, default 0. A nonzero cursor must
-  include `session` from the previous response. Sequence values in JSON are
+  include `session` set to the `session_id` of the previous response. Sequence values in JSON are
   decimal strings, preserving exact values in JavaScript.
-- Continue from **`nextSeq`**, not `latestSeq`, while `hasMore` is true.
+- Continue from **`next_seq`**, not `latest_seq`, while `has_more` is true.
 - A session mismatch or future cursor sets `reset` and starts from the retained
   beginning. `gap` means records requested by the cursor were evicted.
-- `oldestSeq`, `retained`, `capacity`, `byteCapacity` describe retention;
-  `droppedTotal` counts capture losses due to contention. An unavailable/busy
+- `oldest_seq`, `retained`, `capacity`, `byte_capacity` describe retention;
+  `dropped_total` counts capture losses due to contention. An unavailable/busy
   capture buffer returns 503, never a fabricated empty successful history.
 
 The capture path does not wait on readers or perform disk I/O. Successful status

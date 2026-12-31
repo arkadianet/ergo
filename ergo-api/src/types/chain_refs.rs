@@ -47,8 +47,8 @@ pub struct ApiFullBlockRef {
 }
 
 /// One recent full block for the dashboard cockpit's "recent blocks" list,
-/// backing `GET /api/v1/blocks/recent` (newest-first). The list reflects the
-/// committed full-block chain and may briefly trail `/api/v1/tip` during the
+/// backing `GET /api/v1/chain/blocks` (newest-first). The list reflects the
+/// committed full-block chain and may briefly trail `/api/v1/node/sync` during the
 /// async-persist window (see the endpoint description). `size_bytes` sums the
 /// on-disk section byte lengths — header + blockTransactions + extension,
 /// plus adProofs when the node retains it (adProofs is optional in UTXO
@@ -99,31 +99,7 @@ pub struct ApiBlockFeeObservation {
     pub median_fee_per_byte_nano_erg: Option<u64>,
 }
 
-/// One sample in the difficulty time series returned by
-/// `GET /api/v1/difficulty/history`: the network difficulty observed at a
-/// block height, alongside that block's timestamp.
-///
-/// `difficulty` is the decoded decimal value as a string — at mainnet
-/// scale it exceeds `u64`, so a JSON number would silently lose precision
-/// in javascript consumers. `n_bits` is deliberately omitted: it is the
-/// compact encoding of this same value, so it would be a lossy duplicate.
-/// Consumers read `difficulty` directly.
-#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
-pub struct ApiDifficultyPoint {
-    pub height: u32,
-    pub timestamp_unix_ms: u64,
-    pub difficulty: String,
-}
-
-/// Ascending-by-height difficulty series for `GET
-/// /api/v1/difficulty/history`. Oldest point first so a consumer can plot
-/// it left-to-right without re-sorting.
-#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
-pub struct ApiDifficultySeries {
-    pub points: Vec<ApiDifficultyPoint>,
-}
-
-/// One miner's aggregate over the `minerStats` window.
+/// One miner's aggregate over the `miner-stats` window.
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
 pub struct ApiMinerStat {
     /// Miner public key (33-byte compressed point, hex) from the folded
@@ -139,7 +115,7 @@ pub struct ApiMinerStat {
     pub last_height: u32,
 }
 
-/// Response of `GET /api/v1/mining/minerStats` — the network mining
+/// Response of `GET /api/v1/mining/miner-stats` — the network mining
 /// landscape over the last `window` headers of the canonical chain.
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
 pub struct ApiMinerStats {

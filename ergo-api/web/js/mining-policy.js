@@ -41,7 +41,7 @@ export async function policyRequest(method = 'GET', policy = null) {
   if (!key) return { ok: false, detail: 'Authorize with your node API key to manage block contents.' };
   try {
     const response = await fetch('/api/v1/mining/policy', {
-      method, cache: 'no-store',
+      method, cache: 'no-store', redirect: 'error',
       headers: { api_key: key, 'content-type': 'application/json' },
       ...(policy ? { body: JSON.stringify(policy) } : {}),
       signal: AbortSignal.timeout(12000),

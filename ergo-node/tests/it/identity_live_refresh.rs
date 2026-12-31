@@ -1,4 +1,4 @@
-//! `/api/v1/identity` live-refresh integration test.
+//! `/api/v1/node/info` live-refresh integration test.
 //!
 //! Builds a real `StateStore`, a real `IdentitySlot`, drives the
 //! `rebuild_and_publish_identity` path the action loop calls on

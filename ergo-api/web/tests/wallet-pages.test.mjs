@@ -6,7 +6,7 @@ globalThis.sessionStorage = { getItem: () => null, removeItem() {} };
 const { sealedWalletStatus } = await import('../js/wallet.js');
 
 test('a sealed wallet daemon is shown as an initialized, locked wallet', () => {
-  const sealed = sealedWalletStatus({ ok: false, status: 503, data: { reason: 'wallet_sealed', detail: 'unseal or unlock the wallet first' }, reason: 'wallet_sealed' });
+  const sealed = sealedWalletStatus({ ok: true, status: 200, data: { isInitialized: true, isUnlocked: false, changeAddress: '', walletHeight: 0, error: '', sealed: true }, reason: null });
   assert.equal(sealed.isInitialized, true);
   assert.equal(sealed.isUnlocked, false);
   assert.match(sealed.error, /wallet password/);
@@ -16,7 +16,8 @@ test('other failures stay unavailable', () => {
   for (const res of [
     { ok: false, status: 503, data: { reason: 'node_unavailable' }, reason: 'node_unavailable' },
     { ok: false, status: 503, data: null, reason: null },
-    { ok: false, status: 500, data: { reason: 'wallet_sealed' }, reason: 'wallet_sealed' },
+    { ok: false, status: 503, data: { reason: 'service.unavailable', code: 'wallet_sealed' }, reason: 'wallet_sealed' },
+    { ok: true, status: 200, data: { isInitialized: true, isUnlocked: false }, reason: null },
     { ok: false, status: 0, data: null, reason: 'request-failed' },
   ]) assert.equal(sealedWalletStatus(res), null);
 });

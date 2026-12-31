@@ -871,7 +871,7 @@ async fn run_inner_with_backend(
     let (peer_connect_tx, peer_connect_rx) = mpsc::channel::<std::net::SocketAddr>(16);
     let (peer_control_tx, peer_control_rx) =
         mpsc::channel::<crate::runtime_control::PeerControlRequest>(16);
-    // Operator POST /api/v1/votes -> action-loop "rebuild the mining candidate
+    // Operator POST /api/v1/voting/operator-votes -> action-loop "rebuild the mining candidate
     // now" signal. Rare, fire-and-forget, coalescing (each rebuild reads the
     // latest targets), so a tiny bound is plenty.
     let (votes_changed_tx, votes_changed_rx) = mpsc::channel::<()>(8);

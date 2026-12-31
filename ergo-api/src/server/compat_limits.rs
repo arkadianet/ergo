@@ -99,9 +99,11 @@ fn plan(route: &str, params: &Params, header_tip: impl FnOnce() -> u32) -> Plan 
             by_ids(ROWS_PER_BLOCK, ReadLane::Scan)
         }
         "/blockchain/tokens" | "/utxo/withPool/byIds" => by_ids(1, ReadLane::Point),
+        // The path to a box and its bytes, both in hex.
+        "/utxo/getBoxesBinaryProof" => by_ids(2, ReadLane::Scan),
         "/blocks/{header_id}"
         | "/blocks/{header_id}/transactions"
-        | "/blocks/modifier/{modifier_id}" => plan(HeavyRead, 0, None),
+        | "/blocks/modifier/{modifier_id}" => plan(HeavyRead, 0, Some(ReadLane::Point)),
         "/nipopow/proof/{m}/{k}" | "/nipopow/proof/{m}/{k}/{header_id}" => plan(
             HeavyRead,
             params.number("m").unwrap_or(0).clamp(0, 1_000) as u64 * 50,
@@ -113,7 +115,7 @@ fn plan(route: &str, params: &Params, header_tip: impl FnOnce() -> u32) -> Plan 
         | "/transactions/checkBytes"
         | "/script/p2sAddress"
         | "/script/p2shAddress" => plan(Compute, 0, None),
-        "/transactions/unconfirmed" => plan(HeavyRead, params.rows(50), None),
+        "/transactions/unconfirmed" => scan(params.rows(50)),
         "/transactions/unconfirmed/transactionIds"
         | "/transactions/unconfirmed/byTransactionIds"
         | "/transactions/unconfirmed/byErgoTree"
@@ -123,10 +125,10 @@ fn plan(route: &str, params: &Params, header_tip: impl FnOnce() -> u32) -> Plan 
         // Each reads the outputs of the whole pool.
         | "/transactions/unconfirmed/outputs/byErgoTree"
         | "/transactions/unconfirmed/outputs/byTokenId/{token_id}"
-        | "/transactions/unconfirmed/outputs/byRegisters" => plan(HeavyRead, 0, None),
+        | "/transactions/unconfirmed/outputs/byRegisters" => scan(0),
+        "/transactions/getFee" | "/transactions/waitTime" | "/transactions/poolHistogram" => point,
         "/blockchain/block/byHeaderId/{header_id}" => scan(ROWS_PER_BLOCK),
         "/blockchain/indexedHeight" | "/api/v1/indexer/status" => plan(CheapRead, 0, None),
-        "/api/v1/transactions/{tx_id}/detail" => point,
         _ if route.starts_with("/blockchain/storageRent/") => scan(params.rows(100)),
         _ if route.starts_with("/blockchain/transaction/byAddress") => {
             scan(params.rows(5) * ROWS_PER_TX)
@@ -140,7 +142,13 @@ fn plan(route: &str, params: &Params, header_tip: impl FnOnce() -> u32) -> Plan 
         {
             scan(params.rows(5))
         }
-        _ if route.starts_with("/blockchain/") => point,
+        // Lookups in the index, the chain and the state.
+        _ if route.starts_with("/blockchain/")
+            || route.starts_with("/blocks/")
+            || route.starts_with("/utxo/") =>
+        {
+            point
+        }
         _ => plan(CheapRead, 0, None),
     }
 }
@@ -348,7 +356,9 @@ mod tests {
             "/transactions/unconfirmed/outputs/byTokenId/{token_id}",
             "/transactions/unconfirmed/outputs/byRegisters",
         ] {
-            assert_eq!(plan_for(route, &[]).class, RouteClass::HeavyRead, "{route}");
+            let plan = plan_for(route, &[]);
+            assert_eq!(plan.class, RouteClass::HeavyRead, "{route}");
+            assert!(matches!(plan.lane, Some(ReadLane::Scan)), "{route}");
         }
         let one = plan_for("/transactions/unconfirmed/outputs/byBoxId/{box_id}", &[]);
         assert_eq!(one.class, RouteClass::CheapRead);
@@ -356,10 +366,23 @@ mod tests {
 
     #[test]
     fn constant_work_reads_are_cheap() {
-        for route in ["/info", "/peers/all", "/blocks/at/{height}", "/utils/seed"] {
+        for route in ["/info", "/peers/all", "/utils/seed"] {
             let plan = plan_for(route, &[]);
             assert_eq!((plan.class, plan.rows), (RouteClass::CheapRead, 0));
             assert!(plan.lane.is_none(), "{route}");
+        }
+        // What reads the database does so on a blocking thread, cheap or not.
+        for route in [
+            "/blocks/at/{height}",
+            "/blocks/{header_id}",
+            "/blocks/{header_id}/transactions",
+            "/blocks/{header_id}/proofFor/{tx_id}",
+            "/blocks/modifier/{modifier_id}",
+            "/utxo/byId/{box_id}",
+            "/transactions/getFee",
+        ] {
+            let plan = plan_for(route, &[]);
+            assert!(matches!(plan.lane, Some(ReadLane::Point)), "{route}");
         }
         let lookup = plan_for("/blockchain/box/byId/{box_id}", &[("box_id", "ab")]);
         assert_eq!(lookup.class, RouteClass::CheapRead);
@@ -512,6 +535,14 @@ mod tests {
         assert_eq!(text(first).await, "600");
         let second = call(&app, REMOTE, post()).await;
         assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[test]
+    fn a_box_proof_costs_by_the_ids_it_proves() {
+        let plan = plan_for("/utxo/getBoxesBinaryProof", &[]);
+        assert_eq!(plan.class, RouteClass::HeavyRead);
+        assert_eq!(plan.rows_per_body_id, 2);
+        assert!(matches!(plan.lane, Some(ReadLane::Scan)));
     }
 
     #[tokio::test]

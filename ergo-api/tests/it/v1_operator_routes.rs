@@ -365,7 +365,8 @@ fn app_changing_network(joins: bool) -> Router {
 }
 
 async fn network_page(app: &Router, route: &str, cursor: Option<&str>) -> serde_json::Value {
-    let mut uri = format!("/api/v1/network/{route}?limit=2");
+    let join = if route.contains('?') { '&' } else { '?' };
+    let mut uri = format!("/api/v1/network/{route}{join}limit=2");
     if let Some(cursor) = cursor {
         uri.push_str(&format!("&cursor={cursor}"));
     }
@@ -394,7 +395,7 @@ async fn assert_network_pages(route: &str, joins: bool) {
     }
     let expected: Vec<_> = (2..=6)
         .map(|i| {
-            if route == "blacklisted" {
+            if route.ends_with("blacklisted") {
                 format!("10.0.0.{i}")
             } else {
                 format!("10.0.0.{i}:9030")
@@ -597,30 +598,92 @@ async fn node_info_t0_bare_snake_case() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(v["agent_name"], "ergo-rust");
     assert_eq!(v["version"], "0.9.1");
+    // What the identity and version addresses answered.
+    assert!(v["mode"].is_string());
+    assert!(v["mining"].is_boolean());
+    assert!(v["activated_protocol_version"].is_number());
+}
+
+/// Changes with every read, so an answer has to ask it for a pinned state.
+struct Moving;
+impl NodeReadState for Moving {
+    fn pinned(&self) -> Option<Arc<dyn NodeReadState>> {
+        Some(Arc::new(StubRead))
+    }
+    fn info(&self) -> ApiInfo {
+        unreachable!()
+    }
+    fn status(&self) -> ApiStatus {
+        unreachable!()
+    }
+    fn tip(&self) -> ApiTip {
+        unreachable!()
+    }
+    fn sync(&self) -> ApiSyncStatus {
+        unreachable!()
+    }
+    fn peers(&self) -> Vec<ApiPeer> {
+        unreachable!()
+    }
+    fn mempool_summary(&self) -> ApiMempoolSummary {
+        unreachable!()
+    }
+    fn mempool_transactions(&self) -> ApiMempoolTransactions {
+        unreachable!()
+    }
+    fn mempool_transaction(&self, _tx_id_hex: &str) -> Option<ApiMempoolTransaction> {
+        unreachable!()
+    }
+    fn health(&self) -> ApiHealth {
+        unreachable!()
+    }
 }
 
 #[tokio::test]
-async fn node_version_t0_composed() {
-    let (status, v) = send(
-        app_full(default_auth()),
-        req(Method::GET, "/api/v1/node/version", None, None, None),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(v["software_version"], "0.9.1");
-    assert_eq!(v["api_versions"][0], "v1");
-    assert_eq!(v["activated_protocol_version"], 3);
+async fn an_answer_of_several_reads_is_of_one_state() {
+    let state = OperatorState {
+        blocking: ergo_api::v1::BlockingReads::new(Default::default()).unwrap(),
+        read: Arc::new(Moving),
+        chain: Some(Arc::new(StubChain)),
+        admin: None,
+        mining: None,
+        private_queue: None,
+        network: NetworkPrefix::Mainnet,
+    };
+    let app = operator_router(
+        state,
+        ergo_api::v1::Governor::new(Default::default()).unwrap(),
+        default_auth(),
+    );
+    for uri in ["/api/v1/node/sync", "/api/v1/node/info"] {
+        let (status, _) = send(app.clone(), req(Method::GET, uri, None, None, None)).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+    }
 }
 
 #[tokio::test]
-async fn node_health_t0_dual_status_ok() {
+async fn node_sync_answers_status_tips_progress_and_position_together() {
     let (status, v) = send(
         app_full(default_auth()),
-        req(Method::GET, "/api/v1/node/health", None, None, None),
+        req(Method::GET, "/api/v1/node/sync", None, None, None),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(v["status"], "ok");
+    for field in [
+        "sync_state",
+        "peer_count",
+        "best_header_height",
+        "headers_ahead_of_full_blocks",
+        "headers_chain_synced",
+        "download_window",
+        "pending_blocks",
+        "recovery_done",
+    ] {
+        assert!(!v[field].is_null(), "{field}: {v}");
+    }
+    assert!(v["best_header"]["header_id"].is_string());
+    assert!(v["best_full_block"]["state_root_avl"].is_string());
+    assert!(v["chain_position"]["status"].is_string());
 }
 
 #[tokio::test]
@@ -634,57 +697,43 @@ async fn network_peers_t0_collection_envelope() {
     assert_eq!(v["items"].as_array().unwrap().len(), 2);
     assert_eq!(v["page"]["has_more"], false);
     assert!(v["page"]["next_cursor"].is_null());
+    for counter in ["requested", "received", "failed"] {
+        assert!(v["meta"]["modifiers"][counter].is_number(), "{counter}");
+    }
 }
 
 #[tokio::test]
-async fn network_connected_t0_filters_active_only() {
-    let (status, v) = send(
-        app_full(default_auth()),
-        req(Method::GET, "/api/v1/network/connected", None, None, None),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let items = v["items"].as_array().unwrap();
-    assert_eq!(items.len(), 1);
-    assert_eq!(items[0]["state"], "active");
-}
-
-#[tokio::test]
-async fn network_blacklisted_t0_cleans_java_addr_form() {
-    let (status, v) = send(
-        app_full(default_auth()),
-        req(Method::GET, "/api/v1/network/blacklisted", None, None, None),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let items = v["items"].as_array().unwrap();
-    assert_eq!(items[0]["addr"], "1.2.3.4:9030");
-    assert_eq!(items[1]["addr"], "5.6.7.8:9030");
-}
-
-#[tokio::test]
-async fn network_sync_info_t0_reshape() {
-    let (status, v) = send(
-        app_full(default_auth()),
-        req(Method::GET, "/api/v1/network/sync-info", None, None, None),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(v["items"][0]["peer_height"], 100);
-    assert_eq!(v["items"][0]["status"], "younger");
-}
-
-#[tokio::test]
-async fn network_track_info_t0_bare_object() {
-    let (status, v) = send(
-        app_full(default_auth()),
-        req(Method::GET, "/api/v1/network/track-info", None, None, None),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(v["num_requested"], 5);
-    assert_eq!(v["num_received"], 3);
-    assert_eq!(v["num_failed"], 1);
+async fn network_peers_state_selects_the_rows_with_that_state() {
+    let page = |query: &'static str| async move {
+        let uri = format!("/api/v1/network/peers?{query}");
+        send(
+            app_full(default_auth()),
+            req(Method::GET, &uri, None, None, None),
+        )
+        .await
+    };
+    let (_, active) = page("state=active").await;
+    let rows = active["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["state"], "active");
+    let (_, banned) = page("state=blacklisted").await;
+    let rows = banned["items"].as_array().unwrap();
+    assert!(!rows.is_empty());
+    for row in rows {
+        assert_eq!(row["state"], "blacklisted");
+        assert!(!row["addr"].as_str().unwrap().contains('/'));
+    }
+    let (status, refused) = page("state=connected").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(refused["error"]["reason"], "invalid_params");
+    // A cursor belongs to the filter it was issued for.
+    let app = app_changing_network(false);
+    let first = network_page(&app, "peers", None).await;
+    let cursor = first["page"]["next_cursor"].as_str().unwrap();
+    let uri = format!("/api/v1/network/peers?state=active&cursor={cursor}");
+    let (status, refused) = send(app, req(Method::GET, &uri, None, None, None)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(refused["error"]["reason"], "invalid_cursor");
 }
 
 #[tokio::test]
@@ -774,39 +823,23 @@ async fn voting_history_t0_snake_case() {
 }
 
 #[tokio::test]
-async fn network_sync_info_reordered_snapshot_pages_without_duplicates() {
-    assert_network_pages("sync-info", false).await;
-}
-
-#[tokio::test]
 async fn network_peers_reordered_snapshot_pages_without_duplicates() {
     assert_network_pages("peers", false).await;
 }
 
 #[tokio::test]
-async fn network_connected_reordered_snapshot_pages_without_duplicates() {
-    assert_network_pages("connected", false).await;
+async fn network_active_reordered_snapshot_pages_without_duplicates() {
+    assert_network_pages("peers?state=active", false).await;
 }
 
 #[tokio::test]
 async fn network_blacklisted_reordered_snapshot_pages_without_duplicates() {
-    assert_network_pages("blacklisted", false).await;
+    assert_network_pages("peers?state=blacklisted", false).await;
 }
 
 #[tokio::test]
 async fn network_peers_peer_joins_before_cursor_does_not_duplicate() {
     assert_network_pages("peers", true).await;
-}
-
-#[tokio::test]
-async fn network_peers_cursor_replayed_on_sync_info_is_invalid_cursor() {
-    let app = app_changing_network(false);
-    let page = network_page(&app, "peers", None).await;
-    let cursor = page["page"]["next_cursor"].as_str().unwrap();
-    let uri = format!("/api/v1/network/sync-info?limit=2&cursor={cursor}");
-    let (status, body) = send(app, req(Method::GET, &uri, None, None, None)).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"]["reason"], "invalid_cursor");
 }
 
 #[tokio::test]
@@ -931,6 +964,7 @@ async fn mining_reward_address_t1_fresh_snake_case_dto() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(v["reward_address"], "9hAddr");
+    assert!(v["reward_pubkey"].is_string());
 }
 
 #[tokio::test]
@@ -1182,17 +1216,6 @@ async fn node_config_get_t1_seam_deferred_route_unavailable() {
 }
 
 #[tokio::test]
-async fn voting_candidate_t0_seam_deferred_route_unavailable() {
-    let (status, v) = send(
-        app_full(default_auth()),
-        req(Method::GET, "/api/v1/voting/candidate", None, None, None),
-    )
-    .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(v["error"]["reason"], "route_unavailable");
-}
-
-#[tokio::test]
 async fn probes_survive_exhausted_public_ip_budget() {
     let app = app_full(default_auth());
     for _ in 0..45 {
@@ -1211,7 +1234,7 @@ async fn probes_survive_exhausted_public_ip_budget() {
         .0,
         StatusCode::TOO_MANY_REQUESTS
     );
-    for name in ["startup", "liveness", "readiness"] {
+    for name in ["liveness", "readiness"] {
         let (status, _) = send(
             app.clone(),
             req(

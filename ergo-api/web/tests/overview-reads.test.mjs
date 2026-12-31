@@ -10,10 +10,8 @@ function page({ asked = [], rent = [], rentBlocked = 'blocked', ...globals } = {
     createChannelSub: () => ({ start() {}, stop() {} }),
     rentAccess: () => rentBlocked,
     api: {
-      identity: note('identity', { mining: false }),
-      tip: note('tip', { best_full_block: { height: 10, header_id: 'aa' } }),
       recentBlocks: note('recent', []),
-      chainPosition: note('position', {}), sync: note('sync', {}), host: note('host', {}),
+      sync: note('sync', { best_full_block: { height: 10, header_id: 'aa' } }), info: note('info', { mining: false }), host: note('host', {}),
       indexedHeight: note('index', null), indexerStatus: note('health', null), mempoolSummary: note('mempool', {}),
     },
     ...globals,
@@ -28,10 +26,10 @@ test('a reorg that leaves the height alone is read again', async () => {
   await run('onSlow()');
   await run('onSlow()');
   const reads = (name) => asked.filter((one) => one === name).length;
-  assert.deepEqual([reads('tip'), reads('recent')], [1, 1]);
+  assert.deepEqual([reads('sync'), reads('recent')], [1, 1]);
   run('onFast({ status, info: {} })', { status: status(4) });
   await run('onSlow()');
-  assert.deepEqual([reads('tip'), reads('recent')], [2, 2]);
+  assert.deepEqual([reads('sync'), reads('recent')], [2, 2]);
   assert.deepEqual(rent.map((context) => context.reorgs), [3, 3, 4]);
 });
 
@@ -41,7 +39,7 @@ test('settings of the node are read again after a restart, and only then', async
   const slow = async (started) => {
     run('onFast({ status: { best_full_block_height: 10 }, info })', { info: { started_at_unix_ms: started } });
     await run('onSlow()');
-    return asked.filter((one) => one === 'identity').length;
+    return asked.filter((one) => one === 'info').length;
   };
   assert.deepEqual([await slow(1000), await slow(1000), await slow(2000), await slow(2000)], [1, 1, 2, 2]);
 });

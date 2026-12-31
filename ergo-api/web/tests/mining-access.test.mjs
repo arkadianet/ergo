@@ -8,7 +8,8 @@ const { api } = await import('../js/api-client.js');
 
 function answer(status, body) {
   const asked = [];
-  globalThis.fetch = async (path) => { asked.push(path); return new Response(JSON.stringify(body), { status }); };
+  // A refused key makes auth.js ask its probe routes; only the reads count here.
+  globalThis.fetch = async (path) => { if (!/^\/(wallet\/status|api\/v1\/)/.test(path)) asked.push(path); return new Response(JSON.stringify(body), { status }); };
   return asked;
 }
 

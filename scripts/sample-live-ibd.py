@@ -72,7 +72,7 @@ def main():
     with (args.output_dir / 'samples.jsonl').open('w') as stream:
         while True:
             info = json.loads(fetch(args.url, '/info'))
-            sync = json.loads(fetch(args.url, '/api/v1/sync'))
+            sync = json.loads(fetch(args.url, '/api/v1/node/sync'))
             metrics = {}
             for line in fetch(args.url, '/metrics').splitlines():
                 if line and not line.startswith('#') and '{' not in line:

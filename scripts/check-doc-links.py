@@ -243,7 +243,45 @@ def check_repository(root: Path) -> tuple[list[Problem], int]:
             problems.append(Problem(source, 1, source))
             continue
         problems.extend(check_file(root, source, path.read_text(encoding="utf-8")))
+    problems.extend(check_removed_addresses(root, [name for name in tracked if name and (root / name).is_file()]))
     return problems, checked
+
+
+REMOVED_ROW = re.compile(r"^\| `(?:(?:GET|POST|PUT|PATCH|DELETE) )?(/[^`]+)` \|", re.MULTILINE)
+PATH_TOKEN = re.compile(r"/api/v1/[A-Za-z0-9_\-/{}:]*[A-Za-z0-9_}]")
+REMOVED_ALLOWED = {"docs/native-api.md", "CHANGELOG.md"}
+
+
+def shape(path: str) -> str:
+    return re.sub(r"\{[^}]*\}|:[A-Za-z_]+", "{}", path.rstrip("/"))
+
+
+def removed_addresses(root: Path) -> set[str]:
+    """`/api/v1` addresses of the migration table that no route answers now."""
+    table = (root / "docs/native-api.md").read_text(encoding="utf-8")
+    table = table.split("## Addresses that changed in 0.19.0", 1)[-1]
+    spec = (root / "ergo-api/tests/fixtures/openapi_native.yaml").read_text(encoding="utf-8")
+    live = {shape(p) for p in re.findall(r"^  (/\S+):$", spec, re.MULTILINE)}
+    live |= {shape(p) for p in re.findall(r'"(/api/v1/[^"]+)"', (root / "ergo-api/src/auth/scopes.rs").read_text(encoding="utf-8"))}
+    return {shape("/api/v1" + old) for old in REMOVED_ROW.findall(table)} - live
+
+
+def check_removed_addresses(root: Path, files: list[str]) -> list[Problem]:
+    """Name no removed address outside the migration table and the changelog."""
+    if not all((root / name).is_file() for name in ("docs/native-api.md", "ergo-api/tests/fixtures/openapi_native.yaml", "ergo-api/src/auth/scopes.rs")):
+        return []  # not this repository (a test fixture)
+    removed = removed_addresses(root)
+    problems = []
+    for name in files:
+        if name in REMOVED_ALLOWED or not name.endswith((".md", ".json", ".yml", ".yaml", ".conf", ".toml", ".html", ".js", ".mjs")):
+            continue
+        if name.startswith("ergo-api/tests/fixtures/") or name.startswith("test-vectors/"):
+            continue
+        for number, line in enumerate((root / name).read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            for token in PATH_TOKEN.findall(line):
+                if shape(token) in removed:
+                    problems.append(Problem(name, number, f"{token} (removed in 0.19.0; see docs/native-api.md)"))
+    return problems
 
 
 def main() -> int:

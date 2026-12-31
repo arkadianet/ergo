@@ -856,6 +856,29 @@ fn storage_rent_page_counts_the_range_within_its_row_budget() {
             }
         }
     }
+    // Parts after a row join to the whole range, whose total each gives.
+    for dir in [SortDir::Asc, SortDir::Desc] {
+        let all = Page {
+            offset: 0,
+            limit: 10,
+        };
+        let (whole, _) = store.read_storage_rent_page(0, 3, all, dir, 5).unwrap();
+        let (mut joined, mut after) = (Vec::new(), None);
+        loop {
+            let two = Page {
+                offset: 0,
+                limit: 2,
+            };
+            let (rows, total) = store
+                .read_storage_rent_after(0, 3, after, two, dir, 5)
+                .unwrap();
+            assert_eq!(total, 5);
+            let Some(last) = rows.last() else { break };
+            after = Some((last.creation_height, last.global_box_index));
+            joined.extend(rows);
+        }
+        assert_eq!(joined, whole, "{dir:?}");
+    }
     let first = Page {
         offset: 0,
         limit: 1,

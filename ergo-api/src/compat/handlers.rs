@@ -2,8 +2,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::body::Bytes;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query};
-use axum::http::StatusCode;
+use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::{extract::State, response::IntoResponse, response::Response, Json};
 use serde::Deserialize;
 
@@ -1166,4 +1167,61 @@ pub async fn utxo_with_pool_boxes_by_ids_handler(
         Err(detail) => return bad_request(&detail),
     };
     Json(q.utxo_with_pool_boxes_by_ids(&ids)).into_response()
+}
+
+/// The block whose state root a box proof belongs to. The body has no field
+/// for it, as in the Scala node.
+pub const PROOF_HEADER_ID: HeaderName = HeaderName::from_static("x-ergo-header-id");
+
+/// `POST /utxo/getBoxesBinaryProof` — the batch proof that each box is, or is
+/// not, in the UTXO set, as a hex string (`UtxoApiRoute.scala`,
+/// `UtxoStateReader.generateBatchProofForBoxes`).
+///
+/// Scala leaves out an id it cannot look up (wrong length, or an end of the key
+/// space) without a word, and the proof then fails at the client; here that is
+/// a 400.
+pub async fn utxo_boxes_binary_proof_handler(
+    State(q): State<Arc<dyn NodeChainQuery>>,
+    ids: Result<Json<Vec<String>>, JsonRejection>,
+) -> Response {
+    use crate::batch_ids::{provable_box_id, too_many, MAX_BOX_PROOF_IDS};
+    let ids = match ids {
+        Ok(Json(ids)) => ids,
+        Err(rejection) => return bad_request(&rejection.body_text()),
+    };
+    if ids.len() > MAX_BOX_PROOF_IDS {
+        return bad_request(&too_many(MAX_BOX_PROOF_IDS));
+    }
+    let mut keys = Vec::with_capacity(ids.len());
+    for (index, id) in ids.iter().enumerate() {
+        let mut key = [0; 32];
+        if hex::decode_to_slice(id, &mut key).is_err() || !provable_box_id(&key) {
+            return bad_request(&format!("Item {index} of the list is not a box id"));
+        }
+        keys.push(key);
+    }
+    let detail = match q.prove_boxes(&keys) {
+        Ok(Some(found)) => {
+            let header_id = HeaderValue::from_str(&hex::encode(found.header_id));
+            return (
+                [(PROOF_HEADER_ID, header_id.expect("hex is a header value"))],
+                Json(hex::encode(found.proof)),
+            )
+                .into_response();
+        }
+        Ok(None) => "the node has no UTXO set yet",
+        Err(error) => {
+            tracing::warn!(%error, "box proof failed");
+            "the state could not be read; retry shortly"
+        }
+    };
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({
+            "error": 503,
+            "reason": "state-unavailable",
+            "detail": detail
+        })),
+    )
+        .into_response()
 }

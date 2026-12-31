@@ -1,4 +1,5 @@
 pub mod data_inputs;
+pub mod diagnosis;
 pub mod ge;
 pub mod heights;
 pub mod monetary;

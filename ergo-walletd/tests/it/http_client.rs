@@ -79,7 +79,7 @@ where
     (format!("http://{address}/"), handle)
 }
 
-fn client(url: &str) -> HttpChainClient {
+pub(crate) fn client(url: &str) -> HttpChainClient {
     HttpChainClient::with_timeouts(
         Url::parse(url).unwrap(),
         ApiKey::from_test(b"secret".to_vec()),
@@ -89,10 +89,41 @@ fn client(url: &str) -> HttpChainClient {
     .unwrap()
 }
 
+/// A node of another version has no `wallet-sync` routes. Every request says so,
+/// a box lookup included, whose 404 otherwise means "no such box".
+#[test]
+fn a_node_of_another_version_is_named_as_the_cause() {
+    // The answer of a node up to 0.18 to a path it does not know.
+    let unknown = r#"{"error":404,"reason":"not-found","detail":"The requested resource/endpoint could not be found."}"#;
+    for (status, body) in [(404, unknown)] {
+        let tip = || CommittedTip {
+            height: 9,
+            header_id: [9; 32],
+        };
+        let requests: [fn(&HttpChainClient, CommittedTip) -> Option<ChainClientError>; 4] = [
+            |client, _| client.committed_tip().err(),
+            |client, _| client.snapshot().err(),
+            |client, tip| client.lookup_utxo([1; 32], tip).err(),
+            |client, tip| client.block_at(9, tip).err(),
+        ];
+        for request in requests {
+            let (url, handle) = serve_once(move |path, _| {
+                assert!(path.starts_with("/api/v1/wallet-sync/"));
+                (status, body.to_string())
+            });
+            let error = request(&client(&url), tip()).expect("the node does not serve it");
+            assert_eq!(error, ChainClientError::VersionMismatch);
+            let message = error.to_string();
+            assert!(message.contains("update ergo-walletd and the node together"));
+            handle.join().unwrap();
+        }
+    }
+}
+
 #[test]
 fn auth_header_is_sent_and_status_mapping_is_typed() {
     let (url, handle) = serve_once(|path, header| {
-        assert!(path.starts_with("/api/v1/chain/tip"));
+        assert!(path.starts_with("/api/v1/wallet-sync/tip"));
         assert!(header.to_ascii_lowercase().contains("secret"));
         (200, format!(r#"{{"height":1,"headerId":"{}"}}"#, id(1)))
     });
@@ -130,11 +161,14 @@ fn auth_header_is_sent_and_status_mapping_is_typed() {
     handle.join().unwrap();
 }
 
+/// The node's own answer for a box it does not have.
+const NO_SUCH_BOX: &str = r#"{"error":{"reason":"box_not_found","message":"the requested box is not in the committed UTXO set","detail":"the box may be spent or unknown to this node"}}"#;
+
 #[test]
 fn not_found_box_lookup_is_an_explicit_absent_utxo() {
     let (url, handle) = serve_once(|path, _| {
-        assert!(path.starts_with("/api/v1/chain/boxes/"));
-        (404, "not found".to_string())
+        assert!(path.starts_with("/api/v1/wallet-sync/boxes/"));
+        (404, NO_SUCH_BOX.to_string())
     });
     let lookup = client(&url)
         .lookup_utxo([3; 32], CommittedTip::new(1, [1; 32]))
@@ -142,6 +176,124 @@ fn not_found_box_lookup_is_an_explicit_absent_utxo() {
     assert!(lookup.utxo.is_none());
     assert_eq!(lookup.tip, CommittedTip::new(1, [1; 32]));
     handle.join().unwrap();
+}
+
+/// A newer node may say more than this one, and an older one less: the reason is
+/// what counts.
+#[test]
+fn a_missing_box_is_known_by_the_reason_alone() {
+    for body in [
+        r#"{"error":{"reason":"box_not_found"}}"#,
+        r#"{"error":{"reason":"box_not_found","message":"","detail":"","hint":"x"},"requestId":7}"#,
+    ] {
+        let (url, handle) = serve_once(move |_, _| (404, body.to_string()));
+        let answer = client(&url).lookup_utxo([3; 32], CommittedTip::new(1, [1; 32]));
+        assert!(answer.expect(body).utxo.is_none());
+        handle.join().unwrap();
+    }
+}
+
+/// A box is missing only when the node says so in its own words. What a proxy,
+/// another service or another version answers says nothing about it, and taking
+/// it for "spent" would hide coins.
+#[test]
+fn no_other_answer_makes_a_box_missing() {
+    let html = "<html><body>404 Not Found</body></html>";
+    for (status, body) in [
+        (404, ""),
+        (404, "not found"),
+        (404, html),
+        (404, "null"),
+        (404, "{}"),
+        (404, r#"{"message":"no Route matched with those values"}"#),
+        (404, r#"{"error":"box_not_found"}"#),
+        (404, r#"{"error":404,"reason":"box_not_found","detail":""}"#),
+        (404, r#"{"error":{"message":"box_not_found"}}"#),
+        (
+            404,
+            r#"{"error":{"reason":"tx_not_found","message":"","detail":""}}"#,
+        ),
+        (
+            404,
+            r#"{"error":{"reason":"not_found","message":"","detail":""}}"#,
+        ),
+        (200, NO_SUCH_BOX),
+        (410, NO_SUCH_BOX),
+        (500, NO_SUCH_BOX),
+        (200, ""),
+        (200, html),
+        (200, "null"),
+        (200, "{}"),
+        (204, ""),
+    ] {
+        let (url, handle) = serve_once(move |_, _| (status, body.to_string()));
+        let answer = client(&url).lookup_utxo([3; 32], CommittedTip::new(1, [1; 32]));
+        assert!(answer.is_err(), "{status} {body}: {answer:?}");
+        handle.join().unwrap();
+    }
+}
+
+/// The other requests fail as well on an answer that is not the node's. That is
+/// an outage, which the sync waits out.
+#[test]
+fn answers_that_are_not_the_nodes_are_errors() {
+    use ergo_wallet_service::{BlocksSinceRequest, ChainCursor, SubmitRequest};
+    type Ask = fn(&HttpChainClient) -> Option<ChainClientError>;
+    let asks: [(&str, Ask); 7] = [
+        ("tip", |c| c.committed_tip().err()),
+        ("bounded tip", |c| c.committed_tip_within(PATIENCE).err()),
+        ("snapshot", |c| c.snapshot().err()),
+        ("block", |c| {
+            c.block_at(9, CommittedTip::new(9, [9; 32])).err()
+        }),
+        ("blocks", |c| {
+            let cursor = ChainCursor::genesis();
+            c.blocks_since(BlocksSinceRequest { cursor, limit: 1 })
+                .err()
+        }),
+        ("submit", |c| {
+            let request = SubmitRequest {
+                transaction: vec![1],
+                snapshot_id: None,
+            };
+            c.submit(request).err()
+        }),
+        ("admission", |c| {
+            let request = ergo_wallet_protocol::chain::SubmitRequest {
+                transaction: "01".into(),
+                snapshot_id: None,
+            };
+            c.admit_transaction(request).err()
+        }),
+    ];
+    for (name, ask) in asks {
+        for (status, body) in [
+            (404, "<html>404</html>"),
+            (404, ""),
+            (404, NO_SUCH_BOX),
+            (200, "<html>welcome</html>"),
+            (200, "{}"),
+            (200, ""),
+            (200, r#"{"tip":{"height":1,"#),
+            (400, "<html>400</html>"),
+            (410, "<html>410</html>"),
+            (410, ""),
+            (500, ""),
+            (500, NO_SUCH_BOX),
+            (501, "{}"),
+            (520, "<html>520</html>"),
+        ] {
+            let (url, handle) = serve_once(move |_, _| (status, body.to_string()));
+            let error = ask(&client(&url)).unwrap_or_else(|| panic!("{name}: {status} {body}"));
+            let outage = matches!(error, ChainClientError::Unavailable(_));
+            assert!(outage, "{name}: {status} {body}: {error:?}");
+            handle.join().unwrap();
+        }
+        let unknown = r#"{"error":404,"reason":"not-found","detail":""}"#;
+        let (url, handle) = serve_once(move |_, _| (404, unknown.to_string()));
+        assert_eq!(ask(&client(&url)), Some(ChainClientError::VersionMismatch));
+        handle.join().unwrap();
+    }
 }
 
 #[test]
@@ -169,7 +321,7 @@ fn canonical_box_identity_and_forward_tip_identity_are_checked() {
         (
             200,
             format!(
-                r#"{{"type":"forward","tip":{{"height":1,"headerId":"{}"}},"blocks":[{{"blockId":"{}","height":1,"parentId":"{}","transactions":[]}}]}}"#,
+                r#"{{"type":"forward","tip":{{"height":1,"headerId":"{}"}},"blocks":[{{"blockId":"{}","height":1,"parentId":"{}","headerBytes":"00","transactions":[]}}]}}"#,
                 id(2),
                 id(1),
                 id(0)
@@ -190,7 +342,10 @@ fn canonical_box_identity_and_forward_tip_identity_are_checked() {
 
 /// Serve `requests` requests, one connection each, answering from `handler`
 /// with `(status, body)` for the request path.
-fn serve_many<F>(requests: usize, handler: F) -> (String, thread::JoinHandle<Vec<String>>)
+pub(crate) fn serve_many<F>(
+    requests: usize,
+    handler: F,
+) -> (String, thread::JoinHandle<Vec<String>>)
 where
     F: Fn(&str) -> (u16, String) + Send + 'static,
 {

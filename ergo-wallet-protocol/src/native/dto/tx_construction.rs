@@ -106,6 +106,10 @@ pub enum OutputIntent {
         /// Optional EIP-4 description.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         description: Option<String>,
+        /// nanoErg of the box, for the Scala-compatible routes. Not part of the
+        /// native request, which always takes the default.
+        #[serde(skip)]
+        value: Option<u64>,
     },
     /// Destroy a token surplus (no output keeps these). Requires `allowTokenBurn`.
     #[serde(rename_all = "camelCase")]
@@ -169,6 +173,7 @@ impl<'de> Deserialize<'de> for OutputIntent {
                     name: r.name,
                     decimals: r.decimals,
                     description: r.description,
+                    value: None,
                 })
             }
             "burn" => {
