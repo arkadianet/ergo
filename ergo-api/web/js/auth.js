@@ -5,9 +5,9 @@
 // NOT the wallet password — that unlocks the wallet server-side and stays in
 // the wallet flow.
 //
-// Verification: `GET /wallet/status` is always mounted and api_key-gated, so it
-// is a universal probe — 200 => valid, 403 => inspect reason — regardless of whether a
-// wallet is configured. Other gated calls confirm/deny opportunistically via
+// Verification: a key carries one scope, so verify() asks one api_key-gated read
+// per scope (see PROBES) — a 2xx or the node's 410 `wallet_moved` => valid; a
+// key is invalid only when every probe refused it. Other gated calls confirm/deny opportunistically via
 // report(). Public reads return 200 even with a bad key, so a 200 from them is
 // NOT treated as proof; only an auth rejection or a 2xx from a *gated*
 // call flips the state.
@@ -32,6 +32,7 @@ const LEGACY = 'ergo_api_key'; // pre-unification wallet slot
 // none: no key set · checking: probe in flight · authorized: probe 200 ·
 // unconfigured: no server hash · invalid: rejected key · unverified: inconclusive.
 let state = 'none';
+let rechecking = false;
 const subs = new Set();
 
 export function getApiKey() {
@@ -73,13 +74,13 @@ export function report(status, gated = false, keyUsed, reason) {
     setState('unconfigured');
     return;
   }
-  if (status === 403 && reason === 'invalid.api-key') {
-    setState(key ? 'invalid' : 'none');
-    return;
-  }
-  // The native API refuses a key with 401, whatever the reason.
-  if (status === 401 && reason === 'unauthorized') {
-    if (state !== 'unconfigured') setState(key ? 'invalid' : 'none');
+  if ((status === 403 && reason === 'invalid.api-key') || (status === 401 && reason === 'unauthorized')) {
+    if (state === 'unconfigured') return;
+    if (!key) { setState('none'); return; }
+    // A key of one scope is refused like a wrong key on a route of another, so
+    // a refusal alone proves nothing: ask a route of every scope before saying so.
+    if (state === 'invalid') return;
+    if (!rechecking) { rechecking = true; verify(true).finally(() => { rechecking = false; }); }
     return;
   }
   if (!key) return;
@@ -88,19 +89,44 @@ export function report(status, gated = false, keyUsed, reason) {
   }
 }
 
-async function verify() {
+// A key may carry one scope only (master, operator, mining, wallet), and the
+// node answers a key outside the route's scope like a wrong key. So each probe
+// is a cheap read of another scope, and a key is `invalid` only when every one
+// of them refused it. `/wallet/status` goes first: on a node it answers 410
+// `wallet_moved` once the key is accepted (the wallet lives in ergo-walletd).
+const PROBES = ['/wallet/status', '/api/v1/node/config', '/api/v1/mining/policy', '/api/v1/wallet/status'];
+
+async function probe(path, probeKey) {
+  const r = await fetch(path, { cache: 'no-store', headers: probeKey ? { api_key: probeKey } : {} });
+  const refused = r.status === 401 || r.status === 403;
+  const body = refused ? await r.json().catch(() => null) : null;
+  return { status: r.status, reason: body?.error?.reason ?? body?.reason ?? body?.code, message: body?.error?.message ?? body?.message ?? body?.detail ?? '' };
+}
+
+async function verify(quiet = false) {
   const probeKey = getApiKey();
-  if (probeKey) setState('checking');
+  if (probeKey && !quiet) setState('checking');
   try {
-    const r = await fetch('/wallet/status', {
-      cache: 'no-store',
-      headers: probeKey ? { api_key: probeKey } : {},
-    });
-    if (probeKey !== getApiKey()) return; // a newer setApiKey superseded this probe
-    const body = r.status === 403 ? await r.json() : null;
-    if (probeKey !== getApiKey()) return;
-    if (r.status === 200) setState(probeKey ? 'authorized' : 'none');
-    else if (r.status === 403) report(r.status, true, probeKey, body?.code || body?.reason);
+    let refusals = 0;
+    let inconclusive = false;
+    for (const path of PROBES) {
+      const answer = await probe(path, probeKey);
+      if (probeKey !== getApiKey()) return; // a newer setApiKey superseded this probe
+      const { status, reason, message } = answer;
+      // The server has no key configured: nothing to verify against.
+      if ((status === 403 || status === 401) && (reason === 'api-key-not-configured' || /API key not configured/i.test(message))) {
+        setState('unconfigured');
+        return;
+      }
+      // 409 (a subsystem is off) is a handler's answer, so the gate let the key in.
+      if ((status >= 200 && status < 300) || status === 410 || status === 409) {
+        setState(probeKey ? 'authorized' : 'none');
+        return;
+      }
+      if (status === 401 || status === 403) refusals++;
+      else inconclusive = true; // 404, 429, 5xx: no verdict
+    }
+    if (refusals > 0 && !inconclusive) setState('invalid');
     else setState('unverified');
   } catch {
     if (probeKey === getApiKey()) setState('unverified');

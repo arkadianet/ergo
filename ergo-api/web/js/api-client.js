@@ -224,10 +224,16 @@ const itemsOf = async (path) => (await getJson(path))?.items ?? null;
 
 // The parameters are public; the operator's own targets need the key. Without
 // them `configured_votes` is null.
+// Read with the key's answer reported, so a refusal shows in the key state.
+async function ownVotes() {
+  const r = await walletReq('/api/v1/voting/operator-votes');
+  return r.ok ? r.data?.items ?? null : null;
+}
+
 async function getVotes() {
   const [votes, own] = await Promise.all([
     getJson('/api/v1/voting/votes'),
-    getApiKey() ? itemsOf('/api/v1/voting/operator-votes') : null,
+    getApiKey() ? ownVotes() : null,
   ]);
   return votes && { ...votes, configured_votes: own };
 }

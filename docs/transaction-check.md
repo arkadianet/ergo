@@ -7,7 +7,7 @@ that are false, with their values. Nothing is sent to the network and nothing
 is kept. No key is needed.
 
 ```sh
-curl -s http://127.0.0.1:9063/api/v1/transactions/check -d @transaction.json
+curl -s http://127.0.0.1:9099/api/v1/transactions/check -d @transaction.json
 ```
 
 The node needs its UTXO set for this; a digest node answers `409`.

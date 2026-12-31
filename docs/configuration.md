@@ -435,8 +435,8 @@ and `readiness`.
 Each client address has two token buckets. `refill_per_sec` and `burst` size the
 one of `/api/v1/*`; `compat_refill_per_sec` and `compat_burst` size the one of the
 Scala-compatible routes (`/info`, `/blocks*`, `/blockchain/*`, `/transactions*`,
-`/utxo/*`, `/peers/*`, `/nipopow/*`, `/script/*`, `/utils/*`, `/emission/*`,
-`GET /api/v1/indexer/status` and `GET /api/v1/transactions/{tx_id}`). The
+`/utxo/*`, `/peers/*`, `/nipopow/*`, `/script/*`, `/utils/*` and `/emission/*`;
+`GET /api/v1/indexer/status` and `GET /api/v1/transactions/{tx_id}` use the `/api/v1/*` one). The
 weights apply to both. An empty bucket answers `429` with `Retry-After`.
 
 | Limit key | Default | Meaning |
@@ -523,7 +523,7 @@ than about a year ahead, and pages of many thousand transactions.
 A request body may have 256 KiB. The routes that take transactions, blocks,
 scripts or lists of header ids take 2 MiB: `/transactions*` except the pool
 reads below `/transactions/unconfirmed`, `/blocks*`, `/blockchain/block/*`,
-`/mining/*`, and `transactions`, `mempool`, `chain`, `mining`, `script`, `batch`
+`/mining/*`, and `transactions`, `chain`, `wallet-sync`, `mining`, `script`
 and `boxes/decode` below `/api/v1`. A larger body answers `413`. These are code
 defaults, not TOML keys.
 
@@ -557,7 +557,7 @@ The API distinguishes public routes from privileged routes:
 |---|---|
 | `/wallet/*`, `/scan/*`, `/api/v1/wallet/*` (answer `410 wallet_moved` after the key check) | Dashboard `/`, swagger |
 | `POST /node/shutdown`, `POST /api/v1/node/shutdown`, `POST /peers/connect`, `POST /api/v1/voting/operator-votes`, `POST /blocks` | Read REST, including `GET /api/v1/voting/votes`, `/info`, `/blocks/*`, `/peers/*`, `/blockchain/*` |
-| `/mining/*` (including supplied-transaction candidates; the four legacy routes can be explicitly opened as above) | Transaction submission/checks: `POST /transactions`, `/transactions/bytes`, `/transactions/check`, `/transactions/checkBytes`, `/api/v1/mempool/{submit,check}` |
+| `/mining/*` (including supplied-transaction candidates; the four legacy routes can be explicitly opened as above) | Transaction submission/checks: `POST /transactions`, `/transactions/bytes`, `/transactions/check`, `/transactions/checkBytes`, `/api/v1/transactions/{submit,check}` |
 | v1 Operator/Admin routes (node config, network controls, mining controls, operator votes, scans, account management/PSBT, watch reads and writes, private-key export, webhooks); script compute when configured to require a key | Public v1 queries, `/emission/*`, `/utils/*`, `/metrics` |
 
 The whole wallet, scan and node prefixes are gated, including unknown subpaths;
@@ -717,7 +717,7 @@ slice only TRUSTED local submissions can reach, and which they spend first.
 The per-block total is therefore bounded at the sum of the two.
 
 "Trusted local" here means `TxSource::Wallet` and, for the API path,
-`TxSource::Api` — a `POST /transactions*` / `/api/v1/mempool/{submit,check}`
+`TxSource::Api` — a `POST /transactions*` / `/api/v1/transactions/{submit,check}`
 request that arrived while `[api] bind` is loopback. That last qualifier
 matters: the `api_key` gate never covers submission routes (see the `[api]`
 security note above — they are unauthenticated by design), so the only
@@ -823,7 +823,8 @@ block seeded. Soft-fork voting and `blockVersion` (123) are **not**
 operator-settable here.
 
 `GET /api/v1/voting/votes` shows the live votable set with each parameter's current
-value, step, and bounds, plus the votes this node is configured to cast.
+value, step, and bounds. The votes this node is configured to cast are at
+`GET /api/v1/voting/operator-votes`, which needs the key.
 
 Non-empty targets require `[mining] enabled = true` — configuring voting with
 mining off is a startup error (the votes would never be cast).
