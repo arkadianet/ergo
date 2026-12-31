@@ -29,7 +29,7 @@ members = [
 exclude = ["target/santa"]
 
 [workspace.package]
-version    = "0.18.2"
+version    = "0.18.3"
 edition    = "2021"
 rust-version = "1.99.0"
 license    = "MIT OR Apache-2.0"
