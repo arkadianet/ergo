@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use super::super::{BLOCK_SECTIONS, MINIMAL_FULL_BLOCK_HEIGHT_KEY, STATE_META};
+use super::super::{sections, MINIMAL_FULL_BLOCK_HEIGHT_KEY, STATE_META};
 use super::*;
 use ergo_primitives::digest::{ADDigest, Digest32, ModifierId};
 use ergo_primitives::group_element::GroupElement;
@@ -50,12 +50,9 @@ fn store_with_leftovers(
     }
     let txn = crate::begin_write_qr(&store.db).unwrap();
     {
-        let mut sections = txn.open_table(BLOCK_SECTIONS).unwrap();
         for height in stored {
             for id in header_at(height).0 {
-                sections
-                    .insert(id.as_slice(), [7u8; 50].as_slice())
-                    .unwrap();
+                sections::insert_untagged(&txn, &id, &[7u8; 50]).unwrap();
             }
         }
         let floor = 12u32.to_le_bytes();

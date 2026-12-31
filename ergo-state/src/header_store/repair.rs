@@ -59,7 +59,7 @@ fn missing_sections(
     plan: &ClearInvalidPlan,
     digest: bool,
 ) -> Result<usize, StateError> {
-    let sections = match tx.open_table(BLOCK_SECTIONS) {
+    let sections = match sections::open(tx) {
         Ok(t) => Some(t),
         Err(redb::TableError::TableDoesNotExist(_)) => None,
         Err(e) => return Err(e.into()),
@@ -79,7 +79,7 @@ fn missing_sections(
             .take(if digest { 3 } else { 2 })
         {
             if let Some(table) = &sections {
-                if table.get(section.as_slice())?.is_some() {
+                if table.contains(section)? {
                     continue;
                 }
             }

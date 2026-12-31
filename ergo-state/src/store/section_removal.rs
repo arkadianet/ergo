@@ -9,10 +9,7 @@ use ergo_ser::modifier_id::{
     compute_section_id, TYPE_AD_PROOFS, TYPE_BLOCK_TRANSACTIONS, TYPE_EXTENSION,
 };
 
-use super::{
-    read_height_index_ids, StateError, BLOCK_SECTIONS, HEADERS, HEADERS_BY_HEIGHT,
-    MODIFIER_TYPE_INDEX, STATE_META,
-};
+use super::{read_height_index_ids, sections, StateError, HEADERS, HEADERS_BY_HEIGHT, STATE_META};
 
 /// Heights searched without finding a section before the position is saved.
 pub(super) const SAVE_POSITION_EVERY: u32 = 10_000;
@@ -63,7 +60,7 @@ pub(super) fn find(
     let (index, headers, sections) = match (
         read_txn.open_table(HEADERS_BY_HEIGHT),
         read_txn.open_table(HEADERS),
-        read_txn.open_table(BLOCK_SECTIONS),
+        sections::open(read_txn),
     ) {
         (Ok(index), Ok(headers), Ok(sections)) => (index, headers, sections),
         (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) if missing_table(&e) => return Ok(None),
@@ -96,8 +93,8 @@ pub(super) fn find(
                     continue;
                 }
                 let section = compute_section_id(section_type, &id, root);
-                if let Some(row) = sections.get(section.as_slice())? {
-                    bytes = bytes.saturating_add(row.value().len());
+                if let Some(row) = sections.get(&section)? {
+                    bytes = bytes.saturating_add(row.len());
                     ids.push(section);
                 }
             }
@@ -118,17 +115,10 @@ pub(super) fn remove(
 ) -> Result<(), StateError> {
     let mut write_txn = crate::begin_write_qr(db)?;
     write_txn.set_durability(redb::Durability::None)?;
-    {
-        let mut sections = write_txn.open_table(BLOCK_SECTIONS)?;
-        let mut types = write_txn.open_table(MODIFIER_TYPE_INDEX)?;
-        for id in ids {
-            sections.remove(id.as_slice())?;
-            types.remove(id.as_slice())?;
-        }
-        write_txn
-            .open_table(STATE_META)?
-            .insert(position_key, next.to_le_bytes().as_slice())?;
-    }
+    sections::remove(&write_txn, ids)?;
+    write_txn
+        .open_table(STATE_META)?
+        .insert(position_key, next.to_le_bytes().as_slice())?;
     write_txn.commit()?;
     Ok(())
 }

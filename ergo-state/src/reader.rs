@@ -19,9 +19,9 @@ use redb::Database;
 use crate::avl::node::NULL_NODE;
 use crate::chain::{ChainStateMeta, HeaderMeta};
 use crate::store::{
-    difficulty_headers_needed, header_ids_best_first, CommittedSnapshot, PopowByIdLookup,
-    PopowMissingAt, StateError, BLOCK_SECTIONS, CHAIN_INDEX, CHAIN_STATE_META, HEADERS,
-    HEADER_CHAIN_INDEX, HEADER_META, MODIFIER_TYPE_INDEX, STATE_META,
+    difficulty_headers_needed, header_ids_best_first, sections, CommittedSnapshot, PopowByIdLookup,
+    PopowMissingAt, StateError, CHAIN_INDEX, CHAIN_STATE_META, HEADERS, HEADER_CHAIN_INDEX,
+    HEADER_META, STATE_META,
 };
 use crate::tree_files::{NodeReader, TreeFiles};
 
@@ -149,13 +149,13 @@ impl ChainStoreReader {
     /// Check full-block availability in one snapshot without copying payloads.
     pub fn block_sections_exist(&self, ids: &[[u8; 32]]) -> Result<bool, StateError> {
         let txn = self.db.begin_read()?;
-        let table = match txn.open_table(BLOCK_SECTIONS) {
+        let table = match sections::open(&txn) {
             Ok(table) => table,
             Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
             Err(error) => return Err(error.into()),
         };
         for id in ids {
-            if table.get(id.as_slice())?.is_none() {
+            if !table.contains(id)? {
                 return Ok(false);
             }
         }
@@ -409,30 +409,14 @@ impl ChainStoreReader {
     /// peers are not tagged either: look for one with [`Self::get_header`].
     pub fn get_modifier_type(&self, id: &[u8; 32]) -> Result<Option<u8>, StateError> {
         let read_txn = self.db.begin_read()?;
-        let table = match read_txn.open_table(MODIFIER_TYPE_INDEX) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-        match table.get(id.as_slice())? {
-            Some(g) => Ok(Some(g.value())),
-            None => Ok(None),
-        }
+        sections::modifier_type(&read_txn, id)
     }
 
     /// Serialized block-section bytes by modifier_id (NOT header_id).
     /// Section IDs come from `ergo_ser::modifier_id::ExpectedSections`.
     pub fn get_block_section(&self, modifier_id: &[u8; 32]) -> Result<Option<Vec<u8>>, StateError> {
         let read_txn = self.db.begin_read()?;
-        let table = match read_txn.open_table(BLOCK_SECTIONS) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-        match table.get(modifier_id.as_slice())? {
-            Some(guard) => Ok(Some(guard.value().to_vec())),
-            None => Ok(None),
-        }
+        sections::read(&read_txn, modifier_id)
     }
 
     /// Scan a contiguous slice of `(height, header_id)` from the canonical

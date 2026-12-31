@@ -87,9 +87,9 @@ use redb::{ReadableTable, ReadableTableMetadata};
 use tracing::{info, warn};
 
 use super::{
-    read_height_index_ids, StateError, StateStore, BLOCK_SECTIONS, HEADERS, HEADERS_BY_HEIGHT,
+    read_height_index_ids, sections, StateError, StateStore, HEADERS, HEADERS_BY_HEIGHT,
     HEADERS_BY_HEIGHT_BACKFILL_DONE_V1, HEADER_CHAIN_INDEX, HEADER_META,
-    MODIFIER_INDEX_BACKFILL_DONE_V1, MODIFIER_INDEX_BACKFILL_DONE_VAL, MODIFIER_TYPE_INDEX,
+    MODIFIER_INDEX_BACKFILL_DONE_V1, MODIFIER_INDEX_BACKFILL_DONE_VAL,
     SECTION_HEIGHT_BACKFILL_DONE_V1, SECTION_HEIGHT_BACKFILL_DONE_VAL, SECTION_HEIGHT_INDEX,
     STATE_META,
 };
@@ -349,16 +349,9 @@ impl StateStore {
             write_txn.set_durability(redb::Durability::None)?;
             let mut written_in_chunk: usize = 0;
             {
-                let sections = match write_txn.open_table(BLOCK_SECTIONS) {
-                    Ok(t) => Some(t),
-                    Err(redb::TableError::TableDoesNotExist(_)) => None,
-                    Err(e) => return Err(e.into()),
-                };
-                let mut idx = write_txn.open_table(MODIFIER_TYPE_INDEX)?;
-
+                let mut tags = sections::Backfill::open(&write_txn)?;
                 for (header_id, header_bytes) in chunk.iter() {
-                    if idx.get(header_id.as_slice())?.is_none() {
-                        idx.insert(header_id.as_slice(), TYPE_HEADER)?;
+                    if tags.tag_if_missing(header_id, TYPE_HEADER)? {
                         written_in_chunk += 1;
                     }
                     let header = match ergo_ser::header::read_header(
@@ -385,15 +378,7 @@ impl StateStore {
                         let section_id =
                             ergo_ser::modifier_id::compute_section_id(type_byte, header_id, root);
 
-                        if idx.get(section_id.as_slice())?.is_some() {
-                            continue;
-                        }
-                        let exists = match sections.as_ref() {
-                            Some(s) => s.get(section_id.as_slice())?.is_some(),
-                            None => false,
-                        };
-                        if exists {
-                            idx.insert(section_id.as_slice(), type_byte)?;
+                        if tags.tag_if_missing(&section_id, type_byte)? {
                             written_in_chunk += 1;
                         }
                     }
