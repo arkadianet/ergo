@@ -718,6 +718,41 @@ fn an_unsigned_transaction_is_reduced() {
     assert_eq!(codes(&report.problems), ["proof_missing"]);
 }
 
+/// A script that breaks a rule which a later version replaced is accepted
+/// without being run, whatever its proof. It cannot be reduced, and an unsigned
+/// transaction must not be called invalid for that. The answer is the verdict of
+/// validation and not `null`: nothing about such an input is open.
+#[test]
+fn an_unsigned_script_under_a_replaced_rule_is_accepted() {
+    use ergo_sigma::evaluator::RuleStatus;
+    let mut world = World::new();
+    // Version 0 with a size, and a body of type Int: rule 1001.
+    let id = world.utxo.add(held(out(&[0x08, 0x01, 0xa3], ERG), 0));
+    let tx = Transaction {
+        inputs: vec![input(id, &[])],
+        data_inputs: vec![],
+        output_candidates: vec![out(&anyone(), ERG - FEE), fee()],
+    };
+    let unsigned = |world: &World| {
+        world.check(TxCheckRequest {
+            signed: None,
+            ..request(bytes_of(&tx))
+        })
+    };
+    let report = unsigned(&world);
+    assert_eq!(report.valid, Some(false));
+    assert_eq!(codes(&report.problems), ["script_error"]);
+
+    let settings = &mut world.chain.params.validation_settings;
+    settings.0.insert(1001, RuleStatus::Replaced(1001));
+    let signed = check(&world, &tx);
+    assert_eq!(signed.valid, Some(true));
+    let report = unsigned(&world);
+    assert_eq!((report.valid, report.signed), (Some(true), false));
+    assert_eq!(report.inputs[0].status, TxCheckInputStatus::Ok);
+    assert_eq!(report.cost, signed.cost);
+}
+
 #[test]
 fn storage_rent() {
     let mut world = World::new();

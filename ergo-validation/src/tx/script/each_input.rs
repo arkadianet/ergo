@@ -13,7 +13,7 @@ use ergo_ser::sigma_value::{AvlTreeData, SigmaBoolean, SigmaValue};
 use ergo_ser::transaction::Transaction;
 use ergo_sigma::crypto_cost::estimate_crypto_cost;
 use ergo_sigma::evaluator::explain::{explain_script, ExplainLimits, Explanation, NotExplained};
-use ergo_sigma::evaluator::{EvalBox, EvalHeader, ReductionContext};
+use ergo_sigma::evaluator::{EvalBox, EvalError, EvalHeader, ReductionContext};
 use ergo_sigma::reduce::{
     reduce_ergo_tree_with_context_and_cost, verify_spending_proof_with_context_and_cost,
     VerifySpendingError,
@@ -248,7 +248,35 @@ impl<'a> EachInput<'a> {
             }
             *counted = Some(cost.total_block_cost());
         }
-        let reduced = reduce_ergo_tree_with_context_and_cost(tree, &context, cost);
+        let start = cost.total_block_cost();
+        let mut reduced = reduce_ergo_tree_with_context_and_cost(tree, &context, cost);
+        let failed_to_run = matches!(
+            reduced,
+            Err(VerifySpendingError::Eval(EvalError::RuntimeException(_)))
+        );
+        if failed_to_run && !check_proof {
+            // A script that validation accepts without running it, because a
+            // later version replaced a rule it breaks, cannot be reduced. No
+            // proof matters for it, so an empty one shows the acceptance.
+            let tried = cost.total_block_cost();
+            let verified = verify_spending_proof_with_context_and_cost(
+                tree,
+                &[],
+                self.message,
+                &context,
+                cost,
+            );
+            match verified {
+                Ok(true) => {
+                    let used = cost.total_block_cost().saturating_sub(tried);
+                    *counted = Some(start.saturating_add(used));
+                    return InputOutcome::Verified;
+                }
+                Ok(false) => {}
+                // A limit here leaves open whether the script is accepted.
+                Err(error) => reduced = Err(error),
+            }
+        }
         if let (Ok(left), false) = (&reduced, check_proof) {
             // What checking the proof will cost.
             let proof = JitCost::from_jit_block_aligned(estimate_crypto_cost(left));

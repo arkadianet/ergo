@@ -13,7 +13,7 @@ use ergo_wallet_service::{
 };
 use thiserror::Error;
 
-use crate::chain_http::MAX_RESPONSE_BODY_BYTES;
+use crate::chain_http::{LONGEST_WAIT, MAX_RESPONSE_BODY_BYTES};
 use crate::tip::CachedNodeTip;
 
 const MAX_RETRY_ATTEMPTS: usize = 4;
@@ -797,18 +797,21 @@ impl StandaloneSyncer {
             match operation() {
                 Ok(value) => return Ok(value),
                 Err(error) if is_retryable(&error) && attempt + 1 < MAX_RETRY_ATTEMPTS => {
+                    let asked = error.retry_after().unwrap_or_default();
+                    let wait = delay
+                        .min(self.config.max_retry_delay)
+                        .max(asked.min(LONGEST_WAIT));
                     // Retryable only: the error string is generated locally by
                     // the chain adapter, never a node response body.
                     tracing::warn!(
                         error = %error,
                         attempt = attempt + 1,
                         max_attempts = MAX_RETRY_ATTEMPTS,
-                        delay_ms = delay.min(self.config.max_retry_delay).as_millis() as u64,
+                        delay_ms = wait.as_millis() as u64,
                         "chain request failed; retrying"
                     );
-                    if !delay.is_zero() {
-                        let deadline =
-                            std::time::Instant::now() + delay.min(self.config.max_retry_delay);
+                    if !wait.is_zero() {
+                        let deadline = std::time::Instant::now() + wait;
                         while !self.is_cancelled() && std::time::Instant::now() < deadline {
                             std::thread::sleep(Duration::from_millis(10).min(
                                 deadline.saturating_duration_since(std::time::Instant::now()),
@@ -890,7 +893,7 @@ fn is_retryable(error: &ChainClientError) -> bool {
         ChainClientError::Transport(_)
             | ChainClientError::Unavailable(_)
             | ChainClientError::Timeout(_)
-            | ChainClientError::Overloaded(_)
+            | ChainClientError::Overloaded { .. }
             | ChainClientError::ShuttingDown(_)
             | ChainClientError::Conflict
             | ChainClientError::StaleTip { .. }
