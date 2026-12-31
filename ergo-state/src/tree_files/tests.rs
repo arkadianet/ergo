@@ -335,7 +335,7 @@ fn a_later_journal_must_go_before_reusing_its_record_numbers() {
     };
     let watch = Watch::start(sample.dir.path());
     watch.fail(Fault::Remove("00000002.journal", 0));
-    let error = open().err().expect("must not reuse record 4");
+    let error = open().map(drop).expect_err("must not reuse record 4");
     assert!(
         matches!(&error, StateError::TreeFilesIo { path, what: "remove", .. } if path.ends_with("00000002.journal")),
         "{error}"
