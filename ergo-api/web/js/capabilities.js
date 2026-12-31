@@ -21,7 +21,7 @@ export function indexView({ indexer, health, identity, applied } = {}) {
   const indexed = indexer?.indexedHeight;
   const percent = Number.isFinite(indexed) && indexed >= 0 && target > 0 ? Math.max(0, Math.min(100, indexed / target * 100)) : null;
   const view = (state, label, note) => ({ state, label, note, percent });
-  if (indexer?.status === 'halted' || health?.status === 'halted') return view('error', 'Halted', health?.haltReason ? `Reason: ${health.haltReason}` : 'Address, box and token searches may be incomplete.');
+  if (indexer?.status === 'halted' || health?.status === 'halted') return view('error', 'Halted', health?.halt_reason ? `Reason: ${health.halt_reason}` : 'Address, box and token searches may be incomplete.');
   if (health?.repair?.pending) return view('repair', 'Repairing', 'Some searches may be incomplete until the repair finishes.');
   if (health?.repair?.skipped > 0) return view('repair', 'Incomplete', 'A repair had to skip some boxes. Search results may be incomplete.');
   if (identity?.extra_index_enabled === false) return view('disabled', 'Off', 'Address, box and token searches need the optional index.');
@@ -29,7 +29,7 @@ export function indexView({ indexer, health, identity, applied } = {}) {
   // An index with nothing to index reports "caught up"; that is not readiness.
   if (target === 0 || applied === 0) return view('waiting', 'Waiting for blocks', 'Indexing starts when the first block is applied.');
   // The two reads are separate, so around a new block one may lag the other.
-  const healthy = health?.status === 'caughtUp' || (health?.status === 'syncing' && target - health.indexedHeight <= 3);
+  const healthy = health?.status === 'caught_up' || (health?.status === 'syncing' && target - health.indexed_height <= 3);
   if (indexer.status === 'caughtUp' && !healthy) return view('unknown', 'Unconfirmed', 'The index health check has not answered yet.');
   if (indexer.status === 'caughtUp' && percent === 100) return view('done', 'Ready', 'Address, box and token searches are ready.');
   if (percent == null) return view('unknown', 'Unavailable', 'The node has not reported an index height.');
@@ -39,7 +39,7 @@ export function indexView({ indexer, health, identity, applied } = {}) {
 export function indexStatusCopy(disabled, stale, indexer) {
   if (disabled) return 'Search index disabled by configuration.';
   if (stale) return 'Search index status unavailable. Any retained index condition is last reported, not confirmed current.';
-  if (indexer.status === 'caughtUp') return indexer.fullHeight === 0 ? 'Search index: waiting for the first applied block.' : 'Search index: caught up.';
+  if (indexer.status === 'caught_up') return indexer.full_height === 0 ? 'Search index: waiting for the first applied block.' : 'Search index: caught up.';
   return `Search index: ${indexer.status || 'unknown'}.`;
 }
 

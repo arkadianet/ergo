@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { blockRejectionState, hasActiveNodeIssue, nodeGuidance, connectionText } from '../js/node-guidance.js';
 
-const ready = { reachable: true, status: { sync_state: 'at_tip', peer_count: 10 }, indexerHealth: { status: 'caughtUp' }, indexer: { status: 'caughtUp' }, identity: { extra_index_enabled: true } };
+const ready = { reachable: true, status: { sync_state: 'at_tip', peer_count: 10 }, indexerHealth: { status: 'caught_up' }, indexer: { status: 'caughtUp' }, identity: { extra_index_enabled: true } };
 
 test('block sync and search readiness are separate', () => {
   assert.equal(nodeGuidance(ready).title, 'Ready to explore');

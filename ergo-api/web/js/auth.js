@@ -77,6 +77,11 @@ export function report(status, gated = false, keyUsed, reason) {
     setState(key ? 'invalid' : 'none');
     return;
   }
+  // The native API refuses a key with 401, whatever the reason.
+  if (status === 401 && reason === 'unauthorized') {
+    if (state !== 'unconfigured') setState(key ? 'invalid' : 'none');
+    return;
+  }
   if (!key) return;
   if (gated && status >= 200 && status < 300 && state !== 'authorized') {
     setState('authorized');

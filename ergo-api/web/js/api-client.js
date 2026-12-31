@@ -30,6 +30,9 @@ export function noteAnswer(path, response, now = Date.now(), key = getApiKey()) 
   const seconds = Number(response.headers?.get('retry-after'));
   waits.set(routeOf(path), { until: now + 1000 * Math.min(300, Math.max(1, Number.isFinite(seconds) ? seconds : 5)), key });
 }
+// The reason of a refusal: `error.reason` from the native API, `reason` from the
+// Scala-compatible routes and the wallet.
+const reasonOf = (body) => body?.error?.reason ?? body?.reason;
 const applies = (wait) => wait?.key === getApiKey();
 function mustWait(path, now = Date.now()) {
   const wait = waits.get(routeOf(path));
@@ -51,9 +54,9 @@ export async function lookupJson(path) {
   noteAnswer(path, r, Date.now(), key);
   // Failure envelopes carry the reason callers distinguish (auth, index gate).
   const error = r.ok || r.status === 404 ? null : await r.clone().json().catch(() => null);
-  report(r.status, false, key, error?.reason);
+  report(r.status, false, key, reasonOf(error));
   if (r.status === 404) return null;
-  if (!r.ok) throw new ReadError(r.status, error?.reason || `HTTP ${r.status}`);
+  if (!r.ok) throw new ReadError(r.status, reasonOf(error) || `HTTP ${r.status}`);
   try {
     const data = await r.json();
     if (data == null) throw new Error('empty response');
@@ -69,7 +72,8 @@ async function getJson(path) {
   catch { return null; }
 }
 
-// A node without the search index has no route for its status. That answer holds
+// A node without the search index has no route for its height, and says
+// `indexer_disabled` when asked for its health. That answer holds
 // until the node is restarted with one, so a polled read asks once a minute.
 // `fresh` is for a read the reader started: it is always sent.
 const ABSENT_MS = 60_000;
@@ -81,20 +85,23 @@ async function getIndexStatus(path, fresh) {
     if (status) absent.delete(path);
     else absent.set(path, Date.now() + ABSENT_MS);
     return status;
-  } catch { return null; }
+  } catch (error) {
+    if (error.message === 'indexer_disabled') absent.set(path, Date.now() + ABSENT_MS);
+    return null;
+  }
 }
 
 // Public rent reads retain readiness errors instead of turning them into zero.
-async function getRentPage(fromHeight, toHeight, offset, limit) {
-  const path = '/blockchain/storageRent/maturesInRange';
-  if (mustWait(path)) return { ok: false, status: 429, data: null, reason: 'rate-limited' };
+async function getRentPage(fromHeight, toHeight, cursor, limit) {
+  const path = '/api/v1/boxes/storage-rent';
+  if (mustWait(path)) return { ok: false, status: 429, data: null, reason: 'rate_limited' };
   try {
-    const r = await fetch(`${path}?fromHeight=${fromHeight}&toHeight=${toHeight}&offset=${offset}&limit=${limit}&sortDirection=asc`, {
+    const r = await fetch(`${path}?from_height=${fromHeight}&to_height=${toHeight}&limit=${limit}&order=asc${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, {
       cache: 'no-store', signal: AbortSignal.timeout(12000),
     });
     noteAnswer(path, r);
     const data = await r.json().catch(() => null);
-    return { ok: r.ok, status: r.status, data, reason: data?.reason ?? null };
+    return { ok: r.ok, status: r.status, data, reason: reasonOf(data) ?? null };
   } catch { return { ok: false, status: 0, data: null, reason: 'request-failed' }; }
 }
 
@@ -151,12 +158,13 @@ async function postJson(path, body) {
     const key = getApiKey();
     if (key) headers['api_key'] = key;
     const r = await fetch(path, { method: 'POST', headers, body: JSON.stringify(body) });
-    const error = r.status === 403 ? await r.clone().json().catch(() => null) : null;
-    report(r.status, true, key, error?.reason);
+    const error = r.ok ? null : await r.clone().json().catch(() => null);
+    report(r.status, true, key, reasonOf(error));
     if (r.ok) return { ok: true, status: r.status };
     let detail = null;
     try {
-      detail = (await r.json()).detail;
+      const body = await r.json();
+      detail = body.error?.message ?? body.detail;
     } catch {
       /* non-JSON error body */
     }
@@ -181,12 +189,12 @@ async function walletReq(path, opts = {}) {
     if (text) {
       try {
         data = JSON.parse(text);
-        reason = data.reason || data.detail || null;
+        reason = reasonOf(data) || data.detail || null;
       } catch {
         /* non-JSON body */
       }
     }
-    report(r.status, true, key, data?.reason);
+    report(r.status, true, key, reasonOf(data));
     if (key !== getApiKey()) return { ok: false, status: 0, data: null, reason: 'Authorization changed. Try again.' };
     return { ok: r.ok, status: r.status, data, reason };
   } catch (e) {
@@ -202,28 +210,39 @@ function walletPost(path, body) {
   });
 }
 
-// Every node has a status, so "not found" is an error here and not an answer.
+// Sync state, both tips, download progress and the position against the peers.
+// Every node has them, so "not found" is an error here and not an answer.
 // Rejects with a ReadError, so an error answer is not taken for a lost node.
 async function getStatus() {
-  const status = await lookupJson('/api/v1/status');
+  const status = await lookupJson('/api/v1/node/sync');
   if (!status) throw new ReadError(404, 'not found');
   return status;
 }
 
+const itemsOf = async (path) => (await getJson(path))?.items ?? null;
+
+// The parameters are public; the operator's own targets need the key. Without
+// them `configured_votes` is null.
+async function getVotes() {
+  const [votes, own] = await Promise.all([
+    getJson('/api/v1/voting/votes'),
+    getApiKey() ? itemsOf('/api/v1/voting/operator-votes') : null,
+  ]);
+  return votes && { ...votes, configured_votes: own };
+}
+
 export const api = {
   status: getStatus,
-  info: () => getJson('/api/v1/info'),
-  sync: () => getJson('/api/v1/sync'),
-  // Local heights against the heights peers report.
-  chainPosition: () => getJson('/api/v1/diagnostics/chain-position'),
-  tip: () => getJson('/api/v1/tip'),
-  identity: () => getJson('/api/v1/identity'),
-  host: () => getJson('/api/v1/host'),
+  // The same as `status`, or null when the read fails.
+  sync: () => getJson('/api/v1/node/sync'),
+  // Version, network, mode and features.
+  info: () => getJson('/api/v1/node/info'),
+  host: () => getJson('/api/v1/node/host'),
   indexedHeight: (fresh = false) => getIndexStatus('/blockchain/indexedHeight', fresh),
   // Operator health superset of indexedHeight (self-repair markers + totals).
-  // 404s on indexer-less wiring — the UI reads null as "extra-index disabled".
+  // Null without an index — the UI reads that as "extra-index disabled".
   indexerStatus: () => getIndexStatus('/api/v1/indexer/status'),
-  recentBlocks: (n = 10) => getJson(`/api/v1/blocks/recent?n=${n}`),
+  recentBlocks: (n = 10) => itemsOf(`/api/v1/chain/blocks?limit=${n}`),
   // Operator event feed (bounded ring tail). `since` = last-seen seq.
   events: (since = 0) => getJson(`/api/v1/events${since ? `?since=${since}` : ''}`),
   // Structured logs share the operator gate and stale-key response protection.
@@ -236,23 +255,23 @@ export const api = {
   miningRewardAddress: () => getMiningFact('/mining/rewardAddress'),
   miningRewardPublicKey: () => getMiningFact('/mining/rewardPublicKey'),
   // Network mining landscape: last-`window` headers folded by miner pk,
-  // addresses derived server-side. Rides the chain reader (404 = old node).
-  minerStats: (window = 720) => getJson(`/api/v1/mining/minerStats?window=${window}`),
+  // addresses derived server-side.
+  minerStats: (window = 720) => getJson(`/api/v1/mining/miner-stats?window=${window}`),
   // Emission schedule facts at a height ({minerReward, reemitted, …} nanoERG).
   emissionAt: (height) => getJson(`/emission/at/${height}`),
   storageRentMatures: getRentPage,
-  difficultyHistory: (b = 60) => getJson(`/api/v1/difficulty/history?blocks=${b}`),
+  difficultyHistory: (b = 60) => itemsOf(`/api/v1/stats/difficulty?limit=${b}`),
   // Mempool wait-time histogram: bins+1 buckets of {nTxns, totalFee}.
   poolHistogram: (bins = 10, maxtimeMs = 3_600_000) =>
     getJson(`/transactions/poolHistogram?bins=${bins}&maxtime=${maxtimeMs}`),
-  peers: () => getJson('/api/v1/peers'),
+  peers: () => itemsOf('/api/v1/network/peers?limit=1024'),
   mempoolSummary: () => getJson('/api/v1/mempool/summary'),
-  mempoolTransactions: () => getJson('/api/v1/mempool/transactions'),
-  txDetail: (id) => getJson(`/api/v1/transactions/${id}/detail`),
-  votes: () => getJson('/api/v1/votes'),
-  votesHistory: () => getJson('/api/v1/votes/history'),
+  mempoolTransactions: () => getJson('/api/v1/mempool/transactions?limit=200'),
+  txDetail: (id) => getJson(`/api/v1/transactions/${id}`),
+  votes: getVotes,
+  votesHistory: () => getJson('/api/v1/voting/history'),
   // Auth-gated write: `votes` is the full desired set (replaces current).
-  setVotes: (votes) => postJson('/api/v1/votes', { votes }),
+  setVotes: (votes) => postJson('/api/v1/voting/operator-votes', { votes }),
   // Wallet section: api_key-gated; each returns { ok, status, data, reason }.
   // /lock and /deriveNextKey are GET routes (see ergo-api wallet/mod.rs).
   wallet: {
