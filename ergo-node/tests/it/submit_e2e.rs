@@ -92,6 +92,12 @@ async fn api_unconfigured_boot_serves_reads_and_denies_shutdown() {
     for (method, path, expected) in [
         ("POST", "/node/shutdown", "403 Forbidden"),
         ("GET", "/info", "200 OK"),
+        // The node checks transactions; this body holds none.
+        (
+            "POST",
+            "/api/v1/transactions/check",
+            "the body is empty, expected a transaction",
+        ),
     ] {
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         let req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
@@ -100,7 +106,7 @@ async fn api_unconfigured_boot_serves_reads_and_denies_shutdown() {
         stream.read_to_end(&mut response).await.unwrap();
         let text = String::from_utf8(response).unwrap();
         assert!(text.contains(expected), "{text}");
-        if method == "POST" {
+        if path == "/node/shutdown" {
             assert!(text.contains("api-key-not-configured"));
         }
     }

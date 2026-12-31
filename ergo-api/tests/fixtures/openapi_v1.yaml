@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Ergo Rust Node — RUST API
-  description: 'Compatibility fragment for RUST API product routes under `/api/v1/*`: chain/boxes/tokens/addresses/mempool/transactions reads, tx-intelligence (build/simulate/fee-estimate/status), the ErgoScript playground (`script/*`), semantic decode (`protocols/*`, `boxes/decode`), light-client trustless-sync proofs (`light/*`), time-series analytics (`stats/*`), operator diagnostics, webhooks, real-time WebSocket subscriptions, and node/network/mining/voting operator controls. The canonical complete document is served at `/api-docs/openapi-rust.yaml`. Every error from these routes follows the nested error envelope (`error.reason`/`error.message`/`error.detail`); `reason` is the stable machine-readable field to switch on. Query `GET /api/v1/node/health` to confirm a running node''s state. Realtime and webhook cursors (`seq`, `previous_seq`, `event_seq`, `since`, `next_seq`, `oldest_seq`, `latest_seq`, `last_seq` and persistence watermarks) are unsigned 64-bit JSON integers and can exceed 2^53-1 after crash reservations. Clients must preserve them exactly with a lossless JSON parser; JavaScript Number and ordinary JSON.parse are unsafe. Use BigInt with a lossless parser and send cursor query parameters as decimal text.'
+  description: 'Compatibility fragment for RUST API product routes under `/api/v1/*`: chain/boxes/tokens/addresses/mempool/transactions reads, tx-intelligence (check/build/fee-estimate/status), the ErgoScript playground (`script/*`), semantic decode (`protocols/*`, `boxes/decode`), light-client trustless-sync proofs (`light/*`), time-series analytics (`stats/*`), operator diagnostics, webhooks, real-time WebSocket subscriptions, and node/network/mining/voting operator controls. The canonical complete document is served at `/api-docs/openapi-rust.yaml`. Every error from these routes follows the nested error envelope (`error.reason`/`error.message`/`error.detail`); `reason` is the stable machine-readable field to switch on. Query `GET /api/v1/node/health` to confirm a running node''s state. Realtime and webhook cursors (`seq`, `previous_seq`, `event_seq`, `since`, `next_seq`, `oldest_seq`, `latest_seq`, `last_seq` and persistence watermarks) are unsigned 64-bit JSON integers and can exceed 2^53-1 after crash reservations. Clients must preserve them exactly with a lossless JSON parser; JavaScript Number and ordinary JSON.parse are unsafe. Use BigInt with a lossless parser and send cursor query parameters as decimal text.'
   license:
     name: MIT OR Apache-2.0
     identifier: MIT OR Apache-2.0
@@ -5061,41 +5061,73 @@ paths:
       tags:
       - transactions
       summary: |-
-        `POST /api/v1/transactions/check` — validate raw tx bytes without
-        broadcasting. Also mounted at `POST /api/v1/mempool/check` (Overlap O1).
+        `POST /api/v1/transactions/check` — what is wrong with a transaction: all
+        broken rules at once, and for a script that is false the conditions that
+        are, with their values. Nothing is sent or kept. Also mounted at
+        `POST /api/v1/mempool/check`.
       operationId: check
+      parameters:
+      - name: mempool
+        in: query
+        description: |-
+          `false`: check against the last block only. Outputs of pool
+          transactions are then unknown, and inputs the pool spends are free.
+        required: false
+        schema:
+          type: boolean
+      - name: signed
+        in: query
+        description: |-
+          `true`: check the proofs even if there are none. `false`: do not check
+          them. By default they are checked if any input has one.
+        required: false
+        schema:
+          type: boolean
       requestBody:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/RawTransactionBytes'
+              $ref: '#/components/schemas/TxCheckBody'
         required: true
       responses:
         '200':
-          description: Would be admitted — `{ tx_id }`
+          description: The report, for valid and invalid transactions alike
           content:
             application/json:
-              schema: {}
+              schema:
+                $ref: '#/components/schemas/TxCheckReport'
         '400':
-          description: Would be rejected by admission
+          description: The body is no transaction (deserialize); the detail names the place
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/V1Error'
         '409':
-          description: Already in the pool (duplicate), or the node takes no transactions (submit_disabled)
+          description: This node holds no UTXO set to check against (submit_disabled)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1Error'
+        '413':
+          description: The body or the transaction is too large
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V1Error'
+        '429':
+          description: Rate limited
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/V1Error'
         '503':
-          description: Node still syncing (node_not_ready) or busy (overloaded), both with Retry-After; or shutting down
+          description: The node has no block yet (node_not_ready), is busy (overloaded) or shutting down
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/V1Error'
         '504':
-          description: Admission timed out
+          description: The check timed out
           content:
             application/json:
               schema:
@@ -5141,57 +5173,6 @@ paths:
                 $ref: '#/components/schemas/V1Error'
         '409':
           description: Fee estimation not wired on this node
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/V1Error'
-  /api/v1/transactions/simulate:
-    post:
-      tags:
-      - transactions
-      summary: |-
-        `POST /api/v1/transactions/simulate` — dry-run an assembled tx: accept/reject
-        + cost + conflicts, NO broadcast and NO mempool mutation.
-      operationId: v1_transactions_simulate_post
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/SimulateBody'
-        required: true
-      responses:
-        '200':
-          description: Simulation outcome (valid:false is a normal result, not an error)
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/SimulateResponse'
-        '400':
-          description: Malformed tx bytes, or a malformed/transient admission rejection
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/V1Error'
-        '409':
-          description: Simulation not wired on this node
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/V1Error'
-        '413':
-          description: Assembled tx exceeds the simulate body cap
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/V1Error'
-        '503':
-          description: Node overloaded or shutting down
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/V1Error'
-        '504':
-          description: Simulation timed out
           content:
             application/json:
               schema:
@@ -7411,16 +7392,6 @@ components:
           type: string
         token_id:
           type: string
-    AssumeContextDto:
-      type: object
-      required:
-      - height
-      properties:
-        height:
-          type: integer
-          format: int32
-          minimum: 0
-      additionalProperties: false
     BanRequest:
       type: object
       required:
@@ -11034,19 +11005,323 @@ components:
           type: integer
           format: int32
           minimum: 0
-    TxReprDto:
-      oneOf:
-      - type: object
-        required:
-        - bytes
-        - type
-        properties:
-          bytes:
-            type: string
+    TxCheckBalance:
+      type: object
+      required:
+      - complete
+      - erg
+      - tokens
+      properties:
+        complete:
+          type: boolean
+          description: '`false`: some input boxes are not known, and `in` is without them.'
+        erg:
+          $ref: '#/components/schemas/TxCheckErg'
+        tokens:
+          type: array
+          items:
+            $ref: '#/components/schemas/TxCheckToken'
+    TxCheckBody:
+      type: object
+      description: |-
+        The body: a transaction as `GET /blocks/{id}/transactions` returns it, an
+        EIP-12 transaction, or `{"bytes": "<hex>"}`.
+      required:
+      - inputs
+      - dataInputs
+      - outputs
+      properties:
+        bytes:
           type:
+          - string
+          - 'null'
+          description: The serialized transaction as hex, instead of all other fields.
+        dataInputs:
+          type: array
+          items:
+            type: object
+        inputs:
+          type: array
+          items:
+            type: object
+          description: |-
+            `boxId` and `spendingProof`, or `boxId` and `extension` when unsigned.
+            With the data of the box as well (`value`, `ergoTree`, `assets`,
+            `additionalRegisters`, `creationHeight`, `transactionId`, `index`) a
+            box the node does not know can still have its script checked.
+        outputs:
+          type: array
+          items:
+            type: object
+          description: |-
+            `value`, `ergoTree`, `creationHeight`, `assets`, `additionalRegisters`.
+            Amounts are numbers or strings.
+    TxCheckBoxSource:
+      type: string
+      description: Where a box was found.
+      enum:
+      - utxo
+      - pool
+      - request
+    TxCheckCondition:
+      type: object
+      required:
+      - text
+      - condition
+      - values
+      - path
+      properties:
+        condition:
+          type: string
+          description: The condition alone.
+        error:
+          type:
+          - string
+          - 'null'
+          description: Set when the operation failed instead of giving false.
+        path:
+          type: array
+          items:
             type: string
-            enum:
-            - bytes
+          description: 'How the script came to it: branches taken, alternatives, elements.'
+        text:
+          type: string
+          description: The condition and its values in one line.
+        values:
+          type: array
+          items:
+            $ref: '#/components/schemas/TxCheckValue'
+          description: The parts of it that are not constants.
+    TxCheckErg:
+      type: object
+      required:
+      - in
+      - out
+      properties:
+        in:
+          type: string
+        out:
+          type: string
+    TxCheckExplanation:
+      type: object
+      description: Which conditions of a script are false.
+      required:
+      - available
+      - conditions
+      properties:
+        available:
+          type: boolean
+          description: '`false`: the conditions could not be named; `note` says why.'
+        conditions:
+          type: array
+          items:
+            $ref: '#/components/schemas/TxCheckCondition'
+        note:
+          type:
+          - string
+          - 'null'
+    TxCheckInput:
+      type: object
+      required:
+      - index
+      - box_id
+      - status
+      properties:
+        box_id:
+          type: string
+        index:
+          type: integer
+          minimum: 0
+        needs:
+          type:
+          - string
+          - 'null'
+          description: What has to be proven to spend the box, when that is still open.
+        source:
+          oneOf:
+          - $ref: '#/components/schemas/TxCheckBoxSource'
+          - type: 'null'
+        status:
+          $ref: '#/components/schemas/TxCheckInputStatus'
+        value:
+          type:
+          - string
+          - 'null'
+          description: NanoERG; `null` for a box that is not known.
+    TxCheckInputStatus:
+      type: string
+      description: How far one input came.
+      enum:
+      - ok
+      - storage_rent
+      - needs_signature
+      - missing
+      - script_false
+      - script_error
+      - proof_missing
+      - proof_wrong
+      - storage_rent_refused
+      - not_checked
+    TxCheckPool:
+      type: object
+      description: The view of this node's pool, which has limits of its own.
+      required:
+      - problems
+      properties:
+        accepted:
+          type:
+          - boolean
+          - 'null'
+          description: |-
+            Whether the pool would take the transaction; `null` when that is open:
+            it is not signed yet, it competes with a pool transaction, or the pool
+            was left out of the check.
+        problems:
+          type: array
+          items:
+            $ref: '#/components/schemas/TxCheckProblem'
+          description: Why it would not. None of these make the transaction invalid.
+    TxCheckProblem:
+      type: object
+      description: One thing that is wrong.
+      required:
+      - code
+      - message
+      - details
+      properties:
+        code:
+          type: string
+          description: A stable name for the kind of problem.
+        data_input:
+          type:
+          - integer
+          - 'null'
+          minimum: 0
+        details:
+          type: object
+          description: The numbers behind the sentence.
+        explanation:
+          oneOf:
+          - $ref: '#/components/schemas/TxCheckExplanation'
+            description: 'For a script or a proof: which conditions are false.'
+          - type: 'null'
+        input:
+          type:
+          - integer
+          - 'null'
+          minimum: 0
+        message:
+          type: string
+          description: One sentence.
+        output:
+          type:
+          - integer
+          - 'null'
+          minimum: 0
+    TxCheckReport:
+      type: object
+      description: What a node found out about one transaction. Amounts are strings.
+      required:
+      - id
+      - signed
+      - height
+      - size
+      - fee
+      - cost_limit
+      - balance
+      - inputs
+      - problems
+      - pool
+      - notes
+      properties:
+        balance:
+          $ref: '#/components/schemas/TxCheckBalance'
+        cost:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Block cost units; `null` when not every script ran to its end.
+          minimum: 0
+        cost_limit:
+          type: integer
+          format: int64
+          description: The most a block may cost.
+          minimum: 0
+        fee:
+          type: string
+          description: NanoERG paid to the miner's fee contract.
+        height:
+          type: integer
+          format: int32
+          description: 'The height of the block the transaction was checked for: the next one.'
+          minimum: 0
+        id:
+          type: string
+        inputs:
+          type: array
+          items:
+            $ref: '#/components/schemas/TxCheckInput'
+        notes:
+          type: array
+          items:
+            type: string
+          description: Remarks that are no problems.
+        pool:
+          $ref: '#/components/schemas/TxCheckPool'
+          description: What this node's own pool makes of it.
+        problems:
+          type: array
+          items:
+            $ref: '#/components/schemas/TxCheckProblem'
+          description: |-
+            Every rule of the network the transaction breaks, as far as it could
+            be checked.
+        signed:
+          type: boolean
+          description: |-
+            `false`: no input has a proof, so the scripts were evaluated and the
+            signatures were not checked. `valid` then means "valid once signed".
+        size:
+          type: integer
+          description: Bytes of the transaction.
+          minimum: 0
+        valid:
+          type:
+          - boolean
+          - 'null'
+          description: |-
+            Whether the next block could hold the transaction. `null` when the
+            check ended on a limit of its own before it could tell.
+    TxCheckToken:
+      type: object
+      required:
+      - id
+      - in
+      - out
+      - minted
+      - burned
+      properties:
+        burned:
+          type: string
+        id:
+          type: string
+        in:
+          type: string
+        minted:
+          type: string
+        out:
+          type: string
+    TxCheckValue:
+      type: object
+      required:
+      - expression
+      - value
+      properties:
+        expression:
+          type: string
+        value:
+          type: string
     TypedConstant:
       type: object
       description: |-
@@ -12870,16 +13145,6 @@ components:
           items:
             $ref: '#/components/schemas/WireAsset'
         value:
-          type: string
-    WireConflict:
-      type: object
-      required:
-      - box_id
-      - conflicting_tx_id
-      properties:
-        box_id:
-          type: string
-        conflicting_tx_id:
           type: string
   securitySchemes:
     ApiKeyAuth:

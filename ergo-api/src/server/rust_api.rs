@@ -205,6 +205,7 @@ pub(super) fn wallet_router(
 
 pub(super) struct ProductRouterState {
     pub script: crate::v1::script::ScriptState,
+    pub tx_check: crate::v1::tx_check::TxCheckState,
     pub api: crate::v1::V1State,
     pub wallet_chain: Option<Arc<dyn crate::traits::WalletChain>>,
     pub operator: crate::v1::OperatorState,
@@ -225,6 +226,10 @@ pub(super) fn product_router(state: ProductRouterState) -> FamilyRouter {
             state.script,
             state.governor.clone(),
             state.auth.clone(),
+        ))
+        .merge(crate::v1::tx_check::tx_check_router(
+            state.tx_check,
+            state.governor.clone(),
         ))
         .merge(crate::v1::v1_router(
             state.api.clone(),

@@ -30,6 +30,7 @@ pub mod realtime;
 mod results;
 pub mod routes;
 pub mod script;
+pub mod tx_check;
 pub mod webhooks;
 
 pub use auth::{

@@ -376,10 +376,9 @@ async fn mutating_submit_path_is_rejected_before_dispatch() {
 }
 
 #[tokio::test]
-async fn build_and_simulate_and_check_are_also_rejected() {
+async fn build_and_check_are_also_rejected() {
     for path in [
         "/api/v1/transactions/build",
-        "/api/v1/transactions/simulate",
         "/api/v1/transactions/check",
         "/api/v1/mempool/submit",
     ] {

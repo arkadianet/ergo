@@ -561,7 +561,6 @@ mod tests {
         assert!(!has(Method::POST, "/api/v1/transactions/submit"));
         assert!(!has(Method::POST, "/api/v1/transactions/check"));
         assert!(!has(Method::POST, "/api/v1/transactions/build"));
-        assert!(!has(Method::POST, "/api/v1/transactions/simulate"));
         assert!(!has(Method::POST, "/api/v1/mempool/submit"));
         assert!(!has(Method::POST, "/api/v1/mempool/check"));
         // Sanity: the table is non-trivially populated (a real read surface).

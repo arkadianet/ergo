@@ -1,0 +1,375 @@
+use std::sync::Mutex;
+
+use axum::body::{to_bytes, Body};
+use axum::http::{Request, StatusCode};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+use super::body::read_body;
+use super::*;
+
+// ----- helpers -----
+
+const TREE: &str = "0008cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+
+/// A block's transactions as `GET /blocks/{id}/transactions` answers them.
+fn block() -> Vec<Value> {
+    let text = std::fs::read_to_string("../test-vectors/mainnet/block_836113.json").unwrap();
+    let block: Value = serde_json::from_str(&text).unwrap();
+    block["blockTransactions"]["transactions"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+fn small() -> Value {
+    json!({
+        "inputs": [{"boxId": "01".repeat(32), "spendingProof": {"proofBytes": "aabb", "extension": {}}}],
+        "dataInputs": [],
+        "outputs": [{
+            "value": 1_000_000_000u64,
+            "ergoTree": TREE,
+            "creationHeight": 100,
+            "assets": [{"tokenId": "02".repeat(32), "amount": 7}],
+            "additionalRegisters": {"R4": "0500"},
+        }],
+    })
+}
+
+fn read(body: &Value) -> Result<body::ReadBody, String> {
+    read_body(&serde_json::to_vec(body).unwrap())
+}
+
+fn refusal(change: impl FnOnce(&mut Value)) -> String {
+    let mut body = small();
+    change(&mut body);
+    read(&body).unwrap_err()
+}
+
+struct Stub {
+    asked: Mutex<Vec<TxCheckRequest>>,
+    answer: Result<(), TxCheckError>,
+}
+
+impl NodeTxCheck for Stub {
+    fn check(&self, request: TxCheckRequest) -> Result<TxCheckReport, TxCheckError> {
+        self.asked.lock().unwrap().push(request);
+        self.answer.clone().map(|()| TxCheckReport {
+            valid: Some(true),
+            id: "ab".repeat(32),
+            signed: true,
+            height: 5,
+            size: 1,
+            fee: "0".into(),
+            cost: None,
+            cost_limit: 9,
+            balance: TxCheckBalance {
+                complete: true,
+                erg: TxCheckErg {
+                    input: "1".into(),
+                    output: "1".into(),
+                },
+                tokens: vec![],
+            },
+            inputs: vec![],
+            problems: vec![],
+            pool: TxCheckPool {
+                accepted: Some(true),
+                problems: vec![],
+            },
+            notes: vec![],
+        })
+    }
+}
+
+async fn post_to(
+    stub: Option<Arc<Stub>>,
+    path: &str,
+    body: impl Into<Body>,
+) -> (StatusCode, Value) {
+    let router = tx_check_router(
+        TxCheckState {
+            node: stub.map(|stub| stub as Arc<dyn NodeTxCheck>),
+            compute: ComputePool::default(),
+            limits: ScriptConfig::default(),
+        },
+        Governor::new(Default::default()).unwrap(),
+    );
+    let request = Request::post(path)
+        .header("content-type", "application/json")
+        .body(body.into())
+        .unwrap();
+    let response = router.oneshot(request).await.unwrap();
+    let status = response.status();
+    let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    (status, serde_json::from_slice(&body).unwrap())
+}
+
+fn stub(answer: Result<(), TxCheckError>) -> Arc<Stub> {
+    Arc::new(Stub {
+        asked: Mutex::default(),
+        answer,
+    })
+}
+
+// ----- bodies -----
+
+/// The node's own JSON, with ids and sizes, gives the bytes with that id.
+#[test]
+fn the_json_of_a_block_is_read() {
+    let all = block();
+    assert!(all.len() > 30);
+    for tx in &all {
+        let read = read(tx).unwrap();
+        let mut reader = ergo_primitives::reader::VlqReader::new(&read.bytes);
+        let parsed = ergo_ser::transaction::read_transaction(&mut reader).unwrap();
+        let message = ergo_ser::transaction::bytes_to_sign(&parsed).unwrap();
+        let id = hex::encode(ergo_primitives::digest::blake2b256(&message).as_bytes());
+        assert_eq!(tx["id"], id);
+        assert_eq!(read.claimed_id, Some(id));
+        assert_eq!(tx["size"], read.bytes.len());
+        assert!(read.notes.is_empty(), "{:?}", read.notes);
+    }
+}
+
+#[test]
+fn shapes_of_the_same_transaction() {
+    let expected = read(&small()).unwrap().bytes;
+
+    let mut strings = small();
+    strings["outputs"][0]["value"] = json!("1000000000");
+    strings["outputs"][0]["assets"][0]["amount"] = json!("7");
+    strings["outputs"][0]["creationHeight"] = json!("100");
+    strings["id"] = json!("ff");
+    strings["size"] = json!(1);
+    assert_eq!(read(&strings).unwrap().bytes, expected);
+
+    let mut explorer = small();
+    explorer["outputs"][0]["additionalRegisters"]["R4"] =
+        json!({"serializedValue": "0500", "sigmaType": "SLong", "renderedValue": "0"});
+    explorer["outputs"][0]["address"] = json!("9x");
+    explorer.as_object_mut().unwrap().remove("dataInputs");
+    assert_eq!(read(&explorer).unwrap().bytes, expected);
+
+    let bytes = json!({"bytes": hex::encode(&expected)});
+    assert_eq!(read(&bytes).unwrap().bytes, expected);
+
+    // Unsigned: the variables sit at the input.
+    let mut unsigned = small();
+    unsigned["inputs"][0] = json!({"boxId": "01".repeat(32), "extension": {"3": "0500"}});
+    let mut signed = small();
+    signed["inputs"][0]["spendingProof"] = json!({"proofBytes": "", "extension": {"3": "0500"}});
+    assert_eq!(read(&unsigned).unwrap().bytes, read(&signed).unwrap().bytes);
+}
+
+/// An EIP-12 input carries its box; the box counts only under its own id.
+#[test]
+fn boxes_in_the_inputs() {
+    let output = block()[1]["outputs"][0].clone();
+    let mut body = small();
+    let mut input = output.clone();
+    input["extension"] = json!({});
+    body["inputs"][0] = input;
+    let found = read(&body).unwrap();
+    let id = output["boxId"].as_str().unwrap();
+    assert_eq!(found.boxes.len(), 1);
+    assert_eq!(
+        hex::encode(
+            found
+                .boxes
+                .values()
+                .next()
+                .unwrap()
+                .box_id()
+                .unwrap()
+                .as_bytes()
+        ),
+        id
+    );
+    assert!(found.notes.is_empty());
+
+    body["inputs"][0]["value"] = json!("5");
+    let found = read(&body).unwrap();
+    assert!(found.boxes.is_empty());
+    assert!(found.notes[0].starts_with("inputs[0]: the box data does not belong to this boxId"));
+}
+
+/// Extension entries keep the order they are written in: the bytes, and with
+/// them the signature, depend on it.
+#[test]
+fn variables_keep_their_order() {
+    let body = |variables: &str| {
+        let text = serde_json::to_string(&small()).unwrap();
+        read_body(text.replace("\"extension\":{}", variables).as_bytes())
+            .unwrap()
+            .bytes
+    };
+    let up = body(r#""extension":{"1":"0502","2":"0504"}"#);
+    let down = body(r#""extension":{"2":"0504","1":"0502"}"#);
+    assert_ne!(up, down);
+}
+
+#[test]
+fn a_malformed_body_names_the_place() {
+    let cut = "a".repeat(63);
+    for (found, expected) in [
+        (
+            refusal(|b| b["outputs"][0]["assets"][0]["tokenId"] = json!(cut)),
+            "outputs[0].assets[0].tokenId: 63 characters, expected 64",
+        ),
+        (
+            refusal(|b| b["inputs"][0]["boxId"] = json!("zz".repeat(32))),
+            "inputs[0].boxId: 'z' at character 0 is no hex digit",
+        ),
+        (
+            refusal(|b| b["inputs"][0]["boxId"] = json!(null)),
+            "inputs[0].boxId: missing",
+        ),
+        (
+            refusal(|b| b["inputs"][0]["spendingProof"]["proofBytes"] = json!("abc")),
+            "inputs[0].spendingProof.proofBytes: 3 hex digits, expected an even number",
+        ),
+        (
+            refusal(|b| b["inputs"][0]["spendingProof"]["extension"] = json!({"300": "0500"})),
+            "inputs[0].spendingProof.extension[\"300\"]: the key is not a number from 0 to 127",
+        ),
+        (
+            refusal(|b| b["outputs"][0]["value"] = json!(1.5)),
+            "outputs[0].value: a number with a fraction or out of range, expected a whole number",
+        ),
+        (
+            refusal(|b| b["outputs"][0]["value"] = json!("1e9")),
+            "outputs[0].value: \"1e9\" is not a whole number",
+        ),
+        (
+            refusal(|b| b["outputs"][0]["value"] = json!(-1)),
+            "outputs[0].value: -1 is negative",
+        ),
+        (
+            refusal(|b| b["outputs"][0]["value"] = json!(u64::MAX)),
+            "outputs[0].value: 18446744073709551615 is larger than 9223372036854775807",
+        ),
+        (
+            refusal(|b| b["outputs"][0]["assets"] = json!({})),
+            "outputs[0].assets: an object, expected an array",
+        ),
+        (
+            refusal(|b| b["outputs"][0]["additionalRegisters"] = json!({"R3": "0500"})),
+            "outputs[0].additionalRegisters.R3: a box has only the registers R4 to R9",
+        ),
+        (
+            refusal(|b| b["dataInputs"] = json!([{"boxId": 5}])),
+            "dataInputs[0].boxId: a number, expected a string",
+        ),
+        (
+            refusal(|b| *b = json!([])),
+            "the body is an array, expected a transaction as JSON object",
+        ),
+        (refusal(|b| *b = json!({"id": "x"})), "inputs: missing"),
+        (
+            refusal(|b| *b = json!({"bytes": "0"})),
+            "bytes: 1 hex digits, expected an even number",
+        ),
+    ] {
+        assert_eq!(found, expected);
+    }
+    // The decoders behind the shape name the place as well.
+    let tree = refusal(|b| b["outputs"][0]["ergoTree"] = json!("0008"));
+    assert!(tree.starts_with("outputs[0].ergoTree"), "{tree}");
+    let register = refusal(|b| b["outputs"][0]["additionalRegisters"] = json!({"R4": "05"}));
+    assert!(
+        register.starts_with("outputs[0]") && register.contains("R4"),
+        "{register}"
+    );
+    let variable = refusal(|b| b["inputs"][0]["spendingProof"]["extension"] = json!({"1": "05"}));
+    assert!(
+        variable.starts_with("inputs[0].spendingProof.extension[1]"),
+        "{variable}"
+    );
+    assert!(read_body(b"{\"inputs\": [,")
+        .unwrap_err()
+        .contains("line 1 column 13"));
+    assert!(read_body(b" ").unwrap_err().contains("empty"));
+    let deep = "[".repeat(100_000);
+    assert!(read_body(deep.as_bytes())
+        .unwrap_err()
+        .contains("recursion"));
+}
+
+#[test]
+fn a_misspelt_field_is_noted() {
+    let mut body = small();
+    body["outputs"][0]["asets"] = json!([]);
+    assert_eq!(
+        read(&body).unwrap().notes,
+        ["outputs[0].asets was ignored: no such field is known"]
+    );
+}
+
+// ----- the route -----
+
+#[tokio::test]
+async fn the_node_is_asked_within_the_limits_of_scripts() {
+    for path in ["/api/v1/transactions/check", "/api/v1/mempool/check"] {
+        let stub = stub(Ok(()));
+        let mut body = small();
+        body["id"] = json!("cd".repeat(32));
+        let uri = format!("{path}?mempool=false&signed=true");
+        let (status, answer) = post_to(Some(stub.clone()), &uri, body.to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["valid"], true);
+        // The id in the body is not that of the transaction.
+        assert!(answer["notes"][0]
+            .as_str()
+            .unwrap()
+            .contains("has the id abab"));
+        let asked = stub.asked.lock().unwrap();
+        assert!(!asked[0].use_mempool);
+        assert_eq!(asked[0].signed, Some(true));
+        assert_eq!(asked[0].max_cost, crate::v1::script::DEFAULT_MAX_COST);
+        assert_eq!(
+            asked[0].max_eval_bytes,
+            crate::v1::script::DEFAULT_MAX_EVAL_BYTES
+        );
+    }
+}
+
+#[tokio::test]
+async fn refusals() {
+    let path = "/api/v1/transactions/check";
+    let body = small().to_string();
+    let too_large = json!({"bytes": "00".repeat(MAX_TRANSACTION_BYTES + 1)}).to_string();
+    for (node, uri, body, status, reason) in [
+        (None, path, body.clone(), 409, "submit_disabled"),
+        (Some(Ok(())), path, "{}".to_owned(), 400, "deserialize"),
+        (Some(Ok(())), path, too_large, 413, "intent_too_large"),
+        (
+            Some(Err(TxCheckError::Unavailable("why".into()))),
+            path,
+            body.clone(),
+            503,
+            "node_not_ready",
+        ),
+        (
+            Some(Err(TxCheckError::Unreadable("bytes: x".into()))),
+            path,
+            body.clone(),
+            400,
+            "deserialize",
+        ),
+        (
+            Some(Err(TxCheckError::Internal)),
+            path,
+            body.clone(),
+            500,
+            "internal_error",
+        ),
+    ] {
+        let (found, answer) = post_to(node.map(stub), uri, body).await;
+        assert_eq!(found.as_u16(), status, "{answer}");
+        assert_eq!(answer["error"]["reason"], reason);
+        assert_ne!(answer["error"]["detail"], "");
+    }
+    let (status, _) = post_to(Some(stub(Ok(()))), &format!("{path}?mempol=false"), body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}

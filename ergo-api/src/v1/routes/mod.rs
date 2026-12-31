@@ -65,8 +65,7 @@ pub struct V1State {
     pub chain: Option<Arc<dyn NodeChainQuery>>,
     /// Extra-index reader — the confirmed side of `transactions/{tx_id}`.
     pub indexer: Option<Arc<dyn IndexerQuery>>,
-    /// Submit bridge — `transactions/{submit,check}` + the non-mutating
-    /// `transactions/simulate` (`NodeSubmit::simulate`).
+    /// Submit bridge — `transactions/submit`.
     pub submit: Option<Arc<dyn NodeSubmit>>,
     /// Keyless transaction builder — backs `POST /transactions/build`.
     /// `None` until the extracted keyless core is wired; the endpoint then
@@ -487,7 +486,6 @@ pub fn v1_router(state: V1State, governor: Arc<Governor>) -> Router {
         // ----- transactions reads + submit -----
         .route("/api/v1/transactions/{tx_id}", get(transactions::tx_by_id))
         .route("/api/v1/transactions/submit", post(transactions::submit))
-        .route("/api/v1/transactions/check", post(transactions::check))
         // ----- transactions/* intelligence reads -----
         .route(
             "/api/v1/transactions/fee-estimate",
@@ -517,10 +515,6 @@ pub fn v1_router(state: V1State, governor: Arc<Governor>) -> Router {
         .route(
             super::MEMPOOL_SUBMIT_ALIAS.axum_path,
             post(transactions::submit),
-        )
-        .route(
-            super::MEMPOOL_CHECK_ALIAS.axum_path,
-            post(transactions::check),
         )
         // ----- boxes/* -----
         .route("/api/v1/boxes/range", get(boxes::box_range))
@@ -614,12 +608,10 @@ pub fn v1_router(state: V1State, governor: Arc<Governor>) -> Router {
             governor_mw,
         ));
 
-    // Compute — attacker-influenced coin selection / validation (§2.2). The
-    // heavier `tx_intent` build + the non-mutating simulate sit here so the
-    // load-bearing bound is the cost governor's `Compute` weight, not auth.
+    // Compute — attacker-influenced coin selection (§2.2): the load-bearing
+    // bound is the cost governor's `Compute` weight, not auth.
     let compute: Router<V1State> = Router::new()
         .route("/api/v1/transactions/build", post(tx_intel::build))
-        .route("/api/v1/transactions/simulate", post(tx_intel::simulate))
         .route_layer(axum::middleware::from_fn_with_state(
             governor.state(RouteClass::Compute),
             governor_mw,

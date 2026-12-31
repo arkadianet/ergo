@@ -22,7 +22,7 @@ use ergo_api::compat::types::ScalaMerkleProof;
 use ergo_api::compat::NodeChainQuery;
 use ergo_api::traits::{
     BuiltChange, BuiltUnsigned, KeylessAsset, KeylessBuildRequest, MempoolView, NodeReadState,
-    NodeSubmit, NodeTxBuilder, NoopMempoolView, SimulateConflict, SimulateOutcome, TxBuildError,
+    NodeSubmit, NodeTxBuilder, NoopMempoolView, TxBuildError,
 };
 use ergo_api::types::{
     ApiFullBlockRef, ApiHeaderRef, ApiHealth, ApiInfo, ApiMempoolSummary, ApiMempoolTransaction,
@@ -937,7 +937,7 @@ async fn submit_rejection_maps_to_v1_envelope() {
     let (status, body) = send(
         app(deps),
         Method::POST,
-        "/api/v1/transactions/check",
+        "/api/v1/transactions/submit",
         Body::from(vec![9]),
     )
     .await;
@@ -952,7 +952,7 @@ async fn submit_rejection_maps_to_v1_envelope() {
 
 // ===== tx-intelligence group (§3.6 Phase-2) ===============================
 //
-// build (stub keyless builder), simulate (stub non-mutating validate),
+// build (stub keyless builder),
 // fee-estimate (StubChain fee oracle), status (pooled / confirmed / unknown).
 
 /// A valid mainnet P2PK address derived from the fixture pubkey — used as the
@@ -1022,61 +1022,6 @@ fn send_intent() -> serde_json::Value {
         "outputs": [ { "type": "payment", "address": p2pk(), "value": "1000000000" } ],
         "change_address": p2pk(),
     })
-}
-
-// ----- stub non-mutating simulate -----------------------------------------
-
-struct StubSimulate {
-    outcome: Result<SimulateOutcome, SubmitError>,
-}
-#[async_trait]
-impl NodeSubmit for StubSimulate {
-    async fn submit_transaction(&self, _b: Vec<u8>, _m: SubmitMode) -> Result<String, SubmitError> {
-        Err(SubmitError {
-            reason: "internal_error".to_string(),
-            detail: None,
-        })
-    }
-    async fn submit_transaction_json(
-        &self,
-        _i: ergo_api::compat::types::ScalaTransactionInput,
-        _m: SubmitMode,
-    ) -> Result<String, SubmitError> {
-        Err(SubmitError {
-            reason: "internal_error".to_string(),
-            detail: None,
-        })
-    }
-    async fn simulate(&self, _b: Vec<u8>, _h: Option<u32>) -> Result<SimulateOutcome, SubmitError> {
-        self.outcome.clone()
-    }
-}
-
-fn canned_sim(valid: bool) -> SimulateOutcome {
-    SimulateOutcome {
-        tx_id: tx_id(),
-        valid,
-        cost_units: 84_213,
-        max_block_cost: 8_000_000,
-        size_bytes: 1240,
-        fee_nano_erg: 1_100_000,
-        min_fee_required_nano_erg: 1_088_000,
-        fee_sufficient: valid,
-        spends_unknown_inputs: false,
-        conflicts: if valid {
-            Vec::new()
-        } else {
-            vec![SimulateConflict {
-                box_id: format!("{:064x}", 7u32),
-                conflicting_tx_id: tx_id(),
-            }]
-        },
-        warnings: Vec::new(),
-    }
-}
-
-fn sim_body() -> serde_json::Value {
-    serde_json::json!({ "tx": { "type": "bytes", "bytes": "00" } })
 }
 
 // ----- read stub that surfaces a pooled row -------------------------------
@@ -1330,82 +1275,6 @@ async fn build_invalid_change_address_is_invalid_address() {
     let (status, body) = post_json(Deps::default(), "/api/v1/transactions/build", body).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(reason(&body), "invalid_address");
-}
-
-// ----- simulate -----------------------------------------------------------
-
-#[tokio::test]
-async fn simulate_accept_returns_valid_cost_report() {
-    let deps = Deps {
-        submit: Some(Arc::new(StubSimulate {
-            outcome: Ok(canned_sim(true)),
-        })),
-        ..Deps::default()
-    };
-    let (status, body) = post_json(deps, "/api/v1/transactions/simulate", sim_body()).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["valid"], true);
-    assert_eq!(body["tx_id"], tx_id());
-    assert_eq!(body["cost_units"], 84_213);
-    assert_eq!(body["max_block_cost"], 8_000_000);
-    assert_eq!(body["fee"], "1100000");
-    assert_eq!(body["min_fee_required"], "1088000");
-    assert_eq!(body["fee_sufficient"], true);
-    assert_eq!(body["spends_unknown_inputs"], false);
-    assert!(body["conflicts"].as_array().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn simulate_reject_is_a_200_with_valid_false() {
-    let deps = Deps {
-        submit: Some(Arc::new(StubSimulate {
-            outcome: Ok(canned_sim(false)),
-        })),
-        ..Deps::default()
-    };
-    let (status, body) = post_json(deps, "/api/v1/transactions/simulate", sim_body()).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["valid"], false);
-    assert_eq!(body["fee_sufficient"], false);
-    assert_eq!(body["conflicts"][0]["box_id"], format!("{:064x}", 7u32));
-    assert_eq!(body["conflicts"][0]["conflicting_tx_id"], tx_id());
-}
-
-#[tokio::test]
-async fn simulate_without_submit_is_submit_disabled() {
-    let (status, body) =
-        post_json(Deps::default(), "/api/v1/transactions/simulate", sim_body()).await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(reason(&body), "submit_disabled");
-}
-
-#[tokio::test]
-async fn simulate_default_impl_is_route_unavailable() {
-    // A submit bridge that does NOT override `simulate` falls through to the
-    // trait default (route_disabled) → the honest 503 (G8 deferral).
-    let deps = Deps {
-        submit: Some(Arc::new(StubSubmit {
-            result: Ok(tx_id()),
-        })),
-        ..Deps::default()
-    };
-    let (status, body) = post_json(deps, "/api/v1/transactions/simulate", sim_body()).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(reason(&body), "route_unavailable");
-}
-
-#[tokio::test]
-async fn simulate_bad_hex_is_deserialize() {
-    let deps = Deps {
-        submit: Some(Arc::new(StubSimulate {
-            outcome: Ok(canned_sim(true)),
-        })),
-        ..Deps::default()
-    };
-    let body = serde_json::json!({ "tx": { "type": "bytes", "bytes": "zz" } });
-    let (status, body) = post_json(deps, "/api/v1/transactions/simulate", body).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(reason(&body), "deserialize");
 }
 
 // ----- fee-estimate -------------------------------------------------------
