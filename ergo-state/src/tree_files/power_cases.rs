@@ -227,6 +227,35 @@ fn a_journal_that_follows_one_that_was_cut() {
     assert_eq!(height_of(&found), 9);
 }
 
+/// The index makes the blocks it has seen durable from its own thread. When it
+/// says so, there can be newer blocks that are not. A checkpoint with those
+/// would be ahead of what a power cut leaves of `state.redb`.
+#[test]
+fn a_durable_commit_that_newer_blocks_have_overtaken() {
+    let found = sound("overtaken", new_store, &[], |path| {
+        let chain = Chain { fork: 100 };
+        let mut store = open(path);
+        files(&store).set_limits_for_test(1000, 1 << 20);
+        store.set_ibd_mode(true, 0).unwrap();
+        apply(&mut store, chain, 0, 4..=5).unwrap();
+        let durable = files(&store).committed();
+        store.set_ibd_mode(true, 100).unwrap();
+        apply(&mut store, chain, 0, 6..=8).unwrap();
+        files(&store).set_limits_for_test(1, 1 << 20);
+        crate::begin_write_qr(&store.db_arc())
+            .unwrap()
+            .abort()
+            .unwrap();
+        files(&store).durable_up_to(durable);
+        files(&store).wait_for_idle_checkpoint();
+        files(&store).set_limits_for_test(1000, 1 << 20);
+        apply(&mut store, chain, 0, 9..=10).unwrap();
+        // The power goes here: no clean stop.
+        std::mem::forget(store);
+    });
+    assert_eq!(height_of(&found), 5);
+}
+
 /// The database file itself is there, whatever else a new node has done.
 fn empty_file(path: &Path) {
     std::fs::write(path, []).unwrap();
