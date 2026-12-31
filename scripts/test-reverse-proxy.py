@@ -154,7 +154,7 @@ def check_example():
 
     result = statuses("/blocks/lastHeaders/10", "127.0.0.5", 20)
     check("a heavy burst is limited", (result[0], 429 in result), (200, True))
-    for index, path in enumerate(("/api/v1/boxes/storage-rent", "/api/v1/transactions/build", "/api/v1/chain/blocks",
+    for index, path in enumerate(("/api/v1/boxes/storage-rent", "/api/v1/transactions/check", "/api/v1/chain/blocks",
                                   "/api/v1/mempool/transactions")):
         check(f"{path} is a heavy request", 429 in statuses(path, f"127.0.2.{index}", 10), True)
     check("the same client can still make light reads", request("/info", "127.0.0.5")[0], 200)

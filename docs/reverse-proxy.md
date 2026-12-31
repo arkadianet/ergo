@@ -44,8 +44,8 @@ Block port 9099 in the firewall even though it listens only on loopback. Port
 |---|---|
 | Ordinary requests per client | 10 per second, bursts of 40 |
 | Heavy Scala-compatible requests per client: header ranges, `/blockchain/*`, `/nipopow/*`, `/script/*` | 1 per second, bursts of 10 |
-| `/api/v1` blocks, transactions, boxes, tokens, addresses, prices, statistics and mempool lists, per client | 1 per second, bursts of 5 |
-| `/api/v1` script runs and transaction building, per client | 1 per second, bursts of 2 |
+| `/api/v1` blocks, transactions, boxes, tokens, addresses, statistics and mempool lists, per client | 1 per second, bursts of 5 |
+| `/api/v1` script runs, and building and checking transactions, per client | 1 per second, bursts of 2 |
 | Parallel requests per client | 20 |
 | Parallel requests in total | 400 |
 | WebSockets per client, and in total | 2, and 12 |
