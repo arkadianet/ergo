@@ -20,22 +20,58 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock, Weak};
 use std::time::Instant;
 
 use redb::{Database, DatabaseError, WriteTransaction};
 use tracing::info;
+
+use crate::tree_files::TreeFiles;
 
 /// Open a redb write transaction with quick-repair enabled.
 ///
 /// See module docs for the non-monotonicity contract.
 #[allow(clippy::result_large_err)] // redb's error shape is fixed upstream
 pub fn begin_write_qr(db: &Database) -> Result<WriteTransaction, redb::Error> {
+    let txn = begin_write_deferred(db)?;
+    if let Some(files) = tree_files_of(db) {
+        // No other commit can come in between: there is one writer at a time.
+        files
+            .sync()
+            .map_err(|error| redb::Error::Io(std::io::Error::other(error)))?;
+    }
+    Ok(txn)
+}
+
+/// Like [`begin_write_qr`], but only for a transaction that adds the next
+/// block to the state tree with [`crate::tree_files::TreeFiles::append`]. It
+/// does not wait for the tree's journal to be on disk; [`begin_write_qr`] does,
+/// so that a commit which may reach the disk never names more than is there.
+#[allow(clippy::result_large_err)] // redb's error shape is fixed upstream
+pub(crate) fn begin_write_deferred(db: &Database) -> Result<WriteTransaction, redb::Error> {
     let mut txn = db.begin_write()?;
     txn.set_quick_repair(true);
     #[cfg(any(test, feature = "test-utils"))]
     txn.set_durability(test_durability(db, redb::Durability::Immediate))?;
     Ok(txn)
+}
+
+/// The state tree files of each open `state.redb`. Everything that has the
+/// database finds them here, as long as its store, or a reader, holds them.
+static TREE_FILES: RwLock<Vec<(Weak<Database>, Weak<TreeFiles>)>> = RwLock::new(Vec::new());
+
+pub(crate) fn attach_tree_files(db: &Arc<Database>, files: &Arc<TreeFiles>) {
+    let mut all = TREE_FILES.write().unwrap_or_else(|e| e.into_inner());
+    all.retain(|(db, files)| db.strong_count() > 0 && files.strong_count() > 0);
+    all.push((Arc::downgrade(db), Arc::downgrade(files)));
+}
+
+/// The state tree files that belong to `db`, if it is a `state.redb` with them.
+pub(crate) fn tree_files_of(db: &Database) -> Option<Arc<TreeFiles>> {
+    let all = TREE_FILES.read().unwrap_or_else(|e| e.into_inner());
+    all.iter()
+        .find(|(attached, _)| std::ptr::eq(attached.as_ptr(), db))
+        .and_then(|(_, files)| files.upgrade())
 }
 
 /// Why `db` refuses every write, if it does. redb keeps refusing them after an
@@ -69,6 +105,9 @@ pub(crate) fn disable_test_durability(db: &Arc<Database>) {
         .any(|entry| std::ptr::eq(entry.as_ptr(), Arc::as_ptr(db)))
     {
         databases.push(Arc::downgrade(db));
+    }
+    if let Some(files) = tree_files_of(db) {
+        files.disable_sync_for_test();
     }
 }
 
@@ -186,7 +225,8 @@ pub fn open_with_repair_logging_and_cache(
 
     create_private(path).map_err(redb::StorageError::Io)?;
     let t0 = Instant::now();
-    let db = Database::builder()
+    let mut builder = Database::builder();
+    builder
         .set_cache_size(cache_bytes)
         .set_repair_callback(move |session| {
             let was_started = cb_started.swap(true, Ordering::SeqCst);
@@ -208,8 +248,14 @@ pub fn open_with_repair_logging_and_cache(
                     "redb repair progress",
                 );
             }
-        })
-        .create(path)?;
+        });
+    #[cfg(test)]
+    let db = match crate::tree_files::recording_backend(path) {
+        Some(backend) => builder.create_with_backend(backend)?,
+        None => builder.create(path)?,
+    };
+    #[cfg(not(test))]
+    let db = builder.create(path)?;
     crate::storage_observability::database_opened(path);
 
     if repair_started.load(Ordering::SeqCst) {

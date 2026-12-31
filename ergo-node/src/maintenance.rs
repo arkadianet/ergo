@@ -136,7 +136,7 @@ impl Drop for Staging {
     }
 }
 
-use ergo_state::maintenance::{inspect_tip, visit_utxos, MaintenanceTip, UtxoStats};
+use ergo_state::maintenance::{inspect_tip, visit_utxos, MaintenanceTip, NodeReader, UtxoStats};
 use redb::{
     MultimapTableHandle, ReadOnlyDatabase, ReadableDatabase, ReadableTableMetadata, TableHandle,
 };
@@ -673,8 +673,9 @@ fn discover_external_wallet(
             Err(error) => return Err(locked(&error)),
         },
     };
+    let nodes = NodeReader::open_offline(&source_path, &snapshot)?;
     Ok(ergo_state::wallet::utxo_scan::discover_into(
-        &snapshot, &target, restart,
+        &snapshot, &nodes, &target, restart,
     )?)
 }
 
@@ -841,7 +842,7 @@ fn lock_databases(root: &Path, files: &[PathBuf]) -> Result<BTreeMap<String, Rea
     Ok(databases)
 }
 
-fn inspect(databases: &BTreeMap<String, ReadOnlyDatabase>) -> Result<DoctorReport> {
+fn inspect(root: &Path, databases: &BTreeMap<String, ReadOnlyDatabase>) -> Result<DoctorReport> {
     let txn = databases["state.redb"].begin_read()?;
     let tip = inspect_tip(&txn)?;
     let utxo = if tip.state_type.as_deref().is_none_or(|v| v == "utxo") && tip.state_root.is_some()
@@ -853,7 +854,8 @@ fn inspect(databases: &BTreeMap<String, ReadOnlyDatabase>) -> Result<DoctorRepor
             }
         });
         let mut leaves = 0u64;
-        Some(visit_utxos(&txn, |_, _, _| {
+        let nodes = NodeReader::open_offline(&root.join("state.redb"), &txn)?;
+        Some(visit_utxos(&txn, &nodes, |_, _, _| {
             if leaves.is_multiple_of(4096) {
                 check_interrupted()
                     .map_err(|_| ergo_state::store::StateError::OperatorInterrupted)?;
@@ -906,7 +908,7 @@ fn inspect_directory(data_dir: &Path, include_repair: bool) -> Result<DoctorRepo
         .then(|| recovery_window(data_dir, None, false))
         .transpose()?;
     on_damage(&data_dir.join("state.redb"), || {
-        let mut report = inspect(&databases)?;
+        let mut report = inspect(data_dir, &databases)?;
         if let Some(window) = window {
             report.repair = Some(ergo_state::maintenance::inspect_repair(
                 &databases["state.redb"].begin_read()?,
@@ -1067,7 +1069,12 @@ pub fn backup(data_dir: &Path, destination: &Path) -> Result<BackupManifest> {
         return Err(fail("source contains a backup manifest; use restore first"));
     }
     let databases = lock_databases(data_dir, &files)?;
-    let report = inspect(&databases)?;
+    // The names of the state tree files change while a node runs. From here on
+    // the lock of the databases keeps them as they are.
+    if inventory(data_dir)? != files {
+        return Err(fail("the data directory just changed; try again"));
+    }
+    let report = inspect(data_dir, &databases)?;
     let staging = Staging::create(&parent, destination, "backup")?;
     let mut copied = Vec::new();
     for path in &files {
@@ -1149,7 +1156,7 @@ pub fn verify_backup(directory: &Path) -> Result<BackupManifest> {
             return Err(fail(format!("checksum mismatch: {}", file.path)));
         }
     }
-    let report = inspect(&databases)?;
+    let report = inspect(directory, &databases)?;
     if report.tip != manifest.tip || report.utxo != manifest.utxo {
         return Err(fail("backup metadata disagrees with verified databases"));
     }

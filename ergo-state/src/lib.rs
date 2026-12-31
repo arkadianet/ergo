@@ -70,6 +70,7 @@ mod rejections;
 pub use rejections::{RejectionReason, ValidationRejection, VALIDATION_RULES_EPOCH};
 pub mod storage_observability;
 pub mod store;
+pub mod tree_files;
 pub mod wallet;
 
 pub use redb_util::{

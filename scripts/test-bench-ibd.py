@@ -83,6 +83,20 @@ print(json.dumps(dict(start_height=850, end_height=1000, root='different' if BEH
             with self.assertRaisesRegex(RuntimeError, 'directory must be new'):
                 BENCH.run(args)
 
+    def test_output_cannot_be_inside_the_tree_being_copied(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = self.fixture(directory)
+            tree = args.snapshot.with_suffix('.tree')
+            tree.mkdir()
+            alias = tree.parent / 'alias'
+            alias.symlink_to(tree, target_is_directory=True)
+            for path in (tree, alias):
+                with self.subTest(path=path):
+                    args.output_dir = path / 'nested' / 'results'
+                    with self.assertRaisesRegex(RuntimeError, 'source tree'):
+                        BENCH.run(args)
+                    self.assertEqual(list(tree.iterdir()), [])
+
     def test_wrong_hash_refuses_output_creation(self):
         with tempfile.TemporaryDirectory() as directory:
             args = self.fixture(directory)

@@ -34,6 +34,7 @@ impl StateStore {
             table.insert("root", metadata.serialize().as_slice())?;
         }
         write.commit()?;
+        crate::tree_files::testing::follow_tip(&self.db);
         self.height = height;
         Ok(())
     }

@@ -5,7 +5,7 @@
 use super::tables::*;
 #[cfg(test)]
 use super::types::{BoxProvenance, BoxStatus};
-use crate::maintenance::{inspect_tip, visit_utxos, MaintenanceTip};
+use crate::maintenance::{inspect_tip, visit_utxos, MaintenanceTip, NodeReader};
 use crate::store::StateError;
 use redb::{Database, ReadTransaction, ReadableDatabase};
 #[cfg(test)]
@@ -112,8 +112,9 @@ fn checkpoint(
 /// The caller owns the stopped node's exclusive database handle. A checkpoint
 /// may be resumed only at the identical root/tip with identical tracked keys.
 pub fn discover(db: &Database, restart: bool) -> Result<DiscoveryCoverage, StateError> {
-    let snapshot = db.begin_read()?;
-    discover_into(&snapshot, db, restart)
+    let files = crate::redb_util::tree_files_of(db);
+    let (snapshot, nodes) = NodeReader::begin_read(db, files.as_deref())?;
+    discover_into(&snapshot, &nodes, db, restart)
 }
 
 /// Verify the stopped node's committed UTXO snapshot while writing discovery
@@ -121,6 +122,7 @@ pub fn discover(db: &Database, restart: bool) -> Result<DiscoveryCoverage, State
 /// The caller validates target ownership/network before entering this adapter.
 pub fn discover_into(
     snapshot: &ReadTransaction,
+    nodes: &NodeReader,
     db: &Database,
     restart: bool,
 ) -> Result<DiscoveryCoverage, StateError> {
@@ -193,7 +195,7 @@ pub fn discover_into(
     let mut pending = Vec::new();
     let mut pending_bytes = 0usize;
     let mut verified_matches = 0u64;
-    let verified = visit_utxos(snapshot, |id, bytes, ergo_box| {
+    let verified = visit_utxos(snapshot, nodes, |id, bytes, ergo_box| {
         let tree = ergo_box.map_or(&[][..], |read| read.candidate.ergo_tree_bytes());
         let owned = tree.len() == 36 && tree[..3] == [0, 8, 0xcd] && pubkeys.contains(&tree[3..]);
         let reward = ergo_wallet::proving::miner_reward::extract_miner_reward_pubkey(tree)

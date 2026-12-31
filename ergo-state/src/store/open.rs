@@ -163,7 +163,7 @@ impl StateStore {
         );
 
         // Try to recover from committed state
-        let (tree, height) = {
+        let (tree, height, tree_files) = {
             // Phase 1: read meta + check for allocator under read txn
             let t1 = std::time::Instant::now();
             let (meta_opt, has_allocator, alloc_next_id) = {
@@ -210,7 +210,11 @@ impl StateStore {
             let next_id = if meta_opt.is_some() && !has_allocator {
                 info!("one-time migration: scanning AVL nodes for max ID");
                 let read_txn = db.begin_read()?;
-                let nid = Self::derive_next_id_from_scan(&read_txn)?;
+                // Before the first block there is no allocator row. The state
+                // has a few nodes then.
+                let nodes = NodeReader::open_offline(path, &read_txn)?;
+                let nid = Self::derive_next_id_from_scan(&nodes)?;
+                drop(nodes);
                 drop(read_txn);
                 info!(next_id = nid, "migration complete, persisting");
                 let write_txn = crate::begin_write_qr(&db)?;
@@ -228,13 +232,14 @@ impl StateStore {
 
             debug!(next_id, "alloc resolved");
 
+            let files = Self::open_tree_files(&db, path)?;
+            let tree_files = Arc::clone(&files);
+
             // Phase 3: build the tree
             match meta_opt {
                 Some(meta) => {
-                    let arena = Box::new(crate::avl::arena::CachedDiskArena::new(
-                        Arc::clone(&db),
-                        cache_bytes,
-                    ));
+                    let arena =
+                        Box::new(crate::avl::arena::CachedDiskArena::new(files, cache_bytes));
                     let root_label_bytes: [u8; 32] = meta.root_digest[..32]
                         .try_into()
                         .expect("state_meta.root_digest[..32] must be 32 bytes");
@@ -246,14 +251,12 @@ impl StateStore {
                         next_id,
                         root_label,
                     );
-                    (tree, meta.height)
+                    (tree, meta.height, tree_files)
                 }
                 None => {
-                    let arena = Box::new(crate::avl::arena::CachedDiskArena::new(
-                        Arc::clone(&db),
-                        cache_bytes,
-                    ));
-                    (AvlTree::new_disk_backed(arena), 0)
+                    let arena =
+                        Box::new(crate::avl::arena::CachedDiskArena::new(files, cache_bytes));
+                    (AvlTree::new_disk_backed(arena), 0, tree_files)
                 }
             }
         };
@@ -383,6 +386,7 @@ impl StateStore {
             network: ergo_chain_spec::Network::Mainnet,
             headers: crate::header_store::HeaderSectionTables::new(db.clone()),
             db,
+            tree_files,
             db_path: path.to_path_buf(),
             redb_cache_bytes,
             tree,
@@ -447,6 +451,27 @@ impl StateStore {
         // owns this migration.
         store.recover_emission_identity(&store.chain_state.best_full_block_id)?;
         Ok(store)
+    }
+
+    /// The state tree at the block `db` is at. A directory of a version before
+    /// 0.20 is converted first.
+    fn open_tree_files(db: &Arc<Database>, path: &Path) -> Result<Arc<TreeFiles>, StateError> {
+        let (row, expected) = {
+            let txn = db.begin_read()?;
+            let expected = crate::tree_files::expected_state(&txn)?;
+            (TreeRow::read(&txn)?, expected)
+        };
+        let started = std::time::Instant::now();
+        let files = Arc::new(TreeFiles::open(path, row, expected)?);
+        crate::redb_util::attach_tree_files(db, &files);
+        if row.is_none() && expected.is_some() {
+            crate::tree_files::convert(db, &files)?;
+        }
+        debug!(
+            elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+            "state tree files open",
+        );
+        Ok(files)
     }
 
     /// Peek the Mode 2 install trust claim without consuming it.

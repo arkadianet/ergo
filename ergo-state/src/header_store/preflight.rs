@@ -178,10 +178,10 @@ fn rollback(
                 )));
             }
             let key = undo_log_key(height, &id);
-            let row = undo
-                .get(key.as_slice())?
+            let entry = crate::store::undo::read_undo(&undo, &key)
+                .map_err(unavailable)?
                 .ok_or_else(|| unavailable(format!("missing undo log at {height}")))?;
-            UndoEntry::deserialize(row.value()).map_err(unavailable)?;
+            UndoEntry::deserialize(&entry).map_err(unavailable)?;
             expected = *stored_header(tx, &id)
                 .map_err(unavailable)?
                 .parent_id

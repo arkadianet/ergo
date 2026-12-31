@@ -5,15 +5,15 @@
 use super::error::StateError;
 
 #[derive(Debug)]
-pub(super) struct StateMeta {
-    pub(super) height: u32,
-    pub(super) tree_height: u8,
-    pub(super) root_digest: [u8; 33],
-    pub(super) root_node_id: u64,
+pub(crate) struct StateMeta {
+    pub(crate) height: u32,
+    pub(crate) tree_height: u8,
+    pub(crate) root_digest: [u8; 33],
+    pub(crate) root_node_id: u64,
 }
 
 impl StateMeta {
-    pub(super) fn serialize(&self) -> Vec<u8> {
+    pub(crate) fn serialize(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(46);
         buf.extend_from_slice(&self.height.to_be_bytes());
         buf.push(self.tree_height);
@@ -22,7 +22,7 @@ impl StateMeta {
         buf
     }
 
-    pub(super) fn deserialize(data: &[u8]) -> Result<Self, StateError> {
+    pub(crate) fn deserialize(data: &[u8]) -> Result<Self, StateError> {
         if data.len() < 46 {
             return Err(StateError::Serialization(format!(
                 "StateMeta: truncated input (have {} bytes, need 46)",

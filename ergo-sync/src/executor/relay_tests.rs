@@ -637,7 +637,7 @@ fn crash_backend(
     let (source_dir, source, ids, old3) = competing_fixture();
     if !digest_mode {
         drop(source);
-        std::fs::copy(source_dir.path().join("state.redb"), path).unwrap();
+        ergo_state::tree_files::testing::copy_store(&source_dir.path().join("state.redb"), path);
         return (
             ergo_state::StateBackendKind::Utxo(StateStore::open(path).unwrap()),
             ids,

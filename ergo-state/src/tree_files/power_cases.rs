@@ -1,0 +1,519 @@
+//! What a store does, with the power cut at every point of it (`power.rs`).
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use super::power::{explore, thorough, Fault, Found, Said, Watch};
+use super::*;
+use crate::avl::tree::AvlTree;
+use crate::store::StateStore;
+
+type Changed = (
+    BTreeMap<[u8; 32], ()>,
+    BTreeMap<[u8; 32], Vec<u8>>,
+    ergo_primitives::digest::ADDigest,
+);
+
+fn key(n: u32) -> [u8; 32] {
+    *ergo_primitives::digest::blake2b256(&n.to_be_bytes()).as_bytes()
+}
+
+fn genesis() -> Vec<([u8; 32], Vec<u8>)> {
+    (0..8).map(|n| (key(n), vec![n as u8; 30])).collect()
+}
+
+fn header_id(height: u32, branch: u8) -> [u8; 32] {
+    let mut id = [branch; 32];
+    id[..4].copy_from_slice(&height.to_be_bytes());
+    id
+}
+
+/// The blocks of a chain that leaves branch 0 after `fork`.
+#[derive(Clone, Copy)]
+struct Chain {
+    fork: u32,
+}
+
+impl Chain {
+    fn branch(self, height: u32) -> u8 {
+        u8::from(height > self.fork)
+    }
+
+    /// The changes of the blocks up to `height`, and the root after each.
+    fn blocks(self, branch: u8, height: u32) -> Vec<Changed> {
+        let mut tree = AvlTree::new();
+        for (key, value) in genesis() {
+            tree.insert(key, value);
+        }
+        (1..=height)
+            .map(|height| {
+                let branch = branch.min(self.branch(height));
+                let id = |i| key(1000 * u32::from(branch) + 100 + height * 4 + i);
+                let created: BTreeMap<_, _> = (0..3u32)
+                    .map(|i| (id(i), vec![height as u8; 20 + (height * i) as usize]))
+                    .collect();
+                let mut spent = BTreeMap::new();
+                if height > 4 && self.branch(height - 4) == branch {
+                    let old = 1000 * u32::from(branch) + 100 + (height - 4) * 4;
+                    spent.insert(key(old), ());
+                }
+                for key in spent.keys() {
+                    tree.remove(key).unwrap();
+                }
+                for (key, value) in &created {
+                    tree.insert(*key, value.clone());
+                }
+                (spent, created, tree.root_digest())
+            })
+            .collect()
+    }
+}
+
+fn apply(
+    store: &mut StateStore,
+    chain: Chain,
+    branch: u8,
+    heights: std::ops::RangeInclusive<u32>,
+) -> Result<(), StateError> {
+    let blocks = chain.blocks(branch, *heights.end());
+    for height in heights {
+        let (spent, created, root) = blocks[height as usize - 1].clone();
+        let id = header_id(height, branch.min(chain.branch(height)));
+        let changes = (spent, created, Default::default());
+        store.apply_utxo_changes(height, &id, &root, changes, None, None)?;
+    }
+    Ok(())
+}
+
+fn open(path: &Path) -> StateStore {
+    let mut store = StateStore::open(path).unwrap();
+    if !store.genesis_committed() {
+        store.initialize_genesis(&genesis()).unwrap();
+    }
+    files(&store).set_limits_for_test(45, 1 << 20);
+    store
+}
+
+fn files(store: &StateStore) -> Arc<TreeFiles> {
+    crate::redb_util::tree_files_of(&store.db_arc()).unwrap()
+}
+
+/// The headers that a store looks up when the blocks of a branch come after a
+/// rollback.
+fn add_headers(store: &StateStore, chain: Chain, heights: std::ops::RangeInclusive<u32>) {
+    let write = crate::begin_write_qr(&store.db_arc()).unwrap();
+    for height in heights {
+        let meta = crate::chain::HeaderMeta {
+            parent_id: header_id(height - 1, chain.branch(height - 1)),
+            height,
+            cumulative_score: vec![1],
+            pow_validity: 1,
+            timestamp: 1,
+        };
+        let mut table = write.open_table(crate::store::HEADER_META).unwrap();
+        let id = header_id(height, chain.branch(height));
+        table.insert(id.as_slice(), &*meta.serialize()).unwrap();
+    }
+    write.commit().unwrap();
+}
+
+/// Record `work` on a copy of what `prepare` leaves, and cut the power
+/// everywhere. Starts some of the states for good, goes on with a few blocks,
+/// and cuts the power there as well.
+fn cut_everywhere(
+    name: &str,
+    prepare: impl Fn(&Path),
+    faults: &[Fault],
+    work: impl Fn(&Path),
+) -> Found {
+    let before = tempfile::tempdir().unwrap();
+    prepare(&before.path().join("state.redb"));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.redb");
+    if before.path().join("state.redb").exists() {
+        testing::copy_store(&before.path().join("state.redb"), &path);
+    }
+    let watch = Watch::start(dir.path());
+    faults.iter().for_each(|fault| watch.fail(*fault));
+    work(&path);
+    assert_eq!(watch.faults_left(), 0, "{name}: a fault did not happen");
+    let log = watch.log();
+    let most = match (thorough(), faults.is_empty()) {
+        (true, _) => 40,
+        (false, true) => 6,
+        (false, false) => 2,
+    };
+    let mut problems = Vec::new();
+    let mut again = |write: &dyn Fn(&Path), said: &Said| {
+        let (left, next) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        write(left.path());
+        write(next.path());
+        let watch = Watch::start(next.path());
+        let path = next.path().join("state.redb");
+        let went_on = std::panic::catch_unwind(|| -> Result<(), StateError> {
+            let mut store = open(&path);
+            let height = store.height();
+            assert_eq!(height, said.state.map_or(0, |state| state.0));
+            let (_, tip) = store.reader_handle().committed_tip().unwrap().unwrap();
+            // Only the fixture's own chains have a next block.
+            let headers = store.chain_state().best_header_height;
+            if height == 0 && headers == 0 || height > 0 && tip == header_id(height, tip[4]) {
+                let branch = if height == 0 { 0 } else { tip[4] };
+                let chain = Chain {
+                    fork: if branch == 0 { 100 } else { 12 },
+                };
+                store.set_ibd_mode(true, 2).unwrap();
+                apply(&mut store, chain, branch, height + 1..=height + 3)?;
+            }
+            Ok(())
+        });
+        match went_on {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => problems.push(format!("cannot go on from {said:?}: {error}")),
+            Err(_) => problems.push(format!("a panic after {said:?}")),
+        }
+        let log = watch.log();
+        let found = explore(next.path(), left.path(), &log, 2, None);
+        problems.extend(found.problems);
+    };
+    let mut found = explore(dir.path(), before.path(), &log, 1, Some((most, &mut again)));
+    assert_eq!(
+        found.restarted.last(),
+        Some(&log.len()),
+        "{name}: the last durable state must restart, even after a fault"
+    );
+    assert!(found.restarted.len() <= most);
+    found.problems.append(&mut problems);
+    eprintln!(
+        "{name}: {} operations, {} states, {} records, restarted at {:?}, {} problems",
+        found.cuts,
+        found.states,
+        found.said,
+        found.restarted,
+        found.problems.len()
+    );
+    for problem in found.problems.iter().take(6) {
+        eprintln!("  {}", problem.chars().take(700).collect::<String>());
+    }
+    found
+}
+
+fn sound(name: &str, prepare: impl Fn(&Path), faults: &[Fault], work: impl Fn(&Path)) -> Found {
+    let found = cut_everywhere(name, prepare, faults, work);
+    assert!(found.problems.is_empty(), "{name}");
+    found
+}
+
+/// A new journal begins right after a record was taken back from the old one,
+/// and goes on while its checkpoint is not finished.
+#[test]
+fn a_journal_that_follows_one_that_was_cut() {
+    let faults = [Fault::Create("checkpoint.new", 0)];
+    let found = sound("cut", new_store, &faults, |path| {
+        let chain = Chain { fork: 100 };
+        let mut store = open(path);
+        files(&store).set_limits_for_test(1000, 1 << 20);
+        store.set_ibd_mode(true, 0).unwrap();
+        apply(&mut store, chain, 0, 4..=5).unwrap();
+        aborted(&mut store, chain, 6);
+        files(&store).set_limits_for_test(1, 1 << 20);
+        // Someone else's durable commit.
+        store.set_ibd_mode(false, 0).unwrap();
+        files(&store).wait_for_idle_checkpoint();
+        files(&store).set_limits_for_test(1000, 1 << 20);
+        store.set_ibd_mode(true, 0).unwrap();
+        apply(&mut store, chain, 0, 6..=9).unwrap();
+    });
+    assert_eq!(height_of(&found), 9);
+}
+
+/// The index makes the blocks it has seen durable from its own thread. When it
+/// says so, there can be newer blocks that are not. A checkpoint with those
+/// would be ahead of what a power cut leaves of `state.redb`.
+#[test]
+fn a_durable_commit_that_newer_blocks_have_overtaken() {
+    let found = sound("overtaken", new_store, &[], |path| {
+        let chain = Chain { fork: 100 };
+        let mut store = open(path);
+        files(&store).set_limits_for_test(1000, 1 << 20);
+        store.set_ibd_mode(true, 0).unwrap();
+        apply(&mut store, chain, 0, 4..=5).unwrap();
+        let durable = files(&store).committed();
+        store.set_ibd_mode(true, 100).unwrap();
+        apply(&mut store, chain, 0, 6..=8).unwrap();
+        files(&store).set_limits_for_test(1, 1 << 20);
+        crate::begin_write_qr(&store.db_arc())
+            .unwrap()
+            .abort()
+            .unwrap();
+        files(&store).durable_up_to(durable);
+        files(&store).wait_for_idle_checkpoint();
+        files(&store).set_limits_for_test(1000, 1 << 20);
+        apply(&mut store, chain, 0, 9..=10).unwrap();
+        // The power goes here: no clean stop.
+        std::mem::forget(store);
+    });
+    assert_eq!(height_of(&found), 5);
+}
+
+/// The database file itself is there, whatever else a new node has done.
+fn empty_file(path: &Path) {
+    std::fs::write(path, []).unwrap();
+}
+
+fn new_store(path: &Path) {
+    let mut store = open(path);
+    apply(&mut store, Chain { fork: 12 }, 0, 1..=3).unwrap();
+}
+
+fn height_of(found: &Found) -> u32 {
+    found.last.as_ref().unwrap().state.unwrap().0
+}
+
+// ----- cases -----
+
+#[test]
+fn blocks_checkpoints_a_rollback_and_a_clean_stop() {
+    let found = sound("blocks", new_store, &[], |path| {
+        let chain = Chain { fork: 12 };
+        let mut store = open(path);
+        store.enable_persist_pipeline(4).unwrap();
+        store.set_ibd_mode(false, 3).unwrap();
+        apply(&mut store, chain, 0, 4..=16).unwrap();
+        store.flush_persist_pipeline().unwrap();
+        files(&store).wait_for_idle_checkpoint();
+        store.rollback_to(12).unwrap();
+        add_headers(&store, chain, 13..=26);
+        apply(&mut store, chain, 1, 13..=26).unwrap();
+        store.shutdown_cleanly().unwrap();
+    });
+    assert_eq!(height_of(&found), 26, "a clean stop loses nothing");
+    assert!(found.said > 5);
+    // Also exercise an intermediate state in the later half, before shutdown.
+    let last = found.cuts - 1;
+    assert!(found
+        .restarted
+        .iter()
+        .any(|&cut| cut > last / 2 && cut < last));
+}
+
+/// A block whose commit fails after its record is in the journal.
+fn aborted(store: &mut StateStore, chain: Chain, height: u32) {
+    let watch = super::power::watch(store.database_path()).unwrap();
+    let others = watch.faults_left();
+    watch.fail(Fault::NoCommit);
+    apply(store, chain, 0, height..=height).unwrap_err();
+    assert_eq!(watch.faults_left(), others);
+    assert_eq!(store.height(), height - 1);
+}
+
+#[test]
+fn blocks_that_are_taken_back_before_their_commit() {
+    let found = sound("aborts", new_store, &[], |path| {
+        let chain = Chain { fork: 100 };
+        let mut store = open(path);
+        store.set_ibd_mode(true, 3).unwrap();
+        for height in 4..=24 {
+            if height % 2 == 0 {
+                aborted(&mut store, chain, height);
+                aborted(&mut store, chain, height);
+            }
+            apply(&mut store, chain, 0, height..=height).unwrap();
+            if height == 14 {
+                files(&store).wait_for_idle_checkpoint();
+            }
+        }
+    });
+    assert_eq!(height_of(&found), 24);
+}
+
+#[test]
+fn a_new_store() {
+    let found = sound("new", empty_file, &[], new_store);
+    assert_eq!(height_of(&found), 3);
+}
+
+fn old_store(path: &Path) {
+    let mut store = open(path);
+    apply(&mut store, Chain { fork: 12 }, 0, 1..=3).unwrap();
+    crate::maintenance::test_set_tip(&store.db_arc(), 3);
+    drop(store);
+    testing::to_old_format(path);
+}
+
+#[test]
+fn a_conversion() {
+    let found = sound("conversion", old_store, &[], |path| {
+        let store = StateStore::open(path).unwrap();
+        store.verify_or_init_state_type("utxo").unwrap();
+    });
+    assert_eq!(height_of(&found), 3);
+    assert!(found.last.unwrap().row.is_some());
+}
+
+#[test]
+fn a_conversion_that_fails() {
+    for fault in [
+        Fault::Write(".checkpoint", 0),
+        Fault::Sync(".checkpoint", 0),
+        Fault::Create(".journal", 0),
+        Fault::Sync("CURRENT.new", 0),
+        Fault::Rename("CURRENT", 0),
+        Fault::SyncDir("", 0), // first journal
+        Fault::SyncDir("", 1), // CURRENT
+        Fault::SyncDir("state.tree", 0),
+    ] {
+        let found = sound(
+            &format!("conversion, {fault:?}"),
+            old_store,
+            &[fault],
+            |path| {
+                assert!(StateStore::open(path).is_err());
+            },
+        );
+        assert!(found.last.unwrap().row.is_none(), "still an old directory");
+    }
+}
+
+/// The journal after the last one, with a record that `state.redb` never came
+/// to name. The start removes it, and goes on with the same numbers in the
+/// journal before.
+#[test]
+fn a_journal_that_was_removed_stays_away() {
+    let prepare = |path: &Path| {
+        new_store(path);
+        let db = testing::open_database(path);
+        let files = crate::redb_util::tree_files_of(&db).unwrap();
+        let store = files.current().unwrap();
+        let tip = store.index().tip;
+        let next = TreeTip {
+            seq: tip.seq + 1,
+            ..tip
+        };
+        let layer = store.new_layer(2, tip, true).unwrap();
+        let mut record = Vec::new();
+        let node = [7; 50];
+        let changes = Changes::from([(1, None), (900, Some(&node[..]))]);
+        journal::encode(&mut record, &next, &changes).unwrap();
+        let end = layer.end.load(Ordering::Acquire);
+        write_all_at(&layer.file, &layer.path, &record, end).unwrap();
+    };
+    let failed = sound(
+        "sync after removal",
+        prepare,
+        &[Fault::SyncDir("", 0)],
+        |path| {
+            assert!(StateStore::open(path).is_err());
+        },
+    );
+    assert_eq!(height_of(&failed), 3);
+    let found = sound("removed", prepare, &[], |path| {
+        let mut store = open(path);
+        store.set_ibd_mode(true, 0).unwrap();
+        apply(&mut store, Chain { fork: 100 }, 0, 4..=6).unwrap();
+    });
+    assert_eq!(height_of(&found), 6);
+}
+
+#[test]
+fn a_checkpoint_that_cannot_publish_its_files() {
+    for fault in [
+        Fault::SyncDir("", 1), // new journal, after the sync on open
+        Fault::Rename(".checkpoint", 0),
+        Fault::SyncDir("", 2), // checkpoint
+        Fault::Rename("CURRENT", 0),
+        Fault::SyncDir("", 3), // CURRENT
+    ] {
+        let found = sound(
+            &format!("checkpoint, {fault:?}"),
+            new_store,
+            &[fault],
+            |path| {
+                let mut store = open(path);
+                files(&store).set_limits_for_test(1, 1 << 20);
+                store.set_ibd_mode(true, 0).unwrap();
+                apply(&mut store, Chain { fork: 100 }, 0, 4..=4).unwrap();
+                files(&store).wait_for_idle_checkpoint();
+            },
+        );
+        assert_eq!(height_of(&found), 4);
+    }
+}
+
+#[test]
+fn a_tree_that_replaces_another() {
+    let found = sound("snapshot", empty_file, &[], |path| {
+        let mut store = StateStore::open(path).unwrap();
+        store.initialize_genesis(&genesis()).unwrap();
+        let headers = crate::test_helpers::seed_dense_mainnet_headers(&mut store, 2).unwrap();
+        let (height, id) = headers[1];
+        let (tree, root) = crate::test_helpers::reconstructed_snapshot_fixture(24, height);
+        store
+            .install_snapshot_state(tree, height, id, &root)
+            .unwrap();
+    });
+    assert_eq!(height_of(&found), 2);
+}
+
+/// Whatever fails, and whatever the node does then: the next start finds a
+/// block.
+fn with_faults(pipeline: bool, cases: &[&[Fault]]) {
+    for faults in cases {
+        let name = format!("{faults:?}, writer thread: {pipeline}");
+        sound(&name, new_store, faults, |path| {
+            let chain = Chain { fork: 100 };
+            let mut store = open(path);
+            if pipeline {
+                store.enable_persist_pipeline(4).unwrap();
+                store.set_ibd_mode(false, 3).unwrap();
+            } else {
+                store.set_ibd_mode(true, 3).unwrap();
+            }
+            for height in 4..=24 {
+                if apply(&mut store, chain, 0, height..=height).is_err() {
+                    break;
+                }
+            }
+            let _ = store.shutdown_cleanly();
+        });
+    }
+}
+
+const JOURNAL: &str = ".journal";
+const SYNCS: [&[Fault]; 5] = [
+    &[Fault::Sync(JOURNAL, 0)],
+    &[Fault::Sync(JOURNAL, 1)],
+    &[Fault::Sync(JOURNAL, 2)],
+    &[Fault::Sync(JOURNAL, 3)],
+    &[Fault::Sync(JOURNAL, 4)],
+];
+const OTHERS: [&[Fault]; 7] = [
+    &[Fault::Write(JOURNAL, 1)],
+    &[Fault::Write(JOURNAL, 4)],
+    &[Fault::Write(JOURNAL, 0), Fault::SetLen(JOURNAL, 0)],
+    &[Fault::Create("00000002.journal", 0)],
+    &[Fault::Sync("checkpoint.new", 0)],
+    &[Fault::Sync("CURRENT.new", 0)],
+    &[Fault::Sync("state.redb", 5)],
+];
+
+#[test]
+fn a_journal_that_cannot_be_synced_by_the_writer_thread() {
+    with_faults(true, &SYNCS);
+}
+
+#[test]
+fn a_journal_that_cannot_be_synced() {
+    with_faults(false, &SYNCS);
+}
+
+#[test]
+fn a_disk_that_fails_the_writer_thread() {
+    with_faults(true, &OTHERS);
+}
+
+#[test]
+fn a_disk_that_fails() {
+    with_faults(false, &OTHERS);
+}

@@ -296,7 +296,8 @@ or the top-level `data_dir` key. The node creates the following under it:
 
 | Path | Holds | When present |
 |---|---|---|
-| `state.redb` | Consensus state: AVL+ UTXO tree, undo log, chain index, state meta, headers, block sections, voted params (plus any wallet tables an earlier release left) — the load-bearing DB | Always |
+| `state.redb` | Consensus state: undo log, chain index, state meta, headers, block sections, voted params (plus any wallet tables an earlier release left) — the load-bearing DB | Always |
+| `state.tree/` | The nodes of the UTXO state tree, about 1 GB on mainnet; of no use without `state.redb`, and `state.redb` of none without it ([state tree files](state-tree-files.md)) | UTXO mode only |
 | `state-snapshot/` | The state snapshot this node serves to nodes that bootstrap from one, about 1 GB on mainnet | From the first snapshot height (every 52,224 blocks) the node reaches at the tip; UTXO mode only |
 | `peers.redb` | Peer address book (known peers + bans); independent of the consensus DB. A damaged one is renamed and started anew | Always |
 | `wallet/` | Encrypted wallet secret storage an earlier release left; the node never opens it | Until `ergo-node wallet-legacy-purge --remove-keystore` |
@@ -311,8 +312,9 @@ directory, writes no wallet tables, and returns `410 wallet_moved` with
 `[wallet] daemon_address` for wallet-owned routes.
 
 Each redb file is updated under its own transactions; the consensus state DB
-applies every block under a single atomic commit (undo log + AVL mutations +
-chain index + state meta land together or not at all).
+applies every block under a single atomic commit (undo log, chain index and
+state meta land together or not at all). That commit also names the record of
+`state.tree/` with the changed nodes, so the two are always at one block.
 
 **State snapshot.** At a snapshot height the node writes the file in the
 background while blocks go on, then removes the previous one, so for about a
@@ -321,9 +323,9 @@ after a write error, it logs that there is no snapshot and goes on without one.
 A restart finds a complete file again and removes an unfinished one. The folder
 can be deleted while the node is stopped, and a backup does not need it.
 
-**Backup.** Back up the redb files together so they stay mutually
-consistent. The `peers.redb` address book is not consensus-critical and is
-rebuilt if lost; `state.redb` is the one that matters. On a copy-on-write
+**Backup.** Back up the redb files and `state.tree/` together so they stay
+mutually consistent. The `peers.redb` address book is not consensus-critical and is
+rebuilt if lost; `state.redb` with `state.tree/` is what matters. On a copy-on-write
 filesystem (ZFS, btrfs) you can snapshot the directory while the node runs.
 Otherwise, stop the node first:
 
@@ -976,7 +978,7 @@ list. Read the error string — it names the rule that failed.
 
 | File | What to do |
 |---|---|
-| `state.redb` | Restore a [backup](operator-recovery.md) into a new directory, or move the file away and start the node: it syncs the chain again from the network. If this directory held an embedded wallet that `ergo-walletd` has not adopted, keep the file and the `wallet/` directory; the wallet can also be restored from its seed. |
+| `state.redb` or a file in `state.tree/` | Restore a [backup](operator-recovery.md) into a new directory, or move both away and start the node: it syncs the chain again from the network. If this directory held an embedded wallet that `ergo-walletd` has not adopted, keep the file and the `wallet/` directory; the wallet can also be restored from its seed. |
 | `indexer.redb` | Move it away. The node builds the index again from its blocks. |
 | `webhooks.redb` | Restore the file from a backup, or move it away and register the webhooks again. |
 | `peers.redb` | Nothing. The node renames it to `peers.redb.corrupt-<unix time>`, starts a new one and learns its peers again. Bans set by an operator have to be set again. |

@@ -77,8 +77,11 @@ def run(args):
         source_hash = sha(snapshot)
         if source_hash != args.snapshot_sha256:
             raise RuntimeError('snapshot does not match pinned SHA-256')
-        args.output_dir.mkdir(parents=True)
+        tree = snapshot.with_suffix('.tree').resolve()
         output = args.output_dir.resolve()
+        if output.is_relative_to(tree):
+            raise RuntimeError('output directory must be outside the source tree')
+        output.mkdir(parents=True)
         metadata = {
             'snapshot_sha256': source_hash, 'snapshot_bytes': snapshot.stat().st_size,
             'runner_commit': command('git', 'rev-parse', 'HEAD'),
@@ -106,6 +109,8 @@ def run(args):
                     with tempfile.TemporaryDirectory(prefix='owned-replay-', dir=output) as scratch:
                         directory = Path(scratch).resolve()
                         shutil.copyfile(snapshot, directory / 'state.redb')
+                        if tree.is_dir():
+                            shutil.copytree(tree, directory / 'state.tree')
                         (directory / '.ergo-replay-copy').write_text(MARKER)
                         environment = {**os.environ, 'ERGO_MEM_CSV': str(csv_path)}
                         argv = [str(binary), 'replay', str(directory), '--blocks', str(args.blocks),

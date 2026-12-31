@@ -11,8 +11,7 @@ use crate::store::dry_run::{
     apply_change_set_to_prover, apply_change_set_via_prover, DryRunInsertMap, DryRunRemoveMap,
 };
 use crate::store::{
-    BaseDisposition, StateError, StateStore, AVL_NODES, BLOCK_SECTIONS, HEADER_CHAIN_INDEX,
-    STATE_META,
+    BaseDisposition, StateError, StateStore, BLOCK_SECTIONS, HEADER_CHAIN_INDEX, STATE_META,
 };
 
 // ----- helpers -----
@@ -137,15 +136,8 @@ fn hydrate_errors_when_advertised_root_node_missing() {
         .expect("snapshot")
         .state_meta
         .root_node_id;
-    // Delete the advertised root node from AVL_NODES.
-    {
-        let wt = crate::begin_write_qr(&store.db).unwrap();
-        {
-            let mut t = wt.open_table(AVL_NODES).unwrap();
-            t.remove(root_id).unwrap();
-        }
-        wt.commit().unwrap();
-    }
+    // Delete the advertised root node from the tree.
+    crate::tree_files::testing::change(&store.db, &[(root_id, None)]);
     // A fresh snapshot opens (metadata intact) but hydration must
     // surface the missing node as corruption, never a silent miss.
     let snap = store.committed_snapshot().unwrap().expect("snapshot2");
@@ -239,7 +231,7 @@ fn box_lookup_matches_store_oracle() {
     let (_dir, store) = genesis_store();
     let snap = store.committed_snapshot().unwrap().expect("snapshot");
     // The snapshot and the ChainStoreReader share the exact same descent
-    // (`reader::lookup_box_in_txn`), so the reader is the authoritative
+    // (`reader::lookup_box_at`), so the reader is the authoritative
     // oracle here; also cross-check the raw StateStore bytes.
     let reader = store.reader_handle();
 
@@ -270,7 +262,7 @@ fn box_lookup_matches_store_oracle() {
 #[test]
 fn box_lookup_corruption_matches_reader() {
     let (_dir, store) = genesis_store();
-    // Capture the committed root, then delete it from AVL_NODES so any
+    // Capture the committed root, then delete it from the tree so any
     // descent hits a missing advertised node.
     let root_id = store
         .committed_snapshot()
@@ -278,16 +270,9 @@ fn box_lookup_corruption_matches_reader() {
         .expect("snapshot")
         .state_meta
         .root_node_id;
-    {
-        let wt = crate::begin_write_qr(&store.db).unwrap();
-        {
-            let mut t = wt.open_table(AVL_NODES).unwrap();
-            t.remove(root_id).unwrap();
-        }
-        wt.commit().unwrap();
-    }
+    crate::tree_files::testing::change(&store.db, &[(root_id, None)]);
     // Fresh snapshot + reader both see the corruption and surface it
-    // identically (they share `reader::lookup_box_in_txn`).
+    // identically (they share `reader::lookup_box_at`).
     let snap = store.committed_snapshot().unwrap().expect("snapshot2");
     let reader = store.reader_handle();
     let probe = box_id(1);

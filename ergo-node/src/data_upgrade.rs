@@ -118,8 +118,9 @@ pub fn damage_advice(path: &Path) -> String {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let next = match name.as_ref() {
         "state.redb" => {
-            "restore a backup into a new directory with `ergo-node restore`, or move the file \
-             away and start the node, which then syncs the chain again from the network"
+            "restore a backup into a new directory with `ergo-node restore`, or move `state.redb` \
+             and its `state.tree/` directory together to a safe place and start the node again \
+             to sync the chain from the network"
         }
         "peers.redb" => "move the file away; the node learns its peers again",
         "webhooks.redb" => {

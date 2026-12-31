@@ -17,9 +17,10 @@ use tracing::{info, warn};
 use super::meta::StateMeta;
 use super::undo::undo_log_key;
 use super::{
-    node_to_bytes, StateError, StateStore, UndoEntry, AVL_NODES, CHAIN_INDEX, CHAIN_STATE_META,
+    node_to_bytes, StateError, StateStore, UndoEntry, CHAIN_INDEX, CHAIN_STATE_META,
     NODE_FORMAT_V2, NODE_FORMAT_VERSION_KEY, STATE_META, UNDO_LOG,
 };
+use crate::tree_files::{BlockState, Changes};
 
 impl StateStore {
     /// Lowest height [`Self::rollback_to`] can reach from the applied tip: the
@@ -235,12 +236,8 @@ impl StateStore {
                     id
                 };
                 let key = undo_log_key(h, &header_id);
-                let undo_bytes = {
-                    let guard = undo_table
-                        .get(key.as_slice())?
-                        .ok_or(StateError::NoCommittedState)?;
-                    guard.value().to_vec()
-                };
+                let undo_bytes = super::undo::read_undo(&undo_table, &key)?
+                    .ok_or(StateError::NoCommittedState)?;
                 let undo_entry = UndoEntry::deserialize(&undo_bytes).map_err(|e| {
                     warn!(
                         height = h,
@@ -348,7 +345,7 @@ impl StateStore {
     /// undo_log above target. Uses the undo entries' change_logs to
     /// determine which AVL nodes need writing/deletion rather than
     /// snapshotting all live nodes. Single write transaction —
-    /// AVL_NODES, CHAIN_INDEX, UNDO_LOG, STATE_META, CHAIN_STATE_META,
+    /// the tree's row, CHAIN_INDEX, UNDO_LOG, STATE_META, CHAIN_STATE_META,
     /// and voted_params all update before `commit()`.
     fn persist_rollback(
         &mut self,
@@ -368,25 +365,29 @@ impl StateStore {
             }
         }
 
-        let write_txn = crate::begin_write_qr(&self.db)?;
-        let new_tip_id = {
-            // Write/delete only nodes that were touched during the rolled-back blocks
-            let mut avl_table = write_txn.open_table(AVL_NODES)?;
-            for id in &touched_ids {
-                if let Some(node) = self.tree.get_node(*id) {
-                    avl_table.insert(*id, node_to_bytes(&node).as_slice())?;
-                } else {
-                    avl_table.remove(*id)?;
-                }
-            }
+        // Write/delete only nodes that were touched during the rolled-back
+        // blocks. The journal of the tree is never cut back by a rollback: it
+        // gets one more record.
+        let nodes: Vec<_> = touched_ids
+            .iter()
+            .map(|id| {
+                (
+                    *id,
+                    self.tree.get_node(*id).map(|node| node_to_bytes(&node)),
+                )
+            })
+            .collect();
 
+        self.tree_files.make_room()?;
+        let write_txn = crate::begin_write_qr(&self.db)?;
+        let (new_tip_id, root) = {
             // Prune chain_index and undo_log entries for the rolled-back blocks
             let mut chain_table = write_txn.open_table(CHAIN_INDEX)?;
             let mut undo_table = write_txn.open_table(UNDO_LOG)?;
             for &(h, ref hid, _) in undo_entries {
                 chain_table.remove(h as u64)?;
                 let key = undo_log_key(h, hid);
-                undo_table.remove(key.as_slice())?;
+                super::undo::remove_undo(&mut undo_table, &key)?;
                 write_txn
                     .open_table(super::emission::EMISSION_IDENTITIES)?
                     .remove(hid.as_slice())?;
@@ -420,8 +421,15 @@ impl StateStore {
             cs.best_full_block_id = tip_id;
             let mut cs_table = write_txn.open_table(CHAIN_STATE_META)?;
             cs_table.insert("chain_state", cs.serialize().as_slice())?;
-            tip_id
+            (tip_id, meta.root_digest)
         };
+        let block = BlockState {
+            height: target_height,
+            header_id: new_tip_id,
+            root,
+        };
+        let changes: Changes<'_> = nodes.iter().map(|(id, n)| (*id, n.as_deref())).collect();
+        let tree_record = self.tree_files.append(block, &changes)?;
 
         // Legacy databases may lack the restored tip row even after startup
         // recovered the newer tip. Recover before publishing the rollback.
@@ -440,7 +448,7 @@ impl StateStore {
             }
         })?;
 
-        write_txn.commit()?;
+        tree_record.commit(write_txn, true)?;
         // Mutation after successful commit.
         // An earlier rollback can have been from a higher tip.
         let replaced = self.chain_state.best_full_block_height + 1;
