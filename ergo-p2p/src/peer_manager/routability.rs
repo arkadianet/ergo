@@ -71,6 +71,34 @@ pub fn is_routable_for_p2p(addr: &SocketAddr, allow_local: bool) -> bool {
     if addr.port() == 0 || is_never_dialable(&ip) {
         return false;
     }
+    if let IpAddr::V6(v6) = ip {
+        let words = v6.segments();
+        // RFC 8215 reserves the entire /48 for local translation. The
+        // embedding varies with the local prefix length.
+        if words[..3] == [0x64, 0xff9b, 1] {
+            return allow_local;
+        }
+        // IPv4-compatible addresses are deprecated (RFC 4291 section 2.5.5.1).
+        // Keep the native loopback subject to the usual LAN setting.
+        if words[..6] == [0; 6] && !v6.is_loopback() {
+            return false;
+        }
+        // RFC 6052 section 3.1 requires global IPv4 addresses in the well-known
+        // NAT64 prefix. Apply the same public-address test to translated
+        // IPv4 and to the IPv4 gateway in a 6to4 address.
+        let embedded = match words {
+            [0x64, 0xff9b, 0, 0, 0, 0, hi, lo]
+            | [0, 0, 0, 0, 0xffff, 0, hi, lo]
+            | [0x2002, hi, lo, ..] => Some((hi, lo)),
+            _ => None,
+        };
+        if let Some((hi, lo)) = embedded {
+            let [a, b] = hi.to_be_bytes();
+            let [c, d] = lo.to_be_bytes();
+            let host = IpAddr::from([a, b, c, d]);
+            return !is_never_dialable(&host) && !is_local_address(&host);
+        }
+    }
     !is_local_address(&ip) || allow_local
 }
 
