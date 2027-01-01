@@ -214,6 +214,21 @@ fn catalog_handles_are_lazy_and_last_only_for_one_read() -> Result<()> {
     assert!(matches!(files.read(&tx, &b.id)?, Lookup::Stored(..)));
     assert!(files.read(&tx, &a.id).is_err());
     drop(held);
+    // The by-ID path and a request carrying a checked section kind
+    // do not consult the modifier table. An untyped height lookup does.
+    let mut held = sections::tag_reader(&tx);
+    held(&a.id)?;
+    assert!(matches!(files.read(&tx, &b.id)?, Lookup::Stored(..)));
+    let typed = Request {
+        expected: Some((a.height, a.kind)),
+        ..Request::whole(a.id)
+    };
+    assert!(matches!(
+        files.read_many(&tx, &[typed], false)?.as_slice(),
+        [Lookup::Stored(..)]
+    ));
+    assert!(files.read(&tx, &a.id).is_err());
+    drop(held);
     let ids = [a.id, b.id, a.id, b.id];
     let reads = files.read_many(&tx, &ids.map(Request::whole), false)?;
     for (got, expected) in reads.into_iter().zip([a, b, a, b]) {
@@ -227,6 +242,7 @@ fn catalog_handles_are_lazy_and_last_only_for_one_read() -> Result<()> {
     drop(tx.open_table(catalog::BY_ID)?);
     drop(tx.open_table(catalog::FRAMES)?);
     drop(tx.open_table(SECTION_HEIGHT_INDEX)?);
+    sections::tag_of(&tx, &a.id)?;
     tx.commit()?;
     Ok(())
 }

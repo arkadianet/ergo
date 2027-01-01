@@ -1,7 +1,7 @@
 //! Only read the immutable original here. The live writer subsequently
 //! checks the current branch and all intervening overrides.
 use super::{convert::Cursor, receipts::Checked, *};
-use crate::store::{sections::tag_of, CHAIN_INDEX, HEADERS, SECTION_HEIGHT_INDEX};
+use crate::store::{sections::tag_reader, CHAIN_INDEX, HEADERS, SECTION_HEIGHT_INDEX};
 use ergo_ser::{
     header::read_header,
     modifier_id::{compute_section_id, TYPE_AD_PROOFS, TYPE_BLOCK_TRANSACTIONS, TYPE_EXTENSION},
@@ -116,6 +116,7 @@ pub(super) fn remaining(source: &Source, checked: &Checked, next: &mut Cursor) -
     let end = checked.through.as_ref().unwrap_or(&high);
     let mut iter = table.range::<&[u8]>((start, Included(end.as_slice())))?;
     let heights = tx.table(SECTION_HEIGHT_INDEX)?;
+    let mut tag = tag_reader(tx);
     let mut rows = Vec::new();
     let mut used = 0;
     for _ in 0..SORTED {
@@ -143,7 +144,7 @@ pub(super) fn remaining(source: &Source, checked: &Checked, next: &mut Cursor) -
             Some(t) => t.get(id.as_slice())?.map_or(0, |v| v.value()),
             None => 0,
         };
-        let kind = tag_of(tx, &id)?.unwrap_or_default();
+        let kind = tag(&id)?.unwrap_or_default();
         decode(Stream::for_kind(kind))?;
         let bytes = payload(v.value())?;
         used += bytes.len();

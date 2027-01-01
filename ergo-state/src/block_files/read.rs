@@ -154,6 +154,7 @@ impl BlockFiles {
         let mut ids = None;
         let mut heights = None;
         let mut applied = None;
+        let mut tag = crate::store::sections::tag_reader(tx);
         let removed = prune::intervals(tx)?;
         let hidden = |height| removed.iter().any(|r| r.contains(&height));
         // A transaction page often needs many pieces of one section.
@@ -204,7 +205,7 @@ impl BlockFiles {
                     }
                     let known = match q.expected {
                         Some((_, kind)) => Some(kind),
-                        None => crate::store::sections::tag_of(tx, &q.id)?,
+                        None => tag(&q.id)?,
                     };
                     for stream in [Stream::Body, Stream::Proof] {
                         if let Some(kind @ (102 | 104 | 108)) = known {
@@ -235,7 +236,7 @@ impl BlockFiles {
                 }
             }
         }
-        drop((ids, heights, applied, rows));
+        drop((ids, heights, applied, tag, rows));
         if !frames.is_empty() {
             let mut decoder = match mode {
                 Mode::Presence => None,
