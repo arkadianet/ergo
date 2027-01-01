@@ -162,11 +162,7 @@ impl<Tx: Tables, T: ReadableTable<&'static [u8], &'static [u8]>> Sections<'_, Tx
     pub(crate) fn get(&self, id: &[u8; 32]) -> Result<Option<SectionBytes<'_>>, StateError> {
         if let Some(files) = self.files {
             match files.read(self.txn, id)? {
-                Lookup::Legacy => {
-                    if let Some(bytes) = files.previous(id)? {
-                        return Ok(Some(SectionBytes::File(bytes)));
-                    }
-                }
+                Lookup::Legacy => {}
                 Lookup::Deleted => return Ok(None),
                 Lookup::Stored(_, bytes) => return Ok(Some(SectionBytes::File(bytes))),
             }
@@ -178,6 +174,11 @@ impl<Tx: Tables, T: ReadableTable<&'static [u8], &'static [u8]>> Sections<'_, Tx
     }
 
     fn previous(&self, id: &[u8; 32]) -> Result<Option<SectionBytes<'_>>, StateError> {
+        if let Some(files) = self.files {
+            if let Some(bytes) = files.previous(id)? {
+                return Ok(Some(SectionBytes::File(bytes)));
+            }
+        }
         let Some(legacy) = &self.legacy else {
             return Ok(None);
         };

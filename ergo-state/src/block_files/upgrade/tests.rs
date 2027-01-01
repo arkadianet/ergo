@@ -333,6 +333,64 @@ fn applied_original(path: &Path) -> Result<(Id, Id)> {
 }
 
 #[test]
+fn grouped_transactions_span_both_databases_until_the_last_reader_finishes() -> Result<()> {
+    use crate::store::TransactionRead;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("state.redb");
+    let (first, last) = applied_original(&path)?;
+    split(&path, |_| Ok(()))?;
+    let (db, files, mut converter) = live(&path)?;
+    converter.step()?;
+    assert_eq!(converter.step()?.heights, 1_000);
+
+    let first_request = |range| TransactionRead {
+        id: first,
+        height: 1,
+        range,
+    };
+    let requests = [
+        first_request(Some(2..5)),
+        TransactionRead {
+            id: last,
+            height: 1_701,
+            range: Some(65_530..65_550),
+        },
+        first_request(None),
+        first_request(Some(4..8)),
+    ];
+    let expected = [
+        Some(b"gin".to_vec()),
+        Some(vec![19; 20]),
+        Some(b"beginning".to_vec()),
+        Some(b"nnin".to_vec()),
+    ];
+    let pin = files.pin();
+    let before = db.begin_read()?;
+    assert!(before.table(BLOCK_SECTIONS)?.is_none());
+    assert_eq!(files.read(&before, &first)?, Lookup::Legacy);
+    let prior = sections::open_with(&before, Some(&files))?;
+    assert_eq!(prior.transactions(&requests)?, expected);
+    assert!(prior.transactions(&[first_request(Some(4..10))]).is_err());
+
+    assert_eq!(advance(&mut converter)?.stage, Stage::WaitingForReaders);
+    let after = db.begin_read()?;
+    assert!(matches!(files.read(&after, &first)?, Lookup::Stored(..)));
+    assert_eq!(
+        sections::open_with(&after, Some(&files))?.transactions(&requests)?,
+        expected
+    );
+    assert_eq!(prior.transactions(&requests)?, expected);
+    drop(prior);
+    drop((before, pin));
+    assert_eq!(converter.step()?.stage, Stage::Finished);
+    assert_eq!(
+        sections::open_with(&after, Some(&files))?.transactions(&requests)?,
+        expected
+    );
+    Ok(())
+}
+
+#[test]
 fn recent_first_then_history_then_every_remaining_id_after_restart() -> Result<()> {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("state.redb");
