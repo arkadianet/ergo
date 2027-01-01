@@ -175,6 +175,32 @@ fn empty_legacy_sections_and_the_maximum_part_count_are_bounded() -> Result<()> 
 }
 
 #[test]
+fn duplicate_ids_at_the_end_of_small_and_large_frames_are_rejected() -> Result<()> {
+    let dict = dictionary();
+    let mut reader = Decoder::new(&dict)?;
+    for n in [2, 8, 9, MAX_PARTS] {
+        let mut encoder = Encoder::new(&dict, Stream::Body, MAX_RAW)?;
+        let mut packed = None;
+        let mut emit = |f| {
+            assert!(packed.replace(f).is_none());
+            Ok(())
+        };
+        for i in 0..n {
+            encoder.push(hash(&i.to_le_bytes()), 108, i as u32, b"a", &mut emit)?;
+        }
+        encoder.flush(&mut emit)?;
+        let mut bytes = packed.unwrap().bytes;
+        let frame = reader.decode(Stream::Body, &bytes)?;
+        assert_eq!(frame.parts().len(), n);
+        let last = 32 + (n - 1) * 52;
+        bytes.copy_within(32..64, last);
+        update_check(&mut bytes);
+        assert!(reader.decode(Stream::Body, &bytes).is_err(), "{n} parts");
+    }
+    Ok(())
+}
+
+#[test]
 fn ranges_require_identity_order_and_complete_coverage() -> Result<()> {
     let dict = dictionary();
     let mut reader = Decoder::new(&dict)?;
