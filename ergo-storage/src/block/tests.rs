@@ -276,7 +276,18 @@ fn one_standard_zstd_frame_only_even_with_a_valid_outer_crc() -> Result<()> {
     let mut bytes = data.to_vec();
     bytes[88..90].copy_from_slice(&[0, 0]);
     update_check(&mut bytes);
-    decoder.decode(Stream::Body, &bytes)?;
+    let decoded = decoder.decode(Stream::Body, &bytes)?;
+    let length = decoded.parts()[0].length;
+    for wrong in [length - 1, length + 1] {
+        // The outer frame and part table agree with each other. Only
+        // decoding the compressed payload reveals the length mismatch.
+        bytes[8..12].copy_from_slice(&wrong.to_le_bytes());
+        bytes[80..84].copy_from_slice(&wrong.to_le_bytes());
+        update_check(&mut bytes);
+        assert!(decoder.decode(Stream::Body, &bytes).is_err());
+    }
+    // A short output or insufficient capacity must leave the reader usable.
+    decoder.decode(Stream::Body, data)?;
     Ok(())
 }
 

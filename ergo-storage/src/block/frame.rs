@@ -461,12 +461,15 @@ impl<'a> Decoder<'a> {
         {
             return Err(invalid("expected one bounded Zstd frame"));
         }
-        let mut out = vec![0; length];
+        // Zstd's Vec adapter exposes the spare capacity and sets the
+        // initialized length on success. Avoid clearing a whole frame
+        // immediately before the decoder overwrites it.
+        let mut out = Vec::with_capacity(length);
         let n = self
             .zstd
-            .decompress_to_buffer(bytes, out.as_mut_slice())
+            .decompress_to_buffer(bytes, &mut out)
             .map_err(|_| invalid("invalid compressed block frame"))?;
-        if n != length {
+        if n != length || out.len() != length {
             return Err(invalid("wrong decompressed block frame length"));
         }
         Ok(out)
