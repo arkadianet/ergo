@@ -85,7 +85,9 @@ pub struct Follower {
     keep: u32,
     feed: Feed,
     pub(super) publication: Publication,
-    merge: Option<JoinHandle<Result<Merged>>>,
+    merge: Option<JoinHandle<Result<Option<Merged>>>>,
+    check_space: Arc<dyn Fn(u64) -> Result<()> + Send + Sync>,
+    merge_paused: bool,
     stop: Arc<AtomicBool>,
     retry: bool,
     ready: bool,
@@ -111,11 +113,31 @@ impl Follower {
             feed,
             publication,
             merge: None,
+            check_space: Arc::new(|_| Ok(())),
+            merge_paused: false,
             stop: Arc::default(),
             retry: false,
             ready: false,
             events: None,
         })
+    }
+
+    pub(super) fn with_space_check(
+        mut self,
+        check: impl Fn(u64) -> Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.check_space = Arc::new(check);
+        self
+    }
+
+    fn room_for_writes(&mut self) -> Result<()> {
+        if (self.check_space)(0).is_err() {
+            // Pins may have been released since the last seal. Reclaim
+            // retired inputs before waiting for more external space.
+            self.index.collect()?;
+            (self.check_space)(0)?;
+        }
+        Ok(())
     }
 
     /// Suppress the entire restart backlog, even when it is near the
@@ -203,9 +225,11 @@ impl Follower {
             let merged = worker
                 .join()
                 .map_err(|_| Error::other("index merge worker panicked"))??;
-            self.index
-                .publish_merge(merged, durable, self.keep, |h| snapshot.applied(h))?;
-            report.merged = true;
+            if let Some(merged) = merged {
+                self.index
+                    .publish_merge(merged, durable, self.keep, |h| snapshot.applied(h))?;
+                report.merged = true;
+            }
         }
 
         let target = snapshot.tip().height;
@@ -220,6 +244,9 @@ impl Follower {
         };
         while self.tip().height < last {
             let height = self.tip().height + 1;
+            if report.applied.is_multiple_of(32) {
+                self.room_for_writes()?;
+            }
             if pending.is_empty() {
                 let first = anchor(height)?;
                 if let Some(bytes) = self.feed.take(first) {
@@ -266,16 +293,7 @@ impl Follower {
         if report.sealed == 0 {
             report.sealed = self.maybe_seal(snapshot, highest)?;
         }
-        if self.merge.is_none() {
-            if let Some(job) = self.index.next_merge()? {
-                let stop = self.stop.clone();
-                self.merge = Some(
-                    thread::Builder::new()
-                        .name("index-merge".into())
-                        .spawn(move || job.build_while(|| stop.load(Ordering::Acquire)))?,
-                );
-            }
-        }
+        self.start_merge()?;
         let height = self.tip().height;
         report.caught_up = height == target;
         let was_ready = self.ready;
@@ -296,6 +314,51 @@ impl Follower {
             self.index.collect()?;
         }
         Ok(report)
+    }
+
+    fn start_merge(&mut self) -> Result<()> {
+        if self.merge.is_some() {
+            return Ok(());
+        }
+        let Some(job) = self.index.next_merge()? else {
+            return Ok(());
+        };
+        let temporary = job.input_bytes();
+        if let Err(error) = (self.check_space)(temporary) {
+            if !self.merge_paused {
+                tracing::warn!(%error, temporary, "index merge deferred for lack of working space");
+                self.merge_paused = true;
+            }
+            // A merge is optional. A readable view stays available.
+            return Ok(());
+        }
+        self.merge_paused = false;
+        let stop = self.stop.clone();
+        let space = self.check_space.clone();
+        self.merge = Some(
+            thread::Builder::new()
+                .name("index-merge".into())
+                .spawn(move || {
+                    // The foreground can consume space after our estimate.
+                    // Recheck periodically, without a filesystem call per key.
+                    let keys = std::cell::Cell::new(0_usize);
+                    let paused = std::cell::Cell::new(false);
+                    let result = job.build_while(|| {
+                        keys.set(keys.get().wrapping_add(1));
+                        if keys.get().is_multiple_of(16_384) && space(0).is_err() {
+                            paused.set(true);
+                        }
+                        stop.load(Ordering::Acquire) || paused.get()
+                    });
+                    match result {
+                        Err(e) if paused.get() && e.kind() == std::io::ErrorKind::Interrupted => {
+                            Ok(None)
+                        }
+                        result => result.map(Some),
+                    }
+                })?,
+        );
+        Ok(())
     }
 
     fn maybe_seal(&mut self, snapshot: &impl Snapshot, highest: u32) -> Result<u32> {
@@ -324,6 +387,7 @@ impl Follower {
     }
 
     fn seal(&mut self, snapshot: &impl Snapshot, catch_up: bool) -> Result<u32> {
+        self.room_for_writes()?;
         self.index
             .seal(snapshot.durable(), self.keep, catch_up, |h| {
                 snapshot.applied(h)
@@ -344,14 +408,22 @@ impl Follower {
     pub(super) fn run(mut self, reader: ChainStoreReader, cancel: Arc<AtomicBool>, idle: Duration) {
         self.feed.listen();
         let wait = idle.clamp(Duration::from_millis(50), Duration::from_secs(1));
+        let mut last_failure = None;
         while !cancel.load(Ordering::Acquire) {
             match Chain::open(&reader).and_then(|s| self.step(&s, 128)) {
-                Ok(s) if !s.caught_up => continue,
-                Ok(_) => {}
+                Ok(s) => {
+                    last_failure = None;
+                    if !s.caught_up {
+                        continue;
+                    }
+                }
                 Err(e) => {
                     self.publication.replace(self.tip().height, None);
                     self.ready = false;
-                    tracing::warn!(%e, height=self.tip().height, "file index paused");
+                    if last_failure != Some(e.kind()) {
+                        tracing::warn!(%e, height=self.tip().height, "file index paused");
+                        last_failure = Some(e.kind());
+                    }
                     // A busy feed must not turn a persistent disk error
                     // into an unbounded retry loop.
                     thread::sleep(wait);
