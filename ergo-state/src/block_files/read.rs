@@ -1,6 +1,6 @@
 use super::*;
 use crate::store::SECTION_HEIGHT_INDEX;
-use ergo_storage::block::{Assembly, Decoder, Part, ReadFrame};
+use ergo_storage::block::{Assembly, Decoder, ReadFrame};
 use std::ops::Range;
 
 #[derive(Debug, PartialEq)]
@@ -39,7 +39,8 @@ enum Answer {
 }
 
 impl Answer {
-    fn cover(&mut self, part: &Part, frame: &ReadFrame, q: &Request) -> Result<()> {
+    fn cover(&mut self, slot: usize, frame: &ReadFrame, q: &Request) -> Result<()> {
+        let part = &frame.parts()[slot];
         let end = part.offset + part.length;
         let assembly = match self {
             Self::Legacy if part.offset == 0 && part.section.length <= 64 << 20 => {
@@ -62,7 +63,7 @@ impl Answer {
                 let wanted = q.range.clone().unwrap_or(0..part.section.length);
                 *assembly = Some(decode(Assembly::new(part.section, wanted, 64 << 20))?);
             }
-            decode(assembly.as_mut().expect("created above").add(f))?;
+            decode(assembly.as_mut().expect("created above").add_at(f, slot))?;
         }
         Ok(())
     }
@@ -272,22 +273,24 @@ impl BlockFiles {
                         .read(*info, at, decoder, true)
                         .map(ReadFrame::Decoded),
                     Some((decoder, false)) => reader.read_if(*info, at, decoder, |parts| {
-                        targets
-                            .iter()
-                            .flat_map(|(slots, _)| &queries[slots.clone()])
-                            .any(|q| {
-                                let Some(r) = &q.range else {
-                                    return true;
-                                };
-                                // An empty range still needs proof that a section
-                                // exists. Assembly validates both bounds.
-                                r.is_empty()
-                                    || parts.iter().any(|p| {
-                                        p.section.id == q.id
-                                            && p.offset < r.end
-                                            && r.start < p.offset + p.length
-                                    })
+                        targets.iter().any(|(slots, _)| {
+                            let group = &queries[slots.clone()];
+                            if group[0].range.is_none() {
+                                return true;
+                            }
+                            // One checked part per section ID. All ranges in
+                            // this group ask for that same part, if present.
+                            let part = parts.iter().find(|p| p.section.id == group[0].id);
+                            group.iter().any(|q| {
+                                // Empty ranges still require proof of existence.
+                                q.range.as_ref().is_none_or(|r| {
+                                    r.is_empty()
+                                        || part.is_some_and(|p| {
+                                            p.offset < r.end && r.start < p.offset + p.length
+                                        })
+                                })
                             })
+                        })
                     }),
                     None => reader.read_parts(*info, at).map(ReadFrame::Parts),
                 }
@@ -298,10 +301,10 @@ impl BlockFiles {
                 let high = parts.iter().map(|p| p.section.height).max().unwrap();
                 for (slots, source) in targets {
                     let q = &queries[slots.start];
-                    let found = parts.iter().find(|p| p.section.id == q.id);
+                    let found = parts.iter().position(|p| p.section.id == q.id);
                     let section = match source {
                         Source::Id(s) => {
-                            if found.is_none_or(|part| part.section != s) {
+                            if found.is_none_or(|slot| parts[slot].section != s) {
                                 return Err(bad("by-ID reference does not name this section"));
                             }
                             s
@@ -315,7 +318,8 @@ impl BlockFiles {
                             if stream != info.stream || low > first || high < last {
                                 return Err(bad("applied row outside physical frame interval"));
                             }
-                            let Some(p) = found else { continue };
+                            let Some(slot) = found else { continue };
+                            let p = &parts[slot];
                             if p.section.height != height || p.section.kind == 0 {
                                 return Err(bad("wrong applied section height or kind"));
                             }
@@ -327,9 +331,9 @@ impl BlockFiles {
                     {
                         return Err(bad("block does not own requested section"));
                     }
-                    let part = found.expect("checked by source");
+                    let slot = found.expect("checked by source");
                     for i in slots {
-                        answers[i].cover(part, &frame, &queries[i])?;
+                        answers[i].cover(slot, &frame, &queries[i])?;
                     }
                 }
             }

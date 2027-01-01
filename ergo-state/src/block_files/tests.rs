@@ -106,6 +106,20 @@ fn one_snapshot_resolves_ranges_across_frames_by_height_and_by_id() -> Result<()
                     Some(big[2..4].to_vec()),
                 ]
             );
+            // A later whole-section request needs every frame, including
+            // ones outside both of its neighbours' ranges.
+            assert_eq!(
+                sections.transactions(&[
+                    range(2..4),
+                    TransactionRead {
+                        id: body.id,
+                        height: 2,
+                        range: None
+                    },
+                    range(3..3),
+                ])?,
+                [Some(big[2..4].to_vec()), Some(big.clone()), Some(vec![])]
+            );
             assert!(sections
                 .transactions(&[range(1..2), range(200_123..200_124)])
                 .is_err());

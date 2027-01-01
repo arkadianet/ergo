@@ -219,6 +219,21 @@ fn ranges_require_identity_order_and_complete_coverage() -> Result<()> {
     let mut tail = Assembly::new(s, 139..374, 374)?;
     tail.add(&second)?;
     assert_eq!(tail.finish()?, second.pieces().next().unwrap().1);
+
+    let mut indexed = Assembly::new(s, 139..374, 374)?;
+    assert!(indexed.add_at(&second, usize::MAX).is_err());
+    assert!(indexed.add_at(&second, 1).is_err());
+    indexed.add_at(&second, 0)?;
+    assert!(indexed.add_at(&second, 0).is_err());
+    assert_eq!(indexed.finish()?, second.pieces().next().unwrap().1);
+    let (part, bytes) = second.pieces().nth(1).unwrap();
+    let mut later = Assembly::new(
+        part.section,
+        part.offset..part.offset + part.length,
+        1 << 20,
+    )?;
+    later.add_at(&second, 1)?;
+    assert_eq!(later.finish()?, bytes);
     let mut wrong = Assembly::whole(Section { id: [77; 32], ..s }, 374)?;
     assert!(!wrong.add(&first)?);
     assert!(wrong.finish().is_err());
