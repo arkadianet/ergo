@@ -418,6 +418,7 @@ impl SyncCoordinator {
             // are skipped (we'd evict on apply or refuse to serve later).
             // Inert when `sentinel == 0` (archive / Mode 6 / pre-eviction
             // store).
+            let through = chain.section_download_limit();
             candidates.retain(|id| {
                 let wanted = match self.assembly.identify_section(id) {
                     Some((_, header_id)) => {
@@ -427,8 +428,10 @@ impl SyncCoordinator {
                     None => self.register_best_chain_section(id, chain),
                 };
                 wanted
-                    && (sentinel == 0
-                        || chain.get_section_height(id).is_some_and(|h| h >= sentinel))
+                    && ((sentinel == 0 && through == u32::MAX)
+                        || chain
+                            .get_section_height(id)
+                            .is_some_and(|h| h >= sentinel && h <= through))
             });
         }
         let mut needed: Vec<[u8; 32]> = candidates
@@ -845,6 +848,7 @@ impl SyncCoordinator {
             return actions;
         }
         self.side_headers.note_announced(peer, ids);
+        let through = self.download_limit().min(chain.section_download_limit());
         let lowest = self
             .sync_state
             .best_full_block_height()
@@ -857,7 +861,7 @@ impl SyncCoordinator {
             }
             let Some(height) = chain
                 .header_height_for(id)
-                .filter(|h| (lowest..=self.download_limit()).contains(h))
+                .filter(|h| (lowest..=through).contains(h))
             else {
                 continue;
             };

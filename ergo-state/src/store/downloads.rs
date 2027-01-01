@@ -4,6 +4,11 @@ use super::{sections, StateError, StateStore};
 use crate::block_files::Download;
 
 impl StateStore {
+    /// Last height worth requesting while the download buffer is full.
+    pub fn section_download_limit(&self) -> u32 {
+        self.block_files.download_through(self.height())
+    }
+
     pub(crate) fn store_submitted_block(
         &mut self,
         id: &[u8; 32],

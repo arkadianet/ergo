@@ -37,6 +37,7 @@ struct MockChain {
     recent_ids: Vec<[u8; 32]>,
     /// Section id → block height, for sections of headers the chain holds.
     section_heights: std::collections::HashMap<[u8; 32], u32>,
+    through: Option<u32>,
 }
 
 impl MockChain {
@@ -53,6 +54,7 @@ impl MockChain {
             id_to_score: std::collections::HashMap::new(),
             recent_ids: Vec::new(),
             section_heights: std::collections::HashMap::new(),
+            through: None,
         }
     }
 
@@ -68,6 +70,9 @@ impl MockChain {
 }
 
 impl ChainView for MockChain {
+    fn section_download_limit(&self) -> u32 {
+        self.through.unwrap_or(u32::MAX)
+    }
     fn get_section_height(&self, modifier_id: &[u8; 32]) -> Option<u32> {
         self.section_heights.get(modifier_id).copied()
     }
@@ -1825,6 +1830,45 @@ fn setup_pending_with_mode(
         coord.assembly_mut().register_header(exp, false);
     }
     (coord, chain)
+}
+
+#[test]
+fn evicted_heights_are_not_immediately_requested_again() {
+    for bucketed in [false, true] {
+        let (mut coord, mut chain) = setup_pending_with_mode(3, false, false);
+        let now = Instant::now();
+        let p = peer(9030);
+        let ids = coord.assembly.expected_section_ids(&mk32(2)).unwrap();
+        let (kind, id) = ids[0];
+        chain.section_heights.insert(id, 102);
+        chain.through = Some(101);
+        let request = |coord: &mut SyncCoordinator, chain: &MockChain| {
+            if bucketed {
+                coord.request_missing_sections_bucketed(chain, now, &[p])
+            } else {
+                coord.request_missing_sections(chain, now, |_| Some(p))
+            }
+        };
+        assert!(!request(&mut coord, &chain).is_empty());
+        assert!(request(&mut coord, &chain).is_empty());
+        assert!(coord
+            .on_inv(
+                p,
+                &InvData {
+                    type_id: kind,
+                    ids: vec![id]
+                },
+                &chain,
+                now
+            )
+            .is_empty());
+        chain.through = None;
+        assert!(!request(&mut coord, &chain).is_empty());
+        assert_eq!(
+            coord.delivery.status(kind, &id),
+            ergo_p2p::delivery::ModifierStatus::Requested
+        );
+    }
 }
 
 #[test]
