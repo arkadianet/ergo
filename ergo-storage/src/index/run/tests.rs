@@ -85,6 +85,16 @@ fn independent_examples_match_every_byte_and_every_lookup() -> Result<()> {
 }
 
 #[test]
+fn bounds_check_the_other_leaf_when_crossing_a_separator() -> Result<()> {
+    let mut bytes = BRANCHES.to_vec();
+    bytes[4 * PAGE + 12] ^= 1; // damaged second leaf
+    let run = example(&bytes, 6, 3)?;
+    assert_eq!(run.bounds(&[], &[])?, 0..0);
+    assert!(run.bounds(&[], &[0xff]).is_err());
+    Ok(())
+}
+
+#[test]
 fn empty_present_and_removed_are_distinct() -> Result<()> {
     let dir = tempdir()?;
     let path = dir.path().join("empty");
@@ -92,6 +102,7 @@ fn empty_present_and_removed_are_distinct() -> Result<()> {
     let run = Run::open(Reader::from_file(std::fs::File::open(path)?, empty)?)?;
     run.inspect(|_| unreachable!())?;
     assert_eq!(run.before(&[1])?, 0);
+    assert_eq!(run.bounds(&[], &[0xff])?, 0..0);
     assert!(run.at(0)?.is_none());
     assert!(run.get(&[1])?.is_none());
     assert!(run.records_from(&[])?.next().is_none());
@@ -141,6 +152,18 @@ fn multilevel_ranks_and_boundaries_match_an_ordered_map() -> Result<()> {
     })?;
     assert!(expected.next().is_none());
     assert_eq!(run.records_from(&[])?.count(), map.len());
+    assert_eq!(run.bounds(&[], &[0xff])?, 0..map.len() as u64);
+    assert_eq!(run.bounds(&[], &[])?, 0..0);
+    assert_eq!(run.bounds(&[0xfe], &[0xff])?, 6000..6000);
+    assert!(run.bounds(&[2], &[1]).is_err());
+    // Touch every separator, including the first key of a right subtree.
+    let mut previous = &[][..];
+    for (rank, key) in map.keys().enumerate() {
+        let rank = rank as u64;
+        assert_eq!(run.bounds(previous, key)?, rank.saturating_sub(1)..rank);
+        assert_eq!(run.bounds(key, key)?, rank..rank);
+        previous = key;
+    }
     for desc in [false, true] {
         let mut expected: Vec<_> = map.iter().skip(155).take(5611).collect();
         if desc {
@@ -159,6 +182,7 @@ fn multilevel_ranks_and_boundaries_match_an_ordered_map() -> Result<()> {
         let mut after = k.clone();
         *after.last_mut().unwrap() += 1;
         assert_eq!(run.before(&after)?, rank as u64 + 1);
+        assert_eq!(run.bounds(k, &after)?, rank as u64..rank as u64 + 1);
         assert!(run.get(&after)?.is_none());
         let wanted = map
             .range(after.clone()..)

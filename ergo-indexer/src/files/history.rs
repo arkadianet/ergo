@@ -28,11 +28,7 @@ impl Bounds {
     }
 
     pub fn ranks(&self, run: &Run) -> Result<Range<u64>> {
-        let range = run.before(&self.lo)?..run.before(&self.hi)?;
-        if range.end < range.start {
-            return Err(invalid("inverted history bounds"));
-        }
-        Ok(range)
+        run.bounds(&self.lo, &self.hi)
     }
 
     pub fn check(&self, key: &[u8]) -> Result<()> {

@@ -148,6 +148,16 @@ impl Run {
     }
 
     fn descend(&self, target: Target<'_>) -> Result<Option<Found>> {
+        self.descend_with(target, |_| {})
+    }
+
+    // Report the first separator to the right of each chosen child.
+    // A second key below every such fence follows exactly the same path.
+    fn descend_with(
+        &self,
+        target: Target<'_>,
+        mut fence: impl FnMut(&[u8]),
+    ) -> Result<Option<Found>> {
         let h = self.header();
         if h.root == 0 {
             return Ok(None);
@@ -172,6 +182,7 @@ impl Run {
             let mut prev_page = 0;
             let mut at = found.before;
             let mut chosen = None;
+            let mut right = None;
             for i in 0..n {
                 let key = c.blob(MAX_KEY)?;
                 let index = c.u32()?;
@@ -191,6 +202,8 @@ impl Run {
                     }
                 {
                     chosen = Some((key, index, count, at));
+                } else if right.is_none() {
+                    right = Some(key);
                 }
                 previous = key;
                 prev_page = index;
@@ -201,6 +214,9 @@ impl Run {
             c.end()?;
             if at - found.before != found.count {
                 return Err(invalid("wrong branch subtree count"));
+            }
+            if let Some(key) = right {
+                fence(key);
             }
             let (key, index, count, before) = chosen.expect("nonempty branch");
             found = Found {
@@ -247,6 +263,41 @@ impl Run {
     /// Number of entries strictly below a lexicographic key.
     pub fn before(&self, key: &[u8]) -> Result<u64> {
         Ok(self.locate(Target::Key(key), false)?.0)
+    }
+
+    /// Physical ranks of the half-open interval [lo, hi). Most index
+    /// prefixes fit in one leaf, including prefixes with no matches.
+    /// Check the whole leaf and its branch even when both bounds coincide.
+    pub fn bounds(&self, lo: &[u8], hi: &[u8]) -> Result<Range<u64>> {
+        if hi < lo {
+            return Err(invalid("inverted key bounds"));
+        }
+        let mut together = true;
+        let Some(found) = self.descend_with(Target::Key(lo), |key| together &= hi < key)? else {
+            return Ok(0..0);
+        };
+        let mut start = 0;
+        let mut end = 0;
+        let l = leaf(&found.page, found.index, self.pages(), |key, _| {
+            if key < lo {
+                start += 1;
+                end += 1;
+            } else if together && key < hi {
+                end += 1;
+            }
+            Ok(())
+        })?;
+        found.check(&l)?;
+        let start = found.before + start;
+        let end = if together {
+            found.before + end
+        } else {
+            self.before(hi)?
+        };
+        if end < start {
+            return Err(invalid("inverted history bounds"));
+        }
+        Ok(start..end)
     }
 
     pub fn at(&self, rank: u64) -> Result<Option<Record>> {
