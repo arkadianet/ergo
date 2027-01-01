@@ -191,7 +191,9 @@ fn crash_image_at_apply(
     submit: impl FnOnce(&mut NodeState),
 ) -> StateStore {
     install_apply_entry_probe();
-    let image = dir.join("crash-image.redb");
+    let copy = dir.join("crash-image");
+    std::fs::create_dir(&copy).unwrap();
+    let image = copy.join("state.redb");
     let database = state.store.database_path().to_path_buf();
     ARMED_CRASH_IMAGE.with(|armed| *armed.borrow_mut() = Some((database, image.clone())));
     submit(state);

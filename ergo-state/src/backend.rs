@@ -362,6 +362,9 @@ pub enum StateBackendKind {
     Digest(crate::digest_store::DigestStateStore),
 }
 
+/// A section verified against the header of a local submission.
+pub type SectionRef<'a> = (&'a [u8; 32], &'a [u8], u8);
+
 impl StateBackendKind {
     pub fn database_path(&self) -> &Path {
         match self {
@@ -385,6 +388,51 @@ impl StateBackendKind {
         match self {
             Self::Utxo(s) => Some(s),
             Self::Digest(_) => None,
+        }
+    }
+
+    /// Publish a verified local header and its sections atomically. New
+    /// best-header pointers become visible only after the durable commit.
+    pub fn store_submitted_block(
+        &mut self,
+        header_id: &[u8; 32],
+        header_bytes: &[u8],
+        meta: &HeaderMeta,
+        new_best: Option<(u32, Vec<u8>)>,
+        sections: &[SectionRef<'_>],
+    ) -> Result<(), StateError> {
+        match self {
+            Self::Utxo(s) => {
+                s.store_submitted_block(header_id, header_bytes, meta, new_best, sections)
+            }
+            Self::Digest(d) => {
+                d.store_submitted_block(header_id, header_bytes, meta, new_best, sections)
+            }
+        }
+    }
+
+    /// Accept a verified network delivery. The caller must release each
+    /// returned section from both delivery tracking and block assembly.
+    pub fn receive_block_section(
+        &self,
+        id: [u8; 32],
+        bytes: Vec<u8>,
+        kind: u8,
+    ) -> Result<Vec<(u8, [u8; 32])>, StateError> {
+        match self {
+            Self::Utxo(s) => s.receive_block_section(id, bytes, kind),
+            Self::Digest(d) => {
+                d.store_block_section_typed(&id, &bytes, kind)?;
+                Ok(vec![])
+            }
+        }
+    }
+
+    /// Keep an assembled losing candidate available for a later rollback.
+    pub fn preserve_side_block(&self, header: &[u8; 32]) -> Result<(), StateError> {
+        match self {
+            Self::Utxo(s) => s.preserve_side_block(header),
+            Self::Digest(_) => Ok(()),
         }
     }
 

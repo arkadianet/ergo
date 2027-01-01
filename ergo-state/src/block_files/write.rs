@@ -50,6 +50,7 @@ impl Batch<'_> {
         if !dir.try_exists().at(dir, "check")? {
             fs::create_dir(dir).at(dir, "create directory")?;
         }
+        self.writer.claim(dir)?;
         // The directory may have survived an interrupted first creation.
         let parent = dir
             .parent()

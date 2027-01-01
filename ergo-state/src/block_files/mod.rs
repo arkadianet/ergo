@@ -12,6 +12,8 @@ mod read;
 #[cfg(test)]
 mod tests;
 pub(crate) use read::Lookup;
+mod waiting;
+pub(crate) use waiting::{applied_inputs, Download, Downloads};
 mod write;
 pub(crate) use write::{Batch, Input};
 
@@ -75,6 +77,9 @@ fn builtin() -> Result<Arc<Dictionary>> {
 
 #[derive(Default)]
 struct Writer {
+    /// Two database images in one directory can carry the same store ID.
+    /// Hold this through close and every read pinned to this store.
+    claim: Option<std::fs::File>,
     active: BTreeMap<Stream, ActiveFile>,
     stopped: Option<String>,
 }
@@ -85,6 +90,7 @@ pub(crate) struct BlockFiles {
     dictionary: Arc<Dictionary>,
     readers: RwLock<BTreeMap<u64, Arc<BlockFile>>>,
     writer: Mutex<Writer>,
+    waiting: Mutex<waiting::Waiting>,
 }
 
 impl std::fmt::Debug for BlockFiles {
@@ -135,6 +141,10 @@ impl BlockFiles {
         if existing.is_none() && dir.try_exists().at(&dir, "check")? {
             return Err(bad("block store name already exists"));
         }
+        let mut writer = Writer::default();
+        if dir.try_exists().at(&dir, "check directory")? {
+            writer.claim(&dir)?;
+        }
         let dictionary = match infos.first_key_value() {
             Some((&number, info)) if hex::encode(meta.dictionary) != BUILTIN_HASH => {
                 let name = dir.join(info.stream.name(number));
@@ -154,7 +164,6 @@ impl BlockFiles {
             txn.commit()?;
         }
         let mut readers = BTreeMap::new();
-        let mut writer = Writer::default();
         for (&number, &info) in &infos {
             if number == 0 || number >= meta.next {
                 return Err(bad("block file number outside reserved range"));
@@ -177,14 +186,18 @@ impl BlockFiles {
             };
             readers.insert(number, reader);
         }
+        let claimed = writer.claim.is_some();
         let files = Arc::new(Self {
             id: meta.id,
             dir,
             dictionary,
             readers: RwLock::new(readers),
             writer: Mutex::new(writer),
+            waiting: Mutex::default(),
         });
-        files.remove_abandoned(&infos)?;
+        if claimed {
+            files.remove_abandoned(&infos)?;
+        }
         let mut open = OPEN.write().unwrap_or_else(|e| e.into_inner());
         open.retain(|(d, f)| d.strong_count() != 0 && f.strong_count() != 0);
         open.push((Arc::downgrade(db), Arc::downgrade(&files)));
@@ -263,6 +276,27 @@ impl BlockFiles {
 }
 
 impl Writer {
+    fn claim(&mut self, dir: &Path) -> Result<()> {
+        if self.claim.is_some() {
+            return Ok(());
+        }
+        let path = dir.join("LOCK");
+        let lock = match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+        {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => fs::create_new(&path),
+            result => result,
+        }
+        .at(&path, "open lock")?;
+        lock.try_lock()
+            .map_err(std::io::Error::from)
+            .at(&path, "lock")?;
+        self.claim = Some(lock);
+        Ok(())
+    }
+
     fn sync(&mut self) -> Result<()> {
         for active in self.active.values_mut() {
             active.sync().at(active.reader().path(), "sync")?;

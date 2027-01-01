@@ -525,7 +525,13 @@ impl SyncExecutor {
                 modifier_id,
                 section_bytes,
                 section_type,
-            } => self.handle_persist_section(&modifier_id, &section_bytes, section_type, store),
+            } => self.handle_persist_section(
+                &modifier_id,
+                section_bytes,
+                section_type,
+                store,
+                coordinator,
+            ),
             Action::Penalize { .. } => {
                 // Pass through to the network loop as-is.
                 vec![action]

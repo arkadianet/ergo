@@ -217,3 +217,26 @@ fn failed_sync_stops_every_writer_and_recovery_clears_only_owned_orphans() -> Re
     apply(&db, &files, &[section(2, 102, 2, b"new")])?;
     Ok(())
 }
+
+/// Opening a stale database image must not cut the active writer's tail.
+#[test]
+#[cfg(not(windows))]
+fn recovery_needs_exclusive_access_to_this_block_directory() -> Result<()> {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("state.redb");
+    let copy = dir.path().join("copied.redb");
+    let (db, files) = attach(&path);
+    apply(&db, &files, &[section(1, 102, 1, b"old")])?;
+    std::fs::copy(&path, &copy).unwrap();
+    apply(&db, &files, &[section(2, 102, 2, b"new")])?;
+    let copied = Arc::new(Database::open(&copy)?);
+    assert!(matches!(
+        BlockFiles::attach(&copied, &copy),
+        Err(StateError::BlockFilesIo { what: "lock", .. })
+    ));
+    assert_eq!(
+        sections::read_with(&db.begin_read()?, Some(&files), &[2; 32])?.unwrap(),
+        b"new"
+    );
+    Ok(())
+}

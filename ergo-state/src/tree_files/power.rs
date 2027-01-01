@@ -23,7 +23,7 @@ use super::reader::expected_state;
 use super::{NodeReader, TreeFiles, TreeRow};
 use crate::avl::digest::{internal_label, leaf_label, root_digest};
 use crate::avl::node::AvlNode;
-use crate::block_files::power::Promises;
+use crate::block_files::power::{Observed, Promises};
 use crate::store::{committed_root_id, node_from_bytes};
 
 use ergo_storage::power::{combinations, write_files, Disk, Fate, Files, Op};
@@ -194,6 +194,7 @@ fn hash_of(value: impl Hash) -> u64 {
 pub(super) struct Found {
     pub cuts: usize,
     pub states: usize,
+    pub observed: HashSet<Observed>,
     /// Cuts followed by a full store restart and a second round of cuts.
     pub restarted: Vec<usize>,
     /// Different heights and forms the database had.
@@ -319,7 +320,7 @@ pub(super) fn explore(
                     continue;
                 }
                 found.states += 1;
-                let result = start(root, &files, said, &mut nodes_at);
+                let result = start(root, &files, said, &mut nodes_at, &mut found.observed);
                 if let Err(error) = result {
                     let op = cut.checked_sub(1).map(|n| short(&log[n]));
                     let height = said.state.map(|state| state.0);
@@ -384,13 +385,16 @@ fn start(
     files: &Files,
     said: &Said,
     nodes_at: &mut HashMap<u64, Nodes>,
+    observations: &mut HashSet<Observed>,
 ) -> std::result::Result<(), String> {
     let dir = tempfile::tempdir().unwrap();
     let _quiet = Watch::start(dir.path());
     write_files(from, dir.path(), files);
-    said.blocks
-        .check(dir.path())
-        .map_err(|e| format!("block files: {e}"))?;
+    observations.insert(
+        said.blocks
+            .check(dir.path())
+            .map_err(|e| format!("block files: {e}"))?,
+    );
     let path = dir.path().join("state.redb");
     let opened = std::panic::catch_unwind(|| TreeFiles::open(&path, said.row, said.state));
     let tree = opened

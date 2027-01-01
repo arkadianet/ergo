@@ -595,3 +595,71 @@ fn a_disk_that_fails_the_writer_thread() {
 fn a_disk_that_fails() {
     with_faults(false, &OTHERS);
 }
+
+/// A mined block must survive as one unit. Check the three exact wire
+/// payloads independently of the catalog and of the current tree row.
+#[test]
+fn submission_publishes_header_body_and_proof_as_one_unit() {
+    use ergo_ser::modifier_id::ExpectedSections;
+    let fixtures: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+        "../../../test-vectors/mainnet/headers_1_10.json"
+    ))
+    .unwrap();
+    let bytes = hex::decode(fixtures[3]["bytes"].as_str().unwrap()).unwrap();
+    let h = ergo_ser::header::read_header(&mut ergo_primitives::reader::VlqReader::new(&bytes))
+        .unwrap();
+    let id = ergo_storage::hash(&bytes);
+    let expected = ExpectedSections::from_header(
+        &id,
+        h.transactions_root.as_bytes(),
+        h.extension_root.as_bytes(),
+        h.ad_proofs_root.as_bytes(),
+    );
+    let meta = crate::chain::HeaderMeta {
+        parent_id: *h.parent_id.as_bytes(),
+        height: h.height,
+        cumulative_score: vec![4],
+        pow_validity: 1,
+        timestamp: h.timestamp,
+    };
+    let sections = [
+        (
+            &expected.transactions_id,
+            b"transactions plus witnesses".as_slice(),
+            102,
+        ),
+        (&expected.extension_id, b"extension".as_slice(), 108),
+        (&expected.ad_proofs_id, b"proof".as_slice(), 104),
+    ];
+    let expected: BTreeMap<_, _> = sections
+        .iter()
+        .map(|(id, data, _)| (**id, ergo_storage::hash(data)))
+        .collect();
+    for fault in [
+        None,
+        Some(Fault::Write(".blk", 1)),
+        Some(Fault::Sync(".blk", 0)),
+        Some(Fault::Sync(".blk", 1)),
+    ] {
+        let found = sound("submission", new_store, fault.as_slice(), |path| {
+            let mut store = open(path);
+            store.set_ad_proofs_suffix_length(Some(100), false);
+            let result = store.store_submitted_block(&id, &bytes, &meta, None, &sections);
+            assert_eq!(result.is_err(), fault.is_some(), "{result:?}");
+            assert_eq!(store.get_header(&id).unwrap().is_some(), fault.is_none());
+            if fault.is_some() {
+                assert!(crate::begin_write_qr(&store.db_arc()).is_err());
+            }
+        });
+        let mut saw_submission = false;
+        for observed in found.observed {
+            if observed.headers.contains(&id) {
+                assert_eq!(observed.sections, expected);
+                saw_submission = true;
+            } else {
+                assert!(observed.sections.is_empty());
+            }
+        }
+        assert_eq!(saw_submission, fault.is_none());
+    }
+}

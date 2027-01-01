@@ -371,6 +371,8 @@ pub(crate) struct PersistJob {
     pub voted_params_row: Option<ergo_validation::ActiveProtocolParameters>,
     /// Id and bytes of the block's AD proof section, if the store keeps it.
     pub ad_proofs_section: Option<crate::store::AdProofsRow>,
+    /// Exact wire bytes, pinned until the worker finishes publication.
+    pub downloads: crate::block_files::Downloads,
 }
 
 impl PersistJob {
@@ -1692,14 +1694,12 @@ impl PersistPipeline {
 
         // 9. Publish the batch's sections in the same transaction. Even
         // an empty batch of sections may make earlier light writes durable.
-        let inputs = jobs.iter().filter_map(|job| {
-            let (id, bytes) = job.ad_proofs_section.as_ref()?;
-            Some(crate::block_files::Input {
-                id: *id,
-                bytes,
-                kind: ergo_ser::modifier_id::TYPE_AD_PROOFS,
-                height: job.height,
-            })
+        let inputs = jobs.iter().flat_map(|job| {
+            crate::block_files::applied_inputs(
+                &job.downloads,
+                job.ad_proofs_section.as_ref(),
+                job.height,
+            )
         });
         let appended = crate::store::sections::publish(
             &write_txn,
@@ -1718,6 +1718,11 @@ impl PersistPipeline {
             .observe_persist_error(failure_context, "background_persist_commit")?;
         if let Some(appended) = appended {
             appended.committed();
+        }
+        if let Some(block_files) = &block_files {
+            for job in &jobs {
+                block_files.published(&job.downloads);
+            }
         }
         let commit_ms = commit_start.elapsed().as_secs_f64() * 1000.0;
         // Log single-job batches too: they dominate when proof generation is
@@ -1812,6 +1817,7 @@ mod tests {
             parent_header_id: [0u8; 32],
             voted_params_row: None,
             ad_proofs_section: None,
+            downloads: vec![],
         }
     }
 

@@ -487,6 +487,7 @@ pub(crate) fn verify_or_init_state_type_inner(
 pub mod ad_proofs;
 mod apply;
 mod block_copies;
+mod downloads;
 mod pruned_sections;
 mod section_removal;
 pub(crate) mod sections;
@@ -560,15 +561,21 @@ struct UtxoMutation<'a> {
     to_remove: &'a UtxoRemoveMap,
     to_insert: &'a UtxoInsertMap,
     voted_params_row: Option<ergo_validation::ActiveProtocolParameters>,
-    proof: Option<&'a ProofCheck>,
+    proof: Option<ProofCheck>,
 }
 
 /// The AD proof a block declares, checked while its changes are applied.
 pub(crate) struct ProofCheck {
-    /// Data-input box ids in transaction order, duplicates included.
-    lookups: Vec<[u8; 32]>,
+    source: ProofSource,
     declared_root: [u8; 32],
     section_id: [u8; 32],
+}
+
+enum ProofSource {
+    /// Data-input box IDs in transaction order, duplicates included.
+    Generate(Vec<[u8; 32]>),
+    /// A previous validation pass already generated the proof.
+    Generated(Vec<u8>),
 }
 
 // ---- Persistent state store ----
@@ -2517,6 +2524,9 @@ impl StateStore {
         {
             return Ok(None);
         }
+        if let Some(bytes) = self.block_files.pending(id) {
+            return Ok(Some(bytes));
+        }
         self.headers.get_block_section(id)
     }
 
@@ -2616,6 +2626,14 @@ impl StateStore {
             }
         }
         self.headers.store_block_sections_durable(&kept)?;
+        for (id, _, _) in kept {
+            self.block_files.discard(id);
+        }
+        self.note_submission(header_id);
+        Ok(())
+    }
+
+    fn note_submission(&self, header_id: &[u8; 32]) {
         let mut submitted = self.submitted_blocks.lock().expect("no panic with it");
         if !submitted.contains(header_id) {
             // Some are never applied; only the last few are of interest.
@@ -2624,7 +2642,6 @@ impl StateStore {
             }
             submitted.push(*header_id);
         }
-        Ok(())
     }
 
     /// Whether the block was submitted here. Asked once, when it is applied.
@@ -2740,6 +2757,9 @@ impl StateStore {
     /// Retrieve a block section by its computed modifier ID.
     pub fn get_block_section(&self, modifier_id: &[u8; 32]) -> Result<Option<Vec<u8>>, StateError> {
         self.drain_persist_results()?;
+        if let Some(bytes) = self.block_files.pending(modifier_id) {
+            return Ok(Some(bytes));
+        }
         self.headers.get_block_section(modifier_id)
     }
 
@@ -2747,7 +2767,8 @@ impl StateStore {
     /// Returns whether a section was stored.
     pub fn delete_block_section(&self, modifier_id: &[u8; 32]) -> Result<bool, StateError> {
         self.drain_persist_results()?;
-        self.headers.delete_block_section(modifier_id)
+        let stored = self.headers.delete_block_section(modifier_id)?;
+        Ok(self.block_files.discard(modifier_id) || stored)
     }
 
     /// Store header metadata (parent, height, cumulative score, validity).
@@ -4194,6 +4215,7 @@ impl StateStore {
             None
         };
         let undo_kb = undo_size as f64 / 1024.0;
+        let downloads = self.block_files.downloads(header_id);
 
         // --- Pipeline path: send to background thread ---
         if let Some(ref pipeline) = self.persist_pipeline {
@@ -4219,6 +4241,7 @@ impl StateStore {
                 parent_header_id,
                 voted_params_row,
                 ad_proofs_section,
+                downloads,
             };
 
             if height.is_multiple_of(1000) || height <= 5 {
@@ -4437,14 +4460,8 @@ impl StateStore {
             })?;
         }
 
-        let inputs = ad_proofs_section
-            .iter()
-            .map(|(id, bytes)| crate::block_files::Input {
-                id: *id,
-                bytes,
-                kind: ergo_ser::modifier_id::TYPE_AD_PROOFS,
-                height,
-            });
+        let inputs =
+            crate::block_files::applied_inputs(&downloads, ad_proofs_section.as_ref(), height);
         let appended = sections::publish(
             &write_txn,
             Some(&self.block_files),
@@ -4458,6 +4475,7 @@ impl StateStore {
         if let Some(appended) = appended {
             appended.committed();
         }
+        self.block_files.published(&downloads);
         let t_commit = t0.elapsed();
 
         // Update IBD flush counter after successful commit

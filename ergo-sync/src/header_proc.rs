@@ -489,6 +489,49 @@ pub fn finalize_header_within<S: HeaderSectionStore + ChainStateRead + ?Sized>(
     genesis_id: Option<[u8; 32]>,
     height_limit: Option<usize>,
 ) -> Result<ProcessedHeader, HeaderProcessError> {
+    let prepared = prepare_header(
+        store,
+        pre,
+        header_bytes,
+        config,
+        checkpoint,
+        genesis_id,
+        height_limit,
+    )?;
+    store.store_validated_header(
+        &prepared.header.header_id,
+        &prepared.bytes,
+        &prepared.meta,
+        prepared.new_best(),
+    )?;
+    Ok(prepared.header)
+}
+
+/// Validation produces the same write for a peer header and a local
+/// block. Local submission adds its sections to this one transaction.
+pub(crate) struct PreparedHeader {
+    pub header: ProcessedHeader,
+    pub meta: HeaderMeta,
+    pub bytes: Vec<u8>,
+}
+
+impl PreparedHeader {
+    pub fn new_best(&self) -> Option<(u32, Vec<u8>)> {
+        self.header
+            .is_new_best
+            .then(|| (self.header.height, self.meta.cumulative_score.clone()))
+    }
+}
+
+pub(crate) fn prepare_header<S: HeaderSectionStore + ChainStateRead + ?Sized>(
+    store: &mut S,
+    pre: PreValidatedHeader,
+    header_bytes: &[u8],
+    config: &DifficultyParams,
+    checkpoint: Option<HeaderCheckpoint>,
+    genesis_id: Option<[u8; 32]>,
+    height_limit: Option<usize>,
+) -> Result<PreparedHeader, HeaderProcessError> {
     let header_id = *pre.pow_checked.header_id();
     if *blake2b256(header_bytes).as_bytes() != pre.received_digest {
         return Err(HeaderProcessError::PrevalidatedBytesMismatch);
@@ -516,22 +559,19 @@ pub fn finalize_header_within<S: HeaderSectionStore + ChainStateRead + ?Sized>(
 
     // Genesis special case — genesis runs its own PoW + initial-difficulty
     // path and doesn't use the proof-consuming validator.
-    if pre.height() == 1 && pre.parent_id() == [0u8; 32] {
+    let (header, meta) = if pre.height() == 1 && pre.parent_id() == [0u8; 32] {
         let header = pre.pow_checked.header().clone();
-        return process_genesis_header(store, header, header_id, header_bytes, config);
-    }
-
-    // Header-level checkpoint (Scala `hdrCheckpoint`,
-    // `HeadersProcessor.scala:428` + `:437-443`). Placed after the genesis
-    // branch because Scala's `validateGenesisBlockHeader` carries no
-    // `hdrCheckpoint` rule. A mismatch is an INVALID header: the caller's
-    // catch-all error arm reports it and penalises the sending peer exactly
-    // as it does for a bad PoW or a broken difficulty.
-    check_header_checkpoint(checkpoint, pre.height(), &header_id)?;
-
-    // Chain linkage + difficulty (needs parent from store). Consumes the
-    // PoW proof to skip re-verification.
-    process_header_inner(store, pre.pow_checked, header_bytes, config, height_limit)
+        process_genesis_header(store, header, header_id, header_bytes, config)?
+    } else {
+        // As with peer headers, the configured checkpoint excludes genesis.
+        check_header_checkpoint(checkpoint, pre.height(), &header_id)?;
+        process_header_inner(store, pre.pow_checked, config, height_limit)?
+    };
+    Ok(PreparedHeader {
+        header,
+        meta,
+        bytes: canonical_bytes,
+    })
 }
 
 /// Process a header using mainnet chain config. Convenience wrapper.
@@ -570,17 +610,16 @@ pub fn process_header_cfg_with_genesis<S: HeaderSectionStore + ChainStateRead + 
     finalize_header(store, pre, header_bytes, config, checkpoint, genesis_id)
 }
 
-/// Chain linkage + difficulty + persist. Shared by process_header_cfg and finalize_header.
+/// Check chain linkage and difficulty, then decide the best-header update.
 ///
 /// Consumes a [`PowCheckedHeader`] — PoW was already verified in phase 1
 /// (or upfront in `process_header_cfg`) and is not re-run here.
 fn process_header_inner<S: HeaderSectionStore + ChainStateRead + ?Sized>(
     store: &mut S,
     pow_checked: ergo_validation::header::PowCheckedHeader,
-    header_bytes: &[u8],
     config: &DifficultyParams,
     height_limit: Option<usize>,
-) -> Result<ProcessedHeader, HeaderProcessError> {
+) -> Result<(ProcessedHeader, HeaderMeta), HeaderProcessError> {
     let header_id = *pow_checked.header_id();
     let header = pow_checked.header().clone();
     let parent_id = *header.parent_id.as_bytes();
@@ -721,37 +760,33 @@ fn process_header_inner<S: HeaderSectionStore + ChainStateRead + ?Sized>(
         }
     }
 
-    // 10. Persist header + meta + optional best-header in one redb transaction.
+    // 10. Return the metadata for atomic publication.
     let meta = HeaderMeta {
         parent_id,
         height,
-        cumulative_score: score_bytes.clone(),
+        cumulative_score: score_bytes,
         pow_validity: 1, // valid
         timestamp: header.timestamp,
     };
-    let new_best = if is_new_best {
-        Some((height, score_bytes))
-    } else {
-        None
-    };
-    store.store_validated_header(&header_id, header_bytes, &meta, new_best)?;
-
     // 11. Extract roots for section ID computation
     let transactions_root = *header.transactions_root.as_bytes();
     let extension_root = *header.extension_root.as_bytes();
     let ad_proofs_root = *header.ad_proofs_root.as_bytes();
 
-    Ok(ProcessedHeader {
-        header_id,
-        height,
-        parent_id,
-        is_new_best,
-        transactions_root,
-        extension_root,
-        ad_proofs_root,
-        header,
-        checked,
-    })
+    Ok((
+        ProcessedHeader {
+            header_id,
+            height,
+            parent_id,
+            is_new_best,
+            transactions_root,
+            extension_root,
+            ad_proofs_root,
+            header,
+            checked,
+        },
+        meta,
+    ))
 }
 
 /// Process the genesis header (height 1). Matches Scala's
@@ -768,7 +803,7 @@ fn process_genesis_header<S: HeaderSectionStore + ChainStateRead + ?Sized>(
     header_id: [u8; 32],
     header_bytes: &[u8],
     config: &DifficultyParams,
-) -> Result<ProcessedHeader, HeaderProcessError> {
+) -> Result<(ProcessedHeader, HeaderMeta), HeaderProcessError> {
     use ergo_crypto::pow::verify_pow_solution;
     use ergo_ser::difficulty::{decode_compact_bits, encode_compact_bits};
     use num_bigint::BigUint;
@@ -803,11 +838,10 @@ fn process_genesis_header<S: HeaderSectionStore + ChainStateRead + ?Sized>(
     let meta = ergo_state::chain::HeaderMeta {
         parent_id: [0u8; 32],
         height: 1,
-        cumulative_score: score.clone(),
+        cumulative_score: score,
         pow_validity: 1,
         timestamp: header.timestamp,
     };
-    store.store_validated_header(&header_id, header_bytes, &meta, Some((1, score)))?;
 
     let transactions_root = *header.transactions_root.as_bytes();
     let extension_root = *header.extension_root.as_bytes();
@@ -829,17 +863,20 @@ fn process_genesis_header<S: HeaderSectionStore + ChainStateRead + ?Sized>(
     )
     .map_err(HeaderProcessError::Validation)?;
 
-    Ok(ProcessedHeader {
-        header_id,
-        height: 1,
-        parent_id: [0u8; 32],
-        is_new_best: true,
-        transactions_root,
-        extension_root,
-        ad_proofs_root,
-        header,
-        checked,
-    })
+    Ok((
+        ProcessedHeader {
+            header_id,
+            height: 1,
+            parent_id: [0u8; 32],
+            is_new_best: true,
+            transactions_root,
+            extension_root,
+            ad_proofs_root,
+            header,
+            checked,
+        },
+        meta,
+    ))
 }
 
 /// Id of the ancestor of `start_id` at `target_height`, following parent

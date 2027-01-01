@@ -1014,6 +1014,21 @@ impl HeaderSectionTables {
         new_best: Option<(u32, Vec<u8>)>, // (height, cumulative_score) if new best
         cs_meta: &mut ChainStateMeta,
     ) -> Result<(), StateError> {
+        self.store_header_and_sections(header_id, header_bytes, meta, new_best, cs_meta, None)
+    }
+
+    pub(crate) fn store_header_and_sections(
+        &mut self,
+        header_id: &[u8; 32],
+        header_bytes: &[u8],
+        meta: &HeaderMeta,
+        new_best: Option<(u32, Vec<u8>)>, // (height, cumulative_score) if new best
+        cs_meta: &mut ChainStateMeta,
+        submission: Option<&[crate::SectionRef<'_>]>,
+    ) -> Result<(), StateError> {
+        if submission.is_some() && self.batching {
+            self.flush_header_batch(cs_meta)?;
+        }
         if self.batching {
             // Track first-arrival order for the orphan slots inside
             // `HEADERS_BY_HEIGHT` at flush time. HashMap iteration is
@@ -1034,7 +1049,11 @@ impl HeaderSectionTables {
             return Ok(());
         }
 
-        let write_txn = self.begin_header_write()?;
+        let write_txn = match submission {
+            Some(_) => crate::begin_write_qr(&self.db)?,
+            None => self.begin_header_write()?,
+        };
+        sections::tag_header(&write_txn, header_id)?;
         {
             let mut headers = write_txn.open_table(HEADERS)?;
             headers.insert(header_id.as_slice(), header_bytes)?;
@@ -1113,7 +1132,11 @@ impl HeaderSectionTables {
                 put_first_in_height_index(&mut height_idx, &new_chain)?;
             }
         }
-        write_txn.commit()?;
+        if let Some(sections) = submission {
+            self.publish_sections(write_txn, sections, true)?;
+        } else {
+            write_txn.commit()?;
+        }
 
         if let Some((height, score)) = new_best {
             cs_meta.best_header_id = *header_id;

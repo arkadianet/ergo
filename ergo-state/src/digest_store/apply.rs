@@ -16,6 +16,27 @@ use super::{
 };
 
 impl DigestStateStore {
+    pub(crate) fn store_submitted_block(
+        &mut self,
+        id: &[u8; 32],
+        bytes: &[u8],
+        meta: &HeaderMeta,
+        new_best: Option<(u32, Vec<u8>)>,
+        sections: &[crate::SectionRef<'_>],
+    ) -> Result<(), StateError> {
+        let mut chain = self.chain_state.clone();
+        self.headers.store_header_and_sections(
+            id,
+            bytes,
+            meta,
+            new_best,
+            &mut chain,
+            Some(sections),
+        )?;
+        self.chain_state = chain;
+        Ok(())
+    }
+
     /// Apply a block in digest mode. Atomically commits
     /// `(DIGEST_HISTORY[prev_height], CHAIN_STATE_HISTORY[prev_height],
     /// STATE_META["root_digest"], CHAIN_STATE_META["chain_state"],

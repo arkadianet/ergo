@@ -147,7 +147,22 @@ impl ChainStoreReader {
         }))
     }
 
-    /// Check full-block availability in one snapshot without copying payloads.
+    /// The sync executor can also use verified deliveries. Check them
+    /// first so that a concurrent publish cannot leave a gap between
+    /// retirement in memory and the read snapshot below.
+    pub fn sections_available_for_apply(&self, ids: &[[u8; 32]]) -> Result<bool, StateError> {
+        if let Some(files) = &self.block_files {
+            let missing = files.missing_downloads(ids);
+            return if missing.is_empty() {
+                Ok(true)
+            } else {
+                self.block_sections_exist(&missing)
+            };
+        }
+        self.block_sections_exist(ids)
+    }
+
+    /// Check full-block availability in one committed snapshot.
     pub fn block_sections_exist(&self, ids: &[[u8; 32]]) -> Result<bool, StateError> {
         let txn = self.db.begin_read()?;
         let table = match sections::open_with(&txn, self.block_files.as_deref()) {
