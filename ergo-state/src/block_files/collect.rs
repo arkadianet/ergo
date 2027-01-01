@@ -92,6 +92,9 @@ impl BlockFiles {
                     {
                         return Err(bad("active file changed before collection"));
                     }
+                    if info.seal.is_none() {
+                        active::clear(&tx, n)?;
+                    }
                     counts.remove(n)?;
                     tx.open_table(FILES)?.remove(n)?;
                     retire.push((n, info));

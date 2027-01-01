@@ -66,12 +66,30 @@ fn physical(
 ) -> Result<BTreeMap<u64, Physical>> {
     let mut result = BTreeMap::new();
     let mut decoder = decode(Decoder::new(&files.dictionary))?;
+    let plans = tx.table(active::PLANS)?;
+    let mut layouts = 0;
     for (number, info) in file_table(tx)? {
         progress()?;
         let f = files.reader(number)?;
         let mut offsets = Vec::new();
         let mut interrupted = None;
-        let checked = f.inspect(info, &mut decoder, |at, frame| {
+        let checked = f.inspect_with_prefix(info, &mut decoder, |at, frame, prefix| {
+            if let Some(table) = plans.as_ref().filter(|_| info.seal.is_none()) {
+                let raw = table
+                    .get(active::key(number, at.offset).as_slice())
+                    .map_err(std::io::Error::other)?;
+                if raw
+                    .as_ref()
+                    .and_then(|v| v.value().strip_prefix(at.hash.as_slice()))
+                    != Some(prefix)
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "active recovery layout or hash mismatch",
+                    ));
+                }
+                layouts += 1;
+            }
             if let Err(e) = progress() {
                 interrupted = Some(e);
                 return Err(std::io::Error::other("block inspection interrupted"));
@@ -100,6 +118,9 @@ fn physical(
                 links: 0,
             },
         );
+    }
+    if plans.map(|p| p.len()).transpose()?.unwrap_or(0) != layouts {
+        return Err(bad("orphaned active recovery layout"));
     }
     Ok(result)
 }

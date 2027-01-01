@@ -195,6 +195,7 @@ slices. A file offset is always relative to byte zero of its own file.
 | `block_removed_v1` redb `u32` first height | redb `u32` exclusive limit |
 | `block_links_v1` redb `u64` number | redb `u64` reference count |
 | `block_side_height_v1` byte key `be32 height, section_id[32]` | redb unit, zero bytes |
+| `block_active_v1` byte key `be64 number, be32 offset` | `frame H[32]` then the exact 32-byte frame header and its `52 * count` descriptor bytes |
 
 An active file has `sealed = 0`, a zero hash and an exclusive end just
 after its last committed frame, or just after its padded prefix. At seal,
@@ -289,3 +290,27 @@ after retirement need not delay unlinking.
    to release it and sync the directory after unlink. Reclaim only
    files without surviving references. A new store
    never adopts or cleans another store's directory.
+
+### Repair
+
+For each physical frame of an active file, keep exactly one active layout
+row in the state transaction that publishes the frame. It contains no
+payload. The key points to the start of the frame header. The count and
+stored length in the header determine the exact extent. Include frames
+whose logical references have since been clipped or removed. Verify all
+physical frame hashes and padding while computing parity. Remove the
+layouts in the same transaction that seals or retires the file.
+
+Recover a sealed file only if the regenerated data, checksum table and
+parity reproduce its full hash. For active files, use the saved part
+lengths and offsets to assemble one bounded frame from full sections.
+Require the catalog length and hash of the exact encoded frame before
+installation. This covers witnesses even when a section ID omits them.
+When a compressor cannot reproduce the recorded bytes, keep the original
+and report the failure.
+
+Serialize replacement of an active file with appends. Recheck that a
+current reference still names the frame. Sync the active end, write a
+separate file, sync and check the copy, rename, then sync the directory
+before appending again. A repair never creates or restores a logical
+reference. Snapshots opened before pruning cannot reverse it.

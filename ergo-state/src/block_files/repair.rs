@@ -5,14 +5,29 @@ use ergo_storage::seal::Seal;
 use redb::ReadTransaction;
 use std::fs::File;
 
-fn replace_sealed(path: &Path, seal: Seal) -> Result<bool> {
+fn staging(dir: &Path) -> PathBuf {
+    dir.join(format!(".block-repair-{:016x}.new", rand::random::<u64>()))
+}
+
+pub(super) fn is_staging_name(name: &str) -> bool {
+    name.strip_prefix(".block-repair-")
+        .and_then(|s| s.strip_suffix(".new"))
+        .is_some_and(|id| {
+            id.len() == 16
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        })
+}
+
+pub(super) fn replace_sealed(path: &Path, seal: Seal) -> Result<bool> {
     let source = File::open(path).at(path, "open sealed file")?;
     let original = match seal.verify(&source) {
         Ok(()) => return Ok(false),
         Err(error) => error,
     };
     let parent = path.parent().ok_or_else(|| bad("missing seal directory"))?;
-    let next = parent.join(format!(".block-repair-{:016x}.new", rand::random::<u64>()));
+    let next = staging(parent);
     if let Err(repair) = seal.repair_to(&source, &next) {
         // An unreadable sector can be recovered from the other pages.
         // If recovery fails, retain the underlying device error.
@@ -32,7 +47,7 @@ fn replace_sealed(path: &Path, seal: Seal) -> Result<bool> {
     Ok(true)
 }
 
-/// Attempt parity recovery while the caller holds the offline database
+/// Attempt local recovery while the caller holds the offline database
 /// lock. No block references or state rows change. A subsequent inspection
 /// must still check the entire catalog and all active files.
 pub fn repair_block_files(
@@ -50,7 +65,8 @@ pub fn repair_block_files(
         .join(format!("blocks-{}", hex::encode(meta.id)));
     let mut owner = Writer::default();
     let mut repaired = vec![];
-    for (number, info) in file_table(tx)? {
+    let infos = file_table(tx)?;
+    for (&number, &info) in &infos {
         progress()?;
         if number == 0 || number >= meta.next {
             return Err(bad("invalid file number for repair"));
@@ -62,5 +78,189 @@ pub fn repair_block_files(
             repaired.push(name);
         }
     }
+    if infos.values().any(|i| i.seal.is_none()) {
+        owner.claim(&dir)?;
+        let dictionary = repair_dictionary(&dir, &meta, &infos)?;
+        for (&number, &info) in infos.iter().filter(|(_, i)| i.seal.is_none()) {
+            progress()?;
+            let name = info.stream.name(number);
+            let file = dir.join(&name);
+            match BlockFile::open(&dir, meta.id, number, info.stream, &dictionary)
+                .and_then(|reader| reader.check_recovered(info))
+            {
+                Ok(()) => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof
+                    ) => {}
+                Err(e) => return Err(e).at(&file, "check active block file"),
+            }
+            // Prefix and final padding are deterministic. Reconstruct
+            // them only after verifying every physical frame against
+            // the independent layouts and hashes in this same database.
+            let source = File::open(&file).at(&file, "open active file for repair")?;
+            active::verify_frames(tx, &source, number, info, &dictionary, &mut progress)?;
+            drop(source);
+            replace_active(&dir, meta.id, number, info, &dictionary, None)?;
+            fs::sync_dir(&dir).at(&dir, "sync active block file repair")?;
+            repaired.push(name);
+        }
+    }
     Ok(repaired)
+}
+
+fn repair_dictionary(
+    dir: &Path,
+    meta: &Store,
+    infos: &BTreeMap<u64, FileInfo>,
+) -> Result<Arc<Dictionary>> {
+    if hex::encode(meta.dictionary) == BUILTIN_HASH {
+        return builtin();
+    }
+    for (&number, info) in infos {
+        let path = dir.join(info.stream.name(number));
+        let file = File::open(&path).at(&path, "open dictionary copy")?;
+        if let Ok(dict) = Dictionary::load(&file, meta.id, info.stream, number, meta.dictionary) {
+            return Ok(Arc::new(dict));
+        }
+    }
+    Err(bad("no valid block dictionary copy for recovery"))
+}
+
+/// Copy only the catalog's durable prefix, replacing one frame and
+/// preserving all neighbours, even when another one also needs repair.
+/// No byte is written to the old inode. Check the complete new image
+/// after sync and before rename.
+fn candidate(
+    source: &File,
+    temp: &File,
+    path: &Path,
+    info: FileInfo,
+    prefix: &[u8],
+    patch: Option<(Location, &[u8])>,
+) -> std::io::Result<()> {
+    use blake2::{Blake2b512, Digest};
+    let end = u64::from(info.end);
+    let padded = end.next_multiple_of(ergo_storage::PAGE as u64);
+    let mut expected = Blake2b512::new();
+    let mut cursor = 0;
+    let mut buffer = vec![0; 256 << 10];
+    for (at, data) in std::iter::once((0, prefix))
+        .chain(patch.map(|(at, bytes)| (u64::from(at.offset), bytes)))
+        .chain(std::iter::once((end, &[][..])))
+    {
+        if at < cursor || at + data.len() as u64 > end {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid repair extent",
+            ));
+        }
+        while cursor < at {
+            let n = buffer.len().min((at - cursor) as usize);
+            let chunk = &mut buffer[..n];
+            fs::read_exact_at(source, chunk, cursor)?;
+            fs::write_all_at(temp, path, chunk, cursor)?;
+            expected.update(chunk);
+            cursor += n as u64;
+        }
+        if !data.is_empty() {
+            fs::write_all_at(temp, path, data, at)?;
+            expected.update(data);
+            cursor += data.len() as u64;
+        }
+    }
+    if padded > end {
+        let pad = &[0; ergo_storage::PAGE][..(padded - end) as usize];
+        fs::write_all_at(temp, path, pad, end)?;
+        expected.update(pad);
+    }
+    fs::sync(temp, path)?;
+    let mut seen = Blake2b512::new();
+    cursor = 0;
+    while cursor < padded {
+        let n = buffer.len().min((padded - cursor) as usize);
+        let chunk = &mut buffer[..n];
+        fs::read_exact_at(temp, chunk, cursor)?;
+        seen.update(chunk);
+        cursor += n as u64;
+    }
+    if temp.metadata()?.len() != padded || expected.finalize() != seen.finalize() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "block repair failed read-back",
+        ));
+    }
+    Ok(())
+}
+
+fn replace_active(
+    dir: &Path,
+    store: [u8; 16],
+    number: u64,
+    info: FileInfo,
+    dict: &Dictionary,
+    patch: Option<(Location, &[u8])>,
+) -> Result<()> {
+    let path = dir.join(info.stream.name(number));
+    let prefix = decode(dict.prefix(store, info.stream, number))?;
+    let source = File::open(&path).at(&path, "open damaged block file")?;
+    let next = staging(dir);
+    let temp = fs::create_new(&next).at(&next, "create replacement block file")?;
+    let result = candidate(&source, &temp, &next, info, &prefix, patch);
+    drop((temp, source));
+    if let Err(e) = result.and_then(|_| fs::rename(&next, &path)) {
+        let _ = fs::remove_file(&next);
+        return Err(e).at(&path, "replace active block file");
+    }
+    Ok(())
+}
+
+impl BlockFiles {
+    /// Caller owns both the state transaction and file writer. No append
+    /// can race the copy. Readers holding pre-rename descriptors finish
+    /// on their original handles. A failed rebind must stop all writers.
+    pub(super) fn install(
+        &self,
+        writer: &mut Writer,
+        info: FileInfo,
+        at: Location,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let stream = info.stream;
+        let number = at.number;
+        let file = writer
+            .active
+            .get(&stream)
+            .ok_or_else(|| bad("missing active writer"))?;
+        if file.reader().number() != number
+            || file.info() != info
+            || at.length as usize != bytes.len()
+            || hash(bytes) != at.hash
+        {
+            return Err(bad("replacement frame no longer matches active file"));
+        }
+        decode(at.check_file(stream, info, self.dictionary.first_frame()))?;
+        replace_active(
+            &self.dir,
+            self.id,
+            number,
+            info,
+            &self.dictionary,
+            Some((at, bytes)),
+        )?;
+        let rebound = fs::sync_dir(&self.dir)
+            .and_then(|_| ActiveFile::resume(&self.dir, self.id, number, info, &self.dictionary));
+        let replacement = match rebound {
+            Ok(active) => active,
+            Err(e) => {
+                writer.stopped = Some(e.to_string());
+                return Err(e).at(&self.dir, "reopen repaired block file");
+            }
+        };
+        let mut readers = self.readers.write().unwrap_or_else(|e| e.into_inner());
+        readers.replace(replacement.reader());
+        writer.active.insert(stream, replacement);
+        Ok(())
+    }
 }

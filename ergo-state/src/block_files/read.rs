@@ -187,18 +187,33 @@ impl BlockFiles {
             };
             let mut file = None;
             for (at, targets) in frames {
+                // This may be a pinned, old view or a call by the
+                // writer itself. Only enqueue a hint here. Maintenance
+                // must recheck a current reference before any repair.
+                let damage = |info: FileInfo, e: &std::io::Error| {
+                    let (i, source) = &targets[0];
+                    let height = match source {
+                        Source::Id(s) => s.height,
+                        Source::Height(_, h) => *h,
+                    };
+                    self.note_damage(at, info, height, queries[*i].id, e);
+                };
                 if file.as_ref().is_none_or(|(num, _, _)| *num != at.number) {
-                    file = Some((
-                        at.number,
-                        self.reader(at.number)?,
-                        catalog::info(tx, at.number)?,
-                    ));
+                    let info = catalog::info(tx, at.number)?;
+                    let reader = self.reader(at.number).inspect_err(|e| {
+                        if let StateError::BlockFilesIo { error, .. } = e {
+                            damage(info, error);
+                        }
+                    })?;
+                    file = Some((at.number, reader, info));
                 }
                 let (_, reader, info) = file.as_ref().unwrap();
+                let damage = |e: &std::io::Error| damage(*info, e);
                 let frame = match &mut decoder {
                     Some((decoder, verify)) => Some(
                         reader
                             .read(*info, at, decoder, *verify)
+                            .inspect_err(damage)
                             .at(reader.path(), "read frame")?,
                     ),
                     None => None,
@@ -209,6 +224,7 @@ impl BlockFiles {
                     None => {
                         table = reader
                             .read_parts(*info, at)
+                            .inspect_err(damage)
                             .at(reader.path(), "read frame table")?;
                         &table
                     }

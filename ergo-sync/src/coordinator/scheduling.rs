@@ -267,6 +267,42 @@ impl SyncCoordinator {
         actions
     }
 
+    /// Register old sections again after a local read failed. Leave
+    /// outstanding requests alone and use the normal response checks.
+    pub(crate) fn request_repair(
+        &mut self,
+        peer: PeerId,
+        sections: &[(u8, [u8; 32])],
+        now: Instant,
+    ) -> Vec<Action> {
+        if self.should_skip_block_sections() {
+            return Vec::new();
+        }
+        let mut groups = BTreeMap::<_, Vec<_>>::new();
+        for &(kind, id) in sections.iter().take(32) {
+            if ModifierTypeId::is_block_body_section(kind) {
+                self.delivery.forget_received(kind, &id);
+                groups.entry(kind).or_default().push(id);
+            }
+        }
+        let mut actions = Vec::new();
+        for (type_id, wanted) in groups {
+            let ids = self
+                .delivery
+                .request_allow_failed(peer, type_id, &wanted, now);
+            if !ids.is_empty() {
+                if let Ok(payload) = message::serialize_inv(&InvData { type_id, ids }) {
+                    actions.push(Action::SendToPeer {
+                        peer,
+                        code: message::CODE_REQUEST_MODIFIER,
+                        payload,
+                    });
+                }
+            }
+        }
+        actions
+    }
+
     /// Request the missing sections of all pending blocks from `peers`.
     ///
     /// The blocks of the best-header chain come first and get every free

@@ -23,7 +23,11 @@ All three block files carry the catalog store ID
   and four complete box IDs. File numbers are decimal redb integers.
   Frame keys and values are hex. The all-ff key demonstrates a deletion
   marker. The status-1 override names both frames of the first transactions
-  section. The box IDs are test expectations.
+  section. The derived counts include both references. The side-height
+  key is hex and the empty string is a zero-byte unit. The two half-open
+  removal intervals illustrate a gap. The active proof layout contains
+  its independent hash and complete frame prefix. The box IDs are test
+  expectations.
 * [directory.idx](directory.idx), [run.idx](run.idx) and
   [manifest.bin](manifest.bin) are a two-height example of the numbered
   directory, 34 sorted entries and either manifest copy. Use a two-height

@@ -189,6 +189,8 @@ pub struct SyncExecutor {
     /// Last header reported as blocked on difficulty context, so retries of
     /// the same header do not repeat the warning.
     last_context_blocked: Option<[u8; 32]>,
+    last_repair: Option<Instant>,
+    next_repair_peer: usize,
     /// Total entries across all `orphan_headers` values — kept in
     /// sync on insert/remove so `cap_orphan_buffer` and the
     /// `mem_csv` reporter don't have to recount on every read.
@@ -291,6 +293,8 @@ impl SyncExecutor {
             orphan_headers: HashMap::new(),
             context_retry_parents: HashMap::new(),
             last_context_blocked: None,
+            last_repair: None,
+            next_repair_peer: 0,
             orphan_headers_len: 0,
             header_index: BTreeMap::new(),
             recovery_done: false,

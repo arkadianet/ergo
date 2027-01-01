@@ -366,11 +366,32 @@ pub enum StateBackendKind {
 pub type SectionRef<'a> = (&'a [u8; 32], &'a [u8], u8);
 
 impl StateBackendKind {
+    fn block_files(&self) -> &crate::block_files::BlockFiles {
+        match self {
+            Self::Utxo(s) => &s.block_files,
+            Self::Digest(d) => &d.block_files,
+        }
+    }
+
+    /// Recheck the failed read, try parity, or return a bounded list
+    /// of missing sections to recover a still-referenced active frame.
+    pub fn repair_block_files(
+        &mut self,
+        now: std::time::Instant,
+    ) -> Result<Vec<(u8, [u8; 32])>, StateError> {
+        self.block_files().repair_tick(&self.db_arc(), now)
+    }
+
+    /// Offer an admitted reply to an outstanding repair. The inbox
+    /// cannot add a reference or expose data below the pruning floor.
+    pub fn accept_block_repair(&self, kind: u8, id: [u8; 32], bytes: &[u8]) -> bool {
+        self.block_files().repair_delivery(kind, id, bytes)
+    }
+
     /// Retire block files whose last reference has been removed. This
     /// also runs during catch-up, when the optional expiry scans are off.
     pub fn collect_block_files(&mut self, now: std::time::Instant) -> Result<usize, StateError> {
-        let db = self.db_arc();
-        crate::block_files::of(&db).map_or(Ok(0), |files| files.collect_due(&db, now))
+        self.block_files().collect_due(&self.db_arc(), now)
     }
 
     pub fn database_path(&self) -> &Path {

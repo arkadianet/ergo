@@ -256,6 +256,10 @@ def examples():
                                        + h(DICTIONARY) + le("Q", 3)).hex()},
         "block_files_v1": {}, "block_frames_v1": {},
         "block_by_id_v1": {"ff" * 32: "00"},
+        "block_removed_v1": {"3": 6, "8": 9},
+        "block_links_v1": {"1": len(body_frames) + 2, "2": len(p_frames)},
+        "block_side_height_v1": {(struct.pack(">I", 1) + first[0][:32]).hex(): ""},
+        "block_active_v1": {},
     }
     # A by-ID override of the split transaction, as during a fork.
     refs = b""
@@ -271,6 +275,11 @@ def examples():
             locator = struct.pack(">BIQI", number, height, number, len(data))
             value = le("II", height, len(raw)) + h(raw)
             catalog["block_frames_v1"][locator.hex()] = value.hex()
+            if number == 2:
+                key = struct.pack(">QI", number, len(data))
+                count, = struct.unpack_from("<H", raw, 6)
+                prefix = raw[:32 + count * 52]
+                catalog["block_active_v1"][key.hex()] = (h(raw) + prefix).hex()
             data += raw
         if number == 1:
             data = seal([data[:PAGE], data[PAGE:].ljust(PAGE, b"\0")])

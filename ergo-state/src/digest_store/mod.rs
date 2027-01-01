@@ -131,7 +131,7 @@ pub(crate) const EMPTY_AVL_DIGEST: [u8; 33] = [0u8; 33];
 #[derive(Debug)]
 pub struct DigestStateStore {
     db: Arc<Database>,
-    block_files: Arc<crate::block_files::BlockFiles>,
+    pub(crate) block_files: Arc<crate::block_files::BlockFiles>,
     commits: durability::Commits,
     submitted_blocks: crate::store::Submitted,
     redb_cache_bytes: usize,

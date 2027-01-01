@@ -95,6 +95,76 @@ pub struct Packed {
     pub hash: [u8; 32],
 }
 
+impl Packed {
+    /// Save just the header and part descriptors while parity is absent.
+    pub fn recovery_prefix(&self) -> Result<&[u8]> {
+        recovery_prefix(self.stream, &self.bytes)
+    }
+}
+
+pub(super) fn recovery_prefix(stream: Stream, bytes: &[u8]) -> Result<&[u8]> {
+    let h = Header::parse(stream, bytes)?;
+    if bytes.len() != h.len() {
+        return Err(invalid("wrong length of recovery frame"));
+    }
+    Ok(&bytes[..HEADER + h.count * ENTRY])
+}
+
+/// The independent copy of an active frame's layout. Its section
+/// lengths are only used to check replies. They never size a buffer.
+pub struct RecoveryPlan {
+    stream: Stream,
+    header: Header,
+    parts: Vec<Part>,
+}
+
+impl RecoveryPlan {
+    pub fn parse(stream: Stream, prefix: &[u8]) -> Result<Self> {
+        let header = Header::parse(stream, prefix)?;
+        let parts = Decoder::parts(stream, &header, prefix)?;
+        Ok(Self {
+            stream,
+            header,
+            parts,
+        })
+    }
+
+    pub fn parts(&self) -> &[Part] {
+        &self.parts
+    }
+
+    pub fn raw_size(&self) -> usize {
+        self.header.raw
+    }
+
+    pub fn encoded_len(&self) -> usize {
+        self.header.len()
+    }
+
+    /// Recreate precisely the recorded part boundaries and codec, even
+    /// if the node's preferred packing size has changed. Only exact
+    /// bytes verified against an independent hash can be installed.
+    pub fn rebuild(
+        self,
+        dictionary: &Dictionary,
+        payload: Vec<u8>,
+        expected: [u8; 32],
+    ) -> Result<Vec<u8>> {
+        if payload.len() != self.header.raw || crc32fast::hash(&payload) != self.header.payload_crc
+        {
+            return Err(invalid("wrong recovered block payload"));
+        }
+        let mut encoder = Encoder::new(dictionary, self.stream, 1)?;
+        encoder.plain = payload;
+        encoder.parts = self.parts;
+        let packed = encoder.pack(Some(self.header.codec))?;
+        if packed.bytes.len() != self.header.len() || packed.hash != expected {
+            return Err(invalid("recovered block frame hash mismatch"));
+        }
+        Ok(packed.bytes)
+    }
+}
+
 /// Packs whole sections, splitting large sections across independent frames.
 /// Discard the encoder and abort publication on any output error.
 pub struct Encoder {
@@ -166,9 +236,13 @@ impl Encoder {
         if self.parts.is_empty() {
             return Ok(());
         }
+        emit(self.pack(None)?)
+    }
+
+    fn pack(&mut self, codec: Option<u8>) -> Result<Packed> {
         let (first, last) = bounds(&self.parts)?;
         let compressed = self.compressor.compress(&self.plain)?;
-        let (codec, stored) = if compressed.len() < self.plain.len() {
+        let (codec, stored) = if codec.map_or(compressed.len() < self.plain.len(), |c| c == 1) {
             (1, &compressed)
         } else {
             (0, &self.plain)
@@ -190,7 +264,7 @@ impl Encoder {
         let check = frame_crc(&bytes);
         bytes[28..HEADER].copy_from_slice(&check.to_le_bytes());
         self.plain.clear();
-        emit(Packed {
+        Ok(Packed {
             stream: self.stream,
             hash: hash(&bytes),
             bytes,
@@ -318,7 +392,13 @@ impl<'a> Decoder<'a> {
         if bytes.len() != h.len() || frame_crc(bytes) != h.crc {
             return Err(invalid("block frame length or CRC mismatch"));
         }
-        let mut c = Cursor::new(&bytes[HEADER..]);
+        let (prefix, stored) = bytes.split_at(HEADER + h.count * ENTRY);
+        let parts = Self::parts(stream, &h, prefix)?;
+        Ok((h, parts, stored))
+    }
+
+    fn parts(stream: Stream, h: &Header, prefix: &[u8]) -> Result<Vec<Part>> {
+        let mut c = Cursor::new(&prefix[HEADER..]);
         let mut parts = Vec::with_capacity(h.count);
         let mut position = 0;
         for _ in 0..h.count {
@@ -332,9 +412,8 @@ impl<'a> Decoder<'a> {
         if position as usize != h.raw || bounds(&parts)? != (h.first, h.last) {
             return Err(invalid("block frame table disagrees with header"));
         }
-        let stored = c.take(h.stored)?;
         c.end()?;
-        Ok((h, parts, stored))
+        Ok(parts)
     }
 
     fn decompress(&mut self, bytes: &[u8], length: usize) -> Result<Vec<u8>> {

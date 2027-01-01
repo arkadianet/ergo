@@ -676,7 +676,7 @@ pub struct StateStore {
     /// The nodes of the state tree. Every commit of `db` that belongs to a
     /// block names the record there that goes with it.
     tree_files: Arc<TreeFiles>,
-    block_files: Arc<crate::block_files::BlockFiles>,
+    pub(crate) block_files: Arc<crate::block_files::BlockFiles>,
     db_path: PathBuf,
     redb_cache_bytes: usize,
     tree: AvlTree,

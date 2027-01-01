@@ -4502,3 +4502,26 @@ mod side_headers {
         assert!(coord.is_side_section(&sections(mk(2)).extension_id));
     }
 }
+
+#[test]
+fn repair_requests_track_their_exact_type_and_reopen_only_received_ids() {
+    let mut coord = SyncCoordinator::new(100);
+    let now = Instant::now();
+    let keys = [(102, mk(1)), (108, mk(2)), (104, mk(3)), (101, mk(4))];
+    let first = coord.request_repair(peer(1), &keys, now);
+    assert_eq!(first.len(), 3);
+    assert!(coord.request_repair(peer(2), &keys, now).is_empty());
+    let reply = coord.on_modifier_received(peer(1), 102, mk(1), vec![1; 40], now);
+    assert!(
+        matches!(&reply[..], [Action::NoteDeliveryOutcome { succeeded: true, .. }, Action::PersistSection { modifier_id, section_type: 102, .. }] if *modifier_id == mk(1))
+    );
+    let second = coord.request_repair(peer(2), &keys, now);
+    assert_eq!(second.len(), 1);
+    assert!(
+        matches!(&second[0], Action::SendToPeer { peer: p, code, .. }
+        if *p == peer(2) && *code == message::CODE_REQUEST_MODIFIER)
+    );
+    let mut headers =
+        SyncCoordinator::new_with_window_and_mode(100, ergo_p2p::sync::DOWNLOAD_WINDOW, true);
+    assert!(headers.request_repair(peer(1), &keys, now).is_empty());
+}

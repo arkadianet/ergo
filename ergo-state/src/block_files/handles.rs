@@ -23,15 +23,36 @@ impl Readers {
         self.recent.retain(|file| file.number() != *number);
     }
 
+    fn remember(&mut self, file: Arc<BlockFile>) {
+        if self.recent.len() == LIMIT {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(file);
+    }
+
     pub(super) fn add(&mut self, file: &Arc<BlockFile>) -> Result<()> {
         let Entry::Vacant(entry) = self.known.entry(file.number()) else {
             return Err(bad("reused block file number"));
         };
-        entry.insert(Arc::new(Slot {
+        entry.insert(Slot::new(file));
+        Ok(())
+    }
+
+    // A new slot prevents an in-flight reopen on the old inode from
+    // putting that descriptor back in the cache after repair.
+    pub(super) fn replace(&mut self, file: Arc<BlockFile>) {
+        self.remove(&file.number());
+        self.known.insert(file.number(), Slot::new(&file));
+        self.remember(file);
+    }
+}
+
+impl Slot {
+    fn new(file: &Arc<BlockFile>) -> Arc<Self> {
+        Arc::new(Self {
             stream: file.stream(),
             open: Mutex::new(Arc::downgrade(file)),
-        }));
-        Ok(())
+        })
     }
 }
 
@@ -64,10 +85,7 @@ impl BlockFiles {
             .get(&number)
             .is_some_and(|entry| Arc::ptr_eq(entry, &slot))
         {
-            if readers.recent.len() == LIMIT {
-                readers.recent.pop_front();
-            }
-            readers.recent.push_back(file.clone());
+            readers.remember(file.clone());
         }
         Ok(file)
     }

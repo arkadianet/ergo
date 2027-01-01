@@ -118,16 +118,22 @@ fn offline_repair_reconstructs_unreadable_pages_and_preserves_device_errors() ->
     let original = std::fs::File::open(&sealed).unwrap();
     during(&original, &[7, 4097], || {
         let err = repair_block_files(&path, &read, || Ok(())).unwrap_err();
-        assert!(matches!(err, StateError::BlockFilesIo { error, .. } if error.raw_os_error() == Some(5)));
+        assert!(
+            matches!(err, StateError::BlockFilesIo { error, .. } if error.raw_os_error() == Some(5))
+        );
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     assert_eq!(std::fs::read(&sealed).unwrap(), expected);
     during(&original, &[4097], || {
         let repaired = repair_block_files(&path, &read, || Ok(())).unwrap();
         assert_eq!(repaired, [Stream::Body.name(1)]);
         assert_eq!(std::fs::read(&sealed)?, expected);
-        assert!(inspect_block_files(&path, &read, || Ok(())).unwrap().is_some());
+        assert!(inspect_block_files(&path, &read, || Ok(()))
+            .unwrap()
+            .is_some());
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     Ok(())
 }

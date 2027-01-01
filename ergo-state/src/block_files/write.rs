@@ -85,11 +85,12 @@ impl Batch<'_> {
             if !rollover {
                 if let Some(location) = active.append(packed).at(reader.path(), "append")? {
                     Self::save(tx, location.number, active.info())?;
+                    active::record(tx, location, decode(packed.recovery_prefix())?)?;
                     return Ok(location);
                 }
             }
             let full = self.writer.active.remove(&stream).expect("full file");
-            let info = full.seal().at(reader.path(), "seal")?;
+            let info = active::seal(tx, full, self.files.id, &self.files.dictionary)?;
             Self::save(tx, reader.number(), info)?;
         }
     }
