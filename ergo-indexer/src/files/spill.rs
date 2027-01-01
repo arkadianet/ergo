@@ -60,7 +60,7 @@ impl Spill {
         old: Option<&Self>,
         dir: Option<&Path>,
         base: Tip,
-        layers: impl Iterator<Item = &'a Layer>,
+        layers: impl Iterator<Item = &'a Layer> + Clone,
     ) -> Result<Arc<Self>> {
         let (db, mut tips) = if let Some(spill) = old {
             (spill.db.clone(), spill.tips.clone())
@@ -81,7 +81,8 @@ impl Spill {
         {
             let mut rows = txn.open_table(ROWS).map_err(Error::other)?;
             let mut positions = txn.open_table(BLOCKS).map_err(Error::other)?;
-            for layer in layers {
+            let start = tips.len();
+            for layer in layers.clone() {
                 let height = layer.tip.anchor.height;
                 if layer.previous != tips.last().copied().unwrap_or(base) {
                     return Err(invalid("non-contiguous private index layers"));
@@ -94,15 +95,13 @@ impl Spill {
                 {
                     return Err(invalid("conflicting private index layer"));
                 }
-                for (k, v) in &layer.history {
-                    rows.insert((k.as_slice(), height), Some(v.as_slice()))
-                        .map_err(Error::other)?;
-                }
-                for (k, v) in &layer.live {
-                    rows.insert((k.as_slice(), height), v.as_deref())
-                        .map_err(Error::other)?;
-                }
                 tips.push(layer.tip);
+            }
+            // A batch can be much larger than the page cache. Visit the
+            // tree once in key order, keeping all versions for rollback.
+            for (k, i, v) in super::merge::ordered(layers) {
+                rows.insert((k, tips[start + i].anchor.height), v)
+                    .map_err(Error::other)?;
             }
         }
         txn.commit().map_err(Error::other)?;
