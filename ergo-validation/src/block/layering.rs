@@ -82,20 +82,23 @@ pub(super) fn build_tx_layers(
     let mut first_spender: HashMap<Digest32, usize> = HashMap::new();
     for (i, tx) in txs.iter().enumerate() {
         for input in &tx.inputs {
-            if let Some(&prev) = first_spender.get(&input.box_id) {
+            if let Some(prev) = first_spender.insert(input.box_id, i) {
                 return Err(BlockValidationError::DoubleSpendInBlock {
                     first: prev,
                     second: i,
                     box_id: hex::encode(input.box_id.as_bytes()),
                 });
             }
-            first_spender.insert(input.box_id, i);
         }
     }
 
     // 2. Map each output box_id → owning tx index so input resolution in
     //    step 3 can detect intra-block produce→consume edges.
-    let mut output_owner: HashMap<Digest32, usize> = HashMap::new();
+    // Double-spend detection is complete. Reuse its table for the next
+    // pass, reserving for the IDs actually derived by the overlay.
+    let mut output_owner = first_spender;
+    output_owner.clear();
+    output_owner.reserve(overlay.output_count());
     for (i, tx) in txs.iter().enumerate() {
         // Transaction outputs normally already have the identity used
         // by ErgoBox::new. A candidate taken from a parsed whole box
@@ -460,6 +463,24 @@ mod layering_tests {
         assert_eq!(layers.layer_count(), 2);
         assert_eq!(layers.layers[0], vec![0, 1]);
         assert_eq!(layers.layers[1], vec![2]);
+    }
+
+    #[test]
+    fn a_spend_does_not_make_the_spender_a_box_creator() {
+        let id = Digest32::from_bytes([7; 32]);
+        let spend = tx_with(vec![input_of(id)], vec![], 1);
+        let read = tx_with(vec![input_filled(1)], vec![DataInput { box_id: id }], 1);
+        assert_eq!(plan(&[spend, read]).unwrap().layers, vec![vec![0, 1]]);
+
+        let duplicate = tx_with(vec![input_of(id), input_of(id)], vec![], 1);
+        assert!(matches!(
+            plan(&[duplicate]),
+            Err(BlockValidationError::DoubleSpendInBlock {
+                first: 0,
+                second: 0,
+                ..
+            })
+        ));
     }
 
     #[test]

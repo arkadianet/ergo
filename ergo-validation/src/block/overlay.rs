@@ -57,6 +57,10 @@ impl<'a> BlockUtxoOverlay<'a> {
         }
     }
 
+    pub(super) fn output_count(&self) -> usize {
+        self.block_outputs.len()
+    }
+
     /// IDs derived while creating the overlay, in output order. An
     /// output that failed to serialize contributes no ID.
     pub(super) fn output_ids(&self, index: usize) -> &[Digest32] {
