@@ -76,11 +76,14 @@ impl SyncExecutor {
     ) -> Vec<Action> {
         match store.get_header_meta(header_id) {
             Ok(Some(meta)) => match store.get_header_id_at_height(meta.height) {
-                Ok(Some(id)) if id == *header_id => {}
+                Ok(Some(id))
+                    if id == *header_id
+                        && meta.height > store.chain_state_meta().best_full_block_height => {}
                 Ok(_) => {
-                    // Assembly can have been queued before another delivery
-                    // evicted part of this candidate. Never persist a partial
-                    // losing block or promote it in the fork search.
+                    // A selected replacement suffix may be larger than the
+                    // entire download buffer. Save each complete block by
+                    // ID until the branch has enough work for rollback.
+                    // Recheck completeness because assembly is queued.
                     match self.block_sections_available(store, *header_id) {
                         Ok(true) => {}
                         Ok(false) => return Vec::new(),

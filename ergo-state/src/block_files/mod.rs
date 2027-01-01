@@ -6,6 +6,8 @@
 
 mod branch;
 mod catalog;
+mod handles;
+use handles::Readers;
 #[cfg(test)]
 pub(crate) mod power;
 mod read;
@@ -90,7 +92,7 @@ pub(crate) struct BlockFiles {
     id: [u8; 16],
     dir: PathBuf,
     dictionary: Arc<Dictionary>,
-    readers: RwLock<BTreeMap<u64, Arc<BlockFile>>>,
+    readers: RwLock<Readers>,
     writer: Mutex<Writer>,
     waiting: Mutex<waiting::Waiting>,
 }
@@ -134,7 +136,7 @@ fn load_dictionary(
             let name = dir.join(info.stream.name(number));
             let file = std::fs::File::open(&name).at(&name, "open")?;
             Arc::new(
-                Dictionary::load(&file, info.stream, number, meta.dictionary)
+                Dictionary::load(&file, meta.id, info.stream, number, meta.dictionary)
                     .at(&name, "read dictionary")?,
             )
         }
@@ -175,7 +177,7 @@ impl BlockFiles {
             .join(format!("blocks-{}", hex::encode(meta.id)));
         let infos = file_table(tx)?;
         let dictionary = load_dictionary(&dir, &meta, &infos)?;
-        let mut readers = BTreeMap::new();
+        let mut readers = Readers::default();
         let mut streams = std::collections::BTreeSet::new();
         for (number, info) in infos {
             if number == 0 || number >= meta.next {
@@ -185,10 +187,10 @@ impl BlockFiles {
                 return Err(bad("two active files for one block stream"));
             }
             let name = dir.join(info.stream.name(number));
-            let f = BlockFile::open(&dir, number, info.stream, &dictionary)
+            let f = BlockFile::open(&dir, meta.id, number, info.stream, &dictionary)
                 .at(&name, "open offline")?;
             f.check_recovered(info).at(&name, "check durable length")?;
-            readers.insert(number, Arc::new(f));
+            readers.add(&Arc::new(f))?;
         }
         Ok(Some(Arc::new(Self {
             id: meta.id,
@@ -248,28 +250,28 @@ impl BlockFiles {
             writer.claim(&dir)?;
         }
         let dictionary = load_dictionary(&dir, &meta, infos)?;
-        let mut readers = BTreeMap::new();
+        let mut readers = Readers::default();
         for (&number, &info) in infos {
             if number == 0 || number >= meta.next {
                 return Err(bad("block file number outside reserved range"));
             }
             let name = dir.join(info.stream.name(number));
             let reader = if info.seal.is_some() {
-                let f =
-                    BlockFile::open(&dir, number, info.stream, &dictionary).at(&name, "open")?;
+                let f = BlockFile::open(&dir, meta.id, number, info.stream, &dictionary)
+                    .at(&name, "open")?;
                 f.check_recovered(info).at(&name, "check sealed length")?;
                 Arc::new(f)
             } else {
                 if writer.active.contains_key(&info.stream) {
                     return Err(bad("two active files for one block stream"));
                 }
-                let active =
-                    ActiveFile::resume(&dir, number, info, &dictionary).at(&name, "recover")?;
+                let active = ActiveFile::resume(&dir, meta.id, number, info, &dictionary)
+                    .at(&name, "recover")?;
                 let f = active.reader();
                 writer.active.insert(info.stream, active);
                 f
             };
-            readers.insert(number, reader);
+            readers.add(&reader)?;
         }
         let claimed = writer.claim.is_some();
         let files = Arc::new(Self {
@@ -319,15 +321,6 @@ impl BlockFiles {
             fs::sync_dir(dir).at(dir, "sync removals")?;
         }
         Ok(())
-    }
-
-    fn reader(&self, number: u64) -> Result<Arc<BlockFile>> {
-        self.readers
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&number)
-            .cloned()
-            .ok_or_else(|| bad("pinned block file is unavailable"))
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Writer>> {

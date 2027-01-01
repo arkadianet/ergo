@@ -84,10 +84,15 @@ file number and offset.
 | 12 | File number | `u64` |
 | 20 | Dictionary length D | `u32`, 1 through 131,072 |
 | 24 | Dictionary hash | `H(dictionary)[32]` |
-| 56 | Reserved | `[4]` |
-| 60 | Prefix check | `C(bytes[0..60])` |
-| 64 | Dictionary | `[D]` |
-| 64+D | Padding | to the next 4,096-byte boundary, zero bytes if already aligned |
+| 56 | Store ID | `[16]` from `state_meta.block_files` |
+| 72 | Reserved | `[4]` |
+| 76 | Prefix check | `C(bytes[0..76])` |
+| 80 | Dictionary | `[D]` |
+| 80+D | Padding | to the next 4,096-byte boundary, zero bytes if already aligned |
+
+Compare the store ID with the pinned catalog on every open, including
+recovery and offline reads. A matching stream, file number and dictionary
+are insufficient if the file belongs to another store.
 
 **Every file contains the complete dictionary**, including files containing
 only raw frames. Compare the store's expected hash, the prefix hash and the

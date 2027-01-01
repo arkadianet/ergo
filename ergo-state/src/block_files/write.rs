@@ -56,14 +56,15 @@ impl Batch<'_> {
             .parent()
             .ok_or_else(|| bad("missing block store parent"))?;
         fs::sync_dir(parent).at(parent, "sync block directory entry")?;
-        let active =
-            ActiveFile::create(dir, number, stream, &files.dictionary).at(dir, "create file")?;
+        let active = ActiveFile::create(dir, files.id, number, stream, &files.dictionary)
+            .at(dir, "create file")?;
         tx.open_table(STATE_META)?
             .insert(META, decode(meta.encode())?.as_slice())?;
-        let mut handles = files.readers.write().unwrap_or_else(|e| e.into_inner());
-        if handles.insert(number, active.reader()).is_some() {
-            return Err(bad("reused block file number"));
-        }
+        files
+            .readers
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .add(&active.reader())?;
         self.writer.active.insert(stream, active);
         Ok(())
     }

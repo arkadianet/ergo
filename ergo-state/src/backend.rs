@@ -421,10 +421,7 @@ impl StateBackendKind {
     ) -> Result<Vec<(u8, [u8; 32])>, StateError> {
         match self {
             Self::Utxo(s) => s.receive_block_section(id, bytes, kind),
-            Self::Digest(d) => {
-                d.store_block_section_typed(&id, &bytes, kind)?;
-                Ok(vec![])
-            }
+            Self::Digest(d) => d.receive_block_section(id, bytes, kind),
         }
     }
 
@@ -432,7 +429,7 @@ impl StateBackendKind {
     pub fn preserve_side_block(&self, header: &[u8; 32]) -> Result<(), StateError> {
         match self {
             Self::Utxo(s) => s.preserve_side_block(header),
-            Self::Digest(_) => Ok(()),
+            Self::Digest(d) => d.preserve_side_block(header),
         }
     }
 
@@ -445,7 +442,7 @@ impl StateBackendKind {
         }
     }
 
-    /// Read independently committed section tables without consuming apply's
+    /// Serve queued or committed sections without consuming apply's
     /// persist-result channel. Availability is not a durability claim.
     pub fn read_section_for_serving(
         &self,

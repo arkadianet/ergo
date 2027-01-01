@@ -87,6 +87,9 @@ pub(crate) struct FeedPrev {
     pub(crate) tip_height: u32,
     pub(crate) tip_id: String,
     pub(crate) recent: Vec<(u32, String)>,
+    // The public feed can only retract headers it actually announced.
+    // Keep this separate from the full diagnostic tail.
+    announced: HashSet<String>,
     pub(crate) peers: std::collections::HashSet<String>,
     pub(crate) indexer_status: Option<String>,
     /// Stuck-tip id of the last-reported deep-fork wedge, so the standing
@@ -97,10 +100,8 @@ pub(crate) struct FeedPrev {
     pub(crate) shadow_diverged: Option<(String, u32)>,
 }
 
-/// Per-tick caps so a churn burst (or initial sync) can't monopolize the
-/// ring: newest-N blocks, bounded peer-event batches. Excess is dropped —
-/// the feed is an operator glanceable, not an audit log.
-const MAX_BLOCK_EVENTS_PER_TICK: usize = 4;
+// Peer churn has its own cap. The recent-height window bounds block events.
+pub(crate) const EVENT_WINDOW: u32 = 200;
 const MAX_PEER_EVENTS_PER_TICK: usize = 16;
 const RECENT_BLOCKS_CAP: usize = 32;
 
@@ -108,7 +109,7 @@ const RECENT_BLOCKS_CAP: usize = 32;
 /// predecessors, about 6 h 40 min at two minutes per block. This window
 /// is independent of the operator's undo retention.
 pub(crate) fn recent_for_events(height: u32, tip: u32) -> bool {
-    tip.saturating_sub(height) < 200
+    tip.saturating_sub(height) < EVENT_WINDOW
 }
 
 /// One tick's worth of observations, all already collected on the
@@ -150,8 +151,16 @@ fn dropped_header_ids(prev: &FeedPrev, recent: &[(u32, String, u32, u64)]) -> Ve
 
     // Oldest-first gives stable API/WS payloads. This is intentionally capped
     // to the committed tail; deeper orphan names require a real fork walk.
-    for (_, id) in prev.recent.iter().rev() {
-        if !now.contains(id.as_str()) && !dropped.iter().any(|d| d == id) {
+    // The oldest rows also disappear when a new block shifts the tail.
+    // A shared header commits to all of its ancestors.
+    let common = prev
+        .recent
+        .iter()
+        .filter(|(_, id)| now.contains(id.as_str()))
+        .map(|(height, _)| *height)
+        .max();
+    for (height, id) in prev.recent.iter().rev() {
+        if common.is_none_or(|h| *height > h) && !dropped.iter().any(|d| d == id) {
             dropped.push(id.clone());
             if dropped.len() == RECENT_BLOCKS_CAP {
                 break;
@@ -179,7 +188,7 @@ fn push_reorg(
     obs: &FeedObservation<'_>,
     height: u32,
     header_id: String,
-    prev: &FeedPrev,
+    prev: &mut FeedPrev,
 ) {
     let unix_ms = obs.unix_ms;
     let enrichment = obs.reorg_enrichment.as_ref();
@@ -208,12 +217,20 @@ fn push_reorg(
         returned_txs_total,
         delivered_by: delivered_by.clone(),
     });
+    let mut dropped_header_ids = dropped_header_ids;
+    dropped_header_ids.retain(|id| prev.announced.remove(id));
+    if dropped_header_ids.is_empty() {
+        return;
+    }
+    // The reorg itself names its winning header. A later replacement
+    // of that same height must be able to retract it, too.
+    prev.announced.insert(header_id.clone());
     ring.push(
         unix_ms,
         FeedEventKind::Reorg {
             height,
             header_id,
-            depth,
+            depth: dropped_header_ids.len() as u32,
             dropped_header_ids,
             returned_tx_ids,
             returned_txs_total,
@@ -238,7 +255,7 @@ pub(crate) fn derive_events(
 ) -> Vec<super::reorg_history::ReorgRecord> {
     let mut reorgs = Vec::new();
     if prev.primed {
-        // Blocks: emit the newest few applied since the previous tick.
+        // Emit each eligible block that committed since the previous tick.
         if obs.tip_height > prev.tip_height {
             // Reorg-with-advance: if the committed tail still covers our
             // previous tip height but shows a DIFFERENT id there, the old
@@ -253,7 +270,6 @@ pub(crate) fn derive_events(
                     }
                 }
             }
-            let advance = (obs.tip_height - prev.tip_height) as usize;
             let event_tip = obs.header_height.max(obs.tip_height);
             let mut newly: Vec<_> = obs
                 .recent
@@ -263,10 +279,8 @@ pub(crate) fn derive_events(
                 })
                 .collect();
             newly.sort_by_key(|(h, ..)| *h); // oldest first for feed order
-            let skip = newly
-                .len()
-                .saturating_sub(MAX_BLOCK_EVENTS_PER_TICK.min(advance));
-            for (h, id, txs, size) in newly.into_iter().skip(skip) {
+            for (h, id, txs, size) in newly {
+                prev.announced.insert(id.clone());
                 ring.push(
                     obs.unix_ms,
                     FeedEventKind::BlockApplied {
@@ -377,6 +391,8 @@ pub(crate) fn derive_events(
     }
     prev.tip_height = obs.tip_height;
     prev.recent = recent_tail(obs.recent);
+    prev.announced
+        .retain(|id| prev.recent.iter().any(|(_, current)| current == id));
     if !obs.tip_id.is_empty() {
         prev.tip_id = obs.tip_id;
     }
@@ -545,6 +561,14 @@ mod tests {
         }
     }
 
+    fn after_announcement(tip: (u32, &str), recent: &[(u32, String, u32, u64)]) -> FeedPrev {
+        let mut prev = FeedPrev::default();
+        let mut ring = EventFeedRing::new();
+        derive_events(&mut ring, &mut prev, obs((0, ""), &[], &[], None));
+        derive_events(&mut ring, &mut prev, obs(tip, recent, &[], None));
+        prev
+    }
+
     fn blk(h: u32, id: &str) -> (u32, String, u32, u64) {
         (h, id.to_string(), 1, 1_000)
     }
@@ -589,6 +613,71 @@ mod tests {
     }
 
     #[test]
+    fn a_reorg_retracts_only_announced_blocks_but_diagnostics_keep_the_whole_fork() {
+        for last in [800, 801] {
+            let mut ring = EventFeedRing::new();
+            let mut prev = FeedPrev::default();
+            derive_events(&mut ring, &mut prev, obs((799, "base"), &[], &[], None));
+            let previous = [blk(801, "seen"), blk(800, "silent")];
+            let mut tick = obs(
+                (last, if last == 801 { "seen" } else { "silent" }),
+                &previous[(801 - last) as usize..],
+                &[],
+                None,
+            );
+            tick.header_height = 1_000;
+            derive_events(&mut ring, &mut prev, tick);
+            let replacement = [blk(801, "newer"), blk(800, "other")];
+            let mut tick = obs((801, "newer"), &replacement, &[], None);
+            tick.header_height = 1_001;
+            let history = derive_events(&mut ring, &mut prev, tick);
+            assert_eq!(history.len(), 1);
+            assert_eq!(history[0].depth, last - 799);
+            if last == 800 {
+                assert!(ring.latest(10).is_empty());
+            } else {
+                assert_eq!(kinds(&ring), ["block:801", "reorg:801"]);
+                let events = ring.latest(10);
+                let FeedEventKind::Reorg {
+                    depth,
+                    dropped_header_ids,
+                    ..
+                } = &events[1].kind
+                else {
+                    panic!()
+                };
+                assert_eq!(*depth, 1);
+                assert_eq!(dropped_header_ids, &["seen"]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_sliding_tail_does_not_retract_a_shared_ancestor() {
+        let mut ring = EventFeedRing::new();
+        let original: Vec<_> = (1..=32).rev().map(|h| blk(h, &format!("a{h}"))).collect();
+        let mut prev = after_announcement((32, "a32"), &original);
+        let mut next = vec![blk(33, "b33"), blk(32, "b32")];
+        next.extend_from_slice(&original[1..31]);
+        let history = derive_events(&mut ring, &mut prev, obs((33, "b33"), &next, &[], None));
+        assert_eq!(history[0].dropped_header_ids, ["a32"]);
+        assert_eq!(kinds(&ring), ["reorg:32", "block:33"]);
+        assert_eq!(prev.announced.len(), RECENT_BLOCKS_CAP);
+        // A winning tip named by a reorg can itself be replaced.
+        next[0] = blk(33, "c33");
+        next[1] = blk(32, "c32");
+        derive_events(&mut ring, &mut prev, obs((33, "c33"), &next, &[], None));
+        let events = ring.latest(1);
+        let FeedEventKind::Reorg {
+            dropped_header_ids, ..
+        } = &events[0].kind
+        else {
+            panic!()
+        };
+        assert_eq!(dropped_header_ids, &["b32", "b33"]);
+    }
+
+    #[test]
     fn historical_blocks_advance_the_cursor_without_announcements() {
         let mut ring = EventFeedRing::new();
         let mut prev = FeedPrev::default();
@@ -625,9 +714,8 @@ mod tests {
     #[test]
     fn reorg_enrichment_attaches_by_tip_id_only() {
         let mut ring = EventFeedRing::new();
-        let mut prev = FeedPrev::default();
         let r1 = [blk(10, "A")];
-        derive_events(&mut ring, &mut prev, obs((10, "A"), &r1, &[], None));
+        let mut prev = after_announcement((10, "A"), &r1);
 
         // Tip replaced at the same height WITH a matching enrichment.
         let r2 = [blk(10, "B")];
@@ -750,20 +838,26 @@ mod tests {
         assert!(kinds(&ring).is_empty());
     }
 
-    /// Tip advance emits the new blocks oldest-first, capped at the newest
-    /// MAX_BLOCK_EVENTS_PER_TICK when the advance is larger.
+    /// A single tick can contain more than four eligible blocks.
     #[test]
-    fn block_advance_emits_capped_newest() {
+    fn a_short_catch_up_announces_every_eligible_block_in_order() {
         let mut ring = EventFeedRing::new();
         let mut prev = FeedPrev::default();
         let r0 = [blk(100, "aa")];
         derive_events(&mut ring, &mut prev, obs((100, "aa"), &r0, &[], None));
-        // advance by 6 — only the newest 4 emit, oldest-first
+        // Advance by six within one snapshot tick.
         let r1: Vec<_> = (101..=106).map(|h| blk(h, &format!("b{h}"))).collect();
         derive_events(&mut ring, &mut prev, obs((106, "b106"), &r1, &[], None));
         assert_eq!(
             kinds(&ring),
-            vec!["block:103", "block:104", "block:105", "block:106"]
+            vec![
+                "block:101",
+                "block:102",
+                "block:103",
+                "block:104",
+                "block:105",
+                "block:106"
+            ]
         );
         assert_eq!(prev.tip_height, 106);
     }
@@ -772,9 +866,8 @@ mod tests {
     #[test]
     fn same_height_reorg_emits() {
         let mut ring = EventFeedRing::new();
-        let mut prev = FeedPrev::default();
         let r0 = [blk(100, "aa")];
-        derive_events(&mut ring, &mut prev, obs((100, "aa"), &r0, &[], None));
+        let mut prev = after_announcement((100, "aa"), &r0);
         let r1 = [blk(100, "bb")];
         derive_events(&mut ring, &mut prev, obs((100, "bb"), &r1, &[], None));
         assert_eq!(kinds(&ring), vec!["reorg:100"]);
@@ -784,9 +877,8 @@ mod tests {
     #[test]
     fn reorg_same_height_lists_replaced_tip_as_dropped() {
         let mut ring = EventFeedRing::new();
-        let mut prev = FeedPrev::default();
         let r0 = [blk(10, "A"), blk(9, "X")];
-        derive_events(&mut ring, &mut prev, obs((10, "A"), &r0, &[], None));
+        let mut prev = after_announcement((10, "A"), &r0);
 
         let r1 = [blk(10, "B"), blk(9, "X")];
         derive_events(&mut ring, &mut prev, obs((10, "B"), &r1, &[], None));
@@ -816,9 +908,8 @@ mod tests {
     #[test]
     fn reorg_with_advance_emits_reorg_then_blocks() {
         let mut ring = EventFeedRing::new();
-        let mut prev = FeedPrev::default();
         let r0 = [blk(100, "aa")];
-        derive_events(&mut ring, &mut prev, obs((100, "aa"), &r0, &[], None));
+        let mut prev = after_announcement((100, "aa"), &r0);
         // chain replaced from 100 up: 100' + 101'
         let r1 = [blk(101, "b101"), blk(100, "a-prime")];
         derive_events(&mut ring, &mut prev, obs((101, "b101"), &r1, &[], None));
@@ -828,9 +919,8 @@ mod tests {
     #[test]
     fn reorg_advance_with_replacement_lists_orphans_from_prev_recent() {
         let mut ring = EventFeedRing::new();
-        let mut prev = FeedPrev::default();
         let r0 = [blk(10, "A"), blk(9, "P")];
-        derive_events(&mut ring, &mut prev, obs((10, "A"), &r0, &[], None));
+        let mut prev = after_announcement((10, "A"), &r0);
 
         let r1 = [blk(11, "C"), blk(10, "B"), blk(9, "P")];
         derive_events(&mut ring, &mut prev, obs((11, "C"), &r1, &[], None));

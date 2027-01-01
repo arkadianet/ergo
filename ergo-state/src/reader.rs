@@ -1,4 +1,4 @@
-//! Lock-free read handle to chain state for concurrent readers.
+//! Shared read handle to chain state for concurrent readers.
 //!
 //! Cloning a `ChainStoreReader` is cheap — it shares the same redb
 //! `Database` via `Arc`. Each method opens a fresh read transaction, so
@@ -9,7 +9,8 @@
 //! not yet committed. Readers may briefly miss the very-tip header
 //! during the window between batch buffering and commit. For id-keyed
 //! lookups against historical heights this is irrelevant; for tip-only
-//! reads, prefer the snapshot path.
+//! reads, prefer the snapshot path. Only the explicit serving methods
+//! consult the bounded queue of verified downloads before reading redb.
 
 use redb::ReadableDatabase;
 use std::sync::Arc;
@@ -48,7 +49,7 @@ pub(crate) fn applied_header_id_in_txn(
     }
 }
 
-/// Lock-free read handle over the chain state. Cloning is cheap — the
+/// Shared read handle over the chain state. Cloning is cheap — the
 /// underlying redb [`Database`] is shared via `Arc`, and every method
 /// opens its own read transaction so concurrent readers are
 /// independent.
@@ -464,6 +465,38 @@ impl ChainStoreReader {
     pub fn get_block_section(&self, modifier_id: &[u8; 32]) -> Result<Option<Vec<u8>>, StateError> {
         let read_txn = self.db.begin_read()?;
         sections::read_with(&read_txn, self.block_files.as_deref(), modifier_id)
+    }
+
+    // Read the queue first. The writer releases its downloads after the
+    // commit, so a miss must open a fresh snapshot. Check the prune floor
+    // after copying a hit, outside the queue lock.
+    fn for_serving<T>(
+        &self,
+        id: &[u8; 32],
+        pending: impl FnOnce(&crate::block_files::Download) -> T,
+        committed: impl FnOnce(&Self, &[u8; 32]) -> Result<Option<T>, StateError>,
+    ) -> Result<Option<T>, StateError> {
+        if let Some((height, value)) = self
+            .block_files
+            .as_ref()
+            .and_then(|f| f.pending_value(id, pending))
+        {
+            let floor = self.minimal_full_block_height()?;
+            return Ok((floor <= 1 || height >= floor).then_some(value));
+        }
+        committed(self, id)
+    }
+
+    /// Section bytes for public requests, including a tip that has been
+    /// applied while its transaction waits to commit. Use
+    /// [`Self::get_block_section`] for committed data only.
+    pub fn section_for_serving(&self, id: &[u8; 32]) -> Result<Option<Vec<u8>>, StateError> {
+        self.for_serving(id, |d| d.bytes.to_vec(), Self::get_block_section)
+    }
+
+    /// Modifier type with the same visibility as [`Self::section_for_serving`].
+    pub fn modifier_type_for_serving(&self, id: &[u8; 32]) -> Result<Option<u8>, StateError> {
+        self.for_serving(id, |d| d.kind, Self::get_modifier_type)
     }
 
     /// Scan a contiguous slice of `(height, header_id)` from the canonical

@@ -1332,6 +1332,41 @@ fn is_routable_rejects_ipv4_mapped_local_addresses() {
 }
 
 #[test]
+fn translated_addresses_preserve_public_routing_rules() {
+    let peer = |ip: &str| SocketAddr::new(ip.parse().unwrap(), 9030);
+    for ip in [
+        "64:ff9b::127.0.0.1",
+        "64:ff9b::10.0.0.1",
+        "64:ff9b::192.0.2.1",
+        "64:ff9b::100.64.0.1",
+        "64:ff9b::224.0.0.1",
+        "::192.168.0.1",
+        "::ffff:0:10.0.0.1",
+        "2002:c0a8:1::1",
+    ] {
+        for allow in [false, true] {
+            assert!(!is_routable_for_p2p(&peer(ip), allow), "{ip}");
+        }
+    }
+    for ip in [
+        "64:ff9b:1::1",
+        "64:ff9b:1:ffff::1",
+        "::1",
+        "::ffff:10.0.0.1",
+    ] {
+        assert!(!is_routable_for_p2p(&peer(ip), false), "{ip}");
+        assert!(is_routable_for_p2p(&peer(ip), true), "{ip}");
+    }
+    for ip in [
+        "64:ff9b::8.8.8.8",
+        "2002:808:808::1",
+        "2606:4700:4700::1111",
+    ] {
+        assert!(is_routable_for_p2p(&peer(ip), false), "{ip}");
+    }
+}
+
+#[test]
 fn is_routable_handles_ipv6_categories() {
     use std::net::Ipv6Addr;
     let v6 = |ip: &str, port: u16| -> SocketAddr {

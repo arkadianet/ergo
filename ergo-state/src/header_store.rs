@@ -74,8 +74,8 @@ pub(crate) struct HeaderSectionTables {
     /// How many buffered headers each height has.
     batch_heights: HashMap<u32, usize>,
     pub(crate) batching: bool,
-    /// Set once a background writer makes deferred commits durable. Until
-    /// then every header commit is durable by itself.
+    /// Set when the background writer or the digest sync loop bounds
+    /// the age of deferred commits. Otherwise each header is durable.
     pub(crate) deferred: Option<Arc<crate::persist::DeferredCommits>>,
 }
 
