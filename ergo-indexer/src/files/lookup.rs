@@ -194,15 +194,36 @@ impl View {
     }
 }
 
-// Transaction::positions checked the lengths of the entire transaction
-// for the preceding request. Walk one step in that same layout instead
-// of rescanning both lists for every output or spending input.
-fn adjacent(before: u16, bytes: &Range<u32>, now: u16, length: u32) -> Option<Range<u32>> {
-    match i32::from(now) - i32::from(before) {
-        -1 => Some(bytes.start.checked_sub(length)?..bytes.start),
-        0 => Some(bytes.clone()),
-        1 => Some(bytes.end..bytes.end.checked_add(length)?),
-        _ => None,
+// The previous position checked the complete layout. If both fields
+// are in that same transaction, count only the bytes between them.
+fn shifted<T>(
+    before: u16,
+    bytes: &Range<u32>,
+    now: u16,
+    entries: &[T],
+    length: impl Fn(&T) -> u32,
+) -> Option<Range<u32>> {
+    let size = length(entries.get(usize::from(now))?);
+    let gap = match before.abs_diff(now) {
+        0 => return Some(bytes.clone()),
+        1 => 0,
+        _ => {
+            let range = usize::from(before.min(now)) + 1..usize::from(before.max(now));
+            // At most u16::MAX lengths, each at most u32::MAX.
+            let n: u64 = entries
+                .get(range)?
+                .iter()
+                .map(|x| u64::from(length(x)))
+                .sum();
+            u32::try_from(n).ok()?
+        }
+    };
+    if now > before {
+        let start = bytes.end.checked_add(gap)?;
+        Some(start..start.checked_add(size)?)
+    } else {
+        let end = bytes.start.checked_sub(gap)?;
+        Some(end.checked_sub(size)?..end)
     }
 }
 
@@ -346,8 +367,10 @@ impl Lookup<'_> {
             .filter(|p| p.transaction == transaction && p.body == at.body() && p.id == tx.id)
             .and_then(|p| {
                 let (table, range) = p.direct.as_ref()?;
-                let len = tx.outputs[usize::from(ordinal)];
-                Some((table.clone(), adjacent(p.ordinal, range, ordinal, len)?))
+                Some((
+                    table.clone(),
+                    shifted(p.ordinal, range, ordinal, &tx.outputs, |n| *n)?,
+                ))
             });
         let direct = match nearby {
             Some(pair) => Some(pair),
@@ -449,7 +472,11 @@ impl Lookup<'_> {
         }
         let nearby = previous
             .filter(|p| p.transaction == transaction && p.body == at.body() && p.id == tx.id)
-            .and_then(|p| adjacent(p.ordinal, p.direct.as_ref()?, ordinal, input.length));
+            .and_then(|p| {
+                shifted(p.ordinal, p.direct.as_ref()?, ordinal, &tx.inputs, |n| {
+                    n.length
+                })
+            });
         let direct = match nearby {
             Some(range) => Some(range),
             None => tx
@@ -477,6 +504,19 @@ fn relative(number: u64, first: u64) -> Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shifted_offsets_are_checked_across_gaps() {
+        let lengths = [7, 19, 1, 8];
+        assert_eq!(shifted(0, &(5..12), 3, &lengths, |n| *n), Some(32..40));
+        assert_eq!(shifted(3, &(32..40), 0, &lengths, |n| *n), Some(5..12));
+        assert_eq!(shifted(3, &(26..34), 0, &lengths, |n| *n), None);
+        let end = u32::MAX;
+        assert_eq!(shifted(0, &(end - 34..end - 27), 3, &lengths, |n| *n), None);
+        let overflow = [1, u32::MAX, 3, 1];
+        assert_eq!(shifted(0, &(0..1), 3, &overflow, |n| *n), None);
+        assert_eq!(shifted(3, &(8..9), 0, &overflow, |n| *n), None);
+    }
 
     fn block(counts: &[usize], preamble: u32) -> Block {
         let transactions = counts

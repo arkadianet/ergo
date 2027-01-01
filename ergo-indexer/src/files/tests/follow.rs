@@ -468,7 +468,13 @@ fn variable_length_payouts_and_proofs_agree_with_point_reads_in_both_directions(
     assert!(view.lookup().spending_input(8)?.unwrap().direct.is_some());
     let mut order: Vec<_> = (0..11).collect();
     order.extend((0..11).rev());
-    order.extend([0, 7, 7, 8, 7, 3, 4, 6]);
+    // Cover every pair of offsets, including gaps in both directions,
+    // repetitions and transitions through outputs without a proof.
+    for from in 0..11 {
+        for to in 0..11 {
+            order.extend([from, to]);
+        }
+    }
     let expected = order
         .iter()
         .map(|n| Ok(view.boxes(&chain, &[*n])?.pop().unwrap()))
