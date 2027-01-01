@@ -157,7 +157,7 @@ impl Store {
     pub fn open(
         dir: &Path,
         durable: Anchor,
-        mut applied: impl FnMut(u32) -> Result<Option<[u8; 32]>>,
+        applied: impl FnMut(u32) -> Result<Option<[u8; 32]>>,
     ) -> Result<Self> {
         if !dir.try_exists()? {
             fs::create_dir(dir)?;
@@ -177,17 +177,49 @@ impl Store {
             Err(e) => return Err(e),
         };
         file.try_lock().map_err(io::Error::from)?;
+        let mut store = Self::claimed(file, dir);
+        store.select(durable, applied, true)?;
+        store.reclaim(true, &[])?;
+        Ok(store)
+    }
+
+    /// A stopped node can revalidate historical blocks without opening
+    /// the index for writing. No repair, manifest rewrite or reclamation.
+    /// A returned generation keeps the shared lock while its files are used.
+    pub fn open_offline(
+        dir: &Path,
+        durable: Anchor,
+        applied: impl FnMut(u32) -> Result<Option<[u8; 32]>>,
+    ) -> Result<Option<Arc<Generation>>> {
+        let file = File::open(dir.join("LOCK"))?;
+        file.try_lock_shared().map_err(io::Error::from)?;
+        let mut store = Self::claimed(file, dir);
+        store.select(durable, applied, false)?;
+        Ok(store.current)
+    }
+
+    fn claimed(file: File, dir: &Path) -> Self {
         let claim = Arc::new(Claim {
             _file: file,
             dir: dir.into(),
         });
-        let mut store = Self {
+        Self {
             claim,
             current: None,
             retired: vec![],
             pending: None,
             installed: HashSet::new(),
-        };
+        }
+    }
+
+    fn select(
+        &mut self,
+        durable: Anchor,
+        mut applied: impl FnMut(u32) -> Result<Option<[u8; 32]>>,
+        repair: bool,
+    ) -> Result<()> {
+        let claim = self.claim.clone();
+        let dir = &claim.dir;
         let mut copies = [None, None];
         let mut present = false;
         for (i, name) in COPIES.iter().enumerate() {
@@ -210,12 +242,18 @@ impl Store {
         candidates.sort_by_key(|m| std::cmp::Reverse(m.generation));
         candidates.dedup();
         for m in candidates {
-            if !store.matches(m, durable, &mut applied)? {
+            if !self.matches(m, durable, &mut applied)? {
                 continue;
             }
             let mut headers = BTreeMap::new();
             match m.check_headers(|d| {
-                let h = recover_file(dir, d)?;
+                let h = if repair {
+                    recover_file(dir, d)?
+                } else {
+                    let reader = Reader::open(dir, d)?;
+                    reader.verify()?;
+                    reader.header()
+                };
                 headers.insert((d.kind, d.first), h);
                 Ok(h)
             }) {
@@ -224,29 +262,28 @@ impl Store {
                 Err(e) => return Err(e),
             }
             for (i, copy) in copies.iter().enumerate() {
-                if copy.as_ref() != Some(m) {
+                if repair && copy.as_ref() != Some(m) {
                     // Free abandoned builds before trying to write on a
                     // full volume. The other copy may still be the only
                     // durable reference to its files until this succeeds.
-                    store.reclaim(true, &copies)?;
+                    self.reclaim(true, &copies)?;
                     stage_copy(dir, &m.encode()?)?;
                     install_copy(dir, COPIES[i])?;
                 }
             }
-            store.current = Some(Arc::new(Generation {
-                claim: store.claim.clone(),
+            self.current = Some(Arc::new(Generation {
+                claim: self.claim.clone(),
                 manifest: m.clone(),
                 headers,
             }));
             break;
         }
-        if present && store.current.is_none() {
+        if present && self.current.is_none() {
             return Err(invalid(
                 "no complete index generation on the recovered applied chain",
             ));
         }
-        store.reclaim(true, &[])?;
-        Ok(store)
+        Ok(())
     }
 
     fn matches(

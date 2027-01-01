@@ -220,18 +220,31 @@ fn resolve_eligible_rent_boxes(
         indexer.map_or(0, IndexerQuery::indexed_height),
         candidate_height.saturating_sub(1),
         || {
-            // A schema-2 index migrating in the background has no store yet;
-            // its status already reports Migrating, so skip without warning.
-            if indexer.is_some_and(|h| matches!(h.status(), ergo_indexer::IndexerStatus::Migrating))
+            let Some(indexer) = indexer else {
+                return Vec::new();
+            };
+            if matches!(indexer.status(), ergo_indexer::IndexerStatus::Migrating) {
+                return Vec::new();
+            }
+            let request = indexer.request_view();
+            let index: &dyn IndexerQuery = request.as_deref().unwrap_or(indexer);
+            // A near-tip height alone is not evidence of ancestry. Pin
+            // the same branch and index view for every page of this build.
+            let Ok(Some((height, id))) = index.indexed_tip() else {
+                return Vec::new();
+            };
+            let Ok(height) = u32::try_from(height) else {
+                return Vec::new();
+            };
+            if snapshot
+                .applied_header_id_at_height(height)
+                .ok()
+                .flatten()
+                .as_ref()
+                != Some(id.as_bytes())
             {
                 return Vec::new();
             }
-            let Some(store_idx) = indexer.and_then(|h| h.store()) else {
-                warn!(
-                    "mining: rent claiming enabled but indexer store unavailable; building without rent self-claim"
-                );
-                return Vec::new();
-            };
             // Young chains have no eligible boxes yet.
             let Some(height_cutoff) = candidate_height.checked_sub(STORAGE_PERIOD_BLOCKS) else {
                 return Vec::new();
@@ -254,7 +267,7 @@ fn resolve_eligible_rent_boxes(
             };
             let reemission = handle.reemission_rules_ref();
             page_rent_boxes_cancellable(
-                |after, lim| store_idx.read_storage_rent_eligible_after(height_cutoff, after, lim),
+                |after, lim| index.rent_candidates(height_cutoff, after, lim),
                 |row| rent_row_claimable(row, storage_fee_factor, min_value_per_byte),
                 |id| {
                     snapshot

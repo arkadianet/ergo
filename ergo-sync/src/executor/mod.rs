@@ -266,6 +266,7 @@ pub struct SyncExecutor {
     /// Rollback is not an apply. Runtime callers drain after each batch.
     /// Non-draining embedders retain only the newest 4096 ids (oldest dropped).
     applied_blocks: VecDeque<[u8; 32]>,
+    index_feed: Option<Box<dyn Fn(block_proc::AppliedBlock) + Send + Sync>>,
     /// Set while the applied tip waits for the best-header chain.
     branch_wait: Option<other_branch::BranchWait>,
     /// When to stop applying blocks for now, so the caller can do its other
@@ -312,6 +313,7 @@ impl SyncExecutor {
             deep_fork_wedge_last_warn: None,
             orphan_root_walk_last: None,
             applied_blocks: VecDeque::new(),
+            index_feed: None,
             branch_wait: None,
             apply_until: None,
             apply_paused: false,
@@ -330,6 +332,15 @@ impl SyncExecutor {
     /// Whether applying stopped for the time given and should go on.
     pub fn apply_paused(&self) -> bool {
         self.apply_paused
+    }
+
+    /// Hand through bytes already used for validation. The receiver must
+    /// never wait for indexing or I/O on the sync thread.
+    pub fn set_index_feed(
+        &mut self,
+        feed: impl Fn(block_proc::AppliedBlock) + Send + Sync + 'static,
+    ) {
+        self.index_feed = Some(Box::new(feed));
     }
 
     /// Drain successful block applications after each execution/apply batch.

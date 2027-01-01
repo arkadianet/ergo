@@ -828,6 +828,19 @@ impl IndexerQuery for IndexerHandle {
         })
     }
 
+    fn rent_candidates(
+        &self,
+        cutoff: u32,
+        after: Option<(u32, i64)>,
+        limit: u32,
+    ) -> Result<Vec<StorageRentEligibleDto>, IndexerReadError> {
+        self.read(|| {
+            self.reader()?
+                .read_storage_rent_eligible_after(cutoff, after, limit)
+                .map_err(read_error)
+        })
+    }
+
     fn storage_rent_after(
         &self,
         lo: u32,

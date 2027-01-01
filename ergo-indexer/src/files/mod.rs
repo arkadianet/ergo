@@ -3,24 +3,32 @@
 //! sealed prefix. A reader may retain the old prefix and its layers.
 mod apply;
 mod block;
+mod changes;
+mod feed;
+mod follow;
 mod history;
 mod lists;
 mod live;
 mod lookup;
 mod merge;
+mod records;
 pub mod rows;
 mod seal;
+mod source;
 mod spill;
 mod window;
 
-use ergo_storage::index::Anchor;
+pub use ergo_storage::index::Anchor;
 use std::io::{self, Result};
 
 pub use apply::{output_record, project, Layer};
 pub use block::{inspect_transaction, Applied};
+pub use feed::{Feed, FeedCounts, Wire};
+pub use follow::{Follower, Publication, Step};
 pub use lists::{List, Numbers, Selection};
 pub use lookup::{Body, InputLocation, Lookup, OutputLocation, TransactionLocation};
 pub use seal::{Index, Merge, Merged, Prefix, View};
+pub use source::{Chain, Offline, Piece, Snapshot};
 pub use window::Window;
 
 pub type Id = [u8; 32];
@@ -58,3 +66,10 @@ fn decode(error: impl std::fmt::Display) -> io::Error {
 
 #[cfg(test)]
 mod tests;
+
+/// Keep the configured index volume, including when it is a custom path.
+pub fn directory(database: &std::path::Path) -> std::path::PathBuf {
+    let mut name = database.as_os_str().to_owned();
+    name.push(".files");
+    name.into()
+}
