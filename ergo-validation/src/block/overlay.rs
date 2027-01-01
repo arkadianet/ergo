@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use ergo_primitives::digest::Digest32;
+use ergo_primitives::writer::VlqWriter;
 use ergo_ser::ergo_box::ErgoBox;
 use ergo_ser::transaction::Transaction;
 
@@ -29,14 +30,17 @@ impl<'a> BlockUtxoOverlay<'a> {
     /// ids cannot be derived contribute no outputs; block validation rejects
     /// such a transaction before its outputs could matter.
     pub(super) fn new(base: &'a dyn UtxoView, transactions: &[Transaction]) -> Self {
+        // Both ID routines reset the writer, even after a failed write.
+        // Release its storage as soon as the overlay is built.
+        let mut scratch = VlqWriter::new();
         let mut block_outputs = HashMap::new();
         let mut outputs_by_tx = Vec::with_capacity(transactions.len());
         for tx in transactions {
             let mut ids = Vec::with_capacity(tx.output_candidates.len());
-            if let Ok(tx_id) = ergo_ser::transaction::transaction_id(tx) {
+            if let Ok(tx_id) = ergo_ser::transaction::transaction_id_with(&mut scratch, tx) {
                 for (idx, output) in tx.output_candidates.iter().enumerate() {
                     let ergo_box = ErgoBox::new(output.clone(), tx_id, idx as u16);
-                    if let Ok(box_id) = ergo_box.box_id() {
+                    if let Ok(box_id) = ergo_ser::ergo_box::box_id_with(&mut scratch, &ergo_box) {
                         ids.push(box_id);
                         block_outputs.insert(box_id, ergo_box);
                     }

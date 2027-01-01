@@ -309,6 +309,31 @@ mod layering_tests {
     }
 
     #[test]
+    fn a_failed_id_write_does_not_affect_the_next_transaction() {
+        use ergo_ser::token::Token;
+
+        // Exceed the wire limit after writing a complete first output.
+        let mut malformed = tx_with(vec![input_filled(1)], vec![], 2);
+        let token = Token {
+            token_id: Digest32::from_bytes([9; 32]),
+            amount: 1,
+        };
+        malformed.output_candidates[1] = ErgoBoxCandidate::new(
+            1_000_000,
+            simple_tree(),
+            100,
+            vec![token; 256],
+            AdditionalRegisters::empty(),
+        )
+        .unwrap();
+        assert!(ergo_ser::transaction::transaction_id(&malformed).is_err());
+        let creator = tx_with(vec![input_filled(2)], vec![], 1);
+        let spend = tx_with(vec![input_of(first_output_box_id(&creator))], vec![], 1);
+        let layers = plan(&[malformed, creator, spend]).unwrap();
+        assert_eq!(layers.layers, vec![vec![0, 1], vec![2]]);
+    }
+
+    #[test]
     fn a_forward_read_does_not_put_a_later_output_in_an_earlier_layer() {
         let creator = tx_with(vec![input_filled(1)], vec![], 1);
         let box_id = first_output_box_id(&creator);
