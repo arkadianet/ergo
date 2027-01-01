@@ -60,10 +60,11 @@ impl Batch<'_> {
             ActiveFile::create(dir, number, stream, &files.dictionary).at(dir, "create file")?;
         tx.open_table(STATE_META)?
             .insert(META, decode(meta.encode())?.as_slice())?;
-        let mut handles = files.readers.write().unwrap_or_else(|e| e.into_inner());
-        if handles.insert(number, active.reader()).is_some() {
-            return Err(bad("reused block file number"));
-        }
+        files
+            .readers
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .add(&active.reader())?;
         self.writer.active.insert(stream, active);
         Ok(())
     }
