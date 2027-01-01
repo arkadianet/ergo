@@ -78,6 +78,7 @@ pub struct RunHandle {
     /// drops its `IndexerStore` (releasing the redb file lock)
     /// before this future returns.
     pub(super) indexer_task_handle: Option<ergo_indexer::IndexerWorker>,
+    pub(super) block_upgrade: Option<super::block_upgrade::Worker>,
     /// JoinHandle for the Step B anchor-map background builder.
     /// Aborted on shutdown so the task doesn't outlive the action
     /// loop. `Option` so `Drop` can take it without double-awaiting.
@@ -162,6 +163,16 @@ impl RunHandle {
         }
         if let Some(services) = &self.api_services {
             services.shutdown_blocking().await;
+        }
+        // Finish the converter's current batch while the state writer is
+        // still available to flush both stores on clean shutdown.
+        if let Some(worker) = self.block_upgrade.take() {
+            worker.cancel();
+            match tokio::task::spawn_blocking(move || worker.join()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => error!("block conversion thread panicked"),
+                Err(error) => error!(%error,"block conversion join failed"),
+            }
         }
         // Action-loop shutdown — taken so Drop can't double-fire if
         // this future is cancelled mid-await.
@@ -426,6 +437,9 @@ impl RunHandle {
 /// `shutdown().await`.
 impl Drop for RunHandle {
     fn drop(&mut self) {
+        if let Some(worker) = &self.block_upgrade {
+            worker.cancel();
+        }
         let api_services = self.api_services.take();
         if let Some(services) = &api_services {
             services.close_blocking();
