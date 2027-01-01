@@ -18,7 +18,7 @@ pub use swap::{recover, split, Phase};
 #[cfg(test)]
 mod tests;
 
-const UPGRADE: TableDefinition<&str, &[u8]> = TableDefinition::new("block_source_v1");
+use crate::maintenance::BLOCK_SOURCE as UPGRADE;
 const PENDING: &str = "pending";
 const NONCE: &str = "block_source_id";
 const CACHE: usize = 48 << 20;

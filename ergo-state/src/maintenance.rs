@@ -454,6 +454,54 @@ where
     }
 }
 
+/// Catalog for the historical source while the node converts sections.
+pub(crate) const BLOCK_SOURCE: redb::TableDefinition<&str, &[u8]> =
+    redb::TableDefinition::new("block_source_v1");
+
+/// A deferred swap leaves rows in the original table. A swap in progress
+/// keeps a source catalog until the old file is durably retired. Keep the
+/// index waiting in both cases so its rebuild cannot consume that space.
+pub fn history_converted(db: &redb::Database) -> Result<bool, StateError> {
+    use crate::block_files::Tables;
+    use crate::store::sections::BLOCK_SECTIONS;
+    use redb::{ReadableDatabase, ReadableTableMetadata};
+    let tx = db.begin_read()?;
+    if let Some(catalog) = tx.table(BLOCK_SOURCE)? {
+        if !catalog.is_empty()? {
+            return Ok(false);
+        }
+    }
+    Ok(tx
+        .table(BLOCK_SECTIONS)?
+        .map(|t| t.is_empty())
+        .transpose()?
+        .unwrap_or(true))
+}
+
+#[test]
+fn wait_for_the_last_source_before_starting_the_file_index() -> Result<(), StateError> {
+    use crate::store::sections::BLOCK_SECTIONS;
+    let dir = tempfile::tempdir().unwrap();
+    let db = redb::Database::create(dir.path().join("state.redb"))?;
+    assert!(history_converted(&db)?);
+    let tx = crate::begin_write_qr(&db)?;
+    tx.open_table(BLOCK_SECTIONS)?
+        .insert(&[1; 32][..], &[2][..])?;
+    tx.commit()?;
+    assert!(!history_converted(&db)?);
+    let tx = crate::begin_write_qr(&db)?;
+    tx.delete_table(BLOCK_SECTIONS)?;
+    tx.open_table(BLOCK_SOURCE)?.insert("pending", &[1][..])?;
+    tx.commit()?;
+    assert!(!history_converted(&db)?);
+    let tx = crate::begin_write_qr(&db)?;
+    tx.delete_table(BLOCK_SOURCE)?;
+    assert!(!history_converted(&db)?);
+    tx.commit()?;
+    assert!(history_converted(&db)?);
+    Ok(())
+}
+
 /// Give a synthetic positive-height fixture a coherent committed header and
 /// applied-height anchor, using the UTXO root already stored in the database.
 #[cfg(test)]
