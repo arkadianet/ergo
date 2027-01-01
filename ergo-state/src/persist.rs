@@ -473,6 +473,12 @@ impl DeferredCommits {
         since.get_or_insert_with(Instant::now);
     }
 
+    #[cfg(test)]
+    pub(crate) fn elapse_for_test(&self, duration: Duration) {
+        let mut since = self.since.lock().unwrap();
+        *since.as_mut().expect("no deferred commit") -= duration;
+    }
+
     pub(crate) fn overdue(&self) -> bool {
         let since = self.since.lock().unwrap_or_else(|e| e.into_inner());
         let limit = match self.tip_blocks() {

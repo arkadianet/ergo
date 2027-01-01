@@ -85,8 +85,13 @@ impl DigestStateStore {
         bytes: Vec<u8>,
         kind: u8,
     ) -> Result<Vec<(u8, [u8; 32])>, StateError> {
-        self.block_files
-            .receive(&self.headers, (id, bytes, kind), 1, self.height(), || Ok(()))
+        self.block_files.receive(
+            &self.headers,
+            (id, bytes, kind),
+            1,
+            self.height(),
+            || Ok(()),
+        )
     }
 
     pub(crate) fn preserve_side_block(&self, header: &[u8; 32]) -> Result<(), StateError> {

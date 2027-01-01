@@ -2279,19 +2279,54 @@ fn queue_digest_block(store: &mut DigestStateStore, h: u32) -> Vec<([u8; 32], Ve
     queued
 }
 
+fn block_syncs(watch: &ergo_storage::power::Watch) -> usize {
+    use ergo_storage::power::Op;
+    watch
+        .log()
+        .iter()
+        .filter(
+            |op| matches!(op, Op::Sync(path) if path.extension().is_some_and(|ext| ext == "blk")),
+        )
+        .count()
+}
+
+#[test]
+fn digest_idle_flush_is_timed_from_the_first_deferred_commit() {
+    use ergo_storage::power::Watch;
+    use std::time::Duration;
+    for (ibd, seconds) in [(true, 10), (false, 30 * 60)] {
+        let dir = tempdir().unwrap();
+        let mut store = open_at(dir.path());
+        store.set_ibd_mode(ibd, 8).unwrap();
+        let watch = Watch::start(dir.path());
+        for h in 1..=2 {
+            queue_digest_block(&mut store, h);
+            store
+                .apply_block_digest(synth_digest(h), synth_chain_state(h), None)
+                .unwrap();
+            store
+                .headers
+                .deferred
+                .as_ref()
+                .unwrap()
+                .elapse_for_test(Duration::from_secs(seconds / 2));
+            store.flush_if_due().unwrap();
+            assert_eq!(block_syncs(&watch), if h == 2 { 2 } else { 0 });
+        }
+        assert!(!store.headers.deferred.as_ref().unwrap().overdue());
+        let ops = watch.log().len();
+        store.flush_if_due().unwrap();
+        assert_eq!(watch.log().len(), ops);
+    }
+}
+
 #[test]
 fn digest_batches_sync_both_streams_with_the_root_and_reopen() {
-    use ergo_storage::power::{Op, Watch};
+    use ergo_storage::power::Watch;
     let dir = tempdir().unwrap();
     let mut store = open_at(dir.path());
     store.set_ibd_mode(true, 3).unwrap();
     let watch = Watch::start(dir.path());
-    let syncs =
-        || {
-            watch.log().into_iter().filter(|op|
-        matches!(op,Op::Sync(path) if path.extension().is_some_and(|ext|ext=="blk"))
-    ).count()
-        };
     let mut seen = vec![];
     for h in 1..=5 {
         let batch = queue_digest_block(&mut store, h);
@@ -2304,19 +2339,19 @@ fn digest_batches_sync_both_streams_with_the_root_and_reopen() {
             assert_eq!(store.get_block_section(&id).unwrap().as_ref(), Some(&bytes));
             seen.push((id, bytes));
         }
-        assert_eq!(syncs(), if h < 3 { 0 } else { 2 });
+        assert_eq!(block_syncs(&watch), if h < 3 { 0 } else { 2 });
     }
     store.set_ibd_mode(false, 8).unwrap();
     assert!(!store.ibd_mode());
-    assert_eq!(syncs(), 4);
+    assert_eq!(block_syncs(&watch), 4);
     queue_digest_block(&mut store, 6);
     store
         .apply_block_digest(synth_digest(6), synth_chain_state(6), None)
         .unwrap();
     store.flush_if_due().unwrap();
-    assert_eq!(syncs(), 4);
+    assert_eq!(block_syncs(&watch), 4);
     store.shutdown_cleanly().unwrap();
-    assert_eq!(syncs(), 6);
+    assert_eq!(block_syncs(&watch), 6);
     drop(store);
     let store = open_at(dir.path());
     assert_eq!(store.height(), 6);
@@ -2328,25 +2363,18 @@ fn digest_batches_sync_both_streams_with_the_root_and_reopen() {
 
 #[test]
 fn digest_submission_and_replacement_do_not_wait_for_the_batch() {
-    use ergo_storage::power::{Op, Watch};
+    use ergo_storage::power::Watch;
     let dir = tempdir().unwrap();
     let mut store = open_at(dir.path());
     store.set_ibd_mode(false, 8).unwrap();
     let watch = Watch::start(dir.path());
-    let syncs = || {
-        watch
-            .log()
-            .iter()
-            .filter(|op| matches!(op,Op::Sync(p) if p.extension().is_some_and(|ext|ext=="blk")))
-            .count()
-    };
     queue_digest_block(&mut store, 1);
     store
         .apply_block_digest(synth_digest(1), synth_chain_state(1), None)
         .unwrap();
-    assert_eq!(syncs(), 0);
+    assert_eq!(block_syncs(&watch), 0);
     store.rollback_to(0).unwrap();
-    assert_eq!(syncs(), 2);
+    assert_eq!(block_syncs(&watch), 2);
     // Replacing a block at the same height must also force durability.
     assert!(store.commits.due(1));
     store
@@ -2359,11 +2387,11 @@ fn digest_submission_and_replacement_do_not_wait_for_the_batch() {
         .store_block_sections_durable(&synth_header_id(2), &[(proof_id, proof, 104)])
         .unwrap();
     assert!(store.block_files.pending(proof_id).is_none());
-    let before = syncs();
+    let before = block_syncs(&watch);
     store
         .apply_block_digest(synth_digest(2), synth_chain_state(2), None)
         .unwrap();
-    assert!(syncs() > before);
+    assert!(block_syncs(&watch) > before);
     assert!(!store.submitted_blocks.contains(&synth_header_id(2)));
 }
 
