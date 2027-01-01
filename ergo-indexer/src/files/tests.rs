@@ -50,7 +50,7 @@ fn project_the_first_five_blocks_and_rewind() {
     let blocks = blocks();
     let mut window = Window::new(Tip::default(), usize::MAX);
     for block in &blocks {
-        assert!(window.apply(&Empty, &GENESIS, block.source()).unwrap());
+        window.apply(&Empty, &GENESIS, block.source()).unwrap();
     }
     let old = window.layers().clone();
     let memory = window.memory();
@@ -58,7 +58,7 @@ fn project_the_first_five_blocks_and_rewind() {
     window.rollback(fork.anchor).unwrap();
     assert_eq!(window.tip(), fork);
     for block in &blocks[1..] {
-        assert!(window.apply(&Empty, &GENESIS, block.source()).unwrap());
+        window.apply(&Empty, &GENESIS, block.source()).unwrap();
     }
     assert_eq!(old, *window.layers());
     assert_eq!(window.memory(), memory);
@@ -70,7 +70,7 @@ fn the_first_two_blocks_reproduce_the_independent_directory_and_run() -> std::io
     let blocks = blocks();
     let mut window = Window::new(Tip::default(), usize::MAX);
     for b in &blocks[..2] {
-        assert!(window.apply(&Empty, &GENESIS, b.source())?);
+        window.apply(&Empty, &GENESIS, b.source())?;
     }
     let first = &window.layers()[0];
     let second = &window.layers()[1];
@@ -142,16 +142,12 @@ fn direct_and_whole_reads_use_original_ranges_including_nonminimal_counts() {
 }
 
 #[test]
-fn the_wrong_branch_root_missing_live_rows_or_no_budget_never_publish() {
+fn the_wrong_branch_root_or_missing_live_rows_never_publish() {
     let mut blocks = blocks();
-    let mut window = Window::new(Tip::default(), 1);
-    assert!(!window.apply(&Empty, &GENESIS, blocks[0].source()).unwrap());
-    assert_eq!(window.tip(), Tip::default());
-    assert_eq!(window.memory(), 0);
     let mut window = Window::new(Tip::default(), usize::MAX);
     assert!(window.apply(&Empty, &[], blocks[0].source()).is_err());
     assert!(window.apply(&Empty, &GENESIS, blocks[1].source()).is_err());
-    assert!(window.apply(&Empty, &GENESIS, blocks[0].source()).unwrap());
+    window.apply(&Empty, &GENESIS, blocks[0].source()).unwrap();
     let tip = window.tip();
     let old = window.layers().clone();
     assert!(project(&Empty, tip, &GENESIS, blocks[1].source()).is_err());
@@ -304,11 +300,11 @@ fn sealed_prefix_and_layer_lookup_agree_across_large_owner_lists() -> std::io::R
     let mut chain = crate::test_fixtures::blocks(false).into_iter();
     let first = make_block(Tip::default(), chain.next().unwrap(), 1);
     let genesis = [*token_id().as_bytes()];
-    assert!(window.apply(&Empty, &genesis, first.source())?);
+    window.apply(&Empty, &genesis, first.source())?;
     let base = Base(window.layers()[0].live.clone());
     let tip = window.tip();
     let second = make_block(tip, chain.next().unwrap(), 1);
-    assert!(window.apply(&Empty, &genesis, second.source())?);
+    window.apply(&Empty, &genesis, second.source())?;
     let tail = window.layers()[1].clone();
     assert_eq!(
         tail.block.transactions[0]
@@ -330,7 +326,7 @@ fn sealed_prefix_and_layer_lookup_agree_across_large_owner_lists() -> std::io::R
     );
     window.rollback(tip.anchor)?;
     assert!(window.read(&base, &read(TREE_B))?.is_none());
-    assert!(window.apply(&base, &genesis, second.source())?);
+    window.apply(&base, &genesis, second.source())?;
     assert_eq!(tail, window.layers()[0]);
     Ok(())
 }
@@ -375,3 +371,4 @@ fn version_two_checks_witnesses_in_the_header_context() {
 
 mod history;
 mod seal;
+mod spill;
