@@ -254,9 +254,10 @@ struct FrameAdmission {
 pub struct Connection {
     stream: TcpStream,
     magic: [u8; 4],
-    /// Bytes read and not yet consumed. Has no allocation while the peer is
-    /// quiet between frames.
+    /// The unread suffix starts at read_pos. Release the whole allocation
+    /// when the peer goes quiet between frames.
     read_buf: Vec<u8>,
+    read_pos: usize,
     body_idle_timeout: Duration,
     first_body_timeout: Duration,
     /// Absolute deadline for the frame being received, kept ACROSS reads.
@@ -345,6 +346,7 @@ impl Connection {
             stream,
             magic,
             read_buf,
+            read_pos: 0,
             body_idle_timeout: BODY_IDLE_TIMEOUT,
             first_body_timeout: FIRST_BODY_TIMEOUT,
             frame_deadline: None,
@@ -357,7 +359,7 @@ impl Connection {
     /// Count the bytes read from the socket in `counter`, starting with those
     /// already buffered.
     pub fn count_received(&mut self, counter: Arc<AtomicU64>) {
-        counter.fetch_add(self.read_buf.len() as u64, Ordering::Relaxed);
+        counter.fetch_add(self.buffered_bytes() as u64, Ordering::Relaxed);
         self.received = Some(counter);
     }
 
@@ -411,7 +413,7 @@ impl Connection {
     /// otherwise accept in one go.
     pub async fn read_frame_header(&mut self) -> Result<FrameHeader, ConnectionError> {
         loop {
-            match framing::parse_frame_header(&self.magic, &self.read_buf) {
+            match framing::parse_frame_header(&self.magic, &self.read_buf[self.read_pos..]) {
                 Ok(Some(header)) => {
                     // Reject an oversized declaration before the body is
                     // admitted, allocated, or read.
@@ -423,12 +425,13 @@ impl Connection {
                         MAX_PAYLOAD_SIZE
                     };
                     if header.payload_len > max {
-                        self.read_buf.clear();
+                        self.discard_frame();
                         return Err(ConnectionError::PayloadTooLarge(header.payload_len));
                     }
                     return Ok(header);
                 }
                 Ok(None) => {
+                    self.compact();
                     let got = self.read_buf.len();
                     if got == 0 {
                         // Between frames. A quiet peer is not a stalled
@@ -572,12 +575,16 @@ impl Connection {
         }
 
         loop {
-            match framing::deserialize_frame(&self.magic, &self.read_buf) {
+            match framing::deserialize_frame(&self.magic, &self.read_buf[self.read_pos..]) {
                 Ok(Some((frame, consumed))) => {
-                    self.read_buf.drain(..consumed);
-                    if self.read_buf.is_empty() {
+                    self.read_pos += consumed;
+                    if self.buffered_bytes() == 0 {
                         self.read_buf = Vec::new();
-                    } else if self.read_buf.len() <= READ_BUF_SIZE {
+                        self.read_pos = 0;
+                    } else if self.read_buf.capacity() > READ_BUF_SIZE
+                        && self.buffered_bytes() <= READ_BUF_SIZE
+                    {
+                        self.compact();
                         self.read_buf.shrink_to(READ_BUF_SIZE);
                     }
                     // This frame is done; the next one arms its own.
@@ -587,6 +594,7 @@ impl Connection {
                     return Ok((frame, held));
                 }
                 Ok(None) => {
+                    self.compact();
                     let got = self.read_buf.len();
                     // The frame is known incomplete here, so `want`
                     // exceeds what is buffered; the clamp only keeps a
@@ -657,8 +665,18 @@ impl Connection {
         }
     }
 
+    // One TCP read can contain many complete frames. Only move its suffix
+    // when we need to append bytes or shrink a larger buffer.
+    fn compact(&mut self) {
+        if self.read_pos != 0 {
+            self.read_buf.drain(..self.read_pos);
+            self.read_pos = 0;
+        }
+    }
+
     fn discard_frame(&mut self) {
         self.read_buf = Vec::new();
+        self.read_pos = 0;
         self.frame_deadline = None;
         self.admission = FrameAdmission::default();
     }
@@ -760,7 +778,7 @@ impl Connection {
     /// Bytes accepted from the socket but not yet consumed as a frame —
     /// this connection's share of read-side accumulation.
     pub fn buffered_bytes(&self) -> usize {
-        self.read_buf.len()
+        self.read_buf.len() - self.read_pos
     }
 
     /// Write a message frame to the connection.
@@ -883,6 +901,48 @@ mod tests {
     }
 
     // ----- happy path -----
+
+    #[tokio::test]
+    async fn pipelined_frames_count_only_the_unread_suffix_and_resume_partial_reads() {
+        let first = MessageFrame {
+            code: 1,
+            payload: vec![],
+        };
+        let last = MessageFrame {
+            code: 55,
+            payload: vec![23; 2048],
+        };
+        let prefix = serialize_frame(&MAINNET_MAGIC, &first);
+        let wire = serialize_frame(&MAINNET_MAGIC, &last);
+        for split in [4, HEADER_LENGTH, HEADER_LENGTH + 8] {
+            let (mut client, server) = connected_pair().await;
+            let mut initial = prefix.repeat(120);
+            initial.extend_from_slice(&wire[..split]);
+            let mut server =
+                Connection::new_with_buffer(server.into_stream(), MAINNET_MAGIC, initial);
+            for left in (0..120).rev() {
+                let actual = server.read_message().await.unwrap();
+                assert_eq!(actual.code, first.code);
+                assert_eq!(actual.payload, first.payload);
+                assert_eq!(server.buffered_bytes(), left * prefix.len() + split);
+            }
+            let counter = Arc::new(AtomicU64::new(0));
+            server.count_received(counter.clone());
+            assert_eq!(counter.load(Ordering::Relaxed), split as u64);
+            client.stream.write_all(&wire[split..]).await.unwrap();
+            let budget = ReadBudget::new(PER_READER_MAX);
+            let (actual, held) = server.read_frame_body_metered(&budget).await.unwrap();
+            assert_eq!(actual.code, last.code);
+            assert_eq!(actual.payload, last.payload);
+            if split >= HEADER_LENGTH {
+                assert_eq!(held.unwrap().num_permits(), wire.len());
+                assert_eq!(budget.bytes().available_permits(), budget.capacity());
+            }
+            assert_eq!(counter.load(Ordering::Relaxed), wire.len() as u64);
+            assert_eq!(server.buffered_bytes(), 0);
+            assert_eq!(server.read_buf.capacity(), 0);
+        }
+    }
 
     #[tokio::test]
     async fn roundtrip_empty_payload() {
