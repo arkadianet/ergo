@@ -19,6 +19,7 @@ mod service;
 mod source;
 mod spill;
 mod transactions;
+pub mod upgrade;
 mod window;
 
 pub use ergo_storage::index::Anchor;

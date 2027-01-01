@@ -6,6 +6,8 @@ use redb::{ReadTransaction, ReadableTableMetadata, TableDefinition};
 
 mod convert;
 mod copy;
+mod index;
+pub use index::check_index_source;
 mod receipts;
 mod rows;
 pub use convert::{Converter, Progress, Stage};
