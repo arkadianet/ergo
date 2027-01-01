@@ -95,6 +95,127 @@ fn even_zero_budget_reaches_the_tip_and_seals_the_same_bytes() -> Result<()> {
 }
 
 #[test]
+fn mixed_run_matches_mainnet_vector_and_propagates_errors() -> Result<()> {
+    use crate::files::{merge, spill::Spill};
+    use ergo_storage::index::run::RunWriter;
+
+    let dir = tempfile::tempdir()?;
+    let mut window = Window::new(Tip::default(), usize::MAX);
+    for block in &blocks()[..2] {
+        window.apply(&Empty, &GENESIS, block.source())?;
+    }
+    let first = window.layers()[0].as_ref();
+    let second = window.layers()[1].as_ref();
+    let span = first.span().join(second.span())?;
+    let disk = Spill::append(None, Some(dir.path()), Tip::default(), [first].into_iter())?;
+    let tail = || merge::ordered([second].into_iter());
+    let path = dir.path().join("mixed");
+    let mut run = RunWriter::create(&path, span)?;
+    merge::spilled(&mut run, disk.changes(1)?, tail(), true)?;
+    run.finish()?;
+    assert_eq!(
+        std::fs::read(path)?,
+        include_bytes!("../../../../test-vectors/storage-v1/run.idx").as_slice()
+    );
+
+    let mut run = RunWriter::create(&dir.path().join("duplicate"), span)?;
+    let duplicate = merge::ordered([first].into_iter());
+    let err = merge::spilled(&mut run, disk.changes(1)?, duplicate, true).unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("overwritten or deleted history key"));
+
+    let mut run = RunWriter::create(&dir.path().join("failed"), span)?;
+    let failed = disk
+        .changes(1)?
+        .chain([Err(std::io::Error::other("spill read"))]);
+    let err = merge::spilled(&mut run, failed, tail(), true).unwrap_err();
+    assert_eq!(err.to_string(), "spill read");
+    Ok(())
+}
+
+#[test]
+fn mixed_seal_preserves_the_split_on_failure_and_the_tail_on_success() -> Result<()> {
+    // Cover a two-directory seal and the same data sealed one group at
+    // a time. The latter must retain deletions that mask earlier rows.
+    retry_mixed_seal(true)?;
+    retry_mixed_seal(false)
+}
+
+fn retry_mixed_seal(batch: bool) -> Result<()> {
+    use ergo_storage::power::{Fault, Watch};
+
+    let a = tempfile::tempdir()?;
+    let b = tempfile::tempdir()?;
+    let mut ram = Index::open(a.path(), Anchor::default(), usize::MAX, |_| Ok(None))?;
+    let end = 2 * GROUP + 200;
+    let ids = fill(&mut ram, end, false)?;
+    let durable = anchor(end, &ids);
+    let applied = |h: u32| Ok(Some(ids[h as usize]));
+
+    // Spill halfway through the second directory. The resident layers
+    // include both the rest of that directory and the rollback window.
+    let split = GROUP + GROUP / 2;
+    let limit = ram
+        .window()
+        .layers()
+        .iter()
+        .take(split as usize - 1)
+        .map(|l| l.memory())
+        .sum();
+    let mut mixed = Index::open(b.path(), Anchor::default(), limit, |_| Ok(None))?;
+    assert_eq!(fill(&mut mixed, end, false)?, ids);
+    if !batch {
+        for index in [&mut ram, &mut mixed] {
+            assert_eq!(index.seal(durable, 200, false, applied)?, GROUP);
+        }
+    }
+    let pin = mixed.view();
+    let old = ram.view();
+    let spill = pin.spill.as_ref().unwrap();
+    assert_eq!(spill.tip().anchor.height, split);
+    let charge = mixed.window().memory();
+    let watch = Watch::start(b.path());
+    watch.fail(Fault::Write("MANIFEST.new", 0));
+    assert!(mixed.seal(durable, 200, batch, applied).is_err());
+    assert_eq!(watch.faults_left(), 0);
+    assert_eq!(mixed.window().memory(), charge);
+    assert!(std::sync::Arc::ptr_eq(
+        mixed.window().spill.as_ref().unwrap(),
+        spill
+    ));
+    mixed.recover(durable, 200, applied)?;
+    same_answers(&mixed.view(), &old)?;
+
+    for index in [&mut ram, &mut mixed] {
+        let expected = if batch { 2 * GROUP } else { GROUP };
+        assert_eq!(index.seal(durable, 200, batch, applied)?, expected);
+        assert_eq!(index.window().layers().len(), 200);
+        assert!(index.window().spill.is_none());
+    }
+    assert_eq!(mixed.window().memory(), ram.window().memory());
+    same_answers(&mixed.view(), &ram.view())?;
+    assert_eq!(
+        mixed.view().prefix().generation().unwrap().manifest().files,
+        ram.view().prefix().generation().unwrap().manifest().files
+    );
+    for index in [&mut ram, &mut mixed] {
+        index.rollback(anchor(2 * GROUP, &ids))?;
+        fill(index, end, true)?;
+    }
+    assert_ne!(mixed.view().tip(), pin.tip());
+    same_answers(&mixed.view(), &ram.view())?;
+    drop(mixed);
+    same_answers(&pin, &old)?;
+    // A pinned generation keeps the store lock even after its writer exits.
+    drop(pin);
+    let mut reopened = Index::open(b.path(), durable, limit, applied)?;
+    assert_eq!(reopened.view().tip().anchor, anchor(2 * GROUP, &ids));
+    fill(&mut reopened, end, true)?;
+    same_answers(&reopened.view(), &ram.view())
+}
+
+#[test]
 fn rollback_of_a_spilled_branch_preserves_old_views_and_removes_stale_rows() -> Result<()> {
     let a = tempfile::tempdir()?;
     let b = tempfile::tempdir()?;

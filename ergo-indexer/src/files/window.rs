@@ -47,7 +47,7 @@ impl Window {
         self
     }
 
-    fn resident_base(&self) -> Tip {
+    pub(super) fn resident_base(&self) -> Tip {
         self.spill.as_ref().map_or(self.base, |s| s.tip())
     }
 
@@ -102,25 +102,13 @@ impl Window {
 
     /// Keep a contiguous disk prefix followed by a resident tail. Commit
     /// the private batch before releasing any of its input layers.
-    fn spill(&mut self, n: usize, extra: Option<&Layer>) -> Result<()> {
-        let batch = self.layers.iter().take(n).map(Arc::as_ref).chain(extra);
+    fn spill(&mut self, extra: &Layer) -> Result<()> {
+        let batch = self.layers.iter().map(Arc::as_ref).chain([extra]);
         let spill = Spill::append(self.spill.as_deref(), self.dir.as_deref(), self.base, batch)?;
         self.spill = Some(spill);
-        for _ in 0..n {
-            self.remove_front();
-        }
-        Ok(())
-    }
-
-    /// When a seal spans both sources, give the run writer one sorted
-    /// stream up to the boundary. Leave any newer resident layers alone.
-    pub(super) fn prepare(&mut self, end: u32) -> Result<()> {
-        if let Some(spill) = &self.spill {
-            let n = end.saturating_sub(spill.tip().anchor.height) as usize;
-            if n > 0 {
-                self.spill(n, None)?;
-            }
-        }
+        self.layers.clear();
+        self.newest.clear();
+        self.bytes = 0;
         Ok(())
     }
 
@@ -131,7 +119,7 @@ impl Window {
         let layer = project(&Overlay { window: self, base }, self.tip(), genesis, source)?;
         let charge = layer.memory();
         if charge > self.limit.saturating_sub(self.bytes) {
-            return self.spill(self.layers.len(), Some(&layer));
+            return self.spill(&layer);
         }
         for k in layer.live.keys() {
             self.newest.insert(k.clone(), layer.tip.anchor.height);

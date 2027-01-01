@@ -6,6 +6,7 @@ use ergo_storage::index::run::{Record, Run, RunWriter};
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::io::Result;
+use std::iter::Peekable;
 use std::sync::Arc;
 
 fn history(tag: u8) -> bool {
@@ -41,11 +42,13 @@ fn emit(
     Ok(())
 }
 
+type LayerRow<'a> = (&'a [u8], usize, Option<&'a [u8]>);
+
 /// One head per height, never a second copy of the rows. For equal keys
 /// the layer ordinal breaks ties from oldest to newest.
 pub(super) fn ordered<'a>(
     layers: impl Iterator<Item = &'a Layer>,
-) -> impl Iterator<Item = (&'a [u8], usize, Option<&'a [u8]>)> {
+) -> impl Iterator<Item = LayerRow<'a>> {
     let mut streams: Vec<_> = layers
         .map(|b| {
             b.history
@@ -133,28 +136,57 @@ pub(super) fn runs(
     Ok(())
 }
 
-/// A spill is already sorted by key and then height. Reduce adjacent
-/// versions without materializing a whole layer during the seal.
-pub(super) fn spilled(
+/// Fold the newer resident versions into the result from older heights.
+/// A deletion can cancel a creation across the spill boundary, so only
+/// discard tombstones after both sources have been consumed for this key.
+fn finish_key<'a>(
+    writer: &mut RunWriter,
+    key: &[u8],
+    prior: Option<Option<&[u8]>>,
+    tail: &mut Peekable<impl Iterator<Item = LayerRow<'a>>>,
+    from_start: bool,
+) -> Result<()> {
+    let mut reduced = prior;
+    while let Some((_, _, value)) = tail.next_if(|(k, _, _)| *k == key) {
+        reduced = combine(key[0], reduced, value)?;
+    }
+    emit(writer, key, reduced, from_start)
+}
+
+/// Both streams are ordered by key and then height. Every spilled height
+/// precedes every resident height, including when a key spans both.
+pub(super) fn spilled<'a>(
     writer: &mut RunWriter,
     rows: impl Iterator<Item = Result<Record>>,
+    tail: impl Iterator<Item = LayerRow<'a>>,
     from_start: bool,
 ) -> Result<()> {
     let mut rows = rows.peekable();
+    let mut tail = tail.peekable();
     while let Some(row) = rows.next() {
         let Record { key, value } = row?;
         let tag = *key.first().ok_or_else(|| invalid("empty private key"))?;
+        while let Some(&(k, _, _)) = tail.peek() {
+            if k >= key.as_slice() {
+                break;
+            }
+            finish_key(writer, k, None, &mut tail, from_start)?;
+        }
         let mut reduced = combine(tag, None, value)?;
         while matches!(rows.peek(),Some(Ok(next)) if next.key==key) {
             let next = rows.next().expect("checked next key")?;
             reduced = combine(tag, reduced, next.value)?;
         }
-        emit(
+        finish_key(
             writer,
             &key,
             reduced.as_ref().map(|v| v.as_deref()),
+            &mut tail,
             from_start,
         )?;
+    }
+    while let Some(&(key, _, _)) = tail.peek() {
+        finish_key(writer, key, None, &mut tail, from_start)?;
     }
     Ok(())
 }

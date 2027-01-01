@@ -310,8 +310,11 @@ impl Index {
             .ok_or_else(|| invalid("missing index layer"))?;
         let mut m = self.prefix.successor(tip)?;
         m.check_anchor(durable, keep, &mut applied)?;
-        self.window.prepare(base + count)?;
+        // A seal may end inside the spill or cross into resident layers.
+        // Keep both sources intact until the manifest has been published.
         let spill = self.window.spill.as_deref();
+        let resident_base = self.window.resident_base().anchor.height;
+        let layers = self.window.layers();
         let n = m.directories().len();
         let mut span = None;
         for i in 0..(count / GROUP) as usize {
@@ -326,10 +329,10 @@ impl Index {
             let path = Temporary(self.files.temporary(slot));
             let mut writer = DirectoryWriter::create(&path.0, part)?;
             for height in before + 1..=end {
-                if let Some(spill) = spill {
+                if let Some(spill) = spill.filter(|_| height <= resident_base) {
                     writer.push(&spill.located(height)?.block)?;
                 } else {
-                    writer.push(&self.window.layers()[(height - base - 1) as usize].block)?;
+                    writer.push(&layers[(height - resident_base - 1) as usize].block)?;
                 }
             }
             let d = writer.finish()?;
@@ -339,7 +342,19 @@ impl Index {
         let path = Temporary(self.files.temporary(RUN_TEMP));
         let mut run = RunWriter::create(&path.0, span.ok_or_else(|| invalid("empty seal"))?)?;
         if let Some(spill) = spill {
-            merge::spilled(&mut run, spill.changes(base + count)?, base == 0)?;
+            let end = base + count;
+            let rows = spill.changes(end)?;
+            if end <= resident_base {
+                merge::spilled(&mut run, rows, std::iter::empty(), base == 0)?;
+            } else {
+                let tail = layers.iter().take((end - resident_base) as usize);
+                merge::spilled(
+                    &mut run,
+                    rows,
+                    merge::ordered(tail.map(Arc::as_ref)),
+                    base == 0,
+                )?;
+            }
         } else {
             let layers = self
                 .window
