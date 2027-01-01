@@ -119,24 +119,6 @@ pub struct RunHandle {
     /// is launched headless / backgrounded with stdio redirected,
     /// where console-signal delivery is unreliable.
     pub shutdown_notify: Arc<tokio::sync::Notify>,
-    /// See [`StopRequest::index_lost`].
-    pub(super) index_lost: Arc<AtomicBool>,
-}
-
-/// Lets a worker stop the node.
-#[derive(Clone, Default)]
-pub(super) struct StopRequest {
-    pub notify: Arc<tokio::sync::Notify>,
-    /// The index database is gone, so the clean stop ends with an error and a
-    /// service manager starts the node again.
-    pub index_lost: Arc<AtomicBool>,
-}
-
-impl StopRequest {
-    pub fn index_lost(&self) {
-        self.index_lost.store(true, Ordering::Release);
-        self.notify.notify_one();
-    }
 }
 
 impl RunHandle {
@@ -332,12 +314,7 @@ impl RunHandle {
         // Awaited shutdown releases the lock before returning, including on
         // a current-thread runtime where Drop supervision has not been polled.
         self.data_directory_lock.take();
-        let result = match loop_result {
-            Ok(()) if self.index_lost.load(Ordering::Acquire) => {
-                Err("the index database did not open again".into())
-            }
-            other => other,
-        };
+        let result = loop_result;
         let elapsed_ms = shutdown_started.elapsed().as_millis() as u64;
         match &result {
             Ok(()) => info!(elapsed_ms, "shutdown complete"),

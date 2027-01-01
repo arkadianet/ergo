@@ -52,7 +52,7 @@ use crate::genesis;
 use crate::peer_loop::{self, PeerEvent};
 
 use super::action_loop::action_loop;
-use super::handle::{RunHandle, StopRequest};
+use super::handle::RunHandle;
 use super::identity::validate_runtime_mode_support;
 use super::peer_actions::try_dial_peers;
 use super::state::{NodeState, PeerRegistry};
@@ -277,8 +277,10 @@ pub async fn run_inner(config: NodeConfig) -> Result<RunHandle, NodeError> {
     // incompatible on-disk schemas), which the bare `state_type`
     // comparison would have let through.
     let want_sentinel = expected_sentinel(&config);
+    let mut index_plan = super::index_upgrade::Plan::for_node(&config, want_sentinel);
     let mut at_tip = false;
-    let block_plan = super::block_upgrade::preflight(&db_path)?;
+    let block_plan =
+        super::block_upgrade::preflight(&db_path, &data_directory_lock, &mut index_plan).await?;
     if db_path.exists() {
         let found = open_state(&db_path, "peek_state_type", || StateStore::peek(&db_path))?;
         at_tip = starts_at_tip(found.last_block_unix_ms, crate::snapshot::unix_now_ms());
@@ -302,7 +304,8 @@ pub async fn run_inner(config: NodeConfig) -> Result<RunHandle, NodeError> {
     // starting any format migration.
     let block_plan = match block_plan {
         Some(plan) => plan,
-        None => super::block_upgrade::preflight(&db_path)?
+        None => super::block_upgrade::preflight(&db_path, &data_directory_lock, &mut index_plan)
+            .await?
             .ok_or("state still needs recovery before checking upgrade space")?,
     };
     // Mode 5 (Digest Verifier) backend selection. The digest store has
@@ -340,7 +343,7 @@ pub async fn run_inner(config: NodeConfig) -> Result<RunHandle, NodeError> {
     info!(
         at_tip,
         state_redb_cache_bytes,
-        indexer_redb_cache_bytes = if config.indexer_config.enabled {
+        index_layer_bytes = if config.indexer_config.enabled {
             config.redb_cache_budgets.indexer.bytes(at_tip)
         } else {
             0
@@ -356,8 +359,12 @@ pub async fn run_inner(config: NodeConfig) -> Result<RunHandle, NodeError> {
         config.utxo_bootstrap,
     );
     if is_mode_5 {
-        let mut store =
-            super::block_upgrade::open(&db_path, &data_directory_lock, block_plan, || {
+        let mut store = super::block_upgrade::open(
+            &db_path,
+            &data_directory_lock,
+            block_plan,
+            index_plan,
+            || {
                 open_state(&db_path, "open_digest_state", || {
                     ergo_state::DigestStateStore::open_with_redb_cache(
                         &db_path,
@@ -368,8 +375,9 @@ pub async fn run_inner(config: NodeConfig) -> Result<RunHandle, NodeError> {
                         state_redb_cache_bytes,
                     )
                 })
-            })
-            .await?;
+            },
+        )
+        .await?;
         store.set_keep_versions(config.keep_versions);
         info!(
             path = %db_path.display(),
@@ -403,17 +411,23 @@ pub async fn run_inner(config: NodeConfig) -> Result<RunHandle, NodeError> {
 
     // The node hosts no wallet: opening never creates or migrates wallet
     // tables; a legacy wallet's rows are read only by the handoff.
-    let mut store = super::block_upgrade::open(&db_path, &data_directory_lock, block_plan, || {
-        open_state(&db_path, "open_state", || {
-            StateStore::open_with_cache_budgets_launch_voting_without_wallet(
-                &db_path,
-                cache_bytes,
-                state_redb_cache_bytes,
-                launch_parameters.clone(),
-                config.chain_spec.voting,
-            )
-        })
-    })
+    let mut store = super::block_upgrade::open(
+        &db_path,
+        &data_directory_lock,
+        block_plan,
+        index_plan,
+        || {
+            open_state(&db_path, "open_state", || {
+                StateStore::open_with_cache_budgets_launch_voting_without_wallet(
+                    &db_path,
+                    cache_bytes,
+                    state_redb_cache_bytes,
+                    launch_parameters.clone(),
+                    config.chain_spec.voting,
+                )
+            })
+        },
+    )
     .await?;
     if let Some(cap) = config.devnet_max_block_cost {
         let genesis = store
@@ -794,13 +808,9 @@ async fn run_inner_with_backend(
 
     // Phase 2: sync coordinator/executor, IBD/persist pipeline, indexer,
     // shadow validation, hydrate/recover, NiPoPoW resume classification.
-    let stop = StopRequest {
-        notify: Arc::clone(&shutdown_notify),
-        ..Default::default()
-    };
     let block_upgrade =
         super::block_upgrade::Worker::start(&store, &db_path, &data_directory_lock)?;
-    let sync = sync_setup::setup(&config, &mut store, boot_sentinel, at_tip, &stop)?;
+    let sync = sync_setup::setup(&config, &mut store, boot_sentinel, at_tip)?;
     let coordinator = sync.coordinator;
     let executor = sync.executor;
 
@@ -1317,7 +1327,6 @@ async fn run_inner_with_backend(
         wallet_handoff_handle: Some(wallet_handoff_handle),
         mining_engine_cancel_tx,
         shutdown_notify,
-        index_lost: stop.index_lost,
     })
 }
 

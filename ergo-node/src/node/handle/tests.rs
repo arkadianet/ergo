@@ -92,20 +92,6 @@ async fn assert_released(address: SocketAddr, dropped: oneshot::Receiver<()>) {
 }
 
 #[tokio::test]
-async fn a_lost_index_ends_the_clean_shutdown_with_an_error() {
-    let directory = tempfile::tempdir().unwrap();
-    let handle = test_node(directory.path()).await;
-    let stop = StopRequest {
-        notify: handle.shutdown_notify.clone(),
-        index_lost: handle.index_lost.clone(),
-    };
-    stop.index_lost();
-    handle.shutdown_notify.notified().await;
-    let error = handle.shutdown().await.unwrap_err();
-    assert!(error.to_string().contains("index database"), "{error}");
-}
-
-#[tokio::test]
 async fn cancelling_api_drain_preserves_drop_cleanup_and_releases_socket() {
     let directory = tempfile::tempdir().unwrap();
     let mut handle = test_node(directory.path()).await;

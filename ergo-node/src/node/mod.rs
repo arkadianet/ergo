@@ -37,6 +37,7 @@ mod handle;
 mod heartbeat;
 pub mod identity;
 mod index_space;
+mod index_upgrade;
 pub(crate) mod legacy_wallet;
 mod memory_sampler;
 mod messaging;
