@@ -69,28 +69,39 @@ impl View {
     }
 
     pub fn numbers(&self, list: List, selection: Selection) -> Result<Numbers> {
-        self.page(list, selection, false, selection.after.is_some())
+        Ok(self
+            .page(list, selection, None, true, selection.after.is_some())?
+            .expect("unbounded history"))
     }
 
     /// A cursor is a global box number. Its first page also needs to
     /// collapse repeated token entries, before any cursor was supplied.
     pub fn cursor_numbers(&self, list: List, selection: Selection) -> Result<Numbers> {
-        self.page(list, selection, false, true)
+        Ok(self
+            .page(list, selection, None, true, true)?
+            .expect("unbounded cursor"))
     }
 
     pub fn unspent(&self, owner: BoxOwner, selection: Selection) -> Result<Numbers> {
-        self.page(List::Boxes(owner), selection, true, true)
+        Ok(self
+            .page(List::Boxes(owner), selection, Some(u64::MAX), true, true)?
+            .expect("unbounded live list"))
     }
 
-    fn page(
+    /// The scan budget applies to eligible entries in the live list.
+    /// Cursor pages need a lookahead to decide whether to return a key.
+    pub(super) fn page(
         &self,
         list: List,
         selection: Selection,
-        live: bool,
+        budget: Option<u64>,
+        lookahead: bool,
         distinct: bool,
-    ) -> Result<Numbers> {
+    ) -> Result<Option<Numbers>> {
+        let live = budget.is_some();
+        let mut scanned = 0u64;
         if selection.page.limit == 0 {
-            return Ok(Numbers::default());
+            return Ok(Some(Numbers::default()));
         }
         let bounds = selection.bounds(list.key(live));
         let mut page = Numbers::default();
@@ -103,6 +114,10 @@ impl View {
             List::Boxes(_) => self.tip().next_box,
         };
         let mut add = |key: &[u8], value: &[u8]| -> Result<bool> {
+            scanned += 1;
+            if budget.is_some_and(|b| scanned > b) {
+                return Ok(false);
+            }
             if key.len() != 41 + usize::from(tokens)
                 || !value.is_empty()
                 || (tokens && key[41] == u8::MAX)
@@ -126,6 +141,9 @@ impl View {
                 return Ok(false);
             } else {
                 page.rows.push(n);
+                if !lookahead && page.rows.len() == selection.page.limit as usize {
+                    return Ok(false);
+                }
             }
             Ok(true)
         };
@@ -143,6 +161,6 @@ impl View {
                 &mut add,
             )?;
         }
-        Ok(page)
+        Ok(budget.is_none_or(|b| scanned <= b).then_some(page))
     }
 }

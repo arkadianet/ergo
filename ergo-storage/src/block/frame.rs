@@ -332,6 +332,23 @@ pub struct Frame {
     payload: Vec<u8>,
 }
 
+/// A range query always checks the frame CRC and part descriptors.
+/// It can omit decompression when none of the requested bytes are here.
+#[derive(Debug)]
+pub enum ReadFrame {
+    Parts(Vec<Part>),
+    Decoded(Frame),
+}
+
+impl ReadFrame {
+    pub fn parts(&self) -> &[Part] {
+        match self {
+            Self::Parts(p) => p,
+            Self::Decoded(f) => f.parts(),
+        }
+    }
+}
+
 impl Frame {
     /// Given at least the first `HEADER` bytes, determine the bounded read
     /// length. Full decoding still checks the CRC and all part descriptors.
@@ -375,7 +392,22 @@ impl<'a> Decoder<'a> {
     /// Decode exactly one frame. For read-back, backup and repair, also
     /// compare the whole encoded frame with its independently stored hash.
     pub fn decode(&mut self, stream: Stream, bytes: &[u8]) -> Result<Frame> {
+        let ReadFrame::Decoded(frame) = self.select(stream, bytes, |_| true)? else {
+            unreachable!("unconditional frame read")
+        };
+        Ok(frame)
+    }
+
+    pub(super) fn select(
+        &mut self,
+        stream: Stream,
+        bytes: &[u8],
+        needed: impl FnOnce(&[Part]) -> bool,
+    ) -> Result<ReadFrame> {
         let (h, parts, stored) = Self::checked(stream, bytes)?;
+        if !needed(&parts) {
+            return Ok(ReadFrame::Parts(parts));
+        }
         let payload = if h.codec == 0 {
             stored.to_vec()
         } else {
@@ -384,7 +416,7 @@ impl<'a> Decoder<'a> {
         if crc32fast::hash(&payload) != h.payload_crc {
             return Err(invalid("decoded block frame CRC mismatch"));
         }
-        Ok(Frame { parts, payload })
+        Ok(ReadFrame::Decoded(Frame { parts, payload }))
     }
 
     fn checked(stream: Stream, bytes: &[u8]) -> Result<(Header, Vec<Part>, &[u8])> {

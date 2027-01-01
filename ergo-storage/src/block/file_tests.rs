@@ -228,3 +228,32 @@ fn a_failed_prefix_write_does_not_reserve_the_number() -> Result<()> {
     drop(file);
     Ok(())
 }
+
+#[test]
+fn selecting_by_part_checks_the_crc_before_omitting_decompression() -> Result<()> {
+    let root = tempdir()?;
+    let dict = dict();
+    let mut decoder = Decoder::new(&dict)?;
+    let mut w = ActiveFile::create(root.path(), STORE, 1, Stream::Proof, &dict)?;
+    let packed = frame(&dict, 7);
+    let location = w.append(&packed)?.unwrap();
+    w.sync()?;
+    let r = w.reader();
+    let info = w.info();
+    let skipped = r.read_if(info, location, &mut decoder, |p| p[0].section.height == 8)?;
+    assert_eq!(skipped.parts()[0].section.height, 7);
+    assert!(matches!(skipped, ReadFrame::Parts(_)));
+    let kept = r.read_if(info, location, &mut decoder, |p| p[0].section.height == 7)?;
+    let ReadFrame::Decoded(data) = kept else {
+        panic!("needed frame")
+    };
+    assert_eq!(data.pieces().next().unwrap().1, [7u8; 5010]);
+    let path = r.path();
+    let file = std::fs::OpenOptions::new().write(true).open(path)?;
+    let last = u64::from(location.offset + location.length - 1);
+    crate::fs::write_all_at(&file, path, &[packed.bytes.last().unwrap() ^ 1], last)?;
+    assert!(r
+        .read_if(info, location, &mut decoder, |_| panic!("unchecked table"))
+        .is_err());
+    Ok(())
+}

@@ -1,4 +1,3 @@
-use super::read::Request;
 use super::*;
 use crate::header_store::HeaderSectionTables;
 use crate::store::{sections, MINIMAL_FULL_BLOCK_HEIGHT_KEY, SECTION_HEIGHT_INDEX};
@@ -69,6 +68,43 @@ fn one_snapshot_resolves_ranges_across_frames_by_height_and_by_id() -> Result<()
         for tx in [&current, &after] {
             let ids = [first.id, body.id, extension.id, proof.id, body.id, [55; 32]];
             let sections = sections::open_with(tx, Some(&files))?;
+            use crate::store::TransactionRead;
+            let range = |r| TransactionRead {
+                id: body.id,
+                height: 2,
+                range: Some(r),
+            };
+            let legacy = TransactionRead {
+                id: [67; 32],
+                height: 67,
+                range: None,
+            };
+            let result = sections.transactions(&[
+                range(65_529..131_087),
+                range(1..2),
+                range(70_000..70_000),
+                legacy,
+                range(65_529..131_087),
+            ])?;
+            assert_eq!(
+                result,
+                [
+                    Some(big[65_529..131_087].to_vec()),
+                    Some(vec![big[1]]),
+                    Some(vec![]),
+                    None,
+                    Some(big[65_529..131_087].to_vec())
+                ]
+            );
+            assert!(sections.transactions(&[range(200_123..200_124)]).is_err());
+            assert!(sections.transactions(&[range(200_124..200_124)]).is_err());
+            assert!(sections
+                .transactions(&[TransactionRead {
+                    id: extension.id,
+                    height: 2,
+                    range: Some(1..2)
+                }])
+                .is_err());
             assert!(sections.contains_all(&ids[..5])?);
             assert!(!sections.contains_all(&ids)?);
             for id in ids {
@@ -471,3 +507,43 @@ mod pruning;
 
 mod maintenance;
 mod recovery;
+
+#[test]
+fn grouped_ranges_respect_old_table_bytes_and_current_tombstones() -> Result<()> {
+    use crate::store::{sections::BLOCK_SECTIONS, TransactionRead};
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("state.redb");
+    let (db, files) = attach(&path);
+    let id = [4; 32];
+    let tx = crate::begin_write_qr(&db)?;
+    tx.open_table(BLOCK_SECTIONS)?
+        .insert(id.as_slice(), b"original".as_slice())?;
+    tx.open_table(SECTION_HEIGHT_INDEX)?
+        .insert(id.as_slice(), 9)?;
+    tx.commit()?;
+    let before = db.begin_read()?;
+    let old = sections::open_with(&before, Some(&files))?;
+    let range = |r| TransactionRead {
+        id,
+        height: 9,
+        range: r,
+    };
+    let requests = [range(Some(2..4)), range(None), range(Some(3..6))];
+    let original = [
+        Some(b"ig".to_vec()),
+        Some(b"original".to_vec()),
+        Some(b"gin".to_vec()),
+    ];
+    assert_eq!(old.transactions(&requests)?, original);
+    assert!(old.transactions(&[range(Some(1..15))]).is_err());
+    let tx = crate::begin_write_qr(&db)?;
+    BlockFiles::trim(&tx, 9..10, false)?;
+    tx.commit()?;
+    assert_eq!(old.transactions(&requests)?, original);
+    let now = db.begin_read()?;
+    assert_eq!(
+        sections::open_with(&now, Some(&files))?.transactions(&requests)?,
+        [None, None, None]
+    );
+    Ok(())
+}

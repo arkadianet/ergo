@@ -117,14 +117,25 @@ async fn new_files_are_private_and_existing_ones_keep_their_mode() {
     let start = || async {
         let mut config = make_test_config(dir.clone());
         config.indexer_config.enabled = true;
-        spawn_node(config).await.shutdown().await.unwrap()
+        let handle = spawn_node(config).await;
+        // The file index opens on its own worker after block recovery.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !dir.join("indexer.redb.files/LOCK").is_file() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("worker created its private index");
+        handle.shutdown().await.unwrap()
     };
     start().await;
     assert_eq!(mode(&dir), 0o700);
+    assert_eq!(mode(&dir.join("indexer.redb.files")), 0o700);
+    assert!(!dir.join("indexer.redb").exists());
     let names = [
         "state.redb",
         "peers.redb",
-        "indexer.redb",
+        "indexer.redb.files/LOCK",
         "webhooks.redb",
         ".ergo-node.lock",
     ];
@@ -135,11 +146,13 @@ async fn new_files_are_private_and_existing_ones_keep_their_mode() {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
     };
     chmod(&dir, 0o755);
+    chmod(&dir.join("indexer.redb.files"), 0o750);
     for name in names.iter().filter(|name| **name != "webhooks.redb") {
         chmod(&dir.join(name), 0o644);
     }
     start().await;
     assert_eq!(mode(&dir), 0o755);
+    assert_eq!(mode(&dir.join("indexer.redb.files")), 0o750);
     for name in names.iter().filter(|name| **name != "webhooks.redb") {
         assert_eq!(mode(&dir.join(name)), 0o644, "{name}");
     }

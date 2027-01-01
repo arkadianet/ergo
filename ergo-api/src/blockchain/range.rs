@@ -30,9 +30,7 @@ fn render_transaction_range(state: &BlockchainState, q: PagedQuery) -> Response 
     };
     let txs = match state.indexer.txs_latest_paged(page) {
         Ok(value) => value,
-        Err(error) => {
-            return crate::blockchain::internal_error(&format!("indexer read failed: {error}"))
-        }
+        Err(error) => return super::index_error(&error),
     };
     let ids: Vec<String> = txs.iter().map(|tx| hex::encode(tx.id.as_bytes())).collect();
     Json(ids).into_response()
@@ -59,9 +57,7 @@ fn render_box_range(state: &BlockchainState, q: PagedQuery) -> Response {
     };
     let boxes = match state.indexer.boxes_latest_paged(page) {
         Ok(value) => value,
-        Err(error) => {
-            return crate::blockchain::internal_error(&format!("indexer read failed: {error}"))
-        }
+        Err(error) => return super::index_error(&error),
     };
     let ids: Result<Vec<String>, String> = boxes
         .iter()

@@ -98,7 +98,7 @@ pub async fn box_by_id_handler(
     match state.indexer.box_by_id(&box_id) {
         Ok(Some(b)) => render_indexed_box(state.network, &b),
         Ok(None) => not_found("box not found"),
-        Err(error) => internal_error(&format!("indexer read failed: {error}")),
+        Err(error) => super::index_error(&error),
     }
 }
 
@@ -114,7 +114,7 @@ pub async fn box_by_index_handler(
     match state.indexer.box_by_global_index(n as u64) {
         Ok(Some(b)) => render_indexed_box(state.network, &b),
         Ok(None) => not_found("box not found"),
-        Err(error) => internal_error(&format!("indexer read failed: {error}")),
+        Err(error) => super::index_error(&error),
     }
 }
 

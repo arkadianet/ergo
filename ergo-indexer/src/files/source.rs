@@ -5,7 +5,10 @@ use ergo_ser::{
     header::read_header,
     modifier_id::{compute_section_id, TYPE_BLOCK_TRANSACTIONS},
 };
-use ergo_state::{reader::ChainStoreReader, store::CommittedSnapshot};
+use ergo_state::{
+    reader::ChainStoreReader,
+    store::{CommittedSnapshot, TransactionRead},
+};
 use ergo_storage::hash;
 use std::io::{Error, Result};
 
@@ -23,6 +26,11 @@ pub trait Snapshot {
     fn applied(&self, height: u32) -> Result<Option<Id>>;
     /// Also usable on displaced blocks while observing rollback.
     fn block(&self, at: Anchor) -> Result<Wire>;
+
+    /// Read a bounded group when catching up outside the direct feed.
+    fn blocks(&self, at: &[Anchor]) -> Result<Vec<Wire>> {
+        at.iter().map(|&a| self.block(a)).collect()
+    }
 
     /// A reader over a legacy store can coalesce work by block.
     /// A file-backed store can resolve the same requests by frame.
@@ -83,6 +91,35 @@ impl Chain {
         Ok(chain)
     }
 
+    fn header(&self, at: Anchor) -> Result<(Vec<u8>, Id)> {
+        let header = self
+            .state()?
+            .get_header_bytes(&at.head)
+            .map_err(Error::other)?
+            .ok_or_else(|| invalid("missing applied block header"))?;
+        let id = transactions_id(&header, at)?;
+        Ok((header, id))
+    }
+
+    fn read(&self, requests: &[TransactionRead]) -> Result<Vec<Vec<u8>>> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.state()?
+            .read_transactions(requests)
+            .map_err(Error::other)?
+            .into_iter()
+            .map(|bytes| {
+                bytes.ok_or_else(|| {
+                    Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "missing applied transactions section",
+                    )
+                })
+            })
+            .collect()
+    }
+
     pub fn state(&self) -> Result<&CommittedSnapshot> {
         self.view
             .as_ref()
@@ -121,20 +158,50 @@ impl Snapshot for Chain {
     }
 
     fn block(&self, at: Anchor) -> Result<Wire> {
-        let view = self.state()?;
-        let header = view
-            .get_header_bytes(&at.head)
-            .map_err(Error::other)?
-            .ok_or_else(|| invalid("missing applied block header"))?;
-        let id = transactions_id(&header, at)?;
-        let transactions = view
-            .block_section(&id)
-            .map_err(Error::other)?
-            .ok_or_else(|| invalid("missing applied transactions section"))?;
-        Ok(Wire {
-            header,
-            transactions,
-        })
+        self.blocks(&[at])?
+            .pop()
+            .ok_or_else(|| invalid("missing grouped transaction result"))
+    }
+
+    fn blocks(&self, anchors: &[Anchor]) -> Result<Vec<Wire>> {
+        let mut headers = Vec::with_capacity(anchors.len());
+        let mut requests = Vec::with_capacity(anchors.len());
+        for &at in anchors {
+            let (header, id) = self.header(at)?;
+            headers.push(header);
+            requests.push(TransactionRead {
+                id,
+                height: at.height,
+                range: None,
+            });
+        }
+        let transactions = self.read(&requests)?;
+        Ok(headers
+            .into_iter()
+            .zip(transactions)
+            .map(|(header, transactions)| Wire {
+                header,
+                transactions,
+            })
+            .collect())
+    }
+
+    fn pieces(&self, ranges: &[Piece]) -> Result<Vec<Vec<u8>>> {
+        let mut ids = std::collections::BTreeMap::new();
+        let mut requests = Vec::with_capacity(ranges.len());
+        for r in ranges {
+            let height = r.block.height;
+            let id = match ids.entry((height, r.block.head)) {
+                std::collections::btree_map::Entry::Occupied(e) => *e.get(),
+                std::collections::btree_map::Entry::Vacant(e) => *e.insert(self.header(r.block)?.1),
+            };
+            requests.push(TransactionRead {
+                id,
+                height,
+                range: Some(r.bytes.clone()),
+            });
+        }
+        self.read(&requests)
     }
 }
 

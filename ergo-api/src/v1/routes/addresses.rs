@@ -14,7 +14,7 @@ use super::dto::{address_tx_summary_from_indexed, Collection, V1Asset, V1Balance
 use super::extract::V1Query;
 use super::{index_from_cursor, index_page, parse_direction, V1State};
 use crate::blockchain::{
-    build_indexed_tx_response, script_key, unconfirmed_balance_for_tree, BalanceInfoEntry,
+    build_indexed_tx_responses, script_key, unconfirmed_balance_for_tree, BalanceInfoEntry,
 };
 use crate::v1::blocking::ReadLane;
 use crate::v1::cursor::clamp_limit;
@@ -194,20 +194,11 @@ pub async fn transactions(
                 }
             }
             let bstate = state.blockchain_state(&idx);
-            let built: Result<Vec<_>, String> = part
-                .rows
-                .iter()
-                .map(|tx| build_indexed_tx_response(&bstate, tx))
-                .collect();
-            let resps = match built {
+            let resps = match build_indexed_tx_responses(&bstate, &part.rows)
+                .collect::<Result<Vec<_>, _>>()
+            {
                 Ok(v) => v,
-                Err(d) => {
-                    return v1_error(
-                        Reason::InternalError,
-                        "failed to assemble the address transaction summary",
-                        d,
-                    )
-                }
+                Err(error) => return crate::v1::routes::indexer_read_failed(error),
             };
             let items: Vec<_> = resps.iter().map(address_tx_summary_from_indexed).collect();
             let page = index_page(limit, part.next);

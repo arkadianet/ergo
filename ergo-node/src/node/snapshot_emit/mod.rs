@@ -401,7 +401,7 @@ pub(super) fn publish_snapshot(state: &mut NodeState, now: Instant) {
             cs_best_header_height,
         );
         let indexer_status = state.indexer_handle.as_ref().map(|h| {
-            use ergo_indexer::{IndexerQuery, IndexerStatus};
+            use ergo_indexer::IndexerStatus;
             match h.status() {
                 IndexerStatus::Migrating => ("migrating".to_string(), None),
                 IndexerStatus::Syncing => ("syncing".to_string(), None),

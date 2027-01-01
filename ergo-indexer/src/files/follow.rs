@@ -49,7 +49,15 @@ impl Publication {
         Ok(Some(view))
     }
 
-    fn replace(&self, height: u32, view: Option<View>) {
+    pub(super) fn available(&self) -> bool {
+        self.0
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .view
+            .is_some()
+    }
+
+    pub(super) fn replace(&self, height: u32, view: Option<View>) {
         let next = Published {
             height,
             view: view.map(Arc::new),
@@ -76,7 +84,7 @@ pub struct Follower {
     genesis: Vec<Id>,
     keep: u32,
     feed: Feed,
-    publication: Publication,
+    pub(super) publication: Publication,
     merge: Option<JoinHandle<Result<Merged>>>,
     stop: Arc<AtomicBool>,
     retry: bool,
@@ -202,20 +210,45 @@ impl Follower {
 
         let target = snapshot.tip().height;
         let highest = target.max(snapshot.headers());
-        while self.tip().height < target && report.applied < budget {
-            let height = self.tip().height + 1;
+        let mut pending = std::collections::VecDeque::new();
+        let last = target.min(self.tip().height.saturating_add(budget));
+        let anchor = |height| -> Result<Anchor> {
             let head = snapshot
                 .applied(height)?
                 .ok_or_else(|| invalid("missing applied block ID"))?;
-            let at = Anchor { height, head };
-            let block = match self.feed.take(at) {
-                Some(bytes) => bytes,
-                None => {
-                    self.feed.read_store();
-                    snapshot.block(at)?
+            Ok(Anchor { height, head })
+        };
+        while self.tip().height < last {
+            let height = self.tip().height + 1;
+            if pending.is_empty() {
+                let first = anchor(height)?;
+                if let Some(bytes) = self.feed.take(first) {
+                    pending.push_back((first, bytes));
+                } else {
+                    // Keep fallback memory bounded independently of the step
+                    // budget and never bypass an already queued applied block.
+                    let stop = self
+                        .feed
+                        .next_height()
+                        .map_or(last, |n| last.min(n.saturating_sub(1)));
+                    let mut group = vec![first];
+                    if stop > height {
+                        for h in height + 1..=stop.min(height.saturating_add(31)) {
+                            group.push(anchor(h)?);
+                        }
+                    }
+                    let blocks = snapshot.blocks(&group)?;
+                    if blocks.len() != group.len() {
+                        return Err(invalid("incomplete applied block group"));
+                    }
+                    for _ in &group {
+                        self.feed.read_store();
+                    }
+                    pending.extend(group.into_iter().zip(blocks));
                 }
-            };
-            if hash(&block.header) != head {
+            }
+            let (at, block) = pending.pop_front().expect("nonempty group");
+            if at.height != height || hash(&block.header) != at.head {
                 return Err(invalid("index input disagrees with committed branch"));
             }
             let parent = self.tip();
@@ -308,7 +341,7 @@ impl Follower {
         crate::task::IndexerWorker::spawn(cancel, move |stop| self.run(reader, stop, idle))
     }
 
-    fn run(mut self, reader: ChainStoreReader, cancel: Arc<AtomicBool>, idle: Duration) {
+    pub(super) fn run(mut self, reader: ChainStoreReader, cancel: Arc<AtomicBool>, idle: Duration) {
         self.feed.listen();
         let wait = idle.clamp(Duration::from_millis(50), Duration::from_secs(1));
         while !cancel.load(Ordering::Acquire) {

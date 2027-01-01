@@ -1,6 +1,7 @@
 use super::*;
 use ergo_indexer_types::PROTOCOL_GENESIS_BOX_IDS_MAINNET as GENESIS;
 
+#[derive(Clone)]
 struct Fixture {
     header: Vec<u8>,
     transactions: Vec<u8>,

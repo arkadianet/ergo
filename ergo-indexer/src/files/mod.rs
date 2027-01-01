@@ -11,11 +11,14 @@ mod lists;
 mod live;
 mod lookup;
 mod merge;
+mod query;
 mod records;
 pub mod rows;
 mod seal;
+mod service;
 mod source;
 mod spill;
+mod transactions;
 mod window;
 
 pub use ergo_storage::index::Anchor;
@@ -27,7 +30,9 @@ pub use feed::{Feed, FeedCounts, Wire};
 pub use follow::{Follower, Publication, Step};
 pub use lists::{List, Numbers, Selection};
 pub use lookup::{Body, InputLocation, Lookup, OutputLocation, TransactionLocation};
+pub use query::Queries;
 pub use seal::{Index, Merge, Merged, Prefix, View};
+pub use service::Service;
 pub use source::{Chain, Offline, Piece, Snapshot};
 pub use window::Window;
 

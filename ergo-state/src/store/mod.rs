@@ -543,6 +543,7 @@ mod open;
 mod popow_cache;
 mod rebuild;
 mod reorg;
+pub use sections::TransactionRead;
 mod snapshot;
 mod test_support;
 pub(crate) mod undo;
