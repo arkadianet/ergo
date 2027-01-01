@@ -41,6 +41,22 @@ fn independent_examples_match_every_byte_and_every_lookup() -> Result<()> {
             Ok(())
         })?;
         assert_eq!(run.records_from(&[])?.collect::<Result<Vec<_>>>()?, all);
+        let n = all.len() as u64;
+        for range in [0..n, 0..0, n..n, n / 3..n - n / 4, 1..n] {
+            let mut expected = all[range.start as usize..range.end as usize].to_vec();
+            assert_eq!(
+                run.ranks(range.clone(), false)?
+                    .collect::<Result<Vec<_>>>()?,
+                expected
+            );
+            expected.reverse();
+            assert_eq!(
+                run.ranks(range, true)?.collect::<Result<Vec<_>>>()?,
+                expected
+            );
+        }
+        assert!(run.ranks(0..n + 1, false).is_err());
+        assert!(run.ranks(n..0, true).is_err());
         let tmp = tempdir()?;
         let path = tmp.path().join("file");
         let mut writer = RunWriter::create(&path, run.header().span)?;
@@ -125,6 +141,17 @@ fn multilevel_ranks_and_boundaries_match_an_ordered_map() -> Result<()> {
     })?;
     assert!(expected.next().is_none());
     assert_eq!(run.records_from(&[])?.count(), map.len());
+    for desc in [false, true] {
+        let mut expected: Vec<_> = map.iter().skip(155).take(5611).collect();
+        if desc {
+            expected.reverse();
+        }
+        let got = run.ranks(155..5766, desc)?.collect::<Result<Vec<_>>>()?;
+        assert_eq!(got.len(), expected.len());
+        for (row, (k, v)) in got.iter().zip(expected) {
+            assert_eq!((&row.key, &row.value), (k, v));
+        }
+    }
     for (rank, (k, v)) in map.iter().enumerate().step_by(17) {
         assert_eq!(run.before(k)?, rank as u64);
         assert_eq!(run.get(k)?.unwrap().value, *v);

@@ -259,6 +259,23 @@ impl Run {
             .ok_or_else(|| invalid("missing entry at index rank"))
     }
 
+    /// Visit a bounded interval of physical ranks in either direction.
+    /// A deep offset descends through subtree counts, skipping both
+    /// earlier leaves and their overflow values.
+    pub fn ranks(&self, range: Range<u64>, descending: bool) -> Result<Ranked<'_>> {
+        if range.start > range.end || range.end > self.header().records {
+            return Err(invalid("rank interval outside sorted run"));
+        }
+        Ok(Ranked {
+            run: self,
+            range,
+            descending,
+            page: None,
+            queue: VecDeque::new(),
+            last: None,
+        })
+    }
+
     /// Seek once, then read successive leaf pages in physical order.
     pub fn records_from(&self, key: &[u8]) -> Result<Records<'_>> {
         let mut records = Records {
@@ -387,6 +404,79 @@ impl Iterator for Records<'_> {
         let result = self.read_one();
         if result.is_err() {
             self.remaining = 0;
+        }
+        Some(result)
+    }
+}
+
+/// One leaf of memory, even for a backwards scan over millions of rows.
+pub struct Ranked<'a> {
+    run: &'a Run,
+    range: Range<u64>,
+    descending: bool,
+    page: Option<Page>,
+    queue: VecDeque<(Vec<u8>, Value)>,
+    last: Option<Vec<u8>>,
+}
+
+impl Ranked<'_> {
+    fn read_one(&mut self) -> Result<Record> {
+        if self.queue.is_empty() {
+            let rank = if self.descending {
+                self.range.end - 1
+            } else {
+                self.range.start
+            };
+            let found = self
+                .run
+                .descend(Target::Rank(rank))?
+                .ok_or_else(|| invalid("missing sorted run leaf"))?;
+            let mut index = found.before;
+            let l = leaf(&found.page, found.index, self.run.pages(), |key, v| {
+                if self.range.contains(&index) {
+                    self.queue.push_back((key.to_vec(), v));
+                }
+                index = index
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("leaf rank overflow"))?;
+                Ok(())
+            })?;
+            found.check(&l)?;
+            self.page = Some(found.page);
+        }
+        let pair = if self.descending {
+            self.range.end -= 1;
+            self.queue.pop_back()
+        } else {
+            self.range.start += 1;
+            self.queue.pop_front()
+        };
+        let (key, value) = pair.ok_or_else(|| invalid("missing ranked entry"))?;
+        if self.last.as_ref().is_some_and(|last| {
+            if self.descending {
+                last <= &key
+            } else {
+                last >= &key
+            }
+        }) {
+            return Err(invalid("out-of-order ranked entries"));
+        }
+        self.last = Some(key.clone());
+        let value = value.load(&self.run.data, self.page.as_ref().expect("current leaf"))?;
+        Ok(Record { key, value })
+    }
+}
+
+impl Iterator for Ranked<'_> {
+    type Item = Result<Record>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.range.is_empty() {
+            return None;
+        }
+        let result = self.read_one();
+        if result.is_err() {
+            self.range.end = self.range.start;
         }
         Some(result)
     }

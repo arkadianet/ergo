@@ -8,7 +8,7 @@ use ergo_storage::{
 };
 use std::io::Result;
 
-fn fill(index: &mut Index, end: u32, fork: bool) -> Result<Vec<Id>> {
+pub(super) fn fill(index: &mut Index, end: u32, fork: bool) -> Result<Vec<Id>> {
     let mut heads = vec![index.window().tip().anchor.head];
     while index.window().tip().anchor.height < end {
         let tip = index.window().tip();
@@ -76,7 +76,7 @@ fn fill(index: &mut Index, end: u32, fork: bool) -> Result<Vec<Id>> {
     Ok(heads)
 }
 
-fn anchor(height: u32, ids: &[Id]) -> Anchor {
+pub(super) fn anchor(height: u32, ids: &[Id]) -> Anchor {
     Anchor {
         height,
         head: ids[height as usize],
