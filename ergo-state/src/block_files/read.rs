@@ -1,6 +1,6 @@
 use super::*;
 use crate::store::SECTION_HEIGHT_INDEX;
-use ergo_storage::block::{Assembly, Decoder};
+use ergo_storage::block::{Assembly, Decoder, Part};
 use std::ops::Range;
 
 #[derive(Debug, PartialEq)]
@@ -31,23 +31,51 @@ impl Request {
 }
 
 #[derive(Default)]
-struct Answer {
-    deleted: bool,
-    section: Option<Section>,
-    assembly: Option<Assembly>,
+enum Answer {
+    #[default]
+    Legacy,
+    Deleted,
+    Data(Section, Assembly),
+    Covered(Section, u32),
 }
 
 impl Answer {
-    fn finish(self) -> Result<Lookup> {
-        match (self.deleted, self.section, self.assembly) {
-            (true, None, None) => Ok(Lookup::Deleted),
-            (false, None, None) => Ok(Lookup::Legacy),
-            (false, Some(section), Some(assembly)) => {
-                Ok(Lookup::Stored(section, decode(assembly.finish())?))
-            }
-            _ => Err(bad("inconsistent section references")),
+    fn cover(&mut self, part: &Part) -> Result<()> {
+        match self {
+            Self::Legacy if part.offset == 0 && part.section.length <= 64 << 20 => {}
+            Self::Covered(section, end)
+                if *section == part.section && *end == part.offset && part.length != 0 => {}
+            _ => return Err(bad("inconsistent section coverage")),
+        }
+        // The part parser has already bounded the sum by section.length.
+        *self = Self::Covered(part.section, part.offset + part.length);
+        Ok(())
+    }
+
+    fn presence(self) -> Result<Option<bool>> {
+        match self {
+            Self::Deleted => Ok(Some(false)),
+            Self::Legacy => Ok(None),
+            Self::Covered(s, end) if end == s.length => Ok(Some(true)),
+            _ => Err(bad("incomplete section coverage")),
         }
     }
+
+    fn finish(self) -> Result<Lookup> {
+        match self {
+            Self::Deleted => Ok(Lookup::Deleted),
+            Self::Legacy => Ok(Lookup::Legacy),
+            Self::Data(section, assembly) => {
+                Ok(Lookup::Stored(section, decode(assembly.finish())?))
+            }
+            Self::Covered(..) => Err(bad("missing assembly")),
+        }
+    }
+}
+
+enum Mode {
+    Presence,
+    Data { verify: bool },
 }
 
 enum Source {
@@ -69,12 +97,28 @@ impl BlockFiles {
         queries: &[Request],
         verify: bool,
     ) -> Result<Vec<Lookup>> {
+        self.resolve(tx, queries, Mode::Data { verify })?
+            .into_iter()
+            .map(Answer::finish)
+            .collect()
+    }
+
+    /// None delegates to the legacy rows. A tombstone never does.
+    pub(crate) fn presence(&self, tx: &impl Tables, ids: &[Id]) -> Result<Vec<Option<bool>>> {
+        let requests: Vec<_> = ids.iter().copied().map(Request::whole).collect();
+        self.resolve(tx, &requests, Mode::Presence)?
+            .into_iter()
+            .map(Answer::presence)
+            .collect()
+    }
+
+    fn resolve(&self, tx: &impl Tables, queries: &[Request], mode: Mode) -> Result<Vec<Answer>> {
         let mut answers: Vec<_> = queries.iter().map(|_| Answer::default()).collect();
         let mut frames: BTreeMap<Location, Vec<(usize, Source)>> = BTreeMap::new();
         let mut rows = BTreeMap::new();
         for (i, q) in queries.iter().enumerate() {
             match catalog::by_id(tx, &q.id)? {
-                Some(ById::Deleted) => answers[i].deleted = true,
+                Some(ById::Deleted) => answers[i] = Answer::Deleted,
                 Some(ById::Present {
                     section,
                     frames: refs,
@@ -124,7 +168,13 @@ impl BlockFiles {
             }
         }
         if !frames.is_empty() {
-            let mut decoder = Decoder::new(&self.dictionary).at(&self.dir, "initialize decoder")?;
+            let mut decoder = match mode {
+                Mode::Presence => None,
+                Mode::Data { verify } => Some((
+                    Decoder::new(&self.dictionary).at(&self.dir, "initialize decoder")?,
+                    verify,
+                )),
+            };
             let mut file = None;
             for (at, targets) in frames {
                 if file.as_ref().is_none_or(|(num, _, _)| *num != at.number) {
@@ -135,10 +185,24 @@ impl BlockFiles {
                     ));
                 }
                 let (_, reader, info) = file.as_ref().unwrap();
-                let frame = reader
-                    .read(*info, at, &mut decoder, verify)
-                    .at(reader.path(), "read frame")?;
-                let parts = frame.parts();
+                let frame = match &mut decoder {
+                    Some((decoder, verify)) => Some(
+                        reader
+                            .read(*info, at, decoder, *verify)
+                            .at(reader.path(), "read frame")?,
+                    ),
+                    None => None,
+                };
+                let table;
+                let parts = match &frame {
+                    Some(frame) => frame.parts(),
+                    None => {
+                        table = reader
+                            .read_parts(*info, at)
+                            .at(reader.path(), "read frame table")?;
+                        &table
+                    }
+                };
                 let low = parts.iter().map(|p| p.section.height).min().unwrap();
                 let high = parts.iter().map(|p| p.section.height).max().unwrap();
                 for (i, source) in targets {
@@ -168,17 +232,26 @@ impl BlockFiles {
                         return Err(bad("block does not own requested section"));
                     }
                     let answer = &mut answers[i];
-                    if answer.assembly.is_none() {
+                    let Some(frame) = &frame else {
+                        answer.cover(found.expect("checked by source"))?;
+                        continue;
+                    };
+                    if matches!(answer, Answer::Legacy) {
                         let wanted = q.range.clone().unwrap_or(0..section.length);
                         // Neither the request nor an original length is used for
                         // preallocation. Assembly grows only as pieces arrive.
-                        answer.assembly = Some(decode(Assembly::new(section, wanted, 64 << 20))?);
-                        answer.section = Some(section);
+                        *answer = Answer::Data(
+                            section,
+                            decode(Assembly::new(section, wanted, 64 << 20))?,
+                        );
                     }
-                    decode(answer.assembly.as_mut().unwrap().add(&frame))?;
+                    let Answer::Data(_, assembly) = answer else {
+                        return Err(bad("inconsistent section references"));
+                    };
+                    decode(assembly.add(frame))?;
                 }
             }
         }
-        answers.into_iter().map(Answer::finish).collect()
+        Ok(answers)
     }
 }

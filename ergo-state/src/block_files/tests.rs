@@ -67,6 +67,13 @@ fn one_snapshot_resolves_ranges_across_frames_by_height_and_by_id() -> Result<()
             range: Some(65_529..131_087),
         };
         for tx in [&current, &after] {
+            let ids = [first.id, body.id, extension.id, proof.id, body.id, [55; 32]];
+            let sections = sections::open_with(tx, Some(&files))?;
+            assert!(sections.contains_all(&ids[..5])?);
+            assert!(!sections.contains_all(&ids)?);
+            for id in ids {
+                assert_eq!(sections.contains(&id)?, sections.get(&id)?.is_some());
+            }
             let results = files.read_many(
                 tx,
                 &[
@@ -151,6 +158,12 @@ fn rollback_respects_deletions_and_newer_bytes_in_shared_frames() -> Result<()> 
     assert_eq!(tables.get_block_section(&[1; 32])?, None);
     assert_eq!(tables.get_block_section(&[2; 32])?.unwrap(), b"replacement");
     assert_eq!(tables.get_block_section(&[3; 32])?.unwrap(), b"untouched");
+    for tx in [&old, &pinned, &db.begin_read()?] {
+        let view = sections::open_with(tx, Some(&files))?;
+        for id in [[1; 32], [2; 32], [3; 32], [4; 32]] {
+            assert_eq!(view.contains(&id)?, view.get(&id)?.is_some());
+        }
+    }
     assert_eq!(sections::modifier_type(&db.begin_read()?, &[1; 32])?, None);
     Ok(())
 }
@@ -272,5 +285,50 @@ fn offline_readers_require_the_catalog_and_leave_a_crash_tail_alone() -> Result<
     assert_eq!(snapshot.block_section(&id)?.unwrap(), b"file only");
     drop((snapshot, reader, bare, db));
     assert_eq!(std::fs::read(file).unwrap(), original);
+    Ok(())
+}
+
+#[test]
+fn presence_requires_complete_authenticated_coverage_without_decompression() -> Result<()> {
+    let dir = tempdir().unwrap();
+    let (db, files) = attach(&dir.path().join("state.redb"));
+    let body = vec![8; 160_000];
+    let large = section(13, 102, 1, &body);
+    let empty = section(14, 108, 1, b"");
+    apply(&db, &files, &[large, empty])?;
+    let tx = crate::begin_write_qr(&db)?;
+    files.rollback(&tx, 0)?;
+    assert_eq!(
+        files.presence(&tx, &[large.id, empty.id])?,
+        [Some(true), Some(true)]
+    );
+    let Some(ById::Present { section, frames }) = catalog::by_id(&tx, &large.id)? else {
+        panic!("missing displaced section")
+    };
+    assert_eq!(frames.len(), 3);
+    for missing in 0..frames.len() {
+        let mut refs = frames.clone();
+        refs.remove(missing);
+        catalog::put_id(
+            &tx,
+            &large.id,
+            &ById::Present {
+                section,
+                frames: refs,
+            },
+        )?;
+        assert!(files.presence(&tx, &[large.id]).is_err());
+    }
+    let mut refs = frames;
+    refs[0].hash[0] ^= 1;
+    catalog::put_id(
+        &tx,
+        &large.id,
+        &ById::Present {
+            section,
+            frames: refs,
+        },
+    )?;
+    assert!(files.presence(&tx, &[large.id]).is_err());
     Ok(())
 }

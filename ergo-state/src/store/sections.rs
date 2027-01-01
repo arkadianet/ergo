@@ -112,7 +112,32 @@ impl<Tx: Tables, T: ReadableTable<&'static [u8], &'static [u8]>> Sections<'_, Tx
     }
 
     pub(crate) fn contains(&self, id: &[u8; 32]) -> Result<bool, StateError> {
-        Ok(self.get(id)?.is_some())
+        self.contains_all(std::slice::from_ref(id))
+    }
+
+    pub(crate) fn contains_all(&self, ids: &[[u8; 32]]) -> Result<bool, StateError> {
+        let resolved = match self.files {
+            Some(files) => Some(files.presence(self.txn, ids)?),
+            None => {
+                crate::block_files::require_legacy(self.txn)?;
+                None
+            }
+        };
+        for (i, id) in ids.iter().enumerate() {
+            match resolved.as_ref().and_then(|r| r[i]) {
+                Some(true) => continue,
+                Some(false) => return Ok(false),
+                None => {
+                    let Some(legacy) = &self.legacy else {
+                        return Ok(false);
+                    };
+                    if legacy.get(id.as_slice())?.is_none() {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
     }
 }
 

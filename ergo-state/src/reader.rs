@@ -171,12 +171,7 @@ impl ChainStoreReader {
             Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
             Err(error) => return Err(error.into()),
         };
-        for id in ids {
-            if !table.contains(id)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        table.contains_all(ids)
     }
     /// Construct from an `Arc<Database>` shared with the owning
     /// [`crate::store::StateStore`]. Crate-private so external callers

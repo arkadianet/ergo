@@ -254,10 +254,10 @@ impl BlockFiles {
     pub(crate) fn hide(&self, tx: &WriteTransaction, id: &Id, legacy: bool) -> Result<bool> {
         match catalog::by_id(tx, id)? {
             Some(ById::Deleted) => return Ok(false),
-            None => match self.read(tx, id)? {
-                Lookup::Legacy => return Ok(legacy),
-                Lookup::Deleted => return Ok(false),
-                Lookup::Stored(..) => {}
+            None => match self.presence(tx, &[*id])?[0] {
+                None => return Ok(legacy),
+                Some(false) => return Ok(false),
+                Some(true) => {}
             },
             Some(ById::Present { .. }) => {}
         }
