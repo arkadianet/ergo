@@ -106,7 +106,7 @@ pub(super) struct Said {
     pub row: Option<TreeRow>,
     pub state: Option<(u32, [u8; 33])>,
     root_id: u64,
-    blocks: Promises,
+    pub(super) blocks: Promises,
 }
 
 /// Open the database as the next start does. A tree in the old table must be

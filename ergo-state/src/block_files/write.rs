@@ -75,11 +75,17 @@ impl Batch<'_> {
             if !self.writer.active.contains_key(&stream) {
                 self.create(tx, stream)?;
             }
+            #[cfg(test)]
+            let rollover = self.writer.rollover.take_if(|s| *s == stream).is_some();
+            #[cfg(not(test))]
+            let rollover = false;
             let active = self.writer.active.get_mut(&stream).expect("active file");
             let reader = active.reader();
-            if let Some(location) = active.append(packed).at(reader.path(), "append")? {
-                Self::save(tx, location.number, active.info())?;
-                return Ok(location);
+            if !rollover {
+                if let Some(location) = active.append(packed).at(reader.path(), "append")? {
+                    Self::save(tx, location.number, active.info())?;
+                    return Ok(location);
+                }
             }
             let full = self.writer.active.remove(&stream).expect("full file");
             let info = full.seal().at(reader.path(), "seal")?;

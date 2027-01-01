@@ -7,7 +7,8 @@ use std::collections::BTreeSet;
 
 #[derive(Default, Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Promises {
-    dir: String,
+    meta: Option<[u8; 58]>,
+    chain: BTreeMap<u64, Id>,
     files: BTreeMap<u64, [u8; 38]>,
     locations: BTreeSet<Location>,
     ids: BTreeMap<Id, Vec<Location>>,
@@ -17,6 +18,9 @@ pub(crate) struct Promises {
 
 #[derive(Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Observed {
+    pub chain: BTreeMap<u64, Id>,
+    pub sealed: usize,
+    pub displaced: BTreeSet<Id>,
     pub headers: BTreeSet<Id>,
     pub sections: BTreeMap<Id, Id>,
 }
@@ -27,7 +31,16 @@ impl Promises {
         let Some(store) = catalog::meta(tx)? else {
             return Ok(result);
         };
-        result.dir = format!("blocks-{}", hex::encode(store.id));
+        result.meta = Some(decode(store.encode())?);
+        if let Some(chain) = tx.table(crate::store::CHAIN_INDEX)? {
+            for row in chain.iter()? {
+                let (k, v) = row?;
+                result.chain.insert(
+                    k.value(),
+                    v.value().try_into().map_err(|_| bad("chain ID"))?,
+                );
+            }
+        }
         if let Some(headers) = tx.table(crate::store::HEADERS)? {
             for row in headers.iter()? {
                 result
@@ -45,10 +58,19 @@ impl Promises {
             }
         }
         if let Some(rows) = tx.table(catalog::FRAMES)? {
+            let mut previous = BTreeMap::new();
             for row in rows.iter()? {
                 let (k, v) = row?;
                 let row = decode(Applied::decode(k.value(), v.value()))?;
-                result.locations.insert(row.at);
+                if let Some((last, at)) = previous.insert(row.stream, (row.last, row.at)) {
+                    if last > row.first || at >= row.at {
+                        return Err(bad("applied intervals or file locations out of order"));
+                    }
+                }
+                let info = catalog::info(tx, row.at.number)?;
+                if info.stream != row.stream || !result.locations.insert(row.at) {
+                    return Err(bad("wrong or duplicate applied location"));
+                }
                 result.applied.insert(row.at, (row.first, row.last));
             }
         }
@@ -69,21 +91,61 @@ impl Promises {
 
     /// Verify the bytes promised by every row after every distinct cut.
     pub(crate) fn check(&self, root: &Path) -> Result<Observed> {
+        let Some(bytes) = self.meta else {
+            return Ok(Observed::default());
+        };
+        let meta = decode(Store::decode(&bytes))?;
+        let directory = root.join(format!("blocks-{}", hex::encode(meta.id)));
+        let mut infos = BTreeMap::new();
+        for (&number, bytes) in &self.files {
+            infos.insert(number, decode(FileInfo::decode(bytes))?);
+        }
+        let files = BlockFiles::recover(directory, meta, &infos)?;
+        if !infos.is_empty() && meta.dictionary != files.dictionary.hash() {
+            return Err(bad("wrong recovered dictionary"));
+        }
+        self.reconstruct(&files, &infos)
+    }
+
+    /// Compare the public section lookup with a physical reconstruction
+    /// once the entire database has been reopened, before writing again.
+    pub(crate) fn read_back(&self, store: &crate::store::StateStore) -> Result<()> {
+        if self.locations.is_empty() {
+            return Ok(());
+        }
+        let db = store.db_arc();
+        let files = of(&db).ok_or_else(|| bad("missing files on restart"))?;
+        let infos = file_table(&db.begin_read()?)?;
+        for (id, digest) in self.reconstruct(&files, &infos)?.sections {
+            let bytes = store
+                .get_block_section(&id)?
+                .ok_or_else(|| bad("missing section on restart"))?;
+            if hash(&bytes) != digest {
+                return Err(bad("wrong section on restart"));
+            }
+        }
+        Ok(())
+    }
+
+    fn reconstruct(&self, files: &BlockFiles, infos: &BTreeMap<u64, FileInfo>) -> Result<Observed> {
         let mut observed = Observed {
+            chain: self.chain.clone(),
             headers: self.headers.clone(),
+            displaced: self
+                .ids
+                .iter()
+                .filter_map(|(id, refs)| (!refs.is_empty()).then_some(*id))
+                .collect(),
             ..Default::default()
         };
-        if self.files.is_empty() && self.locations.is_empty() {
-            return Ok(observed);
-        }
-        let directory = root.join(&self.dir);
-        let dict = builtin()?;
-        let mut decoder = decode(Decoder::new(&dict))?;
+        let mut decoder = decode(Decoder::new(&files.dictionary))?;
         let mut readers = BTreeMap::new();
-        for (&number, bytes) in &self.files {
-            let info = decode(FileInfo::decode(bytes))?;
-            let f = decode(BlockFile::open(&directory, number, info.stream, &dict))?;
-            decode(f.check_recovered(info))?;
+        for (&number, &info) in infos {
+            let f = files.reader(number)?;
+            if let Some(seal) = info.seal {
+                decode(seal.verify(&decode(std::fs::File::open(f.path()))?))?;
+                observed.sealed += 1;
+            }
             readers.insert(number, (f, info));
         }
         // Reconstruct independently from the physical pieces. Each
@@ -123,4 +185,13 @@ impl Promises {
         }
         Ok(observed)
     }
+}
+
+/// Make the next frame enter the same seal-and-retry path as a full file.
+/// Tiny fixtures keep the exhaustive crash images small.
+pub(crate) fn rollover(db: &Database, stream: Stream) {
+    let files = of(db).unwrap();
+    let mut writer = files.lock().unwrap();
+    assert!(writer.active.contains_key(&stream));
+    writer.rollover = Some(stream);
 }

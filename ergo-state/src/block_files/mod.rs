@@ -81,6 +81,8 @@ struct Writer {
     /// Hold this through close and every read pinned to this store.
     claim: Option<std::fs::File>,
     active: BTreeMap<Stream, ActiveFile>,
+    #[cfg(test)]
+    rollover: Option<Stream>,
     stopped: Option<String>,
 }
 
@@ -224,20 +226,30 @@ impl BlockFiles {
         if existing.is_none() && dir.try_exists().at(&dir, "check")? {
             return Err(bad("block store name already exists"));
         }
-        let mut writer = Writer::default();
-        if dir.try_exists().at(&dir, "check directory")? {
-            writer.claim(&dir)?;
-        }
-        let dictionary = load_dictionary(&dir, &meta, &infos)?;
-        if existing.is_none() || meta.dictionary != dictionary.hash() {
-            meta.dictionary = dictionary.hash();
+        let files = Self::recover(dir, meta, &infos)?;
+        if existing.is_none() || meta.dictionary != files.dictionary.hash() {
+            meta.dictionary = files.dictionary.hash();
             let txn = crate::begin_write_qr(db)?;
             txn.open_table(STATE_META)?
                 .insert(META, decode(meta.encode())?.as_slice())?;
             txn.commit()?;
         }
+        let mut open = OPEN.write().unwrap_or_else(|e| e.into_inner());
+        open.retain(|(d, f)| d.strong_count() != 0 && f.strong_count() != 0);
+        open.push((Arc::downgrade(db), Arc::downgrade(&files)));
+        Ok(files)
+    }
+
+    /// Reopen precisely the files named by the recovered database. The
+    /// power-cut harness exercises this same path on each distinct image.
+    fn recover(dir: PathBuf, meta: Store, infos: &BTreeMap<u64, FileInfo>) -> Result<Arc<Self>> {
+        let mut writer = Writer::default();
+        if dir.try_exists().at(&dir, "check directory")? {
+            writer.claim(&dir)?;
+        }
+        let dictionary = load_dictionary(&dir, &meta, infos)?;
         let mut readers = BTreeMap::new();
-        for (&number, &info) in &infos {
+        for (&number, &info) in infos {
             if number == 0 || number >= meta.next {
                 return Err(bad("block file number outside reserved range"));
             }
@@ -269,11 +281,8 @@ impl BlockFiles {
             waiting: Mutex::default(),
         });
         if claimed {
-            files.remove_abandoned(&infos)?;
+            files.remove_abandoned(infos)?;
         }
-        let mut open = OPEN.write().unwrap_or_else(|e| e.into_inner());
-        open.retain(|(d, f)| d.strong_count() != 0 && f.strong_count() != 0);
-        open.push((Arc::downgrade(db), Arc::downgrade(&files)));
         Ok(files)
     }
 
