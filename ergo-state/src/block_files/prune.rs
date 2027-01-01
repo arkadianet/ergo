@@ -156,7 +156,8 @@ impl BlockFiles {
         let mut count = 0;
         let present = self.presence(tx, ids)?;
         for (id, file) in ids.iter().zip(present) {
-            let legacy = crate::store::sections::remove_legacy(tx, id)?;
+            let previous_source = self.previously_present(id)?;
+            let legacy = crate::store::sections::remove_legacy(tx, id)? || previous_source;
             count += u32::from(file.unwrap_or(legacy));
             let previous = tx
                 .open_table(crate::store::SECTION_HEIGHT_INDEX)?
@@ -165,7 +166,11 @@ impl BlockFiles {
             if previous.is_some_and(|h| h != 0 && h != height) {
                 return Err(bad("pruned section belongs to another height"));
             }
-            catalog::erase_id(tx, id)?;
+            if previous_source {
+                catalog::put_id(tx, id, &ById::Deleted)?;
+            } else {
+                catalog::erase_id(tx, id)?;
+            }
         }
         Ok(count)
     }
@@ -190,7 +195,9 @@ impl BlockFiles {
             if !range.contains(&h.value()) {
                 continue;
             }
-            if matches!(catalog::by_id(tx, id)?, Some(ById::Deleted)) {
+            if !self.previously_present(id)?
+                && matches!(catalog::by_id(tx, id)?, Some(ById::Deleted))
+            {
                 catalog::erase_id(tx, id)?;
                 if proof_only {
                     check.push(*id);

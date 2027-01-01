@@ -22,6 +22,7 @@ pub(crate) mod repair;
 #[cfg(test)]
 mod tests;
 pub(crate) use read::Lookup;
+pub mod upgrade;
 mod waiting;
 pub(crate) use waiting::{applied_inputs, Download, Downloads};
 mod write;
@@ -105,6 +106,7 @@ pub(crate) struct BlockFiles {
     waiting: Mutex<waiting::Waiting>,
     pins: Arc<Mutex<collect::Pins>>,
     repairs: Option<Mutex<recover::Repairs>>,
+    source: RwLock<Option<Arc<upgrade::Source>>>,
 }
 
 impl std::fmt::Debug for BlockFiles {
@@ -158,6 +160,9 @@ fn load_dictionary(
 /// A database handle on its own has no parent path. It cannot distinguish
 /// a missing section from a file-backed override or a deletion.
 pub(crate) fn require_legacy(tx: &impl Tables) -> Result<()> {
+    if upgrade::has_source(tx)? {
+        return Err(bad("section reader needs the previous block database"));
+    }
     if !prune::intervals(tx)?.is_empty() {
         return Err(bad("section reader needs the block removal intervals"));
     }
@@ -217,6 +222,7 @@ impl BlockFiles {
             waiting: Mutex::default(),
             pins: Arc::default(),
             repairs: None,
+            source: RwLock::new(upgrade::Source::open(tx, path)?),
         })))
     }
 
@@ -225,6 +231,7 @@ impl BlockFiles {
     pub(crate) fn attach(db: &Arc<Database>, path: &Path) -> Result<Arc<Self>> {
         let snapshot = db.begin_read()?;
         let existing = catalog::meta(&snapshot)?;
+        let source = upgrade::Source::open(&snapshot, path)?;
         let infos = file_table(&snapshot)?;
         drop(snapshot);
         let parent = path
@@ -244,6 +251,7 @@ impl BlockFiles {
             return Err(bad("block store name already exists"));
         }
         let files = Self::recover(dir, meta, &infos)?;
+        *files.source.write().unwrap_or_else(|e| e.into_inner()) = source;
         if existing.is_none() || meta.dictionary != files.dictionary.hash() {
             meta.dictionary = files.dictionary.hash();
             let txn = crate::begin_write_qr(db)?;
@@ -300,6 +308,7 @@ impl BlockFiles {
             waiting: Mutex::default(),
             pins: Arc::default(),
             repairs: Some(Mutex::default()),
+            source: RwLock::default(),
         });
         if claimed {
             files.remove_abandoned(infos)?;

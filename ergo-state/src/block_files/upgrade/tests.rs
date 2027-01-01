@@ -1,0 +1,213 @@
+use super::*;
+
+#[test]
+fn origin_requires_an_exact_record() {
+    let origin = Origin {
+        nonce: [7; 16],
+        store: [9; 16],
+        height: 12,
+        head: [3; 32],
+        sections: 17,
+    };
+    let mut bytes = origin.encode();
+    assert_eq!(Origin::parse(&bytes).unwrap(), origin);
+    for n in 0..bytes.len() {
+        bytes[n] ^= 1;
+        assert!(Origin::parse(&bytes).is_err());
+        bytes[n] ^= 1;
+        assert!(Origin::parse(&bytes[..n]).is_err());
+    }
+}
+
+use crate::store::{sections, SECTION_HEIGHT_INDEX};
+use ergo_storage::power::{Fault, Watch};
+
+const PAIR: TableDefinition<(), (u32, [u8; 32])> = TableDefinition::new("anchor");
+const NUMBERS: TableDefinition<u64, &[u8]> = TableDefinition::new("numbers");
+const OLD: Id = [7; 32];
+const PROOF: Id = [8; 32];
+const EXTRA: Id = [9; 32];
+
+fn seed(path: &Path) -> Result<()> {
+    let db = Database::create(path)?;
+    let tx = crate::begin_write_qr(&db)?;
+    tx.open_table(PAIR)?.insert((), (15, [2; 32]))?;
+    for n in [65536, 256, 11, 2, 1] {
+        tx.open_table(NUMBERS)?
+            .insert(n, n.to_le_bytes().as_slice())?;
+    }
+    for (id, kind, bytes) in [(OLD, 102, b"historical".as_slice()), (PROOF, 104, b"proof")] {
+        tx.open_table(SECTION_HEIGHT_INDEX)?
+            .insert(id.as_slice(), 1)?;
+        sections::publish(
+            &tx,
+            None,
+            [Input {
+                id,
+                kind,
+                height: 1,
+                bytes,
+            }],
+            true,
+            true,
+        )?;
+    }
+    sections::insert_untagged(&tx, &EXTRA, b"unattached")?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn assert_available(path: &Path, split: bool) -> Result<()> {
+    let db = Arc::new(Database::open(path)?);
+    let files = BlockFiles::attach(&db, path)?;
+    let read = db.begin_read()?;
+    assert_eq!(has_source(&read)?, split);
+    assert_eq!(read.table(BLOCK_SECTIONS)?.is_none(), split);
+    assert_eq!(
+        read.open_table(PAIR)?.get(())?.unwrap().value(),
+        (15, [2; 32])
+    );
+    let table = read.open_table(NUMBERS)?;
+    let numbers = table
+        .iter()?
+        .map(|kv| kv.unwrap().0.value())
+        .collect::<Vec<_>>();
+    assert_eq!(numbers, [1, 2, 11, 256, 65536]);
+    assert_eq!(sections::tag_of(&read, &OLD)?, Some(102));
+    assert_eq!(sections::tag_of(&read, &EXTRA)?, None);
+    assert_eq!(
+        sections::read_with(&read, Some(&files), &OLD)?.unwrap(),
+        b"historical"
+    );
+    assert_eq!(
+        sections::read_with(&read, Some(&files), &EXTRA)?.unwrap(),
+        b"unattached"
+    );
+    assert!(sections::open_with(&read, Some(&files))?.contains_all(&[OLD, PROOF, EXTRA])?);
+    if split {
+        assert!(sections::read_with(&read, None, &OLD).is_err());
+        let offline = BlockFiles::offline(&read, path)?.unwrap();
+        assert_eq!(
+            sections::read_with(&read, Some(&offline), &OLD)?.unwrap(),
+            b"historical"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn every_interrupted_swap_keeps_one_complete_public_view() -> Result<()> {
+    for step in 0..7 {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("state.redb");
+        seed(&path)?;
+        let interrupted = split(&path, |phase| {
+            let point = match phase {
+                Phase::Intent => 0,
+                Phase::Table { copy: true, .. } => 1,
+                Phase::Table { copy: false, .. } => 2,
+                Phase::Checked => 3,
+                Phase::Moved => 4,
+                Phase::Installed => 5,
+                Phase::Finished => 6,
+            };
+            if point == step {
+                return Err(StateError::OperatorInterrupted);
+            }
+            Ok(())
+        });
+        assert!(
+            matches!(interrupted, Err(StateError::OperatorInterrupted)),
+            "step {step}: {interrupted:?}"
+        );
+        if step == 4 {
+            assert!(!path.exists());
+            assert!(crate::store::StateStore::open(&path).is_err());
+            assert!(!path.exists());
+        }
+        assert_eq!(recover(&path)?, step < 6);
+        assert!(!recover(&path)?);
+        assert_available(&path, step >= 5)?;
+        assert_eq!(split(&path, |_| Ok(()))?, step < 5);
+        assert_available(&path, true)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn interrupted_directory_operations_and_copy_writes_preserve_the_source() -> Result<()> {
+    for fault in [
+        Fault::Write(".intent", 0),
+        Fault::Sync(".intent", 0),
+        Fault::Sync(".redb", 0),
+        Fault::Rename(".block-swap", 0),
+        Fault::Rename(".redb", 0),
+        Fault::Rename("state.redb", 0),
+        Fault::Remove(".block-swap", 0),
+        Fault::SyncDir("", 0),
+        Fault::SyncDir("", 1),
+        Fault::SyncDir("", 2),
+        Fault::SyncDir("", 3),
+        Fault::SyncDir("", 4),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("state.redb");
+        seed(&path)?;
+        let watch = Watch::start(temp.path());
+        watch.fail(fault);
+        assert!(split(&path, |_| Ok(())).is_err());
+        assert_eq!(watch.faults_left(), 0);
+        drop(watch);
+        recover(&path)?;
+        split(&path, |_| Ok(()))?;
+        assert_available(&path, true)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_missing_or_substituted_previous_database_cannot_look_empty() -> Result<()> {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("state.redb");
+    seed(&path)?;
+    assert!(split(&path, |_| Ok(()))?);
+    let db = Arc::new(Database::open(&path)?);
+    let read = db.begin_read()?;
+    let old = pending(&read)?.unwrap().previous(&path);
+    let hold = temp.path().join("hold");
+    std::fs::rename(&old, &hold).unwrap();
+    assert!(BlockFiles::offline(&read, &path).is_err());
+    assert!(BlockFiles::attach(&db, &path).is_err());
+    seed(&old)?;
+    assert!(BlockFiles::offline(&read, &path).is_err());
+    assert!(BlockFiles::attach(&db, &path).is_err());
+    Ok(())
+}
+
+#[test]
+fn previous_bytes_obey_current_removals_and_an_older_snapshot_survives() -> Result<()> {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("state.redb");
+    seed(&path)?;
+    split(&path, |_| Ok(()))?;
+    let db = Arc::new(Database::open(&path)?);
+    let files = BlockFiles::attach(&db, &path)?;
+    let _pin = files.pin();
+    let read = db.begin_read()?;
+    let tx = crate::begin_write_qr(&db)?;
+    assert_eq!(sections::remove(&tx, Some(&files), &[EXTRA])?, 1);
+    assert_eq!(files.remove_known(&tx, 1, &[PROOF])?, 1);
+    files.forget_markers(&tx, &[PROOF], 1..2, true)?;
+    tx.commit()?;
+    let now = db.begin_read()?;
+    for id in [EXTRA, PROOF] {
+        assert!(sections::open_with(&read, Some(&files))?.contains(&id)?);
+        assert!(!sections::open_with(&now, Some(&files))?.contains(&id)?);
+        assert!(sections::read_with(&now, Some(&files), &id)?.is_none());
+    }
+    assert_eq!(
+        sections::read_with(&now, Some(&files), &OLD)?.unwrap(),
+        b"historical"
+    );
+    Ok(())
+}

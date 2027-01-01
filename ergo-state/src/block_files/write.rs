@@ -263,7 +263,8 @@ impl BlockFiles {
         match catalog::by_id(tx, id)? {
             Some(ById::Deleted) => return Ok(false),
             None => match self.presence(tx, &[*id])?[0] {
-                None => return Ok(legacy),
+                None if !self.previously_present(id)? => return Ok(legacy),
+                None => {}
                 Some(false) => return Ok(false),
                 Some(true) => {}
             },

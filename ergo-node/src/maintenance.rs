@@ -1670,6 +1670,43 @@ mod tests {
     }
 
     #[test]
+    fn backup_during_conversion_keeps_both_sources_and_the_verified_tree() {
+        let data = seeded_directory();
+        let parent = tempfile::tempdir().unwrap();
+        let state = data.path().join("state.redb");
+        let id = [5; 32];
+        {
+            let db = redb::Database::open(&state).unwrap();
+            let tx = ergo_state::begin_write_qr(&db).unwrap();
+            let table = redb::TableDefinition::<&[u8], &[u8]>::new("block_sections");
+            tx.open_table(table)
+                .unwrap()
+                .insert(id.as_slice(), b"legacy".as_slice())
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        assert!(ergo_state::maintenance::upgrade::split(&state, |_| Ok(())).unwrap());
+        {
+            let store = StateStore::open(&state).unwrap();
+            store
+                .store_block_section_typed(&[6; 32], b"new", 102)
+                .unwrap();
+        }
+        let backup_dir = parent.path().join("backup");
+        let saved = backup(data.path(), &backup_dir).unwrap();
+        assert!(saved
+            .files
+            .iter()
+            .any(|f| f.path.starts_with("old-blocks-")));
+        let restored = parent.path().join("restored");
+        restore(&backup_dir, &restored).unwrap();
+        assert!(doctor(&restored).unwrap().utxo.unwrap().state_root_verified);
+        let store = StateStore::open(&restored.join("state.redb")).unwrap();
+        assert_eq!(store.get_block_section(&id).unwrap().unwrap(), b"legacy");
+        assert_eq!(store.get_block_section(&[6; 32]).unwrap().unwrap(), b"new");
+    }
+
+    #[test]
     fn backup_checks_block_files_before_copy_and_restores_their_exact_bytes() {
         let data = seeded_directory();
         let parent = tempfile::tempdir().unwrap();

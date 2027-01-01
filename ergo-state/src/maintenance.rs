@@ -24,6 +24,7 @@ use crate::store::{
 
 pub use crate::block_files::check::{inspect_block_files, BlockFilesReport};
 pub use crate::block_files::repair::repair_block_files;
+pub use crate::block_files::upgrade;
 pub use crate::tree_files::NodeReader;
 
 pub use crate::header_store::repair::{
