@@ -82,13 +82,15 @@ peer_details.reverse_dns = false
 [store]
 # Convert legacy 0.11 redb files before opening storage; retains migrated originals.
 auto_upgrade_legacy = true
-# Stale derived indexers are deleted first by default; both versions can rebuild them.
+# The automatic upgrade may reclaim the old index after checking its source.
+# Set this to true before upgrading to retain it. Back up the whole data directory.
 auto_upgrade_keep_stale_indexer = false
 
 [indexer]
-enabled = true                   # /blockchain/* extra-index (boxes, tokens,
-                                 # addresses). Builds indexer.redb under data_dir
-                                 # on first start; requires this full-archival setup.
+# The extra index for boxes, tokens and addresses requires the full archive.
+# It uses indexer.redb.files/ under data_dir. Indexed queries may return
+# HTTP 503 during the rebuild. Check GET /blockchain/indexedHeight.
+enabled = true
 
 [mining]
 enabled = false                  # external-miner API (GET /mining/candidate +

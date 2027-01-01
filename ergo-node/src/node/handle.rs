@@ -455,10 +455,9 @@ impl Drop for RunHandle {
         if let Some(h) = self.inbound_handle.take() {
             h.abort();
         }
-        // Indexer worker: signal cancel. We can't await the join here, so the
-        // indexer's redb file lock release isn't observable from this
-        // path. Embedders who need clean indexer shutdown call
-        // `RunHandle::shutdown().await` instead of dropping.
+        // Drop can signal cancellation but cannot wait for the worker
+        // to release the index directory lock. Embedders that need to
+        // wait for shutdown call `RunHandle::shutdown().await`.
         self.indexer_cancel.store(true, Ordering::Release);
         drop(self.indexer_task_handle.take());
         // Step B anchor builder: latched cancel + abort. We can't
